@@ -95,7 +95,8 @@ fn ladder(case: Case, config: moq_hls::server::Config) -> Ladder {
 	let mut publisher =
 		moq_json::snapshot::Producer::new(track, moq_json::snapshot::Config::default().with_deltas(false));
 	publisher.update(&catalog, Timestamp::ZERO).unwrap();
-	let server = Server::new(origin.consume(), config);
+	let (server, driver) = Server::new(origin.consume(), config);
+	runtime.spawn(driver.run());
 	for route in &routes {
 		assert_eq!(
 			runtime.block_on(server.respond(route, Request::default())).status(),

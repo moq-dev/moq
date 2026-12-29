@@ -4,7 +4,7 @@
 
 A single standalone `moq-relay` binary configured with a relay-owned `[acme]` section (`--acme-*` flags) can automatically obtain, persist, and renew Let's Encrypt (or any RFC 8555 ACME CA) certificates over TLS-ALPN-01 on port 443 for both QUIC/WebTransport (UDP 443) and HTTPS/WebSocket (TCP 443), with zero reverse proxy, zero Certbot hooks, port 80 unneeded, zero changes to shared `moq_crypto::tls::Listen`, and zero new crypto dependencies outside `rind`.
 
-Non-goals: DNS-01 / wildcard certificates, multi-node cluster certificate sharing (`moq.pro` keeps external DNS-01 + file reload), HTTP-01 on port 80, exposing ACME flags on `moq --listen` / RTMPS / HLS via `moq_crypto::tls::Listen`, or breaking `moq_relay::Config`'s programmatic `resolver`/`acme_tls_alpn01` embedder hooks in `0.22.x` (moving programmatic hooks onto a builder stays owned by [relay-programmatic-builder](/quest/0.23/relay-programmatic-builder.md)).
+Non-goals: DNS-01 / wildcard certificates, multi-node cluster certificate sharing (`moq.pro` keeps external DNS-01 + file reload), HTTP-01 on port 80, exposing ACME flags on `moq --listen` / RTMPS / HLS via `moq_crypto::tls::Listen`, or changing `Relay::builder`'s `with_listen_resolver` / `with_https_resolver` / `with_acme_tls_alpn01` embedder hooks.
 
 ## Plan
 
@@ -19,11 +19,10 @@ Architecture & steps:
      - `cache_dir: PathBuf` (persistent store for account key + issued fullchain/key PEMs, e.g. `/var/lib/moq-relay/acme`, created with `0700` dir / `0600` key permissions).
      - `directory: Url` (defaults to Let's Encrypt production directory; supports staging or local test ACME servers).
    - Validate config invariants before binding: `[acme]` requires `[web.https]` listening (for TCP 443 `acme-tls/1` handshakes) and refuses combining with an embedder-supplied `resolver` or conflicting manual cert/key pairs unless explicitly serving fallback SNI.
-   - During `Config::resolve` / `Relay::load`, wire `[acme]` into `listen.tls.resolver`, `web.https.resolver`, and `web.https.acme_tls_alpn01 = true`.
-   - Keep `#[serde(skip)]` `acme_tls_alpn01` / `resolver` programmatic fields intact in `0.22.x` so `moq.pro` stays unbroken until [relay-programmatic-builder](/quest/0.23/relay-programmatic-builder.md).
+   - During `Config::resolve` / `Relay::load`, wire `[acme]` into the same hooks `Relay::builder` fills: the listen resolver, the HTTPS resolver, and `acme_tls_alpn01`.
 2. **Pure-Rust RFC 8555 + RFC 8737 client (`rs/moq-relay/src/acme/`, gated on `acme` feature)**:
    - Implement JWS ES256 signing and account key persistence strictly on `rind` (no `ring` / `aws-lc-rs`), HTTP calls on already-linked `reqwest` (`rustls-no-provider`), and CSR + self-signed `id-pe-acmeIdentifier` (`1.3.6.1.5.5.7.1.31`, critical extension carrying SHA-256 of key authorization) validation certificates on `rcgen` + `rind-rcgen`.
-   - Implement a shared `Arc<dyn rustls::server::ResolvesServerCert>` resolver wired into both `listen.tls.resolver` (QUIC) and `web.https.resolver` (HTTPS/WSS), with `web.https.acme_tls_alpn01 = true` enabled automatically so `rs/moq-relay/src/listener/demux.rs:25` routes `acme-tls/1` ClientHellos to the active challenge cert while normal `h2`/`http/1.1` and QUIC handshakes receive the issued leaf chain.
+   - Implement a shared `Arc<dyn rustls::server::ResolvesServerCert>` resolver wired into both the listen (QUIC) and HTTPS/WSS resolver hooks, with `acme_tls_alpn01` enabled automatically so `rs/moq-relay/src/listener/demux.rs:25` routes `acme-tls/1` ClientHellos to the active challenge cert while normal `h2`/`http/1.1` and QUIC handshakes receive the issued leaf chain.
    - Drive issuance, exponential backoff on transient CA failures, and proactive renewal (at ~2/3 cert lifetime or ACME ARI `suggestedWindow` if present) on `kio`'s clock, atomically persisting renewed certs to `cache_dir` and swapping the in-memory `CertifiedKey` with zero downtime.
    - Bound all ACME response sizes, challenge polling iterations, and concurrent orders per `AGENTS.md` resource-bounding rules.
 3. **Feature gating & docs**:
@@ -34,7 +33,3 @@ Architecture & steps:
    - Verify `cargo tree -p moq-relay` pulls neither `ring` nor `aws-lc-rs`, and run `just ci` (including `--no-default-features` check for minimal embedders).
 
 Public API: additive (top-level `[acme]` field/flags on `moq_relay::Config` and `acme` Cargo feature in `moq-relay`; no change to `moq-crypto` or `moq-tokio`). Wire: none.
-
-## Related
-
-- [Move moq_relay::Config programmatic hooks onto a builder and simplify tls::Listen client auth](/quest/0.23/relay-programmatic-builder.md) - moves embedder `resolver`/`acme_tls_alpn01` hooks off `Config` in `0.23` while serializable `[acme]` remains on `Config`

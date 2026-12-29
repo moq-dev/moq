@@ -1,6 +1,6 @@
 //! Graceful shutdown coordination: the first shutdown signal fires a broadcast
 //! that drains sessions with a GOAWAY. An embedder can supply a separate
-//! [final drain](crate::Config::cluster_shutdown) for cluster links.
+//! [final drain](crate::Builder::with_cluster_shutdown) for cluster links.
 //!
 //! Each drain has one deadline, fixed when it starts. A session accepted after
 //! that (a cached DNS resolve, a pool alias) is sent a GOAWAY at once, carrying
@@ -41,7 +41,7 @@ pub struct Trigger {
 impl Trigger {
 	/// Start the drain: every [`Observer`] handle's [`started`](Observer::started)
 	/// resolves and sessions begin sending GOAWAY. By default later arrivals
-	/// get a GOAWAY too. With a [separate peer drain](crate::Config::cluster_shutdown)
+	/// get a GOAWAY too. With a [separate peer drain](crate::Builder::with_cluster_shutdown)
 	/// the external trigger refuses new transports immediately.
 	/// Calling it again keeps the first deadline.
 	pub fn start(&self) {
@@ -352,7 +352,8 @@ impl Observer {
 	}
 
 	/// Whether this drain has started, or on a relay with a
-	/// [separate peer drain](crate::Config::cluster_shutdown), the external one.
+	/// [separate peer drain](crate::Builder::with_cluster_shutdown), the external one.
+	#[cfg(feature = "web")]
 	pub(crate) fn is_draining(&self) -> bool {
 		self.deadline().is_some() || self.clients().deadline().is_some()
 	}
@@ -404,6 +405,7 @@ impl Observer {
 
 	/// Count a public HTTP request until the returned guard drops, so the drain waits for
 	/// its response, though never past the deadline: nothing closes one still running then.
+	#[cfg(feature = "web")]
 	pub(crate) fn serve_http(&self) -> ServingHttp {
 		// Waiters only ask whether any is in flight.
 		self.state.send_if_modified(|state| {
@@ -478,6 +480,7 @@ impl Observer {
 		self.seen
 	}
 
+	#[cfg(all(feature = "web", feature = "metrics"))]
 	pub(crate) fn draining_count(&self) -> usize {
 		let draining = self.state.borrow().draining;
 		draining
@@ -485,6 +488,13 @@ impl Observer {
 				.external
 				.as_ref()
 				.map_or(0, |external| external.state.borrow().draining)
+	}
+
+	/// The accepted sessions the external drain of a two-phase relay force-closed, by grant
+	/// tier; `None` without a [separate peer drain](crate::Builder::with_cluster_shutdown).
+	#[cfg(all(feature = "web", feature = "metrics"))]
+	pub(crate) fn external_forced(&self) -> Option<HashMap<Tier, usize>> {
+		self.external.as_ref().map(|external| external.forced_by_tier())
 	}
 
 	/// Resolve once the drain is over and return the final [`Drained`] tally:
@@ -554,11 +564,11 @@ impl Observer {
 			.clone()
 	}
 
-	/// Count a session as draining until the returned guard drops, and as forced
-	/// if it is still open at `deadline`.
+	/// Count a session of `tier` as draining until the returned guard drops, and as
+	/// forced if it is still open at `deadline`.
 	#[cfg(test)]
-	pub(crate) fn test_draining(&self, deadline: Instant) -> impl Drop + use<> {
-		self.draining(deadline, Role::Client, None)
+	pub(crate) fn test_draining(&self, deadline: Instant, tier: Tier) -> impl Drop + use<> {
+		self.draining(deadline, Role::Client, Some(&LiveTier::new(tier)))
 	}
 
 	/// Count a session as draining until the returned guard drops, and as forced
@@ -745,8 +755,10 @@ pub struct Serving {
 
 /// A public HTTP request the drain waits on, from [`Observer::serve_http`].
 #[must_use = "the drain stops waiting for the response once this drops"]
+#[cfg(feature = "web")]
 pub(crate) struct ServingHttp(Observer);
 
+#[cfg(feature = "web")]
 impl Drop for ServingHttp {
 	fn drop(&mut self) {
 		// The drain stopped waiting at its deadline.
@@ -1004,7 +1016,7 @@ mod tests {
 	async fn pending_admission_holds_drain() {
 		use futures_util::FutureExt;
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let url: url::Url = format!("tcp://{}/room", relay.tcp_addr().unwrap()).parse().unwrap();
 		let mut admissions = relay.admissions().unwrap();
@@ -1035,10 +1047,10 @@ mod tests {
 	async fn withheld_websocket_setup_ends_at_the_deadline() {
 		let window = Duration::from_secs(1);
 		let mut config = crate::Config::default();
-		config.listen.timeout = Some(moq_tokio::cli::Bound::NONE);
-		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-		config.listen.tls.generate = vec!["localhost".into()];
-		config.web.ws = true;
+		config.listen.config.timeout = Some(moq_tokio::cli::Bound::NONE);
+		config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tls.generate = vec!["localhost".into()];
+		config.web.ws = Some(true);
 		config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 		config.auth.public = vec![moq_auth::Prefix::all()];
 		config.drain_timeout = Some((window).into());
@@ -1070,7 +1082,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn embedder_admission_holds_drain() {
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let _admissions = relay.admissions().unwrap();
 		let active = relay.shutdown().admission().enter().unwrap();
@@ -1106,7 +1118,7 @@ mod tests {
 	async fn pending_admission_is_abandoned_at_the_deadline() {
 		let window = Duration::from_secs(1);
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.drain_timeout = Some((window).into());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let url: url::Url = format!("tcp://{}/room", relay.tcp_addr().unwrap()).parse().unwrap();
@@ -1141,7 +1153,7 @@ mod tests {
 	#[tokio::test]
 	async fn pending_admission_receives_goaway_after_drain_starts() {
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let url: url::Url = format!("tcp://{}/room", relay.tcp_addr().unwrap()).parse().unwrap();
 		let mut admissions = relay.admissions().unwrap();
@@ -1278,7 +1290,7 @@ mod tests {
 		let window = Duration::from_secs(10);
 		let (trigger, shutdown) = Observer::new(window);
 		let mut established = shutdown.serve();
-		let draining = shutdown.test_draining(kio::clock::now().saturating_add(window));
+		let draining = shutdown.test_draining(kio::clock::now().saturating_add(window), Tier::default());
 		trigger.start();
 		kio::clock::sleep(window / 2).await;
 		established.closed();

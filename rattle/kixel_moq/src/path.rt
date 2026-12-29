@@ -1,0 +1,119 @@
+//! `SUBSCRIBE_PATH`, `FETCH_PATH` and `DATAGRAMS_PATH`.
+
+ghost { use Rattle.moq_coding.specs as coding };
+
+use kixel_net::NodeId;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+use moq_lite08_wire::Message;
+
+/// The most relays that content crosses.
+pub const MAX_RELAYS: usize = 32;
+
+pub(crate) const RELAYS: u64 = 0x6;
+pub(crate) const DATAGRAM_RELAYS: u64 = 0x1;
+
+/// Where a path is said.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum On {
+    /// A Subscribe or a Fetch Stream.
+    Groups,
+    Datagrams,
+}
+
+/// The relays that content crossed, whoever says so last.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Crossed {
+    pub on: On,
+    pub relays: Vec<NodeId>,
+}
+
+fn write_relays(w: &mut Encoder, relays: &[NodeId]) -> Result<(), EncodeError>
+    ensures wrote { coding.Encoded w result (specs.relays w.old.form relays.now) }
+    ensures carries { result ≡ Ok tt → specs.IsNamed w.old.form relays.now }
+{
+    w.varint(relays.len() as u64)?;
+    for relay in relays {
+        w.varint(relay.get())?;
+    }
+    Ok(())
+}
+
+fn read_relays(r: &mut Decoder<'_>) -> Result<Vec<NodeId>, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures inverse {
+        (all : _) (rest : List ℕ) → r.old.buf.now ≡ specs.relays r.old.form all ++ rest → specs.IsNamed r.old.form all
+        → length all ≤ 32 → coding.Gives r result all rest
+    }
+{
+    let count = r.varint()?;
+    if count > MAX_RELAYS as u64 {
+        return Err(DecodeError::TooMany);
+    }
+    let mut relays = Vec::new();
+    for _ in 0..count {
+        // No relay is 0.
+        let Some(relay) = NodeId::new(r.varint()?) else { return Err(DecodeError::InvalidValue) };
+        relays.push(relay);
+    }
+    Ok(relays)
+}
+
+/// Whether `relays` has `relay`.
+fn has(relays: &[NodeId], relay: NodeId) -> bool
+    ensures { result ≡ specs.on_chain relay.id relays.now }
+{
+    'relays: for named in relays {
+        if named.get() == relay.get() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether it lists each relay once.
+fn is_once(relays: &[NodeId]) -> bool
+    ensures { result ≡ specs.once relays.now }
+{
+    let mut rest = relays;
+    'relays: while let Some((first, others)) = rest.split_first() {
+        if has(others, *first) {
+            return false;
+        }
+        rest = others;
+    }
+    true
+}
+
+impl<'a> Message<'a> for Crossed {
+    const TYPED: bool = true;
+    ghost wire_kind = { λ it. Some (specs.kind it) };
+    ghost wire = { specs.crossed };
+    ghost Is = { specs.IsCrossed };
+
+    fn kind(&self) -> Option<u64> {
+        Some(match self.on {
+            On::Groups => RELAYS,
+            On::Datagrams => DATAGRAM_RELAYS,
+        })
+    }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        if self.relays.is_empty() || self.relays.len() > MAX_RELAYS || !is_once(&self.relays) {
+            return Err(EncodeError::TooLarge);
+        }
+        write_relays(w, &self.relays)
+    }
+
+    fn read(kind: Option<u64>, r: &mut Decoder<'a>) -> Result<Crossed, DecodeError> {
+        let on = match kind {
+            Some(RELAYS) => On::Groups,
+            Some(DATAGRAM_RELAYS) => On::Datagrams,
+            _ => return Err(DecodeError::InvalidValue),
+        };
+        let relays = read_relays(r)?;
+        if relays.is_empty() || !is_once(&relays) {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Crossed { on, relays })
+    }
+}

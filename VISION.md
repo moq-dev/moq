@@ -25,6 +25,7 @@ Calls, broadcasts, telemetry, AI turns, and state are one problem: named streams
 - **No static HTTP**: Focus on live data and streams, not static file serving or immutable HTTP caches.
 - **No internet P2P**: LAN P2P belongs; internet traffic uses relays so it fans out.
 - **No relay business logic**: Never parse codecs, inspect payloads, or break E2EE.
+- **No special client/relay divide**: Clients and relays should not be special and should operate the same way; avoid client-only or relay-only protocol rules and invariants where uniform behavior works.
 - **No mutable sync or wildcards**: Immutable by identity only: no CRDTs, cache invalidation, or wildcard grants.
 - **No N:M push flooding**: Push is N:1 anycast; fan-out pairs N:1 push with 1:N pull.
 - **No DRM or legacy-TV baggage**: Keep DRM on an existing HLS stack; legacy players use `moq export hls`.

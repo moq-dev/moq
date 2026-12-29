@@ -30,7 +30,9 @@ kio::clock::sim::run(async {
 
 `Lock` is a cloneable, non-poisoning mutex. `Mutex` is its inline counterpart for
 state that does not need a shared handle. Both participate in the debug lock-order
-checker when `KIO_LOCK_ORDER=1`.
+checker when `KIO_LOCK_ORDER=1`. For a log with multiple readers, keep the entries
+and the index of the first retained entry under the same lock. Use a `Producer`
+and its `Consumer` handles if readers need to wait for new entries.
 
 The [API documentation](https://docs.rs/kio/) tours each type and cargo feature, and
 [MIGRATE.md](https://github.com/moq-dev/moq/blob/main/rs/kio/MIGRATE.md) says how to update your code across breaking changes.

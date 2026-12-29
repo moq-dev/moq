@@ -10,10 +10,10 @@ async fn load_and_run(
 	// Process-wide: another test in this binary may have installed it first.
 	moq_tokio::crypto::install_default();
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
-	config.web.ws = true;
+	config.web.ws = Some(true);
 	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.drain_timeout = Some((std::time::Duration::ZERO).into());

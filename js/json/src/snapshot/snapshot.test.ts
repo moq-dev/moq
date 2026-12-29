@@ -260,24 +260,28 @@ test("next jumps to the newest group after falling behind, unless it reads histo
 	expect(await drain(history)).toEqual([0, 1, 2, 3, 4, 5].map((n) => ({ n })));
 });
 
-test("updates a snapshot consumer's live delay window", () => {
+test("a reader retunes its subscription and delay", () => {
 	const track = new Track.Producer("test", { maxAge: null });
-	const consumer = new Consumer<Value>({ track, delay: Duration.millis(100), priority: 3 });
+	const live = (ms: number) => ({ start: { live: { min: null, max: Duration.millis(ms) } }, priority: 3 });
+	const consumer = new Consumer<Value>({
+		track,
+		subscription: { ranges: [live(10)] },
+		delay: Duration.millis(100),
+	});
 	const range = () => track.subscription.peek()?.ranges?.[0];
-	expect(range()).toEqual({
-		start: { live: { min: null, max: Duration.millis(100) } },
-		priority: 3,
-	});
-	consumer.setDelay({ min: Duration.millis(250), max: Duration.millis(1_000) });
-	expect(range()).toEqual({
-		start: { live: { min: null, max: Duration.millis(1_000) } },
-		priority: 3,
-	});
-	consumer.setDelay({ min: Duration.millis(25), max: Duration.millis(75) });
-	expect(range()).toEqual({
-		start: { live: { min: null, max: Duration.millis(75) } },
-		priority: 3,
-	});
+	// The delay replaces the live max.
+	expect(range()).toEqual(live(100));
+	consumer.setDelay(Duration.millis(1_000));
+	expect(range()).toEqual(live(1_000));
+	// A delay set outlives the subscription it was set over, which it leaves as asked.
+	consumer.update({ ranges: [live(20)] });
+	expect(range()).toEqual(live(1_000));
+	consumer.setDelay();
+	expect(range()).toEqual(live(20));
+	// Only a live join has a delay to replace.
+	consumer.setDelay(Duration.millis(50));
+	consumer.update({ ranges: [{ priority: 3 }] });
+	expect(range()?.start).toBeUndefined();
 	consumer.close();
 });
 

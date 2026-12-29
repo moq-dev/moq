@@ -1,6 +1,6 @@
 [package]
 name = "moq-hls"
-description = "HLS and DASH gateway for Media over QUIC"
+description = "HLS gateway for Media over QUIC"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 homepage = "https://moq.dev"
@@ -10,7 +10,7 @@ version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["hls", "dash", "moq", "media", "cmaf"]
+keywords = ["hls", "moq", "media", "cmaf"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [features]
@@ -67,7 +67,7 @@ moq-msf = { path = "../moq-msf" }
 moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
 # Mints an identity for a test through the `fuzz` module, and evicts a finished group as the
 # cache pool does.
-moq-net = { path = "../moq-net", features = ["_fuzz", "test-support"] }
+moq-net = { path = "../moq-net", features = ["_fuzz", "_test"] }
 moq-tokio = { path = "../moq-tokio" }
 mp4-atom = { workspace = true }
 object_store = { workspace = true }

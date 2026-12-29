@@ -1,0 +1,76 @@
+//! What a reader asks for.
+
+use std::time::Duration;
+
+use fetch_coalesce::span::Order;
+
+/// Where a subscription starts.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// With the latest group. It never reaches back.
+    Latest,
+    /// With the group that was live this long before the latest one, or with the first there is. No time at all is `Latest`, until
+    /// [`TrackReader::update`](crate::TrackReader::update) allows for more.
+    Live { max_delay: Option<Duration> },
+    /// With the group that has this timestamp, or else the next one.
+    Time(u64),
+    /// With the first group.
+    Oldest,
+}
+
+/// Where it ends. The group that a bound names is the last one.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Not before the track does.
+    None,
+    /// With the group that is the latest one when the reader joins.
+    Latest,
+    /// Before that one.
+    BeforeLatest,
+    Key(u64),
+    BeforeKey(u64),
+    /// With the group that has this timestamp.
+    Time(u64),
+}
+
+impl End {
+    /// The first key that is not in it, as far as that is known without the live edge.
+    pub(crate) fn cap(self) -> Option<u64>
+        ensures { result ≡ specs.cap self }
+    {
+        match self {
+            End::None | End::Latest | End::BeforeLatest => None,
+            End::Key(key) | End::Time(key) => Some(key.saturating_add(1)),
+            End::BeforeKey(key) => Some(key),
+        }
+    }
+
+    /// The same once the reader joined, with the latest group at `latest`.
+    pub(crate) fn stop(self, latest: Option<u64>) -> Option<u64>
+        ensures { result ≡ specs.stop self latest }
+    {
+        match self {
+            End::Latest => match latest {
+                Some(latest) => Some(latest.saturating_add(1)),
+                None => Some(0),
+            },
+            End::BeforeLatest => match latest {
+                Some(latest) => Some(latest),
+                None => Some(0),
+            },
+            _ => self.cap(),
+        }
+    }
+}
+
+/// One range of a track, and how the reader wants it.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Subscription {
+    pub start: Start,
+    pub end: End,
+    pub priority: i8,
+    pub order: Order,
+    /// How long a live group is still wanted once a later one came. `None` is forever: then nothing is left out that `FETCH` can
+    /// still bring.
+    pub max_delay: Option<Duration>,
+}

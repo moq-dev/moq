@@ -45,7 +45,14 @@ pub(super) async fn record<S: ObjectStore>(
 		}
 	};
 	let held = track.info.is_some().then_some(outcome);
-	Ok(Recorded { name, held, refused })
+	// A run that never got to delete an earlier `end` recorded nothing past it.
+	let stored = track.end.filter(|_| track.stored_end);
+	Ok(Recorded {
+		name,
+		held,
+		stored,
+		refused,
+	})
 }
 
 /// One of a track's newest stored objects.

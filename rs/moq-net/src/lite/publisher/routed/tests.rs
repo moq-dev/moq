@@ -1230,6 +1230,7 @@ fn withdrawn_routed_claims_give_back_their_room() {
 		upstream: false,
 		local: false,
 		view_local: false,
+		reach: false,
 		role: crate::route::relay::Role::Routing(crate::route::NodeName {
 			relay: crate::NodeId::new(7).unwrap(),
 			marked: false,

@@ -29,7 +29,7 @@ export namespace Text {
 		readonly out: Readonlys<Text.SourceOutput>;
 	}
 	export type SourceInput = {
-		broadcast: Getter<Broadcast | undefined>;
+		broadcast: Getter<BroadcastReader | undefined>;
 		target: Getter<string | undefined>;
 	};
 	export type SourceOutput = {

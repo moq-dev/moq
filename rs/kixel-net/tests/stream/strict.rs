@@ -9,7 +9,7 @@ use kixel_net::{
 	},
 };
 
-use crate::support::*;
+use crate::stream::support::*;
 
 /// Send `bytes` on a stream of its own.
 async fn raw(end: &End, bytes: &[u8]) -> (SendStream, RecvStream) {

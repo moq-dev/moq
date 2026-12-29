@@ -27,7 +27,11 @@ export function toWire(value: unknown): unknown {
 	return value;
 }
 
-/** A duration written as whole milliseconds, read as a `Duration`. */
+/**
+ * A duration written as whole milliseconds, read as a `Duration`.
+ *
+ * @internal
+ */
 export const millisSchema = z.pipe(
 	u53Schema,
 	z.transform((millis) => Duration.millis(millis)),
@@ -43,10 +47,18 @@ function measurement<T extends z.ZodMiniType>(schema: T) {
 	);
 }
 
-/** An optional count or rate, with JSON null decoded as unavailable like Rust Option. */
+/**
+ * An optional count or rate, with JSON null decoded as unavailable like Rust Option.
+ *
+ * @internal
+ */
 export const measurementSchema = measurement(u53Schema);
 
-/** An optional duration in milliseconds, with JSON null decoded as unavailable like Rust Option. */
+/**
+ * An optional duration in milliseconds, with JSON null decoded as unavailable like Rust Option.
+ *
+ * @internal
+ */
 export const durationMeasurementSchema = measurement(millisSchema);
 
 /**
@@ -54,6 +66,8 @@ export const durationMeasurementSchema = measurement(millisSchema);
  * source IDs): any string, `__proto__` included, with every entry parsed by `schema`. Unlike a
  * catalog map, an entry carries no `version`, so none is skipped. Mirrors a Rust
  * `BTreeMap<String, T>`.
+ *
+ * @internal
  */
 export function idMapSchema<T extends z.ZodMiniType, I = unknown>(kind: string, schema: T) {
 	return z.pipe(

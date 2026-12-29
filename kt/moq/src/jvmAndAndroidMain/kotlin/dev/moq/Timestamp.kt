@@ -9,7 +9,7 @@ import kotlin.time.Duration.Companion.seconds
  * The scale-less timestamp at group key [key] (a datagram's key).
  *
  * A scale-less track has no time, so each frame carries its group's key instead; any other key is
- * refused at the write with a `TimestampMismatch`.
+ * refused at the write with `MoqException.Invalid`.
  */
 fun uniffi.moq.MoqTimestamp.Companion.unscaled(key: ULong): Timestamp =
     Timestamp(value = key, scale = null)

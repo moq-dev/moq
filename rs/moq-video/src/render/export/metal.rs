@@ -23,6 +23,7 @@ use super::nv12::Nv12;
 use super::{Exporter, err, extent, finish};
 use crate::frame::apple::PixelBuffer;
 use crate::render::metal::{Keepalive, texture_cache};
+use crate::render::readback::submit;
 use crate::{Color, Error, Size, Surface};
 
 pub(super) struct Export {
@@ -117,7 +118,7 @@ impl Export {
 		let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
 		self.nv12
 			.encode(&self.device, &mut encoder, texture, &view(&luma), &view(&chroma));
-		let submission = self.queue.submit([encoder.finish()]);
+		let submission = submit(&self.queue, [encoder.finish()])?;
 
 		let mut buffer = PixelBuffer::new(buffer, self.size.width, self.size.height);
 		buffer.color = Some(self.color);
@@ -199,6 +200,7 @@ impl Export {
 			dimension: wgpu::TextureDimension::D2,
 			format,
 			usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+			texture_binding_view_dimension: None,
 			view_formats: &[],
 		};
 		// SAFETY: CoreVideo made `raw` on this device's MTLDevice as a 2D,
@@ -224,6 +226,7 @@ impl Export {
 				hal,
 				&descriptor,
 				wgpu::TextureUses::UNINITIALIZED,
+				true,
 			)
 		};
 		Ok(texture)

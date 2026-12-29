@@ -52,7 +52,7 @@ Key metrics to watch and alert on:
 - **Traffic & sessions**: payload bytes/frames/groups, `moq_relay_sessions_connected{tier,state="active"|"idle"}`, `moq_relay_wire_tx_bytes_total` / `rx`, `moq_relay_wire_lost_bytes_total`, and `moq_relay_stale_bytes_total` (dropped past latency budget).
 - **Timeliness & loss**: how late media runs and what never arrived; see [below](#timeliness-and-loss).
 - **Cache**: `moq_relay_cache_used_bytes`, `moq_relay_cache_pinned_bytes`, and `moq_relay_cache_capacity_bytes`.
-- **Health & errors**: `moq_relay_accept_failures_total`, `moq_relay_sessions_refused_total{reason}` (`reason="limit"` counts clients past a session limit), `moq_relay_sessions_failed_total{kind}`, `moq_relay_draining_sessions`, and `moq_relay_panics_total`.
+- **Health & errors**: `moq_relay_accept_failures_total`, `moq_relay_sessions_refused_total{reason}` (`reason="limit"` counts clients past a session limit), `moq_relay_sessions_failed_total{kind}` ([kinds](/concept/stats#presence)), `moq_relay_draining_sessions`, and `moq_relay_panics_total`. An [embedder](/lib/rs/) that drains clients before cluster links also gets `moq_relay_drain_forced_total{tier}`, the sessions the client drain's deadline cut; any other relay exits at that deadline and logs the count instead.
 - **TLS certificates**: `moq_relay_tls_certificate_not_after_seconds{listener,index,name}` is each served certificate's expiry in Unix seconds, and `moq_relay_tls_reload_failures_total{listener}` counts reloads that failed and kept the old certificate. `listener` is `quic`, `https`, or `cluster` (`tcp` when TLS over TCP runs without QUIC), and `index` is the certificate's place in the config. An expired certificate is still served, with a warning in the log. Alert before expiry with `moq_relay_tls_certificate_not_after_seconds - time() < 7 * 86400`. The counter follows file changes, not rotations: writing files in place, or the certificate and key one at a time, can count failures before the reload succeeds. Certificates an embedder's custom resolver serves are not listed.
 - **Flow control & routing**: `moq_relay_credit_stalls_total`, `moq_relay_cwnd_blocked_microseconds_total`, and `moq_relay_route_*` counters for cluster health.
 - **Build**: `moq_relay_build_info{version}` is always `1`; join on it to compare versions during a rollout.
@@ -78,7 +78,7 @@ Both histograms weigh by bytes, not frames: `_count` is bytes, and `le` is in se
 
 ### GET /sessions
 
-Lists live sessions on this node. Filter with query parameters matching auth request fields (`id`, `prefix`, `remote` IP/CIDR, `transport`, `tls.name`, `identity`):
+Lists live sessions on this node. Filter with query parameters matching auth request fields (`id`, `prefix`, `remote` IP/CIDR, `transport`, `node`, `local`, `server_name`, `alpn`, `role`, `tls.name`, `tls.fingerprint`, `tls.issuer`, `identity`):
 
 ```bash
 curl 'http://127.0.0.1:9101/sessions?prefix=demo'
@@ -104,12 +104,12 @@ Forces immediate auth re-checking for every session matching the same query filt
 curl -X POST 'http://127.0.0.1:9101/sessions/revalidate?id=00ff'
 ```
 
-The reply names each matching session in `ids`, including one still being admitted, which `/sessions` does not list yet and which re-checks once admitted.
+The reply names each matching session in `ids` (`202 Accepted` when sessions match, `200 OK` with an empty list when none match), including one still being admitted, which `/sessions` does not list yet and which re-checks once admitted.
 
 ### GET /nodes
 
-Lists configured outbound cluster peers, their active transport and connection ID, `reconnects`, and time since last connect/disconnect:
+Lists configured outbound cluster peers, their active transport and connection ID, `observed_address`, `reconnects`, and time since last connect/disconnect:
 
 ```json
-{ "nodes": [{ "node": "https://us-east.example.com/", "connections": [{ "id": 3, "transport": "webtransport" }], "last_connected_seconds_ago": 12.5, "reconnects": 1, "last_disconnected_seconds_ago": 14.0 }] }
+{ "nodes": [{ "node": "https://us-east.example.com/", "connections": [{ "id": 3, "transport": "webtransport" }], "observed_address": null, "last_connected_seconds_ago": 12.5, "reconnects": 1, "last_disconnected_seconds_ago": 14.0 }] }
 ```

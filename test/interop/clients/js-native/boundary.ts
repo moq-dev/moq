@@ -41,7 +41,7 @@ const origin = new Moq.Origin.Producer();
 const connection = await Moq.Connection.connect(
 	fingerprint
 		? { url, consume: origin, transport: await pinned(fingerprint) }
-		: { url, consume: origin, websocket: { enabled: false }, versions: [VERSION] },
+		: { url, consume: origin, websocket: false, versions: [VERSION] },
 );
 assert.equal(connection.version, VERSION, "negotiated version");
 
@@ -55,7 +55,7 @@ while (!broadcast) {
 const catalog = new Json.Snapshot.Consumer<Catalog.Root>({
 	track: broadcast.track("catalog.json"),
 	schema: Catalog.RootSchema,
-	priority: Catalog.PRIORITY.catalog,
+	subscription: { ranges: [{ start: { live: { min: null } }, priority: Catalog.PRIORITY.catalog }] },
 });
 let name: string | undefined;
 while (!name) {

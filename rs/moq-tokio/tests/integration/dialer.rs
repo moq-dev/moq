@@ -9,7 +9,7 @@ use futures_util::FutureExt;
 use moq_tokio::Client;
 use tokio::sync::mpsc;
 
-use crate::fresh_port::{DIAL, Net, accept, connect, drop_flow, fail, listen, run, template};
+use crate::fresh_port::{DIAL, Net, accept, connect, drop_flow, fail, insecure, listen, run, template};
 
 const LISTENER: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4));
 
@@ -77,7 +77,8 @@ fn closing_the_listener_ends_quic_redials() {
 		config.connect = template();
 		config.dialer = listener.dialer();
 		let mut mismatch = config.clone();
-		mismatch.connect.tls.provider = Some(moq_tokio::crypto::provider());
+		mismatch.connect.tls = Default::default();
+		mismatch.tls = Some(insecure(Some(moq_tokio::crypto::provider())));
 		assert!(mismatch.dialable(&"moqt://localhost/".parse().unwrap()).is_err());
 		assert!(mismatch.init().is_err(), "the endpoint uses a different provider");
 		// An unset provider inherits the listener's handle, including on redial.

@@ -340,7 +340,7 @@ impl Display {
 			.get_default_config(&adapter, size.width.max(1), size.height.max(1))
 			.context("the graphics adapter cannot present to this window")?;
 		let caps = surface.get_capabilities(&adapter);
-		if let Some(format) = caps.formats.iter().copied().find(|format| !format.is_srgb()) {
+		if let Some(format) = caps.formats.iter().copied().find(|format| !format.has_srgb_suffix()) {
 			config.format = format;
 		}
 		config.desired_maximum_frame_latency = 1;
@@ -419,7 +419,9 @@ impl Display {
 			&target,
 			viewport,
 		);
-		self.queue.submit([encoder.finish()]);
+		self.queue
+			.submit([encoder.finish()])
+			.ok_or_else(|| anyhow::anyhow!("the playback GPU submission failed"))?;
 		self.queue.present(output);
 		if reconfigure {
 			self.surface.configure(&self.device, &self.config);

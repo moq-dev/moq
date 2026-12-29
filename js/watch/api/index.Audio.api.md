@@ -24,11 +24,12 @@ export namespace Audio {
 		priority: Getter<number>;
 	};
 	export type DecoderOutput = {
+		blocked: Getter<boolean>;
 		buffered: Getter<BufferedRanges>;
 		context: Getter<AudioContext | undefined>;
 		ended: Getter<boolean>;
 		error: Getter<Error | undefined>;
-		jitter?: Getter<Duration | undefined>;
+		jitter: Getter<Duration | undefined>;
 		root: Getter<AudioNode | undefined>;
 		sampleRate: Getter<number | undefined>;
 		stalled: Getter<boolean>;
@@ -48,6 +49,7 @@ export namespace Audio {
 	}
 	export type EmitterInput = {
 		muted: Getter<boolean>;
+		pan: Getter<number | undefined>;
 		paused: Getter<boolean>;
 		volume: Getter<number>;
 	};
@@ -64,12 +66,12 @@ export namespace Audio {
 		readonly out: Readonlys<Audio.SourceOutput>;
 	}
 	export type SourceInput = {
-		broadcast: Getter<Broadcast | undefined>;
+		broadcast: Getter<BroadcastReader | undefined>;
 		target: Getter<Audio.Target | undefined>;
 	};
 	export type SourceOutput = {
 		available: Getter<Record<string, AudioConfig>>;
-		catalog: Getter<import("@moq/hang/catalog").Audio | undefined>;
+		catalog: Getter<Hang.Catalog.Audio | undefined>;
 		config: Getter<AudioConfig | undefined>;
 		error: Getter<Error | undefined>;
 		track: Getter<string | undefined>;

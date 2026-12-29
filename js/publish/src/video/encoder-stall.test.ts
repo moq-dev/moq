@@ -112,6 +112,7 @@ test("a slower-than-realtime encoder drops input instead of queueing it", async 
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: new Signal(track),
 		join: new Signal(undefined),
 		close: () => {
@@ -120,7 +121,11 @@ test("a slower-than-realtime encoder drops input instead of queueing it", async 
 		},
 	};
 	const encoder = new Encoder("video", {
-		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+		broadcast: {
+			video: () => rendition,
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		} as never,
 		capture: {
 			in: { source: new Signal({ getSettings: () => ({ frameRate: 25 }), getConstraints: () => ({}) }) },
 			out: { display: new Signal({ width: 640, height: 480 }), frames: new Signal(fanout) },

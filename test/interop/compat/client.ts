@@ -275,7 +275,7 @@ async function subscribe(url: URL, broadcast: string, read: Read) {
 	// subscription already open falls behind.
 	if (read.kind === "media" && !(await Libav.polyfill())) throw new Error("no AudioDecoder");
 	const origin = new Moq.Origin.Producer();
-	const connection = await connect({ url, consume: origin, websocket: { enabled: false } });
+	const connection = await connect({ url, consume: origin, websocket: false });
 	// Released packages follow with `request(path, { announced: true })`; current ones with `follow(path)`.
 	const path = Moq.Path.from(broadcast);
 	const requested =
@@ -321,24 +321,49 @@ async function subscribe(url: URL, broadcast: string, read: Read) {
 }
 
 const [command, ...args] = process.argv.slice(2);
+// The compatibility harness runs against both the checkout and a released package. Older
+// releases keep the legacy facade, while the checkout exposes directional key types.
+const hasDirectionalAuth = Object.hasOwn(Auth, "SigningKey");
+type LegacyKeyApi = {
+	parse(text: string): Auth.Jwk;
+	generate(algorithm: Parameters<typeof Auth.SigningKey.generate>[0]): Promise<Auth.Jwk>;
+	public(key: Auth.Jwk): Auth.Jwk;
+	sign(key: Auth.Jwk, claims: Auth.ClaimsInput): Promise<string>;
+	verify(key: Auth.Jwk, token: string): Promise<Auth.Claims>;
+};
+const LegacyAuth = Auth as unknown as typeof Auth & { Key: LegacyKeyApi };
 if (command === "sign") {
-	// Each role is one prefix.
+	// Each role is one prefix. Use the directional API when running the checkout,
+	// and the released facade in the compatibility lane.
 	const [path, publish, subscribe] = args;
-	const key = Auth.Key.parse(readFileSync(path, "utf8"));
-	console.log(await Auth.Key.sign(key, { root: "compat", publish: [publish], subscribe: [subscribe] }));
+	const text = readFileSync(path, "utf8");
+	const claims = { root: "compat", publish: [publish], subscribe: [subscribe] };
+	if (hasDirectionalAuth) {
+		console.log(await (await Auth.Jwk.intoSigning(Auth.Jwk.parse(text))).sign(claims));
+	} else {
+		console.log(await LegacyAuth.Key.sign(LegacyAuth.Key.parse(text), claims));
+	}
 } else if (command === "generate") {
-	// A scoped key as this library writes one, and the public half it publishes. Current only.
+	// A scoped key as this library writes one, and the public half it publishes.
 	const [secret, published] = args;
 	const scope = { root: "compat", publish: ["video"], subscribe: [""] };
-	const key = Auth.Key.parse(JSON.stringify({ ...(await Auth.Key.generate("ES256")), scope }));
-	writeFileSync(secret, JSON.stringify(key));
-	writeFileSync(published, JSON.stringify(Auth.Key.public(key)));
+	if (hasDirectionalAuth) {
+		const key = (await Auth.SigningKey.generate("ES256")).withScope(scope);
+		writeFileSync(secret, JSON.stringify(key.toJwk()));
+		writeFileSync(published, JSON.stringify((await key.verifying()).toJwk()));
+	} else {
+		const key = LegacyAuth.Key.parse(JSON.stringify({ ...(await LegacyAuth.Key.generate("ES256")), scope }));
+		writeFileSync(secret, JSON.stringify(key));
+		writeFileSync(published, JSON.stringify(LegacyAuth.Key.public(key)));
+	}
 } else if (command === "verify") {
 	// The grant this release should read back, spelled as `sign` takes it, each role a
 	// comma-separated list.
 	const [path, token, publish, subscribe] = args;
-	const key = Auth.Key.parse(readFileSync(path, "utf8"));
-	const claims = await Auth.Key.verify(key, readFileSync(token, "utf8").trim());
+	const text = readFileSync(path, "utf8");
+	const claims = hasDirectionalAuth
+		? await (await Auth.Jwk.intoVerifying(Auth.Jwk.parse(text))).verify(readFileSync(token, "utf8").trim())
+		: await LegacyAuth.Key.verify(LegacyAuth.Key.parse(text), readFileSync(token, "utf8").trim());
 	if (
 		claims.root !== "compat" ||
 		JSON.stringify(claims.publish) !== JSON.stringify(publish.split(",")) ||
@@ -385,7 +410,7 @@ if (command === "sign") {
 	const connection = await connect({
 		url: new URL(args[0]),
 		publish: origin.consume(),
-		websocket: { enabled: false },
+		websocket: false,
 	});
 	// Stopped by the harness with SIGTERM: close, so the relay sees a close rather than timing it out.
 	process.once("SIGTERM", () => void connection.close());

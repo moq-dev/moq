@@ -32,21 +32,19 @@ your target devices and routes before setting a latency budget.
 ## Playback and DRM
 
 **MoQ** needs a player. [`@moq/net`](/lib/js/#browser-support) prefers WebTransport
-in Chrome, Edge, and recent Firefox. On Safari and iOS it uses
+in Chrome, Edge, and Firefox 153+. On Safari and iOS (17.4+) it uses
 [WebSocket](/concept/transport#websocket-fallback)
 because WebKit can stall long WebTransport sessions. A lost TCP packet can
 then delay every track on the socket.
 
 [`@moq/watch`](/lib/js/watch) requires a WebCodecs
 [`VideoDecoder`](https://developer.mozilla.org/en-US/docs/Web/API/VideoDecoder#browser_compatibility)
-for the video's codec. Safari and iOS gained that API in 16.4. On versions
-16.4 through 17.3, supply JavaScript polyfills for
-[`Promise.withResolvers`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/withResolvers#browser_compatibility)
-and [`AbortSignal.any`](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/any_static#browser_compatibility).
+for the video's codec and targets Safari/iOS 17.4+ (see [Browser support](/lib/js/#browser-support)).
 If `AudioDecoder` is missing, the player loads `@moq/libav` for Opus and AAC.
 
-Without `VideoDecoder`, serve [classic HLS](/bin/hls) with `moq export hls`,
-or build a native app with the [Swift SDK](/lib/swift/) on iOS 16+.
+Without `VideoDecoder` (or on older Apple devices), serve [classic HLS](/bin/hls)
+with `moq export hls`, or embed the native [C++](/lib/cpp/) / [C](/lib/c/) bindings
+(a maintenance-only [Swift SDK](/lib/swift/) also targets iOS 16+).
 The exporter needs a declared join interval and player-compatible codecs.
 It serves classic HLS playlists, or low-latency ones with `--low-latency`.
 

@@ -139,7 +139,7 @@ struct Recording {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_json::snapshot::Producer<hang::Catalog>,
 	sources: HashMap<String, Source>,
-	recorder: tokio::task::JoinHandle<moq_archive::Result<()>>,
+	recorder: tokio::task::JoinHandle<moq_archive::Result<moq_archive::producer::Summary>>,
 }
 
 impl Recording {
@@ -406,7 +406,8 @@ async fn segments_ended(count: u64, ended: bool) -> Recording {
 			for video in ["360p", "1080p"] {
 				recording.add(video, &[&[pts, pts + 1_000_000]]);
 			}
-			let audio: Vec<[u64; 1]> = (0..4).map(|i| [pts + i * 500_000]).collect();
+			// A lone frame with no end would mark a pause.
+			let audio: Vec<_> = (0..4).map(|i| [0, 250_000].map(|at| pts + i * 500_000 + at)).collect();
 			let audio: Vec<&[u64]> = audio.iter().map(|frames| &frames[..]).collect();
 			recording.add("audio", &audio);
 		}
@@ -495,11 +496,10 @@ async fn renditions_share_the_grid_and_segments_get_their_own_objects() {
 	assert_eq!(recording.gets(), Vec::<String>::new());
 }
 
-/// Default archive recordings with declared `GROUP_END` replay every segment complete, while
-/// default recordings lacking `GROUP_END` (and v3 skips) conservatively refuse unprovable slots
-/// as `EXT-X-GAP` rather than serving truncated media.
+/// Default archive recordings replay every segment complete, whether the source declared each
+/// `GROUP_END` or only skipped the keys between its groups.
 #[tokio::test(start_paused = true)]
-async fn default_archive_replays_group_end_segments_and_refuses_unended_holes() {
+async fn default_archive_replays_ended_and_skipped_segments() {
 	let ended = segments_ended(3, true).await.finish().await;
 	let unended = segments_ended(3, false).await.finish().await;
 
@@ -530,27 +530,28 @@ async fn default_archive_replays_group_end_segments_and_refuses_unended_holes() 
 				.await;
 		}
 		let c = project(&complete.rendition(kind, name).snapshot().segments);
-		let b = project(&bare.rendition(kind, name).snapshot().segments);
+		let mut b = project(&bare.rendition(kind, name).snapshot().segments);
 
 		assert_eq!(c.len(), 3, "{name} default archive with GROUP_END lists all segments");
 		assert!(
 			c.iter().all(|segment| !segment.4),
 			"{name} default archive replay is complete: {c:?}"
 		);
-		// Without GROUP_END or v3 skips, the inter-group holes after segments 0 and 1 cannot be
-		// proven empty, so neither segment 0 nor segment 1 is served as media.
-		assert!(
-			!b.iter().any(|segment| segment.0 < 2 && !segment.4),
-			"{name} unended archive without skips refuses unprovable segments: {b:?}"
-		);
-		for segment in 0..3 {
-			let media = complete
-				.rendition(kind, name)
-				.listed_segment(segment)
-				.await
-				.unwrap()
-				.unwrap();
-			assert_eq!(&media[4..8], b"moof");
+		// Nothing declares how long the last frame lasts, so only its segment may run shorter.
+		let last = b.last_mut().unwrap();
+		assert!(last.3 <= c[2].3, "{name}: {last:?}");
+		last.3 = c[2].3;
+		assert_eq!(b, c, "{name} stored skips prove the unended archive complete");
+		for replay in [&complete, &bare] {
+			for segment in 0..3 {
+				let media = replay
+					.rendition(kind, name)
+					.listed_segment(segment)
+					.await
+					.unwrap()
+					.unwrap();
+				assert_eq!(&media[4..8], b"moof");
+			}
 		}
 	}
 }

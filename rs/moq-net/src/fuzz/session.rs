@@ -957,11 +957,12 @@ impl poll::Session for Recorder {
 		None
 	}
 
-	fn send_datagram(
+	fn send_datagram_buf(
 		&self,
-		mut payload: Bytes,
+		payload: &mut dyn bytes::Buf,
 		options: poll::SendOptions<'_, poll::Ungrouped>,
 	) -> Result<(), Self::Error> {
+		let mut payload = payload.copy_to_bytes(payload.remaining());
 		log(&self.log).push(Action::Datagram { data: payload.to_vec() });
 		self.inner.send_datagram_buf(&mut payload, options)
 	}

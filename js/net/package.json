@@ -18,6 +18,9 @@
 		"url": "git+https://github.com/moq-dev/moq.git",
 		"directory": "js/net"
 	},
+	"engines": {
+		"node": ">=22.0.0"
+	},
 	"sideEffects": false,
 	"exports": {
 		".": "./src/index.ts",

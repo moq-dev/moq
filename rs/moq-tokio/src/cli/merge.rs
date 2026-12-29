@@ -12,6 +12,7 @@ use usage_rs::config::{
 
 #[cfg(doc)]
 use super::Deprecated;
+use super::Origins;
 
 /// Merge CLI, environment, and an optional TOML file with recorded provenance.
 ///
@@ -42,7 +43,7 @@ pub struct Merge<'a> {
 
 impl Merge<'_> {
 	/// Apply CLI, environment, file, and default precedence to `parsed`.
-	pub fn apply<T>(self, parsed: T) -> Result<(T, Resolved), String>
+	pub fn apply<T>(self, parsed: T) -> Result<(T, Origins), String>
 	where
 		T: Serialize + DeserializeOwned,
 	{
@@ -58,13 +59,13 @@ impl Merge<'_> {
 
 		// Only a file needs the TOML round trip, which refuses non-UTF-8 paths.
 		let Some(source) = self.file else {
-			return Ok((parsed, resolved));
+			return Ok((parsed, resolved.into()));
 		};
 		let occupied = occupied_keys(self.registry, &resolved);
 		let mut merged = toml::Value::try_from(&parsed).map_err(|err| err.to_string())?;
 		overlay_unoccupied(&mut merged, source.value, "", &occupied);
 		let config: T = merged.try_into().map_err(|err: toml::de::Error| err.to_string())?;
-		Ok((config, resolved))
+		Ok((config, resolved.into()))
 	}
 }
 
@@ -231,3 +232,6 @@ fn scalar_text(value: &toml::Value) -> String {
 		other => other.to_string(),
 	}
 }
+
+#[cfg(test)]
+mod test;

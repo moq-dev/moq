@@ -11,7 +11,8 @@
 //! What it sends is what the router would have, but coalesced: each route's latest offer,
 //! and each claimant's claims as of its latest floor. A route withdrawn and offered again
 //! is ended first, so the peer drops its copy as the router assumed. A claim that started
-//! and went while queued is never sent. Markers (`Edited`, `Synced`) are never moved:
+//! and went while queued is never sent, unless the peer held it until an edit dropped it: only
+//! its end tells the peer that it was not lost. Markers (`Edited`, `Synced`) are never moved:
 //! edits retire unsent snapshots, but surviving changes stay on their side of each marker.
 //! Within that, a closed session (`Dead`) goes
 //! before changes to routes it names, while they stand at the peer. Send each origin's complete delta
@@ -34,7 +35,7 @@ use crate::Path;
 use super::{Broadcast, Change, Claim, Msg, Output};
 use crate::route::{
 	Rev,
-	relay::{Clear, Edit, Hop, NodeName, Offer, Queued, precedence},
+	relay::{Clear, Edit, Held, Hop, NodeName, Offer, Queued, Reach, precedence},
 };
 
 /// How many changes later flushes may add to what waits as queued before the outbox
@@ -81,6 +82,8 @@ struct Wired {
 	/// A route reset implicitly withdraws all of these, including claims the
 	/// router no longer knows about when the peer catches up.
 	claims: BTreeSet<Broadcast>,
+	/// Those the peer was told have another way than the route, or none.
+	reach: BTreeMap<Broadcast, Reach>,
 	path: Arc<[Hop]>,
 	/// A closed session it names ended it at the peer, until the next offer.
 	ended: bool,
@@ -94,6 +97,9 @@ struct Epoch {
 	phase: Phase,
 	/// Closed sessions to name, each with its far end, in the order the router named them.
 	dead: VecDeque<(Hop, NodeName)>,
+	/// Claims an edit dropped that ended before the peer was sent them again. Each is
+	/// announced, then ended: `None` once it was.
+	parting: BTreeMap<Broadcast, Option<Claim>>,
 	/// Claims to announce.
 	arrive: BTreeMap<Broadcast, Arrive>,
 	/// Claims the peer holds that go, and why.
@@ -148,6 +154,8 @@ struct Origin {
 	/// The peer's copy of the claims starts empty before these: the route starts here.
 	fresh: bool,
 	claims: BTreeMap<Broadcast, Pending>,
+	/// What to tell of the ways to claims, once the peer holds these.
+	reach: BTreeMap<Broadcast, Reach>,
 	/// The newest floor queued, even when the changes cancel out.
 	floor: Option<Rev>,
 	/// When its newest claims message was queued.
@@ -165,6 +173,8 @@ struct Arrive {
 	claim: Claim,
 	/// The peer held the claim before this epoch.
 	held: bool,
+	/// The peer held the claim until an edit dropped it, and was not sent it since.
+	dropped: bool,
 	/// The claim's run as it was available, when it turned unavailable since: a neighbour
 	/// takes a run only once told it available, so that goes first.
 	taken: Option<Claim>,
@@ -176,6 +186,7 @@ impl Origin {
 			route,
 			fresh,
 			claims: BTreeMap::new(),
+			reach: BTreeMap::new(),
 			floor: None,
 			seq: 0,
 		}
@@ -184,6 +195,7 @@ impl Origin {
 	/// The peer drops its copy of the claims.
 	fn clear(&mut self) {
 		self.claims.clear();
+		self.reach.clear();
 		self.floor = None;
 		self.fresh = true;
 	}
@@ -191,6 +203,13 @@ impl Origin {
 	fn change(&mut self, broadcast: Broadcast, change: Change, existed: bool) {
 		let live = matches!(change, Change::Live(_));
 		let fresh = self.fresh;
+		if !live {
+			self.reach.remove(&broadcast);
+		} else if (self.claims.get(&broadcast)).is_some_and(|pending| !matches!(pending.change, Change::Live(_))) {
+			// It comes back before the peer hears that it went, and starts out with a way,
+			// whatever the peer was told.
+			self.reach.insert(broadcast.clone(), Reach::Open);
+		}
 		match self.claims.entry(broadcast) {
 			Entry::Vacant(entry) => {
 				let held = existed && !fresh;
@@ -210,7 +229,7 @@ impl Origin {
 
 	/// Whether it has nothing left to send.
 	fn idle(&self) -> bool {
-		matches!(self.route, Route::Same) && self.floor.is_none()
+		matches!(self.route, Route::Same) && self.floor.is_none() && self.reach.is_empty()
 	}
 }
 
@@ -225,6 +244,7 @@ impl Epoch {
 		self.origins.is_empty()
 			&& self.dead.is_empty()
 			&& !matches!(&self.phase, Phase::Ordered(order) if !order.is_empty())
+			&& self.parting.is_empty()
 			&& self.arrive.is_empty()
 			&& self.depart.is_empty()
 			&& self.replaced.is_empty()
@@ -243,16 +263,14 @@ impl Epoch {
 				self.phase = Phase::Ordered(self.order_origins(wire));
 			}
 		}
-		let live = |wire: &BTreeMap<NodeName, Wired>, named: &dyn Fn(&Hop) -> bool| {
-			(wire.values()).any(|wired| !wired.ended && wired.path.iter().any(named))
-		};
-		// Only a route still standing at the peer can witness a closed hop.
-		if let Phase::Ordered(order) = &mut self.phase {
-			while let Some(&Step::Dead(hop, far)) = order.last() {
-				order.pop();
-				if live(wire, &|named| *named == hop) {
-					return Some(Msg::Dead { hop, far });
-				}
+		// Each turn takes an origin off that has nothing left to say, which may bring a closed
+		// session up next.
+		loop {
+			if let Some(msg) = self.next_dead(wire) {
+				return Some(msg);
+			}
+			if !self.settle(wire) {
+				break;
 			}
 		}
 		if !self.origins.is_empty() {
@@ -260,7 +278,7 @@ impl Epoch {
 		}
 		// Freeze the scoped delta too. Repeated changes to one path must not
 		// indefinitely postpone the withdrawal of another.
-		if !self.depart.is_empty() || !self.arrive.is_empty() {
+		if !self.depart.is_empty() || !self.parting.is_empty() || !self.arrive.is_empty() {
 			self.phase = Phase::Announcing;
 		}
 		// Free every unrelated slot before starting replacements.
@@ -269,6 +287,20 @@ impl Epoch {
 				self.replaced.insert(broadcast, change);
 				continue;
 			}
+			return Some(Msg::Announce {
+				changes: vec![(broadcast, change)],
+			});
+		}
+		// Before the same claim starts again.
+		if let Some(mut parting) = self.parting.first_entry() {
+			let broadcast = parting.key().clone();
+			let change = match parting.get_mut().take() {
+				Some(claim) => Change::Live(claim),
+				None => {
+					parting.remove();
+					Change::Ended
+				}
+			};
 			return Some(Msg::Announce {
 				changes: vec![(broadcast, change)],
 			});
@@ -427,17 +459,68 @@ impl Epoch {
 		order
 	}
 
+	/// The closed session to name next. Only a route still standing at the peer can witness one.
+	fn next_dead(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Option<Msg> {
+		let Phase::Ordered(order) = &mut self.phase else {
+			return None;
+		};
+		while let Some(&Step::Dead(hop, far)) = order.last() {
+			order.pop();
+			if (wire.values()).any(|wired| !wired.ended && wired.path.contains(&hop)) {
+				return Some(Msg::Dead { hop, far });
+			}
+		}
+		None
+	}
+
+	/// The forwarding node whose route and claims go next.
+	fn upcoming(&self) -> Option<NodeName> {
+		match &self.phase {
+			Phase::Ordered(order) => match order.last()? {
+				Step::Origin(id) => Some(*id),
+				Step::Dead(..) => None,
+			},
+			_ => self.origins.first_key_value().map(|(id, _)| *id),
+		}
+	}
+
+	/// Once the claims of the origin that goes next were sent, forget what is left to tell of
+	/// the ways to them that the peer knows already, or that is of a claim it doesn't hold.
+	/// Whether that was all there was of the origin.
+	fn settle(&mut self, wire: &BTreeMap<NodeName, Wired>) -> bool {
+		let Some(id) = self.upcoming() else { return false };
+		let Some(origin) = self.origins.get_mut(&id) else {
+			return false;
+		};
+		if !matches!(origin.route, Route::Same) || origin.floor.is_some() {
+			return false;
+		}
+		let wired = wire.get(&id);
+		while let Some(first) = origin.reach.first_entry() {
+			let news = wired.is_some_and(|wired| {
+				let was = wired.reach.get(first.key()).copied().unwrap_or(Reach::Open);
+				was != *first.get() && wired.claims.contains(first.key())
+			});
+			if news {
+				return false;
+			}
+			first.remove();
+		}
+		self.finish(id);
+		true
+	}
+
+	/// Nothing is left to say of this origin.
+	fn finish(&mut self, id: NodeName) {
+		self.origins.remove(&id);
+		if let Phase::Ordered(order) = &mut self.phase {
+			order.pop();
+		}
+	}
+
 	/// Keep a reset's withdrawal, new offer and snapshot together in dependency order.
 	fn next_origin(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Msg {
-		let id = match &self.phase {
-			Phase::Ordered(order) => {
-				let Some(Step::Origin(id)) = order.last() else {
-					unreachable!("scheduled origin")
-				};
-				*id
-			}
-			_ => *self.origins.first_key_value().expect("one origin").0,
-		};
+		let id = self.upcoming().expect("a scheduled origin");
 		let origin = self.origins.get_mut(&id).expect("pending origin");
 		let msg = match std::mem::take(&mut origin.route) {
 			Route::Reset(offer) if wire.contains_key(&id) => {
@@ -455,6 +538,14 @@ impl Epoch {
 				origin: id,
 				offer: None,
 			},
+			Route::Same if origin.floor.is_none() => {
+				let (broadcast, reach) = origin.reach.pop_first().expect("a way to tell of");
+				Msg::Reach {
+					origin: id,
+					broadcast,
+					reach,
+				}
+			}
 			Route::Same => {
 				// A receiver charges Starts immediately but applies the delta only
 				// at its floor. Release slots first, even for a lower-sorting Start.
@@ -471,10 +562,7 @@ impl Epoch {
 			}
 		};
 		if origin.idle() {
-			self.origins.remove(&id);
-			if let Phase::Ordered(order) = &mut self.phase {
-				order.pop();
-			}
+			self.finish(id);
 		}
 		msg
 	}
@@ -586,6 +674,17 @@ impl Outbox {
 					pending.change(broadcast, change, existed.at(index));
 				}
 			}
+			Msg::Reach {
+				origin,
+				broadcast,
+				reach,
+			} => {
+				let epoch = self.open();
+				let pending = (epoch.origins.entry(origin)).or_insert_with(|| Origin::new(Route::Same, false));
+				if !matches!(pending.route, Route::End) {
+					pending.reach.insert(broadcast, reach);
+				}
+			}
 			Msg::Dead { hop, far } => {
 				// Only a route the peer holds by the time it is sent can be named: a route
 				// still queued in this epoch goes after it.
@@ -611,8 +710,9 @@ impl Outbox {
 			Msg::Drain { .. } => {}
 			Msg::Announce { changes } => {
 				let epoch = self.open();
+				let dropped = matches!(existed, Held::Dropped);
 				for (index, (broadcast, change)) in changes.into_iter().enumerate() {
-					epoch.announce(broadcast, change, existed.at(index));
+					epoch.announce(broadcast, change, existed.at(index), dropped);
 				}
 			}
 		}
@@ -629,6 +729,12 @@ impl Outbox {
 		// A later epoch may withdraw a start retired here. Only the first
 		// withdrawal of a claim already sent has an observer.
 		let mut absent = BTreeSet::new();
+		// A claim an earlier edit dropped, started again and ended since, is still told both.
+		let ended: BTreeSet<Broadcast> = (self.epochs.iter())
+			.flat_map(|epoch| epoch.depart.iter().chain(&epoch.replaced))
+			.filter(|(_, change)| matches!(change, Change::Ended))
+			.map(|(key, _)| key.clone())
+			.collect();
 		for mut epoch in std::mem::take(&mut self.epochs) {
 			if let Some(paths) = &removed {
 				let removed = |(path, _): &Broadcast| crate::route::within_any(path, paths);
@@ -636,7 +742,7 @@ impl Outbox {
 				epoch.depart.retain(&mut keep);
 				epoch.replaced.retain(keep);
 				epoch.arrive.retain(|key, arrival| {
-					if !removed(key) {
+					if !removed(key) || (arrival.dropped && ended.contains(key)) {
 						return true;
 					}
 					if !arrival.held {
@@ -754,6 +860,7 @@ impl Outbox {
 				let path = offer.path.clone();
 				let wired = self.wire.entry(*origin).or_insert_with(|| Wired {
 					claims: BTreeSet::new(),
+					reach: BTreeMap::new(),
 					path: path.clone(),
 					ended: false,
 				});
@@ -767,8 +874,21 @@ impl Outbox {
 							wired.claims.insert(key.clone());
 						} else {
 							wired.claims.remove(key);
+							wired.reach.remove(key);
 						}
 					}
+				}
+			}
+			Msg::Reach {
+				origin,
+				broadcast,
+				reach,
+			} => {
+				if let Some(wired) = self.wire.get_mut(origin) {
+					match reach {
+						Reach::Open => wired.reach.remove(broadcast),
+						_ => wired.reach.insert(broadcast.clone(), *reach),
+					};
 				}
 			}
 			Msg::Route { origin, offer: None } => _ = self.wire.remove(origin),
@@ -797,9 +917,14 @@ impl Outbox {
 	#[cfg(test)]
 	pub fn pending(&self) -> usize {
 		let epoch = |epoch: &Epoch| {
-			let origins: usize = epoch.origins.values().map(|origin| 1 + origin.claims.len()).sum();
+			let origins = epoch
+				.origins
+				.values()
+				.map(|origin| 1 + origin.claims.len() + origin.reach.len());
+			let origins: usize = origins.sum();
 			origins
 				+ epoch.dead.len()
+				+ epoch.parting.len()
 				+ epoch.arrive.len()
 				+ epoch.depart.len()
 				+ epoch.replaced.len()
@@ -818,12 +943,15 @@ fn weight(msg: &Msg) -> usize {
 }
 
 impl Epoch {
-	fn announce(&mut self, broadcast: Broadcast, change: Change, existed: bool) {
+	/// With `existed`, the peer held the claim before it, and with `dropped`, until an edit
+	/// dropped it.
+	fn announce(&mut self, broadcast: Broadcast, change: Change, existed: bool, dropped: bool) {
 		match change {
 			Change::Live(claim) => {
 				let was = self.arrive.remove(&broadcast);
 				// A held claim's withdrawal must precede its restart, even at the same path.
 				let held = self.depart.contains_key(&broadcast) || was.as_ref().map_or(existed, |was| was.held);
+				let dropped = dropped || was.as_ref().is_some_and(|was| was.dropped);
 				// The run as it was available, if this turns it unavailable.
 				let run = |was: &Claim| precedence(&was.item) == precedence(&claim.item);
 				let taken = (was.filter(|_| claim.unavailable))
@@ -832,10 +960,21 @@ impl Epoch {
 						true => was.taken,
 					})
 					.filter(run);
-				self.arrive.insert(broadcast, Arrive { claim, held, taken });
+				let arrive = Arrive {
+					claim,
+					held,
+					dropped,
+					taken,
+				};
+				self.arrive.insert(broadcast, arrive);
 			}
 			gone => {
 				let held = match self.arrive.remove(&broadcast) {
+					// Only its end says that it was not lost.
+					Some(was) if was.dropped && !was.held && matches!(gone, Change::Ended) => {
+						self.parting.insert(broadcast, Some(was.taken.unwrap_or(was.claim)));
+						return;
+					}
 					Some(was) => was.held,
 					None => existed || self.depart.contains_key(&broadcast),
 				};

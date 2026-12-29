@@ -17,6 +17,17 @@ test("counts per rendition of each catalog broadcast, omitting zeros", () => {
 	expect(tally.report(Path.from("unknown.hang"))).toEqual({});
 });
 
+test("keeps local audio corrections per rendition without adding them to wire feedback", () => {
+	const tally = new Tally();
+	tally.correction(live, { skips: 2, trimmedMs: 12.5 });
+	tally.correction({ ...live, id: "other" }, { acceleratedMs: 4 });
+	expect(tally.report(live.path)).toEqual({ video: {}, other: {} });
+	expect(tally.corrections(live.path)).toEqual({
+		video: { skips: 2, trimmedMs: 12.5, acceleratedMs: 0 },
+		other: { skips: 0, trimmedMs: 0, acceleratedMs: 4 },
+	});
+});
+
 test("a rendition named __proto__ is reported as its own ID", () => {
 	const tally = new Tally();
 	tally.count({ ...live, id: "__proto__" }, { frames: 1 });

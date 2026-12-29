@@ -7,7 +7,6 @@
  * @module
  */
 
-import type * as z from "zod/mini";
 import * as audio from "./audio.ts";
 import * as thumbnail from "./thumbnail.ts";
 import * as video from "./video.ts";
@@ -19,8 +18,8 @@ export * as Opus from "./opus.ts";
 
 /** Audio quality ordering. */
 export const Audio = { ranked: audio.ranked };
-/** The catalog audio section. */
-export type Audio = z.infer<typeof audio.AudioSchema>;
+/** The catalog audio section. @reexport */
+export type Audio = audio.Audio;
 /**
  * Video quality ordering, the orientation a rendition is shown in, and the bitrate a rendition
  * declares or typically costs for its size.
@@ -31,8 +30,8 @@ export const Video = {
 	expectedBitrate: video.expectedBitrate,
 	typicalBitrate: video.typicalBitrate,
 };
-/** The catalog video section. */
-export type Video = z.infer<typeof video.VideoSchema>;
+/** The catalog video section. @reexport */
+export type Video = video.Video;
 /** Which way a picture or viewport is longer. */
 export const Orientation = { of: video.orientationOf };
 /** Which side of a picture or viewport is longer. */
@@ -57,8 +56,8 @@ export * from "./stats.ts";
 export * from "./text.ts";
 /** Choosing the still to show. */
 export const Thumbnail = { select: thumbnail.select };
-/** The catalog's still image section. */
-export type Thumbnail = z.infer<typeof thumbnail.ThumbnailSchema>;
+/** The catalog's still image section. @reexport */
+export type Thumbnail = thumbnail.Thumbnail;
 export type { Box as ThumbnailBox, ThumbnailConfig } from "./thumbnail.ts";
 export { ThumbnailConfigSchema, ThumbnailSchema } from "./thumbnail.ts";
 export * from "./timeline.ts";

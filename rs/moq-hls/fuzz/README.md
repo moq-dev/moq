@@ -5,9 +5,9 @@ Coverage-guided fuzzing of both gateways:
 - `playlist`: the HLS importer on a source outside the relay: the master and media playlists,
   their byte ranges and init maps, and the fMP4 segments they list, over two passes of a live
   import.
-- `hls_export`: the HLS and DASH export of a hostile publisher's broadcast: its catalog, media
+- `hls_export`: the HLS export of a hostile publisher's broadcast: its catalog, media
   timestamps at any of four timescales, and a root clock up to the end of the wall clock's range,
-  read back as playlists, a manifest, and recorded segments while it publishes and after it ends.
+  read back as playlists and recorded segments while it publishes and after it ends.
 - `hls_media`: a media playlist rendered from arbitrary segments: durations, gaps,
   discontinuities, reconfigured inits, a request's query, and program date times up to the end
   of the wall clock's range.

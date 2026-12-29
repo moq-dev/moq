@@ -24,7 +24,8 @@ Native audio capture, processing, encoding/decoding, mixing, and synchronized pl
 
 ```bash
 cargo add moq-audio --features capture,playback   # Linux requires libasound headers
-cargo add moq-audio --features filter,pipewire    # optional capture filters & Linux PipeWire
+cargo add moq-audio --features filter,pipewire    # optional filters & Linux PipeWire
+cargo add moq-audio --features filter,pulseaudio  # optional filters & Linux PulseAudio
 ```
 
 Pair with [`moq-video`](/lib/rs/moq-video). API: [docs.rs/moq-audio](https://docs.rs/moq-audio).

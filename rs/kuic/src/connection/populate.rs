@@ -13,7 +13,7 @@ use super::{
 	receive_timestamps,
 	route::{Paths, Route},
 	spaces::{NumberSpace, ThinRetransmits},
-	stats::FrameStats,
+	stats::FrameCounters,
 	streams::StreamsState,
 };
 use crate::{
@@ -703,7 +703,7 @@ impl<R: Route> Conn<R> {
 		sent: &mut SentFrames,
 		space: &mut NumberSpace,
 		buf: &mut Vec<u8>,
-		stats: &mut FrameStats,
+		stats: &mut FrameCounters,
 		max_size: usize,
 		reserve: usize,
 		trim: bool,

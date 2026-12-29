@@ -54,10 +54,11 @@ impl Listening {
 			"ts",
 		])
 		.unwrap();
-		let mut listen = cli.moq.server_config();
+		let mut server = moq_tokio::server::Config::default();
+		server.listen = cli.moq.server_config();
 		// As with a third-party peer, which announces unasked.
-		listen.decline_solicit = version.is_some();
-		let listener = listen.init_streams().unwrap().listen().await.unwrap();
+		server.decline_solicit = version.is_some();
+		let listener = server.init_streams().unwrap().listen().await.unwrap();
 		let addr = listener.tcp_local_addr().unwrap();
 		let (cluster, driver) = moq_relay::cluster::Cluster::new(Default::default()).unwrap();
 		tokio::spawn(driver.run());
@@ -88,13 +89,13 @@ impl Listening {
 		let origin = moq_tokio::origin::spawn();
 		let consumer = origin.consume();
 		let publisher = moq_tokio::origin::spawn();
-		let mut client = moq_tokio::connect::Config::default();
+		let mut client = moq_tokio::client::Config::default();
 		// Only the listener's deadline may end the undecided admission.
-		client.timeout = Some(moq_tokio::cli::Bound::NONE);
+		client.connect.timeout = Some(moq_tokio::cli::Bound::NONE);
+		client.connect.version = version.into_iter().map(|version| version.parse().unwrap()).collect();
 		client.decline_solicit = version.is_some();
-		client.version = version.into_iter().map(|version| version.parse().unwrap()).collect();
 		let client = client
-			.init(Default::default())
+			.init()
 			.unwrap()
 			.with_subscriber(origin)
 			.with_publisher(publisher.consume())

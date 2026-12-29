@@ -1,6 +1,6 @@
 //! WebTransport over the QUIC [`driver`](crate::quic::driver).
 //!
-//! Public only with the `test-support` feature, for tests and benches: it can change in any
+//! Public only with the `_test` feature, for tests and benches: it can change in any
 //! release. MoQ sessions reach it through `connect` and `listen`.
 //!
 //! WebTransport is a protocol for client-server communication over QUIC.

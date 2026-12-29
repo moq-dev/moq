@@ -15,12 +15,12 @@ A recorder follows announcements under a prefix, discovers each broadcast's trac
 
 - **One prefix per stream identity**: store each publisher run under its own prefix (`moq export archive` uses `<broadcast>/@<token>` automatically). Restarting an interrupted recorder on the same stream identity resumes where it left off, though a prefix finished with an `.end` marker records nothing more; never append a new stream run onto an old prefix.
 - **Stream tracks only**: unreliable datagram tracks are live-only and not recorded. Referenced sibling broadcasts (catalog `include`) must be recorded separately.
-- **Optional DVR pruning**: configure a retention window (`--retention 1h`) to delete old objects continuously while recording, or use bucket lifecycle rules for cold expiry.
-- **Conditional create**: writes use `If-None-Match: *` by default so two recorders cannot corrupt the same prefix (stores without conditional PUT, such as Backblaze B2, require `producer::Config::exclusive` in Rust).
+- **Optional DVR pruning**: configure a retention window (`--retention 1h`) to delete old objects continuously while recording, or use bucket lifecycle rules for cold expiry (when using lifecycle rules on long recordings, configure `moq_archive::producer::Config::info_refresh` well below the lifecycle window so each track's `.info` object is rewritten periodically; this is best-effort because expiry order is not guaranteed and a crash can leave `.info` behind by up to one interval, causing consumers to skip the track if `.info` expires first).
+- **Conditional create**: writes use `If-None-Match: *` by default so two recorders cannot corrupt the same prefix (stores without conditional PUT, such as Backblaze B2, require `moq_archive::producer::Config::exclusive` in Rust).
 
 ## Serve from a host
 
-`moq import archive` (or `archive::Consumer`) republishes a stored prefix as a live broadcast under a new identity. Relays route it like any other broadcast; they never query object storage directly.
+`moq import archive` (or `moq_archive::Consumer`) republishes a stored prefix as a live broadcast under a new identity. Relays route it like any other broadcast; they never query object storage directly.
 
 - Each track starts live at its newest stored group (following a still-growing recording until it ends, listing the store only while something reads it; a track that never recorded its own end then ends just past its newest stored group) and serves any older group on demand by time or group start with no `max_age` expiry.
 - Readers cost only what they read: opening an archive downloads no media, a metadata-only reader downloads the small table at the front of each object, and a payload reader downloads the groups it asks for, plus the table of the track's newest object. A fetch limited to a group's first frames downloads only those, except of the newest group, which is always read whole.

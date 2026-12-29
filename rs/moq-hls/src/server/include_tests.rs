@@ -11,7 +11,8 @@ use tower::ServiceExt;
 use super::{Config, READY_TIMEOUT, Server};
 use crate::export::{Broadcaster, Kind, Rendition, include::Lookup, token};
 
-/// `room/live`, whose catalog includes `room/ladder` as `rung/a`.
+/// `room/live`, whose catalog includes `room/ladder` as `rung/a`, which URLs name
+/// `2f4df9f94e9b901f`.
 struct Room {
 	origin: moq_net::origin::Producer,
 	root: Identity,
@@ -44,13 +45,13 @@ impl Room {
 	}
 
 	fn server(&self) -> Server {
-		Server::new(self.origin.consume(), Config::default())
+		Server::spawned(self.origin.consume(), Config::default())
 	}
 
 	/// `resource` of the included video.
 	fn uri(&self, resource: &str) -> String {
 		format!(
-			"/room/live/@{}/include/rung%2Fa/video/same/@{}/{resource}",
+			"/room/live/@{}/include/2f4df9f94e9b901f/video/same/@{}/{resource}",
 			token(&self.root),
 			token(&self.child)
 		)
@@ -66,7 +67,7 @@ async fn listed(
 	name: &str,
 ) -> std::sync::Arc<Rendition> {
 	let at = crate::export::Include {
-		id: id.into(),
+		hash: crate::export::Include::hash(id),
 		token: token(identity).to_string(),
 	};
 	match broadcaster.include(&at, kind, name).await.unwrap() {
@@ -143,25 +144,32 @@ fn announce(origin: &moq_net::origin::Producer, path: &str, identity: &Identity)
 
 pub(super) fn frames(track: &track::Producer, first: u64) {
 	for sequence in first..first + 3 {
-		// Keyed by its first frame's pts.
-		let timestamp = Timestamp::from_secs(sequence * 2).unwrap();
-		let mut buf = bytes::BytesMut::new();
-		hang::container::Frame {
-			timestamp,
-			payload: bytes::Bytes::from_static(if track.name() == "audio" {
-				&[0xf8, 0xff, 0xfe]
-			} else {
-				&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]
-			}),
-		}
-		.encode(&mut buf)
-		.unwrap();
-		track
-			.append_group(Frame::new(timestamp, buf.freeze()))
-			.unwrap()
-			.finish()
-			.unwrap();
+		finish(open_group(track, sequence), sequence);
 	}
+}
+
+/// Publish the group holding the frame of the 2 s segment `sequence`.
+fn open_group(track: &track::Producer, sequence: u64) -> moq_net::group::Producer {
+	// Keyed by its first frame's pts.
+	let timestamp = Timestamp::from_secs(sequence * 2).unwrap();
+	let mut buf = bytes::BytesMut::new();
+	hang::container::Frame {
+		timestamp,
+		payload: bytes::Bytes::from_static(if track.name() == "audio" {
+			&[0xf8, 0xff, 0xfe]
+		} else {
+			&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]
+		}),
+	}
+	.encode(&mut buf)
+	.unwrap();
+	track.append_group(Frame::new(timestamp, buf.freeze())).unwrap()
+}
+
+/// End the group of [`open_group`] `sequence` after a second of media: with no end stated, audio's
+/// one frame would mark a pause.
+fn finish(group: moq_net::group::Producer, sequence: u64) {
+	group.finish_at((sequence * 2 + 1) * 1_000_000).unwrap();
 }
 
 /// Move the included video, now 640 wide, onto a new track.
@@ -234,7 +242,7 @@ async fn the_first_master_waits_for_the_included_catalog_without_demanding_media
 	let parent = publish(&origin, "room/live", &root, &value);
 	frames(&parent.video, 0);
 	let mut child = announce(&origin, "room/ladder", &Identity::random());
-	let server = Server::new(origin.consume(), Config::default());
+	let server = Server::spawned(origin.consume(), Config::default());
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	broadcaster.ready().await;
 	let mut demand = child.catalog.demand();
@@ -248,7 +256,7 @@ async fn the_first_master_waits_for_the_included_catalog_without_demanding_media
 	})
 	.await;
 	assert!(body.contains(&format!("@{}/video/same/", token(&root))), "{body}");
-	assert!(body.contains("include/rung%2Fa/video/same/"), "{body}");
+	assert!(body.contains("include/2f4df9f94e9b901f/video/same/"), "{body}");
 	assert!(!child.video.demand().wanted());
 	assert!(!child.audio.demand().wanted());
 }
@@ -277,8 +285,8 @@ async fn the_first_master_waits_for_every_included_binding() {
 		binding.serve(broadcast::Info::new().produce());
 	})
 	.await;
-	assert!(body.contains("include/first/video/same/"), "{body}");
-	assert!(body.contains("include/rung%2Fa/video/same/"), "{body}");
+	assert!(body.contains("include/a7937b64b8caa58f/video/same/"), "{body}");
+	assert!(body.contains("include/2f4df9f94e9b901f/video/same/"), "{body}");
 }
 
 /// An include that settled before is waited on again once its catalog adds an unresolved rung.
@@ -295,7 +303,7 @@ async fn a_later_master_waits_for_a_rung_an_include_added() {
 	let server = room.server();
 	let (status, body) = request(&server, "/room/live/master.m3u8").await;
 	assert_eq!(status, StatusCode::OK, "{body}");
-	assert!(body.contains("include/rung%2Fa/video/same/"), "{body}");
+	assert!(body.contains("include/2f4df9f94e9b901f/video/same/"), "{body}");
 
 	let mut added = value.video.renditions["same"].clone();
 	added.broadcast = Some(Relative::new("./other").unwrap());
@@ -306,7 +314,7 @@ async fn a_later_master_waits_for_a_rung_an_include_added() {
 		binding.serve(broadcast::Info::new().produce());
 	})
 	.await;
-	assert!(body.contains("include/rung%2Fa/video/added/"), "{body}");
+	assert!(body.contains("include/2f4df9f94e9b901f/video/added/"), "{body}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -316,7 +324,7 @@ async fn a_denied_include_does_not_cut_short_the_wait_for_the_parents_interval()
 	value.audio.renditions.clear();
 	value.sync.interval = None;
 	let mut parent = publish(&origin, "room/live", &Identity::random(), &value);
-	let server = Server::new(scoped(&origin, &["room/live"]), Default::default());
+	let server = Server::spawned(scoped(&origin, &["room/live"]), Default::default());
 	let _broadcaster = server.broadcaster("room/live").await.unwrap();
 	let mut demand = parent.video.demand();
 	wanted(&mut demand).await;
@@ -344,7 +352,7 @@ async fn an_include_does_not_hide_the_parents_first_variants() {
 	})
 	.await;
 	assert!(body.contains(&format!("@{root_url}/video/same/media.m3u8")));
-	assert!(body.contains(&format!("include/rung%2Fa/video/same/@{child_url}/media.m3u8")));
+	assert!(body.contains(&format!("include/2f4df9f94e9b901f/video/same/@{child_url}/media.m3u8")));
 }
 
 #[tokio::test(start_paused = true)]
@@ -378,7 +386,7 @@ async fn a_finished_parent_catalog_keeps_its_includes() {
 	let parent = room.live();
 	let _include = room.ladder(&catalog());
 	let server = room.server();
-	let listed = format!("include/rung%2Fa/video/same/@{child_url}");
+	let listed = format!("include/2f4df9f94e9b901f/video/same/@{child_url}");
 	master(&server, &listed, true).await;
 	// A clean end freezes the final catalog, entries included.
 	let _finished = parent.catalog.finish().unwrap();
@@ -488,9 +496,9 @@ async fn idle_release_keeps_an_ended_playlists_inherited_segments() {
 	assert!(rendition.pinned());
 }
 
-// An include's first encode has no deadline, but its last segment's cut does.
+// An include's first encode has no deadline, but its final playlist waits for nothing.
 #[tokio::test(start_paused = true)]
-async fn an_ended_include_does_not_wait_forever_for_its_last_cut() {
+async fn an_ended_include_answers_its_final_playlist_at_once() {
 	let room = Room::new();
 	let (root_url, child_url) = (token(&room.root), token(&room.child));
 	let _parent = room.parent(&parent_catalog());
@@ -499,8 +507,8 @@ async fn an_ended_include_does_not_wait_forever_for_its_last_cut() {
 		low_latency: true,
 		..Default::default()
 	};
-	let server = Server::new(room.origin.consume(), config);
-	let prefix = format!("@{root_url}/include/rung%2Fa/video/same/@{child_url}");
+	let server = Server::spawned(room.origin.consume(), config);
+	let prefix = format!("@{root_url}/include/2f4df9f94e9b901f/video/same/@{child_url}");
 	master(&server, &prefix, true).await;
 	frames(&include.video, 0);
 	let uri = format!("/room/live/{prefix}/media.m3u8");
@@ -509,7 +517,6 @@ async fn an_ended_include_does_not_wait_forever_for_its_last_cut() {
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	let rendition = listed(&broadcaster, "rung/a", &room.child, Kind::Video, "same").await;
 	let _demand = rendition.request(true);
-	rendition.stall_cuts();
 	rendition.end();
 	rendition.close();
 	let (status, playlist) = kio::clock::timeout(READY_TIMEOUT, request(&server, &uri))
@@ -532,8 +539,8 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 		low_latency: true,
 		..Default::default()
 	};
-	let server = Server::new(room.origin.consume(), config);
-	let prefix = format!("@{root_url}/include/rung%2Fa");
+	let server = Server::spawned(room.origin.consume(), config);
+	let prefix = format!("@{root_url}/include/2f4df9f94e9b901f");
 	let listed = master(&server, &prefix, true).await;
 	assert!(listed.contains(&format!("@{root_url}/video/same/media.m3u8?jwt=viewer")));
 	assert!(listed.contains(&format!("{prefix}/video/same/@{child_url}/media.m3u8?jwt=viewer")));
@@ -545,7 +552,7 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	let root_media = format!("/room/live/@{root_url}/video/same/media.m3u8?jwt=viewer&_HLS_skip=YES");
 	let (status, root_playlist) = request(&server, &root_media).await;
 	assert_eq!(status, StatusCode::OK, "{root_playlist}");
-	assert!(!root_playlist.contains("RENDITION-REPORT"));
+	assert!(root_playlist.contains("RENDITION-REPORT"));
 	assert!(!include.video.demand().wanted());
 	assert!(!include.audio.demand().wanted());
 
@@ -607,8 +614,7 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	assert_eq!(status, StatusCode::OK);
 	assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:3"), "{playlist}");
 	assert!(!include.audio.demand().wanted());
-	// Neither the DASH manifest nor the recorder cursor expands the include.
-	assert!(!request(&server, "/room/live/manifest.mpd").await.1.contains("include"));
+	// The recorder cursor does not expand the include.
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	let mut recorder = broadcaster.renditions();
 	for _ in 0..2 {
@@ -617,6 +623,43 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	assert!(futures_util::poll!(Box::pin(recorder.next()).as_mut()).is_pending());
 	drop((broadcaster, server));
 	while demand.wanted_changed().await.unwrap() {}
+}
+
+/// A rendition released while idle waits for its new backlog as it did for its first.
+#[tokio::test(start_paused = true)]
+async fn a_resumed_playlist_lists_the_whole_backlog() {
+	let room = Room::new();
+	let _parent = room.live();
+	let include = room.ladder(&catalog());
+	let server = room.server();
+	master(
+		&server,
+		&format!("@{}/include/2f4df9f94e9b901f", token(&room.root)),
+		true,
+	)
+	.await;
+	let uri = room.uri("media.m3u8");
+	frames(&include.video, 0);
+	let (status, playlist) = request(&server, &uri).await;
+	assert_eq!(status, StatusCode::OK, "{playlist}");
+	let mut demand = include.video.demand();
+	wanted(&mut demand).await;
+	kio::clock::sleep(Duration::from_secs(21)).await;
+	while demand.wanted_changed().await.unwrap() {}
+
+	frames(&include.video, 3);
+	let open = open_group(&include.video, 6);
+	frames(&include.video, 7);
+	let mut resumed = Box::pin(request(&server, &uri));
+	assert!(
+		kio::clock::timeout(READY_TIMEOUT / 5, resumed.as_mut()).await.is_err(),
+		"answered from part of the backlog"
+	);
+	finish(open, 6);
+	let (status, playlist) = resumed.await;
+	assert_eq!(status, StatusCode::OK, "{playlist}");
+	assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:3\n"), "{playlist}");
+	assert_eq!(playlist.matches("\nseg/").count(), 6, "{playlist}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -636,18 +679,18 @@ async fn a_late_identity_replaces_an_include_entry() {
 	// A cold lookup for a specific identity still waits for its first announcement.
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	let at = crate::export::Include {
-		id: "rung/a".into(),
+		hash: crate::export::Include::hash("rung/a"),
 		token: first_url.to_string(),
 	};
 	let mut lookup = std::pin::pin!(broadcaster.include(&at, Kind::Video, "same"));
 	assert!(futures_util::poll!(&mut lookup).is_pending());
 	let old = publish(&room.origin, "room/ladder", &first, &catalog());
 	assert!(matches!(lookup.await.unwrap(), Lookup::Found(_)));
-	let old_uri = format!("include/rung%2Fa/video/same/@{first_url}");
+	let old_uri = format!("include/2f4df9f94e9b901f/video/same/@{first_url}");
 	master(&server, &old_uri, true).await;
 	assert!(!old.video.demand().wanted());
 	let new = publish(&room.origin, "room/ladder", &second, &catalog());
-	let new_uri = format!("include/rung%2Fa/video/same/@{second_url}");
+	let new_uri = format!("include/2f4df9f94e9b901f/video/same/@{second_url}");
 	let listed = master(&server, &new_uri, true).await;
 	assert!(!listed.contains(&old_uri));
 	assert!(!new.video.demand().wanted());
@@ -658,7 +701,7 @@ async fn a_late_identity_replaces_an_include_entry() {
 	assert_eq!(
 		request(
 			&server,
-			&format!("/room/live/@{root_url}/include/rung%2Fa/video/missing/@{second_url}/media.m3u8")
+			&format!("/room/live/@{root_url}/include/2f4df9f94e9b901f/video/missing/@{second_url}/media.m3u8")
 		)
 		.await,
 		(StatusCode::NOT_FOUND, "unknown rendition".into())
@@ -666,7 +709,7 @@ async fn a_late_identity_replaces_an_include_entry() {
 	assert_eq!(
 		request(
 			&server,
-			&format!("/room/live/@{root_url}/include/missing/video/same/@{second_url}/media.m3u8")
+			&format!("/room/live/@{root_url}/include/rung%2Fa/video/same/@{second_url}/media.m3u8")
 		)
 		.await,
 		(StatusCode::NOT_FOUND, "unknown rendition".into())
@@ -690,7 +733,7 @@ async fn includes_take_the_roots_grid_and_denied_ones_are_not_advertised() {
 	let include = room.ladder(&value);
 	let server = room.server();
 	master(&server, "include/", true).await;
-	let denied = Server::new(scoped(&room.origin, &["room/live"]), Default::default());
+	let denied = Server::spawned(scoped(&room.origin, &["room/live"]), Default::default());
 	master(&denied, "include/", false).await;
 	for (viewer, expected) in [(&server, vec![&room.child, &room.root]), (&denied, vec![&room.root])] {
 		let broadcaster = viewer.broadcaster("room/live").await.unwrap();
@@ -746,7 +789,12 @@ async fn a_refused_include_is_listed_once_announced() {
 	);
 	drop(claim);
 	let _include = room.ladder(&catalog());
-	master(&server, &format!("include/rung%2Fa/video/same/@{child_url}"), true).await;
+	master(
+		&server,
+		&format!("include/2f4df9f94e9b901f/video/same/@{child_url}"),
+		true,
+	)
+	.await;
 }
 
 /// A consumer of `origin` reaching only `prefixes`.
@@ -777,10 +825,10 @@ async fn references_resolve_beyond_what_is_served() {
 		references: Some(room.origin.consume()),
 		..Default::default()
 	};
-	let server = Server::new(scoped(&room.origin, &["room/live"]), config);
+	let server = Server::spawned(scoped(&room.origin, &["room/live"]), config);
 
 	let listed = master(&server, "/video/same/media.m3u8", true).await;
-	assert!(listed.contains("include/rung%2Fa/video/same/"), "{listed}");
+	assert!(listed.contains("include/2f4df9f94e9b901f/video/same/"), "{listed}");
 	let media = (listed.lines())
 		.find(|line| line.contains("/video/same/") && !line.contains("include/"))
 		.unwrap_or_else(|| panic!("the referenced rendition is not listed: {listed}"));
@@ -814,7 +862,7 @@ async fn references_beyond_the_grant_are_refused() {
 		references: Some(scoped(&room.origin, &["room/live", "other"])),
 		..Default::default()
 	};
-	let server = Server::new(scoped(&room.origin, &["room/live"]), config);
+	let server = Server::spawned(scoped(&room.origin, &["room/live"]), config);
 
 	let (status, body) = request(&server, "/room/live/master.m3u8").await;
 	assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
@@ -843,15 +891,13 @@ async fn an_unannounced_reference_holds_nothing_up() {
 	value.video.renditions.insert("remote".into(), remote);
 	let parent = publish(&origin, "room/live", &Identity::random(), &value);
 	frames(&parent.video, 0);
-	let server = Server::new(origin.consume(), Config::default());
+	let server = Server::spawned(origin.consume(), Config::default());
 
-	for listing in ["master.m3u8", "manifest.mpd"] {
-		let start = kio::clock::now();
-		let (status, body) = request(&server, &format!("/room/live/{listing}")).await;
-		assert_eq!(status, StatusCode::OK, "{listing}: {body}");
-		assert!(body.contains("same") && !body.contains("remote"), "{listing}: {body}");
-		assert!(start.elapsed() < READY_TIMEOUT, "{listing} waited for the reference");
-	}
+	let start = kio::clock::now();
+	let (status, body) = request(&server, "/room/live/master.m3u8").await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert!(body.contains("same") && !body.contains("remote"), "{body}");
+	assert!(start.elapsed() < READY_TIMEOUT, "master waited for the reference");
 
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	let remote = broadcaster.rendition(Kind::Video, "remote").unwrap();
@@ -871,11 +917,9 @@ async fn an_unannounced_reference_holds_nothing_up() {
 	// Its ended window is no variant a player could start, even if the broadcast shows up late.
 	let _source = publish(&origin, "room/source", &Identity::random(), &catalog());
 	kio::clock::sleep(Duration::from_secs(1)).await;
-	for listing in ["master.m3u8", "manifest.mpd"] {
-		let (status, body) = request(&server, &format!("/room/live/{listing}")).await;
-		assert_eq!(status, StatusCode::OK, "{listing}: {body}");
-		assert!(body.contains("same") && !body.contains("remote"), "{listing}: {body}");
-	}
+	let (status, body) = request(&server, "/room/live/master.m3u8").await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert!(body.contains("same") && !body.contains("remote"), "{body}");
 	assert!(!remote.is_advertised());
 	assert!(remote.media_playlist(None).unwrap().is_none());
 }
@@ -892,7 +936,7 @@ async fn references_need_the_served_root() {
 	let rooted = origin
 		.consume()
 		.scope("room", &moq_net::Prefixes::from("".parse::<moq_net::Prefix>().unwrap()));
-	Server::new(rooted.unwrap(), config);
+	Server::spawned(rooted.unwrap(), config);
 }
 
 /// A server for a fleet lists no include whose identity its session minted, which another edge
@@ -909,14 +953,14 @@ async fn a_named_server_lists_no_minted_include() {
 	frames(&child.video, 0);
 	frames(&child.audio, 0);
 
-	let plain = Server::new(origin.consume(), Default::default());
-	master(&plain, "include/rung%2Fa/video/same/", true).await;
+	let plain = Server::spawned(origin.consume(), Default::default());
+	master(&plain, "include/2f4df9f94e9b901f/video/same/", true).await;
 
 	let config = Config {
 		named: true,
 		..Default::default()
 	};
-	let named = Server::new(origin.consume(), config);
+	let named = Server::spawned(origin.consume(), config);
 	master(&named, &format!("@{root_url}/video/same"), true).await;
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	master(&named, "include/", false).await;
@@ -1051,9 +1095,9 @@ async fn an_msf_include_is_read_from_its_msf_catalog() {
 	frames(&video, 0);
 	route.announce().unwrap();
 
-	let server = Server::new(origin.consume(), Config::default());
-	let body = master(&server, "include/rung%2Fa/video/same/", true).await;
-	assert!(body.contains("include/rung%2Fa/video/same/"), "{body}");
+	let server = Server::spawned(origin.consume(), Config::default());
+	let body = master(&server, "include/2f4df9f94e9b901f/video/same/", true).await;
+	assert!(body.contains("include/2f4df9f94e9b901f/video/same/"), "{body}");
 	assert_eq!(
 		*asked.lock().unwrap(),
 		Vec::<String>::new(),
@@ -1074,7 +1118,7 @@ async fn an_include_pins_the_fallback_grid() {
 	let _child = room.ladder(&catalog());
 	let mut config = Config::default();
 	config.export.fallback_interval = Some(Duration::from_secs(4));
-	let server = Server::new(room.origin.consume(), config);
+	let server = Server::spawned(room.origin.consume(), config);
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	let included = listed(&broadcaster, "rung/a", &room.child, Kind::Video, "same").await;
 	assert_eq!(included.target_duration(), 8, "4s segments");
@@ -1111,7 +1155,7 @@ async fn a_pending_include_leaves_the_fallback_unpinned() {
 	let mut child = announce(&origin, "room/ladder", &ladder);
 	let mut config = Config::default();
 	config.export.fallback_interval = Some(Duration::from_secs(4));
-	let server = Server::new(origin.consume(), config);
+	let server = Server::spawned(origin.consume(), config);
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	// The include's catalog is wanted only once the root watcher synced the first root catalog.
 	let mut demand = child.catalog.demand();
@@ -1209,7 +1253,7 @@ async fn an_offline_include_waits_only_when_it_could_supply_the_first_variant() 
 			Rung::Denied => scoped(&room.origin, &["room/live"]),
 			_ => room.origin.consume(),
 		};
-		let server = Server::new(viewer, Config::default());
+		let server = Server::spawned(viewer, Config::default());
 		let start = kio::clock::now();
 		let (answer, body) = request(&server, "/room/live/master.m3u8").await;
 		assert_eq!(answer, status, "{body}");
@@ -1243,7 +1287,7 @@ async fn an_include_rendition_is_listed_only_once_its_broadcast_resolves() {
 			.unwrap();
 		if served {
 			binding.serve(broadcast::Info::new().produce());
-			let rung = format!("include/rung%2Fa/video/same/@{}", token(&room.child));
+			let rung = format!("include/2f4df9f94e9b901f/video/same/@{}", token(&room.child));
 			master(&server, &rung, true).await;
 		} else {
 			// Not a denial, but its media still can't be read.
@@ -1274,7 +1318,7 @@ async fn an_include_answers_the_master_when_no_own_rendition_is_listable() {
 		let start = kio::clock::now();
 		let (status, body) = request(&server, "/room/live/master.m3u8").await;
 		assert_eq!(status, StatusCode::OK, "{body}");
-		let rung = format!("include/rung%2Fa/video/same/@{}", token(&room.child));
+		let rung = format!("include/2f4df9f94e9b901f/video/same/@{}", token(&room.child));
 		assert!(body.contains(&rung), "{body}");
 		assert!(start.elapsed() < Duration::from_secs(1), "disabled={disabled}");
 	}
@@ -1315,4 +1359,38 @@ async fn a_late_include_starts_with_the_root() {
 		assert!(!body.contains("#EXT-X-DISCONTINUITY"), "{body}");
 	}
 	assert!(included > 0, "{master}");
+}
+
+/// An include's URLs name it by a hash, so a long ID costs none of them more, nor the entries it
+/// isn't written in.
+#[tokio::test(start_paused = true)]
+async fn a_long_include_id_is_not_in_its_urls() {
+	let room = Room::new();
+	let mut ladder = catalog();
+	let sound = ladder.audio.renditions.remove("sound").unwrap();
+	for index in 0..12 {
+		let mut sound = sound.clone();
+		sound.label = Some(format!("Sound {index}"));
+		ladder.audio.renditions.insert(format!("sound{index}"), sound);
+	}
+	let _ladder = room.ladder(&ladder);
+	// Written once per audio rendition, it would overrun the half of the master audio takes.
+	let id = "/".repeat(500_000);
+	let mut root = catalog();
+	(root.include).insert(id, Include::new(Relative::new("./ladder").unwrap()));
+	let parent = room.parent(&root);
+	frames(&parent.video, 0);
+	frames(&parent.audio, 0);
+	let server = room.server();
+
+	let listed = master(&server, "include/", true).await;
+	assert!(listed.len() < 16 * 1024, "{} bytes", listed.len());
+	for index in 0..12 {
+		assert!(listed.contains(&format!("/audio/sound{index}/")), "{listed}");
+	}
+	let uri = (listed.lines())
+		.find(|line| !line.starts_with('#') && line.contains("/include/"))
+		.unwrap();
+	let hash = uri.split('/').nth(2).unwrap();
+	assert!(hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "{uri}");
 }

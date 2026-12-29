@@ -1,7 +1,7 @@
 //! The HTTP serve path and the export's lookups, through the public API.
 
 #[path = "../fixtures/avc.rs"]
-mod avc;
+pub(super) mod avc;
 
 use std::time::Duration;
 
@@ -17,10 +17,8 @@ async fn caller_drives_the_server() {
 	kio::clock::sim::spawn(moq_net::clock::run(driver));
 	let mut publisher = Publisher::new(&origin, "live", Default::default());
 	publisher.write(0, 5, 1);
-	let server = moq_hls::Server::new(origin.consume(), Default::default());
-
-	let driving = kio::clock::sim::spawn(server.take_driver().unwrap().run());
-	assert!(server.clone().take_driver().is_none());
+	let (server, driver) = moq_hls::Server::new(origin.consume(), Default::default());
+	let driving = kio::clock::sim::spawn(driver.run());
 	let app = server.router();
 	let media = media_uri(&app, "live").await;
 	let playlist = get(&app, &media).await;
@@ -117,8 +115,8 @@ async fn packaging_version_tracks_served_bytes() {
 	}
 
 	let serve = |config| {
-		let server = moq_hls::Server::new(origin.consume(), config);
-		kio::clock::sim::spawn(server.take_driver().unwrap().run());
+		let (server, driver) = moq_hls::Server::new(origin.consume(), config);
+		kio::clock::sim::spawn(driver.run());
 		server.router()
 	};
 	let app = serve(Default::default());
@@ -151,7 +149,7 @@ async fn packaging_version_tracks_served_bytes() {
 	let digest: String = hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
 	assert_eq!(
 		(moq_hls::PACKAGING_VERSION, digest.as_str()),
-		("1", "dc8f29beaa286f8670a5e488149ab716757bea07c1367bca863822ddf06834a1"),
+		("2", "d009a535ba29c7b8765ebb9f709b8f7de6728635fa50b73465c44bda7aa97ad4"),
 		"if the packaging change is intentional, bump PACKAGING_VERSION and update this golden digest"
 	);
 }
@@ -311,10 +309,10 @@ async fn a_live_playlist_is_classic_unless_low_latency() {
 		export.window = Duration::from_secs(64);
 		let mut config = moq_hls::server::Config::from(export);
 		config.low_latency = opted;
-		let app = moq_hls::Server::new(pair.subscriber.consume(), config).router();
+		let server = spawn_server(pair.subscriber.consume(), config);
+		let app = server.router();
 		let media = media_uri(&app, "live").await;
-		// The manifest lists the grid without reading a segment.
-		listed(&app, "/live/manifest.mpd", "<S t=\"60000\"").await;
+		indexed(&server, "live", 15).await;
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		let before = pair.served();
 
@@ -326,9 +324,8 @@ async fn a_live_playlist_is_classic_unless_low_latency() {
 		assert_eq!(plain.status(), StatusCode::OK);
 		let read = after.subscriptions_started + after.fetches - before.subscriptions_started - before.fetches;
 		assert_eq!(
-			read > 0,
-			opted,
-			"low latency {opted}: the playlists read media {read} times"
+			read, 0,
+			"low latency {opted}: playlists read payload media {read} times"
 		);
 
 		let skip = get(&app, &format!("{media}?jwt=viewer&_HLS_skip=YES")).await;
@@ -356,8 +353,8 @@ async fn a_live_playlist_is_classic_unless_low_latency() {
 	}
 }
 
-/// The LL-HLS index warms the last three target durations (24 s). Keep one
-/// older segment cold and explicitly request one the index also reads.
+/// LL-HLS playlists index metadata without warming payloads. Keep one older segment cold and
+/// explicitly request one segment so the tail test has one cached payload to retain.
 struct Tail {
 	cached: String,
 	bytes: bytes::Bytes,
@@ -365,17 +362,15 @@ struct Tail {
 }
 
 impl Tail {
-	fn router(pair: &Pair) -> axum::Router {
+	fn server(pair: &Pair) -> moq_hls::Server {
 		let mut config = moq_hls::export::Config::default();
 		config.window = Duration::from_secs(28);
-		moq_hls::Server::new(pair.subscriber.consume(), low_latency(config)).router()
+		spawn_server(pair.subscriber.consume(), low_latency(config))
 	}
 
-	async fn load(app: &axum::Router, media: &str) -> Self {
-		// Wait for the grid through the metadata-only manifest. An early HTTP
-		// media playlist would start cutting before segment zero left the horizon.
-		let (path, _) = media.split_once("/@").unwrap();
-		listed(app, &format!("{path}/manifest.mpd"), "<S t=\"24000\"").await;
+	async fn load(server: &moq_hls::Server, path: &str, app: &axum::Router, media: &str) -> Self {
+		// An early HTTP media playlist would start cutting before segment zero left the horizon.
+		indexed(server, path, 6).await;
 		let playlist = String::from_utf8(get(app, media).await.into_body().to_vec()).unwrap();
 		assert!(playlist.contains(".6.m4s"), "{playlist}");
 		let cached = media.replace("media.m3u8", &segment(&playlist, 1));
@@ -407,9 +402,10 @@ async fn serves_its_tail_until_idle(end: End) {
 		video.write(avc_frame(second)).unwrap();
 	}
 
-	let app = Tail::router(&pair);
+	let server = Tail::server(&pair);
+	let app = server.router();
 	let media = media_uri(&app, "live").await;
-	let tail = Tail::load(&app, &media).await;
+	let tail = Tail::load(&server, "live", &app, &media).await;
 
 	let remote = kio::clock::timeout(TIMEOUT, pair.subscriber.consume().request("live", None))
 		.await
@@ -554,9 +550,10 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 		media.write(avc_frame(second)).unwrap();
 	}
 
-	let app = Tail::router(&pair);
+	let server = Tail::server(&pair);
+	let app = server.router();
 	let uri = media_uri(&app, "room/live").await;
-	let tail = Tail::load(&app, &uri).await;
+	let tail = Tail::load(&server, "room/live", &app, &uri).await;
 
 	// Waited on rather than requested once: a client only asks about what it watches.
 	let remote_media = kio::clock::timeout(
@@ -582,10 +579,10 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 	assert_eq!(uri.replace("media.m3u8", &segment(&playlist, 1)), tail.cached);
 	assert_eq!(uri.replace("media.m3u8", &segment(&playlist, 0)), tail.cold);
 	tail.assert_cached_only(&app).await;
-	// Every segment whose parts are listed was read to cut them, so it is held too.
-	for number in 1..7 {
+	// Unrequested segments were never payload-warmed by the playlist index.
+	for number in 2..7 {
 		let read = get(&app, &uri.replace("media.m3u8", &segment(&playlist, number))).await;
-		assert_eq!(read.status(), StatusCode::OK, "segment {number}");
+		assert_missing(&read);
 	}
 	drop((catalog, catalog_broadcast, media));
 }
@@ -599,7 +596,7 @@ async fn a_fallback_grid_outlives_a_later_declared_interval() {
 	let mut publisher = Publisher::measured(&pair.publisher, "live");
 	let mut config = moq_hls::export::Config::default();
 	config.fallback_interval = Some(Duration::from_secs(4));
-	let server = moq_hls::Server::new(pair.subscriber.consume(), config.into());
+	let server = spawn_server(pair.subscriber.consume(), config.into());
 	let app = server.router();
 
 	// Listed before any media measures an interval: on the fallback grid.

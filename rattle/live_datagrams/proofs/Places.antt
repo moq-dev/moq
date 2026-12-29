@@ -1,0 +1,160 @@
+-- Where each number lies in the ring, and whose pieces are in it. No goal is cited here.
+
+from Prim.Native.Nat use bit_and, suc, zero, ◌%◌, ◌/◌, ◌*◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_set, at_set_other, at_set_same, same_or_not
+from Rattle.live_datagrams.specs use Filled, HasSlot, IsMask, Placed, pieces, slots_pieces
+from Rattle.live_datagrams.types use Life, Slot
+from Rattle.live_track.specs use Lets, Slabs
+from Rattle.live_track.specs.Lemmas.Accounting use Same, all_join, all_split, lets_front, lets_same, readers_append, same, same_is, same_then
+from Rattle.live_track.specs.Pieces use Pieces
+from Rattle.slab_store.specs use All, readers_of
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], drop, inl, inr, length, refl, take, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use get_elem?, length-append, length-set, set
+from native.Nat use add-mod_right, mod-add-div, mod-eq_of_lt, mod-lt, mul-le-mul_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Numbers
+
+pub masked : (mask seq : ℕ) → IsMask mask → bit_and seq mask ≡ seq % (mask + 1)
+masked mask seq power =
+    let is : mask ≡ 2 ^ power.0 - 1 = omega power.1 in
+    ap (bit_and seq) is ∙ bit_and-two-pow-sub-one power.0 seq ∙ ap (λ d. seq % d) (sym power.1)
+
+-- With the same rest, the one that has more turns is a whole turn ahead.
+turn_ahead : (d s t : ℕ) → s % d ≡ t % d → s / d < t / d → s + d ≤ t
+turn_ahead d s t same less =
+    let more : d * (s / d + 1) ≤ d * (t / d) = mul-le-mul_left d (omega less) in
+    let next : d * (s / d + 1) ≡ d * (s / d) + d = grind only in
+    omega (more, next, mod-add-div s d, mod-add-div t d, same)
+
+-- Less than a turn apart, no two numbers have one place.
+pub one_place : (d s t : ℕ) → s % d ≡ t % d → s < t + d → t < s + d → s ≡ t
+one_place d s t same near close = elim (order (s / d) (t / d)) [
+  | inl less ↦ absurd (omega (turn_ahead d s t same less, close))
+  | inr (inl more) ↦ absurd (omega (turn_ahead d t s (sym same) more, near))
+  | inr (inr turns) ↦ omega (mod-add-div s d, mod-add-div t d, same, ap (λ q. d * q) turns)
+  ]
+  where
+  order : (a b : ℕ) → (a < b) ⊎ (b < a) ⊎ (a ≡ b)
+  order a b = omega
+
+-- A whole turn earlier it had the same place.
+pub a_turn : (d s t : ℕ) → s % d ≡ t % d → s < t → t ≤ s + d → t ≡ s + d
+a_turn d s t same less near = elim (last t (s + d) near) [
+  | inl is ↦ is
+  | inr closer ↦ absurd (omega (one_place d s t same (omega less) closer, less))
+  ]
+  where
+  last : (a b : ℕ) → a ≤ b → (a ≡ b) ⊎ (a < b)
+  last a b le = omega le
+
+-- ---- The ring
+
+pub place_fits : (mask next seq : ℕ) (life : Life) (slots : List Slot) → Filled mask next life slots
+    → length slots ≤ next → length slots ≤ mask + 1 → seq < next → next ≤ seq + length slots → seq % (mask + 1) < length slots
+place_fits mask next seq _ slots filled few fits below kept = elim filled [
+  | inl all ↦ omega (all, mod-eq_of_lt {n = seq} {m = mask + 1} (omega (all, fits, below)), below)
+  | inr (inl full) ↦ omega (full, mod-lt seq {m = mask + 1} omega)
+  | inr (inr none) ↦ absurd (omega (none.0, below, kept))
+  ]
+
+-- Whoever lies there has that number.
+pub number_is : (mask next seq : ℕ) (slots : List Slot) (slot : Slot) → Placed mask next slots → length slots ≤ mask + 1
+    → get_elem? slots (seq % (mask + 1)) ≡ Some slot → seq < next → next ≤ seq + length slots → slot.seq ≡ seq
+number_is mask next seq slots slot placed fits found below kept =
+    let is = placed (seq % (mask + 1)) slot found in
+    one_place (mask + 1) slot.seq seq is.0 (omega (is.1, kept, fits)) (omega (is.2, below, fits))
+
+pub pushed : {A : Type 0} (xs : List A) (x y : A) (i : ℕ) → get_elem? (xs ++ [ x ]) i ≡ Some y
+    → (get_elem? xs i ≡ Some y) ⊎ ((i ≡ length xs) × (x ≡ y))
+pushed [] x y zero is = inr (refl, grind only is)
+pushed [] x y (suc i) is = absurd (grind only is)
+pushed (_ ∷ _) x y zero is = inl is
+pushed (_ ∷ xs) x y (suc i) is = elim (pushed xs x y i is) [ inl old ↦ inl old | inr new ↦ inr (ap suc new.0, new.1) ]
+
+pub placed_pushed : (mask next : ℕ) (slots : List Slot) (slot : Slot) → Placed mask next slots → length slots ≡ next → next ≤ mask
+    → slot.seq ≡ next → Placed mask (next + 1) (slots ++ [ slot ])
+placed_pushed mask next slots slot placed all room number at it found = elim (pushed slots slot it at found) [
+  | inl old ↦ let is = placed at it old in (is.0, omega is.1, omega (is.2, length-append slots [ slot ]))
+  | inr new ↦
+    let seq : it.seq ≡ next = ap (λ (it : Slot). it.seq) (sym new.1) ∙ number in
+    (ap (λ n. n % (mask + 1)) seq ∙ mod-eq_of_lt {n = next} {m = mask + 1} (omega room) ∙ sym (new.0 ∙ all), omega seq, omega (seq, length-append slots [ slot ]))
+  ]
+
+pub placed_set : (mask next : ℕ) (slots : List Slot) (slot : Slot) → Placed mask next slots → length slots ≡ mask + 1
+    → slot.seq ≡ next → Placed mask (next + 1) (set slots (next % (mask + 1)) slot)
+placed_set mask next slots slot placed full number at it found =
+    let long = length-set slots (next % (mask + 1)) slot in
+    elim (at_set slots (next % (mask + 1)) at slot found) [
+      | inl new ↦
+        let seq : it.seq ≡ next = ap (λ (it : Slot). it.seq) new.1 ∙ number in
+        (ap (λ n. n % (mask + 1)) seq ∙ sym new.0, omega seq, omega (seq, long))
+      | inr old ↦
+        let is = placed at it old.1 in
+        elim (edge next (it.seq + length slots) is.2) [
+          | inl closer ↦ (is.0, omega is.1, omega (closer, long))
+          | inr turn ↦
+            absurd (old.0 (sym is.0 ∙ sym (turned (mask + 1) it.seq next (omega (turn, full)))))
+          ]
+      ]
+  where
+  edge : (a b : ℕ) → a ≤ b → (a + 1 ≤ b) ⊎ (a ≡ b)
+  edge a b le = omega le
+  turned : (d s t : ℕ) → t ≡ s + d → t % d ≡ s % d
+  turned d s t is = ap (λ n. n % d) is ∙ add-mod_right s d
+
+-- The one whose place is taken was the oldest.
+pub replaced_oldest : (mask next : ℕ) (slots : List Slot) (it : Slot) → Placed mask next slots → length slots ≡ mask + 1
+    → get_elem? slots (next % (mask + 1)) ≡ Some it → it.seq + length slots ≡ next
+replaced_oldest mask next slots it placed full found =
+    let is = placed (next % (mask + 1)) it found in
+    omega (a_turn (mask + 1) it.seq next is.0 is.1 (omega (is.2, full)), full)
+
+-- ---- Pieces
+
+pub slots_append : (a b : List Slot) → slots_pieces (a ++ b) ≡ slots_pieces a ++ slots_pieces b
+slots_append [] _ = refl
+slots_append (one ∷ rest) b =
+    ap (λ all. pieces one.datagram ++ all) (slots_append rest b) ∙ sym (append_assoc (pieces one.datagram) (slots_pieces rest) (slots_pieces b))
+
+pub slots_pushed : (slots : List Slot) (slot : Slot) → slots_pieces (slots ++ [ slot ]) ≡ slots_pieces slots ++ pieces slot.datagram
+slots_pushed slots slot = slots_append slots [ slot ] ∙ ap (λ all. slots_pieces slots ++ all) (append-nil (pieces slot.datagram))
+
+-- What is there with the new one beside it is the old one, and then what is there once the new one took its place.
+pub same_swapped : (at : ℕ) (slots : List Slot) (old new : Slot) → get_elem? slots at ≡ Some old
+    → Same (slots_pieces slots ++ pieces new.datagram) (pieces old.datagram ++ slots_pieces (set slots at new))
+same_swapped _ [] _ _ is = absurd (grind only is)
+same_swapped zero (one ∷ rest) old new is =
+    let one_is : one ≡ old = grind only is in
+    subst (λ (it : Slot). Same ((pieces one.datagram ++ slots_pieces rest) ++ pieces new.datagram)
+        (pieces it.datagram ++ (pieces new.datagram ++ slots_pieces rest))) one_is
+      (turn (pieces one.datagram) (slots_pieces rest) (pieces new.datagram))
+  where
+  turn : (a b c : Pieces) → Same ((a ++ b) ++ c) (a ++ (c ++ b))
+  turn a b c = record {
+    count = λ i. omega (readers_append i (a ++ b) c, readers_append i a b, readers_append i a (c ++ b), readers_append i c b);
+    all = λ P it. let one = all_split P (a ++ b) c it in let two = all_split P a b one.0 in all_join P a (c ++ b) two.0 (all_join P c b one.1 two.1);
+    back = λ P it. let one = all_split P a (c ++ b) it in let two = all_split P c b one.1 in all_join P (a ++ b) c (all_join P a b one.0 two.1) two.0;
+  }
+same_swapped (suc at) (one ∷ rest) old new is =
+    let more = same_swapped at rest old new is in
+    under_ (pieces one.datagram) (slots_pieces rest) (pieces new.datagram) (pieces old.datagram) (slots_pieces (set rest at new)) more
+  where
+  under_ : (a b c d e : Pieces) → Same (b ++ c) (d ++ e) → Same ((a ++ b) ++ c) (d ++ (a ++ e))
+  under_ a b c d e it = record {
+    count = λ i. omega (it.count i, readers_append i (a ++ b) c, readers_append i a b, readers_append i b c, readers_append i d (a ++ e),
+      readers_append i a e, readers_append i d e);
+    all = λ P held.
+      let one = all_split P (a ++ b) c held in
+      let two = all_split P a b one.0 in
+      let three = all_split P d e (it.all P (all_join P b c two.1 one.1)) in
+      all_join P d (a ++ e) three.0 (all_join P a e two.0 three.1);
+    back = λ P held.
+      let one = all_split P d (a ++ e) held in
+      let two = all_split P a e one.1 in
+      let three = all_split P b c (it.back P (all_join P d e one.0 two.1)) in
+      all_join P (a ++ b) c (all_join P a b two.0 three.0) three.1;
+  }

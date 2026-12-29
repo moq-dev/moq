@@ -30,7 +30,8 @@ Browser media player: subscribes to a broadcast, picks the best rendition for th
 | `url`, `name` | Relay URL and broadcast name. Set `el.connection = sharedConnection` when authentication or token rotation is needed. |
 | `paused`, `muted`, `volume` | Playback controls. |
 | `mode`, `archive` | `"live"` (default) or `"dvr"` to pause and seek, and the name of an archive for older history; see [Rewinding](#rewinding). |
-| `delay` | Target latency behind live: `"auto"` (default, adaptive up to 10s; see [Audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` (paint video immediately, no audio). |
+| `speed` | How fast [DVR playback](#playback-speed) moves: any positive finite number, `1` by default. Silent at any other speed. |
+| `delay` | Target latency behind live: `"auto"` (default, adaptive up to 10s; see [Audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` (paint video immediately, no audio). Bound automatic delay with `delay-min` and `delay-max`. |
 | `lookahead` | Buffer ahead of live for faster-than-real-time bursts (e.g., TTS); see [Buffered playback](#buffered-playback). |
 | `stretch` | Max audio lag before skipping onto the clock (`"200ms"` default; `"0"` disables time-stretching). |
 | `captions` | Active caption/transcript track ID; see [Captions](#captions). |
@@ -38,10 +39,39 @@ Browser media player: subscribes to a broadcast, picks the best rendition for th
 | `backend` | Canvas renderer: `"auto"` (default: WebGPU then Canvas2D), `"webgpu"`, or `"2d"`. |
 | `follow` | Follow announcements and publisher restarts (default on). |
 | `catalog-format` | `"hang"`, `"msf"`, or `"manual"` (auto-detected from name by default). |
+| `video-priority`, `audio-priority` | Signed MoQ subscription priorities (`-128..127`) for video and audio tracks. |
 | `versions` | Comma-separated protocol version override. |
 | `echo` | Viewer name for publishing playback [feedback](/concept/stats#media-reports) when solicited by the catalog. Deprecated: 0.23.0 replaces it with `feedback`. |
+| `out-of-sync` | Read-only. Set when a player inside [`<moq-sync>`](#playing-in-step) plays independently. |
 
-Every attribute mirrors a reactive JS property. Removing `<moq-watch>` suspends it; call `el.close()` to tear it down permanently. Assign `el.connection = sharedConnection` to share an existing `Moq.Connection` (for example one managing rotating tokens). Check `el.broadcast.out.status` (`connecting`, `offline`, `loading`, `live`, `error`, `unsupported`) and `el.video.out.error` / `el.audio.out.error` for state.
+Every setting mirrors a reactive JS property. Removing `<moq-watch>` suspends it; call `el.close()` to tear it down permanently. Assign `el.connection = sharedConnection` to share an existing `Moq.Connection` (for example one managing rotating tokens).
+
+### State
+
+`el.out.state` (and `player.out.state`) says what the player is doing as one plain value, enough to draw your own status overlay from; `<moq-watch-ui>` uses nothing else. Branch on its `kind`: `idle`, `connecting`, `offline`, `loading`, `paused`, `buffering` (with a `cause`), `playing`, `unsupported`, or `failed` (with a `source`). It survives `JSON.stringify` and `postMessage`.
+
+```ts
+el.out.state.subscribe((state) => {
+	if (state.kind === "buffering") console.log("waiting on", state.cause);
+	if (state.kind === "failed") console.log(state.source, "failed:", state.message);
+});
+```
+
+On `paused`, `buffering`, and `playing`, `live` is false while `mode="dvr"` plays history; on `buffering` and `playing`, `audioBlocked` is true until a gesture unlocks audio and `videoHidden` says why hidden video is not downloading. The signals behind it stay available, such as `el.broadcast.out.status` and `el.video.out.error`.
+
+### Quality
+
+`el.out.quality` (and `player.out.quality`) is a plain-data snapshot of selected media, transport
+measurements, and `Hang.Health.viewer` evidence. Its verdict is gated by `el.out.state`, so failed
+players are unhealthy and paused or offline players remain unknown. It is demand-driven. Subscribe
+to it or read it through a reactive effect while the snapshot is needed. With no readers it does no
+health reports or probe work, and `peek()` returns the current state-gated placeholder.
+
+```ts
+el.out.quality.subscribe((quality) => {
+	console.log(quality.verdict, quality.video?.bitrateBps, quality.audio?.underruns);
+});
+```
 
 ## WebGPU or Canvas2D
 
@@ -49,7 +79,7 @@ Every attribute mirrors a reactive JS property. Removing `<moq-watch>` suspends 
 
 ## Autoplay
 
-Browsers block audible autoplay until the viewer interacts with the page. Unmuted video plays silently meanwhile, and `<moq-watch-ui>` shows a "Tap for sound" button. The first tap or key press anywhere on the page starts the audio.
+Browsers block audible autoplay until the viewer interacts with the page. Unmuted video plays silently meanwhile, and `<moq-watch-ui>` shows a "Tap for sound" button; without it, check `el.audio.out.blocked`. The first tap or key press anywhere on the page starts the audio.
 
 ## Decoder errors
 
@@ -57,7 +87,41 @@ A failed video decoder restarts at the next keyframe. If it fails again, automat
 
 ## Feedback
 
-When a publisher sets `echo-path` in its catalog, setting `echo="alice"` on `<moq-watch>` publishes `<echo-path>/alice.echo` with decode, stall, and transport metrics (the viewer's token must allow publishing there). You can also read the same metrics locally via `player.feedback()` and grade them with `Hang.Health.viewer`.
+When a publisher sets `echo-path` in its catalog, setting `echo="alice"` on `<moq-watch>` publishes `<echo-path>/alice.echo` with decode, stall, and transport metrics (the viewer's token must allow publishing there). For local playback health, use the demand-driven `player.out.quality` snapshot. `player.feedback()` remains available when an application needs to build its own echo report.
+
+## Playing in step
+
+Import `@moq/watch/element` and wrap the players in `<moq-sync>` to show the same capture instant across cameras.
+
+```html
+<moq-sync cap="1s" style="display: grid; grid-template-columns: 1fr 1fr">
+    <moq-watch url="https://relay.example.com/anon" name="site/gate.hang" muted><canvas></canvas></moq-watch>
+    <moq-watch url="https://relay.example.com/anon" name="site/yard.hang" muted><canvas></canvas></moq-watch>
+</moq-sync>
+```
+
+The nearest enclosing `<moq-sync>` groups players, including those in slots and shadow roots. It uses `display: contents` by default. Each broadcast's [`sync.clock`](/lib/js/hang#wall-clock) maps media timestamps to capture times. The publishers' clocks must agree. The viewer's wall clock never enters the comparison.
+
+The group replaces each member's delay, including automatic bounds, while they play together. With `delay="auto"` (the default), each player contributes its own jitter and presentation costs. A fixed duration like `delay="200ms"` replaces those costs. Faster paths hold the additional time needed to match slower ones. Each player keeps its own mute control.
+
+`cap` limits how far each player can trail its fastest arrival. Choose a positive duration up to the default of 10 seconds. The group picks the earliest playhead that fits the most players, favoring players already in step and then the first linked in a tie. An inaccurate publisher clock can shift playback within this cap. Suspended tiles stop holding the playhead back, and new arrivals can join without waiting for the whole group.
+
+A player missing a clock or outside the cap plays at its own delay and carries `out-of-sync` until it can rejoin. DVR mode, `delay="instant"` and nonzero `lookahead` are incompatible with the shared live clock. These players also play independently and report an error. A group delay larger than its cap prevents everyone from joining.
+
+For [programmatic playback](#without-the-element), pass the same `timeline` to each player, or use `<moq-sync>`'s `timeline` property to join an existing group.
+
+```ts
+import * as Moq from "@moq/net";
+import * as Watch from "@moq/watch";
+
+const timeline = new Watch.Timeline({ cap: Watch.Clock.Duration.secs(1) });
+const players = ["site/gate.hang", "site/yard.hang"].map((name, index) =>
+    new Watch.Player({ connection, name: Moq.Path.from(name), timeline, video: { canvas: canvases[index] } }),
+);
+// When done, close each player and then call timeline.close().
+```
+
+Read `player.sync.out.timeline` for the current state. Its `kind` is `joined` when the group delay applies (including startup), `apart` when the player runs independently within the group, or `none` without an open timeline. An `apart` state includes an `error` if the settings conflict. Closing a timeline releases its members to play independently.
 
 ## Binding from a framework
 
@@ -117,7 +181,7 @@ const dispose = el.signals.run((effect) => {
 
     const consumer = new Json.Snapshot.Consumer<unknown>({
         track: active.track(name),
-        priority: Hang.Catalog.PRIORITY.catalog,
+        subscription: { ranges: [{ start: { live: { min: null } }, priority: Hang.Catalog.PRIORITY.catalog }] },
     });
     effect.cleanup(() => consumer.close());
     effect.spawn(async () => {
@@ -130,7 +194,7 @@ const dispose = el.signals.run((effect) => {
 });
 ```
 
-This consumer joins at the live edge and `consumer.latest()` skips older buffered states. To keep every intermediate state, read with `consumer.next()`, pass the player's delay as `delay`, and call `consumer.setDelay({ min, max })` as it changes. Call `dispose()` on unmount.
+This consumer joins at the live edge and `consumer.latest()` skips older buffered states. To keep every intermediate state, read with `consumer.next()`, pass the player's delay as `delay`, and call `consumer.setDelay(delay)` as it changes. Call `dispose()` on unmount.
 
 ## Without the element
 
@@ -145,15 +209,17 @@ import * as Watch from "@moq/watch";
 // follows reconnects and restarts.
 const connection = new Moq.Connection({ url: new URL("https://relay.example.com/anon") });
 const player = new Watch.Player({
-    origin: connection.origin,
+    connection,
     name: Moq.Path.from("alice.hang"),
     video: { canvas },
-    viewer: { viewers: connection.viewers },
 });
+player.controls.audio.volume.set(0.8);
 // Call player.close() when playback ends.
 ```
 
-Pass `viewer: { viewers: connection.viewers }` so multiple players on one connection share its receive bandwidth estimate fairly instead of competing for the whole link.
+Players given the same `connection` share its receive bandwidth estimate instead of competing for the whole link. To play without one, pass an `origin` (with optional `viewers`), or the `broadcast` you already hold; exactly one of the three.
+
+Every setting is a writable signal on `player.controls`, seeded by the prop of the same name: `mode`, `paused`, `delay`, and the rest at the top, then `video`, `audio`, and `text`. Pass a `Signal` as the prop to share your own, such as one `muted` across a grid of players. `controls.audio.pan` places a player between the left (`-1`) and right (`1`) speakers.
 
 Selection prices a rendition at its catalog `bitrate`. Without one it assumes a typical rate for the coded size (about 6 Mb/s for 1080p30 H.264), raised to what the media is measured to need once it plays.
 
@@ -191,6 +257,8 @@ In `mode="dvr"`, `el.seek(time)` plays history. The live broadcast answers withi
 <moq-watch url="..." name="room/alice.hang" archive="archive/alice"></moq-watch>
 ```
 
+Both `mode` and `archive` can change at any time, as attributes or as properties:
+
 ```ts
 import { Clock } from "@moq/watch";
 import type MoqWatch from "@moq/watch/element";
@@ -202,6 +270,17 @@ el.mode = "live"; // back to the live edge
 ```
 
 `seek` takes a wall-clock `Clock.Wall`, placed by the catalog's `sync.clock`, or a media time as a `Clock.Duration` on the timeline `el.sync.now()` reports. The clock also aligns an archive whose timeline differs from the live one; without a clock on both, they are taken to share one. `el.out.broadcast` is the broadcast being played.
+
+## Playback speed
+
+In DVR mode, `speed` on `<moq-watch>` (`controls.speed` on it and on `Watch.Player`) sets how fast the playhead moves, without jumping when it changes. Audio downloads and plays only at `1`. `<moq-watch-ui>` offers a speed picker in its settings.
+
+- **Up to 4x** plays every picture, reading further ahead and taking a lighter rendition when bandwidth or the decoder falls short.
+- **Faster, or when even the lightest rendition can't keep up,** shows up to four pictures a second along the playhead: stills from the catalog's `thumbnail` track, or keyframes of the lightest rendition where no still covers it.
+
+A fast playhead that reaches the live edge, or the end of a finished recording, continues at normal speed with audio. `speed` keeps the value you set, and applies again after a seek, another broadcast or a new `speed`.
+
+Fast playback expects `moq-lite-07` (the default). An older relay can't send timestamps without their media, so finding the live edge there also downloads media the playhead passes over. It also doesn't say where the newest group stands, so speeding up within that group can step back to its start and return to normal speed early.
 
 ## Hosted assets
 

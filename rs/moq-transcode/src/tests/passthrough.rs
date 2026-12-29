@@ -276,7 +276,7 @@ async fn capped_ladder(
 	let sessions = crate::Sessions::new(NonZeroUsize::MIN);
 	let config = Config {
 		ladder: Ladder::new([capped(), rung(180, 200_000)]).unwrap(),
-		sessions: sessions.clone(),
+		lifecycle: crate::Lifecycle::Limited(sessions.clone()),
 		..software(&[])
 	};
 	let decoders = crate::catalog::Decoders::new(config.decoder());

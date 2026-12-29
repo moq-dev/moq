@@ -47,6 +47,7 @@
 		"contentLight": ["maxCll", "maxFall"],
 		"audio": ["renditions"],
 		"audioConfig": [
+			"autoselect",
 			"bitrate",
 			"broadcast",
 			"codec",
@@ -59,6 +60,7 @@
 			"lang",
 			"layout",
 			"numberOfChannels",
+			"preference",
 			"sampleRate",
 			"track",
 			"warmup"

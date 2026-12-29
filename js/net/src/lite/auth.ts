@@ -1,5 +1,6 @@
 import { Unsupported } from "../auth.ts";
 import { type AuthWire, decodePrefixes, encodePrefixes, type WireGrant, type WireReply } from "../auth_session.ts";
+import type { WebTransportLike } from "../connection/transport.ts";
 import { ProtocolViolation, peerEnded, SessionCode, SessionError, StreamCode, StreamError } from "../error.ts";
 import type * as Path from "../path.ts";
 import { type Reader, Stream, type Writer } from "../stream.ts";
@@ -173,10 +174,10 @@ export async function decodeAuthReplyMaybe(r: Reader, version: Version): Promise
 
 /** The moq-lite binding of the token lifecycle: one Auth Stream per token. @internal */
 export class LiteAuthWire implements AuthWire {
-	#quic: WebTransport;
+	#quic: WebTransportLike;
 	#version: Version;
 
-	constructor(quic: WebTransport, version: Version) {
+	constructor(quic: WebTransportLike, version: Version) {
 		this.#quic = quic;
 		this.#version = version;
 	}

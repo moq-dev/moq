@@ -64,7 +64,7 @@ async fn includes_share_the_broadcasts_limit() {
 	include(&mut few, (0..15).map(|at| format!("s{at}")), "./small");
 	let mut live = publish(&origin, "room/live", &Identity::random(), &root);
 	frames(&live.video, 0);
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 
 	// Each of 64 includes may list 64. One over that is left out alone.
 	let each = ["own", "b", "s"];
@@ -88,7 +88,7 @@ async fn a_broadcast_including_itself_is_not_multiplied() {
 	include(&mut root, (0..256).map(|at| format!("i{at}")), "./live");
 	let live = publish(&origin, "room/live", &Identity::random(), &root);
 	frames(&live.video, 0);
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	lists(&server, ["v"], [32]).await;
 	assert_eq!(broadcaster.siblings().len(), 32);
@@ -102,7 +102,7 @@ async fn an_include_over_the_limit_does_not_hold_up_the_master() {
 	include(&mut root, (0..32).map(|at| format!("b{at}")), "./big");
 	let mut live = publish(&origin, "room/live", &Identity::random(), &root);
 	frames(&live.video, 0);
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	let start = kio::clock::now();
 	let (status, _) = request(&server, "/room/live/master.m3u8").await;
 	assert_eq!(status, StatusCode::OK);
@@ -128,7 +128,7 @@ async fn includes_of_one_broadcast_share_its_renditions() {
 	include(&mut root, ["two".into()], "../room/ladder");
 	let mut live = publish(&origin, "room/live", &Identity::random(), &root);
 	frames(&live.video, 0);
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	lists(&server, ["own", "b"], [1, 4]).await;
 	let shared = |id: &str| {
@@ -165,7 +165,7 @@ async fn an_ended_include_is_listed_within_its_share() {
 	include(&mut root, ["i0".into()], "./big");
 	let mut live = publish(&origin, "room/live", &Identity::random(), &root);
 	frames(&live.video, 0);
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	lists(&server, ["own", "b"], [1, 256]).await;
 	include(&mut root, (1..16).map(|at| format!("i{at}")), "./big");
 	update(&mut live, &root, 1);
@@ -189,7 +189,7 @@ async fn a_listed_include_is_left_out_once_its_share_shrinks_below_its_size() {
 	include(&mut root, ["i0".into()], "./big");
 	let mut live = publish(&origin, "room/live", &Identity::random(), &root);
 	frames(&live.video, 0);
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	lists(&server, ["own", "b"], [1, 1]).await;
 	// 16 catalogs of 2 MiB, shared by 40.
 	let few = root.clone();
@@ -205,7 +205,7 @@ async fn only_a_playlist_refuses_a_long_query() {
 	let origin = moq_tokio::origin::spawn();
 	let live = publish(&origin, "room/live", &Identity::random(), &ladder("v", 1));
 	frames(&live.video, 0);
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	lists(&server, ["v"], [1]).await;
 	let query = |len: usize| format!("jwt={}", "q".repeat(len - 4));
 	let (_, body) = request(&server, "/room/live/master.m3u8").await;
@@ -214,7 +214,7 @@ async fn only_a_playlist_refuses_a_long_query() {
 	let (_, body) = request(&server, &media).await;
 	let segment = body.lines().find(|line| line.starts_with("seg/")).unwrap();
 	let segment = media.replace("media.m3u8", segment);
-	for playlist in ["/room/live/master.m3u8", "/room/live/manifest.mpd", &media] {
+	for playlist in ["/room/live/master.m3u8", &media] {
 		let at = async |query: String| request(&server, &format!("{playlist}?{query}")).await.0;
 		assert_eq!(at(query(8_000)).await, StatusCode::OK, "{playlist}");
 		assert_eq!(at(query(8_001)).await, StatusCode::URI_TOO_LONG, "{playlist}");

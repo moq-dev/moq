@@ -67,7 +67,7 @@ impl Port {
 		let (local, shard) = (socket.local_addr()?, socket.shard());
 		let listener = Listener::new(demux);
 		let outbox = Arc::<Outbox>::default();
-		listener.attach(outbox.clone(), local, shard);
+		listener.attach(outbox.clone(), local, shard.clone());
 		Ok(Self(Arc::new(Attached {
 			listener: Mutex::new(Some(listener)),
 			outbox,
@@ -81,7 +81,7 @@ impl Port {
 	pub(crate) fn check(&self, socket: &udp::Socket) -> io::Result<()> {
 		let refuse = |reason| Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
 		let local = socket.local_addr()?;
-		if (self.0.local, self.0.shard) != (local, socket.shard()) {
+		if self.0.local != local || self.0.shard != socket.shard() {
 			return refuse(format!("the demux port was not made from the socket on {local}"));
 		}
 		if !socket.has_room_for_answers(MAX_ANSWER) {
@@ -208,6 +208,9 @@ impl Outbox {
 
 impl kuic_sock::demux::Socket for Outbox {
 	fn poll_send(&self, waiter: &kio::Waiter, transmit: &Transmit<'_>) -> Poll<io::Result<()>> {
+		if transmit.interface_index.is_some() {
+			return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
+		}
 		let len = transmit.contents.len();
 		let segment = transmit.segment_size.unwrap_or(len);
 		// Refused here, where the caller hears of it, since the worker can only log it.

@@ -1,0 +1,106 @@
+//! `goaway`: both directions of a session's GOAWAY, and its deadline.
+
+use std::time::Duration;
+
+use super::api::{Drains, Goaway, GoawayError, redirect};
+use super::script::{Script, put, put_bool, put_duration, put_text};
+
+fn put_error(out: &mut Vec<u8>, error: GoawayError) {
+    out.push(match error {
+        GoawayError::Closed => 1,
+        GoawayError::Duplicate => 2,
+        GoawayError::ProtocolViolation => 3,
+    });
+    put_text(out, &super::api::goaway_error(error));
+}
+
+fn put_timeout(out: &mut Vec<u8>, timeout: Option<Duration>) {
+    put_bool(out, timeout.is_some());
+    put_duration(out, timeout.unwrap_or(Duration::ZERO));
+}
+
+fn put_goaway(out: &mut Vec<u8>, goaway: &Goaway) {
+    put_text(out, goaway.uri());
+    put_timeout(out, goaway.timeout());
+    put_text(out, &super::api::goaway_shown(goaway));
+}
+
+fn put_changed(out: &mut Vec<u8>, changed: Option<bool>) {
+    out.push(match changed {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    });
+}
+
+pub fn run(bytes: &[u8]) -> Vec<u8> {
+    let mut script = Script::new(bytes);
+    let mut out = Vec::new();
+    let mut drains = Drains::new(script.one_in(2));
+    for _ in 0..script.len() {
+        let Some(step) = script.next() else { break };
+        out.push(step);
+        match step % 8 {
+            0 | 1 => {
+                let mut goaway = match script.below(8) {
+                    0..=3 => Goaway::new(),
+                    4 | 5 => redirect("https://a".to_string()),
+                    6 => redirect("u".repeat(8192)),
+                    _ => redirect("u".repeat(8193)),
+                };
+                if !script.one_in(4) {
+                    let timeout = script.duration();
+                    goaway = goaway.with_timeout(Some(timeout));
+                }
+                put_goaway(&mut out, &goaway);
+                let result = if step % 8 == 0 { drains.send(goaway) } else { drains.record(goaway) };
+                match result {
+                    Ok(()) => out.push(0),
+                    Err(error) => put_error(&mut out, error),
+                }
+            }
+            2 => drains.stale(script.one_in(2)),
+            3 => {
+                if script.one_in(4) {
+                    drains.release();
+                } else if script.one_in(4) {
+                    drains.close();
+                }
+            }
+            4 | 5 => drains.advance(script.duration()),
+            6 => drains.leave(),
+            _ => {}
+        }
+        match drains.triggered() {
+            None => out.push(0),
+            Some(None) => out.push(1),
+            Some(Some(goaway)) => {
+                out.push(2);
+                put_goaway(&mut out, &goaway);
+            }
+        }
+        match drains.received() {
+            None => out.push(0),
+            Some(Err(error)) => put_error(&mut out, error),
+            Some(Ok(goaway)) => put_goaway(&mut out, &goaway),
+        }
+        put_bool(&mut out, drains.is_going_away());
+        put_bool(&mut out, drains.is_sent());
+        put_bool(&mut out, drains.is_draining());
+        put_bool(&mut out, drains.is_demoted());
+        put_changed(&mut out, drains.demoted_since(step / 8 % 2 == 0));
+        put_changed(&mut out, drains.stale_since(step / 16 % 2 == 0));
+        if step / 32 % 2 == 0 {
+            match drains.expired() {
+                None => out.push(0),
+                Some(timeout) => {
+                    out.push(1);
+                    put_timeout(&mut out, timeout);
+                }
+            }
+        }
+        put(&mut out, drains.now());
+    }
+    drains.finish();
+    out
+}

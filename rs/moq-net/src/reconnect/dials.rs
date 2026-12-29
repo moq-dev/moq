@@ -152,7 +152,9 @@ impl<E> Dial<E> {
 	}
 
 	/// Present `tokens` only on this dial's session. The first is the connection credential
-	/// and the rest ride AUTH. If the URL supplies `?jwt=`, all tokens ride AUTH.
+	/// and the rest ride AUTH, unless a peer-supplied GOAWAY redirect brought its own non-empty
+	/// `?jwt=`: then every token rides AUTH. A caller-configured URL carrying `?jwt=` is refused
+	/// before its dial is asked for.
 	pub fn present(self, tokens: Vec<Token>) {
 		self.answer(Answer::Present(tokens));
 	}

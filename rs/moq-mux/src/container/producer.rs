@@ -17,12 +17,12 @@ fn timestamp_lt(left: moq_net::Timestamp, right: moq_net::Timestamp) -> bool {
 	matches!((left.as_micros(), right.as_micros()), (Ok(left), Ok(right)) if left < right)
 }
 
-/// Refuse a frame without a time with [`TimestampMismatch`](moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch)):
+/// Refuse a frame without a time with [`moq_net::Error::Timestamp`]:
 /// media is timed, and a scale-less track's [unscaled](moq_net::Timestamp::unscaled) key is not.
 fn timed(timestamp: moq_net::Timestamp, duration: Option<moq_net::Timestamp>) -> Result<(), moq_net::Error> {
 	match timestamp.scale().is_some() && duration.is_none_or(|duration| duration.scale().is_some()) {
 		true => Ok(()),
-		false => Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch)),
+		false => Err(moq_net::TimestampError::Unscaled.into()),
 	}
 }
 
@@ -37,19 +37,12 @@ fn moved(frame: &mut Frame, source: moq_net::Timestamp, at: moq_net::Timestamp) 
 	if at == source && at.scale() == source.scale() {
 		return Ok(());
 	}
-	let scale = at
-		.scale()
-		.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
-	let moved = |t: moq_net::Timestamp| {
-		t.convert(scale)
-			.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
-	};
+	let scale = at.scale().ok_or(moq_net::TimestampError::Unscaled)?;
+	let moved = |t: moq_net::Timestamp| t.convert(scale).map_err(|_| moq_net::TimestampError::Overflow);
 	let offset = moved(frame.timestamp)?
 		.checked_sub(moved(decode)?)
-		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
-	frame.timestamp = at
-		.checked_add(offset)
-		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+		.map_err(|_| moq_net::TimestampError::Overflow)?;
+	frame.timestamp = at.checked_add(offset).map_err(|_| moq_net::TimestampError::Overflow)?;
 	Ok(())
 }
 
@@ -374,7 +367,7 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 		};
 		let transport = match latest {
 			Some(latest) if timestamp < latest => match self.container.decode_order() {
-				true => return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into()),
+				true => return Err(moq_net::Error::from(moq_net::TimestampError::Frame { timestamp, latest }).into()),
 				false => latest,
 			},
 			_ => timestamp,

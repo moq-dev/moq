@@ -14,12 +14,12 @@ keywords = ["quic", "moq", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [package.metadata.docs.rs]
-features = ["watch", "toml", "env-filter"]
+features = ["env-filter", "http-cert", "mdns", "toml", "watch"]
 
 [features]
 # A long-running process's file handling. The workspace dependency turns defaults off, so
 # each workspace crate names what it uses; moq-ffi leaves these off to stay small.
-default = ["env-filter", "toml", "watch"]
+default = ["env-filter", "http-cert", "mdns", "toml", "watch"]
 # JSON logs, for native binaries that consume structured output. Kept opt-in so
 # embedders such as moq-ffi do not pull in serde_json through tracing-subscriber.
 json = ["tracing-subscriber/json"]
@@ -33,9 +33,9 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "tokio/signal"]
 # `quic::driver::sim` carries datagrams over seeded, impaired `kuic::sim::Link`s with
 # no sockets, `client::Config::sim` and `server::Config::sim` bind a `Client` or `Server`
 # on one of its hosts, and `sim::Network` routes a client's dials over in-memory links.
-# It also exposes the `decline_solicit` field of `connect::Config` and `listen::Config`,
+# It also exposes the `decline_solicit` field of `client::Config` and `server::Config`,
 # which acts as a moq-transport peer without MoQ Solicit.
-test-support = ["dep:futures-channel", "_manual", "kio/sim", "kuic/sim", "moq-net/test-support"]
+_test = ["dep:futures-channel", "_manual", "kio/sim", "kuic/sim", "moq-net/_test"]
 # Keep QUIC on the runtime that owns an installed clock, including in FFI tests.
 _manual = ["kio/manual"]
 # The `link` module, and what takes and dials links: `Client::link` and `with_link`,
@@ -46,8 +46,6 @@ _kixel = ["dep:kixel-net", "kixel-net/_kixel", "moq-net/_kixel"]
 # The `ietf` field of `connect::Config` and `listen::Config`, which offers the lite-07 `ietf`
 # extension on moq-relay's own links, and `tls::allows_http_bootstrap`. Private and hidden from the docs.
 _relay = ["moq-net/_relay"]
-# `Log::init_tracing`, which moq-gst uses to leave the `log` logger to its host. Private and hidden from the docs.
-_plugin = []
 # Reload TLS files and QUIC-LB peers when they change on disk, and publish `watch`. Without
 # it, those files are read once at startup.
 watch = ["moq-crypto/watch"]
@@ -57,6 +55,10 @@ toml = ["dep:toml"]
 # Accept span and field directives in `RUST_LOG` through `EnvFilter`, which needs a regex
 # engine. Without it, `Log::init` deliberately takes only levels and `target=level`.
 env-filter = ["tracing-subscriber/env-filter"]
+# Fetch generated certificate fingerprints over insecure HTTP for local development.
+http-cert = ["dep:reqwest"]
+# Discover peers on the LAN through DNS-SD.
+mdns = ["dep:mdns-sd"]
 
 [dependencies]
 bytes = { workspace = true }
@@ -77,14 +79,14 @@ kongest = { workspace = true }
 # The QUIC state machine `quic::driver` drives, on the shared rustls provider.
 kuic = { workspace = true, features = ["_quiesce"] }
 kuic-sock = { workspace = true }
-mdns-sd = { workspace = true }
+mdns-sd = { workspace = true, optional = true }
 # The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`,
 # and the TLS configs, re-exported as `tls`. Needs no moq-net.
 moq-crypto = { workspace = true, features = ["provider", "tls"] }
 moq-net = { workspace = true, features = ["_loopback", "_web"] }
 qmux = { workspace = true, features = ["native"] }
 rand = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, optional = true }
 rind = { workspace = true }
 rustc-hash = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
@@ -135,7 +137,7 @@ moq-net = { path = "../moq-net", features = ["_model"] }
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # The tests drive the QUIC driver directly, run sessions on the simulator, and run links. Only
 # those, so a test build keeps the features it was asked for.
-moq-tokio = { path = ".", default-features = false, features = ["_kixel", "test-support"] }
+moq-tokio = { path = ".", default-features = false, features = ["_kixel", "_test"] }
 pem = { workspace = true }
 pollster = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }

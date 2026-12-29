@@ -1,0 +1,737 @@
+//! The streams with objects that the peer sends.
+
+use fetch_coalesce::handler::Answer as Got;
+use group_cache::group::{Cut, Group, Prev, State};
+use live_track::id::{self, Id};
+use moq_wire_ietf_data::{Broken, fetch, props, subgroup};
+use moq_wire_ietf_session::{Flow, Session, Transport};
+use moq_wire_ietf_wire::filter::{Location, Order, WHOLE_GROUP};
+use moq_wire_ietf_wire::{Version, error::session, error::stream};
+use slab_store::store::StreamSlab;
+use track_bridge::{Dropped, Finish, Took};
+
+use crate::assembly::{Assembly, Whole};
+use crate::engine::Engine;
+use crate::pull::{Head, Pull};
+
+/// The most frames of a group that is fetched, whatever their size. A group isn't kept until all of it is here.
+const MAX_FRAMES: usize = 1 << 16;
+
+/// How many newer groups are over by when one whose head or tail didn't begin is given up. Streams overtake each other, though not by
+/// whole groups for long, and a peer may never open one for a tail with nothing in it.
+const MAX_LATER: u32 = 2;
+
+/// A group under way.
+#[derive(Drop)]
+struct Current {
+    assembly: Assembly,
+    id: Option<Id>,
+    /// The engine has it.
+    is_open: bool,
+    /// Something in it is missing.
+    is_cut: bool,
+    /// What a fetch has of it so far.
+    frames: Vec<Whole>,
+}
+
+impl Current {
+    fn new(assembly: Assembly) -> Current {
+        Current { assembly, id: None, is_open: false, is_cut: false, frames: Vec::new() }
+    }
+
+    fn release(self, slab: &mut StreamSlab) {
+        self.assembly.release(slab);
+        for frame in self.frames {
+            frame.release(slab);
+        }
+    }
+}
+
+/// What a stream brings.
+#[derive(Drop)]
+enum What {
+    /// It has yet to say.
+    Fresh,
+    /// One group of a subscription.
+    Group { reader: subgroup::Reader, header: Option<subgroup::Header> },
+    /// Any number of groups: the head of a subscription, or what a fetch gets.
+    Fetch {
+        reader: fetch::Reader,
+        request: Option<u64>,
+        /// No group before this one may come.
+        next: u64,
+        has_begun: bool,
+        /// A group that lacks its start.
+        missing: Option<u64>,
+    },
+}
+
+/// A stream of the peer.
+#[derive(Drop)]
+pub(crate) struct Lane {
+    /// The start of something that isn't whole yet.
+    carry: Vec<u8>,
+    what: What,
+    /// The request that it belongs to, once that is known.
+    of: Option<u64>,
+    current: Option<Current>,
+    is_waiting: bool,
+    has_fin: bool,
+    /// The group or the track ended, so nothing is left to say.
+    is_over: bool,
+}
+
+/// What a stream does next.
+enum Next {
+    /// It has all that came.
+    More,
+    /// It has to wait for something else.
+    Wait,
+    /// Nobody has a use for the rest.
+    Stop,
+}
+
+impl Lane {
+    fn new(first: Vec<u8>) -> Lane {
+        Lane {
+            carry: first,
+            what: What::Fresh,
+            of: None,
+            current: None,
+            is_waiting: false,
+            has_fin: false,
+            is_over: false,
+        }
+    }
+
+    pub(crate) fn of(&self) -> Option<u64> {
+        self.of
+    }
+
+    /// Whether it was put off, and has to be tried again.
+    pub(crate) fn wake(&mut self) -> bool {
+        std::mem::take(&mut self.is_waiting)
+    }
+
+    pub(crate) fn release(self, slab: &mut StreamSlab) {
+        if let Some(current) = self.current {
+            current.release(slab);
+        }
+    }
+}
+
+fn prev(id: Id) -> Prev {
+    match id.prev() {
+        id::Prev::First => Prev::First,
+        id::Prev::Group(key) => Prev::Group(key),
+        id::Prev::Unknown => Prev::Unknown,
+    }
+}
+
+impl Pull {
+    /// A stream has objects. `first` is what [`Flow::Data`] had of it.
+    pub fn begin(&mut self, stream: u64, first: Vec<u8>) {
+        self.lanes.insert(stream, Lane::new(first));
+    }
+
+    /// Whether the stream is one of these.
+    pub fn has(&self, stream: u64) -> bool {
+        self.lanes.contains_key(&stream)
+    }
+
+    /// Takes what came on a stream. If it is [`Later`](Flow::Later), the rest of `bytes` has to stay in the transport until the
+    /// stream is [`resumed`](Pull::resumed).
+    pub fn recv<E: Engine, T: Transport>(
+        &mut self,
+        stream: u64,
+        bytes: &mut &[u8],
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) -> Flow {
+        let Some(mut lane) = self.lanes.remove(&stream) else {
+            *bytes = &[];
+            return Flow::Taken;
+        };
+        let next = if lane.carry.is_empty() {
+            self.read(&mut lane, bytes, engine)
+        } else {
+            // Only the start of an object is ever carried over, so this copies little that it didn't have to.
+            let mut joined = std::mem::take(&mut lane.carry);
+            joined.extend_from_slice(*bytes);
+            *bytes = &[];
+            let mut rest = joined.as_slice();
+            let next = self.read(&mut lane, &mut rest, engine);
+            lane.carry = rest.to_vec();
+            next
+        };
+        match next {
+            Ok(Next::Wait) => {
+                lane.is_waiting = true;
+                self.lanes.insert(stream, lane);
+                Flow::Later
+            }
+            Ok(Next::More) => {
+                lane.carry.extend_from_slice(*bytes);
+                *bytes = &[];
+                if lane.has_fin {
+                    self.conclude_lane(lane, engine, session, out);
+                } else {
+                    self.lanes.insert(stream, lane);
+                }
+                Flow::Taken
+            }
+            Ok(Next::Stop) => {
+                *bytes = &[];
+                out.stop(stream, stream::CANCELLED);
+                self.lose(lane, None, engine, session, out);
+                Flow::Taken
+            }
+            Err(broken) => {
+                *bytes = &[];
+                out.stop(stream, stream::CANCELLED);
+                self.lose(lane, Some(broken), engine, session, out);
+                Flow::Taken
+            }
+        }
+    }
+
+    /// The peer finished a stream, all of whose bytes were taken or are in what waits.
+    pub fn fin<E: Engine, T: Transport>(&mut self, stream: u64, engine: &mut E, session: &mut Session, out: &mut T) {
+        let Some(lane) = self.lanes.get_mut(&stream) else { return };
+        lane.has_fin = true;
+        if !lane.is_waiting {
+            let mut none: &[u8] = &[];
+            self.recv(stream, &mut none, engine, session, out);
+        }
+    }
+
+    /// The peer gave a stream up.
+    pub fn reset<E: Engine, T: Transport>(&mut self, stream: u64, engine: &mut E, session: &mut Session, out: &mut T) {
+        let Some(lane) = self.lanes.remove(&stream) else { return };
+        self.lose(lane, None, engine, session, out);
+    }
+
+    // ---- What is on them
+
+    fn read<E: Engine>(&mut self, lane: &mut Lane, bytes: &mut &[u8], engine: &mut E) -> Result<Next, Broken> {
+        if let What::Fresh = lane.what {
+            let Ok(kind) = moq_coding::coding::Decoder::new(*bytes, self.version.form()).varint() else {
+                return Ok(Next::More);
+            };
+            lane.what = if kind == fetch::FETCH {
+                let reader = fetch::Reader::new(self.version, Order::Ascending);
+                What::Fetch { reader, request: None, next: 0, has_begun: false, missing: None }
+            } else {
+                What::Group { reader: subgroup::Reader::new(self.version), header: None }
+            };
+        }
+        // Each round takes at least a byte, but for the last one and those that only look whether to go on.
+        for _ in 0..=bytes.len().saturating_add(2) {
+            if lane.is_over && bytes.is_empty() {
+                return Ok(Next::More);
+            }
+            let next = match &lane.what {
+                What::Group { .. } => self.read_group(lane, bytes, engine)?,
+                _ => self.read_fetch(lane, bytes, engine)?,
+            };
+            if let Some(next) = next {
+                return Ok(next);
+            }
+        }
+        Ok(Next::More)
+    }
+
+    /// The next thing on the stream of a group. `None` if it took that and there may be more.
+    fn read_group<E: Engine>(
+        &mut self,
+        lane: &mut Lane,
+        bytes: &mut &[u8],
+        engine: &mut E,
+    ) -> Result<Option<Next>, Broken> {
+        let What::Group { reader, header } = &mut lane.what else { return Err(Broken::Session) };
+        let Some(head) = *header else {
+            return match reader.next(bytes)? {
+                subgroup::Got::Header(it) => {
+                    *header = Some(it);
+                    Ok(None)
+                }
+                _ => Ok(Some(Next::More)),
+            };
+        };
+        if lane.of.is_none() {
+            let Some(id) = self.aliases.get(&head.alias).copied() else {
+                // A subscription that the peer has yet to answer may be the one.
+                let may_come = self.subs.values().any(|sub| sub.alias.is_none());
+                return Ok(Some(if may_come { Next::Wait } else { Next::Stop }));
+            };
+            let Some(sub) = self.subs.get_mut(&id) else { return Ok(Some(Next::Stop)) };
+            if sub.is_opening() {
+                return Ok(Some(Next::Wait));
+            }
+            sub.seen = sub.seen.saturating_add(1);
+            sub.open = sub.open.saturating_add(1);
+            lane.of = Some(id);
+        }
+        let Some(sub) = lane.of.and_then(|id| self.subs.get_mut(&id)) else { return Ok(Some(Next::Stop)) };
+        // Nobody reads it, or somebody did and the next one has yet to begin.
+        let (Some(source), Some(_)) = (sub.source, &sub.facts) else { return Ok(Some(Next::Stop)) };
+        if lane.current.is_none() {
+            let newest = sub.largest.map(|largest| largest.group);
+            if head.group < sub.from().0 || newest.map_or(false, |newest| head.group < newest) {
+                return Ok(Some(Next::Stop));
+            }
+            if newest == Some(head.group) && sub.head != Head::None {
+                if sub.head != Head::Over {
+                    return Ok(Some(Next::Wait));
+                }
+                let Some(assembly) = sub.joint.take() else { return Ok(Some(Next::Stop)) };
+                lane.current = Some(Current { is_open: true, ..Current::new(assembly) });
+            } else {
+                lane.current = Some(Current::new(sub.assembly(head.group)));
+            }
+        }
+        let Some(current) = &mut lane.current else { return Err(Broken::Session) };
+        match reader.next(bytes)? {
+            subgroup::Got::Header(_) => return Err(Broken::Session),
+            subgroup::Got::More => return Ok(Some(Next::More)),
+            subgroup::Got::Object { id, properties, len } => {
+                let object = props::Object::read(properties, self.version)?;
+                if current.id.is_none() && !current.is_open {
+                    current.id = Some(current.assembly.id(Some(&object)).ok_or(Broken::Track)?);
+                }
+                current.assembly.object(id, object, len, head.has_first, engine.slab())?;
+                if !open(source, current, engine) {
+                    // The engine has it, or wants none of it.
+                    current.is_cut = true;
+                    return Ok(Some(Next::Stop));
+                }
+                sub.last_key = sub.last_key.max(Some(head.group));
+            }
+            subgroup::Got::Bytes(bytes) => {
+                if !current.assembly.bytes(bytes, engine.slab()) {
+                    return Err(Broken::Group);
+                }
+            }
+            subgroup::Got::EndOfGroup { id } => {
+                if id > 0 && !current.is_open && !head.has_first {
+                    // It lacks its start.
+                    return Err(Broken::Group);
+                }
+                lane.is_over = true;
+                self.end_group(lane, source, engine);
+                return Ok(None);
+            }
+            subgroup::Got::EndOfTrack { id } => {
+                lane.is_over = true;
+                if id == 0 && !current.is_open {
+                    // The track ends before this group, which isn't one.
+                    sub.ending = Some(head.group.checked_sub(1));
+                    if let Some(current) = lane.current.take() {
+                        current.release(engine.slab());
+                    }
+                    return Ok(None);
+                }
+                if !current.is_open && !head.has_first {
+                    return Err(Broken::Group);
+                }
+                sub.ending = Some(Some(head.group));
+                self.end_group(lane, source, engine);
+                return Ok(None);
+            }
+        }
+        if let Some(whole) = current.assembly.frame() {
+            let Some(frame) = whole.live(engine.slab()) else { return Err(Broken::Group) };
+            if engine.frame(source, head.group, frame) == Took::Stop {
+                current.is_open = false;
+                current.is_cut = true;
+                return Ok(Some(Next::Stop));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The group of a stream is all there.
+    fn end_group<E: Engine>(&mut self, lane: &mut Lane, source: u64, engine: &mut E) {
+        let Some(mut current) = lane.current.take() else { return };
+        let key = current.assembly.key;
+        if !current.is_open {
+            current.id = current.assembly.id(None);
+        }
+        if open(source, &mut current, engine) {
+            engine.end(source, key, Finish::Whole { end_ts: current.assembly.end_ts });
+        }
+        current.release(engine.slab());
+        if let Some(id) = lane.of {
+            self.passed(id, key, engine);
+        }
+    }
+
+    /// A group of a subscription is over. Nobody waits for good for an older one whose head or tail didn't even begin.
+    fn passed<E: Engine>(&mut self, id: u64, key: u64, engine: &mut E) {
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        sub.last_key = sub.last_key.max(Some(key));
+        let Some(Location { group: newest, .. }) = sub.largest else { return };
+        if key <= newest {
+            return;
+        }
+        sub.later = sub.later.saturating_add(1);
+        if sub.later < MAX_LATER {
+            return;
+        }
+        let has_tail = self.lanes.values().any(|lane| match &lane.what {
+            What::Group { header: Some(header), .. } => lane.of == Some(id) && header.group == newest,
+            _ => false,
+        });
+        if !has_tail {
+            if let (Some(source), Some(joint)) = (sub.source, sub.joint.take()) {
+                engine.end(source, joint.key, Finish::Cut);
+                joint.release(engine.slab());
+            }
+        }
+        if sub.head == Head::Waiting {
+            self.behead(id, engine);
+        }
+    }
+
+    /// The next thing on the stream that answers a FETCH, or that fills a subscription.
+    fn read_fetch<E: Engine>(&mut self, lane: &mut Lane, bytes: &mut &[u8], engine: &mut E)
+        -> Result<Option<Next>, Broken> {
+        let What::Fetch { reader, request, next, has_begun, missing } = &mut lane.what else { return Err(Broken::Session) };
+        let Some(asked) = *request else {
+            return match reader.next(bytes)? {
+                fetch::Got::Header { id } => {
+                    *request = Some(id);
+                    Ok(None)
+                }
+                _ => Ok(Some(Next::More)),
+            };
+        };
+        if lane.of.is_none() {
+            let id = self.joins.get(&asked).copied().unwrap_or(asked);
+            if let Some(sub) = self.subs.get_mut(&id) {
+                if sub.is_opening() {
+                    return Ok(Some(Next::Wait));
+                }
+                if sub.join.is_none() {
+                    sub.seen = sub.seen.saturating_add(1);
+                }
+                if sub.head != Head::Waiting {
+                    return Ok(Some(Next::Stop));
+                }
+                sub.open = sub.open.saturating_add(1);
+                sub.head = Head::Reading;
+                *next = sub.from().0;
+            } else if let Some(fetch) = self.fetches.get(&id) {
+                if fetch.facts.is_none() {
+                    return Ok(Some(Next::Wait));
+                }
+                *next = fetch.from;
+            } else {
+                return Ok(Some(Next::Stop));
+            }
+            lane.of = Some(id);
+        }
+        let Some(id) = lane.of else { return Err(Broken::Session) };
+        let (is_timed, limit) = match (self.subs.get(&id), self.fetches.get(&id)) {
+            (Some(sub), _) => {
+                (sub.is_timed(), sub.largest.map_or(0, |largest| largest.group.saturating_add(1)))
+            }
+            (None, Some(fetch)) => (fetch.facts.as_ref().map_or(false, |facts| facts.timescale > 0), fetch.to),
+            (None, None) => return Ok(Some(Next::Stop)),
+        };
+        match reader.next(bytes)? {
+            fetch::Got::Header { .. } => return Err(Broken::Session),
+            fetch::Got::More => return Ok(Some(Next::More)),
+            fetch::Got::Object { at, is_datagram, properties, len } => {
+                let is_new = lane.current.as_ref().map_or(true, |it| it.assembly.key != at.group);
+                if is_new && lane.current.is_some() {
+                    let current = lane.current.take();
+                    self.end_fetched(id, current, State::Complete { end_ts: None }, engine);
+                }
+                if is_datagram || *missing == Some(at.group) || at.group < *next || at.group >= limit {
+                    // Nobody asked for it, or can use it.
+                    return Ok(None);
+                }
+                if is_new {
+                    if let (false, Some(source)) = (*has_begun, self.subs.get(&id).and_then(|sub| sub.source)) {
+                        if at.group > *next {
+                            // The peer lets go of old groups without a word.
+                            engine.drop_groups(source, Dropped { start: *next, end: at.group });
+                        }
+                    }
+                    *has_begun = true;
+                    *next = at.group;
+                    let assembly = match self.subs.get(&id) {
+                        Some(sub) => sub.assembly(at.group),
+                        None => Assembly::new(at.group, is_timed, 0),
+                    };
+                    lane.current = Some(Current::new(assembly));
+                }
+                let Some(current) = &mut lane.current else { return Err(Broken::Session) };
+                let object = props::Object::read(properties, self.version)?;
+                if is_new {
+                    current.id = Some(current.assembly.id(Some(&object)).ok_or(Broken::Track)?);
+                }
+                current.assembly.object(at.object, object, len, true, engine.slab())?;
+            }
+            fetch::Got::Bytes(bytes) => {
+                if let Some(current) = &mut lane.current {
+                    if !current.assembly.bytes(bytes, engine.slab()) {
+                        return Err(Broken::Group);
+                    }
+                }
+            }
+            fetch::Got::Range { last, is_known } => {
+                let is_whole = last.object >= WHOLE_GROUP;
+                let mut start = *next;
+                if let Some(current) = &mut lane.current {
+                    start = current.assembly.key.saturating_add(1);
+                    if !is_known && last.group >= current.assembly.key {
+                        current.is_cut = true;
+                    }
+                }
+                let end = if is_whole { last.group.saturating_add(1) } else { last.group }.min(limit);
+                if !is_known && !is_whole && last.group >= start {
+                    // It lacks its start.
+                    *missing = Some(last.group);
+                }
+                if start < end {
+                    let current = lane.current.take();
+                    self.end_fetched(id, current, State::Complete { end_ts: None }, engine);
+                    *next = end;
+                    self.absent(id, start, end, is_known, engine);
+                }
+                return Ok(None);
+            }
+            fetch::Got::End { is_track } => {
+                let Some(current) = lane.current.take() else { return Ok(None) };
+                let key = current.assembly.key;
+                *next = key.saturating_add(1);
+                self.end_fetched(id, Some(current), State::Complete { end_ts: None }, engine);
+                if let (true, Some(sub)) = (is_track, self.subs.get_mut(&id)) {
+                    sub.ending = Some(Some(key));
+                }
+                return Ok(None);
+            }
+        }
+        self.keep(id, lane, engine)
+    }
+
+    /// Hands on the frame that is whole now, if there is one.
+    fn keep<E: Engine>(&mut self, id: u64, lane: &mut Lane, engine: &mut E) -> Result<Option<Next>, Broken> {
+        let Some(current) = &mut lane.current else { return Ok(None) };
+        let source = match self.subs.get(&id) {
+            Some(sub) => sub.source,
+            None => None,
+        };
+        if let Some(source) = source {
+            if !current.is_cut && !open(source, current, engine) {
+                // The engine has it already. What comes after it may be new.
+                current.is_cut = true;
+            }
+        }
+        let Some(whole) = current.assembly.frame() else { return Ok(None) };
+        let Some(source) = source else {
+            if current.is_cut || current.frames.len() >= MAX_FRAMES {
+                current.is_cut = true;
+                whole.release(engine.slab());
+            } else {
+                current.frames.push(whole);
+            }
+            return Ok(None);
+        };
+        if current.is_cut || !current.is_open {
+            // What comes after a hole isn't the next frame.
+            whole.release(engine.slab());
+            return Ok(None);
+        }
+        let Some(frame) = whole.live(engine.slab()) else { return Err(Broken::Group) };
+        if engine.frame(source, current.assembly.key, frame) == Took::Stop {
+            current.is_open = false;
+            current.is_cut = true;
+        }
+        Ok(None)
+    }
+
+    /// A group of a fetch or of a head is over.
+    fn end_fetched<E: Engine>(&mut self, id: u64, current: Option<Current>, state: State, engine: &mut E) {
+        let Some(mut current) = current else { return };
+        let key = current.assembly.key;
+        if let Some(sub) = self.subs.get_mut(&id) {
+            if let (Some(source), true) = (sub.source, current.is_open) {
+                let is_whole = !current.is_cut && state != State::Incomplete(Cut::Truncated);
+                let finish = if is_whole { Finish::Whole { end_ts: current.assembly.end_ts } } else { Finish::Cut };
+                engine.end(source, key, finish);
+                sub.last_key = sub.last_key.max(Some(key));
+            }
+            return current.release(engine.slab());
+        }
+        let Some(fetch) = self.fetches.get(&id) else { return current.release(engine.slab()) };
+        let state = match state {
+            _ if current.is_cut => State::Incomplete(Cut::Truncated),
+            State::Complete { .. } => State::Complete { end_ts: current.assembly.end_ts },
+            state => state,
+        };
+        let number = fetch.number;
+        let mut frames = Vec::new();
+        for whole in std::mem::take(&mut current.frames) {
+            frames.push(whole.held());
+        }
+        let prev = current.id.map_or(Prev::Unknown, prev);
+        current.release(engine.slab());
+        match Group::new(key, prev, 0, state, frames, engine.slab()) {
+            Some(group) => engine.answer(number, Got::Group(group)),
+            None => engine.answer(number, Got::Gone { from: key, to: key.saturating_add(1) }),
+        }
+    }
+
+    /// The peer says that these groups don't exist, or that it can't tell.
+    fn absent<E: Engine>(&mut self, id: u64, start: u64, end: u64, is_known: bool, engine: &mut E) {
+        if let Some(sub) = self.subs.get(&id) {
+            if let Some(source) = sub.source {
+                engine.drop_groups(source, Dropped { start, end });
+            }
+        } else if let Some(fetch) = self.fetches.get(&id) {
+            engine.answer(
+                fetch.number,
+                if is_known { Got::Skipped { from: start, to: end } } else { Got::Gone { from: start, to: end } },
+            );
+        }
+    }
+
+    // ---- How they end
+
+    /// The stream is over, and all of it is here.
+    fn conclude_lane<E: Engine, T: Transport>(
+        &mut self,
+        mut lane: Lane,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let may_end = match &lane.what {
+            What::Fresh => false,
+            What::Group { reader, .. } => reader.may_end(),
+            What::Fetch { reader, .. } => reader.may_end(),
+        };
+        if !may_end || !lane.carry.is_empty() {
+            lane.release(engine.slab());
+            return session.close(session::PROTOCOL_VIOLATION, out);
+        }
+        let Some(id) = lane.of else { return lane.release(engine.slab()) };
+        if let What::Group { .. } = lane.what {
+            // There is only one subgroup here, so what it has is all that the group ever has.
+            if let Some(source) = self.subs.get(&id).and_then(|sub| sub.source) {
+                if lane.current.as_ref().map_or(false, |current| !current.is_open) {
+                    // It had nothing, not even an end.
+                    return self.lose(lane, None, engine, session, out);
+                }
+                self.end_group(&mut lane, source, engine);
+            }
+            lane.release(engine.slab());
+            return self.leave(id, engine, session, out);
+        }
+        let next = match &lane.what {
+            What::Fetch { next, .. } => *next,
+            _ => 0,
+        };
+        let current = lane.current.take();
+        if let Some(sub) = self.subs.get_mut(&id) {
+            let is_newest = match (&current, sub.largest) {
+                (Some(current), Some(largest)) => {
+                    current.is_open && !current.is_cut && current.assembly.key == largest.group
+                }
+                _ => false,
+            };
+            sub.head = Head::Over;
+            if let (Some(source), Some(largest)) = (sub.source, sub.largest) {
+                let start = current.as_ref().map_or(next, |it| it.assembly.key.saturating_add(1));
+                let end = largest.group.saturating_add(1);
+                if start < end {
+                    engine.drop_groups(source, Dropped { start, end });
+                }
+            }
+            if is_newest && current.as_ref().map_or(false, |it| it.assembly.end_ts.is_none()) {
+                sub.last_key = sub.last_key.max(sub.largest.map(|largest| largest.group));
+                sub.joint = current.map(|current| current.assembly);
+            } else {
+                self.end_fetched(id, current, State::Complete { end_ts: None }, engine);
+            }
+            self.retry();
+            return self.leave(id, engine, session, out);
+        }
+        let is_open = match (&current, self.fetches.get(&id)) {
+            (Some(current), Some(fetch)) => fetch.is_open && current.assembly.key.saturating_add(1) == fetch.to,
+            _ => false,
+        };
+        let state = if is_open { State::Incomplete(Cut::Truncated) } else { State::Complete { end_ts: None } };
+        self.end_fetched(id, current, state, engine);
+        self.end_fetch(id, false, engine, session, out);
+    }
+
+    /// A stream won't have any more for us, though its group may.
+    fn lose<E: Engine, T: Transport>(
+        &mut self,
+        mut lane: Lane,
+        broken: Option<Broken>,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        if broken == Some(Broken::Session) {
+            lane.release(engine.slab());
+            return session.close(session::PROTOCOL_VIOLATION, out);
+        }
+        let Some(id) = lane.of else { return lane.release(engine.slab()) };
+        if broken == Some(Broken::Track) {
+            lane.release(engine.slab());
+            return self.malformed(id, engine, session, out);
+        }
+        if self.fetches.contains_key(&id) {
+            lane.release(engine.slab());
+            return self.end_fetch(id, true, engine, session, out);
+        }
+        let is_head = matches!(lane.what, What::Fetch { .. });
+        if let (Some(current), Some(source)) = (lane.current.take(), self.subs.get(&id).and_then(|sub| sub.source)) {
+            let key = current.assembly.key;
+            if current.is_open {
+                engine.end(source, key, Finish::Cut);
+            } else if !current.is_cut {
+                engine.drop_groups(source, Dropped { start: key, end: key.saturating_add(1) });
+            }
+            current.release(engine.slab());
+            if !is_head {
+                self.passed(id, key, engine);
+            }
+        }
+        lane.release(engine.slab());
+        if is_head {
+            self.behead(id, engine);
+        }
+        self.leave(id, engine, session, out);
+    }
+
+    /// One stream less is open for a subscription.
+    fn leave<E: Engine, T: Transport>(&mut self, id: u64, engine: &mut E, session: &mut Session, out: &mut T) {
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        sub.open = sub.open.saturating_sub(1);
+        if sub.head == Head::Over {
+            if let Some(join) = sub.join.take() {
+                self.joins.remove(&join);
+                session.finish(join, out);
+            }
+        }
+        self.conclude(id, false, engine, session, out);
+    }
+}
+
+/// Has the engine open the group, unless it did. False if that has no use for it.
+fn open<E: Engine>(source: u64, current: &mut Current, engine: &mut E) -> bool {
+    if current.is_open {
+        return true;
+    }
+    let Some(id) = current.id else { return false };
+    current.is_open = engine.open(source, id, current.assembly.first()) == Took::Kept;
+    current.is_open
+}

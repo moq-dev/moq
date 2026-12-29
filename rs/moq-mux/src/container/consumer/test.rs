@@ -622,6 +622,8 @@ async fn a_stalled_group_is_skipped_at_the_max_delay() {
 		("groups the budget holds between them", skipping(100),
 			"o0 => 0 | g30 g60 g90 g120 g150 end => gap0+30 30 60 90 120 150 done"),
 		("groups of several frames", skipping(0), "o0 => 0 | g50,55,60 g100,105,110 end => gap0+50 50 55 60 100 105 110 done"),
+		("an adjacent audio group's own frames cannot evict a readable tail", Setup { kind: Kind::Audio, ..skipping(60) },
+			"o0 => 0 | +0:20,40,60,80 .0 g100,120,140,160,180 => 20 40 60 80 100 120 140 160 180"),
 		// What the older group could still present runs up to where the newer one begins.
 		("not one a newer group raced ahead of within the budget", skipping(2_000),
 			"o0,500 => 0 500 | o2500,3000 => | +0:1000 => 1000 | .0 => 2500 3000 | o5000,7000 => gap3000+2000 5000 7000"),
@@ -1399,6 +1401,26 @@ async fn a_narrow_join_is_held_at_its_start_until_the_max_passes() {
 	}
 }
 
+/// The warmup widens the subscription only until the reader has read that far: kept on, it would hold a
+/// hole open, and keep a stale group, that much past the max delay for good.
+#[kio::test]
+async fn a_warmed_reader_drops_the_warmup_from_its_subscription() {
+	let live = |max| Start::Live {
+		min: None,
+		max: Some(ms(max)),
+	};
+	let setup = local(Kind::Audio, all()).playing(delay(None, 200), 80);
+	let mut rig = Rig::new(&setup, "").await;
+	rig.run("g0 r g40 r").await;
+	assert_eq!(starts(rig.reader()), live(280));
+	rig.run("g80 r g120 r").await;
+	assert_eq!(starts(rig.reader()), live(200));
+	assert_eq!(rig.reader().newest(), Some(ms(120)));
+	// The delay moves without bringing it back.
+	rig.reader().set_delay(delay(None, 100));
+	assert_eq!(starts(rig.reader()), live(100));
+}
+
 // ---- Events, demand and memory ----
 
 /// The exporter path reads events directly: the end a group finished at follows its last frame, and an
@@ -1510,6 +1532,42 @@ async fn a_paused_reader_resumes_within_its_max_delay() {
 			"max buffer {buffer}, received {received}"
 		);
 	}
+}
+
+/// Read one frame for every two published, then keep pace. Each group arrives fresh, but once
+/// the reader falls a budget behind it must pass over one group per read until it keeps up.
+#[kio::test]
+async fn a_slow_reader_stays_within_its_max_delay() {
+	let mut rig = Rig::new(&local(Kind::Video, live(ms(500))), "").await;
+	assert_eq!(rig.run("g0 r").await, ["0"]);
+	for tick in 1..=60_u64 {
+		let now = tick * 100;
+		rig.run(&format!("~100 g{now}")).await;
+		if tick <= 40 && tick % 2 != 0 {
+			continue;
+		}
+		let frame = rig.reader().read_frame().await.unwrap().unwrap();
+		let expected = (now / 2).max(now.saturating_sub(500));
+		assert_eq!(frame.timestamp, ts(expected * 1_000), "at {now} ms");
+	}
+	assert_eq!(drained(rig.reader()), "5600 5700 5800 5900 6000");
+}
+
+#[kio::test]
+async fn a_slow_reader_finishes_the_started_group_before_shedding() {
+	let video = || local(Kind::Video, live(ms(100)));
+	#[rustfmt::skip]
+	check([
+		("by media time", video(), "g0,10,20,30 r g100 r g200 r g300 r end => 0 10 20 30 gap30+170 200 300 done"),
+		("through markers", video(), "g0,10 r g100 g200e g210e g300 g400 end => 0 10 gap10+290 300 400 done"),
+		("by wall time", video(), "g0,10 r g100 g200 r ~100 g210 end => 0 10 gap10+190 200 210 done"),
+		("paced replay without another arrival", video(), "g0,10 r g100 g200 r ~100 end => 0 10 100 200 done"),
+		("an audio drain after its end", local(Kind::Audio, live(ms(100))),
+			"g0e,10 r g100 g200 end => end0 10 100 200 done"),
+		("a decode error survives", video(), "g0,10,20,30 r g100x r g200 r g300 r end => 0 10 20 30 error done"),
+		("a rewind survives", video(), "g100,110,120,130 r g200,50 r g300 r g400 r end => 100 110 120 130 rewind done"),
+	])
+	.await;
 }
 
 /// A paused payload reader must not retain metadata for cache entries that were evicted.

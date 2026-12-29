@@ -47,11 +47,11 @@ _web = []
 # group as the cache pool does. Also exposes the reconnect model and hashable
 # policy inputs for joint lifecycle checks. Meant for dev-dependencies. Off by default and
 # left out of docs.rs.
-test-support = ["kixel-net/test-support"]
+_test = ["kixel-net/_test"]
 
 # The reconnect model's inputs newer than the published `Event`, which is exhaustive, so a
 # variant without this feature would break it. Private to moq-tokio's lifecycle checks.
-_model = ["test-support"]
+_model = ["_test"]
 
 [dependencies]
 arrayvec = "0.7"
@@ -76,11 +76,11 @@ futures-channel = { workspace = true }
 futures-util = { workspace = true, features = ["async-await"] }
 # The tests' executor, with simulated time and the installed manual clock.
 kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
-kixel-net = { path = "../kixel-net", features = ["test-support"] }
+kixel-net = { path = "../kixel-net", features = ["_test"] }
 # The exhaustive model checker for the state-machine tests.
 klaw = { workspace = true }
 # This crate's own doors, for its integration tests and benches.
-moq-net = { path = ".", features = ["_kixel", "_relay", "test-support"] }
+moq-net = { path = ".", features = ["_kixel", "_relay", "_test"] }
 pollster = { workspace = true }
 proptest = { workspace = true }
 qmux = { path = "../qmux", default-features = false }
@@ -183,11 +183,11 @@ harness = false
 required-features = ["_fuzz"]
 
 # Receives frames through the private session reader via the `fuzz` module, and evicts them
-# through `test-support`.
+# through `_test`.
 [[bench]]
 name = "backing"
 harness = false
-required-features = ["_fuzz", "test-support"]
+required-features = ["_fuzz", "_test"]
 
 [[bench]]
 name = "group"

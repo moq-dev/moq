@@ -25,6 +25,7 @@ pub(crate) use moq_crypto::provider::Sha256;
 pub use moq_crypto::provider::{Provider, install_default, provider};
 
 /// The provider's SHA-256 primitives, which certificate fingerprints and the mDNS proofs use.
+#[cfg(any(feature = "mdns", feature = "_relay", test))]
 pub(crate) fn sha(provider: &rustls::crypto::CryptoProvider) -> Result<Sha256, crate::tls::Error> {
 	Sha256::new(provider).ok_or(crate::tls::Error::NoSha256)
 }

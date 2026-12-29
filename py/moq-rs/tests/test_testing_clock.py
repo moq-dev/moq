@@ -31,7 +31,7 @@ def test_a_pending_timer_waits_for_advance() -> None:
             track = route.broadcast.publish_track("track", moq.TrackInfo(max_age=None))
             # A range with no start and no delay.min reaches back over every group
             # delay.max keeps; a timed start would be history, which never goes stale.
-            consumer = track.consume(moq.Subscription(delay=moq.Delay(max=timedelta(seconds=1))))
+            consumer = track.consume_ordered(moq.Subscription(delay=moq.Delay(max=timedelta(seconds=1))))
 
             # Group 0 stalls after its first frame, so a read of its next frame waits
             # until group 1 has been out for delay.max: a native timer is pending.

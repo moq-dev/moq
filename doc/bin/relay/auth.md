@@ -20,14 +20,16 @@ A grant specifies which **path prefixes** a session may publish and subscribe to
 
 With `[auth] url`, the relay POSTs JSON to your auth server on each session event:
 
-- **`connect`**: carries session metadata (`id`, `node`, `relay`, `transport`, `path`, `query`, `token`, `host`, `server_name`, verified `tls` chain, or embedded `identity`). Return `2xx` with a JSON grant to admit, or `401`/`403` (optionally `{"reason": "refused"|"forbidden"|"expired"|"malformed"|"limit", "detail": "...", "root": "...", "tier": "..."}`) to reject. `"limit"` says the credential or address has too many live sessions: sessions close with `TOO_MANY_REQUESTS` and HTTP requests get `429`. A token presented in band is retried with backoff, and so is a client's first connect closed with `TOO_MANY_REQUESTS`; any other refusal of a first connect stops the client, so your app decides when to try again. In 0.22, `@moq/auth` parses it as `"refused"`.
+- **`connect`**: carries session metadata (`id`, `node`, `relay`, `transport`, `path`, `query`, `token`, `host`, `server_name`, verified `tls` chain, or embedded `identity`). Return `2xx` with a JSON grant to admit, or `401`/`403` (optionally `{"reason": "refused"|"forbidden"|"expired"|"malformed"|"limit", "detail": "...", "root": "...", "tier": "..."}`) to reject. `"limit"` says the credential or address has too many live sessions: sessions close with `TOO_MANY_REQUESTS` and HTTP requests get `429`. A token presented in band is retried with backoff, and so is a client's first connect closed with `TOO_MANY_REQUESTS`; any other refusal of a first connect stops the client, so your app decides when to try again.
 - **`attach`**: an additional credential presented [in band](#in-band-renewal) on a live session.
 - **`revalidate`**: periodic re-check on the grant's `revalidate` interval (requires `expires`). Returning narrower or wider prefixes resizes the live session in place; returning `401`/`403` revokes that credential. An outage keeps it until `expires` while the relay retries. Under a grant with that interval, also sent when a session [starts or stops publishing](#publisher-caps).
 - **`end`**: sent on close with duration, close reason, and byte counts.
 
 If your server or a proxy in front of it checks the relay's own Basic secret, answer a wrong one with `401` and `WWW-Authenticate: Basic`. The relay then treats your server as unavailable instead of refusing the client: new sessions fail and count as `unavailable`, while live ones stay until `expires`. Leave that header off when you reject a client's credential, or the relay keeps its live session.
 
-A grant JSON object sets `publish` and `subscribe` prefix lists (optionally with [bitrate caps](#bitrate-caps) or `exclude_hidden`), plus optional `root`, read-only `mounts`, `expires`, `revalidate`, stats `tier`/`label`, [`metadata`](#connection-metadata), and `link` (`"peer"` or `"upstream"`, for other relays only). Use [`moq-auth`](/lib/rs/moq-auth) (Rust) or [`@moq/auth`](/lib/js/auth) (TypeScript) to parse requests and build valid grants.
+A grant JSON object sets `publish` and `subscribe` prefix lists (optionally with [bitrate caps](#bitrate-caps) or `exclude_hidden`), plus optional `root`, read-only `mounts`, `expires`, `revalidate`, stats `tier`/`label`/`publisher`, [`metadata`](#connection-metadata), and `link` (`"peer"` or `"upstream"`, for other relays only). Use [`moq-auth`](/lib/rs/moq-auth) (Rust) or [`@moq/auth`](/lib/js/auth) (TypeScript) to parse requests and build valid grants.
+
+`publisher` is an opaque ID copied into the live ingress `publishers` list in relay stats for each broadcast path. It is independent of `label`, is limited to 128 UTF-8 bytes, and is updated in place when a revalidation returns a different value. Relays before 0.23 refuse a grant that names it. Upgrade relays before auth servers emit it, or check the request's `relay` and send it only to a release that reads the field.
 
 ```toml
 [auth]
@@ -139,7 +141,7 @@ moq auth verify --key public.jwk --in alice.jwt
 moq auth serve --key public.jwk   # or --key-dir /etc/moq/keys/ or --key-set keys.jwks
 ```
 
-Pass the token via `--connect-token <token>` (or `tokens: [token]` in JS / bindings) so it rides `SETUP`, or via `?jwt=<token>` in the URL. While a client also offers versions before `moq-lite-07` (the default), the first token goes in the URL query too, where a proxy can log it. Offer only `moq-lite-07` to avoid that, such as with `--connect-version moq-lite-07`. To limit what a leaked signing key can mint, scope it at generation with `--publish`, `--subscribe`, `--push`, or `--listen`, such as `moq auth generate --root rooms/123 --publish '' --subscribe ''`. `--root` alone scopes nothing.
+Pass the token via `--connect-token <token>` (or `tokens: [token]` in JS / bindings) so it rides `SETUP`, or via `?jwt=<token>` in the URL. Do not configure both on a caller URL. A caller-configured URL carrying even an empty `?jwt=` is rejected alongside non-empty tokens. While a client also offers versions before `moq-lite-07` (the default), the first token configuration may go in the URL query internally, where a proxy can log it. Offer only `moq-lite-07` to avoid that, such as with `--connect-version moq-lite-07`. Peer-supplied GOAWAY redirects may carry their own `?jwt=` alongside configured tokens. To limit what a leaked signing key can mint, scope it at generation with `--publish`, `--subscribe`, `--push`, or `--listen`, such as `moq auth generate --root rooms/123 --publish '' --subscribe ''`. `--root` alone scopes nothing.
 
 A broadcast outside the publish grant is withheld while the session stays up. On `moq-lite-07` (the default), where a client learns its grant, it also logs an error naming the broadcast, `moq import` and `moq transcode` exit non-zero for an uncovered explicit publish, and optional `--echo` feedback logs a warning and keeps `moq play` or `moq export` running.
 
@@ -158,6 +160,8 @@ On `moq-lite-07` (the default), clients can present fresh JWTs over a live sessi
 | `root` | Base path (optional). |
 | `publish` | Prefixes allowed to publish under `root` (`""` = everything; omitted = none). |
 | `subscribe` | Prefixes allowed to subscribe to under `root`. |
+| `push` | Prefixes allowed to push tracks under `root` (over `kixel-00-wip`). |
+| `listen` | Prefixes allowed to listen for pushed tracks under `root` (over `kixel-00-wip`). |
 | `exp`, `iat`, `nbf` | Standard JWT timestamps (`exp` closes or drops the grant at expiry). |
 | `jti` | Optional token ID (`moq auth sign --id`) for revocation tracking. |
 | `iss`, `sub` | Accepted and ignored. |
@@ -218,9 +222,9 @@ cert = "/etc/moq/relay.pem"
 key = "/etc/moq/relay.key"
 ```
 
-Set default rights in `[mtls]` or with flags such as `--mtls-publish '' --mtls-subscribe '' --mtls-link peer` for a relay mesh. In the TOML file watched by `moq auth serve`, key each certificate rule by its SHA-256 fingerprint.
+Set default rights in `[mtls]` or with flags such as `--mtls-publish '' --mtls-subscribe '' --mtls-link peer` for a relay mesh. Per-certificate rules also accept `push` and `listen` alongside `publish`, `subscribe`, `link`, `tier`, and `revoked`. In the TOML file watched by `moq auth serve`, key each certificate rule by its SHA-256 fingerprint.
 
-**To revoke a certificate, set `revoked = true`.** The server refuses any verified chain containing that leaf, intermediate, or root, even if the leaf has its own grant or the `[mtls]` defaults change. A relay that reports only the leaf allows only leaf revocation. With `--revalidate`, live sessions pick up a change at their next revalidation. Otherwise, call `moq auth revalidate` to ask the relay to re-check live sessions.
+**To revoke a certificate, replace its rule table with only `revoked = true`.** The server refuses any verified chain containing that leaf, intermediate, or root, even if the `[mtls]` defaults change. A table that combines `revoked = true` with grant fields is rejected, so an auth reload keeps the last valid policy and the old grant remains active until the table is fixed. A relay that reports only the leaf allows only leaf revocation. With `--revalidate`, live sessions pick up a change at their next revalidation. Otherwise, call `moq auth revalidate` to ask the relay to re-check live sessions.
 
 Otherwise, the rule nearest the leaf wins. Omitted roles inherit the server-wide defaults. Existing rules with `publish = []` and `subscribe = []` still deny access when they win and no other roles grant access.
 
@@ -287,7 +291,7 @@ The 0.14 relay's auth flags moved to `moq auth serve`, and the relay points
 | `--auth-public PREFIX` | `--public-publish PREFIX --public-subscribe PREFIX` |
 | `--auth-public-publish` / `--auth-public-subscribe` | `--public-publish` / `--public-subscribe` |
 | `--auth-public-api URL` | your own server answering the contract |
-| `--auth-mtls-tier LABEL` | `--tier LABEL` (one tier per server) |
+| `--auth-mtls-tier LABEL` | `--tier LABEL` (one tier per server on CLI, or per-certificate `tier` in TOML) |
 | `listen.tls.root` alone admitting a peer unscoped | `--mtls-publish '' --mtls-subscribe '' --mtls-link peer` |
 | `--auth-api` (token or proxy mode), `Cache-Control` | `--auth-url` pointed at any server answering the contract; `revalidate` and `expires` in the grant |
 | `--auth-domain` | your server reads `host` (present over plaintext too) and decides |

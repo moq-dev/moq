@@ -712,7 +712,7 @@ fn starts_at_pcr_jump(bytes: &[u8]) -> bool {
 }
 
 /// A publisher and a viewer joined by an in-memory relay, for as long as the sessions are held.
-async fn passthrough_relay(
+pub(crate) async fn passthrough_relay(
 	version: moq_net::Version,
 ) -> (
 	moq_net::origin::Producer,

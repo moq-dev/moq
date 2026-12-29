@@ -14,7 +14,7 @@ use kixel_net::{
 	},
 };
 
-use crate::support::{World, edge, noop};
+use crate::link::support::{World, edge, noop};
 
 /// Bytes a session's streams may still write between them, `None` without limit.
 type Credit = kio::Shared<Option<usize>>;
@@ -72,10 +72,14 @@ impl Session for Strict {
 		self.inner.send_group(priority)
 	}
 
-	fn send_datagram(&self, mut payload: Bytes, options: SendOptions<'_, Ungrouped>) -> Result<(), memory::Error> {
-		match payload.len() > self.max_datagram_size() {
+	fn send_datagram_buf(
+		&self,
+		payload: &mut dyn bytes::Buf,
+		options: SendOptions<'_, Ungrouped>,
+	) -> Result<(), memory::Error> {
+		match payload.remaining() > self.max_datagram_size() {
 			true => Err(memory::Error::Closed),
-			false => self.inner.send_datagram_buf(&mut payload, options),
+			false => self.inner.send_datagram_buf(payload, options),
 		}
 	}
 

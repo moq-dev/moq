@@ -1,6 +1,7 @@
 import { Errors as NetError } from "@moq/net";
 import { MAX_FRAME_BYTES, TAIL_BYTES, tailCharge } from "../limits.ts";
 import { stringify } from "../parse.ts";
+import type { Schema } from "../schema.ts";
 import type { Span } from "./decoder.ts";
 
 /** Frames (header included) in one group before a new group is forced, matching the Snapshot cap. Bounds how many operations a joiner must replay after its checkpoint. */
@@ -10,7 +11,10 @@ const MAX_GROUP_FRAMES = 1024;
 type Edit = { push: string } | { pop: number } | { restate: true };
 
 /** Options for an {@link Encoder}. */
-export interface Config {
+export interface Config<T = unknown> {
+	/** Validate and normalize each record before it is pushed. A record that fails throws, leaving the window unchanged. */
+	schema?: Schema<T>;
+
 	/**
 	 * Encode edits as ops appended to the group's header. `false` restates the window in a new
 	 * single-frame group for every edit.
@@ -66,6 +70,7 @@ export interface Pending extends Encoded {
  * @public
  */
 export class Encoder<T> {
+	#schema?: Schema<T>;
 	#ops: boolean;
 	#checkpointRecords?: number;
 
@@ -87,7 +92,8 @@ export class Encoder<T> {
 	// flag belonging to a newer frame.
 	#generation = 0;
 
-	constructor(config: Config = {}) {
+	constructor(config: Config<T> = {}) {
+		this.#schema = config.schema;
 		this.#ops = config.ops ?? true;
 		this.#checkpointRecords = config.checkpointRecords;
 		if (
@@ -141,10 +147,10 @@ export class Encoder<T> {
 		if (this.#pending) this.#resyncGroup();
 		if (this.end >= Number.MAX_SAFE_INTEGER) throw new Error("window index exceeds the safe integer range");
 
-		// Encode before touching the window, so a value that can't be serialized leaves the encoder
+		// Encode before touching the window, so a value that is refused or can't be serialized leaves the encoder
 		// exactly as it was.
 		// A header nests each record two containers deep, in its object and its `records` array.
-		const text = stringify(value, 2);
+		const text = stringify(this.#schema ? this.#schema.parse(value) : value, 2);
 
 		const edit: Edit = { push: text };
 		if (this.#resync || !this.#opAllowed()) {

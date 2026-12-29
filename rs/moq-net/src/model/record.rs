@@ -1036,15 +1036,16 @@ impl Record {
 				None if self.pending.contains_key(&end) => break,
 				None => {
 					let local = match fold {
-						Fold::Debt => [
+						// A copy may already have forwarded its stale skips to the front
+						// while its drop poll still owes the verdict to the wire.
+						Fold::Debt if !reader.reports => [
 							self.delivered.settled_run_end(end),
 							self.written_off.get(&end).map(|run| run.end),
 							self.skipped.run_end(end),
-							// Its wire would never hear of one the drop poll has yet to report.
-							beside.given_up_end(end).filter(|_| !reader.reports),
+							beside.given_up_end(end),
 						],
 						Fold::Retire { .. } => [self.delivered.run_end(end), None, None, None],
-						Fold::Immutable => [self.delivered.settled_run_end(end), None, None, None],
+						Fold::Immutable | Fold::Debt => [self.delivered.settled_run_end(end), None, None, None],
 					};
 					let Some(run_end) = local.into_iter().flatten().max() else {
 						let Fold::Retire { below } = fold else {

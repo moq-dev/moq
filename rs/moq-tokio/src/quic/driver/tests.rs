@@ -961,15 +961,9 @@ impl AsyncUdpSocket for HoldUntilRetry {
 			let mut state = self.state.lock().unwrap();
 			state.received = true;
 			for (destination, contents, segment_size) in state.queue.drain(..) {
-				self.inner
-					.try_send(&kuic_sock::udp::Transmit {
-						destination,
-						ecn: None,
-						contents: &contents,
-						segment_size,
-						src_ip: None,
-					})
-					.unwrap();
+				let mut transmit = kuic_sock::udp::Transmit::new(destination, &contents);
+				transmit.segment_size = segment_size;
+				self.inner.try_send(&transmit).unwrap();
 			}
 		}
 		received
@@ -1421,7 +1415,7 @@ async fn forwarded_packets_reach_their_owner() {
 		.zip(sockets)
 		.map(|(id, socket)| {
 			let mut config = factory.endpoint_config.clone();
-			config.cid_generator = Some(Arc::new(move || Box::new(ServerIdGenerator::new(&[id], 4))));
+			config.cid_generator = Some(Arc::new(ServerIdGenerator::new(&[id], 4)));
 			let forward = Forward::new(
 				socket,
 				&[id],
@@ -1605,7 +1599,7 @@ async fn two_datagram_readers() {
 async fn multiple_conns_with_zero_length_cids() {
 	let _guard = subscribe();
 	let mut factory = EndpointFactory::new();
-	factory.endpoint_config.cid_generator = Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0))));
+	factory.endpoint_config.cid_generator = Some(Arc::new(RandomConnectionIdGenerator::new(0)));
 	let server = {
 		let _guard = error_span!("server").entered();
 		factory.endpoint()
@@ -2432,14 +2426,14 @@ async fn close_during_handshake_does_not_wait_for_silent_peer() {
 }
 
 /// A socket whose output can be held independently of QUIC's flow control.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[derive(Debug)]
 struct ControlledSocket {
 	inner: super::sim::Socket,
 	output: Arc<Mutex<ControlledOutput>>,
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[derive(Debug, Default)]
 struct ControlledOutput {
 	blocked: bool,
@@ -2450,7 +2444,7 @@ struct ControlledOutput {
 	parked: kio::WaiterList,
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 impl ControlledOutput {
 	/// Wait until a send parks on the blocked socket, past `attempts` earlier ones
 	async fn parked(output: &Mutex<Self>, attempts: usize) {
@@ -2480,13 +2474,13 @@ impl ControlledOutput {
 	}
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 const SIM_CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 4433);
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 const SIM_SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 443);
 
 /// The client may already have a connection when it moves, or dial only afterwards.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn mtu_probes_follow_the_bound_socket() {
 	for dial_first in [false, true] {
@@ -2528,7 +2522,7 @@ fn mtu_probes_follow_the_bound_socket() {
 
 /// Connects a client on [`SIM_CLIENT`] to a server on `socket`, bound to [`SIM_SERVER`], with no
 /// idle timeout, returning both endpoints and then both ends of the connection
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 async fn sim_pair(
 	network: &super::sim::Network,
 	socket: impl Into<endpoint::Socket>,
@@ -2551,7 +2545,7 @@ async fn sim_pair(
 }
 
 /// A client connected to a server whose output the test holds, with the handshake settled
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 struct Controlled {
 	output: Arc<Mutex<ControlledOutput>>,
 	_client: Endpoint,
@@ -2562,7 +2556,7 @@ struct Controlled {
 	peer: Connection,
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 impl Controlled {
 	async fn connect() -> Self {
 		let network = super::sim::Network::new(1);
@@ -2589,7 +2583,7 @@ impl Controlled {
 	}
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 impl AsyncUdpSocket for ControlledSocket {
 	fn poll_recv(
 		&self,
@@ -2635,7 +2629,7 @@ impl AsyncUdpSocket for ControlledSocket {
 }
 
 /// Output resumes on release, and closing never depends on that release.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn a_close_behind_a_blocked_socket_is_bounded() {
 	for release in [false, true] {
@@ -2686,7 +2680,7 @@ fn a_close_behind_a_blocked_socket_is_bounded() {
 
 /// A peer that stopped answering, its link cut, does not hold the close open past the closing
 /// period: every connection has a timer left to end its activity, with no idle timeout to help.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn close_ends_at_the_closing_period_for_a_silent_peer() {
 	kio::clock::sim::run(async {
@@ -2705,7 +2699,7 @@ fn close_ends_at_the_closing_period_for_a_silent_peer() {
 
 /// A close that outlasts [`CLOSE_STALL`] logs once which connections it waits on and where each
 /// stands, and still ends only when they do.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[tracing_test::traced_test]
 #[test]
 fn a_stalled_close_reports_its_connections() {
@@ -2735,7 +2729,7 @@ fn a_stalled_close_reports_its_connections() {
 
 /// What arrived before a close stays readable for as long as a handle is left, even past the
 /// driver, and goes with the last one rather than with the closing period.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn a_closed_connection_keeps_unread_data_only_for_its_handles() {
 	kio::clock::sim::run(async {
@@ -2785,7 +2779,7 @@ fn a_closed_connection_keeps_unread_data_only_for_its_handles() {
 
 /// A datagram the socket held from before a local close is not the CONNECTION_CLOSE, so
 /// sending it leaves `closed` waiting for the close itself.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn closed_waits_past_a_datagram_held_from_before_the_close() {
 	use futures_util::FutureExt;
@@ -2972,7 +2966,7 @@ async fn observed_reset_holds_the_stream_slot_until_released() {
 	}
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn fin_lease_survives_a_later_reset() {
 	kio::clock::sim::run(async {
@@ -3014,7 +3008,7 @@ fn connection_wakes_wait_until_unlock() {
 	assert_eq!(counter.wakes(), 1);
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn dropping_after_the_final_write_delivers_data_and_fin_together() {
 	use moq_net::transport::poll::SendStream as _;
@@ -3039,7 +3033,7 @@ fn dropping_after_the_final_write_delivers_data_and_fin_together() {
 	});
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn close_capsule_and_fin_share_a_stream_frame() {
 	use crate::quic::web;
@@ -3065,7 +3059,7 @@ fn close_capsule_and_fin_share_a_stream_frame() {
 fn packets() -> impl FnMut() -> kuic::ConnectionEvent {
 	use kuic::endpoint::{Config, DatagramEvent, Dial, Endpoint, Received};
 	let mut config = Config::default();
-	config.cid_generator = Some(Arc::new(|| Box::new(kuic::RandomConnectionIdGenerator::new(0))));
+	config.cid_generator = Some(Arc::new(kuic::RandomConnectionIdGenerator::new(0)));
 	let mut endpoint = Endpoint::new(config, true).unwrap();
 	let remote = "127.0.0.1:443".parse().unwrap();
 	let client = kuic::client::Config::with_root_certificates(EndpointFactory::new().roots()).unwrap();

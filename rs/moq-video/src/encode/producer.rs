@@ -386,6 +386,15 @@ impl Producer {
 		}
 	}
 
+	/// The open encoder's effective settings, or `None` while no encoder is open.
+	/// Like [`name`](Self::name), this can change when a write reopens the encoder.
+	pub fn applied(&self) -> Option<super::Applied> {
+		match &self.encoding {
+			Encoding::Open(sink) => Some(sink.applied()),
+			Encoding::Idle | Encoding::Disabled => None,
+		}
+	}
+
 	/// This rendition's place in a simulcast ladder, for the next rendition up to take as its
 	/// [`Options::lower`].
 	pub fn rung(&self) -> Rung {
@@ -650,14 +659,6 @@ impl Producer {
 			self.encoding = Encoding::Idle;
 		}
 		self.mark()
-	}
-
-	/// What the open encoder's backend applied.
-	pub(crate) fn applied(&self) -> Option<super::Applied> {
-		match &self.encoding {
-			Encoding::Open(sink) => Some(sink.applied()),
-			Encoding::Idle | Encoding::Disabled => None,
-		}
 	}
 
 	/// The group a subscriber wants past the largest published; see [`Publisher::wanted`].

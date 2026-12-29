@@ -32,6 +32,8 @@ pub(super) struct Refresh {
 	/// What admission fixed, except `dial`, `accept`, `push`, and `listen`, the union of the live credentials'.
 	admitted: Granted,
 	stats: moq_net::stats::Session,
+	/// What the live credentials let the session read, held in `stats`.
+	levels: Vec<moq_net::stats::Level>,
 	/// The connection credential's tier, shared with the lease.
 	tier: super::LiveTier,
 	role: Option<Role>,
@@ -278,6 +280,7 @@ impl Refresh {
 			source: lease.source.take(),
 			admitted: lease.token.clone(),
 			stats: lease.stats.clone(),
+			levels: std::mem::take(&mut lease.levels),
 			tier: lease.tier.clone(),
 			role,
 			credentials: Keyed::default(),
@@ -299,10 +302,14 @@ impl Refresh {
 		let Some(fresh) = this.checked(&initial.grant) else {
 			return Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		};
-		if fresh.tier != this.admitted.tier || fresh.label != this.admitted.label {
+		if fresh.tier != this.admitted.tier
+			|| fresh.label != this.admitted.label
+			|| fresh.publisher != this.admitted.publisher
+		{
 			this.tier
 				.retag(&this.stats, &fresh)
 				.map_err(|reason| super::error(&reason))?;
+			this.admitted.publisher = fresh.publisher.clone();
 		}
 		// A gateway's transport, and a link's, took the caps the lease was built with, so a grant
 		// that changed them since reaches it here rather than with the window.
@@ -462,6 +469,13 @@ impl Refresh {
 		connection.expires = None;
 		self.handle.authorize(&connection);
 
+		// Hold the new before releasing the old, so a view both name lives on.
+		let readable = self
+			.credentials
+			.values()
+			.map(|credential| &credential.grant.subscribe.path);
+		self.levels = self.admitted.levels(&self.stats, readable.flatten());
+
 		let union = |verb: fn(&Grant) -> &moq_net::Prefixes| {
 			let live = self.credentials.values().map(|credential| verb(&credential.grant));
 			live.flat_map(|prefixes| prefixes.iter().cloned()).collect()
@@ -529,6 +543,7 @@ impl Refresh {
 			request.reject(SessionError::Unauthorized, reason.to_string());
 			return;
 		}
+		self.admitted.publisher = fresh.publisher.clone();
 		self.connection = Some(id);
 		self.admit(id, credential, request);
 	}
@@ -787,10 +802,11 @@ impl Refresh {
 					}
 				}
 				Event::Changed(id, Change::Grant(mut grant), consumer) if let Some(fresh) = self.checked(&grant) => {
-					if self.connection == Some(id)
-						&& let Err(reason) = self.tier.retag(&self.stats, &fresh)
-					{
-						return Ended::Close(reason.into());
+					if self.connection == Some(id) {
+						if let Err(reason) = self.tier.retag(&self.stats, &fresh) {
+							return Ended::Close(reason.into());
+						}
+						self.admitted.publisher = fresh.publisher.clone();
 					}
 					let credential = self.credentials.get_mut(id).expect("observed credential");
 					credential.expires = grant.deadline();

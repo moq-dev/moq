@@ -28,7 +28,7 @@ The Rust crates are the reference implementation of MoQ (MSRV: Rust 1.96+; macOS
 | [`moq-relay`](/bin/relay/), [`moq-cli`](/bin/cli) | Embeddable relay server and CLI router. |
 | [`kio`](/lib/rs/kio) | Async poll primitives and deterministic clock/simulator. |
 
-Lower-level infrastructure crates (`qmux`, `kuic-sock`, `moq-uring`, `kixel-net`, `moq-ffi`, `libmoq`, `web-transport`) are listed in the [Repository map](/setup/repository).
+Lower-level infrastructure crates (`kuic`, `kuic-sock`, `kongest`, `moq-crypto`, `qmux`, `moq-uring`, `kixel-net`, `moq-ffi`, `libmoq`, `web-transport`) are listed in the [Repository map](/setup/repository).
 
 ## Quick start
 
@@ -99,10 +99,7 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-- Pass credentials via `Client::with_credentials` (or `Connection::tokens().set(...)` to rotate in band) rather than `?jwt=` in the URL.
-- Update discovered addresses in place with `connection.set_addrs(addrs)`, which moves the live session only if its address left the list. `Client::with_target_switch(TargetSwitch::Failback)` also returns it to a restored preferred address.
-- Supported URL schemes: `https://` (WebTransport + WebSocket fallback), `moql://`/`moqt://` (raw QUIC), `ws://`/`wss://`, `tcp://`/`tls://`/`unix://`, and `http://` (localhost dev only).
-- Call `session.close().await` then `Client::close` for a graceful drain before exiting.
+- See [`moq-tokio`](/lib/rs/moq-tokio) for credentials (`with_credentials`, `tokens()`), address updates (`set_addrs`, `with_target_switch`), URL schemes, and graceful shutdown (`Client::close`).
 - Runnable examples: [`video.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/video.rs) and [`subscribe.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/subscribe.rs). See [QUIC tuning](/bin/relay/config#quic).
 
 ## Conventions

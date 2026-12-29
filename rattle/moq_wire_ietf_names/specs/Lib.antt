@@ -1,0 +1,18 @@
+-- What the clauses of this crate say.
+
+from Rattle.kixel_net.types use path-Path as Path
+from Rattle.moq_wire_ietf_names.types use door-Door as Door
+from Rattle.route_node.specs use Permits
+from Rattle.route_node.types use node-RouteNode as RouteNode, peers-Access as Access, peers-PeerId as PeerId
+from RattleGenerated.Prelude use length, ◌≤◌
+
+-- A session's door knows no more than 16 tokens.
+abbrev pub Bounded : Door → Type 0
+Bounded door = length door.known ≤ 16
+
+-- The scopes of the peer cover the path, as they are now.
+abbrev pub MaySubscribe : RouteNode → PeerId → Path → Type 0
+MaySubscribe routes peer path = Permits routes peer Access.Subscribe path
+
+abbrev pub MayPublish : RouteNode → PeerId → Path → Type 0
+MayPublish routes peer path = Permits routes peer Access.Publish path

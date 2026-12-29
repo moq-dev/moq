@@ -77,8 +77,8 @@ fn fleet(case: Case) -> Fleet {
 	let _clock = kio::clock::Manual::new().install(runtime.handle());
 	let (relay, handle, live) = runtime.block_on(async {
 		let mut config = Config::default();
-		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-		config.listen.tls.generate = vec!["localhost".into()];
+		config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tls.generate = vec!["localhost".into()];
 		let relay = Relay::load(config).await.unwrap().with_signals(false);
 		let mut handle = relay.activity();
 		let mut live = Vec::with_capacity(case.total);

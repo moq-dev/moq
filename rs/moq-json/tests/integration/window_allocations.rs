@@ -53,7 +53,8 @@ fn decode_allocates_only_the_output() {
 	assert!(allocations < 64, "{allocations} allocations for {RECORDS} pushes");
 
 	let mut events = std::iter::from_fn(|| group.next_event());
-	assert!(matches!(events.next(), Some(Event::Push { index: 0, value }) if value.bytes == 0));
+	assert!(matches!(events.next(), Some(Event::Checkpoint { index: 0, records })
+		if records.len() == RECORDS && records.iter().enumerate().all(|(i, value)| value.bytes == i as u64)));
 	assert!(
 		matches!(events.last(), Some(Event::Push { index, value }) if index == 2 * RECORDS as u64 - 1 && value.bytes == index)
 	);

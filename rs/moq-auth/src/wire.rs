@@ -9,11 +9,10 @@
 //! A role with a bitrate cap is written as an object, `{"path": [...], "rate": bps}`,
 //! which every older reader refuses rather than drop the cap.
 //!
-//! Until the version migrations [`alias`] names, a prefix is written and read as the
-//! subtree pattern releases before 0.22 spell it: `foo/**`, and `**` for the empty prefix.
+//! Prefixes are written bare. [`alias`] also reads the subtree patterns 0.22 writes.
 
 use crate::{Access, Link};
-use moq_net::{InvalidPrefix, Path, Prefix, Prefixes};
+use moq_net::{InvalidPrefix, Prefix, Prefixes};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::{DurationSeconds, MapPreventDuplicates, serde_as};
 use std::collections::BTreeMap;
@@ -384,12 +383,14 @@ pub(crate) struct Grant {
 	tier: Option<String>,
 	#[serde(deserialize_with = "present")]
 	label: Option<String>,
+	#[serde(deserialize_with = "present")]
+	publisher: Option<String>,
 	#[serde(skip_serializing_if = "Metadata::is_empty")]
 	metadata: Metadata,
 	#[serde(deserialize_with = "present")]
 	link: Option<Link>,
-	// TEMPORARY(0.22): the boolean every relay before 0.22 reads in place of `link`.
-	// Delete it at the next version migration, once no relay that predates `link` runs.
+	// TEMPORARY(0.23): read, never written. A 0.22 auth server writes `true` beside every
+	// `link`. Delete it in 0.24, once no 0.22 auth server runs.
 	#[serde(deserialize_with = "present")]
 	peer: Option<bool>,
 }
@@ -409,10 +410,10 @@ impl From<crate::Grant> for Grant {
 			revalidate: grant.revalidate,
 			tier: grant.tier,
 			label: grant.label,
+			publisher: grant.publisher,
 			metadata: Metadata::Entries(grant.metadata),
 			link: grant.link,
-			// TEMPORARY(0.22): every link is a peer to a relay that predates `link`.
-			peer: grant.link.map(|_| true),
+			peer: None,
 		}
 	}
 }
@@ -421,7 +422,7 @@ impl TryFrom<Grant> for crate::Grant {
 	type Error = String;
 
 	fn try_from(wire: Grant) -> Result<Self, Self::Error> {
-		// TEMPORARY(0.22): a bare `peer` is the link a relay before 0.22 reads.
+		// TEMPORARY(0.23): a bare `peer` is a peer link, as 0.22 reads it.
 		let link = match (wire.link, wire.peer) {
 			(link, None) => link,
 			(None, Some(peer)) => peer.then_some(Link::Peer),
@@ -442,6 +443,7 @@ impl TryFrom<Grant> for crate::Grant {
 			revalidate: wire.revalidate,
 			tier: wire.tier,
 			label: wire.label,
+			publisher: wire.publisher,
 			metadata,
 			link,
 		})
@@ -472,18 +474,9 @@ impl Default for Metadata {
 	}
 }
 
-/// TEMPORARY MIGRATION: grant lists as releases before 0.22 spell them.
-///
-/// Those releases read a member as a pattern: a bare `foo` is the one path `foo`, and `""`
-/// the root alone. So every list one of them reads, in a token, a key scope, or an auth
-/// server's grant, is written as the same subtrees in pattern form, `foo/**` and `**`, and
-/// a member spelled that way reads back as its prefix. Any other wildcard is still
-/// refused, and nothing else takes the alias: configs, flags, origin scopes, and AUTH_OK
-/// stay strict. `@moq/auth`'s `wire.ts` mirrors this.
-///
-/// Deleted in two steps (`quest/0.23/grant-alias-delete.md`): the first
-/// version migration after 0.22 writes bare prefixes, and the one after it deletes the
-/// read, once tokens and key scopes minted with `/**` have expired or been re-minted.
+/// TEMPORARY MIGRATION: 0.22 writes `foo/**` and `**` in tokens, key scopes and grants.
+/// Read those as bare prefixes until 0.24 (`quest/0.24/grant-alias-delete.md`).
+/// Configs, flags, origin scopes and AUTH_OK stay strict. Mirrors `@moq/auth`'s `wire.ts`.
 pub(crate) mod alias {
 	use super::*;
 
@@ -502,27 +495,6 @@ pub(crate) mod alias {
 		head.parse()
 	}
 
-	/// Prefixes spelled as the subtree patterns they cover. A prefix as deep as a path may
-	/// be is its literal, which a release reads as that one path: nothing lies beneath it.
-	struct Written<'a>(&'a Prefixes);
-
-	impl Serialize for Written<'_> {
-		fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-			// Nothing reads a longer list, so signing or exporting one fails instead.
-			bounded(self.0.len()).map_err(serde::ser::Error::custom)?;
-			serializer.collect_seq(self.0.iter().map(written))
-		}
-	}
-
-	/// One prefix as the subtree pattern a release before 0.22 reads.
-	fn written(prefix: &Prefix) -> String {
-		match prefix.as_str() {
-			"" => "**".to_string(),
-			text if moq_net::path::parts(text).count() == Path::MAX_PARTS => text.to_string(),
-			text => format!("{text}/**"),
-		}
-	}
-
 	/// A key scope's prefix list.
 	pub(crate) struct List(pub(crate) Prefixes);
 
@@ -534,7 +506,8 @@ pub(crate) mod alias {
 
 	impl Serialize for List {
 		fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-			Written(&self.0).serialize(serializer)
+			bounded(self.0.len()).map_err(serde::ser::Error::custom)?;
+			self.0.serialize(serializer)
 		}
 	}
 
@@ -559,7 +532,8 @@ pub(crate) mod alias {
 
 	impl Serialize for Role {
 		fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-			self.0.serialize_as(Written(&self.0.path), serializer)
+			bounded(self.0.path.len()).map_err(serde::ser::Error::custom)?;
+			self.0.serialize(serializer)
 		}
 	}
 
@@ -569,8 +543,7 @@ pub(crate) mod alias {
 		}
 	}
 
-	/// A grant's publish role: a list, or an object when capped or excluding hidden paths,
-	/// so a relay before 0.22 still reads every grant that names neither.
+	/// A grant's publish role: a list, or an object when capped or excluding hidden paths.
 	#[derive(Default)]
 	pub(crate) struct Publish(pub(crate) crate::Publish);
 
@@ -582,11 +555,11 @@ pub(crate) mod alias {
 
 	#[derive(Serialize)]
 	struct WrittenPublish<'a> {
-		path: Written<'a>,
+		path: &'a Prefixes,
 		#[serde(skip_serializing_if = "Option::is_none")]
 		rate: Option<crate::Rate>,
-		#[serde(skip_serializing_if = "Option::is_none")]
-		exclude_hidden: Option<Written<'a>>,
+		#[serde(skip_serializing_if = "Prefixes::is_empty")]
+		exclude_hidden: &'a Prefixes,
 	}
 
 	// Either of `rate` and `exclude_hidden` may be absent, but not both, so a misspelled one
@@ -606,13 +579,15 @@ pub(crate) mod alias {
 	impl Serialize for Publish {
 		fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 			let publish = &self.0;
+			bounded(publish.path.len()).map_err(serde::ser::Error::custom)?;
 			if publish.rate.is_none() && publish.exclude_hidden.is_empty() {
-				return Written(&publish.path).serialize(serializer);
+				return publish.path.serialize(serializer);
 			}
+			bounded(publish.exclude_hidden.len()).map_err(serde::ser::Error::custom)?;
 			WrittenPublish {
-				path: Written(&publish.path),
+				path: &publish.path,
 				rate: publish.rate,
-				exclude_hidden: (!publish.exclude_hidden.is_empty()).then_some(Written(&publish.exclude_hidden)),
+				exclude_hidden: &publish.exclude_hidden,
 			}
 			.serialize(serializer)
 		}
@@ -730,28 +705,36 @@ pub(crate) mod alias {
 			assert_eq!(reads(MAX_PREFIXES), [true; 15]);
 			assert_eq!(reads(MAX_PREFIXES + 1), [false; 15]);
 
-			let key = crate::Key::generate(crate::Algorithm::HS256, None).unwrap();
+			// Direct serialization can bypass validate(), including when exporting a key.
+			let long: Prefixes = list(MAX_PREFIXES + 1).iter().map(|s| s.parse().unwrap()).collect();
+			let all = Prefixes::all();
+			assert!(serde_json::to_value(crate::Scope::new("", long.clone(), all.clone())).is_err());
+			assert!(serde_json::to_value(crate::Grant::new(long.clone(), all.clone())).is_err());
+			assert!(serde_json::to_value(crate::Grant::new(all.clone(), long.clone())).is_err());
+			let mut grant = crate::Grant::new(all, Prefixes::new());
+			grant.publish.exclude_hidden = long;
+			assert!(serde_json::to_value(grant).is_err());
+
+			let key = crate::SigningKey::generate(crate::Algorithm::HS256, None).unwrap();
 			let sign = |count: usize| {
 				let prefixes = list(count).into_iter().map(|text| text.parse().unwrap());
 				key.sign(&crate::Claims::default().with_publish(prefixes))
 			};
-			key.verify(&sign(MAX_PREFIXES).unwrap()).unwrap();
+			key.verifying().unwrap().verify(&sign(MAX_PREFIXES).unwrap()).unwrap();
 			let err = sign(MAX_PREFIXES + 1).unwrap_err().to_string();
 			assert!(err.contains("more than 1024 prefixes"), "{err}");
 		}
 
 		#[test]
-		fn writes_the_subtree_each_prefix_covers() {
+		fn writes_bare_prefixes() {
 			let prefixes: Prefixes = ["", "foo"].into_iter().map(|text| text.parse().unwrap()).collect();
-			assert_eq!(serde_json::to_value(List(prefixes)).unwrap(), serde_json::json!(["**"]));
+			assert_eq!(serde_json::to_value(List(prefixes)).unwrap(), serde_json::json!([""]));
 			let prefixes: Prefixes = ["foo", r"a\/b"].into_iter().map(|text| text.parse().unwrap()).collect();
 			assert_eq!(
 				serde_json::to_value(List(prefixes)).unwrap(),
-				serde_json::json!([r"a\/b/**", "foo/**"])
+				serde_json::json!([r"a\/b", "foo"])
 			);
-			// Nothing lies beneath a prefix of the most segments a path holds, and a pattern
-			// one segment longer is refused, so it is written as the literal.
-			let deepest = vec!["a"; Path::MAX_PARTS].join("/");
+			let deepest = vec!["a"; moq_net::Path::MAX_PARTS].join("/");
 			let list = List(Prefixes::from(deepest.parse::<Prefix>().unwrap()));
 			assert_eq!(serde_json::to_value(&list).unwrap(), serde_json::json!([deepest]));
 			let read: List = serde_json::from_value(serde_json::to_value(&list).unwrap()).unwrap();

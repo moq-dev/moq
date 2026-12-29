@@ -49,6 +49,13 @@ impl TrackState {
 		// Nothing arrives after this to take a lent head.
 		*self.data.copies.lent.get_mut().unwrap_or_else(PoisonError::into_inner) = Lent::default();
 		let resume = self.resume_position();
+		// A settled end promises readers the whole groups they still have to drain.
+		// On failure no new feed will run the usual lapse check for them.
+		let settled = self.outcome.end().is_some_and(End::settled);
+		let closing = self.cache.pool().now_wall();
+		if !settled {
+			self.mark_unfed_lapsed();
+		}
 		self.data.torn = self.written();
 		let groups = {
 			let c = &mut self.data;
@@ -86,7 +93,10 @@ impl TrackState {
 		let c = &mut self.data;
 		let mut removed = Vec::new();
 		c.lookup.retain(|&key, slot| {
-			let keep = slot.copies().any(group::Handle::is_finished);
+			// A feed that failed before the reader took a lapsed group cannot
+			// make it fresh again by leaving it in the closed copy.
+			let keep =
+				(settled || !slot.lapsed || slot.arrived >= closing) && slot.copies().any(group::Handle::is_finished);
 			if !keep {
 				removed.push(key);
 			}

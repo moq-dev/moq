@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.track_bridge.crate.given use
+    line-impl-Line-is_taken_over-given, seam-impl-Seam-dead-given, seam-impl-Seam-deny-given, seam-impl-Seam-join-given,
+    seam-impl-Seam-leave-given
+from Rattle.track_bridge.specs use AllTaken, IsDead
+from RattleGenerated.Prelude use length, ℕ, ◌≡◌
+
+abbrev pub seam-impl-Seam-join {𝓁} : seam-impl-Seam-join-given {𝓁, _}
+seam-impl-Seam-join = record { join = λ now. length now.self.old.opens ≡ length now.args.self.old.opens; }
+
+abbrev pub seam-impl-Seam-leave {𝓁} : seam-impl-Seam-leave-given {𝓁, _}
+seam-impl-Seam-leave = record { leave = λ now. length now.self.old.opens ≡ length now.args.self.old.opens; }
+
+abbrev pub seam-impl-Seam-deny {𝓁} : seam-impl-Seam-deny-given {𝓁, _}
+seam-impl-Seam-deny = record { deny = λ now. length now.self.old.opens ≡ length now.args.self.old.opens; }
+
+abbrev pub seam-impl-Seam-dead {𝓁} : seam-impl-Seam-dead-given {𝓁, _}
+seam-impl-Seam-dead = record {
+  loop-open = λ now. (key : ℕ) → IsDead key now.open-iterator → IsDead key now.args.self.now.opens;
+}
+
+abbrev pub line-impl-Line-is_taken_over {𝓁} : line-impl-Line-is_taken_over-given {𝓁, _}
+line-impl-Line-is_taken_over = record {
+  loop-open = λ now. AllTaken now.track.now now.open-iterator → AllTaken now.track.now now.args.self.now.seam.opens;
+}

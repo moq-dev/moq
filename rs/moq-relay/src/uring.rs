@@ -31,6 +31,7 @@ use crate::{
 	auth,
 	cluster::{self, Scoped},
 	connection::Session,
+	handoff::Held,
 	shutdown,
 };
 
@@ -130,6 +131,8 @@ pub struct Workers {
 	window: Option<NonZeroU64>,
 	timeout: Option<std::time::Duration>,
 	reset_secret: Option<[u8; 32]>,
+	/// The embedder's generators, built per worker.
+	cids: Option<moq_tokio::quic::Cids>,
 
 	threads: Vec<(u16, std::thread::JoinHandle<()>)>,
 	stops: Vec<Arc<Stop>>,
@@ -139,15 +142,16 @@ pub struct Workers {
 	failures: tokio::sync::mpsc::UnboundedReceiver<anyhow::Error>,
 	failures_tx: tokio::sync::mpsc::UnboundedSender<anyhow::Error>,
 
-	/// The reuseport group the workers bound into. Held for the group's
-	/// lifetime, because it is what holds the listen port against a second
-	/// group.
-	_group: kuic_sock::shard::Bound,
+	/// The sockets the workers serve. Held for the group's lifetime, so no member leaves
+	/// the kernel's group while its siblings serve, and a steered group keeps the
+	/// listen port from a second one.
+	_sockets: Held,
 }
 
 impl Workers {
 	/// Bind one socket per worker on the address `listen` describes, or serve the
-	/// group a handoff carries from the relay this one replaces.
+	/// sockets an embedder bound, or the group a handoff carries from the relay this
+	/// one replaces.
 	///
 	/// Shares one served identity with every member; stream listeners are served separately.
 	pub(crate) fn bind(
@@ -157,49 +161,37 @@ impl Workers {
 	) -> anyhow::Result<Self> {
 		// Before any TLS loads or socket binds, so a bad `[quic]` has no side effects.
 		server.quic.validate()?;
-		// A setting added to `listen` must be honored or refused here too. The
-		// implementation is mapped onto the moq handshake by `listen.server()`, and the
-		// load balancer's nonce and forwarding need an id, refused below.
+		// A setting added to `listen` must be honored or refused here too. The TLS policy
+		// is loaded by `load_tls`.
 		let moq_tokio::listen::Resolved {
 			bind,
 			versions,
 			timeout,
-			tls: listen_tls,
-			preferred_v4,
-			preferred_v6,
-			lb: moq_tokio::listen::LoadBalancer { id: lb_id, .. },
+			cids,
 			reset_secret,
 			..
 		} = server.listen.resolve()?;
 		// The one mapping of `listen` onto the moq handshake, shared with the tokio listeners.
-		let moq = server.listen.server()?;
+		let moq = server.server()?;
+		// Refuses a load balancer's nonce or forwarding without an id, which is refused below.
+		server.routing.validate()?;
 		let quic = &server.quic;
 		for (configured, setting) in [
-			(preferred_v4.is_some(), "listen.preferred_v4"),
-			(preferred_v6.is_some(), "listen.preferred_v6"),
+			(server.routing.preferred_v4.is_some(), "listen.preferred_v4"),
+			(server.routing.preferred_v6.is_some(), "listen.preferred_v6"),
 		] {
 			anyhow::ensure!(
 				!configured,
 				"io_uring workers cannot advertise a QUIC preferred address ({setting}); use the tokio runtime"
 			);
 		}
-		if lb_id.is_some() {
+		if server.routing.lb.id.is_some() {
 			anyhow::bail!(
 				"io_uring workers issue shard-steered connection ids and cannot also carry a \
 				 QUIC-LB server id (listen.lb.id)"
 			);
 		}
-		let serve = match server.tls {
-			Some(tls) => {
-				// A second configured source must not be silently ignored.
-				anyhow::ensure!(
-					!listen_tls.configured(),
-					"a shared TLS policy cannot be combined with listen.tls settings"
-				);
-				tls
-			}
-			None => listen_tls.load()?,
-		};
+		let serve = server.load_tls()?;
 
 		// One resolution for the whole group, so a DNS answer that rotates
 		// between queries cannot hand members different addresses.
@@ -207,36 +199,50 @@ impl Workers {
 		// Named rather than defaulted: an unset `bind` means stream-only when
 		// a tcp/unix listener is configured, and defaulting to the usual
 		// address here would open a QUIC listener nobody asked for.
-		let requested: SocketAddr = {
+		let requested = || -> anyhow::Result<SocketAddr> {
 			use std::net::ToSocketAddrs;
 			let bind = bind.as_ref().context("io_uring workers need an explicit listen.bind")?;
 			let bind = bind.to_string();
 			bind.to_socket_addrs()
 				.with_context(|| format!("failed to resolve {bind}"))?
 				.next()
-				.with_context(|| format!("{bind} resolved to no address"))?
+				.with_context(|| format!("{bind} resolved to no address"))
 		};
 
-		// The group owns the reuseport invariants: it locks the port against a
-		// concurrently-constructing same-UID group (the bind probe covers one
-		// that already holds it), refuses a size the steering filter could not
-		// address, and binds members in the order the kernel numbers them by.
-		let mut group = match sockets.group(requested, config.count)? {
-			Some(group) => group,
-			None => kuic_sock::shard::bind(requested, config.count)
-				.with_context(|| format!("failed to bind the reuseport group on {requested}"))?,
+		// Supplied sockets are steered by whoever bound them, and already have an address.
+		let mut bound: Vec<moq_uring::udp::Bound> = Vec::new();
+		let (held, addr) = match sockets.external(cids.clone())? {
+			Some(external) => {
+				let members = external.members().context("failed to clone a supplied socket")?;
+				bound.extend(members.into_iter().map(Into::into));
+				let addr = external.local_addr();
+				(Held::Supplied(external), addr)
+			}
+			None => {
+				let requested = requested()?;
+				// The group owns the reuseport invariants: it locks the port against a
+				// concurrently-constructing same-UID group (the bind probe covers one
+				// that already holds it), refuses a size the steering filter could not
+				// address, and binds members in the order the kernel numbers them by.
+				let mut group = match sockets.group(requested, config.count)? {
+					Some(group) => group,
+					None => kuic_sock::shard::bind(requested, config.count)
+						.with_context(|| format!("failed to bind the reuseport group on {requested}"))?,
+				};
+				while let Some(member) = group.member().context("failed to clone a reuseport member")? {
+					bound.push(member.into());
+				}
+				// The requested address, with an ephemeral port resolved.
+				let addr = group.addr();
+				(Held::Steered(group), addr)
+			}
 		};
-		let count = group.count();
-		let mut members = Vec::with_capacity(count as usize);
-		while let Some(member) = group.member().context("failed to clone a reuseport member")? {
-			let index = member.worker();
-			let socket = moq_uring::udp::Bound::from(member);
+		let mut members = Vec::with_capacity(bound.len());
+		for (index, socket) in (0..).zip(bound) {
 			let port = moq_uring::quic::demux::Port::new(&server.demux, &socket)
-				.context("failed to share a reuseport member's port")?;
+				.context("failed to share a worker socket's port")?;
 			members.push(Member { index, socket, port });
 		}
-		// The requested address, with an ephemeral port resolved.
-		let addr = group.addr();
 
 		// Every configured version's ALPN, as the tokio listener advertises.
 		// `h3` rides along for browsers, which negotiate the moq version as a
@@ -283,10 +289,10 @@ impl Workers {
 			.map(|secret| *secret.as_bytes());
 
 		let (failures_tx, failures) = tokio::sync::mpsc::unbounded_channel();
-		tracing::info!(workers = count, %addr, "bound io_uring QUIC workers");
+		tracing::info!(workers = members.len(), %addr, "bound io_uring QUIC workers");
 
 		Ok(Self {
-			metrics: (0..count).map(|_| moq_uring::metrics::Metrics::default()).collect(),
+			metrics: members.iter().map(|_| moq_uring::metrics::Metrics::default()).collect(),
 			members,
 			addr,
 			server,
@@ -298,12 +304,13 @@ impl Workers {
 			window,
 			timeout,
 			reset_secret,
+			cids,
 			threads: Vec::new(),
 			stops: Vec::new(),
 			starts: Vec::new(),
 			failures,
 			failures_tx,
-			_group: group,
+			_sockets: held,
 		})
 	}
 
@@ -316,8 +323,43 @@ impl Workers {
 	///
 	/// Available from [`bind`](Self::bind), so a scrape covers a worker that has
 	/// not started (or has died) instead of dropping its series.
+	#[cfg(any(all(feature = "web", feature = "metrics"), feature = "jemalloc"))]
 	pub fn metrics(&self) -> Vec<moq_uring::metrics::Metrics> {
 		self.metrics.clone()
+	}
+
+	/// Sample the workers after they have moved to their own threads.
+	#[cfg(feature = "jemalloc")]
+	pub fn heap(&self) -> impl Fn() -> (u64, Option<moq_tokio::jemalloc::Pools>) + use<> {
+		// jemalloc charges each buffer separately. In particular the recvmsg
+		// headers push a 64 KiB receive into the next size class.
+		let charge = |len: usize| {
+			assert_ne!(len, 0);
+			// SAFETY: a nonzero byte allocation with the default alignment.
+			unsafe { tikv_jemalloc_sys::nallocx(len, 0) as u64 }
+		};
+		let udp = self.udp.clone();
+		let rx = charge(udp.rx_buffer_len);
+		let tx = charge(udp.tx_buffer_len);
+		let workers = self.metrics();
+		// Each worker adopts one socket with these pool ceilings.
+		let limit = workers.len() as u64 * (u64::from(udp.rx_buffers_max) * rx + u64::from(udp.tx_buffers_max) * tx);
+		move || {
+			let mut tasks = 0;
+			let mut pools = moq_tokio::jemalloc::Pools {
+				bytes: 0,
+				allocated: 0,
+				limit,
+			};
+			for worker in &workers {
+				tasks += worker.tasks();
+				let snapshot = worker.snapshot();
+				pools.bytes += snapshot.rx_pool_bytes + snapshot.tx_pool_bytes;
+				pools.allocated += snapshot.rx_pool_bytes / udp.rx_buffer_len as u64 * rx
+					+ snapshot.tx_pool_bytes / udp.tx_buffer_len as u64 * tx;
+			}
+			(tasks, Some(pools))
+		}
 	}
 
 	/// The certificate every worker presents, for publishing its SHA-256
@@ -368,9 +410,16 @@ impl Workers {
 			let stop = Arc::new(Stop::default());
 			let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 			let (start_tx, start_rx) = std::sync::mpsc::channel();
+			let cid_generator = self
+				.cids
+				.as_ref()
+				.map(|cids| cids.build(index, member.socket.shard()))
+				.transpose()
+				.context("invalid connection ID generator")?;
 
 			let spawn = Spawn {
 				member,
+				cid_generator,
 				core,
 				metrics: self.metrics[index as usize].clone(),
 				server: self.server.clone(),
@@ -536,6 +585,8 @@ fn join(threads: Vec<(u16, std::thread::JoinHandle<()>)>) {
 /// Everything one worker thread is handed at spawn.
 struct Spawn {
 	member: Member,
+	/// The embedder's generator for this worker's connection IDs.
+	cid_generator: Option<Arc<dyn moq_uring::quic::CidGenerator>>,
 	/// The core to pin to, or `None` when pinning is off or unavailable.
 	core: Option<kuic_sock::cpu::CoreId>,
 	/// This worker's counter set, shared with whoever scrapes `/metrics`.
@@ -588,6 +639,7 @@ fn run_worker(spawn: Spawn) {
 fn serve_worker(spawn: Spawn) -> bool {
 	let Spawn {
 		member,
+		cid_generator,
 		core,
 		metrics,
 		server,
@@ -625,6 +677,7 @@ fn serve_worker(spawn: Spawn) -> bool {
 		endpoint_config.admission = serve.shutdown.admission.clone();
 		endpoint_config.handshake.timeout = serve.timeout;
 		endpoint_config.reset_secret = serve.reset_secret;
+		endpoint_config.cid_generator = cid_generator;
 		endpoint_config.demux = Some(port);
 		let endpoint =
 			moq_uring::quic::Endpoint::new(endpoint_config, socket).context("failed to build the QUIC endpoint")?;
@@ -723,7 +776,7 @@ async fn accept(
 			// The listener's preference decides, as it does for raw QUIC's ALPN.
 			let offered = &request.request().protocols;
 			let protocol = serve.alpns.iter().find(|alpn| offered.contains(alpn)).cloned();
-			let mut response = moq_uring::quic::web::ConnectResponse::new(axum::http::StatusCode::OK);
+			let mut response = moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK);
 			if let Some(protocol) = &protocol {
 				response = response.with_protocol(protocol);
 			}
@@ -1157,13 +1210,13 @@ mod tests {
 	#[test]
 	fn bind_refuses_preferred_addresses() {
 		moq_tokio::crypto::install_default();
-		type Set = fn(&mut moq_tokio::listen::Config);
+		type Set = fn(&mut moq_tokio::listen::Routing);
 		let cases: [(&str, Set); 2] = [
-			("listen.preferred_v4", |listen| {
-				listen.preferred_v4 = Some("192.0.2.1:443".parse().unwrap());
+			("listen.preferred_v4", |routing| {
+				routing.preferred_v4 = Some("192.0.2.1:443".parse().unwrap());
 			}),
-			("listen.preferred_v6", |listen| {
-				listen.preferred_v6 = Some("[2001:db8::1]:443".parse().unwrap());
+			("listen.preferred_v6", |routing| {
+				routing.preferred_v6 = Some("[2001:db8::1]:443".parse().unwrap());
 			}),
 		];
 		for (setting, set) in cases {
@@ -1173,7 +1226,7 @@ mod tests {
 					server.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 					server.listen.tls.generate = vec!["localhost".into()];
 				}
-				set(&mut server.listen);
+				set(&mut server.routing);
 				let err = Workers::bind(
 					server,
 					moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
@@ -1192,7 +1245,7 @@ mod tests {
 		let mut server = moq_tokio::server::Config::default();
 		server.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 		server.listen.tls.generate = vec!["localhost".into()];
-		server.listen.lb.nonce = Some(8);
+		server.routing.lb.nonce = Some(8);
 		let err = Workers::bind(
 			server,
 			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
@@ -1369,12 +1422,12 @@ mod tests {
 
 			let window = std::time::Duration::from_secs(1);
 			let mut config = crate::Config::default();
-			config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-			config.listen.tls.cert = vec![cert_path];
-			config.listen.tls.key = vec![key_path];
+			config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+			config.listen.config.tls.cert = vec![cert_path];
+			config.listen.config.tls.key = vec![key_path];
 			config.runtime.workers = crate::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-			config.runtime.pin = false;
-			config.runtime.io_uring = true;
+			config.runtime.pin = Some(false);
+			config.runtime.io_uring = Some(true);
 			config.drain_timeout = Some(window.into());
 			let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 			let port = relay.quic_addr().unwrap().port();
@@ -1438,13 +1491,13 @@ mod tests {
 
 			let timeout = std::time::Duration::from_secs(1);
 			let mut config = crate::Config::default();
-			config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-			config.listen.tls.cert = vec![cert_path];
-			config.listen.tls.key = vec![key_path];
-			config.listen.timeout = Some(timeout.into());
+			config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+			config.listen.config.tls.cert = vec![cert_path];
+			config.listen.config.tls.key = vec![key_path];
+			config.listen.config.timeout = Some(timeout.into());
 			config.runtime.workers = crate::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-			config.runtime.pin = false;
-			config.runtime.io_uring = true;
+			config.runtime.pin = Some(false);
+			config.runtime.io_uring = Some(true);
 			config.drain_timeout = Some(std::time::Duration::from_millis(100).into());
 			let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 			let port = relay.quic_addr().unwrap().port();

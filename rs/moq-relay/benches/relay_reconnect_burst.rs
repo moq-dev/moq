@@ -46,7 +46,7 @@
 //! Set `RECONNECT_BURST_OUTAGE_MS=0` to restart immediately after shutdown instead of waiting
 //! one second from the crash.
 //!
-//! Run with `cargo bench -p moq-relay --features test-support --bench relay_reconnect_burst`.
+//! Run with `cargo bench -p moq-relay --features _test --bench relay_reconnect_burst`.
 
 use std::{
 	collections::HashMap,
@@ -399,16 +399,11 @@ fn publish(
 		let url: url::Url = "moqt://localhost/".parse().unwrap();
 		let addr = moq_tokio::connect::Addr::pinned(url, [RELAY]).expect("pinned");
 		let connecting = client.connect(addr);
-		let monitor = connecting.monitor();
+		let mut watch = connecting.monitor().lifecycle();
 		let _connection = connecting.await.expect("dial");
 
-		let mut revision = 0;
 		loop {
-			let observation = monitor
-				.lifecycle_changed(revision)
-				.await
-				.expect("the connection closed");
-			revision = observation.lifecycle_revision;
+			let observation = watch.changed().await.expect("the connection closed");
 			if !matches!(observation.phase, Phase::Connected { .. }) {
 				let _ = noticed.unbounded_send((n, Instant::now()));
 				break;

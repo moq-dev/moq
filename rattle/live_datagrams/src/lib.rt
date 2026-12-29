@@ -1,0 +1,352 @@
+//! The newest datagrams of a track, which one writer adds to and any number of readers follow.
+//!
+//! It is a ring whose size is a power of two. The writer numbers the datagrams and never waits for a reader, so one that is
+//! too slow loses the oldest, and is told how many. Like `live_track` it has no lock and no atomic, one owner has it by
+//! `&mut`, and all that a reader knows is its own.
+//!
+//! A datagram has a time and bytes that are never compressed. It is in no group, and nobody asks for one again.
+
+#![never_panics]
+#![total]
+
+use kio::clock::Instant;
+use live_track::track::MAX_TRACK_EXT;
+use slab_store::store::{SliceRef, StreamSlab};
+use std::mem;
+use std::time::Duration;
+use waiters::{Owed, Waiters};
+
+ghost { from Rattle.live_track.specs use Frees, Lets, of_option };
+ghost { from native.List use get_elem?, set };
+
+/// The largest payload and `ext` together. A datagram on the wire has 1,200 bytes at most, and some are its header.
+pub const MAX_DATAGRAM_BYTES: u32 = 1200;
+/// The most datagrams that a track keeps.
+pub const MAX_DATAGRAMS: u32 = 1 << 16;
+
+#[derive(Drop)]
+pub struct Datagram {
+    /// In the track's timescale.
+    pub ts: u64,
+    /// `None` if it is empty. It is always one piece.
+    pub payload: Option<SliceRef>,
+    /// Bytes beside the payload that only some other protocol reads.
+    pub ext: Option<SliceRef>,
+}
+
+impl Datagram {
+    /// How many bytes it has.
+    pub fn len(&self) -> u64
+        ensures { result ≡ specs.size self.now }
+    {
+        len_of(&self.payload) as u64 + len_of(&self.ext) as u64
+    }
+
+    /// Gives its bytes back.
+    pub fn release(self, store: &mut StreamSlab)
+        ensures { Frees store.old.slabs (specs.pieces self) store.new.slabs }
+    {
+        let Datagram { ts: _, payload, ext } = self;
+        release(payload, store);
+        release(ext, store);
+    }
+}
+
+/// Why the track didn't take a datagram.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The track is over.
+    Ended,
+    /// No session could send it.
+    TooLarge,
+    /// There is no number left.
+    Full,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Life {
+    Live,
+    Ended,
+    Closed,
+}
+
+/// Where a datagram is until the one that comes `mask + 1` later takes its place.
+#[derive(Drop)]
+struct Slot {
+    seq: u64,
+    arrived_at: Instant,
+    datagram: Datagram,
+}
+
+/// Who follows a track.
+#[derive(Drop)]
+pub struct Reader {
+    /// The number of the datagram that it wants next.
+    next: u64,
+    /// How long a datagram may lie here before this reader doesn't want it any more. `None` is forever.
+    pub max_delay: Option<Duration>,
+}
+
+/// What a reader does next.
+#[derive(Clone, Copy)]
+pub enum Next<'a> {
+    Got { seq: u64, datagram: &'a Datagram },
+    /// So many are gone, or were too old for this reader.
+    Lost(u64),
+    /// It had all that there were, and no more will come.
+    End,
+    /// The track's owner let go of it.
+    Closed,
+    /// Nothing for now.
+    Pending,
+}
+
+#[derive(Drop)]
+pub struct LiveDatagrams {
+    ext: Option<SliceRef>,
+    slots: Vec<Slot>,
+    /// The size of the ring, less one.
+    mask: u64,
+    /// The next one's number.
+    next: u64,
+    life: Life,
+    waiters: Waiters,
+    ghost power: { specs.IsMask mask },
+    /// Each number has one place, and whoever lies there is the newest that has.
+    ghost placed: { specs.Placed mask next slots },
+    /// The first places fill up in order, and then all are taken until the end.
+    ghost filled: { (length slots ≤ next) × (length slots ≤ mask + 1) × specs.Filled mask next life slots },
+}
+
+impl LiveDatagrams {
+    /// Has room for so many datagrams, or for more up to the next power of two. `None` if the track's `ext` is too large.
+    pub fn new(ext: Option<SliceRef>, datagrams: u32, store: &mut StreamSlab) -> Option<LiveDatagrams>
+        ensures {
+            elim result [
+                | Some it ↦ (store.new ≡ store.old) × (specs.track_pieces it ≡ of_option ext)
+                | None ↦ Frees store.old.slabs (of_option ext) store.new.slabs
+            ]
+        }
+    {
+        if len_of(&ext) > MAX_TRACK_EXT {
+            release(ext, store);
+            return None;
+        }
+        Some(LiveDatagrams {
+            ext,
+            slots: Vec::new(),
+            mask: mask_of(datagrams),
+            next: 0,
+            life: Life::Live,
+            waiters: Waiters::new(),
+        })
+    }
+
+    pub fn ext(&self) -> Option<&SliceRef> {
+        self.ext.as_ref()
+    }
+
+    /// Where readers wait for the next datagram.
+    #[inline]
+    pub fn waiters(&mut self) -> &mut Waiters
+        ensures { (result.old ≡ self.old.waiters) × (self.new ≡ record self.old { waiters = result.new }) }
+    {
+        &mut self.waiters
+    }
+
+    /// The number of the next datagram to come.
+    #[inline]
+    pub fn next(&self) -> u64
+        ensures { result ≡ self.now.next }
+    {
+        self.next
+    }
+
+    /// The number of the oldest that is still here.
+    #[inline]
+    pub fn first(&self) -> u64
+        ensures { result ≡ specs.first self.now }
+    {
+        self.next - self.slots.len() as u64
+    }
+
+    /// Adds a datagram and gives its number. If there is no room, the oldest one goes. If it isn't taken, its bytes are given
+    /// back.
+    pub fn publish(&mut self, datagram: Datagram, now: Instant, store: &mut StreamSlab, woken: &mut Vec<Owed>) -> Result<u64, Refused>
+        ensures { specs.Publishes self.old datagram result self.new }
+        ensures wakes { specs.Wakes self.old woken.old result self.new woken.new }
+        ensures frees {
+            Lets store.old.slabs (specs.track_pieces self.old ++ specs.pieces datagram) store.new.slabs (specs.track_pieces self.new)
+        }
+    {
+        if let Err(refused) = self.takes(&datagram) {
+            datagram.release(store);
+            return Err(refused);
+        }
+        let seq = self.next;
+        self.put(Slot { seq, arrived_at: now, datagram }, store);
+        self.waiters.wake(woken);
+        Ok(seq)
+    }
+
+    fn takes(&self, datagram: &Datagram) -> Result<(), Refused>
+        ensures { result ≡ Ok tt → (self.now.life ≡ types.Life.Live) × (self.now.next + 1 < 2 ^ 64) × (specs.size datagram.now ≤ types.MAX_DATAGRAM_BYTES) }
+    {
+        if self.life != Life::Live {
+            return Err(Refused::Ended);
+        }
+        if datagram.len() > MAX_DATAGRAM_BYTES as u64 {
+            return Err(Refused::TooLarge);
+        }
+        if self.next == u64::MAX {
+            return Err(Refused::Full);
+        }
+        Ok(())
+    }
+
+    /// The new one takes the place of the oldest, once each place is taken.
+    fn put(&mut self, slot: Slot, store: &mut StreamSlab)
+        requires number { slot.seq ≡ self.old.next }
+        requires room { self.old.next + 1 < 2 ^ 64 }
+        requires live { self.old.life ≡ types.Life.Live }
+        ensures { specs.Puts self.old slot self.new }
+        ensures frees {
+            Lets store.old.slabs (specs.track_pieces self.old ++ specs.pieces slot.datagram) store.new.slabs (specs.track_pieces self.new)
+        }
+    {
+        if self.slots.len() as u64 <= self.mask {
+            self.slots.push(slot);
+            self.next += 1;
+            return;
+        }
+        let at = (self.next & self.mask) as usize;
+        let old = replace(&mut self.slots, at, slot);
+        self.next += 1;
+        old.datagram.release(store);
+    }
+
+    /// The track is over. Whoever reads it still gets what is here.
+    pub fn finish(&mut self, woken: &mut Vec<Owed>)
+        ensures { self.new ≡ record self.old { life = specs.finished self.old.life; waiters = self.new.waiters } }
+        ensures wakes { specs.WakesAll self.old woken.old self.new woken.new }
+    {
+        if self.life == Life::Live {
+            self.life = Life::Ended;
+        }
+        self.waiters.wake(woken);
+    }
+
+    /// Lets go of all, once its owner has no use for it.
+    pub fn close(&mut self, store: &mut StreamSlab, woken: &mut Vec<Owed>)
+        ensures frees { Frees store.old.slabs (specs.track_pieces self.old) store.new.slabs }
+        ensures empty { specs.track_pieces self.new ≡ [] }
+        ensures wakes { specs.WakesAll self.old woken.old self.new woken.new }
+    {
+        self.life = Life::Closed;
+        release_all(mem::replace(&mut self.slots, Vec::new()), store);
+        release(self.ext.take(), store);
+        self.waiters.wake(woken);
+    }
+
+    /// The datagram of this number.
+    #[inline]
+    fn at(&self, seq: u64) -> Option<&Slot>
+        ensures some { (it : _) → result ≡ Some it → specs.HasSlot self.now.slots it.now × (it.now.seq ≡ seq) }
+        ensures none { result ≡ None → (self.now.next ≤ seq) ⊎ (seq < specs.first self.now) }
+    {
+        if seq >= self.next || seq < self.first() {
+            return None;
+        }
+        self.slots.get((seq & self.mask) as usize)
+    }
+
+    // ---- Readers
+
+    /// A reader that gets what comes after this.
+    pub fn reader(&self, max_delay: Option<Duration>) -> Reader
+        ensures { result.next ≡ self.now.next }
+    {
+        Reader { next: self.next, max_delay }
+    }
+
+    /// A reader's next datagram.
+    pub fn poll(&self, reader: &mut Reader, now: Instant) -> Next<'_>
+        ensures { specs.Polls self.now reader.old result reader.new }
+    {
+        let seq = self.wanted(reader, now);
+        if seq > reader.next {
+            let lost = seq - reader.next;
+            reader.next = seq;
+            return Next::Lost(lost);
+        }
+        match self.at(seq) {
+            Some(slot) => {
+                reader.next = seq + 1;
+                Next::Got { seq, datagram: &slot.datagram }
+            }
+            None => match self.life {
+                Life::Live => Next::Pending,
+                Life::Ended => Next::End,
+                Life::Closed => Next::Closed,
+            },
+        }
+    }
+
+    /// The first that is still here and that the reader still wants, from where it is.
+    fn wanted(&self, reader: &Reader, now: Instant) -> u64
+        ensures { specs.Wants self.now reader.now result }
+    {
+        let mut seq = reader.next.max(self.first());
+        let Some(max_delay) = reader.max_delay else { return seq };
+        'stale: while let Some(slot) = self.at(seq) {
+            if now.saturating_duration_since(slot.arrived_at) <= max_delay {
+                return seq;
+            }
+            seq += 1;
+        }
+        seq
+    }
+}
+
+/// `mem::replace(&mut items[at], item)`, as one step.
+#[inline(always)]
+fn replace<T>(items: &mut Vec<T>, at: usize, item: T) -> T
+    requires { at < length items.old }
+    ensures old { get_elem? items.old at ≡ Some result }
+    ensures new { items.new ≡ set items.old at item }
+    panics_only_if { bounds-panic }
+{
+    mem::replace(&mut items[at], item)
+}
+
+/// The ring's size less one, for so many datagrams.
+fn mask_of(datagrams: u32) -> u64
+    ensures { specs.IsMask result }
+{
+    datagrams.max(1).min(MAX_DATAGRAMS).next_power_of_two() as u64 - 1
+}
+
+fn len_of(piece: &Option<SliceRef>) -> u32
+    ensures { result ≡ specs.len_of piece.now }
+{
+    match piece {
+        Some(piece) => piece.len(),
+        None => 0,
+    }
+}
+
+fn release(piece: Option<SliceRef>, store: &mut StreamSlab)
+    ensures { Frees store.old.slabs (of_option piece) store.new.slabs }
+{
+    let Some(piece) = piece else { return };
+    store.release(piece);
+}
+
+fn release_all(slots: Vec<Slot>, store: &mut StreamSlab)
+    ensures { Frees store.old.slabs (specs.slots_pieces slots) store.new.slabs }
+{
+    let mut slots = slots;
+    'slots: while let Some(slot) = slots.pop() {
+        slot.datagram.release(store);
+    }
+}

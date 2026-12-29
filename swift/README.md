@@ -16,7 +16,7 @@ The Swift integration ships as two SPM packages, each mirrored to its own repo:
 ## Install
 
 ```swift ignore
-.package(url: "https://github.com/moq-dev/moq-swift", from: "0.5.1"),
+.package(url: "https://github.com/moq-dev/moq-swift", from: "0.22.2"),
 ```
 
 SPM resolves `MoqFFI` (and its prebuilt `MoqFFI.xcframework`, attached to the matching `moq-ffi-v*` GitHub Release) transitively. You only depend on `moq-swift`.
@@ -30,9 +30,9 @@ let client = try Client()
 let session = try await client.connect(to: "https://relay.example.com")
 
 // session.publish and session.consume are always populated: by whatever
-// origin you passed as Client(publish:consume:), or by a fresh
-// auto-created one. The duplex no-config path (the typical client) shares one
-// origin between both sides.
+// origins you passed as Client(publish:consume:), or by two fresh
+// auto-created origins. Pass the same origin to both arguments when the
+// duplex session should share one origin.
 let announced = try session.consume.announced(prefix: "demos")
 for try await event in announced {
     // The listing reports each path once while it stays present, even as its publisher
@@ -58,7 +58,7 @@ To publish through the auto-created origin:
 ```swift
 let route = try session.publish.route(path: "my-stream", hidden: true)
 // ... configure tracks on route.broadcast ...
-try route.announce() // hidden routes are invisible; hold the route while it should stay announced
+try route.announce() // hidden routes are invisible
 ```
 
 Cancelling the surrounding Swift `Task` propagates through to the underlying `cancel()` calls on each consumer. `session.shutdown()` requests a drain immediately; `try await session.closed()` waits for it and throws on delivery failure. `cancel(code: 0)` remains immediate.
@@ -69,7 +69,7 @@ A note on enum casing: `MoqError` keeps Rust's PascalCase variants, some with no
 
 The wrapper fully wraps every stateful handle (`Client`, `Session`, `BroadcastProducer`, `TrackConsumer`, …) and re-exports the plain data records/enums under de-prefixed names via typealias (`Frame`, `Media.Catalog`, `Media.Audio`, `Media.Container`, …). Because the records are typealiased, new fields on the `moq-ffi` side flow through automatically; only new FFI *methods* need a matching wrapper method.
 
-Every consumer conforms to `AsyncSequence`, so `for try await x in consumer` works directly. `TrackConsumer` iterates groups in start order; use its `groupsAsArrived` property for arrival order.
+Every consumer conforms to `AsyncSequence`, so `for try await x in consumer` works directly. `TrackConsumer` reads groups in arrival order. Use `subscribeTrackOrdered` or `consumeOrdered` for an `OrderedTrackConsumer` when start order is required.
 
 Incoming server `Request` values expose the query-free `path` before acceptance. It is consistent across transports and is empty for the root or missing path. The encoded `query` may contain credentials.
 
@@ -87,10 +87,10 @@ relayed broadcast asks its upstream for the datagram track only once the stream 
 not found. lite-07 uses independent requests.
 
 JSON tracks live under the `Json` namespace, mirroring the `moq-json` crate, and carry your own
-`Codable` types with the framing handled for you. Each type wraps a track: a producer takes over a
-`TrackProducer` and advertises it in the broadcast's catalog, and a consumer takes over a
-`TrackConsumer`, except `Json.SnapshotConsumer(broadcast:name:priority:delay:)`, which subscribes itself at its
-`delay` (zero by default). You opt into one of three distinct modes: `Json.SnapshotProducer`/`Json.SnapshotConsumer`
+`Codable` types with the framing handled for you. A producer takes over a
+`TrackProducer` and advertises it in the broadcast's catalog, and a consumer subscribes to a track by
+name on a `BroadcastConsumer`: `Json.SnapshotConsumer(broadcast:name:priority:delay:)`, or
+`Json.StreamConsumer` and `Json.WindowConsumer` with `init(broadcast:name:subscription:)`. You opt into one of three distinct modes: `Json.SnapshotProducer`/`Json.SnapshotConsumer`
 (lossy latest-value, a subscriber only sees the newest value), `Json.StreamProducer`/`Json.StreamConsumer`
 (lossless append-log, every record preserved in order), or `Json.WindowProducer`/`Json.WindowConsumer`
 (a sliding window of records a reader can join at any point, not advertised in the catalog). Values encode/decode at the boundary with

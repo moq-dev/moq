@@ -1,0 +1,127 @@
+//! The entries of a shard's map, and the only three steps that change the map.
+
+use std::collections::BTreeMap;
+use std::slot::{self as room, Slot};
+
+use kio::clock::Instant;
+
+use crate::budget::Bill;
+use crate::group::Group;
+use crate::resolve::{Kind, View};
+
+/// What an entry has to give back when it goes. It is linear, so none is lost on the way.
+pub(crate) struct Holding {
+    /// `None` for a skip.
+    pub(crate) group: Option<Group>,
+    pub(crate) bill: Bill,
+}
+
+/// What is held at a key of a track: a group, or that it was skipped.
+///
+/// A map wants values that can be dropped, and a dropped [`Slot`] leaks what is in it. An entry that went that way would
+/// leave its bill behind, which [`Shard`](crate::shard::Shard)'s `exact` rules out.
+#[derive(Drop)]
+pub(crate) struct Entry {
+    /// Nothing exists from here up to its key. A skip right below is merged into this, so one look-up finds the group
+    /// below, however many were skipped in between.
+    pub(crate) floor: u64,
+    pub(crate) held: Slot<Holding>,
+    /// Its place in the order of eviction.
+    pub(crate) stamp: u64,
+    /// When its `Publisher Max Age` started.
+    pub(crate) aged_from: Option<Instant>,
+    /// Only of a group that arrived live, never of one that a fetch filled in.
+    pub(crate) live_arrived_at: Option<Instant>,
+    ghost full: { specs.IsFull held },
+}
+
+/// Where a track's key is in the map: tracks one after another, each in the order of its keys.
+pub(crate) fn slot(track: u32, key: u64) -> u128
+    ensures { result ≡ track * 2 ^ 64 + key }
+{
+    track as u128 * (1u128 << 64) + key as u128
+}
+
+/// A slot with this in it.
+pub(crate) fn full(holding: Holding) -> Slot<Holding>
+    ensures { result ≡ Some holding }
+{
+    let [mut held] = room::empty_array();
+    held.put(holding);
+    held
+}
+
+impl Entry {
+    pub(crate) fn group(&self) -> Option<&Group>
+        ensures { specs.seen result ≡ specs.group_of self.now.held }
+    {
+        self.held.get().group.as_ref()
+    }
+
+    pub(crate) fn view(&self, key: u64) -> View
+        ensures { result ≡ specs.view_of key self.now }
+    {
+        let kind = match self.group() {
+            Some(group) => Kind::Group(group.state()),
+            None => Kind::Skipped,
+        };
+        View { key, floor: self.floor, kind }
+    }
+}
+
+/// Takes out the entry at `slot`: its stamp, and what it held.
+pub(crate) fn take(entries: &mut BTreeMap<u128, Entry>, slot: u128) -> Option<(u64, Holding)>
+    ensures billed {
+        elim result [
+            | None ↦ entries.new ≡ entries.old
+            | Some it ↦ (specs.billed entries.new + it.1.bill.bytes ≡ specs.billed entries.old)
+                × (length entries.new + 1 ≡ length entries.old)
+        ]
+    }
+    ensures fits { (pasts : specs.Pasts) → specs.AllFit pasts entries.old → specs.AllFit pasts entries.new }
+    ensures gone { specs.lookup (specs.nat_cmp slot) entries.new ≡ None }
+    ensures still { specs.StaysGone entries.old entries.new }
+    ensures none { result ≡ None → specs.lookup (specs.nat_cmp slot) entries.old ≡ None }
+{
+    let Entry { floor: _, mut held, stamp, aged_from: _, live_arrived_at: _ } = entries.remove(&slot)?;
+    Some((stamp, held.take()))
+}
+
+/// Puts an entry where there is none.
+pub(crate) fn put(entries: &mut BTreeMap<u128, Entry>, slot: u128, entry: Entry)
+    requires { specs.lookup (specs.nat_cmp slot) entries.old ≡ None }
+    ensures billed { specs.billed entries.new ≡ specs.bill_of entry.held + specs.billed entries.old }
+    ensures fits {
+        (pasts : specs.Pasts) → specs.AllFit pasts entries.old → specs.Fits pasts (slot, entry)
+        → specs.AllFit pasts entries.new
+    }
+{
+    entries.insert(slot, entry);
+}
+
+/// What can change of an entry.
+#[derive(Clone, Copy, Drop)]
+pub(crate) enum Amend {
+    /// Nothing exists from a lower key on.
+    Floor(u64),
+    Stamp(u64),
+    /// Its `Publisher Max Age` starts, if it didn't yet.
+    Age(Instant),
+}
+
+pub(crate) fn amend(entries: &mut BTreeMap<u128, Entry>, slot: u128, change: Amend)
+    ensures billed { specs.billed entries.new ≡ specs.billed entries.old }
+    ensures length { length entries.new ≡ length entries.old }
+    ensures still { specs.StaysGone entries.old entries.new }
+    ensures fits {
+        (pasts : specs.Pasts) → specs.AllFit pasts entries.old → specs.Permits pasts slot change
+        → specs.AllFit pasts entries.new
+    }
+{
+    let Some(entry) = entries.get_mut(&slot) else { return };
+    match change {
+        Amend::Floor(floor) => entry.floor = floor,
+        Amend::Stamp(stamp) => entry.stamp = stamp,
+        Amend::Age(now) => if entry.aged_from.is_none() { entry.aged_from = Some(now) },
+    }
+}

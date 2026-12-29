@@ -135,9 +135,8 @@ export interface RouteInfo {
 	readonly identity: Identity.Valid;
 	/**
 	 * Match a resolved broadcast to this route, distinguishing reconnects with a new epoch.
-	 * Present on every route the library returns. Optional for existing implementations.
 	 */
-	readonly incarnation?: Incarnation;
+	readonly incarnation: Incarnation;
 	/** What pulling content via this route costs; lower wins. */
 	readonly cost: Cost;
 	/**

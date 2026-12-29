@@ -21,7 +21,7 @@ beforeEach(resetKeys);
 type Rec = { n: number };
 
 // Drain every record currently available from a fresh consumer over the (finished) track.
-async function drain(track: Track.Subscriber): Promise<number[]> {
+async function drain(track: Track.Producer): Promise<number[]> {
 	const consumer = new Consumer<Rec>({ track });
 	const out: number[] = [];
 	for (;;) {
@@ -38,7 +38,7 @@ test("plaintext roundtrip in order", async () => {
 	for (let n = 0; n < 5; n++) producer.append({ n }, key());
 	producer.finish();
 
-	expect(await drain(track.subscribe())).toEqual([0, 1, 2, 3, 4]);
+	expect(await drain(track)).toEqual([0, 1, 2, 3, 4]);
 });
 
 test("compressed roundtrip in order", async () => {
@@ -47,7 +47,7 @@ test("compressed roundtrip in order", async () => {
 	for (let n = 0; n < 20; n++) producer.append({ n }, key());
 	producer.finish();
 
-	expect(await drain(track.subscribe())).toEqual(Array.from({ length: 20 }, (_, n) => n));
+	expect(await drain(track)).toEqual(Array.from({ length: 20 }, (_, n) => n));
 });
 
 test("a record past the frame cap is refused, leaving the track open", async () => {
@@ -60,7 +60,7 @@ test("a record past the frame cap is refused, leaving the track open", async () 
 	producer.append("small", key());
 	producer.finish();
 
-	const consumer = new Consumer<string>({ track: track.subscribe() });
+	const consumer = new Consumer<string>({ track });
 	expect((await consumer.next())?.value).toBe("small");
 });
 
@@ -87,7 +87,7 @@ test("records with embedded newlines round-trip (JSON escapes the newline)", asy
 	for (let i = 0; i < 4; i++) producer.append(value, key());
 	producer.finish();
 
-	const consumer = new Consumer<{ s: string }>({ track: track.subscribe() });
+	const consumer = new Consumer<{ s: string }>({ track });
 	const out: { s: string }[] = [];
 	for (;;) {
 		const record = await consumer.next();
@@ -111,7 +111,7 @@ test("a second group is reported while the first is still open", async () => {
 
 	// Read history, so the first group is delivered rather than skipped by the default live join
 	// once a newer group exists.
-	const consumer = new Consumer<Rec>({ track: track.subscribe({ ranges: [{}] }) });
+	const consumer = new Consumer<Rec>({ track, subscription: { ranges: [{}] } });
 	expect((await consumer.next())?.value).toEqual({ n: 0 });
 	await expect(consumer.next()).rejects.toBeInstanceOf(Rolled);
 
@@ -140,7 +140,7 @@ for (const compress of [false, true]) {
 				return record.n + 1;
 			}),
 		);
-		const consumer = new Consumer({ track: track.subscribe(), schema });
+		const consumer = new Consumer({ track, schema });
 		expect((await consumer.next())?.value).toBe(2);
 		expect(await reentrant).toBeUndefined();
 	});
@@ -148,7 +148,7 @@ for (const compress of [false, true]) {
 
 test("a failed track preserves its error", async () => {
 	const track = new Track.Producer("test", {});
-	const consumer = new Consumer({ track: track.subscribe() });
+	const consumer = new Consumer({ track });
 	const next = consumer.next();
 	const failure = new Error("source failed");
 	hooks.abortTrack(track, failure);
@@ -160,7 +160,7 @@ test("overlapping reads take turns rather than share the first one's group", asy
 	// the winner's group for a second one and fail a perfectly good log. Rust gets this from `&mut self`.
 	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const consumer = new Consumer<Rec>({ track });
 	const first = consumer.next();
 	const second = consumer.next();
 	const third = consumer.next();
@@ -196,8 +196,7 @@ async function pendingReactions(run: () => Promise<void>): Promise<number> {
 test("blocked reads leave nothing behind on the pending group read", async () => {
 	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
-	const subscriber = track.subscribe();
-	const consumer = new Consumer<Rec>({ track: subscriber });
+	const consumer = new Consumer<Rec>({ track });
 
 	const reactions = await pendingReactions(async () => {
 		for (let n = 0; n < 1000; n++) {
@@ -208,7 +207,7 @@ test("blocked reads leave nothing behind on the pending group read", async () =>
 	});
 	expect(reactions).toBeLessThan(10);
 
-	subscriber.close();
+	consumer.close();
 	producer.finish();
 });
 
@@ -219,7 +218,7 @@ test("a scale-less log opens its group at the first key, and every record carrie
 	producer.append(2, Time.Timestamp.unscaled(9n));
 	producer.finish();
 
-	const consumer = new Consumer<number>({ track: track.subscribe() });
+	const consumer = new Consumer<number>({ track });
 	const at = Time.Timestamp.unscaled(4n);
 	expect(await consumer.next()).toEqual({ value: 1, at });
 	expect(await consumer.next()).toEqual({ value: 2, at });
@@ -233,7 +232,7 @@ test("each record reads back with its capture timestamp", async () => {
 	producer.append(2, Time.Timestamp.fromMillis(2_000));
 	producer.finish();
 
-	const consumer = new Consumer<number>({ track: track.subscribe() });
+	const consumer = new Consumer<number>({ track });
 	const records: [number, number | undefined][] = [];
 	for await (const { value, at } of consumer) records.push([value, at?.as(Time.Timescale.MILLI)]);
 	expect(records).toEqual([
@@ -248,7 +247,7 @@ for (const compress of [false, true]) {
 		const producer = new Producer<Rec>({ track });
 		for (let n = 0; n < 9000; n++) producer.append({ n }, key());
 		producer.finish();
-		const records = await drain(track.subscribe());
+		const records = await drain(track);
 		expect(records.length).toBe(9000);
 		expect(records.at(-1)).toBe(8999);
 	});
@@ -256,8 +255,8 @@ for (const compress of [false, true]) {
 	test(`a live stream passes several tails and refuses a truncated replay (compress=${compress})`, async () => {
 		const track = new Track.Producer("test", { compression: compress ? "deflate" : "none" });
 		const producer = new Producer<{ n: number; pad: string }>({ track });
-		const fast = new Consumer<{ n: number; pad: string }>({ track: track.subscribe() });
-		const slow = new Consumer<Rec>({ track: track.subscribe() });
+		const fast = new Consumer<{ n: number; pad: string }>({ track });
+		const slow = new Consumer<Rec>({ track });
 		// Three records of 3/8 of the live tail overflow it once (9/8 of it) while the fast reader
 		// still reads past the eviction; many small records cost far more to deflate for the same result.
 		const pad = "x".repeat((TAIL_BYTES * 3) / 8);
@@ -266,7 +265,7 @@ for (const compress of [false, true]) {
 			expect((await fast.next())?.value.n).toBe(n);
 		}
 		await expect(slow.next()).rejects.toMatchObject({ code: StreamCode.Evicted });
-		const late = new Consumer<Rec>({ track: track.subscribe() });
+		const late = new Consumer<Rec>({ track });
 		await expect(late.next()).rejects.toMatchObject({ code: StreamCode.Evicted });
 		producer.finish();
 		expect(await fast.next()).toBeUndefined();
@@ -279,7 +278,7 @@ test("a finished log appends nothing", async () => {
 	producer.append({ n: 0 }, key());
 	producer.finish();
 	expect(() => producer.append({ n: 1 }, key())).toThrow();
-	expect(await drain(track.subscribe())).toEqual([0]);
+	expect(await drain(track)).toEqual([0]);
 });
 
 // Mirrors the Rust `appending_after_finish_fails_without_aborting`: a stale append is refused
@@ -292,12 +291,12 @@ test("appending after finish fails without failing the log", async () => {
 
 	expect(() => producer.append({ n: 1 }, key())).toThrow("track is closed");
 	expect(() => producer.finish()).not.toThrow();
-	expect(await drain(track.subscribe())).toEqual([0]);
+	expect(await drain(track)).toEqual([0]);
 });
 
 test("closing a producer ends readers short, and a later finish changes nothing", async () => {
 	const track = new Track.Producer("test", {});
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const consumer = new Consumer<Rec>({ track });
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());
 	expect((await consumer.next())?.value).toEqual({ n: 0 });
@@ -313,7 +312,7 @@ test("closing a producer ends readers short, and a later finish changes nothing"
 // reports the cause.
 test("a record that fails to encode ends the log and reports its cause", async () => {
 	const track = new Track.Producer("test", {});
-	const consumer = new Consumer<unknown>({ track: track.subscribe() });
+	const consumer = new Consumer<unknown>({ track });
 	const producer = new Producer<unknown>({ track });
 	const next = consumer.next();
 
@@ -325,7 +324,7 @@ test("a record that fails to encode ends the log and reports its cause", async (
 
 test("closing a consumer ends a pending read", async () => {
 	const track = new Track.Producer("test", {});
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const consumer = new Consumer<Rec>({ track });
 	const next = consumer.next();
 	consumer.close();
 	expect(await next).toBeUndefined();
@@ -335,7 +334,7 @@ test("closing a consumer ends a pending read", async () => {
 
 test("closing a consumer after the track fails still ends a pending read", async () => {
 	const track = new Track.Producer("test", {});
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const consumer = new Consumer<Rec>({ track });
 	const next = consumer.next();
 	track.close();
 	consumer.close();
@@ -344,7 +343,7 @@ test("closing a consumer after the track fails still ends a pending read", async
 
 test("closing a consumer while a buffered record is in flight ends the read", async () => {
 	const track = new Track.Producer("test", {});
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const consumer = new Consumer<Rec>({ track });
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());
 	producer.append({ n: 1 }, key());

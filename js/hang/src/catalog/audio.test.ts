@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { AudioConfigSchema } from "./audio.ts";
 import * as Catalog from "./index.ts";
 
-test("audio ranks by enabled, bitrate, sample rate, channels, and name", () => {
+test("audio ranks by enabled, preference, bitrate, sample rate, channels, and name", () => {
 	const rendition = (sampleRate: number, numberOfChannels: number, bitrate?: number) =>
 		AudioConfigSchema.parse({
 			codec: "opus",
@@ -23,6 +23,28 @@ test("audio ranks by enabled, bitrate, sample rate, channels, and name", () => {
 	expect(Catalog.Audio.ranked(renditions).map(([name]) => name)).toEqual(["c", "d", "e", "b", "f", "a", "g"]);
 	renditions.c.enabled = false;
 	expect(Catalog.Audio.ranked(renditions).map(([name]) => name)).toEqual(["d", "e", "b", "f", "a", "g", "c"]);
+});
+
+test("audio preference outranks bitrate and defaults are omitted", () => {
+	const base = AudioConfigSchema.parse({
+		codec: "opus",
+		container: { kind: "legacy" },
+		sampleRate: 48_000,
+		numberOfChannels: 2,
+	});
+	expect(base.autoselect).toBeUndefined();
+	expect(base.preference).toBeUndefined();
+	const preferred = { ...base, bitrate: Catalog.u53(64_000), preference: 1 };
+	const larger = { ...base, bitrate: Catalog.u53(128_000) };
+	expect(Catalog.Audio.ranked({ preferred, larger }).map(([name]) => name)).toEqual(["preferred", "larger"]);
+	const optIn = AudioConfigSchema.parse({ ...base, autoselect: false, preference: -1 });
+	expect(AudioConfigSchema.parse(JSON.parse(JSON.stringify(optIn)))).toMatchObject({
+		autoselect: false,
+		preference: -1,
+	});
+	for (const preference of [1.5, 2 ** 31, -(2 ** 31) - 1]) {
+		expect(AudioConfigSchema.safeParse({ ...base, preference }).success).toBe(false);
+	}
 });
 
 test("audio ranks known zero bitrate above unknown and breaks ties by code point", () => {

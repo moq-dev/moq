@@ -118,7 +118,8 @@ fn filled_probes_raise_the_estimate() {
     const TARGET: u64 = 2 * RATE;
     let run = |fill, target| {
         let mut sim = viewer(fill);
-        sim.path.cc.on_probe_target(NonZeroU64::new(target));
+        let clusters = sim.path.cc.probe_clusters().expect("GoogCC sizes its own");
+        clusters.set_target(NonZeroU64::new(target));
         sim.run(secs(10));
         sim.estimate()
     };

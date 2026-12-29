@@ -11,7 +11,7 @@ import moq
 
 
 async def run(url: str, prefix: str, insecure: bool) -> None:
-    async with moq.Client(url, tls=moq.ClientTls(insecure=insecure)) as client:
+    async with moq.Client(url, tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()) if insecure else None) as client:
         print(f"watching route announcements under {prefix!r} at {url}")
         async for event in client.announced(prefix):
             if isinstance(event, moq.AnnounceEventPresent):

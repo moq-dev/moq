@@ -918,6 +918,7 @@ async function setup(
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: new Signal<Moq.Track.Producer | undefined>(track),
 		join: new Signal(undefined),
 		close: () => {},
@@ -930,10 +931,12 @@ async function setup(
 	const encoder = new Encoder("audio", {
 		broadcast: {
 			audio: () => rendition,
-			in: { maxAge: new Signal(undefined), onDemand: new Signal(onDemand) },
+			// The encoder draws from its broadcast's allocator unless given its own.
+			in: { bandwidth: new Signal(bandwidth) },
+			maxAge: new Signal(undefined),
+			onDemand: new Signal(onDemand),
 		} as never,
 		capture: source ?? (capture as never),
-		bandwidth,
 		enabled,
 		config: { codec, join },
 	});
@@ -1650,6 +1653,27 @@ test("publishes live language metadata without reconfiguring the encoder", async
 	expect(FakeAudioEncoder.instances).toHaveLength(instances);
 });
 
+test("live audio selection settings do not restart the encoder and clear while disabled", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using env = await setup("opus");
+	const { encoder } = env;
+	const instances = FakeAudioEncoder.instances.length;
+	encoder.config.update((config) => ({ ...config, autoselect: false }));
+	await settle();
+	expect(env.rendition.config.peek()).toMatchObject({ autoselect: false });
+	encoder.config.update((config) => ({ ...config, preference: -2 }));
+	await settle();
+	expect(env.rendition.config.peek()).toMatchObject({ autoselect: false, preference: -2 });
+	env.enabled.set(false);
+	encoder.config.update((config) => ({ ...config, autoselect: true, preference: 0 }));
+	await settle();
+	const disabled = JSON.parse(JSON.stringify(env.rendition.config.peek()));
+	expect(disabled.enabled).toBe(false);
+	expect(disabled).not.toHaveProperty("autoselect");
+	expect(disabled).not.toHaveProperty("preference");
+	expect(FakeAudioEncoder.instances).toHaveLength(instances);
+});
+
 // The catalog bitrate is a maximum: lowering the knob retunes the encoder, raising it raises both.
 test("the catalog bitrate only rises", async () => {
 	using _webcodecs = installFakeWebCodecs();
@@ -2065,7 +2089,7 @@ test("audio failure stays local through demand changes and capture format re-arm
 		await settle();
 		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
-		announced = broadcast.in.origin.peek()?.follow(broadcast.in.name.peek());
+		announced = broadcast.in.origin.peek()?.follow(broadcast.name.peek());
 		const epoch = announced?.active.peek()?.identity;
 		const sibling = broadcast.video("video");
 		sibling.config.set({ codec: "avc1.640028", container: { kind: "legacy" } });

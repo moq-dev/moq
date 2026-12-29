@@ -17,7 +17,7 @@ use kixel_net::{
 	},
 };
 
-use crate::support::{HOP, dial, identity, path, prefixes, settle, who};
+use crate::stream::support::{HOP, dial, identity, path, prefixes, settle, who};
 
 fn switch(id: Option<u64>) -> Switch {
 	let (switch, timers) = Switch::new(id.map(|id| NodeId::new(id).unwrap()), now());
@@ -546,9 +546,13 @@ impl poll::Session for Narrow {
 		self.inner.send_group(priority)
 	}
 
-	fn send_datagram(&self, payload: Bytes, _: poll::SendOptions<'_, poll::Ungrouped>) -> Result<(), memory::Error> {
+	fn send_datagram_buf(
+		&self,
+		payload: &mut dyn bytes::Buf,
+		_: poll::SendOptions<'_, poll::Ungrouped>,
+	) -> Result<(), memory::Error> {
 		let mut queue = self.queue.lock();
-		queue.push_back(payload);
+		queue.push_back(payload.copy_to_bytes(payload.remaining()));
 		assert!(queue.len() <= ROOM, "sent without waiting for room");
 		Ok(())
 	}

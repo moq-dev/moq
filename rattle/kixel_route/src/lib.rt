@@ -1,0 +1,88 @@
+//! `kixel-net::route`'s rule: what a route and a claim say, how they order, and which of them a node takes.
+//!
+//! It holds no session. `kixel_relay` has the router that keeps some, and `kixel_node` the node that sessions share.
+//! kixel-net's rule is generic in the keys of neighbours and in what a claim carries. This one is for what its
+//! `Node` uses: a [`Key`], an [`Identity`](kixel_net::Identity) and an [`Attr`].
+
+#![total]
+#![never_panics]
+
+pub mod claim;
+pub mod msg;
+pub mod offer;
+pub mod prefix;
+pub mod reader;
+
+pub use claim::{Attr, Broadcast, Claim, ClaimOrder, Precedence};
+pub use msg::{Change, Clear, Edit, Held, Msg, Next, Queued, Reach};
+pub use offer::{Best, Here, Hop, NodeName, Offer, Order, Port, Rank, Role};
+pub use reader::{Event, Kind, Reader, Shown};
+
+/// A relay's routing identity.
+pub type Id = kixel_net::NodeId;
+
+/// One routing session, independent watch, or mount.
+pub type Key = u64;
+
+/// A route metric: the sum of configured link costs.
+pub type Metric = u64;
+
+/// A forwarding node's claim revision, advancing on every change to its own claims.
+pub type Rev = u64;
+
+/// The highest cost a claim carries: every sum saturates here.
+pub const MAX_COST: Metric = 0x3fff_ffff_ffff_ffff;
+
+/// The most nodes a route crosses, its origin included: the longest hop list a message carries.
+pub const MAX_HOPS: usize = 32;
+
+/// A refused input.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Link cost was zero.
+    ZeroCost,
+    /// Neighbor key was not registered on the router.
+    UnknownNeighbor,
+    /// An interest prefix overlapped another on the same neighbor.
+    Nested,
+    /// An edit named an interest prefix not currently watched.
+    UnknownPrefix,
+    /// A neighbor key was connected twice, or beside a stream that exchanges routes.
+    Duplicate,
+    /// A routing neighbor asked for only part of the tree.
+    Partial,
+    /// A claim arrived outside the watched prefixes or before the answer began.
+    Unasked,
+    /// Claims or news arrived for a node the neighbor never offered a route to.
+    Unrouted,
+    /// A route path or claim chain violated wire invariants.
+    Malformed,
+    /// A message arrived that the neighbor's role cannot send.
+    Role,
+}
+
+/// Why a session closed for its route layer.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Close {
+    /// The peer stopped reading its route stream.
+    Stalled,
+    /// The peer sent what the rule never builds, or broke its route stream.
+    Malformed,
+    /// The peer sent what its role never sends.
+    Role,
+    /// The peer's stream fell out of step: a claim outside what was asked, or under a route it never offered.
+    Unasked,
+    /// Any other reason, such as the peer claiming past the session's cap.
+    Other,
+}
+
+impl From<Error> for Close {
+    fn from(err: Error) -> Close {
+        match err {
+            Error::Malformed | Error::Nested | Error::UnknownPrefix => Close::Malformed,
+            Error::Role | Error::Partial => Close::Role,
+            Error::Unasked | Error::Unrouted => Close::Unasked,
+            Error::ZeroCost | Error::UnknownNeighbor | Error::Duplicate => Close::Other,
+        }
+    }
+}

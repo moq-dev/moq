@@ -1,4 +1,4 @@
-//! The thread-per-core QUIC mode, end to end through a real relay, beside the default
+//! The thread-per-core QUIC mode, end to end through a real relay, beside the
 //! shared runtime.
 //!
 //! Linux-only, because the mode is: every worker binds the listen address with
@@ -17,12 +17,14 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const SUBSCRIBERS: usize = 4;
 
 /// Use one generated identity per listener without a certificate watcher.
-fn config(workers: Workers) -> Config {
+fn config(workers: Option<Workers>) -> Config {
 	let mut config = crate::relay_config();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	config.auth.public = vec![moq_auth::Prefix::all()];
-	config.runtime.workers = workers;
+	if let Some(workers) = workers {
+		config.runtime.workers = workers;
+	}
 	config
 }
 
@@ -44,15 +46,16 @@ async fn connect(client: moq_tokio::Client, url: url::Url) -> moq_tokio::Connect
 async fn workers_share_one_origin() {
 	moq_tokio::crypto::install_default();
 	for workers in [
-		Workers::default(),
-		Workers::Count(std::num::NonZeroU16::new(4).unwrap()),
-		Workers::Auto,
+		None,
+		Some(Workers::Shared),
+		Some(Workers::Count(std::num::NonZeroU16::new(4).unwrap())),
+		Some(Workers::Auto),
 	] {
 		serve_and_share_one_origin(workers).await;
 	}
 }
 
-async fn serve_and_share_one_origin(workers: Workers) {
+async fn serve_and_share_one_origin(workers: Option<Workers>) {
 	let relay = Relay::load(config(workers))
 		.await
 		.expect("load relay")
@@ -135,12 +138,12 @@ async fn serve_and_share_one_origin(workers: Workers) {
 }
 
 /// A QUIC-LB server ID takes the connection ID bytes that steer packets to a worker, so
-/// an `auto` relay serves it from the shared runtime. An explicit count is refused.
+/// an unset or `auto` relay serves it from the shared runtime. An explicit count is refused.
 #[tokio::test]
-async fn an_auto_quic_lb_relay_uses_the_shared_runtime() {
+async fn an_unset_quic_lb_relay_uses_the_shared_runtime() {
 	let _ = rind_rustls::default_provider().install_default();
-	let mut config = config(Workers::Auto);
-	config.listen.lb.id = Some("ab".parse().unwrap());
+	let mut config = config(None);
+	config.listen.routing.lb.id = Some("ab".parse().unwrap());
 
 	let mut counted = config.clone();
 	counted.runtime.workers = Workers::Count(std::num::NonZeroU16::MIN);
@@ -151,6 +154,46 @@ async fn an_auto_quic_lb_relay_uses_the_shared_runtime() {
 	let running = tokio::spawn(relay.run());
 	let url = format!("https://{addr}/lb").parse().expect("parse url");
 	let _session = connect(client().with_subscriber(moq_tokio::origin::spawn()), url).await;
+	running.abort();
+	let _ = running.await;
+}
+
+/// An unset relay with only a stream listener opens no QUIC port.
+#[tokio::test]
+async fn an_unset_stream_only_relay_opens_no_quic_port() {
+	let _ = rind_rustls::default_provider().install_default();
+	let mut config = Config::default();
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.auth.public = vec![moq_auth::Prefix::all()];
+	let relay = Relay::load(config).await.expect("load relay");
+	assert_eq!(relay.quic_addr(), None);
+}
+
+/// The relay builder passes a custom CID generator to every public worker endpoint.
+#[tokio::test]
+async fn builder_custom_cids_reach_workers() {
+	moq_tokio::crypto::install_default();
+	let (cids, issued) = crate::counting_cids();
+	let config = config(Some(Workers::Count(std::num::NonZeroU16::new(2).unwrap())));
+	let relay = Relay::builder(config)
+		.with_listen_cids(cids)
+		.load()
+		.await
+		.expect("load relay")
+		.with_signals(false);
+	let addr = relay.quic_addr().expect("workers bound an address");
+	let running = tokio::spawn(relay.run());
+	let _session = connect(
+		client(),
+		format!("https://127.0.0.1:{}/cids", addr.port()).parse().unwrap(),
+	)
+	.await;
+	let values = issued.lock().unwrap().clone();
+	assert_eq!(values.len(), 2, "one generator per worker: {values:?}");
+	assert!(
+		values.iter().map(|(_, count)| *count).sum::<usize>() >= 1,
+		"no custom CID was issued"
+	);
 	running.abort();
 	let _ = running.await;
 }

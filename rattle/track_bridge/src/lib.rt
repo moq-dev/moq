@@ -1,0 +1,38 @@
+//! The one writer of a live track: it asks upstream for the track once, however many read it, and moves to another route
+//! without its readers noticing.
+//!
+//! A [`TrackBridge`] is for one track of one broadcast. It has a [`Line`]: one [`live_track::track::LiveTrack`] beside at most two
+//! sources, the one that is active and the one that takes over. The new one is asked to go on at the very frame that the track
+//! needs next, so no frame comes twice unless both send for a while. Then each frame goes in once, by its number, and the old
+//! source stays until the new one brings all that it did.
+//!
+//! A second line is there only for a peer that can't be served from the first, since that one asks the peer itself.
+//!
+//! It does no I/O. What goes upstream is an [`Action`] that the caller takes after every call, and what comes from there is a
+//! call that names the source. Whatever a call wants of the caller's is lent to it by a [`Desk`].
+//!
+//! Streams of one source arrive in any order, and the caller has to settle some of that:
+//!
+//! - It holds the groups of a source until that was [opened](TrackBridge::opened).
+//! - It hands over all that came of a source's groups before it lets the source [finish](TrackBridge::finish).
+//! - When a peer starts at a frame that this node doesn't have yet, it waits for that frame.
+//! - When a peer goes, it [detaches](TrackBridge::detach) all of its readers before the route table forgets the peer.
+//! - A new reader of a [`Line`] begins at the first of its [drops](Line::next_drop), and leaves out what is before its own start.
+
+#![never_panics]
+#![total]
+
+mod bridge;
+mod demand;
+mod drops;
+mod gaps;
+mod handoff;
+mod line;
+mod route;
+mod seam;
+
+pub use bridge::{Attached, TrackBridge, Which};
+pub use demand::Ask;
+pub use drops::{Dropped, Drops};
+pub use line::{Action, Desk, Finish, Line, Opening, Start, Status, Took};
+pub use route::Via;

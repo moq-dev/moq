@@ -5,6 +5,10 @@
 # CMAKE_INSTALL_LIBDIR; archives use lib/. CC picks the compiler on Unix; Windows uses MSVC.
 set -euo pipefail
 
+if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
+    exec bash "$(dirname "$0")/../local.sh" bash "$0" "$@"
+fi
+
 # Both configure and build need the cache session for CMake's compiler launchers.
 # Keep Visual Studio builds on plain CMake, as on the Windows platform job.
 cmake_command=(cmake)
@@ -31,6 +35,11 @@ if [[ $# -gt 0 ]]; then
 fi
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../c"
+
+# All native bindings share one default moq-ffi build. Use an absolute path so
+# this remains the same target when CMake invokes Cargo from the repository
+# root, and keep it separate from Rust's target/.cargo-lock.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(cd .. && pwd)/target/ffi}"
 
 # A source build checks formatting first; the release jobs that pass an input
 # check a build of sources already gated.
@@ -174,15 +183,17 @@ fi
 
 # The rest builds with `cc`, which on Windows is MinGW GCC and can't link the MSVC-built
 # package. MSVC consumers use the CMake package.
-if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
-    exit 0
-fi
-
-if command -v pkg-config >/dev/null 2>&1; then
+if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* ]] && command -v pkg-config >/dev/null 2>&1; then
     # Assigned first: set -e ignores a failing substitution inside a command's arguments.
     flags=$(pkg-config --cflags --libs "$prefix/$libdir/pkgconfig/moq-c.pc")
     mkdir -p "$build/pkg-config"
     # shellcheck disable=SC2086 # flags is a flag list.
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic-errors -o "$build/pkg-config/probe" moq/test/probe.c $flags
     run "$build/pkg-config"
+fi
+
+# Keep failed checks intact. A successful local check needs neither the
+# installed archive nor the executables statically linked against it.
+if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
+    rm -rf "$prefix" "$build/package/moq-ffi" "$build/test" "$build/pkg-config" "$build/xcode"
 fi

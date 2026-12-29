@@ -18,7 +18,7 @@ Runs in Wave 4 after [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md)
   - Group `key` + `prev` (`First | Group(key) | Unknown`), single-frame ceiling `32 MiB` + live sliding window (keeping `js/json` `Stream` working past 32 MiB), `Complete` / `abort()` (`bare FIN` retained in `GroupCache` as `Incomplete`) / `skip()`, and `FetchHandler`.
   - Preserve per-track `Compression::Deflate` in `@moq/net` (do NOT compress `catalog.json` payloads in `js/json` / `js/hang`).
   - Expose the clean Kixel `Service::Moq` (`0x20..0x2F`) attachment seam so [js-kixel-net.md](/quest/0.23/kixel-net/js-kixel-net.md) plugs `@moq/net` onto `@kixel/net` without re-touching deleted legacy files.
-  - Preserve DOM-free `.d.ts` and multi-runtime compatibility (browsers, Node, Bun, Cloudflare Workers/`workerd`, aligned with [js-net-dom-free-dts-and-engines.md](/quest/0.23/js-net-dom-free-dts-and-engines.md)).
+  - Preserve the DOM-free `.d.ts` that `js/common/smoke.ts` checks and multi-runtime compatibility (browsers, Node, Bun, Cloudflare Workers/`workerd`).
 - **Update JS workspace consumers & delete legacy `js/net`:**
   - Update `js/hang`, `js/json`, `js/watch`, `js/publish`, `js/room`, `js/stats`, `js/msf`, `js/net/api/index.api.md`, and `sh/dispatch.d/js.sh` / `quest.toml` (`rattle/**` inputs if using `snek js`).
   - Delete legacy hand-ported `js/net/src/{resume,cache,misses,...}.ts` (~90k non-test LOC + ~113k legacy TS test LOC, including pre-`0.22.4` `Stall` and relative-Unix-path shims) and update `sh/size/bundles.ts` baselines (targeting a steep reduction from 210 KB Brotli).
@@ -41,7 +41,6 @@ Public API: breaking in `@moq/net` (`js/net` API aligned with `cutover-rs.md`, p
 
 - [Graduate @moq/auth (js/auth) authorization core to WasmGC via snek js](/quest/0.24/moq-auth-rattle/js-cutover.md) - shares the `snek js` WasmGC top-level `await load()` and `workerd` packaging pattern
 - [Add moq-lite-08-wip and enable kixel-00-wip by default in moq-relay](/quest/0.23/kixel-net/lite-08-and-defaults.md) - flips `[kixel]` default on once Rust and JS cutovers pass interop
-- [Keep @moq/net .d.ts DOM-free and declare runtime engines](/quest/0.23/js-net-dom-free-dts-and-engines.md) - companion `0.23` `@moq/net` packaging hygiene
 
 ## Hosts
 

@@ -5,7 +5,7 @@ description: TOML configuration reference for moq-relay
 
 # Configuration
 
-Run `moq-relay relay.toml`. Every key is also a CLI flag and `MOQ_*` environment variable (`listen.tls.cert` -> `--listen-tls-cert` / `MOQ_LISTEN_TLS_CERT`; exceptions: `listen.bind` is `--listen` / `MOQ_LISTEN`, and `cluster.listen.bind` is `--cluster-listen` / `MOQ_CLUSTER_LISTEN`). Precedence is CLI, then env, then file, then defaults. Unknown `MOQ_*` variables fail startup. Run `moq-relay --help` for the complete flag list.
+Run `moq-relay relay.toml`. Every key is also a CLI flag and `MOQ_*` environment variable (`listen.tls.cert` -> `--listen-tls-cert` / `MOQ_LISTEN_TLS_CERT`; exceptions: `listen.bind` is `--listen` / `MOQ_LISTEN`, and `cluster.listen.bind` is `--cluster-listen` / `MOQ_CLUSTER_LISTEN`). Precedence is CLI, then env, then file, then defaults. Unknown `MOQ_*` variables fail startup. A bare boolean flag such as `--runtime-pin` turns it on, and `=false` turns one off, as in `--web-ws=false`. Run `moq-relay --help` for the complete flag list.
 
 ## \[listen]
 
@@ -14,6 +14,8 @@ Run `moq-relay relay.toml`. Every key is also a CLI flag and `MOQ_*` environment
 bind = "[::]:443"                    # QUIC (UDP). Omit for a stream-only relay.
 # version = ["moq-lite-07"]          # Restrict accepted protocol versions.
 timeout = "30s"                      # Handshake + auth deadline, also closing HTTP connections that make no progress ("none" waits forever).
+# preferred_v4 = "198.51.100.1:443"  # Optional unicast IPv4 QUIC preferred_address for anycast relays.
+# preferred_v6 = "[2001:db8::1]:443" # Optional unicast IPv6 QUIC preferred_address.
 
 [listen.tls]
 cert = "cert.pem"                    # Certificate chain and private key (auto-reloaded on change).
@@ -33,9 +35,9 @@ bind = "10.0.0.1:4443"
 key = "/etc/moq/forward.key"
 peers = "/etc/moq/peers.toml"        # Map of `"01" = "10.0.0.1:4443"`; reloaded on change.
 
-[listen.tcp]                         # Optional qmux over TCP (plaintext for local workers, or `tls = true` for `tls://`).
+[listen.tcp]                         # Optional qmux over TCP (TLS follows [listen.tls] unless `tls = false`).
 bind = "127.0.0.1:4444"
-# tls = true                         # Serve TLS using [listen.tls] cert/key and client-cert policy.
+tls = false                          # Keep local-worker TCP plaintext when [listen.tls] is configured.
 
 [listen.unix]                        # Optional qmux over a Unix socket, gated by OS peer credentials.
 bind = "/run/moq/internal.sock"
@@ -92,18 +94,21 @@ Exceeding `announces` or `announce_bytes` closes the session with `TOO_MANY_REQU
 
 ## \[runtime]
 
-By default, QUIC connections run on a shared worker pool. On Linux, they can instead run on single-threaded `SO_REUSEPORT` workers, so each connection stays on one thread. `"auto"` means `"shared"` for a relay with no QUIC listener or with a `[listen.lb] id` (QUIC-LB), which refuses a worker count.
+On Linux, QUIC connections run on single-threaded `SO_REUSEPORT` workers by default, one per core, so each connection stays on one thread. Set `workers = "shared"` to opt out on a host that refuses reuseport steering or when another same-user relay needs the same port on a different address. Off Linux, or for a relay with no QUIC listener or with a `[listen.lb] id` (QUIC-LB), the default is `"shared"`. Explicit `"auto"` still requires Linux reuseport workers when it would start them and is refused off Linux.
 
 ```toml
 [runtime]
-workers = "shared"                   # "shared" (default), "auto" (one per core), or an integer count.
+workers = "auto"                     # "auto" (one per core, the default on Linux), an integer count, or "shared".
 pin = false                          # Pin each worker to a CPU core (enable only on dedicated relay hosts).
-io_uring = false                     # Experimental Linux 6.12+ io_uring workers (needs workers set).
+io_uring = false                     # Experimental Linux 6.12+ io_uring workers.
 ```
 
 ## \[web]
 
 ```toml
+[web]
+ws = true                            # Serve WebSocket fallback on [web.http] / [web.https].
+
 [web.http]
 listen = "[::]:4443"                 # HTTP: /certificate.sha256, /announced, /fetch, /health, /ready, ws:// fallback.
 
@@ -155,11 +160,13 @@ bind = "[::]:4443"
 cert = ["cluster.pem"]                               # Omit both cert and key to reuse the [listen.tls] pair.
 key = ["cluster.key"]
 root = ["cluster-ca.pem"]                            # Required. Only this CA admits cluster peers.
+max_handshakes_per_source = 4                        # Simultaneous pre-handshake connections per IPv4 or IPv6 /64.
 
 [cluster.lan]                                        # Automatic mDNS peer discovery on a LAN.
 enabled = true
 # secret = "/etc/moq/cluster.key"                    # Optional 64-hex-char shared secret, for relays only.
 # app = "default"
+# priority = 0                                       # Route priority (-128..127) for LAN peers.
 ```
 
 See [Clustering](/bin/relay/cluster).
@@ -226,15 +233,19 @@ By default, the relay dynamically sizes its RAM cache to leave 10% of host (or c
 
 ```toml
 [stats]
-mode = "full"                        # "off", "aggregate" (default when [internal] is set), or "full" (publishes .stats tracks).
-prefix = ".stats"                    # Published at <prefix>/node/<node>.
+mode = "full"                        # "off", "aggregate" (default when [internal] is set), or "full" (publishes .stats broadcasts).
+prefix = ".stats"                    # Published at <level>/<prefix>/node/<node>.
 interval = "1s"                      # Snapshot interval.
 node = "sjc/1"                       # Node label for clustered stats.
-depth = 1                            # Bucket tracks by first N path segments.
-linger = "5m"                        # Keep empty bucket tracks listed this long.
-roots = false                        # Also publish isolated per-root stats under <root>/<prefix>.
+depth = 0                            # Bucket tracks by first N segments of the full path (0 = one bucket per level).
+linger = "5m"                        # Keep empty bucket tracks and still-read broadcasts this long.
 max_tiers = 64                       # Most distinct named tiers until restart, at least 1 (full mode only).
+max_entries_per_prefix = 256         # Most paths counted apart directly beneath any prefix (full mode only).
 ```
+
+Each root a session connects at and each prefix its grant lets it read is a level with [stats of its own](/concept/stats#relay-broadcasts), published while such a session lives. No grant beyond that is needed to read them, and nothing is published for the whole node: use [`/metrics`](/bin/relay/http#get-metrics). No session can publish over this node's stats, and only cluster links can publish anything beneath `prefix`, at any depth.
+
+Past `max_entries_per_prefix` paths directly beneath one prefix, or 33 times as many beneath one level, a new path is counted on its prefix's own entry, so totals stay exact. Nothing is rolled up past a level in use.
 
 Each tier name takes one of `max_tiers` slots, `--cluster-tier` at startup and a grant's `tier` on first use, and keeps it until the relay restarts, even once nothing uses that tier. When every slot is taken:
 
@@ -256,7 +267,7 @@ On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster lin
 
 ## \[handoff]
 
-Zero-downtime upgrades on Linux: a newly started relay connects to the socket, takes over all listening ports from the running relay, and serves new connections while the old relay drains its existing sessions. Until the old relay exits, the two link as cluster peers, so a client that ignores `GOAWAY` and stays on the old one still reaches the [cluster](/bin/relay/cluster), and the cluster still reaches it. The new relay serves without waiting for that link, but the old one starts draining only once the link has carried its routes over, or after `drain_timeout`. An upgrade never fails for it: without it, such as when the old relay predates it, such a client may lose the cluster. The link leaves out the old relay's own [stats](/concept/stats): the new one publishes the node's once the old one exits. Requires `[runtime] workers` set to `"auto"` or a count (tokio or `io_uring`) and the same OS user, and refuses to start alongside a dedicated `[cluster.listen]` port, which cannot be handed off: drain and restart that relay instead. See [Production upgrades](/setup/prod#upgrades) for the systemd drop-in.
+Zero-downtime upgrades on Linux: a newly started relay connects to the socket, takes over all listening ports from the running relay, and serves new connections while the old relay drains its existing sessions. Until the old relay exits, the two link as cluster peers, so a client that ignores `GOAWAY` and stays on the old one still reaches the [cluster](/bin/relay/cluster), and the cluster still reaches it. The new relay serves without waiting for that link, but the old one starts draining only once the link has carried its routes over, or after `drain_timeout`. An upgrade never fails for it: without it, such as when the old relay predates it, such a client may lose the cluster. The link leaves out the old relay's own [stats](/concept/stats): the new one publishes the node's once the old one exits. Requires `[runtime] workers` set to `"auto"` or a count (tokio or `io_uring`, with Linux defaulting to `"auto"`) and the same OS user, and refuses to start alongside a dedicated `[cluster.listen]` port, which cannot be handed off: drain and restart that relay instead. A build without the `web` feature refuses to take over HTTP or internal listeners because it cannot serve those descriptors. See [Production upgrades](/setup/prod#upgrades) for the systemd drop-in.
 
 ```toml
 [handoff]

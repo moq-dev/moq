@@ -120,15 +120,10 @@ internal constructor(
          */
         suspend fun listen(config: ServerConfig): Server {
             val server =
-                MoqServer(config.copy(implementation = implementation(config.implementation)))
-            try {
-                return Server(server, server.listen())
-            } catch (e: Throwable) {
-                // listen() failed: don't leak the server handle.
-                server.cancel()
-                server.close()
-                throw e
-            }
+                MoqServer.listen(
+                    config.copy(implementation = implementation(config.implementation)).ffi()
+                )
+            return Server(server, server.localAddr())
         }
     }
 }

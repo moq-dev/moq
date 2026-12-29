@@ -12,7 +12,8 @@ import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../
 import { acceptBudget, Reader, Stream, UnexpectedEnd, Writer } from "../stream.ts";
 import { wireOf } from "../wire.ts";
 import type * as Liveness from "./liveness.ts";
-import type { Opened } from "./session.ts";
+import type { Session } from "./session.ts";
+import type { WebTransportLike } from "./transport.ts";
 
 /** A supported version: the ALPN that negotiates it, and its moq-lite or moq-transport version. */
 type Version = { alpn: string; lite: Lite.Version } | { alpn: string; ietf: Ietf.IetfVersion };
@@ -82,10 +83,10 @@ export type SessionProps = {
  */
 export async function pinned(
 	url: URL,
-	quic: WebTransport,
+	quic: WebTransportLike,
 	protocol: string | undefined,
 	wiring: SessionProps,
-): Promise<Opened | undefined> {
+): Promise<Session | undefined> {
 	if (protocol === undefined || protocol === Lite.ALPN) return undefined;
 	const version = PINNED.get(protocol);
 	if (!version) throw new Error(`unsupported WebTransport protocol: ${protocol}`);
@@ -157,7 +158,7 @@ export function link({ cost, consume }: { cost?: Cost; consume?: OriginProducer 
  * the advertisements that already flowed through us.
  */
 export async function exchangeSetup(
-	transport: WebTransport,
+	transport: WebTransportLike,
 	version: Ietf.IetfVersion,
 	implementation: string,
 	{
@@ -191,7 +192,11 @@ export async function exchangeSetup(
 	}
 }
 
-async function sendSetup(transport: WebTransport, version: Ietf.IetfVersion, setupMsg: Ietf.Setup): Promise<Writer> {
+async function sendSetup(
+	transport: WebTransportLike,
+	version: Ietf.IetfVersion,
+	setupMsg: Ietf.Setup,
+): Promise<Writer> {
 	// Via Writer.open for its deadline: a peer can advertise a stream limit of zero and
 	// never raise it, which would otherwise hang the handshake rather than failing it.
 	const writer = await Writer.open(transport, { version });
@@ -206,7 +211,7 @@ async function sendSetup(transport: WebTransport, version: Ietf.IetfVersion, set
  * reject it. QUIC stream credit bounds how many can pile up.
  */
 async function receiveSetup(
-	transport: WebTransport,
+	transport: WebTransportLike,
 	version: Ietf.IetfVersion,
 	client: boolean,
 	self: ReturnType<typeof buildSetup>["self"],

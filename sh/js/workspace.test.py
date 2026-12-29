@@ -72,6 +72,7 @@ class SelectionTest(unittest.TestCase):
         shutil.copytree(selector.ROOT / "sh/dispatch.d", sh / "dispatch.d", dirs_exist_ok=True)
         shutil.copy(selector.ROOT / "sh/jq.sh", sh / "jq.sh")
         shutil.copy(selector.ROOT / "sh/quest.sh", sh / "quest.sh")
+        shutil.copy(selector.ROOT / "sh/workers.sh", sh / "workers.sh")
         (sh / "js").mkdir()
         (sh / "js/install.py").write_text("# Dependency setup is outside this selector fixture.\n")
         (sh / "coverage-tables.py").write_text("# Coverage validation is outside this selector fixture.\n")
@@ -405,8 +406,23 @@ class SelectionTest(unittest.TestCase):
                 self.subTest(cpus=cpus, files=files),
                 patch.object(selector.os, "cpu_count", return_value=cpus),
                 patch.object(selector.os, "getloadavg", return_value=(0, 0, 0)),
+                patch.dict(selector.os.environ, QUEST_WORKERS="", GITHUB_ACTIONS="", CHECK_DEDICATED_HOST=""),
             ):
                 self.assertEqual(selector.shard_count(files), expected)
+
+    def test_worker_budget_has_local_ci_and_override_defaults(self):
+        with patch.object(selector.os, "cpu_count", return_value=64), patch.dict(selector.os.environ, {}, clear=True):
+            self.assertEqual(selector.worker_budget(), 8)
+        with (
+            patch.object(selector.os, "cpu_count", return_value=64),
+            patch.dict(selector.os.environ, GITHUB_ACTIONS="true", clear=True),
+        ):
+            self.assertEqual(selector.worker_budget(), 64)
+        with (
+            patch.object(selector.os, "cpu_count", return_value=64),
+            patch.dict(selector.os.environ, QUEST_WORKERS="3", clear=True),
+        ):
+            self.assertEqual(selector.worker_budget(), 3)
 
     def test_shards_scale_down_with_host_load(self):
         for load, expected in ((0, 8), (30, 4), (39, 3), (100, 1)):
@@ -414,6 +430,7 @@ class SelectionTest(unittest.TestCase):
                 self.subTest(load=load),
                 patch.object(selector.os, "cpu_count", return_value=64),
                 patch.object(selector.os, "getloadavg", return_value=(load, load, load)),
+                patch.dict(selector.os.environ, QUEST_WORKERS="", GITHUB_ACTIONS="", CHECK_DEDICATED_HOST=""),
             ):
                 self.assertEqual(selector.shard_count(16), expected)
 

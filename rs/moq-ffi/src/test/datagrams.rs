@@ -71,22 +71,25 @@ async fn datagram_connection(
 ) -> (Announced, Arc<MoqBroadcastConsumer>, Arc<MoqSession>, impl Sized) {
 	crate::ffi::start_host_clock();
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
 		versions: versions.clone(),
-		publish: Some(server_origin.clone()),
-		..Default::default()
+		origins: MoqSessionOrigins::Separate {
+			publish: Some(server_origin.clone()),
+			consume: None,
+		},
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 	let accepting = server.clone();
 	let accept = tokio::spawn(async move {
 		let request = accepting.accept().await.unwrap().expect("a session");
-		request.accept(None, None).await.expect("handshake failed")
+		request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("handshake failed")
 	});
 	let broadcast = create_announced(&server_origin, path);
 
@@ -95,7 +98,10 @@ async fn datagram_connection(
 		tls: insecure_tls(),
 		versions,
 		bind: Some("127.0.0.1:0".into()),
-		consume: Some(viewer.clone()),
+		origins: MoqSessionOrigins::Separate {
+			publish: None,
+			consume: Some(viewer.clone()),
+		},
 		..Default::default()
 	})
 	.unwrap();

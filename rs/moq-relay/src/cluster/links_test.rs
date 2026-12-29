@@ -197,15 +197,15 @@ impl Net {
 		let mut set = Options::new(config).with_cache(cache.init().unwrap());
 		set.sim = Some(moq_tokio::client::Sim::Host(self.network.host(addr.ip())));
 		set.shutdown = Some(observer.clone());
-		set.kixel.enabled = true;
+		set.kixel.enabled = Some(true);
 		options(&mut set);
-		let lan = set.config.lan.enabled;
+		let lan = set.config.lan.enabled();
 
 		let (cluster, driver) = Cluster::new(set).unwrap();
 		sim::spawn(async move { driver.run().await.expect("cluster driver failed") });
 		let mut connect = moq_tokio::connect::Config::default();
 		connect.tls.insecure = Some(true);
-		let cluster = cluster.with_connect(connect, Default::default());
+		let cluster = cluster.with_connect(connect.into());
 		// Discovery would multicast on the host's network.
 		if !lan {
 			let started = cluster.clone().start().await.unwrap();
@@ -264,6 +264,11 @@ impl Net {
 
 	/// One that publishes what is on its origin too, over a link if `link`.
 	async fn session(&mut self, relay: &Relay, token: &str, link: bool) -> Viewer {
+		self.discovering(relay, token, link, "").await
+	}
+
+	/// One that asks only for what is announced beneath `prefix`, whose hidden paths are listed.
+	async fn discovering(&mut self, relay: &Relay, token: &str, link: bool, prefix: &str) -> Viewer {
 		let mut config = moq_tokio::client::Config::default();
 		config.connect.tls.insecure = Some(true);
 		let host = self.host();
@@ -271,7 +276,7 @@ impl Net {
 		let origin = moq_tokio::origin::spawn();
 		let mut client = (config.init().unwrap())
 			.with_publisher(&origin)
-			.with_subscriber(origin.clone())
+			.with_subscriber(origin.scope("", &prefixes(&[prefix])).unwrap())
 			.with_credentials(vec![token.parse::<moq_net::auth::Token>().unwrap()]);
 		if link {
 			client = client.with_link(Default::default());
@@ -853,7 +858,7 @@ fn a_lan_neighbour_carries_tunnels_only_by_a_secret() {
 	run(|| async {
 		for secret in [None, Some("shared")] {
 			let lan = LanConfig {
-				enabled: true,
+				enabled: Some(true),
 				secret: secret.map(Into::into),
 				..Default::default()
 			};
@@ -1699,40 +1704,106 @@ fn a_fan_out_shares_its_link_with_bulk_tunnels() {
 	});
 }
 
-/// A client offers nothing where only relays publish stats, whatever its grant, and no other relay
-/// hears of it.
+/// Where every relay publishes stats, a client that may publish and read everything in its room
+/// finds each relay's stats of it and offers none of its own, over a link or not. The relays
+/// exchange routes as if they published none: over Kixel, or whole over moq-lite-07.
 #[test]
-fn a_client_offers_no_stats_to_the_cluster() {
+fn a_client_reads_the_stats_of_every_relay_and_offers_none() {
 	run(|| async {
-		for link in [false, true] {
+		for (relays, link) in [(true, false), (true, true), (false, false), (false, true)] {
 			let mut net = Net::new();
-			let stats = |node: &'static str| {
+			let stats = |node: &'static str, links: bool| {
 				move |options: &mut Options| {
 					options.stats.mode = Some(crate::stats::Mode::Full);
 					options.stats.node = Some(node.to_owned());
+					options.kixel.enabled = Some(links);
 				}
 			};
 			let all = moq_auth::Grant::new(Prefixes::all(), Prefixes::all());
-			let b = net.relay_with(vec![], stats("b")).await;
+			let mut tenant = all.clone();
+			tenant.root = Some("tenant".into());
+			// Only its client speaks Kixel to `a`, whatever the relays do.
+			let b = net.relay_with(vec![], stats("b", relays)).await;
 			b.authority.grant("relay", linked(all.clone()));
-			let a = net.relay_with(vec![b.peer("relay")], stats("a")).await;
-			a.authority.grant("client", all);
-			let client = net.session(&a, "client", link).await;
-			let _routes = ["live", ".hidden", ".stats/node/forged"].map(|at| {
-				let route = client.origin.route(at, Default::default()).unwrap();
+			b.authority.grant("client", tenant.clone());
+			let a = net.relay_with(vec![b.peer("relay")], stats("a", true)).await;
+			a.authority.grant("client", tenant);
+			let near = net.discovering(&a, "client", link, ".stats").await;
+			let far = net.discovering(&b, "client", false, ".stats").await;
+			let _routes = [
+				"live",
+				".hidden",
+				".stats/node/a",
+				".stats/node/forged",
+				"room/.stats/fn",
+			]
+			.map(|at| {
+				let route = near.origin.route(at, Default::default()).unwrap();
 				route.announce().unwrap();
 				route
 			});
+			// What another node publishes beside this one's.
+			let beside = ["tenant/.stats/fn/run", "tenant/.stats/node/c"];
+			let _beside = beside.map(|at| b.live(at));
 			settle().await;
-			let protocol = match link {
+
+			let expect = |links: bool| match links {
 				true => kixel_net::ALPN,
 				false => "moq-lite-07",
 			};
-			assert_eq!(a.protocols(), [protocol]);
+			let case = format!("relays={relays}, link={link}");
+			assert_eq!(a.protocols(), [expect(link)], "{case}");
+			assert!(
+				b.protocols().iter().any(|protocol| protocol == expect(relays)),
+				"{case}"
+			);
 			for relay in [&a, &b] {
-				assert!(relay.cost("live").is_some() && relay.cost(".hidden").is_some());
-				assert!(relay.cost(".stats/node/a").is_some() && relay.cost(".stats/node/b").is_some());
-				assert_eq!(relay.cost(".stats/node/forged"), None, "link={link}");
+				for at in [
+					"tenant/live",
+					"tenant/.hidden",
+					"tenant/.stats/node/a",
+					"tenant/.stats/node/b",
+				] {
+					assert!(relay.cost(at).is_some(), "{case}: {at}");
+				}
+				for at in beside {
+					assert!(relay.cost(at).is_some(), "{case}: {at}");
+				}
+				assert_eq!(relay.cost("tenant/.stats/node/forged"), None, "{case}");
+				assert_eq!(relay.cost("tenant/room/.stats/fn"), None, "{case}");
+				assert_eq!(relay.cost(".stats/node/a"), None, "{case}");
+			}
+			for client in [&near, &far] {
+				let mut found = std::collections::BTreeSet::new();
+				// A client asks only while something lists.
+				let mut routes = (client.origin.consume().with_hidden(true))
+					.scope(".stats", &Prefixes::all())
+					.unwrap()
+					.routes();
+				settle().await;
+				while let Some(route) = routes.try_next() {
+					found.insert(route.announce.prefix.to_string());
+				}
+				assert!(
+					found.is_superset(&["node/a", "node/b", "node/c", "fn/run"].map(String::from).into()),
+					"{case}: {found:?}"
+				);
+			}
+			for node in ["a", "b"] {
+				let at = format!(".stats/node/{node}");
+				let live = far
+					.origin
+					.consume()
+					.follow(at.as_str(), None)
+					.unwrap()
+					.available()
+					.await;
+				let mut totals = moq_stats::Consumer::new(live.unwrap().unwrap()).totals().unwrap();
+				let frame = totals.next().await.unwrap().unwrap();
+				assert_eq!(
+					frame[""].sessions.sessions_started, 1,
+					"{case}: {node} counts its own client"
+				);
 			}
 		}
 	});
@@ -1749,7 +1820,7 @@ fn relays_speak_moq_lite_unless_both_take_links() {
 			let set = |links: bool| {
 				move |options: &mut Options| {
 					options.kixel = Default::default();
-					options.kixel.enabled |= links;
+					options.kixel.enabled = links.then_some(true);
 				}
 			};
 			let b = net.relay_with(vec![], set(accepts)).await;
@@ -1781,7 +1852,7 @@ fn a_reader_fails_over_between_links_and_moq_lite() {
 			let source = net.relay(vec![]).await;
 			source.authority.grant("relay", all());
 			let linking = net.relay(vec![source.peer("relay")]).await;
-			let older = |options: &mut Options| options.kixel.enabled = false;
+			let older = |options: &mut Options| options.kixel.enabled = Some(false);
 			let plain = net.relay_with(vec![source.peer("relay")], older).await;
 			let (first, second) = match links_first {
 				true => (&linking, &plain),

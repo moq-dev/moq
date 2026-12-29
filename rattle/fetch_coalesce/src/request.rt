@@ -1,0 +1,82 @@
+//! A request, answered from the cache as far as that goes.
+
+use group_cache::shard::Shard;
+use kio::clock::Instant;
+use slab_store::store::StreamSlab;
+
+use crate::clip::{self, Begin, Piece};
+use crate::coalesce::Coalescer;
+use crate::span::{self, End, Start, Live, Span};
+
+/// The most pieces of a span that one call looks at. A peer chooses the span, so it must not choose how long that takes. This is
+/// minutes of video with a group each second.
+pub const MAX_PIECES: u32 = 256;
+
+/// Asks for all of `span` that the cache doesn't have, in place of whatever the waiter asked for before. `live` is what a live
+/// subscription says, if there is one.
+///
+/// If the span has too many pieces it returns the key that it got to. Call it again from there once the waiter got that far.
+///
+/// Call it again too when a wait [ends](crate::owed::Outcome) with `Start` or `Again`.
+///
+/// Each request waits at most once for each of the [`MAX_LANES`](crate::lanes::MAX_LANES) fetches, and once for room. How many
+/// requests there are is up to the caller: each comes on a stream that its peer had credit for.
+pub fn request(
+    coalescer: &mut Coalescer,
+    shard: &mut Shard,
+    track: u32,
+    waiter: u64,
+    span: Span,
+    priority: i8,
+    live: Option<Live>,
+    now: Instant,
+    slab: &mut StreamSlab,
+) -> Option<u64>
+    ensures keeps { specs.Keeps shard.old shard.new }
+{
+    coalescer.leave(waiter);
+    let from = span::normalize(span.from, live, shard, track, now);
+    let end = span.end.settle(live);
+    let limit = end.limit();
+    let span = Span { from, end, ..span };
+    let mut key = match from {
+        Start::Key(key) => key,
+        Start::Time(t) => match clip::begin(shard, track, t, limit, now, slab) {
+            Begin::At(key) => key,
+            Begin::Nowhere => return None,
+            Begin::Ask { to } => {
+                if !coalescer.ask(waiter, part(span, from, to, limit), priority) {
+                    return None;
+                }
+                to
+            }
+        },
+        // Where it starts is up to upstream, so nothing can be taken out.
+        Start::LiveBack(_) => {
+            coalescer.ask(waiter, span, priority);
+            return None;
+        }
+    };
+    let mut left = MAX_PIECES;
+    'pieces: while key < limit {
+        if left == 0 {
+            return Some(key);
+        }
+        left -= 1;
+        key = match clip::piece(shard, track, key, limit, true, now, slab) {
+            Piece::Held { to } | Piece::Nothing { to } => to,
+            Piece::Ask { to } => {
+                if !coalescer.ask(waiter, part(span, Start::Key(key), to, limit), priority) {
+                    return None;
+                }
+                to
+            }
+        };
+    }
+    None
+}
+
+/// The part of a span up to a key. The last one keeps the span's own end, which may be open.
+fn part(span: Span, from: Start, to: u64, limit: u64) -> Span {
+    Span { from, end: if to < limit { End::Before(to) } else { span.end }, ..span }
+}

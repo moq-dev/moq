@@ -1064,6 +1064,42 @@ async fn a_waiting_subscribe_sends_the_datagrams_written_since_its_track_info() 
 	}
 }
 
+/// Lite-05/06: a SUBSCRIBE waiting on a stream track nobody answers, with nothing to answer its
+/// datagram track either, is served once a handler for datagram tracks attaches or the track is
+/// published. That alone wakes it, on the origin's front it is read through.
+#[kio::test]
+async fn a_waiting_subscribe_hears_a_datagram_track_that_comes_later() {
+	for version in [Version::Lite05, Version::Lite06] {
+		for handler in [false, true] {
+			let (room, tracks) = LegacyRoom::new(version, |room| room.requests());
+			let mut subscribe = room.subscribe(0).await;
+			let serve = kio::clock::timeout(
+				Duration::from_millis(10),
+				kio::wait(|waiter| subscribe.poll(waiter).map(|_| ())),
+			);
+			let answer = async {
+				kio::clock::sleep(Duration::from_millis(1)).await;
+				let mut datagrams = match handler {
+					true => {
+						let request = tracks.datagrams().requested().await.unwrap();
+						request.accept(datagram::Info::default())
+					}
+					false => events(room.broadcast.broadcast()),
+				};
+				kio::clock::sleep(Duration::from_millis(1)).await;
+				write_datagram(&mut datagrams, "late");
+				datagrams
+			};
+			let (served, _datagrams) = futures_util::future::join(serve, answer).await;
+			assert!(
+				served.is_err(),
+				"{version:?}, handler {handler}: the subscription is live"
+			);
+			room.assert_sent("late");
+		}
+	}
+}
+
 /// Lite-05/06: with two TRACKs of one name open, a SUBSCRIBE reads from the older answer,
 /// so a datagram written between the two still reaches the SUBSCRIBE of the first. A hold reads
 /// the datagram track that answered its TRACK, though: once that is replaced, a SUBSCRIBE reads
@@ -2395,6 +2431,7 @@ async fn a_blocked_tier_refuses_a_request_naming_no_node() {
 		upstream: false,
 		local: false,
 		view_local: false,
+		reach: false,
 		role: relay::Role::Routing(name(7)),
 	};
 	let routing = origin.route_node().connect(crate::route::session_tag(), port).unwrap();
@@ -2506,8 +2543,7 @@ async fn a_request_naming_no_node_pins_a_local_identity_the_router_never_heard()
 
 /// The router's closest admitted claimant may lead only back
 /// through the peer asking while another claimant serves: a request naming no node from
-/// that peer finds no blocked tier, and the origin's lookup, which excludes routes through
-/// the peer, takes the other claimant.
+/// that peer takes the other claimant.
 #[kio::test]
 async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_peer() {
 	use crate::route::relay;
@@ -2521,6 +2557,7 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 		upstream: false,
 		local: false,
 		view_local: false,
+		reach: false,
 		role: relay::Role::Routing(name(peer)),
 	};
 	// `claimant` claims `room` through the neighbour `peer`, at `cost`.
@@ -2590,8 +2627,13 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 	let _other = origin.forward("src", info).unwrap();
 
 	let waiter = kio::Waiter::noop();
-	assert_eq!(node.poll_forward(tag, None, &room, &waiter), Poll::Ready(None));
-	assert!(!node.blocks(&room), "the tier holds an available claim");
+	assert!(
+		node.poll_forward(tag, None, &room, &waiter).is_pending(),
+		"the session it leaves on has yet to serve the claim"
+	);
+	other.serving(name(5), &room, true);
+	let via = node.poll_forward(tag, None, &room, &waiter);
+	assert!(matches!(via, Poll::Ready(Some(crate::route::node::Via::Route { node, .. })) if node == name(5)));
 	let filtered = probe.shared.poll_node_filter(
 		origin.consume(),
 		&crate::Path::from_static("src/b"),
@@ -2601,7 +2643,7 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 	);
 	assert!(
 		matches!(filtered, Poll::Ready(Some(_))),
-		"a pick only back through the peer leaves the origin's lookup to answer"
+		"the origin's lookup, which excludes routes through the peer, serves the request"
 	);
 }
 

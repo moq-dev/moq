@@ -10,6 +10,8 @@ use crate::{Error, ffi, moq_client_config};
 #[derive(Clone, Default)]
 pub struct Config {
 	pub connect: moq_tokio::connect::Config,
+	/// What every session advertises in SETUP.
+	pub implementation: Option<String>,
 	/// The tokens every dial presents.
 	pub tokens: Vec<moq_net::auth::Token>,
 	pub quic: moq_tokio::quic::Config,
@@ -92,15 +94,17 @@ pub fn implementation(prefix: Option<&str>) -> Result<String, Error> {
 /// # Safety
 /// - Every non-NULL pointer in `config` must be valid for its length.
 pub unsafe fn parse_client(config: Option<&moq_client_config>) -> Result<Config, Error> {
-	let mut out = Config::default();
-	out.connect.implementation = Some(implementation(None)?);
+	let mut out = Config {
+		implementation: Some(implementation(None)?),
+		..Default::default()
+	};
 
 	let Some(config) = config else {
 		return Ok(out);
 	};
 
 	let prefix = unsafe { ffi::parse_str_optional(config.implementation, config.implementation_len)? };
-	out.connect.implementation = Some(implementation(prefix)?);
+	out.implementation = Some(implementation(prefix)?);
 
 	// Protocol
 	let versions = unsafe { ffi::parse_strings(config.versions, config.versions_len)? };
@@ -139,7 +143,7 @@ pub unsafe fn parse_client(config: Option<&moq_client_config>) -> Result<Config,
 	if config.has_websocket_enabled {
 		out.connect.websocket.enabled = Some(config.websocket_enabled);
 	}
-	if config.has_websocket_delay {
+	if config.has_websocket_delay && !(config.has_websocket_enabled && !config.websocket_enabled) {
 		out.connect.websocket.delay = Some((std::time::Duration::from_micros(config.websocket_delay_us)).into());
 	}
 

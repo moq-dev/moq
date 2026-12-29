@@ -34,8 +34,8 @@ pub struct Args {
 	rungs: Vec<RungArg>,
 
 	/// Treat rungs whose codec differs from the source as fallbacks for players that cannot decode it.
-	#[usage(long)]
-	codec_fallback: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	codec_fallback: Option<bool>,
 
 	/// Audio target as comma-separated `key=value` pairs, repeatable. For example,
 	/// `--audio-rung codec=opus,bitrate=96000,layout=stereo` or `--audio-rung codec=aac`.
@@ -44,12 +44,12 @@ pub struct Args {
 	audio: Vec<AudioArg>,
 
 	/// Do not publish JPEG previews on demand.
-	#[usage(long)]
-	pub no_thumbnail: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub no_thumbnail: Option<bool>,
 
 	/// Reference source video directly without opening a video decoder or encoder.
-	#[usage(long, requires = "--audio-rung", conflicts("--rung"))]
-	no_video_rungs: bool,
+	#[usage(long, requires = "--audio-rung", conflicts("--rung"), value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	no_video_rungs: Option<bool>,
 
 	/// The video encoder: `auto` (hardware first), `hardware`, `software`, or a
 	/// backend name like `nvenc`.
@@ -77,6 +77,18 @@ pub struct Args {
 	#[usage(long)]
 	encoder_sessions: Option<std::num::NonZeroUsize>,
 
+	/// Keep every video rung's encoder open while nobody watches it, so viewers rarely wait for
+	/// one to open. Each holds an idle hardware session, so leave room for every rung plus one.
+	#[usage(long, conflicts("--encoder-sessions"), value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	encoder_warm: Option<bool>,
+
+	/// Keep up to this many idle NVDEC decoders for H.264 and H.265 sources to reuse. Each
+	/// allocates GPU buffers for coded pictures up to 1920x1088, whatever its stream's size.
+	/// Portrait 1080x1920 and larger streams bypass the pool and open their own decoder.
+	/// Other decoders ignore it. Off by default.
+	#[usage(long)]
+	decoder_pool: Option<std::num::NonZeroUsize>,
+
 	/// The render node the decoder and encoders open, such as
 	/// `/dev/dri/renderD129`: VA-API opens it, and NVDEC and NVENC the NVIDIA
 	/// GPU behind it. Defaults to the first that encodes, decodes, and scales.
@@ -98,6 +110,44 @@ pub struct Args {
 	/// that decodes H.264. Linux only.
 	#[usage(long, env = "MOQ_V4L2_DECODER", value_hint = usage_rs::ValueHint::FilePath)]
 	pub v4l2_decoder: Option<std::path::PathBuf>,
+}
+
+impl Args {
+	/// The transcoder these flags describe, before its source is known.
+	pub(crate) fn config(&self) -> anyhow::Result<moq_transcode::Config> {
+		let mut config = moq_transcode::Config::default();
+		config.audio = self.audio.iter().map(|rung| rung.0).collect();
+		if self.no_video_rungs.unwrap_or_default() || !self.rungs.is_empty() {
+			config.ladder =
+				moq_transcode::Ladder::new(self.rungs.iter().map(|rung| rung.0)).context("invalid --rung ladder")?;
+		}
+		config.thumbnail = !self.no_thumbnail.unwrap_or_default() && !self.no_video_rungs.unwrap_or_default();
+		config.codec_fallback = self.codec_fallback.unwrap_or_default();
+		config.encoder.backend = match self.encoder.as_str() {
+			"auto" => moq_video::encode::Backend::Auto,
+			"hardware" => moq_video::encode::Backend::Hardware,
+			"software" => moq_video::encode::Backend::Software,
+			name => moq_video::encode::Backend::Named(name.to_string()),
+		};
+		config.decoder.backend = crate::decoder(&self.decoder);
+		config.deinterlace = self.deinterlace.0;
+		config.output = self.frames.0;
+		if let Some(serving) = self.encoder_sessions {
+			config.lifecycle = moq_transcode::Lifecycle::Limited(moq_transcode::Sessions::new(serving));
+		}
+		if self.encoder_warm.unwrap_or_default() {
+			config.lifecycle = moq_transcode::Lifecycle::Warm {
+				linger: std::time::Duration::ZERO,
+			};
+		}
+		if let Some(max_idle) = self.decoder_pool {
+			let pool = moq_video::decode::PoolConfig::new(max_idle);
+			config.decoder.pool = Some(moq_video::decode::Pool::new(pool));
+		}
+		config.decoder.device = crate::device(&self.vaapi_device, &self.v4l2_decoder);
+		config.encoder.device = crate::device(&self.vaapi_device, &self.v4l2_encoder);
+		Ok(config)
+	}
 }
 
 /// A `size:bitrate` or `key=value` rung.
@@ -237,28 +287,7 @@ impl std::str::FromStr for OutputArg {
 /// Run the transcoder: subscribe to the source through the relay, publish the
 /// derivative back through the same session, and serve rungs until either ends.
 pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
-	let mut config = moq_transcode::Config::default();
-	config.audio = args.audio.iter().map(|rung| rung.0).collect();
-	if args.no_video_rungs || !args.rungs.is_empty() {
-		config.ladder =
-			moq_transcode::Ladder::new(args.rungs.iter().map(|rung| rung.0)).context("invalid --rung ladder")?;
-	}
-	config.thumbnail = !args.no_thumbnail && !args.no_video_rungs;
-	config.codec_fallback = args.codec_fallback;
-	config.encoder.backend = match args.encoder.as_str() {
-		"auto" => moq_video::encode::Backend::Auto,
-		"hardware" => moq_video::encode::Backend::Hardware,
-		"software" => moq_video::encode::Backend::Software,
-		name => moq_video::encode::Backend::Named(name.to_string()),
-	};
-	config.decoder.backend = crate::decoder(&args.decoder);
-	config.deinterlace = args.deinterlace.0;
-	config.output = args.frames.0;
-	if let Some(serving) = args.encoder_sessions {
-		config.sessions = moq_transcode::Sessions::new(serving);
-	}
-	config.decoder.device = crate::device(&args.vaapi_device, &args.v4l2_decoder);
-	config.encoder.device = crate::device(&args.vaapi_device, &args.v4l2_encoder);
+	let mut config = args.config()?;
 
 	let source_path = moq_net::Path::try_from(
 		moq.broadcast

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use kixel_net::transport::CloseKind;
 use kuic::{LimitsError, TransportErrorCode, connection::Error as ConnectionError};
-use moq_net::transport::CloseKind;
 
 /// Errors that can occur during QMux session and stream operations.
 #[derive(Debug, thiserror::Error, Clone)]
@@ -12,7 +12,7 @@ pub enum Error {
 	StreamClosed,
 
 	/// The session ended with an application close: the peer's APPLICATION_CLOSE, or our
-	/// own [`close`](moq_net::transport::poll::Session::close).
+	/// own [`close`](kixel_net::transport::poll::Session::close).
 	#[error("application closed: {code}: {reason}")]
 	ApplicationClosed {
 		/// Application-defined close code.
@@ -121,7 +121,7 @@ pub enum Error {
 	#[error("datagrams not supported")]
 	DatagramsUnsupported,
 
-	/// The datagram exceeds [`max_datagram_size`](moq_net::transport::poll::Session::max_datagram_size).
+	/// The datagram exceeds [`max_datagram_size`](kixel_net::transport::poll::Session::max_datagram_size).
 	#[error("datagram too large")]
 	DatagramTooLarge,
 
@@ -130,8 +130,8 @@ pub enum Error {
 	#[error("evicted")]
 	Evicted,
 
-	/// The receive window is below the given floor, moq-net's
-	/// [`MIN_RECEIVE_WINDOW`](moq_net::transport::MIN_RECEIVE_WINDOW).
+	/// The receive window is below the given floor,
+	/// [`MIN_RECEIVE_WINDOW`](kixel_net::transport::MIN_RECEIVE_WINDOW).
 	#[error("receive_window must be at least {0} bytes to fit the largest message")]
 	ReceiveWindowTooSmall(u64),
 
@@ -228,7 +228,7 @@ impl Error {
 	}
 }
 
-impl moq_net::transport::Error for Error {
+impl kixel_net::transport::Error for Error {
 	fn close_kind(&self) -> CloseKind {
 		match self {
 			Self::IdleTimeout => CloseKind::IdleTimeout,

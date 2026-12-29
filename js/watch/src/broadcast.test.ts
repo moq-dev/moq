@@ -8,6 +8,7 @@ import * as Moq from "@moq/net";
 import { Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { key } from "../../json/src/key.test-util.ts";
+import { hooks } from "../../net/src/internal.ts";
 import { wireOf } from "../../net/src/wire.ts";
 import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
@@ -70,7 +71,7 @@ describe("unsupported catalog", () => {
 		const logged = spyOn(console, "error").mockImplementation(() => {});
 		const catalog = new Signal<Catalog.Root | undefined>({ version: Catalog.VERSION + 1 });
 		const enabled = new Signal(true);
-		const source = new Broadcast({ catalogFormat: "manual", catalog, enabled });
+		const source = new Broadcast({ origin: undefined, catalogFormat: "manual", catalog, enabled });
 		try {
 			await waitFor(source.out.status, (value) => value === "unsupported");
 			expect(source.out.status.peek()).toBe("unsupported");
@@ -188,7 +189,7 @@ for (const driven of [true, false]) {
 			name,
 			catalogFormat: "hang",
 			enabled: true,
-			...(driven ? { tail } : {}),
+			playout: driven ? { tail } : undefined,
 		});
 		try {
 			const ready = source.out.catalog.changed();
@@ -252,6 +253,106 @@ it("reports a catalog that ends empty as offline", async () => {
 		source.close();
 		owner.close();
 	}
+});
+
+describe("failed catalog", () => {
+	const escaping = {
+		video: { renditions: { bad: video("avc1.42001f", "../../../x") } },
+	} as Catalog.Root;
+
+	it("reports a rejected inline catalog until it is replaced or disabled", async () => {
+		const logged = spyOn(console, "error").mockImplementation(() => {});
+		const catalog = new Signal<Catalog.Root | undefined>(escaping);
+		const enabled = new Signal(true);
+		const source = new Broadcast({ origin: undefined, catalogFormat: "manual", catalog, enabled });
+		try {
+			await waitFor(source.out.status, (value) => value === "error");
+			expect(source.out.error.peek()).toBeInstanceOf(Catalog.EscapingBroadcast);
+			catalog.set({});
+			await waitFor(source.out.status, (value) => value === "live");
+			expect(source.out.error.peek()).toBeUndefined();
+
+			catalog.set(escaping);
+			await waitFor(source.out.status, (value) => value === "error");
+			enabled.set(false);
+			await waitFor(source.out.status, (value) => value === "offline");
+			expect(source.out.error.peek()).toBeUndefined();
+		} finally {
+			source.close();
+			logged.mockRestore();
+		}
+	});
+
+	// A fetched catalog fails when a check refuses it, or when what the publisher wrote is no catalog.
+	for (const format of ["hang", "msf"] as const) {
+		it(`reports a rejected ${format} catalog until its publisher leaves or it is disabled`, async () => {
+			onTestFinished(new Manual().install().close);
+			const logged = spyOn(console, "error").mockImplementation(() => {});
+			const owner = new Origin.Producer();
+			const name = Path.from(`room/live.${format}`);
+			const reject = () => {
+				const route = owner.route(name);
+				if (format === "hang") {
+					const track = defined(route.broadcast.createTrack(Catalog.TRACK));
+					new Json.Snapshot.Producer<Catalog.Root>({ track, deltas: false }).update(escaping, key());
+				} else {
+					const track = defined(
+						route.broadcast.createTrack("catalog", { timescale: Moq.Time.Timescale.MICRO }),
+					);
+					const payload = new TextEncoder().encode("not a catalog");
+					track.appendGroup({ payload, timestamp: Moq.Time.Timestamp.fromMicros(0) }).finish();
+				}
+				return route;
+			};
+			const enabled = new Signal(true);
+			const source = new Broadcast({ origin: owner, name, enabled });
+			const failed = () => waitFor(source.out.status, (value) => value === "error");
+			const cleared = async () => {
+				await waitFor(source.out.status, (value) => value === "offline" || value === "connecting");
+				expect(source.out.error.peek()).toBeUndefined();
+				expect(source.catalogError.peek()).toBeUndefined();
+			};
+			try {
+				const route = reject();
+				await failed();
+				expect(source.out.error.peek()).toBeInstanceOf(Error);
+				expect(source.out.catalog.peek()).toBeUndefined();
+				route.close();
+				await cleared();
+
+				// Another publisher is read afresh.
+				reject();
+				await failed();
+				enabled.set(false);
+				await waitFor(source.out.status, (value) => value === "offline");
+				await cleared();
+			} finally {
+				source.close();
+				owner.close();
+				logged.mockRestore();
+			}
+		});
+	}
+
+	it("reads a catalog its publisher reset as gone rather than failed", async () => {
+		onTestFinished(new Manual().install().close);
+		const owner = new Origin.Producer();
+		const name = Path.from("room/live.hang");
+		const track = defined(publish(owner, name).createTrack(Catalog.TRACK));
+		const producer = new Json.Snapshot.Producer<Catalog.Root>({ track, deltas: false });
+		const source = new Broadcast({ origin: owner, name });
+		try {
+			producer.update({}, key());
+			await waitFor(source.out.status, (value) => value === "live");
+			hooks.abortTrack(track, new Moq.Errors.Stream(Moq.StreamCode.Internal));
+			await waitFor(source.out.status, (value) => value !== "live");
+			expect(source.out.status.peek()).not.toBe("error");
+			expect(source.out.error.peek()).toBeUndefined();
+		} finally {
+			source.close();
+			owner.close();
+		}
+	});
 });
 
 describe("relativeBroadcast", () => {
@@ -322,9 +423,9 @@ describe("relativeBroadcast", () => {
 				(value) => value !== undefined,
 			);
 			expect(source.out.catalog.peek()).toBeUndefined();
-			expect(source.out.status.peek()).toBe(
-				logged instanceof Catalog.UnsupportedVersion ? "unsupported" : "loading",
-			);
+			const unsupported = logged instanceof Catalog.UnsupportedVersion;
+			await waitFor(source.out.status, (value) => value === (unsupported ? "unsupported" : "error"));
+			expect(source.out.error.peek()).toBe(unsupported ? undefined : (logged as Error));
 			return logged;
 		} finally {
 			console.error = error;
@@ -808,7 +909,10 @@ describe("cross-broadcast renditions", () => {
 		const origin = new Signal<Moq.Origin.Reader>(scoped);
 		const name = Path.from("room/main.hang");
 		const local = defined(publish(scoped, name).createTrack("local", { timescale: Moq.Time.Timescale.MILLI }));
-		local.writeFrame({ payload: new TextEncoder().encode("frame"), timestamp: Moq.Time.Timestamp.now() });
+		local.writeFrame({
+			payload: new TextEncoder().encode("frame"),
+			timestamp: Moq.Time.Timestamp.fromInstant(Moq.Clock.now()),
+		});
 		const source = new Broadcast({
 			origin,
 			name,
@@ -950,7 +1054,7 @@ describe("cross-broadcast renditions", () => {
 		});
 
 		try {
-			await waitFor(source.out.status, (value) => value === "loading");
+			await waitFor(source.out.status, (value) => value === "error");
 			expect(videoRenditions(source)).toEqual([]);
 		} finally {
 			source.close();
@@ -1195,9 +1299,10 @@ describe("wildcard renditions", () => {
 
 			if (!request) throw new Error("expected a request");
 			const job = request.route({ hidden: true });
-			job.broadcast
-				.createTrack("video", { timescale: Moq.Time.Timescale.MILLI })
-				.writeFrame({ payload: new TextEncoder().encode("frame"), timestamp: Moq.Time.Timestamp.now() });
+			job.broadcast.createTrack("video", { timescale: Moq.Time.Timescale.MILLI }).writeFrame({
+				payload: new TextEncoder().encode("frame"),
+				timestamp: Moq.Time.Timestamp.fromInstant(Moq.Clock.now()),
+			});
 			job.announce();
 			const produced = job.broadcast;
 			await waitFor(
@@ -1267,7 +1372,7 @@ describe("wildcard renditions", () => {
 describe("manual catalog", () => {
 	it("republishes a manual catalog mutated in place", async () => {
 		const owner = new Origin.Producer();
-		const catalog = new Signal<Catalog.Root>({
+		const catalog = new Signal<Catalog.Root | undefined>({
 			video: { renditions: { one: video("avc1.64001e") } },
 		} as Catalog.Root);
 		const source = new Broadcast({ origin: owner, enabled: true, catalogFormat: "manual", catalog });
@@ -1284,7 +1389,7 @@ describe("manual catalog", () => {
 
 			// The input is a signal the caller owns, so it can be updated in place.
 			catalog.mutate((c) => {
-				if (c.video) c.video.renditions.two = video("avc1.640028");
+				if (c?.video) c.video.renditions.two = video("avc1.640028");
 			});
 			await waitFor(
 				source.out.catalog,

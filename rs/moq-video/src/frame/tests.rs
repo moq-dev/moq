@@ -326,12 +326,15 @@ fn into_pixel_buffer_uploads_a_cpu_frame() {
 	use objc2_core_video::{CVPixelBufferGetHeight, CVPixelBufferGetWidth};
 
 	let size = Size::new(64, 32);
-	let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
-	let frame = Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::I420(i420));
-
-	let buffer = frame.surface.into_pixel_buffer().expect("upload a CPU frame");
-	assert_eq!(CVPixelBufferGetWidth(&buffer.buffer), 64);
-	assert_eq!(CVPixelBufferGetHeight(&buffer.buffer), 32);
+	for color in [Color::BT601, Color::BT709.with_range(Range::Full)] {
+		let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()])
+			.unwrap()
+			.with_color(color);
+		let buffer = Surface::I420(i420).into_pixel_buffer().expect("upload a CPU frame");
+		assert_eq!(CVPixelBufferGetWidth(&buffer.buffer), 64);
+		assert_eq!(CVPixelBufferGetHeight(&buffer.buffer), 32);
+		assert_eq!(buffer.color(), Some(color));
+	}
 }
 
 /// A gradient I420 frame with structure in every plane, so resize bugs

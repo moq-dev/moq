@@ -265,8 +265,8 @@ pub(super) struct RouteEntry {
 	/// The absolute subtrees the announcing producer may not serve, even beneath
 	/// a covering prefix; see [`OriginScope::unserved`].
 	pub(super) unserved: Arc<[Path]>,
-	/// The absolute prefixes beneath which the announcing producer serves no hidden path.
-	pub(super) hidden: Arc<[Path]>,
+	/// The names the announcing producer never serves.
+	pub(super) withheld: Arc<Withheld>,
 	/// The exact paths the announcing producer is limited to; see [`Producer::scope_exact`].
 	pub(super) exact: Exact,
 	/// Whether, with exact paths, the claim is spread over every one it covers, as one made here
@@ -374,21 +374,18 @@ impl RouteEntry {
 
 	/// Whether the absolute `path` is outside what the announcing producer withholds and hides.
 	pub(super) fn permits(&self, path: &Path) -> bool {
-		!self.unserved.iter().any(|unserved| path.has_prefix(unserved)) && !hides(&self.hidden, path)
+		!self.unserved.iter().any(|unserved| path.has_prefix(unserved)) && !self.withheld.covers(path)
 	}
 
 	/// Whether this entry authorizes both its own prefix and every descendant beneath it:
-	/// neither `unserved` nor `hidden` overlaps `self.prefix`, and no exact path limits it.
+	/// neither `unserved` nor `withheld` overlaps `self.prefix`, and no exact path limits it.
 	pub(super) fn authorizes_subtree(&self) -> bool {
 		self.exact.is_whole()
 			&& !self
 				.unserved
 				.iter()
 				.any(|unserved| self.prefix.has_prefix(unserved) || unserved.has_prefix(&self.prefix))
-			&& !self
-				.hidden
-				.iter()
-				.any(|head| self.prefix.has_prefix(head) || head.has_prefix(&self.prefix))
+			&& !self.withheld.reaches(&self.prefix)
 	}
 
 	/// Whether cursors see the entry and requests resolve through it.
@@ -1003,6 +1000,54 @@ impl TableCursor {
 	}
 }
 
+/// Names a producer neither publishes nor serves, matched against absolute paths. Reads through
+/// a handle holding them are unaffected.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Withheld {
+	/// The prefixes beneath which every hidden path is; see [`Producer::exclude_hidden`].
+	pub(super) hidden: Vec<Path>,
+	/// Every path one of these occurs in; see [`Producer::exclude_nested`].
+	pub(super) nested: Vec<Path>,
+	/// Every path ending in one of these; see [`Producer::exclude_nested_exact`].
+	pub(super) nested_exact: Vec<Path>,
+}
+
+impl Withheld {
+	/// Whether the absolute `path` is one of them.
+	fn covers(&self, path: &Path) -> bool {
+		hides(&self.hidden, path)
+			|| self.nested.iter().any(|name| occurs(name, path))
+			|| self.nested_exact.iter().any(|name| ends(name, path))
+	}
+
+	/// Whether any could be at or beneath `prefix`, but for [`Self::nested_exact`]. Those could be
+	/// anywhere, and a legacy copy of a claim is no reason to keep serving one.
+	fn reaches(&self, prefix: &Path) -> bool {
+		!self.nested.is_empty() || (self.hidden.iter()).any(|head| prefix.has_prefix(head) || head.has_prefix(prefix))
+	}
+
+	/// Whether a peer may still be told this node's routes and tell it its own: nothing but
+	/// [`Self::nested_exact`] is withheld, whose names no peer has a claim to.
+	fn plain(&self) -> bool {
+		self.hidden.is_empty() && self.nested.is_empty()
+	}
+}
+
+/// Whether the segments of `name` occur in a row anywhere in `path`.
+fn occurs(name: &Path, path: &Path) -> bool {
+	(0..)
+		.map_while(|depth| path.skip(depth))
+		.any(|rest| rest.has_prefix(name))
+}
+
+/// Whether the last segments of `path` are `name`.
+fn ends(name: &Path, path: &Path) -> bool {
+	let above = path.parts().count().checked_sub(name.parts().count());
+	above
+		.and_then(|depth| path.skip(depth))
+		.is_some_and(|last| last == *name)
+}
+
 /// A handle's view of an origin: the absolute prefixes it may reach, and the
 /// subtrees it reads from elsewhere on the origin.
 #[derive(Clone)]
@@ -1015,9 +1060,8 @@ pub(super) struct OriginScope {
 	// The subtrees this handle never reaches despite `allowed`, absolute and
 	// named as the handle sees them; see [`Consumer::exclude`].
 	pub(super) excluded: Arc<[Path]>,
-	// The prefixes beneath which this handle publishes and serves no hidden path, absolute;
-	// see [`Producer::exclude_hidden`]. Reads are unaffected.
-	pub(super) hidden: Arc<[Path]>,
+	// The names this handle never publishes nor serves. Reads are unaffected.
+	pub(super) withheld: Arc<Withheld>,
 	// The exact paths this handle is limited to within `allowed`, absolute and named as the
 	// handle sees them; see [`Producer::scope_exact`].
 	pub(super) exact: Exact,
@@ -1026,7 +1070,7 @@ pub(super) struct OriginScope {
 impl OriginScope {
 	/// Whether `allowed` alone confines the handle.
 	pub(super) fn plain(&self) -> bool {
-		self.excluded.is_empty() && self.hidden.is_empty() && self.mounts.is_empty() && self.exact.is_whole()
+		self.excluded.is_empty() && self.withheld.plain() && self.mounts.is_empty() && self.exact.is_whole()
 	}
 }
 
@@ -1328,7 +1372,7 @@ impl OriginScope {
 			allowed: Prefixes::new(),
 			mounts: Arc::from([]),
 			excluded: Arc::from([]),
-			hidden: Arc::from([]),
+			withheld: Default::default(),
 			exact: Exact::default(),
 		}
 	}
@@ -1404,7 +1448,7 @@ impl OriginScope {
 	/// exact paths.
 	pub(super) fn publishes(&self, prefix: &Path) -> bool {
 		!self.withheld().any(|withheld| prefix.has_prefix(withheld))
-			&& !hides(&self.hidden, prefix)
+			&& !self.withheld.covers(prefix)
 			&& self.exact.reaches(prefix)
 	}
 
@@ -1464,7 +1508,7 @@ impl Default for OriginScope {
 			allowed: Prefixes::all(),
 			mounts: Arc::from([]),
 			excluded: Arc::from([]),
-			hidden: Arc::from([]),
+			withheld: Default::default(),
 			exact: Exact::default(),
 		}
 	}

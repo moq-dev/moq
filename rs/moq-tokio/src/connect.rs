@@ -180,7 +180,7 @@ fn default_bind() -> net::SocketAddr {
 ///
 /// Still parsed, and still carrying their original env vars, so a process can name
 /// the replacement and stop. Nothing reads the values: see [`Config::deprecated`].
-#[derive(Clone, Debug, Default, usage_rs::Args)]
+#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub(crate) struct Legacy {
 	#[usage(
@@ -222,6 +222,7 @@ pub(crate) struct Legacy {
 		name = "client-reconnect",
 		long = "client-reconnect",
 		env = "MOQ_CLIENT_RECONNECT",
+		value_name = "BOOL",
 		default_missing = "true",
 		num_args = 0..=1,
 		require_equals = true,
@@ -388,7 +389,7 @@ mod test;
 /// Derives [`usage_rs::Args`], so flatten it into a binary's own parser with
 /// `#[usage(flatten)]`. Which peer to dial is a [`Target`]; a binary that dials one
 /// peer flattens both as a [`Peer`]. The accept side is [`crate::listen::Config`].
-#[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
@@ -503,24 +504,10 @@ pub struct Config {
 	#[serde(skip)]
 	pub ietf: bool,
 
-	/// Decline MoQ Solicit, acting as a moq-transport peer without it. Behind the
-	/// `test-support` feature: a test's door, not a setting.
-	#[cfg(feature = "test-support")]
-	#[usage(skip)]
-	#[serde(skip)]
-	pub decline_solicit: bool,
-
-	/// The implementation to advertise in SETUP, as space-separated `name/version`
-	/// product tokens. `None` advertises [`moq_net::IMPLEMENTATION`]; empty advertises
-	/// nothing. Set by the embedding binary, not configured.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub implementation: Option<String>,
-
 	/// TLS trust and client-certificate settings (`--connect-tls-*`).
 	#[usage(flatten)]
 	#[serde(default)]
-	pub tls: crate::tls::Connect,
+	pub tls: crate::tls::cli::Connect,
 
 	/// The released reconnect key, parsed only to explain its removal.
 	///
@@ -651,7 +638,7 @@ pub struct Resolved {
 /// Derives [`usage_rs::Args`] for `--connect` and `--connect-token`; the dial
 /// template those flags combine with is [`Config`], and [`Peer`] holds both.
 #[serde_with::serde_as]
-#[derive(Clone, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
@@ -661,7 +648,8 @@ pub struct Target {
 	/// Supports WebTransport (`https`/`http`), WebSocket (`ws`/`wss`), raw QUIC
 	/// (`moqt`/`moql`), and QMux over `tcp`, `tls`, or `unix`. The URL path is the
 	/// request/auth path (e.g. `/anon` for a public relay) and `?jwt=` supplies a
-	/// token. `http://` first fetches `/certificate.sha256` for the (insecure)
+	/// token. A caller-configured `?jwt=` cannot be combined with non-empty `tokens`,
+	/// while a peer-supplied GOAWAY redirect may carry it. `http://` first fetches `/certificate.sha256` for the (insecure)
 	/// self-signed fingerprint; `https://` connects directly. With a client
 	/// certificate set, dialing `http`, `ws`, `tcp`, or `unix` fails: none can present it.
 	// `DisplayFromStr` keeps a malformed URL out of the config file's error, which url's
@@ -673,11 +661,11 @@ pub struct Target {
 
 	/// Credentials to present on every dial, kept apart from the URL.
 	///
-	/// The first is the connection credential: it rides SETUP, and the URL query too
-	/// while an offered version can't carry it in SETUP (lite before 07). Each other
-	/// token rides its own AUTH stream, widening the session's grant. A URL that
-	/// already has a `?jwt=` keeps it as the connection credential, and then every
-	/// token rides AUTH. Replace a connection's through `Connection::tokens`.
+	/// A caller-configured URL carrying `?jwt=` cannot be combined with a non-empty list.
+	/// The first token is the connection credential, and each other token rides its own AUTH
+	/// stream, widening the session's grant. A peer-supplied GOAWAY redirect's own non-empty
+	/// `?jwt=` is that session's connection credential instead, and then every token rides AUTH.
+	/// Replace a connection's tokens through `Connection::tokens`.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	#[usage(
 		name = "connect-token",
@@ -722,7 +710,7 @@ impl Target {
 /// Flattens a [`Target`] and the [`Config`] template into one section, so a file
 /// writes `url`, `tokens`, and the dial knobs side by side. A key neither one knows
 /// is refused, as each refuses on its own.
-#[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(try_from = "PeerFile")]
 #[non_exhaustive]

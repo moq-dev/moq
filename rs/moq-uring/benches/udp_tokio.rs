@@ -220,13 +220,8 @@ mod linux {
 		}
 
 		async fn send(&self, payload: &[u8], segment_size: Option<usize>) -> io::Result<()> {
-			let transmit = Transmit {
-				destination: self.receiver_addr,
-				ecn: None,
-				contents: payload,
-				segment_size,
-				src_ip: None,
-			};
+			let mut transmit = Transmit::new(self.receiver_addr, payload);
+			transmit.segment_size = segment_size;
 
 			loop {
 				self.sender.writable().await?;

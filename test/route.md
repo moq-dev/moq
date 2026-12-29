@@ -1,10 +1,18 @@
 # Comparing routing changes
 
-Run the fixed checks and capture the same tables on both revisions.
-The simulators use ordered sessions and a simulated clock.
+Run the fixed checks and capture the same tables on both revisions (`just test route-sweep`
+and `just test route-bench` wrap the sweep and benchmark commands below, including
+`multicast::benchmark_*`). The simulators use ordered sessions and a simulated clock.
 
 ```sh
 just rs test -p kixel-net -E 'test(/^route::/)'
+just test route-sweep
+just test route-bench
+```
+
+Or run targeted ignored benchmarks directly:
+
+```sh
 just rs test -p kixel-net --run-ignored only --success-output immediate \
   -E 'test(benchmark_anycast_priority) | test(benchmark_prefix_discovery) | test(benchmark_warmth_tracks)'
 ```

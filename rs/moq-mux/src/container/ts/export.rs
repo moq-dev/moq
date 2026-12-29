@@ -2395,7 +2395,8 @@ where
 
 	/// Subscribe only to elementary streams matching any of `filters`, plus all program SI.
 	///
-	/// An empty list keeps everything. Otherwise the first catalog of each program must
+	/// An empty list keeps video, data and automatically selectable audio. Opt-in audio
+	/// requires a matching name, language or PID. With filters the first catalog must
 	/// match at least one elementary stream. Later updates may remove all matches and
 	/// add new ones. The output is unpadded unless [`Self::with_mux_rate`] sets a rate.
 	pub fn with_tracks(mut self, filters: impl IntoIterator<Item = TrackFilter>) -> Self {
@@ -3325,10 +3326,8 @@ where
 		} = &mut self.program;
 		disabled.update(&catalog, |name| tracks.contains_key(name), |name| names.intern(name));
 		self.program.source.retain_selectable(&mut catalog);
-		let excluded = if self.program.filters.is_empty() {
-			HashSet::new()
-		} else {
-			let excluded = select::retain(&self.program.filters, &mut catalog, &mut mpegts);
+		let excluded = select::retain(&self.program.filters, &mut catalog, &mut mpegts);
+		if !self.program.filters.is_empty() {
 			let matched = !catalog.video.renditions.is_empty()
 				|| !catalog.audio.renditions.is_empty()
 				|| !mpegts.tracks.is_empty();
@@ -3338,8 +3337,7 @@ where
 			);
 			// The source rate describes the entire multiplex.
 			mpegts.mux_rate = None;
-			excluded
-		};
+		}
 		self.size(&catalog);
 		self.program.rotation.check(&catalog.video, "MPEG-TS");
 		let catalog_rate = mpegts.mux_rate.unwrap_or_default();

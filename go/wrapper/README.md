@@ -117,7 +117,7 @@ a container from chunks split anywhere, such as a byte stream, into its own trac
 Share `NewTimebase(broadcast)` in its `ContainerInit` for containers on one source
 timeline; omitting it gives each an independent offset. Timebases belong to one broadcast and do not keep it open. Call `Close` to
 release the timebase handle on the calling goroutine.
-`NewCatalogProducer` holds its broadcast weakly and owns catalog properties and sections.
+`NewCatalogProducer` owns catalog properties and sections, and keeps its broadcast live as a track producer does.
 `NewCatalogConsumer`, `NewTrackConsumer`, and `FetchGroup` read
 catalog snapshots, live media, and one fetched media group. The last two take a `Rendition`
 (`VideoRendition` or `AudioRendition`: a catalog ID and its config) and follow its broadcast
@@ -130,11 +130,11 @@ Frames carry exact `moq.Timestamp` records; `Demand()` owns track names and subs
 so the media importer selects the timescale.
 
 JSON tracks live in the `moq.dev/moq/json` subpackage, mirroring the `moq-json` crate.
-Import it under an alias next to `encoding/json`. Each type wraps a track:
+Import it under an alias next to `encoding/json`.
 `NewSnapshotProducer` / `NewStreamProducer` take over a `TrackProducer` and advertise it
-in the broadcast's catalog, `NewStreamConsumer` takes over a `TrackConsumer` that has not
-read a group yet, and `NewSnapshotConsumer` takes the `BroadcastConsumer` and track name and
-subscribes itself at a zero `Delay.Max` and `SnapshotConsumerOptions.Priority`. Snapshots carry lossy latest state; streams
+in the broadcast's catalog. Each consumer takes the `BroadcastConsumer` and track name and
+subscribes itself: `NewSnapshotConsumer` at its `SnapshotConsumerOptions`, the others with an
+optional `*moq.Subscription`. Snapshots carry lossy latest state; streams
 carry every record in order. `NewWindowProducer` / `NewWindowConsumer` carry a sliding window
 of records a reader can join at any point; the catalog has no window mode, so the producer
 takes only the track. Producers accept any `encoding/json` value; consumers return
@@ -152,7 +152,7 @@ import (
 )
 
 route, _ := client.Route("room", moq.RouteOptions{Hidden: true})
-defer route.Cancel() // Keeps the route reachable: once collected, it is retracted.
+defer route.Cancel()
 broadcast := route.Broadcast()
 // Every JSON write is stamped, so the track is timed. JSON is small and repetitive, so
 // compress it on the wire.
@@ -173,7 +173,9 @@ plain one.
 
 All FFI errors come back as the `moq.Error` type. The error variants are
 re-exported as sentinels (`moq.ErrClosed`, `moq.ErrUnauthorized`, ...) so you can
-`errors.Is` against them without importing `moq.dev/moq-ffi`. Helpers cover the
+`errors.Is` against them without importing `moq.dev/moq-ffi`. Variants added since
+0.23 have none: a refused dial, a timestamp that does not fit its track, and a taken
+track name match no sentinel, and `moq.RetryOf` answers `RetryNever`. Helpers cover the
 common cases: `moq.IsShutdown(err)` (a stream ended because it was cancelled or
 the session closed, i.e. not a real failure), `moq.IsAuth(err)` (HTTP
 401/403, an expired or malformed token, or a protocol refusal), and
@@ -184,7 +186,7 @@ yourself, bare or wrapped with `%w`, gets the same answer as the native error.
 
 Every call that can block takes a `context.Context` and aborts cleanly when it is
 cancelled, leaving nothing running in the background. A one-shot call (a subscribe,
-a fetch, `Request`, `media.Resolve`, `WantedChanged`, `Server.Accept`) aborts on
+a fetch, `Request`, `media.Resolve`, `WantedChanged`, `Server.Accept`, `Session.Closed`) aborts on
 its own and leaves the object usable, a stream read included; a range loop over a consumer's stream or a `Claim` cancels it when its context ends (a break leaves a claim advertised), while `Server.All` leaves the listener open.
 See the package doc for details.
 

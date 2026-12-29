@@ -106,8 +106,9 @@ extension Json {
         /// `next()` yields it.
         public init(broadcast: BroadcastConsumer, name: String, priority: Int8 = 0, delay: TimeInterval = 0) throws {
             try checkDuration(delay, "delay")
-            let config = MoqJsonSnapshotConsumerConfig(priority: priority, delay: delay)
-            ffi = try MoqJsonSnapshotConsumer(broadcast: broadcast.ffi, name: name, config: config)
+            let subscription = Subscription(
+                delay: Delay(min: nil, max: delay), ranges: [Subscription.Range(priority: priority)])
+            ffi = try MoqJsonSnapshotConsumer(broadcast: broadcast.ffi, name: name, subscription: subscription)
         }
 
         /// The next state in order, or `nil` once the track ends or is closed.
@@ -178,10 +179,12 @@ extension Json {
 
         let ffi: MoqJsonStreamConsumer
 
-        /// Read `track` as a JSON stream track. Takes over `track`, whose handle is closed
-        /// afterward; throws if it has already read a group.
-        public init(track: TrackConsumer) throws {
-            ffi = try MoqJsonStreamConsumer(track: track.ffi)
+        /// Subscribe to the track `name` on `broadcast` and read it as a JSON stream track. The consumer
+        /// owns its subscription, `nil` meaning `Subscription.default`; a read waits for it to resolve
+        /// and throws if it cannot. A stated
+        /// `delay.min` is refused as unsupported.
+        public init(broadcast: BroadcastConsumer, name: String, subscription: Subscription? = nil) throws {
+            ffi = try MoqJsonStreamConsumer(broadcast: broadcast.ffi, name: name, subscription: subscription)
         }
 
         /// The next record, or `nil` once the track ends or is closed.
@@ -281,10 +284,13 @@ extension Json {
 
         let ffi: MoqJsonWindowConsumer
 
-        /// Read `track` as a JSON window track. Takes over `track`, whose handle is closed
-        /// afterward; throws if it has already read a group.
-        public init(track: TrackConsumer) throws {
-            ffi = try MoqJsonWindowConsumer(track: track.ffi)
+        /// Subscribe to the track `name` on `broadcast` and read it as a JSON window track. The consumer
+        /// owns its subscription, `nil` meaning `Subscription.default`,
+        /// and subscribes again when its newest group is lost; a read waits for it to resolve and
+        /// throws if it cannot. A stated
+        /// `delay.min` is refused as unsupported.
+        public init(broadcast: BroadcastConsumer, name: String, subscription: Subscription? = nil) throws {
+            ffi = try MoqJsonWindowConsumer(broadcast: broadcast.ffi, name: name, subscription: subscription)
         }
 
         /// The next change, or `nil` once the track ends or is closed. A record first learned of

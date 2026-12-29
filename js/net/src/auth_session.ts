@@ -3,6 +3,7 @@ import { Derived, type Dispose, type GetPromise, type Getter, Once, race, Signal
 import { RouteCursor } from "./advertisements.ts";
 import type { Credential, Grant, Issued, Request, Requests } from "./auth.ts";
 import { changes, GrantView, members, Tally } from "./auth_tally.ts";
+import type { WebTransportLike } from "./connection/transport.ts";
 import { error, ProtocolViolation, SessionCode, SessionError, StreamCode, StreamError } from "./error.ts";
 import * as Path from "./path.ts";
 import type { Reader, Stream, Writer } from "./stream.ts";
@@ -1383,7 +1384,7 @@ export async function enforceGrant({
 	setupAnswered,
 	auth,
 }: {
-	quic: WebTransport;
+	quic: WebTransportLike;
 	/** The broadcasts this side publishes, undefined once the origin ends. */
 	advertised: Getter<ReadonlyMap<Path.Valid, unknown> | undefined>;
 	grant: Getter<Grant | undefined>;

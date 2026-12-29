@@ -5,7 +5,7 @@
 //! `moq_audio::decode::Consumer`. [`Consumer`] subscribes to a moq-mux video
 //! track and hands back [`Read`] events carrying decoded [`Frame`](crate::Frame)s; a native backend does the work
 //! (VideoToolbox on macOS and iOS, Media Foundation / DXVA on Windows, NVDEC or VAAPI
-//! on Linux, kodecs-h264 or the faster optional OpenH264 as the software fallback
+//! on Linux, kodecs-h264 as the software fallback
 //! for H.264, and libvpx as the optional software decoder for VP8 and VP9).
 //!
 //! H.264 and H.265 are supported, symmetric with what [`encode`](crate::encode)
@@ -24,12 +24,14 @@ pub(crate) mod backend;
 mod conformance;
 mod consumer;
 mod decoder;
+mod pool;
 mod sink;
 mod vui;
 
 pub use backend::{Codec, NAMES};
 pub use consumer::{Consumer, Delay, Options, Prepared, Read, Start};
 pub use decoder::{Backend, Config, Decoder};
+pub use pool::{Pool, PoolConfig};
 pub use sink::Sink;
 
 #[cfg(test)]

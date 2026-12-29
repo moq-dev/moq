@@ -1,0 +1,11 @@
+-- The names that the crate's clauses use.
+
+pub mod Allows
+pub mod Clip
+pub mod Lanes
+pub mod Span
+pub mod Waits
+pub from Clip use *
+pub from Lanes use *
+pub from Span use *
+pub from Waits use *

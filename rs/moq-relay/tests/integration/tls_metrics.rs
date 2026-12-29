@@ -110,9 +110,9 @@ async fn each_listener_reports_its_certificates() {
 	let cluster = Pair::new(dir.path(), "cluster", 2033);
 
 	let mut config = crate::relay_config();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = quic.iter().map(|pair| pair.cert.clone()).collect();
-	config.listen.tls.key = quic.iter().map(|pair| pair.key.clone()).collect();
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.cert = quic.iter().map(|pair| pair.cert.clone()).collect();
+	config.listen.config.tls.key = quic.iter().map(|pair| pair.key.clone()).collect();
 	config.web.https.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.web.https.cert = vec![https.cert.clone()];
 	config.web.https.key = vec![https.key.clone()];
@@ -159,16 +159,16 @@ async fn a_stream_only_relay_reports_only_the_tls_it_serves() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let pair = Pair::new(dir.path(), "tcp", 2030);
 	let mut config = crate::relay_config();
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.runtime.workers = moq_relay::runtime::Workers::Auto;
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	let plain = load(config.clone()).await;
 	assert_eq!(plain.quic_addr(), None, "auto workers must not open a QUIC port");
 	assert_eq!(scrape(&plain).await, []);
 
-	config.listen.tcp.tls = Some(true);
-	config.listen.tls.cert = vec![pair.cert.clone()];
-	config.listen.tls.key = vec![pair.key.clone()];
+	config.listen.config.tcp.tls = Some(true);
+	config.listen.config.tls.cert = vec![pair.cert.clone()];
+	config.listen.config.tls.key = vec![pair.key.clone()];
 	let expected = [(expiry("tcp", 0), unix(2030)), (failures("tcp"), "0".to_string())];
 	assert_eq!(scrape(&load(config).await).await, expected);
 }

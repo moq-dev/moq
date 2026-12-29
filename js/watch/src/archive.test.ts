@@ -10,6 +10,7 @@ import { defined } from "./defined.test-util.ts";
 import { browser, DECODE, PACKET, QUANTUM_MS } from "./playback.test-util.ts";
 import { Player } from "./player.ts";
 import { FRAME, frames, GOP, NAME, type RecordOptions, record } from "./recording.test-util.ts";
+import type * as Video from "./video/index.ts";
 
 const ARCHIVE = Path.from("archive/recording");
 // The live broadcast keeps 2 s behind its edge at 6 s, whose newest group starts at 5 s.
@@ -73,7 +74,7 @@ async function rewind(
 		enabled: Signal<boolean>;
 		archive: Signal<Path.Valid | undefined>;
 		muted: Signal<boolean>;
-		visible: Signal<"always" | "never">;
+		visible: Signal<Video.Visible>;
 		/** Take the live broadcast away. */
 		leave: () => void;
 		/** The newest media the live broadcast published, in ms. */
@@ -152,7 +153,7 @@ async function rewind(
 		const enabled = new Signal(!options.disabled);
 		const path = new Signal<Path.Valid | undefined>(options.unnamed ? undefined : ARCHIVE);
 		const muted = new Signal(options.silent ?? false);
-		const visible = new Signal<"always" | "never">("always");
+		const visible = new Signal<Video.Visible>("always");
 		const player = new Player({
 			origin,
 			name,
@@ -309,6 +310,35 @@ test("the end of the archive splices onto the live broadcast", async () => {
 		const first = defined(played.find(({ publisher }) => publisher === LIVE)).timestamp;
 		// The playhead trails live by more than its cache holds, so what neither kept is a gap.
 		expect(first).toBe(EDGE + GOP - MAX_AGE.asMillis());
+	});
+});
+
+test.each([2, 8])("fast playback at %dx crosses from the archive to live, then keeps to its edge", async (speed) => {
+	const shift = 100 * GOP;
+	await rewind({ shift, recorded: [[0, 5 * GOP]], ended: true }, async ({ player, edge, watch }) => {
+		player.controls.speed.set(speed);
+		player.seek(Duration.millis(GOP));
+		const { pictures } = await watch(8 * GOP);
+		const played = since(pictures, RECORDED, 0);
+		expect(publishers(played)).toEqual([RECORDED, LIVE]);
+		expect(player.out.broadcast.peek()).toBe(player.broadcast);
+		// Caught up, so it plays at normal speed just behind the edge, with sound.
+		expect(player.controls.speed.peek()).toBe(speed);
+		expect(player.sync.speed.peek()).toBe(1);
+		expect(edge() - defined(player.sync.now()).asMillis()).toBeLessThan(GOP);
+		expect((await watch(GOP)).audible.length).toBeGreaterThan(GOP / 2 / QUANTUM_MS);
+	});
+});
+
+test("a seek past the max age finds the archive while skimming", async () => {
+	await rewind({}, async ({ player, watch }) => {
+		player.seek(Duration.millis(5 * GOP));
+		await watch(SETTLE);
+		player.controls.speed.set(8);
+		player.seek(Duration.millis(0));
+		const { pictures } = await watch(GOP / 2);
+		expect(publishers(since(pictures, RECORDED, 0))).toEqual([RECORDED]);
+		expect(player.out.broadcast.peek()).not.toBe(player.broadcast);
 	});
 });
 

@@ -15,8 +15,8 @@ use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
 
 use super::Shared;
 use super::index::{self, Index, Start};
+use crate::Error;
 use crate::layout::{Header, Table};
-use crate::{Error, Result};
 
 /// The first bytes read of an object for its table. An object names its table's length nowhere,
 /// so the read guesses, then doubles. This holds the table of ten seconds of 30 fps video, about
@@ -55,6 +55,40 @@ impl quick_cache::Weighter<Key, Cached> for Weight {
 fn weight(size: u64) -> u64 {
 	size.saturating_add(64)
 }
+
+/// Why a read of an object the store lists failed.
+#[derive(Debug)]
+pub(super) enum Fault {
+	/// The store didn't deliver it, and may once asked again.
+	Store(Error),
+	/// What it delivered is no object of the layout, however often it is read.
+	Malformed(Error),
+}
+
+impl From<object_store::Error> for Fault {
+	fn from(err: object_store::Error) -> Self {
+		Self::Store(err.into())
+	}
+}
+
+impl From<Fault> for Error {
+	fn from(fault: Fault) -> Self {
+		match fault {
+			Fault::Store(err) | Fault::Malformed(err) => err,
+		}
+	}
+}
+
+impl std::fmt::Display for Fault {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Store(err) | Self::Malformed(err) => err.fmt(f),
+		}
+	}
+}
+
+/// What a read of an indexed object comes to: `None` once it is gone.
+type Read<T> = std::result::Result<Option<T>, Fault>;
 
 /// One stored frame, with its payload unless it is for a reader of headers alone.
 #[derive(Clone)]
@@ -153,7 +187,7 @@ pub(super) async fn open<S: ObjectStore>(
 	start: Start,
 	timed: bool,
 	whole: bool,
-) -> Result<Option<Object>> {
+) -> Read<Object> {
 	if shared.is_pruned(index, start) {
 		return Ok(None);
 	}
@@ -169,7 +203,7 @@ async fn open_indexed<S: ObjectStore>(
 	start: Start,
 	timed: bool,
 	whole: bool,
-) -> Result<Object> {
+) -> std::result::Result<Object, Fault> {
 	let missing = match shared.cache.get_value_or_guard_async(&Key::Table(path.clone())).await {
 		Ok(Cached::Table(table)) => {
 			return Ok(Object {
@@ -193,16 +227,16 @@ async fn open_indexed<S: ObjectStore>(
 		let got = shared.store.inner().get_opts(path, options).await?;
 		let size = got.meta.size;
 		held.extend_from_slice(&got.bytes().await?);
-		match Table::decode(&held, size, timed)? {
+		match Table::decode(&held, size, timed).map_err(Fault::Malformed)? {
 			Some(table) => break table,
 			// The store cut the object short of the size it states.
-			None if held.len() as u64 == from => return Err(Error::Table),
+			None if held.len() as u64 == from => return Err(Fault::Store(Error::Table)),
 			None => next = held.len() as u64,
 		}
 	};
-	let found = table.start()?;
+	let found = table.start().map_err(Fault::Malformed)?;
 	if (found.group, found.frame) != start {
-		return Err(Error::Path(path.to_string()));
+		return Err(Fault::Malformed(Error::Path(path.to_string())));
 	}
 	// Payloads that came along, as a small object's do, need no GET of their own.
 	let along = table
@@ -244,7 +278,7 @@ pub(super) async fn read<S: ObjectStore>(
 	mut object: Object,
 	wanted: ops::Range<usize>,
 	near: impl Fn(u64) -> bool,
-) -> Result<Option<Object>> {
+) -> Read<Object> {
 	let start = object.start;
 	if shared.is_pruned(index, start) {
 		return Ok(None);
@@ -261,7 +295,7 @@ pub(super) async fn read_taken<S: ObjectStore>(
 	index: &Mutex<Index>,
 	mut object: Object,
 	position: usize,
-) -> Result<Option<Object>> {
+) -> Read<Object> {
 	match read_indexed(shared, &mut object, position..position + 1, |_| false).await {
 		Ok(()) => Ok(Some(object)),
 		Err(err) => settle(shared, index, &object.path, object.start, Err(err)).await,
@@ -273,7 +307,7 @@ async fn read_indexed<S: ObjectStore>(
 	object: &mut Object,
 	wanted: ops::Range<usize>,
 	near: impl Fn(u64) -> bool,
-) -> Result<()> {
+) -> std::result::Result<(), Fault> {
 	let table = object.table.clone();
 	let entries = &table.entries;
 	for position in wanted.clone() {
@@ -309,7 +343,7 @@ async fn read_indexed<S: ObjectStore>(
 		let bytes = entries[run.start].payload.start..entries[run.end - 1].payload.end;
 		let got = shared.store.inner().get_range(&object.path, bytes.clone()).await?;
 		if got.len() as u64 != bytes.end - bytes.start {
-			return Err(Error::Table);
+			return Err(Fault::Store(Error::Table));
 		}
 		let mut fetched = split(&table, run, got, bytes.start);
 		for (&other, payload) in fetched.iter().filter(|(other, _)| **other != position) {
@@ -332,7 +366,7 @@ pub(super) async fn read_frames<S: ObjectStore>(
 	object: &Object,
 	position: usize,
 	wanted: ops::Range<usize>,
-) -> Result<Option<Vec<Frame>>> {
+) -> Read<Vec<Frame>> {
 	if shared.is_pruned(index, object.start) {
 		return Ok(None);
 	}
@@ -345,7 +379,7 @@ async fn read_frames_indexed<S: ObjectStore>(
 	object: &Object,
 	position: usize,
 	wanted: ops::Range<usize>,
-) -> Result<Vec<Frame>> {
+) -> std::result::Result<Vec<Frame>, Fault> {
 	let entry = &object.table.entries[position];
 	let size = |headers: &[Header]| headers.iter().map(|header| header.size).sum::<u64>();
 	let from = size(&entry.frames[..wanted.start]);
@@ -364,7 +398,7 @@ async fn read_frames_indexed<S: ObjectStore>(
 			let stored = entry.payload.start + bytes.start..entry.payload.start + bytes.end;
 			let got = shared.store.inner().get_range(&object.path, stored).await?;
 			if got.len() as u64 != bytes.end - bytes.start {
-				return Err(Error::Table);
+				return Err(Fault::Store(Error::Table));
 			}
 			got
 		}
@@ -386,8 +420,8 @@ async fn settle<S: ObjectStore, T>(
 	index: &Mutex<Index>,
 	path: &Path,
 	start: Start,
-	read: Result<T>,
-) -> Result<Option<T>> {
+	read: std::result::Result<T, Fault>,
+) -> Read<T> {
 	let err = match read {
 		Ok(read) => {
 			// A fill can wait for storage across the cutoff, or race another fill's pruning.

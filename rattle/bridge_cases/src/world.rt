@@ -1,0 +1,1229 @@
+//! One relay, or one client, which is the same: its routes, one track with its bridge, cache and readers, and the peers that it
+//! serves. It sends nothing itself. What it would send is a [`Reply`], and what it gets is an [`Op`].
+
+use std::collections::{BTreeMap, VecDeque};
+use std::slot::{self as room, Slot};
+use std::time::Duration;
+
+use fetch_coalesce::coalesce::{Action as Fetch, Coalescer};
+use fetch_coalesce::handler::{Answer, FetchHandler};
+use fetch_coalesce::span::{End as Until, Order, Span};
+use group_cache::group::{self as held, Cut, Group, Prev, State};
+use group_cache::shard::Shard;
+use health_monitor::{Monitor, Probe};
+use kio::clock::Instant;
+use kixel_net::{NodeId, Path, Prefixes};
+use kixel_route::{Attr, Change, Claim, Msg, NodeName, Port, Role};
+use live_track::frame::{Frame, Payload};
+use live_track::id::{self, Id};
+use live_track::reader::{Cursor, Next, Reader};
+use live_track::ring::{End, TrackEnd};
+use live_track::track::{Compression, Info, LiveTrack, Step};
+use route_node::{Answer as Way, BroadcastRef, Event, Grants, PeerId, RouteId, RouteNode, Rules, ScopeId, TrackRef};
+use slab_store::store::StreamSlab;
+use track_bridge::{
+    Action, Ask, Attached, Desk, Dropped, Finish, Line, Opening, Start as At, Status, Took, TrackBridge, Via, Which,
+};
+use track_reader::past::{Past, Step as Read};
+use track_reader::{End as Last, Item, Start as First, Subscription, TrackReader, Waiting, pump};
+use waiters::{Owed, Seat};
+
+/// The ticks of each track are milliseconds.
+const TIMESCALE: u64 = 1000;
+
+/// Where a reader begins, with times in milliseconds.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Join {
+    Latest,
+    Live { max_delay: Option<u64> },
+    Time(u64),
+    Oldest,
+}
+
+/// Where it ends.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Never,
+    Latest,
+    BeforeLatest,
+    Key(u64),
+    BeforeKey(u64),
+    Time(u64),
+}
+
+/// What a reader wants.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Want {
+    pub start: Join,
+    pub end: Stop,
+    pub priority: i8,
+    pub order: Order,
+    pub max_delay: Option<u64>,
+}
+
+/// What the bridge has to tell its sources.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Call {
+    /// Of this peer, or of the publisher in this process. From this group and frame on, or else from the latest group.
+    Subscribe { source: u64, peer: Option<u64>, start: Option<(u64, u64)>, priority: i8, max_delay: Option<u64> },
+    Update { source: u64, priority: i8, max_delay: Option<u64> },
+    Unsubscribe { source: u64 },
+    /// This peer's readers have to go, and may come again.
+    Detach { peer: u64 },
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// So many milliseconds pass.
+    Advance(u64),
+
+    // The routes.
+    /// A peer comes that has nothing yet.
+    Connect,
+    /// It has the broadcast at this cost, which this node published.
+    Announce { peer: u64, node: u64, cost: u64 },
+    /// It lost the broadcast, or says that it ended.
+    Retract { peer: u64, is_ended: bool },
+    Leave { peer: u64 },
+    Goaway { peer: u64 },
+    /// This process has the broadcast itself from now on, or no longer.
+    Publish,
+    Unpublish,
+    EndBroadcast,
+    /// Whom the track comes from.
+    Route,
+
+    // Who reads here.
+    Read { reader: u64, want: Want },
+    Update { reader: u64, priority: i8, order: Order, max_delay: Option<u64> },
+    Stop { reader: u64 },
+    Poll { reader: u64 },
+
+    // The live subscriptions upstream.
+    Action,
+    Opened { source: u64, live_key: Option<u64>, max_age: Option<u64>, has_ended: bool },
+    Open { source: u64, key: u64, prev: Prev, first: u64 },
+    Frame { source: u64, key: u64, index: u64, len: u32 },
+    EndGroup { source: u64, key: u64, finish: Finish },
+    Skip { source: u64, key: u64, prev: Prev },
+    Drop { source: u64, start: u64, end: u64 },
+    Finish { source: u64, last_key: Option<u64> },
+    Closed { source: u64 },
+    Failed { source: u64 },
+
+    // The fetches upstream.
+    Fetch,
+    Resolve { fetch: u64, start: Option<u64>, end: Option<u64> },
+    Bring { fetch: u64, key: u64, prev: Prev, state: State, frames: u64, len: u32 },
+    Gone { fetch: u64, start: u64, end: u64 },
+    Skipped { fetch: u64, start: u64, end: u64 },
+    FinishFetch { fetch: u64, is_failed: bool },
+
+    // The peers that are served.
+    Serve { sub: u64, peer: u64, start: Option<(u64, u64)>, priority: i8, max_delay: Option<u64> },
+    UpdateServed { sub: u64, priority: i8, max_delay: Option<u64> },
+    Unserve { sub: u64 },
+    Next { sub: u64 },
+    ServeFetch { sub: u64, peer: u64, span: Span, priority: i8 },
+    UpdateFetch { sub: u64, priority: i8 },
+
+    /// The next reader, subscription, or fetch that has to be polled.
+    Ready,
+    /// The first group from this key on that the cache has.
+    Cached { from: u64 },
+    Usage,
+}
+
+/// What a reader got.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Got {
+    /// A whole group of the past.
+    Group { key: u64, frames: u64, state: State },
+    /// A live group, from this frame on.
+    Open { key: u64, frame: u64 },
+    Frame { key: u64, index: u64 },
+    /// The live group had this many frames.
+    End { key: u64, frames: u64, state: State },
+    /// It was too slow for the rest of the group, or that was taken back.
+    Lost { key: u64 },
+    Skipped { key: u64 },
+    Dropped { start: u64, end: u64 },
+    Finished,
+    Failed,
+    Pending,
+    Again,
+    /// A frame doesn't have the bytes that its publisher gave it.
+    Garbled { key: u64, index: u64 },
+}
+
+/// What a peer is sent.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Sent {
+    Ok { live_key: Option<u64>, max_age: Option<u64>, has_ended: bool },
+    Open { key: u64, prev: Prev, first: u64 },
+    Frame { key: u64, index: u64, len: u32 },
+    End { key: u64, finish: Finish },
+    Skip { key: u64, prev: Prev },
+    Drop { start: u64, end: u64 },
+    Finish { last_key: Option<u64> },
+    /// The subscription or the fetch was reset.
+    Failed,
+    Resolved { start: Option<u64>, end: Option<u64> },
+    Group { key: u64, prev: Prev, state: State, frames: u64, len: u32 },
+    Skipped { start: u64, end: u64 },
+    Gone { start: u64, end: u64 },
+    Done,
+    Pending,
+    Again,
+    Garbled { key: u64, index: u64 },
+}
+
+/// Whom something is asked of.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum To {
+    Peer(u64),
+    /// The publisher in this process.
+    Here,
+    Nobody,
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Done,
+    Closed,
+    Refused,
+    Peer(u64),
+    Got(Got),
+    Sent(Sent),
+    Took(Took),
+    Action(Option<Call>),
+    Fetch(Option<(Fetch, To)>),
+    Route(To),
+    Ready(Option<u64>),
+    Cached(Option<(u64, u64, State)>),
+    Usage { slabs: u64, cached: u64, tickets: u64, told: u64 },
+}
+
+/// What upstream was asked for, and what it answered.
+struct Upstream {
+    told: VecDeque<Fetch>,
+    answers: VecDeque<(u64, Answer)>,
+}
+
+impl FetchHandler for Upstream {
+    fn open(&mut self, fetch: u64, span: Span, is_probe: bool, priority: i8) {
+        self.told.push_back(Fetch::Open { fetch, span, is_probe, priority });
+    }
+
+    fn update(&mut self, fetch: u64, priority: i8) {
+        self.told.push_back(Fetch::Update { fetch, priority });
+    }
+
+    fn cancel(&mut self, fetch: u64) {
+        self.told.push_back(Fetch::Cancel { fetch });
+    }
+
+    fn next(&mut self, _slab: &mut StreamSlab) -> Option<(u64, Answer)> {
+        self.answers.pop_front()
+    }
+}
+
+/// The readers and the fetches that are served, each with its number.
+struct Numbered {
+    readers: Vec<(u64, TrackReader)>,
+    fetches: Vec<(u64, Past)>,
+}
+
+fn at<T>(items: &[(u64, T)], number: u64) -> Option<usize>
+    ensures { (it : ℕ) → result ≡ Some it → it < length items.now }
+{
+    'at: for it in 0..items.len() {
+        if items[it].0 == number {
+            return Some(it);
+        }
+    }
+    None
+}
+
+impl Waiting for Numbered {
+    fn reader(&mut self, waiter: u64) -> Option<&mut TrackReader> {
+        let it = at(&self.readers, waiter)?;
+        Some(&mut self.readers[it].1)
+    }
+
+    fn fetch(&mut self, waiter: u64) -> Option<&mut Past> {
+        let it = at(&self.fetches, waiter)?;
+        Some(&mut self.fetches[it].1)
+    }
+}
+
+/// How a reader here gets on, beside its [`TrackReader`].
+#[derive(Drop)]
+struct View {
+    ask: Ask,
+    seat: Option<Seat>,
+    cursors: VecDeque<Cursor>,
+}
+
+/// A live subscription of a peer.
+#[derive(Drop)]
+struct Server {
+    peer: u64,
+    which: Which,
+    ask: Ask,
+    start: Option<(u64, u64)>,
+    seat: Option<Seat>,
+    reader: Option<Reader>,
+    cursors: VecDeque<(Cursor, u64)>,
+    /// The first key that it is sent.
+    from: u64,
+    drops: u64,
+    /// The group that it was asked to go on with, until this node has all that is before that frame. Only then its stream
+    /// opens: whoever asked lets go of its other source at that.
+    parked: Option<(Id, u64)>,
+    /// What it passed over at its start.
+    passed: Option<(u64, u64)>,
+    is_over: bool,
+}
+
+struct Parts {
+    slab: StreamSlab,
+    shard: Shard,
+    routes: RouteNode,
+    monitor: Option<Monitor>,
+    name: BroadcastRef,
+    track: TrackRef,
+    scope: ScopeId,
+    route: Option<RouteId>,
+    bridge: TrackBridge,
+    coalescer: Coalescer,
+    upstream: Upstream,
+    waiting: Numbered,
+    views: BTreeMap<u64, View>,
+    servers: BTreeMap<u64, Server>,
+    /// Which groups each fetch of a peer wants first.
+    served: BTreeMap<u64, Order>,
+    woken: Vec<Owed>,
+    ready: VecDeque<u64>,
+    now: Instant,
+}
+
+/// It has to be closed, or all that it holds leaks.
+#[derive(Drop)]
+pub struct World {
+    parts: Slot<Parts>,
+    is_open: bool,
+    ghost full: { is_open ≡ true → specs.IsFull parts },
+}
+
+fn millis(count: u64) -> Duration {
+    Duration::from_millis(count)
+}
+
+fn subscription(want: Want) -> Subscription {
+    Subscription {
+        start: match want.start {
+            Join::Latest => First::Latest,
+            Join::Live { max_delay } => First::Live { max_delay: max_delay.map(millis) },
+            Join::Time(t) => First::Time(t),
+            Join::Oldest => First::Oldest,
+        },
+        end: match want.end {
+            Stop::Never => Last::None,
+            Stop::Latest => Last::Latest,
+            Stop::BeforeLatest => Last::BeforeLatest,
+            Stop::Key(key) => Last::Key(key),
+            Stop::BeforeKey(key) => Last::BeforeKey(key),
+            Stop::Time(t) => Last::Time(t),
+        },
+        priority: want.priority,
+        order: want.order,
+        max_delay: want.max_delay.map(millis),
+    }
+}
+
+fn count(time: Duration) -> u64 {
+    time.as_secs().wrapping_mul(1000).wrapping_add(time.subsec_millis() as u64)
+}
+
+fn call(action: Action) -> Call {
+    match action {
+        Action::Subscribe { source, via, start, ask } => Call::Subscribe {
+            source,
+            peer: match via {
+                Via::Local(_) => None,
+                Via::Peer(peer, _) => Some(peer.0),
+            },
+            start: match start {
+                At::Latest => None,
+                At::Position { group, frame } => Some((group, frame)),
+            },
+            priority: ask.priority,
+            max_delay: ask.max_delay.map(count),
+        },
+        Action::Update { source, ask } => {
+            Call::Update { source, priority: ask.priority, max_delay: ask.max_delay.map(count) }
+        }
+        Action::Unsubscribe { source } => Call::Unsubscribe { source },
+        Action::Detach { peer } => Call::Detach { peer: peer.0 },
+    }
+}
+
+fn path() -> Path {
+    Path::new("cam").unwrap_or(Path::empty())
+}
+
+fn claim(cost: u64) -> Claim {
+    Claim {
+        item: Attr { epoch: 0, above: 0 },
+        cost,
+        priority: 0,
+        draining: false,
+        unavailable: false,
+        chain: Vec::new(),
+        marked: false,
+    }
+}
+
+fn whole() -> Rules {
+    Rules::new(Path::empty(), Prefixes::all())
+}
+
+/// The bytes that the publisher gave a frame. Each group has other ones, and each frame.
+fn byte(key: u64, index: u64, at: u64) -> u8 {
+    (key.wrapping_mul(31).wrapping_add(index.wrapping_mul(7)).wrapping_add(at) % 251) as u8
+}
+
+fn bytes(key: u64, index: u64, len: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for at in 0..len {
+        bytes.push(byte(key, index, at as u64));
+    }
+    bytes
+}
+
+/// How many bytes there are, or `None` if they aren't the frame's.
+fn read(slab: &StreamSlab, payload: &Payload, key: u64, index: u64) -> Option<u32> {
+    let mut at: u64 = 0;
+    'pieces: for number in 0..usize::MAX {
+        let Some(piece) = payload.piece(number) else { break };
+        for it in slab.get(piece)? {
+            if *it != byte(key, index, at) {
+                return None;
+            }
+            at = at.saturating_add(1);
+        }
+    }
+    if at == payload.len() as u64 { Some(payload.len()) } else { None }
+}
+
+/// The same for a group of the cache, whose frames are all as long. The frame that is wrong, if there is one.
+fn check(slab: &StreamSlab, group: &Group) -> Result<u32, u64> {
+    let mut len = 0;
+    let mut index: u64 = 0;
+    'frames: for frame in group.frames().iter() {
+        let mut at: u64 = 0;
+        if let Some(piece) = &frame.payload {
+            let Some(bytes) = slab.get(piece) else { return Err(index) };
+            for it in bytes {
+                if *it != byte(group.key(), index, at) {
+                    return Err(index);
+                }
+                at = at.saturating_add(1);
+            }
+        }
+        'rest: for piece in frame.rest.iter() {
+            let Some(bytes) = slab.get(piece) else { return Err(index) };
+            for it in bytes {
+                if *it != byte(group.key(), index, at) {
+                    return Err(index);
+                }
+                at = at.saturating_add(1);
+            }
+        }
+        len = u32::try_from(at).unwrap_or(u32::MAX);
+        index = index.saturating_add(1);
+    }
+    Ok(len)
+}
+
+fn live(prev: Prev) -> id::Prev {
+    match prev {
+        Prev::First => id::Prev::First,
+        Prev::Group(key) => id::Prev::Group(key),
+        Prev::Unknown => id::Prev::Unknown,
+    }
+}
+
+fn cached(prev: id::Prev) -> Prev {
+    match prev {
+        id::Prev::First => Prev::First,
+        id::Prev::Group(key) => Prev::Group(key),
+        id::Prev::Unknown => Prev::Unknown,
+    }
+}
+
+fn state(end: End) -> State {
+    match end {
+        End::Complete { end_ts } => State::Complete { end_ts },
+        End::Incomplete(live_track::ring::Cause::Declared) => State::Incomplete(Cut::Declared),
+        End::Incomplete(live_track::ring::Cause::Truncated) => State::Incomplete(Cut::Truncated),
+    }
+}
+
+fn make(slab: &mut StreamSlab, key: u64, prev: Prev, state: State, frames: u64, len: u32) -> Option<Group> {
+    let mut made = Vec::new();
+    'frames: for index in 0..frames {
+        let bytes = bytes(key, index, len);
+        let mut frame = held::Frame {
+            ts: key.saturating_add(index),
+            payload: None,
+            rest: Vec::new(),
+            inflated_size: None,
+            ext: None,
+        };
+        let mut rest = bytes.as_slice();
+        'pieces: for _ in 0..=len {
+            if rest.is_empty() {
+                break;
+            }
+            let Some(piece) = slab.append(rest) else {
+                frame.release(slab);
+                held::release_all(made, slab);
+                return None;
+            };
+            rest = rest.split_at_checked(piece.len() as usize).map_or(&[], |it| it.1);
+            if frame.payload.is_none() {
+                frame.payload = Some(piece);
+            } else {
+                frame.rest.push(piece);
+            }
+        }
+        made.push(frame);
+    }
+    Group::new(key, prev, 0, state, made, slab)
+}
+
+fn drop_answer(answer: Answer, slab: &mut StreamSlab) {
+    match answer {
+        Answer::Group(group) => group.release(slab),
+        Answer::Resolved { .. } | Answer::Skipped { .. } | Answer::Gone { .. } | Answer::End | Answer::Failed => {}
+    }
+}
+
+/// What a peer is told first, and where its groups begin. `None` until that is known.
+fn begin(line: &Line, start: Option<(u64, u64)>) -> Option<(Option<u64>, Option<(u64, u64)>)> {
+    let latest = line.live_key()?;
+    let Some((group, frame)) = start else { return Some((latest, None)) };
+    let track = line.track()?;
+    if let Some((first, _)) = track.frames(group) {
+        if first <= frame {
+            return Some((Some(group), None));
+        }
+    }
+    let Some(latest) = latest else { return Some((None, None)) };
+    if group >= latest {
+        // It is still on its way here, or this node is behind the one that asks.
+        return Some((Some(group), None));
+    }
+    let next = track.key_from(group.saturating_add(1)).unwrap_or(latest);
+    Some((Some(next), Some((group, next))))
+}
+
+impl Server {
+    fn next(&mut self, line: &Line, slab: &StreamSlab, now: Instant) -> Sent {
+        if self.is_over {
+            return Sent::Done;
+        }
+        if self.reader.is_none() {
+            let Some((live_key, passed)) = begin(line, self.start) else {
+                if line.status() == Status::Failed {
+                    self.is_over = true;
+                    return Sent::Failed;
+                }
+                return Sent::Pending;
+            };
+            self.from = live_key.unwrap_or(0);
+            self.reader = Some(Reader::new(self.from, self.ask.max_delay));
+            self.passed = passed;
+            self.drops = line.drops();
+            return Sent::Ok { live_key, max_age: None, has_ended: line.has_ended() };
+        }
+        if let Some((start, end)) = self.passed.take() {
+            return Sent::Drop { start, end };
+        }
+        let Some(track) = line.track() else { return Sent::Pending };
+        'cursors: for _ in 0..self.cursors.len() {
+            let Some((mut cursor, had)) = self.cursors.pop_front() else { break };
+            let key = cursor.key();
+            match track.next_frame(&mut cursor, now, self.ask.max_delay) {
+                Step::Frame { index, frame } => {
+                    let sent = match read(slab, &frame.payload, key, index) {
+                        Some(len) => Sent::Frame { key, index, len },
+                        None => Sent::Garbled { key, index },
+                    };
+                    self.cursors.push_front((cursor, had));
+                    return sent;
+                }
+                Step::Pending => self.cursors.push_back((cursor, had)),
+                Step::End(End::Complete { end_ts }) => return Sent::End { key, finish: Finish::Whole { end_ts } },
+                // A stream only stops, whoever gave up on the group.
+                Step::End(End::Incomplete(_)) | Step::Evicted { .. } | Step::Stale => {
+                    return Sent::End { key, finish: Finish::Cut };
+                }
+                // `Skip` follows.
+                Step::Skipped => {}
+            }
+        }
+        if let Some(Dropped { start, end }) = line.next_drop(&mut self.drops) {
+            // Those before it began may be old ones, which aren't its.
+            let start = start.max(self.from);
+            return if start < end { Sent::Drop { start, end } } else { Sent::Again };
+        }
+        if let Some((id, first)) = self.parked {
+            let key = id.key();
+            match track.frames(key) {
+                Some((_, next)) if next >= first => {
+                    self.parked = None;
+                    self.cursors.push_back((Cursor::new(key, first), first));
+                    return Sent::Open { key, prev: cached(id.prev()), first };
+                }
+                Some(_) if track.end_of(key).is_none() => {}
+                _ => {
+                    self.parked = None;
+                    return Sent::Drop { start: key, end: key.saturating_add(1) };
+                }
+            }
+        }
+        let Some(reader) = &mut self.reader else { return Sent::Pending };
+        match track.next_group(reader, now) {
+            Next::Group(id) => {
+                let key = id.key();
+                let from = match self.start {
+                    Some((group, frame)) if group == key => frame,
+                    _ => 0,
+                };
+                let (first, next) = match track.frames(key) {
+                    Some((first, next)) => (first.max(from), next),
+                    None => (from, from),
+                };
+                if next < first {
+                    self.parked = Some((id, first));
+                    return Sent::Again;
+                }
+                self.cursors.push_back((Cursor::new(key, first), first));
+                Sent::Open { key, prev: cached(id.prev()), first }
+            }
+            Next::Skipped(id) => Sent::Skip { key: id.key(), prev: cached(id.prev()) },
+            Next::Dropped { start, end } => Sent::Drop { start, end },
+            Next::End(TrackEnd { last_key, end_ts: _ }) => {
+                if !self.cursors.is_empty() || self.parked.is_some() {
+                    return Sent::Pending;
+                }
+                self.is_over = true;
+                Sent::Finish { last_key }
+            }
+            Next::Closed => {
+                self.is_over = true;
+                Sent::Failed
+            }
+            Next::Pending => {
+                if line.status() == Status::Failed && self.cursors.is_empty() {
+                    self.is_over = true;
+                    return Sent::Failed;
+                }
+                Sent::Pending
+            }
+        }
+    }
+}
+
+impl View {
+    /// The next frame of the live groups that it reads, oldest first.
+    fn next(&mut self, track: &LiveTrack, slab: &StreamSlab, now: Instant) -> Option<Got> {
+        'cursors: for _ in 0..self.cursors.len() {
+            let mut cursor = self.cursors.pop_front()?;
+            let key = cursor.key();
+            match track.next_frame(&mut cursor, now, self.ask.max_delay) {
+                Step::Frame { index, frame } => {
+                    let is_right = read(slab, &frame.payload, key, index).is_some();
+                    self.cursors.push_front(cursor);
+                    return Some(if is_right { Got::Frame { key, index } } else { Got::Garbled { key, index } });
+                }
+                Step::Pending => self.cursors.push_back(cursor),
+                Step::End(end) => return Some(Got::End { key, frames: cursor.frame(), state: state(end) }),
+                Step::Skipped | Step::Evicted { .. } | Step::Stale => return Some(Got::Lost { key }),
+            }
+        }
+        None
+    }
+}
+
+impl Parts {
+    fn new(node: u64, capacity: u64, standby: Option<u64>, max_age: Option<u64>) -> Option<Parts> {
+        let now = Instant::from_nanos(1_000_000_000_000);
+        let me = NodeName::new(NodeId::new(node)?);
+        let identity = "cam".parse().ok()?;
+        let mut routes = RouteNode::new(me, true, now);
+        let scope = routes.derive(None, whole())?;
+        let name = routes.open(path(), identity)?;
+        let Some(track) = routes.open_track(&name, "video") else {
+            routes.release(name);
+            return None;
+        };
+        let monitor = match standby {
+            Some(standby) => Monitor::new(millis(standby)).ok(),
+            None => None,
+        };
+        let mut shard = Shard::new(capacity);
+        shard.open(0, max_age.map(millis));
+        let bridge = TrackBridge::new(name.id(), track.id());
+        Some(Parts {
+            slab: StreamSlab::new(256, 1 << 16),
+            shard,
+            routes,
+            monitor,
+            name,
+            track,
+            scope,
+            route: None,
+            bridge,
+            coalescer: Coalescer::new(),
+            upstream: Upstream { told: VecDeque::new(), answers: VecDeque::new() },
+            waiting: Numbered { readers: Vec::new(), fetches: Vec::new() },
+            views: BTreeMap::new(),
+            servers: BTreeMap::new(),
+            served: BTreeMap::new(),
+            woken: Vec::new(),
+            ready: VecDeque::new(),
+            now,
+        })
+    }
+
+    fn close(self) -> bool {
+        let Parts {
+            mut slab,
+            shard,
+            mut routes,
+            mut monitor,
+            name,
+            track,
+            scope: _,
+            route: _,
+            bridge,
+            coalescer,
+            upstream,
+            waiting,
+            views: _,
+            servers: _,
+            served: _,
+            woken,
+            ready: _,
+            now,
+        } = self;
+        let mut coalescer = coalescer;
+        let mut shard = shard;
+        let mut woken = woken;
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
+        let Numbered { mut readers, mut fetches } = waiting;
+        'readers: while let Some((_, reader)) = readers.pop() {
+            reader.close(&mut coalescer, &mut desk);
+        }
+        readers.destroy_empty();
+        'fetches: while let Some((_, past)) = fetches.pop() {
+            past.close(&mut coalescer, &mut desk);
+        }
+        fetches.destroy_empty();
+        let mut actions = bridge.close(&mut routes, monitor.as_mut(), &mut desk);
+        actions.clear();
+        let Upstream { told: _, mut answers } = upstream;
+        'answers: while let Some((_, answer)) = answers.pop_front() {
+            drop_answer(answer, &mut slab);
+        }
+        answers.destroy_empty();
+        let mut settled = coalescer.close();
+        'settled: while let Some(it) = settled.pop() {
+            it.redeem();
+        }
+        settled.destroy_empty();
+        'woken: while let Some(owed) = woken.pop() {
+            owed.settle();
+        }
+        woken.destroy_empty();
+        shard.close(&mut slab);
+        routes.release_track(track);
+        routes.release(name);
+        slab.in_use() == 0 && routes.usage().tickets == 0
+    }
+
+    /// Whom a fetch goes to.
+    fn to(&mut self) -> To {
+        match self.routes.answer(self.name.id(), None) {
+            Way::Local(_) => To::Here,
+            Way::Upstream(peer, _) => To::Peer(peer.0),
+            _ => To::Nobody,
+        }
+    }
+
+    fn take(&mut self, op: Op) -> Reply {
+        let reply = self.act(op);
+        'woken: while let Some(owed) = self.woken.pop() {
+            self.ready.push_back(owed.settle());
+        }
+        self.route_events();
+        'more: while let Some(owed) = self.woken.pop() {
+            self.ready.push_back(owed.settle());
+        }
+        reply
+    }
+
+    fn route_events(&mut self) {
+        let mut desk = Desk {
+            slab: &mut self.slab,
+            shard: &mut self.shard,
+            number: 0,
+            now: self.now,
+            woken: &mut self.woken,
+        };
+        'events: for _ in 0..1000 {
+            let Some(event) = self.routes.event() else { return };
+            if let Event::Woken(ticket) = event {
+                self.bridge.woken(ticket, &mut self.routes, self.monitor.as_mut(), &mut desk);
+            }
+        }
+    }
+
+    fn connect(&mut self) -> Option<u64> {
+        let port = Port {
+            cost: 1,
+            priority: 0,
+            upstream: false,
+            local: true,
+            view_local: false,
+            reach: true,
+            role: Role::Scoped(Vec::new()),
+        };
+        let peer = self.routes.connect(port, Grants { publish: self.scope, subscribe: self.scope }).ok()?;
+        let mut msgs = Vec::new();
+        msgs.push(Msg::Edited);
+        msgs.push(Msg::Synced(Path::empty()));
+        self.routes.recv(peer, msgs).ok()?;
+        Some(peer.0)
+    }
+
+    fn announce(&mut self, peer: u64, change: Change) -> Reply {
+        let Ok(identity) = "cam".parse() else { return Reply::Refused };
+        let mut changes = Vec::new();
+        changes.push(((path(), identity), change));
+        let mut msgs = Vec::new();
+        msgs.push(Msg::Announce { changes });
+        match self.routes.recv(PeerId(peer), msgs) {
+            Ok(_) => Reply::Done,
+            Err(_) => Reply::Refused,
+        }
+    }
+
+    fn cached(&mut self, from: u64) -> Option<(u64, u64, State)> {
+        let mut from = from;
+        'views: for _ in 0..1000 {
+            let view = self.shard.next(0, from, self.now, &mut self.slab)?;
+            if let Some(group) = self.shard.group(0, view.key) {
+                return Some((view.key, group.frames().len() as u64, group.state()));
+            }
+            from = view.key.checked_add(1)?;
+        }
+        None
+    }
+
+    fn act(&mut self, op: Op) -> Reply {
+        let now = self.now;
+        let mut desk =
+            Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
+        match op {
+            Op::Advance(count) => {
+                self.now = now.saturating_add(millis(count));
+                self.routes.clock(self.now);
+                self.routes.timeout(self.now);
+                if let Some(monitor) = &mut self.monitor {
+                    monitor.timeout(self.now, &mut self.routes);
+                    // Each probe says that the track goes on, elsewhere.
+                    for probe in monitor.probes() {
+                        if let Probe::Open { probe, .. } = probe {
+                            monitor.timing(self.now, probe, u64::MAX / 2);
+                        }
+                    }
+                }
+                Reply::Done
+            }
+            Op::Connect => match self.connect() {
+                Some(peer) => Reply::Peer(peer),
+                None => Reply::Refused,
+            },
+            Op::Announce { peer, node, cost } => {
+                let Some(node) = NodeId::new(node) else { return Reply::Refused };
+                let mut claim = claim(cost);
+                claim.chain.push(node);
+                self.announce(peer, Change::Live(claim))
+            }
+            Op::Retract { peer, is_ended } => self.announce(peer, if is_ended { Change::Ended } else { Change::Lost }),
+            Op::Route => Reply::Route(self.to()),
+            Op::Leave { peer } => {
+                self.routes.disconnect(PeerId(peer));
+                Reply::Done
+            }
+            Op::Goaway { peer } => {
+                self.routes.goaway(PeerId(peer));
+                Reply::Done
+            }
+            Op::Publish => {
+                if let Some(route) = self.route {
+                    self.routes.announce(route);
+                    return Reply::Done;
+                }
+                let Ok(identity) = "cam".parse() else { return Reply::Refused };
+                let filing = kixel_node::Filing::default();
+                let Some(route) = self.routes.publish(self.scope, &path(), identity, claim(0), filing) else {
+                    return Reply::Refused;
+                };
+                self.route = Some(route);
+                self.routes.announce(route);
+                Reply::Done
+            }
+            Op::Unpublish => {
+                if let Some(route) = self.route {
+                    self.routes.withdraw(route);
+                }
+                Reply::Done
+            }
+            Op::EndBroadcast => {
+                if let Some(route) = self.route.take() {
+                    self.routes.end(route);
+                }
+                Reply::Done
+            }
+            Op::Read { reader, want } => {
+                if at(&self.waiting.readers, reader).is_some() {
+                    return Reply::Refused;
+                }
+                let it = TrackReader::new(reader, subscription(want));
+                let ask = it.ask();
+                self.waiting.readers.push((reader, it));
+                self.views.insert(reader, View { ask, seat: None, cursors: VecDeque::new() });
+                self.bridge.attach(None, ask, None, &mut self.routes, self.monitor.as_mut(), &mut desk);
+                self.ready.push_back(reader);
+                Reply::Done
+            }
+            Op::Update { reader, priority, order, max_delay } => {
+                let Some(it) = self.waiting.reader(reader) else { return Reply::Refused };
+                it.update(priority, order, max_delay.map(millis), &mut self.coalescer);
+                let ask = it.ask();
+                if let Some(view) = self.views.get_mut(&reader) {
+                    self.bridge.update(Which::Primary, view.ask, ask);
+                    view.ask = ask;
+                }
+                self.ready.push_back(reader);
+                Reply::Done
+            }
+            Op::Stop { reader } => {
+                let Some(at) = at(&self.waiting.readers, reader) else { return Reply::Refused };
+                let (_, it) = self.waiting.readers.remove(at);
+                it.close(&mut self.coalescer, &mut desk);
+                if let Some(View { ask, seat, cursors: _ }) = self.views.remove(&reader) {
+                    if let (Some(seat), Some(line)) = (seat, self.bridge.line_mut(Which::Primary)) {
+                        line.waiters().leave(seat);
+                    }
+                    self.bridge.detach(Which::Primary, None, ask, &mut self.routes, &mut desk);
+                }
+                Reply::Done
+            }
+            Op::Poll { reader } => {
+                let (Some(it), Some(view)) = (self.waiting.reader(reader), self.views.get_mut(&reader)) else {
+                    return Reply::Refused;
+                };
+                let Some(line) = self.bridge.line_mut(Which::Primary) else { return Reply::Refused };
+                let epoch = line.waiters().epoch();
+                if let Some(track) = line.track() {
+                    if let Some(got) = view.next(track, desk.slab, now) {
+                        return Reply::Got(got);
+                    }
+                }
+                let got = match it.poll(line, &mut self.coalescer, &mut desk) {
+                    Item::Group(group) => {
+                        let (key, frames, state) = (group.key(), group.frames().len() as u64, group.state());
+                        let checked = check(desk.slab, &group);
+                        group.release(desk.slab);
+                        match checked {
+                            Ok(_) => Got::Group { key, frames, state },
+                            Err(index) => Got::Garbled { key, index },
+                        }
+                    }
+                    Item::Live { id, frame } => {
+                        view.cursors.push_back(Cursor::new(id.key(), frame));
+                        Got::Open { key: id.key(), frame }
+                    }
+                    Item::Skipped(id) => Got::Skipped { key: id.key() },
+                    Item::Dropped { start, end } => Got::Dropped { start, end },
+                    // The groups that it reads may go on.
+                    Item::End => if view.cursors.is_empty() { Got::Finished } else { Got::Pending },
+                    Item::Failed => if view.cursors.is_empty() { Got::Failed } else { Got::Pending },
+                    Item::Pending => Got::Pending,
+                    Item::Again => Got::Again,
+                };
+                if got == Got::Pending {
+                    let seat = match view.seat.take() {
+                        Some(seat) => seat,
+                        None => line.waiters().sit(),
+                    };
+                    if !line.waiters().park(&seat, epoch, reader) {
+                        self.ready.push_back(reader);
+                    }
+                    view.seat = Some(seat);
+                }
+                Reply::Got(got)
+            }
+            Op::Action => Reply::Action(self.bridge.action().map(call)),
+            Op::Opened { source, live_key, max_age, has_ended } => {
+                let info = Info { compression: Compression::None, ext: None };
+                let opening = Opening { info, live_key, timescale: TIMESCALE, max_age: max_age.map(millis), has_ended };
+                self.bridge.opened(source, opening, &mut self.routes, self.monitor.as_mut(), &mut desk);
+                Reply::Done
+            }
+            Op::Open { source, key, prev, first } => match Id::new(key, live(prev)) {
+                Some(id) => Reply::Took(self.bridge.open(source, id, first, &mut desk)),
+                None => Reply::Refused,
+            },
+            Op::Frame { source, key, index, len } => {
+                let bytes = bytes(key, index, len);
+                let Some(payload) = Payload::copy(desk.slab, &bytes) else { return Reply::Refused };
+                let frame = Frame { ts: key.saturating_add(index), payload, inflated_size: None, ext: None };
+                Reply::Took(self.bridge.frame(source, key, frame, self.monitor.as_mut(), &mut desk))
+            }
+            Op::EndGroup { source, key, finish } => {
+                self.bridge.end(source, key, finish, &mut desk);
+                Reply::Done
+            }
+            Op::Skip { source, key, prev } => {
+                if let Some(id) = Id::new(key, live(prev)) {
+                    self.bridge.skip(source, id, &mut desk);
+                }
+                Reply::Done
+            }
+            Op::Drop { source, start, end } => {
+                self.bridge.drop_groups(source, Dropped { start, end }, &mut desk);
+                Reply::Done
+            }
+            Op::Finish { source, last_key } => {
+                let end = TrackEnd { last_key, end_ts: None };
+                self.bridge.finish(source, end, self.monitor.as_mut(), &mut desk);
+                Reply::Done
+            }
+            Op::Closed { source } => {
+                self.bridge.closed(source, &mut self.routes, self.monitor.as_mut(), &mut desk);
+                Reply::Done
+            }
+            Op::Failed { source } => {
+                self.bridge.failed(source, &mut self.routes, self.monitor.as_mut(), &mut desk);
+                Reply::Done
+            }
+            Op::Fetch => {
+                'pump: for _ in 0..1000 {
+                    let mut polled = Vec::new();
+                    let is_busy = pump(
+                        &mut self.waiting,
+                        &mut self.coalescer,
+                        &mut self.upstream,
+                        &mut polled,
+                        &mut desk,
+                    );
+                    for it in polled {
+                        self.ready.push_back(it);
+                    }
+                    if !is_busy {
+                        break;
+                    }
+                }
+                let Some(fetch) = self.upstream.told.pop_front() else { return Reply::Fetch(None) };
+                let to = self.to();
+                Reply::Fetch(Some((fetch, to)))
+            }
+            Op::Resolve { fetch, start, end } => {
+                self.upstream.answers.push_back((fetch, Answer::Resolved { start, end }));
+                Reply::Done
+            }
+            Op::Bring { fetch, key, prev, state, frames, len } => {
+                let Some(group) = make(desk.slab, key, prev, state, frames, len) else { return Reply::Refused };
+                self.upstream.answers.push_back((fetch, Answer::Group(group)));
+                Reply::Done
+            }
+            Op::Gone { fetch, start, end } => {
+                self.upstream.answers.push_back((fetch, Answer::Gone { from: start, to: end }));
+                Reply::Done
+            }
+            Op::Skipped { fetch, start, end } => {
+                self.upstream.answers.push_back((fetch, Answer::Skipped { from: start, to: end }));
+                Reply::Done
+            }
+            Op::FinishFetch { fetch, is_failed } => {
+                let answer = if is_failed { Answer::Failed } else { Answer::End };
+                self.upstream.answers.push_back((fetch, answer));
+                Reply::Done
+            }
+            Op::Serve { sub, peer, start, priority, max_delay } => {
+                if self.servers.contains_key(&sub) {
+                    return Reply::Refused;
+                }
+                let ask = Ask { priority, max_delay: max_delay.map(millis) };
+                let to = self.bridge.attach(
+                    Some(PeerId(peer)),
+                    ask,
+                    start,
+                    &mut self.routes,
+                    self.monitor.as_mut(),
+                    &mut desk,
+                );
+                let Attached::To(which) = to else { return Reply::Refused };
+                self.servers.insert(
+                    sub,
+                    Server {
+                        peer,
+                        which,
+                        ask,
+                        start,
+                        seat: None,
+                        reader: None,
+                        cursors: VecDeque::new(),
+                        from: 0,
+                        drops: 0,
+                        parked: None,
+                        passed: None,
+                        is_over: false,
+                    },
+                );
+                self.ready.push_back(sub);
+                Reply::Done
+            }
+            Op::UpdateServed { sub, priority, max_delay } => {
+                let Some(server) = self.servers.get_mut(&sub) else { return Reply::Refused };
+                let ask = Ask { priority, max_delay: max_delay.map(millis) };
+                self.bridge.update(server.which, server.ask, ask);
+                server.ask = ask;
+                self.ready.push_back(sub);
+                Reply::Done
+            }
+            Op::Unserve { sub } => {
+                if let Some(at) = at(&self.waiting.fetches, sub) {
+                    let (_, past) = self.waiting.fetches.remove(at);
+                    past.close(&mut self.coalescer, &mut desk);
+                    self.served.remove(&sub);
+                    return Reply::Done;
+                }
+                let Some(server) = self.servers.remove(&sub) else { return Reply::Refused };
+                if let (Some(seat), Some(line)) = (server.seat, self.bridge.line_mut(server.which)) {
+                    line.waiters().leave(seat);
+                }
+                self.bridge.detach(server.which, Some(PeerId(server.peer)), server.ask, &mut self.routes, &mut desk);
+                Reply::Done
+            }
+            Op::Next { sub } => {
+                if let Some(past) = self.waiting.fetch(sub) {
+                    let line = self.bridge.line(Which::Primary);
+                    return Reply::Sent(answer(past, line, &mut self.coalescer, &mut desk));
+                }
+                let Some(server) = self.servers.get_mut(&sub) else { return Reply::Refused };
+                let Some(line) = self.bridge.line_mut(server.which) else { return Reply::Refused };
+                let epoch = line.waiters().epoch();
+                let sent = server.next(line, desk.slab, now);
+                if sent == Sent::Pending {
+                    let seat = match server.seat.take() {
+                        Some(seat) => seat,
+                        None => line.waiters().sit(),
+                    };
+                    if !line.waiters().park(&seat, epoch, sub) {
+                        self.ready.push_back(sub);
+                    }
+                    server.seat = Some(seat);
+                }
+                Reply::Sent(sent)
+            }
+            Op::ServeFetch { sub, peer, span, priority } => {
+                let id = self.name.id();
+                if self.routes.answer(id, None) != self.routes.answer(id, Some(PeerId(peer))) {
+                    // This node's own fetches go to that peer, or by way of it.
+                    return Reply::Refused;
+                }
+                if at(&self.waiting.fetches, sub).is_some() {
+                    return Reply::Refused;
+                }
+                self.waiting.fetches.push((sub, Past::serve(sub, span, priority)));
+                self.served.insert(sub, span.order);
+                self.ready.push_back(sub);
+                Reply::Done
+            }
+            Op::UpdateFetch { sub, priority } => {
+                let (Some(past), Some(order)) = (self.waiting.fetch(sub), self.served.get(&sub)) else {
+                    return Reply::Refused;
+                };
+                past.update(priority, *order, &mut self.coalescer);
+                Reply::Done
+            }
+            Op::Ready => Reply::Ready(self.ready.pop_front()),
+            Op::Cached { from } => Reply::Cached(self.cached(from)),
+            Op::Usage => Reply::Usage {
+                slabs: self.slab.in_use() as u64,
+                cached: self.shard.used(),
+                tickets: self.routes.usage().tickets as u64,
+                told: self.upstream.told.len() as u64,
+            },
+        }
+    }
+}
+
+/// The next thing to send for a fetch.
+fn answer(past: &mut Past, line: Option<&Line>, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Sent {
+    let live = match line {
+        Some(line) if line.status() == Status::Fine => track_reader::edge(line),
+        _ => None,
+    };
+    match past.poll(live, coalescer, desk) {
+        Read::Span { start, end } => Sent::Resolved { start: Some(start), end: Some(end) },
+        Read::Group(group) => {
+            let (key, prev, state, frames) = (group.key(), group.prev(), group.state(), group.frames().len() as u64);
+            let sent = match check(desk.slab, &group) {
+                Ok(len) => Sent::Group { key, prev, state, frames, len },
+                Err(index) => Sent::Garbled { key, index },
+            };
+            group.release(desk.slab);
+            sent
+        }
+        Read::Skipped { start, end } => Sent::Skipped { start, end },
+        Read::Dropped { start, end } => Sent::Gone { start, end },
+        Read::Refused { start: _, end: _ } => Sent::Failed,
+        Read::Waiting => Sent::Pending,
+        Read::Again => Sent::Again,
+        Read::Done => Sent::Done,
+    }
+}
+
+impl World {
+    /// A node of this name, whose cache holds up to `capacity` bytes. With a `standby`, it moves the track from a peer that says that
+    /// it goes on, and sends nothing for so many milliseconds. No cache keeps a group for longer than `max_age`.
+    pub fn new(node: u64, capacity: u64, standby: Option<u64>, max_age: Option<u64>) -> World {
+        let [mut parts] = room::empty_array();
+        let Some(made) = Parts::new(node, capacity, standby, max_age) else { return World { parts, is_open: false } };
+        parts.put(made);
+        World { parts, is_open: true }
+    }
+
+    pub fn take(&mut self, op: Op) -> Reply {
+        if self.is_open { self.parts.get_mut().take(op) } else { Reply::Closed }
+    }
+
+    /// Gives everything back, and says whether that was all: no slab has a byte that is still in use, and no route has a waiter.
+    pub fn close(&mut self) -> bool {
+        if !self.is_open {
+            return false;
+        }
+        self.is_open = false;
+        self.parts.take().close()
+    }
+}

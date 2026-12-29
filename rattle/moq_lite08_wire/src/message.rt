@@ -1,0 +1,109 @@
+//! What every message has: maybe its type, then its length, then its body.
+
+ghost { use Rattle.moq_coding.specs as coding };
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+/// The most bytes that a message's body has.
+pub const MAX_MESSAGE: u64 = 0xffff;
+
+/// A message of moq-lite-08.
+///
+/// Reading what was written gives the same message, for each that `Is` holds of. Writing one that a receiver would refuse
+/// fails, or `Keeps` says what its caller sees to.
+pub trait Message<'a> {
+    /// Whether its type comes first. The subscriber's messages have none, since their order tells them apart.
+    const TYPED: bool;
+
+    ghost wire_kind: { Self → Option ℕ };
+    /// The body's bytes.
+    ghost wire: { Self → coding.Form → List ℕ };
+    /// A reader takes it.
+    ghost Is: { Self → coding.Form → Type 0 };
+    /// What writing it doesn't check.
+    ghost Keeps: { Self → Type 0 } = { λ _. Unit {0} };
+
+    fn kind(&self) -> Option<u64>
+        ensures { result ≡ wire_kind self.now }
+        ensures typed { TYPED ≡ coding.is_some result };
+
+    /// Writes the body.
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures wrote { coding.Encoded w result (wire self.now w.old.form) }
+        ensures carries { Keeps self.now → result ≡ Ok tt → Is self.now w.old.form };
+
+    /// Reads the body, which is all that the decoder has.
+    fn read(kind: Option<u64>, r: &mut Decoder<'a>) -> Result<Self, DecodeError>
+        ensures inverse {
+            (msg : Self) → kind ≡ wire_kind msg → r.old.buf.now ≡ wire msg r.old.form → Is msg r.old.form
+            → coding.Gives r result msg []
+        };
+}
+
+/// Writes a message.
+pub fn encode<'a, M: Message<'a>>(msg: &M, w: &mut Encoder) -> Result<(), EncodeError>
+    ensures wrote {
+        coding.Encoded w result (specs.framed w.old.form (M-Message.wire_kind msg.now) (M-Message.wire msg.now w.old.form))
+    }
+    ensures carries {
+        M-Message.Keeps msg.now → result ≡ Ok tt
+        → M-Message.Is msg.now w.old.form
+          × specs.IsFramed w.old.form (M-Message.wire_kind msg.now) (M-Message.wire msg.now w.old.form)
+    }
+{
+    w.varint_if(msg.kind())?;
+    let prefix = w.prefix();
+    if let Err(err) = msg.write(w) {
+        w.discard(prefix);
+        return Err(err);
+    }
+    if w.since(&prefix) as u64 > MAX_MESSAGE {
+        w.discard(prefix);
+        return Err(EncodeError::TooLarge);
+    }
+    w.fill(prefix)
+}
+
+/// The body after its length. One that is too long is refused by its length alone, so nobody waits for its bytes.
+pub fn body<'a>(r: &mut Decoder<'a>) -> Result<Decoder<'a>, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures inverse {
+        (bytes rest : List ℕ) → r.old.buf.now ≡ coding.prefixed r.old.form bytes ++ rest → length bytes ≤ 0xffff
+        → coding.Fits r.old.form (length bytes) → coding.GivesBody r result bytes rest
+    }
+{
+    let size = r.varint()?;
+    if size > MAX_MESSAGE {
+        return Err(DecodeError::TooMany);
+    }
+    r.sub(size as usize)
+}
+
+/// What a body gave, unless bytes are left.
+pub fn whole<M: Drop>(body: &Decoder<'_>, read: Result<M, DecodeError>) -> Result<M, DecodeError>
+    ensures inverse { (msg : M) → read ≡ Ok msg → body.now.buf.now ≡ [] → result ≡ Ok msg }
+{
+    // The body is complete, so running short inside it is malformed, not a wait for more.
+    match read {
+        Ok(msg) => if body.is_empty() { Ok(msg) } else { Err(DecodeError::Long) },
+        Err(err) => Err(err.complete()),
+    }
+}
+
+/// Reads a message. [`DecodeError::Short`] says that more bytes have to come first, and any other error that it is malformed.
+pub fn decode<'a, M: Message<'a> + Drop>(r: &mut Decoder<'a>) -> Result<M, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures inverse {
+        (msg : M) (rest : List ℕ)
+        → r.old.buf.now ≡ specs.framed r.old.form (M-Message.wire_kind msg) (M-Message.wire msg r.old.form) ++ rest
+        → specs.IsFramed r.old.form (M-Message.wire_kind msg) (M-Message.wire msg r.old.form)
+        → M-Message.TYPED ≡ coding.is_some (M-Message.wire_kind msg)
+        → M-Message.Is msg r.old.form
+        → coding.Gives r result msg rest
+    }
+{
+    let kind = r.varint_if(M::TYPED)?;
+    let mut body = body(r)?;
+    let read = M::read(kind, &mut body);
+    whole(&body, read)
+}

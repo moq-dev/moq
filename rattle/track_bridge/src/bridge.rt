@@ -1,0 +1,377 @@
+//! The lines of a track, and which of them each reader has.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use health_monitor::Monitor;
+use live_track::frame::Frame;
+use live_track::id::Id;
+use live_track::ring::TrackEnd;
+use route_node::{Answer, BroadcastId, PeerId, RouteNode, TrackId};
+
+use crate::demand::Ask;
+use crate::drops::Dropped;
+use crate::line::{Action, Desk, Finish, Line, Opening, Took};
+
+/// Which line a reader has.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Which {
+    Primary,
+    /// It asks on behalf of a peer that the first one asks itself.
+    Secondary,
+}
+
+/// What a peer that wants to read gets.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Attached {
+    To(Which),
+    /// No line can serve it, and this is why.
+    Refused(Answer),
+}
+
+/// How many readers a peer has, and where.
+#[derive(Clone, Copy, Drop)]
+struct Peer {
+    which: Which,
+    readers: u64,
+}
+
+/// One track of one broadcast, for all who read it here. It has to be [closed](TrackBridge::close).
+///
+/// The caller numbers it in the cache, keeps the names of its broadcast and track in use, and decides how long it stays once
+/// nobody reads it.
+pub struct TrackBridge {
+    broadcast: BroadcastId,
+    track: TrackId,
+    primary: Line,
+    secondary: Option<Line>,
+    peers: BTreeMap<PeerId, Peer>,
+    /// The first source of the next secondary line. No id is used twice, since what comes of an old source may be late.
+    ids: u64,
+}
+
+impl TrackBridge {
+    pub fn new(broadcast: BroadcastId, track: TrackId) -> TrackBridge {
+        TrackBridge { broadcast, track, primary: Line::new(broadcast, None, None, 0), secondary: None, peers: BTreeMap::new(), ids: 1 }
+    }
+
+    pub fn line(&self, which: Which) -> Option<&Line>
+        ensures { (it : _) → which ≡ types.bridge-Which.Primary → result ≡ Some it → it.now ≡ self.now.primary }
+    {
+        match which {
+            Which::Primary => Some(&self.primary),
+            Which::Secondary => self.secondary.as_ref(),
+        }
+    }
+
+    pub fn line_mut(&mut self, which: Which) -> Option<&mut Line> {
+        match which {
+            Which::Primary => Some(&mut self.primary),
+            Which::Secondary => self.secondary.as_mut(),
+        }
+    }
+
+    /// The line that has the source of this id.
+    fn of(&mut self, source: u64) -> Option<&mut Line> {
+        self.line_mut(if source % 2 == 0 { Which::Primary } else { Which::Secondary })
+    }
+
+    // ---- Readers
+
+    /// Someone here reads the track, or a peer does. `hint` is where it goes on, if it does: a line that has nothing yet starts there,
+    /// so that a reader that moves here from another relay gets the frames that it lacks and no others.
+    pub fn attach(
+        &mut self,
+        peer: Option<PeerId>,
+        ask: Ask,
+        hint: Option<(u64, u64)>,
+        routes: &mut RouteNode,
+        monitor: Option<&mut Monitor>,
+        desk: &mut Desk<'_>,
+    ) -> Attached {
+        let which = match peer {
+            Some(peer) => match self.place(peer, routes) {
+                Ok(which) => which,
+                Err(answer) => return Attached::Refused(answer),
+            },
+            None => Which::Primary,
+        };
+        if which == Which::Secondary && self.secondary.is_none() {
+            if let Some(line) = self.secondary.replace(Line::new(self.broadcast, peer, hint, self.ids)) {
+                self.primary.actions.append(&mut line.close(routes, desk));
+            }
+        }
+        if let Some(peer) = peer {
+            let readers = match self.peers.get(&peer) {
+                Some(it) => it.readers,
+                None => 0,
+            };
+            self.peers.insert(peer, Peer { which, readers: readers.saturating_add(1) });
+        }
+        if let Some(line) = self.line_mut(which) {
+            line.attach(ask, hint, routes, desk);
+        }
+        self.follow(monitor, desk);
+        Attached::To(which)
+    }
+
+    /// Which line can serve this peer: never one that asks the peer itself, or asks somebody who would ask it.
+    fn place(&mut self, peer: PeerId, routes: &mut RouteNode) -> Result<Which, Answer>
+        ensures away { specs.PlacedAway peer result self.old.primary }
+    {
+        if let Some(it) = self.peers.get(&peer) {
+            // All of its readers have the same one.
+            let which = it.which;
+            if let Some(line) = self.line(which) {
+                if !line.asks(peer) {
+                    return Ok(which);
+                }
+            }
+        }
+        let own = routes.answer(self.broadcast, None);
+        let answer = routes.answer(self.broadcast, Some(peer));
+        if !self.primary.asks(peer) && (own == answer || answer == Answer::Waiting) {
+            return Ok(Which::Primary);
+        }
+        match answer {
+            Answer::Local(_) | Answer::Upstream(_, _) | Answer::Waiting => {}
+            _ => return Err(answer),
+        }
+        let Some(line) = &self.secondary else { return Ok(Which::Secondary) };
+        if !line.asks(peer) && routes.answer(self.broadcast, line.asker()) == answer {
+            return Ok(Which::Secondary);
+        }
+        Err(answer)
+    }
+
+    pub fn update(&mut self, which: Which, before: Ask, ask: Ask) {
+        let Some(line) = self.line_mut(which) else { return };
+        line.demand.add(ask);
+        line.demand.remove(before);
+        line.tell();
+    }
+
+    /// A reader is gone. A second line goes with its last one.
+    pub fn detach(&mut self, which: Which, peer: Option<PeerId>, ask: Ask, routes: &mut RouteNode, desk: &mut Desk<'_>) {
+        if let Some(peer) = peer {
+            if let Some(it) = self.peers.get(&peer).copied() {
+                if it.readers > 1 {
+                    self.peers.insert(peer, Peer { readers: it.readers - 1, ..it });
+                } else {
+                    self.peers.remove(&peer);
+                }
+            }
+        }
+        let Some(line) = self.line_mut(which) else { return };
+        line.demand.remove(ask);
+        line.tell();
+        if which == Which::Primary {
+            return;
+        }
+        if line.demand.readers() > 0 {
+            self.hand_on(routes, desk);
+            return;
+        }
+        let Some(line) = self.secondary.take() else { return };
+        self.ids = line.ids();
+        self.primary.actions.append(&mut line.close(routes, desk));
+    }
+
+    /// The routes have no answer for a peer that is gone, so once the one that the second line asks for is, it asks for another.
+    fn hand_on(&mut self, routes: &mut RouteNode, desk: &mut Desk<'_>) {
+        let Some(line) = &mut self.secondary else { return };
+        let Some(asker) = line.asker() else { return };
+        if self.peers.get(&asker).is_some() {
+            return;
+        }
+        let mut heir = None;
+        'peers: for (peer, it) in self.peers.iter() {
+            if it.which == Which::Secondary {
+                heir = Some(*peer);
+                break;
+            }
+        }
+        let Some(heir) = heir else { return };
+        line.ask_for(heir, routes, desk);
+        self.follow(None, desk);
+    }
+
+    /// How many read it. With none, the caller may [close](TrackBridge::close) it.
+    pub fn readers(&self) -> u64 {
+        let more = match &self.secondary {
+            Some(line) => line.demand.readers(),
+            None => 0,
+        };
+        self.primary.demand.readers().saturating_add(more)
+    }
+
+    // ---- Upstream
+
+    /// What to send upstream next. Take each after every call.
+    pub fn action(&mut self) -> Option<Action> {
+        if let Some(action) = self.primary.actions.pop_front() {
+            return Some(action);
+        }
+        self.secondary.as_mut()?.actions.pop_front()
+    }
+
+    /// A ticket of the route table was woken. False if it isn't one of the bridge's.
+    pub fn woken(
+        &mut self,
+        ticket: u64,
+        routes: &mut RouteNode,
+        monitor: Option<&mut Monitor>,
+        desk: &mut Desk<'_>,
+    ) -> bool {
+        let which = if self.primary.ticket() == Some(ticket) { Which::Primary } else { Which::Secondary };
+        let Some(line) = self.line_mut(which) else { return false };
+        if line.ticket() != Some(ticket) {
+            return false;
+        }
+        line.reroute(None, routes, desk);
+        self.follow(monitor, desk);
+        true
+    }
+
+    /// `SUBSCRIBE_OK`.
+    pub fn opened(
+        &mut self,
+        source: u64,
+        opening: Opening,
+        routes: &mut RouteNode,
+        monitor: Option<&mut Monitor>,
+        desk: &mut Desk<'_>,
+    ) {
+        let Some(line) = self.of(source) else {
+            crate::line::release(opening.info, desk.slab);
+            return;
+        };
+        line.opened(source, opening, routes, desk);
+        self.follow(monitor, desk);
+    }
+
+    pub fn open(&mut self, source: u64, id: Id, first: u64, desk: &mut Desk<'_>) -> Took {
+        let Some(line) = self.of(source) else { return Took::Stop };
+        line.open(source, id, first, desk)
+    }
+
+    /// The source's next frame of a group. A `monitor` hears of its payload, and of nothing else that comes.
+    pub fn frame(
+        &mut self,
+        source: u64,
+        key: u64,
+        frame: Frame,
+        monitor: Option<&mut Monitor>,
+        desk: &mut Desk<'_>,
+    ) -> Took {
+        let track = self.track;
+        let is_primary = source % 2 == 0;
+        let Some(line) = self.of(source) else {
+            frame.release(desk.slab);
+            return Took::Stop;
+        };
+        let ts = frame.ts;
+        let has_payload = frame.payload.len() > 0;
+        let peer = line.peer_of(source);
+        let took = line.frame(source, key, frame, desk);
+        if let (Some(monitor), Some(peer)) = (monitor, peer) {
+            if has_payload && is_primary && took != Took::Stop {
+                monitor.payload(desk.now, track, peer, ts);
+            }
+        }
+        took
+    }
+
+    pub fn end(&mut self, source: u64, key: u64, finish: Finish, desk: &mut Desk<'_>) {
+        let Some(line) = self.of(source) else { return };
+        line.end(source, key, finish, desk);
+    }
+
+    /// `SUBSCRIBE_SKIP`.
+    pub fn skip(&mut self, source: u64, id: Id, desk: &mut Desk<'_>) {
+        let Some(line) = self.of(source) else { return };
+        line.skip(source, id, desk);
+    }
+
+    /// `SUBSCRIBE_DROP`.
+    pub fn drop_groups(&mut self, source: u64, dropped: Dropped, desk: &mut Desk<'_>) {
+        let Some(line) = self.of(source) else { return };
+        line.drop_groups(source, dropped, desk);
+    }
+
+    /// `SUBSCRIBE_END`. A source sends that once all its group streams were received, so whatever is left of those has to be handed
+    /// over before: a group that comes after it is one too many.
+    pub fn finish(&mut self, source: u64, end: TrackEnd, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+        let Some(line) = self.of(source) else { return };
+        line.finish(source, end, desk);
+        self.watch(monitor, desk);
+    }
+
+    /// The source went without an end of the track: its session closed or goes away, or it lost its own way. For a route of this
+    /// origin, first withdraw that.
+    pub fn closed(
+        &mut self,
+        source: u64,
+        routes: &mut RouteNode,
+        monitor: Option<&mut Monitor>,
+        desk: &mut Desk<'_>,
+    ) {
+        let Some(line) = self.of(source) else { return };
+        line.closed(source, routes, desk);
+        self.follow(monitor, desk);
+    }
+
+    /// The source refused the track, or gave it up, on a session that is fine.
+    pub fn failed(
+        &mut self,
+        source: u64,
+        routes: &mut RouteNode,
+        monitor: Option<&mut Monitor>,
+        desk: &mut Desk<'_>,
+    ) {
+        let Some(line) = self.of(source) else { return };
+        line.failed(source, routes, desk);
+        self.follow(monitor, desk);
+    }
+
+    /// After the sources may have changed: tells the monitor whom the track comes from, and has the peers go that it comes by way
+    /// of.
+    fn follow(&mut self, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+        self.watch(monitor, desk);
+        let mut gone = VecDeque::new();
+        'peers: for (peer, it) in self.peers.iter() {
+            let line = match (it.which, &self.secondary) {
+                (Which::Primary, _) => &self.primary,
+                (Which::Secondary, Some(line)) => line,
+                (Which::Secondary, None) => continue,
+            };
+            if line.asks(*peer) {
+                gone.push_back(Action::Detach { peer: *peer });
+            }
+        }
+        self.primary.actions.append(&mut gone);
+    }
+
+    /// Tells the monitor which peer owes the track more, if any does.
+    fn watch(&self, monitor: Option<&mut Monitor>, desk: &Desk<'_>) {
+        let Some(monitor) = monitor else { return };
+        match self.primary.peer() {
+            Some(peer) => {
+                monitor.follow(desk.now, self.track, self.broadcast, peer);
+            }
+            None => monitor.unfollow(self.track),
+        }
+    }
+
+    /// Lets go of all of it. What it returns is still to be sent upstream.
+    pub fn close(self, routes: &mut RouteNode, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) -> VecDeque<Action> {
+        let TrackBridge { broadcast: _, track, primary, secondary, peers: _, ids: _ } = self;
+        if let Some(monitor) = monitor {
+            monitor.unfollow(track);
+        }
+        let mut actions = primary.close(routes, desk);
+        if let Some(line) = secondary {
+            actions.append(&mut line.close(routes, desk));
+        }
+        actions
+    }
+}

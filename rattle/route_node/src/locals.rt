@@ -1,0 +1,262 @@
+//! The origin's own routes: the broadcasts that something in this process serves.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+
+use kixel_net::{Identity, Path};
+use kixel_node::Filing;
+use kixel_route::{Broadcast, Change, Claim};
+use scope_view::{ScopeId, Scopes};
+
+use crate::decide::Departure;
+use crate::names::BroadcastId;
+use crate::node::{Event, RouteNode};
+use crate::peers::limit_of;
+
+/// Names one of the origin's own routes for as long as the node lives.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RouteId(pub u64);
+
+#[derive(Clone, Drop)]
+struct Local {
+    scope: ScopeId,
+    broadcast: Broadcast,
+    /// The number of `broadcast`, which stays its own until the route ends, whoever else lets go of it.
+    name: u32,
+    claim: Claim,
+    filing: Filing,
+    is_announced: bool,
+}
+
+#[derive(Clone, Drop)]
+pub struct Locals {
+    next: u64,
+    routes: BTreeMap<u64, Local>,
+    by_broadcast: BTreeMap<Broadcast, BTreeSet<u64>>,
+    by_scope: BTreeSet<(u64, u64)>,
+    /// The route that serves each announced broadcast.
+    filed: BTreeMap<Broadcast, u64>,
+}
+
+impl Locals {
+    pub fn new() -> Locals {
+        Locals {
+            next: 0,
+            routes: BTreeMap::new(),
+            by_broadcast: BTreeMap::new(),
+            by_scope: BTreeSet::new(),
+            filed: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, local: Local) -> Option<u64> {
+        let id = self.next;
+        self.next = self.next.checked_add(1)?;
+        self.by_broadcast.entry(local.broadcast.clone()).or_default().insert(id);
+        self.by_scope.insert((local.scope.0, id));
+        self.routes.insert(id, local);
+        Some(id)
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Local> {
+        let local = self.routes.remove(&id)?;
+        self.by_scope.remove(&(local.scope.0, id));
+        let mut is_last = false;
+        if let Some(ids) = self.by_broadcast.get_mut(&local.broadcast) {
+            ids.remove(&id);
+            is_last = ids.is_empty();
+        }
+        if is_last {
+            self.by_broadcast.remove(&local.broadcast);
+        }
+        Some(local)
+    }
+
+    fn under(&self, scope: ScopeId) -> Vec<u64> {
+        let mut found = Vec::new();
+        for (at, id) in self.by_scope.range((Bound::Included(&(scope.0, 0)), Bound::Unbounded)) {
+            if *at != scope.0 {
+                break;
+            }
+            found.push(*id);
+        }
+        found
+    }
+
+    /// The route that the router knows as `claim`, if its scope lets it serve a request at `path`, which that covers.
+    pub fn serving(&self, scopes: &Scopes, claim: &Broadcast, path: &Path) -> Option<RouteId> {
+        let id = self.filed.get(claim)?;
+        if scopes.allows(self.routes.get(id)?.scope, path) { Some(RouteId(*id)) } else { None }
+    }
+
+    /// Whether a route that isn't announced would serve a request at `path` once it is. One that is announced and doesn't
+    /// serve it never will, unless its scope changes, so nobody waits for that.
+    pub fn is_hidden(&self, scopes: &Scopes, path: &Path, identity: &Identity) -> bool {
+        for above in path.ancestors() {
+            let Some(ids) = self.by_broadcast.get(&(above, identity.clone())) else { continue };
+            for id in ids {
+                let Some(local) = self.routes.get(id) else { continue };
+                if !local.is_announced && scopes.allows(local.scope, path) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn len(&self) -> usize {
+        self.routes.len()
+    }
+}
+
+impl RouteNode {
+    /// Serve `identity` at `path`, as `scope` calls it, from this process. The route starts hidden: nobody is told of it,
+    /// and whoever asks here waits, until [`RouteNode::announce`]. `None` if `scope` doesn't allow it.
+    ///
+    /// Several routes may serve one broadcast. The best that is announced does.
+    pub fn publish(
+        &mut self,
+        scope: ScopeId,
+        path: &Path,
+        identity: Identity,
+        claim: Claim,
+        filing: Filing,
+    ) -> Option<RouteId> {
+        let path = self.permits.scopes().mount(scope)?.absolute(path)?;
+        if !self.permits.scopes().allows(scope, &path) {
+            return None;
+        }
+        let broadcast = (path, identity);
+        let name = self.names.hold(&broadcast)?;
+        let local = Local { scope, broadcast: broadcast.clone(), name, claim, filing, is_announced: false };
+        let Some(id) = self.locals.add(local) else {
+            self.unhold(name);
+            return None;
+        };
+        // Whoever asks from here on waits for it, whatever became of the one before.
+        self.depart(&broadcast, None);
+        self.settle();
+        Some(RouteId(id))
+    }
+
+    /// The broadcast that a route serves, as the node names it. `None` if it ended.
+    pub fn route(&self, route: RouteId) -> Option<Broadcast> {
+        Some(self.locals.routes.get(&route.0)?.broadcast.clone())
+    }
+
+    /// Show the route. `false` if it ended.
+    pub fn announce(&mut self, route: RouteId) -> bool {
+        self.show(route, true)
+    }
+
+    /// Hide the route again. Peers are told that it ended, and whoever asks here waits, as before it was announced.
+    pub fn withdraw(&mut self, route: RouteId) -> bool {
+        self.show(route, false)
+    }
+
+    fn show(&mut self, route: RouteId, is_announced: bool) -> bool {
+        let Some(local) = self.locals.routes.get_mut(&route.0) else { return false };
+        if local.is_announced != is_announced {
+            local.is_announced = is_announced;
+            let broadcast = local.broadcast.clone();
+            self.file(&broadcast, Departure::Ended);
+            self.settle();
+        }
+        true
+    }
+
+    /// Change what the route says of itself. `false` if it ended.
+    pub fn update(&mut self, route: RouteId, claim: Claim) -> bool {
+        let Some(local) = self.locals.routes.get_mut(&route.0) else { return false };
+        local.claim = claim;
+        let broadcast = local.broadcast.clone();
+        self.file(&broadcast, Departure::Ended);
+        self.settle();
+        true
+    }
+
+    /// End the route for good, as its publisher finishing it.
+    pub fn end(&mut self, route: RouteId) {
+        if let Some(local) = self.locals.remove(route.0) {
+            self.file(&local.broadcast, Departure::Ended);
+            self.settle();
+            self.unhold(local.name);
+        }
+    }
+
+    /// The node refers to a broadcast that it held once less.
+    fn unhold(&mut self, name: u32) {
+        let refused = self.refused_at(BroadcastId(name));
+        let gone = self.names.release_id(name);
+        self.forget(gone, refused);
+    }
+
+    /// Bring the routes under `scope` in line with what it allows now.
+    pub(crate) fn rescope_locals(&mut self, scope: ScopeId) {
+        let is_live = self.permits.scopes().is_live(scope);
+        for id in self.locals.under(scope) {
+            if is_live {
+                let Some(local) = self.locals.routes.get(&id) else { continue };
+                let broadcast = local.broadcast.clone();
+                self.file(&broadcast, Departure::Offline);
+            } else if let Some(local) = self.locals.remove(id) {
+                self.events.push_back(Event::RouteEnded(RouteId(id)));
+                self.file(&local.broadcast, Departure::Offline);
+                self.unhold(local.name);
+            }
+        }
+    }
+
+    /// Tell the router of the best route that serves `broadcast`, or that none does any more and why.
+    fn file(&mut self, broadcast: &Broadcast, why: Departure) {
+        let mut best = None;
+        if let Some(ids) = self.locals.by_broadcast.get(broadcast) {
+            for id in ids {
+                let Some(local) = self.locals.routes.get(id) else { continue };
+                if !local.is_announced || !self.permits.scopes().allows(local.scope, &broadcast.0) {
+                    continue;
+                }
+                let claim = &local.claim;
+                // A later run, then as the router ranks claims, then the newest.
+                let key = (
+                    claim.item.above,
+                    Reverse(claim.item.epoch),
+                    claim.unavailable,
+                    claim.draining,
+                    Reverse(claim.priority),
+                    claim.cost,
+                    Reverse(*id),
+                );
+                let is_better = match &best {
+                    Some((best, _)) => key < *best,
+                    None => true,
+                };
+                if is_better {
+                    best = Some((key, local));
+                }
+            }
+        }
+        let change = match best {
+            Some((key, local)) => {
+                let Reverse(id) = key.6;
+                self.locals.filed.insert(broadcast.clone(), id);
+                let limit = limit_of(self.permits.scopes(), local.scope);
+                self.node.limit_own(local.filing, broadcast, limit);
+                self.node.own(local.filing, broadcast.clone(), Change::Live(local.claim.clone()));
+                None
+            }
+            None => {
+                if self.locals.filed.remove(broadcast).is_none() {
+                    // Whoever waits for one that was never announced may have nothing to wait for any more.
+                    self.touched.insert(broadcast.clone());
+                    return;
+                }
+                let change = if why == Departure::Ended { Change::Ended } else { Change::Lost };
+                self.node.own(Filing::default(), broadcast.clone(), change);
+                Some(why)
+            }
+        };
+        self.depart(broadcast, change);
+    }
+}

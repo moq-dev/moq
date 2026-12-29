@@ -25,8 +25,8 @@ async fn main() -> anyhow::Result<()> {
 		.expect("failed to install default crypto provider");
 
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	config.web.http.listen = Some("127.0.0.1:0".parse()?);
 	config.auth.public = vec![moq_auth::Prefix::all()];
 

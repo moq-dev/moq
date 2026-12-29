@@ -106,8 +106,8 @@
 //! Track `.info` version 2 is independent of the binary object version. JSON readers ignore
 //! unknown members, so writers can add members that readers can safely skip.
 //! Additions to the binary layout take a new per-object version. Readers decode versions `2..=3`
-//! and reject versions outside that range with [`Error::Version`]. Producers default to
-//! [`VERSION`] (`2`) until readers supporting version 3 have deployed.
+//! and reject versions outside that range with [`Error::Version`]. Producers write [`VERSION`]
+//! (`3`), which `moq-archive` releases before 0.0.30 cannot read.
 //!
 //! Replay answers a key the archive holds no group for the same live and later when version 3
 //! objects bound it: skipped when an inline run or a `.skips/` record covers it, and not found
@@ -148,8 +148,8 @@ pub use info::Info;
 pub use producer::Producer;
 pub use store::Store;
 
-/// The current binary object version.
-pub const VERSION: u64 = 2;
+/// The binary object version producers write.
+pub const VERSION: u64 = 3;
 
 /// Largest group start, frame index, or frame timestamp the format allows (`2^53 - 1`).
 pub const ID_MAX: u64 = (1 << 53) - 1;

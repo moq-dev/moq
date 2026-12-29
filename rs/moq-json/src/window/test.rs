@@ -19,16 +19,10 @@ fn a_timed_track_refuses_a_timestamp_it_cannot_carry() {
 	let (mut producer, mut track) = producer_on(Config::default(), timed());
 	let at = moq_net::Timestamp::from_millis(100).unwrap();
 	let huge = moq_net::Timestamp::from_scale((1 << 61) - 1, 1).unwrap();
-	let largest = |track: &mut moq_net::track::Subscriber| {
-		track.largest().now_or_never().flatten().map(|position| position.group)
-	};
+	let largest =
+		|track: &mut moq_net::track::Consumer| track.largest().now_or_never().flatten().map(|position| position.group);
 	let refused = |result: crate::Result<()>| {
-		assert!(matches!(
-			result,
-			Err(crate::Error::Net(moq_net::Error::Stream(
-				moq_net::StreamError::TimestampMismatch
-			)))
-		));
+		assert!(matches!(result, Err(crate::Error::Net(moq_net::Error::Timestamp(_)))));
 	};
 
 	refused(producer.push(&rec(1), huge));
@@ -42,14 +36,19 @@ fn a_timed_track_refuses_a_timestamp_it_cannot_carry() {
 	assert_eq!(largest(&mut track), Some(100), "a refused op rolled the group");
 
 	let _finished = producer.finish().unwrap();
-	let pushed: Vec<_> = drain(&mut consumer(track))
-		.into_iter()
-		.filter_map(|event| match event {
-			Event::Push { value, .. } => Some(value),
-			_ => None,
-		})
-		.collect();
-	assert_eq!(pushed, vec![rec(1), rec(2)]);
+	assert_eq!(
+		drain(&mut consumer(track)),
+		vec![
+			Event::Checkpoint {
+				index: 0,
+				records: vec![rec(1)]
+			},
+			Event::Push {
+				index: 1,
+				value: rec(2)
+			},
+		]
+	);
 }
 
 #[test]
@@ -58,7 +57,8 @@ fn events_carry_their_frames_timestamp() {
 		.produce()
 		.create_track("test", timed())
 		.unwrap();
-	let mut live = consumer(track.subscribe(None));
+	let handle = track.consume();
+	let mut live = consumer(handle.clone());
 	let mut producer = Producer::new(track, Config::default());
 	let at = |ms| moq_net::Timestamp::from_millis(ms).unwrap();
 
@@ -70,9 +70,9 @@ fn events_carry_their_frames_timestamp() {
 		events,
 		vec![
 			(
-				Event::Push {
+				Event::Checkpoint {
 					index: 0,
-					value: rec(1)
+					records: vec![rec(1)]
 				},
 				at(100)
 			),
@@ -92,26 +92,17 @@ fn events_carry_their_frames_timestamp() {
 	producer.cut().unwrap();
 	producer.push(&rec(3), at(400)).unwrap();
 	// Joining at the latest group, as the default subscription does.
-	let mut late = consumer(producer.consume());
+	let mut late = consumer(handle);
 	let events: Vec<_> = drain_timed(&mut late).into_iter().map(|e| (e.value, e.at)).collect();
 	assert_eq!(
 		events,
-		vec![
-			(
-				Event::Push {
-					index: 1,
-					value: rec(2)
-				},
-				at(400)
-			),
-			(
-				Event::Push {
-					index: 2,
-					value: rec(3)
-				},
-				at(400)
-			),
-		]
+		vec![(
+			Event::Checkpoint {
+				index: 1,
+				records: vec![rec(2), rec(3)]
+			},
+			at(400)
+		)]
 	);
 }
 
@@ -120,16 +111,16 @@ fn timed() -> moq_net::track::Info {
 	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
 }
 
-fn producer(config: Config) -> (Producer<Value>, moq_net::track::Subscriber) {
+fn producer(config: Config) -> (Producer<Value>, moq_net::track::Consumer) {
 	producer_on(config, moq_net::track::Info::default())
 }
 
-fn producer_on(config: Config, info: moq_net::track::Info) -> (Producer<Value>, moq_net::track::Subscriber) {
+fn producer_on(config: Config, info: moq_net::track::Info) -> (Producer<Value>, moq_net::track::Consumer) {
 	let track = moq_net::broadcast::Info::new()
 		.produce()
 		.create_track("test", info)
 		.unwrap();
-	let consumer = track.subscribe(None);
+	let consumer = track.consume();
 	(Producer::new(track, config), consumer)
 }
 
@@ -146,14 +137,14 @@ fn dropping_a_finished_window_still_drains() {
 		Poll::Ready(next) => next.unwrap().map(|event| event.value),
 		Poll::Pending => panic!("expected a window event or its end"),
 	};
-	assert!(matches!(next(), Some(Event::Push { index: 0, .. })));
+	assert!(matches!(next(), Some(Event::Checkpoint { index: 0, .. })));
 
 	drop(producer.finish().unwrap());
 	assert!(matches!(next(), Some(Event::Push { index: 1, .. })));
 	assert!(next().is_none());
 }
 
-fn consumer(track: moq_net::track::Subscriber) -> Consumer<Value> {
+fn consumer(track: moq_net::track::Consumer) -> Consumer<Value> {
 	Consumer::new(track, consumer::Config::default())
 }
 
@@ -207,7 +198,7 @@ fn consumer_resumes_at_a_checkpoint_after_losing_a_group() {
 			.produce()
 			.create_track("test", timed())
 			.unwrap();
-		let mut consumer = consumer(track.subscribe(None));
+		let mut consumer = consumer(track.consume());
 		let mut encoder = Encoder::<Value>::new(Config::default().with_ops(false));
 
 		let first = encoder.push(&rec(0)).unwrap();
@@ -218,9 +209,9 @@ fn consumer_resumes_at_a_checkpoint_after_losing_a_group() {
 			.unwrap();
 		assert_eq!(
 			drain(&mut consumer),
-			vec![Event::Push {
+			vec![Event::Checkpoint {
 				index: 0,
-				value: rec(0)
+				records: vec![rec(0)]
 			}]
 		);
 		match skip {
@@ -252,19 +243,18 @@ fn consumer_resumes_at_a_checkpoint_after_losing_a_group() {
 /// restates what was missed, at the publisher's indices.
 #[test]
 fn consumer_resumes_at_a_checkpoint_after_a_refused_frame() {
-	let push = |index: u64, value: &str| Event::Push {
-		index,
-		value: json!(value),
+	let first = || {
+		vec![Event::Checkpoint {
+			index: 0,
+			records: vec![json!("A")],
+		}]
 	};
 	let header = r#"{"offset":0,"records":["A"]}"#;
 	for (frames, before) in [
 		// A repeated key, malformed JSON, and an op that cannot apply.
-		(
-			vec![header, r#"{"push":{"a":1,"a":2}}"#, r#"{"push":"B"}"#],
-			vec![push(0, "A")],
-		),
-		(vec![header, r#"{"push":"#, r#"{"push":"B"}"#], vec![push(0, "A")]),
-		(vec![header, r#"{"pop":2}"#, r#"{"push":"B"}"#], vec![push(0, "A")]),
+		(vec![header, r#"{"push":{"a":1,"a":2}}"#, r#"{"push":"B"}"#], first()),
+		(vec![header, r#"{"push":"#, r#"{"push":"B"}"#], first()),
+		(vec![header, r#"{"pop":2}"#, r#"{"push":"B"}"#], first()),
 		// A refused header leaves a later header-shaped frame unread too.
 		(
 			vec![
@@ -278,7 +268,7 @@ fn consumer_resumes_at_a_checkpoint_after_a_refused_frame() {
 			.produce()
 			.create_track("test", timed())
 			.unwrap();
-		let mut consumer = consumer(track.subscribe(None));
+		let mut consumer = consumer(track.consume());
 		let mut at = 0..;
 		let mut frame = |payload: &str| {
 			let at = moq_net::Timestamp::from_millis(at.next().unwrap()).unwrap();
@@ -299,8 +289,28 @@ fn consumer_resumes_at_a_checkpoint_after_a_refused_frame() {
 		group.finish().unwrap();
 		let _track = track.finish().unwrap();
 
-		let missed = [push(0, "A"), push(1, "X"), push(2, "B"), push(3, "C")];
-		assert_eq!(drain(&mut consumer), missed[before.len()..], "{frames:?}");
+		let missed = if before.is_empty() {
+			Event::Checkpoint {
+				index: 0,
+				records: vec![json!("A"), json!("X"), json!("B")],
+			}
+		} else {
+			Event::Checkpoint {
+				index: 1,
+				records: vec![json!("X"), json!("B")],
+			}
+		};
+		assert_eq!(
+			drain(&mut consumer),
+			[
+				missed,
+				Event::Push {
+					index: 3,
+					value: json!("C")
+				}
+			],
+			"{frames:?}"
+		);
 		assert_eq!(consumer.range(), 0..4);
 		// The refusal never ends the reader: only the track does.
 		assert!(matches!(
@@ -322,7 +332,7 @@ fn a_record_of_the_wrong_type_is_an_error() {
 			.produce()
 			.create_track("test", timed())
 			.unwrap();
-		let mut consumer = Consumer::<u64>::new(track.subscribe(None), consumer::Config::default());
+		let mut consumer = Consumer::<u64>::new(track.consume(), consumer::Config::default());
 		let frame = |payload: &str| {
 			Frame::new(
 				moq_net::Timestamp::ZERO,

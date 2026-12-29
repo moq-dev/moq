@@ -26,19 +26,36 @@ import moq
 
 
 async def main() -> int:
-    server = moq.MoqServer(moq.MoqServerConfig(bind="127.0.0.1:0", tls=moq.MoqServerTls(generate=["localhost"])))
+    server = await moq.MoqServer.listen(
+        moq.MoqServerConfig(
+            bind="127.0.0.1:0",
+            tls=moq.MoqServerTls.GENERATE(hostnames=["localhost"]),
+            quic=moq.MoqQuicConfig(idle_timeout=moq.MoqBound.DEFAULT()),
+            origins=moq.MoqSessionOrigins.SEPARATE(),
+        )
+    )
 
-    addr = await server.listen()
+    addr = server.local_addr()
     print(f"server bound on {addr}")
 
     async def accept_one() -> moq.MoqSession:
         request = await server.accept()
         assert request is not None, "server.accept() returned None"
-        return await request.accept()
+        return await request.accept(moq.MoqSessionOrigins.SEPARATE())
 
     accept_task = asyncio.create_task(accept_one())
 
-    client = moq.MoqClient(moq.MoqClientConfig(bind="127.0.0.1:0", tls=moq.MoqClientTls(insecure=True)))
+    client = moq.MoqClient(
+        moq.MoqClientConfig(
+            bind="127.0.0.1:0",
+            tls=moq.MoqClientTls(trust=moq.MoqClientTrust.FINGERPRINTS(hashes=server.cert_fingerprints())),
+            websocket=moq.MoqWebSocketConfig.ENABLED(delay=None),
+            timeout=moq.MoqBound.DEFAULT(),
+            quic=moq.MoqQuicConfig(idle_timeout=moq.MoqBound.DEFAULT()),
+            mode=moq.MoqReconnectMode.ONCE(),
+            origins=moq.MoqSessionOrigins.SEPARATE(),
+        )
+    )
 
     client_session = await client.connect(f"https://{addr}")
     server_session = await accept_task

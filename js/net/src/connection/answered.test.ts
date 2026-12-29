@@ -68,7 +68,7 @@ function closing(refused: string, release: Promise<void>) {
 }
 
 function loop(versions: string[], tokens: Signal<readonly string[]>) {
-	return new Reload({ url: URL_, versions, websocket: { enabled: false }, tokens, backoff: DELAY });
+	return new Reload({ url: URL_, versions, websocket: false, tokens, backoff: DELAY });
 }
 
 /** Whether `promise` rejected with a session close of `code`, once everything pending has run. */
@@ -176,7 +176,7 @@ test("a credential in the URL is judged for each dial like a token", async () =>
 	const reload = new Reload({
 		url: URL_,
 		versions: ["moq-lite-07"],
-		websocket: { enabled: false },
+		websocket: false,
 		tokens,
 		urlAuth: true,
 		backoff: DELAY,
@@ -340,7 +340,7 @@ test("a connection answers once its loop ends with the abort's error", async () 
 	const connection = new Connection({
 		url: URL_,
 		versions: ["moq-lite-07"],
-		websocket: { enabled: false },
+		websocket: false,
 		tokens,
 		backoff: DELAY,
 	});
@@ -464,7 +464,7 @@ test("a connection's token watch follows its loop", async () => {
 	const connection = new Connection({
 		url: URL_,
 		versions: ["moq-lite-07"],
-		websocket: { enabled: false },
+		websocket: false,
 		tokens: ["connection", "alpha"],
 		backoff: DELAY,
 	});

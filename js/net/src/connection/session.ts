@@ -83,12 +83,8 @@ export interface Session {
 	 *
 	 * Throws for a path that cannot name a broadcast: one with a `*`, a `.` or `..` segment, or a
 	 * control character, or one longer or deeper than the wire allows.
-	 *
-	 * Every session `connect` and `accept` open has it. It is optional only so implementations of
-	 * this interface written against 0.22.x still compile; it becomes required at the next breaking
-	 * release.
 	 */
-	consumeBroadcast?(path: Path.Valid | string): Broadcast.Consumer;
+	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer;
 
 	/**
 	 * Snapshot the transport's counters, querying it fresh on each call.
@@ -126,6 +122,3 @@ export interface Session {
 	 */
 	readonly closed: GetPromise<Error | null>;
 }
-
-/** A session this library opened, which always consumes broadcasts directly. @internal */
-export type Opened = Session & Required<Pick<Session, "consumeBroadcast">>;

@@ -83,10 +83,11 @@ export function sourceTab(parent: Effect, publish: MoqPublish): HTMLElement {
 	const container = DOM.create("div", { className: "tab-body" });
 	container.appendChild(sourceGrid(parent, publish));
 
-	// Device selection only applies to the camera source.
+	// Device selection applies to camera and microphone sources.
 	const devices = DOM.create("div");
 	parent.run((effect) => {
-		if (effect.get(publish.controls.source) !== "camera") return;
+		const source = effect.get(publish.controls.source);
+		if (source !== "camera" && source !== "microphone") return;
 
 		const video = effect.get(publish.sources.video);
 		const audio = effect.get(publish.sources.audio);

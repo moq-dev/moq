@@ -2,8 +2,9 @@
 //!
 //! [`Broadcast`] picks which renditions of a broadcast to keep. It is purely
 //! additive: a default [`Broadcast`] selects *nothing*, and you opt a role in with
-//! [`video`](Broadcast::video) / [`audio`](Broadcast::audio). Within an opted-in
-//! role, an empty field matches everything; listing values keeps renditions matching
+//! [`video`](Broadcast::video) / [`audio`](Broadcast::audio). Text renditions are all kept
+//! unless narrowed with [`text`](Broadcast::text). Within an opted-in
+//! role, an empty field matches everything eligible for automatic selection; listing values keeps renditions matching
 //! any one of them (a union within a field, intersected across fields). Per the hang spec, a
 //! disabled rendition (catalog `enabled: false`) and one whose container `kind` this build does
 //! not recognize are never selected. Selection runs on every snapshot, so a rendition that
@@ -13,18 +14,19 @@
 //! a published catalog on the consume side (see [`catalog::Select`](crate::catalog::Select)),
 //! or choosing which tracks to publish on the import side.
 
-use hang::catalog::{AudioCodecKind, AudioConfig, VideoCodecKind, VideoConfig};
+use hang::catalog::{AudioCodecKind, AudioConfig, TextConfig, VideoCodecKind, VideoConfig};
 
-use crate::catalog::hang::{Catalog, CatalogExt, supported};
+use crate::catalog::hang::{Catalog, CatalogExt, supported, supported_text};
 
 /// Which renditions of a broadcast to keep.
 ///
-/// Defaults to selecting nothing. Opt a role in with [`video`](Self::video) /
-/// [`audio`](Self::audio); an unselected role is dropped entirely.
+/// Defaults to selecting no media. Opt a role in with [`video`](Self::video) /
+/// [`audio`](Self::audio); an unselected role is dropped entirely. Text is kept unless narrowed.
 #[derive(Clone, Debug, Default)]
 pub struct Broadcast {
 	video: Option<Video>,
 	audio: Option<Audio>,
+	text: Option<Text>,
 }
 
 impl Broadcast {
@@ -34,9 +36,15 @@ impl Broadcast {
 		self
 	}
 
-	/// Select audio, narrowed by `audio`. A default [`Audio`] keeps every audio rendition.
+	/// Select audio, narrowed by `audio`. A default [`Audio`] keeps automatically selectable audio.
 	pub fn audio(mut self, audio: Audio) -> Self {
 		self.audio = Some(audio);
+		self
+	}
+
+	/// Narrow text renditions by `text`; without it every text rendition in a readable container is kept.
+	pub fn text(mut self, text: Text) -> Self {
+		self.text = Some(text);
 		self
 	}
 
@@ -66,6 +74,12 @@ impl Broadcast {
 				.retain(|name, config| audio.matches(name, config)),
 			None => catalog.audio.renditions.clear(),
 		}
+		// Without criteria every text rendition is kept, save one in a container no exporter reads (CMAF or unknown).
+		let text = self.text.clone().unwrap_or_default();
+		catalog
+			.text
+			.renditions
+			.retain(|name, config| text.matches(name, config));
 	}
 }
 
@@ -97,11 +111,12 @@ impl Video {
 	}
 }
 
-/// Audio rendition criteria. An empty field matches every rendition.
+/// Audio rendition criteria. Without names, only automatic renditions match by default.
 #[derive(Clone, Debug, Default)]
 pub struct Audio {
 	name: Vec<String>,
 	codec: Vec<AudioCodecKind>,
+	include_opt_in: bool,
 }
 
 impl Audio {
@@ -117,11 +132,39 @@ impl Audio {
 		self
 	}
 
+	/// Include renditions whose catalog sets `autoselect: false`.
+	///
+	/// Automatic selection omits opt-in renditions by default. Explicit names always
+	/// include their named rendition, even when this toggle is not set.
+	pub fn include_opt_in(mut self, include: bool) -> Self {
+		self.include_opt_in = include;
+		self
+	}
+
 	fn matches(&self, name: &str, config: &AudioConfig) -> bool {
 		config.enabled
+			&& (config.autoselect || self.include_opt_in || !self.name.is_empty())
 			&& supported(name, &config.container)
 			&& (self.name.is_empty() || self.name.iter().any(|n| n == name))
 			&& (self.codec.is_empty() || self.codec.contains(&config.codec.kind()))
+	}
+}
+
+/// Text rendition criteria. An empty field matches every rendition.
+#[derive(Clone, Debug, Default)]
+pub struct Text {
+	name: Vec<String>,
+}
+
+impl Text {
+	/// Also accept the rendition with this exact name. Repeatable; empty = any name.
+	pub fn name(mut self, name: impl Into<String>) -> Self {
+		self.name.push(name.into());
+		self
+	}
+
+	fn matches(&self, name: &str, config: &TextConfig) -> bool {
+		supported_text(name, &config.container) && (self.name.is_empty() || self.name.iter().any(|n| n == name))
 	}
 }
 
@@ -186,6 +229,23 @@ mod tests {
 		Broadcast::default().retain(&mut catalog);
 		assert!(catalog.video.renditions.is_empty());
 		assert!(catalog.audio.renditions.is_empty());
+	}
+
+	#[test]
+	fn text_keeps_every_rendition_in_a_readable_container() {
+		let mut catalog = catalog(vec![], vec![]);
+		let known = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt);
+		let mut future = known.clone();
+		future.container = serde_json::from_value(serde_json::json!({ "kind": "future" })).unwrap();
+		let mut cmaf = known.clone();
+		cmaf.container = hang::catalog::Container::Cmaf {
+			init: bytes::Bytes::from_static(b"init"),
+		};
+		catalog.text.renditions.insert("en".into(), known);
+		catalog.text.renditions.insert("fr".into(), future);
+		catalog.text.renditions.insert("de".into(), cmaf);
+		Broadcast::default().retain(&mut catalog);
+		assert_eq!(catalog.text.renditions.keys().collect::<Vec<_>>(), ["en"]);
 	}
 
 	#[test]
@@ -255,6 +315,23 @@ mod tests {
 		selection.retain(&mut catalog);
 		assert_eq!(video_names(&catalog), vec!["lo"]);
 		assert!(catalog.audio.renditions.is_empty());
+	}
+
+	#[test]
+	fn automatic_audio_selection_skips_opt_in_but_names_can_select_it() {
+		let (name, mut opt_in) = opus("commentary");
+		opt_in.autoselect = false;
+		let original = catalog(vec![], vec![opus("primary"), (name, opt_in)]);
+		for (audio, names) in [
+			(Audio::default(), vec!["primary"]),
+			(Audio::default().codec(AudioCodecKind::Opus), vec!["primary"]),
+			(Audio::default().name("commentary"), vec!["commentary"]),
+			(Audio::default().include_opt_in(true), vec!["commentary", "primary"]),
+		] {
+			let mut snapshot = original.clone();
+			Broadcast::default().audio(audio).retain(&mut snapshot);
+			assert_eq!(audio_names(&snapshot), names);
+		}
 	}
 
 	#[test]

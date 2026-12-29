@@ -1,7 +1,12 @@
 //! The accept side of an endpoint: what to listen on and how to be trusted.
 //!
 //! [`Config`] describes the listeners (QUIC, plus optional `tcp`/`unix` qmux)
-//! and the served TLS identity. The dial side lives in [`crate::connect`].
+//! and the served TLS identity. [`Routing`] is apart from it: what a server sharing its
+//! address needs to keep each client's packets. The dial side lives in [`crate::connect`].
+
+mod routing;
+
+pub use routing::{Forward, LoadBalancer, Routing};
 
 /// A QUIC listen address.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -88,17 +93,11 @@ pub(crate) const DEFAULT_TIMEOUT: std::time::Duration = moq_net::server::DEFAULT
 ///
 /// Derives [`usage_rs::Args`], so flatten it into a binary's own parser with
 /// `#[usage(flatten)]`. The dial side is [`crate::connect::Config`].
-#[derive(usage_rs::Args, Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(usage_rs::Args, Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Config {
-	/// Declarative admission policy applied before a QUIC TLS handshake, for `moq-relay`'s
-	/// cluster listener via the private `_relay` feature.
-	#[cfg(any(feature = "_relay", test))]
-	#[usage(skip)]
-	#[serde(skip)]
-	pub pre_handshake: Option<PreHandshake>,
 	/// Listen for QUIC (UDP) on the given address. Defaults to `[::]:443`.
 	///
 	/// Text configuration accepts socket addresses and `host:port` names. Hostnames
@@ -113,7 +112,8 @@ pub struct Config {
 	#[usage(skip)]
 	pub(crate) listen: Option<String>,
 
-	/// QMux TCP listener (`--listen-tcp-bind`), plaintext unless `--listen-tcp-tls` is set.
+	/// QMux TCP listener (`--listen-tcp-bind`). When unset, TLS follows a configured
+	/// server identity. Set `listen.tcp.tls = false` for plaintext explicitly.
 	#[usage(flatten)]
 	#[serde(default)]
 	pub tcp: crate::tcp::Config,
@@ -154,25 +154,13 @@ pub struct Config {
 	)]
 	pub version: Vec<moq_net::Version>,
 
-	/// Offer the `ietf` extension on moq-lite-07 for moq-relay's own links via the private `_relay` feature.
-	#[cfg(feature = "_relay")]
+	/// Builds the generator for the connection IDs each QUIC endpoint issues, in place of the
+	/// default (shard-steered on a worker group, else keyed by the reset secret). Set by the
+	/// embedding binary, not configured; refused with [`Routing::lb`]'s `id`, which encodes its
+	/// own IDs.
 	#[usage(skip)]
 	#[serde(skip)]
-	pub ietf: bool,
-
-	/// Decline MoQ Solicit, acting as a moq-transport peer without it. Behind the
-	/// `test-support` feature: a test's door, not a setting.
-	#[cfg(feature = "test-support")]
-	#[usage(skip)]
-	#[serde(skip)]
-	pub decline_solicit: bool,
-
-	/// The implementation to advertise in SETUP, as space-separated `name/version`
-	/// product tokens. `None` advertises [`moq_net::IMPLEMENTATION`]; empty advertises
-	/// nothing. Set by the embedding binary, not configured.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub implementation: Option<String>,
+	pub cids: Option<crate::quic::Cids>,
 
 	/// Maximum time for one accepted connection to finish its handshake: the
 	/// QUIC, WebTransport, WebSocket, or qmux one, then the MoQ SETUP, whatever the
@@ -195,48 +183,16 @@ pub struct Config {
 	/// (`--listen-tls-*`).
 	#[usage(flatten)]
 	#[serde(default)]
-	pub tls: crate::tls::Listen,
-
-	/// IPv4 address advertised as the QUIC preferred_address.
-	///
-	/// Supporting clients (Chrome M131+) migrate to this address shortly after
-	/// the handshake completes; kuic's own client stays on the first. Typical use: handshake on an
-	/// anycast IP, steady-state on this host's unicast IP.
-	///
-	/// Honored by the QUIC backend. Accept-only, which is why it lives
-	/// here rather than in the shared QUIC settings.
-	#[usage(
-		name = "listen-preferred-v4",
-		long = "listen-preferred-v4",
-		env = "MOQ_LISTEN_PREFERRED_V4",
-		setting = "listen.preferred_v4"
-	)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub preferred_v4: Option<std::net::SocketAddrV4>,
-
-	/// IPv6 address advertised as the QUIC preferred_address. Like `--listen-preferred-v4`, for IPv6.
-	#[usage(
-		name = "listen-preferred-v6",
-		long = "listen-preferred-v6",
-		env = "MOQ_LISTEN_PREFERRED_V6",
-		setting = "listen.preferred_v6"
-	)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub preferred_v6: Option<std::net::SocketAddrV6>,
-
-	/// QUIC-LB connection-ID encoding (`[listen.lb]`).
-	#[usage(flatten)]
-	#[serde(default)]
-	pub lb: LoadBalancer,
+	pub tls: crate::tls::cli::Listen,
 
 	/// QUIC stateless resets (`--listen-reset-*`).
 	#[usage(flatten)]
 	#[serde(default)]
 	pub reset: Reset,
 
-	/// The released `--server-*` and `--listen-quic-lb-*` spellings and their env
-	/// vars, kept parsing but hidden. Never read as settings: [`Config::deprecated`]
-	/// names what replaced each one so a process can say so and stop.
+	/// The released `--server-*` spellings and their env vars, kept parsing but hidden.
+	/// Never read as settings: [`Config::deprecated`] names what replaced each one so a
+	/// process can say so and stop.
 	#[usage(flatten)]
 	#[serde(skip)]
 	pub(crate) legacy: Legacy,
@@ -252,19 +208,8 @@ pub struct Config {
 	pub(crate) quic: Option<crate::quic::Config>,
 }
 
-/// Bounds work that an untrusted QUIC source can hold before TLS completes.
-///
-/// Exposed via the private `_relay` feature for `moq-relay`'s cluster listener.
-#[cfg(any(feature = "_relay", test))]
-#[derive(Clone, Copy, Debug)]
-pub struct PreHandshake {
-	/// Maximum number of simultaneous pre-handshake connections from one source IPv4 address or
-	/// IPv6 /64 prefix.
-	pub max_per_source: std::num::NonZeroUsize,
-}
-
 /// QUIC stateless reset settings (`[listen.reset]`, `--listen-reset-*`).
-#[derive(usage_rs::Args, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(usage_rs::Args, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -287,14 +232,6 @@ pub struct Reset {
 	#[usage(value_hint = usage_rs::ValueHint::FilePath)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub secret: Option<std::path::PathBuf>,
-
-	/// The role of this listener among those configured with the same secret, or `None`
-	/// for the secret's own key. Exposed via the private `_relay` feature for
-	/// `moq-relay`'s cluster listener.
-	#[cfg(any(feature = "_relay", test))]
-	#[usage(skip)]
-	#[serde(skip)]
-	pub label: Option<String>,
 }
 
 impl std::fmt::Debug for Reset {
@@ -302,8 +239,6 @@ impl std::fmt::Debug for Reset {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		let mut s = f.debug_struct("Reset");
 		s.field("secret", &self.secret.as_deref().map(crate::secret::Redacted));
-		#[cfg(any(feature = "_relay", test))]
-		s.field("label", &self.label);
 		s.finish()
 	}
 }
@@ -319,35 +254,22 @@ pub struct Resolved {
 	pub bind: Option<Bind>,
 	/// The versions to accept, every one when none was configured.
 	pub versions: moq_net::Versions,
-	/// The implementation to advertise in SETUP, or the runtime's own when unset.
-	pub implementation: Option<String>,
 	/// The handshake deadline, from [`Config::resolved_timeout`].
 	pub timeout: Option<std::time::Duration>,
 	/// The served identity and the roots that authenticate mTLS clients.
 	pub tls: crate::tls::Listen,
-	/// The IPv4 QUIC preferred_address to advertise.
-	pub preferred_v4: Option<std::net::SocketAddrV4>,
-	/// The IPv6 QUIC preferred_address to advertise.
-	pub preferred_v6: Option<std::net::SocketAddrV6>,
-	/// The QUIC-LB connection-ID encoding.
-	pub lb: LoadBalancer,
+	/// The embedder's connection ID generators, from [`Config::cids`].
+	pub cids: Option<crate::quic::Cids>,
 	/// The file the stateless reset key is derived from.
 	pub reset_secret: Option<std::path::PathBuf>,
 }
 
-/// One server's socket in a complete `SO_REUSEPORT` group.
-///
-/// Crate-private on purpose: [`crate::worker::Workers`] is the only thing that
-/// forms a group here, and callers do not need its raw serving handles.
-pub(crate) use kuic_sock::shard::Socket;
-
-/// The released `--server-*` flags from before the accept side was named `listen`, and
-/// the `--listen-quic-lb-*` ones from before they joined their `[listen.lb]` table.
+/// The released `--server-*` flags from before the accept side was named `listen`.
 ///
 /// They carry their original env vars, which is why these are separate args rather
 /// than Usage aliases: an alias renames the flag but not the variable, and a relay
 /// deployed through the environment is the common case.
-#[derive(Clone, Debug, Default, usage_rs::Args)]
+#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub(crate) struct Legacy {
 	#[usage(name = "server-bind", long = "server-bind", env = "MOQ_SERVER_BIND", hide = true)]
@@ -360,54 +282,6 @@ pub(crate) struct Legacy {
 		hide = true
 	)]
 	version: Vec<moq_net::Version>,
-
-	#[usage(
-		name = "server-preferred-v4",
-		long = "server-preferred-v4",
-		env = "MOQ_SERVER_PREFERRED_V4",
-		hide = true
-	)]
-	preferred_v4: Option<std::net::SocketAddrV4>,
-
-	#[usage(
-		name = "server-preferred-v6",
-		long = "server-preferred-v6",
-		env = "MOQ_SERVER_PREFERRED_V6",
-		hide = true
-	)]
-	preferred_v6: Option<std::net::SocketAddrV6>,
-
-	#[usage(
-		name = "server-quic-lb-id",
-		long = "server-quic-lb-id",
-		env = "MOQ_SERVER_QUIC_LB_ID",
-		hide = true
-	)]
-	lb_id: Option<crate::quic::ServerId>,
-
-	#[usage(
-		name = "server-quic-lb-nonce",
-		long = "server-quic-lb-nonce",
-		env = "MOQ_SERVER_QUIC_LB_NONCE",
-		hide = true
-	)]
-	lb_nonce: Option<usize>,
-
-	#[usage(
-		name = "listen-quic-lb-id",
-		long = "listen-quic-lb-id",
-		env = "MOQ_LISTEN_QUIC_LB_ID",
-		hide = true
-	)]
-	quic_lb_id: Option<crate::quic::ServerId>,
-
-	#[usage(
-		name = "listen-quic-lb-nonce",
-		long = "listen-quic-lb-nonce",
-		env = "MOQ_LISTEN_QUIC_LB_NONCE",
-		hide = true
-	)]
-	quic_lb_nonce: Option<usize>,
 }
 
 impl Legacy {
@@ -422,48 +296,6 @@ impl Legacy {
 				"--server-version",
 				Some("MOQ_SERVER_VERSION"),
 				"--listen-version / MOQ_LISTEN_VERSION",
-			);
-		}
-		if self.preferred_v4.is_some() {
-			found.flag(
-				"--server-preferred-v4",
-				Some("MOQ_SERVER_PREFERRED_V4"),
-				"--listen-preferred-v4 / MOQ_LISTEN_PREFERRED_V4",
-			);
-		}
-		if self.preferred_v6.is_some() {
-			found.flag(
-				"--server-preferred-v6",
-				Some("MOQ_SERVER_PREFERRED_V6"),
-				"--listen-preferred-v6 / MOQ_LISTEN_PREFERRED_V6",
-			);
-		}
-		if self.lb_id.is_some() {
-			found.flag(
-				"--server-quic-lb-id",
-				Some("MOQ_SERVER_QUIC_LB_ID"),
-				"--listen-lb-id / MOQ_LISTEN_LB_ID",
-			);
-		}
-		if self.lb_nonce.is_some() {
-			found.flag(
-				"--server-quic-lb-nonce",
-				Some("MOQ_SERVER_QUIC_LB_NONCE"),
-				"--listen-lb-nonce / MOQ_LISTEN_LB_NONCE",
-			);
-		}
-		if self.quic_lb_id.is_some() {
-			found.flag(
-				"--listen-quic-lb-id",
-				Some("MOQ_LISTEN_QUIC_LB_ID"),
-				"--listen-lb-id / MOQ_LISTEN_LB_ID",
-			);
-		}
-		if self.quic_lb_nonce.is_some() {
-			found.flag(
-				"--listen-quic-lb-nonce",
-				Some("MOQ_LISTEN_QUIC_LB_NONCE"),
-				"--listen-lb-nonce / MOQ_LISTEN_LB_NONCE",
 			);
 		}
 		found
@@ -504,80 +336,28 @@ impl Config {
 				"--listen-unix-allow-* requires --listen-unix-bind",
 			));
 		}
-		if self.lb.nonce.is_some() && self.lb.id.is_none() {
-			return Err(crate::Error::NoBackend("--listen-lb-nonce requires --listen-lb-id"));
-		}
-		let forward = &self.lb.forward;
-		if forward.configured() {
-			let refused = [
-				(self.lb.id.is_none(), "--listen-lb-forward-* requires --listen-lb-id"),
-				(
-					forward.bind.is_none(),
-					"--listen-lb-forward-* requires --listen-lb-forward-bind",
-				),
-				(
-					forward.key.is_none(),
-					"--listen-lb-forward-bind requires --listen-lb-forward-key",
-				),
-				(
-					forward.peers.is_none(),
-					"--listen-lb-forward-bind requires --listen-lb-forward-peers",
-				),
-				(
-					forward.bind.is_some_and(|bind| bind.ip().is_unspecified()),
-					"--listen-lb-forward-bind needs a specific IP, which its peers list",
-				),
-			];
-			if let Some((_, reason)) = refused.into_iter().find(|(set, _)| *set) {
-				return Err(crate::Error::NoBackend(reason));
-			}
-		}
 		Ok(())
 	}
 
 	/// Refuse what only the QUIC listener reads, for a server that has none.
 	pub(crate) fn validate_stream_only(&self) -> crate::Result<()> {
 		let tcp_tls = self.tcp.tls == Some(true);
-		let identity = self.tls.identity.is_some();
+		let tcp_plaintext = self.tcp.bind.is_some() && self.tcp.tls == Some(false);
 
 		let refused = [
 			(
-				!tcp_tls && !self.tls.cert.is_empty(),
+				!tcp_tls && !tcp_plaintext && !self.tls.cert.is_empty(),
 				"--listen-tls-cert needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
 			(
-				!tcp_tls && !self.tls.key.is_empty(),
+				!tcp_tls && !tcp_plaintext && !self.tls.key.is_empty(),
 				"--listen-tls-key needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
 			(
-				!tcp_tls && !self.tls.generate.is_empty(),
+				!tcp_tls && !tcp_plaintext && !self.tls.generate.is_empty(),
 				"--listen-tls-generate needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
-			(
-				!tcp_tls && identity,
-				"tls.identity needs a TLS listener (--listen or --listen-tcp-tls)",
-			),
-			(
-				!tcp_tls && self.tls.provider.is_some(),
-				"tls.provider needs a TLS listener (--listen or --listen-tcp-tls)",
-			),
-			(
-				!tcp_tls && self.tls.resolver.is_some(),
-				"tls.resolver needs a TLS listener (--listen or --listen-tcp-tls)",
-			),
-			(
-				!tcp_tls && self.tls.reload.is_some(),
-				"tls.reload needs a TLS listener (--listen or --listen-tcp-tls)",
-			),
-			(
-				self.preferred_v4.is_some(),
-				"--listen-preferred-v4 needs a QUIC listener (--listen)",
-			),
-			(
-				self.preferred_v6.is_some(),
-				"--listen-preferred-v6 needs a QUIC listener (--listen)",
-			),
-			(self.lb.id.is_some(), "--listen-lb-id needs a QUIC listener (--listen)"),
+			(self.cids.is_some(), "listen.cids needs a QUIC listener (--listen)"),
 			(
 				self.reset.secret.is_some(),
 				"--listen-reset-secret needs a QUIC listener (--listen)",
@@ -617,21 +397,10 @@ impl Config {
 		let Self {
 			bind,
 			version: _,
-			// Offered by the moq-net server every listener accepts with, which no QUIC
-			// listener reads.
-			#[cfg(feature = "_relay")]
-				ietf: _,
-			#[cfg(feature = "test-support")]
-				decline_solicit: _,
-			implementation,
 			timeout: _,
 			tls,
-			preferred_v4,
-			preferred_v6,
-			lb,
-			reset: Reset {
-				secret: reset_secret, ..
-			},
+			cids,
+			reset: Reset { secret: reset_secret },
 			// Served by `Server` on the caller's runtime, never by a QUIC listener.
 			tcp: _,
 			#[cfg(unix)]
@@ -640,37 +409,15 @@ impl Config {
 			listen: _,
 			legacy: _,
 			quic: _,
-			#[cfg(any(feature = "_relay", test))]
-				pre_handshake: _,
 		} = self;
 
 		Ok(Resolved {
 			bind: bind.clone(),
 			versions: self.versions(),
-			implementation: implementation.clone(),
 			timeout: self.resolved_timeout()?,
-			tls: tls.clone(),
-			preferred_v4: *preferred_v4,
-			preferred_v6: *preferred_v6,
-			lb: lb.clone(),
+			tls: tls.clone().try_into()?,
+			cids: cids.clone(),
 			reset_secret: reset_secret.clone(),
-		})
-	}
-
-	/// Return the effective QUIC-LB connection-ID encoding.
-	pub(crate) fn load_balancer(&self) -> Option<crate::quic::LoadBalancer> {
-		let forward = &self.lb.forward;
-		self.lb.id.clone().map(|id| crate::quic::LoadBalancer {
-			id,
-			nonce: self.lb.nonce.unwrap_or(8),
-			forward: match (forward.bind, &forward.key, &forward.peers) {
-				(Some(bind), Some(key), Some(peers)) => Some(crate::quic::Forward {
-					bind,
-					key: key.clone(),
-					peers: peers.clone(),
-				}),
-				_ => None,
-			},
 		})
 	}
 }
@@ -685,11 +432,7 @@ mod tests {
 			secret: Some(key.clone().into()),
 			..Default::default()
 		};
-		let forward = Forward {
-			key: Some(key.clone().into()),
-			..Default::default()
-		};
-		assert!(!format!("{reset:?} {forward:?}").contains(&key));
+		assert!(!format!("{reset:?}").contains(&key));
 	}
 
 	use super::*;
@@ -744,7 +487,7 @@ mod tests {
 		Cli::parse_from(&args).unwrap().config
 	}
 
-	/// Every released `--server-*` and `--listen-quic-lb-*` spelling keeps parsing,
+	/// Every released `--server-*` spelling keeps parsing,
 	/// so the process can name its replacement rather than leave Usage reporting an
 	/// unexpected argument. None of them configure anything.
 	#[test]
@@ -755,16 +498,6 @@ mod tests {
 			"[::]:4443",
 			"--server-version",
 			"moq-lite-03",
-			"--server-preferred-v4",
-			"192.0.2.1:443",
-			"--server-quic-lb-id",
-			"ab",
-			"--server-quic-lb-nonce",
-			"8",
-			"--listen-quic-lb-id",
-			"cd",
-			"--listen-quic-lb-nonce",
-			"9",
 			"--server-tls-cert",
 			"/tmp/cert.pem",
 			"--server-tls-root",
@@ -772,9 +505,6 @@ mod tests {
 		]);
 		assert_eq!(config.bind, None);
 		assert!(config.version.is_empty());
-		assert_eq!(config.preferred_v4, None);
-		assert!(config.lb.id.is_none());
-		assert!(config.lb.nonce.is_none());
 		assert!(config.tls.cert.is_empty());
 		assert!(config.tls.root.is_empty());
 
@@ -782,11 +512,6 @@ mod tests {
 		for line in [
 			"--server-bind / MOQ_SERVER_BIND -> --listen / MOQ_LISTEN",
 			"--server-version / MOQ_SERVER_VERSION -> --listen-version / MOQ_LISTEN_VERSION",
-			"--server-preferred-v4 / MOQ_SERVER_PREFERRED_V4 -> --listen-preferred-v4 / MOQ_LISTEN_PREFERRED_V4",
-			"--server-quic-lb-id / MOQ_SERVER_QUIC_LB_ID -> --listen-lb-id / MOQ_LISTEN_LB_ID",
-			"--server-quic-lb-nonce / MOQ_SERVER_QUIC_LB_NONCE -> --listen-lb-nonce / MOQ_LISTEN_LB_NONCE",
-			"--listen-quic-lb-id / MOQ_LISTEN_QUIC_LB_ID -> --listen-lb-id / MOQ_LISTEN_LB_ID",
-			"--listen-quic-lb-nonce / MOQ_LISTEN_QUIC_LB_NONCE -> --listen-lb-nonce / MOQ_LISTEN_LB_NONCE",
 			"--tls-cert / MOQ_SERVER_TLS_CERT -> --listen-tls-cert / MOQ_LISTEN_TLS_CERT",
 			"--server-tls-root / MOQ_SERVER_TLS_ROOT -> --listen-tls-root / MOQ_LISTEN_TLS_ROOT",
 		] {
@@ -845,101 +570,30 @@ mod tests {
 		assert_eq!(addr.port(), 0);
 	}
 
-	#[test]
-	fn cli_load_balancer_survives_the_merge_round_trip() {
-		let config = config_from(["test", "--listen-lb-id", "ab", "--listen-lb-nonce", "9"]);
-		let encoded = toml::Value::try_from(config).expect("serialize");
-		let decoded: Config = encoded.try_into().expect("deserialize");
-		assert_eq!(
-			decoded.load_balancer(),
-			Some(crate::quic::LoadBalancer {
-				id: "ab".parse().unwrap(),
-				nonce: 9,
-				forward: None,
-			})
-		);
+	fn random_cids() -> crate::quic::Cids {
+		let generator = std::sync::Arc::new(crate::quic::RandomConnectionIdGenerator::default());
+		crate::quic::Cids::new(move |_, _| generator.clone())
 	}
 
-	#[test]
-	fn quic_lb_nonce_without_id_refuses_to_start() {
-		let config: Config = toml::from_str("[lb]\nnonce = 8").unwrap();
-		assert!(
-			matches!(config.validate(), Err(crate::Error::NoBackend(reason)) if reason.contains("requires --listen-lb-id"))
-		);
-	}
-
-	#[test]
-	fn removed_load_balancer_paths_are_refused() {
-		for body in [
-			"lb_id = \"ab\"",
-			"lb_nonce = 8",
-			"__cli_lb_id = \"ab\"",
-			"load_balancer = { id = \"ab\", nonce = 8 }",
-		] {
-			assert!(toml::from_str::<Config>(body).is_err(), "{body}");
-		}
-	}
-
-	/// Programmatic configuration keeps the QUIC-LB id and nonce paired.
-	#[test]
-	fn load_balancer_is_a_single_typed_value() {
-		assert_eq!(Config::default().load_balancer(), None);
-
-		let config: Config = toml::from_str(
-			r#"
-[lb]
-id = "ab"
-nonce = 8
-
-[lb.forward]
-bind = "10.0.0.1:4443"
-key = "forward.key"
-peers = "peers.toml"
-"#,
-		)
-		.unwrap();
-		assert_eq!(
-			config.load_balancer(),
-			Some(crate::quic::LoadBalancer {
-				id: "ab".parse().unwrap(),
-				nonce: 8,
-				forward: Some(crate::quic::Forward {
-					bind: "10.0.0.1:4443".parse().unwrap(),
-					key: "forward.key".into(),
-					peers: "peers.toml".into(),
-				}),
-			})
-		);
-	}
-
-	/// Forwarding needs a server ID and all three of its settings, and a bind its peers can name.
-	#[test]
-	fn quic_lb_forward_refuses_a_partial_config() {
-		let complete = "[lb]\nid = \"ab\"\n[lb.forward]\nbind = \"10.0.0.1:4443\"\nkey = \"k\"\npeers = \"p\"\n";
-		let config: Config = toml::from_str(complete).unwrap();
-		config.validate().expect("complete");
-
-		for (body, needle) in [
-			(complete.replace("id = \"ab\"\n", ""), "requires --listen-lb-id"),
-			(
-				complete.replace("bind = \"10.0.0.1:4443\"\n", ""),
-				"requires --listen-lb-forward-bind",
-			),
-			(
-				complete.replace("key = \"k\"\n", ""),
-				"requires --listen-lb-forward-key",
-			),
-			(
-				complete.replace("peers = \"p\"\n", ""),
-				"requires --listen-lb-forward-peers",
-			),
-			(complete.replace("10.0.0.1", "0.0.0.0"), "needs a specific IP"),
-		] {
-			let config: Config = toml::from_str(&body).unwrap();
-			match config.validate() {
-				Err(crate::Error::NoBackend(reason)) => assert!(reason.contains(needle), "{body}: {reason}"),
-				other => panic!("{body}: {other:?}"),
+	/// One source owns connection IDs: an embedder's generator beside a QUIC-LB server ID is
+	/// refused rather than either silently winning.
+	#[tokio::test]
+	async fn cids_with_a_quic_lb_id_refuses_to_start() {
+		let with_cids = |cids| {
+			let mut config = crate::server::Config::default();
+			config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+			config.listen.tls.generate = vec!["localhost".into()];
+			config.listen.cids = cids;
+			config.routing.lb.id = Some("ab".parse().unwrap());
+			config.init()
+		};
+		with_cids(None).expect("QUIC-LB alone");
+		match with_cids(Some(random_cids())) {
+			Err(crate::Error::NoBackend(reason)) => {
+				assert!(reason.contains("listen.cids cannot be combined"), "{reason}")
 			}
+			Err(err) => panic!("{err}"),
+			Ok(_) => panic!("listen.cids was combined with a QUIC-LB server ID"),
 		}
 	}
 
@@ -956,8 +610,8 @@ peers = "peers.toml"
 		assert!(server.local_addr().is_none());
 	}
 
-	/// A stream-only server refuses each setting only QUIC reads rather than
-	/// ignoring it, and accepts them once QUIC lives elsewhere.
+	/// A stream-only server refuses a setting only QUIC reads rather than
+	/// ignoring it, and accepts it once QUIC lives elsewhere.
 	#[tokio::test]
 	async fn stream_only_refuses_quic_settings() {
 		let stream_only = || Config {
@@ -968,35 +622,9 @@ peers = "peers.toml"
 			..Default::default()
 		};
 		type Set = fn(&mut Config);
-		let cases: [(&str, Set); 10] = [
-			("tls.provider", |c| c.tls.provider = Some(crate::crypto::provider())),
-			("--listen-tls-cert", |c| c.tls.cert = vec!["cert.pem".into()]),
-			("--listen-tls-key", |c| c.tls.key = vec!["key.pem".into()]),
-			("--listen-tls-generate", |c| c.tls.generate = vec!["localhost".into()]),
-			("tls.reload", |c| {
-				c.tls.reload = Some(crate::tls::ReloadTrigger::default())
-			}),
-			("tls.resolver", |c| {
-				#[derive(Debug)]
-				struct NoCert;
-				impl rustls::server::ResolvesServerCert for NoCert {
-					fn resolve(
-						&self,
-						_: rustls::server::ClientHello<'_>,
-					) -> Option<std::sync::Arc<rustls::sign::CertifiedKey>> {
-						None
-					}
-				}
-				c.tls.resolver = Some(std::sync::Arc::new(NoCert));
-			}),
-			("--listen-preferred-v4", |c| {
-				c.preferred_v4 = Some("192.0.2.1:443".parse().unwrap())
-			}),
-			("--listen-preferred-v6", |c| {
-				c.preferred_v6 = Some("[2001:db8::1]:443".parse().unwrap())
-			}),
-			("--listen-lb-id", |c| c.lb.id = Some("ab".parse().unwrap())),
+		let cases: [(&str, Set); 2] = [
 			("--listen-reset-secret", |c| c.reset.secret = Some("reset.key".into())),
+			("listen.cids", |c| c.cids = Some(random_cids())),
 		];
 		for (name, set) in cases {
 			let mut config = stream_only();
@@ -1009,11 +637,17 @@ peers = "peers.toml"
 			config.init_streams().expect("streams beside worker-owned QUIC");
 		}
 
-		// `tls://` serves the certificate.
+		// An unset flag defaults to `tls://` when the listener has an identity.
 		let mut config = stream_only();
-		config.tcp.tls = Some(true);
 		config.tls.generate = vec!["localhost".into()];
-		config.init(Default::default()).expect("a TLS stream listener");
+		config
+			.clone()
+			.init(Default::default())
+			.expect("TLS defaults on for a stream listener");
+
+		// An explicit false keeps the same listener plaintext.
+		config.tcp.tls = Some(false);
+		config.init(Default::default()).expect("explicit plaintext opt-out");
 	}
 
 	/// A Unix allowlist without the Unix listener it gates is refused.
@@ -1088,106 +722,4 @@ mod duration_tests {
 		|c: &Config| c.resolved_timeout().map_err(|_| ()),
 		|value: std::time::Duration| if value.is_zero() { Err(()) } else { Ok(Some(value)) }
 	);
-}
-
-/// QUIC-LB settings for a listener, unset until a server ID is supplied.
-#[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct LoadBalancer {
-	/// Server ID to embed in connection IDs for QUIC-LB compatibility.
-	/// If set, connection IDs will be derived semi-deterministically.
-	#[usage(
-		name = "listen-lb-id",
-		long = "listen-lb-id",
-		env = "MOQ_LISTEN_LB_ID",
-		setting = "listen.lb.id"
-	)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub id: Option<crate::quic::ServerId>,
-
-	/// Number of random nonce bytes in QUIC-LB connection IDs.
-	/// Must be at least 4, and server_id + nonce + 1 must not exceed 20.
-	#[usage(
-		name = "listen-lb-nonce",
-		long = "listen-lb-nonce",
-		env = "MOQ_LISTEN_LB_NONCE",
-		setting = "listen.lb.nonce",
-		requires = "--listen-lb-id"
-	)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub nonce: Option<usize>,
-
-	/// Forwarding to the other servers behind this one's address (`[listen.lb.forward]`).
-	#[usage(flatten)]
-	#[serde(default)]
-	pub forward: Forward,
-}
-
-/// QUIC-LB forwarding (`[listen.lb.forward]`, `--listen-lb-forward-*`).
-///
-/// Behind an anycast address or a load-balanced VIP, a route change or a rebalance can land an
-/// established connection's packets on another server. With forwarding, that server hands each
-/// packet whose connection ID names another server to the owner, which processes it as if the
-/// client had sent it there and keeps replying from the shared address. Only packets after the
-/// handshake are forwarded, so the front end must still keep a handshake on one server.
-#[derive(Clone, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct Forward {
-	/// The UDP address this server receives forwards on, and the one its peers name it by.
-	/// Needs a specific IP, since a forward is accepted only from a peer's listed address.
-	#[usage(
-		name = "listen-lb-forward-bind",
-		long = "listen-lb-forward-bind",
-		env = "MOQ_LISTEN_LB_FORWARD_BIND",
-		setting = "listen.lb.forward.bind"
-	)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub bind: Option<std::net::SocketAddr>,
-
-	/// A file holding the key every server forwarding to this one shares, as 64 hexadecimal
-	/// characters (`openssl rand -hex 32`). It authenticates each forward, which carries a
-	/// client address the receiver would otherwise take on trust.
-	#[usage(
-		name = "listen-lb-forward-key",
-		long = "listen-lb-forward-key",
-		env = "MOQ_LISTEN_LB_FORWARD_KEY",
-		setting = "listen.lb.forward.key"
-	)]
-	#[usage(value_hint = usage_rs::ValueHint::FilePath)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub key: Option<std::path::PathBuf>,
-
-	/// A TOML file naming each server's forward address by its hex server ID, such as
-	/// `"02" = "10.0.0.2:4443"`. Reloaded when it changes, keeping the last valid map.
-	/// This server's own entry is skipped, so every server can share one file. A packet for
-	/// a server missing from it is dropped.
-	#[usage(
-		name = "listen-lb-forward-peers",
-		long = "listen-lb-forward-peers",
-		env = "MOQ_LISTEN_LB_FORWARD_PEERS",
-		setting = "listen.lb.forward.peers"
-	)]
-	#[usage(value_hint = usage_rs::ValueHint::FilePath)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub peers: Option<std::path::PathBuf>,
-}
-
-impl std::fmt::Debug for Forward {
-	/// Redact an inline key: the relay traces its whole resolved config.
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("Forward")
-			.field("bind", &self.bind)
-			.field("key", &self.key.as_deref().map(crate::secret::Redacted))
-			.field("peers", &self.peers)
-			.finish()
-	}
-}
-
-impl Forward {
-	/// Whether any forwarding setting is present.
-	pub(crate) fn configured(&self) -> bool {
-		self.bind.is_some() || self.key.is_some() || self.peers.is_some()
-	}
 }

@@ -3781,6 +3781,66 @@ test("a front names a queued verdict by the widened max age", async () => {
 	broadcast.close();
 });
 
+// A wire fetch asks again for a group whose live copy failed, whatever that copy's subscription said of
+// it, and settles on the OLD its own recovery brings back when the publisher never skipped it.
+test("a wire fetch settles on its recovery's OLD, not the lost live copy's", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: Duration.ZERO }));
+	hooks.receiveTrack(track);
+	using requests = track.requests();
+	const live = track.subscribe();
+	await settle();
+	hooks.startTrack(track, { start: 0n });
+	const failed = hooks.createEmpty(track, 1n);
+	failed.writeFrame(textFrame("failed", Timestamp.fromMillis(1)));
+	await settle();
+	hooks.abortGroup(failed, new StreamError(StreamCode.Old));
+	hooks.dropTrackGroups(track, 1n, 2n, staleHole(0));
+	const next = hooks.createEmpty(track, 4000n);
+	next.writeFrame(textFrame("next", Timestamp.fromMillis(4000)));
+	next.finish();
+	await settle();
+
+	const reader = track.subscribe({ ranges: [{ start: 1n, end: 1n }] });
+	hooks.fetches(reader, true);
+	await settle();
+	expect(hooks.tryDrop(reader)).toBeUndefined();
+	const reading = reader.recvGroup();
+	reading.catch(() => {});
+	const fill = defined(await requests.requestedFill());
+	expect(fill).toMatchObject({ start: 1n, end: 2n });
+	expect(hooks.tryDrop(reader)).toBeUndefined();
+	// As a recovery's SUBSCRIBE_OLD lands: recorded on the copy, then refused to the fill.
+	hooks.dropTrackGroups(track, 1n, 2n, staleHole(1000));
+	fill.refuseGroups(1n, 2n, new StreamError(StreamCode.Old));
+	await settle();
+	expect(hooks.tryDrop(reader)).toMatchObject({ start: 1n, end: 2n, reason: "old" });
+	reader.close();
+	live.close();
+	broadcast.close();
+});
+
+// A live reader keeps the complete OLD verdict even when the run spans a failed live copy.
+test("a live reader preserves a received OLD run", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: Duration.ZERO }));
+	hooks.receiveTrack(track);
+	const reader = track.subscribe({
+		ranges: [{ start: { live: { min: null, max: Duration.millis(1000) } } }],
+	});
+	await settle();
+	hooks.startTrack(track, { start: 0n });
+	const failed = hooks.createEmpty(track, 1n);
+	failed.writeFrame(textFrame("failed", Timestamp.fromMillis(1)));
+	await settle();
+	hooks.abortGroup(failed, new StreamError(StreamCode.Cancel));
+	hooks.dropTrackGroups(track, 0n, 3n, staleHole(1000));
+	await settle();
+	expect(hooks.tryDrop(reader)).toMatchObject({ start: 0n, end: 3n, maxAge: 1000 });
+	reader.close();
+	broadcast.close();
+});
+
 // A copy whose source has yet to say where its feed starts serves each lite-07 group as it lands,
 // rather than hold the first one and the cursor behind it until the source answers. Mirrors the
 // Rust `lite07_serves_groups_before_the_source_says_where_its_feed_starts`.

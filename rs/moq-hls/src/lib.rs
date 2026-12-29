@@ -1,25 +1,26 @@
-//! HLS and DASH <-> MoQ gateway.
+//! HLS <-> MoQ gateway.
 //!
 //! Bridges HLS and [`moq_net`] broadcasts in both directions, mirroring the
 //! WHIP/WHEP split in `moq-webrtc`:
 //!
 //! - [`import`] pulls a remote HLS master/media playlist and publishes its CMAF
 //!   segments into MoQ (an HTTP *client* that *publishes*).
-//! - [`server`] serves HLS playlists, DASH manifests, and CMAF segments over
+//! - [`server`] serves HLS playlists and CMAF segments over
 //!   HTTP for MoQ broadcasts (an HTTP *server*). It indexes timed audio and fixed-geometry
 //!   avc1/hvc1 video from track metadata and fetches media for requested segments. See
-//!   [`export`] for containers that need payloads and when the index probes a group.
+//!   [`export`] for containers that need payloads and how a pause is told from media.
 //!   Until the catalog declares `sync.interval`, unless
 //!   [`export::Config::fallback_interval`] supplies one, a non-lazy server also holds
 //!   metadata subscriptions on its video and audio tracks, so an
 //!   on-demand publisher produces the media its interval is measured from.
-//!   It serves every request; gate access by layering your own middleware onto
+//!   Run the [`export::Driver`] returned by [`Server::new`](server::Server::new) alongside requests.
+//!   The server answers every request. Gate access by layering your own middleware onto
 //!   [`Server::router`](server::Server::router), or parse and authorize each request
 //!   yourself and answer it with [`Server::respond`](server::Server::respond).
 //!
 //! All CMAF byte handling (import via [`moq_mux::container::fmp4::Import`],
 //! export via [`moq_mux::container::fmp4::Muxer`]) lives in `moq-mux`; this
-//! crate owns the HLS playlist and DASH manifest generation, the segment
+//! crate owns the HLS playlist generation, the segment
 //! grid, and the HTTP surface.
 //!
 //! [`import`] and [`export`] need no Cargo feature; the default `server` feature adds the HTTP server.
@@ -54,7 +55,7 @@ pub use server::Server;
 /// Embedders can include this ASCII string in a cache key, HTTP header, or query parameter
 /// to distinguish packagers during a rolling upgrade. Bump it whenever the same input can
 /// produce different playlist, init segment, or media segment bytes.
-pub const PACKAGING_VERSION: &str = "1";
+pub const PACKAGING_VERSION: &str = "2";
 
 /// Test helper: a [`moq_mux::Source`] for the broadcast at `path`, resolved through `origin`.
 #[cfg(test)]

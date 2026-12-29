@@ -33,7 +33,7 @@ window.subscribe = async (plan) => {
 		versions: [plan.version],
 		consume: origin,
 		// The browser's own stream cap is the point, and only WebTransport has one.
-		websocket: { enabled: false },
+		websocket: false,
 	});
 	const request = origin.request(Moq.Path.from(plan.broadcast));
 	const active = await request.broadcast();

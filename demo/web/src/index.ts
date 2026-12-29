@@ -39,7 +39,7 @@ import { bufferBars, formatBitrate, formatFps, graph, renderRows } from "./viz";
 export { MoqWatchSupport };
 
 // Injected by Vite (see justfile). Defaults to the local relay.
-const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443";
+const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443/demo";
 
 const $ = <T extends HTMLElement>(id: string): T => {
 	const el = document.getElementById(id);
@@ -575,7 +575,7 @@ ui.run((effect) => {
 
 	const consumer = new Json.Snapshot.Consumer<unknown>({
 		track: broadcast.track(trackName),
-		priority: Hang.Catalog.PRIORITY.catalog,
+		subscription: { ranges: [{ start: { live: { min: null } }, priority: Hang.Catalog.PRIORITY.catalog }] },
 	});
 	effect.cleanup(() => consumer.close());
 

@@ -25,7 +25,8 @@ function pick(publish: MoqPublish, source: SourceType) {
 
 function sourcePicker(parent: Effect, publish: MoqPublish): HTMLElement {
 	const picker = DOM.create("div", { className: "picker" });
-	const error = parent.get(publish.cameraError);
+	// Not `out.error`, which also reports failures that say nothing about the camera.
+	const error = parent.get(publish.startupError);
 	const title = error?.name === "NotFoundError" ? "No camera found" : "Camera unavailable";
 	picker.appendChild(
 		DOM.create(

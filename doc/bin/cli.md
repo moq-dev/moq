@@ -13,14 +13,15 @@ description: All-in-one CLI media router for publishing, playing, converting, tr
 | --- | --- |
 | <a id="import"></a><a id="raw-files"></a>[`import`](/bin/cli/import) | Publish containers or elementary streams from stdin (e.g., FFmpeg), raw Y4M and WAV files, an RTSP camera, or a generated test pattern. |
 | <a id="capture"></a>[`import capture`, `devices`](/bin/cli/capture) | Capture a camera, display, window, or app with its audio and encode natively (`capture` feature). |
-| <a id="export"></a><a id="retention-and-latency"></a>[`export`, `repair mp4`](/bin/cli/export) | Write a broadcast to stdout as fMP4, MKV, TS, FLV, H.264, or H.265, or to a crash-safe MP4 recording. |
-| `import` and `export` for [RTMP](/bin/rtmp), [SRT](/bin/srt), [WebRTC](/bin/webrtc), and [HLS](/bin/hls) | Bridge legacy push and pull protocols into and out of MoQ. |
+| <a id="export"></a><a id="retention-and-latency"></a>[`export`, `repair mp4`](/bin/cli/export) | Write a broadcast to stdout as fMP4, MKV, TS, FLV, H.264, or H.265, to a crash-safe MP4 recording, or its text as WebVTT or SubRip. |
+| `import` and `export` for [RTMP](/bin/rtmp), [SRT](/bin/srt), [RTSP](/bin/rtsp) (`import` only), [WebRTC](/bin/webrtc), and [HLS](/bin/hls) | Bridge legacy push and pull protocols into and out of MoQ. |
 | <a id="play"></a>[`play`](/bin/cli/play) | Play in a terminal, into Y4M and WAV files, or in a native window with sound (`play` feature). |
 | <a id="transcode"></a>[`transcode`](/bin/cli/transcode) | Publish an on-demand ABR rendition ladder beside a broadcast. |
 | <a id="archive"></a>[`export archive`, `import archive`](/bin/cli/archive) | Record broadcasts to S3, GCS, Azure, or disk, and serve the recordings. |
-| <a id="announced"></a><a id="fetch"></a>[`announced`, `fetch`](/bin/cli/inspect) | Inspect live broadcasts, catalogs, and groups. |
+| <a id="announced"></a><a id="fetch"></a>[`announced`, `fetch`](/bin/inspect) | Inspect live broadcasts, catalogs, and groups. |
 | <a id="reports-and-feedback"></a>[`export report`, `export health`, `export echo`](/bin/cli/reports) | Publish per-rendition stats and collect viewer feedback. |
 | <a id="auth"></a>[`auth`](/bin/cli/auth) | Generate keys, sign and verify JWTs, run `moq auth serve`, and manage relay sessions. |
+| `completion` | Print or install shell completion scripts (`bash`, `elvish`, `fish`, `nu`, `powershell`, `zsh`). |
 
 ## Grammar
 
@@ -28,11 +29,13 @@ description: All-in-one CLI media router for publishing, playing, converting, tr
 moq <MoQ connection/listen flags> <verb> [options]
 ```
 
-The MoQ side comes first (`--connect <url>`, `--connect-token <jwt>`, `--broadcast <name>`, or `--listen`). Run `moq <verb> --help` for every flag.
+The MoQ side comes first (`--connect <url>`, `--connect-token <jwt>`, `--broadcast <name>`, or `--listen`). Run `moq <verb> --help` for every flag. A bare boolean flag such as `--listen-tcp-tls` turns it on, and `=false` turns one off, as in `--quic-gso=false`.
 
-`--listen` serves QUIC on UDP and WebSocket fallback on TCP. With `--listen-tls-cert` and `--listen-tls-key`, clients use HTTPS and `wss://`. With `--listen-tls-generate`, clients can fetch `/certificate.sha256` over HTTP to pin the QUIC certificate or connect over `ws://`. Port 0 allocates each port independently. Look for the MoQ address in the first `listening` line and the web address under `kind="http"` or `kind="https"`.
+`--listen` serves QUIC on UDP and WebSocket fallback on TCP (and requires `--auth-url` or `--auth-public`). Add `--listen-tcp-bind` or `--listen-unix-bind` for QMux over TCP or Unix sockets. With `--listen-tls-cert` and `--listen-tls-key`, clients use HTTPS and `wss://`. With `--listen-tls-generate`, clients can fetch `/certificate.sha256` over HTTP to pin the QUIC certificate or connect over `ws://`. Port 0 allocates each port independently. Look for the MoQ address in the first `listening` line and the web address under `kind="http"` or `kind="https"`.
 
-`--listen-timeout` (default `30s`, `none` disables) bounds handshakes, admission, and stalled HTTP connections. `--drain-timeout` (default `10s`, `0s` closes immediately) controls GOAWAY shutdown drain. Encoders follow the lowest send estimate among the sessions they publish to so they back off for the most congested subscriber.
+`import`, `export`, and `play` all accept `--metrics <path>` to write a shared versioned NDJSON session summary (see [`moq play`](/bin/cli/play) for the schema).
+
+`--listen-timeout` (default `30s`, `none` disables) bounds handshakes, admission, and stalled HTTP connections. `--drain-timeout` (default `10s`, `0s` closes immediately) controls GOAWAY shutdown drain. Encoders follow the best connection among the viewers reading their media, so a slow viewer affects only itself and the bitrate drops once every viewer is slow. With `--connect` too, they follow the relay connection instead while anyone watches through the relay.
 
 ```bash
 # Publish a file via FFmpeg (no re-encoding)
@@ -63,10 +66,10 @@ Each run of `moq` mints a fresh random [publisher identity](/concept/moq-lite#pu
 
 ## Cluster
 
-`moq` accepts the same `--cluster-*` flags as `moq-relay`, including `--cluster-lan` for zero-config mDNS meshing on a local network:
+`moq` accepts the same `--cluster-*` flags as `moq-relay`, including `--cluster-lan` for zero-config mDNS meshing on a local network (keep `--cluster-lan-secret` for relays only; see [LAN discovery](/bin/relay/cluster#lan-discovery)):
 
 ```bash
-moq --cluster-lan --cluster-lan-secret /etc/moq/cluster.key import capture
+moq --cluster-lan import capture
 ```
 
 ## Debugging

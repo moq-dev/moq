@@ -43,10 +43,10 @@ pub enum Backend {
 	Auto,
 	/// Hardware only; error if none is available.
 	Hardware,
-	/// Software only (kodecs-h264, plus OpenH264 and libvpx when their features are enabled).
+	/// Software only: kodecs-h264 for H.264, plus libvpx for VP8 and VP9 when its feature is enabled.
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
-	/// `"nvdec"`, `"vaapi"`, `"v4l2"`, `"openh264"`, `"kodecs-h264"`, or `"vpx"`.
+	/// `"nvdec"`, `"vaapi"`, `"v4l2"`, `"kodecs-h264"`, or `"vpx"`.
 	Named(String),
 }
 
@@ -71,7 +71,7 @@ pub struct Config {
 	/// [`Output::Native`] normally hands back whatever the backend decoded into: a
 	/// `CVPixelBuffer` from VideoToolbox, a Direct3D11 texture from Media
 	/// Foundation, a CUDA buffer from NVDEC, a DMA-BUF from VAAPI, CPU I420 from
-	/// OpenH264. A consumer that draws imports those directly (`render::Renderer`),
+	/// kodecs-h264. A consumer that draws imports those directly (`render::Renderer`),
 	/// and a transcoder re-encodes them in place. [`Output::Cpu`] delivers every
 	/// picture as [`Surface::I420`](crate::Surface::I420): a backend that can
 	/// decode straight to system memory does, the rest download each picture.
@@ -99,6 +99,10 @@ pub struct Config {
 	/// which a driver whose format enumeration is wrong can defeat. Name the
 	/// encoder's device so a frame passes to it without a copy.
 	pub device: crate::Device,
+	/// Idle hardware decoders to reuse instead of creating one, and to keep this decoder
+	/// for once it closes. `None` (the default) creates and destroys a decoder per stream.
+	/// Only NVDEC pools; other backends ignore it.
+	pub pool: Option<super::Pool>,
 }
 
 impl Config {
@@ -700,8 +704,8 @@ mod tests {
 	#[cfg(feature = "openh264")]
 	fn openh264_round_trip() {
 		let decoder =
-			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("openh264 decoder");
-		round_trip(h264_software_encoder(gray_size()), decoder, "openh264");
+			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("software decoder");
+		round_trip(h264_software_encoder(gray_size()), decoder, "kodecs-h264");
 	}
 
 	#[test]
@@ -825,11 +829,30 @@ mod tests {
 		}
 	}
 
-	/// An Annex-B H.265 track exported to fMP4 and imported back is a CMAF hev1
-	/// track: length-prefixed samples, parameter sets in band. The decoder reads the
-	/// framing from the container and hands the backend start-coded NAL units.
+	/// An Annex-B H.265 track whose codec string determines its record exports to fMP4 as a CMAF
+	/// hev1 track: length-prefixed samples, parameter sets in band.
 	#[tokio::test(start_paused = true)]
 	async fn hev1_cmaf_round_trip_reaches_the_backend_as_annexb() {
+		let mut config = hev1_catalog(true);
+		let hang::catalog::VideoCodec::H265(h265) = &mut config.codec else {
+			unreachable!("an H.265 catalog")
+		};
+		// Only Main fixes the chroma and depth a record states. The framing never reads the SPS,
+		// which says Main 10.
+		h265.profile_idc = 1;
+		h265.profile_compatibility_flags = [0x60, 0, 0, 0];
+		cmaf_round_trip_reaches_the_backend_as_annexb(config, true).await;
+	}
+
+	/// One whose record is read from the stream exports as hvc1, its parameter sets in the init.
+	#[tokio::test(start_paused = true)]
+	async fn hvc1_cmaf_round_trip_reaches_the_backend_as_annexb() {
+		cmaf_round_trip_reaches_the_backend_as_annexb(hev1_catalog(true), false).await;
+	}
+
+	/// Export `config`'s track to fMP4 and import it back as CMAF, declared `in_band`. The decoder
+	/// reads the framing from the container and hands the backend start-coded NAL units.
+	async fn cmaf_round_trip_reaches_the_backend_as_annexb(mut config: hang::catalog::VideoConfig, in_band: bool) {
 		let (origin, driver) = moq_net::origin::Producer::new(Default::default());
 		tokio::spawn(moq_net::clock::run(driver));
 		let source = origin.route("test", Default::default()).unwrap();
@@ -840,7 +863,6 @@ mod tests {
 			.broadcast()
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let mut config = hev1_catalog(true);
 		config.coded_width = Some(64);
 		config.coded_height = Some(64);
 		source_catalog
@@ -884,7 +906,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H265(h265) = &config.codec else {
 			panic!("expected H.265, got {}", config.codec);
 		};
-		assert!(h265.in_band, "the export writes hev1");
+		assert_eq!(h265.in_band, in_band, "the export writes {}", config.codec);
 		assert!(matches!(config.container, hang::catalog::Container::Cmaf { .. }));
 
 		let track = subscriber
@@ -1387,18 +1409,17 @@ mod tests {
 	}
 
 	#[test]
-	#[cfg(any(feature = "openh264", all(target_os = "linux", feature = "vaapi")))]
 	fn candidates_check_the_declared_stream_before_device_probing() {
 		let mut catalog = probe_catalog();
 		let progressive = super::Decoder::candidates(&catalog);
 		catalog.interlaced = true;
 		let interlaced = super::Decoder::candidates(&catalog);
-		for name in ["openh264", "vaapi"] {
+		for name in ["kodecs-h264", "vaapi"] {
 			if progressive.contains(&name) {
 				assert!(!interlaced.contains(&name));
 			}
 		}
-		assert!(progressive.contains(&"openh264") || progressive.contains(&"vaapi"));
+		assert!(progressive.contains(&"kodecs-h264"));
 		catalog.interlaced = false;
 		catalog.codec = "avc3.f4001e".parse().unwrap();
 		assert!(!super::Decoder::candidates(&catalog).contains(&"vaapi"));
@@ -1440,7 +1461,7 @@ mod tests {
 		round_trip(h264_software_encoder(gray_size()), decoder, "videotoolbox");
 	}
 
-	/// With the OpenH264 fallback compiled in beside VideoToolbox, automatic
+	/// With the OpenH264 encoder compiled in beside VideoToolbox, automatic
 	/// selection opens VideoToolbox to encode and to decode. rs/moq-android-test
 	/// checks the same of MediaCodec on a device.
 	#[cfg(all(feature = "openh264", apple))]
@@ -1829,7 +1850,7 @@ mod tests {
 		// Back to pixels through the software decoder, so this leans on nothing the
 		// hardware path just did.
 		let mut decoder =
-			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("openh264 decoder");
+			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("software decoder");
 		let mut out = Vec::new();
 		for (i, encoded) in reencoded.iter().enumerate() {
 			out.extend(

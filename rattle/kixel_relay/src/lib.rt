@@ -1,0 +1,28 @@
+//! `kixel-net::route::relay`'s `Router`: the route rule every lite-07 session runs, as one node's state machine.
+//!
+//! kixel-net's own documentation says what the rule is and why. This has one owner and does no I/O: the caller feeds it
+//! what each neighbour sent, and drains its messages and the reader's events.
+//!
+//! Where kixel-net looks up what its own indexes promise is there, and panics without it, this goes on without. So it
+//! never panics, whatever the indexes hold.
+
+#![total]
+#![never_panics]
+
+mod backlog;
+mod claims;
+mod copies;
+mod index;
+mod peer;
+mod raised;
+mod reach;
+mod requests;
+mod router;
+mod routes;
+mod sessions;
+mod shown;
+mod stands;
+mod table;
+
+pub use reach::{Lead, Standing};
+pub use router::{Changes, Router, Way, debounce};

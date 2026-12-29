@@ -55,10 +55,6 @@ pub enum KeyError {
 	#[error("key does not support signing")]
 	SignUnsupported,
 
-	/// The key set has no key that can sign.
-	#[error("cannot find signing key")]
-	NoSigningKey,
-
 	/// The key set has no key with this `kid`.
 	#[error("cannot find key with kid {0}")]
 	KeyNotFound(String),
@@ -70,6 +66,15 @@ pub enum KeyError {
 	/// Two keys in one set share a `kid`, so which one verifies would depend on their order.
 	#[error("duplicate kid {0}")]
 	DuplicateKid(String),
+
+	/// A configured key file could not be read or parsed.
+	#[error("key file {path}: {reason}")]
+	InvalidFile {
+		/// The configured file path.
+		path: String,
+		/// The parse or filesystem reason.
+		reason: String,
+	},
 }
 
 /// Top-level error type for moq-auth.

@@ -1,0 +1,58 @@
+-- The bytes of what TRACKS is answered.
+
+from Prim.Native.Nat use ℕ
+from Rattle.moq_coding.specs use Fits, Form, IsText, prefixed, varint
+from Rattle.moq_lite08_wire.specs.Fields use IsScale
+from Rattle.moq_lite08_wire.specs.Info use IsDatagramsInfo, IsTrackInfo, datagrams_info, track_info
+from Rattle.moq_lite08_wire.types use tracks-Kind as Kind, tracks-Listed as Listed, tracks-TracksAnswer as TracksAnswer
+from std.List use List, [], ◌++◌
+
+abbrev pub kind_code : Kind → ℕ
+kind_code Kind.Groups = 0
+kind_code Kind.Datagrams = 1
+
+abbrev pub listed_kind : Listed → Kind
+listed_kind (Listed.Groups _) = Kind.Groups
+listed_kind (Listed.Datagrams _) = Kind.Datagrams
+
+abbrev pub listed : Form → Listed → List ℕ
+listed form (Listed.Groups it) = track_info form it
+listed form (Listed.Datagrams it) = datagrams_info form it
+
+abbrev pub IsListed : Form → Listed → Type 0
+IsListed form (Listed.Groups it) = IsTrackInfo form it
+IsListed form (Listed.Datagrams it) = IsDatagramsInfo form it
+
+abbrev pub KeepsListed : Listed → Type 0
+KeepsListed (Listed.Groups it) = IsScale it.scale
+KeepsListed (Listed.Datagrams it) = IsScale it.scale
+
+abbrev pub tracks_kind : TracksAnswer → ℕ
+tracks_kind (TracksAnswer.Add _ _) = 0
+tracks_kind (TracksAnswer.Remove _ _) = 1
+tracks_kind (TracksAnswer.Finish _ _) = 2
+tracks_kind TracksAnswer.Synced = 4
+tracks_kind TracksAnswer.Incomplete = 5
+
+abbrev pub tracks_answer : TracksAnswer → Form → List ℕ
+tracks_answer (TracksAnswer.Add name info) form =
+    varint form (kind_code (listed_kind info)) ++ (prefixed form name.now ++ listed form info)
+tracks_answer (TracksAnswer.Remove kind name) form = varint form (kind_code kind) ++ prefixed form name.now
+tracks_answer (TracksAnswer.Finish kind name) form = varint form (kind_code kind) ++ prefixed form name.now
+tracks_answer TracksAnswer.Synced form = []
+tracks_answer TracksAnswer.Incomplete form = []
+
+abbrev pub IsTracksAnswer : TracksAnswer → Form → Type 0
+IsTracksAnswer (TracksAnswer.Add name info) form =
+    Fits form (kind_code (listed_kind info)) × IsText form name.now × IsListed form info
+IsTracksAnswer (TracksAnswer.Remove kind name) form = Fits form (kind_code kind) × IsText form name.now
+IsTracksAnswer (TracksAnswer.Finish kind name) form = Fits form (kind_code kind) × IsText form name.now
+IsTracksAnswer TracksAnswer.Synced form = Unit {0}
+IsTracksAnswer TracksAnswer.Incomplete form = Unit {0}
+
+abbrev pub KeepsTracksAnswer : TracksAnswer → Type 0
+KeepsTracksAnswer (TracksAnswer.Add _ info) = KeepsListed info
+KeepsTracksAnswer (TracksAnswer.Remove _ _) = Unit {0}
+KeepsTracksAnswer (TracksAnswer.Finish _ _) = Unit {0}
+KeepsTracksAnswer TracksAnswer.Synced = Unit {0}
+KeepsTracksAnswer TracksAnswer.Incomplete = Unit {0}

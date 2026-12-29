@@ -1,9 +1,10 @@
 import * as z from "zod/mini";
+import type { Shape } from "../shape.ts";
 import { compareName, compareNumber } from "./compare.ts";
-import { ContainerSchema } from "./container.ts";
-import { hexSchema } from "./hex.ts";
-import { u8Schema, u53Schema } from "./integers.ts";
-import { RelativeBroadcastSchema } from "./path.ts";
+import { type Container, ContainerSchema } from "./container.ts";
+import { type Hex, hexSchema } from "./hex.ts";
+import { type U8, type U53, u8Schema, u53Schema } from "./integers.ts";
+import { type RelativeBroadcast, RelativeBroadcastSchema } from "./path.ts";
 import { codecNumber, countSchema, renditions } from "./section.ts";
 
 // av01.<profile>.<level><tier>.<bitDepth>, optionally followed by every one of .<monochrome>
@@ -89,23 +90,72 @@ export const ContentLightSchema = z.object({
  * Schema for the colour a rendition's pixels carry. The code points are ITU-T H.273's, which every
  * codec and container shares; an absent field was left unspecified by the source.
  */
-export const ColorSchema = z.object({
-	/** H.273 ColourPrimaries: 1 is BT.709, 9 is BT.2020. */
+export const ColorSchema: z.ZodMiniType<Color> = z.object({
 	primaries: z.optional(u8Schema),
-	/** H.273 TransferCharacteristics: 1 is BT.709, 16 is PQ, 18 is HLG. */
 	transfer: z.optional(u8Schema),
-	/** H.273 MatrixCoefficients: 0 is RGB, 1 is BT.709, 9 is BT.2020 non-constant luminance. */
 	matrix: z.optional(u8Schema),
-	/** The numeric range of the samples: studio swing, or every code used. */
 	range: z.optional(z.enum(["limited", "full"])),
-	/** The display the content was mastered on, as SMPTE ST 2086, luminance in cd/m². */
 	mastering: z.optional(MasteringSchema),
-	/** The content's light levels, as CTA-861.3. */
 	contentLight: z.optional(ContentLightSchema),
-});
+} satisfies Shape<Color>);
 
 /** The colour a rendition's pixels carry: H.273 code points plus static HDR metadata. */
-export type Color = z.infer<typeof ColorSchema>;
+export type Color = {
+	/** H.273 ColourPrimaries: 1 is BT.709, 9 is BT.2020. */
+	primaries?: U8 | undefined;
+	/** H.273 TransferCharacteristics: 1 is BT.709, 16 is PQ, 18 is HLG. */
+	transfer?: U8 | undefined;
+	/** H.273 MatrixCoefficients: 0 is RGB, 1 is BT.709, 9 is BT.2020 non-constant luminance. */
+	matrix?: U8 | undefined;
+	/** The numeric range of the samples: studio swing, or every code used. */
+	range?: "limited" | "full" | undefined;
+	/** The display the content was mastered on, as SMPTE ST 2086, luminance in cd/m². */
+	mastering?:
+		| {
+				/** The red primary. */
+				red: {
+					/** The x chromaticity coordinate. */
+					x: number;
+					/** The y chromaticity coordinate. */
+					y: number;
+				};
+				/** The green primary. */
+				green: {
+					/** The x chromaticity coordinate. */
+					x: number;
+					/** The y chromaticity coordinate. */
+					y: number;
+				};
+				/** The blue primary. */
+				blue: {
+					/** The x chromaticity coordinate. */
+					x: number;
+					/** The y chromaticity coordinate. */
+					y: number;
+				};
+				/** The white point. */
+				white: {
+					/** The x chromaticity coordinate. */
+					x: number;
+					/** The y chromaticity coordinate. */
+					y: number;
+				};
+				/** The display's maximum luminance, in cd/m². */
+				maxLuminance: number;
+				/** The display's minimum luminance, in cd/m². */
+				minLuminance: number;
+		  }
+		| undefined;
+	/** The content's light levels, as CTA-861.3. */
+	contentLight?:
+		| {
+				/** The maximum content light level, in cd/m²; zero means unknown. */
+				maxCll: number;
+				/** The maximum frame-average light level, in cd/m²; zero means unknown. */
+				maxFall: number;
+		  }
+		| undefined;
+};
 
 /** The projection kinds this build knows. */
 const KNOWN_PROJECTIONS = ["rectilinear", "equirectangular"];
@@ -116,25 +166,18 @@ const KNOWN_PROJECTIONS = ["rectilinear", "equirectangular"];
  * An unrecognized kind parses as `{ kind: "unknown", raw }` instead of throwing, and a consumer treats
  * it as absent. A recognized kind only parses through its own schema, so a malformed one throws.
  */
-export const ProjectionSchema = z.union([
+export const ProjectionSchema: z.ZodMiniType<Projection> = z.union([
 	z.discriminatedUnion("kind", [
 		z.object({
-			/** A flat picture. */
 			kind: z.literal("rectilinear"),
 		}),
 		z.object({
-			/**
-			 * Longitude linear across the width and latitude down the height, the full 180 degrees,
-			 * surrounding a viewer at its centre.
-			 */
 			kind: z.literal("equirectangular"),
-			/** The degrees of longitude the picture spans, centred straight ahead. Absent means 360; VR180 is 180. */
 			fov: z.optional(z.number().check(z.positive(), z.lte(360))),
 		}),
 	]),
 	z.pipe(
 		z.looseObject({
-			/** A projection kind this build doesn't know. */
 			kind: z.string().check(
 				z.refine((kind) => !KNOWN_PROJECTIONS.includes(kind), {
 					message: "recognized projection kind must match its own schema",
@@ -142,125 +185,85 @@ export const ProjectionSchema = z.union([
 			),
 		}),
 		z.transform((raw) => ({
-			/** A projection kind this build doesn't know; a consumer treats it as absent. */
 			kind: "unknown" as const,
-			/** The projection as received, kept so a republish preserves it. */
 			raw,
 		})),
 	),
 ]);
 
 /** How a rendition's picture maps onto the viewer's field of view. */
-export type Projection = z.infer<typeof ProjectionSchema>;
+export type Projection =
+	| {
+			/** A flat picture. */
+			kind: "rectilinear";
+	  }
+	| {
+			/**
+			 * Longitude linear across the width and latitude down the height, the full 180 degrees,
+			 * surrounding a viewer at its centre.
+			 */
+			kind: "equirectangular";
+			/** The degrees of longitude the picture spans, centred straight ahead. Absent means 360; VR180 is 180. */
+			fov?: number | undefined;
+	  }
+	| {
+			/** A projection kind this build doesn't know; a consumer treats it as absent. */
+			kind: "unknown";
+			/** The projection as received, kept so a republish preserves it. */
+			raw: {
+				[key: string]: unknown;
+				/** A projection kind this build doesn't know. */
+				kind: string;
+			};
+	  };
+
+/**
+ * A rendition's frame rate, which `encode` checks before dropping a zero.
+ *
+ * @internal
+ */
+export const FramerateSchema = z.optional(z.number().check(z.gte(0)));
 
 /** Schema for a single video rendition's decoder config. Mirrors WebCodecs VideoDecoderConfig. */
-export const VideoConfigSchema = z.object({
-	/**
-	 * Optional reference to another broadcast that publishes this track, expressed
-	 * relative to the broadcast that served this catalog (e.g. "./source").
-	 * If unset, the track lives in the same broadcast as the catalog.
-	 */
+export const VideoConfigSchema: z.ZodMiniType<VideoConfig> = z.object({
 	broadcast: z.optional(RelativeBroadcastSchema),
-	/**
-	 * The track's name in its broadcast, when it differs from this entry's ID (its key in the
-	 * catalog). Absent means the ID is the track name. Resolve it with `track`.
-	 */
 	track: z.optional(z.string()),
 
-	/** Human-readable rendition name for track pickers. */
 	label: z.optional(z.string()),
 
-	/** The WebCodecs codec string, as the [codec registry](https://w3c.github.io/webcodecs/codec_registry.html) defines it. */
 	codec: z.string().check(z.refine(codecValid, "malformed codec string")),
 
-	/** The container format, used to decode the timestamp and more. */
 	container: ContainerSchema,
 
-	/**
-	 * The codec's decoder configuration record, hex-encoded, for codecs that have one. When present, a
-	 * decoder can be configured from the catalog alone; otherwise the configuration is repeated before each keyframe.
-	 */
 	description: z.optional(hexSchema),
 
-	/**
-	 * The largest width the track carries in pixels, fixed for its name. The picture resizes in
-	 * band at a keyframe below this ceiling and `codedHeight`'s, unless the description pins it.
-	 */
 	codedWidth: z.optional(countSchema),
-	/** The largest height the track carries in pixels, fixed for its name, as `codedWidth` bounds the width. */
 	codedHeight: z.optional(countSchema),
 
-	/**
-	 * The width term of the aspect ratio the whole picture is displayed at, as WebCodecs'
-	 * VideoDecoderConfig `displayAspectWidth`. Absent means the decoded picture's own shape.
-	 */
 	displayAspectWidth: z.optional(countSchema),
-	/** The height term of the display aspect ratio, as WebCodecs' `displayAspectHeight`. */
 	displayAspectHeight: z.optional(countSchema),
 
-	/** The colour the decoded pixels carry, so a renderer need not guess or reparse the bitstream. */
 	color: z.optional(ColorSchema),
 
-	/** How the picture maps onto the viewer's field of view. Absent means rectilinear. */
 	projection: z.optional(ProjectionSchema),
 
-	/**
-	 * How each eye's view is packed into the frame: "mono", "left-right" (left eye in the left
-	 * half), or "top-bottom" (left eye in the top half). Absent means mono. Typed as a plain string
-	 * so an unrecognized packing survives a republish; a consumer treats one as absent.
-	 */
 	stereo: z.optional(z.string()),
 
-	/** Each picture weaves two fields, so a renderer deinterlaces it. Absent means progressive. */
 	interlaced: z.optional(z.boolean()),
 
-	/** The maximum frame rate of the video in frames per second. */
-	framerate: z.optional(z.number().check(z.gte(0))),
+	framerate: FramerateSchema,
 
-	/**
-	 * The most frames that can precede a frame in decode order and follow it in presentation order,
-	 * as H.264 max_num_reorder_frames and HEVC sps_max_num_reorder_pics count them. 0 declares that
-	 * presentation order is decode order. Absent declares nothing: a consumer that authors decode
-	 * times infers them from the timestamps instead. Once declared, it holds for the track's life.
-	 */
 	reorder: z.optional(u8Schema),
 
 	// TODO: Support up to Number.MAX_SAFE_INTEGER
-	/** The maximum bitrate of the video in bits per second. */
 	bitrate: z.optional(u53Schema),
 
-	/**
-	 * Whether this rendition may be selected. When false, no frames are coming and a consumer
-	 * must not select it. Default: true, so publishers only write it when false.
-	 */
 	enabled: z.optional(z.boolean()),
 
-	/**
-	 * Higher is preferred: a player selects among the highest preference it can decode, then by
-	 * picture and bitrate within it. A compatibility transcode is -1 so only a player that can't
-	 * decode the source pulls it. A player with a viewport first keeps the renditions of its
-	 * orientation, so preference ranks within one: a publisher ranks its secondary orientation
-	 * lower, and a consumer without a viewport takes the main one. Default: 0, so publishers only
-	 * write it when nonzero.
-	 */
 	preference: z.optional(z.int32()),
 
-	/**
-	 * If true, the decoder will optimize for latency.
-	 * Default: true
-	 */
 	optimizeForLatency: z.optional(z.boolean()),
 
-	/**
-	 * The largest media span the publisher hands to the transport behind a frame's presentation
-	 * timestamp, in whole milliseconds rounded up: the reorder delay of a frame presented after
-	 * frames decoded behind it, or the span of a batch written together. The player's jitter buffer
-	 * should be at least this large. Absent when the publisher measured none.
-	 *
-	 * Measured from media timestamps alone, so a frame written in presentation order adds nothing,
-	 * whatever the frame rate; encoder latency and the network don't count. It only ever grows over
-	 * the life of a stream.
-	 */
 	jitter: z.optional(
 		z.pipe(
 			u53Schema,
@@ -268,20 +271,13 @@ export const VideoConfigSchema = z.object({
 		),
 	),
 
-	/**
-	 * How far this rendition's frames persistently trail what the broadcast's other renditions
-	 * already wrote: the least any frame trails within a window of a second or more, and the
-	 * largest of those windows, in whole milliseconds rounded up. A player holds `delay + jitter`
-	 * for it and never subtracts one rendition's `delay` from another's. Absent on a rendition that
-	 * trails nothing. It only ever grows over the life of a stream.
-	 */
 	delay: z.optional(
 		z.pipe(
 			u53Schema,
 			z.transform((value) => (value === 0 ? undefined : value)),
 		),
 	),
-});
+} satisfies Shape<VideoConfig>);
 
 /**
  * The size in pixels to render the video at.
@@ -299,34 +295,147 @@ export const DisplaySchema = z.object({
  * Schema for the catalog video section: renditions plus display size, rotation, and flip.
  * Renditions mirror WebCodecs VideoDecoderConfig (https://w3c.github.io/webcodecs/#video-decoder-config).
  */
-export const VideoSchema = z.object({
+export const VideoSchema: z.ZodMiniType<Video> = z.object({
+	renditions: renditions(VideoConfigSchema),
+
+	display: z.optional(DisplaySchema),
+
+	rotation: z.optional(z.number()),
+
+	flip: z.optional(z.boolean()),
+} satisfies Shape<Video>);
+
+/** The catalog video section. */
+export type Video = {
 	/**
 	 * A map of rendition ID (its track name unless the rendition sets `track`) to rendition configuration; a malformed rendition refuses the catalog.
 	 * This is not an array in order for it to work with JSON Merge Patch.
 	 */
-	renditions: renditions(VideoConfigSchema),
-
+	renditions: Record<string, VideoConfig>;
 	/**
 	 * Render the video at this size in pixels.
 	 * This is separate from the display aspect ratio because it does not require reinitialization.
 	 */
-	display: z.optional(DisplaySchema),
-
+	display?:
+		| {
+				/** The width in pixels. */
+				width: U53;
+				/** The height in pixels. */
+				height: U53;
+		  }
+		| undefined;
 	/**
 	 * The rotation of the video in degrees.
 	 * Default: 0
 	 */
-	rotation: z.optional(z.number()),
-
+	rotation?: number | undefined;
 	/**
 	 * If true, the decoder will flip the video horizontally
 	 * Default: false
 	 */
-	flip: z.optional(z.boolean()),
-});
+	flip?: boolean | undefined;
+};
 
 /** Decoder config for a single video rendition. */
-export type VideoConfig = z.infer<typeof VideoConfigSchema>;
+export type VideoConfig = {
+	/**
+	 * Optional reference to another broadcast that publishes this track, expressed
+	 * relative to the broadcast that served this catalog (e.g. "./source").
+	 * If unset, the track lives in the same broadcast as the catalog.
+	 */
+	broadcast?: RelativeBroadcast | undefined;
+	/**
+	 * The track's name in its broadcast, when it differs from this entry's ID (its key in the
+	 * catalog). Absent means the ID is the track name. Resolve it with `track`.
+	 */
+	track?: string | undefined;
+	/** Human-readable rendition name for track pickers. */
+	label?: string | undefined;
+	/** The WebCodecs codec string, as the [codec registry](https://w3c.github.io/webcodecs/codec_registry.html) defines it. */
+	codec: string;
+	/** The container format, used to decode the timestamp and more. */
+	container: Container;
+	/**
+	 * The codec's decoder configuration record, hex-encoded, for codecs that have one. When present, a
+	 * decoder can be configured from the catalog alone; otherwise the configuration is repeated before each keyframe.
+	 */
+	description?: Hex | undefined;
+	/**
+	 * The largest width the track carries in pixels, fixed for its name. The picture resizes in
+	 * band at a keyframe below this ceiling and `codedHeight`'s, unless the description pins it.
+	 */
+	codedWidth?: U53 | undefined;
+	/** The largest height the track carries in pixels, fixed for its name, as `codedWidth` bounds the width. */
+	codedHeight?: U53 | undefined;
+	/**
+	 * The width term of the aspect ratio the whole picture is displayed at, as WebCodecs'
+	 * VideoDecoderConfig `displayAspectWidth`. Absent means the decoded picture's own shape.
+	 */
+	displayAspectWidth?: U53 | undefined;
+	/** The height term of the display aspect ratio, as WebCodecs' `displayAspectHeight`. */
+	displayAspectHeight?: U53 | undefined;
+	/** The colour the decoded pixels carry, so a renderer need not guess or reparse the bitstream. */
+	color?: Color | undefined;
+	/** How the picture maps onto the viewer's field of view. Absent means rectilinear. */
+	projection?: Projection | undefined;
+	/**
+	 * How each eye's view is packed into the frame: "mono", "left-right" (left eye in the left
+	 * half), or "top-bottom" (left eye in the top half). Absent means mono. Typed as a plain string
+	 * so an unrecognized packing survives a republish; a consumer treats one as absent.
+	 */
+	stereo?: string | undefined;
+	/** Each picture weaves two fields, so a renderer deinterlaces it. Absent means progressive. */
+	interlaced?: boolean | undefined;
+	/** The maximum frame rate of the video in frames per second. */
+	framerate?: number | undefined;
+	/**
+	 * The most frames that can precede a frame in decode order and follow it in presentation order,
+	 * as H.264 max_num_reorder_frames and HEVC sps_max_num_reorder_pics count them. 0 declares that
+	 * presentation order is decode order. Absent declares nothing: a consumer that authors decode
+	 * times infers them from the timestamps instead. Once declared, it holds for the track's life.
+	 */
+	reorder?: U8 | undefined;
+	/** The maximum bitrate of the video in bits per second. */
+	bitrate?: U53 | undefined;
+	/**
+	 * Whether this rendition may be selected. When false, no frames are coming and a consumer
+	 * must not select it. Default: true, so publishers only write it when false.
+	 */
+	enabled?: boolean | undefined;
+	/**
+	 * Higher is preferred: a player selects among the highest preference it can decode, then by
+	 * picture and bitrate within it. A compatibility transcode is -1 so only a player that can't
+	 * decode the source pulls it. A player with a viewport first keeps the renditions of its
+	 * orientation, so preference ranks within one: a publisher ranks its secondary orientation
+	 * lower, and a consumer without a viewport takes the main one. Default: 0, so publishers only
+	 * write it when nonzero.
+	 */
+	preference?: number | undefined;
+	/**
+	 * If true, the decoder will optimize for latency.
+	 * Default: true
+	 */
+	optimizeForLatency?: boolean | undefined;
+	/**
+	 * The largest media span the publisher hands to the transport behind a frame's presentation
+	 * timestamp, in whole milliseconds rounded up: the reorder delay of a frame presented after
+	 * frames decoded behind it, or the span of a batch written together. The player's jitter buffer
+	 * should be at least this large. Absent when the publisher measured none.
+	 *
+	 * Measured from media timestamps alone, so a frame written in presentation order adds nothing,
+	 * whatever the frame rate; encoder latency and the network don't count. It only ever grows over
+	 * the life of a stream.
+	 */
+	jitter?: U53 | undefined;
+	/**
+	 * How far this rendition's frames persistently trail what the broadcast's other renditions
+	 * already wrote: the least any frame trails within a window of a second or more, and the
+	 * largest of those windows, in whole milliseconds rounded up. A player holds `delay + jitter`
+	 * for it and never subtracts one rendition's `delay` from another's. Absent on a rendition that
+	 * trails nothing. It only ever grows over the life of a stream.
+	 */
+	delay?: U53 | undefined;
+};
 
 /** The orientation of a `width` by `height` picture, or undefined when square. */
 export function orientationOf(width: number, height: number): "landscape" | "portrait" | undefined {
@@ -340,10 +449,7 @@ export function orientationOf(width: number, height: number): "landscape" | "por
  * section's display size when set, else the rendition's display aspect ratio or coded size, turned
  * by the section's rotation.
  */
-export function orientation(
-	section: z.infer<typeof VideoSchema>,
-	config: VideoConfig,
-): "landscape" | "portrait" | undefined {
+export function orientation(section: Video, config: VideoConfig): "landscape" | "portrait" | undefined {
 	if (section.display) return orientationOf(section.display.width, section.display.height);
 	const aspect = config.displayAspectWidth !== undefined && config.displayAspectHeight !== undefined;
 	const width = aspect ? config.displayAspectWidth : config.codedWidth;

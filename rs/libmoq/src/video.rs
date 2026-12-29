@@ -3,8 +3,8 @@
 //! The video counterpart to [`audio`](crate::audio): publish raw pictures as an
 //! encoded video track, and subscribe to one and hand back decoded raw frames,
 //! with the codec running inside the FFI boundary (VideoToolbox on macOS, Media
-//! Foundation on Windows, NVENC/NVDEC, VAAPI, and V4L2 on Linux, OpenH264 as the software
-//! fallback; no ffmpeg). Siblings to `moq_publish_media_*` /
+//! Foundation on Windows, NVENC/NVDEC, VAAPI, and V4L2 on Linux, with OpenH264 encode
+//! and kodecs-h264 decode as the software fallbacks; no ffmpeg). Siblings to `moq_publish_media_*` /
 //! `moq_consume_video`, which carry already-encoded frames for a caller that
 //! brings its own codec.
 //!
@@ -167,7 +167,7 @@ pub enum moq_video_decoder_backend {
 	MOQ_VIDEO_DECODER_BACKEND_AUTO = 0,
 	/// Require a hardware decoder.
 	MOQ_VIDEO_DECODER_BACKEND_HARDWARE = 1,
-	/// Require a software decoder, such as OpenH264 for H.264.
+	/// Require a software decoder, such as kodecs-h264 for H.264.
 	MOQ_VIDEO_DECODER_BACKEND_SOFTWARE = 2,
 	/// Require the backend named by [`moq_video_decoder_output::decoder`].
 	MOQ_VIDEO_DECODER_BACKEND_NAMED = 3,
@@ -211,10 +211,10 @@ pub struct moq_video_decoder_output {
 	pub surface: bool,
 	/// `moq_video_decoder_backend` discriminant. Zero selects automatically and may
 	/// pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Select SOFTWARE
-	/// to use OpenH264 for H.264. For surface output, AUTO and HARDWARE select
+	/// to use kodecs-h264 for H.264. For surface output, AUTO and HARDWARE select
 	/// VideoToolbox exclusively.
 	pub backend: u32,
-	/// UTF-8 backend name, read only for `MOQ_VIDEO_DECODER_BACKEND_NAMED`.
+	/// UTF-8 backend name, e.g. `"videotoolbox"`, `"nvdec"`, or `"kodecs-h264"`, read only for `MOQ_VIDEO_DECODER_BACKEND_NAMED`.
 	pub decoder: *const c_char,
 	/// The length in bytes of `decoder`.
 	pub decoder_len: usize,

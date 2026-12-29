@@ -397,9 +397,10 @@ async fn an_unreadable_object_lists_as_gaps() {
 	}
 }
 
-/// A group nothing can place, right before the object a finished recording lost, goes with it.
+/// Its timing alone lists a group, whatever its frame holds, right before the object a finished
+/// recording lost.
 #[tokio::test(start_paused = true)]
-async fn an_unplaceable_group_before_a_lost_end_lists_as_a_gap() {
+async fn an_empty_frame_before_a_lost_end_lists_by_its_timing() {
 	let config = moq_archive::producer::Config::default().with_duration(Duration::from_secs(8));
 	let recording = Recording::with_config(avc_catalog(), config).await;
 	let counting = recording.counting.clone();
@@ -425,7 +426,7 @@ async fn an_unplaceable_group_before_a_lost_end_lists_as_a_gap() {
 	let replay = Replay::open(&store, CACHE).await;
 	let body = replay.vod("360p", ..).await.unwrap();
 	assert!(complete(&body), "{body}");
-	let expected: Vec<_> = (0..20).map(|n| (n, n >= 15)).collect();
+	let expected: Vec<_> = (0..20).map(|n| (n, n >= 16)).collect();
 	assert_eq!(numbers(&listed(&body)), expected, "{body}");
 }
 
@@ -892,7 +893,7 @@ async fn the_catalog_a_recording_ends_with_hides_nothing() {
 			let mut uri = format!("/rec/master.m3u8{query}");
 			let replay = Replay::open(&store, CACHE).await;
 			for _ in 0..2 {
-				let app = crate::Server::new(replay.served.origin.consume(), Default::default()).router();
+				let app = crate::Server::spawned(replay.served.origin.consume(), Default::default()).router();
 				let (status, body) = get(&app, &uri).await;
 				assert_eq!(status, axum::http::StatusCode::OK, "{uri}: {body:?}");
 				let body = String::from_utf8(body.to_vec()).unwrap();
@@ -937,7 +938,7 @@ async fn a_server_answers_ranges() {
 	let text = |body: Bytes| String::from_utf8(body.to_vec()).unwrap();
 	let store = segments(20).await.finish().await;
 	let replay = Replay::open(&store, CACHE).await;
-	let app = crate::Server::new(replay.served.origin.consume(), Default::default()).router();
+	let app = crate::Server::spawned(replay.served.origin.consume(), Default::default()).router();
 
 	let (status, master) = get(&app, "/rec/master.m3u8?jwt=x&start=4.5&end=9").await;
 	assert_eq!(status, StatusCode::OK);
@@ -963,7 +964,7 @@ async fn a_server_answers_ranges() {
 	assert!(map.ends_with(".mp4?jwt=x"), "{body}");
 
 	let cold = Replay::open(&store, CACHE).await;
-	let cold = crate::Server::new(cold.served.origin.consume(), Default::default()).router();
+	let cold = crate::Server::spawned(cold.served.origin.consume(), Default::default()).router();
 	let base = media.rsplit_once('/').unwrap().0;
 	// Each replay is a publisher of its own.
 	let master = text(get(&cold, "/rec/master.m3u8").await.1);
@@ -1025,7 +1026,7 @@ async fn a_cold_server_reads_recorded_resources_without_live_watchers() {
 	let counting = recording.counting.clone();
 	let store = recording.finish().await;
 	let served = Served::open(&store, CACHE).await;
-	let server = Server::new(served.origin.consume(), Default::default());
+	let server = Server::spawned(served.origin.consume(), Default::default());
 	let text = |body: Bytes| String::from_utf8(body.to_vec()).unwrap();
 	let read = |response: axum::response::Response| async move {
 		(
@@ -1124,7 +1125,7 @@ async fn a_recorded_master_lists_past_an_unreadable_window() {
 	let store = recording.finish().await;
 	counting.fail(&[format!("rec/360p/{:019}-", 32_000_000)]);
 	let replay = Replay::open(&store, CACHE).await;
-	let app = crate::Server::new(replay.served.origin.consume(), Default::default()).router();
+	let app = crate::Server::spawned(replay.served.origin.consume(), Default::default()).router();
 
 	for (query, video) in [("", false), ("?start=0", true), ("?end=8", true)] {
 		let (status, master) = get(&app, &format!("/rec/master.m3u8{query}")).await;
@@ -1178,16 +1179,16 @@ async fn a_late_skip_lists_as_a_skip() {
 		};
 		let live = render(&source(&recording).await).await;
 		recording.add("audio", &[&[0]]);
-		// A version 2 archive stores no skips, and knows only that nothing follows its newest group.
+		// The archive stores which groups were skipped, so its replay lists what the source does.
 		let store = recording.finish().await;
 		let archived = render(&Replay::open(&store, CACHE).await.broadcaster).await;
 		let mut timings = Vec::new();
-		for (body, skipped, ended) in [(live, skipped, skipped), (archived, false, true)] {
+		for body in [live, archived] {
 			assert!(complete(&body), "{body}");
 			let whole = listed(&body);
 			let mut expected = vec![(0, false), (1, false), (2, true), (3, true), (4, false), (5, false)];
-			let mut names = vec![true, skipped, true, true, skipped, ended];
-			if !ended {
+			let mut names = vec![true, skipped, true, true, skipped, skipped];
+			if !skipped {
 				// Nothing says the track's last groups aren't merely missing.
 				expected.push((6, true));
 				names.push(true);
@@ -1255,7 +1256,7 @@ async fn a_recorded_master_lists_a_disabled_rendition() {
 		.unwrap();
 	let store = recording.finish().await;
 	let replay = Replay::open(&store, CACHE).await;
-	let app = crate::Server::new(replay.served.origin.consume(), Default::default()).router();
+	let app = crate::Server::spawned(replay.served.origin.consume(), Default::default()).router();
 	for (query, video) in [("", false), ("?start=0", true)] {
 		let (_, master) = get(&app, &format!("/rec/master.m3u8{query}")).await;
 		let master = String::from_utf8(master.to_vec()).unwrap();
@@ -1278,7 +1279,7 @@ async fn a_catalog_of_includes_recalls_nothing() {
 		.unwrap();
 	let store = recording.finish().await;
 	let replay = Served::open(&store, CACHE).await;
-	let app = crate::Server::new(replay.origin.consume(), Default::default()).router();
+	let app = crate::Server::spawned(replay.origin.consume(), Default::default()).router();
 	let (status, master) = get(&app, "/rec/master.m3u8").await;
 	assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{master:?}");
 }
@@ -1338,22 +1339,27 @@ async fn long_groups_list_no_gaps() {
 			.map(|server| server.rendition(Kind::Video, "360p").unwrap());
 		check(&warm, &cold).await;
 		let store = recording.finish().await;
-		if ended {
-			let replay = Replay::open(&store, CACHE).await;
-			let cold = Replay::open(&store, CACHE).await;
-			let [warm, cold] = [&replay, &cold].map(|replay| replay.rendition(Kind::Video, "360p"));
-			check(&warm, &cold).await;
-			ranges_agree(&replay, "360p").await;
-		}
+		let replay = Replay::open(&store, CACHE).await;
+		let cold = Replay::open(&store, CACHE).await;
+		let [warm, cold] = [&replay, &cold].map(|replay| replay.rendition(Kind::Video, "360p"));
+		check(&warm, &cold).await;
+		ranges_agree(&replay, "360p").await;
 	}
 }
 
-/// Groups of an archive that stores no skips may be missing after one that declares no end, so what
-/// it leaves of its slots stays a gap.
+/// Groups the source dropped without skipping may be missing after one that declares no end, so
+/// what it leaves of its slots stays a gap in an archive.
 #[tokio::test(start_paused = true)]
 async fn an_archived_group_without_an_end_may_miss_media() {
 	let mut recording = Recording::new().await;
-	gops(&mut recording, 0, 4, 3_500, false);
+	let requests = recording.sources["360p"].media.requests();
+	for start in [0, 3_500, 7_000, 10_500] {
+		gops(&mut recording, start, 1, 3_500, false);
+		requests
+			.drop_groups(start * 1_000 + 1..(start + 3_500) * 1_000)
+			.unwrap();
+	}
+	drop(requests);
 	let store = recording.finish().await;
 	let replay = Replay::open(&store, CACHE).await;
 	let rendition = replay.rendition(Kind::Video, "360p");
@@ -1479,7 +1485,7 @@ async fn variants_start_together() {
 			counting.fail(&[format!("rec/360p/{:019}-", 0)]);
 		}
 		let replay = Served::open(&store, CACHE).await;
-		let app = crate::Server::new(replay.origin.consume(), Default::default()).router();
+		let app = crate::Server::spawned(replay.origin.consume(), Default::default()).router();
 		for (query, from) in [("start=0", 0), ("start=3", 1), ("start=3&end=31", 1)] {
 			let (status, master) = get(&app, &format!("/rec/master.m3u8?{query}")).await;
 			assert_eq!(status, axum::http::StatusCode::OK);
@@ -1534,7 +1540,7 @@ async fn a_pruned_recording_starts_at_what_is_left() {
 	}
 	let store = recording.finish().await;
 	let replay = Served::open(&store, CACHE).await;
-	let app = crate::Server::new(replay.origin.consume(), Default::default()).router();
+	let app = crate::Server::spawned(replay.origin.consume(), Default::default()).router();
 	for (status, body) in aligned(&app, "start=0").await.into_values() {
 		assert_eq!(status, axum::http::StatusCode::OK, "{body}");
 		let expected: Vec<_> = (LEFT / 2..LEFT / 2 + 20).map(|n| (n, false)).collect();
@@ -1591,7 +1597,7 @@ async fn a_range_completes_under_the_numbers_it_grew_by() {
 	};
 	let growing = Replay::open(&recording.store, CACHE).await;
 	assert_eq!(growing.broadcaster.vod_start(..).await, None);
-	let app = crate::Server::new(growing.served.origin.consume(), Default::default()).router();
+	let app = crate::Server::spawned(growing.served.origin.consume(), Default::default()).router();
 	let (_, master) = get(&app, "/rec/master.m3u8?start=6").await;
 	let master = String::from_utf8(master.to_vec()).unwrap();
 	assert!(master.contains("?start=6"), "{master}");

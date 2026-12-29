@@ -1,0 +1,400 @@
+//! The steps of a case, and what readers saw. The answer is 0 if a reader got something wrong.
+
+use super::feed::{Feed, Heard, Listener};
+use super::tail::{Failure, Read, Tail};
+use super::times::{Time, Times};
+use live_track::id::{Id, Prev};
+use live_track::reader::{Cursor, Next, Reader};
+use live_track::ring::{Cause, End, Refused, TrackEnd};
+
+fn fold(hash: u64, word: u64) -> u64 {
+    (hash ^ word).wrapping_mul(0x100000001b3)
+}
+
+fn fold_option(hash: u64, word: Option<u64>) -> u64 {
+    match word {
+        Some(word) => fold(fold(hash, 1), word),
+        None => fold(hash, 0),
+    }
+}
+
+/// The bytes that this frame has in each case, which can be more than a slab.
+fn content(key: u64, index: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for at in 0..(key.wrapping_mul(37) ^ index.wrapping_mul(11)) % 100 {
+        bytes.push((key.wrapping_mul(5).wrapping_add(index).wrapping_add(at) % 251) as u8);
+    }
+    bytes
+}
+
+fn code(refused: Refused) -> u64 {
+    match refused {
+        Refused::Ended => 1,
+        Refused::Duplicate => 2,
+        Refused::Late => 3,
+        Refused::Missing => 4,
+        Refused::Closed => 5,
+        Refused::Frame => 6,
+        Refused::Full => 7,
+    }
+}
+
+fn answer(result: Result<(), Refused>) -> u64 {
+    match result {
+        Ok(()) => 0,
+        Err(refused) => code(refused),
+    }
+}
+
+/// What the track said, and what its times did.
+fn both(track: Result<(), Refused>, times: Result<(), Refused>) -> u64 {
+    answer(track).wrapping_mul(8).wrapping_add(answer(times))
+}
+
+fn fold_end(hash: u64, end: End) -> u64 {
+    match end {
+        End::Complete { end_ts } => fold_option(fold(hash, 10), end_ts),
+        End::Incomplete(Cause::Declared) => fold(hash, 11),
+        End::Incomplete(Cause::Truncated) => fold(hash, 12),
+    }
+}
+
+fn fold_id(hash: u64, id: Id) -> u64 {
+    let hash = fold(hash, id.key());
+    match id.prev() {
+        Prev::First => fold(hash, 0),
+        Prev::Group(key) => fold(fold(hash, 1), key),
+        Prev::Unknown => fold(hash, 2),
+    }
+}
+
+fn fold_next(hash: u64, next: Next) -> u64 {
+    match next {
+        Next::Group(id) => fold_id(fold(hash, 20), id),
+        Next::Skipped(id) => fold_id(fold(hash, 21), id),
+        Next::Dropped { start, end } => fold(fold(fold(hash, 22), start), end),
+        Next::End(end) => fold_option(fold_option(fold(hash, 23), end.last_key), end.end_ts),
+        Next::Closed => fold(hash, 24),
+        Next::Pending => fold(hash, 25),
+    }
+}
+
+/// Whoever reads a track, and the last group that it got.
+#[derive(Drop)]
+struct Fan {
+    reader: Reader,
+    cursor: Cursor,
+    /// The same, of the times.
+    timer: Reader,
+    clock: Cursor,
+    max_delay: Option<u64>,
+    /// All keys that it got.
+    seen: Vec<u64>,
+}
+
+impl Fan {
+    fn new(from: u64, max_delay: Option<u64>) -> Fan {
+        Fan {
+            reader: Tail::reader(from, max_delay),
+            cursor: Cursor::new(u64::MAX, 0),
+            timer: Times::reader(from, max_delay),
+            clock: Cursor::new(u64::MAX, 0),
+            max_delay,
+            seen: Vec::new(),
+        }
+    }
+
+    /// Takes up to `most` steps. `None` if one is wrong.
+    fn read(&mut self, tail: &Tail, times: &Times, now: u64, most: u64, hash: u64) -> Option<u64> {
+        let mut hash = hash;
+        for _ in 0..most {
+            let (read, first) = tail.next_frame(&mut self.cursor, now, self.max_delay);
+            match read {
+                Read::Frame { index, ts, inflated_size } => {
+                    hash = fold(fold(fold(hash, 30), index), ts);
+                    if !is_content(tail, self.cursor.key(), index, first, inflated_size) {
+                        return None;
+                    }
+                    continue;
+                }
+                Read::End(end) => hash = fold_end(hash, end),
+                Read::Skipped => hash = fold(hash, 31),
+                Read::Evicted { first } => {
+                    hash = fold_option(fold(hash, 32), first);
+                    if let Some(first) = first {
+                        self.cursor = Cursor::new(self.cursor.key(), first);
+                        continue;
+                    }
+                }
+                Read::Stale => hash = fold(hash, 33),
+                Read::Pending => {
+                    hash = fold(hash, 34);
+                    // Others may have come, but this one asks for them only half of the time.
+                    if now % 2 == 0 && self.cursor.key() != u64::MAX {
+                        break;
+                    }
+                }
+            }
+            let next = tail.next_group(&mut self.reader, now);
+            hash = fold_next(hash, next);
+            match next {
+                Next::Group(id) => {
+                    for key in self.seen.iter() {
+                        if *key == id.key() {
+                            return None;
+                        }
+                    }
+                    self.seen.push(id.key());
+                    self.cursor = Cursor::new(id.key(), 0);
+                }
+                Next::Pending | Next::End(_) | Next::Closed => break,
+                Next::Skipped(_) | Next::Dropped { start: _, end: _ } => {}
+            }
+        }
+        for _ in 0..most {
+            match times.next_frame(&mut self.clock, now, self.max_delay) {
+                Time::Frame { index, delta } => {
+                    hash = fold(fold(fold(hash, 40), index), delta);
+                    continue;
+                }
+                Time::End(end) => hash = fold_end(hash, end),
+                Time::Skipped => hash = fold(hash, 41),
+                Time::Evicted { first } => {
+                    hash = fold_option(fold(hash, 42), first);
+                    if let Some(first) = first {
+                        self.clock = Cursor::new(self.clock.key(), first);
+                        continue;
+                    }
+                }
+                Time::Stale => hash = fold(hash, 43),
+                Time::Pending => hash = fold(hash, 44),
+            }
+            let next = times.next_group(&mut self.timer, now);
+            hash = fold_next(hash, next);
+            let Next::Group(id) = next else { break };
+            self.clock = Cursor::new(id.key(), 0);
+        }
+        Some(hash)
+    }
+}
+
+/// Whether this frame's pieces have its bytes, in order, and nothing else.
+fn is_content(tail: &Tail, key: u64, index: u64, first: Option<&[u8]>, inflated_size: Option<u32>) -> bool {
+    let wanted = content(key, index);
+    let mut found: Vec<u8> = Vec::new();
+    for piece in 0..wanted.len() + 1 {
+        let Some(bytes) = tail.piece(key, index, piece) else { break };
+        if piece == 0 {
+            match first {
+                Some(first) => {
+                    if first != bytes {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+        found.extend_from_slice(bytes);
+    }
+    let has_ext = tail.ext(key, index).is_some();
+    found.as_slice() == wanted.as_slice() && inflated_size == Some(1000) && has_ext == (index % 3 == 1)
+}
+
+fn named(key: u64, prev: u64) -> Option<Id> {
+    let prev = match prev {
+        0 => Prev::First,
+        1 => Prev::Unknown,
+        back => Prev::Group(key.wrapping_sub(back - 1)),
+    };
+    Id::new(key, prev)
+}
+
+/// A compressed track of 3 groups of 600 bytes, in 24 slabs of 64, and 3 readers. One of them reads late, one waits for a
+/// late group only so long, and one came in the middle.
+pub fn tracks(bytes: &[u8]) -> u64 {
+    let Some(mut tail) = Tail::new(true, 3, 600, 64, 24) else { return 0 };
+    let mut times = Times::new(3, 3);
+    let mut fans = [Fan::new(0, None), Fan::new(0, Some(6)), Fan::new(5, Some(12))];
+    let seats = [tail.sit(), tail.sit()];
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut now: u64 = 0;
+    // Groups come near this one.
+    let mut edge: u64 = 2;
+    for it in bytes.iter() {
+        let number = (*it / 8) as u64;
+        now = now.wrapping_add(1);
+        let key = edge.saturating_sub(number % 4);
+        let step = match *it % 8 {
+            0 => {
+                edge = edge.wrapping_add(1 + number / 8);
+                match named(edge, number % 4) {
+                    Some(id) => {
+                        let first = if number == 31 { 2 } else { 0 };
+                        both(tail.open(id, first, now), times.open(id, first, now))
+                    }
+                    None => 1000,
+                }
+            }
+            // Late, or a duplicate.
+            1 => match named(key, number / 4 % 4) {
+                Some(id) => both(tail.open(id, 0, now), times.open(id, 0, now)),
+                None => 1000,
+            },
+            2 | 3 => {
+                let index = match tail.frames(key) {
+                    Some((_, next)) => next,
+                    None => 0,
+                };
+                let bytes = content(key, index);
+                let ext = if index % 3 == 1 { Some(bytes.as_slice().split_at(bytes.len() / 9).0) } else { None };
+                let size = if number == 30 { None } else { Some(1000) };
+                match tail.append(key, now, bytes.as_slice(), size, ext) {
+                    Ok(()) => answer(times.append(key, now)),
+                    Err(Failure::NoRoom) => 2000,
+                    Err(Failure::Refused(refused)) => code(refused).wrapping_add(2001),
+                }
+            }
+            4 => {
+                let end = match number / 4 {
+                    0 => End::Complete { end_ts: None },
+                    1 => End::Complete { end_ts: Some(now) },
+                    2 | 3 => End::Incomplete(Cause::Declared),
+                    _ => End::Incomplete(Cause::Truncated),
+                };
+                both(tail.end(key, end), times.end(key, end))
+            }
+            5 if number == 31 => {
+                let end = TrackEnd { last_key: tail.live_key(), end_ts: Some(now) };
+                both(tail.finish(end), times.finish(end))
+            }
+            5 if number >= 28 => {
+                now = now.wrapping_add(5);
+                tail.trim(now, 4);
+                0
+            }
+            5 => match named(key.wrapping_add(number / 16), 1) {
+                Some(id) => both(tail.skip(id, now), times.skip(id, now)),
+                None => 1000,
+            },
+            6 => {
+                now = now.wrapping_add(number / 4);
+                let epoch = tail.epoch();
+                let seat = &seats[(number % 2) as usize];
+                tail.park(seat, epoch, number) as u64
+            }
+            _ => {
+                let Some(next) = fans[(number % 3) as usize].read(&tail, &times, now, 1 + number / 3, hash) else { return 0 };
+                hash = next;
+                0
+            }
+        };
+        hash = fold(fold(hash, step), tail.in_use() as u64);
+        hash = fold(hash, tail.is_whole(key) as u64);
+        // Two sat down, so no more can be woken at once.
+        for _ in 0..2 {
+            let Some(task) = tail.woken() else { break };
+            hash = fold(hash, task.wrapping_add(50));
+        }
+        if tail.woken().is_some() {
+            return 0;
+        }
+    }
+    tail.close();
+    times.close();
+    for fan in fans.iter_mut() {
+        let Some(next) = fan.read(&tail, &times, now, 9, hash) else { return 0 };
+        hash = next;
+    }
+    if tail.in_use() != 0 {
+        return 0;
+    }
+    hash | 1
+}
+
+fn hear(feed: &Feed, listener: &mut Listener, now: u64, most: u64, hash: u64) -> Option<u64> {
+    let mut hash = hash;
+    for _ in 0..most {
+        let (heard, bytes) = feed.poll(listener, now);
+        match heard {
+            Heard::Datagram { seq, ts } => {
+                hash = fold(fold(fold(hash, 1), seq), ts);
+                let wanted = content(ts, seq);
+                match bytes {
+                    Some(bytes) => {
+                        if bytes != wanted.as_slice() {
+                            return None;
+                        }
+                    }
+                    None => {
+                        if !wanted.is_empty() {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Heard::Lost(count) => hash = fold(fold(hash, 2), count),
+            Heard::End => return Some(fold(hash, 3)),
+            Heard::Closed => return Some(fold(hash, 4)),
+            Heard::Pending => return Some(fold(hash, 5)),
+        }
+    }
+    Some(hash)
+}
+
+/// A ring of 4 datagrams in 7 slabs of 128 bytes, and 2 listeners. One of them doesn't want what is older than 5.
+pub fn datagrams(bytes: &[u8]) -> u64 {
+    let Some(mut feed) = Feed::new(3, 128, 7) else { return 0 };
+    let mut listeners = [feed.listen(None), feed.listen(Some(5))];
+    let seats = [feed.sit(), feed.sit()];
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut now: u64 = 0;
+    let mut seq: u64 = 0;
+    for it in bytes.iter() {
+        let number = (*it / 8) as u64;
+        now = now.wrapping_add(1);
+        let step = match *it % 8 {
+            0 | 1 | 2 | 3 => match feed.publish(number, content(number, seq).as_slice(), now) {
+                Ok(given) => {
+                    if given != seq {
+                        return 0;
+                    }
+                    seq = seq.wrapping_add(1);
+                    0
+                }
+                Err(_) => 1,
+            },
+            4 if number == 31 => {
+                feed.finish();
+                2
+            }
+            4 => {
+                now = now.wrapping_add(number);
+                3
+            }
+            5 => {
+                let epoch = feed.epoch();
+                let seat = &seats[(number % 2) as usize];
+                feed.park(seat, epoch, number) as u64
+            }
+            _ => {
+                let Some(next) = hear(&feed, &mut listeners[(number % 2) as usize], now, 1 + number / 4, hash) else { return 0 };
+                hash = next;
+                4
+            }
+        };
+        hash = fold(fold(hash, step), feed.in_use() as u64);
+        for _ in 0..2 {
+            let Some(task) = feed.woken() else { break };
+            hash = fold(hash, task.wrapping_add(50));
+        }
+    }
+    feed.close();
+    for listener in listeners.iter_mut() {
+        let Some(next) = hear(&feed, listener, now, 9, hash) else { return 0 };
+        hash = next;
+    }
+    if feed.in_use() != 0 {
+        return 0;
+    }
+    hash | 1
+}

@@ -8,10 +8,17 @@ async fn publication_reads_the_live_grant_between_frames() {
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let estimate = moq_net::bandwidth::Producer::new();
 		let options = Capture {
-			backend: encoder::Backend::Software,
-			bitrate: Some(Rate::from_mbps(4)),
+			encode: CaptureOptions {
+				config: CaptureConfig {
+					backend: encoder::Backend::Software,
+					bitrate: Some(Rate::from_mbps(4)),
+					..Default::default()
+				},
+				bandwidth: Allocator::new(estimate.consume()),
+				..Default::default()
+			},
 			renditions: vec![Rendition::new("sd", 0.25).unwrap()],
-			bandwidth: Allocator::new(estimate.consume()),
+			on_demand: false,
 			..Capture::default()
 		};
 		let (_camera, stream) = camera();

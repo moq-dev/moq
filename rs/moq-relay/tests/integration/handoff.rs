@@ -51,14 +51,15 @@ enum Backend {
 /// the old one bound".
 fn config(dir: &Path, cert: &Path, key: &Path, backend: Backend) -> Config {
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = vec![cert.to_path_buf()];
-	config.listen.tls.key = vec![key.to_path_buf()];
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.cert = vec![cert.to_path_buf()];
+	config.listen.config.tls.key = vec![key.to_path_buf()];
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tcp.tls = Some(false);
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
-	config.runtime.pin = false;
+	config.runtime.pin = Some(false);
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	config.stats.node = Some("test".into());
@@ -71,7 +72,7 @@ fn config(dir: &Path, cert: &Path, key: &Path, backend: Backend) -> Config {
 	match backend {
 		Backend::Tokio => {}
 		#[cfg(uring)]
-		Backend::Uring => config.runtime.io_uring = true,
+		Backend::Uring => config.runtime.io_uring = Some(true),
 	}
 	config
 }
@@ -141,14 +142,15 @@ async fn stays(url: &str) -> moq_tokio::Connection {
 
 /// The client behind [`stays`].
 fn staying() -> moq_tokio::Client {
-	let mut config = dial();
-	config.backoff.healthy = Some(Duration::from_secs(3600).into());
-	config.init(quic()).unwrap().with_restart(moq_tokio::Restart::Handoff)
+	let mut config = moq_tokio::client::Config::from(dial());
+	config.healthy = Some(Duration::from_secs(3600));
+	config.quic = quic();
+	config.init().unwrap().with_restart(moq_tokio::Restart::Handoff)
 }
 
 /// Wait for the GOAWAY a draining relay sends `connection`.
 async fn drained(connection: &moq_tokio::Connection) {
-	let draining = connection.draining().unwrap();
+	let draining = connection.live().unwrap().draining;
 	let goaway = kio::wait(|waiter| draining.poll(waiter)).await.unwrap();
 	assert_eq!(goaway.uri(), "");
 }
@@ -194,6 +196,7 @@ async fn takes_over(from: Backend, to: Backend) {
 	let http = old.web_addrs().http.unwrap();
 	let internal = old.internal().addr().unwrap();
 	let old_stats = old.cluster().stats.clone();
+	let _old_whole = old_stats.level(moq_net::Path::empty());
 	// Holds the old relay's drain open, as a session that stays to the deadline would:
 	// a client leaves on GOAWAY at once.
 	let staying = old.shutdown().admission().enter().unwrap();
@@ -214,6 +217,7 @@ async fn takes_over(from: Backend, to: Backend) {
 	assert_eq!(new.web_addrs().http, Some(http));
 	assert_eq!(new.internal().addr(), Some(internal));
 	let new_stats = new.cluster().stats.clone();
+	let _new_whole = new_stats.level(moq_net::Path::empty());
 	let new_origin = new.cluster().origin.consume();
 	let trigger = new.shutdown_trigger().clone();
 	let ready = new.ready();
@@ -590,7 +594,7 @@ async fn slow_to_move(backend: Backend, loss: Option<Loss>) {
 /// cluster peer that dialed it moves to the new one. Each still reaches the peer, and the
 /// peer them: the broadcasts read before the handoff and those announced after it. Only
 /// they hold the old relay's drain, which ends once they leave, whatever a collector of
-/// the node's stats still reads.
+/// the node's stats still reads. Other nodes' stats cross like any other broadcast.
 ///
 /// `kixel` is whether the old and the new relay take tunnels. Where both do, so does a client
 /// that stays, both ways, and one of the old relay's own then holds the drain by itself.
@@ -604,7 +608,7 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	let config = |kixel| {
 		let mut config = config(dir.path(), &cert, &key, backend);
 		config.auth.public.clear();
-		config.kixel.enabled = kixel;
+		config.kixel.enabled = Some(kixel);
 		config
 	};
 	let [on_old, on_new] = kixel;
@@ -616,6 +620,7 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	let addr = old.quic_addr().unwrap();
 	let old_id = old.cluster().id();
 	let old_stats = old.cluster().stats.clone();
+	let _old_whole = old_stats.level(moq_net::Path::empty());
 	let old_drain = old.shutdown().clone();
 	let ready = old.ready();
 	let old_running = tokio::spawn(old.run());
@@ -623,20 +628,20 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 
 	// Another node of the cluster, which dials this one.
 	let mut config_peer = Config::default();
-	config_peer.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config_peer.listen.tls.generate = vec!["localhost".into()];
+	config_peer.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config_peer.listen.config.tls.generate = vec!["localhost".into()];
 	config_peer.quic = quic();
 	config_peer.connect.tls.insecure = Some(true);
 	config_peer.connect.websocket.enabled = Some(false);
-	// A session counts as healthy at once, so the GOAWAY moves it however fast the test is.
-	config_peer.connect.backoff.healthy = Some(Duration::from_millis(1).into());
 	config_peer.connect.goaway.handover = Some(HANDOVER.into());
 	config_peer.cluster.connect = vec![moq_relay::cluster::Peer::new(format!("https://{addr}/"))];
-	config_peer.kixel.enabled = on_old || on_new;
-	if config_peer.kixel.enabled {
+	config_peer.kixel.enabled = Some(on_old || on_new);
+	if config_peer.kixel.enabled.unwrap_or_default() {
 		config_peer.kixel.metadata.insert("service".into(), "peer".into());
 	}
-	let mut peer = Relay::load(config_peer).await.unwrap().with_signals(false);
+	// A session counts as healthy at once, so the GOAWAY moves it however fast the test is.
+	let peer = Relay::builder(config_peer).with_connect_healthy(Duration::from_millis(1));
+	let mut peer = peer.load().await.unwrap().with_signals(false);
 	admit(&mut peer, None);
 	let peer_tunnels = peer.cluster().tunnels().cloned();
 	let peer_origin = peer.cluster().origin.clone();
@@ -650,6 +655,8 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	let subscriber = established(staying().with_subscriber(subscribed.clone()), &url).await;
 	let mut outward = Feed::start("outward", &published, &peer_origin).await;
 	let mut inward = Feed::start("inward", &peer_origin, &subscribed).await;
+	// Another node's stats, beside the ones both relays publish under one name.
+	let mut sibling = Feed::start("client/.stats/node/peer", &peer_origin, &subscribed).await;
 	let (mut collected, collector) = collect(&peer_origin);
 	collected
 		.recv()
@@ -673,6 +680,7 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	// A relay never uses a route that names its own ID, so one shared across the handoff
 	// would have each relay refuse the other's.
 	assert_ne!(new.cluster().id(), old_id, "both relays route under one ID");
+	let _new_whole = new.cluster().stats.level(moq_net::Path::empty());
 	let new_trigger = new.shutdown_trigger().clone();
 	let ready = new.ready();
 	let new_running = tokio::spawn(new.run());
@@ -722,6 +730,8 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	}
 	let later = Feed::start("later/outward", &published, &peer_origin).await;
 	let after = Feed::start("later/inward", &peer_origin, &subscribed).await;
+	sibling.reads().await;
+	let sibling_after = Feed::start("client/.stats/node/later", &peer_origin, &subscribed).await;
 	// The client's tunnels to the moved peer and back, and one of the old relay's own.
 	let mut held = None;
 	if let (Some(client), Some(old), Some(peer)) = (&staying, &old_tunnels, &peer_tunnels) {
@@ -740,7 +750,7 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	assert!(!old_running.is_finished(), "the old relay exited under its clients");
 
 	// The feeds first, so nothing they leave behind is what ends the drain.
-	drop((outward, inward, later, after));
+	drop((outward, inward, later, after, sibling, sibling_after));
 	drop((publisher, subscriber, staying));
 	if let Some(mut held) = held {
 		// The last client leaves, and the tunnel alone keeps the link.
@@ -954,13 +964,14 @@ async fn a_killed_relay_s_clients_are_reset_by_the_one_it_replaced() {
 	kio::clock::sleep(Duration::from_secs(1)).await;
 
 	let monitor = orphan.monitor();
-	let mut seen = monitor.state();
+	let mut watch = monitor.lifecycle();
+	let mut seen = watch.current();
 	let before = seen.disconnects;
 	new.kill().await.unwrap();
 	// A redial can hide the disconnected phase before kill returns. The drop
 	// still counts, and the idle timeout outlasts the test.
 	while seen.disconnects == before {
-		seen = monitor.lifecycle_changed(seen.lifecycle_revision).await.unwrap();
+		seen = watch.changed().await.unwrap();
 	}
 	// Reap the draining relay before exiting; `kill_on_drop` only signals it without waiting,
 	// which can leave inherited stdio handles open past test exit under nextest.

@@ -1,0 +1,186 @@
+//! What a session says to its transport, for a test to carry.
+
+use std::collections::BTreeMap;
+
+use kixel_moq::Mesh;
+use kixel_net::NodeId;
+use moq_lite08::{Ending, Engine, Limits, Lite, Open, Rank, Session, Transport};
+use moq_lite08_wire::setup::Sender;
+
+/// How much of a stream may wait before it is full, for a test that takes what there is after each step.
+const ROOM: usize = 256;
+
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Out {
+    Open { stream: u64, is_bidi: bool, rank: Option<Rank> },
+    Rank { stream: u64, rank: Rank },
+    Write { stream: u64, bytes: Vec<u8> },
+    /// With a code, it is reset.
+    End { stream: u64, code: Option<u32> },
+    Stop { stream: u64, code: u32 },
+    Datagram(Vec<u8>),
+    Close { code: u32 },
+    /// What the session left of this stream has to come again.
+    Resume { stream: u64 },
+}
+
+/// What came over the transport. Each stream has the number that this side calls it by.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum In {
+    Open { stream: u64, is_bidi: bool },
+    Bytes { stream: u64, bytes: Vec<u8>, is_last: bool },
+    Reset { stream: u64, code: u32 },
+    Stopped { stream: u64, code: u32 },
+    Datagram(Vec<u8>),
+}
+
+#[derive(Drop)]
+pub(crate) struct Wire {
+    outs: Vec<Out>,
+    queued: BTreeMap<u64, usize>,
+}
+
+impl Wire {
+    pub(crate) fn new() -> Wire {
+        Wire { outs: Vec::new(), queued: BTreeMap::new() }
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<Out> {
+        self.queued.clear();
+        std::mem::take(&mut self.outs)
+    }
+
+    pub(crate) fn resume(&mut self, stream: u64) {
+        self.outs.push(Out::Resume { stream });
+    }
+}
+
+impl Transport for Wire {
+    fn open(&mut self, stream: u64, what: Open) {
+        let (is_bidi, rank) = match what {
+            Open::Control => (false, None),
+            Open::Request => (true, None),
+            Open::Data(rank) => (false, Some(rank)),
+        };
+        self.outs.push(Out::Open { stream, is_bidi, rank });
+    }
+
+    fn rank(&mut self, stream: u64, rank: Rank) {
+        self.outs.push(Out::Rank { stream, rank });
+    }
+
+    fn write(&mut self, stream: u64, bytes: &[u8]) {
+        let queued = self.queued.get(&stream).copied().unwrap_or(0).saturating_add(bytes.len());
+        self.queued.insert(stream, queued);
+        self.outs.push(Out::Write { stream, bytes: bytes.to_vec() });
+    }
+
+    fn is_full(&self, stream: u64) -> bool {
+        match self.queued.get(&stream) {
+            Some(queued) => *queued >= ROOM,
+            None => false,
+        }
+    }
+
+    fn end(&mut self, stream: u64, how: Ending) {
+        let code = match how {
+            Ending::Finish => None,
+            Ending::Reset(code) => Some(code),
+        };
+        self.outs.push(Out::End { stream, code });
+    }
+
+    fn stop(&mut self, stream: u64, code: u32) {
+        self.outs.push(Out::Stop { stream, code });
+    }
+
+    fn datagram(&mut self, bytes: &[u8]) {
+        self.outs.push(Out::Datagram(bytes.to_vec()));
+    }
+
+    fn close(&mut self, code: u32) {
+        self.outs.push(Out::Close { code });
+    }
+}
+
+/// Which end of a session this is.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Side {
+    Client,
+    Server,
+    /// One relay of a Kixel link, and what the other says that it is.
+    Mesh { me: u64, peer: Option<u64> },
+}
+
+/// A session of either protocol.
+pub(crate) enum Any {
+    Edge(Session<Lite>),
+    Mesh(Session<Mesh>),
+}
+
+/// Does the same with either.
+macro_rules! on {
+    ($session:expr, $it:ident => $do:expr) => {
+        match $session {
+            Any::Edge($it) => $do,
+            Any::Mesh($it) => $do,
+        }
+    };
+}
+pub(crate) use on;
+
+pub(crate) fn mesh(side: Side) -> Option<Mesh> {
+    match side {
+        Side::Mesh { me, peer } => Some(Mesh::new(NodeId::new(me)?, peer.and_then(NodeId::new))),
+        _ => None,
+    }
+}
+
+impl Any {
+    pub(crate) fn new(side: Side) -> Any {
+        let limits = Limits { claims: 64, tokens: 2, group: 1 << 20 };
+        match mesh(side) {
+            Some(mesh) => Any::Mesh(Session::new(mesh, Sender::Server, limits)),
+            None => {
+                let peer = if side == Side::Client { Sender::Server } else { Sender::Client { takes_path: true } };
+                Any::Edge(Session::new(Lite, peer, limits))
+            }
+        }
+    }
+
+    /// Hands on what came. Returns how many bytes of it the session took.
+    pub(crate) fn hear<E: Engine>(&mut self, what: In, engine: &mut E, out: &mut Wire) -> usize {
+        let took = match what {
+            In::Open { stream, is_bidi } => {
+                on!(self, it => it.accept(stream, is_bidi, out));
+                0
+            }
+            In::Bytes { stream, bytes, is_last } => on!(self, it => it.recv(stream, &bytes, is_last, engine, out)),
+            In::Reset { stream, code } => {
+                on!(self, it => it.reset(stream, code, engine, out));
+                0
+            }
+            In::Stopped { stream, code } => {
+                on!(self, it => it.stopped(stream, code, engine, out));
+                0
+            }
+            In::Datagram(bytes) => {
+                on!(self, it => it.datagram(&bytes, engine));
+                0
+            }
+        };
+        self.resume(out);
+        took
+    }
+
+    pub(crate) fn resume(&mut self, out: &mut Wire) {
+        for _ in 0..4096 {
+            let Some(stream) = on!(self, it => it.resumed()) else { break };
+            out.resume(stream);
+        }
+    }
+
+    pub(crate) fn end<E: Engine>(self, engine: &mut E, out: &mut Wire) {
+        on!(self, it => it.end(engine, out));
+    }
+}

@@ -29,9 +29,10 @@
 //!   - `encode::publish_capture` captures a webcam and publishes it (turnkey),
 //!     returning a `Publication` handle and the `Driver` that runs it.
 //!     The track and catalog are advertised up front (the camera opens at
-//!     startup so they can be exact), and the camera stays open and encodes
-//!     whether or not anyone is watching, unless `encode::Capture::on_demand`
-//!     limits it to while a subscriber is. Requires a capture feature.
+//!     startup so they can be exact), and by default the camera opens only
+//!     while a subscriber is watching. Set `encode::Capture::on_demand` to
+//!     `false` to keep it open and encode while nobody is watching. Requires a
+//!     capture feature.
 //!   - [`encode::Producer`] encodes [`Frame`]s you supply (from capture, a
 //!     decoder, or your own pixels via [`Surface::rgba`] or [`I420::from_rgb`]
 //!     and its siblings) and publishes them,
@@ -46,7 +47,7 @@
 //! - [`decode`] subscribes to an H.264, H.265, or AV1 track and decodes it to
 //!   raw frames with a native backend (VideoToolbox on macOS and iOS, Media Foundation /
 //!   DXVA on Windows, NVDEC, VAAPI, or an ARM SoC's V4L2 M2M decoder on Linux,
-//!   with software H.264 fallback, faster with the opt-in `openh264` feature).
+//!   with kodecs-h264 as the software H.264 fallback).
 //!   [`decode::Consumer`] is the mirror of `moq_audio::decode::Consumer`. An
 //!   [`decode::Config::output`] picks native surfaces (the default: an NVDEC
 //!   frame stays in CUDA memory and feeds [`encode::Encoder::encode`]

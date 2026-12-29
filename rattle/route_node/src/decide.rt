@@ -1,0 +1,395 @@
+//! The one place that says where a request goes.
+
+use std::cmp::Reverse;
+use std::time::Duration;
+
+use kio::clock::Instant;
+use kixel_net::{Identity, Path};
+use kixel_relay::{Lead, Standing};
+use kixel_route::{Broadcast, Key, Next, NodeName, Rank, Reach};
+
+use crate::locals::RouteId;
+use crate::names::BroadcastId;
+use crate::node::RouteNode;
+use crate::peers::PeerId;
+use crate::penalties::Relaxed;
+use crate::waits::Ticket;
+
+/// Why nothing reaches a broadcast that its publisher didn't end.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Loss {
+    /// The node knows of nothing that served it while it was asked for.
+    Unknown,
+    /// A peer said that it lost its way.
+    Lost,
+    /// This node let go of it: the session that led to it closed, or a grant doesn't cover it any more.
+    Offline,
+}
+
+/// Why a broadcast has no way any more.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Departure {
+    Ended,
+    Lost,
+    Offline,
+}
+
+/// Where a request for a broadcast goes.
+pub enum RouteDecision {
+    /// This route of the origin's own serves it.
+    Local(RouteId),
+    /// Ask this peer, naming `node` if the request goes on to that one.
+    Upstream { peer: PeerId, node: Option<NodeName> },
+    /// Nothing serves it now, and something may: decide again once the ticket is woken.
+    Waiting(Ticket),
+    /// Its publisher ended it.
+    Ended,
+    /// Nothing serves it, and nothing says that it will be served again.
+    Unroutable(Loss),
+    /// The peer has no grant for it.
+    Unauthorized,
+}
+
+/// [`RouteDecision`], before a ticket is given out.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Local(RouteId),
+    Upstream(PeerId, Option<NodeName>),
+    Waiting,
+    Ended,
+    Unroutable(Loss),
+    Unauthorized,
+}
+
+/// How the ways to a broadcast rank, lower first: those along the claim that the router resolves it to, then the one that
+/// it would pick at some path, then as it ranks claims, then by the claimant and the session.
+type Order = (bool, bool, Rank, bool, usize, NodeName, Key);
+
+/// The longest that a way may be avoided for.
+const PENALTY: Duration = Duration::from_secs(600);
+
+impl RouteNode {
+    /// Where a request for `broadcast` goes that `asker` sent, or this node itself: never back to the asker, not even by
+    /// another session to the same node, and nowhere that its grant doesn't cover.
+    ///
+    /// What a peer was told that it may ask for has a way or a ticket here, client and relay alike, since the router that
+    /// tells it decides both ([`kixel_relay::Router::standing`]). Only a relay that can't be told of a claim's way
+    /// ([`kixel_route::Port::reach`]) may hold one that is [`RouteDecision::Unroutable`] here: it is told so at once,
+    /// so it finds another way. <https://github.com/moq-dev/moq/issues/14811> tracks the proof.
+    pub fn decide(&mut self, broadcast: BroadcastId, asker: Option<PeerId>) -> RouteDecision
+        ensures onward { specs.Decided asker result }
+    {
+        match self.answer(broadcast, asker) {
+            Answer::Local(route) => RouteDecision::Local(route),
+            Answer::Upstream(peer, node) => RouteDecision::Upstream { peer, node },
+            Answer::Waiting => RouteDecision::Waiting(self.wait(broadcast, asker)),
+            Answer::Ended => RouteDecision::Ended,
+            Answer::Unroutable(loss) => RouteDecision::Unroutable(loss),
+            Answer::Unauthorized => RouteDecision::Unauthorized,
+        }
+    }
+
+    fn wait(&mut self, broadcast: BroadcastId, asker: Option<PeerId>) -> Ticket {
+        if let Some(asker) = asker {
+            if let Some(Some(_)) = self.peers.get(&asker.0).map(|peer| peer.routing) {
+                // Whether a way leads back to it changes with the routes.
+                self.routed.insert(broadcast.0);
+            }
+        }
+        // Its number stays its own while someone waits for it.
+        let name = self.names.refer(broadcast.0);
+        // The node itself is no session, and those are numbered from 1.
+        let asker = match asker {
+            Some(asker) => asker.0,
+            None => 0,
+        };
+        self.waits.wait(broadcast.0, asker, name)
+    }
+
+    /// A ticket that is woken once what [`RouteNode::decide`] said may have changed, for whoever follows the way it named.
+    pub fn watch(&mut self, broadcast: BroadcastId, asker: Option<PeerId>) -> Ticket {
+        self.wait(broadcast, asker)
+    }
+
+    /// Give a ticket back, woken or not.
+    pub fn cancel(&mut self, ticket: Ticket) {
+        if let Some(name) = self.waits.end(ticket) {
+            self.release(name);
+        }
+    }
+
+    /// Give a ticket back and decide again, for the same broadcast even if nobody else refers to it any more.
+    pub fn retry(&mut self, ticket: Ticket) -> RouteDecision {
+        let broadcast = BroadcastId(ticket.broadcast());
+        let asker = match ticket.asker() {
+            0 => None,
+            asker => Some(PeerId(asker)),
+        };
+        let name = self.waits.end(ticket);
+        let decision = self.decide(broadcast, asker);
+        if let Some(name) = name {
+            self.release(name);
+        }
+        decision
+    }
+
+    /// What [`RouteNode::decide`] says, without a ticket to wait with.
+    pub fn answer(&mut self, broadcast: BroadcastId, asker: Option<PeerId>) -> Answer
+        ensures onward { specs.Onward asker result }
+    {
+        let Some(claim) = self.names.broadcast(broadcast.0) else { return Answer::Unroutable(Loss::Unknown) };
+        let mut tag = None;
+        let mut key = None;
+        if let Some(asker) = asker {
+            let Some(peer) = self.peers.get(&asker.0) else { return Answer::Unauthorized };
+            if !self.permits.scopes().allows(peer.grants.subscribe, &claim.0) {
+                return Answer::Unauthorized;
+            }
+            tag = Some(asker.0);
+            key = Some(peer.key);
+        }
+        match self.node.standing(tag, &claim) {
+            Standing::Open { origin, filing, next, .. } => {
+                return self.detour(broadcast, asker, &claim, origin, filing, next);
+            }
+            Standing::Soon => {
+                // The router says nothing of a route that comes before the claims behind it.
+                self.routed.insert(broadcast.0);
+                return Answer::Waiting;
+            }
+            Standing::Shut => {
+                if self.node.router().may_wait(key, &claim) {
+                    return Answer::Waiting;
+                }
+                if self.node.router().refuses(&claim) {
+                    return Answer::Unroutable(Loss::Lost);
+                }
+            }
+            // Even if another one ended: this one may take its place.
+            Standing::Barred => {
+                if asker.is_none() && self.locals.is_hidden(self.permits.scopes(), &claim.0, &claim.1) {
+                    return Answer::Waiting;
+                }
+            }
+        }
+        match self.names.departed(broadcast.0) {
+            Some(Departure::Ended) => Answer::Ended,
+            Some(Departure::Lost) => Answer::Unroutable(Loss::Lost),
+            Some(Departure::Offline) => Answer::Unroutable(Loss::Offline),
+            None => Answer::Unroutable(Loss::Unknown),
+        }
+    }
+
+    /// The router sends a request for `broadcast` to `next`, along the claim of `origin` filed at the path beside it: do so,
+    /// or by the best other way while that one is avoided.
+    fn detour(
+        &self,
+        id: BroadcastId,
+        asker: Option<PeerId>,
+        broadcast: &Broadcast,
+        origin: NodeName,
+        filing: Path,
+        next: Next,
+    ) -> Answer
+        ensures onward { specs.Onward asker result }
+    {
+        let Some(first) = self.by(origin, next, &(filing.clone(), broadcast.1.clone()), broadcast) else {
+            return Answer::Unroutable(Loss::Unknown);
+        };
+        match first {
+            Answer::Upstream(peer, _) => {
+                // The router never sends it back.
+                if asker == Some(peer) {
+                    return Answer::Unroutable(Loss::Unknown);
+                }
+                if !self.is_penalized(peer, id) {
+                    return first;
+                }
+            }
+            _ => return first,
+        }
+        let mut best: Option<(Order, Answer)> = None;
+        'others: for (order, way) in self.ways(asker, broadcast, origin, &filing) {
+            if let Answer::Upstream(peer, _) = way {
+                if asker == Some(peer) || self.is_penalized(peer, id) {
+                    continue;
+                }
+            }
+            let is_better = match &best {
+                Some((at, _)) => order < *at,
+                None => true,
+            };
+            if is_better {
+                best = Some((order, way));
+            }
+        }
+        match best {
+            Some((_, way)) => way,
+            // Every way is avoided, so the first is as good as any.
+            None => first,
+        }
+    }
+
+    /// Where a request for `broadcast` goes that takes `next` along `origin`'s `claim`.
+    fn by(&self, origin: NodeName, next: Next, claim: &Broadcast, broadcast: &Broadcast) -> Option<Answer> {
+        let (session, onward) = match next {
+            Next::Via(session) => (session, Some(origin)),
+            Next::Local(session) => (session, None),
+        };
+        match self.node.router().tag(session) {
+            Some(tag) => Some(Answer::Upstream(PeerId(tag), onward)),
+            // The origin's own routes have no session.
+            None => Some(Answer::Local(self.locals.serving(self.permits.scopes(), claim, &broadcast.0)?)),
+        }
+    }
+
+    /// Every way for a request that `asker` may send instead of the one along the claim of `origin` filed at `filing`.
+    fn ways(
+        &self,
+        asker: Option<PeerId>,
+        broadcast: &Broadcast,
+        origin: NodeName,
+        filing: &Path,
+    ) -> Vec<(Order, Answer)> {
+        let router = self.node.router();
+        let mut key = None;
+        let mut is_routing = false;
+        if let Some(asker) = asker {
+            if let Some(peer) = self.peers.get(&asker.0) {
+                key = Some(peer.key);
+                is_routing = peer.routing.is_some();
+            }
+        }
+        let mut ways = Vec::new();
+        // The claims at other paths that the router ranks the same are of the same run and cover this path as closely.
+        let mut level = None;
+        let mut all = Vec::new();
+        let mut filings = Vec::new();
+        filings.push(filing.clone());
+        for above in broadcast.0.ancestors() {
+            if above != *filing {
+                filings.push(above);
+            }
+        }
+        for at in filings {
+            let claim = (at, broadcast.1.clone());
+            for way in router.ways(&claim) {
+                let depth = broadcast.0.depth().saturating_sub(claim.0.depth());
+                let at = (way.claim.item.epoch, way.claim.item.above.saturating_add(depth as u64));
+                if level.is_none() {
+                    level = Some(at);
+                }
+                if level == Some(at) {
+                    all.push((claim.clone(), way));
+                }
+            }
+            if level.is_none() {
+                return ways;
+            }
+        }
+        for (claim, way) in all {
+            if !router.follows(key, way.origin, &claim) {
+                continue;
+            }
+            let Lead::To(_, reach) = router.lead(way.origin, way.next, &claim, &broadcast.0, key) else { continue };
+            // A relay was told that its request follows the offered route, or leaves it once. This leaves it here.
+            if is_routing && reach != Reach::Open {
+                continue;
+            }
+            let Some(answer) = self.by(way.origin, way.next, &claim, broadcast) else { continue };
+            let (session, onward) = match way.next {
+                Next::Via(session) => (session, true),
+                Next::Local(session) => (session, false),
+            };
+            // The claim lacks the step from here to its announcer, which the router counts.
+            let taken = way.claim.chain.len().saturating_add(if onward { 1 } else { 0 });
+            let order = (
+                claim.0 != *filing || way.origin != origin,
+                !way.closest,
+                (way.claim.draining, Reverse(way.claim.priority), way.claim.cost),
+                way.claim.marked,
+                taken,
+                way.origin,
+                session,
+            );
+            ways.push((order, answer));
+        }
+        ways
+    }
+
+    /// The peers that a request from this node could go to instead of `active`, the best first.
+    pub fn alternates(&mut self, broadcast: BroadcastId, active: PeerId) -> Vec<PeerId> {
+        let mut peers = Vec::new();
+        let Some(claim) = self.names.broadcast(broadcast.0) else { return peers };
+        let Standing::Open { origin, filing, next, .. } = self.node.standing(None, &claim) else { return peers };
+        if let Some(Answer::Local(_)) = self.by(origin, next, &(filing.clone(), claim.1.clone()), &claim) {
+            return peers;
+        }
+        let mut ways = self.ways(None, &claim, origin, &filing);
+        ways.sort_by_key(|way| way.0);
+        for (_, way) in ways {
+            let Answer::Upstream(peer, _) = way else { continue };
+            if peer != active && !peers.contains(&peer) {
+                peers.push(peer);
+            }
+        }
+        peers
+    }
+
+    /// Avoid `peer` for `broadcast` for the next `ttl`, at most ten minutes. It stays a way, and is taken when there is no
+    /// other. Whoever waits or watches decides again, and relays that can be told so leave their own way for this one no more.
+    pub fn penalize(&mut self, peer: PeerId, broadcast: BroadcastId, ttl: Duration)
+        ensures {
+            (self.new.penalties ≡ self.old.penalties)
+            ⊎ specs.Told self.old.waits self.new.waits self.new.events broadcast.field-0
+        }
+    {
+        let key = match self.peers.get(&peer.0) {
+            Some(peer) => peer.key,
+            None => return,
+        };
+        let Some(claim) = self.names.broadcast(broadcast.0) else { return };
+        let ttl = if ttl > PENALTY { PENALTY } else { ttl };
+        self.node.avoid(key, &claim, true);
+        let way = Relaxed { id: broadcast.0, peer: key, broadcast: claim };
+        self.penalties.set(peer.0, way, self.now.saturating_add(ttl));
+        self.waits.wake(broadcast.0);
+        self.report();
+    }
+
+    /// The peer said that it has no way to `broadcast` itself, or the way loops: ask it no more until the routes that led
+    /// there had time to settle. Whoever holds the claim from here is told once no other way is left.
+    pub fn refused(&mut self, peer: PeerId, broadcast: BroadcastId) {
+        let key = match self.peers.get(&peer.0) {
+            Some(peer) => peer.key,
+            None => return,
+        };
+        let Some(claim) = self.names.broadcast(broadcast.0) else { return };
+        let until = self.now.saturating_add(kixel_relay::debounce(Duration::from_millis(25)));
+        self.node.refuse(key, &claim, until);
+        self.touched.insert(claim);
+        self.settle();
+    }
+
+    /// Avoid `peer` for `broadcast` no more.
+    pub fn forgive(&mut self, peer: PeerId, broadcast: BroadcastId) {
+        if let Some(way) = self.penalties.clear((broadcast.0, peer.0)) {
+            self.node.avoid(way.peer, &way.broadcast, false);
+            self.waits.wake(broadcast.0);
+            self.report();
+        }
+    }
+
+    /// Whether `peer` is avoided for `broadcast` now.
+    pub fn is_penalized(&self, peer: PeerId, broadcast: BroadcastId) -> bool {
+        self.penalties.has((broadcast.0, peer.0))
+    }
+
+    /// It is `now`, for what is dated from here on.
+    pub fn clock(&mut self, now: Instant) {
+        if now > self.now {
+            self.now = now;
+        }
+        self.node.clock(now);
+    }
+}

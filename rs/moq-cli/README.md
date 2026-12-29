@@ -12,7 +12,7 @@ It works with FFmpeg for encoding and decoding, and can generate a test stream a
 # macOS and Linux
 curl -fsSL https://moq.sh | sh
 
-# Or from source
+# Or from source (add optional Cargo features: capture, play, transcode, openh264, pipewire)
 cargo install moq-cli
 ```
 

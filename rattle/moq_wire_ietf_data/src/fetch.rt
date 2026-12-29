@@ -1,0 +1,327 @@
+//! The stream that answers a FETCH, or that fills what a subscription passed over.
+//!
+//! It has the objects of any number of groups. Each says only how it differs from the one before.
+
+use moq_coding::coding::{Decoder, EncodeError, Encoder};
+use moq_wire_ietf_wire::Version;
+use moq_wire_ietf_wire::filter::{Location, Order};
+
+use crate::Broken;
+use crate::props::MAX_OBJECT_PROPERTIES;
+use crate::subgroup::MAX_PAYLOAD;
+
+/// The type of the stream.
+pub const FETCH: u64 = 0x05;
+
+const HAS_OBJECT: u64 = 0x04;
+const HAS_GROUP: u64 = 0x08;
+const HAS_PRIORITY: u64 = 0x10;
+const HAS_PROPERTIES: u64 = 0x20;
+const IS_DATAGRAM: u64 = 0x40;
+
+const END_OF_GROUP: u64 = 0x80;
+const END_OF_TRACK: u64 = 0x81;
+const NEVER_THERE: u64 = 0x8c;
+const UNKNOWN: u64 = 0x10c;
+const TIMED_OUT: u64 = 0x20c;
+const GONE: u64 = 0x40c;
+
+/// The next thing on the stream.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Got<'a> {
+    /// Which request it answers.
+    Header { id: u64 },
+    /// An object, whose payload has `len` bytes that come as [`Bytes`](Got::Bytes).
+    Object { at: Location, is_datagram: bool, properties: &'a [u8], len: u32 },
+    Bytes(&'a [u8]),
+    /// Nothing comes for what is between the object before and here, or this one. `is_known` says that it never was.
+    Range { last: Location, is_known: bool },
+    /// The object before was the last one of its group, or even of the track.
+    End { is_track: bool },
+    More,
+}
+
+/// Where the last thing on the stream was.
+#[derive(Clone, Copy, Drop)]
+struct Prior {
+    at: Location,
+    /// `None` after a datagram, which has none, or after a range.
+    subgroup: Option<u64>,
+}
+
+/// Reads one stream. Like [`subgroup::Reader`](crate::subgroup::Reader) it keeps no bytes.
+#[derive(Drop)]
+pub struct Reader {
+    version: Version,
+    order: Order,
+    is_open: bool,
+    prior: Option<Prior>,
+    /// Only another group can follow.
+    has_ended: bool,
+    is_over: bool,
+    left: u32,
+}
+
+impl Reader {
+    /// `order` is what the request asked for.
+    pub fn new(version: Version, order: Order) -> Reader {
+        Reader { version, order, is_open: false, prior: None, has_ended: false, is_over: false, left: 0 }
+    }
+
+    pub fn may_end(&self) -> bool {
+        self.is_open && self.left == 0
+    }
+
+    /// Whom it answers decides in which order its groups come.
+    pub fn ordered(&mut self, order: Order) {
+        self.order = order;
+    }
+
+    /// Takes the next thing from the front of `buf`.
+    pub fn next<'a>(&mut self, buf: &mut &'a [u8]) -> Result<Got<'a>, Broken> {
+        let mut r = Decoder::new(*buf, self.version.form());
+        if self.left > 0 {
+            let len = buf.len().min(self.left as usize);
+            if len == 0 {
+                return Ok(Got::More);
+            }
+            let Ok(bytes) = r.slice(len) else { return Ok(Got::More) };
+            self.left = self.left.saturating_sub(len as u32);
+            *buf = r.rest();
+            return Ok(Got::Bytes(bytes));
+        }
+        if self.is_over {
+            return if buf.is_empty() { Ok(Got::More) } else { Err(Broken::Session) };
+        }
+        let got = if self.is_open { self.read(&mut r) } else { Reader::read_header(&mut r) };
+        if r.need() > 0 {
+            return Ok(Got::More);
+        }
+        let (got, prior) = got?;
+        match &got {
+            Got::Header { .. } => self.is_open = true,
+            Got::Object { len, .. } => {
+                self.left = *len;
+                self.has_ended = false;
+            }
+            Got::Range { .. } => self.has_ended = false,
+            Got::End { is_track } => {
+                self.has_ended = true;
+                self.is_over = *is_track;
+            }
+            Got::Bytes(_) | Got::More => {}
+        }
+        if prior.is_some() {
+            self.prior = prior;
+        }
+        *buf = r.rest();
+        Ok(got)
+    }
+
+    fn read_header<'a>(r: &mut Decoder<'a>) -> Result<(Got<'a>, Option<Prior>), Broken> {
+        let Ok(kind) = r.varint() else { return Err(Broken::Session) };
+        if kind != FETCH {
+            return Err(Broken::Session);
+        }
+        let Ok(id) = r.varint() else { return Err(Broken::Session) };
+        Ok((Got::Header { id }, None))
+    }
+
+    fn read<'a>(&self, r: &mut Decoder<'a>) -> Result<(Got<'a>, Option<Prior>), Broken> {
+        let Ok(flags) = r.varint() else { return Err(Broken::Session) };
+        let since23 = self.version.since(23);
+        match flags {
+            END_OF_GROUP | END_OF_TRACK if since23 => {
+                if self.prior.is_none() || self.has_ended {
+                    return Err(Broken::Session);
+                }
+                Ok((Got::End { is_track: flags == END_OF_TRACK }, None))
+            }
+            NEVER_THERE | UNKNOWN => self.read_range(r, flags == NEVER_THERE),
+            TIMED_OUT if self.version.since(20) => self.read_range(r, false),
+            GONE if since23 => self.read_range(r, false),
+            _ if flags >= 0x80 => Err(Broken::Session),
+            _ => self.read_object(r, flags),
+        }
+    }
+
+    fn read_range<'a>(&self, r: &mut Decoder<'a>, is_known: bool) -> Result<(Got<'a>, Option<Prior>), Broken> {
+        let Ok(location) = Location::read(r) else { return Err(Broken::Session) };
+        let last = match self.prior {
+            // Since draft 23 it is relative too, and always goes up.
+            Some(prior) if self.version.since(23) => {
+                let object = if location.group == 0 {
+                    prior.at.object.checked_add(1).and_then(|next| next.checked_add(location.object))
+                } else {
+                    Some(location.object)
+                };
+                match (prior.at.group.checked_add(location.group), object) {
+                    (Some(group), Some(object)) => Location { group, object },
+                    _ => return Err(Broken::Session),
+                }
+            }
+            _ => location,
+        };
+        Ok((Got::Range { last, is_known }, Some(Prior { at: last, subgroup: None })))
+    }
+
+    fn read_object<'a>(&self, r: &mut Decoder<'a>, flags: u64) -> Result<(Got<'a>, Option<Prior>), Broken> {
+        let is_datagram = flags & IS_DATAGRAM != 0;
+        let Ok(group) = r.varint_if(flags & HAS_GROUP != 0) else { return Err(Broken::Session) };
+        let how = flags & 0x03;
+        let Ok(explicit) = r.varint_if(!is_datagram && how == 3) else { return Err(Broken::Session) };
+        let Ok(object) = r.varint_if(flags & HAS_OBJECT != 0) else { return Err(Broken::Session) };
+        let Ok(_) = r.u8_if(flags & HAS_PRIORITY != 0) else { return Err(Broken::Session) };
+        let at = match self.place(group, object) {
+            Some(at) => at,
+            None => return Err(Broken::Session),
+        };
+        let before = match self.prior {
+            Some(prior) => prior.subgroup,
+            None => None,
+        };
+        let subgroup = match how {
+            _ if is_datagram => None,
+            0 => Some(0),
+            3 => explicit,
+            // There has to be one before.
+            _ => match before {
+                Some(before) if how == 1 => Some(before),
+                Some(before) => match before.checked_add(1) {
+                    Some(next) => Some(next),
+                    None => return Err(Broken::Session),
+                },
+                None => return Err(Broken::Session),
+            },
+        };
+        let mut properties: &'a [u8] = &[];
+        if flags & HAS_PROPERTIES != 0 {
+            let Ok(len) = r.varint() else { return Err(Broken::Session) };
+            if len > MAX_OBJECT_PROPERTIES as u64 {
+                return Err(Broken::Group);
+            }
+            let Ok(bytes) = r.slice(len as usize) else { return Err(Broken::Session) };
+            properties = bytes;
+        }
+        let Ok(len) = r.varint() else { return Err(Broken::Session) };
+        if len > MAX_PAYLOAD || subgroup.unwrap_or(0) != 0 {
+            return Err(Broken::Group);
+        }
+        Ok((Got::Object { at, is_datagram, properties, len: len as u32 }, Some(Prior { at, subgroup })))
+    }
+
+    /// Where an object is. `None` if it isn't after the one before, or if nothing was before that it could be relative to.
+    fn place(&self, group: Option<u64>, object: Option<u64>) -> Option<Location> {
+        let Some(prior) = self.prior else {
+            return Some(Location { group: group?, object: object? });
+        };
+        let Some(delta) = group else {
+            if self.has_ended {
+                return None;
+            }
+            let bias = if self.version.since(23) { 2 } else { 0 };
+            let object = match object {
+                Some(delta) => prior.at.object.checked_add(delta)?.checked_add(bias)?,
+                None => prior.at.object.checked_add(1)?,
+            };
+            if object <= prior.at.object {
+                return None;
+            }
+            return Some(Location { group: prior.at.group, object });
+        };
+        let more = delta.checked_add(1)?;
+        let group = match self.order {
+            Order::Ascending => prior.at.group.checked_add(more)?,
+            Order::Descending => prior.at.group.checked_sub(more)?,
+        };
+        Some(Location { group, object: object? })
+    }
+}
+
+/// Writes one stream, whose groups ascend and whose objects are all in subgroup 0.
+#[derive(Clone, Copy, Drop)]
+pub struct Writer {
+    version: Version,
+    prior: Option<Location>,
+    /// Until there was an object, none can go by the priority of the one before it.
+    has_object: bool,
+}
+
+impl Writer {
+    /// `w` gets the start of the stream that answers the request `id`.
+    pub fn new(id: u64, version: Version, w: &mut Encoder) -> Result<Writer, EncodeError> {
+        w.varint(FETCH)?;
+        w.varint(id)?;
+        Ok(Writer { version, prior: None, has_object: false })
+    }
+
+    /// Writes all of an object but its payload, whose `len` bytes come next.
+    pub fn object(&mut self, at: Location, priority: u8, properties: &[u8], len: u32, w: &mut Encoder) -> Result<(), EncodeError> {
+        let (group, object) = match self.prior {
+            None => (Some(at.group), Some(at.object)),
+            Some(prior) if prior.group == at.group => {
+                let Some(more) = at.object.checked_sub(prior.object) else { return Err(EncodeError::InvalidState) };
+                let bias = if self.version.since(23) { 2 } else { 0 };
+                match more {
+                    0 => return Err(EncodeError::InvalidState),
+                    1 => (None, None),
+                    _ => (None, Some(more.saturating_sub(bias))),
+                }
+            }
+            Some(prior) => {
+                let Some(more) = at.group.checked_sub(prior.group) else { return Err(EncodeError::InvalidState) };
+                (Some(more.saturating_sub(1)), Some(at.object))
+            }
+        };
+        let mut flags = 0;
+        if group.is_some() {
+            flags |= HAS_GROUP;
+        }
+        if object.is_some() {
+            flags |= HAS_OBJECT;
+        }
+        if !self.has_object {
+            flags |= HAS_PRIORITY;
+        }
+        if !properties.is_empty() {
+            flags |= HAS_PROPERTIES;
+        }
+        w.varint(flags)?;
+        w.varint_if(group)?;
+        w.varint_if(object)?;
+        if !self.has_object {
+            w.u8(priority);
+        }
+        if !properties.is_empty() {
+            w.bytes(properties)?;
+        }
+        self.prior = Some(at);
+        self.has_object = true;
+        w.varint(len as u64)
+    }
+
+    /// Says that nothing comes from after the last object up to this one. `is_known` says that there never was anything.
+    pub fn range(&mut self, last: Location, is_known: bool, w: &mut Encoder) -> Result<(), EncodeError> {
+        w.varint(if is_known { NEVER_THERE } else { UNKNOWN })?;
+        let shown = match self.prior {
+            Some(prior) if self.version.since(23) => {
+                let Some(group) = last.group.checked_sub(prior.group) else { return Err(EncodeError::InvalidState) };
+                let object = if group == 0 {
+                    last.object.checked_sub(prior.object).and_then(|more| more.checked_sub(1))
+                } else {
+                    Some(last.object)
+                };
+                let Some(object) = object else { return Err(EncodeError::InvalidState) };
+                Location { group, object }
+            }
+            _ => last,
+        };
+        self.prior = Some(last);
+        shown.write(w)
+    }
+
+    /// Says that the last object ends its group. No draft before 23 can.
+    pub fn end(&mut self, w: &mut Encoder) -> Result<(), EncodeError> {
+        if self.version.since(23) && self.prior.is_some() { w.varint(END_OF_GROUP) } else { Ok(()) }
+    }
+}

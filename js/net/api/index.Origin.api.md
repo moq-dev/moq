@@ -64,7 +64,7 @@ export namespace Origin {
 		readonly discovery: Getter<boolean | undefined>;
 		follow(path: Path.Valid, options?: Origin.FollowOptions): Origin.Following;
 		request(path: Path.Valid, options?: Origin.RequestOptions): Origin.Requesting;
-		routes?(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
+		routes(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
 	}
 	export class Request {
 		readonly path: Path.Valid;
@@ -99,7 +99,7 @@ export namespace Origin {
 		readonly cost: Origin.Cost;
 		readonly draining: boolean;
 		readonly identity: Identity.Valid;
-		readonly incarnation?: Origin.Incarnation;
+		readonly incarnation: Origin.Incarnation;
 	}
 	export interface RouteOptions {
 		auth?: Auth.Credential;

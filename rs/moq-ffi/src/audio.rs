@@ -524,7 +524,7 @@ pub struct MoqAudioProducer {
 	reservation: std::sync::Mutex<Option<Arc<moq_net::bandwidth::Reservation>>>,
 	/// Held so the reservation's registry outlives extra bandwidth handles.
 	_bandwidth: Option<Arc<MoqAllocator>>,
-	children: crate::producer::Children,
+	hold: crate::producer::Hold,
 }
 
 // Closed with its broadcast before its finish, the track is released as a drop would.
@@ -536,6 +536,7 @@ impl crate::producer::Child for MoqAudioProducer {
 			self.reservation.lock().recover().take();
 		}
 		drop(producer);
+		self.hold.release();
 	}
 }
 
@@ -587,7 +588,7 @@ impl MoqAudioProducer {
 		let frame = moq_audio::Frame::try_from(frame)?;
 		let mut guard = self.inner.lock().checked()?;
 		let producer = guard.as_mut().ok_or(MoqError::Closed)?;
-		producer.write(&frame)?;
+		producer.write(&frame).map_err(MoqError::writing_audio)?;
 		Ok(())
 	}
 
@@ -605,6 +606,7 @@ impl MoqAudioProducer {
 	/// The broadcast keeps the finished track until it ends, so its finish still holds it.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::runtime().enter();
+		let owner = self.hold.owner()?;
 		// Held through the flush, so a racing broadcast close waits it out instead of
 		// missing a track that still publishes.
 		let mut inner = self.inner.lock().checked()?;
@@ -613,7 +615,7 @@ impl MoqAudioProducer {
 		self.reservation.lock().recover().take();
 		// A failed finish already ended the track with an error, so readers see the failure
 		// rather than `Dropped`, as a failed video drain does.
-		self.children.keep(producer.finish()?);
+		owner.keep(producer.finish().map_err(MoqError::writing_audio)?);
 		Ok(())
 	}
 }
@@ -663,7 +665,7 @@ impl MoqAudioProducer {
 		options: MoqAudioProducerOptions,
 	) -> Result<Arc<MoqAudioProducer>, MoqError> {
 		let _guard = crate::ffi::runtime().enter();
-		let broadcast = catalog.broadcast()?;
+		let owner = catalog.owner();
 
 		let MoqAudioProducerOptions {
 			input,
@@ -700,21 +702,22 @@ impl MoqAudioProducer {
 			options.bandwidth = bandwidth.inner().clone();
 		}
 
-		let (producer, children) = match request {
-			None => broadcast.with_state(|state| {
-				let producer =
-					moq_audio::encode::Producer::new(&state.broadcast, state.catalog.clone(), input, &options)?;
-				Ok((producer, state.children.clone()))
+		let producer = match request {
+			None => owner.with_state(|state| {
+				Ok(moq_audio::encode::Producer::new(
+					&state.broadcast,
+					state.catalog.clone(),
+					input,
+					&options,
+				)?)
 			})?,
 			Some(request) => {
-				let (catalog, children) =
-					broadcast.with_state(|state| Ok((state.catalog.clone(), state.children.clone())))?;
-				let producer = request.answer_in(&children, |request| {
+				let catalog = owner.with_state(|state| Ok(state.catalog.clone()))?;
+				request.answer_in(owner, |request| {
 					Ok(moq_audio::encode::Producer::requested(
 						request, catalog, input, &options,
 					)?)
-				})?;
-				(producer, children)
+				})?
 			}
 		};
 
@@ -725,11 +728,11 @@ impl MoqAudioProducer {
 			.as_ref()
 			.map(|bandwidth| Arc::new(bandwidth.inner().reserve(&producer.demand(), producer.bitrate())));
 
-		children.adopt(Arc::new(MoqAudioProducer {
+		owner.adopt(Arc::new(MoqAudioProducer {
 			inner: std::sync::Mutex::new(Some(producer)),
 			reservation: std::sync::Mutex::new(reservation),
 			_bandwidth: bandwidth,
-			children: children.clone(),
+			hold: crate::producer::Hold::new(owner),
 		}))
 	}
 }
@@ -825,6 +828,8 @@ fn audio_config(catalog_audio: crate::media::MoqAudio) -> Result<hang::catalog::
 	config.label = catalog_audio.label;
 	config.track = catalog_audio.track;
 	config.bitrate = catalog_audio.bitrate;
+	config.autoselect = catalog_audio.autoselect;
+	config.preference = catalog_audio.preference;
 	config.description = catalog_audio.description.map(Into::into);
 	config.container = catalog_audio.container.try_into()?;
 	config.jitter = catalog_audio.jitter;
@@ -929,6 +934,8 @@ mod tests {
 			channel_count: 2,
 			bitrate: None,
 			enabled: true,
+			autoselect: true,
+			preference: 0,
 			container: MoqContainer::Legacy,
 			jitter: None,
 			warmup: None,
@@ -966,6 +973,20 @@ mod tests {
 				"{:?}",
 				result.err()
 			);
+		}
+	}
+
+	#[test]
+	fn audio_selection_round_trips_through_the_catalog() {
+		for (autoselect, preference) in [(false, i32::MIN), (true, 0), (false, i32::MAX)] {
+			let mut catalog = moq_mux::catalog::hang::Catalog::default();
+			let mut audio = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+			audio.autoselect = autoselect;
+			audio.preference = preference;
+			catalog.audio.renditions.insert("audio".into(), audio);
+			let mut converted = crate::media::convert_catalog(catalog, moq_net::Timestamp::ZERO).unwrap();
+			let config = audio_config(converted.audio.remove("audio").unwrap()).unwrap();
+			assert_eq!((config.autoselect, config.preference), (autoselect, preference));
 		}
 	}
 

@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Counts
+pub mod Readers
+pub mod Stores
+pub mod Zeroed
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.slab_store.crate.proofs.Stores use wide
+
+pub ruleset default_tactic = (auto, wide)

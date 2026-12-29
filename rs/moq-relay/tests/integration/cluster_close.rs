@@ -22,12 +22,11 @@ fn dialer_runtime() -> tokio::runtime::Runtime {
 		.expect("dialer runtime")
 }
 
-fn dial_template() -> (moq_tokio::connect::Config, moq_tokio::quic::Config) {
-	let mut connect = moq_tokio::connect::Config::default();
-	connect.tls.insecure = Some(true);
-	let mut quic = moq_tokio::quic::Config::default();
-	quic.idle_timeout = Some((BARE_IDLE).into());
-	(connect, quic)
+fn dial_template() -> moq_tokio::client::Config {
+	let mut client = moq_tokio::client::Config::default();
+	client.connect.tls.insecure = Some(true);
+	client.quic.idle_timeout = Some((BARE_IDLE).into());
+	client
 }
 
 fn peer_url(server: &driver::endpoint::Endpoint) -> String {
@@ -63,15 +62,15 @@ async fn assert_closed_by_shutdown(conn: driver::connection::Connection) {
 async fn draining_a_pending_dial_closes_only_its_connection() {
 	kio::clock::host_time();
 	moq_tokio::crypto::install_default();
-	let (connect, quic) = dial_template();
-	let server = bare_server(&connect);
+	let template = dial_template();
+	let server = bare_server(&template.connect);
 	let mut listen = moq_tokio::listen::Config::default();
 	listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	listen.tls.generate = vec!["localhost".into()];
 	let listener = listen.init(Default::default()).unwrap();
 	let mut config = moq_tokio::client::Config::default();
-	config.connect = connect;
-	config.quic = quic;
+	config.connect = template.connect;
+	config.quic = template.quic;
 	config.dialer = listener.dialer();
 	let client = config.init().unwrap();
 	let url = peer_url(&server).parse::<url::Url>().unwrap();
@@ -91,15 +90,15 @@ async fn draining_a_pending_dial_closes_only_its_connection() {
 #[tokio::test]
 async fn closing_a_cluster_closes_its_static_dials() {
 	let _ = rind_rustls::default_provider().install_default();
-	let (connect, quic) = dial_template();
-	let server = bare_server(&connect);
+	let template = dial_template();
+	let server = bare_server(&template.connect);
 
 	let mut options = moq_relay::cluster::Options::new(Default::default());
 	options.config.connect = vec![moq_relay::cluster::Peer::new(peer_url(&server))];
 	let runtime = dialer_runtime();
 	let cluster = runtime
 		.spawn(async move {
-			let cluster = crate::spawn_cluster(options).with_connect(connect, quic);
+			let cluster = crate::spawn_cluster(options).with_connect(template);
 			let started = cluster.clone().start().await.expect("cluster start");
 			tokio::spawn(started.run());
 			cluster
@@ -127,8 +126,8 @@ async fn closing_a_cluster_ends_its_websocket_dials() {
 	let port = listener.local_addr().expect("addr").port();
 	let mut options = moq_relay::cluster::Options::new(Default::default());
 	options.config.connect = vec![moq_relay::cluster::Peer::new(format!("ws://127.0.0.1:{port}/"))];
-	let (connect, quic) = dial_template();
-	let cluster = crate::spawn_cluster(options).with_connect(connect, quic);
+	let template = dial_template();
+	let cluster = crate::spawn_cluster(options).with_connect(template);
 	let started = cluster.clone().start().await.expect("cluster start");
 	let running = tokio::spawn(started.run());
 
@@ -157,13 +156,13 @@ async fn closing_a_cluster_ends_its_websocket_dials() {
 #[tokio::test]
 async fn a_relay_shutdown_closes_its_cluster_dials() {
 	let _ = rind_rustls::default_provider().install_default();
-	let (connect, quic) = dial_template();
-	let server = bare_server(&connect);
+	let template = dial_template();
+	let server = bare_server(&template.connect);
 
 	let dir = tempfile::tempdir().expect("tempdir");
 	let mut config = config(dir.path());
-	config.connect = connect;
-	config.quic.idle_timeout = quic.idle_timeout;
+	config.connect = template.connect;
+	config.quic.idle_timeout = template.quic.idle_timeout;
 	config.cluster.connect = vec![moq_relay::cluster::Peer::new(peer_url(&server))];
 	config.auth.public = vec![moq_auth::Prefix::all()];
 

@@ -1,0 +1,723 @@
+-- Our route rule is `Route.agda`'s, on every route that nodes can hold, over every link.
+
+from RattleGenerated.Prelude use ThisTarget
+mod BridgeRoute ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌^◌, ◌*◌, ◌/◌, ◌%◌
+use Rattle.kixel_route.crate.proofs.AgdaRoute as Agda
+from Rattle.kixel_route.crate.proofs.Agda use
+    Edge, Path, any, bool, is_empty, is_on, leads_to, lex, list, mapped, nat, unit, zipped
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, and_then, bool_cmp, int_cmp, is_eq, nat_cmp
+from Rattle.kixel_net.types use node-NodeId as NodeId
+from Rattle.kixel_route.crate.proofs.Bridge use
+    Agrees, bits, bools, heads, leads, not_greater, numbers, penalties, penalty_of, self, settled, then, worse-of
+from Rattle.kixel_route.crate.proofs.Rule use offers-then, step-is-extend
+from Rattle.kixel_route.specs.Rule use
+    Floors, Link, Walk, below_floor, crossed, crosses, drained, drains_on, extend, held, id_cmp, hop_cmp, knows, last,
+    lower, node_cmp, own, pair_cmp, route_order, seed, shut_after, starts
+from Rattle.kixel_route.crate.proofs.Algebra use cross, first_of, last_cmp, routes_cmp
+from Rattle.kixel_route.types use offer-Best as Best, offer-Hop as Hop, offer-NodeName as NodeName, offer-Offer as Offer
+from Rattle.std.specs.Collections.BTree use Ascends, BTreeMap, Each, has
+from RattleGenerated.Prelude use None, Option, Some, max
+from RattleIntegers.Integer use pos, ℤ, ◌≤ℤ◌
+from native.Bool use eqb, leb, ltb
+from native.List use length, lengths
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What Agda calls a node
+
+-- Agda's proof is for any numbers that nodes have, from which `relay` and `mark` read the two parts of a name.
+pub record Naming (relay mark : ℕ → ℕ) : Type 0 where
+  pub code : NodeName → ℕ
+  pub relay_is : (node : NodeName) → relay (code node) ≡ node.relay.id
+  pub mark_is : (node : NodeName) → mark (code node) ≡ cond node.marked 1 0
+
+-- There is one for relays of any number.
+pub doubled : Naming (λ n. n / 2) (λ n. n % 2)
+doubled = record {
+  code = λ node. node.relay.id * 2 + cond node.marked 1 0;
+  relay_is = λ node. halves node.relay.id node.marked;
+  mark_is = λ node. rest node.relay.id node.marked;
+}
+  where
+    halves : (relay : ℕ) (marked : Bool) → (relay * 2 + cond marked 1 0) / 2 ≡ relay
+    halves relay false = grind
+    halves relay true = grind
+    rest : (relay : ℕ) (marked : Bool) → (relay * 2 + cond marked 1 0) % 2 ≡ cond marked 1 0
+    rest relay false = grind
+    rest relay true = grind
+
+mod _ {relay mark : ℕ → ℕ} (naming : Naming relay mark) where
+  abbrev code : NodeName → ℕ
+  code = naming.code
+
+  -- ---- A route as Agda has it, from the node that holds it
+
+  abbrev pub edges : (far : NodeName) → List Hop → Path → Path
+  edges _ [] after = after
+  edges far (hop ∷ rest) after = edges hop.node rest ((code hop.node, code far) ∷ after)
+
+  abbrev pub sessions : List Hop → List ℕ → List ℕ
+  sessions [] after = after
+  sessions (hop ∷ rest) after = sessions rest (hop.session ∷ after)
+
+  abbrev pub path_of : List Hop → Path
+  path_of [] = []
+  path_of (first ∷ rest) = edges first.node rest []
+
+  abbrev pub sessions_of : List Hop → List ℕ
+  sessions_of [] = []
+  sessions_of (_ ∷ rest) = sessions rest []
+
+  -- It leaves out only the session of the node that the route leads to, which is always 0.
+  abbrev pub valid_of : Offer → Agda.Valid
+  valid_of it = Agda.route tt it.draining (penalty_of it.priority) it.cost it.marked (path_of it.path) (sessions_of it.path)
+
+  abbrev pub weight_of : Option Offer → Agda.Weight
+  weight_of None = Agda.invalid
+  weight_of (Some it) = Agda.valid (valid_of it)
+
+  -- The node that holds a route.
+  abbrev pub end : NodeName → List Hop → NodeName
+  end far [] = far
+  end _ (hop ∷ rest) = end hop.node rest
+
+  -- ---- A link
+
+  abbrev pub nodes_of : BTreeMap NodeName (Unit {0}) → List ℕ
+  nodes_of [] = []
+  nodes_of (it ∷ rest) = code it.0 ∷ nodes_of rest
+
+  abbrev pub floors_of : Floors → List Agda.Floor
+  floors_of [] = []
+  floors_of (it ∷ rest) = Agda.floor it.0.0.id it.0.1.id it.1 ∷ floors_of rest
+
+  -- ---- Equal nodes have equal codes, and only those
+
+  same-node : (one other : NodeName) → one.relay.id ≡ other.relay.id → one.marked ≡ other.marked → one ≡ other
+  same-node one other relays marks = λ i. record { relay = record { id = relays i }; marked = marks i }
+
+  same-code : (one other : NodeName)
+      → eqb (code one) (code other) ≡ eqb one.relay.id other.relay.id && beq one.marked other.marked
+  same-code one other = by (eqb (code one) (code other)) refl
+    where
+      marks : (m n : Bool) → ◌≡◌ {A = ℕ} (cond m 1 0) (cond n 1 0) → m ≡ n
+      marks false false _ = refl
+      marks true true _ = refl
+      marks false true is = grind
+      marks true false is = grind
+      tests : (m n : Bool) → beq m n ≡ true → m ≡ n
+      tests false false _ = refl
+      tests true true _ = refl
+      tests false true is = grind
+      tests true false is = grind
+      by : (is : Bool) → eqb (code one) (code other) ≡ is
+          → is ≡ eqb one.relay.id other.relay.id && beq one.marked other.marked
+      by true is =
+          let codes : code one ≡ code other = grind (is) in
+          let relays : one.relay.id ≡ other.relay.id = sym (naming.relay_is one) ∙ ap relay codes ∙ naming.relay_is other in
+          let marked = marks one.marked other.marked (sym (naming.mark_is one) ∙ ap mark codes ∙ naming.mark_is other) in
+          same-by one.marked other.marked relays marked
+        where
+          same-by : (m n : Bool) → one.relay.id ≡ other.relay.id → m ≡ n → true ≡ eqb one.relay.id other.relay.id && beq m n
+          same-by false false relays _ = grind (relays)
+          same-by true true relays _ = grind (relays)
+          same-by false true relays is = grind
+          same-by true false relays is = grind
+      by false is = apart (eqb one.relay.id other.relay.id && beq one.marked other.marked) refl
+        where
+          apart : (both : Bool) → eqb one.relay.id other.relay.id && beq one.marked other.marked ≡ both → false ≡ both
+          apart false _ = refl
+          apart true are =
+              let relays : one.relay.id ≡ other.relay.id = grind (are) in
+              let marked = tests one.marked other.marked (grind (are)) in
+              let codes = ap naming.code (same-node one other relays marked) in
+              grind (codes, is)
+
+  -- ---- Paths
+
+  -- Only the first node of a path can be a marked identity, and then the next is the node itself. The one that holds a
+  -- route never is.
+  abbrev pub Plain : List Hop → Type 0
+  Plain [] = Unit {0}
+  Plain (hop ∷ rest) = (hop.node.marked ≡ false) × Plain rest
+
+  abbrev pub Built : List Hop → Type 0
+  Built [] = ⊥
+  Built (only ∷ []) = only.node.marked ≡ false
+  Built (first ∷ (next ∷ rest)) = (first.node.marked ≡ true → next.node.relay.id ≡ first.node.relay.id) × Plain (next ∷ rest)
+
+  edges-end : (far : NodeName) (rest : List Hop) (after : Path) (hop : Hop)
+      → edges far (rest ++ [ hop ]) after ≡ (code hop.node, code (end far rest)) ∷ edges far rest after
+  edges-end far [] after hop = refl
+  edges-end far (first ∷ rest) after hop = edges-end first.node rest ((code first.node, code far) ∷ after) hop
+
+  sessions-end : (rest : List Hop) (after : List ℕ) (hop : Hop)
+      → sessions (rest ++ [ hop ]) after ≡ hop.session ∷ sessions rest after
+  sessions-end [] after hop = refl
+  sessions-end (first ∷ rest) after hop = sessions-end rest (first.session ∷ after) hop
+
+  edges-length : (far : NodeName) (rest : List Hop) (after : Path)
+      → length (edges far rest after) ≡ length rest + length after
+  edges-length far [] after = grind
+  edges-length far (hop ∷ rest) after = grind (lengths, edges-length hop.node rest ((code hop.node, code far) ∷ after))
+
+  edges-start : (far : NodeName) (rest : List Hop) → is_empty (edges far rest []) ≡ is_empty rest
+  edges-start far [] = refl
+  edges-start far (hop ∷ rest) = goes hop.node rest (code hop.node, code far) []
+    where
+      goes : (far : NodeName) (rest : List Hop) (edge : Edge) (after : Path) → is_empty (edges far rest (edge ∷ after)) ≡ false
+      goes far [] edge after = refl
+      goes far (hop ∷ rest) edge after = goes hop.node rest (code hop.node, code far) (edge ∷ after)
+
+  -- ---- Loops
+
+  same-plain : (me hop : NodeName) → me.marked ≡ false → hop.marked ≡ false
+      → eqb (code me) (code hop) ≡ eqb hop.relay.id me.relay.id
+  same-plain me hop plain plain' = grind (same-code me hop, plain, plain')
+
+  edges-on : (me far : NodeName) (rest : List Hop) (after : Path) → me.marked ≡ false → Plain rest
+      → is_on (code me) (edges far rest after)
+        ≡ is_on (code me) after || (not (is_empty rest) && (eqb (code me) (code far) || crosses me.relay.id rest))
+  edges-on me far [] after plain _ = grind
+  edges-on me far (hop ∷ []) after plain are = grind (same-plain me hop.node plain are.0)
+  edges-on me far (hop ∷ (next ∷ rest)) after plain are =
+      grind (edges-on me hop.node (next ∷ rest) ((code hop.node, code far) ∷ after) plain are.1, same-plain me hop.node plain are.0)
+
+  edges-lead : (me far : NodeName) (rest : List Hop) (to : ℕ) (after : Path)
+      → leads_to (code me, code (end far rest)) (edges far rest ((code far, to) ∷ after)) ≡ not (eqb (code me) (code (end far rest)))
+  edges-lead me far [] to after = grind
+  edges-lead me far (hop ∷ rest) to after = edges-lead me hop.node rest (code far) ((code far, to) ∷ after)
+
+  path-leads : (me far : NodeName) (rest : List Hop)
+      → leads_to (code me, code (end far rest)) (edges far rest []) ≡ not (eqb (code me) (code (end far rest)))
+  path-leads me far [] = refl
+  path-leads me far (hop ∷ rest) = edges-lead me hop.node rest (code far) []
+
+  -- Who holds a route is on its path.
+  end-on : (me far : NodeName) (rest : List Hop) → me.marked ≡ false → Plain rest
+      → eqb (code me) (code (end far rest)) ≡ true → eqb (code me) (code far) || crosses me.relay.id rest ≡ true
+  end-on me far [] plain are is = grind (is)
+  end-on me far (hop ∷ rest) plain are is =
+      grind (end-on me hop.node rest plain are.1 is, same-plain me hop.node plain are.0)
+
+  -- Agda refuses a link that doesn't lead on from the path, or whose near end is on it. Both are our one test.
+  loops : (me : NodeName) (first : Hop) (rest : List Hop) → me.marked ≡ false → Built (first ∷ rest)
+      → not (leads_to (code me, code (end first.node rest)) (path_of (first ∷ rest))) || is_on (code me) (path_of (first ∷ rest))
+        ≡ crosses me.relay.id (first ∷ rest)
+  loops me first [] plain built = grind (same-plain me first.node plain built)
+  loops me first (next ∷ rest) plain built = by first.node.marked refl
+      (end-on me first.node (next ∷ rest) plain built.1) (edges-on me first.node (next ∷ rest) [] plain built.1)
+      (path-leads me first.node (next ∷ rest)) (same-code me first.node)
+    where
+      by : (marked : Bool) → first.node.marked ≡ marked
+          → (eqb (code me) (code (end first.node (next ∷ rest))) ≡ true
+            → eqb (code me) (code first.node) || crosses me.relay.id (next ∷ rest) ≡ true)
+          → is_on (code me) (edges first.node (next ∷ rest) [])
+            ≡ is_on (code me) [] || (not (is_empty (next ∷ rest)) && (eqb (code me) (code first.node) || crosses me.relay.id (next ∷ rest)))
+          → leads_to (code me, code (end first.node (next ∷ rest))) (edges first.node (next ∷ rest) [])
+            ≡ not (eqb (code me) (code (end first.node (next ∷ rest))))
+          → eqb (code me) (code first.node) ≡ eqb me.relay.id first.node.relay.id && beq me.marked first.node.marked
+          → not (leads_to (code me, code (end first.node (next ∷ rest))) (path_of (first ∷ (next ∷ rest))))
+            || is_on (code me) (path_of (first ∷ (next ∷ rest)))
+            ≡ crosses me.relay.id (first ∷ (next ∷ rest))
+      by false is ends on leads same = grind (is, plain, ends, on, leads, same)
+      by true is ends on leads same = grind (is, plain, built.0 is, ends, on, leads, same)
+
+  -- ---- Nodes that drain
+
+  cmp-same : (one other : NodeName) → eqb (code one) (code other) ≡ is_eq (node_cmp one other)
+  cmp-same one other = by one.marked other.marked refl refl (same-code one other)
+    where
+      by : (m n : Bool) → one.marked ≡ m → other.marked ≡ n
+          → eqb (code one) (code other) ≡ eqb one.relay.id other.relay.id && beq one.marked other.marked
+          → eqb (code one) (code other) ≡ is_eq (node_cmp one other)
+      by false false is is' same = grind (is, is', same)
+      by false true is is' same = grind (is, is', same)
+      by true false is is' same = grind (is, is', same)
+      by true true is is' same = grind (is, is', same)
+
+  node-less : (a b c : NodeName) → node_cmp a b ≡ Less → node_cmp b c ≡ Less → node_cmp a c ≡ Less
+  node-less a b c one other = grind
+
+  nodes-none : (node key : NodeName) (rest : BTreeMap NodeName (Unit {0})) → node_cmp node key ≡ Less
+      → Each (λ (it : NodeName × Unit {0}). node_cmp key it.0 ≡ Less) rest → Agda.is_in (code node) (nodes_of rest) ≡ false
+  nodes-none node key [] less above = refl
+  nodes-none node key (first ∷ rest) less above =
+      grind (nodes-none node key rest less above.1, cmp-same node first.0, node-less node key first.0 less above.0)
+
+  nodes-in : (node : NodeName) (nodes : BTreeMap NodeName (Unit {0})) → Ascends node_cmp nodes
+      → Agda.is_in (code node) (nodes_of nodes) ≡ drained nodes node
+  nodes-in node [] ascends = refl
+  nodes-in node (first ∷ rest) ascends = by (node_cmp node first.0) refl (nodes-in node rest ascends.1)
+    where
+      by : (is : Ordering) → node_cmp node first.0 ≡ is
+          → Agda.is_in (code node) (nodes_of rest) ≡ drained rest node
+          → Agda.is_in (code node) (nodes_of (first ∷ rest)) ≡ drained (first ∷ rest) node
+      by Less is _ = grind (is, cmp-same node first.0, nodes-none node first.0 rest is ascends.0)
+      by Equal is _ = grind (is, cmp-same node first.0)
+      by Greater is later = grind (is, cmp-same node first.0, later)
+
+  -- Agda looks at the far end of each edge, and at the neighbour.
+  edges-drain : (nodes : BTreeMap NodeName (Unit {0})) (far : NodeName) (rest : List Hop) (after : Path) → Ascends node_cmp nodes
+      → any (λ (it : ℕ). Agda.is_in it (nodes_of nodes)) (code (end far rest) ∷ mapped (λ (it : Edge). it.1) (edges far rest after))
+        ≡ (drained nodes far || drains_on (drained nodes) rest)
+          || any (λ (it : ℕ). Agda.is_in it (nodes_of nodes)) (mapped (λ (it : Edge). it.1) after)
+  edges-drain nodes far [] after ascends = grind (nodes-in far nodes ascends)
+  edges-drain nodes far (hop ∷ rest) after ascends =
+      grind (edges-drain nodes hop.node rest ((code hop.node, code far) ∷ after) ascends, nodes-in far nodes ascends)
+
+  -- ---- Closed sessions
+
+  id-less : (a b c : NodeId) → id_cmp a b ≡ Less → id_cmp b c ≡ Less → id_cmp a c ≡ Less
+  id-less a b c one other = grind
+
+  pair-less : (a b c : NodeId × NodeId) → pair_cmp a b ≡ Less → pair_cmp b c ≡ Less → pair_cmp a c ≡ Less
+  pair-less a b c one other = grind
+
+  pair-same : (one other : NodeId × NodeId) → is_eq (pair_cmp one other) ≡ eqb one.0.id other.0.id && eqb one.1.id other.1.id
+  pair-same one other = grind
+
+  pair-equal : (one other : NodeId × NodeId) → pair_cmp one other ≡ Equal → one ≡ other
+  pair-equal one other is =
+      let nears : one.0.id ≡ other.0.id = grind (is, pair-same one other) in
+      let fars : one.1.id ≡ other.1.id = grind (is, pair-same one other) in
+      λ i. (record { id = nears i }, record { id = fars i })
+
+  -- A pair before all of these is none of them.
+  floors-none : (hop : Hop) (far : NodeName) (rest : Floors)
+      → Each (λ (it : (NodeId × NodeId) × ℕ). pair_cmp (hop.node.relay, far.relay) it.0 ≡ Less) rest
+      → Agda.closed relay mark (floors_of rest) ((code hop.node, code far), hop.session) ≡ false
+  floors-none hop far [] before = refl
+  floors-none hop far (first ∷ rest) before =
+      grind (floors-none hop far rest before.1, before.0, pair-same (hop.node.relay, far.relay) first.0,
+        naming.relay_is hop.node, naming.relay_is far)
+
+  before-all : (pair key : NodeId × NodeId) (rest : Floors) → pair_cmp pair key ≡ Less
+      → Each (λ (it : (NodeId × NodeId) × ℕ). pair_cmp key it.0 ≡ Less) rest
+      → Each (λ (it : (NodeId × NodeId) × ℕ). pair_cmp pair it.0 ≡ Less) rest
+  before-all pair key [] less above = tt
+  before-all pair key (first ∷ rest) less above = (pair-less pair key first.0 less above.0, before-all pair key rest less above.1)
+
+  floors-in : (hop : Hop) (far : NodeName) (floors : Floors) → Ascends pair_cmp floors
+      → Agda.closed relay mark (floors_of floors) ((code hop.node, code far), hop.session) ≡ below_floor floors (Some far) hop
+  floors-in hop far [] ascends = refl
+  floors-in hop far (first ∷ rest) ascends = by (pair_cmp (hop.node.relay, far.relay) first.0) refl (floors-in hop far rest ascends.1)
+    where
+      by : (is : Ordering) → pair_cmp (hop.node.relay, far.relay) first.0 ≡ is
+          → Agda.closed relay mark (floors_of rest) ((code hop.node, code far), hop.session) ≡ below_floor rest (Some far) hop
+          → Agda.closed relay mark (floors_of (first ∷ rest)) ((code hop.node, code far), hop.session)
+            ≡ below_floor (first ∷ rest) (Some far) hop
+      by Less is _ =
+          grind (is, pair-same (hop.node.relay, far.relay) first.0, naming.relay_is hop.node, naming.relay_is far,
+            floors-none hop far rest (before-all (hop.node.relay, far.relay) first.0 rest is ascends.0))
+      by Equal is _ =
+          let others = subst (λ (key : NodeId × NodeId). Each (λ (it : (NodeId × NodeId) × ℕ). pair_cmp key it.0 ≡ Less) rest)
+              (sym (pair-equal (hop.node.relay, far.relay) first.0 is)) ascends.0 in
+          grind (is, pair-same (hop.node.relay, far.relay) first.0, naming.relay_is hop.node, naming.relay_is far,
+            floors-none hop far rest others)
+      by Greater is later =
+          grind (is, pair-same (hop.node.relay, far.relay) first.0, naming.relay_is hop.node, naming.relay_is far, later)
+
+  edges-shut : (floors : Floors) (far : NodeName) (rest : List Hop) (after : Path) (numbers : List ℕ) → Ascends pair_cmp floors
+      → any (Agda.closed relay mark (floors_of floors)) (zipped (edges far rest after) (sessions rest numbers))
+        ≡ shut_after [] floors (Some far) rest || any (Agda.closed relay mark (floors_of floors)) (zipped after numbers)
+  edges-shut floors far [] after numbers ascends = refl
+  edges-shut floors far (hop ∷ rest) after numbers ascends =
+      grind (edges-shut floors hop.node rest ((code hop.node, code far) ∷ after) (hop.session ∷ numbers) ascends,
+        floors-in hop far floors ascends)
+
+  -- Our router also refuses a route that names a closed session by name. Agda has no such list, as each that a route
+  -- can name is below a floor too.
+  abbrev pub names_dead : BTreeMap Hop NodeName → List Hop → Bool
+  names_dead _ [] = false
+  names_dead dead (hop ∷ rest) = has (hop_cmp hop) dead || names_dead dead rest
+
+  dead-too : (dead : BTreeMap Hop NodeName) (floors : Floors) (far : Option NodeName) (path : List Hop)
+      → shut_after dead floors far path ≡ names_dead dead path || shut_after [] floors far path
+  dead-too dead floors far [] = refl
+  dead-too dead floors far (hop ∷ rest) = grind (dead-too dead floors (Some hop.node) rest)
+
+  dead-covered : (dead : BTreeMap Hop NodeName) (floors : Floors) (path : List Hop)
+      → (names_dead dead path ≡ true → shut_after [] floors None path ≡ true)
+      → shut_after dead floors None path ≡ shut_after [] floors None path
+  dead-covered dead floors path covered = grind (dead-too dead floors None path, covered)
+
+  -- ---- A step
+
+  -- A link over which a neighbour offers a route, with what the receiver knows. `claimed` is whether the neighbour
+  -- announces a claim, which our router asks of it elsewhere.
+  pub record Crossing : Type 0 where
+    pub cost : ℕ
+    pub priority : ℤ
+    pub drains : Bool
+    pub nodes : BTreeMap NodeName (Unit {0})
+    pub dead : BTreeMap Hop NodeName
+    pub floors : Floors
+    pub marked_here : Bool
+    pub marked_there : Bool
+    pub claimed : Bool
+    pub session : ℕ
+
+  abbrev pub ours : Crossing → Link
+  ours it = record {
+    cost = it.cost;
+    priority = it.priority;
+    drains = it.drains;
+    known = knows it.nodes it.dead it.floors;
+    marked_here = it.marked_here;
+    marked_there = it.marked_there;
+    session = it.session;
+  }
+
+  abbrev pub agdas : Crossing → Agda.Link
+  agdas it = Agda.link true it.cost (penalty_of it.priority) it.drains (nodes_of it.nodes) (floors_of it.floors)
+      it.marked_here it.marked_there it.claimed it.session
+
+  -- What holds of all that a node of ours knows: the maps ascend, as every `BTreeMap` does, and what is closed by name
+  -- is closed by a floor too, which is only tested.
+  pub record Sound (it : Crossing) (path : List Hop) : Type 0 where
+    pub nodes : Ascends node_cmp it.nodes
+    pub floors : Ascends pair_cmp it.floors
+    pub covered : names_dead it.dead path ≡ true → shut_after [] it.floors None path ≡ true
+
+  -- Agda's tests, one within the other, are one.
+  decides : (leads on refused loop : Bool) (next : Agda.Weight) → not leads || on ≡ loop
+      → cond leads (cond on Agda.invalid (cond refused Agda.invalid next)) (cond on Agda.invalid Agda.invalid)
+        ≡ cond (loop || refused) Agda.invalid next
+  decides true true refused loop next is = grind (is)
+  decides true false refused loop next is = grind (is)
+  decides false true refused loop next is = grind (is)
+  decides false false refused loop next is = grind (is)
+
+  weighs : (offered refused : Bool) (next : Offer)
+      → weight_of (cond offered (cond refused None (Some next)) None) ≡ cond (refused || not offered) Agda.invalid (Agda.valid (valid_of next))
+  weighs true true next = refl
+  weighs true false next = refl
+  weighs false true next = refl
+  weighs false false next = refl
+
+  shuffled : (loop none marked long dear shut : Bool)
+      → loop || (none || (marked || (long || (dear || shut)))) ≡ (loop || (marked || ((long || shut) || dear))) || none
+  shuffled true _ _ _ _ _ = refl
+  shuffled false true true _ _ _ = refl
+  shuffled false false true _ _ _ = refl
+  shuffled false true false long dear shut = grind
+  shuffled false false false true _ _ = refl
+  shuffled false false false false true true = refl
+  shuffled false false false false true false = refl
+  shuffled false false false false false true = refl
+  shuffled false false false false false false = refl
+
+  none-offered : (claimed : Bool) (first : Hop) (rest : List Hop)
+      → is_empty (path_of (first ∷ rest)) && not claimed ≡ not (claimed || ltb 1 (length (first ∷ rest)))
+  none-offered claimed first [] = grind
+  none-offered claimed first (next ∷ rest) = grind (edges-start first.node (next ∷ rest), lengths)
+
+  too-long : (first : Hop) (rest : List Hop) → leb 32 (suc (length (path_of (first ∷ rest)))) ≡ leb 32 (length (first ∷ rest))
+  too-long first rest = grind (edges-length first.node rest [], lengths)
+
+  too-dear : (cost more : ℕ) → ltb 18446744073709551615 (more + cost) ≡ not (ltb (cost + more) (2 ^ 64))
+  too-dear cost more = grind
+
+  or-false : (it : Bool) → it || false ≡ it
+  or-false true = refl
+  or-false false = refl
+
+  is-shut : (it : Crossing) (first : Hop) (rest : List Hop) → Sound it (first ∷ rest)
+      → any (Agda.closed relay mark (floors_of it.floors)) (zipped (path_of (first ∷ rest)) (sessions_of (first ∷ rest)))
+        ≡ shut_after it.dead it.floors None (first ∷ rest)
+  is-shut it first rest sound =
+      edges-shut it.floors first.node rest [] [] sound.floors
+      ∙ or-false (shut_after [] it.floors (Some first.node) rest)
+      ∙ sym (dead-covered it.dead it.floors (first ∷ rest) sound.covered)
+
+  drains-same : (it : Crossing) (first : Hop) (rest : List Hop) (draining : Bool) → Sound it (first ∷ rest)
+      → draining || (it.drains || Agda.marks (agdas it) (0, code (end first.node rest)) (path_of (first ∷ rest)))
+        ≡ (draining || it.drains) || drains_on (drained it.nodes) (first ∷ rest)
+  drains-same it first rest draining sound = grind (edges-drain it.nodes first.node rest [] sound.nodes)
+
+  last-end : (first : Hop) (rest : List Hop) → last (first ∷ rest) ≡ Some (end first.node rest)
+  last-end first [] = refl
+  last-end first (next ∷ rest) = last-end next rest
+
+  -- Our step refuses, or gives a route, as Agda's does.
+  step-on : (it : Crossing) (me : NodeName) (first : Hop) (rest : List Hop) (draining : Bool) (priority : ℤ) (cost : ℕ) (marked : Bool)
+      → Built (first ∷ rest) → me.marked ≡ false → Sound it (first ∷ rest)
+      → Agda.extend relay mark (agdas it) (code me, code (end first.node rest))
+          (Agda.valid (valid_of (record { path = first ∷ rest; draining = draining; priority = priority; cost = cost; marked = marked })))
+        ≡ weight_of (cross it.claimed (ours it) me
+            (record { path = first ∷ rest; draining = draining; priority = priority; cost = cost; marked = marked }))
+  step-on it me first rest draining priority cost marked built plain sound =
+      let path = first ∷ rest in
+      let hop : Hop = record { node = me; session = it.session } in
+      let loop = crosses me.relay.id path in
+      let next : Agda.Valid = Agda.route tt (draining || (it.drains || Agda.marks (agdas it) (0, code (end first.node rest)) (path_of path)))
+          (max (penalty_of it.priority) (penalty_of priority)) (it.cost + cost) (marked || it.marked_here)
+          ((code me, code (end first.node rest)) ∷ path_of path) (it.session ∷ sessions_of path) in
+      let taken : Offer = record {
+        path = path ++ [ hop ];
+        draining = (draining || it.drains) || drains_on (drained it.nodes) path;
+        priority = lower priority it.priority;
+        cost = cost + it.cost;
+        marked = marked || it.marked_here;
+      } in
+      let same : next ≡ valid_of taken = λ i. Agda.route tt (drains-same it first rest draining sound i) (worse-of priority it.priority i)
+          ((let sum : it.cost + cost ≡ cost + it.cost = omega in sum) i) (marked || it.marked_here)
+          (sym (edges-end first.node rest [] hop) i) (sym (sessions-end rest [] hop) i) in
+      let refused : Bool = Agda.refuses relay mark (agdas it) (code me, code (end first.node rest))
+          (valid_of (record { path = path; draining = draining; priority = priority; cost = cost; marked = marked })) in
+      let refuses : loop || refused ≡ (loop || ((marked && it.marked_there)
+              || ((leb 32 (length path) || shut_after it.dead it.floors None path) || not (ltb (cost + it.cost) (2 ^ 64)))))
+            || not (it.claimed || ltb 1 (length path)) =
+          (λ i. loop || (none-offered it.claimed first rest i || ((marked && it.marked_there)
+            || (too-long first rest i || (too-dear cost it.cost i || is-shut it first rest sound i)))))
+          ∙ shuffled loop (not (it.claimed || ltb 1 (length path))) (marked && it.marked_there) (leb 32 (length path))
+              (not (ltb (cost + it.cost) (2 ^ 64))) (shut_after it.dead it.floors None path) in
+      decides (leads_to (code me, code (end first.node rest)) (path_of path)) (is_on (code me) (path_of path)) refused loop
+        (Agda.valid next) (loops me first rest plain built)
+      ∙ (λ i. cond (refuses i) Agda.invalid (Agda.valid (same i)))
+      ∙ sym (weighs (it.claimed || ltb 1 (length path)) (loop || ((marked && it.marked_there)
+              || ((leb 32 (length path) || shut_after it.dead it.floors None path) || not (ltb (cost + it.cost) (2 ^ 64))))) taken)
+
+  -- For a route that `you` holds and offers `me`.
+  pub step-is-agda : (it : Crossing) (me you : NodeName) (offer : Offer)
+      → last offer.path ≡ Some you → Built offer.path → me.marked ≡ false → Sound it offer.path
+      → Agda.extend relay mark (agdas it) (code me, code you) (Agda.valid (valid_of offer))
+        ≡ weight_of (cross it.claimed (ours it) me offer)
+  step-is-agda it me you offer ends built plain sound = by offer.path ends built sound
+    where
+      by : (path : List Hop) → last path ≡ Some you → Built path → Sound it path
+          → Agda.extend relay mark (agdas it) (code me, code you) (Agda.valid (valid_of (record offer { path = path })))
+            ≡ weight_of (cross it.claimed (ours it) me (record offer { path = path }))
+      by [] ends built sound = absurd built
+      by (first ∷ rest) ends built sound =
+          let holds : end first.node rest ≡ you = grind (last-end first rest, ends) in
+          subst (λ (you : NodeName). Agda.extend relay mark (agdas it) (code me, code you)
+                (Agda.valid (valid_of (record offer { path = first ∷ rest })))
+              ≡ weight_of (cross it.claimed (ours it) me (record offer { path = first ∷ rest }))) holds
+            (step-on it me first rest offer.draining offer.priority offer.cost offer.marked built plain sound)
+
+  -- ---- What nodes can hold
+
+  plain-end : (path : List Hop) (hop : Hop) → Plain path → hop.node.marked ≡ false → Plain (path ++ [ hop ])
+  plain-end [] hop plain is = (is, tt)
+  plain-end (first ∷ rest) hop plain is = (plain.0, plain-end rest hop plain.1 is)
+
+  built-end : (path : List Hop) (hop : Hop) → Built path → hop.node.marked ≡ false → Built (path ++ [ hop ])
+  built-end [] hop built is = absurd built
+  built-end (only ∷ []) hop built is = (λ marked. grind (marked, built), (is, tt))
+  built-end (first ∷ (next ∷ rest)) hop built is = (built.0, plain-end (next ∷ rest) hop built.1 is)
+
+  pub walk-is-built : (route : Offer) → Walk route → Built route.path
+  walk-is-built _ (starts me origin plain is) = begins origin.marked refl
+    where
+      begins : (marked : Bool) → origin.marked ≡ marked → Built (held me 0 (seed origin)).path
+      begins false eq = subst (λ (marked : Bool). Built (cond marked [ (record { node = origin; session = 0 }) ] []
+          ++ [ (record { node = me; session = 0 }) ])) (sym eq) plain
+      begins true eq = subst (λ (marked : Bool). Built (cond marked [ (record { node = origin; session = 0 }) ] []
+          ++ [ (record { node = me; session = 0 }) ])) (sym eq) (λ _. is, (plain, tt))
+  walk-is-built _ (crossed link me route next walk plain is) =
+      let path : next.path ≡ route.path ++ [ (record { node = me; session = link.session }) ] = grind (is) in
+      subst Built (sym path) (built-end route.path (record { node = me; session = link.session }) (walk-is-built route walk) plain)
+
+  -- `Route.agda`'s rule is ours, for each route that nodes can hold, whatever the links that it crossed.
+  pub walk-is-agda : (it : Crossing) (me you : NodeName) (offer : Offer) → Walk offer → last offer.path ≡ Some you
+      → me.marked ≡ false → Sound it offer.path
+      → Agda.extend relay mark (agdas it) (code me, code you) (Agda.valid (valid_of offer))
+        ≡ weight_of (cross it.claimed (ours it) me offer)
+  walk-is-agda it me you offer walk ends plain sound = step-is-agda it me you offer ends (walk-is-built offer walk) plain sound
+
+  last-held : (path : List Hop) (hop : Hop) → last (path ++ [ hop ]) ≡ Some hop.node
+  last-held [] hop = refl
+  last-held (_ ∷ []) hop = refl
+  last-held (_ ∷ (next ∷ rest)) hop = last-held (next ∷ rest) hop
+
+  -- The same of what the port runs: `onward` at one relay, and then `arrive` at the next. `Route.agda` makes one step of
+  -- the two. A neighbour's route to itself is offered here whether it announces a claim or not, so `claimed` is true.
+  pub port-is-agda : (it : Crossing) (me you : NodeName) (session : ℕ) (offer : Offer) → Walk (held you session offer)
+      → eqb you.relay.id me.relay.id ≡ false → it.claimed ≡ true → me.marked ≡ false → Sound it (held you session offer).path
+      → Agda.extend relay mark (agdas it) (code me, code you) (Agda.valid (valid_of (held you session offer)))
+        ≡ weight_of (offers-then you me session (ours it) offer)
+  port-is-agda it me you session offer walk apart claimed plain sound =
+      walk-is-agda it me you (held you session offer) walk (last-held offer.path (record { node = you; session = session })) plain sound
+      ∙ (λ i. weight_of (cond (claimed i || ltb 1 (length (held you session offer).path)) (extend (ours it) me (held you session offer)) None))
+      ∙ ap weight_of (sym (step-is-extend you me session (ours it) offer apart))
+
+  -- Where routes start: a node's route to itself.
+  pub trivial-is-agda : (me : NodeName) → me.marked ≡ false → Agda.trivial ≡ weight_of (own me me false)
+  trivial-is-agda me plain = by me.marked plain
+    where
+      by : (marked : Bool) → marked ≡ false
+          → Agda.trivial ≡ weight_of (cond (marked && false) None (Some (held me 0 (record {
+            path = cond marked [ (record { node = me; session = 0 }) ] [];
+            draining = false;
+            priority = pos 127;
+            cost = 0;
+            marked = marked;
+          }))))
+      by false _ = refl
+      by true is = grind
+
+  -- And to its marked identity, which Agda has one free and marked link away from it.
+  pub own-is-agda : (me origin : NodeName) (claimed : Bool) → me.marked ≡ false → origin.marked ≡ true
+      → Agda.extend relay mark (Agda.link true 0 0 false [] [] true false claimed 0) (code me, code origin) Agda.trivial
+        ≡ weight_of (cond claimed (own me origin false) None)
+  own-is-agda me origin claimed plain marked =
+      let apart : eqb (code me) (code origin) ≡ false = grind (same-code me origin, plain, marked) in
+      by (eqb (code me) (code origin)) apart claimed origin.marked marked
+    where
+      by : (loop : Bool) → loop ≡ false → (claimed marked : Bool) → marked ≡ true
+          → cond (not loop) (cond (not claimed || false) Agda.invalid (Agda.valid (Agda.route tt false 0 0 true
+              ((code me, code origin) ∷ []) (0 ∷ [])))) Agda.invalid
+            ≡ weight_of (cond claimed (cond (marked && false) None (Some (held me 0 (record {
+              path = cond marked [ (record { node = origin; session = 0 }) ] [];
+              draining = false;
+              priority = pos 127;
+              cost = 0;
+              marked = marked;
+            })))) None)
+      by false _ true true _ = refl
+      by false _ false true _ = refl
+      by false _ _ false is = absurd (grind (is))
+      by true is _ _ _ = absurd (grind (is))
+
+  -- ---- A choice
+
+  -- Two neighbours order as Agda orders the first edges of their paths: by relay, unmarked first.
+  neighbours : (me one other : NodeName) → node_cmp one other ≢ Equal
+      → Agrees (lex nat (lex nat (lex nat nat))) (code me, (relay (code one), (mark (code one), code one)))
+          (code me, (relay (code other), (mark (code other), code other))) (node_cmp one other)
+  neighbours me one other differs =
+      let all = then nat (lex nat (lex nat nat)) (code me) (code me) (relay (code one), (mark (code one), code one))
+          (relay (code other), (mark (code other), code other)) (nat_cmp (code me) (code me))
+          (and_then (nat_cmp (relay (code one)) (relay (code other)))
+            (and_then (nat_cmp (mark (code one)) (mark (code other))) (nat_cmp (code one) (code other))))
+          (numbers (code me) (code me))
+          (then nat (lex nat nat) (relay (code one)) (relay (code other)) (mark (code one), code one) (mark (code other), code other)
+            (nat_cmp (relay (code one)) (relay (code other)))
+            (and_then (nat_cmp (mark (code one)) (mark (code other))) (nat_cmp (code one) (code other)))
+            (numbers (relay (code one)) (relay (code other)))
+            (then nat nat (mark (code one)) (mark (code other)) (code one) (code other) (nat_cmp (mark (code one)) (mark (code other)))
+              (nat_cmp (code one) (code other)) (numbers (mark (code one)) (mark (code other))) (numbers (code one) (code other)))) in
+      let names : and_then (nat_cmp (code me) (code me)) (and_then (nat_cmp (relay (code one)) (relay (code other)))
+            (and_then (nat_cmp (mark (code one)) (mark (code other))) (nat_cmp (code one) (code other)))) ≡ node_cmp one other =
+          (λ i. and_then (self (code me) i) (and_then (nat_cmp (naming.relay_is one i) (naming.relay_is other i))
+            (and_then (nat_cmp (naming.mark_is one i) (naming.mark_is other i)) (nat_cmp (code one) (code other)))))
+          ∙ (λ i. and_then (nat_cmp one.relay.id other.relay.id) (and_then (bits one.marked other.marked i) (nat_cmp (code one) (code other))))
+          ∙ settled (nat_cmp one.relay.id other.relay.id) (bool_cmp one.marked other.marked) (nat_cmp (code one) (code other)) differs in
+      subst (λ (is : Ordering). Agrees (lex nat (lex nat (lex nat nat))) (code me, (relay (code one), (mark (code one), code one)))
+          (code me, (relay (code other), (mark (code other), code other))) is) names all
+
+  regroups : (draining priority cost marked length neighbour via : Ordering) → neighbour ≢ Equal
+      → and_then draining (and_then priority (and_then cost (and_then marked (and_then length neighbour))))
+        ≡ and_then (and_then draining (and_then priority cost)) (and_then marked (and_then Equal (and_then length (and_then neighbour via))))
+  regroups Less _ _ _ _ _ _ _ = refl
+  regroups Greater _ _ _ _ _ _ _ = refl
+  regroups Equal Less _ _ _ _ _ _ = refl
+  regroups Equal Greater _ _ _ _ _ _ = refl
+  regroups Equal Equal Less _ _ _ _ _ = refl
+  regroups Equal Equal Greater _ _ _ _ _ = refl
+  regroups Equal Equal Equal Less _ _ _ _ = refl
+  regroups Equal Equal Equal Greater _ _ _ _ = refl
+  regroups Equal Equal Equal Equal Less _ _ _ = refl
+  regroups Equal Equal Equal Equal Greater _ _ _ = refl
+  regroups Equal Equal Equal Equal Equal Less _ _ = refl
+  regroups Equal Equal Equal Equal Equal Greater _ _ = refl
+  regroups Equal Equal Equal Equal Equal Equal _ differs = absurd (differs refl)
+
+  takes-less : (is : Ordering) (one other : Offer) (below : Bool) → below ≡ not_greater is
+      → cond below (Agda.valid (valid_of one)) (Agda.valid (valid_of other)) ≡ Agda.valid (valid_of (first_of is one other))
+  takes-less Less one other below is = ap (λ below. cond below (Agda.valid (valid_of one)) (Agda.valid (valid_of other))) is
+  takes-less Equal one other below is = ap (λ below. cond below (Agda.valid (valid_of one)) (Agda.valid (valid_of other))) is
+  takes-less Greater one other below is = ap (λ below. cond below (Agda.valid (valid_of one)) (Agda.valid (valid_of other))) is
+
+  led : (first : Hop) (rest : List Hop) (hop : Hop) (you : NodeName) → last (first ∷ rest) ≡ Some you
+      → path_of ((first ∷ rest) ++ [ hop ]) ≡ (code hop.node, code you) ∷ path_of (first ∷ rest)
+  led first rest hop you ends =
+      let holds : end first.node rest ≡ you = grind (last-end first rest, ends) in
+      edges-end first.node rest [] hop ∙ ap (λ (you : NodeName). (code hop.node, code you) ∷ path_of (first ∷ rest)) holds
+
+  led-length : (first : Hop) (rest : List Hop) (hop : Hop) (you : NodeName) → last (first ∷ rest) ≡ Some you
+      → length (path_of ((first ∷ rest) ++ [ hop ])) ≡ length (first ∷ rest)
+  led-length first rest hop you ends = grind (lengths, led first rest hop you ends, edges-length first.node rest [])
+
+  -- Of two routes that different neighbours offer `me`, Agda keeps the one that `order` puts first, as `me` holds it. That
+  -- is with no next hop in use, which Agda's rule doesn't know. `via` never decides.
+  pub choice-is-agda : (me you them : NodeName) (session session' : ℕ) (one other : Best)
+      → last one.offer.path ≡ Some you → last other.offer.path ≡ Some them → node_cmp you them ≢ Equal
+      → one.offer.priority ≤ℤ pos 127 → other.offer.priority ≤ℤ pos 127
+      → Agda.least relay mark (Agda.valid (valid_of (held me session one.offer))) (Agda.valid (valid_of (held me session' other.offer)))
+        ≡ Agda.valid (valid_of (first_of (routes_cmp (route_order one None) (route_order other None))
+            (held me session one.offer) (held me session' other.offer)))
+  choice-is-agda me you them session session' one other ends ends' differs high high' =
+      by one.offer.path other.offer.path ends ends'
+    where
+      by : (path path' : List Hop) → last path ≡ Some you → last path' ≡ Some them
+          → Agda.least relay mark (Agda.valid (valid_of (held me session (record one.offer { path = path }))))
+              (Agda.valid (valid_of (held me session' (record other.offer { path = path' }))))
+            ≡ Agda.valid (valid_of (first_of (routes_cmp (route_order (record one { offer = record one.offer { path = path } }) None)
+                  (route_order (record other { offer = record other.offer { path = path' } }) None))
+                (held me session (record one.offer { path = path })) (held me session' (record other.offer { path = path' }))))
+      by [] _ ends _ = absurd (grind (ends))
+      by (_ ∷ _) [] _ ends = absurd (grind (ends))
+      by (first ∷ rest) (first' ∷ rest') ends ends' =
+          let hop : Hop = record { node = me; session = session } in
+          let hop' : Hop = record { node = me; session = session' } in
+          let x : Path = path_of ((first ∷ rest) ++ [ hop ]) in
+          let y : Path = path_of ((first' ∷ rest') ++ [ hop' ]) in
+          let u : List ℕ = sessions_of ((first ∷ rest) ++ [ hop ]) in
+          let v : List ℕ = sessions_of ((first' ∷ rest') ++ [ hop' ]) in
+          let a = one.offer in
+          let b = other.offer in
+          let names = node_cmp you them in
+          let paths : Agrees (Agda.OP relay mark) x y names =
+            subst (λ (x : Path). Agrees (Agda.OP relay mark) x y names) (sym (led first rest hop you ends))
+              (subst (λ (y : Path). Agrees (Agda.OP relay mark) ((code me, code you) ∷ path_of (first ∷ rest)) y names)
+                (sym (led first' rest' hop' them ends'))
+                (heads (lex nat (lex nat (lex nat nat))) (code me, (relay (code you), (mark (code you), code you)))
+                  (code me, (relay (code them), (mark (code them), code them)))
+                  (mapped (λ (it : Edge). (it.0, (relay it.1, (mark it.1, it.1)))) (path_of (first ∷ rest)))
+                  (mapped (λ (it : Edge). (it.0, (relay it.1, (mark it.1, it.1)))) (path_of (first' ∷ rest')))
+                  names (neighbours me you them differs) differs)) in
+          let lengths-same : nat_cmp (length x) (length y) ≡ nat_cmp (length (first ∷ rest)) (length (first' ∷ rest')) =
+            λ i. nat_cmp (led-length first rest hop you ends i) (led-length first' rest' hop' them ends' i) in
+          let OT = Agda.OT relay mark in
+          let OL = Agda.OL relay mark in
+          let lengths = nat_cmp (length x) (length y) in
+          let marks = bool_cmp a.marked b.marked in
+          let costs = nat_cmp a.cost b.cost in
+          let priorities = int_cmp b.priority a.priority in
+          let drains = bool_cmp a.draining b.draining in
+          let p = penalty_of a.priority in
+          let q = penalty_of b.priority in
+          let by-path : Agrees OL (x, u) (y, v) (and_then lengths names) =
+            then nat OT (length x) (length y) (x, u) (y, v) lengths names (numbers (length x) (length y))
+              (leads (Agda.OP relay mark) Agda.OE x y u v names paths differs) in
+          let by-mark = then bool OL a.marked b.marked (x, u) (y, v) marks (and_then lengths names) (bools a.marked b.marked) by-path in
+          let by-cost = then nat (lex bool OL) a.cost b.cost (a.marked, (x, u)) (b.marked, (y, v)) costs
+              (and_then marks (and_then lengths names)) (numbers a.cost b.cost) by-mark in
+          let by-priority = then nat (lex nat (lex bool OL)) p q (a.cost, (a.marked, (x, u))) (b.cost, (b.marked, (y, v))) priorities
+              (and_then costs (and_then marks (and_then lengths names))) (penalties a.priority b.priority high high') by-cost in
+          let by-draining = then bool (lex nat (lex nat (lex bool OL))) a.draining b.draining (p, (a.cost, (a.marked, (x, u))))
+              (q, (b.cost, (b.marked, (y, v)))) drains (and_then priorities (and_then costs (and_then marks (and_then lengths names))))
+              (bools a.draining b.draining) by-priority in
+          let all = then unit (lex bool (lex nat (lex nat (lex bool OL)))) tt tt (a.draining, (p, (a.cost, (a.marked, (x, u)))))
+              (b.draining, (q, (b.cost, (b.marked, (y, v))))) Equal
+              (and_then drains (and_then priorities (and_then costs (and_then marks (and_then lengths names))))) (refl, refl) by-draining in
+          let ours : and_then drains (and_then priorities (and_then costs (and_then marks (and_then lengths names))))
+              ≡ routes_cmp (route_order (record one { offer = record a { path = first ∷ rest } }) None)
+                (route_order (record other { offer = record b { path = first' ∷ rest' } }) None) =
+            regroups drains priorities costs marks lengths names (nat_cmp one.via other.via) differs
+            ∙ (λ i. and_then (and_then drains (and_then priorities costs)) (and_then marks (and_then Equal
+                (and_then (lengths-same i) (and_then (last_cmp (sym ends i) (sym ends' i)) (nat_cmp one.via other.via)))))) in
+          takes-less (routes_cmp (route_order (record one { offer = record a { path = first ∷ rest } }) None)
+              (route_order (record other { offer = record b { path = first' ∷ rest' } }) None))
+            (held me session (record a { path = first ∷ rest })) (held me session' (record b { path = first' ∷ rest' }))
+            ((Agda.OV relay mark).below (valid_of (held me session (record a { path = first ∷ rest })))
+              (valid_of (held me session' (record b { path = first' ∷ rest' }))))
+            (all.1 ∙ ap not_greater ours)

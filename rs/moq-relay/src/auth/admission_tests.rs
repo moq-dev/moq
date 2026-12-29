@@ -154,12 +154,10 @@ async fn a_moved_gateway_tier_retags_its_stats() {
 
 #[tokio::test(start_paused = true)]
 async fn new_tiers_over_the_limit_fail_admission_and_end_a_gateway_lease() {
-	let mut config = crate::stats::Config {
-		mode: Some(crate::stats::Mode::Full),
-		..Default::default()
-	};
-	config.registry.max_tiers = 1;
-	let cluster = cluster::Cluster::spawn(cluster::Options::default().with_stats(config)).unwrap();
+	let mut options = cluster::Options::default();
+	options.stats.mode = Some(crate::stats::Mode::Full);
+	options.stats_registry.max_tiers = 1;
+	let cluster = cluster::Cluster::spawn(options).unwrap();
 	let (auth, mut admissions) = auth::Auth::embedded("test");
 	let grant = |tier: &str| {
 		let mut grant = Grant::new(prefixes(&["media"]), Prefixes::new());
@@ -356,7 +354,7 @@ fn tunnel(dial: &[&str], accept: &[&str]) -> Grant {
 #[tokio::test]
 async fn a_tunnel_or_push_grant_admits_without_an_origin() {
 	let mut options = cluster::Options::default();
-	options.kixel.enabled = true;
+	options.kixel.enabled = Some(true);
 	let cluster = cluster::Cluster::spawn(options).unwrap();
 	let plain = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
 	let mut push = Grant::default();

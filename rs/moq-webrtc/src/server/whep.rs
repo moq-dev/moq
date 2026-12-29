@@ -200,23 +200,19 @@ impl<'a> Request<'a> {
 /// Accept a WHEP SDP offer and egress the [`Request`]'s broadcast to the negotiated WebRTC
 /// peer.
 ///
-/// This is the negotiation core behind [`Server::subscribe_router`], exposed so an embedder can own
-/// the HTTP route and authentication: verify the request, resolve the authorized
-/// broadcast name, scope `subscriber` to the caller's grants, then hand the raw
-/// SDP offer here. Taking the consumer explicitly (rather than using the server's)
-/// lets the embedder egress through a *scoped* origin, so the subscribe scope is
-/// enforced by moq-net exactly as for a native session; the bundled [`Server::subscribe_router`]
-/// passes the server's own (unauthenticated) consumer. It parses the offer,
-/// resolves the broadcast on `subscriber`, restricts the answer to the codecs the
-/// catalog actually has and to at most one audio and one video line (rejecting the
-/// rest, as it does data channels), registers a media session on the shared mux, and
-/// returns the SDP answer plus an opaque `resource_id` for the WHEP `Location`
-/// header. The caller must run the returned [`Response`] to drive the MoQ->RTP
-/// session. Mirrors [`whip::accept`](super::whip::accept).
+/// To own the HTTP route and authentication, verify the request, resolve the authorized
+/// broadcast name, scope `subscriber` to the caller's grants, and pass the raw SDP offer here.
+/// The bundled `Server::subscribe_router` uses this same handler without authentication.
+///
+/// The handler parses the offer and resolves the broadcast on `subscriber`. The answer
+/// accepts only codecs in the catalog, at most one audio line, one video line and no data
+/// channels. The handler registers the session on the shared mux and returns the SDP
+/// answer plus an opaque `resource_id` for the WHEP `Location` header. Run the returned
+/// [`Response`] to drive the MoQ-to-RTP session. Mirrors [`whip::accept`](super::whip::accept).
 ///
 /// Each call watches `broadcast` while it resolves. A caller serving many paths from one
 /// lazily discovering client session should hold an `announced()` stream over its scope,
-/// as [`Server::subscribe_router`] does, so each call rides that one watch.
+/// as `Server::subscribe_router` does, so each call shares that watch.
 ///
 /// `offer` is the raw SDP body; the caller is responsible for checking the
 /// `Content-Type: application/sdp` request header. Fails with [`Error::InvalidSdp`]

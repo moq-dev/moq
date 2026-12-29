@@ -98,7 +98,7 @@ async function catalog(
 	const catalog = new Json.Snapshot.Consumer<Catalog.Root>({
 		track: bc.track("catalog.json"),
 		schema: Catalog.RootSchema,
-		priority: Catalog.PRIORITY.catalog,
+		subscription: { ranges: [{ start: { live: { min: null } }, priority: Catalog.PRIORITY.catalog }] },
 	});
 	for (;;) {
 		const root = (await catalog.latest())?.value;
@@ -249,7 +249,7 @@ async function run(): Promise<void> {
 		url: new URL(url as string),
 		consume: origin,
 		...(values.version ? { versions: [values.version] } : {}),
-		websocket: { enabled: false },
+		websocket: false,
 	});
 	// The grant the relay sent, in the Rust client's `auth granted` shape, so the harness can
 	// check it against the token this cell minted.

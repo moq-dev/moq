@@ -2,7 +2,7 @@ import { now } from "@moq/clock";
 import { Report, Echo as Schema } from "@moq/hang";
 import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type { Broadcast } from "./broadcast.ts";
+import type { BroadcastReader } from "./broadcast.ts";
 import { collect, type Feedback } from "./feedback.ts";
 
 /** Signals the reporter reads. */
@@ -18,13 +18,13 @@ export type EchoInput = {
 	/** Transport counters observed while the report has a subscriber. */
 	sample: Getter<Moq.Connection.Sample | undefined>;
 	/** The wire transport carrying the reporting connection. */
-	transport?: Getter<Moq.Connection.Transport | undefined>;
+	transport: Getter<Moq.Connection.Transport | undefined>;
 };
 
 /** Constructor properties for {@link Echo}. */
 export type EchoProps = Inputs<EchoInput> & {
 	/** The watched broadcast, whose catalog may solicit feedback. */
-	broadcast: Broadcast;
+	broadcast: BroadcastReader;
 	/** The decoders whose counters the report carries. */
 	sources: Feedback[];
 };
@@ -67,7 +67,7 @@ export class Echo {
 	/** The wired inputs, read-only. */
 	readonly in: Readonlys<EchoInput>;
 	/** The watched broadcast. */
-	readonly broadcast: Broadcast;
+	readonly broadcast: BroadcastReader;
 
 	readonly #sources: Feedback[];
 	readonly #started = now();
@@ -93,7 +93,7 @@ export class Echo {
 			const echo = effect.get(this.broadcast.out.catalog)?.echo;
 			if (!origin || name === undefined || !echo) return undefined;
 
-			const base = effect.get(this.broadcast.in.name);
+			const base = effect.get(this.broadcast.path);
 			// The catalog consumer already refuses a path above the root; this only narrows the type.
 			const prefix = Moq.Path.tryResolve(base, echo.path);
 			if (prefix === undefined) return undefined;
@@ -170,7 +170,7 @@ export class Echo {
 				this.#started,
 				this.in.probe.peek(),
 				this.in.sample.peek(),
-				this.in.transport?.peek(),
+				this.in.transport.peek(),
 			),
 			renditions: collect(this.#sources, base),
 		};

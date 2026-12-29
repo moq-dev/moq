@@ -160,7 +160,7 @@ async fn every_track_sums_what_was_recorded() {
 				for (tier, prefix) in &*frame {
 					let own = paths.iter().find(|((of, path), _)| of == tier && path == held);
 					assert_eq!(
-						traffic(prefix.own),
+						traffic(prefix.own.clone()),
 						own.map(|(_, row)| *row).unwrap_or_default(),
 						"{held}"
 					);
@@ -261,13 +261,13 @@ async fn a_path_row_carries_only_what_moved() {
 			[""],
 			"an idle tier never surfaces"
 		);
-		let row = frame.tiers[""].paths["foo/bar"];
+		let row = &frame.tiers[""].paths["foo/bar"];
 		let sent = row.publisher;
 		assert_eq!((sent.bytes, sent.frames, sent.groups), (42, 1, 1));
 		assert_eq!((sent.broadcasts_started, sent.subscriptions_started), (1, 1));
 		assert_eq!(row.subscriber, Traffic::default(), "the local source is untagged");
 
-		let idle = frame.tiers[""].paths["foo/idle"];
+		let idle = &frame.tiers[""].paths["foo/idle"];
 		assert_eq!(idle.publisher.announces_started, 1);
 		assert_eq!(idle.publisher.announced_bytes, "foo/idle".len() as u64);
 		assert_eq!(

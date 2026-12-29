@@ -12,10 +12,10 @@ Shared async primitives and clock (`kio::clock`) used across the MoQ Rust crates
 
 ```toml
 [dependencies]
-kio = { version = "0.7", features = ["runtime"] }
+kio = { version = "0.8", features = ["runtime"] }
 
 [dev-dependencies]
-kio = { version = "0.7", features = ["sim"] }
+kio = { version = "0.8", features = ["sim"] }
 ```
 
 - **Clock types**: `kio::clock::Instant` (monotonic, saturating/checked arithmetic) and `Wall` (UTC wall time), plus ambient `now()`, `wall()`, `sleep()`, `timeout()`, and `interval()`.
@@ -34,4 +34,4 @@ async fn gives_up_after_five_seconds() {
 }
 ```
 
-Use `kio::clock::rng()` (seeded via `KIO_SIM_SEED`) for deterministic jitter in simulated tests, or `Manual::install(&handle)` (`manual` feature) to step time manually on a Tokio runtime. API: [docs.rs/kio](https://docs.rs/kio).
+Use `kio::clock::rng()` (seeded via `KIO_SIM_SEED`) for deterministic jitter in simulated tests, `Manual::install(&handle)` (`manual` feature) to step time manually on a Tokio runtime, `#[kio::machine]`/`#[kio::wrapper]` for poll state machines, `serde` for `UnixSeconds`, and the `model` feature for exhaustive state-machine checks. API: [docs.rs/kio](https://docs.rs/kio).

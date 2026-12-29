@@ -365,6 +365,9 @@ impl Routed {
 				|| answering.is_some_and(|origin| origin.upstream()),
 			local: subscriber.origin.link() == crate::origin::Link::Local,
 			view_local: answering.is_some_and(|origin| origin.local_view()),
+			// moq-lite-07 has no message to tell another relay that a claim it holds has no way
+			// from here, so what it asks for then fails at once.
+			reach: routing.is_none(),
 			role,
 		};
 		let stream = (node.connect(subscriber.peer_setup.tag(), port))

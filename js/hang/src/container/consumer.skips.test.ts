@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { Duration, type Installed } from "@moq/clock";
+import { Duration, type Installed, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Time, Track, Varint } from "@moq/net";
 import { Signal } from "@moq/signals";
@@ -28,7 +28,7 @@ for (const count of [1, 16, 256]) {
 		});
 		const write = (sequence: bigint, timestamp: number) => {
 			const group = hooks.createEmpty(track, sequence);
-			group.writeFrame({ payload: Varint.encode(timestamp), timestamp: Time.Timestamp.now() });
+			group.writeFrame({ payload: Varint.encode(timestamp), timestamp: Time.Timestamp.fromInstant(now()) });
 			return group;
 		};
 		const buffered = async (timestamp: number) => {
@@ -47,7 +47,7 @@ for (const count of [1, 16, 256]) {
 			expect(consumer.buffered.peek()[0]?.start).toEqual(Duration.millis(count));
 			// The retained group is still delivered, and another catch-up reports separately.
 			expect(await consumer.next()).toMatchObject({ kind: "frame", group: BigInt(count) * 2n });
-			newest.writeFrame({ payload: Varint.encode(count * 1000), timestamp: Time.Timestamp.now() });
+			newest.writeFrame({ payload: Varint.encode(count * 1000), timestamp: Time.Timestamp.fromInstant(now()) });
 			write(BigInt(count) * 2n + 2n, (count + 1) * 1000);
 			await buffered(count + 1);
 			expect(warn).toHaveBeenCalledTimes(2);
@@ -75,7 +75,10 @@ for (const open of [true, false]) {
 			format: new Format("data"),
 			delay: { max: Duration.millis(1500) },
 		});
-		const frame = (micros: number) => ({ payload: Varint.encode(micros), timestamp: Time.Timestamp.now() });
+		const frame = (micros: number) => ({
+			payload: Varint.encode(micros),
+			timestamp: Time.Timestamp.fromInstant(now()),
+		});
 		try {
 			for (let g = 0n; g < 5n; g++) {
 				const group = hooks.createEmpty(track, g);

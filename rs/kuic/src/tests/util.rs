@@ -628,7 +628,10 @@ impl TestEndpoint {
 					local_ip: self.local_ip,
 					ecn,
 					data: packet,
-					arrival: Some(recv_time),
+					arrival: Some(Arrival {
+						at: recv_time,
+						report: true,
+					}),
 				},
 				&mut buf,
 			) {
@@ -721,11 +724,12 @@ impl TestEndpoint {
 				}
 				loop {
 					let before = conn.window_state();
-					let Some((transmit, local)) = conn.transmit(now, MAX_DATAGRAMS, &mut buf) else {
+					let Poll::Ready(transmit) = peek(|w| conn.poll_transmit(w, now, MAX_DATAGRAMS, &mut buf)) else {
 						break;
 					};
 					check_congestion_window(before, conn.window_state());
 					let size = transmit.size;
+					let local = transmit.local;
 					let datagrams = split_transmit(transmit, &buf[..size]);
 					match local {
 						Some(local) => self
@@ -1205,11 +1209,9 @@ fn split_transmit(transmit: Transmit, buffer: &[u8]) -> Vec<(Transmit, Bytes)> {
 		let contents = buffer.split_to(end);
 		transmits.push((
 			Transmit {
-				remote: transmit.remote,
 				size: contents.len(),
-				ecn: transmit.ecn,
 				segment_size: None,
-				local_ip: transmit.local_ip,
+				..transmit
 			},
 			contents,
 		));

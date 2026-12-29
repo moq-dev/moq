@@ -1,4 +1,5 @@
 import { RETRY_INITIAL } from "../auth_session.ts";
+import type { WebTransportLike } from "../connection/transport.ts";
 import { closeReason, error, ProtocolViolation, StreamCode, StreamError } from "../error.ts";
 import type * as Path from "../path.ts";
 import { concat, Reader, type Stream, type Writer } from "../stream.ts";
@@ -156,7 +157,7 @@ export class RequestStream {
 	readonly writer: Writer;
 	readonly #stream: Stream;
 	readonly #session: Session;
-	readonly #quic?: WebTransport;
+	readonly #quic?: WebTransportLike;
 	// Whether the peer's FIN withdraws the request, rather than only ending its input.
 	readonly #finCancels: boolean;
 	// The next message, read ahead of whoever takes it. Unset until someone first waits.
@@ -171,7 +172,7 @@ export class RequestStream {
 	 * Own `stream` for a request on `session`, closing `quic` over the peer's violations. The
 	 * peer's FIN withdraws the request where `finCancels`, by default as the draft has it.
 	 */
-	constructor(stream: Stream, session: Session, quic?: WebTransport, options: { finCancels?: boolean } = {}) {
+	constructor(stream: Stream, session: Session, quic?: WebTransportLike, options: { finCancels?: boolean } = {}) {
 		this.#stream = stream;
 		this.writer = stream.writer;
 		this.#session = session;
@@ -189,7 +190,7 @@ export class RequestStream {
 	static open(
 		session: Session,
 		deadline: Deadline,
-		options: { quic?: WebTransport; signal?: AbortSignal; stall?: boolean } = {},
+		options: { quic?: WebTransportLike; signal?: AbortSignal; stall?: boolean } = {},
 	): Promise<RequestStream> {
 		return deadline.open(
 			session.openBi({ signal: options.signal, stall: options.stall }),

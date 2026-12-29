@@ -135,14 +135,13 @@ test("a SETUP token parses as the Rust vector", () => {
 });
 
 test("an embedded session parses as the Rust vector, with its verified identity", () => {
-	// What `moq_auth::Request` serializes an embedder's session to. The union lacks `embedded`
-	// until the next API-breaking release, so it reads as `unknown`, and `identity` survives.
+	// What `moq_auth::Request` serializes an embedder's session to.
 	const request = RequestSchema.parse(
 		JSON.parse(
 			'{"id":"00ff","event":"connect","node":"relay-1","transport":"embedded","path":"/room","identity":"ed25519:9c41"}',
 		),
 	);
-	expect(request.transport).toBe("unknown");
+	expect(request.transport).toBe("embedded");
 	expect(request.identity).toBe("ed25519:9c41");
 
 	// A relay that predates the field sends none.
@@ -202,11 +201,10 @@ test("a grant round trips and is validated", () => {
 		revalidate: 60,
 		tier: "websocket",
 		label: "project/key/123",
+		publisher: "publisher-1",
 	});
-	// TEMPORARY MIGRATION (see `readPrefix` in wire.ts): spelled as a relay before 0.22 reads it,
-	// which parses back to itself.
-	expect(grant.publish).toEqual(["alice/**"]);
-	expect(grant.subscribe).toEqual(["**"]);
+	expect(grant.publish).toEqual(["alice"]);
+	expect(grant.subscribe).toEqual([""]);
 	expect(GrantSchema.parse(grant)).toEqual(grant);
 
 	expect(() => GrantSchema.parse({})).toThrow(/name something/);
@@ -217,6 +215,9 @@ test("a grant round trips and is validated", () => {
 	expect(() => GrantSchema.parse({ publish: [""], expires: 4102444800.5 })).toThrow();
 	expect(() => GrantSchema.parse({ publish: ["a/**/b/**"] })).toThrow();
 	expect(() => GrantSchema.parse({ publish: [""], label: "project/*" })).toThrow(/invalid path/);
+	expect(() => GrantSchema.parse({ publish: [""], publisher: "" })).toThrow();
+	expect(() => GrantSchema.parse({ publish: [""], publisher: "x".repeat(129) })).toThrow();
+	expect(GrantSchema.parse({ publish: [""], publisher: "opaque id / 1" }).publisher).toBe("opaque id / 1");
 });
 
 test("grant roots and both sides of a mount follow Path.from", () => {
@@ -226,7 +227,7 @@ test("grant roots and both sides of a mount follow Path.from", () => {
 	for (const path of ["", ".svc", "a/*", "a\\\\b", deep, long]) {
 		expect(path).toBe(Path.from(path));
 		for (const fields of grants(path)) {
-			expect(GrantSchema.parse({ subscribe: [""], ...fields })).toEqual({ subscribe: ["**"], ...fields });
+			expect(GrantSchema.parse({ subscribe: [""], ...fields })).toEqual({ subscribe: [""], ...fields });
 		}
 	}
 	for (const path of ["/a", "a/", "a//b", "a\\b", "a\\", "a\\/", "a\\//b", "\ud800", `${deep}/b`, `${long}b`]) {
@@ -240,10 +241,7 @@ test("grant roots and both sides of a mount follow Path.from", () => {
 test("a capped grant is typed as the relay reads it", () => {
 	// Typed, so a server cannot put the cap anywhere the relay would skip it.
 	const grant: Grant = { publish: { path: ["alice"], rate: 8_000_000 }, subscribe: [""] };
-	expect(GrantSchema.parse(JSON.parse(JSON.stringify(grant)))).toEqual({
-		publish: { path: ["alice/**"], rate: 8_000_000 },
-		subscribe: ["**"],
-	});
+	expect(GrantSchema.parse(JSON.parse(JSON.stringify(grant)))).toEqual(grant);
 	// A cap alone names nothing.
 	expect(() => GrantSchema.parse({ publish: { path: [], rate: 8000 } })).toThrow(/name something/);
 });
@@ -251,16 +249,16 @@ test("a capped grant is typed as the relay reads it", () => {
 test("hidden exclusions nest under publish, written as the Rust crate writes them", () => {
 	const parse = (publish: unknown) => GrantSchema.parse({ publish }).publish;
 	expect(parse({ path: [""], exclude_hidden: ["robot/d"] })).toEqual({
-		path: ["**"],
-		exclude_hidden: ["robot/d/**"],
+		path: [""],
+		exclude_hidden: ["robot/d"],
 	});
 	expect(parse({ path: [""], exclude_hidden: ["robot/d/**"], rate: 8000 })).toEqual({
-		path: ["**"],
+		path: [""],
 		rate: 8000,
-		exclude_hidden: ["robot/d/**"],
+		exclude_hidden: ["robot/d"],
 	});
-	// Neither capped nor excluding: the list a relay before 0.22 reads.
-	expect(parse({ path: [""], exclude_hidden: [] })).toEqual(["**"]);
+	// Neither capped nor excluding, so only the list is written.
+	expect(parse({ path: [""], exclude_hidden: [] })).toEqual([""]);
 	for (const grant of [
 		{ publish: { path: [""] } },
 		{ publish: [""], exclude_hidden: ["robot/d"] },
@@ -295,16 +293,16 @@ test("a push-only grant is useful, spelled as the Rust crate writes it", () => {
 		expect(GrantSchema.parse(grant)).toEqual(grant);
 	}
 	// An older relay refuses even an empty verb, so parsing drops it.
-	expect(GrantSchema.parse({ publish: ["a"], push: [], listen: [] })).toEqual({ publish: ["a/**"] });
+	expect(GrantSchema.parse({ publish: ["a"], push: [], listen: [] })).toEqual({ publish: ["a"] });
 });
 
 test("grant metadata passes through as given, and a refusal never echoes it", () => {
 	const metadata = JSON.parse('{"user":"alice","__proto__":"kept"}');
 	expect(JSON.stringify(GrantSchema.parse({ publish: [""], metadata }))).toBe(
-		'{"publish":["**"],"metadata":{"user":"alice","__proto__":"kept"}}',
+		'{"publish":[""],"metadata":{"user":"alice","__proto__":"kept"}}',
 	);
 	// A relay that predates the field refuses even an empty set, so parsing drops it.
-	expect(GrantSchema.parse({ publish: [""], metadata: {} })).toEqual({ publish: ["**"] });
+	expect(GrantSchema.parse({ publish: [""], metadata: {} })).toEqual({ publish: [""] });
 
 	for (const bad of [
 		"secret",
@@ -328,18 +326,15 @@ test("a grant with a field the relay does not know is refused", () => {
 });
 
 test("peer is a temporary alias that must agree with link", () => {
-	// Read as the Rust crate reads it, and written beside any link as it writes it.
+	// Read as the Rust crate reads it, and never written.
 	for (const [link, read] of [
-		[{ peer: true }, { link: "peer", peer: true }],
-		[{ link: "peer" }, { link: "peer", peer: true }],
-		[{ link: "upstream" }, { link: "upstream", peer: true }],
-		[
-			{ link: "upstream", peer: true },
-			{ link: "upstream", peer: true },
-		],
+		[{ peer: true }, { link: "peer" }],
+		[{ link: "peer" }, { link: "peer" }],
+		[{ link: "upstream" }, { link: "upstream" }],
+		[{ link: "upstream", peer: true }, { link: "upstream" }],
 		[{ peer: false }, {}],
 	] as const) {
-		expect(GrantSchema.parse({ publish: [""], ...link })).toEqual({ publish: ["**"], ...read });
+		expect(GrantSchema.parse({ publish: [""], ...link })).toEqual({ publish: [""], ...read });
 	}
 	expect(() => GrantSchema.parse({ publish: [""], link: "upstream", peer: false })).toThrow(/not a peer/);
 });
@@ -357,7 +352,7 @@ test("tiers are safe metrics labels of at most 64 bytes", () => {
 });
 
 test("refusal reasons preserve verified attribution and accept future reasons", () => {
-	for (const reason of ["refused", "forbidden", "expired", "malformed"] as const) {
+	for (const reason of ["refused", "forbidden", "expired", "malformed", "limit"] as const) {
 		expect(RefusalSchema.parse({ reason, root: "tenant", tier: "edge" })).toEqual({
 			reason,
 			root: "tenant",
@@ -365,9 +360,7 @@ test("refusal reasons preserve verified attribution and accept future reasons", 
 		});
 		expect(RefusalSchema.parse({ reason })).toEqual({ reason });
 	}
-	for (const reason of ["limit", "future"]) {
-		expect(RefusalSchema.parse({ reason })).toEqual({ reason: "refused" });
-	}
+	expect(RefusalSchema.parse({ reason: "future" })).toEqual({ reason: "refused" });
 	expect(RefusalSchema.safeParse({ reason: 42 }).success).toBe(false);
 });
 

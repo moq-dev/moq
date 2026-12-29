@@ -5,7 +5,7 @@
  *
  * @module
  */
-import { HTMLElement as BrowserHTMLElement, Enabled, follow, stylesheet } from "@moq/browser";
+import { HTMLElement as BrowserHTMLElement, Enabled, stylesheet } from "@moq/browser";
 import * as Moq from "@moq/net";
 import { Derived, Effect, type Getter, readonlys, Signal } from "@moq/signals";
 import * as Announce from "./announce.ts";
@@ -63,18 +63,18 @@ const OBSERVED = [
 ] as const;
 
 /** The built-in capture sources selectable via the `source` attribute. */
-export type SourceType = "camera" | "screen" | "file";
+export type SourceType = "camera" | "microphone" | "screen" | "file";
 
 /**
  * When to announce the broadcast. Nobody can see or subscribe to it until it is announced.
  *
- * `always` announces immediately, and `source` waits until media is actually being captured. A camera source waits for every enabled track, so a refused microphone
+ * `source` waits until media is actually being captured. A camera source waits for every enabled track, so a refused microphone
  * cannot advertise a partial broadcast. `source` also waits until every captured track's config
  * resolves or fails, so a subscriber's first catalog lists every rendition. Defaults to `source`.
  * To keep a broadcast out of discovery, give it a hidden name with a `.`-prefixed path segment
  * instead; it is still subscribable by name.
  */
-export type AnnounceMode = "always" | "source";
+export type AnnounceMode = "source";
 
 /**
  * Whether to publish video: `always` (the default) or `never`. Shares `<moq-watch visible>`'s
@@ -91,26 +91,25 @@ export type Visible = "always" | "never";
  */
 export type IdleMode = "hold" | "release";
 
-/**
- * Parse a boolean attribute: absent is false, bare presence is true, and an explicit
- * `"false"`/`"0"` is false. Matches `<moq-watch>`.
- */
-function parseBoolean(value: string | null): boolean {
+/** Parse a boolean attribute, matching `<moq-watch>` and refusing invalid spellings. */
+function parseBoolean(name: string, value: string | null): boolean {
 	if (value === null) return false;
 	const normalized = value.trim().toLowerCase();
-	return normalized !== "false" && normalized !== "0";
+	if (normalized === "" || normalized === name || normalized === "true" || normalized === "1") return true;
+	if (normalized === "false" || normalized === "0") return false;
+	throw invalidAttribute(name, value, '"" (present), "true", "false", "1", or "0"');
 }
 
 function parseSource(value: string | null): SourceType | undefined {
 	if (value === null) return undefined;
-	if (value === "camera" || value === "screen" || value === "file") return value;
-	throw invalidAttribute("source", value, '"camera", "screen", or "file"');
+	if (value === "camera" || value === "microphone" || value === "screen" || value === "file") return value;
+	throw invalidAttribute("source", value, '"camera", "microphone", "screen", or "file"');
 }
 
 function parseAnnounce(value: string | null): AnnounceMode {
 	if (value === null) return "source";
-	if (value === "source" || value === "always") return value;
-	throw invalidAttribute("announce", value, '"source" or "always"');
+	if (value === "source") return value;
+	throw invalidAttribute("announce", value, '"source"');
 }
 
 function parseVisible(value: string | null): Visible {
@@ -128,8 +127,8 @@ function parseIdle(value: string | null): IdleMode {
 
 function parsePreview(value: string | null): Preview.Mode {
 	if (value === null) return "source";
-	if (value === "encoded" || value === "source" || value === "none") return value;
-	throw invalidAttribute("preview", value, '"encoded", "source", or "none"');
+	if (value === "source" || value === "none") return value;
+	throw invalidAttribute("preview", value, '"source" or "none"');
 }
 
 // Parse the `echo-path` attribute: a path relative to the broadcast, or undefined when absent.
@@ -155,9 +154,9 @@ export default class MoqPublish extends HTMLElement {
 	 * attribute/property accessors read and write these directly (e.g. effect.get(el.controls.source)).
 	 */
 	readonly controls = {
-		/** The input to publish: a device or screen, a file, or undefined for none. */
+		/** The input to publish: a camera, microphone, screen, file, or undefined for none. */
 		source: new Signal<SourceType | File | undefined>(undefined),
-		/** When to advertise the broadcast: always, or only once a source is live. */
+		/** When to advertise the broadcast: once a source is live. */
 		announce: new Signal<AnnounceMode>("source"),
 		/** Whether to publish a stats track named in the catalog. */
 		stats: new Signal(false),
@@ -173,7 +172,7 @@ export default class MoqPublish extends HTMLElement {
 		video: {
 			/** Whether to publish video. See {@link Visible}. */
 			visible: new Signal<Visible>("always"),
-			/** What a <canvas> preview renders: the raw capture, or a decoded copy of the encoded video. */
+			/** Whether to preview the captured video. */
 			preview: new Signal<Preview.Mode>("source"),
 			/** Which graphics API draws a <canvas> preview. */
 			backend: new Signal<Preview.Backend>("auto"),
@@ -193,6 +192,13 @@ export default class MoqPublish extends HTMLElement {
 	readonly out: {
 		/** The connection in use, including any connection lent by the page. */
 		readonly connection: Getter<Moq.Connection>;
+		/**
+		 * Why capture or publishing failed: the selected source's error, then the broadcast's first failed
+		 * rendition. A camera that fails before going live is deselected, and its error stays until the next
+		 * selection. A refused permission is the user's choice rather than an error, reported by the
+		 * source's `out.state`, and `connection` reports its own `error`.
+		 */
+		readonly error: Getter<Error | undefined>;
 	};
 	#capture: Video.Capture;
 	/** The broadcast being published. */
@@ -219,8 +225,8 @@ export default class MoqPublish extends HTMLElement {
 	/** The selected input sources driving capture, read-only. */
 	readonly sources = readonlys(this.#sources);
 
-	/** @internal Startup failure shown in the picker until the next selection. */
-	readonly cameraError = new Signal<Error | undefined>(undefined);
+	/** The failure that deselected the camera, shown in the source picker until the next selection. @internal */
+	readonly startupError = new Signal<Error | undefined>(undefined);
 
 	// The captured media tracks, written by #runSource. Fed to the video and audio captures, so
 	// consumers read them back via `video.capture` / `audio.capture` rather than here.
@@ -284,8 +290,23 @@ export default class MoqPublish extends HTMLElement {
 		this.signals.cleanup(() => this.#gate.close());
 
 		const active = new Derived([this.#borrowed], (borrowed) => borrowed ?? this.#internal);
-		this.out = { connection: active };
-		const allocator = follow(new Derived([active], (connection) => connection.allocator));
+		this.out = {
+			connection: active,
+			error: this.signals.computed((effect) => {
+				const startup = effect.get(this.startupError);
+				if (startup) return startup;
+				const holders = [
+					effect.get(this.#sources.video),
+					effect.get(this.#sources.audio),
+					effect.get(this.#sources.file),
+				];
+				for (const holder of holders) {
+					const error = holder && effect.get(holder.out.error);
+					if (error) return error;
+				}
+				return effect.get(this.broadcast.out.error);
+			}),
+		};
 
 		this.signals.run((effect) => {
 			const enabled = effect.get(this.#enabled);
@@ -314,7 +335,7 @@ export default class MoqPublish extends HTMLElement {
 		this.signals.cleanup(() => audioCapture.close());
 
 		this.broadcast = new Broadcast({
-			origin: follow(new Derived([active], (connection) => connection.origin)),
+			connection: active,
 			enabled: this.#enabled,
 			announce: this.#announcing,
 			name: this.#name,
@@ -322,9 +343,6 @@ export default class MoqPublish extends HTMLElement {
 			flip: this.#flip,
 			rotation: this.#capture.out.rotation,
 			stats: this.controls.stats,
-			probe: follow(new Derived([active], (connection) => connection.probe)),
-			sample: follow(new Derived([active], (connection) => connection.sample)),
-			transport: follow(new Derived([active], (connection) => connection.transport)),
 			echoPath: this.controls.echoPath,
 		});
 		this.signals.cleanup(() => this.broadcast.close());
@@ -333,7 +351,6 @@ export default class MoqPublish extends HTMLElement {
 			broadcast: this.broadcast,
 			capture: this.#capture,
 			enabled: this.#videoEnabled,
-			bandwidth: allocator,
 		});
 		this.signals.cleanup(() => this.video.close());
 
@@ -342,7 +359,6 @@ export default class MoqPublish extends HTMLElement {
 			enabled: this.#enabled,
 			muted: this.controls.audio.muted,
 			capture: audioCapture,
-			bandwidth: allocator,
 		});
 		this.signals.cleanup(() => this.audio.close());
 
@@ -362,9 +378,9 @@ export default class MoqPublish extends HTMLElement {
 				const video = effect.get(this.sources.video);
 				return video instanceof Source.Camera ? effect.get(video.out.state) : undefined;
 			}),
-			onCameraError: (error) => {
+			onStartupError: (error) => {
 				if (this.source !== "camera") return;
-				this.cameraError.set(error);
+				this.startupError.set(error);
 				// Changing selection closes both devices, including any pending microphone request.
 				this.source = undefined;
 			},
@@ -407,7 +423,7 @@ export default class MoqPublish extends HTMLElement {
 		scope.run((effect) => {
 			const preview = effect.get(this.#preview);
 			if (!preview) return;
-			// A <canvas> renders the decoded frames; a <video> shows the raw source via srcObject.
+			// A <canvas> draws captured frames. A <video> shows the source via srcObject.
 			if (preview instanceof HTMLCanvasElement) {
 				// Own only the empty-state rule, leaving the page's inline and stylesheet display intact.
 				const hidden = "moq-publish-preview-hidden";
@@ -447,7 +463,6 @@ export default class MoqPublish extends HTMLElement {
 						display: this.#capture.out.display,
 						flip: this.#flip,
 						rotation: this.#capture.out.rotation,
-						encoder: this.video,
 						mode: this.controls.video.preview,
 						enabled: this.#videoEnabled,
 						backend: this.controls.video.backend,
@@ -507,14 +522,6 @@ export default class MoqPublish extends HTMLElement {
 				preview.srcObject = null;
 			});
 		});
-
-		// `encoded` decodes the wire output to a <canvas>; a <video> can only show the raw source.
-		// Warn once per state change rather than on every source/frame update.
-		scope.run((effect) => {
-			if (!(effect.get(this.#preview) instanceof HTMLVideoElement)) return;
-			if (effect.get(this.controls.video.preview) !== "encoded") return;
-			console.warn('moq-publish: preview="encoded" requires a <canvas> element; showing the raw source.');
-		});
 	}
 
 	/** Called by the browser when the element joins a document. */
@@ -551,14 +558,14 @@ export default class MoqPublish extends HTMLElement {
 			else if (name === "name") this.name = newValue ?? "";
 			else if (name === "source") this.source = parseSource(newValue);
 			else if (name === "announce") this.announce = parseAnnounce(newValue);
-			else if (name === "muted") this.muted = parseBoolean(newValue);
+			else if (name === "muted") this.muted = parseBoolean(name, newValue);
 			else if (name === "visible") this.visible = parseVisible(newValue);
 			else if (name === "invisible" && newValue !== null)
 				throw new Error('moq-publish: `invisible` was replaced by `visible="never"`');
 			else if (name === "invisible") this.#accept("invisible");
 			else if (name === "preview") this.preview = parsePreview(newValue);
 			else if (name === "backend") this.backend = parseBackend(newValue);
-			else if (name === "stats") this.stats = parseBoolean(newValue);
+			else if (name === "stats") this.stats = parseBoolean(name, newValue);
 			else if (name === "echo-path") this.echoPath = parseEchoPath(newValue);
 			else if (name === "idle") this.idle = parseIdle(newValue);
 			else {
@@ -623,7 +630,7 @@ export default class MoqPublish extends HTMLElement {
 		// the connection gate releases their capture and device discovery. `muted` and `visible`
 		// release a device only with `idle="release"`.
 		if (!source) return;
-		this.cameraError.set(undefined);
+		this.startupError.set(undefined);
 
 		if (source === "camera") {
 			const video = new Source.Camera({ enabled: this.#videoCapture, device: { enabled: this.#enabled } });
@@ -639,6 +646,21 @@ export default class MoqPublish extends HTMLElement {
 
 			effect.cleanup(() => {
 				video.close();
+				audio.close();
+			});
+
+			return;
+		}
+
+		if (source === "microphone") {
+			const audio = new Source.Microphone({ enabled: this.#audioCapture, device: { enabled: this.#enabled } });
+
+			effect.set(this.#sources.audio, audio);
+			effect.run((nested) => {
+				nested.set(this.#audioSource, nested.get(audio.out.source)?.audio);
+			});
+
+			effect.cleanup(() => {
 				audio.close();
 			});
 
@@ -802,7 +824,7 @@ export default class MoqPublish extends HTMLElement {
 		this.#accept("idle");
 	}
 
-	/** What a <canvas> preview renders, mirrored by the `preview` attribute. */
+	/** Whether to preview the captured video, mirrored by the `preview` attribute. */
 	get preview(): Preview.Mode {
 		return this.controls.video.preview.peek();
 	}

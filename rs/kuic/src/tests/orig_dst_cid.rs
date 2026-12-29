@@ -65,9 +65,7 @@ fn both_ends_trace_the_clients_first_destination() {
 			..Default::default()
 		};
 		let client = endpoint::Config {
-			cid_generator: Some(Arc::new(move || {
-				Box::new(RandomConnectionIdGenerator::new(client_cid_len))
-			})),
+			cid_generator: Some(Arc::new(RandomConnectionIdGenerator::new(client_cid_len))),
 			..Default::default()
 		};
 		let mut pair = Pair::new_from_endpoint(

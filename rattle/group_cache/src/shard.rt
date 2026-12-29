@@ -1,0 +1,642 @@
+//! One part of the cache, with its own budget and its own order of eviction. Whoever owns it takes no lock.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use kio::clock::Instant;
+use rangemap::one_sided::{at_or_after, at_or_before};
+use slab_store::store::StreamSlab;
+
+use crate::budget::{Budget, Unbilled};
+use crate::entries::{Amend, Entry, Holding, amend, full, put, slot, take};
+use crate::group::{Cut, ENTRY_BYTES, Group, Prev, State};
+use crate::resolve::{self, Kind, Lookup, View};
+
+/// The latest group that arrived live, whether or not it is held.
+#[derive(Clone, Copy, Drop)]
+struct Head {
+    key: u64,
+    floor: u64,
+    arrived_at: Instant,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Track {
+    max_age: Option<Duration>,
+    /// The highest key that a group is known to have.
+    largest: Option<u64>,
+    head: Option<Head>,
+    /// One more than the key of the last group, or 0 for none, once the track ended.
+    end: Option<u64>,
+}
+
+/// How a group got here.
+#[derive(Clone, Copy, Drop)]
+pub enum Arrival {
+    /// It arrived `at` this time on a live subscription, and a later group first did at `superseded`.
+    Live { at: Instant, superseded: Option<Instant> },
+    Fetched,
+}
+
+/// What the gauges show. Each only grows.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Counts {
+    /// Look-ups that a held group, skip or end answered.
+    pub hits: u64,
+    pub misses: u64,
+    /// Entries that made room for others, or for a smaller capacity.
+    pub evictions: u64,
+}
+
+/// It holds groups of any number of tracks, which its owner numbers. It has to be [closed](Shard::close), since the bytes
+/// of its groups are in a slab, and each call gets that slab.
+pub struct Shard {
+    budget: Budget,
+    /// By [`slot`].
+    entries: BTreeMap<u128, Entry>,
+    /// The slot of each entry by its stamp. Only a hint of what to evict: if it lacks one, another goes first.
+    ages: BTreeMap<u64, u128>,
+    stamps: u64,
+    tracks: BTreeMap<u32, Track>,
+    charged: u64,
+    counts: Counts,
+    ghost exact: { budget.used ≡ specs.billed entries },
+}
+
+/// Whether `new` should take the place of what is held at its key, where a skip is `None`.
+fn improves(held: Option<&Group>, new: &Group) -> bool {
+    let Some(held) = held else {
+        // A complete group contradicts the skip, and stands.
+        return matches!(new.state(), State::Complete { .. });
+    };
+    match (held.state(), new.state()) {
+        (State::Complete { .. }, _) => false,
+        (_, State::Complete { .. }) => true,
+        (State::Incomplete(Cut::Declared), _) => false,
+        (_, State::Incomplete(Cut::Declared)) => true,
+        _ => new.frames().len() > held.frames().len(),
+    }
+}
+
+/// What is kept of a track.
+fn known(tracks: &BTreeMap<u32, Track>, track: u32) -> Option<Track>
+    ensures agrees { (pasts : specs.Pasts) → specs.AllAgree pasts tracks.now → specs.IfAgrees (pasts track) result }
+{
+    tracks.get(&track).copied()
+}
+
+fn keep(tracks: &mut BTreeMap<u32, Track>, track: u32, now: Track)
+    ensures agrees {
+        (pasts : specs.Pasts) → specs.AllAgree pasts tracks.old → specs.Agrees (pasts track) now
+        → specs.AllAgree pasts tracks.new
+    }
+{
+    tracks.insert(track, now);
+}
+
+fn forget(tracks: &mut BTreeMap<u32, Track>, track: u32)
+    ensures agrees { (pasts : specs.Pasts) → specs.AllAgree pasts tracks.old → specs.AllAgree pasts tracks.new }
+{
+    tracks.remove(&track);
+}
+
+impl Shard {
+    /// With no capacity it holds nothing, and every look-up that needs a group is a miss.
+    pub fn new(cap: u64) -> Shard
+        ensures { result.budget.cap ≡ cap }
+        ensures honest { (pasts : specs.Pasts) → specs.Honest pasts result }
+    {
+        let counts = Counts { hits: 0, misses: 0, evictions: 0 };
+        Shard {
+            budget: Budget::new(cap),
+            entries: BTreeMap::new(),
+            ages: BTreeMap::new(),
+            stamps: 0,
+            tracks: BTreeMap::new(),
+            charged: 0,
+            counts,
+        }
+    }
+
+    /// The bytes it holds, never more than [`Self::capacity`].
+    pub fn used(&self) -> u64
+        ensures { result ≡ specs.billed self.now.entries }
+        ensures within { result ≤ self.now.budget.cap }
+    {
+        self.budget.used()
+    }
+
+    pub fn capacity(&self) -> u64
+        ensures { result ≡ self.now.budget.cap }
+    {
+        self.budget.cap()
+    }
+
+    /// All bytes that it ever took in.
+    pub fn charged(&self) -> u64
+        ensures { result ≡ self.now.charged }
+    {
+        self.charged
+    }
+
+    pub fn counts(&self) -> Counts {
+        self.counts
+    }
+
+    /// Changes what it may hold, and evicts what no longer fits.
+    pub fn resize(&mut self, cap: u64, slab: &mut StreamSlab)
+        ensures cap { self.new.budget.cap ≡ cap }
+        ensures honest { (pasts : specs.Pasts) → specs.Honest pasts self.old → specs.Honest pasts self.new }
+        ensures charged { self.new.charged ≡ self.old.charged }
+    {
+        self.make_room(cap, slab);
+        self.budget.set_cap(cap);
+    }
+
+    /// Gives back all that it holds, which is the only way to be rid of it.
+    pub fn close(mut self, slab: &mut StreamSlab) {
+        'held: while let Some(slot) = self.stalest() {
+            if !self.remove(slot, slab) {
+                break;
+            }
+        }
+        let Shard { budget: _, entries: _, ages: _, stamps: _, tracks: _, charged: _, counts: _ } = self;
+    }
+
+    // ---- Tracks
+
+    /// Starts a track. Nothing is held of one before that, or once it is closed.
+    pub fn open(&mut self, track: u32, max_age: Option<Duration>)
+        ensures keeps { specs.Keeps self.old self.new }
+    {
+        if !self.tracks.contains_key(&track) {
+            keep(&mut self.tracks, track, Track { max_age, largest: None, head: None, end: None });
+        }
+    }
+
+    /// Lets go of a track and all that is held of it.
+    pub fn close_track(&mut self, track: u32, slab: &mut StreamSlab)
+        ensures keeps { specs.Keeps self.old self.new }
+    {
+        'held: while let Some(view) = self.at_or_above(track, 0) {
+            if !self.remove(slot(track, view.key), slab) {
+                break;
+            }
+        }
+        forget(&mut self.tracks, track);
+    }
+
+    /// The track has no group with a key of `end` or above, nor ever will.
+    pub fn end_track(&mut self, track: u32, end: u64)
+        ensures cap { self.new.budget.cap ≡ self.old.budget.cap }
+        ensures honest {
+            (pasts : specs.Pasts) → specs.Honest pasts self.old → specs.EndsBy (pasts track) (Some end)
+            → specs.Honest pasts self.new
+        }
+    {
+        let Some(known) = known(&self.tracks, track) else { return };
+        if known.end.is_none() {
+            keep(&mut self.tracks, track, Track { end: Some(end), ..known });
+        }
+    }
+
+    /// The track has a group at `key`, from what upstream says or from a live subscription. The one that was the latest
+    /// until now begins to age.
+    pub fn know(&mut self, track: u32, key: u64, now: Instant)
+        ensures shrinks { specs.Shrinks self.old self.new }
+    {
+        let Some(known) = known(&self.tracks, track) else { return };
+        if known.largest.is_some_and(|before| key <= before) {
+            return;
+        }
+        keep(&mut self.tracks, track, Track { largest: Some(key), ..known });
+        if let Some(before) = known.largest {
+            amend(&mut self.entries, slot(track, before), Amend::Age(now));
+        }
+    }
+
+    /// A live group began to arrive, long before it can be [inserted](Self::insert).
+    pub fn arrive(&mut self, track: u32, key: u64, prev: Prev, now: Instant)
+        ensures cap { self.new.budget.cap ≡ self.old.budget.cap }
+        ensures honest {
+            (pasts : specs.Pasts) → specs.Honest pasts self.old → specs.Empty (pasts track) (specs.floor_of prev key) key
+            → specs.Honest pasts self.new
+        }
+    {
+        self.know(track, key, now);
+        let Some(known) = known(&self.tracks, track) else { return };
+        if known.head.is_none_or(|head| head.key < key) {
+            let head = Head { key, floor: prev.floor(key), arrived_at: now };
+            keep(&mut self.tracks, track, Track { head: Some(head), ..known });
+        }
+    }
+
+    /// Where the track ended, if it is known to have: one more than its last group's key, or 0 for none.
+    pub fn end(&self, track: u32) -> Option<u64>
+        ensures honest {
+            (pasts : specs.Pasts) → specs.Honest pasts self.now → specs.EndsBy (pasts track) result
+        }
+    {
+        match known(&self.tracks, track) {
+            Some(known) => known.end,
+            None => None,
+        }
+    }
+
+    // ---- What goes in
+
+    /// Holds a group, and says whether it does. What it holds already goes only for a better copy: a complete one, one
+    /// that its publisher declared incomplete, or a longer one.
+    pub fn insert(&mut self, track: u32, group: Group, arrival: Arrival, now: Instant, slab: &mut StreamSlab) -> bool
+        ensures cap { self.new.budget.cap ≡ self.old.budget.cap }
+        ensures honest {
+            (pasts : specs.Pasts) → specs.Honest pasts self.old → specs.Held (pasts track) (specs.view_given group)
+            → specs.Honest pasts self.new
+        }
+        ensures through { self.old.budget.cap ≡ 0 → (result ≡ false) × (self.new ≡ self.old) }
+        ensures charged { self.old.charged ≤ self.new.charged }
+    {
+        let key = group.key();
+        let cost = group.cost();
+        let is_wanted = match self.entries.get(&slot(track, key)) {
+            Some(entry) => improves(entry.group(), &group),
+            None => self.tracks.contains_key(&track),
+        };
+        if !is_wanted || cost > self.budget.cap() {
+            group.release(slab);
+            return false;
+        }
+        self.know(track, key, now);
+        let (aged_from, live_arrived_at) = match arrival {
+            Arrival::Live { at, superseded } => {
+                (if superseded.is_none() && !self.is_latest(track, key) { Some(now) } else { superseded }, Some(at))
+            }
+            Arrival::Fetched => (Some(now), None),
+        };
+        let floor = self.clear(track, key, group.prev().floor(key), slab);
+        self.store(slot(track, key), floor, Some(group), cost, aged_from, live_arrived_at, slab)
+    }
+
+    /// The publisher retracted the group at `key`, for good. A complete copy contradicts that, and stays.
+    pub fn skip(&mut self, track: u32, key: u64, prev: Prev, slab: &mut StreamSlab)
+        ensures cap { self.new.budget.cap ≡ self.old.budget.cap }
+        ensures honest {
+            (pasts : specs.Pasts) → specs.Honest pasts self.old
+            → specs.Held (pasts track) (record { key = key; floor = specs.floor_of prev key; kind = types.resolve-Kind.Skipped })
+            → specs.Honest pasts self.new
+        }
+        ensures charged { self.old.charged ≤ self.new.charged }
+    {
+        let Some(known) = known(&self.tracks, track) else { return };
+        if key == u64::MAX {
+            return;
+        }
+        if let Some(View { kind: Kind::Group(State::Complete { .. }), .. }) = self.at(track, key) {
+            return;
+        }
+        if known.head.is_some_and(|head| head.key == key) {
+            keep(&mut self.tracks, track, Track { head: None, ..known });
+        }
+        let floor = self.clear(track, key, prev.floor(key), slab);
+        if let Some(above) = self.at_or_above(track, key + 1) {
+            if above.is_linked(key) {
+                // What is above says all of it from now on.
+                if floor < above.floor {
+                    amend(&mut self.entries, slot(track, above.key), Amend::Floor(floor));
+                }
+                return;
+            }
+        }
+        if ENTRY_BYTES <= self.budget.cap() {
+            self.store(slot(track, key), floor, None, ENTRY_BYTES, None, None, slab);
+        }
+    }
+
+    /// Makes `key` vacant, and takes a skip out that is linked below it. Returns from where on nothing exists below
+    /// `key`, given that nothing does from `floor` on.
+    fn clear(&mut self, track: u32, key: u64, floor: u64, slab: &mut StreamSlab) -> u64
+        ensures shrinks { specs.Shrinks self.old self.new }
+        ensures vacant { specs.lookup (specs.nat_cmp (track * 2 ^ 64 + key)) self.new.entries ≡ None }
+        ensures empty {
+            (pasts : specs.Pasts) → specs.Honest pasts self.old → specs.Empty (pasts track) floor key
+            → specs.Empty (pasts track) result key
+        }
+    {
+        let mut floor = floor;
+        if let Some(held) = self.at(track, key) {
+            floor = floor.min(held.floor);
+        }
+        self.remove(slot(track, key), slab);
+        if floor > 0 {
+            if let Some(below) = self.at(track, floor - 1) {
+                if below.is_skip() {
+                    self.remove(slot(track, floor - 1), slab);
+                    floor = floor.min(below.floor);
+                }
+            }
+        }
+        floor
+    }
+
+    /// Puts an entry in where there is none, and evicts what it takes the place of.
+    fn store(
+        &mut self,
+        slot: u128,
+        floor: u64,
+        group: Option<Group>,
+        cost: u64,
+        aged_from: Option<Instant>,
+        live_arrived_at: Option<Instant>,
+        slab: &mut StreamSlab,
+    ) -> bool
+        requires vacant { specs.lookup (specs.nat_cmp slot) self.old.entries ≡ None }
+        requires fits { cost ≤ self.old.budget.cap }
+        ensures cap { self.new.budget.cap ≡ self.old.budget.cap }
+        ensures honest {
+            (pasts : specs.Pasts) → specs.Honest pasts self.old
+            → specs.Held (pasts (slot / 2 ^ 64)) (record { key = slot % 2 ^ 64; floor = floor; kind = specs.kind_of group })
+            → specs.Honest pasts self.new
+        }
+        ensures charged { self.old.charged ≤ self.new.charged }
+    {
+        self.make_room(self.budget.cap() - cost, slab);
+        let stamp = self.next_stamp();
+        let bill = match self.budget.charge(Unbilled::new(cost)) {
+            Ok(bill) => bill,
+            Err(back) => {
+                back.forget();
+                if let Some(group) = group {
+                    group.release(slab);
+                }
+                return false;
+            }
+        };
+        self.charged = self.charged.saturating_add(cost);
+        self.ages.insert(stamp, slot);
+        put(&mut self.entries, slot, Entry { floor, held: full(Holding { group, bill }), stamp, aged_from, live_arrived_at });
+        true
+    }
+
+    // ---- What goes out
+
+    /// Takes an entry out, and gives back its bytes and its slices. False if there is none.
+    fn remove(&mut self, slot: u128, slab: &mut StreamSlab) -> bool
+        ensures shorter { result ≡ true → length self.new.entries < length self.old.entries }
+        ensures gone { specs.lookup (specs.nat_cmp slot) self.new.entries ≡ None }
+        ensures none { result ≡ false → specs.lookup (specs.nat_cmp slot) self.old.entries ≡ None }
+        ensures shrinks { specs.Shrinks self.old self.new }
+    {
+        let Some((stamp, holding)) = take(&mut self.entries, slot) else { return false };
+        self.ages.remove(&stamp);
+        let Holding { group, bill } = holding;
+        self.budget.refund(bill).forget();
+        if let Some(group) = group {
+            group.release(slab);
+        }
+        true
+    }
+
+    /// The entry to evict next.
+    fn stalest(&self) -> Option<u128>
+        ensures some { (slot : ℕ) → result ≡ Some slot → specs.lookup (specs.nat_cmp slot) self.now.entries ≢ None }
+        ensures none { result ≡ None → self.now.entries ≡ [] }
+    {
+        if let Some((_, slot)) = self.ages.first_key_value() {
+            if self.entries.contains_key(slot) {
+                return Some(*slot);
+            }
+        }
+        let (slot, _) = self.entries.first_key_value()?;
+        Some(*slot)
+    }
+
+    /// Evicts what was used longest ago until no more than `limit` bytes are used.
+    fn make_room(&mut self, limit: u64, slab: &mut StreamSlab)
+        ensures limit { self.new.budget.used ≤ limit }
+        ensures shrinks { specs.Shrinks self.old self.new }
+    {
+        'room: while self.budget.used() > limit {
+            let Some(slot) = self.stalest() else { return };
+            if !self.remove(slot, slab) {
+                return;
+            }
+            self.counts.evictions = self.counts.evictions.saturating_add(1);
+        }
+    }
+
+    fn next_stamp(&mut self) -> u64
+        ensures { self.new ≡ record self.old { stamps = self.new.stamps } }
+    {
+        let stamp = self.stamps;
+        self.stamps = stamp.saturating_add(1);
+        stamp
+    }
+
+    // ---- What is held
+
+    /// The held group at `key`, to serve after a look-up named it. Whoever reads it for longer than this takes slices of its
+    /// own.
+    pub fn group(&self, track: u32, key: u64) -> Option<&Group> {
+        self.entries.get(&slot(track, key))?.group()
+    }
+
+    fn at(&self, track: u32, key: u64) -> Option<View>
+        ensures key { (view : types.resolve-View) → result ≡ Some view → view.key ≡ key }
+        ensures honest { (pasts : specs.Pasts) → specs.Honest pasts self.now → specs.IfHeld (pasts track) result }
+    {
+        Some(self.entries.get(&slot(track, key))?.view(key))
+    }
+
+    fn at_or_below(&self, track: u32, key: u64) -> Option<View>
+        ensures upto { specs.IfUpTo key result }
+        ensures honest { (pasts : specs.Pasts) → specs.Honest pasts self.now → specs.IfHeld (pasts track) result }
+    {
+        let (at, entry) = at_or_before(&self.entries, &slot(track, key))?;
+        let base = slot(track, 0);
+        if *at < base {
+            return None;
+        }
+        Some(entry.view((*at - base) as u64))
+    }
+
+    /// The highest key before this one that the cache knows something of.
+    pub fn below(&self, track: u32, key: u64) -> Option<u64> {
+        Some(self.at_or_below(track, key.checked_sub(1)?)?.key)
+    }
+
+    fn at_or_above(&self, track: u32, key: u64) -> Option<View>
+        ensures from { specs.IfFrom key result }
+        ensures honest { (pasts : specs.Pasts) → specs.Honest pasts self.now → specs.IfHeld (pasts track) result }
+    {
+        let (at, entry) = at_or_after(&self.entries, &slot(track, key))?;
+        if *at > slot(track, u64::MAX) {
+            return None;
+        }
+        Some(entry.view((*at - slot(track, 0)) as u64))
+    }
+
+    /// The same with the group that began to arrive, if that is the first. What is below it is known before it is held.
+    fn above(&self, track: u32, key: u64) -> Option<View>
+        ensures from { specs.IfFrom key result }
+        ensures honest { (pasts : specs.Pasts) → specs.Honest pasts self.now → specs.IfHeld (pasts track) result }
+    {
+        let held = self.at_or_above(track, key);
+        let Some(known) = known(&self.tracks, track) else { return held };
+        let Some(head) = known.head else { return held };
+        if head.key < key {
+            return held;
+        }
+        match held {
+            Some(view) if view.key <= head.key => held,
+            _ => Some(View { key: head.key, floor: head.floor, kind: Kind::Coming }),
+        }
+    }
+
+    fn is_latest(&self, track: u32, key: u64) -> bool {
+        known(&self.tracks, track).is_some_and(|known| known.largest.is_none_or(|largest| largest <= key))
+    }
+
+    /// Whether the entry's `Publisher Max Age` is over. The latest group has none.
+    fn is_expired(&self, track: u32, key: u64, now: Instant) -> bool {
+        let Some(entry) = self.entries.get(&slot(track, key)) else { return false };
+        let Some(known) = known(&self.tracks, track) else { return false };
+        let (Some(max_age), Some(from)) = (known.max_age, entry.aged_from) else { return false };
+        known.largest.is_some_and(|largest| key < largest) && now.saturating_duration_since(from) > max_age
+    }
+
+    /// What was found, unless it expired. Then it goes.
+    fn unexpired(&mut self, track: u32, found: Option<View>, now: Instant, slab: &mut StreamSlab) -> Option<View>
+        ensures same { (result ≡ None) ⊎ (result ≡ found) }
+        ensures keeps { specs.Keeps self.old self.new }
+    {
+        let found = found?;
+        if self.is_expired(track, found.key, now) {
+            self.remove(slot(track, found.key), slab);
+            return None;
+        }
+        Some(found)
+    }
+
+    // ---- Look-ups
+
+    /// Counts a look-up, and makes the entry that answered it the last to go.
+    fn count(&mut self, track: u32, found: Lookup) -> Lookup
+        ensures same { result ≡ found }
+        ensures keeps { specs.Keeps self.old self.new }
+    {
+        let key = match found {
+            Lookup::Miss => None,
+            Lookup::Hit(key) | Lookup::MissWithFallback(key) => Some(key),
+            Lookup::Skipped | Lookup::Ended => None,
+        };
+        if matches!(found, Lookup::Miss | Lookup::MissWithFallback(_)) {
+            self.counts.misses = self.counts.misses.saturating_add(1);
+        } else {
+            self.counts.hits = self.counts.hits.saturating_add(1);
+        }
+        let Some(key) = key else { return found };
+        let slot = slot(track, key);
+        if let Some(entry) = self.entries.get(&slot) {
+            let before = entry.stamp;
+            self.ages.remove(&before);
+            let stamp = self.next_stamp();
+            self.ages.insert(stamp, slot);
+            amend(&mut self.entries, slot, Amend::Stamp(stamp));
+        }
+        found
+    }
+
+    /// The group whose span holds `t`, or else the next one.
+    pub fn lookup_time(&mut self, track: u32, t: u64, now: Instant, slab: &mut StreamSlab) -> Lookup
+        ensures keeps { specs.Keeps self.old self.new }
+        ensures sound {
+            (pasts : specs.Pasts) → specs.WellMade (pasts track) → specs.Honest pasts self.old
+            → specs.AnswersTime (pasts track) t result
+        }
+    {
+        let below = self.at_or_below(track, t);
+        let above = if t < u64::MAX { self.above(track, t + 1) } else { None };
+        let below = self.unexpired(track, below, now, slab);
+        let above = self.unexpired(track, above, now, slab);
+        let end = self.end(track);
+        self.count(track, resolve::time(t, below, above, end))
+    }
+
+    /// What is at `key` itself.
+    pub fn lookup_key(&mut self, track: u32, key: u64, now: Instant, slab: &mut StreamSlab) -> Lookup
+        ensures keeps { specs.Keeps self.old self.new }
+        ensures sound {
+            (pasts : specs.Pasts) → specs.Honest pasts self.old → specs.AnswersKey (pasts track) key result
+        }
+    {
+        let held = self.above(track, key);
+        let held = self.unexpired(track, held, now, slab);
+        let end = self.end(track);
+        self.count(track, resolve::key(key, held, end))
+    }
+
+    /// The first group of the track.
+    pub fn lookup_oldest(&mut self, track: u32, now: Instant, slab: &mut StreamSlab) -> Lookup
+        ensures keeps { specs.Keeps self.old self.new }
+        ensures sound {
+            (pasts : specs.Pasts) → specs.Honest pasts self.old → specs.AnswersOldest (pasts track) result
+        }
+    {
+        let held = self.above(track, 0);
+        let held = self.unexpired(track, held, now, slab);
+        let end = self.end(track);
+        self.count(track, resolve::oldest(held, end))
+    }
+
+    /// The first at or above `key` that is held and didn't expire, or is coming, for a span to be cut by. This is no look-up, and counts as none.
+    pub fn next(&mut self, track: u32, key: u64, now: Instant, slab: &mut StreamSlab) -> Option<View>
+        ensures from { specs.IfFrom key result }
+        ensures keeps { specs.Keeps self.old self.new }
+        ensures honest { (pasts : specs.Pasts) → specs.Honest pasts self.old → specs.IfHeld (pasts track) result }
+    {
+        'seek: while let Some(held) = self.above(track, key) {
+            if !self.is_expired(track, held.key, now) {
+                return Some(held);
+            }
+            if !self.remove(slot(track, held.key), slab) {
+                break;
+            }
+        }
+        None
+    }
+
+    /// The key that a request for the last `back` starts at, on a track without times: that of the group that was the
+    /// latest one so long ago. `None` unless groups that arrived live are linked from the latest one down to one that
+    /// arrived before that, or to the track's first. A group that a fetch filled in proves nothing of when it was live.
+    ///
+    /// `latest` is the key of the latest group, which only a live subscription knows: the last one that arrived here may be
+    /// long past.
+    pub fn live_back(&self, track: u32, latest: u64, back: Duration, now: Instant) -> Option<u64> {
+        let head = known(&self.tracks, track)?.head?;
+        if head.key != latest {
+            return None;
+        }
+        let since = now.checked_sub(back);
+        let is_before = |at: Instant| since.is_some_and(|since| at < since);
+        let mut key = head.key;
+        // A skip below it is merged into its entry, once it has one.
+        let mut floor = match self.entries.get(&slot(track, key)) {
+            Some(entry) => entry.floor.min(head.floor),
+            None => head.floor,
+        };
+        let mut arrived_at = head.arrived_at;
+        'chain: while floor > 0 && !is_before(arrived_at) {
+            let below = floor - 1;
+            let entry = self.entries.get(&slot(track, below))?;
+            if entry.floor > below || self.is_expired(track, below, now) {
+                return None;
+            }
+            floor = entry.floor;
+            if entry.group().is_some() {
+                key = below;
+                arrived_at = entry.live_arrived_at?;
+            }
+        }
+        Some(key)
+    }
+}

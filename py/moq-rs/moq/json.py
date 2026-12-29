@@ -1,10 +1,10 @@
 """JSON tracks, mirroring the ``moq-json`` crate.
 
-Each type wraps a track. A producer takes over a :class:`~moq.TrackProducer`; the snapshot and
+A producer takes over a :class:`~moq.TrackProducer`; the snapshot and
 stream producers also advertise it in their broadcast's catalog (``json.tracks.<name>``) for as
-long as they live, while the catalog has no window mode. A consumer takes over a
-:class:`~moq.TrackConsumer` that has not read a group yet. Either track can come from a request
-as well as by name. Values are any JSON-serializable Python object.
+long as they live, while the catalog has no window mode. A produced track can come from a request
+as well as by name. A consumer takes a :class:`~moq.BroadcastConsumer` and a track's name, and
+subscribes itself. Values are any JSON-serializable Python object.
 
 Compression is the track's: publish it with ``TrackInfo(compression=Compression.deflate())``, which JSON benefits from,
 and a consumer reads it with no option of its own.
@@ -19,13 +19,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import timedelta
 from typing import Any
 
 from moq_ffi import (
     MoqJsonSnapshotConfig,
     MoqJsonSnapshotConsumer,
-    MoqJsonSnapshotConsumerConfig,
     MoqJsonSnapshotProducer,
     MoqJsonStreamConsumer,
     MoqJsonStreamProducer,
@@ -38,7 +36,7 @@ from moq_ffi import (
 )
 
 from . import publish, subscribe
-from ._records import Timestamp
+from ._records import Subscription, Timestamp, _subscription
 from ._stream import _Stream
 from .publish import BroadcastProducer, TrackDemand
 
@@ -156,25 +154,22 @@ class SnapshotConsumer(_Stream[Timed]):
 
     Each item is a :class:`Timed`. Every group a newer one supersedes is skipped; :meth:`latest`
     skips to the newest state instead. The consumer subscribes to the track ``name`` on
-    ``broadcast`` itself, at ``priority`` (higher first) and ``delay``; a read waits for that
-    subscription and raises if it fails. Usable as an async context manager that cancels on exit.
+    ``broadcast`` itself, asking for ``subscription`` (moq-net's defaults when ``None``); a read
+    waits for that subscription and raises if it fails. A stated ``Delay.min`` raises
+    ``moq.Error.Unsupported``. Usable as an async context manager that cancels on exit.
 
-    ``delay`` is the reader's playout delay behind the live edge: where it starts, and how long the
-    subscription keeps a superseded snapshot. Zero skips a snapshot the moment a newer one arrives. A reader that holds
-    each snapshot until media reaches its timestamp sets its delay, so a superseded snapshot it may
-    still need stays deliverable that long and iteration yields it.
+    A zero ``Delay.max`` skips a snapshot the moment a newer one arrives. A reader that holds each
+    snapshot until media reaches its timestamp sets it to its playout delay, so a superseded
+    snapshot it may still need stays deliverable that long and iteration yields it.
     """
 
     def __init__(
         self,
         broadcast: subscribe.BroadcastConsumer,
         name: str,
-        *,
-        priority: int = 0,
-        delay: timedelta = timedelta(0),
+        subscription: Subscription | None = None,
     ) -> None:
-        config = MoqJsonSnapshotConsumerConfig(priority=priority, delay=delay)
-        self._inner = MoqJsonSnapshotConsumer(broadcast._inner, name, config)
+        self._inner = MoqJsonSnapshotConsumer(broadcast._inner, name, _subscription(subscription))
 
     async def _next(self) -> Timed | None:
         return Timed._from_ffi(await self._inner.next())
@@ -194,11 +189,19 @@ class SnapshotConsumer(_Stream[Timed]):
 class StreamConsumer(_Stream[Timed]):
     """Async iterator over a JSON stream track, yielding every record in order (lossless).
 
-    Each item is a :class:`Timed`. Usable as an async context manager that cancels on exit.
+    Each item is a :class:`Timed`. The consumer subscribes to the track ``name`` on ``broadcast``
+    itself, asking for ``subscription`` (moq-net's defaults when ``None``) oldest first; a read
+    waits for that subscription and raises if it fails. A stated ``Delay.min`` raises
+    ``moq.Error.Unsupported``. Usable as an async context manager that cancels on exit.
     """
 
-    def __init__(self, track: subscribe.TrackConsumer) -> None:
-        self._inner = MoqJsonStreamConsumer(track._inner)
+    def __init__(
+        self,
+        broadcast: subscribe.BroadcastConsumer,
+        name: str,
+        subscription: Subscription | None = None,
+    ) -> None:
+        self._inner = MoqJsonStreamConsumer(broadcast._inner, name, _subscription(subscription))
 
     async def _next(self) -> Timed | None:
         return Timed._from_ffi(await self._inner.next())
@@ -325,11 +328,21 @@ class WindowConsumer(_Stream[Timed]):
     Group rolls never surface: a restated record this reader already has yields nothing. A record
     first learned of from a restatement (after a join, or while behind) carries that frame's
     timestamp, not its original push time.
-    Usable as an async context manager that cancels on exit.
+
+    The consumer subscribes to the track ``name`` on ``broadcast`` itself, asking for
+    ``subscription`` (moq-net's defaults when ``None``), and again when its newest group is lost,
+    never repeating a change; a read waits for that subscription and raises if it fails. A stated
+    ``Delay.min`` raises ``moq.Error.Unsupported``. Usable as an async context manager that cancels
+    on exit.
     """
 
-    def __init__(self, track: subscribe.TrackConsumer) -> None:
-        self._inner = MoqJsonWindowConsumer(track._inner)
+    def __init__(
+        self,
+        broadcast: subscribe.BroadcastConsumer,
+        name: str,
+        subscription: Subscription | None = None,
+    ) -> None:
+        self._inner = MoqJsonWindowConsumer(broadcast._inner, name, _subscription(subscription))
 
     async def _next(self) -> Timed | None:
         return _window_event(await self._inner.next())

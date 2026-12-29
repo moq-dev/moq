@@ -142,14 +142,24 @@ async fn record<S: ObjectStore + Clone>(store: &Store<S>, config: Config) {
 	assert!(run.await.unwrap_err().is_cancelled());
 
 	let (second, mut tracks) = source(6, &[(0, &["c0", "c1"]), (1, &["c2"])]);
-	let run = tokio::spawn(Producer::new(store.clone(), second.consume(), config).run());
+	let run = tokio::spawn(Producer::new(store.clone(), second.consume(), config.clone()).run());
 	finish(&mut tracks).await;
 	second.close();
-	tokio::time::timeout(Duration::from_secs(10), run)
+	let summary = tokio::time::timeout(Duration::from_secs(10), run)
 		.await
 		.expect("the producer ends with its broadcast")
 		.unwrap()
 		.unwrap();
+	let ends = [(CHAT, Some(Position::group(2))), (VIDEO, Some(Position::group(5001)))];
+	assert_eq!(summary.tracks().collect::<Vec<_>>(), ends);
+
+	// Complete now, so a retry reads the same ends back from the store.
+	let retried = Producer::new(store.clone(), second.consume(), config).run();
+	let retried = tokio::time::timeout(Duration::from_secs(10), retried)
+		.await
+		.expect("a complete prefix records nothing")
+		.unwrap();
+	assert_eq!(retried.tracks().collect::<Vec<_>>(), ends);
 }
 
 /// Every object under the store's prefix, by path relative to it.
@@ -347,6 +357,7 @@ impl Bucket {
 		let version = query.remove("list-type");
 		let prefix = query.remove("prefix").unwrap_or_default();
 		let delimiter = query.remove("delimiter");
+		let after = query.remove("start-after").unwrap_or_default();
 		if version.as_deref() != Some("2") || !query.is_empty() {
 			return StatusCode::BAD_REQUEST.into_response();
 		}
@@ -354,7 +365,7 @@ impl Bucket {
 		let mut directories = BTreeSet::new();
 		let objects = self.objects.lock().unwrap();
 		for (key, body) in objects.iter() {
-			let Some(name) = key.strip_prefix(&prefix) else {
+			let Some(name) = key.strip_prefix(&prefix).filter(|_| *key > after) else {
 				continue;
 			};
 			if let Some((directory, _)) = delimiter.as_ref().and_then(|delimiter| name.split_once(delimiter)) {

@@ -32,7 +32,7 @@ struct Sim {
 	source: broadcast::Producer,
 	/// `None` only while it is being re-added.
 	track: Option<track::Producer>,
-	recording: JoinHandle<Result<()>>,
+	recording: JoinHandle<Result<crate::producer::Summary>>,
 	/// Every key the source described, and the first one it has not.
 	keys: BTreeMap<u64, Key>,
 	next: u64,

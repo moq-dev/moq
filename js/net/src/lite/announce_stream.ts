@@ -3,6 +3,7 @@
 // for, and as a publisher the routes and claims answering what its peer asks for.
 
 import { Duration, sleep } from "@moq/clock";
+import type { WebTransportLike } from "../connection/transport.ts";
 import { peerEnded } from "../error.ts";
 import { Writer } from "../stream.ts";
 import { type AnnounceBroadcast, encodeAnnounceBroadcast } from "./announce.ts";
@@ -28,11 +29,11 @@ export type Broken =
 	/** The peer stopped reading while messages waited. */
 	| { kind: "stalled" };
 
-const streams = new WeakMap<WebTransport, AnnounceStream>();
+const streams = new WeakMap<WebTransportLike, AnnounceStream>();
 
 /** A session's outgoing Announce Stream, opened with the first message it sends. @internal */
 export class AnnounceStream {
-	#quic: WebTransport;
+	#quic: WebTransportLike;
 	#version: Version;
 	#writer?: Promise<Writer>;
 	// The last write queued, which the next one follows.
@@ -51,7 +52,7 @@ export class AnnounceStream {
 	 */
 	readonly broken: Promise<Broken>;
 
-	private constructor(quic: WebTransport, version: Version) {
+	private constructor(quic: WebTransportLike, version: Version) {
 		this.#quic = quic;
 		this.#version = version;
 		this.broken = new Promise((resolve) => {
@@ -60,7 +61,7 @@ export class AnnounceStream {
 	}
 
 	/** The session's one stream, shared by the half that asks and the half that answers. */
-	static of(quic: WebTransport, version: Version): AnnounceStream {
+	static of(quic: WebTransportLike, version: Version): AnnounceStream {
 		let stream = streams.get(quic);
 		if (!stream) {
 			stream = new AnnounceStream(quic, version);

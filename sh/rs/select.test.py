@@ -17,7 +17,7 @@ import parallel_tests
 ROOT = Path(__file__).resolve().parents[2]
 DEVICE_FEATURES = (
     "moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback "
-    "moq-audio/filter moq-cli/capture moq-cli/transcode moq-cli/play moq-cli/openh264"
+    "moq-audio/filter moq-cli/capture moq-cli/transcode moq-cli/openh264"
 )
 
 
@@ -91,7 +91,9 @@ class SelectTest(unittest.TestCase):
         self.assertNotIn('name = "libfuzzer-sys"', lock)
 
     # CI runs target lints before its test build.
-    def selected(self, *paths, action="lint", github_actions=False, strict=False, lock_seeds=None):
+    def selected(
+        self, *paths, action="lint", github_actions=False, strict=False, lock_seeds=None, capture_replay=False
+    ):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
             calls = scratch / "calls"
@@ -103,6 +105,11 @@ class SelectTest(unittest.TestCase):
                 "import os, sys\n"
                 "fd = os.open(os.environ['SELECT_CALLS'], os.O_WRONLY | os.O_APPEND | os.O_CREAT)\n"
                 "args = sys.argv[1:]\n"
+                "if (\n"
+                "    'cache_oracle::found_bugs_stay_fixed' in ' '.join(args)\n"
+                "    or 'route_change::outage_tail_seed_36' in ' '.join(args)\n"
+                ") and not os.getenv('SELECT_REPLAY'):\n"
+                "    raise SystemExit\n"
                 "if os.getenv('SELECT_SWEEP'):\n"
                 "    args += [os.environ['KIO_SIM_SCHEDULE'], os.environ['KIO_SIM_PROBE']]\n"
                 "os.write(fd, (' '.join(args) + '\\n').encode())\n"
@@ -128,6 +135,8 @@ class SelectTest(unittest.TestCase):
             )
             if action == "sweep":
                 env["SELECT_SWEEP"] = "1"
+            if capture_replay:
+                env["SELECT_REPLAY"] = "1"
             env.pop("CI_STRICT", None)
             # Without a base, a lockfile change selects everything; sh/dispatch.sh exports one.
             env.pop("CHANGED_BASE", None)
@@ -146,7 +155,7 @@ class SelectTest(unittest.TestCase):
             return calls.read_text().splitlines() if calls.exists() else []
 
     def test_nextest_launcher_selects_workspace(self):
-        features = [*DEVICE_FEATURES.split(), "moq-relay/test-support"]
+        features = [*DEVICE_FEATURES.split(), "moq-relay/_test"]
         features += [feature for feature in target_features("tests") if feature not in features]
         bench_features = sorted({feature.split("/", 1)[1] for feature in target_features("benches-examples")})
         for github_actions in (False, True):
@@ -302,7 +311,7 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("usage: sh/rs/send-depth.sh", result.stderr)
 
-    def send_depth(self, tmp, *crates, fail="", cpus=64):
+    def send_depth(self, tmp, *crates, fail="", cpus=64, cargo_jobs=""):
         """Run sh/rs/send-depth.sh on stub tools: the result, and the `cargo check` and `nix` calls."""
         tmp = Path(tmp)
         calls = tmp / "calls"
@@ -312,6 +321,7 @@ class SelectTest(unittest.TestCase):
             ("path/nix", f'echo nix >>"{calls}"; ln -sfn "{tmp}/sysroot" "$3"; echo "{tmp}/sysroot"'),
             ("path/mbx", "exit 0"),
             ("path/nproc", f"echo {cpus}"),
+            ("path/getconf", f"echo {cpus}"),
             ("sysroot/bin/rustc", "exit 0"),
             (
                 "sysroot/bin/cargo",
@@ -326,7 +336,15 @@ class SelectTest(unittest.TestCase):
         result = subprocess.run(
             ["bash", "sh/rs/send-depth.sh", *crates],
             cwd=ROOT,
-            env={**os.environ, "PATH": f"{tmp}/path:{os.environ['PATH']}", "CARGO_TARGET_DIR": f"{tmp}/target"},
+            env={
+                **os.environ,
+                "PATH": f"{tmp}/path:{os.environ['PATH']}",
+                "CARGO_TARGET_DIR": f"{tmp}/target",
+                "QUEST_WORKERS": "",
+                "GITHUB_ACTIONS": "",
+                "CHECK_DEDICATED_HOST": "",
+                "CARGO_BUILD_JOBS": cargo_jobs,
+            },
             capture_output=True,
             text=True,
         )
@@ -334,8 +352,8 @@ class SelectTest(unittest.TestCase):
         return result, [line for line in lines if line != "nix"], lines.count("nix")
 
     def test_send_depth_proves_each_feature_set_apart(self):
-        # Cargo locks a target directory, so each lane has its own, and a small host just one.
-        for cpus, lanes in ((64, 8), (16, 4), (4, 1), (1, 1)):
+        # Cargo locks a target directory, so each lane has its own. Local runs use the shared eight-worker budget.
+        for cpus, lanes, jobs in ((64, 2, 4), (16, 2, 4), (4, 1, 4), (1, 1, 1)):
             with self.subTest(cpus=cpus), tempfile.TemporaryDirectory() as tmp:
                 result, checks, _ = self.send_depth(tmp, cpus=cpus)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -353,10 +371,17 @@ class SelectTest(unittest.TestCase):
                         "-p moq-watch --lib --tests",
                     ],
                 )
-                self.assertEqual({jobs for jobs, _, _ in calls}, {str(cpus // lanes)})
+                self.assertEqual({jobs for jobs, _, _ in calls}, {str(jobs)})
                 self.assertLessEqual(len({directory for _, directory, _ in calls}), lanes)
                 if lanes == len(calls):
                     self.assertEqual(len({directory for _, directory, _ in calls}), lanes)
+
+    def test_send_depth_divides_an_explicit_cargo_budget_across_lanes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, checks, _ = self.send_depth(tmp, cpus=64, cargo_jobs="2")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual({re.search(r"-j (\d+)", check).group(1) for check in checks}, {"1"})
+            self.assertEqual(len({re.search(r"--target-dir (\S+)", check).group(1) for check in checks}), 2)
 
     def test_send_depth_fails_when_one_proof_does(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -486,7 +511,7 @@ class SelectTest(unittest.TestCase):
             features = re.search(r"--features (moq-cli.*?) --lib", calls.read_text()).group(1).split()
             self.assertIn("moq-cli/play", features)
             self.assertIn("moq-net/_fuzz", features)  # Its fuzz-seeds example needs it.
-            self.assertNotIn("moq-relay/test-support", features)
+            self.assertNotIn("moq-relay/_test", features)
             self.assertEqual(targets("sh/rs/cross-lint.sh", "--wasm"), {"wasm32-wasip1"})
             for crate in ("qmux", "moq-stats", "moq-net", "hang", "moq-json", "moq-msf"):
                 self.assertIn(f"rs/{crate}/Cargo.toml", calls.read_text())
@@ -500,6 +525,8 @@ class SelectTest(unittest.TestCase):
     def test_only_selected_packages_and_the_unifier_are_built(self):
         (full,) = test_calls(self.selected("sh/rs/nextest.sh", action="test"))
         self.assertIn(f" --features {DEVICE_FEATURES} ", full)
+        self.assertIn("rs play", self.selected("rs/moq-cli/src/main.rs", action="test"))
+        self.assertIn("rs play", self.selected("rs/moq-video/src/render/color/tests.rs", action="test"))
         for path, crates in (
             ("rs/moq-audio/src/lib.rs", {"moq-audio", "moq-cli"}),
             ("rs/moq-transcode/src/lib.rs", {"moq-transcode", "moq-cli"}),
@@ -539,6 +566,16 @@ class SelectTest(unittest.TestCase):
         self.assertIn("sim_client", random)
         self.assertNotIn("runtime_uring", random)
 
+    def test_moq_net_tests_replay_cache_oracle_under_random_schedule(self):
+        calls = test_calls(self.selected("rs/moq-net/src/lib.rs", action="test", capture_replay=True))
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(calls[1].endswith("test(/^cache_oracle::found_bugs_stay_fixed::/)"))
+        self.assertTrue(calls[2].endswith("test(=route_change::outage_tail_seed_36)"))
+
+    def test_non_moq_net_tests_skip_cache_oracle_replay(self):
+        calls = test_calls(self.selected("rs/moq-relay/src/lib.rs", action="test", capture_replay=True))
+        self.assertEqual(len(calls), 1)
+
     def test_kuic_many_reruns_the_test_build(self):
         # The same packages and features, so Cargo compiles nothing again.
         kuic = " -E package(=kuic) & kind(lib)"
@@ -566,6 +603,8 @@ class SelectTest(unittest.TestCase):
                     PATH=f"{scratch}:{os.environ['PATH']}",
                     BASH_ENV=os.devnull,
                     CARGO_TARGET_DIR=str(scratch / "target"),
+                    CARGO_BUILD_JOBS="",
+                    QUEST_WORKERS="",
                     GITHUB_ACTIONS="false",
                     CI_STRICT="1" if strict else "",
                 )
@@ -585,7 +624,7 @@ class SelectTest(unittest.TestCase):
                 self.assertIn("moq-mux", kept)
                 self.assertNotIn("hang", kept)
 
-    def cross_lint(self, *args, runs=1, stamp_edit=None, fail=""):
+    def cross_lint(self, *args, runs=1, stamp_edit=None, fail="", cargo_jobs=""):
         """Runs cross-lint.sh with stub tools; returns its last result, the Cargo calls, and the Nix build count."""
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
@@ -606,6 +645,10 @@ class SelectTest(unittest.TestCase):
                 PATH=f"{scratch}:{os.environ['PATH']}",
                 BASH_ENV=os.devnull,
                 CARGO_TARGET_DIR=str(scratch / "target"),
+                CARGO_BUILD_JOBS=cargo_jobs,
+                QUEST_WORKERS="",
+                GITHUB_ACTIONS="",
+                CHECK_DEDICATED_HOST="",
             )
             for run in range(runs):
                 if run and stamp_edit:
@@ -634,6 +677,11 @@ class SelectTest(unittest.TestCase):
                 result, calls, _ = self.cross_lint(*video, fail=target)
                 self.assertEqual(result.returncode, 7, result.stderr)
                 self.assertEqual(len(calls), 2, calls)
+
+    def test_the_cross_lint_divides_an_explicit_cargo_budget(self):
+        result, calls, _ = self.cross_lint("--package", "path+file:///x/rs/moq-video#0.1.0", "--lib", cargo_jobs="2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(all("-j 1" in call for call in calls))
 
     def test_platform_crates_finds_each_platform_guard(self):
         script = (ROOT / "sh/rs/select.sh").read_text()
@@ -714,7 +762,7 @@ class SelectTest(unittest.TestCase):
     def test_io_uring_changes_test_the_relay(self):
         for path in ("rs/moq-uring/src/lib.rs", "rs/moq-relay/src/lib.rs"):
             with self.subTest(path=path):
-                calls = self.selected(path, action="test")
+                calls = test_calls(self.selected(path, action="test"))
                 self.assertEqual(len(calls), 1, calls)
                 self.assertIn("moq-relay", tested(calls[0]))
 
@@ -1021,14 +1069,15 @@ class SelectTest(unittest.TestCase):
     def test_a_nested_crate_owns_its_files(self):
         # kio-macros sits at rs/kio/macros, inside kio's directory.
         self.assertTrue({"kio-macros", "kio", "moq-net"} <= self.selected_crates("rs/kio/macros/src/lib.rs"))
-        for path in ("rs/kio/macros/tests/ui.rs", "rs/kio/macros/tests/ui/added.rs"):
+        for path in ("rs/kio/macros/tests/integration/ui.rs", "rs/kio/macros/tests/ui/added.rs"):
             with self.subTest(path=path):
                 self.assertEqual(self.selected_crates(path), {"kio-macros"})
 
-    def test_a_version_pairing_dependency_rebuilds_nothing(self):
-        # kuic names moq-net under `cfg(any())` only so Cargo resolves the two together.
-        self.assertNotIn("kuic", self.selected_crates("rs/moq-net/src/lib.rs"))
-        self.assertIn("moq-net", self.selected_crates("rs/kio/src/lib.rs"))
+    def test_the_transports_sit_below_moq_net(self):
+        # qmux and kuic take their shared types from kixel-net, so a moq-net edit rebuilds neither.
+        crates = self.selected_crates("rs/moq-net/src/lib.rs")
+        self.assertTrue({"qmux", "kuic"}.isdisjoint(crates))
+        self.assertIn("qmux", self.selected_crates("rs/kixel-net/src/lib.rs"))
 
     def test_a_dev_dependency_stops_at_its_dependent(self):
         # hang's tests run on moq-tokio, but hang's library and its dependents do not.
@@ -1045,7 +1094,7 @@ class SelectTest(unittest.TestCase):
         for bench, feature in (
             ("rs/moq-stats/benches/producer_tick.rs", "bench"),
             ("rs/moq-net/benches/codec.rs", "_fuzz"),
-            ("rs/moq-relay/benches/session.rs", "test-support"),
+            ("rs/moq-relay/benches/session.rs", "_test"),
             ("rs/kuic/benches/wire.rs", "_fuzz"),
         ):
             with self.subTest(bench=bench):

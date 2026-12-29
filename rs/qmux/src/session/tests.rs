@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use moq_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
+use kixel_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::watch;
 
@@ -197,7 +197,7 @@ async fn every_version_carries_a_session() {
 #[tokio::test(start_paused = true)]
 async fn reading_returns_flow_control_credit() {
 	let mut small = config(Version::QMux02);
-	small.limits.receive_window = std::num::NonZeroU64::new(moq_net::transport::MIN_RECEIVE_WINDOW);
+	small.limits.receive_window = std::num::NonZeroU64::new(kixel_net::transport::MIN_RECEIVE_WINDOW);
 	small.limits.stream_receive_window = std::num::NonZeroU64::new(16 * 1024);
 	let (client, server) = pair(config(Version::QMux02), small).await;
 
@@ -223,7 +223,7 @@ async fn reading_returns_flow_control_credit() {
 /// that has not looked for the same time.
 #[tokio::test(start_paused = true)]
 async fn a_writer_out_of_credit_counts_one_stall() {
-	let window = moq_net::transport::MIN_RECEIVE_WINDOW;
+	let window = kixel_net::transport::MIN_RECEIVE_WINDOW;
 	let mut small = config(Version::QMux02);
 	small.limits.receive_window = std::num::NonZeroU64::new(window);
 	small.limits.stream_receive_window = std::num::NonZeroU64::new(window);
@@ -402,7 +402,7 @@ impl Transport for Gated {
 
 #[tokio::test(start_paused = true)]
 async fn shorter_ping_deadline_wakes_a_flush_blocked_driver() {
-	use moq_net::transport::Liveness;
+	use kixel_net::transport::Liveness;
 
 	let mut config = config(Version::QMux02);
 	config.rtt_interval = None;
@@ -1159,7 +1159,7 @@ async fn a_finished_driver_releases_the_socket_stats() {
 			"{finish}: still held"
 		);
 		assert_eq!(
-			moq_net::transport::Metrics::rtt(&clone.metrics()),
+			kixel_net::transport::Metrics::rtt(&clone.metrics()),
 			Some(Duration::from_millis(42)),
 			"{finish}"
 		);
@@ -1182,6 +1182,64 @@ async fn an_application_close_drains_the_peer() {
 	raw.shutdown().await.unwrap();
 	let err = session.closed().await;
 	assert!(matches!(err, Error::ApplicationClosed { code: 42, .. }), "got {err:?}");
+}
+
+/// Start a client session over a WebSocket in a small pipe, and hand back the peer's end.
+async fn websocket_client() -> (Session, tokio_tungstenite::WebSocketStream<DuplexStream>) {
+	use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+	let config = config(Version::QMux02);
+	let (client, raw) = tokio::io::duplex(4096);
+	let ws = WebSocketStream::from_raw_socket(client, Role::Client, Some(crate::ws::capped(&config))).await;
+	let transport = crate::transport::WsTransport::new(ws, Address::Uri);
+	let session = spawn(Session::new(transport, Side::Client, config).unwrap());
+	(session, WebSocketStream::from_raw_socket(raw, Role::Server, None).await)
+}
+
+/// A local close over a WebSocket keeps reading the peer until its Close, as over a byte stream.
+#[tokio::test(start_paused = true)]
+async fn an_application_close_drains_the_websocket_peer() {
+	use futures_util::{SinkExt, StreamExt};
+	use tokio_tungstenite::tungstenite::Message;
+
+	let (session, mut raw) = websocket_client().await;
+	session.close(42, "bye");
+	// Let the driver write its close, so only the drain is left to read the peer.
+	kio::clock::sleep(Duration::from_millis(1)).await;
+
+	// More than the pipe holds, so it completes only if the session is still reading.
+	let start = kio::clock::now();
+	for _ in 0..16 {
+		raw.send(Message::Binary(vec![0; 1024].into()))
+			.await
+			.expect("session drains the peer");
+	}
+	let mut closed = false;
+	while let Some(message) = raw.next().await {
+		if let Message::Binary(data) = message.expect("clean close") {
+			closed |= data.windows(3).any(|w| w == b"bye");
+		}
+	}
+	assert!(closed, "no APPLICATION_CLOSE");
+	let err = session.closed().await;
+	assert!(matches!(err, Error::ApplicationClosed { code: 42, .. }), "got {err:?}");
+	assert!(
+		start.elapsed() < CLOSE_TIMEOUT,
+		"the peer's Close did not end the drain"
+	);
+}
+
+/// A WebSocket peer that never answers our Close is cut off at [`CLOSE_TIMEOUT`].
+#[tokio::test(start_paused = true)]
+async fn a_websocket_peer_that_never_finishes_is_bounded() {
+	let (session, _raw) = websocket_client().await;
+	let start = kio::clock::now();
+	session.close(42, "bye");
+	let err = session.closed().await;
+	assert!(matches!(err, Error::ApplicationClosed { code: 42, .. }), "got {err:?}");
+	let elapsed = start.elapsed();
+	assert!(elapsed >= CLOSE_TIMEOUT, "gave up early after {elapsed:?}");
+	assert!(elapsed <= CLOSE_TIMEOUT + Duration::from_millis(10), "took {elapsed:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1260,7 +1318,7 @@ async fn oversized_lease_keeps_the_reset_code_and_reliable_bytes() {
 /// connection credit until the caller abandons the group.
 #[tokio::test(start_paused = true)]
 async fn abandoning_a_paused_group_returns_its_reliable_prefix_credit() {
-	let window = moq_net::transport::MIN_RECEIVE_WINDOW;
+	let window = kixel_net::transport::MIN_RECEIVE_WINDOW;
 	let mut cfg = config(Version::QMux02);
 	cfg.limits.receive_window = std::num::NonZeroU64::new(window);
 	cfg.limits.stream_receive_window = std::num::NonZeroU64::new(window);

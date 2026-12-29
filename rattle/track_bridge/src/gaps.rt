@@ -1,0 +1,124 @@
+//! Groups that later ones say there are, and that have yet to come.
+
+use live_track::id::{Id, Prev};
+
+/// The most gaps that it knows of at once.
+pub(crate) const MAX_GAPS: usize = 256;
+
+/// Keys that a group may have which didn't come. A group that doesn't say what was before it proves none.
+#[derive(Drop)]
+pub(crate) struct Gaps {
+    /// From one key up to the other, none of which overlap.
+    spans: Vec<(u64, u64)>,
+    /// All groups from here on have yet to come.
+    edge: u64,
+    is_begun: bool,
+}
+
+impl Gaps {
+    pub(crate) fn new() -> Gaps {
+        Gaps { spans: Vec::new(), edge: 0, is_begun: false }
+    }
+
+    /// One more than the highest key so far.
+    pub(crate) fn edge(&self) -> u64 {
+        self.edge
+    }
+
+    /// The first source begins at this key, so nothing below it is expected.
+    pub(crate) fn begin(&mut self, key: u64) {
+        if !self.is_begun {
+            self.is_begun = true;
+            self.edge = key;
+        }
+    }
+
+    /// A group came, or was taken back. If there is no room for the gap before it, this returns the one that is given up.
+    pub(crate) fn come(&mut self, id: Id) -> Option<(u64, u64)> {
+        let key = id.key();
+        let floor = match id.prev() {
+            Prev::First => 0,
+            Prev::Group(prev) => prev.saturating_add(1),
+            Prev::Unknown => key,
+        };
+        if key < self.edge {
+            return self.fill(floor, key.saturating_add(1));
+        }
+        // Without a word of where the track is, it begins with the first group that comes.
+        let start = if self.is_begun { self.edge } else { key };
+        self.is_begun = true;
+        self.edge = key.saturating_add(1);
+        if id.prev() == Prev::Unknown || start >= floor {
+            return None;
+        }
+        self.spans.push((start, floor));
+        self.spare()
+    }
+
+    /// All groups before this key are known, though they may not have come. Like [`Gaps::come`], it may give one up.
+    pub(crate) fn reach(&mut self, to: u64) -> Option<(u64, u64)> {
+        if to <= self.edge {
+            return None;
+        }
+        self.spans.push((self.edge, to));
+        self.edge = to;
+        self.is_begun = true;
+        self.spare()
+    }
+
+    /// Nothing is expected of these any more, whether they exist or not. What is next to come is after them.
+    pub(crate) fn pass(&mut self, from: u64, to: u64) {
+        if self.is_begun && from <= self.edge {
+            self.edge = self.edge.max(to);
+        }
+    }
+
+    /// The one that there is no room for.
+    fn spare(&mut self) -> Option<(u64, u64)> {
+        if self.spans.len() > MAX_GAPS { Some(self.spans.remove(0)) } else { None }
+    }
+
+    /// These keys are no gap, or not any more. That may make two of one, so it may give one up too.
+    pub(crate) fn fill(&mut self, from: u64, to: u64) -> Option<(u64, u64)> {
+        'spans: for (start, end) in std::mem::take(&mut self.spans) {
+            if to <= start || end <= from {
+                self.spans.push((start, end));
+                continue;
+            }
+            if start < from {
+                self.spans.push((start, from));
+            }
+            if to < end {
+                self.spans.push((to, end));
+            }
+        }
+        self.spare()
+    }
+
+    /// Where the first one begins.
+    pub(crate) fn first(&self) -> Option<u64> {
+        let mut first = None;
+        for (start, _) in self.spans.iter() {
+            if first.is_none_or(|first| *start < first) {
+                first = Some(*start);
+            }
+        }
+        first
+    }
+
+    /// Whether there is one below this key.
+    pub(crate) fn is_open(&self, key: u64) -> bool {
+        self.spans.iter().any(|it| it.0 < key)
+    }
+
+    /// One between these keys, or the part of it that is.
+    pub(crate) fn between(&self, from: u64, to: u64) -> Option<(u64, u64)> {
+        for (start, end) in self.spans.iter() {
+            let part = (from.max(*start), to.min(*end));
+            if part.0 < part.1 {
+                return Some(part);
+            }
+        }
+        None
+    }
+}

@@ -48,12 +48,12 @@ type Backend = ffi.MoqVideoBackend
 // HardwareBackend requires a platform hardware codec, failing if none is available.
 func HardwareBackend() Backend { return ffi.MoqVideoBackendHardware{} }
 
-// SoftwareBackend requires the software codec (openh264, H.264 only).
+// SoftwareBackend requires the software codec, for H.264 only: openh264 to encode, kodecs-h264 to decode.
 func SoftwareBackend() Backend { return ffi.MoqVideoBackendSoftware{} }
 
 // NamedBackend selects a specific backend these bindings compile, such as "videotoolbox"
-// (macOS, iOS), "mediafoundation" (Windows), "v4l2" (decode, Linux), or "openh264"
-// (software, everywhere). Naming one this build lacks fails with a no-codec error.
+// (macOS, iOS), "mediafoundation" (Windows), "v4l2" (decode, Linux), or in software
+// "openh264" (encode) or "kodecs-h264" (decode). Naming one this build lacks fails with a no-codec error.
 func NamedBackend(name string) Backend { return ffi.MoqVideoBackendNamed{Name: name} }
 
 // FrameRate is an exact video frame rate in frames per second.
@@ -103,7 +103,7 @@ type DecoderOutput struct {
 	// switching renditions drops what it already showed.
 	Start media.DecodeStart
 	// Backend selects the decoder. Nil prefers a platform hardware decoder, falling back to
-	// software, and may pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Use SoftwareBackend for OpenH264.
+	// software, and may pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Use SoftwareBackend for kodecs-h264.
 	Backend Backend
 }
 
@@ -118,7 +118,9 @@ func (o DecoderOutput) ffi() (ffi.MoqVideoDecoderOutput, error) {
 		backend = &o.Backend
 	}
 	delay, err := bridge.Delay(o.Delay)
-	return ffi.MoqVideoDecoderOutput{Resize: o.Resize, Delay: &delay, Surface: o.Surface, Start: start, Backend: backend}, err
+	return ffi.MoqVideoDecoderOutput{
+		Resize: o.Resize, Delay: &delay, Estimate: false, Surface: o.Surface, Start: start, Backend: backend,
+	}, err
 }
 
 // Producer encodes raw pictures and publishes them as a track in a broadcast's catalog.

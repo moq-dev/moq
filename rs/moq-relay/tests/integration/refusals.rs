@@ -17,11 +17,11 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) fn config(dir: &std::path::Path, ws: bool) -> Config {
 	let (cert, key) = certificate(dir);
 	let mut config = crate::relay_config();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = vec![cert];
-	config.listen.tls.key = vec![key];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.cert = vec![cert];
+	config.listen.config.tls.key = vec![key];
 	config.web.http.listen = Some("127.0.0.1:0".parse().expect("parse http"));
-	config.web.ws = ws;
+	config.web.ws = Some(ws);
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.drain_timeout = Some((Duration::ZERO).into());
 	config
@@ -150,6 +150,7 @@ async fn membership_and_peer_closes_are_counted_separately() {
 	config.stats.node = Some("test".into());
 	config.stats.interval = Some(Duration::from_millis(50).into());
 	let relay = start(config).await;
+	let _whole = relay.stats.level(moq_net::Path::empty());
 	let broadcast = relay
 		.origin
 		.follow(".stats/node/test", None)
@@ -183,12 +184,24 @@ async fn membership_and_peer_closes_are_counted_separately() {
 	assert_eq!(endpoint.path, "/.cluster");
 	assert_eq!(endpoint.transport, "webtransport");
 
-	// Typed peer closes over the same listener feed failure stats.
+	// Typed peer closes over the same listener feed failure stats, each under its own kind.
+	use moq_net::stats::{Failure, Outcome};
 	let consumer = moq_stats::Consumer::new(broadcast);
 	let mut totals = consumer.totals().unwrap();
-	for (index, error) in [
-		moq_net::Error::Stream(moq_net::StreamError::Cancel),
-		moq_net::Error::Stream(moq_net::StreamError::App(42)),
+	let mut outcomes = consumer.outcomes(moq_net::Path::empty()).unwrap();
+	let mut seen = Vec::new();
+	for (index, (error, kind)) in [
+		(moq_net::Error::Stream(moq_net::StreamError::Cancel), None),
+		(
+			moq_net::Error::Stream(moq_net::StreamError::App(42)),
+			Some(Failure::Application),
+		),
+		(moq_net::Error::ProtocolViolation, Some(Failure::ProtocolViolation)),
+		(
+			moq_net::Error::Session(moq_net::SessionError::MalformedAuthToken),
+			Some(Failure::Unauthorized),
+		),
+		(moq_net::Error::TooManyRequests, Some(Failure::TooManyRequests)),
 	]
 	.into_iter()
 	.enumerate()
@@ -198,21 +211,35 @@ async fn membership_and_peer_closes_are_counted_separately() {
 			.connect(format!("https://{}/", relay.quic).parse::<url::Url>().unwrap());
 		let session = connection.await.unwrap();
 		session.abort(error);
+		seen.extend(kind);
 		kio::clock::timeout(TIMEOUT, async {
 			loop {
 				let frame = totals.next().await.unwrap().unwrap();
 				if let Some(total) = frame.get("")
 					&& total.sessions.sessions_ended > index as u64
 				{
-					assert_eq!(total.sessions.sessions_failed.application, index as u64);
-					assert_eq!(total.sessions.sessions_failed.idle_timeout, 0);
-					assert_eq!(total.sessions.sessions_failed.transport, 0);
+					for kind in Failure::ALL {
+						let expected = seen.iter().filter(|seen| *seen == kind).count() as u64;
+						assert_eq!(total.sessions.sessions_failed.count(*kind), expected, "{kind:?}");
+					}
+					break;
+				}
+			}
+			// The clean close leaves no record, so the next failure is this close's.
+			while let Some(kind) = kind {
+				if let Outcome::Failed { reason, .. } = outcomes.next().await.unwrap().unwrap() {
+					assert_eq!(reason, kind);
 					break;
 				}
 			}
 		})
 		.await
 		.expect("peer close reaches the session stats");
+	}
+	let metrics = reqwest::get(&relay.metrics).await.unwrap().text().await.unwrap();
+	for kind in ["application", "protocol_violation", "unauthorized", "too_many_requests"] {
+		let row = format!("moq_relay_sessions_failed_total{{tier=\"\",kind=\"{kind}\"}} 1");
+		assert!(metrics.lines().any(|line| line == row), "no {row} in:\n{metrics}");
 	}
 	relay.stop().await;
 }
@@ -289,6 +316,7 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 	// Totals publish on this interval, which each wait below would otherwise sit out.
 	config.stats.interval = Some(Duration::from_millis(50).into());
 	let relay = start(config).await;
+	let _whole = relay.stats.level(moq_net::Path::empty());
 	assert_refused(format!("https://{}/rooms", relay.quic).parse().unwrap(), false).await;
 	assert_eq!(
 		relay.refused("refused").await,
@@ -403,8 +431,8 @@ async fn migration(io_uring: bool, scheme: &str) {
 	let mut config = config(dir.path(), false);
 	config.auth.url = Some(auth_url);
 	if io_uring {
-		config.runtime.io_uring = true;
-		config.runtime.pin = false;
+		config.runtime.io_uring = Some(true);
+		config.runtime.pin = Some(false);
 		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
 	}
 	let relay = start(config).await;
@@ -445,14 +473,15 @@ async fn migration(io_uring: bool, scheme: &str) {
 
 	// Wait for the server's QUIC address report. No delay or HTTP polling races migration.
 	viewer.rebind("127.0.0.2:0".parse().unwrap()).unwrap();
-	let mut state = monitor.state();
+	let mut watch = monitor.watch();
+	let mut state = watch.current();
 	let moved = loop {
 		if let Some(addr) = state.observed_address
 			&& addr.ip() == std::net::Ipv4Addr::new(127, 0, 0, 2)
 		{
 			break addr;
 		}
-		state = monitor.state_changed(state.revision).await.unwrap();
+		state = watch.changed().await.unwrap();
 	};
 	assert_eq!(connection.connects(), 1);
 	for query in ["", "?remote=127.0.0.2", "?remote=127.0.0.2/31"] {
@@ -580,16 +609,15 @@ async fn a_first_connect_past_the_limit_retries_until_a_place_opens() {
 		config.bind = Some("127.0.0.1:0".parse().unwrap());
 		let waiting = config.init(Default::default()).unwrap();
 		let waiting = waiting.with_subscriber(moq_tokio::origin::spawn()).connect(url.clone());
-		let monitor = waiting.monitor();
+		let mut watch = waiting.monitor().lifecycle();
 		let connecting = tokio::spawn(async move { waiting.await });
 		// Two refusals: the second proves a redial.
-		let (mut revision, mut offline) = (0, 0);
+		let mut offline = 0;
 		while offline < 2 {
-			let state = kio::clock::timeout(TIMEOUT, monitor.lifecycle_changed(revision))
+			let state = kio::clock::timeout(TIMEOUT, watch.changed())
 				.await
 				.expect("the refused client stopped redialing")
 				.unwrap();
-			revision = state.lifecycle_revision;
 			let moq_tokio::connection::Phase::Connecting { failure, .. } = state.phase else {
 				panic!("{version}: {:?}", state.phase)
 			};
@@ -620,7 +648,7 @@ async fn a_first_connect_past_the_limit_retries_until_a_place_opens() {
 #[tokio::test]
 async fn expired_verified_tokens_count_under_the_token_root_and_admitted_auth_tier() {
 	let keys = tempfile::tempdir().unwrap();
-	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).unwrap();
+	let key = moq_auth::SigningKey::generate(moq_auth::Algorithm::HS256, None).unwrap();
 	let key_path = keys.path().join("key.jwk");
 	key.to_file(&key_path).unwrap();
 	let mut claims = moq_auth::Claims::default()
@@ -693,11 +721,11 @@ async fn uri_setup_paths(io_uring: bool) {
 	.collect();
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), false);
-	config.listen.version = versions.clone();
+	config.listen.config.version = versions.clone();
 	if io_uring {
 		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-		config.runtime.pin = false;
-		config.runtime.io_uring = true;
+		config.runtime.pin = Some(false);
+		config.runtime.io_uring = Some(true);
 	}
 	let mut relay = Relay::load(config).await.unwrap().with_signals(false);
 	let addr = relay.quic_addr().unwrap();
@@ -706,9 +734,7 @@ async fn uri_setup_paths(io_uring: bool) {
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());
 	ready.wait().await.expect("relay ready");
-	let mut tls = moq_tokio::tls::Connect::default();
-	tls.insecure = Some(true);
-	let mut tls = tls.build().unwrap();
+	let mut tls = crate::insecure_tls();
 	tls.alpn_protocols = vec![b"h3".to_vec()];
 	let endpoint =
 		driver::endpoint::Endpoint::new(Default::default(), std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
@@ -794,4 +820,65 @@ async fn uring_refuses_uri_setup_paths() {
 	}
 
 	uri_setup_paths(true).await;
+}
+
+/// An abnormal end logs its error, the negotiated version, and the transport, whichever
+/// protocol the session speaks and whether the connection died or the peer refused.
+#[tokio::test]
+async fn an_abnormal_end_logs_its_error_version_and_transport() {
+	kio::clock::host_time(); // real sockets
+	moq_tokio::crypto::install_default();
+	let mut config = crate::relay_config();
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.auth.public = vec![moq_auth::Prefix::all()];
+	config.drain_timeout = Some(Duration::ZERO.into());
+	let relay = Relay::load(config).await.unwrap().with_signals(false);
+	let addr = relay.tcp_addr().unwrap();
+	let trigger = relay.shutdown_trigger().clone();
+	let running = tokio::spawn(relay.run());
+
+	for version in ["moq-lite-04", "moq-lite-07", "moq-transport-18"] {
+		let mut config = moq_tokio::connect::Config::default();
+		config.version = vec![version.parse().unwrap()];
+		let client = config.init(Default::default()).unwrap().with_reconnect(false);
+		let dial = async |addr: std::net::SocketAddr| {
+			let url: url::Url = format!("tcp://{addr}/").parse().unwrap();
+			let connected = kio::clock::timeout(TIMEOUT, client.connect(url)).await;
+			connected.expect("connect timeout").expect("connect")
+		};
+		// Each end gets its own capture. The client's stats name no transport, so its own
+		// lines never match.
+		let ends = async |message: &str, end: &mut dyn FnMut()| {
+			let logs = crate::logs::Logs::default();
+			let targets = tracing_subscriber::filter::Targets::new().with_target("moq_net", tracing::Level::INFO);
+			let _logging = logs.capture_only(targets);
+			end();
+			let fields = format!(" version={version} transport=\"tcp\"");
+			let logged = kio::clock::timeout(TIMEOUT, logs.wait_for(&fields)).await;
+			let text = logs.text();
+			assert!(logged.is_ok(), "no{fields} in:\n{text}");
+			let line = text.lines().find(|line| line.contains(&fields)).unwrap();
+			assert!(line.contains(&format!("{message} err=")), "{line}");
+		};
+
+		// A forwarder dropped mid-session cuts the connection with no close.
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let through = listener.local_addr().unwrap();
+		let forwarder = tokio::spawn(async move {
+			let (mut near, _) = listener.accept().await.unwrap();
+			let mut far = tokio::net::TcpStream::connect(addr).await.unwrap();
+			let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+		});
+		let _cut = dial(through).await;
+		ends("session terminated", &mut || forwarder.abort()).await;
+
+		let refusing = dial(addr).await;
+		ends("session error", &mut || {
+			refusing.abort(moq_net::Error::ProtocolViolation)
+		})
+		.await;
+	}
+
+	trigger.start();
+	running.await.unwrap().unwrap();
 }

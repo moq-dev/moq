@@ -10,7 +10,7 @@
 //!   (one subscription and one decoder per source, no matter how many rungs
 //!   are active); each rung resizes and encodes its own copy, group for group,
 //!   finishing the current group unless it stalls after live demand ends.
-//!   [`Config::linger`] keeps the session encoding across brief gaps in live
+//!   A [`Lifecycle`] can keep the session encoding across brief gaps in live
 //!   demand. Track-info queries, past-only subscriptions and specific group
 //!   fetches neither start nor extend it.
 //! - A [`decoded::Consumer`] pull handle reads the newest picture of that same
@@ -58,13 +58,14 @@ mod feed;
 mod pipeline;
 mod rung;
 mod thumbnail;
+mod warm;
 use thumbnail::Thumbnail;
 #[cfg(test)]
 mod testing;
 
 use moq_mux::catalog::Stream as _;
 
-pub use config::{AudioRung, Config, Decoder, Encoder, Sessions};
+pub use config::{AudioRung, Config, Decoder, Encoder, Lifecycle, Sessions};
 pub use ladder::{Ladder, ResolveOptions, Rung};
 pub use moq_video::Deinterlace;
 
@@ -87,8 +88,9 @@ pub async fn run(
 /// Reads the source catalog, publishes the derivative catalog (selected rungs
 /// plus source renditions referenced via [`Config::source`]),
 /// and starts encoding each rung when a consumer asks for it. By default
-/// the rung finishes its open group unless it stalls after demand ends. [`Config::linger`]
-/// keeps it encoding across gaps. The caller chooses where to announce `output`.
+/// the rung finishes its open group unless it stalls after demand ends. [`Config::lifecycle`]
+/// can keep it encoding across gaps, or its encoder open for the next viewer.
+/// The caller chooses where to announce `output`.
 ///
 /// The split exists so a caller can attach [`active`] and [`decoded`] before any
 /// encoding starts. [`run`](Self::run) consumes the transcoder, so take the cursors
@@ -133,9 +135,6 @@ impl Transcoder {
 		mut output: moq_net::broadcast::Producer,
 		config: Config,
 	) -> Result<Self, Error> {
-		if config.linger > std::time::Duration::ZERO && config.sessions.is_set() {
-			return Err(Error::LingerWithSessions);
-		}
 		config.encoder.qp.validate()?;
 		for (index, target) in config.audio.iter().enumerate() {
 			if config.audio[..index].contains(target) {
@@ -245,7 +244,7 @@ impl Transcoder {
 						request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 					} else if let Some(rung) = video.rung(request.name()) {
 						tasks.spawn(rung::serve(rung, request));
-					} else if let Some(task) = derived.audio.serve(source, request, config.effective_linger()) {
+					} else if let Some(task) = derived.audio.serve(source, request, config.lifecycle.linger()) {
 						tasks.spawn(task);
 					}
 				},

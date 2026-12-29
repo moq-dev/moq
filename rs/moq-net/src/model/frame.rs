@@ -63,7 +63,7 @@ pub struct Info {
 	/// Total payload size in bytes. Declared up front so consumers can preallocate.
 	pub size: u64,
 	/// Presentation timestamp, or on a scale-less track [`Timestamp::unscaled`] at its
-	/// group's key. It must match the track ([`StreamError::TimestampMismatch`](crate::StreamError::TimestampMismatch) otherwise).
+	/// group's key. It must match the track ([`Error::Timestamp`] otherwise).
 	///
 	/// [`group::Producer::create_frame`] converts it into the parent track's
 	/// timescale, so the scale you build it with doesn't have to match the track.

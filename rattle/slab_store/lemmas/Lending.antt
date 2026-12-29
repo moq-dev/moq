@@ -1,0 +1,45 @@
+-- What `get_mut` lends, and the list after that. No goal is cited here.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Sequences.Slice use GetsOr, IsKept, LendsAt
+from RattleGenerated.Prelude use List, None, Option, Some, [], length, refl, ℕ, ◌<◌, ◌≡◌, ◌∷◌
+from RattleOwnership.References use MutValue
+from native.List use get_elem?, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+lent_at : {A : Type 0} (got : Option (MutValue A)) (whole : MutValue (List A)) (i : ℕ) (part : MutValue A)
+    → GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole) got → got ≡ Some part
+    → LendsAt whole i part
+lent_at got whole i part gets is = (subst (GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole)) is gets).1
+
+pub missed : {A : Type 0} (got : Option (MutValue A)) (whole : MutValue (List A)) (i : ℕ)
+    → GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole) got → got ≡ None
+    → whole.new ≡ whole.old
+missed got whole i gets is = (subst (GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole)) is gets).1
+
+pub set_same : {A : Type 0} (all : List A) (i : ℕ) (it : A) → get_elem? all i ≡ Some it → set all i it ≡ all
+set_same [] _ _ _ = refl
+set_same (first ∷ rest) zero it at = grind
+set_same (first ∷ rest) (suc i) it at = ap (λ more. first ∷ more) (set_same rest i it (grind))
+
+-- One item changed, from `s` to `t`.
+abbrev pub Changed : {A : Type 0} (old new : List A) (i : ℕ) (s t : A) → Type 0
+Changed old new i s t = (get_elem? old i ≡ Some s) × (new ≡ set old i t)
+
+pub indexed : {A : Type 0} (old new : List A) (whole : MutValue (List A)) (i : ℕ) (s t : A)
+    → whole.old ≡ old → whole.new ≡ new → get_elem? whole.old i ≡ Some s → whole.new ≡ set whole.old i t
+    → Changed old new i s t
+indexed old new whole i s t before after at is =
+    (ap (λ all. get_elem? all i) (sym before) ∙ at, sym after ∙ is ∙ ap (λ all. set all i t) before)
+
+pub lent : {A : Type 0} (got : Option (MutValue A)) (old new : List A) (whole : MutValue (List A)) (i : ℕ) (part : MutValue A)
+    → GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole) got → got ≡ Some part
+    → whole.old ≡ old → whole.new ≡ new
+    → Changed old new i part.old part.new
+lent got old new whole i part gets is before after =
+    let at = lent_at got whole i part gets is in
+    indexed old new whole i part.old part.new before after at.0 at.1
+
+-- It ended as it was.
+pub kept : {A : Type 0} (old new : List A) (i : ℕ) (s t : A) → Changed old new i s t → t ≡ s → new ≡ old
+kept old new i s t is same = is.1 ∙ ap (set old i) same ∙ set_same old i s is.0

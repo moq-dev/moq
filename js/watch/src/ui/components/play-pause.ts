@@ -1,10 +1,12 @@
 import { controlButton } from "@moq/browser/ui";
-import type { Effect } from "@moq/signals";
-import type MoqWatch from "../../element.ts";
+import type { Effect, Getter } from "@moq/signals";
 import { icon, pause, play } from "../icons.ts";
 
 /** Play/pause control bound to the paused state. */
-export function playPauseButton(parent: Effect, watch: MoqWatch): HTMLElement {
+export function playPauseButton(
+	parent: Effect,
+	watch: { paused: boolean; controls: { paused: Getter<boolean> } },
+): HTMLElement {
 	const button = controlButton(play, "Play");
 
 	parent.run((effect) => {

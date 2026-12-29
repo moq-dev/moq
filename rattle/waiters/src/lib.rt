@@ -1,0 +1,193 @@
+//! Readers that wait for something to change, and the duty to wake them.
+//!
+//! A reader first asks for the `epoch`, then looks for something to read, and only then parks with that epoch. If anything
+//! changed in between, `park` refuses, and the reader looks again. Whoever changes something calls `wake`, which gives an
+//! `Owed` for each reader that waits. An `Owed` can't be dropped, so a path that forgets to wake one doesn't compile.
+//!
+//! One owner has it by `&mut`, so there is no lock and no atomic. A reader is a number that its owner chose for its task.
+
+#![never_panics]
+#![total]
+
+ghost { from native.List use set };
+
+/// The duty to wake a task.
+pub struct Owed {
+    task: u64,
+}
+
+impl std::marker::Model for Owed {
+    ghost Value = { ℕ };
+    ghost Owed = { λ task. task };
+}
+
+impl Owed {
+    /// Whose it is, for whoever wakes it now.
+    #[inline]
+    pub fn settle(self) -> u64
+        ensures { result ≡ self }
+    {
+        let Owed { task } = self;
+        task
+    }
+}
+
+/// A reader's place. It can't be copied, so nobody else has it once it is given back.
+#[derive(Drop)]
+pub struct Seat {
+    slot: usize,
+}
+
+/// What had happened when a reader began to look.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Epoch {
+    count: u64,
+}
+
+/// Where a seat is in the list of those that wait.
+#[derive(Drop)]
+struct Chair {
+    at: Option<usize>,
+}
+
+#[derive(Drop)]
+struct Parked {
+    slot: usize,
+    task: u64,
+}
+
+/// The readers of one thing. Each that waits is in the list once.
+#[derive(Drop)]
+pub struct Waiters {
+    chairs: Vec<Chair>,
+    free: Vec<usize>,
+    parked: Vec<Parked>,
+    epoch: Epoch,
+    ghost listed: { specs.Listed chairs parked },
+    ghost seated: { specs.Seated chairs parked },
+}
+
+impl Waiters {
+    pub fn new() -> Waiters
+        ensures { result.parked ≡ [] }
+    {
+        Waiters { chairs: Vec::new(), free: Vec::new(), parked: Vec::new(), epoch: Epoch { count: 0 } }
+    }
+
+    /// Ask for this before you look for something to read.
+    #[inline]
+    pub fn epoch(&self) -> Epoch
+        ensures { result ≡ self.now.epoch }
+    {
+        self.epoch
+    }
+
+    /// How many wait.
+    #[inline]
+    pub fn parked(&self) -> usize
+        ensures { result ≡ length self.now.parked }
+    {
+        self.parked.len()
+    }
+
+    /// One more reader.
+    pub fn sit(&mut self) -> Seat
+        ensures { (self.new.parked ≡ self.old.parked) × (self.new.epoch ≡ self.old.epoch) }
+    {
+        if let Some(slot) = self.free.pop() {
+            return Seat { slot };
+        }
+        let slot = self.chairs.len();
+        self.chairs.push(Chair { at: None });
+        Seat { slot }
+    }
+
+    /// The reader waits until the next change, which wakes `task`. False if something changed since `epoch`, and then it has
+    /// to look again. A reader that waits already has another task from now on.
+    pub fn park(&mut self, seat: &Seat, epoch: Epoch, task: u64) -> bool
+        ensures same { self.new.epoch ≡ self.old.epoch }
+        ensures fresh { result ≡ true → (epoch ≡ self.old.epoch) × specs.Waits seat.now.slot task self.new.parked }
+        ensures refuses { result ≡ false → self.new.parked ≡ self.old.parked }
+    {
+        if epoch.count != self.epoch.count {
+            return false;
+        }
+        if seat.slot >= self.chairs.len() {
+            return false;
+        }
+        if let Some(at) = self.chairs[seat.slot].at {
+            write(&mut self.parked, at, Parked { slot: seat.slot, task });
+            return true;
+        }
+        write(&mut self.chairs, seat.slot, Chair { at: Some(self.parked.len()) });
+        self.parked.push(Parked { slot: seat.slot, task });
+        true
+    }
+
+    /// The reader waits no more.
+    pub fn unpark(&mut self, seat: &Seat)
+        ensures same { self.new.epoch ≡ self.old.epoch }
+        ensures gone { (task : ℕ) → specs.Waits seat.now.slot task self.new.parked → ⊥ }
+        ensures others {
+            (slot task : ℕ) → slot ≢ seat.now.slot → specs.Waits slot task self.old.parked → specs.Waits slot task self.new.parked
+        }
+    {
+        if seat.slot >= self.chairs.len() {
+            return;
+        }
+        let Some(at) = self.chairs[seat.slot].at else { return };
+        write(&mut self.chairs, seat.slot, Chair { at: None });
+        // The last one takes its place.
+        let Some(last) = pop(&mut self.parked) else { return };
+        if at >= self.parked.len() {
+            return;
+        }
+        write(&mut self.chairs, last.slot, Chair { at: Some(at) });
+        write(&mut self.parked, at, last);
+    }
+
+    /// The reader is gone.
+    pub fn leave(&mut self, seat: Seat)
+        ensures same { self.new.epoch ≡ self.old.epoch }
+        ensures gone { (task : ℕ) → specs.Waits seat.slot task self.new.parked → ⊥ }
+        ensures others {
+            (slot task : ℕ) → slot ≢ seat.slot → specs.Waits slot task self.old.parked → specs.Waits slot task self.new.parked
+        }
+    {
+        self.unpark(&seat);
+        self.free.push(seat.slot);
+    }
+
+    /// Something changed: all that wait are owed a wake, and nobody waits any more.
+    pub fn wake(&mut self, woken: &mut Vec<Owed>)
+        ensures none { self.new.parked ≡ [] }
+        ensures woken { woken.new ≡ woken.old ++ specs.tasks self.old.parked }
+    {
+        self.epoch.count = self.epoch.count.wrapping_add(1);
+        'parked: while let Some(it) = pop(&mut self.parked) {
+            let Parked { slot, task } = it;
+            write(&mut self.chairs, slot, Chair { at: None });
+            woken.push(Owed { task });
+        }
+    }
+}
+
+/// `items[at] = item`, as one step.
+#[inline(always)]
+fn write<T: Drop>(items: &mut Vec<T>, at: usize, item: T)
+    requires { at < length items.old }
+    ensures { items.new ≡ set items.old at item }
+    panics_only_if { bounds-panic }
+{
+    items[at] = item;
+}
+
+/// `items.pop()`, whose contract says what the list was.
+#[inline(always)]
+fn pop<T>(items: &mut Vec<T>) -> Option<T>
+    ensures some { (last : _) → result ≡ Some last → items.old ≡ items.new ++ [ last ] }
+    ensures none { result ≡ None → (items.old ≡ []) × (items.new ≡ []) }
+    panics_only_if { ⊥ }
+{
+    items.pop()
+}

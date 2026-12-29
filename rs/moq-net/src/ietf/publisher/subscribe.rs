@@ -1661,6 +1661,19 @@ impl SubscribeTrack {
 		if live.is_none() {
 			return Poll::Ready(None);
 		}
+		let objects = wait!(Objects => publisher.poll_until_withdrawn(
+			stream,
+			super::request_stream::fin_cancels(publisher.version),
+			waiter,
+			|waiter| match fixed.start {
+				// Resolved without the edge, so a stalled newest group holds none of it up.
+				Some(_) => Poll::Ready(()),
+				None => poll_first_object(track, waiter),
+			},
+		));
+		if objects.is_none() {
+			return Poll::Ready(None);
+		}
 
 		// The filter and any fill are relative to the live edge, so snapshot it once: the fill
 		// ends exactly where a Next Object subscription begins, which is what lets the draft's

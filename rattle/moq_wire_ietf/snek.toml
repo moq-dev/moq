@@ -1,0 +1,19 @@
+# Tracks between a session of moq-transport and the engine that every other session has too.
+deps = [
+    "kio",
+    "kixel_net",
+    "slab_store",
+    "live_track",
+    "live_datagrams",
+    "group_cache",
+    "fetch_coalesce",
+    "track_bridge",
+    "track_reader",
+    "moq_coding",
+    "moq_wire_ietf_wire",
+    "moq_wire_ietf_data",
+    "moq_wire_ietf_session",
+    "route_node",
+    "scope_view",
+    "moq_wire_ietf_names",
+]

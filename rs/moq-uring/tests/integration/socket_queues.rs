@@ -920,13 +920,8 @@ fn send(cell: Cell, target: SocketAddr) -> anyhow::Result<(u64, u64)> {
 			header(datagram, worker, KIND_DATA, sent_ns);
 		}
 		let (socket, state) = &flows[flow];
-		let transmit = Transmit {
-			destination: target,
-			ecn: None,
-			contents: &train[..count * SEGMENT],
-			segment_size: (count > 1).then_some(SEGMENT),
-			src_ip: None,
-		};
+		let mut transmit = Transmit::new(target, &train[..count * SEGMENT]);
+		transmit.segment_size = (count > 1).then_some(SEGMENT);
 		match state.try_send(socket.into(), &transmit) {
 			Ok(()) => sent += count as u64,
 			Err(err) if err.kind() == io::ErrorKind::WouldBlock => refused += count as u64,

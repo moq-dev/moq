@@ -78,7 +78,7 @@
 //! member while two generations serve ([`Steer::Beside`]), or the newest
 //! generation's member of the same position once the other is gone
 //! ([`Steer::Alone`]), which answers it with a stateless reset (see
-//! [`Shard::generations`]) so its client reconnects rather than waiting out its
+//! [`Shard::handoff`]) so its client reconnects rather than waiting out its
 //! idle timeout.
 
 use std::io;
@@ -86,6 +86,10 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::num::NonZeroU16;
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
+use std::sync::{
+	Arc,
+	atomic::{AtomicBool, Ordering},
+};
 
 /// One member's slot in a group of sockets sharing a port via `SO_REUSEPORT`.
 ///
@@ -98,30 +102,44 @@ use std::os::fd::OwnedFd;
 ///
 /// Carry it wherever the member issues connection IDs, which have to name it
 /// (see [the encoding](self#the-encoding)).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Shard {
 	index: u16,
 	count: u16,
-	generations: u16,
+	alone: Option<Arc<AtomicBool>>,
 }
+
+// The slot stays the same when another process joins or leaves.
+impl PartialEq for Shard {
+	fn eq(&self, other: &Self) -> bool {
+		self.index == other.index && self.count == other.count && self.generations() == other.generations()
+	}
+}
+
+impl Eq for Shard {}
 
 impl Shard {
 	/// This member's position in the group, from zero.
-	pub fn index(self) -> u16 {
+	pub fn index(&self) -> u16 {
 		self.index
 	}
 
 	/// How many sockets share the port.
-	pub fn count(self) -> u16 {
+	pub fn count(&self) -> u16 {
 		self.count
 	}
 
 	/// How many processes' generations split the group evenly: two when bound for a
-	/// [handoff](self#handing-the-port-to-a-successor), else one. A connection ID naming
-	/// this member's position in another generation reaches this member only once that
-	/// generation is gone, so it is this member's to reset.
-	pub fn generations(self) -> u16 {
-		self.generations
+	/// [handoff](self#handing-the-port-to-a-successor), else one.
+	pub fn generations(&self) -> u16 {
+		if self.alone.is_some() { 2 } else { 1 }
+	}
+
+	/// The generation count and live reset permission for `kuic::RandomConnectionIdGenerator::set_shard`.
+	/// Only steering updates the flag. A custom generator must check it at validation time
+	/// before accepting another generation's ID, even when steering normally separates them.
+	pub fn handoff(&self) -> Option<(u16, Arc<AtomicBool>)> {
+		self.alone.as_ref().map(|alone| (self.generations(), alone.clone()))
 	}
 
 	/// The member of this one's generation that receives what `remote` sends that is not QUIC,
@@ -129,8 +147,8 @@ impl Shard {
 	///
 	/// The steering filter keeps such a flow on one member by its source address alone, so
 	/// whoever answers it finds that member without a table.
-	pub fn owner(self, remote: SocketAddr) -> Self {
-		let members = self.count / self.generations;
+	pub fn owner(&self, remote: SocketAddr) -> Self {
+		let members = self.count / self.generations();
 		// The word and port the filter loads, in network order; it sees a mapped address as IPv4.
 		let address = match remote.ip().to_canonical() {
 			IpAddr::V4(ip) => u32::from(ip),
@@ -139,7 +157,7 @@ impl Shard {
 		let position = (address ^ u32::from(remote.port())) % u32::from(members);
 		Self {
 			index: self.index - self.index % members + position as u16,
-			..self
+			..self.clone()
 		}
 	}
 }
@@ -287,6 +305,7 @@ impl Config {
 			slots,
 			count,
 			generation: 0,
+			alone: self.handoff.then(Arc::default),
 			next: 0,
 			addr,
 			_lock: lock,
@@ -304,8 +323,7 @@ pub enum Steer {
 	/// server chose reaches the member that issued it.
 	Beside,
 	/// No other generation serves: every packet reaches this generation, and one
-	/// for a connection the other generation issued is refused by its connection
-	/// ID generator rather than queued on a socket nobody reads.
+	/// for a connection the other generation issued can now draw a stateless reset.
 	Alone,
 }
 
@@ -333,6 +351,8 @@ pub struct Bound {
 	count: u16,
 	/// The generation this process serves.
 	generation: u16,
+	/// Shared with every local worker, never with the other process.
+	alone: Option<Arc<AtomicBool>>,
 	next: u16,
 	addr: SocketAddr,
 }
@@ -348,11 +368,6 @@ impl Bound {
 		self.addr
 	}
 
-	/// How many generations the group holds members for: two when bound for a handoff.
-	fn generations(&self) -> u16 {
-		u16::try_from(self.slots.len() / usize::from(self.count)).expect("at most 256 members")
-	}
-
 	/// The next socket to serve, or `None` once every member was handed out.
 	///
 	/// The group retains the underlying socket, so dropping the returned handle
@@ -366,7 +381,7 @@ impl Bound {
 		let shard = Shard {
 			index,
 			count: u16::try_from(self.slots.len()).expect("at most 256 members"),
-			generations: self.generations(),
+			alone: self.alone.clone(),
 		};
 		let worker = self.next;
 		self.next += 1;
@@ -381,7 +396,7 @@ impl Bound {
 	/// the latest call from either process wins.
 	pub fn steer(&self, steer: Steer) -> io::Result<()> {
 		let first = self.slots.first().expect("a group always has at least one member");
-		attach(first, self.program(steer))
+		steer_group(first, self.program(steer), self.alone.as_deref())
 	}
 
 	/// A handle that steers this group for this process's generation, for whoever
@@ -393,6 +408,7 @@ impl Bound {
 			count: self.count,
 			total: u16::try_from(self.slots.len()).expect("at most 256 members"),
 			base: self.generation * self.count,
+			alone: self.alone.clone(),
 		})
 	}
 
@@ -407,16 +423,20 @@ impl Bound {
 
 	/// Duplicate every member and the port lock for a successor to [`adopt`](Self::adopt).
 	///
+	/// Stops resetting its generation's IDs before the successor can serve. If the handoff
+	/// fails, restore [`Steer::Alone`]. If keeping these descriptors for later offers,
+	/// call [`Steering::share`] before each offer.
+	///
 	/// Refused with [`io::ErrorKind::Unsupported`] for a group bound without
 	/// [`Config::handoff`], which has no generation to give away.
 	#[cfg(target_os = "linux")]
 	pub fn handoff(&self) -> io::Result<Handoff> {
-		if self.generations() < 2 {
+		let Some(alone) = &self.alone else {
 			return Err(io::Error::new(
 				io::ErrorKind::Unsupported,
 				"the reuseport group was bound without room for a successor",
 			));
-		}
+		};
 		let sockets = self
 			.slots
 			.iter()
@@ -427,6 +447,7 @@ impl Bound {
 			.as_ref()
 			.map(|lock| lock._file.try_clone().map(OwnedFd::from))
 			.transpose()?;
+		alone.store(false, Ordering::Release);
 		Ok(Handoff {
 			addr: self.addr,
 			count: self.count,
@@ -472,6 +493,7 @@ impl Bound {
 			slots,
 			count,
 			generation: 1 - generation,
+			alone: Some(Arc::default()),
 			next: 0,
 			addr,
 			_lock: lock.map(|file| Lock {
@@ -486,15 +508,24 @@ impl Bound {
 #[derive(Debug)]
 pub struct Steering {
 	socket: UdpSocket,
+	alone: Option<Arc<AtomicBool>>,
 	count: u16,
 	total: u16,
 	base: u16,
 }
 
 impl Steering {
+	/// Stop resetting the other generation's IDs before sending it the sockets, without
+	/// moving any handshakes. Only the successor knows when it is ready to steer them.
+	pub fn share(&self) {
+		if let Some(alone) = &self.alone {
+			alone.store(false, Ordering::Release);
+		}
+	}
+
 	/// See [`Bound::steer`].
 	pub fn steer(&self, steer: Steer) -> io::Result<()> {
-		attach(
+		steer_group(
 			&self.socket,
 			Program {
 				count: self.count,
@@ -502,8 +533,24 @@ impl Steering {
 				base: self.base,
 				exact: steer == Steer::Beside,
 			},
+			self.alone.as_deref(),
 		)
 	}
+}
+
+fn steer_group(socket: &UdpSocket, program: Program, alone: Option<&AtomicBool>) -> io::Result<()> {
+	if program.exact
+		&& let Some(alone) = alone
+	{
+		alone.store(false, Ordering::Release);
+	}
+	attach(socket, program)?;
+	if !program.exact
+		&& let Some(alone) = alone
+	{
+		alone.store(true, Ordering::Release);
+	}
+	Ok(())
 }
 
 /// A steered group on its way to a successor process: every member in kernel
@@ -537,7 +584,7 @@ pub struct Socket {
 impl Socket {
 	/// The slot this socket holds in the group, which its connection IDs name.
 	pub fn shard(&self) -> Shard {
-		self.shard
+		self.shard.clone()
 	}
 
 	/// This socket's position among the ones its process serves, from zero.

@@ -14,14 +14,16 @@ function enabled(mode: Mode): boolean[] {
 	const textSource = new Watch.Text.Source();
 	const props = inputs(mode);
 	const components = [
-		new Watch.Broadcast(props),
+		new Watch.Broadcast({ origin: undefined, ...props }),
 		new Watch.Audio.Decoder({ source: audioSource, sync, ...props }),
 		new Watch.Video.Decoder({ source: videoSource, sync, ...props }),
 		new Watch.Text.Renderer({ source: textSource, sync, ...props }),
 	];
 
 	try {
-		return components.map((component) => component.in.enabled.peek());
+		return components.map((component) =>
+			(component instanceof Watch.Broadcast ? component.enabled : component.in.enabled).peek(),
+		);
 	} finally {
 		for (const component of components) component.close();
 		audioSource.close();

@@ -1,0 +1,14 @@
+//! What the holders of an origin's handles may see and publish, and the permits that end once they may not.
+//!
+//! A [`Scopes`] is the only place that says it. Each scope lies within the one it was derived from, so whatever a scope
+//! allows, every scope above it allows as well. [`Permits`] adds what was handed out under each: narrowing a scope revokes
+//! the permits it no longer covers at once, and widening it again revives none of them.
+
+#![total]
+#![never_panics]
+
+pub mod permits;
+pub mod scope;
+
+pub use permits::{Permit, Permits};
+pub use scope::{MAX_DEPTH, Mount, Rules, ScopeId, ScopeView, Scopes};

@@ -254,9 +254,9 @@ impl Default for Config {
 impl Config {
 	/// Config for the given origin node with no byte target and the default idle expiry.
 	///
-	/// Behind the `test-support` feature: a test's door, not an API. A Node ID kept across
+	/// Behind the `_test` feature: a test's door, not an API. A Node ID kept across
 	/// runs would merge them on lite-07.
-	#[cfg(any(test, feature = "test-support"))]
+	#[cfg(any(test, feature = "_test"))]
 	pub fn new(node: impl Into<crate::NodeId>) -> Self {
 		Self {
 			node: Some(node.into().into()),
@@ -266,8 +266,8 @@ impl Config {
 
 	/// Hold route updates for `hold` rather than the default; see the field's notes.
 	///
-	/// Behind the `test-support` feature: a test's door, not an API.
-	#[cfg(feature = "test-support")]
+	/// Behind the `_test` feature: a test's door, not an API.
+	#[cfg(feature = "_test")]
 	pub fn with_update_hold(mut self, hold: Duration) -> Self {
 		self.update_hold = hold;
 		self
@@ -275,8 +275,8 @@ impl Config {
 
 	/// How long announce cursors hold a changed route; see [`Self::with_update_hold`].
 	///
-	/// Behind the `test-support` feature: a test's door, not an API.
-	#[cfg(feature = "test-support")]
+	/// Behind the `_test` feature: a test's door, not an API.
+	#[cfg(feature = "_test")]
 	pub fn update_hold(&self) -> Duration {
 		self.update_hold
 	}

@@ -1,7 +1,8 @@
 import * as z from "zod/mini";
-import { u53Schema } from "./integers.ts";
-import { ModeSchema } from "./mode.ts";
-import { RelativeBroadcastSchema } from "./path.ts";
+import type { Shape } from "../shape.ts";
+import { type U53, u53Schema } from "./integers.ts";
+import { type Mode, ModeSchema } from "./mode.ts";
+import { type RelativeBroadcast, RelativeBroadcastSchema } from "./path.ts";
 import { renditions } from "./section.ts";
 
 /**
@@ -13,35 +14,16 @@ import { renditions } from "./section.ts";
  * A *loose* object: fields this build doesn't recognize pass through untouched, so an entry using
  * a future mode round-trips rather than losing the fields that describe it.
  */
-export const JsonConfigSchema = z.looseObject({
-	/**
-	 * Optional reference to another broadcast that publishes this track, expressed
-	 * relative to the broadcast that served this catalog (e.g. "./source").
-	 * If unset, the track lives in the same broadcast as the catalog.
-	 */
+export const JsonConfigSchema: z.ZodMiniType<JsonConfig> = z.looseObject({
 	broadcast: z.optional(RelativeBroadcastSchema),
-	/**
-	 * The track's name in its broadcast, when it differs from this entry's ID (its key in the
-	 * catalog). Absent means the ID is the track name. Resolve it with `track`.
-	 */
 	track: z.optional(z.string()),
 
-	/** Whether the track is a latest-value document or an append log. Always stated. */
 	mode: ModeSchema,
 
-	/**
-	 * An optional identifier for the shape of each value, typically a JSON Schema URL.
-	 * Purely descriptive: a consumer that doesn't recognize it can still read the track.
-	 */
 	schema: z.optional(z.string()),
 
-	/** The maximum bitrate of the track in bits per second, if known. */
 	bitrate: z.optional(u53Schema),
 
-	/**
-	 * The largest media span the publisher hands to the transport behind a payload's timestamp, in
-	 * whole milliseconds rounded up, with the same meaning as a video rendition's `jitter`.
-	 */
 	jitter: z.optional(
 		z.pipe(
 			u53Schema,
@@ -49,18 +31,13 @@ export const JsonConfigSchema = z.looseObject({
 		),
 	),
 
-	/**
-	 * How far this track's payloads persistently trail what the broadcast's other tracks already
-	 * wrote, with the same meaning and encoding as a video rendition's `delay`. Only measured for
-	 * payloads that carry a capture time.
-	 */
 	delay: z.optional(
 		z.pipe(
 			u53Schema,
 			z.transform((value) => (value === 0 ? undefined : value)),
 		),
 	),
-});
+} satisfies Shape<JsonConfig>);
 
 /**
  * Schema for the catalog `json` section: a map of ID to config, where the ID is the track name unless the entry sets `track`.
@@ -68,12 +45,47 @@ export const JsonConfigSchema = z.looseObject({
  * Not a rendition set: entries are distinct tracks, not alternatives to choose between. Resolve
  * the track to subscribe to with `track(config, id)`.
  */
-export const JsonSchema = z.object({
-	/** The JSON tracks, keyed by ID. */
+export const JsonSchema: z.ZodMiniType<Json> = z.object({
 	tracks: renditions(JsonConfigSchema),
-});
+} satisfies Shape<Json>);
 
 /** The catalog JSON section: data tracks keyed by ID. */
-export type Json = z.infer<typeof JsonSchema>;
+export type Json = {
+	/** The JSON tracks, keyed by ID. */
+	tracks: Record<string, JsonConfig>;
+};
 /** How to read one JSON track. */
-export type JsonConfig = z.infer<typeof JsonConfigSchema>;
+export type JsonConfig = {
+	[key: string]: unknown;
+	/**
+	 * Optional reference to another broadcast that publishes this track, expressed
+	 * relative to the broadcast that served this catalog (e.g. "./source").
+	 * If unset, the track lives in the same broadcast as the catalog.
+	 */
+	broadcast?: RelativeBroadcast | undefined;
+	/**
+	 * The track's name in its broadcast, when it differs from this entry's ID (its key in the
+	 * catalog). Absent means the ID is the track name. Resolve it with `track`.
+	 */
+	track?: string | undefined;
+	/** Whether the track is a latest-value document or an append log. Always stated. */
+	mode: Mode;
+	/**
+	 * An optional identifier for the shape of each value, typically a JSON Schema URL.
+	 * Purely descriptive: a consumer that doesn't recognize it can still read the track.
+	 */
+	schema?: string | undefined;
+	/** The maximum bitrate of the track in bits per second, if known. */
+	bitrate?: U53 | undefined;
+	/**
+	 * The largest media span the publisher hands to the transport behind a payload's timestamp, in
+	 * whole milliseconds rounded up, with the same meaning as a video rendition's `jitter`.
+	 */
+	jitter?: U53 | undefined;
+	/**
+	 * How far this track's payloads persistently trail what the broadcast's other tracks already
+	 * wrote, with the same meaning and encoding as a video rendition's `delay`. Only measured for
+	 * payloads that carry a capture time.
+	 */
+	delay?: U53 | undefined;
+};

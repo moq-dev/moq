@@ -1,0 +1,579 @@
+-- Our claim rule is `Claim.agda`'s, wherever `rs/kixel-net/verify/route-algebra/README.md` has the two agree.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+use Rattle.kixel_route.crate.proofs.AgdaClaim as Agda
+from Rattle.kixel_route.crate.proofs.Agda use Path, bool, is_on, leads_to, lex, list, nat
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, and_then, bool_cmp, int_cmp, nat_cmp
+from Rattle.kixel_net.types use node-NodeId as NodeId
+from Rattle.kixel_route.crate.proofs.Algebra use
+    Taken, adopt, claims_cmp, first_of, follow, lowers, pick, owned, precedence_cmp, short_of, takes_in, told
+from Rattle.kixel_route.crate.proofs.Bridge use
+    Agrees, bits, bools, leads, not_greater, numbers, penalties, penalty_of, then, worse-of
+from Rattle.kixel_route.specs.Rule use
+    Once, added, adopted, claim_order, ends_with, fits, fresh, lower, node_cmp, on_chain, over, stamped, takes
+from Rattle.kixel_route.types use claim-Claim as Claim, offer-NodeName as NodeName, offer-Offer as Offer
+from RattleGenerated.Prelude use None, Option, Some, max
+from RattleIntegers.Integer use ltb_ℤ, negsuc, pos, ℤ, ◌≤ℤ◌
+from native.Bool use eqb, leb, ltb
+from native.List use length, lengths
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- A claim as Agda has it, from the relay that holds it
+
+-- Agda's numbers for a relay, a claim's publisher, and the broadcast that it claims.
+abbrev pub code : NodeId → ℕ
+code relay = relay.id + 2
+
+abbrev pub publisher : ℕ
+publisher = 1
+
+abbrev pub broadcast : ℕ
+broadcast = 0
+
+abbrev pub steps : (far : ℕ) → List NodeId → Path → Path
+steps _ [] after = after
+steps far (relay ∷ rest) after = steps (code relay) rest ((code relay, far) ∷ after)
+
+-- A claim's path: back along the relays that handed it on, to its publisher and its broadcast.
+abbrev pub path_of : List NodeId → Path
+path_of chain = steps publisher chain [ (publisher, broadcast) ]
+
+abbrev pub claimed_by : NodeName → Agda.Who
+claimed_by it = (code it.relay, cond it.marked 1 0)
+
+-- As `holder` has it, which files it under `claimant`. A chain names a relay that adopted the claim, and not one that
+-- took it from another in its domain, which a path names too. It leaves out whether a claim is unavailable, as Agda has
+-- no such claim.
+abbrev pub valid_of : (holder : NodeId) → Claim → (claimant : NodeName) → (giver : ℕ) → Agda.Valid
+valid_of holder it claimant giver =
+    Agda.route (it.item.above, some it.item.epoch) it.draining (penalty_of it.priority) it.cost it.marked
+      (path_of (stamped it.chain holder true)) (claimed_by claimant, giver)
+
+abbrev pub weight_of : (holder : NodeId) → Option Taken → Agda.Weight
+weight_of _ None = Agda.invalid
+weight_of holder (Some it) = Agda.valid (valid_of holder it.claim it.claimant it.giver)
+
+-- ---- Paths
+
+-- The relay at the end of a chain, or the publisher.
+abbrev pub top : (far : ℕ) → List NodeId → ℕ
+top far [] = far
+top _ (relay ∷ rest) = top (code relay) rest
+
+path-end : (far : ℕ) (chain : List NodeId) (after : Path) (relay : NodeId)
+    → steps far (chain ++ [ relay ]) after ≡ (code relay, top far chain) ∷ steps far chain after
+path-end far [] after relay = refl
+path-end far (first ∷ rest) after relay = path-end (code first) rest ((code first, far) ∷ after) relay
+
+path-length : (far : ℕ) (chain : List NodeId) (after : Path) → length (steps far chain after) ≡ length chain + length after
+path-length far [] after = grind
+path-length far (first ∷ rest) after = grind (lengths, path-length (code first) rest ((code first, far) ∷ after))
+
+path-leads : (me : NodeId) (far : ℕ) (chain : List NodeId) (to : ℕ) (after : Path)
+    → leads_to (code me, top far chain) (steps far chain ((far, to) ∷ after)) ≡ not (eqb (code me) (top far chain))
+path-leads me far [] to after = grind
+path-leads me far (first ∷ rest) to after = path-leads me (code first) rest far ((far, to) ∷ after)
+
+path-on : (me : NodeId) (far to : ℕ) (chain : List NodeId) (after : Path)
+    → is_on (code me) (steps far chain ((far, to) ∷ after)) ≡ is_on (code me) ((far, to) ∷ after) || on_chain me.id chain
+path-on me far to [] after = grind
+path-on me far to (first ∷ rest) after = grind (path-on me (code first) far rest ((far, to) ∷ after))
+
+top-on : (me : NodeId) (far : ℕ) (chain : List NodeId)
+    → eqb (code me) (top far chain) ≡ true → eqb (code me) far || on_chain me.id chain ≡ true
+top-on me far [] is = grind (is)
+top-on me far (first ∷ rest) is = grind (top-on me (code first) rest is)
+
+-- Agda's two tests of a path are whether the chain names the relay.
+loops : (me : NodeId) (chain : List NodeId)
+    → not (leads_to (code me, top publisher chain) (path_of chain)) || is_on (code me) (path_of chain) ≡ on_chain me.id chain
+loops me chain =
+    grind (path-leads me publisher chain broadcast [], path-on me publisher broadcast chain [], top-on me publisher chain)
+
+-- ---- Chains
+
+on-end : (relay : ℕ) (chain : List NodeId) (id : NodeId) → on_chain relay (chain ++ [ id ]) ≡ on_chain relay chain || eqb id.id relay
+on-end relay [] id = grind
+on-end relay (first ∷ chain) id = grind (on-end relay chain id)
+
+ends-on : (relay : ℕ) (chain : List NodeId) → ends_with relay chain ≡ true → on_chain relay chain ≡ true
+ends-on relay [] is = grind (is)
+ends-on relay (only ∷ []) is = grind (is)
+ends-on relay (first ∷ (next ∷ rest)) is = grind (ends-on relay (next ∷ rest) is)
+
+ends-end : (chain : List NodeId) (id : NodeId) → ends_with id.id (chain ++ [ id ]) ≡ true
+ends-end [] id = grind
+ends-end (_ ∷ []) id = grind
+ends-end (_ ∷ (next ∷ rest)) id = ends-end (next ∷ rest) id
+
+top-ends : (far : ℕ) (chain : List NodeId) (id : NodeId) → ends_with id.id chain ≡ true → top far chain ≡ code id
+top-ends far [] id is = absurd (grind (is))
+top-ends far (only ∷ []) id is = grind (is)
+top-ends far (first ∷ (next ∷ rest)) id is = top-ends (code first) (next ∷ rest) id is
+
+-- A chain that names no relay twice is fresh if it doesn't name this one.
+once-fresh : (seen : List NodeId) (me : ℕ) (chain : List NodeId) → Once chain
+    → ((id : ℕ) → on_chain id chain ≡ true → on_chain id seen ≡ false) → fresh seen me chain ≡ not (on_chain me chain)
+once-fresh seen me [] once apart = refl
+once-fresh seen me (first ∷ rest) once apart =
+    let later : (id : ℕ) → on_chain id rest ≡ true → on_chain id (seen ++ [ first ]) ≡ false =
+      λ id is. grind (on-end id seen first, apart id, is, once.0) in
+    grind (once-fresh (seen ++ [ first ]) me rest once.1 later, apart first.id)
+
+stamped-length : (chain : List NodeId) (me : NodeId)
+    → ltb (length chain) (cond (true && not (ends_with me.id chain)) 31 32) ≡ ltb (length (stamped chain me true)) 32
+stamped-length chain me = by (ends_with me.id chain)
+  where
+    by : (ends : Bool)
+        → ltb (length chain) (cond (true && not ends) 31 32) ≡ ltb (length (cond (true && not ends) (chain ++ [ me ]) chain)) 32
+    by true = refl
+    by false = grind (lengths)
+
+-- Stamping a chain that this relay isn't on, or ends already.
+stamps : (chain : List NodeId) (me : NodeId) → on_chain me.id chain ≡ false → stamped chain me true ≡ chain ++ [ me ]
+stamps chain me misses = by (ends_with me.id chain) refl
+  where
+    by : (ends : Bool) → ends_with me.id chain ≡ ends → cond (true && not ends) (chain ++ [ me ]) chain ≡ chain ++ [ me ]
+    by true is = absurd (grind (ends-on me.id chain is, misses))
+    by false is = refl
+
+stamps-once : (chain : List NodeId) (me : NodeId) → ends_with me.id chain ≡ true → stamped chain me true ≡ chain
+stamps-once chain me ends = ap (λ ends. cond (true && not ends) (chain ++ [ me ]) chain) ends
+
+-- ---- Which claims a relay ranks at all
+
+runs : (one other : ℕ) → Agrees Agda.runs (some one) (some other) (nat_cmp other one)
+runs one other = (grind, grind)
+
+precedences : (above epoch above' epoch' : ℕ)
+    → Agrees Agda.OC (above, some epoch) (above', some epoch') (precedence_cmp epoch above epoch' above')
+precedences above epoch above' epoch' =
+    then nat Agda.runs above above' (some epoch) (some epoch') (nat_cmp above above') (nat_cmp epoch' epoch)
+      (numbers above above') (runs epoch epoch')
+
+-- ---- A step
+
+decides : (leads on refused loop : Bool) (next : Agda.Weight) → not leads || on ≡ loop
+    → cond leads (cond on Agda.invalid (cond refused Agda.invalid next)) (cond on Agda.invalid Agda.invalid)
+      ≡ cond (loop || refused) Agda.invalid next
+decides true true refused loop next is = grind (is)
+decides true false refused loop next is = grind (is)
+decides false true refused loop next is = grind (is)
+decides false false refused loop next is = grind (is)
+
+-- What Agda makes of a claim that comes along `chain` and is adopted.
+adopts : (me : NodeId) (chain : List NodeId) (draining : Bool) (penalty cost : ℕ) (marked : Bool) (extra : Agda.Extra)
+    (above epoch above' epoch' lowered : ℕ) (more worse : ℕ) (drains marks there : Bool) (key : ℕ)
+    → Agda.extend (Agda.step true more worse drains marks there true lowered none (above', some epoch') (code me) key)
+        (code me, top publisher chain) (Agda.valid (Agda.route (above, some epoch) draining penalty cost marked (path_of chain) extra))
+      ≡ cond (on_chain me.id chain || ((marked && there) || (leb 31 (length chain)
+              || not (not_greater (precedence_cmp epoch (above + lowered) epoch' above'))))) Agda.invalid
+        (Agda.valid (Agda.route (above + lowered, some epoch) (draining || drains) (max worse penalty) (more + cost) (marked || marks)
+          (path_of (chain ++ [ me ])) ((code me, cond (marked || marks) 1 0), key)))
+adopts me chain draining penalty cost marked extra above epoch above' epoch' lowered more worse drains marks there key =
+    let long : leb 32 (length (path_of chain)) ≡ leb 31 (length chain) =
+      grind (path-length publisher chain [ (publisher, broadcast) ], lengths) in
+    let ranked = (precedences (above + lowered) epoch above' epoch').1 in
+    decides (leads_to (code me, top publisher chain) (path_of chain)) (is_on (code me) (path_of chain))
+      ((marked && there) || (leb 32 (length (path_of chain)) || not (Agda.OC.below (above + lowered, some epoch) (above', some epoch'))))
+      (on_chain me.id chain)
+      (Agda.valid (Agda.route (above + lowered, some epoch) (draining || (drains || false)) (max worse penalty) (more + cost) (marked || marks)
+        ((code me, top publisher chain) ∷ path_of chain) ((code me, cond (marked || marks) 1 0), key)))
+      (loops me chain)
+    ∙ (λ i. cond (on_chain me.id chain || ((marked && there) || (long i || not (ranked i)))) Agda.invalid
+        (Agda.valid (Agda.route (above + lowered, some epoch) (draining || or-false drains i) (max worse penalty) (more + cost) (marked || marks)
+          (sym (path-end publisher chain [ (publisher, broadcast) ] me) i) ((code me, cond (marked || marks) 1 0), key))))
+  where
+    or-false : (it : Bool) → it || false ≡ it
+    or-false true = refl
+    or-false false = refl
+
+-- A penalty that a link adds, against the priority that it has.
+lowers-same : (penalty : ℕ) (priority : ℤ) → max penalty (penalty_of priority)
+    ≡ penalty_of (cond (ltb_ℤ (short_of penalty) priority) (short_of penalty) priority)
+lowers-same penalty (pos priority) = grind
+lowers-same penalty (negsuc priority) = grind
+
+-- What `me` makes of a claim that it takes, if it does.
+taken : (me : NodeId) (it : Claim) (epoch above : ℕ) (drains : Bool) (key : ℕ) (takes : Bool)
+    → weight_of me (takes_in epoch above me key drains (cond takes (Some it) None))
+      ≡ cond (not takes || not (not_greater (precedence_cmp it.item.epoch it.item.above epoch above))) Agda.invalid
+        (Agda.valid (Agda.route (it.item.above, some it.item.epoch) (it.draining || drains) (penalty_of it.priority) it.cost it.marked
+          (path_of (stamped it.chain me true)) ((code me, cond it.marked 1 0), key)))
+taken me it epoch above drains key false = refl
+taken me it epoch above drains key true = by (precedence_cmp it.item.epoch it.item.above epoch above)
+  where
+    by : (is : Ordering)
+        → weight_of me (first_of is (Some (owned me key drains it)) None)
+          ≡ cond (not (not_greater is)) Agda.invalid
+            (Agda.valid (Agda.route (it.item.above, some it.item.epoch) (it.draining || drains) (penalty_of it.priority) it.cost it.marked
+              (path_of (stamped it.chain me true)) ((code me, cond it.marked 1 0), key)))
+    by Less = refl
+    by Equal = refl
+    by Greater = refl
+
+sums : (one other : ℕ) → one + other ≤ 4611686018427387903 → added one other ≡ other + one
+sums one other fits = grind
+
+adopts-ours : (me : NodeId) (it : Claim) (epoch above cost penalty : ℕ) (marks drains : Bool) (key : ℕ)
+    → Once it.chain → it.cost + cost ≤ 4611686018427387903
+    → weight_of me (adopt epoch above me cost penalty marks drains key (Some it))
+      ≡ cond (on_chain me.id it.chain || (leb 31 (length it.chain)
+              || not (not_greater (precedence_cmp it.item.epoch it.item.above epoch above)))) Agda.invalid
+        (Agda.valid (Agda.route (it.item.above, some it.item.epoch) (it.draining || drains) (max penalty (penalty_of it.priority))
+          (cost + it.cost) (it.marked || marks) (path_of (it.chain ++ [ me ])) ((code me, cond (it.marked || marks) 1 0), key)))
+adopts-ours me it epoch above cost penalty marks drains key once fits = by (on_chain me.id it.chain) refl
+  where
+    next : Claim
+    next = record {
+      item = it.item;
+      cost = added it.cost cost;
+      priority = cond (ltb_ℤ (short_of penalty) it.priority) (short_of penalty) it.priority;
+      draining = it.draining;
+      unavailable = it.unavailable;
+      chain = stamped it.chain me true;
+      marked = it.marked || marks;
+    }
+    valid_of-next : Agda.Valid
+    valid_of-next = Agda.route (it.item.above, some it.item.epoch) (it.draining || drains) (penalty_of next.priority) next.cost
+        next.marked (path_of (stamped next.chain me true)) ((code me, cond next.marked 1 0), key)
+    ranked : Bool
+    ranked = not (not_greater (precedence_cmp it.item.epoch it.item.above epoch above))
+    named : fresh [] me.id it.chain ≡ not (on_chain me.id it.chain)
+    named = once-fresh [] me.id it.chain once (λ _ _. refl)
+    refusal : (on long ranked : Bool) → not (not long && not on) || ranked ≡ on || (long || ranked)
+    refusal true true _ = refl
+    refusal true false _ = refl
+    refusal false true _ = refl
+    refusal false false _ = refl
+    by : (on : Bool) → on_chain me.id it.chain ≡ on
+        → weight_of me (adopt epoch above me cost penalty marks drains key (Some it))
+          ≡ cond (on_chain me.id it.chain || (leb 31 (length it.chain)
+                  || not (not_greater (precedence_cmp it.item.epoch it.item.above epoch above)))) Agda.invalid
+            (Agda.valid (Agda.route (it.item.above, some it.item.epoch) (it.draining || drains) (max penalty (penalty_of it.priority))
+              (cost + it.cost) (it.marked || marks) (path_of (it.chain ++ [ me ])) ((code me, cond (it.marked || marks) 1 0), key)))
+    by true is =
+        taken me next epoch above drains key (takes it.chain me.id true)
+        ∙ (λ i. cond (not (not (leb 31 (length it.chain)) && named i) || ranked) Agda.invalid (Agda.valid valid_of-next))
+        ∙ (λ i. cond (refusal (on_chain me.id it.chain) (leb 31 (length it.chain)) ranked i) Agda.invalid (Agda.valid valid_of-next))
+        ∙ (λ i. cond (is i || (leb 31 (length it.chain) || ranked)) Agda.invalid (Agda.valid valid_of-next))
+        ∙ sym (λ i. cond (is i || (leb 31 (length it.chain) || ranked)) Agda.invalid (Agda.valid (Agda.route (it.item.above, some it.item.epoch)
+            (it.draining || drains) (max penalty (penalty_of it.priority)) (cost + it.cost) (it.marked || marks) (path_of (it.chain ++ [ me ]))
+            ((code me, cond (it.marked || marks) 1 0), key))))
+    by false is =
+        let chains : stamped (stamped it.chain me true) me true ≡ it.chain ++ [ me ] =
+          ap (λ chain. stamped chain me true) (stamps it.chain me is) ∙ stamps-once (it.chain ++ [ me ]) me (ends-end it.chain me) in
+        taken me next epoch above drains key (takes it.chain me.id true)
+        ∙ (λ i. cond (not (not (leb 31 (length it.chain)) && named i) || ranked) Agda.invalid (Agda.valid valid_of-next))
+        ∙ (λ i. cond (refusal (on_chain me.id it.chain) (leb 31 (length it.chain)) ranked i) Agda.invalid
+            (Agda.valid (Agda.route (it.item.above, some it.item.epoch) (it.draining || drains) (sym (lowers-same penalty it.priority) i)
+              (sums it.cost cost fits i) (it.marked || marks) (path_of (chains i)) ((code me, cond (it.marked || marks) 1 0), key))))
+
+and-false : (it : Bool) → it && false ≡ false
+and-false true = refl
+and-false false = refl
+
+plus-zero : (it : ℕ) → it + 0 ≡ it
+plus-zero it = omega
+
+-- A claim that its publisher gives `me`. Agda has the publisher hold it on a path of one link, and gives a claim's run
+-- there, where ours has it from the start.
+pub publish-is-agda : (me : NodeId) (it : Claim) (extra : Agda.Extra) (epoch above cost penalty : ℕ) (marks drains : Bool) (key : ℕ)
+    → it.chain ≡ [] → it.cost + cost ≤ 4611686018427387903
+    → Agda.extend (Agda.step true cost penalty drains marks false true 0 none (above, some epoch) (code me) key)
+        (code me, publisher)
+        (Agda.valid (Agda.route (it.item.above, some it.item.epoch) it.draining (penalty_of it.priority) it.cost it.marked
+          [ (publisher, broadcast) ] extra))
+      ≡ weight_of me (adopt epoch above me cost penalty marks drains key (told None false 0 it))
+publish-is-agda me it extra epoch above cost penalty marks drains key bare fits =
+    (λ i. Agda.extend (Agda.step true cost penalty drains marks false true 0 none (above, some epoch) (code me) key)
+      (code me, top publisher (sym bare i)) (Agda.valid (Agda.route (it.item.above, some it.item.epoch) it.draining
+        (penalty_of it.priority) it.cost it.marked (path_of (sym bare i)) extra)))
+    ∙ adopts me it.chain it.draining (penalty_of it.priority) it.cost it.marked extra it.item.above it.item.epoch above epoch 0
+        cost penalty drains marks false key
+    ∙ (λ i. cond (on_chain me.id it.chain || (and-false it.marked i || (leb 31 (length it.chain)
+          || not (not_greater (precedence_cmp it.item.epoch (plus-zero it.item.above i) epoch above))))) Agda.invalid
+        (Agda.valid (Agda.route (plus-zero it.item.above i, some it.item.epoch) (it.draining || drains) (max penalty (penalty_of it.priority))
+          (cost + it.cost) (it.marked || marks) (path_of (it.chain ++ [ me ])) ((code me, cond (it.marked || marks) 1 0), key))))
+    ∙ sym (adopts-ours me it epoch above cost penalty marks drains key (subst Once (sym bare) tt) fits)
+
+stamped-ends : (chain : List NodeId) (id : NodeId) → ends_with id.id (stamped chain id true) ≡ true
+stamped-ends chain id = by (ends_with id.id chain) refl
+  where
+    by : (ends : Bool) → ends_with id.id chain ≡ ends → ends_with id.id (cond (true && not ends) (chain ++ [ id ]) chain) ≡ true
+    by true is = is
+    by false is = ends-end chain id
+
+-- A claim that `giver` holds and tells `me` across a grant: `exported`, and then `adopted`. No relay is twice on its path.
+pub grant-is-agda : (me giver : NodeId) (it : Claim) (claimant : NodeName) (its-key : ℕ) (epoch above cost penalty lowered : ℕ)
+    (marks there drains : Bool) (key : ℕ)
+    → Once (stamped it.chain giver true) → it.cost + cost ≤ 4611686018427387903
+    → Agda.extend (Agda.step true cost penalty drains marks there true lowered none (above, some epoch) (code me) key)
+        (code me, code giver) (Agda.valid (valid_of giver it claimant its-key))
+      ≡ weight_of me (adopt epoch above me cost penalty marks drains key (told (Some giver) there lowered it))
+grant-is-agda me giver it claimant its-key epoch above cost penalty lowered marks there drains key once fits =
+    let chain = stamped it.chain giver true in
+    let given : Claim = record {
+      item = record { epoch = it.item.epoch; above = it.item.above + lowered };
+      cost = it.cost;
+      priority = it.priority;
+      draining = it.draining;
+      unavailable = it.unavailable;
+      chain = chain;
+      marked = it.marked;
+    } in
+    let next : Agda.Weight = Agda.valid (Agda.route (it.item.above + lowered, some it.item.epoch) (it.draining || drains)
+        (max penalty (penalty_of it.priority)) (cost + it.cost) (it.marked || marks) (path_of (chain ++ [ me ]))
+        ((code me, cond (it.marked || marks) 1 0), key)) in
+    let ranked = not (not_greater (precedence_cmp it.item.epoch (it.item.above + lowered) epoch above)) in
+    ap (λ (from : ℕ). Agda.extend (Agda.step true cost penalty drains marks there true lowered none (above, some epoch) (code me) key)
+        (code me, from) (Agda.valid (valid_of giver it claimant its-key))) (sym (top-ends publisher chain giver (stamped-ends it.chain giver)))
+    ∙ adopts me chain it.draining (penalty_of it.priority) it.cost it.marked (claimed_by claimant, its-key) it.item.above it.item.epoch
+        above epoch lowered cost penalty drains marks there key
+    ∙ tells it.marked there (length chain) (on_chain me.id chain) ranked next
+    ∙ ap (λ after. cond ((there && it.marked) || not (ltb (length chain) 32)) Agda.invalid after)
+        (sym (adopts-ours me given epoch above cost penalty marks drains key once fits))
+    ∙ (λ i. cond ((there && it.marked) || not (sym (stamped-length it.chain giver) i)) Agda.invalid
+        (weight_of me (adopt epoch above me cost penalty marks drains key (Some given))))
+    ∙ sym (passes ((there && it.marked) || not fits-in))
+  where
+    fits-in : Bool
+    fits-in = ltb (length it.chain) (cond (true && not (ends_with giver.id it.chain)) 31 32)
+    told-as : Claim
+    told-as = record {
+      item = it.item;
+      cost = it.cost;
+      priority = it.priority;
+      draining = it.draining;
+      unavailable = it.unavailable;
+      chain = stamped it.chain giver true;
+      marked = it.marked;
+    }
+    passes : (refused : Bool)
+        → weight_of me (adopt epoch above me cost penalty marks drains key (lowers lowered (cond refused None (Some told-as))))
+          ≡ cond refused Agda.invalid (weight_of me (adopt epoch above me cost penalty marks drains key (lowers lowered (Some told-as))))
+    passes true = refl
+    passes false = refl
+    -- The giver's own limit is no stricter than the receiver's.
+    tells : (marked there : Bool) (long : ℕ) (on ranked : Bool) (next : Agda.Weight)
+        → cond (on || ((marked && there) || (leb 31 long || ranked))) Agda.invalid next
+          ≡ cond ((there && marked) || not (ltb long 32)) Agda.invalid (cond (on || (leb 31 long || ranked)) Agda.invalid next)
+    tells marked there long on ranked next = by marked there on (leb 31 long) (ltb long 32) (λ short. grind (short))
+      where
+        by : (marked there on long fits : Bool) → (long ≡ false → fits ≡ true)
+            → cond (on || ((marked && there) || (long || ranked))) Agda.invalid next
+              ≡ cond ((there && marked) || not fits) Agda.invalid (cond (on || (long || ranked)) Agda.invalid next)
+        by true true true _ _ _ = refl
+        by true true false _ _ _ = refl
+        by true false on long true _ = refl
+        by false true on long true _ = refl
+        by false false on long true _ = refl
+        by true false true long false _ = refl
+        by false true true long false _ = refl
+        by false false true long false _ = refl
+        by true false false true false _ = refl
+        by false true false true false _ = refl
+        by false false false true false _ = refl
+        by true false false false false fit = absurd (grind (fit refl))
+        by false true false false false fit = absurd (grind (fit refl))
+        by false false false false false fit = absurd (grind (fit refl))
+
+-- A claim that `origin` announces in its domain, as `me` takes it over its settled route there. `origin` adopted it, so
+-- its chain ends with it. Agda refuses one whose chain names `me`, and ours doesn't: the README there says why the
+-- router needn't.
+pub follow-is-agda : (me : NodeId) (origin : NodeName) (it : Claim) (its-key : ℕ) (route : Offer) (epoch above : ℕ) (key : ℕ)
+    → ends_with origin.relay.id it.chain ≡ true → on_chain me.id it.chain ≡ false → route.cost + it.cost ≤ 4611686018427387903
+    → Agda.extend (Agda.step true route.cost (penalty_of route.priority) route.draining route.marked false false 0 none
+          (above, some epoch) (code me) key)
+        (code me, code origin.relay) (Agda.valid (valid_of origin.relay it origin its-key))
+      ≡ weight_of me (follow epoch above route origin it)
+follow-is-agda me origin it its-key route epoch above key ends misses fits =
+    let next : Agda.Valid = Agda.route (it.item.above + 0, some it.item.epoch) (it.draining || (route.draining || false))
+        (max (penalty_of route.priority) (penalty_of it.priority)) (route.cost + it.cost) (it.marked || route.marked)
+        ((code me, top publisher it.chain) ∷ path_of it.chain) (claimed_by origin, 0) in
+    let refused = (it.marked && false) || (false || not (Agda.OC.below (it.item.above + 0, some it.item.epoch) (above, some epoch))) in
+    let zero-more = plus-zero it.item.above in
+    (λ i. Agda.extend (Agda.step true route.cost (penalty_of route.priority) route.draining route.marked false false 0 none
+          (above, some epoch) (code me) key)
+        (code me, sym (top-ends publisher it.chain origin.relay ends) i)
+        (Agda.valid (Agda.route (it.item.above, some it.item.epoch) it.draining (penalty_of it.priority) it.cost it.marked
+          (path_of (stamps-once it.chain origin.relay ends i)) (claimed_by origin, its-key))))
+    ∙ decides (leads_to (code me, top publisher it.chain) (path_of it.chain)) (is_on (code me) (path_of it.chain)) refused
+        (on_chain me.id it.chain) (Agda.valid next) (loops me it.chain)
+    ∙ (λ i. cond (misses i || (and-false it.marked i || not ((precedences (zero-more i) it.item.epoch above epoch).1 i))) Agda.invalid
+        (Agda.valid (Agda.route (zero-more i, some it.item.epoch) (swapped it.draining route.draining i)
+          (worst (penalty_of route.priority) (penalty_of it.priority) i) (route.cost + it.cost) (it.marked || route.marked)
+          (sym (path-end publisher it.chain [ (publisher, broadcast) ] me) i) (claimed_by origin, 0))))
+    ∙ (λ i. cond (not (not_greater (precedence_cmp it.item.epoch it.item.above epoch above))) Agda.invalid
+        (Agda.valid (Agda.route (it.item.above, some it.item.epoch) (route.draining || it.draining)
+          (worse-of route.priority it.priority i) (added-up i) (it.marked || route.marked)
+          (path_of (sym (stamps it.chain me misses) i)) (claimed_by origin, 0))))
+    ∙ sym (within (precedence_cmp it.item.epoch it.item.above epoch above))
+  where
+    added-up : route.cost + it.cost ≡ added route.cost it.cost
+    added-up = grind (fits)
+    swapped : (one other : Bool) → one || (other || false) ≡ other || one
+    swapped true true = refl
+    swapped true false = refl
+    swapped false true = refl
+    swapped false false = refl
+    worst : (one other : ℕ) → max one other ≡ max other one
+    worst one other = grind
+    within : (is : Ordering)
+        → weight_of me (first_of is (Some (record {
+            claim = over it route;
+            claimant = origin;
+            giver = 0;
+            order = claim_order it (Some (record { now = route })) origin;
+          })) None)
+          ≡ cond (not (not_greater is)) Agda.invalid (Agda.valid (valid_of me (over it route) origin 0))
+    within Less = refl
+    within Equal = refl
+    within Greater = refl
+
+-- ---- A choice
+
+-- That `claim_order` made this order of the claim that `me` holds. It counts the relays that took a claim, as the stamped
+-- chain names them.
+abbrev pub Ranked : (me : NodeId) → Taken → Type 0
+Ranked me it = it.order
+    ≡ ((it.claim.draining, record { field-0 = it.claim.priority }, it.claim.cost), it.claim.marked,
+      length (stamped it.claim.chain me true), it.claimant)
+
+kept : (me : NodeId) (is : Ordering) (one it : Taken) → first_of is (Some one) None ≡ Some it → Ranked me one → Ranked me it
+kept me Less one it is ranked = let same : one ≡ it = cc in subst (Ranked me) same ranked
+kept me Equal one it is ranked = let same : one ≡ it = cc in subst (Ranked me) same ranked
+kept me Greater one it is ranked = absurd (grind (is))
+
+pub adopted-is-ranked : (me : NodeId) (given : Claim) (epoch above cost penalty : ℕ) (marks drains : Bool) (key : ℕ) (it : Taken)
+    → adopt epoch above me cost penalty marks drains key (Some given) ≡ Some it → Ranked me it
+adopted-is-ranked me given epoch above cost penalty marks drains key it is =
+    by (takes given.chain me.id true) is
+  where
+    next : Claim
+    next = record {
+      item = given.item;
+      cost = added given.cost cost;
+      priority = cond (ltb_ℤ (short_of penalty) given.priority) (short_of penalty) given.priority;
+      draining = given.draining;
+      unavailable = given.unavailable;
+      chain = stamped given.chain me true;
+      marked = given.marked || marks;
+    }
+    by : (takes : Bool) → takes_in epoch above me key drains (cond takes (Some next) None) ≡ Some it → Ranked me it
+    by false is = absurd (grind (is))
+    by true is =
+        kept me (precedence_cmp next.item.epoch next.item.above epoch above) (owned me key drains next) it is
+          (λ i. ((next.draining || drains, record { field-0 = next.priority }, next.cost), next.marked,
+            length (sym (stamps-once next.chain me (stamped-ends given.chain me)) i), record { relay = me; marked = next.marked }))
+
+pub followed-is-ranked : (me : NodeId) (origin : NodeName) (given : Claim) (route : Offer) (epoch above : ℕ) (it : Taken)
+    → on_chain me.id given.chain ≡ false → follow epoch above route origin given ≡ Some it → Ranked me it
+followed-is-ranked me origin given route epoch above it misses is =
+    let counted : length given.chain + 1 ≡ length (stamped given.chain me true) = grind (lengths, stamps given.chain me misses) in
+    kept me (precedence_cmp given.item.epoch given.item.above epoch above) (record {
+      claim = over given route;
+      claimant = origin;
+      giver = 0;
+      order = claim_order given (Some (record { now = route })) origin;
+    }) it is
+      (λ i. ((route.draining || given.draining, record { field-0 = lower route.priority given.priority }, added route.cost given.cost),
+        given.marked || route.marked, counted i, origin))
+
+alone : (it : Ordering) → and_then it Equal ≡ it
+alone Less = refl
+alone Equal = refl
+alone Greater = refl
+
+-- Whom each files it under, and then who gave it.
+givers : (one other : NodeName) (key key' : ℕ)
+    → Agrees Agda.OE (claimed_by one, key) (claimed_by other, key') (and_then (node_cmp one other) (nat_cmp key key'))
+givers one other key key' =
+    let relays : nat_cmp (code one.relay) (code other.relay) ≡ and_then (nat_cmp one.relay.id other.relay.id) Equal =
+      grind (alone (nat_cmp one.relay.id other.relay.id)) in
+    let marks : nat_cmp (cond one.marked 1 0) (cond other.marked 1 0) ≡ and_then (bool_cmp one.marked other.marked) Equal =
+      bits one.marked other.marked ∙ sym (alone (bool_cmp one.marked other.marked)) in
+    then (lex nat nat) nat (claimed_by one) (claimed_by other) key key' (node_cmp one other) (nat_cmp key key')
+      (subst (λ (is : Ordering). Agrees (lex nat nat) (claimed_by one) (claimed_by other) is)
+        (λ i. and_then (relays i) (marks i))
+        (then nat nat (code one.relay) (code other.relay) (cond one.marked 1 0) (cond other.marked 1 0)
+          (nat_cmp (code one.relay) (code other.relay)) (nat_cmp (cond one.marked 1 0) (cond other.marked 1 0))
+          (numbers (code one.relay) (code other.relay)) (numbers (cond one.marked 1 0) (cond other.marked 1 0))))
+      (numbers key key')
+
+one-more : (one other : List NodeId) → nat_cmp (length (path_of one)) (length (path_of other)) ≡ nat_cmp (length one) (length other)
+one-more one other =
+    grind (path-length publisher one [ (publisher, broadcast) ], path-length publisher other [ (publisher, broadcast) ], lengths)
+
+-- Of two claims that `me` may take, Agda keeps the one that `precedence`, `claim_order` and then its key for the giver put
+-- first. One claimant and one giver have one claim, so those never tie.
+pub choice-is-agda : (me : NodeId) (one other : Taken) → Ranked me one → Ranked me other
+    → one.claim.priority ≤ℤ pos 127 → other.claim.priority ≤ℤ pos 127
+    → and_then (node_cmp one.claimant other.claimant) (nat_cmp one.giver other.giver) ≢ Equal
+    → Agda.least (weight_of me (Some one)) (weight_of me (Some other)) ≡ weight_of me (pick (Some one) (Some other))
+choice-is-agda me one other ranked ranked' high high' differs =
+    let a = one.claim in
+    let b = other.claim in
+    let x : Path = path_of (stamped a.chain me true) in
+    let y : Path = path_of (stamped b.chain me true) in
+    let u : Agda.Extra = (claimed_by one.claimant, one.giver) in
+    let v : Agda.Extra = (claimed_by other.claimant, other.giver) in
+    let names = and_then (node_cmp one.claimant other.claimant) (nat_cmp one.giver other.giver) in
+    let sizes = nat_cmp (length x) (length y) in
+    let marks = bool_cmp a.marked b.marked in
+    let costs = nat_cmp a.cost b.cost in
+    let priorities = int_cmp b.priority a.priority in
+    let drains = bool_cmp a.draining b.draining in
+    let first = precedence_cmp a.item.epoch a.item.above b.item.epoch b.item.above in
+    let p = penalty_of a.priority in
+    let q = penalty_of b.priority in
+    let OL = Agda.OL in
+    let by-path : Agrees OL (x, u) (y, v) (and_then sizes names) =
+      then nat Agda.OT (length x) (length y) (x, u) (y, v) sizes names (numbers (length x) (length y))
+        (leads Agda.OE (list (lex nat nat)) u v x y names (givers one.claimant other.claimant one.giver other.giver) differs) in
+    let by-mark = then bool OL a.marked b.marked (x, u) (y, v) marks (and_then sizes names) (bools a.marked b.marked) by-path in
+    let by-cost = then nat (lex bool OL) a.cost b.cost (a.marked, (x, u)) (b.marked, (y, v)) costs
+        (and_then marks (and_then sizes names)) (numbers a.cost b.cost) by-mark in
+    let by-priority = then nat (lex nat (lex bool OL)) p q (a.cost, (a.marked, (x, u))) (b.cost, (b.marked, (y, v))) priorities
+        (and_then costs (and_then marks (and_then sizes names))) (penalties a.priority b.priority high high') by-cost in
+    let by-draining = then bool (lex nat (lex nat (lex bool OL))) a.draining b.draining (p, (a.cost, (a.marked, (x, u))))
+        (q, (b.cost, (b.marked, (y, v)))) drains (and_then priorities (and_then costs (and_then marks (and_then sizes names))))
+        (bools a.draining b.draining) by-priority in
+    let all = then Agda.OC (lex bool (lex nat (lex nat (lex bool OL)))) (a.item.above, some a.item.epoch) (b.item.above, some b.item.epoch)
+        (a.draining, (p, (a.cost, (a.marked, (x, u))))) (b.draining, (q, (b.cost, (b.marked, (y, v))))) first
+        (and_then drains (and_then priorities (and_then costs (and_then marks (and_then sizes names)))))
+        (precedences a.item.above a.item.epoch b.item.above b.item.epoch) by-draining in
+    let ours : and_then first (and_then drains (and_then priorities (and_then costs (and_then marks (and_then sizes names)))))
+        ≡ and_then first (and_then (claims_cmp one.order other.order) (nat_cmp one.giver other.giver)) =
+      ap (λ rest. and_then first rest)
+        (regroups drains priorities costs marks sizes (node_cmp one.claimant other.claimant) (nat_cmp one.giver other.giver)
+        ∙ (λ i. and_then (and_then (and_then drains (and_then priorities costs)) (and_then marks
+            (and_then (one-more (stamped a.chain me true) (stamped b.chain me true) i) (node_cmp one.claimant other.claimant))))
+            (nat_cmp one.giver other.giver))
+        ∙ (λ i. and_then (claims_cmp (sym ranked i) (sym ranked' i)) (nat_cmp one.giver other.giver))) in
+    keeps (and_then first (and_then (claims_cmp one.order other.order) (nat_cmp one.giver other.giver)))
+      (Agda.OV.below (valid_of me a one.claimant one.giver) (valid_of me b other.claimant other.giver)) (all.1 ∙ ap not_greater ours)
+  where
+    regroups : (draining priority cost marked size name giver : Ordering)
+        → and_then draining (and_then priority (and_then cost (and_then marked (and_then size (and_then name giver)))))
+          ≡ and_then (and_then (and_then draining (and_then priority cost)) (and_then marked (and_then size name))) giver
+    regroups Less _ _ _ _ _ _ = refl
+    regroups Greater _ _ _ _ _ _ = refl
+    regroups Equal Less _ _ _ _ _ = refl
+    regroups Equal Greater _ _ _ _ _ = refl
+    regroups Equal Equal Less _ _ _ _ = refl
+    regroups Equal Equal Greater _ _ _ _ = refl
+    regroups Equal Equal Equal Less _ _ _ = refl
+    regroups Equal Equal Equal Greater _ _ _ = refl
+    regroups Equal Equal Equal Equal Less _ _ = refl
+    regroups Equal Equal Equal Equal Greater _ _ = refl
+    regroups Equal Equal Equal Equal Equal _ _ = refl
+    keeps : (is : Ordering) (below : Bool) → below ≡ not_greater is
+        → cond below (weight_of me (Some one)) (weight_of me (Some other)) ≡ weight_of me (Some (first_of is one other))
+    keeps Less below is = ap (λ below. cond below (weight_of me (Some one)) (weight_of me (Some other))) is
+    keeps Equal below is = ap (λ below. cond below (weight_of me (Some one)) (weight_of me (Some other))) is
+    keeps Greater below is = ap (λ below. cond below (weight_of me (Some one)) (weight_of me (Some other))) is

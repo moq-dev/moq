@@ -68,13 +68,13 @@ export namespace Video {
 		readonly out: Readonlys<Video.SourceOutput>;
 	}
 	export type SourceInput = {
-		broadcast: Getter<Broadcast | undefined>;
+		broadcast: Getter<BroadcastReader | undefined>;
 		rate: Getter<number | undefined>;
 		target: Getter<Video.Target | undefined>;
 	};
 	export type SourceOutput = {
 		available: Getter<Record<string, VideoConfig>>;
-		catalog: Getter<import("@moq/hang/catalog").Video | undefined>;
+		catalog: Getter<Hang.Catalog.Video | undefined>;
 		config: Getter<VideoConfig | undefined>;
 		error: Getter<Error | undefined>;
 		track: Getter<string | undefined>;

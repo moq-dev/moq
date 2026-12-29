@@ -22,11 +22,10 @@ aggregate goodput (rejected: keeping a hard "no later than best single path"
 requirement and pinning latency-critical streams to the fastest path), so the
 scheduler policy is grounded in the bufferbloat measurements below.
 
-Decided in the [epic](/quest/0.23/quic-multipath/README.md): striping first,
-with the scheduler designed as configurable and
-redundancy following. Recommended:
-the scheduler is an internal seam with this one policy, and no public knob
-appears until the second policy needs one.
+The [0.23 multipath plan](https://github.com/moq-dev/moq/blob/6dc47d203b5d1cfecfa1ef238392960abd967406/quest/0.23/quic-multipath/README.md#plan)
+calls for a configurable scheduler with striping first and redundancy later.
+The recommendation is to keep the scheduling policy internal until a second
+policy needs a public setting.
 
 Decided 2026-12-08 (maintainer, `/quest-plan`): ✅ extend this quest to
 explicitly compare stream-pinned scheduling against packet-level striping on

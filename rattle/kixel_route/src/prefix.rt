@@ -1,0 +1,229 @@
+//! Lookups by prefix in the route layer's maps, which paths key.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+
+use kixel_net::Path;
+
+/// Whether `path` is `prefix` or lies below it, matching whole segments.
+pub fn within(path: &Path, prefix: &Path) -> bool
+    ensures { result ≡ specs.within prefix.now.text path.now.text }
+{
+    path.has_prefix(prefix)
+}
+
+/// Where the paths strictly below the one with this floor begin. The root is the only path that its own floor is.
+fn start(floor: &Path) -> Bound<&Path>
+    ensures { result ≡ specs.start_of floor }
+{
+    if floor.is_empty() { Bound::Excluded(floor) } else { Bound::Included(floor) }
+}
+
+/// Whether a lookup that begins at `from` leaves `path` out. Without one, it begins at the first path.
+fn is_past(from: Option<&Path>, path: &Path) -> bool
+    ensures { result ≡ specs.is_past from path.now.text }
+{
+    match from {
+        Some(from) => *from > *path,
+        None => false,
+    }
+}
+
+/// Where those of them begin that a lookup from `from` finds.
+fn start_from<'a>(from: Option<&'a Path>, floor: &'a Path) -> Bound<&'a Path>
+    ensures { result ≡ specs.start_from from floor }
+{
+    match from {
+        Some(path) if is_past(from, floor) => Bound::Included(path),
+        _ => start(floor),
+    }
+}
+
+/// The entries of `map` strictly below `prefix`, as one range.
+///
+/// It is what a scan of the whole map finds, but reads only those entries and the next.
+pub fn below<'a, V>(map: &'a BTreeMap<Path, V>, prefix: &Path) -> Vec<(&'a Path, &'a V)>
+    ensures { specs.nows result ≡ specs.scan_below prefix.now.text map.now }
+{
+    let floor = prefix.floor();
+    let mut found = Vec::new();
+    'entries: for (path, value) in map.range((start(&floor), Bound::Unbounded)) {
+        if !path.as_str().starts_with(floor.as_str()) {
+            break;
+        }
+        found.push((path, value));
+    }
+    found
+}
+
+/// Whether `map` has an entry strictly below `prefix`.
+pub fn has_below<V>(map: &BTreeMap<Path, V>, prefix: &Path) -> bool
+    ensures { result ≡ specs.is_some_in (specs.scan_below prefix.now.text map.now) }
+{
+    let floor = prefix.floor();
+    match map.range((start(&floor), Bound::Unbounded)).next() {
+        Some((path, _)) => path.as_str().starts_with(floor.as_str()),
+        None => false,
+    }
+}
+
+/// The paths of `set` strictly below `prefix`, as one range.
+pub fn below_set<'a>(set: &'a BTreeSet<Path>, prefix: &Path) -> Vec<&'a Path>
+    ensures { specs.names result ≡ specs.scan_below prefix.now.text set.now }
+    ensures climbs { specs.Climbs set.now }
+{
+    let floor = prefix.floor();
+    let mut found = Vec::new();
+    'paths: for path in set.range((start(&floor), Bound::Unbounded)) {
+        if !path.as_str().starts_with(floor.as_str()) {
+            break;
+        }
+        found.push(path);
+    }
+    found
+}
+
+/// The paths in `set` at or below `prefix`, without a walk of its siblings.
+pub fn within_set<'a>(set: &'a BTreeSet<Path>, prefix: &Path) -> Vec<&'a Path>
+    ensures { specs.names result ≡ specs.scan_within prefix.now.text set.now }
+{
+    let mut found = Vec::new();
+    if let Some(path) = set.get(prefix) {
+        found.push(path);
+    }
+    'below: for path in below_set(set, prefix) {
+        found.push(path);
+    }
+    found
+}
+
+/// The first of `path` and what is above it, the root first, that is one of `regions`.
+fn first_in<'a>(path: &'a Path, regions: &BTreeSet<Path>) -> Option<&'a str>
+    ensures {
+        elim result [ Some head ↦ Some head.now | None ↦ None ] ≡ specs.first_in regions.now (specs.heads path.now.text)
+    }
+    ensures climbs { specs.Climbs regions.now }
+{
+    if regions.is_empty() {
+        return None;
+    }
+    'heads: for head in path.heads() {
+        if regions.contains(head) {
+            return Some(head);
+        }
+    }
+    None
+}
+
+/// Whether `path` lies within any of `regions`: one lookup per segment.
+pub fn within_any(path: &Path, regions: &BTreeSet<Path>) -> bool
+    ensures { result ≡ specs.any_within regions.now path.now.text }
+{
+    first_in(path, regions).is_some()
+}
+
+/// The first of `skips` strictly between `prefix` and `path`, which lies below it.
+fn skipped<'a>(path: &Path, prefix: &Path, skips: &'a BTreeSet<Path>) -> Option<&'a Path>
+    requires { specs.under prefix.now.text path.now.text ≡ true }
+    ensures {
+        elim result [
+            Some skip ↦
+                (specs.is_in skip.now.text skips.now ≡ true) × (specs.under prefix.now.text skip.now.text ≡ true)
+                × (specs.under skip.now.text path.now.text ≡ true)
+            | None ↦ specs.is_skipped prefix.now.text skips.now path.now.text ≡ false
+        ]
+    }
+{
+    if skips.is_empty() {
+        return None;
+    }
+    'heads: for head in path.heads() {
+        if head.len() > prefix.len() && head.len() < path.len() {
+            if let Some(skip) = skips.get(head) {
+                return Some(skip);
+            }
+        }
+    }
+    None
+}
+
+/// The entries of `map` strictly below `prefix`, without what lies strictly below one of `skips`, whose own entry
+/// stays. One lookup passes each of those, however much it holds. Skips at or above `prefix` skip nothing.
+pub fn below_except<'a, V>(map: &'a BTreeMap<Path, V>, prefix: &Path, skips: &BTreeSet<Path>) -> Vec<(&'a Path, &'a V)>
+    ensures { specs.nows result ≡ specs.scan_except prefix.now.text skips.now map.now }
+{
+    below_except_from(map, prefix, skips, None, map.len())
+}
+
+/// The first `limit` entries of [`below_except`] that don't sort before `from`. It reads those and the next, and passes
+/// each skip among them.
+fn below_except_from<'a, V>(
+    map: &'a BTreeMap<Path, V>,
+    prefix: &Path,
+    skips: &BTreeSet<Path>,
+    from: Option<&Path>,
+    limit: usize,
+) -> Vec<(&'a Path, &'a V)>
+    ensures {
+        specs.nows result ≡
+            specs.firsts limit (specs.scan_from from (specs.scan_except prefix.now.text skips.now map.now))
+    }
+{
+    let floor = prefix.floor();
+    let mut found = Vec::new();
+    let mut entries = map.range((start_from(from, &floor), Bound::Unbounded));
+    'entries: while found.len() < limit {
+        let Some((path, value)) = entries.next() else { break };
+        if !path.as_str().starts_with(floor.as_str()) {
+            break;
+        }
+        match skipped(path, prefix, skips) {
+            None => found.push((path, value)),
+            Some(skip) => entries = map.range((Bound::Included(&skip.ceiling()), Bound::Unbounded)),
+        }
+    }
+    found
+}
+
+/// The entries of `map` at or below `region` that read otherwise once a reader asks for it, or no longer does, while
+/// it asks for `other` on the other side of that change: past each subtree strictly below one of `other`, which both
+/// sides read alike. One of `other` above `region` leaves only `region` itself, and `region` itself leaves nothing.
+///
+/// It finds the first `limit` of those that don't sort before `from`, whether or not `map` still has that one, and reads
+/// no more of `map` than [`below_except_from`] does.
+pub fn reshaped<'a, V>(
+    map: &'a BTreeMap<Path, V>,
+    region: &Path,
+    other: &BTreeSet<Path>,
+    from: Option<&Path>,
+    limit: usize,
+) -> Vec<(&'a Path, &'a V)>
+    ensures {
+        specs.nows result ≡
+            specs.firsts limit (specs.scan_from from (specs.scan_reshaped region.now.text other.now map.now))
+    }
+{
+    let mut found = Vec::new();
+    if map.is_empty() || limit == 0 {
+        return found;
+    }
+    let covering = first_in(region, other);
+    let is_itself = match covering {
+        Some(head) => head == region.as_str(),
+        None => false,
+    };
+    if is_itself {
+        return found;
+    }
+    if !is_past(from, region) {
+        if let Some(entry) = map.get_key_value(region) {
+            found.push(entry);
+        }
+    }
+    if covering.is_none() {
+        'below: for entry in below_except_from(map, region, other, from, limit - found.len()) {
+            found.push(entry);
+        }
+    }
+    found
+}

@@ -2,15 +2,12 @@
 //! and statuses its frames and transport parameter carry
 //!
 //! A path here keeps QUIC's meaning: one route between the two endpoints, with its own packet
-//! numbers, loss recovery, congestion controller, and connection IDs. Crate-private until the
-//! public path API lands (`quest/0.23/quic-multipath/path-api.md`), in the shapes it
-//! publishes.
+//! numbers, loss recovery, congestion controller, and connection IDs. Both ends opt in with
+//! [`transport::Config::max_paths`](crate::transport::Config::max_paths). Once connected, the
+//! client can [open a path](crate::connection::Connection::open_path) from a [`Local`] handle
+//! that the driver will see on [`Transmit::local`](crate::Transmit::local).
 //!
 //! [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
-#![cfg_attr(
-	not(any(test, feature = "_fuzz")),
-	expect(dead_code, reason = "crate-private until the public path API lands")
-)]
 
 use std::{fmt, net::SocketAddr};
 
@@ -21,11 +18,16 @@ use crate::{TransportErrorCode, VarInt};
 /// Identifies a path within its connection: 32 bits, since RFC 10069 section 2.4 folds it into
 /// the AEAD nonce. An abandoned path's ID is never reused. Its default is path 0.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Id(pub(crate) u32);
+pub struct Id(pub(crate) u32);
 
 impl Id {
 	/// The path the handshake ran on, which every connection has
 	pub(crate) const ZERO: Self = Self(0);
+
+	/// The path number on the wire, starting at zero for the handshake path
+	pub fn index(self) -> u32 {
+		self.0
+	}
 
 	/// The ID after this one, if any is left
 	pub(crate) fn next(self) -> Option<Self> {
@@ -52,7 +54,7 @@ impl fmt::Display for Id {
 
 /// How an endpoint wants a path used, which it tells its peer
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Status {
+pub enum Status {
 	/// Carries traffic as the scheduler sees fit
 	Available,
 	/// Carries traffic only while no available path is answering
@@ -64,26 +66,23 @@ pub(crate) enum Status {
 /// Each transmit names the handle of the path it goes out on. The path the handshake ran on, and
 /// every path a peer opened, has none: those go out the way the socket would send them anyway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Local(pub(crate) u32);
+pub struct Local(pub u32);
 
-/// A path for [`Connection::open_path`](crate::Connection::open_path) to open
+/// A path for [`Connection::open_path`](crate::connection::Connection::open_path) to open
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Open {
+#[non_exhaustive]
+pub struct Open {
 	/// Where it leaves from
-	pub(crate) local: Local,
+	pub local: Local,
 	/// Where it goes: the address the handshake reached, unless the server named another
-	pub(crate) remote: SocketAddr,
+	pub remote: SocketAddr,
 	/// How this end wants it used from the start, which the peer hears once the path may send
-	pub(crate) status: Status,
+	pub status: Status,
 }
 
 impl Open {
 	/// An available path from `local` to `remote`
-	#[cfg_attr(
-		not(any(test, feature = "_fuzz")),
-		expect(dead_code, reason = "crate-private until the public path API lands")
-	)]
-	pub(crate) fn new(local: Local, remote: SocketAddr) -> Self {
+	pub fn new(local: Local, remote: SocketAddr) -> Self {
 		Self {
 			local,
 			remote,
@@ -94,7 +93,7 @@ impl Open {
 
 /// Where a path stands: a closed lifecycle, so a new phase breaks every match on it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum State {
+pub enum State {
 	/// Waiting for its address to validate; it carries nothing but its own probes
 	Validating,
 	/// Validated, and able to carry traffic
@@ -105,7 +104,8 @@ pub(crate) enum State {
 
 /// Why a path was abandoned
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reason {
+#[non_exhaustive]
+pub enum Reason {
 	/// This end's application abandoned it
 	Local,
 	/// The peer abandoned it, with this error code
@@ -116,19 +116,21 @@ pub(crate) enum Reason {
 	ValidationFailed,
 }
 
-/// A path whose state changed, as [`Connection::poll_path_event`](crate::Connection::poll_path_event)
+/// A path whose state changed, as [`Connection::poll_path_event`](crate::connection::Connection::poll_path_event)
 /// reports it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Event {
+#[non_exhaustive]
+pub struct Event {
 	/// The path
-	pub(crate) id: Id,
+	pub id: Id,
 	/// Its latest state: changes in between coalesce into this one
-	pub(crate) state: State,
+	pub state: State,
 }
 
 /// Why opening, abandoning, or setting the status of a path did nothing
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Error {
+#[non_exhaustive]
+pub enum Error {
 	/// One end did not set a path limit, or the handshake has not completed
 	#[error("multipath was not negotiated")]
 	NotNegotiated,

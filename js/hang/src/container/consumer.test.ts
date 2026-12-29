@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { Duration, type Installed } from "@moq/clock";
+import { Duration, type Installed, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { type Group, Errors as NetError, SessionCode, StreamCode, Time, Track, Varint } from "@moq/net";
 import { hooks } from "../../../net/src/internal.ts";
@@ -715,8 +715,8 @@ test("Consumer index spans MoQ frames for keyframe detection", async () => {
 	const consumer = new Consumer(replay(track), { format: multiFormat, delay: { max: Duration.millis(500) } });
 
 	const group = hooks.createEmpty(track, 0n);
-	group.writeFrame({ payload: new Uint8Array([0x01]), timestamp: Time.Timestamp.now() }); // first MoQ frame → 3 samples
-	group.writeFrame({ payload: new Uint8Array([0x02]), timestamp: Time.Timestamp.now() }); // second MoQ frame → 3 samples
+	group.writeFrame({ payload: new Uint8Array([0x01]), timestamp: Time.Timestamp.fromInstant(now()) }); // first MoQ frame → 3 samples
+	group.writeFrame({ payload: new Uint8Array([0x02]), timestamp: Time.Timestamp.fromInstant(now()) }); // second MoQ frame → 3 samples
 	group.finish();
 	track.finish();
 	track.close();
@@ -1213,11 +1213,11 @@ test("Consumer keeps a trailing duration marker internal", async () => {
 	const group = hooks.createEmpty(track, 0n);
 	group.writeFrame({
 		payload: encodeLegacyFrame(0, new Uint8Array([0xde, 0xad])),
-		timestamp: Time.Timestamp.now(),
+		timestamp: Time.Timestamp.fromInstant(now()),
 	});
 	group.writeFrame({
 		payload: encodeLegacyFrame(33_000, new Uint8Array()),
-		timestamp: Time.Timestamp.now(),
+		timestamp: Time.Timestamp.fromInstant(now()),
 	});
 	group.finish();
 	track.finish();
@@ -1243,11 +1243,11 @@ test("Consumer reads a leading marker as an end and keeps the first media keyfra
 	const group = hooks.createEmpty(track, 0n);
 	group.writeFrame({
 		payload: encodeLegacyFrame(20_000, new Uint8Array()),
-		timestamp: Time.Timestamp.now(),
+		timestamp: Time.Timestamp.fromInstant(now()),
 	});
 	group.writeFrame({
 		payload: encodeLegacyFrame(20_000, new Uint8Array([0xde, 0xad])),
-		timestamp: Time.Timestamp.now(),
+		timestamp: Time.Timestamp.fromInstant(now()),
 	});
 	group.finish();
 	track.finish();
@@ -1502,6 +1502,72 @@ test("Consumer accepts open-GOP leading pictures above the previous group", asyn
 	consumer.close();
 });
 
+test("an adjacent audio group's own frames cannot evict a readable tail", async () => {
+	const track = micro("audio");
+	const format = new LegacyFormat("audio");
+	const consumer = new Consumer(replay(track), { format, delay: { max: Duration.millis(60) } });
+	const producer = new LegacyProducer(track, format);
+	const write = (ms: number) => producer.encode(new Uint8Array([0x08]), Duration.millis(ms), ms % 100 === 0);
+	try {
+		write(0);
+		expect(frameOf(await consumer.next()).timestamp).toEqual(Duration.ZERO);
+		// The decoder is busy as two 100 ms groups arrive. The successor alone spans 80 ms.
+		for (let ms = 20; ms < 200; ms += 20) write(ms);
+		await flush();
+		for (let ms = 20; ms < 200; ms += 20) {
+			expect(await consumer.next()).toMatchObject({ kind: "frame", frame: { timestamp: Duration.millis(ms) } });
+		}
+
+		// A later boundary still sheds a real backlog, leaving the last two groups.
+		for (let ms = 200; ms <= 400; ms += 20) write(ms);
+		await flush();
+		expect(await consumer.next()).toEqual({
+			kind: "gap",
+			timestamp: Duration.millis(180),
+			duration: Duration.millis(120),
+		});
+		expect(frameOf(await consumer.next()).timestamp).toEqual(Duration.millis(300));
+	} finally {
+		consumer.close();
+		producer.finish();
+	}
+});
+
+test.each(["media", "wall"])("a blocked audio tail still expires at the %s clock budget", async (by) => {
+	const track = micro("audio");
+	const consumer = new Consumer(replay(track), {
+		format: new LegacyFormat("audio"),
+		delay: { max: Duration.millis(60) },
+	});
+	const first = hooks.createEmpty(track, 0n);
+	try {
+		first.writeFrame({ payload: encodeLegacy(0), timestamp: Time.Timestamp.fromMicros(0) });
+		expect(frameOf(await consumer.next()).timestamp).toEqual(Duration.ZERO);
+		// One more packet landed, then the group stalls. Its successor may already be due
+		// when the decoder asks for that packet.
+		first.writeFrame({ payload: encodeLegacy(20_000), timestamp: Time.Timestamp.fromMicros(20_000) });
+		writeGroupWithLegacyFrames(track, 1n, by === "media" ? [100_000, 160_000] : [100_000, 140_000]);
+		await flush();
+		expect(frameOf(await consumer.next()).timestamp).toEqual(Duration.millis(20));
+		const next = consumer.next();
+		if (by === "wall") {
+			await clock.advance(Duration.millis(59));
+			expect(await poll(next)).toBe("pending");
+			await clock.advance(Duration.millis(1));
+		}
+		expect(await poll(next)).toEqual({
+			kind: "gap",
+			timestamp: Duration.millis(20),
+			duration: Duration.millis(80),
+		});
+		expect(frameOf(await consumer.next()).timestamp).toEqual(Duration.millis(100));
+	} finally {
+		consumer.close();
+		first.finish();
+		track.close();
+	}
+});
+
 // A delivered group still awaiting its done result holds no unread media, so retiring it for
 // the max delay loses nothing.
 test("Consumer reads no gap when retiring a fully delivered group", async () => {
@@ -1679,8 +1745,8 @@ test("Consumer handles empty decode result without deadlock", async () => {
 	const consumer = new Consumer(replay(track), { format: emptyThenValid, delay: { max: Duration.millis(500) } });
 
 	const group = hooks.createEmpty(track, 0n);
-	group.writeFrame({ payload: new Uint8Array([0x01]), timestamp: Time.Timestamp.now() }); // empty decode
-	group.writeFrame({ payload: new Uint8Array([0x02]), timestamp: Time.Timestamp.now() }); // valid decode
+	group.writeFrame({ payload: new Uint8Array([0x01]), timestamp: Time.Timestamp.fromInstant(now()) }); // empty decode
+	group.writeFrame({ payload: new Uint8Array([0x02]), timestamp: Time.Timestamp.fromInstant(now()) }); // valid decode
 	group.finish();
 	track.finish();
 	track.close();
@@ -1704,7 +1770,7 @@ test("Consumer preserves empty media from formats without endpoint markers", asy
 	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe(), { format, delay: { max: Duration.millis(500) } });
 	const group = hooks.createEmpty(track, 0n);
-	group.writeFrame({ payload: new Uint8Array([1]), timestamp: Time.Timestamp.now() });
+	group.writeFrame({ payload: new Uint8Array([1]), timestamp: Time.Timestamp.fromInstant(now()) });
 	group.finish();
 	track.finish();
 	track.close();
@@ -2388,6 +2454,11 @@ for (const code of [StreamCode.Cancel, StreamCode.Internal, StreamCode.Old, Stre
 			hooks.abortGroup(group, new NetError.Stream(code));
 			await flush();
 			expect(frameOf(await nextFrame(consumer)).payload).toEqual(new Uint8Array([1]));
+			// A reader left waiting learns whether what it lost aged out.
+			expect(consumer.evicted.peek()).toBe(false);
+			const resumes = consumer.next();
+			await flush();
+			expect(consumer.evicted.peek()).toBe(code === StreamCode.Old || code === StreamCode.Evicted);
 			const next = hooks.appendEmpty(track, Time.Timestamp.fromMicros(1));
 			next.writeFrame({
 				payload: encodeLegacyFrame(1, new Uint8Array([2])),
@@ -2395,11 +2466,12 @@ for (const code of [StreamCode.Cancel, StreamCode.Internal, StreamCode.Old, Stre
 			});
 			next.finish();
 			// The reset cut the group's tail.
-			expect(await consumer.next()).toEqual({
+			expect(await resumes).toEqual({
 				kind: "gap",
 				timestamp: Duration.ZERO,
 				duration: Duration.micros(1),
 			});
+			expect(consumer.evicted.peek()).toBe(false);
 			const resumed = frameOf(await consumer.next());
 			expect(resumed.payload).toEqual(new Uint8Array([2]));
 			expect(resumed.keyframe).toBe(true);

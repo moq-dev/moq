@@ -8,7 +8,7 @@ const REMOTE: &str = "[::2]:7890";
 /// An endpoint config whose CIDs come from a hashed generator with a known key
 fn endpoint_config() -> crate::endpoint::Config {
 	crate::endpoint::Config {
-		cid_generator: Some(Arc::new(|| Box::new(HashedConnectionIdGenerator::from_key(CID_KEY)))),
+		cid_generator: Some(Arc::new(HashedConnectionIdGenerator::from_key(CID_KEY))),
 		..crate::endpoint::Config::default()
 	}
 }
@@ -230,7 +230,7 @@ fn invalid_cid_is_dropped() {
 fn zero_length_cid_short_packet_is_dropped() {
 	let _guard = subscribe();
 	let config = crate::endpoint::Config {
-		cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
+		cid_generator: Some(Arc::new(RandomConnectionIdGenerator::new(0))),
 		..crate::endpoint::Config::default()
 	};
 	// Multipath refuses zero-length CIDs
@@ -262,6 +262,40 @@ fn zero_rtt_for_unknown_connection_is_dropped() {
 	let _guard = subscribe();
 	let packet = long(1, Version::V1.wire(), &valid_cid(), 1200);
 	assert_eq!(answer(&mut endpoint(true), Instant::ZERO, &packet), Answer::Nothing);
+}
+
+/// The filter can steer by a leading 0-RTT packet that the endpoint skips. The following
+/// short header still belongs to its issuing generation until that generation has exited.
+#[test]
+fn handoff_resets_only_stale_generation_ids() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	let _guard = subscribe();
+	let alone = Arc::new(AtomicBool::new(false));
+	let mut local = RandomConnectionIdGenerator::default();
+	local.set_shard(1, 4, Some((2, alone.clone())));
+	let mut other = RandomConnectionIdGenerator::default();
+	other.set_shard(3, 4, None);
+	let cid = other.generate_cid();
+	let mut packet = long(1, Version::V1.wire(), &local.generate_cid(), 100);
+	packet.extend(short(&cid, 100));
+	let mut server = Endpoint::new(
+		crate::endpoint::Config {
+			server: Some(server_config()),
+			cid_generator: Some(Arc::new(local)),
+			..Default::default()
+		},
+		true,
+	)
+	.unwrap();
+
+	let now = Instant::ZERO;
+	assert_eq!(answer(&mut server, now, &packet), Answer::Nothing);
+	alone.store(true, Ordering::Release);
+	assert!(answer(&mut server, now, &packet).is_reset_for(&server, cid));
+	alone.store(false, Ordering::Release);
+	let later = now.saturating_add(server.min_reset_interval());
+	assert_eq!(answer(&mut server, later, &packet), Answer::Nothing);
 }
 
 /// An Initial in a datagram under 1200 bytes is dropped before the endpoint derives its keys,
@@ -365,20 +399,22 @@ fn client_endpoint_sends_stateless_reset() {
 	let mut client = endpoint(false);
 	assert!(answer(&mut client, now, &short(&cid, 100)).is_reset_for(&client, cid));
 
-	let dst_cid = ConnectionId::new(&[0x11; 8]);
-	let packet = long(0, Version::V1.wire(), &dst_cid, 1200);
+	let packet = long(0, Version::V1.wire(), &cid, 1200);
 	let mut client = endpoint(false);
-	assert!(answer(&mut client, now, &packet).is_reset_for(&client, dst_cid));
+	assert!(answer(&mut client, now, &packet).is_reset_for(&client, cid));
+
+	let foreign = long(0, Version::V1.wire(), &[0x11; 8], 1200);
+	assert_eq!(answer(&mut endpoint(false), now, &foreign), Answer::Nothing);
 }
 
 /// A server whose one-byte CID space is three-quarters used
 fn exhausted() -> Pair {
-	exhausted_by(|| Box::new(RandomConnectionIdGenerator::new(1)))
+	exhausted_by(Arc::new(RandomConnectionIdGenerator::new(1)))
 }
 
-fn exhausted_by(generator: fn() -> Box<dyn ConnectionIdGenerator>) -> Pair {
+fn exhausted_by(generator: Arc<dyn CidGenerator>) -> Pair {
 	let config = crate::endpoint::Config {
-		cid_generator: Some(Arc::new(generator)),
+		cid_generator: Some(generator),
 		..crate::endpoint::Config::default()
 	};
 	// The server dials, so it runs on the clients' provider.
@@ -432,8 +468,8 @@ fn cids_exhausted_refuses_connect() {
 #[test]
 fn cids_exhausted_counts_random_bits_not_bytes() {
 	struct Mostly(RandomConnectionIdGenerator);
-	impl ConnectionIdGenerator for Mostly {
-		fn generate_cid(&mut self) -> ConnectionId {
+	impl CidGenerator for Mostly {
+		fn generate_cid(&self) -> ConnectionId {
 			let mut bytes = [0u8; 8];
 			bytes[0] = self.0.generate_cid()[0];
 			ConnectionId::new(&bytes)
@@ -450,19 +486,20 @@ fn cids_exhausted_counts_random_bits_not_bytes() {
 	}
 
 	let _guard = subscribe();
-	let mut pair = exhausted_by(|| Box::new(Mostly(RandomConnectionIdGenerator::new(1))));
+	let mut pair = exhausted_by(Arc::new(Mostly(RandomConnectionIdGenerator::new(1))));
 	assert_eq!(exhaust(&mut pair), 193);
 }
 
 /// A generator that replays `.0`, repeating its last CID once the rest are spent, with 8-byte CIDs
 /// and the default `entropy_bits`, which overstates how many it can make
-struct Replay(std::collections::VecDeque<u8>);
+struct Replay(std::sync::Mutex<std::collections::VecDeque<u8>>);
 
-impl ConnectionIdGenerator for Replay {
-	fn generate_cid(&mut self) -> ConnectionId {
-		let byte = match self.0.len() {
-			1 => self.0[0],
-			_ => self.0.pop_front().unwrap(),
+impl CidGenerator for Replay {
+	fn generate_cid(&self) -> ConnectionId {
+		let mut cids = self.0.lock().unwrap();
+		let byte = match cids.len() {
+			1 => cids[0],
+			_ => cids.pop_front().unwrap(),
 		};
 		ConnectionId::new(&[byte; 8])
 	}
@@ -479,7 +516,7 @@ impl ConnectionIdGenerator for Replay {
 #[test]
 fn cid_search_gives_up_on_collisions() {
 	let _guard = subscribe();
-	let mut pair = exhausted_by(|| Box::new(Replay([0].into())));
+	let mut pair = exhausted_by(Arc::new(Replay(std::sync::Mutex::new([0].into()))));
 	assert_eq!(exhaust(&mut pair), 1);
 	assert_eq!(pair.server.endpoint.known_cids(), 1);
 }
@@ -488,7 +525,7 @@ fn cid_search_gives_up_on_collisions() {
 #[test]
 fn cid_collision_is_retried() {
 	let _guard = subscribe();
-	let mut pair = exhausted_by(|| Box::new(Replay([0, 0, 1].into())));
+	let mut pair = exhausted_by(Arc::new(Replay(std::sync::Mutex::new([0, 0, 1].into()))));
 	assert_eq!(exhaust(&mut pair), 2);
 	assert_eq!(pair.server.endpoint.known_cids(), 2);
 }

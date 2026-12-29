@@ -49,8 +49,20 @@ impl Edge {
 
 /// How many parts `playlist` lists of segment `segment`.
 fn parts(playlist: &str, segment: u64) -> usize {
-	let uri = format!(".{segment}.m4s");
-	let part = |line: &&str| line.starts_with("#EXT-X-PART:") && line.contains(&uri);
+	let part = |line: &&str| {
+		let Some(uri) = line
+			.strip_prefix("#EXT-X-PART:")
+			.and_then(|line| line.split_once("URI=\""))
+			.and_then(|(_, uri)| uri.split_once('"').map(|(uri, _)| uri))
+		else {
+			return false;
+		};
+		let fields: Vec<_> = uri.strip_suffix(".m4s").unwrap_or(uri).split('.').collect();
+		fields
+			.get(fields.len().saturating_sub(2))
+			.and_then(|field| field.parse().ok())
+			== Some(segment)
+	};
 	playlist.lines().filter(part).count()
 }
 
@@ -59,6 +71,25 @@ fn target(playlist: &str) -> Option<&str> {
 	playlist
 		.lines()
 		.find_map(|line| line.strip_prefix("#EXT-X-PART-INF:PART-TARGET="))
+}
+
+// Resuming from a long pause, the parts before it are no longer listed and the first after it is
+// still open, so a sibling's report names none rather than one that never listed.
+#[tokio::test(start_paused = true)]
+async fn a_report_names_no_part_while_none_is_listed() {
+	let mut edge = Edge::at_5_fps();
+	gop(&mut edge.track, 0, 2_000);
+	edge.wait_playlist(".0.m4s").await;
+	settle().await;
+	let rendition = edge.rendition().await;
+	assert_eq!(rendition.last_part(), Some((0, 3)));
+	let resumed = open_gop(&edge.track, 40_000, 40_400);
+	settle().await;
+	let playlist = edge.playlist().await;
+	assert!(playlist.contains("#EXT-X-GAP"), "{playlist}");
+	assert_eq!((parts(&playlist, 19), parts(&playlist, 20)), (0, 0), "{playlist}");
+	assert_eq!(rendition.last_part(), None);
+	drop(resumed);
 }
 
 /// A replacement's segment its predecessor already covered becomes a gap once complete, so its
@@ -184,18 +215,17 @@ async fn a_relabel_keeps_the_parts() {
 		}
 		settle().await;
 		let after = edge.playlist().await;
-		assert_eq!(counts(&after), [4, 4, 2], "evict {evict}, inherit {inherit}: {after}");
+		assert_eq!(counts(&after), [4, 4, 3], "evict {evict}, inherit {inherit}: {after}");
 	}
 }
 
-/// A replaced track that declared no part target and the replacement that does share one: whichever
-/// is slower, and though only the replaced one cuts at first, no part exceeds it and it never changes.
+/// A replaced track and its replacement state one part target, whatever frame rate either declares,
+/// and no part exceeds it.
 #[tokio::test(start_paused = true)]
 async fn a_replacement_shares_a_part_target_that_fits_both_tracks() {
-	for (old_ms, next_fps, want) in [(100, 5.0, "0.66667"), (200, 30.0, "0.60000")] {
+	for (old_ms, next_fps, want) in [(100, 5.0, "0.53125"), (200, 30.0, "0.53125")] {
 		let mut edge = Edge::new();
 		edge.change(|config| config.framerate = None);
-		// In its first segment: nothing is cut yet, so there is no target.
 		let mut old = edge.track.append_group(legacy_vp8(0, true)).unwrap();
 		edge.server.broadcaster("live").await.unwrap();
 		settle().await;
@@ -214,7 +244,6 @@ async fn a_replacement_shares_a_part_target_that_fits_both_tracks() {
 			old.write_frame(legacy_vp8(ms, false)).unwrap();
 		}
 		old.finish_at(2_000).unwrap();
-		// Nobody asked for the replacement yet, so only its predecessor cuts.
 		settle().await;
 		let first = edge.wait_playlist(".0.m4s").await;
 
@@ -273,12 +302,13 @@ async fn a_replacement_keeps_its_predecessors_open_segment() {
 			let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 			String::from_utf8(body.to_vec()).unwrap()
 		});
-		for ms in [3_000, 3_200, 3_400, 3_600] {
+		tokio::task::yield_now().await;
+		for ms in [3_000, 3_200, 3_400] {
 			open.write_frame(legacy_vp8(ms, false)).unwrap();
 		}
 		settle().await;
 		assert!(!reload.is_finished(), "part 2 is not cut yet");
-		open.write_frame(legacy_vp8(3_800, false)).unwrap();
+		open.write_frame(legacy_vp8(3_600, false)).unwrap();
 		settle().await;
 		assert!(reload.is_finished(), "inline {inline}: part 2 is cut");
 		let reloaded = reload.await.unwrap();
@@ -372,13 +402,26 @@ async fn a_segment_cut_short_keeps_the_parts_already_listed() {
 	edge.wait_playlist(".0.m4s").await;
 	settle().await;
 	let listed = |playlist: &str| -> Vec<String> {
-		let part = |line: &&str| line.starts_with("#EXT-X-PART:") && line.contains(".1.m4s");
+		let part = |line: &&str| {
+			let Some(uri) = line
+				.strip_prefix("#EXT-X-PART:")
+				.and_then(|line| line.split_once("URI=\""))
+				.and_then(|(_, uri)| uri.split_once('\"').map(|(uri, _)| uri))
+			else {
+				return false;
+			};
+			let fields: Vec<_> = uri.strip_suffix(".m4s").unwrap_or(uri).split('.').collect();
+			fields
+				.get(fields.len().saturating_sub(2))
+				.and_then(|field| field.parse().ok())
+				== Some(1)
+		};
 		playlist.lines().filter(part).map(str::to_owned).collect()
 	};
 	let before = listed(&edge.playlist().await);
 	assert_eq!(before.len(), 1, "{before:?}");
 
-	let resized = edge.track.append_group(legacy_vp8_resized(3_000)).unwrap();
+	let mut resized = edge.track.append_group(legacy_vp8_resized(3_000)).unwrap();
 	settle().await;
 	edge.change(|config| {
 		config.coded_width = Some(640);
@@ -387,6 +430,7 @@ async fn a_segment_cut_short_keeps_the_parts_already_listed() {
 	settle().await;
 	assert_eq!(listed(&edge.playlist().await), before, "still open");
 
+	resized.write_frame(legacy_vp8_resized(3_200)).unwrap();
 	resized.finish_at(4_000).unwrap();
 	let _next = edge.track.append_group(legacy_vp8_resized(4_000)).unwrap();
 	settle().await;
@@ -401,14 +445,10 @@ async fn a_segment_cut_short_keeps_the_parts_already_listed() {
 	};
 	assert_ne!(quoted(&after[0], "URI"), quoted(&after[1], "URI"), "{playlist}");
 	for part in &after {
-		let range = quoted(part, "BYTERANGE");
-		let (length, offset) = range.split_once('@').unwrap();
-		let (length, offset): (usize, usize) = (length.parse().unwrap(), offset.parse().unwrap());
 		let uri = format!("/live/@{AT}/video/video0/{}", quoted(part, "URI"));
-		let range = format!("bytes={offset}-{}", offset + length - 1);
-		let response = get(&edge.app, &uri, Some(&range)).await;
-		assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{part}");
+		let response = get(&edge.app, &uri, None).await;
+		assert_eq!(response.status(), StatusCode::OK, "{part}");
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-		assert_eq!(body.len(), length, "{part}");
+		assert!(!body.is_empty(), "{part}");
 	}
 }

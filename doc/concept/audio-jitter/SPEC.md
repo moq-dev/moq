@@ -82,6 +82,14 @@ lets through.
 A frame the container will later discard *is* observed, which is also correct:
 it arrived, and when it arrived is the measurement.
 
+For [synchronized browser players](/lib/js/watch#playing-in-step), a small
+change in one player's target can move every player's delay. To avoid a
+subscription update from each one, the upstream expiry uses a budget rounded
+up in 1.5× steps starting at 100 ms. It drops only after the delay falls two
+steps below the current budget. This can fetch extra groups. Audio applies
+its own playback and observation allowances to that budget. Local consumers
+keep the exact deadlines, and the join still starts at the actual delay.
+
 ## Units and clocks
 
 Two implementations that disagree here produce different targets from the same
@@ -503,6 +511,11 @@ is the one thing a measurement cannot be.
 
 ## Across renditions
 
+Browser players on a shared `Timeline` use each catalog's `sync.clock` to put
+their media timestamps on the same capture clock. The group playhead paces
+all joined players directly. Each player's arrival reference and target tell
+the group which capture instants it can present within its delay cap.
+
 Every track plays from one clock, anchored on the earliest lateness any track
 has shown. The estimator measures each track against its own fastest frame, so a
 constant offset between tracks cancels out of `measured`: a video encoder that
@@ -585,6 +598,14 @@ on the Opus `step` row, whose 55 ms step matched its 60 ms target. An outage and
 its backlog span no whole window, so they never move it; a congestion that
 holds every frame past half the delay for a whole window is a step for as long
 as it lasts, and the first frame through after it moves the anchor back.
+
+Another rendition taking over a track, such as one trailing the rest by its
+declared `delay`, is not a step: the target already holds that delay, and moving
+the anchor for it too would hold it twice. Only what the replacement trails past
+its declared delay counts. One whose arrivals are all too late to play for a
+whole window takes that step as it takes over, since it would otherwise never
+play. A fixed or capped delay that can't reach it past the other tracks keeps
+the outgoing rendition instead.
 
 A move is lag like any other: audio slows down within its stretch threshold or
 pads past it, and video holds a frame. No latency is added to absorb a step
@@ -915,8 +936,8 @@ audio's lag behind that clock: native playback in `rs/moq-audio`, and the
 browser in the AudioWorklet's ring in `js/watch`, live or buffered. A decoder
 with native packet loss concealment can fill a hole first. Native `libopus`
 conceals whole packets for up to 100 ms per loss and fades the last one only
-when silence remains. It never conceals across a declared end. Any remaining
-hole plays as silence. Both players share the decision, the splice, and the
+when silence remains. It never conceals across a declared end, nor a longer loss
+that began the max delay behind the live edge. Any remaining hole plays as silence. Both players share the decision, the splice, and the
 [corpus](#stretch-corpus) below.
 
 So in steady state audio plays on the shared clock at the playout delay. Audio

@@ -9,7 +9,7 @@ use crate::container::test_util::Live;
 async fn a_keyframe_before_the_latest_presentation_is_refused() {
 	let live = Live::avc3();
 	let mut export = Export::new(live.source().await, live.catalog_stream().await);
-	let listing = Listing::new(&export.source, live.catalog.snapshot());
+	let listing = Listing::new(&export.source, &mut export.names, live.catalog.snapshot());
 	let update = Update {
 		value: listing,
 		at: None,
@@ -17,7 +17,11 @@ async fn a_keyframe_before_the_latest_presentation_is_refused() {
 	};
 	export.update_catalog(update).unwrap();
 	let name = live.track.name();
-	let track = export.tracks.get_mut(name).unwrap();
+	let key = Name {
+		name: export.names.get(name).unwrap().clone(),
+		text: false,
+	};
+	let track = export.tracks.get_mut(&key).unwrap();
 	track.observe(name, ts(0), true).unwrap();
 	track.observe(name, ts(40_000), false).unwrap();
 	assert!(track.observe(name, ts(30_000), true).is_err());
@@ -50,6 +54,16 @@ fn closing_a_closed_buffer_keeps_its_frames() {
 	buffer.close();
 	assert!(buffer.is_closed());
 	assert_eq!(buffer.take().map(|batch| batch.frames.len()), Some(1));
+}
+
+#[test]
+fn appending_a_departing_caption_keeps_a_closed_batch() {
+	let mut buffer = Buffer::Empty;
+	buffer.push(group_start(0));
+	buffer.close();
+	buffer.append(group_start(1));
+	assert!(buffer.is_closed());
+	assert_eq!(buffer.take().map(|batch| batch.frames.len()), Some(2));
 }
 
 /// A frame that opens a group. Every group starts with a keyframe, so this is what
@@ -394,4 +408,160 @@ fn extract_init_clears_a_stale_track_duration() {
 		traks[0].tkhd.duration, None,
 		"a live fragmented init declares an unknown duration"
 	);
+}
+
+fn measure_fmp4_fragments(
+	count: usize,
+	name_len: usize,
+	frames: usize,
+) -> (crate::allocation::Usage, super::super::stats::Export) {
+	use crate::catalog::hang::Wire;
+	use crate::container::Kind;
+	use hang::catalog::{AAC, AudioConfig};
+
+	let rt = tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.start_paused(true)
+		.build()
+		.unwrap();
+
+	let (mut export, _keep) = rt.block_on(async {
+		let (origin, driver) = moq_net::origin::Producer::new(Default::default());
+		let driver = tokio::spawn(moq_net::clock::run(driver));
+		let route = origin
+			.route("alloc-test", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		let mut catalog = crate::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+		let stream = catalog.consume().unwrap();
+		let reserved = catalog.reserve();
+		let pad = "n".repeat(name_len - 5);
+		let mut tracks = Vec::with_capacity(count);
+		for index in 0..count {
+			let info = catalog.track_info(hang::catalog::PRIORITY.audio);
+			let track = route
+				.broadcast()
+				.create_track(format!("{pad}{index:05}"), info)
+				.unwrap();
+			let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
+			config.description = Some(Bytes::from_static(&[0x12, 0x10]));
+			tracks.push(reserved.audio(track, Wire::legacy(Kind::Audio), config).unwrap());
+		}
+		drop(reserved);
+		for index in 0..frames {
+			for track in &mut tracks {
+				let timestamp = Timestamp::from_millis(index as u64 * 20).unwrap();
+				let frame = Frame::new(timestamp, Bytes::from_static(b"audio-frame"));
+				track.write(frame.with_keyframe(index == 0)).unwrap();
+			}
+		}
+		let ended: Vec<_> = tracks.into_iter().map(|track| track.finish().unwrap()).collect();
+		catalog.finish().unwrap();
+		route.announce().unwrap();
+		let resolved = origin.consume().request("alloc-test", None).await.unwrap();
+		let source = crate::Source::new(origin.consume(), resolved);
+		let mut export = Export::new(source, stream).with_fragment_duration(Duration::ZERO);
+		// Emit the init segment before measuring per-fragment heap traffic.
+		let init = export.next_chunk().await.unwrap().expect("init segment");
+		assert!(init.init().is_some());
+		(export, (ended, catalog, route, origin, driver))
+	});
+
+	let (emitted, usage) = crate::allocation::measure(|| {
+		rt.block_on(async {
+			let mut fragments = 0usize;
+			while let Some(chunk) = export.next_chunk().await.unwrap() {
+				assert!(chunk.fragment().is_some());
+				fragments += 1;
+			}
+			fragments
+		})
+	});
+	assert_eq!(emitted, count * frames);
+	let stats = export.stats();
+	_keep.4.abort();
+	(usage, stats)
+}
+
+#[test]
+fn per_fragment_allocations_do_not_grow_with_rendition_name_length() {
+	// Measure the marginal cost of 32 extra fragments per track so one-time catalog
+	// end/update deserialization cancels out, isolating per-fragment exporter work.
+	let marginal = |count: usize, name_len: usize, extra_frames: usize| {
+		let (base, _) = measure_fmp4_fragments(count, name_len, 1);
+		let (more, stats) = measure_fmp4_fragments(count, name_len, 1 + extra_frames);
+		(more.allocated.saturating_sub(base.allocated), stats)
+	};
+
+	// Single track: 900 KiB name across 32 additional fragments must not copy the name per fragment.
+	let (short_single, short_stats) = marginal(1, 16, 32);
+	let (long_single, long_stats) = marginal(1, 900_000, 32);
+	assert_eq!(short_stats.tracks[&1].samples, 33);
+	assert_eq!(long_stats.tracks[&1].samples, 33);
+	assert_eq!(long_stats.tracks[&1].rendition.len(), 900_000);
+	assert!(
+		long_single <= short_single + 16 * 1024,
+		"single-track 900 KiB name marginal cost {long_single} B vs {short_single} B baseline",
+	);
+
+	// Multi-track: 32 x 25 KiB names across 128 additional fragments must stay O(1) in name length.
+	let (short_multi, _) = marginal(32, 16, 4);
+	let (long_multi, long_multi_stats) = marginal(32, 25_000, 4);
+	assert_eq!(long_multi_stats.tracks.len(), 32);
+	assert_eq!(
+		long_multi_stats.tracks.values().map(|track| track.samples).sum::<u64>(),
+		32 * 5
+	);
+	assert!(
+		long_multi <= short_multi + 64 * 1024,
+		"multi-track 32x25 KiB names marginal cost {long_multi} B vs {short_multi} B baseline",
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn removed_renditions_are_pruned_from_interned_names_before_init() {
+	let live = Live::avc3();
+	let mut export = Export::new(live.source().await, live.catalog_stream().await);
+	let listing = Listing::new(&export.source, &mut export.names, live.catalog.snapshot());
+	export
+		.update_catalog(Update {
+			value: listing,
+			at: None,
+			since: None,
+		})
+		.unwrap();
+	let name = live.track.name().to_string();
+	assert!(export.names.get(&name).is_some());
+
+	let empty = Listing::new(&export.source, &mut export.names, Catalog::default());
+	export
+		.update_catalog(Update {
+			value: empty,
+			at: None,
+			since: None,
+		})
+		.unwrap();
+	assert!(
+		export.names.get(&name).is_none(),
+		"unreferenced name should be pruned from the interning table"
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_a_failed_late_caption_releases_its_name() {
+	use crate::test_support::fmp4_export::{chunk_now, drain_now};
+	let mut live = Live::avc3();
+	let mut export = Export::new(live.source().await, live.catalog_stream().await).with_late_tracks();
+	chunk_now(&mut export).await.init().unwrap();
+	let mut text = live.add_track(".late", |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.container = Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
+	text.write(Frame::new(ts(0), Bytes::from_static(b"\xff")).with_keyframe(true))
+		.unwrap();
+	assert!(drain_now(&mut export).await.is_empty());
+	assert!(export.tracks.values().any(Fmp4Track::lost));
+	live.catalog.modify(None).unwrap().text.renditions.clear();
+	assert!(drain_now(&mut export).await.is_empty());
+	assert!(export.names.get(text.name()).is_none());
 }

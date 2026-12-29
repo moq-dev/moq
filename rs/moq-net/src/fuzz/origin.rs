@@ -85,6 +85,36 @@ impl ProbeTarget {
 	}
 }
 
+/// One session sharing an allocator that follows its sessions' estimates, for the bandwidth bench.
+pub struct Sharer {
+	estimate: crate::bandwidth::Producer,
+	/// The allocator as this session holds it, which [`watch`] counts its subscriptions with.
+	pub allocator: crate::bandwidth::Allocator,
+	adoption: crate::bandwidth::Adoption,
+}
+
+impl Sharer {
+	/// Share `allocator`, which has no estimate of its own.
+	#[expect(clippy::expect_used, reason = "fuzzing must report invariant violations as crashes")]
+	pub fn new(allocator: &crate::bandwidth::Allocator) -> Self {
+		let allocator = allocator.adopt(crate::bandwidth::Side::Accepted);
+		let adoption = allocator.adoption().expect("an allocator with no estimate of its own");
+		Self {
+			estimate: Default::default(),
+			allocator,
+			adoption,
+		}
+	}
+
+	/// Take a driver turn that samples `rate`.
+	pub fn turn(&mut self, rate: crate::bandwidth::Rate, waiter: &kio::Waiter) {
+		self.adoption.poll(Some(&self.estimate), waiter);
+		// The producer is held here, so it never closes.
+		let _ = self.estimate.set(Some(rate));
+		self.adoption.publish();
+	}
+}
+
 /// Subscribe `track` as a session serving `allocator`'s connection does, so the allocator
 /// counts the subscription as its own reader, for the bandwidth bench.
 #[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]

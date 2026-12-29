@@ -11,7 +11,7 @@ use std::sync::Arc;
 pub struct Playing {
 	/// The rendition, by its catalog name.
 	pub rendition: String,
-	/// The backend decoding it, such as `openh264`, `vaapi`, or `opus`.
+	/// The backend decoding it, such as `kodecs-h264`, `vaapi`, or `opus`.
 	pub decoder: String,
 }
 
@@ -24,12 +24,14 @@ pub(crate) enum Event {
 	Wake,
 	/// A publisher identity serves the path, read through this source.
 	Online(Arc<moq_mux::Source>),
-	/// The identity playing went away; the player waits for the next one.
-	Offline,
-	/// Why the identity that last played was cut short, or `None` while it wasn't.
+	/// Playback stopped. Until the catalog finishes a new rendition can bring it back.
+	Offline {
+		finished: bool,
+	},
+	/// Unrecovered failures on either half of the last identity to play.
 	Failure(Option<String>),
 	/// The newest catalog snapshot of the identity playing.
-	Catalog(Box<moq_mux::catalog::hang::Catalog>),
+	Catalog(Arc<moq_mux::catalog::hang::Catalog>),
 	/// What a half plays, or `None` once it plays none.
 	Rendition {
 		kind: crate::playback::Kind,

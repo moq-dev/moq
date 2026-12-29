@@ -17,10 +17,10 @@ export type KnownMode = "snapshot" | "stream";
  * Typed as a plain string so an unrecognized mode survives a reparse-and-republish verbatim.
  * Narrow it with {@link modeSupported} before reading the track, and ignore the track otherwise.
  */
-export const ModeSchema = z.string();
+export const ModeSchema: z.ZodMiniType<Mode, Mode> = z.string();
 
 /** How a data track's groups carry its payloads. See {@link ModeSchema}. */
-export type Mode = z.infer<typeof ModeSchema>;
+export type Mode = string;
 
 /** Whether this build knows how to read a track published in `mode`. */
 export function modeSupported(mode: Mode): mode is KnownMode {

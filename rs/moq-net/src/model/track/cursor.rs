@@ -1334,7 +1334,7 @@ impl Cursor {
 					state.data.drops.map.is_empty()
 				};
 				if empty && let Some(budget) = budget {
-					judged = Some((budget.clamped(state.max_age_bound()), self.judged()));
+					judged = Some((budget.clamped(state.max_age_bound()), self.judged(state)));
 				}
 				Poll::<()>::Pending
 			});
@@ -1446,9 +1446,11 @@ impl Cursor {
 	}
 
 	/// [`Self::servable`] once every range is placed: what settles a received stale run; see
-	/// [`settles`].
-	pub(super) fn judged(&self) -> Option<Servable> {
-		(!self.filter.window.is_pending()).then(|| self.servable())
+	/// [`settles`]. None settles a fetch on a received copy, which has no max age of its own to be
+	/// within one's: it asks upstream; see [`Misses::expires`].
+	pub(super) fn judged(&self, state: &TrackState) -> Option<Servable> {
+		let asks = self.filter.fetch && state.data.upstream.anchors.received();
+		(!asks && !self.filter.window.is_pending()).then(|| self.servable())
 	}
 
 	/// Publish what drift is judged by to the groups already handed out, and what this cursor
@@ -1732,8 +1734,8 @@ impl Cursor {
 		let window = &self.filter.window;
 		let end = window.end().filter(|_| !window.is_pending() && !self.awaits_fill())?;
 		let given_up = self.misses.as_ref().map(|misses| misses.given_up());
-		let judged = self.judged();
 		let state = self.state.read();
+		let judged = self.judged(&state);
 		if state.awaits_time_answer(window) {
 			return None;
 		}
@@ -2479,7 +2481,7 @@ impl Cursor {
 			asked: budget,
 			bound,
 			edge: state.drift_edge(servable),
-			judged: self.judged(),
+			judged: self.judged(state),
 		}
 	}
 

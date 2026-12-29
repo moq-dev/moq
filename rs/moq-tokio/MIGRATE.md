@@ -2,6 +2,90 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### Disabled WebSocket fallback cannot carry a delay
+
+`connect.websocket.enabled = false` combined with an explicit
+`connect.websocket.delay` now fails during client initialization. Remove the
+delay when disabling WebSocket, or leave WebSocket enabled.
+
+### QUIC-LB and preferred addresses are `listen::Routing` ([#14741](https://github.com/moq-dev/moq/pull/14741))
+
+`listen::Config` and `listen::Resolved` no longer carry `lb`, `preferred_v4`, or `preferred_v6`, so a binary flattening `listen::Config` no longer takes `--listen-lb-*` or `--listen-preferred-*`.
+Only servers sharing one address need them. Flatten `listen::Routing` beside it to keep them, and pass both:
+
+```rust
+let mut server = moq_tokio::server::Config::default();
+server.listen = listen;
+server.routing = routing;
+let server = server.init()?;
+```
+
+### Watch connection changes and sample one session ([#14761](https://github.com/moq-dev/moq/pull/14761))
+
+Replace `Monitor::state_changed(after)` and `Observation::revision` with a cursor from
+`monitor.watch()`. For lifecycle changes alone, replace `Monitor::lifecycle_changed(after)`
+and `Observation::lifecycle_revision` with `monitor.lifecycle()`. Each cursor starts at the
+current state. Reading it or receiving a change advances only that cursor.
+
+```rust
+let mut watch = connection.monitor().lifecycle();
+let mut state = watch.current();
+while !matches!(state.phase, moq_tokio::connection::Phase::Closed { .. }) {
+    state = watch.changed().await?;
+}
+```
+
+Poll-based code can call `watch.poll_changed(waiter)`. Keep `monitor.state()` for a
+one-off observation. `Client::connect` still returns `Connecting`.
+
+Replace the six session-specific calls on `Connection` with one `connection.live()`.
+Handle `None` once when offline. With `Some(live)`, read `live.version`, `live.transport`,
+`live.observed_address`, `live.peer_identity`, and `live.draining` in place of the methods
+of the same names. The address and identity remain optional. Use `live.consume_broadcast(path)?`
+for a direct read and `live.stats` for statistics from that same session. Take a new snapshot
+after a handover or reconnect. Holding a snapshot leaves the session free to close.
+
+### `Log::init` returns the level handle ([#14723](https://github.com/moq-dev/moq/pull/14723))
+
+`Log::init` returns `Result<LogHandle>` instead of `Result<()>`, and `Log::init_handle` is removed:
+
+```rust
+// 0.22
+let handle = log.init_handle()?;
+// 0.23
+let handle = log.init()?;
+```
+
+If you only start logging, keep `log.init()?;`: dropping the handle leaves the level as it is.
+Where the `()` was the value, such as a closure or match arm returning `log.init()`, add `.map(drop)`.
+
+To log through a `tracing_subscriber::Layer` of your own, or from a plugin that must leave the
+`log` crate's logger to its host, install `Log::subscriber(layer)` yourself. `Log::output()` is the
+layer `init` logs through. They replace the private `_plugin` feature and its `Log::init_tracing`,
+which are removed:
+
+```rust
+let (subscriber, handle) = log.subscriber(log.output()?)?;
+tracing::subscriber::set_global_default(subscriber)?;
+```
+
+### `mdns` and `http-cert` are opt-in for no-default builds ([#14774](https://github.com/moq-dev/moq/pull/14774))
+
+The `mdns-sd` and `reqwest` dependencies are now behind the `mdns` and `http-cert` features.
+Both remain enabled by default. A dependency using `default-features = false` must enable
+`mdns` to use `moq_tokio::mdns` and `http-cert` to use `http://` certificate fingerprint
+bootstrap:
+
+```toml
+moq-tokio = { version = "0.23", default-features = false, features = ["http-cert", "mdns"] }
+```
+
+Without `http-cert`, an `http://` fingerprint bootstrap fails with `Error::FetchFingerprint`.
+`mdns::Error` no longer implements `From<mdns_sd::Error>`, so callers that combine the two
+error types must map the `mdns-sd` error explicitly at their boundary.
+
 ## 0.19 -> 0.22
 
 0.19.38 ran QUIC on noq and kept its QUIC stack private. `quic::driver` and `quic::web` are

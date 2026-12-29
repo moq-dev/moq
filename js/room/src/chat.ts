@@ -16,7 +16,7 @@ export const TRACK = "chat";
 export const PRIORITY = 10;
 /** How long a published message stays in the window. */
 export const HISTORY = Duration.secs(10);
-/** A message entering, leaving, or missed from the window. */
+/** A batch of retained messages, a live append, or a range of expired or missed messages. */
 export type Event = Json.Window.Event<string>;
 
 /** Track settings for the latest chat window, timed in milliseconds since each message is stamped when sent. */
@@ -54,7 +54,7 @@ export class Producer {
 	send(text: string): void {
 		if (!text) return;
 		this.expire();
-		this.#producer.push(text, Json.next(this.#track, Time.Timestamp.now()));
+		this.#producer.push(text, Json.next(this.#track, Time.Timestamp.fromInstant(now())));
 		this.#expires.update((expires) => [...expires, now().saturatingAdd(HISTORY)]);
 	}
 
@@ -64,7 +64,7 @@ export class Producer {
 		const expires = this.#expires.peek();
 		const count = expired(expires, at);
 		if (!count) return;
-		this.#producer.pop(count, Json.next(this.#track, Time.Timestamp.now()));
+		this.#producer.pop(count, Json.next(this.#track, Time.Timestamp.fromInstant(at)));
 		this.#expires.set(expires.slice(count));
 	}
 
@@ -75,9 +75,12 @@ export class Producer {
 	}
 }
 
+function isMessage(value: unknown): value is string {
+	return typeof value === "string";
+}
+
 /** Reads changes to a participant's retained chat window. */
 export class Consumer {
-	#track: Track.Subscriber;
 	#consumer: Json.Window.Consumer<unknown>;
 
 	/**
@@ -85,13 +88,12 @@ export class Consumer {
 	 * latest group, so older windows are never replayed.
 	 */
 	static subscribe(broadcast: Broadcast.Consumer): Consumer {
-		return new Consumer(broadcast.track(TRACK).subscribe());
+		return new Consumer(broadcast.track(TRACK));
 	}
 
-	/** Read window changes from an existing subscription, starting where its ranges place it. */
-	constructor(track: Track.Subscriber) {
-		this.#track = track;
-		this.#consumer = new Json.Window.Consumer({ track });
+	/** Read window changes from a track, starting where the ranges of `subscription` place it. */
+	constructor(track: Track.Consumer, subscription?: Track.Subscription) {
+		this.#consumer = new Json.Window.Consumer({ track, subscription });
 	}
 
 	/**
@@ -102,8 +104,13 @@ export class Consumer {
 		const next = await this.#consumer.next();
 		if (!next) return undefined;
 		const { value: event, at } = next;
+		if ("checkpoint" in event) {
+			const { index, records } = event.checkpoint;
+			if (!records.every(isMessage)) throw new Error("chat record must be a string");
+			return { value: { checkpoint: { index, records } }, at };
+		}
 		if ("push" in event) {
-			if (typeof event.push.value !== "string") throw new Error("chat record must be a string");
+			if (!isMessage(event.push.value)) throw new Error("chat record must be a string");
 			return { value: { push: { index: event.push.index, value: event.push.value } }, at };
 		}
 		return { value: event, at };
@@ -111,6 +118,6 @@ export class Consumer {
 
 	/** Cancel the subscription and release buffered records. */
 	close(): void {
-		this.#track.close();
+		this.#consumer.close();
 	}
 }

@@ -54,10 +54,10 @@ async function publish(config: Media): Promise<void> {
 	const stream = canvas.captureStream(0);
 	const track = stream.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack;
 
-	const connection = new Moq.Connection({ url: new URL(config.url), websocket: { enabled: false } });
+	const connection = new Moq.Connection({ url: new URL(config.url), websocket: false });
 	const capture = new Publish.Video.Capture({ source: track as unknown as Publish.Video.StreamTrack });
 	const broadcast = new Publish.Broadcast({
-		origin: connection.origin,
+		connection,
 		enabled: true,
 		name: Moq.Path.from(config.path),
 		display: capture.out.display,
@@ -179,13 +179,12 @@ async function watch(config: Media): Promise<{ first_frame_ms: number }> {
 	const start = performance.now();
 	const canvas = document.createElement("canvas");
 	document.body.append(canvas);
-	const connection = new Moq.Connection({ url: new URL(config.url), websocket: { enabled: false } });
+	const connection = new Moq.Connection({ url: new URL(config.url), websocket: false });
 	player = new Watch.Player({
-		origin: connection.origin,
+		connection,
 		name: Moq.Path.from(config.path),
 		video: { canvas, visible: "always", backend: "2d" },
 		audio: { muted: true },
-		viewer: { viewers: connection.viewers },
 	});
 	const sampler = setInterval(() => {
 		const memory = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;

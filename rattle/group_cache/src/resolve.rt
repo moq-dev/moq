@@ -1,0 +1,131 @@
+//! What held groups prove of a request. Nothing here looks at a map, so each rule is a few lines, and
+//! `specs/History.antt` says what it has to agree with.
+
+use crate::group::{Cut, State};
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Group(State),
+    Skipped,
+    /// A group began to arrive live, and isn't held yet.
+    Coming,
+}
+
+/// What is held at `key`: that nothing exists from `floor` up to it, and what is there itself.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct View {
+    pub key: u64,
+    pub floor: u64,
+    pub kind: Kind,
+}
+
+/// What the cache makes of a request.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// The held group at this key answers it.
+    Hit(u64),
+    /// The group at this key answers it, but upstream may have more of it than is held. Ask there first, and serve this
+    /// one only if nothing upstream can answer.
+    MissWithFallback(u64),
+    /// Nothing exists there, nor ever will.
+    Skipped,
+    /// The track ended, and nothing in it answers.
+    Ended,
+    /// It proves nothing. Ask upstream, and wait.
+    Miss,
+}
+
+impl View {
+    /// This entry as the answer to a request that it was proven to answer.
+    pub fn answer(self) -> Lookup
+        ensures { result ≡ specs.answer self }
+    {
+        match self.kind {
+            Kind::Group(State::Incomplete(Cut::Truncated)) => Lookup::MissWithFallback(self.key),
+            Kind::Group(_) => Lookup::Hit(self.key),
+            Kind::Skipped | Kind::Coming => Lookup::Miss,
+        }
+    }
+
+    pub fn is_skip(self) -> bool
+        ensures { result ≡ specs.is_skip self.kind }
+    {
+        matches!(self.kind, Kind::Skipped)
+    }
+
+    /// Whether nothing exists between `key` and it.
+    pub fn is_linked(self, key: u64) -> bool
+        ensures { result ≡ leb self.floor (key + 1) }
+    {
+        self.floor <= key || self.floor - key == 1
+    }
+}
+
+/// Whether nothing exists above `key`. The track has no group from `end` on.
+pub fn is_last(key: u64, end: Option<u64>) -> bool
+    ensures { result ≡ specs.is_last key end }
+{
+    match end {
+        Some(end) => end <= key || end - key == 1,
+        None => false,
+    }
+}
+
+/// The group that a time belongs to: the one whose span holds it, or else the next. `below` is held at or below `t`, and
+/// `above` is held above it.
+pub fn time(t: u64, below: Option<View>, above: Option<View>, end: Option<u64>) -> Lookup
+    requires { specs.Around t below above }
+    ensures sound {
+        (past : specs.Past) → specs.WellMade past → specs.IfHeld past below → specs.IfHeld past above
+        → specs.EndsBy past end → specs.AnswersTime past t result
+    }
+{
+    let Some(below) = below else {
+        return match above {
+            Some(first) if first.floor == 0 => first.answer(),
+            None if end == Some(0) => Lookup::Ended,
+            _ => Lookup::Miss,
+        };
+    };
+    let Kind::Group(State::Complete { end_ts }) = below.kind else { return Lookup::Miss };
+    // Its span always has its own key, and an end is never above the next group.
+    if below.key == t || end_ts.is_some_and(|end| end > t) {
+        return Lookup::Hit(below.key);
+    }
+    match above {
+        Some(next) if next.is_linked(below.key) => if end_ts.is_none() { Lookup::Hit(below.key) } else { next.answer() },
+        None if is_last(below.key, end) => if end_ts.is_none() { Lookup::Hit(below.key) } else { Lookup::Ended },
+        _ => Lookup::Miss,
+    }
+}
+
+/// What is at `key`, where `held` is the first that is held at or above it.
+pub fn key(key: u64, held: Option<View>, end: Option<u64>) -> Lookup
+    requires { specs.IfFrom key held }
+    ensures sound {
+        (past : specs.Past) → specs.IfHeld past held → specs.EndsBy past end → specs.AnswersKey past key result
+    }
+{
+    match held {
+        Some(held) if held.key == key => match held.kind {
+            Kind::Skipped => Lookup::Skipped,
+            _ => held.answer(),
+        },
+        Some(next) if next.floor <= key => Lookup::Skipped,
+        _ if end.is_some_and(|end| end <= key) => Lookup::Ended,
+        _ => Lookup::Miss,
+    }
+}
+
+/// The track's first group, where `held` is the lowest that is held.
+pub fn oldest(held: Option<View>, end: Option<u64>) -> Lookup
+    ensures sound {
+        (past : specs.Past) → specs.IfHeld past held → specs.EndsBy past end → specs.AnswersOldest past result
+    }
+{
+    match held {
+        Some(first) if first.floor == 0 => first.answer(),
+        None if end == Some(0) => Lookup::Ended,
+        _ => Lookup::Miss,
+    }
+}

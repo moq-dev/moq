@@ -2033,8 +2033,10 @@ impl Misses {
 			})
 			.collect();
 		for (run, budget) in stale {
-			asks.remove(run.clone());
-			self.give_up_stale(run, budget, drift, given_up);
+			for old in self.expires(state, &run).iter() {
+				asks.remove(old.clone());
+				self.give_up_stale(old.clone(), budget, drift, given_up);
+			}
 		}
 		asks
 	}
@@ -2537,7 +2539,7 @@ impl Misses {
 				// What arrived live is the feed's to serve, as the reader serves any cached group.
 				Some(group) => {
 					if drifted && at < group {
-						stale.insert(at..group);
+						stale.extend(self.expires(state, &(at..group)));
 					}
 					arrived.insert(group..group + 1);
 					// The keys above it have a successor of their own, so a verdict reached from
@@ -2551,7 +2553,7 @@ impl Misses {
 						.map(|run| run.start.max(above));
 				}
 				None if drifted => {
-					stale.insert(at..run.end);
+					stale.extend(self.expires(state, &(at..run.end)));
 					(at, within) = (run.end, false);
 				}
 				// The stretch began below the bound and ran past it: the next starts past it too.
@@ -2780,6 +2782,20 @@ impl Misses {
 		self.check_agreement();
 	}
 
+	/// The part of a stale `run` this reader gives up on its own. A fetch on a received copy has
+	/// no max age of its own, so neither the track's nor an upstream verdict reached within one
+	/// says why a group the cache lacks is missing: only the fill it asks does, such as that the
+	/// group was skipped since. A group the cache holds still expires here.
+	fn expires(&self, state: &TrackState, run: &ops::Range<u64>) -> RangeSet<u64> {
+		if !self.fetch || !state.data.upstream.anchors.received() {
+			return RangeSet::from_iter([run.clone()]);
+		}
+		let held = state.data.lookup.range(run.clone());
+		held.filter(|(_, slot)| !slot.is_abandoned())
+			.map(|(&key, _)| key..key + 1)
+			.collect()
+	}
+
 	/// Run [`Self::assert_agreement`], which costs every run held: after each chase while there
 	/// are few, and otherwise once the chases since the last one add up to its cost, so a reader
 	/// owed thousands of runs is not slowed quadratically.
@@ -2939,7 +2955,7 @@ impl Misses {
 		};
 		match aborted.or(failed) {
 			Some(err) => self.unrecovered.insert(groups, err),
-			None => self.give_up(groups, given_up),
+			None => self.give_up_answered(state, groups, given_up),
 		}
 	}
 
@@ -3005,6 +3021,28 @@ impl Misses {
 		}
 		self.hold_verdict(groups.clone(), None);
 		given_up.push((groups, Hole::missed(None)));
+	}
+
+	/// A fetch has no age limit of its own. Only a verdict at least as wide as the
+	/// track's bound can name its refusal. An earlier, narrower live verdict can
+	/// still be in the drop map when the fetch gets an ordinary refusal.
+	fn give_up_answered(&mut self, state: &TrackState, groups: ops::Range<u64>, given_up: &mut GivenUp) {
+		let mut unnamed = RangeSet::from_iter([groups.clone()]);
+		if self.fetch && state.data.upstream.anchors.received() {
+			let bound = state.max_age_bound().unwrap_or(Duration::MAX);
+			for (run, hole) in state.data.drops.map.overlapping(&groups) {
+				if hole.stale_budget().is_none_or(|age| age < bound) {
+					continue;
+				}
+				let run = run.start.max(groups.start)..run.end.min(groups.end);
+				unnamed.remove(run.clone());
+				self.hold_verdict(run.clone(), None);
+				given_up.push((run, hole.clone()));
+			}
+		}
+		for run in unnamed.iter() {
+			self.give_up(run.clone(), given_up);
+		}
 	}
 
 	/// Keep the expiry budget for reopening the miss and the reader's budget for naming it.
@@ -3317,7 +3355,8 @@ impl TrackState {
 	///
 	/// A feed whose end is known re-offers nothing, so only a fill can bring what an earlier
 	/// live join left out. A reader asking for unlimited history there needs no budget to judge
-	/// it by, while a finite one stays behind the start.
+	/// it by, while a finite one stays behind the start. A feed asked for without a max age left
+	/// nothing out from the first group it asked for, so there only the groups below that are asked.
 	pub(super) fn unasked(&self, keys: ops::Range<u64>, named: Option<u64>, asked: &Budget) -> RangeSet<u64> {
 		let mut unasked = RangeSet::new();
 		let upstream = &self.data.upstream;
@@ -3330,16 +3369,26 @@ impl TrackState {
 		if below.is_empty() || fillable {
 			return unasked;
 		}
-		let left_out = matches!(
-			upstream.start,
-			super::FeedStart::Declared(_) | super::FeedStart::Resolved { limited: true, .. }
-		);
+		// An unlimited feed brought every group from where it was asked, but says nothing of the
+		// ones below.
+		let left_out = match upstream.start {
+			super::FeedStart::Declared(start)
+			| super::FeedStart::Resolved {
+				start, limited: true, ..
+			} => start,
+			super::FeedStart::Resolved { start, asked, .. } => asked.min(start),
+			super::FeedStart::Unknown | super::FeedStart::Pending(_) => 0,
+		};
+		let left_out = left_out.clamp(below.start, below.end);
 		// With nothing unlimited asked, no run needs a look of its own.
-		if self.final_key().is_none() || !left_out || asked.widest() != Duration::MAX {
+		if self.final_key().is_none() || left_out == below.start || asked.widest() != Duration::MAX {
 			unasked.insert(below);
 			return unasked;
 		}
-		for (run, budget) in asked.runs(below) {
+		if left_out < below.end {
+			unasked.insert(left_out..below.end);
+		}
+		for (run, budget) in asked.runs(below.start..left_out) {
 			if budget != Duration::MAX {
 				unasked.insert(run);
 			}

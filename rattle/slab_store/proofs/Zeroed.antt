@@ -1,0 +1,176 @@
+-- `zeroed`, by hand: the allocator's zeros as a vector.
+from RattleGenerated.Prelude use ThisTarget
+mod Zeroed {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌<◌
+use Rattle.alloc.contracts {𝓁} as alloc
+from Rattle.alloc.specs.Heap use allocation, block
+from Rattle.alloc.specs.Layouts use block_of
+from Rattle.alloc.specs.Lemmas.Blocks {𝓁} use block_span
+from Rattle.alloc.specs.Lemmas.Lists {𝓁} use decoded_list
+from Rattle.alloc.specs.Vec use contents
+from Rattle.core.specs.Lemmas.Steps.ByHand {𝓁} use
+    and_scalar, calls_down, finding, naming_latest_pointer, naming_size, nth_number, only_starred,
+    scalars, starred_part, the_callee, with_plain
+from Rattle.core.specs.Lemmas.Steps.Calling {𝓁} use with_ghost
+from Rattle.core.specs.Lemmas.Steps.Entering {𝓁} use entered, passed_on
+from Rattle.core.specs.Lemmas.Steps.Invoking use invoking
+from Rattle.core.specs.Lemmas.Steps.Listed {𝓁} use asking_listed, implementing_listed
+from Rattle.core.specs.Lemmas.Unsafe.Memory {𝓁} use IsRun, rooms
+from Rattle.core.specs.Lemmas.Unsafe.Zeroed {𝓁} use zero_bytes, zero_int, zero_places_values, zeros_places
+from Rattle.core.specs.Lemmas.Written use asked_possible, fact_among, with_clause
+from Rattle.core.specs.Unsafe.Layout use shape
+from Rattle.core.specs.Unsafe.Memory use align_of, element, size_of
+from Rattle.core.specs.Unsafe.Span use IsSpan
+from Rattle.core.specs.Unsafe.References use unless_null
+from Rattle.core.specs.Unsafe.Zeroed {𝓁} use zeros_at
+use Rattle.slab_store.crate.contracts {𝓁} as private
+use Rattle.slab_store.crate.goals {𝓁} as goals
+use Rattle.slab_store.crate.src
+from RattleAssertions.Assertion {𝓁} use Resources, ◌∗◌, ◌⊢◌
+from RattleContracts.Forms.Facts use by_fact
+from RattleContracts.Steps {𝓁, 𝓁} use leaving
+from RattleDescriptions.Linking.HostFacts {𝓁} use on_this_target
+from RattleLanguage.Layout.Scalars use int_layout
+from RattleLanguage.Syntax use IntTy, Ty
+from RattleLanguage.Target use address_space
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleOwnership.Builtin {𝓁} use HasBuiltins, Scalar
+from RattleOwnership.Formula {𝓁} use ftrue
+from RattleOwnership.Meaning {𝓁} use mean, own
+from RattleOwnership.Model use Model, left_of, listed, number, right_of, unlisted
+from RattleOwnership.Name {𝓁} use Name
+from RattleOwnership.Proofs.Lifetime use ⊑_static
+from RattleOwnership.References use pointer_model
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Source {𝓁} use unsigned_source
+from RattleOwnership.Values use a_usize, first_value, layout_for, layout_if_any, other_values, pointer_of
+from RattleSep.Obtaining use learn
+from RattleSep.Places.Alignments use align_1
+from RattleSep.Places.Typing use has_layout_if
+from RattleSep.Statements.Copies {𝓁} use past_copies
+from RattleSep.Statements.Steps {𝓁} use assigning, branching, returning
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, alone, along, first, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use on_right
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use have, ◌>>=◌, ◌>>◌
+from RattleStatements.Proofs.Calls {𝓁} use known_by
+from RattleStatements.ThisTarget use usize_range
+from RattleStatements.Use {𝓁} use calls_function
+from RattleTypes.Observing use observed_always, observed_mono
+from RattleTyping.Givens {𝓁} use use_among
+from native.Bool use eqb
+from native.List use length, length-replicate, replicate
+from std.Bool use cond, false
+from std.List use [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} (decode : Model → A) where
+  decoded_copies : (n : ℕ) (m : Model) → map decode (replicate n m) ≡ replicate n (decode m)
+  unfolding replicate
+  decoded_copies zero m = refl
+  decoded_copies (suc n) m = ap (λ rest. decode m ∷ rest) (decoded_copies n m)
+
+  are_copies : (n : ℕ) (m : Model) → map decode (unlisted (listed (replicate n m))) ≡ replicate n (decode m)
+  are_copies n m = decoded_list decode (replicate n m) refl ∙ decoded_copies n m
+
+abbrev Byte : Name
+Byte = Scalar (Ty.int IntTy.u8)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  sizes : (size_of Byte ≡ 1) × (align_of Byte ≡ 1)
+  unfolding layout_for layout_if_any
+  sizes = (refl, omega only S.valid_target.int_max_align.1)
+
+  buffered : ⦃B : HasBuiltins⦄ (p : Pointer) (n : ℕ) → IsSpan p n 1 → 2 * n < address_space S.declarations.target
+      → zero_bytes p n ∗ mean (block p n 1) ⊢ mean (contents Byte p n (replicate n (number 0)))
+  unfolding allocation
+  buffered p n span fits =
+      let one = number 0 in
+      let all : n ≡ n * size_of Byte = grind only sizes.0 in
+      let run : IsRun Byte p n = record {
+        has_layout = has_layout_if _ (int_layout S.declarations.target IntTy.u8) refl;
+        aligned = rw sizes.1 omega;
+        not_null = span.not_null;
+        in_space = omega only (span.in_space, all);
+      } in
+      let count = length-replicate n one in
+      let no_room : 0 ≡ n - length (replicate n one) = omega only count in
+      mono
+        (along (zero_bytes p) all ⨾ zeros_places Byte p n run ⨾ zero_places_values Byte one (zero_int IntTy.u8) p n)
+        (add_emp ⨾ mono (along (rooms Byte (element Byte p (length (replicate n one)))) no_room)
+          (along (λ size. mean (block p size 1)) all ⨾ along (λ align. mean (block p (n * size_of Byte) align)) (sym sizes.1) ⨾ on_right _))
+      ⨾ give (omega only count, (fits, omega only (fits, all)))
+
+  pub store-zeroed-by_hand : goals.store-zeroed
+  store-zeroed-by_hand G B x uses met _ =
+      let used = goals.store-zeroed-uses in
+      let K = known_by G B.callees used uses in
+      let has = use_among G B.callees used uses in
+      let alloc_zeroed = alloc.alloc-by_layout-alloc_zeroed-contract in
+      let new = alloc.vec-impl-Vec-T-new-contract in
+      let from_raw_parts = alloc.vec-raw_parts-impl-Vec-T-from_raw_parts-contract in
+      let T = unsigned_source IntTy.u8 in
+      implementing_listed src.store-zeroed [] private.store-zeroed-contract none B x K refl refl
+        λ allowed (a, _) τ t lasts suits. do
+          let instance calm = entered B t suits
+          let instance builtins = G.runtime.builtins
+          let n = nth_number a.models 0
+          let layout = left_of (right_of a.models)
+          let zeros = replicate n (number 0)
+          asked ← learn [ "pre" ] (second _ ⨾ asked_possible _)
+          have [ "pre" ] [ "given" ] (first _)
+          _ ← naming_size _ _ G 0 "given" refl
+          past_copies refl
+          v ←
+              invoking τ t
+                (the_callee G B alloc_zeroed (record {}) (has (calls_function alloc_zeroed) refl) (finding G B met))
+                (with_ghost (record { lower = record { shape = shape n 1 } }) [ layout ]
+                  [ first_value (other_values a.values) ])
+                [ "given" ] "block" refl ⊑_static (passed_on B t _ suits) (calls_down B 1)
+                (mono alone (add_emp ⨾ mono (observed_always λ _. asking_listed B.wanted allowed refl (record { lower = (asked.1.0.0, align_1) })) itself))
+          let Block = λ (p : Pointer). block_of zeros_at p (shape n 1)
+          have [ "block" ] [ "block" ] (starred_part _ _ (λ p. mean (unless_null p (Block p))) v)
+          naming_latest_pointer refl λ h. h
+          let p = pointer_of v
+          past_copies refl
+          assigning refl
+          assigning refl
+          is_some ← branching refl λ is_none. do
+            _ ←
+                invoking τ t
+                  (the_callee G B new (record { T = T }) (has (calls_function new) refl) (tt, (record { satisfied = by_fact ⊑_static }, (finding G B met).1)))
+                  (scalars []) [] "empty" refl ⊑_static (passed_on B t _ suits) (calls_down B 1)
+                  (with_plain λ _. asking_listed B.wanted allowed refl tt)
+            returning refl
+            leaving [ "empty" ] refl (for_each λ m. choosing _ m (mono itself (observed_mono λ _ is. (record { lower = inr is.lower }))))
+          let not_null : eqb p.address 0 ≡ false = grind only is_some
+          have [ "block" ] [ "zeros", "right" ] (along (λ b. mean (cond b ftrue (Block p))) not_null)
+          span ← learn [ "right" ] (block_span p n 1)
+          let target = (fact_among G B.callees used uses on_this_target refl).it
+          let fits : 2 * n < address_space S.declarations.target =
+            omega only (asked.1.0.1, ap address_space target ∙ usize_range)
+          have [ "zeros", "right" ] [ "contents" ] (buffered p n span fits)
+          past_copies refl
+          vec ←
+              invoking τ t
+                (the_callee G B from_raw_parts (record { T = T }) (has (calls_function from_raw_parts) refl)
+                  (tt, (record { satisfied = by_fact ⊑_static }, (finding G B met).1)))
+                (with_ghost (record { lower = record { models = zeros } })
+                  [ pointer_model p, number n, number n ] [ ptr p, a_usize n, a_usize n ])
+                [ "contents" ] "vec" refl ⊑_static (passed_on B t _ suits) (calls_down B 1)
+                (only_starred
+                  (and_scalar G _ (ptr p) (and_scalar G _ (a_usize n) (and_scalar G _ (a_usize n) itself)))
+                  λ _. asking_listed B.wanted allowed refl (record { lower = length-replicate n (number 0) }))
+          v ← obtain {X = Model × Value} "vec" itself
+          have [ "vec" ] [ "vec", "_", "is" ] itself
+          _ ← obtain "vec" itself
+          is_listed ← obtain "is" itself
+          returning refl
+          leaving [ "vec" ] refl (
+              choosing _ (listed zeros) (
+                along (λ model. own _ model vec) is_listed ⨾ with_clause λ π. inl (are_copies (T.decode π) n (number 0))))

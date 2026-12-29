@@ -490,7 +490,7 @@ async fn an_expired_issuer_is_admitted_without_roots() {
 
 	let mut listen = moq_tokio::tls::Listen::default();
 	listen.generate = vec!["localhost".into()];
-	listen.any_client_cert = true;
+	listen.client_auth = moq_tokio::tls::ClientAuth::Any { require: false };
 	let serve = listen.load().unwrap();
 
 	let auth = config(None, &["anon"])
@@ -526,7 +526,10 @@ fn a_peer_reports_its_lineage_to_the_listener_root() {
 	std::fs::write(&path, root.pem()).unwrap();
 	let mut listen = moq_tokio::tls::Listen::default();
 	listen.generate = vec!["localhost".into()];
-	listen.root = vec![path];
+	listen.client_auth = moq_tokio::tls::ClientAuth::Roots {
+		roots: vec![path],
+		require: false,
+	};
 	let serve = listen.load().unwrap();
 
 	let peer = peer(&serve.peer(vec![leaf.into()])).unwrap();
@@ -760,7 +763,7 @@ fn a_recheck_resolves_a_dropped_root_to_the_dialed_path() {
 /// one it accepts.
 #[test]
 fn a_signer_issues_exactly_the_roots_a_path_accepts() {
-	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).unwrap();
+	let key = moq_auth::SigningKey::generate(moq_auth::Algorithm::HS256, None).unwrap();
 	let mut frontier = vec![String::new()];
 	let mut roots = frontier.clone();
 	for _ in 0..7 {

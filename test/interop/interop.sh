@@ -449,6 +449,7 @@ media_runs() {
     "$action" "$who: control: frozen video" "${roles[@]}" --fault frozen-video --cases none --expect-fail "video progress"
     "$action" "$who: control: silent audio" "${roles[@]}" --fault silent-audio --cases none --expect-fail "audio tone"
     "$action" "$who: control: offset audio" "${roles[@]}" --fault audio-offset --cases none --expect-fail "audio/video sync"
+    "$action" "$who: control: stalled video" "${roles[@]}" --fault stall-video --cases none --expect-fail "quality stall"
     "$action" "$who: control: leaked session" "${roles[@]}" --leak --cases detach --expect-fail "resource baseline"
     "$action" "$who: control: lagging latecomer" "${roles[@]}" --lag --cases late-join --expect-fail "late join reaches live"
     # Skipped where the publisher has no AAC encoder, which for Chromium is every Linux build.
@@ -1026,13 +1027,8 @@ start_relay() {
     # committed file never has to be edited for a run.
     if [[ "$COMPAT" -eq 1 ]]; then
         # Anonymous, offering only the pinned version, which comes from the executable's
-        # advertised CLI choices. TEMPORARY MIGRATION, delete once `release` ships prefix grants:
-        # a released relay's help does not yet say "Prefixes an anonymous session", and it refuses
-        # the empty prefix at startup, reading only `**` as everything.
-        relay_help=$("$RELAY" --help 2>&1 | tr -s '[:space:]' ' ')
-        everything='""'
-        [[ "$relay_help" == *"Prefixes an anonymous session"* ]] || everything='"**"'
-        sed -e "s|:4443\"|:${port}\"|g" -e '/^version = \[/,/^\]/d' -e "s|^url = \"http://127.0.0.1:4440/\"|public = ${everything}|" \
+        # advertised CLI choices. Every supported relay reads the empty prefix as everything.
+        sed -e "s|:4443\"|:${port}\"|g" -e '/^version = \[/,/^\]/d' -e 's|^url = "http://127.0.0.1:4440/"|public = ""|' \
             "$INTEROP_DIR/interop.toml" >"$HARNESS_RUN/relay.toml"
         sed -i "/\[listen\]/a version = [\"${INTEROP_VERSION}\"]" "$HARNESS_RUN/relay.toml"
         [[ "$(grep -c '^version = ' "$HARNESS_RUN/relay.toml")" == 1 && "$(grep -c '^public = ' "$HARNESS_RUN/relay.toml")" == 1 ]] || {

@@ -1,0 +1,1470 @@
+//! Three relays that exchange routes, two clients of each of the first two, and the origin's own routes, scopes, permits, and
+//! tickets of each.
+
+use std::cmp::min;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use kio::clock::Instant;
+use kixel_net::{Identity, NodeId, Path, Prefixes};
+use kixel_route::{Broadcast, Change, Claim, Edit, Msg, NodeName, Port, Role};
+use route_node::{Answer, BroadcastRef, Event, Grants, Loss, PeerId, Permit, RelayPath, RouteDecision, RouteId, RouteNode, Rules, ScopeId, Ticket};
+
+use super::script::{Script, claim, identity, name, path, prefixes};
+
+/// A ticket wasn't woken, and what was decided changed.
+const STRANDED: u64 = 1;
+/// A permit is active though its scope doesn't allow it, or isn't though nobody said so.
+const PERMIT: u64 = 2;
+/// A client holds a claim that it may not see, or a route serves that is hidden or that its scope doesn't allow.
+const LEAKED: u64 = 4;
+/// A client was told of a claim that didn't go, or the origin has a route, and a request has neither a way nor a ticket.
+const DEAD_END: u64 = 8;
+/// A request goes back to who sent it, or to a session that closed.
+const BACKWARD: u64 = 16;
+/// Once all is quiet, a request doesn't reach who serves it, or its path loops.
+const UNREACHED: u64 = 32;
+/// Once all is quiet, a relay has no way to what another one or a client serves, or a client doesn't hold just what it may.
+const UNKNOWN: u64 = 64;
+/// Something is left of what everyone let go of.
+const LEFT: u64 = 128;
+/// A session broke the protocol, though both sides follow it.
+const BROKEN: u64 = 256;
+/// Whoever holds a revoked scope got something of it.
+const REVIVED: u64 = 512;
+/// A broadcast is said to have ended, or never to have been, that was lost. Or it isn't though all who had it ended it.
+const ENDED: u64 = 1024;
+/// A request avoids a way for one that isn't the best of the others, or takes one that was just refused.
+const WORSE: u64 = 2048;
+/// A way went because a client answered what it is asked for, though the client let go of nothing.
+const TAKEN: u64 = 4096;
+
+/// How many relays there are.
+const RELAYS: u8 = 3;
+/// What a session has to say at most before the other side answers, in messages: far more than a script makes.
+const PATIENCE: usize = 1 << 12;
+
+/// How many messages each session has to carry for an end to have reached everyone.
+const CALM: usize = 12;
+
+/// A session between two relays, and what is on its way.
+#[derive(Drop)]
+struct Link {
+    left: (u8, PeerId),
+    right: (u8, PeerId),
+    /// Whether each end can be told that a claim it holds has no way from the other.
+    reach: bool,
+    to_left: VecDeque<Msg>,
+    to_right: VecDeque<Msg>,
+}
+
+/// A client, which has no routes of its own.
+#[derive(Drop)]
+struct Client {
+    relay: u8,
+    peer: PeerId,
+    grants: Grants,
+    /// What it publishes.
+    claims: BTreeMap<Broadcast, Claim>,
+    /// The prefixes that it is asked for.
+    asked: BTreeSet<Path>,
+    /// The prefixes that it asks for, and each edit of them that the relay has yet to answer.
+    wants: BTreeSet<Path>,
+    edits: VecDeque<Edit>,
+    /// What it was told.
+    seen: BTreeSet<Broadcast>,
+    /// On its way to the relay.
+    sent: VecDeque<Msg>,
+    /// Whether it broke the protocol, so its session may close.
+    is_hostile: bool,
+    is_closed: bool,
+}
+
+/// Someone who waits at a relay, and what was decided when they began to.
+pub struct Waiter {
+    pub ticket: Ticket,
+    pub about: u8,
+    pub asker: Option<PeerId>,
+    pub answer: Answer,
+    pub is_woken: bool,
+}
+
+/// A permit, and what it was given for.
+struct Pass {
+    permit: Permit,
+    scope: ScopeId,
+    path: Path,
+    is_revoked: bool,
+}
+
+struct Relay {
+    node: RouteNode,
+    whole: ScopeId,
+    /// A scope that the script changes, and one within it.
+    scope: ScopeId,
+    inner: ScopeId,
+    names: Vec<BroadcastRef>,
+    /// The origin's own routes, all under `scope`, each with whether it is announced.
+    routes: Vec<(RouteId, bool)>,
+    ended: BTreeSet<u64>,
+    /// The paths that ever had a way here.
+    known: BTreeSet<u8>,
+    /// How many segments above its path each of the routes says that it covers.
+    aboves: BTreeMap<u64, u64>,
+    /// The paths whose last way went with a session, long after anybody ended anything.
+    dropped: BTreeSet<u8>,
+    waiters: Vec<Waiter>,
+    passes: Vec<Pass>,
+}
+
+struct World {
+    now: u64,
+    relays: Vec<Relay>,
+    links: Vec<Link>,
+    clients: Vec<Client>,
+    identity: Identity,
+    /// Whether any publisher ended what it had, and whether anything was lost, hidden, or taken back instead.
+    has_ended: bool,
+    has_lost: bool,
+    /// How many messages each session carried since anybody ended anything.
+    calm: usize,
+    faults: u64,
+    log: Vec<u64>,
+}
+
+fn port(cost: u64, reach: bool, role: Role) -> Port {
+    let local = match &role {
+        Role::Routing(_) => false,
+        Role::Scoped(_) | Role::Endpoint => true,
+    };
+    Port { cost, priority: 0, upstream: false, local, view_local: false, reach, role }
+}
+
+fn number(answer: Answer) -> u64 {
+    match answer {
+        Answer::Local(route) => route.0.wrapping_mul(16).wrapping_add(1),
+        Answer::Upstream(peer, node) => {
+            peer.0.wrapping_mul(16).wrapping_add(if node.is_some() { 10 } else { 2 })
+        }
+        Answer::Waiting => 3,
+        Answer::Ended => 4,
+        Answer::Unroutable(_) => 5,
+        Answer::Unauthorized => 6,
+    }
+}
+
+impl Relay {
+    fn new(at: u8, now: Instant, identity: &Identity) -> Option<Relay> {
+        let mut node = RouteNode::new(name(at as u64 + 1)?, true, now);
+        let whole = node.derive(None, Rules::new(Path::empty(), Prefixes::all()))?;
+        let scope = node.derive(Some(whole), Rules::new(Path::empty(), Prefixes::all()))?;
+        // The second relay's clients are mounted at `a`, and never see a hidden path. The third's always have one path.
+        let mut rules = Rules::new(Path::empty(), Prefixes::all());
+        if at == 1 {
+            rules.root = path(0);
+            rules.hidden = false;
+        } else if at == 2 {
+            rules.exact.insert(path(1));
+        }
+        let inner = node.derive(Some(scope), rules)?;
+        let mut names = Vec::new();
+        for about in 0..4 {
+            if let Some(name) = node.open(path(about), identity.clone()) {
+                names.push(name);
+            }
+        }
+        Some(Relay {
+            node,
+            whole,
+            scope,
+            inner,
+            names,
+            routes: Vec::new(),
+            ended: BTreeSet::new(),
+            known: BTreeSet::new(),
+            aboves: BTreeMap::new(),
+            dropped: BTreeSet::new(),
+            waiters: Vec::new(),
+            passes: Vec::new(),
+        })
+    }
+
+    /// Whether it has a route of its own for this path itself, hidden or not.
+    fn has(&self, about: u8) -> bool {
+        for (route, _) in self.routes.iter() {
+            if self.node.route(*route).map(|at| at.0) == Some(path(about)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether it has an announced route of its own for this path itself.
+    fn serves(&self, about: u8) -> bool {
+        for (route, is_announced) in self.routes.iter() {
+            if *is_announced && self.node.route(*route).map(|at| at.0) == Some(path(about)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn answer(&mut self, about: u8, asker: Option<PeerId>) -> Option<Answer> {
+        let name = self.names.get((about % 4) as usize)?;
+        Some(self.node.answer(name.id(), asker))
+    }
+
+    /// Wait with the ticket of a decision, or if `is_watching` with one for news of what was decided.
+    fn keep(&mut self, about: u8, asker: Option<PeerId>, decision: RouteDecision, answer: Answer, is_watching: bool) {
+        let ticket = match decision {
+            RouteDecision::Waiting(ticket) => ticket,
+            RouteDecision::Local(_)
+            | RouteDecision::Upstream { .. }
+            | RouteDecision::Ended
+            | RouteDecision::Unroutable(_)
+            | RouteDecision::Unauthorized => {
+                if !is_watching {
+                    return;
+                }
+                let Some(name) = self.names.get((about % 4) as usize) else { return };
+                self.node.watch(name.id(), asker)
+            }
+        };
+        self.waiters.push(Waiter { ticket, about, asker, answer, is_woken: false });
+    }
+
+    /// The paths that a request goes on from here to a peer for.
+    fn onward(&mut self) -> BTreeSet<u8> {
+        let mut ways = BTreeSet::new();
+        for about in 0..4 {
+            if let Some(Answer::Upstream(_, _)) = self.answer(about, None) {
+                ways.insert(about);
+            }
+        }
+        ways
+    }
+
+    /// A session closed.
+    fn close(&mut self, peer: PeerId, is_calm: bool) {
+        let was = self.onward();
+        self.node.disconnect(peer);
+        let is = self.onward();
+        for about in was {
+            if is_calm && !is.contains(&about) {
+                self.dropped.insert(about);
+            }
+        }
+    }
+
+    /// Whether one of its own routes covers this path more closely than `route`.
+    fn is_closer(&self, route: RouteId, about: u8) -> bool {
+        let mut closest = u64::MAX;
+        for (other, is_announced) in self.routes.iter() {
+            if *is_announced {
+                closest = min(closest, self.distance(*other, about));
+            }
+        }
+        closest < self.distance(route, about)
+    }
+
+    fn distance(&self, route: RouteId, about: u8) -> u64 {
+        let Some((at, _)) = self.node.route(route) else { return u64::MAX };
+        if !path(about).has_prefix(&at) {
+            return u64::MAX;
+        }
+        let above = self.aboves.get(&route.0).copied().unwrap_or(0);
+        above.saturating_add((path(about).depth() as u64).saturating_sub(at.depth() as u64))
+    }
+}
+
+impl World {
+    fn relay(&mut self, at: u8) -> Option<&mut Relay> {
+        self.relays.get_mut(at as usize)
+    }
+
+    fn step(&mut self, script: &mut Script<'_>) {
+        let op = script.byte();
+        let arg = script.byte();
+        let at = arg / 4 % RELAYS;
+        match op % 20 {
+            0 | 1 => {
+                self.has_lost = self.has_lost || op / 20 % 2 != 0;
+                self.publish(at, arg, op / 20 % 2 == 0);
+            }
+            2 => {
+                self.end_one();
+                self.route(at, arg / 16);
+            }
+            3 => {
+                self.end_one();
+                self.end(at, arg / 16);
+            }
+            4 => self.connect(at, arg),
+            5 => {
+                self.has_lost = true;
+                self.disconnect(arg);
+            }
+            6 => self.tell(arg),
+            7 => self.want(arg),
+            8 => self.join(at, arg),
+            9 => {
+                self.has_lost = true;
+                if op / 20 % 2 == 0 {
+                    self.leave(arg);
+                } else {
+                    self.attack(arg);
+                }
+            }
+            10 => {
+                self.has_lost = true;
+                self.narrow(at, arg, op / 20 % 2 == 0);
+            }
+            11 => {
+                self.has_lost = true;
+                self.revoke(at, arg);
+            }
+            12 | 13 => self.ask(at, arg, op / 20),
+            14 => self.permit(at, arg, op / 20 % 2 == 0),
+            15 => self.avoid(at, arg, op / 20),
+            16 => self.advance((arg as u64 + 1) * 25),
+            17 => {
+                for _ in 0..arg % 8 + 1 {
+                    self.carry(1);
+                }
+            }
+            18 => self.goaway(arg),
+            _ => if op / 20 % 2 == 0 {
+                self.retry(at, arg / 16);
+            } else {
+                self.rename(at);
+            },
+        }
+    }
+
+    // ---- The origin's own routes
+
+    fn publish(&mut self, at: u8, arg: u8, is_announced: bool) {
+        let identity = self.identity.clone();
+        let Some(relay) = self.relay(at) else { return };
+        if relay.routes.len() >= 8 {
+            return;
+        }
+        let filing = kixel_node::Filing::default();
+        let mut claim = claim((arg / 64) as u64);
+        // One of them stands for a broader route.
+        claim.item.above = (arg / 64 / 3) as u64;
+        let above = claim.item.above;
+        let route = relay.node.publish(relay.scope, &path(arg), identity, claim, filing);
+        if let Some(route) = route {
+            relay.aboves.insert(route.0, above);
+            if is_announced {
+                relay.node.announce(route);
+            }
+            relay.routes.push((route, is_announced));
+        }
+    }
+
+    fn route(&mut self, at: u8, arg: u8) {
+        let Some(relay) = self.relay(at) else { return };
+        let Some(at) = pick(arg / 2, relay.routes.len()) else { return };
+        let Some((route, is_announced)) = relay.routes.get_mut(at) else { return };
+        *is_announced = arg % 2 == 0;
+        if *is_announced {
+            relay.node.announce(*route);
+        } else {
+            relay.node.withdraw(*route);
+        }
+    }
+
+    fn end(&mut self, at: u8, arg: u8) {
+        let Some(relay) = self.relay(at) else { return };
+        let Some(at) = pick(arg, relay.routes.len()) else { return };
+        let (route, _) = relay.routes.swap_remove(at);
+        relay.node.end(route);
+    }
+
+    // ---- Sessions
+
+    fn connect(&mut self, at: u8, arg: u8) {
+        let other = if at < RELAYS - 1 { at + 1 } else { 0 };
+        for link in self.links.iter() {
+            if link.left.0 == at && link.right.0 == other && arg % 4 != 0 {
+                return;
+            }
+        }
+        if self.links.len() >= 5 {
+            return;
+        }
+        let cost = (arg % 4) as u64 + 1;
+        // Some relays are of the release before.
+        let reach = arg < 192;
+        let Some(left) = self.open(at, other, cost, reach) else { return };
+        let Some(right) = self.open(other, at, cost, reach) else {
+            if let Some(relay) = self.relay(at) {
+                relay.node.disconnect(left);
+            }
+            return;
+        };
+        self.links.push(Link {
+            left: (at, left),
+            right: (other, right),
+            reach,
+            to_left: VecDeque::new(),
+            to_right: VecDeque::new(),
+        });
+    }
+
+    fn open(&mut self, at: u8, other: u8, cost: u64, reach: bool) -> Option<PeerId> {
+        let role = Role::Routing(name(other as u64 + 1)?);
+        let relay = self.relay(at)?;
+        let grants = Grants { publish: relay.whole, subscribe: relay.whole };
+        relay.node.connect(port(cost, reach, role), grants).ok()
+    }
+
+    fn disconnect(&mut self, arg: u8) {
+        let Some(at) = pick(arg, self.links.len()) else { return };
+        let link = self.links.swap_remove(at);
+        self.hang_up(link);
+    }
+
+    fn hang_up(&mut self, link: Link) {
+        let is_calm = self.calm >= CALM;
+        for (at, peer) in [link.left, link.right] {
+            if let Some(relay) = self.relay(at) {
+                relay.close(peer, is_calm);
+            }
+        }
+    }
+
+    /// A publisher ends something, which every relay may hear of from now on.
+    fn end_one(&mut self) {
+        self.has_ended = true;
+        self.calm = 0;
+        for relay in self.relays.iter_mut() {
+            relay.dropped.clear();
+        }
+    }
+
+    fn join(&mut self, at: u8, arg: u8) {
+        if self.clients.len() >= 4 {
+            return;
+        }
+        let Some(relay) = self.relay(at) else { return };
+        let (publish, subscribe) = match arg % 4 {
+            0 => (relay.whole, relay.scope),
+            1 => (relay.scope, relay.inner),
+            2 => (relay.inner, relay.whole),
+            _ => (relay.inner, relay.inner),
+        };
+        let grants = Grants { publish, subscribe };
+        let role = if arg / 64 % 2 == 0 { Role::Endpoint } else { Role::Scoped(Vec::new()) };
+        let Ok(peer) = relay.node.connect(port(1, true, role), grants) else { return };
+        let mut sent = VecDeque::new();
+        // It asks for everything, by whatever name it has for that.
+        let mut add = Vec::new();
+        add.push(Path::empty());
+        let mut wants = BTreeSet::new();
+        wants.insert(Path::empty());
+        let edit = Edit { remove: Vec::new(), add };
+        let mut edits = VecDeque::new();
+        edits.push_back(edit.clone());
+        sent.push_back(Msg::Ask(edit));
+        self.clients.push(Client {
+            relay: at,
+            peer,
+            grants,
+            claims: BTreeMap::new(),
+            asked: BTreeSet::new(),
+            wants,
+            edits,
+            seen: BTreeSet::new(),
+            sent,
+            is_hostile: false,
+            is_closed: false,
+        });
+    }
+
+    fn leave(&mut self, arg: u8) {
+        if let Some(at) = pick(arg, self.clients.len()) {
+            self.close(at);
+        }
+    }
+
+    fn close(&mut self, at: usize) {
+        if at >= self.clients.len() {
+            return;
+        }
+        let client = self.clients.swap_remove(at);
+        let is_calm = self.calm >= CALM;
+        if let Some(relay) = self.relay(client.relay) {
+            relay.close(client.peer, is_calm);
+        }
+    }
+
+    /// A client says what it may not. That may close its session, and does nothing to any other.
+    fn attack(&mut self, arg: u8) {
+        let identity = self.identity.clone();
+        let Some(at) = pick(arg / 16, self.clients.len()) else { return };
+        let Some(client) = self.clients.get_mut(at) else { return };
+        client.is_hostile = true;
+        let mut paths = Vec::new();
+        // It never asked for this one.
+        if let Ok(path) = Path::new("e") {
+            paths.push(path);
+        }
+        client.sent.push_back(match arg / 4 % 4 {
+            0 => Msg::Edited,
+            1 => Msg::Synced(path(arg)),
+            // This one it may say, if it is asked for it and may serve it.
+            2 => {
+                let mut changes = Vec::new();
+                changes.push(((path(arg), identity), Change::Live(claim(0))));
+                Msg::Announce { changes }
+            }
+            _ => Msg::Ask(Edit { remove: paths, add: Vec::new() }),
+        });
+    }
+
+    /// A client publishes something, or lets go of it.
+    fn tell(&mut self, arg: u8) {
+        let identity = self.identity.clone();
+        let Some(at) = pick(arg / 16, self.clients.len()) else { return };
+        let Some(client) = self.clients.get_mut(at) else { return };
+        let broadcast = (path(arg), identity);
+        let mut is_end = false;
+        let mut is_loss = false;
+        let change = if client.claims.contains_key(&broadcast) {
+            client.claims.remove(&broadcast);
+            if arg / 4 % 2 == 0 {
+                is_end = true;
+                Change::Ended
+            } else {
+                is_loss = true;
+                Change::Lost
+            }
+        } else {
+            let mut claim = claim((arg / 4 % 4) as u64);
+            if let Some(id) = NodeId::new(client.peer.0.wrapping_add(100)) {
+                claim.chain.push(id);
+            }
+            client.claims.insert(broadcast.clone(), claim.clone());
+            Change::Live(claim)
+        };
+        if client.answers(&broadcast) {
+            let mut changes = Vec::new();
+            changes.push((broadcast, change));
+            client.sent.push_back(Msg::Announce { changes });
+        }
+        if is_end {
+            self.end_one();
+        }
+        self.has_lost = self.has_lost || is_loss;
+    }
+
+    /// A client asks for something else than it did.
+    fn want(&mut self, arg: u8) {
+        let Some(at) = pick(arg / 16, self.clients.len()) else { return };
+        let Some(client) = self.clients.get_mut(at) else { return };
+        let mut remove = Vec::new();
+        for path in client.wants.iter() {
+            remove.push(path.clone());
+        }
+        let mut add = Vec::new();
+        match arg % 4 {
+            0 => add.push(Path::empty()),
+            1 => {
+                add.push(path(1));
+                add.push(path(3));
+            }
+            // Below what some client claims, and may not serve all of.
+            2 => add.push(path(if arg / 4 % 2 == 0 { 3 } else { 2 })),
+            _ => {}
+        }
+        let edit = Edit { remove, add };
+        if edit.apply(&mut client.wants, false).is_ok() {
+            client.edits.push_back(edit.clone());
+            client.sent.push_back(Msg::Ask(edit));
+        }
+    }
+
+    fn goaway(&mut self, arg: u8) {
+        let Some(at) = pick(arg / 4, self.links.len()) else { return };
+        let Some(link) = self.links.get(at) else { return };
+        let (at, peer) = if arg % 2 == 0 { link.left } else { link.right };
+        if let Some(relay) = self.relay(at) {
+            if arg / 2 % 2 == 0 {
+                relay.node.goaway(peer);
+            } else {
+                relay.node.leave(peer);
+            }
+        }
+    }
+
+    /// Bring up to `most` messages of each session one step further.
+    fn carry(&mut self, most: usize) {
+        self.calm = self.calm.saturating_add(most);
+        for link in self.links.iter_mut() {
+            for _ in 0..most {
+                if let Some(relay) = self.relays.get_mut(link.left.0 as usize) {
+                    if let Some(msg) = relay.node.wire(link.left.1) {
+                        link.to_right.push_back(msg);
+                    }
+                    if let Some(msg) = link.to_left.pop_front() {
+                        let mut msgs = Vec::new();
+                        msgs.push(msg);
+                        if relay.node.recv(link.left.1, msgs).is_err() {
+                            self.faults |= BROKEN;
+                        }
+                    }
+                }
+                if let Some(relay) = self.relays.get_mut(link.right.0 as usize) {
+                    if let Some(msg) = relay.node.wire(link.right.1) {
+                        link.to_left.push_back(msg);
+                    }
+                    if let Some(msg) = link.to_right.pop_front() {
+                        let mut msgs = Vec::new();
+                        msgs.push(msg);
+                        if relay.node.recv(link.right.1, msgs).is_err() {
+                            self.faults |= BROKEN;
+                        }
+                    }
+                }
+            }
+        }
+        for client in self.clients.iter_mut() {
+            let Some(relay) = self.relays.get_mut(client.relay as usize) else { continue };
+            for _ in 0..most {
+                if let Some(msg) = client.sent.pop_front() {
+                    let mut ended = Vec::new();
+                    if let Msg::Announce { changes } = &msg {
+                        if let Some(mount) = relay.node.mount(client.grants.publish) {
+                            for ((shown, _), change) in changes {
+                                if let (Change::Ended, Some(at)) = (change, mount.absolute(shown)) {
+                                    ended.push(at);
+                                }
+                            }
+                        }
+                    }
+                    let mut served = Vec::new();
+                    for about in 0..4 {
+                        if ended.contains(&path(about)) {
+                            if let Some(Answer::Upstream(peer, _)) = relay.answer(about, None) {
+                                if peer == client.peer {
+                                    served.push(about);
+                                }
+                            }
+                        }
+                    }
+                    let mut ways = BTreeSet::new();
+                    if let Msg::Edited = &msg {
+                        ways = relay.onward();
+                    }
+                    let mut msgs = Vec::new();
+                    msgs.push(msg);
+                    let result = relay.node.recv(client.peer, msgs);
+                    if !ways.is_subset(&relay.onward()) {
+                        self.faults |= TAKEN;
+                    }
+                    for about in served {
+                        if let Some(Answer::Unroutable(_)) = relay.answer(about, None) {
+                            self.faults |= ENDED;
+                        }
+                    }
+                    if result.is_err() {
+                        if !client.is_hostile {
+                            self.faults |= BROKEN;
+                        }
+                        client.is_closed = true;
+                        break;
+                    }
+                }
+            }
+            self.faults |= read(relay, client);
+        }
+        for at in (0..self.clients.len()).rev() {
+            let is_closed = match self.clients.get(at) {
+                Some(client) => client.is_closed,
+                None => false,
+            };
+            if is_closed {
+                self.has_lost = true;
+                self.close(at);
+            }
+        }
+    }
+
+    // ---- Grants
+
+    fn narrow(&mut self, at: u8, arg: u8, is_inner: bool) {
+        let Some(relay) = self.relay(at) else { return };
+        let scope = if is_inner { relay.inner } else { relay.scope };
+        let was = relay.node.set_scope(scope, prefixes(arg / 16));
+        if was && relay.ended.contains(&scope.0) {
+            self.faults |= REVIVED;
+        }
+    }
+
+    fn revoke(&mut self, at: u8, arg: u8) {
+        // Rarely, since it is for good.
+        if arg / 16 > 3 {
+            return;
+        }
+        let Some(relay) = self.relay(at) else { return };
+        let scope = if arg % 2 == 0 { relay.inner } else { relay.scope };
+        relay.node.revoke_scope(scope);
+        relay.ended.insert(relay.inner.0);
+        relay.ended.insert(scope.0);
+    }
+
+    fn permit(&mut self, at: u8, arg: u8, is_kept: bool) {
+        let Some(relay) = self.relays.get_mut(at as usize) else { return };
+        if !is_kept {
+            if let Some(at) = pick(arg, relay.passes.len()) {
+                let Pass { permit, .. } = relay.passes.swap_remove(at);
+                relay.node.end_permit(permit);
+            }
+            return;
+        }
+        if relay.passes.len() >= 4 {
+            return;
+        }
+        let scope = if arg / 16 % 2 == 0 { relay.inner } else { relay.scope };
+        let Some(name) = relay.names.get((arg % 4) as usize) else { return };
+        let is_ended = relay.ended.contains(&scope.0);
+        if let Some(permit) = relay.node.permit(scope, name.id()) {
+            relay.passes.push(Pass { permit, scope, path: path(arg), is_revoked: false });
+            if is_ended {
+                self.faults |= REVIVED;
+            }
+        }
+    }
+
+    // ---- Requests
+
+    /// Who asks: the relay itself, one of its sessions, or one of its clients.
+    fn asker(&self, at: u8, arg: u8) -> Option<PeerId> {
+        let mut askers = Vec::new();
+        askers.push(None);
+        for link in self.links.iter() {
+            if link.left.0 == at {
+                askers.push(Some(link.left.1));
+            }
+            if link.right.0 == at {
+                askers.push(Some(link.right.1));
+            }
+        }
+        for client in self.clients.iter() {
+            if client.relay == at {
+                askers.push(Some(client.peer));
+            }
+        }
+        let which = pick(arg, askers.len())?;
+        askers.get(which).copied().unwrap_or(None)
+    }
+
+    fn ask(&mut self, at: u8, arg: u8, who: u8) {
+        let asker = self.asker(at, who);
+        self.begin(at, arg % 4, asker, arg / 16 % 2 == 0);
+    }
+
+    fn begin(&mut self, at: u8, about: u8, asker: Option<PeerId>, is_watching: bool) {
+        let Some(relay) = self.relays.get_mut(at as usize) else { return };
+        if relay.waiters.len() >= 6 {
+            return;
+        }
+        let Some(answer) = relay.answer(about, asker) else { return };
+        self.log.push(number(answer));
+        let Some(name) = relay.names.get(about as usize) else { return };
+        let decision = relay.node.decide(name.id(), asker);
+        relay.keep(about, asker, decision, answer, is_watching);
+    }
+
+    /// As a track bridge does once its ticket is woken.
+    fn retry(&mut self, at: u8, arg: u8) {
+        let Some(relay) = self.relays.get_mut(at as usize) else { return };
+        let Some(which) = pick(arg, relay.waiters.len()) else { return };
+        let Waiter { ticket, about, asker, .. } = relay.waiters.swap_remove(which);
+        let Some(answer) = relay.answer(about, asker) else {
+            relay.node.cancel(ticket);
+            return;
+        };
+        let decision = relay.node.retry(ticket);
+        let is_same = match &decision {
+            RouteDecision::Local(route) => answer == Answer::Local(*route),
+            RouteDecision::Upstream { peer, node } => answer == Answer::Upstream(*peer, *node),
+            RouteDecision::Waiting(_) => answer == Answer::Waiting,
+            RouteDecision::Ended => answer == Answer::Ended,
+            RouteDecision::Unroutable(loss) => answer == Answer::Unroutable(*loss),
+            RouteDecision::Unauthorized => answer == Answer::Unauthorized,
+        };
+        if !is_same {
+            self.faults |= STRANDED;
+        }
+        relay.keep(about, asker, decision, answer, false);
+    }
+
+    /// Let go of every name, and take them in another order. Whoever waits still does so for the same broadcast.
+    fn rename(&mut self, at: u8) {
+        let identity = self.identity.clone();
+        let Some(relay) = self.relays.get_mut(at as usize) else { return };
+        let names = std::mem::replace(&mut relay.names, Vec::new());
+        release_all(&mut relay.node, names);
+        relay.known.clear();
+        relay.dropped.clear();
+        let last = relay.node.open(path(3), identity.clone());
+        let third = relay.node.open(path(2), identity.clone());
+        let second = relay.node.open(path(1), identity.clone());
+        if let Some(name) = relay.node.open(path(0), identity) {
+            relay.names.push(name);
+        }
+        if let Some(name) = second {
+            relay.names.push(name);
+        }
+        if let Some(name) = third {
+            relay.names.push(name);
+        }
+        if let Some(name) = last {
+            relay.names.push(name);
+        }
+    }
+
+    fn avoid(&mut self, at: u8, arg: u8, how: u8) {
+        let mut askers = Vec::new();
+        for link in self.links.iter() {
+            for (here, peer) in [link.left, link.right] {
+                if here == at && !link.reach {
+                    askers.push(peer);
+                }
+            }
+        }
+        let Some(relay) = self.relays.get_mut(at as usize) else { return };
+        let Some(Answer::Upstream(peer, _)) = relay.answer(arg, None) else { return };
+        let Some(name) = relay.names.get((arg % 4) as usize) else { return };
+        let name = name.id();
+        let ttl = core::time::Duration::from_millis((arg as u64 + 1) * 20);
+        match how % 3 {
+            0 => relay.node.penalize(peer, name, ttl),
+            1 => {
+                let mut ways = Vec::new();
+                for asker in askers {
+                    if let Answer::Upstream(_, _) = relay.node.answer(name, Some(asker)) {
+                        ways.push(asker);
+                    }
+                }
+                relay.node.refused(peer, name);
+                if let Answer::Upstream(again, _) = relay.node.answer(name, None) {
+                    if again == peer {
+                        self.faults |= WORSE;
+                    }
+                }
+                // A relay that isn't told of the refusal may have another way, so it isn't kept waiting for this one.
+                for asker in ways {
+                    if relay.node.answer(name, Some(asker)) == Answer::Waiting {
+                        self.faults |= STRANDED;
+                    }
+                }
+            }
+            _ => relay.node.forgive(peer, name),
+        }
+    }
+
+    // ---- Time
+
+    fn advance(&mut self, millis: u64) {
+        self.now = self.now.saturating_add(millis);
+        let now = Instant::from_nanos(self.now.saturating_mul(1_000_000));
+        for relay in self.relays.iter_mut() {
+            relay.node.timeout(now);
+        }
+    }
+
+    // ---- What has to hold
+
+    /// Take what each relay says that happened.
+    fn events(&mut self) {
+        for at in 0..RELAYS {
+            for _ in 0..u64::MAX {
+                let Some(relay) = self.relays.get_mut(at as usize) else { break };
+                let Some(event) = relay.node.event() else { break };
+                match event {
+                    Event::Woken(id) => {
+                        self.log.push(id.wrapping_mul(8).wrapping_add(1));
+                        for waiter in relay.waiters.iter_mut() {
+                            if waiter.ticket.id() == id {
+                                waiter.is_woken = true;
+                            }
+                        }
+                    }
+                    Event::Revoked(id) => {
+                        self.log.push(id.wrapping_mul(8).wrapping_add(2));
+                        for pass in relay.passes.iter_mut() {
+                            if pass.permit.id() == id {
+                                pass.is_revoked = true;
+                            }
+                        }
+                    }
+                    Event::RouteEnded(route) => {
+                        self.log.push(route.0.wrapping_mul(8).wrapping_add(3));
+                        let mut kept = Vec::new();
+                        for it in relay.routes.iter() {
+                            if it.0 != route {
+                                kept.push(*it);
+                            }
+                        }
+                        relay.routes = kept;
+                    }
+                    // The scope of the relays' own sessions never changes.
+                    Event::Close(_) => self.faults |= BROKEN,
+                }
+            }
+        }
+    }
+
+    fn audit(&mut self) {
+        self.events();
+        for client in self.clients.iter_mut() {
+            if let Some(relay) = self.relays.get_mut(client.relay as usize) {
+                self.faults |= read(relay, client);
+            }
+        }
+        for relay in self.relays.iter_mut() {
+            for pass in relay.passes.iter() {
+                let is_active = relay.node.is_active(&pass.permit);
+                let is_allowed = match relay.node.view(pass.scope) {
+                    Some(view) => view.allows(&pass.path),
+                    None => false,
+                };
+                if is_active == pass.is_revoked || (is_active && !is_allowed) {
+                    self.faults |= PERMIT;
+                }
+            }
+            for name in relay.names.iter() {
+                let Answer::Upstream(peer, _) = relay.node.answer(name.id(), None) else { continue };
+                for other in relay.node.alternates(name.id(), PeerId(0)) {
+                    if !relay.node.is_penalized(other, name.id()) {
+                        if other != peer {
+                            self.faults |= WORSE;
+                        }
+                        break;
+                    }
+                }
+            }
+            let view = relay.node.view(relay.scope);
+            for about in 0..4 {
+                let is_allowed = match &view {
+                    Some(view) => view.allows(&path(about)),
+                    None => false,
+                };
+                match relay.answer(about, None) {
+                    Some(Answer::Local(route)) => {
+                        if !is_allowed || !relay.routes.contains(&(route, true)) {
+                            self.faults |= LEAKED;
+                        }
+                        if relay.is_closer(route, about) {
+                            self.faults |= WORSE;
+                        }
+                    }
+                    Some(Answer::Upstream(_, _) | Answer::Waiting) => {}
+                    // Whoever asks for a hidden route waits for it.
+                    Some(Answer::Unroutable(Loss::Unknown)) => if is_allowed && relay.has(about) {
+                        self.faults |= DEAD_END;
+                    },
+                    _ => if is_allowed && relay.serves(about) {
+                        self.faults |= DEAD_END;
+                    },
+                }
+            }
+            for waiter in relay.waiters.iter() {
+                let Some(name) = relay.names.get((waiter.about % 4) as usize) else { continue };
+                if !waiter.is_woken && relay.node.answer(name.id(), waiter.asker) != waiter.answer {
+                    self.faults |= STRANDED;
+                }
+            }
+        }
+        for client in self.clients.iter() {
+            let Some(relay) = self.relays.get_mut(client.relay as usize) else { continue };
+            let (Some(view), Some(mount)) = (relay.node.view(client.grants.subscribe), relay.node.mount(client.grants.subscribe))
+            else {
+                if !client.seen.is_empty() {
+                    self.faults |= LEAKED;
+                }
+                continue;
+            };
+            for about in 0..4 {
+                let is_refused = relay.answer(about, Some(client.peer)) == Some(Answer::Unauthorized);
+                if is_refused == view.allows(&super::script::path(about)) {
+                    self.faults |= LEAKED;
+                }
+            }
+            for (shown, _) in client.seen.iter() {
+                let Some(path) = mount.absolute(shown) else { continue };
+                if !view.allows(&path) {
+                    self.faults |= LEAKED;
+                }
+            }
+        }
+        for at in 0..RELAYS {
+            for about in 0..4 {
+                for which in 0..4 {
+                    let asker = self.asker(at, which);
+                    let Some(relay) = self.relays.get_mut(at as usize) else { continue };
+                    let Some(answer) = relay.answer(about, asker) else { continue };
+                    let Answer::Upstream(peer, _) = answer else { continue };
+                    let is_closed = relay.node.scope_of(peer, route_node::Access::Publish).is_none();
+                    if !is_closed && !relay.node.allows(peer, route_node::Access::Publish, &path(about)) {
+                        self.faults |= LEAKED;
+                    }
+                    let far = self.far(at, peer);
+                    let is_back = match asker {
+                        Some(asker) => asker == peer || (far.is_some() && self.far(at, asker) == far),
+                        None => false,
+                    };
+                    if is_closed || is_back {
+                        self.faults |= BACKWARD;
+                    }
+                }
+                let Some(relay) = self.relays.get_mut(at as usize) else { continue };
+                match relay.answer(about, None) {
+                    Some(Answer::Local(_) | Answer::Upstream(_, _)) => {
+                        relay.known.insert(about);
+                        relay.dropped.remove(&about);
+                    }
+                    Some(Answer::Ended | Answer::Unroutable(Loss::Unknown)) if relay.dropped.contains(&about) => {
+                        self.faults |= ENDED;
+                    }
+                    Some(Answer::Ended) if !self.has_ended => self.faults |= ENDED,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The relay at the other end of a session, if there is one.
+    fn far(&self, at: u8, peer: PeerId) -> Option<u8> {
+        for link in self.links.iter() {
+            if link.left == (at, peer) {
+                return Some(link.right.0);
+            }
+            if link.right == (at, peer) {
+                return Some(link.left.0);
+            }
+        }
+        None
+    }
+
+    /// Let everything arrive, and every timer run out. All has to reach what serves it then.
+    fn quiet(&mut self) {
+        let mut late = Vec::new();
+        for round in 0..12 {
+            for _ in 0..24 {
+                self.carry(4);
+            }
+            // No refusal lasts three seconds.
+            if round == 6 {
+                for at in 0..RELAYS {
+                    for about in 0..4 {
+                        let Some(relay) = self.relays.get_mut(at as usize) else { continue };
+                        if relay.answer(about, None) == Some(Answer::Waiting) {
+                            late.push((at, about));
+                        }
+                    }
+                }
+            }
+            // Past the debounce, and then past every penalty.
+            self.advance(if round == 6 { 700_000 } else { 500 });
+        }
+        self.audit();
+        for (at, about) in late {
+            let Some(relay) = self.relays.get_mut(at as usize) else { continue };
+            if relay.answer(about, None) != Some(Answer::Waiting) {
+                self.faults |= STRANDED;
+            }
+        }
+        self.meet();
+        for at in 0..RELAYS {
+            for about in 0..4 {
+                self.reach(at, about);
+                let Some(relay) = self.relays.get_mut(at as usize) else { continue };
+                if let Some(Answer::Unroutable(_)) = relay.answer(about, None) {
+                    if relay.known.contains(&about) && !self.has_lost && !self.is_barred(about) {
+                        self.faults |= ENDED;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether each client has a way for what it serves, and holds just what it asks for and may see.
+    fn meet(&mut self) {
+        for client in self.clients.iter() {
+            let Some(relay) = self.relays.get_mut(client.relay as usize) else { continue };
+            if client.is_hostile {
+                continue;
+            }
+            let listing = relay.node.snapshot();
+            let mut near = BTreeSet::new();
+            if let Some(view) = relay.node.view(client.grants.subscribe) {
+                for (path, identity, _) in listing.seen(&view) {
+                    near.insert((path, identity));
+                }
+            }
+            for claim in near.iter() {
+                let mut is_wanted = false;
+                for prefix in client.wants.iter() {
+                    is_wanted = is_wanted || claim.0.has_prefix(prefix);
+                }
+                if is_wanted && !client.seen.contains(claim) && !client.serves(relay, claim) {
+                    self.faults |= UNKNOWN;
+                }
+            }
+            // One that covers all that the client may see of a prefix is told as a claim of that part. `audit` checks that it
+            // may.
+            if let Some(mount) = relay.node.mount(client.grants.subscribe) {
+                for (shown, identity) in client.seen.iter() {
+                    let Some(at) = mount.absolute(shown) else { continue };
+                    let mut is_near = false;
+                    for ((path, other), _) in listing.claims().iter() {
+                        is_near = is_near || (at.has_prefix(path) && identity == other);
+                    }
+                    if !is_near {
+                        self.faults |= UNKNOWN;
+                    }
+                }
+            }
+            let grant = client.grants.publish;
+            let (Some(view), Some(mount)) = (relay.node.view(grant), relay.node.mount(grant)) else { continue };
+            for (shown, _) in client.claims.keys() {
+                let Some(at) = mount.absolute(shown) else { continue };
+                for about in 0..4 {
+                    if path(about) != at || !view.allows(&at) {
+                        continue;
+                    }
+                    match relay.answer(about, None) {
+                        Some(Answer::Local(_) | Answer::Upstream(_, _)) => {}
+                        _ => self.faults |= UNKNOWN,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a client that claims more than it may serve hides whoever else serves this path.
+    fn is_barred(&self, about: u8) -> bool {
+        for client in self.clients.iter() {
+            let Some(relay) = self.relays.get(client.relay as usize) else { continue };
+            let grant = client.grants.publish;
+            let (Some(view), Some(mount)) = (relay.node.view(grant), relay.node.mount(grant)) else { continue };
+            if view.allows(&path(about)) {
+                continue;
+            }
+            if client.is_hostile {
+                return true;
+            }
+            for (shown, _) in client.claims.keys() {
+                let Some(at) = mount.absolute(shown) else { continue };
+                if path(about).has_prefix(&at) && view.allows(&at) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Follow a request from the relay `from` to who serves it.
+    fn reach(&mut self, from: u8, about: u8) {
+        if self.is_barred(about) {
+            return;
+        }
+        let Some(me) = NodeId::new(from as u64 + 1) else { return };
+        let mut at = from;
+        let mut asker = None;
+        let mut crossed = Vec::new();
+        crossed.push(me);
+        for _ in 0..RELAYS as usize + 1 {
+            let Some(relay) = self.relays.get_mut(at as usize) else { return };
+            let Some(answer) = relay.answer(about, asker) else { return };
+            if crossed.len() == 1 {
+                self.log.push(number(answer));
+            }
+            let peer = match answer {
+                Answer::Local(_) => return,
+                Answer::Upstream(peer, _) => peer,
+                _ => {
+                    if crossed.len() > 1 {
+                        self.faults |= UNREACHED;
+                    } else if self.is_served(from, about) {
+                        self.faults |= UNKNOWN;
+                    }
+                    return;
+                }
+            };
+            let mut next = None;
+            for link in self.links.iter() {
+                if link.left == (at, peer) {
+                    next = Some(link.right);
+                }
+                if link.right == (at, peer) {
+                    next = Some(link.left);
+                }
+            }
+            // A client serves what it said that it has.
+            let Some((onward, back)) = next else {
+                for client in self.clients.iter() {
+                    if client.relay == at && client.peer == peer && client.claims.is_empty() && !client.is_hostile {
+                        self.faults |= UNREACHED;
+                    }
+                }
+                return;
+            };
+            // What comes back along it names each relay once.
+            let Some(sender) = NodeId::new(at as u64 + 1) else { return };
+            let Some(receiver) = NodeId::new(onward as u64 + 1) else { return };
+            match RelayPath::through(crossed, sender, receiver) {
+                Ok(path) => crossed = path.relays().to_vec(),
+                Err(_) => {
+                    self.faults |= UNREACHED;
+                    return;
+                }
+            }
+            at = onward;
+            asker = Some(back);
+        }
+        self.faults |= UNREACHED;
+    }
+
+    /// Whether a relay that sessions lead to from here serves it itself.
+    fn is_served(&mut self, from: u8, about: u8) -> bool {
+        let mut near = BTreeSet::new();
+        near.insert(from);
+        for _ in 0..RELAYS {
+            for link in self.links.iter() {
+                if near.contains(&link.left.0) || near.contains(&link.right.0) {
+                    near.insert(link.left.0);
+                    near.insert(link.right.0);
+                }
+            }
+        }
+        for at in near {
+            let Some(relay) = self.relays.get_mut(at as usize) else { continue };
+            if let Some(Answer::Local(_)) = relay.answer(about, None) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Let go of everything. Nothing is left of it.
+    fn finish(self) -> (u64, Vec<u64>) {
+        let World { mut relays, links, clients, mut faults, mut log, .. } = self;
+        for link in links {
+            for (at, peer) in [link.left, link.right] {
+                if let Some(relay) = relays.get_mut(at as usize) {
+                    relay.node.disconnect(peer);
+                }
+            }
+        }
+        for client in clients {
+            if let Some(relay) = relays.get_mut(client.relay as usize) {
+                relay.node.disconnect(client.peer);
+            }
+        }
+        for relay in relays.iter() {
+            if relay.node.usage().penalties != 0 {
+                faults |= LEFT;
+            }
+        }
+        for left in close_all(relays) {
+            log.push(left);
+            if left != 0 {
+                faults |= LEFT;
+            }
+        }
+        (faults, log)
+    }
+}
+
+/// How much is left in each relay, the last one first.
+fn close_all(mut relays: Vec<Relay>) -> Vec<u64> {
+    let mut left = Vec::new();
+    'relays: while let Some(relay) = relays.pop() {
+        left.push(close(relay));
+    }
+    relays.destroy_empty();
+    left
+}
+
+/// Let go of all that a relay holds. How much is left in it.
+fn close(relay: Relay) -> u64 {
+    let Relay { mut node, names, routes, waiters, passes, .. } = relay;
+    cancel_all(&mut node, waiters);
+    end_all(&mut node, passes);
+    for (route, _) in routes {
+        node.end(route);
+    }
+    release_all(&mut node, names);
+    node.usage().total() as u64
+}
+
+pub fn cancel_all(node: &mut RouteNode, mut waiters: Vec<Waiter>) {
+    'waiters: while let Some(Waiter { ticket, .. }) = waiters.pop() {
+        node.cancel(ticket);
+    }
+    waiters.destroy_empty();
+}
+
+fn end_all(node: &mut RouteNode, mut passes: Vec<Pass>) {
+    'passes: while let Some(Pass { permit, .. }) = passes.pop() {
+        node.end_permit(permit);
+    }
+    passes.destroy_empty();
+}
+
+pub fn release_all(node: &mut RouteNode, mut names: Vec<BroadcastRef>) {
+    'names: while let Some(name) = names.pop() {
+        node.release(name);
+    }
+    names.destroy_empty();
+}
+
+impl Client {
+    /// Whether it serves `claim` itself or a broader one, which may be why it isn't told of it. Its two grants may name that
+    /// differently.
+    fn serves(&self, relay: &Relay, claim: &Broadcast) -> bool {
+        let Some(publishes) = relay.node.mount(self.grants.publish) else { return false };
+        let Some(subscribes) = relay.node.mount(self.grants.subscribe) else { return false };
+        for (path, identity) in self.claims.keys() {
+            let Some(path) = publishes.absolute(path) else { continue };
+            let Some(path) = subscribes.shown(&path) else { continue };
+            if claim.0.has_prefix(&path) && *identity == claim.1 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether it is asked for `broadcast`.
+    fn answers(&self, broadcast: &Broadcast) -> bool {
+        for prefix in self.asked.iter() {
+            if broadcast.0.has_prefix(prefix) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The client takes in all that the relay has for it. What it was told of has to have a way or a ticket then.
+fn read(relay: &mut Relay, client: &mut Client) -> u64 {
+    for _ in 0..PATIENCE {
+        let Some(msg) = relay.node.wire(client.peer) else { break };
+        match msg {
+            Msg::Ask(edit) => {
+                client.sent.push_back(Msg::Edited);
+                if edit.apply(&mut client.asked, false).is_err() {
+                    return BROKEN;
+                }
+                let mut changes = Vec::new();
+                for (broadcast, claim) in client.claims.iter() {
+                    if client.answers(broadcast) {
+                        changes.push((broadcast.clone(), Change::Live(claim.clone())));
+                    }
+                }
+                if !changes.is_empty() {
+                    client.sent.push_back(Msg::Announce { changes });
+                }
+                for prefix in edit.add {
+                    client.sent.push_back(Msg::Synced(prefix));
+                }
+            }
+            Msg::Announce { changes } => {
+                for (broadcast, change) in changes {
+                    match change {
+                        Change::Live(_) => {
+                            client.seen.insert(broadcast);
+                        }
+                        Change::Ended | Change::Lost => {
+                            client.seen.remove(&broadcast);
+                        }
+                    }
+                }
+            }
+            Msg::Edited => {
+                let Some(edit) = client.edits.pop_front() else { return BROKEN };
+                let mut kept = BTreeSet::new();
+                for claim in client.seen.iter() {
+                    let mut is_dropped = false;
+                    for prefix in edit.remove.iter() {
+                        is_dropped = is_dropped || claim.0.has_prefix(prefix);
+                    }
+                    if !is_dropped {
+                        kept.insert(claim.clone());
+                    }
+                }
+                client.seen = kept;
+            }
+            _ => {}
+        }
+    }
+    let mut faults = 0;
+    for (shown, _) in client.seen.iter() {
+        if is_dead_end(relay, client, shown) {
+            faults |= DEAD_END;
+        }
+    }
+    faults
+}
+
+/// Whether a request of the client for what it calls `shown` has neither a way nor a ticket.
+fn is_dead_end(relay: &mut Relay, client: &Client, shown: &Path) -> bool {
+    let Some(mount) = relay.node.mount(client.grants.subscribe) else { return true };
+    let Some(at) = mount.absolute(shown) else { return true };
+    for about in 0..4 {
+        if path(about) == at {
+            return match relay.answer(about, Some(client.peer)) {
+                Some(Answer::Local(_) | Answer::Upstream(_, _) | Answer::Waiting) => false,
+                _ => true,
+            };
+        }
+    }
+    false
+}
+
+/// One of `count`, if there are any.
+pub fn pick(arg: u8, count: usize) -> Option<usize>
+    ensures { (at : _) → result ≡ Some at → at < count }
+{
+    if count == 0 { None } else { Some(arg as usize % count) }
+}
+
+/// Runs a script. What didn't hold, and all that was seen. Then lets the relays settle if `settles`, which takes more steps
+/// than Rattle's interpreter allows.
+pub fn run(bytes: &[u8], settles: bool) -> (u64, Vec<u64>) {
+    let mut script = Script::new(bytes);
+    let Some(identity) = identity() else { return (BROKEN, Vec::new()) };
+    let now = Instant::from_nanos(0);
+    let mut relays = Vec::new();
+    for at in 0..RELAYS {
+        if let Some(relay) = Relay::new(at, now, &identity) {
+            relays.push(relay);
+        }
+    }
+    let mut world = World {
+        now: 0,
+        relays,
+        links: Vec::new(),
+        clients: Vec::new(),
+        identity,
+        has_ended: false,
+        has_lost: false,
+        calm: CALM,
+        faults: 0,
+        log: Vec::new(),
+    };
+    for _ in 0..bytes.len() / 2 {
+        world.step(&mut script);
+        world.audit();
+    }
+    if settles {
+        world.quiet();
+    }
+    world.finish()
+}

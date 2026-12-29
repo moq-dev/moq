@@ -11,7 +11,7 @@ use crate::consumer::{MoqBroadcastConsumer, MoqFetchGroupOptions, MoqGroupConsum
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
 use crate::ffi::{Poisonable, Polled};
-use crate::producer::{Child, Children, MoqBroadcastProducer, MoqTrackRequest};
+use crate::producer::{Child, Hold, MoqBroadcastProducer, MoqTrackRequest, Owner};
 
 /// A width and height in pixels.
 #[derive(Clone, uniffi::Record)]
@@ -134,11 +134,15 @@ pub struct MoqCatalog {
 	pub rotation: Option<f64>,
 	/// Whether to flip horizontally after rotation, when specified.
 	pub flip: Option<bool>,
-	/// Untyped application catalog sections, keyed by section name, each value a JSON string.
-	/// These are the top-level catalog keys beyond `video`/`audio`, carried through verbatim
-	/// (parse the JSON yourself). Set them on the publish side with
+	/// Application extensions only, keyed by section name, each value a JSON string.
+	/// Republish these with
 	/// [`set_section`](MoqMediaCatalogProducer::set_section).
 	pub sections: HashMap<String, String>,
+	/// Read-only standard sections as JSON strings, present only when non-empty:
+	/// `text`, `thumbnail`, `sync`, `json`, `binary`, `stats`, `echo`, and `include`.
+	/// Dedicated producers such as [`MoqJsonSnapshotProducer`](crate::json::MoqJsonSnapshotProducer)
+	/// and [`MoqJsonStreamProducer`](crate::json::MoqJsonStreamProducer) publish these.
+	pub standard_sections: HashMap<String, String>,
 	/// When this catalog takes effect on the broadcast's media timeline: it describes media at
 	/// and after this timestamp. On a scale-less catalog track this is the
 	/// [unscaled](MoqTimestamp::unscaled) group key, and the catalog applies on arrival.
@@ -177,6 +181,10 @@ pub struct MoqVideo {
 	pub preference: i32,
 	/// The frame rate in frames per second, when specified.
 	pub framerate: Option<f64>,
+	/// The publisher's worst-case delay between a frame being ready and its flush, which
+	/// floors an estimated playout delay. Absent means frames flush at once.
+	#[uniffi(default = None)]
+	pub jitter: Option<std::time::Duration>,
 	/// The framing used to carry this rendition.
 	pub container: MoqContainer,
 }
@@ -208,6 +216,12 @@ pub struct MoqAudio {
 	/// Whether this rendition may be selected; when false, no frames are coming.
 	#[uniffi(default = true)]
 	pub enabled: bool,
+	/// Whether this rendition may be selected automatically. Explicit viewers may still select it.
+	#[uniffi(default = true)]
+	pub autoselect: bool,
+	/// Higher values are preferred after explicit viewer track or language choices.
+	#[uniffi(default = 0)]
+	pub preference: i32,
 	/// The framing used to carry this rendition.
 	pub container: MoqContainer,
 	/// The publisher's worst-case delay between a frame being ready and its flush, which
@@ -562,7 +576,7 @@ impl MoqMediaProducer {
 /// Shares one source's timestamp offset across containers without keeping its broadcast open.
 #[derive(uniffi::Object)]
 pub struct MoqMediaTimebase {
-	broadcast: Weak<MoqBroadcastProducer>,
+	owner: Weak<Owner>,
 	// Stable identity even when a Rust caller unwraps the outer Arc and moves the handle.
 	key: Arc<()>,
 }
@@ -573,7 +587,7 @@ impl MoqMediaTimebase {
 	#[uniffi::constructor]
 	pub fn new(broadcast: Arc<MoqBroadcastProducer>) -> Result<Arc<Self>, MoqError> {
 		let handle = Arc::new(Self {
-			broadcast: Arc::downgrade(&broadcast),
+			owner: Arc::downgrade(&broadcast.owner),
 			key: Arc::new(()),
 		});
 		broadcast.with_state(|state| {
@@ -589,8 +603,8 @@ impl MoqMediaTimebase {
 	/// collector. Existing imports keep their offset, a later import naming it fails with
 	/// `Closed`, and closing again is a no-op.
 	pub fn close(&self) {
-		if let Some(broadcast) = self.broadcast.upgrade()
-			&& let Some(state) = broadcast.state.lock().recover().open()
+		if let Some(owner) = self.owner.upgrade()
+			&& let Some(state) = owner.state.lock().recover().open()
 		{
 			state.timebases.remove(&(Arc::as_ptr(&self.key) as usize));
 		}
@@ -604,7 +618,7 @@ impl MoqMediaTimebase {
 		broadcast: &MoqBroadcastProducer,
 		state: &crate::producer::BroadcastProducer,
 	) -> Result<moq_mux::catalog::Timebase<Extra>, MoqError> {
-		if !std::ptr::eq(self.broadcast.as_ptr(), broadcast) {
+		if !std::ptr::eq(self.owner.as_ptr(), &*broadcast.owner) {
 			return Err(MoqError::Codec {
 				reason: "timebase belongs to another broadcast".into(),
 			});
@@ -676,20 +690,32 @@ impl MoqVideoInit {
 }
 
 pub(crate) fn convert_catalog(
-	catalog: &moq_mux::catalog::hang::Catalog<moq_mux::catalog::hang::Extra>,
+	mut catalog: hang::Catalog<Extra>,
 	at: moq_net::Timestamp,
-) -> MoqCatalog {
-	let video = catalog
-		.video
+) -> Result<MoqCatalog, MoqError> {
+	// Leave only the other standard sections for Hang's serializer. It owns both
+	// the omission of empty sections and the version tags on individual entries.
+	let video_section = std::mem::take(&mut catalog.video);
+	let audio_section = std::mem::take(&mut catalog.audio);
+	let ext = std::mem::take(&mut catalog.ext);
+	let serde_json::Value::Object(standard) = serde_json::to_value(catalog)? else {
+		unreachable!("a Hang catalog serializes as an object");
+	};
+	let standard_sections = standard
+		.into_iter()
+		.map(|(name, value)| (name, value.to_string()))
+		.collect();
+
+	let video = video_section
 		.renditions
-		.iter()
+		.into_iter()
 		.filter_map(|(name, config)| {
 			Some((
-				name.clone(),
+				name,
 				MoqVideo {
-					label: config.label.clone(),
+					label: config.label,
 					broadcast: config.broadcast.as_ref().map(|path| path.as_str().to_string()),
-					track: config.track.clone(),
+					track: config.track,
 					codec: config.codec.to_string(),
 					description: config.description.as_ref().map(|d| d.to_vec()),
 					coded: match (config.coded_width, config.coded_height) {
@@ -704,29 +730,31 @@ pub(crate) fn convert_catalog(
 					enabled: config.enabled,
 					preference: config.preference,
 					framerate: config.framerate,
+					jitter: config.jitter.map(crate::ffi::duration),
 					container: MoqContainer::from_catalog(&config.container)?,
 				},
 			))
 		})
 		.collect();
 
-	let audio = catalog
-		.audio
+	let audio = audio_section
 		.renditions
-		.iter()
+		.into_iter()
 		.filter_map(|(name, config)| {
 			Some((
-				name.clone(),
+				name,
 				MoqAudio {
-					label: config.label.clone(),
+					label: config.label,
 					broadcast: config.broadcast.as_ref().map(|path| path.as_str().to_string()),
-					track: config.track.clone(),
+					track: config.track,
 					codec: config.codec.to_string(),
 					description: config.description.as_ref().map(|d| d.to_vec()),
 					sample_rate: config.sample_rate,
 					channel_count: config.channel_count,
 					bitrate: config.bitrate,
 					enabled: config.enabled,
+					autoselect: config.autoselect,
+					preference: config.preference,
 					container: MoqContainer::from_catalog(&config.container)?,
 					jitter: config.jitter.map(crate::ffi::duration),
 					warmup: config.warmup.map(crate::ffi::duration),
@@ -735,26 +763,26 @@ pub(crate) fn convert_catalog(
 		})
 		.collect();
 
-	let display = catalog.video.display.as_ref().map(|d| MoqDimensions {
+	let display = video_section.display.map(|d| MoqDimensions {
 		width: d.width,
 		height: d.height,
 	});
 
-	let sections = catalog
-		.ext
+	let sections = ext
 		.iter()
 		.map(|(name, value)| (name.clone(), value.to_string()))
 		.collect();
 
-	MoqCatalog {
+	Ok(MoqCatalog {
 		video,
 		audio,
 		display,
-		rotation: catalog.video.rotation,
-		flip: catalog.video.flip,
+		rotation: video_section.rotation,
+		flip: video_section.flip,
 		sections,
+		standard_sections,
 		timestamp: at.into(),
-	}
+	})
 }
 
 #[cfg(test)]
@@ -774,7 +802,7 @@ mod test {
 
 		fn wake_by_ref(self: &Arc<Self>) {
 			// `try_lock`, so a regression fails the test rather than deadlocking it.
-			let free = self.broadcast.state.try_lock().is_ok();
+			let free = self.broadcast.owner.state.try_lock().is_ok();
 			if free {
 				let _ = self.broadcast.with_state(|state| Ok(state.catalog.snapshot()));
 			}
@@ -899,7 +927,7 @@ mod test {
 			video.preference = preference;
 			catalog.video.renditions.insert(preference.to_string(), video);
 		}
-		let converted = convert_catalog(&catalog, moq_net::Timestamp::ZERO);
+		let converted = convert_catalog(catalog.clone(), moq_net::Timestamp::ZERO).unwrap();
 		for (id, video) in &catalog.video.renditions {
 			assert_eq!(converted.video[id].preference, video.preference);
 		}
@@ -917,7 +945,8 @@ mod test {
 		audio.enabled = false;
 		catalog.audio.renditions.insert("audio".to_string(), audio);
 
-		let converted = convert_catalog(&catalog, moq_net::Timestamp::ZERO);
+		let converted = convert_catalog(catalog, moq_net::Timestamp::ZERO).unwrap();
+		assert!(converted.standard_sections.is_empty());
 		assert!(converted.video["active"].enabled);
 		assert!(!converted.video["video"].enabled);
 		assert!(!converted.audio["audio"].enabled);
@@ -940,7 +969,7 @@ mod test {
 		audio.broadcast = Some(moq_net::path::Relative::new("../elsewhere").unwrap());
 		catalog.audio.renditions.insert("audio".to_string(), audio);
 
-		let converted = convert_catalog(&catalog, moq_net::Timestamp::ZERO);
+		let converted = convert_catalog(catalog, moq_net::Timestamp::ZERO).unwrap();
 		// `path::Relative` strips redundant `.` segments on creation, so the reference crosses as
 		// the normalized form the catalog itself holds. It round-trips: rebuilding a
 		// `path::Relative` from it is a no-op.
@@ -960,7 +989,7 @@ mod test {
 		audio.label = Some("English".to_string());
 		catalog.audio.renditions.insert("audio".to_string(), audio);
 
-		let converted = convert_catalog(&catalog, moq_net::Timestamp::ZERO);
+		let converted = convert_catalog(catalog, moq_net::Timestamp::ZERO).unwrap();
 		assert_eq!(converted.video["video"].label.as_deref(), Some("Main camera"));
 		assert_eq!(converted.audio["audio"].label.as_deref(), Some("English"));
 	}
@@ -986,48 +1015,46 @@ impl MoqMediaTarget {
 	/// calls then report a failed import.
 	fn import<R>(
 		self,
+		owner: &Arc<Owner>,
 		broadcast: &moq_net::broadcast::Producer,
 		suffix: &str,
 		import: impl FnOnce(moq_net::track::Request) -> Result<R, MoqError>,
 	) -> Result<R, MoqError> {
 		match self {
 			Self::Named { name } => import(reserve_track(broadcast, name, suffix)?),
-			Self::Requested { request } => request.answer(import),
+			Self::Requested { request } => request.answer_in(owner, import),
 		}
 	}
 }
 
-/// Updates a broadcast's catalog without keeping the broadcast open.
+/// Updates a broadcast's catalog, keeping the broadcast live while held as its track producers do.
 #[derive(uniffi::Object)]
 pub struct MoqMediaCatalogProducer {
-	broadcast: Weak<MoqBroadcastProducer>,
+	owner: Arc<Owner>,
 }
 
 impl MoqMediaCatalogProducer {
-	pub(crate) fn broadcast(&self) -> Result<Arc<MoqBroadcastProducer>, MoqError> {
-		self.broadcast.upgrade().ok_or(MoqError::Closed)
+	pub(crate) fn owner(&self) -> &Arc<Owner> {
+		&self.owner
 	}
 }
 
 #[uniffi::export]
 impl MoqMediaCatalogProducer {
-	/// Construct a weak catalog handle for this broadcast.
+	/// Construct a catalog handle for this broadcast.
 	#[uniffi::constructor]
 	pub fn new(broadcast: Arc<MoqBroadcastProducer>) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
 		broadcast.with_state(|_| Ok(()))?;
 		Ok(Arc::new(Self {
-			broadcast: Arc::downgrade(&broadcast),
+			owner: broadcast.owner.clone(),
 		}))
 	}
 
 	/// Read the broadcast clock, fixing it for subsequent media producers.
 	pub fn now(&self) -> Result<MoqTimestamp, MoqError> {
 		let _guard = crate::ffi::enter();
-		self.broadcast
-			.upgrade()
-			.ok_or(MoqError::Closed)?
-			.with_state(|state| Ok(state.catalog.clock().now().into()))
+		self.owner.with_state(|state| Ok(state.catalog.clock().now().into()))
 	}
 
 	/// Replace shared video properties, clearing fields that are absent.
@@ -1043,7 +1070,7 @@ impl MoqMediaCatalogProducer {
 		value.rotation = properties.rotation;
 		value.flip = properties.flip;
 
-		self.broadcast.upgrade().ok_or(MoqError::Closed)?.with_state(|state| {
+		self.owner.with_state(|state| {
 			let mut catalog = state.catalog.modify(None)?;
 			catalog.video.set_properties(value)?;
 			catalog.commit()?;
@@ -1053,13 +1080,16 @@ impl MoqMediaCatalogProducer {
 
 	/// Set an application catalog section from JSON, refusing reserved section names.
 	///
+	/// Accepts entries from [`MoqCatalog::sections`]. Names in [`MoqCatalog::standard_sections`]
+	/// are reserved for their dedicated producers.
+	///
 	/// `json` is any JSON document. Errors with [`MoqError::Json`] if it doesn't parse, or with
 	/// the reserved-section error if `name` is a reserved Hang or MSF root name,
 	/// including retired sections.
 	pub fn set_section(&self, name: String, json: String) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let value: serde_json::Value = serde_json::from_str(&json)?;
-		self.broadcast.upgrade().ok_or(MoqError::Closed)?.with_state(|state| {
+		self.owner.with_state(|state| {
 			// A reserved name is refused before the edit, which would publish the catalog as it was.
 			hang::catalog::Extra::default()
 				.set(name.as_str(), serde_json::Value::Null)
@@ -1076,7 +1106,7 @@ impl MoqMediaCatalogProducer {
 	/// Remove an application catalog section if present.
 	pub fn remove_section(&self, name: String) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		self.broadcast.upgrade().ok_or(MoqError::Closed)?.with_state(|state| {
+		self.owner.with_state(|state| {
 			let mut guard = state.catalog.modify(None)?;
 			guard.remove_section(&name);
 			guard.commit()?;
@@ -1091,7 +1121,7 @@ impl MoqMediaCatalogProducer {
 	/// `close` takes it offline. How long to keep it up is yours to decide.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		self.broadcast.upgrade().ok_or(MoqError::Closed)?.with_state(|state| {
+		self.owner.with_state(|state| {
 			state.catalog.finish()?;
 			state.ended = true;
 			Ok(())
@@ -1132,7 +1162,7 @@ struct MediaStreamProducer {
 pub struct MoqMediaContainerProducer {
 	driver: crate::ffi::Background,
 	inner: std::sync::Mutex<Option<ContainerProducer>>,
-	children: Children,
+	hold: Hold,
 }
 
 /// Imports complete encoded frames onto one track.
@@ -1145,7 +1175,7 @@ pub struct MoqMediaContainerProducer {
 #[derive(uniffi::Object)]
 pub struct MoqMediaTrackProducer {
 	inner: std::sync::Mutex<Option<MediaProducer>>,
-	children: Children,
+	hold: Hold,
 }
 
 /// Imports a video byte stream onto one track.
@@ -1158,7 +1188,7 @@ pub struct MoqMediaTrackProducer {
 #[derive(uniffi::Object)]
 pub struct MoqMediaTrackStreamProducer {
 	inner: std::sync::Mutex<Option<MediaStreamProducer>>,
-	children: Children,
+	hold: Hold,
 }
 
 // A media handle closed with its broadcast before its finish releases its importer, as dropping
@@ -1168,6 +1198,7 @@ impl Child for MoqMediaContainerProducer {
 		let _guard = crate::ffi::enter();
 		let container = self.inner.lock().recover().take();
 		drop(container);
+		self.hold.release();
 	}
 }
 
@@ -1182,6 +1213,7 @@ impl Child for MoqMediaTrackProducer {
 		let _guard = crate::ffi::enter();
 		let media = self.inner.lock().recover().take();
 		drop(media);
+		self.hold.release();
 	}
 }
 
@@ -1197,6 +1229,7 @@ impl Child for MoqMediaTrackStreamProducer {
 		let _guard = crate::ffi::enter();
 		let media = self.inner.lock().recover().take();
 		drop(media);
+		self.hold.release();
 	}
 }
 
@@ -1221,14 +1254,16 @@ impl MoqMediaTrackProducer {
 		let _guard = crate::ffi::enter();
 		broadcast.with_state(|state| {
 			let init: moq_mux::import::AudioInit = init.into();
-			target.import(&state.broadcast, init.format.track_suffix(), |request| {
-				let import = moq_mux::import::Track::audio(request, state.catalog.reserve(), init).map_err(|err| {
-					MoqError::Codec {
-						reason: format!("init failed: {err}"),
-					}
-				})?;
-				MoqMediaTrackProducer::from_import(import, None, &state.children)
-			})
+			target.import(
+				&broadcast.owner,
+				&state.broadcast,
+				init.format.track_suffix(),
+				|request| {
+					let import =
+						moq_mux::import::Track::audio(request, state.catalog.reserve(), init).map_err(init_failed)?;
+					MoqMediaTrackProducer::from_import(import, None, &broadcast.owner)
+				},
+			)
 		})
 	}
 }
@@ -1249,14 +1284,16 @@ impl MoqMediaTrackProducer {
 		let init = init.resolve()?;
 		broadcast.with_state(|state| {
 			let priority = init.priority;
-			target.import(&state.broadcast, init.format.track_suffix(), |request| {
-				let import = moq_mux::import::Track::video(request, state.catalog.reserve(), init).map_err(|err| {
-					MoqError::Codec {
-						reason: format!("init failed: {err}"),
-					}
-				})?;
-				MoqMediaTrackProducer::from_import(import, Some(priority), &state.children)
-			})
+			target.import(
+				&broadcast.owner,
+				&state.broadcast,
+				init.format.track_suffix(),
+				|request| {
+					let import =
+						moq_mux::import::Track::video(request, state.catalog.reserve(), init).map_err(init_failed)?;
+					MoqMediaTrackProducer::from_import(import, Some(priority), &broadcast.owner)
+				},
+			)
 		})
 	}
 }
@@ -1274,7 +1311,7 @@ impl MoqMediaContainerProducer {
 		let _guard = crate::ffi::enter();
 		// Reserved under the owner lock, so the importer is constructed after it is released. The
 		// driver goes along so a driver panic reaches the importer.
-		let (target, reserved, timebase, driver, children) = broadcast.with_state(|state| {
+		let (target, reserved, timebase, driver) = broadcast.with_state(|state| {
 			let timebase = init
 				.timebase
 				.as_deref()
@@ -1285,7 +1322,6 @@ impl MoqMediaContainerProducer {
 				state.catalog.reserve(),
 				timebase,
 				state.driver.clone(),
-				state.children.clone(),
 			))
 		})?;
 		let native = moq_mux::import::ContainerInit::new(init.format.0, init.data).with_timebase(timebase);
@@ -1293,10 +1329,10 @@ impl MoqMediaContainerProducer {
 			reason: format!("init failed: {err}"),
 		})?;
 
-		children.adopt(Arc::new(MoqMediaContainerProducer {
+		broadcast.owner.adopt(Arc::new(MoqMediaContainerProducer {
 			driver,
 			inner: std::sync::Mutex::new(Some(ContainerProducer { import })),
-			children: children.clone(),
+			hold: Hold::new(&broadcast.owner),
 		}))
 	}
 }
@@ -1320,21 +1356,22 @@ impl MoqMediaTrackStreamProducer {
 			})?;
 		broadcast.with_state(|state| {
 			let priority = init.priority;
-			target.import(&state.broadcast, init.format.track_suffix(), |request| {
-				let import =
-					moq_mux::import::TrackStream::video(request, state.catalog.reserve(), init).map_err(|err| {
-						MoqError::Codec {
-							reason: format!("init failed: {err}"),
-						}
-					})?;
-				state.children.adopt(Arc::new(MoqMediaTrackStreamProducer {
-					inner: std::sync::Mutex::new(Some(MediaStreamProducer {
-						import: Box::new(import),
-						priority,
-					})),
-					children: state.children.clone(),
-				}))
-			})
+			target.import(
+				&broadcast.owner,
+				&state.broadcast,
+				init.format.track_suffix(),
+				|request| {
+					let import = moq_mux::import::TrackStream::video(request, state.catalog.reserve(), init)
+						.map_err(init_failed)?;
+					broadcast.owner.adopt(Arc::new(MoqMediaTrackStreamProducer {
+						inner: std::sync::Mutex::new(Some(MediaStreamProducer {
+							import: Box::new(import),
+							priority,
+						})),
+						hold: Hold::new(&broadcast.owner),
+					}))
+				},
+			)
 		})
 	}
 }
@@ -1344,14 +1381,14 @@ impl MoqMediaTrackProducer {
 	fn from_import(
 		import: moq_mux::import::Track,
 		video: Option<i8>,
-		children: &Children,
+		owner: &Arc<Owner>,
 	) -> Result<Arc<Self>, MoqError> {
-		children.adopt(Arc::new(Self {
+		owner.adopt(Arc::new(Self {
 			inner: std::sync::Mutex::new(Some(MediaProducer {
 				import: Box::new(import),
 				video,
 			})),
-			children: children.clone(),
+			hold: Hold::new(owner),
 		}))
 	}
 }
@@ -1385,7 +1422,7 @@ impl MoqMediaTrackProducer {
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 
 		if frame.timestamp.scale.is_none() {
-			return Err(MoqError::Codec {
+			return Err(MoqError::Invalid {
 				reason: "whole media frames require a scaled timestamp".into(),
 			});
 		}
@@ -1393,9 +1430,7 @@ impl MoqMediaTrackProducer {
 		media
 			.import
 			.decode(&frame.payload, Some(timestamp))
-			.map_err(|err| MoqError::Codec {
-				reason: format!("decode failed: {err}"),
-			})?;
+			.map_err(|err| write_failed("decode", err))?;
 
 		Ok(())
 	}
@@ -1450,13 +1485,12 @@ impl MoqMediaTrackProducer {
 	/// failed finish drops the track unfinished instead.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
+		let owner = self.hold.owner()?;
 		let mut guard = self.inner.lock().checked()?;
 		let media = guard.take().ok_or(MoqError::Closed)?;
 		// A failed finish already dropped the track unfinished.
-		let finished = media.import.finish().map_err(|err| MoqError::Codec {
-			reason: format!("finish failed: {err}"),
-		})?;
-		self.children.keep(finished);
+		let finished = media.import.finish().map_err(|err| write_failed("finish", err))?;
+		owner.keep(finished);
 		Ok(())
 	}
 }
@@ -1513,13 +1547,14 @@ impl MoqMediaContainerProducer {
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let result = (|| {
 			let _guard = crate::ffi::enter();
+			let owner = self.hold.owner()?;
 			let mut guard = self.inner.lock().checked()?;
 			let container = guard.take().ok_or(MoqError::Closed)?;
 			let finished = container.import.finish().map_err(|err| MoqError::Codec {
 				reason: format!("finish failed: {err}"),
 			})?;
 			let failed = finished.failed().join(", ");
-			self.children.keep(finished);
+			owner.keep(finished);
 			if !failed.is_empty() {
 				return Err(MoqError::Codec {
 					reason: format!("tracks failed: {failed}"),
@@ -1584,27 +1619,46 @@ impl MoqMediaTrackStreamProducer {
 	/// failed finish drops the track unfinished instead.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
+		let owner = self.hold.owner()?;
 		let mut guard = self.inner.lock().checked()?;
 		let media = guard.take().ok_or(MoqError::Closed)?;
 		// A failed finish already dropped the track unfinished.
 		let finished = media.import.finish().map_err(|err| MoqError::Codec {
 			reason: format!("finish failed: {err}"),
 		})?;
-		self.children.keep(finished);
+		owner.keep(finished);
 		Ok(())
 	}
 }
 
-/// Reserve the named track, or a unique one ending in the format's `suffix`.
+/// Reserve the named track, or a unique one ending in the format's `suffix`. A taken name is
+/// `Duplicate`.
 fn reserve_track(
 	broadcast: &moq_net::broadcast::Producer,
 	track: Option<String>,
 	suffix: &str,
 ) -> Result<moq_net::track::Request, MoqError> {
 	let name = track.unwrap_or_else(|| broadcast.unique_name(suffix));
-	broadcast.reserve_track(name.clone()).ok_or_else(|| MoqError::Codec {
-		reason: format!("init failed: the track {name} already exists"),
-	})
+	broadcast.reserve_track(name).ok_or(MoqError::Duplicate)
+}
+
+/// A failed write's error, keeping a timestamp the track refuses as `Invalid`.
+fn write_failed(op: &str, err: moq_mux::Error) -> MoqError {
+	let reason = format!("{op} failed: {err}");
+	match MoqError::writing(err) {
+		invalid @ MoqError::Invalid { .. } => invalid,
+		_ => MoqError::Codec { reason },
+	}
+}
+
+/// A failed import's error, keeping a rendition name the catalog already holds as `Duplicate`.
+fn init_failed(err: moq_mux::Error) -> MoqError {
+	match err {
+		moq_mux::Error::Hang(hang::Error::Duplicate(_)) => MoqError::Duplicate,
+		err => MoqError::Codec {
+			reason: format!("init failed: {err}"),
+		},
+	}
 }
 
 /// A catalog rendition: its ID (its key in the catalog) and its config.
@@ -1801,7 +1855,7 @@ mod read_tests {
 		let mut audio = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
 		audio.warmup = Some(WARMUP);
 		catalog.audio.renditions.insert("media".into(), audio);
-		let catalog = convert_catalog(&catalog, moq_net::Timestamp::ZERO);
+		let catalog = convert_catalog(catalog, moq_net::Timestamp::ZERO).unwrap();
 		let rendition = MoqRendition::Audio {
 			id: "media".into(),
 			config: catalog.audio["media"].clone(),
@@ -1894,6 +1948,8 @@ mod read_tests {
 						channel_count: 2,
 						bitrate: None,
 						enabled: true,
+						autoselect: true,
+						preference: 0,
 						container: MoqContainer::Legacy,
 						jitter: None,
 						warmup: None,
@@ -1997,7 +2053,7 @@ impl MoqMediaCatalogConsumer {
 			.reads
 			.wait(|catalog, waiter| Poll::Ready(Ok(ready!(catalog.poll_next(waiter))?)))
 			.await?;
-		Ok(catalog.map(|timed| convert_catalog(&timed.value, timed.at)))
+		catalog.map(|timed| convert_catalog(timed.value, timed.at)).transpose()
 	}
 
 	/// Cancel all current and future `next()` calls.
@@ -2181,16 +2237,17 @@ mod catalog_tests {
 	use moq_net::frame::Frame;
 
 	#[test]
-	fn catalog_handle_keeps_no_broadcast_open() {
+	fn catalog_handle_keeps_its_broadcast_open() {
 		let broadcast = MoqBroadcastProducer::new().unwrap();
+		let consumer = broadcast.consume_inner().unwrap();
 		let catalog = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
 		drop(broadcast);
-		assert!(matches!(
-			catalog.set_section("app".into(), "{}".into()),
-			Err(MoqError::Closed)
-		));
-		assert!(matches!(catalog.remove_section("app".into()), Err(MoqError::Closed)));
-		assert!(matches!(catalog.now(), Err(MoqError::Closed)));
+		catalog.set_section("app".into(), "{}".into()).unwrap();
+		catalog.remove_section("app".into()).unwrap();
+		catalog.now().unwrap();
+		assert!(!consumer.is_closed());
+		drop(catalog);
+		assert!(consumer.is_closed());
 	}
 
 	#[test]
@@ -2528,12 +2585,12 @@ mod timebase_tests {
 			.await
 			.unwrap();
 			assert!(catalog.poll_next(&kio::Waiter::noop()).is_pending());
-			let weak = Arc::downgrade(&broadcast);
+			let weak = Arc::downgrade(&broadcast.owner);
 			if close {
 				broadcast.close().unwrap();
 			}
 			drop(broadcast);
-			assert!(weak.upgrade().is_none(), "timebase retained its broadcast handle");
+			assert!(weak.upgrade().is_none(), "timebase retained its broadcast");
 			assert!(
 				catalog.poll_next(&kio::Waiter::noop()).is_ready(),
 				"timebase retained catalog outputs"

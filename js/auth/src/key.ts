@@ -5,26 +5,27 @@ import { type Algorithm, AlgorithmSchema } from "./algorithm.ts";
 import { type Claims, ClaimsFieldsSchema, type ClaimsInput, ClaimsSchema, Scope, ScopeSchema } from "./claims.ts";
 import * as Json from "./json.ts";
 import * as Path from "./path.ts";
-import { boundToken, encodeClaims, writtenScope } from "./wire.ts";
+import type { Shape } from "./shape.ts";
+import { boundToken, encodeClaims } from "./wire.ts";
 
 /**
  * A validated key identifier (kid). At most 128 alphanumeric, hyphen, or underscore characters.
  */
-export const KeyIdSchema = z.string().check(
+export const KeyIdSchema: z.ZodMiniType<KeyId, KeyId> = z.string().check(
 	z.maxLength(128),
 	z.refine((value) => /^[A-Za-z0-9_-]+$/.test(value), {
 		message: "Key ID must contain only alphanumeric characters, hyphens, and underscores",
 	}),
 );
 /** A value parsed by {@link KeyIdSchema}. */
-export type KeyId = z.infer<typeof KeyIdSchema>;
+export type KeyId = string;
 
 /**
  * What a key may be used for: signing tokens, verifying them, or both.
  */
-export const OperationSchema = z.enum(["sign", "verify"]);
+export const OperationSchema: z.ZodMiniType<Operation, Operation> = z.enum(["sign", "verify"]);
 /** A value parsed by {@link OperationSchema}. */
-export type Operation = z.infer<typeof OperationSchema>;
+export type Operation = "sign" | "verify";
 
 const MIN_HMAC_SECRET_BYTES = 32;
 const HMAC_ALGORITHMS: ReadonlySet<Algorithm> = new Set(["HS256", "HS384", "HS512"]);
@@ -42,44 +43,28 @@ const Base64FieldSchema = z.string().check(
 );
 
 const BaseKeySchema = z.object({
-	/** The signing algorithm, which must suit the key type. */
 	alg: AlgorithmSchema,
-	/** The operations the key may perform; defaults to both, since RFC 7517 leaves an omitted `key_ops` unrestricted. */
 	key_ops: z._default(z.array(OperationSchema).check(z.minLength(1)), ["sign", "verify"]),
-	/** The key ID, written into each token's header, which must match it on verification. */
 	kid: z.optional(KeyIdSchema),
-	/** The ceiling on what tokens this key signs may grant; absent grants without bound. */
 	scope: z.optional(ScopeSchema),
-});
+} satisfies Shape<Omit<Jwk, "kty">>);
 
 const OctKeySchema = z.extend(BaseKeySchema, {
-	/** A symmetric HMAC secret. */
 	kty: z.literal("oct"),
-	/** The secret, at least 32 bytes. Base64url-encoded, unpadded. */
 	k: Base64FieldSchema,
 });
 
 const RsaKeySchema = z
 	.extend(BaseKeySchema, {
-		/** An RSA key. */
 		kty: z.literal("RSA"),
-		/** The modulus. Base64url-encoded, unpadded. */
 		n: Base64FieldSchema,
-		/** The public exponent. Base64url-encoded, unpadded. */
 		e: Base64FieldSchema,
-		/** The private exponent, absent on a public key. Base64url-encoded, unpadded. */
 		d: z.optional(Base64FieldSchema),
-		/** The first prime factor. Base64url-encoded, unpadded. */
 		p: z.optional(Base64FieldSchema),
-		/** The second prime factor. Base64url-encoded, unpadded. */
 		q: z.optional(Base64FieldSchema),
-		/** The first factor's CRT exponent. Base64url-encoded, unpadded. */
 		dp: z.optional(Base64FieldSchema),
-		/** The second factor's CRT exponent. Base64url-encoded, unpadded. */
 		dq: z.optional(Base64FieldSchema),
-		/** The first CRT coefficient. Base64url-encoded, unpadded. */
 		qi: z.optional(Base64FieldSchema),
-		/** Other primes for multi-prime RSA, which is unsupported, so always absent. */
 		oth: z.optional(z.never()),
 	})
 	.check(
@@ -101,77 +86,108 @@ const RsaKeySchema = z
 	);
 
 const EcKeySchema = z.extend(BaseKeySchema, {
-	/** An elliptic-curve key. */
 	kty: z.literal("EC"),
-	/** The curve, matching `alg`: P-256 for ES256, P-384 for ES384. */
 	crv: z.enum(["P-256", "P-384"]),
-	/** The public point's x coordinate. Base64url-encoded, unpadded. */
 	x: Base64FieldSchema,
-	/** The public point's y coordinate. Base64url-encoded, unpadded. */
 	y: Base64FieldSchema,
-	/** The private scalar, absent on a public key. Base64url-encoded, unpadded. */
 	d: z.optional(Base64FieldSchema),
 });
 
 const OkpKeySchema = z.extend(BaseKeySchema, {
-	/** An octet key pair. */
 	kty: z.literal("OKP"),
-	/** The curve, always Ed25519. */
 	crv: z.literal("Ed25519"),
-	/** The public key. Base64url-encoded, unpadded. */
 	x: Base64FieldSchema,
-	/** The private key, absent on a public key. Base64url-encoded, unpadded. */
 	d: z.optional(Base64FieldSchema),
 });
 
 /** A JSON Web Key of any supported type: oct, RSA, EC, or OKP, with an algorithm and curve its type supports. */
-export const KeySchema = z.discriminatedUnion("kty", [OctKeySchema, RsaKeySchema, EcKeySchema, OkpKeySchema]).check(
-	z.superRefine((key, ctx) => {
-		const message = keyIssue(key);
-		if (message) ctx.addIssue({ code: "custom", message });
-	}),
+export const JwkSchema: z.ZodMiniType<Jwk> = z
+	.discriminatedUnion("kty", [OctKeySchema, RsaKeySchema, EcKeySchema, OkpKeySchema])
+	.check(
+		z.superRefine((key, ctx) => {
+			const message = keyIssue(key);
+			if (message) ctx.addIssue({ code: "custom", message });
+		}),
+	);
+/** A serializable JSON Web Key DTO. */
+export type Jwk = {
+	/** The signing algorithm, which must suit the key type. */
+	alg: Algorithm;
+	/** The operations the key may perform; defaults to both, since RFC 7517 leaves an omitted `key_ops` unrestricted. */
+	key_ops: Operation[];
+	/** The key ID, written into each token's header, which must match it on verification. */
+	kid?: string | undefined;
+	/** The ceiling on what tokens this key signs may grant; absent grants without bound. */
+	scope?: Scope | undefined;
+} & (
+	| {
+			/** A symmetric HMAC secret. */
+			kty: "oct";
+			/** The secret, at least 32 bytes. Base64url-encoded, unpadded. */
+			k: string;
+	  }
+	| {
+			/** An RSA key. */
+			kty: "RSA";
+			/** The modulus. Base64url-encoded, unpadded. */
+			n: string;
+			/** The public exponent. Base64url-encoded, unpadded. */
+			e: string;
+			/** The private exponent, absent on a public key. Base64url-encoded, unpadded. */
+			d?: string | undefined;
+			/** The first prime factor. Base64url-encoded, unpadded. */
+			p?: string | undefined;
+			/** The second prime factor. Base64url-encoded, unpadded. */
+			q?: string | undefined;
+			/** The first factor's CRT exponent. Base64url-encoded, unpadded. */
+			dp?: string | undefined;
+			/** The second factor's CRT exponent. Base64url-encoded, unpadded. */
+			dq?: string | undefined;
+			/** The first CRT coefficient. Base64url-encoded, unpadded. */
+			qi?: string | undefined;
+			/** Other primes for multi-prime RSA, which is unsupported, so always absent. */
+			oth?: undefined;
+	  }
+	| {
+			/** An elliptic-curve key. */
+			kty: "EC";
+			/** The curve, matching `alg`: P-256 for ES256, P-384 for ES384. */
+			crv: "P-256" | "P-384";
+			/** The public point's x coordinate. Base64url-encoded, unpadded. */
+			x: string;
+			/** The public point's y coordinate. Base64url-encoded, unpadded. */
+			y: string;
+			/** The private scalar, absent on a public key. Base64url-encoded, unpadded. */
+			d?: string | undefined;
+	  }
+	| {
+			/** An octet key pair. */
+			kty: "OKP";
+			/** The curve, always Ed25519. */
+			crv: "Ed25519";
+			/** The public key. Base64url-encoded, unpadded. */
+			x: string;
+			/** The private key, absent on a public key. Base64url-encoded, unpadded. */
+			d?: string | undefined;
+	  }
 );
-/** A value parsed by {@link KeySchema}. */
-export type Key = z.infer<typeof KeySchema>;
-/** An RSA, EC, or OKP key. */
-export type AsymmetricKey = Exclude<
-	Key,
-	{
-		/** The oct key type, excluded. */
-		kty: "oct";
-	}
->;
-/** An oct (HMAC secret) key. */
-export type SymmetricKey = Extract<
-	Key,
-	{
-		/** The oct key type. */
-		kty: "oct";
-	}
->;
-/** An asymmetric key without its private parameters. */
-export type PublicKey = Omit<AsymmetricKey, "d" | "p" | "q" | "dp" | "dq" | "qi">;
-
 // An asymmetric JWK's private parameters.
 const PRIVATE_FIELDS = ["d", "p", "q", "dp", "dq", "qi"] as const;
 
 /** Derive a verify-only copy of this key, dropping the private material and sharing nothing with it. */
-function toPublic(key: Key): PublicKey {
+function toPublic(key: Jwk): Jwk {
 	if (key.kty === "oct") throw new Error("Cannot derive public key from oct (symmetric) key");
 	if (!key.key_ops.includes("verify")) throw new Error("Key does not support verify operation");
 
 	// A deep copy, since the signer enforces its scope and an alias would let the copy edit it.
-	const copy: Record<string, unknown> = structuredClone(key);
+	const copy: Record<string, unknown> = JwkSchema.parse(key);
 	for (const field of PRIVATE_FIELDS) delete copy[field];
 	copy.key_ops = ["verify"];
-	// TEMPORARY MIGRATION (see `wire.ts`): a scope typed by hand is spelled as a parsed one is, so
-	// a published key reads as the same subtrees as the tokens it verifies.
-	if (key.scope) copy.scope = writtenScope(key.scope);
-	return copy as PublicKey;
+	return copy as Jwk;
 }
 
 /** Parse a key from a string, auto-detecting JSON or base64url encoding. */
-function parse(jwk: string): Key {
+function parse(jwk: string): Jwk {
 	// Trimmed as Rust's `str::trim` does, which differs from `String.trim` on U+0085 and U+FEFF.
 	const trimmed = jwk.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
 
@@ -197,78 +213,14 @@ function parse(jwk: string): Key {
 	}
 
 	try {
-		return KeySchema.parse(data);
+		return JwkSchema.parse(data);
 	} catch (error) {
 		throw new Error(`Failed to validate JWK: ${error instanceof Error ? error.message : "unknown error"}`);
 	}
 }
 
-/**
- * Sign the claims with this key, returning the encoded token.
- *
- * `issued` is written only when the claims carry one, so an unset field stays off the
- * wire rather than being stamped with the current time; nor is an `id` invented.
- *
- * Takes each role as {@link Claims} spell it: its prefixes, or `{path, rate}` when capped.
- * An omitted `root` is the empty root. A field {@link Claims} lacks is refused, the wire's
- * `exp` and the legacy `put`/`get` included.
- *
- * Throws on a root `@moq/net`'s `Path.from` refuses, so a token is never minted for a root
- * no session can dial. Verifying never checks the root, so tokens minted before stay valid.
- */
-async function sign(key: Key, claims: ClaimsInput): Promise<string> {
-	ensureOperationSupported(key, "sign");
-
-	// Scope-check and sign what the schema parsed, never the raw input.
-	let parsed: Claims;
-	try {
-		parsed = ClaimsFieldsSchema.parse(claims);
-	} catch (error) {
-		throw new Error(`Invalid claims: ${error instanceof Error ? error.message : "unknown error"}`);
-	}
-	Path.signable(parsed.root);
-	ensureClaimsWithinScope(key, parsed);
-
-	const joseKey = await importJoseKey(key, "sign");
-	const jwt = await new jose.SignJWT(encodeClaims(parsed))
-		.setProtectedHeader({
-			alg: key.alg,
-			typ: "JWT",
-			...(key.kid && { kid: key.kid }),
-		})
-		.sign(joseKey);
-	// Nothing verifies a longer one.
-	boundToken(jwt);
-
-	return jwt;
-}
-
-/** Verify a token's signature and this crate's strict claims, expiry, not-before, and key scope. */
-async function verify(key: PublicKey | SymmetricKey, token: string): Promise<Claims> {
-	ensureOperationSupported(key, "verify");
-	boundToken(token);
-	const joseKey = await importJoseKey(key, "verify");
-	const { payload, protectedHeader } = await jose.compactVerify(token, joseKey, {
-		algorithms: [key.alg],
-	});
-	if (protectedHeader.kid !== key.kid) throw new Error("Token kid does not match key");
-	let claims: Claims;
-	try {
-		// Strict as serde_json is in `moq-auth`: invalid UTF-8 or a repeated claim is refused.
-		const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(payload);
-		claims = ClaimsSchema.parse(Json.parse(text));
-	} catch (error) {
-		throw new Error(`Failed to parse token claims: ${error instanceof Error ? error.message : "unknown error"}`);
-	}
-	const now = wall().asUnixMillis() / 1000;
-	if (claims.expires !== undefined && claims.expires <= now) throw new Error("Token has expired");
-	if (claims.notBefore !== undefined && claims.notBefore > now) throw new Error("Token is not yet valid");
-	ensureClaimsWithinScope(key, claims);
-	return claims;
-}
-
 /** Generate a new key for the given algorithm, identified by `kid` when given and by none otherwise. */
-async function generate(algorithm: Algorithm, kid?: string): Promise<Key> {
+async function generate(algorithm: Algorithm, kid?: string): Promise<Jwk> {
 	const validKid = kid === undefined ? undefined : KeyIdSchema.parse(kid);
 	switch (algorithm) {
 		case "HS256":
@@ -296,7 +248,7 @@ async function generate(algorithm: Algorithm, kid?: string): Promise<Key> {
 	}
 }
 
-async function generateHmacKey(alg: Algorithm, byteLength: number, kid: KeyId | undefined): Promise<Key> {
+async function generateHmacKey(alg: Algorithm, byteLength: number, kid: KeyId | undefined): Promise<Jwk> {
 	const bytes = new Uint8Array(byteLength);
 	crypto.getRandomValues(bytes);
 
@@ -313,7 +265,7 @@ async function generateRsaKey(
 	alg: Algorithm,
 	name: "RSASSA-PKCS1-v1_5" | "RSA-PSS",
 	kid: KeyId | undefined,
-): Promise<Key> {
+): Promise<Jwk> {
 	const keyPair = await crypto.subtle.generateKey(
 		{
 			name,
@@ -358,7 +310,7 @@ async function generateEcKey(
 	alg: "ES256" | "ES384",
 	namedCurve: "P-256" | "P-384",
 	kid: KeyId | undefined,
-): Promise<Key> {
+): Promise<Jwk> {
 	const keyPair = await crypto.subtle.generateKey(
 		{
 			name: "ECDSA",
@@ -389,7 +341,7 @@ async function generateEcKey(
 	};
 }
 
-async function generateEdDsaKey(alg: "EdDSA", kid: KeyId | undefined): Promise<Key> {
+async function generateEdDsaKey(alg: "EdDSA", kid: KeyId | undefined): Promise<Jwk> {
 	const keyPair = await crypto.subtle.generateKey(
 		{
 			name: "Ed25519",
@@ -424,34 +376,148 @@ function getHashForAlgorithm(alg: Algorithm): "SHA-256" | "SHA-384" | "SHA-512" 
 	throw new Error(`Cannot determine hash for algorithm: ${alg}`);
 }
 
-/**
- * Parse, generate, sign, and verify a JWK.
- *
- * The counterpart of the Rust `moq-auth` crate's `Key`.
- */
-export const Key = {
-	/** Parse a key from JSON or base64url-encoded JSON. */
+/** A validated immutable key that can sign JWTs. */
+export class SigningKey {
+	readonly #jwk: Jwk;
+	readonly #cryptoKey: CryptoKey | Uint8Array;
+
+	private constructor(jwk: Jwk, cryptoKey: CryptoKey | Uint8Array) {
+		this.#jwk = structuredClone(jwk);
+		this.#cryptoKey = cryptoKey;
+	}
+
+	/** Parse and eagerly import a signing JWK. */
+	static async fromJwk(jwk: Jwk): Promise<SigningKey> {
+		const parsed = JwkSchema.parse(jwk);
+		ensureOperationSupported(parsed, "sign");
+		return new SigningKey(parsed, await importJoseKey(parsed));
+	}
+	/** Generate and eagerly import a signing key. */
+	static async generate(algorithm: Algorithm, kid?: string): Promise<SigningKey> {
+		return SigningKey.fromJwk(await generate(algorithm, kid));
+	}
+	/** The key identifier, when configured. */
+	// fallow-ignore-next-line unused-class-member
+	get kid(): KeyId | undefined {
+		return this.#jwk.kid;
+	}
+	/** The scope, when configured. */
+	// fallow-ignore-next-line unused-class-member
+	get scope(): Jwk["scope"] {
+		return structuredClone(this.#jwk.scope);
+	}
+	/** Return a cloned serializable JWK DTO. */
+	toJwk(): Jwk {
+		return structuredClone(this.#jwk);
+	}
+	/** Encode this key as base64url JSON. */
+	// fallow-ignore-next-line unused-class-member
+	toBase64(): string {
+		return jose.base64url.encode(new TextEncoder().encode(JSON.stringify(this.#jwk)));
+	}
+	/** Derive a scoped signer without mutating this key. */
+	// fallow-ignore-next-line unused-class-member
+	withScope(scope: Jwk["scope"]): SigningKey {
+		const jwk = structuredClone(this.#jwk);
+		jwk.scope = scope === undefined ? undefined : ScopeSchema.parse(scope);
+		return new SigningKey(jwk, this.#cryptoKey);
+	}
+	/** Sign claims with this key. */
+	async sign(claims: ClaimsInput): Promise<string> {
+		ensureOperationSupported(this.#jwk, "sign");
+		let parsed: Claims;
+		try {
+			parsed = ClaimsFieldsSchema.parse(claims);
+		} catch (error) {
+			throw new Error(`Invalid claims: ${error instanceof Error ? error.message : "unknown error"}`);
+		}
+		Path.signable(parsed.root);
+		ensureClaimsWithinScope(this.#jwk, parsed);
+		const jwt = await new jose.SignJWT(encodeClaims(parsed))
+			.setProtectedHeader({ alg: this.#jwk.alg, typ: "JWT", ...(this.#jwk.kid && { kid: this.#jwk.kid }) })
+			.sign(this.#cryptoKey);
+		boundToken(jwt);
+		return jwt;
+	}
+	/** Import this key for verification. An HMAC verifier still contains the shared secret. */
+	async verifying(): Promise<VerifyingKey> {
+		return VerifyingKey.fromJwk(this.#jwk);
+	}
+}
+
+/** A validated immutable key that can verify JWTs. */
+export class VerifyingKey {
+	readonly #jwk: Jwk;
+	readonly #cryptoKey: CryptoKey | Uint8Array;
+
+	private constructor(jwk: Jwk, cryptoKey: CryptoKey | Uint8Array) {
+		this.#jwk = jwk;
+		this.#cryptoKey = cryptoKey;
+	}
+	/** Parse and eagerly import a verification JWK. */
+	static async fromJwk(jwk: Jwk): Promise<VerifyingKey> {
+		const parsed = JwkSchema.parse(jwk);
+		ensureOperationSupported(parsed, "verify");
+		const publicJwk: Jwk = parsed.kty === "oct" ? { ...parsed, key_ops: ["verify"] } : toPublic(parsed);
+		return new VerifyingKey(publicJwk, await importJoseKey(publicJwk));
+	}
+	/** The key identifier, when configured. */
+	get kid(): KeyId | undefined {
+		return this.#jwk.kid;
+	}
+	/** The scope, when configured. */
+	// fallow-ignore-next-line unused-class-member
+	get scope(): Jwk["scope"] {
+		return structuredClone(this.#jwk.scope);
+	}
+	/** Return a cloned serializable JWK DTO. */
+	toJwk(): Jwk {
+		return structuredClone(this.#jwk);
+	}
+	/** Verify a token with this key. */
+	async verify(token: string): Promise<Claims> {
+		boundToken(token);
+		const { payload, protectedHeader } = await jose.compactVerify(token, this.#cryptoKey, {
+			algorithms: [this.#jwk.alg],
+		});
+		if (protectedHeader.kid !== this.#jwk.kid) throw new Error("Token kid does not match key");
+		let claims: Claims;
+		try {
+			const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(payload);
+			claims = ClaimsSchema.parse(Json.parse(text));
+		} catch (error) {
+			throw new Error(
+				`Failed to parse token claims: ${error instanceof Error ? error.message : "unknown error"}`,
+			);
+		}
+		const now = wall().asUnixMillis() / 1000;
+		if (claims.expires !== undefined && claims.expires <= now) throw new Error("Token has expired");
+		if (claims.notBefore !== undefined && claims.notBefore > now) throw new Error("Token is not yet valid");
+		ensureClaimsWithinScope(this.#jwk, claims);
+		return claims;
+	}
+}
+
+/** Parse, inspect, and import JSON Web Key DTOs. */
+export const Jwk = {
+	/** Parse a serialized JWK DTO. */
 	parse,
-	/** Derive a verify-only copy, dropping the private material. Throws on a symmetric (oct) key, which has no public half, and on a key that cannot verify. */
+	/** Strip private asymmetric material and leave a verify-only DTO. */
 	public: toPublic,
-	/** Sign the claims with this key, returning the encoded token. */
-	sign,
-	/** Verify a token's signature and this crate's claims policy. */
-	verify,
-	/** Generate a key for the given algorithm, with `kid` as its key ID when given. */
-	generate,
+	/** Import a DTO as a signing key. */
+	intoSigning: SigningKey.fromJwk,
+	/** Import a DTO as a verification key. */
+	intoVerifying: VerifyingKey.fromJwk,
 };
 
-function ensureClaimsWithinScope(key: PublicKey | SymmetricKey | Key, claims: Claims): void {
+function ensureClaimsWithinScope(key: Jwk, claims: Claims): void {
 	if (key.scope && !Scope.allows(key.scope, claims)) {
 		throw new Error("Token capabilities exceed the key scope");
 	}
 }
 
 /** Why the key's algorithm, curve, or secret can never work, or undefined when it can. */
-function keyIssue(
-	key: z.infer<typeof OctKeySchema | typeof RsaKeySchema | typeof EcKeySchema | typeof OkpKeySchema>,
-): string | undefined {
+function keyIssue(key: Jwk): string | undefined {
 	switch (key.kty) {
 		case "oct": {
 			if (!HMAC_ALGORITHMS.has(key.alg)) return `Algorithm ${key.alg} is incompatible with oct keys`;
@@ -483,20 +549,20 @@ function keyIssue(
 	}
 }
 
-function ensureOperationSupported(key: Key | PublicKey, operation: Operation): void {
+function ensureOperationSupported(key: Jwk, operation: Operation): void {
 	if (!key.key_ops.includes(operation)) {
 		throw new Error(`Key does not support ${operation} operation`);
 	}
 
 	if (operation === "sign") {
-		ensurePrivateMaterial(key as Key);
+		ensurePrivateMaterial(key);
 	}
 }
 
-function ensurePrivateMaterial(key: Key): void {
+function ensurePrivateMaterial(key: Jwk): void {
 	switch (key.kty) {
 		case "oct":
-			return; // KeySchema already checked the secret
+			return; // JwkSchema already checked the secret
 		case "RSA":
 			if (!key.d) {
 				throw new Error("RSA key is missing the private exponent required for signing");
@@ -519,12 +585,10 @@ function isEcAlgorithm(alg: Algorithm): alg is "ES256" | "ES384" {
 	return alg === "ES256" || alg === "ES384";
 }
 
-async function importJoseKey(key: Key | PublicKey, operation: Operation): Promise<CryptoKey | Uint8Array> {
-	const jwk: Record<string, unknown> = { ...key };
-	delete jwk.key_ops;
-	// WebCrypto verifies only with a public key, so a private one verifies as its public half.
-	if (operation === "verify" && key.kty !== "oct") for (const field of PRIVATE_FIELDS) delete jwk[field];
-	return jose.importJWK(jwk as jose.JWK, key.alg);
+function importJoseKey(key: Jwk) {
+	// key_ops was checked on import. WebCrypto chooses the usage from the key material.
+	const { key_ops: _, ...jwk } = key;
+	return jose.importJWK(jwk, key.alg);
 }
 
 const BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

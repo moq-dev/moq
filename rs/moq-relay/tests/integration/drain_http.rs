@@ -30,7 +30,7 @@ impl Streaming {
 		kio::clock::host_time(); // a real relay on real sockets
 		moq_tokio::crypto::install_default();
 		let mut config = crate::relay_config();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 		config.auth.public = vec![moq_auth::Prefix::all()];
 		config.drain_timeout = Some(drain.into());

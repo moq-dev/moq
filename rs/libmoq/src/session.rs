@@ -165,14 +165,14 @@ pub(crate) struct Connect {
 impl Connect {
 	/// Resolve files and backend configuration before the session is inserted.
 	pub fn prepare(self) -> Result<PreparedConnect, Error> {
-		let mut client = self
-			.config
-			.connect
-			.clone()
-			.init(self.config.quic.clone())
+		let mut client = moq_tokio::client::Config::from(self.config.connect);
+		client.implementation = self.config.implementation;
+		client.quic = self.config.quic;
+		let mut client = client
+			.init()
 			.map_err(|err| Error::InvalidConfig(err.to_string()))?
-			.with_credentials(self.config.tokens.clone());
-		client = client.with_reconnect(!self.config.once);
+			.with_credentials(self.config.tokens)
+			.with_reconnect(!self.config.once);
 		if let Some(publish) = &self.publish {
 			client = client.with_publisher(&publish.producer);
 		}
@@ -455,14 +455,15 @@ impl Session {
 		monitor: &moq_tokio::connection::Monitor,
 	) -> Result<(), Error> {
 		// The loop may have moved before we got here; the untouched initial state says nothing.
-		let mut state = monitor.state();
+		let mut watch = monitor.lifecycle();
+		let mut state = watch.current();
 		let initial = matches!(state.phase, Phase::Connecting { failure: None, .. }) && state.connects == 0;
 		let closed = |state: &moq_tokio::connection::Observation| matches!(state.phase, Phase::Closed { .. });
 		if !initial && !closed(&state) {
 			callback.call(&Lifecycle::observed(state.clone()));
 		}
 		while !closed(&state) {
-			let Ok(next) = monitor.lifecycle_changed(state.lifecycle_revision).await else {
+			let Ok(next) = watch.changed().await else {
 				break;
 			};
 			state = next;

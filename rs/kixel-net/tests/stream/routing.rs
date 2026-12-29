@@ -7,7 +7,7 @@ use kixel_net::{
 	stream::{Acceptor, Claim, Error, Metadata, Port, RefuseCode, Switch},
 };
 
-use crate::support::*;
+use crate::stream::support::*;
 
 /// Accept every tunnel, and say to each which acceptor took it.
 fn answer(name: &'static str, acceptor: Acceptor) -> sim::JoinHandle<()> {

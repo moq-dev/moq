@@ -11,17 +11,19 @@ public final class Client: Sendable {
     ///   - bind: The local UDP address to bind; `nil` binds an ephemeral dual-stack port.
     ///   - versions: Protocol versions to offer, most preferred first (`"moq-lite-03"`);
     ///     empty offers every supported version, which `versions()` lists.
-    ///   - tokens: Credentials every dial presents. The first is the connection credential,
-    ///     sent in SETUP and, while an offered version can't carry it there, the URL's `?jwt=`;
-    ///     each other one widens the session's grant over in-band AUTH. A URL that already
-    ///     carries `?jwt=` keeps it, and then every token rides AUTH. Replace a session's
+    ///   - tokens: Credentials every dial presents. A caller-configured URL carrying `?jwt=`
+    ///     cannot be combined with a non-empty list. The first token is the connection credential,
+    ///     and each other one widens the session's grant over in-band AUTH. A peer-supplied GOAWAY
+    ///     redirect's own non-empty `?jwt=` is the connection credential instead, and then every
+    ///     token rides AUTH. Replace a session's
     ///     through `Session.tokens()`.
     ///   - timeout: How long one connect may take, dial and handshake together; 0 is refused.
-    ///   - timeoutUnlimited: Wait forever for a connect instead. Refused with `timeout` set.
+    ///   - timeoutUnlimited: Wait forever for a connect instead. If `timeout` is also set,
+    ///     unlimited wins for compatibility with the frozen wrapper API.
     ///   - race: Happy Eyeballs: how long before the next resolved address is also dialed.
     ///   - resolutionDelay: Happy Eyeballs: how long IPv4 waits for the full DNS answer.
-    ///   - tls: Certificate trust (`insecure`, `roots`, `fingerprints`, ...), the SNI override,
-    ///     and the mTLS identity.
+    ///   - tls: Certificate trust (`.system`, `.roots`, `.fingerprints`, or `.insecure`),
+    ///     the SNI override, and an optional paired mTLS `identity`.
     ///   - quic: QUIC tuning, such as the peer's inbound stream cap and the idle timeout.
     ///   - websocket: The WebSocket fallback raced against QUIC for `http(s)` URLs.
     ///   - once: Dial once instead of redialing with backoff whenever the transport drops.
@@ -30,8 +32,7 @@ public final class Client: Sendable {
     ///     advertised in SETUP ahead of this package's.
     ///   - publish: The origin whose broadcasts are published to the remote.
     ///   - consume: The origin that receives the remote's broadcasts. With neither origin
-    ///     given, both sides of each session share one, so a broadcast announced via
-    ///     `Session.publish` is also discoverable through `Session.consume`.
+    ///     given, publishing and consuming are isolated.
     /// - Throws: `MoqError.Config` for a value the native side cannot use.
     public init(
         bind: String? = nil,
@@ -41,9 +42,9 @@ public final class Client: Sendable {
         timeoutUnlimited: Bool = false,
         race: TimeInterval? = nil,
         resolutionDelay: TimeInterval? = nil,
-        tls: ClientTls = ClientTls(),
+        tls: ClientTls = ClientTls(trust: .system),
         quic: QuicConfig = QuicConfig(),
-        websocket: WebSocketConfig = WebSocketConfig(),
+        websocket: WebSocketConfig = .enabled(delay: nil),
         once: Bool = false,
         backoff: Backoff = Backoff(),
         implementation: String? = nil,
@@ -54,25 +55,32 @@ public final class Client: Sendable {
         try checkDuration(race, "race")
         try checkDuration(resolutionDelay, "resolutionDelay")
         try checkQuic(quic)
-        try checkDuration(websocket.delay, "websocket.delay")
+        if case .enabled(let delay) = websocket {
+            try checkDuration(delay, "websocket.delay")
+        }
         try checkBackoff(backoff)
         ffi = try MoqClient(
             config: MoqClientConfig(
                 bind: bind,
                 versions: versions,
                 tokens: tokens,
-                timeout: timeout,
-                timeoutUnlimited: timeoutUnlimited,
+                timeout: timeoutUnlimited
+                    ? .unlimited
+                    : timeout.map { .duration(value: $0) } ?? .default,
                 race: race,
                 resolutionDelay: resolutionDelay,
                 tls: tls,
                 quic: quic,
                 websocket: websocket,
-                once: once,
-                backoff: backoff,
+                mode: once
+                    ? .once
+                    : .redial(
+                        backoff: backoff,
+                        goaway: MoqHandover(redirect: .sameHost, handover: nil),
+                        restart: .redial
+                    ),
                 implementation: implementationTokens(implementation),
-                publish: publish?.ffi,
-                consume: consume?.ffi
+                origins: makeSessionOrigins(publish: publish, consume: consume)
             ))
     }
 
@@ -117,13 +125,13 @@ public final class Session: Sendable {
     }
 
     /// The publish-side origin: where local broadcasts are advertised to the
-    /// remote. Either the one wired via `Client(publish:)`, or auto-created.
+    /// remote. Either the one wired via `Client(publish:)`, or an isolated origin.
     public var publish: OriginProducer {
         OriginProducer(ffi.publish())
     }
 
     /// The subscribe-side origin: a read handle for the remote's announcements.
-    /// Either derived from `Client(consume:)`, or auto-created.
+    /// Either derived from `Client(consume:)`, or an isolated origin.
     public var consume: OriginConsumer {
         OriginConsumer(ffi.consume())
     }

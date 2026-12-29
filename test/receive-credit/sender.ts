@@ -56,7 +56,7 @@ const session = await Moq.Connection.connect({
 		? {}
 		: {
 				webtransport: { serverCertificate: await Bun.file(certificate).text() },
-				websocket: { enabled: false },
+				websocket: false,
 			}),
 });
 

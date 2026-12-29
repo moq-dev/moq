@@ -413,6 +413,10 @@ impl Scream {
 }
 
 impl Controller for Scream {
+    fn name(&self) -> &'static str {
+        "scream"
+    }
+
     fn on_sent(&mut self, sent: Sent, _packet: &mut Packet) {
         self.pacer.on_transmit(sent.bytes);
         self.max_bytes_in_flight = Ord::max(self.max_bytes_in_flight, sent.in_flight);

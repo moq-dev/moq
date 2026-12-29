@@ -36,17 +36,22 @@ fn url(value: &str) -> Url {
 
 fn config(initial: Duration, timeout: Option<Duration>) -> Config {
 	let mut config = Config::default();
-	config.backoff.initial = initial;
-	config.backoff.max = Some(MAX);
-	config.backoff.timeout = timeout;
+	config.backoff_mut().initial = initial;
+	config.backoff_mut().max = Some(MAX);
+	config.backoff_mut().timeout = timeout;
 	config
 }
 
 /// A policy over `targets`, from now.
 fn policy(config: Config, targets: &[&str]) -> Machine {
+	policy_tokens(config, targets, auth::Tokens::new(Vec::new()))
+}
+
+fn policy_tokens(config: Config, targets: &[&str], tokens: auth::Tokens) -> Machine {
 	Reconnect::new(
 		config,
 		targets.iter().map(|target| url(target)).collect(),
+		tokens,
 		kio::clock::now(),
 	)
 	.unwrap()
@@ -217,7 +222,7 @@ impl Rig {
 			}
 		}
 		rig.expect(&["established"]).await;
-		kio::clock::sleep(config.backoff.healthy * 2).await;
+		kio::clock::sleep(config.healthy * 2).await;
 		rig
 	}
 
@@ -552,14 +557,14 @@ async fn a_healthy_drop_redials_after_a_jittered_initial_delay() {
 	for (initial, range) in [(None, ms(50)..=ms(200)), (Some(ms(2_000)), ms(500)..=ms(2_000))] {
 		let mut config = Config::default();
 		if let Some(initial) = initial {
-			config.backoff.initial = initial;
+			config.backoff_mut().initial = initial;
 		}
 		let mut rig = Rig::new(config);
 		rig.expect(&["dial"]).await;
 		for _ in 0..8 {
 			rig.connect().await;
 			rig.expect(&["established"]).await;
-			kio::clock::sleep(config.backoff.healthy).await;
+			kio::clock::sleep(config.healthy).await;
 			let dropped = kio::clock::now();
 			rig.close().await;
 			rig.expect(&["offline", "dial"]).await;
@@ -578,7 +583,7 @@ async fn the_first_walk_fails_fast() {
 	for (verdict, dials) in [(Verdict::Retry, 2), (Verdict::Settled, 1)] {
 		let tokens = auth::Tokens::new(vec!["old".parse().unwrap()]);
 		let started = kio::clock::now();
-		let mut machine = policy(config(INITIAL, None), &targets).with_tokens(tokens.clone());
+		let mut machine = policy_tokens(config(INITIAL, None), &targets, tokens.clone());
 		for target in &targets[..dials] {
 			assert_eq!(dial(&mut machine).await.target, url(target));
 			tokens.set(vec!["new".parse().unwrap()]);
@@ -603,10 +608,10 @@ async fn the_first_walk_fails_fast() {
 /// that has one, change that.
 #[kio::test]
 async fn a_first_session_closed_before_acceptance_fails_fast() {
-	let healthy = Config::default().backoff.healthy;
+	let healthy = Config::default().healthy;
 	for uptime in [healthy / 2, healthy * 10] {
 		let tokens = auth::Tokens::new(vec!["old".parse().unwrap()]);
-		let mut machine = policy(config(INITIAL, None), &["tcp://peer:1/"]).with_tokens(tokens.clone());
+		let mut machine = policy_tokens(config(INITIAL, None), &["tcp://peer:1/"], tokens.clone());
 		let mut run = accept(&mut machine, &[("tcp://peer:1/", Peer::Withhold)], 1).await;
 		tokens.set(vec!["new".parse().unwrap()]);
 		kio::clock::sleep(uptime).await;
@@ -664,7 +669,7 @@ async fn a_busy_peer_is_bounded() {
 	] {
 		let peers = [("tcp://peer:1/", busy)];
 		let once = Config {
-			once: true,
+			mode: Mode::Once,
 			..Default::default()
 		};
 		let (ended, run) = finish(&mut policy(once, &["tcp://peer:1/"]), &peers).await;
@@ -725,7 +730,7 @@ async fn an_established_session_closed_for_any_reason_reconnects() {
 		rig.connect().await;
 		rig.expect(&["established"]).await;
 		assert!(
-			kio::clock::now() - accepted < Config::default().backoff.healthy / 10,
+			kio::clock::now() - accepted < Config::default().healthy / 10,
 			"the AUTH_OK came late"
 		);
 		rig.servers[0].abort(reason);
@@ -739,7 +744,7 @@ async fn an_established_session_closed_for_any_reason_reconnects() {
 /// bar: a session closed before it is a refusal, and one that outlives it establishes.
 #[kio::test]
 async fn a_silent_version_is_established_by_uptime() {
-	let bar = Config::default().backoff.healthy;
+	let bar = Config::default().healthy;
 	for healthy in [false, true] {
 		let mut rig = Rig::new(config(INITIAL, None));
 		rig.expect(&["dial"]).await;
@@ -786,7 +791,7 @@ async fn an_early_goaway_establishes_the_session_it_drains() {
 		};
 		assert!(*established == rig.clients[0], "established another session");
 		assert_eq!(rig.machine.session(), Some(&rig.clients[0]));
-		let deadline = kio::clock::now().saturating_add(rig.machine.core.config.goaway.handover);
+		let deadline = kio::clock::now().saturating_add(rig.machine.core.config.goaway().handover);
 		kio::clock::sleep(Duration::from_millis(1)).await;
 		rig.expect(&["migrating"]).await;
 		assert_eq!(rig.machine.predecessor().unwrap().1, deadline);
@@ -924,7 +929,7 @@ async fn the_walk_lands_on_the_first_address_that_answers() {
 async fn only_an_address_with_a_fallback_is_bounded() {
 	let targets = ["tcp://a:1/", "tcp://b:1/"];
 	let mut config = Config::default();
-	config.backoff.timeout = Some(Duration::from_secs(1));
+	config.backoff_mut().timeout = Some(Duration::from_secs(1));
 	let started = kio::clock::now();
 	let mut machine = established(policy(config, &targets));
 	let (ended, run) = finish(&mut machine, &targets.map(|target| (target, Peer::Hang))).await;
@@ -984,7 +989,7 @@ async fn a_refused_dial_answers_its_connection_credential() {
 	for retries in [false, true] {
 		let tokens = auth::Tokens::new(vec!["primary".parse().unwrap(), "extra".parse().unwrap()]);
 		let primary = tokens.watch(&"primary".parse().unwrap());
-		let mut machine = policy(config(INITIAL, None), &targets).with_tokens(tokens.clone());
+		let mut machine = policy_tokens(config(INITIAL, None), &targets, tokens.clone());
 		machine.core.established = retries;
 		assert_eq!(dial(&mut machine).await.target, url(targets[0]));
 		machine.refused(kio::clock::now(), TestError::Dial, refusal());
@@ -1012,7 +1017,7 @@ async fn a_refused_dial_answers_its_connection_credential() {
 	}
 
 	let tokens = auth::Tokens::new(vec!["only".parse().unwrap()]);
-	let mut machine = policy(config(INITIAL, None), &targets).with_tokens(tokens.clone());
+	let mut machine = policy_tokens(config(INITIAL, None), &targets, tokens.clone());
 	dial(&mut machine).await;
 	machine.refused(kio::clock::now(), TestError::Dial, refusal());
 	let answer = tokens.answered().await;
@@ -1028,7 +1033,7 @@ async fn a_refused_dial_answers_its_connection_credential() {
 async fn an_ended_auth_handle_ends_the_policy() {
 	let peers = [("tcp://peer:1/", Peer::Serve)];
 	let tokens = auth::Tokens::new(Vec::new());
-	let mut machine = established(policy(config(INITIAL, None), &["tcp://peer:1/"])).with_tokens(tokens.clone());
+	let mut machine = established(policy_tokens(config(INITIAL, None), &["tcp://peer:1/"], tokens.clone()));
 	let mut run = accept(&mut machine, &peers, 1).await;
 	tokens.handle().abort(Error::Stream(crate::StreamError::App(9)));
 	run.servers.clear();
@@ -1043,9 +1048,99 @@ async fn an_ended_auth_handle_ends_the_policy() {
 const FIRST: &str = "https://peer:1/";
 const SECOND: &str = "https://peer:2/";
 const REDIRECT: &str = "https://peer:4443/";
+const REDIRECT_JWT: &str = "https://peer:4443/?jwt=fresh";
 
 fn urls(targets: &[&str]) -> Vec<Url> {
 	targets.iter().map(|target| url(target)).collect()
+}
+
+/// A caller URL cannot carry even an empty `jwt` parameter beside fixed tokens, while a
+/// peer-supplied redirect may carry its own credential beside those tokens.
+#[kio::test]
+async fn caller_jwt_with_tokens_is_refused_but_redirect_jwt_is_allowed() {
+	for target in ["https://peer:1/?jwt=", "https://peer:1/?jwt=caller"] {
+		let tokens = auth::Tokens::new(vec!["configured".parse().unwrap()]);
+		let mut machine = policy_tokens(config(INITIAL, None), &[target], tokens);
+		let action = expect(&mut machine, &["done"]).await;
+		assert!(
+			matches!(action, Action::Done(Err(TestError::Policy(Failure::UrlJwtWithTokens)))),
+			"{action:?}"
+		);
+	}
+	let mut machine = policy(config(INITIAL, None), &["https://peer:1/?jwt=caller"]).with_dials(Dials::new());
+	let action = expect(&mut machine, &["done"]).await;
+	assert!(matches!(
+		action,
+		Action::Done(Err(TestError::Policy(Failure::UrlJwtWithTokens)))
+	));
+	let tokens = auth::Tokens::new(vec!["configured".parse().unwrap()]);
+	let mut machine = policy_tokens(config(INITIAL, None), &[FIRST], tokens);
+	assert_eq!(
+		machine.set_targets(urls(&["https://peer:2/?jwt=updated"])),
+		Err(ConfigError::UrlJwtWithTokens)
+	);
+
+	let tokens = auth::Tokens::new(vec!["configured".parse().unwrap()]);
+	let mut rig = Rig::over(policy_tokens(config(INITIAL, None), &[FIRST], tokens));
+	rig.expect(&["dial"]).await;
+	rig.connect().await;
+	rig.expect(&["established"]).await;
+	kio::clock::sleep(config(INITIAL, None).healthy * 2).await;
+	rig.goaway(REDIRECT_JWT);
+	rig.expect(&["migrating"]).await;
+	assert_eq!(dial(&mut rig.machine).await.target(), &url(REDIRECT_JWT));
+}
+
+/// Tokens set while a walk is under way refuse its next target when that caller URL carries a
+/// `jwt`, before it is dialed.
+#[kio::test]
+async fn tokens_set_mid_walk_refuse_a_later_jwt_target() {
+	let tokens = auth::Tokens::new(Vec::new());
+	let mut machine = policy_tokens(
+		config(INITIAL, None),
+		&[FIRST, "https://peer:2/?jwt=caller"],
+		tokens.clone(),
+	);
+	assert_eq!(dial(&mut machine).await.target(), &url(FIRST));
+	tokens.set(vec!["configured".parse().unwrap()]);
+	machine.failed(kio::clock::now(), TestError::Dial, Verdict::Retry);
+	let action = expect(&mut machine, &["done"]).await;
+	assert!(
+		matches!(action, Action::Done(Err(TestError::Policy(Failure::UrlJwtWithTokens)))),
+		"{action:?}"
+	);
+}
+
+/// Tokens set while a session serves on a fallback stop its probes when its caller URL carries a
+/// `jwt`, but not when a peer's redirect does. The session serves on, and clearing the tokens
+/// brings the probes back.
+#[kio::test]
+async fn tokens_beside_a_jwt_skip_probes_unless_a_peer_redirected() {
+	let token = || vec!["configured".parse().unwrap()];
+	let tokens = auth::Tokens::new(Vec::new());
+	let machine = policy_tokens(config(INITIAL, None), &["https://peer:1/?jwt=caller"], tokens.clone());
+	let mut rig = Rig::over(machine);
+	rig.expect(&["dial"]).await;
+	rig.connect().await;
+	rig.machine.fallback(kio::clock::now());
+	rig.expect(&["established"]).await;
+	tokens.set(token());
+	let skipped = kio::clock::timeout(Duration::from_secs(600), next(&mut rig.machine)).await;
+	assert!(skipped.is_err(), "{skipped:?}");
+	tokens.set(Vec::new());
+	probe(&mut rig.machine).await;
+
+	let tokens = auth::Tokens::new(token());
+	let mut rig = Rig::over(policy_tokens(config(INITIAL, None), &[FIRST], tokens));
+	rig.expect(&["dial"]).await;
+	rig.connect().await;
+	rig.expect(&["established"]).await;
+	kio::clock::sleep(config(INITIAL, None).healthy * 2).await;
+	rig.goaway(REDIRECT_JWT);
+	rig.expect(&["migrating", "dial"]).await;
+	rig.connect().await;
+	rig.machine.fallback(kio::clock::now());
+	rig.expect(&["established", "retired", "probe"]).await;
 }
 
 /// A rig over `targets`, serving the last after failing to dial the others, past the healthy bar.
@@ -1059,7 +1154,7 @@ async fn serving(config: Config, switch: TargetSwitch, targets: &[&str]) -> Rig 
 	}
 	rig.connect().await;
 	rig.expect(&["established"]).await;
-	kio::clock::sleep(config.backoff.healthy * 2).await;
+	kio::clock::sleep(config.healthy * 2).await;
 	rig
 }
 
@@ -1072,7 +1167,7 @@ async fn redirected(switch: TargetSwitch) -> Rig {
 	assert_eq!(dial(&mut rig.machine).await.target(), &url(REDIRECT));
 	rig.connect().await;
 	rig.expect(&["established", "retired"]).await;
-	kio::clock::sleep(config.backoff.healthy * 2).await;
+	kio::clock::sleep(config.healthy * 2).await;
 	rig
 }
 
@@ -1130,13 +1225,81 @@ async fn a_restored_target_fails_back() {
 	assert_eq!(dial(&mut rig.machine).await.target(), &url(FIRST));
 }
 
+#[kio::test]
+async fn redial_wakes_backoff_without_extending_the_retry_window() {
+	let mut machine = established(policy(config(INITIAL, Some(INITIAL)), &[FIRST]));
+	dial(&mut machine).await;
+	machine.failed(kio::clock::now(), TestError::Dial, Verdict::Retry);
+	expect(&mut machine, &["retrying"]).await;
+	let now = kio::clock::now();
+	machine.redial();
+	assert_eq!(dial(&mut machine).await.target(), &url(FIRST));
+	assert_eq!(kio::clock::now(), now);
+	machine.failed(now, TestError::Dial, Verdict::Retry);
+	expect(&mut machine, &["retrying"]).await;
+	kio::clock::sleep(INITIAL).await;
+	machine.redial();
+	expect(&mut machine, &["done"]).await;
+	machine.redial();
+	assert!(matches!(
+		machine.poll(kio::clock::now(), &kio::Waiter::noop()),
+		Action::Wait(None)
+	));
+}
+
+#[kio::test]
+async fn redial_leaves_an_in_flight_dial_to_finish_past_the_window() {
+	let mut rig = Rig::new(config(INITIAL, Some(INITIAL)));
+	rig.expect(&["dial"]).await;
+	let deadline = rig.waits();
+	kio::clock::sleep(INITIAL).await;
+	rig.machine.redial();
+	assert_eq!(rig.waits(), deadline);
+	rig.connect().await;
+	rig.expect(&["established"]).await;
+}
+
+#[kio::test]
+async fn redial_honors_a_redirect_before_the_credential_answer() {
+	let mut rig = Rig::new(config(INITIAL, None));
+	rig.expect(&["dial"]).await;
+	let _held = rig
+		.connect_over(Link {
+			withhold: true,
+			..Default::default()
+		})
+		.await;
+	rig.goaway(REDIRECT);
+	let draining = rig.clients[0].draining();
+	kio::wait(|waiter| draining.poll(waiter)).await.unwrap();
+	rig.machine.redial();
+	// The early redirect still pays the normal backoff for a young session.
+	rig.expect(&["established", "migrating", "retrying"]).await;
+	assert!(rig.waits().unwrap() > kio::clock::now());
+	assert_eq!(dial(&mut rig.machine).await.target(), &url(REDIRECT));
+}
+
+#[kio::test]
+async fn redial_restarts_a_redirected_dial_and_keeps_its_predecessor() {
+	let mut rig = serving(config(INITIAL, None), TargetSwitch::Keep, &[FIRST]).await;
+	rig.goaway(REDIRECT);
+	rig.expect(&["migrating", "dial"]).await;
+	rig.machine.redial();
+	rig.machine.redial();
+	rig.expect(&["abandon"]).await;
+	assert_eq!(dial(&mut rig.machine).await.target(), &url(REDIRECT));
+	assert_eq!(rig.machine.predecessor().unwrap().0, &rig.clients[0]);
+	rig.connect().await;
+	rig.expect(&["established", "retired"]).await;
+}
+
 /// Replacing targets during backoff starts the replacement walk without waiting for the old
 /// delay, under a fresh retry window.
 #[kio::test]
 async fn a_target_update_wakes_backoff() {
 	let timeout = Duration::from_secs(1);
 	let mut machine = established(policy(config(Duration::from_secs(60), Some(timeout)), &[FIRST]));
-	machine.core.config.backoff.max = None;
+	machine.core.config.backoff_mut().max = None;
 	machine.core.retry.delay = Duration::from_secs(60);
 	dial(&mut machine).await;
 	kio::clock::sleep(timeout * 9 / 10).await;
@@ -1245,7 +1408,7 @@ async fn a_redirect_keeps_what_its_walk_passed_over() {
 	rig.expect(&["migrating", "dial"]).await;
 	rig.connect().await;
 	rig.expect(&["established", "retired"]).await;
-	kio::clock::sleep(config.backoff.healthy * 2).await;
+	kio::clock::sleep(config.healthy * 2).await;
 	rig.machine.set_targets(urls(&[FIRST, SECOND, ADDED])).unwrap();
 	assert_eq!(rig.waits(), None);
 	rig.machine.set_targets(urls(&[ADDED, FIRST, SECOND])).unwrap();
@@ -1265,12 +1428,12 @@ async fn a_redirect_to_a_listed_target_keeps_its_rank() {
 		rig.expect(&["dial"]).await;
 		rig.connect().await;
 		rig.expect(&["established"]).await;
-		kio::clock::sleep(config.backoff.healthy * 2).await;
+		kio::clock::sleep(config.healthy * 2).await;
 		rig.goaway(REDIRECT);
 		rig.expect(&["migrating", "dial"]).await;
 		rig.connect().await;
 		rig.expect(&["established", "retired"]).await;
-		kio::clock::sleep(config.backoff.healthy * 2).await;
+		kio::clock::sleep(config.healthy * 2).await;
 
 		let mut wider = urls(list);
 		if !list.contains(&REDIRECT) {
@@ -1457,8 +1620,7 @@ async fn a_redirected_session_probes_its_own_address() {
 async fn connecting_once_ends_with_the_session() {
 	for restart in [Restart::Redial, Restart::Handoff] {
 		let config = Config {
-			once: true,
-			restart,
+			mode: Mode::Once,
 			..Default::default()
 		};
 		for peer in [Peer::Goaway(""), Peer::Close, Peer::Fail(Verdict::Retry)] {
@@ -1504,7 +1666,13 @@ impl Target for Fixed {
 #[kio::test]
 async fn a_refused_redirect_is_terminal() {
 	let peer = "moqt://relay.example:4443/";
-	let mut fixed = Reconnect::new(Config::default(), vec![Fixed(url(peer))], kio::clock::now()).unwrap();
+	let mut fixed = Reconnect::new(
+		Config::default(),
+		vec![Fixed(url(peer))],
+		auth::Tokens::new(Vec::new()),
+		kio::clock::now(),
+	)
+	.unwrap();
 	let (ended, _) = finish(&mut fixed, &[(peer, Peer::Goaway("moqt://relay.example:5443/"))]).await;
 	assert!(matches!(ended, Err(TestError::Policy(Failure::Fixed))), "{ended:?}");
 
@@ -1572,7 +1740,7 @@ async fn a_healthy_goaway_hands_over_to_the_redirect() {
 async fn an_unanswered_replacement_does_not_serve() {
 	const DRAIN: Duration = Duration::from_secs(5);
 	let mut config = Config::default();
-	config.goaway.handover = Duration::from_millis(500);
+	config.goaway_mut().handover = Duration::from_millis(500);
 	let mut rig = Rig::healthy_deadline(config, false).await;
 	rig.drain(DRAIN);
 	let drained = kio::clock::now();
@@ -1589,7 +1757,7 @@ async fn an_unanswered_replacement_does_not_serve() {
 		DRAIN,
 		"the only serving session closed early"
 	);
-	kio::clock::sleep(config.backoff.healthy * 10).await;
+	kio::clock::sleep(config.healthy * 10).await;
 	assert!(rig.waits().is_some(), "established by uptime");
 
 	let request = kio::wait(|waiter| requests.poll_next(waiter))
@@ -1607,7 +1775,7 @@ async fn an_unreplaced_session_serves_until_its_peer_closes_it() {
 	const DRAIN: Duration = Duration::from_secs(5);
 	for named in [true, false] {
 		let mut config = Config::default();
-		config.goaway.handover = Duration::from_millis(500);
+		config.goaway_mut().handover = Duration::from_millis(500);
 		let mut rig = match named {
 			true => Rig::healthy_deadline(config, true).await,
 			false => Rig::healthy(config, true).await,
@@ -1628,7 +1796,7 @@ async fn an_unreplaced_session_serves_until_its_peer_closes_it() {
 async fn an_unreplaced_session_ends_once_the_redials_give_up() {
 	const WINDOW: Duration = Duration::from_secs(60);
 	let mut config = config(INITIAL, Some(WINDOW));
-	config.goaway.handover = Duration::from_millis(500);
+	config.goaway_mut().handover = Duration::from_millis(500);
 	let mut rig = Rig::healthy(config, true).await;
 	rig.goaway("");
 	let drained = kio::clock::now();
@@ -1656,7 +1824,7 @@ async fn a_replaced_session_ends_at_the_sooner_deadline() {
 	const SLOW: Duration = Duration::from_secs(5);
 	for drain in [Duration::from_secs(6), Duration::from_secs(3600)] {
 		let mut config = Config::default();
-		config.goaway.handover = HANDOVER;
+		config.goaway_mut().handover = HANDOVER;
 		let mut rig = Rig::healthy_deadline(config, true).await;
 		rig.drain(drain);
 		let drained = kio::clock::now();
@@ -1681,7 +1849,7 @@ async fn a_replaced_session_ends_at_the_sooner_deadline() {
 async fn a_handoff_restart_redials_once_until_the_session_closes() {
 	for drained in [false, true] {
 		let mut config = config(INITIAL, Some(Duration::from_secs(1)));
-		config.restart = Restart::Handoff;
+		*config.restart_mut() = Restart::Handoff;
 		let mut rig = Rig::healthy(config, false).await;
 		let goaway = kio::clock::now();
 		rig.goaway("");
@@ -1834,13 +2002,14 @@ async fn a_probe_ends_at_the_connect_timeout_or_with_its_session() {
 #[kio::test]
 async fn connecting_once_never_moves() {
 	let config = Config {
-		once: true,
+		mode: Mode::Once,
 		..Default::default()
 	};
 	let mut rig = Rig::fallback(config).await;
 	kio::clock::sleep(PROBE_MAX * 2).await;
 	assert_eq!(rig.waits(), None, "probed");
 	rig.machine.handover();
+	rig.machine.redial();
 	rig.rests().await;
 }
 
@@ -1849,7 +2018,7 @@ async fn connecting_once_never_moves() {
 #[kio::test]
 async fn a_probe_waits_for_a_draining_predecessor() {
 	let mut config = Config::default();
-	config.goaway.handover = Duration::from_secs(60);
+	config.goaway_mut().handover = Duration::from_secs(60);
 	let mut rig = Rig::healthy(config, true).await;
 	rig.goaway("");
 	let left = kio::clock::now();
@@ -1858,7 +2027,7 @@ async fn a_probe_waits_for_a_draining_predecessor() {
 	rig.machine.fallback(kio::clock::now());
 	rig.expect(&["established", "retired"]).await;
 	assert!(
-		left.elapsed() >= config.goaway.handover,
+		left.elapsed() >= config.goaway().handover,
 		"the predecessor was cut short"
 	);
 	rig.expect(&["probe"]).await;
@@ -1872,7 +2041,7 @@ async fn a_probe_waits_for_a_draining_predecessor() {
 async fn a_closed_replacement_hands_back_to_the_serving_predecessor() {
 	for ours in [false, true] {
 		let config = config(INITIAL, None);
-		let handover = config.goaway.handover;
+		let handover = config.goaway().handover;
 		let mut rig = Rig::healthy(config, true).await;
 		match ours {
 			true => rig.machine.handover(),
@@ -1949,7 +2118,7 @@ async fn a_busy_predecessor_serves_until_the_cap_and_holds_the_next_handover() {
 	// The successor's peer serves nothing, so the reader stays on the predecessor.
 	rig.connect().await;
 	rig.expect(&["established"]).await;
-	let ends = kio::clock::now().saturating_add(config.goaway.handover);
+	let ends = kio::clock::now().saturating_add(config.goaway().handover);
 	assert_eq!(rig.machine.predecessor().unwrap().1, ends);
 
 	kio::clock::sleep(Duration::from_secs(2)).await;
@@ -2073,7 +2242,8 @@ fn dialing_never_logs_the_credential() {
 		url(&format!("moqt://b.example/.cluster/{SECRET}")),
 	];
 	let started = Instant::now();
-	let mut machine = Reconnect::<Url, TestError>::new(Config::default(), targets, started).unwrap();
+	let mut machine =
+		Reconnect::<Url, TestError>::new(Config::default(), targets, auth::Tokens::new(Vec::new()), started).unwrap();
 	let waiter = kio::Waiter::noop();
 
 	let mut reported = Vec::new();
@@ -2101,13 +2271,25 @@ fn dialing_never_logs_the_credential() {
 #[test]
 fn invalid_configs_are_refused() {
 	assert!(matches!(
-		Machine::new(Config::default(), Vec::new(), Instant::now()),
+		Machine::new(
+			Config::default(),
+			Vec::new(),
+			auth::Tokens::new(Vec::new()),
+			Instant::now()
+		),
 		Err(ConfigError::Empty)
 	));
-	let mut config = Config::default();
-	config.backoff.healthy = Duration::ZERO;
+	let config = Config {
+		healthy: Duration::ZERO,
+		..Default::default()
+	};
 	assert!(matches!(
-		Machine::new(config, vec![url("tcp://peer:1/")], Instant::now()),
+		Machine::new(
+			config,
+			vec![url("tcp://peer:1/")],
+			auth::Tokens::new(Vec::new()),
+			Instant::now()
+		),
 		Err(ConfigError::Healthy)
 	));
 }
@@ -2162,16 +2344,19 @@ fn each_pacing_knob_turns_off() {
 			[100; 5],
 		),
 	] {
-		let pacing = Pacing::new(&backoff);
+		let pacing = Pacing::new(&backoff, Config::default().healthy);
 		let paced: Vec<_> = std::iter::successors(Some(pacing.initial), |delay| Some(pacing.next(*delay)))
 			.take(5)
 			.collect();
 		assert_eq!(paced, delays.map(ms), "{knob}");
-		assert_eq!(pacing.healthy, defaults.healthy, "{knob}");
+		assert_eq!(pacing.healthy, Config::default().healthy, "{knob}");
 	}
-	assert_eq!(Pacing::new(&defaults).settled(), ms(400));
+	assert_eq!(Pacing::new(&defaults, Config::default().healthy).settled(), ms(400));
 	let uncapped = Backoff { max: None, ..defaults };
-	assert_eq!(Pacing::new(&uncapped).settled(), defaults.healthy);
+	assert_eq!(
+		Pacing::new(&uncapped, Config::default().healthy).settled(),
+		Config::default().healthy
+	);
 }
 
 /// What [`answered`] does with one dial, given how many came before it.
@@ -2334,19 +2519,18 @@ async fn an_unanswered_dial_times_out_and_a_dropped_one_ends_the_policy() {
 }
 
 /// A dial a signer answered presents its proof once, in SETUP: its moq-transport requests
-/// carry no token, so a decider admitting a proof once never sees it again, and a token change
-/// brings none, nor does a `jwt` its URL holds. A held token rides them instead.
+/// carry no token, so a decider admitting a proof once never sees it again. A held token rides
+/// the requests instead.
 #[kio::test]
 async fn a_signed_dial_carries_no_token_on_its_requests() {
-	for (signed, peer) in [
-		(true, "tcp://peer:1/"),
-		(true, "tcp://peer:1/?jwt=url"),
-		(false, "tcp://peer:1/"),
-	] {
-		let machine = policy(config(INITIAL, None), &[peer]);
+	for (signed, peer) in [(true, "tcp://peer:1/"), (false, "tcp://peer:1/")] {
+		let mut machine = policy(config(INITIAL, None), &[peer]);
 		let mut machine = match signed {
 			true => machine.with_dials(answered(|_| Reply::Sign).0),
-			false => machine.with_tokens(auth::Tokens::new(vec!["held".parse().unwrap()])),
+			false => {
+				machine.core.io.tokens = Some(auth::Tokens::new(vec!["held".parse().unwrap()]));
+				machine
+			}
 		};
 		let tokens = machine.core.io.tokens.clone().expect("tokens");
 		let client = dial(&mut machine).await.client(&crate::Client::new());
@@ -2369,10 +2553,8 @@ async fn a_signed_dial_carries_no_token_on_its_requests() {
 async fn a_direct_policy_ignores_credentials_redirects_and_fallbacks() {
 	let dials = Dials::<TestError>::new();
 	let targets = vec![url("tcp://peer:1/")];
-	let machine = Reconnect::direct(Config::default(), targets.clone(), kio::clock::now())
-		.unwrap()
-		.with_tokens(auth::Tokens::new(vec!["held".parse().unwrap()]))
-		.with_dials(dials.clone());
+	let machine = Reconnect::direct(Config::default(), targets.clone(), kio::clock::now()).unwrap();
+	let machine = machine.with_dials(dials.clone());
 	assert!(dials.claim(), "the direct policy claimed the dials");
 	let mut rig = Rig::over(machine);
 	assert!(dial(&mut rig.machine).await.auth.is_none());
@@ -2394,7 +2576,7 @@ async fn retrying_from_startup_keeps_its_window() {
 	machine.failed(kio::clock::now(), TestError::Dial, Verdict::Retry);
 	expect(&mut machine, &["retrying", "dial"]).await;
 
-	let window = Backoff::default().healthy;
+	let window = Config::default().healthy;
 	let mut policy = Reconnect::<_, TestError>::direct(config(INITIAL, Some(window)), vec![()], kio::clock::now())
 		.unwrap()
 		.with_retry_from_startup(true);
@@ -2413,53 +2595,13 @@ async fn retrying_from_startup_keeps_its_window() {
 }
 
 #[kio::test]
-async fn signing_disables_set_in_either_builder_order() {
-	for first in [true, false] {
-		let set = auth::Tokens::new(Vec::new());
-		let machine = policy(config(INITIAL, None), &["tcp://peer:1/"]);
-		let dials = Dials::new();
-		let _policy = if first {
-			machine.with_dials(dials).with_tokens(set.clone())
-		} else {
-			machine.with_tokens(set.clone()).with_dials(dials)
-		};
-		set.set(vec!["ignored".parse().unwrap()]);
-		assert!(matches!(set.poll_answered(&kio::Waiter::noop()), Poll::Ready(Ok(()))));
-	}
-}
-
-#[kio::test]
-async fn a_signed_attempt_waits_for_its_own_auth_streams() {
-	let dials = Dials::<TestError>::new();
+async fn signing_disables_set_with_constructor_tokens() {
 	let set = auth::Tokens::new(Vec::new());
-	let mut machine = policy(config(INITIAL, None), &["tcp://peer:1/?jwt=relay"])
-		.with_tokens(set.clone())
-		.with_dials(dials.clone());
-	let extra = "extra".parse().unwrap();
-	let watch = set.watch(&extra);
-	let (attempt, ()) = futures_util::future::join(dial(&mut machine), async {
-		dials.next().await.unwrap().present(vec![extra]);
-	})
-	.await;
-	let link = Link {
-		withhold: true,
-		..Default::default()
-	};
-	let client = attempt.client(&crate::Client::new());
-	let (session, _server, requests) = pair(client, crate::Server::new(), link).await;
-	machine.connected(kio::clock::now(), session);
-	let mut requests = requests.unwrap();
-	let mut grants = Vec::new();
-	for _ in 0..2 {
-		let request = kio::wait(|waiter| requests.poll_next(waiter)).await.unwrap();
-		if !request.token().is_empty() {
-			assert_eq!(request.token().as_ref(), b"extra");
-			assert!(set.poll_answered(&kio::Waiter::noop()).is_pending());
-		}
-		grants.push(request.accept(auth::Grant::all()));
-	}
-	set.answered().await.unwrap();
-	assert_eq!(watch.peek().grant, Some(auth::Grant::moq()));
+	let machine = policy_tokens(config(INITIAL, None), &["tcp://peer:1/"], set.clone());
+	let dials = Dials::new();
+	let _policy = machine.with_dials(dials);
+	set.set(vec!["ignored".parse().unwrap()]);
+	assert!(matches!(set.poll_answered(&kio::Waiter::noop()), Poll::Ready(Ok(()))));
 }
 
 /// A client and server feeding `subscriber` from what `publisher` serves, over a slow link. Every
@@ -2562,7 +2704,7 @@ async fn a_live_subscription_carries_across_a_handover() {
 			rig.expect(&["migrating", "dial"]).await;
 		}
 		// A handshake slower than the whole handover, as QUIC on a loaded host.
-		kio::clock::sleep(config.goaway.handover + Duration::from_secs(2)).await;
+		kio::clock::sleep(config.goaway().handover + Duration::from_secs(2)).await;
 		rig.waits();
 		assert!(
 			rig.machine.predecessor().is_some(),
@@ -2576,7 +2718,7 @@ async fn a_live_subscription_carries_across_a_handover() {
 		let established = kio::clock::now();
 		rig.expect(&["retired"]).await;
 		assert!(
-			kio::clock::now() < established.saturating_add(config.goaway.handover),
+			kio::clock::now() < established.saturating_add(config.goaway().handover),
 			"the predecessor held its reader until the handover ended"
 		);
 		assert!(is_closed(&rig.clients[0]) && !is_closed(&rig.clients[1]));

@@ -15,9 +15,15 @@ let server = moq_webrtc::Server::bind("127.0.0.1:0".parse()?, Default::default()
 let app = axum::Router::new().nest("/whep", server.subscribe_router(origin));
 ```
 
-The default `server` feature provides axum routers without authentication. Authorize
-requests before serving them. With default features disabled, use `whip::accept` or
-`whep::accept` in your own handlers, or dial a remote gateway with `Client`.
-The `test-support` feature enables simulated networking for tests.
+With `default-features = false`, use `Server::bind` with `whip::accept` or
+`whep::accept` in your own HTTP handlers. Enable any of the default features independently.
+
+- `server` provides axum routers without authentication. Authorize requests before serving them.
+- `demux` adds `Server::feed` to share a QUIC listener's UDP port via `moq-tokio`.
+- `client` adds the reqwest dialer. Build it with `Client::new(Default::default())?`,
+  then call `client.pull(Pull::new(url, &publisher, path))` for WHEP or
+  `client.publish(Push::new(url, source))` for WHIP. Await each call for the session's lifetime.
+
+The `_test` feature enables simulated networking for tests.
 
 [WebRTC gateway](https://doc.moq.dev/bin/webrtc) · [API reference](https://docs.rs/moq-webrtc) · [Source](https://github.com/moq-dev/moq/blob/main/rs/moq-webrtc/src/lib.rs)

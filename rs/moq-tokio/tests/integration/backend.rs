@@ -264,14 +264,24 @@ async fn quic_cert_reload() {
 /// the certificate is required, or else accepted without an identity.
 async fn mtls_test(require: bool) {
 	let pki = Authority::new();
-	let mut config = serving([&pki.server]);
-	config.tls.root = vec![pki.ca.cert.clone()];
-	config.tls.require = require;
+	let mut tls = moq_tokio::tls::Listen::default();
+	tls.cert = vec![pki.server.cert.clone()];
+	tls.key = vec![pki.server.key.clone()];
+	tls.client_auth = moq_tokio::tls::ClientAuth::Roots {
+		roots: vec![pki.ca.cert.clone()],
+		require,
+	};
 	// One shared tuning, handed to both roles the way a binary would.
 	let mut quic = moq_tokio::quic::Config::default();
 	quic.gso = Some(false);
 	quic.ping_interval = Some(Duration::from_secs(1).into());
-	let (mut server, addr) = listen(config, quic.clone()).await;
+	kio::clock::host_time(); // real sockets
+	let mut config = moq_tokio::server::Config::default();
+	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.tls = Some(tls.load().expect("server identity"));
+	config.quic = quic.clone();
+	let mut server = config.init().expect("server").listen().await.expect("listen");
+	let addr = server.local_addr().expect("local addr");
 	// Dial the IP while verifying the certificate's localhost name.
 	let url: url::Url = format!("https://{addr}").parse().unwrap();
 
@@ -524,9 +534,10 @@ async fn quic_client_close_drains_finished_track() {
 /// Wait until a second session replaced `connection`'s first.
 async fn replaced(connection: &moq_tokio::Connection) {
 	let monitor = connection.monitor();
-	let mut seen = monitor.state();
+	let mut watch = monitor.watch();
+	let mut seen = watch.current();
 	while seen.connects < 2 || !matches!(seen.phase, moq_tokio::connection::Phase::Connected { .. }) {
-		seen = monitor.state_changed(seen.revision).await.expect("connection stopped");
+		seen = watch.changed().await.expect("connection stopped");
 	}
 }
 

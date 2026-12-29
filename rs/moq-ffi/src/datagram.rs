@@ -8,7 +8,7 @@ use crate::consumer::MoqBroadcastConsumer;
 use crate::error::MoqError;
 use crate::ffi::{Background, OneShot, Poisonable, Polled};
 use crate::media::MoqDatagram;
-use crate::producer::{Child, Children, MoqBroadcastProducer};
+use crate::producer::{Child, Hold, MoqBroadcastProducer, Owner};
 
 /// Publisher properties of a datagram track, fixed at creation.
 #[derive(Clone, Default, uniffi::Record)]
@@ -48,6 +48,8 @@ impl From<moq_net::datagram::Info> for MoqDatagramInfo {
 #[uniffi::export]
 impl MoqBroadcastProducer {
 	/// Create a live datagram track in its own namespace.
+	///
+	/// Errors with `Duplicate` while a live datagram track holds the name.
 	pub fn create_datagrams(
 		&self,
 		name: String,
@@ -59,8 +61,8 @@ impl MoqBroadcastProducer {
 			let producer = state
 				.broadcast
 				.create_datagrams(name, info)
-				.ok_or(moq_net::Error::Duplicate)?;
-			MoqDatagramProducer::child(producer, &state.children)
+				.ok_or(MoqError::Duplicate)?;
+			MoqDatagramProducer::child(producer, &self.owner)
 		})
 	}
 }
@@ -120,12 +122,14 @@ impl MoqBroadcastConsumer {
 #[derive(uniffi::Object)]
 pub struct MoqDatagramProducer {
 	inner: Polled<moq_net::datagram::Producer>,
+	hold: Hold,
 }
 
 impl MoqDatagramProducer {
-	fn child(producer: moq_net::datagram::Producer, children: &Children) -> Result<Arc<Self>, MoqError> {
-		children.adopt(Arc::new(Self {
+	fn child(producer: moq_net::datagram::Producer, owner: &Arc<Owner>) -> Result<Arc<Self>, MoqError> {
+		owner.adopt(Arc::new(Self {
 			inner: Polled::new(producer),
+			hold: Hold::new(owner),
 		}))
 	}
 }
@@ -134,6 +138,7 @@ impl Child for MoqDatagramProducer {
 	fn close(&self) {
 		let _guard = crate::ffi::enter();
 		drop(self.inner.take(|_| Ok(())));
+		self.hold.release();
 	}
 }
 
@@ -400,14 +405,14 @@ impl MoqDatagramConsumer {
 #[derive(uniffi::Object)]
 pub struct MoqDatagramRequests {
 	inner: Polled<moq_net::broadcast::DatagramRequests>,
-	children: Children,
+	hold: Hold,
 }
 
 impl MoqDatagramRequests {
-	pub(crate) fn new(requests: moq_net::broadcast::DatagramRequests, children: Children, driver: Background) -> Self {
+	pub(crate) fn new(requests: moq_net::broadcast::DatagramRequests, owner: &Arc<Owner>, driver: Background) -> Self {
 		Self {
 			inner: Polled::new(requests).supervised(driver),
-			children,
+			hold: Hold::new(owner),
 		}
 	}
 }
@@ -427,17 +432,18 @@ impl MoqDatagramRequests {
 				})
 			})
 			.await?;
-		Ok(request.map(|request| {
-			Arc::new(MoqDatagramRequest {
-				inner: OneShot::new(request),
-				children: self.children.clone(),
-			})
-		}))
+		let Some(request) = request else { return Ok(None) };
+		Ok(Some(Arc::new(MoqDatagramRequest {
+			inner: OneShot::new(request),
+			// Released by a cancel since, whose call this is.
+			owner: self.hold.owner().map_err(|_| MoqError::Cancelled)?,
+		})))
 	}
 
 	/// Cancel the handler and reject requests it has not handed out.
 	pub fn cancel(&self) {
 		self.inner.cancel();
+		self.hold.release();
 	}
 }
 
@@ -445,7 +451,7 @@ impl MoqDatagramRequests {
 #[derive(uniffi::Object)]
 pub struct MoqDatagramRequest {
 	inner: OneShot<moq_net::datagram::Request>,
-	children: Children,
+	owner: Arc<Owner>,
 }
 
 #[uniffi::export]
@@ -465,7 +471,7 @@ impl MoqDatagramRequest {
 		let _guard = crate::ffi::enter();
 		let info = info.unwrap_or_default().try_into()?;
 		self.inner
-			.answer(|request| MoqDatagramProducer::child(request.accept(info), &self.children))
+			.answer(|request| MoqDatagramProducer::child(request.accept(info), &self.owner))
 	}
 
 	/// Reject this request with an application error code.

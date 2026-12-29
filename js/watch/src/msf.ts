@@ -40,12 +40,9 @@ function decodeInit(track: Msf.Track): Uint8Array | undefined {
 }
 
 // An unknown codec is kept for the player to skip, but a known one's string must parse.
-function toCodec(
-	track: Msf.Track,
-	schema: typeof Catalog.VideoConfigSchema.shape.codec | typeof Catalog.AudioConfigSchema.shape.codec,
-): string {
+function toCodec(track: Msf.Track, valid: (codec: string) => boolean): string {
 	if (track.codec === undefined) throw new Error(`MSF ${track.role} track ${track.name} missing codec`);
-	if (!schema.safeParse(track.codec).success)
+	if (!valid(track.codec))
 		throw new Error(`MSF ${track.role} track ${track.name} has malformed codec ${track.codec}`);
 	return track.codec;
 }
@@ -89,7 +86,7 @@ function cmafDescription(track: Msf.Track, codec: string, init: Uint8Array): str
 function toVideoConfig(track: Msf.Track): Catalog.VideoConfig | undefined {
 	const container = toContainer(track);
 	if (!container) return undefined;
-	const codec = toCodec(track, Catalog.VideoConfigSchema.shape.codec);
+	const codec = toCodec(track, (codec) => Catalog.VideoConfigSchema.safeParse({ codec }).success);
 	const init = decodeInit(track);
 	let description: string | undefined;
 	if (init)
@@ -169,7 +166,11 @@ function cmafParams(init: Uint8Array): AudioParams | undefined {
 function toAudioConfig(track: Msf.Track): Catalog.AudioConfig | undefined {
 	const container = toContainer(track);
 	if (!container) return undefined;
-	const codec = toCodec(track, Catalog.AudioConfigSchema.shape.codec);
+	const codec = toCodec(
+		track,
+		// The smallest valid config, so only the codec can fail it: the track's own parameters are read below.
+		(codec) => Catalog.AudioConfigSchema.safeParse({ codec, sampleRate: 48_000, numberOfChannels: 2 }).success,
+	);
 	const init = decodeInit(track);
 
 	// Only a 32-bit decimal count (with an optional `+`, as Rust's u32 parse takes) is a channel

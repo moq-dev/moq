@@ -2,8 +2,7 @@
 //!
 //! Everything else takes time from its caller: drivers are polled with an instant,
 //! and cache pools collect at the one they are handed. What reads the clock here is
-//! the explicit [`Timestamp::now`](crate::Timestamp::now) convenience, the
-//! [`anchor`] that maps an instant onto a timestamp, the arrival a group stamps on
+//! the [`anchor`] used by `Timestamp::from(instant)`, the arrival a group stamps on
 //! each frame it caches, the cache's wall-clock staleness, and the [`Captured`]
 //! clock a datagram track ages its datagrams on, so a port swaps this module for its
 //! platform's clock.
@@ -70,8 +69,8 @@ impl Captured {
 	}
 }
 
-/// Where [`Timestamp`](crate::Timestamp)s count from: an instant, and the
-/// timestamp it maps to.
+/// The instant and offset used by `Timestamp::from(instant)`.
+/// [`Timestamp::from_instant`](crate::Timestamp::from_instant) counts from zero instead.
 ///
 /// A timestamp isn't a real clock; it only needs to be non-negative and roughly
 /// monotonic with wall time. A random jitter per ambient clock makes it read late,

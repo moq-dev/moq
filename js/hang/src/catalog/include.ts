@@ -1,5 +1,6 @@
 import * as z from "zod/mini";
-import { RelativeBroadcastSchema } from "./path.ts";
+import type { Shape } from "../shape.ts";
+import { type RelativeBroadcast, RelativeBroadcastSchema } from "./path.ts";
 
 /**
  * A whole broadcast whose own catalog describes its renditions, listed without opening it.
@@ -12,10 +13,12 @@ import { RelativeBroadcastSchema } from "./path.ts";
  * the catalog without starting media. Its rendition IDs belong to that broadcast, never the
  * listing catalog.
  */
-export const IncludeSchema = z.object({
-	/** The include's broadcast, relative to the broadcast serving this catalog. */
+export const IncludeSchema: z.ZodMiniType<Include> = z.object({
 	broadcast: RelativeBroadcastSchema,
-});
+} satisfies Shape<Include>);
 
 /** A whole broadcast listed for explicit, lazy selection. */
-export type Include = z.infer<typeof IncludeSchema>;
+export type Include = {
+	/** The include's broadcast, relative to the broadcast serving this catalog. */
+	broadcast: RelativeBroadcast;
+};

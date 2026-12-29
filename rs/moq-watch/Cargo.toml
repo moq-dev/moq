@@ -23,9 +23,6 @@ default = []
 mediacodec = ["moq-video/mediacodec"]
 # NVDEC (Linux, dlopen'd at runtime; a no-op elsewhere).
 nvidia = ["moq-video/nvidia"]
-# Software H.264 decode through moq-video's vendored OpenH264 backend. Off by
-# default like moq-video's; release builds enable it.
-openh264 = ["moq-video/openh264"]
 # Audio through a speaker (`audio::Speaker`). Off by default because on Linux the
 # device stack links libasound through cpal; pulled PCM (`audio::Output::Pcm`)
 # and decoded pictures need no device.
@@ -60,6 +57,8 @@ moq-shaper = { path = "../moq-shaper" }
 # A local origin the tests publish into and play from, and the server and client the
 # shaped run plays over.
 moq-tokio = { path = "../moq-tokio" }
+# The tests encode with OpenH264, the one encoder a GPU-less host has.
+moq-video = { path = "../moq-video", features = ["openh264"] }
 rind-rustls = { workspace = true }
 swole = { workspace = true }
 # A runtime for the tests to drive players on, paused so playback runs on mocked time, or

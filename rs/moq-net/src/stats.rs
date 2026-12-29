@@ -165,10 +165,14 @@
 //! [`Registry::report`] refills a caller-owned [`Report`] with the current
 //! per-broadcast detail and prunes
 //! entries no longer referenced by any guard, so a publisher draining the
-//! registry on an interval keeps it bounded. A full registry that is never
-//! drained accumulates one entry per broadcast path ever seen; call
+//! registry on an interval forgets paths that ended. Call
 //! [`Registry::report`] periodically if you enable a registry without
 //! attaching a publisher, or use [`Registry::aggregate`] for node totals alone. [`Registry::snapshot`] never prunes.
+//!
+//! What peers name never grows it without bound either way: once
+//! [`Config::max_entries_per_prefix`] paths are counted apart directly beneath a prefix, a
+//! new one is counted on the prefix's own entry instead. Totals stay exact, as does
+//! everything at and beneath a [`Registry::level`] held since before the path was counted.
 //!
 //! # Snapshot atomicity
 //!
@@ -193,11 +197,11 @@
 //! separately, visible only through the returned handle. The `moq-stats`
 //! publisher excludes its own top-level subtree this way, breaking the feedback
 //! loop where serving a stats broadcast would itself generate more stats
-//! traffic. [`Config::exclude_rooted`] does the same for a subtree under each
-//! session's own root, where a relay presents that root's stats.
+//! traffic. [`Config::exclude_nested`] does the same wherever the name occurs in a
+//! path, as each level's own stats are published beneath it.
 
 use std::{
-	collections::{HashMap, HashSet},
+	collections::{BTreeMap, HashMap, HashSet},
 	fmt,
 	sync::{
 		Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -217,6 +221,7 @@ use crate::{
 mod lag;
 mod outcomes;
 mod routes;
+mod rows;
 mod timeliness;
 mod windows;
 pub(crate) use lag::{Frontier, Produced};
@@ -288,6 +293,48 @@ pub(crate) struct Counters {
 struct Held {
 	count: u64,
 	since: Option<kio::clock::Wall>,
+	/// Active ingress publisher identities and their announce refcounts. The map is
+	/// bounded by the number of live announces. The stats readout applies the
+	/// per-path identity cap, so an identity that arrives after the cap still
+	/// retains an accurate refcount while it is live.
+	publishers: BTreeMap<String, u64>,
+}
+
+/// The most distinct active publisher identities reported for one path and tier.
+const MAX_PUBLISHERS_PER_PATH: usize = 64;
+
+impl Held {
+	fn open_publisher(&mut self, publisher: Option<&str>) {
+		let Some(publisher) = publisher else { return };
+		if let Some(count) = self.publishers.get_mut(publisher) {
+			*count += 1;
+		} else {
+			self.publishers.insert(publisher.to_owned(), 1);
+		}
+	}
+
+	fn close_publisher(&mut self, publisher: Option<&str>) {
+		let Some(publisher) = publisher else { return };
+		let Some(count) = self.publishers.get_mut(publisher) else {
+			return;
+		};
+		*count -= 1;
+		if *count == 0 {
+			self.publishers.remove(publisher);
+		}
+	}
+
+	fn transfer_publisher(&mut self, old: Option<&str>, new: Option<&str>) {
+		if old == new {
+			return;
+		}
+		self.close_publisher(old);
+		self.open_publisher(new);
+	}
+
+	fn publisher_ids(&self) -> Vec<String> {
+		self.publishers.keys().take(MAX_PUBLISHERS_PER_PATH).cloned().collect()
+	}
 }
 
 /// Atomic backing for one [`Content`] readout.
@@ -366,9 +413,9 @@ impl Counters {
 	/// The counters and, while this side holds an announcement, when it began to, read
 	/// under the lock announce guards bump their counts in, so a start is reported
 	/// exactly when `announces_started > announces_ended`.
-	fn readout(&self) -> (Traffic, Option<kio::clock::Wall>) {
+	fn readout(&self) -> (Traffic, Option<kio::clock::Wall>, Vec<String>) {
 		let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-		(self.snapshot(), held.since)
+		(self.snapshot(), held.since, held.publisher_ids())
 	}
 }
 
@@ -1156,6 +1203,8 @@ pub struct Report {
 	pub traffic: Vec<TrafficEntry>,
 	/// Per-`(tier, root, label)` connected-session presence.
 	pub sessions: Vec<SessionEntry>,
+	/// The path of every [`Level`] held, once each.
+	pub levels: Vec<Path>,
 }
 
 /// One `(broadcast, tier)` row of a [`Report`].
@@ -1170,6 +1219,8 @@ pub struct TrafficEntry {
 	pub publisher: Traffic,
 	/// Ingress counters (this node consuming from peers).
 	pub subscriber: Traffic,
+	/// Distinct active opaque publisher identities on the ingress side, sorted and capped.
+	pub publishers: Vec<String>,
 	/// When each side began holding the broadcast announced, while it does.
 	pub announced: Announced,
 	/// This is the entry's final readout: no guard holds it, so the registry
@@ -1297,11 +1348,15 @@ pub struct Config {
 	/// A publisher excludes its own stats subtree (`.stats`) this way, breaking
 	/// the stats-of-stats feedback loop. Empty by default.
 	pub exclude: Prefixes,
-	/// Prefixes matched against a path relative to the counting session's root:
-	/// a path at or beneath one under that root is not tracked for that session. A
-	/// relay that presents each root's stats under the root excludes that subtree
-	/// this way. Empty (the default) excludes nothing.
-	pub exclude_rooted: Prefixes,
+	/// Prefixes matched from every segment of a path on, not its first alone: with `.stats`,
+	/// neither `.stats/node` nor `room/.stats/node` is tracked. A relay that publishes each
+	/// level's stats beneath it excludes them all this way. Empty (the default) excludes nothing.
+	pub exclude_nested: Prefixes,
+	/// Most paths counted apart directly beneath any one prefix by a full registry, with 33
+	/// times as many beneath any one [level](Registry::level) in all. Past either, a new path is
+	/// counted on the entry of the prefix that is full, or of the level. Defaults to 256. Zero
+	/// counts by level alone.
+	pub max_entries_per_prefix: usize,
 	/// Whether each [`Session`] keeps the tracks it serves its peer apart, for
 	/// [`Session::tracks`] and [`Session::track`]. Off (the default), sessions keep no
 	/// per-track traffic counters.
@@ -1315,7 +1370,8 @@ impl Default for Config {
 		Self {
 			max_tiers: 64,
 			exclude: Prefixes::default(),
-			exclude_rooted: Prefixes::default(),
+			exclude_nested: Prefixes::default(),
+			max_entries_per_prefix: 256,
 			tracks: false,
 			windows: None,
 			excluded_egress: Vec::new(),
@@ -1351,10 +1407,17 @@ impl Config {
 		total
 	}
 
-	/// Add a prefix to exclude under each session's root. May be chained to
-	/// exclude several. See [`Self::exclude_rooted`].
-	pub fn with_exclude_rooted(mut self, prefix: Prefix) -> Self {
-		self.exclude_rooted.insert(prefix);
+	/// Add a prefix to exclude wherever it occurs in a path. May be chained to
+	/// exclude several. See [`Self::exclude_nested`].
+	pub fn with_exclude_nested(mut self, prefix: Prefix) -> Self {
+		self.exclude_nested.insert(prefix);
+		self
+	}
+
+	/// Set how many paths are counted apart beneath one prefix. See
+	/// [`Self::max_entries_per_prefix`].
+	pub fn with_max_entries_per_prefix(mut self, max: usize) -> Self {
+		self.max_entries_per_prefix = max;
 		self
 	}
 
@@ -1403,6 +1466,8 @@ struct Shared {
 	outcomes: outcomes::Listeners,
 	windows: Option<Arc<windows::Source>>,
 	entries: Lock<HashMap<Path, Arc<BroadcastEntry>>>,
+	/// Which entry counts each path. Lock after `entries`.
+	rows: Lock<rows::Rows>,
 	/// Connected-session gauges keyed by `(tier, (root, label))`. Independent of any
 	/// broadcast; surfaced on the per-tier session tracks and in the totals and
 	/// presence tracks. A tier's inner map is
@@ -1573,7 +1638,7 @@ impl Registry {
 	/// unless a guard still holds it.
 	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn bump_publisher_bytes(&self, path: impl Into<Path>, tier: &Tier, n: u64) {
-		let Some(entry) = self.entry(path, &Path::empty(), &self.tier_or_default(tier.clone())) else {
+		let Some(entry) = self.entry(path, &self.tier_or_default(tier.clone())) else {
 			return;
 		};
 		entry.publisher.bytes.fetch_add(n, Ordering::Relaxed);
@@ -1583,20 +1648,57 @@ impl Registry {
 	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn publisher_meter(&self, path: impl Into<Path>, tier: &Tier) -> Meter {
 		Meter {
-			target: self
-				.entry(path, &Path::empty(), &self.tier_or_default(tier.clone()))
-				.map(|counters| {
-					Arc::new(Target::Report {
-						counters,
-						account: None,
-					})
-				}),
+			target: self.entry(path, &self.tier_or_default(tier.clone())).map(|counters| {
+				Arc::new(Target::Report {
+					counters,
+					account: None,
+				})
+			}),
 			..Meter::default()
 		}
 	}
 
-	/// The counters for `path`, as a session scoped to `root` counts it.
-	fn entry(&self, path: impl Into<Path>, root: &Path, tier: &Tier) -> Option<Arc<TierCounters>> {
+	/// Report `path` apart while the returned handle lives: what is counted at and beneath it is
+	/// never rolled up into an entry above it (see [`Config::max_entries_per_prefix`]), and a
+	/// [`moq-stats`](https://docs.rs/moq-stats) producer publishes a view of it alone.
+	///
+	/// A path that [`Config::exclude_nested`] excludes stands for the one above the excluded
+	/// name, which that name's stats are of.
+	///
+	/// A session holds one for the [root](SessionInfo::root) it is scoped to, and
+	/// [`Session::level`] for whatever else its peer may read. Hold one for the empty path to
+	/// publish a view of the whole node. Does nothing on a disabled or aggregate registry.
+	pub fn level(&self, path: impl Into<Path>) -> Level {
+		let path = path.into();
+		let path = match self.excluded(&path) {
+			Some(depth) => path.head(depth).expect("no deeper than the path"),
+			None => path,
+		};
+		let shared = self.full().cloned();
+		if let Some(shared) = &shared {
+			shared.rows.lock().hold(&path);
+		}
+		Level { shared, path }
+	}
+
+	/// [`Self::level`] for a session, whose reach never publishes a view of the whole node.
+	fn session_level(&self, path: &Path) -> Option<Level> {
+		(!path.is_empty() && self.excluded(path) != Some(0)).then(|| self.level(path))
+	}
+
+	/// How many segments of `path` precede the first name [`Config::exclude_nested`] excludes.
+	fn excluded(&self, path: &Path) -> Option<usize> {
+		let nested = &self.config.exclude_nested;
+		if nested.is_empty() {
+			return None;
+		}
+		(0..)
+			.map_while(|depth| path.skip(depth))
+			.position(|rest| nested.matches(rest.as_str()))
+	}
+
+	/// The counters for `path`.
+	fn entry(&self, path: impl Into<Path>, tier: &Tier) -> Option<Arc<TierCounters>> {
 		// A disabled registry never allocates state.
 		if !self.is_enabled() {
 			return None;
@@ -1605,13 +1707,7 @@ impl Registry {
 		// Skip excluded paths (our own stats broadcasts and any sibling category
 		// under the same prefix) so serving a stats broadcast doesn't generate
 		// more stats.
-		if self.config.exclude.matches(path.as_str()) {
-			return None;
-		}
-		if !self.config.exclude_rooted.is_empty()
-			&& let Some(relative) = path.strip_prefix(root)
-			&& self.config.exclude_rooted.matches(relative.as_str())
-		{
+		if self.config.exclude.matches(path.as_str()) || self.excluded(&path).is_some() {
 			return None;
 		}
 		let shared = match &self.storage {
@@ -1619,16 +1715,21 @@ impl Registry {
 			Storage::Aggregate(total) => return Some(total.traffic.clone()),
 			Storage::Full(shared) => shared,
 		};
-		let entry = shared
-			.entries
-			.lock()
+		let mut entries = shared.entries.lock();
+		let path = match entries.contains_key(&path) {
+			true => path,
+			false => shared.rows.lock().place(&path, self.config.max_entries_per_prefix),
+		};
+		let entry = entries
 			.entry(path.clone())
 			.or_insert_with(|| {
+				shared.rows.lock().insert(&path);
 				Arc::new(BroadcastEntry {
 					tiers: Mutex::default(),
 				})
 			})
 			.clone();
+		drop(entries);
 		Some(entry.tier(tier, &path, shared.windows.as_ref()))
 	}
 
@@ -1720,8 +1821,8 @@ impl Registry {
 	///
 	/// Clears `report`, keeping its capacity so a caller draining on an
 	/// interval reuses one report instead of allocating per drain, then fills
-	/// every `(broadcast, tier)` traffic readout and every `(tier, root, label)`
-	/// session gauge. Enabled track activity rows close with their broadcast.
+	/// every `(broadcast, tier)` traffic readout, every `(tier, root, label)`
+	/// session gauge and every held level. Enabled track activity rows close with their broadcast.
 	/// Entries no guard references anymore are dropped after
 	/// their final readout, which is marked `closed`, so a publisher draining on
 	/// an interval sees the closing readout exactly once. A pruned path that
@@ -1733,6 +1834,7 @@ impl Registry {
 	pub fn report(&self, report: &mut Report, now: Instant) {
 		report.traffic.clear();
 		report.sessions.clear();
+		report.levels.clear();
 		let Some(shared) = self.full() else { return };
 		self.collect_wire();
 		let mut retired = shared.retired.lock();
@@ -1746,13 +1848,14 @@ impl Registry {
 			tiers.retain(|tier, counters| {
 				counters.frontiers.sample(now);
 				let closed = free && Arc::strong_count(counters) == 1;
-				let (publisher, publisher_since) = counters.publisher.readout();
-				let (subscriber, subscriber_since) = counters.subscriber.readout();
+				let (publisher, publisher_since, _) = counters.publisher.readout();
+				let (subscriber, subscriber_since, publishers) = counters.subscriber.readout();
 				report.traffic.push(TrafficEntry {
 					path: path.clone(),
 					tier: tier.clone(),
 					publisher,
 					subscriber,
+					publishers,
 					announced: Announced {
 						publisher: publisher_since,
 						subscriber: subscriber_since,
@@ -1767,6 +1870,9 @@ impl Registry {
 				!closed
 			});
 			let closed = free && tiers.is_empty();
+			if closed {
+				shared.rows.lock().remove(path);
+			}
 			!closed
 		});
 
@@ -1797,6 +1903,7 @@ impl Registry {
 			});
 			!labels.is_empty()
 		});
+		report.levels.extend(shared.rows.lock().levels().cloned());
 	}
 
 	/// Sample each source once before taking the counter maps, independently of held tracks.
@@ -1806,6 +1913,35 @@ impl Registry {
 		let live: Vec<_> = sources.lock().values().filter_map(Weak::upgrade).collect();
 		for source in live {
 			source.sample(false);
+		}
+	}
+}
+
+/// Keeps one path reported apart, from [`Registry::level`] or [`Session::level`].
+#[must_use = "dropping a level stops reporting it apart"]
+pub struct Level {
+	/// `None` for a registry that reports no paths.
+	shared: Option<Arc<Shared>>,
+	path: Path,
+}
+
+impl Level {
+	/// The path reported apart.
+	pub fn path(&self) -> &Path {
+		&self.path
+	}
+}
+
+impl fmt::Debug for Level {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_tuple("Level").field(&self.path).finish()
+	}
+}
+
+impl Drop for Level {
+	fn drop(&mut self) {
+		if let Some(shared) = &self.shared {
+			shared.rows.lock().release(&self.path);
 		}
 	}
 }
@@ -1868,6 +2004,8 @@ pub struct SessionInfo {
 	/// The origin root the session is scoped to, empty (the default) for none.
 	/// Fixed for the session's life: a [`Session::retag`] keeps it.
 	pub root: Path,
+	/// An opaque publisher identity attached to ingress announce stats.
+	pub publisher: Option<String>,
 }
 
 impl SessionInfo {
@@ -1884,12 +2022,19 @@ impl SessionInfo {
 			endpoint: None,
 			started: Instant::now(),
 			root: Path::empty(),
+			publisher: None,
 		}
 	}
 
 	/// Set the root the session is scoped to.
 	pub fn with_root(mut self, root: impl Into<Path>) -> Self {
 		self.root = root.into();
+		self
+	}
+
+	/// Set the opaque publisher identity reported on live ingress stats paths.
+	pub fn with_publisher(mut self, publisher: impl Into<Option<String>>) -> Self {
+		self.publisher = publisher.into();
 		self
 	}
 }
@@ -1931,6 +2076,7 @@ impl Handle {
 		let SessionInfo {
 			label,
 			root,
+			publisher,
 			endpoint,
 			started,
 		} = info;
@@ -1969,6 +2115,7 @@ impl Handle {
 				disconnected: false,
 				tier: self.tier.clone(),
 				label,
+				publisher,
 				presence,
 			}),
 			payload,
@@ -1979,6 +2126,7 @@ impl Handle {
 				registry: self.stats.clone(),
 				endpoint,
 				started,
+				_level: self.stats.session_level(&root),
 				root,
 				connected: matches!(context, Context::Session),
 				account: Arc::new(Account {
@@ -1988,6 +2136,8 @@ impl Handle {
 				traffic,
 				generation: AtomicU64::new(0),
 				viewers: Mutex::new(HashMap::new()),
+				ingress_announces: Mutex::new(HashMap::new()),
+				announce_ids: AtomicU64::new(0),
 				tracks: self.stats.config.tracks.then(Arc::default),
 				held: Mutex::new(Vec::new()),
 				wire: Mutex::new(Vec::new()),
@@ -2264,6 +2414,8 @@ struct SessionInner {
 	registry: Registry,
 	/// The origin root the session is scoped to; a retag keeps it.
 	root: Path,
+	/// Reports that root apart while the session lives.
+	_level: Option<Level>,
 	/// This session's payload bytes, shared with the meters it hands out.
 	traffic: Arc<SessionTraffic>,
 	/// What meters not narrowed to an egress track count toward.
@@ -2274,6 +2426,9 @@ struct SessionInner {
 	/// subscription this context opens for a broadcast bumps `broadcasts_started`, the last
 	/// to close bumps `broadcasts_ended` on the same counters, even across a tier change.
 	viewers: Mutex<HashMap<Path, Viewer>>,
+	/// Active ingress announce guards and their current publisher identities.
+	ingress_announces: Mutex<HashMap<u64, IngressAnnounce>>,
+	announce_ids: AtomicU64,
 	/// The egress tracks some handle of this context holds, or `None` unless
 	/// [`Config::tracks`] asked to keep them apart.
 	tracks: Option<Arc<Tracks>>,
@@ -2285,6 +2440,11 @@ struct SessionInner {
 	/// Counted whether or not the registry meters anything.
 	#[cfg(feature = "_relay")]
 	publications: Publications,
+}
+
+struct IngressAnnounce {
+	counters: Arc<TierCounters>,
+	publisher: Option<String>,
 }
 
 /// How many broadcasts and claims a session's peer holds announced to this node.
@@ -2329,6 +2489,7 @@ struct Current {
 	disconnected: bool,
 	tier: Tier,
 	label: Path,
+	publisher: Option<String>,
 	/// The presence gauge for `(tier, label)`, or `None` for a disabled registry.
 	presence: Option<Arc<SessionCounters>>,
 }
@@ -2472,6 +2633,14 @@ impl Drop for Carried {
 }
 
 impl Session {
+	/// Hold a [`Registry::level`] for `path`, an absolute prefix this session's peer may read
+	/// besides its root. `None` where there is nothing to hold: for the whole node, which one
+	/// session's reach never publishes, and for an untracked session.
+	pub fn level(&self, path: impl Into<Path>) -> Option<Level> {
+		let inner = self.inner.as_ref()?;
+		inner.registry.session_level(&path.into())
+	}
+
 	pub(crate) fn with_peer_acks(mut self, peer_acks: bool) -> Self {
 		self.peer_acks = peer_acks;
 		self
@@ -2559,6 +2728,12 @@ impl Session {
 			.collect()
 	}
 
+	/// The transport the embedder named in [`SessionInfo::with_endpoint`], for logs.
+	pub(crate) fn transport(&self) -> Option<&str> {
+		let endpoint = self.inner.as_ref()?.endpoint.as_ref()?;
+		Some(&endpoint.transport)
+	}
+
 	/// Record how a transport session under this connected context ended, shared across
 	/// clones. A reconnect's later end replaces an earlier one, so the context fails only
 	/// if its last session did.
@@ -2610,7 +2785,18 @@ impl Session {
 	/// A new tier beyond [`Config::max_tiers`] records under the default tier.
 	pub fn retag(&self, tier: Tier, label: impl Into<Path>) {
 		let Some(inner) = &self.inner else { return };
-		self.retag_admitted(inner.registry.tier_or_default(tier), label.into());
+		self.retag_admitted(inner.registry.tier_or_default(tier), label.into(), None, false);
+	}
+
+	/// Retag a session and update its opaque publisher identity in place.
+	pub fn retag_with_publisher(&self, tier: Tier, label: impl Into<Path>, publisher: impl Into<Option<String>>) {
+		let Some(inner) = &self.inner else { return };
+		self.retag_admitted(
+			inner.registry.tier_or_default(tier),
+			label.into(),
+			publisher.into(),
+			true,
+		);
 	}
 
 	/// Retag a revalidated session only if its new tier can be admitted.
@@ -2621,14 +2807,32 @@ impl Session {
 		{
 			return false;
 		}
-		self.retag_admitted(tier, label.into());
+		self.retag_admitted(tier, label.into(), None, false);
 		true
 	}
 
-	fn retag_admitted(&self, tier: Tier, label: Path) {
+	/// Retag a revalidated session and update its opaque publisher identity in place.
+	#[cfg(feature = "_relay")]
+	pub fn try_retag_with_publisher(&self, tier: Tier, label: impl Into<Path>, publisher: Option<String>) -> bool {
+		if let Some(inner) = &self.inner
+			&& !inner.registry.admit_tier(&tier)
+		{
+			return false;
+		}
+		self.retag_admitted(tier, label.into(), publisher, true);
+		true
+	}
+
+	fn retag_admitted(&self, tier: Tier, label: Path, publisher: Option<String>, update_publisher: bool) {
 		let Some(inner) = &self.inner else { return };
 		let mut current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
-		if current.disconnected || (current.tier == tier && current.label == label) {
+		let next_publisher = if update_publisher {
+			publisher
+		} else {
+			current.publisher.clone()
+		};
+		let publisher_changed = current.publisher != next_publisher;
+		if current.disconnected || (current.tier == tier && current.label == label && !publisher_changed) {
 			return;
 		}
 		let presence = inner.registry.session_counters(&tier, &inner.root, &label);
@@ -2639,6 +2843,11 @@ impl Session {
 			// still selects a tier. Refresh scopes without reopening the session.
 			if current.tier != tier && !inner.registry.config.excluded_egress.is_empty() {
 				current.tier = tier;
+				inner.generation.fetch_add(1, Ordering::Release);
+			}
+			if publisher_changed {
+				self.transfer_publisher(&current.publisher, &next_publisher);
+				current.publisher = next_publisher;
 				inner.generation.fetch_add(1, Ordering::Release);
 			}
 			return;
@@ -2679,6 +2888,10 @@ impl Session {
 		}
 		current.tier = tier;
 		current.label = label;
+		if publisher_changed {
+			self.transfer_publisher(&current.publisher, &next_publisher);
+			current.publisher = next_publisher;
+		}
 		inner.generation.fetch_add(1, Ordering::Release);
 	}
 
@@ -2818,6 +3031,67 @@ impl Session {
 				.fetch_add(1, Ordering::Release);
 		}
 	}
+
+	fn transfer_publisher(&self, old: &Option<String>, new: &Option<String>) {
+		if old == new {
+			return;
+		}
+		let Some(inner) = &self.inner else { return };
+		let mut announces = inner.ingress_announces.lock().unwrap_or_else(PoisonError::into_inner);
+		for announce in announces.values_mut() {
+			let mut held = announce
+				.counters
+				.subscriber
+				.held
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner);
+			held.transfer_publisher(announce.publisher.as_deref(), new.as_deref());
+			announce.publisher = new.clone();
+		}
+	}
+
+	fn ingress_open(&self, counters: Arc<TierCounters>) -> Option<IngressHandle> {
+		let inner = self.inner.as_ref()?;
+		let current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
+		let publisher = current.publisher.clone();
+		let id = inner.announce_ids.fetch_add(1, Ordering::Relaxed);
+		let mut announces = inner.ingress_announces.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut held = counters.subscriber.held.lock().unwrap_or_else(PoisonError::into_inner);
+		held.open_publisher(publisher.as_deref());
+		drop(held);
+		announces.insert(id, IngressAnnounce { counters, publisher });
+		drop(current);
+		Some(IngressHandle {
+			session: self.clone(),
+			id,
+		})
+	}
+
+	fn ingress_close(&self, id: u64) {
+		let Some(inner) = &self.inner else { return };
+		let mut announces = inner.ingress_announces.lock().unwrap_or_else(PoisonError::into_inner);
+		let Some(announce) = announces.remove(&id) else {
+			return;
+		};
+		let mut held = announce
+			.counters
+			.subscriber
+			.held
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		held.close_publisher(announce.publisher.as_deref());
+	}
+}
+
+struct IngressHandle {
+	session: Session,
+	id: u64,
+}
+
+impl Drop for IngressHandle {
+	fn drop(&mut self) {
+		self.session.ingress_close(self.id);
+	}
 }
 
 impl SessionInner {
@@ -2828,7 +3102,7 @@ impl SessionInner {
 			let current = self.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
 			(self.generation.load(Ordering::Relaxed), current.tier.clone())
 		};
-		let target = if let Some(counters) = self.registry.entry(path, &self.root, &tier) {
+		let target = if let Some(counters) = self.registry.entry(path, &tier) {
 			Some(Arc::new(Target::Report {
 				counters,
 				account: Some(account.clone()),
@@ -3816,6 +4090,13 @@ impl Scope {
 			.is_some_and(|inner| inner.registry.full().is_some());
 		let len = self.path.as_str().len() as u64;
 		let counters = self.counters();
+		let ingress = (matches!(self.side, Side::Subscriber) && detailed)
+			.then(|| {
+				counters
+					.as_ref()
+					.and_then(|counters| self.session.ingress_open(counters.clone()))
+			})
+			.flatten();
 		if let Some(counters) = &counters {
 			let counters = self.side.counters(counters);
 			let mut held = detailed.then(|| counters.held.lock().unwrap_or_else(PoisonError::into_inner));
@@ -3840,6 +4121,7 @@ impl Scope {
 			counters,
 			side: self.side,
 			len,
+			ingress,
 		}
 	}
 }
@@ -3991,10 +4273,12 @@ pub(crate) struct Announce {
 	counters: Option<Arc<TierCounters>>,
 	side: Side,
 	len: u64,
+	ingress: Option<IngressHandle>,
 }
 
 impl Drop for Announce {
 	fn drop(&mut self) {
+		self.ingress.take();
 		if let Some(counters) = &self.counters {
 			let counters = self.side.counters(counters);
 			counters.announced_bytes.fetch_add(self.len, Ordering::Relaxed);

@@ -1,0 +1,149 @@
+//! Who waits for a decision to change.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::names::BroadcastRef;
+
+/// The right to be woken once what was decided of a broadcast may have changed.
+///
+/// It is linear, so whoever has one has to give it back, by [`RouteNode::retry`](crate::RouteNode::retry) or
+/// [`RouteNode::cancel`](crate::RouteNode::cancel). Losing one doesn't compile.
+pub struct Ticket {
+    id: u64,
+    broadcast: u32,
+    asker: u64,
+    /// Keeps the number of the broadcast, if it had one.
+    name: Option<BroadcastRef>,
+}
+
+impl Ticket {
+    /// What [`RouteNode::woken`](crate::RouteNode::woken) calls it.
+    pub fn id(&self) -> u64
+        ensures { result ≡ self.now.id }
+    {
+        self.id
+    }
+
+    pub(crate) fn broadcast(&self) -> u32
+        ensures { result ≡ self.now.broadcast }
+    {
+        self.broadcast
+    }
+
+    /// The peer it waits for, or 0 for this node itself.
+    pub(crate) fn asker(&self) -> u64
+        ensures { result ≡ self.now.asker }
+    {
+        self.asker
+    }
+}
+
+/// The tickets that are out and haven't been woken, and those to wake.
+#[derive(Clone, Drop)]
+pub struct Waits {
+    next: u64,
+    /// By broadcast.
+    pending: BTreeMap<u32, BTreeSet<u64>>,
+    /// By the peer they wait for.
+    askers: BTreeMap<u64, BTreeSet<(u32, u64)>>,
+    woken: Vec<u64>,
+}
+
+impl Waits {
+    pub fn new() -> Waits {
+        Waits { next: 0, pending: BTreeMap::new(), askers: BTreeMap::new(), woken: Vec::new() }
+    }
+
+    /// Wait for news of `broadcast`, on behalf of `asker`.
+    pub fn wait(&mut self, broadcast: u32, asker: u64, name: Option<BroadcastRef>) -> Ticket
+        ensures { (result.broadcast ≡ broadcast) × (result.asker ≡ asker) }
+        ensures pends { specs.Pends self.new.pending broadcast result.id }
+    {
+        let id = self.next;
+        // More than any process gives out.
+        self.next = self.next.wrapping_add(1);
+        self.askers.entry(asker).or_default().insert((broadcast, id));
+        let mut waiting = match self.pending.remove(&broadcast) {
+            Some(waiting) => waiting,
+            None => BTreeSet::new(),
+        };
+        waiting.insert(id);
+        self.pending.insert(broadcast, waiting);
+        Ticket { id, broadcast, asker, name }
+    }
+
+    /// Wake everyone who waits for news of `broadcast`.
+    pub fn wake(&mut self, broadcast: u32)
+        ensures none { specs.waiting self.new.pending broadcast ≡ [] }
+        ensures told { self.new.woken ≡ self.old.woken ++ specs.waiting self.old.pending broadcast }
+        ensures others {
+            (other : ℕ) → other ≢ broadcast → specs.waiting self.new.pending other ≡ specs.waiting self.old.pending other
+        }
+    {
+        let Some(waiting) = self.pending.remove(&broadcast) else { return };
+        'waiting: for id in waiting {
+            self.woken.push(id);
+        }
+    }
+
+    /// Wake everyone who waits for news of any of `broadcasts`.
+    pub fn wake_each(&mut self, broadcasts: Vec<u32>)
+        ensures each { (id : ℕ) → specs.Has id broadcasts → specs.Woke self.old self.new id }
+        ensures others { specs.Wakes self.old self.new }
+    {
+        'broadcasts: for broadcast in broadcasts {
+            self.wake(broadcast);
+        }
+    }
+
+    /// Wake everyone who waits on behalf of `asker`.
+    pub fn wake_asker(&mut self, asker: u64) {
+        let Some(waiting) = self.askers.remove(&asker) else { return };
+        for (broadcast, id) in waiting {
+            if self.forget(broadcast, id) {
+                self.woken.push(id);
+            }
+        }
+    }
+
+    /// Whether `id` was still pending.
+    fn forget(&mut self, broadcast: u32, id: u64) -> bool {
+        let Some(waiting) = self.pending.get_mut(&broadcast) else { return false };
+        let was = waiting.remove(&id);
+        if waiting.is_empty() {
+            self.pending.remove(&broadcast);
+        }
+        was
+    }
+
+    /// Its owner waits no more, whether it was woken or not. Returns the reference that it kept.
+    pub fn end(&mut self, ticket: Ticket) -> Option<BroadcastRef> {
+        let Ticket { id, broadcast, asker, name } = ticket;
+        self.forget(broadcast, id);
+        let mut is_idle = false;
+        if let Some(waiting) = self.askers.get_mut(&asker) {
+            waiting.remove(&(broadcast, id));
+            is_idle = waiting.is_empty();
+        }
+        if is_idle {
+            self.askers.remove(&asker);
+        }
+        name
+    }
+
+    /// Take the tickets to wake, in order.
+    pub fn woken(&mut self) -> Vec<u64>
+        ensures { (result ≡ self.old.woken) × (self.new.woken ≡ []) × (self.new.pending ≡ self.old.pending) }
+    {
+        std::mem::take(&mut self.woken)
+    }
+
+    /// How many wait.
+    pub fn len(&self) -> usize {
+        let mut all: usize = 0;
+        for waiting in self.pending.values() {
+            all = all.saturating_add(waiting.len());
+        }
+        all
+    }
+}

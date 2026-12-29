@@ -12,10 +12,6 @@ rust-version.workspace = true
 keywords = ["quic", "moq", "sans-io", "networking", "transport"]
 categories = ["network-programming", "asynchronous"]
 
-# Only the resolver reads it; see its target table below.
-[package.metadata.cargo-shear]
-ignored = ["moq-net"]
-
 [package.metadata.docs.rs]
 features = ["sim", "lab"]
 
@@ -25,8 +21,8 @@ default = []
 # driver that runs QUIC on kio's simulator. Meant for dev-dependencies.
 sim = ["kio/sim"]
 
-# Calls the congestion controller's probe hooks that kongest's `lab` candidates override
-# (`Controller::paces_probe`, `Controller::on_probe_target`). Meant for dev-dependencies.
+# Calls the congestion controller's probe hook that kongest's `lab` candidates override
+# (`Controller::probe_clusters`). Meant for dev-dependencies.
 lab = ["kongest/lab"]
 
 # Exposes `Connection::poll_quiesce` and `abandon_quiesce`, the wait moq-tokio's and
@@ -34,11 +30,6 @@ lab = ["kongest/lab"]
 # keeps it out of the API diff, and any release may remove it with that workaround. Also
 # `discard_unread`, which only those drivers can call, as only they count the handles.
 _quiesce = []
-
-# Exposes `fuzz::set_max_paths` and `fuzz::max_paths`, with which kuic's benches count connections
-# that negotiate RFC 10069 multipath while the path limit is crate-private. Private: the leading
-# `_` keeps it out of the API diff, and the public path API replaces it. Needs `_fuzz`.
-_multipath = []
 
 # Exposes `sim::retransmitted_stream_bytes`, this thread's count of STREAM payload bytes sent
 # again, with which moq-relay's simulated benches measure retransmission across a fault. Private:
@@ -78,12 +69,6 @@ thiserror = { workspace = true }
 tinyvec = { version = "1.1", features = ["alloc"] }
 tracing = { version = "0.1.10", default-features = false, features = ["std"] }
 
-# Never built, since no target matches: it only keeps Cargo from resolving this kuic beside an
-# older moq-net. kuic evicts only streams paused with `set_window(0)`, so an older moq-net,
-# which never pauses the streams it leaves unread, could hang a full connection window.
-[target.'cfg(any())'.dependencies]
-moq-net = { workspace = true }
-
 [dev-dependencies]
 arbitrary = { version = "1.5", features = ["derive"] }
 assert_matches = "1.1"
@@ -95,9 +80,9 @@ klaw = { workspace = true }
 # The candidate controllers and BBR3's delay bound the simulated comparisons run, and the
 # ablations the probe suite's nightly guards hold KBR against.
 kongest = { path = "../kongest", features = ["lab", "_ablation"] }
-# The probe hooks GoogCC overrides, so the comparisons run it as it probes, the quiesce the
-# tests drive, and the path limit the benches set.
-kuic = { path = ".", features = ["lab", "_quiesce", "_multipath"] }
+# The probe hook GoogCC overrides, so the comparisons run it as it probes, and the quiesce
+# the tests drive.
+kuic = { path = ".", features = ["lab", "_quiesce"] }
 proptest = { workspace = true }
 rand_pcg = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }

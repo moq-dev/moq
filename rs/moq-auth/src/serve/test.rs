@@ -1,5 +1,7 @@
 use super::*;
-use crate::{Algorithm, Bytes, Claims, Client, Error, Peer, Transport, lease::Reason};
+use crate::{
+	Algorithm, Bytes, Claims, Client, Error, KeyError, KeyOperation, Peer, SigningKey, Transport, lease::Reason,
+};
 use moq_net::Prefixes;
 use tracing::Instrument;
 
@@ -111,12 +113,16 @@ fn fingerprint(name: &str) -> String {
 	format!("{hex:0<64}")
 }
 
-fn rule(publish: &[&str], subscribe: &[&str]) -> Rule {
-	Rule {
+fn cert_rule(publish: &[&str], subscribe: &[&str]) -> CertRule {
+	CertRule {
 		publish: Some(prefixes(publish).into()),
 		subscribe: Some(prefixes(subscribe).into()),
 		..Default::default()
 	}
+}
+
+fn rule(publish: &[&str], subscribe: &[&str]) -> Rule {
+	Rule::Grant(cert_rule(publish, subscribe))
 }
 
 fn certificates(rules: impl IntoIterator<Item = (&'static str, Rule)>) -> BTreeMap<Fingerprint, Rule> {
@@ -126,16 +132,30 @@ fn certificates(rules: impl IntoIterator<Item = (&'static str, Rule)>) -> BTreeM
 		.collect()
 }
 
+#[test]
+fn certificate_rule_toml_rejects_contradictory_revocation() {
+	for body in ["revoked = true\npublish = [\"room\"]", "revoked = false"] {
+		assert!(
+			toml::from_str::<Rule>(body).is_err(),
+			"accepted contradictory rule: {body}"
+		);
+	}
+	assert!(matches!(
+		toml::from_str::<Rule>("revoked = true").unwrap(),
+		Rule::Revoked
+	));
+}
+
 /// A key on disk under its kid, the way `--key-dir` reads it.
-fn key_dir() -> (tempfile::TempDir, Key) {
+fn key_dir() -> (tempfile::TempDir, SigningKey) {
 	let dir = tempfile::tempdir().unwrap();
 	let key = hs256("kid1");
 	key.to_file(dir.path().join("kid1.jwk")).unwrap();
 	(dir, key)
 }
 
-fn hs256(kid: &str) -> Key {
-	Key::generate(Algorithm::HS256, Some(KeyId::decode(kid).unwrap())).unwrap()
+fn hs256(kid: &str) -> SigningKey {
+	SigningKey::generate(Algorithm::HS256, Some(KeyId::decode(kid).unwrap())).unwrap()
 }
 
 /// A policy admitting tokens signed by the keys in `dir`.
@@ -146,7 +166,13 @@ fn keyed(dir: &tempfile::TempDir) -> Policy {
 	}
 }
 
-fn sign(key: &Key, root: &str, publish: &[&str], subscribe: &[&str], expires: Option<kio::clock::Wall>) -> String {
+fn sign(
+	key: &SigningKey,
+	root: &str,
+	publish: &[&str],
+	subscribe: &[&str],
+	expires: Option<kio::clock::Wall>,
+) -> String {
 	let claims = Claims::default()
 		.with_root(root)
 		.with_publish(prefixes(publish))
@@ -220,11 +246,11 @@ async fn push_and_listen_reach_the_grant() {
 		mtls: pushes(&["inbox"], &["inbox/shared"]),
 		certificates: certificates([(
 			"collector",
-			Rule {
+			Rule::Grant(CertRule {
 				push: Some(Prefixes::new()),
 				listen: Some(prefixes(&["inbox/own"])),
 				..Default::default()
-			},
+			}),
 		)]),
 		..keyed(&dir)
 	};
@@ -433,33 +459,19 @@ async fn an_attached_credential_is_read_from_its_token() {
 	};
 	assert!(server.answer(&revalidate).await.is_ok());
 
-	// An attachment with no credential at all is refused, never decided anonymously.
+	// An attachment with no token is refused, never decided anonymously or on a `jwt` in the
+	// query, even one that would verify.
 	let mut bare = attach.clone();
 	bare.token = None;
-	bare.query = None;
-	for event in [attach.event.clone(), revalidate.event.clone()] {
-		bare.event = event;
-		assert!(matches!(
-			server.answer(&bare).await.unwrap_err(),
-			Denial::MalformedToken(_)
-		));
-	}
-}
-
-/// TEMPORARY, with the migration in `jwt`: a previous-release relay sends the attached
-/// credential as the query's `jwt` with no token, on `attach` and on `revalidate`.
-#[tokio::test(start_paused = true)]
-async fn a_previous_relays_attachment_is_read_from_its_query() {
-	let (dir, key) = key_dir();
-	let server = Server::new(keyed(&dir)).unwrap();
-	let attached = sign(&key, "demo", &[], &[""], None);
-	let mut attach = with_token(request("/demo"), &attached);
-	let auth = || "attachment".to_string();
-	for event in [Event::Attach { auth: auth() }, Event::Revalidate { auth: Some(auth()) }] {
-		attach.event = event;
-		let grant = server.answer(&attach).await.unwrap().unwrap();
-		assert_eq!(grant.subscribe.path, prefixes(&[""]));
-		assert!(grant.publish.path.is_empty());
+	for query in [None, Some(format!("jwt={attached}"))] {
+		bare.query = query;
+		for event in [attach.event.clone(), revalidate.event.clone()] {
+			bare.event = event;
+			assert!(matches!(
+				server.answer(&bare).await.unwrap_err(),
+				Denial::MalformedToken(_)
+			));
+		}
 	}
 }
 
@@ -537,21 +549,21 @@ async fn certificate_rules_scope_by_the_nearest_named_certificate() {
 		certificates: certificates([
 			(
 				"affiliate-ca",
-				Rule {
+				Rule::Grant(CertRule {
 					tier: Some("affiliate".into()),
 					link: Some(RuleLink::None),
 					publish: Some(
 						Access::new(prefixes(&["affiliate"])).with_rate(crate::Rate::from_bps(1_000_000).unwrap()),
 					),
-					..rule(&[], &["affiliate"])
-				},
+					..cert_rule(&[], &["affiliate"])
+				}),
 			),
 			(
 				"vip",
-				Rule {
+				Rule::Grant(CertRule {
 					subscribe: Some(prefixes(&[""]).into()),
 					..Default::default()
-				},
+				}),
 			),
 		]),
 		..Default::default()
@@ -634,10 +646,10 @@ async fn certificate_revocation_is_fail_closed_across_the_chain() {
 			certificates: certificates([
 				(
 					"leaf",
-					Rule {
+					Rule::Grant(CertRule {
 						publish: Some(prefixes(&["affiliate"]).into()),
 						..Default::default()
-					},
+					}),
 				),
 				(revoked, Rule::revoked()),
 			]),
@@ -678,10 +690,12 @@ async fn an_update_applies_at_the_next_recheck_and_a_bad_one_is_refused() {
 	let invalid = Policy {
 		certificates: certificates([(
 			"alice",
-			Rule {
+			Rule::Grant(CertRule {
 				tier: Some("not a tier!".into()),
-				..rule(&[""], &[""])
-			},
+				publish: Some(prefixes(&[""]).into()),
+				subscribe: Some(prefixes(&[""]).into()),
+				..Default::default()
+			}),
 		)]),
 		..Default::default()
 	};
@@ -864,6 +878,7 @@ async fn limits_count_connect_end_and_aging() {
 		reason: Reason::Dropped,
 		duration: Duration::ZERO,
 		bytes: Bytes::default(),
+		detail: None,
 	};
 	assert!(server.answer(&ended).await.unwrap().is_none());
 	server.answer(&third).await.unwrap();
@@ -979,7 +994,7 @@ async fn a_malleated_signature_shares_its_tokens_cap() {
 		0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
 	];
 	let dir = tempfile::tempdir().unwrap();
-	let key = Key::generate(Algorithm::ES256, Some(KeyId::decode("kid1").unwrap())).unwrap();
+	let key = SigningKey::generate(Algorithm::ES256, Some(KeyId::decode("kid1").unwrap())).unwrap();
 	key.to_file(dir.path().join("kid1.jwk")).unwrap();
 	let server = Server::new(Policy {
 		keys: Some(Keys::Dir(dir.path().into())),
@@ -1076,6 +1091,7 @@ async fn attached_tokens_count_against_their_own_cap() {
 			reason: crate::lease::Reason::Dropped,
 			duration: Duration::ZERO,
 			bytes: Default::default(),
+			detail: None,
 		};
 		request
 	};
@@ -1103,6 +1119,7 @@ fn ended(auth: Option<String>) -> Event {
 		reason: Reason::Dropped,
 		duration: Duration::ZERO,
 		bytes: Bytes::default(),
+		detail: None,
 	}
 }
 
@@ -1381,7 +1398,7 @@ async fn serve_client_refusals_attribute_only_verified_roots() {
 	kio::clock::host_time();
 	use crate::refusal::Reason;
 	let (dir, key) = key_dir();
-	let stranger = Key::generate(Algorithm::HS256, key.kid.clone()).unwrap();
+	let stranger = SigningKey::generate(Algorithm::HS256, key.kid.clone()).unwrap();
 	let expired = Some(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(1));
 	for tier in [None, Some("edge")] {
 		let (client, _) = serve(Policy {
@@ -1522,7 +1539,7 @@ async fn a_bad_token_never_falls_through_to_public() {
 	assert!(matches!(err, Denial::MalformedToken(_)), "{err}");
 	let unknown = sign(&hs256("kid2"), "demo", &[""], &[], None);
 	assert_eq!(refused(&policy, &unknown).await, Denial::UnknownKey);
-	let bare = Key::generate(Algorithm::HS256, None).unwrap();
+	let bare = SigningKey::generate(Algorithm::HS256, None).unwrap();
 	let bare = sign(&bare, "demo", &[""], &[], None);
 	assert_eq!(refused(&policy, &bare).await, Denial::MissingKeyId);
 	let keyless = Policy {
@@ -1543,17 +1560,17 @@ async fn every_key_source_selects_by_kid() {
 	let (key, other) = (hs256("kid1"), hs256("kid2"));
 	let (file, jwks) = (dir.path().join("key.jwk"), dir.path().join("keys.jwks"));
 	key.to_file(&file).unwrap();
-	let set = KeySet::new([key.clone(), other.clone()]).unwrap();
+	let set = VerifyingSet::new([key.verifying().unwrap(), other.verifying().unwrap()]).unwrap();
 	set.to_file(&jwks).unwrap();
 	let policy = |keys| Policy {
 		keys: Some(keys),
 		..Default::default()
 	};
-	let signed = |key: &Key| with_token(request("/demo"), &sign(key, "demo", &[""], &[], None));
+	let signed = |key: &SigningKey| with_token(request("/demo"), &sign(key, "demo", &[""], &[], None));
 	let renamed = |kid: &str| {
-		let mut key = key.export();
+		let mut key = key.to_jwk();
 		key.kid = Some(KeyId::decode(kid).unwrap());
-		signed(&key.import().unwrap())
+		signed(&key.into_signing().unwrap())
 	};
 
 	for keys in [Keys::File(file), Keys::Set(jwks.clone()), Keys::Loaded(Arc::new(set))] {
@@ -1573,7 +1590,7 @@ async fn every_key_source_selects_by_kid() {
 
 	// A set read as a single key is no key, whatever the set cached, and a key rotated out
 	// of a loaded set no longer answers.
-	let rotated = Keys::Loaded(Arc::new(KeySet::new([other]).unwrap()));
+	let rotated = Keys::Loaded(Arc::new(VerifyingSet::new([other.verifying().unwrap()]).unwrap()));
 	for keys in [Keys::File(jwks), rotated] {
 		assert_eq!(
 			policy(keys).decide(&signed(&key)).await.unwrap_err(),
@@ -1582,7 +1599,7 @@ async fn every_key_source_selects_by_kid() {
 	}
 
 	// A single key file needs no kid at all.
-	let key = Key::generate(Algorithm::ES256, None).unwrap();
+	let key = SigningKey::generate(Algorithm::ES256, None).unwrap();
 	let path = dir.path().join("bare.jwk");
 	key.to_file(&path).unwrap();
 	policy(Keys::File(path)).decide(&signed(&key)).await.unwrap();
@@ -1631,15 +1648,11 @@ async fn a_setup_token_is_one_credential() {
 }
 
 /// The link role marks only a certificate's grant, never an anonymous session or JWT. Each
-/// role reads back through the strict reader, with the `peer` a relay before 0.22 reads.
+/// role reads back through the strict reader, without the `peer` 0.22 wrote.
 #[tokio::test(start_paused = true)]
 async fn mtls_link_roles_mark_only_certificates() {
 	let (dir, key) = key_dir();
-	for (link, peer) in [
-		(None, None),
-		(Some(Link::Peer), Some(true)),
-		(Some(Link::Upstream), Some(true)),
-	] {
+	for link in [None, Some(Link::Peer), Some(Link::Upstream)] {
 		let policy = Policy {
 			public: rules(&[""], &[""]),
 			mtls: rules(&[""], &[""]),
@@ -1650,7 +1663,7 @@ async fn mtls_link_roles_mark_only_certificates() {
 		assert_eq!(grant.link, link);
 		grant.validate().unwrap();
 		let json = serde_json::to_value(&grant).unwrap();
-		assert_eq!(json.get("peer").and_then(|peer| peer.as_bool()), peer);
+		assert_eq!(json.get("peer"), None);
 		assert_eq!(serde_json::from_value::<Grant>(json).unwrap(), grant);
 
 		let jwt = sign(&key, "", &[""], &[], None);
@@ -1713,4 +1726,50 @@ async fn an_unworkable_policy_is_refused_at_startup() {
 		endless.decide(&request("/")).await.unwrap_err(),
 		Denial::ExpiresOutOfRange
 	);
+}
+
+#[test]
+fn key_sources_fail_loud_with_the_path_and_reason() {
+	let dir = tempfile::tempdir().unwrap();
+	let file = dir.path().join("broken.jwk");
+	std::fs::write(&file, "not a jwk").unwrap();
+	let err = match Server::new(Policy {
+		keys: Some(Keys::File(file.clone())),
+		..Default::default()
+	}) {
+		Ok(_) => panic!("invalid key accepted"),
+		Err(err) => err,
+	};
+	assert!(
+		matches!(err, Error::Key(KeyError::InvalidFile { path, reason }) if path == file.display().to_string() && !reason.is_empty())
+	);
+
+	let key_dir = dir.path().join("keys");
+	std::fs::create_dir(&key_dir).unwrap();
+	std::fs::write(key_dir.join("README.txt"), "operator notes").unwrap();
+	std::fs::write(key_dir.join("bad.jwk"), "{}").unwrap();
+	let err = match Server::new(Policy {
+		keys: Some(Keys::Dir(key_dir.clone())),
+		..Default::default()
+	}) {
+		Ok(_) => panic!("invalid key accepted"),
+		Err(err) => err,
+	};
+	assert!(matches!(err, Error::Key(KeyError::InvalidFile { path, .. }) if path.ends_with("bad.jwk")));
+}
+
+#[test]
+fn a_sign_only_key_is_rejected_when_configured_for_verification() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("sign-only.jwk");
+	let key = hs256("sign-only").with_operations([KeyOperation::Sign]);
+	key.to_file(&path).unwrap();
+	let err = match Server::new(Policy {
+		keys: Some(Keys::File(path.clone())),
+		..Default::default()
+	}) {
+		Ok(_) => panic!("invalid key accepted"),
+		Err(err) => err,
+	};
+	assert!(matches!(err, Error::Key(KeyError::InvalidFile { path: got, .. }) if got == path.display().to_string()));
 }

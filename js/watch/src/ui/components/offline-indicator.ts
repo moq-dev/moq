@@ -1,7 +1,8 @@
 import type { Effect } from "@moq/signals";
-import type { Indicators } from "../indicators.ts";
+import type { Watched } from "../status.ts";
 
-export function offlineIndicator(parent: Effect, indicators: Indicators): HTMLElement {
+/** Says that the broadcast is not there, or that the player is off. */
+export function offlineIndicator(parent: Effect, watch: Watched): HTMLElement {
 	const container = document.createElement("div");
 	container.className = "watch-ui__offline-indicator";
 	container.setAttribute("role", "status");
@@ -13,8 +14,9 @@ export function offlineIndicator(parent: Effect, indicators: Indicators): HTMLEl
 	container.appendChild(text);
 
 	parent.run((effect) => {
-		const value = effect.get(indicators)?.offline;
-		container.style.display = value ? "" : "none";
+		const state = effect.get(watch.out.state);
+		const offline = state.kind === "offline" || (state.kind === "idle" && state.reason === "disabled");
+		container.style.display = offline ? "" : "none";
 	});
 
 	return container;

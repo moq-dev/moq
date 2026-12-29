@@ -1,13 +1,14 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Duration, type Installed, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
-import { Errors as NetError, Origin, Path, Time, Track } from "@moq/net";
+import { type Connection, Errors as NetError, Origin, Path, Time, Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import { Broadcast } from "./broadcast.ts";
+import { FakeConnection } from "../../net/src/connection/fake.test-util.ts";
+import { Broadcast, type BroadcastProps } from "./broadcast.ts";
 import { serveCatalog } from "./catalog.ts";
 
 let clock: Manual;
@@ -172,7 +173,7 @@ test("sibling broadcasts on one page advertise the same capture clock", async ()
 test("folds video and audio renditions into the catalog by full track name", async () => {
 	const rotation = new Signal(90);
 	const broadcast = new Broadcast({
-		enabled: true,
+		origin: undefined,
 		display: { width: 1920, height: 1080 },
 		flip: true,
 		rotation,
@@ -209,7 +210,7 @@ test("folds video and audio renditions into the catalog by full track name", asy
 });
 
 test("a rendition with an undefined config is omitted from the catalog", async () => {
-	const broadcast = new Broadcast({ enabled: true });
+	const broadcast = new Broadcast({ origin: undefined });
 
 	const hd = broadcast.video("video/hd");
 	const sd = broadcast.video("video/sd");
@@ -236,7 +237,7 @@ test("a rendition with an undefined config is omitted from the catalog", async (
 });
 
 test("a duplicate track name throws across both kinds", () => {
-	const broadcast = new Broadcast({ enabled: true });
+	const broadcast = new Broadcast({ origin: undefined });
 
 	broadcast.video("video/hd");
 	expect(() => broadcast.video("video/hd")).toThrow();
@@ -247,7 +248,7 @@ test("a duplicate track name throws across both kinds", () => {
 });
 
 test("rendition.close() unregisters the name and drops it from the catalog", async () => {
-	const broadcast = new Broadcast({ enabled: true });
+	const broadcast = new Broadcast({ origin: undefined });
 
 	const hd = broadcast.video("video/hd");
 	hd.config.set(videoConfig);
@@ -265,7 +266,7 @@ test("rendition.close() unregisters the name and drops it from the catalog", asy
 });
 
 test("out.renditions lists each registered rendition with its config and stats", async () => {
-	const broadcast = new Broadcast({ enabled: true });
+	const broadcast = new Broadcast({ origin: undefined });
 	const renditions = broadcast.out.renditions;
 	if (!renditions) throw new Error("expected out.renditions");
 	const seen: string[][] = [];
@@ -454,7 +455,7 @@ test("a re-announce continues the catalog's group sequence", async () => {
 
 	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
-	const announced = broadcast.in.origin.peek()?.follow(broadcast.in.name.peek());
+	const announced = broadcast.in.origin.peek()?.follow(broadcast.name.peek());
 	const first = net.track(Broadcast.CATALOG_TRACK).subscribe().ordered();
 	const start = (await first.nextGroup())?.start;
 	if (start === undefined) throw new Error("expected the first catalog");
@@ -736,7 +737,7 @@ test("a served decoder identity change moves the rendition to a fresh track name
 
 	const net = broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
-	const announced = broadcast.in.origin.peek()?.follow(broadcast.in.name.peek());
+	const announced = broadcast.in.origin.peek()?.follow(broadcast.name.peek());
 	const identity = announced?.active.peek()?.identity;
 	const catalog = new Json.Snapshot.Consumer<Catalog.Root>({
 		track: net.track(Broadcast.CATALOG_TRACK),
@@ -1109,7 +1110,7 @@ test("an unsubscribed stats track writes nothing", async () => {
 test("echoPath solicits feedback in the catalog unless it walks above the root", async () => {
 	const echoPath = new Signal<Path.Relative | undefined>(Path.normalizeRelative("viewers"));
 	const name = new Signal(Path.from("room/live.hang"));
-	const broadcast = new Broadcast({ enabled: true, name, echoPath });
+	const broadcast = new Broadcast({ origin: undefined, name, echoPath });
 	try {
 		await settle();
 		expect((await readCatalog(broadcast))?.echo as unknown).toEqual({ path: "viewers" });
@@ -1306,14 +1307,19 @@ test("a failed rendition stays down until its failure clears", async () => {
 	const failure = new Error("encoder failed");
 	slot.error.set(failure);
 	await settle();
+	expect(broadcast.out.error.peek()).toBe(failure);
+	expect(broadcast.out.renditions.peek().get("video")?.error.peek()).toBe(failure);
 	expect(track.closed.peek()).toBeInstanceOf(NetError.Dropped);
 	expect(video.track.peek()).toBeUndefined();
 	broadcast.audio("audio").config.set(audioConfig);
 	await settle();
 	expect(video.track.peek()).toBeUndefined();
+	// Only the failed rendition reports it.
+	expect(broadcast.out.renditions.peek().get("audio")?.error.peek()).toBeUndefined();
 
 	slot.error.set(undefined);
 	await settle();
+	expect(broadcast.out.error.peek()).toBeUndefined();
 	expect(video.track.peek()?.name).toBe("video/1");
 	expect((await readCatalog(broadcast))?.video?.renditions.video?.track).toBe("video/1");
 
@@ -1329,6 +1335,12 @@ test("closing a rendition's track unfinished fails its slot", async () => {
 	video.track.peek()?.close();
 	await settle();
 	expect(video.slot.peek()?.error.peek()).toBeInstanceOf(NetError.Dropped);
+	expect(broadcast.out.error.peek()).toBeInstanceOf(NetError.Dropped);
+
+	// Unregistering the failed rendition leaves nothing wrong with the broadcast.
+	video.close();
+	await settle();
+	expect(broadcast.out.error.peek()).toBeUndefined();
 
 	broadcast.close();
 });
@@ -1409,4 +1421,108 @@ test("a renamed track waits for slot.drain before closing", async () => {
 	expect(second.closed.peek()).toBeNull();
 
 	broadcast.close();
+});
+
+test("a connection supplies the origin, bandwidth, and measurements, and follows a swap", async () => {
+	using first = new FakeConnection();
+	using second = new FakeConnection();
+	const connection = new Signal<Connection | undefined>(first);
+	const broadcast = new Broadcast({ connection, name: Path.from("wired.hang") });
+	try {
+		await settle();
+		for (const current of [first, second]) {
+			connection.set(current);
+			await settle();
+			expect(broadcast.in.origin.peek()).toBe(current.origin.peek());
+			expect(broadcast.in.bandwidth.peek()).toBe(current.allocator.peek());
+			expect(broadcast.in.transport.peek()).toBe(current.transport.peek());
+			const request = current.origin.peek()?.request(Path.from("wired.hang"));
+			await settle();
+			expect(request?.active.peek()).toBeDefined();
+			request?.close();
+		}
+		connection.set(undefined);
+		await settle();
+		expect(broadcast.in.origin.peek()).toBeUndefined();
+		expect(broadcast.out.active.peek()).toBeUndefined();
+	} finally {
+		broadcast.close();
+	}
+	// Borrowed: closing the broadcast leaves both connections usable.
+	expect(first.closed.peek()).toBeUndefined();
+	expect(second.closed.peek()).toBeUndefined();
+});
+
+// Observing a connection's probe asks its relay for PROBE updates.
+test("a connection's probe is observed only while the stats track is watched", async () => {
+	using connection = new FakeConnection();
+	const probe = spyOn(connection.probe, "subscribe");
+	const broadcast = new Broadcast({ connection, name: Path.from("probed.hang"), stats: true });
+	try {
+		await settle();
+		expect(probe).not.toHaveBeenCalled();
+		const stats = broadcast.out.active.peek()?.track("stats.json").subscribe();
+		await settle();
+		expect(probe).toHaveBeenCalled();
+		stats?.close();
+	} finally {
+		broadcast.close();
+		probe.mockRestore();
+	}
+});
+
+test("a destination names a connection or an origin, never both or neither", () => {
+	using connection = new FakeConnection();
+	const origin = new Origin.Producer();
+	const refused = [{}, { connection, origin }, { connection, bandwidth: connection.allocator }] as unknown[];
+	for (const props of refused) expect(() => new Broadcast(props as BroadcastProps)).toThrow(TypeError);
+	origin.close();
+});
+
+test("a shared control is written from either side and outlives the broadcast", async () => {
+	const origin = new Origin.Producer();
+	const enabled = new Signal(false);
+	const broadcast = new Broadcast({ origin, enabled, name: Path.from("shared.hang") });
+	expect(broadcast.enabled).toBe(enabled);
+	await settle();
+	expect(broadcast.out.active.peek()).toBeUndefined();
+	enabled.set(true);
+	await settle();
+	expect(broadcast.out.active.peek()).toBeDefined();
+	broadcast.name.set(Path.from("renamed.hang"));
+	await settle();
+	const request = origin.request(Path.from("renamed.hang"));
+	await settle();
+	expect(request.active.peek()).toBeDefined();
+	request.close();
+	broadcast.close();
+
+	const seen: boolean[] = [];
+	const dispose = enabled.subscribe((value) => seen.push(value));
+	enabled.set(false);
+	await settle();
+	expect(seen).toEqual([false]);
+	dispose();
+	origin.close();
+});
+
+test("a name the origin refuses is reported until it is corrected", async () => {
+	const error = spyOn(console, "error").mockImplementation(() => {});
+	const origin = new Origin.Producer();
+	origin.close();
+	const live = new Origin.Producer();
+	const current = new Signal<Origin.Table | undefined>(origin);
+	const broadcast = new Broadcast({ origin: current, name: Path.from("refused.hang") });
+	try {
+		await settle();
+		expect(broadcast.out.error.peek()?.message).toContain("closed");
+		current.set(live);
+		await settle();
+		expect(broadcast.out.error.peek()).toBeUndefined();
+		expect(broadcast.out.active.peek()).toBeDefined();
+	} finally {
+		broadcast.close();
+		live.close();
+		error.mockRestore();
+	}
 });

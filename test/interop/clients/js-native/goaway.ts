@@ -14,7 +14,7 @@ const connection = new Reload({
 	url: new URL(first),
 	versions: [version],
 	consume: origin,
-	websocket: { enabled: true, delay: Duration.millis(0) },
+	websocket: { delay: Duration.millis(0) },
 	goaway: { redirect: "follow" },
 });
 let replacementProbe: Moq.Track.Subscriber | undefined;

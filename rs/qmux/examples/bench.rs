@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use bytes::Bytes;
-use moq_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
+use kixel_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
 use qmux::Session;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::{TcpListener, TcpStream};

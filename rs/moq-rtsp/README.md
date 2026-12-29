@@ -21,9 +21,11 @@ reading only the catalog costs no camera traffic.
 
 Demand for any media track starts a new RTSP session on the original tracks.
 Video resumes at a fresh keyframe on the catalog clock. With video present,
-audio waits for the first video keyframe. The client returns `End::Jumped` if
+audio waits for the first video keyframe.
+
+A successful pull returns `(End, Finished)`. The end reason is `End::Jumped` if
 the streams or decoder parameters change in on-demand mode, or if a running
-session's RTP timeline jumps. A server close returns `End::Closed`. The client
+session's RTP timeline jumps. A server close yields `End::Closed`. The client
 never retries failures. Dropping the future stops the pull and finishes its
 tracks.
 
@@ -42,9 +44,9 @@ loop {
 	let mut catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default())?;
 
 	// Keep finished renditions listed until the catalog closes.
-	let (_end, _finished) = client.pull_finished(route.broadcast(), &catalog).await?;
+	let (_end, finished) = client.pull(route.broadcast(), &catalog).await?;
 	catalog.finish()?;
-	drop(_finished);
+	drop(finished);
 	route.broadcast().close();
 }
 ```
@@ -67,19 +69,17 @@ The wait also ends at 1024 frames or 32 MiB, on session end, or on a timestamp
 jump. Frames before the catalog clock's zero are dropped and video starts at
 the next keyframe.
 
-A clock fixed before the session, by a shared catalog or
-`Config::with_clock`, is shifted onto. Two sessions, such as a camera's SD and
-HD URLs, can publish renditions of one broadcast by sharing its catalog: their
-frames line up by wall time. Run both `pull_finished` futures, and when either returns, keep its
-`Finished` and the unfinished sibling future alive across `catalog.finish()`, then drop both and
-stop the
-other and restart both on a fresh broadcast and catalog: a jumped timeline is new
-content.
+The client shifts timestamps onto an existing catalog clock, including one set
+by `moq_mux::catalog::Config::with_clock`. Two sessions, such as a camera's SD
+and HD URLs, can publish renditions of one broadcast by sharing its catalog. Their
+frames line up by wall time. Run both `pull` futures. When either returns, keep
+its `Finished` handle and the other future alive through `catalog.finish()`.
+Then drop both and restart the cameras on a fresh broadcast and catalog.
 
-Credentials ride the URL's userinfo, as every RTSP tool takes them; they are
-taken out of the URL before dialing and never logged. Errors drop the query of
-every URL they quote and any SDP they fail to parse, since a camera's may hold a
-token.
+The client takes credentials out of the URL's userinfo before dialing. It logs
+only the scheme, host and port because even the camera path can contain a
+password. Errors also omit queries on relative targets and unparseable SDP
+that may hold a token.
 
 Pure Rust: RTSP and RTP depacketizing come from
 [`retina`](https://github.com/scottlamb/retina).

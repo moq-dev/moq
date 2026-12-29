@@ -1,0 +1,113 @@
+//! SETUP, the first message of each side.
+
+use moq_coding::coding::{EncodeError, Encoder};
+
+use crate::error::{Fault, session};
+use crate::kvp::{self, Pair, Value};
+use crate::token::{self, Token};
+use crate::version::Version;
+
+/// The type of the message, and of the stream that starts with it.
+pub const SETUP: u64 = 0x2f00;
+/// How many REQUEST_UPDATEs a peer may have unanswered on one stream.
+pub const MAX_REQUEST_UPDATES: u64 = 16;
+
+const PATH: u64 = 1;
+const AUTHORIZATION_TOKEN: u64 = 3;
+const AUTHORITY: u64 = 5;
+const IMPLEMENTATION: u64 = 7;
+const REQUEST_UPDATES: u64 = 8;
+/// Of the MoQ Solicit extension.
+const SOLICIT: u64 = 0x40b5a;
+/// Of the MoQ Hidden extension.
+const HIDDEN: u64 = 0x40b5c;
+
+/// What one side says of itself.
+#[derive(Clone, Drop, PartialEq, Eq, Default)]
+pub struct Setup {
+    /// What the client asks for, on a transport that doesn't say.
+    pub path: Option<String>,
+    pub authority: Option<String>,
+    pub token: Option<Token>,
+    pub implementation: Option<String>,
+    pub max_updates: Option<u64>,
+    /// Whether it has to be asked to hear of a namespace.
+    pub is_solicited: bool,
+    /// Whether it knows how to ask for hidden namespaces.
+    pub knows_hidden: bool,
+}
+
+fn text(bytes: Vec<u8>) -> Result<String, Fault> {
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(Fault::Session(session::PROTOCOL_VIOLATION)),
+    }
+}
+
+impl Setup {
+    /// Reads the body of the peer's SETUP. Only a client says where it wants to go.
+    pub fn read(body: &[u8], from_client: bool, version: Version) -> Result<Setup, Fault> {
+        let mut r = moq_coding::coding::Decoder::new(body, version.form());
+        let mut setup = Setup::default();
+        let mut prior = None;
+        for Pair { key, value } in kvp::read(&mut r)? {
+            let is_known = match key {
+                PATH | AUTHORIZATION_TOKEN | AUTHORITY | IMPLEMENTATION | SOLICIT | HIDDEN => true,
+                REQUEST_UPDATES => version.since(20),
+                _ => false,
+            };
+            // Others may repeat, for peers to notice if we choke on what we don't know.
+            if is_known && prior == Some(key) {
+                return Err(Fault::Session(session::PROTOCOL_VIOLATION));
+            }
+            prior = Some(key);
+            if !is_known {
+                continue;
+            }
+            match value {
+                Value::Int(value) => match key {
+                    SOLICIT => setup.is_solicited = value != 0,
+                    HIDDEN => setup.knows_hidden = true,
+                    _ => setup.max_updates = Some(value),
+                },
+                Value::Bytes(value) => match key {
+                    PATH if !from_client => return Err(Fault::Session(session::INVALID_PATH)),
+                    AUTHORITY if !from_client => return Err(Fault::Session(session::INVALID_AUTHORITY)),
+                    PATH => setup.path = Some(text(value)?),
+                    AUTHORITY => setup.authority = Some(text(value)?),
+                    AUTHORIZATION_TOKEN => setup.token = Some(token::of_setup(&value, version)?),
+                    _ => setup.implementation = Some(text(value)?),
+                },
+            }
+        }
+        Ok(setup)
+    }
+
+    pub fn write(&self, w: &mut Encoder, version: Version) -> Result<(), EncodeError> {
+        let mut pairs = Vec::new();
+        if let Some(path) = &self.path {
+            pairs.push(Pair::bytes(PATH, path.as_bytes().to_vec()));
+        }
+        if let Some(token) = &self.token {
+            pairs.push(Pair::bytes(AUTHORIZATION_TOKEN, token::write(token, version)?));
+        }
+        if let Some(authority) = &self.authority {
+            pairs.push(Pair::bytes(AUTHORITY, authority.as_bytes().to_vec()));
+        }
+        if let Some(implementation) = &self.implementation {
+            pairs.push(Pair::bytes(IMPLEMENTATION, implementation.as_bytes().to_vec()));
+        }
+        if let Some(count) = self.max_updates {
+            if version.since(20) {
+                pairs.push(Pair::int(REQUEST_UPDATES, count));
+            }
+        }
+        if self.is_solicited {
+            pairs.push(Pair::int(SOLICIT, 1));
+        }
+        if self.knows_hidden {
+            pairs.push(Pair::int(HIDDEN, 1));
+        }
+        kvp::write(w, &pairs)
+    }
+}

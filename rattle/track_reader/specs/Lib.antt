@@ -1,0 +1,80 @@
+-- What the clauses of this crate say.
+
+pub from Rattle.rangemap.specs use covers
+from Rattle.track_reader.types use ledger-Ledger as Ledger, past-Past as Past, reader-Item as Item, reader-TrackReader as TrackReader, subscription-End as End
+from RattleGenerated.Prelude use Bool, None, Option, Some, false, min, true, ℕ, ⊤, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌-◌, ◌^◌
+
+-- The reader is done with each of these keys.
+abbrev pub AllDone : (from to : ℕ) → Ledger → Type 0
+AllDone from to ledger = (key : ℕ) → from ≤ key → key < to → covers ledger.done key ≡ true
+
+-- It is done with these too now, and with no others. It never forgets one.
+abbrev pub Marks : (from to : ℕ) → Ledger → Ledger → Type 0
+Marks from to old new = record {
+  marked : AllDone from to new;
+  kept : (key : ℕ) → covers old.done key ≡ true → covers new.done key ≡ true;
+  others : (key : ℕ) → (key < from) ⊎ (to ≤ key) → covers new.done key ≡ covers old.done key;
+}
+
+-- The group at this key is the reader's if it wasn't done with that, and now it is.
+abbrev pub Takes : ℕ → Ledger → Bool → Ledger → Type 0
+Takes key old true new = (covers old.done key ≡ false) × (covers new.done key ≡ true) × Marks key (key + 1) old new
+Takes _ old false new = new ≡ old
+
+-- What it was done with it still is.
+abbrev pub Grows : Ledger → Ledger → Type 0
+Grows old new = (key : ℕ) → covers old.done key ≡ true → covers new.done key ≡ true
+
+-- It wasn't done with this one, and now it is. Since it only grows, it gets no group twice.
+abbrev pub Fresh : ℕ → Ledger → Ledger → Type 0
+Fresh key old new = (covers old.done key ≡ false) × (covers new.done key ≡ true)
+
+-- It knows where its span begins and ends, and is done with all of it.
+abbrev pub Through : Past → Type 0
+Through past = (from : ℕ) × (limit : ℕ) × (past.from ≡ Some from) × (past.limit ≡ Some limit) × AllDone from limit past.ledger
+
+-- Its past and its live groups meet: the past goes up to where the live track begins for it, or up to where it stops if that is
+-- before, and it has no live groups only if it stops before those.
+abbrev pub Meets : {A : Type 0} → (boundary stop limit : Option ℕ) → (live : Option A) → Type 0
+Meets None _ _ _ = ⊤
+Meets (Some boundary) None limit live = (limit ≡ Some boundary) × (live ≢ None)
+Meets (Some boundary) (Some stop) limit live = (limit ≡ Some (min stop boundary)) × (live ≡ None → stop ≤ boundary)
+
+-- Where the past stops is settled once.
+abbrev pub Settled : (old new : Option ℕ) → Type 0
+Settled None _ = ⊤
+Settled (Some limit) new = new ≡ Some limit
+
+-- It knows where that begins, and has nothing left to wait for there: it wanted none of that, or that ended, or it is done with each key that it
+-- wanted of it.
+abbrev pub AtEnd : TrackReader → Type 0
+AtEnd reader = (boundary : ℕ) × (reader.boundary ≡ Some boundary)
+  × ((reader.live ≡ None)
+    ⊎ (reader.is_live_over ≡ true)
+    ⊎ ((stop : ℕ) × (reader.stop ≡ Some stop) × AllDone boundary stop reader.past.ledger))
+
+-- It hands over no group.
+abbrev pub IsQuiet : Item → Type 0
+IsQuiet (Item.Group _) = ⊥
+IsQuiet (Item.Live _ _) = ⊥
+IsQuiet _ = ⊤
+
+-- ---- Where a subscription ends
+
+abbrev pub cap : End → Option ℕ
+cap End.None = None
+cap End.Latest = None
+cap End.BeforeLatest = None
+cap (End.Key key) = Some (min (key + 1) (2 ^ 64 - 1))
+cap (End.Time key) = Some (min (key + 1) (2 ^ 64 - 1))
+cap (End.BeforeKey key) = Some key
+
+abbrev pub stop : End → Option ℕ → Option ℕ
+stop End.Latest None = Some 0
+stop End.Latest (Some latest) = Some (min (latest + 1) (2 ^ 64 - 1))
+stop End.BeforeLatest None = Some 0
+stop End.BeforeLatest (Some latest) = Some latest
+stop End.None _ = None
+stop (End.Key key) _ = cap (End.Key key)
+stop (End.Time key) _ = cap (End.Time key)
+stop (End.BeforeKey key) _ = Some key

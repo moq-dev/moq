@@ -2,12 +2,34 @@
 
 use std::task::{Poll, ready};
 
+use moq_net::track::{Order, Subscriber, Subscription};
 use serde::de::DeserializeOwned;
 
 use super::Decoder;
-
-pub use super::Config;
 use crate::Result;
+use crate::track::Track;
+
+/// Track-owning options for a [`Consumer`].
+///
+/// Build from [`Default`] and override fields (the struct is `#[non_exhaustive]`, so new options
+/// stay additive).
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct Config {
+	/// What the consumer asks of the track. The log is read oldest first whatever order it names.
+	///
+	/// The default joins at the latest group, which is the whole log.
+	pub subscription: Subscription,
+}
+
+/// `subscription` read oldest first, so a second group a broken publisher opens is caught as
+/// `Rolled` rather than read ahead of the first.
+fn ascending(mut subscription: Subscription) -> Subscription {
+	for range in &mut subscription.ranges {
+		range.order = Order::Ascending;
+	}
+	subscription
+}
 
 /// Consumes an ordered log of JSON records from a track, yielding every record in order.
 ///
@@ -23,7 +45,7 @@ use crate::Result;
 /// yielded, and the read then fails rather than blocking on a group a broken publisher may never
 /// finish.
 pub struct Consumer<T> {
-	track: moq_net::track::Subscriber,
+	track: Track<Subscriber>,
 	log: Log,
 	decoder: Decoder<T>,
 }
@@ -42,32 +64,38 @@ enum Log {
 }
 
 impl<T: DeserializeOwned> Consumer<T> {
-	/// Create a consumer reading from the given track subscriber.
+	/// Create a consumer reading from the given track.
 	///
-	/// Takes a subscriber where [`snapshot::Consumer::new`](crate::snapshot::Consumer::new) takes the
-	/// track: every record matters here, so the caller picks the subscription's delay budget and
-	/// priority, while a snapshot only wants the newest value and subscribes itself at a zero delay.
-	/// A [compressed](moq_net::track::Info::compression) track reads the same: moq-net inflates it.
-	/// The log is read oldest first whatever order the subscription asked, so a second group a
-	/// broken publisher opens is caught as `Rolled` rather than read ahead of the first.
-	pub fn new(mut track: moq_net::track::Subscriber, config: Config) -> Self {
-		let mut subscription = track.subscription();
-		for range in &mut subscription.ranges {
-			range.order = moq_net::track::Order::Ascending;
-		}
-		// A track that already ended holds no group to read out of order.
-		let _ = track.update(subscription);
+	/// Subscribes right away with [`Config::subscription`]. A read waits until the subscription
+	/// resolves, and fails if it cannot. A [compressed](moq_net::track::Info::compression) track
+	/// reads the same: moq-net inflates it.
+	pub fn new(track: moq_net::track::Consumer, config: Config) -> Self {
 		Self {
-			track,
+			track: Track::join(&track, ascending(config.subscription)),
 			log: Log::Waiting,
-			decoder: Decoder::new(config),
+			decoder: Decoder::new(super::Config::default()),
 		}
+	}
+
+	/// Replace what the consumer asks of the track, still read oldest first.
+	pub fn update(&mut self, subscription: Subscription) -> Result<()> {
+		self.track.update(ascending(subscription))
+	}
+
+	/// Wait for the consumer's own subscription to resolve, returning the track's info.
+	///
+	/// Fails with the subscription's error, such as a refused or missing track, on that same
+	/// subscription a read would use: no second request, and no window between them.
+	#[kio::wrapper]
+	pub fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<Result<moq_net::track::Info>> {
+		self.track.poll_info(waiter)
 	}
 
 	/// Get the next record and its exact frame timestamp, or `None` once the track ends.
 	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::Timed<T>>>> {
 		loop {
+			let track = ready!(self.track.poll_open(waiter))?;
 			let group = match &mut self.log {
 				Log::Rolled => return Poll::Ready(Err(crate::Error::Rolled)),
 				Log::Reading(group) => group,
@@ -76,7 +104,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 				// `poll_next_group` would drop a late lower sequence, which is the very loss this
 				// has to report.
 				Log::Waiting | Log::Drained => {
-					self.log = match (ready!(self.track.poll_recv_group(waiter)?), &self.log) {
+					self.log = match (ready!(track.poll_recv_group(waiter)?), &self.log) {
 						(None, _) => return Poll::Ready(Ok(None)),
 						(Some(group), Log::Waiting) => Log::Reading(group),
 						(Some(_), _) => Log::Rolled,
@@ -99,7 +127,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 				// that opens a second group and leaves the first open would otherwise hold this read
 				// open forever, on a log that already lost the records the second one displaced.
 				// Both polls register, so either source wakes this read.
-				Poll::Pending => match self.track.poll_recv_group(waiter)? {
+				Poll::Pending => match track.poll_recv_group(waiter)? {
 					Poll::Ready(Some(_)) => self.log = Log::Rolled,
 					// A finished track does not truncate the group in hand; its frames may still arrive.
 					Poll::Ready(None) | Poll::Pending => return Poll::Pending,
@@ -124,13 +152,11 @@ mod timestamps {
 				.produce()
 				.create_track("data", info)
 				.unwrap();
-			let mut subscriber = track.subscribe(None);
-			let mut subscription = subscriber.subscription();
-			subscription.ranges = vec![moq_net::track::Range::ALL];
-			subscriber.update(subscription).unwrap();
-			let config = crate::stream::Config::default();
-			let mut producer = crate::stream::Producer::new(track, config.clone());
-			let mut consumer = Consumer::<serde_json::Value>::new(subscriber, config);
+			let config = Config {
+				subscription: moq_net::track::Range::ALL.into(),
+			};
+			let mut consumer = Consumer::<serde_json::Value>::new(track.consume(), config);
+			let mut producer = crate::stream::Producer::new(track, Default::default());
 			let times = [0, 810_001, 990_007];
 			for (n, ticks) in times.into_iter().enumerate() {
 				let at = moq_net::Timestamp::new(ticks, scale).unwrap();

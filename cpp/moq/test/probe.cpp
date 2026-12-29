@@ -32,6 +32,16 @@ using namespace std::chrono_literals;
 
 namespace {
 
+moq::SessionOrigins default_origins()
+{
+	return moq::default_origins();
+}
+
+moq::ServerConfig default_server_config()
+{
+	return moq::server_defaults(moq::ServerTls::kGenerate{{"localhost"}});
+}
+
 [[noreturn]] void fail(const char *what, const moq::Error &error)
 {
 	std::fprintf(stderr, "%s failed: %s\n", what, error.to_string().c_str());
@@ -100,7 +110,7 @@ struct Coroutine {
 	std::coroutine_handle<promise_type> handle;
 };
 
-Coroutine read_one(std::shared_ptr<moq::TrackConsumer> consumer, std::optional<moq::Frame> &out, Latch &done)
+Coroutine read_one(std::shared_ptr<moq::OrderedTrackConsumer> consumer, std::optional<moq::Frame> &out, Latch &done)
 {
 	auto frame = co_await consumer->read_frame();
 	out = ok(std::move(frame), "co_await read_frame");
@@ -113,6 +123,29 @@ Coroutine read_one(std::shared_ptr<moq::TrackConsumer> consumer, std::optional<m
 bool same_time(const moq::Timestamp &a, const moq::Timestamp &b)
 {
 	return a.scale && b.scale && a.value * *b.scale == b.value * *a.scale;
+}
+
+// A producer reports its current encoder, then no encoder after an unwatched write.
+void video_settings()
+{
+	auto broadcast = ok(moq::BroadcastProducer::init(), "video broadcast");
+	auto catalog = ok(moq::MediaCatalogProducer::init(broadcast), "video catalog");
+	moq::VideoEncoderInput input{moq::VideoPixelFormat::rgba(), 64, 48, {30, 1}};
+	input.color = moq::VideoColor{moq::VideoMatrix::kBt709, moq::VideoRange::kFull, moq::VideoPrimaries::kBt709,
+				      moq::VideoTransfer::kBt709};
+	moq::VideoEncoderOutput output{moq::VideoCodec::h264()};
+	output.backend = moq::VideoBackend::kSoftware{};
+	output.preset = moq::VideoPreset::kQuality;
+	auto producer = ok(moq::VideoProducer::open(catalog, {input, output}).get(), "open video producer");
+	CHECK(ok(producer->name(), "video backend") == "openh264");
+	auto applied = ok(producer->applied(), "applied video settings");
+	CHECK(applied && applied->preset == moq::VideoPreset::kBalanced);
+	CHECK(!applied->controls.empty() && applied->cut && applied->frame_drops == moq::VideoFrameDrops::kAllowed);
+	ok(producer->write({{0, 30}, std::vector<uint8_t>(64 * 48 * 4)}).get(), "unwatched write");
+	CHECK(!ok(producer->name(), "idle backend"));
+	CHECK(!ok(producer->applied(), "idle settings"));
+	ok(producer->finish().get(), "finish video");
+	ok(broadcast->close(), "close video broadcast");
 }
 
 // A datagram-only request reaches its own handler and demand.
@@ -153,7 +186,7 @@ void timestamp_roundtrip()
 	timed.max_age = std::chrono::nanoseconds::zero();
 	timed.timescale = 90000;
 	auto track = ok(broadcast->publish_track("timed", timed), "publish timed track");
-	auto consumer = ok(track->consume(std::nullopt), "consume timed track");
+	auto consumer = ok(track->consume_ordered(std::nullopt), "consume timed track");
 	for (uint64_t value : {0, 1}) {
 		ok(track->write_frame({bytes("tick"), moq::Timestamp{value, 90000}}), "write tick");
 		auto frame = ok(consumer->read_frame().get(), "read tick");
@@ -167,8 +200,14 @@ void timestamp_roundtrip()
 		CHECK(std::holds_alternative<moq::Error::kTimeOverflow>(refused.error().get_variant()));
 	}
 
+	auto taken = broadcast->publish_track("timed", timed);
+	CHECK(!taken && std::holds_alternative<moq::Error::kDuplicate>(taken.error().get_variant()));
+	auto unscaled = track->write_frame({bytes("tick"), moq::Timestamp{2, std::nullopt}});
+	CHECK(!unscaled);
+	CHECK(std::holds_alternative<moq::Error::kInvalid>(unscaled.error().get_variant()));
+
 	auto untimed = ok(broadcast->publish_track("untimed", std::nullopt), "publish scale-less track");
-	auto untimed_consumer = ok(untimed->consume(std::nullopt), "consume scale-less track");
+	auto untimed_consumer = ok(untimed->consume_ordered(std::nullopt), "consume scale-less track");
 	// An unscaled timestamp on a timed track is refused.
 	CHECK(!track->write_frame({bytes("tick"), moq::Timestamp{2, std::nullopt}}));
 	ok(untimed->write_frame({bytes("untimed"), moq::Timestamp{3, std::nullopt}}), "write unscaled");
@@ -192,7 +231,7 @@ void byte_payloads()
 
 	auto broadcast = ok(moq::BroadcastProducer::init(), "bytes broadcast");
 	auto track = ok(broadcast->publish_track("bytes", std::nullopt), "publish bytes track");
-	auto consumer = ok(track->consume(std::nullopt), "consume bytes track");
+	auto consumer = ok(track->consume_ordered(std::nullopt), "consume bytes track");
 	uint64_t key = 0;
 	for (const std::vector<uint8_t> &payload :
 	     {std::vector<uint8_t>{}, {0}, {1, 0, 2, 0}, {0xc3, 0xa9, 0xff, 0x80}, all, large}) {
@@ -270,15 +309,27 @@ void audio_roundtrip()
 {
 	auto broadcast = ok(moq::BroadcastProducer::init(), "audio broadcast");
 	auto receiver = ok(broadcast->consume(), "audio receiver");
-	auto catalogs = ok(moq::MediaCatalogConsumer::subscribe(receiver, {}).get(), "audio catalog consumer");
 	auto catalog = ok(moq::MediaCatalogProducer::init(broadcast), "audio catalog producer");
 	moq::AudioEncoderInput input{moq::AudioSampleFormat::f32(), 48000, 2};
 	moq::AudioEncoderOutput output{};
 	output.codec = moq::AudioCodec::opus();
 	output.frame_duration = std::chrono::milliseconds(20);
 	auto audio = ok(moq::AudioProducer::init(catalog, {input, output, "tone", nullptr}), "audio producer");
+	moq::TrackInfo info;
+	info.timescale = 1000;
+	auto track = ok(broadcast->publish_track("status", info), "status track");
+	auto status = ok(moq::JsonSnapshotProducer::init(broadcast, track, {}), "status producer");
+	ok(catalog->set_section("app", "42"), "application section");
+	auto catalogs = ok(moq::MediaCatalogConsumer::subscribe(receiver, {}).get(), "audio catalog consumer");
 	auto snapshot = ok(catalogs->next().get(), "audio catalog");
 	CHECK(snapshot.has_value());
+	CHECK(snapshot->standard_sections.size() == 2);
+	CHECK(snapshot->standard_sections.at("sync").find("\"clock\"") != std::string::npos);
+	CHECK(snapshot->standard_sections.at("json") == R"({"tracks":{"status":{"mode":"snapshot"}}})");
+	CHECK(snapshot->sections.size() == 1 && snapshot->sections.at("app") == "42");
+	for (const auto &[name, value] : snapshot->sections) {
+		ok(catalog->set_section(name, value), "republish application section");
+	}
 	moq::AudioDecoderOutput decoded{};
 	decoded.format = moq::AudioSampleFormat::f32();
 	CHECK(decoded.format->name() == "f32");
@@ -353,21 +404,22 @@ void audio_roundtrip()
 // Passed back as is, it pins request and follow; its text, parsed, names another identity.
 void minted_identity()
 {
+	CHECK(std::holds_alternative<moq::ClientTrust::kSystem>(moq::default_client_tls().trust.get_variant()));
+	CHECK(!std::get<moq::WebSocketConfig::kEnabled>(moq::default_websocket().get_variant()).delay);
 	CHECK(std::holds_alternative<moq::Error::kInvalidIdentity>(moq::Identity::parse("").error().get_variant()));
 
 	auto origin = moq::OriginProducer::init({});
 	auto route = ok(origin->route("live", {}), "minted route");
 
-	moq::ServerConfig server_config;
+	moq::ServerConfig server_config = default_server_config();
 	server_config.bind = "127.0.0.1:0";
 	server_config.versions = {"moq-lite-06"};
-	server_config.tls.generate = {"localhost"};
-	server_config.publish = origin;
-	auto server = ok(moq::Server::init(server_config), "lite-06 server init");
-	auto addr = ok(server->listen().get(), "lite-06 listen");
+	server_config.origins = moq::SessionOrigins(moq::SessionOrigins::kSeparate{origin, nullptr});
+	auto server = ok(moq::Server::listen(server_config).get(), "lite-06 listen");
+	auto addr = server->local_addr();
 
-	moq::ClientConfig client_config;
-	client_config.tls.insecure = true;
+	auto client_config = moq::client_defaults();
+	client_config.tls.trust = moq::ClientTrust::kInsecure{};
 	client_config.versions = server_config.versions;
 	client_config.implementation = moq::IMPLEMENTATION;
 	auto client = ok(moq::Client::init(client_config), "lite-06 client init");
@@ -376,7 +428,7 @@ void minted_identity()
 	auto request = ok(accepting.get(), "lite-06 accept");
 	CHECK(request != nullptr);
 	// Connect resolves only once the server accepts, so accept before waiting on it.
-	auto serving = request->accept(nullptr, nullptr);
+	auto serving = request->accept(moq::SessionOrigins(moq::SessionOrigins::kSeparate{nullptr, nullptr}));
 	auto session = ok(connecting.get(), "lite-06 connect");
 	auto served = ok(serving.get(), "lite-06 request accept");
 
@@ -456,6 +508,7 @@ int main(int argc, char **argv)
 	datagram_tracks();
 	subscription_defaults();
 	audio_roundtrip();
+	video_settings();
 	minted_identity();
 	auto timebase_owner = ok(moq::BroadcastProducer::init(), "timebase owner");
 	auto timebase_other = ok(moq::BroadcastProducer::init(), "timebase other");
@@ -476,18 +529,8 @@ int main(int argc, char **argv)
 	ok(finished->close(), "close finished broadcast");
 	CHECK(!finished_catalog->finish());
 
-	// A synchronous error is a returned value, not an exception.
-	auto unbound = ok(moq::Server::init({}), "server init");
-	auto fingerprints = unbound->cert_fingerprints();
-	CHECK(!fingerprints);
-	CHECK(std::holds_alternative<moq::Error::kBind>(fingerprints.error().get_variant()));
-	CHECK(std::get<moq::Error::kBind>(fingerprints.error().get_variant()).reason ==
-	      "not listening; call listen() first");
-	// It prints the message Rust's Display gives.
-	CHECK(fingerprints.error().to_string() == "bind: not listening; call listen() first");
-
-	// Publisher: a server whose origin serves one broadcast with one track. The route, created
-	// hidden until its track exists, keeps the broadcast announced while it is held.
+	// Publisher: a server whose origin serves one broadcast with one track. The route is
+	// hidden until its track exists.
 	auto origin = moq::OriginProducer::init({});
 	moq::RouteOptions hidden;
 	hidden.hidden = true;
@@ -509,18 +552,17 @@ int main(int argc, char **argv)
 	CHECK(!reannounced);
 	CHECK(std::holds_alternative<moq::Error::kClosed>(reannounced.error().get_variant()));
 
-	moq::ServerConfig server_config;
+	moq::ServerConfig server_config = default_server_config();
 	server_config.bind = "127.0.0.1:0";
 	server_config.versions = {"moq-lite-07"};
-	server_config.tls.generate = {"localhost"};
-	server_config.publish = origin;
-	auto server = ok(moq::Server::init(server_config), "server init");
-	auto addr = ok(server->listen().get(), "listen");
+	server_config.origins = moq::SessionOrigins(moq::SessionOrigins::kSeparate{origin, nullptr});
+	auto server = ok(moq::Server::listen(server_config).get(), "listen");
+	auto addr = server->local_addr();
 
 	// Both halves of the handshake are futures, so they run concurrently while this
 	// thread blocks on one at a time.
-	moq::ClientConfig client_config;
-	client_config.tls.insecure = true;
+	auto client_config = moq::client_defaults();
+	client_config.tls.trust = moq::ClientTrust::kInsecure{};
 	client_config.versions = server_config.versions;
 	client_config.tokens = {"setup"};
 	client_config.implementation = moq::IMPLEMENTATION;
@@ -533,7 +575,7 @@ int main(int argc, char **argv)
 	auto implementation = request->peer_implementation();
 	CHECK(implementation && implementation->rfind("moq-cpp/", 0) == 0);
 	// Connect resolves only once the server accepts, so accept before waiting on it.
-	auto serving = request->accept(nullptr, nullptr);
+	auto serving = request->accept(default_origins());
 	auto session = ok(connecting.get(), "connect");
 	auto served = ok(serving.get(), "request accept");
 	CHECK(session->transport() == moq::Transport::kWebTransport);
@@ -564,7 +606,7 @@ int main(int argc, char **argv)
 	// The first available() is never offline.
 	auto remote = ok(announced->available().get(), "available");
 	CHECK(remote);
-	auto consumer = ok(remote->subscribe_track("data", std::nullopt).get(), "subscribe_track");
+	auto consumer = ok(remote->subscribe_track_ordered("data", std::nullopt).get(), "subscribe_track_ordered");
 
 	// Cancel a read that has nothing to deliver yet.
 	auto pending = consumer->read_frame();
@@ -639,7 +681,7 @@ int main(int argc, char **argv)
 	auto ended = consumer->read_frame().get();
 	CHECK(ended && !ended->has_value());
 
-	auto closed = ok(moq::Client::init({}), "client init");
+	auto closed = ok(moq::Client::init(moq::client_defaults()), "client init");
 	closed->cancel();
 	auto refused = closed->connect("https://" + addr).get();
 	CHECK(!refused);

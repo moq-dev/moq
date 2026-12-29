@@ -1,0 +1,208 @@
+-- `frame.rt`.
+from RattleGenerated.Prelude use ThisTarget
+mod Frames ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use with_last
+from Rattle.live_track.crate.needs use
+    frame-impl-Frame-release-returns-else-ext-goal,
+    frame-impl-Frame-release-returns-goal,
+    frame-impl-Payload-copy-pieces-preserved-goal,
+    frame-impl-Payload-copy-returns-clause-reads-goal,
+    frame-impl-Payload-copy-returns-else-append-goal,
+    frame-impl-Payload-copy-returns-in-Some-2-goal,
+    frame-impl-Payload-copy-returns-in-Some-clause-reads-goal,
+    frame-impl-Payload-copy-returns-then-is_empty-goal,
+    frame-impl-Payload-copy-returns-then-len-goal,
+    frame-impl-Payload-push-invariant_of-self-2-goal,
+    frame-impl-Payload-release-rest-init-goal,
+    frame-impl-Payload-release-rest-preserved-goal,
+    frame-impl-Payload-release-returns-goal
+from Rattle.live_track.specs.Lemmas.Accounting use
+    all_split, content_pushed, content_stays, follows_more, follows_undone, frees_after, frees_then, lets_back, lets_not, lets_then, size_append,
+    within_front
+from Rattle.live_track.specs use Copies, Frees, Lets, Pushes, content_of, of_option, payload_pieces, size
+from Rattle.slab_store.specs.Lemmas.Steps use still
+from Rattle.slab_store.specs use Accounts, Follows, content
+from Rattle.slab_store.types use store-Slab, store-SliceRef, store-StreamSlab
+from RattleGenerated.Prelude use List, Option, Some, None, [], drop, inl, inr, length, refl, take, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ℕ
+from native.List use get_elem?, length-append, length-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- `Payload.push`
+
+pub frame-impl-Payload-push-invariant_of-self-2 {𝓁} : frame-impl-Payload-push-invariant_of-self-2-goal {𝓁}
+frame-impl-Payload-push-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    let own = known.ranges.self-invariant in
+    let front = of_option old.first in
+    record {
+      front = λ none. absurd (grind (none, known.is_none.ensures.value, known.if-is_none.is));
+      sized = omega (own.sized, known.len-2.ensures.value, size_append (front ++ old.rest) [ known.args.piece ],
+        ap size (append_assoc front old.rest [ known.args.piece ]), ap (λ rest. size (front ++ rest)) known.push.ensures.value);
+      small = omega (known.if-len-len.is, known.len.ensures.value, known.len-2.ensures.value, own.small);
+      few = omega (own.few, ap length known.push.ensures.value, length-append old.rest [ known.args.piece ]);
+    }
+
+-- ---- `Payload.release`
+
+pub frame-impl-Payload-release-rest-init {𝓁} : frame-impl-Payload-release-rest-init-goal {𝓁}
+frame-impl-Payload-release-rest-init known = lets_not known.args.store.old.slabs known.args.self.rest
+
+pub frame-impl-Payload-release-rest-preserved {𝓁} : frame-impl-Payload-release-rest-preserved-goal {𝓁}
+frame-impl-Payload-release-rest-preserved known =
+    let start = known.args.store.old.slabs in
+    let before = known.rest.store.slabs in
+    let after = known.borrow-release.new.slabs in
+    let whole = known.rest.rest in
+    let last = known.in-Some.field-0 in
+    let front = known.borrow-pop.new in
+    let is : whole ≡ front ++ [ last ] =
+      with_last whole (length whole - 1) omega (sym known.pop.ensures.last ∙ known.in-Some.is) ∙ ap (λ all. all ++ [ last ]) (sym known.pop.ensures.rest) in
+    lets_then start before after known.args.self.rest (front ++ [ last ]) front (within_front front [ last ])
+      (subst (λ all. Lets start known.args.self.rest before all) is known.rest.invariant)
+      (lets_back before after [ last ] front known.release.ensures.keeps)
+
+pub frame-impl-Payload-release-returns {𝓁} : frame-impl-Payload-release-returns-goal {𝓁}
+frame-impl-Payload-release-returns known =
+    let start = known.args.store.old.slabs in
+    let first = known.in-Some-first.field-0 in
+    let none : known.rest.rest ≡ [] = grind only (known.pop.ensures.some known.in-None.is) in
+    let rest = subst (λ all. Lets start known.args.self.rest known.rest.store.slabs all) none known.rest.invariant in
+    subst (λ it. Frees start (of_option it ++ known.args.self.rest) known.args.store.new.slabs) (sym known.in-Some-first.is)
+      (frees_after start known.rest.store.slabs known.args.store.new.slabs [ first ] known.args.self.rest rest known.release-2.ensures.keeps)
+
+-- ---- `Frame.release`
+
+pub frame-impl-Frame-release-returns-else-ext {𝓁} : frame-impl-Frame-release-returns-else-ext-goal {𝓁}
+frame-impl-Frame-release-returns-else-ext known =
+    let own = payload_pieces known.args.self.payload in
+    let new = ap (λ (store : store-StreamSlab). store.slabs) known.end-store in
+    subst (λ slabs. Frees known.args.store.old.slabs (own ++ of_option known.args.self.ext) slabs) (sym new)
+      (subst (λ all. Frees known.args.store.old.slabs all known.borrow-release.new.slabs)
+        (sym (append-nil own) ∙ ap (λ ext. own ++ of_option ext) (sym known.in-None.is)) known.release.ensures.value)
+
+pub frame-impl-Frame-release-returns {𝓁} : frame-impl-Frame-release-returns-goal {𝓁}
+frame-impl-Frame-release-returns known =
+    let own = payload_pieces known.args.self.payload in
+    let start = known.args.store.old.slabs in
+    subst (λ ext. Frees start (own ++ of_option ext) known.args.store.new.slabs) (sym known.in-Some.is)
+      (frees_then start known.borrow-release.new.slabs known.args.store.new.slabs own [ known.in-Some.field-0 ] known.release.ensures.value
+        known.release-2.ensures.keeps)
+
+-- ---- `Payload.copy`
+
+still_follows : (one two : List store-Slab) → two ≡ one → Follows one [] two
+still_follows one two is = subst (Follows one []) (sym is) (still one)
+
+pub frame-impl-Payload-copy-returns-then-len {𝓁} : frame-impl-Payload-copy-returns-then-len-goal {𝓁}
+frame-impl-Payload-copy-returns-then-len known =
+    still_follows known.args.store.old.slabs known.args.store.new.slabs (ap (λ (store : store-StreamSlab). store.slabs) known.end-store)
+
+pub frame-impl-Payload-copy-returns-then-is_empty {𝓁} : frame-impl-Payload-copy-returns-then-is_empty-goal {𝓁}
+frame-impl-Payload-copy-returns-then-is_empty known =
+    let none = known.new.ensures.value in
+    (subst (λ all. Follows known.args.store.old.slabs all known.args.store.new.slabs) (sym none)
+        (still_follows known.args.store.old.slabs known.args.store.new.slabs (ap (λ (store : store-StreamSlab). store.slabs) known.end-store)),
+      grind (known.new.range-invariant.sized, ap size none, known.is_empty.ensures.value, known.if-is_empty.is))
+
+-- What an append says, once it is known how it went.
+appended : (old new : List store-Slab) (bytes : List ℕ) (r : Option store-SliceRef) (piece : store-SliceRef) → r ≡ Some piece
+    → elim r [
+        | Some piece ↦ Follows old [ piece ] new × (content new piece ≡ take piece.len bytes)
+        | None ↦ Follows old [] new
+      ]
+    → Follows old [ piece ] new × (content new piece ≡ take piece.len bytes)
+appended old new bytes r piece is = subst (λ r. elim r [
+    | Some piece ↦ Follows old [ piece ] new × (content new piece ≡ take piece.len bytes)
+    | None ↦ Follows old [] new
+  ]) is
+
+not_appended : (old new : List store-Slab) (bytes : List ℕ) (r : Option store-SliceRef) → r ≡ None
+    → elim r [
+        | Some piece ↦ Follows old [ piece ] new × (content new piece ≡ take piece.len bytes)
+        | None ↦ Follows old [] new
+      ]
+    → Follows old [] new
+not_appended old new bytes r is = subst (λ r. elim r [
+    | Some piece ↦ Follows old [ piece ] new × (content new piece ≡ take piece.len bytes)
+    | None ↦ Follows old [] new
+  ]) is
+
+appended_whole : (old new : List store-Slab) (bytes : List ℕ) (r : Option store-SliceRef) (piece : store-SliceRef) → r ≡ Some piece
+    → elim r [ | Some piece ↦ Follows old [ piece ] new × (content new piece ≡ bytes) | None ↦ Follows old [] new ]
+    → Follows old [ piece ] new × (content new piece ≡ bytes)
+appended_whole old new bytes r piece is =
+    subst (λ r. elim r [ | Some piece ↦ Follows old [ piece ] new × (content new piece ≡ bytes) | None ↦ Follows old [] new ]) is
+
+pub frame-impl-Payload-copy-returns-in-Some-clause-reads {𝓁} : frame-impl-Payload-copy-returns-in-Some-clause-reads-goal {𝓁}
+frame-impl-Payload-copy-returns-in-Some-clause-reads known it lost others is accounts =
+    let new = known.borrow-append_whole.new.slabs in
+    let did = appended_whole known.args.store.old.slabs new known.args.bytes.now known.append_whole.result known.in-Some.field-0 known.in-Some.is known.append_whole.ensures.value in
+    let payload : payload_pieces it ≡ [ known.in-Some.field-0 ] = grind (is, known.new-in-Some.ensures.value) in
+    ap (λ (store : store-StreamSlab). content_of store.slabs (payload_pieces it)) known.end-store ∙ ap (content_of new) payload
+    ∙ append-nil (content new known.in-Some.field-0) ∙ did.1
+
+pub frame-impl-Payload-copy-returns-else-append {𝓁} : frame-impl-Payload-copy-returns-else-append-goal {𝓁}
+frame-impl-Payload-copy-returns-else-append known =
+    let start = known.args.store.old.slabs in
+    let now = known.pieces.store.slabs in
+    let tried = known.borrow-append.new.slabs in
+    let own = payload_pieces known.pieces.payload in
+    let did = not_appended now tried known.pieces.rest.now known.append-piece.result known.in-None-append.is known.append-piece.ensures.value in
+    follows_undone start tried known.args.store.new.slabs own
+      (subst (λ all. Follows start all tried) (append-nil own) (follows_more start now tried own [] known.pieces.invariant.follows did))
+      known.release.ensures.value
+
+-- The slabs cut it into too many pieces.
+pub frame-impl-Payload-copy-returns-in-Some-2 {𝓁} : frame-impl-Payload-copy-returns-in-Some-2-goal {𝓁}
+frame-impl-Payload-copy-returns-in-Some-2 known =
+    let start = known.args.store.old.slabs in
+    let now = known.pieces.store.slabs in
+    let new = known.borrow-append.new.slabs in
+    let old = known.pieces.payload in
+    let own = payload_pieces old in
+    let piece = known.in-Some-append.field-0 in
+    let did = appended now new known.pieces.rest.now known.append-piece.result piece known.in-Some-append.is known.append-piece.ensures.value in
+    let refused = subst (λ r. Pushes old piece r known.borrow-push.new) known.in-Some-push.is known.push.ensures.value in
+    let gone = subst (λ it. Frees new [ it ] known.borrow-release-in-Some.new.slabs) refused.0 known.release-in-Some.ensures.keeps in
+    let rest = subst (λ payload. Frees known.borrow-release-in-Some.new.slabs (payload_pieces payload) known.args.store.new.slabs) refused.1
+      known.release-in-Some-2.ensures.value in
+    follows_undone start new known.args.store.new.slabs (own ++ [ piece ])
+      (follows_more start now new own [ piece ] known.pieces.invariant.follows did.0)
+      (frees_after new known.borrow-release-in-Some.new.slabs known.args.store.new.slabs own [ piece ] gone rest)
+
+pub frame-impl-Payload-copy-pieces-preserved {𝓁} : frame-impl-Payload-copy-pieces-preserved-goal {𝓁}
+frame-impl-Payload-copy-pieces-preserved known =
+    let start = known.args.store.old.slabs in
+    let now = known.pieces.store.slabs in
+    let new = known.borrow-append.new.slabs in
+    let old = known.pieces.payload in
+    let own = payload_pieces old in
+    let left = known.pieces.rest.now in
+    let piece = known.in-Some-append.field-0 in
+    let did = appended now new left known.append-piece.result piece known.in-Some-append.is known.append-piece.ensures.value in
+    let pushed = subst (λ r. Pushes old piece r known.borrow-push.new) known.in-None-push.is known.push.ensures.value in
+    let rest_is : known.split_at-rest.result.1.now ≡ drop piece.len left =
+      known.split_at-rest.ensures.rest ∙ ap (λ n. drop n left) known.len-2.ensures.value in
+    let fits = known.append-piece.ensures.len piece known.in-Some-append.is in
+    record {
+      follows = subst (λ all. Follows start all new) (sym pushed.0) (follows_more start now new own [ piece ] known.pieces.invariant.follows did.0);
+      long = omega (pushed.1, known.pieces.invariant.long, ap length rest_is, length-drop piece.len left, fits.0);
+      reads = λ lost others accounts.
+        let before = known.pieces.invariant.follows lost others accounts in
+        let after = did.0 lost (own ++ others) before.0 in
+        let still_ = (all_split (λ it. content new it ≡ content now it) own others after.1).0 in
+        ap (λ all. content_of new all ++ known.split_at-rest.result.1.now) pushed.0 ∙ ap (λ back. content_of new (own ++ [ piece ]) ++ back) rest_is
+        ∙ content_pushed now new own piece known.args.bytes.now left piece.len still_ did.1 (known.pieces.invariant.reads lost others accounts);
+    }
+
+pub frame-impl-Payload-copy-returns-clause-reads {𝓁} : frame-impl-Payload-copy-returns-clause-reads-goal {𝓁}
+frame-impl-Payload-copy-returns-clause-reads known it lost others is accounts =
+    let own = payload_pieces known.pieces.payload in
+    let none : known.pieces.rest.now ≡ [] = grind (known.is_empty-2.ensures.value, known.pieces-test.is) in
+    let same : it ≡ known.pieces.payload = grind only is in
+    ap (λ (store : store-StreamSlab). content_of store.slabs (payload_pieces it)) known.end-store
+    ∙ ap (λ payload. content_of known.pieces.store.slabs (payload_pieces payload)) same
+    ∙ sym (append-nil (content_of known.pieces.store.slabs own)) ∙ ap (λ back. content_of known.pieces.store.slabs own ++ back) (sym none)
+    ∙ known.pieces.invariant.reads lost others accounts

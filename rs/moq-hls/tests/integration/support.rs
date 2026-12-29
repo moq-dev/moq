@@ -87,12 +87,12 @@ impl Pair {
 
 	/// An HLS server exporting everything the subscriber receives.
 	pub fn server(&self) -> Server {
-		Server::new(self.subscriber.consume(), Default::default())
+		spawn_server(self.subscriber.consume(), Default::default())
 	}
 
 	/// [`server`](Self::server), opted into Low-Latency HLS.
 	pub fn low_latency(&self) -> Server {
-		Server::new(self.subscriber.consume(), low_latency(Default::default()))
+		spawn_server(self.subscriber.consume(), low_latency(Default::default()))
 	}
 
 	/// Everything the publisher's session served so far.
@@ -108,6 +108,12 @@ impl Pair {
 	pub fn disconnect(&mut self) {
 		drop(self.server.take().expect("connected"));
 	}
+}
+
+pub fn spawn_server(origin: moq_net::origin::Consumer, config: moq_hls::server::Config) -> Server {
+	let (server, driver) = Server::new(origin, config);
+	tokio::spawn(driver.run());
+	server
 }
 
 /// A server running `export` that opted into Low-Latency HLS.
@@ -298,17 +304,40 @@ pub async fn get(app: &axum::Router, uri: &str) -> Response<Bytes> {
 
 /// Poll `uri` until it answers 200 with a body containing `needle`, returning the body.
 pub async fn listed(app: &axum::Router, uri: &str, needle: &str) -> String {
+	until_listed(uri, needle, || async {
+		let response = get(app, uri).await;
+		(response.status(), String::from_utf8_lossy(response.body()).into_owned())
+	})
+	.await
+}
+
+/// Wait for the live grid without an HTTP request or fetching any media.
+/// The test tracks carry their AVC init in the catalog.
+pub async fn indexed(server: &Server, path: &str, number: u64) {
+	let video = rendition(server, path).await;
+	until_listed(path, &format!(".{number}.m4s"), || async {
+		match video.media_playlist(None).unwrap() {
+			Some(body) => (StatusCode::OK, body),
+			None => (StatusCode::NOT_FOUND, String::new()),
+		}
+	})
+	.await;
+}
+
+async fn until_listed<F: Future<Output = (StatusCode, String)>>(
+	uri: &str,
+	needle: &str,
+	load: impl Fn() -> F,
+) -> String {
 	let deadline = kio::clock::now().saturating_add(TIMEOUT);
 	loop {
-		let response = get(app, uri).await;
-		let body = String::from_utf8_lossy(response.body()).into_owned();
-		if response.status() == StatusCode::OK && body.contains(needle) {
+		let (status, body) = load().await;
+		if status == StatusCode::OK && body.contains(needle) {
 			return body;
 		}
 		assert!(
 			kio::clock::now() < deadline,
-			"{uri} never listed {needle}: {} {body}",
-			response.status()
+			"{uri} never listed {needle}: {status} {body}"
 		);
 		kio::clock::sleep(Duration::from_millis(50)).await;
 	}

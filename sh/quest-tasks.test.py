@@ -19,8 +19,15 @@ ROOT = Path(__file__).resolve().parent.parent
 # Each dispatch module that runs as quest.toml tasks, and those tasks, by the file registering it.
 # sh/gh/tooling-tests.py runs this test for a changed script it names, so name each in full.
 DOMAINS = {
-    "sh/dispatch.d/js.sh": {"js": ["js-check", "js-test", "js-doc"], "biome": ["biome"]},
-    "sh/dispatch.d/ffi.sh": {"go": ["go"], "c": ["c"], "cpp": ["cpp"]},
+    "sh/dispatch.d/js.sh": {
+        "js": ["js-check", "js-test", "js-static"],
+        "js_static": ["js-static"],
+        "js_doc": ["js-doc"],
+        "biome": ["biome"],
+        "dead_code": ["dead_code"],
+    },
+    "sh/dispatch.d/ffi.sh": {"go": ["go"], "c": ["c"], "cpp": ["cpp"], "py": ["py"], "kt": ["kt"]},
+    "sh/dispatch.d/rattle.sh": {"rattle": ["rattle"]},
     "sh/dispatch.d/gh.sh": {"tooling": []},
     "sh/dispatch.d/docs.sh": {"markdown": ["markdown"]},
     "sh/dispatch.d/nix.sh": {"nix": ["nix"]},
@@ -44,6 +51,18 @@ def scopes():
     for path, modules in DOMAINS.items():
         text = (ROOT / path).read_text()
         for name in modules:
+            if name == "rattle":
+                match = re.search(r"^rattle_scope='([^']*)'", text, re.M)
+                assert match, name
+                paths = [match.group(1) + ")"]
+                for ported in (ROOT / "rattle").glob("*/ported.txt"):
+                    paths.extend(
+                        re.escape(line.split(maxsplit=1)[1]) + "$"
+                        for line in ported.read_text().splitlines()
+                        if line.strip()
+                    )
+                found[name] = [paths[0] + "|" + "|".join(paths[1:])]
+                continue
             match = re.search(rf"^module {name} '([^']*)'((?:[^\n]*\\\n)*[^\n]*)", text, re.M)
             assert match, name
             found[name] = [match.group(1)]
@@ -133,7 +152,9 @@ class QuestTasksTest(unittest.TestCase):
         self.assertTrue(any(path.startswith("go/") for path in self.uncovered(["go"], scopes()["go"])))
         # And for a JS task, dropping an input no package owns.
         self.tests["js-check"] = dict(self.tests["js-check"], inputs=["package.json"])
-        self.assertIn("test/tsconfig.json", self.uncovered(["js-check"], scopes()["js"]))
+        self.assertIn(
+            "vectors/cache-oracle/cases/aborted_copy_unfed.json", self.uncovered(["js-check"], scopes()["js"])
+        )
 
     def test_patterns(self):
         self.assertTrue(pattern("rs/**/*.json").fullmatch("rs/a/b/c.json"))
@@ -141,6 +162,37 @@ class QuestTasksTest(unittest.TestCase):
         self.assertFalse(pattern("test/*.*").fullmatch("test/lib/x.ts"))
         self.assertTrue(pattern("sh/js/").fullmatch("sh/js/a/b.py"))
         self.assertTrue(pattern("js/*/bench/").fullmatch("js/net/bench/a.ts"))
+
+    def test_binding_tasks_cover_moq_ffi_workspace_closure(self):
+        metadata = json.loads(
+            subprocess.run(
+                ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"],
+                cwd=ROOT,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
+        packages = {package["name"]: package for package in metadata["packages"]}
+        closure = set()
+        pending = ["moq-ffi"]
+        while pending:
+            name = pending.pop()
+            if name in closure:
+                continue
+            closure.add(name)
+            pending.extend(
+                dependency["name"]
+                for dependency in packages[name]["dependencies"]
+                if dependency["name"] in packages and dependency.get("kind") != "dev"
+            )
+        for task in ("go", "c", "cpp", "py", "kt"):
+            with self.subTest(task=task):
+                self.assertNotIn("rs/", self.tests[task].get("inputs", []))
+                for name in closure:
+                    manifest = Path(packages[name]["manifest_path"]).resolve().relative_to(ROOT)
+                    crate = manifest.parent.as_posix() + "/Cargo.toml"
+                    self.assertTrue(self.covers(task, crate), f"{task} omits {crate}")
 
 
 if __name__ == "__main__":

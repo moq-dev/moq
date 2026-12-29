@@ -83,7 +83,9 @@ impl Server {
 	/// The accepting mirror of [`Client::with_allocator`](crate::Client::with_allocator):
 	/// each session probes for what the reservations add up to, and its
 	/// [`Session::allocator`](crate::Session::allocator) reserves into the same registry.
-	/// Without one, each session starts an empty registry of its own.
+	/// An [`unlimited`](crate::bandwidth::Allocator::unlimited) one follows the best of the
+	/// sessions reading its reserved tracks. Without one, each session starts an empty
+	/// registry of its own.
 	pub fn with_allocator(mut self, allocator: crate::bandwidth::Allocator) -> Self {
 		self.allocator = Some(allocator);
 		self
@@ -91,7 +93,10 @@ impl Server {
 
 	/// The registry the next session probes for.
 	fn allocator(&self) -> crate::bandwidth::Allocator {
-		self.allocator.clone().unwrap_or_default()
+		match &self.allocator {
+			Some(allocator) => allocator.adopt(crate::bandwidth::Side::Accepted),
+			None => crate::bandwidth::Allocator::detached(),
+		}
 	}
 
 	/// Attach a per-connection [`stats::Session`] context. The session's publish
@@ -130,8 +135,8 @@ impl Server {
 	/// Whether to offer MoQ Solicit on moq-transport, which every session does. Off acts as a
 	/// moq-transport peer without it.
 	///
-	/// Behind the `test-support` feature: a test's door, not an API.
-	#[cfg(feature = "test-support")]
+	/// Behind the `_test` feature: a test's door, not an API.
+	#[cfg(feature = "_test")]
 	pub fn with_solicit(mut self, solicit: bool) -> Self {
 		self.extensions.solicit = solicit;
 		self

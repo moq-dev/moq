@@ -12,27 +12,11 @@ use super::read::{GroupRead, GroupReading, GroupTrack, Span};
 use crate::Result;
 
 /// A segment's run, track tag, number, and first group: a restart or a reset window reuses tags
-/// and numbers for other groups, whose requests must never join this fetch.
-pub(super) type FetchKey = (Option<Arc<str>>, Arc<str>, u64, Option<u64>);
+/// and numbers for other groups, whose requests must never join this fetch. Then whether it asks
+/// [ahead](Rendition::share).
+pub(super) type FetchKey = (Option<Arc<str>>, Arc<str>, u64, Option<u64>, bool);
 
 impl Rendition {
-	/// Fetch and transmux the segment of the track tagged `tag` at `at`: its number, or
-	/// its start in milliseconds (DASH `$Time$`).
-	pub(super) fn fetch_at(&self, tag: &str, at: segments::At) -> Result<Option<Fetch>> {
-		self.authorize()?;
-		if self.media.is_minted() {
-			return Ok(None);
-		}
-		let sequence = match at {
-			segments::At::Sequence(sequence) => sequence,
-			segments::At::Pts(pts) => match self.live.segment_number_at(tag, pts) {
-				Some(sequence) => sequence,
-				None => return Ok(None),
-			},
-		};
-		self.fetch_numbered(tag, sequence)
-	}
-
 	/// Fetch and transmux the segment a [`Resource::Segment`](super::super::Resource::Segment) URL names.
 	///
 	/// Fetches every group the segment holds on this rendition (an audio segment packs many
@@ -48,15 +32,17 @@ impl Rendition {
 	/// [generation](super::super::Broadcaster::set_generation), since a restart reuses segment numbers
 	/// and another run's URL would name different bytes.
 	///
-	/// Concurrent requests for one segment, under either of its names and through either this or
-	/// [`parts`](Self::parts), share one group fetch and one cut.
+	/// Concurrent requests through this method and [`parts`](Self::parts) share one group fetch and one cut.
 	pub async fn segment(self: &Arc<Self>, id: &segments::Id) -> Result<Option<Bytes>> {
 		Ok(self.segment_with_sources(id).await?.map(|(body, _)| body))
 	}
 
 	/// [`segment`](Self::segment) and the source of the groups muxed into it.
 	pub(crate) async fn segment_with_sources(self: &Arc<Self>, id: &segments::Id) -> Result<Option<(Bytes, Sources)>> {
-		let parts = match self.share(id, true, true)? {
+		if self.kind == super::Kind::Text {
+			return self.text_segment(id).await;
+		}
+		let parts = match self.share(id, true, false)? {
 			Some(parts) => Some(parts),
 			None => self.recorded(id).await?,
 		};
@@ -68,11 +54,57 @@ impl Rendition {
 		Ok(body.map(|body| (body, parts.owner().sources())))
 	}
 
+	pub(crate) async fn text_segment(&self, id: &segments::Id) -> Result<Option<(Bytes, Sources)>> {
+		let owner = self
+			.lineage()
+			.into_iter()
+			.find(|rendition| rendition.live.serves(&id.tag, id.at));
+		let owner = owner.as_deref().unwrap_or(self);
+		owner.authorize()?;
+		if owner.media.is_minted() || owner.generation().as_deref() != id.generation.as_deref() {
+			return Ok(None);
+		}
+		let segments::At::Sequence(segment) = id.at;
+		let Some(row) = owner.live.row(&id.tag, segment) else {
+			return Ok(None);
+		};
+		let mut read = super::text::Read::default();
+		let body = kio::wait(|waiter| read.poll(owner, &row, waiter)).await?;
+		Ok(body.map(|body| (body, owner.sources())))
+	}
+
+	/// Cut one fixed-time LL-HLS part from the segment named by `id`.
+	///
+	/// The groups are fetched only for this request. A completed part is immutable, so concurrent
+	/// requests share the same in-flight cut and a CDN can cache the URL for the listing window.
+	#[cfg(feature = "server")]
+	pub(crate) async fn part_with_sources(
+		self: &Arc<Self>,
+		id: &segments::Id,
+		part: usize,
+	) -> Result<Option<(Bytes, Sources)>> {
+		let Some(mut parts) = self.share(id, false, true)? else {
+			return Ok(None);
+		};
+		let sources = parts.sources();
+		let mut index = 0;
+		loop {
+			match kio::wait(|waiter| parts.poll_cut(waiter)).await? {
+				Cutting::Part(value) => {
+					if index == part {
+						return Ok(Some((value.bytes, sources)));
+					}
+					index += 1;
+				}
+				Cutting::Whole(_) | Cutting::Unavailable => return Ok(None),
+			}
+		}
+	}
+
 	/// The parts of the segment `id` names, as [`segment`](Self::segment) cuts them, so a player
-	/// can start on a segment before it is whole. Each is a CMAF fragment of one step of decode
-	/// time, the segment split into equal steps of at most half a second, though a part ends on a
-	/// whole sample and so runs past its step by less than its last one: a 5 fps track cuts 600 ms
-	/// parts on a 500 ms step.
+	/// can start on a segment before it is whole. Each is a CMAF fragment of the frames arriving in
+	/// one of the equal windows, of at most half a second, that the segment splits into. A window
+	/// no frame arrives in has no part.
 	///
 	/// Unlike [`segment`](Self::segment), the segment may still be open: its parts are cut as its
 	/// groups arrive, once the grid has placed its first group and proved where it starts, so every
@@ -82,22 +114,21 @@ impl Rendition {
 	/// be served: a group is gone, or the segment was cut short or never listed. A segment cut short
 	/// by a reconfigure still serves the parts cut before its cut under its original URL.
 	pub fn parts(self: &Arc<Self>, id: &segments::Id) -> Result<Option<segments::Parts>> {
-		self.share(id, false, true)
-	}
-
-	/// Parts the background indexer cuts without sharing its unmetered fetch with a client.
-	#[cfg(feature = "server")]
-	pub(crate) fn parts_unmetered(self: &Arc<Self>, id: &segments::Id) -> Result<Option<segments::Parts>> {
+		if self.kind == super::Kind::Text {
+			return Ok(None);
+		}
 		self.share(id, false, false)
 	}
 
 	/// The shared cut of the segment `id` names, owned by whichever identity in this one's lineage
-	/// serves it; with `listed`, only a segment the window lists.
+	/// serves it; with `listed`, only a segment the window lists. `ahead` asks for all an open
+	/// segment's groups at once, for a caller that reads on until it has what it wants: a client
+	/// that stops reading a streamed segment would never end that request.
 	pub(crate) fn share(
 		self: &Arc<Self>,
 		id: &segments::Id,
 		listed: bool,
-		shared: bool,
+		ahead: bool,
 	) -> Result<Option<segments::Parts>> {
 		// A predecessor's segments still served, its cut among them, are muxed under its config. A
 		// config that returns gets its tag back, but the identities' segment numbers never overlap.
@@ -109,17 +140,13 @@ impl Rendition {
 				false => rendition.live.serves(&id.tag, id.at),
 			})
 			.unwrap_or_else(|| self.clone());
-		let Some(fetch) = owner.fetch_own(id, listed)? else {
+		let Some(mut fetch) = owner.fetch_own(id, listed)? else {
 			return Ok(None);
 		};
-		let fetch = if shared { fetch } else { fetch.unmetered() };
 		let listed = fetch.listed();
+		fetch.ahead = ahead && !listed;
 		// Each request authorized and matched the run above.
-		let cut = match shared {
-			true => owner.coalesce(id, fetch),
-			false => Arc::new(Cut::new(owner.clone(), fetch, id.generation.as_deref().map(Arc::from))),
-		};
-		Ok(Some(segments::Parts::new(cut, listed)))
+		Ok(Some(segments::Parts::new(owner.coalesce(id, fetch), listed)))
 	}
 
 	/// [`parts`](Self::parts), or those of a segment only the recording holds, and the source of
@@ -129,7 +156,7 @@ impl Rendition {
 		self: &Arc<Self>,
 		id: &segments::Id,
 	) -> Result<Option<(segments::Parts, Sources)>> {
-		let parts = match self.share(id, false, true)? {
+		let parts = match self.share(id, false, false)? {
 			Some(parts) => Some(parts),
 			None => self.recorded(id).await?,
 		};
@@ -147,6 +174,7 @@ impl Rendition {
 			Arc::from(id.tag.as_str()),
 			fetch.segment(),
 			fetch.first(),
+			fetch.ahead,
 		);
 		let mut cuts = self.cuts.lock().expect("cuts lock poisoned");
 		if let Some(cut) = cuts.get(&key).and_then(Weak::upgrade)
@@ -197,29 +225,17 @@ impl Rendition {
 		if self.generation().as_deref() != id.generation.as_deref() {
 			return Ok(None);
 		}
-		if let Some(fetch) = self.fetch_at(&id.tag, id.at)? {
-			return Ok(Some(fetch));
+		let segments::At::Sequence(segment) = id.at;
+		if let Some(row) = self.live.row(&id.tag, segment) {
+			return Ok(Some(Fetch::new(row)));
 		}
-		let segments::At::Sequence(segment) = id.at else {
-			return Ok(None);
-		};
 		if listed {
 			return Ok(None);
 		}
 		if let Some(open) = self.live.open(&id.tag, segment) {
-			return Ok(Some(Fetch::open(open.tag, open.segment, open.groups)));
+			return Ok(Some(Fetch::open(open.tag, open.segment, open.pts, open.groups)));
 		}
 		Ok(self.live.cut_row(&id.tag, segment).map(Fetch::cut))
-	}
-
-	/// The fetch of the segment numbered `segment` on the track tagged `tag`, whatever the run;
-	/// see [`segment`](Self::segment).
-	pub(super) fn fetch_numbered(&self, tag: &str, segment: u64) -> Result<Option<Fetch>> {
-		self.authorize()?;
-		if self.media.is_minted() {
-			return Ok(None);
-		}
-		Ok(self.live.row(tag, segment).map(Fetch::new))
 	}
 }
 
@@ -227,7 +243,9 @@ impl Rendition {
 pub(crate) struct Fetch {
 	plan: Plan,
 	state: Fetching,
-	unmetered: bool,
+	/// Whether one request asks for every group of an open segment, the ones still to come among
+	/// them.
+	ahead: bool,
 	/// Set when only sizing the row: each frame is counted and dropped as it is read, never
 	/// decoded or kept for a part.
 	sizing: Option<Size>,
@@ -256,6 +274,7 @@ enum Plan {
 	Open {
 		tag: Arc<str>,
 		segment: u64,
+		pts: moq_net::Timestamp,
 		groups: grid::Groups,
 	},
 	/// An open segment listed only cut short, under another tag (see [`segments::cut`]): its
@@ -294,6 +313,13 @@ impl Plan {
 		}
 	}
 
+	fn part_start(&self) -> moq_net::Timestamp {
+		match self {
+			Self::Row(row) | Self::Cut(row) => row.pts,
+			Self::Open { pts, .. } => *pts,
+		}
+	}
+
 	/// The group at `index`, waiting for an open segment to place it, list itself, or go.
 	fn poll_group(&mut self, waiter: &kio::Waiter, live: &segments::Producer, index: usize) -> Poll<Next> {
 		loop {
@@ -313,7 +339,13 @@ impl Plan {
 	/// more groups or is listed, and `true` once it won't be listed as read, as when a publisher
 	/// takes the broadcast over mid-segment.
 	fn poll_window(&mut self, waiter: &kio::Waiter, live: &segments::Producer, read: usize) -> Poll<bool> {
-		let Self::Open { tag, segment, groups } = self else {
+		let Self::Open {
+			tag,
+			segment,
+			pts,
+			groups,
+		} = self
+		else {
 			return Poll::Ready(false);
 		};
 		let opened = ready!(live.poll_open(waiter, tag, *segment, groups.len()));
@@ -324,6 +356,7 @@ impl Plan {
 			segments::Opened::Groups(more) if more.prefix(read) == prefix => Self::Open {
 				tag: tag.clone(),
 				segment: *segment,
+				pts: *pts,
 				groups: more,
 			},
 			segments::Opened::Listed(row) if row.groups.prefix(read) == prefix => Self::Row(row),
@@ -401,20 +434,20 @@ impl Fetch {
 		Self {
 			plan,
 			state: Fetching::Start,
-			unmetered: false,
+			ahead: false,
 			sizing: None,
 			parts: Vec::new(),
 		}
 	}
 
-	pub(crate) fn unmetered(mut self) -> Self {
-		self.unmetered = true;
-		self
-	}
-
 	/// The segment numbered `segment` and still open on the track tagged `tag`, its groups so far.
-	pub(crate) fn open(tag: Arc<str>, segment: u64, groups: grid::Groups) -> Self {
-		Self::plan(Plan::Open { tag, segment, groups })
+	pub(crate) fn open(tag: Arc<str>, segment: u64, pts: moq_net::Timestamp, groups: grid::Groups) -> Self {
+		Self::plan(Plan::Open {
+			tag,
+			segment,
+			pts,
+			groups,
+		})
 	}
 
 	/// `row`, listed cut short under another tag than the one it opened under; see [`Plan::Cut`].
@@ -585,7 +618,7 @@ impl Fetch {
 		let content = row
 			.content
 			.and_then(|content| moq_net::Timestamp::from_micros(content.as_micros() as u64).ok());
-		self.parts.extend(cut.finish(declared.or(content))?);
+		self.parts.extend(cut.finish(row.duration, declared.or(content))?);
 		if self.parts.is_empty() {
 			return Ok(Fetching::Unavailable);
 		}
@@ -659,8 +692,7 @@ impl Fetch {
 				Fetching::Track { binding, epoch } => {
 					#[cfg(feature = "_bench")]
 					ready!(crate::bench::poll_range(waiter));
-					let Some(source) = ready!(rendition.media.poll_group_track(binding, waiter, self.unmetered))?
-					else {
+					let Some(source) = ready!(rendition.media.poll_group_track(binding, waiter, false))? else {
 						return Poll::Ready(Ok(Reached::Missing));
 					};
 					let groups = plan.groups();
@@ -670,11 +702,7 @@ impl Fetch {
 					// One request for the segment, rather than a round trip per group. An untimed copy
 					// can't tell the keys between groups from lost ones, so a span there asks upstream
 					// about each gap. Looking up each group alone crosses none.
-					//
-					// An open segment's request has no end yet, so only the background index makes one:
-					// a client that stops reading its body would never end it. A client's lookups find
-					// the groups the index's request brings.
-					let span = (source.timed && (plan.listed() || self.unmetered)).then(|| {
+					let span = (source.timed && (plan.listed() || self.ahead)).then(|| {
 						#[cfg(feature = "_bench")]
 						crate::bench::RANGES.with(|n| {
 							let (ranges, groups) = n.get();
@@ -683,7 +711,7 @@ impl Fetch {
 						source.span(first, plan.listed().then_some(last))
 					});
 					let muxer = rendition.muxer()?;
-					let cut = muxer.parts(plan.segment(), rendition.part_step())?;
+					let cut = muxer.parts(plan.segment(), plan.part_start(), rendition.part_step())?;
 					self.state = Fetching::Groups {
 						_binding: binding.clone(),
 						epoch: *epoch,

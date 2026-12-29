@@ -7,6 +7,412 @@ fn feed(source: &moq_net::broadcast::Producer) -> Feed {
 	video_feed(source, None)
 }
 
+/// Split the x264 fixture in moq-video's conformance suite as the importer does.
+fn intra_refresh() -> Vec<hang::container::Frame> {
+	let data = include_bytes!("../../../moq-video/src/decode/test_data/intra_refresh_64x64_24f.h264");
+	let mut split = moq_mux::codec::h264::Split::new();
+	let mut units = split.decode(data, None).unwrap();
+	units.extend(split.flush(None).unwrap());
+	assert_eq!(units.len(), 24);
+	units
+		.into_iter()
+		.enumerate()
+		.map(|(index, unit)| {
+			assert_eq!(unit.keyframe, index % 8 == 0);
+			let place = index / 8 * 8 + [0, 4, 2, 1, 3, 7, 5, 6][index % 8];
+			hang::container::Frame {
+				timestamp: Timestamp::from_micros(place as u64 * FRAME).unwrap(),
+				payload: unit.payload,
+			}
+		})
+		.collect()
+}
+
+fn live(config: VideoConfig) -> (moq_net::broadcast::Producer, moq_net::track::Producer, Listener) {
+	let source = moq_net::broadcast::Info::default().produce();
+	let track = source
+		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	let feed = Feed::new(
+		source.consume(),
+		"video".into(),
+		config,
+		VideoOptions {
+			decoder: software(&[]).decoder(),
+			latest: None,
+			decoded: Default::default(),
+		},
+	);
+	(source, track, feed.listen())
+}
+
+async fn picture_at(listener: &mut Listener, index: u64) -> bool {
+	let Some(Item::Frame { frame, ready }) = listener.recv().await else {
+		panic!("missing picture {index}");
+	};
+	assert_eq!(frame.timestamp, Timestamp::from_micros(index * FRAME).unwrap());
+	ready.is_some()
+}
+
+const RECOVERY: &[u8] = b"\x00\x00\x01\x06\x06\x01\x51\x80";
+
+#[test]
+fn a_refresh_picture_can_start_with_an_intra_slice() {
+	// first_mb_in_slice and slice_type are (0, I) then (1, P).
+	let intra = b"\x00\x00\x01\x61\xb8";
+	let inter = b"\x00\x00\x01\x61\x58";
+	let mut tail = h264::Tail::default();
+	assert!(!tail.keyframe(&[RECOVERY, intra].concat(), None));
+	assert!(!tail.keyframe(&[&intra[..], inter].concat(), None));
+	assert!(tail.keyframe(&[RECOVERY, intra, inter].concat(), None));
+}
+
+#[tokio::test]
+async fn a_pause_after_the_last_picture_keeps_references() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let (_source, track, mut listener) = live(picture(320, 240));
+	let mut units = frames(0, 4);
+	let mut second = units.split_off(2);
+	// Signal a recovery point on a P picture that still needs the preceding group.
+	second[0].payload = [RECOVERY, &second[0].payload].concat().into();
+	media_group(&track, Open::Append, units).finish_at(2 * FRAME).unwrap();
+	assert_eq!(read_group(&mut listener).await, (0, 2, true));
+	clock.advance(SUPERSEDED).unwrap();
+	tokio::task::yield_now().await;
+	media_group(&track, Open::Append, second).finish_at(4 * FRAME).unwrap();
+	let _finished = track.finish().unwrap();
+	assert_eq!(read_group(&mut listener).await, (2 * FRAME, 2, true));
+}
+
+#[tokio::test]
+async fn consecutive_intra_refresh_groups_keep_their_tail_pictures() {
+	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	for length_prefixed in [false, true] {
+		let mut frames = intra_refresh();
+		let mut config = moq_mux::codec::h264::config(&frames[0].payload).unwrap();
+		if length_prefixed {
+			let mut avc1 = moq_mux::codec::h264::Avc1::new();
+			for frame in &mut frames {
+				frame.payload = avc1.transform(frame.payload.clone()).unwrap().unwrap();
+			}
+			config.description = Some(avc1.avcc().unwrap().clone());
+		}
+		let (_source, track, mut listener) = live(config);
+		media_group(&track, Open::Append, frames[..8].to_vec())
+			.finish_at(8 * FRAME)
+			.unwrap();
+		assert_eq!(next_seen(&mut listener).await, Seen::Group(0));
+		for index in 0..6 {
+			assert!(!picture_at(&mut listener, index).await);
+		}
+		// Each additional submission releases just one cached picture. The P picture
+		// opening the second group cannot by itself finish the first.
+		let mut second = media_group(&track, Open::Append, vec![frames[8].clone()]);
+		assert!(!picture_at(&mut listener, 6).await);
+		assert!(listener.receiver.is_empty());
+		extend(&mut second, frames[9..16].iter().cloned());
+		second.finish_at(16 * FRAME).unwrap();
+		assert!(!picture_at(&mut listener, 7).await);
+		assert_eq!(next_seen(&mut listener).await, Seen::End(Some(8 * FRAME)));
+
+		media_group(&track, Open::Append, frames[16..].to_vec())
+			.finish_at(24 * FRAME)
+			.unwrap();
+		let _finished = track.finish().unwrap();
+		for first in [8, 16] {
+			assert_eq!(next_seen(&mut listener).await, Seen::Group(first * FRAME));
+			for index in first..first + 8 {
+				assert!(picture_at(&mut listener, index).await);
+			}
+			assert_eq!(next_seen(&mut listener).await, Seen::End(Some((first + 8) * FRAME)));
+		}
+		assert!(matches!(listener.recv().await, Some(Item::Finished)));
+	}
+}
+
+/// moq-lite-06 and older deliver no group end, and an untimed track declares one in keys that
+/// aren't times. Neither may cost a gradual refresh its references.
+#[tokio::test]
+async fn a_refresh_continues_groups_without_a_timed_end() {
+	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let frames = intra_refresh();
+	for untimed in [false, true] {
+		let source = moq_net::broadcast::Info::default().produce();
+		let info = match untimed {
+			true => moq_net::track::Info::default(),
+			false => hang::container::track_info(hang::catalog::PRIORITY.video),
+		};
+		let track = source.create_track("video", info).unwrap();
+		let options = VideoOptions {
+			decoder: software(&[]).decoder(),
+			latest: None,
+			decoded: Default::default(),
+		};
+		let config = moq_mux::codec::h264::config(&frames[0].payload).unwrap();
+		let mut listener = Feed::new(source.consume(), "video".into(), config, options).listen();
+		let mut previous = None;
+		for (key, units) in (0..).zip(frames.chunks(8)) {
+			let group = if untimed {
+				// The container keeps each time. The transport carries only the group key.
+				let mut units = units.iter().map(|unit| {
+					let mut buf = bytes::BytesMut::new();
+					unit.encode(&mut buf).unwrap();
+					Frame::new(Timestamp::unscaled(key), buf.freeze())
+				});
+				let mut group = track.append_group(units.next().unwrap()).unwrap();
+				units.for_each(|unit| group.write_frame(unit).unwrap());
+				group
+			} else {
+				media_group(&track, Open::Append, units.to_vec())
+			};
+			let end = untimed.then_some(group.start + 1);
+			let start = group.start;
+			match end {
+				Some(end) => group.finish_at(end).unwrap(),
+				None => group.finish().unwrap(),
+			};
+			// Keep up with the live edge. Two pictures of each group wait for the next one.
+			let first = key * 8;
+			if let Some(end) = previous.replace(end) {
+				// Without an end to reach the next start, the feed names the run between them.
+				if !untimed {
+					let below = (first - 8) * FRAME + 1..first * FRAME;
+					assert_eq!(next_seen(&mut listener).await, Seen::Skip(below));
+				}
+				picture_at(&mut listener, first - 2).await;
+				picture_at(&mut listener, first - 1).await;
+				assert_eq!(next_seen(&mut listener).await, Seen::End(end));
+			}
+			assert_eq!(next_seen(&mut listener).await, Seen::Group(start));
+			for index in first..first + 6 {
+				picture_at(&mut listener, index).await;
+			}
+		}
+		let _finished = track.finish().unwrap();
+		picture_at(&mut listener, 22).await;
+		picture_at(&mut listener, 23).await;
+		assert_eq!(next_seen(&mut listener).await, Seen::End(previous.unwrap()));
+	}
+}
+
+#[tokio::test]
+async fn a_failed_deferred_flush_costs_only_the_older_group() {
+	let (sender, mut receiver) = broadcast::channel(CAPACITY);
+	let frames = intra_refresh();
+	let config = moq_mux::codec::h264::config(&frames[0].payload).unwrap();
+	let options = VideoOptions {
+		decoder: software(&[]).decoder(),
+		latest: None,
+		decoded: Default::default(),
+	};
+	let mut decoder = config.open(&options).await.unwrap();
+	for group in 0..2 {
+		VideoConfig::start(&mut decoder, group, &sender);
+		// Both open on the IDR, so the second drains what the first left buffered.
+		for (index, unit) in frames[..8].iter().enumerate() {
+			let timestamp = Timestamp::from_micros(unit.timestamp.value() + group * 8 * FRAME).unwrap();
+			let frame = moq_mux::container::Frame::new(timestamp, unit.payload.clone()).with_keyframe(index == 0);
+			VideoConfig::decode(&mut decoder, frame, false, &sender).await.unwrap();
+		}
+		VideoConfig::boundary(&mut decoder, Some((group + 1, None)), &sender)
+			.await
+			.unwrap();
+		decoder.fail_flush = group == 0;
+	}
+	VideoConfig::drain(&mut decoder, &sender).await.unwrap();
+	let mut seen = Vec::new();
+	let mut pictures = 0;
+	while let Ok(item) = receiver.try_recv() {
+		match item {
+			Item::Frame { .. } => pictures += 1,
+			Item::Group(start) => seen.push((Seen::Group(start), std::mem::take(&mut pictures))),
+			Item::End(end) => seen.push((Seen::End(end), std::mem::take(&mut pictures))),
+			Item::Lost => seen.push((Seen::Lost, std::mem::take(&mut pictures))),
+			_ => panic!("unexpected item"),
+		}
+	}
+	assert_eq!(
+		seen,
+		[
+			(Seen::Group(0), 0),
+			(Seen::Lost, 6),
+			(Seen::Group(1), 0),
+			(Seen::End(Some(2)), 8),
+		]
+	);
+}
+
+#[tokio::test]
+async fn an_aborted_refresh_discards_only_its_own_buffered_pictures() {
+	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let frames = intra_refresh();
+	let (_source, track, mut listener) = live(moq_mux::codec::h264::config(&frames[0].payload).unwrap());
+	media_group(&track, Open::Append, frames[..8].to_vec())
+		.finish_at(8 * FRAME)
+		.unwrap();
+	assert_eq!(next_seen(&mut listener).await, Seen::Group(0));
+	let second = media_group(&track, Open::Append, vec![frames[8].clone()]);
+	for index in 0..7 {
+		picture_at(&mut listener, index).await;
+	}
+	second.abort();
+	picture_at(&mut listener, 7).await;
+	assert_eq!(next_seen(&mut listener).await, Seen::End(Some(8 * FRAME)));
+	assert_eq!(next_seen(&mut listener).await, Seen::Group(8 * FRAME));
+	assert!(matches!(listener.recv().await, Some(Item::Lost)));
+}
+
+/// A pipeline deeper than the input groups can hold several boundaries at once.
+/// A loss of the middle picture is reported alongside the last one at flush.
+#[test]
+fn short_groups_close_in_submission_order_and_charge_each_loss_once() {
+	let (sender, mut receiver) = broadcast::channel::<Item<()>>(CAPACITY);
+	let mut tail = h264::Tail::default();
+	let at = |n| Timestamp::from_micros(n * FRAME).unwrap();
+	for n in 0..3 {
+		tail.start(n, 0, &sender);
+		tail.submit(at(n));
+		tail.defer(Some(n + 1), at(n), 0, &sender);
+		tail.reset_input();
+	}
+	assert!(matches!(receiver.try_recv(), Ok(Item::Group(0))));
+	assert!(receiver.is_empty());
+	assert_eq!(tail.picture(at(0), None, 1, &sender), Some((false, false)));
+	tail.advance(1, &sender);
+	assert!(matches!(receiver.try_recv(), Ok(Item::End(Some(1)))));
+	assert!(matches!(receiver.try_recv(), Ok(Item::Group(1))));
+	assert_eq!(tail.picture(at(2), None, 1, &sender), Some((false, false)));
+	assert!(matches!(receiver.try_recv(), Ok(Item::Lost)));
+	assert!(matches!(receiver.try_recv(), Ok(Item::Group(2))));
+	tail.advance(1, &sender);
+	assert!(matches!(receiver.try_recv(), Ok(Item::End(Some(3)))));
+	assert!(receiver.is_empty());
+	assert_eq!(tail.settled, 1);
+}
+
+#[test]
+fn an_unreported_drop_costs_only_the_group_missing_a_picture() {
+	let (sender, mut receiver) = broadcast::channel::<Item<()>>(CAPACITY);
+	let mut tail = h264::Tail::default();
+	let at = |n| Timestamp::from_micros(n * FRAME).unwrap();
+	tail.start(0, 0, &sender);
+	tail.submit(at(0));
+	tail.defer(Some(1), at(0), 0, &sender);
+	tail.reset_input();
+	tail.start(1, 0, &sender);
+	tail.submit(at(1));
+	// The second group presents, but the first picture never came out.
+	assert_eq!(tail.picture(at(1), Some(at(1)), 0, &sender), None);
+	assert!(matches!(receiver.try_recv(), Ok(Item::Group(0))));
+	assert!(matches!(receiver.try_recv(), Ok(Item::Lost)));
+	assert!(matches!(receiver.try_recv(), Ok(Item::Group(1))));
+	tail.defer(Some(2), at(1), 0, &sender);
+	tail.reset_input();
+	assert!(matches!(receiver.try_recv(), Ok(Item::End(Some(2)))));
+	// The next IDR triggers a flush. Only now does the hardware count the drop.
+	tail.start(2, 0, &sender);
+	tail.flushed(1);
+	tail.drain(1, false, &sender);
+	assert!(tail.can_defer(1 - tail.settled));
+}
+
+#[test]
+fn two_fields_can_share_a_picture_without_a_catalog_hint() {
+	let (sender, mut receiver) = broadcast::channel::<Item<()>>(CAPACITY);
+	let mut tail = h264::Tail::default();
+	let fields = include_bytes!("../../../moq-video/src/decode/test_data/1080i.h264");
+	let first = Timestamp::from_micros(0).unwrap();
+	let second = Timestamp::from_micros(FRAME / 2).unwrap();
+	tail.start(0, 0, &sender);
+	assert!(!tail.keyframe(fields, None));
+	tail.submit(first);
+	tail.submit(second);
+	tail.defer(Some(FRAME), first, 0, &sender);
+	tail.reset_input();
+	assert_eq!(tail.picture(first, None, 0, &sender), Some((false, false)));
+	tail.drain(0, false, &sender);
+	assert!(matches!(receiver.try_recv(), Ok(Item::Group(0))));
+	assert!(matches!(receiver.try_recv(), Ok(Item::End(Some(FRAME)))));
+}
+
+#[test]
+fn metadata_alone_owes_no_picture() {
+	for (sei, slice, size) in [
+		(RECOVERY, &b"\x00\x00\x01\x61\x58"[..], None),
+		(&b"\x00\x05\x06\x06\x01\x51\x80"[..], &b"\x00\x02\x61\x58"[..], Some(2)),
+	] {
+		assert!(!h264::owes_picture(sei, size));
+		assert!(h264::owes_picture(slice, size));
+		assert!(h264::owes_picture(&[sei, slice].concat(), size));
+	}
+}
+
+#[tokio::test]
+async fn a_pause_skip_or_idr_drains_the_reordered_tail() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let frames = intra_refresh();
+	let config = moq_mux::codec::h264::config(&frames[0].payload).unwrap();
+	for action in ["pause", "skip", "idr"] {
+		let (_source, track, mut listener) = live(config.clone());
+		media_group(&track, Open::Append, frames[..8].to_vec())
+			.finish_at(8 * FRAME)
+			.unwrap();
+		assert_eq!(next_seen(&mut listener).await, Seen::Group(0));
+		for index in 0..6 {
+			picture_at(&mut listener, index).await;
+		}
+		assert!(listener.receiver.is_empty());
+		let mut idr = frames[0].clone();
+		idr.timestamp = frames[8].timestamp;
+		let _next = match action {
+			"pause" => {
+				clock.advance(SUPERSEDED).unwrap();
+				None
+			}
+			"skip" => {
+				track.requests().skip_groups(8 * FRAME..9 * FRAME);
+				None
+			}
+			_ => Some(media_group(&track, Open::Append, vec![idr])),
+		};
+		for index in 6..8 {
+			picture_at(&mut listener, index).await;
+		}
+		assert_eq!(next_seen(&mut listener).await, Seen::End(Some(8 * FRAME)), "{action}");
+		if action == "idr" {
+			assert_eq!(next_seen(&mut listener).await, Seen::Group(8 * FRAME));
+		}
+	}
+}
+
+#[tokio::test]
+async fn a_loss_reported_only_at_flush_costs_the_older_group() {
+	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	// First slice only of moq-video's two-slice BUFFERED_IDR. The decoder learns the
+	// picture never finished when the next IDR forces a flush.
+	let payload = bytes::Bytes::from_static(
+		b"\
+		\x00\x00\x00\x01\x67\x64\x00\x0a\xac\xe4\x25\xb0\x11\x00\x00\x03\
+		\x00\x01\x00\x00\x03\x00\x3c\x0f\x12\x25\x12\x00\x00\x00\x01\x68\
+		\xeb\xe3\xcb\x22\xc0\x00\x00\x01\x65\x88\x84\x00\xbf\xfe\xf6\xae\
+		\xfc\xcb\x2b\x74\x7e\x95\x2f\x81",
+	);
+	let partial = hang::container::Frame {
+		timestamp: Timestamp::from_micros(0).unwrap(),
+		payload,
+	};
+	let (_source, track, mut listener) = live(moq_mux::codec::h264::config(&partial.payload).unwrap());
+	media_group(&track, Open::Append, vec![partial])
+		.finish_at(FRAME)
+		.unwrap();
+	assert_eq!(next_seen(&mut listener).await, Seen::Group(0));
+	media_group(&track, Open::Append, frames(1, 2))
+		.finish_at(3 * FRAME)
+		.unwrap();
+	assert_eq!(next_seen(&mut listener).await, Seen::Lost);
+	assert_eq!(read_group(&mut listener).await, (FRAME, 2, true));
+}
+
 /// Read one group off `listener`: its key, how many frames it carried, and whether it
 /// ended whole rather than lost.
 async fn read_group(listener: &mut Listener) -> (u64, usize, bool) {
@@ -40,6 +446,8 @@ async fn the_reported_join_can_be_ahead_of_local_frames() {
 	let container = moq_mux::catalog::hang::Wire::try_from(&inner.config).unwrap();
 	let mut decoder = inner.config.open(&inner.decoder).await.unwrap();
 	let (sender, mut receiver) = broadcast::channel(CAPACITY);
+	VideoConfig::start(&mut decoder, 0, &sender);
+	assert!(matches!(receiver.try_recv(), Ok(Item::Group(0))));
 	let mut skips = Skips::default();
 	// The publisher reported frame 2, but only frame 0 has arrived here.
 	let decoding = decode_group::<VideoConfig>(
@@ -422,13 +830,13 @@ impl Source for Scripted {
 
 	async fn boundary(
 		_: &mut ScriptedDecoder,
-		_: Option<moq_net::Timestamp>,
+		_: Option<(u64, Option<moq_net::Timestamp>)>,
 		_: &broadcast::Sender<Item<usize>>,
 	) -> Result<(), Error> {
 		Ok(())
 	}
 
-	async fn lost(decoder: &mut ScriptedDecoder) -> Result<(), Error> {
+	async fn lost(decoder: &mut ScriptedDecoder, _: &broadcast::Sender<Item<usize>>) -> Result<(), Error> {
 		decoder.log.lock().unwrap().push(Call::Reset);
 		if decoder.dead { Err(broken()) } else { Ok(()) }
 	}

@@ -34,7 +34,7 @@ async fn receive_limit_backpressures_an_incomplete_message() {
 		.pacer()
 		.unwrap()
 		.receive
-		.set(moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_bps(8)));
+		.set(kixel_net::bandwidth::Cap::new(kixel_net::Rate::from_bps(8)));
 
 	// A binary message declaring 4096 bytes fills the pipe before its payload ends.
 	let mut partial = [0; 1024];

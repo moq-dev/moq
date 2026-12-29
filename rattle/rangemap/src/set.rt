@@ -1,0 +1,262 @@
+//! Sets of keys, kept by range.
+
+use crate::iter::{Gaps, Iter};
+use crate::map::Map;
+use crate::shape::Shape;
+use std::iter::FusedIterator;
+use std::marker::Model;
+use std::ops::{Range, RangeInclusive};
+
+/// Has `start..end` ranges.
+pub type RangeSet = Set<Range<u64>>;
+
+/// Has `start..=end` ranges, so it can hold `u64::MAX` too.
+pub type RangeInclusiveSet = Set<RangeInclusive<u64>>;
+
+/// Ranges that touch become one.
+#[derive(Drop)]
+#[keyed_by(Shape)]
+pub struct Set<R: Shape> {
+    map: Map<R, ()>,
+}
+
+impl<R: Shape> Model for Set<R> {
+    ghost Value = { specs.Runs Unit };
+    ghost Set = { λ map. map };
+}
+
+impl<R: Shape> Set<R> {
+    #[total]
+    pub fn new() -> Set<R>
+        ensures { result ≡ [] }
+    {
+        Set { map: Map::new() }
+    }
+
+    /// How many ranges there are.
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.map.len()
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.map.is_empty()
+    }
+
+    #[total]
+    pub fn contains(&self, key: u64) -> bool
+        ensures { result ≡ specs.covers self.now key }
+    {
+        self.map.contains_key(key)
+    }
+
+    /// The range that holds the key.
+    #[total]
+    pub fn get(&self, key: u64) -> Option<R>
+        ensures {
+            elim result [
+                Some it ↦ (specs.holds R-Shape.closed it key ≡ true)
+                  × (let run = specs.gap_of R-Shape.closed it in specs.Has self.now run.0 run.1)
+                | None ↦ specs.covers self.now key ≡ false
+            ]
+        }
+    {
+        Some(self.map.get_key_value(key)?.0)
+    }
+
+    /// Every range.
+    #[total]
+    pub fn iter(&self) -> Ranges<'_, R>
+        ensures { result ≡ self.now }
+        ensures ends { length result < specs.endless }
+    {
+        Ranges { entries: self.map.iter() }
+    }
+
+    /// The ranges that share a key with this one.
+    #[total]
+    pub fn overlapping(&self, range: &R) -> Ranges<'_, R>
+        ensures {
+            result
+            ≡ elim (R-Shape.closed range.now) [ Some it ↦ specs.overlapping it.0 it.1 self.now | None ↦ [] ]
+        }
+        ensures ends { length result < specs.endless }
+    {
+        Ranges { entries: self.map.overlapping(range) }
+    }
+
+    /// Whether the set has any of these keys.
+    #[total]
+    pub fn overlaps(&self, range: &R) -> bool
+        ensures {
+            cond result
+              ((key : ℕ) × (specs.holds R-Shape.closed range.now key ≡ true) × (specs.covers self.now key ≡ true))
+              ((key : ℕ) → specs.holds R-Shape.closed range.now key ≡ true → specs.covers self.now key ≡ false)
+        }
+    {
+        self.map.overlaps(range)
+    }
+
+    /// The ranges of these keys that the set doesn't have.
+    #[total]
+    pub fn gaps(&self, range: &R) -> Gaps<'_, R, ()>
+        ensures {
+            elim (R-Shape.closed range.now) [ Some it ↦ specs.AreGaps it.0 it.1 self.now result | None ↦ result ≡ [] ]
+        }
+        ensures ends { length result < specs.endless }
+    {
+        self.map.gaps(range)
+    }
+
+    #[total]
+    pub fn first(&self) -> Option<R>
+        ensures {
+            elim result [ Some it ↦ Some (specs.gap_of R-Shape.closed it) | None ↦ None ]
+            ≡ specs.first self.now
+        }
+    {
+        Some(self.map.first_range_value()?.0)
+    }
+
+    #[total]
+    pub fn last(&self) -> Option<R>
+        ensures {
+            elim result [ Some it ↦ Some (specs.gap_of R-Shape.closed it) | None ↦ None ]
+            ≡ specs.last self.now
+        }
+    {
+        Some(self.map.last_range_value()?.0)
+    }
+
+    #[total]
+    pub fn clear(&mut self)
+        ensures { self.new ≡ [] }
+    {
+        self.map.clear();
+    }
+
+    /// Adds these keys. An empty range has none, and changes nothing.
+    #[total]
+    pub fn insert(&mut self, range: &R)
+        ensures {
+            (key : ℕ) → specs.covers self.new key
+              ≡ (specs.holds R-Shape.closed range.now key || specs.covers self.old key)
+        }
+    {
+        self.map.insert(range, ());
+    }
+
+    /// Takes these keys out.
+    #[total]
+    pub fn remove(&mut self, range: &R)
+        ensures {
+            (key : ℕ) → specs.covers self.new key
+              ≡ (not (specs.holds R-Shape.closed range.now key) && specs.covers self.old key)
+        }
+    {
+        self.map.remove(range);
+    }
+}
+
+/// Ranges, in order.
+#[derive_where(Drop)]
+#[keyed_by(Shape)]
+pub struct Ranges<'a, R: Shape> {
+    entries: Iter<'a, R, ()>,
+}
+
+impl<'a, R: Shape> Model for Ranges<'a, R> {
+    ghost Value = { specs.Runs Unit };
+    ghost Ranges = { λ entries. entries };
+}
+
+impl<'a, R: Shape> Iterator for Ranges<'a, R> {
+    type Item = R;
+
+    ghost next_gives = { specs.Lifted (specs.YieldsFirstBy (specs.gap_of R-Shape.closed)) };
+    ghost remaining = { specs.from_first (specs.gap_of R-Shape.closed) };
+
+    #[total]
+    fn next(&mut self) -> Option<R> {
+        Some(self.entries.next()?.0)
+    }
+}
+
+impl<'a, R: Shape> DoubleEndedIterator for Ranges<'a, R> {
+    ghost next_back_gives = { specs.Lifted (specs.YieldsLastBy (specs.gap_of R-Shape.closed)) };
+    ghost remaining_back = { specs.from_last (specs.gap_of R-Shape.closed) };
+
+    #[total]
+    fn next_back(&mut self) -> Option<R> {
+        Some(self.entries.next_back()?.0)
+    }
+}
+
+impl<'a, R: Shape> FusedIterator for Ranges<'a, R> {}
+
+impl<R: Shape> Clone for Set<R> {
+    ghost is_clone = { specs.Equal };
+    ghost exact = { Some specs.same };
+
+    #[total]
+    fn clone(&self) -> Set<R> {
+        Set { map: self.map.clone() }
+    }
+}
+
+impl<R: Shape> PartialEq for Set<R> {
+    ghost eq = { specs.runs_eq λ _ _. true };
+
+    #[total]
+    fn eq(&self, other: &Set<R>) -> bool {
+        self.map == other.map
+    }
+}
+
+impl<R: Shape> Eq for Set<R> {}
+
+impl<R: Shape> Default for Set<R> {
+    ghost is_default = { λ it. it ≡ [] };
+
+    #[total]
+    fn default() -> Set<R> {
+        Set::new()
+    }
+}
+
+impl<R: Shape + Drop> Extend<R> for Set<R> {
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = R> + Drop,
+        I::IntoIter: Drop,
+    {
+        for range in items {
+            self.insert(&range);
+        }
+    }
+
+    fn extend_one(set: &mut Set<R>, item: R) {
+        set.insert(&item);
+    }
+}
+
+impl<R: Shape + Drop> FromIterator<R> for Set<R> {
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> Set<R>
+    where
+        I: IntoIterator<Item = R> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut set = Set::new();
+        set.extend(items);
+        set
+    }
+}

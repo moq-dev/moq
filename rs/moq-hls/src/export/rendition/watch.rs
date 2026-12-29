@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::follow::Follow;
 use super::lineage::{Claim, poll_retired};
 use super::media::{FEED_MAX_DELAY, Media, feed};
-use super::read::{First, GroupTrack, Reach, Span, first_frame};
+use super::read::{GroupTrack, Reach, Span, first_frame};
 use super::since::{Reached, Since};
 use super::{Rendition, index, vod};
 use crate::Result;
@@ -53,7 +53,8 @@ pub(super) struct Recovery {
 pub(super) struct Feed {
 	broadcast: moq_net::broadcast::Consumer,
 	track: moq_net::track::Consumer,
-	headers: Option<index::Headers>,
+	/// Whether the groups are placed by their headers alone.
+	headers: bool,
 	/// The track's timescale, `None` for an untimed track.
 	scale: Option<moq_net::Timescale>,
 }
@@ -77,10 +78,8 @@ pub(super) enum Step {
 	Next,
 	/// Reading a group's first frame, which places it (returning to recovery when set).
 	First(index::Group, Option<Box<Recovery>>),
-	/// A possible marker is ambiguous only if it is the only frame and there is no GROUP_END.
-	Candidate(moq_net::meta::Group, index::Headers, moq_net::frame::Info),
-	/// A marker probe can fail at either fetch acceptance or the first frame.
-	Marker(Probe, Box<moq_net::meta::Group>, index::Headers, moq_net::frame::Info),
+	/// Reading a group past its first header, for whether it holds media.
+	Candidate(index::Candidate),
 	/// Fetch the final group to determine the duration of its last sample.
 	Tail(moq_net::track::Fetching),
 	/// Reading the last group to its end once the track ended, for where its content ends.
@@ -163,18 +162,24 @@ impl WatchMedia {
 		}
 	}
 
-	fn mark_caught_up(&mut self, start: u64) {
-		let Some(follow) = self.follow.as_ref() else {
-			return;
+	/// Mark the backlog read once the watcher reaches the largest group. That one may hold a single
+	/// frame for long, and tells nothing more about the segments before it.
+	fn mark_caught_up(&mut self) {
+		let reached = match &self.step {
+			Step::Candidate(candidate) => Some(candidate.group().start),
+			_ => self.follow.as_ref().and_then(|follow| follow.last_group),
 		};
-		if follow.last_group != Some(start) || !self.largest.is_some_and(|largest| start >= largest) {
+		if !reached
+			.zip(self.largest)
+			.is_some_and(|(reached, largest)| reached >= largest)
+		{
 			return;
 		}
 		if let Some(rendition) = self.rendition.upgrade() {
 			let reset = rendition.live.resets();
 			if self.caught_up != Some(reset) {
 				self.caught_up = Some(reset);
-				rendition.mark_caught_up(reset);
+				rendition.live.mark_caught_up(reset);
 				// The backlog is read, so a stuck or missing group holds up the live playlist only as
 				// long as a burst may take, not the whole window. A track that already ended refuses the
 				// update and has nothing left to wait for.
@@ -198,13 +203,12 @@ impl WatchMedia {
 			}
 			if self.caught_up.is_none()
 				&& let Some(groups) = self.groups.as_mut()
-				&& let Poll::Ready(Some(position)) = groups.poll_largest(waiter)
 			{
-				self.largest = Some(position.group);
-				// The publisher can report it after the group already landed.
-				if let Some(last) = self.follow.as_ref().and_then(|follow| follow.last_group) {
-					self.mark_caught_up(last);
+				if let Poll::Ready(Some(position)) = groups.poll_largest(waiter) {
+					self.largest = Some(position.group);
 				}
+				// Every group read passes here, as does a largest reported after its group landed.
+				self.mark_caught_up();
 			}
 			// The playlist still lists the predecessor's segments, so retiring ends it only once the
 			// predecessor has listed its last. Until then only dropping the rendition ends the watch.
@@ -290,7 +294,7 @@ impl WatchMedia {
 					// could silently bind a replacement publisher under the old catalog URL.
 					follow.tag = rendition.segment_tag(broadcast.info().identity.as_ref());
 					let feed = Feed {
-						headers: index::Headers::for_rendition(&rendition).filter(|_| info.timescale.is_some()),
+						headers: index::timed(&rendition) && info.timescale.is_some(),
 						scale: info.timescale,
 						broadcast,
 						track,
@@ -337,6 +341,9 @@ impl WatchMedia {
 					self.step = Step::Next;
 				}
 				Step::Recover(recovery) => {
+					if let Some(done) = ready!(follow.poll_frames(&self.rendition, waiter)) {
+						return Poll::Ready(ended(done));
+					}
 					let slots = ready!(follow.poll_end(waiter));
 					if !slots.is_empty()
 						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
@@ -425,27 +432,8 @@ impl WatchMedia {
 					// pending, poll the independent skip channel before deciding continuity.
 					let groups = self.groups.as_mut().expect("subscribed above");
 					follow.try_prove_pending(&self.rendition, groups, waiter);
-					// The newest group's frames that are in may place it before its successor starts.
-					while follow.pending_gap.is_none() && follow.reading && follow.grid.pending() {
-						let Some((group, _, reach)) = follow.latest.as_mut() else {
-							break;
-						};
-						let newest = match group.poll_reach(waiter, &follow.container, reach) {
-							// FIN can race this read. The completion clone never consumes headers,
-							// so wait here until the reader places the group or drains it.
-							Poll::Pending if matches!(group, index::Group::Headers(..)) => return Poll::Pending,
-							Poll::Pending => break,
-							Poll::Ready(Ok(Some(newest))) => newest,
-							// A failed last group still fails at track end.
-							Poll::Ready(Ok(None) | Err(_)) => {
-								follow.reading = false;
-								break;
-							}
-						};
-						let slots = follow.grid.reach(newest);
-						if let Some(done) = follow.list(&self.rendition, slots, None, None, false) {
-							return Poll::Ready(ended(done));
-						}
+					if let Some(done) = ready!(follow.poll_frames(&self.rendition, waiter)) {
+						return Poll::Ready(ended(done));
 					}
 					// It ends before its successor is taken, so a segment that successor completes
 					// knows whether a GROUP_END stops its content, as the fragment's last sample
@@ -523,10 +511,10 @@ impl WatchMedia {
 								}
 								None => return follow.finish(&self.rendition, None, None).map(ended),
 								Some((index::Group::Payload(group), _, reach)) => Step::End(group, Some(reach)),
-								Some((index::Group::Headers(group, _), _, _)) => {
+								Some((index::Group::Headers(group), _, _)) => {
 									// Wire times are running maxima for reordered samples. Only the
 									// payload gives true PTS spacing, Opus durations and stop markers.
-									let index::Reader::Headers(_, track, _) = groups else {
+									let index::Reader::Headers(_, track) = groups else {
 										unreachable!()
 									};
 									let Some(rendition) = self.rendition.upgrade() else {
@@ -539,11 +527,16 @@ impl WatchMedia {
 					};
 				}
 				Step::First(group, recovery) => {
-					let start = group.start();
 					let first = match group {
 						index::Group::Payload(group) => match ready!(group.poll_read_frame(waiter)) {
 							Ok(frame) => frame.and_then(|frame| {
-								first_frame(&follow.container, group.start, frame, follow.probe.as_mut())
+								first_frame(
+									&follow.container,
+									follow.fragments,
+									group.start,
+									frame,
+									follow.probe.as_mut(),
+								)
 							}),
 							Err(_) if recovery.is_some() => {
 								let start = group.start;
@@ -558,17 +551,24 @@ impl WatchMedia {
 							Err(err) => return Poll::Ready(Err(err.into())),
 						},
 						// A reader joining mid-group has no keyframe or discontinuity to place.
-						index::Group::Headers(group, _) if group.index() != 0 => None,
-						index::Group::Headers(group, format) => match ready!(group.poll_next_header(waiter))? {
-							Some(header) => match format.first(group.start, header) {
-								index::Start::Placed(first) => first,
-								index::Start::Check(header) => {
-									self.step = Step::Candidate(group.clone(), *format, header);
-									continue;
+						index::Group::Headers(group) if group.index() != 0 => None,
+						index::Group::Headers(group) => {
+							let first = ready!(group.poll_next_header(waiter))?;
+							let candidate =
+								first.and_then(|first| index::Candidate::new(group.clone(), first.timestamp));
+							if let Some(candidate) = candidate {
+								let (pts, media) = candidate.at();
+								let slots = follow.grid.next(pts, media);
+								self.step = Step::Candidate(candidate);
+								if !slots.is_empty()
+									&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
+								{
+									return Poll::Ready(ended(done));
 								}
-							},
-							None => None,
-						},
+								continue;
+							}
+							None
+						}
 					};
 					let Step::First(group, recovery) = std::mem::replace(&mut self.step, Step::Next) else {
 						unreachable!("reading the first frame");
@@ -577,71 +577,19 @@ impl WatchMedia {
 						self.step = Step::Recover(recovery);
 					}
 					let done = follow.first(&self.rendition, group, first);
-					self.mark_caught_up(start);
 					if let Some(done) = done {
 						return Poll::Ready(ended(done));
 					}
 				}
-				Step::Candidate(group, format, header) => {
-					let second = match ready!(group.poll_next_header(waiter)) {
-						Ok(second) => second,
-						Err(err) => {
-							let done = follow.unavailable(&self.rendition, group.clone(), *format, *header, err);
-							self.step = Step::Next;
-							if let Some(done) = done {
-								return Poll::Ready(ended(done));
-							}
-							continue;
+				Step::Candidate(candidate) => {
+					let done = match ready!(candidate.poll(waiter)) {
+						Ok(first) => {
+							let group = index::Group::Headers(candidate.group().clone());
+							follow.first(&self.rendition, group, Some(first))
 						}
+						Err(err) => follow.unavailable(&self.rendition, candidate, err),
 					};
-					// A marker can end at its own timestamp. Only a later end declares
-					// presentation time for a lone frame.
-					if second.is_none() && group.end().is_none_or(|end| end == header.timestamp.value()) {
-						let Some(index::Reader::Headers(_, track, _)) = &self.groups else {
-							unreachable!()
-						};
-						let Some(rendition) = self.rendition.upgrade() else {
-							return Poll::Ready(Ok(WatchEnd::Ended));
-						};
-						self.step = Step::Marker(
-							rendition.probe_first(track, group.start, "marker"),
-							Box::new(group.clone()),
-							*format,
-							*header,
-						);
-						continue;
-					}
-					let mut first = First::header(group.start, *header);
-					if let (Some(First::Media(_, _, reach, ..)), Some(second)) = (&mut first, second) {
-						reach.stamps.extend(second.timestamp.as_nanos().ok());
-					}
-					let group = index::Group::Headers(group.clone(), *format);
 					self.step = Step::Next;
-					let start = group.start();
-					if let Some(done) = follow.first(&self.rendition, group, first) {
-						return Poll::Ready(ended(done));
-					}
-					self.mark_caught_up(start);
-				}
-				Step::Marker(probe, group, format, header) => {
-					let done = match ready!(probe.poll_first(waiter)) {
-						Ok(frame) => {
-							let Probe::Read(payload) = probe else {
-								unreachable!("read its first frame");
-							};
-							let start = payload.start;
-							let first = frame.and_then(|frame| first_frame(&follow.container, start, frame, None));
-							let done = follow.first(&self.rendition, index::Group::Payload(payload.clone()), first);
-							self.step = Step::Next;
-							self.mark_caught_up(start);
-							done
-						}
-						Err(err) => {
-							let done = follow.unavailable(&self.rendition, (**group).clone(), *format, *header, err);
-							self.step = Step::Next;
-							done
-						}
-					};
 					if let Some(done) = done {
 						return Poll::Ready(ended(done));
 					}

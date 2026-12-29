@@ -1,0 +1,108 @@
+-- What a scope that was revoked, or was never given out, is after each change: nothing.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Scopes ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Rattle.core.specs.Traits.Cmp use Equal, nat_cmp
+use Rattle.scope_view.crate.needs as needs
+from Rattle.scope_view.specs use chain_of
+from Rattle.scope_view.specs.Maps use Below, below-kept, below-more, below-put, found-put, out-kept, out-put
+from Rattle.scope_view.types use scope-Scope as Scope
+from Rattle.std.specs.Collections.BTree use Alters, BTreeMap, Lends, entries, lookup, seen
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ◌≢◌
+from RattleOwnership.References use MutValue
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (old new : BTreeMap ℕ Scope) (at : ℕ) (value : Option Scope) (is : Alters nat_cmp old new (nat_cmp at) None value) where
+  kept-below : (next : ℕ) → Below next (entries old) → Below next (entries new)
+  kept-below next each = subst⁻¹ (Below next) is.1 (below-kept at value (entries old) each)
+
+  kept-out : (key : ℕ) → lookup (nat_cmp key) (entries old) ≡ None → lookup (nat_cmp key) (entries new) ≡ None
+  kept-out key out = ap (lookup (nat_cmp key)) is.1 ∙ out-kept key at value (entries old) is.0.0.ascends out
+
+-- What a borrow of one entry leaves.
+mod _ (old new : BTreeMap ℕ Scope) (at : ℕ) where
+  lent-below : (result : Option (MutValue Scope)) → Lends nat_cmp old new (nat_cmp at) result → (next : ℕ)
+      → Below next (entries old) → Below next (entries new)
+  lent-below None lends next each = subst⁻¹ (Below next) lends.1 each
+  lent-below (Some value) lends next each = kept-below old new at (Some value.new) lends.1 next each
+
+  lent-out : (result : Option (MutValue Scope)) → Lends nat_cmp old new (nat_cmp at) result → (key : ℕ)
+      → lookup (nat_cmp key) (entries old) ≡ None → lookup (nat_cmp key) (entries new) ≡ None
+  lent-out None lends key out = ap (lookup (nat_cmp key)) lends.1 ∙ out
+  lent-out (Some value) lends key out = kept-out old new at (Some value.new) lends.1 key out
+
+pub scope-impl-Scopes-set-invariant_of-self-2 {𝓁} : needs.scope-impl-Scopes-set-invariant_of-self-2-goal {𝓁}
+scope-impl-Scopes-set-invariant_of-self-2 known = record {
+  numbered = lent-below _ _ _ _ known.get_mut-scope.ensures.value _ known.ranges.self-invariant.numbered;
+}
+
+pub scope-impl-Scopes-set-returns-clause-gone {𝓁} : needs.scope-impl-Scopes-set-returns-clause-gone-goal {𝓁}
+scope-impl-Scopes-set-returns-clause-gone known id was =
+    subst⁻¹ (λ (it : _). (id < it.next) × (lookup (nat_cmp id) (entries it.live) ≡ None)) known.end-self
+      (was.0, lent-out _ _ _ _ known.get_mut-scope.ensures.value id was.1)
+
+pub scope-impl-Scopes-end-invariant_of-self {𝓁} : needs.scope-impl-Scopes-end-invariant_of-self-goal {𝓁}
+scope-impl-Scopes-end-invariant_of-self known = record {
+  numbered = kept-below _ _ _ None known.remove-gone.ensures.removes.1 _ known.ranges.self-invariant.numbered;
+}
+
+pub scope-impl-Scopes-end-returns-else-remove-clause-gone {𝓁} : needs.scope-impl-Scopes-end-returns-else-remove-clause-gone-goal {𝓁}
+scope-impl-Scopes-end-returns-else-remove-clause-gone known id was =
+    subst⁻¹ (λ (it : _). (id < it.next) × (lookup (nat_cmp id) (entries it.live) ≡ None)) known.end-self
+      (was.0, kept-out _ _ _ None known.remove-gone.ensures.removes.1 id was.1)
+
+pub scope-impl-Scopes-end-invariant_of-self-2 {𝓁} : needs.scope-impl-Scopes-end-invariant_of-self-2-goal {𝓁}
+scope-impl-Scopes-end-invariant_of-self-2 known = record {
+  numbered = kept-below _ _ _ None known.remove-gone.ensures.removes.1 _ known.ranges.self-invariant.numbered;
+}
+
+pub scope-impl-Scopes-end-returns-clause-gone {𝓁} : needs.scope-impl-Scopes-end-returns-clause-gone-goal {𝓁}
+scope-impl-Scopes-end-returns-clause-gone known id was =
+    subst⁻¹ (λ (it : _). (id < it.next) × (lookup (nat_cmp id) (entries it.live) ≡ None)) known.end-self
+      (was.0, kept-out _ _ _ None known.remove-gone.ensures.removes.1 id was.1)
+
+pub scope-impl-Scopes-derive-invariant_of-self {𝓁} : needs.scope-impl-Scopes-derive-invariant_of-self-goal {𝓁}
+scope-impl-Scopes-derive-invariant_of-self known =
+    let next : known.in_ok-next.field-0 ≡ known.args.self.old.next + 1 =
+      grind (known.checked_add-next.ensures.value, known.in_ok-next.is) in
+    let more : known.args.self.old.next ≤ known.in_ok-next.field-0 = grind only next in
+    record {
+      numbered = subst⁻¹ (Below known.in_ok-next.field-0) known.insert-3.ensures.value.1.1
+        (below-put known.args.self.old.next _ (grind only next) (entries known.args.self.old.live)
+          (below-more more (entries known.args.self.old.live) known.ranges.self-invariant.numbered));
+    }
+
+pub scope-impl-Scopes-derive-returns-2-clause-gone {𝓁} : needs.scope-impl-Scopes-derive-returns-2-clause-gone-goal {𝓁}
+scope-impl-Scopes-derive-returns-2-clause-gone known id was =
+    let next : known.in_ok-next.field-0 ≡ known.args.self.old.next + 1 =
+      grind (known.checked_add-next.ensures.value, known.in_ok-next.is) in
+    let other : nat_cmp id known.args.self.old.next ≢ Equal = λ is. grind only (is, was.0) in
+    subst⁻¹ (λ (it : _). (id < it.next) × (lookup (nat_cmp id) (entries it.live) ≡ None)) known.end-self
+      (grind only (next, was.0),
+       ap (lookup (nat_cmp id)) known.insert-3.ensures.value.1.1
+         ∙ out-put id known.args.self.old.next _ other (entries known.args.self.old.live) was.1)
+
+pub scope-impl-Scopes-derive-returns-2-clause-within {𝓁} : needs.scope-impl-Scopes-derive-returns-2-clause-within-goal {𝓁}
+scope-impl-Scopes-derive-returns-2-clause-within known id over is above =
+    let old = known.args.self.old in
+    let found = ap (lookup (nat_cmp old.next)) known.insert-3.ensures.value.1.1 ∙ found-put old.next _ (entries old.live) in
+    let which : id.field-0 ≡ old.next = grind only is in
+    let its : chain_of known.args.self.new.live id.field-0 ≡ known.borrow-push.new =
+      ap (λ (it : _). chain_of it.live id.field-0) known.end-self
+        ∙ ap (chain_of known.borrow-insert-3.new) which
+        ∙ ap (λ (it : Option Scope). elim it [ None ↦ [] | Some scope ↦ scope.chain ]) found in
+    its ∙ known.push.ensures.value ∙ elim known.after-match-above-3.branch [
+      | inl way ↦
+          let same : way.in-Some.field-0 ≡ over = grind only (above, way.in-Some.is) in
+          let its : lookup (nat_cmp over.field-0) (entries old.live) ≡ Some way.in_ok-above.field-0.now =
+            subst (λ (it : _). lookup (nat_cmp it.field-0) (entries old.live) ≡ Some way.in_ok-above.field-0.now) same
+              (sym way.get-above.ensures.value ∙ ap seen way.in_ok-above.is) in
+          let chain = way.chain-is ∙ equal_clones _ _ way.clone-chain.ensures.value in
+          let theirs = ap (λ (it : Option Scope). elim it [ None ↦ [] | Some scope ↦ scope.chain ]) its in
+          ap (λ front. front ++ [ old.next ]) (chain ∙ sym theirs) ∙ ap (λ last. chain_of old.live over.field-0 ++ [ last ]) (sym which)
+      | inr way ↦ absurd (grind only (above, way.in-None.is))
+    ]

@@ -33,7 +33,7 @@ use outbox::Outbox;
 use super::{
 	Error, Id, Item, Kind, Metric,
 	prefix::ancestors,
-	relay::{self, Next, NodeName, Port, Rank, Role, Router},
+	relay::{self, Next, NodeName, Port, Rank, Role, Router, Standing},
 };
 
 /// One routing session, independent watch, or mount.
@@ -401,10 +401,10 @@ impl Drop for Locked<'_> {
 }
 
 /// Whether a node still exists, without keeping it alive.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "_test"))]
 pub struct WeakNode(std::sync::Weak<Mutex<State>>);
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "_test"))]
 impl WeakNode {
 	/// Whether the referenced node still has strong handles.
 	pub fn alive(&self) -> bool {
@@ -414,7 +414,7 @@ impl WeakNode {
 
 impl Node {
 	/// A handle that does not keep this node alive.
-	#[cfg(any(test, feature = "test-support"))]
+	#[cfg(any(test, feature = "_test"))]
 	pub fn downgrade(&self) -> WeakNode {
 		WeakNode(Arc::downgrade(&self.state))
 	}
@@ -437,6 +437,7 @@ impl Node {
 				upstream: marked,
 				local: !remote,
 				view_local: false,
+				reach: true,
 				role: Role::Endpoint,
 			};
 			router.connect(key, port).expect("a fresh key");
@@ -693,6 +694,30 @@ impl Node {
 		state.router.blocks_for(broadcast, keys)
 	}
 
+	/// Where a request for `broadcast` stands that the session `tag` names sent naming no node,
+	/// or this node itself ([`Router::standing`]).
+	pub fn standing(&self, tag: Option<u64>, broadcast: &Broadcast) -> Standing<Key> {
+		let mut state = self.lock();
+		state.catch_up();
+		let from = tag.and_then(|tag| state.tags.get(&tag)?.first().copied());
+		state.router.standing(broadcast, from)
+	}
+
+	/// Nobody asks for `broadcast` any more. Who refused it ([`Stream::refuse`]) is forgotten,
+	/// unless a claim is filed there: that stays without those ways, or it would be shown and
+	/// asked for again at once.
+	pub fn pardon(&self, broadcast: &Broadcast) {
+		let mut state = self.lock();
+		if !state.router.refuses(broadcast) {
+			return;
+		}
+		let now = state.clock.now();
+		state.router.clock(now);
+		state.router.pardon(broadcast);
+		state.note(None);
+		state.flush(self);
+	}
+
 	/// Let go of everything closed sessions left behind, which nothing serves again once
 	/// nothing owns the origin: each claim goes offline, so no reader waits on it.
 	pub fn release_orphans(&self) {
@@ -842,7 +867,7 @@ impl Stream {
 	}
 
 	/// The next message to send the peer already queued, without waiting.
-	#[cfg(any(test, feature = "_fuzz", feature = "test-support"))]
+	#[cfg(any(test, feature = "_fuzz", feature = "_test"))]
 	pub fn try_wire(&self) -> Option<Msg> {
 		loop {
 			// Checked under the read lock, which wakes no waiter when nothing is queued.
@@ -877,7 +902,7 @@ impl Stream {
 	}
 
 	/// The next change to what the session serves already queued, without waiting.
-	#[cfg(any(test, feature = "_fuzz", feature = "test-support"))]
+	#[cfg(any(test, feature = "_fuzz", feature = "_test"))]
 	pub fn try_serve(&self) -> Option<Output> {
 		// Checked under the read lock, which wakes no waiter when nothing is queued.
 		let empty = self.queue.read().serve.is_empty();
@@ -1048,6 +1073,17 @@ impl Stream {
 		let now = self.now(&state);
 		state.router.clock(now);
 		state.router.stale(self.key, stale);
+		state.note(Some(self.key));
+		state.flush(&self.node);
+	}
+
+	/// The peer said that it has no way for a request for `broadcast`: none that names no node
+	/// goes there before `until`, and whoever relies on that way is told.
+	pub fn refuse(&self, broadcast: &Broadcast, until: Instant) {
+		let mut state = self.node.lock();
+		let now = self.now(&state);
+		state.router.clock(now);
+		state.router.refuse(self.key, broadcast, until);
 		state.note(Some(self.key));
 		state.flush(&self.node);
 	}
@@ -1543,8 +1579,22 @@ impl State {
 		// A routing session has a single key. Independent watches have
 		// no named routes and must never forward back over any sibling.
 		let from = keys.and_then(BTreeSet::first).copied();
-		let Some(origin) = named.or_else(|| self.router.pick_for(broadcast, from)) else {
-			return Some(None);
+		let Some(origin) = named else {
+			return match self.router.standing(broadcast, from) {
+				Standing::Open {
+					origin, filing, next, ..
+				} => {
+					let (Next::Via(session) | Next::Local(session)) = next;
+					Some(Some(Way {
+						origin,
+						session,
+						onward: matches!(next, Next::Via(_)),
+						claim: (filing, broadcast.1.clone()),
+					}))
+				}
+				Standing::Soon => None,
+				Standing::Shut | Standing::Barred => Some(None),
+			};
 		};
 		let Some(next) = self.router.step(origin, broadcast, from) else {
 			// Shown available with no way yet: hold the request rather than answer it
@@ -1609,3 +1659,6 @@ impl Slot {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod parity;

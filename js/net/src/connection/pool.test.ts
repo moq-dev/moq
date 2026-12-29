@@ -64,6 +64,12 @@ function stubTransports(): { count: () => number } {
 	return { count: () => count };
 }
 
+test("a reconnecting connection rejects caller URL jwt with tokens or dials", () => {
+	const target = new URL("https://example.com/pool?jwt=");
+	expect(() => new Connection({ url: target, tokens: ["configured"] })).toThrow(TypeError);
+	expect(() => new Connection({ url: target, tokens: new Connection.Dials() })).toThrow(TypeError);
+});
+
 test("two handles on one URL share a connection and an origin", async () => {
 	const dials = stubTransports();
 
@@ -84,16 +90,39 @@ test("two handles on one URL share a connection and an origin", async () => {
 	second.close();
 });
 
+test("redial hands over the shared session while retry leaves it alone", async () => {
+	const dials = stubTransports();
+	const first = new Connection({ url });
+	const second = new Connection({ url });
+	await advance(1000);
+	const origin = second.origin.peek();
+	first.retry();
+	await advance();
+	expect(dials.count()).toBe(1);
+	first.redial();
+	first.redial();
+	await advance();
+	expect(dials.count()).toBe(2);
+	expect(second.status.peek()).toBe("connected");
+	expect(second.origin.peek()).toBe(origin);
+	first.close();
+	first.redial();
+	await advance(1000);
+	expect(dials.count()).toBe(2);
+	second.close();
+});
+
 test("urlAuth: false is the default carrier, so it shares; true needs a private loop", async () => {
 	const dials = stubTransports();
 
 	const first = new Connection({ url, urlAuth: false });
-	const second = new Connection({ url, share: true, urlAuth: false });
+	const second = new Connection({ url, share: true });
 	await advance();
 	expect(dials.count()).toBe(1);
 	expect(second.origin.peek()).toBe(first.origin.peek());
 
-	expect(() => new Connection({ url, share: true, urlAuth: true })).toThrow("urlAuth cannot be shared");
+	// @ts-expect-error Explicit sharing forbids even a default-valued private option.
+	expect(() => new Connection({ url, share: true, urlAuth: false })).toThrow("urlAuth cannot be shared");
 
 	first.close();
 	second.close();
@@ -366,13 +395,13 @@ test("connection-specific options infer a private loop and origin", async () => 
 		await advance();
 		expect(shared.status.peek()).toBe("connected");
 		const options = [
-			{ webtransport: { congestionControl: "throughput" as const } },
-			{ websocket: { enabled: false } },
+			{ webtransport: { congestionControl: "throughput" } },
+			{ websocket: false },
 			{ backoff: { timeout: null } },
 			{ timeout: Duration.millis(10_000) },
 			{ publish: origin.consume() },
 			{ consume: origin },
-		];
+		] satisfies Connection.Props[];
 		for (const option of options) {
 			const handle = new Connection({ url, ...option });
 			try {
@@ -393,21 +422,39 @@ test("connection-specific options infer a private loop and origin", async () => 
 test("explicit share: true refuses connection-specific options", () => {
 	const origin = new OriginProducer();
 	try {
-		expect(() => new Connection({ share: true, consume: origin })).toThrow(/share: false/);
-		expect(() => new Connection({ share: true, publish: origin.consume() })).toThrow(/share: false/);
-		expect(() => new Connection({ share: true, webtransport: { serverCertificate: "x" } })).toThrow(/share: false/);
-		expect(
-			() => new Connection({ share: true, webtransport: { serverCertificateHashes: [{ value: "aa" }] } }),
-		).toThrow(/share: false/);
-		expect(() => new Connection({ share: true, webtransport: { congestionControl: "throughput" } })).toThrow(
-			/share: false/,
-		);
-		expect(() => new Connection({ share: true, websocket: { enabled: false } })).toThrow(/share: false/);
-		expect(() => new Connection({ share: true, backoff: { timeout: null } })).toThrow(/share: false/);
-		expect(() => new Connection({ share: true, timeout: Duration.millis(10_000) })).toThrow(/share: false/);
+		const reject = (props: Connection.Props) => expect(() => new Connection(props)).toThrow(TypeError);
+		// @ts-expect-error Caller-owned origins cannot be shared.
+		reject({ share: true, consume: origin });
+		// @ts-expect-error Caller-owned origins cannot be shared.
+		reject({ share: true, publish: origin.consume() });
+		// @ts-expect-error Pins apply to a private connection.
+		reject({ share: true, webtransport: { serverCertificate: "x" } });
+		// @ts-expect-error Disabling a transport changes the race.
+		reject({ share: true, websocket: false });
+		// @ts-expect-error The credential carrier is private.
+		reject({ share: true, urlAuth: true });
+		// @ts-expect-error A shared loop owns its backoff.
+		reject({ share: true, backoff: { timeout: null } });
+		// @ts-expect-error Credentials belong to one handle.
+		reject({ share: true, tokens: [] });
+		// @ts-expect-error A shared loop owns its deadline.
+		reject({ share: true, timeout: null });
+		// @ts-expect-error A shared loop owns its redirect policy.
+		reject({ share: true, goaway: {} });
+		// @ts-expect-error Link cost is private.
+		reject({ share: true, cost: 1n });
 	} finally {
 		origin.close();
 	}
+});
+
+test("invalid transport options fail before a reconnect loop has a URL", () => {
+	// @ts-expect-error At least one transport must be enabled.
+	expect(() => new Connection({ websocket: false, webtransport: false })).toThrow(TypeError);
+	// @ts-expect-error Use false to disable the fallback.
+	expect(() => new Connection({ websocket: { enabled: false } })).toThrow(/pass false to disable websocket/);
+	// @ts-expect-error Enabled by default.
+	expect(() => new Connection({ webtransport: { enabled: true } })).toThrow(/pass false to disable webtransport/);
 });
 
 test("the removed discovery option is refused rather than ignored", async () => {
@@ -442,7 +489,7 @@ function stubUnauthorized(stale: URL): { count: () => number } {
 }
 
 for (const share of [true, false] as const) {
-	const opts = share ? {} : { share: false as const, websocket: { enabled: false } };
+	const opts: Connection.Props = share ? {} : { share: false, websocket: false };
 
 	test(`auth failure then a new URL recovers a ${share ? "shared" : "private"} handle`, async () => {
 		const stale = new URL("https://example.com/pool?jwt=stale");
@@ -528,7 +575,7 @@ test("exhausted retries then a new URL recovers a private handle", async () => {
 	const handle = new Connection({
 		url,
 		share: false,
-		websocket: { enabled: false },
+		websocket: false,
 		backoff: { initial: Duration.millis(1), multiplier: 1, max: Duration.millis(1), timeout: Duration.millis(1) },
 	});
 	try {
@@ -552,7 +599,7 @@ test("a private partial backoff keeps the unlimited retry timeout", async () => 
 	const handle = new Connection({
 		url,
 		share: false,
-		websocket: { enabled: false },
+		websocket: false,
 		backoff: { initial: Duration.millis(1000), multiplier: 1, max: Duration.millis(1000) },
 	});
 	try {
@@ -574,7 +621,7 @@ test("a private handle with an explicitly undefined timeout outlasts the outage"
 	const handle = new Connection({
 		url,
 		share: false,
-		websocket: { enabled: false },
+		websocket: false,
 		backoff: { timeout: undefined },
 	});
 	try {
@@ -868,12 +915,7 @@ for (const share of [true, false]) {
 	test(`updating versions redials with the new list (share: ${share})`, async () => {
 		const offers = stubOffers();
 		const versions = new Signal<readonly string[] | undefined>(["moq-lite-05"]);
-		const handle = new Connection({
-			url,
-			versions,
-			share,
-			websocket: share ? undefined : { enabled: false },
-		});
+		const handle = new Connection(share ? { url, versions, share } : { url, versions, share, websocket: false });
 		try {
 			await advance();
 			expect(handle.status.peek()).toBe("connected");
@@ -912,7 +954,7 @@ function stubProtocols(protocols: string[]): WebTransport[] {
 for (const share of [true, false]) {
 	test(`version follows the live session across a reconnect (share: ${share})`, async () => {
 		const peers = stubProtocols([Lite.ALPN_05, Lite.ALPN_06]);
-		const handle = new Connection({ url, share, websocket: share ? undefined : { enabled: false } });
+		const handle = new Connection(share ? { url, share } : { url, share, websocket: false });
 		try {
 			expect(handle.version.peek()).toBeUndefined();
 			await advance();
@@ -1027,7 +1069,7 @@ test("a private handle's timeout bounds each attempt", async () => {
 	const handle = new Connection({
 		url,
 		share: false,
-		websocket: { enabled: false },
+		websocket: false,
 		timeout: Duration.millis(50),
 		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10) },
 	});

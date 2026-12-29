@@ -40,11 +40,12 @@ _fuzz = ["native", "kio/sim", "tokio/io-util"]
 bytes = { workspace = true }
 futures-util = { workspace = true, features = ["sink"], optional = true }
 kio = { workspace = true }
+# The transport traits sessions implement, and the rate caps they follow.
+kixel-net = { workspace = true }
 # The stream state machine, shared with QUIC. `mux` drives it over a reliable transport.
 kuic = { workspace = true }
 # The rustls provider the transport crates share: the process default, installing rind's when none is.
 moq-crypto = { workspace = true, optional = true }
-moq-net = { workspace = true }
 rustls = { version = "0.23", default-features = false, optional = true }
 # The OS trust store for `wss://` dials given no TLS config, as moq-tokio verifies.
 rustls-platform-verifier = { version = "0.7", optional = true }
@@ -98,11 +99,8 @@ name = "interop-server"
 required-features = ["native"]
 
 [[test]]
-name = "interop"
-required-features = ["native"]
-
-[[test]]
-name = "tcp"
+name = "integration"
+path = "tests/integration/main.rs"
 required-features = ["native"]
 
 [[bench]]

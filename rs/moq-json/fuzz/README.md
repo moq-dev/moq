@@ -32,7 +32,7 @@ never contains. An empty frame starts a new group.
 Beyond "does not panic":
 
 - A snapshot decodes to what a reference RFC 7396 merge of its frames gives.
-- A window's pushes and skips tile its range contiguously, a pop never removes more than it
+- A window's checkpoints, pushes and skips tile its range contiguously, a pop never removes more than it
   reported, and the range only moves forward.
 - A value the stream encoder accepts decodes back the same.
 

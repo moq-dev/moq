@@ -1,0 +1,118 @@
+-- What a map whose keys are numbers finds, after one of its entries changes.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, nat_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, Each, altered, lookup
+from RattleGenerated.Prelude use None, Option, Some, ◌≢◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, subst⁻¹, ◌≡◌
+
+mod _ {V : Type 0} where
+  -- Every key is below this one.
+  abbrev pub Below : ℕ → List (ℕ × V) → Type 0
+  Below next list = Each (λ (it : ℕ × V). it.0 < next) list
+
+  pub below-more : {next more : ℕ} → next ≤ more → (list : List (ℕ × V)) → Below next list → Below more list
+  below-more is [] each = tt
+  below-more is (first ∷ rest) each = (grind only (is, each.0), below-more is rest each.1)
+
+  -- No entry is new.
+  pub below-kept : {next : ℕ} (key : ℕ) (value : Option V) (list : List (ℕ × V)) → Below next list
+      → Below next (altered (nat_cmp key) None value list)
+  below-kept key value [] each = tt
+  below-kept {next} key value (first ∷ rest) each = by (nat_cmp key first.0) refl value (below-kept key value rest each.1)
+    where
+      by : (it : Ordering) → nat_cmp key first.0 ≡ it → (value : Option V)
+          → Below next (altered (nat_cmp key) None value rest) → Below next (altered (nat_cmp key) None value (first ∷ rest))
+      by Less is value more = subst⁻¹ (Below next) {y = first ∷ rest} (grind only is) each
+      by Equal is None more = subst⁻¹ (Below next) {y = rest} (grind only is) each.1
+      by Equal is (Some value) more = subst⁻¹ (Below next) {y = (first.0, value) ∷ rest} (grind only is) each
+      by Greater is value more =
+          subst⁻¹ (Below next) {y = first ∷ altered (nat_cmp key) None value rest} (grind only is) (each.0, more)
+
+  pub below-put : {next : ℕ} (key : ℕ) (value : V) → key < next → (list : List (ℕ × V)) → Below next list
+      → Below next (altered (nat_cmp key) (Some (key, value)) (Some value) list)
+  below-put key value under [] each = (under, tt)
+  below-put {next} key value under (first ∷ rest) each =
+      by (nat_cmp key first.0) refl (below-put key value under rest each.1)
+    where
+      by : (it : Ordering) → nat_cmp key first.0 ≡ it
+          → Below next (altered (nat_cmp key) (Some (key, value)) (Some value) rest)
+          → Below next (altered (nat_cmp key) (Some (key, value)) (Some value) (first ∷ rest))
+      by Less is more = subst⁻¹ (Below next) {y = (key, value) ∷ first ∷ rest} (grind only is) (under, each)
+      by Equal is more = subst⁻¹ (Below next) {y = (first.0, value) ∷ rest} (grind only is) each
+      by Greater is more =
+          subst⁻¹ (Below next) {y = first ∷ altered (nat_cmp key) (Some (key, value)) (Some value) rest} (grind only is)
+            (each.0, more)
+
+  -- ---- What isn't there
+
+  abbrev Out : ℕ → List (ℕ × V) → Type 0
+  Out key list = lookup (nat_cmp key) list ≡ None
+
+  before-all : (key first : ℕ) → nat_cmp key first ≡ Less → (rest : List (ℕ × V))
+      → Each (λ (it : ℕ × V). nat_cmp first it.0 ≡ Less) rest → Out key rest
+  before-all key first is [] each = refl
+  before-all key first is (next ∷ rest) each = grind only (is, each.0)
+
+  -- What isn't there still isn't once an entry goes or gets another value.
+  pub out-kept : (key at : ℕ) (value : Option V) (list : List (ℕ × V)) → Ascends nat_cmp list → Out key list
+      → Out key (altered (nat_cmp at) None value list)
+  out-kept key at value [] sorted out = refl
+  out-kept key at value (first ∷ rest) sorted out =
+      by (nat_cmp key first.0) refl (nat_cmp at first.0) refl value
+        (λ is. out-kept key at value rest sorted.1 (grind only (out, is)))
+    where
+      by : (mine : Ordering) → nat_cmp key first.0 ≡ mine → (its : Ordering) → nat_cmp at first.0 ≡ its → (value : Option V)
+          → (nat_cmp key first.0 ≡ Greater → Out key (altered (nat_cmp at) None value rest))
+          → Out key (altered (nat_cmp at) None value (first ∷ rest))
+      by _ is Less its value more = grind only (its, out)
+      by Less is Equal its None more = let gone = before-all key first.0 is rest sorted.0 in grind only (its, gone)
+      by Equal is Equal its None more = absurd (grind only (is, out))
+      by Greater is Equal its None more = grind only (is, its, out)
+      by _ is Equal its (Some value) more = grind only (its, out)
+      by Less is Greater its value more = grind only (is, its)
+      by Equal is Greater its value more = absurd (grind only (is, out))
+      by Greater is Greater its value more = let gone = more is in grind only (is, its, gone)
+
+  -- Nor once another key is put.
+  pub out-put : (key at : ℕ) (value : V) → nat_cmp key at ≢ Equal → (list : List (ℕ × V)) → Out key list
+      → Out key (altered (nat_cmp at) (Some (at, value)) (Some value) list)
+  out-put key at value other [] out = by (nat_cmp key at) refl
+    where
+      by : (it : Ordering) → nat_cmp key at ≡ it → Out key ((at, value) ∷ [])
+      by Less is = grind only is
+      by Equal is = absurd (other is)
+      by Greater is = grind only is
+  out-put key at value other (first ∷ rest) out =
+      by (nat_cmp key first.0) refl (nat_cmp at first.0) refl (nat_cmp key at) refl
+        (λ is. out-put key at value other rest (grind only (out, is)))
+    where
+      by : (mine : Ordering) → nat_cmp key first.0 ≡ mine → (its : Ordering) → nat_cmp at first.0 ≡ its
+          → (both : Ordering) → nat_cmp key at ≡ both
+          → (nat_cmp key first.0 ≡ Greater → Out key (altered (nat_cmp at) (Some (at, value)) (Some value) rest))
+          → Out key (altered (nat_cmp at) (Some (at, value)) (Some value) (first ∷ rest))
+      by _ _ _ _ Equal both more = absurd (other both)
+      by _ is Less its Less both more = grind only (its, both)
+      by _ is Less its Greater both more = grind only (its, both, out)
+      by _ is Equal its Less both more = grind only (its, out)
+      by _ is Equal its Greater both more = grind only (its, out)
+      by Less is Greater its Less both more = grind only (is, its)
+      by Less is Greater its Greater both more = grind only (is, its)
+      by Equal is Greater its Less both more = absurd (grind only (is, out))
+      by Equal is Greater its Greater both more = absurd (grind only (is, out))
+      by Greater is Greater its Less both more = let gone = more is in grind only (is, its, gone)
+      by Greater is Greater its Greater both more = let gone = more is in grind only (is, its, gone)
+
+  -- What was put is there.
+  pub found-put : (key : ℕ) (value : V) (list : List (ℕ × V))
+      → lookup (nat_cmp key) (altered (nat_cmp key) (Some (key, value)) (Some value) list) ≡ Some value
+  found-put key value [] = grind
+  found-put key value (first ∷ rest) = by (nat_cmp key first.0) refl (found-put key value rest)
+    where
+      by : (it : Ordering) → nat_cmp key first.0 ≡ it
+          → lookup (nat_cmp key) (altered (nat_cmp key) (Some (key, value)) (Some value) rest) ≡ Some value
+          → lookup (nat_cmp key) (altered (nat_cmp key) (Some (key, value)) (Some value) (first ∷ rest)) ≡ Some value
+      by Less is more = grind only is
+      by Equal is more = grind only is
+      by Greater is more = grind only (is, more)

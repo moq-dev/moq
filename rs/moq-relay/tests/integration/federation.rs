@@ -235,7 +235,7 @@ pub(super) fn subscriptions(cluster: &cluster::Cluster, path: &str) -> u64 {
 pub(super) fn client(net: &Net, from: &str) -> moq_tokio::Client {
 	let mut config = moq_tokio::connect::Config::default();
 	config.version = vec!["moq-lite-07".parse().unwrap()];
-	net.client(from, config).with_reconnect(false)
+	net.client(from, config.into()).with_reconnect(false)
 }
 
 /// A session of `client` with `relay` at `/viewer`, landing the routes it learns in `origin`.

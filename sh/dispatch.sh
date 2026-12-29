@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run `just check`, `just fix`, or `just ci` over one resolved branch diff.
-# check and ci run CHECK_JOBS lanes of modules at once (default 3); 1 runs
+# check and ci run CHECK_JOBS lanes of modules at once (default 2 locally, 6 on dedicated CI); 1 runs
 # them in order and streams their output. CHECK_MODULES limits the selection to
 # the modules it names, or skips those named with a leading `-`, so a gate too
 # large for one job splits across several.
@@ -8,8 +8,8 @@
 # gate, which ejects a failing batch either way and gains nothing from the rest.
 # CHECK_PARALLEL_RUST=1 gives each Rust module that builds in a Cargo target
 # directory of its own a lane of its own (see parallel=). Concurrent Cargo builds
-# oversubscribe fewer cores, so it defaults on, with 6 lanes, only from the 64
-# the merge queue's runner has (queue-build.yml). Empty turns it off.
+# oversubscribe fewer cores, so it defaults on with six lanes only on dedicated
+# CI runners. Empty turns it off locally.
 # CHECK_TIMES=FILE also writes each phase's wall seconds, CPU milliseconds, and
 # label there, one per line, ending with the whole run's.
 # `--query` prints the selection before CI installs its toolchain and caches.
@@ -18,6 +18,8 @@
 # as its tasks, which skip one that passed on this host on the same inputs;
 # CHECK_RERUN=1 runs them anyway. GitHub Actions never skips one.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=workers.sh
+source "${BASH_SOURCE[0]%/*}/workers.sh"
 
 # The environment as the caller passed it, for the memo below. Taken first: the
 # dev shell exports names such as `name` and `phases` that this script reuses.
@@ -88,16 +90,21 @@ else
     # These files hold the selection and the runner every module goes through,
     # so a change to them would otherwise validate none of it. The modules
     # themselves are in sh/dispatch.d/, which selects only its own.
-    if grep -qE '^(justfile|sh/(dispatch|quest)\.sh|sh/local\.(sh|ts))$' "$changed"; then
+    if grep -qE '^(justfile|sh/(dispatch|quest|workers)\.sh|sh/local\.(sh|ts))$' "$changed"; then
         say "$action: root orchestration changed; running everything." >&2
         all=1
     fi
 fi
 
-if (($(getconf _NPROCESSORS_ONLN) >= 64)); then
+if [[ "${GITHUB_ACTIONS:-}" == true || "${CHECK_DEDICATED_HOST:-}" == 1 ]]; then
     CHECK_JOBS=${CHECK_JOBS:-6}
     CHECK_PARALLEL_RUST=${CHECK_PARALLEL_RUST-1}
+else
+    CHECK_JOBS=${CHECK_JOBS:-2}
+    CHECK_PARALLEL_RUST=${CHECK_PARALLEL_RUST-}
 fi
+if [[ -z "${QUEST_WORKERS+x}" ]]; then QUEST_WORKERS=$(moq_workers); fi
+export QUEST_WORKERS
 
 # The impact map: each module registers once, in a sh/dispatch.d/ file, in the
 # order its lane starts, so the slowest come first. A module is in scope when a
@@ -193,8 +200,13 @@ for word in ${CHECK_MODULES:-}; do
         exit 2
     fi
     names=("$name")
-    # js_test is js's test phase in a lane of its own, so naming js covers both.
-    [[ "$name" != js || " ${modules[*]} " != *" js_test "* ]] || names+=(js_test)
+    # js_test is js's test phase in a lane of its own, and js_doc owns the
+    # static/doc-only paths, so naming or excluding js covers all three.
+    if [[ "$name" == js ]]; then
+        [[ " ${modules[*]} " != *" js_test "* ]] || names+=(js_test)
+        [[ " ${modules[*]} " != *" js_doc "* ]] || names+=(js_doc)
+        [[ " ${modules[*]} " != *" js_static "* ]] || names+=(js_static)
+    fi
     for name in "${names[@]}"; do
         if [[ "$word" == -* ]]; then skip[$name]=1; else only[$name]=1; fi
     done
@@ -259,6 +271,8 @@ for module in "${modules[@]}"; do
     done
     if ((${#absent[@]} == 0)); then
         selected+=("$module")
+    elif [[ "${IN_MOQ_NARROW_SHELL:-}" == js && "$module" == audio_properties ]]; then
+        selected+=("$module")
     elif [[ -n "${IN_MOQ_NARROW_SHELL:-}" && -z "${IN_MOQ_DEV_SHELL:-}" &&
         (-n "${scope[$module]}" || -v "only[$module]") ]]; then
         echo "error: narrow .$IN_MOQ_NARROW_SHELL dev shell is missing tools for $module: ${absent[*]}" >&2
@@ -304,7 +318,7 @@ large_base=$base
 # turn a narrow package selection into the shared-input fallback.
 js_list=--all
 if [[ -z "$all" ]]; then
-    grep -E "${scope[js]}" "$selecting" >"$js_changed" || true
+    grep -E "(${scope[js]})|(${scope[js_doc]})" "$selecting" >"$js_changed" || true
     # shellcheck disable=SC2034 # sh/dispatch.d/ reads it.
     js_list=$js_changed
 fi
@@ -414,7 +428,7 @@ step() {
 
 # Lanes run at most this many at a time. fix stays serial: its fixers rewrite
 # files the others read, such as taplo under `cargo clippy --fix`.
-limit=${CHECK_JOBS:-3}
+limit=${CHECK_JOBS:-2}
 [[ "$action" != fix ]] || limit=1
 if [[ ! "$limit" =~ ^[1-9][0-9]*$ ]]; then
     echo "error: CHECK_JOBS must be a positive integer, not '$limit'" >&2
@@ -458,7 +472,15 @@ snapshot() (
     index=$(mktemp "$logs/index.XXXXXX")
     trap 'rm -f "$index"' EXIT
     cat "$(git rev-parse --git-path index)" >"$index"
-    GIT_INDEX_FILE=$index git add -A
+    # Quest records are workflow state, not inputs read by any Rust phase.
+    # Leave their index entries at the base version so editing a quest cannot
+    # invalidate an otherwise unchanged local memo.
+    # Start from HEAD so staged quest edits are restored to the base blob too.
+    # The temporary index then captures the current worktree for every other
+    # path, matching what git add -A would stage without touching the real index.
+    GIT_INDEX_FILE=$index git read-tree HEAD
+    GIT_INDEX_FILE=$index git rm -r --cached --ignore-unmatch -- quest/ >/dev/null
+    GIT_INDEX_FILE=$index git add -A -- . ':(exclude)quest/'
     GIT_INDEX_FILE=$index git write-tree
 )
 
@@ -484,7 +506,7 @@ memo_key() (
         # The base's lockfiles narrow the selection too, beyond the changed paths.
         [[ -n "$all" ]] || {
             echo "$CHANGED_BASE"
-            cat "$changed"
+            grep -Ev '^quest/' "$changed" || true
         }
         grep -Ev '^declare -x ((PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|MANAGERPID|CHECK_[A-Za-z0-9_]*|QUEST_GATE_[A-Za-z0-9_]*|CPU_PRESSURE_[A-Za-z0-9_]*|ANTIGRAVITY_SOURCE_METADATA|NEXTEST_NO_FAIL_FAST)(=|$)|NEXTEST_PROFILE(="(default|ci)?")?$)' <<<"$inherited"
         read -ra list <<<"${tools[$module]}"

@@ -1,0 +1,53 @@
+-- What a reader gets, and that it is told of all that it doesn't get.
+from RattleGenerated.Prelude use List, None, Option, Some, [], length, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.live_track.types use reader-Cursor, reader-Next, reader-Reader, ring-Head, ring-Ring, id-Id
+use Rattle.live_track.types as types
+from Rattle.live_track.specs.Groups use IsNewest
+from native.List use get_elem?
+
+-- It wants this group, and didn't have it.
+abbrev pub Wants : reader-Reader → ring-Head → Type 0
+Wants reader head = (reader.next ≤ head.seq) × (reader.from ≤ head.id.key)
+
+abbrev pub NoneLeft : reader-Reader → List ring-Head → Type 0
+NoneLeft reader heads = (at : ℕ) (head : ring-Head) → get_elem? heads at ≡ Some head → Wants reader head → ⊥
+
+-- Of those that it wants, this came first.
+abbrev pub FirstAt : reader-Reader → List ring-Head → ℕ → ring-Head → Type 0
+FirstAt reader heads at head =
+    (get_elem? heads at ≡ Some head) × Wants reader head
+    × ((other : ℕ) (it : ring-Head) → get_elem? heads other ≡ Some it → Wants reader it → head.seq ≤ it.seq)
+
+abbrev pub IsFirst : reader-Reader → List ring-Head → Option ℕ → Type 0
+IsFirst reader heads None = NoneLeft reader heads
+IsFirst reader heads (Some at) = (head : ring-Head) × FirstAt reader heads at head
+
+-- Of the first `count` it wants none, or this came first, as number `least`.
+abbrev pub Best : reader-Reader → List ring-Head → (next count : ℕ) → Option ℕ → (least : ℕ) → Type 0
+Best reader heads next count None least =
+    (least ≡ next) × ((at : ℕ) (it : ring-Head) → at < count → get_elem? heads at ≡ Some it → Wants reader it → ⊥)
+Best reader heads _ count (Some at) least =
+    (head : ring-Head) × (get_elem? heads at ≡ Some head) × Wants reader head × (head.seq ≡ least)
+    × ((other : ℕ) (it : ring-Head) → other < count → get_elem? heads other ≡ Some it → Wants reader it → least ≤ it.seq)
+
+-- It is past the first one that it wants, and past no other.
+abbrev pub Takes : ring-Ring → (old new : reader-Reader) → (ring-Head → Type 0) → Type 0
+Takes ring old new Is = (at : ℕ) × (head : ring-Head) × FirstAt old ring.heads at head × (new.next ≡ head.seq + 1) × Is head
+
+-- `Dropped` is of groups that are gone, or of one that is too old. That is never the newest.
+abbrev pub Got : ring-Ring → reader-Reader → reader-Next → reader-Reader → Type 0
+Got ring old (types.reader-Next.Group id) new = Takes ring old new (λ head. (head.id ≡ id) × (head.fate ≢ types.ring-Fate.Skipped))
+Got ring old (types.reader-Next.Skipped id) new = Takes ring old new (λ head. (head.id ≡ id) × (head.fate ≡ types.ring-Fate.Skipped))
+Got ring old (types.reader-Next.Dropped start end) new =
+    ((new.next ≡ old.next) × (start ≡ old.low) × (end ≡ ring.low) × (start < end))
+    ⊎ Takes ring old new (λ head. (head.id.key ≡ start) × (end ≡ start + 1) × (IsNewest start ring.heads → ⊥))
+Got ring old (types.reader-Next.End end) _ = NoneLeft old ring.heads × (ring.life ≡ types.ring-Life.Ended end)
+Got ring old types.reader-Next.Closed _ = NoneLeft old ring.heads × (ring.life ≡ types.ring-Life.Closed)
+Got ring old types.reader-Next.Pending _ = NoneLeft old ring.heads × (ring.life ≡ types.ring-Life.Live)
+
+abbrev pub Steps : ring-Ring → reader-Reader → reader-Next → reader-Reader → Type 0
+Steps ring old result new = record {
+  from : new.from ≡ old.from;
+  next : old.next ≤ new.next;
+  got : Got ring old result new;
+}

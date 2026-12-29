@@ -12,13 +12,24 @@ import { after } from "../util/timer.ts";
 import { wireOf } from "../wire.ts";
 import { checkWebSocket, hiddenOrOffline, webTransportDialedFor } from "./browser.ts";
 import { Budget } from "./budget.ts";
-import { type ConnectProps, establish, normalizeVersions, Reached, reachable, refusedCredential } from "./connect.ts";
+import {
+	CALLER_JWT_TOKENS_ERROR,
+	type ConnectProps,
+	callerJwtConflicts,
+	establish,
+	fallbackUrl,
+	normalizeVersions,
+	Reached,
+	reachable,
+	refusedCredential,
+	rejectCallerJwtTokens,
+} from "./connect.ts";
 import { type Answer, Dials } from "./dials.ts";
 import { parse } from "./endpoint.ts";
 import { DISCOVERY_REMOVED } from "./forward.ts";
 import { afterDial, DEFAULT_HANDOVER, dialed, type Goaway, type Handover, pinnedTransport, target } from "./goaway.ts";
 import { checkCost, connectTimeout } from "./handshake.ts";
-import type { Opened } from "./session.ts";
+import type { Session } from "./session.ts";
 import { egress, type Probe, type Sample, sampling } from "./stats.ts";
 import { tick } from "./ticker.ts";
 import { heldOf, type TokenStatus, Verdict } from "./tokens.ts";
@@ -38,7 +49,7 @@ const PROBE_MAX = Duration.secs(300);
 /** What the live session's race settles with once `handover()` asks for a successor. */
 const HANDOVER = Symbol("handover");
 
-type Live = { connection: Opened; connected: Instant };
+type Live = { connection: Session; connected: Instant };
 
 /** The optional browser Network Information API used to observe interface changes. */
 type NetworkInformation = EventTarget & { readonly type?: string };
@@ -50,7 +61,7 @@ type BrowserNavigator = { readonly onLine?: boolean; readonly connection?: Netwo
  * replacement serves.
  */
 type Draining = {
-	connection: Opened;
+	connection: Session;
 	next?: URL;
 	// Runs the handover window while a replacement serves.
 	window: { start(): void; stop(): void };
@@ -317,7 +328,7 @@ export class Reload {
 	readonly error: Getter<Error | undefined>;
 
 	/** The currently established session, or undefined while disconnected. */
-	established = new Signal<Opened | undefined>(undefined);
+	established = new Signal<Session | undefined>(undefined);
 
 	/**
 	 * The current connection's PROBE estimates, spanning reconnects.
@@ -419,10 +430,10 @@ export class Reload {
 	#draining: Draining | undefined;
 
 	// Sessions this loop ended that are still draining, each until its close settles.
-	#ending = new Map<Opened, Promise<void>>();
+	#ending = new Map<Session, Promise<void>>();
 	// Sessions whose peer finished announcing, still delivering what they owe until they close.
 	// Not in #ending: only the loop's close ends one gracefully, moving it there.
-	#lingering = new Set<Opened>();
+	#lingering = new Set<Session>();
 
 	// The current run of migrations. A redirect back to an endpoint that already sent us away is
 	// a loop, however healthy each session looked. Reset when a session ends without a GOAWAY,
@@ -471,6 +482,11 @@ export class Reload {
 		const tokens = props?.tokens ?? [];
 		this.#dials = tokens instanceof Dials ? tokens : undefined;
 		this.tokens = Signal.from(tokens instanceof Dials ? [] : tokens);
+		if (props?.url instanceof URL) {
+			const hasTokens =
+				tokens instanceof Dials || (tokens instanceof Signal ? tokens.peek().length > 0 : tokens.length > 0);
+			rejectCallerJwtTokens(props.url, props.websocket, hasTokens);
+		}
 		this.#verdict = new Verdict(this.#dials ? undefined : this.tokens, this.auth);
 		this.redirect = this.#redirect;
 		// Resolved and validated once here rather than by every attempt.
@@ -486,7 +502,8 @@ export class Reload {
 		const given = props?.webtransport;
 		const webtransport = given && { ...given, serverCertificateHashes: given.serverCertificateHashes?.slice() };
 		this.#pinned =
-			(webtransport?.serverCertificateHashes?.length ?? 0) > 0 || webtransport?.serverCertificate !== undefined;
+			!!webtransport &&
+			((webtransport.serverCertificateHashes?.length ?? 0) > 0 || webtransport.serverCertificate !== undefined);
 		this.#dial = {
 			urlAuth: props?.urlAuth,
 			versions: normalizeVersions(props),
@@ -509,7 +526,7 @@ export class Reload {
 			// closing a lite-07 session resets its Announce Stream first: that says nothing of
 			// whether their origin ended them, so hold from the departure until another session
 			// serves or the loop stops.
-			let departed: { from: Opened; release: Dispose } | undefined;
+			let departed: { from: Session; release: Dispose } | undefined;
 			this.#signals.run((effect) => {
 				const serving = effect.get(this.established);
 				if (effect.get(this.enabled) && !serving) {
@@ -548,7 +565,6 @@ export class Reload {
 				this.#suspended.set(false);
 				this.#returned();
 			});
-			this.#suspension.event(win, "unload", () => this.#suspended.set(true));
 			// Mobile browsers freeze backgrounded tabs via Page Lifecycle `freeze` / `resume`
 			// rather than `pagehide` / `pageshow`. `resume` fires while transitioning from frozen
 			// to hidden (`doc.hidden` is still true), followed by `visibilitychange` when visible,
@@ -723,24 +739,31 @@ export class Reload {
 		});
 
 		effect.spawn(async () => {
+			let reached: Reached | undefined;
 			// Whether the last failure was a dial to a GOAWAY redirect's target.
 			let redirectFailed = false;
 
 			try {
 				// The WebTransport session a probe opened, which the next dial finishes its MoQ
 				// handshake over instead of racing.
-				let reached: Reached | undefined;
 				// Loops only to migrate: a GOAWAY off a healthy session dials its replacement
 				// straight away, with no backoff.
 				for (;;) {
 					const dialing = this.#redirect.peek() ?? url;
+					if (this.#redirect.peek() === undefined) {
+						rejectCallerJwtTokens(
+							url,
+							this.#dial.websocket,
+							this.#dials !== undefined || this.tokens.peek().length > 0,
+						);
+					}
 					// The retry window counts from the first dial of a run, so a dial that hangs
 					// spends it too.
 					this.#deadline ??= this.#window(now());
 
 					this.#setDialing(true);
 					this.#verdict.dialing();
-					let connection: Opened;
+					let connection: Session;
 					const reusing = reached;
 					reached = undefined;
 					// A dial signing now takes the latest tokens: it is the successor any handover
@@ -783,7 +806,8 @@ export class Reload {
 								url: dialing,
 								tokens: signed.tokens,
 								// A redirect names the relay; a fallback URL pinned for the old one does not follow.
-								websocket: this.#redirect.peek() ? { ...websocket, url: undefined } : websocket,
+								websocket:
+									this.#redirect.peek() && websocket ? { ...websocket, url: undefined } : websocket,
 								timeout: signed.left,
 								auth: this.auth,
 								viewers: this.viewers,
@@ -924,7 +948,7 @@ export class Reload {
 					current = undefined;
 					// A pinned WebSocket URL can win the race against the primary. Judge the
 					// redirect against that endpoint, not the primary we never reached.
-					const socket = this.#redirect.peek() ? undefined : this.#dial.websocket?.url;
+					const socket = this.#redirect.peek() ? undefined : fallbackUrl(this.#dial.websocket);
 					const at = dialed(dialing, connection.transport, socket);
 					const before = this.#redirect.peek();
 					if (!this.#migrate(connection, at, ended, reached !== undefined || handing)) {
@@ -980,6 +1004,11 @@ export class Reload {
 				}
 			} catch (err) {
 				if (signal.aborted) return;
+				if (err instanceof TypeError && err.message === CALLER_JWT_TOKENS_ERROR) {
+					reached?.transport.close();
+					this.#giveUp(err, "never");
+					return;
+				}
 
 				// An ended auth handle refuses every later session, so no retry can recover.
 				const closed = ended(this.auth);
@@ -1038,7 +1067,7 @@ export class Reload {
 	 * Never resolves for a session on another transport, where WebTransport is unsupported, or
 	 * once `signal` aborts.
 	 */
-	async #probe(connection: Opened, dialing: URL, signal: AbortSignal): Promise<Reached> {
+	async #probe(connection: Session, dialing: URL, signal: AbortSignal): Promise<Reached> {
 		const never = new Promise<never>(() => {});
 		if (connection.transport !== "websocket" || !webTransportDialedFor(dialing, this.#dial.webtransport))
 			return never;
@@ -1047,6 +1076,16 @@ export class Reload {
 				await sleep(delay.mul(0.5 + Math.random() / 2), { signal });
 				// Leaving this session would cut short one still draining, so it finishes first.
 				while (this.#draining) await untilAborted(this.#retired.changed(), signal);
+				// Tokens set since this session was dialed can't join its caller URL's `jwt` on a new
+				// dial. It serves on without the probe, which resumes once they are cleared.
+				const hasTokens = this.#dials !== undefined || this.tokens.peek().length > 0;
+				if (
+					this.#redirect.peek() === undefined &&
+					callerJwtConflicts(dialing, this.#dial.websocket, hasTokens)
+				) {
+					console.warn("skipping a probe:", CALLER_JWT_TOKENS_ERROR);
+					continue;
+				}
 				let signed: Signed;
 				try {
 					// The serving session is fine, so the probe reports no failure.
@@ -1080,7 +1119,7 @@ export class Reload {
 	 * to go next and leave the old session serving until it drains. Returns false when the
 	 * redirect is refused, which ends the sequence rather than redialing.
 	 */
-	#migrate(connection: Opened, dialing: URL, drain: Goaway, ours = false): boolean {
+	#migrate(connection: Session, dialing: URL, drain: Goaway, ours = false): boolean {
 		// The pin is a WebTransport option. A WebSocket that won the race never used it.
 		const pinned = pinnedTransport(connection.transport, this.#pinned);
 
@@ -1135,7 +1174,7 @@ export class Reload {
 	 * ignored, since we are already leaving. No loop scoring:
 	 * the probe's backoff or the handover's pacing paces the sessions we leave.
 	 */
-	#follow(connection: Opened, dialing: URL, pinned: boolean, href: string): void {
+	#follow(connection: Session, dialing: URL, pinned: boolean, href: string): void {
 		void connection.draining.then((drain) => {
 			// The peer accepted the fallback session and asked us to move, so its GOAWAY establishes
 			// the URL as one off the live session does, while the sequence still targets it.
@@ -1175,7 +1214,7 @@ export class Reload {
 	 * deadline, unless the page is going away: nothing would run to finish them, and an abort
 	 * closes the transport now rather than leaving the browser to sever it.
 	 */
-	#end(connection: Opened): void {
+	#end(connection: Session): void {
 		if (this.#suspended.peek()) {
 			connection.abort();
 			return;
@@ -1193,7 +1232,7 @@ export class Reload {
 	 * session ends once the peer closes it, at the handover cap, when the configured URL changes
 	 * or goes, or with the loop, which closes it gracefully.
 	 */
-	#linger(connection: Opened): void {
+	#linger(connection: Session): void {
 		wireOf(connection).leave();
 		this.#lingering.add(connection);
 		const disarm = after(this.#goaway.handover, () => connection.abort());
@@ -1210,7 +1249,7 @@ export class Reload {
 	}
 
 	/** Serve `connection`, or nothing. */
-	#serve(connection: Opened | undefined): void {
+	#serve(connection: Session | undefined): void {
 		this.established.set(connection);
 		this.#report();
 	}
@@ -1220,28 +1259,25 @@ export class Reload {
 		this.#report();
 	}
 
-	// Restart an in-flight dial after network recovery (`online`), without starting a new
-	// attempt once the retry window has expired.
-	#redial(): void {
-		if (!this.#dialing) return;
-		if (this.#suspended.peek() || this.#sequence?.state !== "running") return;
-		if (this.#deadline !== undefined && this.#deadline !== null && now().ge(this.#deadline)) return;
-		this.#delay = undefined;
-		this.#tick.update((prev) => prev + 1);
-	}
-
-	// React to a browser-confirmed network recovery or interface transition. A pending backoff or
-	// dial is woken/restarted, while an established session gets a make-before-break handover.
+	// On a confirmed interface change, don't wait for the previous interface's drain window.
 	#networkChanged(): void {
 		if (this.#suspended.peek()) return;
+		if (this.#draining && this.#draining.connection !== this.established.peek()) this.#endDraining();
+		this.redial();
+	}
+
+	/** Refresh a running connection, preserving its retry deadline. See Connection.redial. */
+	redial(): void {
+		if (this.#closed.peek() !== undefined || this.#suspended.peek() || ended(this.auth)) return;
+		if (!this.enabled.peek() || !this.url.peek() || this.#sequence?.state !== "running") return;
 		if (this.#wake) {
 			this.#delay = undefined;
 			this.#wake();
 		} else if (this.#dialing) {
-			this.#redial();
+			if (this.#deadline !== undefined && this.#deadline !== null && now().ge(this.#deadline)) return;
+			this.#delay = undefined;
+			this.#tick.update((prev) => prev + 1);
 		} else if (this.established.peek()) {
-			// Don't wait for a previous interface's drain window before moving again.
-			if (this.#draining && this.#draining.connection !== this.established.peek()) this.#endDraining();
 			this.handover();
 		}
 	}
@@ -1258,7 +1294,7 @@ export class Reload {
 	 * handover window still bounds the wait, and is all that ends one which announced a broadcast
 	 * (quest/0.24/handover-outbound-announce-sync.md).
 	 */
-	#retireSynced(draining: Draining, successor: Opened): void {
+	#retireSynced(draining: Draining, successor: Session): void {
 		draining.unsettle?.();
 		const check = () => {
 			// A successor that closed hands serving back, so only one still serving retires it. Its

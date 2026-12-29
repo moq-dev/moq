@@ -67,6 +67,10 @@ pub(crate) fn status_retryable(status: u16) -> bool {
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+	/// A caller-configured URL carries `?jwt=` beside configured tokens or a dial signer.
+	#[error("a caller-configured URL carrying ?jwt= cannot be combined with tokens or dials")]
+	UrlJwtWithTokens,
+
 	/// A peer redirected a connection whose addresses were fixed by the caller.
 	#[error("peer redirect refused for a connection with fixed addresses")]
 	PinnedRedirect,
@@ -138,7 +142,8 @@ pub enum Error {
 	#[error("quic.keylog needs a nonempty path; boolean keylog settings require SSLKEYLOGFILE")]
 	KeylogUnset,
 
-	/// A zero `Backoff::healthy`, which would count every session as healthy.
+	/// A zero [`client::Config::healthy`](crate::client::Config::healthy), which would count every
+	/// session as healthy.
 	#[error("the healthy backoff bar must be non-zero")]
 	BackoffHealthy,
 
@@ -224,7 +229,7 @@ pub enum Error {
 
 	/// A client on a simulated host dials only QUIC, since every other transport opens a real
 	/// socket. The payload is the scheme.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	#[error("{0}:// can't be dialed from a simulated host; dial https://, moqt://, or moql:// instead")]
 	SimScheme(String),
 
@@ -268,6 +273,10 @@ pub enum Error {
 		/// The address this group asked for.
 		addr: std::net::SocketAddr,
 	},
+
+	/// The sockets a caller bound for a worker group cannot serve one. The string says why.
+	#[error("cannot serve QUIC workers on the supplied sockets: {0}")]
+	ExternalSockets(String),
 
 	/// The worker group's listen address did not resolve.
 	///
@@ -425,6 +434,7 @@ impl Error {
 			return Retry::Never;
 		}
 		match self {
+			Self::UrlJwtWithTokens => Retry::Never,
 			// One transport failing says nothing about the other, so the race asks again
 			// unless both halves never work.
 			Self::TransportRace { quic, websocket } => match (quic.retry(), websocket.retry()) {
@@ -471,6 +481,7 @@ impl From<moq_net::reconnect::Failure> for Error {
 	fn from(failure: moq_net::reconnect::Failure) -> Self {
 		use moq_net::reconnect::Failure;
 		match failure {
+			Failure::UrlJwtWithTokens => Self::UrlJwtWithTokens,
 			Failure::Timeout(timeout) => Self::ConnectTimeout(timeout),
 			Failure::Refused(reason) => Self::RefusedRedirect(reason.to_string()),
 			Failure::Fixed => Self::PinnedRedirect,
@@ -562,6 +573,7 @@ mod tests {
 			websocket: Arc::new(websocket),
 		};
 		let cases = [
+			(Error::UrlJwtWithTokens, Retry::Never),
 			(Error::ConnectFailed, Retry::Same),
 			(Error::ConnectTimeout(std::time::Duration::from_secs(1)), Retry::Same),
 			(

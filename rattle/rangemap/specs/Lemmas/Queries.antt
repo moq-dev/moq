@@ -1,0 +1,345 @@
+-- What the runs in a range, and the gaps between them, amount to.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool, by_ordering
+from Rattle.core.specs.Sequences.Slice.Bound use Included, Unbounded
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, IsEquivalence, IsPartialEquivalence, Less, Ordering, nat_cmp
+from Rattle.rangemap.specs.Lemmas.OneSided use drop_below, take_below
+from Rattle.rangemap.specs.Lemmas.Ranges use at_has, in_rest, one_has, rest_kept
+from Rattle.rangemap.specs.OneSided use IsAtOrBefore
+from Rattle.rangemap.specs.Queries use
+    AllFit, AreGaps, Chain, Follows, gaps_from, last, overlapping, runs_eq
+from Rattle.rangemap.specs.Ranges use Bounded, Disjoint, Has, Kept, NonAdjacent, Runs, Sorted, at, covers, within
+from Rattle.std.specs.Collections.BTree use Each
+from Rattle.std.specs.Collections.KeyRanges use below, in_range, not_below, tie_as
+from Rattle.std.specs.Lemmas.BTree use equal
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take, take-length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Equality
+
+pub partly : {A : Type 0} {eq : A → A → Bool} → IsEquivalence eq → IsPartialEquivalence eq
+partly laws = record {
+  symm = laws.symm;
+  trans = λ x y z one two. laws.congr x y z one ∙ two;
+}
+
+mod _ {V : Type 0} (eq : V → V → Bool) (laws : IsEquivalence eq) where
+  run_laws : IsEquivalence λ (x y : ℕ × V). eqb x.0 y.0 && eq x.1 y.1
+  run_laws = record {
+    refl = λ x. grind_qf only (laws.refl x.1);
+    symm = λ x y. grind_qf only (laws.symm x.1 y.1);
+    congr = λ x y z same. grind_qf only (same, laws.congr x.1 y.1 z.1);
+  }
+
+  pub runs_laws : IsEquivalence (runs_eq eq)
+  runs_laws = equal (record {
+    refl = λ x. grind_qf;
+    symm = λ x y. grind_qf;
+    congr = λ x y z same. grind_qf only same;
+  }) run_laws
+
+mod _ {V : Type 0} where
+  -- ---- Runs in a range
+
+  -- Where a walk of the runs that hold `first` or a later key begins.
+  abbrev pub Begins : (first begin : ℕ) → Runs V → Type 0
+  Begins first begin runs = (start : ℕ) (run : ℕ × V) → Has runs start run → leb begin start ≡ leb first run.0
+
+  abbrev pub to : ℕ → ℕ → Ordering
+  to key = tie_as Greater (nat_cmp key)
+
+  abbrev pub from_ : ℕ → ℕ → Ordering
+  from_ key = tie_as Less (nat_cmp key)
+
+  below_below : (begin last : ℕ) (runs : Runs V)
+      → begin ≤ last
+      → below (from_ begin) (below (to last) runs) ≡ below (from_ begin) runs
+  below_below _ _ [] _ = refl
+  below_below begin last (run ∷ rest) ordered = grind_qf only (below_below begin last rest ordered, ordered)
+
+  pub two_sided : (begin last : ℕ) (runs : Runs V)
+      → begin ≤ last
+      → in_range nat_cmp runs (Included begin) (Included last) ≡ not_below (from_ begin) (below (to last) runs)
+  two_sided begin last runs ordered =
+      ap (drop (length (below (from_ begin) runs))) (take_below (to last) runs)
+      ∙ ap (λ (some_runs : Runs V). drop (length some_runs) (below (to last) runs)) (sym (below_below begin last runs ordered))
+      ∙ drop_below (from_ begin) (below (to last) runs)
+
+  nothing_above : (first last : ℕ) (runs : Runs V) (above : ℕ)
+      → Each (λ (it : ℕ × (ℕ × V)). nat_cmp above it.0 ≡ Less) runs
+      → last < above
+      → overlapping first last runs ≡ []
+  nothing_above _ _ [] _ _ _ = refl
+  nothing_above first last (run ∷ rest) above each high =
+      grind_qf only (each.0, high, nothing_above first last rest above each.1 high)
+
+  keeps_all : (begin last low : ℕ) (runs : Runs V)
+      → Each (λ (it : ℕ × (ℕ × V)). nat_cmp low it.0 ≡ Less) runs
+      → begin ≤ low
+      → not_below (from_ begin) (below (to last) runs) ≡ below (to last) runs
+  keeps_all _ _ _ [] _ _ = refl
+  keeps_all begin last low (run ∷ rest) each ordered = grind_qf only (each.0, ordered)
+
+  pub walks : (first begin last : ℕ) (runs : Runs V)
+      → Sorted runs
+      → Begins first begin runs
+      → not_below (from_ begin) (below (to last) runs) ≡ overlapping first last runs
+  walks _ _ _ [] _ _ = refl
+  walks first begin last (run ∷ rest) sorted begins =
+      let here = begins run.0 run.1 (one_has run rest) in
+      let later = walks first begin last rest sorted.1 (λ start other has. begins start other (in_rest run rest start other sorted has).1) in
+      by_bool (leb run.0 last)
+        (λ low. by_bool (leb begin run.0)
+          (λ from_here. grind_qf only (low, from_here, here, later, keeps_all begin last run.0 rest sorted.0 (grind_qf only from_here)))
+          (λ before. grind_qf only (low, before, here, later)))
+        (λ high. grind_qf only (high, nothing_above first last rest run.0 sorted.0 (grind_qf only high)))
+
+  -- `begin` is `first`, or where the run that holds `first` starts.
+  pub begins_at_run : (first start : ℕ) (run : ℕ × V) (runs : Runs V)
+      → Kept runs
+      → IsAtOrBefore nat_cmp first runs (some (start, run))
+      → first ≤ run.0
+      → Begins first start runs
+  begins_at_run first start run runs kept found holds other its has =
+      let whole = (kept.1 other its has).0 in
+      by_bool (ltb other start)
+        (λ less. grind_qf only (less, (kept.1 other its has).1 start run found.0, found.1))
+        (λ more. by_bool (ltb start other)
+          (λ after. grind_qf only (after, found.2 other its has, whole))
+          (λ same. grind_qf only (same, more, has, found.0, holds)))
+
+  pub begins_past_run : (first start : ℕ) (run : ℕ × V) (runs : Runs V)
+      → Kept runs
+      → IsAtOrBefore nat_cmp first runs (some (start, run))
+      → run.0 < first
+      → Begins first first runs
+  begins_past_run first start run runs kept found ends other its has =
+      let whole = (kept.1 other its has).0 in
+      by_bool (ltb other start)
+        (λ less. grind_qf only (less, (kept.1 other its has).1 start run found.0, found.1, whole))
+        (λ more. by_bool (ltb start other)
+          (λ after. grind_qf only (after, found.2 other its has, whole))
+          (λ same. grind_qf only (same, more, has, found.0, ends, whole)))
+
+  pub begins_before_all : (first : ℕ) (runs : Runs V)
+      → Kept runs
+      → IsAtOrBefore nat_cmp first runs none
+      → Begins first first runs
+  begins_before_all first runs kept found other its has =
+      grind_qf only (found other its has, (kept.1 other its has).0)
+
+  pub in_all : (runs : Runs V) → in_range nat_cmp runs Unbounded Unbounded ≡ runs
+  in_all runs = take-length runs
+
+  -- ---- Which runs fit a kind of range
+
+  pub all_fit : (limit : ℕ) (runs : Runs V) → Kept runs → Bounded limit runs → AllFit limit runs
+  all_fit _ [] _ _ = _
+  all_fit limit (run ∷ rest) kept fits =
+      ((kept.1 run.0 run.1 (one_has run rest)).0, fits run.0 run.1 (one_has run rest),
+        all_fit limit rest (rest_kept run rest kept) λ start other has. fits start other (in_rest run rest start other kept.0 has).1)
+
+  pub overlapping_fit : (limit first last : ℕ) (runs : Runs V) → AllFit limit runs → AllFit limit (overlapping first last runs)
+  overlapping_fit _ _ _ [] _ = _
+  overlapping_fit limit first last (run ∷ rest) fit =
+      let later = overlapping_fit limit first last rest fit.2 in
+      let Fits : Runs V → Type 0 = λ runs. AllFit limit runs in
+      by_bool (leb run.0 last && leb first run.1.0)
+        (λ meets. subst Fits {x = run ∷ overlapping first last rest} (grind_qf only meets) (fit.0, fit.1, later))
+        (λ misses. subst Fits {x = overlapping first last rest} (grind_qf only misses) later)
+
+  pub fit_last : (limit : ℕ) (runs : Runs V) (run : ℕ × (ℕ × V))
+      → AllFit limit (runs ++ [ run ])
+      → AllFit limit runs × (run.0 ≤ run.1.0) × (run.1.0 < limit)
+  fit_last _ [] _ fit = (_, fit.0, fit.1)
+  fit_last limit (_ ∷ rest) run fit = let later = fit_last limit rest run fit.2 in ((fit.0, fit.1, later.0), later.1, later.2)
+
+  -- A map of ranges fits if no key from `limit` on has a value.
+  pub bounded_by_keys : (limit : ℕ) (runs : Runs V)
+      → Kept runs
+      → ((key : ℕ) → limit ≤ key → covers runs key ≡ false)
+      → Bounded limit runs
+  bounded_by_keys limit runs kept clear first run has = by_bool (ltb run.0 limit) (λ low. grind_qf only low)
+      (λ high. absurd (
+        let there = at_has runs first run run.0 kept has (grind_qf only ((kept.1 first run has).0)) in
+        grind_qf only (there, clear run.0 (grind_qf only high))))
+
+  pub past_limit : (limit : ℕ) (runs : Runs V) (key : ℕ)
+      → AllFit limit runs
+      → limit ≤ key
+      → covers runs key ≡ false
+  past_limit _ [] _ _ _ = refl
+  past_limit limit (run ∷ rest) key fit high = grind_qf only (past_limit limit rest key fit.2 high, fit.1, high)
+
+  -- ---- What the runs in a range say of its keys
+
+  pub overlapping_at : (first last : ℕ) (runs : Runs V) (key : ℕ)
+      → within first last key ≡ true
+      → at (overlapping first last runs) key ≡ at runs key
+  overlapping_at _ _ [] _ _ = refl
+  overlapping_at first last (run ∷ rest) key inside =
+      grind_qf only (overlapping_at first last rest key inside, inside)
+
+  -- Each run in a range shares a key with it.
+  pub overlapping_some : (first last : ℕ) (runs : Runs V) (one : ℕ × (ℕ × V)) (others : Runs V)
+      → first ≤ last
+      → AllFit (2 ^ 64) runs
+      → overlapping first last runs ≡ one ∷ others
+      → (key : ℕ) × (within first last key ≡ true) × (covers runs key ≡ true)
+  overlapping_some _ _ [] _ _ _ _ is = absurd (grind_qf only is)
+  overlapping_some first last (run ∷ rest) one others ordered fit is =
+      by_bool (leb run.0 last && leb first run.1.0)
+        (λ meets. by_bool (leb first run.0)
+          (λ low. (run.0, grind_qf only (low, meets), grind_qf only (fit.0)))
+          (λ high. (first, grind_qf only (ordered), grind_qf only (high, meets))))
+        (λ misses.
+          let (key, inside, there) = overlapping_some first last rest one others ordered fit.2 (grind_qf only (misses, is)) in
+          (key, inside, grind_qf only there))
+
+  pub overlapping_none : (first last : ℕ) (runs : Runs V) (key : ℕ)
+      → overlapping first last runs ≡ []
+      → within first last key ≡ true
+      → covers runs key ≡ false
+  overlapping_none first last runs key is inside = grind_qf only (overlapping_at first last runs key inside, is)
+
+  -- ---- Gaps
+
+  chains : (first last next : ℕ) (runs : Runs V)
+      → Kept runs
+      → ((start : ℕ) (run : ℕ × V) → Has runs start run → next ≤ start)
+      → Chain last (overlapping first last runs) next
+  chains _ _ _ [] _ _ = _
+  chains first last next (run ∷ rest) kept after =
+      let has = one_has run rest in
+      let whole = kept.1 run.0 run.1 has in
+      let Chains : Runs V → Type 0 = λ runs. Chain last runs next in
+      by_bool (leb run.0 last && leb first run.1.0)
+        (λ meets. subst Chains {x = run ∷ overlapping first last rest} (grind_qf only meets) (after run.0 run.1 has, whole.0, grind_qf only meets,
+          chains first last (run.1.0 + 1) rest (rest_kept run rest kept) λ start other later.
+            let there = in_rest run rest start other kept.0 later in grind_qf only (whole.1 start other there.1 there.0)))
+        (λ misses. subst Chains {x = overlapping first last rest} (grind_qf only misses)
+          (chains first last next rest (rest_kept run rest kept) λ start other later.
+            after start other (in_rest run rest start other kept.0 later).1))
+
+  pub follows : (first last : ℕ) (runs : Runs V) → Kept runs → Follows last (overlapping first last runs) first
+  follows _ _ [] _ = _
+  follows first last (run ∷ rest) kept =
+      let has = one_has run rest in
+      let whole = kept.1 run.0 run.1 has in
+      let AllFollow : Runs V → Type 0 = λ runs. Follows last runs first in
+      by_bool (leb run.0 last && leb first run.1.0)
+        (λ meets. subst AllFollow {x = run ∷ overlapping first last rest} (grind_qf only meets) (grind_qf only meets, whole.0, grind_qf only meets,
+          chains first last (run.1.0 + 1) rest (rest_kept run rest kept) λ start other later.
+            let there = in_rest run rest start other kept.0 later in grind_qf only (whole.1 start other there.1 there.0)))
+        (λ misses. subst AllFollow {x = overlapping first last rest} (grind_qf only misses) (follows first last rest (rest_kept run rest kept)))
+
+  pub chain_follows : (last next : ℕ) (runs : Runs V) → Chain last runs next → Follows last runs next
+  chain_follows _ _ [] _ = _
+  chain_follows _ _ (_ ∷ _) chain = (grind_qf only (chain.0, chain.1), chain.1, chain.2, chain.3)
+
+  -- No run of a chain has a key below its start.
+  chain_clear : (last next : ℕ) (runs : Runs V) (key : ℕ) → Chain last runs next → key < next → covers runs key ≡ false
+  chain_clear _ _ [] _ _ _ = refl
+  chain_clear last next (run ∷ rest) key chain low =
+      grind_qf only (chain.0, chain.1, low, chain_clear last (run.1.0 + 1) rest key chain.3 (grind_qf only (chain.0, chain.1, low)))
+
+  gaps_cover : (last : ℕ) (runs : Runs V) (next key : ℕ)
+      → next ≤ last
+      → Follows last runs next
+      → covers (gaps_from last runs next) key ≡ within next last key && not (covers runs key)
+  gaps_cover _ [] _ _ _ _ = grind_qf
+  gaps_cover last (run ∷ rest) next key ordered follow =
+      let (reaches, whole, starts, chain) = follow in
+      by_bool (ltb run.1.0 last)
+        (λ goes_on.
+          let later = gaps_cover last rest (run.1.0 + 1) key (grind_qf only goes_on) (chain_follows last (run.1.0 + 1) rest chain) in
+          grind_qf only (later, goes_on, reaches, whole, starts, chain_clear last (run.1.0 + 1) rest key chain))
+        (λ ends. grind_qf only (ends, reaches, whole, starts, chain_clear last (run.1.0 + 1) rest key chain))
+
+  -- Gaps that are in order, with a key between each two.
+  abbrev Spaced : ℕ → Runs (Unit {0}) → Type 0
+  Spaced _ [] = Unit {0}
+  Spaced low (gap ∷ rest) = (low ≤ gap.0) × (gap.0 ≤ gap.1.0) × (gap.1.0 < 2 ^ 64) × Spaced (gap.1.0 + 2) rest
+
+  spaced_more : (low high : ℕ) (gaps : Runs (Unit {0})) → low ≤ high → Spaced high gaps → Spaced low gaps
+  spaced_more _ _ [] _ _ = _
+  spaced_more _ _ (_ ∷ _) ordered spaced = (grind_qf only (ordered, spaced.0), spaced.1, spaced.2, spaced.3)
+
+  gaps_spaced : (last : ℕ) (runs : Runs V) (next : ℕ)
+      → next ≤ last
+      → last < 2 ^ 64
+      → Follows last runs next
+      → Spaced next (gaps_from last runs next)
+  gaps_spaced last [] next ordered fits _ = (grind_qf, ordered, fits, _)
+  gaps_spaced last (run ∷ rest) next ordered fits (reaches, whole, starts, chain) =
+      let tail = cond (ltb run.1.0 last) (gaps_from last rest (run.1.0 + 1)) [] in
+      let later : Spaced (run.1.0 + 1) tail = by_bool (ltb run.1.0 last)
+        (λ goes_on. subst (Spaced (run.1.0 + 1)) (grind_qf only goes_on)
+          (gaps_spaced last rest (run.1.0 + 1) (grind_qf only goes_on) fits (chain_follows last (run.1.0 + 1) rest chain)))
+        (λ ends. subst (Spaced (run.1.0 + 1)) {x = []} (grind_qf only ends) _) in
+      by_bool (ltb next run.0)
+        (λ gap. subst (Spaced next) {x = (next, (run.0 - 1, _)) ∷ tail} (grind_qf only gap)
+          (grind_qf, grind_qf only gap, grind_qf only (starts, fits),
+            spaced_more (run.0 - 1 + 2) (run.1.0 + 1) tail (grind_qf only (gap, whole)) later))
+        (λ none. subst (Spaced next) {x = tail} (grind_qf only none) (spaced_more next (run.1.0 + 1) tail (grind_qf only reaches) later))
+
+  spaced_sorted : (low : ℕ) (gaps : Runs (Unit {0})) → Spaced low gaps
+      → Sorted gaps × ((above : ℕ) → above < low → Each (λ (it : ℕ × (ℕ × Unit {0})). nat_cmp above it.0 ≡ Less) gaps)
+  spaced_sorted _ [] _ = (_, λ _ _. _)
+  spaced_sorted low (gap ∷ rest) spaced =
+      let later = spaced_sorted (gap.1.0 + 2) rest spaced.3 in
+      ((later.1 gap.0 (grind_qf only (spaced.1)), later.0),
+        λ above less. (grind_qf only (less, spaced.0), later.1 above (grind_qf only (less, spaced.0, spaced.1))))
+
+  spaced_has : (low : ℕ) (gaps : Runs (Unit {0})) (start : ℕ) (gap : ℕ × Unit {0})
+      → Spaced low gaps
+      → Has gaps start gap
+      → (low ≤ start) × (start ≤ gap.0) × (gap.0 < 2 ^ 64)
+        × ((later : ℕ) (other : ℕ × Unit {0}) → Has gaps later other → start < later → gap.0 + 2 ≤ later)
+  spaced_has _ [] _ _ _ has = absurd (grind_qf only has)
+  spaced_has low (one ∷ rest) start gap spaced has = by_ordering (nat_cmp start one.0)
+      (λ is. absurd (grind_qf only (is, has)))
+      (λ is. (grind_qf only (is, spaced.0), grind_qf only (is, has, spaced.1), grind_qf only (is, has, spaced.2),
+        λ later other also above.
+          let there = spaced_has (one.1.0 + 2) rest later other spaced.3 (grind_qf only (is, also, above)) in
+          grind_qf only (is, has, there.0)))
+      (λ is.
+        let there = spaced_has (one.1.0 + 2) rest start gap spaced.3 (grind_qf only (is, has)) in
+        (grind_qf only (spaced.0, spaced.1, there.0), there.1, there.2,
+          λ later other also above. there.3 later other (grind_qf only (is, also, above)) above))
+
+  -- What `Gaps` starts with is what its contract says.
+  pub are_gaps : (first last : ℕ) (runs : Runs V)
+      → first ≤ last
+      → last < 2 ^ 64
+      → Kept runs
+      → AreGaps first last runs (gaps_from last (overlapping first last runs) first)
+  are_gaps first last runs ordered fits kept =
+      let some_runs = overlapping first last runs in
+      let gaps = gaps_from last some_runs first in
+      let follow = follows first last runs kept in
+      let spaced = gaps_spaced last some_runs first ordered fits follow in
+      record {
+        kept = ((spaced_sorted first gaps spaced).0,
+          λ start gap has.
+            let there = spaced_has first gaps start gap spaced has in
+            (there.1, λ later other also above. grind_qf only (there.3 later other also above)),
+          λ start gap has. (spaced_has first gaps start gap spaced has).2);
+        non_adjacent = λ start gap later other has also touches.
+          let there = spaced_has first gaps start gap spaced has in
+          absurd (grind_qf only (there.3 later other also (grind_qf only (there.1, touches)), touches));
+        covers = λ key. by_bool (within first last key)
+          (λ inside. grind_qf only (gaps_cover last some_runs first key ordered follow, overlapping_at first last runs key inside))
+          (λ outside. grind_qf only (gaps_cover last some_runs first key ordered follow, outside));
+      }
+
+  -- ---- The last run
+
+  pub last_of : (runs : Runs V) (run : ℕ × (ℕ × V)) → last (runs ++ [ run ]) ≡ some run
+  last_of [] _ = refl
+  last_of (_ ∷ []) _ = refl
+  last_of (_ ∷ (one ∷ rest)) run = last_of (one ∷ rest) run

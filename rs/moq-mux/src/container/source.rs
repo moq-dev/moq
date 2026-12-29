@@ -409,6 +409,22 @@ impl ExportSource {
 		Ok(Some(export))
 	}
 
+	/// Subscribe to a text rendition. Text has no codec-shape transform or description.
+	///
+	/// Rejects an escaping `broadcast` reference like [`Self::for_video`].
+	pub(crate) fn for_text(
+		source: &crate::Source,
+		name: &str,
+		config: &hang::catalog::TextConfig,
+		delay: crate::container::Delay,
+	) -> Result<Option<Self>, crate::Error> {
+		let media = HangWire::new(&config.container, crate::container::Kind::Data)?;
+		let Some(target) = Target::of(source, name, config) else {
+			return Ok(None);
+		};
+		Ok(Some(Self::new(source, name, target, media, delay)))
+	}
+
 	/// Subscribe to a verbatim `mpegts` stream rendition (SCTE-35, private PES, ...).
 	/// No codec-shape transform and no description: the frames are Legacy-framed
 	/// verbatim bytes the muxer writes back out as PES or private sections.
@@ -486,7 +502,10 @@ impl ExportSource {
 	/// Whether this source reads the track `config` names for rendition `name`. A catalog update
 	/// that moves the rendition to another track or broadcast needs a new source.
 	pub(crate) fn reads(&self, source: &crate::Source, name: &str, config: &impl Reference) -> bool {
-		Target::of(source, name, config).is_some_and(|target| target == self.target)
+		config.track(name) == self.target.track
+			&& source
+				.resolve_reference(config.broadcast())
+				.is_some_and(|path| path == self.target.path)
 	}
 
 	/// Carry on from `previous`, the source this rendition read before the catalog moved it to
@@ -640,6 +659,19 @@ impl ExportSource {
 		(self.held.as_ref()).map_or(self.latest, |(_, mark)| mark.latest)
 	}
 
+	/// The presentation time of an event held at a catalog boundary, if it is a media event.
+	/// Unlike [`Self::latest`], this includes the frame that has not gone out yet. Exporters use
+	/// it to establish a caption origin without waiting for a source whose first frame is already
+	/// available behind the boundary.
+	pub(crate) fn pending_latest(&self) -> Option<Duration> {
+		let (event, _) = self.held.as_ref()?;
+		match event {
+			Event::Frame { frame, .. } => crate::container::time(frame.timestamp),
+			Event::FrameEnd { end, .. } => crate::container::time(*end),
+			Event::GroupEnd | Event::Cut { .. } => None,
+		}
+	}
+
 	/// Ask for groups in `order` and skip at `delay`, independently of the subscription's join.
 	pub(crate) fn delivery(mut self, delay: crate::container::Delay, order: moq_net::track::Order) -> Self {
 		self.delivery = Some((delay, order));
@@ -680,6 +712,19 @@ impl ExportSource {
 	/// expired or lost group, not a declared end, a restart, or a move). Taken once per frame.
 	pub(crate) fn take_heard(&mut self) -> crate::jitter::Delivered {
 		std::mem::take(&mut self.heard)
+	}
+
+	/// Whether media before the event last read may have been lost, as [`Consumer::take_missed`] says.
+	pub(crate) fn take_missed(&mut self) -> bool {
+		match &mut self.state {
+			SourceState::Active(active) => active.consumer.take_missed(),
+			_ => false,
+		}
+	}
+
+	/// How far the last group read through presents, which a declared end can put past its frames.
+	pub(crate) fn group_end(&self) -> Option<Duration> {
+		self.reached.end()
 	}
 
 	/// Whether any frame was read, even one that never came out as an [`Event::Frame`].
@@ -821,6 +866,16 @@ impl ExportSource {
 	pub(crate) fn unread(&mut self, event: Event) {
 		// Only a source that goes on reading takes an event back, so where it stood does not matter.
 		self.held = Some((event, self.mark()));
+	}
+
+	/// A request has reached the subscription step, past waiting for a broadcast.
+	pub(crate) fn awaiting_answer(&self) -> bool {
+		matches!(&self.state, SourceState::Requesting(request) if !matches!(request.subscribing, Opening::Unasked))
+	}
+
+	/// Whether the resolved subscription still has media to deliver.
+	pub(crate) fn in_flight(&mut self, waiter: &kio::Waiter) -> bool {
+		matches!(self.state, SourceState::Active(_)) && !self.caught_up(waiter)
 	}
 
 	/// Whether a pending read waits on media yet to be published, having read everything up to

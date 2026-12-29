@@ -8,6 +8,7 @@ import * as broadcast from "../broadcast.ts";
 import { Edges } from "../cache.ts";
 import type { Goaway } from "../connection/goaway.ts";
 import { draining, type Liveness } from "../connection/liveness.ts";
+import type { WebTransportLike } from "../connection/transport.ts";
 import { BroadcastCache } from "../consume.ts";
 import type * as datagram from "../datagram.ts";
 import * as DatagramStream from "../datagram_stream.ts";
@@ -212,7 +213,7 @@ export class Subscriber {
 
 	// The transport, so a request cut off by the session's close ends with the session's
 	// error. Optional for tests that drive a bare session.
-	#quic?: WebTransport;
+	#quic?: WebTransportLike;
 
 	// The Hop IDs this session declared; see {@link Cluster}. What the peer declared is what
 	// says whether an advertisement carries a hop path, and ours is what a path looping back
@@ -309,7 +310,7 @@ export class Subscriber {
 		/** The session abstraction for bidi streams and request IDs. */
 		session: Session;
 		/** The transport the session runs on. */
-		quic?: WebTransport;
+		quic?: WebTransportLike;
 		/** The Hop IDs the SETUP exchange settled (MoQ Cluster). */
 		cluster?: Cluster.Hops;
 		/** Whether the peer understands the HIDDEN parameter (MoQ Hidden). */

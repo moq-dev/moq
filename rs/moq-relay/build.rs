@@ -11,7 +11,7 @@ fn main() {
 		arch.as_str(),
 		"x86_64" | "aarch64" | "riscv64" | "loongarch64" | "powerpc64"
 	);
-	if os == "linux" && bindings {
+	if std::env::var_os("CARGO_FEATURE_URING").is_some() && os == "linux" && bindings {
 		println!("cargo::rustc-cfg=uring");
 	}
 }

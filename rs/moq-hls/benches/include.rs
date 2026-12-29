@@ -105,7 +105,8 @@ fn fixture(case: Case) -> Fixture {
 		catalogs.push(publish_catalog(route.broadcast(), &root));
 		route.announce().unwrap();
 		publications.push(route);
-		let server = Server::new(origin.consume(), Default::default());
+		let (server, driver) = Server::new(origin.consume(), Default::default());
+		tokio::spawn(driver.run());
 		let broadcaster = server.broadcaster("room/live").await.unwrap();
 		kio::clock::timeout(Duration::from_secs(5), async {
 			while broadcaster.master_playlist(None).matches("#EXT-X-STREAM-INF:").count()
@@ -117,7 +118,7 @@ fn fixture(case: Case) -> Fixture {
 		.await
 		.expect("every catalog is listed without media");
 		let route = Route::parse(&format!(
-			"/room/live/@{parent}/include/c0/video/missing/@{}/media.m3u8",
+			"/room/live/@{parent}/include/122c597083bd438b/video/missing/@{}/media.m3u8",
 			first.unwrap()
 		))
 		.unwrap();

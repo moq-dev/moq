@@ -55,26 +55,6 @@ pub(super) async fn dial(stream: DuplexStream) -> Result<Forward<DuplexStream>> 
 	client.forward("key?priority=1").await
 }
 
-/// Forward `publish` under `isolation`. Coupled legs go through [`Publish::forward`], whose one
-/// outcome stands for both.
-async fn relay(
-	publish: Publish<DuplexStream>,
-	import: Import<'_>,
-	dial: impl Future<Output = Result<Forward<DuplexStream>>>,
-	isolation: Isolation,
-) -> Forwarded {
-	match isolation {
-		Isolation::Coupled => {
-			let outcome = publish.forward(import, dial).await;
-			Forwarded {
-				local: outcome.clone(),
-				remote: outcome,
-			}
-		}
-		Isolation::ProtectRemote => publish.forward_with(import, dial, isolation).await,
-	}
-}
-
 /// Send `messages` over a publish [`dial`] opened.
 pub(super) async fn send(encoder: &mut Forward<DuplexStream>, messages: &[Message]) {
 	for message in messages {
@@ -150,11 +130,11 @@ async fn what_closed_read_is_not_lost() {
 			let origin = moq_tokio::origin::spawn();
 			let (dialed, remote) = pipe();
 			let (forwarded, remote, ()) = tokio::join!(
-				publish.forward(import(&origin), dial(dialed)),
+				publish.forward(import(&origin), dial(dialed), Isolation::Coupled),
 				remote_ingest(remote, RemoteEnd::Never),
 				hangup
 			);
-			forwarded.unwrap();
+			forwarded.joined().unwrap();
 			remote.messages
 		} else {
 			let mut published = publish.open().await.unwrap();
@@ -195,7 +175,10 @@ async fn a_client_leaving_during_the_dial_drops_it() {
 	let consumer = origin.consume();
 	let mut announced = consumer.announced();
 	let (forwarded, ()) = tokio::join!(
-		kio::clock::timeout(REQUEST_TIMEOUT, publish.forward(import(&origin), dial)),
+		kio::clock::timeout(
+			REQUEST_TIMEOUT,
+			publish.forward(import(&origin), dial, Isolation::Coupled)
+		),
 		async {
 			started.await.expect("the dial was never polled");
 			// The route stays hidden while the remote has yet to accept.
@@ -206,6 +189,7 @@ async fn a_client_leaving_during_the_dial_drops_it() {
 	);
 	forwarded
 		.expect("the client leaving ends the wait for the remote")
+		.joined()
 		.expect_err("the client left");
 	assert_eq!(
 		dropped.try_recv(),
@@ -236,7 +220,7 @@ async fn a_refused_path_reaches_only_a_protected_remote() {
 			dial(dialed).await
 		};
 		let publish = publish_request(edge).await;
-		let legs = relay(publish, import(&origin), dial, isolation).await;
+		let legs = publish.forward(import(&origin), dial, isolation).await;
 		legs.local.expect_err("the path is refused");
 		match isolation {
 			Isolation::Coupled => {
@@ -270,11 +254,16 @@ async fn a_forward_relays_every_message_as_sent() {
 		encoder.finish().await.unwrap();
 	};
 	let (forwarded, remote, ()) = tokio::join!(
-		async { publish_request(edge).await.forward(import(&origin), dial(dialed)).await },
+		async {
+			publish_request(edge)
+				.await
+				.forward(import(&origin), dial(dialed), Isolation::Coupled)
+				.await
+		},
 		remote_ingest(remote, RemoteEnd::Never),
 		encode,
 	);
-	forwarded.unwrap();
+	forwarded.joined().unwrap();
 	assert_eq!(remote.stream_key, "key?priority=1");
 	assert_eq!(remote.messages, every_kind());
 	assert!(remote.unpublished, "the remote saw the encoder unpublish");
@@ -307,7 +296,7 @@ async fn a_failed_leg_ends_the_forward_at_once() {
 		let (legs, remote, (broadcast, _encoder)) = tokio::join!(
 			async {
 				let publish = publish_request(edge).await;
-				relay(publish, import(&origin), dial(dialed), isolation).await
+				publish.forward(import(&origin), dial(dialed), isolation).await
 			},
 			remote_ingest(remote, end),
 			async {
@@ -345,9 +334,7 @@ async fn a_failed_import_leaves_a_protected_remote() {
 			let mut import = import(&origin);
 			import.ingest.stop = ingest_stop;
 			let publish = publish_request(edge).await;
-			publish
-				.forward_with(import, dial(dialed), Isolation::ProtectRemote)
-				.await
+			publish.forward(import, dial(dialed), Isolation::ProtectRemote).await
 		});
 		let mut encoder = dial(encoder).await.unwrap();
 		let messages = rewind();

@@ -2,6 +2,12 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### Boolean attributes fail closed
+
+Boolean attributes now accept only bare presence, the attribute name, `true`, `1`, `false`, or `0`, with whitespace and case ignored. Values such as `"yes"`, `"no"`, `"on"`, `"off"`, and misspellings now suspend `<moq-publish>` until corrected or removed. Update generated markup to use a supported value, for example `muted="true"` or `stats="false"`.
+
 ## 0.5 -> 0.22
 
 ### `invisible` is `visible="never"` ([#10716](https://github.com/moq-dev/moq/pull/10716))

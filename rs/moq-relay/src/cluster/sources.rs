@@ -184,9 +184,12 @@ impl Cluster {
 	/// Fails static: a missing or malformed file keeps the current dials, and the
 	/// next change triggers a fresh attempt.
 	async fn run_connect_api_file(path: PathBuf, commands: DialCommands) {
+		// Register first so a rename during the initial read queues another reload.
+		// Even if registration fails, load the current list once.
+		let watcher = moq_tokio::watch::Files::new(std::slice::from_ref(&path));
 		Self::reload_connect_api_file(&path, &commands);
 
-		let mut watcher = match moq_tokio::watch::Files::new(std::slice::from_ref(&path)) {
+		let mut watcher = match watcher {
 			Ok(watcher) => watcher,
 			Err(err) => {
 				tracing::error!(%err, ?path, "failed to watch cluster.api.url file; updates disabled");

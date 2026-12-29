@@ -12,7 +12,7 @@ use kixel_net::{
 	},
 };
 
-use crate::support::*;
+use crate::stream::support::*;
 
 /// A client, two relays, and an acceptor behind the second.
 struct Chain {

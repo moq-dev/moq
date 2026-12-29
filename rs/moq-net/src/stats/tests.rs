@@ -77,7 +77,7 @@ fn tier_limit_survives_retirement_and_applies_to_retags() {
 
 /// The tier's counters for `demo/bbb`, creating the tier slot if absent.
 fn tier_counters(stats: &Registry, tier: &Tier) -> Arc<TierCounters> {
-	stats.entry(path("demo/bbb"), &Path::empty(), tier).expect("entry")
+	stats.entry(path("demo/bbb"), tier).expect("entry")
 }
 
 /// The tier's egress of `demo/bbb`.
@@ -194,6 +194,51 @@ fn wire_guards_hold_the_session_until_the_final_reading() {
 	assert!(report.sessions[0].closed);
 	assert_eq!(report.sessions[0].presence.active(), 0);
 	assert_eq!(wire_bytes(&report.sessions[0].presence), (19, 23));
+}
+
+#[kio::test]
+async fn ingress_publisher_ids_are_refcounted_and_retagged() {
+	let registry = test_stats();
+	let publisher = |id: &str| {
+		registry
+			.tier(Tier::default())
+			.session(SessionInfo::new(path("label")).with_publisher(Some(id.to_owned())))
+	};
+	let first = publisher("alpha");
+	let second = publisher("beta");
+	let shared = publisher("beta");
+	let first_p1 = first.ingress(path("p1")).announce();
+	let first_p2 = first.ingress(path("p2")).announce();
+	let second_p1 = second.ingress(path("p1")).announce();
+	let shared_p1 = shared.ingress(path("p1")).announce();
+	let publishers = |report: &Report, path: &Path| {
+		report
+			.traffic
+			.iter()
+			.find(|entry| &entry.path == path)
+			.expect("path row")
+			.publishers
+			.clone()
+	};
+	let report = drain(&registry);
+	assert_eq!(publishers(&report, &path("p1")), ["alpha", "beta"]);
+	assert_eq!(publishers(&report, &path("p2")), ["alpha"]);
+
+	first.retag_with_publisher(Tier::default(), path("label"), Some("gamma".into()));
+	let report = drain(&registry);
+	assert_eq!(publishers(&report, &path("p1")), ["beta", "gamma"]);
+	assert_eq!(publishers(&report, &path("p2")), ["gamma"]);
+	drop(first_p1);
+	let report = drain(&registry);
+	assert_eq!(publishers(&report, &path("p1")), ["beta"]);
+	drop(second_p1);
+	let report = drain(&registry);
+	assert_eq!(publishers(&report, &path("p1")), ["beta"]);
+	drop(shared_p1);
+	let report = drain(&registry);
+	assert!(publishers(&report, &path("p1")).is_empty());
+	drop(first_p2);
+	assert!(publishers(&drain(&registry), &path("p2")).is_empty());
 }
 
 /// A source's counts, which nothing pushes, are pulled by each report, by a retag so the
@@ -324,6 +369,92 @@ async fn outcomes_follow_the_final_label_and_end_once() {
 	assert!(outcomes.poll_next(&noop).is_pending());
 	drop(outcomes);
 	assert!(registry.shared().outcomes.lock().is_empty());
+}
+
+/// Every session error a peer or this side can end with maps to one kind, or to a clean end.
+#[test]
+fn each_session_error_has_its_failure_kind() {
+	use crate::{Error, SessionError};
+	for (err, kind) in [
+		(SessionError::Cancel, None),
+		(SessionError::GoawayTimeout, None),
+		(SessionError::Expired, Some(Failure::Expired)),
+		(SessionError::ProtocolViolation, Some(Failure::ProtocolViolation)),
+		(SessionError::Unauthorized, Some(Failure::Unauthorized)),
+		(SessionError::MalformedAuthToken, Some(Failure::Unauthorized)),
+		(SessionError::TooManyRequests, Some(Failure::TooManyRequests)),
+		(SessionError::Internal, Some(Failure::Application)),
+		(SessionError::Timeout, Some(Failure::Application)),
+		(SessionError::Version, Some(Failure::Application)),
+		(SessionError::Unsupported, Some(Failure::Application)),
+		(SessionError::App(7), Some(Failure::Application)),
+		(SessionError::Unknown(33), Some(Failure::Application)),
+	] {
+		assert_eq!(Failure::of(&Error::Session(err.clone())), kind, "{err:?}");
+	}
+	// Local errors map through the code the peer is sent.
+	for (err, kind) in [
+		(Error::IdleTimeout, Failure::IdleTimeout),
+		(Error::Transport("lost".into()), Failure::Transport),
+		(Error::Expired, Failure::Expired),
+		(Error::UnexpectedMessage, Failure::ProtocolViolation),
+		(Error::Stream(crate::StreamError::Unauthorized), Failure::Unauthorized),
+		(Error::TooManyRequests, Failure::TooManyRequests),
+		(Error::Dropped, Failure::Application),
+	] {
+		assert_eq!(Failure::of(&err), Some(kind), "{err:?}");
+	}
+}
+
+/// A kind's wire string is its stable name, and one from a newer node reads as `application`.
+#[test]
+fn failure_kinds_round_trip_and_tolerate_new_ones() {
+	for &kind in Failure::ALL {
+		assert_eq!(json(kind), kind.as_str());
+		assert_eq!(parse::<Failure>(json(kind)), kind);
+	}
+	assert_eq!(parse::<Failure>("future".into()), Failure::Application);
+	assert!(serde_json::from_str::<Failure>("7").is_err());
+}
+
+/// Each kind keeps its own count on individual records, overflow summaries, and snapshots.
+#[kio::test]
+async fn failures_keep_their_kind_past_the_overflow() {
+	let registry = test_stats();
+	let mut outcomes = registry.outcomes(path("room")).unwrap();
+	let ends = [
+		(crate::SessionError::ProtocolViolation, Failure::ProtocolViolation),
+		(crate::SessionError::Unauthorized, Failure::Unauthorized),
+		(crate::SessionError::TooManyRequests, Failure::TooManyRequests),
+		(crate::SessionError::Internal, Failure::Application),
+	];
+	// 32 records an interval, then 8 more to summarize.
+	for _ in 0..10 {
+		for (err, _) in &ends {
+			let session = open(&registry, "room");
+			session.end(&crate::Error::Session(err.clone()));
+		}
+	}
+	let noop = kio::Waiter::noop();
+	for index in 0..32 {
+		let std::task::Poll::Ready(Outcome::Failed { reason, .. }) = outcomes.poll_next(&noop) else {
+			panic!("missing failure {index}")
+		};
+		assert_eq!(reason, ends[index % ends.len()].1);
+	}
+	assert!(outcomes.poll_next(&noop).is_pending());
+	let Some(Outcome::Summary { failed, .. }) = outcomes.flush() else {
+		panic!("missing summary")
+	};
+	let total = presence(&registry, &Tier::default()).sessions_failed;
+	for (_, kind) in ends {
+		assert_eq!((failed.count(kind), total.count(kind)), (2, 10), "{kind:?}");
+	}
+	assert!(failed.regressed(&total));
+	assert!(!total.regressed(&failed));
+	let mut sum = failed;
+	sum.add(failed);
+	assert_eq!(sum.count(Failure::TooManyRequests), 4);
 }
 
 #[test]
@@ -736,11 +867,19 @@ async fn retag_moves_subsequent_traffic() {
 	assert!(old.is_idle() && new.is_idle());
 }
 
-/// A rooted exclusion skips the subtree under the counting session's own root
-/// and no other, and a session's rows stay under its root across a retag.
+/// A nested exclusion skips the name at every depth, whatever the session's root, and a
+/// session's rows stay under its root across a retag.
 #[test]
-fn rooted_exclusion_follows_the_session_root() {
-	let stats = Registry::new(Config::new().with_exclude_rooted(".stats".parse().unwrap()));
+fn nested_exclusion_covers_every_depth() {
+	let config = Config::new().with_exclude_nested(".stats".parse().unwrap());
+	let aggregate = Registry::aggregate(config.clone());
+	open(&aggregate, "x").egress(path("a/.stats/node")).meter().bytes(1);
+	assert_eq!(
+		aggregate.snapshot().traffic[&Tier::default()][Role::Publisher.idx()].bytes,
+		0
+	);
+
+	let stats = Registry::new(config);
 	let tier = Tier::default();
 	let rooted = stats.tier(tier.clone()).session(info("x").with_root(path("a")));
 	let unrooted = open(&stats, "x");
@@ -748,6 +887,7 @@ fn rooted_exclusion_follows_the_session_root() {
 	rooted.egress(path("a/b/.stats/node")).meter().bytes(2);
 	unrooted.egress(path(".stats/node")).meter().bytes(4);
 	unrooted.egress(path("a/.stats/node")).meter().bytes(8);
+	unrooted.egress(path("a/.statsish/node")).meter().bytes(32);
 	rooted.retag(tier.clone(), path("y"));
 	rooted.egress(path("a/live")).meter().bytes(16);
 
@@ -758,14 +898,98 @@ fn rooted_exclusion_follows_the_session_root() {
 		.map(|row| (row.path.as_str(), row.publisher.bytes))
 		.collect();
 	traffic.sort();
-	assert_eq!(traffic, [("a/.stats/node", 8), ("a/b/.stats/node", 2), ("a/live", 16)]);
+	assert_eq!(traffic, [("a/.statsish/node", 32), ("a/live", 16)]);
 	let mut sessions: Vec<_> = report
 		.sessions
 		.iter()
 		.map(|row| (row.root.as_str(), row.label.as_str(), row.presence.sent_bytes))
 		.collect();
 	sessions.sort();
-	assert_eq!(sessions, [("", "x", 8), ("a", "x", 2), ("a", "y", 16)]);
+	assert_eq!(sessions, [("", "x", 32), ("a", "x", 0), ("a", "y", 16)]);
+}
+
+/// A level beneath an excluded name is the one above it, and no session's reach holds the whole
+/// node's.
+#[test]
+fn an_excluded_path_stands_for_the_level_above() {
+	let stats = Registry::new(Config::new().with_exclude_nested(".stats".parse().unwrap()));
+	let levels = || drain(&stats).levels;
+	for root in ["", ".stats", ".stats/node/a"] {
+		let session = stats.tier(Tier::default()).session(info("x").with_root(path(root)));
+		assert!(session.level(path(root)).is_none());
+		assert_eq!(levels(), [], "{root}");
+	}
+	let session = stats
+		.tier(Tier::default())
+		.session(info("x").with_root(path("a/.stats/node/b")));
+	assert_eq!(levels(), [path("a")]);
+	let held = session.level(path("c/d/.stats")).unwrap();
+	assert_eq!(held.path(), &path("c/d"));
+	drop(session);
+	assert_eq!(levels(), [path("c/d")]);
+	drop(held);
+	let _whole = stats.level(path(".stats/node"));
+	assert_eq!(levels(), [Path::empty()]);
+	assert!(Session::default().level(path("a")).is_none());
+}
+
+/// Naming ever more paths grows neither the entries nor a report, and every byte is still
+/// counted, at or beneath whichever level was held.
+#[test]
+fn endless_paths_roll_up_exactly() {
+	const MAX: usize = 4;
+	let stats = Registry::new(Config::new().with_max_entries_per_prefix(MAX));
+	let peer = open(&stats, "peer");
+	let tenant = stats
+		.tier(Tier::default())
+		.session(info("tenant").with_root(path("tenant")));
+	let room = stats.level(path("tenant/room"));
+	let mut levels = drain(&stats).levels;
+	levels.sort();
+	assert_eq!(
+		levels,
+		[path("tenant"), path("tenant/room")],
+		"a session holds its own root's"
+	);
+
+	let mut scopes = Vec::new();
+	for index in 0..500 {
+		for (session, prefix) in [
+			(&peer, "other"),
+			(&peer, "tenant/room"),
+			(&tenant, "tenant/room"),
+			(&tenant, "tenant"),
+		] {
+			let scope = session.egress(Path::new(&format!("{prefix}/{index}/secret")).unwrap());
+			scope.meter().bytes(1);
+			scopes.push(scope);
+		}
+	}
+	let beneath = |report: &Report, prefix: &str| {
+		let rows = report
+			.traffic
+			.iter()
+			.filter(|row| row.path.has_prefix(&Path::new(prefix).unwrap()));
+		rows.map(|row| row.publisher.bytes).sum::<u64>()
+	};
+	let report = drain(&stats);
+	assert!(report.traffic.len() < 5 * MAX, "{} rows", report.traffic.len());
+	assert_eq!(beneath(&report, ""), 2000);
+	assert_eq!(beneath(&report, "tenant"), 1500);
+	assert_eq!(beneath(&report, "tenant/room"), 1000);
+
+	// Room comes back as rows end, and the totals outlive them.
+	drop((scopes, room));
+	drain(&stats);
+	assert!(drain(&stats).traffic.is_empty());
+	peer.egress(path("other/late/secret")).meter().bytes(1);
+	assert_eq!(drain(&stats).traffic[0].path, path("other/late/secret"));
+	assert_eq!(
+		stats.snapshot().traffic[&Tier::default()][Role::Publisher.idx()].bytes,
+		2001
+	);
+	drop(tenant);
+	assert_eq!(drain(&stats).levels, []);
 }
 
 #[test]

@@ -17,7 +17,7 @@
 //! they spread across, each bucket one track: the rows cost the same however
 //! they split, so a slope in buckets is per-track overhead.
 //!
-//! `stats_roots` sweeps a producer publishing each root's view over held paths
+//! `stats_roots` sweeps the views of the roots sessions are scoped to over held paths
 //! and the roots they spread across, one session per root: each row is copied
 //! into the one view above it, so a slope in roots is per-broadcast overhead.
 //! Every view is read there; `stats_roots_unread` is the same with no reader.
@@ -51,6 +51,8 @@ struct Relay {
 	_publishers: Vec<origin::Route>,
 	_cursors: Vec<origin::Routes>,
 	_sessions: Vec<stats::Session>,
+	/// The empty level, so the whole node's view is published.
+	_whole: stats::Level,
 	_held: Vec<moq_net::track::Subscriber>,
 }
 
@@ -59,7 +61,12 @@ impl Relay {
 	/// paths spread over that many first segments and the driver publishes each
 	/// as its own bucket track; without, every path shares one.
 	fn build(paths: usize, tiers: usize, changed_percent: usize, depth: usize, buckets: Option<usize>) -> Self {
-		let registry = stats::Registry::new(stats::Config::new().with_exclude(".stats".parse().expect("a prefix")));
+		let registry = stats::Registry::new(
+			stats::Config::new()
+				.with_exclude_nested(".stats".parse().expect("a prefix"))
+				// The sweep is over held rows, which the default cap would roll up.
+				.with_max_entries_per_prefix(usize::MAX),
+		);
 		let (origin, origin_driver) = origin::Producer::new(origin::Config::default());
 		let nested = "/s".repeat(depth - 2);
 		let path_names: Vec<String> = (0..paths)
@@ -97,8 +104,9 @@ impl Relay {
 		assert_eq!(report.traffic.len(), paths * tiers, "one held entry per path and tier");
 
 		let depth = if buckets.is_some() { 1 } else { 0 };
-		let driver = Driver::new(registry.clone(), origin.clone(), depth).expect("stats broadcast");
+		let driver = Driver::new(registry.clone(), origin.clone(), depth);
 		Self {
+			_whole: registry.level(moq_net::Path::empty()),
 			registry,
 			tiers: tier_labels,
 			paths: path_names,
@@ -113,8 +121,7 @@ impl Relay {
 		}
 	}
 
-	/// Scope one session to each of the first `roots` buckets and publish each
-	/// root's view.
+	/// Scope one session to each of the first `roots` buckets, so each root's view is published.
 	fn root(&mut self, roots: usize) {
 		for index in 0..roots {
 			let root = moq_net::Path::new(&format!("g{index:04}")).unwrap();
@@ -124,7 +131,6 @@ impl Relay {
 				.session(stats::SessionInfo::new(root.clone()).with_root(root));
 			self._sessions.push(session);
 		}
-		self.driver.publish_roots();
 	}
 
 	/// Hold the first `held` paths' `room/<index>` prefix tracks.
@@ -228,6 +234,7 @@ struct Presence {
 	_origin_driver: origin::Driver,
 	_sessions: Vec<stats::Session>,
 	_wire: Vec<stats::Wire>,
+	_whole: stats::Level,
 	_held: Vec<moq_net::track::Subscriber>,
 }
 
@@ -251,7 +258,8 @@ impl Presence {
 			.iter()
 			.map(|session| session.wire(moq_net::transport::Wire::new()))
 			.collect();
-		let mut driver = Driver::new(registry.clone(), origin.clone(), 0).expect("stats broadcast");
+		let whole = registry.level(moq_net::Path::empty());
+		let mut driver = Driver::new(registry.clone(), origin.clone(), 0);
 		driver.tick();
 		let held = names
 			.iter()
@@ -265,6 +273,7 @@ impl Presence {
 			_origin_driver: origin_driver,
 			_sessions: sessions,
 			_wire: wire,
+			_whole: whole,
 			_held: held,
 		}
 	}
@@ -415,7 +424,7 @@ fn roots_unread(case: Spread) -> Relay {
 
 fn roots(case: Spread) -> Relay {
 	let mut relay = roots_unread(case);
-	relay._held = relay.driver.hold_roots();
+	relay._held = relay.driver.hold_views();
 	relay
 }
 
@@ -487,6 +496,7 @@ fn fanouts() -> Vec<Fanout> {
 struct Media {
 	registry: stats::Registry,
 	publisher: Option<Driver>,
+	_whole: stats::Level,
 	_origin: origin::Driver,
 	workers: Vec<Vec<moq_net::fuzz::Meter>>,
 }
@@ -509,12 +519,14 @@ fn media(case: Fanout) -> Media {
 			));
 		}
 	}
+	let whole = registry.level(moq_net::Path::empty());
 	let publisher = matches!(case.mode, Mode::Full).then(|| {
-		let mut publisher = Driver::new(registry.clone(), origin, 0).unwrap();
+		let mut publisher = Driver::new(registry.clone(), origin, 0);
 		publisher.tick();
 		publisher
 	});
 	Media {
+		_whole: whole,
 		registry,
 		publisher,
 		_origin: driver,

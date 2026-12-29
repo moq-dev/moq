@@ -2,6 +2,31 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### Track consumers split by read order
+
+Regenerate the headers and libraries. `moq_track_consumer` now exposes arrival-order `recv_group` only. Use `moq_broadcast_consumer_subscribe_track_ordered` or `moq_track_producer_consume_ordered` to obtain `moq_ordered_track_consumer` for `next_group` and `read_frame`.
+
+The generated C records now use tagged TLS and WebSocket variants. Set `moq_client_config.tls.trust.tag` to a `MOQ_CLIENT_TRUST_*` value, pair identities in `moq_tls_key_pair`, choose `MOQ_SERVER_TLS_FILES` or `MOQ_SERVER_TLS_GENERATE`, and choose `MOQ_WEB_SOCKET_CONFIG_ENABLED` or `MOQ_WEB_SOCKET_CONFIG_DISABLED`. Empty selections fail during configuration.
+
+### Server binds in its async constructor
+
+`moq_server_new` followed by `moq_server_listen` is now one asynchronous
+`moq_server_listen(&config, callback, user_data)` constructor. Its callback receives the bound
+`moq_server *`. Read `moq_server_local_addr` synchronously and call
+`moq_server_cert_fingerprints` without handling an error.
+
+### Video encoder settings
+
+Rebuild against matching headers and libraries. Start with
+`moq_video_encoder_input_default()` and `moq_video_encoder_output_default()`
+or zero-initialize both records. This leaves `input.color` null for automatic
+color selection and `output.preset.has_value` false for low latency.
+Free the results of the encoder and producer `_name` and `_applied` calls
+with `moq_string_free` and `moq_video_applied_free`, respectively. Both
+producer calls can succeed with a null result while no encoder is open.
+
 ## 0.22
 
 ### First release

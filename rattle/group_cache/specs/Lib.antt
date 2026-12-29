@@ -1,0 +1,7 @@
+-- The names that the crate's clauses use.
+
+pub mod Allows
+pub mod History
+pub mod Shards
+pub from History use *
+pub from Shards use *

@@ -230,8 +230,8 @@ func run(_ options: Options) async throws {
     try logLevel("warn")
     let finish = options.frames != nil || options.ack != nil
     let client = try Client(
-        versions: options.version.map { [$0] } ?? [], timeout: options.timeout, tls: .init(insecure: true),
-        websocket: .init(enabled: finish ? false : nil))
+        versions: options.version.map { [$0] } ?? [], timeout: options.timeout, tls: .init(trust: .insecure),
+        websocket: finish ? .disabled : .enabled(delay: nil))
     let session = try await client.connect(to: options.url)
     defer { session.cancel(code: 0) }
 

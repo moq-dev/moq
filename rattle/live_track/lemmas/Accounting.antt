@@ -1,0 +1,299 @@
+-- Whose pieces are whose, over several steps. No goal is cited here.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.live_track.specs use
+    AllSmall, Frees, Lets, Slabs, Small, bodies_pieces, content_of, frame_pieces, max_weight, of_option, pieces, size, total, weight
+from Rattle.live_track.specs.Pieces use Pieces
+from Rattle.live_track.types use body-Body, frame-Frame
+from Rattle.slab_store.specs.Lemmas.Steps use unmoved, unmoved_then
+from Rattle.slab_store.specs use Accounts, All, AllHeld, Follows, Held, Unmoved, content, readers_of
+from Rattle.slab_store.types use store-Slab, store-SliceRef
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], drop, inl, inr, length, refl, take, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from native.List use get_elem?, set, take-append-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The same pieces, in another order
+
+pub readers_append : (i : ℕ) (a b : Pieces) → readers_of i (a ++ b) ≡ readers_of i a + readers_of i b
+readers_append _ [] _ = omega
+readers_append i (_ ∷ rest) b = omega (readers_append i rest b)
+
+pub all_split : (P : store-SliceRef → Type 0) (a b : Pieces) → All P (a ++ b) → All P a × All P b
+all_split _ [] _ all = (tt, all)
+all_split P (_ ∷ rest) b all = let more = all_split P rest b all.1 in ((all.0, more.0), more.1)
+
+pub all_join : (P : store-SliceRef → Type 0) (a b : Pieces) → All P a → All P b → All P (a ++ b)
+all_join _ [] _ _ b = b
+all_join P (_ ∷ rest) b all more = (all.0, all_join P rest b all.1 more)
+
+abbrev pub Same : Pieces → Pieces → Type 1
+Same a b = record {
+  count : (i : ℕ) → readers_of i a ≡ readers_of i b;
+  all : (P : store-SliceRef → Type 0) → All P a → All P b;
+  back : (P : store-SliceRef → Type 0) → All P b → All P a;
+}
+
+pub same : (a : Pieces) → Same a a
+same a = record { count = λ _. refl; all = λ _ it. it; back = λ _ it. it }
+
+pub same_is : (a b : Pieces) → a ≡ b → Same a b
+same_is a b is = subst (Same a) is (same a)
+
+pub same_back : (a b : Pieces) → Same a b → Same b a
+same_back _ _ it = record { count = λ i. sym (it.count i); all = it.back; back = it.all }
+
+pub same_then : (a b c : Pieces) → Same a b → Same b c → Same a c
+same_then _ _ _ one two = record {
+  count = λ i. one.count i ∙ two.count i;
+  all = λ P it. two.all P (one.all P it);
+  back = λ P it. one.back P (two.back P it);
+}
+
+pub same_join : (a b c d : Pieces) → Same a b → Same c d → Same (a ++ c) (b ++ d)
+same_join a b c d one two = record {
+  count = λ i. omega (readers_append i a c, readers_append i b d, one.count i, two.count i);
+  all = λ P it. let parts = all_split P a c it in all_join P b d (one.all P parts.0) (two.all P parts.1);
+  back = λ P it. let parts = all_split P b d it in all_join P a c (one.back P parts.0) (two.back P parts.1);
+}
+
+pub same_swap : (a b : Pieces) → Same (a ++ b) (b ++ a)
+same_swap a b = record {
+  count = λ i. omega (readers_append i a b, readers_append i b a);
+  all = λ P it. let parts = all_split P a b it in all_join P b a parts.1 parts.0;
+  back = λ P it. let parts = all_split P b a it in all_join P a b parts.1 parts.0;
+}
+
+-- The one in the middle comes first.
+pub same_first : (a b c : Pieces) → Same (a ++ (b ++ c)) (b ++ (a ++ c))
+same_first a b c =
+    same_then (a ++ (b ++ c)) ((a ++ b) ++ c) (b ++ (a ++ c)) (same_is _ _ (sym (append_assoc a b c)))
+      (same_then ((a ++ b) ++ c) ((b ++ a) ++ c) (b ++ (a ++ c)) (same_join (a ++ b) (b ++ a) c c (same_swap a b) (same c))
+        (same_is _ _ (append_assoc b a c)))
+
+pub accounts_same : (slabs : Slabs) (lost : ℕ → ℕ) (a b : Pieces) → Same a b → Accounts slabs lost a → Accounts slabs lost b
+accounts_same slabs lost a b is accounts =
+    ((λ i slab found. omega (is.count i, accounts.0 i slab found)), accounts.1, is.all (Held slabs) accounts.2)
+
+pub unmoved_same : (old new : Slabs) (a b : Pieces) → Same a b → Unmoved old new a → Unmoved old new b
+unmoved_same old new a b is it = is.all (λ piece. content new piece ≡ content old piece) it
+
+-- ---- Steps
+
+-- All that is left was there.
+abbrev pub Within : Pieces → Pieces → Type 1
+Within part whole = (P : store-SliceRef → Type 0) → All P whole → All P part
+
+pub within_back : (a b : Pieces) → Within b (a ++ b)
+within_back a b P all = (all_split P a b all).1
+
+pub within_front : (a b : Pieces) → Within a (a ++ b)
+within_front a b P all = (all_split P a b all).0
+
+pub lets_not : (slabs : Slabs) (a : Pieces) → Lets slabs a slabs a
+lets_not slabs a lost others accounts = (accounts, unmoved slabs (a ++ others))
+
+pub lets_same : (old new : Slabs) (a b c d : Pieces) → Same a b → Same c d → Lets old b new c → Lets old a new d
+lets_same old new a b c d before after it lost others accounts =
+    let did = it lost others (accounts_same old lost (a ++ others) (b ++ others) (same_join a b others others before (same others)) accounts) in
+    let to = same_join c d others others after (same others) in
+    (accounts_same new lost (c ++ others) (d ++ others) to did.0, unmoved_same old new (c ++ others) (d ++ others) to did.1)
+
+pub lets_then : (one two three : Slabs) (a b c : Pieces) → Within c b → Lets one a two b → Lets two b three c → Lets one a three c
+lets_then one two three a b c within first second lost others accounts =
+    let did = first lost others accounts in
+    let then_ = second lost others did.0 in
+    let Still = λ (piece : store-SliceRef). content two piece ≡ content one piece in
+    let parts = all_split Still b others did.1 in
+    (then_.0, unmoved_then one two three (c ++ others) (all_join Still c others (within Still parts.0) parts.1) then_.1)
+
+-- Whatever else there is stays.
+pub lets_in : (old new : Slabs) (left a b right : Pieces) → Lets old a new b → Lets old (left ++ (a ++ right)) new (left ++ (b ++ right))
+lets_in old new left a b right it lost others accounts =
+    let to : Same ((left ++ (a ++ right)) ++ others) (a ++ ((left ++ right) ++ others)) =
+      same_then _ _ _ (same_join (left ++ (a ++ right)) (a ++ (left ++ right)) others others (same_first left a right) (same others))
+        (same_is _ _ (append_assoc a (left ++ right) others)) in
+    let from_ : Same (b ++ ((left ++ right) ++ others)) ((left ++ (b ++ right)) ++ others) =
+      same_then _ _ _ (same_is _ _ (sym (append_assoc b (left ++ right) others)))
+        (same_join (b ++ (left ++ right)) (left ++ (b ++ right)) others others (same_back _ _ (same_first left b right)) (same others)) in
+    let did = it lost ((left ++ right) ++ others) (accounts_same old lost _ _ to accounts) in
+    (accounts_same new lost _ _ from_ did.0, unmoved_same old new _ _ from_ did.1)
+
+-- The first ones go.
+pub lets_front : (old new : Slabs) (gone kept : Pieces) → Frees old gone new → Lets old (gone ++ kept) new kept
+lets_front old new gone kept it = lets_in old new [] gone [] kept it
+
+pub lets_back : (old new : Slabs) (gone kept : Pieces) → Frees old gone new → Lets old (kept ++ gone) new kept
+lets_back old new gone kept it = lets_same old new (kept ++ gone) (gone ++ kept) kept kept (same_swap kept gone) (same kept) (lets_front old new gone kept it)
+
+pub frees_then : (one two three : Slabs) (a b : Pieces) → Frees one a two → Frees two b three → Frees one (a ++ b) three
+frees_then one two three a b first second =
+    lets_then one two three (a ++ b) b [] (λ _ _. tt) (lets_front one two a b first) second
+
+pub frees_after : (one two three : Slabs) (a b : Pieces) → Frees one b two → Frees two a three → Frees one (a ++ b) three
+frees_after one two three a b first second =
+    lets_then one two three (a ++ b) a [] (λ _ _. tt) (lets_back one two b a first) second
+
+-- ---- New ones
+
+pub follows_more : (one two three : Slabs) (a b : Pieces) → Follows one a two → Follows two b three → Follows one (a ++ b) three
+follows_more one two three a b first second lost others accounts =
+    let did = first lost others accounts in
+    let then_ = second lost (a ++ others) did.0 in
+    let to : Same (b ++ (a ++ others)) ((a ++ b) ++ others) =
+      same_then _ _ _ (same_first b a others) (same_is _ _ (sym (append_assoc a b others))) in
+    (accounts_same three lost _ _ to then_.0,
+      unmoved_then one two three others did.1 (all_split (λ piece. content three piece ≡ content two piece) a others then_.1).1)
+
+pub follows_undone : (one two three : Slabs) (a : Pieces) → Follows one a two → Frees two a three → Follows one [] three
+follows_undone one two three a first second lost others accounts =
+    let did = first lost others accounts in
+    let then_ = second lost others did.0 in
+    (then_.0, unmoved_then one two three others did.1 then_.1)
+
+-- ---- What frames and bodies have
+
+pub size_append : (a b : Pieces) → size (a ++ b) ≡ size a + size b
+size_append [] _ = omega
+size_append (_ ∷ rest) b = omega (size_append rest b)
+
+pub pieces_append : (a b : List frame-Frame) → pieces (a ++ b) ≡ pieces a ++ pieces b
+pieces_append [] _ = refl
+pieces_append (one ∷ rest) b = ap (λ all. frame_pieces one ++ all) (pieces_append rest b) ∙ sym (append_assoc (frame_pieces one) (pieces rest) (pieces b))
+
+pub pieces_pushed : (frames : List frame-Frame) (frame : frame-Frame) → pieces (frames ++ [ frame ]) ≡ pieces frames ++ frame_pieces frame
+pieces_pushed frames frame = pieces_append frames [ frame ] ∙ ap (λ all. pieces frames ++ all) (append-nil (frame_pieces frame))
+
+pub total_pushed : (frames : List frame-Frame) (frame : frame-Frame) → total (frames ++ [ frame ]) ≡ total frames + weight frame
+total_pushed [] _ = omega
+total_pushed (_ ∷ rest) frame = omega (total_pushed rest frame)
+
+pub small_pushed : (frames : List frame-Frame) (frame : frame-Frame) → AllSmall frames → Small frame → AllSmall (frames ++ [ frame ])
+small_pushed [] _ _ small = (small, tt)
+small_pushed (_ ∷ rest) frame all small = (all.0, small_pushed rest frame all.1 small)
+
+-- A single frame weighs no more than one may.
+pub one_weighs : (frames : List frame-Frame) → AllSmall frames → length frames ≤ 1 → total frames ≤ max_weight
+one_weighs [] _ _ = omega
+one_weighs (_ ∷ []) small _ = omega (small.0.0, small.0.1, small.0.2)
+one_weighs (_ ∷ (_ ∷ _)) _ few = absurd (omega few)
+
+pub first_goes : {A : Type 0} (list : List A) (first : A) → get_elem? list 0 ≡ Some first → list ≡ first ∷ drop 1 list
+first_goes [] _ is = absurd (grind only is)
+first_goes (_ ∷ _) _ is = grind only is
+
+pub bodies_append : (a b : List body-Body) → bodies_pieces (a ++ b) ≡ bodies_pieces a ++ bodies_pieces b
+bodies_append [] _ = refl
+bodies_append (one ∷ rest) b =
+    ap (λ all. pieces one.frames ++ all) (bodies_append rest b) ∙ sym (append_assoc (pieces one.frames) (bodies_pieces rest) (bodies_pieces b))
+
+-- An empty one adds nothing.
+pub bodies_opened : (at : ℕ) (bodies : List body-Body) (body : body-Body) → body.frames ≡ []
+    → bodies_pieces (take at bodies ++ (body ∷ drop at bodies)) ≡ bodies_pieces bodies
+bodies_opened zero [] body none = ap (λ frames. pieces frames ++ []) none
+bodies_opened (suc _) [] body none = ap (λ frames. pieces frames ++ []) none
+bodies_opened zero (one ∷ rest) body none = ap (λ frames. pieces frames ++ bodies_pieces (one ∷ rest)) none
+bodies_opened (suc at) (one ∷ rest) body none = ap (λ all. pieces one.frames ++ all) (bodies_opened at rest body none)
+
+-- What the others have.
+pub bodies_split : (at : ℕ) (bodies : List body-Body) (old : body-Body) → get_elem? bodies at ≡ Some old
+    → bodies_pieces bodies ≡ bodies_pieces (take at bodies) ++ (pieces old.frames ++ bodies_pieces (drop (suc at) bodies))
+bodies_split _ [] _ is = absurd (grind only is)
+bodies_split zero (one ∷ rest) old is = ap (λ (it : body-Body). pieces it.frames ++ bodies_pieces rest) (let one_is : one ≡ old = grind only is in one_is)
+bodies_split (suc at) (one ∷ rest) old is =
+    ap (λ all. pieces one.frames ++ all) (bodies_split at rest old is)
+    ∙ sym (append_assoc (pieces one.frames) (bodies_pieces (take at rest)) (pieces old.frames ++ bodies_pieces (drop (suc at) rest)))
+
+pub bodies_set : (at : ℕ) (bodies : List body-Body) (new : body-Body) → at < length bodies
+    → bodies_pieces (set bodies at new) ≡ bodies_pieces (take at bodies) ++ (pieces new.frames ++ bodies_pieces (drop (suc at) bodies))
+bodies_set _ [] _ less = absurd (omega less)
+bodies_set zero (_ ∷ _) _ _ = refl
+bodies_set (suc at) (one ∷ rest) new less =
+    ap (λ all. pieces one.frames ++ all) (bodies_set at rest new (omega less))
+    ∙ sym (append_assoc (pieces one.frames) (bodies_pieces (take at rest)) (pieces new.frames ++ bodies_pieces (drop (suc at) rest)))
+
+pub put_at : {A : Type 0} (at : ℕ) (list : List A) (one : A) → at ≤ length list → get_elem? (take at list ++ (one ∷ drop at list)) at ≡ Some one
+put_at zero [] _ _ = refl
+put_at (suc _) [] _ le = absurd (omega le)
+put_at zero (_ ∷ _) _ _ = refl
+put_at (suc at) (_ ∷ rest) one le = put_at at rest one (omega le)
+
+-- ---- Steps of a track, whose own piece comes first
+
+pub lets_still : (old new : Slabs) (a b : Pieces) → new ≡ old → b ≡ a → Lets old a new b
+lets_still old new a b slabs same_ = subst (λ s. Lets old a s b) (sym slabs) (subst (Lets old a old) (sym same_) (lets_not old a))
+
+pub lets_under : (old new : Slabs) (left a b : Pieces) → Lets old a new b → Lets old (left ++ a) new (left ++ b)
+lets_under old new left a b it =
+    lets_same old new (left ++ a) (left ++ (a ++ [])) (left ++ (b ++ [])) (left ++ b)
+      (same_is _ _ (ap (λ all. left ++ all) (sym (append-nil a)))) (same_is _ _ (ap (λ all. left ++ all) (append-nil b))) (lets_in old new left a b [] it)
+
+same_tail : (e l b r f : Pieces) → Same ((e ++ (l ++ (b ++ r))) ++ f) ((e ++ l) ++ ((b ++ f) ++ r))
+same_tail e l b r f = record {
+  count = λ i. omega (readers_append i (e ++ (l ++ (b ++ r))) f, readers_append i e (l ++ (b ++ r)), readers_append i l (b ++ r), readers_append i b r,
+    readers_append i (e ++ l) ((b ++ f) ++ r), readers_append i e l, readers_append i (b ++ f) r, readers_append i b f);
+  all = λ P it.
+    let one = all_split P (e ++ (l ++ (b ++ r))) f it in
+    let two = all_split P e (l ++ (b ++ r)) one.0 in
+    let three = all_split P l (b ++ r) two.1 in
+    let four = all_split P b r three.1 in
+    all_join P (e ++ l) ((b ++ f) ++ r) (all_join P e l two.0 three.0) (all_join P (b ++ f) r (all_join P b f four.0 one.1) four.1);
+  back = λ P it.
+    let one = all_split P (e ++ l) ((b ++ f) ++ r) it in
+    let two = all_split P e l one.0 in
+    let three = all_split P (b ++ f) r one.1 in
+    let four = all_split P b f three.0 in
+    all_join P (e ++ (l ++ (b ++ r))) f (all_join P e (l ++ (b ++ r)) two.0 (all_join P l (b ++ r) two.1 (all_join P b r four.0 three.1))) four.1;
+}
+
+pub within_dropped : (own : Pieces) (bodies : List body-Body) → Within (own ++ bodies_pieces (drop 1 bodies)) (own ++ bodies_pieces bodies)
+within_dropped own [] P all = all
+within_dropped own (one ∷ rest) P all =
+    let parts = all_split P own (pieces one.frames ++ bodies_pieces rest) all in
+    all_join P own (bodies_pieces rest) parts.0 (all_split P (pieces one.frames) (bodies_pieces rest) parts.1).1
+
+-- One body changes, and takes in some more.
+pub body_takes : (old new : Slabs) (own more : Pieces) (bodies : List body-Body) (at : ℕ) (was is : body-Body)
+    → get_elem? bodies at ≡ Some was → at < length bodies
+    → Lets old (pieces was.frames ++ more) new (pieces is.frames)
+    → Lets old ((own ++ bodies_pieces bodies) ++ more) new (own ++ bodies_pieces (set bodies at is))
+body_takes old new own more bodies at was is found less it =
+    let left = bodies_pieces (take at bodies) in
+    let right = bodies_pieces (drop (suc at) bodies) in
+    let before : Same ((own ++ bodies_pieces bodies) ++ more) ((own ++ left) ++ ((pieces was.frames ++ more) ++ right)) =
+      same_then _ _ _ (same_is _ _ (ap (λ all. (own ++ all) ++ more) (bodies_split at bodies was found))) (same_tail own left (pieces was.frames) right more) in
+    let after : Same ((own ++ left) ++ (pieces is.frames ++ right)) (own ++ bodies_pieces (set bodies at is)) =
+      same_is _ _ (append_assoc own left (pieces is.frames ++ right) ∙ ap (λ all. own ++ all) (sym (bodies_set at bodies is less))) in
+    lets_same old new _ _ _ _ before after (lets_in old new (own ++ left) (pieces was.frames ++ more) (pieces is.frames) right it)
+
+pub body_changes : (old new : Slabs) (own : Pieces) (bodies : List body-Body) (at : ℕ) (was is : body-Body)
+    → get_elem? bodies at ≡ Some was → at < length bodies
+    → Lets old (pieces was.frames) new (pieces is.frames)
+    → Lets old (own ++ bodies_pieces bodies) new (own ++ bodies_pieces (set bodies at is))
+body_changes old new own bodies at was is found less it =
+    subst (λ all. Lets old all new (own ++ bodies_pieces (set bodies at is))) (append-nil (own ++ bodies_pieces bodies))
+      (body_takes old new own [] bodies at was is found less
+        (subst (λ all. Lets old all new (pieces is.frames)) (sym (append-nil (pieces was.frames))) it))
+
+-- ---- What they read
+
+pub content_append : (slabs : Slabs) (a b : Pieces) → content_of slabs (a ++ b) ≡ content_of slabs a ++ content_of slabs b
+content_append _ [] _ = refl
+content_append slabs (piece ∷ rest) b =
+    ap (λ all. content slabs piece ++ all) (content_append slabs rest b) ∙ sym (append_assoc (content slabs piece) (content_of slabs rest) (content_of slabs b))
+
+pub content_stays : (old new : Slabs) (a : Pieces) → Unmoved old new a → content_of new a ≡ content_of old a
+content_stays _ _ [] _ = refl
+content_stays old new (piece ∷ rest) still =
+    ap (λ one. one ++ content_of new rest) still.0 ∙ ap (λ all. content old piece ++ all) (content_stays old new rest still.1)
+
+-- One more was copied from the front of what is left.
+pub content_pushed : (old new : Slabs) (a : Pieces) (piece : store-SliceRef) (bytes left : List ℕ) (n : ℕ) → Unmoved old new a
+    → content new piece ≡ take n left → content_of old a ++ left ≡ bytes → content_of new (a ++ [ piece ]) ++ drop n left ≡ bytes
+content_pushed old new a piece bytes left n still is all =
+    ap (λ front. front ++ drop n left)
+      (content_append new a [ piece ] ∙ ap (λ one. content_of new a ++ one) (append-nil (content new piece))
+        ∙ ap (λ front. front ++ content new piece) (content_stays old new a still) ∙ ap (λ one. content_of old a ++ one) is)
+    ∙ append_assoc (content_of old a) (take n left) (drop n left)
+    ∙ ap (λ whole. content_of old a ++ whole) (take-append-drop n left) ∙ all

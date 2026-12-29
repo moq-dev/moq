@@ -1,0 +1,59 @@
+# [M] Spike: unified sans-IO playout, sync, and jitter core in Rattle
+
+## Goal
+
+Deliver a measured keep/drop verdict on replacing the repository's divergent hand-written playout, AV-sync, and jitter timing engines (`js/hang`, `js/watch`, `rs/moq-mux`, `rs/moq-audio`, and `rs/moq-watch`) with a single proven sans-IO Rattle state machine (`rattle/playout_clock`) compiled to both Rust (`mir2rs`) and JavaScript (`snek js` WasmGC). The spike proves `#![never_panics]` plus core outage-recovery and monotonic rendition-handoff invariants in 64-bit MIR, verifies parity against the conformance corpora under `doc/concept/audio-jitter/**/*.json` (excluding host-side DSP corpora: comfort noise synthesis and PCM splice audio output) in both Rust and JS, wires a prototype behind one host (`js/watch/src/sync.ts` or `rs/moq-watch`), and reports before/after LOC, bundle size, and runtime cost before committing to any cutover.
+
+Non-goals: cutting shipped `@moq/watch`, `rs/moq-watch`, `rs/moq-audio`, or `rs/moq-mux` over in this spike; changing published Rust or JS public APIs (`version.json` `phase = "additive"`); moving audio mixing or WebCodecs decode into Rattle; changing wire or catalog formats.
+
+## Plan
+
+Decided 2026-12-28 (maintainer, `/quest-plan` rewrite spike audit):
+
+- ✅ Plan as a time-boxed keep/drop evaluation spike in `0.23.x` rather than committing straight to a full multi-crate cutover epic (rejected: full cutover epic now; holding all rewrite spikes in `0.24`; pulling into `0.23` ahead of `0.23.0`).
+
+### Problem baseline (verified on `main`)
+
+Playout timing, arrival jitter estimation, AV presentation clock anchoring, hole-wait/stretch policy, and rendition cutover are currently maintained separately across five crates/packages:
+
+- Browser container estimator (`js/hang/src/`): `container/jitter.ts` (456 LOC, driven through `container/consumer.ts`).
+- Browser watch (`js/watch/src/`): `sync.ts` (1,360 LOC), `audio/buffer.ts` (746 LOC), `audio/decoder.ts` (1,602 LOC), `video/decoder.ts` (1,799 LOC), and `timeline.ts` (459 LOC).
+- Native shared estimator, clock, and export jitter (`rs/moq-mux/src/`): `estimate.rs` (676 LOC), `sync.rs` (869 LOC), and `jitter.rs` (3,090 LOC + 2,181 test LOC).
+- Native audio playout (`rs/moq-audio/src/`): `playout.rs` (1,317 LOC), `bus.rs` (3,281 LOC), `playback/driver.rs` (1,648 LOC), and `decode/consumer.rs` (1,680 LOC).
+- Native player (`rs/moq-watch/src/`): `media.rs` (1,776 LOC), `player.rs` (727 LOC), `playback.rs` (645 LOC), and `select.rs` (459 LOC).
+- Plus the 1,223-line normative IEEE-754 parity spec in `doc/concept/audio-jitter/SPEC.md`.
+
+Recent regressions keep repeating across these copies (`#14866` audio outage max-delay overshoot, `#14862` native quality switch stepping video backward, `#14852` adjacent audio groups after stall, `#14621` delayed audio rendition switching across three codebases, and `#14384` reverted TS recording over `jitter.rs`).
+
+### What to prototype and measure
+
+1. **Isolated sans-IO Rattle core (`rattle/playout_clock`, ~600-800 LOC):**
+   - Implement single-owner (`&mut self` + emitted action list) `#![never_panics]` `#![total]` state machines covering:
+     - The `doc/concept/audio-jitter/SPEC.md` arrival jitter estimator.
+     - Shared presentation clock + explicit `PlaybackMode` (`Live { delay, stretch, lookahead } | Dvr { start, speed } | Instant`) + bounded delay enforcement.
+     - Audio ring backpressure / hole-wait / stretch decision policy and monotonic rendition-switch cutover (`Decode`, `Drop`, `PadSilence`, `Stretch`, `Resync`, `SwitchAt`, `EmitState`).
+   - Prove in 64-bit Rattle MIR: `#![never_panics]`, `#![total]`, post-outage resume delay stays within configured `max` (preventing `#14866`), and rendition handoff never steps the presentation clock backward (preventing `#14862`).
+   - Document the proven-vs-tested trust boundary explicitly (64-bit MIR proven; `mir2rs`, `snek js`, host bindings, and `klaw` liveness checks tested).
+2. **Cross-language parity and host prototype:**
+   - Run all policy conformance corpora under `doc/concept/audio-jitter/**/*.json` (top-level estimator traces, `estimator/switch-during-join.json`, `clock/corpus.json`, and `stretch/decisions.json`) against both `mir2rs` (Rust) and `snek js` WasmGC (JS) outputs, comparing against the checked-in JSON vectors at the tolerances defined in `doc/concept/audio-jitter/SPEC.md` (`1e-6` ms for estimator targets; exact equality for stretch decisions and shifts; never importing the non-normative `reference.ts`). Comfort noise synthesis (`comfort/corpus.json`) and PCM splice DSP (`stretch/corpus.json`) stay in the host audio engines and are explicitly out of scope for the sans-IO policy core.
+   - **If `cutover-js.md` took the pure-TS contingency** (so no `snek js` WasmGC packaging pipeline exists in `rattle/` yet): do not build WasmGC packaging from scratch inside this spike; either park the JS half behind `snek js` availability or record a Rust-only verdict and file the JS evaluation as a follow-up.
+   - Prototype wiring the generated core behind one host (`js/watch/src/sync.ts` or `rs/moq-watch`) on the spike branch (never merging breaking API changes) to evaluate ergonomics, FFI/WasmGC call overhead per frame, and how cleanly `PlaybackMode` collapses existing reactive signals/config knobs.
+   - Evaluate whether `moq-mux/src/jitter.rs`'s export clock shares anything useful with this core or should remain a tiny separate recording/export pacer.
+3. **Keep/drop verdict and closeout:**
+   - Report before/after LOC estimate across `js/hang`, `js/watch`, `rs/moq-watch`, `rs/moq-audio`, and `rs/moq-mux`; gzipped WasmGC delta for `@moq/watch` (when `snek js` is available); per-frame CPU overhead; and proof coverage/runtime.
+   - Record a clear **keep** or **drop** verdict in the PR body. Do not merge prototype edits into shipped crates in this quest: land only the verdict (deleting this quest) and, on a **keep** verdict, file follow-up GitHub issue(s) for the Rust/JS cutovers and `SPEC.md` retirement.
+
+Public API: none (spike). Wire: none.
+
+## Related
+
+- [Redesign moq-net and moq-lite-08 in native Rattle for 0.23](/quest/0.23/moq-net-redesign/README.md) - establishes the `mir2rs` + `snek js` WasmGC pipeline and `rattle/` conventions this spike reuses
+- [Verify and fix live delayed audio rendition switching across watch and HLS](https://github.com/moq-dev/moq/pull/14891) - stays independent; concrete cross-codebase parity pain point this spike aims to unify
+- [Share one playback AudioContext, mixer AudioWorklet, and lock-free audio ring](/quest/0.23.x/browser-shared-audio-mixer.md) - complementary browser audio I/O fast path below the playout policy core
+- [Redesign HLS shared catalog history and decoupled TS recording export](/quest/0.23.x/hls-history-and-ts-recording.md) - separate recording pacer decoupling from `moq-mux/src/jitter.rs`
+
+## Hosts
+
+- linux - proving Rattle MIR with bwrap-free `snek` runs on Linux (`x86_64` or `aarch64`)
+- x86_64
+- aarch64

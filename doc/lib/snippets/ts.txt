@@ -8,6 +8,9 @@ declare const broadcast: import("@moq/net").Broadcast.Consumer;
 declare const frame: import("@moq/hang/container").Legacy.Frame;
 @@ doc/lib/js/net.md#2
 import * as Moq from "@moq/net";
+declare const url: URL, fingerprint: string;
+@@ doc/lib/js/net.md#3
+import * as Moq from "@moq/net";
 declare const group: Moq.Group.Producer, consumer: Moq.Group.Consumer, file: File;
 declare function save(chunk: Uint8Array): void;
 @@ doc/lib/js/publish.md#1
@@ -32,10 +35,16 @@ declare const form: HTMLFormElement;
 declare const input: HTMLInputElement;
 @@ doc/lib/js/watch.md#1
 declare const el: import("@moq/watch/element").default;
-declare function handler(): void;
+@@ doc/lib/js/watch.md#2
+declare const el: import("@moq/watch/element").default;
+@@ doc/lib/js/watch.md#3
+declare const connection: import("@moq/net").Connection, canvases: HTMLCanvasElement[];
 @@ doc/lib/js/watch.md#4
+declare const el: import("@moq/watch/element").default;
+declare function handler(): void;
+@@ doc/lib/js/watch.md#7
 declare const canvas: HTMLCanvasElement;
-@@ doc/lib/js/watch.md#5
+@@ doc/lib/js/watch.md#8
 import * as Watch from "@moq/watch";
 declare const player: Watch.Player;
 @@ doc/migrate/livekit.md#1
@@ -50,7 +59,7 @@ declare const player: Watch.Player;
 @@ js/auth/README.md#2
 declare const keyString: string;
 @@ js/auth/README.md#3
-declare const key: import("@moq/auth").Key, token: string;
+declare const keyString: string, token: string;
 @@ js/json/README.md#1
 declare const track: import("@moq/net").Track.Producer;
 @@ js/json/README.md#2

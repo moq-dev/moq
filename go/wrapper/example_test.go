@@ -85,7 +85,7 @@ func ExampleClient_Route() {
 	}
 	defer client.Close()
 
-	// Hidden until the catalog is filled; hold the route while it should stay announced.
+	// Hidden until the catalog is filled.
 	route, err := client.Route("me/mic", moq.RouteOptions{Hidden: true})
 	if err != nil {
 		log.Fatal(err)
@@ -139,11 +139,8 @@ func ExampleNewStableIdentity() {
 // Connect with pinned TLS material and read a stats snapshot.
 func ExampleClient_Session_stats() {
 	ctx := context.Background()
-	systemRoots := true
 	client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{
 		TLS: moq.ClientTLS{
-			Roots:        []string{"/etc/ssl/custom-ca.pem"},
-			SystemRoots:  &systemRoots,
 			Fingerprints: []string{"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
 		},
 	})
@@ -238,7 +235,10 @@ func ExampleServer_All() {
 		if err != nil {
 			continue
 		}
-		// Hold the session to keep the connection alive.
-		go func() { _ = session.Closed(ctx) }()
+		// Hold the session to keep the connection alive, disconnecting once ctx ends.
+		go func() {
+			defer session.Cancel(0)
+			_ = session.Closed(ctx)
+		}()
 	}
 }

@@ -1,0 +1,21 @@
+//! The live tail of a track: its newest groups, which one writer adds to and any number of readers follow.
+//!
+//! It does no IO and has no lock and no atomic: one owner has it by `&mut`, such as a worker, and each worker that has
+//! readers of the track has a copy of its own. What a reader has read is in a `Reader` and its `Cursor`s, which nobody
+//! else sees, so reading changes nothing here.
+//!
+//! - [`LiveTrack`](track::LiveTrack) has frames, whose bytes lie in a `StreamSlab` that all tracks of a worker share.
+//! - [`Timing`](timing::Timing) has only the times of the frames, for whoever wants to know how far a track got.
+//!
+//! Groups come in any order, up to a limit, and a group of the past never does: `FETCH` fills a cache, and not this.
+
+#![never_panics]
+#![total]
+
+pub mod body;
+pub mod frame;
+pub mod id;
+pub mod reader;
+pub mod ring;
+pub mod timing;
+pub mod track;

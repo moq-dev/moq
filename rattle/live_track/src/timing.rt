@@ -1,0 +1,232 @@
+//! When the frames of a track are, and nothing of what is in them, not even how large they are. It has readers, wakes and an
+//! end of its own, so whoever asks for the times of a track wakes neither its encoder nor its readers.
+
+use crate::body::Stamps;
+use crate::id::Id;
+use crate::reader::{Cursor, Next, Reader};
+use crate::ring::{End, Fate, Life, Refused, Ring, TrackEnd};
+use kio::clock::Instant;
+use std::collections::VecDeque;
+use std::time::Duration;
+use waiters::{Owed, Waiters};
+
+/// How much a track keeps: `groups * stamps` numbers.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub groups: u32,
+    /// How many frames' times a group has before the oldest go.
+    pub stamps: u32,
+}
+
+impl Limits {
+    /// A group has the times of an hour at 120 frames a second.
+    pub const DEFAULT: Limits = Limits { groups: 32, stamps: 432_000 };
+}
+
+/// What a reader of a group does next.
+#[derive(Clone, Copy)]
+pub enum Step {
+    /// A frame, and how many ticks after the group's key it is.
+    Frame { index: u64, delta: u64 },
+    End(End),
+    Skipped,
+    Evicted { first: Option<u64> },
+    Stale,
+    Pending,
+}
+
+#[derive(Drop)]
+pub struct Timing {
+    window: u32,
+    ring: Ring,
+    bodies: VecDeque<Stamps>,
+    waiters: Waiters,
+    ghost paired: { length bodies ≡ length ring.heads },
+}
+
+impl Timing {
+    pub fn new(limits: Limits) -> Timing
+        ensures { result.bodies ≡ [] }
+    {
+        Timing { window: limits.stamps, ring: Ring::new(limits.groups as usize), bodies: VecDeque::new(), waiters: Waiters::new() }
+    }
+
+    /// The newest group's key.
+    pub fn live_key(&self) -> Option<u64>
+        ensures some { (key : ℕ) → result ≡ Some key → specs.IsNewest key self.now.ring.heads }
+    {
+        self.ring.live_key()
+    }
+
+    /// Where readers wait for whatever comes next, in any group.
+    #[inline]
+    pub fn waiters(&mut self) -> &mut Waiters
+        ensures { (result.old ≡ self.old.waiters) × (self.new ≡ record self.old { waiters = result.new }) }
+    {
+        &mut self.waiters
+    }
+
+    /// A group came. The oldest one goes if there is no room.
+    pub fn open(&mut self, id: Id, first_frame: u64, now: Instant, woken: &mut Vec<Owed>) -> Result<(), Refused>
+        ensures wakes { specs.WakesTiming self.old woken.old result self.new woken.new }
+    {
+        self.place(id, first_frame, Fate::Open, now)?;
+        self.waiters.wake(woken);
+        Ok(())
+    }
+
+    fn place(&mut self, id: Id, first: u64, fate: Fate, now: Instant) -> Result<(), Refused>
+        ensures { specs.PlacedTiming self.old result self.new }
+    {
+        let place = self.ring.admit(id, now, fate)?;
+        if !place.evicts {
+            self.bodies.insert(place.index, Stamps::new(first, self.window));
+            return Ok(());
+        }
+        self.bodies.pop_front();
+        self.bodies.insert(place.index, Stamps::new(first, self.window));
+        Ok(())
+    }
+
+    /// The next frame of a group came, so many ticks after the group's key.
+    pub fn append(&mut self, key: u64, delta: u64, woken: &mut Vec<Owed>) -> Result<(), Refused>
+        ensures wakes { specs.WakesTiming self.old woken.old result self.new woken.new }
+    {
+        let at = self.writes(key)?;
+        self.bodies[at].push(delta);
+        self.waiters.wake(woken);
+        Ok(())
+    }
+
+    /// Where the next frame of this group goes.
+    fn writes(&self, key: u64) -> Result<usize, Refused>
+        ensures { (at : ℕ) → result ≡ Ok at → specs.WritesTiming key self.now at }
+    {
+        let Some(at) = self.ring.find(key) else { return Err(Refused::Missing) };
+        if self.ring.heads[at].fate != Fate::Open {
+            return Err(Refused::Closed);
+        }
+        if self.bodies[at].next() >= u64::MAX {
+            return Err(Refused::Full);
+        }
+        Ok(at)
+    }
+
+    /// No more frames come for a group.
+    pub fn end(&mut self, key: u64, end: End, woken: &mut Vec<Owed>) -> Result<(), Refused>
+        ensures wakes { specs.WakesTiming self.old woken.old result self.new woken.new }
+    {
+        let Some(at) = self.ring.find(key) else { return Err(Refused::Missing) };
+        if self.ring.heads[at].fate != Fate::Open {
+            return Err(Refused::Closed);
+        }
+        self.ring.settle(at, Fate::Ended(end));
+        self.waiters.wake(woken);
+        Ok(())
+    }
+
+    /// The publisher took a group back, unless it is complete. Each reader hears of it once, even one that had the group.
+    pub fn skip(&mut self, id: Id, now: Instant, woken: &mut Vec<Owed>) -> Result<(), Refused>
+        ensures wakes { specs.WakesTiming self.old woken.old result self.new woken.new }
+    {
+        let Some(at) = self.ring.find(id.key()) else {
+            self.place(id, 0, Fate::Skipped, now)?;
+            self.waiters.wake(woken);
+            return Ok(());
+        };
+        if self.ring.heads[at].fate.is_final() {
+            return Err(Refused::Closed);
+        }
+        if self.ring.next == u64::MAX {
+            return Err(Refused::Full);
+        }
+        self.bodies[at].clear();
+        self.ring.retract(at, id);
+        self.waiters.wake(woken);
+        Ok(())
+    }
+
+    /// The track is over: no group comes after this.
+    pub fn finish(&mut self, end: TrackEnd, woken: &mut Vec<Owed>) -> Result<(), Refused>
+        ensures wakes { specs.WakesTiming self.old woken.old result self.new woken.new }
+    {
+        if self.ring.life != Life::Live {
+            return Err(Refused::Ended);
+        }
+        self.ring.finish(Life::Ended(end));
+        self.waiters.wake(woken);
+        Ok(())
+    }
+
+    /// Lets go of all, once its owner has no use for it.
+    pub fn close(&mut self, woken: &mut Vec<Owed>)
+        ensures none { self.new.waiters.parked ≡ [] }
+        ensures woken { woken.new ≡ woken.old ++ specs.tasks self.old.waiters.parked }
+        ensures empty { self.new.bodies ≡ [] }
+    {
+        self.ring.finish(Life::Closed);
+        'bodies: while self.ring.len() > 0 {
+            self.evict();
+        }
+        self.waiters.wake(woken);
+    }
+
+    /// The oldest group goes.
+    fn evict(&mut self)
+        ensures heads { self.new.ring.heads ≡ drop 1 self.old.ring.heads }
+        ensures bodies { self.new.bodies ≡ drop 1 self.old.bodies }
+        ensures same { self.new.waiters ≡ self.old.waiters }
+    {
+        self.ring.evict();
+        self.bodies.pop_front();
+    }
+
+    /// A reader's next group.
+    pub fn next_group(&self, reader: &mut Reader, now: Instant) -> Next
+        ensures { specs.Steps self.now.ring reader.old result reader.new }
+    {
+        reader.step(&self.ring, now)
+    }
+
+    /// The next frame of a group.
+    pub fn next_frame(&self, cursor: &mut Cursor, now: Instant, max_delay: Option<Duration>) -> Step
+        ensures { specs.ReadTiming self.now cursor.old result cursor.new }
+    {
+        let Some(at) = self.ring.find(cursor.key) else {
+            if self.ring.is_gone(cursor.key) {
+                return Step::Evicted { first: None };
+            }
+            return Step::Pending;
+        };
+        let fate = self.ring.heads[at].fate;
+        if fate == Fate::Skipped {
+            return Step::Skipped;
+        }
+        let body = &self.bodies[at];
+        let is_done = cursor.frame >= body.next();
+        if is_done {
+            if let Fate::Ended(end) = fate {
+                return Step::End(end);
+            }
+        }
+        if self.ring.is_stale(at, now, max_delay) {
+            return Step::Stale;
+        }
+        if is_done {
+            return Step::Pending;
+        }
+        let index = cursor.frame;
+        match body.get(index) {
+            Some(delta) => {
+                cursor.frame = index + 1;
+                Step::Frame { index, delta }
+            }
+            None => Step::Evicted { first: Some(body.first()) },
+        }
+    }
+
+    /// From when on a reader that waits so long at most no longer wants this group, if a later one came.
+    pub fn stale_at(&self, key: u64, max_delay: Duration) -> Option<Instant> {
+        self.ring.stale_at(key, max_delay)
+    }
+}

@@ -138,7 +138,7 @@ function world({
 			dial.server.catch(() => {});
 		},
 		reload(props: ReloadProps = {}): Reload {
-			const reload = new Reload({ url, websocket: { enabled: false }, ...props });
+			const reload = new Reload({ url, websocket: false, ...props });
 			loops.push(reload);
 			return reload;
 		},
@@ -567,6 +567,25 @@ test("a GOAWAY redirect wins over a finished Announce Stream", async () => {
 	expect([net.dials[1]?.url.port, reload.redirect.peek()?.port]).toEqual(["4444", "4444"]);
 });
 
+test("caller URL jwt is refused, while a GOAWAY redirect jwt is accepted with tokens", async () => {
+	using net = world();
+	expect(
+		() =>
+			new Reload({
+				url: new URL("https://relay.example/room?jwt="),
+				websocket: false,
+				tokens: ["configured"],
+			}),
+	).toThrow(TypeError);
+
+	const reload = net.reload({ tokens: ["configured"] });
+	await net.until(() => reload.status.peek() === "connected");
+	await net.clock.advance(ms(1_000));
+	await sendGoaway(defined(net.dials[0]?.quic), "https://relay.example:4444/room?jwt=fresh");
+	await net.until(() => net.dials.length === 2);
+	expect(net.dials[1]?.url.href).toBe("https://relay.example:4444/room?jwt=fresh");
+});
+
 // A session lingering after its relay finished announcing delivers only for the configured URL.
 for (const [name, leave] of [
 	["a new URL", (reload: Reload) => reload.url.set(new URL("https://other.example/"))],
@@ -727,6 +746,27 @@ test("network interface changes hand over a live session, while transport metric
 	expect(await net.until(() => net.dials[0]?.closed === true)).toBe(0);
 	expect(reload.status.peek()).toBe("connected");
 	expect(net.dials).toHaveLength(2);
+});
+
+test("redial restarts a hanging dial and wakes backoff without extending the retry window", async () => {
+	using net = world({ answer: (dial) => (dial === 1 ? "serve" : "hang") });
+	const reload = net.reload({ backoff: constant(10_000, ms(400)) });
+	await net.until(() => net.dials.length === 1);
+	reload.retry();
+	await net.clock.advance(Duration.ZERO);
+	expect(net.dials).toHaveLength(1);
+	reload.redial();
+	expect(await net.until(() => reload.status.peek() === "connected")).toBe(0);
+	expect(net.dials[0]?.closed).toBe(true);
+
+	await net.drop(reload);
+	await net.clock.advance(ms(100));
+	reload.redial();
+	expect(await net.until(() => net.dials.length === 3)).toBe(0);
+	await net.clock.advance(ms(300));
+	reload.redial();
+	await net.clock.advance(Duration.ZERO);
+	expect(net.dials).toHaveLength(3);
 });
 
 test("network interface changes restart a dial and wake a retry backoff", async () => {
@@ -903,18 +943,10 @@ test("page: closing removes every listener", () => {
 		};
 	}
 	const reload = net.reload({ enabled: false });
-	const expected = [
-		"pagehide",
-		"pageshow",
-		"unload",
-		"online",
-		"offline",
-		"freeze",
-		"resume",
-		"visibilitychange",
-		"change",
-	];
+	const expected = ["pagehide", "pageshow", "online", "offline", "freeze", "resume", "visibilitychange", "change"];
 	expect(types).toEqual(expect.arrayContaining(expected));
+	// Chromium can forbid `unload` by permissions policy, and logs an error when it does. `pagehide` covers it.
+	expect(types).not.toContain("unload");
 	expect(signals.every((signal) => signal?.aborted === false)).toBe(true);
 	reload.close();
 	expect(signals.every((signal) => signal?.aborted === true)).toBe(true);
@@ -960,6 +992,29 @@ test("a WebSocket fallback returns to WebTransport once it is reachable", async 
 	expect([net.dials.length - blocked, sockets.length]).toEqual([1, 1]);
 	expect(await (await sockets[0]?.session)?.draining).toEqual({ uri: "" });
 	expect(statuses).not.toContain("disconnected");
+});
+
+// A probe is a new dial, so tokens set since can't join the caller URL's jwt on it. The session serves on.
+test("tokens set beside a caller URL jwt skip the WebSocket fallback's probes", async () => {
+	using net = world({ answer: () => "refuse" });
+	serveWebSocket(net);
+	const reload = net.reload({
+		url: new URL("https://jwt-fallback.example/?jwt=caller"),
+		versions: [Lite.ALPN_06],
+		websocket: {},
+		backoff: { initial: Duration.ZERO },
+	});
+	const transport = () => reload.established.peek()?.transport;
+	await net.until(() => transport() === "websocket");
+	const blocked = net.dials.length;
+	net.answer = () => "serve";
+	reload.tokens.set(["configured"]);
+	for (let i = 0; i < 80; i++) await net.clock.advance(ms(1_000));
+	expect([net.dials.length, transport(), reload.error.peek()]).toEqual([blocked, "websocket", undefined]);
+
+	reload.tokens.set([]);
+	for (let i = 0; i < 80 && transport() !== "webtransport"; i++) await net.clock.advance(ms(1_000));
+	expect(transport()).toBe("webtransport");
 });
 
 // The fallback's peer may redirect while it drains, which the loop follows once nothing else serves.
@@ -1023,7 +1078,7 @@ for (const scheme of ["ws", "wss"]) {
 		using net = world();
 		const tokens = net.own(new Dials());
 		const requests = spyOn(tokens, "request");
-		const reload = net.reload({ url: target, websocket: { enabled: false }, tokens });
+		const reload = net.reload({ url: target, websocket: false, tokens });
 		await net.clock.advance(Duration.ZERO);
 		expect(reload.error.peek()?.message).toContain("WebSocket is disabled");
 		expect(requests).not.toHaveBeenCalled();
@@ -1033,7 +1088,7 @@ for (const scheme of ["ws", "wss"]) {
 
 test("a redirect to a disabled WebSocket returns to the configured HTTPS relay", async () => {
 	using net = world();
-	const reload = net.reload({ websocket: { enabled: false }, backoff: constant(200) });
+	const reload = net.reload({ websocket: false, backoff: constant(200) });
 	await net.until(() => reload.status.peek() === "connected");
 	await net.clock.advance(ms(1_000));
 	await sendGoaway(defined(net.dials[0]?.quic), "wss://relay.example:4444/room");
@@ -1050,7 +1105,7 @@ for (const scheme of ["https", "ws", "wss"]) {
 		const reload = net.reload({
 			url: new URL(`${scheme}://relay.example/room`),
 			versions: [Lite.ALPN_06],
-			webtransport: scheme === "https" ? { enabled: false } : undefined,
+			webtransport: scheme === "https" ? false : undefined,
 			websocket: {},
 			backoff: { initial: ms(4_000) },
 		});

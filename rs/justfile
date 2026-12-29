@@ -150,7 +150,7 @@ macos-test:
     # and encodes AAC that round-trips through it and symphonia.
     run just rs test -p moq-audio --lib -E 'test(/^decode::/) | test(/^encode::backend::audiotoolbox::/) | test(/^audiotoolbox::/)'
     run just rs test -p moq-video --no-default-features -E 'test(encode::backend::videotoolbox::tests)'
-    # With the bindings' OpenH264 fallback in, automatic selection still opens VideoToolbox,
+    # With the bindings' OpenH264 encoder in, automatic selection still opens VideoToolbox,
     # and VideoToolbox and every other decoder return pictures in presentation order.
     run just rs test -p moq-video --no-default-features --features openh264 \
         -E 'test(=decode::decoder::tests::auto_prefers_hardware_over_openh264) | test(=decode::decoder::tests::videotoolbox_streams_come_out_as_they_decode) | test(/^decode::backend::videotoolbox::/) | test(=decode::conformance::b_frames_come_out_in_presentation_order)'
@@ -174,7 +174,7 @@ capture-test *args:
     just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/filter "$@"
 
 # moq-net's `fuzz` module alone, as the fuzz harness needs it: every other build
-# unifies `test-support` back in, which hides a call into a test-only door.
+# unifies `_test` back in, which hides a call into a test-only door.
 # Nightly's `features` runs it.
 net-fuzz:
     CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-net --features _fuzz --lib
@@ -200,7 +200,7 @@ media-defaults:
 # the refusals search it, so a missing or failing tool fails the recipe.
 [positional-arguments]
 android *args:
-    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 clippy --locked -p moq-video --all-targets "$@" -- -D warnings
+    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 clippy --locked -p moq-video --all-targets --features mediacodec "$@" -- -D warnings
     bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 -o target/android-jni build-ffi "$@"
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q __android_log_
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q AMediaCodec_createEncoderByType
@@ -288,8 +288,9 @@ features *shards:
             crates)
                 run bash sh/local.sh cargo check --locked --workspace --all-targets --no-default-features
                 run bash sh/local.sh cargo check --locked -p moq-cli --no-default-features
-                # The gate's test build turns `play` on, so only this runs the terminal player a release ships.
-                run just rs test -p moq-cli -E 'test(/^integration::testsrc::/) | test(/^play::args::/)'
+                # The shared gate test build leaves `play` out to avoid linking the graphics stack into
+                # every test binary. The selected test action runs this dedicated player lane too.
+                run just rs test -p moq-cli --features play,openh264 -E 'test(/^integration::testsrc::/) | test(/^play::args::/)'
                 run just rs test -p moq-cli --no-default-features --features capture -E 'test(a_captured_window_is_picked_or_named)'
                 run just rs test -p moq-cli --no-default-features --features capture,pipewire -E 'test(a_captured_window_is_picked_or_named)'
                 run bash sh/local.sh cargo check --locked -p moq-hls -p moq-rtmp -p moq-webrtc --no-default-features --all-targets
@@ -327,8 +328,7 @@ quic-features *args:
     }
     run dependencies
     run bash sh/local.sh cargo clippy --locked -p kuic "${targets[@]}" --no-default-features -- -D warnings
-    # The tests' self dev-dependency turns `_quiesce` and `_multipath` on, so check the library
-    # without them too.
+    # The tests' self dev-dependency turns `_quiesce` on, so check the library without it too.
     run bash sh/local.sh cargo clippy --locked -p kuic --lib --no-default-features -- -D warnings
     finish
 
@@ -389,7 +389,7 @@ fast crate filter="":
     #!/usr/bin/env bash
     set -euo pipefail
     source sh/jq.sh
-    workspace_features='moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback moq-audio/filter moq-cli/capture moq-cli/transcode moq-cli/play moq-cli/openh264 moq-relay/test-support'
+    workspace_features=$(<sh/rs/test-features.txt)
     metadata=$(cargo metadata --locked --format-version 1 --no-deps)
     package=$(jq --binary -r --arg name "{{ crate }}" '.packages[] | select(.name == $name and .source == null) | .id' <<<"$metadata" | head -n1)
     [[ -n "$package" ]] || { echo "unknown workspace crate: {{ crate }}" >&2; exit 2; }
@@ -462,14 +462,15 @@ nvidia-affected base:
     sh/rs/select.sh nvidia "$changed"
 
 # The shells' tests end before any audio plays, so the speaker never opens, and open
-# no window or terminal, so this needs no speaker or display. Only the
-# binary's own tests: the `integration::` process tests spawn verbs `play`
-# leaves alone, and the default pass already runs them.
+# no window or terminal, so this needs no speaker or display. The merge-gate test
+# action runs this lane after its shared build when `moq-cli` is selected.
 
 # Test moq-cli's `play` feature, which default features leave out.
 [positional-arguments]
 play *args:
     CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked -p moq-cli --features play,openh264 --bins -E 'not test(/^integration::/)' "$@"
+    just rs test -p moq-cli --features play,openh264 --bins -E 'test(/^integration::testsrc::/)' "$@"
+    just rs test -p moq-video --features render --lib -E 'test(/^render::/) | test(/^output::/)' "$@"
 
 # Compile and run the `/// ```` examples, which nextest skips.
 [positional-arguments]

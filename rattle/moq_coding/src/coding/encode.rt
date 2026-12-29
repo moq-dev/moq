@@ -1,0 +1,184 @@
+//! Writing the primitives of the wire.
+//!
+//! A clause `wrote` says which bytes each writer appends, and `fits` that a reader can take them back.
+
+use super::{EncodeError, Form, varint};
+
+/// Appends wire primitives to a byte buffer.
+///
+/// The buffer grows as needed, so only a value the wire cannot express fails. moq-net's borrows its buffer. This one
+/// owns it, and [`finish`](Encoder::finish) gives it back.
+#[derive(Debug, Drop)]
+pub struct Encoder {
+    buf: Vec<u8>,
+    form: Form,
+}
+
+/// Where a body starts, whose size comes before it. [`Encoder::fill`] and [`Encoder::fill_u16`] write that.
+///
+/// It is linear, so that no body goes without its size.
+pub struct Prefix {
+    body: usize,
+}
+
+impl Encoder {
+    /// Appends to `buf`, with varints in the given form.
+    pub fn new(buf: Vec<u8>, form: Form) -> Encoder
+        ensures { (result.buf ≡ buf) × (result.form ≡ form) }
+    {
+        Encoder { buf, form }
+    }
+
+    /// Everything that was written, after what the buffer had.
+    pub fn finish(self) -> Vec<u8>
+        ensures { result ≡ self.buf }
+    {
+        self.buf
+    }
+
+    /// The varint form this encoder writes.
+    pub fn form(&self) -> Form
+        ensures { result ≡ self.now.form }
+    {
+        self.form
+    }
+
+    /// Writes raw bytes.
+    pub fn slice(&mut self, bytes: &[u8])
+        ensures wrote { specs.Wrote self bytes.now }
+    {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Writes a single byte.
+    pub fn u8(&mut self, value: u8)
+        ensures wrote { specs.Wrote self [ value ] }
+    {
+        self.buf.push(value);
+    }
+
+    /// Writes a big-endian `u16`.
+    pub fn u16(&mut self, value: u16)
+        ensures wrote { specs.Wrote self (specs.two_bytes value) }
+    {
+        self.buf.extend_from_slice(&[(value / 0x100) as u8, (value % 0x100) as u8]);
+    }
+
+    /// Writes a bool as a 0 or 1 byte.
+    pub fn bool(&mut self, value: bool)
+        ensures wrote { specs.Wrote self [ specs.flag value ] }
+    {
+        self.buf.push(if value { 1 } else { 0 });
+    }
+
+    /// Writes a varint, or fails with [`EncodeError::BoundsExceeded`] if the form cannot carry it.
+    pub fn varint(&mut self, value: u64) -> Result<(), EncodeError>
+        ensures wrote { specs.Encoded self result (specs.varint self.old.form value) }
+        ensures fits { result ≡ Ok tt → specs.Fits self.old.form value }
+    {
+        match varint::write(value, self.form, &mut self.buf) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(EncodeError::BoundsExceeded),
+        }
+    }
+
+    /// Writes a varint, if there is one.
+    pub fn varint_if(&mut self, value: Option<u64>) -> Result<(), EncodeError>
+        ensures wrote { specs.Encoded self result (specs.optional self.old.form value) }
+        ensures fits { result ≡ Ok tt → specs.OptionFits self.old.form value }
+    {
+        match value {
+            Some(value) => self.varint(value),
+            None => Ok(()),
+        }
+    }
+
+    /// Writes an optional varint: `None` as 0, and `Some(n)` as `n + 1`.
+    pub fn varint_opt(&mut self, value: Option<u64>) -> Result<(), EncodeError>
+        ensures wrote { specs.Encoded self result (specs.varint self.old.form (specs.from_option value)) }
+        ensures fits { result ≡ Ok tt → specs.Fits self.old.form (specs.from_option value) }
+    {
+        match value {
+            Some(u64::MAX) => Err(EncodeError::TooLarge),
+            Some(value) => self.varint(value + 1),
+            None => self.varint(0),
+        }
+    }
+
+    /// Writes a varint length, then the raw bytes.
+    pub fn bytes(&mut self, bytes: &[u8]) -> Result<(), EncodeError>
+        ensures wrote { specs.Encoded self result (specs.prefixed self.old.form bytes.now) }
+        ensures fits { result ≡ Ok tt → specs.Fits self.old.form (length bytes.now) }
+    {
+        self.varint(bytes.len() as u64)?;
+        self.slice(bytes);
+        Ok(())
+    }
+
+    /// Writes a varint length, then the UTF-8 bytes.
+    pub fn string(&mut self, text: &str) -> Result<(), EncodeError>
+        ensures wrote { specs.Encoded self result (specs.prefixed self.old.form text.now) }
+        ensures fits { result ≡ Ok tt → specs.IsText self.old.form text.now }
+    {
+        self.bytes(text.as_bytes())
+    }
+
+    /// Starts a body, whose size will come before it.
+    pub fn prefix(&self) -> Prefix
+        ensures { result.body ≡ length self.now.buf }
+    {
+        Prefix { body: self.buf.len() }
+    }
+
+    /// The number of bytes written since `prefix`.
+    pub fn since(&self, prefix: &Prefix) -> usize
+        requires { prefix.now.body ≤ length self.now.buf }
+        ensures { result ≡ length self.now.buf - prefix.now.body }
+    {
+        self.buf.len() - prefix.body
+    }
+
+    /// Drops everything written since `prefix`.
+    pub fn discard(&mut self, prefix: Prefix)
+        ensures { self.new.buf ≡ take prefix.body self.old.buf }
+        ensures form { self.new.form ≡ self.old.form }
+    {
+        let Prefix { body } = prefix;
+        self.buf.truncate(body);
+    }
+
+    /// Writes the size of everything since `prefix` before it, as a varint.
+    pub fn fill(&mut self, prefix: Prefix) -> Result<(), EncodeError>
+        requires { prefix.body ≤ length self.old.buf }
+        ensures form { self.new.form ≡ self.old.form }
+        ensures kept { prefix.body ≤ length self.new.buf }
+        ensures wrote {
+            (front body : List ℕ) → self.old.buf ≡ front ++ body → length front ≡ prefix.body → result ≡ Ok tt
+            → (self.new.buf ≡ front ++ specs.prefixed self.old.form body) × specs.Fits self.old.form (length body)
+        }
+    {
+        let Prefix { body } = prefix;
+        let end = self.buf.len();
+        self.varint((end - body) as u64)?;
+        let size = self.buf.len() - end;
+        self.buf.split_at_mut(body).1.rotate_right(size);
+        Ok(())
+    }
+
+    /// Writes the size of everything since `prefix` before it, as a big-endian `u16`.
+    pub fn fill_u16(&mut self, prefix: Prefix) -> Result<(), EncodeError>
+        requires { prefix.body ≤ length self.old.buf }
+        ensures form { self.new.form ≡ self.old.form }
+        ensures kept { prefix.body ≤ length self.new.buf }
+        ensures wrote {
+            (front body : List ℕ) → self.old.buf ≡ front ++ body → length front ≡ prefix.body → result ≡ Ok tt
+            → (self.new.buf ≡ front ++ (specs.two_bytes (length body) ++ body)) × (length body < 0x10000)
+        }
+    {
+        let Prefix { body } = prefix;
+        let Ok(size) = u16::try_from(self.buf.len() - body) else { return Err(EncodeError::TooLarge) };
+        self.u16(size);
+        self.buf.split_at_mut(body).1.rotate_right(2);
+        Ok(())
+    }
+}

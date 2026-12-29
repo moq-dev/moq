@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.rangemap.crate.needs use
+    one_sided-at_or_after-returns-clause-found-goal, one_sided-at_or_before-returns-clause-found-goal,
+    one_sided-before_mut-returns-clause-found-goal, one_sided-before_mut-returns-clause-lends-goal
+from Rattle.rangemap.specs.Lemmas.OneSided use
+    lends_one, one_sided, was_valid, yields_after, yields_before, yields_below
+from Rattle.std.contracts use collections-btree_map-BTreeMap-kept_invariants-Hidden, collections-btree_map-BTreeMap-read-Hidden
+
+pub mod Queries
+pub mod Runs
+
+pub ruleset default_tactic = (auto, one_sided)
+
+mod _ {𝓁} ⦃the-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    ⦃the-kept : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄ where
+  pub one_sided-at_or_before-returns-clause-found : one_sided-at_or_before-returns-clause-found-goal {𝓁}
+  one_sided-at_or_before-returns-clause-found generics known =
+      yields_before generics.K-Ord.total _ _ _ _ _ known.range.ensures.valid known.range.ensures.all
+        known.next_back.ensures.value.lower
+
+  pub one_sided-at_or_after-returns-clause-found : one_sided-at_or_after-returns-clause-found-goal {𝓁}
+  one_sided-at_or_after-returns-clause-found generics known =
+      yields_after generics.K-Ord.total _ _ _ _ _ known.range.ensures.valid known.range.ensures.all
+        known.next.ensures.value.lower
+
+  pub one_sided-before_mut-returns-clause-found : one_sided-before_mut-returns-clause-found-goal {𝓁}
+  one_sided-before_mut-returns-clause-found generics known =
+      let ranged = known.range_mut.ensures in
+      yields_below generics.K-Ord.total _ known.args.map known.range_mut.result known.next_back.result
+        known.borrow-next_back.new (was_valid _ ranged.keys ranged.valid) ranged.lends known.next_back.ensures.value.lower
+
+  pub one_sided-before_mut-returns-clause-lends : one_sided-before_mut-returns-clause-lends-goal {𝓁}
+  one_sided-before_mut-returns-clause-lends generics known =
+      let ranged = known.range_mut.ensures in
+      lends_one generics.K-Ord.total _ known.args.map known.range_mut.result known.next_back.result
+        known.borrow-next_back.new (was_valid _ ranged.keys ranged.valid) ranged.valid ranged.lends
+        known.next_back.ensures.value.lower known.drop-value.lower

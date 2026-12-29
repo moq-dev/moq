@@ -475,6 +475,8 @@ fn protocol_of_net(err: &moq_net::Error) -> Option<moq_protocol_error> {
 		moq_net::Error::Transport(_) => None,
 		moq_net::Error::Session(err) => Some(from_session(err)),
 		moq_net::Error::Stream(err) => Some(from_stream(err)),
+		// A local write's own refusal, reported as the code a peer's frame would get.
+		moq_net::Error::Timestamp(_) => Some(from_stream(&moq_net::StreamError::from(err))),
 		_ => None,
 	}
 }
@@ -632,6 +634,25 @@ mod tests {
 			super::Error::Mux(moq_mux::Error::Hang(hang)).code(),
 			super::MOQ_ERROR_UNSUPPORTED_CATALOG
 		);
+	}
+
+	/// A local write's refused timestamp keeps the kind C callers match.
+	#[test]
+	fn a_refused_timestamp_keeps_its_protocol_kind() {
+		use super::{Error, moq_error_scope, moq_protocol_kind};
+
+		for err in [
+			moq_net::Error::from(moq_net::TimestampError::Untimed),
+			moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+		] {
+			let protocol = Error::from(err).protocol().expect("a protocol error");
+			assert_eq!(protocol.scope, moq_error_scope::MOQ_ERROR_SCOPE_STREAM as u32);
+			assert_eq!(protocol.code, moq_net::StreamError::TimestampMismatch.to_code());
+			assert_eq!(
+				protocol.kind,
+				moq_protocol_kind::MOQ_PROTOCOL_KIND_TIMESTAMP_MISMATCH as u32
+			);
+		}
 	}
 
 	#[test]

@@ -130,13 +130,13 @@ async fn activity_without_metering() {
 async fn scenario(metered: bool) {
 	moq_tokio::crypto::install_default();
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	// On this test's one thread, so a stats sample polled once is still unanswered.
 	config.runtime.workers = moq_relay::runtime::Workers::Shared;
 	config.stats.mode = metered.then_some(moq_relay::stats::Mode::Full);
-	config.stats.registry = config.stats.registry.with_tracks(true);
-	let mut relay = Relay::load(config).await.unwrap().with_signals(false);
+	let relay = Relay::builder(config).with_stats_registry(moq_net::stats::Config::default().with_tracks(true));
+	let mut relay = relay.load().await.unwrap().with_signals(false);
 	let url = format!("moql://{}/alias", relay.quic_addr().unwrap()).parse().unwrap();
 	let mut handle = relay.activity();
 	let mut slow = handle.clone();
@@ -336,8 +336,8 @@ async fn directly_supervised_publishers_sharing_a_node() {
 	let _clock = crate::manual();
 	moq_tokio::crypto::install_default();
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	let mut relay = Relay::load(config).await.unwrap().with_signals(false);
 	let mut handle = relay.activity();
 	let mut admissions = relay.admissions().unwrap();

@@ -100,7 +100,7 @@ async fn a_websocket_fallback_upgrades_to_quic() {
 			.with_subscriber(subscriber.clone());
 		let url: url::Url = format!("http://{addr}").parse().unwrap();
 		let connection = client.connect(url).await.unwrap();
-		assert_eq!(connection.transport(), Some(Transport::WebSocket));
+		assert_eq!(connection.live().unwrap().transport, Transport::WebSocket);
 
 		let broadcast = subscriber.consume().follow("test", None).unwrap().available().await;
 		let mut video = broadcast
@@ -120,12 +120,13 @@ async fn a_websocket_fallback_upgrades_to_quic() {
 
 		// Before the QUIC session exists, whose idle timeout this would otherwise reach.
 		let monitor = connection.monitor();
-		let mut state = monitor.state();
+		let mut watch = monitor.lifecycle();
+		let mut state = watch.current();
 		assert_eq!(state.connects, 1);
 		clock.advance(PROBE).unwrap();
 		run(clock);
 		while state.connects == 1 {
-			state = monitor.lifecycle_changed(state.lifecycle_revision).await.unwrap();
+			state = watch.changed().await.unwrap();
 		}
 		assert!(
 			matches!(

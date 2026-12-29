@@ -1329,10 +1329,7 @@ impl Subscriber {
 		};
 		let datagram = crate::datagram::Datagram::new(timestamp, dg.payload);
 		// Lite-05/06 name a sequence, which a hop to a peer of those versions sends again.
-		match dg.sequence {
-			Some(sequence) => producer.write_wire(datagram, sequence)?,
-			None => producer.write(datagram)?,
-		}
+		producer.write_received(datagram, dg.sequence)?;
 		Ok(None)
 	}
 

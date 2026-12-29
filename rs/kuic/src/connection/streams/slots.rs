@@ -4,7 +4,7 @@ use bytes::Bytes;
 use klaw::{Disabled, Machine};
 
 use super::*;
-use crate::connection::{stats::FrameStats, waits::Counter};
+use crate::connection::{stats::FrameCounters, waits::Counter};
 use crate::{Side, VarInt, transport_parameters::TransportParameters};
 
 const BI: usize = Dir::Bi as usize;
@@ -64,7 +64,7 @@ fn reset(state: &mut StreamsState, pending: &mut Retransmits, id: StreamId) {
 /// Write a packet of the control frames owed.
 fn packet(state: &mut StreamsState, pending: &mut Retransmits) -> ThinRetransmits {
 	let mut sent = ThinRetransmits::default();
-	state.write_control_frames(&mut Vec::new(), pending, &mut sent, &mut FrameStats::default(), 1200);
+	state.write_control_frames(&mut Vec::new(), pending, &mut sent, &mut FrameCounters::default(), 1200);
 	sent
 }
 

@@ -59,7 +59,7 @@ run cargo nextest run --locked -p moq-video --no-default-features --features kod
 
 # Build each capture API in isolation, including the legacy umbrella feature.
 for feature in capture-camera capture-screen capture; do
-    run cargo nextest run --locked -p moq-video --no-default-features --features "$feature" --test capture
+    run cargo nextest run --locked -p moq-video --no-default-features --features "$feature" --test integration -E 'test(/^capture::/)'
 done
 camera=$(tree -p moq-video --no-default-features --features capture-camera)
 screen=$(tree -p moq-video --no-default-features --features capture-screen)
@@ -93,9 +93,12 @@ for target in aarch64-apple-darwin aarch64-apple-ios; do
     done
 done
 
-# The Vulkan Video shader compiler stays out of default builds.
+# Hardware codecs and the Vulkan Video shader compiler stay out of default
+# builds. Each native backend is selected explicitly below.
 defaults=$(tree -p moq-video)
-forbid_crate "$defaults" naga "moq-video defaults"
+for crate in kodecs-nvenc kodecs-v4l kodecs-vaapi naga; do
+    forbid_crate "$defaults" "$crate" "moq-video defaults"
+done
 if [[ $(uname -s) == Linux ]]; then
     run cargo nextest run --locked -p moq-video --no-default-features --features vulkan-video -E 'test(/::vulkan::codec::/)'
 fi
@@ -154,6 +157,11 @@ for crate in openh264 openh264-sys2 wgpu; do
     forbid_crate "$transcode_native" "$crate" "moq-transcode native-only"
 done
 
+transcode_defaults=$(tree -p moq-transcode)
+for crate in kodecs-nvenc kodecs-v4l kodecs-vaapi; do
+    forbid_crate "$transcode_defaults" "$crate" "moq-transcode defaults"
+done
+
 check -p moq-watch --no-default-features
 watch_minimal=$(tree -p moq-watch --no-default-features)
 for crate in openh264 openh264-sys2 wgpu cpal kodecs-nvenc; do
@@ -173,6 +181,16 @@ forbid_crate "$audio_host" cpal "moq-audio host-only"
 if ((all)); then check -p moq-audio --no-default-features --features capture,pipewire; fi
 audio_capture=$(tree -p moq-audio --no-default-features --features capture,pipewire)
 require_crate "$audio_capture" cpal "moq-audio PipeWire capture"
+
+# A WebRTC embedder can supply its own HTTP handlers and bind a dedicated UDP port.
+webrtc_minimal=$(tree -p moq-webrtc --no-default-features)
+for crate in moq-tokio kuic reqwest axum; do
+    forbid_crate "$webrtc_minimal" "$crate" "moq-webrtc minimal"
+done
+webrtc_client=$(tree -p moq-webrtc --no-default-features --features client)
+for crate in moq-tokio kuic; do
+    forbid_crate "$webrtc_client" "$crate" "moq-webrtc client"
+done
 
 finish
 echo "media features: dependency contracts ok"

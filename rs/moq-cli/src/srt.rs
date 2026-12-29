@@ -129,8 +129,8 @@ pub struct ImportArgs {
 	pub program: Option<TsProgram>,
 
 	/// Carry the entire MPEG-TS multiplex verbatim on one track.
-	#[usage(long, conflicts = "--program")]
-	pub passthrough: bool,
+	#[usage(long, conflicts = "--program", value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub passthrough: Option<bool>,
 }
 
 /// SRT export args: the endpoint, plus how a broadcast ending or being replaced is followed.
@@ -149,12 +149,12 @@ pub struct ExportArgs {
 
 	/// Follow another publisher identity that replaces the broadcast, as a full program switch
 	/// on the same SRT connection.
-	#[usage(long)]
-	pub stitch: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub stitch: Option<bool>,
 
 	/// Send the original multiplex from a passthrough track without remuxing.
-	#[usage(long)]
-	pub passthrough: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub passthrough: Option<bool>,
 }
 
 impl ImportArgs {
@@ -221,7 +221,7 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportA
 			import.ingest = ingest;
 			import.encryption = encryption;
 			import.mode = ImportMode::Semantic(program);
-			if args.passthrough {
+			if args.passthrough.unwrap_or_default() {
 				import.mode = ImportMode::Passthrough;
 			}
 			if let Err(err) = publish.accept(import).await {
@@ -250,7 +250,7 @@ pub async fn listen_export(
 	let mut server = Server::bind(addr, config(args.endpoint.latency.into()))
 		.await
 		.with_context(|| format!("failed to bind SRT listener at {addr}"))?;
-	let (follow, stitch) = (args.follow.into(), args.stitch);
+	let (follow, stitch) = (args.follow.into(), args.stitch.unwrap_or_default());
 	tracing::info!(addr = %server.local_addr(), %name, "SRT listening (export)");
 	notify_ready();
 
@@ -263,7 +263,7 @@ pub async fn listen_export(
 			export.follow = follow;
 			export.stitch = stitch;
 			export.encryption = encryption;
-			export.passthrough = args.passthrough;
+			export.passthrough = args.passthrough.unwrap_or_default();
 			if let Err(err) = play.accept(export).await {
 				tracing::warn!(%name, %err, "SRT request ended with error");
 			}
@@ -288,7 +288,7 @@ pub async fn connect_import(target: ImportTarget, url: Url, args: ImportArgs) ->
 	let mut import = Import::new(&target.origin, name);
 	import.ingest = target.ingest;
 	import.mode = ImportMode::Semantic(args.program());
-	if args.passthrough {
+	if args.passthrough.unwrap_or_default() {
 		import.mode = ImportMode::Passthrough;
 	}
 	import.encryption = args.endpoint.encryption();
@@ -310,8 +310,8 @@ pub async fn connect_export(
 	let client = moq_srt::Client::new(addr, resource, config(args.endpoint.latency.into()))?;
 	let mut export = Export::new(&origin, name);
 	export.follow = args.follow.into();
-	export.stitch = args.stitch;
-	export.passthrough = args.passthrough;
+	export.stitch = args.stitch.unwrap_or_default();
+	export.passthrough = args.passthrough.unwrap_or_default();
 	export.encryption = args.endpoint.encryption();
 	Ok(client.publish(export).await?)
 }

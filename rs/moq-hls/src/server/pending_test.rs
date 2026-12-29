@@ -15,7 +15,7 @@ const NAME: &str = "live/show";
 async fn cold_requests_share_the_resolution_but_not_their_leases() {
 	let origin = moq_tokio::origin::spawn();
 	let claim = origin.claim("live", Default::default()).unwrap();
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	let mut first = Box::pin(server.current(NAME, false));
 	let mut second = Box::pin(server.current(NAME, true));
 	assert!(poll!(&mut first).is_pending());
@@ -42,7 +42,7 @@ async fn cold_requests_share_the_resolution_but_not_their_leases() {
 async fn the_second_waiter_finishes_after_the_first_cancels() {
 	let origin = moq_tokio::origin::spawn();
 	let claim = origin.claim("live", Default::default()).unwrap();
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	let mut first = Box::pin(server.broadcaster(NAME));
 	let mut second = Box::pin(server.broadcaster(NAME));
 	assert!(poll!(&mut first).is_pending());
@@ -61,7 +61,7 @@ async fn the_second_waiter_finishes_after_the_first_cancels() {
 async fn the_last_cancellation_releases_the_upstream_request() {
 	let origin = moq_tokio::origin::spawn();
 	let claim = origin.claim("live", Default::default()).unwrap();
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	let mut first = Box::pin(server.broadcaster(NAME));
 	let mut second = Box::pin(server.broadcaster(NAME));
 	assert!(poll!(&mut first).is_pending());
@@ -78,7 +78,7 @@ async fn the_last_cancellation_releases_the_upstream_request() {
 async fn a_late_waiter_shares_the_original_deadline() {
 	let origin = moq_tokio::origin::spawn();
 	let claim = origin.claim("live", Default::default()).unwrap();
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	let mut first = Box::pin(server.broadcaster(NAME));
 	assert!(poll!(&mut first).is_pending());
 	let request = claim.requested().await.unwrap();
@@ -95,7 +95,7 @@ async fn a_late_waiter_shares_the_original_deadline() {
 async fn a_late_drop_after_refusal_keeps_the_new_resolution() {
 	let origin = moq_tokio::origin::spawn();
 	let claim = origin.claim("live", Default::default()).unwrap();
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	let mut first = Box::pin(server.current(NAME, false));
 	let mut late = Box::pin(server.current(NAME, false));
 	assert!(poll!(&mut first).is_pending());
@@ -119,7 +119,7 @@ async fn a_takeover_during_a_shared_catalog_probe_is_resolved_again() {
 	let origin = moq_tokio::origin::spawn();
 	let old = origin.route(NAME, RouteOptions::default()).unwrap();
 	let mut requests = old.broadcast().requests();
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	let first = Box::pin(server.current(NAME, true));
 	let probe = Box::pin(requests.requested_track());
 	let futures_util::future::Either::Left((probe, first)) = futures_util::future::select(probe, first).await else {
@@ -149,7 +149,7 @@ async fn a_takeover_during_a_shared_catalog_probe_is_resolved_again() {
 async fn handoff_protects_the_path_without_starting_its_linger() {
 	let origin = moq_tokio::origin::spawn();
 	let claim = origin.claim("live", Default::default()).unwrap();
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	let mut first = Box::pin(server.followed(NAME));
 	let mut late = Box::pin(server.followed(NAME));
 	assert!(poll!(&mut first).is_pending());

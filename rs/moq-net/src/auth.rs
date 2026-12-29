@@ -64,7 +64,7 @@ mod tokens;
 #[cfg(feature = "_fuzz")]
 pub use bench::TokenBench;
 pub(crate) use tokens::{Dial, jwt, locate};
-pub use tokens::{EmptyToken, Token, TokenStatus, TokenWatch, Tokens};
+pub use tokens::{EmptyToken, Token, TokenStatus, TokenWatch, Tokens, has_jwt};
 
 /// `ready!` for a `kio::Shared` poll, which yields a guard rather than a result.
 macro_rules! ready_or {

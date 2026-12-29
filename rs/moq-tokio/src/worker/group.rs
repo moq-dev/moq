@@ -5,8 +5,10 @@ use std::sync::{
 	atomic::{AtomicBool, Ordering},
 };
 
-use super::Config;
-use crate::{Error, Result, Server, abort::AbortOnDrop, listen::Socket as ShardSocket};
+#[cfg(target_os = "linux")]
+use super::External;
+use super::{Config, Socket};
+use crate::{Error, Result, Server, abort::AbortOnDrop};
 
 /// A bound group of QUIC workers sharing one port.
 ///
@@ -37,19 +39,26 @@ use crate::{Error, Result, Server, abort::AbortOnDrop, listen::Socket as ShardSo
 /// # Ok(())
 /// # }
 /// ```
-pub struct Workers {
+///
+/// `S` is what holds the port: the steered reuseport group this crate binds, or
+#[cfg_attr(
+	target_os = "linux",
+	doc = "the sockets a caller bound ([`ExternalWorkers`](super::ExternalWorkers))."
+)]
+#[cfg_attr(not(target_os = "linux"), doc = "the sockets a caller bound, on Linux.")]
+pub struct Workers<S = kuic_sock::shard::Bound> {
 	workers: Vec<Worker>,
 	metrics: Vec<crate::quic::Metrics>,
 	certificates: crate::tls::Certificates,
 	addr: SocketAddr,
 
-	/// The reuseport group the workers bound into. Held for the group's
-	/// lifetime, because it is what holds the listen port against a second
-	/// group.
-	_group: kuic_sock::shard::Bound,
+	/// The sockets the workers serve. Held for the group's lifetime, so no member
+	/// leaves the kernel's group while its siblings serve, and a steered group
+	/// keeps the listen port from a second one.
+	sockets: S,
 }
 
-impl std::fmt::Debug for Workers {
+impl<S> std::fmt::Debug for Workers<S> {
 	/// Hand-written because the bound []s are opaque; the member count and
 	/// the shared address is what identifies a group anyway.
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -97,35 +106,90 @@ impl Workers {
 	/// reachable through [`Self::sockets`], to steer it or hand it on.
 	///
 	/// Fails if a member was already taken with [`kuic_sock::shard::Bound::member`].
-	pub fn from_group(
+	pub fn from_group(server: crate::server::Config, mut group: kuic_sock::shard::Bound, pin: bool) -> Result<Self> {
+		let count = group.count();
+		let mut members = Vec::with_capacity(count as usize);
+		while let Some(member) = group.member().map_err(crate::quic::Error::BindSocket)? {
+			members.push(Socket::Member(member));
+		}
+		// A member taken before this call has no worker here, yet the group still steers
+		// its share of the port to it.
+		if members.len() != usize::from(count) {
+			return Err(crate::quic::Error::BindSocket(std::io::Error::new(
+				std::io::ErrorKind::InvalidInput,
+				format!(
+					"{} of the group's {count} members were taken before it was served",
+					usize::from(count) - members.len()
+				),
+			))
+			.into());
+		}
+		let addr = group.addr();
+		Self::spawn(server, members, addr, group, pin)
+	}
+}
+
+#[cfg(target_os = "linux")]
+impl Workers<External> {
+	/// Serve sockets the caller bound, one worker per socket.
+	///
+	/// Like [`Workers::from_group`], without the steering: whoever bound them delivers each
+	/// connection's packets to the worker whose generator issued its connection IDs.
+	/// `server.listen.bind` is replaced with their address, and `server.listen.cids` must
+	/// be unset, since the sockets come with their own generators.
+	pub fn from_external(mut server: crate::server::Config, external: External, pin: bool) -> Result<Self> {
+		if server.listen.cids.is_some() {
+			return Err(Error::NoBackend(
+				"listen.cids must be unset: external worker sockets carry their own generators",
+			));
+		}
+		server.listen.cids = Some(external.cids().clone());
+		let members = external
+			.members()
+			.map_err(crate::quic::Error::BindSocket)?
+			.into_iter()
+			.zip(0..)
+			.map(|(socket, worker)| Socket::External { worker, socket })
+			.collect();
+		let addr = external.local_addr();
+		Self::spawn(server, members, addr, external, pin)
+	}
+}
+
+impl<S> Workers<S> {
+	/// Start a worker on each of `members`, all bound to `addr`, keeping `sockets` for as
+	/// long as they run.
+	fn spawn(
 		mut server: crate::server::Config,
-		mut group: kuic_sock::shard::Bound,
+		members: Vec<Socket>,
+		addr: SocketAddr,
+		sockets: S,
 		pin: bool,
 	) -> Result<Self> {
-		if server.tls.is_some() && server.listen.tls.configured() {
-			return Err(crate::tls::Error::ConflictingServe.into());
+		if server.udp.is_some() {
+			return Err(Error::NoBackend(
+				"server::Config::udp serves a single socket, not a worker group",
+			));
 		}
-		if server.tls.is_none() {
-			server.tls = Some(server.listen.tls.load()?);
-			server.listen.tls = Default::default();
-		}
+
+		// Loaded once, so every worker serves from the same live resolver.
+		server.tls = Some(server.load_tls()?);
+		server.listen.tls = Default::default();
 
 		let cores = pin.then(cores).unwrap_or_default();
 
 		// The requested address, with an ephemeral port resolved. A worker group
 		// always opens QUIC, including when the source server config also names a
 		// stream listener, so the bind is written back for every worker to build.
-		let addr = group.addr();
 		server.listen.bind = Some(crate::listen::Bind::Addr(addr));
-		let count = group.count();
 
 		let shared = Arc::new(Shared::default());
 
-		let mut workers = Vec::with_capacity(count as usize);
-		let mut metrics = Vec::with_capacity(count as usize);
+		let mut workers = Vec::with_capacity(members.len());
+		let mut metrics = Vec::with_capacity(members.len());
 		let mut certificates = None;
 
-		while let Some(member) = group.member().map_err(crate::quic::Error::BindSocket)? {
+		for member in members {
 			// The worker's position in this process, not its slot in the group: a
 			// successor serving the second generation pins from the first core too.
 			let index = member.worker();
@@ -145,20 +209,7 @@ impl Workers {
 			workers.push(worker);
 		}
 
-		// A member taken before this call has no worker here, yet the group still steers
-		// its share of the port to it.
-		if workers.len() != usize::from(count) {
-			return Err(crate::quic::Error::BindSocket(std::io::Error::new(
-				std::io::ErrorKind::InvalidInput,
-				format!(
-					"{} of the group's {count} members were taken before it was served",
-					usize::from(count) - workers.len()
-				),
-			))
-			.into());
-		}
-
-		tracing::info!(workers = count, pinned = !cores.is_empty(), %addr, "bound QUIC workers");
+		tracing::info!(workers = workers.len(), pinned = !cores.is_empty(), %addr, "bound QUIC workers");
 
 		Ok(Self {
 			workers,
@@ -167,16 +218,16 @@ impl Workers {
 			// answers for the fingerprint endpoint.
 			certificates: certificates.expect("at least one worker"),
 			addr,
-			_group: group,
+			sockets,
 		})
 	}
 
-	/// The reuseport group the workers serve, to [steer](kuic_sock::shard::Bound::steer)
-	/// or, on Linux, hand to a successor with
+	/// The sockets the workers serve: by default the reuseport group, to
+	/// [steer](kuic_sock::shard::Bound::steer) or, on Linux, hand to a successor with
 	#[cfg_attr(target_os = "linux", doc = "[`Bound::handoff`](kuic_sock::shard::Bound::handoff).")]
 	#[cfg_attr(not(target_os = "linux"), doc = "`Bound::handoff`.")]
-	pub fn sockets(&self) -> &kuic_sock::shard::Bound {
-		&self._group
+	pub fn sockets(&self) -> &S {
+		&self.sockets
 	}
 
 	/// The address every worker is bound to.
@@ -219,6 +270,18 @@ impl Workers {
 		self.workers.is_empty()
 	}
 
+	/// Hold the sockets as `map` makes them, so an owner can keep groups bound differently
+	/// in one place.
+	pub fn map_sockets<T>(self, map: impl FnOnce(S) -> T) -> Workers<T> {
+		Workers {
+			workers: self.workers,
+			metrics: self.metrics,
+			certificates: self.certificates,
+			addr: self.addr,
+			sockets: map(self.sockets),
+		}
+	}
+
 	/// Hand the bound workers to an owning group that serves them together.
 	///
 	/// Consuming, so a worker serves one server: there is no second split that
@@ -228,7 +291,7 @@ impl Workers {
 	/// reuseport array out from under its siblings. Serve each member with
 	/// [`Member::serve`]: the first member to complete, fail, or cancel ends
 	/// serving for the group.
-	pub fn split(self) -> Group {
+	pub fn split(self) -> Group<S> {
 		let shared = match self.workers.first() {
 			Some(worker) => worker.shared.clone(),
 			None => Arc::new(Shared::default()),
@@ -239,7 +302,7 @@ impl Workers {
 			metrics: self.metrics,
 			certificates: self.certificates,
 			addr: self.addr,
-			_group: self._group,
+			sockets: self.sockets,
 			shared,
 		}
 	}
@@ -315,20 +378,20 @@ mod tests {
 /// future completes, panics, or is cancelled ends serving for the group: its
 /// siblings are stopped and the group is ready to join. Join with
 /// [`Group::shutdown`] (off the caller's runtime) or by dropping the group.
-pub struct Group {
+pub struct Group<S = kuic_sock::shard::Bound> {
 	workers: Vec<Worker>,
 	metrics: Vec<crate::quic::Metrics>,
 	certificates: crate::tls::Certificates,
 	addr: SocketAddr,
 	shared: Arc<Shared>,
 
-	/// The reuseport group the workers bound into. Held for the group's
-	/// lifetime, because it is what holds the listen port against a second
-	/// group.
-	_group: kuic_sock::shard::Bound,
+	/// The sockets the workers serve. Held for the group's lifetime, so no member
+	/// leaves the kernel's group while its siblings serve, and a steered group
+	/// keeps the listen port from a second one.
+	sockets: S,
 }
 
-impl std::fmt::Debug for Group {
+impl<S> std::fmt::Debug for Group<S> {
 	/// Hand-written because the bound []s are opaque; the member count and
 	/// the shared address is what identifies a group anyway.
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -339,7 +402,7 @@ impl std::fmt::Debug for Group {
 	}
 }
 
-impl Group {
+impl<S> Group<S> {
 	/// Live QUIC endpoint counters in worker order.
 	pub fn metrics(&self) -> &[crate::quic::Metrics] {
 		&self.metrics
@@ -350,12 +413,12 @@ impl Group {
 		self.addr
 	}
 
-	/// The reuseport group the workers serve, to [steer](kuic_sock::shard::Bound::steer)
-	/// or, on Linux, hand to a successor with
+	/// The sockets the workers serve: by default the reuseport group, to
+	/// [steer](kuic_sock::shard::Bound::steer) or, on Linux, hand to a successor with
 	#[cfg_attr(target_os = "linux", doc = "[`Bound::handoff`](kuic_sock::shard::Bound::handoff).")]
 	#[cfg_attr(not(target_os = "linux"), doc = "`Bound::handoff`.")]
-	pub fn sockets(&self) -> &kuic_sock::shard::Bound {
-		&self._group
+	pub fn sockets(&self) -> &S {
+		&self.sockets
 	}
 
 	/// The certificates the workers are serving, tracking hot reloads.
@@ -437,7 +500,7 @@ impl Group {
 	}
 }
 
-impl Drop for Group {
+impl<S> Drop for Group<S> {
 	/// Stop every worker and wait for its thread, so the sockets are released
 	/// before the group is gone.
 	///
@@ -717,12 +780,7 @@ struct Worker {
 
 impl Worker {
 	/// Build this worker's server around its socket on the worker thread.
-	fn spawn(
-		server: crate::server::Config,
-		member: ShardSocket,
-		core: Option<CoreId>,
-		shared: Arc<Shared>,
-	) -> Result<Self> {
+	fn spawn(server: crate::server::Config, member: Socket, core: Option<CoreId>, shared: Arc<Shared>) -> Result<Self> {
 		let index = member.worker();
 		let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 		let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
@@ -814,7 +872,7 @@ type Spawn = Box<dyn FnOnce() + Send + 'static>;
 /// is handed back for the owner to build an accept loop from, which
 /// [`Spawner::serve`] spawns onto this same runtime.
 fn run(
-	member: ShardSocket,
+	member: Socket,
 	core: Option<CoreId>,
 	server: crate::server::Config,
 	ready: std::sync::mpsc::Sender<Result<Ready>>,
@@ -840,7 +898,7 @@ fn run(
 
 	let built = {
 		let _guard = runtime.enter();
-		Server::build(server, crate::server::Parts::Member(member)).and_then(|server| {
+		Server::build(server, crate::server::Parts::Worker(member)).and_then(|server| {
 			let addr = server
 				.local_addr()
 				.ok_or(crate::Error::NoBackend("no QUIC listener configured"))?;

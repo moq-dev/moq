@@ -1,7 +1,7 @@
 import { Duration, type Instant } from "@moq/clock";
 import { type Egressed, egressOf } from "../egress.ts";
 import type { Session } from "./session.ts";
-import { transportOf } from "./transport.ts";
+import { transportOf, type WebTransportLike } from "./transport.ts";
 /**
  * Connection statistics: what the local transport counts, and what the peer reports.
  *
@@ -116,7 +116,7 @@ export interface TransportStats extends Pick<Stats, "creditStalls" | "creditStal
 }
 
 // Transports whose `getStats()` is a stub that measures nothing.
-const stubs = new WeakSet<WebTransport>();
+const stubs = new WeakSet<WebTransportLike>();
 
 /**
  * Decide at setup whether `quic`'s `getStats()` measures anything. Safari's is a stub
@@ -128,7 +128,7 @@ const stubs = new WeakSet<WebTransport>();
  *
  * @internal
  */
-export async function inspect(quic: WebTransport): Promise<TransportStats | undefined> {
+export async function inspect(quic: WebTransportLike): Promise<TransportStats | undefined> {
 	const getStats = statsOf(quic);
 	if (!getStats) return;
 	try {
@@ -146,7 +146,7 @@ export async function inspect(quic: WebTransport): Promise<TransportStats | unde
  *
  * @internal
  */
-export function statsOf(quic: WebTransport): (() => Promise<TransportStats>) | undefined {
+export function statsOf(quic: WebTransportLike): (() => Promise<TransportStats>) | undefined {
 	const getStats = (quic as { getStats?: () => Promise<TransportStats> }).getStats;
 	if (typeof getStats !== "function" || stubs.has(quic)) return undefined;
 	return () => getStats.call(quic);
@@ -159,7 +159,7 @@ export function statsOf(quic: WebTransport): (() => Promise<TransportStats>) | u
  * @internal
  */
 export async function transportStats(
-	quic: WebTransport,
+	quic: WebTransportLike,
 	initial?: Promise<TransportStats | undefined>,
 ): Promise<Stats> {
 	try {
@@ -188,15 +188,15 @@ export async function transportStats(
  *
  * @internal
  */
-export function canEstimate(quic: WebTransport): boolean {
+export function canEstimate(quic: WebTransportLike): boolean {
 	return transportOf(quic) === "webtransport" && statsOf(quic) !== undefined;
 }
 
 // Stub detection can finish after the session constructor runs.
-const estimating = new WeakMap<Session, WebTransport>();
+const estimating = new WeakMap<Session, WebTransportLike>();
 
 /** Remember the transport so estimates() can check it after inspection. @internal */
-export function detect(session: Session, quic: WebTransport): void {
+export function detect(session: Session, quic: WebTransportLike): void {
 	estimating.set(session, quic);
 }
 

@@ -1,0 +1,62 @@
+//! What takes in the tracks that a peer has.
+
+use fetch_coalesce::handler::Answer;
+use live_datagrams::Datagram;
+use live_track::frame::Frame;
+use live_track::id::Id;
+use live_track::ring::TrackEnd;
+use route_node::RouteNode;
+use slab_store::store::{SliceRef, StreamSlab};
+use track_bridge::{Dropped, Finish, Opening, Took};
+
+use crate::facts::Facts;
+
+/// The rest of the node, which knows each subscription and fetch by a number of its own. A call says what the call of
+/// [`TrackBridge`](track_bridge::TrackBridge) with the same name does, or that of [`LiveDatagrams`](live_datagrams::LiveDatagrams),
+/// or hands on the next [`Answer`] to a fetch.
+pub trait Engine {
+    fn slab(&mut self) -> &mut StreamSlab;
+
+    /// The table that says who has what.
+    fn routes(&mut self) -> &mut RouteNode;
+
+    /// `facts` has what the [`Opening`] has no field for.
+    fn opened(&mut self, source: u64, facts: &Facts, opening: Opening);
+
+    fn open(&mut self, source: u64, id: Id, first: u64) -> Took;
+
+    fn frame(&mut self, source: u64, key: u64, frame: Frame) -> Took;
+
+    fn end(&mut self, source: u64, key: u64, finish: Finish);
+
+    fn drop_groups(&mut self, source: u64, dropped: Dropped);
+
+    fn finish(&mut self, source: u64, end: TrackEnd);
+
+    /// The session is gone. The source may go on over another.
+    fn closed(&mut self, source: u64);
+
+    /// The peer refused the track, or gave it up.
+    fn failed(&mut self, source: u64);
+
+    fn datagrams_opened(&mut self, source: u64, facts: &Facts, ext: Option<SliceRef>);
+
+    fn datagram(&mut self, source: u64, datagram: Datagram);
+
+    /// No more come. Either the track ended, or something went wrong.
+    fn datagrams_over(&mut self, source: u64, has_ended: bool);
+
+    /// A track of a list, and what it says of itself. moq-transport doesn't say if it has groups, nor when all are listed.
+    fn listed(&mut self, list: u64, name: &str, facts: &Facts);
+
+    /// A track of a list ended.
+    fn unlisted(&mut self, list: u64, name: &str);
+
+    /// From now on the list may lack a track, and it is over. Whoever still wants one asks again.
+    fn list_failed(&mut self, list: u64);
+
+    /// What the track says of itself, which nobody may know who only fetches it.
+    fn learned(&mut self, fetch: u64, facts: &Facts);
+
+    fn answer(&mut self, fetch: u64, answer: Answer);
+}

@@ -1,0 +1,92 @@
+-- What the decoder's and the encoder's methods do to the bytes.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.moq_coding.specs.Varint use Fits, byte, varint
+from Rattle.moq_coding.types use
+    coding-decode-Decoder as Decoder, coding-encode-Encoder as Encoder,
+    coding-error-DecodeError as DecodeError, coding-error-EncodeError as EncodeError,
+    coding-varint-Form as Form
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleOwnership.References use MutValue, RefValue
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub flag : Bool → ℕ
+flag value = cond value 1 0
+
+abbrev pub two_bytes : ℕ → List ℕ
+two_bytes value = [ byte value 0x100, byte value 1 ]
+
+-- What an optional varint is written as.
+abbrev pub from_option : Option ℕ → ℕ
+from_option none = 0
+from_option (some value) = value + 1
+
+-- Bytes after their number.
+abbrev pub prefixed : Form → List ℕ → List ℕ
+prefixed form bytes = varint form (length bytes) ++ bytes
+
+-- ---- Fields that may be there
+
+abbrev pub is_some : {A : Type 0} → Option A → Bool
+is_some none = false
+is_some (some _) = true
+
+abbrev pub optional_byte : Option ℕ → List ℕ
+optional_byte none = []
+optional_byte (some value) = [ value ]
+
+abbrev pub optional : Form → Option ℕ → List ℕ
+optional _ none = []
+optional form (some value) = varint form value
+
+abbrev pub OptionFits : Form → Option ℕ → Type 0
+OptionFits _ none = Unit {0}
+OptionFits form (some value) = Fits form value
+
+-- A form can carry this text.
+abbrev pub IsText : Form → List ℕ → Type 0
+IsText form text = Fits form (length text) × IsUtf8 text
+
+-- ---- What a read did
+
+-- It moved nothing.
+abbrev pub Same : MutValue Decoder → Type 0
+Same r = (r.new.buf ≡ r.old.buf) × (r.new.form ≡ r.old.form)
+
+-- It never goes back, and if it gave something, it took at least one byte.
+abbrev pub Took : {A : Type 0} → MutValue Decoder → Result A DecodeError → Type 0
+Took r (Ok _) = (r.new.form ≡ r.old.form) × (length r.new.buf.now < length r.old.buf.now)
+Took r (Err _) = (r.new.form ≡ r.old.form) × (length r.new.buf.now ≤ length r.old.buf.now)
+
+-- The same, but it may take nothing.
+abbrev pub Kept : MutValue Decoder → Type 0
+Kept r = (r.new.form ≡ r.old.form) × (length r.new.buf.now ≤ length r.old.buf.now)
+
+-- It gave this value, and left this.
+abbrev pub Gives : {A : Type 0} → MutValue Decoder → Result A DecodeError → A → List ℕ → Type 0
+Gives r result value rest = (result ≡ Ok value) × (r.new.buf.now ≡ rest)
+
+abbrev pub GivesBody : MutValue Decoder → Result Decoder DecodeError → List ℕ → List ℕ → Type 0
+GivesBody r (Ok body) bytes rest =
+    (body.buf.now ≡ bytes) × (body.form ≡ r.old.form) × (r.new.buf.now ≡ rest)
+GivesBody _ (Err _) _ _ = ⊥
+
+-- ---- What a write did
+
+-- It appended these bytes.
+abbrev pub Wrote : MutValue Encoder → List ℕ → Type 0
+Wrote w bytes = (w.new.buf ≡ w.old.buf ++ bytes) × (w.new.form ≡ w.old.form)
+
+-- It only appended.
+abbrev pub Grew : MutValue Encoder → Type 0
+Grew w = (w.new.form ≡ w.old.form) × (length w.old.buf ≤ length w.new.buf)
+
+-- It appended these bytes, or if it failed, maybe some others.
+abbrev pub Encoded : MutValue Encoder → Result (Unit {0}) EncodeError → List ℕ → Type 0
+Encoded w (Ok _) bytes = Wrote w bytes
+Encoded w (Err _) _ = Grew w

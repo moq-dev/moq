@@ -6,6 +6,7 @@
 //! - [`identity`]: stream [`Identity`] values that stay stable across routes.
 //! - [`node`]: [`NodeId`] identifiers for origins and session peers.
 //! - [`rate`]: typed [`Rate`] values in bits per second.
+//! - [`bandwidth`]: live [`bandwidth::Limit`] rate caps for one session.
 //! - [`clock`]: caller-supplied [`clock::Instant`] and deadline queues.
 //! - [`transport`]: poll-native transport traits, wire/metrics counters, and an in-memory transport.
 //! - [`auth`]: prefix-scoped [`auth::Grant`] and [`auth::Token`] credentials.
@@ -20,6 +21,7 @@
 #![warn(missing_docs)]
 
 pub mod auth;
+pub mod bandwidth;
 pub mod clock;
 #[cfg(feature = "_kixel")]
 pub mod datagram;

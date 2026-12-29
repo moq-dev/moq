@@ -118,7 +118,7 @@ async fn auth_tokens_join_and_leave_the_union() {
 	let client = MoqClient::new(MoqClientConfig {
 		versions: vec!["moq-lite-07".into()],
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();
@@ -172,11 +172,11 @@ async fn token_server(
 	tokio::sync::oneshot::Receiver<()>,
 ) {
 	let version: moq_net::Version = version.parse().unwrap();
-	let mut config = moq_tokio::listen::Config::default();
-	config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.version = vec![version];
+	let mut config = moq_tokio::server::Config::default();
+	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.version = vec![version];
 	config.decline_solicit = true;
-	let mut listener = config.init(Default::default()).unwrap().listen().await.unwrap();
+	let mut listener = config.init().unwrap().listen().await.unwrap();
 	let addr = listener.tcp_local_addr().unwrap();
 	let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 	let (accepted_tx, accepted) = tokio::sync::oneshot::channel();
@@ -205,7 +205,7 @@ async fn token_client(addr: std::net::SocketAddr, version: &str) -> Arc<MoqSessi
 	let client = MoqClient::new(MoqClientConfig {
 		versions: vec![version.into()],
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();

@@ -1,19 +1,10 @@
 import * as Video from "@moq/browser/video";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import { Transcode } from "./preview-transcode.ts";
-import { keyframeInterval } from "./video/encoder.ts";
-import type * as Encoder from "./video/index.ts";
 
 export type { Backend, Canvas } from "@moq/browser/video";
 
-/**
- * What the canvas preview renders.
- * - `none`: nothing, an easy way to toggle the preview off without removing the element.
- * - `source`: the raw captured frames, drawn directly (cheap, no extra codec work).
- * - `encoded`: a decoded copy of the encoded video, so the preview shows the same codec
- *   artifacts a viewer would receive. This costs a full extra encode + decode pass.
- */
-export type Mode = "none" | "source" | "encoded";
+/** Show the captured frames (`source`) or turn off the preview (`none`). */
+export type Mode = "none" | "source";
 
 /** Signals the preview reads. */
 export type RendererInput = {
@@ -35,8 +26,6 @@ export type RendererInput = {
 	flip: Getter<boolean>;
 	/** Clockwise rotation needed to display the video upright. */
 	rotation: Getter<number>;
-	/** The encoder to re-encode through in `encoded` mode. Falls back to the raw frame when unset. */
-	encoder: Getter<Encoder.Encoder | undefined>;
 	/** What to render. Defaults to `source`. */
 	mode: Getter<Mode>;
 	/** Whether to render at all. Defaults to true. */
@@ -45,7 +34,7 @@ export type RendererInput = {
 	backend: Getter<Video.Backend>;
 };
 
-/** Constructor options for the canvas preview: the frame source plus the encoder to mirror in `encoded` mode. */
+/** Constructor options for the canvas preview. */
 export type RendererProps = Inputs<RendererInput>;
 
 /** Signals the preview derives. */
@@ -68,14 +57,6 @@ export class Renderer {
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<RendererOutput>;
 
-	// Whether we've already warned about `encoded` mode without an encoder, so it fires at most once.
-	#warnedNoEncoder = false;
-
-	// The newest frame to draw, owned here and closed when replaced: a preview draws one frame per
-	// paint, so anything older is thrown away rather than queued. The renderer reads it directly, as
-	// anything derived from it updates a microtask late and could still hold a frame closed here.
-	#latest = new Signal<VideoFrame | undefined>(undefined);
-
 	#signals = new Effect();
 
 	constructor(props?: RendererProps) {
@@ -85,22 +66,25 @@ export class Renderer {
 			display: getter(props?.display),
 			flip: getter(props?.flip ?? false),
 			rotation: getter(props?.rotation ?? 0),
-			encoder: getter(props?.encoder),
 			mode: getter(props?.mode ?? "source"),
 			enabled: getter(props?.enabled ?? true),
 			backend: getter(props?.backend ?? "auto"),
 		};
 
-		this.#signals.run(this.#runSelect.bind(this));
+		// Draw directly from the signal that owns the frame. A computed copy can lag a
+		// microtask behind and still point to a frame that holdLatest has already closed.
+		const latest = new Signal<VideoFrame | undefined>(undefined);
+		this.#signals.run((effect) => {
+			if (effect.get(this.in.mode) !== "source" || !effect.get(this.in.enabled)) return;
+			const frames = effect.get(this.in.frames);
+			if (frames) Video.holdLatest(effect, frames, latest);
+		});
 
 		const video = new Video.Renderer({
 			canvas: this.in.canvas,
-			frame: this.#latest,
-			// Size the canvas to the frame we're drawing so `encoded` mode shows the true transmitted
-			// resolution (which can be smaller than the capture). Fall back to the capture dimensions
-			// until the first frame arrives.
+			frame: latest,
 			display: this.#signals.computed((effect) => {
-				const current = effect.get(this.#latest);
+				const current = effect.get(latest);
 				const display = current
 					? { width: current.displayWidth, height: current.displayHeight }
 					: effect.get(this.in.display);
@@ -115,53 +99,6 @@ export class Renderer {
 		this.#signals.cleanup(() => video.close());
 
 		this.out = { error: video.out.error };
-	}
-
-	// Pick the frame source based on the mode, spinning up a transcoder for `encoded`.
-	#runSelect(effect: Effect): void {
-		const mode = effect.get(this.in.mode);
-		if (mode === "none" || !effect.get(this.in.enabled)) return;
-
-		if (mode === "encoded") {
-			const encoder = effect.get(this.in.encoder);
-			if (encoder) {
-				const transcode = new Transcode({
-					source: this.in.frames,
-					config: encoder.out.resolved,
-					interval: effect.computed((effect) => {
-						const broadcast = effect.get(encoder.in.broadcast);
-						const declared = broadcast ? effect.get(broadcast.out.join) : undefined;
-						return keyframeInterval(effect.get(encoder.config)?.join, declared);
-					}),
-				});
-				effect.cleanup(() => transcode.close());
-				effect.cleanup(() => this.#show(undefined));
-
-				// Clone the transcoder's frame as soon as it changes: it is open whenever read, since
-				// the transcoder closes a frame only as it replaces it.
-				effect.run((forward) => {
-					this.#show(forward.get(transcode.out.frame)?.clone());
-				});
-				return;
-			}
-
-			// No encoder to mirror: fall back to the raw frame rather than rendering nothing.
-			if (!this.#warnedNoEncoder) {
-				this.#warnedNoEncoder = true;
-				console.warn('moq-publish: preview="encoded" requires an encoder; showing the raw source.');
-			}
-		}
-
-		const frames = effect.get(this.in.frames);
-		if (frames) Video.holdLatest(effect, frames, this.#latest);
-	}
-
-	// Draw `frame` next, taking ownership of it and closing the one it replaces.
-	#show(frame: VideoFrame | undefined): void {
-		this.#latest.update((prev) => {
-			prev?.close();
-			return frame;
-		});
 	}
 
 	/** Stop and release everything this holds. */

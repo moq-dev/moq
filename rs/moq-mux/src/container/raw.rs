@@ -41,7 +41,7 @@ impl Container for Wire {
 		}
 		// The transport timestamp is both times, so a reordered frame has no encoding.
 		match frame.decode.is_some_and(|decode| decode != frame.timestamp) {
-			true => Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into()),
+			true => Err(crate::Error::UnsupportedContainer("a reordered frame".into())),
 			false => Ok(()),
 		}
 	}

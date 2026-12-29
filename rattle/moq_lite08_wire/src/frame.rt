@@ -1,0 +1,245 @@
+//! GROUP, and the frames of a group, on a stream of its own or on a Fetch Stream.
+
+ghost { use Rattle.moq_coding.specs as coding };
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+use crate::fields::{read_ext, read_prev, write_ext, write_prev};
+use crate::{Message, Prev};
+
+/// The largest payload of a frame, compressed or not.
+pub const MAX_FRAME: u64 = 32 * 1024 * 1024;
+/// The largest `ext` of a frame.
+pub const MAX_FRAME_EXT: u32 = 64 * 1024;
+
+/// GROUP, which starts a Group Stream.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Group {
+    /// The ID that its SUBSCRIBE has.
+    pub id: u64,
+    pub key: u64,
+    pub prev: Prev,
+    /// Which of the group's frames the stream starts with.
+    pub first: u64,
+    /// Whether each frame has an `ext`.
+    pub has_ext: bool,
+}
+
+impl<'a> Message<'a> for Group {
+    const TYPED: bool = false;
+    ghost wire_kind = { λ _. None };
+    ghost wire = { specs.group };
+    ghost Is = { specs.IsGroup };
+
+    fn kind(&self) -> Option<u64> { None }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        w.varint(self.id)?;
+        w.varint(self.key)?;
+        write_prev(w, self.key, self.prev)?;
+        w.varint(self.first)?;
+        w.bool(self.has_ext);
+        Ok(())
+    }
+
+    fn read(_kind: Option<u64>, r: &mut Decoder<'a>) -> Result<Group, DecodeError> {
+        let id = r.varint()?;
+        let key = r.varint()?;
+        let prev = read_prev(r, key)?;
+        let first = r.varint()?;
+        Ok(Group { id, key, prev, first, has_ext: r.bool()? })
+    }
+}
+
+/// Which fields the frames of a stream have, besides their size.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Shape {
+    /// The track's keys are times.
+    pub timed: bool,
+    pub deflate: bool,
+    pub has_ext: bool,
+    /// Only the times were asked for.
+    pub timing: bool,
+}
+
+/// What comes before a frame's payload.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Head<'a> {
+    /// The payload's bytes, at most [`MAX_FRAME`].
+    pub len: u64,
+    /// How much later than the frame before it is. The group's first has none, and neither has one that isn't timed.
+    pub delta: Option<u64>,
+    /// How large the payload is once inflated, at most [`MAX_FRAME`].
+    pub inflated: Option<u64>,
+    pub ext: Option<&'a [u8]>,
+}
+
+/// How a group ended.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum End {
+    /// It says no more than that it has all its frames.
+    Implicit,
+    /// It has them all, and its last one ends so much later than it starts.
+    At(u64),
+    /// It lacks some, which only a Fetch Stream says: a Group Stream just ends.
+    Incomplete,
+}
+
+/// What comes next on a stream of frames.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum Item<'a> {
+    Frame(Head<'a>),
+    Last(End),
+}
+
+fn is_frame_size(size: Option<u64>) -> bool
+    ensures { result ≡ true ↔ specs.IsSize size }
+{
+    match size {
+        Some(size) => size <= MAX_FRAME,
+        None => true,
+    }
+}
+
+impl<'a> Head<'a> {
+    /// Whether a frame of this shape has these fields. `is_first` says that it is its group's first.
+    fn has_shape(&self, shape: Shape, is_first: bool) -> bool
+        ensures { result ≡ true ↔ specs.HasShape shape is_first self.now }
+    {
+        self.delta.is_some() == (shape.timed && !is_first)
+            && self.inflated.is_some() == (shape.deflate && !shape.timing)
+            && self.ext.is_some() == shape.has_ext
+            && self.len <= MAX_FRAME
+            && is_frame_size(self.inflated)
+            && !(shape.timing && self.len != 0)
+    }
+
+    /// Writes all but the payload.
+    pub fn write(&self, shape: Shape, is_first: bool, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures wrote { coding.Encoded w result (specs.head w.old.form self.now) }
+        ensures carries { result ≡ Ok tt → specs.IsHead w.old.form shape is_first self.now }
+    {
+        if !self.has_shape(shape, is_first) {
+            return Err(EncodeError::InvalidState);
+        }
+        w.varint(self.len + 2)?;
+        w.varint_if(self.delta)?;
+        w.varint_if(self.inflated)?;
+        write_ext(w, self.ext, MAX_FRAME_EXT)
+    }
+}
+
+impl End {
+    /// The number that a Fetch Stream has for it.
+    fn kind(self) -> u8
+        ensures { result ≡ specs.ending_kind self }
+    {
+        match self {
+            End::Incomplete => 0,
+            End::Implicit => 1,
+            End::At(_) => 2,
+        }
+    }
+
+    fn delta(self) -> Option<u64>
+        ensures { result ≡ specs.ending_delta self }
+    {
+        match self {
+            End::Incomplete | End::Implicit => None,
+            End::At(delta) => Some(delta),
+        }
+    }
+
+    fn of(kind: u8, delta: Option<u64>) -> Option<End>
+        ensures inverse { (it : _) → kind ≡ specs.ending_kind it → delta ≡ specs.ending_delta it → result ≡ Some it }
+    {
+        match (kind, delta) {
+            (0, None) => Some(End::Incomplete),
+            (1, None) => Some(End::Implicit),
+            (2, Some(delta)) => Some(End::At(delta)),
+            _ => None,
+        }
+    }
+
+    /// Writes the end of a group that was `fetched`.
+    pub fn write_fetched(self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures wrote { coding.Encoded w result (specs.fetched_end w.old.form self) }
+        ensures carries { result ≡ Ok tt → specs.IsFetchedEnd w.old.form self }
+    {
+        w.varint(0)?;
+        w.u8(self.kind());
+        w.varint_if(self.delta())
+    }
+
+    /// Writes the end of a group on a stream of its own, where one that is incomplete has none: writing that fails.
+    pub fn write(self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures wrote { coding.Encoded w result (specs.group_end w.old.form self) }
+        ensures carries { result ≡ Ok tt → specs.IsGroupEnd w.old.form self }
+    {
+        match self {
+            End::Implicit => w.varint(0),
+            End::At(delta) => {
+                w.varint(1)?;
+                w.varint(delta)
+            }
+            End::Incomplete => Err(EncodeError::InvalidState),
+        }
+    }
+}
+
+/// Reads up to the payload of the next frame, or the end. [`DecodeError::Short`] says that more bytes have to come first, at
+/// most as many as an `ext` has beside a few varints.
+pub fn read_item<'a>(shape: Shape, is_first: bool, fetched: bool, r: &mut Decoder<'a>) -> Result<Item<'a>, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures small { (head : _) → result ≡ Ok (types.Frame head) → specs.HasShape shape is_first head }
+    ensures frame {
+        (it : _) (rest : List ℕ) → r.old.buf.now ≡ specs.head r.old.form it ++ rest → specs.IsHead r.old.form shape is_first it
+        → coding.Gives r result (types.Frame it) rest
+    }
+    ensures end {
+        (it : _) (rest : List ℕ) → fetched ≡ false → r.old.buf.now ≡ specs.group_end r.old.form it ++ rest
+        → specs.IsGroupEnd r.old.form it → coding.Gives r result (types.Last it) rest
+    }
+    ensures fetched_end {
+        (it : _) (rest : List ℕ) → fetched ≡ true → r.old.buf.now ≡ specs.fetched_end r.old.form it ++ rest
+        → specs.IsFetchedEnd r.old.form it → coding.Gives r result (types.Last it) rest
+    }
+{
+    let tag = r.varint()?;
+    if tag < 2 {
+        return Ok(Item::Last(if fetched { read_fetched_end(tag, r)? } else { read_group_end(tag, r)? }));
+    }
+    let delta = r.varint_if(shape.timed && !is_first)?;
+    let inflated = r.varint_if(shape.deflate && !shape.timing)?;
+    let ext = read_ext(r, shape.has_ext, MAX_FRAME_EXT)?;
+    let head = Head { len: tag - 2, delta, inflated, ext };
+    if head.has_shape(shape, is_first) { Ok(Item::Frame(head)) } else { Err(DecodeError::TooMany) }
+}
+
+fn read_group_end(tag: u64, r: &mut Decoder<'_>) -> Result<End, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures implicit { tag ≡ 0 → (result ≡ Ok types.Implicit) × (r.new.buf.now ≡ r.old.buf.now) }
+    ensures explicit {
+        (delta : ℕ) (rest : List ℕ) → tag ≡ 1 → r.old.buf.now ≡ coding.varint r.old.form delta ++ rest
+        → coding.Fits r.old.form delta → coding.Gives r result (types.At delta) rest
+    }
+{
+    if tag == 0 { Ok(End::Implicit) } else { Ok(End::At(r.varint()?)) }
+}
+
+/// Only its first number is 0: what a FIN says elsewhere has to be spelled out here.
+fn read_fetched_end(tag: u64, r: &mut Decoder<'_>) -> Result<End, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures inverse {
+        (it : _) (rest : List ℕ) → tag ≡ 0
+        → r.old.buf.now ≡ specs.ending_kind it ∷ (coding.optional r.old.form (specs.ending_delta it) ++ rest)
+        → coding.OptionFits r.old.form (specs.ending_delta it) → coding.Gives r result it rest
+    }
+{
+    if tag != 0 {
+        return Err(DecodeError::InvalidValue);
+    }
+    let kind = r.u8()?;
+    let delta = r.varint_if(kind == 2)?;
+    End::of(kind, delta).ok_or(DecodeError::InvalidValue)
+}

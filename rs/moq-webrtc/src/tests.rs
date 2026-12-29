@@ -3,9 +3,11 @@ mod connected;
 mod ffmpeg;
 mod lite;
 mod references;
+#[cfg(feature = "demux")]
 mod shared_port;
 mod sync;
 #[cfg(all(
+	feature = "demux",
 	target_os = "linux",
 	any(
 		target_arch = "x86_64",
@@ -28,7 +30,7 @@ use tokio::task::JoinHandle;
 
 use crate::codec::{Bridge, Frame, Track};
 use crate::peer::Offer;
-use crate::{Client, Server, server};
+use crate::{Client, Pull, Push, Server, server};
 use moq_mux::catalog::Stream as _;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -151,28 +153,27 @@ async fn listing(broadcast: &moq_net::broadcast::Consumer) -> moq_net::track::Su
 
 /// Push the broadcast `source` of `origin` to `url`.
 async fn publish(origin: &moq_net::origin::Producer, url: url::Url) -> Session {
-	publish_with(origin, url, Default::default()).await
+	publish_with(origin, url, None).await
 }
 
-/// The same with `options`.
-async fn publish_with(
-	origin: &moq_net::origin::Producer,
-	url: url::Url,
-	options: crate::client::PublishOptions,
-) -> Session {
+/// The same with an optional bearer token.
+async fn publish_with(origin: &moq_net::origin::Producer, url: url::Url, token: Option<&str>) -> Session {
 	let source = origin.consume();
 	let broadcast = source.request("source", None).await.unwrap();
-	let source = moq_mux::Source::new(source, broadcast);
-	tokio::spawn(async move { Client::new().unwrap().publish_with_options(url, source, options).await })
+	let mut push = Push::new(url, moq_mux::Source::new(source, broadcast));
+	if let Some(token) = token {
+		push = push.with_bearer_token(token).unwrap();
+	}
+	tokio::spawn(async move { Client::new(Default::default()).unwrap().publish(push).await })
 }
 
 /// Pull `url` into the broadcast `output` of `origin`.
 fn pull(origin: &moq_net::origin::Producer, url: url::Url, ingest: moq_mux::Ingest) -> Session {
 	let origin = origin.clone();
 	tokio::spawn(async move {
-		let mut pull = crate::client::Pull::new(url, &origin, moq_net::Path::from_static("output"));
+		let mut pull = Pull::new(url, &origin, moq_net::Path::from_static("output"));
 		pull.ingest = ingest;
-		Client::new().unwrap().pull_ingest(pull).await
+		Client::new(Default::default()).unwrap().pull(pull).await
 	})
 }
 
@@ -207,7 +208,7 @@ impl RawView {
 		let client_hellos = socket.client_hellos();
 		let config = crate::session::rtc_config();
 		let (offer, sdp) = Offer::new(config, socket, &[(MediaKind::Audio, Direction::RecvOnly)]);
-		let client = Client::new().unwrap();
+		let client = Client::new(Default::default()).unwrap();
 		let res = client.exchange(&url, sdp, None).await.unwrap();
 		let (answer, _) = client.answer(res).await.unwrap();
 		let mut agent = offer.accept(answer);
@@ -594,11 +595,7 @@ async fn round_trip_opus(server: Server) {
 	let _pushed = publish(&source_origin, whip).await;
 	let (whip_id, whip_task) = gateway.accepted().await;
 
-	let mut output = moq_net::broadcast::Info::new().produce();
-	let catalog = moq_mux::catalog::Producer::new(&mut output, Default::default()).unwrap();
-	let viewed = output.consume();
-	#[expect(deprecated, reason = "exercise the caller-owned WHEP API until its removal")]
-	let _pulled = tokio::spawn(async move { Client::new().unwrap().pull(whep, &output, &catalog).await });
+	let (_pulled, viewed) = view(whep, Default::default()).await;
 	let (whep_id, whep_task) = gateway.accepted().await;
 	source.play(OPUS_PACKET, &mut opus_output(&viewed).await).await;
 

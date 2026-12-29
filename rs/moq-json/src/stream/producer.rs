@@ -76,7 +76,7 @@ impl<T: Serialize> Producer<T> {
 	/// that repeats a key within an object is refused with
 	/// [`Error::DuplicateKey`](crate::Error::DuplicateKey) the same way. A timestamp that doesn't match the track's timescale (unscaled on a timed track, scaled on a
 	/// scale-less one, or beyond what its scale can hold) is refused with
-	/// [`moq_net::StreamError::TimestampMismatch`] the same way, so a corrected append carries on.
+	/// [`moq_net::Error::Timestamp`] the same way, so a corrected append carries on.
 	///
 	/// Any other failure ends the log. A log missing a record is not the lossless log a stream
 	/// promises, and that holds whether the group rejected the record or it never encoded at all, so

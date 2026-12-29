@@ -29,8 +29,24 @@ pub(crate) const MAX_FRAMES: usize = 3;
 /// How long before the earliest owed picture is due to feed the codec.
 const DECODE_AHEAD: Duration = Duration::from_millis(100);
 
+/// One playback of a rendition, which tells its pictures from those of the rendition it replaced.
+#[derive(Clone, Default)]
+pub(crate) struct Run(Arc<()>);
+
+impl PartialEq for Run {
+	fn eq(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.0, &other.0)
+	}
+}
+
+/// A decoded picture waiting for its turn, and the run that decoded it.
+pub(crate) struct Picture {
+	pub run: Run,
+	pub kind: PictureKind,
+}
+
 /// The display keeps the poster texture. Its queue entry still follows the shared clock.
-pub(crate) enum Picture {
+pub(crate) enum PictureKind {
 	First { frame: moq_video::Frame, restart: bool },
 	Next { frame: moq_video::Frame, restart: bool },
 	Poster(moq_net::Timestamp),
@@ -38,30 +54,30 @@ pub(crate) enum Picture {
 
 impl Picture {
 	pub fn into_frame(self) -> Option<moq_video::Frame> {
-		match self {
-			Self::First { frame, .. } | Self::Next { frame, .. } => Some(frame),
-			Self::Poster(_) => None,
+		match self.kind {
+			PictureKind::First { frame, .. } | PictureKind::Next { frame, .. } => Some(frame),
+			PictureKind::Poster(_) => None,
 		}
 	}
 
 	pub fn timestamp(&self) -> moq_net::Timestamp {
-		match self {
-			Self::First { frame, .. } | Self::Next { frame, .. } => frame.timestamp,
-			Self::Poster(at) => *at,
+		match &self.kind {
+			PictureKind::First { frame, .. } | PictureKind::Next { frame, .. } => frame.timestamp,
+			PictureKind::Poster(at) => *at,
 		}
 	}
 
 	pub(crate) fn restart(&self) -> bool {
 		matches!(
-			self,
-			Self::First { restart: true, .. } | Self::Next { restart: true, .. }
+			self.kind,
+			PictureKind::First { restart: true, .. } | PictureKind::Next { restart: true, .. }
 		)
 	}
 
 	fn mark_restart(&mut self) {
-		match self {
-			Self::First { restart, .. } | Self::Next { restart, .. } => *restart = true,
-			Self::Poster(_) => {}
+		match &mut self.kind {
+			PictureKind::First { restart, .. } | PictureKind::Next { restart, .. } => *restart = true,
+			PictureKind::Poster(_) => {}
 		}
 	}
 }
@@ -261,6 +277,7 @@ impl<O: Output> Video<O> {
 			self.output.send(Event::VideoReport(Some(report.clone())));
 			Screen(&self.output)
 		});
+		let run = Run::default();
 		let closed = std::sync::atomic::AtomicBool::new(false);
 		// One segment per encoder between declared ends, oldest first.
 		let buffers = kio::Shared::new(VecDeque::from([Segment::default()]));
@@ -360,7 +377,8 @@ impl<O: Output> Video<O> {
 					}
 					read
 				};
-				let pictures_restart = self.frames.read().pictures.iter().any(Picture::restart);
+				let pictures_restart =
+					(self.frames.read().pictures.iter()).any(|picture| picture.restart() && picture.run == run);
 				let mut buffers = buffers.lock();
 				let before = buffers.front().unwrap().generation;
 				let ended = match read {
@@ -495,13 +513,15 @@ impl<O: Output> Video<O> {
 					while !pending.is_empty() && vacancy(queue, presentation).is_none_or(|at| at <= now) {
 						if queue.len() >= MAX_FRAMES {
 							let skipped = queue.pop_front();
-							if skipped.as_ref().is_some_and(Picture::restart)
-								&& let Some(next) = queue.front_mut()
-							{
-								next.mark_restart();
+							// The restart passes to the next picture of its own run, not to another's.
+							if let Some(skipped) = skipped.as_ref().filter(|skipped| skipped.restart()) {
+								match queue.iter_mut().find(|picture| picture.run == skipped.run) {
+									Some(next) => next.mark_restart(),
+									None => restart_pending |= skipped.run == run,
+								}
 							}
 							if let Some(report) = &self.report
-								&& !matches!(skipped, Some(Picture::Poster(_)))
+								&& skipped.is_some_and(|skipped| !matches!(skipped.kind, PictureKind::Poster(_)))
 							{
 								report.late(1);
 							}
@@ -513,13 +533,13 @@ impl<O: Output> Video<O> {
 						if restart {
 							buffers.lock().front_mut().unwrap().restart = false;
 						}
-						let picture = if first && queue.is_empty() {
-							Picture::First { frame, restart }
+						let kind = if first && queue.is_empty() {
+							PictureKind::First { frame, restart }
 						} else {
-							Picture::Next { frame, restart }
+							PictureKind::Next { frame, restart }
 						};
 						first = false;
-						queue.insert(index, picture);
+						queue.insert(index, Picture { run: run.clone(), kind });
 						placed = true;
 					}
 					if placed {

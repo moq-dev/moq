@@ -3,14 +3,13 @@
 // Mirrors rs/moq-net/tests/integration/history_after_live.rs.
 
 import { expect, spyOn, test } from "bun:test";
-import { Duration, sleep, timeout, yieldNow } from "@moq/clock";
-import type { Manual } from "@moq/clock/test";
+import { Duration } from "@moq/clock";
 import type { Consumer as BroadcastConsumer } from "./broadcast.ts";
-import { useManualClock } from "./clock.test-util.ts";
 import { accept, connect } from "./connection/index.ts";
 import type { Session } from "./connection/session.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound } from "./error.ts";
+import { fixture } from "./fixture.test-util.ts";
 import * as Ietf from "./ietf/index.ts";
 import { Publisher } from "./ietf/publisher.ts";
 import { RangeFetch } from "./ietf/range.ts";
@@ -24,8 +23,6 @@ import { Reader } from "./stream.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Ordered, Subscription } from "./track.ts";
 import { wireOf } from "./wire.ts";
-
-const manual = useManualClock();
 
 const url = new URL("https://localhost:4443/test");
 const path = Path.from("vod");
@@ -60,26 +57,33 @@ interface Options {
 
 /** A finished track read over `hops`, its catalog still open. */
 async function chain({ hops, groups, passthrough = false, maxAge = null, empty = false }: Options) {
-	const source = new OriginProducer();
-	const route = source.route(path);
-	const catalog = defined(route.broadcast.createTrack("catalog", { timescale: Timescale.MILLI }));
-	const track = defined(
-		route.broadcast.createTrack("video", { ...(passthrough ? {} : { timescale: Timescale.MICRO }), maxAge }),
+	const { scope, during, advance, drive: driveFor } = fixture();
+	function hold<T extends { close(): void }>(resource: T) {
+		return scope.adopt(resource, (value) => value.close());
+	}
+	function drive<T>(work: PromiseLike<T>) {
+		return driveFor(STALL, work);
+	}
+
+	const source = hold(new OriginProducer());
+	const broadcast = hold(source.route(path).broadcast);
+	hold(defined(broadcast.createTrack("catalog", { timescale: Timescale.MILLI })));
+	const track = hold(
+		defined(broadcast.createTrack("video", { ...(passthrough ? {} : { timescale: Timescale.MICRO }), maxAge })),
 	);
 	const at = (micros: number) =>
 		passthrough ? Timestamp.unscaled(BigInt(micros)) : new Timestamp(micros, Timescale.MICRO);
-	const publish = (finish = true, start = 0, end = groups) => {
-		for (let i = start; i < end; i++) {
+	const publish = () => {
+		for (let i = 0; i < groups; i++) {
 			const key = FIRST + i * STEP;
 			const group = track.appendGroup({ payload, timestamp: at(key) });
 			for (let frame = 1; frame < FRAMES; frame++)
 				group.writeFrame({ payload, timestamp: at(passthrough ? key : key + (frame * STEP) / FRAMES) });
 			group.finish();
 		}
-		if (finish) track.finish();
+		track.finish();
 	};
 	if (!empty) publish();
-	const closers = [() => source.close(), () => route.broadcast.close(), () => track.close(), () => catalog.close()];
 	const remotes: BroadcastConsumer[] = [];
 	const viewers: Session[] = [];
 	const publishers: Session[] = [];
@@ -87,77 +91,70 @@ async function chain({ hops, groups, passthrough = false, maxAge = null, empty =
 	let origin = source;
 	for (const alpn of hops) {
 		const pair = createMockTransportPair(alpn);
-		const [viewer, publisher] = await Promise.all([
-			connect({ url, transport: pair.client }),
-			accept({ transport: pair.server, url, publish: origin.consume() }),
-		]);
-		const remote = wireOf(viewer).consume(path);
+		// A test can time out before either session is ready.
+		hold(pair.client);
+		hold(pair.server);
+		const [viewer, publisher] = await during(
+			Promise.all([
+				connect({ url, transport: pair.client }),
+				accept({ transport: pair.server, url, publish: origin.consume() }),
+			]),
+		);
+		scope.defer(() => publisher.abort());
+		scope.defer(() => viewer.abort());
+		const remote = hold(wireOf(viewer).consume(path));
 		remotes.push(remote);
 		transports.push(pair.server);
 		viewers.push(viewer);
 		publishers.push(publisher);
-		const next = new OriginProducer();
-		const claim = next.claim(path);
+		const next = hold(new OriginProducer());
+		const claim = scope.use(next.claim(path));
 		void (async () => {
 			for await (const request of claim.requested()) request.serve(remote.clone());
 		})();
-		closers.push(
-			() => publisher.abort(),
-			() => viewer.abort(),
-			() => remote.close(),
-			() => next.close(),
-			() => claim.close(),
-		);
 		origin = next;
 	}
 	return {
+		advance,
+		drive,
+		hold,
+		scope,
 		track,
 		publish,
 		/** The broadcast as the session of each hop reads it, publisher first. */
 		remotes,
 		/** The broadcast as the last hop's origin routes it. */
-		routed: () => origin.consume().request(path).broadcast(),
+		routed: async () => hold(await during(origin.consume().request(path).broadcast())),
 		/** The transport each hop publishes over. */
 		transports,
 		/** Each hop's sessions. */
 		viewers,
 		publishers,
-		close() {
-			for (const close of closers.reverse()) close();
+		/** An independent read must release its copy before the next subscription. */
+		async read(remote: BroadcastConsumer, subscription: Subscription) {
+			const reader = hold(remote.track("video").subscribe(subscription).ordered());
+			const got = await drive(drain(reader));
+			reader.close();
+			return got;
 		},
 	};
 }
 
-/** What an ordered `subscription` reads to its end: how many frames, of which consecutive groups. */
-function read(clock: Manual, remote: BroadcastConsumer, subscription: Subscription) {
-	return drain(clock, remote.track("video").subscribe(subscription).ordered());
-}
-
-/** The live edge, read as a client probing the track does: its first group and end known, then dropped. */
-async function probe(clock: Manual, remote: BroadcastConsumer) {
-	const subscriber = remote.track("video").subscribe(LATEST);
-	await clock.drive(timeout(STALL, subscriber.info()));
-	const reader = subscriber.ordered();
-	await clock.drive(timeout(STALL, reader.finished()));
-	return drain(clock, reader);
-}
-
-/** Read `reader` to its end, then `close` it. */
-async function drain(clock: Manual, reader: Ordered, close = true) {
+/** The caller drives the entire drain once, avoiding a timer and host task per frame. */
+async function drain(reader: Ordered) {
 	const got = { first: undefined as number | undefined, groups: 0, frames: 0 };
-	try {
-		for (;;) {
-			const group = await clock.drive(timeout(STALL, reader.nextGroup()));
-			if (!group) return got;
+	for (;;) {
+		const group = await reader.nextGroup();
+		if (!group) return got;
+		try {
 			const index = (Number(group.start) - FIRST) / STEP;
 			got.first ??= index;
 			expect(index).toBe(got.first + got.groups);
 			got.groups++;
-			while (await clock.drive(timeout(STALL, group.readFrame()))) got.frames++;
+			while (await group.readFrame()) got.frames++;
+		} finally {
 			group.close();
 		}
-	} finally {
-		if (close) reader.close();
 	}
 }
 
@@ -181,25 +178,27 @@ for (const [name, hops, prewarmed] of [
 ] as [string, Alpn[], boolean][]) {
 	for (const passthrough of [false, true]) {
 		test(`history after a finished live-edge read, ${name}, passthrough=${passthrough}`, async () => {
-			const clock = manual();
-			const { remotes, transports, close } = await chain({ hops, groups: 200, passthrough });
-			let warm: Ordered | undefined;
-			try {
-				if (prewarmed) {
-					// Held open, so the relay keeps the copy it filled.
-					warm = remotes[0].track("video").subscribe(ALL).ordered();
-					expect(await drain(clock, warm, false)).toEqual(whole(200));
-				}
-				const filled = transports[0].sendStreams.uni.length;
-				const viewer = defined(remotes.at(-1));
-				expect(await probe(clock, viewer)).toEqual(whole(200, 199));
-				expect(await read(clock, viewer, ALL)).toEqual(whole(200));
-				// Lite-07 lets an ended copy go once its feed closed, so its relay asks again.
-				if (prewarmed && hops[0] !== L7) expect(transports[0].sendStreams.uni.length).toBe(filled);
-			} finally {
-				warm?.close();
-				close();
+			// A lite-07 viewer over lite-06 opens a recovery per run. Even 100 groups before the
+			// live edge span multiple FILL_WORK batches in #driveFills on both cold and warm relays.
+			const groups = hops[0] === L6 && hops[1] === L7 ? 101 : 200;
+			const { remotes, transports, hold, drive, read } = await chain({ hops, groups, passthrough });
+			if (prewarmed) {
+				// Held open, so the relay keeps the copy it filled.
+				const warm = hold(remotes[0].track("video").subscribe(ALL).ordered());
+				expect(await drive(drain(warm))).toEqual(whole(groups));
 			}
+			const filled = transports[0].sendStreams.uni.length;
+			const viewer = defined(remotes.at(-1));
+			// Probe the live edge, waiting for its start and end, then drop it before asking for history.
+			const probe = hold(viewer.track("video").subscribe(LATEST));
+			await drive(probe.info());
+			const reader = probe.ordered();
+			await drive(reader.finished());
+			expect(await drive(drain(reader))).toEqual(whole(groups, groups - 1));
+			reader.close();
+			expect(await read(viewer, ALL)).toEqual(whole(groups));
+			// Lite-07 lets an ended copy go once its feed closed, so its relay asks again.
+			if (prewarmed && hops[0] !== L7) expect(transports[0].sendStreams.uni.length).toBe(filled);
 		});
 	}
 }
@@ -214,47 +213,36 @@ for (const [name, alpn] of [
 ] as [string, Alpn][]) {
 	for (const routed of [false, true]) {
 		test(`a first read after the track ended gets its history, ${name}, routed=${routed}`, async () => {
-			const clock = manual();
-			const chained = await chain({ hops: [alpn], groups: 25 });
-			try {
-				const remote = routed ? await chained.routed() : chained.remotes[0];
-				const reader = remote.track("video").subscribe(ALL).ordered();
-				await clock.drive(timeout(STALL, reader.finished()));
-				await clock.drive(sleep(Duration.secs(5)));
-				// The clean end says the track is over, not that this reader has it all.
-				expect(await clock.drive(timeout(STALL, reader.closed))).toBeNull();
-				expect(await drain(clock, reader)).toEqual(whole(25));
-				if (routed) remote.close();
-			} finally {
-				chained.close();
-			}
+			const { remotes, routed: route, hold, drive, advance } = await chain({ hops: [alpn], groups: 25 });
+			const remote = routed ? await route() : remotes[0];
+			const reader = hold(remote.track("video").subscribe(ALL).ordered());
+			await drive(reader.finished());
+			await advance(Duration.secs(5));
+			// The clean end says the track is over, not that this reader has it all.
+			expect(await drive(reader.closed)).toBeNull();
+			expect(await drive(drain(reader))).toEqual(whole(25));
 		});
 
 		// As groups arrive the live edge comes first, leaving nothing unread while its history is fetched.
 		for (const late of [false, true]) {
 			test(`an arrival read gets the history of an ended track, ${name}, routed=${routed}, late=${late}`, async () => {
-				const clock = manual();
-				const chained = await chain({ hops: [alpn], groups: 25 });
-				try {
-					const remote = routed ? await chained.routed() : chained.remotes[0];
-					const reader = remote.track("video").subscribe({ ranges: [{}] });
-					if (late) {
-						await clock.drive(timeout(STALL, reader.finished()));
-						await clock.drive(sleep(Duration.secs(5)));
-					}
+				const { remotes, routed: route, hold, drive, advance } = await chain({ hops: [alpn], groups: 25 });
+				const remote = routed ? await route() : remotes[0];
+				const reader = hold(remote.track("video").subscribe({ ranges: [{}] }));
+				if (late) {
+					await drive(reader.finished());
+					await advance(Duration.secs(5));
+				}
+				const arrivals = async () => {
 					const got = new Set<number>();
 					for (;;) {
-						const group = await clock.drive(timeout(STALL, reader.recvGroup()));
-						if (!group) break;
+						const group = await reader.recvGroup();
+						if (!group) return got.size;
 						got.add((Number(group.start) - FIRST) / STEP);
 						group.close();
 					}
-					expect(got.size).toBe(25);
-					reader.close();
-					if (routed) remote.close();
-				} finally {
-					chained.close();
-				}
+				};
+				expect(await drive(arrivals())).toBe(25);
 			});
 		}
 	}
@@ -267,19 +255,13 @@ for (const [name, alpn] of [
 	["draft-22", D22],
 ] as [string, Alpn][]) {
 	test(`a range narrowed below a track's groups ends with it, ${name}`, async () => {
-		const clock = manual();
-		const { publish, remotes, close } = await chain({ hops: [alpn], groups: 4, empty: true });
-		try {
-			const reader = remotes[0].track("video").subscribe(ALL).ordered();
-			await clock.drive(sleep(Duration.secs(1)));
-			reader.update({ ranges: [{ start: 0n, end: BigInt(FIRST - 1), order: "ascending" }] });
-			await clock.drive(sleep(Duration.secs(1)));
-			publish();
-			expect(await clock.drive(timeout(STALL, reader.nextGroup()))).toBeUndefined();
-			reader.close();
-		} finally {
-			close();
-		}
+		const { publish, remotes, hold, drive, advance } = await chain({ hops: [alpn], groups: 4, empty: true });
+		const reader = hold(remotes[0].track("video").subscribe(ALL).ordered());
+		await advance(Duration.secs(1));
+		reader.update({ ranges: [{ start: 0n, end: BigInt(FIRST - 1), order: "ascending" }] });
+		await advance(Duration.secs(1));
+		publish();
+		expect(await drive(reader.nextGroup())).toBeUndefined();
 	});
 }
 
@@ -293,107 +275,15 @@ for (const [name, hops] of [
 	["lite-06 to a lite-07 viewer", [L6, L7]],
 ] as [string, Alpn[]][]) {
 	test(`a wider reader beside an empty bounded one gets the track, ${name}`, async () => {
-		const clock = manual();
-		const { remotes, close } = await chain({ hops, groups: 4 });
-		try {
-			const viewer = defined(remotes.at(-1));
-			const below: Subscription = { ranges: [{ start: 0n, end: BigInt(FIRST - 1), order: "ascending" }] };
-			const bounded = viewer.track("video").subscribe(below).ordered();
-			expect(await clock.drive(timeout(STALL, bounded.nextGroup()))).toBeUndefined();
-			expect(await read(clock, viewer, LATEST)).toEqual(whole(4, 3));
-			expect(await read(clock, viewer, ALL)).toEqual(whole(4));
-			bounded.close();
-		} finally {
-			close();
-		}
+		const { remotes, hold, drive, read } = await chain({ hops, groups: 4 });
+		const viewer = defined(remotes.at(-1));
+		const below: Subscription = { ranges: [{ start: 0n, end: BigInt(FIRST - 1), order: "ascending" }] };
+		const bounded = hold(viewer.track("video").subscribe(below).ordered());
+		expect(await drive(bounded.nextGroup())).toBeUndefined();
+		expect(await read(viewer, LATEST)).toEqual(whole(4, 3));
+		expect(await read(viewer, ALL)).toEqual(whole(4));
 	});
 }
-
-for (const [name, hops, retainedCases] of [
-	["direct lite-06", [L6], [false, true]],
-	["single draft-22", [D22], [false, true]],
-	["draft-22 to lite-06", [D22, L6], [false, true]],
-	// IETF copies deliberately do not use the legacy-feed proof from this fix.
-	["lite-06 to draft-22", [L6, D22], [false]],
-] as [string, Alpn[], boolean[]][]) {
-	for (const retained of retainedCases) {
-		test(`a latest reader beside a nonempty bounded copy gets only the latest group, ${name}, retained=${retained}`, async () => {
-			const clock = manual();
-			const { remotes, close } = await chain({ hops, groups: 4 });
-			try {
-				const viewer = defined(remotes.at(-1));
-				let held: Ordered | undefined;
-				if (retained) {
-					const bounded: Subscription = {
-						ranges: [{ start: 0n, end: BigInt(FIRST + STEP), order: "ascending" }],
-					};
-					held = viewer.track("video").subscribe(bounded).ordered();
-					expect(await drain(clock, held, false)).toEqual(whole(2));
-				}
-				expect(await read(clock, viewer, LATEST)).toEqual(whole(4, 3));
-				if (retained) expect(await read(clock, viewer, ALL)).toEqual(whole(4));
-				held?.close();
-			} finally {
-				close();
-			}
-		});
-	}
-}
-
-test("a latest reader beside a nonempty bounded lite-06 copy gets a group before an open track ends", async () => {
-	const clock = manual();
-	const { publish, track, remotes, close } = await chain({ hops: [L6], groups: 4, empty: true });
-	try {
-		const viewer = defined(remotes.at(-1));
-		const bounded: Subscription = { ranges: [{ start: 0n, end: BigInt(FIRST + STEP), order: "ascending" }] };
-		const held = viewer.track("video").subscribe(bounded).ordered();
-		await clock.drive(timeout(STALL, held.info()));
-		await clock.drive(sleep(Duration.millis(1)));
-		publish(false, 0, 2);
-		await clock.drive(yieldNow());
-		for (let index = 0; index < 2; index++) {
-			const group = defined(await clock.drive(timeout(STALL, held.nextGroup())));
-			expect(Number(group.start)).toBe(FIRST + index * STEP);
-			group.close();
-		}
-		const latest = viewer.track("video").subscribe(LATEST).ordered();
-		await clock.drive(yieldNow());
-		publish(false, 2, 3);
-		await clock.drive(yieldNow());
-		const group = defined(await clock.drive(timeout(STALL, latest.nextGroup())));
-		expect(Number(group.start)).toBe(FIRST + 2 * STEP);
-		group?.close();
-		publish(false, 3, 4);
-		const final = defined(await clock.drive(timeout(STALL, latest.nextGroup())));
-		expect(Number(final.start)).toBe(FIRST + 3 * STEP);
-		final.close();
-		track.finish();
-		expect(await clock.drive(timeout(STALL, latest.nextGroup()))).toBeUndefined();
-		held.close();
-		latest.close();
-	} finally {
-		close();
-	}
-});
-
-test("a finite live join follows the lite-06 live edge through its end", async () => {
-	const clock = manual();
-	const { publish, track, remotes, close } = await chain({ hops: [L6], groups: 4, empty: true });
-	try {
-		const viewer = defined(remotes.at(-1));
-		const live: Subscription = {
-			ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } }, end: BigInt(FIRST + 4 * STEP) }],
-		};
-		const reader = viewer.track("video").subscribe(live).ordered();
-		await clock.drive(timeout(STALL, reader.info()));
-		await clock.drive(sleep(Duration.millis(1)));
-		publish(false);
-		track.finish();
-		expect(await drain(clock, reader)).toEqual(whole(4, 3));
-	} finally {
-		close();
-	}
-});
 
 // A publisher's max age clamps an unlimited reader's budget to the one a finite reader asks, so only
 // what each asked tells them apart: the finite one stays behind the live edge's start on a wire whose
@@ -406,29 +296,19 @@ for (const [name, alpn, first] of [
 	["draft-22", D22, 0],
 ] as [string, Alpn, number][]) {
 	test(`a publisher's max age leaves history unlimited, ${name}`, async () => {
-		const clock = manual();
 		const age = Duration.secs(10);
-		const { remotes, close } = await chain({ hops: [alpn], groups: 25, maxAge: age });
-		try {
-			expect(await read(clock, remotes[0], LATEST)).toEqual(whole(25, 24));
-			const finite: Subscription = { ranges: [{ start: { live: { min: null, max: age } }, order: "ascending" }] };
-			expect(await read(clock, remotes[0], finite)).toEqual(whole(25, first));
-			expect(await read(clock, remotes[0], ALL)).toEqual(whole(25));
-		} finally {
-			close();
-		}
+		const { remotes, read } = await chain({ hops: [alpn], groups: 25, maxAge: age });
+		expect(await read(remotes[0], LATEST)).toEqual(whole(25, 24));
+		const finite: Subscription = { ranges: [{ start: { live: { min: null, max: age } }, order: "ascending" }] };
+		expect(await read(remotes[0], finite)).toEqual(whole(25, first));
+		expect(await read(remotes[0], ALL)).toEqual(whole(25));
 	});
 
 	// A bounded history read below every group a finished track holds ends rather than waiting.
 	test(`a bounded read below a finished track's groups ends, ${name}`, async () => {
-		const clock = manual();
-		const { remotes, close } = await chain({ hops: [alpn], groups: 4 });
-		try {
-			const below: Subscription = { ranges: [{ start: 0n, end: BigInt(FIRST - 1), order: "ascending" }] };
-			expect(await read(clock, remotes[0], below)).toEqual({ first: undefined, groups: 0, frames: 0 });
-		} finally {
-			close();
-		}
+		const { remotes, read } = await chain({ hops: [alpn], groups: 4 });
+		const below: Subscription = { ranges: [{ start: 0n, end: BigInt(FIRST - 1), order: "ascending" }] };
+		expect(await read(remotes[0], below)).toEqual({ first: undefined, groups: 0, frames: 0 });
 	});
 }
 
@@ -440,17 +320,16 @@ for (const [name, alpn] of [
 ] as [string, Alpn][]) {
 	for (const passthrough of [false, true]) {
 		test(`a finite join over an ended ${name} copy loses no history, passthrough=${passthrough}`, async () => {
-			const clock = manual();
-			const { remotes, close } = await chain({ hops: [alpn, L7], groups: 25, passthrough });
-			try {
-				expect(await read(clock, remotes[1], LATEST)).toEqual(whole(25, 24));
-				const finite: Subscription = { ranges: [{ start: { live: { min: null, max: Duration.secs(1) } } }] };
-				const reader = remotes[1].track("video").subscribe(finite).ordered();
-				const got: number[] = [];
-				const missing: number[] = [];
+			const { remotes, hold, drive, read } = await chain({ hops: [alpn, L7], groups: 25, passthrough });
+			expect(await read(remotes[1], LATEST)).toEqual(whole(25, 24));
+			const finite: Subscription = { ranges: [{ start: { live: { min: null, max: Duration.secs(1) } } }] };
+			const reader = hold(remotes[1].track("video").subscribe(finite).ordered());
+			const got: number[] = [];
+			const missing: number[] = [];
+			const items = async () => {
 				for (;;) {
-					const item = await clock.drive(timeout(STALL, reader.nextItem()));
-					if (!item) break;
+					const item = await reader.nextItem();
+					if (!item) return;
 					if (item.kind === "group") {
 						got.push((Number(item.group.start) - FIRST) / STEP);
 						item.group.close();
@@ -461,13 +340,12 @@ for (const [name, alpn] of [
 						}
 					}
 				}
-				reader.close();
-				expect(missing).toEqual([]);
-				expect(got.at(-1)).toBe(24);
-				expect(await read(clock, remotes[1], ALL)).toEqual(whole(25));
-			} finally {
-				close();
-			}
+			};
+			await drive(items());
+			reader.close();
+			expect(missing).toEqual([]);
+			expect(got.at(-1)).toBe(24);
+			expect(await read(remotes[1], ALL)).toEqual(whole(25));
 		});
 	}
 }
@@ -491,8 +369,7 @@ for (const passthrough of [false, true]) {
 	for (const finished of [false, true]) {
 		for (const first of ["fill", "tail"] as const) {
 			test(`a draft-22 range FETCH keeps the group its join lost, passthrough=${passthrough}, finished=${finished}, first=${first}`, async () => {
-				const clock = manual();
-				const { remotes, close } = await chain({ hops: [D22, L7], groups: 25, passthrough });
+				const { remotes, scope, read } = await chain({ hops: [D22, L7], groups: 25, passthrough });
 				const taken = Promise.withResolvers<void>();
 				const end = Promise.withResolvers<void>();
 				const done = { range: Promise.withResolvers<void>(), fill: Promise.withResolvers<void>() };
@@ -546,14 +423,12 @@ for (const passthrough of [false, true]) {
 						end.resolve();
 					}),
 				];
-				try {
-					expect(await read(clock, remotes[1], LATEST)).toEqual(whole(25, 24));
-					for (const spy of spies) expect(spy).toHaveBeenCalled();
-				} finally {
+				scope.defer(() => {
 					for (const gate of [taken, end, done.range, done.fill, tailed]) gate.resolve();
-					close();
 					for (const spy of spies) spy.mockRestore();
-				}
+				});
+				expect(await read(remotes[1], LATEST)).toEqual(whole(25, 24));
+				for (const spy of spies) expect(spy).toHaveBeenCalled();
 			});
 		}
 	}
@@ -567,8 +442,11 @@ for (const [name, alpn] of [
 ] as [string, Alpn][]) {
 	for (const head of ["pending", "writing", "ready"] as const) {
 		test(`a live tail continues its joining head, ${name}, head=${head}`, async () => {
-			const clock = manual();
-			const { track, remotes, close } = await chain({ hops: [alpn], groups: 0, empty: true });
+			const { track, remotes, hold, scope, advance, drive } = await chain({
+				hops: [alpn],
+				groups: 0,
+				empty: true,
+			});
 			const start = Promise.withResolvers<void>();
 			const end = Promise.withResolvers<void>();
 			const landed = Promise.withResolvers<void>();
@@ -590,47 +468,45 @@ for (const [name, alpn] of [
 				await tail.promise;
 				return handleGroup.apply(this, args);
 			});
+			scope.defer(() => {
+				start.resolve();
+				end.resolve();
+				tail.resolve();
+				fetched.mockRestore();
+				tailed.mockRestore();
+			});
 			const at = (millis: number) => new Timestamp(FIRST + millis * 1000, Timescale.MICRO);
 			const group = track.appendGroup({ payload, timestamp: at(0) });
 			group.writeFrame({ payload, timestamp: at(1) });
-			const reader = remotes[0].track("video").subscribe(LATEST).ordered();
-			try {
-				await clock.drive(timeout(STALL, reader.info()));
-				const next = reader.nextGroup();
-				if (head !== "pending") {
-					start.resolve();
-					// Held from before the tail lands, so a copy fetched again could not stand in for it.
-					await clock.drive(timeout(STALL, next));
-				}
-				if (head === "ready") {
-					end.resolve();
-					await clock.drive(timeout(STALL, landed.promise));
-				}
-				tail.resolve();
-				// The rest of the group is all its live stream carries.
-				group.writeFrame({ payload, timestamp: at(2) });
-				group.finish();
-				track.finish();
-				await clock.drive(sleep(Duration.millis(10)));
+			const reader = hold(remotes[0].track("video").subscribe(LATEST).ordered());
+			await drive(reader.info());
+			const next = reader.nextGroup();
+			if (head !== "pending") {
 				start.resolve();
-				end.resolve();
-				const got = defined(await clock.drive(timeout(STALL, next)));
-				for (let frame = 0; frame < 3; frame++)
-					expect(await clock.drive(timeout(STALL, got.readFrame()))).toBeDefined();
-				expect(await clock.drive(timeout(STALL, got.readFrame()))).toBeUndefined();
-				expect(await clock.drive(timeout(STALL, reader.nextGroup()))).toBeUndefined();
-				got.close();
-				expect(fetched).toHaveBeenCalledTimes(1);
-				expect(tailed).toHaveBeenCalled();
-			} finally {
-				start.resolve();
-				end.resolve();
-				tail.resolve();
-				reader.close();
-				close();
-				fetched.mockRestore();
-				tailed.mockRestore();
+				// Held from before the tail lands, so a copy fetched again could not stand in for it.
+				await drive(next);
 			}
+			if (head === "ready") {
+				end.resolve();
+				await drive(landed.promise);
+			}
+			tail.resolve();
+			// The rest of the group is all its live stream carries.
+			group.writeFrame({ payload, timestamp: at(2) });
+			group.finish();
+			track.finish();
+			await advance(Duration.millis(10));
+			start.resolve();
+			end.resolve();
+			const got = hold(defined(await drive(next)));
+			const frames = async () => {
+				for (let frame = 0; frame < 3; frame++) expect(await got.readFrame()).toBeDefined();
+				expect(await got.readFrame()).toBeUndefined();
+				expect(await reader.nextGroup()).toBeUndefined();
+			};
+			await drive(frames());
+			expect(fetched).toHaveBeenCalledTimes(1);
+			expect(tailed).toHaveBeenCalled();
 		});
 	}
 }
@@ -642,22 +518,16 @@ for (const [name, alpn] of [
 	["draft-22", D22],
 ] as [string, Alpn][]) {
 	test(`a session closing under an ended track's history ends the read, ${name}`, async () => {
-		const clock = manual();
-		const { remotes, viewers, publishers, close } = await chain({ hops: [alpn], groups: 200 });
-		try {
-			const reader = remotes[0].track("video").subscribe(ALL).ordered();
-			expect(await clock.drive(timeout(STALL, reader.nextGroup()))).toBeDefined();
-			publishers[0].abort();
-			const rest = (async () => {
-				while (await reader.nextGroup());
-			})().catch(() => {});
-			await clock.drive(timeout(STALL, rest));
-			// The viewer's session is torn down whole, with nothing left waiting.
-			await clock.drive(timeout(STALL, viewers[0].closed));
-			reader.close();
-		} finally {
-			close();
-		}
+		const { remotes, viewers, publishers, hold, drive } = await chain({ hops: [alpn], groups: 200 });
+		const reader = hold(remotes[0].track("video").subscribe(ALL).ordered());
+		expect(await drive(reader.nextGroup())).toBeDefined();
+		publishers[0].abort();
+		const rest = (async () => {
+			while (await reader.nextGroup());
+		})().catch(() => {});
+		await drive(rest);
+		// The viewer's session is torn down whole, with nothing left waiting.
+		await drive(viewers[0].closed);
 	});
 
 	// Nor on a FETCH the peer answered whose objects never came before it left.
@@ -668,70 +538,59 @@ for (const [name, alpn] of [
 		[true, true],
 	]) {
 		test(`a session closing before a FETCH's objects ends the read, ${name}, routed=${routed}, arrival=${arrival}`, async () => {
-			const clock = manual();
 			const {
 				remotes,
 				routed: route,
 				transports,
 				viewers,
 				publishers,
-				close,
+				hold,
+				advance,
+				drive,
 			} = await chain({
 				hops: [alpn],
 				groups: 25,
 			});
-			try {
-				const remote = routed ? await route() : remotes[0];
-				const track = remote.track("video");
-				const reader = arrival ? track.subscribe({ ranges: [{}] }) : track.subscribe(ALL).ordered();
-				await clock.drive(timeout(STALL, reader.finished()));
-				await clock.drive(sleep(Duration.secs(5)));
-				transports[0].holdUnis();
-				const rest = (async () => {
-					for (;;) {
-						const group = await ("recvGroup" in reader ? reader.recvGroup() : reader.nextGroup());
-						if (!group) return;
-						group.close();
-					}
-				})().catch((err: unknown) => err);
-				await clock.drive(sleep(Duration.millis(100)));
-				expect(transports[0].heldUnis()).toBeGreaterThan(0);
-				publishers[0].abort();
-				// The history was refused, not absent, so the read never passes it for the whole track.
-				expect(await clock.drive(timeout(STALL, rest))).toBeInstanceOf(Error);
-				await clock.drive(timeout(STALL, viewers[0].closed));
-				reader.close();
-				if (routed) remote.close();
-			} finally {
-				close();
-			}
+			const remote = routed ? await route() : remotes[0];
+			const track = remote.track("video");
+			const reader = hold(arrival ? track.subscribe({ ranges: [{}] }) : track.subscribe(ALL).ordered());
+			await drive(reader.finished());
+			await advance(Duration.secs(5));
+			transports[0].holdUnis();
+			const rest = (async () => {
+				for (;;) {
+					const group = await ("recvGroup" in reader ? reader.recvGroup() : reader.nextGroup());
+					if (!group) return;
+					group.close();
+				}
+			})().catch((err: unknown) => err);
+			await advance(Duration.millis(100));
+			expect(transports[0].heldUnis()).toBeGreaterThan(0);
+			publishers[0].abort();
+			// The history was refused, not absent, so the read never passes it for the whole track.
+			expect(await drive(rest)).toBeInstanceOf(Error);
+			await drive(viewers[0].closed);
 		});
 	}
 
 	// Nothing then says where the track ends, so the copy goes once the history already asked lands.
 	test(`a track ending without END_OF_TRACK delivers its history, ${name}`, async () => {
-		const clock = manual();
+		const { remotes, transports, hold, scope, advance, drive } = await chain({ hops: [alpn], groups: 25 });
 		const unmarked = spyOn(hooks, "endTrack").mockImplementation(() => {});
-		const { remotes, transports, close } = await chain({ hops: [alpn], groups: 25 });
-		try {
-			transports[0].holdUnis();
-			const reader = remotes[0].track("video").subscribe(ALL).ordered();
-			const rest = (async () => {
-				let groups = 0;
-				while (await reader.nextGroup()) groups++;
-				return groups;
-			})();
-			// The live edge lands, then the subscription ends with only the FETCH outstanding.
-			await clock.drive(sleep(Duration.millis(100)));
-			while (transports[0].heldUnis() > 1) transports[0].releaseOldestUni();
-			await clock.drive(sleep(Duration.secs(5)));
-			expect(transports[0].heldUnis()).toBeGreaterThan(0);
-			transports[0].release();
-			expect(await clock.drive(timeout(STALL, rest))).toBe(25);
-			reader.close();
-		} finally {
-			unmarked.mockRestore();
-			close();
-		}
+		scope.defer(() => unmarked.mockRestore());
+		transports[0].holdUnis();
+		const reader = hold(remotes[0].track("video").subscribe(ALL).ordered());
+		const rest = (async () => {
+			let groups = 0;
+			while (await reader.nextGroup()) groups++;
+			return groups;
+		})();
+		// The live edge lands, then the subscription ends with only the FETCH outstanding.
+		await advance(Duration.millis(100));
+		while (transports[0].heldUnis() > 1) transports[0].releaseOldestUni();
+		await advance(Duration.secs(5));
+		expect(transports[0].heldUnis()).toBeGreaterThan(0);
+		transports[0].release();
+		expect(await drive(rest)).toBe(25);
 	});
 }

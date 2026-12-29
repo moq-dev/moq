@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 /// Dynamic peer-list source, independent from mesh TLS trust.
 #[serde_with::serde_as]
-#[derive(usage_rs::Args, Clone, Default, Serialize, Deserialize)]
+#[derive(usage_rs::Args, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {

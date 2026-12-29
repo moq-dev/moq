@@ -127,10 +127,10 @@ pub struct Args {
 	/// schema of `test/audio-quality`, whose analyzer reduces it to underruns, trims, and
 	/// silence. Audio only, so it needs `--video off`.
 	///
-	/// With `--output-video` or `--output-audio`, one `frame` line per picture written (its
+	/// With `--output-video` or `--output-audio`, the shared metrics envelope carries one `frame` line per picture written (its
 	/// index, PTS, presentation time on the wall clock and on a monotonic clock from the start
 	/// of playback, and the width and height it was decoded at, before any scaling) and a final
-	/// `manifest` line: the transport, version, and peer's implementation, the catalog's clock,
+	/// `summary` line: the transport, version, and peer's implementation, the catalog's clock,
 	/// each medium's rendition, codec, decoder, and counts, every video rendition the player
 	/// switched to, and the audio skipped, sped up, and run dry.
 	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]
@@ -157,7 +157,7 @@ pub struct Args {
 	pub output_audio_channels: Option<Channels>,
 
 	/// The video decoder: `auto` (hardware first), `hardware`, `software`, or a
-	/// backend name like `nvdec`, `vaapi`, `openh264`, or `kodecs-h264`.
+	/// backend name like `nvdec`, `vaapi`, or `kodecs-h264`.
 	///
 	/// `software` decodes H.264, plus VP8 and VP9 in a build with the `vpx` feature. H.265 and
 	/// AV1 have no software decoder. Software ignores `--vaapi-device` and `--v4l2-decoder`.
@@ -278,6 +278,10 @@ impl Args {
 		use moq_video::decode::{Backend, NAMES};
 
 		self.select.validate()?;
+		anyhow::ensure!(
+			self.select.text_name.is_none(),
+			"playback shows no text; remove --text-name"
+		);
 		anyhow::ensure!(
 			self.render == Render::Window || self.select.video != Some(Mode::Off),
 			"terminal rendering conflicts with --video off"

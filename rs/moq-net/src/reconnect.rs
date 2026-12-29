@@ -12,7 +12,7 @@
 //! By default the policy fails fast until a session is established: the peer accepts the connection
 //! credential (its SETUP, or on moq-lite-07 the AUTH_OK to the connection's own
 //! credential) or drains the session with a GOAWAY. On moq-lite 03/04, which answer the
-//! credential with nothing, staying up past [`Backoff::healthy`] establishes it too; a
+//! credential with nothing, staying up past [`Config::healthy`] establishes it too; a
 //! version with an answer waits for it however long the session stays up. A failed walk,
 //! or a session closed before then, ends the policy
 //! with [`Action::Done`] carrying that error rather than retrying, so a setup mistake
@@ -37,7 +37,7 @@
 //! holds its peer's initial announcements, or until its handover ends.
 
 mod dials;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub mod model;
 mod redirect;
 #[cfg(test)]
@@ -82,8 +82,8 @@ const PROBE_MAX: Duration = Duration::from_secs(300);
 /// session with a GOAWAY, or, on a version with no answer to the credential (moq-lite
 /// 03/04), once it stays up past `healthy`.
 ///
-/// `initial` and `multiplier` set the wait before each retry, `max` caps it, and
-/// `healthy` decides which sessions count as failed attempts. The delays carry jitter,
+/// `initial` and `multiplier` set the wait before each retry, and `max` caps it. The
+/// enclosing [`Config::healthy`] decides which sessions count as failed attempts. The delays carry jitter,
 /// so a fleet knocked offline together does not reconnect in lockstep. `timeout` bounds
 /// every failure; a settled rejection, malformed protocol input, or invalid local
 /// configuration stops retrying. A GOAWAY naming no new URI is no failure: a restarting
@@ -97,7 +97,7 @@ const PROBE_MAX: Duration = Duration::from_secs(300);
 /// redirecting in a loop then wait out this backoff and count against the timeout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub struct Backoff {
 	/// Delay before the first redial. Later delays grow from it, so zero turns retry
 	/// waiting off entirely; an immediate close still counts as a failed attempt and
@@ -109,15 +109,6 @@ pub struct Backoff {
 	pub multiplier: u32,
 	/// Cap on the delay, which caps `initial` too. `None` leaves it uncapped. Defaults to 5 s.
 	pub max: Option<Duration>,
-	/// How long a session must stay up to count as healthy. Must be nonzero. Defaults to 1 s.
-	///
-	/// Where the peer never answers the connection credential, as on moq-lite 03/04, the first
-	/// healthy session establishes the policy. Elsewhere only
-	/// the peer's answer or a GOAWAY establishes it, however long a session stays up.
-	/// A healthy session's end resets the delay and the timeout. One that ends sooner is a
-	/// failed attempt, so a peer that accepts and then drops every session still escalates
-	/// the delay and exhausts the timeout.
-	pub healthy: Duration,
 	/// How long to keep retrying before giving up. `None` (the default) retries forever, so
 	/// an outage of any length recovers on its own; a caller that can react to a persistent
 	/// failure sets one. Zero gives up at the first failure.
@@ -136,7 +127,6 @@ impl Default for Backoff {
 			initial: Duration::from_millis(200),
 			multiplier: 2,
 			max: Some(Duration::from_secs(5)),
-			healthy: Duration::from_secs(1),
 			timeout: None,
 		}
 	}
@@ -145,7 +135,7 @@ impl Default for Backoff {
 /// How a connection hands over to a new session after a peer's GOAWAY.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub struct Handover {
 	/// What to do with the URI the GOAWAY names. Defaults to [`Redirect::SameHost`].
 	pub redirect: Redirect,
@@ -173,7 +163,7 @@ impl Default for Handover {
 /// What to do when a peer's GOAWAY names no URI, meaning it is restarting where we reached it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub enum Restart {
 	/// Redial the same addresses at once while the drained session keeps serving. Right for
 	/// an address that can lead to another node, such as a fleet name a fresh resolve moves
@@ -182,7 +172,7 @@ pub enum Restart {
 	Redial,
 	/// Redial the same addresses once, as [`Self::Redial`] does, and keep serving on the
 	/// drained session meanwhile. A redial that reaches the draining process again, which
-	/// drains it before it is [healthy](Backoff::healthy), then keeps serving until the peer
+	/// drains it before it is [healthy](Config::healthy), then keeps serving until the peer
 	/// closes it, and the connection reconnects as after any drop.
 	///
 	/// Right for an address that names one node which may start its replacement beside the
@@ -193,24 +183,46 @@ pub enum Restart {
 	Handoff,
 }
 
+/// Whether a connection ends after its first session or redials after failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[cfg_attr(feature = "_test", derive(Hash))]
+pub enum Mode {
+	/// Connect once and end when the session ends.
+	Once,
+	/// Redial with the configured backoff, GOAWAY handover, and restart policy.
+	Redial {
+		/// Retry pacing.
+		backoff: Backoff,
+		/// GOAWAY handover policy.
+		goaway: Handover,
+		/// Restart handling.
+		restart: Restart,
+	},
+}
+
+impl Default for Mode {
+	fn default() -> Self {
+		Self::Redial {
+			backoff: Backoff::default(),
+			goaway: Handover::default(),
+			restart: Restart::default(),
+		}
+	}
+}
+
 /// The whole connect policy for one peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub struct Config {
-	/// When to redial, and when to give up.
-	pub backoff: Backoff,
-	/// How to follow a peer's GOAWAY.
-	pub goaway: Handover,
-	/// How to handle a GOAWAY naming no URI, or any GOAWAY on a direct target.
-	pub restart: Restart,
+	/// Whether to connect once or redial with the nested policy.
+	pub mode: Mode,
 	/// The deadline for one dial and its handshake, through the peer's answer to the credential
 	/// on a version that has one. `None` waits forever. Defaults to 30 s.
 	pub timeout: Option<Duration>,
-	/// End when the first session ends instead of redialing. Defaults to false.
-	///
-	/// A GOAWAY then ends it cleanly: with no replacement to dial, leaving is the answer.
-	pub once: bool,
+	/// How long a session must stay up to count as healthy. Must be nonzero. Defaults to 1 s.
+	pub healthy: Duration,
 	/// Whether the dial pins a certificate fingerprint, which verifies only the host it
 	/// was configured for, so a GOAWAY may not move an encrypted dial to another host.
 	pub pinned: bool,
@@ -219,20 +231,78 @@ pub struct Config {
 impl Default for Config {
 	fn default() -> Self {
 		Self {
-			backoff: Backoff::default(),
-			goaway: Handover::default(),
-			restart: Restart::default(),
+			mode: Mode::default(),
 			timeout: Some(Duration::from_secs(30)),
-			once: false,
+			healthy: Duration::from_secs(1),
 			pinned: false,
 		}
+	}
+}
+
+impl Config {
+	fn once(&self) -> bool {
+		matches!(self.mode, Mode::Once)
+	}
+
+	fn backoff(&self) -> Backoff {
+		match self.mode {
+			Mode::Once => Backoff::default(),
+			Mode::Redial { backoff, .. } => backoff,
+		}
+	}
+
+	fn goaway(&self) -> Handover {
+		match self.mode {
+			Mode::Once => Handover::default(),
+			Mode::Redial { goaway, .. } => goaway,
+		}
+	}
+
+	fn restart(&self) -> Restart {
+		match self.mode {
+			Mode::Once => Restart::default(),
+			Mode::Redial { restart, .. } => restart,
+		}
+	}
+
+	#[cfg(test)]
+	fn backoff_mut(&mut self) -> &mut Backoff {
+		if matches!(self.mode, Mode::Once) {
+			self.mode = Mode::default();
+		}
+		let Mode::Redial { backoff, .. } = &mut self.mode else {
+			unreachable!()
+		};
+		backoff
+	}
+
+	#[cfg(test)]
+	fn goaway_mut(&mut self) -> &mut Handover {
+		if matches!(self.mode, Mode::Once) {
+			self.mode = Mode::default();
+		}
+		let Mode::Redial { goaway, .. } = &mut self.mode else {
+			unreachable!()
+		};
+		goaway
+	}
+
+	#[cfg(test)]
+	fn restart_mut(&mut self) -> &mut Restart {
+		if matches!(self.mode, Mode::Once) {
+			self.mode = Mode::default();
+		}
+		let Mode::Redial { restart, .. } = &mut self.mode else {
+			unreachable!()
+		};
+		restart
 	}
 }
 
 /// Whether [`Reconnect::set_targets`] moves a live session whose target is still listed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub enum TargetSwitch {
 	/// Keep the session. The next redial walks the new list.
 	#[default]
@@ -266,7 +336,7 @@ impl Target for Url {
 /// and the peer's answer rather than the error's kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub enum Verdict {
 	/// This address failed; try the next, then back off and retry.
 	Retry,
@@ -284,8 +354,11 @@ pub enum Verdict {
 /// A failure the policy itself decides on.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub enum Failure {
+	/// A caller-configured URL carries `?jwt=` beside configured tokens or a dial signer.
+	#[error("a caller-configured URL carrying ?jwt= cannot be combined with tokens or dials")]
+	UrlJwtWithTokens,
 	/// An address with another to fall back on did not connect in time.
 	#[error("timed out connecting to {0}")]
 	Attempt(String),
@@ -327,7 +400,10 @@ pub enum ConfigError {
 	/// There is no address to dial.
 	#[error("no target to dial")]
 	Empty,
-	/// [`Backoff::healthy`] is zero, which would count every session as healthy and reset
+	/// A caller-configured URL carries `?jwt=` beside configured tokens or a dial signer.
+	#[error("a caller-configured URL carrying ?jwt= cannot be combined with tokens or dials")]
+	UrlJwtWithTokens,
+	/// [`Config::healthy`] is zero, which would count every session as healthy and reset
 	/// the timeout forever under a peer that drops each one on sight.
 	#[error("the healthy threshold must be nonzero")]
 	Healthy,
@@ -337,7 +413,7 @@ pub enum ConfigError {
 #[derive(Clone)]
 pub struct Attempt<A> {
 	target: A,
-	/// The connection credential, from [`Reconnect::with_tokens`].
+	/// The connection credential, from [`Reconnect::new`].
 	token: Option<String>,
 	/// A [`Dials`] signer made `token` for this dial alone.
 	signed: Option<Vec<auth::Token>>,
@@ -398,13 +474,13 @@ pub enum Action<A, E> {
 	Dial(Attempt<A>),
 	/// The live session is established: its peer accepted the connection credential or
 	/// drained it with a GOAWAY, or, on a version with no answer (moq-lite 03/04), it stayed
-	/// up past [`Backoff::healthy`]. Until then a
+	/// up past [`Config::healthy`]. Until then a
 	/// connected session may still be a refusal, so report it as serving only from here.
 	/// Carries the live session, even when a GOAWAY will move it on the next poll.
 	Established(Box<Session>),
 	/// Drop the dial or probe in flight: it ran out its deadline, which already counted as
 	/// its failure, the predecessor's peer redirected while it headed for that peer, or
-	/// [`Reconnect::set_targets`] replaced what it was for.
+	/// [`Reconnect::set_targets`] or [`Reconnect::redial`] superseded it.
 	Abandon,
 	/// The [`predecessor`](Reconnect::predecessor) serves while a replacement is dialed: the
 	/// live session got a GOAWAY or left a fallback and now drains as it, or the replacement
@@ -435,6 +511,7 @@ pub enum Action<A, E> {
 /// [`Error`] a session closes with and the [`Failure`]s the policy decides on.
 pub struct Reconnect<A, E> {
 	core: Policy<A, E>,
+	redial: bool,
 }
 
 type Policy<A, E> = Core<A, E, Watched, dials::Pending<E>, auth::Dial, Runtime<A, E>>;
@@ -488,7 +565,7 @@ enum Step<A, E, H> {
 /// The policy owns all ordering, including polls that emit more than one action.
 /// S is a watched session, P a pending signature, D the credentials previewed
 /// for a probe. The environment supplies their observations and consumes effects.
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq))]
 struct Core<A, E, S, P, D, C> {
 	io: C,
 	retry_from_startup: bool,
@@ -527,7 +604,7 @@ struct Core<A, E, S, P, D, C> {
 	renewed: bool,
 }
 
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq, Hash))]
 enum Phase<A, S, P, D> {
 	/// Walk the targets, unless the tokens ended.
 	Start,
@@ -552,13 +629,13 @@ enum Phase<A, S, P, D> {
 	Done,
 }
 
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq, Hash))]
 struct Dialing {
 	index: usize,
 	deadline: Option<(Instant, Failure)>,
 }
 
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq, Hash))]
 struct Live<A, S, P, D> {
 	session: S,
 	since: Instant,
@@ -607,7 +684,7 @@ impl<A: Clone + PartialEq, S, P, D> Live<A, S, P, D> {
 	}
 }
 
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq, Hash))]
 enum Stage {
 	/// The dial deadline continues to run until a credential answer.
 	Pending(Option<(Instant, Failure)>),
@@ -626,14 +703,14 @@ impl Stage {
 }
 
 /// Probing the preferred transport while the live session runs on a fallback.
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq, Hash))]
 struct Probe<P, D> {
 	/// The wait before the next probe, before jitter.
 	delay: Duration,
 	state: Probing<P, D>,
 }
 
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq, Hash))]
 enum Probing<P, D> {
 	/// The next probe is due at this instant.
 	Due(Instant),
@@ -692,30 +769,13 @@ impl<P, D> Probe<P, D> {
 }
 
 impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reconnect<A, E> {
-	/// Walk `targets` in order under `config`, starting at `now`.
-	pub fn new(config: Config, targets: Vec<A>, now: Instant) -> Result<Self, ConfigError> {
-		Self::build(config, targets, now, Some(Urls::TARGET))
-	}
-
-	/// Present `tokens` on every dial, through [`Attempt::client`].
-	///
-	/// An ended tokens handle ends the policy at its next walk.
-	///
-	/// Applies only to URL targets configured with [`Reconnect::new`].
-	pub fn with_tokens(mut self, tokens: auth::Tokens) -> Self {
-		if self.core.io.urls.is_none() {
-			return self;
-		}
-		if self.core.io.dials.is_some() {
-			tokens.drive();
-		}
-		self.core.io.tokens = Some(tokens);
-		self
+	/// Walk `targets` in order under `config`, presenting `tokens` on every dial.
+	pub fn new(config: Config, targets: Vec<A>, tokens: auth::Tokens, now: Instant) -> Result<Self, ConfigError> {
+		Self::build(config, targets, now, Some(Urls::TARGET), Some(tokens))
 	}
 
 	/// Ask `dials` for the tokens of every dial, as it starts, instead of presenting fixed ones;
-	/// see [`Dials`]. Each answer replaces the tokens from [`with_tokens`](Self::with_tokens), or
-	/// from a handle of their own without one.
+	/// see [`Dials`]. Each answer replaces the tokens from [`Reconnect::new`].
 	///
 	/// They serve one policy: given dials another policy took, even one that ended since, this
 	/// one ends at once with [`Failure::Taken`], leaving them to the other.
@@ -725,7 +785,6 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		if self.core.io.urls.is_none() {
 			return self;
 		}
-		self.core.io.tokens.get_or_insert_with(|| auth::Tokens::new(Vec::new()));
 		// Dials replaced here end as a policy's would, so their answerer stops.
 		if let Some(replaced) = self.core.io.dials.take() {
 			replaced.close();
@@ -734,6 +793,14 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			true => {
 				self.core.io.tokens.as_ref().expect("installed tokens").drive();
 				self.core.io.dials = Some(dials);
+				if self
+					.core
+					.configured
+					.iter()
+					.any(|target| self.core.io.url(target).is_some_and(auth::has_jwt))
+				{
+					self.core.done(Err(Failure::UrlJwtWithTokens.into()));
+				}
 			}
 			false => self.core.done(Err(Failure::Taken.into())),
 		}
@@ -773,12 +840,12 @@ impl<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Recon
 	/// The dialer handles credentials. Every GOAWAY is an in-place restart,
 	/// even when it names a URI. Direct targets never probe a fallback.
 	pub fn direct(config: Config, targets: Vec<A>, now: Instant) -> Result<Self, ConfigError> {
-		Self::build(config, targets, now, None)
+		Self::build(config, targets, now, None, None)
 	}
 
 	/// Retry transient failures even before the first session is established.
 	///
-	/// Defaults to false for both constructors. [`Config::once`] and retry deadlines still apply.
+	/// Defaults to false for both constructors. [`Mode::Once`] and retry deadlines still apply.
 	pub fn with_retry_from_startup(mut self, retry: bool) -> Self {
 		self.core.retry_from_startup = retry;
 		self
@@ -798,16 +865,33 @@ impl<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Recon
 		self
 	}
 
-	fn build(config: Config, targets: Vec<A>, now: Instant, urls: Option<Urls<A>>) -> Result<Self, ConfigError> {
+	fn build(
+		config: Config,
+		targets: Vec<A>,
+		now: Instant,
+		urls: Option<Urls<A>>,
+		tokens: Option<auth::Tokens>,
+	) -> Result<Self, ConfigError> {
 		let io = Runtime {
 			urls,
-			tokens: None,
+			tokens,
 			dials: None,
 			expired: None,
 		};
-		Ok(Self {
+		let mut this = Self {
 			core: Core::new(config, targets, now, io)?,
-		})
+			redial: false,
+		};
+		if this.core.io.tokens.as_ref().is_some_and(|tokens| !tokens.is_empty())
+			&& this
+				.core
+				.configured
+				.iter()
+				.any(|target| this.core.io.url(target).is_some_and(auth::has_jwt))
+		{
+			this.core.done(Err(Failure::UrlJwtWithTokens.into()));
+		}
+		Ok(this)
 	}
 
 	/// The current session from connection until it closes or moves to the predecessor.
@@ -839,6 +923,9 @@ impl<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Recon
 
 	/// Advance to `now`, returning what the caller must do next.
 	pub fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Action<A, E> {
+		if std::mem::take(&mut self.redial) {
+			self.core.redial(now);
+		}
 		match self.core.poll(now, waiter) {
 			Step::Dial(dial) => Action::Dial(dial),
 			Step::Probe(probe) => Action::Probe(probe),
@@ -897,6 +984,16 @@ impl<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Recon
 		self.core.probed(now, result)
 	}
 
+	/// Request a fresh dial, for example after a network or credential change.
+	///
+	/// Poll again immediately. A backoff wakes without extending its retry window, a pending
+	/// dial restarts within that window (drop it on [`Action::Abandon`]), and a serving session hands over under
+	/// the usual pacing and drain rules. The next dial takes fresh credentials and respects
+	/// the peer's redirect. Does nothing in one-shot mode or after [`Action::Done`].
+	pub fn redial(&mut self) {
+		self.redial = true;
+	}
+
 	/// Hand the live session over to a successor, such as to present renewed tokens.
 	///
 	/// The session drains as the [`predecessor`](Self::predecessor), as when leaving a fallback,
@@ -907,7 +1004,7 @@ impl<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Recon
 	/// predecessor still drains, once it is gone. Calls until then make one handover, and any dial
 	/// that starts later meets every call made before it. With neither a session nor a dial, or
 	/// connecting once, it does nothing. The successor of a session younger than
-	/// [`Backoff::healthy`] waits out the backoff's next delay, so repeated calls cannot spin-dial.
+	/// [`Config::healthy`] waits out the backoff's next delay, so repeated calls cannot spin-dial.
 	#[cfg_attr(
 		not(test),
 		expect(dead_code, reason = "quest/0.24/connection-credential-switch.md calls it")
@@ -957,11 +1054,11 @@ where
 		if targets.is_empty() {
 			return Err(ConfigError::Empty);
 		}
-		if config.backoff.healthy.is_zero() {
+		if config.healthy.is_zero() {
 			return Err(ConfigError::Healthy);
 		}
 		Ok(Self {
-			retry: Retry::new(Pacing::new(&config.backoff).initial, now),
+			retry: Retry::new(Pacing::new(&config.backoff(), config.healthy).initial, now),
 			config,
 			configured: targets.clone(),
 			targets,
@@ -993,6 +1090,9 @@ where
 		if self.configured == targets {
 			return Ok(());
 		}
+		if targets.iter().any(|target| self.refuses(target)) {
+			return Err(ConfigError::UrlJwtWithTokens);
+		}
 		let old = std::mem::replace(&mut self.configured, targets);
 		self.targets.clone_from(&self.configured);
 		self.redirect_origin = None;
@@ -1008,7 +1108,7 @@ where
 					self.io.timeout(&live.session);
 					self.phase = Phase::Start;
 				} else if live.superseded
-					&& !self.config.once
+					&& !self.config.once()
 					&& let Some(probe) = &mut live.probe
 					&& matches!(probe.state, Probing::Dialing { .. })
 				{
@@ -1136,14 +1236,14 @@ where
 					let healthy = self
 						.io
 						.is_silent(&live.session)
-						.then(|| live.since.saturating_add(self.config.backoff.healthy));
+						.then(|| live.since.saturating_add(self.config.healthy));
 					let uptime = healthy.is_some_and(|healthy| now >= healthy);
 					if !live.stage.established() && (uptime || self.io.accepted(&live.session, waiter)) {
 						live.stage = Stage::Serving;
 						self.established = true;
 						self.failure = None;
 						if let Some(predecessor) = self.predecessor.as_mut() {
-							predecessor.cap.start(now, self.config.goaway.handover);
+							predecessor.cap.start(now, self.config.goaway().handover);
 						}
 						return Step::Established(self.io.handle(&live.session));
 					}
@@ -1158,7 +1258,7 @@ where
 							self.failure = None;
 							live.stage = Stage::Observed(now);
 							if let Some(predecessor) = self.predecessor.as_mut() {
-								predecessor.cap.start(now, self.config.goaway.handover);
+								predecessor.cap.start(now, self.config.goaway().handover);
 							}
 							return Step::Established(self.io.handle(&live.session));
 						}
@@ -1168,9 +1268,9 @@ where
 						};
 						// A young session drained in place reached the restarting process.
 						// Another redial would only reach it again.
-						let wait = self.config.restart == Restart::Handoff
-							&& at.saturating_duration_since(live.since) < self.config.backoff.healthy;
-						if wait && !self.config.once && (self.io.urls().is_none() || msg.uri().is_empty()) {
+						let wait = self.config.restart() == Restart::Handoff
+							&& at.saturating_duration_since(live.since) < self.config.healthy;
+						if wait && !self.config.once() && (self.io.urls().is_none() || msg.uri().is_empty()) {
 							tracing::info!("peer is restarting; serving until it closes the session");
 							live.stage = Stage::Handoff;
 						} else {
@@ -1185,7 +1285,7 @@ where
 					// A handover asked for while this session's dial or a predecessor was still under
 					// way, now that neither is. A session waiting out a restart keeps it for the
 					// redial its peer's close brings, but one an update superseded leaves regardless.
-					let superseded = live.superseded && !self.config.once;
+					let superseded = live.superseded && !self.config.once();
 					if (superseded || self.requested && !matches!(live.stage, Stage::Handoff))
 						&& live.stage.established()
 						&& self.predecessor.is_none()
@@ -1249,7 +1349,7 @@ where
 						// After the wait, so the window counts only the time after the peer
 						// stops answering.
 						self.retry.start = now;
-					} else if let Some(window) = self.config.backoff.timeout
+					} else if let Some(window) = self.config.backoff().timeout
 						&& now.saturating_duration_since(self.retry.start) >= window
 					{
 						// Checked when the wait ends, not when it began, so a late poll (a
@@ -1257,7 +1357,7 @@ where
 						self.done(Err(self.exhausted(window)));
 						continue;
 					}
-					self.retry.delay = Pacing::new(&self.config.backoff).next(self.retry.delay);
+					self.retry.delay = Pacing::new(&self.config.backoff(), self.config.healthy).next(self.retry.delay);
 					self.phase = Phase::Start;
 				}
 				Phase::Done => return Step::Wait(None),
@@ -1291,7 +1391,7 @@ where
 
 	/// Report that the live session runs on a fallback transport, at `now`.
 	fn fallback(&mut self, now: Instant) {
-		if self.io.urls().is_none() || self.config.once {
+		if self.io.urls().is_none() || self.config.once() {
 			return;
 		}
 		if let Phase::Live(live) = &mut self.phase {
@@ -1344,14 +1444,47 @@ where
 		true
 	}
 
+	fn redial(&mut self, now: Instant) {
+		if self.config.once() {
+			return;
+		}
+		let waiter = kio::Waiter::noop();
+		match &mut self.phase {
+			// Expire the wait, keeping the normal retry deadline check in poll.
+			Phase::Backoff { until, .. } => *until = Instant::ZERO,
+			// An answer or GOAWAY might already be waiting to establish this session.
+			// Publish it first and let the peer's redirect take precedence.
+			Phase::Live(live)
+				if live.stage.established()
+					|| self.io.accepted(&live.session, &waiter)
+					|| matches!(self.io.goaway(&live.session, &waiter), Poll::Ready(Ok(_))) =>
+			{
+				self.handover()
+			}
+			// An in-flight walk may finish past the window, but cannot restart.
+			_ if self
+				.config
+				.backoff()
+				.timeout
+				.is_some_and(|window| now.saturating_duration_since(self.retry.start) >= window) => {}
+			Phase::Live(live) => {
+				// As for a target update, release the unanswered session's auth before redialing.
+				self.io.timeout(&live.session);
+				self.phase = Phase::Start;
+			}
+			Phase::Signing { .. } | Phase::Dialing(_) => {
+				self.abandon = matches!(self.phase, Phase::Dialing(_));
+				self.walk = None;
+				self.phase = Phase::Start;
+			}
+			Phase::Start | Phase::Next { .. } | Phase::Done => {}
+		}
+	}
+
 	/// Hand the live session over to a successor; see [`Reconnect::handover`].
-	#[cfg_attr(
-		not(any(test, feature = "test-support")),
-		expect(dead_code, reason = "quest/0.24/connection-credential-switch.md calls it")
-	)]
 	fn handover(&mut self) {
 		// Connecting once, there is no successor to dial.
-		if self.config.once {
+		if self.config.once() {
 			return;
 		}
 		// The next poll acts on it, once nothing goes first: the peer's own GOAWAY, whose
@@ -1391,7 +1524,7 @@ where
 		let healthy = self.retry.settle(
 			now,
 			now.saturating_duration_since(old.since),
-			&Pacing::new(&self.config.backoff),
+			&Pacing::new(&self.config.backoff(), self.config.healthy),
 		);
 		// Its peer may still redirect us while it drains, which `follow` acts on. A fixed
 		// target never moves, so it needs no watch.
@@ -1401,7 +1534,7 @@ where
 				.then(|| (urls.url)(target).clone())
 		});
 		self.predecessor = Some(Predecessor {
-			cap: Cap::new(now.saturating_add(self.config.goaway.handover), None),
+			cap: Cap::new(now.saturating_add(self.config.goaway().handover), None),
 			session: old.session,
 			closing: false,
 			redirect,
@@ -1422,14 +1555,23 @@ where
 	/// Give the walk about to start a fresh retry window if an update replaced its targets.
 	fn renew(&mut self, now: Instant) {
 		if std::mem::take(&mut self.renewed) {
-			self.retry = Retry::new(Pacing::new(&self.config.backoff).initial, now);
+			self.retry = Retry::new(Pacing::new(&self.config.backoff(), self.config.healthy).initial, now);
 		}
+	}
+
+	/// Whether `target`, one the caller configured, carries a `?jwt=` beside configured tokens
+	/// or a signer. A peer's redirect may, so never ask about one.
+	fn refuses(&self, target: &A) -> bool {
+		self.io.rejects_url_jwt() && self.io.url(target).is_some_and(auth::has_jwt)
 	}
 
 	/// Start a walk, unless the tokens ended. Only a retry's backoff checks the window, so
 	/// the first dial of a run, a healthy migration, and a restart's redial always happen,
 	/// even under a zero window.
 	fn start(&mut self) {
+		if self.redirect_origin.is_none() && self.configured.iter().any(|target| self.refuses(target)) {
+			return self.done(Err(Failure::UrlJwtWithTokens.into()));
+		}
 		// An ended auth handle refuses every later session, so no dial can recover. A fresh
 		// watch only reports an error once its handle has ended.
 		if let Some(err) = self.io.ended() {
@@ -1445,6 +1587,18 @@ where
 			unreachable!("only a live session probes");
 		};
 		let target = live.target.clone();
+		// Tokens set since the session was dialed can't join its caller URL's `?jwt=` on a new
+		// dial. The serving session does without the probe, which resumes once they are cleared.
+		let redirected = self.io.url(&live.origin) != self.io.url(&target);
+		if !redirected && self.refuses(&target) {
+			tracing::warn!("skipping a probe: {}", Failure::UrlJwtWithTokens);
+			if let Phase::Live(live) = &mut self.phase
+				&& let Some(probe) = live.probe.as_mut()
+			{
+				probe.failed(now, C::probe_jitter);
+			}
+			return None;
+		}
 		let deadline = self.config.timeout.map(|timeout| now.saturating_add(timeout));
 		// The serving session is fine, so the probe reports no failure.
 		if let Some(pending) = self.io.request(self.io.url(&target)?, None) {
@@ -1508,8 +1662,13 @@ where
 	}
 
 	/// Ask the caller to dial the target at `index`, or, with [`Dials`], to answer its dial
-	/// first, returning `None` while that is pending.
+	/// first, returning `None` while that is pending or once the target's credentials conflict.
 	fn dial(&mut self, now: Instant, index: usize) -> Option<Step<A, E, C::Handle>> {
+		// Tokens can be set while a walk is under way, after `start` checked its targets.
+		if self.redirect_origin.is_none() && self.refuses(&self.targets[index]) {
+			self.done(Err(Failure::UrlJwtWithTokens.into()));
+			return None;
+		}
 		// This dial takes the latest tokens, so it is the successor any earlier handover asked for.
 		self.requested = false;
 		let url = self.io.url(&self.targets[index]);
@@ -1620,7 +1779,7 @@ where
 		// accepted one is more likely misconfigured (an unknown host, an untrusted certificate,
 		// no version in common) than restarting, and only the caller can fix that. A busy one
 		// is configured right and frees up. After that, every failure retries, whatever its kind.
-		if verdict == Verdict::Unusable || self.config.once || (self.fail_fast() && verdict != Verdict::Busy) {
+		if verdict == Verdict::Unusable || self.config.once() || (self.fail_fast() && verdict != Verdict::Busy) {
 			return self.done(Err(err));
 		}
 		self.queue.push_back(Change::Retrying(err.clone()));
@@ -1631,7 +1790,7 @@ where
 		self.redirect_origin = None;
 		// No URL here: with several targets there isn't one to name, and each attempt
 		// already logged the address it tried.
-		self.back_off(now, self.config.backoff.timeout, false, "reconnecting after backoff");
+		self.back_off(now, self.config.backoff().timeout, false, "reconnecting after backoff");
 	}
 
 	/// Act on a GOAWAY the predecessor's peer sent after we left it, the way
@@ -1648,7 +1807,7 @@ where
 		let redirect = predecessor.redirect.take()?;
 		let target = match msg.map(|msg| {
 			self.config
-				.goaway
+				.goaway()
 				.redirect
 				.target(msg.uri(), &redirect, self.config.pinned)
 		}) {
@@ -1691,14 +1850,14 @@ where
 		let tenure = now.saturating_duration_since(live.since);
 		let target = live.target.clone();
 		let url = self.io.url(&target).cloned();
-		let pacing = Pacing::new(&self.config.backoff);
+		let pacing = Pacing::new(&self.config.backoff(), self.config.healthy);
 		// The connected target owns the policy, including when connecting once. A refused
 		// redirect is terminal: the peer is leaving and named somewhere we won't go, so
 		// redialing the old address or a fallback would ignore it. Once an update gave the
 		// session up, the caller's targets say where to go instead.
 		let assigned = match (&ended, &url) {
 			(Ended::Goaway(msg), Some(url)) if !live.superseded => {
-				match self.config.goaway.redirect.target(msg.uri(), url, self.config.pinned) {
+				match self.config.goaway().redirect.target(msg.uri(), url, self.config.pinned) {
 					Ok(assigned) => assigned,
 					Err(failure) => return self.done(Err(failure.into())),
 				}
@@ -1708,12 +1867,10 @@ where
 		if assigned.is_some() && self.io.urls().is_some_and(|urls| (urls.fixed)(&target)) {
 			return self.done(Err(Failure::Fixed.into()));
 		}
-
-		// Connecting once leaves rather than migrating: there is no replacement to dial, and
-		// a GOAWAY naming no deadline never force-closes, so the peer stops accepting
-		// requests and waits for us. Ignoring it is how both sides end up waiting on each
-		// other forever.
-		if self.config.once && matches!(ended, Ended::Goaway(_)) {
+		// Connecting once leaves rather than migrating. There is no replacement to dial, and a
+		// GOAWAY naming no deadline never force-closes, so the peer stops accepting requests and
+		// waits for us. Validate redirects and fixed targets above before ending cleanly.
+		if self.config.once() && matches!(ended, Ended::Goaway(_)) {
 			return self.done(Ok(()));
 		}
 
@@ -1766,7 +1923,7 @@ where
 		}
 		self.predecessor = Some(Predecessor {
 			cap: Cap::new(
-				now.saturating_add(self.config.goaway.handover),
+				now.saturating_add(self.config.goaway().handover),
 				msg.timeout().map(|timeout| now.saturating_add(timeout)),
 			),
 			session: live.session,
@@ -1799,7 +1956,11 @@ where
 		}
 		// A restart's pacing is not capped by the window: a delay longer than the window
 		// would otherwise spend it all and end the loop without a redial.
-		let window = if restarting { None } else { self.config.backoff.timeout };
+		let window = if restarting {
+			None
+		} else {
+			self.config.backoff().timeout
+		};
 		let reason = if looped {
 			"peer redirected back in a loop; retrying after backoff"
 		} else {
@@ -1814,7 +1975,7 @@ where
 		let err = E::from(err);
 		self.failure = Some(err.clone());
 		// Connecting once, the session ending ends the policy with its close reason.
-		if self.config.once {
+		if self.config.once() {
 			return self.done(Err(err));
 		}
 		// Until a session was established, a close ends the policy as a failed walk does. It
@@ -1845,7 +2006,7 @@ where
 			tracing::warn!(peer = %ShownPeer(url), %err, "session severed immediately, retrying");
 			self.retry.last = Some(err);
 		}
-		self.back_off(now, self.config.backoff.timeout, false, "reconnecting after backoff");
+		self.back_off(now, self.config.backoff().timeout, false, "reconnecting after backoff");
 	}
 
 	/// Wait out the next jittered delay, capped by what remains of `window`, if any.
@@ -1978,6 +2139,9 @@ trait Signer<A, E, P, D> {
 	fn probe_jitter(delay: Duration) -> Duration;
 	fn retry_jitter(delay: Duration) -> Duration;
 	fn ended(&self) -> Option<Error>;
+	fn rejects_url_jwt(&self) -> bool {
+		false
+	}
 	fn request(&mut self, url: &Url, failure: Option<&E>) -> Option<P>;
 	fn answer(&mut self, pending: &P, waiter: &kio::Waiter) -> Poll<Result<Vec<auth::Token>, E>>;
 	fn attempt(&mut self, target: A, signed: Option<Vec<auth::Token>>) -> (Attempt<A>, Option<D>);
@@ -2018,6 +2182,9 @@ impl<A, E: Clone + From<Failure>> Signer<A, E, dials::Pending<E>, auth::Dial> fo
 			return Some(err);
 		}
 		None
+	}
+	fn rejects_url_jwt(&self) -> bool {
+		self.dials.is_some() || self.tokens.as_ref().is_some_and(|tokens| !tokens.is_empty())
 	}
 	fn request(&mut self, url: &Url, failure: Option<&E>) -> Option<dials::Pending<E>> {
 		self.dials
@@ -2089,13 +2256,13 @@ struct Pacing {
 }
 
 impl Pacing {
-	fn new(backoff: &Backoff) -> Self {
+	fn new(backoff: &Backoff, healthy: Duration) -> Self {
 		let max = backoff.max;
 		Self {
 			initial: max.map_or(backoff.initial, |max| backoff.initial.min(max)),
 			max,
 			multiplier: backoff.multiplier.max(1),
-			healthy: backoff.healthy,
+			healthy,
 		}
 	}
 

@@ -21,14 +21,15 @@ harness_browser_tests := '''
     ./capture-idle.browser.ts
     ./capture-channel-count.browser.ts
     ./decoder-recovery.browser.ts
-    ./encoded-preview.browser.ts
     ./harness.browser.ts
     ./net-cleanups.browser.ts
     ./open-gop.browser.ts
+    ./playback-speed.browser.ts
     ./priming.browser.ts
     ./publish-ui.browser.ts
     ./qmux-datagrams.browser.ts
     ./source-selection.browser.ts
+    ./sync-wall.browser.ts
     ./transcript.browser.ts
     ./ui-dom.browser.ts
     ./tone.test.ts
@@ -173,7 +174,7 @@ whip-whep:
 # Transport and lifecycle failure drills.
 [positional-arguments]
 drill *args:
-    just rs test -p moq-relay --features test-support --test drills --run-ignored all "$@"
+    just rs test -p moq-relay --features _test --test drills --run-ignored all "$@"
 
 # Play through a private Linux null device using the shipped headless binary.
 native-play:

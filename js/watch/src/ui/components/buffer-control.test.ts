@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import { stubGlobals } from "@moq/common/test";
 import { Effect, type Getter, Signal } from "@moq/signals";
 import type MoqWatch from "../../element.ts";
-import type { BufferedRanges } from "../../index.ts";
+import type { BufferedRanges, TimelineState } from "../../index.ts";
 import { bufferControl } from "./buffer-control.ts";
-import { fakeDocument } from "./fake-dom.test-util.ts";
+import { delayControls, fakeDocument } from "./fake-dom.test-util.ts";
 
 const STALLED = "#f87171";
 const PLAYING = "#4ade80";
@@ -22,8 +22,9 @@ for (const [video, audio] of [
 			},
 		});
 		const delay: Getter<Duration> = new Signal(Duration.millis(100));
+		const timeline: Getter<TimelineState> = new Signal({ kind: "none" });
 		const watch = {
-			sync: { now: () => Duration.ZERO, out: { delay } },
+			sync: { now: () => Duration.ZERO, out: { delay, timeline } },
 			video: track(video),
 			audio: track(audio),
 		} as MoqWatch;
@@ -49,3 +50,24 @@ for (const [video, audio] of [
 		}
 	});
 }
+
+test("the delay slider leaves a joined player's own setting alone", async () => {
+	const document = fakeDocument();
+	using _globals = stubGlobals({ document, requestAnimationFrame: () => 0, cancelAnimationFrame: () => {} });
+	const { watch, timeline } = delayControls("auto");
+	const effect = new Effect();
+	try {
+		bufferControl(effect, watch);
+		await yieldNow();
+		const [slider] = document.find("buffer-visualization");
+		const press = () => slider.dispatchEvent(Object.assign(new Event("keydown"), { key: "ArrowRight" }));
+		press();
+		expect(watch.delay).toBe("auto");
+		timeline.set({ kind: "apart" });
+		await yieldNow();
+		press();
+		expect(watch.delay).toEqual(Duration.millis(310));
+	} finally {
+		effect.close();
+	}
+});

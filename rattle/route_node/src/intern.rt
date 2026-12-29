@@ -1,0 +1,163 @@
+//! A small number for each name, given out again once nobody refers to it.
+
+use std::clone::ExactClone;
+use std::collections::BTreeMap;
+
+/// How many refer to each number. One that nobody refers to is given out again before a new one is.
+#[derive(Clone, Drop)]
+pub struct Counts {
+    refs: Vec<u32>,
+    free: Vec<u32>,
+}
+
+impl Counts {
+    pub fn new() -> Counts
+        ensures { result.refs ≡ [] }
+    {
+        Counts { refs: Vec::new(), free: Vec::new() }
+    }
+
+    /// A number that nobody refers to, now referred to once. `None` once every number is taken.
+    pub fn open(&mut self) -> Option<u32>
+        ensures unused { (id : ℕ) → result ≡ Some id → specs.referred self.old.refs id ≡ 0 }
+        ensures used { (id : ℕ) → result ≡ Some id → specs.referred self.new.refs id ≡ 1 }
+        ensures others {
+            (id other : ℕ) → result ≡ Some id → other ≢ id
+            → specs.referred self.new.refs other ≡ specs.referred self.old.refs other
+        }
+    {
+        if let Some(id) = self.free.pop() {
+            let at = id as usize;
+            if at < self.refs.len() && self.refs[at] == 0 {
+                self.refs[at] = 1;
+                return Some(id);
+            }
+        }
+        let id = u32::try_from(self.refs.len()).ok()?;
+        self.refs.push(1);
+        Some(id)
+    }
+
+    /// Refer to `id` once more. `false` if nobody did, or too many do.
+    pub fn retain(&mut self, id: u32) -> bool
+        ensures counted {
+            result ≡ true → (1 ≤ specs.referred self.old.refs id)
+            × (specs.referred self.new.refs id ≡ specs.referred self.old.refs id + 1)
+        }
+        ensures refused { result ≡ false → self.new.refs ≡ self.old.refs }
+    {
+        let at = id as usize;
+        if at >= self.refs.len() {
+            return false;
+        }
+        let refs = self.refs[at];
+        if refs == 0 || refs == u32::MAX {
+            return false;
+        }
+        self.refs[at] = refs + 1;
+        true
+    }
+
+    /// Refer to `id` once less. Whether nobody does any more.
+    pub fn release(&mut self, id: u32) -> bool
+        ensures counted { specs.referred self.new.refs id ≡ specs.referred self.old.refs id - 1 }
+        ensures last { result ≡ true → specs.referred self.old.refs id ≡ 1 }
+        ensures length { length self.new.refs ≡ length self.old.refs }
+    {
+        let at = id as usize;
+        if at >= self.refs.len() {
+            return false;
+        }
+        let refs = self.refs[at];
+        if refs == 0 {
+            return false;
+        }
+        self.refs[at] = refs - 1;
+        if refs > 1 {
+            return false;
+        }
+        self.free.push(id);
+        true
+    }
+
+    /// How many refer to `id`.
+    pub fn referred(&self, id: u32) -> u32
+        ensures { result ≡ specs.referred self.now.refs id }
+    {
+        let at = id as usize;
+        if at < self.refs.len() { self.refs[at] } else { 0 }
+    }
+
+    /// How many numbers were ever in use at once.
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.refs }
+    {
+        self.refs.len()
+    }
+}
+
+/// A number for each key, for as long as anyone refers to it.
+#[derive(Drop)]
+#[keyed_by(Ord)]
+pub struct Interner<K: Ord> {
+    counts: Counts,
+    keys: Vec<Option<K>>,
+    ids: BTreeMap<K, u32>,
+}
+
+impl<K: Ord + Clone + ExactClone + Drop> Clone for Interner<K> {
+    fn clone(&self) -> Interner<K> {
+        Interner { counts: self.counts.clone(), keys: self.keys.clone(), ids: self.ids.clone() }
+    }
+}
+
+impl<K: Ord + Clone + ExactClone + Drop> Interner<K> {
+    pub fn new() -> Interner<K> {
+        Interner { counts: Counts::new(), keys: Vec::new(), ids: BTreeMap::new() }
+    }
+
+    /// The number of `key`, referred to once more, and whether it is new. `None` once there are too many.
+    pub fn open(&mut self, key: K) -> Option<(u32, bool)> {
+        if let Some(id) = self.ids.get(&key) {
+            let id = *id;
+            return if self.counts.retain(id) { Some((id, false)) } else { None };
+        }
+        let id = self.counts.open()?;
+        self.ids.insert(key.clone(), id);
+        match self.keys.get_mut(id as usize) {
+            Some(slot) => *slot = Some(key),
+            // A number is used again before a new one is given, so this one is next.
+            None => self.keys.push(Some(key)),
+        }
+        Some((id, true))
+    }
+
+    pub fn retain(&mut self, id: u32) -> bool {
+        self.counts.retain(id)
+    }
+
+    /// Refer to `id` once less. Its key, if nobody does any more.
+    pub fn release(&mut self, id: u32) -> Option<K> {
+        if !self.counts.release(id) {
+            return None;
+        }
+        let key = self.keys.get_mut(id as usize)?.take()?;
+        self.ids.remove(&key);
+        Some(key)
+    }
+
+    pub fn key(&self, id: u32) -> Option<&K> {
+        self.keys.get(id as usize)?.as_ref()
+    }
+
+    pub fn ids(&self) -> &BTreeMap<K, u32>
+        ensures { result.now ≡ self.now.ids }
+    {
+        &self.ids
+    }
+
+    /// How many keys have a number, and how many ever did at once.
+    pub fn len(&self) -> (usize, usize) {
+        (self.ids.len(), self.counts.len())
+    }
+}

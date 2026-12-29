@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 
-use crate::{Claims, Key, KeyOperation, KeySet, Prefix, Rate};
+use crate::{Claims, KeyOperation, Prefix, Rate, SigningKey, VerifyingSet};
 
 /// One fuzz target body: it returns whether the input parsed.
 pub type Target = fn(&[u8]) -> bool;
@@ -31,8 +31,8 @@ const KEYS: &[&str] = &[
 ];
 
 /// The fixed keys, parsed.
-fn keys() -> &'static [Key] {
-	static KEYS_: OnceLock<Vec<Key>> = OnceLock::new();
+fn keys() -> &'static [SigningKey] {
+	static KEYS_: OnceLock<Vec<SigningKey>> = OnceLock::new();
 	KEYS_.get_or_init(|| {
 		KEYS.iter()
 			.map(|jwk| jwk.parse().expect("a fixed key parses"))
@@ -90,10 +90,10 @@ fn issued() -> &'static [Issued] {
 }
 
 /// The verify-only halves of the fixed keys as one set, as `moq auth serve` loads a JWK Set.
-fn set() -> &'static KeySet {
-	static SET: OnceLock<KeySet> = OnceLock::new();
+fn set() -> &'static VerifyingSet {
+	static SET: OnceLock<VerifyingSet> = OnceLock::new();
 	SET.get_or_init(|| {
-		KeySet::new(keys().iter().map(|key| key.public().unwrap_or_else(|_| key.clone()))).expect("distinct kids")
+		VerifyingSet::new(keys().iter().map(|key| key.verifying().expect("fixed key verifies"))).expect("distinct kids")
 	})
 }
 
@@ -137,7 +137,7 @@ fn verify(token: &str) -> bool {
 	};
 	let mut verified = false;
 	for (index, key) in keys().iter().enumerate() {
-		if let Ok(claims) = key.verify_claims(token) {
+		if let Ok(claims) = key.verifying().expect("fixed key verifies").verify_claims(token) {
 			check(index, &claims);
 			verified = true;
 		}
@@ -170,6 +170,8 @@ fn payload(json: &str) -> bool {
 	let signer = &keys()[0];
 	if let Ok(token) = signer.sign(&claims) {
 		let verified = signer
+			.verifying()
+			.expect("fixed key verifies")
 			.verify_claims(&token)
 			.unwrap_or_else(|err| panic!("{token} for {json} does not verify: {err}"));
 		assert_eq!(encode(&verified), encode(&claims), "{json} came back from {token}");
@@ -190,17 +192,17 @@ pub fn jwk(data: &[u8]) -> bool {
 		return false;
 	};
 	match selector & 1 {
-		0 => match Key::from_str(text) {
+		0 => match SigningKey::from_str(text) {
 			Ok(key) => {
 				check_key(&key);
 				true
 			}
 			Err(_) => false,
 		},
-		_ => match KeySet::from_str(text) {
+		_ => match VerifyingSet::from_str(text) {
 			Ok(set) => {
 				for key in set.keys() {
-					check_key(key);
+					let _ = encode(key);
 				}
 				for issued in issued() {
 					if let Ok(key) = set.key(&issued.token)
@@ -223,7 +225,7 @@ pub fn jwk(data: &[u8]) -> bool {
 
 /// The key material that decides what verifies: the public half, or an `oct` key's secret as
 /// HMAC uses it.
-fn material(key: &Key) -> Value {
+fn material<T: serde::Serialize>(key: &T) -> Value {
 	let mut jwk = encode(key);
 	if let Some(secret) = jwk.get("k").and_then(Value::as_str) {
 		jwk["k"] = hmac_key(secret).into();
@@ -253,7 +255,7 @@ fn hmac_key(secret: &str) -> String {
 }
 
 /// A key as JSON, with `key_ops` sorted: it is a set, so its order varies.
-fn encode_key(key: &Key) -> Value {
+fn encode_key(key: &SigningKey) -> Value {
 	let mut jwk = encode(key);
 	if let Some(Value::Array(operations)) = jwk.get_mut("key_ops") {
 		operations.sort_by_key(|operation| operation.to_string());
@@ -262,15 +264,21 @@ fn encode_key(key: &Key) -> Value {
 }
 
 #[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
-fn check_key(key: &Key) {
+fn check_key(key: &SigningKey) {
 	let text = key.to_base64().expect("a parsed key encodes");
-	let again: Key = text
+	let again: SigningKey = text
 		.parse()
 		.unwrap_or_else(|err| panic!("{text} does not parse: {err}"));
 	assert_eq!(encode_key(&again), encode_key(key));
 
 	for issued in issued() {
-		if key.verify_claims(&issued.token).is_ok() {
+		if key.operations.contains(&KeyOperation::Verify)
+			&& key
+				.verifying()
+				.expect("fixed key verifies")
+				.verify_claims(&issued.token)
+				.is_ok()
+		{
 			assert_eq!(
 				material(key),
 				material(&keys()[issued.key]),
@@ -285,10 +293,9 @@ fn check_key(key: &Key) {
 	}
 	// The same key allowed only to verify, by its public half where it has one: a sign-only
 	// key refuses to verify its own tokens.
-	let mut jwk = key.export();
+	let mut jwk = key.to_jwk();
 	jwk.operations = [KeyOperation::Verify].into();
-	let verifier = jwk.import().expect("a parsed key imports");
-	let verifier = verifier.public().unwrap_or(verifier);
+	let verifier = jwk.into_verifying().expect("a parsed key imports");
 	for claims in claims() {
 		let Ok(token) = key.sign(&claims) else { continue };
 		let verified = verifier

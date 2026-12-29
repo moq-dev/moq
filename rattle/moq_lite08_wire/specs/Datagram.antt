@@ -1,0 +1,33 @@
+-- The bytes of DATAGRAMS, and of a datagram.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.moq_coding.specs use Fits, Form, IsText, flag, from_option, is_some, prefixed, varint
+from Rattle.moq_lite08_wire.specs.Fields use IsExt, IsSigned, IsTarget, ext, signed, target
+from Rattle.moq_lite08_wire.types use
+    datagram-Datagram as Datagram, datagram-Datagrams as Datagrams, datagram-DatagramsUpdate as DatagramsUpdate
+from std.List use List, ◌++◌, ◌∷◌
+
+abbrev pub datagrams : Datagrams → Form → List ℕ
+datagrams it form =
+    varint form it.id ++ (target form it.target ++ (prefixed form it.track.now
+      ++ (signed it.priority ∷ varint form (from_option it.max_delay))))
+
+abbrev pub IsDatagrams : Datagrams → Form → Type 0
+IsDatagrams it form =
+    Fits form it.id × IsTarget form it.target × IsText form it.track.now × IsSigned it.priority
+    × Fits form (from_option it.max_delay)
+
+abbrev pub datagrams_update : DatagramsUpdate → Form → List ℕ
+datagrams_update it form = signed it.priority ∷ varint form (from_option it.max_delay)
+
+abbrev pub IsDatagramsUpdate : DatagramsUpdate → Form → Type 0
+IsDatagramsUpdate it form = IsSigned it.priority × Fits form (from_option it.max_delay)
+
+abbrev pub datagram : Form → ℕ → Datagram → List ℕ
+datagram form base it =
+    varint form (base + flag (is_some it.ext)) ++ (varint form it.id ++ (varint form it.timestamp
+      ++ (ext form it.ext ++ it.payload.now)))
+
+abbrev pub IsDatagram : Form → ℕ → Datagram → Type 0
+IsDatagram form base it =
+    Fits form (base + flag (is_some it.ext)) × Fits form it.id × Fits form it.timestamp × IsExt form 65536 it.ext

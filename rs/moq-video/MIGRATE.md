@@ -2,6 +2,79 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### `openh264` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
+
+`kodecs-h264` is the only software H.264 decoder, whether or not the `openh264`
+feature is on. `decode::NAMES` no longer lists `"openh264"`, and
+`decode::Backend::Named("openh264")` fails with `Error::UnknownDecoder`. Name the
+replacement, or let `Backend::Software` pick it:
+
+```rust
+config.backend = decode::Backend::Named("kodecs-h264".into()); // was "openh264"
+```
+
+`Backend::Auto` and `Backend::Software` need no code change, but a build that had
+the feature on decodes in software differently:
+
+- Decoding starts at an open GOP's keyframe rather than waiting for an IDR.
+- An SPS whose level is too low for its picture size, such as 1080p marked level
+  3.1, fails to decode, where OpenH264 only warned. Fix the level at the encoder.
+- A Main or High stream that declares no reorder depth, in its SPS (VUI
+  `max_num_reorder_frames`) or the catalog's `reorder`, is held until the decoded
+  picture buffer fills, up to 16 frames, where OpenH264 held one. Declare the depth
+  in either place, 0 for a stream without B-frames. Picture order count type 2
+  already declares 0.
+- A Baseline stream that declares no depth comes out at once in every build. One
+  that reorders its P pictures must declare its depth, or it loses the late ones.
+
+The `openh264` feature and `encode::Backend::Named("openh264")` still encode. A
+build that enabled the feature only to decode can drop it.
+
+### Rendering uses wgpu 31 ([#14773](https://github.com/moq-dev/moq/pull/14773))
+
+Update applications that use `moq-video`'s `render` feature and expose wgpu
+types to use `wgpu = "31"` alongside `moq-video = "0.23"`. Add
+`texture_binding_view_dimension: None` to ordinary `TextureDescriptor` values,
+replace `TextureFormat::is_srgb()` with `has_srgb_suffix()`, and handle
+`Queue::submit` returning `Option<SubmissionIndex>` instead of an index directly.
+Only retain imported frame keepalives after a successful `Some(submission)`.
+
+On Linux, remove the removed `Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF` feature
+from device requests. wgpu enables the Vulkan DMA-BUF extensions automatically
+where the driver supports them. Use `render::output(&device)` to select
+`Output::Render` or `Output::Cpu` for decode and capture, and continue using
+`render::request_device` when a Vulkan export needs the external semaphore
+extension.
+
+### Hardware codec features are opt-in ([#14740](https://github.com/moq-dev/moq/pull/14740))
+
+The `default` feature set is now empty. Add the backend features your build
+uses to the dependency, such as `mediacodec`, `nvidia`, `v4l2`, or `vaapi`.
+`openh264`, `capture`, `render`, and the other optional features remain
+opt-in. Builds that previously relied on the default hardware codecs should
+name those features explicitly:
+
+```toml
+moq-video = { version = "0.23", features = ["nvidia", "vaapi"] }
+```
+
+This keeps device and driver stacks out of consumers that only decode with the
+pure-Rust software paths. Existing `default-features = false` declarations can
+stay in place while callers migrate to explicit feature lists.
+
+### `frame::vulkan::Slot::new` and `Slot::publish` are `unsafe` ([#14744](https://github.com/moq-dev/moq/pull/14744))
+
+Wrap each call in `unsafe` and uphold the contract in its `# Safety` section, which is unchanged:
+
+```rust
+// SAFETY: the handles are exports of this exact image, which `owner` keeps alive.
+let slot = unsafe { Slot::new(handles, image, owner) }?;
+// SAFETY: the image was released to VK_QUEUE_FAMILY_EXTERNAL before `ready`.
+let (frame, completion) = unsafe { slot.publish(timeline) }?;
+```
+
 ## 0.22.7 -> 0.22.8
 
 ### Default builds fall back to software H.264 decoding ([#12637](https://github.com/moq-dev/moq/pull/12637))

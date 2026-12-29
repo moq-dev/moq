@@ -64,17 +64,12 @@ func (r *Request) Transport() Transport {
 
 // Accept completes the handshake, inheriting the server's origins wherever an argument is nil
 // (a fresh one per session when the server has none). Hold the session to keep the connection
-// alive.
+// alive. The pair remains for source compatibility and is lowered to the FFI's
+// SessionOrigins enum.
 func (r *Request) Accept(ctx context.Context, publish, consume *OriginProducer) (*Session, error) {
-	var ffiPublish, ffiConsume **ffi.MoqOriginProducer
-	if publish != nil {
-		ffiPublish = &publish.inner
-	}
-	if consume != nil {
-		ffiConsume = &consume.inner
-	}
+	origins := sessionOrigins(publish, consume)
 	inner, err := bridge.CallHandle(ctx, r.inner.Cancel, func(ctx context.Context) (*ffi.MoqSession, error) {
-		return r.inner.Accept(ctx, ffiPublish, ffiConsume)
+		return r.inner.Accept(ctx, origins)
 	})
 	if err != nil {
 		return nil, err
@@ -102,8 +97,8 @@ func (r *Request) Cancel() {
 }
 
 // ServerConfig configures a server created with Listen, mirroring moq-ffi's
-// MoqServerConfig as ClientConfig does MoqClientConfig. Empty and nil fields keep
-// the native defaults.
+// MoqServerConfig as ClientConfig does MoqClientConfig. TLS must select a
+// non-empty certificate source. Other empty and nil fields keep native defaults.
 type ServerConfig struct {
 	// Bind is the address to bind, e.g. "127.0.0.1:4443", "[::]:443", or
 	// "localhost:0". Empty binds "[::]:443".
@@ -120,8 +115,8 @@ type ServerConfig struct {
 	// advertised ahead of this module's, as ClientConfig.Implementation is.
 	Implementation string
 	// Publish is the origin whose broadcasts are served to every incoming
-	// session: create routes on it to publish. With neither Publish nor Consume
-	// set, each session gets its own fresh origin.
+	// session: create routes on it to publish. Publish and Consume are retained
+	// for source compatibility. With neither set, directions are isolated.
 	Publish *OriginProducer
 	// Consume is the origin that receives broadcasts published by incoming
 	// sessions. Pass the publish origin here too, created with OriginConfig.Proxy,
@@ -145,25 +140,32 @@ func (c ServerConfig) ffi() (ffi.MoqServerConfig, error) {
 	if err != nil {
 		return ffi.MoqServerConfig{}, err
 	}
+	var tls ffi.MoqServerTls
+	if len(c.TLS.Generate) > 0 {
+		if len(c.TLS.Cert) > 0 || len(c.TLS.Key) > 0 {
+			return ffi.MoqServerConfig{}, ffi.NewMoqErrorConfig("choose TLS files or generated certificates")
+		}
+		tls = ffi.MoqServerTlsGenerate{Hostnames: c.TLS.Generate}
+	} else {
+		if len(c.TLS.Cert) != len(c.TLS.Key) {
+			return ffi.MoqServerConfig{}, ffi.NewMoqErrorConfig("each TLS certificate requires a matching key")
+		}
+		var pairs []ffi.MoqTlsKeyPair
+		for i, cert := range c.TLS.Cert {
+			pairs = append(pairs, ffi.MoqTlsKeyPair{Cert: cert, Key: c.TLS.Key[i]})
+		}
+		tls = ffi.MoqServerTlsFiles{Certs: pairs}
+	}
 	cfg := ffi.MoqServerConfig{
-		Versions: c.Versions,
-		Tls: ffi.MoqServerTls{
-			Cert:     c.TLS.Cert,
-			Key:      c.TLS.Key,
-			Generate: c.TLS.Generate,
-		},
+		Versions:       c.Versions,
+		Tls:            tls,
 		Quic:           quic,
 		Implementation: productTokens(c.Implementation),
+		Origins:        sessionOrigins(c.Publish, c.Consume),
 	}
 	// Go's empty string is the native null, which binds the default address.
 	if c.Bind != "" {
 		cfg.Bind = &c.Bind
-	}
-	if c.Publish != nil {
-		cfg.Publish = &c.Publish.inner
-	}
-	if c.Consume != nil {
-		cfg.Consume = &c.Consume.inner
 	}
 	return cfg, nil
 }
@@ -172,7 +174,6 @@ func (c ServerConfig) ffi() (ffi.MoqServerConfig, error) {
 // server is given shared origins (ServerConfig.Publish, ServerConfig.Consume).
 type Server struct {
 	inner     *ffi.MoqServer
-	localAddr string
 	closeOnce sync.Once
 }
 
@@ -183,30 +184,24 @@ func Listen(ctx context.Context, config ServerConfig) (*Server, error) {
 		return nil, err
 	}
 
-	inner, err := ffi.NewMoqServer(native)
+	inner, err := bridge.CallHandle(ctx, nil, func(ctx context.Context) (*ffi.MoqServer, error) {
+		return ffi.MoqServerListen(ctx, native)
+	})
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{inner: inner}
-
-	addr, err := bridge.Call(ctx, inner.Cancel, inner.Listen)
-	if err != nil {
-		inner.Cancel()
-		return nil, err
-	}
-	s.localAddr = addr
-	return s, nil
+	return &Server{inner: inner}, nil
 }
 
 // LocalAddr is the bound local address.
 func (s *Server) LocalAddr() string {
-	return s.localAddr
+	return s.inner.LocalAddr()
 }
 
 // CertFingerprints returns the SHA-256 fingerprints of the configured TLS
 // certificates, hex-encoded. Useful for pinning a generated self-signed
 // certificate in a browser via WebTransport's serverCertificateHashes.
-func (s *Server) CertFingerprints() ([]string, error) {
+func (s *Server) CertFingerprints() []string {
 	return s.inner.CertFingerprints()
 }
 
@@ -232,6 +227,7 @@ func (s *Server) All(ctx context.Context) iter.Seq2[*Request, error] {
 // Serve accepts every session in a loop, holding each one alive in its own
 // goroutine until it closes, so memory does not grow with past connections. It
 // returns after accepting stops or fails and all of its sessions have closed.
+// Ending ctx closes the listener and every session.
 //
 // To inspect or reject requests, range over All instead:
 //
@@ -271,9 +267,10 @@ func (s *Server) Serve(ctx context.Context) error {
 			if err != nil {
 				return
 			}
-			// Hold the session until it closes; Closed shuts it down if ctx is
-			// cancelled so this goroutine (and the deferred Wait) can't hang.
+			// Hold the session until it closes or ctx ends. Closed ends only its
+			// wait, so Cancel is what disconnects the peer.
 			_ = session.Closed(ctx)
+			session.Cancel(0)
 		}(req)
 	}
 }

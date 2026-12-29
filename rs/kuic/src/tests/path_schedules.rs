@@ -276,9 +276,9 @@ fn run(schedule: &Schedule) -> TestCaseResult {
 	let mut endpoint = endpoint::Config::default();
 	if let Some(lifetime) = schedule.cid_lifetime {
 		let lifetime = Duration::from_millis(lifetime);
-		let generator: crate::endpoint::CidGenerator =
-			Arc::new(move || Box::new(*RandomConnectionIdGenerator::new(8).set_lifetime(lifetime)));
-		endpoint.cid_generator = Some(generator);
+		let mut generator = RandomConnectionIdGenerator::new(8);
+		generator.set_lifetime(lifetime);
+		endpoint.cid_generator = Some(Arc::new(generator));
 	}
 	let mut server = server_config();
 	server.transport.max_paths = NonZeroU8::new(PATHS);

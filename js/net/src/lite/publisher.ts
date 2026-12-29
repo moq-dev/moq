@@ -9,6 +9,7 @@ import { changes, members } from "../auth_tally.ts";
 import type { Audience } from "../bandwidth.ts";
 import type * as broadcast from "../broadcast.ts";
 import { statsOf } from "../connection/stats.ts";
+import type { WebTransportLike } from "../connection/transport.ts";
 import { Withdrawal } from "../connection/withdrawal.ts";
 import { Counts } from "../cover.ts";
 import type * as datagram from "../datagram.ts";
@@ -434,7 +435,7 @@ type Control =
 	| { kind: "error"; error: Error };
 
 type SubscriptionControlOptions = {
-	quic: WebTransport;
+	quic: WebTransportLike;
 	reader: Reader;
 	writer: Writer;
 	version: Version;
@@ -1070,7 +1071,7 @@ export class Publisher {
 	// own announcements.
 	readonly hop: Hop;
 
-	#quic: WebTransport;
+	#quic: WebTransportLike;
 
 	// Select the transport's current or legacy datagram send API once at setup.
 	#datagramWriter?: ReturnType<typeof DatagramStream.datagramWriter>;
@@ -1135,7 +1136,7 @@ export class Publisher {
 	 * @internal
 	 */
 	constructor(
-		quic: WebTransport,
+		quic: WebTransportLike,
 		version: Version,
 		hop: Hop,
 		publish?: OriginConsumer,
@@ -2747,6 +2748,16 @@ export class Publisher {
 		// An unjudged OLD names the narrowest live budget, capped by `Requested.held`. A held OLD had a
 		// finite Max Age when queued and shares the pre-START minimum. Mirrors the Rust `TrackRun::hole`.
 		const holeMessage = (start: bigint, end: bigint, hole: QueuedHole): SubscribeResponse => {
+			// The last group can still abort after SUBSCRIBE_END. While it is open,
+			// give up earlier groups on this request without caching an age verdict.
+			if (hole.reason === "old" || hole.reason === "held-old") {
+				const boundary = hooks.subscriberEnd(track);
+				if (boundary && end < finalKey(boundary)) {
+					const { largest } = hooks.peekLargest(track);
+					if (largest && largest.group + 1n === finalKey(boundary) && !hooks.largestFinished(track, largest))
+						return givenUp(start, end, dropHole(), undefined, this.version);
+				}
+			}
 			if (hole.reason !== "held-old") {
 				// A judged one may have been held since a live range now gone asked for its max age.
 				const asked = narrower(requested.narrowest(), requested.held) ?? heldNarrowest;

@@ -2,7 +2,7 @@
 
 use std::sync::PoisonError;
 
-use moq_net::{Path, origin};
+use moq_net::origin;
 
 #[cfg(doc)]
 use super::Options;
@@ -50,7 +50,7 @@ impl Admitted {
 	/// origins on the [`moq_net::Server`]. Each request is checked against the live
 	/// grant, so lease updates and in-band AUTH can widen or narrow publish and
 	/// subscribe prefixes without reconnecting. Counts the session before the SETUP
-	/// reply in the external drain, or the [cluster drain](crate::Config::cluster_shutdown)
+	/// reply in the external drain, or the [cluster drain](crate::Builder::with_cluster_shutdown)
 	/// for a link grant. Abandons a reply pending at that drain's deadline, then holds
 	/// the session with [`supervise`](crate::supervise), which brings re-checks,
 	/// revocation, and the drain's GOAWAY. Pass the `registration` from
@@ -257,6 +257,7 @@ impl Cluster {
 		let stats = token.stats(&self.stats)?.session(
 			moq_net::stats::SessionInfo::new(&token.label)
 				.with_root(token.root.clone())
+				.with_publisher(token.publisher.clone())
 				.with_endpoint(crate::refusals::endpoint(request)),
 		);
 		tracing::info!(transport = %request.transport, ?request.role, tier = %token.tier, root = ?token.root,
@@ -313,35 +314,12 @@ impl Cluster {
 				}
 			};
 		}
-		if let Some(stats) = self.shared.stats_paths.as_ref().filter(|stats| stats.roots)
-			&& !token.root.is_empty()
-		{
-			origin = Self::mount_stats(origin, &token.root, &stats.prefix)?;
-		}
 		Some(origin)
-	}
-
-	/// Present `root`'s own stats at `<root>/<prefix>`, read-only, so nothing a session
-	/// under the root publishes there is mistaken for them or read unmetered. When the
-	/// mount is refused, such as when a grant's mount overlaps it or the root is too
-	/// long to nest, the subtree is excluded instead. `None` if that fails too.
-	fn mount_stats(origin: origin::Producer, root: &Path, prefix: &Path) -> Option<origin::Producer> {
-		let at = root.join(prefix).ok()?;
-		let mounted = moq_stats::root_prefix(prefix, root)
-			.map_err(moq_net::Error::from)
-			.and_then(|target| origin.mount(&at, target));
-		match mounted {
-			Ok(origin) => Some(origin),
-			Err(err) => {
-				tracing::debug!(?root, ?err, "root stats mount refused, excluding it");
-				origin.exclude(at).ok()
-			}
-		}
 	}
 
 	/// Whether `--cluster-lan` asked this relay to discover peers over mDNS.
 	pub(super) fn lan(&self) -> bool {
-		self.shared.config.lan.enabled
+		self.shared.config.lan.enabled()
 	}
 
 	/// The credential a LAN path carries, if `path` is `/.cluster/<credential>`.

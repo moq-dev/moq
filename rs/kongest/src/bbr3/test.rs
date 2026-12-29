@@ -780,6 +780,18 @@ fn burst_loss_keeps_most_of_the_window() {
     assert!(path.cc.window() >= 40 * MSS, "{}", path.cc.window());
 }
 
+/// KBR keeps its name once receive timestamps retire its RTT step-down for the delay bound.
+#[test]
+fn kbr_keeps_its_name_under_the_delay_bound() {
+    let mut config = Config::kbr();
+    config.delay_bound(true);
+    let mut link = link();
+    link.timestamps = true;
+    let mut sim = Sim::new(Arc::new(config).build(init(MSS as u16)), link, Source::Bulk);
+    sim.run(secs(4));
+    assert_eq!(sim.path.cc.name(), "kbr");
+}
+
 /// The bound reads only receive timestamps: without them it changes nothing.
 #[test]
 fn delay_bound_without_timestamps_is_bbr3() {

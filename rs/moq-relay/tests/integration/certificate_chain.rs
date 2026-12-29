@@ -87,9 +87,11 @@ fn issue(dir: &Path, ending: &str) -> Vec<String> {
 /// A client TLS config presenting the chain and offering `alpn`.
 fn client_config(dir: &Path, alpn: &str) -> Arc<rustls::ClientConfig> {
 	let mut connect = moq_tokio::tls::Connect::default();
-	connect.insecure = Some(true);
-	connect.cert = Some(dir.join("client.pem"));
-	connect.key = Some(dir.join("client.key"));
+	connect.trust = moq_tokio::tls::Trust::Insecure;
+	connect.identity = moq_tokio::tls::ClientIdentity::Files {
+		cert: dir.join("client.pem"),
+		key: dir.join("client.key"),
+	};
 	let mut tls = connect.build().unwrap();
 	tls.alpn_protocols = vec![alpn.into()];
 	Arc::new(tls)
@@ -226,15 +228,15 @@ async fn check(ending: &str) {
 	let (cert, key) = crate::certificate(dir.path());
 
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tcp.tls = Some(true);
-	config.listen.tls.cert = vec![cert];
-	config.listen.tls.key = vec![key];
-	config.listen.tls.root = vec![dir.path().join("root.pem")];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tcp.tls = Some(true);
+	config.listen.config.tls.cert = vec![cert];
+	config.listen.config.tls.key = vec![key];
+	config.listen.config.tls.root = vec![dir.path().join("root.pem")];
 	config.web.https.listen = Some("127.0.0.1:0".parse().unwrap());
-	config.web.https.root = config.listen.tls.root.clone();
-	config.web.ws = true;
+	config.web.https.root = config.listen.config.tls.root.clone();
+	config.web.ws = Some(true);
 	// Dedicated workers would read the host's clock, not this runtime's.
 	config.runtime.workers = moq_relay::runtime::Workers::Shared;
 	let mut relay = Relay::load(config).await.unwrap().with_signals(false);

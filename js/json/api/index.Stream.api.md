@@ -11,14 +11,17 @@ export namespace Stream {
 	}
 	export namespace Consumer {
 		export type Config<T> = Stream.Config<T> & {
-			track: Track.Subscriber;
+			subscription?: Track.Subscription;
+			track: Pick<Track.Consumer, "subscribe">;
 		};
 	}
 	export class Consumer<T> {
 		constructor(config: Stream.Consumer.Config<T>);
 		[Symbol.asyncIterator](): AsyncIterator<Timed<T>>;
 		close(): void;
+		info(): Promise<Track.Info | undefined>;
 		next(): Promise<Timed<T> | undefined>;
+		update(subscription: Track.Subscription): void;
 	}
 	export class Decoder<T> {
 		constructor(config?: Stream.Config<T>);

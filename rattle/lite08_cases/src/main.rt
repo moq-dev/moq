@@ -1,0 +1,42 @@
+//! Sessions of moq-lite-08 and of a Kixel link's MoQ service, with all of the crates below them.
+//!
+//! A [`Node`](node::Node) is a relay or a publisher: its routes, one track with its cache, and its sessions. A [`Tap`](tap::Tap) is
+//! one end of a session that asks for whatever it is told to, and notes all that comes. The Rust in `tests/` joins them into
+//! networks. [`session_cases`] and [`wire_cases`] fold what they do with a script's bytes into a hash, and `mir/cases.txt` has what
+//! Rattle's interpreter made of the same.
+
+#![total]
+
+mod hub;
+pub mod node;
+mod origin;
+mod script;
+pub mod tap;
+pub mod wire;
+mod work;
+
+/// A publisher and whoever a script makes of its peer.
+pub fn session_cases(bytes: &[u8]) -> u64 {
+    script::session(bytes)
+}
+
+/// Every message, read from the bytes and written again.
+pub fn wire_cases(bytes: &[u8]) -> u64 {
+    script::wire(bytes)
+}
+
+/// Only a program has a verdict, and so MIR.
+#[partial]
+fn main() -> u8 {
+    let bytes = [1, 2, 3, 4, 5, 6, 7, 8];
+    let mut node = node::Node::new(1, 4096, true);
+    node.take(node::Op::Usage);
+    node.out(0);
+    node.close();
+    let mut tap = tap::Tap::new(wire::Side::Client);
+    tap.take(tap::Do::Start);
+    tap.notes();
+    tap.out();
+    tap.close();
+    if session_cases(&bytes) == 0 || wire_cases(&bytes) == 0 { 1 } else { 0 }
+}

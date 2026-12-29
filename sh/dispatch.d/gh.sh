@@ -25,6 +25,15 @@ module moq_sh '^infra/moq-sh/' \
     tools='dash'
 
 check_gh() {
+    # The native queue needs the raw diff, including flake.lock even when
+    # the dispatcher narrowed it to specific inputs. CHANGED_BASE is shared.
+    if [[ ${CHECK_NVIDIA:-} == true ]]; then
+        local affected
+        run sh/rs/select.sh nvidia "$changed" >"$listed"
+        affected=$(<"$listed")
+        [[ "$affected" == true || "$affected" == false ]]
+        printf 'nvidia=%s\n' "$affected" >>"$GITHUB_OUTPUT"
+    fi
     if [[ -n "${CI_STRICT:-}" || -n "$all" || -v "only[gh]" ]] ||
         grep -qE '^(\.github/|sh/gh/|sh/(version|swole-pin)\.py$|version\.json$|sh/dispatch\.d/gh\.sh$)' "$selecting"; then
         run just gh check

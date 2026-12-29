@@ -7,7 +7,7 @@
  *
  * @module
  */
-import type { Broadcast } from "@moq/watch";
+import type { Broadcast, PlayerQuality } from "@moq/watch";
 
 // ── the deterministic publisher ─────────────────────────────────────────────
 
@@ -20,10 +20,12 @@ export type Fault =
 	/** Keep painting frame 0, so the picture never advances. */
 	| "frozen-video"
 	/** Run the tone table ahead of the picture by {@link OFFSET_STEPS}. */
-	| "audio-offset";
+	| "audio-offset"
+	/** Stop video after startup so the viewer records an in-progress stall. */
+	| "stall-video";
 
 /** Every recognized {@link Fault}, for argument validation. */
-export const FAULTS: readonly Fault[] = ["none", "silent-audio", "frozen-video", "audio-offset"];
+export const FAULTS: readonly Fault[] = ["none", "silent-audio", "frozen-video", "audio-offset", "stall-video"];
 
 /** How far `audio-offset` shifts the tone table. Larger than the tolerance, smaller than half a cycle. */
 export const OFFSET_STEPS = 4;
@@ -152,8 +154,12 @@ export type Sample = {
 	videoCodec?: string;
 	/** Gap between the fixture's reference blocks, 0-255. Absent when the picture is not the fixture. */
 	contrast?: number;
-	/** Frames the decoder has produced. */
+	/** Frames reported by the player quality snapshot. */
 	videoFrames: number;
+	/** Frames reported independently by the decoder statistics signal. */
+	decoderVideoFrames: number;
+	/** Distinct fixture frames observed on the painted canvas. */
+	paintedFrames: number;
 	/** Presentation timestamp of the painted frame, in milliseconds. */
 	videoTimestamp?: number;
 
@@ -177,6 +183,10 @@ export type Sample = {
 	audioError?: string;
 	/** How far playback trails the live edge, in milliseconds: the player's resolved sync delay. */
 	delay: number;
+	/** The same playhead delay read independently from Sync, for the quality cross-check. */
+	syncDelay: number;
+	/** The canonical player quality snapshot used for player-reported metrics. */
+	quality: PlayerQuality;
 	/** Peak frequency in the tone band, absent until the graph exists. */
 	toneHz?: number;
 	/** The tone step that peak names, absent when no tone stands above the floor. */
@@ -350,6 +360,8 @@ export type InteropControl = {
 	addAudioRendition(): void;
 	/** Stop publishing {@link ALT_AUDIO}. */
 	removeAudioRendition(): void;
+	/** Stop painting new video frames so the viewer records a real video stall. */
+	stallVideo(): void;
 };
 
 /** The `window` property the commands are published on. */

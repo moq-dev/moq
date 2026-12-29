@@ -13,6 +13,10 @@ By default (`delay="auto"` on [`<moq-watch>`](/lib/js/watch) and `--delay auto` 
 
 Set a fixed duration instead (for example `delay="300ms"`) when you want a predictable ceiling, or `delay="instant"` on `<moq-watch>` to paint video immediately with no audio.
 
+When several live broadcasts share a [playback timeline](/lib/js/watch#playing-in-step) on one page,
+each player still estimates jitter from its own arrivals. The timeline adds the difference between
+the sources' capture and arrival times so that the players show the same capture instant.
+
 ## Catching up after a stall
 
 When a network stall delays audio:

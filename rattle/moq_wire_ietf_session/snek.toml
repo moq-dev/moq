@@ -1,0 +1,1 @@
+deps = ["kixel_net", "moq_coding", "moq_wire_ietf_wire", "moq_wire_ietf_data"]

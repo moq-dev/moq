@@ -1,0 +1,136 @@
+-- What each loop keeps true.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.fetch_coalesce.crate.given use
+    clip-ask_to-given, coalesce-impl-Coalescer-ask-given, coalesce-impl-Coalescer-next_action-given, coalesce-untold-given,
+    lanes-find-given, lanes-first-given, lanes-gap_to-given, lanes-is_free-given,
+    owed-is_waiting-given, owed-reprioritize-given, owed-settle-given, owed-top-given, owed-withdraw-given, request-request-given
+from Rattle.fetch_coalesce.specs.Lanes use Among, Each, HasLane, IsClear
+from Rattle.fetch_coalesce.specs.Waits use
+    AtMost, IsElsewhere, IsNotAt, IsPlaced, IsTold, IsWith, ends, hears, waits
+from Rattle.fetch_coalesce.types use coalesce-Coalescer as Coalescer, lanes-Lane as Lane, owed-Event as Event, owed-Owed as Owed,
+    span-Start as Start
+from Rattle.group_cache.specs.Shards use Keeps
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, length, ℕ, ℤ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌
+
+abbrev pub clip-ask_to {𝓁} : clip-ask_to-given {𝓁, _}
+clip-ask_to = record {
+  miss = λ now.
+    Keeps now.args.shard.old now.shard.old
+    × (now.args.key ≤ now.args.end → (now.args.key ≤ now.to) × (now.to ≤ now.args.end));
+  miss-measure = λ now. now.args.end - now.to;
+}
+
+abbrev pub lanes-find {𝓁} : lanes-find-given {𝓁, _}
+lanes-find = record {
+  loop-lane = λ now.
+    (now.lane-iterator ≡ drop now.index now.args.lanes.now)
+    × (now.index + length now.lane-iterator ≡ length now.args.lanes.now)
+    × (HasLane now.args.id now.args.lanes.now → HasLane now.args.id now.lane-iterator);
+}
+
+abbrev pub lanes-first {𝓁} : lanes-first-given {𝓁, _}
+lanes-first = record {
+  loop-lane = λ now. (id : ℕ) → HasLane id now.lane-iterator → HasLane id now.args.lanes.now;
+}
+
+abbrev pub lanes-gap_to {𝓁} : lanes-gap_to-given {𝓁, _}
+lanes-gap_to = record { loop-lane = λ now. (now.args.key < now.to) × (now.to ≤ now.args.end); }
+
+abbrev pub lanes-is_free {𝓁} : lanes-is_free-given {𝓁, _}
+lanes-is_free = record {
+  loop-lane = λ now.
+    Each (IsClear now.args.key now.args.to) now.lane-iterator → Each (IsClear now.args.key now.args.to) now.args.lanes.now;
+}
+
+abbrev pub owed-settle {𝓁} : owed-settle-given {𝓁, _}
+owed-settle = record {
+  left = λ now.
+    ((waiter : ℕ) → waits waiter now.left + waits waiter now.waits.old + ends waiter now.settled.old
+      ≡ waits waiter now.args.waits.old + ends waiter now.args.settled.old)
+    × ((lane : ℕ) (is_failed : Bool) → now.args.event ≡ Event.Ended lane is_failed → Each (IsElsewhere lane) now.waits.old)
+    × (now.args.event ≡ Event.Closed → now.waits.old ≡ [])
+    × ((lanes : List Lane) → Each (IsPlaced lanes) now.args.waits.old
+      → Each (IsPlaced lanes) now.left × Each (IsPlaced lanes) now.waits.old);
+  left-measure = λ now. length now.left;
+}
+
+abbrev pub owed-withdraw {𝓁} : owed-withdraw-given {𝓁, _}
+owed-withdraw = record {
+  left = λ now.
+    (waits now.args.waiter now.waits.old ≡ 0)
+    × ((other : ℕ) → other ≢ now.args.waiter
+      → waits other now.left + waits other now.waits.old ≡ waits other now.args.waits.old)
+    × ((lanes : List Lane) → Each (IsPlaced lanes) now.args.waits.old
+      → Each (IsPlaced lanes) now.left × Each (IsPlaced lanes) now.waits.old);
+  left-measure = λ now. length now.left;
+}
+
+abbrev pub owed-reprioritize {𝓁} : owed-reprioritize-given {𝓁, _}
+owed-reprioritize = record {
+  left = λ now.
+    ((other : ℕ) → waits other now.left + waits other now.waits.old ≡ waits other now.args.waits.old)
+    × ((lanes : List Lane) → Each (IsPlaced lanes) now.args.waits.old
+      → Each (IsPlaced lanes) now.left × Each (IsPlaced lanes) now.waits.old);
+  left-measure = λ now. length now.left;
+}
+
+abbrev pub Reaches : Option ℤ → ℤ → Type 0
+Reaches None _ = ⊤
+Reaches (Some best) priority = best ≤ℤ priority
+
+abbrev pub Found : ℕ → List Owed → Option ℤ → Type 0
+Found lane all None = ⊤
+Found lane all (Some best) = Among (IsWith lane best) all
+
+abbrev pub owed-top {𝓁} : owed-top-given {𝓁, _}
+owed-top = record {
+  loop-owed = λ now.
+    ((priority : ℤ) → Reaches now.best priority → Each (AtMost now.args.lane priority) now.owed-iterator
+      → Each (AtMost now.args.lane priority) now.args.waits.now)
+    × (now.best ≡ None → Each (IsNotAt now.args.lane) now.owed-iterator
+      → Each (IsNotAt now.args.lane) now.args.waits.now)
+    × ((priority : ℤ) → Among (IsWith now.args.lane priority) now.owed-iterator
+      → Among (IsWith now.args.lane priority) now.args.waits.now)
+    × Found now.args.lane now.args.waits.now now.best;
+}
+
+abbrev pub coalesce-untold {𝓁} : coalesce-untold-given {𝓁, _}
+coalesce-untold = record {
+  loop-lane = λ now.
+    (Each (IsTold now.args.waits.now) now.lane-iterator → Each (IsTold now.args.waits.now) now.args.lanes.now)
+    × ((id : ℕ) → HasLane id now.lane-iterator → HasLane id now.args.lanes.now);
+}
+
+-- Whoever waits has a lane that it waits for.
+abbrev pub AllPlaced : Coalescer → Type 0
+AllPlaced it = Each (IsPlaced it.table.lanes) it.waits
+
+abbrev pub coalesce-impl-Coalescer-ask {𝓁} : coalesce-impl-Coalescer-ask-given {𝓁, _}
+coalesce-impl-Coalescer-ask = record { 
+  tiles = λ now.
+    AllPlaced now.self.old
+    × (1 ≤ hears now.waiter now.self.old
+      ⊎ ((key : ℕ) × (now.args.span.from ≡ Start.Key key) × (now.key ≡ key)));
+  tiles-measure = λ now. now.limit - now.key;
+}
+
+abbrev pub coalesce-impl-Coalescer-next_action {𝓁} : coalesce-impl-Coalescer-next_action-given {𝓁, _}
+coalesce-impl-Coalescer-next_action = record {
+  idle = λ now. AllPlaced now.self.old;
+  idle-measure = λ now. length now.self.table.lanes;
+}
+
+abbrev pub owed-is_waiting {𝓁} : owed-is_waiting-given {𝓁, _}
+owed-is_waiting = record {
+  loop-owed = λ now. waits now.args.waiter now.owed-iterator ≡ 0 → waits now.args.waiter now.args.waits.now ≡ 0;
+}
+
+abbrev pub request-request {𝓁} : request-request-given {𝓁, _}
+request-request = record {
+  pieces = λ now. Keeps now.args.shard.old now.shard.old;
+  pieces-measure = λ now. now.left;
+}

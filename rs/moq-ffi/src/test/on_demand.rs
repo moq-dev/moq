@@ -29,7 +29,7 @@ async fn release_ends_on_demand(
 	let again = {
 		let consumer = broadcast.consume().unwrap();
 		let idle = idle.clone();
-		tokio::spawn(async move { consumer.subscribe_track(idle, None).await })
+		tokio::spawn(async move { consumer.subscribe_track_ordered(idle, None).await })
 	};
 	let request = renewal(dynamic, &idle).await;
 	request.reject(404).unwrap();
@@ -55,7 +55,7 @@ async fn release_ends_on_demand(
 	let first = {
 		let consumer = broadcast.consume().unwrap();
 		let name = name.to_string();
-		tokio::spawn(async move { consumer.subscribe_track(name, None).await })
+		tokio::spawn(async move { consumer.subscribe_track_ordered(name, None).await })
 	};
 	let request = renewal(dynamic, name).await;
 	let (demand, producer) = publish(Target::Requested(request));
@@ -77,7 +77,7 @@ async fn release_ends_on_demand(
 	// The info the reader holds: a renewal accepted with another aborts the track.
 	let next = request.accept(Some(late.info())).unwrap();
 	next.append_group(frame(us(0), b"")).unwrap().finish().unwrap();
-	let group = kio::clock::timeout(TIMEOUT, late.recv_group())
+	let group = kio::clock::timeout(TIMEOUT, late.next_group())
 		.await
 		.unwrap_or_else(|_| panic!("timed out waiting for {name}'s group"))
 		.unwrap();
@@ -94,7 +94,7 @@ async fn release_ends_on_demand(
 }
 
 /// The microphone a test publishes: mono 48 kHz PCM encoded to Opus in 20 ms frames.
-fn microphone(track: Option<String>) -> crate::audio::MoqAudioProducerOptions {
+pub(super) fn microphone(track: Option<String>) -> crate::audio::MoqAudioProducerOptions {
 	crate::audio::MoqAudioProducerOptions {
 		input: crate::audio::MoqAudioEncoderInput {
 			format: crate::audio::MoqAudioSampleFormat::f32(),
@@ -114,7 +114,7 @@ fn microphone(track: Option<String>) -> crate::audio::MoqAudioProducerOptions {
 }
 
 /// The camera a test publishes: 320x240 RGBA at 30 fps, encoded by openh264.
-fn camera(track: Option<String>) -> crate::video::MoqVideoProducerOptions {
+pub(super) fn camera(track: Option<String>) -> crate::video::MoqVideoProducerOptions {
 	crate::video::MoqVideoProducerOptions {
 		input: crate::video::MoqVideoEncoderInput {
 			format: crate::video::MoqVideoPixelFormat::rgba(),
@@ -124,12 +124,14 @@ fn camera(track: Option<String>) -> crate::video::MoqVideoProducerOptions {
 				numerator: 30,
 				denominator: 1,
 			},
+			color: None,
 		},
 		output: crate::video::MoqVideoEncoderOutput {
 			codec: crate::video::MoqVideoCodec::h264(),
 			bitrate: None,
 			join: None,
 			backend: Some(crate::video::MoqVideoBackend::Software),
+			preset: None,
 		},
 		track,
 		bandwidth: None,
@@ -213,7 +215,7 @@ async fn native_encoders_refuse_a_renewal_they_would_change() {
 				.map(drop),
 		};
 		assert!(served.is_err(), "{name} served a renewal it changed");
-		let ended = kio::clock::timeout(TIMEOUT, reader.recv_group())
+		let ended = kio::clock::timeout(TIMEOUT, reader.next_group())
 			.await
 			.unwrap_or_else(|_| panic!("timed out waiting for {name} to end"));
 		assert!(ended.is_err(), "{name}'s reader did not end");
@@ -233,7 +235,7 @@ async fn native_encoders_refuse_a_request_they_cannot_serve() {
 
 	let pending = {
 		let consumer = broadcast.consume().unwrap();
-		tokio::spawn(async move { consumer.subscribe_track("camera".into(), None).await })
+		tokio::spawn(async move { consumer.subscribe_track_ordered("camera".into(), None).await })
 	};
 	let request = renewal(&dynamic, "camera").await;
 	assert!(

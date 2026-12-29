@@ -15,16 +15,21 @@ fn relay_default() -> String {
 /// A relay on a loopback TCP listener, configured by `set`, whose admissions the test decides.
 async fn spawn_relay(
 	linked: bool,
+	name: Option<&str>,
 	set: impl FnOnce(&mut Config),
 ) -> (u16, moq_relay::auth::Admissions, tokio::task::JoinHandle<()>) {
 	let _ = rind_rustls::default_provider().install_default();
 	let mut config = crate::relay_config();
-	config.kixel.enabled = linked;
-	config.listen.version = vec!["moq-lite-07".parse().expect("lite-07")];
-	config.connect.version = config.listen.version.clone();
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
+	config.kixel.enabled = Some(linked);
+	config.listen.config.version = vec!["moq-lite-07".parse().expect("lite-07")];
+	config.connect.version = config.listen.config.version.clone();
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
 	set(&mut config);
-	let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
+	let mut relay = Relay::builder(config);
+	if let Some(name) = name {
+		relay = relay.with_implementation(name);
+	}
+	let mut relay = relay.load().await.expect("load relay").with_signals(false);
 	let port = relay.tcp_addr().expect("TCP listener is configured").port();
 	let admissions = relay.admissions().expect("embedded auth");
 	let task = tokio::spawn(async move {
@@ -59,11 +64,10 @@ async fn the_relay_and_a_linked_client_exchange_implementations() {
 /// listeners to check what the cluster dial advertises to its upstream.
 async fn exchange(linked: bool) {
 	kio::clock::host_time();
-	let (port, mut upstream, server) = spawn_relay(linked, |_| {}).await;
+	let (port, mut upstream, server) = spawn_relay(linked, None, |_| {}).await;
 	check_client(linked, port, &mut upstream, Some(relay_default())).await;
 
-	let (edge, mut admissions, downstream) = spawn_relay(linked, |config| {
-		config.listen.implementation = Some("edge/1".to_string());
+	let (edge, mut admissions, downstream) = spawn_relay(linked, Some("edge/1"), |config| {
 		config.cluster.connect = vec![moq_relay::cluster::Peer::new(format!("tcp://127.0.0.1:{port}"))];
 	})
 	.await;
@@ -72,8 +76,7 @@ async fn exchange(linked: bool) {
 	downstream.abort();
 	server.abort();
 
-	let (port, mut admissions, relay) =
-		spawn_relay(linked, |config| config.listen.implementation = Some(String::new())).await;
+	let (port, mut admissions, relay) = spawn_relay(linked, Some(""), |_| {}).await;
 	check_client(linked, port, &mut admissions, None).await;
 	relay.abort();
 }

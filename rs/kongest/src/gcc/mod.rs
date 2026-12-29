@@ -83,7 +83,7 @@ use std::{collections::VecDeque, num::NonZeroU16, sync::Arc, time::Duration};
 use kio::clock::Instant;
 
 use crate::{
-    Ack, Ce, Controller, Delivery, Factory, Init, Loss, Metrics, Packet, Sent,
+    Ack, Ce, Controller, Delivery, Factory, Init, Loss, Metrics, Packet, ProbeClusters, Sent,
     pacer::{self, Pacer, Rate},
 };
 use api::{
@@ -348,6 +348,10 @@ impl Gcc {
 }
 
 impl Controller for Gcc {
+    fn name(&self) -> &'static str {
+        "gcc"
+    }
+
     fn on_sent(&mut self, sent: Sent, packet: &mut Packet) {
         self.process(sent.now);
         let now = timestamp(sent.now);
@@ -498,17 +502,19 @@ impl Controller for Gcc {
 
     /// GoogCC reads a probe at the slower of its send and receive rates, so a cluster held below
     /// its rate reads no higher, and its size bounds what the duplicates filling it cost.
-    fn paces_probe(&self) -> bool {
-        true
-    }
-
-    fn on_probe_target(&mut self, bytes_per_second: Option<std::num::NonZeroU64>) {
-        // No target allocates nothing, so GoogCC stops probing toward one
-        self.probe_target = Some(bytes_per_second.map_or(0, std::num::NonZeroU64::get));
+    fn probe_clusters(&mut self) -> Option<&mut dyn ProbeClusters> {
+        Some(self)
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(self.clone())
+    }
+}
+
+impl ProbeClusters for Gcc {
+    fn set_target(&mut self, bytes_per_second: Option<std::num::NonZeroU64>) {
+        // No target allocates nothing, so GoogCC stops probing toward one
+        self.probe_target = Some(bytes_per_second.map_or(0, std::num::NonZeroU64::get));
     }
 }
 

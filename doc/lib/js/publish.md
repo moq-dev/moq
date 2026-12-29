@@ -28,12 +28,12 @@ Browser media publisher: captures camera, microphone, screen, or file, encodes w
 | Attribute | Purpose |
 | --- | --- |
 | `url`, `name` | Relay URL and broadcast name. Set `el.connection = sharedConnection` when authentication or token rotation is needed. |
-| `source` | `"camera"`, `"screen"`, or `"file"`. |
+| `source` | `"camera"`, `"microphone"`, `"screen"`, or `"file"`. |
 | `muted`, `visible` | Pause audio (`muted`) or video (`visible="never"`). Muted microphones stay subscribed so viewers hear comfort noise and instant unmute. |
 | `idle` | `"hold"` (default: keep camera/mic open for instant resume) or `"release"` (close devices when muted/hidden). |
-| `preview` | `"source"` (default: raw preview), `"encoded"` (decoded loopback), or `"none"`. `"encoded"` and file sources need a nested `<canvas>` instead of a `<video>`. |
+| `preview` | `"source"` (default) shows the captured video. `"none"` hides the preview. File previews require a nested `<canvas>`. |
 | `backend` | Canvas preview renderer (`"auto"`, `"webgpu"`, `"2d"`); see [WebGPU or Canvas2D](/lib/js/watch#webgpu-or-canvas2d). |
-| `announce` | `"source"` (default: announce once media is live) or `"always"`. |
+| `announce` | `"source"` (default: announce once media is live). Camera and microphone sources stay announced across capture gaps while selected. |
 | `versions` | Comma-separated protocol version override. |
 | `stats`, `echo-path` | Publish publisher stats (`stats.json`), and solicit viewer [feedback](/concept/stats#media-reports) under this relative path. `echo-path` is deprecated: 0.23.0 replaces it with `feedback-path`. |
 
@@ -73,7 +73,7 @@ signals.run((effect) => {
     });
 
     const meta = new Json.Snapshot.Producer<Meta>({ track });
-    meta.update(current, Json.next(track, Moq.Time.Timestamp.now()));
+    meta.update(current, Json.next(track, Moq.Time.Timestamp.fromInstant(Moq.Clock.now())));
 });
 ```
 
@@ -102,7 +102,7 @@ const video = new Publish.Signals.Computed((effect) => effect.get(camera.out.sou
 const capture = new Publish.Video.Capture({ source: video, orientation: camera.out.orientation });
 
 const broadcast = new Publish.Broadcast({
-    origin: connection.origin,
+    connection,
     enabled: true,
     name: Publish.Net.Path.from("alice.hang"),
     display: capture.out.display,
@@ -110,13 +110,17 @@ const broadcast = new Publish.Broadcast({
 });
 
 // Video encodes while enabled. Audio buffers raw PCM until someone subscribes.
-// Pass `onDemand: "off"` to the broadcast to encode both continuously.
+// Set `broadcast.onDemand` to "off" to encode both continuously.
 new Publish.Video.Encoder("video/hd", { broadcast, capture, enabled: true });
 new Publish.Video.Encoder("video/sd", { broadcast, capture, enabled: true, config: { maxScale: 0.25 } });
 const audioSource = new Publish.Signals.Computed((effect) => effect.get(microphone.out.source)?.audio);
 const audioCapture = new Publish.Audio.Capture({ source: audioSource });
 new Publish.Audio.Encoder("audio", { broadcast, capture: audioCapture, enabled: true });
 ```
+
+The encoders split the connection's send bandwidth estimate. To publish without a `connection`, pass an `origin` you serve yourself, with an optional `bandwidth` estimate.
+
+`broadcast.out.error` is the broadcast's own failure or the first among its encoders, and `<moq-publish>` reports capture and encoder failures alike on `el.out.error`.
 
 For a [custom preview](/lib/js/watch#custom-rendering), use `Publish.latestFrame(effect, capture.out.frames)`. Note that browser screen capture must be constructed inside a user gesture, and audio capture activates after the first page interaction.
 

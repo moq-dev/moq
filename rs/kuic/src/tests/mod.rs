@@ -24,10 +24,10 @@ use tracing::info;
 use super::*;
 use crate::{
 	Duration, Instant,
-	cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
+	cid_generator::{CidGenerator, RandomConnectionIdGenerator},
 	congestion::{self, Controller, Factory, Metrics},
 	connection::{Connection, Error as ConnectionError, waits::Counter},
-	endpoint::{Accepting, ConnectionHandle, DatagramEvent, Dial, Endpoint, Incoming, Received},
+	endpoint::{Accepting, Arrival, ConnectionHandle, DatagramEvent, Dial, Endpoint, Incoming, Received},
 	frame::FrameType,
 	packet::{FixedLengthConnectionIdParser, Header, InitialHeader, PartialDecode, SpaceId},
 	range_set::ArrayRangeSet,
@@ -1733,7 +1733,7 @@ fn tiny_datagrams_to_a_pending_attempt_are_bounded_by_what_they_hold() {
 	let server = Endpoint::new(
 		endpoint::Config {
 			server: Some(server_config),
-			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
+			cid_generator: Some(Arc::new(RandomConnectionIdGenerator::new(0))),
 			..Default::default()
 		},
 		true,
@@ -1940,7 +1940,7 @@ fn endpoint_without_cids() -> Endpoint {
 	Endpoint::new(
 		endpoint::Config {
 			server: Some(server),
-			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
+			cid_generator: Some(Arc::new(RandomConnectionIdGenerator::new(0))),
 			..Default::default()
 		},
 		true,

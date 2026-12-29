@@ -16,168 +16,115 @@ async fn wait_until_accepting(server: &MoqServer) {
 #[tokio::test]
 async fn server_cert_fingerprints_available_after_listen() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-
-	// Not available before listen().
-	assert!(matches!(
-		server.cert_fingerprints(),
-		Err(crate::error::MoqError::Bind { .. })
-	));
-
-	kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
-
-	let fps = server.cert_fingerprints().expect("fingerprints available");
+	let fps = server.cert_fingerprints();
 	assert_eq!(fps.len(), 1, "one generated cert => one fingerprint");
-	// Hex-encoded SHA-256 is 64 chars.
 	assert_eq!(fps[0].len(), 64, "fingerprint should be hex SHA-256");
 	assert!(fps[0].chars().all(|c| c.is_ascii_hexdigit()));
 }
 
 #[tokio::test]
-async fn server_cert_fingerprints_rejected_after_cancel() {
+async fn server_cert_fingerprints_remain_available_after_cancel() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-
-	kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
-	server.cert_fingerprints().expect("fingerprints available");
-
-	// Cancel is terminal the moment it returns. `Cancelled`, not `Bind`: the wrappers'
-	// `is_shutdown` helpers read the variant to tell a teardown from a real bind failure.
+	let before = server.cert_fingerprints();
 	server.cancel();
-	assert!(matches!(
-		server.cert_fingerprints(),
-		Err(crate::error::MoqError::Cancelled)
-	));
+	assert_eq!(server.cert_fingerprints(), before);
 }
 
-/// Cancelling a listening server releases its socket before it returns, so the
-/// same address binds again without a retry. The accept is parked first on this
-/// thread, so cancel has to close the listener without the lock that accept holds.
+/// Cancelling a listening server releases its socket before returning.
 #[tokio::test]
 async fn server_cancel_releases_the_bound_port() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-	let addr = server.listen().await.expect("listen failed");
-
-	// Park an accept on the queue, the state a live server is closed in.
+	let addr = server.local_addr();
 	let accepting = server.clone();
 	let accept = tokio::spawn(async move { accepting.accept().await });
 	wait_until_accepting(&server).await;
-
 	server.cancel();
-
-	// A raw bind from this thread races the teardown directly rather than
-	// queueing behind it on the FFI runtime, so it only succeeds if cancel
-	// released the socket before returning.
 	std::net::UdpSocket::bind(&addr).expect("cancel should release the socket before it returns");
-
-	// No retry: the socket is already closed, so this must succeed on the first try.
-	let rebound = MoqServer::new(MoqServerConfig {
+	let rebound = MoqServer::listen(MoqServerConfig {
 		bind: Some(addr.clone()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
-	.unwrap();
-	rebound.listen().await.expect("the port should rebind immediately");
-
+	.await
+	.expect("the port should rebind immediately");
 	let accept = kio::clock::timeout(TIMEOUT, accept)
 		.await
 		.expect("accept task timed out")
 		.expect("accept task panicked");
 	assert!(matches!(accept, Err(MoqError::Cancelled)));
-
 	rebound.cancel();
 }
 
-/// A cancel racing an in-flight listen still releases the port before it returns. The listen is
-/// polled once and then left unpolled, as a foreign cancel leaves it until `rust_future_free`.
 #[tokio::test]
-async fn server_cancel_during_listen_releases_the_port() {
+async fn server_drop_releases_the_bound_port() {
 	crate::ffi::start_host_clock();
-	let addr = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-	let server = MoqServer::new(MoqServerConfig {
-		bind: Some(addr.to_string()),
-		tls: localhost_tls(),
-		..Default::default()
+	let server = MoqServer::listen(MoqServerConfig {
+		bind: Some("127.0.0.1:0".into()),
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-
-	let waker = std::task::Waker::noop();
-	let mut listen = Box::pin(server.listen());
-	let _ = listen.as_mut().poll(&mut std::task::Context::from_waker(waker));
-	assert!(
-		std::net::UdpSocket::bind(addr).is_err(),
-		"the polled listen should have bound the port"
-	);
-
-	server.cancel();
-	std::net::UdpSocket::bind(addr).expect("cancel should release the socket before it returns");
-	drop(listen);
+	let addr = server.local_addr();
+	drop(server);
+	let rebound = kio::clock::timeout(
+		TIMEOUT,
+		MoqServer::listen(MoqServerConfig {
+			bind: Some(addr.clone()),
+			..localhost_server()
+		}),
+	)
+	.await
+	.expect("listen timed out")
+	.expect("dropping a server should release its socket");
+	assert_eq!(rebound.local_addr(), addr);
+	rebound.cancel();
 }
 
-/// A listen dropped before it reports its address leaves the server idle, not stranded listening:
-/// the next listen waits out the dropped one's socket and binds the same address.
+/// Dropping a constructor mid-bind leaves no listener stranded and the next constructor waits
+/// for the abandoned accept loop to release its socket before rebinding the same port.
 #[tokio::test]
-async fn server_listen_dropped_mid_start_rolls_back() {
+async fn server_listen_dropped_mid_start_rebinds_immediately() {
 	crate::ffi::start_host_clock();
 	let addr = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-	let server = MoqServer::new(MoqServerConfig {
+	let config = MoqServerConfig {
 		bind: Some(addr.to_string()),
-		tls: localhost_tls(),
-		..Default::default()
-	})
-	.unwrap();
-
-	// Hold the FFI runtime's one background driver, so the accept loop cannot report its address
-	// before the listen is dropped.
-	let (entered, held) = std::sync::mpsc::channel();
-	let (release, released) = std::sync::mpsc::channel::<()>();
-	let _blocker = crate::ffi::spawn(async move {
-		entered.send(()).unwrap();
-		let _ = released.recv();
-	});
-	held.recv().unwrap();
-
-	let waker = std::task::Waker::noop();
-	let mut listen = Box::pin(server.listen());
-	assert!(
-		listen
-			.as_mut()
-			.poll(&mut std::task::Context::from_waker(waker))
-			.is_pending()
-	);
+		..localhost_server()
+	};
+	let mut listen = Box::pin(MoqServer::listen(config.clone()));
+	let _ = listen
+		.as_mut()
+		.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
 	drop(listen);
-	assert!(matches!(server.cert_fingerprints(), Err(MoqError::Bind { .. })));
-	drop(release);
-
-	let rebound = kio::clock::timeout(TIMEOUT, server.listen())
+	// A retry that is itself cancelled while settling must leave the shutdown receipt for
+	// the next retry, so it cannot expose the previous listener's still-closing socket.
+	let mut settling = Box::pin(MoqServer::listen(config.clone()));
+	let _ = settling
+		.as_mut()
+		.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+	drop(settling);
+	let rebound = kio::clock::timeout(TIMEOUT, MoqServer::listen(config))
 		.await
 		.expect("listen timed out")
-		.expect("the dropped listen should leave the server idle");
-	assert_eq!(rebound, addr.to_string());
-	server.cancel();
-	std::net::UdpSocket::bind(addr).expect("cancel should release the socket before it returns");
+		.expect("the dropped listen should release its socket");
+	assert_eq!(rebound.local_addr(), addr.to_string());
+	rebound.cancel();
 }
 
 /// A cancelled server lets go of its configured origins, though its handle lives on.
@@ -185,15 +132,14 @@ async fn server_listen_dropped_mid_start_rolls_back() {
 async fn server_cancel_releases_its_origins() {
 	crate::ffi::start_host_clock();
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		publish: Some(origin.clone()),
-		consume: Some(origin.clone()),
-		..Default::default()
+		origins: MoqSessionOrigins::Shared { origin: origin.clone() },
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-	server.listen().await.expect("listen failed");
+
 	assert!(Arc::strong_count(&origin) > 1);
 
 	// Parked, then left unpolled, as a foreign cancel leaves it until `rust_future_free`.
@@ -215,25 +161,27 @@ async fn server_cancel_releases_its_origins() {
 	drop(accept);
 }
 
-/// A listen that fails to bind leaves the server idle, so it can listen again once the
-/// address frees up.
+/// A failed constructor does not poison a later bind once the address frees up.
 #[tokio::test]
 async fn server_listen_retries_after_a_failed_bind() {
 	crate::ffi::start_host_clock();
 	let config = |bind: String| MoqServerConfig {
 		bind: Some(bind),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	};
-	let holder = MoqServer::new(config("127.0.0.1:0".into())).unwrap();
-	let addr = holder.listen().await.expect("listen failed");
+	let holder = MoqServer::listen(config("127.0.0.1:0".into())).await.unwrap();
+	let addr = holder.local_addr();
 
-	let server = MoqServer::new(config(addr.clone())).unwrap();
-	assert!(matches!(server.listen().await, Err(MoqError::Bind { .. })));
-	assert!(matches!(server.cert_fingerprints(), Err(MoqError::Bind { .. })));
+	assert!(matches!(
+		MoqServer::listen(config(addr.clone())).await,
+		Err(MoqError::Bind { .. })
+	));
 
 	holder.cancel();
-	assert_eq!(server.listen().await.expect("the retry should bind"), addr);
+	let server = MoqServer::listen(config(addr.clone()))
+		.await
+		.expect("the retry should bind");
+	assert_eq!(server.local_addr(), addr);
 	server.cancel();
 }
 
@@ -249,13 +197,13 @@ async fn server_accept_cancelled_before_free_leaves_the_session() {
 		}
 	}
 
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-	let addr = server.listen().await.expect("listen failed");
+	let addr = server.local_addr();
 
 	// Poll once, then stop without dropping, which is all `rust_future_cancel` does.
 	let woken = Arc::new(Woken(tokio::sync::Notify::new()));
@@ -272,7 +220,7 @@ async fn server_accept_cancelled_before_free_leaves_the_session() {
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();
@@ -289,7 +237,10 @@ async fn server_accept_cancelled_before_free_leaves_the_session() {
 		.expect("the cancelled accept took the session")
 		.expect("accept errored")
 		.expect("accept returned None");
-	let server_session = request.accept(None, None).await.expect("accept the session");
+	let server_session = request
+		.accept(MoqSessionOrigins::default())
+		.await
+		.expect("accept the session");
 	let _client_session = kio::clock::timeout(TIMEOUT, connect)
 		.await
 		.expect("connect timed out")
@@ -305,13 +256,12 @@ async fn server_accept_cancelled_before_free_leaves_the_session() {
 #[tokio::test]
 async fn server_cancel_wakes_an_accept_queued_behind_an_unfreed_one() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-	server.listen().await.expect("listen failed");
 
 	// Parked, then left unpolled, as a foreign cancel leaves it until `rust_future_free`.
 	let mut unfreed = Box::pin(server.accept());
@@ -336,13 +286,13 @@ async fn request_double_respond_returns_already_responded() {
 	crate::ffi::start_host_clock();
 	use crate::error::MoqError;
 
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-	let addr = server.listen().await.expect("listen failed");
+	let addr = server.local_addr();
 
 	let url = format!("https://{addr}");
 	let accept_server = server.clone();
@@ -354,8 +304,11 @@ async fn request_double_respond_returns_already_responded() {
 			.expect("accept returned None");
 
 		// Accept once, then try a second response. It must error.
-		let session = request.accept(None, None).await.expect("first ok succeeds");
-		let second_ok = request.accept(None, None).await;
+		let session = request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("first ok succeeds");
+		let second_ok = request.accept(MoqSessionOrigins::default()).await;
 		assert!(
 			matches!(second_ok, Err(MoqError::AlreadyResponded)),
 			"second ok() must fail"
@@ -392,14 +345,14 @@ async fn request_double_respond_returns_already_responded() {
 async fn request_per_session_publish_override() {
 	crate::ffi::start_host_clock();
 	// The server's publish origin is empty; a per-request override is used instead.
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
+	.await
 	.unwrap();
 
-	let addr = server.listen().await.expect("listen failed");
+	let addr = server.local_addr();
 	let url = format!("https://{addr}");
 
 	let override_origin = MoqOriginProducer::new(MoqOriginConfig::default());
@@ -414,7 +367,10 @@ async fn request_per_session_publish_override() {
 			.expect("accept returned None");
 		// Override publish on a per-request basis.
 		request
-			.accept(Some(override_for_task), None)
+			.accept(MoqSessionOrigins::Separate {
+				publish: Some(override_for_task),
+				consume: None,
+			})
 			.await
 			.expect("ok succeeds")
 	});
@@ -423,7 +379,10 @@ async fn request_per_session_publish_override() {
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		consume: Some(client_origin.clone()),
+		origins: MoqSessionOrigins::Separate {
+			publish: None,
+			consume: Some(client_origin.clone()),
+		},
 		..Default::default()
 	})
 	.unwrap();
@@ -454,27 +413,23 @@ async fn request_per_session_publish_override() {
 #[tokio::test]
 async fn server_cert_fingerprints_during_accept_and_cancelled_after() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-	server.listen().await.expect("listen failed");
-	server
-		.cert_fingerprints()
-		.expect("fingerprints available between accepts");
+
+	server.cert_fingerprints();
 
 	let accepting = server.clone();
 	let accept = tokio::spawn(async move { accepting.accept().await });
 
 	wait_until_accepting(&server).await;
-	server
-		.cert_fingerprints()
-		.expect("fingerprints available while an accept is parked");
+	server.cert_fingerprints();
 
 	server.cancel();
-	assert!(matches!(server.cert_fingerprints(), Err(MoqError::Cancelled)));
+	assert!(!server.cert_fingerprints().is_empty());
 
 	let accept_err = kio::clock::timeout(TIMEOUT, accept)
 		.await
@@ -497,19 +452,21 @@ async fn request_accept_inherits_overrides_and_captures_origins() {
 		let expected_publish = publish.as_ref().unwrap_or(&default_publish).inner().node();
 		let expected_consume = consume.as_ref().unwrap_or(&default_consume).consume();
 		let captured = Arc::downgrade(&fresh);
-		let server = MoqServer::new(MoqServerConfig {
+		let server = MoqServer::listen(MoqServerConfig {
 			bind: Some("127.0.0.1:0".into()),
-			tls: localhost_tls(),
-			publish: Some(default_publish),
-			consume: Some(default_consume),
-			..Default::default()
+			origins: MoqSessionOrigins::Separate {
+				publish: Some(default_publish),
+				consume: Some(default_consume),
+			},
+			..localhost_server()
 		})
+		.await
 		.unwrap();
-		let addr = server.listen().await.unwrap();
+		let addr = server.local_addr();
 		let client = MoqClient::new(MoqClientConfig {
 			tls: insecure_tls(),
 			bind: Some("127.0.0.1:0".into()),
-			once: true,
+			mode: crate::session::MoqReconnectMode::Once,
 			..Default::default()
 		})
 		.unwrap();
@@ -533,7 +490,8 @@ async fn request_accept_inherits_overrides_and_captures_origins() {
 		});
 		kio::clock::timeout(TIMEOUT, held_rx).await.unwrap().unwrap();
 		let accepting = request.clone();
-		let accept = spawn_parked(async move { accepting.accept(publish, consume).await }).await;
+		let accept =
+			spawn_parked(async move { accepting.accept(MoqSessionOrigins::Separate { publish, consume }).await }).await;
 		drop(fresh);
 		if override_publish || override_consume {
 			assert!(
@@ -563,7 +521,7 @@ async fn request_accept_inherits_overrides_and_captures_origins() {
 			assert_eq!(next_announced(&shared).await.prefix, "incoming");
 		}
 		assert!(matches!(
-			request.accept(None, None).await,
+			request.accept(MoqSessionOrigins::default()).await,
 			Err(MoqError::AlreadyResponded)
 		));
 		broadcast.close().unwrap();
@@ -576,18 +534,18 @@ async fn request_accept_inherits_overrides_and_captures_origins() {
 #[tokio::test]
 async fn request_accept_cancelled_after_cancel() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-	let addr = server.listen().await.expect("listen failed");
+	let addr = server.local_addr();
 
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();
@@ -616,11 +574,22 @@ async fn request_accept_cancelled_after_cancel() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let captured = Arc::downgrade(&origin);
 	let accepting = request.clone();
-	let accept = spawn_parked(async move { accepting.accept(Some(origin), None).await }).await;
+	let accept = spawn_parked(async move {
+		accepting
+			.accept(MoqSessionOrigins::Separate {
+				publish: Some(origin),
+				consume: None,
+			})
+			.await
+	})
+	.await;
 	assert!(captured.upgrade().is_some());
 
 	request.cancel();
-	assert!(matches!(request.accept(None, None).await, Err(MoqError::Cancelled)));
+	assert!(matches!(
+		request.accept(MoqSessionOrigins::default()).await,
+		Err(MoqError::Cancelled)
+	));
 	assert!(matches!(request.reject(403).await, Err(MoqError::Cancelled)));
 
 	let result = kio::clock::timeout(TIMEOUT, accept).await.unwrap().unwrap();

@@ -66,10 +66,10 @@ play = ["play-terminal", "moq-video/render", "moq-audio/playback", "moq-watch/sp
 # sound unless `play` adds the speaker. Pure Rust, and it links no system library.
 play-terminal = ["dep:windows", "tokio/signal"]
 # Codec backends for `import capture`, `import raw`, `play`, and transcoding. H.264
-# decoding and encoding fall back to pure-Rust `kodecs-h264` by default; `openh264` (vendored
-# C++) is faster and preferred when built in.
+# decoding and encoding fall back to pure-Rust `kodecs-h264` by default; the `openh264`
+# encoder (vendored C++) is faster and preferred when built in.
 nvidia = ["moq-video/nvidia", "moq-transcode?/nvidia", "moq-watch/nvidia"]
-openh264 = ["moq-video/openh264", "moq-transcode?/openh264", "moq-watch/openh264"]
+openh264 = ["moq-video/openh264", "moq-transcode?/openh264"]
 kodecs-h264-encode = ["moq-video/kodecs-h264-encode", "moq-transcode?/kodecs-h264-encode"]
 vaapi = ["moq-video/vaapi", "moq-transcode?/vaapi", "moq-watch/vaapi"]
 v4l2 = ["moq-video/v4l2", "moq-transcode?/v4l2", "moq-watch/v4l2"]
@@ -104,14 +104,13 @@ moq-hls = { workspace = true, features = ["server"] }
 # Writes and reads the stats and feedback snapshots.
 moq-json = { workspace = true }
 moq-mux = { workspace = true }
-# `_relay` for `Session::poll_idle_changed`, which `--listen` adaptation follows.
-moq-net = { workspace = true, features = ["_relay"] }
+moq-net = { workspace = true }
 # Cluster, LAN mesh, and inbound `/.cluster` auth.
-moq-relay = { workspace = true }
+moq-relay = { workspace = true, features = ["web"] }
 moq-rtmp = { workspace = true }
 moq-rtsp = { workspace = true }
 moq-srt = { workspace = true }
-moq-tokio = { workspace = true, features = ["env-filter", "json", "toml", "watch"] }
+moq-tokio = { workspace = true, features = ["env-filter", "http-cert", "json", "toml", "watch"] }
 moq-transcode = { workspace = true, optional = true }
 # Encodes `import raw --video-file` and decodes `play`; devices only with `capture`/`play`.
 moq-video = { workspace = true }
@@ -139,7 +138,7 @@ usage-rs = { workspace = true, features = ["completions", "config"] }
 # The device, queue, and surface `play` hands moq-video's renderer. Every native
 # backend, since moq-video enables only one per platform: GL draws CPU uploads on
 # a machine with no usable Vulkan or DX12 driver.
-wgpu = { workspace = true, optional = true, features = ["dx12", "gles", "metal", "parking_lot", "std", "vulkan", "wgsl"] }
+wgpu = { workspace = true, optional = true, features = ["dx12", "gles", "metal", "std", "vulkan", "wgsl"] }
 winit = { version = "0.30.13", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -158,9 +157,9 @@ kio = { path = "../kio", features = ["sim"] }
 # Publishes an MSF-only catalog for `export hls --catalog-format msf`.
 moq-msf = { path = "../moq-msf" }
 # `test_relay` stands up a real relay for the `fetch` and `announced` tests to read through.
-moq-relay = { path = "../moq-relay", default-features = false, features = ["_kixel", "test-support"] }
+moq-relay = { path = "../moq-relay", default-features = false, features = ["_kixel", "_test"] }
 # The scripted RTSP server `import rtsp` pulls from.
-moq-rtsp = { path = "../moq-rtsp", features = ["test-support"] }
+moq-rtsp = { path = "../moq-rtsp", features = ["_test"] }
 # Applies the finite bufferbloat queue to redundant-ingest acceptance tests.
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # `examples/ts-roundtrip.rs` calls the gateway over its simulated network.

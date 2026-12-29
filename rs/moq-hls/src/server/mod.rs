@@ -1,18 +1,16 @@
-//! HTTP server: serves HLS and DASH for MoQ broadcasts, fetching media on demand.
+//! HTTP server: serves HLS for MoQ broadcasts, fetching media on demand.
 //!
 //! Routes are path-based, so one server can expose many broadcasts:
 //!
 //! ```text
 //! GET /{broadcast}/master.m3u8
-//! GET /{broadcast}/manifest.mpd
 //! GET /{broadcast}/@{token}/{kind}/{rendition}/media.m3u8
 //! GET /{broadcast}/@{token}/{kind}/{rendition}/init.{hash}.mp4
 //! GET /{broadcast}/@{token}/{kind}/{rendition}/seg/{tag}.{segment}.m4s
-//! GET /{broadcast}/@{token}/{kind}/{rendition}/seg/{tag}.t{pts}.m4s
 //! ```
 //!
-//! The master playlist and manifest list the stream serving the broadcast now, and every
-//! URL they list is under that `@{token}`: a 64-bit hash of its identity, which a session
+//! The master playlist lists the stream serving the broadcast now. Every URL it lists is
+//! under that `@{token}`, a 64-bit hash of its identity, which a session
 //! mints for a route whose wire carries none, together with whether it was minted, so a minted
 //! identity and a named one with the same text never share URLs. A publisher that restarts gets
 //! its own URLs, so a playlist URL never resets its media sequence. A replaced identity keeps
@@ -35,9 +33,8 @@
 //! for a URL whose identity no longer serves, on which a player reloads the master.
 //!
 //! `{kind}` is `video` or `audio`, so a video and an audio rendition that share a
-//! name address distinct resources. The two `seg/` forms name the same bytes: HLS
-//! playlists address a segment by its number, the DASH manifest by its
-//! `pts` in milliseconds (`$Time$`). `{hash}` is a hash of the init segment's bytes, so a
+//! name address distinct resources. Playlists address a segment by its number.
+//! `{hash}` is a hash of the init segment's bytes, so a
 //! reconfigured rendition gets a new init URL. A broadcaster given a generation
 //! ([`Broadcaster::set_generation`](crate::export::Broadcaster::set_generation))
 //! prefixes every segment file with it (`seg/{generation}.{tag}.{segment}.m4s`), and
@@ -53,7 +50,7 @@
 //! [`axum`] middleware. It runs before routing, so a rejected request never reaches
 //! the origin, but it also sees the raw request URI rather than the path segments
 //! the server decodes. A broadcast occupies every segment before the `@{token}` (or the
-//! master and manifest), still percent-encoded: `/project/li%76e/master.m3u8` serves the
+//! master playlist), still percent-encoded: `/project/li%76e/master.m3u8` serves the
 //! broadcast `project/live`. Decode each segment before matching it against a policy, or a
 //! name can be encoded past the check.
 //!
@@ -81,7 +78,9 @@
 //!     }
 //! }
 //!
-//! # fn build(server: moq_hls::Server) -> axum::Router {
+//! # fn build(origin: moq_net::origin::Consumer) -> axum::Router {
+//! let (server, driver) = moq_hls::Server::new(origin, Default::default());
+//! tokio::spawn(driver.run());
 //! server.router().layer(middleware::from_fn(gate))
 //! # }
 //! ```
@@ -146,8 +145,8 @@ pub struct Config {
 	/// rendition reports. Off by default, which serves classic HLS and ignores a player's
 	/// `_HLS_*` directives.
 	///
-	/// Requesting a playlist then fetches its recent segments to index their parts. A cache in
-	/// front must key playlists by the full query, as every reload carries its own directives.
+	/// A cache in front must then key playlists by the full query, as every reload carries its own
+	/// directives.
 	pub low_latency: bool,
 }
 
@@ -189,8 +188,6 @@ struct Inner {
 	_watch: moq_net::announce::Consumer,
 	config: Config,
 	spawner: Spawner,
-	/// Taken by the caller or started on Tokio at the first export, once across all clones.
-	driver: Mutex<Option<Driver>>,
 	broadcasts: Mutex<Broadcasts>,
 }
 
@@ -266,7 +263,7 @@ struct Followed {
 }
 
 struct Identities {
-	/// The identity the master playlist and manifest list: the latest to take over, which keeps
+	/// The identity the master playlist lists: the latest to take over, which keeps
 	/// serving cached media once nothing serves the path. A takeover no request has asked for
 	/// is not listed here (see [`Serving::Pending`]).
 	current: Broadcaster,
@@ -542,13 +539,13 @@ impl Server {
 	/// lives. Every request is served; gate access by layering middleware onto
 	/// [`router`](Self::router).
 	///
-	/// The first export starts the driver on Tokio unless you [`take_driver`](Self::take_driver)
-	/// before serving requests.
+	/// All clones share one [`Driver`]. Poll it or spawn [`Driver::run`] alongside requests.
+	/// Keep it running until it finishes, since a recording can outlive the server.
 	///
 	/// # Panics
 	///
 	/// If [`Config::references`] has another root than `origin`.
-	pub fn new(origin: moq_net::origin::Consumer, mut config: Config) -> Self {
+	pub fn new(origin: moq_net::origin::Consumer, mut config: Config) -> (Self, Driver) {
 		let references = config.references.take().unwrap_or_else(|| origin.clone());
 		assert_eq!(
 			references.root(),
@@ -556,27 +553,24 @@ impl Server {
 			"references need the served origin's root"
 		);
 		let (spawner, driver) = Spawner::new();
-		Self {
+		let server = Self {
 			inner: Arc::new(Inner {
 				_watch: origin.clone().with_hidden(true).announced(),
 				origin,
 				references,
 				config,
 				spawner,
-				driver: Mutex::new(Some(driver)),
 				broadcasts: Mutex::default(),
 			}),
-		}
+		};
+		(server, driver)
 	}
 
-	/// Take responsibility for driving this server without spawning on Tokio.
-	///
-	/// Call before serving requests. Returns `None` if any clone already took the driver or
-	/// started it on Tokio. Poll it or run [`Driver::run`] alongside requests and keep driving
-	/// it while any broadcaster or rendition still serves, even after the server drops.
-	#[must_use = "dropping the driver stops the server's background work"]
-	pub fn take_driver(&self) -> Option<Driver> {
-		self.inner.driver.lock().unwrap().take()
+	#[cfg(test)]
+	pub(crate) fn spawned(origin: moq_net::origin::Consumer, config: Config) -> Self {
+		let (server, driver) = Self::new(origin, config);
+		tokio::spawn(driver.run());
+		server
 	}
 
 	/// The axum router for the HLS endpoints, ready to nest or wrap in middleware.
@@ -726,9 +720,6 @@ impl Server {
 		// A stream that ended as it resolved has nothing to serve but a tail.
 		if broadcast.is_closed() {
 			return Resolution::Offline;
-		}
-		if let Some(driver) = self.take_driver() {
-			tokio::spawn(driver.run());
 		}
 		let followed = Arc::new(Followed::new(self.inner.serve(broadcast.clone(), catalog)));
 
@@ -959,7 +950,7 @@ mod tests {
 		// An origin with no broadcasts: a request that reaches the handlers 404s, so a 401
 		// proves the middleware rejected it first.
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let app = server.router().layer(middleware::from_fn(gate));
 
 		let denied = app
@@ -993,7 +984,7 @@ mod tests {
 		use tower::ServiceExt;
 
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let app = Router::new().nest("/hls", server.router());
 
 		let response = app
@@ -1017,7 +1008,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn unannounced_broadcast_answers_without_waiting() {
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 
 		let start = kio::clock::now();
 		assert!(server.broadcaster("live").await.is_none());
@@ -1040,7 +1031,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn broadcaster_replaces_finished_cached_identity() {
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let stale = closed_broadcaster().await;
 
 		server
@@ -1073,7 +1064,7 @@ mod tests {
 		settle().await;
 
 		for _ in 0..4 {
-			let server = Server::new(origin.consume(), Default::default());
+			let server = Server::spawned(origin.consume(), Default::default());
 			let broadcaster = server.broadcaster("live").await.expect("broadcast announced");
 			let released = broadcaster.downgrade();
 			drop(broadcaster);
@@ -1082,7 +1073,7 @@ mod tests {
 			assert_eq!(released.strong_count(), 0, "the dropped server kept its broadcaster");
 		}
 
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let held = server.broadcaster("live").await.expect("broadcast announced");
 		drop(server);
 		settle().await;
@@ -1108,7 +1099,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_replaced_identity_serves_until_it_closes() {
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let old = origin
 			.route("live", moq_net::origin::RouteOptions::default())
 			.expect("publish allowed");
@@ -1194,7 +1185,7 @@ mod tests {
 			named: true,
 			..Default::default()
 		};
-		let server = Server::new(origin.consume(), config);
+		let server = Server::spawned(origin.consume(), config);
 		let _first = origin
 			.route("live", moq_net::origin::RouteOptions::default())
 			.expect("publish allowed");
@@ -1232,7 +1223,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn an_unrequested_takeover_reads_nothing() {
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let _old = origin
 			.route("live", moq_net::origin::RouteOptions::default())
 			.expect("publish allowed");
@@ -1340,7 +1331,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_cold_claims_first_request_serves_its_job() {
 		let cold = Cold::new(moq_net::origin::RouteOptions::hidden).await;
-		let server = Server::new(cold.viewer.consume(), Default::default());
+		let server = Server::spawned(cold.viewer.consume(), Default::default());
 		let broadcaster = kio::clock::timeout(Duration::from_secs(5), server.broadcaster("live"))
 			.await
 			.expect("the path resolves")
@@ -1361,7 +1352,7 @@ mod tests {
 			named: true,
 			..Default::default()
 		};
-		let server = Server::new(cold.viewer.consume(), config);
+		let server = Server::spawned(cold.viewer.consume(), config);
 		let refused = kio::clock::timeout(Duration::from_secs(5), server.current("live", false))
 			.await
 			.expect("the path resolves");
@@ -1384,7 +1375,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn an_unrequested_live_broadcast_is_released() {
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let _watched = origin
 			.route("watched", moq_net::origin::RouteOptions::default())
 			.expect("publish allowed");
@@ -1423,7 +1414,7 @@ mod tests {
 			named: true,
 			..Default::default()
 		};
-		let server = Server::new(origin.consume(), config);
+		let server = Server::spawned(origin.consume(), config);
 		let minted = || moq_net::origin::RouteOptions::default().with_identity(moq_net::fuzz::minted_identity(), 0);
 
 		let first = origin.route("live", minted()).expect("publish allowed");
@@ -1454,7 +1445,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_withdrawn_route_hands_over_to_its_successor() {
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let first = origin
 			.route("live", moq_net::origin::RouteOptions::default())
 			.expect("publish allowed");
@@ -1485,7 +1476,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn an_identity_gone_before_the_follower_runs_is_forgotten() {
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let publication = origin
 			.route("live", moq_net::origin::RouteOptions::default())
 			.expect("publish allowed");
@@ -1528,7 +1519,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_closed_current_identity_keeps_the_open_ones() {
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let _old = origin
 			.route("live", moq_net::origin::RouteOptions::default())
 			.expect("publish allowed");

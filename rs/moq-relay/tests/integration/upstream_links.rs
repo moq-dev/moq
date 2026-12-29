@@ -128,7 +128,7 @@ async fn node_on(connect: Vec<Peer>, accepts: &[&str], dial: &[&str]) -> Node {
 
 	let mut config = cluster::Config::default();
 	config.connect = connect;
-	let cluster = crate::spawn_cluster(cluster::Options::new(config)).with_connect(client, Default::default());
+	let cluster = crate::spawn_cluster(cluster::Options::new(config)).with_connect(client.into());
 	let id = cluster.id();
 
 	let (auth, mut admissions) = auth::Auth::embedded(format!("node-{id}"));

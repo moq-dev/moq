@@ -66,7 +66,7 @@ class QueryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"
         (self.repo / "sh").mkdir(parents=True)
-        for script in ("dispatch.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py"):
+        for script in ("dispatch.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py", "workers.sh"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         shutil.copytree(ROOT / "sh/dispatch.d", self.repo / "sh/dispatch.d")
         (self.repo / "sh/api-diff").mkdir()
@@ -340,7 +340,7 @@ class QueryTests(unittest.TestCase):
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "ci", "origin/main"],
             cwd=self.repo,
-            env=self.env,
+            env=dict(self.env, CHECK_JOBS="3"),
             text=True,
             capture_output=True,
         )
@@ -348,8 +348,9 @@ class QueryTests(unittest.TestCase):
         self.assertIn("these tools are missing: zizmor", result.stderr)
 
     def test_failure_keeps_running_lanes_and_starts_remaining_modules(self):
-        # The failed lane finishes before go releases the two parked lanes.
-        # No timing assumption can make cancellation look like completion.
+        # The failed lane releases the shared binding lane after both parked
+        # lanes have started. No timing assumption can make cancellation look
+        # like completion.
         blocked = {}
         for name, call in (("rs", '"rs test-changed "*'), ("cpp", '"cpp check"')):
             started = self.root / f"{name}.started"
@@ -362,14 +363,14 @@ class QueryTests(unittest.TestCase):
         )
         reads = "; ".join(f'read -r <"{started}"' for _, started, _ in blocked.values())
         releases = "; ".join(f'echo >"{released}"' for _, _, released in blocked.values())
-        self.stub_ci(f'case "$*" in\n{stub}    "biome"*) {reads}; exit 3 ;;\n    "go check") {releases} ;;\nesac\n')
+        self.stub_ci(f'case "$*" in\n{stub}    "biome"*) {reads}; {releases}; exit 3 ;;\nesac\n')
         self.change("rs/moq-ffi/src/lib.rs")
         self.change("js/net/src/index.ts")
         self.change("sh/example.sh")
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "ci", "origin/main"],
             cwd=self.repo,
-            env=self.env,
+            env=dict(self.env, CHECK_JOBS="3"),
             text=True,
             capture_output=True,
             timeout=60,
@@ -405,7 +406,7 @@ class QueryTests(unittest.TestCase):
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "ci", "origin/main"],
             cwd=self.repo,
-            env=dict(self.env, CHECK_FAIL_FAST="1"),
+            env=dict(self.env, CHECK_JOBS="3", CHECK_FAIL_FAST="1"),
             text=True,
             capture_output=True,
             timeout=60,
@@ -777,14 +778,34 @@ esac
             ],
         )
 
+    def test_serial_rust_reuses_the_callers_target(self):
+        calls = self.rust_ci(
+            "if [[ $1 == rs ]]; then [[ $CARGO_TARGET_DIR == shared ]] || exit 1; fi",
+            extra="rs_doc rs_lint_targets",
+            CARGO_TARGET_DIR="shared",
+        )
+        self.assertIn("rs doc-changed", calls)
+        self.assertIn("rs lint-targets-changed", calls)
+
     def test_parallel_rust_gives_each_target_directory_a_lane(self):
         self.env["CHECK_PARALLEL_RUST"] = "1"
+        (self.repo / "target").symlink_to(self.root / "evicted")
         self.assert_parallel_rust(CHECK_JOBS="6")
         self.assert_parallel_rust(CHECK_JOBS="6", extra="rs_doc rs_lint_targets")
 
+    def test_actions_keeps_stable_rust_targets(self):
+        self.rust_ci(
+            """case "$2" in
+    doc-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-doc" ]] || exit 1 ;;
+    lint-targets-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-lint-targets" ]] || exit 1 ;;
+esac""",
+            extra="rs_doc rs_lint_targets",
+            GITHUB_ACTIONS="true",
+        )
+
     def test_a_host_the_size_of_the_queue_runner_runs_rust_lanes_in_parallel(self):
         self.cpus(64)
-        self.assert_parallel_rust()
+        self.assert_parallel_rust(CHECK_DEDICATED_HOST="1")
 
     def assert_parallel_rust(self, **env):
         # The first recipe of each lane waits for the others' to start, so a serial run hangs here
@@ -793,8 +814,8 @@ esac
         started.mkdir()
         calls = self.rust_ci(
             f"""case "$2" in
-    doc-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-doc" ]] || exit 1 ;;
-    lint-targets-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-lint-targets" ]] || exit 1 ;;
+    doc-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-doc."* ]] || exit 1 ;;
+    lint-targets-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-lint-targets."* ]] || exit 1 ;;
 esac
 case "$*" in
     "rs test-changed "*) ;;
@@ -811,6 +832,7 @@ esac
             **env,
         )
         self.assertEqual(len(calls), 5, calls)
+        self.assertFalse(list(self.repo.glob("target/check-*")))
         self.assertLess(calls.index("rs lint-changed"), calls.index("rs test-changed"))
 
     def commit_base(self, *paths):
@@ -969,8 +991,8 @@ esac
             ("deny.toml", "bans"),
             ("doc/lib/rs/index.md", "snippets"),
             ("doc/lib/snippets/rust.txt", "snippets"),
-            ("flake.lock", "cross depth flake swift tooling"),
-            ("flake.nix", "cross depth flake tooling"),
+            ("flake.lock", "biome cross depth flake swift tooling"),
+            ("flake.nix", "biome cross depth flake tooling"),
             ("go/wrapper/VERSION", "go tooling"),
             ("infra/example.nix", "flake"),
             ("js/common/no-double-cast.allow", "biome"),

@@ -16,4 +16,4 @@ moq --connect https://relay.example.com/anon --broadcast event-replay.hang \
     import archive s3://recordings/event/@<token>
 ```
 
-Each publisher run records under `<broadcast>/@<token>`, with uppercase letters in `<broadcast>` percent-encoded. Its replay URL is logged at start: pass that to `import archive`.
+Each publisher run records under `<broadcast>/@<token>`, with uppercase letters in `<broadcast>` percent-encoded. Its replay URL is logged at start: pass that to `import archive`. `import archive` rejects `--max-age` and takes no `--linger`.

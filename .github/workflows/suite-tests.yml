@@ -39,7 +39,7 @@ jobs:
         # `test hang-fuzz` fuzzes js/hang's binary parsers from a fresh seed; PRs run a fixed 2,000 cases.
         # `test drill impaired` runs the relay drills over a freshly seeded shaper; PRs run loopback.
         # `rs cli-export` runs moq-cli's export process tests, which take tens of seconds of real time.
-        # `rs hls-conformance` probes every segment moq-hls serves with ffprobe, against its playlists and manifest.
+        # `rs hls-conformance` probes every segment moq-hls serves with ffprobe, against its playlists.
         # `rs audio-devices` plays moq-audio's device tests into a private null sink, and
         # captures system and application audio, and a portal session's screencast, from a private PipeWire.
         # `rs audio-sweep` decodes mutated AAC and AC-3 from a fresh seed; PRs run a fixed one, briefly.
@@ -94,7 +94,7 @@ jobs:
       - name: Rust cache
         uses: ./.github/actions/rust-cache
       - name: Install nightly Rust
-        if: startsWith(matrix.recipe, 'rs miri')
+        if: startsWith(matrix.recipe, 'rs miri') || startsWith(matrix.recipe, 'rattle-rust')
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: nightly
@@ -200,7 +200,8 @@ jobs:
   weekly:
     if: inputs.tier == 'weekly'
     name: Tests (${{ matrix.recipe }})
-    runs-on: ubuntu-24.04-arm
+    # Upstream main's x86-64 rows run on the self-hosted async runners.
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || matrix.runner || 'ubuntu-24.04-arm' }}
     permissions:
       contents: read
       id-token: write
@@ -232,4 +233,9 @@ jobs:
           # single-schedule lane above. Random, not exhaustive.
           - recipe: rs miri-seeds
             shell: .#rs
+          # The Rust that snek makes of the Rattle crates, whose proofs end at the MIR. On x86,
+          # where it was tried.
+          - recipe: rattle-rust asan, rattle-rust miri
+            shell: .#rs
+            runner: ubuntu-24.04
     steps: *test-steps

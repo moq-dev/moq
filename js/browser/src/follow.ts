@@ -1,18 +1,25 @@
-import type { Dispose, Getter } from "@moq/signals";
+import { type Dispose, type Getter, Signal } from "@moq/signals";
+
+// What a missing getter reads as: never changing, so there is nothing to observe.
+const ABSENT: Getter<undefined> = new Signal(undefined);
 
 /**
  * Read whichever getter `source` currently holds, observing it only while a reader observes the
- * result. A computed would observe it for good, and observing a connection's `probe` asks
- * the relay for PROBE updates.
+ * result, and undefined while it holds none. A computed would observe it for good, and observing a
+ * connection's `probe` asks the relay for PROBE updates.
  */
-export function follow<T>(source: Getter<Getter<T>>): Getter<T> {
-	const peek = () => source.peek().peek();
+export function follow<T>(source: Getter<Getter<T>>): Getter<T>;
+export function follow<T>(source: Getter<Getter<T> | undefined>): Getter<T | undefined>;
+export function follow<T>(source: Getter<Getter<T> | undefined>): Getter<T | undefined> {
+	type Value = T | undefined;
+	const held = (): Getter<Value> => source.peek() ?? ABSENT;
+	const peek = () => held().peek();
 
-	const subscribe = (fn: (value: T) => void): Dispose => {
-		let inner = source.peek();
+	const subscribe = (fn: (value: Value) => void): Dispose => {
+		let inner = held();
 		let stopInner = inner.subscribe(() => fn(peek()));
 		const stopSource = source.subscribe(() => {
-			const next = source.peek();
+			const next = held();
 			if (next !== inner) {
 				const previous = stopInner;
 				inner = next;
@@ -27,10 +34,10 @@ export function follow<T>(source: Getter<Getter<T>>): Getter<T> {
 		};
 	};
 
-	function changed(): Promise<T>;
-	function changed(fn: (value: T) => void): Dispose;
-	function changed(fn?: (value: T) => void): Promise<T> | Dispose {
-		if (!fn) return new Promise<T>((resolve) => changed(resolve));
+	function changed(): Promise<Value>;
+	function changed(fn: (value: Value) => void): Dispose;
+	function changed(fn?: (value: Value) => void): Promise<Value> | Dispose {
+		if (!fn) return new Promise<Value>((resolve) => changed(resolve));
 		let active = true;
 		let stopSource: Dispose | undefined;
 		let stopInner: Dispose | undefined;
@@ -52,11 +59,11 @@ export function follow<T>(source: Getter<Getter<T>>): Getter<T> {
 			}
 		};
 		stopSource = source.changed(fire);
-		stopInner = source.peek().changed(fire);
+		stopInner = held().changed(fire);
 		return dispose;
 	}
 
-	const watch = (fn: (value: T) => void): Dispose => {
+	const watch = (fn: (value: Value) => void): Dispose => {
 		let initial = true;
 		const dispose = subscribe((value) => {
 			initial = false;

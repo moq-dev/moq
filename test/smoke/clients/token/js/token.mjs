@@ -26,7 +26,10 @@ if (legacyBin) {
 	process.exit(result.status ?? 1);
 }
 
-const { Claims, Key } = await import("@moq/auth");
+const Auth = await import("@moq/auth");
+const { Claims } = Auth;
+const hasDirectionalAuth = Object.hasOwn(Auth, "SigningKey");
+// TODO(0.23): delete the Key fallback once npm latest is a 0.23 @moq/auth.
 const { values } = parseArgs({
 	args: rest,
 	options: {
@@ -46,13 +49,23 @@ function required(name) {
 	return value;
 }
 
-const readKey = () => Key.parse(readFileSync(required("key"), "utf8"));
+const readKey = () => {
+	const text = readFileSync(required("key"), "utf8");
+	return hasDirectionalAuth ? Auth.Jwk.parse(text) : Auth.Key.parse(text);
+};
 
 switch (command) {
 	case "generate": {
-		const key = await Key.generate(required("algorithm"));
-		if (values.public !== undefined) writeFileSync(values.public, JSON.stringify(Key.public(key)));
-		writeFileSync(required("out"), JSON.stringify(key), { mode: 0o600 });
+		if (hasDirectionalAuth) {
+			const key = await Auth.SigningKey.generate(required("algorithm"));
+			if (values.public !== undefined)
+				writeFileSync(values.public, JSON.stringify((await key.verifying()).toJwk()));
+			writeFileSync(required("out"), JSON.stringify(key.toJwk()), { mode: 0o600 });
+		} else {
+			const key = await Auth.Key.generate(required("algorithm"));
+			if (values.public !== undefined) writeFileSync(values.public, JSON.stringify(Auth.Key.public(key)));
+			writeFileSync(required("out"), JSON.stringify(key), { mode: 0o600 });
+		}
 		break;
 	}
 	case "sign": {
@@ -60,14 +73,22 @@ switch (command) {
 		const claims = { root: values.root, issued, expires: issued + 3600 };
 		if (values.publish) claims.publish = values.publish;
 		if (values.subscribe) claims.subscribe = values.subscribe;
-		console.log(await Key.sign(readKey(), claims));
+		if (hasDirectionalAuth) {
+			console.log(await (await Auth.Jwk.intoSigning(readKey())).sign(claims));
+		} else {
+			console.log(await Auth.Key.sign(readKey(), claims));
+		}
 		break;
 	}
 	case "verify": {
 		const parsed = readKey();
 		// WebCrypto cannot verify with a JWK that still carries its private half.
-		const key = parsed.kty === "oct" ? parsed : Key.public(parsed);
-		const claims = await Key.verify(key, readFileSync(0, "utf8").trim());
+		const claims = hasDirectionalAuth
+			? await (await Auth.Jwk.intoVerifying(parsed)).verify(readFileSync(0, "utf8").trim())
+			: await Auth.Key.verify(
+					parsed.kty === "oct" ? parsed : Auth.Key.public(parsed),
+					readFileSync(0, "utf8").trim(),
+				);
 		Claims.authorize(claims, values.root);
 		console.log(JSON.stringify(claims));
 		break;

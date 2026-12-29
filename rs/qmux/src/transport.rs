@@ -51,8 +51,9 @@ pub trait Transport {
 	/// receiving, such as a WebSocket Pong.
 	fn poll_flush(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>>;
 
-	/// Flush and gracefully close the transport. A byte stream also drains the peer until it
-	/// finishes, which only the peer bounds, so the driver bounds the wait.
+	/// Flush and gracefully close the transport, then drain the peer until it finishes: the end
+	/// of a byte stream, or a WebSocket Close. Only the peer bounds that, so the driver bounds
+	/// the wait.
 	fn poll_close(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>>;
 
 	/// Live limits when the transport can pace bytes before decoding records.
@@ -69,9 +70,9 @@ pub trait Transport {
 	}
 
 	/// Where the session's request target travels. Most transports carry no request URI,
-	/// so the default is [`Address::Setup`](moq_net::transport::Address::Setup).
-	fn address(&self) -> moq_net::transport::Address {
-		moq_net::transport::Address::Setup
+	/// so the default is [`Address::Setup`](kixel_net::transport::Address::Setup).
+	fn address(&self) -> kixel_net::transport::Address {
+		kixel_net::transport::Address::Setup
 	}
 }
 
@@ -139,7 +140,7 @@ macro_rules! forward {
 				self.0.socket_stats()
 			}
 
-			fn address(&self) -> moq_net::transport::Address {
+			fn address(&self) -> kixel_net::transport::Address {
 				self.0.address()
 			}
 		}

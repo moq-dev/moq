@@ -33,7 +33,7 @@ Intentional limits (our `moq-transport` layer enforces `moq-lite`'s simpler prod
 
 [`INTEROP.md`](https://github.com/moq-dev/moq/blob/main/rs/moq-net/INTEROP.md) lists everything a third-party peer observes, including where we deliberately deviate from the drafts.
 
-To test draft 23 explicitly, pass `--connect-version moq-transport-23` (or `versions: ["moq-transport-23"]` in JS).
+To test draft 23 explicitly, pass `--connect-version moq-transport-23` on clients (or `--listen-version moq-transport-23` on relays, `versions: ["moq-transport-23"]` in JS).
 
 ## MSF
 

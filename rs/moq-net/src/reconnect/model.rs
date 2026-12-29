@@ -81,6 +81,9 @@ pub enum Event {
 	Backoff,
 	/// The handover cap expired.
 	Retire,
+	/// The caller asked to restart a dial or wake backoff.
+	#[cfg(feature = "_model")]
+	Redial,
 }
 
 /// The configured addresses a caller may set, in dial order.
@@ -688,13 +691,19 @@ impl Model {
 
 	fn begin(restart: Restart, mode: Mode) -> Self {
 		let mut config = Config {
-			restart,
+			mode: crate::reconnect::Mode::Redial {
+				backoff: Backoff::default(),
+				goaway: Handover::default(),
+				restart,
+			},
 			..Config::default()
 		};
 		// One delay instead of a doubling ladder: only its expiry matters here, and each
 		// extra step would multiply the graph without adding a behavior.
-		config.backoff.initial = config.backoff.healthy;
-		config.backoff.max = Some(config.backoff.healthy);
+		if let crate::reconnect::Mode::Redial { backoff, .. } = &mut config.mode {
+			backoff.initial = config.healthy;
+			backoff.max = Some(config.healthy);
+		}
 		let io = World {
 			links: Default::default(),
 			mode,
@@ -841,6 +850,20 @@ impl Model {
 			) {
 			out.push(Event::Handover);
 		}
+		// A serving session or an answer already latched takes the Handover transition.
+		#[cfg(feature = "_model")]
+		if self.core.io.mode != Mode::Direct
+			&& match &self.core.phase {
+				Phase::Signing { .. } | Phase::Dialing(_) => true,
+				Phase::Live(live) => {
+					let link = self.core.io.links[live.session];
+					!live.stage.established() && !link.accepted && !matches!(link.notice, Notice::Received(_))
+				}
+				Phase::Backoff { until, .. } => *until > now(),
+				_ => false,
+			} {
+			out.push(Event::Redial);
+		}
 		#[cfg(feature = "_model")]
 		if self.updates_left > 0
 			&& self.core.io.mode != Mode::Direct
@@ -913,7 +936,7 @@ impl Model {
 		self.busy &= !core.established;
 		core.redirects.reset();
 		core.retry.last = None;
-		core.retry.delay = core.config.backoff.initial;
+		core.retry.delay = core.config.backoff().initial;
 		if let Phase::Backoff { until, .. } = &mut core.phase
 			&& *until > now()
 		{
@@ -923,7 +946,7 @@ impl Model {
 		if let Some(p) = &mut core.predecessor
 			&& !p.cap.running
 		{
-			p.cap.at = now().saturating_add(core.config.goaway.handover);
+			p.cap.at = now().saturating_add(core.config.goaway().handover);
 		}
 		// Whether a predecessor carries nothing or its successor has synced is read only while
 		// that successor serves, until the graceful close starts.
@@ -1065,6 +1088,15 @@ impl Model {
 			Event::Handover => {
 				core.handover();
 				self.oracle.asked = true;
+			}
+			#[cfg(feature = "_model")]
+			Event::Redial => {
+				// An unanswered session never served. A restart walks the same targets
+				// from the beginning, including a redirect the caller is still following.
+				self.oracle.live = None;
+				self.oracle.walk = None;
+				self.busy &= matches!(core.phase, Phase::Backoff { .. });
+				core.redial(now());
 			}
 			#[cfg(feature = "_model")]
 			Event::SetTargets(list) => {

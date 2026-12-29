@@ -52,6 +52,7 @@ import {
 	readCaptureState,
 	readFixtureState,
 	readPlayerState,
+	relabel,
 	SELECTORS,
 	serve,
 	sleep,
@@ -673,7 +674,7 @@ function traceLine(sample: Sample, start: number): string {
 		`step=${sample.toneStep ?? "-"}/${step} tone=${margin.toFixed(0)}dB ${sample.toneHz?.toFixed(0) ?? "-"}Hz ` +
 		`rms=${sample.rms?.toFixed(3) ?? "-"} ats=${sample.audioTimestamp?.toFixed(0) ?? "-"} vts=${sample.videoTimestamp?.toFixed(0) ?? "-"} ` +
 		`generation=${sample.generation ?? "-"} track=${sample.videoTrack ?? "-"} codec=${sample.videoCodec ?? "-"} ` +
-		`paused=${sample.paused} delay=${sample.delay}ms audio=${sample.audioBytes}B${sample.audioStalled ? " stalled" : ""} ` +
+		`paused=${sample.paused} delay=${sample.delay}ms skew=${sample.quality.avSkewMs ?? "-"}ms audio=${sample.audioBytes}B${sample.audioStalled ? " stalled" : ""} ` +
 		`${sample.audioTrack ?? "-"}:${sample.audioCodec ?? "-"}/${sample.audioSampleRate ?? "-"}x${sample.audioChannels ?? "-"} speaker=${sample.speakerRms?.toFixed(3) ?? "-"}`
 	);
 }
@@ -686,7 +687,84 @@ function traceLine(sample: Sample, start: number): string {
  */
 function assertMedia(samples: Sample[], label: string): void {
 	check(samples.length >= 10, "sampling", () => `${label}: only ${samples.length} samples in the window`);
-
+	check(
+		samples.every(
+			(sample) => sample.delay === sample.quality.delayMs && Math.floor(sample.syncDelay) === sample.delay,
+		),
+		"quality delay",
+		() => `${label}: canonical delay diverged from Sync (${samples.at(-1)?.quality.delayMs}ms)`,
+	);
+	check(
+		samples.every(
+			(sample) =>
+				sample.videoFrames === (sample.quality.video?.frames ?? 0) &&
+				sample.decoderVideoFrames >= 0 &&
+				sample.paintedFrames >= 0 &&
+				sample.audioBytes >= 0,
+		),
+		"quality counters",
+		() => `${label}: independent quality, decoder, or canvas counters were invalid`,
+	);
+	const startVideo = samples[0]?.quality.video;
+	const endVideo = samples.at(-1)?.quality.video;
+	check(
+		(startVideo?.stalls ?? 0) === (endVideo?.stalls ?? 0) &&
+			(startVideo?.stalledMs ?? 0) === (endVideo?.stalledMs ?? 0),
+		"quality stall",
+		() => `${label}: playback changed quality stall counters ${JSON.stringify(endVideo)}`,
+	);
+	const firstQuality = samples[0].quality;
+	const lastQuality = samples.at(-1)?.quality;
+	check((lastQuality?.startupMs ?? 0) > 0, "quality startup", () => `${label}: quality never recorded startup`);
+	check(
+		(lastQuality?.video?.frames ?? 0) - (firstQuality.video?.frames ?? 0) >=
+			paintedFrameAdvance(samples) * MIN_RATE,
+		"quality decoded frames",
+		() => `${label}: decoded frame counter did not cover presented frames`,
+	);
+	check(
+		(samples.at(-1)?.decoderVideoFrames ?? 0) - (samples[0]?.decoderVideoFrames ?? 0) >=
+			paintedFrameAdvance(samples) * MIN_RATE,
+		"decoder frames",
+		() => `${label}: independent decoder counter did not cover presented frames`,
+	);
+	check(
+		(samples.at(-1)?.audioBytes ?? 0) > (samples[0]?.audioBytes ?? 0),
+		"quality audio bytes",
+		() => `${label}: audio byte counter did not advance`,
+	);
+	const qualityAudioBytes = new Map<string, number>();
+	let qualityAudioProgress = false;
+	for (const sample of samples) {
+		const audio = sample.quality.audio;
+		if (!audio) continue;
+		const rendition = audio.rendition ?? "";
+		const previous = qualityAudioBytes.get(rendition);
+		if (previous !== undefined && audio.bytes > previous) qualityAudioProgress = true;
+		qualityAudioBytes.set(rendition, audio.bytes);
+	}
+	check(qualityAudioProgress, "quality audio bytes", () => `${label}: canonical quality audio bytes did not advance`);
+	const healthWindows = new Map<string, Sample["quality"]>();
+	for (const sample of samples) {
+		if (sample.quality.verdict === "unknown") continue;
+		const video = sample.quality.video;
+		const audio = sample.quality.audio;
+		const key = JSON.stringify({
+			verdict: sample.quality.verdict,
+			video: video && [video.frames, video.bytes, video.late, video.errors, video.stalls, video.stalledMs],
+			audio: audio && [audio.frames, audio.bytes, audio.late, audio.errors, audio.stalls, audio.stalledMs],
+			transport: sample.quality.transport,
+		});
+		healthWindows.set(key, sample.quality);
+	}
+	const graded = [...healthWindows.values()];
+	const healthy = graded.filter((quality) => quality.verdict === "healthy");
+	check(graded.length >= 2, "quality health", () => `${label}: fewer than two graded quality windows were observed`);
+	check(
+		healthy.length >= 2,
+		"quality health",
+		() => `${label}: fewer than two healthy quality windows were observed`,
+	);
 	const readable = samples.filter((s) => s.frameId !== undefined);
 	check(
 		readable.length >= samples.length * AGREEMENT,
@@ -739,6 +817,26 @@ function assertMedia(samples: Sample[], label: string): void {
 		() =>
 			`${label}: ${aligned.length}/${skews.length} samples within ${MAX_SKEW_STEPS * Pattern.STEP_MS}ms, median skew ${median.toFixed(0)}ms`,
 	);
+	const qualitySkews = samples
+		.filter(
+			(sample) =>
+				sample.quality.avSkewMs !== undefined && sample.frameId !== undefined && sample.toneStep !== undefined,
+		)
+		.map((sample) => ({
+			quality: sample.quality.avSkewMs as number,
+			output:
+				Pattern.stepSkew(sample.toneStep as number, Pattern.expectedStep(sample.frameId as number)) *
+				Pattern.STEP_MS,
+		}));
+	check(qualitySkews.length >= 2, "quality A/V skew", () => `${label}: too few quality A/V skew samples`);
+	const qualityAligned = qualitySkews.filter(
+		({ quality, output }) => Math.abs(quality + output) <= MAX_SKEW_STEPS * Pattern.STEP_MS,
+	);
+	check(
+		qualityAligned.length >= qualitySkews.length * AGREEMENT,
+		"quality A/V skew",
+		() => `${label}: ${qualityAligned.length}/${qualitySkews.length} canonical A/V skew samples agreed with output`,
+	);
 
 	const margin = percentile(
 		toned.map((s) => (s.toneDb ?? 0) - (s.noiseDb ?? 0)),
@@ -748,6 +846,10 @@ function assertMedia(samples: Sample[], label: string): void {
 		`  ${label}: ${rate.toFixed(1)}fps presented over ${advance} frames, tone ${margin.toFixed(0)}dB above the floor, ` +
 			`skew median ${median.toFixed(0)}ms p95 ${p95.toFixed(0)}ms (browser output, not a speaker)`,
 	);
+}
+
+function paintedFrameAdvance(samples: Sample[]): number {
+	return samples.length < 2 ? 0 : (samples.at(-1)?.paintedFrames ?? 0) - (samples[0]?.paintedFrames ?? 0);
 }
 
 /** A silence longer than an Opus frame prints what stalled the pages. It fails nothing. */
@@ -1317,7 +1419,28 @@ try {
 			predicate: (state) => state.audioContext === "running" && !state.audioStalled,
 		});
 	} else {
-		await measurePlayback(player, playerErrors, "cold start");
+		const coldStart = measurePlayback(player, playerErrors, "cold start");
+		// A stall nobody induced must not satisfy the control aimed at the one below.
+		await (fault === "stall-video" ? relabel("stall baseline", coldStart) : coldStart);
+	}
+	if (fault === "stall-video") {
+		console.error("=== induced video stall ===");
+		const before = (await readPlayerState(player)).quality.video;
+		await command(publisher, "stallVideo");
+		const induced = await observe(player, playerErrors, "induced video stall");
+		// Both counters have to rise, and the verdict follow them. The clean-playback check then fails on them, as required.
+		await induced.grade(() =>
+			check(
+				induced.samples.some(
+					({ quality }) =>
+						(quality.video?.stalls ?? 0) > (before?.stalls ?? 0) &&
+						(quality.video?.stalledMs ?? 0) > (before?.stalledMs ?? 0) &&
+						(quality.verdict === "degraded" || quality.verdict === "unhealthy"),
+				),
+				"induced stall verdict",
+				() => `no degraded verdict followed the stall: ${JSON.stringify(induced.samples.at(-1)?.quality)}`,
+			),
+		);
 	}
 
 	// Before any lifecycle case changes what the player reads.

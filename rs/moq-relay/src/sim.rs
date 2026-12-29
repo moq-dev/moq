@@ -181,11 +181,9 @@ impl Net {
 	}
 
 	/// A client built from `config` that dials from `from` through this network.
-	pub fn client(&self, from: &str, config: moq_tokio::connect::Config) -> moq_tokio::Client {
-		let mut client = moq_tokio::client::Config::default();
-		client.connect = config;
-		client.sim = Some(moq_tokio::client::Sim::Network(self.network(from)));
-		client.init().expect("client init")
+	pub fn client(&self, from: &str, mut config: moq_tokio::client::Config) -> moq_tokio::Client {
+		config.sim = Some(moq_tokio::client::Sim::Network(self.network(from)));
+		config.init().expect("client init")
 	}
 
 	/// Bring `name` up, handing each link it accepts to the returned stream.

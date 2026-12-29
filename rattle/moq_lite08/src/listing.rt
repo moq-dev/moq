@@ -1,0 +1,87 @@
+//! The tracks of a broadcast, as one side lists them for the other.
+
+use std::collections::BTreeSet;
+
+use moq_coding::StreamError;
+use moq_lite08_wire::tracks::{Kind, TracksAnswer};
+use route_node::{Permit, RouteNode};
+
+use crate::gate::Pass;
+use crate::serve::say;
+use crate::transport::{Half, Transport};
+
+/// The most tracks that a peer may list of one broadcast.
+pub const MAX_TRACKS: usize = 16_384;
+
+/// What a listing has so far, from which both sides tell which change makes sense.
+#[derive(Clone, Drop)]
+pub(crate) struct Names {
+    groups: BTreeSet<String>,
+    datagrams: BTreeSet<String>,
+    is_complete: bool,
+}
+
+impl Names {
+    pub(crate) fn new() -> Names {
+        Names { groups: BTreeSet::new(), datagrams: BTreeSet::new(), is_complete: false }
+    }
+
+    fn of(&mut self, kind: Kind) -> &mut BTreeSet<String> {
+        match kind {
+            Kind::Groups => &mut self.groups,
+            Kind::Datagrams => &mut self.datagrams,
+        }
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.groups.len().saturating_add(self.datagrams.len()) >= MAX_TRACKS
+    }
+
+    /// False, and it is as it was, for a change that no listing has here: one that adds a track again, or takes away one that isn't
+    /// listed, or completes one that is complete.
+    pub(crate) fn take(&mut self, change: &TracksAnswer<'_>) -> bool {
+        match change {
+            TracksAnswer::Add { name, info } => self.of(info.kind()).insert(String::from(*name)),
+            TracksAnswer::Remove { kind, name } | TracksAnswer::Finish { kind, name } => self.of(*kind).remove(*name),
+            TracksAnswer::Synced => !std::mem::replace(&mut self.is_complete, true),
+            TracksAnswer::Incomplete => std::mem::replace(&mut self.is_complete, false),
+        }
+    }
+}
+
+/// A request of the peer for the tracks of a broadcast. It is linear, for it has the stream and the permit, and only
+/// [`Listing::close`] uses it up.
+pub struct Listing {
+    permit: Permit,
+    half: Half,
+    names: Names,
+}
+
+impl Listing {
+    /// Answers a TRACKS that came on `half`. The `permit` is for its path.
+    pub fn new(half: Half, permit: Permit) -> Listing {
+        Listing { permit, half, names: Names::new() }
+    }
+
+    /// Tells the peer. False if it isn't told, and then the listing has to be closed: the permit isn't active, or the change makes no
+    /// sense.
+    pub fn tell<T: Transport>(&mut self, routes: &RouteNode, change: &TracksAnswer<'_>, out: &mut T) -> bool {
+        Pass::check(routes, &self.permit).is_some() && self.names.take(change) && say(&self.half, change, out)
+    }
+
+    /// False once the permit was revoked. Then it has to be closed, even if there is nothing to tell.
+    pub fn is_active(&self, routes: &RouteNode) -> bool {
+        Pass::check(routes, &self.permit).is_some()
+    }
+
+    /// No more comes. Without an error, the broadcast ended. The peer is told `Unauthorized` if that is why.
+    pub fn close<T: Transport>(self, error: Option<&StreamError>, routes: &mut RouteNode, out: &mut T) {
+        let error = if self.is_active(routes) { error } else { Some(&StreamError::Unauthorized) };
+        let Listing { permit, half, names: _ } = self;
+        match error {
+            Some(error) => half.reset(error, out),
+            None => half.finish(out),
+        }
+        routes.end_permit(permit);
+    }
+}

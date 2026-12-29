@@ -13,21 +13,27 @@
 # fix runs it first, since Biome can fix sources that the package build
 # rejects, such as a type-only export. `just biome` also holds js/common/*.allow, the
 # shrinking lint lists, so editing one selects it without widening Biome's own run.
-module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|ya?ml)$|(^|/)\.gitignore$|^sh/js/biome\.sh$|^js/common/[^/]*\.allow$' \
+module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|ya?ml)$|(^|/)\.gitignore$|^sh/js/biome\.sh$|^js/common/[^/]*\.allow$|^flake\.(nix|lock)$|^nix/biome-cli\.nix$' \
     tools='bun uv' fix \
-    full='\.grit$|(^|/)(tsconfig[^/]*\.json|package\.json|bun\.lockb?|biome\.jsonc|\.gitignore)$|^sh/js/biome\.sh$'
+    full='\.grit$|(^|/)(tsconfig[^/]*\.json|package\.json|bun\.lockb?|biome\.jsonc|\.gitignore)$|^sh/js/biome\.sh$|^(flake\.(nix|lock)|nix/biome-cli\.nix)$'
 # The JS tests also read shared JSON vectors; sh/js/workspace.py
 # fails a check that reads a cross-tree input this pattern misses.
 # Root Nix inputs own the browser version every npm Playwright pin matches.
 # JS package builds replace js/*/dist/, which fallow resolves js/*/test-dts/*.ts
 # imports against, so `just js dead-code` takes the dist lock.
-module js '^(LICENSE-(APACHE|MIT)$|vectors/|js/|bench/browser/|doc/|drafts/|skills/|demo/web/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
+module js '^(LICENSE-(APACHE|MIT)$|vectors/|js/|bench/browser/|demo/web/|test/(audio-quality/|interop/clients/js(-native)?/|receive-credit/|stream-credit/|video/|lib/|qmux/)|doc/concept/audio-jitter/|rs/[^/]+/.*\.json$|sh/js/|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
     tools='bun python3 uv' lane=js_dist fix
+module js_static '^(sh/rs/stats-docs\.py$|rs/moq-ffi/)' \
+    tools='bun python3 uv' lane=js_dist
+# Documentation and non-package harnesses are site inputs. Keep them out of the
+# package check and test task keys while retaining one cached site task.
+module js_doc '^(doc/|drafts/|skills/|test/)' \
+    tools='bun python3 uv' lane=js_dist
 # Type-check the root README's fences without the package builds and tests js runs, which
 # checks them too when a diff selects it.
 module js_snippets '^README\.md$' \
     tools='bun python3 uv' lane=js_dist
-module js_test '^(LICENSE-(APACHE|MIT)$|vectors/|js/|bench/browser/|doc/|drafts/|skills/|demo/web/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
+module js_test '^(LICENSE-(APACHE|MIT)$|vectors/|js/|bench/browser/|demo/web/|test/(audio-quality/|interop/clients/js(-native)?/|receive-credit/|stream-credit/|video/|lib/|qmux/)|doc/concept/audio-jitter/|rs/[^/]+/.*\.json$|sh/js/|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
     tools='bun python3 uv' lane=js_test
 # fallow over the whole workspace: removing the last use of an export in one
 # package leaves it dead in the package that defines it, which a run scoped to
@@ -65,8 +71,18 @@ fix_biome() {
     files biome
     [[ ! -s "$listed" ]] || run just biome-fix --files="$listed"
 }
+check_js_static() {
+    # The uncached full JS workspace check already includes the repo-wide static
+    # checks. Avoid running that same scan again when both modules are selected.
+    if ! cached && [[ " ${selected[*]} " == *" js "* ]] &&
+        { [[ "$js_list" == --all ]] || [[ -s "$js_list" ]]; }; then
+        return 0
+    fi
+    if cached; then task --only js-static; else run python3 sh/js/workspace.py static --all; fi
+}
 check_js() {
     if cached; then
+        TMPDIR="$logs" task --only js-static
         # Give the site only this dispatch's completed package builds. Quest passes
         # TMPDIR through without making its unique path part of the task cache key.
         : >"$logs/moq-js-built"
@@ -77,14 +93,33 @@ check_js() {
         run python3 doc/lib/snippets/check.py ts
     fi
 }
+check_js_doc() {
+    # A package change already runs the site task in check_js.
+    [[ " ${selected[*]} " == *" js "* ]] && return 0
+    if cached; then
+        task --only js-static
+        task --only js-doc
+    else
+        run python3 sh/js/workspace.py static --all
+        run python3 doc/lib/snippets/check.py ts
+        run python3 sh/js/workspace.py check --units moq-doc
+        run python3 sh/js/workspace.py test --units moq-doc
+    fi
+}
 check_js_snippets() {
     run just js install frozen
     run python3 doc/lib/snippets/check.py ts
 }
 fix_js() { run just js fix-changed "$js_list"; }
 test_js_test() { if cached; then task --only js-test; else run just js test-changed "$js_list"; fi; }
-check_dead_code() { run just js dead-code; }
+check_dead_code() { if cached; then task --only dead_code; else run just js dead-code; fi; }
 check_audio_quality() { run just test audio-quality --replays --enforce; }
-check_audio_properties() { run just test audio-properties; }
+check_audio_properties() {
+    if [[ ${IN_MOQ_NARROW_SHELL:-} == js ]]; then
+        run nix develop .#rs -c just test audio-properties
+    else
+        run just test audio-properties
+    fi
+}
 check_video_quality() { run python3 test/video-quality/analyze.test.py; }
 check_workers() { run just js workers; }

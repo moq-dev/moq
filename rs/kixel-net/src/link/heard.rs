@@ -101,6 +101,8 @@ struct Held {
 	claim: Claim,
 	/// The node holds it.
 	filed: bool,
+	/// The forwarding node whose route's floor closed over it, of a peer that exchanges routes.
+	origin: Option<NodeName>,
 }
 
 impl Held {
@@ -228,7 +230,7 @@ impl Heard {
 	) -> Result<(), Fault> {
 		let routes = matches!(
 			msg,
-			Route::Floor { .. } | Route::Offer(_) | Route::OfferEnd { .. } | Route::Dead { .. }
+			Route::Floor { .. } | Route::Offer(_) | Route::OfferEnd { .. } | Route::Dead { .. } | Route::Reach { .. }
 		);
 		if routes && !self.routing {
 			return Err(Fault::role("a route from a peer that exchanges none"));
@@ -298,6 +300,17 @@ impl Heard {
 				})
 			}
 			Route::Dead { hop, far } => stream.recv(Msg::Dead { hop, far }),
+			Route::Reach { id, reach } => {
+				let held = self.claims.get(&id);
+				let (origin, broadcast) = held
+					.and_then(|held| Some((held.origin?, held.broadcast.clone())))
+					.ok_or(Fault::malformed("CLAIM_REACH for no such claim"))?;
+				stream.recv(Msg::Reach {
+					origin,
+					broadcast,
+					reach,
+				})
+			}
 			Route::Request { .. } => Err(Fault::malformed("a CLAIM_REQUEST inside a batch of claims")),
 		}
 	}
@@ -397,6 +410,7 @@ impl Heard {
 				broadcast,
 				claim,
 				filed: true,
+				origin: None,
 			};
 			self.claims.insert(id, held);
 			return Ok(());
@@ -427,6 +441,7 @@ impl Heard {
 			broadcast,
 			claim,
 			filed,
+			origin: None,
 		};
 		self.claims.insert(id, held);
 		Ok(())
@@ -499,6 +514,9 @@ impl Heard {
 			};
 			if !valid || !named.insert(pending.broadcast.clone()) {
 				return Err(Fault::malformed("a batch of claims its route does not hold"));
+			}
+			if let Some(held) = self.claims.get_mut(&claim) {
+				held.origin = Some(route.origin);
 			}
 			match &pending.change {
 				Change::Live(_) => _ = route.claims.insert(pending.broadcast.clone(), claim),

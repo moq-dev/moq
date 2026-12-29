@@ -17,15 +17,7 @@ import { type ReceiveStream, RecvStream } from "./recv.ts";
 import { RecvOpen } from "./recv-open.ts";
 import { DEFAULT_SEND_ORDER, SendScheduler } from "./scheduler.ts";
 import { SendHalf } from "./send.ts";
-import {
-	CLOSED,
-	OPEN,
-	type Socket,
-	type WebSocketLike,
-	WebSocketSink,
-	websocketCloseError,
-	websocketError,
-} from "./socket.ts";
+import { CLOSED, OPEN, type WebSocketLike, WebSocketSink, websocketCloseError, websocketError } from "./socket.ts";
 import * as Stream from "./stream.ts";
 import { VarInt } from "./varint.ts";
 
@@ -726,7 +718,7 @@ type End =
 export class Session {
 	/** The transport label MoQ reports, telling this session apart from native WebTransport. */
 	readonly transport = "websocket";
-	readonly #ws: Socket;
+	readonly #ws: WebSocketLike;
 	readonly #sink: WebSocketSink;
 	#scheduler?: SendScheduler;
 	// The stream-id role: false dials (client), true accepts (server). Set by
@@ -849,7 +841,7 @@ export class Session {
 	 * subprotocol was chosen when you created it, so `options.protocols` and
 	 * `options.versions` are ignored. See {@link Session.accept} for the server role.
 	 */
-	constructor(source: string | URL | WebSocket | WebSocketLike, options?: SessionOptions) {
+	constructor(source: string | URL | WebSocketLike, options?: SessionOptions) {
 		if (options?.requireUnreliable) {
 			throw new Error("not allowed to use WebSocket; requireUnreliable is true");
 		}
@@ -930,7 +922,7 @@ export class Session {
 	 * return response;
 	 * ```
 	 */
-	static accept(socket: WebSocket | WebSocketLike, options?: AcceptOptions): Session {
+	static accept(socket: WebSocketLike, options?: AcceptOptions): Session {
 		const session = new Session(socket, options);
 		// An already-open socket starts on the next microtask, or on the
 		// first message the caller delivers after accept() returns.
@@ -939,7 +931,7 @@ export class Session {
 		return session;
 	}
 
-	#attach(ws: Socket) {
+	#attach(ws: WebSocketLike) {
 		ws.binaryType = "arraybuffer";
 		const open = () => {
 			if (this.#closed || this.#scheduler) return;

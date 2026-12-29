@@ -39,6 +39,14 @@ pub(crate) enum Lookup {
 	Unknown,
 }
 
+/// The include a listed rendition belongs to.
+pub(crate) struct Listed {
+	/// Its ID in the root catalog, for display.
+	pub id: String,
+	/// How its URLs name it.
+	pub at: route::Include,
+}
+
 #[derive(Clone)]
 struct Context {
 	origin: moq_net::origin::Consumer,
@@ -75,6 +83,8 @@ struct State {
 }
 
 struct Entry {
+	/// The [`route::Include::hash`] its URLs carry.
+	hash: String,
 	reference: Include,
 	/// Its key in [`State::broadcasts`].
 	path: Option<moq_net::Path>,
@@ -171,7 +181,8 @@ impl Producer {
 				}
 			});
 			let reference = reference.clone();
-			entries.insert(id.clone(), Entry { reference, path });
+			let hash = route::Include::hash(id);
+			entries.insert(id.clone(), Entry { hash, reference, path });
 		}
 		let named: BTreeSet<_> = entries.values().map(|entry| &entry.path).collect();
 		broadcasts.retain(|path, followed| {
@@ -208,17 +219,20 @@ impl Producer {
 			.map(|result| result.unwrap_or(false))
 	}
 
-	/// Every rendition a master lists, with how its URL names the include.
-	pub fn listed(&self, recorded: bool) -> Vec<(Arc<Rendition>, Arc<route::Include>)> {
+	/// Every rendition a master lists, with the include it belongs to.
+	pub fn listed(&self, recorded: bool) -> Vec<(Arc<Rendition>, Arc<Listed>)> {
 		let mut listed = Vec::new();
 		let share = self.context.root.read().share;
 		let state = self.state.read();
 		for (id, entry) in &state.entries {
 			let current = state.broadcasts[&entry.path].current.read();
 			let Current::Online(identity) = &*current else { continue };
-			let at = Arc::new(route::Include {
+			let at = Arc::new(Listed {
 				id: id.clone(),
-				token: identity.id.to_string(),
+				at: route::Include {
+					hash: entry.hash.clone(),
+					token: identity.id.to_string(),
+				},
 			});
 			let renditions = identity.renditions.snapshot();
 			// An ended catalog keeps its renditions under a share that shrank since.
@@ -252,7 +266,8 @@ impl Producer {
 		name: &str,
 	) -> Poll<crate::Result<Lookup>> {
 		let state = self.state.read();
-		let Some(entry) = state.entries.get(&at.id) else {
+		// hang caps how many includes a catalog names, so a scan is cheap.
+		let Some(entry) = state.entries.values().find(|entry| entry.hash == at.hash) else {
 			drop(state);
 			return Poll::Ready(Ok(if self.state.is_closed() {
 				Lookup::Ended
@@ -473,7 +488,7 @@ mod tests {
 		);
 		include.sync(&source, &catalog);
 		let at = super::super::Include {
-			id: "child".into(),
+			hash: route::Include::hash("child"),
 			token: super::super::token(&child_id).to_string(),
 		};
 		let mut lookup = Box::pin(include.rendition(&at, Kind::Video, "v"));

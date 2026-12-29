@@ -1,0 +1,79 @@
+//! AUTHORIZATION TOKEN, in a SETUP or for one request.
+//!
+//! We say that we keep no tokens, so each has to come with its value.
+
+use moq_coding::coding::{Decoder, EncodeError, Encoder};
+
+use crate::error::{Fault, request, session};
+use crate::version::Version;
+
+const DELETE: u64 = 0;
+const REGISTER: u64 = 1;
+const USE_ALIAS: u64 = 2;
+const USE_VALUE: u64 = 3;
+
+/// A credential. Nobody here looks inside.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Token {
+    /// How `value` is written. 0 is whatever both sides agreed on.
+    pub kind: u64,
+    pub value: Vec<u8>,
+}
+
+/// Reads the token of a SETUP.
+pub fn of_setup(bytes: &[u8], version: Version) -> Result<Token, Fault> {
+    read(bytes, version, true)
+}
+
+/// Reads the token of a request.
+pub fn of_request(bytes: &[u8], version: Version) -> Result<Token, Fault> {
+    read(bytes, version, false)
+}
+
+fn read(bytes: &[u8], version: Version, is_setup: bool) -> Result<Token, Fault> {
+    let malformed = Fault::Session(session::KEY_VALUE_FORMATTING_ERROR);
+    let mut r = Decoder::new(bytes, version.form());
+    let Ok(alias) = r.varint() else { return Err(malformed) };
+    // Its fields come first, since one that is cut short is malformed whatever it asks for.
+    if alias != USE_VALUE && r.varint().is_err() {
+        return Err(malformed);
+    }
+    match alias {
+        USE_VALUE => {}
+        // There is no room for it. A SETUP may still use the value that comes with it.
+        REGISTER if is_setup => {}
+        REGISTER => {
+            return Err(if r.varint().is_err() { malformed } else { Fault::Session(session::AUTH_TOKEN_CACHE_OVERFLOW) });
+        }
+        DELETE | USE_ALIAS if r.is_empty() => {
+            // Nothing was ever registered.
+            let code = if is_setup { session::PROTOCOL_VIOLATION } else { session::UNKNOWN_AUTH_TOKEN_ALIAS };
+            return Err(Fault::Session(code));
+        }
+        _ => return Err(malformed),
+    }
+    let Ok(kind) = r.varint() else { return Err(malformed) };
+    Ok(Token { kind, value: r.rest().to_vec() })
+}
+
+/// The bytes that present the token by its value.
+pub fn write(token: &Token, version: Version) -> Result<Vec<u8>, EncodeError> {
+    let mut w = Encoder::new(Vec::new(), version.form());
+    w.varint(USE_VALUE)?;
+    w.varint(token.kind)?;
+    w.slice(&token.value);
+    Ok(w.finish())
+}
+
+/// The one token of a request, if it has any. Two that are the same are malformed, and we don't choose among others.
+pub fn single(tokens: Vec<Token>) -> Result<Option<Token>, Fault> {
+    let mut seen: Vec<Token> = Vec::new();
+    for token in tokens {
+        if seen.contains(&token) {
+            return Err(Fault::Request(request::MALFORMED_AUTH_TOKEN));
+        }
+        seen.push(token);
+    }
+    let only = seen.pop();
+    if seen.is_empty() { Ok(only) } else { Err(Fault::Request(request::NOT_SUPPORTED)) }
+}

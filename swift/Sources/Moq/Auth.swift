@@ -74,8 +74,11 @@ public final class Tokens: Sendable {
 
     /// Replace the credentials every dial presents, such as before the current ones expire.
     ///
-    /// The first is the connection credential, unless the URL carries its own `?jwt=`;
-    /// each other one widens the grant over in-band AUTH. The next dial presents them,
+    /// A caller-configured URL carrying `?jwt=` cannot be combined with a non-empty list.
+    /// This does not check that: the next dial of such a URL ends the session with
+    /// `MoqError.Config`. The first token is the connection credential, and each other one widens
+    /// the grant over in-band AUTH. A peer-supplied GOAWAY redirect's own non-empty `?jwt=` is the
+    /// connection credential instead, and then every token rides AUTH. The next dial presents them,
     /// and a live session with in-band AUTH presents them at once, withdrawing each
     /// replaced token once its replacements are answered, even when one is refused.
     /// - Throws: `MoqError.Config` for an empty token.

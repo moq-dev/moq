@@ -1,12 +1,14 @@
 use anyhow::Context;
+use moq_tokio::tls;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
-use crate::{auth, cache, cluster, internal, stats, web};
+use crate::{auth, builder::Hooks, cache, cluster, stats};
+#[cfg(feature = "web")]
+use crate::{internal, web};
 
 /// Top-level relay configuration, as a composable args group.
 ///
-/// Loadable from CLI arguments, environment variables, or a TOML file.
+/// Loadable from CLI arguments, environment variables, or (with `toml`) a TOML file.
 /// Precedence is CLI > env > file > defaults.
 ///
 /// `usage_rs::Args` rather than `usage_rs::Cli` on purpose: the program-level parts (a
@@ -17,11 +19,13 @@ use crate::{auth, cache, cluster, internal, stats, web};
 /// here. This binary wraps it in
 /// a private `Cli` that adds those program-level parts; [`spec`] exposes the
 /// resulting command line.
-#[derive(usage_rs::Args, Clone, Debug, Deserialize, Serialize)]
+///
+/// Plain data: what no flag or file can say goes on the [`Builder`](crate::Builder) from
+/// [`Relay::builder`](crate::Relay::builder).
+#[derive(usage_rs::Args, Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
-#[derive(Default)]
 pub struct Config {
 	/// The QUIC/TLS configuration for the client. (clustering only)
 	#[usage(flatten, help_heading = "Connect")]
@@ -40,17 +44,14 @@ pub struct Config {
 	pub(crate) target: Target,
 
 	/// The QUIC/TLS configuration for the server.
-	///
-	/// With `tls.any_client_cert`, use embedded admissions and authorize only
-	/// the fingerprint. Client names and issuers are untrusted.
 	#[usage(flatten, help_heading = "Listen")]
 	#[serde(default)]
-	pub listen: moq_tokio::listen::Config,
+	pub listen: crate::listen::Config,
 
 	/// The released `[server]` table, kept so [`Config::resolve`] can name `[listen]`.
 	#[serde(default, skip_serializing)]
 	#[usage(skip)]
-	pub(crate) server: Option<moq_tokio::listen::Config>,
+	pub(crate) server: Option<crate::listen::Config>,
 
 	/// Authentication configuration.
 	#[usage(flatten, help_heading = "Auth")]
@@ -90,13 +91,14 @@ pub struct Config {
 	#[serde(default)]
 	pub log: moq_tokio::Log,
 
-	/// How QUIC work is laid out over threads. One receive thread and a shared pool unless
-	/// `runtime.workers` is set.
+	/// How QUIC work is laid out over threads: one worker per core on Linux, one receive
+	/// thread and a shared pool elsewhere.
 	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub runtime: crate::runtime::Config,
 
 	/// Optionally run a TCP HTTP/WebSocket server.
+	#[cfg(feature = "web")]
 	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub web: web::Config,
@@ -115,6 +117,7 @@ pub struct Config {
 
 	/// Internal (ops) listener for `/metrics`, `/health`, `/ready`, and `/nodes`. Disabled unless
 	/// `internal.listen` is set.
+	#[cfg(feature = "web")]
 	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub internal: internal::Config,
@@ -145,25 +148,8 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub drain_timeout: Option<moq_tokio::cli::Duration>,
 
-	/// Separate final drain for the dedicated cluster listener and dialed peer links.
-	///
-	/// By default peers drain with every other session. To keep them serving,
-	/// create a [trigger and observer](crate::shutdown::Observer::new) and set
-	/// this observer before [loading the relay](crate::Relay::load). Starting
-	/// [the relay drain](crate::Relay::shutdown_trigger) then refuses new external
-	/// connections immediately. After the external sessions drain, the relay
-	/// continues serving peers until you start the final trigger. Starting the
-	/// final trigger first starts both drains. Keep the trigger until you fire it,
-	/// even after a shutdown signal or socket handoff.
-	///
-	/// Peers on public ports still drain with clients. Closing the web listeners
-	/// also ends the RTMP incoming stream. The final timeout bounds peer shutdown
-	/// only. Lease reconnects and token rotation still use `drain_timeout`.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub cluster_shutdown: Option<crate::shutdown::Observer>,
-
 	/// If provided, load the configuration from this file.
+	#[cfg(feature = "toml")]
 	#[serde(default)]
 	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("toml"))]
 	pub file: Option<String>,
@@ -171,21 +157,7 @@ pub struct Config {
 	/// Provenance from the last load, skipped in TOML.
 	#[usage(skip)]
 	#[serde(skip)]
-	origins: Option<Origins>,
-}
-
-/// The merge's resolved values and provenance.
-///
-/// `Resolved` holds every setting's value verbatim, secrets included, and its derived
-/// `Debug` prints them all, so [`Config`]'s `Debug` (and `Config::load`'s trace) would
-/// bypass the redaction on `cluster::Peer` and `auth::Config`. Only provenance is read.
-#[derive(Clone)]
-struct Origins(usage_rs::config::Resolved);
-
-impl std::fmt::Debug for Origins {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("Origins(..)")
-	}
+	origins: moq_tokio::cli::Origins,
 }
 
 /// Top-level relay configuration, loadable from CLI arguments, environment
@@ -214,7 +186,7 @@ struct Cli {
 }
 
 /// The released dial-target flags a relay never read, kept hidden to name their replacement.
-#[derive(usage_rs::Args, Clone, Debug, Default)]
+#[derive(usage_rs::Args, Clone, Debug, Default, PartialEq)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub(crate) struct Target {
 	#[usage(name = "connect", long = "connect", env = "MOQ_CONNECT", hide = true)]
@@ -296,7 +268,7 @@ impl Config {
 	/// Merge CLI, environment, then TOML, then declared defaults.
 	///
 	/// Precedence is CLI > env > file > defaults, declared in
-	/// [`moq_tokio::cli::Merge`]. Presence comes from what the parser and the
+	/// `moq_tokio::cli::Merge` with the `toml` feature. Presence comes from what the parser and the
 	/// environment actually supplied, so a file that sets a list to empty or a
 	/// bool to false survives.
 	///
@@ -389,6 +361,7 @@ impl Config {
 	/// Call once after the embedding CLI's `parse_from_with_settings`; only this relay
 	/// fragment is replaced, so the root's CLI-only fields retain their parsed values.
 	/// [`Self::source`] reports where each merged setting came from.
+	#[cfg(feature = "toml")]
 	pub fn merge(&mut self, cli: &usage_rs::config::CliLayer) -> anyhow::Result<()> {
 		let file_path = self.file.clone();
 		let file_body = file_path
@@ -415,10 +388,26 @@ impl Config {
 		self.merge_into(cli, &usage_rs::config::EnvLayer::from_process(), file)
 	}
 
+	/// Record CLI and environment provenance and refuse obsolete settings.
+	/// Without a file, the parser has already populated every value.
+	#[cfg(not(feature = "toml"))]
+	pub fn merge(&mut self, cli: &usage_rs::config::CliLayer) -> anyhow::Result<()> {
+		use usage_rs::config::{EnvLayer, Layers, resolve};
+
+		let deprecated = self.deprecated();
+		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
+		let env = EnvLayer::from_process();
+		let resolved =
+			resolve(crate::settings(), Layers::new().then(cli).then(&env)).map_err(|err| anyhow::anyhow!("{err}"))?;
+		self.origins = resolved.into();
+		Ok(())
+	}
+
 	/// Merge CLI, environment, and optional TOML values into this relay fragment.
 	///
 	/// An embedding binary can parse its own flattened CLI once, then merge only
 	/// its `relay` field. Other CLI-only fields remain untouched.
+	#[cfg(feature = "toml")]
 	fn merge_into(
 		&mut self,
 		cli: &usage_rs::config::CliLayer,
@@ -426,143 +415,33 @@ impl Config {
 		file: Option<moq_tokio::cli::FileSource<'_>>,
 	) -> anyhow::Result<()> {
 		let mut deprecated = self.deprecated();
-		// A file means a TOML round trip, which resets `#[serde(skip)]` fields, so the
-		// settings an embedder sets programmatically are carried across it.
-		let programmatic = Programmatic::of(self);
-		let mut parsed = self.clone();
-		// A custom controller has no TOML form, so serializing it would fail the merge.
-		if programmatic.congestion_control.is_some() {
-			parsed.quic.congestion_control = None;
-		}
+		// It has no TOML form, so the merge below would fail on it without saying what to do.
+		anyhow::ensure!(
+			!matches!(
+				self.quic.congestion_control,
+				Some(moq_tokio::quic::CongestionControl::Custom(_))
+			),
+			"a custom congestion controller is not configuration: set it with Builder::with_congestion_control"
+		);
 		let (merged, resolved) = moq_tokio::cli::Merge {
 			registry: crate::settings(),
 			cli,
 			env,
 			file,
 		}
-		.apply(parsed)
+		.apply(self.clone())
 		.map_err(|err| anyhow::anyhow!("{err}"))?;
 		deprecated.extend(merged.deprecated());
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		*self = merged;
-		programmatic.restore(self);
-		self.origins = Some(Origins(resolved));
+		self.origins = resolved;
 		Ok(())
 	}
 
 	/// Where a dotted setting key got its value, when this config was loaded
 	/// from the command line, environment, and an optional TOML file.
 	pub fn source(&self, key: &str) -> Option<&str> {
-		self.origins
-			.as_ref()
-			.and_then(|origins| origins.0.origin_key(key))
-			.map(usage_rs::config::Origin::describe)
-	}
-}
-
-impl Config {
-	/// Returns whether LAN discovery advertises the first loaded certificate's
-	/// fingerprint for peers to pin.
-	///
-	/// Only a certificate generated or supplied in memory is pinned, and never next to
-	/// a resolver: it may serve the name peers dial with a certificate that isn't the
-	/// first loaded one, so peers verify by name instead.
-	pub(crate) fn pins_lan_fingerprint(&self) -> bool {
-		let tls = &self.listen.tls;
-		(!tls.generate.is_empty() || tls.identity.is_some()) && tls.resolver.is_none()
-	}
-}
-
-/// The settings only an embedder can set, which no file or flag spells.
-struct Programmatic {
-	cluster_shutdown: Option<crate::shutdown::Observer>,
-	stats_registry: moq_net::stats::Config,
-	stats_observer: Option<moq_stats::produce::Observer>,
-	listen_provider: Option<moq_tokio::crypto::Provider>,
-	connect_provider: Option<moq_tokio::crypto::Provider>,
-	https_provider: Option<moq_tokio::crypto::Provider>,
-	cluster_provider: Option<moq_tokio::crypto::Provider>,
-	identity: Option<moq_tokio::tls::Identity>,
-	connect_identity: Option<moq_tokio::tls::Identity>,
-	listen_reload: Option<moq_tokio::tls::ReloadTrigger>,
-	connect_reload: Option<moq_tokio::tls::ReloadTrigger>,
-	any_client_cert: bool,
-	require: bool,
-	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
-	https_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
-	acme_tls_alpn01: bool,
-	listen_implementation: Option<String>,
-	connect_implementation: Option<String>,
-	healthy: Option<moq_tokio::cli::Duration>,
-	/// Only a [`CongestionControl::Custom`] one: a named controller has a TOML spelling,
-	/// so the file or flags may replace it.
-	congestion_control: Option<moq_tokio::quic::CongestionControl>,
-	#[cfg(feature = "test-support")]
-	decline_solicit: (bool, bool),
-}
-
-impl Programmatic {
-	fn of(config: &Config) -> Self {
-		let tls = &config.listen.tls;
-		Self {
-			cluster_shutdown: config.cluster_shutdown.clone(),
-			stats_registry: config.stats.registry.clone(),
-			stats_observer: config.stats.observer.clone(),
-			listen_provider: config.listen.tls.provider.clone(),
-			connect_provider: config.connect.tls.provider.clone(),
-			https_provider: config.web.https.provider.clone(),
-			cluster_provider: config.cluster.listen.provider.clone(),
-			identity: tls.identity.clone(),
-			connect_identity: config.connect.tls.identity.clone(),
-			listen_reload: tls.reload.clone(),
-			connect_reload: config.connect.tls.reload.clone(),
-			any_client_cert: tls.any_client_cert,
-			require: tls.require,
-			resolver: tls.resolver.clone(),
-			https_resolver: config.web.https.resolver.clone(),
-			acme_tls_alpn01: config.web.https.acme_tls_alpn01,
-			listen_implementation: config.listen.implementation.clone(),
-			connect_implementation: config.connect.implementation.clone(),
-			healthy: config.connect.backoff.healthy,
-			congestion_control: config
-				.quic
-				.congestion_control
-				.clone()
-				.filter(|cc| matches!(cc, moq_tokio::quic::CongestionControl::Custom(_))),
-			#[cfg(feature = "test-support")]
-			decline_solicit: (config.listen.decline_solicit, config.connect.decline_solicit),
-		}
-	}
-
-	fn restore(self, config: &mut Config) {
-		config.cluster_shutdown = self.cluster_shutdown;
-		config.stats.registry = self.stats_registry;
-		config.stats.observer = self.stats_observer;
-		config.listen.tls.provider = self.listen_provider;
-		config.connect.tls.provider = self.connect_provider;
-		config.web.https.provider = self.https_provider;
-		config.cluster.listen.provider = self.cluster_provider;
-		let tls = &mut config.listen.tls;
-		tls.identity = self.identity;
-		tls.any_client_cert = self.any_client_cert;
-		tls.require = self.require;
-		tls.resolver = self.resolver;
-		config.web.https.resolver = self.https_resolver;
-		config.web.https.acme_tls_alpn01 = self.acme_tls_alpn01;
-		config.connect.tls.identity = self.connect_identity;
-		config.listen.tls.reload = self.listen_reload;
-		config.connect.tls.reload = self.connect_reload;
-		config.listen.implementation = self.listen_implementation;
-		config.connect.implementation = self.connect_implementation;
-		config.connect.backoff.healthy = self.healthy;
-		// A controller the file or flags named wins over the embedder's custom one.
-		if config.quic.congestion_control.is_none() {
-			config.quic.congestion_control = self.congestion_control;
-		}
-		#[cfg(feature = "test-support")]
-		{
-			(config.listen.decline_solicit, config.connect.decline_solicit) = self.decline_solicit;
-		}
+		self.origins.origin_key(key).map(usage_rs::config::Origin::describe)
 	}
 }
 
@@ -623,31 +502,132 @@ impl Config {
 	/// first because they configure nothing: a relay that booted anyway would be
 	/// serving on defaults, with the deployment's own `--server-bind` and TLS
 	/// material silently absent.
-	pub(crate) fn resolve(mut self) -> anyhow::Result<Resolved> {
+	pub(crate) fn resolve(mut self, hooks: Hooks) -> anyhow::Result<Resolved> {
 		let deprecated = self.deprecated();
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
+		// First, since the sockets settle `runtime.workers`, which the checks below read.
+		hooks
+			.sockets
+			.settle(&self.handoff, &mut self.runtime, hooks.listen_cids.is_some())?;
+		if hooks.listen_cids.is_some() && self.listen.routing.lb.id.is_some() {
+			anyhow::bail!(
+				"with_listen_cids cannot be combined with listen.lb.id, which encodes its own connection IDs"
+			);
+		}
+		anyhow::ensure!(
+			hooks.listen_cids.is_none() || self.listen.config.serves_quic() || self.runtime.workers().is_some(),
+			"with_listen_cids needs a QUIC listener (--listen)"
+		);
+		anyhow::ensure!(
+			self.listen.config.cids.is_none(),
+			"configure public connection IDs with Relay::builder(config).with_listen_cids(...)"
+		);
+		anyhow::ensure!(
+			hooks.cluster_cids.is_none() || self.cluster.listen.bind.is_some(),
+			"with_cluster_cids needs --cluster-listen"
+		);
 		// Here rather than at an endpoint, since io_uring workers and lazily built
 		// dial clients would otherwise check `[quic]` late or never. `[limits.peer.quic]`
 		// is checked by `Cluster::new`, which embedders call directly.
 		self.quic.validate().context("invalid [quic]")?;
+		self.connect
+			.websocket
+			.validate()
+			.context("invalid [connect.websocket]")?;
+		self.auth.validate_root()?;
 		self.settle_workers();
-		self.check_runtime()?;
+		self.check_runtime(hooks.sockets.has_workers())?;
 		self.check_dial_bind()?;
 		self.check_handoff()?;
+		#[cfg(all(feature = "web", feature = "metrics"))]
 		self.stats.default_mode(self.internal.listen.is_some());
 		self.stats.check(&self.cluster)?;
+		self.stats.check_hooks(&hooks.stats)?;
 		self.cluster.check_dials()?;
 		self.kixel.check()?;
+		let listen_hook = hooks.listen.configured();
+		let tls = hooks.listen.resolve(self.listen.config.tls.clone())?;
+		// A TCP bind with an unset TLS flag follows a configured server identity,
+		// including one supplied by the embedder. Explicit false stays plaintext.
+		let has_tls_identity = !tls.cert.is_empty()
+			|| !tls.key.is_empty()
+			|| !tls.generate.is_empty()
+			|| tls.identity.is_some()
+			|| tls.resolver.is_some();
+		if self.listen.config.tcp.bind.is_some() {
+			self.listen.config.tcp.tls = Some(self.listen.config.tcp.tls.unwrap_or(has_tls_identity));
+		}
+		// Refused rather than ignored, as the listener itself refuses unused TLS hooks.
+		if !self.serves_tls()
+			&& let Some(hook) = listen_hook
+		{
+			anyhow::bail!(
+				"{hook} needs a listener that serves TLS: --listen, or --listen-tcp-bind with --listen-tcp-tls"
+			);
+		}
+		let connect_tls = hooks.connect.resolve(self.connect.tls.clone())?;
+		#[cfg(feature = "web")]
+		let https_hooks = self.resolve_https(&tls, hooks.https)?;
+		let peers = &mut self.cluster.listen;
+		if peers.bind.is_some() && peers.cert.is_empty() && peers.key.is_empty() {
+			peers.cert.clone_from(&tls.cert);
+			peers.key.clone_from(&tls.key);
+		}
+		peers.check()?;
+		anyhow::ensure!(
+			hooks.cluster_provider.is_none() || peers.bind.is_some(),
+			"with_cluster_provider needs --cluster-listen"
+		);
+		self.check_lan(&tls)?;
+		// External auth treats a presented certificate as CA-verified. Only the
+		// embedder knows to authorize these clients by fingerprint alone.
+		anyhow::ensure!(
+			!matches!(tls.client_auth, tls::ClientAuth::Any { .. }) || self.auth.is_empty(),
+			"ClientAuth::Any verifies no chain, so it requires embedded admission without an auth source"
+		);
+
+		self.quic
+			.max_streams
+			.get_or_insert(moq_tokio::quic::DEFAULT_MAX_STREAMS);
+		// A relay keeps the moq-transport object state it forwards across a moq-lite hop to
+		// another relay. Only negotiated when both sides offer it, so other peers never see it.
+		self.connect.ietf = true;
+		// Name the relay ahead of its core unless the embedder set a name (empty omits it),
+		// and dial cluster peers under the same name.
+		let implementation = hooks
+			.implementation
+			.unwrap_or_else(|| format!("{} {}", crate::auth::RELAY, moq_net::IMPLEMENTATION));
+		let mut quic = self.quic.clone();
+		quic.congestion_control = quic.congestion_control.or(hooks.congestion_control);
+		Ok(Resolved {
+			config: self,
+			quic,
+			tls,
+			connect_tls,
+			implementation,
+			healthy: hooks.healthy,
+			cluster_shutdown: hooks.cluster_shutdown,
+			cluster_provider: hooks.cluster_provider,
+			listen_cids: hooks.listen_cids,
+			cluster_cids: hooks.cluster_cids,
+			sockets: hooks.sockets,
+			stats: hooks.stats,
+			#[cfg(feature = "web")]
+			https_hooks,
+		})
+	}
+
+	#[cfg(feature = "web")]
+	fn resolve_https(&mut self, tls: &tls::Listen, mut hooks: web::Hooks) -> anyhow::Result<web::Hooks> {
 		// Only certificates are shared. Each listener owns its client trust policy.
-		let tls = &self.listen.tls;
 		let https = &mut self.web.https;
-		if https.listen.is_some() && https.resolver.is_none() && https.cert.is_empty() && https.key.is_empty() {
+		if https.listen.is_some() && hooks.resolver.is_none() && https.cert.is_empty() && https.key.is_empty() {
 			let files = !tls.cert.is_empty() || !tls.key.is_empty();
 			if !files && tls.identity.is_none() && tls.resolver.is_none() && !tls.generate.is_empty() {
 				// Generated here so both listeners serve one certificate; loading each would make two.
 				let identity =
 					moq_tokio::tls::Identity::generate(&tls.generate).context("check --listen-tls-generate")?;
-				https.generated = Some(identity);
+				hooks.generated = Some(identity);
 			} else {
 				anyhow::ensure!(
 					!tls.cert.is_empty() && tls.cert.len() == tls.key.len(),
@@ -657,36 +637,15 @@ impl Config {
 				https.key.clone_from(&tls.key);
 			}
 		}
-		let peers = &mut self.cluster.listen;
-		if peers.bind.is_some() && peers.cert.is_empty() && peers.key.is_empty() {
-			peers.cert.clone_from(&tls.cert);
-			peers.key.clone_from(&tls.key);
-		}
-		peers.check()?;
-		self.check_lan()?;
-		// External auth treats a presented certificate as CA-verified. Only the
-		// embedder knows to authorize these clients by fingerprint alone.
-		anyhow::ensure!(
-			!self.listen.tls.any_client_cert || self.auth.is_empty(),
-			"listen.tls.any_client_cert requires embedded admission without an auth source"
-		);
+		Ok(hooks)
+	}
 
-		self.quic
-			.max_streams
-			.get_or_insert(moq_tokio::quic::DEFAULT_MAX_STREAMS);
-		// A relay keeps the moq-transport object state it forwards across a moq-lite hop to
-		// another relay. Only negotiated when both sides offer it, so other peers never see it.
-		self.listen.ietf = true;
-		self.connect.ietf = true;
-		// Name the relay ahead of its core unless the embedder set a name (empty omits it),
-		// and dial cluster peers under the same name.
-		let implementation = self
-			.listen
-			.implementation
-			.get_or_insert_with(|| format!("{} {}", crate::auth::RELAY, moq_net::IMPLEMENTATION))
-			.clone();
-		self.connect.implementation = Some(implementation);
-		Ok(Resolved(self))
+	/// Whether a listener serves the `listen.tls` identity: QUIC, or TCP with TLS.
+	pub(crate) fn serves_tls(&self) -> bool {
+		let tcp = &self.listen.config.tcp;
+		self.runtime.workers().is_some()
+			|| self.listen.config.serves_quic()
+			|| (tcp.bind.is_some() && tcp.tls == Some(true))
 	}
 
 	/// Keep an `auto` relay the workers cannot serve on the shared runtime: one with no
@@ -694,17 +653,18 @@ impl Config {
 	/// the connection ID bytes that steer packets to a worker. A count, or io_uring,
 	/// stays as asked and is refused where it cannot be served.
 	fn settle_workers(&mut self) {
-		let served = self.listen.serves_quic() && self.listen.lb.id.is_none();
-		if self.runtime.workers == crate::runtime::Workers::Auto && !self.runtime.io_uring && !served {
+		let served = self.listen.config.serves_quic() && self.listen.routing.lb.id.is_none();
+		if self.runtime.workers == crate::runtime::Workers::Auto && !self.runtime.io_uring() && !served {
 			self.runtime.workers = crate::runtime::Workers::Shared;
 		}
 	}
 
 	/// Refuse worker options that need a worker group, or a build, this relay lacks.
-	fn check_runtime(&self) -> anyhow::Result<()> {
+	/// `supplied` says that an embedder bound the workers' sockets.
+	fn check_runtime(&self, supplied: bool) -> anyhow::Result<()> {
 		let workers = self.runtime.workers().is_some();
 		anyhow::ensure!(
-			!self.runtime.pin || workers,
+			!self.runtime.pin.unwrap_or_default() || workers,
 			"runtime.pin requires QUIC workers (runtime.workers)"
 		);
 		let io_uring = self.runtime.io_uring();
@@ -713,12 +673,15 @@ impl Config {
 			"runtime.io_uring requires QUIC workers (runtime.workers)"
 		);
 		// The io_uring workers never default a bind: unset means stream-only when a
-		// tcp/unix listener is configured, which they cannot serve.
+		// tcp/unix listener is configured, which they cannot serve. Supplied sockets
+		// already have an address.
 		anyhow::ensure!(
-			!io_uring || self.listen.bind.is_some(),
+			!io_uring || supplied || self.listen.config.bind.is_some(),
 			"runtime.io_uring requires listen.bind"
 		);
-		#[cfg(not(uring))]
+		#[cfg(not(feature = "uring"))]
+		anyhow::ensure!(!io_uring, "runtime.io_uring requires the uring feature");
+		#[cfg(all(feature = "uring", not(uring)))]
 		anyhow::ensure!(
 			!io_uring,
 			"runtime.io_uring needs Linux on x86_64, aarch64, riscv64, loongarch64, or powerpc64"
@@ -732,12 +695,12 @@ impl Config {
 	/// them: the cluster port, else the QUIC port unless the io_uring workers own it.
 	fn dials_from_listener(&self) -> bool {
 		self.cluster.listen.bind.is_some()
-			|| (!self.runtime.io_uring() && (self.listen.serves_quic() || self.runtime.workers().is_some()))
+			|| (!self.runtime.io_uring() && (self.listen.config.serves_quic() || self.runtime.workers().is_some()))
 	}
 
 	/// Refuse a dial bind that cluster dials would not use.
 	fn check_dial_bind(&self) -> anyhow::Result<()> {
-		let dials = self.cluster.dials_statics() || self.cluster.lan.enabled;
+		let dials = self.cluster.dials_statics() || self.cluster.lan.enabled();
 		anyhow::ensure!(
 			!(dials && self.dials_from_listener() && self.connect.bind.is_some()),
 			"connect.bind does not apply to cluster dials, which leave from the QUIC listener: leave it unset"
@@ -750,7 +713,7 @@ impl Config {
 		// A stand-in whose relay cannot take over would leave the old relay serving
 		// after every restart, and the new one failing to bind beside it.
 		anyhow::ensure!(
-			!self.handoff.supervise || self.handoff.socket.is_some(),
+			!self.handoff.supervise.unwrap_or_default() || self.handoff.socket.is_some(),
 			"handoff.supervise needs handoff.socket"
 		);
 		if self.handoff.socket.is_none() {
@@ -773,50 +736,74 @@ impl Config {
 		// The QUIC port is handed on as a reuseport group with room for a successor,
 		// which only a worker group binds.
 		anyhow::ensure!(
-			self.runtime.workers().is_some() || self.runtime.io_uring() || !self.listen.serves_quic(),
+			self.runtime.workers().is_some() || self.runtime.io_uring() || !self.listen.config.serves_quic(),
 			"handoff.socket requires QUIC workers (runtime.workers): the QUIC port is handed on as a worker group"
 		);
 		Ok(())
 	}
 
 	/// Refuse LAN discovery this relay cannot advertise or dial.
-	fn check_lan(&self) -> anyhow::Result<()> {
-		if !self.cluster.lan.enabled {
+	fn check_lan(&self, tls: &tls::Listen) -> anyhow::Result<()> {
+		if !self.cluster.lan.enabled() {
 			return Ok(());
 		}
 		// The io_uring workers always bind QUIC (`check_runtime` requires their bind). The
 		// tokio workers bind the default address when `--listen` is unset.
-		let tokio = self.listen.serves_quic() || self.runtime.workers().is_some();
+		let tokio = self.listen.config.serves_quic() || self.runtime.workers().is_some();
 		anyhow::ensure!(
 			self.runtime.io_uring() || tokio,
 			"--cluster-lan needs a QUIC listener (--listen) to advertise. See https://doc.moq.dev/bin/relay/cluster."
 		);
 		anyhow::ensure!(
-			self.pins_lan_fingerprint() || self.cluster.node.is_some(),
+			pins_lan_fingerprint(tls) || self.cluster.node.is_some(),
 			"`--cluster-lan` needs `--cluster-node <self-url>` or a generated certificate to advertise. \
 			 See https://doc.moq.dev/bin/relay/cluster."
 		);
-		cluster::Cluster::validate_lan_versions(&self.connect, &self.listen)
+		cluster::Cluster::validate_lan_versions(&self.connect, &self.listen.config)
 	}
 }
 
-/// A [`Config`] whose settings passed [`Config::resolve`], with the relay's
-/// defaults applied: the only form [`Relay::load`](crate::Relay::load) assembles from.
-#[derive(Clone, Debug)]
-pub(crate) struct Resolved(Config);
+/// Whether LAN discovery advertises the first loaded certificate's fingerprint for peers to pin.
+///
+/// Only a certificate generated or supplied in memory is pinned, and never next to
+/// a resolver: it may serve the name peers dial with a certificate that isn't the
+/// first loaded one, so peers verify by name instead.
+fn pins_lan_fingerprint(tls: &tls::Listen) -> bool {
+	(!tls.generate.is_empty() || tls.identity.is_some()) && tls.resolver.is_none()
+}
+
+/// A [`Config`] and its [`Hooks`] that passed [`Config::resolve`], with the relay's
+/// defaults applied: the only form [`Builder::load`](crate::Builder::load) assembles from.
+pub(crate) struct Resolved {
+	/// The checked settings, still plain data. The fields below replace its `quic`,
+	/// `listen.tls`, and `connect.tls`.
+	pub config: Config,
+	/// The transport settings, paced by the embedder's controller where the config names none.
+	pub quic: moq_tokio::quic::Config,
+	/// The public listener's TLS policy.
+	pub tls: tls::Listen,
+	/// The policy cluster dials run under, and whose client identity the auth and API servers see.
+	pub connect_tls: tls::Connect,
+	/// What this relay names itself to every client and peer.
+	pub implementation: String,
+	pub healthy: Option<std::time::Duration>,
+	pub cluster_shutdown: Option<crate::shutdown::Observer>,
+	pub cluster_provider: Option<moq_tokio::crypto::Provider>,
+	/// Public listener CID generators supplied through the builder.
+	pub listen_cids: Option<moq_tokio::quic::Cids>,
+	/// Cluster listener CID generators supplied through the builder.
+	pub cluster_cids: Option<moq_tokio::quic::Cids>,
+	/// The listening sockets the embedder bound.
+	pub sockets: crate::handoff::Supplied,
+	pub stats: stats::Hooks,
+	#[cfg(feature = "web")]
+	pub https_hooks: web::Hooks,
+}
 
 impl Resolved {
-	/// The checked settings, to take apart.
-	pub(crate) fn into_inner(self) -> Config {
-		self.0
-	}
-}
-
-impl std::ops::Deref for Resolved {
-	type Target = Config;
-
-	fn deref(&self) -> &Config {
-		&self.0
+	/// Whether LAN discovery advertises the first loaded certificate's fingerprint.
+	pub fn pins_lan_fingerprint(&self) -> bool {
+		pins_lan_fingerprint(&self.tls)
 	}
 }
 

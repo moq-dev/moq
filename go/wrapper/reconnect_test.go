@@ -54,7 +54,10 @@ func startRelay(t *testing.T, ctx context.Context, addr string) *relay {
 			r.sessions = append(r.sessions, session)
 			r.mu.Unlock()
 			// Hold the session until it closes, like Server.Serve does.
-			go func() { _ = session.Closed(ctx) }()
+			go func() {
+				defer session.Cancel(0)
+				_ = session.Closed(ctx)
+			}()
 		}
 	}()
 	return r
@@ -222,7 +225,7 @@ func TestReconnectAcrossRelayRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	trackConsumer, err := before.SubscribeTrack(ctx, "data", nil)
+	trackConsumer, err := before.SubscribeTrackOrdered(ctx, "data", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +274,7 @@ func TestReconnectAcrossRelayRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resumed, err := after.SubscribeTrack(ctx, "data", nil)
+	resumed, err := after.SubscribeTrackOrdered(ctx, "data", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +305,7 @@ func TestDialWebSocketOptions(t *testing.T) {
 	url := "https://" + r.addr
 	client, err := moq.Dial(ctx, url, moq.ClientConfig{
 		TLS:       moq.ClientTLS{Insecure: true},
-		WebSocket: moq.WebSocketConfig{Enabled: ptr(false), Delay: ptr(time.Duration(0))},
+		WebSocket: moq.WebSocketConfig{Enabled: ptr(false)},
 	})
 	if err != nil {
 		t.Fatal(err)

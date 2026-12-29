@@ -104,7 +104,7 @@ fn merge(target: Value, patch: Value) -> Value {
 
 /// Window groups, as a consumer reads them until a frame fails, which ends it.
 ///
-/// Every index is reported once, in order, as a push or inside a skip; a pop covers only indices
+/// Every index is reported once, in order, in a checkpoint, push or skip. A pop covers only indices
 /// already reported, never one popped before; and the decoder's range never runs backwards.
 fn window(groups: &[Vec<&[u8]>]) -> bool {
 	let mut decoder = window::Decoder::<Value>::new(window::consumer::Config::default());
@@ -132,7 +132,7 @@ fn window(groups: &[Vec<&[u8]>]) -> bool {
 /// What a window reader has been told so far.
 #[derive(Default)]
 struct Events {
-	/// The end of the indices pushed or skipped, once one was.
+	/// The end of the indices delivered or skipped, once one was.
 	reported: Option<u64>,
 	/// The end of the indices popped.
 	popped: u64,
@@ -143,6 +143,7 @@ struct Events {
 impl Events {
 	fn observe(&mut self, event: window::Event<Value>) {
 		match event {
+			window::Event::Checkpoint { index, records } => self.report(index..index + records.len() as u64),
 			window::Event::Push { index, .. } => self.report(index..index + 1),
 			window::Event::Skip(range) => self.report(range),
 			window::Event::Pop(range) => {
@@ -160,7 +161,7 @@ impl Events {
 	}
 
 	fn report(&mut self, range: std::ops::Range<u64>) {
-		assert!(!range.is_empty(), "an empty skip");
+		assert!(!range.is_empty(), "an empty checkpoint or skip");
 		if let Some(reported) = self.reported {
 			assert_eq!(range.start, reported, "{range:?} does not follow the last report");
 		}

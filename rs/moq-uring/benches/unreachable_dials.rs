@@ -21,7 +21,7 @@ mod linux {
 	pub fn dial_config() -> quic::client::Config {
 		// Nothing ever answers, so nothing is verified.
 		let mut tls = moq_tokio::tls::Connect::default();
-		tls.insecure = Some(true);
+		tls.trust = moq_tokio::tls::Trust::Insecure;
 		let mut tls = tls.build().expect("tls");
 		tls.alpn_protocols = vec![b"moq-uring-bench".to_vec()];
 		quic::client::Config::new(std::sync::Arc::new(tls))

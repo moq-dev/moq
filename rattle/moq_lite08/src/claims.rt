@@ -1,0 +1,475 @@
+//! The Announce Streams of a session, which name prefixes and claims by numbers. The route table names them by their paths.
+//!
+//! What a claim means, whom it goes to and which ones a scope hides is decided there.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use kixel_net::path::Path;
+use kixel_net::{Identity, identity};
+use kixel_route::{Attr, Broadcast, Change, Claim, Edit, Msg};
+use moq_coding::SessionError;
+use moq_lite08_wire::Target;
+use moq_lite08_wire::announce::{self, Add, Announce, MAX_COST};
+
+use crate::serve::say;
+use crate::transport::{Half, Transport};
+
+/// The most prefixes that a peer asks for, and the most bytes that they take as `Add`s.
+const MAX_PREFIXES: usize = 1024;
+const MAX_PREFIX_BYTES: usize = 32_768;
+
+/// The broadcast that a peer asks for. Without an identity, it is whichever wins the path in the route table.
+pub type Wanted = (Path, Option<Identity>);
+
+/// The broadcast that a peer names. `None` if there is no such name, and then the session closes.
+pub(crate) fn wanted(target: &Target<'_>) -> Option<Wanted> {
+    let Ok(path) = Path::new(target.path) else { return None };
+    if target.identity.is_empty() && !target.minted {
+        return Some((path, None));
+    }
+    let Ok(identity) = identity::wire::decoded(target.identity, target.minted) else { return None };
+    Some((path, Some(identity)))
+}
+
+/// Whether a broadcast may have this path. One with a control character could forge a line of a log, one with a `*` could never be
+/// granted by itself, and `.` or `..` means another path in a URL.
+fn is_publishable(path: &Path) -> bool {
+    let mut before = 0;
+    for byte in path.as_str().as_bytes() {
+        // U+0080 to U+009F are two bytes each.
+        if *byte < 0x20 || *byte == 0x7f || *byte == b'*' || before == 0xc2 && *byte < 0xa0 {
+            return false;
+        }
+        before = *byte;
+    }
+    for part in path.parts() {
+        if part == "." || part == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// A prefix that one side asks for.
+#[derive(Clone, Drop)]
+struct Asked {
+    path: Path,
+    is_hidden: bool,
+    is_synced: bool,
+}
+
+/// An edit that has no answer yet. The IDs of what it adds follow each other from `first`.
+#[derive(Clone, Drop)]
+struct Pending {
+    remove: Vec<u64>,
+    first: u64,
+    add: Vec<Asked>,
+}
+
+/// The prefixes that one side asks for, by their IDs.
+#[derive(Clone, Drop)]
+struct Prefixes {
+    next: u64,
+    asked: BTreeMap<u64, Asked>,
+    ids: BTreeMap<Path, u64>,
+    bytes: usize,
+    pending: Option<Pending>,
+}
+
+fn cost(path: &Path) -> usize {
+    path.len().saturating_add(if path.len() < 128 { 2 } else { 3 })
+}
+
+impl Prefixes {
+    fn new() -> Prefixes {
+        Prefixes { next: 0, asked: BTreeMap::new(), ids: BTreeMap::new(), bytes: 0, pending: None }
+    }
+
+    /// The prefix that covers a path. None lies inside another.
+    fn over(&self, path: &Path) -> Option<&Asked> {
+        for head in path.heads() {
+            if let Some(id) = self.ids.get(head) {
+                return self.asked.get(id);
+            }
+        }
+        None
+    }
+
+    /// Notes an edit, whose IDs count from now on.
+    fn note(&mut self, remove: Vec<u64>, add: Vec<Asked>) {
+        let first = self.next;
+        self.next = first.saturating_add(add.len() as u64);
+        self.pending = Some(Pending { remove, first, add });
+    }
+
+    /// The edit takes effect. The paths of what it removed, or `None` if there is none.
+    fn apply(&mut self) -> Option<BTreeSet<Path>> {
+        let Pending { remove, first, add } = self.pending.take()?;
+        let mut gone = BTreeSet::new();
+        for id in remove {
+            if let Some(asked) = self.asked.remove(&id) {
+                self.ids.remove(asked.path.as_str());
+                self.bytes = self.bytes.saturating_sub(cost(&asked.path));
+                gone.insert(asked.path);
+            }
+        }
+        let mut id = first;
+        for asked in add {
+            self.bytes = self.bytes.saturating_add(cost(&asked.path));
+            self.ids.insert(asked.path.clone(), id);
+            self.asked.insert(id, asked);
+            id = id.saturating_add(1);
+        }
+        Some(gone)
+    }
+}
+
+/// Whether one of these prefixes covers the path.
+fn is_within(path: &Path, prefixes: &BTreeSet<Path>) -> bool {
+    for head in path.heads() {
+        if prefixes.contains(head) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The claims that crossed a stream, by their IDs.
+#[derive(Clone, Drop)]
+struct Crossed {
+    next: u64,
+    /// One that this side refuses has an ID all the same.
+    claims: BTreeMap<u64, Option<Broadcast>>,
+    ids: BTreeMap<Broadcast, u64>,
+}
+
+impl Crossed {
+    fn new() -> Crossed {
+        Crossed { next: 0, claims: BTreeMap::new(), ids: BTreeMap::new() }
+    }
+
+    fn put(&mut self, broadcast: Option<Broadcast>) {
+        let id = self.next;
+        self.next = id.saturating_add(1);
+        if let Some(broadcast) = &broadcast {
+            self.ids.insert(broadcast.clone(), id);
+        }
+        self.claims.insert(id, broadcast);
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Option<Broadcast>> {
+        let gone = self.claims.remove(&id)?;
+        if let Some(broadcast) = &gone {
+            self.ids.remove(broadcast);
+        }
+        Some(gone)
+    }
+
+    /// Both sides drop what these prefixes cover.
+    fn drop_all(&mut self, prefixes: &BTreeSet<Path>) {
+        if prefixes.is_empty() {
+            return;
+        }
+        let mut gone = Vec::new();
+        for (id, broadcast) in self.claims.iter() {
+            if let Some(broadcast) = broadcast {
+                if is_within(&broadcast.0, prefixes) {
+                    gone.push(*id);
+                }
+            }
+        }
+        for id in gone {
+            self.remove(id);
+        }
+    }
+}
+
+/// Both Announce Streams of a session.
+#[derive(Clone, Drop)]
+pub(crate) struct Claims {
+    /// What the peer asks for, and what it was told.
+    theirs: Prefixes,
+    told: Crossed,
+    /// What this side asks for, and what it heard.
+    ours: Prefixes,
+    heard: Crossed,
+    /// Edits that wait for the one before to be answered.
+    edits: VecDeque<Edit>,
+    is_answered: bool,
+    /// The most claims that the peer may have here.
+    limit: usize,
+}
+
+fn wire_claim(claim: &Claim) -> announce::Claim {
+    announce::Claim {
+        epoch: claim.item.epoch,
+        cost: claim.cost.min(MAX_COST),
+        above: claim.item.above,
+        unavailable: claim.unavailable,
+        draining: claim.draining,
+        priority: (claim.priority as i16 + 128) as u8,
+    }
+}
+
+fn claim(wire: announce::Claim) -> Claim {
+    Claim {
+        item: Attr { epoch: wire.epoch, above: wire.above },
+        cost: wire.cost,
+        priority: (wire.priority as i16 - 128) as i8,
+        draining: wire.draining,
+        unavailable: wire.unavailable,
+        chain: Vec::new(),
+        marked: false,
+    }
+}
+
+fn one(broadcast: Broadcast, change: Change) -> Msg {
+    let mut changes = Vec::with_capacity(1);
+    changes.push((broadcast, change));
+    Msg::Announce { changes }
+}
+
+const BAD: SessionError = SessionError::ProtocolViolation;
+
+impl Claims {
+    pub(crate) fn new(limit: usize) -> Claims {
+        Claims {
+            theirs: Prefixes::new(),
+            told: Crossed::new(),
+            ours: Prefixes::new(),
+            heard: Crossed::new(),
+            edits: VecDeque::new(),
+            is_answered: false,
+            limit,
+        }
+    }
+
+    // ---- To the peer
+
+    /// Says what the route table has to say. False if the peer would refuse that.
+    pub(crate) fn tell<T: Transport>(&mut self, msg: Msg, half: &Half, out: &mut T) -> bool {
+        match msg {
+            Msg::Announce { changes } => {
+                for (broadcast, change) in changes {
+                    if !self.change(broadcast, change, half, out) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Msg::Ask(edit) => {
+                self.edits.push_back(edit);
+                self.ask(half, out)
+            }
+            Msg::Edited => {
+                let Some(gone) = self.theirs.apply() else { return false };
+                self.told.drop_all(&gone);
+                say(half, &Announce::Ok, out)
+            }
+            Msg::Synced(prefix) => {
+                let Some(id) = self.theirs.ids.get(prefix.as_str()) else { return true };
+                let id = *id;
+                if let Some(asked) = self.theirs.asked.get_mut(&id) {
+                    if std::mem::replace(&mut asked.is_synced, true) {
+                        return true;
+                    }
+                }
+                say(half, &Announce::Synced(id), out)
+            }
+            // Only for a peer that exchanges routes, which no session of this protocol does.
+            _ => true,
+        }
+    }
+
+    fn change<T: Transport>(&mut self, broadcast: Broadcast, change: Change, half: &Half, out: &mut T) -> bool {
+        let id = match self.told.ids.get(&broadcast) {
+            Some(id) => Some(*id),
+            None => None,
+        };
+        let msg = match (id, &change) {
+            (Some(id), Change::Live(claim)) => Announce::Update { id, claim: wire_claim(claim) },
+            (Some(id), change) => {
+                self.told.remove(id);
+                Announce::End { id, lost: change.is_lost() }
+            }
+            (None, Change::Live(claim)) => {
+                if !self.is_shown(&broadcast.0) {
+                    return true;
+                }
+                let (path, identity) = &broadcast;
+                let msg = Announce::Start {
+                    path: path.as_str(),
+                    identity: identity.as_str(),
+                    minted: identity.is_minted(),
+                    claim: wire_claim(claim),
+                };
+                if !say(half, &msg, out) {
+                    return false;
+                }
+                self.told.put(Some(broadcast));
+                return true;
+            }
+            (None, _) => return true,
+        };
+        say(half, &msg, out)
+    }
+
+    /// Whether the peer wants to hear of this path, which may be hidden below what it asks for.
+    fn is_shown(&self, path: &Path) -> bool {
+        let Some(asked) = self.theirs.over(path) else { return false };
+        asked.is_hidden || match path.strip_prefix(&asked.path) {
+            Some(below) => !below.is_hidden(),
+            None => false,
+        }
+    }
+
+    /// Sends the next edit, unless there is one that has no answer.
+    fn ask<T: Transport>(&mut self, half: &Half, out: &mut T) -> bool {
+        if self.ours.pending.is_some() {
+            return true;
+        }
+        let Some(Edit { remove, add }) = self.edits.pop_front() else { return true };
+        let mut ids = Vec::new();
+        for path in remove {
+            if let Some(id) = self.ours.ids.get(path.as_str()) {
+                ids.push(*id);
+            }
+        }
+        let mut adds = Vec::new();
+        for path in add.iter() {
+            adds.push(Add { prefix: path.as_str(), hidden: true });
+        }
+        let is_said = say(half, &Announce::Request { remove: ids.clone(), add: adds }, out);
+        let mut asked = Vec::new();
+        for path in add {
+            asked.push(Asked { path, is_hidden: true, is_synced: false });
+        }
+        self.ours.note(ids, asked);
+        is_said
+    }
+
+    // ---- From the peer
+
+    /// What a message says to the route table, if anything. `half` is this side's own stream, on which the next edit may go.
+    pub(crate) fn hear<T: Transport>(
+        &mut self,
+        msg: Announce<'_>,
+        half: Option<&Half>,
+        out: &mut T,
+    ) -> Result<Option<Msg>, SessionError> {
+        match msg {
+            Announce::Request { remove, add } => return self.requested(remove, add).map(Some),
+            Announce::Ok => {
+                let gone = self.ours.apply().ok_or(BAD)?;
+                self.heard.drop_all(&gone);
+                self.is_answered = true;
+                if let Some(half) = half {
+                    if !self.ask(half, out) {
+                        return Err(SessionError::Internal);
+                    }
+                }
+                return Ok(Some(Msg::Edited));
+            }
+            _ => {}
+        }
+        if !self.is_answered {
+            return Err(BAD);
+        }
+        match msg {
+            Announce::Start { path, identity, minted, claim } => self.started(path, identity, minted, claim),
+            Announce::End { id, lost } => {
+                let gone = self.heard.remove(id).ok_or(BAD)?;
+                Ok(gone.map(|gone| one(gone, if lost { Change::Lost } else { Change::Ended })))
+            }
+            Announce::Update { id, claim: wire } => {
+                let Some(broadcast) = self.heard.claims.get(&id).ok_or(BAD)? else { return Ok(None) };
+                if wire.above > broadcast.0.depth() as u64 {
+                    return Err(BAD);
+                }
+                Ok(Some(one(broadcast.clone(), Change::Live(claim(wire)))))
+            }
+            Announce::Synced(id) => {
+                let asked = self.ours.asked.get_mut(&id).ok_or(BAD)?;
+                if std::mem::replace(&mut asked.is_synced, true) {
+                    return Err(BAD);
+                }
+                Ok(Some(Msg::Synced(asked.path.clone())))
+            }
+            Announce::Request { .. } | Announce::Ok => Err(BAD),
+        }
+    }
+
+    /// The peer finished its stream, which takes back all that it claims. What it asks for stands.
+    pub(crate) fn withdrawn(&mut self) -> Option<Msg> {
+        self.is_answered = false;
+        let mut changes = Vec::new();
+        for broadcast in std::mem::replace(&mut self.heard, Crossed::new()).claims.into_values() {
+            if let Some(broadcast) = broadcast {
+                changes.push((broadcast, Change::Ended));
+            }
+        }
+        if changes.is_empty() { None } else { Some(Msg::Announce { changes }) }
+    }
+
+    fn started(
+        &mut self,
+        path: &str,
+        identity: &str,
+        minted: bool,
+        wire: announce::Claim,
+    ) -> Result<Option<Msg>, SessionError> {
+        if self.heard.claims.len() >= self.limit {
+            return Err(SessionError::TooManyRequests);
+        }
+        let identity = identity::wire::decoded(identity, minted).map_err(|_| BAD)?;
+        let path = Path::new(path).map_err(|_| BAD)?;
+        if !is_publishable(&path) {
+            // Nobody may claim that, which harms no other claim.
+            self.heard.put(None);
+            return Ok(None);
+        }
+        let broadcast = (path, identity);
+        if wire.above > broadcast.0.depth() as u64
+            || self.ours.over(&broadcast.0).is_none()
+            || self.heard.ids.contains_key(&broadcast)
+        {
+            return Err(BAD);
+        }
+        self.heard.put(Some(broadcast.clone()));
+        Ok(Some(one(broadcast, Change::Live(claim(wire)))))
+    }
+
+    fn requested(&mut self, remove: Vec<u64>, add: Vec<Add<'_>>) -> Result<Msg, SessionError> {
+        if self.theirs.pending.is_some() {
+            return Err(BAD);
+        }
+        let mut edit = Edit { remove: Vec::new(), add: Vec::new() };
+        let mut seen = BTreeSet::new();
+        let mut bytes = self.theirs.bytes;
+        for id in remove.iter() {
+            let asked = self.theirs.asked.get(id).ok_or(BAD)?;
+            if !seen.insert(*id) {
+                return Err(BAD);
+            }
+            bytes = bytes.saturating_sub(cost(&asked.path));
+            edit.remove.push(asked.path.clone());
+        }
+        let count = self.theirs.asked.len().saturating_sub(remove.len()).saturating_add(add.len());
+        if count > MAX_PREFIXES {
+            return Err(BAD);
+        }
+        let mut asked = Vec::new();
+        for Add { prefix, hidden } in add {
+            let path = Path::new(prefix).map_err(|_| BAD)?;
+            bytes = bytes.saturating_add(cost(&path));
+            edit.add.push(path.clone());
+            asked.push(Asked { path, is_hidden: hidden, is_synced: false });
+        }
+        if bytes > MAX_PREFIX_BYTES {
+            return Err(BAD);
+        }
+        self.theirs.note(remove, asked);
+        // Whether one lies inside another is for the route table to say, which closes the session if so.
+        Ok(Msg::Ask(edit))
+    }
+}

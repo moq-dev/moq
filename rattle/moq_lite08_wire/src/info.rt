@@ -1,0 +1,124 @@
+//! What a track says of itself, which never changes.
+
+ghost { use Rattle.moq_coding.specs as coding };
+
+use moq_coding::Timescale;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+use crate::fields::{read_ext, read_flags, read_scale, write_ext, write_flags, write_scale};
+
+/// The largest `ext` of a track.
+pub const MAX_TRACK_EXT: u32 = 4096;
+
+/// What a track of groups says of itself.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct TrackInfo<'a> {
+    /// How urgent the publisher finds it, to break ties: higher is more.
+    pub priority: u8,
+    /// How many milliseconds a group is kept once it isn't the latest any more, or `None` without a limit.
+    pub max_age: Option<u64>,
+    /// Units per second of its keys and timestamps, or `None` when they aren't times.
+    pub scale: Option<Timescale>,
+    pub refresh: Refresh,
+    /// Whether each group's frames are one DEFLATE stream.
+    pub deflate: bool,
+    /// Opaque to all between the publisher and the subscriber.
+    pub ext: Option<&'a [u8]>,
+}
+
+/// When a new subscriber may have a new group.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Refresh {
+    /// Once the latest group has this many times its first frame's bytes after that.
+    pub ratio: Option<u32>,
+    /// And this many milliseconds passed since it started.
+    pub interval: Option<u64>,
+}
+
+fn wide(ratio: Option<u32>) -> Option<u64>
+    ensures { result ≡ ratio }
+    ensures small { specs.IsRatio result }
+{
+    match ratio {
+        Some(ratio) => Some(ratio as u64),
+        None => None,
+    }
+}
+
+fn narrow(ratio: Option<u64>) -> Option<Option<u32>>
+    ensures inverse { specs.IsRatio ratio → result ≡ Some ratio }
+{
+    match ratio {
+        None => Some(None),
+        Some(ratio) => match u32::try_from(ratio) {
+            Ok(ratio) => Some(Some(ratio)),
+            Err(_) => None,
+        },
+    }
+}
+
+impl<'a> TrackInfo<'a> {
+    pub fn write(&self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures wrote { coding.Encoded w result (specs.track_info w.old.form self.now) }
+        ensures carries { specs.IsScale self.now.scale → result ≡ Ok tt → specs.IsTrackInfo w.old.form self.now }
+    {
+        w.u8(self.priority);
+        w.varint_opt(self.max_age)?;
+        write_scale(w, self.scale)?;
+        w.varint_opt(wide(self.refresh.ratio))?;
+        w.varint_opt(self.refresh.interval)?;
+        write_flags(w, self.ext.is_some(), self.deflate);
+        write_ext(w, self.ext, MAX_TRACK_EXT)
+    }
+
+    pub fn read(r: &mut Decoder<'a>) -> Result<TrackInfo<'a>, DecodeError>
+        ensures kept { coding.Kept r }
+        ensures inverse {
+            (it : _) (rest : List ℕ) → r.old.buf.now ≡ specs.track_info r.old.form it ++ rest
+            → specs.IsTrackInfo r.old.form it → coding.Gives r result it rest
+        }
+    {
+        let priority = r.u8()?;
+        let max_age = r.varint_opt()?;
+        let scale = read_scale(r)?;
+        let ratio = narrow(r.varint_opt()?).ok_or(DecodeError::BoundsExceeded)?;
+        let interval = r.varint_opt()?;
+        let (has_ext, deflate) = read_flags(r)?;
+        let ext = read_ext(r, has_ext, MAX_TRACK_EXT)?;
+        Ok(TrackInfo { priority, max_age, scale, refresh: Refresh { ratio, interval }, deflate, ext })
+    }
+}
+
+/// What a track of datagrams says of itself.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct DatagramsInfo<'a> {
+    pub priority: u8,
+    pub scale: Option<Timescale>,
+    pub ext: Option<&'a [u8]>,
+}
+
+impl<'a> DatagramsInfo<'a> {
+    pub fn write(&self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures wrote { coding.Encoded w result (specs.datagrams_info w.old.form self.now) }
+        ensures carries { specs.IsScale self.now.scale → result ≡ Ok tt → specs.IsDatagramsInfo w.old.form self.now }
+    {
+        w.u8(self.priority);
+        write_scale(w, self.scale)?;
+        w.bool(self.ext.is_some());
+        write_ext(w, self.ext, MAX_TRACK_EXT)
+    }
+
+    pub fn read(r: &mut Decoder<'a>) -> Result<DatagramsInfo<'a>, DecodeError>
+        ensures kept { coding.Kept r }
+        ensures inverse {
+            (it : _) (rest : List ℕ) → r.old.buf.now ≡ specs.datagrams_info r.old.form it ++ rest
+            → specs.IsDatagramsInfo r.old.form it → coding.Gives r result it rest
+        }
+    {
+        let priority = r.u8()?;
+        let scale = read_scale(r)?;
+        let has_ext = r.bool()?;
+        let ext = read_ext(r, has_ext, MAX_TRACK_EXT)?;
+        Ok(DatagramsInfo { priority, scale, ext })
+    }
+}

@@ -7,12 +7,8 @@
  *   1. A side panel of *encoder* settings. Each defaults to "auto" (the field is
  *      omitted so the encoder picks); we drive the broadcast's encoder signals
  *      directly and show the negotiated value beside each control once live.
- *   2. A toggle between a raw-capture preview and an "encoded" preview that
- *      decodes a copy of the stream (what viewers actually receive).
- *   3. A custom `meta.json` track carried *within* the broadcast.
- *   4. Live graphs (capture rate, upload-bandwidth estimate, round trip). The
- *      publish API exposes no encoded-byte counter, so these are the honestly-
- *      observable signals.
+ *   2. A custom `meta.json` track carried *within* the broadcast.
+ *   3. Live graphs (capture rate, upload-bandwidth estimate, round trip).
  */
 
 import "./highlight";
@@ -26,7 +22,7 @@ import "@moq/publish/support/element"; // defines <moq-publish-support>
 import { formatBitrate, formatFps, graph } from "./viz";
 
 // Injected by Vite (see justfile). Defaults to the local relay.
-const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443";
+const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443/demo";
 
 const $ = <T extends HTMLElement>(id: string): T => {
 	const el = document.getElementById(id);
@@ -61,16 +57,6 @@ nameEl.addEventListener("change", () => {
 	const v = nameEl.value.trim();
 	if (v) publish.name = v;
 });
-
-// Toggle the preview between the raw capture ("source") and a decoded copy of the
-// encoded stream ("encoded"). Defaults to off (raw) to avoid the extra encode +
-// decode unless the user wants to inspect codec artifacts.
-const encodedEl = $<HTMLInputElement>("encoded-preview");
-const syncPreview = () => {
-	publish.preview = encodedEl.checked ? "encoded" : "source";
-};
-encodedEl.addEventListener("change", syncPreview);
-syncPreview();
 
 // ---------------------------------------------------------------------------
 // Encoder settings - reactive Signals the broadcast's encoders subscribe to.
@@ -394,7 +380,7 @@ let activeMeta: Json.Snapshot.Producer<unknown> | undefined;
 
 const setMeta = (value: unknown) => {
 	currentMeta = value;
-	activeMeta?.update(value, Net.Time.Timestamp.now());
+	activeMeta?.update(value, Net.Time.Timestamp.fromInstant(now()));
 };
 
 const meta = new Signals.Effect();
@@ -415,7 +401,7 @@ meta.run((effect) => {
 	});
 
 	const producer = new Json.Snapshot.Producer<unknown>({ track });
-	producer.update(currentMeta, Net.Time.Timestamp.now());
+	producer.update(currentMeta, Net.Time.Timestamp.fromInstant(now()));
 	activeMeta = producer;
 	effect.cleanup(() => {
 		if (activeMeta === producer) activeMeta = undefined;

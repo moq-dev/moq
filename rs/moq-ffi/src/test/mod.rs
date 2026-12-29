@@ -1,15 +1,14 @@
 use super::origin::*;
 use super::producer::*;
 use super::server::{MoqServer, MoqServerConfig, MoqServerTls, MoqTransport};
-use super::session::{MoqClient, MoqClientConfig, MoqClientTls, MoqSession};
 use crate::consumer::MoqBroadcastConsumer;
 use crate::consumer::MoqFetchGroupOptions;
 use crate::consumer::MoqGroupConsumer;
 use crate::consumer::MoqMetaConsumer;
-use crate::consumer::MoqTrackConsumer;
+use crate::consumer::MoqOrderedTrackConsumer;
 use crate::consumer::{MoqDelay, MoqOrder, MoqRange, MoqSubscription, moq_subscription_defaults};
 use crate::datagram::*;
-use crate::error::{MoqError, MoqProtocolError, MoqProtocolKind};
+use crate::error::{MoqError, MoqProtocolKind};
 use crate::identity::MoqIdentity;
 use crate::json::{
 	MoqJsonSnapshotConfig, MoqJsonSnapshotConsumer, MoqJsonSnapshotProducer, MoqJsonStreamConsumer,
@@ -18,9 +17,10 @@ use crate::json::{
 };
 use crate::media::*;
 use crate::session::{
-	MoqBackoff, MoqCongestionControl, MoqConnectionPhase, MoqQuicConfig, MoqWebSocketConfig, moq_client_defaults,
-	moq_versions,
+	MoqBackoff, MoqBound, MoqClientTrust, MoqCongestionControl, MoqConnectionPhase, MoqQuicConfig, MoqSessionOrigins,
+	MoqWebSocketConfig, moq_client_defaults, moq_versions,
 };
+use crate::session::{MoqClient, MoqClientConfig, MoqClientTls, MoqSession};
 use moq_net::frame::Frame;
 
 use std::future::Future;
@@ -42,6 +42,7 @@ mod follow;
 mod json;
 mod media;
 mod on_demand;
+mod ownership;
 mod pacing;
 mod raw_tracks;
 mod requests;
@@ -143,16 +144,26 @@ where
 /// Trust any certificate, for dialing a server with a generated one.
 fn insecure_tls() -> MoqClientTls {
 	MoqClientTls {
-		insecure: true,
+		trust: MoqClientTrust::Insecure,
 		..Default::default()
 	}
 }
 
 /// A self-signed identity for `localhost`.
 fn localhost_tls() -> MoqServerTls {
-	MoqServerTls {
-		generate: vec!["localhost".into()],
-		..Default::default()
+	MoqServerTls::Generate {
+		hostnames: vec!["localhost".into()],
+	}
+}
+
+fn localhost_server() -> MoqServerConfig {
+	MoqServerConfig {
+		bind: None,
+		versions: Vec::new(),
+		tls: localhost_tls(),
+		quic: MoqQuicConfig::default(),
+		implementation: None,
+		origins: MoqSessionOrigins::default(),
 	}
 }
 
@@ -169,7 +180,7 @@ fn streaming_track_with(
 ) -> (
 	moq_net::broadcast::Producer,
 	moq_net::track::Producer,
-	Arc<MoqTrackConsumer>,
+	Arc<MoqOrderedTrackConsumer>,
 ) {
 	let broadcast = moq_net::broadcast::Info::default().produce();
 	let track = broadcast
@@ -179,7 +190,7 @@ fn streaming_track_with(
 		)
 		.unwrap();
 	let subscription = subscription.map(|subscription| moq_net::track::Subscription::try_from(subscription).unwrap());
-	let consumer = Arc::new(MoqTrackConsumer::new(
+	let consumer = Arc::new(MoqOrderedTrackConsumer::new(
 		track.subscribe(subscription),
 		true,
 		Default::default(),
@@ -304,6 +315,7 @@ fn rendition(id: &str, container: MoqContainer) -> MoqRendition {
 			bitrate: None,
 			enabled: true,
 			framerate: None,
+			jitter: None,
 			container,
 		},
 	}
@@ -333,6 +345,8 @@ fn sibling_audio(reference: &str) -> crate::media::MoqAudio {
 		channel_count: 2,
 		bitrate: None,
 		enabled: true,
+		autoselect: true,
+		preference: 0,
 		container: MoqContainer::Legacy,
 		jitter: None,
 		warmup: None,
@@ -380,11 +394,11 @@ fn h264_init() -> Vec<u8> {
 }
 
 /// Subscribe to `name` on `broadcast` as a raw track, for a typed consumer to take over.
-async fn subscribe(broadcast: &MoqBroadcastProducer, name: &str) -> Arc<MoqTrackConsumer> {
+async fn subscribe(broadcast: &MoqBroadcastProducer, name: &str) -> Arc<MoqOrderedTrackConsumer> {
 	broadcast
 		.consume()
 		.unwrap()
-		.subscribe_track(name.into(), None)
+		.subscribe_track_ordered(name.into(), None)
 		.await
 		.unwrap()
 }
@@ -414,9 +428,9 @@ impl Target {
 }
 
 /// The reader's end, past any groups it still had to read: it must end with an error.
-async fn ended(reader: &MoqTrackConsumer, name: &str) -> MoqError {
+async fn ended(reader: &MoqOrderedTrackConsumer, name: &str) -> MoqError {
 	loop {
-		match kio::clock::timeout(TIMEOUT, reader.recv_group())
+		match kio::clock::timeout(TIMEOUT, reader.next_group())
 			.await
 			.unwrap_or_else(|_| panic!("timed out waiting for {name} to end"))
 		{
@@ -428,15 +442,18 @@ async fn ended(reader: &MoqTrackConsumer, name: &str) -> MoqError {
 }
 
 /// Subscribe to `name` without waiting, for a track a request handler has yet to serve.
-fn spawn_subscribe(broadcast: &MoqBroadcastProducer, name: &str) -> tokio::task::JoinHandle<Arc<MoqTrackConsumer>> {
+fn spawn_subscribe(
+	broadcast: &MoqBroadcastProducer,
+	name: &str,
+) -> tokio::task::JoinHandle<Arc<MoqOrderedTrackConsumer>> {
 	let consumer = broadcast.consume().unwrap();
 	let name = name.to_string();
-	tokio::spawn(async move { consumer.subscribe_track(name, None).await.unwrap() })
+	tokio::spawn(async move { consumer.subscribe_track_ordered(name, None).await.unwrap() })
 }
 
 /// Wait for the next group `reader` reads, which must come.
-async fn next_group(reader: &MoqTrackConsumer, name: &str) {
-	let group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+async fn next_group(reader: &MoqOrderedTrackConsumer, name: &str) {
+	let group = kio::clock::timeout(TIMEOUT, reader.next_group())
 		.await
 		.unwrap_or_else(|_| panic!("timed out waiting for {name}'s group"))
 		.unwrap();
@@ -469,11 +486,11 @@ async fn requested(claim: &MoqClaim) -> Result<Arc<MoqBroadcastRequest>, MoqErro
 fn raw_track() -> (
 	Arc<MoqBroadcastProducer>,
 	Arc<crate::producer::MoqTrackProducer>,
-	Arc<crate::consumer::MoqTrackConsumer>,
+	Arc<crate::consumer::MoqOrderedTrackConsumer>,
 ) {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("events".into(), Some(timed_info())).unwrap();
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 	(broadcast, track, consumer)
 }
 
@@ -539,6 +556,11 @@ fn published_catalog(
 
 /// In-memory sessions on `version` whose protocol and origin drivers use the paused test clock.
 async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
+	memory_pair_with(version, None).await
+}
+
+/// [`memory_pair`], each side granted `uni_streams` unidirectional streams at once.
+async fn memory_pair_with(version: &str, uni_streams: Option<usize>) -> (Arc<MoqSession>, Arc<MoqSession>) {
 	fn origin() -> crate::origin::Origin {
 		let mut config = moq_net::origin::Config::default();
 		config.pool = moq_net::cache::Pool::unbounded();
@@ -555,6 +577,7 @@ async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
 	let mut transport = moq_net::transport::memory::Config::default();
 	transport.protocol = Some(version.alpn().into());
 	transport.stream_buffer = 1024;
+	transport.max_concurrent_uni_streams = uni_streams;
 	let (client, server) = moq_net::transport::memory::pair(transport);
 	let connect = async {
 		let (session, driver) = moq_net::Client::new()
@@ -584,14 +607,14 @@ async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
 /// A server, a client session connected to it on `version`, and the session it accepted.
 async fn session_pair(version: &str) -> (Arc<MoqServer>, Arc<MoqSession>, Arc<MoqSession>) {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
 		versions: vec![version.into()],
-		..Default::default()
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-	let addr = server.listen().await.unwrap();
+	let addr = server.local_addr();
 	let accepting = server.clone();
 	let accepted = tokio::spawn(async move {
 		accepting
@@ -599,7 +622,7 @@ async fn session_pair(version: &str) -> (Arc<MoqServer>, Arc<MoqSession>, Arc<Mo
 			.await
 			.unwrap()
 			.unwrap()
-			.accept(None, None)
+			.accept(MoqSessionOrigins::default())
 			.await
 			.unwrap()
 	});
@@ -607,7 +630,7 @@ async fn session_pair(version: &str) -> (Arc<MoqServer>, Arc<MoqSession>, Arc<Mo
 		tls: insecure_tls(),
 		versions: vec![version.into()],
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();

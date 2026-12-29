@@ -6,7 +6,7 @@
 // streams stay in flight and ranked against each other.
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Duration, type Installed } from "@moq/clock";
+import { Duration, type Installed, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { accept, connect, type Session } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
@@ -114,7 +114,7 @@ let written = -1;
 
 // A group with one frame, left open.
 function writeGroup(track: TrackProducer): GroupProducer {
-	written = Math.max(written + 1, Timestamp.now().asMillis());
+	written = Math.max(written + 1, Timestamp.fromInstant(now()).asMillis());
 	return track.appendGroup(textFrame("x", Timestamp.fromMillis(written)));
 }
 

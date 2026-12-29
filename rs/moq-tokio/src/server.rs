@@ -125,26 +125,16 @@ impl crate::listen::Config {
 		}
 	}
 
-	/// The moq-net server every listener accepts sessions with: its versions, the
-	/// extensions and implementation its SETUP offers, and its accept deadline.
+	/// The moq-net server every listener accepts sessions with: its versions
+	/// and its accept deadline.
+	///
+	/// [`server::Config::server`](Config::server) adds what no flag or file can set.
 	///
 	/// Refuses a zero timeout, as [`resolved_timeout`](Self::resolved_timeout) does.
 	pub fn server(&self) -> crate::Result<moq_net::Server> {
-		let mut server = moq_net::Server::new()
+		Ok(moq_net::Server::new()
 			.with_timeout(self.resolved_timeout()?)
-			.with_versions(self.versions());
-		#[cfg(feature = "_relay")]
-		{
-			server = server.with_ietf(self.ietf);
-		}
-		#[cfg(feature = "test-support")]
-		{
-			server = server.with_solicit(!self.decline_solicit);
-		}
-		if let Some(implementation) = &self.implementation {
-			server = server.with_implementation(implementation);
-		}
-		Ok(server)
+			.with_versions(self.versions()))
 	}
 
 	/// Whether a QUIC, TCP, or Unix bind is explicitly configured.
@@ -191,16 +181,16 @@ pub(crate) enum Parts {
 	/// The stream (`tcp`/`unix`) listeners only.
 	Streams,
 
-	/// The QUIC listener only, as one member of a `SO_REUSEPORT` group. Folding
-	/// the member in here is what stops a group member and a stream-only server
-	/// from being asked for at once.
-	Member(crate::listen::Socket),
+	/// The QUIC listener only, on one worker's socket. Folding the socket in
+	/// here is what stops a worker and a stream-only server from being asked for
+	/// at once.
+	Worker(crate::worker::Socket),
 }
 
 impl Parts {
 	/// Whether a QUIC backend should be built.
 	fn quic(&self) -> bool {
-		matches!(self, Self::All | Self::Member(_))
+		matches!(self, Self::All | Self::Worker(_))
 	}
 
 	/// Whether the `tcp`/`unix` listeners should be opened.
@@ -208,11 +198,11 @@ impl Parts {
 		matches!(self, Self::All | Self::Streams)
 	}
 
-	/// This server's socket in a complete group, when it is a member of one.
+	/// This server's worker socket, when it serves one.
 	/// Consuming, because only one backend may own the serving handle.
-	fn member(self) -> Option<crate::listen::Socket> {
+	fn worker(self) -> Option<crate::worker::Socket> {
 		match self {
-			Self::Member(member) => Some(member),
+			Self::Worker(socket) => Some(socket),
 			_ => None,
 		}
 	}
@@ -230,13 +220,36 @@ impl Parts {
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Config {
-	/// Shared served identity; `listen.tls` must be empty when this is set.
+	/// The TLS policy to serve with, shared by every listener given a clone of it, in place of
+	/// the flags in [`listen.tls`](crate::listen::Config::tls), which must be empty when this
+	/// is set.
+	///
+	/// For what no flag or config file can say, such as a crypto provider, a certificate
+	/// resolver, or a mandatory client certificate: build it with
+	/// [`tls::Listen::load`](crate::tls::Listen::load). `None` converts `listen.tls`.
 	pub tls: Option<crate::tls::Serve>,
+
+	/// The implementation to advertise in SETUP, as space-separated `name/version`
+	/// product tokens. `None` advertises [`moq_net::IMPLEMENTATION`]; empty advertises
+	/// nothing.
+	pub implementation: Option<String>,
+
+	/// Decline MoQ Solicit, acting as a moq-transport peer without it. A test's door, not a
+	/// setting.
+	#[cfg(feature = "_test")]
+	pub decline_solicit: bool,
 
 	/// Tracks accepted transports through their handshake and session lifetime.
 	pub admission: kuic_sock::admission::Admission,
 	/// The accept side of the endpoint: what to listen on and how to be trusted.
 	pub listen: crate::listen::Config,
+
+	/// How clients keep reaching this server when others share its address.
+	pub routing: crate::listen::Routing,
+
+	/// What only moq-relay's own listeners set, via the private `_relay` feature.
+	#[cfg(any(feature = "_relay", test))]
+	pub relay: Relay,
 
 	/// QUIC socket and transport settings, shared with [`crate::Client`].
 	pub quic: crate::quic::Config,
@@ -263,14 +276,48 @@ pub struct Config {
 	/// [`srt`](crate::quic::demux::Demux::srt) feed once the port is bound, or read its counters.
 	pub demux: crate::quic::demux::Demux,
 
+	/// The UDP socket the caller already holds, served for QUIC in place of binding
+	/// [`listen.bind`](crate::listen::Config::bind), which then only says that QUIC is
+	/// served. Refused without a QUIC listener, and by a
+	/// [worker group](crate::worker::Workers), which serves a socket per worker.
+	///
+	/// Bind it with [`bind::udp`](crate::bind::udp) for the buffers and dual-stack
+	/// options a listener of ours gets.
+	pub udp: Option<net::UdpSocket>,
+
 	/// Stream listeners the caller already holds, served in place of binding the
 	/// configured addresses.
 	pub streams: Streams,
 
 	/// The simulated host the QUIC endpoint binds on, at the configured bind port, in place of
 	/// a UDP socket. For tests on `kio::clock::sim`; see [`crate::quic::driver::sim`].
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub sim: Option<crate::quic::driver::sim::Host>,
+}
+
+/// The settings of moq-relay's own listeners, for [`Config::relay`].
+#[cfg(any(feature = "_relay", test))]
+#[derive(Clone, Debug, Default)]
+pub struct Relay {
+	/// Offer the `ietf` extension on moq-lite-07.
+	#[cfg(feature = "_relay")]
+	pub ietf: bool,
+
+	/// Admission policy applied before a QUIC TLS handshake, or `None` for the public backlog.
+	pub pre_handshake: Option<PreHandshake>,
+
+	/// The role of this listener among those configured with the same
+	/// [`reset.secret`](crate::listen::Reset::secret), or `None` for the secret's own key.
+	pub reset_label: Option<String>,
+}
+
+/// Bounds work that an untrusted QUIC source can hold before TLS completes.
+#[cfg(any(feature = "_relay", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreHandshake {
+	/// Maximum number of simultaneous pre-handshake connections from one source IPv4 address or
+	/// IPv6 /64 prefix.
+	pub max_per_source: std::num::NonZeroUsize,
 }
 
 /// Stream listeners bound outside the [`Server`], for [`Config::streams`]: the
@@ -280,7 +327,7 @@ pub struct Config {
 /// Each still needs its listener configured (`listen.tcp.bind`,
 /// `listen.unix.bind`), which says how to serve it; the socket replaces only the
 /// bind. A Unix socket's path belongs to whoever bound it, so a listener served
-/// from one never unlinks it.
+/// from one never changes its mode or unlinks it.
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct Streams {
@@ -305,11 +352,48 @@ impl Config {
 		Server::build(self, Parts::Streams)
 	}
 
+	/// The moq-net server every listener accepts sessions with:
+	/// [`listen::Config::server`](crate::listen::Config::server), advertising
+	/// [`implementation`](Self::implementation).
+	pub fn server(&self) -> crate::Result<moq_net::Server> {
+		let mut server = self.listen.server()?;
+		#[cfg(feature = "_test")]
+		{
+			server = server.with_solicit(!self.decline_solicit);
+		}
+		if let Some(implementation) = &self.implementation {
+			server = server.with_implementation(implementation);
+		}
+		#[cfg(feature = "_relay")]
+		{
+			server = server.with_ietf(self.relay.ietf);
+		}
+		Ok(server)
+	}
+
+	/// The served identity and client-auth policy: [`tls`](Self::tls) when it is set, else what
+	/// the [`listen.tls`](crate::listen::Config::tls) flags load.
+	///
+	/// Refuses both at once.
+	pub fn load_tls(&self) -> crate::Result<crate::tls::Serve> {
+		match &self.tls {
+			Some(_) if self.listen.tls.configured() => Err(crate::tls::Error::ConflictingServe.into()),
+			Some(tls) => Ok(tls.clone()),
+			None => Ok(crate::tls::Listen::try_from(self.listen.tls.clone())?.load()?),
+		}
+	}
+
 	/// Copy the settings one QUIC worker owns.
 	pub(crate) fn worker(&self) -> Self {
 		Self {
 			listen: self.listen.clone(),
+			routing: self.routing.clone(),
+			#[cfg(any(feature = "_relay", test))]
+			relay: self.relay.clone(),
 			tls: self.tls.clone(),
+			implementation: self.implementation.clone(),
+			#[cfg(feature = "_test")]
+			decline_solicit: self.decline_solicit,
 			quic: self.quic.clone(),
 			#[cfg(feature = "_kixel")]
 			link: self.link,
@@ -319,8 +403,9 @@ impl Config {
 			stats: self.stats.clone(),
 			admission: self.admission.clone(),
 			demux: self.demux.clone(),
+			udp: None,
 			streams: Streams::default(),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			sim: self.sim.clone(),
 		}
 	}
@@ -329,7 +414,8 @@ impl Config {
 /// Server for accepting MoQ connections.
 ///
 /// Accepts QUIC and optionally WebSocket, plus QMux over TCP (`--listen-tcp-bind`,
-/// with TLS if `--listen-tcp-tls` is set) or plaintext Unix sockets (`--listen-unix-bind`). Create via
+/// with TLS when enabled or when a TLS identity is configured) or plaintext Unix sockets
+/// (`--listen-unix-bind`). Create via
 /// [`crate::listen::Config::init`] or [`Config::init`].
 pub struct Server {
 	admission: kuic_sock::admission::Admission,
@@ -357,35 +443,91 @@ impl Server {
 	}
 
 	/// [`Config::init`], for a caller that opens only some of the config's listeners.
-	pub(crate) fn build(config: Config, parts: Parts) -> crate::Result<Self> {
-		let Config {
-			admission,
-			listen: config,
-			quic,
-			#[cfg(feature = "_kixel")]
-			link,
-			tls,
-			websocket,
-			publisher,
-			subscriber,
-			stats,
-			demux,
-			streams: prebound,
-			#[cfg(feature = "test-support")]
-			sim,
-		} = config;
-
+	pub(crate) fn build(mut config: Config, parts: Parts) -> crate::Result<Self> {
 		// Refuse here rather than in `init`, so a caller that skipped its own check
 		// can't reach a listener that quietly ignored half of what it was given.
-		let mut deprecated = config.deprecated();
-		deprecated.extend(quic.deprecated());
+		let mut deprecated = config.listen.deprecated();
+		deprecated.extend(config.routing.deprecated());
+		deprecated.extend(config.quic.deprecated());
 		if !deprecated.is_empty() {
 			return Err(Error::Deprecated(deprecated));
 		}
 
 		// Resolve here rather than in `init`, so a caller that builds the config by hand
-		// gets the released spellings folded in too.
-		config.validate()?;
+		// gets the released spellings folded in too. A TCP bind with an unset TLS flag
+		// follows the configured server identity, while an explicit false remains plaintext.
+		let has_tls_identity = config.tls.is_some()
+			|| !config.listen.tls.cert.is_empty()
+			|| !config.listen.tls.key.is_empty()
+			|| !config.listen.tls.generate.is_empty();
+		if config.listen.tcp.bind.is_some() {
+			config.listen.tcp.tls = Some(config.listen.tcp.tls.unwrap_or(has_tls_identity));
+		}
+		config.listen.validate()?;
+		config.routing.validate()?;
+		if config.listen.cids.is_some() && config.routing.lb.id.is_some() {
+			return Err(Error::NoBackend(
+				"listen.cids cannot be combined with --listen-lb-id, which encodes its own connection IDs",
+			));
+		}
+
+		// Build a QUIC backend when `--listen` is set, or when nothing else
+		// is (the default). A stream-only server (`--listen-unix-bind` with no
+		// `--listen`) doesn't also open UDP/443.
+		let build_quic = parts.quic() && config.listen.serves_quic();
+		// Read before the member is taken out below, which consumes `parts`.
+		let build_streams = parts.streams();
+		let tcp_tls = build_streams && config.listen.tcp.bind.is_some() && config.listen.tcp.tls == Some(true);
+		// A stream-only server would silently ignore what only QUIC reads. A caller
+		// opening only the streams owns QUIC elsewhere, which reads them.
+		let stream_only = parts.quic() && !build_quic;
+		if stream_only {
+			config.listen.validate_stream_only()?;
+			config.routing.validate_stream_only()?;
+			// The QUIC backend and a `tls://` listener verify client certificates; the
+			// other qmux listeners (plaintext tcp/unix/websocket) never ask for one, so a
+			// server with neither would ignore client authentication.
+			if !tcp_tls && !config.listen.tls.root.is_empty() {
+				return Err(Error::MtlsUnsupported);
+			}
+			if !tcp_tls && config.tls.as_ref().is_some_and(crate::tls::Serve::has_client_auth) {
+				return Err(Error::MtlsUnsupported);
+			}
+			if !tcp_tls && config.tls.is_some() && config.listen.tcp.bind.is_none() {
+				return Err(Error::NoBackend(
+					"server::Config::tls needs a TLS listener (--listen or --listen-tcp-tls)",
+				));
+			}
+		}
+		let tls = match build_quic || tcp_tls || config.tls.is_some() {
+			true => Some(config.load_tls()?),
+			false => None,
+		};
+		let mut moq = config.server()?;
+
+		let Config {
+			admission,
+			listen: config,
+			routing,
+			#[cfg(any(feature = "_relay", test))]
+			relay,
+			quic,
+			#[cfg(feature = "_kixel")]
+			link,
+			tls: _,
+			implementation: _,
+			#[cfg(feature = "_test")]
+				decline_solicit: _,
+			websocket,
+			publisher,
+			subscriber,
+			stats,
+			demux,
+			udp,
+			streams: prebound,
+			#[cfg(feature = "_test")]
+			sim,
+		} = config;
 
 		let versions = config.versions();
 		let protocols = Protocols {
@@ -394,9 +536,6 @@ impl Server {
 			moq: versions.clone(),
 		};
 
-		// Build a QUIC backend when `--listen` is set, or when nothing else
-		// is (the default). A stream-only server (`--listen-unix-bind` with no
-		// `--listen`) doesn't also open UDP/443.
 		quic.validate()?;
 		// The QUIC endpoint holds each connection's receive window back until admission, and
 		// a qmux session starts at it already.
@@ -408,59 +547,33 @@ impl Server {
 			..resolved
 		};
 
-		let build_quic = parts.quic() && config.serves_quic();
-		// A stream-only server would silently ignore what only QUIC reads. A caller
-		// opening only the streams owns QUIC elsewhere, which reads them.
-		if parts.quic() && !build_quic {
-			config.validate_stream_only()?;
+		if udp.is_some() && !build_quic {
+			return Err(Error::NoBackend("server::Config::udp needs a QUIC listener (--listen)"));
 		}
-		// Read before the member is taken out below, which consumes `parts`.
-		let build_streams = parts.streams();
-
-		// The QUIC backend and a `tls://` listener verify client certificates; the
-		// other qmux listeners (plaintext tcp/unix/websocket) never ask for one, so a
-		// server with neither would ignore client authentication. A caller opening
-		// only the streams owns QUIC elsewhere.
-		let tcp_tls = build_streams && config.tcp.bind.is_some() && config.tcp.tls == Some(true);
-		let client_auth = !config.tls.root.is_empty() || config.tls.any_client_cert;
-		if parts.quic() && !build_quic && !tcp_tls && client_auth {
-			return Err(Error::MtlsUnsupported);
+		#[cfg(feature = "_test")]
+		if udp.is_some() && sim.is_some() {
+			return Err(Error::NoBackend("server::Config::udp cannot serve a simulated host"));
 		}
-
-		let tls = {
-			if tls.is_some() && config.tls.configured() {
-				return Err(crate::tls::Error::ConflictingServe.into());
-			}
-			let needed = build_quic || tcp_tls;
-			match (tls, needed) {
-				// Mirrors `validate_stream_only`: an identity no listener serves is refused.
-				// A streams-only caller owns QUIC elsewhere, which serves it.
-				(Some(_), false) if parts.quic() => {
-					return Err(Error::NoBackend(
-						"server::Config::tls needs a TLS listener (--listen or --listen-tcp-tls)",
-					));
-				}
-				(Some(tls), _) => Some(tls),
-				(None, true) => Some(config.tls.load()?),
-				(None, false) => None,
-			}
-		};
-
-		// The member is a serving handle released by a complete reuseport group,
-		// so the backend may take it only once.
-		let member = parts.member();
+		// A worker's socket is a serving handle its group released, so the backend
+		// may take it only once. A group never passes `udp` along.
+		let socket = parts
+			.worker()
+			.or_else(|| udp.map(|socket| crate::worker::Socket::External { worker: 0, socket }));
 
 		let quic = build_quic
 			.then(|| {
 				crate::quic::Server::new(crate::quic::Options {
 					config: config.clone(),
+					routing: routing.clone(),
+					#[cfg(any(feature = "_relay", test))]
+					relay: relay.clone(),
 					// Every qmux session this server accepts starts at the same windows.
 					quic: resolved.clone(),
 					alpns: protocols.alpns(),
-					member,
+					socket,
 					tls: tls.clone().expect("QUIC needs TLS"),
 					demux: demux.clone(),
-					#[cfg(feature = "test-support")]
+					#[cfg(feature = "_test")]
 					sim: sim.clone(),
 				})
 			})
@@ -505,7 +618,7 @@ impl Server {
 			unix_allow,
 		);
 
-		let mut moq = config.server()?.with_stats(stats);
+		moq = moq.with_stats(stats);
 		if let Some(window) = window {
 			moq = moq.with_receive_window(window);
 		}
@@ -533,8 +646,8 @@ impl Server {
 	/// Serve `tls://` on connections another listener accepts, such as an HTTPS
 	/// server that shares its port with it (see [`crate::tcp::TlsAcceptor`]).
 	///
-	/// `None` when this server loaded no listen TLS identity, as a stream-only
-	/// server without `--listen-tcp-tls` does not.
+	/// `None` when this server loaded no listen TLS identity, as a plaintext-only
+	/// stream server does not.
 	pub fn tls_acceptor(&self) -> Option<crate::tcp::TlsAcceptor> {
 		let tls = self.tls_stream.as_ref()?;
 		let server = self.moq.clone().with_versions(self.streams.protocols.moq.clone());
@@ -1164,16 +1277,20 @@ impl StreamListeners {
 				#[cfg(unix)]
 				StreamBind::Unix(path, prebound) => {
 					let listener = match prebound {
+						// Whoever bound it decides who may connect, and may be another user.
 						Some(listener) => crate::unix::Listener::from_std(listener, &path)?,
-						None => crate::unix::Listener::bind(&path).await?,
+						None => {
+							let listener = crate::unix::Listener::bind(&path).await?;
+							// Loose socket perms let workers run as a different user. The parent
+							// directory or uid/gid/pid allowlist is the access gate.
+							listener.set_mode(0o666)?;
+							listener
+						}
 					};
 					let listener = listener
 						.with_protocols(alpns)
 						.with_quic(&self.quic)
 						.with_accept_health(health);
-					// Loose socket perms let workers run as a different user. The parent
-					// directory or uid/gid/pid allowlist is the access gate.
-					listener.set_mode(0o666)?;
 					tracing::info!(path = %path.display(), allow = ?self.unix_allow, "listening (unix)");
 					pending.push(BoundListener::Unix(Box::new(listener)));
 				}
@@ -1904,8 +2021,8 @@ impl Request {
 
 	/// The client certificate chain presented during the QUIC or `tls://` handshake, if any.
 	///
-	/// With [`crate::tls::Listen::root`], TLS validates the chain against the configured CAs.
-	/// With [`crate::tls::Listen::any_client_cert`], only possession of the leaf key is proven.
+	/// With [`crate::tls::ClientAuth::Roots`], TLS validates the chain against the configured CAs.
+	/// With [`crate::tls::ClientAuth::Any`], only possession of the leaf key is proven.
 	/// Check the fingerprint before granting access. Anyone can claim a name or issuer.
 	pub fn peer_identity(&self) -> Option<crate::tls::PeerIdentity> {
 		self.incoming.identity.clone()
@@ -1942,12 +2059,26 @@ mod tests {
 
 	/// A shared identity on a plaintext-only server would be dropped silently.
 	#[tokio::test]
-	async fn a_shared_identity_needs_a_tls_listener() {
-		let tls = crate::tls::generated().load().unwrap();
+	async fn a_shared_identity_defaults_tcp_to_tls() {
+		let tls = crate::tls::serve();
 		let mut config = Config::default();
 		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.tls = Some(tls);
-		assert!(matches!(config.init(), Err(Error::NoBackend(_))));
+		let server = config.init().expect("a configured identity enables TCP TLS");
+		assert!(server.tls_acceptor().is_some());
+	}
+
+	/// A shared client-certificate policy still needs a TLS listener when TCP opts out.
+	#[test]
+	fn a_plain_tcp_listener_cannot_drop_shared_client_auth() {
+		let mut listen = crate::tls::Listen::try_from(crate::tls::generated()).unwrap();
+		listen.client_auth = crate::tls::ClientAuth::Any { require: true };
+		let tls = listen.load().unwrap();
+		let mut config = Config::default();
+		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.tcp.tls = Some(false);
+		config.tls = Some(tls);
+		assert!(matches!(config.init(), Err(Error::MtlsUnsupported)));
 	}
 
 	/// The windows `[quic]` configures, smaller than its defaults.
@@ -1991,6 +2122,43 @@ mod tests {
 			std::num::NonZeroU64::new(moq_net::transport::MIN_RECEIVE_WINDOW * 2)
 		);
 		assert_eq!(window.stream, 256 * 1024);
+	}
+
+	/// A UDP socket the caller holds is served in place of the default bind, by the
+	/// generator built for a lone endpoint, and refused where no QUIC listener takes it.
+	#[tokio::test]
+	async fn a_held_udp_socket_is_served() {
+		kio::clock::host_time(); // real sockets
+		crate::crypto::install_default();
+		let socket = net::UdpSocket::bind("127.0.0.1:0").unwrap();
+		let addr = socket.local_addr().unwrap();
+		let held = || {
+			let mut config = Config::default();
+			config.listen.tls.generate = vec!["localhost".into()];
+			config.udp = Some(socket.try_clone().unwrap());
+			config
+		};
+
+		let mut config = held();
+		config.listen.cids = Some(crate::quic::Cids::new(|worker, shard| {
+			assert_eq!((worker, shard), (0, None));
+			std::sync::Arc::new(crate::quic::RandomConnectionIdGenerator::default())
+		}));
+		let mut listener = config.init().expect("server init").listen().await.expect("listen");
+		assert_eq!(listener.local_addr(), Some(addr), "served the held socket");
+		let mut connect = crate::connect::Config::default();
+		connect.tls.insecure = Some(true);
+		let client = connect.init(Default::default()).expect("client init");
+		let _session = client.connect(format!("https://{addr}/").parse::<Url>().unwrap());
+		kio::clock::timeout(std::time::Duration::from_secs(10), listener.accept())
+			.await
+			.expect("the session never arrived")
+			.expect("accept");
+
+		let mut stream_only = held();
+		stream_only.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		assert!(matches!(stream_only.init(), Err(Error::NoBackend(_))));
+		assert!(matches!(held().init_streams(), Err(Error::NoBackend(_))));
 	}
 
 	/// Stream sockets the caller holds, as a process holds the ones it took over from its
@@ -2286,7 +2454,7 @@ mod tests {
 			server_name: Some("example.com".into()),
 			alpn: Some("qmux-01.moq-lite-06".into()),
 		};
-		let serve = crate::tls::generated().load().unwrap();
+		let serve = crate::tls::serve();
 		options.identity = Some(serve.peer(Vec::new()));
 		let accept = tokio::spawn(crate::runtime::boxed(crate::websocket::accept_request(server, options)));
 		let client = crate::spawn_qmux(
@@ -2523,11 +2691,12 @@ mod tests {
 		fn send_group(&self, _: i64) -> Option<moq_net::transport::poll::Ungrouped> {
 			None
 		}
-		fn send_datagram(
+		fn send_datagram_buf(
 			&self,
-			_: bytes::Bytes,
+			payload: &mut dyn bytes::Buf,
 			_: moq_net::transport::poll::SendOptions<'_, moq_net::transport::poll::Ungrouped>,
 		) -> Result<(), ScriptedError> {
+			payload.advance(payload.remaining());
 			Ok(())
 		}
 		fn poll_recv_datagram(&self, _: &kio::Waiter) -> std::task::Poll<Result<bytes::Bytes, ScriptedError>> {
@@ -3146,7 +3315,7 @@ mod tests {
 			cert = "cert.pem"
 			key = "key.pem"
 		"#;
-		let config: crate::tls::Listen = toml::from_str(single).unwrap();
+		let config: crate::tls::cli::Listen = toml::from_str(single).unwrap();
 		assert_eq!(config.cert, vec![PathBuf::from("cert.pem")]);
 		assert_eq!(config.key, vec![PathBuf::from("key.pem")]);
 
@@ -3157,7 +3326,7 @@ mod tests {
 			generate = ["localhost"]
 			root = ["ca.pem"]
 		"#;
-		let config: crate::tls::Listen = toml::from_str(array).unwrap();
+		let config: crate::tls::cli::Listen = toml::from_str(array).unwrap();
 		assert_eq!(config.cert, vec![PathBuf::from("a.pem"), PathBuf::from("b.pem")]);
 		assert_eq!(config.key, vec![PathBuf::from("a.key"), PathBuf::from("b.key")]);
 		assert_eq!(config.generate, vec!["localhost".to_string()]);

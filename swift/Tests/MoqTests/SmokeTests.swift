@@ -129,7 +129,7 @@ final class SmokeTests: XCTestCase {
     /// generated API. No network needed: we just instantiate a few types and
     /// exercise the cancel path.
     func testClientConstructsAndCancels() async throws {
-        let client = try Client(tls: ClientTls(roots: [], systemRoots: true, fingerprints: []))
+        let client = try Client(tls: ClientTls(trust: .system))
         client.cancel()
         do {
             _ = try await client.connect(to: "https://localhost:0/test")
@@ -150,12 +150,12 @@ final class SmokeTests: XCTestCase {
 
     /// Viewers are wired through the session; the moq-ffi tests cover how the estimate divides.
     func testViewersWatchUpdateAndTarget() async throws {
-        let server = try Server(bind: "127.0.0.1:0", tls: ServerTls(generate: ["localhost"]))
+        let server = try await Server.listen(bind: "127.0.0.1:0", tls: .generate(hostnames: ["localhost"]))
         defer { server.cancel() }
-        let addr = try await server.listen()
+        let addr = server.localAddr
         async let acceptance = acceptNext(server)
 
-        let client = try Client(bind: "127.0.0.1:0", tls: ClientTls(insecure: true), once: true)
+        let client = try Client(bind: "127.0.0.1:0", tls: ClientTls(trust: .insecure), once: true)
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
         guard let accepted = try await acceptance else { return XCTFail("server closed before accept") }
@@ -190,17 +190,16 @@ final class SmokeTests: XCTestCase {
     }
 
     /// A value the native side cannot use throws from the constructor, not the dial.
-    func testInvalidConfigThrowsConfig() {
+    func testInvalidConfigThrowsConfig() async throws {
         XCTAssertThrowsError(try Client(versions: ["moq-lite-99"])) { error in
             guard case MoqError.Config = error else {
                 return XCTFail("expected Config, got \(error)")
             }
         }
-        XCTAssertThrowsError(try Server(bind: "not-an-address")) { error in
-            guard case MoqError.Config = error else {
-                return XCTFail("expected Config, got \(error)")
-            }
-        }
+        do {
+            _ = try await Server.listen(bind: "not-an-address", tls: .generate(hostnames: ["localhost"]))
+            XCTFail("expected Config")
+        } catch MoqError.Config {}
     }
 
     /// A negative, infinite, or NaN duration throws `Config`, where the generated converter would abort.
@@ -216,7 +215,11 @@ final class SmokeTests: XCTestCase {
             assertConfig({ _ = try Client(timeout: bad) }, "client timeout \(bad)")
             assertConfig({ _ = try Client(quic: QuicConfig(idleTimeout: bad)) }, "quic idle \(bad)")
             assertConfig({ _ = try Client(backoff: Backoff(initial: bad)) }, "backoff initial \(bad)")
-            assertConfig({ _ = try Server(quic: QuicConfig(pingInterval: bad)) }, "server ping interval \(bad)")
+            do {
+                _ = try await Server.listen(
+                    tls: .generate(hostnames: ["localhost"]), quic: QuicConfig(pingInterval: bad))
+                XCTFail("expected Config for server ping interval \(bad)")
+            } catch MoqError.Config {}
 
             let broadcast = try BroadcastProducer()
             var info = try broadcast.publishTrack(name: "info").consume().info()
@@ -258,13 +261,14 @@ final class SmokeTests: XCTestCase {
     /// tokens of its own refuses another one as unsupported.
     func testSessionAuthReadsTheGrant() async throws {
         let version = ["moq-lite-07"]
-        let server = try Server(bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
+        let server = try await Server.listen(
+            bind: "127.0.0.1:0", versions: version, tls: .generate(hostnames: ["localhost"]))
         defer { server.cancel() }
-        let addr = try await server.listen()
+        let addr = server.localAddr
         async let acceptance = acceptNext(server)
 
         let client = try Client(
-            bind: "127.0.0.1:0", versions: version, tokens: ["setup"], tls: ClientTls(insecure: true), once: true,
+            bind: "127.0.0.1:0", versions: version, tokens: ["setup"], tls: ClientTls(trust: .insecure), once: true,
             implementation: "app/1.0")
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
@@ -348,12 +352,13 @@ final class SmokeTests: XCTestCase {
     /// A credential is answered by the peer, names a route and a claim, and cancels.
     func testSessionCredentialLifecycle() async throws {
         let version = ["moq-lite-07"]
-        let server = try Server(bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
+        let server = try await Server.listen(
+            bind: "127.0.0.1:0", versions: version, tls: .generate(hostnames: ["localhost"]))
         defer { server.cancel() }
-        let addr = try await server.listen()
+        let addr = server.localAddr
         async let acceptance = acceptNext(server)
 
-        let client = try Client(bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true)
+        let client = try Client(bind: "127.0.0.1:0", versions: version, tls: ClientTls(trust: .insecure), once: true)
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
         guard let accepted = try await acceptance else { return XCTFail("server closed before accept") }
@@ -404,15 +409,15 @@ final class SmokeTests: XCTestCase {
         let published = OriginProducer()
         let route = try published.route(path: "live")
         defer { route.cancel() }
-        let server = try Server(
-            bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]), publish: published)
+        let server = try await Server.listen(
+            bind: "127.0.0.1:0", versions: version, tls: .generate(hostnames: ["localhost"]), publish: published)
         defer { server.cancel() }
-        let addr = try await server.listen()
+        let addr = server.localAddr
         async let acceptance = acceptNext(server)
 
         let viewer = OriginProducer()
         let client = try Client(
-            bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true, consume: viewer)
+            bind: "127.0.0.1:0", versions: version, tls: ClientTls(trust: .insecure), once: true, consume: viewer)
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
         guard let accepted = try await acceptance else { return XCTFail("server closed before accept") }
@@ -454,13 +459,13 @@ final class SmokeTests: XCTestCase {
     /// `cancel()` releases the listening socket before it returns, so the same
     /// address binds again with no retry.
     func testServerCloseReleasesPort() async throws {
-        let first = try Server(bind: "127.0.0.1:0", tls: ServerTls(generate: ["localhost"]))
-        let addr = try await first.listen()
+        let first = try await Server.listen(bind: "127.0.0.1:0", tls: .generate(hostnames: ["localhost"]))
+        let addr = first.localAddr
         first.cancel()
 
         // No retry: cancel() closed the socket, so this binds on the first try.
-        let second = try Server(bind: addr, tls: ServerTls(generate: ["localhost"]))
-        let rebound = try await second.listen()
+        let second = try await Server.listen(bind: addr, tls: .generate(hostnames: ["localhost"]))
+        let rebound = second.localAddr
         XCTAssertEqual(rebound, addr)
         second.cancel()
     }
@@ -839,7 +844,7 @@ final class SmokeTests: XCTestCase {
             broadcast: broadcast,
             track: try broadcast.publishTrack(name: "events", info: TrackInfo(maxAge: 0, timescale: 1_000_000)))
         let consumer = try Json.StreamConsumer<Event>(
-            track: try await broadcast.consume().subscribeTrack(name: "events"))
+            broadcast: try broadcast.consume(), name: "events")
 
         for n in 0..<3 {
             try producer.append(Event(n: n), timestamp: micros(UInt64(n) * 1000))
@@ -863,7 +868,7 @@ final class SmokeTests: XCTestCase {
                 name: "log", info: TrackInfo(maxAge: 0, timescale: 1_000_000, compression: Compression.deflate()))
         )
         let consumer = try Json.WindowConsumer<Event>(
-            track: try await broadcast.consume().subscribeTrack(name: "log"))
+            broadcast: try broadcast.consume(), name: "log")
 
         for n in 0..<3 {
             try producer.push(Event(n: n), timestamp: micros(UInt64(n) * 1000))
@@ -907,7 +912,7 @@ final class SmokeTests: XCTestCase {
         let snapshotConsumer = try Json.SnapshotConsumer<[String: Int]>(
             broadcast: consumer, name: "status")
         let streamConsumer = try Json.StreamConsumer<[String: Int]>(
-            track: try await consumer.subscribeTrack(name: "events"))
+            broadcast: consumer, name: "events")
         while try await !snapshotDemand.wantedChanged() {}
         while try await !streamDemand.wantedChanged() {}
         XCTAssertTrue(snapshotDemand.wanted)
@@ -923,9 +928,9 @@ final class SmokeTests: XCTestCase {
     /// Subscribe to `name`, returning the request it makes and the subscribe its answer completes.
     private func requested(
         _ broadcast: BroadcastProducer, _ requests: BroadcastRequests, _ name: String
-    ) async throws -> (TrackRequest, Task<TrackConsumer, Error>) {
+    ) async throws -> (TrackRequest, Task<OrderedTrackConsumer, Error>) {
         let consumer = try broadcast.consume()
-        let subscribe = Task { try await consumer.subscribeTrack(name: name) }
+        let subscribe = Task { try await consumer.subscribeTrackOrdered(name: name) }
         let asked = try await requests.requestedTrack()
         let request = try XCTUnwrap(asked)
         XCTAssertEqual(try request.name, name)
@@ -949,7 +954,7 @@ final class SmokeTests: XCTestCase {
 
         // Published upfront, a track is never asked for again: its reader fails.
         var upfront: TrackProducer? = try broadcast.publishTrack(name: "upfront")
-        let reader = try await broadcast.consume().subscribeTrack(name: "upfront")
+        let reader = try await broadcast.consume().subscribeTrackOrdered(name: "upfront")
         upfront = nil
         do {
             _ = try await reader.readFrame()
@@ -1030,10 +1035,11 @@ final class SmokeTests: XCTestCase {
         let broadcast = try BroadcastProducer()
         let requests = try broadcast.requests()
         let info = TrackInfo(maxAge: nil, timescale: 1_000_000)
-        let (served, subscribe) = try await requested(broadcast, requests, "events")
+        let late = try Json.StreamConsumer<String>(broadcast: try broadcast.consume(), name: "events")
+        let asked = try await requests.requestedTrack()
+        let served = try XCTUnwrap(asked)
         var producer: Json.StreamProducer<String>? = try Json.StreamProducer<String>(
             broadcast: broadcast, track: try served.accept(info: info))
-        let late = try Json.StreamConsumer<String>(track: try await subscribe.value)
         producer = nil
 
         let nextRequest = try await requests.requestedTrack()
@@ -1051,7 +1057,7 @@ final class SmokeTests: XCTestCase {
     func testScaleLessTrackCarriesGroupKey() async throws {
         let broadcast = try BroadcastProducer()
         let track = try broadcast.publishTrack(name: "untimed")
-        let consumer = try track.consume()
+        let consumer = try track.consumeOrdered()
         // A scale-less track has no time, so a frame names its group's key instead.
         XCTAssertThrowsError(try track.writeFrame(Data("timed".utf8), timestamp: micros(0)))
         try track.writeFrame(Data("payload".utf8), timestamp: .unscaled(0))
@@ -1100,7 +1106,7 @@ final class SmokeTests: XCTestCase {
         let track = try broadcast.publishTrack(
             name: "status", info: TrackInfo(maxAge: 0, refresh: TrackRefresh(ratio: 0)))
         let demand = try track.demand()
-        let consumer = try track.consume()
+        let consumer = try track.consumeOrdered()
         try await demand.refresh()
         _ = consumer
         try track.finish()
@@ -1110,7 +1116,7 @@ final class SmokeTests: XCTestCase {
     func testRawTrackTimestamps() async throws {
         let broadcast = try BroadcastProducer()
         let track = try broadcast.publishTrack(name: "events", info: TrackInfo(maxAge: 0, timescale: 1_000_000))
-        let consumer = try track.consume()
+        let consumer = try track.consumeOrdered()
 
         let payload = Data("ready".utf8)
         try track.writeFrame(payload, timestamp: micros(12_345))
@@ -1135,7 +1141,7 @@ final class SmokeTests: XCTestCase {
     func testTimestampsAreExact() async throws {
         let broadcast = try BroadcastProducer()
         let track = try broadcast.publishTrack(name: "video", info: TrackInfo(maxAge: 0, timescale: 90_000))
-        let consumer = try track.consume()
+        let consumer = try track.consumeOrdered()
 
         // A present zero stays present, and one 90 kHz tick reads back as itself rather than
         // the 11 µs it floors to.

@@ -1,0 +1,1193 @@
+//! Reads the groups of a span that is over: those that the cache has, and the rest from upstream.
+//!
+//! It is for a reader's past, and as good for a peer's `FETCH`, which is one span and nothing live.
+
+use std::collections::VecDeque;
+
+use fetch_coalesce::Edge;
+use fetch_coalesce::clip::{self, Begin, Piece};
+use fetch_coalesce::coalesce::Coalescer;
+use fetch_coalesce::handler::Answer;
+use fetch_coalesce::owed::Outcome;
+use fetch_coalesce::span::{self, End, Live, Order, Span, Start};
+use group_cache::group::{Cut, Group, State};
+use track_bridge::Desk;
+
+use crate::ledger::Ledger;
+
+/// The most pieces of a span that one step looks at, for a peer chooses how long the span is.
+const MAX_PIECES: usize = 256;
+
+/// The most groups that wait for the reader. One that is slower keeps those that it wants first, and asks for the others again.
+const MAX_READY: usize = 32;
+
+/// The most parts that it holds an answer for. If upstream names more, it asks for those again.
+const MAX_LOST: usize = 256;
+
+/// The most ranges that what upstream says may leave its ledger with. A gap that it doesn't note then is one that it notes with
+/// all else that it asked for.
+const MAX_RANGES: usize = 1024;
+
+/// The most groups that it asks for once more since they were cut.
+const MAX_AGAIN: usize = 32;
+
+/// The most spans that it wants beside its own.
+const MAX_ASIDE: usize = 32;
+
+/// What to do next.
+pub enum Step {
+    /// `FETCH_OK`, for a fetch that is served. It comes once, before anything else.
+    Span { start: u64, end: u64 },
+    /// The next group. It has to be released.
+    Group(Group),
+    /// No group exists there, nor ever will. Only a fetch that is served says so.
+    Skipped { start: u64, end: u64 },
+    /// Nobody can bring these groups, if there are any. That is final.
+    Dropped { start: u64, end: u64 },
+    /// Upstream refused these groups, so they may exist.
+    Refused { start: u64, end: u64 },
+    /// Upstream has yet to answer, or the live edge isn't known.
+    Waiting,
+    /// It got on, and there is more to do.
+    Again,
+    /// It had all.
+    Done,
+}
+
+/// A part that it asked for.
+#[derive(Clone, Copy, Drop)]
+struct Asked {
+    /// `None` if only upstream knows.
+    from: Option<u64>,
+    to: u64,
+    /// All of it comes. Otherwise it has to ask again.
+    is_whole: bool,
+    /// It asked before it knew where it stops, so this may go too far.
+    is_early: bool,
+}
+
+/// Why no group of a part comes.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Reason {
+    Skipped,
+    Gone,
+    Refused,
+}
+
+/// A part that doesn't come.
+#[derive(Clone, Copy, Drop)]
+struct Lost {
+    start: u64,
+    end: u64,
+    reason: Reason,
+}
+
+/// It has to be [closed](Past::close), since it holds groups.
+pub struct Past {
+    waiter: u64,
+    order: Order,
+    priority: i8,
+    /// Where it starts, and as a key once that is known.
+    start: Start,
+    from: Option<u64>,
+    /// Where it stops, exclusive, once the live edge is known. Until then it asks for what upstream says is before that.
+    limit: Option<u64>,
+    /// Where it was asked to stop.
+    end: End,
+    /// More spans that it wants.
+    aside: Vec<(u64, u64)>,
+    pub(crate) ledger: Ledger,
+    asked: Vec<Asked>,
+    lost: Vec<Lost>,
+    /// Where upstream said that an answer of its ends before what was asked for, and where it did so the last time.
+    reached: Option<u64>,
+    short: Option<u64>,
+    /// It is a fetch of a peer, which ends where the groups do for now. A reader's past ends where its live groups begin.
+    is_served: bool,
+    /// It only wants to know where its span is.
+    is_locating: bool,
+    is_said: bool,
+    /// The first group that upstream named.
+    begun: Option<u64>,
+    is_refused: bool,
+    /// It asked before the live edge was known, or for where it starts.
+    is_early: bool,
+    is_probed: bool,
+    /// The latest group so far that is no later than where it starts. It is the first one, unless another comes in between.
+    first: Option<Group>,
+    ready: VecDeque<Group>,
+    /// Groups that were cut, in what it is asking for. They may have been open when that was answered, maybe to someone else before
+    /// it came, and be whole by now. So it asks for each once more, and `again` has those that it did that for.
+    stale: Vec<u64>,
+    again: Vec<u64>,
+    /// The first key of what it had no room for.
+    spilled: Option<u64>,
+    /// Where it is to start instead, once what it asked for so far is answered.
+    wider: Option<Start>,
+    /// Groups that the cache has.
+    plan: VecDeque<u64>,
+    /// Keys that it is done with, since the cache knows that nothing is there. The peer has yet to know.
+    empty: VecDeque<(u64, u64)>,
+}
+
+/// Whichever of two parts has the first key from `from` on and before `to`.
+fn nearer(found: Option<(u64, u64)>, start: u64, end: u64, from: u64, to: u64) -> Option<(u64, u64)> {
+    let start = start.max(from);
+    if start >= end || start >= to {
+        return found;
+    }
+    match found {
+        Some(found) if found.0 <= start => Some(found),
+        _ => Some((start, end)),
+    }
+}
+
+impl Past {
+    pub fn new(waiter: u64, span: Span, priority: i8) -> Past {
+        let Span { from: start, end, order } = span;
+        Past {
+            waiter,
+            order,
+            priority,
+            start,
+            from: None,
+            limit: None,
+            end,
+            aside: Vec::new(),
+            ledger: Ledger::new(),
+            asked: Vec::new(),
+            lost: Vec::new(),
+            reached: None,
+            short: None,
+            is_served: false,
+            is_locating: false,
+            is_said: false,
+            begun: None,
+            is_refused: false,
+            is_early: false,
+            is_probed: false,
+            first: None,
+            ready: VecDeque::new(),
+            stale: Vec::new(),
+            again: Vec::new(),
+            spilled: None,
+            wider: None,
+            plan: VecDeque::new(),
+            empty: VecDeque::new(),
+        }
+    }
+
+    /// What a peer fetches. It answers with the groups that there are, and doesn't wait for more: once it is known
+    /// where these start and end, it says so with a [`Step::Span`].
+    pub fn serve(waiter: u64, span: Span, priority: i8) -> Past {
+        Past { is_served: true, ..Past::new(waiter, span, priority) }
+    }
+
+    /// The same for one that wants no groups, only its [`Step::Span`]. That starts with the group which the span's start leads to, or
+    /// is empty if there is none. It has nothing to say after that.
+    pub fn locate(waiter: u64, span: Span, priority: i8) -> Past {
+        Past { is_locating: true, ..Past::serve(waiter, span, priority) }
+    }
+
+    /// The live edge is known now, so it stops before this key.
+    pub fn join(&mut self, limit: u64)
+        ensures { (self.new.ledger ≡ self.old.ledger) × (self.new.limit ≡ Some limit) }
+    {
+        self.limit = Some(limit);
+    }
+
+    /// Asks upstream for no more, now that only the keys from `start` up to `end` are wanted. What it has of these still comes, and
+    /// the others are [refused](Step::Refused).
+    pub fn narrow(&mut self, start: u64, end: u64, coalescer: &mut Coalescer)
+        ensures { (self.new.ledger ≡ self.old.ledger) × (self.new.limit ≡ Some end) }
+    {
+        coalescer.leave(self.waiter);
+        self.asked.clear();
+        self.stale.clear();
+        self.is_refused = false;
+        self.spilled = None;
+        self.wider = None;
+        self.from = Some(start);
+        self.limit = Some(end);
+        // After all that upstream did say.
+        self.lost.insert(0, Lost { start, end, reason: Reason::Refused });
+    }
+
+    /// Starts further back. What it had already doesn't come again.
+    pub fn widen(&mut self, start: Start)
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        if !self.asked.is_empty() {
+            // The answers say nothing of the new start.
+            self.wider = Some(start);
+            return;
+        }
+        self.start = start;
+        self.from = None;
+        self.begun = None;
+        self.is_probed = false;
+    }
+
+    /// Wants these keys too.
+    pub fn want(&mut self, start: u64, end: u64)
+        ensures { (self.new.ledger ≡ self.old.ledger) × (self.new.from ≡ self.old.from) × (self.new.limit ≡ self.old.limit) }
+    {
+        if self.aside.len() < MAX_ASIDE {
+            self.aside.push((start, end));
+            return;
+        }
+        // One that has them all. It is done with some of that, and with what isn't there it soon is.
+        if let Some(last) = self.aside.pop() {
+            self.aside.push((last.0.min(start), last.1.max(end)));
+        }
+    }
+
+    /// Whether it has something to do beside its own span.
+    pub fn has_aside(&self) -> bool {
+        !self.aside.is_empty()
+    }
+
+    /// Whether it is done with its own span.
+    pub fn is_through(&self) -> bool {
+        match (self.from, self.limit) {
+            (Some(from), Some(limit)) => self.wider.is_none() && self.ledger.is_done(from, limit),
+            _ => false,
+        }
+    }
+
+    pub fn update(&mut self, priority: i8, order: Order, coalescer: &mut Coalescer)
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        self.priority = priority;
+        self.order = order;
+        coalescer.update(self.waiter, priority);
+    }
+
+    /// Whether the group of this key is one of its span, as far as that is known.
+    fn wants(&self, key: u64) -> bool {
+        for it in self.aside.iter() {
+            if it.0 <= key && key < it.1 {
+                return true;
+            }
+        }
+        let Some(limit) = self.limit else { return false };
+        if key >= limit {
+            return false;
+        }
+        match (self.from, self.start) {
+            (Some(from), _) => key >= from,
+            (None, Start::Time(t)) => key > t,
+            _ => false,
+        }
+    }
+
+    // ---- What upstream says
+
+    /// Takes an answer to a fetch that it shares. Whoever has the answer keeps it.
+    /// `edge` is what that says of the live edge.
+    pub fn hear(&mut self, answer: &Answer, edge: Option<Edge>, desk: &mut Desk<'_>)
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        self.learn(edge);
+        match answer {
+            Answer::Resolved { start, end } => {
+                // One that goes as far as it was asked says nothing of what another one, which came to its end, left out.
+                let reached = match edge {
+                    Some(Edge::Beyond(_)) => None,
+                    Some(Edge::Below(end) | Edge::From(end)) => Some(end),
+                    None => Some(end.unwrap_or(0)),
+                };
+                self.reached = match (self.reached, reached) {
+                    (Some(before), Some(reached)) => Some(before.min(reached)),
+                    (before, None) => before,
+                    (None, reached) => reached,
+                };
+                if self.is_locating && self.from.is_none() {
+                    self.start = Start::Key(start.unwrap_or(end.unwrap_or(0)));
+                }
+                if let Some(start) = *start {
+                    self.begun = Some(match self.begun {
+                        Some(begun) => begun.min(start),
+                        None => start,
+                    });
+                }
+            }
+            Answer::Group(group) => {
+                self.note(group.prev().floor(group.key()), group.key());
+                self.keep(group, desk);
+            }
+            Answer::Skipped { from, to } => if self.is_served {
+                self.lose(Lost { start: *from, end: *to, reason: Reason::Skipped });
+            } else {
+                self.note(*from, *to);
+            },
+            Answer::Gone { from, to } => self.lose(Lost { start: *from, end: *to, reason: Reason::Gone }),
+            // The coalescer says so.
+            Answer::End | Answer::Failed => {}
+        }
+    }
+
+    /// Nothing is there. That is worth little once there is too much of it.
+    fn note(&mut self, from: u64, to: u64)
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        if self.ledger.len() < MAX_RANGES {
+            self.ledger.mark(from, to);
+        }
+    }
+
+    fn lose(&mut self, it: Lost)
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        if let Some(last) = self.lost.pop() {
+            if last.reason == it.reason && last.start <= it.end && it.start <= last.end {
+                self.lost.push(Lost { start: last.start.min(it.start), end: last.end.max(it.end), ..last });
+                return;
+            }
+            self.lost.push(last);
+        }
+        if self.lost.len() >= MAX_LOST {
+            self.spill(match self.order {
+                Order::Ascending => it.start,
+                Order::Descending => it.end.saturating_sub(1),
+            });
+            return;
+        }
+        self.lost.push(it);
+    }
+
+    /// Takes a copy of the group, if it may be of use.
+    fn keep(&mut self, group: &Group, desk: &mut Desk<'_>)
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        let key = group.key();
+        if self.ledger.has(key) {
+            return;
+        }
+        for it in self.ready.iter() {
+            if it.key() == key {
+                return;
+            }
+        }
+        if self.is_stale(group) {
+            self.stale.push(key);
+            self.again.push(key);
+            return;
+        }
+        if self.ready.len() >= MAX_READY {
+            // The nearest ones stay, so that it always gets on.
+            let Some(far) = self.farthest(key) else {
+                self.spill(key);
+                return;
+            };
+            if let Some(group) = self.ready.remove(far) {
+                self.spill(group.key());
+                group.release(desk.slab);
+            }
+        }
+        match group.share(desk.slab) {
+            Some(group) => self.file(group, desk),
+            None => self.lose(Lost { start: key, end: key.saturating_add(1), reason: Reason::Gone }),
+        }
+    }
+
+    /// Whether it asks for the group again. Not if that goes on live, nor for a peer, which does so itself.
+    fn is_stale(&self, group: &Group) -> bool {
+        let key = group.key();
+        !self.is_served
+            && group.state() == State::Incomplete(Cut::Truncated)
+            && self.again.len() < MAX_AGAIN
+            && !self.again.contains(&key)
+            && !self.aside.iter().any(|it| it.0 <= key && key < it.1)
+    }
+
+    /// Whether the peer or the reader wants one group before the other.
+    fn is_before(&self, one: u64, other: u64) -> bool {
+        match self.order {
+            Order::Ascending => one < other,
+            Order::Descending => one > other,
+        }
+    }
+
+    /// Where the last group is that it wants later than this one.
+    fn farthest(&self, key: u64) -> Option<usize> {
+        let mut found = None;
+        let mut last = key;
+        'ready: for at in 0..self.ready.len() {
+            let Some(group) = self.ready.get(at) else { break };
+            if self.is_before(last, group.key()) {
+                last = group.key();
+                found = Some(at);
+            }
+        }
+        found
+    }
+
+    fn spill(&mut self, key: u64)
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        self.spilled = Some(match self.spilled {
+            Some(before) if self.is_before(before, key) => before,
+            _ => key,
+        });
+    }
+
+    fn file(&mut self, group: Group, desk: &mut Desk<'_>)
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        let key = group.key();
+        let is_first = match (self.from, self.start) {
+            (None, Start::Time(t)) => key <= t && !self.wants(key),
+            _ => false,
+        };
+        if !is_first {
+            self.ready.push_back(group);
+            return;
+        }
+        // Only the last one of those may have the time.
+        match self.first.take() {
+            Some(before) if before.key() >= key => {
+                group.release(desk.slab);
+                self.set_first(before, desk);
+            }
+            Some(before) => {
+                before.release(desk.slab);
+                self.set_first(group, desk);
+            }
+            None => self.set_first(group, desk),
+        }
+    }
+
+    fn set_first(&mut self, group: Group, desk: &mut Desk<'_>)
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        if let Some(before) = self.first.replace(group) {
+            before.release(desk.slab);
+        }
+    }
+
+    /// A wait at the coalescer ended.
+    pub fn told(&mut self, outcome: Outcome)
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        match outcome {
+            Outcome::Start(key) => {
+                if self.from.is_none() && matches!(self.start, Start::Time(_)) {
+                    self.start = Start::Key(key);
+                }
+            }
+            Outcome::Again | Outcome::Answered => {}
+            Outcome::Failed => self.is_refused = true,
+        }
+    }
+
+    // ---- What comes next
+
+    pub fn poll(&mut self, live: Option<Live>, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Step
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
+        ensures fresh { (group : _) → result ≡ types.past-Step.Group group → specs.Fresh group.key self.old.ledger self.new.ledger }
+        ensures done { result ≡ types.past-Step.Done → specs.Through self.new }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        if self.asked.is_empty() {
+            if let Some(start) = self.wider.take() {
+                self.widen(start);
+            }
+        }
+        if self.is_served && self.limit.is_none() {
+            self.limit = self.bound(live, desk);
+        }
+        self.resolve(live, desk);
+        if let (true, false, Some(start), Some(end)) = (self.is_served, self.is_said, self.from, self.limit) {
+            self.is_said = true;
+            return Step::Span { start, end: end.max(start) };
+        }
+        if self.limit.is_some() {
+            if let Some((start, end)) = self.empty.pop_front() {
+                return Step::Skipped { start, end };
+            }
+        }
+        if self.is_said || !self.is_served {
+            if let Some(group) = self.next_ready(desk) {
+                return Step::Group(group);
+            }
+            if let Some(group) = self.next_held(desk) {
+                return Step::Group(group);
+            }
+        }
+        if coalescer.is_waiting(self.waiter) {
+            return Step::Waiting;
+        }
+        if self.is_locating && !self.asked.is_empty() {
+            // It knows by now what upstream said, or asks for the rest of that.
+            self.asked.clear();
+            return if std::mem::take(&mut self.is_refused) { Step::Refused { start: 0, end: u64::MAX } } else { Step::Again };
+        }
+        if self.limit.is_none() && !self.asked.is_empty() {
+            let is_probe = self.is_refused || self.asked.iter().any(|it| !it.is_whole);
+            if !is_probe && !self.is_served {
+                // What came may be more than it wants, which only the live edge says.
+                return Step::Waiting;
+            }
+            if !is_probe && self.asked.iter().all(|it| it.to < u64::MAX) {
+                // The cache has what comes after that, and only what is after that again says where it ends.
+                self.settle(desk);
+                self.is_early = false;
+                return Step::Again;
+            }
+            let is_refused = std::mem::take(&mut self.is_refused);
+            self.asked.clear();
+            self.reached = None;
+            self.stale.clear();
+            self.spilled = None;
+            self.is_probed = false;
+            if self.is_served {
+                // Nothing is on its way that would tell where it stops, so it has to ask again. A reader's line does tell, and until
+                // then the same would only be refused again.
+                self.is_early = false;
+            }
+            if self.is_served && (is_refused || !is_probe) {
+                return Step::Refused { start: 0, end: u64::MAX };
+            }
+            return Step::Again;
+        }
+        if self.is_refused || !self.asked.is_empty() {
+            self.settle(desk);
+            return Step::Again;
+        }
+        if let Some(Lost { start, end, reason }) = self.next_lost() {
+            self.ledger.mark(start, end);
+            return match reason {
+                Reason::Skipped => Step::Skipped { start, end },
+                Reason::Gone => Step::Dropped { start, end },
+                Reason::Refused => Step::Refused { start, end },
+            };
+        }
+        self.ask(live, coalescer, desk)
+    }
+
+    /// Where a peer's fetch stops, as far as this node knows by itself. It may be behind its upstream, so only one that has a live
+    /// track or an entry from there on does.
+    fn bound(&self, live: Option<Live>, desk: &mut Desk<'_>) -> Option<u64> {
+        if let (End::Before(cap), None) = (self.end, live) {
+            let last = cap.saturating_sub(1);
+            if desk.shard.next(desk.number, last, desk.now, desk.slab).is_some() {
+                return Some(cap);
+            }
+        }
+        let end = match (desk.shard.end(desk.number), live) {
+            (Some(end), _) => end,
+            (None, Some(live)) => live.key.saturating_add(1),
+            (None, None) => return None,
+        };
+        self.stop(Edge::Below(end))
+    }
+
+    /// Where a peer's fetch stops, given the live edge.
+    fn stop(&self, edge: Edge) -> Option<u64> {
+        match (edge, self.end) {
+            (Edge::Below(end), End::Before(cap)) => Some(end.min(cap)),
+            (Edge::Below(end), End::Latest) => Some(end),
+            (Edge::Below(end), End::BeforeLatest) => Some(end.saturating_sub(1)),
+            (Edge::From(end), End::BeforeLatest) => Some(end),
+            (Edge::Beyond(end) | Edge::From(end), End::Before(cap)) if end >= cap => Some(cap),
+            _ => None,
+        }
+    }
+
+    fn learn(&mut self, edge: Option<Edge>)
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        if let (true, None, Some(edge)) = (self.is_served, self.limit, edge) {
+            self.limit = self.stop(edge);
+        }
+    }
+
+    /// Finds the key that it starts at, once the live edge is known, or what a peer asked for says it by itself.
+    fn resolve(&mut self, live: Option<Live>, desk: &mut Desk<'_>)
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        if self.from.is_some() || self.limit.is_none() && !self.is_served {
+            return;
+        }
+        let was_back = matches!(self.start, Start::LiveBack(_));
+        self.start = span::normalize(self.start, live, desk.shard, desk.number, desk.now);
+        if was_back && matches!(self.start, Start::Time(_)) {
+            // Some that came already may be from before that.
+            'sift: for _ in 0..self.ready.len() {
+                let Some(group) = self.ready.pop_front() else { break };
+                self.file(group, desk);
+            }
+        }
+        let from = match self.start {
+            Start::Key(key) => Some(key),
+            Start::Time(t) => match self.limit {
+                Some(limit) if t >= limit => self.latest(t, limit, live),
+                _ => self.holder(t),
+            },
+            Start::LiveBack(_) => match self.begun {
+                Some(begun) => Some(begun),
+                None => if self.is_probed { self.limit } else { None },
+            },
+        };
+        let Some(from) = from else { return };
+        self.from = Some(from);
+        if let Some(group) = self.first.take() {
+            self.ready.push_front(group);
+        }
+    }
+
+    /// The key to start at for a time that no group from the limit on is there to hold.
+    fn latest(&self, t: u64, limit: u64, live: Option<Live>) -> Option<u64> {
+        let is_live_after = match self.end {
+            End::Before(cap) => !self.is_served && cap > limit,
+            End::Latest => !self.is_served,
+            End::BeforeLatest => true,
+        };
+        if is_live_after || limit == 0 {
+            // Later groups hold it, and those aren't of this span.
+            return Some(limit);
+        }
+        match live {
+            // The latest group holds all times from its key on.
+            Some(live) if t >= live.key => Some(live.key.min(limit)),
+            _ => Some(self.holder(t)?.min(limit)),
+        }
+    }
+
+    /// The key to start at for a time, if what came says so.
+    fn holder(&self, t: u64) -> Option<u64> {
+        let Some(group) = &self.first else { return if self.is_probed { Some(t) } else { None } };
+        let key = group.key();
+        if let State::Complete { end_ts: Some(end) } = group.state() {
+            // Nothing exists from there up to its end.
+            return Some(if end > t { key } else { end.max(key.saturating_add(1)) });
+        }
+        // Nor any other between it and the time.
+        if self.is_probed || self.ledger.is_done(key.saturating_add(1), t.saturating_add(1)) { Some(key) } else { None }
+    }
+
+    /// Whether this group may go now. Those of a fetch go in its order, and a reader takes them as they come.
+    fn is_next(&self, key: u64) -> bool {
+        if !self.is_served {
+            return true;
+        }
+        let (Some(from), Some(limit)) = (self.from, self.limit) else { return false };
+        match self.order {
+            Order::Ascending => self.ledger.is_done(from, key),
+            Order::Descending => self.ledger.is_done(key.saturating_add(1), limit),
+        }
+    }
+
+    fn next_ready(&mut self, desk: &mut Desk<'_>) -> Option<Group>
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
+        ensures fresh { (group : _) → result ≡ Some group → specs.Fresh group.key self.old.ledger self.new.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        if self.limit.is_none() {
+            return None;
+        }
+        'ready: for _ in 0..self.ready.len() {
+            let group = self.ready.pop_front()?;
+            if !self.is_next(group.key()) {
+                self.ready.push_back(group);
+                continue;
+            }
+            if self.wants(group.key()) && self.ledger.take(group.key()) {
+                return Some(group);
+            }
+            group.release(desk.slab);
+        }
+        None
+    }
+
+    fn next_held(&mut self, desk: &mut Desk<'_>) -> Option<Group>
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
+        ensures fresh { (group : _) → result ≡ Some group → specs.Fresh group.key self.old.ledger self.new.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        if self.limit.is_none() {
+            return None;
+        }
+        'plan: for _ in 0..self.plan.len() {
+            let key = self.plan.pop_front()?;
+            if !self.wants(key) || self.ledger.has(key) {
+                continue;
+            }
+            if !self.is_next(key) {
+                self.plan.push_back(key);
+                continue;
+            }
+            // If it is gone by now, then it isn't marked, and is asked for again.
+            let Some(group) = desk.shard.group(desk.number, key) else { continue };
+            let Some(group) = group.share(desk.slab) else { continue };
+            if self.ledger.take(group.key()) {
+                return Some(group);
+            }
+            group.release(desk.slab);
+        }
+        None
+    }
+
+    /// Nothing more comes of what it asked for.
+    fn settle(&mut self, desk: &mut Desk<'_>)
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        self.is_probed = true;
+        let reached = self.reached.take();
+        let is_refused = std::mem::take(&mut self.is_refused);
+        let spilled = self.spilled.take();
+        if let Start::Time(t) = self.start {
+            if self.stale.iter().any(|key| *key <= t) {
+                // That one may hold the time.
+                self.is_probed = false;
+            }
+        }
+        'asked: for it in std::mem::take(&mut self.asked) {
+            if !is_refused && !it.is_whole {
+                // It only knows now what others fetch.
+                self.is_probed = false;
+                continue;
+            }
+            let from = match (it.from, self.begun) {
+                (Some(from), _) | (None, Some(from)) => from,
+                (None, None) => continue,
+            };
+            // The live track brings those from there on.
+            let limit = if it.is_early && !self.is_served { self.limit.unwrap_or(0) } else { u64::MAX };
+            if is_refused {
+                let to = it.to.min(limit);
+                self.lost.push(Lost { start: from, end: to, reason: Reason::Refused });
+                self.fall_back(from, to, desk);
+                continue;
+            }
+            let to = match reached {
+                Some(reached) if reached < it.to => {
+                    if self.short == Some(reached) && it.to < u64::MAX {
+                        // It said so twice, so the rest is out of reach. There may be some all the same.
+                        self.lost.push(Lost { start: reached.max(from), end: it.to.min(limit), reason: Reason::Gone });
+                        it.to
+                    } else {
+                        self.short = Some(reached);
+                        // Nor does it say what holds a time after that.
+                        self.is_probed = false;
+                        reached
+                    }
+                }
+                None if it.to == u64::MAX => from,
+                _ => it.to,
+            };
+            let to = to.min(limit);
+            // It asks for what it had no room for again.
+            match (spilled, self.order) {
+                (None, _) => self.mark(from, to),
+                (Some(spilled), Order::Ascending) => self.mark(from, to.min(spilled)),
+                (Some(spilled), Order::Descending) => self.mark(from.max(spilled.saturating_add(1)), to),
+            }
+        }
+        self.stale.clear();
+    }
+
+    /// It is done with these keys, but for what it has yet to hand over or to say.
+    fn mark(&mut self, from: u64, to: u64)
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        // Of what is before its start it lets go, but it may start further back later.
+        let mut from = match (self.from, &self.first) {
+            (Some(start), _) => from.max(start),
+            (None, Some(group)) => from.max(group.key()),
+            (None, None) => from,
+        };
+        'held: for _ in 0..=self.ready.len().saturating_add(self.lost.len()).saturating_add(self.stale.len()) {
+            let Some((start, end)) = self.held(from, to) else { break };
+            self.ledger.mark(from, start);
+            from = end;
+        }
+        self.ledger.mark(from, to);
+    }
+
+    /// The first of these keys that it has to hand over or to say something of, and where that ends.
+    fn held(&self, from: u64, to: u64) -> Option<(u64, u64)> {
+        let mut found = None;
+        if let Some(group) = &self.first {
+            found = nearer(found, group.key(), group.key().saturating_add(1), from, to);
+        }
+        for group in self.ready.iter() {
+            found = nearer(found, group.key(), group.key().saturating_add(1), from, to);
+        }
+        for it in self.lost.iter() {
+            found = nearer(found, it.start, it.end, from, to);
+        }
+        for key in self.stale.iter() {
+            found = nearer(found, *key, key.saturating_add(1), from, to);
+        }
+        found
+    }
+
+    /// Has the reader get what the cache has of these, though upstream might have had more of it.
+    fn fall_back(&mut self, from: u64, to: u64, desk: &mut Desk<'_>)
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        let mut key = from;
+        'pieces: for _ in 0..MAX_PIECES {
+            if key >= to {
+                return;
+            }
+            key = match clip::piece(desk.shard, desk.number, key, to, false, desk.now, desk.slab) {
+                Piece::Held { to } => {
+                    self.plan.push_back(key);
+                    to
+                }
+                Piece::Nothing { to } => {
+                    self.ledger.mark(key, to);
+                    to
+                }
+                Piece::Ask { to } => to,
+            };
+        }
+    }
+
+    /// The next keys that it wanted and that nobody brings.
+    fn next_lost(&mut self) -> Option<Lost>
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        let limit = self.limit?;
+        let from = self.from?;
+        'lost: for _ in 0..self.lost.len() {
+            let it = self.lost.pop()?;
+            let mut found = self.ledger.gap(it.start.max(from), it.end.min(limit));
+            'aside: for (start, end) in self.aside.iter() {
+                if found.is_none() {
+                    found = self.ledger.gap(it.start.max(*start), it.end.min(*end));
+                }
+            }
+            if let Some((start, end)) = found {
+                self.lost.push(it);
+                return Some(Lost { start, end, reason: it.reason });
+            }
+        }
+        None
+    }
+
+    /// Looks what the cache has of what is left, and asks for the rest.
+    fn ask(&mut self, live: Option<Live>, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Step
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
+        ensures done { result ≡ types.past-Step.Done → specs.Through self.new }
+        ensures none { (group : _) → result ≢ types.past-Step.Group group }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        if self.limit.is_none() && self.is_early {
+            return Step::Waiting;
+        }
+        self.plan.clear();
+        let limit = match (self.limit, self.end) {
+            (Some(limit), _) | (None, End::Before(limit)) => limit,
+            _ => u64::MAX,
+        };
+        let from = match (self.from, self.start) {
+            (Some(from), _) | (None, Start::Key(from)) => from,
+            (None, Start::Time(t)) => match clip::begin(desk.shard, desk.number, t, limit, desk.now, desk.slab) {
+                Begin::At(key) => key,
+                Begin::Nowhere => limit,
+                Begin::Ask { to } => {
+                    let to = self.until(t, to);
+                    self.send(self.start, Some(t), to, coalescer);
+                    return Step::Waiting;
+                }
+            },
+            (None, Start::LiveBack(_)) => {
+                self.send(self.start, None, limit, coalescer);
+                return Step::Waiting;
+            }
+        };
+        if self.from.is_none() {
+            self.from = Some(from);
+        }
+        let mut limit = limit;
+        if self.is_served && self.limit.is_none() {
+            // Only what is after all that the cache has says where it ends, and until that is known nothing that comes counts. So
+            // that goes first, however much there is to ask for before it.
+            match (self.tail(from, limit, desk), self.end) {
+                (Some(tail), _) => {
+                    if !self.send(Start::Key(tail), Some(tail), limit, coalescer) {
+                        return self.after();
+                    }
+                    limit = tail;
+                }
+                (None, End::Before(cap)) => {
+                    // The cache knows all from its last group up to there.
+                    self.limit = Some(cap);
+                    return Step::Again;
+                }
+                (None, _) => {}
+            }
+        }
+        let mut left = MAX_PIECES;
+        if self.is_served && self.order == Order::Descending {
+            self.descend(from, limit, &mut left, coalescer, desk);
+            return self.after();
+        }
+        if !self.walk(from, limit, &mut left, coalescer, desk) {
+            return self.after();
+        }
+        'aside: for _ in 0..self.aside.len() {
+            let Some((start, end)) = self.aside.last().copied() else { break };
+            if !self.walk(start, end, &mut left, coalescer, desk) || !self.ledger.is_done(start, end) {
+                break;
+            }
+            self.aside.pop();
+        }
+        self.after()
+    }
+
+    fn after(&mut self) -> Step
+        ensures same { self.new.ledger ≡ self.old.ledger }
+        ensures none { (group : _) → result ≢ types.past-Step.Group group }
+        ensures done { result ≡ types.past-Step.Done → specs.Through self.new }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        if self.is_served && !self.is_said && self.from.is_some() && self.limit.is_some() {
+            return Step::Again;
+        }
+        if self.limit.is_some() && (!self.empty.is_empty() || self.plan.iter().any(|key| self.is_next(*key))) {
+            return Step::Again;
+        }
+        let (Some(from), Some(limit)) = (self.from, self.limit) else { return Step::Waiting };
+        if self.aside.is_empty() && self.ledger.is_done(from, limit) {
+            return Step::Done;
+        }
+        if self.asked.is_empty() { Step::Again } else { Step::Waiting }
+    }
+
+    /// Where the keys before `to` begin that are to be asked for and come after all that the cache has.
+    fn tail(&self, from: u64, to: u64, desk: &mut Desk<'_>) -> Option<u64> {
+        let mut key = desk.shard.below(desk.number, to).unwrap_or(0).max(from);
+        'pieces: for _ in 0..MAX_PIECES {
+            let (start, end) = self.ledger.gap(key, to)?;
+            key = match clip::piece(desk.shard, desk.number, start, end, true, desk.now, desk.slab) {
+                Piece::Held { to } | Piece::Nothing { to } => to,
+                Piece::Ask { .. } => return Some(start),
+            };
+        }
+        None
+    }
+
+    /// The first key from `from` on that it is done with, or `to`.
+    fn until(&self, from: u64, to: u64) -> u64 {
+        match self.ledger.gap(from, to) {
+            Some((start, end)) if start == from => end,
+            _ => to,
+        }
+    }
+
+    /// One span, piece by piece. False if it has to stop here for now.
+    fn walk(
+        &mut self,
+        from: u64,
+        to: u64,
+        left: &mut usize,
+        coalescer: &mut Coalescer,
+        desk: &mut Desk<'_>,
+    ) -> bool
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        let mut from = from;
+        // Where the keys begin that the cache knows to be empty.
+        let mut empty = None;
+        'pieces: for _ in 0..*left {
+            let Some((start, end)) = self.ledger.gap(from, to) else {
+                self.pass(empty, from.min(to));
+                return true;
+            };
+            *left = left.saturating_sub(1);
+            if start > from {
+                self.pass(empty, from);
+                empty = None;
+            }
+            from = match clip::piece(desk.shard, desk.number, start, end, true, desk.now, desk.slab) {
+                Piece::Held { to } => {
+                    // What the group says of the one before it goes with it.
+                    let floor = desk.shard.group(desk.number, start).map_or(start, |it| it.prev().floor(start));
+                    self.pass(empty, floor);
+                    empty = None;
+                    self.ledger.mark(start + 1, to);
+                    match self.order {
+                        Order::Ascending => self.plan.push_back(start),
+                        Order::Descending => self.plan.push_front(start),
+                    }
+                    to
+                }
+                Piece::Nothing { to } => {
+                    self.ledger.mark(start, to);
+                    empty = Some(empty.unwrap_or(start));
+                    to
+                }
+                Piece::Ask { to } => {
+                    self.pass(empty, start);
+                    empty = None;
+                    if !self.send(Start::Key(start), Some(start), to, coalescer) {
+                        return false;
+                    }
+                    to
+                }
+            };
+        }
+        self.pass(empty, from);
+        false
+    }
+
+    /// The same from its end on, for a peer that wants the last group first and gets none before that.
+    fn descend(&mut self, from: u64, to: u64, left: &mut usize, coalescer: &mut Coalescer, desk: &mut Desk<'_>)
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        let limit = to;
+        let mut to = to;
+        // What nobody was asked for yet, which one fetch can bring.
+        let mut asking: Option<(u64, u64)> = None;
+        'parts: for _ in 0..*left {
+            to = self.ledger.back(to);
+            if from >= to || *left == 0 {
+                break;
+            }
+            // The cache knows of no group between this and `to`.
+            let start = desk.shard.below(desk.number, to).unwrap_or(0).max(from);
+            let mut key = start;
+            let mut asked = None;
+            'pieces: for _ in 0..*left {
+                let Some((first, end)) = self.ledger.gap(key, to) else { break };
+                *left = left.saturating_sub(1);
+                key = match clip::piece(desk.shard, desk.number, first, end, true, desk.now, desk.slab) {
+                    Piece::Held { to } => {
+                        self.ledger.mark(first + 1, to);
+                        self.plan.push_back(first);
+                        to
+                    }
+                    Piece::Nothing { to } => {
+                        self.ledger.mark(first, to);
+                        // A group that comes says itself what is before it.
+                        let next = if to < limit { desk.shard.group(desk.number, to) } else { None };
+                        self.pass(Some(first), next.map_or(to, |it| it.prev().floor(to)));
+                        to
+                    }
+                    Piece::Ask { to } => {
+                        asked = Some((first, to));
+                        to
+                    }
+                };
+            }
+            asking = match (asked, asking) {
+                (Some(low), Some(high)) if low.1 == high.0 => Some((low.0, high.1)),
+                (Some(low), Some(high)) => {
+                    if !self.send(Start::Key(high.0), Some(high.0), high.1, coalescer) {
+                        return;
+                    }
+                    Some(low)
+                }
+                (low, None) => low,
+                (None, high) => high,
+            };
+            to = start;
+        }
+        if let Some((start, end)) = asking {
+            self.send(Start::Key(start), Some(start), end, coalescer);
+        }
+    }
+
+    /// Has the peer know that there is nothing from `start` up to `end`.
+    fn pass(&mut self, start: Option<u64>, end: u64)
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        let Some(start) = start else { return };
+        if self.is_served && start < end {
+            self.empty.push_back((start, end));
+        }
+    }
+
+    /// Asks for the groups from `from` on and before `to`. False if it has to ask again.
+    fn send(&mut self, from: Start, key: Option<u64>, to: u64, coalescer: &mut Coalescer) -> bool
+        ensures { self.new.ledger ≡ self.old.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        let end = match self.end {
+            tail @ (End::Latest | End::BeforeLatest) if to == u64::MAX => tail,
+            _ => End::Before(to),
+        };
+        let span = Span { from, end, order: self.order };
+        let is_whole = if self.is_locating {
+            coalescer.probe(self.waiter, span, self.priority);
+            false
+        } else {
+            coalescer.ask(self.waiter, span, self.priority)
+        };
+        if self.limit.is_none() && is_whole {
+            self.is_early = true;
+        }
+        self.asked.push(Asked { from: key, to, is_whole, is_early: self.limit.is_none() });
+        if self.is_served && self.limit.is_none() {
+            // It may share one that was answered before.
+            self.learn(coalescer.edge(self.waiter));
+        }
+        is_whole
+    }
+
+    /// Lets go of all.
+    pub fn close(self, coalescer: &mut Coalescer, desk: &mut Desk<'_>) {
+        coalescer.leave(self.waiter);
+        let Past {
+            waiter: _,
+            order: _,
+            priority: _,
+            start: _,
+            from: _,
+            limit: _,
+            end: _,
+            aside: _,
+            ledger: _,
+            asked: _,
+            lost: _,
+            reached: _,
+            short: _,
+            is_served: _,
+            is_locating: _,
+            is_said: _,
+            begun: _,
+            is_refused: _,
+            is_early: _,
+            is_probed: _,
+            first,
+            mut ready,
+            stale: _,
+            again: _,
+            spilled: _,
+            wider: _,
+            plan: _,
+            empty: _,
+        } = self;
+        if let Some(group) = first {
+            group.release(desk.slab);
+        }
+        'ready: while let Some(group) = ready.pop_front() {
+            group.release(desk.slab);
+        }
+        ready.destroy_empty();
+    }
+}

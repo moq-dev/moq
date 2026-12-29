@@ -893,20 +893,31 @@ fn the_effective_join_is_whole_frames() {
 #[cfg(apple)]
 #[test]
 fn videotoolbox_sps_declares_the_color_space() {
-	use super::backend::test_util::{BT601_DESCRIBED, BT709_DESCRIBED, declared_color};
+	use super::backend::test_util::{BT601_DESCRIBED, BT709_DESCRIBED, Described, declared_color};
+	use crate::color::Range;
 
-	for (size, described) in [
-		(Size::new(640, 480), BT601_DESCRIBED),
-		(Size::new(1920, 1080), BT709_DESCRIBED),
+	for (size, color, described) in [
+		(Size::new(640, 480), None, BT601_DESCRIBED),
+		(Size::new(1920, 1080), None, BT709_DESCRIBED),
+		// The upload's CoreVideo pixel format determines the range flag.
+		(
+			Size::new(320, 240),
+			Some(Color::BT709.with_range(Range::Full)),
+			Described {
+				full_range: true,
+				..BT709_DESCRIBED
+			},
+		),
 	] {
 		let config = Config {
 			backend: Backend::Named("videotoolbox".into()),
+			color,
 			..Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let mut encoder = Encoder::new(&config).expect("videotoolbox is available on macOS");
 
 		let rgba = [255u8, 0, 0, 255].repeat(size.pixels() as usize);
-		let surface = crate::frame::Surface::rgba(&rgba, size).unwrap();
+		let surface = Surface::I420(I420::from_rgba(&rgba, size.width * 4, size, config.resolved_color()).unwrap());
 		encoder.cut().unwrap();
 		let frames = encoder
 			.encode_all(&Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), surface))
@@ -918,7 +929,7 @@ fn videotoolbox_sps_declares_the_color_space() {
 }
 
 /// A transcode takes the space from the source's SPS, not from either size.
-/// The decoder (openh264, which reports none) labels its pictures with the
+/// The software decoder, which reports none, labels its pictures with the
 /// signalled space, even where the source's size would guess another: they
 /// convert back to the red they started as. A rung whose size guesses a
 /// different space re-signals the source's, or refuses to mislabel it,

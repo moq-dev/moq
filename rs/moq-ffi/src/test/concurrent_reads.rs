@@ -217,12 +217,15 @@ fn broadcast_close_allows_inline_reader_reentry() {
 
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("data".into(), None).unwrap();
-	let reader = track.consume(None).unwrap();
+	let reader = track.consume_ordered(None).unwrap();
 	let callback = broadcast.clone();
 	let (done, resumed) = std::sync::mpsc::channel();
 	let inline = Arc::new(Inline(std::sync::Mutex::new(Box::pin(async move {
 		assert!(reader.read_frame().await.is_err());
-		assert!(callback.state.try_lock().is_ok(), "broadcast locked during reader wake");
+		assert!(
+			callback.owner.state.try_lock().is_ok(),
+			"broadcast locked during reader wake"
+		);
 		assert!(matches!(callback.consume(), Err(MoqError::Closed)));
 		callback.close().unwrap();
 		done.send(std::thread::current().id()).unwrap();
@@ -308,14 +311,14 @@ async fn raw_track_concurrent_reads_take_every_group_once() {
 		.unwrap();
 	// No age limit, so a group nobody has read yet is never skipped for a newer one.
 	let consumer = track
-		.consume(Some(MoqSubscription {
+		.consume_ordered(Some(MoqSubscription {
 			delay: MoqDelay { min: None, max: None },
 			..moq_subscription_defaults()
 		}))
 		.unwrap();
 
 	// Each reader returns the group starts it took: a frame's payload names its group.
-	let frames = |consumer: Arc<MoqTrackConsumer>| {
+	let frames = |consumer: Arc<MoqOrderedTrackConsumer>| {
 		tokio::spawn(async move {
 			let mut taken = Vec::new();
 			while let Some(frame) = consumer.read_frame().await.unwrap() {
@@ -324,7 +327,7 @@ async fn raw_track_concurrent_reads_take_every_group_once() {
 			taken
 		})
 	};
-	let groups = |consumer: Arc<MoqTrackConsumer>| {
+	let groups = |consumer: Arc<MoqOrderedTrackConsumer>| {
 		tokio::spawn(async move {
 			let mut taken = Vec::new();
 			while let Some(group) = consumer.next_group().await.unwrap() {

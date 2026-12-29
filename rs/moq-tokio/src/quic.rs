@@ -10,6 +10,7 @@
 //! Not every backend honors every knob, see the field docs.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cli::Duration as CliDuration;
@@ -39,25 +40,101 @@ impl Metrics {
 	}
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub mod driver;
-#[cfg(not(feature = "test-support"))]
+#[cfg(not(feature = "_test"))]
 #[expect(
 	dead_code,
 	unused_imports,
-	reason = "parts serve only the tests the `test-support` feature publishes it for"
+	reason = "parts serve only the tests the `_test` feature publishes it for"
 )]
 pub(crate) mod driver;
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub mod web;
-#[cfg(not(feature = "test-support"))]
+#[cfg(not(feature = "_test"))]
 #[expect(
 	dead_code,
 	unused_imports,
-	reason = "parts serve only the tests the `test-support` feature publishes it for"
+	reason = "parts serve only the tests the `_test` feature publishes it for"
 )]
 pub(crate) mod web;
+
+pub use kuic::{CidGenerator, ConnectionId, RandomConnectionIdGenerator};
+pub use kuic_sock::shard::Shard;
+
+/// Builds the connection ID generator each QUIC endpoint of a listener issues its IDs from
+/// (`listen::Config::cids`).
+///
+/// Called once per endpoint with its worker index (0 for a single-socket listener) and, for a
+/// member of a reuseport group this process bound or adopted, the [`Shard`] its IDs must name for
+/// the group's steering filter to deliver their packets back to it. To observe every issued ID
+/// without encoding the shard twice, wrap a [`RandomConnectionIdGenerator`] configured with
+/// [`set_shard(shard.index(), shard.count(), shard.handoff())`](RandomConnectionIdGenerator::set_shard).
+/// Delegate [`CidGenerator::validate`] too, so a live neighbor's IDs never draw a reset.
+#[derive(Clone)]
+pub struct Cids {
+	build: Arc<dyn Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator> + Send + Sync>,
+	shared: bool,
+}
+
+/// A custom generator cannot be shared by a reuseport group unless it encodes each endpoint's
+/// shard. Use [`Cids::new`] for a callback that receives the shard, or use the conversion only
+/// for a single-socket listener.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CidsError {
+	/// A shared generator was used where each reuseport worker needs a shard-specific generator.
+	#[error("a shared connection ID generator cannot serve a sharded listener")]
+	SharedWithShard,
+}
+
+impl Cids {
+	/// Call `build` for each endpoint's generator.
+	pub fn new(build: impl Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator> + Send + Sync + 'static) -> Self {
+		Self {
+			build: Arc::new(build),
+			shared: false,
+		}
+	}
+
+	/// The generator for worker `worker`, a member of `shard` when the group is steered by shard.
+	pub fn build(&self, worker: u16, shard: Option<Shard>) -> Result<Arc<dyn CidGenerator>, CidsError> {
+		if self.shared && shard.as_ref().is_some_and(|shard| shard.count() > 1) {
+			return Err(CidsError::SharedWithShard);
+		}
+		Ok((self.build)(worker, shard))
+	}
+
+	/// Whether every endpoint gets the same generator.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn shared(&self) -> bool {
+		self.shared
+	}
+}
+
+/// Every endpoint shares the one generator. This is valid for a single socket, where no shard
+/// encoding is needed. Sharded listeners reject it when they build their workers.
+impl From<Arc<dyn CidGenerator>> for Cids {
+	fn from(generator: Arc<dyn CidGenerator>) -> Self {
+		Self {
+			build: Arc::new(move |_, _| generator.clone()),
+			shared: true,
+		}
+	}
+}
+
+impl PartialEq for Cids {
+	fn eq(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.build, &other.build) && self.shared == other.shared
+	}
+}
+
+impl std::fmt::Debug for Cids {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("Cids")
+	}
+}
 
 /// The routable server ID a QUIC-LB load balancer encodes into connection IDs.
 ///
@@ -140,8 +217,8 @@ pub enum CongestionControl {
 	///
 	/// The controller gets the built-in ones' per-packet inputs, with two limits: moq-tokio
 	/// never enables peer receive timestamps, so [`kongest::Acked::received`] is always `None`,
-	/// and kongest's probe hooks (`Controller::paces_probe`, `on_probe_target`) stay behind its
-	/// `lab` feature, so the controller can't size native bandwidth probes.
+	/// and kongest's probe hook (`Controller::probe_clusters`) stays behind its `lab`
+	/// feature, so the controller can't size native bandwidth probes.
 	#[serde(skip)]
 	Custom(std::sync::Arc<dyn kongest::Factory + Send + Sync>),
 }
@@ -336,7 +413,7 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_QMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The `--quic-*` transport section, applied to dialed and accepted connections alike.
-#[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
@@ -363,6 +440,7 @@ pub struct Config {
 		long = "quic-gso",
 		env = "MOQ_QUIC_GSO",
 		setting = "quic.gso",
+		value_name = "BOOL",
 		default_missing = "true",
 		num_args = 0..=1,
 		require_equals = true,
@@ -422,6 +500,7 @@ pub struct Config {
 		long = "quic-mtu-discovery",
 		env = "MOQ_QUIC_MTU_DISCOVERY",
 		setting = "quic.mtu_discovery",
+		value_name = "BOOL",
 		default_missing = "true",
 		num_args = 0..=1,
 		require_equals = true,
@@ -518,7 +597,7 @@ pub struct Config {
 
 /// The hidden `--client-quic-*` / `--server-quic-*` spellings (and their env
 /// vars), from when the endpoint config was split by role.
-#[derive(Clone, Debug, Default, usage_rs::Args)]
+#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub(crate) struct Legacy {
 	#[usage(
@@ -543,6 +622,7 @@ pub(crate) struct Legacy {
 		name = "client-quic-gso",
 		long = "client-quic-gso",
 		env = "MOQ_CLIENT_QUIC_GSO",
+		value_name = "BOOL",
 		default_missing = "true",
 		num_args = 0..=1,
 		require_equals = true,
@@ -554,6 +634,7 @@ pub(crate) struct Legacy {
 		name = "server-quic-gso",
 		long = "server-quic-gso",
 		env = "MOQ_SERVER_QUIC_GSO",
+		value_name = "BOOL",
 		default_missing = "true",
 		num_args = 0..=1,
 		require_equals = true,
@@ -605,6 +686,7 @@ pub(crate) struct Legacy {
 		name = "client-quic-mtu-discovery",
 		long = "client-quic-mtu-discovery",
 		env = "MOQ_CLIENT_QUIC_MTU_DISCOVERY",
+		value_name = "BOOL",
 		default_missing = "true",
 		num_args = 0..=1,
 		require_equals = true,
@@ -616,6 +698,7 @@ pub(crate) struct Legacy {
 		name = "server-quic-mtu-discovery",
 		long = "server-quic-mtu-discovery",
 		env = "MOQ_SERVER_QUIC_MTU_DISCOVERY",
+		value_name = "BOOL",
 		default_missing = "true",
 		num_args = 0..=1,
 		require_equals = true,

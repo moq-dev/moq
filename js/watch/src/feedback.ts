@@ -14,6 +14,13 @@ export type Received = Partial<Record<Counter, number>> & {
 	arrival?: { timestamp: number; wall: number };
 };
 
+/** Local audio correction counters kept with a rendition tally, outside the wire feedback report. @internal */
+export type Correction = {
+	skips: number;
+	trimmedMs: number;
+	acceleratedMs: number;
+};
+
 /** One rendition a decoder read: its ID in the catalog of the broadcast at `path`. */
 export interface Key {
 	/** The catalog broadcast, which a feedback report is published for. */
@@ -34,7 +41,7 @@ const MAX_BROADCASTS = 4;
 const MAX_RENDITIONS = 1024;
 
 // The stall in progress, an object of its own so an older stall ending cannot clear a newer one.
-type Entry = { received: Received; stalling?: { start: Instant } };
+type Entry = { received: Received; correction: Correction; stalling?: { start: Instant } };
 
 /**
  * Cumulative counters per rendition, for each catalog broadcast a decoder read. The decoder counts
@@ -55,7 +62,7 @@ export class Tally {
 		}
 		let entry = renditions.get(key.id);
 		if (!entry) {
-			entry = { received: {} };
+			entry = { received: {}, correction: { skips: 0, trimmedMs: 0, acceleratedMs: 0 } };
 			renditions.set(key.id, entry);
 			if (renditions.size > MAX_RENDITIONS) {
 				const oldest = renditions.keys().next().value;
@@ -70,6 +77,14 @@ export class Tally {
 		const received = this.#entry(key).received;
 		for (const [counter, n] of Object.entries(counts) as [Counter, number][]) {
 			if (n !== 0) received[counter] = (received[counter] ?? 0) + n;
+		}
+	}
+
+	/** Add local audio correction counters without putting them in the wire feedback report. @internal */
+	correction(key: Key, counts: Partial<Correction>): void {
+		const correction = this.#entry(key).correction;
+		for (const [counter, n] of Object.entries(counts) as [keyof Correction, number][]) {
+			if (n !== 0) correction[counter] += n;
 		}
 	}
 
@@ -112,6 +127,13 @@ export class Tally {
 			report.push([id, received]);
 		}
 		return Object.fromEntries(report);
+	}
+
+	/** What local audio correction counters were accumulated for each rendition. @internal */
+	corrections(path: Moq.Path.Valid): Record<string, Correction> {
+		return Object.fromEntries(
+			[...(this.#broadcasts.get(path) ?? [])].map(([id, entry]) => [id, { ...entry.correction }]),
+		);
 	}
 }
 

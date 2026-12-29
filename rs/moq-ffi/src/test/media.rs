@@ -76,7 +76,7 @@ async fn whole_media_frames_require_the_callers_timestamp() {
 			payload: b"opus frame".to_vec(),
 			timestamp: MoqTimestamp::unscaled(0)
 		}),
-		Err(MoqError::Codec { .. })
+		Err(MoqError::Invalid { .. })
 	));
 	media
 		.write_frame(MoqFrame {
@@ -106,7 +106,7 @@ async fn audio_groups_close_at_one_hundred_milliseconds() {
 	let track = broadcast
 		.consume()
 		.unwrap()
-		.subscribe_track(
+		.subscribe_track_ordered(
 			"mic".into(),
 			Some(MoqSubscription {
 				delay: MoqDelay { min: None, max: None },
@@ -132,7 +132,7 @@ async fn audio_groups_close_at_one_hundred_milliseconds() {
 		if cut {
 			media.cut().unwrap();
 		}
-		let group = kio::clock::timeout(TIMEOUT, track.recv_group())
+		let group = kio::clock::timeout(TIMEOUT, track.next_group())
 			.await
 			.expect("timed out waiting for a group")
 			.unwrap()
@@ -150,6 +150,90 @@ async fn audio_groups_close_at_one_hundred_milliseconds() {
 	}
 	media.finish().unwrap();
 	broadcast.close().unwrap();
+}
+
+#[tokio::test]
+async fn catalog_separates_standard_sections_from_application_json() {
+	use hang::catalog::{BinaryConfig, Echo, Include, Mode, Stats, TextConfig, TextFormat, ThumbnailConfig};
+	use moq_net::path::Relative;
+
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = broadcast.publish_track("status".into(), Some(timed_info())).unwrap();
+	let _status = MoqJsonSnapshotProducer::new(&broadcast, &track, MoqJsonSnapshotConfig { deltas: false }).unwrap();
+	let track = broadcast.publish_track("events".into(), Some(timed_info())).unwrap();
+	let _events = MoqJsonStreamProducer::new(&broadcast, &track).unwrap();
+	let producer = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+	producer.set_section("app".into(), r#"{"id":42}"#.into()).unwrap();
+	broadcast
+		.with_state(|state| {
+			let mut catalog = state.catalog.modify(None)?;
+			catalog.text.insert("cc", TextConfig::new(TextFormat::Vtt))?;
+			catalog
+				.thumbnail
+				.insert("poster", ThumbnailConfig::new("image/png", 320, 180))?;
+			catalog.binary.insert("data", BinaryConfig::new(Mode::Stream))?;
+			catalog.stats = Some(Stats::new("metrics"));
+			catalog.echo = Some(Echo::new(Relative::new("feedback").unwrap()));
+			catalog
+				.include
+				.insert("alt".into(), Include::new(Relative::new("alternate").unwrap()));
+			catalog.commit()?;
+			Ok(())
+		})
+		.unwrap();
+
+	let reader = MoqMediaCatalogConsumer::subscribe(&broadcast.consume().unwrap(), Duration::ZERO)
+		.await
+		.unwrap();
+	let catalog = reader.next().await.unwrap().unwrap();
+	assert_eq!(catalog.sections, [("app".into(), r#"{"id":42}"#.into())].into());
+	let standard = catalog.standard_sections;
+	let wire = serde_json::to_value(published_catalog(&broadcast)).unwrap();
+	let keys = [
+		"text",
+		"thumbnail",
+		"sync",
+		"json",
+		"binary",
+		"stats",
+		"echo",
+		"include",
+	];
+	assert_eq!(standard.len(), keys.len());
+	for key in keys {
+		assert_eq!(standard[key], wire[key].to_string(), "{key}");
+	}
+	let json: serde_json::Value = serde_json::from_str(&standard["json"]).unwrap();
+	assert_eq!(json["tracks"]["status"]["mode"], "snapshot");
+	assert_eq!(json["tracks"]["events"]["mode"], "stream");
+}
+
+#[tokio::test]
+async fn republishing_audio_catalog_sections_leaves_the_clock_to_the_muxer() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let _audio = MoqMediaTrackProducer::audio(
+		&broadcast,
+		MoqMediaTarget::Named { name: None },
+		audio_init(MoqAudioFormat::opus(), opus_head()),
+	)
+	.unwrap();
+	let producer = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+	producer.set_section("app".into(), "42".into()).unwrap();
+	let reader = MoqMediaCatalogConsumer::subscribe(&broadcast.consume().unwrap(), Duration::ZERO)
+		.await
+		.unwrap();
+	let catalog = reader.next().await.unwrap().unwrap();
+	assert_eq!(catalog.audio.len(), 1);
+	let sync: hang::catalog::Timeline = serde_json::from_str(&catalog.standard_sections["sync"]).unwrap();
+	assert!(sync.clock.is_some());
+	assert_eq!(catalog.standard_sections.len(), 1);
+
+	let copy = MoqBroadcastProducer::new().unwrap();
+	let writer = MoqMediaCatalogProducer::new(copy.clone()).unwrap();
+	for (key, value) in catalog.sections {
+		writer.set_section(key, value).unwrap();
+	}
+	assert_eq!(published_catalog(&copy).ext.get("app"), Some(&serde_json::json!(42)));
 }
 
 #[tokio::test]
@@ -211,26 +295,26 @@ fn write_legacy(group: &mut moq_net::group::Producer, transport_us: u64, media_u
 async fn legacy_track() -> (
 	moq_net::broadcast::Producer,
 	moq_net::track::Producer,
-	Arc<MoqTrackConsumer>,
+	Arc<MoqOrderedTrackConsumer>,
 ) {
 	let broadcast = moq_net::broadcast::Info::new().produce();
 	let track = broadcast.create_track("audio", hang::container::track_info(0)).unwrap();
 	let consumer = MoqBroadcastConsumer::new(broadcast.consume())
-		.subscribe_track("audio".into(), None)
+		.subscribe_track_ordered("audio".into(), None)
 		.await
 		.unwrap();
 	(broadcast, track, consumer)
 }
 
-async fn recv_raw_group(track: &MoqTrackConsumer) -> Arc<MoqGroupConsumer> {
-	kio::clock::timeout(TIMEOUT, track.recv_group())
+async fn recv_raw_group(track: &MoqOrderedTrackConsumer) -> Arc<MoqGroupConsumer> {
+	kio::clock::timeout(TIMEOUT, track.next_group())
 		.await
 		.expect("timed out waiting for a group")
 		.unwrap()
 		.expect("expected a group")
 }
 
-async fn recv_media_group(track: &MoqTrackConsumer) -> Arc<MoqMediaGroupConsumer> {
+async fn recv_media_group(track: &MoqOrderedTrackConsumer) -> Arc<MoqMediaGroupConsumer> {
 	let group = recv_raw_group(track).await;
 	MoqMediaGroupConsumer::new(&group, audio_rendition(MoqContainer::Legacy)).unwrap()
 }
@@ -400,7 +484,10 @@ async fn media_track_activity_and_name() {
 		.expect("expected a catalog");
 	assert!(catalog.audio.contains_key(&track_name));
 
-	let track_consumer = broadcast_consumer.subscribe_track(track_name, None).await.unwrap();
+	let track_consumer = broadcast_consumer
+		.subscribe_track_ordered(track_name, None)
+		.await
+		.unwrap();
 	kio::clock::timeout(TIMEOUT, media.demand().unwrap().until_wanted())
 		.await
 		.expect("timed out waiting for media track to become used")

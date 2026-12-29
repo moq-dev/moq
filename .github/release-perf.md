@@ -145,7 +145,7 @@ Rerun on an x86_64 Linux host (swole's simulator fingerprints only x86_64):
 
 ```sh
 mkdir -p .tmp
-run_swole() { quest gate nix develop --command nix run --inputs-from . swole -- "$@" -- -p moq-relay --features test-support --bench session; }
+run_swole() { quest gate nix develop --command nix run --inputs-from . swole -- "$@" -- -p moq-relay --features _test --bench session; }
 run_swole list | grep 'fetch_.*lite-07' >.tmp/rows
 run_swole sim --benchmarks .tmp/rows --report .tmp/sweep.json
 ```

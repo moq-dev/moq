@@ -1,0 +1,78 @@
+//! The numbers that say why something ended. Each kind has a registry of its own, so one number can mean two things.
+
+use moq_coding::coding::DecodeError;
+
+/// What a message that we can't take costs its sender.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The session closes with this code of [`session`].
+    Session(u64),
+    /// Only the request is refused, with this code of [`request`].
+    Request(u64),
+}
+
+/// Why a session closes.
+pub mod session {
+    pub const NO_ERROR: u64 = 0x0;
+    pub const INTERNAL_ERROR: u64 = 0x1;
+    pub const UNAUTHORIZED: u64 = 0x2;
+    pub const PROTOCOL_VIOLATION: u64 = 0x3;
+    pub const INVALID_REQUEST_ID: u64 = 0x4;
+    pub const DUPLICATE_TRACK_ALIAS: u64 = 0x5;
+    pub const KEY_VALUE_FORMATTING_ERROR: u64 = 0x6;
+    pub const INVALID_PATH: u64 = 0x8;
+    pub const AUTH_TOKEN_CACHE_OVERFLOW: u64 = 0x13;
+    pub const UNKNOWN_AUTH_TOKEN_ALIAS: u64 = 0x17;
+    pub const INVALID_AUTHORITY: u64 = 0x19;
+}
+
+/// Why a request is refused.
+pub mod request {
+    pub const INTERNAL_ERROR: u64 = 0x0;
+    pub const UNAUTHORIZED: u64 = 0x1;
+    pub const TIMEOUT: u64 = 0x2;
+    pub const NOT_SUPPORTED: u64 = 0x3;
+    pub const MALFORMED_AUTH_TOKEN: u64 = 0x4;
+    pub const EXPIRED_AUTH_TOKEN: u64 = 0x5;
+    pub const GOING_AWAY: u64 = 0x6;
+    pub const EXCESSIVE_LOAD: u64 = 0x9;
+    pub const DOES_NOT_EXIST: u64 = 0x10;
+    pub const INVALID_RANGE: u64 = 0x11;
+    pub const MALFORMED_TRACK: u64 = 0x12;
+    pub const DUPLICATE_SUBSCRIPTION: u64 = 0x19;
+    pub const UNINTERESTED: u64 = 0x20;
+    /// Only draft 18 names it.
+    pub const INVALID_JOINING_REQUEST_ID: u64 = 0x32;
+    pub const UNSUPPORTED_EXTENSION: u64 = 0x33;
+    /// Not in draft 18.
+    pub const INVALID_FILTER: u64 = 0x36;
+}
+
+/// Why a stream is reset, or its sender asked to stop.
+pub mod stream {
+    pub const INTERNAL_ERROR: u64 = 0x0;
+    pub const CANCELLED: u64 = 0x1;
+    pub const DELIVERY_TIMEOUT: u64 = 0x2;
+    pub const SESSION_CLOSED: u64 = 0x3;
+    pub const GOING_AWAY: u64 = 0x4;
+    pub const TOO_FAR_BEHIND: u64 = 0x5;
+    pub const MALFORMED_TRACK: u64 = 0x12;
+}
+
+/// Why a subscription ended, as PUBLISH_DONE says.
+pub mod done {
+    pub const INTERNAL_ERROR: u64 = 0x0;
+    pub const UNAUTHORIZED: u64 = 0x1;
+    pub const TRACK_ENDED: u64 = 0x2;
+    pub const SUBSCRIPTION_ENDED: u64 = 0x3;
+    pub const EXPIRED_AUTH_TOKEN: u64 = 0x7;
+    pub const UPDATE_FAILED: u64 = 0x8;
+    pub const MALFORMED_TRACK: u64 = 0x12;
+}
+
+impl From<DecodeError> for Fault {
+    /// A message is whole before it is read, so whatever is wrong with it breaks the protocol.
+    fn from(_: DecodeError) -> Fault {
+        Fault::Session(session::PROTOCOL_VIOLATION)
+    }
+}

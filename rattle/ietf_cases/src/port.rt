@@ -1,0 +1,170 @@
+//! One end of a connection that only exists here: what a session sends waits until the network takes it.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use moq_wire_ietf_session::{Open, Rank, Transport};
+
+/// How much a stream takes before it says that it is full. That is little, so that sessions have to wait.
+const WINDOW: usize = 200;
+
+/// What a session did to a stream.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// It opened it, both ways or to the peer alone.
+    Open { is_bidi: bool },
+    Write(Vec<u8>),
+    Finish,
+    Reset(u64),
+    Stop(u64),
+}
+
+#[derive(Drop)]
+struct Line {
+    acts: VecDeque<Act>,
+    /// How many bytes of these wait.
+    len: usize,
+    rank: Option<Rank>,
+}
+
+#[derive(Drop)]
+pub struct Port {
+    lines: BTreeMap<u64, Line>,
+    datagrams: VecDeque<Vec<u8>>,
+    closed: Option<u64>,
+    /// What the peer calls each stream, whoever opened it.
+    names: BTreeMap<u64, u64>,
+}
+
+impl Port {
+    pub fn new() -> Port {
+        Port {
+            lines: BTreeMap::new(),
+            datagrams: VecDeque::new(),
+            closed: None,
+            names: BTreeMap::new(),
+        }
+    }
+
+    fn act(&mut self, stream: u64, act: Act) {
+        if self.closed.is_some() {
+            return;
+        }
+        if !self.lines.contains_key(&stream) {
+            self.lines.insert(stream, Line { acts: VecDeque::new(), len: 0, rank: None });
+        }
+        let Some(line) = self.lines.get_mut(&stream) else { return };
+        match act {
+            Act::Write(mut bytes) => {
+                line.len = line.len.saturating_add(bytes.len());
+                if let Some(Act::Write(last)) = line.acts.back_mut() {
+                    last.append(&mut bytes);
+                    return;
+                }
+                line.acts.push_back(Act::Write(bytes));
+            }
+            Act::Reset(code) => {
+                // What it didn't send yet goes with it, but the peer has to know of the stream.
+                line.acts.retain(|it| matches!(it, Act::Open { .. } | Act::Stop(_)));
+                line.len = 0;
+                line.acts.push_back(Act::Reset(code));
+            }
+            act => line.acts.push_back(act),
+        }
+    }
+
+    /// The streams that have something to send.
+    pub fn busy(&self) -> Vec<u64> {
+        let mut busy = Vec::new();
+        for (stream, line) in self.lines.iter() {
+            if !line.acts.is_empty() {
+                busy.push(*stream);
+            }
+        }
+        busy
+    }
+
+    /// The next thing that happens to a stream, of which at most so many bytes.
+    pub fn take(&mut self, stream: u64, most: usize) -> Option<Act> {
+        let line = self.lines.get_mut(&stream)?;
+        let act = line.acts.pop_front()?;
+        let Act::Write(mut bytes) = act else { return Some(act) };
+        if most > 0 && bytes.len() > most {
+            let rest = bytes.split_off(most);
+            line.acts.push_front(Act::Write(rest));
+        }
+        line.len = line.len.saturating_sub(bytes.len());
+        Some(Act::Write(bytes))
+    }
+
+    pub fn rank_of(&self, stream: u64) -> Option<Rank> {
+        self.lines.get(&stream)?.rank
+    }
+
+    pub fn next_datagram(&mut self) -> Option<Vec<u8>> {
+        self.datagrams.pop_front()
+    }
+
+    /// The code that the session closed with.
+    pub fn closed(&self) -> Option<u64> {
+        self.closed
+    }
+
+    /// The peer calls our stream so.
+    pub fn name(&mut self, ours: u64, theirs: u64) {
+        self.names.insert(ours, theirs);
+    }
+
+    /// What the peer calls this stream, whoever opened it.
+    pub fn called(&self, stream: u64) -> Option<u64> {
+        self.names.get(&stream).copied()
+    }
+}
+
+impl Transport for Port {
+    fn open(&mut self, stream: u64, what: Open) {
+        self.act(stream, Act::Open { is_bidi: what == Open::Request });
+        if let (Open::Data(rank), Some(line)) = (what, self.lines.get_mut(&stream)) {
+            line.rank = Some(rank);
+        }
+    }
+
+    fn rank(&mut self, stream: u64, rank: Rank) {
+        if let Some(line) = self.lines.get_mut(&stream) {
+            line.rank = Some(rank);
+        }
+    }
+
+    fn write(&mut self, stream: u64, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.act(stream, Act::Write(bytes.to_vec()));
+        }
+    }
+
+    fn is_full(&self, stream: u64) -> bool {
+        self.lines.get(&stream).map_or(false, |line| line.len >= WINDOW)
+    }
+
+    fn finish(&mut self, stream: u64) {
+        self.act(stream, Act::Finish);
+    }
+
+    fn reset(&mut self, stream: u64, code: u64) {
+        self.act(stream, Act::Reset(code));
+    }
+
+    fn stop(&mut self, stream: u64, code: u64) {
+        self.act(stream, Act::Stop(code));
+    }
+
+    fn datagram(&mut self, bytes: &[u8]) {
+        if self.closed.is_none() {
+            self.datagrams.push_back(bytes.to_vec());
+        }
+    }
+
+    fn close(&mut self, code: u64) {
+        if self.closed.is_none() {
+            self.closed = Some(code);
+        }
+    }
+}

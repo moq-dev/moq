@@ -147,14 +147,18 @@ pub struct MoqAnnounceConsumer {
 
 /// An exact route on an origin, owning one broadcast.
 ///
-/// Dropping or cancelling it retracts the route, as does closing its broadcast; a broadcast
-/// handle alone does not keep it announced. It keeps its origin running after every
+/// It stays announced while any handle publishing on its broadcast is held: this one, the
+/// broadcast, its catalog, or any track producer or request handler. [Cancelling](Self::cancel)
+/// it or [closing its broadcast](MoqBroadcastProducer::close) retracts it at once, and dropping
+/// the last of those handles does too. Any of them keeps its origin running after every
 /// `MoqOriginProducer` is gone.
 #[derive(uniffi::Object)]
 pub struct MoqRoute {
-	/// The route itself, released on cancel.
-	reads: Polled<moq_net::origin::Route>,
-	/// The route's broadcast, wrapped once so every caller shares its catalog.
+	/// The route itself, released on cancel. Shared with the broadcast's owner, so another handle
+	/// publishing on it keeps the route once this one drops.
+	reads: Arc<Polled<moq_net::origin::Route>>,
+	/// The route's broadcast, wrapped once so every caller shares its catalog. Kept past a cancel,
+	/// so [`Self::broadcast`] still answers.
 	broadcast: Arc<MoqBroadcastProducer>,
 	/// The stream the route serves, fixed at creation.
 	identity: Arc<MoqIdentity>,
@@ -291,25 +295,23 @@ impl MoqOriginConsumer {
 
 /// Resolve the (publish, subscribe) origin pair backing a session.
 ///
-/// With neither side wired, both sides share ONE origin, so a broadcast announced on a session
-/// is discoverable through that same session's consumer. Wiring either side opts out of the
-/// loopback and gives the other side a fresh origin, keeping the two directions isolated.
-pub(crate) fn resolve_pair(
-	publish: Option<&Arc<MoqOriginProducer>>,
-	consume: Option<&Arc<MoqOriginProducer>>,
-) -> (Origin, Origin) {
-	if publish.is_none() && consume.is_none() {
-		// Clones of a Producer share the underlying origin, so this is one origin, not two.
-		let shared = spawn(moq_net::origin::Config::default());
-		return (shared.clone(), shared);
-	}
-
+/// Separate origins remain separate even when both are absent. Loopback only occurs when the
+/// caller explicitly selects `Shared` or supplies the same producer on both sides.
+pub(crate) fn resolve_pair(origins: &crate::session::MoqSessionOrigins) -> (Origin, Origin) {
 	let resolve = |origin: Option<&Arc<MoqOriginProducer>>| {
 		origin
 			.map(|o| o.inner().clone())
 			.unwrap_or_else(|| spawn(moq_net::origin::Config::default()))
 	};
-	(resolve(publish), resolve(consume))
+	match origins {
+		crate::session::MoqSessionOrigins::Separate { publish, consume } => {
+			(resolve(publish.as_ref()), resolve(consume.as_ref()))
+		}
+		crate::session::MoqSessionOrigins::Shared { origin } => {
+			let shared = origin.inner().clone();
+			(shared.clone(), shared)
+		}
+	}
 }
 
 #[uniffi::export]
@@ -332,8 +334,9 @@ impl MoqOriginProducer {
 	/// Visible at once unless `options.hidden`: a hidden route exists for nobody, on this
 	/// origin or its peers, until [`MoqRoute::announce`], so create it hidden to fill the
 	/// catalog first. The route serves a fresh identity, kept across withdraw and announce,
-	/// unless `options` names one. Hold the route: dropping or cancelling it retracts it, and
-	/// [`MoqBroadcastProducer::close`] ends both.
+	/// unless `options` names one. It stays announced while any handle publishing on its broadcast
+	/// is held, until [`MoqRoute::cancel`] retracts it or [`MoqBroadcastProducer::close`] ends
+	/// both.
 	pub fn route(&self, path: String, options: MoqRouteOptions) -> Result<Arc<MoqRoute>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let (options, visible) = MoqRoute::options(options)?;
@@ -444,13 +447,16 @@ impl MoqRoute {
 	/// Wrap a route created hidden, attaching the catalog track every FFI broadcast
 	/// carries, then announce it when `visible`, so a reader that finds it finds the catalog.
 	fn new(route: moq_net::origin::Route, driver: Background, visible: bool) -> Result<Self, MoqError> {
-		let broadcast = MoqBroadcastProducer::from_inner(route.broadcast().clone(), driver.clone())?;
+		let content = route.broadcast().clone();
+		let identity = MoqIdentity::wrap(route.identity());
+		let reads = Arc::new(Polled::new(route).supervised(driver.clone()));
+		let broadcast = MoqBroadcastProducer::routed(content, reads.clone(), driver.clone())?;
 		if visible {
-			route.announce()?;
+			reads.peek(|route| route.announce()).ok_or(MoqError::Cancelled)??;
 		}
 		Ok(Self {
-			identity: MoqIdentity::wrap(route.identity()),
-			reads: Polled::new(route).supervised(driver.clone()),
+			identity,
+			reads,
 			broadcast: Arc::new(broadcast),
 			driver,
 		})
@@ -520,10 +526,10 @@ impl MoqRoute {
 		self.with(|route| route.set_auth(credential))
 	}
 
-	/// Retract the route and release it here, not when the handle is.
+	/// Retract the route and release it here, however many handles still publish on its broadcast.
 	///
-	/// Terminal: later calls fail with `Cancelled`. The broadcast lives on for its other
-	/// handles until [`MoqBroadcastProducer::close`].
+	/// Terminal: later calls fail with `Cancelled`. The broadcast lives on, unannounced, for its
+	/// other handles until [`MoqBroadcastProducer::close`].
 	pub fn cancel(&self) {
 		self.reads.cancel();
 	}

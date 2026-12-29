@@ -1,0 +1,65 @@
+//! The drafts, and what sets them apart.
+
+use moq_coding::coding::Form;
+
+/// A draft of moq-transport.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Version {
+    Draft18,
+    Draft20,
+    Draft22,
+    Draft23,
+}
+
+impl Version {
+    /// The number of the draft.
+    pub fn number(self) -> u64 {
+        match self {
+            Version::Draft18 => 18,
+            Version::Draft20 => 20,
+            Version::Draft22 => 22,
+            Version::Draft23 => 23,
+        }
+    }
+
+    /// The number that stands for it on a wire that names versions, as the `Ext` of a track does.
+    pub fn code(self) -> u64 {
+        match self {
+            Version::Draft18 => 0xff00_0012,
+            Version::Draft20 => 0xff00_0014,
+            Version::Draft22 => 0xff00_0016,
+            Version::Draft23 => 0xff00_0017,
+        }
+    }
+
+    /// The draft of a [`code`](Self::code), or `None` if it is no draft that we speak.
+    pub fn from_code(code: u64) -> Option<Version> {
+        match code {
+            0xff00_0012 => Some(Version::Draft18),
+            0xff00_0014 => Some(Version::Draft20),
+            0xff00_0016 => Some(Version::Draft22),
+            0xff00_0017 => Some(Version::Draft23),
+            _ => None,
+        }
+    }
+
+    /// How a QUIC or WebTransport handshake names it.
+    pub fn alpn(self) -> &'static str {
+        match self {
+            Version::Draft18 => "moqt-18",
+            Version::Draft20 => "moqt-20",
+            Version::Draft22 => "moqt-22",
+            Version::Draft23 => "moqt-23",
+        }
+    }
+
+    /// Every integer of every draft starts with as many ones as it has more bytes.
+    pub fn form(self) -> Form {
+        Form::LeadingOnes
+    }
+
+    /// Whether it is this draft or a later one.
+    pub fn since(self, number: u64) -> bool {
+        self.number() >= number
+    }
+}

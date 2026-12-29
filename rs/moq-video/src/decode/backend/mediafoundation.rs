@@ -10,7 +10,7 @@
 //! can't be created (a GPU-less host), `open` fails. H.265 additionally needs an
 //! HEVC decoder MFT present (the inbox HEVC Video Extensions or a vendor MFT);
 //! absent that, `open` fails too. For H.264 the caller then falls back to
-//! openh264; H.265 has no software fallback, so it simply has no decoder.
+//! kodecs-h264; H.265 has no software fallback, so it simply has no decoder.
 //!
 //! Each Annex-B access unit goes in as an `IMFSample`; decoded NV12 comes back as
 //! a GPU texture, which we blit into one of our own and hand out as
@@ -120,7 +120,7 @@ impl MediaFoundation {
 		let transform = enumerate_decoder(input_subtype)?;
 
 		// A hardware (DXVA) decode needs a D3D manager; failing here (no GPU) drops
-		// us to the openh264 fallback, keeping this backend hardware-only.
+		// us to the kodecs-h264 fallback, keeping this backend hardware-only.
 		let (device, manager) = create_d3d_device()?;
 		unsafe {
 			transform

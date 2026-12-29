@@ -64,7 +64,7 @@ async fn adjacent_lifetimes_count_on() {
 		drop(live(registry, size).await);
 		drive_tick().await;
 		let bucket = read_default(&stats).await;
-		let usage = bucket.paths[PATH];
+		let usage = &bucket.paths[PATH];
 		assert_eq!((usage.publisher.bytes, usage.subscriber.bytes), (total, total));
 		assert_eq!(bucket.publisher.bytes, total);
 		assert_eq!(bucket.subscriber.bytes, total);
@@ -118,7 +118,8 @@ async fn a_live_path_keeps_its_closed_lifetimes() {
 	let after = unix_millis(kio::clock::wall());
 	for _ in 0..3 {
 		drive_tick().await;
-		let usage = read_default(&stats).await.paths[PATH];
+		let bucket = read_default(&stats).await;
+		let usage = &bucket.paths[PATH];
 		for side in [usage.publisher, usage.subscriber] {
 			assert_eq!(side.bytes, 1899, "folded once, not once per drain");
 			assert_eq!((side.subscriptions_started, side.active_subscriptions()), (2, 1));
@@ -132,13 +133,14 @@ async fn a_live_path_keeps_its_closed_lifetimes() {
 		}
 
 		let merged = aggregate.bucket(Path::empty()).next().await.unwrap().unwrap();
-		assert_eq!(merged[""].paths[PATH], usage);
+		assert_eq!(merged[""].paths[PATH], usage.clone());
 	}
 
 	// The held lifetime's own closing readout still carries the earlier one.
 	drop(held);
 	drive_tick().await;
-	let usage = read_default(&stats).await.paths[PATH];
+	let bucket = read_default(&stats).await;
+	let usage = &bucket.paths[PATH];
 	assert_eq!(usage.publisher.bytes, 1899);
 	assert_eq!(usage.publisher.active_subscriptions(), 0);
 	assert!(usage.announced.is_empty());

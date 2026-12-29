@@ -255,7 +255,7 @@ function serveSnapshot<T>(
 		effect.cleanup(() => producer.finish());
 
 		effect.run((effect) => {
-			producer.update(value(effect), Json.next(track, Moq.Time.Timestamp.now()));
+			producer.update(value(effect), Json.next(track, Moq.Time.Timestamp.fromInstant(Moq.Clock.now())));
 		});
 	});
 }
@@ -276,7 +276,7 @@ export type Consumed = {
  * Track names come from the catalog's `hang` section so a publisher that
  * renamed them still works. Missing sections leave the signals empty.
  */
-export function consume(broadcast: Watch.Broadcast): Consumed {
+export function consume(broadcast: Watch.BroadcastReader): Consumed {
 	const user = {
 		id: new Signal<string | undefined>(undefined),
 		name: new Signal<string | undefined>(undefined),
@@ -350,7 +350,7 @@ function subscribeJson<T>(
 	const consumer = new Json.Snapshot.Consumer<T>({
 		track: broadcast.track(name),
 		schema,
-		priority: PRIORITY,
+		subscription: { ranges: [{ start: { live: { min: null } }, priority: PRIORITY }] },
 		maxSize: MAX_SIZE,
 	});
 	effect.cleanup(() => consumer.close());

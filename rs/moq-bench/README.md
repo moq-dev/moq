@@ -1,7 +1,8 @@
 # moq-bench
 
-A load generator for benchmarking a remote MoQ relay, plus `moq-bench host`, a
-sampler that records what that load costs on the relay's host.
+A load generator for benchmarking a remote MoQ relay, plus `moq-bench host` (a
+sampler that records what that load costs on the relay's host) and `moq-bench replay`
+(to replay recorded workloads).
 
 ```bash
 cargo install --git https://github.com/moq-dev/moq moq-bench
@@ -19,7 +20,7 @@ For a run, `moq-bench` establishes **A** connections. Each connection:
 - publishes **B** broadcasts, each with a single track;
 - subscribes to **C** other broadcasts discovered via announcements;
 - produces **D** frames per second per track, each **E** bytes large;
-- splits frames into groups of **F** frames each.
+- splits frames into groups of **1 + F** frames each (one JSON keyframe plus **F** zeroed frames; **F = 0** sends one-frame groups).
 
 `--fanout <name>` selects a dedicated 1:N shape instead: the first connection
 publishes one broadcast at `<name>/<run>/<fanout>`, and every remaining
@@ -110,6 +111,7 @@ table (`fps = { min = 24, max = 60 }`).
 | `--fps` | D | Frames per second per track (0 = idle) |
 | `--frame-size` | E | Bytes per frame |
 | `--group-size` | F | Zeroed frames per group after the keyframe |
+| `--name` | | Broadcast prefix name (default `bench`) |
 | `--fanout` | | Publish one named broadcast and point every other connection at it |
 | `--publishers` | | Enable churn with this many publishers and use the remaining connections as viewers |
 | `--seed` | | Seed for churn placement and range sampling |
@@ -260,8 +262,8 @@ context switches summed across threads (`ctx_voluntary`, `ctx_involuntary`;
 an exited thread's contribution is retained, so the counters stay monotonic),
 plus the host's total busy CPU seconds (`host_cpu_busy`) and core count so the
 process's share of the machine is computable. `--threads` adds a per-thread
-breakdown including the core each thread last ran on, which is how to verify
-pinning once the relay grows a thread-per-core mode.
+breakdown including the core each thread last ran on, which verifies core pinning
+for the relay's thread-per-core workers (`--runtime-workers` / `--runtime-pin`).
 
 The `udp_*` fields come from the kernel's own socket accounting (a `sock_diag`
 dump, what `ss -uam` reads) for the process's UDP sockets: how many it holds

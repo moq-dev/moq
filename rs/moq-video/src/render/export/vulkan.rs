@@ -19,6 +19,7 @@ use ash::vk;
 
 use super::{err, extent, finish};
 use crate::frame::vulkan::{self, Completion, Format, Handles, Image, Memory, Slot, Timeline, ash_contract};
+use crate::render::readback::submit;
 use crate::{Error, Size, Surface};
 
 const SHADER: &str = r#"
@@ -303,8 +304,8 @@ impl Export {
 				.transpose()?;
 			Ok(acquire.into_iter().chain([encoder.finish(), release.finish()]))
 		})();
-		let submission = match commands {
-			Ok(commands) => self.queue.submit(commands),
+		let submission = match commands.and_then(|commands| submit(&self.queue, commands)) {
+			Ok(submission) => submission,
 			Err(error) => {
 				self.pool.lock().unwrap().free.push(slot);
 				return Err(error);
@@ -457,6 +458,7 @@ impl Export {
 			dimension: wgpu::TextureDimension::D2,
 			format,
 			usage,
+			texture_binding_view_dimension: None,
 			view_formats: &[],
 		};
 		let hal_descriptor = wgpu::hal::TextureDescriptor {
@@ -468,6 +470,7 @@ impl Export {
 			format,
 			usage: wgpu::TextureUses::COPY_DST | wgpu::TextureUses::RESOURCE | wgpu::TextureUses::STORAGE_WRITE_ONLY,
 			memory_flags: wgpu::hal::MemoryFlags::empty(),
+			texture_binding_view_dimension: None,
 			view_formats: Vec::new(),
 		};
 		let (image, memory, semaphore) = cleanup.release();
@@ -494,6 +497,7 @@ impl Export {
 				texture,
 				&descriptor,
 				wgpu::TextureUses::UNINITIALIZED,
+				true,
 			)
 		};
 		let target = Target {
@@ -512,9 +516,9 @@ impl Export {
 			allocation_size: requirements.size,
 			format: Format::Rgba8,
 		};
-		// Slot contract: the exported handles and metadata come from this exact
+		// SAFETY: the exported handles and metadata come from this exact
 		// allocation. wgpu owns and retains the image through queued work.
-		Slot::new(handles, image, target)
+		unsafe { Slot::new(handles, image, target) }
 	}
 }
 
@@ -571,9 +575,9 @@ impl Copy {
 		unsafe { target.raw.signal_semaphore(&signal) }.map_err(|e| err(format!("Vulkan export signal: {e}")))?;
 		target.value = complete;
 		let slot = self.slot.take().expect("held until wait");
-		// Slot contract: the copy released ownership to EXTERNAL before the ready
+		// SAFETY: the copy released ownership to EXTERNAL before the ready
 		// signal. The next copy acquires only after completion returns the slot.
-		let (frame, completion) = match slot.publish(timeline) {
+		let (frame, completion) = match unsafe { slot.publish(timeline) } {
 			Ok(published) => published,
 			Err(e) => {
 				let (e, slot) = e.into_parts();
@@ -860,6 +864,7 @@ mod tests {
 				usage: wgpu::TextureUsages::COPY_DST
 					| wgpu::TextureUsages::TEXTURE_BINDING
 					| wgpu::TextureUsages::STORAGE_BINDING,
+				texture_binding_view_dimension: None,
 				view_formats: &[],
 			};
 			let hal = device.as_hal::<wgpu::hal::api::Vulkan>().unwrap();
@@ -876,6 +881,7 @@ mod tests {
 						| wgpu::TextureUses::RESOURCE
 						| wgpu::TextureUses::STORAGE_WRITE_ONLY,
 					memory_flags: wgpu::hal::MemoryFlags::empty(),
+					texture_binding_view_dimension: None,
 					view_formats: Vec::new(),
 				},
 				None,
@@ -888,6 +894,7 @@ mod tests {
 				hal_texture,
 				&descriptor,
 				wgpu::TextureUses::STORAGE_WRITE_ONLY,
+				true,
 			);
 
 			// The contract has no `TRANSFER_SRC`, so copy it with the exporter's own
@@ -937,7 +944,9 @@ mod tests {
 				Some(image.timeline().ready),
 				vk::PipelineStageFlags::ALL_COMMANDS,
 			);
-			queue.submit([acquire.finish(), encoder.finish()]);
+			queue
+				.submit([acquire.finish(), encoder.finish()])
+				.expect("submit import");
 			let size = Size::new(plain.width(), plain.height());
 			let mut readback = crate::render::readback::Readback::new(device, queue, size).unwrap();
 			let pixels = readback.copy(&plain).unwrap().unwrap().wait().unwrap().into_data();

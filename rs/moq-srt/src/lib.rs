@@ -34,7 +34,7 @@
 //! encryption does not match, or whose AES key is shorter than [`Encryption::key_size`], is
 //! refused during the handshake with libsrt's reason, failing with [`Error::Refused`], and the
 //! listener keeps serving everyone else. To learn that outcome before the session runs,
-//! call [`Request::handshake_encryption`] first, then match on [`Connected`] to serve the session.
+//! call [`Request::handshake`] first, then match on [`Connected`] to serve the session.
 //!
 //! An embedder caps a publisher's bitrate with the [`Import::rate`] it was accepted with, a
 //! [`moq_net::bandwidth::Limit`] whose cap may change while the session runs. SRT has no

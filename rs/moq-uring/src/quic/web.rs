@@ -702,13 +702,6 @@ impl moq_net::transport::poll::Session for Session {
 	fn send_group(&self, priority: i64) -> Option<driver_send::Group> {
 		Some(Self::send_group(self, priority))
 	}
-	fn send_datagram(
-		&self,
-		mut payload: Bytes,
-		options: moq_net::transport::poll::SendOptions<'_, driver_send::Group>,
-	) -> Result<(), Error> {
-		self.send_datagram_buf(&mut payload, options)
-	}
 	fn send_datagram_buf(
 		&self,
 		payload: &mut dyn bytes::Buf,

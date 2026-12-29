@@ -1,0 +1,220 @@
+//! Makes frames out of the bytes of a stream.
+
+use group_cache::group as held;
+use live_track::frame::{Frame, Payload};
+use live_track::ring;
+use moq_coding::StreamError;
+use moq_coding::coding::{DecodeError, Decoder};
+use moq_lite08_wire::FORM;
+use moq_lite08_wire::frame::{End, Item, Shape, read_item};
+use slab_store::store::{SliceRef, StreamSlab};
+
+/// Timestamps are below this.
+const MAX_TIME: u64 = 1 << 61;
+
+/// A frame that isn't whole yet. The bytes that came of it are in the slabs already, just as they came, compressed or not.
+#[derive(Drop)]
+struct Partial {
+    ts: u64,
+    left: u64,
+    pieces: Vec<SliceRef>,
+    inflated_size: Option<u32>,
+    ext: Option<SliceRef>,
+}
+
+/// A frame as it came.
+#[derive(Drop)]
+pub(crate) struct Whole {
+    pub(crate) ts: u64,
+    pieces: Vec<SliceRef>,
+    inflated_size: Option<u32>,
+    ext: Option<SliceRef>,
+}
+
+fn release(pieces: Vec<SliceRef>, ext: Option<SliceRef>, slab: &mut StreamSlab) {
+    for piece in pieces {
+        slab.release(piece);
+    }
+    if let Some(ext) = ext {
+        slab.release(ext);
+    }
+}
+
+impl Whole {
+    /// One of which only the timestamp was asked for.
+    pub(crate) fn time(ts: u64) -> Whole {
+        Whole { ts, pieces: Vec::new(), inflated_size: None, ext: None }
+    }
+
+    /// What it takes here.
+    pub(crate) fn cost(&self) -> u64 {
+        let mut cost = held::FRAME_BYTES;
+        for piece in self.pieces.iter() {
+            cost = cost.saturating_add(held::PIECE_BYTES).saturating_add(piece.len() as u64);
+        }
+        match &self.ext {
+            Some(ext) => cost.saturating_add(ext.len() as u64),
+            None => cost,
+        }
+    }
+
+    pub(crate) fn release(self, slab: &mut StreamSlab) {
+        release(self.pieces, self.ext, slab);
+    }
+
+    /// For a live track. `None` if that takes no frame of so many pieces.
+    pub(crate) fn live(self, slab: &mut StreamSlab) -> Option<Frame> {
+        let Whole { ts, pieces, inflated_size, ext } = self;
+        let mut payload = Payload::new();
+        let mut is_whole = true;
+        for piece in pieces {
+            if let Some(piece) = payload.push(piece) {
+                slab.release(piece);
+                is_whole = false;
+            }
+        }
+        let frame = Frame { ts, payload, inflated_size, ext };
+        if !is_whole {
+            frame.release(slab);
+            return None;
+        }
+        Some(frame)
+    }
+
+    /// For the cache.
+    pub(crate) fn held(self) -> held::Frame {
+        let Whole { ts, pieces, inflated_size, ext } = self;
+        let mut frame = held::Frame { ts, payload: None, rest: Vec::new(), inflated_size, ext };
+        for piece in pieces {
+            if frame.payload.is_none() {
+                frame.payload = Some(piece);
+            } else {
+                frame.rest.push(piece);
+            }
+        }
+        frame
+    }
+}
+
+/// What came of a group.
+pub(crate) enum Got {
+    Frame(Whole),
+    /// The next frame is this much later than the group's key, and that is all that was asked for.
+    Time(u64),
+    /// It has all of its frames, or on a Fetch Stream maybe not.
+    Last(ring::End),
+}
+
+/// Reads the frames of one group.
+#[derive(Drop)]
+pub(crate) struct Intake {
+    key: u64,
+    shape: Shape,
+    is_fetched: bool,
+    /// The index of the next frame.
+    next: u64,
+    has_any: bool,
+    /// The last frame's timestamp, or the group's key before there is one.
+    ts: u64,
+    partial: Option<Partial>,
+}
+
+impl Intake {
+    pub(crate) fn new(key: u64, shape: Shape, first: u64, is_fetched: bool) -> Intake {
+        Intake { key, shape, is_fetched, next: first, has_any: false, ts: key, partial: None }
+    }
+
+    /// The next thing in `bytes`, whose front it takes off. `None` once it needs more, and then what is left has to come again with
+    /// that: no more than what is before a payload.
+    pub(crate) fn next(&mut self, bytes: &mut &[u8], slab: &mut StreamSlab) -> Result<Option<Got>, StreamError> {
+        if self.partial.is_none() {
+            let mut r = Decoder::new(*bytes, FORM);
+            let item = match read_item(self.shape, self.next == 0, self.is_fetched, &mut r) {
+                Ok(item) => item,
+                Err(DecodeError::Short) => return Ok(None),
+                Err(DecodeError::TooMany) => return Err(StreamError::FrameTooLarge),
+                Err(_) => return Err(StreamError::MalformedTrack),
+            };
+            let got = match item {
+                Item::Last(end) => Some(self.last(end)?),
+                Item::Frame(head) => {
+                    let ts = self.ts.checked_add(head.delta.unwrap_or(0)).ok_or(StreamError::MalformedTrack)?;
+                    if self.shape.timed && ts >= MAX_TIME {
+                        return Err(StreamError::MalformedTrack);
+                    }
+                    self.ts = ts;
+                    self.has_any = true;
+                    self.next = self.next.saturating_add(1);
+                    if self.shape.timing {
+                        Some(Got::Time(ts.saturating_sub(self.key)))
+                    } else {
+                        // An empty one is kept too, for whoever gets the group from here is told that its frames have one.
+                        let ext = match head.ext {
+                            Some(ext) => Some(slab.append_whole(ext).ok_or(StreamError::TooFarBehind)?),
+                            None => None,
+                        };
+                        let inflated_size = head.inflated.map(|size| u32::try_from(size).unwrap_or(u32::MAX));
+                        self.partial = Some(Partial { ts, left: head.len, pieces: Vec::new(), inflated_size, ext });
+                        None
+                    }
+                }
+            };
+            *bytes = r.rest();
+            if let Some(got) = got {
+                return Ok(Some(got));
+            }
+        }
+        self.fill(bytes, slab)
+    }
+
+    fn last(&self, end: End) -> Result<Got, StreamError> {
+        if !self.has_any && self.next == 0 {
+            // Every group has a first frame.
+            return Err(StreamError::MalformedTrack);
+        }
+        Ok(Got::Last(match end {
+            End::Implicit => ring::End::Complete { end_ts: None },
+            End::Incomplete => ring::End::Incomplete(ring::Cause::Truncated),
+            End::At(delta) => match self.ts.checked_add(delta) {
+                Some(end) => ring::End::Complete { end_ts: Some(end) },
+                None => return Err(StreamError::MalformedTrack),
+            },
+        }))
+    }
+
+    /// Takes the payload.
+    fn fill(&mut self, bytes: &mut &[u8], slab: &mut StreamSlab) -> Result<Option<Got>, StreamError> {
+        let Some(partial) = &mut self.partial else { return Ok(None) };
+        for _ in 0..=bytes.len() {
+            let count = usize::try_from(partial.left).unwrap_or(usize::MAX).min(bytes.len());
+            if count == 0 {
+                break;
+            }
+            let Some(front) = bytes.get(..count) else { break };
+            let mut took = 0;
+            if let Some(last) = partial.pieces.last_mut() {
+                took = slab.extend(last, front);
+            }
+            if took == 0 {
+                // There is no room for a peer that sends faster than what is here is let go of.
+                let piece = slab.append(front).ok_or(StreamError::TooFarBehind)?;
+                took = piece.len();
+                partial.pieces.push(piece);
+            }
+            partial.left = partial.left.saturating_sub(took as u64);
+            *bytes = bytes.get(took as usize..).unwrap_or(&[]);
+        }
+        if partial.left > 0 {
+            return Ok(None);
+        }
+        let Some(Partial { ts, left: _, pieces, inflated_size, ext }) = self.partial.take() else { return Ok(None) };
+        Ok(Some(Got::Frame(Whole { ts, pieces, inflated_size, ext })))
+    }
+
+    /// Gives back what isn't whole.
+    pub(crate) fn release(self, slab: &mut StreamSlab) {
+        if let Some(Partial { ts: _, left: _, pieces, inflated_size: _, ext }) = self.partial {
+            release(pieces, ext, slab);
+        }
+    }
+}

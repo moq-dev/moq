@@ -25,12 +25,14 @@ async fn video_encoder_follows_a_shrinking_grant() {
 					numerator: 30,
 					denominator: 1,
 				},
+				color: None,
 			},
 			output: MoqVideoEncoderOutput {
 				codec: MoqVideoCodec::h264(),
 				bitrate: Some(4_000_000),
 				join: None,
 				backend: Some(MoqVideoBackend::Software),
+				preset: None,
 			},
 			track: Some("camera".into()),
 			bandwidth: Some(bandwidth),
@@ -44,7 +46,7 @@ async fn video_encoder_follows_a_shrinking_grant() {
 	assert_eq!(reservation.rate(), None, "no estimate yet");
 
 	let consumer = broadcast.consume().unwrap();
-	let _sub = consumer.subscribe_track("camera".into(), None).await.unwrap();
+	let _sub = consumer.subscribe_track_ordered("camera".into(), None).await.unwrap();
 
 	estimate
 		.set(Some(moq_net::bandwidth::Rate::from_bps(4_000_000)))
@@ -86,12 +88,14 @@ fn software_camera(bitrate: u64) -> (crate::video::MoqVideoEncoderInput, crate::
 				numerator: 30,
 				denominator: 1,
 			},
+			color: None,
 		},
 		MoqVideoEncoderOutput {
 			codec: MoqVideoCodec::h264(),
 			bitrate: Some(bitrate),
 			join: None,
 			backend: Some(MoqVideoBackend::Software),
+			preset: None,
 		},
 	)
 }
@@ -122,7 +126,7 @@ async fn set_bitrate_caps_a_later_bandwidth_grant() {
 	let reservation = video.reservation().expect("published against an allocator");
 
 	let consumer = broadcast.consume().unwrap();
-	let _sub = consumer.subscribe_track("camera".into(), None).await.unwrap();
+	let _sub = consumer.subscribe_track_ordered("camera".into(), None).await.unwrap();
 	estimate
 		.set(Some(moq_net::bandwidth::Rate::from_bps(4_000_000)))
 		.unwrap();
@@ -173,9 +177,9 @@ async fn finish_releases_a_reservation_the_caller_keeps() {
 	let reservation = video.reservation().expect("published against an allocator");
 
 	let consumer = broadcast.consume().unwrap();
-	let _sub = consumer.subscribe_track("camera".into(), None).await.unwrap();
+	let _sub = consumer.subscribe_track_ordered("camera".into(), None).await.unwrap();
 	let sibling = broadcast.publish_track("sibling".into(), None).unwrap();
-	let _sibling_sub = sibling.consume(None).unwrap();
+	let _sibling_sub = sibling.consume_ordered(None).unwrap();
 	let sibling = bandwidth.reserve(&sibling.demand().unwrap(), 4_000_000);
 	// Video outranks a default track, so its tier takes the whole estimate.
 	assert_eq!(reservation.rate(), Some(4_000_000));
@@ -226,9 +230,12 @@ async fn audio_finish_releases_a_reservation_the_caller_keeps() {
 	let reservation = audio.reservation().expect("published against an allocator");
 
 	let consumer = broadcast.consume().unwrap();
-	let _sub = consumer.subscribe_track("microphone".into(), None).await.unwrap();
+	let _sub = consumer
+		.subscribe_track_ordered("microphone".into(), None)
+		.await
+		.unwrap();
 	let sibling = broadcast.publish_track("sibling".into(), None).unwrap();
-	let _sibling_sub = sibling.consume(None).unwrap();
+	let _sibling_sub = sibling.consume_ordered(None).unwrap();
 	let sibling = bandwidth.reserve(&sibling.demand().unwrap(), 4_000_000);
 	let claimed = reservation.rate().expect("an estimate");
 	assert!(claimed > 0);

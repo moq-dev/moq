@@ -215,11 +215,22 @@ async fn spawn_relay_with(
 async fn spawn_relay_config(
 	auth: moq_relay::auth::Auth,
 	cluster: cluster::Cluster,
-	mut config: moq_tokio::listen::Config,
+	listen: moq_tokio::listen::Config,
+) -> (u16, tokio::task::JoinHandle<()>) {
+	let mut config = moq_tokio::server::Config::default();
+	config.listen = listen;
+	spawn_relay_server(auth, cluster, config).await
+}
+
+/// [`spawn_relay_config`], for a server set up in code too.
+async fn spawn_relay_server(
+	auth: moq_relay::auth::Auth,
+	cluster: cluster::Cluster,
+	mut config: moq_tokio::server::Config,
 ) -> (u16, tokio::task::JoinHandle<()>) {
 	let _ = rind_rustls::default_provider().install_default();
-	config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
-	let server = config.init(Default::default()).expect("server init");
+	config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
+	let server = config.init().expect("server init");
 	let mut server = server.listen().await.expect("listen");
 	let port = server.tcp_local_addr().expect("TCP listener is configured").port();
 
@@ -251,7 +262,7 @@ async fn spawn_ws_relay_with(
 	let _ = rind_rustls::default_provider().install_default();
 
 	let mut web_config = web::Config::default();
-	web_config.ws = true;
+	web_config.ws = Some(true);
 	web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
 	let listen = moq_tokio::listen::Config::default();
 	let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
@@ -504,8 +515,8 @@ async fn admits_and_reports_the_session() {
 		let connect = script.connected();
 		assert_eq!(connect.node, "test-relay");
 		assert_eq!(connect.transport, reported);
-		assert_eq!(pub_session.transport(), Some(transport));
-		assert_eq!(sub_session.transport(), Some(transport));
+		assert_eq!(pub_session.live().unwrap().transport, transport);
+		assert_eq!(sub_session.live().unwrap().transport, transport);
 		assert_eq!(connect.path, "/room");
 		assert_eq!(connect.query.as_deref(), Some("jwt=token"));
 		assert!(connect.remote.is_some_and(|addr| addr.ip().is_loopback()));
@@ -645,15 +656,13 @@ async fn a_configured_token_is_the_connection_credential() {
 	}
 }
 
-/// A signed token's whole life, against the reference auth server. It admits the sessions dialed
-/// with it, even past a lone empty `?jwt=`, which the dial replaces rather than sending a second
-/// `jwt` the verifier refuses as a duplicate. A token refreshed in band outlives the one it
-/// replaces, whose expiry closes the sessions that never refreshed. Removing the key closes what
-/// its tokens still hold, and admits nobody after.
+/// A signed token's whole life, against the reference auth server. A token refreshed in band
+/// outlives the one it replaces, whose expiry closes the sessions that never refreshed. Removing
+/// the key closes what its tokens still hold, and admits nobody after.
 #[tokio::test]
 async fn a_signed_token_lives_until_it_expires_or_its_key_is_removed() {
 	let clock = crate::manual();
-	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).unwrap();
+	let key = moq_auth::SigningKey::generate(moq_auth::Algorithm::HS256, None).unwrap();
 	let mint = |life: Duration| {
 		let claims = moq_auth::Claims::default()
 			.with_root("room")
@@ -662,9 +671,9 @@ async fn a_signed_token_lives_until_it_expires_or_its_key_is_removed() {
 			.with_expires(kio::clock::wall() + life);
 		key.sign(&claims).unwrap()
 	};
-	let policy = |keys: Vec<moq_auth::Key>| {
+	let policy = |keys: Vec<moq_auth::SigningKey>| {
 		let mut policy = moq_auth::serve::Policy::default();
-		let keys = moq_auth::KeySet::new(keys).unwrap();
+		let keys = moq_auth::VerifyingSet::new(keys.into_iter().map(|key| key.verifying().unwrap())).unwrap();
 		policy.keys = Some(moq_auth::serve::Keys::Loaded(Arc::new(keys)));
 		policy.revalidate = Some(CADENCE);
 		policy.expires = Some(Duration::from_secs(3600));
@@ -677,7 +686,8 @@ async fn a_signed_token_lives_until_it_expires_or_its_key_is_removed() {
 	let life = CADENCE * 10;
 	let (publisher, subscriber) = connect_and_round_trip(&dial(&mint(life))).await;
 	let configured = client().with_credentials(vec![mint(life).parse().unwrap()]);
-	let configured = connect(configured.with_subscriber(moq_tokio::origin::spawn()), &dial("")).await;
+	let plain: url::Url = format!("tcp://127.0.0.1:{port}/room").parse().unwrap();
+	let configured = connect(configured.with_subscriber(moq_tokio::origin::spawn()), &plain).await;
 	granted(&configured).await;
 	let refreshed = mint(Duration::from_secs(3600));
 	let token = subscriber.auth().add(refreshed.clone()).unwrap();
@@ -1538,15 +1548,21 @@ async fn the_cluster_listener_requires_a_certificate() {
 	.expect("write key");
 
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	config.cluster.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.cluster.listen.cert = vec![cert];
 	config.cluster.listen.key = vec![cert_key];
 	config.cluster.listen.root = vec![root];
 	config.auth.url = Some(auth_url);
 	config.drain_timeout = Some(Duration::ZERO.into());
-	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
+	let (cluster_cids, issued) = crate::counting_cids();
+	let relay = Relay::builder(config)
+		.with_cluster_cids(cluster_cids)
+		.load()
+		.await
+		.expect("load relay")
+		.with_signals(false);
 	let public = relay.quic_addr().expect("public listener");
 	let peers = relay.cluster_addr().expect("cluster listener");
 	assert_ne!(public, peers);
@@ -1612,6 +1628,10 @@ async fn the_cluster_listener_requires_a_certificate() {
 	// The cluster listener verifies it: a peer, whose announce entered elsewhere.
 	let (source, _peer) = publish(peers, "peer").await;
 	assert!(source.is_some(), "the peer's route counted as entering here");
+	let issued = issued.lock().unwrap().clone();
+	assert_eq!(issued.len(), 1, "cluster-listen built one custom generator: {issued:?}");
+	assert_eq!(issued[0].0, (0, None), "cluster-listen is a single socket");
+	assert!(issued[0].1 > 0, "cluster-listen custom generator issued no IDs");
 
 	trigger.start();
 	running.await.expect("relay task").expect("relay run");
@@ -1826,7 +1846,7 @@ async fn a_relay_without_an_auth_source_is_decided_by_the_embedder() {
 	let _ = rind_rustls::default_provider().install_default();
 	let config = || {
 		let mut config = Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
 		// The sessions are gone by the time the trigger fires; no need to wait out the default window.
 		config.drain_timeout = Some((Duration::from_millis(100)).into());
 		config
@@ -1867,8 +1887,8 @@ async fn connect_through_embedded_admission(
 ) {
 	let _ = rind_rustls::default_provider().install_default();
 	let mut config = Config::default();
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
-	config.listen.timeout = Some((timeout).into());
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
+	config.listen.config.timeout = Some((timeout).into());
 	config.drain_timeout = Some((Duration::from_millis(100)).into());
 	let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.tcp_addr().expect("TCP listener bound").port();
@@ -2125,14 +2145,14 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 #[tokio::test]
 async fn request_token_lease_ends_before_the_connection_and_reopens_later() {
 	let script = Script::new(Grant::new(all(), all()));
-	let mut server = moq_tokio::listen::Config::default();
+	let mut server = moq_tokio::server::Config::default();
 	server.decline_solicit = true;
 	let cluster = crate::spawn_cluster(cluster::Options::default());
-	let (port, relay) = spawn_relay_config(build_auth(script.spawn().await), cluster, server).await;
-	let mut config = moq_tokio::connect::Config::default();
-	config.version = vec!["moq-transport-22".parse().unwrap()];
+	let (port, relay) = spawn_relay_server(build_auth(script.spawn().await), cluster, server).await;
+	let mut config = moq_tokio::client::Config::default();
+	config.connect.version = vec!["moq-transport-22".parse().unwrap()];
 	config.decline_solicit = true;
-	let client = config.init(Default::default()).unwrap().with_reconnect(false);
+	let client = config.init().unwrap().with_reconnect(false);
 	let origin = moq_tokio::origin::spawn();
 	let publisher = client
 		.clone()

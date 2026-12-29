@@ -1,0 +1,101 @@
+//! The bytes that carry properties from one session of moq-transport to another, through relays that don't know what they are.
+//!
+//! A track's start with the draft that wrote them, and those of its objects are in that draft too. Another session of the same
+//! draft gets them as they are. One of another draft gets only those that mean the same in both, since a number that a draft gave
+//! to something else must not turn into that on the way.
+
+use moq_coding::coding::{Decoder, Encoder};
+use moq_wire_ietf_wire::Version;
+use moq_wire_ietf_wire::kvp::{self, Pair, Value};
+
+use crate::props::{MAX_OBJECT_PROPERTIES, bytes_of};
+
+/// The longest `ext` of a track.
+pub const MAX_TRACK_EXT: usize = 4096;
+
+const IMMUTABLE: u64 = 0x0b;
+
+// Of LOC, which numbers them apart from any draft of moq-transport. 0x06 is none of them: some drafts of LOC and of
+// moq-transport give it to different things.
+const TIMESCALE: u64 = 0x08;
+const VIDEO_FRAME_MARKING: u64 = 0x09;
+const AUDIO_LEVEL: u64 = 0x0c;
+const VIDEO_CONFIG: u64 = 0x0d;
+const AUDIO_CONFIG: u64 = 0x0f;
+const TIMESTAMP: u64 = 0x10;
+const CODEC_STRING: u64 = 0x11;
+/// Only a sealed one is still in an `ext`. Every group keeps its id.
+const PRIOR_GROUP_ID_GAP: u64 = 0x3c;
+
+/// What means the same of a track in every draft.
+const OF_TRACK: [u64; 4] = [TIMESCALE, VIDEO_CONFIG, AUDIO_CONFIG, CODEC_STRING];
+/// The same of an object.
+const OF_OBJECT: [u64; 8] = [
+    TIMESCALE,
+    VIDEO_FRAME_MARKING,
+    AUDIO_LEVEL,
+    VIDEO_CONFIG,
+    AUDIO_CONFIG,
+    TIMESTAMP,
+    CODEC_STRING,
+    PRIOR_GROUP_ID_GAP,
+];
+
+/// The `ext` of a track that came with these properties. `None` if they are too long.
+pub fn track(rest: &[Pair], version: Version) -> Option<Vec<u8>>
+    ensures { (ext : _) → result ≡ Some ext → length ext ≤ 4096 }
+{
+    let mut w = Encoder::new(Vec::new(), version.form());
+    if w.varint(version.code()).is_err() {
+        return None;
+    }
+    w.slice(&bytes_of(rest, version)?);
+    let ext = w.finish();
+    if ext.len() > MAX_TRACK_EXT { None } else { Some(ext) }
+}
+
+/// Which draft a track's `ext` is from, and its properties for a session of the draft `to`. `None` if it isn't one that we
+/// wrote: it came from some other protocol or a draft that we don't know, and has nothing for us.
+pub fn open(ext: &[u8], to: Version) -> Option<(Version, Vec<Pair>)> {
+    let mut r = Decoder::new(ext, to.form());
+    let Ok(code) = r.varint() else { return None };
+    let from = Version::from_code(code)?;
+    let Ok(pairs) = kvp::read(&mut r) else { return None };
+    Some((from, translate(pairs, from, to, &OF_TRACK)))
+}
+
+/// The properties of an object in the draft `to`. They stay as they are within a draft. `None` if none are left.
+pub fn object(ext: &[u8], from: Version, to: Version) -> Option<Vec<u8>>
+    ensures verbatim { (out : _) → from ≡ to → result ≡ Some out → out ≡ ext.now }
+{
+    if ext.is_empty() || ext.len() > MAX_OBJECT_PROPERTIES {
+        return None;
+    }
+    let Ok(pairs) = kvp::read(&mut Decoder::new(ext, from.form())) else { return None };
+    if from == to {
+        return Some(ext.to_vec());
+    }
+    let pairs = translate(pairs, from, to, &OF_OBJECT);
+    if pairs.is_empty() { None } else { bytes_of(&pairs, to) }
+}
+
+/// Keeps what `known` has. A sealed list can't lose just a part, so all of it goes if any of it would.
+fn translate(pairs: Vec<Pair>, from: Version, to: Version, known: &[u64]) -> Vec<Pair> {
+    if from == to {
+        return pairs;
+    }
+    let mut kept = Vec::new();
+    for pair in pairs {
+        let goes_on = match &pair.value {
+            Value::Bytes(bytes) if pair.key == IMMUTABLE => match kvp::read(&mut Decoder::new(bytes, from.form())) {
+                Ok(inner) => inner.iter().all(|pair| known.contains(&pair.key)),
+                Err(_) => false,
+            },
+            _ => known.contains(&pair.key),
+        };
+        if goes_on {
+            kept.push(pair);
+        }
+    }
+    kept
+}

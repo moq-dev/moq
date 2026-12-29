@@ -1,0 +1,153 @@
+-- What is left when keys are cut from the last run that starts at or before `upto`.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Traits.Cmp use Less, nat_cmp
+from Rattle.rangemap.specs.Lemmas.Ranges use
+    at_has, at_none, cut_apart, cut_cuts, cut_fewer, cut_keeps, fewer_non_adjacent, put_keeps, put_non_adjacent, put_puts,
+    put_which
+from Rattle.rangemap.specs.OneSided use IsAtOrBefore
+from Rattle.rangemap.specs.Ranges use Has, IsCut, Kept, NonAdjacent, Rest, Runs, Sorted, at, within
+from Rattle.std.specs.Collections.BTree use altered
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+mod _ {V : Type 0} where
+  -- Nothing is left to cut once no run that starts by `upto` reaches `first`.
+  pub stops : (old runs : Runs V) (first upto last : ℕ)
+      → first ≤ upto
+      → Kept runs
+      → IsCut (upto + 1) last old runs
+      → ((other : ℕ) (its : ℕ × V) → Has runs other its → other ≤ upto → its.0 < first)
+      → IsCut first last old runs
+  stops old runs first upto last ordered kept cut below key = by_bool (leb first key && leb key upto)
+      (λ inside.
+        let gone = at_none runs key kept.0 λ other its found. by_bool (leb other upto)
+          (λ low. grind_qf only (low, inside, below other its found (grind_qf only low)))
+          (λ high. grind_qf only (high, inside)) in
+        grind_qf only (gone, inside, cut key))
+      (λ outside. grind_qf only (outside, cut key, ordered))
+
+  mod _ (eq : V → V → Bool) (runs : Runs V) (start : ℕ) (run : ℕ × V) (last : ℕ)
+      (kept : Kept runs) (apart : NonAdjacent eq runs) (has : Has runs start run) (starts : start ≤ last)
+      (gone : Runs V) (sorted : Sorted gone) (is : gone ≡ altered (nat_cmp start) none none runs) where
+    around : (other : ℕ) (its : ℕ × V) → Has gone other its → (its.0 < start) ⊎ (run.0 < other)
+    around other its found =
+        let was = cut_fewer runs start run kept has gone sorted is other its found in
+        let differs = cut_apart runs start run kept has gone sorted is other its found in
+        by_bool (ltb other start)
+          (λ low. inl ((kept.1 other its was).1 start run has (grind_qf only low)))
+          (λ high. inr ((kept.1 start run has).1 other its was (grind_qf only (high, differs))))
+
+    pub rest_none : run.0 ≤ last → Rest eq runs start run last gone
+    rest_none ends = record {
+      kept = cut_keeps runs start run kept has gone sorted is;
+      non_adjacent = fewer_non_adjacent eq gone runs (cut_fewer runs start run kept has gone sorted is) apart;
+      which = λ other its found. inl (cut_fewer runs start run kept has gone sorted is other its found, around other its found);
+      cuts = λ key. grind_qf only (cut_cuts runs start run kept has gone sorted is key, ends);
+    }
+
+    pub rest_some : last < run.0
+        → (new : Runs V)
+        → Sorted new
+        → new ≡ altered (nat_cmp (last + 1)) (some (last + 1, run)) (some run) gone
+        → Rest eq runs start run last new
+    rest_some ends new new_sorted new_is =
+        let fewer = cut_fewer runs start run kept has gone sorted is in
+        let gone_kept = cut_keeps runs start run kept has gone sorted is in
+        let ordered : last + 1 ≤ run.0 = grind_qf only ends in
+        let clear : (other : ℕ) (its : ℕ × V) → Has gone other its → (its.0 < last + 1) ⊎ (run.0 < other) =
+          λ other its found. elim (around other its found) [
+            inl low ↦ inl (grind_qf only (low, starts))
+            | inr high ↦ inr high
+          ] in
+        let fits = kept.2 start run has in
+        record {
+          kept = put_keeps gone (last + 1) run.0 run.1 ordered fits gone_kept clear new new_sorted new_is;
+          non_adjacent = put_non_adjacent gone (last + 1) run.0 run.1 ordered fits gone_kept clear new new_sorted new_is eq
+            (fewer_non_adjacent eq gone runs fewer apart)
+            (λ other its found touches. elim (around other its found) [
+              inl low ↦ absurd (grind_qf only (low, touches, starts))
+              | inr high ↦ absurd (grind_qf only (high, touches, ends, (gone_kept.1 other its found).0))
+            ])
+            (λ other its found touches. apart start run other its has (fewer other its found) touches);
+          which = λ other its found.
+            elim (put_which gone (last + 1) run.0 run.1 ordered fits gone_kept clear new new_sorted new_is other its found) [
+              inl same ↦ inr (same.0, same.1, ends)
+              | inr old ↦ inl (fewer other its old.1, around other its old.1)
+            ];
+          cuts = λ key. grind_qf only (cut_cuts runs start run kept has gone sorted is key, starts,
+            put_puts gone (last + 1) run.0 run.1 ordered fits gone_kept clear new new_sorted new_is key);
+        }
+
+  mod _ (eq : V → V → Bool) (old runs : Runs V) (start : ℕ) (run : ℕ × V) (first upto last : ℕ)
+      (kept : Kept runs) (apart : NonAdjacent eq runs) (found : IsAtOrBefore nat_cmp upto runs (some (start, run)))
+      (ordered : (first ≤ upto) × (upto ≤ last)) (cut : IsCut (upto + 1) last old runs)
+      (rest : Runs V) (left : Rest eq runs start run last rest) where
+    -- No run has the keys between this one and `upto`.
+    between : (key : ℕ) → run.0 < key → key ≤ upto → at runs key ≡ none
+    between key above below = at_none runs key kept.0 λ other its has. by_bool (ltb start other)
+        (λ later. grind_qf only (later, below, found.2 other its has))
+        (λ earlier. by_bool (ltb other start)
+          (λ less. grind_qf only (less, above, (kept.1 other its has).1 start run found.0, (kept.1 start run found.0).0))
+          (λ same. grind_qf only (same, earlier, has, found.0, above)))
+
+    cuts_from : (key : ℕ) → at rest key
+        ≡ cond (within start last key) none (at old key)
+    cuts_from key =
+        let cases : ((run.0 < key) × (key ≤ upto)) ⊎ ((key ≤ run.0) ⊎ (upto < key)) = omega in
+        elim cases [
+          inl middle ↦ grind_qf only (middle, between key middle.0 middle.1, left.cuts key, ordered, (kept.1 start run found.0).0)
+          | inr (inl low) ↦ by_bool (leb start key)
+            (λ inside. grind_qf only (inside, low, left.cuts key, cut key, ordered,
+              at_has runs start run key kept found.0))
+            (λ outside. grind_qf only (outside, left.cuts key, cut key, ordered, found.1))
+          | inr (inr high) ↦ by_bool (leb start key)
+            (λ inside. grind_qf only (inside, high, left.cuts key, cut key, ordered,
+              at_has runs start run key kept found.0))
+            (λ outside. grind_qf only (outside, high, found.1))
+        ]
+
+    pub trims : IsCut start last old rest
+    trims = cuts_from
+
+    mod _ (starts : start < first) (ends : first ≤ run.0) (new : Runs V) (sorted : Sorted new)
+        (is : new ≡ altered (nat_cmp start) (some (start, (first - 1, run.1))) (some (first - 1, run.1)) rest) where
+      low : start ≤ first - 1
+      low = omega only starts
+
+      fits : first - 1 < 2 ^ 64
+      fits = grind_qf only (kept.2 start run found.0, ends)
+
+      clear : (other : ℕ) (its : ℕ × V) → Has rest other its → (its.0 < start) ⊎ (first - 1 < other)
+      clear other its has = elim (left.which other its has) [
+          inl (_, inl before) ↦ inl before
+          | inl (_, inr after) ↦ inr (grind_qf only (after, ends))
+          | inr piece ↦ inr (grind_qf only (piece, ordered))
+        ]
+
+      pub trims_kept : Kept new
+      trims_kept = put_keeps rest start (first - 1) run.1 low fits left.kept clear new sorted is
+
+      pub trims_non_adjacent : NonAdjacent eq new
+      trims_non_adjacent = put_non_adjacent rest start (first - 1) run.1 low fits left.kept clear new sorted is eq
+          left.non_adjacent
+          (λ other its has touches. elim (left.which other its has) [
+            inl (was, _) ↦ apart other its start run was found.0 touches
+            | inr piece ↦ absurd (grind_qf only (piece, touches, starts, ends))
+          ])
+          (λ other its has touches. elim (left.which other its has) [
+            inl (_, inl before) ↦ absurd (grind_qf only (before, touches, starts, (left.kept.1 other its has).0))
+            | inl (_, inr after) ↦ absurd (grind_qf only (after, touches, starts, ends))
+            | inr piece ↦ absurd (grind_qf only (piece, touches, starts, ordered))
+          ])
+
+      pub trims_cuts : IsCut first last old new
+      trims_cuts key =
+          let puts = put_puts rest start (first - 1) run.1 low fits left.kept clear new sorted is key in
+          by_bool (within start (first - 1) key)
+            (λ inside. grind_qf only (inside, puts, starts, ends, cut key, found.1, ordered,
+              at_has runs start run key kept found.0))
+            (λ outside. grind_qf only (outside, puts, trims key, starts))

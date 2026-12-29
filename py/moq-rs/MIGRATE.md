@@ -2,6 +2,48 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### Track consumers split by read order
+
+`TrackConsumer` now reads arrival-order groups with `recv_group()` and `groups()`. Use `BroadcastConsumer.subscribe_track_ordered()` or `TrackProducer.consume_ordered()` for an `OrderedTrackConsumer` with `next_group()` and `read_frame()`. Code that used the old default start-order iteration should choose the ordered method explicitly.
+
+TLS and WebSocket configuration now use typed constructors. Use `ClientTrust.SYSTEM()`, `ROOTS(...)`, `FINGERPRINTS(...)`, or `INSECURE()`, pair client credentials in `TlsKeyPair(cert=..., key=...)`, choose `ServerTls.FILES(...)` or `GENERATE(...)`, and choose `WebSocketConfig.ENABLED(...)` or `DISABLED()`. Empty selections fail during configuration.
+
+### Servers bind in `Server.listen`
+
+Replace `Server(...)` plus an async context entry with `await Server.listen(...)`. The returned
+server is already bound. Read `server.local_addr` and `server.cert_fingerprints()` synchronously,
+and call `server.close()` when a context manager is not used.
+
+### `Backend.NAMED("openh264")` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
+
+Decode with `Backend.SOFTWARE()` or `Backend.NAMED("kodecs-h264")` instead. `"openh264"` still names the software encoder.
+
+### Video encoder settings
+
+Upgrade `moq-rs` with its matching `moq-ffi` package. Omit the new
+`video.EncoderInput(color=...)` and `video.EncoderOutput(preset=...)` arguments
+to keep inferred color and low latency. Use `video.Color` and `video.Preset`
+to override them. Both `video.Encoder` and `video.Producer` now report the
+backend and effective settings via `name()` and `applied()`. Both methods
+return `None` on a producer while no encoder is open.
+
+### Local mistakes and refused dials have their own errors ([#14799](https://github.com/moq-dev/moq/pull/14799))
+
+- `Error.Invalid` replaces `Error.Protocol` (kind `TIMESTAMP_MISMATCH`) for a timestamp you wrote that does not fit its track, and for a scaled `Range` time. It also replaces `Error.Codec` (encoded) and `Error.Mux` (raw) when a media write goes back before the previous group, and `Error.Codec` for an unscaled encoded frame. Its message names the fix. `Error.Protocol` still reports a peer's mismatch.
+- `Error.Duplicate` replaces `Error.Internal`, `Error.Media`, and `Error.Codec` for a track name the broadcast already holds.
+- `Error.Refused` replaces `Error.Connect` when dialing again cannot work, such as a URL no transport dials or a 404. Fix the URL instead of retrying; `retry(err)` answers `NEVER` for it, and `SAME` for `Error.Connect`.
+
+```python
+# Before
+except moq.Error.Protocol:
+    timestamp = later(timestamp)
+# After
+except moq.Error.Invalid:
+    timestamp = later(timestamp)
+```
+
 ## 0.22.0 -> 0.22.1
 
 ### Python 3.11 is the minimum ([#11817](https://github.com/moq-dev/moq/pull/11817))

@@ -179,6 +179,7 @@ test("each scope inlines only its own twins, including new packages and nested c
 	const rust = ["lib/rs/index", "lib/rs/moq-tokio"];
 	const js = ["lib/js/index", "lib/js/watch"];
 	const ops = [
+		"benchmarks",
 		"setup/install",
 		"setup/hosting",
 		"setup/prod",

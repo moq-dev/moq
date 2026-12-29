@@ -89,7 +89,7 @@ test("an empty GOAWAY migrates the follower to the replacement session", async (
 	const consume = new OriginProducer();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		consume,
 		goaway: { handover },
 		// A session younger than this counts as redirected immediately and backs off first.
@@ -134,7 +134,7 @@ test("a replacement that closes mid-handover hands back to the draining session"
 	const { dials, origin } = fleet();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		goaway: { handover },
 		backoff: { initial: Duration.millis(1) },
 	});
@@ -174,7 +174,7 @@ test("a GOAWAY without a timeout hands over within the configured window", async
 	const { dials, origin } = fleet();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		goaway: { handover },
 		backoff: { initial: Duration.millis(1) },
 	});
@@ -203,7 +203,7 @@ test("a refused redirect ends the connection instead of reconnecting", async () 
 	for (const uri of refused) {
 		const clock = manual();
 		const { dials } = fleet();
-		const reload = new Reload({ url, websocket: { enabled: false }, backoff: { initial: Duration.millis(1) } });
+		const reload = new Reload({ url, websocket: false, backoff: { initial: Duration.millis(1) } });
 
 		try {
 			await waitUntil(() => reload.status.peek() === "connected");
@@ -229,7 +229,7 @@ test("a certificate pin refuses a redirect to another host even under follow", a
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		webtransport: { serverCertificateHashes: [{ value: "00".repeat(32) }] },
 		goaway: { redirect: "follow" },
 		backoff: { initial: Duration.millis(1) },
@@ -423,7 +423,7 @@ test("the connection's tokens ride every session across a GOAWAY", async () => {
 
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		versions: [Lite.ALPN_07],
 		goaway: { handover },
 		backoff: { initial: Duration.millis(1) },
@@ -513,7 +513,7 @@ test.each([
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		goaway: { handover },
 		// Every session outlives the healthy bar, so the immediate-redirect damping never applies.
 		backoff: {
@@ -550,7 +550,7 @@ test("redirect endpoint keys omit userinfo without changing the dial URL", async
 	const moves = spyOn(Redirects.prototype, "move");
 	const reload = new Reload({
 		url: from,
-		websocket: { enabled: false },
+		websocket: false,
 		goaway: { handover },
 		backoff: { initial: Duration.millis(10) },
 	});
@@ -575,7 +575,7 @@ test("a redirect loop stops at the retry window", async () => {
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		goaway: { handover },
 		backoff: {
 			initial: Duration.millis(10),
@@ -604,7 +604,7 @@ test("a loop no faster than the capped delay migrates without backing off", asyn
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		goaway: { handover },
 		// Each session lives exactly the cap, so it already redials no faster than the backoff would.
 		backoff: { initial: Duration.millis(10), max: life, healthy: Duration.millis(10) },
@@ -625,7 +625,7 @@ test("a one-way rolling restart migrates without backing off", async () => {
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		goaway: { handover },
 		// Long enough that any backoff would be visible.
 		backoff: { initial: Duration.millis(1000) },
@@ -647,7 +647,7 @@ test("repeated GOAWAYs back to the same place are restarts, not a loop", async (
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		goaway: { handover },
 		// Long enough that any backoff would be visible.
 		backoff: { initial: Duration.millis(300), healthy: Duration.millis(300) },
@@ -673,7 +673,7 @@ test("a peer restarting through immediate GOAWAYs escalates the backoff but neve
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		goaway: { handover },
 		// The waits add up to far more than the window, which a restart restarts after each one.
 		backoff: {
@@ -710,7 +710,7 @@ test("coming back online cuts a restarting peer's backoff short", async () => {
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		goaway: { handover },
 		backoff: { initial: Duration.millis(10_000), healthy: Duration.millis(1000) },
 	});
@@ -736,7 +736,7 @@ test("a first session drained before it is healthy keeps retrying once its relay
 	const { dials } = fleet();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		goaway: { handover },
 		backoff: { initial: Duration.millis(10), max: Duration.millis(10) },
 	});

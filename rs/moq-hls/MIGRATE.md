@@ -2,6 +2,16 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### Low-Latency HLS parts have their own URLs ([#14725](https://github.com/moq-dev/moq/pull/14725))
+
+A part is `part/{generation}.{tag}.{segment}.{part}.m4s`, a whole CMAF fragment, instead of a `BYTERANGE` of its segment. Handle `Resource::Part` where you authorize or route by `Resource`, with the same access as `Resource::Segment`, and let a CDN cache `part/` as it does `seg/`.
+
+### A lone frame needs a group end to be listed ([#14725](https://github.com/moq-dev/moq/pull/14725))
+
+Playlists read timing alone for timed audio and avc1/hvc1 video, where a group with one frame and no end past it marks a pause. A publisher sending one frame per group must state its group ends (`finish_at`), or those groups are not listed.
+
 ## 0.5 -> 0.22
 
 ### `Broadcaster::new` returns a cloneable handle and its `Driver`

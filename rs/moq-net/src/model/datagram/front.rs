@@ -47,6 +47,8 @@ struct Table {
 	/// Bumped as the table moves while the serving route still wins.
 	moves: u64,
 	next: u64,
+	/// Woken as another source starts serving; see [`Front::poll_source`].
+	watchers: kio::WaiterList,
 	/// Only names being read, so naming endless tracks grows nothing.
 	tracks: HashMap<Arc<str>, Entry>,
 }
@@ -227,6 +229,17 @@ impl Front {
 		self.0.lock().source.as_ref().map(|source| source.broadcast.clone())
 	}
 
+	/// The broadcast the front serves from, once it has one. Wakes `waiter` when another takes
+	/// over too, so a caller can go on to wait on this one.
+	pub(crate) fn poll_source(&self, waiter: &kio::Waiter) -> Poll<broadcast::Consumer> {
+		let mut table = self.0.lock();
+		waiter.register(&mut table.watchers);
+		match &table.source {
+			Some(source) => Poll::Ready(source.broadcast.clone()),
+			None => Poll::Pending,
+		}
+	}
+
 	/// Serve every reader from `source`, or park them while there is none. Every reader leaves
 	/// the source before it first, so no two feed them at once. `claim_lost` is as
 	/// [`Self::selected`] takes it.
@@ -245,13 +258,14 @@ impl Front {
 		if source.is_none() {
 			return;
 		}
-		let mut readers: Vec<Reading> = {
+		let (mut readers, mut watchers) = {
 			let mut table = self.0.lock();
 			table.source = source;
 			table.claim_lost = claim_lost;
 			table.epoch += 1;
-			self.readers(&table, |_| true)
+			(self.readers(&table, |_| true), table.watchers.take())
 		};
+		watchers.wake();
 		// The first to ask sets what the source asks its own upstream for.
 		readers.sort_by_cached_key(|reader| (Reverse(reader.slot.read().priority), reader.id));
 		for reader in &readers {

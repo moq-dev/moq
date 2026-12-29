@@ -4,12 +4,13 @@ use super::*;
 #[test]
 fn http_bootstrap_yields_to_explicit_trust() {
 	assert!(allows_http_bootstrap(&Connect::default()));
-	let mut pinned = Connect::default();
-	pinned.fingerprint = vec!["ab".repeat(32)];
-	assert!(!allows_http_bootstrap(&pinned));
-	let mut insecure = Connect::default();
-	insecure.insecure = Some(true);
-	assert!(!allows_http_bootstrap(&insecure));
+	let rooted = Trust::Roots {
+		roots: vec!["ca.pem".into()],
+		system: false,
+	};
+	assert!(allows_http_bootstrap(&trusting(rooted)));
+	assert!(!allows_http_bootstrap(&trusting(Trust::Fingerprints(vec![[0xab; 32]]))));
+	assert!(!allows_http_bootstrap(&trusting(Trust::Insecure)));
 }
 
 /// A deployed server speaks only qmux-01. A newer server can require qmux-02.
@@ -18,10 +19,8 @@ async fn tls_dials_single_version_servers() {
 	use moq_net::transport::poll::Session as _;
 
 	kio::clock::host_time(); // real sockets
-	let serve = generated().load().unwrap();
-	let mut tls = Connect::default();
-	tls.insecure = Some(true);
-	let tls = tls.build().unwrap();
+	let serve = serve();
+	let tls = trusting(Trust::Insecure).build().unwrap();
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = listener.local_addr().unwrap();
 	let pace = crate::failover::Pace {

@@ -87,12 +87,10 @@ in `0`, moving its quest there if the open epic already holds it.
 Every other flake, such as one `main`'s merge queue, a local run, or a
 signal-only suite (including Interop) finds, becomes a child of the open
 `test-flakes-N` epic in the active fixes and velocity milestone (currently
-`0.22.0`), or of a fresh one carrying the last epic's rules from git history
-when none is open (the last,
-[test-flakes-8](https://github.com/moq-dev/moq/blob/b4a2b70402c241f63eccb6137e95ab20c5137caa/quest/0.22.0/test-flakes-8/README.md),
-closed 2026-12-23 with no children left). Skills that plan follow-ups
-plan a reported flake without asking whether or where; the planning PR's review
-is the check.
+`0.22.0`). If none is open, start the next numbered epic with the last one's
+rules from `git log -1 -p --diff-filter=D -- 'quest/*/test-flakes-*/README.md'`.
+Skills that plan follow-ups plan a reported flake without asking whether or
+where. The planning PR's review is the check.
 
 **Recurring quests** (`audit-api.md`, `remove-deprecated-apis.md`, and
 `vendor-sync/`): the PR that finishes a run plans the next one by deleting the

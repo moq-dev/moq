@@ -37,7 +37,7 @@ use std::os::fd::AsFd;
 use std::os::windows::io::AsSocket;
 use std::{
 	io,
-	net::{IpAddr, Ipv6Addr, SocketAddr},
+	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock;
@@ -132,6 +132,7 @@ impl Default for RecvMeta {
 
 /// An outgoing packet
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Transmit<'a> {
 	/// The socket this datagram should be sent to
 	pub destination: SocketAddr,
@@ -144,9 +145,47 @@ pub struct Transmit<'a> {
 	pub segment_size: Option<usize>,
 	/// Optional source IP address for the datagram
 	pub src_ip: Option<IpAddr>,
+	/// Nonzero egress interface index, in the same namespace as [`RecvMeta::interface_index`].
+	/// `None` lets the kernel choose. Can be set independently of [`Self::src_ip`] on
+	/// sockets supporting `IP_PKTINFO` or `IPV6_PKTINFO`. When setting both, use a
+	/// source of the destination's IP family (IPv4-mapped IPv6 counts as IPv4).
+	pub interface_index: Option<u32>,
 }
 
-impl Transmit<'_> {
+impl<'a> Transmit<'a> {
+	/// Send one datagram without ECN, letting the kernel choose the source and interface.
+	pub fn new(destination: SocketAddr, contents: &'a [u8]) -> Self {
+		Self {
+			destination,
+			contents,
+			ecn: None,
+			segment_size: None,
+			src_ip: None,
+			interface_index: None,
+		}
+	}
+
+	/// An interface alone still needs a packet-info message. Use the destination's wire
+	/// family and leave the source address unspecified for the kernel to select.
+	fn packet_info(&self) -> io::Result<Option<(IpAddr, u32)>> {
+		let Some(index) = self.interface_index else {
+			return Ok(self.src_ip.map(|ip| (ip, 0)));
+		};
+		if index == 0 {
+			// Zero is the kernel sentinel for an unspecified interface, requested with None.
+			return Err(io::ErrorKind::InvalidInput.into());
+		}
+		let dst = self.destination.ip().to_canonical();
+		let ip = match self.src_ip.map(|ip| ip.to_canonical()) {
+			// Linux silently ignores packet info of the wrong family, including its index.
+			Some(ip) if ip.is_ipv4() != dst.is_ipv4() => return Err(io::ErrorKind::InvalidInput.into()),
+			Some(ip) => ip,
+			None if dst.is_ipv4() => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+			None => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+		};
+		Ok(Some((ip, index)))
+	}
+
 	/// Computes the effective segment-size of the packet.
 	///
 	/// Some (older) network drivers don't like being told to do GSO even if
@@ -318,12 +357,8 @@ mod tests {
 	}
 
 	fn make_transmit(contents: &[u8], segment_size: Option<usize>) -> Transmit<'_> {
-		Transmit {
-			destination: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 1)),
-			ecn: None,
-			contents,
-			segment_size,
-			src_ip: None,
-		}
+		let mut transmit = Transmit::new((Ipv4Addr::UNSPECIFIED, 1).into(), contents);
+		transmit.segment_size = segment_size;
+		transmit
 	}
 }

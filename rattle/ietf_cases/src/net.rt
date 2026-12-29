@@ -1,0 +1,497 @@
+//! Several nodes and the connections between them, which bring what they carry in pieces and in any order that QUIC may.
+
+use std::collections::BTreeMap;
+use std::slot::{self as room, Slot};
+use std::time::Duration;
+
+use fetch_coalesce::span::Order;
+use group_cache::group::Prev;
+use kixel_net::Path;
+use live_track::id::Id;
+use moq_wire_ietf::Facts;
+use moq_wire_ietf_wire::Version;
+use moq_wire_ietf_wire::token::Token;
+use track_bridge::Finish;
+use track_reader::{End as Last, Start as First, Subscription};
+
+use crate::node::{Got, Node};
+use crate::port::Act;
+use crate::said::{Piece, live};
+
+/// The most that one [`Op::Run`] does.
+const MAX_ROUNDS: usize = 20_000;
+
+/// Which protocol a connection speaks.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum How {
+    /// This draft of moq-transport.
+    Draft(u64),
+    /// Between two of ours: `kixel-00` or `moq-lite-08`, which carry the same of a track.
+    Native,
+}
+
+/// Where a reader begins.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Join {
+    Latest,
+    Oldest,
+    Time(u64),
+}
+
+/// What a track says of itself.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub priority: u8,
+    pub timescale: u64,
+    /// In milliseconds.
+    pub max_age: Option<u64>,
+    pub is_dynamic: bool,
+    pub ext: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// One more node.
+    Node { is_relay: bool },
+    Connect { client: u64, server: u64, how: How, is_limited: bool, token: Option<Vec<u8>> },
+    /// A connection to somebody who isn't here: the caller says what comes.
+    Dial { node: u64, draft: u64, is_client: bool, is_limited: bool },
+    Cut { wire: u64 },
+
+    /// A node has a broadcast itself.
+    Publish { node: u64, path: String },
+    Unpublish { node: u64, path: String },
+    Make { node: u64, path: String, name: String, shape: Shape, has_groups: bool, has_datagrams: bool },
+    Open { node: u64, path: String, name: String, key: u64, prev: Prev },
+    Write { node: u64, path: String, name: String, key: u64, frame: Piece },
+    Close { node: u64, path: String, name: String, key: u64, finish: Finish },
+    Finish { node: u64, path: String, name: String },
+    Send { node: u64, path: String, name: String, datagram: Piece },
+
+    Read { node: u64, reader: u64, path: String, name: String, start: Join, end: Option<u64>, priority: i8 },
+    Listen { node: u64, reader: u64, path: String, name: String },
+    Stop { node: u64, reader: u64 },
+    /// The node lets go of a track that nobody reads there.
+    Quit { node: u64, path: String, name: String },
+    /// What a reader got since this was last asked.
+    Got { node: u64, reader: u64 },
+    /// What the node knows of a track.
+    Shape { node: u64, path: String, name: String },
+    /// Whether the node knows of a broadcast here.
+    Has { node: u64, path: String },
+
+    /// Whoever dialed a connection lists the tracks of a broadcast there.
+    List { wire: u64, list: u64, path: String },
+    Unlist { wire: u64, list: u64 },
+    /// The names that a list has now.
+    Listed { wire: u64, list: u64 },
+
+    /// The peer that isn't here opens a stream.
+    PeerOpens { wire: u64, is_bidi: bool },
+    PeerWrites { wire: u64, stream: u64, bytes: Vec<u8>, is_fin: bool },
+    PeerResets { wire: u64, stream: u64 },
+    PeerStops { wire: u64, stream: u64 },
+    PeerSends { wire: u64, bytes: Vec<u8> },
+    /// What it got since this was last asked.
+    PeerGot { wire: u64 },
+    /// What a session closed with.
+    Code { wire: u64 },
+    /// What crossed a connection since this was last asked, but for datagrams and what native sessions say.
+    Crossed { wire: u64 },
+
+    /// So many milliseconds pass.
+    Advance(u64),
+    /// Goes on until nothing moves.
+    Run,
+}
+
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Done,
+    Refused,
+    Closed,
+    Number(u64),
+    Got(Vec<Got>),
+    Shape(Option<Shape>),
+    Is(bool),
+    /// `None` if the list failed.
+    Listed(Option<Vec<String>>),
+    Peer { streams: Vec<(u64, Act)>, datagrams: Vec<Vec<u8>> },
+    Code(Option<u64>),
+    Crossed(Vec<Crossed>),
+}
+
+/// Something that a client or a server did to a stream, by its own number for that.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Crossed {
+    pub is_client: bool,
+    pub stream: u64,
+    pub act: Act,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Wire {
+    a: usize,
+    /// `None` if the caller is this end.
+    b: Option<usize>,
+}
+
+struct Parts {
+    nodes: Vec<Node>,
+    wires: BTreeMap<u64, Wire>,
+    dice: u64,
+    crossed: BTreeMap<u64, Vec<Crossed>>,
+}
+
+/// It has to be closed, or all that it holds leaks.
+#[derive(Drop)]
+pub struct Net {
+    parts: Slot<Parts>,
+    is_open: bool,
+    ghost full: { is_open ≡ true → specs.IsFull parts },
+}
+
+pub fn version(draft: u64) -> Option<Version> {
+    match draft {
+        18 => Some(Version::Draft18),
+        20 => Some(Version::Draft20),
+        22 => Some(Version::Draft22),
+        23 => Some(Version::Draft23),
+        _ => None,
+    }
+}
+
+fn facts(shape: Shape) -> Facts {
+    Facts {
+        priority: shape.priority,
+        timescale: shape.timescale,
+        max_age: shape.max_age.map(Duration::from_millis),
+        is_dynamic: shape.is_dynamic,
+        ext: shape.ext,
+    }
+}
+
+fn shape(facts: &Facts) -> Shape {
+    Shape {
+        priority: facts.priority,
+        timescale: facts.timescale,
+        max_age: facts.max_age.map(|it| u64::try_from(it.as_millis()).unwrap_or(u64::MAX)),
+        is_dynamic: facts.is_dynamic,
+        ext: facts.ext.clone(),
+    }
+}
+
+impl Parts {
+    fn close(self) -> bool {
+        let Parts { nodes, wires: _, dice: _, crossed: _ } = self;
+        let mut nodes = nodes;
+        let mut is_clean = true;
+        'nodes: while let Some(node) = nodes.pop() {
+            is_clean = node.close() && is_clean;
+        }
+        nodes.destroy_empty();
+        is_clean
+    }
+
+    /// A number below `count`, or 0.
+    fn roll(&mut self, count: usize) -> usize {
+        self.dice = self.dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        if count == 0 { 0 } else { (self.dice >> 33) as usize % count }
+    }
+
+    fn node(&mut self, number: u64) -> Option<&mut Node> {
+        self.nodes.get_mut(usize::try_from(number).ok()?)
+    }
+
+    fn peer(&mut self, wire: u64) -> Option<&mut Node> {
+        let Wire { a, b: None } = *self.wires.get(&wire)? else { return None };
+        self.nodes.get_mut(a)
+    }
+
+    /// Brings one thing from one end of a connection to the other. False if there is none.
+    fn carry(&mut self, wire: u64, from: usize, to: usize) -> bool {
+        let dice = self.roll(1 << 30);
+        let Some(node) = self.nodes.get_mut(from) else { return false };
+        if let Some(say) = node.say(wire) {
+            if let Some(node) = self.nodes.get_mut(to) {
+                node.hear(wire, say);
+            }
+            return true;
+        }
+        let Some(port) = node.port(wire) else { return false };
+        if let Some(bytes) = port.next_datagram() {
+            if let Some(node) = self.nodes.get_mut(to) {
+                node.datagram(wire, &bytes);
+            }
+            return true;
+        }
+        let busy = port.busy();
+        if busy.is_empty() {
+            let Some(code) = port.closed() else { return false };
+            let Some(node) = self.nodes.get_mut(to) else { return false };
+            if node.is_closed(wire) {
+                return false;
+            }
+            node.cut(wire, code);
+            return true;
+        }
+        let Some(stream) = busy.get(dice % busy.len()).copied() else { return false };
+        // Some come whole, and some in pieces.
+        let most = if dice % 3 == 0 { 0 } else { dice % 47 + 1 };
+        let Some(act) = port.take(stream, most) else { return false };
+        let theirs = port.called(stream);
+        let is_client = self.wires.get(&wire).map_or(false, |it| it.a == from);
+        if let Some(crossed) = self.crossed.get_mut(&wire) {
+            crossed.push(Crossed { is_client, stream, act: act.clone() });
+        }
+        let Some(node) = self.nodes.get_mut(to) else { return false };
+        if node.is_closed(wire) {
+            return true;
+        }
+        match (act, theirs) {
+            (Act::Open { is_bidi }, _) => {
+                let Some(theirs) = node.accepted(wire, is_bidi) else { return true };
+                if let Some(port) = node.port(wire) {
+                    port.name(theirs, stream);
+                }
+                if let Some(port) = self.nodes.get_mut(from).and_then(|node| node.port(wire)) {
+                    port.name(stream, theirs);
+                }
+            }
+            (Act::Write(bytes), Some(theirs)) => node.came(wire, theirs, &bytes, false),
+            (Act::Finish, Some(theirs)) => node.came(wire, theirs, &[], true),
+            (Act::Reset(_), Some(theirs)) => node.was_reset(wire, theirs),
+            (Act::Stop(_), Some(theirs)) => node.was_stopped(wire, theirs),
+            _ => {}
+        }
+        true
+    }
+
+    fn run(&mut self) -> bool {
+        for _ in 0..MAX_ROUNDS {
+            let mut is_busy = false;
+            for node in self.nodes.iter_mut() {
+                is_busy = node.step() || is_busy;
+            }
+            let mut wires = Vec::new();
+            for (number, wire) in self.wires.iter() {
+                wires.push((*number, *wire));
+            }
+            for (number, Wire { a, b }) in wires {
+                let Some(b) = b else { continue };
+                is_busy = self.carry(number, a, b) || is_busy;
+                is_busy = self.carry(number, b, a) || is_busy;
+            }
+            if !is_busy {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn connect(&mut self, client: u64, server: u64, how: How, is_limited: bool, token: Option<Vec<u8>>) -> Option<u64> {
+        let version = match how {
+            How::Draft(draft) => Some(version(draft)?),
+            How::Native => None,
+        };
+        let wire = Wire { a: usize::try_from(client).ok()?, b: Some(usize::try_from(server).ok()?) };
+        let number = self.wires.len() as u64;
+        let token = token.map(|value| Token { kind: 0, value });
+        if client == server || self.nodes.len() as u64 <= client || self.nodes.len() as u64 <= server {
+            return None;
+        }
+        // Only the server limits what its peer gets.
+        self.node(client)?.connect(number, version, true, false, token);
+        self.node(server)?.connect(number, version, false, is_limited, None);
+        self.wires.insert(number, wire);
+        self.crossed.insert(number, Vec::new());
+        Some(number)
+    }
+
+    fn dial(&mut self, node: u64, draft: u64, is_client: bool, is_limited: bool) -> Option<u64> {
+        let version = version(draft)?;
+        let number = self.wires.len() as u64;
+        self.node(node)?.connect(number, Some(version), is_client, is_limited, None);
+        self.wires.insert(number, Wire { a: usize::try_from(node).ok()?, b: None });
+        Some(number)
+    }
+
+    fn take(&mut self, op: Op) -> Option<Reply> {
+        match op {
+            Op::Node { is_relay } => {
+                let number = self.nodes.len() as u64;
+                let node = Node::new(number.saturating_add(1), is_relay, 1 << 20)?;
+                self.nodes.push(node);
+                return Some(Reply::Number(number));
+            }
+            Op::Connect { client, server, how, is_limited, token } => {
+                return Some(Reply::Number(self.connect(client, server, how, is_limited, token)?));
+            }
+            Op::Dial { node, draft, is_client, is_limited } => {
+                return Some(Reply::Number(self.dial(node, draft, is_client, is_limited)?));
+            }
+            Op::Cut { wire } => {
+                let Wire { a, b } = *self.wires.get(&wire)?;
+                self.nodes.get_mut(a)?.cut(wire, 0);
+                self.nodes.get_mut(b?)?.cut(wire, 0);
+            }
+            Op::Publish { node, path } => {
+                let path = Path::new(&path).ok()?;
+                if !self.node(node)?.hub.publish(path) {
+                    return None;
+                }
+            }
+            Op::Unpublish { node, path } => {
+                let path = Path::new(&path).ok()?;
+                self.node(node)?.hub.unpublish(&path);
+            }
+            Op::Make { node, path, name, shape, has_groups, has_datagrams } => {
+                let path = Path::new(&path).ok()?;
+                self.node(node)?.hub.make(path, name, facts(shape), has_groups, has_datagrams);
+            }
+            Op::Open { node, path, name, key, prev } => {
+                let path = Path::new(&path).ok()?;
+                let id = Id::new(key, live(prev))?;
+                return Some(Reply::Is(self.node(node)?.hub.open_group(&path, &name, id)));
+            }
+            Op::Write { node, path, name, key, frame } => {
+                let path = Path::new(&path).ok()?;
+                return Some(Reply::Is(self.node(node)?.hub.write(&path, &name, key, frame)));
+            }
+            Op::Close { node, path, name, key, finish } => {
+                let path = Path::new(&path).ok()?;
+                return Some(Reply::Is(self.node(node)?.hub.close_group(&path, &name, key, finish)));
+            }
+            Op::Finish { node, path, name } => {
+                let path = Path::new(&path).ok()?;
+                return Some(Reply::Is(self.node(node)?.hub.finish_track(&path, &name)));
+            }
+            Op::Send { node, path, name, datagram } => {
+                let path = Path::new(&path).ok()?;
+                return Some(Reply::Is(self.node(node)?.hub.send(&path, &name, datagram)));
+            }
+            Op::Read { node, reader, path, name, start, end, priority } => {
+                let path = Path::new(&path).ok()?;
+                let want = Subscription {
+                    start: match start {
+                        Join::Latest => First::Latest,
+                        Join::Oldest => First::Oldest,
+                        Join::Time(ts) => First::Time(ts),
+                    },
+                    end: match end {
+                        Some(key) => Last::Key(key),
+                        None => Last::None,
+                    },
+                    priority,
+                    order: Order::Ascending,
+                    max_delay: None,
+                };
+                self.node(node)?.read(reader, path, name, Some(want));
+            }
+            Op::Listen { node, reader, path, name } => {
+                let path = Path::new(&path).ok()?;
+                self.node(node)?.read(reader, path, name, None);
+            }
+            Op::Stop { node, reader } => self.node(node)?.stop(reader),
+            Op::Quit { node, path, name } => {
+                let path = Path::new(&path).ok()?;
+                return Some(Reply::Is(self.node(node)?.quit(&path, &name)));
+            }
+            Op::Got { node, reader } => return Some(Reply::Got(self.node(node)?.got(reader))),
+            Op::Shape { node, path, name } => {
+                let path = Path::new(&path).ok()?;
+                let node = self.node(node)?;
+                for entry in node.hub.entries.iter() {
+                    if entry.path == path && entry.name == name {
+                        return Some(Reply::Shape(entry.facts.as_ref().map(shape)));
+                    }
+                }
+                return Some(Reply::Shape(None));
+            }
+            Op::Has { node, path } => {
+                let path = Path::new(&path).ok()?;
+                return Some(Reply::Is(self.node(node)?.hub.find(&path).is_some()));
+            }
+            Op::List { wire, list, path } => {
+                let path = Path::new(&path).ok()?;
+                let Wire { a, .. } = *self.wires.get(&wire)?;
+                return Some(Reply::Is(self.nodes.get_mut(a)?.list(wire, list, path)));
+            }
+            Op::Unlist { wire, list } => {
+                let Wire { a, .. } = *self.wires.get(&wire)?;
+                self.nodes.get_mut(a)?.unlist(wire, list);
+            }
+            Op::Listed { wire, list } => {
+                let Wire { a, .. } = *self.wires.get(&wire)?;
+                let listed = self.nodes.get_mut(a)?.hub.lists.get(&list)?;
+                let mut names = Vec::new();
+                for name in listed.tracks.keys() {
+                    names.push(name.clone());
+                }
+                return Some(Reply::Listed(if listed.has_failed { None } else { Some(names) }));
+            }
+            Op::PeerOpens { wire, is_bidi } => {
+                let stream = self.peer(wire)?.accepted(wire, is_bidi)?;
+                return Some(Reply::Number(stream));
+            }
+            Op::PeerWrites { wire, stream, bytes, is_fin } => self.peer(wire)?.came(wire, stream, &bytes, is_fin),
+            Op::PeerResets { wire, stream } => self.peer(wire)?.was_reset(wire, stream),
+            Op::PeerStops { wire, stream } => self.peer(wire)?.was_stopped(wire, stream),
+            Op::PeerSends { wire, bytes } => self.peer(wire)?.datagram(wire, &bytes),
+            Op::PeerGot { wire } => {
+                let port = self.peer(wire)?.port(wire)?;
+                let mut streams = Vec::new();
+                for stream in port.busy() {
+                    for _ in 0..u64::MAX {
+                        let Some(act) = port.take(stream, 0) else { break };
+                        streams.push((stream, act));
+                    }
+                }
+                let mut datagrams = Vec::new();
+                for _ in 0..u64::MAX {
+                    let Some(bytes) = port.next_datagram() else { break };
+                    datagrams.push(bytes);
+                }
+                return Some(Reply::Peer { streams, datagrams });
+            }
+            Op::Code { wire } => {
+                let Wire { a, .. } = *self.wires.get(&wire)?;
+                return Some(Reply::Code(self.nodes.get_mut(a)?.port(wire)?.closed()));
+            }
+            Op::Crossed { wire } => return Some(Reply::Crossed(std::mem::take(self.crossed.get_mut(&wire)?))),
+            Op::Advance(count) => {
+                for node in self.nodes.iter_mut() {
+                    node.hub.now = node.hub.now.saturating_add(Duration::from_millis(count));
+                    node.hub.routes.clock(node.hub.now);
+                    node.hub.routes.timeout(node.hub.now);
+                    node.tire();
+                }
+            }
+            Op::Run => return Some(Reply::Is(self.run())),
+        }
+        Some(Reply::Done)
+    }
+}
+
+impl Net {
+    /// `dice` decides in which order things arrive.
+    pub fn new(dice: u64) -> Net {
+        let [mut parts] = room::empty_array();
+        parts.put(Parts { nodes: Vec::new(), wires: BTreeMap::new(), dice, crossed: BTreeMap::new() });
+        Net { parts, is_open: true }
+    }
+
+    pub fn take(&mut self, op: Op) -> Reply {
+        if self.is_open { self.parts.get_mut().take(op).unwrap_or(Reply::Refused) } else { Reply::Closed }
+    }
+
+    /// Gives everything back, and says whether that was all: no slab has a byte that is still in use, and no node holds a name, a
+    /// ticket or a permit.
+    pub fn close(&mut self) -> bool {
+        if !self.is_open {
+            return false;
+        }
+        self.is_open = false;
+        self.parts.take().close()
+    }
+}

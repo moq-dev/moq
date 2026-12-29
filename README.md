@@ -83,9 +83,9 @@ It isn't the right tool for everything:
 | **Fan-out** | Relays merge subscriptions, cache, and cluster; the CDN market is young | An SFU forwards to each viewer; large audiences need cascading | Any HTTP CDN; the most proven at scale | Point-to-point; repackage for viewers | Build your own |
 | **Congestion** | Skips old groups, sends audio and new video first | Lowers quality and drops frames | Buffers, or switches rendition | RTMP stalls; SRT drops late packets | Everything waits in one TCP queue |
 | **Infra & NAT** | UDP + TCP 443 straight to the relay. No TURN, but [no L7 HTTP reverse proxy](doc/setup/hosting.md) in front of `moq-relay` either | ICE and STUN, plus TURN on strict networks | Plain HTTPS through any proxy | Dedicated ports | HTTP proxies that allow upgrades |
-| **Browsers** | WebTransport in Chrome, Edge, and Firefox 153+. Safari and iOS [fall back to WebSocket](https://doc.moq.dev/lib/js/#browser-support) (TCP), and need WebCodecs (16.4+, with polyfills before 17.4) or `moq export hls` | Built into every major browser, Safari included | Native on Apple, `hls.js` elsewhere | None | Transport only; bring a player |
+| **Browsers** | WebTransport in Chrome, Edge, and Firefox 153+. Safari and iOS 17.4+ [fall back to WebSocket](https://doc.moq.dev/lib/js/#browser-support) (TCP) with WebCodecs, or use `moq export hls` for older devices | Built into every major browser, Safari included | Native on Apple, `hls.js` elsewhere | None | Transport only; bring a player |
 | **Commercial DRM** | No player support | None | FairPlay, Widevine, PlayReady | None | None |
-| **Bridge to MoQ** | n/a | [WHIP in, WHEP out](https://doc.moq.dev/bin/webrtc) | [HLS in, HLS/DASH out](https://doc.moq.dev/bin/hls) | [RTMP](https://doc.moq.dev/bin/rtmp) and [SRT](https://doc.moq.dev/bin/srt), both ways | [`@moq/json`](js/json) for state and events |
+| **Bridge to MoQ** | n/a | [WHIP in, WHEP out](https://doc.moq.dev/bin/webrtc) | [HLS in and out](https://doc.moq.dev/bin/hls) | [RTMP](https://doc.moq.dev/bin/rtmp) and [SRT](https://doc.moq.dev/bin/srt), both ways | [`@moq/json`](js/json) for state and events |
 
 Need DRM or existing TV apps today? Use HLS. Need a 1:1 call and nothing more? WebRTC is already in the browser. The gateways let you move one piece at a time; see the [full comparison](https://doc.moq.dev/concept/use-case/compare).
 
@@ -99,7 +99,7 @@ Each number holds only for the conditions beside it. Rerun them from a [dev shel
 | --- | --- | --- | --- |
 | **Queueing delay under bufferbloat** | p95 **43 ms** with KBR, our default congestion control, against 636 ms with CUBIC (98% and 100% utilization) | [Simulated](bench/cc-sim/README.md) 30 s bulk upload over 4 Mbit/s, 40 ms RTT, and a 16x BDP drop-tail queue; mean of 3 seeds | `just bench-cc` |
 | **Relay fan-out on one core** | **19,893 frames/s** to 2,000 viewers, 0 groups lost, 45.9 µs CPU per frame, 534 MiB peak RSS | 2026-12-16, aarch64 Linux, relay pinned to one CPU and the load generator unpinned, median of 10 runs. 300 B chat messages at 10 Hz, not video. p99 latency was 1.8 s with the 2 s join burst included | [Pinned recipe and commits](.github/release-perf.md#dedicated-quic-io-2026-12-16). `just bench-relay origin/release quic` runs the same workload unpinned, so its numbers differ |
-| **Browser frame delay** | p50 **105 ms**, p95 125 ms from canvas paint to presentation | [2026-12-20 CI run](https://github.com/moq-dev/moq/actions/runs/50650828222): one 3 s pass of 720p30 H.264 at 2.5 Mbit/s, headless Chromium with software codecs, relay on the same host, so no network delay | [`just bench-browser --scenarios media`](bench/browser/README.md) |
+| **Browser frame delay** | p50 **54.4 ms**, p95 61.3 ms from canvas paint to presentation | [2026-12-27 run](https://doc.moq.dev/benchmarks#browser-playback) at [`f3f0c142c6`](https://github.com/moq-dev/moq/commit/f3f0c142c6): 10 s pass (301 matched frames) of 720p30 H.264 at 2.5 Mbit/s, headless Chromium with software codecs, local relay, so no network delay | [`just bench-browser --scenarios media`](bench/browser/README.md) |
 | **Player download** | **339 kB** gzip, 288 kB Brotli for `<moq-watch>` | [First-load JS](sh/size/bundles.ts) at [`886248be7d`](https://github.com/moq-dev/moq/commit/886248be7d) (2026-12-26), minified. Codec fallbacks load only when needed | `just js build && bun sh/size/bundles.ts .tmp/size` |
 
 When that simulator's link instead steps from 4 to 1 Mbit/s once, over a 4x BDP queue, KBR drains the backlog in 1.81 s and CUBIC never does before the link recovers 10 s later. Don't read that as a bound: deeper drops, or ones that land elsewhere in the probe cycle, have taken up to 11 s to detect ([#13929](https://github.com/moq-dev/moq/issues/13929)).
@@ -201,7 +201,7 @@ Ready-to-run binaries and plugins ([docs](https://doc.moq.dev/bin/)):
 - **[`moq-relay`](rs/moq-relay)** ([docs](https://doc.moq.dev/bin/relay/)): scalable relay server with RAM caching, JWT auth, multi-region clustering, HTTP/metrics, and zero-downtime upgrades.
 - **[`moq-cli`](rs/moq-cli)** (`moq`, [docs](https://doc.moq.dev/bin/cli)): all-in-one CLI media router to pipe FFmpeg, capture cameras and screens natively, play in a terminal or window, transcode ABR ladders on demand, record to S3/MP4, and [inspect relays](https://doc.moq.dev/bin/inspect). Capture, windowed playback, and transcoding are off by default: build with the `capture`, `play`, and `transcode` Cargo features (see [`rs/moq-cli/Cargo.toml`](rs/moq-cli/Cargo.toml)).
 - **Plugins & studio**: [OBS Studio plugin & ingest router](https://github.com/moq-dev/obs) ([docs](https://doc.moq.dev/bin/obs)), [GStreamer plugin](rs/moq-gst) ([docs](https://doc.moq.dev/bin/gstreamer)), and [moq-studio](https://github.com/moq-dev/studio) (native GPU streaming studio).
-- **Drop-in gateways**: bridge legacy stacks via `moq import` / `moq export` or embed the Rust crates directly: [WebRTC (WHIP/WHEP)](rs/moq-webrtc) ([docs](https://doc.moq.dev/bin/webrtc)), [HLS/DASH](rs/moq-hls) ([docs](https://doc.moq.dev/bin/hls)), [RTMP/E-RTMP](rs/moq-rtmp) ([docs](https://doc.moq.dev/bin/rtmp)), [SRT](rs/moq-srt) ([docs](https://doc.moq.dev/bin/srt)), [RTSP](rs/moq-rtsp), and [MPEG-TS](rs/moq-mux) ([docs](https://doc.moq.dev/bin/ts)).
+- **Drop-in gateways**: bridge legacy stacks via `moq import` / `moq export` or embed the Rust crates directly: [WebRTC (WHIP/WHEP)](rs/moq-webrtc) ([docs](https://doc.moq.dev/bin/webrtc)), [HLS](rs/moq-hls) ([docs](https://doc.moq.dev/bin/hls)), [RTMP/E-RTMP](rs/moq-rtmp) ([docs](https://doc.moq.dev/bin/rtmp)), [SRT](rs/moq-srt) ([docs](https://doc.moq.dev/bin/srt)), [RTSP](rs/moq-rtsp), and [MPEG-TS](rs/moq-mux) ([docs](https://doc.moq.dev/bin/ts)).
 
 ### Libraries & Bindings
 
@@ -216,12 +216,12 @@ Two primary implementations (Rust and TypeScript) plus 6 native bindings, all sp
 | Authorization | [`moq-auth`](rs/moq-auth) | [`@moq/auth`](js/auth) |
 
 **Native language bindings** (wrapping [`rs/moq-ffi`](rs/moq-ffi) via UniFFI, plus a plain C ABI; see [Layers](https://doc.moq.dev/lib/layers)):
-[Swift](swift) ([docs](https://doc.moq.dev/lib/swift/)) ·
-[Kotlin](kt) ([docs](https://doc.moq.dev/lib/kt/)) ·
 [Python](py/moq-rs) ([docs](https://doc.moq.dev/lib/py/)) ·
-[Go](go) ([docs](https://doc.moq.dev/lib/go/)) ·
 [C++](cpp/moq) ([docs](https://doc.moq.dev/lib/cpp/)) ·
-[C (`libmoq`)](rs/libmoq) ([docs](https://doc.moq.dev/lib/c/))
+[C (`moq-c` / `libmoq`)](c/moq) ([docs](https://doc.moq.dev/lib/c/)) ·
+maintenance-only: [Swift](swift) ([docs](https://doc.moq.dev/lib/swift/)) ·
+[Kotlin](kt) ([docs](https://doc.moq.dev/lib/kt/)) ·
+[Go](go) ([docs](https://doc.moq.dev/lib/go/))
 
 ## Architecture
 

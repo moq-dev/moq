@@ -222,7 +222,11 @@ impl Cluster {
 			);
 			if let Some(connect) = &self.shared.connect {
 				anyhow::ensure!(
-					connect.versions().iter().any(moq_net::Version::has_request_path),
+					connect
+						.connect
+						.versions()
+						.iter()
+						.any(moq_net::Version::has_request_path),
 					"--cluster-lan needs --connect-version to include a version that carries a request path (moq-lite-05 and newer, or any moq-transport version)"
 				);
 			} else {
@@ -247,7 +251,7 @@ impl Cluster {
 				.connect
 				.as_ref()
 				.context("cluster.api.url with an http(s) URL needs a dial template (call Cluster::with_connect)")?
-				.tls
+				.resolve_tls()?
 				.build()?;
 			Some(crate::http_client::build(&url, &tls, &self.shared.config.api.root)?)
 		} else {

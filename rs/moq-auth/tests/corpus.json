@@ -279,6 +279,12 @@
 			"claims": { "root": "/demo/", "publish": [""], "subscribe": [] }
 		},
 		{
+			"name": "subtree_patterns_within_a_bare_key_scope",
+			"key": "scoped",
+			"payload": { "root": "project", "publish": ["live/room/**"], "subscribe": ["watch/**"] },
+			"claims": { "root": "project", "publish": ["live/room"], "subscribe": ["watch"] }
+		},
+		{
 			"name": "outside_the_key_scope",
 			"key": "scoped",
 			"payload": { "root": "project", "publish": ["other"] },
@@ -1328,6 +1334,7 @@
 			"mounts",
 			"peer",
 			"publish",
+			"publisher",
 			"push",
 			"revalidate",
 			"root",

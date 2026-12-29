@@ -1,0 +1,226 @@
+//! Who waits for which fetch.
+
+/// What a waiter waits for.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub(crate) enum Until {
+    /// Where its own span starts.
+    Start,
+    /// Where another's does, to ask again then.
+    Turn,
+    /// All that the lane brings.
+    End,
+}
+
+/// The wait of one waiter for one lane, or for room for one. It is linear, so each becomes a [`Settled`].
+pub(crate) struct Owed {
+    waiter: u64,
+    lane: Option<u64>,
+    until: Until,
+    priority: i8,
+}
+
+/// What a waiter has to know.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// No group in its span is below this key. It has to ask from there on now.
+    Start(u64),
+    /// It has to ask again, since what it waited for is known now.
+    Again,
+    /// The fetch brought all that it will.
+    Answered,
+    /// Upstream can't answer. What the cache has is all there is.
+    Failed,
+}
+
+/// The end of a wait. It is linear, so the waiter gets to know.
+pub struct Settled {
+    waiter: u64,
+    outcome: Outcome,
+}
+
+impl Settled {
+    pub(crate) fn new(waiter: u64, outcome: Outcome) -> Settled
+        ensures { result.waiter ≡ waiter }
+    {
+        Settled { waiter, outcome }
+    }
+
+    pub fn redeem(self) -> (u64, Outcome)
+        ensures { (result.0 ≡ self.waiter) × (result.1 ≡ self.outcome) }
+    {
+        let Settled { waiter, outcome } = self;
+        (waiter, outcome)
+    }
+}
+
+/// What ends waits.
+#[derive(Clone, Copy, Drop)]
+pub(crate) enum Event {
+    /// It is known where the lane starts, or else where it ends.
+    Resolved { lane: u64, start: u64 },
+    Ended { lane: u64, is_failed: bool },
+    /// Nothing more comes.
+    Closed,
+}
+
+impl Owed {
+    pub(crate) fn new(waiter: u64, lane: Option<u64>, until: Until, priority: i8) -> Owed
+        ensures { result ≡ record { waiter = waiter; lane = lane; until = until; priority = priority } }
+    {
+        Owed { waiter, lane, until, priority }
+    }
+
+    /// Only for a waiter that no longer wants to know.
+    fn forget(self) {
+        let Owed { waiter: _, lane: _, until: _, priority: _ } = self;
+    }
+
+    fn outcome(&self, event: Event) -> Option<Outcome>
+        ensures ended {
+            (lane : ℕ) (is_failed : Bool) → event ≡ types.owed-Event.Ended lane is_failed → result ≡ None
+            → (self.now.lane ≢ None) × (self.now.lane ≢ Some lane)
+        }
+        ensures closed { event ≡ types.owed-Event.Closed → result ≢ None }
+    {
+        match event {
+            Event::Closed => Some(Outcome::Failed),
+            Event::Resolved { lane, start } if self.lane == Some(lane) => match self.until {
+                Until::Start => Some(Outcome::Start(start)),
+                Until::Turn => Some(Outcome::Again),
+                Until::End => None,
+            },
+            Event::Resolved { .. } => None,
+            Event::Ended { lane, is_failed } => match self.lane {
+                // There is room for another now.
+                None => Some(Outcome::Again),
+                Some(it) if it != lane => None,
+                Some(_) => match self.until {
+                    Until::Turn => Some(Outcome::Again),
+                    _ if is_failed => Some(Outcome::Failed),
+                    Until::Start => Some(Outcome::Again),
+                    Until::End => Some(Outcome::Answered),
+                },
+            },
+        }
+    }
+}
+
+/// Settles the waits that the event ends, each once.
+pub(crate) fn settle(waits: &mut Vec<Owed>, settled: &mut Vec<Settled>, event: Event)
+    ensures each {
+        (waiter : ℕ) → specs.waits waiter waits.new + specs.ends waiter settled.new
+        ≡ specs.waits waiter waits.old + specs.ends waiter settled.old
+    }
+    ensures ended {
+        (lane : ℕ) (is_failed : Bool) → event ≡ types.owed-Event.Ended lane is_failed
+        → specs.Each (specs.IsElsewhere lane) waits.new
+    }
+    ensures closed { event ≡ types.owed-Event.Closed → waits.new ≡ [] }
+    ensures placed {
+        (lanes : List types.lanes-Lane) → specs.Each (specs.IsPlaced lanes) waits.old
+        → specs.Each (specs.IsPlaced lanes) waits.new
+    }
+{
+    let mut left = core::mem::take(waits);
+    'left: while let Some(owed) = left.pop() {
+        match owed.outcome(event) {
+            Some(outcome) => {
+                let Owed { waiter, lane: _, until: _, priority: _ } = owed;
+                settled.push(Settled::new(waiter, outcome));
+            }
+            None => waits.push(owed),
+        }
+    }
+    left.destroy_empty();
+}
+
+/// Takes out what a waiter waits for, which gave up or asks anew.
+pub(crate) fn withdraw(waits: &mut Vec<Owed>, waiter: u64)
+    ensures gone { specs.waits waiter waits.new ≡ 0 }
+    ensures others { (other : ℕ) → other ≢ waiter → specs.waits other waits.new ≡ specs.waits other waits.old }
+    ensures placed {
+        (lanes : List types.lanes-Lane) → specs.Each (specs.IsPlaced lanes) waits.old
+        → specs.Each (specs.IsPlaced lanes) waits.new
+    }
+{
+    let mut left = core::mem::take(waits);
+    'left: while let Some(owed) = left.pop() {
+        if owed.waiter == waiter {
+            owed.forget();
+        } else {
+            waits.push(owed);
+        }
+    }
+    left.destroy_empty();
+}
+
+/// Changes the priority of all that a waiter waits for.
+pub(crate) fn reprioritize(waits: &mut Vec<Owed>, waiter: u64, priority: i8)
+    ensures each { (other : ℕ) → specs.waits other waits.new ≡ specs.waits other waits.old }
+    ensures placed {
+        (lanes : List types.lanes-Lane) → specs.Each (specs.IsPlaced lanes) waits.old
+        → specs.Each (specs.IsPlaced lanes) waits.new
+    }
+{
+    let mut left = core::mem::take(waits);
+    'left: while let Some(owed) = left.pop() {
+        let Owed { waiter: who, lane, until, priority: before } = owed;
+        waits.push(Owed::new(who, lane, until, if who == waiter { priority } else { before }));
+    }
+    left.destroy_empty();
+}
+
+pub(crate) fn is_waiting(waits: &[Owed], waiter: u64) -> bool
+    ensures { result ≡ false → specs.waits waiter waits.now ≡ 0 }
+{
+    for owed in waits.iter() {
+        if owed.waiter == waiter {
+            return true;
+        }
+    }
+    false
+}
+
+/// The lanes that the waiter waits for.
+pub(crate) fn lanes(waits: &[Owed], waiter: u64) -> Vec<Option<u64>> {
+    let mut lanes = Vec::new();
+    for owed in waits.iter() {
+        if owed.waiter == waiter {
+            lanes.push(owed.lane);
+        }
+    }
+    lanes
+}
+
+/// Who gets what a lane brings, each once.
+pub(crate) fn readers(waits: &[Owed], lane: u64) -> Vec<u64> {
+    let mut readers = Vec::new();
+    for owed in waits.iter() {
+        if owed.lane == Some(lane) && owed.until == Until::End {
+            readers.push(owed.waiter);
+        }
+    }
+    readers
+}
+
+/// Whether the newest wait is this one already.
+pub(crate) fn is_newest(waits: &[Owed], waiter: u64, lane: u64, until: Until) -> bool
+    ensures { result ≡ true → 1 ≤ specs.waits waiter waits.now }
+{
+    let Some(at) = waits.len().checked_sub(1) else { return false };
+    let owed = &waits[at];
+    owed.waiter == waiter && owed.lane == Some(lane) && owed.until == until
+}
+
+/// The highest priority of those who wait for a lane, or `None` if nobody does.
+pub(crate) fn top(waits: &[Owed], lane: u64) -> Option<i8>
+    ensures { specs.IsTop lane waits.now result }
+{
+    let mut best: Option<i8> = None;
+    for owed in waits.iter() {
+        if owed.lane == Some(lane) && best.is_none_or(|best| best < owed.priority) {
+            best = Some(owed.priority);
+        }
+    }
+    best
+}

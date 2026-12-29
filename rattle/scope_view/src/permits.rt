@@ -1,0 +1,148 @@
+//! What was handed out under each scope.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+
+use kixel_net::{Path, Prefixes};
+
+use crate::scope::{Rules, ScopeId, Scopes};
+
+/// The right to go on with one announcement, publication, subscription, fetch, or run of datagrams.
+///
+/// It is linear, so whoever has one gives it back with [`Permits::release`], revoked or not.
+pub struct Permit {
+    id: u64,
+}
+
+impl Permit {
+    /// What [`Permits::revoked`] calls it.
+    pub fn id(&self) -> u64
+        ensures { result ≡ self.now.id }
+    {
+        self.id
+    }
+}
+
+/// What a permit was given for.
+#[derive(Clone, Drop)]
+struct Held {
+    scope: ScopeId,
+    path: Path,
+}
+
+/// The scopes, and the permits given under each.
+#[derive(Clone, Drop)]
+pub struct Permits {
+    scopes: Scopes,
+    next: u64,
+    held: BTreeMap<u64, Held>,
+    /// Each scope beside each permit under it.
+    under: BTreeSet<(u64, u64)>,
+    revoked: Vec<u64>,
+}
+
+impl Permits {
+    pub fn new() -> Permits {
+        Permits { scopes: Scopes::new(), next: 0, held: BTreeMap::new(), under: BTreeSet::new(), revoked: Vec::new() }
+    }
+
+    pub fn scopes(&self) -> &Scopes
+        ensures { result.now ≡ self.now.scopes }
+    {
+        &self.scopes
+    }
+
+    /// [`Scopes::derive`].
+    pub fn derive(&mut self, above: Option<ScopeId>, rules: Rules) -> Option<ScopeId> {
+        self.scopes.derive(above, rules)
+    }
+
+    /// Let `scope` allow `prefixes`, below its root, from now on. Returns each scope that it may have changed what is
+    /// allowed of, `scope` among them: none once it was revoked.
+    pub fn set(&mut self, scope: ScopeId, prefixes: Prefixes) -> Vec<ScopeId> {
+        if !self.scopes.set(scope, prefixes) {
+            return Vec::new();
+        }
+        let changed = self.scopes.within(scope);
+        self.sweep(&changed);
+        changed
+    }
+
+    /// End `scope` and all that lie within it, for good. Returns each.
+    pub fn revoke(&mut self, scope: ScopeId) -> Vec<ScopeId> {
+        let ended = self.scopes.revoke(scope);
+        self.sweep(&ended);
+        ended
+    }
+
+    /// Revoke each permit under `scopes` whose path its scope doesn't allow any more.
+    fn sweep(&mut self, scopes: &[ScopeId]) {
+        let mut gone = Vec::new();
+        for scope in scopes {
+            for (at, id) in self.under.range((Bound::Included(&(scope.0, 0)), Bound::Unbounded)) {
+                if *at != scope.0 {
+                    break;
+                }
+                let is_allowed = match self.held.get(id) {
+                    Some(held) => self.scopes.allows(held.scope, &held.path),
+                    None => false,
+                };
+                if !is_allowed {
+                    gone.push(*id);
+                }
+            }
+        }
+        for id in gone {
+            self.forget(id);
+            self.revoked.push(id);
+        }
+    }
+
+    fn forget(&mut self, id: u64)
+        ensures { specs.held_at self.new.held id ≡ None }
+    {
+        if let Some(held) = self.held.remove(&id) {
+            self.under.remove(&(held.scope.0, id));
+        }
+    }
+
+    /// A permit for `path`, as the node names it. `None` if `scope` doesn't allow it.
+    pub fn permit(&mut self, scope: ScopeId, path: &Path) -> Option<Permit> {
+        if !self.scopes.allows(scope, path) {
+            return None;
+        }
+        let id = self.next;
+        self.next = self.next.checked_add(1)?;
+        self.held.insert(id, Held { scope, path: path.clone() });
+        self.under.insert((scope.0, id));
+        Some(Permit { id })
+    }
+
+    /// Whether what `permit` was given for may go on: it wasn't revoked, and its scope allows the path now.
+    pub fn is_active(&self, permit: &Permit) -> bool
+        ensures { result ≡ true → specs.Active self.now permit.now.id }
+    {
+        match self.held.get(&permit.id) {
+            Some(held) => self.scopes.allows(held.scope, &held.path),
+            None => false,
+        }
+    }
+
+    /// Give `permit` back.
+    pub fn release(&mut self, permit: Permit) {
+        let Permit { id } = permit;
+        self.forget(id);
+    }
+
+    /// Take the permits that were revoked since the last call, in order.
+    pub fn revoked(&mut self) -> Vec<u64>
+        ensures { (result ≡ self.old.revoked) × (self.new.revoked ≡ []) }
+    {
+        std::mem::take(&mut self.revoked)
+    }
+
+    /// How many are out and weren't revoked.
+    pub fn len(&self) -> usize {
+        self.held.len()
+    }
+}

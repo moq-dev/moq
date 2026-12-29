@@ -132,6 +132,7 @@ fn check(
 			}
 			let mut group = decoder.group();
 			for (f, frame) in encoded.frames.iter().enumerate() {
+				let initial = floor.is_none();
 				let floor = *floor.get_or_insert(frame.offset);
 				let mut expected: Vec<_> = ranges(timeline.iter().copied().filter(|index| *index < frame.offset))
 					.into_iter()
@@ -156,20 +157,36 @@ fn check(
 				};
 				expected.extend(ranges(missing.iter().copied()).into_iter().map(Event::Skip));
 				notified.extend(missing);
+				let mut unseen = Vec::new();
 				for (i, value) in frame.records.iter().enumerate() {
 					let index = frame.offset + i as u64;
 					if index >= start && notified.insert(index) {
-						expected.push(Event::Push {
-							index,
-							value: value.clone(),
-						});
+						unseen.push(value.clone());
 					}
+				}
+				let index = end - unseen.len() as u64;
+				if !initial
+					&& expected.is_empty()
+					&& let [value] = unseen.as_slice()
+				{
+					expected.push(Event::Push {
+						index,
+						value: value.clone(),
+					});
+				} else if !unseen.is_empty() {
+					expected.push(Event::Checkpoint { index, records: unseen });
 				}
 				group.decode(&frame.encoded.payload).unwrap();
 				let events: Vec<_> = std::iter::from_fn(|| group.next_event()).collect();
 				prop_assert_eq!(&events, &expected, "{} group {} frame {}", mode, g, f);
 				for event in events {
 					match event {
+						Event::Checkpoint { index, records } => {
+							for (index, value) in (index..).zip(records) {
+								prop_assert!(received.insert(index), "duplicate record {}", index);
+								contents.insert(index, value);
+							}
+						}
 						Event::Push { index, value } => {
 							prop_assert!(received.insert(index), "duplicate push {}", index);
 							contents.insert(index, value);

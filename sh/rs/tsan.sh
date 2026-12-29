@@ -59,7 +59,7 @@ if [[ $suite == relay || $suite == all ]]; then
     # and shadow-memory overhead, making healthy tests miss their own deadlines.
     # Keep the tests and their deadlines unchanged while giving each process the
     # whole constrained runner.
-    "${nextest[@]}" "${common[@]}" -p moq-relay --features test-support \
+    "${nextest[@]}" "${common[@]}" -p moq-relay --features _test \
         --lib --test integration --test drills --test-threads 1 \
         -E 'not ((binary(=integration) & test(/(^|[:_])uring([:_]|$)/))
             | test(/^uring::tests::worker::/)

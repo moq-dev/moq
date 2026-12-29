@@ -15,19 +15,26 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 list=
+check=false
 args=()
 for arg; do
     case "$arg" in
+        --ratchets) check=true ;;
         --files=*) list=${arg#--files=} ;;
         *) args+=("$arg") ;;
     esac
 done
 
 files=()
+ratchet=false
 if [[ -n "$list" ]]; then
-    while IFS= read -r -d '' file; do files+=("$file"); done <"$list"
+    while IFS= read -r -d '' file; do
+        files+=("$file")
+        [[ "$file" =~ \.([mc]?[jt]sx?|vue)$ || "$file" =~ ^(\./)?js/common/[^/]*\.allow$ ]] && ratchet=true
+    done <"$list"
     args+=(--no-errors-on-unmatched)
 else
+    ratchet=true
     # Tracked files deleted from the working tree are still listed, and Biome errors on them.
     # Filtering in Bash avoids `comm -z`, which BSD `comm` (macOS host toolchains) lacks.
     while IFS= read -r -d '' file; do
@@ -36,4 +43,18 @@ else
 fi
 ((${#files[@]})) || exit 0
 
-printf '%s\0' "${files[@]}" | xargs -0 bun biome check --error-on-warnings "${args[@]}"
+biome_command=(biome)
+if [[ -z ${IN_MOQ_DEV_SHELL:-} && -z ${IN_MOQ_NARROW_SHELL:-} ]] || ! command -v biome >/dev/null; then
+    biome_command=(bun biome)
+    uv run --no-project python sh/js/install.py frozen --no-scripts
+fi
+if $check; then
+    if $ratchet || [[ ${biome_command[0]} == bun ]]; then
+        uv run --no-project python sh/js/install.py frozen --no-scripts
+    fi
+    if $ratchet; then
+        bun js/common/no-double-cast.ts
+        bun js/common/no-polling-interval.ts
+    fi
+fi
+printf '%s\0' "${files[@]}" | xargs -0 "${biome_command[@]}" check --error-on-warnings "${args[@]}"

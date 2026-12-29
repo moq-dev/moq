@@ -85,10 +85,8 @@ async fn only_the_named_broadcast_is_served() {
 	assert!(playlist.contains("seg/"), "no segment listed: {playlist}");
 
 	for other in others {
-		for file in ["master.m3u8", "manifest.mpd"] {
-			let (status, body) = get(&server, &format!("/{other}/{file}")).await;
-			assert_eq!(status, StatusCode::NOT_FOUND, "{other}/{file}: {body}");
-		}
+		let (status, body) = get(&server, &format!("/{other}/master.m3u8")).await;
+		assert_eq!(status, StatusCode::NOT_FOUND, "{other}/master.m3u8: {body}");
 	}
 }
 

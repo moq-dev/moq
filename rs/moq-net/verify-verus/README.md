@@ -3,8 +3,7 @@
 Nightly runs `just rs verify`. Locally use `nix develop .#verus --command just rs verify`
 (or insert `quest gate` before `just` on a shared host)
 on Linux. This standalone package builds the production sources.
-Only the verifier resolves `vstd`. The attribute syntax and erased proof macros follow
-[kio's log](../../kio/verify/README.md).
+Only the verifier resolves `vstd`.
 
 [Model time](../src/model/time.rs) and [lite groups](../src/lite/group.rs) prove timestamp
 rescaling, bounds and delta arithmetic.

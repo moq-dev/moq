@@ -137,12 +137,9 @@ api-diff *args:
 ci-select $BASE="":
     sh/dispatch.sh ci "$BASE" --query
 
-# Check every supported source file, or --files=LIST's. Always check the shrinking lists in js/common/*.allow.
+# Check every supported source file, or --files=LIST's. Script and allow-list edits also check both lint ratchets.
 biome *args:
-    uv run --no-project python sh/js/install.py frozen
-    bun js/common/no-double-cast.ts
-    bun js/common/no-polling-interval.ts
-    sh/js/biome.sh {{ args }}
+    sh/js/biome.sh --ratchets {{ args }}
 
 # Apply Biome's fixes; installs without a frozen lockfile, like the other fixers.
 biome-fix *args:
@@ -152,6 +149,10 @@ biome-fix *args:
 # Check the Rattle crates: their published MIR on any host, and their proofs on Linux.
 rattle:
     sh/rattle.sh
+
+# Test the Rust made of the Rattle crates, and that the Rust they port answers the same. MODE `asan` or `miri` checks the first for undefined behavior (nightly with miri).
+rattle-rust mode="":
+    sh/rattle-rust.sh {{ mode }}
 
 # Auto-fix lint and formatting for what the branch changed since BASE.
 fix $BASE="":
@@ -174,7 +175,7 @@ version *args:
 release-audit *args:
     python3 sh/release-audit.py "$@"
 
-# Delete this checkout's build artifacts and caches; `all` includes agent worktrees.
+# Delete this checkout's build outputs and saved runs. On idle hosts, `all` cleans the main and all linked worktrees.
 clean SCOPE="here":
     sh/clean.sh {{ SCOPE }}
 

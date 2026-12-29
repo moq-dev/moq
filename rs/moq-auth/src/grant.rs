@@ -16,6 +16,9 @@ const MAX_METADATA_ENTRIES: usize = 64;
 /// The most UTF-8 bytes the keys and values of [`Grant::metadata`] may hold together.
 const MAX_METADATA_BYTES: usize = 4096;
 
+/// The most UTF-8 bytes an opaque publisher identity may hold.
+pub(crate) const MAX_PUBLISHER_BYTES: usize = 128;
+
 /// What a session may do, as the auth server answered.
 ///
 /// A 2xx carrying one of these admits; anything else refuses. A grant that names
@@ -27,9 +30,8 @@ const MAX_METADATA_BYTES: usize = 4096;
 /// later may narrow the grant, and reading past it would widen the session. A server
 /// tells which fields a relay reads from [`Request::relay`](crate::Request::relay).
 ///
-/// Each `publish` and `subscribe` prefix is written as the subtree pattern a relay before
-/// 0.22 reads (`alice/**`, `**`), and read back alike, as [`Claims`](crate::Claims) are.
-/// `dial`, `accept`, `push`, and `listen` stay bare, since no such relay reads them.
+/// All roles write bare prefixes. As in [`Claims`](crate::Claims), `publish` and
+/// `subscribe` also read the subtree patterns 0.22 writes (`alice/**`, `**`).
 // Do not add routing cost, transport keep-alive or liveness tuning, or other non-auth controls to `Grant`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Grant>", into = "crate::wire::Grant")]
@@ -92,6 +94,13 @@ pub struct Grant {
 	/// The literal path this session's stats record under, independent of its root. Absent records under the empty label.
 	pub label: Option<String>,
 
+	/// An opaque publisher identity for ingress stats, independent of `label`.
+	/// Empty identities are refused and the value is bounded to keep stats frames small.
+	/// Relays before 0.23 refuse a grant that names this field, so an auth server
+	/// sends it only after upgrading every relay, or when
+	/// [`Request::relay`](crate::Request::relay) names a release that reads it.
+	pub publisher: Option<String>,
+
 	/// What the auth server says about the connection, as named text entries of its own
 	/// choosing: a user, a device, or an ID to look up.
 	///
@@ -119,9 +128,9 @@ pub struct Grant {
 	/// taken on who opened each tunnel it carries for others, and with [`push`](Self::push) on who
 	/// sent each push.
 	///
-	/// Written beside `peer: true`, which a relay before 0.22 reads in its place, as a plain peer
-	/// even for an upstream: refuse a request with no [`Request::relay`](crate::Request::relay)
-	/// when that matters. A grant that names a link while its `peer` is false is refused.
+	/// A relay before 0.22 does not read it and treats the session as a client. Until 0.24, a
+	/// grant from a 0.22 auth server also reads: `peer: true` beside the link or alone as
+	/// [`Link::Peer`], while one that names a link with `peer` false is refused.
 	pub link: Option<Link>,
 }
 
@@ -308,6 +317,13 @@ impl Grant {
 		if let Some(label) = &self.label {
 			label.parse::<moq_net::Prefix>().map_err(crate::Error::InvalidLabel)?;
 		}
+		if let Some(publisher) = &self.publisher
+			&& (publisher.is_empty() || publisher.len() > MAX_PUBLISHER_BYTES)
+		{
+			return Err(crate::Error::InvalidGrant(format!(
+				"publisher must be 1 to {MAX_PUBLISHER_BYTES} UTF-8 bytes"
+			)));
+		}
 		self.validate_metadata()?;
 		// The paths a relay resolves the session at, refused here as the relay would.
 		let path = |what: &str, path: &str| {
@@ -374,6 +390,7 @@ mod tests {
 			revalidate: Some(Duration::from_secs(60)),
 			tier: Some("websocket".into()),
 			label: Some("project/key/123".into()),
+			publisher: Some("publisher-1".into()),
 			metadata: BTreeMap::from([("user".into(), "alice".into())]),
 			link: Some(Link::Upstream),
 		}
@@ -440,9 +457,9 @@ mod tests {
 		assert_eq!(json["revalidate"], 60);
 		assert_eq!(
 			json["publish"],
-			serde_json::json!({"path": ["alice/**"], "rate": 8_000_000, "exclude_hidden": ["alice/robot/**"]})
+			serde_json::json!({"path": ["alice"], "rate": 8_000_000, "exclude_hidden": ["alice/robot"]})
 		);
-		assert_eq!(json["subscribe"], serde_json::json!(["**"]));
+		assert_eq!(json["subscribe"], serde_json::json!([""]));
 		assert_eq!(json["link"], "upstream");
 		assert_eq!(serde_json::from_value::<Grant>(json).unwrap(), grant);
 	}
@@ -453,7 +470,7 @@ mod tests {
 	fn serializes_to_the_cross_language_vector() {
 		assert_eq!(
 			serde_json::to_string(&full()).unwrap(),
-			r#"{"publish":{"path":["alice/**"],"rate":8000000,"exclude_hidden":["alice/robot/**"]},"subscribe":["**"],"dial":["svc"],"accept":["alice/shell"],"push":["inbox"],"listen":["alice/inbox"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","metadata":{"user":"alice"},"link":"upstream","peer":true}"#
+			r#"{"publish":{"path":["alice"],"rate":8000000,"exclude_hidden":["alice/robot"]},"subscribe":[""],"dial":["svc"],"accept":["alice/shell"],"push":["inbox"],"listen":["alice/inbox"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","publisher":"publisher-1","metadata":{"user":"alice"},"link":"upstream"}"#
 		);
 	}
 
@@ -471,10 +488,10 @@ mod tests {
 		}
 	}
 
-	/// TEMPORARY(0.22): `peer` is read as the link a relay before 0.22 knows, and a
-	/// grant whose two fields disagree is refused.
+	/// TEMPORARY(0.23): the `peer` a 0.22 auth server writes is read but never written, and
+	/// a grant whose two fields disagree is refused.
 	#[test]
-	fn peer_is_an_alias_for_a_link() {
+	fn peer_is_a_read_only_alias_for_a_link() {
 		let read = |json: &str| serde_json::from_str::<Grant>(json).map(|grant| grant.link);
 		assert_eq!(read(r#"{"publish":[""],"peer":true}"#).unwrap(), Some(Link::Peer));
 		assert_eq!(read(r#"{"publish":[""],"peer":false}"#).unwrap(), None);
@@ -490,7 +507,7 @@ mod tests {
 		grant.link = Some(Link::Peer);
 		assert_eq!(
 			serde_json::to_string(&grant).unwrap(),
-			r#"{"publish":["**"],"link":"peer","peer":true}"#
+			r#"{"publish":[""],"link":"peer"}"#
 		);
 	}
 
@@ -507,14 +524,14 @@ mod tests {
 				.clone()
 		};
 		let all = || Publish::new(prefixes(&[""]));
-		assert_eq!(write(all()), serde_json::json!(["**"]));
+		assert_eq!(write(all()), serde_json::json!([""]));
 		assert_eq!(
 			write(all().with_exclude_hidden(prefixes(&["robot/d"]))),
-			serde_json::json!({"path": ["**"], "exclude_hidden": ["robot/d/**"]})
+			serde_json::json!({"path": [""], "exclude_hidden": ["robot/d"]})
 		);
 		assert_eq!(
 			write(all().with_rate(crate::Rate::from_bps(8000).unwrap())),
-			serde_json::json!({"path": ["**"], "rate": 8000})
+			serde_json::json!({"path": [""], "rate": 8000})
 		);
 
 		// A bare prefix and its subtree pattern read alike, as built in process.
@@ -618,14 +635,14 @@ mod tests {
 		let mut grant = Grant::new(Prefixes::default(), prefixes(&[""]));
 		grant.mounts.insert(".svc".into(), ".svc/pid".into());
 		let json = serde_json::to_string(&grant).unwrap();
-		assert_eq!(json, r#"{"subscribe":["**"],"mounts":{".svc":".svc/pid"}}"#);
+		assert_eq!(json, r#"{"subscribe":[""],"mounts":{".svc":".svc/pid"}}"#);
 		assert_eq!(serde_json::from_str::<Grant>(&json).unwrap(), grant);
 	}
 
 	#[test]
 	fn empty_fields_are_omitted_and_defaulted() {
 		let grant = Grant::new(prefixes(&[""]), Prefixes::default());
-		assert_eq!(serde_json::to_string(&grant).unwrap(), r#"{"publish":["**"]}"#);
+		assert_eq!(serde_json::to_string(&grant).unwrap(), r#"{"publish":[""]}"#);
 		assert_eq!(serde_json::from_str::<Grant>(r#"{"publish":[""]}"#).unwrap(), grant);
 	}
 
@@ -705,6 +722,17 @@ mod tests {
 		let mut grant = Grant::new(prefixes(&[""]), Prefixes::default());
 		grant.label = Some("project/*".into());
 		assert!(matches!(grant.validate(), Err(crate::Error::InvalidLabel(_))));
+	}
+
+	#[test]
+	fn validate_refuses_an_empty_or_oversized_publisher() {
+		let mut grant = Grant::new(prefixes(&[""]), Prefixes::default());
+		for publisher in [String::new(), "a".repeat(super::MAX_PUBLISHER_BYTES + 1)] {
+			grant.publisher = Some(publisher);
+			assert!(matches!(grant.validate(), Err(crate::Error::InvalidGrant(_))));
+		}
+		grant.publisher = Some("opaque id / 1".into());
+		grant.validate().unwrap();
 	}
 
 	#[test]

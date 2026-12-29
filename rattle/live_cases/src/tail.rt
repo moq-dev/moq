@@ -1,0 +1,227 @@
+//! A track, the slabs that have its bytes, and whom to wake, behind calls that safe Rust can make. Times are nanoseconds.
+
+use kio::clock::Instant;
+use live_track::frame::{Frame, Payload};
+use live_track::id::Id;
+use live_track::reader::{Cursor, Next, Reader};
+use live_track::ring::{End, Refused, TrackEnd};
+use live_track::track::{Compression, Info, Limits, LiveTrack, Step};
+use slab_store::store::StreamSlab;
+use std::time::Duration;
+use waiters::{Epoch, Owed, Seat};
+
+/// Why a call of `Tail` changed nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// The slabs are full.
+    NoRoom,
+    Refused(Refused),
+}
+
+/// What a reader of a group does next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Read {
+    Frame { index: u64, ts: u64, inflated_size: Option<u32> },
+    End(End),
+    Skipped,
+    Evicted { first: Option<u64> },
+    Stale,
+    Pending,
+}
+
+#[derive(Drop)]
+pub struct Tail {
+    store: StreamSlab,
+    track: LiveTrack,
+    tasks: Vec<u64>,
+}
+
+/// Rust has nothing that can't be dropped, so there the duty to wake a task is only its number.
+pub(crate) fn settle(woken: Vec<Owed>, tasks: &mut Vec<u64>) {
+    let mut woken = woken;
+    'woken: while let Some(owed) = woken.pop() {
+        tasks.push(owed.settle());
+    }
+    woken.destroy_empty();
+}
+
+impl Tail {
+    /// `groups` and `window` are the track's limits, and the slabs are `slabs` of `size` bytes at most.
+    pub fn new(is_deflated: bool, groups: u32, window: u32, size: u32, slabs: u32) -> Option<Tail> {
+        let mut store = StreamSlab::new(size, slabs);
+        let compression = if is_deflated { Compression::Deflate } else { Compression::None };
+        let track = LiveTrack::new(Info { compression, ext: None }, Limits { groups, window }, &mut store)?;
+        Some(Tail { store, track, tasks: Vec::new() })
+    }
+
+    /// How many slabs have bytes that someone still needs.
+    pub fn in_use(&self) -> u32 {
+        self.store.in_use()
+    }
+
+    /// Whom to wake: all that were owed it since the last call.
+    pub fn woken(&mut self) -> Option<u64> {
+        self.tasks.pop()
+    }
+
+    // ---- The writer
+
+    pub fn open(&mut self, id: Id, first_frame: u64, now: u64) -> Result<(), Refused> {
+        let mut woken = Vec::new();
+        let result = self.track.open(id, first_frame, Instant::from_nanos(now), &mut self.store, &mut woken);
+        settle(woken, &mut self.tasks);
+        result
+    }
+
+    pub fn append(&mut self, key: u64, ts: u64, bytes: &[u8], inflated_size: Option<u32>, ext: Option<&[u8]>) -> Result<(), Failure> {
+        let Some(payload) = Payload::copy(&mut self.store, bytes) else { return Err(Failure::NoRoom) };
+        let ext = match ext {
+            Some(ext) => match self.store.append_whole(ext) {
+                Some(piece) => Some(piece),
+                None => {
+                    payload.release(&mut self.store);
+                    return Err(Failure::NoRoom);
+                }
+            },
+            None => None,
+        };
+        let frame = Frame { ts, payload, inflated_size, ext };
+        let mut woken = Vec::new();
+        let result = self.track.append(key, frame, &mut self.store, &mut woken);
+        settle(woken, &mut self.tasks);
+        match result {
+            Ok(()) => Ok(()),
+            Err(refused) => Err(Failure::Refused(refused)),
+        }
+    }
+
+    pub fn end(&mut self, key: u64, end: End) -> Result<(), Refused> {
+        let mut woken = Vec::new();
+        let result = self.track.end(key, end, &mut woken);
+        settle(woken, &mut self.tasks);
+        result
+    }
+
+    pub fn skip(&mut self, id: Id, now: u64) -> Result<(), Refused> {
+        let mut woken = Vec::new();
+        let result = self.track.skip(id, Instant::from_nanos(now), &mut self.store, &mut woken);
+        settle(woken, &mut self.tasks);
+        result
+    }
+
+    pub fn finish(&mut self, end: TrackEnd) -> Result<(), Refused> {
+        let mut woken = Vec::new();
+        let result = self.track.finish(end, &mut woken);
+        settle(woken, &mut self.tasks);
+        result
+    }
+
+    pub fn trim(&mut self, now: u64, max_delay: u64) {
+        let mut woken = Vec::new();
+        self.track.trim(Instant::from_nanos(now), Duration::from_nanos(max_delay), &mut self.store, &mut woken);
+        settle(woken, &mut self.tasks);
+    }
+
+    pub fn close(&mut self) {
+        let mut woken = Vec::new();
+        self.track.close(&mut self.store, &mut woken);
+        settle(woken, &mut self.tasks);
+    }
+
+    // ---- What there is
+
+    pub fn live_key(&self) -> Option<u64> {
+        self.track.live_key()
+    }
+
+    pub fn frames(&self, key: u64) -> Option<(u64, u64)> {
+        self.track.frames(key)
+    }
+
+    /// Whether a cache may have this group.
+    pub fn is_whole(&self, key: u64) -> bool {
+        self.track.whole(key).is_some()
+    }
+
+    pub fn stale_at(&self, key: u64, max_delay: u64) -> Option<u64> {
+        nanos(self.track.stale_at(key, Duration::from_nanos(max_delay)))
+    }
+
+    // ---- Readers
+
+    pub fn reader(from: u64, max_delay: Option<u64>) -> Reader {
+        Reader::new(from, delay(max_delay))
+    }
+
+    #[inline]
+    pub fn next_group(&self, reader: &mut Reader, now: u64) -> Next {
+        self.track.next_group(reader, Instant::from_nanos(now))
+    }
+
+    /// The next frame of a group, and the first piece of its bytes, which has them all unless a slab ends in the middle.
+    #[inline]
+    pub fn next_frame(&self, cursor: &mut Cursor, now: u64, max_delay: Option<u64>) -> (Read, Option<&[u8]>) {
+        match self.track.next_frame(cursor, Instant::from_nanos(now), delay(max_delay)) {
+            Step::Frame { index, frame } => {
+                let bytes = match frame.payload.piece(0) {
+                    Some(piece) => self.store.get(piece),
+                    None => None,
+                };
+                (Read::Frame { index, ts: frame.ts, inflated_size: frame.inflated_size }, bytes)
+            }
+            Step::End(end) => (Read::End(end), None),
+            Step::Skipped => (Read::Skipped, None),
+            Step::Evicted { first } => (Read::Evicted { first }, None),
+            Step::Stale => (Read::Stale, None),
+            Step::Pending => (Read::Pending, None),
+        }
+    }
+
+    /// A piece of a frame's bytes. `None` after the last one, or if the frame is gone.
+    pub fn piece(&self, key: u64, index: u64, piece: usize) -> Option<&[u8]> {
+        self.store.get(self.frame(key, index)?.payload.piece(piece)?)
+    }
+
+    pub fn ext(&self, key: u64, index: u64) -> Option<&[u8]> {
+        self.store.get(self.frame(key, index)?.ext.as_ref()?)
+    }
+
+    fn frame(&self, key: u64, index: u64) -> Option<&Frame> {
+        match self.track.next_frame(&mut Cursor::new(key, index), Instant::ZERO, None) {
+            Step::Frame { index: _, frame } => Some(frame),
+            _ => None,
+        }
+    }
+
+    // ---- Who waits
+
+    pub fn sit(&mut self) -> Seat {
+        self.track.waiters().sit()
+    }
+
+    pub fn epoch(&mut self) -> Epoch {
+        self.track.waiters().epoch()
+    }
+
+    pub fn park(&mut self, seat: &Seat, epoch: Epoch, task: u64) -> bool {
+        self.track.waiters().park(seat, epoch, task)
+    }
+
+    /// The reader goes away.
+    pub fn unpark(&mut self, seat: Seat) {
+        self.track.waiters().leave(seat);
+    }
+}
+
+#[inline]
+pub(crate) fn delay(nanos: Option<u64>) -> Option<Duration> {
+    match nanos {
+        Some(nanos) => Some(Duration::from_nanos(nanos)),
+        None => None,
+    }
+}
+
+pub(crate) fn nanos(at: Option<Instant>) -> Option<u64> {
+    let Ok(nanos) = u64::try_from(at?.saturating_duration_since(Instant::ZERO).as_nanos()) else { return None };
+    Some(nanos)
+}

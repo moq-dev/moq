@@ -1,15 +1,29 @@
 ---
 title: C
-description: libmoq, the plain-C ABI over the Rust core
+description: Generated moq-c and legacy libmoq plain-C bindings over the Rust core
 ---
 
 # C
 
+[![GitHub release](https://img.shields.io/github/v/release/moq-dev/moq?filter=c-v*\&label=moq-c)](https://github.com/moq-dev/moq/releases?q=c-v)
 [![GitHub release](https://img.shields.io/github/v/release/moq-dev/moq?filter=libmoq-v*\&label=libmoq)](https://github.com/moq-dev/moq/releases?q=libmoq)
 
-`libmoq` exposes MoQ as a plain-C ABI (`moq.h` + static `libmoq.a` + pkg-config) for C and foreign FFIs. C++ projects should use [`moq-cpp`](/lib/cpp/) instead. Note: 0.22 is `libmoq`'s maintenance line until generated `moq-c` replaces it.
+Two plain-C packages wrap the Rust core (C++ projects should use [`moq-cpp`](/lib/cpp/) instead):
 
-## Install
+- **`moq-c` ([`c/moq`](https://github.com/moq-dev/moq/tree/main/c/moq))**: the active C API generated from `moq-ffi` via `uniffi-bindgen-cpp` (`find_package(moq-c)`, target `moq::c`, `moq-c.pc`, `<moq/moq.h>`). Tracks the full `moq-ffi` surface; see [`c/moq/README.md`](https://github.com/moq-dev/moq/blob/main/c/moq/README.md) and [`c/moq/MIGRATE.md`](https://github.com/moq-dev/moq/blob/main/c/moq/MIGRATE.md). Do not link both `moq-c` and `moq-cpp` into the same binary.
+- **`libmoq` ([`rs/libmoq`](https://github.com/moq-dev/moq/tree/main/rs/libmoq))**: the older hand-written plain-C ABI (`moq.h` + static `libmoq.a` + `moq.pc`), maintenance-only on 0.22. The guide below documents `libmoq`.
+
+## TLS and WebSocket fallback (`moq-c`)
+
+The generated client trusts system roots and enables WebSocket fallback by default.
+Set `config.tls.trust.tag` to choose custom roots or certificate fingerprints.
+Only the enabled WebSocket variant takes a delay. A server requires either
+paired PEM files or hostnames for a self-signed certificate. See the
+[generated C migration guide](https://github.com/moq-dev/moq/blob/main/c/moq/MIGRATE.md)
+for the tag names and the [C probe](https://github.com/moq-dev/moq/blob/main/c/moq/test/probe.c)
+for a complete client and server.
+
+## Install (`libmoq`)
 
 Download `moq-<version>-<target>.tar.gz` from [`libmoq-v*` releases](https://github.com/moq-dev/moq/releases?q=libmoq) (Linux x86_64/aarch64, macOS arm64, Windows x64). Always pair `moq.h` with the matching `libmoq.a`.
 
@@ -65,4 +79,5 @@ See [What every binding can do](/lib/#what-every-binding-can-do), [Layers](/lib/
 
 ## Reference
 
-- API header & source: [`rs/libmoq`](https://github.com/moq-dev/moq/tree/main/rs/libmoq)
+- Generated `moq-c` package & migration guide: [`c/moq`](https://github.com/moq-dev/moq/tree/main/c/moq)
+- Legacy `libmoq` header & source: [`rs/libmoq`](https://github.com/moq-dev/moq/tree/main/rs/libmoq)

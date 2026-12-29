@@ -1,0 +1,264 @@
+//! The routes that one relay serves itself, with no session, under a scope of every kind, against a naive copy.
+
+use std::collections::BTreeMap;
+
+use kio::clock::Instant;
+use kixel_net::{Identity, Path, Prefixes};
+use route_node::{Answer, BroadcastId, BroadcastRef, Event, RouteId, RouteNode, Rules, ScopeId};
+
+use super::script::{Script, claim, identity, name, path};
+use super::world::{pick, release_all};
+
+/// A request waits though no hidden route would serve it, so nothing ever wakes it.
+const TRAPPED: u64 = 1;
+/// A hidden route would serve a request, and that doesn't wait for it, such as since another one ended.
+const FORGOTTEN: u64 = 2;
+/// A request doesn't go to the newest of the closest announced routes, or goes there though the scope doesn't allow it.
+const WRONG: u64 = 4;
+/// The number of a broadcast that a route serves names another one, or none.
+const RECYCLED: u64 = 8;
+/// Something is left once every route ended.
+const LEFT: u64 = 16;
+/// A route ended that nobody ended, or was published though its scope doesn't allow it, or the reverse.
+const BROKEN: u64 = 32;
+
+/// How many paths and scopes there are.
+const PATHS: u8 = 5;
+const SCOPES: u8 = 4;
+
+/// A route, as the copy has it.
+#[derive(Clone, Copy, Drop)]
+struct Mine {
+    scope: u8,
+    about: u8,
+    is_announced: bool,
+    /// What the node called its broadcast when it was published.
+    name: BroadcastId,
+}
+
+struct Own {
+    node: RouteNode,
+    now: u64,
+    identity: Identity,
+    scopes: Vec<ScopeId>,
+    /// Whether each of them was narrowed to nothing.
+    is_shut: Vec<bool>,
+    routes: BTreeMap<u64, Mine>,
+    names: Vec<BroadcastRef>,
+    faults: u64,
+}
+
+fn at(about: u8) -> Path {
+    match about % PATHS {
+        0 => path(0),
+        1 => path(1),
+        2 => path(2),
+        3 => path(3),
+        _ => Path::new("a/.c").unwrap_or(Path::empty()),
+    }
+}
+
+/// Whether the first path is the second one, or above it.
+fn covers(above: u8, about: u8) -> bool {
+    match above % PATHS {
+        0 => about % PATHS != 3,
+        1 => about % PATHS == 1 || about % PATHS == 2,
+        only => only == about % PATHS,
+    }
+}
+
+/// The scopes: everything, everything that isn't hidden, just `a`, and just `a/b`.
+fn rules(which: u8) -> Rules {
+    let mut rules = Rules::new(Path::empty(), Prefixes::all());
+    match which % SCOPES {
+        0 => {}
+        1 => rules.hidden = false,
+        exact => {
+            rules.prefixes = Prefixes::new();
+            rules.exact.insert(at(exact - 2));
+        }
+    }
+    rules
+}
+
+impl Own {
+    fn allows(&self, scope: u8, about: u8) -> bool {
+        let is_shut = self.is_shut.get(scope as usize).copied().unwrap_or(true);
+        match scope {
+            0 => !is_shut,
+            1 => !is_shut && about != 2 && about != 4,
+            2 => about == 0,
+            _ => about == 1,
+        }
+    }
+
+    fn publish(&mut self, arg: u8) {
+        let (scope, about) = (arg % SCOPES, arg / SCOPES % PATHS);
+        if self.routes.len() >= 8 {
+            return;
+        }
+        let Some(id) = self.scopes.get(scope as usize).copied() else { return };
+        let filing = kixel_node::Filing::default();
+        let route = self.node.publish(id, &at(about), self.identity.clone(), claim(0), filing);
+        if route.is_some() != self.allows(scope, about) {
+            self.faults |= BROKEN;
+        }
+        let Some(route) = route else { return };
+        // Whoever only looks up its number lets go of that at once.
+        let Some(looked) = self.node.open(at(about), self.identity.clone()) else { return };
+        let name = looked.id();
+        self.node.release(looked);
+        let is_announced = arg / 128 == 0;
+        if is_announced {
+            self.node.announce(route);
+        }
+        self.routes.insert(route.0, Mine { scope, about, is_announced, name });
+    }
+
+    /// One of the routes.
+    fn which(&self, arg: u8) -> Option<u64> {
+        let at = pick(arg, self.routes.len())?;
+        self.routes.keys().nth(at).copied()
+    }
+
+    fn step(&mut self, op: u8, arg: u8) -> Option<()> {
+        match op % 8 {
+            0 | 1 | 2 => self.publish(arg),
+            3 => {
+                let route = self.which(arg / 2)?;
+                let mine = self.routes.get_mut(&route)?;
+                mine.is_announced = arg % 2 == 0;
+                if mine.is_announced {
+                    self.node.announce(RouteId(route));
+                } else {
+                    self.node.withdraw(RouteId(route));
+                }
+            }
+            4 => {
+                let route = self.which(arg)?;
+                self.routes.remove(&route);
+                self.node.end(RouteId(route));
+            }
+            5 => {
+                let at = (arg % 2) as usize;
+                let is_shut = arg / 2 % 2 == 0;
+                *self.is_shut.get_mut(at)? = is_shut;
+                let prefixes = if is_shut { Prefixes::new() } else { Prefixes::all() };
+                self.node.set_scope(*self.scopes.get(at)?, prefixes);
+            }
+            6 => {
+                if self.names.len() < 4 {
+                    let name = self.node.open(at(arg), self.identity.clone())?;
+                    self.names.push(name);
+                }
+            }
+            _ => {
+                let at = pick(arg, self.names.len())?;
+                let name = self.names.swap_remove(at);
+                self.node.release(name);
+            }
+        }
+        Some(())
+    }
+
+    /// The path of the closest announced routes that cover `about`, and the newest of them.
+    fn closest(&self, about: u8) -> Option<(u64, Mine)> {
+        let mut best: Option<(u64, Mine)> = None;
+        for (route, mine) in self.routes.iter() {
+            if !mine.is_announced || !self.allows(mine.scope, mine.about) || !covers(mine.about, about) {
+                continue;
+            }
+            let is_better = match &best {
+                Some((_, best)) => covers(best.about, mine.about),
+                None => true,
+            };
+            if is_better {
+                best = Some((*route, *mine));
+            }
+        }
+        best
+    }
+
+    /// What doesn't hold after a step, once every debounce is over.
+    fn audit(&mut self) -> u64 {
+        let mut faults = self.faults;
+        for _ in 0..4 {
+            self.now = self.now.saturating_add(5000);
+            self.node.timeout(Instant::from_nanos(self.now.saturating_mul(1_000_000)));
+        }
+        for _ in 0..64 {
+            let Some(event) = self.node.event() else { break };
+            if let Event::RouteEnded(_) = event {
+                faults |= BROKEN;
+            }
+        }
+        for mine in self.routes.values() {
+            if self.node.broadcast(mine.name) != Some((at(mine.about), self.identity.clone())) {
+                faults |= RECYCLED;
+            }
+        }
+        for about in 0..PATHS {
+            let Some(name) = self.node.open(at(about), self.identity.clone()) else { continue };
+            let answer = self.node.answer(name.id(), None);
+            self.node.release(name);
+            let mut is_hidden = false;
+            for mine in self.routes.values() {
+                is_hidden = is_hidden
+                    || (!mine.is_announced && covers(mine.about, about) && self.allows(mine.scope, about));
+            }
+            let mut serves = None;
+            if let Some((route, mine)) = self.closest(about) {
+                if self.allows(mine.scope, about) {
+                    serves = Some(RouteId(route));
+                }
+            }
+            faults |= match (answer, serves) {
+                (Answer::Local(route), Some(serves)) => if route == serves { 0 } else { WRONG },
+                (Answer::Local(_), None) | (_, Some(_)) => WRONG,
+                (Answer::Waiting, None) => if is_hidden { 0 } else { TRAPPED },
+                (_, None) => if is_hidden { FORGOTTEN } else { 0 },
+            };
+        }
+        faults
+    }
+}
+
+/// Runs a script up to the first step after which something doesn't hold, and says what: a bit each.
+pub fn run(bytes: &[u8]) -> u64 {
+    let (Some(identity), Some(me)) = (identity(), name(1)) else { return u64::MAX };
+    let mut node = RouteNode::new(me, true, Instant::from_nanos(0));
+    let mut scopes = Vec::new();
+    let mut is_shut = Vec::new();
+    for which in 0..SCOPES {
+        if let Some(scope) = node.derive(None, rules(which)) {
+            scopes.push(scope);
+            is_shut.push(false);
+        }
+    }
+    let mut own = Own { node, now: 0, identity, scopes, is_shut, routes: BTreeMap::new(), names: Vec::new(), faults: 0 };
+    let mut script = Script::new(bytes);
+    let mut faults = 0;
+    for _ in 0..bytes.len() / 2 {
+        if faults != 0 {
+            break;
+        }
+        let (op, arg) = (script.byte(), script.byte());
+        own.step(op, arg);
+        faults = own.audit();
+    }
+    let Own { mut node, scopes, routes, names, .. } = own;
+    release_all(&mut node, names);
+    // Some end by themselves, and the others with their scopes.
+    for (route, mine) in routes.iter() {
+        if mine.about % 2 == 0 {
+            node.end(RouteId(*route));
+        }
+    }
+    for scope in scopes {
+        node.revoke_scope(scope);
+    }
+    if node.usage().total() != 0 {
+        faults |= LEFT;
+    }
+    faults
+}

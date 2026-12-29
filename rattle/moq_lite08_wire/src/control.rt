@@ -1,0 +1,70 @@
+//! What is about the session itself: PROBE and GOAWAY.
+
+ghost { use Rattle.moq_coding.specs as coding };
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+use crate::Message;
+
+/// The longest URI that a GOAWAY has.
+pub const MAX_URI: usize = 8192;
+
+/// PROBE: the bitrate that its opener wants, or what the other side measures.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Probe {
+    /// Bits per second, or 0 for none.
+    pub bitrate: u64,
+    /// Milliseconds, or 0 when it isn't known.
+    pub rtt: u64,
+}
+
+impl<'a> Message<'a> for Probe {
+    const TYPED: bool = false;
+    ghost wire_kind = { λ _. None };
+    ghost wire = { λ it form. coding.varint form it.bitrate ++ coding.varint form it.rtt };
+    ghost Is = { λ it form. coding.Fits form it.bitrate × coding.Fits form it.rtt };
+
+    fn kind(&self) -> Option<u64> { None }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        w.varint(self.bitrate)?;
+        w.varint(self.rtt)
+    }
+
+    fn read(_kind: Option<u64>, r: &mut Decoder<'a>) -> Result<Probe, DecodeError> {
+        let bitrate = r.varint()?;
+        Ok(Probe { bitrate, rtt: r.varint()? })
+    }
+}
+
+/// GOAWAY: its sender is about to close the session.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Goaway<'a> {
+    /// Where to go instead, or empty for the same place. Always empty from a client.
+    pub uri: &'a str,
+    /// In how many milliseconds the session closes, if that is known.
+    pub timeout: Option<u64>,
+}
+
+impl<'a> Message<'a> for Goaway<'a> {
+    const TYPED: bool = false;
+    ghost wire_kind = { λ _. None };
+    ghost wire = { specs.goaway };
+    ghost Is = { specs.IsGoaway };
+
+    fn kind(&self) -> Option<u64> { None }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        if self.uri.len() > MAX_URI {
+            return Err(EncodeError::TooLarge);
+        }
+        w.string(self.uri)?;
+        w.varint_opt(self.timeout)
+    }
+
+    fn read(_kind: Option<u64>, r: &mut Decoder<'a>) -> Result<Goaway<'a>, DecodeError> {
+        let uri = r.str()?;
+        let timeout = r.varint_opt()?;
+        if uri.len() > MAX_URI { Err(DecodeError::TooMany) } else { Ok(Goaway { uri, timeout }) }
+    }
+}

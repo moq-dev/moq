@@ -24,7 +24,7 @@ pub enum TrackKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TrackFilter {
-	/// Every elementary stream of this kind.
+	/// Every automatically selectable elementary stream of this kind.
 	Kind(TrackKind),
 	/// Match the primary audio language or any ISO 639, teletext or DVB subtitle descriptor.
 	/// Codes compare case-insensitively, without translating between two and three letters.
@@ -93,8 +93,14 @@ pub(super) fn retain<E: catalog::Catalog>(
 	mpegts: &mut catalog::Mpegts,
 ) -> HashSet<String> {
 	let mut excluded = HashSet::new();
-	let mut keep = |name: &str, kind, lang: Option<&str>, entry: Option<&catalog::Track>| {
-		let matched = filters.iter().any(|filter| filter.matches(name, kind, lang, entry));
+	if filters.is_empty() && catalog.audio.renditions.values().all(|config| config.autoselect) {
+		return excluded;
+	}
+	let mut keep = |name: &str, kind, lang: Option<&str>, entry: Option<&catalog::Track>, automatic: bool| {
+		let matched = (filters.is_empty() && automatic)
+			|| filters.iter().any(|filter| {
+				(automatic || !matches!(filter, TrackFilter::Kind(_))) && filter.matches(name, kind, lang, entry)
+			});
 		if !matched {
 			excluded.insert(name.to_owned());
 		}
@@ -106,6 +112,7 @@ pub(super) fn retain<E: catalog::Catalog>(
 			Some(TrackKind::Video),
 			None,
 			mpegts.tracks.get(config.track(name)),
+			true,
 		)
 	});
 	catalog.audio.renditions.retain(|name, config| {
@@ -114,6 +121,7 @@ pub(super) fn retain<E: catalog::Catalog>(
 			Some(TrackKind::Audio),
 			config.lang.as_deref(),
 			mpegts.tracks.get(config.track(name)),
+			config.autoselect,
 		)
 	});
 	let decoded: HashSet<&str> = (catalog.video.renditions.iter().map(|(name, config)| config.track(name)))
@@ -121,7 +129,7 @@ pub(super) fn retain<E: catalog::Catalog>(
 		.collect();
 	mpegts.tracks.retain(|name, entry| {
 		if entry.verbatim.is_some() || entry.pes_packet.is_some() {
-			keep(name, undecoded(entry), None, Some(entry))
+			keep(name, undecoded(entry), None, Some(entry), true)
 		} else {
 			decoded.contains(name.as_str())
 		}

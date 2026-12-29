@@ -34,6 +34,10 @@ pub enum ExportMode {
 		codec: AnnexBCodec,
 		max_delay: Option<Duration>,
 	},
+	Text {
+		format: TextFormat,
+		max_delay: Option<Duration>,
+	},
 	Ts {
 		delay: Option<Duration>,
 		follow: Duration,
@@ -46,6 +50,13 @@ pub enum ExportMode {
 pub enum AnnexBCodec {
 	H264,
 	H265,
+}
+
+/// The file one text rendition is written as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextFormat {
+	Vtt,
+	Subrip,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -142,9 +153,10 @@ pub struct SelectArgs {
 	#[usage(long, value_enum)]
 	pub video: Option<Mode>,
 
-	/// Pick the audio rendition with this exact name.
+	/// Pick audio by exact rendition name. Repeat to keep several, including opt-in audio.
+	/// By default only automatically selectable audio is included.
 	#[usage(long)]
-	pub audio_name: Option<String>,
+	pub audio_name: Vec<String>,
 
 	/// Keep only audio renditions whose codec family matches.
 	#[usage(long, value_enum)]
@@ -153,6 +165,10 @@ pub struct SelectArgs {
 	/// Select audio (on by default); off leaves video only.
 	#[usage(long, value_enum)]
 	pub audio: Option<Mode>,
+
+	/// Pick the text rendition with this exact name (`mkv`, `vtt` and `subrip`).
+	#[usage(long)]
+	pub text_name: Option<String>,
 }
 
 impl SelectArgs {
@@ -167,7 +183,7 @@ impl SelectArgs {
 			"--video off conflicts with --video-name and --video-codec"
 		);
 		anyhow::ensure!(
-			self.audio != Some(Mode::Off) || (self.audio_name.is_none() && self.audio_codec.is_none()),
+			self.audio != Some(Mode::Off) || (self.audio_name.is_empty() && self.audio_codec.is_none()),
 			"--audio off conflicts with --audio-name and --audio-codec"
 		);
 		Ok(())
@@ -193,7 +209,7 @@ impl SelectArgs {
 
 		if self.audio != Some(Mode::Off) {
 			let mut audio = select::Audio::default();
-			if let Some(name) = &self.audio_name {
+			for name in &self.audio_name {
 				audio = audio.name(name);
 			}
 			if let Some(codec) = self.audio_codec {
@@ -202,11 +218,21 @@ impl SelectArgs {
 			selection = selection.audio(audio);
 		}
 
+		if let Some(name) = &self.text_name {
+			selection = selection.text(select::Text::default().name(name));
+		}
+
 		selection
 	}
 
 	/// The first selection flag passed, to name it when a sink can't honor it.
 	pub(crate) fn flag(&self) -> Option<&'static str> {
+		self.media_flag()
+			.or_else(|| self.text_name.is_some().then_some("--text-name"))
+	}
+
+	/// The first flag passed that selects video or audio, for a sink with neither.
+	pub(crate) fn media_flag(&self) -> Option<&'static str> {
 		[
 			(self.video_name.is_some(), "--video-name"),
 			(self.video_codec.is_some(), "--video-codec"),
@@ -222,7 +248,7 @@ impl SelectArgs {
 	pub(crate) fn audio_flag(&self) -> Option<&'static str> {
 		[
 			(self.audio == Some(Mode::On), "--audio"),
-			(self.audio_name.is_some(), "--audio-name"),
+			(!self.audio_name.is_empty(), "--audio-name"),
 			(self.audio_codec.is_some(), "--audio-codec"),
 		]
 		.into_iter()
@@ -598,7 +624,24 @@ impl ExportCatalog {
 			rejected = Some(err);
 		}
 		// An empty update can retire tracks that are still draining.
-		if !catalog.audio.renditions.is_empty() || !catalog.video.renditions.is_empty() {
+		let captions = !mkv
+			&& catalog.text.renditions.values().any(|config| {
+				use hang::catalog::TextFormat;
+				matches!(
+					config.format,
+					TextFormat::Vtt | TextFormat::Utf8 | TextFormat::Transcript
+				) && matches!(
+					config.container,
+					Container::Legacy | Container::Loc | Container::Raw | Container::Cts
+				)
+			});
+		let media = !catalog.audio.renditions.is_empty() || !catalog.video.renditions.is_empty();
+		if captions
+			&& !media && let Some(err) = &rejected
+		{
+			tracing::warn!(%err, "exporting only captions because no audio or video codec is supported");
+		}
+		if captions || media {
 			self.started = true;
 			self.rejected = None;
 		} else if !self.started && rejected.is_some() {
@@ -646,13 +689,15 @@ impl Subscribe {
 	}
 
 	/// Open the catalog before dropping the probe it joined. Without a max delay,
-	/// MP4 and Annex B replay each track the catalog listed from the start.
+	/// MP4, Annex B, and text replay each track the catalog listed from the start.
 	async fn stream(&mut self, args: &SubscribeArgs) -> anyhow::Result<ExportCatalog> {
 		let (replay, codecs) = match args.mode {
 			ExportMode::Fmp4 { max_delay, .. } | ExportMode::Mp4 { max_delay, .. } => {
 				(max_delay.is_none(), CodecSupport::Mp4)
 			}
-			ExportMode::AnnexB { max_delay, .. } => (max_delay.is_none(), CodecSupport::Any),
+			ExportMode::AnnexB { max_delay, .. } | ExportMode::Text { max_delay, .. } => {
+				(max_delay.is_none(), CodecSupport::Any)
+			}
 			ExportMode::Mkv { .. } => (false, CodecSupport::Mkv),
 			ExportMode::Flv { .. } | ExportMode::Ts { .. } => (false, CodecSupport::Any),
 		};
@@ -666,7 +711,7 @@ impl Subscribe {
 		Ok(ExportCatalog {
 			inner: consumer.select(args.selection()?),
 			codecs,
-			explicit_audio: select.audio_name.is_some() || select.audio_codec.is_some(),
+			explicit_audio: !select.audio_name.is_empty() || select.audio_codec.is_some(),
 			explicit_video: select.video_name.is_some() || select.video_codec.is_some(),
 			started: false,
 			rejected: None,
@@ -726,6 +771,20 @@ impl Subscribe {
 					}
 					AnnexBCodec::H265 => {
 						let mut export = moq_mux::codec::h265::Export::new(self.source, stream).with_delay(delay);
+						write_chunks(stdout, |waiter| export.poll_next(waiter)).await
+					}
+				}
+			}
+			ExportMode::Text { format, max_delay } => {
+				let stream = self.stream(&args).await?;
+				let delay = Delay::default().with_max(max_delay);
+				match format {
+					TextFormat::Vtt => {
+						let mut export = moq_mux::container::vtt::Export::new(self.source, stream).with_delay(delay);
+						write_chunks(stdout, |waiter| export.poll_next(waiter)).await
+					}
+					TextFormat::Subrip => {
+						let mut export = moq_mux::container::srt::Export::new(self.source, stream).with_delay(delay);
 						write_chunks(stdout, |waiter| export.poll_next(waiter)).await
 					}
 				}

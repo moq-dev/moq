@@ -1,6 +1,8 @@
 # `@moq/room` `Metadata`
 
 ```ts
+import { Broadcast } from "@moq/publish";
+import { BroadcastReader } from "@moq/watch";
 import { Getter } from "@moq/signals";
 import { Readonlys } from "@moq/signals";
 import { Root } from "@moq/hang/catalog";
@@ -63,8 +65,8 @@ export namespace Metadata {
 		id?: Signal<string | undefined> | string;
 		name?: Signal<string | undefined> | string;
 	};
-	export function consume(broadcast: import("@moq/watch").Broadcast): Metadata.Consumed;
-	export function serve(broadcast: import("@moq/publish").Broadcast, { ... }: {
+	export function consume(broadcast: BroadcastReader): Metadata.Consumed;
+	export function serve(broadcast: Broadcast, { ... }: {
 		preview: Getter<Metadata.Preview>;
 		user: Metadata.UserInput;
 	}): Metadata.Served;

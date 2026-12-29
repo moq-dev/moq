@@ -1,0 +1,88 @@
+//! Namespaces and the names of tracks.
+//!
+//! A namespace is a tuple of fields and a [`Path`] is text, so a field's `/` and `\` are escaped in the path. Each path then
+//! has one namespace and each namespace one path. A namespace that no path can hold breaks the protocol, as one does whose
+//! fields are empty.
+
+use kixel_net::Path;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+use paths::{escape, unescape};
+
+/// The most fields of a namespace.
+pub const MAX_FIELDS: u64 = 32;
+/// The most bytes that the fields of a namespace and the name of a track have together.
+pub const MAX_BYTES: usize = 4096;
+
+/// Reads the fields, and says how many bytes they have.
+fn fields(r: &mut Decoder<'_>) -> Result<(Path, usize), DecodeError> {
+    let count = r.varint()?;
+    if count > MAX_FIELDS {
+        return Err(DecodeError::BoundsExceeded);
+    }
+    let mut text = String::new();
+    let mut size: usize = 0;
+    for it in 0..count {
+        let field = r.str()?;
+        size = size.saturating_add(field.len());
+        if field.is_empty() || size > MAX_BYTES {
+            return Err(DecodeError::InvalidValue);
+        }
+        if it > 0 {
+            text.push('/');
+        }
+        text.push_str(&escape(field));
+    }
+    match Path::new(&text) {
+        Ok(path) => Ok((path, size)),
+        Err(_) => Err(DecodeError::InvalidValue),
+    }
+}
+
+pub fn read(r: &mut Decoder<'_>) -> Result<Path, DecodeError> {
+    Ok(fields(r)?.0)
+}
+
+/// Reads a namespace and then the name of a track in it.
+pub fn read_track(r: &mut Decoder<'_>) -> Result<(Path, String), DecodeError> {
+    let (path, size) = fields(r)?;
+    let name = r.str()?;
+    if size.saturating_add(name.len()) > MAX_BYTES {
+        return Err(DecodeError::BoundsExceeded);
+    }
+    Ok((path, name.to_string()))
+}
+
+pub fn write(w: &mut Encoder, path: &Path) -> Result<(), EncodeError> {
+    let mut fields: Vec<&str> = Vec::new();
+    for field in path.parts() {
+        fields.push(field);
+    }
+    if fields.len() as u64 > MAX_FIELDS {
+        return Err(EncodeError::TooMany);
+    }
+    w.varint(fields.len() as u64)?;
+    for field in fields {
+        w.string(&unescape(field))?;
+    }
+    Ok(())
+}
+
+pub fn write_track(w: &mut Encoder, path: &Path, name: &str) -> Result<(), EncodeError> {
+    let mut size = name.len();
+    for field in path.parts() {
+        size = size.saturating_add(unescape(field).len());
+    }
+    if size > MAX_BYTES {
+        return Err(EncodeError::TooLarge);
+    }
+    write(w, path)?;
+    w.string(name)
+}
+
+/// Whether the namespace is one that a session keeps for itself, which no draft before 20 has.
+pub fn is_reserved(path: &Path) -> bool {
+    match path.parts().next() {
+        Some(first) => first == "." || first == ".session",
+        None => false,
+    }
+}

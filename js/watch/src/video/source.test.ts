@@ -36,10 +36,7 @@ function config(codec: string, fields: Record<string, unknown> = {}): Catalog.Vi
 
 function mockBroadcast(renditions: Record<string, Catalog.VideoConfig>): Broadcast {
 	return {
-		in: {
-			connection: new Signal(undefined),
-			name: new Signal(Path.from("live")),
-		},
+		path: new Signal(Path.from("live")),
 		out: {
 			catalog: new Signal({ video: { renditions } }),
 			active: new Signal<Moq.Broadcast.Consumer | undefined>(undefined),
@@ -58,7 +55,7 @@ function mutableBroadcast(renditions: Record<string, Catalog.VideoConfig>): {
 	const active = new Signal<Moq.Broadcast.Consumer | undefined>(undefined);
 	return {
 		broadcast: {
-			in: { connection: new Signal(undefined), name: new Signal(Path.from("live")) },
+			path: new Signal(Path.from("live")),
 			out: { catalog, active },
 			origin: new Signal(undefined),
 			snapshot: new Signal(undefined),
@@ -166,6 +163,7 @@ describe("Source error signal", () => {
 			numberOfChannels: 2,
 		});
 		const broadcast = new Broadcast({
+			origin: undefined,
 			enabled: true,
 			name: Path.from("room/catalog.hang"),
 			catalogFormat: "manual",
@@ -184,7 +182,7 @@ describe("Source error signal", () => {
 		const error = console.error;
 		console.error = () => {};
 		try {
-			await waitFor(broadcast.out.status, (value) => value === "loading");
+			await waitFor(broadcast.out.status, (value) => value === "error");
 			expect(broadcast.out.catalog.peek()).toBeUndefined();
 			expect(Object.keys(source.out.available.peek())).toEqual([]);
 			expect(source.out.track.peek()).toBeUndefined();
@@ -572,7 +570,7 @@ describe("rotated renditions", () => {
 			[180, "360p"],
 		] as const) {
 			const broadcast = {
-				in: { connection: new Signal(undefined), name: new Signal(Path.from("live")) },
+				path: new Signal(Path.from("live")),
 				out: { catalog: new Signal({ video: { renditions, rotation } }) },
 				origin: new Signal(undefined),
 				snapshot: new Signal(undefined),

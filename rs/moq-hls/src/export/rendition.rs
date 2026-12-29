@@ -14,17 +14,17 @@ mod parts;
 mod read;
 mod since;
 mod snapshot;
+pub(crate) mod text;
 pub mod vod;
 mod watch;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use hang::catalog::Clock;
 
-use super::driver::Owner;
 use super::{renditions, segments};
 
 pub(super) use config::Metadata;
@@ -33,12 +33,14 @@ pub(crate) use demand::Demand;
 pub(crate) use fetch::{Cut, Cutting, Fetch, SharedCut};
 pub(crate) use init::LoadInit;
 
-use config::{Config, PartTarget};
+use config::Config;
 use demand::Watcher;
 use fetch::FetchKey;
 use init::{Building, Run};
 use lineage::{Claim, Lineage};
 use media::Media;
+
+type TextFrameLimits = BTreeMap<(Arc<str>, u64), Vec<usize>>;
 
 #[cfg(feature = "server")]
 pub(super) fn sources_for(rendition: &Rendition) -> super::Sources {
@@ -54,11 +56,14 @@ pub(crate) const MAX_SEGMENT_GROUPS: u64 = 1 << 16;
 /// Also the first URL path component of a rendition (`/{broadcast}/{kind}/{name}/...`),
 /// so video and audio renditions that share a name don't collide.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[non_exhaustive]
 pub enum Kind {
 	/// A video rendition.
 	Video,
 	/// An audio rendition.
 	Audio,
+	/// A timed text rendition.
+	Text,
 }
 
 impl Kind {
@@ -67,6 +72,7 @@ impl Kind {
 		match value {
 			"video" => Some(Self::Video),
 			"audio" => Some(Self::Audio),
+			"text" => Some(Self::Text),
 			_ => None,
 		}
 	}
@@ -76,6 +82,7 @@ impl Kind {
 		match self {
 			Kind::Video => "video",
 			Kind::Audio => "audio",
+			Kind::Text => "text",
 		}
 	}
 }
@@ -93,7 +100,8 @@ pub struct Rendition {
 	pub width: Option<u32>,
 	/// Coded height, for the master playlist `RESOLUTION` (video only).
 	pub height: Option<u32>,
-	/// RFC 6381 codec string for the master playlist `CODECS` attribute.
+	/// RFC 6381 codec string for the master playlist `CODECS` attribute, naming the sample entry
+	/// its init segment carries.
 	pub codec: String,
 
 	config: Config,
@@ -101,13 +109,13 @@ pub struct Rendition {
 	source: moq_mux::Source,
 	/// The container its media track carries, to decode a group's first frame.
 	container: Arc<moq_mux::catalog::hang::Wire>,
+	/// How far text cues may trail the media edge, refreshed when the catalog republishes them.
+	text_lag: RwLock<Duration>,
 	/// The catalog's `sync.interval`, which fixes [`segment`](Self::segment).
 	interval: Duration,
 	/// The segment length the grid numbers this rendition's segments on (see
 	/// [`grid::segment_length`](super::grid::segment_length)).
 	segment: Duration,
-	/// Fixed `EXT-X-PART-INF:PART-TARGET` for this playlist URI.
-	part_target: Arc<Mutex<PartTarget>>,
 	/// The [tag](segments::tag) of the media track numbered on [`interval`](Self::interval)'s
 	/// grid and muxed under this config, in every segment URL.
 	tag: Arc<str>,
@@ -143,26 +151,22 @@ pub struct Rendition {
 	/// Each is released once it lists none, or by a restart.
 	lineage: Mutex<Lineage>,
 	/// The broadcast serving this rendition's media. A sibling is bound when the rendition is
-	/// created, and ends the rendition when it ends. Shared with a background init build.
+	/// created, and ends the rendition when it ends.
 	media: Arc<Media>,
 	/// The current publisher run: the embedder's label every segment URL carries (see
 	/// [`Broadcaster::set_generation`](super::Broadcaster::set_generation)) and the init, built
 	/// on first request. A catalog reconfigure rebuilds the whole rendition, while a new
 	/// generation drops the init, since a restarted inline-codec publisher may carry new
-	/// parameter sets under the same catalog. Shared state so a render can wait for the init.
-	run: kio::Producer<Run>,
-	/// Serializes init builds, so concurrent first requests fetch the keyframe group once. A
-	/// background build (see [`start_init`](Self::start_init)) holds it for its whole run.
+	/// parameter sets under the same catalog.
+	run: RwLock<Run>,
+	/// Serializes init builds, so concurrent first requests fetch the keyframe group once.
 	building: Building,
-	/// The background init build; ends when the rendition drops.
-	build: Mutex<Option<Owner>>,
 	/// Each segment being cut, by its run and first group, so concurrent requests for one segment
 	/// share one group fetch and one cut. Weak, so the cut ends once nobody reads it.
 	cuts: Mutex<HashMap<FetchKey, Weak<SharedCut>>>,
-	/// The media watcher has placed the first live largest group for this reset.
-	caught_up: Mutex<Option<u64>>,
-	#[cfg(feature = "server")]
-	parts: kio::Producer<Arc<parts::Index>>,
+	/// Number of text frames read when each text row was indexed, so an open group is not read past
+	/// the immutable snapshot that caused the row to be listed.
+	text_frames: Mutex<TextFrameLimits>,
 }
 
 #[cfg(test)]

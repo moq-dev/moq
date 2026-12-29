@@ -61,8 +61,8 @@ impl Scope {
 	}
 
 	/// Returns an error when the scope permits nothing, making the key unusable, lists more
-	/// than 1,024 prefixes in one role, or names a malformed root. [`Key::with_scope`](crate::Key::with_scope) also refuses a root
-	/// [`Key::sign`](crate::Key::sign) would.
+	/// than 1,024 prefixes in one role, or names a malformed root. [`SigningKey::with_scope`](crate::SigningKey::with_scope) also refuses a root
+	/// [`SigningKey::sign`](crate::SigningKey::sign) would.
 	pub fn validate(&self) -> crate::Result<()> {
 		path::validate(&self.root)?;
 		let roles = [
@@ -165,7 +165,7 @@ impl Permissions {
 /// The payload of a token: a root, plus the prefixes granted beneath it under each role.
 ///
 /// Build one from [`Default`] with the `with_*` setters, sign it with
-/// [`Key::sign`](crate::Key::sign), and scope it to a connection with
+/// [`SigningKey::sign`](crate::SigningKey::sign), and scope it to a connection with
 /// [`authorize`](Self::authorize). A prefix covers its path and everything beneath it:
 /// `alice` is `alice` and every broadcast under it, and the empty prefix is everything
 /// under the root. A [`Prefix`] holds no wildcard: `alice/**` or `*` fails to parse.
@@ -177,8 +177,8 @@ impl Permissions {
 ///     .with_subscribe([moq_auth::Prefix::all()]);
 /// ```
 ///
-/// Grants are written as `publish` and `subscribe`, each prefix spelled as the subtree
-/// pattern a release before 0.22 reads (`alice/**`, `**`), and read back alike; any
+/// Grants are written as bare prefixes in `publish` and `subscribe`. The subtree
+/// patterns 0.22 writes (`alice/**`, `**`) read as `alice` and `""`. Any
 /// other wildcard fails verification. Legacy `moq-token` claims are read too: each
 /// `put`/`get` entry is the same prefix. A capped role is written as
 /// `{"path": [...], "rate": bps}`, which every older verifier refuses rather than drop
@@ -216,7 +216,7 @@ pub struct Claims {
 	pub issued: Option<kio::clock::Wall>,
 
 	/// The time before which the token is refused, as a unix timestamp (`nbf`).
-	/// Enforced by [`Key::verify`](crate::Key::verify).
+	/// Enforced by [`VerifyingKey::verify`](crate::VerifyingKey::verify).
 	pub not_before: Option<kio::clock::Wall>,
 
 	/// The token's identifier (`jti`), which its issuer may record to revoke it.
@@ -267,7 +267,7 @@ impl Claims {
 		self
 	}
 
-	/// Expire the token at this time. Enforced by [`Key::verify`](crate::Key::verify).
+	/// Expire the token at this time. Enforced by [`VerifyingKey::verify`](crate::VerifyingKey::verify).
 	///
 	/// Accepts an `Option` so a caller can pass one through without unwrapping it.
 	pub fn with_expires(mut self, at: impl Into<Option<kio::clock::Wall>>) -> Self {
@@ -283,7 +283,7 @@ impl Claims {
 		self
 	}
 
-	/// Refuse the token before this time. Enforced by [`Key::verify`](crate::Key::verify).
+	/// Refuse the token before this time. Enforced by [`VerifyingKey::verify`](crate::VerifyingKey::verify).
 	///
 	/// Accepts an `Option` so a caller can pass one through without unwrapping it.
 	pub fn with_not_before(mut self, at: impl Into<Option<kio::clock::Wall>>) -> Self {
@@ -332,7 +332,7 @@ impl Claims {
 	/// prefix falls outside `path`.
 	///
 	/// This is authorization only. Verify the signature first with
-	/// [`Key::verify`](crate::Key::verify), which is where expiry is enforced.
+	/// [`VerifyingKey::verify`](crate::VerifyingKey::verify), which is where expiry is enforced.
 	pub fn authorize(&self, path: &str) -> crate::Result<Permissions> {
 		let path = path::normalize(path);
 		let root = path::normalize(&self.root);

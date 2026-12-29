@@ -1,0 +1,486 @@
+//! Puts a reader's past and its live groups together.
+
+use std::time::Duration;
+
+use fetch_coalesce::Edge;
+use fetch_coalesce::coalesce::Coalescer;
+use fetch_coalesce::handler::Answer;
+use fetch_coalesce::owed::Outcome;
+use fetch_coalesce::span::{self, Live, Order, Span};
+use group_cache::group::{Cut, Group, State};
+use live_track::id::Id;
+use live_track::reader::{Next, Reader};
+use live_track::ring;
+use live_track::track::LiveTrack;
+use track_bridge::{Ask, Desk, Line, Status};
+
+use crate::past::{Past, Step};
+use crate::subscription::{Start, Subscription};
+
+/// The most groups that one step passes over.
+const MAX_STEPS: usize = 64;
+
+/// What a reader gets.
+pub enum Item {
+    /// A group from before the reader joined, which it has to release. If it is incomplete, a `Live` of the same key may go on with it.
+    Group(Group),
+    /// A group of the live track, to be read there from this frame on, with a [`Cursor`](live_track::reader::Cursor).
+    Live { id: Id, frame: u64 },
+    /// The publisher took this group back, whether the reader had it or not.
+    Skipped(Id),
+    /// The reader won't get these groups, if there are any.
+    Dropped { start: u64, end: u64 },
+    /// It had all of the range.
+    End,
+    /// It can't get the rest, and that rest may exist.
+    Failed,
+    /// Nothing for now. It has to be polled again once the line wakes it, or [`pump`](crate::pump) names it.
+    Pending,
+    /// It got on, and has to be polled again.
+    Again,
+}
+
+/// How it ended.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Over {
+    End,
+    Failed,
+}
+
+/// One reader of one range. It has to be [closed](TrackReader::close).
+pub struct TrackReader {
+    want: Subscription,
+    /// How far it looks back from the live edge.
+    lookback: Option<Duration>,
+    past: Past,
+    live: Option<Reader>,
+    /// Where the live track begins for it: each group below is the past's, and every other is not.
+    boundary: Option<u64>,
+    /// The first key that it doesn't want.
+    stop: Option<u64>,
+    /// Until it had all that there is, no delay leaves a group out.
+    is_catching_up: bool,
+    is_live_over: bool,
+    /// A live group that is only whole elsewhere, if at all.
+    headless: Option<Id>,
+    /// Where to go on in a live group.
+    rest: Option<(Id, u64)>,
+    drops: u64,
+    over: Option<Over>,
+    ghost met: { specs.Meets boundary stop past.limit live },
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Where to begin in the past. `None` if there is none to read.
+fn begin(start: Start, lookback: Option<Duration>) -> Option<span::Start> {
+    match start {
+        Start::Latest => None,
+        Start::Live { .. } => match lookback {
+            Some(back) if back.is_zero() => None,
+            Some(back) => Some(span::Start::LiveBack(millis(back))),
+            None => Some(span::Start::Key(0)),
+        },
+        Start::Time(t) => Some(span::Start::Time(t)),
+        Start::Oldest => Some(span::Start::Key(0)),
+    }
+}
+
+fn is_longer(new: Option<Duration>, old: Option<Duration>) -> bool {
+    match (new, old) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(new), Some(old)) => new > old,
+    }
+}
+
+impl TrackReader {
+    /// `waiter` is its number at the coalescer.
+    pub fn new(waiter: u64, want: Subscription) -> TrackReader {
+        let lookback = match want.start {
+            Start::Live { max_delay } => max_delay,
+            _ => Some(Duration::ZERO),
+        };
+        let start = begin(want.start, lookback);
+        // With no past to read, it starts where it stops.
+        let from = start.unwrap_or(span::Start::Key(u64::MAX));
+        let end = match want.end.cap() {
+            Some(cap) => span::End::Before(cap),
+            None => span::End::BeforeLatest,
+        };
+        let past = Past::new(waiter, Span { from, end, order: want.order }, want.priority);
+        TrackReader {
+            want,
+            lookback,
+            past,
+            live: None,
+            boundary: None,
+            stop: None,
+            is_catching_up: matches!(want.start, Start::Time(_) | Start::Oldest),
+            is_live_over: false,
+            headless: None,
+            rest: None,
+            drops: 0,
+            over: None,
+        }
+    }
+
+    /// What to have the track bridge know of it.
+    pub fn ask(&self) -> Ask {
+        Ask { priority: self.want.priority, max_delay: self.want.max_delay }
+    }
+
+    /// Wants it otherwise from now on. A longer `max_delay` has a `Live` reader look further back.
+    pub fn update(&mut self, priority: i8, order: Order, max_delay: Option<Duration>, coalescer: &mut Coalescer)
+        ensures { self.new.past.ledger ≡ self.old.past.ledger }
+    {
+        self.want = Subscription { priority, order, max_delay, ..self.want };
+        self.past.update(priority, order, coalescer);
+        if let Some(live) = &mut self.live {
+            live.max_delay = if self.is_catching_up { None } else { max_delay };
+        }
+        if matches!(self.want.start, Start::Live { .. }) && is_longer(max_delay, self.lookback) {
+            self.lookback = max_delay;
+            if let Some(start) = begin(self.want.start, self.lookback) {
+                self.past.widen(start);
+            }
+        }
+    }
+
+    pub(crate) fn hear(&mut self, answer: &Answer, edge: Option<Edge>, desk: &mut Desk<'_>)
+        ensures grows { specs.Grows self.old.past.ledger self.new.past.ledger }
+    {
+        self.past.hear(answer, edge, desk);
+    }
+
+    pub(crate) fn told(&mut self, outcome: Outcome)
+        ensures { self.new.past.ledger ≡ self.old.past.ledger }
+    {
+        self.past.told(outcome);
+    }
+
+    /// What it gets next. The caller takes the epoch of the line's waiters first, and parks with that once it is `Pending`.
+    pub fn poll(&mut self, line: &Line, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Item
+        ensures grows { specs.Grows self.old.past.ledger self.new.past.ledger }
+        ensures whole { (group : _) → result ≡ types.reader-Item.Group group → specs.Fresh group.key self.old.past.ledger self.new.past.ledger }
+        ensures end { result ≡ types.reader-Item.End → self.old.over ≡ None → specs.Through self.new.past × specs.AtEnd self.new }
+    {
+        match self.over {
+            Some(Over::End) => return Item::End,
+            Some(Over::Failed) => return Item::Failed,
+            None => {}
+        }
+        if let Some((id, frame)) = self.rest.take() {
+            return Item::Live { id, frame };
+        }
+        self.join(line);
+        let is_past_first = self.want.order == Order::Ascending || self.live.is_none() || self.past.has_aside();
+        if !is_past_first {
+            if let Some(item) = self.poll_live(line, desk) {
+                return item;
+            }
+        }
+        let is_waiting = match self.poll_past(line, coalescer, desk) {
+            Ok(()) => false,
+            // Newer groups don't wait for an older one to come whole.
+            Err(Item::Pending) if !self.is_catching_up && self.past.is_through() => true,
+            Err(item) => return item,
+        };
+        if is_past_first {
+            if let Some(item) = self.poll_live(line, desk) {
+                return item;
+            }
+        }
+        if is_waiting {
+            return Item::Pending;
+        }
+        if self.is_at_end() {
+            return self.finish(Over::End);
+        }
+        if line.status() == Status::Failed {
+            return self.finish(Over::Failed);
+        }
+        Item::Pending
+    }
+
+    fn finish(&mut self, over: Over) -> Item
+        ensures same { self.new.past.ledger ≡ self.old.past.ledger }
+        ensures quiet { specs.IsQuiet result }
+        ensures past { self.new.past ≡ self.old.past }
+        ensures end { specs.AtEnd self.old → specs.AtEnd self.new }
+        ensures over { (result ≡ types.reader-Item.End → over ≡ types.reader-Over.End) }
+    {
+        self.over = Some(over);
+        match over {
+            Over::End => Item::End,
+            Over::Failed => Item::Failed,
+        }
+    }
+
+    /// Settles which groups come from where, once the line knows the live edge.
+    fn join(&mut self, line: &Line)
+        ensures { self.new.past.ledger ≡ self.old.past.ledger }
+    {
+        if self.boundary.is_some() {
+            return;
+        }
+        let Some(latest) = line.live_key() else { return };
+        let boundary = latest.unwrap_or(0);
+        self.boundary = Some(boundary);
+        self.stop = self.want.end.stop(latest);
+        self.drops = line.drops();
+        self.past.join(match self.stop {
+            Some(stop) => stop.min(boundary),
+            None => boundary,
+        });
+        if self.stop.is_none_or(|stop| stop > boundary) {
+            self.live = Some(Reader::new(boundary, if self.is_catching_up { None } else { self.want.max_delay }));
+        }
+    }
+
+    /// Whether it had everything that it wants. The past is done when this is asked.
+    fn is_at_end(&self) -> bool
+        ensures { result ≡ true → specs.AtEnd self.now }
+    {
+        let Some(boundary) = self.boundary else { return false };
+        if self.live.is_none() || self.is_live_over {
+            return true;
+        }
+        let Some(stop) = self.stop else { return false };
+        self.past.ledger.is_done(boundary, stop)
+    }
+
+    // ---- The past
+
+    /// `Err` with what it gets, or `Ok` once there is nothing left there.
+    fn poll_past(&mut self, line: &Line, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Result<(), Item>
+        ensures grows { specs.Grows self.old.past.ledger self.new.past.ledger }
+        ensures whole { (group : _) → result ≡ Err (types.reader-Item.Group group) → specs.Fresh group.key self.old.past.ledger self.new.past.ledger }
+        ensures through { result ≡ Ok tt → specs.Through self.new.past }
+        ensures end { result ≢ Err types.reader-Item.End }
+    {
+        let live = edge(line);
+        match self.past.poll(live, coalescer, desk) {
+            Step::Group(group) => {
+                self.go_on(line, &group);
+                Err(Item::Group(group))
+            }
+            Step::Dropped { start, end } => Err(self.give_up(line, start, end)),
+            Step::Refused { start, end } => {
+                // On a live track that is a gap like any other. But one that is over has no live groups to go on with, so a reader
+                // that skipped these would take the rest for all there is.
+                if line.has_ended() {
+                    return Err(self.finish(Over::Failed));
+                }
+                Err(self.give_up(line, start, end))
+            }
+            Step::Waiting => {
+                if self.boundary.is_none() && line.status() == Status::Failed {
+                    return Err(self.finish(Over::Failed));
+                }
+                Err(Item::Pending)
+            }
+            Step::Again | Step::Span { .. } | Step::Skipped { .. } => Err(Item::Again),
+            Step::Done => Ok(()),
+        }
+    }
+
+    /// Nobody brings these. What the live track has of one is better than nothing.
+    fn give_up(&mut self, line: &Line, start: u64, end: u64) -> Item
+        ensures same { self.new.past.ledger ≡ self.old.past.ledger }
+        ensures none { (group : _) → result ≢ types.reader-Item.Group group }
+        ensures end { result ≢ types.reader-Item.End }
+    {
+        let Some(id) = self.headless.take() else { return Item::Dropped { start, end } };
+        let key = id.key();
+        if key < start || key >= end {
+            self.headless = Some(id);
+            return Item::Dropped { start, end };
+        }
+        if line.track().and_then(|track| track.frames(key)).is_none_or(|(first, _)| first > 0) {
+            return Item::Dropped { start, end };
+        }
+        if start < key || end - key > 1 {
+            self.rest = Some((id, 0));
+            return Item::Dropped { start, end };
+        }
+        Item::Live { id, frame: 0 }
+    }
+
+    /// A group that was cut may still be coming live. Then the reader goes on there.
+    fn go_on(&mut self, line: &Line, group: &Group)
+        ensures { self.new.past.ledger ≡ self.old.past.ledger }
+    {
+        let key = group.key();
+        if self.headless.is_some_and(|id| id.key() == key) {
+            self.headless = None;
+        }
+        if group.state() != State::Incomplete(Cut::Truncated) {
+            return;
+        }
+        let Some(track) = line.track() else { return };
+        let Some((first, _)) = track.frames(key) else { return };
+        let had = group.frames().len() as u64;
+        let prev = match group.prev() {
+            group_cache::group::Prev::First => live_track::id::Prev::First,
+            group_cache::group::Prev::Group(key) => live_track::id::Prev::Group(key),
+            group_cache::group::Prev::Unknown => live_track::id::Prev::Unknown,
+        };
+        if had >= first {
+            if let Some(id) = Id::new(key, prev) {
+                self.rest = Some((id, had));
+            }
+        }
+    }
+
+    // ---- The live track
+
+    /// What the live track has for it, or `None` if that is nothing for now.
+    fn poll_live(&mut self, line: &Line, desk: &mut Desk<'_>) -> Option<Item>
+        ensures grows { specs.Grows self.old.past.ledger self.new.past.ledger }
+        ensures live { (id : _) (frame : ℕ) → result ≡ Some (types.reader-Item.Live id frame) → frame ≡ 0 → specs.Fresh id.key self.old.past.ledger self.new.past.ledger }
+        ensures ends { (id : _) (frame : ℕ) → result ≡ Some (types.reader-Item.Live id frame) → (stop : ℕ) → self.old.stop ≡ Some stop → id.key < stop }
+        ensures none { (group : _) → result ≢ Some (types.reader-Item.Group group) }
+        ensures span { (self.new.past.from ≡ self.old.past.from) × (self.new.past.limit ≡ self.old.past.limit) }
+        ensures end { result ≢ Some types.reader-Item.End }
+    {
+        let boundary = self.boundary?;
+        let stop = self.stop.unwrap_or(u64::MAX);
+        if let Some(dropped) = line.next_drop(&mut self.drops) {
+            let start = dropped.start.max(boundary);
+            if dropped.end == start.saturating_add(1) && line.track().and_then(|track| track.frames(start)).is_some_and(|(first, _)| first == 0) {
+                // It came from elsewhere since.
+                return Some(Item::Again);
+            }
+            return Some(self.miss(start, dropped.end.min(stop), false));
+        }
+        let track = line.track()?;
+        'steps: for _ in 0..MAX_STEPS {
+            let live = self.live.as_mut()?;
+            match track.next_group(live, desk.now) {
+                Next::Group(id) if id.key() >= stop => {
+                    // None that it wants comes after the one before that. Any before that one may still be on its way.
+                    let floor = match id.prev() {
+                        live_track::id::Prev::First => 0,
+                        live_track::id::Prev::Group(prev) => prev.saturating_add(1),
+                        live_track::id::Prev::Unknown => continue,
+                    };
+                    self.past.ledger.mark(floor, stop);
+                }
+                Next::Group(id) => {
+                    let key = id.key();
+                    match track.frames(key) {
+                        Some((0, _)) if !is_cut(track, key) => {
+                            self.pass(id);
+                            if self.past.ledger.take(key) {
+                                return Some(Item::Live { id, frame: 0 });
+                            }
+                        }
+                        Some(_) if !self.past.ledger.has(key) => {
+                            self.pass(id);
+                            self.headless = Some(id);
+                            self.past.want(key, key + 1);
+                            return Some(Item::Again);
+                        }
+                        _ => {}
+                    }
+                }
+                Next::Skipped(id) => {
+                    if id.key() < stop {
+                        self.pass(id);
+                        self.past.ledger.mark(id.key(), id.key() + 1);
+                        return Some(Item::Skipped(id));
+                    }
+                }
+                Next::Dropped { start, end } => return Some(self.miss(start, end.min(stop), true)),
+                Next::End(_) => {
+                    self.is_live_over = true;
+                    return None;
+                }
+                Next::Closed => return Some(self.finish(Over::Failed)),
+                Next::Pending => {
+                    let low = live.low();
+                    if self.is_catching_up {
+                        self.is_catching_up = false;
+                        live.max_delay = self.want.max_delay;
+                    }
+                    if !self.past.has_aside() {
+                        // None of those comes any more, so there is no need to know each.
+                        self.past.ledger.mark(boundary, low);
+                    }
+                    return None;
+                }
+            }
+        }
+        Some(Item::Again)
+    }
+
+    /// The publisher used no key between this one and the one before it.
+    fn pass(&mut self, id: Id)
+        ensures grows { specs.Grows self.old.past.ledger self.new.past.ledger }
+        ensures span { (self.new.past.from ≡ self.old.past.from) × (self.new.past.limit ≡ self.old.past.limit) }
+    {
+        let floor = match id.prev() {
+            live_track::id::Prev::First => 0,
+            live_track::id::Prev::Group(prev) => prev.saturating_add(1),
+            live_track::id::Prev::Unknown => return,
+        };
+        self.past.ledger.mark(floor, id.key());
+    }
+
+    /// The live track won't bring these. A reader that is to miss nothing asks for them, and any other hears of it.
+    fn miss(&mut self, start: u64, end: u64, is_final: bool) -> Item
+        ensures grows { specs.Grows self.old.past.ledger self.new.past.ledger }
+        ensures quiet { specs.IsQuiet result }
+        ensures span { (self.new.past.from ≡ self.old.past.from) × (self.new.past.limit ≡ self.old.past.limit) }
+        ensures end { result ≢ types.reader-Item.End }
+    {
+        let Some((from, _)) = self.past.ledger.gap(start, end) else { return Item::Again };
+        if self.is_catching_up || self.want.max_delay.is_none() {
+            self.past.want(from, end);
+            return Item::Again;
+        }
+        if is_final {
+            self.past.ledger.mark(start, end);
+        }
+        // It may have had some of those, which stand.
+        Item::Dropped { start: from, end }
+    }
+
+    /// Lets go of all.
+    pub fn close(self, coalescer: &mut Coalescer, desk: &mut Desk<'_>) {
+        let TrackReader {
+            want: _,
+            lookback: _,
+            past,
+            live: _,
+            boundary: _,
+            stop: _,
+            is_catching_up: _,
+            is_live_over: _,
+            headless: _,
+            rest: _,
+            drops: _,
+            over: _,
+        } = self;
+        past.close(coalescer, desk);
+    }
+}
+
+/// Whether the group ended here before its publisher said so, so that there may be more of it elsewhere.
+fn is_cut(track: &LiveTrack, key: u64) -> bool {
+    track.end_of(key) == Some(ring::End::Incomplete(ring::Cause::Truncated))
+}
+
+/// The live edge, as far as a request for the past can use it.
+pub fn edge(line: &Line) -> Option<Live> {
+    let key = line.edge()?;
+    let (ts, timescale) = line.clock();
+    match ts {
+        // The latest group may have no frame yet, and none is before its key.
+        Some(ts) => Some(Live { key, ts: ts.max(key), timescale }),
+        None => Some(Live { key, ts: key, timescale }),
+    }
+}

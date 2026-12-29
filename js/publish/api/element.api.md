@@ -13,11 +13,11 @@ import { Signal } from "@moq/signals";
 import { Source } from "@moq/publish";
 import { Video } from "@moq/publish";
 
-export type AnnounceMode = "always" | "source";
+export type AnnounceMode = "source";
 
 export type IdleMode = "hold" | "release";
 
-export type SourceType = "camera" | "file" | "screen";
+export type SourceType = "camera" | "file" | "microphone" | "screen";
 
 export type Visible = "always" | "never";
 
@@ -35,7 +35,7 @@ export default class extends HTMLElement {
 	get connection(): Connection;
 	set connection(value: Connection | undefined);
 	readonly controls: {
-		announce: Signal<AnnounceMode>;
+		announce: Signal<"source">;
 		audio: {
 			muted: Signal<boolean>;
 		};
@@ -61,6 +61,7 @@ export default class extends HTMLElement {
 	static observedAttributes: readonly ["url", "versions", "name", "muted", "visible", "invisible", "source", "preview", "backend", "announce", "stats", "echo-path", "idle"];
 	readonly out: {
 		readonly connection: Getter<Connection>;
+		readonly error: Getter<Error | undefined>;
 	};
 	get preview(): Preview.Mode;
 	set preview(value: Preview.Mode);

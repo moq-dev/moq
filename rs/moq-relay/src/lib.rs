@@ -2,10 +2,16 @@
 //!
 //! The relay is content-agnostic: it forwards live data without
 //! interpreting it, so it works equally well for media, sensor telemetry,
-//! or any other stream. Clustering, JWT authentication, WebSocket
-//! fallback, and an HTTP API are all included.
+//! or any other stream. Clustering and authentication work with no default
+//! features. The standalone binary requires all four default features:
 //!
-//! [`Relay::load`] assembles every piece from a [`Config`]. Embedders clone the
+//! - `web` serves HTTP, HTTPS, WebSocket, and the internal HTTP endpoints.
+//! - `metrics` adds OpenMetrics text at `/metrics` to the internal listener.
+//! - `toml` loads configuration files under CLI and environment overrides.
+//! - `uring` enables io_uring workers on supported Linux targets.
+//!
+//! [`Relay::load`] assembles every piece from a [`Config`], and [`Relay::builder`] adds
+//! what no flag or file can say, such as a crypto provider. Embedders clone the
 //! application handles they need, mount extra routes, and call [`Relay::run`],
 //! which keeps the listeners, workers, and shutdown joins. `main.rs` is a thin
 //! wrapper over the two.
@@ -20,16 +26,19 @@
 )]
 #![cfg_attr(not(test), warn(clippy::panic))]
 pub mod auth;
+mod builder;
 pub mod cache;
 /// Joining other relays into a cluster that shares one origin.
 pub mod cluster;
 mod config;
 mod connection;
 mod critical;
+#[cfg(feature = "web")]
 mod fetch;
 pub mod handoff;
 mod http_client;
 mod incoming;
+#[cfg(feature = "web")]
 pub mod internal;
 #[cfg(feature = "_kixel")]
 pub mod kixel;
@@ -37,6 +46,8 @@ pub mod kixel;
 #[expect(dead_code, reason = "only `_kixel` exposes it")]
 mod kixel;
 pub mod limits;
+pub mod listen;
+#[cfg(feature = "web")]
 pub mod listener;
 mod nodes;
 mod refusals;
@@ -44,21 +55,25 @@ mod relay;
 pub mod runtime;
 pub mod session;
 pub mod shutdown;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub mod sim;
 mod size;
 pub mod stats;
 mod task;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod test_support;
 #[cfg(uring)]
 pub(crate) mod uring;
 /// The HTTP/HTTPS server: health, certificate fingerprint, announcements, fetch, and WebSocket sessions.
+#[cfg(feature = "web")]
 pub mod web;
+#[cfg(feature = "web")]
 mod websocket;
 
 /// The shared default stream limit for MoQ clients and relays.
 pub use moq_tokio::quic::DEFAULT_MAX_STREAMS;
+/// Connection ID generation hooks for embedders that steer relay sockets.
+pub use moq_tokio::quic::{CidGenerator, Cids, ConnectionId, RandomConnectionIdGenerator, Shard};
 
 /// Default drain window for a shutdown GOAWAY: how long an accepted session may
 /// keep running after being told to leave, before being force-closed with
@@ -74,14 +89,15 @@ fn configured_tier(label: Option<String>) -> Result<moq_net::stats::Tier, moq_ne
 	}
 }
 
+pub use builder::Builder;
 pub use config::*;
 pub use connection::*;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub use incoming::Accepted;
 pub use relay::*;
 pub use session::activity;
 pub use size::Size;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub use test_support::*;
 
 /// The relay settings registry for composing a binary's CLI and TOML merge.

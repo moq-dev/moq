@@ -603,13 +603,13 @@ impl<E: CatalogExt> Tracks<E> {
 			if info.rescale(at)?.value() <= floor.value() {
 				let scale = floor
 					.scale()
-					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+					.ok_or(moq_net::Error::from(moq_net::TimestampError::Untimed))?;
 				let bumped = floor
 					.value()
 					.checked_add(1)
-					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+					.ok_or(moq_net::Error::from(moq_net::TimestampError::Overflow))?;
 				at = moq_net::Timestamp::new(bumped, scale)
-					.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+					.map_err(|_| moq_net::Error::from(moq_net::TimestampError::Overflow))?;
 			}
 		}
 		let (_, at) = crate::start::next(&self.hang_track, at)?;
@@ -1624,7 +1624,7 @@ impl<E: CatalogExt> Producer<E> {
 	///
 	/// Errors if the entry's section already carries that name, for example an entry seeded
 	/// through [`Config::with_catalog`] or one pointing at a sibling broadcast, if the entry
-	/// references another broadcast, or with [`moq_net::StreamError::TimestampMismatch`] if `track` has no
+	/// references another broadcast, or with [`moq_net::TimestampError::Untimed`] if `track` has no
 	/// timescale.
 	pub fn json_snapshot<T: serde::Serialize>(
 		&self,
@@ -2279,7 +2279,12 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		tracks.push(track);
 	}
 
-	for (name, config) in catalog.audio.renditions.iter().filter(|(_, config)| config.enabled) {
+	for (name, config) in catalog
+		.audio
+		.renditions
+		.iter()
+		.filter(|(_, config)| config.enabled && config.autoselect)
+	{
 		let packaging = packaging_of(&config.container);
 
 		let init_data = match &config.container {

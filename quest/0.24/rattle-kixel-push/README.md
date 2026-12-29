@@ -23,14 +23,14 @@ Standing rules across all child quests:
 - **Trust boundary:** Rattle proves 64-bit MIR (`core`/`alloc`) only. `mir2rs`, any web/Wasm backend (`snek js`), `rustc`, `klaw` model checks, ASan/Miri, and bidirectional `rs/kixel-net` + `rs/moq-net` interop remain tested only. Every child updates its crate's proven-vs-tested documentation accordingly.
 - **Proving and MIR uploads:** Run `snek prove --check` on Linux (`x86_64` or `aarch64`) with bwrap-free standalone `snek`, upload updated MIR objects to `https://mir.moq.dev` via `snek upload` (`SNEK_R2_*` from `bws`), and verify `snek upload --check` and `just ci`.
 
-Execution structure (`rattle/kixel_{route,relay,node}` and `rattle/live_track` are graduated in `0.23` by [graduate-rattle-deps.md](/quest/0.23/moq-net-redesign/graduate-rattle-deps.md) and [live-track.md](/quest/0.23/moq-net-redesign/live-track.md)):
+Execution structure ([`rattle/`](/rattle/README.md) has `kixel_{route,relay,node}` and `live_track`):
 - **Link codecs (gated on `moq-auth-rattle` via this epic):**
   1. [Implement kixel-00-wip link control and Metadata codecs in Rattle](/quest/0.24/rattle-kixel-push/kixel-link-wire.md) (`[M]`)
 - **Parallel link driver and push wire codecs:**
-  2. [Implement sans-IO kixel-00-wip link control driver in Rattle](/quest/0.24/rattle-kixel-push/kixel-link-driver.md) (`[M]`, requires `graduate-rattle-deps.md` and `kixel-link-wire.md`)
+  2. [Implement sans-IO kixel-00-wip link control driver in Rattle](/quest/0.24/rattle-kixel-push/kixel-link-driver.md) (`[M]`, requires `kixel-link-wire.md`)
   3. [Implement Service::MoqPush wire codecs and bounded Counted group accounting in Rattle](/quest/0.24/rattle-kixel-push/moq-push-wire.md) (`[M]`, requires `kixel-link-wire.md`; runs in parallel with `kixel-link-driver.md`)
 - **Push session state machines:**
-  4. [Implement sans-IO Service::MoqPush publisher and listener state machines in Rattle](/quest/0.24/rattle-kixel-push/moq-push-session.md) (`[M]`, requires `kixel-link-driver.md`, `moq-push-wire.md`, and `live-track.md`)
+  4. [Implement sans-IO Service::MoqPush publisher and listener state machines in Rattle](/quest/0.24/rattle-kixel-push/moq-push-session.md) (`[M]`, requires `kixel-link-driver.md` and `moq-push-wire.md`)
 
 ### Closing task (this epic `README.md`, after all four children merge)
 

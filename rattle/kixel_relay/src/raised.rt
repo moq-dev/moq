@@ -1,0 +1,228 @@
+//! The filings that stand for a claim broader than their own path, the only ones that a request may follow a claim filed
+//! above for instead.
+//!
+//! A publisher may file one claim at any number of paths, so a change above looks only at those below that it may matter to.
+//! A request at a filing whose claims all lead the same way, there and above, goes that way or nowhere whichever of them it
+//! follows.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kixel_net::{Identity, Path};
+use kixel_route::prefix::{below, within_set};
+use kixel_route::{Broadcast, Id, Key, NodeName};
+
+use crate::copies::Holder;
+use crate::requests::below_by;
+use crate::router::Router;
+
+/// Where a claim leads, and whom it is kept from: one of the same stem has a way for whoever the other has one for.
+#[derive(Clone, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Stem {
+    pub origin: NodeName,
+    /// Who gave this node its own claim.
+    pub giver: Option<Key>,
+    pub marked: bool,
+    pub chain: Vec<Id>,
+}
+
+/// The stems of the claims of one Identity from a path up.
+#[derive(Clone, Drop)]
+pub(crate) enum Stems {
+    /// There are none.
+    Nothing,
+    One(Stem),
+    /// They are of several, or some claim has no way for now.
+    Mixed,
+}
+
+#[derive(Clone, Drop, Default)]
+pub struct Raised {
+    pub of: BTreeMap<Identity, Filings>,
+}
+
+/// Those of one Identity.
+#[derive(Clone, Drop, Default)]
+pub struct Filings {
+    /// Each with the stem that its claims and those above it share, or `None` if there may be several.
+    pub all: BTreeMap<Path, Option<Stem>>,
+    /// Those of one stem, by it.
+    pub stems: BTreeMap<Stem, BTreeSet<Path>>,
+    /// The others.
+    pub mixed: BTreeSet<Path>,
+}
+
+impl Raised {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.of.is_empty()
+    }
+
+    fn remove(&mut self, broadcast: &Broadcast) {
+        let (path, identity) = broadcast;
+        let Some(mut filings) = self.of.remove(identity) else { return };
+        match filings.all.remove(path) {
+            Some(Some(stem)) => {
+                if let Some(mut paths) = filings.stems.remove(&stem) {
+                    paths.remove(path);
+                    if !paths.is_empty() {
+                        filings.stems.insert(stem, paths);
+                    }
+                }
+            }
+            Some(None) => {
+                filings.mixed.remove(path);
+            }
+            None => {}
+        }
+        if !filings.all.is_empty() {
+            self.of.insert(identity.clone(), filings);
+        }
+    }
+
+    fn insert(&mut self, broadcast: &Broadcast, stem: Option<Stem>) {
+        let (path, identity) = broadcast;
+        let filings = self.of.entry(identity.clone()).or_default();
+        match &stem {
+            Some(stem) => {
+                filings.stems.entry(stem.clone()).or_default().insert(path.clone());
+            }
+            None => {
+                filings.mixed.insert(path.clone());
+            }
+        }
+        filings.all.insert(path.clone(), stem);
+    }
+
+    /// Those that may have several ways.
+    pub(crate) fn mixed(&self) -> Vec<Broadcast> {
+        let mut mixed = Vec::new();
+        for (identity, filings) in self.of.iter() {
+            for path in filings.mixed.iter() {
+                mixed.push((path.clone(), identity.clone()));
+            }
+        }
+        mixed
+    }
+
+    /// Those below `broadcast`'s path that a change of its claims, of `stems` from there up, may matter to.
+    fn below(&self, broadcast: &Broadcast, stems: &Stems) -> Vec<Path> {
+        let (path, identity) = broadcast;
+        let mut found = Vec::new();
+        let Some(filings) = self.of.get(identity) else { return found };
+        if let Stems::Mixed = stems {
+            for (at, _) in below(&filings.all, path) {
+                found.push(at.clone());
+            }
+            return found;
+        }
+        for at in within_set(&filings.mixed, path) {
+            found.push(at.clone());
+        }
+        if let Stems::One(stem) = stems {
+            for (other, paths) in filings.stems.iter() {
+                if *other != *stem {
+                    for at in within_set(paths, path) {
+                        found.push(at.clone());
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
+impl Router {
+    /// The stems of the claims that a request at `broadcast` may follow.
+    fn stems(&self, broadcast: &Broadcast) -> Stems {
+        let (path, identity) = broadcast;
+        let mut found = Stems::Nothing;
+        for above in path.ancestors() {
+            let claim = (above, identity.clone());
+            let origins = self.claimants_of(&claim);
+            // Lost, and shown until its debounce ends, it may yet outrank the others.
+            if (origins.is_empty() && self.shows(&claim)) || self.refused.contains_key(&claim) {
+                return Stems::Mixed;
+            }
+            for origin in origins {
+                let Some(stem) = self.stem(origin, &claim) else { return Stems::Mixed };
+                if let Stems::One(other) = &found {
+                    if *other != stem {
+                        return Stems::Mixed;
+                    }
+                }
+                found = Stems::One(stem);
+            }
+        }
+        found
+    }
+
+    /// The stem of `origin`'s `claim`, unless it may have other ways or none.
+    fn stem(&self, origin: NodeName, claim: &Broadcast) -> Option<Stem> {
+        let held = self.known_claim(origin, claim)?;
+        if held.unavailable || self.stale_copy(claim, held, Holder::Origin(origin)) {
+            return None;
+        }
+        let mut giver = None;
+        if self.is_self(origin) {
+            let givers = self.givers.get(claim)?;
+            let (key, _) = givers.first_key_value()?;
+            if givers.len() != 1 || self.partial.contains_key(&(*key, claim.clone())) {
+                return None;
+            }
+            giver = Some(*key);
+        } else if let Some(offers) = self.routes.heard().get(&origin) {
+            for heard in offers.values() {
+                if heard.reach.contains_key(claim) {
+                    return None;
+                }
+            }
+        }
+        Some(Stem { origin, giver, marked: held.marked, chain: held.chain.clone() })
+    }
+
+    /// The filings below `broadcast`'s path that it may outrank or be outranked by there, for a request that would then go
+    /// elsewhere: those of a claim that stands for one at or above that path.
+    pub(crate) fn presented_below(&mut self, broadcast: &Broadcast) -> Vec<Broadcast> {
+        let mut below = Vec::new();
+        if self.raised.is_empty() {
+            return below;
+        }
+        let (path, identity) = broadcast;
+        let stems = self.stems(broadcast);
+        for at in self.raised.below(broadcast, &stems) {
+            if at.len() > path.len() && self.is_raised(identity, &at, path) {
+                below.push((at, identity.clone()));
+            }
+        }
+        for broadcast in below.iter() {
+            self.raise(broadcast);
+        }
+        below
+    }
+
+    /// Whether the claim that the reader shows of `identity` at `at` stands for one as broad as `path`, which covers it.
+    pub(crate) fn is_raised(&self, identity: &Identity, at: &Path, path: &Path) -> bool {
+        match self.reader.get(identity, at) {
+            Some(shown) => shown.item.above >= below_by(at, path),
+            None => false,
+        }
+    }
+
+    /// Keep `raised` in line with what the reader shows of `broadcast`, and with the claims there and above.
+    pub(crate) fn raise(&mut self, broadcast: &Broadcast) {
+        let (path, identity) = broadcast;
+        let is_raised = match self.reader.get(identity, path) {
+            Some(shown) => shown.item.above > 0,
+            None => false,
+        };
+        if !self.raised.is_empty() {
+            self.raised.remove(broadcast);
+        }
+        if is_raised {
+            let stem = match self.stems(broadcast) {
+                Stems::One(stem) => Some(stem),
+                Stems::Nothing | Stems::Mixed => None,
+            };
+            self.raised.insert(broadcast, stem);
+        }
+    }
+}

@@ -1,0 +1,72 @@
+//! `prefix`: the lookups by prefix of a map and a set of paths, each beside what looking at every path finds.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::api::{Path, ancestors, below, below_except, heads, within, within_any, within_set};
+use super::script::{Script, put, put_bool, put_path, put_text};
+
+fn put_found(out: &mut Vec<u8>, found: Vec<(&Path, &u64)>) {
+    put(out, found.len() as u64);
+    for (path, value) in found {
+        put_path(out, path);
+        put(out, *value);
+    }
+}
+
+/// Whether `path` lies strictly below one of `skips`, itself strictly below `prefix`.
+fn is_skipped(path: &Path, prefix: &Path, skips: &BTreeSet<Path>) -> bool {
+    for skip in skips {
+        if *skip != *prefix && within(skip, prefix) && skip != path && within(path, skip) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn run(bytes: &[u8]) -> Vec<u8> {
+    let mut script = Script::new(bytes);
+    let mut out = Vec::new();
+    let mut map: BTreeMap<Path, u64> = BTreeMap::new();
+    let mut set: BTreeSet<Path> = BTreeSet::new();
+    let size = script.below(40);
+    for index in 0..size {
+        let path = script.path();
+        map.insert(path.clone(), index as u64);
+        set.insert(path);
+    }
+    for _ in 0..script.len() {
+        if script.next().is_none() {
+            break;
+        }
+        let prefix = script.path();
+        let skips = script.path_set(5);
+        // The same as a look at each path, whatever the index says.
+        let mut scanned: Vec<(&Path, &u64)> = Vec::new();
+        let mut kept: Vec<(&Path, &u64)> = Vec::new();
+        for (path, value) in map.iter() {
+            if *path != prefix && within(path, &prefix) {
+                scanned.push((path, value));
+                if !is_skipped(path, &prefix, &skips) {
+                    kept.push((path, value));
+                }
+            }
+        }
+        let found = below(&map, &prefix);
+        put_bool(&mut out, found == scanned);
+        put_found(&mut out, found);
+        let found = below_except(&map, &prefix, &skips);
+        put_bool(&mut out, found == kept);
+        put_found(&mut out, found);
+        for path in within_set(&set, &prefix) {
+            put_path(&mut out, path);
+        }
+        put_bool(&mut out, within_any(&prefix, &skips));
+        for path in ancestors(&prefix) {
+            put_path(&mut out, &path);
+        }
+        for head in heads(&prefix) {
+            put_text(&mut out, head);
+        }
+    }
+    out
+}

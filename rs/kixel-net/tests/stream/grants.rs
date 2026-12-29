@@ -6,7 +6,7 @@ use kixel_net::{
 	transport::poll::RecvStream as _,
 };
 
-use crate::support::*;
+use crate::stream::support::*;
 
 fn refused(code: RefuseCode) -> Error {
 	Error::Refused(code)

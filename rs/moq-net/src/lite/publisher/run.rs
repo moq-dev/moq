@@ -1574,7 +1574,17 @@ impl TrackRun {
 					// A group waiting for credit is still in flight too. One whose open this pass
 					// skipped to re-rank it gets that open now, since nothing is left to outrank it.
 					if !self.children.is_empty() || self.opening.is_some() || self.handed().is_some() {
-						if reranked || forwarded {
+						// None of them reaches below its own start, so what lies below them all is final
+						// already: a fetch an update added there waits on no group it never asked for.
+						let sending = (self.children.iter().chain(&self.opening).map(|serve| serve.key))
+							.chain(self.handed())
+							.min();
+						let final_below = self.ctx.version.has_ranges() && !self.awaits_upstream(waiter);
+						// A verdict already reached goes out as what it is before the rest is not found.
+						let dropped = final_below
+							&& (self.poll_forward_drop(false, writer, waiter)?
+								|| self.drop_unserved(sending, writer)?);
+						if reranked || forwarded || dropped {
 							return Poll::Ready(Ok(ControlFlow::Continue(())));
 						}
 						self.waited_on_children = !self.children.is_empty();
@@ -1647,7 +1657,7 @@ impl TrackRun {
 					}
 					// Nothing arrives to resolve a range still waiting on the live feed.
 					let started = self.report_started(true, writer, waiter)?;
-					let dropped = self.drop_unserved(writer)? || answered || started;
+					let dropped = self.drop_unserved(None, writer)? || answered || started;
 					if !self.ctx.version.keeps_subscribe_open() {
 						// No group arrived to resolve the start, so the end goes out alone: nothing
 						// was served.
@@ -2088,7 +2098,7 @@ impl TrackRun {
 	/// ask, and asked as each held drop was given up (see [`Ranges::held_narrowest`]), so only a reader no
 	/// wider settles on it. With no finite `Max Age` among them, even a judged one is a drop,
 	/// unless this hop's own cache ceiling judges its readers.
-	fn hole(&self, groups: std::ops::Range<u64>, hole: &Hole) -> lite::SubscribeResponse {
+	fn hole(&mut self, groups: std::ops::Range<u64>, hole: &Hole) -> lite::SubscribeResponse {
 		let asked = if matches!(hole, Hole::Old { .. }) {
 			let held = match &self.answer {
 				Answer::Ranges(ranges) => ranges.held_narrowest,
@@ -2102,6 +2112,17 @@ impl TrackRun {
 		} else {
 			None
 		};
+		// The last group can still abort after SUBSCRIBE_END. While it is
+		// open, its arrival alone cannot establish a reusable age verdict for
+		// earlier groups. Give them up only on this request.
+		let asked = asked.filter(|_| {
+			let Poll::Ready(Ok(end)) = self.track.poll_finished(&kio::Waiter::noop()) else {
+				return true;
+			};
+			let last = final_key(end).checked_sub(1).filter(|key| *key >= groups.end);
+			last.and_then(|key| self.track.peek_group(key))
+				.is_none_or(|group| group.is_finished())
+		});
 		lite::SubscribeResponse::given_up(groups, hole, asked, self.ctx.version)
 	}
 
@@ -2163,11 +2184,13 @@ impl TrackRun {
 
 	/// Name every key from the start to the end that this subscription never got. The
 	/// track has ended, so none of them will be served now: groups the cursor passed over
-	/// (stale, or missing their head), and gaps the publisher never declared skipped.
+	/// (stale, or missing their head), and gaps the publisher never declared skipped. Only
+	/// those before `below`, the first group still being sent, if any.
 	///
 	/// Returns whether any drop was buffered.
 	fn drop_unserved(
 		&mut self,
+		below: Option<u64>,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Result<bool, Error> {
 		let Some(start) = self.answer.from() else {
@@ -2185,6 +2208,7 @@ impl TrackRun {
 		// Only the groups the ranges name: one between disjoint ranges is not owed, and
 		// naming it would keep a later update widening over it from delivering it.
 		let end = self.track.subscription().end().map_or(fin, |end| end.min(fin));
+		let end = below.map_or(end, |below| end.min(below));
 		// A key the publisher declared skipped went out as a skip already; one it never
 		// declared might have existed, so it is not found.
 		let hole = Hole::Drop;

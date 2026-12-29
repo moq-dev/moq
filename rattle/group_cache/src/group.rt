@@ -1,0 +1,235 @@
+//! A group as the cache holds it.
+
+use slab_store::store::{SliceRef, StreamSlab};
+
+/// What a held group or skip costs beside its bytes, so that a peer can't have small ones kept for free. It is above what
+/// an entry takes in both of a shard's maps.
+pub const ENTRY_BYTES: u64 = 256;
+
+/// The same for each frame.
+pub const FRAME_BYTES: u64 = 64;
+
+/// The same for each piece of a payload after its first.
+pub const PIECE_BYTES: u64 = 16;
+
+/// What the publisher used below a group.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Prev {
+    /// No group exists below it.
+    First,
+    /// The highest key used below it, for a group or for one that was skipped.
+    Group(u64),
+    Unknown,
+}
+
+impl Prev {
+    /// The lowest key from which on nothing exists below `key`.
+    pub fn floor(self, key: u64) -> u64
+        ensures { result ≡ specs.floor_of self key }
+        ensures below { result ≤ key }
+    {
+        match self {
+            Prev::First => 0,
+            Prev::Group(prev) if prev < key => prev + 1,
+            _ => key,
+        }
+    }
+
+    /// Whether a group or skip at `key` may have it.
+    pub fn suits(self, key: u64) -> bool {
+        match self {
+            Prev::Group(prev) => prev < key,
+            _ => true,
+        }
+    }
+}
+
+/// Who says that a group stays incomplete.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// The original publisher: a local writer that gave it up, or a local handler. It answers as a complete one does.
+    Declared,
+    /// Anyone else, so upstream may have more of it. It answers only when nothing upstream can.
+    Truncated,
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum State {
+    /// It has every frame it ever will. Without an end, it stands until the next group starts.
+    Complete { end_ts: Option<u64> },
+    Incomplete(Cut),
+}
+
+fn len(piece: &Option<SliceRef>) -> u64
+    ensures { result < 2 ^ 32 }
+{
+    match piece {
+        Some(piece) => piece.len() as u64,
+        None => 0,
+    }
+}
+
+/// It has to be released, since its bytes are in a slab.
+pub struct Frame {
+    pub ts: u64,
+    /// The first piece of the payload, or `None` if that is empty.
+    pub payload: Option<SliceRef>,
+    /// The pieces that follow, if it arrived in more than one.
+    pub rest: Vec<SliceRef>,
+    /// How long the payload is once inflated, on a track with compression.
+    pub inflated_size: Option<u32>,
+    pub ext: Option<SliceRef>,
+}
+
+impl Frame {
+    /// What it is billed.
+    pub fn cost(&self) -> u64 {
+        let mut cost = FRAME_BYTES + len(&self.payload) + len(&self.ext);
+        'pieces: for piece in self.rest.iter() {
+            cost = cost.saturating_add(PIECE_BYTES).saturating_add(piece.len() as u64);
+        }
+        cost
+    }
+
+    /// One more reader of the same bytes. `None` if a slab has too many.
+    pub fn share(&self, slab: &mut StreamSlab) -> Option<Frame> {
+        let mut frame =
+            Frame { ts: self.ts, payload: None, rest: Vec::new(), inflated_size: self.inflated_size, ext: None };
+        let is_whole = 'rest: {
+            if let Some(payload) = &self.payload {
+                let Some(payload) = slab.slice(payload, 0, payload.len()) else { break 'rest false };
+                frame.payload = Some(payload);
+            }
+            for piece in self.rest.iter() {
+                let Some(piece) = slab.slice(piece, 0, piece.len()) else { break 'rest false };
+                frame.rest.push(piece);
+            }
+            let Some(ext) = &self.ext else { break 'rest true };
+            frame.ext = slab.slice(ext, 0, ext.len());
+            frame.ext.is_some()
+        };
+        if !is_whole {
+            frame.release(slab);
+            return None;
+        }
+        Some(frame)
+    }
+
+    pub fn release(self, slab: &mut StreamSlab) {
+        let Frame { ts: _, payload, rest, inflated_size: _, ext } = self;
+        if let Some(payload) = payload {
+            slab.release(payload);
+        }
+        'rest: for piece in rest {
+            slab.release(piece);
+        }
+        if let Some(ext) = ext {
+            slab.release(ext);
+        }
+    }
+}
+
+/// A group from its first frame on. It never changes, and has to be released.
+pub struct Group {
+    key: u64,
+    prev: Prev,
+    state: State,
+    frames: Vec<Frame>,
+}
+
+/// Gives back what frames hold of the slabs.
+pub fn release_all(frames: Vec<Frame>, slab: &mut StreamSlab) {
+    let mut left = frames;
+    'left: while let Some(frame) = left.pop() {
+        frame.release(slab);
+    }
+    left.destroy_empty();
+}
+
+impl Group {
+    /// `None`, with the frames released, for one that no cache may hold: one that lacks its start, has no frames, or
+    /// breaks what a group's key, `prev` and end have to be.
+    pub fn new(
+        key: u64,
+        prev: Prev,
+        first_frame: u64,
+        state: State,
+        frames: Vec<Frame>,
+        slab: &mut StreamSlab,
+    ) -> Option<Group>
+        ensures intact { (group : types.group-Group) → result ≡ Some group → first_frame ≡ 0 }
+        ensures as_given {
+            (group : types.group-Group) → result ≡ Some group
+            → (group.key ≡ key) × (group.prev ≡ prev) × (group.state ≡ state) × (group.frames ≡ frames)
+        }
+    {
+        let ends_late = match state {
+            State::Complete { end_ts: Some(end) } => end >= key,
+            _ => true,
+        };
+        if first_frame != 0 || frames.is_empty() || key == u64::MAX || !prev.suits(key) || !ends_late {
+            release_all(frames, slab);
+            return None;
+        }
+        Some(Group { key, prev, state, frames })
+    }
+
+    pub fn key(&self) -> u64
+        ensures { result ≡ self.now.key }
+    {
+        self.key
+    }
+
+    /// As the publisher gave it, for whoever serves the group.
+    pub fn prev(&self) -> Prev
+        ensures { result ≡ self.now.prev }
+    {
+        self.prev
+    }
+
+    pub fn state(&self) -> State
+        ensures { result ≡ self.now.state }
+    {
+        self.state
+    }
+
+    pub fn frames(&self) -> &[Frame]
+        ensures { result.now ≡ self.now.frames }
+    {
+        self.frames.as_slice()
+    }
+
+    /// What it is billed: never nothing.
+    pub fn cost(&self) -> u64
+        ensures { types.group-ENTRY_BYTES ≤ result }
+    {
+        let mut cost = ENTRY_BYTES;
+        'frames: for frame in self.frames.iter() {
+            cost = cost.saturating_add(frame.cost());
+        }
+        cost
+    }
+
+    /// One more reader of the same bytes, to hold for longer than the cache might. `None` if a slab has too many.
+    pub fn share(&self, slab: &mut StreamSlab) -> Option<Group>
+        ensures {
+            (group : types.group-Group) → result ≡ Some group
+            → (group.key ≡ self.now.key) × (group.prev ≡ self.now.prev) × (group.state ≡ self.now.state)
+        }
+    {
+        let mut frames = Vec::new();
+        'frames: for frame in self.frames.iter() {
+            let Some(frame) = frame.share(slab) else {
+                release_all(frames, slab);
+                return None;
+            };
+            frames.push(frame);
+        }
+        Some(Group { key: self.key, prev: self.prev, state: self.state, frames })
+    }
+
+    pub fn release(self, slab: &mut StreamSlab) {
+        let Group { key: _, prev: _, state: _, frames } = self;
+        release_all(frames, slab);
+    }
+}

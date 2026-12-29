@@ -3,7 +3,7 @@
 use anyhow::Context as _;
 use std::net::SocketAddr;
 
-use crate::{Config, Relay};
+use crate::{Builder, Config, Relay};
 
 /// A bound relay with generated TLS and ephemeral QUIC and HTTP ports.
 pub struct TestRelay {
@@ -26,8 +26,8 @@ pub struct TestRelay {
 pub fn test_config() -> Config {
 	let mut config = Config::default();
 	config.drain_timeout = Some(std::time::Duration::ZERO.into());
-	config.listen.bind = Some("127.0.0.1:0".parse().expect("valid address"));
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().expect("valid address"));
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	config.web.http.listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	// The default governor follows the host's free memory, so what a test's relay keeps would
@@ -47,11 +47,11 @@ pub async fn test_relay() -> anyhow::Result<TestRelay> {
 }
 
 impl TestRelay {
-	/// Load a relay from `config`, which must keep the QUIC and HTTP listeners and the
-	/// generated certificate that [`test_config`] sets. Stats it enables are read through
-	/// [`Relay::stats`].
-	pub async fn start(config: Config) -> anyhow::Result<Self> {
-		let relay = Relay::load(config).await?.with_signals(false);
+	/// Load a relay from a [`Config`], or a [`Builder`] with hooks on it. Either must keep
+	/// the QUIC and HTTP listeners and the generated certificate that [`test_config`] sets.
+	/// Stats it enables are read through [`Relay::stats`].
+	pub async fn start(relay: impl Into<Builder>) -> anyhow::Result<Self> {
+		let relay = relay.into().load().await?.with_signals(false);
 		let quic = relay.quic_addr().context("relay has no QUIC listener")?;
 		let http = relay.web_addrs().http.context("relay has no HTTP listener")?;
 		let fingerprint = relay

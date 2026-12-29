@@ -1,0 +1,255 @@
+//! Maps from ranges of keys to values.
+
+use crate::iter::{Gaps, Iter};
+use crate::runs::Runs;
+use crate::shape::Shape;
+use std::clone::ExactClone;
+use std::marker::{Model, PhantomData};
+use std::ops::{Range, RangeInclusive};
+
+/// Has `start..end` ranges.
+pub type RangeMap<V: Eq> = Map<Range<u64>, V>;
+
+/// Has `start..=end` ranges, so it can hold `u64::MAX` too.
+pub type RangeInclusiveMap<V: Eq> = Map<RangeInclusive<u64>, V>;
+
+/// A value for each key, kept by range. Ranges that touch and have equal values become one.
+#[keyed_by(Shape, Eq)]
+#[derive(Drop)]
+pub struct Map<R: Shape, V: Eq> {
+    runs: Runs<V>,
+    shape: PhantomData<R>,
+    ghost kept: { specs.Kept runs },
+    ghost fits: { specs.Bounded R-Shape.limit runs },
+}
+
+impl<R: Shape, V: Eq> Model for Map<R, V> {
+    ghost Value = { specs.Runs V };
+    ghost Map = { λ runs _. runs };
+}
+
+impl<R: Shape, V: Eq> Map<R, V> {
+    #[total]
+    pub fn new() -> Map<R, V>
+        ensures { result ≡ [] }
+    {
+        Map { runs: Runs::new(), shape: PhantomData }
+    }
+
+    /// How many ranges there are.
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.runs.len()
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.runs.is_empty()
+    }
+
+    #[total]
+    pub fn get(&self, key: u64) -> Option<&V>
+        ensures { elim result [ Some it ↦ Some it.now | None ↦ None ] ≡ specs.at self.now key }
+    {
+        Some(&self.runs.get(key)?.1.1)
+    }
+
+    /// The range that holds the key too.
+    #[total]
+    pub fn get_key_value(&self, key: u64) -> Option<(R, &V)>
+        ensures {
+            elim result [
+                Some it ↦ (specs.holds R-Shape.closed it.0 key ≡ true)
+                  × (specs.at self.now key ≡ Some it.1.now)
+                  × (let run = specs.run_of R-Shape.closed it in specs.Has self.now run.0 run.1)
+                | None ↦ specs.at self.now key ≡ None
+            ]
+        }
+    {
+        let (first, run) = self.runs.get(key)?;
+        Some((R::from_closed(first, run.0), &run.1))
+    }
+
+    #[total]
+    pub fn contains_key(&self, key: u64) -> bool
+        ensures { result ≡ specs.covers self.now key }
+    {
+        self.get(key).is_some()
+    }
+
+    /// Every range with its value.
+    #[total]
+    pub fn iter(&self) -> Iter<'_, R, V>
+        ensures { result ≡ self.now }
+        ensures ends { length result < specs.endless }
+    {
+        Iter::new(self.runs.iter())
+    }
+
+    /// The ranges that share a key with this one.
+    #[total]
+    pub fn overlapping(&self, range: &R) -> Iter<'_, R, V>
+        ensures {
+            result
+            ≡ elim (R-Shape.closed range.now) [ Some it ↦ specs.overlapping it.0 it.1 self.now | None ↦ [] ]
+        }
+        ensures ends { length result < specs.endless }
+    {
+        Iter::new(match range.closed() {
+            Some((first, last)) => self.runs.overlapping(first, last),
+            None => self.runs.nothing(),
+        })
+    }
+
+    /// Whether any of these keys has a value.
+    #[total]
+    pub fn overlaps(&self, range: &R) -> bool
+        ensures {
+            cond result
+              ((key : ℕ) × (specs.holds R-Shape.closed range.now key ≡ true) × (specs.covers self.now key ≡ true))
+              ((key : ℕ) → specs.holds R-Shape.closed range.now key ≡ true → specs.covers self.now key ≡ false)
+        }
+    {
+        match range.closed() {
+            Some((first, last)) => self.runs.overlapping(first, last).next().is_some(),
+            None => false,
+        }
+    }
+
+    /// The ranges of these keys that have no value.
+    #[total]
+    pub fn gaps(&self, range: &R) -> Gaps<'_, R, V>
+        ensures {
+            elim (R-Shape.closed range.now) [ Some it ↦ specs.AreGaps it.0 it.1 self.now result | None ↦ result ≡ [] ]
+        }
+        ensures ends { length result < specs.endless }
+    {
+        match range.closed() {
+            Some((first, last)) => Gaps::new(self.runs.overlapping(first, last), Some((first, last))),
+            None => Gaps::new(self.runs.nothing(), None),
+        }
+    }
+
+    #[total]
+    pub fn first_range_value(&self) -> Option<(R, &V)>
+        ensures {
+            elim result [ Some it ↦ Some (specs.run_of R-Shape.closed it) | None ↦ None ] ≡ specs.first self.now
+        }
+    {
+        self.iter().next()
+    }
+
+    #[total]
+    pub fn last_range_value(&self) -> Option<(R, &V)>
+        ensures {
+            elim result [ Some it ↦ Some (specs.run_of R-Shape.closed it) | None ↦ None ] ≡ specs.last self.now
+        }
+    {
+        self.iter().next_back()
+    }
+}
+
+impl<R: Shape, V: Eq + Drop> Map<R, V> {
+    #[total]
+    pub fn clear(&mut self)
+        ensures { self.new ≡ [] }
+    {
+        self.runs = Runs::new();
+    }
+}
+
+impl<R: Shape, V: Eq + Clone + ExactClone + Drop> Map<R, V> {
+    /// Gives these keys this value. An empty range has none, and changes nothing.
+    #[total]
+    pub fn insert(&mut self, range: &R, value: V)
+        ensures {
+            (key : ℕ) → specs.Same V-PartialEq.eq (specs.at self.new key)
+              (cond (specs.holds R-Shape.closed range.now key) (Some value) (specs.at self.old key))
+        }
+    {
+        if let Some((first, last)) = range.closed() {
+            self.runs.insert(first, last, value);
+        }
+    }
+
+    /// Takes the value from these keys.
+    #[total]
+    pub fn remove(&mut self, range: &R)
+        ensures {
+            (key : ℕ) → specs.at self.new key
+              ≡ cond (specs.holds R-Shape.closed range.now key) None (specs.at self.old key)
+        }
+    {
+        if let Some((first, last)) = range.closed() {
+            self.runs.remove(first, last);
+        }
+    }
+}
+
+impl<R: Shape, V: Eq + Clone + ExactClone> Clone for Map<R, V> {
+    ghost is_clone = { specs.Equal };
+    ghost exact = { Some specs.same };
+
+    #[total]
+    fn clone(&self) -> Map<R, V> {
+        Map { runs: self.runs.clone(), shape: PhantomData }
+    }
+}
+
+impl<R: Shape, V: Eq> PartialEq for Map<R, V> {
+    ghost eq = { specs.runs_eq V-PartialEq.eq };
+
+    #[total]
+    fn eq(&self, other: &Map<R, V>) -> bool {
+        self.runs == other.runs
+    }
+}
+
+impl<R: Shape, V: Eq> Eq for Map<R, V> {}
+
+impl<R: Shape, V: Eq> Default for Map<R, V> {
+    ghost is_default = { λ it. it ≡ [] };
+
+    #[total]
+    fn default() -> Map<R, V> {
+        Map::new()
+    }
+}
+
+/// Later ranges replace earlier ones, as `insert` does.
+impl<R: Shape + Drop, V: Eq + Clone + ExactClone + Drop> Extend<(R, V)> for Map<R, V> {
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = (R, V)> + Drop,
+        I::IntoIter: Drop,
+    {
+        for (range, value) in items {
+            self.insert(&range, value);
+        }
+    }
+
+    fn extend_one(map: &mut Map<R, V>, item: (R, V)) {
+        let (range, value) = item;
+        map.insert(&range, value);
+    }
+}
+
+impl<R: Shape + Drop, V: Eq + Clone + ExactClone + Drop> FromIterator<(R, V)> for Map<R, V> {
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> Map<R, V>
+    where
+        I: IntoIterator<Item = (R, V)> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut map = Map::new();
+        map.extend(items);
+        map
+    }
+}

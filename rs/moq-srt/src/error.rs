@@ -32,14 +32,6 @@ pub enum Error {
 	#[error("SRT AES key size {0:?} is not supported")]
 	UnsupportedKeySize(crate::KeySize),
 
-	/// Both the deprecated and replacement encryption fields were set.
-	#[error("SRT encryption cannot set both `encryption` and deprecated `passphrase`")]
-	EncryptionConflict,
-
-	/// The deprecated program selector conflicts with an explicit import mode.
-	#[error("SRT import cannot set both `mode` and deprecated `program`")]
-	ProgramModeConflict,
-
 	/// Encryption must be selected before the handshake, not while serving it.
 	#[error("SRT encryption must be configured during the handshake")]
 	EncryptionOnServe,

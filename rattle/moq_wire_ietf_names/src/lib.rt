@@ -1,0 +1,17 @@
+//! Which broadcasts the two sides of a session have, and which requests may go on.
+//!
+//! A peer publishes a namespace, and [`Namespaces`] claims it in the [`RouteNode`](route_node::RouteNode), which knows nothing of
+//! moq-transport. It tells the peer of the claims in turn that the peer's grant covers. A request names no more than a path, so
+//! [`resolve`] finds the broadcast, and a permit that ends once the grant doesn't cover it. A request can bring a token to widen
+//! that, and waits at the [`Door`] until someone looked at it.
+
+#![never_panics]
+#![total]
+
+mod door;
+mod namespaces;
+mod resolve;
+
+pub use door::{Door, Knock, MAX_TOKENS, Then};
+pub use namespaces::{MAX_NAMESPACES, Namespaces};
+pub use resolve::{Resolved, called, covers, resolve};

@@ -1,0 +1,379 @@
+//! What each active track owes its readers, and the one other peer that each is compared to.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+use std::time::Duration;
+
+use kio::clock::Instant;
+use route_node::{Access, BroadcastId, PeerId, RouteNode, TrackId};
+
+use crate::backoff::Backoff;
+
+/// The least time that a route is given to answer a probe, however short the standby time is: a healthy one may be that far
+/// away.
+const ANSWER: Duration = Duration::from_secs(2);
+
+/// The most tracks that a monitor watches. Past them, a track isn't failed over: far more than one relay carries.
+pub const MAX_WATCHES: usize = 1 << 20;
+
+/// A standby time of zero, which would move every track at once.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct ZeroStandby;
+
+/// Names a probe for as long as the monitor lives.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProbeId(pub u64);
+
+/// What the caller does about a probe.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// Subscribe to the timing of `track` through `peer`, with no payload, and hand each timestamp to [`Monitor::timing`].
+    Open { probe: ProbeId, track: TrackId, peer: PeerId },
+    /// End that subscription.
+    Close { probe: ProbeId },
+}
+
+/// One track that the origin reads.
+#[derive(Clone, Drop)]
+struct Watch {
+    broadcast: BroadcastId,
+    active: PeerId,
+    /// The latest timestamp that the active peer sent payload for, by the track's own clock. A group that ends without one
+    /// is no progress, and neither is timing.
+    head: Option<u64>,
+    /// When the track moved to the active peer.
+    since: Instant,
+    /// Since when a rival has something that the active peer didn't send.
+    owed: Option<(Instant, u64)>,
+    /// How long it may owe. Until a track delivers its first frame, it waits longer after each move, so one that is slow to
+    /// start gets to.
+    budget: Backoff,
+    /// How long a rival may take to have something newer.
+    patience: Backoff,
+    /// The one other peer that it is compared to.
+    probe: Option<ProbeId>,
+    /// The rivals tried since payload last arrived.
+    tried: BTreeSet<PeerId>,
+    /// Whether there was another one left to try.
+    has_more: bool,
+    due: Instant,
+}
+
+/// Watches the active tracks of an origin that has more than one way to some of them.
+#[derive(Clone, Drop)]
+pub struct Monitor {
+    standby: Duration,
+    next_probe: u64,
+    watches: BTreeMap<TrackId, Watch>,
+    /// The track of each open probe.
+    probes: BTreeMap<ProbeId, TrackId>,
+    timers: BTreeSet<(Instant, TrackId)>,
+    /// How long each peer that fell behind is avoided next time, until it serves for that long without falling behind again.
+    strikes: BTreeMap<(BroadcastId, PeerId), Backoff>,
+    out: Vec<Probe>,
+}
+
+fn later(a: Duration, b: Duration) -> Duration {
+    if a < b { b } else { a }
+}
+
+impl Watch {
+    /// Payload arrived from the active peer. Whether nothing is owed any more.
+    fn pay(&mut self, now: Instant, timestamp: u64) -> bool
+        ensures head { specs.Reaches timestamp self.old.head self.new.head }
+        ensures paid { result ≡ true → self.new.owed ≡ None }
+        ensures enough { (debt : _) → result ≡ true → self.old.owed ≡ Some debt → debt.1 ≤ timestamp }
+        ensures owed { result ≡ false → self.new.owed ≡ self.old.owed }
+        ensures first { self.new.budget.times ≡ 1 }
+    {
+        self.head = match self.head {
+            Some(head) if head > timestamp => Some(head),
+            _ => Some(timestamp),
+        };
+        self.budget.reset();
+        if let Some((_, owed)) = self.owed {
+            if timestamp < owed {
+                return false;
+            }
+        }
+        self.owed = None;
+        self.patience.reset();
+        self.tried = BTreeSet::new();
+        self.due = now.saturating_add(self.budget.wait());
+        true
+    }
+
+    /// The probe has a frame of this timestamp. It is owed if the active peer never got that far and nothing is yet: more of
+    /// them neither forgive nor delay what is.
+    fn owe(&mut self, now: Instant, timestamp: u64)
+        ensures head { self.new.head ≡ self.old.head }
+        ensures budget { self.new.budget ≡ self.old.budget }
+        ensures once { (debt : _) → self.old.owed ≡ Some debt → (self.new.owed ≡ Some debt) × (self.new.due ≡ self.old.due) }
+        ensures newer {
+            (debt head : _) → self.old.owed ≡ None → self.new.owed ≡ Some debt → self.old.head ≡ Some head → head < debt.1
+        }
+    {
+        if self.owed.is_some() {
+            return;
+        }
+        if let Some(head) = self.head {
+            if timestamp <= head {
+                return;
+            }
+        }
+        self.owed = Some((now, timestamp));
+        self.due = now.saturating_add(self.budget.wait());
+    }
+}
+
+impl Monitor {
+    /// A monitor that moves a track once the active peer owes something for `standby`.
+    pub fn new(standby: Duration) -> Result<Monitor, ZeroStandby>
+        ensures { (it : _) → result ≡ Ok it → 1 ≤ specs.nanos standby }
+    {
+        if standby.is_zero() {
+            return Err(ZeroStandby);
+        }
+        Ok(Monitor {
+            standby,
+            next_probe: 0,
+            watches: BTreeMap::new(),
+            probes: BTreeMap::new(),
+            timers: BTreeSet::new(),
+            strikes: BTreeMap::new(),
+            out: Vec::new(),
+        })
+    }
+
+    /// The time that a rival gets to answer.
+    fn answer(&self) -> Duration {
+        later(self.standby.saturating_add(self.standby), ANSWER)
+    }
+
+    /// The bridge reads `track` from `active` as of `now`: call it when the track starts, and at each switch after. What was
+    /// owed is forgotten, as is the probe. `false` if there are too many tracks to watch one more.
+    pub fn follow(&mut self, now: Instant, track: TrackId, broadcast: BroadcastId, active: PeerId) -> bool {
+        let answer = self.answer();
+        let watch = match self.remove(track) {
+            Some(mut watch) if watch.broadcast == broadcast => {
+                if watch.active == active {
+                    // The same route again, such as after a retry: it still owes what it did.
+                    self.insert(track, watch);
+                    return true;
+                }
+                self.close(&mut watch);
+                if watch.head.is_none() {
+                    watch.budget.fail();
+                } else {
+                    watch.budget.reset();
+                }
+                watch.active = active;
+                watch.since = now;
+                watch.owed = None;
+                watch.patience.reset();
+                watch.tried = BTreeSet::new();
+                watch.due = now.saturating_add(watch.budget.wait());
+                watch
+            }
+            was => {
+                if let Some(mut watch) = was {
+                    self.close(&mut watch);
+                }
+                if self.watches.len() >= MAX_WATCHES {
+                    return false;
+                }
+                Watch {
+                    broadcast,
+                    active,
+                    head: None,
+                    since: now,
+                    owed: None,
+                    budget: Backoff::new(self.standby),
+                    patience: Backoff::new(answer),
+                    probe: None,
+                    tried: BTreeSet::new(),
+                    has_more: false,
+                    due: now.saturating_add(self.standby),
+                }
+            }
+        };
+        self.insert(track, watch);
+        true
+    }
+
+    /// The bridge reads `track` no more.
+    pub fn unfollow(&mut self, track: TrackId) {
+        let Some(mut watch) = self.remove(track) else { return };
+        self.close(&mut watch);
+        for other in self.watches.values() {
+            if other.broadcast == watch.broadcast {
+                return;
+            }
+        }
+        let mut gone = Vec::new();
+        for (at, _) in self.strikes.iter() {
+            if at.0 == watch.broadcast {
+                gone.push(*at);
+            }
+        }
+        for at in gone {
+            self.strikes.remove(&at);
+        }
+    }
+
+    /// Payload of `track` arrived from `peer` with this timestamp. This is the only progress there is: never call it for
+    /// timing, or for a group that has none.
+    pub fn payload(&mut self, now: Instant, track: TrackId, peer: PeerId, timestamp: u64) {
+        let Some(mut watch) = self.remove(track) else { return };
+        // What a peer sent before the track left it says nothing of the one that has it now.
+        if watch.active == peer && watch.pay(now, timestamp) {
+            self.close(&mut watch);
+            let has_recovered = match self.strikes.get(&(watch.broadcast, peer)) {
+                Some(strikes) => now.saturating_duration_since(watch.since) >= strikes.wait(),
+                None => false,
+            };
+            if has_recovered {
+                self.strikes.remove(&(watch.broadcast, peer));
+            }
+        }
+        self.insert(track, watch);
+    }
+
+    /// A probe reported a frame with this timestamp.
+    pub fn timing(&mut self, now: Instant, probe: ProbeId, timestamp: u64) {
+        let Some(track) = self.probes.get(&probe).copied() else { return };
+        let Some(mut watch) = self.remove(track) else { return };
+        watch.owe(now, timestamp);
+        self.insert(track, watch);
+    }
+
+    /// The peer of a probe refused or ended it: try another one at once, or wait as long as for an answer if all were tried.
+    /// The probe is gone, so there is no [`Probe::Close`] for it, and timing that still comes from it counts for nothing.
+    pub fn probe_failed(&mut self, now: Instant, probe: ProbeId) {
+        let Some(track) = self.probes.remove(&probe) else { return };
+        let Some(mut watch) = self.remove(track) else { return };
+        watch.probe = None;
+        if watch.owed.is_none() && watch.has_more {
+            watch.due = now;
+        }
+        self.insert(track, watch);
+    }
+
+    /// It is `now`: open the probes that are due, and move each track that owes too much, by `routes`.
+    pub fn timeout(&mut self, now: Instant, routes: &mut RouteNode) {
+        let mut due = Vec::new();
+        for (at, track) in self.timers.iter() {
+            if *at > now {
+                break;
+            }
+            due.push(*track);
+        }
+        for track in due {
+            let Some(mut watch) = self.remove(track) else { continue };
+            if watch.owed.is_some() {
+                self.strike(&watch, routes);
+                // The bridge hears of it from the origin, and says so with [`Monitor::follow`] if it moves.
+                watch.owed = None;
+                self.close(&mut watch);
+                watch.due = now.saturating_add(watch.patience.wait());
+            } else {
+                self.probe(now, track, &mut watch, routes);
+            }
+            self.insert(track, watch);
+        }
+    }
+
+    /// The active peer owes too much: have the origin avoid it, for twice as long as the last time. However many tracks of a
+    /// broadcast one stall holds up, it counts once: while the peer is avoided already, nothing changes.
+    fn strike(&mut self, watch: &Watch, routes: &mut RouteNode) {
+        if routes.is_penalized(watch.active, watch.broadcast) {
+            return;
+        }
+        let mut gone = Vec::new();
+        for (at, _) in self.strikes.range((Bound::Included(&(watch.broadcast, PeerId(0))), Bound::Unbounded)) {
+            if at.0 != watch.broadcast {
+                break;
+            }
+            // None of its sessions comes back under the same name.
+            if routes.scope_of(at.1, Access::Publish).is_none() {
+                gone.push(*at);
+            }
+        }
+        for at in gone {
+            self.strikes.remove(&at);
+        }
+        let answer = self.answer();
+        let strikes = self.strikes.entry((watch.broadcast, watch.active)).or_insert_with(|| Backoff::new(answer));
+        routes.penalize(watch.active, watch.broadcast, strikes.wait());
+        strikes.fail();
+    }
+
+    /// The active peer is silent: compare it to the next other one.
+    fn probe(&mut self, now: Instant, track: TrackId, watch: &mut Watch, routes: &mut RouteNode) {
+        self.close(watch);
+        let others = routes.alternates(watch.broadcast, watch.active);
+        let mut next = None;
+        let mut tried = BTreeSet::new();
+        watch.has_more = false;
+        for peer in others.iter() {
+            if watch.tried.contains(peer) {
+                tried.insert(*peer);
+            } else if next.is_none() {
+                next = Some(*peer);
+            } else {
+                watch.has_more = true;
+            }
+        }
+        // Without those that are gone.
+        watch.tried = tried;
+        if next.is_none() && !others.is_empty() {
+            // None had anything newer, so begin again, but not as often.
+            watch.patience.fail();
+            watch.tried = BTreeSet::new();
+            next = others.first().copied();
+            watch.has_more = others.len() > 1;
+        }
+        watch.due = now.saturating_add(watch.patience.wait());
+        let Some(peer) = next else { return };
+        let id = ProbeId(self.next_probe);
+        self.next_probe = self.next_probe.saturating_add(1);
+        watch.tried.insert(peer);
+        watch.probe = Some(id);
+        self.probes.insert(id, track);
+        self.out.push(Probe::Open { probe: id, track, peer });
+    }
+
+    fn close(&mut self, watch: &mut Watch) {
+        if let Some(probe) = watch.probe.take() {
+            self.probes.remove(&probe);
+            self.out.push(Probe::Close { probe });
+        }
+    }
+
+    fn insert(&mut self, track: TrackId, watch: Watch) {
+        self.timers.insert((watch.due, track));
+        self.watches.insert(track, watch);
+    }
+
+    fn remove(&mut self, track: TrackId) -> Option<Watch> {
+        let watch = self.watches.remove(&track)?;
+        self.timers.remove(&(watch.due, track));
+        Some(watch)
+    }
+
+    /// Take what to do about probes, in order.
+    pub fn probes(&mut self) -> Vec<Probe> {
+        std::mem::take(&mut self.out)
+    }
+
+    /// When [`Monitor::timeout`] next has something to do.
+    pub fn deadline(&self) -> Option<Instant> {
+        let (at, _) = self.timers.first()?;
+        Some(*at)
+    }
+
+    /// How many tracks are watched, and how many probes are open: at most one a track.
+    pub fn len(&self) -> (usize, usize) {
+        (self.watches.len(), self.probes.len())
+    }
+}

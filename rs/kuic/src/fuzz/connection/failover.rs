@@ -121,13 +121,10 @@ fn check_frame_counts(pair: &Pair) {
 	let (Some((_, client)), Some((_, server))) = (&pair.client.conn, &pair.server.conn) else {
 		return;
 	};
-	let (Some((client_tx, client_rx)), Some((server_tx, server_rx))) =
-		(client.path_frame_stats(), server.path_frame_stats())
-	else {
-		return;
-	};
-	for (tx, rx) in [(client_tx, server_rx), (server_tx, client_rx)] {
-		let counts = |c: crate::connection::PathFrameStats| {
+	let client = client.stats();
+	let server = server.stats();
+	for (tx, rx) in [(client.frame_tx, server.frame_rx), (server.frame_tx, client.frame_rx)] {
+		let counts = |c: crate::connection::FrameStats| {
 			[
 				c.path_abandon,
 				c.path_status,

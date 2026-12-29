@@ -1,0 +1,2 @@
+# It ports nothing, so it has no ported.txt.
+deps = ["group_cache", "kio", "slab_store"]

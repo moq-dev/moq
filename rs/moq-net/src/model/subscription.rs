@@ -635,13 +635,13 @@ impl Subscription {
 	}
 
 	/// Whether every group this reads lies below `edge`: each range ends below it, none is a
-	/// live join, and the reader needs no live feed. What a track cut off at `edge` may answer
-	/// whole from its history.
+	/// live join yet to be [placed](Self::placed), and the reader needs no live feed. What a
+	/// track cut off at `edge` may answer whole from its history.
 	pub(crate) fn below(&self, edge: u64) -> bool {
 		!self.feed
-			&& self.ranges.iter().all(|range| {
-				range.is_empty()
-					|| (!matches!(range.start, Start::Live { .. }) && range.end.is_some_and(|end| end < edge))
+			&& (0..).zip(&self.ranges).all(|(index, range)| {
+				let joins = matches!(range.start, Start::Live { .. }) && !self.placed.contains_key(&index);
+				range.is_empty() || (!joins && range.end.is_some_and(|end| end < edge))
 			})
 	}
 

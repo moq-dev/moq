@@ -2,8 +2,10 @@ import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { Path, Time } from "@moq/net";
-import { Derived, Effect, type Getter, Signal } from "@moq/signals";
-import { Broadcast, type BroadcastInput } from "./broadcast.ts";
+import { Derived, Effect, type Getter, type Readonlys, Signal } from "@moq/signals";
+import { choose as chooseAudio } from "./audio/selection.ts";
+import type { Target as AudioTarget } from "./audio/source.ts";
+import { Broadcast, type BroadcastControls, type BroadcastReader, openReader, type Playout } from "./broadcast.ts";
 import type { Mode, Sync } from "./sync.ts";
 
 // Which of the two broadcasts a time is on, or is played from.
@@ -39,26 +41,43 @@ function place(target: Target, side: Side, clocks: Clocks): number | undefined {
 }
 
 // The broadcast's catalog, null once there is none to read, or undefined while that is not known yet.
-function read(effect: Effect, broadcast: Broadcast): Catalog.Root | null | undefined {
+function read(effect: Effect, broadcast: BroadcastReader): Catalog.Root | null | undefined {
 	const catalog = effect.get(broadcast.out.catalog);
 	if (catalog) return catalog;
 	const status = effect.get(broadcast.out.status);
 	return status === "offline" || status === "error" || status === "unsupported" ? null : undefined;
 }
 
-// The first enabled rendition's track of each kind being played, or of every kind the catalog has while none is.
+// The first automatically selectable rendition's track of each kind being played, or of every kind the catalog has while none is.
 // Undefined while one's broadcast is resolving.
 function tracks(
 	effect: Effect,
-	broadcast: Broadcast,
+	broadcast: BroadcastReader,
 	catalog: Catalog.Root,
-	playing: { video: boolean; audio: boolean },
+	playing: { video: boolean; audio: boolean; audioTarget?: AudioTarget },
 ): Moq.Track.Consumer[] | undefined {
 	const kinds = [
 		{ played: playing.video, renditions: catalog.video?.renditions },
-		{ played: playing.audio, renditions: catalog.audio?.renditions },
-	].flatMap(({ played, renditions }) => {
-		const first = Object.entries(renditions ?? {}).find(([, { enabled }]) => enabled !== false);
+		{ played: playing.audio, renditions: catalog.audio?.renditions, target: playing.audioTarget },
+	].flatMap(({ played, renditions, target }) => {
+		const entries = Object.entries(renditions ?? {});
+		const named =
+			target?.name === undefined
+				? undefined
+				: entries.find(([name, config]) => name === target.name && config.enabled !== false);
+		const byTarget =
+			target === undefined
+				? undefined
+				: entries.find(
+						([name]) =>
+							name === chooseAudio(renditions ?? {}, target, globalThis.navigator?.languages ?? []),
+					);
+		const first =
+			named ??
+			byTarget ??
+			entries.find(
+				([, config]) => config.enabled !== false && !("autoselect" in config && config.autoselect === false),
+			);
 		return first ? [{ played, id: first[0], config: first[1] }] : [];
 	});
 	const some = kinds.some(({ played }) => played);
@@ -95,13 +114,19 @@ async function oldest(track: Moq.Track.Consumer, interval: Duration, signal: Abo
 	}
 }
 
-/** What {@link Rewind} reads: the broadcast inputs it shares, and where the archive is. @internal */
-export type RewindProps = Readonly<Omit<BroadcastInput, "sync">> & {
+/** What {@link Rewind} plays and how: where the broadcast is, its settings, and its playout. @internal */
+export type RewindProps = Readonlys<Omit<Playout, "sync">> & {
+	/** Where the live broadcast and its archive are named. */
+	origin: Getter<Moq.Origin.Reader | undefined>;
+	/** The live broadcast, when its caller holds it. Its archive is not reachable. */
+	broadcast?: Getter<Moq.Broadcast.Consumer | undefined>;
+	/** The settings of the live broadcast, shared with it. */
+	settings: BroadcastControls;
 	archive: Getter<Path.Valid | undefined>;
 	mode: Getter<Mode>;
 	sync: Sync;
 	/** Which media is being played, as opposed to hidden or muted. */
-	media: { video: Getter<boolean>; audio: Getter<boolean> };
+	media: { video: Getter<boolean>; audio: Getter<boolean>; audioTarget: Getter<AudioTarget | undefined> };
 	/** Whether all the media being played reached its end. */
 	ended: Getter<boolean>;
 };
@@ -113,12 +138,12 @@ export type RewindProps = Readonly<Omit<BroadcastInput, "sync">> & {
  */
 export class Rewind {
 	readonly live: Broadcast;
-	readonly archive: Broadcast;
+	readonly archive: BroadcastReader;
 	// Reads the live broadcast's latest catalog while a request settles, since `live` may be playing
 	// an older one.
-	readonly #edge: Broadcast;
+	readonly #edge: BroadcastReader;
 	/** The broadcast being played. */
-	readonly playing: Getter<Broadcast>;
+	readonly playing: Getter<BroadcastReader>;
 
 	readonly #props: RewindProps;
 	readonly #side = new Signal<Side>("live");
@@ -131,38 +156,45 @@ export class Rewind {
 
 	constructor(props: RewindProps) {
 		this.#props = props;
-		const { mode, sync, archive, tail, media: _media, ended: _ended, ...shared } = props;
-		this.#name = props.name.peek();
-		this.#archive = archive.peek();
+		const { origin, broadcast, settings, mode, sync, archive, tail, starved } = props;
 		// Live playback has only one broadcast to read.
 		const side = new Derived([mode, this.#side], (mode, side) => (mode === "live" ? "live" : side));
 		// The broadcast not playing follows its latest catalog, ready to be switched to.
 		const wired = (of: Side) => ({
 			tail: new Derived([side, tail], (side, tail) => side === of && tail),
 			sync: new Derived([side], (side) => (side === of ? sync : undefined)),
+			starved,
 		});
-		this.live = new Broadcast({ ...shared, ...wired("live") });
-		this.#edge = new Broadcast({
-			...shared,
-			enabled: new Derived(
-				[props.enabled, this.#request],
-				(enabled, request) => enabled && request !== undefined,
-			),
+		const { enabled, catalogFormat, catalog } = settings;
+		const playout = wired("live");
+		this.live = new Broadcast(
+			broadcast ? { broadcast, enabled, catalogFormat, catalog, playout } : { origin, ...settings, playout },
+		);
+		const name = this.live.path;
+		this.#name = name.peek();
+		this.#archive = archive.peek();
+		this.#edge = openReader({
+			...settings,
+			origin,
+			broadcast,
+			name,
+			enabled: new Derived([enabled, this.#request], (enabled, request) => enabled && request !== undefined),
 		});
-		this.archive = new Broadcast({
-			...shared,
+		this.archive = openReader({
+			...settings,
 			...wired("archive"),
+			origin,
 			name: new Derived([archive], (name) => name ?? Path.empty()),
 			enabled: new Derived(
-				[props.enabled, mode, archive],
+				[enabled, mode, archive],
 				(enabled, mode, name) => enabled && mode === "dvr" && name !== undefined,
 			),
 			// An archive keeps the tracks of the broadcast it recorded, so an unmarked name reads the same.
 			catalogFormat: new Derived(
-				[props.catalogFormat, archive, props.name],
-				(format, name, live) =>
+				[catalogFormat, archive, name],
+				(format, archive, live) =>
 					format ??
-					(name === undefined ? undefined : Catalog.detectFormat(name)) ??
+					(archive === undefined ? undefined : Catalog.detectFormat(archive)) ??
 					Catalog.detectFormat(live),
 			),
 		});
@@ -174,7 +206,7 @@ export class Rewind {
 			this.#side.set("live");
 		});
 		this.#signals.run((effect) => {
-			effect.get(props.name);
+			effect.get(name);
 			effect.get(archive);
 			this.#renamed();
 		});
@@ -217,7 +249,8 @@ export class Rewind {
 
 	// Leave what a changed name or archive path takes away.
 	#renamed(): void {
-		const { name, archive, mode, sync } = this.#props;
+		const { archive, mode, sync } = this.#props;
+		const name = this.live.path;
 		const renamed = name.peek() !== this.#name;
 		const moved = archive.peek() !== this.#archive;
 		this.#name = name.peek();
@@ -270,7 +303,7 @@ export class Rewind {
 	#runRequest(effect: Effect): void {
 		const request = effect.get(this.#request);
 		// A disabled player asks nobody, so the request waits.
-		if (!request || !effect.get(this.#props.enabled)) return;
+		if (!request || !effect.get(this.#props.settings.enabled)) return;
 		const live = read(effect, this.#edge);
 		if (live === undefined) return;
 		if (request.kind === "end") {
@@ -283,8 +316,8 @@ export class Rewind {
 		}
 
 		const archived = effect.get(this.#props.archive) !== undefined;
-		const { video, audio } = this.#props.media;
-		const playing = { video: effect.get(video), audio: effect.get(audio) };
+		const { video, audio, audioTarget } = this.#props.media;
+		const playing = { video: effect.get(video), audio: effect.get(audio), audioTarget: effect.get(audioTarget) };
 		const reads = live && archived ? tracks(effect, this.#edge, live, playing) : [];
 		if (!reads) return;
 		const interval = Duration.millis(live?.sync?.interval ?? 0);

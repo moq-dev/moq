@@ -603,6 +603,7 @@ async function replay(input: Case) {
 const excluded = new Map([
 	["miss_under_pending_start", "Evicts a relay under an outstanding start."],
 	["pending_start_arrival_evicted", "Flushes two relay caches while groups arrive."],
+	["zero_capacity_oldest_range_descending", "Evicts a warm relay before the bounded read."],
 ]);
 const root = new URL("../../../vectors/cache-oracle/cases/", import.meta.url);
 const files = readdirSync(root)

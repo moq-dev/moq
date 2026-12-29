@@ -112,13 +112,13 @@ fn whep_router(
 /// announced under `identity` once its catalog names a track.
 pub async fn connect_import(target: ImportTarget, url: Url, identity: moq_net::Identity) -> anyhow::Result<()> {
 	let name = moq_net::Path::new(&target.name)?;
-	let client = moq_webrtc::Client::new()?;
+	let client = moq_webrtc::Client::new(Default::default())?;
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "WHEP client pulling");
-	let mut pull = moq_webrtc::client::Pull::new(url, &target.origin, name);
+	let mut pull = moq_webrtc::Pull::new(url, &target.origin, name);
 	pull.identity = identity;
 	pull.ingest = target.ingest;
 	notify_ready();
-	Ok(client.pull_ingest(pull).await?)
+	Ok(client.pull(pull).await?)
 }
 
 /// WHIP client: push a broadcast from the Origin to a remote (export), once it is served,
@@ -140,8 +140,8 @@ pub async fn connect_export(
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "WHIP client pushing");
 	notify_ready();
 
-	let client = moq_webrtc::Client::new()?;
-	client.publish(url, source).await?;
+	let client = moq_webrtc::Client::new(Default::default())?;
+	client.publish(moq_webrtc::Push::new(url, source)).await?;
 	Ok(())
 }
 

@@ -5,7 +5,7 @@
 	expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")
 )]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -146,18 +146,7 @@ impl<O: Output> Media<O> {
 				}
 				result = async { playing.as_mut().expect("guarded").await }, if playing.is_some() => {
 					playing = None;
-					// Before going offline, so whoever sees that also sees why.
-					if let Err(err) = &result
-						&& !err.is::<Unplayable>()
-					{
-						self.output.send(Event::Failure(Some(format!("{err:#}"))));
-					}
-					self.output.send(Event::Offline);
-					match result {
-						Ok(()) => tracing::info!(path = %self.path, "broadcast ended"),
-						Err(err) if err.is::<Unplayable>() => return Err(crate::Error::Unplayable(format!("{err:#}"))),
-						Err(err) => tracing::warn!(path = %self.path, err = format!("{err:#}"), "broadcast ended"),
-					}
+					result?;
 				}
 			}
 		}
@@ -168,12 +157,34 @@ impl<O: Output> Media<O> {
 		&self,
 		broadcast: moq_net::broadcast::Consumer,
 		device: &kio::Shared<Option<O::Speaker>>,
+	) -> Result<(), crate::Error> {
+		match self.play_tracks(broadcast, device).await {
+			Ok(()) => tracing::info!(path = %self.path, "broadcast ended"),
+			Err(err) if err.is::<Unplayable>() => {
+				self.output.send(Event::Offline { finished: false });
+				return Err(crate::Error::Unplayable(format!("{err:#}")));
+			}
+			Err(err) => {
+				tracing::warn!(path = %self.path, err = format!("{err:#}"), "broadcast ended");
+				// Report the failure before going offline, so whoever sees that also sees why.
+				self.output.send(Event::Failure(Some(format!("{err:#}"))));
+				self.output.send(Event::Offline { finished: false });
+			}
+		}
+		Ok(())
+	}
+
+	/// Follow this catalog across failures and recoveries of either half.
+	async fn play_tracks(
+		&self,
+		broadcast: moq_net::broadcast::Consumer,
+		device: &kio::Shared<Option<O::Speaker>>,
 	) -> anyhow::Result<()> {
 		// The follower hands out each identity, so the source never moves off this one. The
 		// siblings its catalog names follow a cold claim onto its job.
-		let source = moq_mux::Source::pinned(self.origin.clone(), broadcast.clone());
-		self.output.send(Event::Online(Arc::new(source.clone())));
-		let mut catalogs = catalog::Consumer::<()>::new(&broadcast, self.config.catalog_format(&self.path))
+		let source = Arc::new(moq_mux::Source::pinned(self.origin.clone(), broadcast.clone()));
+		self.output.send(Event::Online(source.clone()));
+		let mut catalogs = catalog::Consumer::new(&broadcast, self.config.catalog_format(&self.path))
 			.await
 			.context("failed to subscribe to the catalog")?;
 		// Applied by hand rather than with `select`, which drops disabled renditions: a disabled
@@ -232,8 +243,43 @@ impl<O: Output> Media<O> {
 		// The failure last reported, `None` until this identity plays: until then the player still
 		// answers for the one before.
 		let mut failure: Option<Option<String>> = None;
+		let mut offline = false;
+		// Re-report the published catalog on recovery, before selection filtered it.
+		let mut published = None;
 
 		loop {
+			// Pausing or muting playable media doesn't exhaust our options. Once the
+			// catalog ends, disabled halves never hold the broadcast open.
+			let idle = !video.busy()
+				&& !audio.busy()
+				&& playback.pending(&video, &audio).is_none()
+				&& !(playback.following()
+					&& playback.latest().is_some_and(|snapshot| {
+						(!video.enabled()
+							&& snapshot
+								.video
+								.enabled()
+								.any(|(name, config)| playback.available(&Track::of(&source, config, name))))
+							|| (!audio.enabled()
+								&& snapshot
+									.audio
+									.enabled()
+									.any(|(name, config)| playback.available(&Track::of(&source, config, name))))
+					}));
+			if playback.played {
+				let now = [
+					video_outcome.report(video.running().is_some(), idle),
+					audio_outcome.report(audio.running().is_some(), idle),
+				]
+				.into_iter()
+				.flatten()
+				.reduce(|video, audio| format!("{video}; {audio}"));
+				if failure.as_ref() != Some(&now) {
+					self.output.send(Event::Failure(now.clone()));
+					failure = Some(now);
+				}
+			}
+
 			// A rendition still opening can play yet, even after the catalog ended.
 			if playback.done(&video, &audio) {
 				// A broadcast paused, or muted with no video to show, plays nothing for want of
@@ -242,7 +288,13 @@ impl<O: Output> Media<O> {
 					return Err(Unplayable("the catalog contains no playable audio or video renditions".into()).into());
 				}
 				kio::wait(|waiter| tails.poll_all(waiter)).await;
+				self.output.send(Event::Offline { finished: true });
 				return Ok(());
+			}
+
+			if !offline && idle && matches!(failure, Some(Some(_))) {
+				offline = true;
+				self.output.send(Event::Offline { finished: false });
 			}
 
 			// Kept while a rendition opens, so its rejections join those of the other half's.
@@ -259,14 +311,8 @@ impl<O: Output> Media<O> {
 			if playback.pending(&video, &audio).is_none() {
 				// Watched apart from the halves, which the branches below borrow, and only while
 				// nothing replaces what plays: a switch under way keeps the watch for once it settles.
-				let video_outranked = video
-					.running()
-					.filter(|_| video.settled())
-					.and_then(|running| running.data.outranked.clone());
-				let audio_outranked = audio
-					.running()
-					.filter(|_| audio.settled())
-					.and_then(|running| running.data.outranked.clone());
+				let video_outranked = video_outcome.watch(&video);
+				let audio_outranked = audio_outcome.watch(&audio);
 				// The children first, so each plays what reached it before the loop acts on what it
 				// learned at the same time, as tasks of their own would: a fallback hears every
 				// packet sent before its replacement answers.
@@ -277,8 +323,15 @@ impl<O: Output> Media<O> {
 							Kind::Video => video.is_current(task),
 							Kind::Audio => audio.is_current(task),
 						};
-						let finished = if current {
-							let (finished, tail) = result?;
+						let (finished, tail, error) = match result {
+							Ok((finished, tail)) => (finished, tail, None),
+							Err(err) if current => (false, None, Some(err)),
+							Err(err) => {
+								tracing::debug!(err = format!("{err:#}"), "replaced rendition failed");
+								(false, None, None)
+							}
+						};
+						if current {
 							if kind == Kind::Audio {
 								// The old arrivals stop anchoring the reference even if
 								// the sink still holds its delay while draining.
@@ -294,43 +347,14 @@ impl<O: Output> Media<O> {
 								resume = end.map(|end| (track, end));
 								tails.spawn(drain(tail));
 							}
-							finished
-						} else {
-							// Its replacement already holds the half, so how it ended changes
-							// nothing but whether its own track finished first.
-							match result {
-								Ok((finished, _)) => finished,
-								Err(err) => {
-									tracing::debug!(err = format!("{err:#}"), "replaced rendition failed");
-									false
-								}
-							}
-						};
-						// A better rendition still pending was never tried, so a half left with
-						// nothing reads its snapshot again and waits on it rather than staying blank.
+						}
 						match kind {
-							Kind::Video => {
-								let outranked = video.running().is_some_and(|running| running.task == task && running.data.outranked.is_some());
-								let track = video.running().filter(|running| running.task == task).map(|running| running.track.clone());
-								playback.ended(&mut video, task, finished);
-								if let Some(track) = track {
-									video_outcome.finished = playback.finished(&track);
-								}
-								if outranked && !video.busy() {
-									video.repick();
-								}
-							}
-							Kind::Audio => {
-								let outranked = audio.running().is_some_and(|running| running.task == task && running.data.outranked.is_some());
-								let track = audio.running().filter(|running| running.task == task).map(|running| running.track.clone());
-								playback.ended(&mut audio, task, finished);
-								if let Some(track) = track {
-									audio_outcome.finished = playback.finished(&track);
-								}
-								if outranked && !audio.busy() {
-									audio.repick();
-								}
-							}
+							Kind::Video => video_outcome.ended(&mut playback, &mut video, task, finished, error, |data| {
+								("video", &data.demand.name)
+							}),
+							Kind::Audio => audio_outcome.ended(&mut playback, &mut audio, task, finished, error, |data| {
+								("audio", &data.demand.name)
+							}),
 						}
 					}
 					() = kio::wait(|waiter| tails.poll_next(waiter)), if !tails.is_empty() => {
@@ -341,16 +365,14 @@ impl<O: Output> Media<O> {
 					opened = async { video.opening_mut().expect("guarded").future.as_mut().await }, if video.opening().is_some() => {
 						let complete = opened.ready.is_none()
 							&& (playback.latest()).is_some_and(|snapshot| played_out(snapshot.video.enabled(), &source, &playback));
-						let failure = Failure::of(&opened.rejected);
-						// Media that played and then failed is cut short, not unplayable.
-						if !complete && !(video_outcome.finished && failure.is_some()) {
+						if !playback.played && !complete {
 							rejected.extend(opened.rejected.iter().map(|(_, refusal)| refusal.to_string()));
 						}
 						let outranked = opened.outranked;
 						match opened.ready {
 							// Its track finished while it opened, leaving only its newest group, which
 							// already played, so the half picks again without it.
-							Some(ready) if playback.finished(&ready.reference) => {
+							Some(ready) if !playback.available(&ready.reference) => {
 								video.cancel_opening();
 								video.repick();
 							}
@@ -392,32 +414,31 @@ impl<O: Output> Media<O> {
 									(Kind::Video, task, result.map(|(finished, _)| (finished, None)))
 								});
 								// Stops the rendition it replaces, which played until now.
-								let showing = Showing { demand, decoder: decoder_name, shape: ready.shape, outranked };
+								let showing = Showing { demand, decoder: decoder_name, shape: ready.shape };
 								playback.started(&mut video, Running { task, track: ready.reference, data: showing });
-								video_outcome = Outcome::default();
+								video_outcome = Outcome { outranked, ..Default::default() };
 								steered = None;
 							}
 							// Nothing to switch to, so what plays keeps playing.
 							None => {
 								if !complete && video.starved() {
-									video_outcome.failure = failure;
+									let report_skips = video.played || (playback.played && !audio.busy());
+									video_outcome.refused(&opened.rejected, report_skips);
 								}
-								video.give_up();
+								video_outcome.give_up(&mut video);
 							}
 						}
 					}
 					opened = async { audio.opening_mut().expect("guarded").future.as_mut().await }, if audio.opening().is_some() => {
 						let complete = opened.ready.is_none()
 							&& (playback.latest()).is_some_and(|snapshot| played_out(snapshot.audio.enabled(), &source, &playback));
-						let failure = Failure::of(&opened.rejected);
-						// Media that played and then failed is cut short, not unplayable.
-						if !complete && !(audio_outcome.finished && failure.is_some()) {
+						if !playback.played && !complete {
 							rejected.extend(opened.rejected.iter().map(|(_, refusal)| refusal.to_string()));
 						}
 						let outranked = opened.outranked;
 						match opened.ready {
 							// Its track finished while it opened, as video's can.
-							Some(ready) if playback.finished(&ready.reference) => {
+							Some(ready) if !playback.available(&ready.reference) => {
 								audio.cancel_opening();
 								audio.repick();
 							}
@@ -513,33 +534,28 @@ impl<O: Output> Media<O> {
 									let result = until_stopped(playing.run(), stopped).await;
 									(Kind::Audio, task, result.map(|(finished, tail)| (finished, tail.map(|tail| (tail, track)))))
 								});
-								let listening = Listening { demand, decoder: decoder_name, control, outranked };
+								let listening = Listening { demand, decoder: decoder_name, control };
 								playback.started(&mut audio, Running { task, track: ready.reference, data: listening });
-								audio_outcome = Outcome::default();
+								audio_outcome = Outcome { outranked, ..Default::default() };
 							}
 							None => {
 								if !complete && audio.starved() {
-									audio_outcome.failure = failure;
+									let report_skips = audio.played || (playback.played && !video.busy());
+									audio_outcome.refused(&opened.rejected, report_skips);
 								}
-								audio.give_up();
+								audio_outcome.give_up(&mut audio);
 							}
 						}
 					}
 					// A better video rendition's broadcast landed, so it replaces the one playing
 					// once it is ready.
 					() = async { video_outranked.clone().expect("guarded").landed().await }, if video_outranked.is_some() => {
-						if let Some(running) = video.running_mut() {
-							running.data.outranked = None;
-						}
-						video.upgrade();
+						video_outcome.landed(&mut video);
 					}
 					// A better audio rendition's broadcast landed, so it opens while the one
 					// playing plays on.
 					() = async { audio_outranked.clone().expect("guarded").landed().await }, if audio_outranked.is_some() => {
-						if let Some(running) = audio.running_mut() {
-							running.data.outranked = None;
-						}
-						audio.upgrade();
+						audio_outcome.landed(&mut audio);
 					}
 					next = async {
 						self.inputs.wait(|inputs| if inputs.controls != controls { Poll::Ready(()) } else { Poll::Pending }).await.controls
@@ -547,10 +563,12 @@ impl<O: Output> Media<O> {
 						controls = next;
 						// A half disabled stops at once, with no tail to play out.
 						if video.set_enabled(controls.video()) && !controls.video() {
+							video_outcome.outranked = None;
 							playback.stop(&mut video);
 							video.cancel_opening();
 						}
 						if audio.set_enabled(controls.audio()) && !controls.audio() {
+							audio_outcome.outranked = None;
 							playback.stop(&mut audio);
 							audio.cancel_opening();
 							audio.drop_next();
@@ -565,7 +583,7 @@ impl<O: Output> Media<O> {
 						let switching = video.switching();
 						let turned = video.running().zip(playback.latest()).is_some_and(|(running, snapshot)| {
 							turned_away(&snapshot.video, &running.data.demand.name, running.data.shape, orientation, |name, config| {
-								!playback.finished(&Track::of(&source, config, name))
+								playback.available(&Track::of(&source, config, name))
 							})
 						});
 						if video.opening().is_some()
@@ -590,9 +608,21 @@ impl<O: Output> Media<O> {
 					// replaces, so the snapshot that matters lands while both halves
 					// are still running.
 					snapshot = catalogs.next(), if playback.following() => {
-						match snapshot.context("failed to read the catalog")?.map(|timed| timed.value) {
+						let snapshot = match snapshot {
+							Ok(snapshot) => snapshot,
+							Err(err) if offline && matches!(failure, Some(Some(_))) => {
+								// A disconnect cannot replace the reason playback stopped or finish it.
+								tracing::debug!(%err, "catalog failed after playback stopped");
+								return Ok(());
+							}
+							Err(err) => return Err(err).context("failed to read the catalog"),
+						};
+						match snapshot.map(|timed| timed.value) {
 							Some(mut snapshot) => {
-								self.output.send(Event::Catalog(Box::new(snapshot.clone())));
+								let catalog = published.insert(Arc::new(snapshot.clone()));
+								if !offline {
+									self.output.send(Event::Catalog(catalog.clone()));
+								}
 								// A disabled rendition stops now.
 								if video.running().is_some_and(|running| {
 									snapshot.video.renditions.get(&running.data.demand.name).is_some_and(|config| !config.enabled)
@@ -635,8 +665,8 @@ impl<O: Output> Media<O> {
 									audio.drop_next();
 								}
 								selection.retain(&mut snapshot);
-								video_outcome.received(&snapshot.video.renditions);
-								audio_outcome.received(&snapshot.audio.renditions);
+								video_outcome.received(&snapshot.video.renditions, &video);
+								audio_outcome.received(&snapshot.audio.renditions, &audio);
 								// Video holds no tail beyond the frames queued for the window, so the
 								// rendition it left plays on until its replacement is ready. Only a move
 								// switches here: a snapshot never turns the picture, even when it adds a
@@ -658,6 +688,7 @@ impl<O: Output> Media<O> {
 										Some(false) if moving => {
 											video.stay();
 											video_outcome.failure = None;
+											video_outcome.skipped = None;
 										}
 										_ => {}
 									}
@@ -705,6 +736,14 @@ impl<O: Output> Media<O> {
 					decoder: running.data.decoder.clone(),
 				}),
 			);
+			if offline && (playing.0.is_some() || playing.1.is_some()) {
+				offline = false;
+				self.output.send(Event::Online(source.clone()));
+				self.output.send(Event::Grant(bandwidth.grant()));
+				if let Some(catalog) = &published {
+					self.output.send(Event::Catalog(catalog.clone()));
+				}
+			}
 			if playing.0 != reported.0 {
 				self.output.send(Event::Rendition {
 					kind: Kind::Video,
@@ -718,28 +757,14 @@ impl<O: Output> Media<O> {
 				});
 			}
 			reported = playing;
-			if playback.played {
-				// A half still playing what a move left counts only once that ends.
-				let now = [
-					video_outcome.failure.as_ref().filter(|_| video.running().is_none()),
-					audio_outcome.failure.as_ref().filter(|_| audio.running().is_none()),
-				]
-				.into_iter()
-				.flatten()
-				.map(|failure| failure.reason.clone())
-				.reduce(|video, audio| format!("{video}; {audio}"));
-				if failure.as_ref() != Some(&now) {
-					self.output.send(Event::Failure(now.clone()));
-					failure = Some(now);
-				}
-			}
 
 			// Claim only for the media downloading: the best rendition video would switch to, and
 			// the audio it covers.
 			if let Some(snapshot) = playback.latest() {
-				let audio_rate = audio_bitrate(snapshot, &audio);
-				let ceiling = (video.enabled() || audio.enabled()).then(|| {
-					let arranged = match video.enabled() {
+				let audio_rate = audio_bitrate(snapshot, &audio, &source, &playback);
+				let claiming_video = playback.claiming(&video);
+				let ceiling = (claiming_video || audio_rate > 0).then(|| {
+					let arranged = match claiming_video {
 						true => arrange(
 							&snapshot.video,
 							available(&snapshot.video, &source, &playback),
@@ -750,10 +775,10 @@ impl<O: Output> Media<O> {
 						),
 						false => Vec::new(),
 					};
-					crate::select::ceiling(&arranged, video.enabled(), audio_rate)
+					crate::select::ceiling(&arranged, claiming_video, audio_rate)
 				});
 				bandwidth.claim(ceiling);
-				if bandwidth.grant() != granted {
+				if !offline && bandwidth.grant() != granted {
 					self.output.send(Event::Grant(bandwidth.grant()));
 				}
 				// A resized claim or a change in audio cost can move the video budget
@@ -805,7 +830,7 @@ impl<O: Output> Media<O> {
 			// stopped reads the snapshot naming its replacement afterwards.
 			let Some(snapshot) = playback.pending(&video, &audio).cloned() else {
 				unplayable(
-					tasks.is_empty() && video.opening().is_none() && audio.opening().is_none(),
+					!playback.played && tasks.is_empty() && video.opening().is_none() && audio.opening().is_none(),
 					&rejected,
 				)?;
 				continue;
@@ -830,7 +855,7 @@ impl<O: Output> Media<O> {
 							&running.data.demand.name,
 							running.data.shape,
 							orientation,
-							|name, config| !playback.finished(&Track::of(&source, config, name)),
+							|name, config| playback.available(&Track::of(&source, config, name)),
 						)
 					});
 				if turned_back {
@@ -842,13 +867,16 @@ impl<O: Output> Media<O> {
 					let available = available(&snapshot.video, &source, &playback);
 					let playing = video.running().map(|running| &running.track);
 					let mut candidates = arrange(&snapshot.video, available, orientation, turning, budget, playing);
+					if playing.is_none() {
+						video_outcome.restrict(&mut candidates);
+					}
 					if upgrading && let Some(running) = video.running() {
 						// One the catalog dropped has no rank left to beat, so nothing is an upgrade.
 						let rank = candidates.iter().position(|(_, _, track)| *track == running.track);
 						candidates.truncate(rank.unwrap_or(0));
 					}
 					if candidates.is_empty() {
-						video.give_up();
+						video_outcome.give_up(&mut video);
 					} else if video
 						.opening()
 						.is_none_or(|opening| !same_renditions(&opening.candidates.lock().unwrap(), &candidates))
@@ -878,15 +906,18 @@ impl<O: Output> Media<O> {
 					.enabled()
 					.map(|(name, config)| (name.clone(), config.clone(), Track::of(&source, config, name)))
 					// A finished track has only its newest group left, which already played.
-					.filter(|(_, _, reference)| !playback.finished(reference))
+					.filter(|(_, _, reference)| playback.available(reference))
 					.collect();
+				if audio.running().is_none() {
+					audio_outcome.restrict(&mut candidates);
+				}
 				if upgrading && let Some(running) = audio.running() {
 					// One the catalog dropped has no rank left to beat, so nothing is an upgrade.
 					let rank = candidates.iter().position(|(_, _, track)| *track == running.track);
 					candidates.truncate(rank.unwrap_or(0));
 				}
 				if candidates.is_empty() {
-					audio.give_up();
+					audio_outcome.give_up(&mut audio);
 				} else if audio
 					.opening()
 					.is_none_or(|opening| !same_renditions(&opening.candidates.lock().unwrap(), &candidates))
@@ -900,7 +931,7 @@ impl<O: Output> Media<O> {
 			}
 
 			unplayable(
-				tasks.is_empty() && video.opening().is_none() && audio.opening().is_none(),
+				!playback.played && tasks.is_empty() && video.opening().is_none() && audio.opening().is_none(),
 				&rejected,
 			)?;
 		}
@@ -1161,10 +1192,10 @@ where
 			Some((index, Ok(ready))) => {
 				// Dropping the attempts still opening cancels them. A better one among them has
 				// landed, so it outranks what opened, and its upgrade tries it again at once.
-				let pending: Vec<_> = bound
+				let pending: HashMap<_, _> = bound
 					.drain(..index)
 					.filter(|(.., attempt)| *attempt != Attempt::Rejected)
-					.map(|(.., binding, _)| binding)
+					.map(|(name, _, _, binding, _)| (name, binding))
 					.collect();
 				return Opened {
 					ready: Some(ready),
@@ -1194,12 +1225,12 @@ fn poll_any<'a>(bindings: impl IntoIterator<Item = &'a moq_mux::Binding>, waiter
 /// The broadcast requests of renditions ranked above the one a half plays, still pending when
 /// it was picked. Held so the requests stay open, and so the half picks again once one lands.
 #[derive(Clone)]
-struct Outranked(Arc<Vec<moq_mux::Binding>>);
+struct Outranked(Arc<HashMap<String, moq_mux::Binding>>);
 
 impl Outranked {
 	/// Resolves once a better-ranked rendition's broadcast lands.
 	async fn landed(self) {
-		kio::wait(|waiter| poll_any(self.0.iter(), waiter)).await
+		kio::wait(|waiter| poll_any(self.0.values(), waiter)).await
 	}
 }
 
@@ -1284,21 +1315,115 @@ impl std::fmt::Display for Refusal {
 struct Outcome {
 	/// The rendition it last played reached the end of its track.
 	finished: bool,
-	/// Its renditions then failed to open.
+	/// Why playback failed on this half.
 	failure: Option<Failure>,
+	/// An unsupported replacement matters only if it leaves the whole player idle.
+	skipped: Option<Failure>,
+	/// A better broadcast can still land after the fallback was cut short.
+	outranked: Option<Outranked>,
 }
 
 impl Outcome {
+	fn watch<D, O>(&self, half: &Half<D, O>) -> Option<Outranked> {
+		self.outranked.clone().filter(|_| half.settled() || !half.busy())
+	}
+
+	fn landed<D, O>(&mut self, half: &mut Half<D, O>) {
+		if half.settled() {
+			self.outranked = None;
+			half.upgrade();
+		} else {
+			half.repick();
+		}
+	}
+
+	/// On the same snapshot only try the pending upgrades, never a lower-ranked fallback.
+	fn restrict<C>(&self, candidates: &mut Vec<(String, C, Track)>) {
+		if let Some(pending) = &self.outranked {
+			candidates.retain(|(name, ..)| pending.0.contains_key(name));
+		}
+	}
+
+	/// Keep the restriction through budget and viewport changes while the upgrade opens.
+	/// Once it fails, stop watching the broadcast that has already answered.
+	fn give_up<D, O>(&mut self, half: &mut Half<D, O>) {
+		half.give_up();
+		if half.running().is_none() {
+			self.outranked = None;
+		}
+	}
+
+	fn refused(&mut self, rejected: &[(String, Refusal)], report_skips: bool) {
+		if rejected.is_empty() {
+			return;
+		}
+		let skipped = rejected
+			.iter()
+			.all(|(_, refusal)| matches!(refusal, Refusal::Skipped(_)));
+		if !skipped {
+			self.failure = Some(Failure::of(rejected, false));
+		} else if report_skips {
+			self.skipped = Some(Failure::of(rejected, true));
+		}
+	}
+
+	fn report(&mut self, playing: bool, idle: bool) -> Option<String> {
+		if idle && let Some(skipped) = self.skipped.take() {
+			self.failure = Some(skipped);
+		}
+		// A half still playing what a move left counts only once that ends.
+		self.failure.as_ref().filter(|_| !playing).map(|f| f.reason.clone())
+	}
+
+	fn ended<D, O>(
+		&mut self,
+		playback: &mut Playback,
+		half: &mut Half<D, O>,
+		task: u64,
+		finished: bool,
+		error: Option<anyhow::Error>,
+		describe: impl FnOnce(&D) -> (&'static str, &str),
+	) {
+		let Some(running) = half.running().filter(|running| running.task == task) else {
+			playback.ended(half, task, finished);
+			return;
+		};
+		let (kind, name) = describe(&running.data);
+		let track = running.track.clone();
+		if let Some(err) = error {
+			self.failure = Some(Failure {
+				reason: format!("{kind} `{name}`: {err:#}"),
+				renditions: vec![name.to_owned()],
+			});
+			playback.failed_task(half, task, track);
+			if half.busy() || playback.wants(half) {
+				self.outranked = None;
+			}
+			return;
+		}
+		playback.ended(half, task, finished);
+		self.finished = playback.finished(&track);
+		// A better pending rendition was never tried. Wait for it if nothing remains.
+		if self.outranked.take().is_some() && !half.busy() {
+			half.repick();
+		}
+	}
+
 	/// The catalog now lists `renditions`. A publisher ending a ladder retracts it rung by rung, so
 	/// after one played to its end, a rung that failed and then left was ending too.
-	fn received<C>(&mut self, renditions: &std::collections::BTreeMap<String, C>) {
+	fn received<C, D, O>(&mut self, renditions: &std::collections::BTreeMap<String, C>, half: &Half<D, O>) {
+		// A new pick takes over from the previous snapshot's pending broadcasts and skips.
+		if half.running().is_none() {
+			self.outranked = None;
+		}
+		self.skipped = None;
 		let finished = self.finished;
 		self.failure
 			.take_if(|failure| finished && !failure.renditions.iter().any(|name| renditions.contains_key(name)));
 	}
 }
 
-/// Renditions that failed before their first frame.
+/// Renditions that failed to open or were cut short.
 struct Failure {
 	renditions: Vec<String>,
 	/// Why each did.
@@ -1306,17 +1431,16 @@ struct Failure {
 }
 
 impl Failure {
-	/// What failed in `rejected`, if any of it did rather than was skipped.
-	fn of(rejected: &[(String, Refusal)]) -> Option<Self> {
+	fn of(rejected: &[(String, Refusal)], include_skipped: bool) -> Self {
 		let (renditions, reasons): (Vec<_>, Vec<_>) = rejected
 			.iter()
-			.filter(|(_, refusal)| matches!(refusal, Refusal::Failed(_)))
+			.filter(|(_, refusal)| include_skipped || matches!(refusal, Refusal::Failed(_)))
 			.map(|(name, refusal)| (name.clone(), refusal.to_string()))
 			.unzip();
-		(!renditions.is_empty()).then(|| Self {
+		Self {
 			renditions,
 			reason: reasons.join("; "),
-		})
+		}
 	}
 }
 
@@ -1408,8 +1532,6 @@ struct Listening {
 	decoder: String,
 	/// Retires it once the catalog moves it.
 	control: moq_audio::playout::Control,
-	/// Better-ranked renditions whose broadcasts were still pending when this one was picked.
-	outranked: Option<Outranked>,
 }
 
 /// The video rendition a half is playing: what ends it, and how it is shown, kept for when a
@@ -1419,8 +1541,6 @@ struct Showing {
 	/// The backend decoding it.
 	decoder: String,
 	shape: Option<Orientation>,
-	/// Better-ranked renditions whose broadcasts were still pending when this one was picked.
-	outranked: Option<Outranked>,
 }
 
 /// The enabled video renditions in rank order, with their tracks. A finished track has only
@@ -1429,20 +1549,29 @@ fn available(video: &hang::catalog::Video, source: &moq_mux::Source, playback: &
 	video
 		.enabled()
 		.map(|(name, config)| (name.clone(), config.clone(), Track::of(source, config, name)))
-		.filter(|(_, _, reference)| !playback.finished(reference))
+		.filter(|(_, _, reference)| playback.available(reference))
 		.collect()
 }
 
-/// The audio bitrate a claim covers: the rendition playing's, else the best enabled one's, or
-/// none while the half is disabled.
-fn audio_bitrate<O>(snapshot: &catalog::hang::Catalog, audio: &Half<Listening, O>) -> u64 {
-	if !audio.enabled() {
+/// Claim the bitrate of the rendition playing or, while picking, the best available candidate.
+fn audio_bitrate<O>(
+	snapshot: &catalog::hang::Catalog,
+	audio: &Half<Listening, O>,
+	source: &moq_mux::Source,
+	playback: &Playback,
+) -> u64 {
+	if !playback.claiming(audio) {
 		return 0;
 	}
 	audio
 		.running()
 		.and_then(|running| snapshot.audio.renditions.get(&running.data.demand.name))
-		.or_else(|| snapshot.audio.enabled().next().map(|(_, config)| config))
+		.or_else(|| {
+			snapshot
+				.audio
+				.enabled()
+				.find_map(|(name, config)| playback.available(&Track::of(source, config, name)).then_some(config))
+		})
 		.and_then(|config| config.bitrate)
 		.unwrap_or(0)
 }

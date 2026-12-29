@@ -3,7 +3,7 @@ import { Container } from "@moq/hang";
 import type * as Moq from "@moq/net";
 import { Errors as NetError, Time } from "@moq/net";
 import { type Effect, type Getter, type GetterInit, getter } from "@moq/signals";
-import type { Broadcast } from "./broadcast.ts";
+import type { BroadcastReader } from "./broadcast.ts";
 import type { Origin, Sync } from "./sync.ts";
 
 /**
@@ -120,12 +120,12 @@ export function ticksAt(at: Duration, timescale: Time.Timescale): bigint {
 export function resolving(
 	effect: Effect,
 	sync: Sync,
-	broadcast: Broadcast,
-	from: Getter<Broadcast | undefined>,
+	broadcast: BroadcastReader,
+	from: Getter<BroadcastReader | undefined>,
 	origin: Getter<Origin | undefined>,
 ): boolean {
 	if (!effect.get(broadcast.out.active)) return false;
-	if (effect.get(broadcast.in.sync) !== sync) return false;
+	if (effect.get(broadcast.sync) !== sync) return false;
 	if (effect.get(from) !== broadcast) return true;
 	if (effect.get(sync.mode) !== "dvr") return false;
 	return effect.get(origin)?.id !== effect.get(sync.origin).id;
@@ -208,6 +208,27 @@ export function historyWindow(
 		end = target;
 		sub.update(options());
 	};
+	// Wait for the playhead to come within half a window of the end, which leaves the rest for delivery. A
+	// pause parks this wait with the frames, and a faster playhead's wider window brings it forward.
+	const approach = async (wait: AbortSignal): Promise<boolean> => {
+		while (!wait.aborted) {
+			const resized = new AbortController();
+			const stop = () => resized.abort();
+			wait.addEventListener("abort", stop);
+			const dispose = sync.out.maxDelay.subscribe(stop);
+			try {
+				const half = width() / 2n;
+				const due = new Time.Timestamp(Number(end > half ? end - half : 0n), timescale);
+				if (await sync.waitForWindow(Duration.micros(due.asMicros()), resized.signal)) return true;
+			} finally {
+				dispose();
+				wait.removeEventListener("abort", stop);
+			}
+			// The clock restarted under this read, rather than the window growing.
+			if (!resized.signal.aborted) return false;
+		}
+		return false;
+	};
 	/**
 	 * Widen a drained window, or return false at the track end or once `wait` aborts. With `media`
 	 * read, wait for the playhead to approach the window's end; without, probe further ahead at once.
@@ -216,8 +237,8 @@ export function historyWindow(
 		if (signal.aborted) return false;
 		if (sub.closed.peek() !== undefined) await finished;
 		if (final !== undefined && end + 1n >= final) return false;
-		const window = width();
 		if (!media) {
+			const window = width();
 			// No usable floor or only discontinuity markers: double the search
 			// horizon so even a long pruned prefix takes logarithmic round trips.
 			opened = false;
@@ -225,10 +246,8 @@ export function historyWindow(
 			end = floor !== undefined && floor > end ? floor + window : end + (end - start);
 			if (final !== undefined && end >= final) end = final - 1n;
 		} else {
-			// Leave half a window for delivery. A pause parks this wait with the frames.
-			const due = new Time.Timestamp(Number(end - window / 2n), timescale);
-			if (!(await sync.waitForWindow(Duration.micros(due.asMicros()), wait))) return false;
-			end = ticks(sync.now() ?? Duration.ZERO) + window;
+			if (!(await approach(wait))) return false;
+			end = ticks(sync.now() ?? Duration.ZERO) + width();
 		}
 		sub.update(options());
 		return true;

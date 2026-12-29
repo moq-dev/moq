@@ -301,6 +301,9 @@ impl Config {
 				None => wire::ProbeLevel::Report,
 			},
 			implementation: self.implementation.clone(),
+			reach: (self.services.keys().copied())
+				.filter(|service| service.signals_reach())
+				.collect(),
 		}
 	}
 }
@@ -327,6 +330,8 @@ pub struct Peer {
 	/// The software it says it runs, as space-separated `name/version` product tokens. `None` for
 	/// one that says nothing of it.
 	pub implementation: Option<String>,
+	/// The services it takes CLAIM_REACH for.
+	reach: BTreeSet<Service>,
 }
 
 impl Peer {
@@ -339,6 +344,7 @@ impl Peer {
 			services: setup.services.clone(),
 			probe: setup.probe,
 			implementation: setup.implementation.clone(),
+			reach: setup.reach.clone(),
 		}
 	}
 }

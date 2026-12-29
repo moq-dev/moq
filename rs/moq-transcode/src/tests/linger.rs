@@ -8,7 +8,7 @@ async fn stalled_open_group_releases_the_unwatched_encoder_and_decode() {
 	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	for linger in [Duration::from_secs(2), Duration::ZERO] {
 		let (source, mut ladder) = video(Config {
-			linger,
+			lifecycle: Lifecycle::OnDemand { linger },
 			..Default::default()
 		})
 		.await;
@@ -53,7 +53,7 @@ async fn stalled_open_group_releases_the_unwatched_encoder_and_decode() {
 async fn a_budgeted_group_reader_can_finish_after_retirement() {
 	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let (source, mut ladder) = video(Config {
-		sessions: Sessions::new(std::num::NonZeroUsize::MIN),
+		lifecycle: Lifecycle::Limited(Sessions::new(std::num::NonZeroUsize::MIN)),
 		..Default::default()
 	})
 	.await;
@@ -92,7 +92,7 @@ async fn linger_keeps_encoding_across_gaps_and_finishes_the_last_group() {
 	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let second = Duration::from_secs(1);
 	let config = Config {
-		linger: 2 * second,
+		lifecycle: Lifecycle::OnDemand { linger: 2 * second },
 		..Default::default()
 	};
 	let (source, mut ladder) = video(config).await;
@@ -182,7 +182,7 @@ async fn linger_keeps_encoding_across_gaps_and_finishes_the_last_group() {
 async fn default_and_budgeted_rungs_stop_at_the_open_group() {
 	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let budgeted = Config {
-		sessions: Sessions::new(std::num::NonZeroUsize::MIN),
+		lifecycle: Lifecycle::Limited(Sessions::new(std::num::NonZeroUsize::MIN)),
 		..Default::default()
 	};
 	for config in [Config::default(), budgeted] {
@@ -225,8 +225,7 @@ async fn default_and_budgeted_rungs_stop_at_the_open_group() {
 
 async fn video(config: Config) -> (Source, pipeline::Pipeline) {
 	let config = Config {
-		linger: config.linger,
-		sessions: config.sessions,
+		lifecycle: config.lifecycle,
 		..software(&[120])
 	};
 	live_ladder(config).await

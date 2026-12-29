@@ -116,7 +116,7 @@ macro_rules! lanes {
 enum ClusterLane {
 	/// Both relays and every client on kio's QUIC simulator, over clean paths. Time
 	/// is simulated too, so a host stall stalls it rather than idling a session out.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	Simulated,
 	/// Real relays and sockets, every hop through a shaper a burst overruns: a
 	/// nightly soak, like every drill's impaired lane.
@@ -127,7 +127,7 @@ enum ClusterLane {
 macro_rules! cluster_lanes {
 	($drill:ident) => {
 		mod $drill {
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			#[test]
 			fn simulated() {
 				super::sim::run(|| super::$drill(super::ClusterLane::Simulated))
@@ -327,8 +327,8 @@ impl RelayHost {
 /// A public relay on an ephemeral loopback port with a generated certificate.
 fn relay_config() -> Config {
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config
 }
@@ -762,9 +762,10 @@ fn disconnected(phase: &Phase) -> bool {
 /// Wait for a reconnect loop's phase to match `want`, failing with what it reached instead.
 async fn expect_phase(reconnect: &moq_tokio::Connection, want: fn(&Phase) -> bool, who: &str) {
 	let monitor = reconnect.monitor();
-	let mut seen = monitor.state();
+	let mut watch = monitor.watch();
+	let mut seen = watch.current();
 	while !want(&seen.phase) {
-		seen = kio::clock::timeout(TIMEOUT, monitor.state_changed(seen.revision))
+		seen = kio::clock::timeout(TIMEOUT, watch.changed())
 			.await
 			.unwrap_or_else(|_| panic!("{who}: still {:?} after {TIMEOUT:?}", seen.phase))
 			.unwrap_or_else(|err| panic!("{who}: reconnect loop gave up: {err}"));
@@ -1085,7 +1086,7 @@ impl Flap {
 /// A cut peer link, restored by [`Outage::restore`].
 enum Outage {
 	Shaper(moq_shaper::Outage),
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	Simulated(sim::Outage),
 }
 
@@ -1093,7 +1094,7 @@ impl Outage {
 	fn restore(self) {
 		match self {
 			Outage::Shaper(outage) => drop(outage),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Outage::Simulated(outage) => outage.restore(),
 		}
 	}
@@ -1101,7 +1102,7 @@ impl Outage {
 
 /// The cross-relay drill's relays and the hops between them.
 enum Cluster {
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	Simulated(sim::Cluster),
 	Impaired(Box<Impaired>),
 }
@@ -1139,7 +1140,7 @@ struct Relays {
 impl Cluster {
 	async fn start(lane: ClusterLane, relays: Relays) -> Self {
 		match lane {
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			ClusterLane::Simulated => Self::Simulated(sim::Cluster::start(relays).await),
 			ClusterLane::Impaired => Self::impaired(relays).await,
 		}
@@ -1148,7 +1149,7 @@ impl Cluster {
 	async fn impaired(relays: Relays) -> Self {
 		let mut config = relay_config();
 		config.quic = relays.quic.clone();
-		config.listen.version = relays.origin;
+		config.listen.config.version = relays.origin;
 		let origin = RelayHost::start(config).await;
 		let seed = seed(Lane::Impaired);
 		let peer = Path::through(&origin, bursty(), seed).await;
@@ -1159,7 +1160,7 @@ impl Cluster {
 		let mut config = relay_config();
 		config.quic = relays.quic;
 		config.connect = relays.connect;
-		config.listen.version = relays.edge;
+		config.listen.config.version = relays.edge;
 		config.cluster.connect = vec![moq_relay::cluster::Peer::new(peer_url.to_string())];
 		let edge = RelayHost::start(config).await;
 
@@ -1182,7 +1183,7 @@ impl Cluster {
 		version: moq_net::Version,
 	) -> (moq_tokio::Client, url::Url) {
 		match self {
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Self::Simulated(cluster) => cluster.client(side, quic, version),
 			Self::Impaired(hops) => {
 				let path = match side {
@@ -1197,7 +1198,7 @@ impl Cluster {
 	/// Cut the peer link both ways until the outage is restored.
 	fn cut(&self) -> Outage {
 		match self {
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Self::Simulated(cluster) => Outage::Simulated(cluster.cut()),
 			Self::Impaired(hops) => Outage::Shaper(hops.peer.shaper.as_ref().expect("an impaired path").cut()),
 		}
@@ -1206,7 +1207,7 @@ impl Cluster {
 	/// Datagrams a full bottleneck queue dropped so far, on any hop.
 	fn overflowed(&self) -> u64 {
 		match self {
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			// The simulated paths have no bottleneck.
 			Self::Simulated(_) => 0,
 			Self::Impaired(hops) => [&hops.peer, &hops.publish, &hops.subscribe]
@@ -1219,7 +1220,7 @@ impl Cluster {
 	/// Arm the impaired lane's one-shot ingress burst on the publisher's upstream.
 	fn ingress(&self) -> Option<moq_shaper::ingress::Burst> {
 		match self {
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Self::Simulated(_) => None,
 			Self::Impaired(hops) => Some(
 				hops.publish
@@ -1235,7 +1236,7 @@ impl Cluster {
 	/// Stop both relays, then fail the drill unless each hop's impairment acted.
 	fn finish(self) {
 		match self {
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Self::Simulated(_) => {}
 			Self::Impaired(hops) => {
 				let Impaired {
@@ -1258,7 +1259,7 @@ impl Cluster {
 /// The cross-relay drills' simulated lane, on kio's QUIC simulator as
 /// `tests/integration/quic_sim.rs` runs relays: each relay serves on its own
 /// simulated host, and every client and peer dial binds on one too.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod sim {
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -1311,8 +1312,10 @@ mod sim {
 			))];
 			let edge = spawn(cluster::Options::new(config));
 			let dialer = serve(&network, EDGE, &relays.quic, relays.edge, &edge, &auth).await;
+			let mut client = moq_tokio::client::Config::from(relays.connect);
+			client.quic = relays.quic;
 			let started = edge
-				.with_connect(relays.connect, relays.quic)
+				.with_connect(client)
 				.with_dialer(dialer)
 				.start()
 				.await
@@ -1436,7 +1439,7 @@ async fn cross_cluster(lane: ClusterLane, link: PeerLink) {
 	// tuning. A cut peer link idles out only after `relay_idle`, which the flap's
 	// waits allow for.
 	let relay_quic = match lane {
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		ClusterLane::Simulated => quic(),
 		ClusterLane::Impaired => credit(lane, relay_config().quic),
 	};
@@ -1836,7 +1839,7 @@ async fn lite_subscriber_max_age_skips_bufferbloat() {
 async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 	let version: moq_net::Version = version.parse().unwrap();
 	let mut config = relay_config();
-	config.listen.version = vec![version];
+	config.listen.config.version = vec![version];
 	let mut relay = RelayHost::start(config).await;
 	let path = Path::through(
 		&relay,
@@ -2026,7 +2029,7 @@ async fn a_stale_peer_link_drains_its_routes_until_heard() {
 	config.limits.peer.quic.ping_interval = Some(PING.into());
 	config.cluster.connect = vec![moq_relay::cluster::Peer::new(peer_url.to_string())];
 	let lite07: moq_net::Version = "moq-lite-07".parse().expect("parse version");
-	config.listen.version = vec![lite07, "moq-lite-06".parse().expect("parse version")];
+	config.listen.config.version = vec![lite07, "moq-lite-06".parse().expect("parse version")];
 	let edge = RelayHost::start(config).await;
 
 	let publisher = moq_tokio::origin::spawn();

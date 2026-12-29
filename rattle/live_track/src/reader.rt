@@ -1,0 +1,148 @@
+//! Where a reader is in a track. All of it is the reader's own.
+
+use crate::id::Id;
+use crate::ring::{Fate, Life, Ring, TrackEnd};
+use kio::clock::Instant;
+use std::time::Duration;
+
+/// Who follows a track. It gets each group once, in the order that they came, and hears once of each that was taken back.
+#[derive(Drop)]
+pub struct Reader {
+    /// The lowest key that it wants.
+    from: u64,
+    /// It is done with all that came before this one.
+    pub(crate) next: u64,
+    /// It knows what became of all below.
+    low: u64,
+    /// How long a group may still be read once a later one came. `None` is forever.
+    pub max_delay: Option<Duration>,
+}
+
+/// What a reader does next.
+#[derive(Clone, Copy)]
+pub enum Next {
+    /// A group, to read with a `Cursor`.
+    Group(Id),
+    /// The publisher took this one back, whether the reader had it or not.
+    Skipped(Id),
+    /// Groups that it won't get, if there were any from `start` to before `end`: they were too old, or it was too slow.
+    Dropped { start: u64, end: u64 },
+    /// It had all groups, and there will be no more.
+    End(TrackEnd),
+    /// The track's owner let go of it.
+    Closed,
+    /// Nothing for now.
+    Pending,
+}
+
+impl Reader {
+    /// Wants what is in the track from this key on, and whatever comes. The newest group's key is where the live edge is.
+    pub fn new(from: u64, max_delay: Option<Duration>) -> Reader
+        ensures { (result.from ≡ from) × (result.next ≡ 0) }
+    {
+        Reader { from, next: 0, low: from, max_delay }
+    }
+
+    /// No group below this key comes any more.
+    pub fn low(&self) -> u64 {
+        self.low
+    }
+
+    /// Goes one step on in a track. A reader is for one track only.
+    pub(crate) fn step(&mut self, ring: &Ring, now: Instant) -> Next
+        ensures { specs.Steps ring.now self.old result self.new }
+    {
+        if ring.low > self.low {
+            let start = self.low;
+            self.low = ring.low;
+            if ring.lost > self.next {
+                return Next::Dropped { start, end: ring.low };
+            }
+        }
+        let Some(at) = self.first(ring) else {
+            self.next = self.next.max(ring.next);
+            return match ring.life {
+                Life::Live => Next::Pending,
+                Life::Ended(end) => Next::End(end),
+                Life::Closed => Next::Closed,
+            };
+        };
+        let head = ring.heads[at];
+        self.next = head.seq + 1;
+        if head.fate == Fate::Skipped {
+            return Next::Skipped(head.id);
+        }
+        if ring.is_stale(at, now, self.max_delay) {
+            let start = head.id.key();
+            return Next::Dropped { start, end: start + 1 };
+        }
+        Next::Group(head.id)
+    }
+
+    /// Of the groups that it wants and didn't have, the one that came first.
+    fn first(&self, ring: &Ring) -> Option<usize>
+        ensures { specs.IsFirst self.now ring.now.heads result }
+    {
+        if self.next >= ring.next {
+            return None;
+        }
+        // The newest group is the one, unless some came out of order.
+        let len = ring.heads.len();
+        if len > 0 {
+            let newest = &ring.heads[len - 1];
+            if newest.seq == self.next && newest.id.key() >= self.from {
+                return Some(len - 1);
+            }
+        }
+        let mut best = None;
+        let mut least = ring.next;
+        let mut count = 0;
+        'heads: while count < len {
+            let at = count;
+            let head = &ring.heads[at];
+            count += 1;
+            if head.seq < self.next {
+                continue;
+            }
+            if head.id.key() < self.from {
+                continue;
+            }
+            if head.seq >= least {
+                continue;
+            }
+            least = head.seq;
+            best = Some(at);
+        }
+        best
+    }
+}
+
+/// Where a reader is in a group.
+#[derive(Drop)]
+pub struct Cursor {
+    pub(crate) key: u64,
+    pub(crate) frame: u64,
+}
+
+impl Cursor {
+    /// Before this frame of a group. A reader of the whole group starts at 0. One that had the first `frame` frames from
+    /// elsewhere goes on after them, compressed or not.
+    pub fn new(key: u64, frame: u64) -> Cursor
+        ensures { (result.key ≡ key) × (result.frame ≡ frame) }
+    {
+        Cursor { key, frame }
+    }
+
+    pub fn key(&self) -> u64
+        ensures { result ≡ self.now.key }
+    {
+        self.key
+    }
+
+    /// The frame that comes next.
+    pub fn frame(&self) -> u64
+        ensures { result ≡ self.now.frame }
+    {
+        self.frame
+    }
+}

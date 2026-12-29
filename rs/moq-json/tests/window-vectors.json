@@ -11,19 +11,16 @@
 		"frame": "{\"offset\":0,\"records\":[{\"n\":0},{\"n\":1}]}",
 		"events": [
 			{
-				"push": {
+				"checkpoint": {
 					"index": 0,
-					"value": {
-						"n": 0
-					}
-				}
-			},
-			{
-				"push": {
-					"index": 1,
-					"value": {
-						"n": 1
-					}
+					"records": [
+						{
+							"n": 0
+						},
+						{
+							"n": 1
+						}
+					]
 				}
 			}
 		]
@@ -34,11 +31,13 @@
 		"frame": "{\"offset\":7,\"records\":[{\"n\":7}]}",
 		"events": [
 			{
-				"push": {
+				"checkpoint": {
 					"index": 7,
-					"value": {
-						"n": 7
-					}
+					"records": [
+						{
+							"n": 7
+						}
+					]
 				}
 			}
 		]
@@ -55,11 +54,134 @@
 				}
 			},
 			{
-				"push": {
+				"checkpoint": {
 					"index": 1,
-					"value": {
-						"n": 1
-					}
+					"records": [
+						{
+							"n": 1
+						}
+					]
+				}
+			}
+		]
+	},
+	{
+		"name": "unchanged roll",
+		"previous": "{\"offset\":0,\"records\":[\"a\",\"b\"]}",
+		"first": true,
+		"frame": "{\"offset\":0,\"records\":[\"a\",\"b\"]}",
+		"events": []
+	},
+	{
+		"name": "contiguous append in a bounded header",
+		"previous": "{\"offset\":0,\"records\":[\"a\",\"b\"]}",
+		"first": true,
+		"frame": "{\"offset\":0,\"start\":1,\"records\":[\"b\",\"c\"]}",
+		"events": [
+			{
+				"push": {
+					"index": 2,
+					"value": "c"
+				}
+			}
+		]
+	},
+	{
+		"name": "catch up on just the unseen suffix",
+		"previous": "{\"offset\":0,\"records\":[\"a\",\"b\"]}",
+		"first": true,
+		"frame": "{\"offset\":0,\"records\":[\"a\",\"b\",\"c\",\"d\"]}",
+		"events": [
+			{
+				"checkpoint": {
+					"index": 2,
+					"records": ["c", "d"]
+				}
+			}
+		]
+	},
+	{
+		"name": "pop before a single new record",
+		"previous": "{\"offset\":0,\"records\":[\"a\",\"b\"]}",
+		"first": true,
+		"frame": "{\"offset\":1,\"records\":[\"b\",\"c\"]}",
+		"events": [
+			{
+				"pop": {
+					"start": 0,
+					"end": 1
+				}
+			},
+			{
+				"checkpoint": {
+					"index": 2,
+					"records": ["c"]
+				}
+			}
+		]
+	},
+	{
+		"name": "skip before a single new record",
+		"previous": "{\"offset\":0,\"records\":[\"a\",\"b\"]}",
+		"first": true,
+		"frame": "{\"offset\":0,\"start\":3,\"records\":[\"d\"]}",
+		"events": [
+			{
+				"skip": {
+					"start": 2,
+					"end": 3
+				}
+			},
+			{
+				"checkpoint": {
+					"index": 3,
+					"records": ["d"]
+				}
+			}
+		]
+	},
+	{
+		"name": "pop and skip before catch-up",
+		"previous": "{\"offset\":0,\"records\":[\"a\",\"b\"]}",
+		"first": true,
+		"frame": "{\"offset\":3,\"start\":4,\"records\":[\"e\",\"f\"]}",
+		"events": [
+			{
+				"pop": {
+					"start": 0,
+					"end": 2
+				}
+			},
+			{
+				"skip": {
+					"start": 2,
+					"end": 4
+				}
+			},
+			{
+				"checkpoint": {
+					"index": 4,
+					"records": ["e", "f"]
+				}
+			}
+		]
+	},
+	{
+		"name": "pop and skip without an unseen suffix",
+		"previous": "{\"offset\":0,\"records\":[\"a\",\"b\"]}",
+		"first": true,
+		"frame": "{\"offset\":3,\"records\":[]}",
+		"events": [
+			{
+				"pop": {
+					"start": 0,
+					"end": 2
+				}
+			},
+			{
+				"skip": {
+					"start": 2,
+					"end": 3
 				}
 			}
 		]

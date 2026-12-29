@@ -34,7 +34,7 @@ impl Pair {
 		limits.apply(&mut accept.transport.limits);
 
 		let mut tls = moq_tokio::tls::Connect::default();
-		tls.insecure = Some(true);
+		tls.trust = moq_tokio::tls::Trust::Insecure;
 		let mut tls = tls.build().unwrap();
 		tls.alpn_protocols = vec![alpn.as_bytes().to_vec()];
 		let mut config = client::Config::new(Arc::new(tls));

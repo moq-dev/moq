@@ -17,12 +17,9 @@ Check out [hang](https://www.npmjs.com/package/@moq/hang) for a higher-level med
 ## Quick Start
 
 ```bash
-npm add @moq/net
-# or
-pnpm add @moq/net
 bun add @moq/net
-yarn add @moq/net
-# etc
+# or
+npm add @moq/net
 ```
 
 ## Server-side usage
@@ -40,9 +37,9 @@ Which you would load as follows
 
 ```javascript
 import { WebTransport, quicheLoaded } from '@fails-components/webtransport';
-global.WebTransport = WebTransport;
+globalThis.WebTransport = WebTransport;
 import * as Moq from '@moq/net'
-await quicheLoaded; //This is a promise, connect after it resolves
+await quicheLoaded; // This is a promise, connect after it resolves
 ```
 
 ## Examples

@@ -7,7 +7,7 @@
 //! the handlers, admission, and body rendering alone. Each fixture checks the exact
 //! response once before it is timed; rounds check the status.
 //!
-//! Run with `cargo bench -p moq-relay --features test-support --bench relay_endpoints`.
+//! Run with `cargo bench -p moq-relay --features _test --bench relay_endpoints`.
 #![expect(
 	deprecated,
 	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
@@ -425,7 +425,7 @@ impl Operating {
 		// No dial deadline, so an unanswered dial never times out into a redial.
 		let mut connect = moq_tokio::connect::Config::default();
 		connect.timeout = Some(moq_tokio::cli::Bound::NONE);
-		let cluster = cluster.with_connect(connect, Default::default());
+		let cluster = cluster.with_connect(connect.into());
 		let driver = tokio::spawn(async move { driver.run().await.unwrap() });
 		let started = runtime.block_on(cluster.clone().start()).unwrap();
 		let mesh = tokio::spawn(async move { started.run().await.unwrap() });

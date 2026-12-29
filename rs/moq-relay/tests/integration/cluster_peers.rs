@@ -14,8 +14,7 @@ async fn outbound_peer_changes_inner() {
 	let _logging = logs.capture();
 	let net = sim::Net::new();
 	let _healthy = net.upstream("healthy", &sim::origin());
-	let cluster =
-		memory::spawn_cluster(net.options("edge", &["healthy"])).with_connect(Default::default(), Default::default());
+	let cluster = memory::spawn_cluster(net.options("edge", &["healthy"])).with_connect(Default::default());
 	let mut peers = cluster.peers();
 	assert!(peers.snapshot().peers.is_empty());
 	let started = cluster.clone().start().await.unwrap();

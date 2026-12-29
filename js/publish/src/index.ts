@@ -21,12 +21,14 @@ export { assets } from "./assets.ts";
 export * as Audio from "./audio/index.ts";
 export {
 	Broadcast,
+	type BroadcastControls,
 	type BroadcastInput,
 	type BroadcastOutput,
 	type BroadcastProps,
 	type OnDemand,
 } from "./broadcast.ts";
 export type { CatalogProducer } from "./catalog.ts";
+export type { Destination, DestinationInput } from "./destination.ts";
 /** The page's media clock, which every timestamp this package publishes is stamped on. */
 export * as MediaClock from "./media-clock.ts";
 /** The local canvas preview. */

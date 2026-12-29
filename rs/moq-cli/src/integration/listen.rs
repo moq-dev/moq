@@ -112,7 +112,7 @@ async fn connects(listening: &Listening, stage: &str) -> (moq_tokio::Connection,
 async fn drains(stage: &str) {
 	let listening = listen(stage, &[]).await;
 	let (connection, _origin) = connects(&listening, stage).await;
-	let draining = connection.draining().unwrap();
+	let draining = connection.live().unwrap().draining;
 	listening.signal();
 	let goaway = kio::clock::timeout(TIMEOUT, kio::wait(|waiter| draining.poll(waiter)))
 		.await
@@ -226,7 +226,7 @@ async fn websocket_fallback(file_tls: bool) {
 		.await
 		.expect("WebSocket fallback timed out")
 		.expect("WebSocket fallback failed");
-	assert_eq!(connection.transport(), Some(moq_tokio::Transport::WebSocket));
+	assert_eq!(connection.live().unwrap().transport, moq_tokio::Transport::WebSocket);
 	drop(connection);
 	listening.signal();
 	listening.stopped().await;
@@ -288,7 +288,7 @@ async fn an_export_stage_ending_during_drain_waits_for_every_session() {
 		.connect(listening.url.clone())
 		.await
 		.unwrap();
-	let draining = publisher.draining().unwrap();
+	let draining = publisher.live().unwrap().draining;
 	let signalled = kio::clock::now();
 	listening.signal();
 	kio::clock::timeout(TIMEOUT, kio::wait(|waiter| draining.poll(waiter)))

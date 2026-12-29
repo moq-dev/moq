@@ -5,6 +5,7 @@ import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { defined } from "../defined.test-util.ts";
 import { TRACK } from "./format";
+import { PRIORITY } from "./priority";
 import {
 	checkResolvable,
 	EscapingBroadcast,
@@ -79,12 +80,23 @@ test("watch yields a catalog of 256 renditions and refuses one more", async () =
 	broadcast.close();
 });
 
+test("watch asks for the catalog ahead of the media", async () => {
+	const broadcast = new Moq.Broadcast.Producer();
+	const track = defined(broadcast.createTrack(TRACK, { timescale: Moq.Time.Timescale.MILLI }));
+	const consumer = watch(broadcast.consume())[Symbol.asyncIterator]();
+	const next = consumer.next();
+	expect(track.subscription.peek()?.ranges?.map(({ priority }) => priority)).toEqual([PRIORITY.catalog]);
+	track.finish();
+	expect((await next).done).toBe(true);
+	broadcast.close();
+});
+
 test("watch refuses a catalog needing a newer reader", async () => {
 	const broadcast = new Moq.Broadcast.Producer();
 	const track = defined(broadcast.createTrack(TRACK, { timescale: Moq.Time.Timescale.MILLI }));
 	const producer = new Json.Snapshot.Producer<Root>({ track, deltas: false });
 	const consumer = watch(broadcast.consume())[Symbol.asyncIterator]();
-	producer.update({ version: VERSION + 1 }, Moq.Time.Timestamp.now());
+	producer.update({ version: VERSION + 1 }, Moq.Time.Timestamp.fromInstant(Moq.Clock.now()));
 	await expect(consumer.next()).rejects.toBeInstanceOf(UnsupportedVersion);
 	producer.finish();
 	broadcast.close();
@@ -110,7 +122,7 @@ async function watchRequested(root: Root) {
 	const active = request.active.peek();
 	if (!active) throw new Error("request did not resolve");
 	const consumer = watch(active)[Symbol.asyncIterator]();
-	producer.update(root, Moq.Time.Timestamp.now());
+	producer.update(root, Moq.Time.Timestamp.fromInstant(Moq.Clock.now()));
 	try {
 		return await consumer.next();
 	} finally {
@@ -135,7 +147,7 @@ test("watch on a standalone broadcast refuses any parent reference", async () =>
 	const track = defined(broadcast.createTrack(TRACK, { timescale: Moq.Time.Timescale.MILLI }));
 	const producer = new Json.Snapshot.Producer<Root>({ track, deltas: false });
 	const consumer = watch(broadcast.consume())[Symbol.asyncIterator]();
-	producer.update(referencing("../bob"), Moq.Time.Timestamp.now());
+	producer.update(referencing("../bob"), Moq.Time.Timestamp.fromInstant(Moq.Clock.now()));
 	await expect(consumer.next()).rejects.toBeInstanceOf(EscapingBroadcast);
 	producer.finish();
 	broadcast.close();

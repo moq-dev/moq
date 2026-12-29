@@ -7,6 +7,8 @@ import { Encoder } from "./encoder.ts";
 const url = new URL("../../../../rs/moq-json/tests/window-vectors.json", import.meta.url);
 const vectors = (await Bun.file(url).json()) as Array<{
 	name: string;
+	/** A header already observed before this group. */
+	previous?: string;
 	first: boolean;
 	frame: string;
 	/** Absent when both implementations must refuse the frame. */
@@ -56,6 +58,10 @@ test("the encoder emits the shared bounded checkpoint bytes", () => {
 for (const vector of vectors) {
 	test(`vector ${vector.events ? "decodes" : "is refused"}: ${vector.name}`, () => {
 		const decoder = new Decoder<unknown>();
+		if (vector.previous) {
+			decoder.group().decode(new TextEncoder().encode(vector.previous));
+			while (decoder.next());
+		}
 		const group = decoder.group();
 		// Every group opens with a header, so position the decoder before a bare op.
 		if (!vector.first) {

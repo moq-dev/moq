@@ -14,6 +14,10 @@ WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # Interop generates into its own staged Gradle project.
 KT_DIR="${1:-$WORKSPACE_DIR/kt}"
 
+# Share the default-feature moq-ffi build with the other native bindings while
+# keeping it out of Rust's target/.cargo-lock.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_DIR/target/ffi}"
+
 if ! command -v cargo >/dev/null 2>&1; then
     echo "kt generate: cargo not on PATH; install the Rust toolchain (or use 'nix develop')" >&2
     exit 1
@@ -76,7 +80,10 @@ esac
 
 RES_DIR="$KT_DIR/moq-ffi/src/jvmMain/resources/${OS_TAG}-${ARCH_TAG}"
 mkdir -p "$RES_DIR"
-cp "$CDYLIB" "$RES_DIR/"
+# Unlink the previous resource first: a cross-device copy must never write
+# through a hard link left by an earlier build.
+rm -f "$RES_DIR/${CDYLIB##*/}"
+ln -L "$CDYLIB" "$RES_DIR/" 2>/dev/null || cp "$CDYLIB" "$RES_DIR/"
 
 BINDGEN_OUT=$(mktemp -d)
 trap 'rm -rf "$BINDGEN_OUT"' EXIT

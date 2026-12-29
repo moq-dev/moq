@@ -6,6 +6,7 @@
 #include <moq/version.hpp>
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -13,7 +14,6 @@
 #include <coroutine>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <thread>
 #define MOQ_COROUTINES 1
 #endif
@@ -26,6 +26,37 @@ namespace moq {
 // This package's product token. Every type is generated, so nothing sets it for you: put it in
 // ClientConfig::implementation and ServerConfig::implementation, after your own tokens.
 inline constexpr const char *IMPLEMENTATION = "moq-cpp/" MOQ_CPP_VERSION;
+
+// The generated records whose Rust fields use enums cannot be value-initialized in C++. These
+// helpers keep the active wrapper ergonomic while preserving the native enum-shaped API.
+inline Bound default_bound()
+{
+	return Bound(Bound::kDefault{});
+}
+
+inline SessionOrigins default_origins()
+{
+	return SessionOrigins(SessionOrigins::kSeparate{});
+}
+
+inline QuicConfig quic_defaults()
+{
+	return QuicConfig{std::nullopt, default_bound(), std::nullopt, std::nullopt,
+			  std::nullopt, nullptr,         std::nullopt, std::nullopt};
+}
+
+inline ClientTls default_client_tls()
+{
+	return ClientTls{ClientTrust(ClientTrust::kSystem{}), std::nullopt, std::nullopt};
+}
+inline WebSocketConfig default_websocket()
+{
+	return WebSocketConfig(WebSocketConfig::kEnabled{std::nullopt});
+}
+inline ServerConfig server_defaults(ServerTls tls)
+{
+	return ServerConfig{std::nullopt, {}, std::move(tls), quic_defaults(), std::nullopt, default_origins()};
+}
 
 // The value of a fallible call, or the Error that stopped it. tl::expected at every standard.
 template<typename T> using expected = ::uniffi::expected<T, Error>;

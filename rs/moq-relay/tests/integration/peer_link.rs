@@ -584,12 +584,12 @@ impl poll::Session for Unread {
 		self.0.send_group(priority)
 	}
 
-	fn send_datagram(
+	fn send_datagram_buf(
 		&self,
-		mut payload: bytes::Bytes,
+		payload: &mut dyn bytes::Buf,
 		options: poll::SendOptions<'_, poll::Ungrouped>,
 	) -> Result<(), memory::Error> {
-		self.0.send_datagram_buf(&mut payload, options)
+		self.0.send_datagram_buf(payload, options)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<bytes::Bytes, memory::Error>> {
@@ -761,7 +761,7 @@ async fn runner_replaces_a_draining_peer_before_retiring_it() {
 	let mut runner = Runner::new(&node);
 	let old = answer(runner.next().await, &first).await;
 	routed(&first.cluster.origin, "live/switch").await;
-	kio::clock::sleep(moq_net::reconnect::Backoff::default().healthy).await;
+	kio::clock::sleep(moq_net::reconnect::Config::default().healthy).await;
 	old.goaway(moq_net::goaway::Goaway::redirect("https://other.example/".to_string()))
 		.unwrap();
 	let next = runner.next().await;
@@ -778,7 +778,7 @@ async fn runner_cancels_a_redial_and_drains_the_only_predecessor() {
 	let (node, peer) = (Node::new(), Node::new());
 	let mut runner = Runner::new(&node);
 	let old = answer(runner.next().await, &peer).await;
-	kio::clock::sleep(moq_net::reconnect::Backoff::default().healthy).await;
+	kio::clock::sleep(moq_net::reconnect::Config::default().healthy).await;
 	old.goaway(moq_net::goaway::Goaway::new()).unwrap();
 	let pending = runner.next().await;
 	// Nothing replaced it, so it still serves past the handover and drains like a live session.
@@ -834,7 +834,7 @@ async fn runner_stops_during_an_overlapping_handshake() {
 	let (node, peer) = (Node::new(), Node::new());
 	let mut runner = Runner::new(&node);
 	let old = answer(runner.next().await, &peer).await;
-	kio::clock::sleep(moq_net::reconnect::Backoff::default().healthy).await;
+	kio::clock::sleep(moq_net::reconnect::Config::default().healthy).await;
 	old.goaway(moq_net::goaway::Goaway::new()).unwrap();
 	let mut config = memory::Config::default();
 	config.protocol = Some(newest().alpn().to_string());

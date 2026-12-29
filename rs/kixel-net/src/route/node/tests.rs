@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::Duration;
 
 use super::outbox::RAW;
 use super::*;
@@ -27,6 +28,7 @@ fn port(role: Role) -> Port {
 		upstream: false,
 		local: false,
 		view_local: false,
+		reach: true,
 		role,
 	}
 }
@@ -212,6 +214,7 @@ fn a_local_view_is_told_only_what_entered_here() {
 	let (node, _clock) = node();
 	let reader = Port {
 		view_local: true,
+		reach: true,
 		..port(Role::Scoped(Vec::new()))
 	};
 	let viewer = node.connect(1, reader).unwrap();
@@ -1134,6 +1137,131 @@ fn pump((near, away): &(Stream, Stream)) {
 	}
 }
 
+/// Relays 1 to 4, where 1 and 4 each link to 2 and 3, and 4 holds the claim of `room`. Each link
+/// tells of a way that is gone where `capable` says so of its nearer end.
+struct Diamond {
+	nodes: Vec<Node>,
+	links: Vec<(Stream, Stream)>,
+	clock: Deadlines,
+}
+
+impl Diamond {
+	/// The links' ends, and what each costs.
+	const LINKS: [(u64, u64, Metric); 4] = [(1, 2, 1), (1, 3, 5), (2, 4, 1), (3, 4, 1)];
+
+	fn new(capable: [bool; 4]) -> Self {
+		let clock = Deadlines::new(Instant::now());
+		let nodes: Vec<Node> = (1..=4).map(|relay| Node::new(id(relay), true, clock.clone())).collect();
+		let links = Self::LINKS.iter().zip(capable).enumerate();
+		let links = links.map(|(at, (&(near, far, cost), reach))| {
+			let end = |here: u64, there: u64| {
+				let port = Port {
+					cost,
+					reach,
+					..port(Role::Routing(id(there)))
+				};
+				nodes[here as usize - 1].connect(at as u64 + 1, port).unwrap()
+			};
+			(end(near, far), end(far, near))
+		});
+		let links = links.collect();
+		let diamond = Self { nodes, links, clock };
+		diamond.nodes[3].own(Filing::default(), cast("room"), live(0));
+		diamond.settle();
+		diamond
+	}
+
+	/// Deliver and serve until nothing is left to say.
+	fn settle(&self) {
+		loop {
+			self.links.iter().for_each(pump);
+			let served = (self.links.iter()).map(|(near, far)| confirm(near) + confirm(far));
+			if served.sum::<usize>() == 0 {
+				break;
+			}
+		}
+	}
+
+	/// The relays that a request from node 1 itself crosses, as each forwards it, and whether
+	/// it reaches the claim's own.
+	fn follow(&self) -> (Vec<u64>, bool) {
+		let mut path = vec![1];
+		let mut tag = None;
+		loop {
+			let at = *path.last().unwrap();
+			let node = &self.nodes[at as usize - 1];
+			let asked = node.poll_route(tag, &cast("room").0, None, Some(&cast("room").1), &kio::Waiter::noop());
+			let Poll::Ready(ways) = asked else {
+				panic!("{path:?} waits");
+			};
+			let link = match ways.first().map(|way| way.leg) {
+				None => return (path, false),
+				Some(Leg::Here) => return (path, true),
+				Some(Leg::End { tag } | Leg::Onward { tag, .. }) => tag,
+			};
+			assert!(path.len() < 5, "{path:?} goes in a circle");
+			let (near, far, _) = Self::LINKS[link as usize - 1];
+			path.push(if near == at { far } else { near });
+			tag = Some(link);
+		}
+	}
+}
+
+/// What a session that exchanges routes asks for is never sent back over it, which nothing
+/// would tell another stream of it, so it has one stream.
+#[test]
+fn a_session_that_exchanges_routes_has_one_stream() {
+	let (node, _) = node();
+	let routing = || port(Role::Routing(id(2)));
+	let scoped = || port(Role::Scoped(vec![Path::empty()]));
+
+	let _relay = node.connect(1, routing()).unwrap();
+	assert_eq!(node.connect(1, routing()).err(), Some(Error::Duplicate));
+	assert_eq!(node.connect(1, scoped()).err(), Some(Error::Duplicate));
+
+	let _edge = node.connect(2, scoped()).unwrap();
+	assert_eq!(node.connect(2, routing()).err(), Some(Error::Duplicate));
+	let _mount = node.connect(2, scoped()).unwrap();
+}
+
+/// While relay 2 has no way to the claim, whoever asks it is told so before it asks, or is
+/// refused at once if its link can't tell. No request waits for a debounce, and none circles.
+#[test]
+fn a_relay_without_a_way_loses_the_requests_it_would_refuse() {
+	for mask in 0..16 {
+		let capable = [0, 1, 2, 3].map(|at| mask >> at & 1 == 1);
+		let diamond = Diamond::new(capable);
+		assert_eq!(diamond.follow(), (vec![1, 2, 4], true), "{capable:?}");
+
+		// Node 4 refuses node 2 for a while.
+		let until = diamond.clock.now().saturating_add(Duration::from_secs(1));
+		diamond.links[2].0.refuse(&cast("room"), until);
+		diamond.settle();
+		match capable[0] {
+			true => assert_eq!(diamond.follow(), (vec![1, 3, 4], true), "{capable:?}"),
+			// Node 2 can only refuse, at once, and node 1 heeds that.
+			false => {
+				assert_eq!(diamond.follow(), (vec![1, 2], false), "{capable:?}");
+				diamond.links[0].0.refuse(&cast("room"), until);
+				diamond.settle();
+				assert_eq!(diamond.follow(), (vec![1, 3, 4], true), "{capable:?}");
+			}
+		}
+
+		// Both ways are gone, whoever may say so, and nobody waits for the other.
+		diamond.links[3].0.refuse(&cast("room"), until);
+		diamond.settle();
+		let (path, reached) = diamond.follow();
+		assert!(!reached && path.len() < 4, "{capable:?}: {path:?}");
+
+		// Once the refusals end, the closest way is back.
+		diamond.clock.advance(until);
+		diamond.nodes.iter().for_each(Node::timeout);
+		diamond.settle();
+		assert_eq!(diamond.follow(), (vec![1, 2, 4], true), "{capable:?}");
+	}
+}
+
 /// Each relay goes away before its first route reaches the slow neighbour.
 #[test]
 fn unread_routing_departed_relays_leave_no_notices() {
@@ -1409,11 +1537,13 @@ struct Holder {
 	stream: Stream,
 	/// Each claim it holds, as it was last told.
 	held: BTreeMap<Broadcast, Claim>,
+	/// What an edit dropped though it still asks for it, until told again or that it ended.
+	dropped: BTreeSet<Broadcast>,
 	/// The prefixes asked for now, as the node sees them.
 	asks: BTreeSet<Path>,
-	/// What each `Edited` still to come drops at both sides: an edit's removed prefixes, or
-	/// nothing for a reshape.
-	markers: std::collections::VecDeque<Vec<Path>>,
+	/// What each `Edited` still to come drops at both sides, an edit's removed prefixes or
+	/// nothing for a reshape, and what it asks for from there on.
+	markers: std::collections::VecDeque<(Vec<Path>, BTreeSet<Path>)>,
 }
 
 impl Holder {
@@ -1421,6 +1551,7 @@ impl Holder {
 		Self {
 			stream: node.connect(tag, port(Role::Scoped(Vec::new()))).unwrap(),
 			held: BTreeMap::new(),
+			dropped: BTreeSet::new(),
 			asks: BTreeSet::new(),
 			markers: Default::default(),
 		}
@@ -1436,10 +1567,10 @@ impl Holder {
 		match reshape {
 			true => {
 				self.stream.reshape(edit).unwrap();
-				self.markers.push_back(Vec::new());
+				self.markers.push_back((Vec::new(), next.clone()));
 			}
 			false => {
-				self.markers.push_back(edit.remove.clone());
+				self.markers.push_back((edit.remove.clone(), next.clone()));
 				self.stream.recv(Msg::Ask(edit)).unwrap();
 			}
 		}
@@ -1455,17 +1586,21 @@ impl Holder {
 			};
 			match msg {
 				Msg::Edited => {
-					let removed: BTreeSet<Path> = self
-						.markers
-						.pop_front()
-						.expect("a marker answers an edit")
-						.into_iter()
-						.collect();
-					self.held
-						.retain(|(path, _), _| !crate::route::within_any(path, &removed));
+					let (removed, asks) = self.markers.pop_front().expect("a marker answers an edit");
+					let removed: BTreeSet<Path> = removed.into_iter().collect();
+					for (broadcast, claim) in std::mem::take(&mut self.held) {
+						match crate::route::within_any(&broadcast.0, &removed) {
+							// One told at a prefix below where it is filed is another there.
+							true if claim.item.above > 0 => {}
+							true => _ = self.dropped.insert(broadcast),
+							false => _ = self.held.insert(broadcast, claim),
+						}
+					}
+					(self.dropped).retain(|(path, _)| crate::route::within_any(path, &asks));
 				}
 				Msg::Announce { changes } => {
 					for (broadcast, change) in changes {
+						self.dropped.remove(&broadcast);
 						match change {
 							Change::Live(claim) => _ = self.held.insert(broadcast, claim),
 							_ => assert!(self.held.remove(&broadcast).is_some(), "{broadcast:?} ends, never held"),
@@ -1481,7 +1616,8 @@ impl Holder {
 
 /// A reader that reshapes what it asks for, in place or by its own edits, while claims churn
 /// and it reads late, ends up holding exactly what a fresh reader of the same prefixes is
-/// told: the stream keeps every change on its side of each marker, however it coalesces.
+/// told: the stream keeps every change on its side of each marker, however it coalesces. What an
+/// edit of its own dropped that it still asks for is told again or, if its publisher ended it, that.
 #[test]
 fn a_reshaped_reader_holds_what_a_fresh_one_is_told() {
 	for seed in 0..48 {
@@ -1489,30 +1625,42 @@ fn a_reshaped_reader_holds_what_a_fresh_one_is_told() {
 		let mut rng = Rng(seed);
 		let identities: Vec<Identity> = ["i", "j"].map(|id| id.parse().unwrap()).to_vec();
 		let mut reader = Holder::new(&node, 1);
-		if rng.below(2) == 0 {
-			node.lock().queues[&reader.stream.key].lock().eager = true;
-		}
+		// What its publisher last ended, while it was shown here.
+		let mut ended = BTreeSet::new();
 		// What it asks for arrives a few claims at a time, with changes and edits in between.
-		node.lock().queues[&reader.stream.key].lock().step = Some(1 + rng.below(4) as usize);
+		node.lock().queues[&reader.stream.key].lock().step = Some(1 + rng.below(12) as usize);
 		for step in 0..120 {
+			// It falls behind now and then, and so has what it was already queued coalesced.
+			if rng.below(4) == 0 {
+				node.lock().queues[&reader.stream.key].lock().eager = rng.below(2) == 0;
+			}
 			match rng.below(10) {
 				0..=2 => {
 					let batch: Vec<_> = (0..1 + rng.below(3))
 						.map(|_| {
 							let path = Path::new(RESHAPED[rng.below(RESHAPED.len() as u64) as usize]).unwrap();
 							let identity = identities[rng.below(2) as usize].clone();
-							let change = match rng.below(5) {
-								0 => Change::Ended,
-								1 => Change::Lost,
+							let change = match rng.below(6) {
+								0..=1 => Change::Ended,
+								2 => Change::Lost,
 								_ => live(rng.below(3)),
 							};
 							(Filing::default(), (path, identity), change)
 						})
 						.collect();
+					for (_, broadcast, change) in &batch {
+						let key = (broadcast.1.clone(), broadcast.0.clone());
+						let shown = node.lock().router.shown().contains_key(&key);
+						match change {
+							Change::Ended if shown => _ = ended.insert(broadcast.clone()),
+							Change::Ended => {}
+							_ => _ = ended.remove(broadcast),
+						}
+					}
 					node.own_batch(batch);
 				}
-				3..=4 => reader.ask(ASKS[rng.below(ASKS.len() as u64) as usize], true),
-				5 => reader.ask(ASKS[rng.below(ASKS.len() as u64) as usize], false),
+				3 => reader.ask(ASKS[rng.below(ASKS.len() as u64) as usize], true),
+				4..=5 => reader.ask(ASKS[rng.below(ASKS.len() as u64) as usize], false),
 				6 => {
 					if let Poll::Ready(Some(_)) = node.poll_deadline(None, &kio::Waiter::noop()) {
 						expire(&node, &clock);
@@ -1524,6 +1672,11 @@ fn a_reshaped_reader_holds_what_a_fresh_one_is_told() {
 				continue;
 			}
 			reader.read(usize::MAX);
+			let unheard: Vec<_> = reader.dropped.intersection(&ended).collect();
+			assert!(
+				unheard.is_empty(),
+				"seed {seed}, step {step}: never heard {unheard:?} end"
+			);
 			let mut fresh = Holder::new(&node, 2);
 			let asks: Vec<&str> = reader.asks.iter().map(Path::as_str).collect();
 			fresh.ask(&asks, false);
@@ -1531,6 +1684,32 @@ fn a_reshaped_reader_holds_what_a_fresh_one_is_told() {
 			assert_eq!(reader.held, fresh.held, "seed {seed}, step {step}: asking for {asks:?}");
 		}
 	}
+}
+
+/// A reader blocked partway through what an edit has it told again hears what ends meanwhile,
+/// though the end coalesces with the start it was yet to read.
+#[test]
+fn a_blocked_reader_hears_what_ends_before_it_is_read_again() {
+	let (node, _) = node();
+	let casts: Vec<Broadcast> = (0..super::outbox::RAW).map(|at| cast(&format!("live/{at}"))).collect();
+	for broadcast in &casts {
+		node.own(Filing::default(), broadcast.clone(), live(0));
+	}
+	let mut reader = Holder::new(&node, 1);
+	reader.ask(&["live"], false);
+	reader.read(usize::MAX);
+	assert_eq!(reader.held.len(), casts.len());
+
+	reader.ask(&[""], false);
+	// The marker, and the first claim behind it.
+	reader.read(2);
+	assert_eq!((reader.held.len(), reader.dropped.len()), (1, casts.len() - 1));
+	let last = reader.dropped.last().expect("dropped").clone();
+	node.own(Filing::default(), last.clone(), Change::Ended);
+	reader.read(usize::MAX);
+	assert!(reader.dropped.is_empty(), "never heard of {:?}", reader.dropped);
+	assert!(!reader.held.contains_key(&last));
+	assert_eq!(reader.held.len(), casts.len() - 1);
 }
 
 /// A reshape's changes stay between its marker and its SYNCED: behind everything an edit before

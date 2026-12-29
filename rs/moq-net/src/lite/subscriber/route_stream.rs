@@ -305,6 +305,7 @@ impl RouteStream {
 				// It gives this node nothing.
 				local: false,
 				view_local: self.publish.origin.local_view(),
+				reach: true,
 				// This origin asks the peer for nothing.
 				role: relay::Role::Scoped(Vec::new()),
 			};

@@ -1,0 +1,249 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Places
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, at_set_other, at_set_same, same_or_not, with_last
+from Rattle.live_datagrams.crate.needs use
+    impl-Datagram-release-returns-goal,
+    impl-LiveDatagrams-at-returns-clause-none-goal,
+    impl-LiveDatagrams-at-returns-clause-some-goal,
+    impl-LiveDatagrams-close-returns-clause-frees-goal,
+    impl-LiveDatagrams-publish-returns-goal,
+    impl-LiveDatagrams-publish-returns-in-Err-clause-frees-goal,
+    impl-LiveDatagrams-put-invariant_of-self-2-goal,
+    impl-LiveDatagrams-put-invariant_of-self-goal,
+    impl-LiveDatagrams-put-replace-old-requires-goal,
+    impl-LiveDatagrams-put-returns-clause-frees-goal,
+    impl-LiveDatagrams-put-returns-goal,
+    impl-LiveDatagrams-put-returns-then-len-mask-clause-frees-goal,
+    impl-LiveDatagrams-put-returns-then-len-mask-goal,
+    release-returns-else-piece-goal,
+    release_all-slots-init-goal,
+    release_all-slots-preserved-goal
+from Rattle.live_datagrams.crate.proofs.Places use
+    masked, number_is, place_fits, placed_pushed, placed_set, replaced_oldest, same_swapped, slots_pushed
+from Rattle.live_datagrams.specs use Filled, HasSlot, IsMask, Placed, len_of, pieces, slots_pieces, track_pieces
+from Rattle.live_datagrams.types use LiveDatagrams, Slot
+use Rattle.live_datagrams.types as types
+from Rattle.live_track.specs use Frees, Lets, of_option
+from Rattle.live_track.specs.Lemmas.Accounting use
+    Same, frees_after, frees_then, lets_back, lets_front, lets_not, lets_same, lets_still, lets_then, lets_under, same, same_is, same_join, same_then, within_front
+from Rattle.live_track.specs.Pieces use Pieces
+from Rattle.slab_store.types use store-StreamSlab
+from Prim.Native.Nat use bit_and, ◌%◌
+from Rattle.core.specs.Sequences.Slice use Gets
+from native.Nat use mod-lt
+from RattleGenerated.Prelude use List, Ok, Some, None, [], inl, inr, length, refl, take, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌, ℕ
+from native.List use get_elem?, length-append, length-set, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ---- Pieces
+
+pub release-returns-else-piece {𝓁} : release-returns-else-piece-goal {𝓁}
+release-returns-else-piece known =
+    lets_still known.args.store.old.slabs known.args.store.new.slabs (of_option known.args.piece) []
+      (ap (λ (store : store-StreamSlab). store.slabs) known.end-store) (sym (ap of_option known.in-None.is))
+
+pub impl-Datagram-release-returns {𝓁} : impl-Datagram-release-returns-goal {𝓁}
+impl-Datagram-release-returns known =
+    frees_then known.args.store.old.slabs known.borrow-release.new.slabs known.args.store.new.slabs (of_option known.args.self.payload)
+      (of_option known.args.self.ext) known.release.ensures.value known.release-2.ensures.value
+
+pub release_all-slots-init {𝓁} : release_all-slots-init-goal {𝓁}
+release_all-slots-init known = lets_not known.args.store.old.slabs (slots_pieces known.args.slots)
+
+pub release_all-slots-preserved {𝓁} : release_all-slots-preserved-goal {𝓁}
+release_all-slots-preserved known =
+    let start = known.args.store.old.slabs in
+    let before = known.slots.store.slabs in
+    let after = known.borrow-release.new.slabs in
+    let all_ = slots_pieces known.args.slots in
+    let whole = known.slots.slots in
+    let last = known.in-Some.field-0 in
+    let front = known.borrow-pop.new in
+    let is : whole ≡ front ++ [ last ] =
+      with_last whole (length whole - 1) omega (sym known.pop.ensures.last ∙ known.in-Some.is) ∙ ap (λ all. all ++ [ last ]) (sym known.pop.ensures.rest) in
+    lets_then start before after all_ (slots_pieces front ++ pieces last.datagram) (slots_pieces front) (within_front (slots_pieces front) (pieces last.datagram))
+      (subst (Lets start all_ before) (ap slots_pieces is ∙ slots_pushed front last) known.slots.invariant)
+      (lets_back before after (pieces last.datagram) (slots_pieces front) known.release.ensures.value)
+
+-- ---- `put`
+
+pub impl-LiveDatagrams-put-invariant_of-self {𝓁} : impl-LiveDatagrams-put-invariant_of-self-goal {𝓁}
+impl-LiveDatagrams-put-invariant_of-self known =
+    let old = known.args.self.old in
+    let own = known.ranges.self-invariant in
+    let is = known.push.ensures.value in
+    let room = known.if-len-mask.is in
+    let len = known.len.ensures.value in
+    let long : length known.borrow-push.new ≡ length old.slots + 1 = ap length is ∙ length-append old.slots [ known.args.slot ] in
+    let all : length old.slots ≡ old.next = elim own.filled.2 [
+      | inl all ↦ all
+      | inr (inl full) ↦ absurd (omega (full, room, len))
+      | inr (inr none) ↦ absurd (grind (none.1, known.requires.live))
+      ] in
+    record {
+      power = own.power;
+      placed = subst (Placed old.mask (old.next + 1)) (sym is)
+        (placed_pushed old.mask old.next old.slots known.args.slot own.placed all (omega (all, room, len)) known.requires.number);
+      filled = (omega (long, own.filled.0), omega (long, room, len), inl (omega (long, all)));
+    }
+
+pub impl-LiveDatagrams-put-returns-then-len-mask {𝓁} : impl-LiveDatagrams-put-returns-then-len-mask-goal {𝓁}
+impl-LiveDatagrams-put-returns-then-len-mask known =
+    let old = known.args.self.old in
+    let slots = ap (λ (it : LiveDatagrams). it.slots) known.end-self ∙ known.push.ensures.value in
+    let next = ap (λ (it : LiveDatagrams). it.next) known.end-self in
+    record {
+      next = next;
+      is_in = (length old.slots, ap (λ all. get_elem? all (length old.slots)) slots ∙ at_end old.slots known.args.slot);
+      keeps = λ it has. inl (has.0, ap (λ all. get_elem? all has.0) slots
+        ∙ at_front old.slots [ known.args.slot ] has.0 (at_bound old.slots has.0 has.1) ∙ has.1);
+      first = omega (next, ap length slots, length-append old.slots [ known.args.slot ]);
+      life = ap (λ (it : LiveDatagrams). it.life) known.end-self;
+      waiters = ap (λ (it : LiveDatagrams). it.waiters) known.end-self;
+      ext = ap (λ (it : LiveDatagrams). it.ext) known.end-self;
+    }
+
+pub impl-LiveDatagrams-put-returns-then-len-mask-clause-frees {𝓁} : impl-LiveDatagrams-put-returns-then-len-mask-clause-frees-goal {𝓁}
+impl-LiveDatagrams-put-returns-then-len-mask-clause-frees known =
+    let old = known.args.self.old in
+    let own = of_option old.ext in
+    lets_still known.args.store.old.slabs known.args.store.new.slabs (track_pieces old ++ pieces known.args.slot.datagram) (track_pieces known.args.self.new)
+      (ap (λ (store : store-StreamSlab). store.slabs) known.end-store)
+      (ap track_pieces known.end-self ∙ ap (λ all. own ++ slots_pieces all) known.push.ensures.value
+        ∙ ap (λ all. own ++ all) (slots_pushed old.slots known.args.slot) ∙ sym (append_assoc own (slots_pieces old.slots) (pieces known.args.slot.datagram)))
+
+is_full : (track : LiveDatagrams)
+    → (length track.slots ≤ track.next) × (length track.slots ≤ track.mask + 1) × Filled track.mask track.next track.life track.slots
+    → track.life ≡ types.Life.Live → track.mask < length track.slots → length track.slots ≡ track.mask + 1
+is_full track filled live more = omega (filled.1, more)
+
+-- Where the next one goes.
+put_at : (track : LiveDatagrams) (at : ℕ) (slot : Slot) (new : List Slot) → IsMask track.mask → at ≡ bit_and track.next track.mask
+    → new ≡ set track.slots at slot → new ≡ set track.slots (track.next % (track.mask + 1)) slot
+put_at track at slot new power at_is is = is ∙ ap (λ n. set track.slots n slot) (at_is ∙ masked track.mask track.next power)
+
+pub impl-LiveDatagrams-put-replace-old-requires {𝓁} : impl-LiveDatagrams-put-replace-old-requires-goal {𝓁}
+impl-LiveDatagrams-put-replace-old-requires known =
+    let old = known.args.self.old in
+    let own = known.ranges.self-invariant in
+    let full = is_full old own.filled known.requires.live (omega (known.if-len-mask.is, known.len.ensures.value)) in
+    omega (known.at.is, masked old.mask old.next own.power, mod-lt old.next {m = old.mask + 1} omega, full)
+
+pub impl-LiveDatagrams-put-returns {𝓁} : impl-LiveDatagrams-put-returns-goal {𝓁}
+impl-LiveDatagrams-put-returns known =
+    let old = known.args.self.old in
+    let own = known.ranges.self-invariant in
+    let at = known.at.result in
+    let slot = known.args.slot in
+    let full = is_full old own.filled known.requires.live (omega (known.if-len-mask.is, known.len.ensures.value)) in
+    let slots = ap (λ (it : LiveDatagrams). it.slots) known.end-self ∙ known.replace-old.ensures.new in
+    let next = ap (λ (it : LiveDatagrams). it.next) known.end-self in
+    let long : length known.args.self.new.slots ≡ length old.slots = ap length slots ∙ length-set old.slots at slot in
+    let place = known.at.is ∙ masked old.mask old.next own.power in
+    record {
+      next = next;
+      is_in = (at, ap (λ all. get_elem? all at) slots ∙ at_set_same old.slots at slot (at_bound old.slots at known.replace-old.ensures.old));
+      keeps = λ it has. elim (same_or_not has.0 at) [
+        | inl same ↦
+          inr (omega (replaced_oldest old.mask old.next old.slots it own.placed full (ap (get_elem? old.slots) (sym (same ∙ place)) ∙ has.1), long, next, full))
+        | inr other ↦ inl (has.0, ap (λ all. get_elem? all has.0) slots ∙ at_set_other old.slots at has.0 slot other ∙ has.1)
+        ];
+      first = omega (next, long);
+      life = ap (λ (it : LiveDatagrams). it.life) known.end-self;
+      waiters = ap (λ (it : LiveDatagrams). it.waiters) known.end-self;
+      ext = ap (λ (it : LiveDatagrams). it.ext) known.end-self;
+    }
+
+pub impl-LiveDatagrams-put-returns-clause-frees {𝓁} : impl-LiveDatagrams-put-returns-clause-frees-goal {𝓁}
+impl-LiveDatagrams-put-returns-clause-frees known =
+    let old = known.args.self.old in
+    let start = known.args.store.old.slabs in
+    let end_ = known.args.store.new.slabs in
+    let own = of_option old.ext in
+    let slot = known.args.slot in
+    let gone = known.replace-old.result in
+    let after = set old.slots known.at.result slot in
+    let is : track_pieces known.args.self.new ≡ own ++ slots_pieces after =
+      ap track_pieces known.end-self ∙ ap (λ all. own ++ slots_pieces all) known.replace-old.ensures.new in
+    let swap = same_swapped known.at.result old.slots gone slot known.replace-old.ensures.old in
+    let before : Same (track_pieces old ++ pieces slot.datagram) (own ++ (pieces gone.datagram ++ slots_pieces after)) =
+      same_then _ _ _ (same_is _ _ (append_assoc own (slots_pieces old.slots) (pieces slot.datagram))) (same_join own own _ _ (same own) swap) in
+    subst (Lets start (track_pieces old ++ pieces slot.datagram) end_) (sym is)
+      (lets_same start end_ _ _ (own ++ slots_pieces after) (own ++ slots_pieces after) before (same (own ++ slots_pieces after))
+        (lets_under start end_ own (pieces gone.datagram ++ slots_pieces after) (slots_pieces after)
+          (lets_front start end_ (pieces gone.datagram) (slots_pieces after) known.release.ensures.value)))
+
+pub impl-LiveDatagrams-put-invariant_of-self-2 {𝓁} : impl-LiveDatagrams-put-invariant_of-self-2-goal {𝓁}
+impl-LiveDatagrams-put-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    let own = known.ranges.self-invariant in
+    let full = is_full known.args.self.old own.filled known.requires.live (omega (known.if-len-mask.is, known.len.ensures.value)) in
+    let is = put_at known.args.self.old known.at.result known.args.slot known.borrow-replace.new own.power known.at.is known.replace-old.ensures.new in
+    let long : length known.borrow-replace.new ≡ length old.slots = ap length is ∙ length-set old.slots (old.next % (old.mask + 1)) known.args.slot in
+    record {
+      power = own.power;
+      placed = subst (Placed old.mask (old.next + 1)) (sym is)
+        (placed_set old.mask old.next old.slots known.args.slot own.placed full known.requires.number);
+      filled = (omega (long, own.filled.0), omega (long, own.filled.1), inr (inl (long ∙ full)));
+    }
+
+-- ---- `publish`
+
+pub impl-LiveDatagrams-publish-returns-in-Err-clause-frees {𝓁} : impl-LiveDatagrams-publish-returns-in-Err-clause-frees-goal {𝓁}
+impl-LiveDatagrams-publish-returns-in-Err-clause-frees known =
+    let old = track_pieces known.args.self.old in
+    subst (λ track. Lets known.args.store.old.slabs (old ++ pieces known.args.datagram) known.args.store.new.slabs (track_pieces track)) (sym known.end-self)
+      (lets_back known.args.store.old.slabs known.args.store.new.slabs (pieces known.args.datagram) old known.release.ensures.value)
+
+pub impl-LiveDatagrams-publish-returns {𝓁} : impl-LiveDatagrams-publish-returns-goal {𝓁}
+impl-LiveDatagrams-publish-returns known =
+    let did = known.put.ensures.value in
+    let slots = ap (λ (it : LiveDatagrams). it.slots) known.end-self in
+    let next = ap (λ (it : LiveDatagrams). it.next) known.end-self in
+    record {
+      number = refl;
+      next = next ∙ did.next;
+      small = (known.takes.ensures.value known.in-Ok.is).2;
+      is_in = (_, (did.is_in.0, ap (λ all. get_elem? all did.is_in.0) slots ∙ did.is_in.1), refl, refl);
+      keeps = λ it has. elim (did.keeps it has) [
+        | inl kept ↦ inl (kept.0, ap (λ all. get_elem? all kept.0) slots ∙ kept.1)
+        | inr gone ↦ inr (omega (gone, next, ap length slots))
+        ];
+    }
+
+-- ---- `close`, `at`
+
+pub impl-LiveDatagrams-close-returns-clause-frees {𝓁} : impl-LiveDatagrams-close-returns-clause-frees-goal {𝓁}
+impl-LiveDatagrams-close-returns-clause-frees known =
+    let old = known.args.self.old in
+    let start = known.args.store.old.slabs in
+    let middle = known.borrow-release_all.new.slabs in
+    let end_ = known.args.store.new.slabs in
+    frees_after start middle end_ (of_option old.ext) (slots_pieces old.slots)
+      (subst (λ slots. Frees start (slots_pieces slots) middle) known.replace.ensures.value known.release_all.ensures.value)
+      (subst (λ ext. Frees middle (of_option ext) end_) known.take.ensures.value known.release.ensures.value)
+
+pub impl-LiveDatagrams-at-returns-clause-some {𝓁} : impl-LiveDatagrams-at-returns-clause-some-goal {𝓁}
+impl-LiveDatagrams-at-returns-clause-some known it is =
+    let track = known.args.self.now in
+    let own = known.ranges.self-invariant in
+    let place = masked track.mask known.args.seq own.power in
+    let got = subst (Gets _ _) is known.get.ensures.value in
+    let kept : track.next ≤ known.args.seq + length track.slots = omega (known.if-seq-first.is, known.first.ensures.value) in
+    let has = ap (λ all. get_elem? all (bit_and known.args.seq track.mask)) (sym known.deref.ensures.value) ∙ got.1 in
+    ((_, has), number_is track.mask track.next known.args.seq track.slots it.now own.placed own.filled.1
+      (ap (get_elem? track.slots) (sym place) ∙ has) known.if-seq-next.is kept)
+
+pub impl-LiveDatagrams-at-returns-clause-none {𝓁} : impl-LiveDatagrams-at-returns-clause-none-goal {𝓁}
+impl-LiveDatagrams-at-returns-clause-none known is =
+    let track = known.args.self.now in
+    let own = known.ranges.self-invariant in
+    let kept : track.next ≤ known.args.seq + length track.slots = omega (known.if-seq-first.is, known.first.ensures.value) in
+    let fits = place_fits track.mask track.next known.args.seq track.life track.slots own.filled.2 own.filled.0 own.filled.1 known.if-seq-next.is kept in
+    let long = ap length known.deref.ensures.value in
+    absurd (subst (Gets _ _) is known.get.ensures.value (omega (fits, long, masked track.mask known.args.seq own.power)))

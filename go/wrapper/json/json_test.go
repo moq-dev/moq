@@ -41,16 +41,6 @@ func publishTrack(t *testing.T, broadcast *moq.BroadcastProducer, name string) *
 	return track
 }
 
-// subscribeTrack subscribes to a raw track for a JSON consumer to take over.
-func subscribeTrack(ctx context.Context, t *testing.T, consumer *moq.BroadcastConsumer, name string) *moq.TrackConsumer {
-	t.Helper()
-	track, err := consumer.SubscribeTrack(ctx, name, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return track
-}
-
 func TestTracks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
@@ -105,7 +95,7 @@ func TestTracks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	streamConsumer, err := moqjson.NewStreamConsumer(subscribeTrack(ctx, t, consumer, "events"))
+	streamConsumer, err := moqjson.NewStreamConsumer(consumer, "events", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +135,7 @@ func TestWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	windowConsumer, err := moqjson.NewWindowConsumer(subscribeTrack(ctx, t, consumer, "log"))
+	windowConsumer, err := moqjson.NewWindowConsumer(consumer, "log", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +240,7 @@ func TestDemand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	streamConsumer, err := moqjson.NewStreamConsumer(subscribeTrack(ctx, t, consumer, "events"))
+	streamConsumer, err := moqjson.NewStreamConsumer(consumer, "events", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,15 +281,12 @@ func TestCloseServesALateReader(t *testing.T) {
 	}
 	defer dynamic.Cancel()
 
-	// The subscribe completes once the request it makes is answered.
-	subscribed := make(chan *moq.TrackConsumer, 1)
-	go func() {
-		track, err := consumer.SubscribeTrack(ctx, "events", nil)
-		if err != nil {
-			t.Error(err)
-		}
-		subscribed <- track
-	}()
+	// The consumer subscribes itself, which makes the request.
+	late, err := moqjson.NewStreamConsumer(consumer, "events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer late.Cancel()
 	request, err := dynamic.RequestedTrack(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -313,15 +300,6 @@ func TestCloseServesALateReader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader := <-subscribed
-	if reader == nil {
-		t.FailNow()
-	}
-	late, err := moqjson.NewStreamConsumer(reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer late.Cancel()
 	stream.Close()
 
 	if request, err = dynamic.RequestedTrack(ctx); err != nil {

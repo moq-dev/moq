@@ -745,7 +745,7 @@ async fn settle(player: tokio::task::JoinHandle<()>, recorder: &Recorder) {
 			| Event::Utterance(_)
 			| Event::Played(_)
 			| Event::Online(_)
-			| Event::Offline
+			| Event::Offline { .. }
 			| Event::Failure(_)
 			| Event::Catalog(_)
 			| Event::Rendition { .. }

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Relay::builder` takes listening sockets the embedder bound, in place of binding the configured addresses: `with_quic_socket`, `with_quic_worker_sockets` (Linux, one per tokio or `io_uring` worker), `with_cluster_socket`, `with_tcp_socket`, `with_unix_socket`, `with_http_socket`, `with_https_socket`, and `with_internal_socket`.
+
 ## [0.22.7](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.6...moq-relay-v0.22.7) - 2026-12-26
 
 ### Added

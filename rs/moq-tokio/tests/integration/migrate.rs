@@ -82,9 +82,11 @@ async fn connect(
 	}
 	config.goaway.handover = Some(HANDOVER.into());
 	// Healthy well before the GOAWAY, so the replacement dials without a backoff.
-	config.backoff.healthy = Some(Duration::from_millis(100).into());
-	let connecting = config
-		.init(Default::default())
+	let mut client = moq_tokio::client::Config::default();
+	client.connect = config;
+	client.healthy = Some(Duration::from_millis(100));
+	let connecting = client
+		.init()
 		.expect("init client")
 		.with_publisher(origin)
 		.with_subscriber(origin.clone())

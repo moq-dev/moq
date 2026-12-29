@@ -18,7 +18,7 @@ name = "moq_ffi"
 crate-type = ["staticlib", "cdylib"]
 
 [features]
-# The faster OpenH264 software H.264 fallback (vendored C++) for video. Off for
+# The OpenH264 software H.264 encoder (vendored C++) for video. Off for
 # development and linting; `cargo build-ffi` (.cargo/config.toml), maturin, and
 # CI's tests turn it on. Automatic selection reaches it only when no hardware
 # codec opens, and the Apple simulators have no hardware encoder, so every
@@ -37,7 +37,7 @@ moq-audio = { workspace = true }
 moq-json = { workspace = true }
 moq-mux = { workspace = true }
 moq-net = { workspace = true }
-moq-tokio = { workspace = true }
+moq-tokio = { workspace = true, features = ["http-cert"] }
 # The hardware codecs back on: the workspace turns moq-video's defaults off for
 # `capture` (device code the bindings don't expose), and the codecs are
 # collateral rather than the goal. Each costs nothing off its own platform:
@@ -65,7 +65,7 @@ jni = { workspace = true }
 kio = { path = "../kio", features = ["manual"] }
 moq-shaper = { path = "../moq-shaper" }
 # A peer without MoQ Solicit.
-moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test-support"] }
+moq-tokio = { path = "../moq-tokio", default-features = false, features = ["_test"] }
 # The video tests encode with OpenH264, the one encoder a GPU-less host has, so
 # they turn it on without the `openh264` feature.
 moq-video = { path = "../moq-video", features = ["openh264"] }

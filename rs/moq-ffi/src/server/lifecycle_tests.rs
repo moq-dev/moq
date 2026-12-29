@@ -8,22 +8,23 @@ fn accept_on_a_foreign_thread() {
 		.name("foreign-session".into())
 		.stack_size(512 * 1024)
 		.spawn(|| {
-			let server = MoqServer::new(MoqServerConfig {
+			let server = pollster::block_on(MoqServer::listen(MoqServerConfig {
 				bind: Some("127.0.0.1:0".into()),
 				versions: vec!["moq-lite-07".into()],
-				tls: MoqServerTls {
-					generate: vec!["localhost".into()],
-					..Default::default()
+				tls: MoqServerTls::Generate {
+					hostnames: vec!["localhost".into()],
 				},
-				..Default::default()
-			})
+				quic: Default::default(),
+				origins: Default::default(),
+				implementation: None,
+			}))
 			.unwrap();
-			let addr = pollster::block_on(server.listen()).unwrap();
+			let addr = server.local_addr();
 			let client = crate::session::MoqClient::new(crate::session::MoqClientConfig {
 				bind: Some("127.0.0.1:0".into()),
 				versions: vec!["moq-lite-07".into()],
 				tls: crate::session::MoqClientTls {
-					insecure: true,
+					trust: crate::session::MoqClientTrust::Insecure,
 					..Default::default()
 				},
 				..Default::default()
@@ -31,7 +32,7 @@ fn accept_on_a_foreign_thread() {
 			.unwrap();
 			let connect = crate::ffi::runtime().spawn(async move { client.connect(format!("https://{addr}")).await });
 			let request = pollster::block_on(server.accept()).unwrap().unwrap();
-			let peer = pollster::block_on(request.accept(None, None)).unwrap();
+			let peer = pollster::block_on(request.accept(MoqSessionOrigins::default())).unwrap();
 			let session = pollster::block_on(connect).unwrap().unwrap();
 			let everything = crate::auth::MoqGrant {
 				publish: vec!["".into()],

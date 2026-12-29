@@ -12,7 +12,7 @@ async fn http_error_redacts_url() {
 	let url: Url = format!("http://user:pass@{address}/whep/test?jwt=secret")
 		.parse()
 		.expect("WHEP URL");
-	let client = Client::new().unwrap();
+	let client = Client::new(Default::default()).unwrap();
 	let bearer = Bearer::new("canary").unwrap();
 	let results = [
 		pull(&client, url.clone()).await,
@@ -46,16 +46,15 @@ fn bearer_token_is_validated_and_never_printed() {
 		"canary\u{e9}",
 	];
 	for token in refused {
-		let err = PublishOptions::default().with_bearer_token(token).unwrap_err();
+		let err = Bearer::new(token).unwrap_err();
 		assert!(matches!(err, Error::InvalidBearerToken), "{token:?}: {err:?}");
 		assert_eq!(format!("{err} {err:?}"), "invalid bearer token InvalidBearerToken");
 	}
 
-	let options = PublishOptions::default().with_bearer_token("canary-._~+/=").unwrap();
-	let bearer = options.bearer.as_ref().unwrap();
+	let bearer = Bearer::new("canary-._~+/=").unwrap();
 	assert_eq!(bearer.0, "Bearer canary-._~+/=");
 	assert!(bearer.0.is_sensitive());
-	let printed = format!("{options:?} {options:#?}");
+	let printed = format!("{bearer:?} {bearer:#?}");
 	assert!(printed.contains("redacted") && !printed.contains("canary"), "{printed}");
 }
 
@@ -80,14 +79,14 @@ fn connected_logs_only_origin() {
 async fn pull(client: &Client, url: Url) -> crate::Result<()> {
 	let origin = moq_tokio::origin::spawn();
 	client
-		.pull_ingest(Pull::new(url, &origin, moq_net::Path::from_static("output")))
+		.pull(Pull::new(url, &origin, moq_net::Path::from_static("output")))
 		.await
 }
 
 #[tokio::test]
 async fn dial_policy_refuses_before_http() {
 	kio::clock::host_time();
-	let client = Client::with_config(Config {
+	let client = Client::new(Config {
 		policy: DialPolicy::public(),
 	})
 	.unwrap();

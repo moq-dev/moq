@@ -8,7 +8,7 @@ import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import { Broadcast } from "../broadcast.ts";
+import { Broadcast, type OnDemand } from "../broadcast.ts";
 import { serveCatalog } from "../catalog.ts";
 import { Slot } from "../publication.ts";
 import { type Config, Encoder } from "./encoder.ts";
@@ -96,6 +96,7 @@ test("encoding tracks encoder config in its child effect", async () => {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: new Signal<Moq.Track.Producer | undefined>(track),
 		join: new Signal(undefined),
 		close: () => {
@@ -103,7 +104,11 @@ test("encoding tracks encoder config in its child effect", async () => {
 			track.close();
 		},
 	};
-	const broadcast = { video: () => rendition, out: { join: new Signal(undefined) } };
+	const broadcast = {
+		video: () => rendition,
+		in: { bandwidth: new Signal(undefined) },
+		out: { join: new Signal(undefined) },
+	};
 	const capture = {
 		in: { source: new Signal(undefined) },
 		out: {
@@ -140,6 +145,7 @@ test("an on-demand gap marks a discontinuity and leaves the broadcast-owned trac
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: live,
 		join: new Signal(undefined),
 		close: () => {
@@ -156,7 +162,11 @@ test("an on-demand gap marks a discontinuity and leaves the broadcast-owned trac
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+		broadcast: {
+			video: () => rendition,
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		} as never,
 		capture: capture as never,
 	});
 
@@ -188,83 +198,91 @@ test("an on-demand gap marks a discontinuity and leaves the broadcast-owned trac
 // with it the catalog entry) and re-probed the hardware for a codec. A subscriber returning during
 // that window got a VideoEncoder that was never configured, so every captured frame was dropped.
 // https://github.com/moq-dev/moq/issues/2635
-test("a bandwidth estimate updates the bitrate without blanking the config or re-probing", async () => {
-	using _videoEncoder = installFakeVideoEncoder();
+test.each(["encoder", "broadcast"])(
+	"a bandwidth estimate from the %s updates the bitrate without blanking the config or re-probing",
+	async (from) => {
+		using _videoEncoder = installFakeVideoEncoder();
 
-	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
-	const sub = track.subscribe();
-	const rendition = {
-		slot: new Signal(undefined),
-		config: new Signal(undefined),
-		stats: new Signal(undefined),
-		track: new Signal<Moq.Track.Producer | undefined>(track),
-		join: new Signal(undefined),
-		close: () => {
-			track.finish();
-			track.close();
-		},
-	};
-	const capture = {
-		in: {
-			source: new Signal({
-				getSettings: () => ({ frameRate: 30 }),
-				getConstraints: () => ({}),
-			} as never),
-		},
-		out: {
-			display: new Signal({ width: 640, height: 480 }),
-			frames: new Signal(undefined),
-		},
-	};
-	const estimate = new Signal<number | undefined>(10_000_000);
-	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
+		const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
+		const sub = track.subscribe();
+		const rendition = {
+			slot: new Signal(undefined),
+			config: new Signal(undefined),
+			stats: new Signal(undefined),
+			failure: new Signal(undefined),
+			track: new Signal<Moq.Track.Producer | undefined>(track),
+			join: new Signal(undefined),
+			close: () => {
+				track.finish();
+				track.close();
+			},
+		};
+		const capture = {
+			in: {
+				source: new Signal({
+					getSettings: () => ({ frameRate: 30 }),
+					getConstraints: () => ({}),
+				} as never),
+			},
+			out: {
+				display: new Signal({ width: 640, height: 480 }),
+				frames: new Signal(undefined),
+			},
+		};
+		const estimate = new Signal<number | undefined>(10_000_000);
+		const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 
-	const encoder = new Encoder("video", {
-		enabled: true,
-		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
-		capture: capture as never,
-		bandwidth,
-	});
+		const encoder = new Encoder("video", {
+			enabled: true,
+			broadcast: {
+				video: () => rendition,
+				in: { bandwidth: new Signal(from === "broadcast" ? bandwidth : undefined) },
+				out: { join: new Signal(undefined) },
+			} as never,
+			capture: capture as never,
+			bandwidth: from === "encoder" ? bandwidth : undefined,
+		});
 
-	try {
-		await settle();
+		try {
+			await settle();
 
-		const resolved = encoder.out.resolved.peek();
-		expect(resolved).toBeDefined();
-		expect(encoder.out.catalog.peek()).toBeDefined();
-
-		const probes = FakeVideoEncoder.probes;
-		expect(probes).toBeGreaterThan(0);
-
-		// A poll lands with an estimate low enough to cap the bitrate. The grant
-		// is the whole estimate: the 10% headroom was the old stand-in for audio.
-		estimate.set(200_000);
-		await settle();
-
-		// The cap applied, and nothing went blank on the way there.
-		expect(encoder.out.resolved.peek()?.bitrate).toBe(200_000);
-		expect(encoder.out.resolved.peek()?.codec).toBe(resolved?.codec);
-		expect(encoder.out.catalog.peek()).toBeDefined();
-
-		// The codec doesn't depend on bandwidth, so the hardware is not asked again.
-		expect(FakeVideoEncoder.probes).toBe(probes);
-
-		// Repeated samples, as the 100ms poll delivers. The config stays live throughout.
-		for (let i = 0; i < 20; i++) {
-			estimate.set(1_000_000 + i * 13_000);
-			await Promise.resolve();
-			await Promise.resolve();
-			expect(encoder.out.resolved.peek()).toBeDefined();
+			const resolved = encoder.out.resolved.peek();
+			expect(resolved).toBeDefined();
 			expect(encoder.out.catalog.peek()).toBeDefined();
-		}
 
-		expect(FakeVideoEncoder.probes).toBe(probes);
-	} finally {
-		encoder.close();
-		bandwidth.close();
-		sub.close();
-	}
-});
+			const probes = FakeVideoEncoder.probes;
+			expect(probes).toBeGreaterThan(0);
+
+			// A poll lands with an estimate low enough to cap the bitrate. The grant
+			// is the whole estimate: the 10% headroom was the old stand-in for audio.
+			estimate.set(200_000);
+			await settle();
+
+			// The cap applied, and nothing went blank on the way there.
+			expect(encoder.out.resolved.peek()?.bitrate).toBe(200_000);
+			expect(encoder.out.resolved.peek()?.codec).toBe(resolved?.codec);
+			expect(encoder.out.catalog.peek()).toBeDefined();
+
+			// The codec doesn't depend on bandwidth, so the hardware is not asked again.
+			expect(FakeVideoEncoder.probes).toBe(probes);
+
+			// Repeated samples, as the 100ms poll delivers. The config stays live throughout.
+			for (let i = 0; i < 20; i++) {
+				estimate.set(1_000_000 + i * 13_000);
+				await Promise.resolve();
+				await Promise.resolve();
+				expect(encoder.out.resolved.peek()).toBeDefined();
+				expect(encoder.out.catalog.peek()).toBeDefined();
+			}
+
+			expect(FakeVideoEncoder.probes).toBe(probes);
+		} finally {
+			encoder.close();
+			bandwidth.close();
+			sub.close();
+		}
+	},
+);
 
 // The encoder runs constant quality under the cap only where the browser honors a per-frame
 // quantizer; one that accepts the mode and ignores the value, as Firefox does, or refuses it, as
@@ -289,6 +307,7 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 			slot: new Signal(undefined),
 			config: new Signal(undefined),
 			stats: new Signal(undefined),
+			failure: new Signal(undefined),
 			track: new Signal<Moq.Track.Producer | undefined>(track),
 			join: new Signal(undefined),
 			close: () => track.close(),
@@ -301,7 +320,11 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 		const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 		const encoder = new Encoder("video", {
 			enabled: true,
-			broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+			broadcast: {
+				video: () => rendition,
+				in: { bandwidth: new Signal(undefined) },
+				out: { join: new Signal(undefined) },
+			} as never,
 			capture: capture as never,
 			bandwidth,
 		});
@@ -423,6 +446,7 @@ async function constantMode() {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: new Signal<Moq.Track.Producer | undefined>(track),
 		join: new Signal(undefined),
 		close: () => track.close(),
@@ -431,7 +455,11 @@ async function constantMode() {
 	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 	const display = new Signal<{ width: number; height: number } | undefined>({ width: 640, height: 480 });
 	const encoder = new Encoder("video", {
-		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+		broadcast: {
+			video: () => rendition,
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		} as never,
 		capture: {
 			in: { source: new Signal({ getSettings: () => ({ frameRate: 30 }), getConstraints: () => ({}) }) },
 			out: { display, frames: new Signal(fanout) },
@@ -677,6 +705,7 @@ test("every published config fits a probe for its own codec", async () => {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: new Signal<Moq.Track.Producer | undefined>(track),
 		join: new Signal(undefined),
 		close: () => {
@@ -701,7 +730,11 @@ test("every published config fits a probe for its own codec", async () => {
 
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+		broadcast: {
+			video: () => rendition,
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		} as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -1455,6 +1488,7 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: new Signal<Moq.Track.Producer | undefined>(track),
 		join: new Signal(undefined),
 		close: () => {
@@ -1470,7 +1504,11 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 	const enabled = new Signal(true);
 	const encoder = new Encoder("video", {
 		enabled,
-		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+		broadcast: {
+			video: () => rendition,
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		} as never,
 		capture: capture as never,
 	});
 
@@ -1624,6 +1662,7 @@ test("the probe encodes with the frame rate and bitrate ceiling", async () => {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: new Signal<Moq.Track.Producer | undefined>(track),
 		join: new Signal(undefined),
 		close: () => {
@@ -1639,7 +1678,11 @@ test("the probe encodes with the frame rate and bitrate ceiling", async () => {
 	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+		broadcast: {
+			video: () => rendition,
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		} as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -1829,12 +1872,14 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 			slot: new Signal(undefined),
 			config: new Signal(undefined),
 			stats: new Signal(undefined),
+			failure: new Signal(undefined),
 			track: new Signal(track),
 			join: new Signal(undefined),
 			close: () => {},
 		};
 		const broadcast = new Signal<Broadcast | undefined>({
 			video: () => rendition,
+			in: { bandwidth: new Signal(undefined) },
 			out: { join: new Signal(undefined) },
 		} as never);
 		const encoder = new Encoder("video", {
@@ -1969,7 +2014,7 @@ for (const [name, order] of [
 for (const stop of ["close", "demand gap"] as const) {
 	test(`a ${stop} with a frame still in the codec ends the group at the last one written`, async () => {
 		using recording = await installRecording();
-		const onDemand = new Signal<"all" | "retain">("retain");
+		const onDemand = new Signal<OnDemand>("retain");
 		const broadcast = new Broadcast({
 			origin: new Moq.Origin.Producer(),
 			name: Moq.Path.from("alone.hang"),
@@ -2082,6 +2127,7 @@ async function recordKeyframes(
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: new Signal<Moq.Track.Producer | undefined>(track),
 		join: new Signal(undefined),
 		close: () => {
@@ -2091,7 +2137,11 @@ async function recordKeyframes(
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+		broadcast: {
+			video: () => rendition,
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		} as never,
 		capture: recording.capture as never,
 	});
 
@@ -2409,7 +2459,7 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 		await encoder.out.catalog.changed();
 		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
-		announced = broadcast.in.origin.peek()?.follow(broadcast.in.name.peek());
+		announced = broadcast.in.origin.peek()?.follow(broadcast.name.peek());
 		const epoch = announced?.active.peek()?.identity;
 		const sibling = broadcast.video("video/sd");
 		sibling.config.set({ codec: "avc1.640028", container: { kind: "legacy" } });
@@ -2743,6 +2793,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: new Signal<Moq.Track.Producer | undefined>(track),
 		join: new Signal(undefined),
 		close: () => {
@@ -2756,7 +2807,11 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+		broadcast: {
+			video: () => rendition,
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		} as never,
 		capture: capture as never,
 	});
 	const send = async (millis: number) => {
@@ -2818,6 +2873,7 @@ test("the catalog bitrate and frame rate only rise", async () => {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: new Signal<Moq.Track.Producer | undefined>(track),
 		join: new Signal(undefined),
 		close: () => {
@@ -2833,7 +2889,11 @@ test("the catalog bitrate and frame rate only rise", async () => {
 	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+		broadcast: {
+			video: () => rendition,
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		} as never,
 		capture: capture as never,
 		bandwidth,
 	});
@@ -2879,12 +2939,17 @@ test("each slot keeps its own ceiling and maxima", async () => {
 		const rendition = () => ({
 			config: new Signal(undefined),
 			stats: new Signal(undefined),
+			failure: new Signal(undefined),
 			track: new Signal<Moq.Track.Producer | undefined>(undefined),
 			slot,
 			join: new Signal(undefined),
 			close: () => {},
 		});
-		return { video: rendition, out: { join: new Signal(undefined) } };
+		return {
+			video: rendition,
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		};
 	};
 	const first = fake();
 	const broadcast = new Signal<unknown>(first);

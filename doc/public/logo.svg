@@ -8,9 +8,9 @@
 		}
 
 		.text {
-			fill: #FBFBFB;
-			stroke: #FBFBFB;
-			stroke-width: 4px;
+			fill: #fff;
+			stroke: #000;
+			stroke-width: 3px;
 			stroke-linejoin: round;
 		}
 	</style>
@@ -61,6 +61,8 @@ M629.000000,251.175552
 	C324.735779,253.099701 377.379822,252.239914 430.026611,251.863953
 	C496.182678,251.391495 562.342041,251.383850 629.000000,251.175552
 z"/>
+<!-- The black stroke trims the letters, so they read lighter than they were drawn. -->
+<mask id="letters" maskUnits="userSpaceOnUse" x="0" y="0" width="1600" height="350">
 <path class="text" opacity="1.000000" stroke="none"
 	d="
 M1136.531250,75.468430
@@ -350,4 +352,6 @@ M1513.363892,170.057541
 	C1517.666748,168.004990 1517.758911,168.305893 1517.851074,168.606781
 	C1516.475708,169.108032 1515.100220,169.609268 1513.363892,170.057541
 z"/>
+</mask>
+<rect width="1600" height="350" fill="#FBFBFB" mask="url(#letters)"/>
 </svg>

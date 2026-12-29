@@ -546,13 +546,7 @@ fn quic_observer_rejects_truncated_header() {
 	kio::clock::sim::run_seeded(7, async {
 		Network::new(7)
 			.bind(CLIENT)
-			.try_send(&kuic_sock::udp::Transmit {
-				destination: SERVER,
-				contents: &[0x80],
-				ecn: None,
-				segment_size: None,
-				src_ip: None,
-			})
+			.try_send(&kuic_sock::udp::Transmit::new(SERVER, &[0x80]))
 			.unwrap();
 	});
 }

@@ -10,7 +10,7 @@ mod common;
 use anyhow::{Context as _, bail};
 use bytes::Bytes;
 use common::*;
-use moq_net::transport::poll::{SendOptions, Session as _};
+use kixel_net::transport::poll::{SendOptions, Session as _};
 use qmux::{Session, Version};
 
 async fn run(session: Session, version: Version) -> anyhow::Result<()> {

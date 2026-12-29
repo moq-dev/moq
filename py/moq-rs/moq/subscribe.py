@@ -11,6 +11,7 @@ from moq_ffi import (
     MoqGroupConsumer,
     MoqMetaConsumer,
     MoqMetaGroup,
+    MoqOrderedTrackConsumer,
     MoqTrackConsumer,
 )
 
@@ -57,103 +58,81 @@ class GroupConsumer(_Stream[Frame]):
 
 
 class TrackConsumer(_Stream[GroupConsumer]):
-    """Async iterator of groups from a track, in start order.
-
-    Iterating yields groups via :meth:`next_group`. Use :meth:`recv_group` (or
-    :meth:`groups_as_arrived`) for arrival order instead.
-
-    Each group is itself an async iterator of raw frames. Same pattern as
-    moq-boy's status/command tracks (one frame per group), but multi-frame
-    groups are also supported.
-    """
+    """Async iterator of groups from a track in arrival order."""
 
     def __init__(self, inner: MoqTrackConsumer) -> None:
         self._inner = inner
 
     async def _next(self) -> GroupConsumer | None:
-        return await self.next_group()
+        return await self.recv_group()
 
-    async def groups_as_arrived(self) -> AsyncIterator[GroupConsumer]:
-        """Iterate groups in arrival order, including out-of-order deliveries.
-
-        Groups already held come in the subscription's order, newest first unless it asks
-        ascending, as :meth:`recv_group` returns them.
-
-        The default iteration uses start order instead. Use this for live
-        consumption where latency matters more than order.
-        """
+    async def groups(self) -> AsyncIterator[GroupConsumer]:
+        """Iterate groups in arrival order until the track ends."""
         while True:
             group = await self.recv_group()
             if group is None:
                 return
             yield group
 
+    async def groups_as_arrived(self) -> AsyncIterator[GroupConsumer]:
+        """Compatibility alias for :meth:`groups`."""
+        async for group in self.groups():
+            yield group
+
     async def recv_group(self) -> GroupConsumer | None:
-        """Return the next group in arrival order. Returns `None` when the track ends.
-
-        Groups are returned as they arrive on the wire, which may be out of start
-        order; those already held come in the subscription's group order, newest
-        first unless it asks ascending. Use this for live consumption where latency
-        matters more than order.
-        """
+        """Return the next group in arrival order, or `None` when the track ends."""
         group = await self._inner.recv_group()
-        if group is None:
-            return None
-        return GroupConsumer(group)
-
-    async def next_group(self) -> GroupConsumer | None:
-        """Return the next group in start order, skipping forward if behind.
-
-        Returns `None` when the track ends. Shares the ordered cursor with
-        :meth:`read_frame`: a group one method has already taken is not
-        returned by the other. This is what the default iteration yields; use
-        `recv_group` when latency matters more than order.
-        """
-        group = await self._inner.next_group()
-        if group is None:
-            return None
-        return GroupConsumer(group)
-
-    async def read_frame(self) -> Frame | None:
-        """Read the first raw frame of the next group.
-
-        Convenience for tracks using one-frame-per-group (like moq-boy's
-        status/command tracks). Completed empty groups are skipped, and so are
-        failed ones. Returns `None` only when the track ends, and raises only
-        when it ends with an error, or with ``Error.AlreadyCommitted`` once
-        this track was read with :meth:`recv_group`. Cancelling one call keeps the current group
-        so a later :meth:`read_frame` or :meth:`next_group` still sees it.
-        """
-        return _frame(await self._inner.read_frame())
+        return None if group is None else GroupConsumer(group)
 
     def info(self) -> TrackInfo:
-        """Return the publisher-side track properties."""
         return TrackInfo._from_ffi(self._inner.info())
 
     def update(self, subscription: Subscription) -> None:
-        """Change this subscriber's delivery preferences.
-
-        Raises on a range time the track can't serve, and ``Cancelled`` after :meth:`cancel`.
-        """
         self._inner.update(subscription._ffi())
 
     async def refresh(self) -> None:
-        """Ask the publisher for a group newer than the newest held, returning once it is sent.
-
-        Judged by the track's :class:`TrackRefresh`. It is sent once the newest group is old
-        enough, when whatever serves the track reads it: the session forwarding it upstream, or
-        a local publisher waiting in :meth:`TrackDemand.refresh`. Concurrent calls share one
-        request and all return when it is sent. Cancelling the call before then withdraws its
-        request. It returns at once when there is nothing to send: a track that does not
-        refresh, a ratio the newest group is under, a track with no group yet, or a request
-        already sent. It also returns when a newer group lands first. The new group arrives
-        through the normal reads, such as :meth:`next_group`. Raises ``Cancelled`` after
-        :meth:`cancel`.
-        """
         await self._inner.refresh()
 
     def cancel(self) -> None:
-        """Cancel the subscription and stop delivering groups."""
+        self._inner.cancel()
+
+
+class OrderedTrackConsumer(_Stream[GroupConsumer]):
+    """Async iterator of groups from a track in start order."""
+
+    def __init__(self, inner: MoqOrderedTrackConsumer) -> None:
+        self._inner = inner
+
+    async def _next(self) -> GroupConsumer | None:
+        return await self.next_group()
+
+    async def next_group(self) -> GroupConsumer | None:
+        """Return the next group in start order, or `None` when the track ends."""
+        group = await self._inner.next_group()
+        return None if group is None else GroupConsumer(group)
+
+    async def groups(self) -> AsyncIterator[GroupConsumer]:
+        """Iterate groups in start order until the track ends."""
+        while True:
+            group = await self.next_group()
+            if group is None:
+                return
+            yield group
+
+    async def read_frame(self) -> Frame | None:
+        """Read the first frame of the next group, or `None` when the track ends."""
+        return _frame(await self._inner.read_frame())
+
+    def info(self) -> TrackInfo:
+        return TrackInfo._from_ffi(self._inner.info())
+
+    def update(self, subscription: Subscription) -> None:
+        self._inner.update(subscription._ffi())
+
+    async def refresh(self) -> None:
+        await self._inner.refresh()
+
+    def cancel(self) -> None:
         self._inner.cancel()
 
 
@@ -243,6 +222,12 @@ class BroadcastConsumer:
         ``subscription`` tunes delivery priority, group range, and staleness; omit for defaults.
         """
         return TrackConsumer(await self._inner.subscribe_track(name, _subscription(subscription)))
+
+    async def subscribe_track_ordered(
+        self, name: str, subscription: Subscription | None = None
+    ) -> OrderedTrackConsumer:
+        """Subscribe to a track and read groups in start order."""
+        return OrderedTrackConsumer(await self._inner.subscribe_track_ordered(name, _subscription(subscription)))
 
     async def subscribe_meta(self, name: str, subscription: Subscription | None = None) -> MetaConsumer:
         """Subscribe to a track's metadata: its groups and each frame's header, without the payload.

@@ -1,0 +1,25 @@
+//! A relay, with all of the crates that a track passes through, as one [`World`](world::World) that takes a step at a time.
+//!
+//! [`relay_cases`] makes steps of a script's bytes and folds every reply into a hash. `mir/cases.txt` has the bytes and what
+//! Rattle's interpreter answered. The Rust in `tests/` also joins several into a network, and compares what readers get with what
+//! the publisher made.
+
+#![total]
+
+mod script;
+pub mod world;
+
+/// One relay between two peers that have the track, and readers and peers that want it.
+pub fn relay_cases(bytes: &[u8]) -> u64 {
+    script::run(bytes)
+}
+
+/// Only a program has a verdict, and so MIR.
+#[partial]
+fn main() -> u8 {
+    let bytes = [1, 2, 3, 4, 5, 6, 7, 8];
+    let mut world = world::World::new(1, 4096, None, None);
+    world.take(world::Op::Usage);
+    world.close();
+    if relay_cases(&bytes) == 0 { 1 } else { 0 }
+}

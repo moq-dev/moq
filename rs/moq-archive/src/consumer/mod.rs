@@ -860,7 +860,7 @@ async fn object<S: ObjectStore>(
 		return Ok(Some(object));
 	}
 	let wanted = 0..object.table.entries.len();
-	object::read(shared, index, object, wanted, |_| true).await
+	Ok(object::read(shared, index, object, wanted, |_| true).await?)
 }
 
 /// Adapt a boxed future into a [`kio::Tasks`] task.

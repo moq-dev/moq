@@ -11,7 +11,7 @@
 //! - [`guard`]: admits standalone gateway operations and holds them to a live grant lease.
 //! - `serve::Server` (the `serve` feature): the reference server behind `moq auth serve`, holding the
 //!   policy a relay used to: keys, public rules, an mTLS grant, tiers, and limits.
-//! - [`Claims`], [`Key`], and [`KeySet`]: JWT claims and the keys that sign and verify them.
+//! - [`Claims`], [`SigningKey`], and [`VerifyingSet`]: JWT claims and the keys that sign and verify them.
 //!   Pass the signed JWT in `tokens`. With no JWT in the URL, `moq-tokio` sends the first
 //!   token in SETUP when the negotiated version supports it. If any offered version needs
 //!   the URL fallback, the client also sets `?jwt=` before dialing.
@@ -19,11 +19,9 @@
 //!
 //! Grants and claims name paths with [`Prefixes`] from `moq-net`, re-exported here:
 //! `foo` is `foo` and everything beneath it, and the empty prefix is everything. A grant
-//! holds no wildcard: a [`Prefix`] refuses `foo/**`, `**`, and `*`. Until the next two
-//! version migrations, a token, key scope, or [`Grant`] is written with each prefix as
-//! the subtree pattern releases before 0.22 read, `foo/**` or `**`, and reads one back
-//! as its prefix; any other wildcard there is refused. A grant's `dial` and `accept`, and
-//! any `push` and `listen`, stay bare.
+//! holds no wildcard. Tokens, key scopes and [`Grant`]s write bare prefixes. For
+//! compatibility with 0.22, their `publish` and `subscribe` roles also read `foo/**`
+//! as `foo` and `**` as `""`. Other wildcards are refused.
 //! Each role is an [`Access`]: its prefixes, and optionally a bitrate cap, a [`Rate`]. A
 //! [`Grant`]'s publish role is a [`Publish`], which may also withhold hidden paths.
 

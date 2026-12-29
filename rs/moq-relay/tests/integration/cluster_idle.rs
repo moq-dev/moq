@@ -94,17 +94,16 @@ async fn silent_peer_detected() {
 
 	let (port, peer) = spawn_peer().await;
 
-	let mut connect = moq_tokio::connect::Config::default();
-	connect.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
-	connect.tls.insecure = Some(true);
-	connect.websocket.enabled = Some(false);
+	let mut client = moq_tokio::client::Config::default();
+	client.connect.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
+	client.connect.tls.insecure = Some(true);
+	client.connect.websocket.enabled = Some(false);
 
 	let mut config = cluster::Config::default();
 	config.connect = vec![Peer::new(format!("https://127.0.0.1:{port}/"))];
 	// The keep-alive derives from the idle timeout, so only the silenced peer idles out.
-	let mut quic = moq_tokio::quic::Config::default();
-	quic.idle_timeout = Some((IDLE).into());
-	let cluster = crate::spawn_cluster(cluster::Options::new(config)).with_connect(connect, quic);
+	client.quic.idle_timeout = Some((IDLE).into());
+	let cluster = crate::spawn_cluster(cluster::Options::new(config)).with_connect(client);
 	let mut announced = cluster.origin.consume().routes();
 	let run = tokio::spawn(cluster.clone().start().await.expect("cluster start").run());
 

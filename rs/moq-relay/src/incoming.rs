@@ -31,7 +31,7 @@ impl Accepted {
 
 	/// Reports `identity`, the peer the transport's own handshake verified, to the decider
 	/// as [`moq_auth::Request::identity`]. The relay's own listeners verify no such peer.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub fn with_identity(mut self, identity: impl Into<String>) -> Self {
 		self.identity = Some(identity.into());
 		self

@@ -1,0 +1,19 @@
+//! The groups of the past that a relay holds, and what they prove of the ones it doesn't.
+//!
+//! A shard has one owner, does no I/O and reads no clock. It holds groups from their first frame only, and answers a
+//! request locally only where the groups, skips and ends it holds prove what the publisher would answer. Anything else is
+//! a [`Lookup::Miss`], which its caller asks upstream.
+
+#![total]
+#![never_panics]
+
+pub mod budget;
+pub mod cache;
+mod entries;
+
+pub mod group;
+pub mod meter;
+
+pub mod resolve;
+
+pub mod shard;

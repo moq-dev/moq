@@ -194,6 +194,8 @@ pub struct MockConnectOptions {
 	pub client_stats: moq_net::stats::Session,
 	/// The context the server records under.
 	pub server_stats: moq_net::stats::Session,
+	/// The allocator the server's session shares, when not one of its own.
+	pub server_allocator: Option<moq_net::bandwidth::Allocator>,
 	/// Count the server driver's woken work into this when supplied.
 	pub server_work: Option<DriverWork>,
 	/// Hold an announcement stream over the client's whole subscribe origin for
@@ -232,6 +234,7 @@ impl MockConnectOptions {
 			probe: false,
 			client_stats: Default::default(),
 			server_stats: Default::default(),
+			server_allocator: None,
 			server_work: None,
 			client_discovers_all: true,
 			server_gate: None,
@@ -337,6 +340,9 @@ pub async fn connect_mock(opts: MockConnectOptions) -> MockPair {
 		.with_versions(opts.version.into())
 		.with_solicit(opts.server_extensions.solicit)
 		.with_ietf(opts.server_extensions.ietf);
+	if let Some(allocator) = &opts.server_allocator {
+		server = server.with_allocator(allocator.clone());
+	}
 	if let Some(publish) = &opts.server_publish {
 		server = server.with_publisher(publish.clone());
 	}

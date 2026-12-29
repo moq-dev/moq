@@ -155,6 +155,10 @@ impl Handle {
 }
 
 impl Media {
+	pub(super) fn source_path(&self) -> &moq_net::Path {
+		&self.catalog.path
+	}
+
 	pub(super) fn bind(
 		source: &moq_mux::Source,
 		reference: &impl hang::catalog::Reference,

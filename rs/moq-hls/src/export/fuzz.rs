@@ -1,4 +1,4 @@
-//! The export of a hostile publisher's broadcast as HLS and DASH: the bodies of the `hls_export`
+//! The export of a hostile publisher's broadcast as HLS: the bodies of the `hls_export`
 //! and `hls_media` fuzz targets (see [`crate::fuzz`]).
 
 #![expect(
@@ -282,7 +282,7 @@ impl Viewer {
 		}
 	}
 
-	/// Render the master playlist, the DASH manifest, and every media playlist, checking each
+	/// Render the master playlist and every media playlist, checking each
 	/// HLS playlist parses.
 	#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 	fn render(&self) {
@@ -290,7 +290,6 @@ impl Viewer {
 		if let Err(err) = m3u8_rs::parse_master_playlist_res(master.as_bytes()) {
 			panic!("the master playlist does not parse: {err:?}\n{master}");
 		}
-		let _ = self.broadcaster.manifest(None);
 		for (kind, name) in &self.renditions {
 			if let Some(rendition) = self.broadcaster.rendition(*kind, name)
 				&& let Ok(Some(playlist)) = rendition.media_playlist(None)
@@ -466,7 +465,7 @@ fn broadcast(wall: Option<u64>) -> Vec<u8> {
 		record(&mut data, 0, group | advance | Record::RENDER, start, KEYFRAME);
 		record(&mut data, 0, 0, start + 1_000_000, INTER);
 		record(&mut data, 1, group, start, &[0xfc, 0xff, 0xfe]);
-		record(&mut data, 1, group | advance, start + 1_000_000, &[0xfc, 0xff, 0xfe]);
+		record(&mut data, 1, advance, start + 1_000_000, &[0xfc, 0xff, 0xfe]);
 	}
 	data
 }

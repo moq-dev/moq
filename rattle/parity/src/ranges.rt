@@ -1,0 +1,180 @@
+//! `rangemap`: maps and sets of ranges, asked everything after each change. `tests/ranges.rs` does the same to the `rangemap`
+//! of crates.io, and has to get the same.
+
+use rangemap::map::{Map, RangeInclusiveMap, RangeMap};
+use rangemap::one_sided::before_mut;
+use rangemap::set::{RangeInclusiveSet, RangeSet, Set};
+use rangemap::shape::Shape;
+use std::collections::BTreeMap;
+use std::iter::FromIterator;
+
+#[total]
+fn fold(hash: u64, word: u64) -> u64 {
+    (hash ^ word).wrapping_mul(0x100000001b3)
+}
+
+#[total]
+fn fold_flag(hash: u64, flag: bool) -> u64 {
+    fold(hash, if flag { 1 } else { 0 })
+}
+
+/// A range by its ends, both included.
+fn fold_range<R: Shape>(hash: u64, range: &R) -> u64 {
+    match range.closed() {
+        Some((first, last)) => fold(fold(hash, first), last),
+        None => fold(hash, 7),
+    }
+}
+
+/// Keys near 0, or near `u64::MAX`.
+#[total]
+fn key(byte: u8) -> u64 {
+    let near = (byte % 32) as u64;
+    if byte < 192 { near } else { u64::MAX - near }
+}
+
+/// What one operation asks of a map and of a set.
+#[derive(Drop)]
+struct Asks<R> {
+    range: R,
+    key: u64,
+}
+
+/// The answers of a map. Values are strings, so that a leak or a second drop shows.
+fn ask_map<R: Shape + Drop>(map: &Map<R, String>, asks: &Asks<R>, mut hash: u64) -> u64 {
+    let Asks { range, key } = asks;
+    hash = fold(hash, map.len() as u64);
+    hash = fold_flag(hash, map.is_empty());
+    hash = fold_flag(hash, map.contains_key(*key));
+    hash = fold_flag(hash, map.overlaps(range));
+    if let Some(value) = map.get(*key) {
+        hash = fold(hash, value.len() as u64);
+    }
+    if let Some((range, value)) = map.get_key_value(*key) {
+        hash = fold(fold_range(hash, &range), value.len() as u64);
+    }
+    if let Some((range, value)) = map.first_range_value() {
+        hash = fold(fold_range(hash, &range), value.len() as u64);
+    }
+    if let Some((range, value)) = map.last_range_value() {
+        hash = fold(fold_range(hash, &range), value.len() as u64);
+    }
+    for (range, value) in map.iter() {
+        hash = fold(fold_range(hash, &range), value.len() as u64);
+    }
+    for (range, value) in map.overlapping(range).rev() {
+        hash = fold(fold_range(hash, &range), value.len() as u64);
+    }
+    for gap in map.gaps(range) {
+        hash = fold_range(hash, &gap);
+    }
+    hash
+}
+
+fn ask_set<R: Shape + Drop>(set: &Set<R>, asks: &Asks<R>, mut hash: u64) -> u64 {
+    let Asks { range, key } = asks;
+    hash = fold(hash, set.len() as u64);
+    hash = fold_flag(hash, set.is_empty());
+    hash = fold_flag(hash, set.contains(*key));
+    hash = fold_flag(hash, set.overlaps(range));
+    if let Some(range) = set.get(*key) {
+        hash = fold_range(hash, &range);
+    }
+    if let Some(range) = set.first() {
+        hash = fold_range(hash, &range);
+    }
+    if let Some(range) = set.last() {
+        hash = fold_range(hash, &range);
+    }
+    for range in set.iter().rev() {
+        hash = fold_range(hash, &range);
+    }
+    for range in set.overlapping(range) {
+        hash = fold_range(hash, &range);
+    }
+    for gap in set.gaps(range) {
+        hash = fold_range(hash, &gap);
+    }
+    hash
+}
+
+/// Changes one map and one set, and asks both everything.
+#[partial]
+fn act<R: Shape + Drop>(map: &mut Map<R, String>, set: &mut Set<R>, operation: u8, asks: Asks<R>, hash: u64) -> u64 {
+    let value = match operation / 16 % 3 {
+        0 => "",
+        1 => "a",
+        _ => "bc",
+    };
+    match operation % 16 {
+        0..=8 => {
+            map.insert(&asks.range, String::from(value));
+            set.insert(&asks.range);
+        }
+        9..=12 => {
+            map.remove(&asks.range);
+            set.remove(&asks.range);
+        }
+        13 => {
+            map.clear();
+            set.clear();
+        }
+        14 => {
+            let copy = map.clone();
+            map.remove(&asks.range);
+            let mut more = Map::new();
+            for (range, value) in copy.iter() {
+                more.extend(Some((range, value.clone())));
+            }
+            if more != copy {
+                return 0;
+            }
+            if *map == copy {
+                *map = Map::default();
+            }
+        }
+        _ => {
+            let copy = set.clone();
+            set.remove(&asks.range);
+            if Set::from_iter(copy.iter()) != copy {
+                return 0;
+            }
+            if *set == copy {
+                *set = Set::default();
+            }
+        }
+    }
+    ask_set(set, &asks, ask_map(map, &asks, hash))
+}
+
+/// Reads an operation, two ends and a key from each four bytes.
+#[partial]
+pub fn rangemap_cases(bytes: &[u8]) -> u64 {
+    let mut map: RangeMap<String> = RangeMap::new();
+    let mut set = RangeSet::new();
+    let mut inclusive_map: RangeInclusiveMap<String> = RangeInclusiveMap::new();
+    let mut inclusive_set = RangeInclusiveSet::new();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for it in bytes.as_chunks::<4>().0.iter() {
+        let [operation, start, end, at] = *it;
+        let (start, end, at) = (key(start), key(end), key(at));
+        hash = act(&mut map, &mut set, operation, Asks { range: start..end, key: at }, hash);
+        hash = act(&mut inclusive_map, &mut inclusive_set, operation, Asks { range: start..=end, key: at }, hash);
+    }
+    hash
+}
+
+/// `range_mut(..key)`, on a map of a few keys.
+#[partial]
+pub fn before_mut_cases(bytes: &[u8]) -> u64 {
+    let mut map: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut hash: u64 = 0;
+    for it in bytes.iter() {
+        if let Some((key, value)) = before_mut(&mut map, it) {
+            *value = value.wrapping_add(1);
+            hash = fold(fold(hash, *key as u64), *value);
+        }
+        map.insert(*it / 2, hash % 16);
+    }
+    hash
+}

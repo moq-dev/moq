@@ -5,7 +5,7 @@ description: Per-group DEFLATE compression for repetitive data tracks
 
 # Compressed tracks
 
-A publisher can enable per-group DEFLATE compression ([moq-flate](/draft/moq-flate)) on a track. Frames compress against earlier frames in the same group, starting a fresh dictionary on the next group. Applications still write and read plain frames; relays forward compressed bytes to `moq-lite-07` peers and inflate once per group for older peers.
+A publisher can enable per-group DEFLATE compression ([moq-flate](/draft/moq-flate)) on a track. Frames compress against earlier frames in the same group, starting a fresh dictionary on the next group. Applications still write and read plain frames; relays forward compressed bytes to `moq-lite-07` peers (and to Rust `moq-transport` 18+ peers that negotiate the `FLATE` setup option) and inflate once per group for peers without compression.
 
 ```rust
 let info = moq_net::track::Info::default().with_compression(moq_net::track::Compression::Deflate);

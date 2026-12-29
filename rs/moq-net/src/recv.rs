@@ -2,6 +2,10 @@
 //!
 //! Frames need no guard here: `frame::Producer`'s own `Drop` already aborts the group when a
 //! frame dies before its declared size is written, so a partial frame is never silent.
+//!
+//! A timestamp the track refuses is the peer's here, so it reads as
+//! [`StreamError::TimestampMismatch`](crate::StreamError::TimestampMismatch) rather than a local
+//! [`Error::Timestamp`].
 
 use std::ops::{Deref, DerefMut};
 
@@ -42,6 +46,7 @@ impl Group {
 			.as_mut()
 			.expect("group writer is available between frames")
 			.write_object_header(header)
+			.map_err(Error::wire_timestamp)
 	}
 
 	/// The relay state of the group, readable while a frame holds the writer.
@@ -78,6 +83,7 @@ impl Group {
 			.take()
 			.expect("group writer is available between frames")
 			.create_object(frame)
+			.map_err(Error::wire_timestamp)
 	}
 
 	/// Poll until the writer may admit the frame `header` opens, its payload and metadata,
@@ -162,7 +168,8 @@ impl Group {
 		self.writer
 			.take()
 			.expect("group owned until consumed")
-			.finish_whole(end)?;
+			.finish_whole(end)
+			.map_err(Error::wire_timestamp)?;
 		Ok(())
 	}
 

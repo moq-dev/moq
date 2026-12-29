@@ -1,0 +1,27 @@
+-- What all shards of a cache may hold together.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Cache ⦃this_target : ThisTarget⦄ where
+
+from Rattle.group_cache.crate.needs use cache-impl-GroupCache-new-made-preserved-goal
+from Rattle.group_cache.specs.Shards use caps
+from Rattle.group_cache.types use shard-Shard as Shard
+from RattleGenerated.Prelude use List, [], length, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌
+from std.Path use ap, refl, ◌∙◌
+
+caps-more : (shards : List Shard) (it : Shard) → caps (shards ++ [ it ]) ≡ caps shards + it.budget.cap
+caps-more [] it = omega
+caps-more (first ∷ rest) it = let more = caps-more rest it in omega
+
+length-more : (shards : List Shard) (it : Shard) → length (shards ++ [ it ]) ≡ length shards + 1
+length-more [] it = refl
+length-more (first ∷ rest) it = let more = length-more rest it in omega
+
+pub cache-impl-GroupCache-new-made-preserved {𝓁} : cache-impl-GroupCache-new-made-preserved-goal {𝓁}
+cache-impl-GroupCache-new-made-preserved known =
+    let is = known.made.invariant in
+    let pushed : known.borrow-push.new ≡ known.made.made ++ [ known.new.result ] = grind_qf only known.push.ensures in
+    let longer = ap length pushed ∙ length-more known.made.made known.new.result in
+    (grind_qf only
+       (is.0, ap caps pushed ∙ caps-more known.made.made known.new.result, known.new.ensures, known.next.ensures.parts),
+     omega only (longer, known.len.ensures.value, known.made-test.is))

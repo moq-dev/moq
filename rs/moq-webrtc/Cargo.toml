@@ -17,8 +17,12 @@ categories = ["multimedia", "network-programming", "web-programming"]
 features = ["server"]
 
 [features]
-test-support = ["dep:kuic", "kuic/sim", "kio/sim", "moq-tokio/test-support"]
-default = ["server"]
+_test = ["dep:kuic", "kuic/sim", "kio/sim"]
+default = ["client", "demux", "server"]
+# Dial a WHIP or WHEP endpoint over HTTP.
+client = ["dep:moq-crypto", "dep:reqwest", "dep:url"]
+# Share a QUIC listener's UDP port via Server::feed.
+demux = ["dep:moq-tokio"]
 # The bundled axum routers. An embedder that owns its HTTP
 # stack and calls `whip::accept` / `whep::accept` drops them with
 # `default-features = false`.
@@ -39,12 +43,11 @@ kongest = { workspace = true }
 kuic = { workspace = true, optional = true }
 kuic-sock = { workspace = true }
 # Gives the WHIP/WHEP client rind's rustls provider.
-moq-crypto = { workspace = true, features = ["provider"] }
+moq-crypto = { workspace = true, optional = true, features = ["provider"] }
 moq-mux = { workspace = true }
 moq-net = { workspace = true, features = ["_loopback"] }
-# `RedactedUrl` keeps a dialed URL's query token and userinfo out of the logs.
-moq-tokio = { workspace = true }
-reqwest = { workspace = true, features = ["rustls-no-provider"] }
+moq-tokio = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true, features = ["rustls-no-provider"] }
 # str0m's crypto: DTLS (dimpl on rind), SRTP, and STUN MESSAGE-INTEGRITY.
 rind-str0m = { workspace = true }
 # The WebRTC stack: SDP, ICE, DTLS, RTP/RTCP, and SRTP.
@@ -52,7 +55,7 @@ str0m = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync"] }
 tracing = { workspace = true }
-url = { workspace = true }
+url = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -69,18 +72,20 @@ klaw = { workspace = true }
 kuic = { path = "../kuic", features = ["sim"] }
 # The fuzz tests replay each target under its heap bound.
 moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
-moq-webrtc = { path = ".", default-features = false, features = ["test-support"] }
+moq-tokio = { path = "../moq-tokio", default-features = false, features = ["_test"] }
+moq-webrtc = { path = ".", default-features = false, features = ["_test"] }
 # Signs the tests' STUN requests as str0m does.
 rind = { workspace = true }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["process", "rt-multi-thread", "test-util", "time"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-test = { workspace = true }
+url = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dev-dependencies]
 # A relay on io_uring workers, whose port the shared-port tests also run on.
-moq-relay = { path = "../moq-relay", default-features = false, features = ["test-support"] }
+moq-relay = { path = "../moq-relay", default-features = false, features = ["_test", "uring"] }
 moq-uring = { path = "../moq-uring", default-features = false }
 
 [[bench]]

@@ -136,7 +136,7 @@ impl<T: Server> Client<T> {
 	/// on its own, since nothing else bounds it.
 	///
 	/// The driver runs on the current Tokio runtime or on the active simulator
-	/// with `test-support`. The simulator only supports in-process transports.
+	/// with `_test`. The simulator only supports in-process transports.
 	/// Take [`reported`](lease::Consumer::reported) before closing the lease and await it after the close.
 	pub async fn connect(&self, request: Request) -> crate::Result<lease::Consumer> {
 		let context = Context::new(request.clone(), self.identity.clone());
@@ -540,7 +540,7 @@ async fn admit<S: Server>(server: Arc<S>, mut request: Request, context: Context
 		started: Instant::now(),
 	};
 	// The driver must outlive the session to report its end.
-	#[cfg(any(test, feature = "test-support"))]
+	#[cfg(any(test, feature = "_test"))]
 	if kio::clock::sim::is_running() {
 		drop(kio::clock::sim::spawn(driver.run()));
 		return Ok(consumer);
@@ -608,7 +608,6 @@ impl<S: Server> Driver<S> {
 		let ended = self.context.end().await;
 
 		let mut request = self.request.clone();
-		request.detail = ended.detail;
 		// As the session stands now rather than when this ended: a re-check landed since may
 		// have told the server otherwise, with no later one to correct it.
 		request.publishing = self.context.publishing();
@@ -617,6 +616,7 @@ impl<S: Server> Driver<S> {
 			reason: ended.reason,
 			duration: ended.at.saturating_duration_since(self.started),
 			bytes: ended.bytes,
+			detail: ended.detail,
 		};
 		// The session is already gone; nothing to do with a failure but say so.
 		if let Err(err) = bounded(self.server.end(&request)).await {

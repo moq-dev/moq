@@ -149,11 +149,12 @@ impl crate::transport::poll::Session for FakeSession {
 		None
 	}
 
-	fn send_datagram(
+	fn send_datagram_buf(
 		&self,
-		_: Bytes,
+		payload: &mut dyn bytes::Buf,
 		_: crate::transport::poll::SendOptions<'_, crate::transport::poll::Ungrouped>,
 	) -> Result<(), Self::Error> {
+		payload.advance(payload.remaining());
 		Ok(())
 	}
 
@@ -595,7 +596,8 @@ fn a_task_close_is_the_sessions_reason() {
 	);
 	drop((client, session, driver));
 	let failed = registry.snapshot().sessions()[0].1.sessions_failed;
-	assert_eq!(failed.count(Failure::Application), 1, "{failed:?}");
+	assert_eq!(failed.count(Failure::ProtocolViolation), 1, "{failed:?}");
+	assert_eq!(failed.count(Failure::Application), 0, "{failed:?}");
 }
 
 // Dropping the driver instead of running it tears the session

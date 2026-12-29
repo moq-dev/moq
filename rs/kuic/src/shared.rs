@@ -5,7 +5,9 @@ use std::{
 
 use bytes::{Buf, BufMut, BytesMut};
 
-use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDecode, path::Id as PathId};
+use crate::{
+	Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, endpoint::Arrival, packet::PartialDecode, path::Id as PathId,
+};
 
 /// Events sent from an Endpoint to a Connection
 #[derive(Debug)]
@@ -41,7 +43,7 @@ pub(crate) enum OtherEvent {
 #[derive(Debug)]
 pub(crate) struct DatagramConnectionEvent {
 	pub(crate) now: Instant,
-	pub(crate) arrival: Option<Instant>,
+	pub(crate) arrival: Option<Arrival>,
 	pub(crate) remote: SocketAddr,
 	/// The local IP address the datagram arrived at, if the socket reports it
 	pub(crate) local_ip: Option<IpAddr>,

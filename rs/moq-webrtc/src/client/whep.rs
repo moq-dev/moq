@@ -58,7 +58,7 @@ pub(super) async fn pull(client: &Client, pull: super::Pull<'_>) -> Result<()> {
 	}
 }
 
-pub(super) async fn dial(client: &Client, url: Url, sink: IngestSink) -> Result<session::Session> {
+async fn dial(client: &Client, url: Url, sink: IngestSink) -> Result<session::Session> {
 	let socket = session::bind_udp(client.policy.clone())?;
 	let mut rtc = session::rtc_config().build(kio::clock::now().into_std());
 	for addr in socket.locals() {

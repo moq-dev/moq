@@ -289,11 +289,11 @@ async fn embed_and_stop(mut config: Config) {
 
 fn http_and_quic(cert: &std::path::Path, key: &std::path::Path) -> Config {
 	let mut config = crate::relay_config();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = vec![cert.to_path_buf()];
-	config.listen.tls.key = vec![key.to_path_buf()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.cert = vec![cert.to_path_buf()];
+	config.listen.config.tls.key = vec![key.to_path_buf()];
 	config.web.http.listen = Some("127.0.0.1:0".parse().expect("parse http"));
-	config.web.ws = false;
+	config.web.ws = Some(false);
 	public_auth(&mut config);
 	config
 }
@@ -316,7 +316,7 @@ async fn worker_tokio_custom_route_and_quic() {
 	let (cert, key) = certificate(dir.path());
 	let mut config = http_and_quic(&cert, &key);
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
-	config.runtime.pin = false;
+	config.runtime.pin = Some(false);
 	embed_and_stop(config).await;
 }
 
@@ -329,8 +329,8 @@ fn uring_config(cert: &std::path::Path, key: &std::path::Path) -> Option<Config>
 	}
 	let mut config = http_and_quic(cert, key);
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
-	config.runtime.pin = false;
-	config.runtime.io_uring = true;
+	config.runtime.pin = Some(false);
+	config.runtime.io_uring = Some(true);
 	Some(config)
 }
 
@@ -377,13 +377,10 @@ async fn webrtc_feed(quic: SocketAddr, feed: &WebRtc) {
 		.send_to(&[0x4d; 32], peer.local_addr().expect("peer addr"))
 		.await
 		.expect("send stray");
-	feed.send(&moq_tokio::quic::demux::Transmit {
-		destination: peer.local_addr().expect("peer addr"),
-		ecn: None,
-		contents: b"reply",
-		segment_size: None,
-		src_ip: None,
-	})
+	feed.send(&moq_tokio::quic::demux::Transmit::new(
+		peer.local_addr().expect("peer addr"),
+		b"reply",
+	))
 	.await
 	.expect("send reply");
 	let mut buf = [0; 1500];
@@ -423,13 +420,10 @@ async fn srt_feed(quic: SocketAddr, srt: &Srt, webrtc: &WebRtc) {
 		.expect("feed open");
 	assert_eq!(datagram.remote, peer.local_addr().unwrap());
 
-	srt.send(&moq_tokio::quic::demux::Transmit {
-		destination: caller.local_addr().expect("caller addr"),
-		ecn: None,
-		contents: b"reply",
-		segment_size: None,
-		src_ip: None,
-	})
+	srt.send(&moq_tokio::quic::demux::Transmit::new(
+		caller.local_addr().expect("caller addr"),
+		b"reply",
+	))
 	.await
 	.expect("send reply");
 	let mut buf = [0; 16];
@@ -469,20 +463,16 @@ fn embedded_cli_merges_only_relay_settings() {
 		std::ffi::OsStr::new("9"),
 	])
 	.expect("parse embedding CLI");
-	let (_, observer) = moq_relay::shutdown::Observer::new(TIMEOUT);
-	parsed.relay.cluster_shutdown = Some(observer);
 	parsed.relay.merge(&cli).unwrap();
-	assert_eq!(parsed.relay.cluster_shutdown.as_ref().unwrap().drain_timeout, TIMEOUT);
-	assert!(!toml::to_string(&parsed.relay).unwrap().contains("cluster_shutdown"));
 	assert_eq!(parsed.worker_name.as_deref(), Some("recorder"));
 	assert_eq!(parsed.relay.cluster.max_hops, Some(9));
 	assert_eq!(parsed.relay.source("cluster.max_hops"), Some("--cluster-max-hops"));
-	assert!(!parsed.relay.stats.enabled);
+	assert_eq!(parsed.relay.stats.enabled, Some(false));
 	assert!(parsed.relay.source("stats.enabled").unwrap().contains("enabled"));
-	// The explicit file value equals the runtime default but still has file provenance.
+	// The explicit file value means the same as the runtime default, but can be told from it.
 	let (mut defaults, cli) = EmbeddedConfig::parse_from_with_settings(&[]).unwrap();
 	defaults.relay.merge(&cli).unwrap();
-	assert_eq!(defaults.relay.stats.enabled, parsed.relay.stats.enabled);
+	assert_eq!(defaults.relay.stats.enabled, None);
 	assert_ne!(
 		defaults.relay.source("stats.enabled"),
 		parsed.relay.source("stats.enabled")
@@ -503,7 +493,7 @@ fn embedded_loader_refuses_obsolete_file_settings() {
 
 #[tokio::test]
 async fn peer_handles_forward_and_withdraw_an_embedded_broadcast() {
-	use moq_relay::cluster::Peer;
+	use moq_relay::cluster::{ConnectError, Peer};
 
 	kio::clock::host_time();
 	let _ = rind_rustls::default_provider().install_default();
@@ -525,7 +515,7 @@ async fn peer_handles_forward_and_withdraw_an_embedded_broadcast() {
 			.with_mount("a", "b")
 			.with_mount("a/c", "d"),
 	] {
-		assert!(cluster.connect(peer).is_err());
+		assert!(matches!(cluster.connect(peer), Err(ConnectError::Failed(_))));
 	}
 
 	let mut listen = moq_tokio::listen::Config::default();
@@ -577,6 +567,7 @@ async fn peer_handles_forward_and_withdraw_an_embedded_broadcast() {
 	.await
 	.expect("peer did not forward or withdraw the broadcast");
 	stop(trigger, running).await;
+	assert!(matches!(cluster.connect(peer), Err(ConnectError::Closed)));
 }
 
 /// A peer can still receive a new announcement from a peer connected before the cutoff.
@@ -592,9 +583,9 @@ async fn cluster_listener_outlives_external_drain() {
 	let (server_cert, server_key) = certificate(dir.path());
 	let (finish, peers) = Observer::new(Duration::ZERO);
 	let mut config = crate::relay_config();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.cluster.listen.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -602,8 +593,8 @@ async fn cluster_listener_outlives_external_drain() {
 	config.cluster.listen.key = vec![server_key];
 	config.cluster.listen.root = vec![root];
 	config.drain_timeout = Some(Duration::ZERO.into());
-	config.cluster_shutdown = Some(peers.clone());
-	let mut relay = Relay::load(config).await.unwrap().with_signals(false);
+	let relay = Relay::builder(config).with_cluster_shutdown(peers.clone());
+	let mut relay = relay.load().await.unwrap().with_signals(false);
 	let mut admissions = relay.admissions().unwrap();
 	tokio::spawn(async move {
 		while let Some(admission) = admissions.next().await {
@@ -645,7 +636,7 @@ async fn cluster_listener_outlives_external_drain() {
 		.connect(url.clone())
 		.await
 		.unwrap();
-	let goaway = first.draining().unwrap();
+	let goaway = first.live().unwrap().draining;
 	assert_eq!(external.tally().open, 0, "peer counted against the external cutoff");
 
 	assert_eq!(probe("/ready").await, 200);
@@ -702,11 +693,22 @@ async fn dialed_peer_outlives_external_drain() {
 	let (finish, peers) = Observer::new(Duration::ZERO);
 	let mut config = crate::relay_config();
 	public_auth(&mut config);
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.drain_timeout = Some(window.into());
-	config.cluster_shutdown = Some(peers.clone());
-	let relay = Relay::load(config).await.unwrap().with_signals(false);
+	let relay = Relay::builder(config).with_cluster_shutdown(peers.clone());
+	let relay = relay.load().await.unwrap().with_signals(false);
 	let tcp = relay.tcp_addr().unwrap();
+	let metrics = format!("http://{}/metrics", relay.internal().addr().unwrap());
+	let forced = async || {
+		let body = reqwest::get(&metrics).await.unwrap().text().await.unwrap();
+		let row = body
+			.lines()
+			.find_map(|line| line.strip_prefix("moq_relay_drain_forced_total{tier=\"\"} "));
+		row.unwrap_or_else(|| panic!("no drain-forced row in:\n{body}"))
+			.parse::<u64>()
+			.unwrap()
+	};
 	let trigger = relay.shutdown_trigger().clone();
 	let mut external = relay.shutdown().clone();
 	let cluster = relay.cluster().clone();
@@ -738,10 +740,14 @@ async fn dialed_peer_outlives_external_drain() {
 	assert_eq!(external.changed().await.open, 1);
 	trigger.start();
 	assert!(external.drained().now_or_never().is_none());
+	assert_eq!(forced().await, 0, "counted before the external deadline");
 	assert!(external.admission().enter().is_none());
 	clock.advance(window).unwrap();
 	let summary = external.drained().await;
 	assert_eq!((summary.forced, summary.elapsed), (1, window));
+	// The process keeps serving scrapes through the cluster phase, which has yet to start.
+	assert_eq!(forced().await, 1);
+	assert!(!running.is_finished());
 	assert_eq!(peers.tally().open, 1);
 	assert!(
 		kio::wait(|waiter| session.draining().poll(waiter))
@@ -809,7 +815,7 @@ async fn session_routes_hand_sessions_to_the_embedder() {
 		.await
 		.expect("connect timed out")
 		.expect("connect");
-	assert_eq!(connection.transport(), Some(moq_tokio::Transport::WebSocket));
+	assert_eq!(connection.live().unwrap().transport, moq_tokio::Transport::WebSocket);
 	let (path, _session) = kio::clock::timeout(TIMEOUT, accepted.recv())
 		.await
 		.expect("the handler never got the session")

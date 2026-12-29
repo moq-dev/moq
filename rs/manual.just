@@ -57,8 +57,7 @@ x11-bench-ci:
         just rs x11-rgb-bench
     } 2>&1 | tee "$log"
 
-# Needs nightly with miri and rust-src; executes only in Weekly. See sh/rs/miri.sh
-# for what runs and why it splits in two.
+# Needs nightly with miri and rust-src. Weekly runs the selection in .config/nextest.toml.
 
 # Run kio's and moq-net's hand-written in-memory unsafe under Miri.
 [positional-arguments]
@@ -107,7 +106,7 @@ kani crate="":
         for crate in "${crates[@]}"; do prove "$crate"; done
     fi
 
-# Prove kio log, kongest pacer, moq-net timestamp, and relay cache budget arithmetic. Needs
+# Prove kio channel, kongest pacer, moq-net frame and timestamp, and relay cache budget invariants. Needs
 # Verus: run it in `nix develop .#verus` (Linux only). Each verify package builds its crate's
 # sources with `vstd`, which the crate itself never depends on.
 verify:
@@ -141,7 +140,7 @@ quic-sim:
     # Adaptive ACK_FREQUENCY against the sender without it, over bufferbloated paths of 1 to 16 BDPs and 10 to 200 ms RTTs: ACK packets, frame delay, and bulk transfer time. The single runs are Callgrind's entry points.
     RUST_LOG=info bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::ack_frequency::(sweep|once_)/)'
     # A hundred bulk transfers on one relay connection, past its live-edge budget: the highest-priority ones arrive losslessly. The merge gate runs three.
-    bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-relay --features test-support --test integration --run-ignored only -E 'test(/^quic_sim::many_/)'
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p moq-relay --features _test --test integration --run-ignored only -E 'test(/^quic_sim::many_/)'
     # Each realtime congestion controller against BBR3 over sim replicas of the cellular presets: queueing delay, throughput, reaction to the drop, and share beside CUBIC.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::realtime::/)'
 
@@ -158,7 +157,7 @@ watch-shaped:
 cli-export *args:
     just rs test -p moq-cli --bin moq --run-ignored only -E 'test(/^integration::export::/)' "$@"
 
-# Probe every segment moq-hls serves with ffprobe against its HLS playlists and DASH manifest.
+# Probe every segment moq-hls serves with ffprobe against its HLS playlists.
 [positional-arguments]
 hls-conformance *args:
     just rs test -p moq-hls --test integration --run-ignored only -E 'test(/^conformance::/)' "$@"

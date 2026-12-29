@@ -1,0 +1,387 @@
+//! What the scripts of the route layer call, by the names that `rs/kixel-net/src/route/node/parity/api.rs` has too.
+
+use std::collections::BTreeSet;
+use std::fmt::{Debug, Write};
+use std::time::Duration;
+
+use kio::clock::Deadlines;
+use kixel_node::goaway::{Deadline, Drain};
+
+pub use kio::clock::Instant;
+pub use kixel_net::{Identity, NodeId, Path};
+pub use kixel_node::goaway::{Error as GoawayError, Goaway};
+pub use kixel_node::{Filing, Forward, Gone, Leg, Output, Report, Served, Toward, Via};
+pub use kixel_relay::{Router, Standing, Way};
+pub use kixel_route::prefix::{below, below_except, within, within_any, within_set};
+pub use kixel_route::{
+    Attr, Broadcast, Change, Claim, Clear, Close, Edit, Error, Event, Held, Hop, Kind, Msg, Next, NodeName, Offer, Port, Queued,
+    Reach, Role, Shown,
+};
+
+use kixel_node::Node;
+
+pub fn instant(nanos: u64) -> Instant {
+    Instant::from_nanos(nanos)
+}
+
+pub fn nanos(at: Instant) -> u64 {
+    at.to_nanos()
+}
+
+pub fn offer(path: Vec<Hop>, draining: bool, priority: i8, cost: u64, marked: bool) -> Offer {
+    Offer { path, draining, priority, cost, marked }
+}
+
+pub fn ancestors(path: &Path) -> Vec<Path> {
+    path.ancestors()
+}
+
+pub fn heads(path: &Path) -> Vec<&str> {
+    path.heads()
+}
+
+pub fn connect_tagged(router: &mut Router, key: u64, port: Port, tag: Option<u64>) -> Result<(), Error> {
+    match tag {
+        Some(_) => router.connect_tagged(key, port, tag),
+        None => router.connect(key, port),
+    }
+}
+
+pub fn queued(router: &mut Router) -> Vec<(u64, Queued)> {
+    router.queued()
+}
+
+pub fn adopt_many(router: &mut Router, batches: Vec<(u64, Vec<(Broadcast, Change)>)>) -> Result<(), Error> {
+    router.adopt_many(batches)
+}
+
+pub fn pick_for(router: &Router, broadcast: &Broadcast, asker: Option<u64>) -> Option<NodeName> {
+    match asker {
+        Some(_) => router.pick_for(broadcast, asker),
+        None => router.pick(broadcast),
+    }
+}
+
+pub fn blocks(router: &Router, broadcast: &Broadcast) -> bool {
+    router.blocks(broadcast)
+}
+
+pub fn blocks_for(router: &Router, broadcast: &Broadcast, keys: &BTreeSet<u64>) -> bool {
+    router.blocks_for(broadcast, keys)
+}
+
+pub fn is_settled(router: &Router) -> bool {
+    router.is_settled()
+}
+
+/// The node, as the scripts of sessions use it.
+#[derive(Drop)]
+pub struct Hub {
+    node: Node,
+}
+
+impl Hub {
+    pub fn new(me: NodeName, forwards: bool) -> Hub {
+        let mut node = Node::new(me, forwards, Instant::ZERO);
+        node.watch();
+        Hub { node }
+    }
+
+    pub fn me(&self) -> NodeName {
+        self.node.me()
+    }
+
+    pub fn clock(&mut self, now: u64) {
+        self.node.clock(instant(now));
+    }
+
+    pub fn timeout(&mut self) {
+        self.node.timeout(Instant::ZERO);
+    }
+
+    pub fn moved(&self) -> u64 {
+        self.node.moved()
+    }
+
+    pub fn deadline(&self) -> Option<u64> {
+        Some(self.node.deadline()?.to_nanos())
+    }
+
+    pub fn released(&mut self) -> Vec<(u64, Gone)> {
+        self.node.released()
+    }
+
+    pub fn reports(&mut self) -> Vec<Report> {
+        self.node.reports()
+    }
+
+    pub fn own_batch(&mut self, changes: Vec<(Filing, Broadcast, Change)>) {
+        self.node.own_batch(changes);
+    }
+
+    pub fn connect(&mut self, tag: u64, port: Port) -> Result<u64, Error> {
+        self.node.connect(tag, port)
+    }
+
+    pub fn mount(&mut self, main: u64) -> Result<u64, Error> {
+        self.node.mount(main)
+    }
+
+    pub fn observe(&mut self, key: u64, observer: u64) {
+        self.node.observe(key, observer);
+    }
+
+    pub fn disconnect(&mut self, key: u64) {
+        self.node.disconnect(key);
+    }
+
+    pub fn forward(&mut self, tag: u64, named: Option<NodeName>, broadcast: &Broadcast) -> Forward {
+        self.node.forward(tag, named, broadcast)
+    }
+
+    pub fn toward(
+        &mut self,
+        tag: Option<u64>,
+        path: &Path,
+        node: Option<NodeName>,
+        identity: Option<&Identity>,
+    ) -> Option<Vec<Toward>> {
+        self.node.toward(tag, path, node, identity)
+    }
+
+    pub fn routable(&mut self, path: &Path) -> Option<bool> {
+        self.node.routable(path)
+    }
+
+    pub fn changed(&mut self) -> BTreeSet<Broadcast> {
+        self.node.changed()
+    }
+
+    pub fn blocks(&mut self, broadcast: &Broadcast) -> bool {
+        self.node.blocks(broadcast)
+    }
+
+    pub fn blocks_for(&mut self, tag: u64, broadcast: &Broadcast) -> bool {
+        self.node.blocks_for(tag, broadcast)
+    }
+
+    pub fn standing(&mut self, tag: Option<u64>, broadcast: &Broadcast) -> Standing {
+        self.node.standing(tag, broadcast)
+    }
+
+    pub fn refuse(&mut self, key: u64, broadcast: &Broadcast, until: Instant) {
+        self.node.refuse(key, broadcast, until);
+    }
+
+    pub fn pardon(&mut self, broadcast: &Broadcast) {
+        self.node.pardon(broadcast);
+    }
+
+    pub fn release_orphans(&mut self) {
+        self.node.release_orphans();
+    }
+
+    pub fn wire(&mut self, key: u64) -> Option<Msg> {
+        self.node.wire(key)
+    }
+
+    pub fn presented(&self, key: u64) -> usize {
+        self.node.presented(key)
+    }
+
+    pub fn serve(&mut self, key: u64) -> Option<Output> {
+        self.node.serve(key)
+    }
+
+    pub fn recv(&mut self, key: u64, msg: Msg) -> Result<(), Error> {
+        self.node.recv(key, msg)
+    }
+
+    pub fn reshape(&mut self, key: u64, edit: Edit) -> Result<(), Error> {
+        self.node.reshape(key, edit)
+    }
+
+    pub fn price(&mut self, key: u64, cost: u64) -> Result<(), Error> {
+        self.node.price(key, cost)
+    }
+
+    pub fn flush(&mut self) {
+        self.node.flush();
+    }
+
+    pub fn ask(&mut self, key: u64, edit: Edit) -> Result<(), Error> {
+        self.node.ask(key, edit)
+    }
+
+    pub fn asking(&self, key: u64) -> BTreeSet<Path> {
+        self.node.asking(key)
+    }
+
+    pub fn answered(&self, key: u64) -> bool {
+        self.node.answered(key)
+    }
+
+    pub fn goaway(&mut self, key: u64) {
+        self.node.goaway(key);
+    }
+
+    pub fn leave(&mut self, key: u64) {
+        self.node.leave(key);
+    }
+
+    pub fn stale(&mut self, key: u64, stale: bool) {
+        self.node.stale(key, stale);
+    }
+
+    pub fn mute(&mut self, key: u64) {
+        self.node.mute(key);
+    }
+
+    pub fn finished(&mut self, key: u64) {
+        self.node.finished(key);
+    }
+
+    pub fn retract(&mut self, key: u64) {
+        self.node.retract(key);
+    }
+
+    pub fn unsynced(&self, key: u64) -> BTreeSet<Path> {
+        self.node.unsynced(key)
+    }
+
+    pub fn serving(&mut self, key: u64, origin: NodeName, broadcast: &Broadcast, ok: bool) -> bool {
+        self.node.serving(key, origin, broadcast, ok)
+    }
+
+    pub fn orphan(&mut self, key: u64, origin: NodeName, broadcast: &Broadcast, orphan: u64) {
+        self.node.orphan(key, origin, broadcast, orphan);
+    }
+}
+
+pub fn redirect(uri: String) -> Goaway {
+    Goaway::redirect(uri)
+}
+
+/// As `{:?}` gives it.
+pub fn goaway_shown(goaway: &Goaway) -> String {
+    debugged(goaway)
+}
+
+/// As `{:?}` gives it.
+pub fn goaway_error(error: GoawayError) -> String {
+    debugged(&error)
+}
+
+fn debugged<T: Debug>(it: &T) -> String {
+    let mut text = String::new();
+    if write!(text, "{it:?}").is_err() {
+        text.push('?');
+    }
+    text
+}
+
+/// Both halves of a session's GOAWAY, and its deadline.
+pub struct Drains {
+    drain: Drain,
+    deadline: Deadline,
+    clock: Deadlines,
+    released: bool,
+    closed: bool,
+}
+
+impl Drains {
+    pub fn new(redirect: bool) -> Drains {
+        Drains {
+            drain: Drain::new(redirect),
+            deadline: Deadline::new(),
+            clock: Deadlines::new(Instant::ZERO),
+            released: false,
+            closed: false,
+        }
+    }
+
+    /// Nothing, once this side let go of the session.
+    pub fn send(&mut self, goaway: Goaway) -> Result<(), GoawayError> {
+        if self.released { Ok(()) } else { self.drain.send(goaway) }
+    }
+
+    /// Nothing, once this side let go of the session.
+    pub fn leave(&mut self) {
+        if !self.released {
+            self.drain.leave();
+        }
+    }
+
+    /// Nothing, once the session closed.
+    pub fn record(&mut self, goaway: Goaway) -> Result<(), GoawayError> {
+        if self.closed { Ok(()) } else { self.drain.record(goaway) }
+    }
+
+    pub fn release(&mut self) {
+        self.released = true;
+        self.drain.release();
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.drain.close();
+    }
+
+    pub fn stale(&mut self, stale: bool) {
+        self.drain.set_stale(stale);
+    }
+
+    pub fn advance(&mut self, by: Duration) {
+        let now = self.clock.now().saturating_add(by);
+        if self.clock.now() <= now {
+            self.clock.advance(now);
+        }
+    }
+
+    pub fn now(&self) -> u64 {
+        self.clock.now().to_nanos()
+    }
+
+    /// `None` too, once the session closed.
+    pub fn triggered(&self) -> Option<Option<Goaway>> {
+        if self.closed { None } else { self.drain.triggered() }
+    }
+
+    pub fn received(&self) -> Option<Result<Goaway, GoawayError>> {
+        self.drain.received()
+    }
+
+    pub fn is_going_away(&self) -> bool {
+        self.drain.is_going_away()
+    }
+
+    pub fn is_sent(&self) -> bool {
+        self.drain.is_sent()
+    }
+
+    /// No, once this side let go of the session.
+    pub fn is_draining(&self) -> bool {
+        !self.released && self.drain.is_draining()
+    }
+
+    pub fn is_demoted(&self) -> bool {
+        self.drain.is_demoted()
+    }
+
+    pub fn demoted_since(&self, last: bool) -> Option<bool> {
+        self.drain.demoted_since(last)
+    }
+
+    pub fn stale_since(&self, last: bool) -> Option<bool> {
+        self.drain.stale_since(last)
+    }
+
+    pub fn expired(&mut self) -> Option<Option<Duration>> {
+        self.deadline.poll(&self.drain, &mut self.clock)
+    }
+
+    pub fn finish(self) {
+        let Drains { deadline, mut clock, .. } = self;
+        deadline.disarm(&mut clock);
+    }
+}

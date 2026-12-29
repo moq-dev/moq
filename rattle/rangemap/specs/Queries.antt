@@ -1,0 +1,79 @@
+-- What a map of ranges answers: which runs meet a range, and which keys of it have no value.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.rangemap.specs.Ranges use Kept, NonAdjacent, Runs, covers, within
+from RattleOwnership.References use RefValue
+from Rattle.std.specs.Collections.BTree use map_eq
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+mod _ {R : Type 0} (closed : R → Option (ℕ × ℕ)) where
+  abbrev pub holds : (range : R) (key : ℕ) → Bool
+  holds range key = elim (closed range) [ some it ↦ within it.0 it.1 key | none ↦ false ]
+
+  -- An item of an iterator, as a run. Each has a range with keys, so the second case is never met.
+  abbrev pub run_of : {V : Type 0} → R × RefValue V → ℕ × (ℕ × V)
+  run_of (range, value) = elim (closed range) [ some it ↦ (it.0, (it.1, value.now)) | none ↦ (1, (0, value.now)) ]
+
+  abbrev pub gap_of : R → ℕ × (ℕ × Unit {0})
+  gap_of range = elim (closed range) [ some it ↦ (it.0, (it.1, _)) | none ↦ (1, (0, _)) ]
+
+mod _ {V : Type 0} where
+  -- The runs that have any of these keys.
+  abbrev pub overlapping : (first last : ℕ) → Runs V → Runs V
+  overlapping _ _ [] = []
+  overlapping first last (run ∷ rest) =
+      cond (leb run.0 last && leb first run.1.0) (run ∷ overlapping first last rest) (overlapping first last rest)
+
+  abbrev pub first : Runs V → Option (ℕ × (ℕ × V))
+  first [] = none
+  first (run ∷ _) = some run
+
+  abbrev pub last : Runs V → Option (ℕ × (ℕ × V))
+  last [] = none
+  last (run ∷ []) = some run
+  last (_ ∷ (run ∷ rest)) = last (run ∷ rest)
+
+  abbrev pub runs_eq : (eq : V → V → Bool) → Runs V → Runs V → Bool
+  runs_eq eq = map_eq eqb λ x y. eqb x.0 y.0 && eq x.1 y.1
+
+  -- Each run is a range, of a kind that holds only keys below `limit`.
+  abbrev pub AllFit : (limit : ℕ) → Runs V → Type 0
+  AllFit _ [] = Unit {0}
+  AllFit limit (run ∷ rest) = (run.0 ≤ run.1.0) × (run.1.0 < limit) × AllFit limit rest
+
+  -- ---- Gaps
+
+  -- The gaps from `next` to `last` between these runs.
+  abbrev pub gaps_from : (last : ℕ) → Runs V → (next : ℕ) → Runs (Unit {0})
+  gaps_from last [] next = [ (next, (last, _)) ]
+  gaps_from last (run ∷ rest) next =
+      cond (ltb next run.0) [ (next, (run.0 - 1, _)) ] []
+      ++ cond (ltb run.1.0 last) (gaps_from last rest (run.1.0 + 1)) []
+
+  -- What `Gaps` has yet to look at, and the runs there.
+  abbrev pub gaps_left : Option (ℕ × ℕ) → Runs V → Runs (Unit {0})
+  gaps_left none _ = []
+  gaps_left (some (next, last)) runs = gaps_from last runs next
+
+  -- These runs start at or after `next` and by `last`, and are in order.
+  abbrev pub Chain : (last : ℕ) → Runs V → (next : ℕ) → Type 0
+  Chain _ [] _ = Unit {0}
+  Chain last (run ∷ rest) next = (next ≤ run.0) × (run.0 ≤ run.1.0) × (run.0 ≤ last) × Chain last rest (run.1.0 + 1)
+
+  -- The same, but the first may start before `next`.
+  abbrev pub Follows : (last : ℕ) → Runs V → (next : ℕ) → Type 0
+  Follows _ [] _ = Unit {0}
+  Follows last (run ∷ rest) next = (next ≤ run.1.0) × (run.0 ≤ run.1.0) × (run.0 ≤ last) × Chain last rest (run.1.0 + 1)
+
+  abbrev pub Searches : (limit : ℕ) → Option (ℕ × ℕ) → Runs V → Type 0
+  Searches _ none _ = Unit {0}
+  Searches limit (some (next, last)) runs = (next ≤ last) × (last < limit) × (last < 2 ^ 64) × Follows last runs next
+
+  -- These are the keys of a range that have no value, in as few runs as can be.
+  pub record AreGaps (first last : ℕ) (runs : Runs V) (gaps : Runs (Unit {0})) : Type 0 where
+    pub kept : Kept gaps
+    pub non_adjacent : NonAdjacent (λ _ _. true) gaps
+    pub covers : (key : ℕ) → covers gaps key ≡ within first last key && not (covers runs key)

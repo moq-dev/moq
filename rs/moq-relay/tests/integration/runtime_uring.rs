@@ -35,12 +35,12 @@ pub(crate) fn supported() -> bool {
 /// CI container may restrict which cores it may run on.
 fn uring_config(cert: &std::path::Path, key: &std::path::Path) -> Config {
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = vec![cert.to_path_buf()];
-	config.listen.tls.key = vec![key.to_path_buf()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.cert = vec![cert.to_path_buf()];
+	config.listen.config.tls.key = vec![key.to_path_buf()];
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(WORKERS).unwrap());
-	config.runtime.pin = false;
-	config.runtime.io_uring = true;
+	config.runtime.pin = Some(false);
+	config.runtime.io_uring = Some(true);
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config
 }
@@ -211,7 +211,7 @@ async fn uring_workers_serve_every_configured_version() {
 	let raw = format!("moql://127.0.0.1:{port}/versions");
 	let (version, client) = pinned("moq-transport-22");
 	let publisher = connect(client.with_publisher(&origin), raw.parse().unwrap()).await;
-	assert_eq!(publisher.version(), Some(version), "publisher version");
+	assert_eq!(publisher.live().unwrap().version, version, "publisher version");
 
 	// moq-lite-02 negotiates in the SETUP; moq-transport-22 reads its SETUP off a
 	// uni stream.
@@ -223,7 +223,7 @@ async fn uring_workers_serve_every_configured_version() {
 			let consumer = origin.consume();
 			let mut announced = consumer.routes();
 			let connection = connect(client.with_subscriber(origin), url).await;
-			assert_eq!(connection.version(), Some(version), "{scheme} {name}");
+			assert_eq!(connection.live().unwrap().version, version, "{scheme} {name}");
 
 			let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announced))
 				.await
@@ -374,7 +374,7 @@ async fn uring_workers_drain_on_the_trigger() {
 	});
 	let pending = admissions.next().await.expect("pending admission");
 	trigger.start();
-	let draining = established.draining().expect("connected");
+	let draining = established.live().expect("connected").draining;
 	let goaway = kio::clock::timeout(TIMEOUT, kio::wait(|waiter| draining.poll(waiter)))
 		.await
 		.expect("no GOAWAY after the trigger")
@@ -388,7 +388,7 @@ async fn uring_workers_drain_on_the_trigger() {
 	let (_arrival_lease, arrival_consumer) = moq_auth::lease::Producer::new(moq_auth::Grant::new(all(), all()));
 	pending.grant(arrival_consumer);
 	let arrival = arriving.await.expect("arrival task");
-	let draining = arrival.draining().expect("connected");
+	let draining = arrival.live().expect("connected").draining;
 	let goaway = kio::clock::timeout(Duration::from_secs(1), kio::wait(|waiter| draining.poll(waiter)))
 		.await
 		.expect("an arrival mid-drain was not sent a GOAWAY")
@@ -439,7 +439,7 @@ async fn workers_publish_their_rotated_certificate_fingerprint() {
 		let dir = tempfile::tempdir().expect("tempdir");
 		let (cert, key) = certificate(dir.path());
 		let mut config = uring_config(&cert, &key);
-		config.runtime.io_uring = io_uring;
+		config.runtime.io_uring = Some(io_uring);
 		let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 		let port = relay.quic_addr().expect("worker address").port();
 		let trigger = relay.shutdown_trigger().clone();
@@ -503,11 +503,11 @@ async fn workers_share_a_generated_identity() {
 			continue;
 		}
 		let mut config = Config::default();
-		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-		config.listen.tls.generate = vec!["localhost".into()];
+		config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tls.generate = vec!["localhost".into()];
 		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(WORKERS).unwrap());
-		config.runtime.pin = false;
-		config.runtime.io_uring = io_uring;
+		config.runtime.pin = Some(false);
+		config.runtime.io_uring = Some(io_uring);
 		config.auth.public = vec![moq_auth::Prefix::all()];
 		let relay = Relay::load(config)
 			.await
@@ -559,7 +559,7 @@ async fn an_mtls_client_authenticates_without_a_token() {
 	let mut config = uring_config(&cert, &key);
 	config.auth.public = Vec::new();
 	config.auth.url = Some(spawn_auth_server(mtls_only()).await);
-	config.listen.tls.root = vec![root];
+	config.listen.config.tls.root = vec![root];
 
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.quic_addr().expect("workers bound an address").port();
@@ -887,9 +887,7 @@ async fn uring_forwards_the_setup_token() {
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());
 	ready.wait().await.expect("relay ready");
-	let mut config = moq_tokio::connect::Config::default();
-	config.tls.insecure = Some(true);
-	let tls = config.tls.build().unwrap();
+	let tls = crate::insecure_tls();
 	let client =
 		driver::endpoint::Endpoint::new(Default::default(), std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
 	for webtransport in [false, true] {
@@ -1017,7 +1015,7 @@ fn uring_workers_bound_stalled_handshakes() {
 		let dir = tempfile::tempdir().expect("tempdir");
 		let (cert, key) = certificate(dir.path());
 		let mut config = uring_config(&cert, &key);
-		config.listen.timeout = Some(LISTEN.into());
+		config.listen.config.timeout = Some(LISTEN.into());
 		config.quic.congestion_control = Some(moq_tokio::quic::CongestionControl::Unlimited);
 		let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 		let port = relay.quic_addr().expect("workers bound an address").port();
@@ -1026,9 +1024,7 @@ fn uring_workers_bound_stalled_handshakes() {
 		let running = tokio::spawn(relay.run());
 		ready.wait().await.expect("relay ready");
 
-		let mut config = moq_tokio::connect::Config::default();
-		config.tls.insecure = Some(true);
-		let tls = config.tls.build().expect("tls config");
+		let tls = crate::insecure_tls();
 		let crypto = |alpn: &[u8]| {
 			let mut tls = tls.clone();
 			tls.alpn_protocols = vec![alpn.to_vec()];
@@ -1277,4 +1273,38 @@ fn refuse_rings() {
 		"install the seccomp filter: {}",
 		std::io::Error::last_os_error()
 	);
+}
+
+/// io_uring workers receive one custom generator per steered shard and keep IDs observable.
+#[tokio::test]
+async fn uring_workers_use_builder_cids() {
+	let _ = rind_rustls::default_provider().install_default();
+	if !supported() {
+		return;
+	}
+	let dir = tempfile::tempdir().expect("tempdir");
+	let (cert, key) = certificate(dir.path());
+	let (cids, issued) = crate::counting_cids();
+	let relay = Relay::builder(uring_config(&cert, &key))
+		.with_listen_cids(cids)
+		.load()
+		.await
+		.expect("load relay")
+		.with_signals(false);
+	let port = relay.quic_addr().expect("workers bound an address").port();
+	let running = tokio::spawn(relay.run());
+	let _session = connect(client(), format!("https://127.0.0.1:{port}/cids").parse().unwrap()).await;
+	let values = issued.lock().unwrap().clone();
+	assert_eq!(values.len(), usize::from(WORKERS));
+	for ((worker, shard), _) in &values {
+		let shard = shard
+			.as_ref()
+			.expect("io_uring worker must receive its reuseport shard");
+		assert_eq!(shard.index(), *worker, "worker callback received the wrong shard");
+		assert_eq!(shard.count(), WORKERS, "worker callback received the wrong group size");
+		assert_eq!(shard.generations(), 1, "ordinary io_uring workers have one generation");
+	}
+	assert!(values.iter().map(|(_, count)| *count).sum::<usize>() >= 1);
+	running.abort();
+	let _ = running.await;
 }

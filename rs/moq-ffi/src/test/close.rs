@@ -164,7 +164,7 @@ async fn finish_serves_finished_tracks_until_close() {
 	catalog.finish().unwrap();
 
 	let late = await_announced(&consumer, "finish").await;
-	let track = late.subscribe_track("audio".into(), None).await.unwrap();
+	let track = late.subscribe_track_ordered("audio".into(), None).await.unwrap();
 	let frame = kio::clock::timeout(TIMEOUT, track.read_frame())
 		.await
 		.expect("timed out reading the finished track")
@@ -183,7 +183,7 @@ async fn children(
 ) -> (
 	Arc<MoqTrackProducer>,
 	Arc<MoqMediaTrackProducer>,
-	[Arc<MoqTrackConsumer>; 2],
+	[Arc<MoqOrderedTrackConsumer>; 2],
 ) {
 	let consumer = broadcast.consume().unwrap();
 	let raw = broadcast.publish_track("raw".into(), Some(timed_info())).unwrap();
@@ -196,14 +196,14 @@ async fn children(
 	)
 	.unwrap();
 	let readers = [
-		consumer.subscribe_track("raw".into(), None).await.unwrap(),
-		consumer.subscribe_track("media".into(), None).await.unwrap(),
+		consumer.subscribe_track_ordered("raw".into(), None).await.unwrap(),
+		consumer.subscribe_track_ordered("media".into(), None).await.unwrap(),
 	];
 	(raw, media, readers)
 }
 
 /// Each reader ends with `Unroutable`, the cause of a publisher leaving.
-async fn assert_left<const N: usize>(readers: [Arc<MoqTrackConsumer>; N]) {
+async fn assert_left<const N: usize>(readers: [Arc<MoqOrderedTrackConsumer>; N]) {
 	for reader in readers {
 		let read = kio::clock::timeout(TIMEOUT, reader.read_frame()).await;
 		let Err(err) = read.expect("the track carried on") else {
@@ -218,7 +218,7 @@ async fn assert_left<const N: usize>(readers: [Arc<MoqTrackConsumer>; N]) {
 }
 
 /// Releasing an unfinished producer while the broadcast stays open gives each reader `Dropped`.
-async fn assert_released<const N: usize>(readers: [Arc<MoqTrackConsumer>; N]) {
+async fn assert_released<const N: usize>(readers: [Arc<MoqOrderedTrackConsumer>; N]) {
 	for reader in readers {
 		let read = kio::clock::timeout(TIMEOUT, reader.read_frame()).await;
 		let Err(err) = read.expect("the track carried on") else {
@@ -366,7 +366,7 @@ async fn data_children(
 		Arc<MoqJsonStreamProducer>,
 		Arc<MoqJsonWindowProducer>,
 	),
-	[Arc<MoqTrackConsumer>; 3],
+	[Arc<MoqOrderedTrackConsumer>; 3],
 ) {
 	let consumer = broadcast.consume().unwrap();
 	let track = |name: &str| broadcast.publish_track(name.into(), Some(timed_info())).unwrap();
@@ -387,9 +387,18 @@ async fn data_children(
 		.unwrap(),
 	);
 	let readers = [
-		consumer.subscribe_track("json-snapshot".into(), None).await.unwrap(),
-		consumer.subscribe_track("json-stream".into(), None).await.unwrap(),
-		consumer.subscribe_track("json-window".into(), None).await.unwrap(),
+		consumer
+			.subscribe_track_ordered("json-snapshot".into(), None)
+			.await
+			.unwrap(),
+		consumer
+			.subscribe_track_ordered("json-stream".into(), None)
+			.await
+			.unwrap(),
+		consumer
+			.subscribe_track_ordered("json-window".into(), None)
+			.await
+			.unwrap(),
 	];
 	(writers, readers)
 }
@@ -425,7 +434,7 @@ async fn a_track_is_adopted_by_one_writer() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("json".into(), Some(timed_info())).unwrap();
 	let config = || MoqJsonSnapshotConfig { deltas: false };
-	let failed = track.adopt::<MoqJsonSnapshotProducer>(|_, _| {
+	let failed = track.adopt::<MoqJsonSnapshotProducer>(|_| {
 		assert!(matches!(
 			MoqJsonSnapshotProducer::new(&broadcast, &track, config()),
 			Err(MoqError::Closed)
@@ -457,7 +466,7 @@ async fn a_failed_finish_gives_the_track_up() {
 		video_init(MoqVideoFormat::h264(), h264_init()),
 	)
 	.unwrap();
-	let reader = consumer.subscribe_track("video".into(), None).await.unwrap();
+	let reader = consumer.subscribe_track_ordered("video".into(), None).await.unwrap();
 
 	// A delta slice with no keyframe before it, held by the splitter until the finish flushes it.
 	stream.write(vec![0, 0, 0, 1, 0x61, 0xe0, 0x12, 0x34]).unwrap();
@@ -474,7 +483,7 @@ async fn accepting_a_request_after_close_is_refused() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let dynamic = broadcast.requests().unwrap();
 	let consumer = broadcast.consume().unwrap();
-	let subscribe = tokio::spawn(async move { consumer.subscribe_track("late".into(), None).await });
+	let subscribe = tokio::spawn(async move { consumer.subscribe_track_ordered("late".into(), None).await });
 	let request = dynamic.requested_track().await.unwrap().expect("the requests ended");
 	broadcast.close().unwrap();
 	assert!(matches!(request.accept(None), Err(MoqError::Closed)));
@@ -568,7 +577,7 @@ async fn data_tracks_from_another_broadcast_are_refused() {
 			result.err()
 		);
 	}
-	// A finished track has left its broadcast, so its owner can't be checked.
+	// A finished track takes no new records, so it is refused on its own broadcast too.
 	let finished = broadcast.publish_track("done".into(), Some(timed_info())).unwrap();
 	finished.finish().unwrap();
 	assert!(matches!(

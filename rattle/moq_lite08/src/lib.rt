@@ -1,0 +1,30 @@
+//! Drives a session of moq-lite-08, with no I/O of its own.
+//!
+//! The parts of a node are elsewhere: its tracks, its cache and its route table. This is what is between them and a peer.
+#![total]
+#![never_panics]
+
+mod cast;
+mod claims;
+mod engine;
+pub mod facts;
+pub mod gate;
+mod intake;
+mod listing;
+mod pull;
+mod reply;
+mod serve;
+mod session;
+mod table;
+pub mod transport;
+
+pub use cast::Cast;
+pub use claims::Wanted;
+pub use engine::Engine;
+pub use facts::Facts;
+pub use gate::Pass;
+pub use listing::{Listing, MAX_TRACKS};
+pub use reply::{Reply, Stock, span_of};
+pub use serve::{Serve, Served, Source, View};
+pub use session::{Dialect, Limits, Lite, MIN_WINDOW, Session};
+pub use transport::{Ending, Half, Open, Rank, Streams, Transport};

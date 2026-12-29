@@ -320,7 +320,7 @@ async fn a_past_fetch_trims_padding_and_releases_demand() {
 async fn two_rungs_share_demand_outside_the_video_budget() {
 	let (input, _catalog, track) = source();
 	let mut config = config();
-	config.sessions = moq_transcode::Sessions::new(std::num::NonZeroUsize::MIN);
+	config.lifecycle = moq_transcode::Lifecycle::Limited(moq_transcode::Sessions::new(std::num::NonZeroUsize::MIN));
 	let mut second = AudioRung::new(encode::Codec::Opus);
 	second.layout = Some(moq_audio::Layout::Stereo);
 	config.audio.push(second);
@@ -354,7 +354,7 @@ async fn audio_linger_drains_the_tail_when_the_edge_passes_the_viewer() {
 	let (input, _catalog, track) = source();
 	let mut config = config();
 	let linger = std::time::Duration::from_secs(1);
-	config.linger = linger;
+	config.lifecycle = moq_transcode::Lifecycle::OnDemand { linger };
 	let mut output = Output::new(input.consume(), config);
 	let mut rung = output.track().await;
 	let mut demand = track.demand();
@@ -854,7 +854,7 @@ async fn undecodable_video_keeps_audio_live() {
 	catalog.modify(None).unwrap().video.insert("hevc", video).unwrap();
 	track.append_group(pcm(0, 960)).unwrap().finish_at(20_000).unwrap();
 	let mut config = config();
-	config.decoder.backend = moq_video::decode::Backend::Named("openh264".into());
+	config.decoder.backend = moq_video::decode::Backend::Software;
 	let mut output = Output::new(input.consume(), config);
 	let mut group = output.track().await.fetch_group(0, None).await.unwrap();
 	assert!(group.read_frame().await.unwrap().is_some());

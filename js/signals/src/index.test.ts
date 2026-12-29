@@ -1,7 +1,7 @@
 import { describe, expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, type Installed, Instant, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Computed, type Dispose, Effect, type GetPromise, Once, race, Signal } from "./index.ts";
+import { Computed, Derived, type Dispose, Effect, type GetPromise, Once, race, Signal } from "./index.ts";
 
 const NO_SUBSCRIPTION_WARNING = "Effect did not subscribe to any signals; it will never rerun.";
 
@@ -42,6 +42,19 @@ describe("Signal", () => {
 
 		held.update(() => fn);
 		expect(held.peek()).toBe(fn);
+	});
+
+	test("from shares a Signal, wraps a value, and refuses a read-only readable", () => {
+		const shared = new Signal(1);
+		expect(Signal.from(shared)).toBe(shared);
+		expect(Signal.from<number | undefined>(undefined).peek()).toBeUndefined();
+		// Wrapping one would freeze it into a truthy constant that never changes.
+		const derived = new Derived([shared], (value) => value > 0);
+		const foreign = { peek: () => 1, subscribe: () => () => {}, changed: () => () => {} };
+		for (const readable of [derived, foreign]) {
+			// @ts-expect-error A readable is neither a value nor a Signal.
+			expect(() => Signal.from<number | boolean>(readable)).toThrow(TypeError);
+		}
 	});
 
 	test("subscribers are notified asynchronously", async () => {

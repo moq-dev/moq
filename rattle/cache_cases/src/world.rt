@@ -1,0 +1,364 @@
+//! A cache, a coalescer for its track 0, and an upstream that says what it is told to.
+
+use std::slot::{self as room, Slot};
+use std::time::Duration;
+
+use fetch_coalesce::coalesce::{Action, Coalescer};
+use fetch_coalesce::handler::{Answer, FetchHandler, Step, step};
+use fetch_coalesce::owed::Outcome;
+use fetch_coalesce::request::request;
+use fetch_coalesce::span::{End, Start, Live, Order, Span};
+use group_cache::cache::{GroupCache, Totals};
+use group_cache::group::{Frame, Group, Prev, State, release_all};
+use group_cache::meter::Ticket;
+use group_cache::resolve::Lookup;
+use group_cache::shard::Arrival;
+use kio::clock::Instant;
+use slab_store::store::StreamSlab;
+
+/// The waiters that [`Reply::Got`] can name.
+pub const WAITERS: u64 = 64;
+
+/// A group whose frames have four bytes each.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Made {
+    pub key: u64,
+    pub prev: Prev,
+    pub state: State,
+    pub first_frame: u64,
+    pub frames: u8,
+}
+
+/// A step. Times are in milliseconds.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Op {
+    Advance(u64),
+    // What goes into the cache.
+    Open { track: u32, max_age: Option<u64> },
+    CloseTrack { track: u32 },
+    EndTrack { track: u32, end: u64 },
+    Arrive { track: u32, key: u64, prev: Prev },
+    Insert { track: u32, group: Made, is_live: bool, superseded: Option<u64> },
+    Skip { track: u32, key: u64, prev: Prev },
+    Resize(u64),
+    // What comes out of it.
+    Time { track: u32, t: u64 },
+    Key { track: u32, key: u64 },
+    Oldest { track: u32 },
+    LiveBack { track: u32, latest: u64, millis: u64 },
+    /// How many frames are held of a group.
+    Frames { track: u32, key: u64 },
+    Totals,
+    // Those who wait for the cache to take in more.
+    PollCharged { waiter: u64, next: u64 },
+    CancelCharged { waiter: u64 },
+    Due,
+    // Those who wait for upstream.
+    SetLive(Option<Live>),
+    Request { waiter: u64, span: Span, priority: i8 },
+    Leave { waiter: u64 },
+    Update { waiter: u64, priority: i8 },
+    IsWaiting { waiter: u64 },
+    Settled,
+    /// Takes a step between the coalescer and upstream.
+    Pump,
+    // What upstream will say.
+    Resolve { fetch: u64, start: Option<u64>, end: Option<u64> },
+    Bring { fetch: u64, group: Made },
+    Skipped { fetch: u64, from: u64, to: u64 },
+    Gone { fetch: u64, from: u64, to: u64 },
+    Finish { fetch: u64, is_failed: bool },
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Done,
+    /// A group that no cache may hold, or that has no room.
+    Refused,
+    /// Whether it was inserted, or is waiting.
+    Was(bool),
+    Found(Lookup),
+    At(Option<u64>),
+    Frames(Option<u64>),
+    Totals(Totals),
+    /// Whose ticket came back.
+    Ticket(Option<u64>),
+    Settled(Option<(u64, Outcome)>),
+    /// What upstream was told.
+    Told(Action),
+    /// Upstream said something of this fetch. It is for so many `readers`, of which `waiters` has a bit for each, and `key` is
+    /// that of a group.
+    Got { fetch: u64, key: Option<u64>, readers: u64, waiters: u64, is_kept: bool },
+    Idle,
+    Closed,
+}
+
+struct Upstream {
+    told: Option<Action>,
+    answers: Vec<(u64, Answer)>,
+}
+
+impl FetchHandler for Upstream {
+    fn open(&mut self, fetch: u64, span: Span, is_probe: bool, priority: i8) {
+        self.told = Some(Action::Open { fetch, span, is_probe, priority });
+    }
+
+    fn update(&mut self, fetch: u64, priority: i8) {
+        self.told = Some(Action::Update { fetch, priority });
+    }
+
+    fn cancel(&mut self, fetch: u64) {
+        self.told = Some(Action::Cancel { fetch });
+    }
+
+    fn next(&mut self, _slab: &mut StreamSlab) -> Option<(u64, Answer)> {
+        if self.answers.is_empty() { None } else { Some(self.answers.remove(0)) }
+    }
+}
+
+struct Parts {
+    slab: StreamSlab,
+    cache: GroupCache,
+    coalescer: Coalescer,
+    upstream: Upstream,
+    live: Option<Live>,
+    now: Instant,
+}
+
+/// It has to be closed, or all that it holds leaks.
+#[derive(Drop)]
+pub struct World {
+    parts: Slot<Parts>,
+    is_open: bool,
+    ghost full: { is_open ≡ true → specs.IsFull parts },
+}
+
+fn make(slab: &mut StreamSlab, group: Made) -> Option<Group> {
+    let mut frames = Vec::new();
+    for index in 0..group.frames {
+        let bytes = [(group.key % 256) as u8, index, 0, 0];
+        match slab.append_whole(&bytes) {
+            Some(payload) => {
+                let ts = group.key.saturating_add(index as u64);
+                frames.push(Frame { ts, payload: Some(payload), rest: Vec::new(), inflated_size: None, ext: None });
+            }
+            None => {
+                release_all(frames, slab);
+                return None;
+            }
+        }
+    }
+    Group::new(group.key, group.prev, group.first_frame, group.state, frames, slab)
+}
+
+/// How many frames a group has, if each has the bytes that [`make`] gave it.
+fn read(slab: &StreamSlab, group: &Group) -> u64 {
+    let mut count: u64 = 0;
+    for frame in group.frames().iter() {
+        let wanted = [(group.key() % 256) as u8, (count % 256) as u8, 0, 0];
+        let Some(payload) = &frame.payload else { return u64::MAX };
+        match slab.get(payload) {
+            Some(bytes) if *bytes == wanted => {}
+            _ => return u64::MAX,
+        }
+        count = count.saturating_add(1);
+    }
+    count
+}
+
+fn millis(count: u64) -> Duration {
+    Duration::from_millis(count)
+}
+
+impl Parts {
+    fn new(shards: usize, capacity: u64) -> Parts {
+        Parts {
+            slab: StreamSlab::new(4096, 1024),
+            cache: GroupCache::new(shards, capacity),
+            coalescer: Coalescer::new(),
+            upstream: Upstream { told: None, answers: Vec::new() },
+            live: None,
+            now: Instant::from_nanos(1_000_000_000_000),
+        }
+    }
+
+    fn close(self) -> bool {
+        let Parts { mut slab, cache, coalescer, upstream, live: _, now: _ } = self;
+        let Upstream { told: _, mut answers } = upstream;
+        'answers: while let Some((_, answer)) = answers.pop() {
+            drop_answer(answer, &mut slab);
+        }
+        answers.destroy_empty();
+        let mut settled = coalescer.close();
+        'settled: while let Some(it) = settled.pop() {
+            it.redeem();
+        }
+        settled.destroy_empty();
+        let mut tickets = cache.close(&mut slab);
+        'tickets: while let Some(it) = tickets.pop() {
+            it.redeem();
+        }
+        tickets.destroy_empty();
+        slab.in_use() == 0
+    }
+
+    fn take(&mut self, op: Op) -> Reply {
+        let now = self.now;
+        match op {
+            Op::Advance(count) => {
+                self.now = now.saturating_add(millis(count));
+                Reply::Done
+            }
+            Op::Open { track, max_age } => {
+                self.cache.shard_mut(track).open(track, max_age.map(millis));
+                Reply::Done
+            }
+            Op::CloseTrack { track } => {
+                self.cache.shard_mut(track).close_track(track, &mut self.slab);
+                Reply::Done
+            }
+            Op::EndTrack { track, end } => {
+                self.cache.shard_mut(track).end_track(track, end);
+                Reply::Done
+            }
+            Op::Arrive { track, key, prev } => {
+                self.cache.shard_mut(track).arrive(track, key, prev, now);
+                Reply::Done
+            }
+            Op::Insert { track, group, is_live, superseded } => {
+                let Some(group) = make(&mut self.slab, group) else { return Reply::Refused };
+                let superseded = superseded.map(|ago| now.saturating_sub(millis(ago)));
+                let arrival = if is_live { Arrival::Live { at: now, superseded } } else { Arrival::Fetched };
+                Reply::Was(self.cache.shard_mut(track).insert(track, group, arrival, now, &mut self.slab))
+            }
+            Op::Skip { track, key, prev } => {
+                self.cache.shard_mut(track).skip(track, key, prev, &mut self.slab);
+                Reply::Done
+            }
+            Op::Resize(capacity) => {
+                self.cache.resize(capacity, &mut self.slab);
+                Reply::Done
+            }
+            Op::Time { track, t } => {
+                Reply::Found(self.cache.shard_mut(track).lookup_time(track, t, now, &mut self.slab))
+            }
+            Op::Key { track, key } => {
+                Reply::Found(self.cache.shard_mut(track).lookup_key(track, key, now, &mut self.slab))
+            }
+            Op::Oldest { track } => {
+                Reply::Found(self.cache.shard_mut(track).lookup_oldest(track, now, &mut self.slab))
+            }
+            Op::LiveBack { track, latest, millis: back } => {
+                Reply::At(self.cache.shard(track).live_back(track, latest, millis(back), now))
+            }
+            Op::Frames { track, key } => {
+                let held = self.cache.shard(track).group(track, key);
+                Reply::Frames(held.map(|group| read(&self.slab, group)))
+            }
+            Op::Totals => Reply::Totals(self.cache.totals()),
+            Op::PollCharged { waiter, next } => {
+                Reply::Ticket(self.cache.poll_charged(Ticket::new(waiter, next)).map(Ticket::redeem))
+            }
+            Op::CancelCharged { waiter } => Reply::Ticket(self.cache.cancel(waiter).map(Ticket::redeem)),
+            Op::Due => Reply::Ticket(self.cache.due().map(Ticket::redeem)),
+            Op::SetLive(live) => {
+                self.live = live;
+                Reply::Done
+            }
+            Op::Request { waiter, span, priority } => {
+                let shard = self.cache.shard_mut(0);
+                let more =
+                    request(&mut self.coalescer, shard, 0, waiter, span, priority, self.live, now, &mut self.slab);
+                Reply::At(more)
+            }
+            Op::Leave { waiter } => {
+                self.coalescer.leave(waiter);
+                Reply::Done
+            }
+            Op::Update { waiter, priority } => {
+                self.coalescer.update(waiter, priority);
+                Reply::Done
+            }
+            Op::IsWaiting { waiter } => Reply::Was(self.coalescer.is_waiting(waiter)),
+            Op::Settled => Reply::Settled(match self.coalescer.settled() {
+                Some(it) => Some(it.redeem()),
+                None => None,
+            }),
+            Op::Pump => self.pump(),
+            Op::Resolve { fetch, start, end } => self.say(fetch, Answer::Resolved { start, end }),
+            Op::Bring { fetch, group } => match make(&mut self.slab, group) {
+                Some(group) => self.say(fetch, Answer::Group(group)),
+                None => Reply::Refused,
+            },
+            Op::Skipped { fetch, from, to } => self.say(fetch, Answer::Skipped { from, to }),
+            Op::Gone { fetch, from, to } => self.say(fetch, Answer::Gone { from, to }),
+            Op::Finish { fetch, is_failed } => {
+                self.say(fetch, if is_failed { Answer::Failed } else { Answer::End })
+            }
+        }
+    }
+
+    fn say(&mut self, fetch: u64, answer: Answer) -> Reply {
+        self.upstream.answers.push((fetch, answer));
+        Reply::Done
+    }
+
+    fn pump(&mut self) -> Reply {
+        match step(&mut self.coalescer, &mut self.upstream, &mut self.slab) {
+            Step::Told => match self.upstream.told {
+                Some(action) => Reply::Told(action),
+                None => Reply::Idle,
+            },
+            Step::Idle => Reply::Idle,
+            Step::Got { fetch, answer } => {
+                let mut waiters = 0;
+                let mut readers: u64 = 0;
+                for waiter in self.coalescer.readers(fetch) {
+                    readers = readers.saturating_add(1);
+                    if waiter < WAITERS {
+                        waiters |= 1u64 << (waiter % 64);
+                    }
+                }
+                let group = match answer {
+                    Answer::Group(group) => group,
+                    other => {
+                        drop_answer(other, &mut self.slab);
+                        return Reply::Got { fetch, key: None, readers, waiters, is_kept: false };
+                    }
+                };
+                let key = Some(group.key());
+                let shard = self.cache.shard_mut(0);
+                let is_kept = shard.insert(0, group, Arrival::Fetched, self.now, &mut self.slab);
+                Reply::Got { fetch, key, readers, waiters, is_kept }
+            }
+        }
+    }
+}
+
+fn drop_answer(answer: Answer, slab: &mut StreamSlab) {
+    match answer {
+        Answer::Group(group) => group.release(slab),
+        Answer::Resolved { .. } | Answer::Skipped { .. } | Answer::Gone { .. } | Answer::End | Answer::Failed => {}
+    }
+}
+
+impl World {
+    pub fn new(shards: usize, capacity: u64) -> World {
+        let [mut parts] = room::empty_array();
+        parts.put(Parts::new(shards, capacity));
+        World { parts, is_open: true }
+    }
+
+    pub fn take(&mut self, op: Op) -> Reply {
+        if self.is_open { self.parts.get_mut().take(op) } else { Reply::Closed }
+    }
+
+    /// Gives everything back, and says whether that was all: no slab has a byte that is still in use.
+    pub fn close(&mut self) -> bool {
+        if !self.is_open {
+            return false;
+        }
+        self.is_open = false;
+        self.parts.take().close()
+    }
+}

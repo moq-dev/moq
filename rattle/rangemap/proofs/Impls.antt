@@ -1,0 +1,31 @@
+mod impl_proofs {𝓁} where
+
+from Rattle.core.contracts {𝓁} use cmp-Eq-Members, cmp-PartialEq-Members
+from Rattle.core.specs.Lemmas.Traits.Cmp use all_equal
+from Rattle.core.specs.Traits.Cmp use IsEquivalence, IsPartialEquivalence
+from Rattle.rangemap.crate.declarations {𝓁} use shape-Shape-Members
+from Rattle.rangemap.specs.Lemmas.Queries use partly, runs_laws
+from Rattle.rangemap.specs.Queries use runs_eq
+from std.Bool use true
+
+mod _ (V : Type 0) (V-PartialEq : cmp-PartialEq-Members V) (V-Eq : cmp-Eq-Members V V-PartialEq) where
+  pub runs-impl-Eq-for-Runs-V-laws : IsEquivalence (runs_eq V-PartialEq.eq)
+  runs-impl-Eq-for-Runs-V-laws = runs_laws V-PartialEq.eq V-Eq.laws
+
+  pub runs-impl-PartialEq-for-Runs-V-laws : IsPartialEquivalence (runs_eq V-PartialEq.eq)
+  runs-impl-PartialEq-for-Runs-V-laws = partly runs-impl-Eq-for-Runs-V-laws
+
+mod _ (R V : Type 0) (R-Shape : shape-Shape-Members R) (V-PartialEq : cmp-PartialEq-Members V)
+    (V-Eq : cmp-Eq-Members V V-PartialEq) where
+  pub map-impl-Eq-for-Map-R-V-laws : IsEquivalence (runs_eq V-PartialEq.eq)
+  map-impl-Eq-for-Map-R-V-laws = runs_laws V-PartialEq.eq V-Eq.laws
+
+  pub map-impl-PartialEq-for-Map-R-V-laws : IsPartialEquivalence (runs_eq V-PartialEq.eq)
+  map-impl-PartialEq-for-Map-R-V-laws = partly map-impl-Eq-for-Map-R-V-laws
+
+mod _ (R : Type 0) (R-Shape : shape-Shape-Members R) where
+  pub set-impl-Eq-for-Set-R-laws : IsEquivalence (runs_eq {V = Unit {0}} λ _ _. true)
+  set-impl-Eq-for-Set-R-laws = runs_laws (λ _ _. true) all_equal
+
+  pub set-impl-PartialEq-for-Set-R-laws : IsPartialEquivalence (runs_eq {V = Unit {0}} λ _ _. true)
+  set-impl-PartialEq-for-Set-R-laws = partly set-impl-Eq-for-Set-R-laws

@@ -1,7 +1,7 @@
 import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type { Broadcast } from "../broadcast.ts";
+import type { BroadcastReader } from "../broadcast.ts";
 import type { Key } from "../feedback.ts";
 import { SupportProbe } from "../support-probe.ts";
 import type { Origin } from "../sync.ts";
@@ -93,7 +93,7 @@ export type Target = {
 /** Signals the source reads. */
 export type SourceInput = {
 	/** The broadcast to read video from. */
-	broadcast: Getter<Broadcast | undefined>;
+	broadcast: Getter<BroadcastReader | undefined>;
 	/** The desired rendition, or automatic selection when unset. */
 	target: Getter<Target | undefined>;
 
@@ -168,17 +168,20 @@ export class Source {
 	readonly #origin = new Signal<Origin | undefined>(undefined);
 	/** The timeline origin of the catalog snapshot the selection came from, set with it. @internal */
 	readonly origin: Getter<Origin | undefined> = this.#origin;
-	readonly #from = new Signal<Broadcast | undefined>(undefined);
+	readonly #from = new Signal<BroadcastReader | undefined>(undefined);
 	/** The broadcast whose catalog the selection came from, set with it. @internal */
-	readonly from: Getter<Broadcast | undefined> = this.#from;
+	readonly from: Getter<BroadcastReader | undefined> = this.#from;
 	readonly #snapshot = new Signal<number | undefined>(undefined);
 	/** The sequence of the catalog snapshot the selection came from, set with it. @internal */
 	readonly snapshot: Getter<number | undefined> = this.#snapshot;
 
+	/** The smallest rendition whatever the target asks for, else the cheapest among unsized ones. @internal */
+	readonly lightest: Getter<{ id: string; playback: PlaybackIdentity } | undefined>;
+
 	// The last defined `rate`, held while it is unknown, such as across a reconnect.
 	#rate: number | undefined;
 	// The last broadcast seen by #runSupported, so switching broadcasts resets selection hysteresis.
-	#broadcast: Broadcast | undefined;
+	#broadcast: BroadcastReader | undefined;
 	// The last selected rendition, held up to the full rate before rate-steered selection switches down.
 	#track: string | undefined;
 
@@ -207,6 +210,12 @@ export class Source {
 			rate: getter(props?.rate),
 		};
 
+		this.lightest = this.#signals.computed((effect) => {
+			const available = enabledRenditions(effect.get(this.#out.available));
+			const id = choose(effect.get(this.#out.catalog), available, { pixels: 0, bitrate: 0 }, undefined, NONE);
+			if (id === undefined) return undefined;
+			return { id, playback: playbackIdentity({ ...available[id], codec: this.#probe.codec(id) }) };
+		});
 		this.#signals.run(this.#runCatalog.bind(this));
 		this.#signals.run(this.#runSupported.bind(this));
 		this.#signals.run(this.#runSelected.bind(this));
@@ -236,7 +245,7 @@ export class Source {
 		const target = this.in.target.peek();
 		const rate = this.in.rate.peek() ?? this.#rate;
 		const observed = observedOn(
-			broadcast?.in.name.peek(),
+			broadcast?.path.peek(),
 			broadcast?.out.active?.peek(),
 			this.#observed.peek(),
 			renditions,
@@ -313,7 +322,7 @@ export class Source {
 	observe(key: Key, media: Media, rate: number, active?: Moq.Broadcast.Consumer): void {
 		// Another broadcast's, such as an outgoing one still read during a switch, is other media.
 		const broadcast = this.in.broadcast.peek();
-		if (!broadcast || key.path !== broadcast.in.name.peek()) return;
+		if (!broadcast || key.path !== broadcast.path.peek()) return;
 		const current = broadcast.out.active?.peek();
 		if (active !== current) return;
 		if (current !== undefined && current.closed.peek() !== undefined) return;
@@ -336,7 +345,7 @@ export class Source {
 	// The rates observed on the broadcast selection reads now, of the media `available` still reads.
 	#observing(effect: Effect, available: Record<string, Catalog.VideoConfig>): ReadonlyMap<string, number> {
 		const broadcast = effect.get(this.in.broadcast);
-		const path = broadcast && effect.get(broadcast.in.name);
+		const path = broadcast && effect.get(broadcast.path);
 		const active = broadcast?.out.active && effect.get(broadcast.out.active);
 		return observedOn(path, active, effect.get(this.#observed), available, (closed) => effect.get(closed));
 	}
@@ -351,8 +360,7 @@ export class Source {
 	 */
 	fail(key: Key, playback: PlaybackIdentity, media: unknown, active?: Moq.Broadcast.Consumer): boolean {
 		const broadcast = this.in.broadcast.peek();
-		if (!broadcast || key.path !== broadcast.in.name.peek() || active !== broadcast.out.active?.peek())
-			return false;
+		if (!broadcast || key.path !== broadcast.path.peek() || active !== broadcast.out.active?.peek()) return false;
 		const available = enabledRenditions(this.#out.available.peek());
 		const previous = this.#failures.peek();
 		const same = previous?.path === key.path && previous.active === active;
@@ -362,6 +370,24 @@ export class Source {
 		this.#failures.set({ path: key.path, active, renditions });
 		if (pinned(available, this.in.target.peek())) return false;
 		return Object.keys(available).some((id) => id !== key.id && !this.#skipped.has(id));
+	}
+
+	/**
+	 * The pixel cap under which selection moves off the rendition `id` to a smaller one, given the
+	 * caller's `target`, or undefined when nothing it may select is smaller.
+	 *
+	 * @internal
+	 */
+	under(effect: Effect, id: string, target: Target | undefined): number | undefined {
+		const available = enabledRenditions(effect.get(this.#out.available));
+		if (!Object.hasOwn(available, id) || pinned(available, target)) return undefined;
+		const area = (config: Catalog.VideoConfig) => (config.codedWidth ?? 0) * (config.codedHeight ?? 0);
+		const size = area(available[id]);
+		const pixels = Math.min(target?.pixels ?? size, size - 1);
+		if (pixels <= 0) return undefined;
+		const candidates = effect.get(this.#candidates);
+		const next = choose(effect.get(this.#out.catalog), candidates, { ...target, pixels }, undefined, NONE);
+		return next !== undefined && area(candidates[next]) > 0 && area(candidates[next]) < size ? pixels : undefined;
 	}
 
 	/** Forget which renditions failed, so selection may pick them again. @internal */
@@ -380,7 +406,7 @@ export class Source {
 		const skipped = new Set<string>();
 		const broadcast = effect.get(this.in.broadcast);
 		const failures = effect.get(this.#failures);
-		if (!broadcast || !failures || failures.path !== effect.get(broadcast.in.name)) return skipped;
+		if (!broadcast || !failures || failures.path !== effect.get(broadcast.path)) return skipped;
 		if (failures.active !== (broadcast.out.active && effect.get(broadcast.out.active))) return skipped;
 		for (const [id, { playback, media }] of failures.renditions) {
 			if (!Object.hasOwn(available, id)) continue;

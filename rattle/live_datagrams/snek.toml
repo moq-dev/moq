@@ -1,0 +1,2 @@
+# The newest datagrams of a track, for one writer and many readers.
+deps = ["kio", "live_track", "slab_store", "waiters"]

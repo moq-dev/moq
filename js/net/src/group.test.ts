@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { Duration, now, yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
 import { useManualClock } from "./clock.test-util.ts";
 import { FrameTooLarge, ProtocolViolation, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
@@ -325,14 +325,14 @@ function pair(key: bigint) {
 test("closing a consumer releases only that handle", async () => {
 	const { producer, consumer } = pair(0n);
 	const other = producer.consume();
-	producer.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.now() });
+	producer.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.fromInstant(now()) });
 
 	consumer.close();
 	expect(await consumer.closed).toBeNull();
 	expect(producer.closed.peek()).toBeUndefined();
 
 	// The group stays writable, and another reader sees every frame and the end.
-	producer.writeFrame({ payload: new Uint8Array([2]), timestamp: Timestamp.now() });
+	producer.writeFrame({ payload: new Uint8Array([2]), timestamp: Timestamp.fromInstant(now()) });
 	producer.finish();
 	expect((await other.readFrame())?.payload[0]).toBe(1);
 	expect((await other.readFrame())?.payload[0]).toBe(2);
@@ -352,12 +352,12 @@ test("closing a consumer ends its own parked reads", async () => {
 
 	// The other reader is still parked on the open group, and reads the next frame.
 	const next = other.readFrame();
-	producer.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.now() });
+	producer.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.fromInstant(now()) });
 	expect((await next)?.payload[0]).toBe(1);
 	expect(other.closed.peek()).toBeUndefined();
 
 	// A later write never reaches the released handle, so it takes nothing from the other reader.
-	producer.writeFrame({ payload: new Uint8Array([2]), timestamp: Timestamp.now() });
+	producer.writeFrame({ payload: new Uint8Array([2]), timestamp: Timestamp.fromInstant(now()) });
 	expect(consumer.done).toBe(true);
 	expect(consumer.tryReadFrame()).toBeUndefined();
 	expect(await consumer.readFrame()).toBeUndefined();
@@ -410,20 +410,20 @@ test("empty frames consume tail storage without a frame count ceiling", async ()
 test("a closed group rejects a further write without discarding committed frames", async () => {
 	const { producer, consumer } = pair(0n);
 	for (let i = 0; i < 9000; i++) {
-		producer.writeFrame({ payload: new Uint8Array([i & 0xff]), timestamp: Timestamp.now() });
+		producer.writeFrame({ payload: new Uint8Array([i & 0xff]), timestamp: Timestamp.fromInstant(now()) });
 	}
 	producer.finish();
 
-	expect(() => producer.writeFrame({ payload: new Uint8Array([0]), timestamp: Timestamp.now() })).toThrow(
-		"group is closed",
-	);
+	expect(() =>
+		producer.writeFrame({ payload: new Uint8Array([0]), timestamp: Timestamp.fromInstant(now()) }),
+	).toThrow("group is closed");
 	expect(producer.closed.peek()).toBeNull();
 	expect((await consumer.readFrame())?.payload[0]).toBe(0);
 });
 
 test("an abort after finish keeps the clean outcome", async () => {
 	const { producer, consumer } = pair(0n);
-	producer.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.now() });
+	producer.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.fromInstant(now()) });
 	producer.finish();
 	hooks.abortGroup(producer, new Error("boom"));
 
@@ -436,7 +436,7 @@ test("a read that starts later skips frames below it instead of returning them",
 	const { producer, consumer } = pair(0n);
 
 	for (let i = 0; i < 10; i++) {
-		producer.writeFrame({ payload: new Uint8Array([i]), timestamp: Timestamp.now() });
+		producer.writeFrame({ payload: new Uint8Array([i]), timestamp: Timestamp.fromInstant(now()) });
 	}
 
 	expect(await consumer.readFrameIndex({ from: 5 })).toMatchObject({
@@ -448,8 +448,8 @@ test("a read that starts later skips frames below it instead of returning them",
 
 test("a group with no eviction reads every frame without error", async () => {
 	const { producer, consumer } = pair(0n);
-	producer.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.now() });
-	producer.writeFrame({ payload: new Uint8Array([2]), timestamp: Timestamp.now() });
+	producer.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.fromInstant(now()) });
+	producer.writeFrame({ payload: new Uint8Array([2]), timestamp: Timestamp.fromInstant(now()) });
 	producer.finish();
 
 	expect((await consumer.readFrame())?.payload[0]).toBe(1);

@@ -1,7 +1,11 @@
+[![Documentation](https://docs.rs/moq-video/badge.svg)](https://docs.rs/moq-video)
+[![Crates.io](https://img.shields.io/crates/v/moq-video.svg)](https://crates.io/crates/moq-video)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
+
 # moq-video
 
 Native video capture, encoding, decoding, and publishing for
-[Media over QUIC](https://github.com/moq-dev/moq).
+[Media over QUIC](https://github.com/moq-dev/moq). Guide: [doc.moq.dev/lib/rs/moq-video](https://doc.moq.dev/lib/rs/moq-video).
 
 The video counterpart to [`moq-audio`](https://crates.io/crates/moq-audio).
 Everything is native per-platform code with no ffmpeg dependency: capture, color
@@ -157,8 +161,8 @@ choice (`Auto` / `Hardware` / `Software` / a named backend).
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`), kodecs-h264 (feature `kodecs-h264-encode`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
-| H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | OpenH264 (feature `openh264`), kodecs-h264 (feature `kodecs-h264-encode`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`, NVIDIA Jetson), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
 | AV1 | none | none | none | VAAPI (feature `vaapi`) | none |
 
 Every backend emits Annex-B with in-band parameter sets (SPS/PPS, plus VPS for
@@ -206,9 +210,10 @@ Public entry points:
 
 - `encode::publish_capture(...)` captures a webcam, encodes it, and publishes it,
   returning a `Publication` that reports its state and the `Driver` to run:
-  the track and catalog are advertised up front, and the camera stays open
-  whether or not anyone is watching. With `Capture::on_demand`, the camera opens
+  the track and catalog are advertised up front. By default, the camera opens
   only while a subscriber is watching and is released when the last one leaves.
+  Set `Capture::on_demand` to `false` to keep it open whether or not anyone is
+  watching.
 - `encode::Producer` encodes raw frames you supply and publishes them
   (`write(frame)`), registering the catalog rendition up front. Given the
   connection's bandwidth allocator, it retunes the encoder to its grant between
@@ -221,11 +226,12 @@ Public entry points:
 - `encode::Publisher` publishes frames you encoded yourself (`publish(&Encoded)`),
   handling the catalog and framing. Each is published at its own timestamp.
 
-The default features are `nvidia`, `v4l2`, `vaapi`, and `mediacodec`.
-Enable `vulkan-video` for Vulkan Video encoding of external images on Linux.
+The default feature set is empty. Enable `mediacodec`, `nvidia`, `v4l2`, or
+`vaapi` explicitly for the hardware backends your build uses. Enable
+`vulkan-video` for Vulkan Video encoding of external images on Linux.
 Every build includes the pure-Rust `kodecs-h264` software H.264 decoder.
 Software H.264 encoding is opt-in: `openh264` selects the faster vendored C++
-OpenH264 encoder/decoder (enable it wherever a GPU-less host is expected), and
+OpenH264 encoder (enable it wherever a GPU-less host is expected), and
 `kodecs-h264-encode` enables the slower pure-Rust `kodecs-h264` encoder (which
 warns when it encodes slower than real time). `nvidia` and `vaapi` are
 Linux-only, `dlopen` their drivers at runtime, and need no build-time toolkit
@@ -242,14 +248,14 @@ the archive, as the Nix dev shell does). `render` is also opt-in so codec-only
 consumers do not compile wgpu. It compiles one wgpu backend: Metal on Apple
 platforms, DX12 on Windows, and Vulkan elsewhere. To draw through another, such
 as GL on a machine without a Vulkan driver, enable that feature on your own
-`wgpu` dependency (`cargo add wgpu@30 --no-default-features --features gles`).
+`wgpu` dependency (`cargo add wgpu@31 --no-default-features --features gles`).
 With its default features on, `wgpu` compiles every backend.
 
 ### External Vulkan producers
 
 External Linux Vulkan producers construct `frame::vulkan::Slot` from exported
 memory and timeline FDs, an `Image` describing the exact Vulkan allocation,
-and a guard retaining the producer's allocation. The constructor
+and a guard retaining the producer's allocation. The unsafe constructor
 requires the original allocation size, memory type for opaque FDs, and
 matching image creation parameters. Before signalling ready, release ownership
 to `VK_QUEUE_FAMILY_EXTERNAL` in `GENERAL` layout. Acquire it back in the same
@@ -314,7 +320,7 @@ Backends are tried hardware-first, like encode:
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`), kodecs-h264 | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | kodecs-h264 | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`) | MediaCodec (feature `mediacodec`, API 26+) |
 | H.265 | none | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`, on an NVIDIA Jetson) | MediaCodec (feature `mediacodec`, API 26+) |
 | AV1 | none | none | none | NVDEC (feature `nvidia`), V4L2 (feature `v4l2`, on an NVIDIA Jetson) | MediaCodec (feature `mediacodec`, when the device provides it) |
 | VP8, VP9 | libvpx (feature `vpx`) | none | none | none | none |
@@ -366,9 +372,9 @@ playout clock or split latency into network and decode time.
 Common feature sets:
 
 ```bash
-cargo add moq-video                                      # native defaults, no OpenH264 or renderer
-cargo add moq-video --features openh264                  # add the faster OpenH264 software fallback
-cargo add moq-video --no-default-features --features openh264  # software H.264 only
-cargo add moq-video --no-default-features --features nvidia    # Linux NVIDIA only
+cargo add moq-video                                      # platform codecs on Apple/Windows, software H.264 decode elsewhere
+cargo add moq-video --features nvidia,vaapi              # add selected Linux hardware backends
+cargo add moq-video --features openh264                  # add the faster OpenH264 software encoder
+cargo add moq-video --features nvidia                    # Linux NVIDIA only
 cargo add moq-video --features render                    # add the wgpu renderer
 ```

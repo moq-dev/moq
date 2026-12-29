@@ -129,6 +129,19 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	let dragging = false;
 	let hasInteracted = false;
 
+	// While a group's delay applies, the control shows the delay but doesn't set it.
+	parent.run((effect) => {
+		const disabled = effect.get(watch.sync.out.timeline).kind === "joined";
+		viz.setAttribute("aria-disabled", disabled.toString());
+		viz.tabIndex = disabled ? -1 : 0;
+		help.style.display = disabled || hasInteracted ? "none" : "";
+		// A drag begun while playing alone ends once the group's delay applies.
+		if (disabled && dragging) {
+			dragging = false;
+			viz.classList.remove("buffer-visualization--dragging");
+		}
+	});
+
 	parent.run((effect) => {
 		const delay = effect.get(watch.sync.out.delay).asMillis();
 		// A delay can sit past the track's end: the line stops there, the label keeps it exact.
@@ -155,6 +168,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	};
 
 	parent.event(viz, "mousedown", (e) => {
+		if (watch.sync.out.timeline.peek().kind === "joined") return;
 		dragging = true;
 		viz.classList.add("buffer-visualization--dragging");
 		interact();
@@ -162,7 +176,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	});
 
 	parent.event(document, "mousemove", (e) => {
-		if (dragging) updateFromX(e.clientX);
+		if (dragging && watch.sync.out.timeline.peek().kind !== "joined") updateFromX(e.clientX);
 	});
 
 	parent.event(document, "mouseup", () => {
@@ -172,6 +186,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	});
 
 	parent.event(viz, "keydown", (e) => {
+		if (watch.sync.out.timeline.peek().kind === "joined") return;
 		let delta = 0;
 		if (e.key === "ArrowRight" || e.key === "ArrowUp") {
 			delta = RANGE_STEP;

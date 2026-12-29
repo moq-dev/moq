@@ -4,7 +4,7 @@
 
 Replace all remaining root glob re-exports (`pub use *;`) in `moq-relay`, `moq-net`, and `moq-auth` with explicit curated export lists (matching `moq-tokio/src/lib.rs`), tighten internal submodules and helper visibility across `moq-relay` and `moq-tokio` so internal refactors stop breaking downstream crates, and derive `PartialEq` on pure config structs (such as `moq_relay::stats::Config` once non-serializable hooks move off it).
 
-Non-goals: gating `usage-rs` behind a `cli` feature (the maintainer decided on 2026-12-25 to keep `usage-rs` unconditional), redesigning `moq_relay::Config` programmatic hooks (tracked in [Move moq_relay::Config programmatic hooks onto a builder and simplify tls::Listen client auth](/quest/0.23/relay-programmatic-builder.md)), or changing wire protocols.
+Non-goals: gating `usage-rs` behind a `cli` feature (the maintainer decided on 2026-12-25 to keep `usage-rs` unconditional), or changing wire protocols.
 
 ## Plan
 
@@ -31,7 +31,7 @@ Implementation guidance:
     - Demote crate-only items and modules to `pub(crate)` where no external/embedder contract requires them (for example, `moq_tokio::secret::Redacted`, internal fields/constructors, and non-embedder plumbing inside `moq_relay::{internal,listener,runtime}`, keeping config types referenced by `moq_relay::Config` reachable and any shared workspace helper like `moq_tokio::panic::isolate` / `moq_relay::listener::Server` cleanly scoped or consolidated so `moq-cli` and `moq-ffi` stay clean).
     - Where a module exists only for `moq-cli` or `moq-ffi` within the workspace and has no external stability contract, decide per item whether it belongs as a clean documented public API, a narrowed re-export, or moved to the single crate that uses it.
 - **Derive `PartialEq` (and `Eq` where valid) on pure data config structs**:
-  - Audit `Config` structs across `moq-relay` (including `moq_relay::stats::Config` once its non-serializable hooks move in [relay-programmatic-builder.md](/quest/0.23/relay-programmatic-builder.md), plus `limits`, `handoff`, `runtime`, `internal`, `auth`), `moq-tokio`, and `moq-auth`, deriving `PartialEq` (and `Eq` where fields allow) so embedders and config-reload checks can compare configs directly without hand-writing field-by-field comparisons.
+  - Audit the remaining `Config` structs (`moq-auth`, plus any in `moq-tokio` outside `moq_relay::Config`, whose own tree already derives it), deriving `PartialEq` (and `Eq` where fields allow) so embedders and config-reload checks can compare configs directly without hand-writing field-by-field comparisons.
 - **Migration & verification**:
   - Document any removed or relocated root re-exports and narrowed modules in `rs/moq-relay/MIGRATE.md`, `rs/moq-tokio/MIGRATE.md`, `rs/moq-net/MIGRATE.md`, and `rs/moq-auth/MIGRATE.md`, and mark the PR with `!`.
   - Run `just check` and verify `cargo doc --no-deps` renders clean, intentional crate roots with zero `missing_docs` warnings.
@@ -42,12 +42,4 @@ Public API: breaking across `moq-relay`, `moq-tokio`, `moq-net`, and `moq-auth` 
 
 ## Required
 
-- [Move moq_relay programmatic hooks onto Relay::builder and type moq_crypto::tls::{Connect, Listen}](/quest/0.23/relay-programmatic-builder.md) - removes non-serializable hooks from `moq_relay::Config` and `stats::Config`, unlocking `PartialEq`
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - settles `moq-net` and `moq-wire`'s final root surface before locking explicit re-export lists
-
-## Related
-
-- [Move moq_relay::Config programmatic hooks onto a builder and simplify tls::Listen client auth](/quest/0.23/relay-programmatic-builder.md) - removes non-serializable hooks from `moq_relay::Config` and `stats::Config`, unlocking `PartialEq`
-- [Clean up relay CLI flags](/quest/0.23/cli-relay-flag-cleanup.md) - companion `0.23` relay config cleanup
-- [Empty default features on moq-video and moq-transcode](/quest/0.23/empty-media-default-features.md) - sibling `0.23` Rust packaging cleanup
-- [Feature-gate embedded-unused HTTP, metrics, io_uring, and TOML stacks in moq-relay](/quest/0.23/relay-embedded-features.md) - `moq-relay` embedded feature gates

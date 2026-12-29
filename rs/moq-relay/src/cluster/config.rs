@@ -26,7 +26,7 @@ use super::{
 /// topology: a moq-lite-07 route names each relay it crossed, and older versions
 /// carry that hop list on each broadcast.
 #[serde_with::serde_as]
-#[derive(usage_rs::Args, Clone, Debug, serde::Serialize, serde::Deserialize, Default)]
+#[derive(usage_rs::Args, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde_with::skip_serializing_none]
 #[serde(default, deny_unknown_fields)]
@@ -158,15 +158,19 @@ pub struct Config {
 	/// otherwise waits out the idle timeout, or forever while the session stays up.
 	/// While such a track is read, another publisher at the path is also watched in turn, and
 	/// once the one it reads shows no new frame for that budget while the other advances,
-	/// followers here move to the other. Boolean flag, off by default.
+	/// followers here move to the other. Off by default.
 	#[usage(
 		name = "cluster-standby",
 		long = "cluster-standby",
 		env = "MOQ_CLUSTER_STANDBY",
 		setting = "cluster.standby",
-		bool_value
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
 	)]
-	pub standby: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub standby: Option<bool>,
 }
 
 impl Config {
@@ -191,8 +195,13 @@ impl Config {
 	/// Refuse a setting that only a dialed peer or API reads, set with none to read it.
 	pub(crate) fn check_dials(&self) -> anyhow::Result<()> {
 		anyhow::ensure!(
-			self.api.root.is_empty() || self.api.url.is_some(),
-			"--cluster-api-root requires --cluster-api-url"
+			self.api.root.is_empty()
+				|| self
+					.api
+					.url
+					.as_deref()
+					.is_some_and(|url| url::Url::parse(url).is_ok_and(|url| url.scheme() == "https")),
+			"--cluster-api-root requires --cluster-api-url with an https:// URL"
 		);
 		anyhow::ensure!(
 			self.token.is_none() || self.dials_statics(),
@@ -250,14 +259,13 @@ impl Config {
 /// so a rack or a home lab meshes with no seed list and no shared rendezvous.
 /// A LAN peer authenticates with its mDNS credential on `/.cluster/<credential>`
 /// and is never handed [`Config::token`].
-#[derive(usage_rs::Args, Clone, serde::Serialize, serde::Deserialize, Default)]
+#[derive(usage_rs::Args, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde_with::skip_serializing_none]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct LanConfig {
-	/// Enable mDNS discovery. Boolean flag: pass `--cluster-lan` (or `=true` /
-	/// `=false`). Advertises the listener fingerprint when the certificate was
+	/// Enable mDNS discovery. Advertises the listener fingerprint when the certificate was
 	/// generated or supplied in-memory, the `--cluster-node` URL when one
 	/// is configured, and needs at least one of them.
 	#[usage(
@@ -265,9 +273,13 @@ pub struct LanConfig {
 		long = "cluster-lan",
 		env = "MOQ_CLUSTER_LAN",
 		setting = "cluster.lan.enabled",
-		bool_value
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
 	)]
-	pub enabled: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub enabled: Option<bool>,
 
 	/// A file holding the shared key admitting a peer to the LAN mesh, as 64
 	/// hexadecimal characters (`openssl rand -hex 32`).
@@ -341,18 +353,23 @@ impl LanConfig {
 		scope
 	}
 
+	/// Whether the LAN mesh is on.
+	pub fn enabled(&self) -> bool {
+		self.enabled.unwrap_or_default()
+	}
+
 	/// Reject a secret or app configured without the mesh that would read it.
 	pub fn validate(&self) -> anyhow::Result<()> {
 		anyhow::ensure!(
-			self.secret.is_none() || self.enabled,
+			self.secret.is_none() || self.enabled(),
 			"--cluster-lan-secret requires --cluster-lan=true"
 		);
 		anyhow::ensure!(
-			self.app.is_none() || self.enabled,
+			self.app.is_none() || self.enabled(),
 			"--cluster-lan-app requires --cluster-lan=true"
 		);
 		anyhow::ensure!(
-			self.priority.is_none() || self.enabled,
+			self.priority.is_none() || self.enabled(),
 			"--cluster-lan-priority requires --cluster-lan=true"
 		);
 		Ok(())
@@ -434,6 +451,13 @@ pub struct Options {
 	/// Stats publishing on the cluster's origin. Disabled by default.
 	pub stats: crate::stats::Config,
 
+	/// Collect stats as this describes, in full and aggregate modes; see
+	/// [`Builder::with_stats_registry`](crate::Builder::with_stats_registry).
+	pub stats_registry: moq_net::stats::Config,
+
+	/// Observe each drained stats report synchronously. Requires `stats.mode = "full"`.
+	pub stats_observer: Option<moq_stats::produce::Observer>,
+
 	/// Holds the stats broadcasts unannounced until this resolves, or its sender drops, so
 	/// a relay serving beside the one it replaces announces the node's broadcast only once
 	/// that one is gone. `None` announces from the start. Counters are still drained
@@ -449,7 +473,7 @@ pub struct Options {
 
 	/// What peer dials go from in place of real sockets, for tests on `kio::clock::sim`;
 	/// see [`moq_tokio::client::Sim`]. `None` dials over sockets.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub sim: Option<moq_tokio::client::Sim>,
 }
 

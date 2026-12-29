@@ -12,10 +12,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from importlib import metadata
+from typing import cast
 
 from moq_ffi import (
     MoqBackoff,
+    MoqBound,
     MoqClientTls,
+    MoqClientTrust,
     MoqCompression,
     MoqCongestionControl,
     MoqConnectionStats,
@@ -27,8 +30,10 @@ from moq_ffi import (
     MoqOrder,
     MoqQuicConfig,
     MoqRange,
+    MoqServerTls,
     MoqSubscription,
     MoqTimestamp,
+    MoqTlsKeyPair,
     MoqTokenStatus,
     MoqTokenVerdict,
     MoqTrackInfo,
@@ -38,6 +43,30 @@ from moq_ffi import (
 )
 
 _MICROSECOND = timedelta(microseconds=1)
+
+
+class Bound:
+    """Constructors for duration bounds used by client and reconnect settings."""
+
+    @staticmethod
+    def DEFAULT() -> MoqBound:
+        return cast(MoqBound, MoqBound.DEFAULT())
+
+    @staticmethod
+    def DURATION(*, value: timedelta) -> MoqBound:
+        return cast(MoqBound, MoqBound.DURATION(value=value))
+
+    @staticmethod
+    def UNLIMITED() -> MoqBound:
+        return cast(MoqBound, MoqBound.UNLIMITED())
+
+
+def _bound(value: timedelta | MoqBound | None) -> MoqBound:
+    if value is None:
+        return cast(MoqBound, MoqBound.DEFAULT())
+    if isinstance(value, timedelta):
+        return cast(MoqBound, MoqBound.DURATION(value=value))
+    return value
 
 
 def _implementation(prefix: str | None) -> str:
@@ -348,7 +377,7 @@ class Backoff:
     ``TOO_MANY_REQUESTS``: any other first connect raises its error rather than retrying.
 
     The delay starts at ``initial``, multiplies by ``multiplier`` after each failed
-    attempt, and caps at ``max``; ``max_unlimited=True`` lifts the cap instead. After
+    attempt, and caps at ``max``. Use ``Bound.UNLIMITED()`` to lift the cap. After
     ``timeout`` of consecutive failures the connection gives up. ``None`` keeps each
     default: 200ms, x2, 5s, and no give-up. Zero means zero: ``timedelta(0)`` retries
     at once as ``initial`` or ``max``, and gives up at the first failure as ``timeout``.
@@ -356,67 +385,82 @@ class Backoff:
 
     initial: timedelta | None = None
     multiplier: int | None = None
-    max: timedelta | None = None
-    max_unlimited: bool = field(default=False, kw_only=True)
+    max: timedelta | MoqBound | None = None
     timeout: timedelta | None = None
 
     def _ffi(self) -> MoqBackoff:
         return MoqBackoff(
             initial=self.initial,
             multiplier=self.multiplier,
-            max=self.max,
-            max_unlimited=self.max_unlimited,
+            max=_bound(self.max),
             timeout=self.timeout,
         )
 
 
+TlsKeyPair = MoqTlsKeyPair
+
+
+class ClientTrust:
+    """Choose one server verification policy. Only use INSECURE for local development."""
+
+    @staticmethod
+    def SYSTEM() -> MoqClientTrust:
+        return cast(MoqClientTrust, MoqClientTrust.SYSTEM())
+
+    @staticmethod
+    def ROOTS(roots: Sequence[str], *, system: bool = False) -> MoqClientTrust:
+        """Trust PEM root files and optionally the platform roots."""
+        return cast(MoqClientTrust, MoqClientTrust.ROOTS(roots=_strs(roots, "roots"), system=system))
+
+    @staticmethod
+    def FINGERPRINTS(hashes: Sequence[str]) -> MoqClientTrust:
+        """Pin the server to one of the hex SHA-256 certificate fingerprints."""
+        return cast(MoqClientTrust, MoqClientTrust.FINGERPRINTS(hashes=_strs(hashes, "hashes")))
+
+    @staticmethod
+    def INSECURE() -> MoqClientTrust:
+        return cast(MoqClientTrust, MoqClientTrust.INSECURE())
+
+
 @dataclass(frozen=True)
 class ClientTls:
-    """Certificate trust and the mTLS identity for a :class:`Client`.
+    """Verify the server with ``trust`` and optionally present an mTLS identity.
 
-    ``insecure`` skips certificate verification, for local development only. ``roots``
-    are PEM root certificate files to trust instead of the platform roots, and
-    ``system_roots`` whether to also trust the platform roots (``None`` trusts them only
-    when ``roots`` is empty). ``fingerprints`` pin the peer to hex SHA-256 certificate
-    fingerprints, accepting what :meth:`Server.cert_fingerprints` reports. ``cert`` and
-    ``key`` are the paired PEM chain and private key to present for mTLS. ``host_name``
-    verifies the certificate against another name (SNI) than the URL's host.
+    ``host_name`` overrides the URL host for verification and SNI.
     """
 
-    insecure: bool = False
-    roots: Sequence[str] = ()
-    system_roots: bool | None = None
-    fingerprints: Sequence[str] = ()
-    cert: str | None = None
-    key: str | None = None
+    trust: MoqClientTrust = field(default_factory=ClientTrust.SYSTEM)
+    identity: TlsKeyPair | None = None
     host_name: str | None = None
 
     def _ffi(self) -> MoqClientTls:
-        return MoqClientTls(
-            insecure=self.insecure,
-            roots=_strs(self.roots, "roots"),
-            system_roots=self.system_roots,
-            fingerprints=_strs(self.fingerprints, "fingerprints"),
-            cert=self.cert,
-            key=self.key,
-            host_name=self.host_name,
-        )
+        return MoqClientTls(trust=self.trust, identity=self.identity, host_name=self.host_name)
+
+
+class ServerTls:
+    """Choose paired PEM files or generate a self-signed certificate."""
+
+    @staticmethod
+    def FILES(certs: Sequence[TlsKeyPair]) -> MoqServerTls:
+        return cast(MoqServerTls, MoqServerTls.FILES(certs=list(certs)))
+
+    @staticmethod
+    def GENERATE(hostnames: Sequence[str]) -> MoqServerTls:
+        return cast(MoqServerTls, MoqServerTls.GENERATE(hostnames=_strs(hostnames, "hostnames")))
 
 
 @dataclass(frozen=True)
 class QuicConfig:
     """QUIC transport tuning for a :class:`Client` or :class:`Server`.
 
-    A client's WebSocket fallback takes only ``max_streams``, ``idle_timeout``, ``idle_timeout_unlimited``,
-    and ``ping_interval``, with a 30 s idle timeout when ``idle_timeout`` is ``None`` and
-    ``idle_timeout_unlimited`` is false.
+    A client's WebSocket fallback takes only ``max_streams``, ``idle_timeout``, and ``ping_interval``.
 
     ``max_streams`` caps the concurrent streams the peer may open toward this endpoint, and
     those this endpoint opens (0 is refused); MoQ opens one per group, so a subscriber to many tracks wants it
     raised. ``idle_timeout`` is how long an idle connection survives (``None`` keeps each transport's
     own default, which ``idle_timeout_defaults()`` reports; set, it governs the WebSocket fallback
     too), and
-    ``idle_timeout_unlimited=True`` never drops one locally instead; ``ping_interval`` is how often
+    ``Bound.UNLIMITED()`` never drops one locally instead; ``ping_interval`` is how often
     an idle one sends a PING, derived from the idle timeout when ``None``. A zero idle timeout or
     PING interval is refused. ``gso`` and ``mtu_discovery`` leave the
     choice to the backend when ``None``, and a ``None`` ``congestion_control`` runs KBR. ``qlog`` is a
@@ -427,20 +471,18 @@ class QuicConfig:
     """
 
     max_streams: int | None = None
-    idle_timeout: timedelta | None = None
+    idle_timeout: timedelta | MoqBound | None = None
     ping_interval: timedelta | None = None
     gso: bool | None = None
     mtu_discovery: bool | None = None
     congestion_control: MoqCongestionControl | None = None
     qlog: str | None = None
     keylog: bool = False
-    idle_timeout_unlimited: bool = field(default=False, kw_only=True)
 
     def _ffi(self) -> MoqQuicConfig:
         return MoqQuicConfig(
             max_streams=self.max_streams,
-            idle_timeout=self.idle_timeout,
-            idle_timeout_unlimited=self.idle_timeout_unlimited,
+            idle_timeout=_bound(self.idle_timeout),
             ping_interval=self.ping_interval,
             gso=self.gso,
             mtu_discovery=self.mtu_discovery,
@@ -450,20 +492,17 @@ class QuicConfig:
         )
 
 
-@dataclass(frozen=True)
 class WebSocketConfig:
-    """The WebSocket fallback, raced against QUIC for ``http(s)`` URLs.
+    """WebSocket fallback for HTTP(S) URLs. DISABLED dials only QUIC."""
 
-    ``enabled=False`` stops the fallback, for a relay that only serves QUIC, so a failed
-    QUIC dial reports its own error. ``delay`` is the head start QUIC gets before the
-    fallback joins the race; ``None`` uses 200 ms, and zero races both at once.
-    """
+    @staticmethod
+    def ENABLED(delay: timedelta | None = None) -> MoqWebSocketConfig:
+        """Give QUIC a head start. Zero races both transports immediately."""
+        return cast(MoqWebSocketConfig, MoqWebSocketConfig.ENABLED(delay=delay))
 
-    enabled: bool | None = None
-    delay: timedelta | None = None
-
-    def _ffi(self) -> MoqWebSocketConfig:
-        return MoqWebSocketConfig(enabled=self.enabled, delay=self.delay)
+    @staticmethod
+    def DISABLED() -> MoqWebSocketConfig:
+        return cast(MoqWebSocketConfig, MoqWebSocketConfig.DISABLED())
 
 
 @dataclass(frozen=True)

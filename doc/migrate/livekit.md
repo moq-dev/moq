@@ -15,7 +15,7 @@ cover distribution, data channels, and legacy ingest.
 | LiveKit or WebRTC | MoQ | Migration note |
 | --- | --- | --- |
 | LiveKit room and participants | `@moq/room` and a relay path | `Local` publishes camera and screen broadcasts, and `Room` follows participants. |
-| `AccessToken` | `@moq/auth` `Key.sign` with `claims(room, identity)` | Publish access is scoped to the participant path. |
+| `AccessToken` | `@moq/auth` `SigningKey.sign` with `claims(room, identity)` | Publish access is scoped to the participant path. |
 | `livekit-client` tracks | `@moq/publish` and `@moq/watch` | The browser keeps WebCodecs frames and chooses its own buffer. |
 | DataChannel messages | `@moq/json` `Snapshot`, `Stream`, or `Window` | Pick latest state, a lossless log, or a bounded history. |
 | Python LiveKit Agents | Python `moq-rs` | Subscribe to media and publish agent audio or JSON tracks from the same room prefix. |
@@ -40,10 +40,10 @@ The server-side token step is small:
 
 ```ts
 import { claims } from "@moq/room";
-import { Key } from "@moq/auth";
+import type { SigningKey } from "@moq/auth";
 
-declare const key: Key;
-const token = await Key.sign(key, {
+declare const key: SigningKey;
+const token = await key.sign({
 	...claims("meet/demo", "alice"),
 	expires: Math.floor(Date.now() / 1000) + 3600,
 });
@@ -61,25 +61,23 @@ const connection = new Connection({
 });
 const identity = Path.from("alice");
 const local = new Local({
-	origin: connection.origin,
-	bandwidth: connection.allocator,
+	connection,
 	identity,
 	user: { name: "Alice" },
+	enabled: true,
 });
-local.enabled.set(true);
 local.camera.enabled.set(true);
 local.microphone.enabled.set(true);
 
 const room = new Room({
-	origin: connection.origin,
-	viewers: connection.viewers,
+	connection,
 	identity,
 });
 ```
 
 The room roster is announcement-driven. There is no SDP renegotiation when a
-participant joins. Attach a remote member's canvas and set its `muted` signal
-when the UI needs to silence it.
+participant joins. Set a remote member's `video.canvas` to show it, and its
+`audio.muted` when the UI needs to silence it.
 
 For an agent that emits audio faster than real time, set
 `<moq-watch lookahead="30s">` so the player paces the burst. Call `reset()` on

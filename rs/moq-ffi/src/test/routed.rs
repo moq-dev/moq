@@ -47,7 +47,7 @@ async fn raw_reads_follow_a_cold_claim_onto_its_job_and_stay() {
 		.expect("the fetch follows onto the job");
 	let read = fetched.read_frame().await.unwrap().expect("the group's frame");
 	assert_eq!(read.payload, b"job0".to_vec());
-	let reader = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track("data".into(), None))
+	let reader = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track_ordered("data".into(), None))
 		.await
 		.expect("the subscription answers")
 		.expect("the subscription reads the same job");
@@ -67,7 +67,7 @@ async fn raw_reads_follow_a_cold_claim_onto_its_job_and_stay() {
 		.await
 		.expect("the broadcast ends with the job its reads settled on")
 		.unwrap();
-	let again = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track("data".into(), None))
+	let again = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track_ordered("data".into(), None))
 		.await
 		.expect("the read settles rather than waiting on the path");
 	assert!(again.is_err(), "a read after the job ended followed the path");
@@ -143,7 +143,7 @@ async fn datagrams_and_serve_do_not_settle_a_cold_claim() {
 	serve_task.await.unwrap();
 
 	// Stream reads still follow the cold claim onto its job.
-	let reader = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track("data".into(), None))
+	let reader = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track_ordered("data".into(), None))
 		.await
 		.expect("the subscription answers")
 		.expect("stream read follows the cold claim onto its job");
@@ -180,38 +180,111 @@ async fn datagrams_and_serve_do_not_settle_a_cold_claim() {
 	local_claim.cancel();
 }
 
-/// Constructing a routed JSON snapshot consumer starts its subscription immediately so publisher
-/// demand becomes visible before `next()` or `latest()` is awaited.
+/// Constructing a routed JSON consumer starts its subscription immediately so publisher demand
+/// becomes visible before its first read is awaited.
 #[tokio::test(start_paused = true)]
-async fn routed_json_snapshot_starts_demand_at_construction() {
+async fn routed_json_consumers_start_demand_at_construction() {
 	let (publisher, viewer) = memory_pair("moq-lite-07").await;
 	let route = publisher
 		.publish()
 		.route("live".into(), MoqRouteOptions::default())
 		.unwrap();
-	let catalog = MoqMediaCatalogProducer::new(route.broadcast()).unwrap();
-	let track = route
-		.broadcast()
-		.publish_track("status".into(), Some(timed_info()))
-		.unwrap();
-	let demand = track.demand().unwrap();
-	let _snapshot =
-		MoqJsonSnapshotProducer::new(&route.broadcast(), &track, MoqJsonSnapshotConfig { deltas: true }).unwrap();
-	let _ = catalog;
+	let tracks = ["snapshot", "stream", "window"].map(|name| {
+		route
+			.broadcast()
+			.publish_track(name.into(), Some(timed_info()))
+			.unwrap()
+	});
 
 	let remote = kio::clock::timeout(TIMEOUT, viewer.consume().request("live".into(), None))
 		.await
 		.expect("the path resolves")
 		.unwrap();
-	let _consumer = MoqJsonSnapshotConsumer::new(&remote, "status".into(), None).unwrap();
+	let _snapshot = MoqJsonSnapshotConsumer::new(&remote, "snapshot".into(), None).unwrap();
+	let _stream = MoqJsonStreamConsumer::new(&remote, "stream".into(), None).unwrap();
+	let _window = MoqJsonWindowConsumer::new(&remote, "window".into(), None).unwrap();
 
-	// Demand must turn true from construction alone, without calling `next()` or `latest()`.
-	while !demand.wanted() {
-		kio::clock::timeout(TIMEOUT, demand.wanted_changed())
-			.await
-			.expect("publisher demand did not activate on construction")
-			.unwrap();
+	for track in tracks {
+		let demand = track.demand().unwrap();
+		while !demand.wanted() {
+			kio::clock::timeout(TIMEOUT, demand.wanted_changed())
+				.await
+				.expect("publisher demand did not activate on construction")
+				.unwrap();
+		}
 	}
+}
+
+/// Each JSON consumer of a cold on-demand path follows the claim onto the job its subscription
+/// starts.
+#[tokio::test(start_paused = true)]
+async fn json_consumers_follow_a_cold_claim_onto_its_job() {
+	let (worker, viewer) = memory_pair("moq-lite-07").await;
+	let claim = worker
+		.publish()
+		.claim("live".into(), MoqRouteOptions::default())
+		.unwrap();
+	let (started, mut jobs) = tokio::sync::mpsc::unbounded_channel();
+	let _handler = {
+		let claim = claim.clone();
+		tokio::spawn(async move {
+			while let Ok(Some(request)) = claim.requested().await {
+				let job = request.route(hidden()).unwrap();
+				let broadcast = job.broadcast();
+				let track = |name: &str| broadcast.publish_track(name.into(), Some(timed_info())).unwrap();
+				let snapshot = MoqJsonSnapshotProducer::new(
+					&broadcast,
+					&track("snapshot"),
+					MoqJsonSnapshotConfig { deltas: true },
+				)
+				.unwrap();
+				snapshot.update("1".into(), us(0)).unwrap();
+				let stream = MoqJsonStreamProducer::new(&broadcast, &track("stream")).unwrap();
+				stream.append("2".into(), us(0)).unwrap();
+				let window = MoqJsonWindowProducer::new(
+					&track("window"),
+					MoqJsonWindowConfig {
+						checkpoint_records: None,
+					},
+				)
+				.unwrap();
+				window.push("3".into(), us(0)).unwrap();
+				job.announce().unwrap();
+				started.send((job, snapshot, stream, window)).unwrap();
+			}
+		})
+	};
+
+	for (name, expected) in [("snapshot", "1"), ("stream", "2"), ("window", "3")] {
+		let broadcast = kio::clock::timeout(TIMEOUT, viewer.consume().request("live/cam".into(), None))
+			.await
+			.expect("the path resolves")
+			.unwrap();
+		let value = kio::clock::timeout(TIMEOUT, async {
+			match name {
+				"snapshot" => {
+					let consumer = MoqJsonSnapshotConsumer::new(&broadcast, name.into(), None).unwrap();
+					consumer.next().await.unwrap().unwrap().value
+				}
+				"stream" => {
+					let consumer = MoqJsonStreamConsumer::new(&broadcast, name.into(), None).unwrap();
+					consumer.next().await.unwrap().unwrap().value
+				}
+				_ => {
+					let consumer = MoqJsonWindowConsumer::new(&broadcast, name.into(), None).unwrap();
+					match consumer.next().await.unwrap().unwrap().event {
+						MoqJsonWindowEvent::Push { value, .. } => value,
+						other => panic!("expected a push: {other:?}"),
+					}
+				}
+			}
+		})
+		.await
+		.expect("the read follows the claim onto its job");
+		assert_eq!(value, expected);
+	}
+	jobs.recv().await.expect("a job started");
+	claim.cancel();
 }
 
 /// Sibling references resolved through a long-lived broadcast handle are not permanently pinned on
@@ -240,7 +313,7 @@ async fn sibling_resolution_does_not_pin_stale_siblings_on_parent() {
 		.expect("first resolve")
 		.unwrap();
 	let first_id = resolved_first.inner().info().identity.clone();
-	kio::clock::timeout(TIMEOUT, resolved_first.subscribe_track("audio".into(), None))
+	kio::clock::timeout(TIMEOUT, resolved_first.subscribe_track_ordered("audio".into(), None))
 		.await
 		.expect("first subscribe")
 		.unwrap();
@@ -269,7 +342,7 @@ async fn sibling_resolution_does_not_pin_stale_siblings_on_parent() {
 		.await
 		.expect("second resolve")
 		.unwrap();
-	kio::clock::timeout(TIMEOUT, resolved_second.subscribe_track("audio2".into(), None))
+	kio::clock::timeout(TIMEOUT, resolved_second.subscribe_track_ordered("audio2".into(), None))
 		.await
 		.expect("second subscribe")
 		.expect("parent handle should resolve the replacement sibling, not a stale pin");
@@ -371,7 +444,7 @@ async fn closed_follows_a_routed_broadcast_onto_its_replacement() {
 		"the identity that took the path over still serves"
 	);
 	// Reads follow it too.
-	let reader = kio::clock::timeout(TIMEOUT, routed.subscribe_track("data".into(), None))
+	let reader = kio::clock::timeout(TIMEOUT, routed.subscribe_track_ordered("data".into(), None))
 		.await
 		.expect("the subscription answers")
 		.expect("the subscription reads the replacement");

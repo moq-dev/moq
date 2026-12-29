@@ -18,7 +18,7 @@ name = "moq"
 crate-type = ["staticlib"]
 
 [features]
-# The faster OpenH264 software H.264 fallback (vendored C++). Off for development and
+# The OpenH264 software H.264 encoder (vendored C++). Off for development and
 # linting; `build.sh`, the nix package, and CI's tests turn it on.
 openh264 = ["moq-video/openh264"]
 
@@ -32,9 +32,9 @@ moq-audio = { workspace = true }
 moq-json = { workspace = true }
 moq-mux = { workspace = true }
 moq-net = { workspace = true }
-moq-tokio = { workspace = true, features = ["env-filter", "watch"] }
+moq-tokio = { workspace = true, features = ["env-filter", "http-cert", "watch"] }
 # Select the NVIDIA, V4L2, and VAAPI hardware codecs explicitly because
-# workspace defaults are off. The software fallback is `openh264`.
+# workspace defaults are off. The software encoder is `openh264`.
 moq-video = { workspace = true, features = ["nvidia", "v4l2", "vaapi"] }
 # Blocking on `encode::Sink` from the synchronous C entry points; see
 # `video::block_on` for why not a tokio helper.
@@ -50,7 +50,7 @@ cbindgen = { workspace = true }
 
 [dev-dependencies]
 kio = { path = "../kio", features = ["manual"] }
-moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test-support"] }
+moq-tokio = { path = "../moq-tokio", default-features = false, features = ["_test"] }
 # The tests encode with OpenH264, the one encoder a GPU-less host has, so they
 # turn it on without the `openh264` feature.
 moq-video = { path = "../moq-video", features = ["openh264"] }

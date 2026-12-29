@@ -30,8 +30,8 @@
 //! | `main_64x64_yellow_5f.h264` | Main | 5 (I P P P I) | 64x64 | CABAC rather than CAVLC entropy coding |
 //! | `seq_100x66_pattern_5f.h264` | Constrained Baseline | 5 (I P P P I) | 100x66 | Non-square and not macroblock-aligned, so the SPS crops 112x80 down and a decoder that ignores that returns the wrong picture |
 //!
-//! `main_poc0_64x64_pattern_5f.h264` is no conformance fixture: the openh264
-//! backend's output-order tests use it. It is kodecs-vaapi's encoder output rather
+//! `main_poc0_64x64_pattern_5f.h264` is no conformance fixture: the
+//! output-order and reorder-depth tests use it. It is kodecs-vaapi's encoder output rather
 //! than libx264's, captured from a VA-API encode of a 64x64 test pattern, and
 //! it is the one fixture whose SPS rules reordering out with picture order
 //! count type 0 and a VUI `max_num_reorder_frames` of 0 rather than with type 2.
@@ -149,7 +149,6 @@ const VECTORS: &[&Vector] = &[&IDR_BLUE, &SEQ_PATTERN, &MAIN_YELLOW, &NON_SQUARE
 /// [`Choice::Named`] selects it by. Platform-gated to what is compiled in; whether
 /// one is actually usable is settled at runtime by [`decoders`].
 const CANDIDATES: &[&str] = &[
-	"openh264",
 	"kodecs-h264",
 	#[cfg(apple)]
 	"videotoolbox",
@@ -183,8 +182,6 @@ fn decoders() -> Vec<&'static str> {
 		open.contains(&"kodecs-h264"),
 		"the software H.264 decoder would not open"
 	);
-	#[cfg(feature = "openh264")]
-	assert!(open.contains(&"openh264"), "the OpenH264 decoder would not open");
 	open
 }
 
@@ -821,7 +818,7 @@ fn check_timestamps(name: &str) {
 	}
 }
 
-#[cfg(all(target_os = "linux", feature = "nvidia", feature = "openh264"))]
+#[cfg(all(target_os = "linux", feature = "nvidia"))]
 mod nvidia {
 	use super::*;
 
@@ -830,7 +827,7 @@ mod nvidia {
 	fn nvdec_matches_h264_references() {
 		for vector in VECTORS {
 			check_pictures("nvdec", vector);
-			check_agreement("nvdec", "openh264", vector, &pictures("openh264", vector));
+			check_agreement("nvdec", "kodecs-h264", vector, &pictures("kodecs-h264", vector));
 		}
 	}
 
@@ -870,6 +867,7 @@ mod nvidia {
 	fn nvdec_b_frames_come_out_in_presentation_order() {
 		let mut decoder = open("nvdec").unwrap_or_else(|e| panic!("open nvdec: {e}"));
 		check_presentation_order("nvdec", decoder.as_mut());
+		check_intra_refresh("nvdec", decoder.as_mut());
 	}
 }
 
@@ -891,52 +889,70 @@ fn open_gop() -> [Vec<AccessUnit>; 2] {
 
 /// Decode `units` and the tail, returning the places the pictures present at.
 fn places(decoder: &mut dyn Backend, units: &[AccessUnit]) -> Vec<u128> {
-	let mut frames = Vec::new();
+	// Return each surface to the backend before asking for more (MediaCodec has few).
+	let place = |frame: Frame| frame.timestamp.as_micros().unwrap() / u128::from(FRAME_MICROS);
+	let mut places = Vec::new();
 	for unit in units {
-		frames.extend(
-			decoder
-				.decode_all(unit.payload.clone(), unit.timestamp, unit.keyframe)
-				.unwrap(),
-		);
+		let frames = decoder
+			.decode_all(unit.payload.clone(), unit.timestamp, unit.keyframe)
+			.unwrap();
+		places.extend(frames.into_iter().map(place));
 	}
-	frames.extend(decoder.flush_all().unwrap());
-	let place = |frame: &Frame| frame.timestamp.as_micros().unwrap() / u128::from(FRAME_MICROS);
-	frames.iter().map(place).collect()
+	places.extend(decoder.flush_all().unwrap().into_iter().map(place));
+	places
+}
+
+/// Three groups with two pictures of reorder depth. Force P pictures on both sides of each
+/// recovery point so no B picture leads its group. Only the first group starts with an IDR.
+///
+/// ```text
+/// printf '7 P\n8 P\n15 P\n16 P\n' > intra.qp
+/// ffmpeg -f lavfi -i testsrc2=s=64x64:r=30 -frames:v 24 -f yuv4mpegpipe - |
+///   x264 --demuxer y4m --threads 1 --intra-refresh --keyint 8 --scenecut 0 --bframes 3 \
+///     --b-adapt 0 --b-pyramid strict --ref 1 --weightp 0 --qpfile intra.qp -o intra_refresh_64x64_24f.h264 -
+/// ```
+fn check_intra_refresh(name: &str, decoder: &mut dyn Backend) {
+	let mut units = split(include_bytes!("test_data/intra_refresh_64x64_24f.h264"));
+	assert_eq!(units.len(), 24);
+	for (index, unit) in units.iter_mut().enumerate() {
+		assert_eq!(unit.keyframe, index == 0, "unexpected IDR");
+		unit.keyframe = index % 8 == 0;
+		let place = index / 8 * 8 + [0, 4, 2, 1, 3, 7, 5, 6][index % 8];
+		unit.timestamp = Timestamp::from_micros(place as u64 * FRAME_MICROS).unwrap();
+	}
+	assert_eq!(places(decoder, &units), (0..24).collect::<Vec<_>>(), "{name}");
+	assert_eq!(decoder.lost(), 0, "{name}");
+	assert_eq!(decoder.undecoded(), 0, "{name}");
+}
+
+#[test]
+fn gradual_intra_refresh_keeps_references() {
+	for name in decoders() {
+		check_intra_refresh(name, open(name).unwrap().as_mut());
+	}
 }
 
 /// A backend able to start at an open GOP loses nothing by starting there: its leading pictures
 /// reference a GOP a new or flushed decoder never held, so they are skipped rather than lost.
-///
-/// OpenH264 starts only at an IDR, so it loses the whole GOP and says so. A flush leaves
-/// kodecs-h264 its references, so it decodes the leading pictures too.
 #[test]
-fn an_open_gop_loses_only_what_a_backend_cannot_start_at() {
+fn starting_at_an_open_gop_loses_nothing() {
 	let [first, second] = open_gop();
 	let clean: Vec<u128> = (0..13).collect();
-	let led: Vec<u128> = (13..29).collect();
 	let started: Vec<u128> = (16..29).collect();
 	for name in decoders() {
-		let (new, flushed) = match name {
-			"openh264" => (&[][..], &[][..]),
-			"kodecs-h264" => (&started[..], &led[..]),
-			#[cfg(apple)]
-			"videotoolbox" => (&started[..], &started[..]),
-			// Its driver's to say.
-			_ => continue,
-		};
+		// Other drivers decide for themselves whether to decode leading pictures.
+		if !matches!(name, "kodecs-h264" | "videotoolbox") {
+			continue;
+		}
 		let mut decoder = open(name).unwrap();
-		assert_eq!(places(decoder.as_mut(), &second), new, "{name}, new");
-		assert_eq!(decoder.lost(), if new.is_empty() { 16 } else { 0 }, "{name}, new");
+		assert_eq!(places(decoder.as_mut(), &second), started, "{name}, new");
+		assert_eq!(decoder.lost(), 0, "{name}, new");
 
 		let mut decoder = open(name).unwrap();
 		assert_eq!(places(decoder.as_mut(), &first), clean, "{name}");
 		assert_eq!(decoder.lost(), 0, "{name}");
-		assert_eq!(places(decoder.as_mut(), &second), flushed, "{name}, flushed");
-		assert_eq!(
-			decoder.lost(),
-			if flushed.is_empty() { 16 } else { 0 },
-			"{name}, flushed"
-		);
+		assert_eq!(places(decoder.as_mut(), &second), started, "{name}, flushed");
+		assert_eq!(decoder.lost(), 0, "{name}, flushed");
 	}
 }
 
@@ -995,7 +1011,7 @@ fn check_losses(name: &str) {
 				let lost = decoder.lost();
 				assert!(lost >= before, "{case}: the flush reset the count");
 				// Hardware may conceal the damage and still show the picture.
-				let conceals = !matches!(name, "openh264" | "kodecs-h264" | "videotoolbox");
+				let conceals = !matches!(name, "kodecs-h264" | "videotoolbox");
 				assert!(conceals || out < units.len(), "{case}: nothing was damaged");
 				let undecoded = decoder.undecoded();
 				assert_eq!(out as u64 + refused + lost + undecoded, units.len() as u64, "{case}");

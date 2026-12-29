@@ -153,7 +153,7 @@ impl Live {
 			export,
 			..low_latency()
 		};
-		let app = Server::new(origin.consume(), config).router();
+		let app = Server::spawned(origin.consume(), config).router();
 		Self {
 			_origin: origin,
 			_broadcast: broadcast,

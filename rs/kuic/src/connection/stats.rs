@@ -26,42 +26,75 @@ impl UdpStats {
 	}
 }
 
-/// Number of frames transmitted or received of each frame type
-#[derive(Default, Copy, Clone)]
-#[non_exhaustive]
-#[expect(
-	missing_docs,
-	reason = "one counter per frame type; the field names say what they count"
-)]
-pub struct FrameStats {
-	pub acks: u64,
-	pub ack_frequency: u64,
-	pub crypto: u64,
-	pub connection_close: u64,
-	pub data_blocked: u64,
-	pub datagram: u64,
-	pub handshake_done: u8,
-	pub immediate_ack: u64,
-	pub max_data: u64,
-	pub max_stream_data: u64,
-	pub max_streams_bidi: u64,
-	pub max_streams_uni: u64,
-	pub new_connection_id: u64,
-	pub new_token: u64,
-	pub observed_address: u64,
-	pub path_challenge: u64,
-	pub path_response: u64,
-	pub ping: u64,
-	pub reset_stream: u64,
-	pub retire_connection_id: u64,
-	pub stream_data_blocked: u64,
-	pub streams_blocked_bidi: u64,
-	pub streams_blocked_uni: u64,
-	pub stop_sending: u64,
-	pub stream: u64,
+// Keep the common counters and their public snapshot in sync. Only the many-path route
+// stores the five additional counters, even though every snapshot reports them.
+macro_rules! frame_counters {
+	($($field:ident: $ty:ty,)*) => {
+		#[derive(Debug, Default, Copy, Clone)]
+		pub(super) struct FrameCounters {
+			$(pub(super) $field: $ty,)*
+		}
+
+		/// Number of frames transmitted or received of each frame type.
+		///
+		/// PATH_ACK and the path connection ID frames count with their RFC 9000 equivalents.
+		/// The five multipath-only counters are zero unless multipath was negotiated.
+		#[derive(Default, Copy, Clone)]
+		#[non_exhaustive]
+		#[expect(missing_docs, reason = "one counter per frame type")]
+		pub struct FrameStats {
+			$(pub $field: $ty,)*
+			pub path_abandon: u64,
+			pub path_status: u64,
+			pub max_path_id: u64,
+			pub paths_blocked: u64,
+			pub path_cids_blocked: u64,
+		}
+
+		impl FrameCounters {
+			pub(super) fn snapshot(self, paths: super::multipath::PathFrameStats) -> FrameStats {
+				FrameStats {
+					$($field: self.$field,)*
+					path_abandon: paths.path_abandon,
+					path_status: paths.path_status,
+					max_path_id: paths.max_path_id,
+					paths_blocked: paths.paths_blocked,
+					path_cids_blocked: paths.path_cids_blocked,
+				}
+			}
+		}
+	};
 }
 
-impl FrameStats {
+frame_counters! {
+	acks: u64,
+	ack_frequency: u64,
+	crypto: u64,
+	connection_close: u64,
+	data_blocked: u64,
+	datagram: u64,
+	handshake_done: u8,
+	immediate_ack: u64,
+	max_data: u64,
+	max_stream_data: u64,
+	max_streams_bidi: u64,
+	max_streams_uni: u64,
+	new_connection_id: u64,
+	new_token: u64,
+	observed_address: u64,
+	path_challenge: u64,
+	path_response: u64,
+	ping: u64,
+	reset_stream: u64,
+	retire_connection_id: u64,
+	stream_data_blocked: u64,
+	streams_blocked_bidi: u64,
+	streams_blocked_uni: u64,
+	stop_sending: u64,
+	stream: u64,
+}
+
+impl FrameCounters {
 	pub(crate) fn record(&mut self, frame: &Frame) {
 		match frame {
 			Frame::Padding => {}
@@ -100,10 +133,7 @@ impl FrameStats {
 			Frame::AckFrequency(_) => self.ack_frequency += 1,
 			Frame::ImmediateAck => self.immediate_ack += 1,
 			Frame::HandshakeDone => self.handshake_done = self.handshake_done.saturating_add(1),
-			// Counted on the many-path route alone (`ManyState::frame_tx` and `frame_rx`), so a
-			// one-path connection holds no counter for them, until the public path API copies them
-			// into `FrameStats`; PATH_ACK and the `PATH_` connection ID frames count as their RFC
-			// 9000 forms above
+			// Counted separately in ManyState::frame_tx and frame_rx.
 			Frame::PathAbandon(_)
 			| Frame::PathStatus(_)
 			| Frame::MaxPathId(_)
@@ -126,13 +156,18 @@ impl std::fmt::Debug for FrameStats {
 			.field("HANDSHAKE_DONE", &self.handshake_done)
 			.field("IMMEDIATE_ACK", &self.immediate_ack)
 			.field("MAX_DATA", &self.max_data)
+			.field("MAX_PATH_ID", &self.max_path_id)
 			.field("MAX_STREAM_DATA", &self.max_stream_data)
 			.field("MAX_STREAMS_BIDI", &self.max_streams_bidi)
 			.field("MAX_STREAMS_UNI", &self.max_streams_uni)
 			.field("NEW_CONNECTION_ID", &self.new_connection_id)
 			.field("NEW_TOKEN", &self.new_token)
+			.field("PATH_ABANDON", &self.path_abandon)
 			.field("PATH_CHALLENGE", &self.path_challenge)
+			.field("PATH_CIDS_BLOCKED", &self.path_cids_blocked)
 			.field("PATH_RESPONSE", &self.path_response)
+			.field("PATH_STATUS", &self.path_status)
+			.field("PATHS_BLOCKED", &self.paths_blocked)
 			.field("PING", &self.ping)
 			.field("RESET_STREAM", &self.reset_stream)
 			.field("RETIRE_CONNECTION_ID", &self.retire_connection_id)
@@ -248,8 +283,8 @@ impl PathStats {
 pub(super) struct Counters {
 	pub(super) udp_tx: UdpStats,
 	pub(super) udp_rx: UdpStats,
-	pub(super) frame_tx: FrameStats,
-	pub(super) frame_rx: FrameStats,
+	pub(super) frame_tx: FrameCounters,
+	pub(super) frame_rx: FrameCounters,
 }
 
 /// Connection statistics
@@ -266,7 +301,7 @@ pub struct Stats {
 	pub frame_rx: FrameStats,
 	/// The paths' statistics: every path's counters summed, those of paths a multipath connection
 	/// has since freed included, with the RTT, window, bandwidth estimate, and MTU of the path
-	/// carrying data
+	/// carrying data. For one path, see [`Connection::path_stats`](super::Connection::path_stats).
 	pub path: PathStats,
 	/// Connection-level receive flow control
 	pub credit: CreditStats,

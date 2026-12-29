@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Browser, Page } from "playwright";
-import { open, readPlayerState, waitForWatch } from "./harness";
+import { Failure, open, readPlayerState, relabel, waitForWatch } from "./harness";
 import { SAMPLE_EVENT } from "./src/contract";
 
 // A page that logs samples on demand and refuses evaluation, since evaluating would grant
@@ -44,4 +44,17 @@ test("a navigation discards the previous document's sample", async () => {
 	await expect(readPlayerState(page)).rejects.toThrow("has not published a sample");
 	log({ seq: 0 });
 	expect((await readPlayerState(page)).seq).toBe(0);
+});
+
+test("a relabeled failure no longer carries the assertion a control is aimed at", async () => {
+	const failure = await relabel("stall baseline", Promise.reject(new Failure("quality stall", "stalled"))).catch(
+		(err) => err,
+	);
+	expect(failure).toBeInstanceOf(Failure);
+	expect(failure.assertion).toBe("stall baseline");
+	expect(failure.message).toContain("quality stall: stalled");
+
+	const other = new Error("page crashed");
+	await expect(relabel("stall baseline", Promise.reject(other))).rejects.toBe(other);
+	await relabel("stall baseline", Promise.resolve());
 });

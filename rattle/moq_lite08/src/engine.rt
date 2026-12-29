@@ -1,0 +1,134 @@
+//! What a session tells the rest of its node.
+
+use fetch_coalesce::handler::Answer;
+use kixel_route::Msg;
+use live_track::frame::Frame;
+use live_track::id::Id;
+use live_track::ring::TrackEnd;
+use moq_coding::StreamError;
+use moq_lite08_wire::control::Probe;
+use moq_lite08_wire::auth::Auth;
+use moq_lite08_wire::datagram::{Datagram, Datagrams, DatagramsUpdate};
+use moq_lite08_wire::fetch::Fetch;
+use moq_lite08_wire::info::DatagramsInfo;
+use moq_lite08_wire::setup::Setup;
+use moq_lite08_wire::subscribe::{Subscribe, SubscribeUpdate};
+use moq_lite08_wire::tracks::TracksAnswer;
+use route_node::RelayPath;
+use slab_store::store::StreamSlab;
+use track_bridge::{Dropped, Finish, Took};
+
+use crate::claims::Wanted;
+use crate::facts::Facts;
+use crate::transport::Half;
+
+/// The rest of the node, which numbers each source, fetch and listing itself. What a peer asks for goes by the number of its
+/// stream.
+///
+/// A call only takes note: it can't call the session, which is in the middle of something.
+pub trait Engine {
+    fn slab(&mut self) -> &mut StreamSlab;
+
+    // ---- What the peer asks for. The engine ends each `half`, which the answer goes on.
+
+    /// To be answered with a [`Serve`](crate::Serve).
+    fn subscribe(&mut self, half: Half, broadcast: Wanted, ask: Subscribe<'_>);
+
+    fn subscribe_update(&mut self, stream: u64, update: SubscribeUpdate);
+
+    /// To be answered with a [`Reply`](crate::Reply).
+    fn fetch(&mut self, half: Half, broadcast: Wanted, ask: Fetch<'_>);
+
+    fn fetch_update(&mut self, stream: u64, priority: i8);
+
+    /// To be answered with a [`Cast`](crate::Cast).
+    fn datagrams(&mut self, half: Half, broadcast: Wanted, ask: Datagrams<'_>);
+
+    fn datagrams_update(&mut self, stream: u64, update: DatagramsUpdate);
+
+    /// To be answered with a [`Listing`](crate::Listing).
+    fn tracks(&mut self, half: Half, broadcast: Wanted);
+
+    /// The peer has no use any more for what goes to it on this stream, whether that is an answer or a group.
+    fn stopped(&mut self, stream: u64);
+
+    // ---- What comes of a subscription. Each does what the call of `TrackBridge` with the same name does.
+
+    /// `track_end` is one more than the last group's key, or 0, if the track ended.
+    fn opened(&mut self, source: u64, facts: Facts, live_key: Option<u64>, track_end: Option<u64>);
+
+    fn open(&mut self, source: u64, id: Id, first: u64) -> Took;
+
+    fn frame(&mut self, source: u64, key: u64, frame: Frame) -> Took;
+
+    /// The next frame of a group is so much later than its key. This comes in place of `frame` if only that was asked for.
+    fn time(&mut self, source: u64, key: u64, delta: u64) -> Took;
+
+    fn end(&mut self, source: u64, key: u64, finish: Finish);
+
+    fn skip(&mut self, source: u64, id: Id);
+
+    fn drop_groups(&mut self, source: u64, dropped: Dropped);
+
+    fn finish(&mut self, source: u64, end: TrackEnd);
+
+    /// The session is gone. The source may go on over another.
+    fn closed(&mut self, source: u64);
+
+    /// The peer refused the track, or gave it up. The route table hears of it if the error is `Unroutable`.
+    fn failed(&mut self, source: u64, error: StreamError);
+
+    // ---- What comes of a request for datagrams
+
+    fn datagrams_opened(&mut self, source: u64, info: DatagramsInfo<'_>);
+
+    fn datagram(&mut self, source: u64, datagram: Datagram<'_>);
+
+    /// No more come. Without an error, the track ended.
+    fn datagrams_over(&mut self, source: u64, error: Option<StreamError>);
+
+    // ---- What comes of a fetch
+
+    /// What the track says of itself, for whoever has only fetched it.
+    fn learned(&mut self, fetch: u64, facts: Facts, track_end: Option<u64>);
+
+    /// What `FetchHandler::next` gives next. An `Answer::End` or `Answer::Failed` is the last one.
+    fn answer(&mut self, fetch: u64, answer: Answer);
+
+    // ---- What comes of a listing
+
+    /// A change to it that makes sense.
+    fn listed(&mut self, list: u64, change: TracksAnswer<'_>);
+
+    /// No more comes. Without an error, the broadcast ended.
+    fn list_over(&mut self, list: u64, error: Option<StreamError>);
+
+    // ---- The route table
+
+    /// What the peer announces or asks for, for [`RouteNode::recv`](route_node::RouteNode::recv). The session closes with
+    /// `ProtocolViolation` if that refuses it.
+    fn heard(&mut self, msg: Msg);
+
+    /// What comes on this stream of ours comes through these relays now.
+    fn path(&mut self, stream: u64, path: RelayPath);
+
+    // ---- The session
+
+    fn setup(&mut self, setup: Setup<'_>);
+
+    /// What the peer lets this side do, or why it doesn't, for the credential of this Auth stream. A later one replaces it, and
+    /// `None` takes it back.
+    fn granted(&mut self, stream: u64, grant: Option<Auth<'_>>);
+
+    /// The peer has another credential. Answer it with [`Session::grant`](crate::Session::grant).
+    fn token(&mut self, stream: u64, token: &[u8]);
+
+    /// The peer took back the credential of this Auth stream.
+    fn forgotten(&mut self, stream: u64);
+
+    /// The peer leaves, in so many milliseconds if it says, and would have this side go there.
+    fn goaway(&mut self, uri: &str, timeout: Option<u64>);
+
+    /// The peer wants to know how fast the way to it is, or tells this side.
+    fn probe(&mut self, stream: u64, probe: Probe);
+}

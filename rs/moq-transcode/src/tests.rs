@@ -15,6 +15,7 @@ mod nvidia;
 mod passthrough;
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 mod vaapi_gpu;
+mod warm;
 
 use moq_net::frame::Frame;
 use std::num::NonZeroUsize;
@@ -52,29 +53,20 @@ async fn an_unpolled_run_drops_its_registered_catalog() {
 }
 
 /// A config no rung could serve under fails the constructor, rather than every rung's encoder
-/// once a source arrives: quantizer bounds no encoder opens with, or lingering on a session budget.
+/// once a source arrives: here, quantizer bounds no encoder opens with.
 #[test]
 fn a_config_no_rung_could_serve_is_refused() {
-	let refuse = |config| {
-		let source = moq_net::broadcast::Info::new().produce();
-		let output = moq_net::broadcast::Info::new().produce();
-		Transcoder::new(source.consume(), output, config)
-			.err()
-			.expect("refused")
-	};
+	let source = moq_net::broadcast::Info::new().produce();
+	let output = moq_net::broadcast::Info::new().produce();
 	let mut crossed = Config::default();
 	crossed.encoder.qp = moq_video::encode::Qp::default().with_min(30).with_max(20);
-	let err = refuse(crossed);
+	let err = Transcoder::new(source.consume(), output, crossed)
+		.err()
+		.expect("refused");
 	assert!(
 		matches!(err, Error::Video(moq_video::Error::UnsupportedConfig(_))),
 		"{err:?}"
 	);
-	let err = refuse(Config {
-		linger: Duration::from_secs(1),
-		sessions: Sessions::new(NonZeroUsize::MIN),
-		..Default::default()
-	});
-	assert!(matches!(err, Error::LingerWithSessions), "{err:?}");
 }
 
 /// A live source broadcast, whose producers keep its tracks open.
@@ -474,7 +466,7 @@ async fn encoders_share_the_session_budget() {
 	let source = source_broadcast(2, 5);
 	let sessions = Sessions::new(NonZeroUsize::MIN);
 	let config = Config {
-		sessions: sessions.clone(),
+		lifecycle: Lifecycle::Limited(sessions.clone()),
 		..software(&[120, 60])
 	};
 	let run = Running::serving(&source.broadcast, config).await;
@@ -509,7 +501,7 @@ async fn history_leaves_the_only_session_to_its_fills() {
 		// The live edge, never ended: a live encode that opened its copy would never let go.
 		let _live = open.then(|| media_group(&source._track, Open::Create(&fills), frames(9, 1)));
 		let config = Config {
-			sessions: Sessions::new(NonZeroUsize::MIN),
+			lifecycle: Lifecycle::Limited(Sessions::new(NonZeroUsize::MIN)),
 			..software(&[120])
 		};
 		let rung = Running::serving(&source.broadcast, config).await;
@@ -736,7 +728,7 @@ async fn a_replaced_rung_takes_a_fresh_name() {
 		let mut source = source_of(moq_net::broadcast::Info::default().produce(), info, before);
 		let sessions = Sessions::new(NonZeroUsize::MIN);
 		let config = Config {
-			sessions: sessions.clone(),
+			lifecycle: Lifecycle::Limited(sessions.clone()),
 			..software(&[120])
 		};
 		let mut run = Running::start(&source.broadcast, config);

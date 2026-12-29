@@ -60,7 +60,7 @@ export function finish(
 			url: new URL(url),
 			consume: origin,
 			publish: origin.consume(),
-			websocket: { enabled: false },
+			websocket: false,
 			...(version ? { versions: [version] } : {}),
 		});
 		if (role === "finish-subscribe") {
@@ -129,7 +129,7 @@ export function finish(
 		const catalog = new Json.Snapshot.Producer<Catalog.Root>({ track: catalogTrack, deltas: false });
 		catalog.update(
 			Catalog.encode({ video: { renditions: { video: config } } }),
-			Json.next(catalogTrack, Moq.Time.Timestamp.now()),
+			Json.next(catalogTrack, Moq.Time.Timestamp.fromInstant(Moq.Clock.now())),
 		);
 		catalog.finish();
 		broadcastRoute.announce();

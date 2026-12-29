@@ -1,0 +1,220 @@
+-- The route rule never loops, and each link makes a route worse.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Rule ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Sequences.Slice use Gets, HasAt
+from Rattle.core.specs.Traits.Cmp use Greater, Less
+use Rattle.kixel_route.crate.needs as needs
+from Rattle.kixel_net.types use node-NodeId as NodeId
+from Rattle.kixel_route.specs.Rule use
+    Known, Link, NoLoop, Once, Walk, added, arrive, claim_cmp, crossed, crosses, ends_with, extend, fresh, held, is_via,
+    last, on_chain, onward, over, adopted, exported, route_cmp, seed, stamped, starts, takes, visits
+from Rattle.kixel_route.types use
+    claim-Claim as Claim, offer-Hop as Hop, offer-NodeName as NodeName, offer-Offer as Offer
+from RattleGenerated.Prelude use None, Option, Some, inl, inr
+from RattleIntegers.Integer use ℤ
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb
+from native.List use length, lengths
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ---- The last of a list
+
+last-at : (path : List Hop) (hop : Hop) → 0 < length path → HasAt path (length path - 1) hop → last path ≡ Some hop.node
+last-at [] hop long at = grind
+last-at (first ∷ []) hop long at = grind
+last-at (first ∷ (next ∷ rest)) hop long at = last-at (next ∷ rest) hop (grind) (grind)
+
+ends-at : (chain : List NodeId) (id : NodeId) (relay : ℕ)
+    → 0 < length chain → HasAt chain (length chain - 1) id → ends_with relay chain ≡ eqb id.id relay
+ends-at [] id relay long at = grind
+ends-at (first ∷ []) id relay long at = grind
+ends-at (first ∷ (next ∷ rest)) id relay long at = ends-at (next ∷ rest) id relay (grind) (grind)
+
+last-none : (path : List Hop) → (0 < length path → ⊥) → last path ≡ None
+last-none [] empty = refl
+last-none (first ∷ rest) empty = grind
+
+ends-none : (chain : List NodeId) (relay : ℕ) → (0 < length chain → ⊥) → ends_with relay chain ≡ false
+ends-none [] relay empty = refl
+ends-none (first ∷ rest) relay empty = grind
+
+pub claim-ends_with-returns {𝓁} : needs.claim-ends_with-returns-goal {𝓁}
+claim-ends_with-returns known =
+    elim known.match-last.branch [
+      | inl way ↦
+          let gets = subst (λ it. Gets (0 < length known.args.chain.now)
+              (λ (it : RefValue NodeId). HasAt known.args.chain.now (length known.args.chain.now - 1) it.now) it)
+              way.in-Some.is known.last.ensures.value in
+          let ends = ends-at known.args.chain.now way.in-Some.field-0.now known.args.relay.id gets.0 gets.1 in
+          grind (way.value-is, way.eq.ensures.value, ends)
+      | inr way ↦
+          let gets = subst (λ it. Gets (0 < length known.args.chain.now)
+              (λ (it : RefValue NodeId). HasAt known.args.chain.now (length known.args.chain.now - 1) it.now) it)
+              way.in-None.is known.last.ensures.value in
+          way.value-is ∙ sym (ends-none known.args.chain.now known.args.relay.id gets)
+    ]
+
+pub offer-order-returns {𝓁} : needs.offer-order-returns-goal {𝓁}
+offer-order-returns known =
+    let path : List Hop = known.args.best.now.offer.path in
+    let is : known.deref.result.now ≡ path = grind_qf only (known.deref.ensures.value) in
+    let gets : Gets (0 < length path) (λ (it : RefValue Hop). HasAt path (length path - 1) it.now) known.last.result =
+      subst (λ (path : List Hop). Gets (0 < length path)
+        (λ (it : RefValue Hop). HasAt path (length path - 1) it.now) known.last.result) is known.last.ensures.value in
+    let ends : known.match-last.last ≡ last path = elim known.match-last.branch [
+      | inl way ↦
+          let at = subst (Gets (0 < length path) (λ (it : RefValue Hop). HasAt path (length path - 1) it.now))
+              way.in-Some.is gets in
+          way.last-is ∙ sym (last-at path way.in-Some.field-0.now at.0 at.1)
+      | inr way ↦
+          let at = subst (Gets (0 < length path) (λ (it : RefValue Hop). HasAt path (length path - 1) it.now))
+              way.in-None.is gets in
+          way.last-is ∙ sym (last-none path at)
+    ] in
+    let used : (current : Option ℕ) → known.args.current ≡ current
+        → known.eq.result ≡ is_via known.args.best.now.via current = λ current. elim current [
+      | None ↦ λ is. grind (is, known.eq.ensures.value)
+      | Some via ↦ λ is. grind (is, known.eq.ensures.value)
+    ] in
+    let same = used known.args.current refl in
+    grind_qf only (ends, same, known.rank.ensures.value, known.len.ensures.value)
+
+-- ---- No loops
+
+visits-end : (node : NodeName) (path : List Hop) (hop : Hop)
+    → visits node path ≡ false → visits node [ hop ] ≡ false → visits node (path ++ [ hop ]) ≡ false
+visits-end node [] hop path end = end
+visits-end node (first ∷ path) hop misses end = grind (visits-end node path hop)
+
+-- A relay that isn't on a path has no node on it.
+off-path : (node : NodeName) (path : List Hop) (hop : Hop) → hop.node ≡ node
+    → crosses node.relay.id path ≡ false → NoLoop path → NoLoop (path ++ [ hop ])
+off-path node [] hop is misses once = (refl, tt)
+off-path node (first ∷ path) hop is misses once =
+    (visits-end first.node path hop once.0 (grind (is)), off-path node path hop is (grind) once.1)
+
+-- No walk meets a node twice, whatever the links, the nodes' knowledge, or how old each step's route is.
+pub walk-has-no-loop : (route : Offer) → Walk route → NoLoop route.path
+walk-has-no-loop _ (starts me origin plain is) = begins origin.marked refl
+  where
+    begins : (marked : Bool) → origin.marked ≡ marked → NoLoop (held me 0 (seed origin)).path
+    begins false eq = grind (eq)
+    begins true eq = grind (eq, plain)
+walk-has-no-loop _ (crossed link me route next walk plain is) =
+    let before = walk-has-no-loop route walk in
+    let misses : crosses me.relay.id route.path ≡ false = grind (is) in
+    let path : next.path ≡ route.path ++ [ (record { node = me; session = link.session }) ] = grind (is) in
+    subst⁻¹ NoLoop path (off-path me route.path (record { node = me; session = link.session }) refl misses before)
+
+-- No route outlives 32 nodes, so what one node withdrew can't go around for longer than that.
+pub walk-is-short : (route : Offer) → Walk route → length route.path ≤ 32
+walk-is-short _ (starts me origin plain is) = begins origin.marked refl
+  where
+    begins : (marked : Bool) → origin.marked ≡ marked → length (held me 0 (seed origin)).path ≤ 32
+    begins false eq = grind (eq)
+    begins true eq = grind (eq)
+walk-is-short _ (crossed link me route next walk plain is) =
+    let path : next.path ≡ route.path ++ [ (record { node = me; session = link.session }) ] = grind (is) in
+    let room : leb 32 (length route.path) ≡ false = grind (is) in
+    subst⁻¹ (λ path. length path ≤ 32) path (grind (lengths, room))
+
+-- ---- What the port runs is the algebra's step
+
+-- One node offers what it holds, and the next takes it. Between two relays, that is one step of the algebra.
+abbrev pub offers-then : (you me : NodeName) (session : ℕ) (link : Link) → Offer → Option Offer
+offers-then you me session link route = elim (onward route you session me.relay.id link.marked_there) [
+  | None ↦ None
+  | Some offer ↦ elim (arrive link.known link.cost link.priority link.marked_here link.drains offer) [
+    | None ↦ None
+    | Some taken ↦ Some (held me link.session taken)
+  ]
+]
+
+crosses-end : (relay : ℕ) (path : List Hop) (hop : Hop)
+    → eqb hop.node.relay.id relay ≡ false → crosses relay (path ++ [ hop ]) ≡ crosses relay path
+crosses-end relay [] hop other = grind (other)
+crosses-end relay (first ∷ path) hop other = ap (λ rest. eqb first.node.relay.id relay || rest) (crosses-end relay path hop other)
+
+pub step-is-extend : (you me : NodeName) (session : ℕ) (link : Link) (route : Offer)
+    → eqb you.relay.id me.relay.id ≡ false
+    → offers-then you me session link route ≡ extend link me (held you session route)
+step-is-extend you me session link route other =
+    grind (crosses-end me.relay.id route.path (record { node = you; session = session }) other)
+
+-- ---- Each link makes a route worse
+
+pub extend-worsens : (link : Link) (me : NodeName) (route next : Offer)
+    → extend link me route ≡ Some next → 0 < link.cost → route_cmp route next ≡ Less
+extend-worsens link me route next is cost = grind
+
+pub extend-never-improves : (link : Link) (me : NodeName) (route next : Offer)
+    → extend link me route ≡ Some next → route_cmp route next ≢ Greater
+extend-never-improves link me route next is = grind
+
+-- ---- Claims
+
+pub adopted-never-improves : (claim next : Claim) (me : NodeId) (forwards : Bool) (cost : ℕ) (priority : ℤ) (marks : Bool)
+    → claim.cost < 4611686018427387904 → adopted claim me forwards cost priority marks ≡ Some next
+    → claim_cmp claim next ≢ Greater
+adopted-never-improves claim next me forwards cost priority marks fits is = grind
+
+pub over-never-improves : (claim : Claim) (route : Offer)
+    → claim.cost < 4611686018427387904 → claim_cmp claim (over claim route) ≢ Greater
+over-never-improves claim route fits = grind
+
+on-chain-end : (relay : ℕ) (chain : List NodeId) (id : NodeId)
+    → on_chain relay (chain ++ [ id ]) ≡ on_chain relay chain || eqb id.id relay
+on-chain-end relay [] id = grind
+on-chain-end relay (first ∷ chain) id = grind (on-chain-end relay chain id)
+
+-- What was seen isn't on a chain that is fresh after it.
+unseen : (seen : List NodeId) (me : ℕ) (chain : List NodeId) (id : ℕ)
+    → fresh seen me chain ≡ true → on_chain id seen ≡ true → on_chain id chain ≡ false
+unseen seen me [] id is has = refl
+unseen seen me (first ∷ chain) id is has =
+    let kept : on_chain id (seen ++ [ first ]) ≡ true = grind (on-chain-end id seen first, has) in
+    let rest : on_chain id chain ≡ false = unseen (seen ++ [ first ]) me chain id (grind (is)) kept in
+    grind (is, has, rest)
+
+fresh-once : (seen : List NodeId) (me : ℕ) (chain : List NodeId)
+    → fresh seen me chain ≡ true → (on_chain me chain ≡ false) × Once chain
+fresh-once seen me [] is = (refl, tt)
+fresh-once seen me (first ∷ chain) is =
+    let next : fresh (seen ++ [ first ]) me chain ≡ true = grind (is) in
+    let has : on_chain first.id (seen ++ [ first ]) ≡ true = grind (on-chain-end first.id seen first) in
+    let rest = fresh-once (seen ++ [ first ]) me chain next in
+    (grind (is, rest.0), (unseen (seen ++ [ first ]) me chain first.id next has, rest.1))
+
+once-end : (chain : List NodeId) (me : NodeId) → on_chain me.id chain ≡ false → Once chain → Once (chain ++ [ me ])
+once-end [] me misses once = (refl, tt)
+once-end (first ∷ chain) me misses once =
+    (grind (on-chain-end first.id chain me, once.0, misses), once-end chain me (grind (misses)) once.1)
+
+-- A claim that a relay took from across a grant names no relay twice, and that relay last if it forwards.
+pub adopted-has-no-loop : (claim next : Claim) (me : NodeId) (forwards : Bool) (cost : ℕ) (priority : ℤ) (marks : Bool)
+    → adopted claim me forwards cost priority marks ≡ Some next → Once next.chain × (length next.chain < 32)
+adopted-has-no-loop claim next me forwards cost priority marks is =
+    let took : takes claim.chain me.id forwards ≡ true = grind (is) in
+    let once = fresh-once [] me.id claim.chain (grind (took)) in
+    let chain : next.chain ≡ stamped claim.chain me forwards = grind (is) in
+    (subst⁻¹ Once chain (stamps forwards once), subst⁻¹ (λ chain. length chain < 32) chain (short forwards took))
+  where
+    stamps : (forwards : Bool) → (on_chain me.id claim.chain ≡ false) × Once claim.chain
+        → Once (stamped claim.chain me forwards)
+    stamps false once = once.1
+    stamps true once = adds (ends_with me.id claim.chain) refl
+      where
+        adds : (ends : Bool) → ends_with me.id claim.chain ≡ ends → Once (stamped claim.chain me true)
+        adds true is = grind (is, once.1)
+        adds false is = grind (is, once-end claim.chain me once.0 once.1)
+    short : (forwards : Bool) → takes claim.chain me.id forwards ≡ true → length (stamped claim.chain me forwards) < 32
+    short false took = grind (took)
+    short true took = grind (lengths, took)

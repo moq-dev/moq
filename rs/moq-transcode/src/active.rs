@@ -178,7 +178,7 @@ impl Rendition {
 	/// produced rather than how long a pipeline stayed alive, so a group fetch
 	/// and a live session are charged the same way. Subtracting two reads bills
 	/// the span between them. `frames / framerate` gives encoded media seconds,
-	/// including frames written during [`crate::Config::linger`] with no viewers.
+	/// including frames written during a [`crate::Lifecycle`] linger with no viewers.
 	/// Frames that failed to reach the output group are not counted.
 	pub fn frames(&self) -> u64 {
 		self.0.counts.lock().frames

@@ -1,0 +1,160 @@
+-- What the calls of a track do.
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], false, length, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.live_track.types use
+    body-Body, body-Stamps, frame-Frame, id-Id, reader-Cursor, ring-End, ring-Fate, ring-Head, ring-Refused, ring-Ring, timing-Step, timing-Timing,
+    track-Compression, track-LiveTrack, track-Step
+use Rattle.live_track.types as types
+from Rattle.waiters.types use Parked
+pub from Rattle.waiters.specs use tasks
+from Rattle.live_track.specs.Groups use Evolves, HasLater, Lacks
+from Rattle.live_track.specs.Pieces use Sized, Slides, SlidesStamps, Small, delta_at, frame_at
+from native.List use get_elem?, set
+
+-- ---- Wakes
+
+-- Everyone who waited is owed a wake, and nobody waits any more.
+abbrev pub Woke : (old : List Parked) → (owed : List ℕ) → (new : List Parked) → (now_owed : List ℕ) → Type 0
+Woke old owed new now_owed = (new ≡ []) × (now_owed ≡ owed ++ tasks old)
+
+abbrev pub WakesAll : track-LiveTrack → List ℕ → track-LiveTrack → List ℕ → Type 0
+WakesAll old owed new now_owed = Woke old.waiters.parked owed new.waiters.parked now_owed
+
+-- If it took something, all are woken. Otherwise nothing changed.
+abbrev pub Wakes : track-LiveTrack → List ℕ → Result ⊤ ring-Refused → track-LiveTrack → List ℕ → Type 0
+Wakes old owed (Ok _) new now_owed = WakesAll old owed new now_owed
+Wakes old owed (Err _) new now_owed = (new ≡ old) × (now_owed ≡ owed)
+
+abbrev pub WakesTiming : timing-Timing → List ℕ → Result ⊤ ring-Refused → timing-Timing → List ℕ → Type 0
+WakesTiming old owed (Ok _) new now_owed = Woke old.waiters.parked owed new.waiters.parked now_owed
+WakesTiming old owed (Err _) new now_owed = (new ≡ old) × (now_owed ≡ owed)
+
+-- ---- Groups
+
+abbrev pub Same : track-LiveTrack → track-LiveTrack → Type 0
+Same old new = (new.compression ≡ old.compression) × (new.ext ≡ old.ext) × (new.window ≡ old.window)
+
+-- There is an empty group of this name.
+abbrev pub Opened : id-Id → ℕ → ring-Fate → ring-Ring → List body-Body → Type 0
+Opened id first fate ring bodies =
+    (at : ℕ) × (head : ring-Head) × (body : body-Body)
+    × (get_elem? ring.heads at ≡ Some head) × (head.id ≡ id) × (head.fate ≡ fate)
+    × (get_elem? bodies at ≡ Some body) × (body.first ≡ first) × (body.frames ≡ [])
+
+abbrev pub PlacedOk : id-Id → ℕ → ring-Fate → track-LiveTrack → track-LiveTrack → Type 0
+PlacedOk id first fate old new = record {
+  same : Same old new;
+  evolves : Evolves old.ring new.ring;
+  is_new : Lacks id.key old.ring.heads × (old.ring.low ≤ id.key);
+  opened : Opened id first fate new.ring new.bodies;
+}
+
+abbrev pub Placed : id-Id → ℕ → ring-Fate → track-LiveTrack → Result ⊤ ring-Refused → track-LiveTrack → Type 0
+Placed id first fate old (Ok _) new = PlacedOk id first fate old new × (new.waiters ≡ old.waiters)
+Placed _ _ _ old (Err _) new = new ≡ old
+
+abbrev pub Opens : id-Id → ℕ → track-LiveTrack → Result ⊤ ring-Refused → track-LiveTrack → Type 0
+Opens id first old (Ok _) new = PlacedOk id first types.ring-Fate.Open old new
+Opens _ _ old (Err _) new = new ≡ old
+
+abbrev pub PlacedTiming : timing-Timing → Result ⊤ ring-Refused → timing-Timing → Type 0
+PlacedTiming old (Ok _) new = Evolves old.ring new.ring × (new.waiters ≡ old.waiters)
+PlacedTiming old (Err _) new = new ≡ old
+
+-- This is an open group of this key.
+abbrev pub OpenAt : ℕ → ring-Ring → ℕ → Type 0
+OpenAt key ring at = (head : ring-Head) × (get_elem? ring.heads at ≡ Some head) × (head.id.key ≡ key) × (head.fate ≡ types.ring-Fate.Open)
+
+abbrev pub is_deflate : track-Compression → Bool
+is_deflate types.track-Compression.None = false
+is_deflate types.track-Compression.Deflate = true
+
+abbrev pub Writes : ℕ → frame-Frame → track-LiveTrack → ℕ → Type 0
+Writes key frame track at =
+    OpenAt key track.ring at × (at < length track.bodies) × Small frame × Sized (is_deflate track.compression) frame
+    × ((body : body-Body) → get_elem? track.bodies at ≡ Some body → body.first + length body.frames + 1 < 2 ^ 64)
+
+abbrev pub WritesTiming : ℕ → timing-Timing → ℕ → Type 0
+WritesTiming key track at =
+    OpenAt key track.ring at × (at < length track.bodies) × ((body : body-Stamps) → get_elem? track.bodies at ≡ Some body → body.first + length body.deltas + 1 < 2 ^ 64)
+
+-- Only that group got the frame.
+abbrev pub AppendsOk : ℕ → frame-Frame → track-LiveTrack → track-LiveTrack → Type 0
+AppendsOk key frame old new =
+    (at : ℕ) × (was body : body-Body)
+    × OpenAt key old.ring at × (get_elem? old.bodies at ≡ Some was) × Slides was frame body
+    × (new ≡ record old { bodies = set old.bodies at body; waiters = new.waiters })
+
+abbrev pub Appends : ℕ → frame-Frame → track-LiveTrack → Result ⊤ ring-Refused → track-LiveTrack → Type 0
+Appends key frame old (Ok _) new = AppendsOk key frame old new
+Appends _ _ old (Err _) new = new ≡ old
+
+abbrev pub Ends : ℕ → ring-End → track-LiveTrack → Result ⊤ ring-Refused → track-LiveTrack → Type 0
+Ends key end old (Ok _) new =
+    (at : ℕ) × (head : ring-Head) × (get_elem? old.ring.heads at ≡ Some head) × (head.id.key ≡ key) × (head.fate ≡ types.ring-Fate.Open)
+    × (new ≡ record old { ring = record old.ring { heads = set old.ring.heads at (record head { fate = types.ring-Fate.Ended end }) }; waiters = new.waiters })
+Ends _ _ old (Err _) new = new ≡ old
+
+-- ---- Reading a group
+
+-- This is a group, with what it has.
+abbrev pub GroupAt : ℕ → ring-Ring → List body-Body → (ℕ → ring-Head → body-Body → Type 0) → Type 0
+GroupAt key ring bodies Is =
+    (at : ℕ) × (head : ring-Head) × (body : body-Body)
+    × (get_elem? ring.heads at ≡ Some head) × (head.id.key ≡ key) × (get_elem? bodies at ≡ Some body) × Is at head body
+
+-- The frames of the group that are here are these, up to before `next`.
+abbrev pub HasFrames : track-LiveTrack → (key first next : ℕ) → Type 0
+HasFrames track key first next =
+    GroupAt key track.ring track.bodies (λ _ _ body. (body.first ≡ first) × (body.first + length body.frames ≡ next))
+
+abbrev pub StampsAt : ℕ → ring-Ring → List body-Stamps → (ℕ → ring-Head → body-Stamps → Type 0) → Type 0
+StampsAt key ring bodies Is =
+    (at : ℕ) × (head : ring-Head) × (body : body-Stamps)
+    × (get_elem? ring.heads at ≡ Some head) × (head.id.key ≡ key) × (get_elem? bodies at ≡ Some body) × Is at head body
+
+-- There is no such group, and there will never be one.
+abbrev pub Gone : ℕ → ring-Ring → Type 0
+Gone key ring = Lacks key ring.heads × ((key < ring.low) ⊎ (ring.life ≢ types.ring-Life.Live))
+
+abbrev pub NotYet : ℕ → ring-Ring → Type 0
+NotYet key ring = Lacks key ring.heads × (ring.low ≤ key) × (ring.life ≡ types.ring-Life.Live)
+
+-- What a reader gets of a group. It is always the frame that it asked for, if that is here, and otherwise it learns why not.
+abbrev pub Read : track-LiveTrack → reader-Cursor → track-Step → reader-Cursor → Type 0
+Read track old (types.track-Step.Frame index frame) new =
+    (index ≡ old.frame) × (new ≡ record old { frame = old.frame + 1 })
+    × GroupAt old.key track.ring track.bodies (λ _ head body.
+        (head.fate ≢ types.ring-Fate.Skipped) × (body.first ≤ index) × (frame_at body.frames (index - body.first) ≡ Some frame.now))
+Read track old (types.track-Step.End end) new =
+    (new ≡ old) × GroupAt old.key track.ring track.bodies (λ _ head body. (head.fate ≡ types.ring-Fate.Ended end) × (body.first + length body.frames ≤ old.frame))
+Read track old types.track-Step.Skipped new =
+    (new ≡ old) × GroupAt old.key track.ring track.bodies (λ _ head _. head.fate ≡ types.ring-Fate.Skipped)
+Read track old (types.track-Step.Evicted None) new = (new ≡ old) × Gone old.key track.ring
+Read track old (types.track-Step.Evicted (Some first)) new =
+    (new ≡ old) × GroupAt old.key track.ring track.bodies (λ _ _ body. (body.first ≡ first) × (old.frame < first))
+Read track old types.track-Step.Stale new =
+    (new ≡ old) × GroupAt old.key track.ring track.bodies (λ at _ _. HasLater at track.ring.heads)
+Read track old types.track-Step.Pending new =
+    (new ≡ old)
+    × (NotYet old.key track.ring
+       ⊎ GroupAt old.key track.ring track.bodies (λ _ head body. (head.fate ≡ types.ring-Fate.Open) × (body.first + length body.frames ≤ old.frame)))
+
+abbrev pub ReadTiming : timing-Timing → reader-Cursor → timing-Step → reader-Cursor → Type 0
+ReadTiming track old (types.timing-Step.Frame index delta) new =
+    (index ≡ old.frame) × (new ≡ record old { frame = old.frame + 1 })
+    × StampsAt old.key track.ring track.bodies (λ _ head body.
+        (head.fate ≢ types.ring-Fate.Skipped) × (body.first ≤ index) × (delta_at body.deltas (index - body.first) ≡ Some delta))
+ReadTiming track old (types.timing-Step.End end) new =
+    (new ≡ old) × StampsAt old.key track.ring track.bodies (λ _ head body. (head.fate ≡ types.ring-Fate.Ended end) × (body.first + length body.deltas ≤ old.frame))
+ReadTiming track old types.timing-Step.Skipped new =
+    (new ≡ old) × StampsAt old.key track.ring track.bodies (λ _ head _. head.fate ≡ types.ring-Fate.Skipped)
+ReadTiming track old (types.timing-Step.Evicted None) new = (new ≡ old) × Gone old.key track.ring
+ReadTiming track old (types.timing-Step.Evicted (Some first)) new =
+    (new ≡ old) × StampsAt old.key track.ring track.bodies (λ _ _ body. (body.first ≡ first) × (old.frame < first))
+ReadTiming track old types.timing-Step.Stale new =
+    (new ≡ old) × StampsAt old.key track.ring track.bodies (λ at _ _. HasLater at track.ring.heads)
+ReadTiming track old types.timing-Step.Pending new =
+    (new ≡ old)
+    × (NotYet old.key track.ring
+       ⊎ StampsAt old.key track.ring track.bodies (λ _ head body. (head.fate ≡ types.ring-Fate.Open) × (body.first + length body.deltas ≤ old.frame)))

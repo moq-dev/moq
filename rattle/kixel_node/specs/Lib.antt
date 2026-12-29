@@ -1,0 +1,11 @@
+-- What the node holds for a session.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.kixel_node.types use node-Node
+from Rattle.std.specs.Collections.BTree use entries, lookup
+from RattleGenerated.Prelude use None, Some
+
+-- How many claims broader than a prefix that the peer asks for are told it, one counted once for each such prefix.
+abbrev pub presented : node-Node → (key : ℕ) → ℕ
+presented node key = elim (lookup (nat_cmp key) (entries node.queues)) [ None ↦ 0 | Some queue ↦ queue.presented ]

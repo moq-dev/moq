@@ -1,6 +1,6 @@
 //! An async QUIC driver: [`kuic`]'s state machine on tokio sockets and timers.
 //!
-//! Public only with the `test-support` feature, for tests, benches, and the QUIC interop
+//! Public only with the `_test` feature, for tests, benches, and the QUIC interop
 //! example: it can change in any release. MoQ sessions reach it through `connect` and `listen`.
 //!
 //! It exposes kuic streams and datagrams with:
@@ -61,7 +61,7 @@ mod mutex;
 pub mod recv;
 mod runtime;
 pub mod send;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub mod sim;
 
 pub(crate) use kio::clock::Instant;
@@ -92,13 +92,11 @@ pub(crate) enum ConnectionEvent {
 }
 
 fn udp_transmit<'a>(t: &Transmit, buffer: &'a [u8]) -> kuic_sock::udp::Transmit<'a> {
-	kuic_sock::udp::Transmit {
-		destination: t.remote,
-		ecn: t.ecn.map(udp_ecn),
-		contents: buffer,
-		segment_size: t.segment_size,
-		src_ip: t.local_ip,
-	}
+	let mut transmit = kuic_sock::udp::Transmit::new(t.remote, buffer);
+	transmit.ecn = t.ecn.map(udp_ecn);
+	transmit.segment_size = t.segment_size;
+	transmit.src_ip = t.local_ip;
+	transmit
 }
 
 fn udp_ecn(ecn: EcnCodepoint) -> kuic_sock::udp::EcnCodepoint {

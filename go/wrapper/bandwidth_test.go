@@ -55,7 +55,7 @@ func TestReservationUpdateReleasesSubscribedTrack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	consumer, err := remote.SubscribeTrack(ctx, "encoder", nil)
+	consumer, err := remote.SubscribeTrackOrdered(ctx, "encoder", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

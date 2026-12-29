@@ -1,0 +1,130 @@
+-- No wait is lost, nor ends twice.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Owed ⦃this_target : ThisTarget⦄ where
+
+from Rattle.fetch_coalesce.crate.needs use
+    owed-is_newest-returns-goal, owed-reprioritize-left-preserved-goal, owed-settle-left-preserved-goal, owed-withdraw-left-preserved-goal
+from Rattle.fetch_coalesce.crate.proofs.Lists use each-front, each-more, popped
+from Rattle.fetch_coalesce.specs.Lanes use Each, HasAt
+from Rattle.fetch_coalesce.specs.Waits use IsElsewhere, IsPlaced, ends, waits
+from Rattle.fetch_coalesce.types use lanes-Lane as Lane, owed-Event as Event, owed-Owed as Owed, owed-Settled as Settled
+from native.List use get_elem?
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], cond, eqb, inl, inr, length, take, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌
+
+pub waits-more : (waiter : ℕ) (list : List Owed) (it : Owed)
+    → waits waiter (list ++ [ it ]) ≡ waits waiter list + cond (eqb it.waiter waiter) 1 0
+waits-more waiter [] it = omega
+waits-more waiter (first ∷ rest) it = let more = waits-more waiter rest it in omega
+
+pub ends-more : (waiter : ℕ) (list : List Settled) (it : Settled)
+    → ends waiter (list ++ [ it ]) ≡ ends waiter list + cond (eqb it.waiter waiter) 1 0
+ends-more waiter [] it = omega
+ends-more waiter (first ∷ rest) it = let more = ends-more waiter rest it in omega
+
+-- Each invariant is in terms of what `pop` split off.
+split : (left new : List Owed) (it : Owed) → Some it ≡ get_elem? left (length left - 1)
+    → new ≡ take (length left - 1) left → left ≡ new ++ [ it ]
+split left new it last rest = popped left it (sym last) ∙ ap (λ list. list ++ [ it ]) (sym rest)
+
+counts : (waiter : ℕ) (left new : List Owed) (it : Owed) → left ≡ new ++ [ it ]
+    → waits waiter left ≡ waits waiter new + cond (eqb it.waiter waiter) 1 0
+counts waiter left new it is = ap (waits waiter) is ∙ waits-more waiter new it
+
+pub owed-settle-left-preserved {𝓁} : owed-settle-left-preserved-goal {𝓁}
+owed-settle-left-preserved known =
+    let owed = known.in-Some.field-0 in
+    let old = known.left in
+    let is = split old.left known.borrow-pop.new owed (sym known.in-Some.is ∙ known.pop.ensures.last) known.pop.ensures.rest in
+    let inv = old.invariant in
+    elim known.match-outcome.branch [
+      | inl way ↦
+          (λ waiter. grind_qf only
+             (inv.0 waiter, counts waiter old.left known.borrow-pop.new owed is, way.waits-is, way.settled-is,
+              ap (ends waiter) way.push.ensures.value, ends-more waiter old.settled way.new.result, way.new.ensures.value),
+           λ lane is_failed ended. subst⁻¹ (Each (IsElsewhere lane)) way.waits-is (inv.1 lane is_failed ended),
+           λ closed. way.waits-is ∙ inv.2 closed,
+           λ lanes placed.
+             let both = inv.3 lanes placed in
+             ((each-front (IsPlaced lanes) known.borrow-pop.new owed (subst (Each (IsPlaced lanes)) is both.0)).0,
+              subst⁻¹ (Each (IsPlaced lanes)) way.waits-is both.1))
+      | inr way ↦
+          (λ waiter. grind_qf only
+             (inv.0 waiter, counts waiter old.left known.borrow-pop.new owed is, way.waits-is, way.settled-is,
+              ap (waits waiter) way.push-in-None.ensures.value, waits-more waiter old.waits owed),
+           λ lane is_failed ended.
+             subst⁻¹ (Each (IsElsewhere lane)) (way.waits-is ∙ way.push-in-None.ensures.value)
+               (each-more (IsElsewhere lane) old.waits owed (inv.1 lane is_failed ended)
+                 (known.outcome.ensures.ended lane is_failed ended way.in-None-outcome.is)),
+           λ closed. absurd (known.outcome.ensures.closed closed way.in-None-outcome.is),
+           λ lanes placed.
+             let both = inv.3 lanes placed in
+             let front = each-front (IsPlaced lanes) known.borrow-pop.new owed (subst (Each (IsPlaced lanes)) is both.0) in
+             (front.0,
+              subst⁻¹ (Each (IsPlaced lanes)) (way.waits-is ∙ way.push-in-None.ensures.value)
+                (each-more (IsPlaced lanes) old.waits owed both.1 front.1)))
+    ]
+
+pub owed-withdraw-left-preserved {𝓁} : owed-withdraw-left-preserved-goal {𝓁}
+owed-withdraw-left-preserved known =
+    let owed = known.in-Some.field-0 in
+    let old = known.left in
+    let is = split old.left known.borrow-pop.new owed (sym known.in-Some.is ∙ known.pop.ensures.last) known.pop.ensures.rest in
+    let inv = old.invariant in
+    elim known.if-waiter-waiter.branch [
+      | inl way ↦
+          (ap (waits known.args.waiter) way.waits-is ∙ inv.0,
+           λ other apart. grind_qf only
+             (inv.1 other apart, apart, counts other old.left known.borrow-pop.new owed is, way.waits-is, way.if-waiter-waiter.is),
+           λ lanes placed.
+             let both = inv.2 lanes placed in
+             ((each-front (IsPlaced lanes) known.borrow-pop.new owed (subst (Each (IsPlaced lanes)) is both.0)).0,
+              subst⁻¹ (Each (IsPlaced lanes)) way.waits-is both.1))
+      | inr way ↦
+          let new = way.waits-is ∙ way.push.ensures.value in
+          (grind_qf only
+             (inv.0, ap (waits known.args.waiter) new, waits-more known.args.waiter old.waits owed, way.if-waiter-waiter.is),
+           λ other apart. grind_qf only
+             (inv.1 other apart, counts other old.left known.borrow-pop.new owed is, ap (waits other) new,
+              waits-more other old.waits owed),
+           λ lanes placed.
+             let both = inv.2 lanes placed in
+             let front = each-front (IsPlaced lanes) known.borrow-pop.new owed (subst (Each (IsPlaced lanes)) is both.0) in
+             (front.0, subst⁻¹ (Each (IsPlaced lanes)) new (each-more (IsPlaced lanes) old.waits owed both.1 front.1)))
+    ]
+
+pub owed-reprioritize-left-preserved {𝓁} : owed-reprioritize-left-preserved-goal {𝓁}
+owed-reprioritize-left-preserved known =
+    let owed = known.in-Some.field-0 in
+    let new = known.new.result in
+    let old = known.left in
+    let is = split old.left known.borrow-pop.new owed (sym known.in-Some.is ∙ known.pop.ensures.last) known.pop.ensures.rest in
+    let inv = old.invariant in
+    (λ other. grind_qf only
+       (inv.0 other, counts other old.left known.borrow-pop.new owed is, ap (waits other) known.push.ensures.value,
+        waits-more other old.waits new, known.new.ensures.value),
+     λ lanes placed.
+       let both = inv.1 lanes placed in
+       let front = each-front (IsPlaced lanes) known.borrow-pop.new owed (subst (Each (IsPlaced lanes)) is both.0) in
+       let there : IsPlaced lanes new = grind_qf only (front.1, known.new.ensures.value) in
+       (front.0,
+        subst⁻¹ (Each (IsPlaced lanes)) known.push.ensures.value (each-more (IsPlaced lanes) old.waits new both.1 there)))
+
+counted : (index waiter : ℕ) (list : List Owed) (it : Owed) → HasAt list index it → it.waiter ≡ waiter → 1 ≤ waits waiter list
+counted index waiter [] it is same = absurd (grind only is)
+counted zero waiter (first ∷ rest) it is same =
+    subst (λ at. 1 ≤ cond (eqb at.waiter waiter) 1 0 + waits waiter rest) {x = it} {y = first} (grind only is)
+      (subst⁻¹ (λ at. 1 ≤ cond (eqb at waiter) 1 0 + waits waiter rest) same grind)
+counted (suc index) waiter (first ∷ rest) it is same = let more = counted index waiter rest it is same in omega
+
+pub owed-is_newest-returns {𝓁} : owed-is_newest-returns-goal {𝓁}
+owed-is_newest-returns known is =
+    elim known.after-if-waiter-waiter.branch [
+      | inl way ↦
+          counted known.in-Some.field-0 known.args.waiter known.args.waits.now known.element-waits.value
+            known.element-waits.is way.if-waiter-waiter.is
+      | inr way ↦ absurd (grind only (is, way))
+    ]

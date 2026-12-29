@@ -55,7 +55,7 @@ const STEP_MAX: u64 = 64 << 20;
 /// With none of the knobs set the pool targets 10% of system memory free
 /// (`DEFAULT_HEADROOM`); `headroom = "none"` with no `capacity` leaves it unbounded in
 /// bytes, so only the LRU window bounds memory.
-#[derive(usage_rs::Args, Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(usage_rs::Args, Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -264,7 +264,7 @@ impl Pressure {
 		// A simulator has no host memory-pressure timeline. Keeping the fallback on its
 		// clock also keeps every governor wake scheduler-local, so the cross-thread wake
 		// probe continues to cover the simulated relay rather than an OS poll thread.
-		#[cfg(any(test, feature = "test-support"))]
+		#[cfg(any(test, feature = "_test"))]
 		if kio::clock::sim::is_running() {
 			return Ok(Self::Interval);
 		}

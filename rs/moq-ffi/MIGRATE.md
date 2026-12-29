@@ -3,6 +3,68 @@
 How to update your code for each breaking change, newest first.
 These are the UniFFI names; each language wrapper has its own `MIGRATE.md` in its own casing.
 
+## 0.22 -> 0.23
+
+### Track consumers split by read order
+
+`MoqTrackConsumer` now reads arrival-order groups with `recv_group` only. Start-order reads use the new `MoqOrderedTrackConsumer`, selected with `MoqBroadcastConsumer::subscribe_track_ordered` or `MoqTrackProducer::consume_ordered`; it provides `next_group` and `read_frame`. Regenerate bindings and update callers that used `next_group` or `read_frame` on `MoqTrackConsumer` to select the ordered method at subscription time. `MoqError::AlreadyCommitted` remains for `MoqGroupConsumer::take`.
+
+TLS and WebSocket configuration now use typed UniFFI variants. Construct `MoqClientTrust::System`, `Roots { roots, system }`, `Fingerprints { hashes }`, or `Insecure`, pair client credentials in `MoqTlsKeyPair`, choose `MoqServerTls::Files { certs }` or `Generate { hostnames }`, and choose `MoqWebSocketConfig::Enabled { delay }` or `Disabled`. Empty selections fail during configuration.
+
+### Servers bind in the async constructor
+
+`MoqServer::new(config)` and `server.listen()` are replaced by
+`let server = MoqServer::listen(config).await?`. The returned server is already bound,
+so read `server.local_addr()` synchronously and call `server.cert_fingerprints()` without
+handling an error. `accept()` can be called immediately. `cancel()` still releases the
+socket synchronously and the address and certificate fingerprints remain available after it.
+
+### `openh264` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
+
+A `MoqVideoDecoderOutput` whose `backend` is `Named { name: "openh264" }` now fails with
+a no-decoder error: use `Software`, or `Named { name: "kodecs-h264" }`. `Software` and
+automatic selection need no code change, though [some streams decode
+differently](../moq-video/MIGRATE.md#022---023). `"openh264"` still names the software encoder.
+
+### Video encoder input and output records ([#14813](https://github.com/moq-dev/moq/pull/14813))
+
+Regenerate the bindings and rebuild them with the matching native library. Both
+UniFFI record layouts changed. In record literals add `color: None` to
+`MoqVideoEncoderInput` and `preset: None` to `MoqVideoEncoderOutput` to keep
+limited-range BT.601 through 576 lines, BT.709 above, and low-latency encoding.
+Callers with default arguments can omit both fields.
+
+Set `MoqVideoColor` to describe I420 samples or choose the matrix and range
+for RGBA conversion. Use `name()` and `applied()` on `MoqVideoEncoder` or
+`MoqVideoProducer` to inspect the backend and its effective settings.
+For example, OpenH264 applies `Balanced` when asked for `Quality`. An absent
+report means the producer has no encoder open. An absent preset in a report
+means the backend could not confirm a preset.
+
+### Local mistakes and refused dials have their own errors ([#14799](https://github.com/moq-dev/moq/pull/14799))
+
+`MoqError` gains three cases, so add them to an exhaustive match. `MoqError::retry` answers `Never` for each.
+
+- `Refused { reason }`: a connection failure every later dial repeats, such as a URL no transport dials, a refused GOAWAY redirect, or a settled HTTP status like 404. It was `Connect`, which now means dialing again may work.
+- `Invalid { reason }`: a timestamp you passed that does not fit its track, with the fix in its reason. It was a `Protocol` of kind `TimestampMismatch`, which now only reports a peer's frame. A scaled `MoqRange` time and a `MoqJsonWindowProducer` over an untimed track report it too. So does a media write that goes back before the previous group, which was `Codec` for encoded frames and `Mux` for raw ones, and an unscaled encoded frame, which was `Codec`.
+- `Duplicate`: a track name the broadcast already holds. It was `Internal` from raw, datagram, and video tracks, `Media` from audio tracks, and `Codec` from importers.
+
+```rust
+// Before
+Err(MoqError::Protocol { details }) if details.kind == MoqProtocolKind::TimestampMismatch => restamp(),
+// After
+Err(MoqError::Invalid { .. }) => restamp(),
+```
+
+### Video consumers estimate playout delay by default
+
+`MoqVideo` gains the breaking optional `jitter` record field so catalog metadata reaches the
+decoder. `MoqVideoDecoderOutput` also gains the breaking `estimate: bool` record field, which
+defaults to `true`, and `MoqVideoConsumer::delay()` reports the current playout delay after each
+read. These fields change the generated UniFFI record layouts, so regenerate the bindings and
+rebuild the native library together. Swift and Kotlin aliases inherit the new estimate default. To
+preserve their previous fixed-delay behavior, pass `estimate: false` with the desired `delay.min`.
+
 ## 0.22.7 -> 0.22.8
 
 ### Default builds fall back to software H.264 decoding ([#12637](https://github.com/moq-dev/moq/pull/12637))

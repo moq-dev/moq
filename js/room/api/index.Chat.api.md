@@ -3,13 +3,13 @@
 ```ts
 import { Broadcast } from "@moq/net";
 import { Duration } from "@moq/clock";
-import { Timed } from "@moq/net";
+import { Timed } from "@moq/json";
 import { Track } from "@moq/net";
 import { Window } from "@moq/json";
 
 export namespace Chat {
 	export class Consumer {
-		constructor(track: Track.Subscriber);
+		constructor(track: Track.Consumer, subscription?: Track.Subscription);
 		close(): void;
 		next(): Promise<Timed<Chat.Event> | undefined>;
 		static subscribe(broadcast: Broadcast.Consumer): Chat.Consumer;

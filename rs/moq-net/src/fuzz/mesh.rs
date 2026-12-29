@@ -138,6 +138,7 @@ impl RouteMesh {
 				upstream: false,
 				local: false,
 				view_local: false,
+				reach: false,
 				role: Role::Routing(route_id(300 + j as u64)),
 			};
 			let tag = mesh.tag();
@@ -208,6 +209,7 @@ impl RouteMesh {
 			upstream: false,
 			local: false,
 			view_local: false,
+			reach: false,
 			role: Role::Routing(Self::upstream(i)),
 		};
 		let tag = self.tag();

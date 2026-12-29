@@ -110,11 +110,11 @@ export interface Options {
 	 * Report only the routes that could serve the listed prefix itself, those at or above it,
 	 * and none beneath it; synced once no session owes an initial set at or above it. Implies
 	 * `covering`. For code asking whether a path is reachable, as a request resolves it, not
-	 * what lies beneath it.
+	 * what lies beneath it. Mirrors the private lookup listing in rs/moq-net.
 	 *
 	 * @internal
 	 */
-	exact?: boolean;
+	lookup?: boolean;
 }
 
 /**

@@ -38,7 +38,7 @@ pub use admit::Admitted;
 pub(crate) use admit::Scoped;
 use config::LanAuth;
 pub use config::{Config, LanAdvertise, LanConfig, Options};
-pub use dial::Dial;
+pub use dial::{ConnectError, Dial};
 use dial::{DialCommand, DialTarget, Dialers, parse_peer_list};
 pub(crate) use key::PeerKey;
 pub use link::{PeerLink, PeerLinkConfig};
@@ -101,10 +101,9 @@ pub(crate) struct Shared {
 	/// Dial template every peer dial is built from; see [`Cluster::peer_config`].
 	/// The dial state sits behind `Arc`s because it is several KiB inline, and every
 	/// clone and every future holding one would copy it, on the stack in debug builds.
-	connect: Option<Arc<moq_tokio::connect::Config>>,
-	quic: Option<Arc<moq_tokio::quic::Config>>,
+	connect: Option<Arc<moq_tokio::client::Config>>,
 	/// What peer dials go from in place of real sockets; see [`Options::sim`].
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	sim: Option<moq_tokio::client::Sim>,
 	/// A successor cannot inherit a fixed dial port from its predecessor.
 	pub(crate) handoff: bool,
@@ -149,14 +148,15 @@ pub(crate) struct Shared {
 	tunnels: Option<crate::kixel::Tunnels>,
 }
 
-/// Where a relay's stats live on its origin.
+/// Where a relay's stats live beneath each level on its origin.
 #[derive(Clone, Debug)]
 pub(crate) struct StatsPaths {
-	/// The top-level prefix. Only cluster peers may publish there; client sessions
-	/// cannot, whatever their grant, since the registry leaves that subtree unmetered.
+	/// The prefix every node's are under. Only cluster links may publish there, at any depth;
+	/// client sessions cannot, whatever their grant, since the registry leaves it unmetered.
 	pub prefix: Path,
-	/// Whether each root's view is mounted read-only at `<root>/<prefix>`.
-	pub roots: bool,
+	/// This node's own, which no session may publish.
+	pub own: Path,
+	/// Whether `own` names the node, rather than one that any unnamed relay shares.
 	pub named: bool,
 }
 
@@ -211,11 +211,13 @@ impl Cluster {
 	}
 
 	/// Whether a listener takes links.
+	#[cfg(feature = "web")]
 	pub(crate) fn takes_links(&self) -> bool {
 		self.shared.tunnels.is_some()
 	}
 
 	/// How a listener whose clients may send `window` bytes takes links, if it does.
+	#[cfg(feature = "web")]
 	pub(crate) fn links(&self, window: u64) -> Option<moq_tokio::link::Config> {
 		let tunnels = self.shared.tunnels.as_ref()?;
 		Some(tunnels.listen(window, self.shared.peer_quic.receive_window))
@@ -258,9 +260,11 @@ impl Cluster {
 			client,
 			peer,
 			stats,
+			stats_registry,
+			stats_observer,
 			stats_hold,
 			shutdown,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			sim,
 		} = options;
 		let deprecated = config.deprecated();
@@ -294,14 +298,20 @@ impl Cluster {
 		}
 		// A relay carries every peer's traffic to every other (moq-lite-07).
 		origin_config.proxy = true;
-		origin_config.standby = config.standby;
+		origin_config.standby = config.standby.unwrap_or_default();
 		let (origin, driver) = origin::Producer::new(origin_config);
 		let inspection = driver.inspection();
 		work.push(Child::new("origin driver", async move {
 			moq_net::clock::run(driver).await;
 		}));
 		// Publish through the same origin cluster peers read from.
-		let (stats_producer, publisher) = stats.build(origin.clone())?;
+		let (stats_producer, publisher) = stats.build(
+			crate::stats::Hooks {
+				registry: stats_registry,
+				observer: stats_observer,
+			},
+			origin.clone(),
+		)?;
 		let stats_producer = Arc::new(stats_producer);
 		let shutdown = shutdown.unwrap_or_else(crate::shutdown::Observer::disabled);
 		if let Some(mut publisher) = publisher {
@@ -367,8 +377,7 @@ impl Cluster {
 				peer_quic: peer.quic,
 				config,
 				connect: None,
-				quic: None,
-				#[cfg(feature = "test-support")]
+				#[cfg(feature = "_test")]
 				sim,
 				handoff: false,
 				dialer: None,
@@ -418,9 +427,16 @@ impl Cluster {
 	///
 	/// Required when any peer is configured; [`start`](Self::start) returns an
 	/// error otherwise.
-	pub fn with_connect(mut self, connect: moq_tokio::connect::Config, quic: moq_tokio::quic::Config) -> Self {
-		self.shared_mut().connect = Some(Arc::new(connect));
-		self.shared_mut().quic = Some(Arc::new(quic));
+	pub fn with_connect(mut self, mut client: moq_tokio::client::Config) -> Self {
+		let shared = self.shared_mut();
+		if let Some(dialer) = client.dialer.take() {
+			shared.dialer = Some(dialer);
+		}
+		#[cfg(feature = "_test")]
+		if let Some(sim) = client.sim.take() {
+			shared.sim = Some(sim);
+		}
+		shared.connect = Some(Arc::new(client));
 		self
 	}
 
@@ -473,11 +489,15 @@ impl Cluster {
 	/// linked as [`origin::Link::Peer`] when the grant names a cluster peer and
 	/// [`origin::Link::Upstream`] when that peer is upstream.
 	/// Nothing is published beneath the grant's mounts, nor a hidden path beneath its
-	/// hidden exclusions.
+	/// hidden exclusions, nor, while this relay publishes stats, at any path it does. Of the stats
+	/// other relays publish, only a link carries any.
 	pub fn publisher(&self, token: &auth::Granted) -> Option<origin::Producer> {
 		let mut origin = self.mounted(token)?;
-		if let Some(stats) = self.shared.stats_paths.as_ref().filter(|_| token.link.is_none()) {
-			origin = origin.exclude(&stats.prefix).ok()?;
+		if let Some(stats) = &self.shared.stats_paths {
+			origin = match token.link {
+				Some(_) => origin.exclude_nested_exact(&stats.own).ok()?,
+				None => origin.exclude_nested(&stats.prefix).ok()?,
+			};
 		}
 		for prefix in &token.exclude_hidden {
 			origin = origin.exclude_hidden(token.root.join(prefix).ok()?).ok()?;
@@ -533,7 +553,7 @@ mod model;
 #[cfg(test)]
 mod peer_test;
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(all(test, feature = "_test"))]
 mod links_test;
 
 #[cfg(test)]

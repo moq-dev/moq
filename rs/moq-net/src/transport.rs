@@ -1,11 +1,11 @@
-//! The poll transport interface re-exported from [`kixel_net::transport`], with MoQ receive
-//! window constants and session adapters.
+//! The poll transport interface re-exported from [`kixel_net::transport`], with the MoQ
+//! setup window and session adapters.
 
 pub(crate) use kixel_net::transport::micros;
 #[doc(inline)]
 pub use kixel_net::transport::{
-	Address, CloseKind, Error, Limits, LimitsError, Liveness, Metrics, Probe, ReceiveWindow, Wire, WireSource, memory,
-	poll,
+	Address, CloseKind, Error, Limits, LimitsError, Liveness, MIN_RECEIVE_WINDOW, Metrics, Probe, ReceiveWindow, Wire,
+	WireSource, memory, poll,
 };
 
 pub(crate) mod boxed;
@@ -16,17 +16,14 @@ pub mod web;
 /// The framing before a message: a type and a size prefix, each a varint of at most 8 bytes.
 const PREFIXES: u64 = 16;
 
-/// The smallest connection receive window a transport that leases may offer: one 1 MiB
-/// storage segment.
+/// The largest units a session assembles fit the smallest window a leasing transport offers.
 ///
-/// A session keeps each unit it is still assembling leased, and a unit larger than the
-/// window can never complete, so the window has to fit the largest one with its framing.
 /// A frame returns its credit a segment at a time, so its size never matters here, and a
 /// legacy announcement set is capped to fit the same segment.
-pub const MIN_RECEIVE_WINDOW: u64 = {
+const _: () = {
 	let message = <crate::lite::AnnounceInit as crate::lite::Message>::MAX_SIZE as u64 + PREFIXES;
-	let segment = crate::frame::SEGMENT as u64;
-	if message > segment { message } else { segment }
+	assert!(message <= MIN_RECEIVE_WINDOW);
+	assert!(crate::frame::SEGMENT as u64 <= MIN_RECEIVE_WINDOW);
 };
 
 /// The connection receive window a server offers before it admits the session.

@@ -11,7 +11,7 @@ import type { SessionProps } from "../connection/handshake.ts";
 import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
 import { detect, inspect, type Probe, type Stats, type TransportStats, transportStats } from "../connection/stats.ts";
-import { type Transport, transportOf } from "../connection/transport.ts";
+import { type Transport, transportOf, type WebTransportLike } from "../connection/transport.ts";
 import {
 	closeError,
 	closeReason,
@@ -77,7 +77,7 @@ export interface ConnectionProps {
 	/** The URL of the connection. */
 	url: URL;
 	/** The established WebTransport session. */
-	quic: WebTransport;
+	quic: WebTransportLike;
 	/** The negotiated wire version. */
 	version: Version;
 	/** The session stream, absent on drafts that have none. */
@@ -136,7 +136,7 @@ export class Connection implements Session {
 	#version: Version;
 
 	// The established WebTransport session.
-	#quic: WebTransport;
+	#quic: WebTransportLike;
 
 	// Use to receive/send session messages.
 	#session?: Stream;

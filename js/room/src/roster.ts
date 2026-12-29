@@ -1,12 +1,23 @@
 import * as Moq from "@moq/net";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal, type SignalInputs } from "@moq/signals";
 import { type Alias, aliases, confirm, reconcile } from "./flow.ts";
 import { type Kind, parse } from "./path.ts";
 import type { RemoteInput } from "./remote.ts";
-import type { RoomInput } from "./room.ts";
+import { pick, reader, type Source } from "./source.ts";
 
-/** Inputs wired into a roster. */
-export type RosterInput = Pick<RoomInput, "origin" | "identity" | "enabled" | "prefix">;
+/** Signals the roster reads. */
+export type RosterInput = {
+	/** The local participant's identity, normally `local.identity`. Announcements under it are skipped. */
+	identity: Getter<Moq.Path.Valid | undefined>;
+};
+
+/** The roster's writable settings: set one any time, or pass a Signal to share it. */
+export type RosterControls = {
+	/** Whether discovery is active. Defaults to true. */
+	enabled: Signal<boolean>;
+	/** Announce prefix relative to the origin. Defaults to empty, the whole root. */
+	prefix: Signal<Moq.Path.Valid>;
+};
 
 class Slot {
 	#aliases: Alias<Moq.Path.Valid>[] = [];
@@ -38,39 +49,42 @@ export type RosterOutput = {
 	 */
 	participants: Getter<ReadonlyMap<Moq.Path.Valid, Participant>>;
 };
-/** Constructor options for {@link Roster}. */
-export type RosterProps = Inputs<RosterInput>;
+/** Constructor options for {@link Roster}: where participants are read from, and the settings. */
+export type RosterProps = Source & Inputs<RosterInput> & SignalInputs<RosterControls>;
 /** A participant's discovered camera and screen paths. */
 export type Participant = Readonlys<Pick<RemoteInput, Kind>>;
 
 /** Discover remote participants without subscribing to media or metadata. */
-export class Roster {
+export class Roster implements Readonly<RosterControls> {
 	readonly #participants = new Signal(new Map<Moq.Path.Valid, Participant>());
 	readonly #slots = new Map<Moq.Path.Valid, Slots>();
-	readonly #signals = new Effect();
+	readonly #signals: Effect;
 
 	/** Synchronous membership changes for Room, before signal batching. Undefined clears all remotes. @internal */
 	onchange?: (identity?: Moq.Path.Valid) => void;
 
-	/** Room discovery inputs, including the optional local identity to omit. */
+	/** The wired inputs, read-only. */
 	readonly in: Readonlys<RosterInput>;
+	/** Whether discovery is active. */
+	readonly enabled: Signal<boolean>;
+	/** Announce prefix relative to the origin. */
+	readonly prefix: Signal<Moq.Path.Valid>;
 	/** Derived roster state. */
 	readonly out: Readonlys<RosterOutput> = { participants: this.#participants };
 
-	constructor(props?: RosterProps) {
-		this.in = {
-			origin: getter(props?.origin),
-			identity: getter(props?.identity),
-			enabled: getter(props?.enabled ?? true),
-			prefix: getter(props?.prefix),
-		};
+	constructor(props: RosterProps) {
+		const read = reader(pick(props));
+		this.in = { identity: getter(props.identity) };
+		this.enabled = Signal.from(props.enabled ?? true);
+		this.prefix = Signal.from(props.prefix ?? Moq.Path.empty());
+		this.#signals = new Effect();
 
 		this.#signals.run((effect) => {
-			if (!effect.get(this.in.enabled)) return;
+			if (!effect.get(this.enabled)) return;
 
-			const origin = effect.get(this.in.origin);
+			const origin = read(effect);
 			if (!origin) return;
-			const prefix = effect.get(this.in.prefix) ?? Moq.Path.empty();
+			const prefix = effect.get(this.prefix);
 			const announced = origin.announced(prefix);
 			effect.cleanup(() => announced.close());
 

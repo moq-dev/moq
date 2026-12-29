@@ -104,6 +104,96 @@ async fn recordings_finish_before_the_process_ends() {
 	}
 }
 
+/// The status in the summary ending the metrics at `path`.
+fn summarized(path: &std::path::Path) -> String {
+	let written = std::fs::read_to_string(path).unwrap();
+	let summary: serde_json::Value = serde_json::from_str(written.lines().last().expect("a summary")).unwrap();
+	assert_eq!(summary["type"], "summary", "{summary}");
+	summary["schema"]["session"]["status"].as_str().unwrap().into()
+}
+
+/// A stage ending after a sibling failed says so, though the wait for both is still running.
+#[tokio::test(start_paused = true)]
+async fn a_failure_while_finishing_reaches_later_summaries() {
+	let _signals = SIGNALS.lock().await;
+	let directory = tempfile::tempdir().unwrap();
+	let path = directory.path().join("out.ndjson");
+	let mut finishing = Finishing::default();
+	finishing.lifecycle.started();
+	let finish = finishing.finish.clone();
+	finishing.tasks.spawn(async move {
+		finish.cancelled().await;
+		anyhow::bail!("sibling failed")
+	});
+	let finish = finishing.finish.clone();
+	finishing.tasks.spawn(with_metrics(
+		Some(path.clone()),
+		"export",
+		finishing.lifecycle.clone(),
+		async move {
+			finish.cancelled().await;
+			kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+			Ok(())
+		},
+	));
+	let mut tasks = JoinSet::new();
+	tasks.spawn(async {
+		kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+		Ok(())
+	});
+	let err = drive(&mut tasks, &mut finishing, Signals::new().unwrap(), None)
+		.await
+		.unwrap_err();
+	assert_eq!(err.to_string(), "sibling failed");
+	assert_eq!(summarized(&path), "error");
+}
+
+/// A stage that cannot start fails the ones already waiting to run.
+#[tokio::test(start_paused = true)]
+async fn a_setup_failure_reaches_queued_summaries() {
+	let directory = tempfile::tempdir().unwrap();
+	let path = |name: &str| directory.path().join(name);
+	let mut wav = crate::wav::Writer::new(std::fs::File::create(path("a.wav")).unwrap(), 1).unwrap();
+	wav.write(&[0.0; 960]).unwrap();
+	wav.finish().unwrap();
+	let args: Vec<std::ffi::OsString> = vec![
+		"moq".into(),
+		"import".into(),
+		"--broadcast=a.hang".into(),
+		"--metrics".into(),
+		path("a.ndjson").into(),
+		"raw".into(),
+		"--audio-file".into(),
+		path("a.wav").into(),
+		"--".into(),
+		"import".into(),
+		"--broadcast=b.hang".into(),
+		"raw".into(),
+		"--audio-file".into(),
+		path("missing.wav").into(),
+	];
+	let cli = Invocation::try_parse_from(args).unwrap();
+	let origin = moq_tokio::origin::spawn();
+	let attachment = Attachment {
+		connection: None,
+		inbound: None,
+	};
+	let result = spawn_stages(
+		&cli.moq,
+		cli.stages,
+		&origin,
+		&Default::default(),
+		attachment,
+		&mut JoinSet::new(),
+		&mut Finishing::default(),
+	);
+	let Err(err) = result else {
+		panic!("a missing input started");
+	};
+	assert!(format!("{err:#}").contains("missing.wav"), "{err:#}");
+	assert_eq!(summarized(&path("a.ndjson")), "error");
+}
+
 /// A second signal exits at once, abandoning whatever is still finishing.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
@@ -466,7 +556,7 @@ async fn cluster_api_url_http_attaches_client_tls() {
 		.to_string();
 	assert!(err.contains("Cluster::with_connect"), "{err}");
 	cluster
-		.with_connect(moq.client.clone(), moq.quic.clone())
+		.with_connect(moq.client.clone().into())
 		.start()
 		.await
 		.expect("HTTP API uses the dial template's TLS");

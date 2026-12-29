@@ -1,0 +1,359 @@
+//! Steps out of bytes.
+
+use fetch_coalesce::coalesce::Action;
+use fetch_coalesce::owed::Outcome;
+use fetch_coalesce::span::{End, Start, Live, Order, Span};
+use group_cache::group::{Cut, Prev, State};
+use group_cache::resolve::Lookup;
+
+use crate::world::{Made, Op, Reply, World};
+
+#[derive(Drop)]
+struct Script<'a> {
+    rest: &'a [u8],
+}
+
+impl Script<'_> {
+    fn byte(&mut self) -> u8 {
+        let Some((first, rest)) = self.rest.split_first() else { return 0 };
+        self.rest = rest;
+        *first
+    }
+
+    fn below(&mut self, count: u8) -> u8 {
+        let byte = self.byte();
+        if count == 0 { 0 } else { byte % count }
+    }
+
+    /// Few keys, so that they meet, and sometimes the highest.
+    fn key(&mut self) -> u64 {
+        let byte = self.byte();
+        match byte {
+            254 => u64::MAX - 1,
+            255 => u64::MAX,
+            _ => (byte % 12) as u64,
+        }
+    }
+
+    fn maybe(&mut self) -> Option<u64> {
+        if self.below(3) == 0 { None } else { Some(self.key()) }
+    }
+
+    fn track(&mut self) -> u32 {
+        self.below(4) as u32 / 3
+    }
+
+    fn priority(&mut self) -> i8 {
+        match self.below(5) {
+            0 => -128,
+            1 => -1,
+            2 => 0,
+            3 => 1,
+            _ => 127,
+        }
+    }
+
+    /// Mostly what a publisher would say.
+    fn prev(&mut self, key: u64) -> Prev {
+        match self.below(8) {
+            0 => Prev::Unknown,
+            1 => Prev::First,
+            2 => Prev::Group(self.key()),
+            3 => Prev::Group(key.saturating_sub(2)),
+            _ => if key == 0 { Prev::First } else { Prev::Group(key - 1) },
+        }
+    }
+
+    fn state(&mut self, key: u64) -> State {
+        match self.below(8) {
+            0 | 1 => State::Incomplete(Cut::Truncated),
+            2 => State::Incomplete(Cut::Declared),
+            3 | 4 => State::Complete { end_ts: None },
+            more => State::Complete { end_ts: Some(key.saturating_add(more as u64 - 4)) },
+        }
+    }
+
+    fn group(&mut self) -> Made {
+        let key = self.key();
+        let prev = self.prev(key);
+        let state = self.state(key);
+        let shape = self.byte();
+        Made { key, prev, state, first_frame: if shape >= 250 { 1 } else { 0 }, frames: shape % 5 }
+    }
+
+    fn span(&mut self) -> Span {
+        let from = match self.below(3) {
+            0 => Start::Key(self.key()),
+            1 => Start::Time(self.key()),
+            _ => Start::LiveBack(self.key()),
+        };
+        let end = match self.below(4) {
+            0 => End::Latest,
+            1 => End::BeforeLatest,
+            _ => End::Before(self.key()),
+        };
+        Span { from, end, order: if self.below(4) == 0 { Order::Descending } else { Order::Ascending } }
+    }
+
+    fn cache_op(&mut self) -> Op {
+        match self.below(24) {
+            0 => Op::Advance(self.byte() as u64),
+            1 => {
+                let track = self.track();
+                Op::Open { track, max_age: if self.below(2) == 0 { None } else { Some(self.byte() as u64) } }
+            }
+            2 => Op::CloseTrack { track: self.track() },
+            3 => {
+                let track = self.track();
+                Op::EndTrack { track, end: self.key() }
+            }
+            4 | 5 => {
+                let track = self.track();
+                let key = self.key();
+                Op::Arrive { track, key, prev: self.prev(key) }
+            }
+            6..=10 => {
+                let track = self.track();
+                let group = self.group();
+                let is_live = self.below(2) == 0;
+                Op::Insert { track, group, is_live, superseded: self.maybe() }
+            }
+            11 | 12 => {
+                let track = self.track();
+                let key = self.key();
+                Op::Skip { track, key, prev: self.prev(key) }
+            }
+            13 => Op::Resize(self.byte() as u64 * 64),
+            14 | 15 => {
+                let track = self.track();
+                Op::Time { track, t: self.key() }
+            }
+            16 | 17 => {
+                let track = self.track();
+                Op::Key { track, key: self.key() }
+            }
+            18 => Op::Oldest { track: self.track() },
+            19 => {
+                let track = self.track();
+                Op::LiveBack { track, latest: self.key(), millis: self.byte() as u64 }
+            }
+            20 => {
+                let track = self.track();
+                Op::Frames { track, key: self.key() }
+            }
+            21 => {
+                let waiter = self.below(3) as u64;
+                Op::PollCharged { waiter, next: self.byte() as u64 * 64 }
+            }
+            22 => Op::CancelCharged { waiter: self.below(3) as u64 },
+            _ => Op::Due,
+        }
+    }
+
+    fn fetch_op(&mut self) -> Op {
+        match self.below(24) {
+            0 => {
+                let key = self.key();
+                Op::SetLive(if self.below(3) == 0 {
+                    None
+                } else {
+                    Some(Live { key, ts: self.key(), timescale: self.below(3) as u64 * 1000 })
+                })
+            }
+            1..=5 => {
+                let waiter = self.below(8) as u64;
+                let span = self.span();
+                Op::Request { waiter, span, priority: self.priority() }
+            }
+            6 => Op::Leave { waiter: self.below(8) as u64 },
+            7 => {
+                let waiter = self.below(8) as u64;
+                Op::Update { waiter, priority: self.priority() }
+            }
+            8 => if self.below(4) == 0 { Op::IsWaiting { waiter: self.below(8) as u64 } } else { Op::Settled },
+            9..=13 => Op::Pump,
+            14 | 15 => {
+                let fetch = self.below(6) as u64;
+                let start = self.maybe();
+                Op::Resolve { fetch, start, end: self.maybe() }
+            }
+            16..=18 => {
+                let fetch = self.below(6) as u64;
+                Op::Bring { fetch, group: self.group() }
+            }
+            19 => {
+                let fetch = self.below(6) as u64;
+                let from = self.key();
+                Op::Skipped { fetch, from, to: self.key() }
+            }
+            20 => {
+                let fetch = self.below(6) as u64;
+                let from = self.key();
+                Op::Gone { fetch, from, to: self.key() }
+            }
+            21 => {
+                let fetch = self.below(6) as u64;
+                Op::Finish { fetch, is_failed: self.below(3) == 0 }
+            }
+            _ => self.cache_op(),
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Hash {
+    hash: u64,
+}
+
+impl Hash {
+    fn word(&mut self, word: u64) {
+        self.hash = (self.hash ^ word).wrapping_mul(0x100000001b3);
+    }
+
+    fn maybe(&mut self, word: Option<u64>) {
+        match word {
+            Some(word) => {
+                self.word(1);
+                self.word(word);
+            }
+            None => self.word(0),
+        }
+    }
+
+    fn lookup(&mut self, it: Lookup) {
+        match it {
+            Lookup::Hit(key) => {
+                self.word(1);
+                self.word(key);
+            }
+            Lookup::MissWithFallback(key) => {
+                self.word(2);
+                self.word(key);
+            }
+            Lookup::Skipped => self.word(3),
+            Lookup::Ended => self.word(4),
+            Lookup::Miss => self.word(5),
+        }
+    }
+
+    fn span(&mut self, it: Span) {
+        let (kind, from) = match it.from {
+            Start::Key(key) => (0, key),
+            Start::Time(t) => (1, t),
+            Start::LiveBack(millis) => (2, millis),
+        };
+        self.word(kind);
+        self.word(from);
+        self.maybe(match it.end {
+            End::Before(key) => Some(key),
+            End::Latest | End::BeforeLatest => None,
+        });
+        self.word(if it.end == End::Latest { 1 } else { 0 });
+        self.word(if it.order == Order::Ascending { 1 } else { 0 });
+    }
+
+    fn action(&mut self, it: Action) {
+        match it {
+            Action::Open { fetch, span, is_probe, priority } => {
+                self.word(1);
+                self.word(fetch);
+                self.span(span);
+                self.word(if is_probe { 1 } else { 0 });
+                self.word((priority as i64 + 128) as u64);
+            }
+            Action::Update { fetch, priority } => {
+                self.word(2);
+                self.word(fetch);
+                self.word((priority as i64 + 128) as u64);
+            }
+            Action::Cancel { fetch } => {
+                self.word(3);
+                self.word(fetch);
+            }
+        }
+    }
+
+    fn reply(&mut self, it: Reply) {
+        match it {
+            Reply::Done => self.word(1),
+            Reply::Refused => self.word(2),
+            Reply::Was(it) => self.word(if it { 3 } else { 4 }),
+            Reply::Found(found) => {
+                self.word(5);
+                self.lookup(found);
+            }
+            Reply::At(key) => {
+                self.word(6);
+                self.maybe(key);
+            }
+            Reply::Frames(count) => {
+                self.word(7);
+                self.maybe(count);
+            }
+            Reply::Totals(it) => {
+                self.word(8);
+                self.word(it.used);
+                self.word(it.capacity);
+                self.word(it.charged);
+                self.word(it.hits);
+                self.word(it.misses);
+                self.word(it.evictions);
+            }
+            Reply::Ticket(waiter) => {
+                self.word(9);
+                self.maybe(waiter);
+            }
+            Reply::Settled(None) => self.word(10),
+            Reply::Settled(Some((waiter, outcome))) => {
+                self.word(11);
+                self.word(waiter);
+                match outcome {
+                    Outcome::Start(start) => {
+                        self.word(1);
+                        self.word(start);
+                    }
+                    Outcome::Again => self.word(2),
+                    Outcome::Answered => self.word(3),
+                    Outcome::Failed => self.word(4),
+                }
+            }
+            Reply::Told(action) => {
+                self.word(12);
+                self.action(action);
+            }
+            Reply::Got { fetch, key, readers, waiters, is_kept } => {
+                self.word(13);
+                self.word(readers);
+                self.word(fetch);
+                self.maybe(key);
+                self.word(waiters);
+                self.word(if is_kept { 1 } else { 0 });
+            }
+            Reply::Idle => self.word(14),
+            Reply::Closed => self.word(15),
+        }
+    }
+}
+
+/// The first byte says how much the cache holds.
+pub fn run(bytes: &[u8], is_fetch: bool) -> u64 {
+    let mut script = Script { rest: bytes };
+    let mut hash = Hash { hash: 0xcbf29ce484222325 };
+    let capacity = script.byte() as u64 * 32;
+    let mut world = World::new(2, capacity);
+    hash.reply(world.take(Op::Open { track: 0, max_age: None }));
+    // Each step takes a byte at least.
+    for _ in 0..bytes.len() {
+        if script.rest.is_empty() {
+            break;
+        }
+        let op = if is_fetch { script.fetch_op() } else { script.cache_op() };
+        hash.reply(world.take(op));
+        hash.reply(world.take(Op::Totals));
+    }
+    if !world.close() {
+        // Some bytes are still in use.
+        return 0;
+    }
+    hash.hash
+}

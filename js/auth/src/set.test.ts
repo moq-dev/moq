@@ -1,121 +1,105 @@
 import { expect, onTestFinished, test } from "bun:test";
 import { Manual } from "@moq/clock/test";
 import { decodeProtectedHeader } from "jose";
-import { Key } from "./key.ts";
-import { KeySet } from "./set.ts";
+import { Jwk, SigningKey } from "./key.ts";
+import { VerifyingSet } from "./set.ts";
 
 const CLAIMS = { root: "demo", publish: ["alice"], subscribe: [""] };
 
-async function keySet(...kids: (string | undefined)[]): Promise<KeySet> {
-	return { keys: await Promise.all(kids.map((kid) => Key.generate("HS256", kid))) };
+async function signers(...kids: (string | undefined)[]): Promise<SigningKey[]> {
+	return await Promise.all(kids.map((kid) => SigningKey.generate("HS256", kid)));
 }
 
-test("parse - parses a JWKS", async () => {
-	const set = await keySet("key-1", "key-2");
-	const loaded = KeySet.parse(JSON.stringify(set));
+async function verifiers(...kids: (string | undefined)[]): Promise<VerifyingSet> {
+	return VerifyingSet.new(await Promise.all((await signers(...kids)).map((key) => key.verifying())));
+}
 
-	expect(loaded.keys.length).toBe(2);
-	expect(KeySet.find(loaded, "key-1")?.kid).toBe("key-1");
-	expect(KeySet.find(loaded, "nope")).toBeUndefined();
+test("parse - parses a JWKS into directional verifiers", async () => {
+	const keys = await signers("key-1", "key-2");
+	const set = await VerifyingSet.parse(JSON.stringify({ keys: keys.map((key) => key.toJwk()) }));
+
+	expect(set.keys.length).toBe(2);
+	expect(set.find("key-1")?.kid).toBe("key-1");
+	expect(set.find("nope")).toBeUndefined();
 });
 
-test("parse - rejects invalid JSON and invalid keys", () => {
-	expect(() => KeySet.parse("not json")).toThrow(/invalid JSON/);
-	expect(() => KeySet.parse(`{"keys":[{"kty":"oct","alg":"HS256"}]}`)).toThrow(/Failed to validate JWKS/);
-});
-
-test("sign / verify - round trip selects the key by kid", async () => {
-	onTestFinished(new Manual().install().close);
-	const set = await keySet("key-1", "key-2");
-
-	const token = await KeySet.sign(set, CLAIMS);
-	const claims = await KeySet.verify(set, token);
-	expect(claims.root).toBe("demo");
-	expect(claims.publish).toEqual(["alice"]);
-});
-
-test("sign - a set of several keys signs only with a key it can find by kid", async () => {
-	const anonymous = await Key.generate("HS256");
-	const named = await KeySet.sign({ keys: [anonymous, await Key.generate("HS256", "key-1")] }, CLAIMS);
-	expect(decodeProtectedHeader(named).kid).toBe("key-1");
-	await expect(KeySet.sign({ keys: [anonymous, await Key.generate("HS256")] }, CLAIMS)).rejects.toThrow(
-		/Cannot find signing key/,
+test("parse - rejects invalid JSON and invalid keys", async () => {
+	await expect(VerifyingSet.parse("not json")).rejects.toThrow(/invalid JSON/);
+	await expect(VerifyingSet.parse(`{"keys":[{"kty":"oct","alg":"HS256"}]}`)).rejects.toThrow(
+		/Failed to validate JWKS/,
 	);
-	expect(decodeProtectedHeader(await KeySet.sign({ keys: [anonymous] }, CLAIMS)).kid).toBeUndefined();
 });
 
-test("verify - a token signed by a key outside the set is rejected", async () => {
-	const set = await keySet("key-1");
-	const stranger = await Key.generate("HS256", "key-2");
-
-	const token = await Key.sign(stranger, CLAIMS);
-	await expect(KeySet.verify(set, token)).rejects.toThrow(/Cannot find key with kid key-2/);
+test("parse - rejects sign-only entries", async () => {
+	const key = await SigningKey.generate("HS256", "sign-only");
+	const jwk = key.toJwk();
+	jwk.key_ops = ["sign"];
+	await expect(VerifyingSet.parse(JSON.stringify({ keys: [jwk] }))).rejects.toThrow(/does not support verify/);
 });
 
-test("verify - a kid-less token is accepted only when the set holds one key", async () => {
+test("verify - a set selects the key by kid", async () => {
 	onTestFinished(new Manual().install().close);
-	const key = await Key.generate("HS256");
-	key.kid = undefined;
-	const token = await Key.sign(key, CLAIMS);
+	const [first, second] = await signers("key-1", "key-2");
+	const set = VerifyingSet.new(await Promise.all([first.verifying(), second.verifying()]));
 
-	expect((await KeySet.verify({ keys: [key] }, token)).root).toBe("demo");
-
-	const other = await Key.generate("HS256");
-	other.kid = undefined;
-	await expect(KeySet.verify({ keys: [key, other] }, token)).rejects.toThrow(/Missing kid/);
+	const token = await first.sign(CLAIMS);
+	const claims = await set.verify(token);
+	expect(claims.root).toBe("demo");
 });
 
-test("verify - a set holding a private key verifies with its public half", async () => {
+test("verify - a token signed outside the set is rejected", async () => {
+	const [known, stranger] = await signers("key-1", "key-2");
+	const set = VerifyingSet.new([await known.verifying()]);
+	await expect(set.verify(await stranger.sign(CLAIMS))).rejects.toThrow(/Cannot find key with kid key-2/);
+});
+
+test("verify - a kid-less token is accepted only by a singleton set", async () => {
 	onTestFinished(new Manual().install().close);
-	const set: KeySet = { keys: [await Key.generate("ES256", "key-1"), await Key.generate("EdDSA", "key-2")] };
-	for (const key of set.keys) {
-		const token = await Key.sign(key, CLAIMS);
-		expect((await KeySet.verify(set, token)).root).toBe("demo");
-	}
+	const [key, other] = await signers(undefined, undefined);
+	const singleton = VerifyingSet.new([await key.verifying()]);
+	const token = await key.sign(CLAIMS);
+	expect((await singleton.verify(token)).root).toBe("demo");
+	await expect(VerifyingSet.new([await key.verifying(), await other.verifying()]).verify(token)).rejects.toThrow(
+		/Missing kid/,
+	);
 });
 
-test("sign - fails when no key can sign", async () => {
-	const set = await keySet("key-1");
-	set.keys[0].key_ops = ["verify"];
-
-	await expect(KeySet.sign(set, CLAIMS)).rejects.toThrow(/Cannot find signing key/);
+test("new - refuses duplicate kids", async () => {
+	const [a, b] = await signers("same", "same");
+	const keys = await Promise.all([a.verifying(), b.verifying()]);
+	expect(() => VerifyingSet.new(keys)).toThrow(/duplicate kid/);
 });
 
-test("sign - skips a public-only key that claims sign", async () => {
-	const privateKey = await Key.generate("ES256", "active");
-
-	const publicOnly = await Key.generate("ES256", "old");
-	if (publicOnly.kty !== "EC") throw new Error("expected an EC key");
-	delete publicOnly.d;
-	publicOnly.key_ops = ["sign", "verify"];
-
-	const set: KeySet = { keys: [publicOnly, privateKey] };
-	const token = await KeySet.sign(set, CLAIMS);
-	expect(decodeProtectedHeader(token).kid).toBe("active");
-});
-
-test("new - refuses a duplicate kid", async () => {
-	const [a, b] = await Promise.all([Key.generate("ES256", "1"), Key.generate("ES256", "1")]);
-	expect(() => KeySet.new([a, b])).toThrow(/duplicate kid/);
-	expect(KeySet.new([a, await Key.generate("ES256", "2")]).keys.length).toBe(2);
-});
-
-test("public - strips private material", async () => {
-	const key = await Key.generate("ES256", "key-1");
-	const publicSet = KeySet.public({ keys: [key] });
-
-	expect(publicSet.keys.length).toBe(1);
-	expect(publicSet.keys[0].kid).toBe("key-1");
+test("public - strips asymmetric private material and rejects HMAC", async () => {
+	const asymmetric = await SigningKey.generate("ES256", "key-1");
+	const set = VerifyingSet.new([await asymmetric.verifying()]);
+	const publicSet = set.public();
+	expect(publicSet.keys[0].key_ops).toEqual(["verify"]);
 	expect("d" in publicSet.keys[0]).toBe(false);
-	expect(publicSet.keys[0].key_ops).not.toContain("sign");
+
+	const hmac = await verifiers("hmac");
+	expect(() => hmac.public()).toThrow(/Cannot derive public key/);
 });
 
-test("public - rejects a symmetric key, which has no public half", async () => {
-	const set = await keySet("key-1");
-	expect(() => KeySet.public(set)).toThrow(/Cannot derive public key/);
+test("parse - rejects a key whose algorithm does not match its type", async () => {
+	const key = (await SigningKey.generate("HS256")).toJwk();
+	await expect(VerifyingSet.parse(JSON.stringify({ keys: [{ ...key, alg: "ES256" }] }))).rejects.toThrow(
+		/incompatible with oct/,
+	);
 });
 
-test("parse - refuses a key Key.parse refuses", async () => {
-	const key = await Key.generate("HS256");
-	expect(() => KeySet.parse(JSON.stringify({ keys: [{ ...key, alg: "ES256" }] }))).toThrow(/incompatible with oct/);
+test("Jwk remains the DTO for public set serialization", async () => {
+	const key = await SigningKey.generate("ES256", "key-1");
+	const set = VerifyingSet.new([await key.verifying()]);
+	const parsed = Jwk.parse(JSON.stringify(set.public().keys[0]));
+	expect(parsed.key_ops).toEqual(["verify"]);
+});
+
+test("token headers select the expected kid", async () => {
+	onTestFinished(new Manual().install().close);
+	const [first, second] = await signers("one", "two");
+	const set = VerifyingSet.new(await Promise.all([first.verifying(), second.verifying()]));
+	const token = await second.sign(CLAIMS);
+	expect(decodeProtectedHeader(token).kid).toBe("two");
+	expect((await set.verify(token)).root).toBe("demo");
 });

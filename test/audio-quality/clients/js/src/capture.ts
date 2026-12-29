@@ -6,14 +6,14 @@ import * as Cmaf from "@moq/hang/cmaf";
 import * as Container from "@moq/hang/container";
 import { type Group, Errors as NetError, type Track } from "@moq/net";
 import { Effect, type Getter } from "@moq/signals";
-import type { Broadcast } from "@moq/watch";
+import type { BroadcastReader } from "@moq/watch";
 import { frameDuration, packetDuration } from "../../../../../js/watch/src/audio/config.ts";
 import { maxDelay } from "../../../../../js/watch/src/audio/latency.ts";
 import type { Arrival } from "./schema.ts";
 
 /** The public player inputs needed to observe its existing subscription. */
 export type Input = {
-	broadcast: Getter<Broadcast | undefined>;
+	broadcast: Getter<BroadcastReader | undefined>;
 	track: Getter<string | undefined>;
 	config: Getter<Catalog.AudioConfig | undefined>;
 	/**

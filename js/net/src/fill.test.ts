@@ -3332,7 +3332,11 @@ test("fill: an unread handler holds a live join within its budget", async () => 
 // A copy serving groups 3.. of a track, as a session feeds one whose fills cannot carry a reader's
 // budget: a lite-06 wire resolves its start from the budget (`fills`), a bare-keyed IETF one declares
 // it. The final group is still open, or with `landed` false yet to land. Mirrors the Rust `fed_from_the_live_edge`.
-function fedFromTheLiveEdge(fills: boolean, landed = true) {
+function fedFromTheLiveEdge(
+	fills: boolean,
+	landed = true,
+	started: Parameters<typeof hooks.startTrack>[1] = fills ? { start: 3n, limited: true } : { start: 3n },
+) {
 	const broadcast = new BroadcastProducer();
 	const track = defined(
 		broadcast.createTrack("video", { ...(fills ? { timescale: Timescale.MILLI } : {}), maxAge: null }),
@@ -3344,7 +3348,7 @@ function fedFromTheLiveEdge(fills: boolean, landed = true) {
 	void (async () => {
 		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) asked.push(fill);
 	})();
-	hooks.startTrack(track, fills ? { start: 3n, limited: true } : { start: 3n });
+	hooks.startTrack(track, started);
 	if (landed)
 		hooks.receiveGroup(track, { start: 3n, offset: 0 }).writeFrame({ payload: enc.encode("3"), timestamp: at(3n) });
 	return {
@@ -3410,6 +3414,33 @@ for (const fills of [false, true]) {
 		expect((await clock.drive(first))?.start).toBe(0n);
 		for (const key of [1n, 2n, 3n]) expect((await clock.drive(reader.nextGroup()))?.start).toBe(key);
 		reader.close();
+		close();
+	});
+}
+
+// A feed asked for without a max age, but only from group `requested`, left nothing out from there on and
+// says nothing of the groups below: once it ends, a wire fetch of those, which never widens the demand,
+// still asks a fill for them rather than calling them absent. Mirrors the Rust
+// `an_unlimited_reader_fills_below_where_an_unlimited_feed_was_asked`.
+for (const [requested, asked] of [
+	[undefined, []],
+	[2n, [[0n, 2n]]],
+	[3n, [[0n, 3n]]],
+] as const) {
+	test(`fill: a fetch fills below where an unlimited feed was asked (requested=${requested})`, async () => {
+		const clock = manual();
+		const { track, spans, end, close } = fedFromTheLiveEdge(true, true, { start: 3n, requested, limited: false });
+		const feed = track.subscribe({ ranges: [{ start: requested }] });
+		end();
+		const reader = track.subscribe({ ranges: [{ end: 2n }] });
+		hooks.fetches(reader, true);
+		await settlesWithin(
+			reader.recvGroup().catch(() => undefined),
+			clock,
+		);
+		expect(spans()).toEqual(asked.map((run) => [...run]));
+		reader.close();
+		feed.close();
 		close();
 	});
 }

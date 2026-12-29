@@ -47,55 +47,6 @@ pub fn is_handshaking(conn: &crate::connection::Connection) -> bool {
 	conn.is_handshaking()
 }
 
-/// Sets the most paths each of `transport`'s connections keeps (RFC 10069 multipath), or `None` to
-/// refuse it, for the benches to count connections that negotiate it.
-///
-/// Behind the private `_multipath` feature: the path limit is otherwise crate-private until
-/// kuic's public path API replaces this.
-#[cfg(feature = "_multipath")]
-pub fn set_max_paths(transport: &mut crate::transport::Config, paths: Option<std::num::NonZeroU8>) {
-	transport.max_paths = paths;
-}
-
-/// The path limit `conn` negotiated multipath with, once it moved to the many-path route, or `None`
-/// on one path, for the benches to check what a row counts.
-///
-/// Behind the private `_multipath` feature, like [`set_max_paths`].
-#[cfg(feature = "_multipath")]
-pub fn max_paths(conn: &crate::connection::Connection) -> Option<std::num::NonZeroU8> {
-	conn.max_paths()
-}
-
-/// Opens a path on `conn` from local end `local` to `remote`, a backup when `backup`, returning
-/// whether it opened, for the benches to count a connection holding a second path.
-///
-/// Behind the private `_multipath` feature, like [`set_max_paths`].
-#[cfg(feature = "_multipath")]
-pub fn open_path(
-	conn: &mut crate::connection::Connection,
-	now: crate::Instant,
-	local: u32,
-	remote: std::net::SocketAddr,
-	backup: bool,
-) -> bool {
-	let mut open = crate::path::Open::new(crate::path::Local(local), remote);
-	if backup {
-		open.status = crate::path::Status::Backup;
-	}
-	conn.open_path(now, open).is_ok()
-}
-
-/// How many of `conn`'s paths are live, for the benches to wait out a path's validation.
-///
-/// Behind the private `_multipath` feature, like [`set_max_paths`].
-#[cfg(feature = "_multipath")]
-pub fn live_paths(conn: &crate::connection::Connection) -> usize {
-	conn.paths()
-		.into_iter()
-		.filter(|&id| conn.path_state(id) == Some(crate::path::State::Live))
-		.count()
-}
-
 /// Counts send streams whose frames may still be unacknowledged.
 pub fn send_streams(conn: &mut crate::connection::Connection) -> usize {
 	conn.streams().send_streams()

@@ -9,6 +9,7 @@ import { Edges } from "../cache.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
 import { draining, type Liveness } from "../connection/liveness.ts";
 import type { Probe as ProbeStats } from "../connection/stats.ts";
+import type { WebTransportLike } from "../connection/transport.ts";
 import { BroadcastCache } from "../consume.ts";
 import type * as datagram from "../datagram.ts";
 import * as DatagramStream from "../datagram_stream.ts";
@@ -466,7 +467,7 @@ const sameRun = (x: Run, y: Run) => x.start === y.start && x.end === y.end;
  * @internal
  */
 export class Subscriber {
-	#quic: WebTransport;
+	#quic: WebTransportLike;
 	// Advertisements the peer holds live across every announce stream on this session.
 	#announces: Slots;
 	// Tracks the peer's TRACKS listings hold live across every broadcast on this session.
@@ -568,7 +569,7 @@ export class Subscriber {
 	 * @internal
 	 */
 	constructor(
-		quic: WebTransport,
+		quic: WebTransportLike,
 		version: Version,
 		hop: Hop,
 		probe?: Signal<ProbeStats>,
@@ -2637,18 +2638,13 @@ export class Subscriber {
 					const { start, end } = "drop" in resp ? resp.drop : "skip" in resp ? resp.skip : resp.old;
 					entry.tail.account(start, end);
 					if (key >= start && key < end) {
-						// A lite-07 drop or skip is not found here; a stale verdict, as every drop before
-						// lite-07 reads, is old.
+						// A skip retracts even a stream whose reset the browser lost. A drop
+						// speaks only for this subscription, and before lite-07 only named staleness.
 						const stale = "old" in resp || ("drop" in resp && !hasSkip(this.version));
-						refused ??= stale ? new StreamError(StreamCode.Old) : new NotFound(`group ${key}`);
-						// A skip refuses an unopened fetch as missing, but retracts an open stream
-						// even where the browser lost its reset. One received whole stays whole.
+						if ("skip" in resp) refused ??= new StreamError(StreamCode.Skip);
+						else refused ??= stale ? new StreamError(StreamCode.Old) : new NotFound(`group ${key}`);
 						target.dropped ??= refused;
-						if (target.taken)
-							hooks.abortGroup(
-								target.producer,
-								"skip" in resp ? new StreamError(StreamCode.Skip) : refused,
-							);
+						if (target.taken) hooks.abortGroup(target.producer, refused);
 					}
 				} else if ("end" in resp) {
 					if (ended) throw new ProtocolViolation("duplicate SUBSCRIBE_END");

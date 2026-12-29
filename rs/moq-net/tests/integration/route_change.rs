@@ -897,6 +897,16 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 				}
 			}
 			kio::clock::sleep(STEP).await;
+			if (key, frame) == (E_NOTICES + 1, 0) {
+				// Include group 10 in the descending burst. O can receive group 6 anew,
+				// restarting its arrival clock. At 9.9 s the media edge is still only
+				// 3.9 s past group 5's exclusive end.
+				assert!(
+					p_o.server_transport.held_unis() > 1,
+					"expected a backlog behind group 10"
+				);
+				p_o.server_transport.release_unis_by_priority();
+			}
 		}
 		group.finish().unwrap();
 		if key == O_NOTICES {
@@ -911,8 +921,6 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 			p_o.server_transport.hold_unis();
 			m1_e.server.abort(Error::Stream(moq_net::StreamError::Cancel));
 			m1_e.client.abort(Error::Stream(moq_net::StreamError::Cancel));
-			kio::clock::sleep(STEP).await;
-			p_o.server_transport.release_unis_by_priority();
 		}
 		while let Ok((group, frame)) = rx.try_recv() {
 			let (_, payload) = frame.unwrap_or_else(|err| panic!("group {group} failed: {err}"));
@@ -944,11 +952,21 @@ async fn resume_delivers_an_outage_within_the_budget() {
 	assert_eq!(after, resumed(5..=12));
 }
 
-/// A budget shorter than the outage gets only the groups it still covers: a group is
-/// stale once its successor arrived a full budget ago. Group 4 is the one being read, so
-/// it continues regardless.
+/// At the 10 s edge, group 5 ends a full budget behind. Group 4 is already being read,
+/// so it continues regardless.
 #[kio::test]
 async fn resume_delivers_the_outage_tail_within_the_budget() {
+	outage_tail().await;
+}
+
+/// With random scheduling and probing, seed 36 let O serve group 5 before group 10
+/// joined the burst. Keep the seed alongside the sweep's changing schedules.
+#[test]
+fn outage_tail_seed_36() {
+	kio::clock::sim::run_seeded(36, outage_tail());
+}
+
+async fn outage_tail() {
 	let after = kio::clock::timeout(TEST_TIMEOUT, undetected_outage(Duration::from_secs(4)))
 		.await
 		.expect("timed out");

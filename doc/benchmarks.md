@@ -117,8 +117,8 @@ and 500 ms queues. A fresh relay took the address after 1 s with a new reset key
 | Crash to all broadcasts available, silent failure | 13,342 ms |
 
 ```sh
-KIO_SIM_SEED=1 just bench --report relay.json -- -p moq-relay --features test-support --bench relay_sim
-KIO_SIM_SEED=1 RECONNECT_BURST_CLIENTS=10000 just bench --report burst.json -- -p moq-relay --features test-support --bench relay_reconnect_burst
+KIO_SIM_SEED=1 just bench --report relay.json -- -p moq-relay --features _test --bench relay_sim
+KIO_SIM_SEED=1 RECONNECT_BURST_CLIENTS=10000 just bench --report burst.json -- -p moq-relay --features _test --bench relay_reconnect_burst
 ```
 
 Read the counters for `64viewers-50slow-seed1` and `10000-deep-{close,idle}`
@@ -227,7 +227,7 @@ curl -fsS https://git.moq.dev/bench/headline.json | jq -e '.["size/js/watch/gzip
   indicate closer matches on the same clip.
 
 ```sh
-just bench -- -p moq-relay --features test-support --bench session
+just bench -- -p moq-relay --features _test --bench session
 just bench -- -p moq-net --features _fuzz --bench session
 just test video-quality --clips screen,zoom --kinds encode
 ```

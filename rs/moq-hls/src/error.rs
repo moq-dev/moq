@@ -1,4 +1,4 @@
-//! Errors for the HLS and DASH gateway.
+//! Errors for the HLS gateway.
 
 /// Which HLS sequence counter a value belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

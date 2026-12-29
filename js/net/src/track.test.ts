@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { Duration, Instant, Wall, yieldNow } from "@moq/clock";
+import { Duration, Instant, now, Wall, yieldNow } from "@moq/clock";
 import type { Manual } from "@moq/clock/test";
 import { race } from "@moq/signals";
 import * as fc from "fast-check";
@@ -3940,7 +3940,7 @@ test("largest ends at the declared end while the producer stays open", async () 
 	const subscriber = producer.subscribe();
 
 	const group = hooks.appendNext(producer);
-	group.writeFrame({ payload: enc.encode("a"), timestamp: Timestamp.now() });
+	group.writeFrame({ payload: enc.encode("a"), timestamp: Timestamp.fromInstant(now()) });
 	expect(await subscriber.largest()).toEqual({ group: 0n, frame: 0 });
 
 	// The end is reached, but the open group can still raise the largest.
@@ -3958,7 +3958,7 @@ test("skipping the largest settles the reader at the declared end", async () => 
 	const producer = new TrackProducer("test", { timescale: Timescale.MILLI });
 	const subscriber = producer.subscribe();
 	const group = hooks.appendNext(producer);
-	group.writeFrame({ payload: enc.encode("a"), timestamp: Timestamp.now() });
+	group.writeFrame({ payload: enc.encode("a"), timestamp: Timestamp.fromInstant(now()) });
 	producer.finishAt({ group: 1n, frame: 0 });
 	expect(await subscriber.largest()).toEqual({ group: 0n, frame: 0 });
 	const ended = subscriber.largest();
@@ -4004,7 +4004,7 @@ test("a recreated largest group is reported before the end", async () => {
 	const producer = new TrackProducer("test", { timescale: Timescale.MILLI });
 	const subscriber = producer.subscribe();
 	// The recreated group carries the same content, timestamps included.
-	const timestamp = Timestamp.now();
+	const timestamp = Timestamp.fromInstant(now());
 	const first = hooks.createEmpty(producer, 0n);
 	first.writeFrame({ payload: enc.encode("a"), timestamp });
 	hooks.abortGroup(first, new Error("cut"));
@@ -4150,7 +4150,7 @@ test("largest survives a mirror replay of a group with a shed front", async () =
 
 	const group = hooks.appendNext(producer);
 	for (let i = 0; i < 40; i++) {
-		group.writeFrame({ payload: new Uint8Array(1024 * 1024), timestamp: Timestamp.now() });
+		group.writeFrame({ payload: new Uint8Array(1024 * 1024), timestamp: Timestamp.fromInstant(now()) });
 	}
 
 	// Subscribing now replays into a fresh sink; shedding leaves the absolute live edge intact.
@@ -10207,6 +10207,101 @@ test("a new feed lapses every group past the max age", async () => {
 			expect([age, fed, key, hooks.producerHoldsGroup(producer, key, true)]).toEqual([age, fed, key, !lapsed]);
 		producer.close();
 	}
+});
+
+// A read resumes a copy that sat unfed. If the new feed aborts before it can replace
+// the expired group, the reader can drain only the fresh successor.
+test("an aborted feed leaves no lapsed group to drain", async () => {
+	const clock = manualTime(0);
+	const producer = unfedCopy(Duration.secs(1));
+	await clock.advanceTo(1000);
+	const reader = producer.subscribe({ ranges: [{ start: 1000n }] });
+	hooks.startTrack(producer, { start: 1000n, resolved: true });
+	landWhole(producer, 2000n);
+	const abort = new Error("feed failed");
+	hooks.abortTrack(producer, abort);
+	expect(reader.tryRecvGroup()?.start).toBe(2000n);
+	expect(() => reader.tryRecvGroup()).toThrow(abort);
+	reader.close();
+});
+
+// A bounded feed can fail without another subscription ever replacing it.
+test("a bounded feed checks for lapses when it aborts", async () => {
+	const clock = manualTime(0);
+	const producer = unfedCopy(Duration.secs(1));
+	hooks.startTrack(producer, { start: 0n, resolved: true, feed: [{ start: 0n, end: 1001n }] });
+	const reader = producer.subscribe({ ranges: [{ start: 1000n }] });
+	await clock.advanceTo(1000);
+	const abort = new Error("feed failed");
+	hooks.abortTrack(producer, abort);
+	expect(() => reader.tryRecvGroup()).toThrow(abort);
+	reader.close();
+});
+
+test("a whole final group stays available on a live feed", async () => {
+	const clock = manualTime(0);
+	const producer = unfedCopy(Duration.secs(1));
+	hooks.startTrack(producer, { start: 0n, resolved: true });
+	producer.finishAt({ group: 1001n, frame: 0 });
+	await clock.advanceTo(1000);
+	const next = producer.subscribe({ ranges: [{ start: 1000n }] });
+	expect(drainGroups(next)).toEqual([1000n]);
+	next.close();
+	producer.close();
+});
+
+test("a settled end keeps the last group on teardown", async () => {
+	const clock = manualTime(0);
+	const producer = unfedCopy(Duration.secs(1));
+	hooks.startTrack(producer, { start: 0n, resolved: true, feed: [{ start: 0n, end: 1001n }] });
+	hooks.skipTrackGroups(producer, 1n, 1000n);
+	const reader = producer.subscribe({ ranges: [{ start: 0n, end: 1000n, order: "ascending" }] });
+	hooks.endTrack(producer, { group: 1001n, frame: 0 });
+	hooks.settleTail(producer);
+	expect(reader.tryRecvGroup()?.start).toBe(0n);
+	await clock.advanceTo(1000);
+	hooks.abortTrack(producer, new Error("session closed"));
+	expect(reader.tryRecvGroup()?.start).toBe(1000n);
+	expect(await reader.recvGroup()).toBeUndefined();
+	reader.close();
+});
+
+test("readers share a fill of the open tail", async () => {
+	const clock = manualTime(0);
+	const producer = unfedCopy(Duration.secs(1));
+	hooks.startTrack(producer, { start: 0n, resolved: true });
+	producer.finishAt({ group: 2001n, frame: 0 });
+	const group = hooks.receiveGroup(producer, { start: 2000n, offset: 0, fill: 1000 });
+	group.writeFrame(textFrame("x", Timestamp.fromMillis(2000)));
+	await clock.advanceTo(1000);
+	const next = producer.subscribe({ ranges: [{ start: 2000n }] });
+	expect(drainGroups(next)).toEqual([2000n]);
+	group.finish();
+	next.close();
+	producer.close();
+});
+
+// A later lookup must revalidate the final stream while an earlier reader can still finish it.
+test("a declared tail can expire while open", async () => {
+	const clock = manualTime(0);
+	const producer = unfedCopy(Duration.secs(1));
+	hooks.startTrack(producer, { start: 0n, resolved: true });
+	const group = hooks.createEmpty(producer, 2000n);
+	group.writeFrame(textFrame("x", Timestamp.fromMillis(2000)));
+	const first = producer.subscribe({ ranges: [{ start: 2000n }] });
+	const held = first.tryRecvGroup();
+	expect(held?.start).toBe(2000n);
+	producer.finishAt({ group: 2001n, frame: 0 });
+	await clock.advanceTo(1000);
+	const next = producer.subscribe({ ranges: [{ start: 2000n }] });
+	expect(drainGroups(next)).toEqual([]);
+	group.finish();
+	expect(await held?.readFrame()).toBeDefined();
+	expect(held?.closed.peek()).toBeNull();
+	held?.close();
+	next.close();
+	first.close();
+	producer.close();
 });
 
 // A group past the max age with nothing feeding the copy stays past it: neither a feed nor a successor

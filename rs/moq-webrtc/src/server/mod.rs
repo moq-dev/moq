@@ -179,12 +179,12 @@ pub(crate) fn session_location(uri: &Uri, resource_id: &str) -> Option<HeaderVal
 }
 
 /// Configuration shared by both `server publish` and `server subscribe`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Config {
 	/// Public UDP socket addresses advertised as ICE host candidates, each sent
 	/// as given in its own `candidate` line of the SDP answer. A port of 0 takes
-	/// the bound port (the shared port's, for [`Server::feed`]), so a public IP can
+	/// the bound port (the shared port's, for `Server::feed`), so a public IP can
 	/// sit in front of an OS-picked port.
 	///
 	/// If empty, the server advertises the bound address. A wildcard bind advertises
@@ -258,23 +258,24 @@ impl Server {
 	/// [`WebRtc::poll_recv`](moq_tokio::quic::demux::WebRtc::poll_recv)), every
 	/// session closes and new ones are refused. Must run inside a tokio runtime,
 	/// which reads the feed.
+	#[cfg(feature = "demux")]
 	pub fn feed(webrtc: moq_tokio::quic::demux::WebRtc, config: Config) -> Result<Self> {
 		let mux = Mux::feed(webrtc, &config.ice_candidates)?;
 		Ok(Self::new(mux, config))
 	}
 
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	/// Run a shared WebRTC mux on a simulated socket.
 	pub fn simulated(socket: kuic::sim::udp::Socket) -> Result<Self> {
 		Self::simulated_with(socket, Config::default())
 	}
 
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub(crate) fn simulated_with(socket: kuic::sim::udp::Socket, config: Config) -> Result<Self> {
 		Ok(Self::new(Mux::simulated(socket)?, config))
 	}
 
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	/// Assert that all simulated sessions and mux routes have been released.
 	pub fn assert_idle(&self) {
 		assert!(self.inner.sessions.lock().unwrap().is_empty());
@@ -316,8 +317,7 @@ impl Server {
 		Ok(socket)
 	}
 
-	/// The address the shared media socket is bound to: this server's own, or the
-	/// shared port's when [fed](Self::feed).
+	/// The local media address, including the listener's port when using `Server::feed`.
 	pub fn local_addr(&self) -> SocketAddr {
 		self.inner.mux.local_addr()
 	}

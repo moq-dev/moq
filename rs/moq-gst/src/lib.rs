@@ -41,8 +41,12 @@ pub fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
 	sink::register(plugin)?;
 	source::register(plugin)?;
 
-	// An embedding application that installed its own subscriber keeps it.
-	let _ = moq_tokio::Log::default().init_tracing();
+	// Not `Log::init`, which would also take the host's `log` logger.
+	let log = moq_tokio::Log::default();
+	if let Ok((subscriber, _)) = log.output().and_then(|output| log.subscriber(output)) {
+		// An embedding application that installed its own subscriber keeps it.
+		let _ = tracing::subscriber::set_global_default(subscriber);
+	}
 	Ok(())
 }
 

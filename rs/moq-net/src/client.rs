@@ -73,8 +73,9 @@ impl Client {
 	///
 	/// Each session probes for what they add up to, and its
 	/// [`Session::allocator`](crate::Session::allocator) reserves into the same registry,
-	/// so a reservation taken on one session still counts after a reconnect. Without
-	/// one, each session starts an empty registry of its own.
+	/// so a reservation taken on one session still counts after a reconnect. An
+	/// [`unlimited`](crate::bandwidth::Allocator::unlimited) one follows the sessions'
+	/// estimates. Without one, each session starts an empty registry of its own.
 	pub fn with_allocator(mut self, allocator: crate::bandwidth::Allocator) -> Self {
 		self.allocator = Some(allocator);
 		self
@@ -82,7 +83,10 @@ impl Client {
 
 	/// The registry the next session probes for.
 	fn allocator(&self) -> crate::bandwidth::Allocator {
-		self.allocator.clone().unwrap_or_default()
+		match &self.allocator {
+			Some(allocator) => allocator.adopt(crate::bandwidth::Side::Dialed),
+			None => crate::bandwidth::Allocator::detached(),
+		}
 	}
 
 	/// Share `viewers` with every session this client dials.
@@ -204,8 +208,8 @@ impl Client {
 	/// Whether to offer MoQ Solicit on moq-transport, which every session does. Off acts as a
 	/// moq-transport peer without it.
 	///
-	/// Behind the `test-support` feature: a test's door, not an API.
-	#[cfg(feature = "test-support")]
+	/// Behind the `_test` feature: a test's door, not an API.
+	#[cfg(feature = "_test")]
 	pub fn with_solicit(mut self, solicit: bool) -> Self {
 		self.extensions.solicit = solicit;
 		self

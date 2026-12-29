@@ -408,7 +408,7 @@ async fn cluster_diamond_goaway_seamless_failover_inner() {
 	let mid_a_upstream = within(
 		"MID-A connects to TOP",
 		connect_once(
-			net.client("mid-a", lite07.clone())
+			net.client("mid-a", lite07.clone().into())
 				.with_subscriber(mid_a_origin.clone().with_link(moq_net::origin::Link::Upstream)),
 			net.url("top"),
 		),
@@ -603,8 +603,9 @@ async fn cluster_diamond_goaway_seamless_failover_inner() {
 	// ── no GOAWAY cascade to the downstream subscriber ───────────────────
 	assert!(
 		sub_connection
-			.draining()
+			.live()
 			.expect("connected")
+			.draining
 			.poll(&kio::Waiter::noop())
 			.is_pending(),
 		"BOTTOM must not propagate the upstream GOAWAY downstream"
@@ -684,15 +685,16 @@ async fn a_drained_session_outlives_a_replacement_dial_that_hangs_inner() {
 	let mut black_hole = net.black_hole("black-hole");
 
 	let handover = Duration::from_millis(200);
-	let mut config = moq_tokio::connect::Config::default();
-	config.goaway.handover = Some(handover.into());
+	let mut config = moq_tokio::client::Config::default();
+	config.connect.goaway.handover = Some(handover.into());
 	// The GOAWAY has to land on a *healthy* session, which is the path that goes
 	// straight into the replacement dial. Below this bar it takes the immediate
 	// redirect path instead, whose sleep polls the drain either way.
 	let healthy = Duration::from_millis(100);
-	config.backoff.healthy = Some(healthy.into());
+	config.healthy = Some(healthy);
 	// Longer than the test holds it, so the dial hangs throughout.
-	assert!(config.resolve().timeout.is_none_or(|timeout| timeout > handover * 10));
+	let timeout = config.connect.resolve().timeout;
+	assert!(timeout.is_none_or(|timeout| timeout > handover * 10));
 
 	let connection = within(
 		"client connects",
@@ -719,8 +721,8 @@ async fn a_drained_session_outlives_a_replacement_dial_that_hangs_inner() {
 		server_session.poll_closed(&kio::Waiter::noop()).is_pending(),
 		"the only session serving closed"
 	);
-	let monitor = connection.monitor();
-	let state = monitor.state();
+	let mut watch = connection.monitor().watch();
+	let state = watch.current();
 	assert!(
 		matches!(state.phase, moq_tokio::connection::Phase::Migrating { .. }),
 		"{state:?}"
@@ -728,7 +730,7 @@ async fn a_drained_session_outlives_a_replacement_dial_that_hangs_inner() {
 
 	// The peer's own deadline is what ends it.
 	server_session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
-	let state = within("the client goes offline", monitor.state_changed(state.revision))
+	let state = within("the client goes offline", watch.changed())
 		.await
 		.expect("the client keeps dialing");
 	assert!(

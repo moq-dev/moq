@@ -924,7 +924,6 @@ async fn export_uses_the_negotiated_send_latency() {
 
 /// Accept one `m=request` caller for `live` with `follow` and `stitch`, returning the
 /// receiving socket and the egress task.
-#[expect(deprecated, reason = "exercise the 0.22 compatibility field")]
 async fn egress(
 	origin: &moq_net::origin::Producer,
 	follow: Duration,
@@ -939,18 +938,10 @@ async fn egress(
 	let consumer = origin.consume();
 	let task = sim::spawn(async move {
 		let _server = server;
-		play.accept(Export {
-			subscriber: &consumer,
-			broadcast: moq_net::Path::from_static("live"),
-			follow,
-			stitch,
-			passthrough: false,
-			wire: Wire::new(),
-			passphrase: None,
-			encryption: None,
-			rate: None,
-		})
-		.await
+		let mut export = Export::new(&consumer, moq_net::Path::from_static("live"));
+		export.follow = follow;
+		export.stitch = stitch;
+		play.accept(export).await
 	});
 	(caller.await.unwrap(), task)
 }
@@ -1130,7 +1121,7 @@ async fn handshake(
 	passphrase: Option<&str>,
 	caller: impl Into<Option<kodecs_srt::Encryption>>,
 ) -> (Result<Connection>, std::io::Result<Connection>) {
-	let encryption = passphrase.map(|text| Encryption::new(text.parse::<Passphrase>().unwrap()));
+	let encryption = passphrase.map(|text| Encryption::new(text.parse().unwrap()));
 	handshake_with(network, server, mode, encryption.as_ref(), caller).await
 }
 
@@ -1156,7 +1147,7 @@ async fn handshake_with(
 		tokio::join!(
 			async {
 				let request = server.accept().await.expect("the listener stopped");
-				let connected = request.handshake_encryption(encryption).await?;
+				let connected = request.handshake(encryption).await?;
 				match (mode, connected) {
 					("publish", Connected::Publish(published)) => Ok(published.socket),
 					("request", Connected::Play(played)) => Ok(played.socket),
@@ -1237,7 +1228,7 @@ async fn a_passphrase_encrypts_the_connection() {
 async fn a_publish_handshake_reads_no_media() {
 	let (mut server, network) = loopback().await;
 	let addr = server.local_addr();
-	let passphrase = PASSPHRASE.parse::<Passphrase>().unwrap();
+	let encryption = Encryption::new(PASSPHRASE.parse().unwrap());
 	let mut caller = encrypted(PASSPHRASE, KeySize::Unspecified);
 	caller.direction = MediaDirection::Send;
 	let handshakes = async {
@@ -1246,9 +1237,7 @@ async fn a_publish_handshake_reads_no_media() {
 				let Some(Request::Publish(publish)) = server.accept().await else {
 					panic!("m=publish must create a publish request");
 				};
-				publish
-					.handshake_encryption(Some(&Encryption::new(passphrase.clone())))
-					.await
+				publish.handshake(Some(&encryption)).await
 			},
 			async {
 				let dial = dial(addr, Some("#!::r=encrypted,m=publish"), Some(caller));
@@ -1288,12 +1277,12 @@ async fn serving_with_encryption_aborts_the_socket() {
 				Request::Publish(publish) => {
 					let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
 					import.encryption = encryption.clone();
-					publish.handshake_encryption(None).await.unwrap().serve(import).await
+					publish.handshake(None).await.unwrap().serve(import).await
 				}
 				Request::Play(play) => {
 					let mut export = Export::new(&consumer, moq_net::Path::from_static("live"));
 					export.encryption = encryption.clone();
-					play.handshake_encryption(None).await.unwrap().serve(export).await
+					play.handshake(None).await.unwrap().serve(export).await
 				}
 			}
 		};
@@ -1523,7 +1512,12 @@ const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/
 /// from there to the encoder's end, tail included.
 #[test]
 fn passthrough_over_srt_and_a_relay_is_verbatim() {
-	sim::run_seeded(1, async {
+	passthrough_round_trip(None);
+	passthrough_round_trip(Some(Encryption::new(PASSPHRASE.parse().unwrap())));
+}
+
+fn passthrough_round_trip(encryption: Option<Encryption>) {
+	sim::run_seeded(1, async move {
 		let network = kuic::sim::udp::Network::new(1);
 		let host = |last: u8, port: u16| crate::sim::Host {
 			network: network.clone(),
@@ -1559,6 +1553,7 @@ fn passthrough_over_srt_and_a_relay_is_verbatim() {
 			let consumer = destination.consume();
 			let mut export = Export::new(&consumer, name.clone());
 			export.passthrough = true;
+			export.encryption = encryption.clone();
 			play.accept(export).await.unwrap();
 		};
 		let import = async {
@@ -1567,15 +1562,19 @@ fn passthrough_over_srt_and_a_relay_is_verbatim() {
 			assert_eq!(publish.stream_id(), None);
 			let mut import = Import::new(&source, name.clone());
 			import.mode = ImportMode::Passthrough;
+			import.encryption = encryption.clone();
 			import.ingest.linger = Duration::from_secs(5);
 			publish.accept(import).await.unwrap();
 		};
 		let bridge = async {
 			let latency = Duration::from_millis(300);
-			let mut player = crate::srt::call(&caller(3), dial(player, None, None), options(latency).unwrap())
+			let call = |addr, direction| dial(addr, None, encryption.as_ref().map(|e| e.toward(direction)));
+			let player = call(player, MediaDirection::Receive);
+			let encoder = call(encoder, MediaDirection::Send);
+			let mut player = crate::srt::call(&caller(3), player, options(latency).unwrap())
 				.await
 				.unwrap();
-			let mut encoder = crate::srt::call(&caller(4), dial(encoder, None, None), options(latency).unwrap())
+			let mut encoder = crate::srt::call(&caller(4), encoder, options(latency).unwrap())
 				.await
 				.unwrap();
 			let mut clip = CLIP.to_vec();
@@ -1826,17 +1825,6 @@ async fn passthrough_reanchors_after_an_encoder_pause() {
 	let (_finished, ()) = tokio::join!(publish, read);
 }
 
-#[tokio::test(start_paused = true)]
-#[expect(deprecated, reason = "exercise the 0.22 compatibility field")]
-async fn passthrough_rejects_program_selection_before_dialing() {
-	let (origin, _driver) = origin::Producer::new(origin::Config::default());
-	let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
-	import.mode = ImportMode::Passthrough;
-	import.program = Some(Program::All);
-	let client = crate::Client::new("127.0.0.1:0".parse().unwrap(), "live", Config::default()).unwrap();
-	assert!(matches!(client.pull(import).await, Err(Error::ProgramModeConflict)));
-}
-
 /// A refused caller cannot change the listener's direction for the next handshake.
 #[kio::test]
 async fn single_broadcast_accepts_an_empty_id_after_a_wrong_direction() {
@@ -1846,10 +1834,10 @@ async fn single_broadcast_accepts_an_empty_id_after_a_wrong_direction() {
 	let accept = async {
 		let publish = server.accept_publish(&name).await.unwrap();
 		assert_eq!(publish.resource(), "live");
-		let _published = publish.handshake_encryption(None).await.unwrap();
+		let _published = publish.handshake(None).await.unwrap();
 		let play = server.accept_play(&name).await.unwrap();
 		assert_eq!(play.resource(), "live");
-		play.handshake_encryption(None).await.unwrap()
+		play.handshake(None).await.unwrap()
 	};
 	let dial = async {
 		for mode in ["request", "publish"] {
@@ -1879,10 +1867,7 @@ async fn accept_libsrt_on(
 		else {
 			panic!("expected a publish")
 		};
-		let result = publish
-			.handshake_encryption(encryption.as_ref())
-			.await
-			.map(|p| p.socket);
+		let result = publish.handshake(encryption.as_ref()).await.map(|p| p.socket);
 		if let Some(reason) = rejection {
 			assert_eq!(refused(result), reason, "{options}");
 			assert!(!peer.wait().await.unwrap().success(), "{options}");
@@ -1958,7 +1943,7 @@ async fn publishing(
 		import.wire = counted;
 		configure(&mut import);
 		// Admitted first, so an import that fails fails after the handshake.
-		publish.handshake_encryption(None).await?.serve(import).await
+		publish.handshake(None).await?.serve(import).await
 	});
 	(
 		ingest,
@@ -2034,7 +2019,6 @@ async fn verdict(ingest: sim::JoinHandle<Result<()>>, caller: &mut Connection, w
 /// publisher that never hears the shutdown and keeps sending: past its cap, or refused by its
 /// import after the handshake admitted it.
 #[kio::test]
-#[expect(deprecated, reason = "exercise the 0.22 compatibility field")]
 async fn a_failed_ingest_ends_its_session_whatever_the_publisher_does() {
 	let cap = moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_bps(400_000))
 		.with_burst(Duration::from_millis(100));
@@ -2050,15 +2034,12 @@ async fn a_failed_ingest_ends_its_session_whatever_the_publisher_does() {
 	assert!(wire.received_bytes() > 0, "the session's bytes went uncounted");
 
 	let (ingest, mut caller, _) = publishing(
-		|import| {
-			import.mode = ImportMode::Passthrough;
-			import.program = Some(Program::All);
-		},
+		|import| import.encryption = Some(Encryption::new(PASSPHRASE.parse().unwrap())),
 		true,
 	)
 	.await;
 	match verdict(ingest, &mut caller, Duration::from_secs(5)).await {
-		Err(Error::ProgramModeConflict) => {}
+		Err(Error::EncryptionOnServe) => {}
 		other => panic!("not refused: {other:?}"),
 	}
 }
@@ -2268,7 +2249,7 @@ async fn srt_shares(mut server: Server, quic: SocketAddr) {
 				let Some(Request::Publish(publish)) = server.accept().await else {
 					panic!("m=publish must create a publish request");
 				};
-				publish.handshake_encryption(None).await.unwrap()
+				publish.handshake(None).await.unwrap()
 			},
 			call(&Network::Host, quic, "#!::r=shared,m=publish", LATENCY),
 		)

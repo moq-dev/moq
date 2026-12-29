@@ -32,12 +32,12 @@ export namespace Thumbnail {
 		readonly out: Readonlys<Thumbnail.SourceOutput>;
 	}
 	export type SourceInput = {
-		broadcast: Getter<Broadcast | undefined>;
+		broadcast: Getter<BroadcastReader | undefined>;
 		target: Getter<ThumbnailBox | undefined>;
 	};
 	export type SourceOutput = {
 		available: Getter<Record<string, ThumbnailConfig>>;
-		catalog: Getter<import("@moq/hang/catalog").Thumbnail | undefined>;
+		catalog: Getter<Hang.Catalog.Thumbnail | undefined>;
 		config: Getter<ThumbnailConfig | undefined>;
 		error: Getter<Error | undefined>;
 		track: Getter<string | undefined>;

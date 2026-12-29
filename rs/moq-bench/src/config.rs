@@ -157,21 +157,7 @@ pub struct Config {
 	/// Provenance from the last [`Self::parse_and_merge`].
 	#[usage(skip)]
 	#[serde(skip)]
-	origins: Option<Origins>,
-}
-
-/// The merge's resolved values and provenance.
-///
-/// `Resolved` holds every setting's value verbatim, `?jwt=` URLs and connection tokens
-/// included, and its derived `Debug` prints them all, which would put them in
-/// `Config::load`'s trace. Only provenance is read.
-#[derive(Clone)]
-struct Origins(usage_rs::config::Resolved);
-
-impl std::fmt::Debug for Origins {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("Origins(..)")
-	}
+	origins: moq_tokio::cli::Origins,
 }
 
 /// A tool that runs instead of the load generator.
@@ -211,7 +197,7 @@ impl Default for Config {
 			log: Default::default(),
 			file: None,
 			command: None,
-			origins: None,
+			origins: Default::default(),
 		}
 	}
 }
@@ -345,7 +331,7 @@ impl Config {
 		.map_err(|err| anyhow::anyhow!("{err}"))?;
 		deprecated.extend(config.deprecated());
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
-		config.origins = Some(Origins(resolved));
+		config.origins = resolved;
 		// `Stats::report` feeds this into `kio::clock::interval`, which panics on a
 		// zero period. Reject it up front with a clear message.
 		anyhow::ensure!(!config.report().is_zero(), "--report must be greater than 0s");
@@ -411,10 +397,7 @@ impl Config {
 	/// Where a dotted setting key got its value, when this config was loaded
 	/// through [`Self::parse_and_merge`].
 	pub fn source(&self, key: &str) -> Option<&str> {
-		self.origins
-			.as_ref()
-			.and_then(|origins| origins.0.origin_key(key))
-			.map(usage_rs::config::Origin::describe)
+		self.origins.origin_key(key).map(usage_rs::config::Origin::describe)
 	}
 
 	pub fn name(&self) -> &str {

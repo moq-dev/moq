@@ -1,0 +1,260 @@
+//! SUBSCRIBE: a track from now on, live.
+
+ghost { use Rattle.moq_coding.specs as coding };
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+use crate::fields::{read_prev, read_signed, read_span, read_target, write_prev, write_signed, write_span, write_target};
+use crate::{Message, Mode, Order, Prev, Target, TrackInfo};
+
+/// Where a subscription starts.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum Start {
+    /// With the latest group, or the first to be there.
+    Latest,
+    /// With this frame of this group, and goes on with every later group.
+    Position { group: u64, frame: u64 },
+}
+
+impl Start {
+    fn is_position(self) -> bool
+        ensures { result ≡ specs.is_position self }
+    {
+        match self {
+            Start::Latest => false,
+            Start::Position { .. } => true,
+        }
+    }
+
+    fn group(self) -> Option<u64>
+        ensures { result ≡ specs.start_group self }
+    {
+        match self {
+            Start::Latest => None,
+            Start::Position { group, .. } => Some(group),
+        }
+    }
+
+    fn frame(self) -> Option<u64>
+        ensures { result ≡ specs.start_frame self }
+    {
+        match self {
+            Start::Latest => None,
+            Start::Position { frame, .. } => Some(frame),
+        }
+    }
+
+    fn of(group: Option<u64>, frame: Option<u64>) -> Start
+        ensures inverse { (it : _) → group ≡ specs.start_group it → frame ≡ specs.start_frame it → result ≡ it }
+    {
+        match (group, frame) {
+            (Some(group), Some(frame)) => Start::Position { group, frame },
+            _ => Start::Latest,
+        }
+    }
+
+    fn write(self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures wrote { coding.Encoded w result (specs.start w.old.form self) }
+        ensures carries { result ≡ Ok tt → specs.IsStart w.old.form self }
+    {
+        w.bool(self.is_position());
+        w.varint_if(self.group())?;
+        w.varint_if(self.frame())
+    }
+
+    fn read(r: &mut Decoder<'_>) -> Result<Start, DecodeError>
+        ensures kept { coding.Kept r }
+        ensures inverse {
+            (it : _) (rest : List ℕ) → r.old.buf.now ≡ specs.start r.old.form it ++ rest → specs.IsStart r.old.form it
+            → coding.Gives r result it rest
+        }
+    {
+        let is_position = r.bool()?;
+        let group = r.varint_if(is_position)?;
+        let frame = r.varint_if(is_position)?;
+        Ok(Start::of(group, frame))
+    }
+}
+
+/// SUBSCRIBE, the first message of a Subscribe Stream.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Subscribe<'a> {
+    /// What the group streams name it by, which no other request of the session has.
+    pub id: u64,
+    pub target: Target<'a>,
+    pub track: &'a str,
+    pub priority: i8,
+    pub order: Order,
+    pub start: Start,
+    /// How many milliseconds a group may be late, or `None` without a limit.
+    pub max_delay: Option<u64>,
+    pub mode: Mode,
+}
+
+impl<'a> Message<'a> for Subscribe<'a> {
+    const TYPED: bool = false;
+    ghost wire_kind = { λ _. None };
+    ghost wire = { specs.subscribe };
+    ghost Is = { specs.IsSubscribe };
+
+    fn kind(&self) -> Option<u64> { None }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        w.varint(self.id)?;
+        write_target(w, &self.target)?;
+        w.string(self.track)?;
+        write_signed(w, self.priority);
+        w.bool(self.order.is_ascending());
+        self.start.write(w)?;
+        w.varint_opt(self.max_delay)?;
+        w.bool(self.mode.is_timing());
+        Ok(())
+    }
+
+    fn read(_kind: Option<u64>, r: &mut Decoder<'a>) -> Result<Subscribe<'a>, DecodeError> {
+        let id = r.varint()?;
+        let target = read_target(r)?;
+        let track = r.str()?;
+        let priority = read_signed(r)?;
+        let order = Order::read(r)?;
+        let start = Start::read(r)?;
+        let max_delay = r.varint_opt()?;
+        let mode = Mode::read(r)?;
+        Ok(Subscribe { id, target, track, priority, order, start, max_delay, mode })
+    }
+}
+
+/// SUBSCRIBE_UPDATE, every later one. It says everything again.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct SubscribeUpdate {
+    pub priority: i8,
+    pub order: Order,
+    pub max_delay: Option<u64>,
+    /// Asks for a group with at least this key.
+    pub refresh: Option<u64>,
+}
+
+impl<'a> Message<'a> for SubscribeUpdate {
+    const TYPED: bool = false;
+    ghost wire_kind = { λ _. None };
+    ghost wire = { specs.subscribe_update };
+    ghost Is = { specs.IsSubscribeUpdate };
+
+    fn kind(&self) -> Option<u64> { None }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        write_signed(w, self.priority);
+        w.bool(self.order.is_ascending());
+        w.varint_opt(self.max_delay)?;
+        w.varint_opt(self.refresh)
+    }
+
+    fn read(_kind: Option<u64>, r: &mut Decoder<'a>) -> Result<SubscribeUpdate, DecodeError> {
+        let priority = read_signed(r)?;
+        let order = Order::read(r)?;
+        let max_delay = r.varint_opt()?;
+        let refresh = r.varint_opt()?;
+        Ok(SubscribeUpdate { priority, order, max_delay, refresh })
+    }
+}
+
+/// SUBSCRIBE_OK: what the track is, and where the subscription starts.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct SubscribeOk<'a> {
+    pub info: TrackInfo<'a>,
+    /// The lowest key that it delivers, or `None` if the track has no group yet.
+    pub live_key: Option<u64>,
+    /// One more than the last key of a track that ended, or 0 if it had none.
+    pub track_end: Option<u64>,
+}
+
+/// What the publisher answers on a Subscribe Stream.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum SubscribeAnswer<'a> {
+    Ok(SubscribeOk<'a>),
+    /// The track ended with this group, which has this end if it said one.
+    End { last_key: Option<u64>, end_ts: Option<u64> },
+    /// The groups in this span won't come here, if there are any.
+    Drop { start: u64, end: u64 },
+    /// There never will be a group at this key.
+    Skip { key: u64, prev: Prev },
+}
+
+const OK: u64 = 0x0;
+const END: u64 = 0x1;
+const DROP: u64 = 0x2;
+const SKIP: u64 = 0x3;
+
+impl<'a> SubscribeOk<'a> {
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures wrote { coding.Encoded w result (specs.subscribe_ok w.old.form self.now) }
+        ensures carries { specs.IsScale self.now.info.scale → result ≡ Ok tt → specs.IsSubscribeOk w.old.form self.now }
+    {
+        self.info.write(w)?;
+        w.varint_opt(self.live_key)?;
+        w.varint_opt(self.track_end)
+    }
+
+    fn read(r: &mut Decoder<'a>) -> Result<SubscribeOk<'a>, DecodeError>
+        ensures inverse {
+            (it : _) → r.old.buf.now ≡ specs.subscribe_ok r.old.form it → specs.IsSubscribeOk r.old.form it
+            → coding.Gives r result it []
+        }
+    {
+        let info = TrackInfo::read(r)?;
+        let live_key = r.varint_opt()?;
+        let track_end = r.varint_opt()?;
+        Ok(SubscribeOk { info, live_key, track_end })
+    }
+}
+
+impl<'a> Message<'a> for SubscribeAnswer<'a> {
+    const TYPED: bool = true;
+    ghost wire_kind = { λ it. Some (specs.subscribe_kind it) };
+    ghost wire = { specs.subscribe_answer };
+    ghost Is = { specs.IsSubscribeAnswer };
+    ghost Keeps = { specs.KeepsSubscribeAnswer };
+
+    fn kind(&self) -> Option<u64> {
+        Some(match self {
+            SubscribeAnswer::Ok(_) => OK,
+            SubscribeAnswer::End { .. } => END,
+            SubscribeAnswer::Drop { .. } => DROP,
+            SubscribeAnswer::Skip { .. } => SKIP,
+        })
+    }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        match self {
+            SubscribeAnswer::Ok(ok) => ok.write(w),
+            SubscribeAnswer::End { last_key, end_ts } => {
+                w.varint_opt(*last_key)?;
+                w.varint_opt(*end_ts)
+            }
+            SubscribeAnswer::Drop { start, end } => write_span(w, *start, *end),
+            SubscribeAnswer::Skip { key, prev } => {
+                w.varint(*key)?;
+                write_prev(w, *key, *prev)
+            }
+        }
+    }
+
+    fn read(kind: Option<u64>, r: &mut Decoder<'a>) -> Result<SubscribeAnswer<'a>, DecodeError> {
+        match kind {
+            Some(OK) => Ok(SubscribeAnswer::Ok(SubscribeOk::read(r)?)),
+            Some(END) => {
+                let last_key = r.varint_opt()?;
+                Ok(SubscribeAnswer::End { last_key, end_ts: r.varint_opt()? })
+            }
+            Some(DROP) => {
+                let (start, end) = read_span(r)?;
+                Ok(SubscribeAnswer::Drop { start, end })
+            }
+            Some(SKIP) => {
+                let key = r.varint()?;
+                Ok(SubscribeAnswer::Skip { key, prev: read_prev(r, key)? })
+            }
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}

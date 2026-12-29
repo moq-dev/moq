@@ -1,0 +1,328 @@
+-- How a map of ranges changes when one run is taken out or put in.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool, by_ordering, nat_total
+from Rattle.core.specs.Traits.Iterator use YieldsFirst
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, IsEquivalence, Less, Ordering, is_eq, nat_cmp
+from Rattle.rangemap.specs.Ranges use
+    Disjoint, Fewer, Has, IsCut, JoinsAfter, JoinsBefore, Kept, NonAdjacent, NoneAfter, NoneBefore, Runs, Same, Sorted, at, within
+from Rattle.rangemap.specs.Lemmas.OneSided use found_above
+from Rattle.std.specs.Collections.BTree use altered, lookup
+from Rattle.std.specs.Lemmas.Ordered use lookup-inserted, lookup-removed
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {V : Type 0} where
+  -- ---- The value at a key, by the runs that there are
+
+  -- A run of the rest is one of the whole.
+  pub in_rest : (one : ℕ × (ℕ × V)) (rest : Runs V) (first : ℕ) (run : ℕ × V)
+      → Sorted (one ∷ rest)
+      → Has rest first run
+      → (one.0 < first) × Has (one ∷ rest) first run
+  in_rest one rest first run sorted has =
+      let above = found_above nat_total one.0 rest first run sorted.0 has in
+      let less : one.0 < first = grind_qf only above in
+      (less, grind_qf only (has, less))
+
+  pub rest_kept : (one : ℕ × (ℕ × V)) (rest : Runs V) → Kept (one ∷ rest) → Kept rest
+  rest_kept one rest (sorted, disjoint, bounded) = (sorted.1, λ first run has.
+      let whole = disjoint first run (in_rest one rest first run sorted has).1 in
+      (whole.0, λ later other also. whole.1 later other (in_rest one rest later other sorted also).1),
+    λ first run has. bounded first run (in_rest one rest first run sorted has).1)
+
+  pub one_has : (one : ℕ × (ℕ × V)) (rest : Runs V) → Has (one ∷ rest) one.0 one.1
+  one_has one rest = grind_qf
+
+  pub at_has : (runs : Runs V) (first : ℕ) (run : ℕ × V) (key : ℕ)
+      → Kept runs
+      → Has runs first run
+      → within first run.0 key ≡ true
+      → at runs key ≡ some run.1
+  at_has [] _ _ _ _ has _ = absurd (grind_qf only has)
+  at_has (one ∷ rest) first run key kept has inside =
+      by_ordering (nat_cmp first one.0) (λ is. absurd (grind_qf only (is, has)))
+        (λ is. grind_qf only (is, has, inside))
+        (λ is.
+          let later : Has rest first run = grind_qf only (is, has) in
+          let apart = (kept.1 one.0 one.1 (one_has one rest)).1 first run has (grind_qf only is) in
+          grind_qf only (apart, inside, at_has rest first run key (rest_kept one rest kept) later inside))
+
+  pub at_none : (runs : Runs V) (key : ℕ)
+      → Sorted runs
+      → ((first : ℕ) (run : ℕ × V) → Has runs first run → within first run.0 key ≡ false)
+      → at runs key ≡ none
+  at_none [] _ _ _ = refl
+  at_none (one ∷ rest) key sorted outside =
+      let here = outside one.0 one.1 (one_has one rest) in
+      let later = at_none rest key sorted.1 λ first run has. outside first run (in_rest one rest first run sorted has).1 in
+      grind_qf only (here, later)
+
+  pub at_some : (runs : Runs V) (key : ℕ) (value : V)
+      → Sorted runs
+      → at runs key ≡ some value
+      → (first : ℕ) × (run : ℕ × V) × Has runs first run × (within first run.0 key ≡ true) × (run.1 ≡ value)
+  at_some [] _ _ _ is = absurd (grind_qf only is)
+  at_some (one ∷ rest) key value sorted is = by_bool (within one.0 one.1.0 key)
+      (λ inside. (one.0, one.1, one_has one rest, inside, grind_qf only (inside, is)))
+      (λ outside.
+        let (first, run, has, inside, same) = at_some rest key value sorted.1 (grind_qf only (outside, is)) in
+        (first, run, (in_rest one rest first run sorted has).1, inside, same))
+
+  -- Two maps with the same runs around a key have the same value there.
+  at_same : (one other : Runs V) (key : ℕ)
+      → Kept one
+      → Kept other
+      → ((first : ℕ) (run : ℕ × V) → within first run.0 key ≡ true → Has one first run → Has other first run)
+      → ((first : ℕ) (run : ℕ × V) → within first run.0 key ≡ true → Has other first run → Has one first run)
+      → at one key ≡ at other key
+  at_same one other key kept other_kept there back = by_value (at one key) refl
+    where
+      by_value : (value : Option V) → at one key ≡ value → at one key ≡ at other key
+      by_value (some value) is =
+          let (first, run, has, inside, same) = at_some one key value kept.0 is in
+          is ∙ ap some (sym same) ∙ sym (at_has other first run key other_kept (there first run inside has) inside)
+      by_value none is = is ∙ sym (at_none other key other_kept.0 λ first run has. by_bool (within first run.0 key)
+        (λ inside. absurd (grind_qf only (is, at_has one first run key kept (back first run inside has) inside)))
+        (λ outside. outside))
+
+  -- ---- Taking out one run
+
+  mod _ (runs : Runs V) (first : ℕ) (run : ℕ × V) (kept : Kept runs) (has : Has runs first run)
+      (new : Runs V) (sorted : Sorted new) (is : new ≡ altered (nat_cmp first) none none runs) where
+    has_cut : (other : ℕ) → lookup (nat_cmp other) new ≡ cond (is_eq (nat_cmp other first)) none (lookup (nat_cmp other) runs)
+    has_cut other = ap (lookup (nat_cmp other)) is ∙ lookup-removed nat_total first other runs kept.0
+
+    pub cut_fewer : Fewer new runs
+    cut_fewer other its found = grind_qf only (found, has_cut other)
+
+    pub cut_apart : (other : ℕ) (its : ℕ × V) → Has new other its → other ≢ first
+    cut_apart other its found same = grind_qf only (found, has_cut other, same)
+
+    pub cut_keeps : Kept new
+    cut_keeps = (sorted, λ other its found.
+        let whole = kept.1 other its (cut_fewer other its found) in
+        (whole.0, λ later more also. whole.1 later more (cut_fewer later more also)),
+      λ other its found. kept.2 other its (cut_fewer other its found))
+
+    pub cut_cuts : IsCut first run.0 runs new
+    cut_cuts key = by_bool (within first run.0 key)
+        (λ inside.
+          let gone = at_none new key sorted λ other its found.
+            let mine = kept.1 first run has in
+            let theirs = kept.1 other its (cut_fewer other its found) in
+            let apart = cut_apart other its found in
+            by_ordering (nat_cmp other first)
+              (λ less. grind_qf only (less, theirs.1 first run has, inside))
+              (λ equal. absurd (apart (grind_qf only equal)))
+              (λ greater. grind_qf only (greater, mine.1 other its (cut_fewer other its found), inside)) in
+          grind_qf only (gone, inside))
+        (λ outside.
+          let same = at_same new runs key cut_keeps kept (λ other its _ found. cut_fewer other its found)
+            (λ other its inside found. by_bool (is_eq (nat_cmp other first))
+              (λ equal. absurd (grind_qf only (equal, has, found, inside, outside)))
+              (λ differs. grind_qf only (has_cut other, differs, found))) in
+          grind_qf only (same, outside))
+
+  pub fewer_non_adjacent : (eq : V → V → Bool) (new old : Runs V) → Fewer new old → NonAdjacent eq old → NonAdjacent eq new
+  fewer_non_adjacent eq new old fewer apart first run later other has also =
+      apart first run later other (fewer first run has) (fewer later other also)
+
+  -- What is left without the first run.
+  pub popped : (eq : V → V → Bool) (old new : Runs V) (first : Option (ℕ × (ℕ × V)))
+      → Kept old
+      → NonAdjacent eq old
+      → YieldsFirst old first new
+      → Kept new × NonAdjacent eq new
+  popped eq old new none kept apart (was, is) =
+      let same : new ≡ old = is ∙ sym was in
+      (subst Kept (sym same) kept, subst (NonAdjacent eq) (sym same) apart)
+  popped eq old new (some one) kept apart was =
+      let whole : Kept (one ∷ new) = subst Kept was kept in
+      let fewer : Fewer new old = λ first run has. subst (λ (runs : Runs V). Has runs first run) (sym was) (in_rest one new first run whole.0 has).1 in
+      (rest_kept one new whole, fewer_non_adjacent eq new old fewer apart)
+
+  -- ---- Putting in one run
+
+  -- Keys with no value are in no run.
+  pub clear_of_none : (runs : Runs V) (first last : ℕ)
+      → first ≤ last
+      → Kept runs
+      → ((key : ℕ) → within first last key ≡ true → at runs key ≡ none)
+      → (other : ℕ) (its : ℕ × V)
+      → Has runs other its
+      → (its.0 < first) ⊎ (last < other)
+  clear_of_none runs first last ordered kept clear other its found =
+      let whole = (kept.1 other its found).0 in
+      let cases : (its.0 < first) ⊎ ((last < other) ⊎ ((first ≤ its.0) × (other ≤ last))) = omega in
+      elim cases [
+        inl before ↦ inl before
+        | inr (inl after) ↦ inr after
+        | inr (inr meets) ↦
+            let key : (key : ℕ) × (within first last key ≡ true) × (within other its.0 key ≡ true) =
+              by_bool (leb first other) (λ low. (other, grind_qf only (low, meets), grind_qf only (whole)))
+                (λ high. (first, grind_qf only (ordered), grind_qf only (high, meets))) in
+            absurd (grind_qf only (clear key.0 key.1, at_has runs other its key.0 kept found key.2))
+      ]
+
+  mod _ (runs : Runs V) (first last : ℕ) (value : V) (ordered : first ≤ last) (fits : last < 2 ^ 64) (kept : Kept runs)
+      (clear : (other : ℕ) (its : ℕ × V) → Has runs other its → (its.0 < first) ⊎ (last < other))
+      (new : Runs V) (sorted : Sorted new)
+      (is : new ≡ altered (nat_cmp first) (some (first, (last, value))) (some (last, value)) runs) where
+    has_put : (other : ℕ)
+        → lookup (nat_cmp other) new
+          ≡ cond (is_eq (nat_cmp other first)) (some (last, value)) (lookup (nat_cmp other) runs)
+    has_put other = ap (lookup (nat_cmp other)) is ∙ lookup-inserted nat_total first (last, value) other runs kept.0
+
+    -- Each run is the new one, or was there.
+    pub put_which : (other : ℕ) (its : ℕ × V) → Has new other its
+        → ((other ≡ first) × (its ≡ (last, value))) ⊎ ((other ≢ first) × Has runs other its)
+    put_which other its found = by_bool (is_eq (nat_cmp other first))
+        (λ equal. inl (grind_qf only equal, grind_qf only (equal, found, has_put other)))
+        (λ differs. inr (λ same. grind_qf only (same, differs), grind_qf only (differs, found, has_put other)))
+
+    pub put_has : Has new first (last, value)
+    put_has = grind_qf only (has_put first)
+
+    put_stays : (other : ℕ) (its : ℕ × V) → other ≢ first → Has runs other its → Has new other its
+    put_stays other its differs found = grind_qf only (has_put other, differs, found)
+
+    pub put_keeps : Kept new
+    put_keeps = (sorted, λ other its found. elim (put_which other its found) [
+        inl same ↦ (grind_qf only (same, ordered), λ later more also above. elim (put_which later more also) [
+            inl again ↦ absurd (grind_qf only (same, again, above))
+            | inr old ↦ elim (clear later more old.1) [
+                inl before ↦ absurd (grind_qf only (same, above, before, (kept.1 later more old.1).0))
+                | inr after ↦ grind_qf only (same, after)
+              ]
+          ])
+        | inr old ↦ let whole = kept.1 other its old.1 in (whole.0, λ later more also above. elim (put_which later more also) [
+            inl same ↦ elim (clear other its old.1) [
+                inl before ↦ grind_qf only (same, before)
+                | inr after ↦ absurd (grind_qf only (same, above, after, ordered))
+              ]
+            | inr more_old ↦ whole.1 later more more_old.1 above
+          ])
+      ], λ other its found. elim (put_which other its found) [
+        inl same ↦ grind_qf only (same, fits)
+        | inr old ↦ kept.2 other its old.1
+      ])
+
+    pub put_puts : (key : ℕ) → at new key ≡ cond (within first last key) (some value) (at runs key)
+    put_puts key = by_bool (within first last key)
+        (λ inside. grind_qf only (inside, at_has new first (last, value) key put_keeps put_has inside))
+        (λ outside.
+          let same = at_same new runs key put_keeps kept
+            (λ other its inside found. elim (put_which other its found) [
+                inl new_one ↦ absurd (grind_qf only (new_one, inside, outside))
+                | inr old ↦ old.1
+              ])
+            (λ other its inside found. put_stays other its
+              (λ same. elim (clear other its found) [
+                  inl before ↦ grind_qf only (same, before, (kept.1 other its found).0)
+                  | inr after ↦ grind_qf only (same, after, ordered)
+                ]) found) in
+          grind_qf only (same, outside))
+
+    pub put_non_adjacent : (eq : V → V → Bool)
+        → NonAdjacent eq runs
+        → NoneBefore eq runs first value
+        → NoneAfter eq runs last value
+        → NonAdjacent eq new
+    put_non_adjacent eq apart before after one run later other has also touches = elim (put_which one run has) [
+        inl same ↦ elim (put_which later other also) [
+            inl again ↦ absurd (grind_qf only (same, again, touches, ordered))
+            | inr old ↦ grind_qf only (same, after later other old.1, touches)
+          ]
+        | inr old ↦ elim (put_which later other also) [
+            inl same ↦ grind_qf only (same, before one run old.1, touches)
+            | inr more_old ↦ apart one run later other old.1 more_old.1 touches
+          ]
+      ]
+
+  -- ---- Joining a run with those that it touches
+
+  mod _ (eq : V → V → Bool) (laws : IsEquivalence eq) (runs : Runs V) (first : ℕ) (run : ℕ × V) (kept : Kept runs)
+      (apart : NonAdjacent eq runs) (has : Has runs first run)
+      (new : Runs V) (sorted : Sorted new) (is : new ≡ altered (nat_cmp first) none none runs) (value : V) where
+    cuts : IsCut first run.0 runs new
+    cuts = cut_cuts runs first run kept has new sorted is
+
+    fewer : Fewer new runs
+    fewer = cut_fewer runs first run kept has new sorted is
+
+    pub joined_before : (next : ℕ) → run.0 + 1 ≡ next → eq run.1 value ≡ true → JoinsBefore eq runs new next value first
+    joined_before next touches same = record {
+      below = grind_qf only (touches, (kept.1 first run has).0);
+      fewer = fewer;
+      cuts = λ key. grind_qf only (cuts key, touches);
+      equal = λ key low high.
+          grind_qf only (at_has runs first run key kept has (grind_qf only (low, high, touches)), same, laws.symm run.1 value);
+      apart = λ other its found ends. grind_qf only (apart other its first run (fewer other its found) has ends,
+          laws.congr run.1 value its.1 same, laws.symm run.1 its.1, laws.symm its.1 value);
+    }
+
+    pub joined_after : (last : ℕ) → last + 1 ≡ first → eq run.1 value ≡ true → JoinsAfter eq runs new last value run.0
+    joined_after last touches same = record {
+      above = grind_qf only (touches, (kept.1 first run has).0);
+      fewer = fewer;
+      cuts = λ key. grind_qf only (cuts key, touches);
+      equal = λ key low high.
+          grind_qf only (at_has runs first run key kept has (grind_qf only (low, high, touches)), same, laws.symm run.1 value);
+      apart = λ other its found starts. grind_qf only (apart first run other its has (fewer other its found) starts,
+          laws.congr run.1 value its.1 same);
+    }
+
+  -- All that `insert` does, where each map comes from the one before it.
+  mod _ (eq : V → V → Bool) (laws : IsEquivalence eq) (old carved left right : Runs V) (first last start end : ℕ)
+      (value : V) (ordered : first ≤ last) (cut : IsCut first last old carved)
+      (before : JoinsBefore eq carved left first value start) (after : JoinsAfter eq left right last value end) where
+    pub joins_clear : (key : ℕ) → within start end key ≡ true → at right key ≡ none
+    joins_clear key inside =
+        let cases : (key < first) ⊎ ((last < key) ⊎ ((first ≤ key) × (key ≤ last))) = omega in
+        elim cases [
+          inl low ↦ grind_qf only (low, inside, before.cuts key, after.cuts key)
+          | inr (inl high) ↦ grind_qf only (high, inside, after.cuts key)
+          | inr (inr middle) ↦ grind_qf only (middle, cut key, before.cuts key, after.cuts key)
+        ]
+
+    pub joins_before : NoneBefore eq right start value
+    joins_before other its found = before.apart other its (after.fewer other its found)
+
+    pub joins_ordered : start ≤ end
+    joins_ordered = omega only (ordered, before.below, after.above)
+
+    pub joins_same : (new : Runs V)
+        → ((key : ℕ) → at new key ≡ cond (within start end key) (some value) (at right key))
+        → (key : ℕ)
+        → Same eq (at new key) (cond (within first last key) (some value) (at old key))
+    joins_same new puts key =
+        let cases : (key < start) ⊎ ((end < key) ⊎ (((start ≤ key) × (key < first))
+          ⊎ (((last < key) × (key ≤ end)) ⊎ ((first ≤ key) × (key ≤ last))))) = omega in
+        let same : (one other : Option V) → one ≡ other → Same eq one other = λ one other e.
+          subst (Same eq one) e (elim one as (λ (it : Option V). Same eq it it) [ none ↦ record {} | some it ↦ laws.refl it ]) in
+        let puts = puts key in
+        let cut = cut key in
+        let cut_before = before.cuts key in
+        let cut_after = after.cuts key in
+        let bounds : (first ≤ last) × (start ≤ first) × (last ≤ end) = (ordered, before.below, after.above) in
+        elim cases [
+          inl low ↦ same _ _ (grind_qf only (low, puts, cut, cut_before, cut_after, bounds))
+          | inr (inl high) ↦ same _ _ (grind_qf only (high, puts, cut, cut_before, cut_after, bounds))
+          | inr (inr (inl left_part)) ↦
+              let is : at new key ≡ some value = grind_qf only (left_part, puts, bounds) in
+              let was : cond (within first last key) (some value) (at old key) ≡ at carved key =
+                grind_qf only (left_part, cut) in
+              subst (Same eq (at new key)) (sym was) (subst (λ (it : Option V). Same eq it (at carved key)) (sym is)
+                (before.equal key left_part.0 left_part.1))
+          | inr (inr (inr (inl right_part))) ↦
+              let is : at new key ≡ some value = grind_qf only (right_part, puts, bounds) in
+              let was : cond (within first last key) (some value) (at old key) ≡ at left key =
+                grind_qf only (right_part, cut, cut_before, bounds) in
+              subst (Same eq (at new key)) (sym was) (subst (λ (it : Option V). Same eq it (at left key)) (sym is)
+                (after.equal key right_part.0 right_part.1))
+          | inr (inr (inr (inr middle))) ↦ same _ _ (grind_qf only (middle, puts, bounds))
+        ]

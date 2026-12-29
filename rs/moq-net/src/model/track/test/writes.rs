@@ -103,10 +103,7 @@ fn a_refused_end_reclaims_its_group_at_once() {
 	let mut group = producer.create_empty(group::Info { start: 10 }).unwrap();
 	group.put_at(30, "x");
 	assert!(producer.state.read().data.lookup.contains_key(&10));
-	assert!(matches!(
-		group.finish_at(20),
-		Err(Error::Stream(StreamError::TimestampMismatch))
-	));
+	assert!(matches!(group.finish_at(20), Err(Error::Timestamp(_))));
 	assert!(
 		!producer.state.read().data.lookup.contains_key(&10),
 		"reclaimed at once"
@@ -225,21 +222,15 @@ fn rescale_matches_the_track_timeline() {
 	assert_eq!(half, Timestamp::from_millis(1).unwrap());
 	assert!(matches!(
 		timed.rescale(Timestamp::unscaled(2)),
-		Err(Error::Stream(StreamError::TimestampMismatch))
+		Err(Error::Timestamp(_))
 	));
 	// (2^61-1) seconds overflows conversion to the milli-scale track.
 	let huge = Timestamp::from_secs((1 << 61) - 1).unwrap();
-	assert!(matches!(
-		timed.rescale(huge),
-		Err(Error::Stream(StreamError::TimestampMismatch))
-	));
+	assert!(matches!(timed.rescale(huge), Err(Error::Timestamp(_))));
 
 	let untimed = Info::default();
 	assert_eq!(untimed.rescale(Timestamp::unscaled(2)).unwrap(), Timestamp::unscaled(2));
-	assert!(matches!(
-		untimed.rescale(ms),
-		Err(Error::Stream(StreamError::TimestampMismatch))
-	));
+	assert!(matches!(untimed.rescale(ms), Err(Error::Timestamp(_))));
 }
 
 #[test]

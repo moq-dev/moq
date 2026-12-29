@@ -926,6 +926,29 @@ test("a live read of a released track asks the handler anew, while a bounded one
 	requests.close();
 });
 
+// A live join a relay already placed names the groups it reads, so one ending below where a released track
+// was cut is answered from what was kept, and ends cleanly, rather than asking the handler for the track anew.
+// Mirrors the Rust `a_placed_join_below_a_kept_track_s_end_ends_cleanly`.
+test("a placed join below a released track's cut reads what was kept", async () => {
+	const broadcast = new BroadcastProducer();
+	const pulled = wireOf(broadcast).requested();
+	const track = defined(broadcast.createTrack("video", { maxAge: null }));
+	const requests = track.requests();
+	for (const key of [0n, 8n]) hooks.createEmpty(track, key).finish();
+	track.close();
+
+	const live = { live: { min: null, max: Duration.ZERO } };
+	const read = broadcast.track("video").subscribe({
+		ranges: [{ start: live, end: 8n }],
+		placed: new Map([[0, 8n]]),
+	});
+	expect(await Promise.race([pulled, yieldNow().then(() => "none")])).toBe("none");
+	expect((await read.recvGroup())?.start).toBe(8n);
+	expect(await read.recvGroup()).toBeUndefined();
+	requests.close();
+	broadcast.close();
+});
+
 test("creating a track replaces one kept for its history", async () => {
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { maxAge: null }));

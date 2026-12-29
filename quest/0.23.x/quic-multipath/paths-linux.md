@@ -13,14 +13,15 @@ configured to open an extra path refuses to start.
 
 ## Plan
 
-Decisions are in the [epic](/quest/0.23/quic-multipath/README.md): mechanism
-here and policy in the application, Linux first, opt-in on both ends.
+The [0.23 multipath plan](https://github.com/moq-dev/moq/blob/6dc47d203b5d1cfecfa1ef238392960abd967406/quest/0.23/quic-multipath/README.md#plan)
+gives the driver control over paths and leaves interface selection to the
+application. Both ends opt in, and Linux opens extra paths first.
 
 Recommended:
 
 - One socket, with the egress interface chosen per packet through the
-  interface index in `IP_PKTINFO` and `IPV6_PKTINFO`, which `kuic_sock::udp`
-  already encodes as zero. It keeps the relay's one socket, which its
+  interface index in `IP_PKTINFO` and `IPV6_PKTINFO`, set through
+  `kuic_sock::udp::Transmit::interface_index`. It keeps the relay's one socket, which its
   cluster dials already share, and needs no
   privilege, where `SO_BINDTODEVICE` needs one. Confirm the kernel honors
   it for the routing lookup before building on it.
@@ -36,10 +37,10 @@ Recommended:
   `Conn<One>` connections keep using it while `Conn<Many>` suppresses it per
   connection.
 - The session handle follows the path lifecycle enum from the
-  [path API quest](/quest/0.23/quic-multipath/path-api.md), and per-path stats
+  [path API](https://github.com/moq-dev/moq/pull/14764), and per-path stats
   join the session's stats beside the totals.
-- Every path reaches the relay that holds the connection, as the epic's
-  Plan lays out. An extra path goes to the address the handshake reached,
+- Every path reaches the relay that holds the connection.
+  An extra path goes to the address the handshake reached,
   never to a fresh DNS answer. An interface of the other address family
   gets a path only to the relay's `preferred_address` of that family
   (`listen.preferred_v4`, `listen.preferred_v6`); with none advertised it
@@ -80,14 +81,10 @@ alone, as what a deployment pays.
 Public API: strictly semver-additive in `moq-tokio`, `moq-relay`'s config, and
 `moq`'s flags (`kuic_sock::udp::Transmit`'s `interface_index: Option<u32>` and
 `#[non_exhaustive]` break moved into
-[path-api](/quest/0.23/quic-multipath/path-api.md) on 2026-12-28 so this Linux
+[path-api](https://github.com/moq-dev/moq/pull/14764) on 2026-12-28 so this Linux
 driver quest lands cleanly in `0.23.x`).
 Wire: none beyond the protocol quest's.
 
 ## Hosts
 
 - linux - interface selection and the namespace tests are Linux-only
-
-## Required
-
-- [kuic opens multipath to its users](/quest/0.23/quic-multipath/path-api.md) - the path API the driver exposes, after [failover](https://github.com/moq-dev/moq/pull/11395) built it crate-private

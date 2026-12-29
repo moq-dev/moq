@@ -1,0 +1,32 @@
+-- What a `BTreeMap`'s range with one end finds first.
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering
+from Rattle.std.specs.Collections.BTree use lookup
+from std.List use List
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+mod _ {K V : Type 0} (cmp : K → K → Ordering) (key : K) (map : List (K × V)) where
+  -- The entry with the largest key that isn't above this one, if there is one.
+  abbrev pub IsAtOrBefore : Option (K × V) → Type 0
+  IsAtOrBefore none = (k : K) (v : V) → lookup (cmp k) map ≡ some v → cmp key k ≡ Less
+  IsAtOrBefore (some it) =
+      (lookup (cmp it.0) map ≡ some it.1)
+      × (cmp key it.0 ≢ Less)
+      × ((k : K) (v : V) → lookup (cmp k) map ≡ some v → cmp it.0 k ≡ Less → cmp key k ≡ Less)
+
+  -- The entry with the largest key below this one, if there is one.
+  abbrev pub IsBefore : Option (K × V) → Type 0
+  IsBefore none = (k : K) (v : V) → lookup (cmp k) map ≡ some v → cmp key k ≢ Greater
+  IsBefore (some it) =
+      (lookup (cmp it.0) map ≡ some it.1)
+      × (cmp key it.0 ≡ Greater)
+      × ((k : K) (v : V) → lookup (cmp k) map ≡ some v → cmp it.0 k ≡ Less → cmp key k ≢ Greater)
+
+  -- The entry with the smallest key that isn't below this one, if there is one.
+  abbrev pub IsAtOrAfter : Option (K × V) → Type 0
+  IsAtOrAfter none = (k : K) (v : V) → lookup (cmp k) map ≡ some v → cmp key k ≡ Greater
+  IsAtOrAfter (some it) =
+      (lookup (cmp it.0) map ≡ some it.1)
+      × (cmp key it.0 ≢ Greater)
+      × ((k : K) (v : V) → lookup (cmp k) map ≡ some v → cmp it.0 k ≡ Greater → cmp key k ≡ Greater)

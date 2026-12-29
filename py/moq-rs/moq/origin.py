@@ -149,9 +149,10 @@ class BroadcastRequest:
 class Route:
     """An exact route on an origin, owning one broadcast.
 
-    Hold it for as long as the route should stay advertised: dropping or cancelling it
-    retracts it, as does closing its broadcast. A broadcast handle alone does not keep it
-    announced. Usable as an async context manager that cancels the route on exit.
+    It stays advertised while any handle publishing on its broadcast is held: the route, the
+    broadcast, its catalog, or any track producer or request handler. :meth:`cancel` retracts it
+    at once, :meth:`BroadcastProducer.close` ends both, and dropping the last of those handles
+    does too. Usable as an async context manager that cancels the route on exit.
     """
 
     def __init__(self, inner: MoqRoute) -> None:
@@ -211,8 +212,8 @@ class Route:
         self._inner.set_auth(None if credential is None else credential._inner)
 
     def cancel(self) -> None:
-        """Retract the route and release it now. Its broadcast lives on until
-        :meth:`BroadcastProducer.close`."""
+        """Retract the route now, however many handles still publish on its broadcast, which lives
+        on unannounced until :meth:`BroadcastProducer.close`."""
         self._inner.cancel()
 
 
@@ -371,8 +372,8 @@ class OriginProducer:
         hidden to fill the catalog first. ``cost`` prices it: lower wins. The route serves a
         fresh identity by default. A publisher continuing the same group starts passes a
         ``StableIdentity`` and raises its epoch on each restart.
-        Hold the route: dropping or cancelling it retracts it, and
-        :meth:`BroadcastProducer.close` ends both.
+        It stays announced while any handle publishing on its broadcast is held, until
+        :meth:`Route.cancel` retracts it or :meth:`BroadcastProducer.close` ends both.
         """
         return Route(self._inner.route(path, MoqRouteOptions(hidden=hidden, cost=cost, identity=identity)))
 

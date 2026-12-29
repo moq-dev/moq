@@ -298,6 +298,11 @@ impl<S: Session> Plane<S> {
 		};
 		// The router ranks routes; a peer's claims are ranked as they arrive.
 		let priority = link.peer.map_or(self.priority, |peer| self.priority.min(peer.priority));
+		// A client is told of each claim apart; a relay only once both ends offered to say it.
+		let reach = match peer {
+			Some(_) => service.signals_reach() && link.peer.is_some_and(|peer| peer.reach.contains(&service)),
+			None => true,
+		};
 		let port = relay::Port {
 			cost: link.peer.map_or(1, |peer| peer.cost),
 			priority,
@@ -305,6 +310,7 @@ impl<S: Session> Plane<S> {
 			upstream: attach.upstream || self.node.is_none(),
 			local: attach.local,
 			view_local: attach.view_local,
+			reach,
 			role,
 		};
 		let mut stream = attach.node.connect(self.tag, port)?.with_clock(link.clock.clone());

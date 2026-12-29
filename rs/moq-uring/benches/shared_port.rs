@@ -73,13 +73,8 @@ mod linux {
 	/// Answer every datagram with itself until the workers release the port.
 	async fn answer(webrtc: WebRtc) {
 		while let Some(datagram) = webrtc.recv().await {
-			let transmit = Transmit {
-				destination: datagram.remote,
-				ecn: None,
-				contents: &datagram.data,
-				segment_size: None,
-				src_ip: datagram.local,
-			};
+			let mut transmit = Transmit::new(datagram.remote, &datagram.data);
+			transmit.src_ip = datagram.local;
 			webrtc.send(&transmit).await.expect("answer");
 		}
 	}
@@ -169,13 +164,7 @@ mod linux {
 			let webrtc = burst.webrtc.clone();
 			burst.runtime.spawn(async move {
 				for _ in 0..BURST {
-					let transmit = Transmit {
-						destination,
-						ecn: None,
-						contents: &RTP,
-						segment_size: None,
-						src_ip: None,
-					};
+					let transmit = Transmit::new(destination, &RTP);
 					webrtc.send(&transmit).await.expect("send");
 				}
 			})

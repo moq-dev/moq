@@ -13,10 +13,10 @@ import dev.moq.Range
 import dev.moq.RouteOptions
 import dev.moq.Server
 import dev.moq.ServerConfig
-import dev.moq.ServerTls
 import dev.moq.Subscription
 import dev.moq.Timestamp
 import dev.moq.TrackInfo
+import dev.moq.accept
 import dev.moq.media.CatalogConsumer
 import dev.moq.media.CatalogProducer
 import dev.moq.unscaled
@@ -54,7 +54,7 @@ class SdkTest {
         Server.listen(
                 ServerConfig(
                     bind = "127.0.0.1:0",
-                    tls = ServerTls(generate = listOf("localhost")),
+                    tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")),
                     publish = origin,
                 )
             )
@@ -73,7 +73,7 @@ class SdkTest {
                             "https://${server.localAddr}",
                             ClientConfig(
                                 bind = "127.0.0.1:0",
-                                tls = ClientTls(insecure = true),
+                                tls = ClientTls(uniffi.moq.MoqClientTrust.Insecure),
                                 once = true,
                             ),
                         )

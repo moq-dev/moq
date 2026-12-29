@@ -14,7 +14,7 @@ export class Connection {
 	announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
 	answered(): Promise<void>;
 	readonly auth: Getter<Auth.Handle | undefined>;
-	static readonly certificateHash: (cert: BufferSource | string) => Promise<Uint8Array<ArrayBuffer>>;
+	static readonly certificateHash: (cert: ArrayBuffer | ArrayBufferView<ArrayBuffer> | string) => Promise<Uint8Array<ArrayBuffer>>;
 	static readonly checkVersions: (versions: readonly string[]) => string[];
 	close(abort?: Error): void;
 	get closed(): GetPromise<Error | null>;
@@ -27,6 +27,7 @@ export class Connection {
 	readonly liveness: Getter<Connection.Liveness | undefined>;
 	readonly origin: Getter<Origin.Table | undefined>;
 	readonly probe: Getter<Connection.Probe | undefined>;
+	redial(): void;
 	retry(): void;
 	readonly sample: Getter<Connection.Sample | undefined>;
 	stats(): Promise<Connection.Stats | undefined>;

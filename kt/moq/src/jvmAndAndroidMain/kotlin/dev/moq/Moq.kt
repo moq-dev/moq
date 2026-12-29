@@ -24,7 +24,8 @@ internal constructor(
      * Create a route at exactly [path], owning a new broadcast to fill.
      *
      * Visible at once unless [options] is `hidden`: then fill `broadcast()` and advertise it with
-     * `announce()`. Hold the route while it should stay announced: closing it retracts it, and the
+     * `announce()`. It stays announced while any handle publishing on its broadcast is open:
+     * [Route]'s `close()` only releases that handle, its `cancel()` retracts it at once, and the
      * broadcast's `end()` ends both.
      */
     fun route(path: String, options: RouteOptions = RouteOptions()): Route =
@@ -150,9 +151,8 @@ internal constructor(
          * tuning, reconnect pacing, and origins; every field has a default. A value the native side
          * cannot use throws `MoqException.Config`.
          *
-         * With neither [ClientConfig.publish] nor [ClientConfig.consume] set, both sides share one
-         * origin, so a broadcast announced on this connection is discoverable via its own
-         * [announced] (loopback). Wiring either side opts out and isolates the two directions.
+         * With neither [ClientConfig.publish] nor [ClientConfig.consume] set, publishing and
+         * consuming use isolated origins. Pass the same origin on both sides to opt into sharing.
          */
         suspend fun connect(url: String, config: ClientConfig = ClientConfig()): Moq =
             // The session owns its reconnects once established, so the client is released as

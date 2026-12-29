@@ -2,15 +2,17 @@
 	<img height="128px" src="https://raw.githubusercontent.com/moq-dev/moq/main/.github/logo.svg" alt="Media over QUIC">
 </p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
+[![Documentation](https://docs.rs/moq-gst/badge.svg)](https://docs.rs/moq-gst)
+[![Crates.io](https://img.shields.io/crates/v/moq-gst.svg)](https://crates.io/crates/moq-gst)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
 
 # moq-gst
 
-A [GStreamer](https://gstreamer.freedesktop.org/) plugin for [Media over QUIC](https://moq.dev), exposing `moqsink` (and friends) as native GStreamer elements.
+A [GStreamer](https://gstreamer.freedesktop.org/) plugin for [Media over QUIC](https://moq.dev), exposing `moqsink` and `moqsrc` as native GStreamer elements.
 
-Uses [hang](https://github.com/moq-dev/moq/tree/main/rs/hang), [moq-mux](https://github.com/moq-dev/moq/tree/main/rs/moq-mux), and [moq-tokio](https://github.com/moq-dev/moq/tree/main/rs/moq-tokio) under the hood, so it can publish CMAF/fMP4 produced by any GStreamer pipeline directly to a MoQ relay.
+Uses [hang](https://github.com/moq-dev/moq/tree/main/rs/hang), [moq-mux](https://github.com/moq-dev/moq/tree/main/rs/moq-mux), and [moq-tokio](https://github.com/moq-dev/moq/tree/main/rs/moq-tokio) under the hood. `moqsink` publishes elementary audio and video streams (H.264, H.265, AV1, VP8, VP9, AAC, MP3, Opus) in `Legacy` or `LOC` containers, plus subtitles and raw data tracks; `moqsrc` subscribes to audio and video renditions.
 
-This crate is not published to crates.io. Pre-built binaries are attached to GitHub releases (see below) or you can build from source.
+Pre-built plugin binaries are available via apt, dnf, Homebrew, Nix, and [GitHub releases](https://github.com/moq-dev/moq/releases?q=moq-gst), or you can build from source. Full element properties and caps documentation lives at [doc.moq.dev/bin/gstreamer](https://doc.moq.dev/bin/gstreamer).
 
 ## Install
 

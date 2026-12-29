@@ -19,13 +19,13 @@ const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 30);
 #[ignore = "real sockets and BBR3 capacity cycles; run nightly by `just rs rung-disable`"]
 async fn shaped_uplink_disables_and_resumes() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-	let addr = server.listen().await.unwrap().parse().unwrap();
+	let addr = server.local_addr().parse().unwrap();
 	let mut setup = moq_shaper::Preset::load("cellular-step")
 		.unwrap()
 		.setup("127.0.0.1:0".parse().unwrap(), addr);
@@ -45,20 +45,23 @@ async fn shaped_uplink_disables_and_resumes() {
 	let client = MoqClient::new(MoqClientConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: insecure_tls(),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		quic: MoqQuicConfig {
 			congestion_control: Some(MoqCongestionControl::bbr()),
 			..Default::default()
 		},
-		websocket: MoqWebSocketConfig {
-			enabled: Some(false),
-			..Default::default()
-		},
+		websocket: MoqWebSocketConfig::Disabled,
 		..Default::default()
 	})
 	.unwrap();
 	let (publisher, receiver) = tokio::join!(client.connect(format!("https://{}/", shaper.addr())), async {
-		server.accept().await.unwrap().unwrap().accept(None, None).await
+		server
+			.accept()
+			.await
+			.unwrap()
+			.unwrap()
+			.accept(MoqSessionOrigins::default())
+			.await
 	});
 	let publisher = publisher.unwrap();
 	let receiver = receiver.unwrap();

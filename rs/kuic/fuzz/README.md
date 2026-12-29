@@ -102,7 +102,7 @@ as the root workspace pins them, as `just rs fuzz` does.
   run skips the TLS handshake and a corrupted or injected packet decrypts and reaches
   the frame layer. Since such a packet can carry valid STREAM and DATAGRAM frames, the
   content checks skip the streams and datagrams it carried; the read order check and
-  "does not panic" still cover them. `Plaintext` is only reachable through the `fuzz`
+  "does not panic" still cover them. `Plaintext` is only reachable through the `_fuzz`
   feature, which the benches also enable, so it never ships in a normal build.
 
 - `endpoint` hands a server endpoint a datagram from an unknown client, accepting the

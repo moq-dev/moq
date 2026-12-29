@@ -1,0 +1,726 @@
+-- What a lookup finds that passes each skip, begins at a path and stops at a limit, by the same scan.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Except ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.crate.declarations use str-RefStr-Value
+from Rattle.core.specs.Lemmas.Traits.Cmp use
+    at_most_trans, equals_itself, flipped, less_of_at_most, less_then_at_most, text_total
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_cmp
+from Rattle.core.specs.Sequences.Slice.Bound use Bound, Included, Unbounded
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, is_eq, is_gt, list_cmp, nat_cmp, text_eq
+use Rattle.kixel_route.crate.needs as needs
+from Rattle.kixel_net.specs.Lemmas.Paths use text_is, under_whole
+from Rattle.kixel_net.specs.Path use floor, starts, text_cmp, under
+from Rattle.kixel_route.crate.proofs.Prefix use
+    Order, Rest, asked, asks-path, at-later, climbs, climbs-on, ended, in-asked, missed-starts, not-first, nows-push, starts-late,
+    starts-under, taken-starts, under-starts, whole-list
+from Rattle.kixel_route.crate.proofs.Scans use
+    covered-is, entry_of, in-skips, lookup-at, open-is, reshaped-covered, reshaped-open, reshaped-shut, shut-is
+from Rattle.kixel_net.types use path-Path as Path
+from Rattle.kixel_route.specs.Prefix use
+    At, Beyond, Climbs, Ends, any_covers, is_in, is_past, is_skipped, is_text, nows, scan_at, scan_below, scan_except, scan_from,
+    start_by, start_from
+from Rattle.paths.specs use ends
+from Rattle.std.contracts use
+    collections-btree_map-BTreeMap-kept_invariants-Hidden, collections-btree_map-BTreeMap-read-Hidden,
+    collections-btree_set-BTreeSet-kept_invariants-Hidden, collections-btree_set-BTreeSet-read-Hidden,
+    shared-ArcStr-read-Hidden
+from Rattle.std.specs.Collections.BTree use Each, lookup_key
+from Rattle.std.specs.Collections.KeyRanges use at_key, below, in_range, tie_as
+from RattleGenerated.Prelude use None, Option, Some, inl, inr
+from RattleOwnership.References use RefValue
+from native.List use drop, length, lengths, take, take-append-drop
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ---- Past what a skip has below it
+
+mod _ {V : Type 0} where
+  -- Of what is below a path, what isn't skipped.
+  abbrev unskipped : (above : List ℕ) (skips : List (Path × Unit {0})) → List (Path × V) → List (Path × V)
+  unskipped _ _ [] = []
+  unskipped above skips (first ∷ rest) =
+      cond (is_skipped above skips first.0.text) (unskipped above skips rest) (first ∷ unskipped above skips rest)
+
+  except-of : (above : List ℕ) (skips : List (Path × Unit {0})) (list : List (Path × V))
+      → scan_except above skips list ≡ unskipped above skips (scan_below above list)
+  except-of above skips [] = refl
+  except-of above skips (first ∷ rest) =
+      by (under above first.0.text) (is_skipped above skips first.0.text) refl refl (except-of above skips rest)
+    where
+      by : (a b : Bool) → under above first.0.text ≡ a → is_skipped above skips first.0.text ≡ b
+          → scan_except above skips rest ≡ unskipped above skips (scan_below above rest)
+          → scan_except above skips (first ∷ rest) ≡ unskipped above skips (scan_below above (first ∷ rest))
+      by true true one two more = grind only (one, two, more)
+      by true false one two more = grind only (one, two, more)
+      by false _ one two more = grind only (one, two, more)
+
+  asked-ends : (text : List ℕ) (start : RefValue Path) (list : List (Path × V)) → Ends list (asked text start list)
+  asked-ends [] start list =
+      let n = length (below (tie_as Greater (Order start.now)) list) in
+      (take n list, sym (take-append-drop n list) ∙ ap (λ it. take n list ++ drop n it) (sym (whole-list list)))
+  asked-ends (x ∷ text) start list =
+      let n = length (below (tie_as Less (Order start.now)) list) in
+      (take n list, sym (take-append-drop n list) ∙ ap (λ it. take n list ++ drop n it) (sym (whole-list list)))
+
+  -- What the loop keeps of the entries that are left.
+  abbrev Left : (above : List ℕ) (skips : List (Path × Unit {0})) (list part : List (Path × V)) → Type 0
+  Left above skips list part =
+      (scan_except above skips part ≡ scan_except above skips list) × Climbs part × Beyond above part × Ends list part
+
+  -- What a range from a ceiling holds.
+  abbrev after-ceiling : Path → List (Path × V) → List (Path × V)
+  after-ceiling ceiling list = drop (length (below (tie_as Less (Order ceiling)) list)) list
+
+  passes : (ceiling : Path) (front list : List (Path × V))
+      → Each (λ (it : Path × V). text_cmp ceiling.text it.0.text ≡ Greater) front
+      → after-ceiling ceiling (front ++ list) ≡ after-ceiling ceiling list
+  passes ceiling [] list low = refl
+  passes ceiling (first ∷ front) list low = grind (low.0, passes ceiling front list low.1)
+
+  each-middle : {P : Path × V → Type 0} (front : List (Path × V)) (it : Path × V) (rest : List (Path × V))
+      → Each P (front ++ it ∷ rest) → P it
+  each-middle [] it rest all = all.0
+  each-middle (first ∷ front) it rest all = each-middle front it rest all.1
+
+  below-ceiling : (top middle low : List ℕ) → text_cmp top middle ≡ Greater → text_cmp low middle ≡ Less
+      → text_cmp top low ≡ Greater
+  below-ceiling top middle low one two =
+      flipped text_total {x = low} {y = top}
+        (less_of_at_most text_total low middle top (λ is. grind only (two, is)) (flipped text_total {x = top} {y = middle} one))
+
+  front-low : (ceiling : Path) (front : List (Path × V)) (it : Path × V) (rest : List (Path × V))
+      → Climbs (front ++ it ∷ rest) → text_cmp ceiling.text it.0.text ≡ Greater
+      → Each (λ (it : Path × V). text_cmp ceiling.text it.0.text ≡ Greater) front
+  front-low ceiling [] it rest up low = tt
+  front-low ceiling (first ∷ front) it rest up low =
+      (below-ceiling ceiling.text it.0.text first.0.text low (each-middle front it rest up.0),
+       front-low ceiling front it rest up.1 low)
+
+  middle-climbs : (front list : List (Path × V)) → Climbs (front ++ list) → Climbs list
+  middle-climbs [] list up = up
+  middle-climbs (first ∷ front) list up = middle-climbs front list up.1
+
+under-ceiling : (skip first : List ℕ) → starts (skip ++ [ 47 ]) first ≡ true → text_cmp (skip ++ [ 48 ]) first ≡ Greater
+under-ceiling [] [] on = absurd (grind only on)
+under-ceiling [] (x ∷ first) on = grind
+under-ceiling (x ∷ skip) [] on = absurd (grind only on)
+under-ceiling (x ∷ skip) (y ∷ first) on = grind (under-ceiling skip first)
+
+-- What sorts between something below a path and that path's ceiling lies below it too.
+starts-up-to : (skip first it : List ℕ) → starts (skip ++ [ 47 ]) first ≡ true → text_cmp first it ≡ Less
+    → text_cmp (skip ++ [ 48 ]) it ≡ Greater → starts (skip ++ [ 47 ]) it ≡ true
+starts-up-to skip [] it on up low = absurd (no-start skip on)
+  where
+    no-start : (skip : List ℕ) → starts (skip ++ [ 47 ]) [] ≡ true → ⊥
+    no-start [] on = grind only on
+    no-start (x ∷ skip) on = grind only on
+starts-up-to skip (x ∷ first) [] on up low = absurd (grind only up)
+starts-up-to [] (x ∷ first) (y ∷ it) on up low = by (nat_cmp x y) refl (nat_cmp 48 y) refl
+  where
+    by : (a : Ordering) → nat_cmp x y ≡ a → (b : Ordering) → nat_cmp 48 y ≡ b → starts [ 47 ] (y ∷ it) ≡ true
+    by a one b two = grind
+starts-up-to (s ∷ skip) (x ∷ first) (y ∷ it) on up low = grind (starts-up-to skip first it)
+
+mod _ {V : Type 0} (above skip : List ℕ) (skips : List (Path × Unit {0}))
+    (inside : (text : List ℕ) → starts (skip ++ [ 47 ]) text ≡ true → is_skipped above skips text ≡ true)
+    (ceiling : Path) (is : ceiling.text ≡ skip ++ [ 48 ]) where
+  -- Everything after `first` that sorts before the ceiling is skipped.
+  jump-rest : (first : List ℕ) → starts (skip ++ [ 47 ]) first ≡ true → (list : List (Path × V)) → Climbs list
+      → Each (λ (it : Path × V). text_cmp first it.0.text ≡ Less) list → Beyond above list
+      → Left above skips list (after-ceiling ceiling list) × (length (after-ceiling ceiling list) ≤ length list)
+  jump-rest first on [] up more at = ((refl, tt, tt, ([], refl)), omega)
+  jump-rest first on (it ∷ rest) up more at =
+      by (jump-rest first on rest up.1 more.1 at.1) (text_cmp ceiling.text it.0.text) refl
+    where
+      Goal : Type 0
+      Goal = Left above skips (it ∷ rest) (after-ceiling ceiling (it ∷ rest))
+          × (length (after-ceiling ceiling (it ∷ rest)) ≤ length (it ∷ rest))
+      whole : after-ceiling ceiling (it ∷ rest) ≡ it ∷ rest
+          → Left above skips (it ∷ rest) (after-ceiling ceiling (it ∷ rest))
+            × (length (after-ceiling ceiling (it ∷ rest)) ≤ length (it ∷ rest))
+      whole same = subst⁻¹ (λ part. Left above skips (it ∷ rest) part × (length part ≤ length (it ∷ rest))) same
+          ((refl, up, at, ([], refl)), omega)
+      by : Left above skips rest (after-ceiling ceiling rest) × (length (after-ceiling ceiling rest) ≤ length rest)
+          → (cmp : Ordering) → text_cmp ceiling.text it.0.text ≡ cmp
+          → Left above skips (it ∷ rest) (after-ceiling ceiling (it ∷ rest))
+            × (length (after-ceiling ceiling (it ∷ rest)) ≤ length (it ∷ rest))
+      by next Less cmp = whole (grind (cmp))
+      by next Equal cmp = whole (grind (cmp))
+      by next Greater cmp =
+          let same : after-ceiling ceiling (it ∷ rest) ≡ after-ceiling ceiling rest = grind (cmp) in
+          let low : text_cmp (skip ++ [ 48 ]) it.0.text ≡ Greater = ap (λ top. text_cmp top it.0.text) (sym is) ∙ cmp in
+          let gone = inside it.0.text (starts-up-to skip first it.0.text on more.0 low) in
+          let passed : scan_except above skips (it ∷ rest) ≡ scan_except above skips rest = grind only gone in
+          let left = next.0 in
+          let ends = left.3 in
+          subst⁻¹ (λ part. Left above skips (it ∷ rest) part × (length part ≤ length (it ∷ rest))) same
+            ((left.0 ∙ sym passed, left.1, left.2, (it ∷ ends.0, ap (λ more. it ∷ more) ends.1)), grind only (next.1, lengths))
+
+-- ---- Where a lookup begins, and how much it finds
+
+unpast : (it : Ordering) → it ≢ Greater → is_gt (Some it) ≡ false
+unpast Less at = refl
+unpast Equal at = refl
+unpast Greater at = absurd (at refl)
+
+past-is : (it : Ordering) → is_gt (Some it) ≡ true → it ≡ Greater
+past-is Less is = absurd (grind only is)
+past-is Equal is = absurd (grind only is)
+past-is Greater is = refl
+
+not-past-is : (it : Ordering) → is_gt (Some it) ≡ false → it ≢ Greater
+not-past-is it is greater = grind only (is, greater)
+
+-- What begins at or before a floor leaves nothing out below it.
+none-past : (from : Option (RefValue Path)) (above text : List ℕ) → is_past from (floor above) ≡ false
+    → under above text ≡ true → is_past from text ≡ false
+none-past None above text is low = refl
+none-past (Some from) above text is low =
+    unpast (text_cmp from.now.text text)
+      (at_most_trans text_total from.now.text (floor above) text (not-past-is (text_cmp from.now.text (floor above)) is)
+        (λ late. grind only (starts-late (floor above) text late, under-starts above text low)))
+
+mod _ {V : Type 0} where
+  pub from-none : (list : List (Path × V)) → scan_from None list ≡ list
+  from-none [] = refl
+  from-none (first ∷ rest) = ap (λ rest. first ∷ rest) (from-none rest)
+
+  pub from-append : (from : Option (RefValue Path)) (front list : List (Path × V))
+      → scan_from from (front ++ list) ≡ scan_from from front ++ scan_from from list
+  from-append from [] list = refl
+  from-append from (first ∷ front) list = by (is_past from first.0.text) refl (from-append from front list)
+    where
+      by : (it : Bool) → is_past from first.0.text ≡ it
+          → scan_from from (front ++ list) ≡ scan_from from front ++ scan_from from list
+          → scan_from from (first ∷ front ++ list) ≡ scan_from from (first ∷ front) ++ scan_from from list
+      by true is more = grind only (is, more)
+      by false is more = grind only (is, more)
+
+  -- Nothing of what is found is left out if nothing below the path is.
+  abbrev Kept_all : (from : Option (RefValue Path)) (above : List ℕ) → List (Path × V) → Type 0
+  Kept_all from above list = Each (λ (it : Path × V). under above it.0.text ≡ true → is_past from it.0.text ≡ false) list
+
+  kept-except : (from : Option (RefValue Path)) (above : List ℕ) (skips : List (Path × Unit {0})) (list : List (Path × V))
+      → Kept_all from above list → scan_from from (scan_except above skips list) ≡ scan_except above skips list
+  kept-except from above skips [] kept = refl
+  kept-except from above skips (first ∷ rest) kept =
+      by (under above first.0.text) (is_skipped above skips first.0.text) refl refl (kept-except from above skips rest kept.1)
+    where
+      by : (a b : Bool) → under above first.0.text ≡ a → is_skipped above skips first.0.text ≡ b
+          → scan_from from (scan_except above skips rest) ≡ scan_except above skips rest
+          → scan_from from (scan_except above skips (first ∷ rest)) ≡ scan_except above skips (first ∷ rest)
+      by true true one two more = grind only (one, two, more)
+      by true false one two more = grind only (one, two, more, kept.0 one)
+      by false _ one two more = grind only (one, two, more)
+
+  each-of : {P : Path × V → Type 0} → ((it : Path × V) → P it) → (list : List (Path × V)) → Each P list
+  each-of holds [] = tt
+  each-of holds (first ∷ rest) = (holds first, each-of holds rest)
+
+  pub take-all : (list : List (Path × V)) (limit : ℕ) → length list ≤ limit → take limit list ≡ list
+  take-all [] zero fits = refl
+  take-all [] (suc limit) fits = refl
+  take-all (first ∷ rest) zero fits = absurd (grind only (fits, lengths))
+  take-all (first ∷ rest) (suc limit) fits = ap (λ rest. first ∷ rest) (take-all rest limit (grind only (fits, lengths)))
+
+  pub take-after : (front list : List (Path × V)) (limit : ℕ) → length front ≤ limit
+      → take limit (front ++ list) ≡ front ++ take (limit - length front) list
+  take-after [] list zero fits = refl
+  take-after [] list (suc limit) fits =
+      let same : suc limit ≡ suc limit - 0 = omega in
+      ap (λ n. take n list) same
+  take-after (first ∷ front) list zero fits = absurd (grind only (fits, lengths))
+  take-after (first ∷ front) list (suc limit) fits =
+      let same : limit - length front ≡ suc limit - length (first ∷ front) = omega in
+      ap (λ rest. first ∷ rest) (take-after front list limit (grind only (fits, lengths)) ∙ ap (λ n. front ++ take n list) same)
+
+  pub nows-length : (found : List (RefValue Path × RefValue V)) → length (nows found) ≡ length found
+  nows-length [] = refl
+  nows-length (first ∷ rest) = ap suc (nows-length rest)
+
+  pub take-none : (list : List (Path × V)) → take 0 list ≡ []
+  take-none [] = refl
+  take-none (first ∷ rest) = refl
+
+  take-nil : (limit : ℕ) → take {A = Path × V} limit [] ≡ []
+  take-nil zero = refl
+  take-nil (suc limit) = refl
+
+  -- The entry at a path is found if the lookup begins no later.
+  from-at : (from : Option (RefValue Path)) (region : List ℕ) (list : List (Path × V))
+      → scan_from from (scan_at region list) ≡ cond (is_past from region) [] (scan_at region list)
+  from-at from region [] = by (is_past from region)
+    where
+      by : (it : Bool) → [] ≡ cond {A = List (Path × V)} it [] []
+      by true = refl
+      by false = refl
+  from-at from region (first ∷ rest) = by (is_text region first.0.text) refl (is_past from region) refl (from-at from region rest)
+    where
+      by : (at : Bool) → is_text region first.0.text ≡ at → (past : Bool) → is_past from region ≡ past
+          → scan_from from (scan_at region rest) ≡ cond (is_past from region) [] (scan_at region rest)
+          → scan_from from (scan_at region (first ∷ rest)) ≡ cond (is_past from region) [] (scan_at region (first ∷ rest))
+      by false at past is more = grind only (at, is, more)
+      by true at past is more =
+          let same : is_past from first.0.text ≡ is_past from region = ap (is_past from) (sym (text_is region first.0.text at)) in
+          at-it past is (same ∙ is)
+        where
+          at-it : (past : Bool) → is_past from region ≡ past → is_past from first.0.text ≡ past
+              → scan_from from (scan_at region (first ∷ rest)) ≡ cond (is_past from region) [] (scan_at region (first ∷ rest))
+          at-it true is here = grind only (at, is, here, more)
+          at-it false is here = grind only (at, is, here, more)
+
+  pub except-length : (above : List ℕ) (skips : List (Path × Unit {0})) (list : List (Path × V))
+      → length (scan_except above skips list) ≤ length list
+  except-length above skips [] = omega
+  except-length above skips (first ∷ rest) =
+      by (under above first.0.text && not (is_skipped above skips first.0.text)) refl (except-length above skips rest)
+    where
+      by : (it : Bool) → (under above first.0.text && not (is_skipped above skips first.0.text)) ≡ it
+          → length (scan_except above skips rest) ≤ length rest → length (scan_except above skips (first ∷ rest)) ≤ length (first ∷ rest)
+      by true is more = grind only (is, more, lengths)
+      by false is more = grind only (is, more, lengths)
+
+  -- A range that begins at a path, itself after the floor.
+  mod _ (from : RefValue Path) (above : List ℕ) (skips : List (Path × Unit {0})) (past : is_past (Some from) (floor above) ≡ true) where
+    abbrev Entered : (list part : List (Path × V)) → Type 0
+    Entered list part =
+        (scan_except above skips part ≡ scan_from (Some from) (scan_except above skips list)) × Climbs part × Beyond above part
+
+    after-start : text_cmp (floor above) from.now.text ≡ Less
+    after-start = flipped text_total {x = from.now.text} {y = floor above} (past-is (text_cmp from.now.text (floor above)) past)
+
+    entered : (list : List (Path × V)) → Climbs list → Entered list (after-ceiling from.now list)
+    entered [] up = (refl, tt, tt)
+    entered (first ∷ rest) up = by (text_cmp from.now.text first.0.text) refl (entered rest up.1)
+      where
+        later : text_cmp from.now.text first.0.text ≢ Greater → (list : List (Path × V))
+            → Each (λ (it : Path × V). text_cmp first.0.text it.0.text ≡ Less) list → Kept_all (Some from) above list
+        later at [] up = tt
+        later at (it ∷ list) up =
+            ((λ _. unpast (text_cmp from.now.text it.0.text)
+               (λ late. grind only (less_of_at_most text_total from.now.text first.0.text it.0.text at up.0, late))),
+             later at list up.1)
+        whole : text_cmp from.now.text first.0.text ≢ Greater → after-ceiling from.now (first ∷ rest) ≡ first ∷ rest
+            → Entered (first ∷ rest) (after-ceiling from.now (first ∷ rest))
+        whole at same =
+            let less = less_then_at_most text_total (floor above) from.now.text first.0.text after-start at in
+            let here : At above first.0.text = ((λ late. grind only (less, late)), λ _. not-first (floor above) first.0.text less) in
+            subst⁻¹ (Entered (first ∷ rest)) same
+              (sym (kept-except (Some from) above skips (first ∷ rest)
+                 ((λ _. unpast (text_cmp from.now.text first.0.text) at), later at rest up.0)),
+               up, (here, climbs-on above first rest here up.0))
+        by : (cmp : Ordering) → text_cmp from.now.text first.0.text ≡ cmp → Entered rest (after-ceiling from.now rest)
+            → Entered (first ∷ rest) (after-ceiling from.now (first ∷ rest))
+        by Less cmp more = whole (λ late. grind only (cmp, late)) (grind (cmp))
+        by Equal cmp more = whole (λ late. grind only (cmp, late)) (grind (cmp))
+        by Greater cmp more =
+            let same : after-ceiling from.now (first ∷ rest) ≡ after-ceiling from.now rest = grind (cmp) in
+            subst⁻¹ (Entered (first ∷ rest)) same
+              (more.0 ∙ drops (under above first.0.text && not (is_skipped above skips first.0.text)) refl, more.1, more.2)
+          where
+            drops : (it : Bool) → (under above first.0.text && not (is_skipped above skips first.0.text)) ≡ it
+                → scan_from (Some from) (scan_except above skips rest) ≡ scan_from (Some from) (scan_except above skips (first ∷ rest))
+            drops true is = grind only (is, cmp)
+            drops false is = grind only (is)
+
+  -- What the loop has at first.
+  abbrev Begun : (from : Option (RefValue Path)) (above : List ℕ) (skips : List (Path × Unit {0})) (list part : List (Path × V)) → Type 0
+  Begun from above skips list part =
+      (scan_except above skips part ≡ scan_from from (scan_except above skips list)) × Climbs part × Beyond above part × Ends list part
+
+  abbrev ranged : Bound (RefValue Path) → List (Path × V) → List (Path × V)
+  ranged start list = in_range Order list (at_key (λ (it : RefValue Path). it.now) start) Unbounded
+
+  begun : (from : Option (RefValue Path)) (above : List ℕ) (skips : List (Path × Unit {0})) (start : RefValue Path)
+      → start.now.text ≡ floor above → (list : List (Path × V)) → Climbs list
+      → Begun from above skips list (ranged (start_from from start) list)
+  begun from above skips start is list up = by from (is_past from start.now.text) refl
+    where
+      floored : (from : Option (RefValue Path)) → is_past from (floor above) ≡ false
+          → Begun from above skips list (asked start.now.text start list)
+      floored from early =
+          subst⁻¹ (λ text. Begun from above skips list (asked text start list)) is
+            (let rest = in-asked above start list is up in
+             let part = asked (floor above) start list in
+             (except-of above skips part ∙ ap (unskipped above skips) rest.0 ∙ sym (except-of above skips list)
+                ∙ sym (kept-except from above skips list (each-of (λ it low. none-past from above it.0.text early low) list)),
+              rest.1, rest.2, asked-ends (floor above) start list))
+      by : (from : Option (RefValue Path)) (it : Bool) → is_past from start.now.text ≡ it
+          → Begun from above skips list (ranged (start_from from start) list)
+      by None it past = floored None refl
+      by (Some from) false past =
+          subst⁻¹ (λ bound. Begun (Some from) above skips list (ranged bound list))
+            (ap (λ it. cond it (Included from) (start_by start.now.text start)) past)
+            (floored (Some from) (ap (is_past (Some from)) (sym is) ∙ past))
+      by (Some from) true past =
+          let n = length (below (tie_as Less (Order from.now)) list) in
+          let same : ranged (start_from (Some from) start) list ≡ after-ceiling from.now list =
+            ap (λ it. ranged (cond it (Included from) (start_by start.now.text start)) list) past ∙ ap (drop n) (whole-list list) in
+          let in_it = entered from above skips (ap (is_past (Some from)) (sym is) ∙ past) list up in
+          subst⁻¹ (Begun (Some from) above skips list) same
+            (in_it.0, in_it.1, in_it.2, (take n list, sym (take-append-drop n list)))
+
+-- ---- All below a path but what is below a skip
+
+mod _ {V : Type 0} (above : List ℕ) (skips : List (Path × Unit {0})) (map all : List (Path × V)) where
+  -- What the loop keeps, given what it found and `all` that it looks for.
+  abbrev Kept : (found part : List (Path × V)) → Type 0
+  Kept found part = (found ++ scan_except above skips part ≡ all) × Climbs part
+      × Beyond above part × Ends map part
+
+  ends-next : (first : Path × V) (rest : List (Path × V)) → Ends map (first ∷ rest) → Ends map rest
+  ends-next first rest (front, is) = (front ++ [ first ], is ∙ sym (append_assoc front [ first ] rest))
+
+  keeps-first : (found : List (Path × V)) (first : Path × V) (rest : List (Path × V)) → Kept found (first ∷ rest)
+      → under above first.0.text ≡ true → is_skipped above skips first.0.text ≡ false → Kept (found ++ [ first ]) rest
+  keeps-first found first rest now low free =
+      let taken : scan_except above skips (first ∷ rest) ≡ first ∷ scan_except above skips rest = grind only (low, free) in
+      (append_assoc found [ first ] (scan_except above skips rest) ∙ ap (λ it. found ++ it) (sym taken) ∙ now.0,
+       now.1.1, now.2.1, ends-next first rest now.3)
+
+  jumps : (skip ceiling : Path) → ceiling.text ≡ skip.text ++ [ 48 ] → Climbs map
+      → (found : List (Path × V)) (first : Path × V) (rest : List (Path × V)) → Kept found (first ∷ rest)
+      → is_in skip.text skips ≡ true → under above skip.text ≡ true → under skip.text first.0.text ≡ true
+      → Kept found (after-ceiling ceiling map) × (length (after-ceiling ceiling map) ≤ length rest)
+  jumps skip ceiling is up found first rest now has_it low on =
+      let whole = under_whole skip.text first.0.text on in
+      let on_floor : starts (skip.text ++ [ 47 ]) first.0.text ≡ true = floors skip.text low first.0.text on in
+      let inside : (text : List ℕ) → starts (skip.text ++ [ 47 ]) text ≡ true → is_skipped above skips text ≡ true =
+        λ text on. in-skips above skip.text text skips has_it low (unders skip.text whole low text on) in
+      let (front, split) = now.3 in
+      let late : text_cmp ceiling.text first.0.text ≡ Greater =
+        ap (λ top. text_cmp top first.0.text) is ∙ under-ceiling skip.text first.0.text on_floor in
+      let same : after-ceiling ceiling map ≡ after-ceiling ceiling rest =
+        ap (after-ceiling ceiling) split
+        ∙ passes ceiling front (first ∷ rest) (front-low ceiling front first rest (subst Climbs split up) late)
+        ∙ passes ceiling [ first ] rest (late, tt) in
+      let (left, fits) = jump-rest above skip.text skips inside ceiling is first.0.text on_floor rest now.1.1 now.1.0 now.2.1 in
+      let gone : scan_except above skips (first ∷ rest) ≡ scan_except above skips rest = grind only (inside first.0.text on_floor) in
+      let (more, ends_rest) = left.3 in
+      let (before, ends_map) = ends-next first rest now.3 in
+      subst⁻¹ (λ part. Kept found part × (length part ≤ length rest)) same
+        ((ap (λ it. found ++ it) (left.0 ∙ sym gone) ∙ now.0, left.1, left.2,
+          (before ++ more, ends_map ∙ ap (λ it. before ++ it) ends_rest ∙ sym (append_assoc before more (after-ceiling ceiling rest)))),
+         fits)
+    where
+      floors : (skip : List ℕ) → under above skip ≡ true → (text : List ℕ) → under skip text ≡ true
+          → starts (skip ++ [ 47 ]) text ≡ true
+      floors [] low text on = absurd (nothing above low)
+        where
+          nothing : (above : List ℕ) → under above [] ≡ true → ⊥
+          nothing [] on = grind only on
+          nothing (x ∷ above) on = grind only on
+      floors (x ∷ skip) low text on = grind only on
+      unders : (skip : List ℕ) → ends false skip ≡ false → under above skip ≡ true → (text : List ℕ) → starts (skip ++ [ 47 ]) text ≡ true
+          → under skip text ≡ true
+      unders [] whole low text on = absurd (nothing above low)
+        where
+          nothing : (above : List ℕ) → under above [] ≡ true → ⊥
+          nothing [] on = grind only on
+          nothing (x ∷ above) on = grind only on
+      unders (x ∷ skip) whole low text on = ap (λ it. not it && starts (floor (x ∷ skip)) text) whole ∙ on
+
+pub prefix-below_except_from-entries-init {𝓁} : ⦃a : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃b : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → ⦃c : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → ⦃d : collections-btree_set-BTreeSet-kept_invariants-Hidden {𝓁}⦄ → ⦃e : shared-ArcStr-read-Hidden {𝓁}⦄
+    → needs.prefix-below_except_from-entries-init-goal {𝓁}
+prefix-below_except_from-entries-init generics known =
+    let list = known.args.map.now in
+    let above = known.args.prefix.now.text in
+    let skips = known.args.skips.now in
+    let all = scan_from known.args.from (scan_except above skips list) in
+    let start : RefValue Path = record { now = known.floor-floor.result } in
+    let same : known.range-entries.result ≡ ranged (start_from known.args.from start) list =
+      known.range-entries.ensures.all ∙ ap (λ from. ranged from list) known.start_from.ensures.value in
+    let begun = begun known.args.from above skips start known.floor-floor.ensures.value list
+          (climbs list known.range-entries.ensures.valid.ascends) in
+    let empty : length known.new-found.result ≤ known.args.limit = 
+      subst⁻¹ (λ found. length found ≤ known.args.limit) known.new-found.ensures.value omega in
+    let kept = subst⁻¹ (λ found. Kept above skips list all (nows found) known.range-entries.result) known.new-found.ensures.value
+          (subst⁻¹ (Kept above skips list all []) same begun) in
+    (kept.0, kept.1, kept.2, kept.3, empty)
+
+pub prefix-below_except_from-skipped-requires {𝓁} : ⦃a : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃b : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → ⦃c : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → ⦃d : collections-btree_set-BTreeSet-kept_invariants-Hidden {𝓁}⦄ → ⦃e : shared-ArcStr-read-Hidden {𝓁}⦄
+    → needs.prefix-below_except_from-skipped-requires-goal {𝓁}
+prefix-below_except_from-skipped-requires generics known =
+    let above = known.args.prefix.now.text in
+    let it = known.in-Some.field-0 in
+    let split : known.entries.entries ≡ (it.0.now, it.1.now) ∷ known.borrow-next.new =
+      grind_qf only (known.next-path.ensures.value, known.in-Some.is) in
+    let now = subst (Kept above known.args.skips.now known.args.map.now _ (nows known.entries.found)) split
+          (known.entries.invariant.0, known.entries.invariant.1, known.entries.invariant.2, known.entries.invariant.3) in
+    let starting : take (length (floor above)) it.0.now.text ≡ floor above =
+      grind_qf only (known.starts_with.ensures.value, known.if-not-starts_with.is, known.as_str.ensures.value,
+        known.as_str-2.ensures.value, known.floor-floor.ensures.value) in
+    starts-under above it.0.now.text known.ranges.prefix-invariant.whole now.2.0 (taken-starts (floor above) it.0.now.text starting)
+
+-- One turn keeps the invariant, and leaves fewer entries.
+turn {𝓁} : ⦃a : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃b : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → ⦃c : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → ⦃d : collections-btree_set-BTreeSet-kept_invariants-Hidden {𝓁}⦄ → ⦃e : shared-ArcStr-read-Hidden {𝓁}⦄
+    → (generics : _)
+    → (known : needs.prefix-below_except_from-known-18 {𝓁} generics)
+    → Kept known.args.prefix.now.text known.args.skips.now known.args.map.now
+        (scan_from known.args.from (scan_except known.args.prefix.now.text known.args.skips.now known.args.map.now))
+        (nows known.match-skipped.found) known.match-skipped.entries
+      × (length known.match-skipped.entries < length known.entries.entries)
+turn generics known =
+    let above = known.args.prefix.now.text in
+    let skips = known.args.skips.now in
+    let list = known.args.map.now in
+    let all = scan_from known.args.from (scan_except above skips list) in
+    let it = known.in-Some.field-0 in
+    let first : Path × generics.V.Value = (it.0.now, it.1.now) in
+    let split : known.entries.entries ≡ first ∷ known.borrow-next.new =
+      grind_qf only (known.next-path.ensures.value, known.in-Some.is) in
+    let now = subst (Kept above skips list all (nows known.entries.found)) split
+          (known.entries.invariant.0, known.entries.invariant.1, known.entries.invariant.2, known.entries.invariant.3) in
+    let starting : take (length (floor above)) it.0.now.text ≡ floor above =
+      grind_qf only (known.starts_with.ensures.value, known.if-not-starts_with.is, known.as_str.ensures.value,
+        known.as_str-2.ensures.value, known.floor-floor.ensures.value) in
+    let low = starts-under above it.0.now.text known.ranges.prefix-invariant.whole now.2.0 (taken-starts (floor above) it.0.now.text starting) in
+    let long : length known.entries.entries ≡ suc (length known.borrow-next.new) = ap length split in
+    elim known.match-skipped.branch [
+      | inl way ↦
+          let free : is_skipped above skips it.0.now.text ≡ false =
+            subst (λ (skip : Option (RefValue Path)). elim skip [
+              | Some skip ↦ (is_in skip.now.text skips ≡ true) × (under above skip.now.text ≡ true) × (under skip.now.text it.0.now.text ≡ true)
+              | None ↦ is_skipped above skips it.0.now.text ≡ false
+            ]) way.in-None-skipped.is known.skipped.ensures.value in
+          let found : nows known.match-skipped.found ≡ nows known.entries.found ++ [ first ] =
+            ap nows (way.found-is ∙ way.push.ensures.value) ∙ nows-push known.entries.found it in
+          let next = subst⁻¹ (λ found. Kept above skips list all found known.borrow-next.new) found
+            (keeps-first above skips list all (nows known.entries.found) first known.borrow-next.new now low free) in
+          (subst⁻¹ (Kept above skips list all (nows known.match-skipped.found)) way.entries-is next,
+           grind_qf only (ap length way.entries-is, long))
+      | inr way ↦
+          let skip = way.in-Some-skipped.field-0 in
+          let on = subst (λ (skip : Option (RefValue Path)). elim skip [
+              | Some skip ↦ (is_in skip.now.text skips ≡ true) × (under above skip.now.text ≡ true) × (under skip.now.text it.0.now.text ≡ true)
+              | None ↦ is_skipped above skips it.0.now.text ≡ false
+            ]) way.in-Some-skipped.is known.skipped.ensures.value in
+          let entries : known.match-skipped.entries ≡ after-ceiling way.ceiling.result list =
+            way.entries-is ∙ way.range-entries-in-Some.ensures.all 
+            ∙ ap (drop (length (below (tie_as Less (Order way.ceiling.result)) list))) (whole-list list) in
+          let next = jumps above skips list all skip.now way.ceiling.result way.ceiling.ensures.value
+            (climbs list way.range-entries-in-Some.ensures.valid.ascends) (nows known.entries.found) first known.borrow-next.new now
+            on.0 on.1 on.2 in
+          (subst⁻¹ (λ found. Kept above skips list all (nows found) known.match-skipped.entries) way.found-is
+            (subst⁻¹ (Kept above skips list all (nows known.entries.found)) entries next.0),
+           grind_qf only (ap length entries, long, next.1))
+    ]
+pub prefix-below_except_from-entries-preserved {𝓁} : ⦃a : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃b : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → ⦃c : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → ⦃d : collections-btree_set-BTreeSet-kept_invariants-Hidden {𝓁}⦄ → ⦃e : shared-ArcStr-read-Hidden {𝓁}⦄
+    → needs.prefix-below_except_from-entries-preserved-goal {𝓁}
+prefix-below_except_from-entries-preserved generics known =
+    let kept = (turn generics known).0 in
+    let room : suc (length known.entries.found) ≤ known.args.limit =
+      grind_qf only (known.len.ensures.value, known.entries-test.is) in
+    let fits : length known.match-skipped.found ≤ known.args.limit = elim known.match-skipped.branch [
+      | inl way ↦ subst⁻¹ (λ found. length found ≤ known.args.limit) (way.found-is ∙ way.push.ensures.value) (grind only (room, lengths))
+      | inr way ↦ grind_qf only (ap length way.found-is, room)
+    ] in
+    (kept.0, kept.1, kept.2, kept.3, fits)
+
+pub prefix-below_except_from-entries-smaller {𝓁} : ⦃a : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃b : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → ⦃c : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → ⦃d : collections-btree_set-BTreeSet-kept_invariants-Hidden {𝓁}⦄ → ⦃e : shared-ArcStr-read-Hidden {𝓁}⦄
+    → needs.prefix-below_except_from-entries-smaller-goal {𝓁}
+prefix-below_except_from-entries-smaller generics known = (turn generics known).1
+
+pub prefix-below_except_from-returns {𝓁} : ⦃a : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃b : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → ⦃c : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → ⦃d : collections-btree_set-BTreeSet-kept_invariants-Hidden {𝓁}⦄ → ⦃e : shared-ArcStr-read-Hidden {𝓁}⦄
+    → needs.prefix-below_except_from-returns-goal {𝓁}
+prefix-below_except_from-returns generics known =
+    let above = known.args.prefix.now.text in
+    let skips = known.args.skips.now in
+    let list = known.args.map.now in
+    let all = scan_from known.args.from (scan_except above skips list) in
+    let limit = known.args.limit in
+    let found = nows known.entries.found in
+    let kept = known.entries.invariant in
+    let fits : length found ≤ limit = subst⁻¹ (λ size. size ≤ limit) (nows-length known.entries.found) kept.4 in
+    -- All that there is, if nothing is left.
+    let whole : scan_except above skips known.entries.entries ≡ [] → found ≡ take limit all = λ none.
+      let is : found ≡ all = sym (append-nil found) ∙ ap (λ rest. found ++ rest) (sym none) ∙ kept.0 in
+      sym (take-all found limit fits) ∙ ap (take limit) is in
+    elim known.after-entries.branch [
+      | inl way ↦
+          let none : known.entries.entries ≡ [] = grind_qf only (way.next-path.ensures.value, way.in-None.is) in
+          whole (ap (scan_except above skips) none)
+      | inr (inl way) ↦
+          let it = way.in-Some.field-0 in
+          let first : Path × generics.V.Value = (it.0.now, it.1.now) in
+          let split : known.entries.entries ≡ first ∷ way.borrow-next.new =
+            grind_qf only (way.next-path.ensures.value, way.in-Some.is) in
+          let now = subst (λ part. Climbs part × Beyond above part) split (kept.1, kept.2) in
+          let missing : take (length (floor above)) it.0.now.text ≢ floor above =
+            grind_qf only (way.starts_with.ensures.value, way.if-not-starts_with.is, way.as_str.ensures.value,
+              way.as_str-2.ensures.value, known.floor-floor.ensures.value) in
+          let none : [] ≡ scan_below above (first ∷ way.borrow-next.new) =
+            ended above [] first way.borrow-next.new _ (missed-starts (floor above) it.0.now.text missing) (refl, now.0, now.1) in
+          whole (ap (scan_except above skips) split ∙ except-of above skips (first ∷ way.borrow-next.new)
+            ∙ ap (unskipped above skips) (sym none))
+      | inr (inr way) ↦
+          let size : length found ≡ limit =
+            grind_qf only (nows-length known.entries.found, known.len.ensures.value, way.entries-test.is, kept.4) in
+          let rest = scan_except above skips known.entries.entries in
+          let out : limit - length found ≡ 0 = omega only size in
+          let none : take (limit - length found) rest ≡ [] = ap (λ n. take n rest) out ∙ take-none rest in
+          sym (append-nil found) ∙ ap (λ rest. found ++ rest) (sym none) ∙ sym (take-after found rest limit fits)
+            ∙ ap (take limit) kept.0
+    ]
+
+pub prefix-below_except-returns {𝓁} : ⦃a : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃b : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → ⦃c : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → ⦃d : collections-btree_set-BTreeSet-kept_invariants-Hidden {𝓁}⦄ → ⦃e : shared-ArcStr-read-Hidden {𝓁}⦄
+    → needs.prefix-below_except-returns-goal {𝓁}
+prefix-below_except-returns generics known =
+    let list = known.args.map.now in
+    let some = scan_except known.args.prefix.now.text known.args.skips.now list in
+    known.below_except_from.ensures.value ∙ ap (take known.len.result) (from-none some)
+    ∙ take-all some known.len.result
+        (subst⁻¹ (λ size. length some ≤ size) known.len.ensures.value (except-length known.args.prefix.now.text known.args.skips.now list))
+
+-- ---- What a reader's region reshapes
+
+abbrev read : Option str-RefStr-Value → Option (List ℕ)
+read found = elim found [ Some head ↦ Some head.now | None ↦ None ]
+
+text-same : (a b : List ℕ) → text_eq a b ≡ true → a ≡ b
+text-same a b is = same_if_list_cmp nat_cmp a b (by (list_cmp nat_cmp a b) is) (λ x y e. grind only e)
+  where
+    by : (it : Ordering) → is_eq it ≡ true → it ≡ Equal
+    by Equal _ = refl
+    by Less is = absurd (grind only is)
+    by Greater is = absurd (grind only is)
+
+gone : (found : Option str-RefStr-Value) → elim found [ Some _ ↦ false | None ↦ true ] ≡ true → found ≡ None
+gone (Some _) is = absurd (grind only is)
+gone None is = refl
+
+abbrev both : {V : Type 0} → Option (RefValue Path × RefValue V) → List (Path × V)
+both found = entry_of (elim found [ Some it ↦ Some it.0.now | None ↦ None ]) (elim found [ Some it ↦ Some it.1.now | None ↦ None ])
+
+pub prefix-reshaped-returns-then-is_itself {𝓁} : ⦃a : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃b : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → ⦃c : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → ⦃d : collections-btree_set-BTreeSet-kept_invariants-Hidden {𝓁}⦄ → ⦃e : shared-ArcStr-read-Hidden {𝓁}⦄
+    → needs.prefix-reshaped-returns-then-is_itself-goal {𝓁}
+prefix-reshaped-returns-then-is_itself generics known = elim known.match-covering.branch [
+  | inl way ↦
+      let region = known.args.region.now.text in
+      let is : way.in-Some.field-0.now ≡ region =
+        text-same way.in-Some.field-0.now region
+          (ap (text_eq way.in-Some.field-0.now) (sym way.as_str.ensures.value)
+            ∙ sym way.eq-is_itself.ensures.value ∙ sym way.is_itself-is ∙ known.if-is_itself.is) in
+      let shut = shut-is region known.args.other.now way.in-Some.field-0.now known.first_in-covering.ensures.climbs
+        (sym known.first_in-covering.ensures.value ∙ ap read way.in-Some.is) is in
+      ap nows known.new-found.ensures.value ∙ sym (take-nil known.args.limit)
+        ∙ ap (λ list. take known.args.limit (scan_from known.args.from list))
+            (sym (reshaped-shut region known.args.other.now known.args.map.now shut.0 shut.1))
+  | inr way ↦ absurd (grind_qf only (known.if-is_itself.is, way.is_itself-is))
+]
+
+pub prefix-reshaped-below-preserved {𝓁} : ⦃a : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃b : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → ⦃c : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → ⦃d : collections-btree_set-BTreeSet-kept_invariants-Hidden {𝓁}⦄ → ⦃e : shared-ArcStr-read-Hidden {𝓁}⦄
+    → needs.prefix-reshaped-below-preserved-goal {𝓁}
+prefix-reshaped-below-preserved generics known =
+    let it = known.in-Some-next.field-0 in
+    let rest = known.borrow-next.new in
+    let split : known.below.below-iterator ≡ it ∷ rest =
+      grind_qf only (known.next.ensures.value, known.in-Some-next.is) in
+    ap (λ found. nows found ++ nows rest) known.push-then-is_none.ensures.value
+    ∙ ap (λ front. front ++ nows rest) (nows-push known.below.found it)
+    ∙ append_assoc (nows known.below.found) [ (it.0.now, it.1.now) ] (nows rest)
+    ∙ ap (λ rest. nows known.below.found ++ nows rest) (sym split)
+    ∙ known.below.invariant
+
+pub prefix-reshaped-returns {𝓁} : ⦃a : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃b : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → ⦃c : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → ⦃d : collections-btree_set-BTreeSet-kept_invariants-Hidden {𝓁}⦄ → ⦃e : shared-ArcStr-read-Hidden {𝓁}⦄
+    → needs.prefix-reshaped-returns-goal {𝓁}
+prefix-reshaped-returns generics known =
+    let list = known.args.map.now in
+    let other = known.args.other.now in
+    let region = known.args.region.now.text in
+    let from = known.args.from in
+    let limit = known.args.limit in
+    let up = climbs list known.is_empty.ensures.valid.ascends in
+    let covers = known.first_in-covering.ensures in
+    let at = scan_from from (scan_at region list) in
+    let Found : List (RefValue Path × RefValue generics.V.Value) → Type 0 = λ found. (nows found ≡ at) × (length found ≤ limit) in
+    let first : Found known.if-not-is_past.found = elim known.if-not-is_past.branch [
+      | inl way ↦
+          let early : is_past from region ≡ false = sym known.is_past.ensures.value ∙ way.if-not-is_past.is in
+          let kept : scan_at region list ≡ at = sym (from-at from region list ∙ ap (λ it. cond it [] (scan_at region list)) early) in
+          let here = lookup-at region (Order known.args.region.now) (asks-path known.args.region.now) list up in
+          let gets = way.get_key_value.ensures in
+          let asked = ap (λ key. entry_of key (elim way.get_key_value.result [ Some it ↦ Some it.1.now | None ↦ None ])) gets.key
+            ∙ ap (entry_of (lookup_key (Order known.args.region.now) list)) gets.value ∙ here ∙ kept in
+          subst⁻¹ Found way.found-is (elim way.after-match-get_key_value.branch [
+            | inl hit ↦
+                let is = hit.found-is ∙ hit.push.ensures.value
+                  ∙ ap (λ it. it ++ [ hit.in-Some-get_key_value.field-0 ]) known.new-found.ensures.value in
+                (ap nows is ∙ ap both (sym hit.in-Some-get_key_value.is) ∙ asked,
+                 subst⁻¹ (λ found. length found ≤ limit) is (grind only (known.if-limit-eq0.is, lengths)))
+            | inr miss ↦
+                let is = miss.found-is ∙ known.new-found.ensures.value in
+                (ap nows is ∙ ap both (sym miss.in-None-get_key_value.is) ∙ asked, subst⁻¹ (λ found. length found ≤ limit) is omega)
+          ])
+      | inr way ↦
+          let late : is_past from region ≡ true = sym known.is_past.ensures.value ∙ way.if-not-is_past.is in
+          let is = way.found-is ∙ known.new-found.ensures.value in
+          (ap nows is ∙ sym (from-at from region list ∙ ap (λ it. cond it [] (scan_at region list)) late),
+           subst⁻¹ (λ found. length found ≤ limit) is omega)
+    ] in
+    let front = nows known.if-not-is_past.found in
+    let fits : length front ≤ limit = subst⁻¹ (λ size. size ≤ limit) (nows-length known.if-not-is_past.found) first.1 in
+    elim known.if-is_none.branch [
+      | inl way ↦
+          let none : known.first_in-covering.result ≡ None = gone known.first_in-covering.result (sym known.is_none.ensures.value ∙ way.if-is_none.is) in
+          let clear = open-is region other covers.climbs (sym covers.value ∙ ap read none) in
+          let ended : way.below.below-iterator ≡ [] = grind_qf only (way.next.ensures.value, way.in-None-next.is) in
+          let rest = scan_from from (scan_except region other list) in
+          ap nows way.found-is
+          ∙ sym (append-nil (nows way.below.found))
+          ∙ ap (λ rest. nows way.below.found ++ nows rest) (sym ended)
+          ∙ way.below.invariant
+          ∙ ap (λ size. front ++ take (limit - size) rest) (sym (nows-length known.if-not-is_past.found))
+          ∙ sym (take-after front rest limit fits)
+          ∙ ap (λ it. take limit (it ++ rest)) first.0
+          ∙ ap (take limit) (sym (from-append from (scan_at region list) (scan_except region other list))
+              ∙ ap (scan_from from) (sym (reshaped-open region other list up clear.0 clear.1)))
+      | inr way ↦
+          let covered : any_covers other region ≡ true = elim known.match-covering.branch [
+            | inl some ↦
+                let head = some.in-Some.field-0.now in
+                covered-is region other head covers.climbs (sym covers.value ∙ ap read some.in-Some.is) (λ same.
+                  let equal : some.eq-is_itself.result ≡ true =
+                    some.eq-is_itself.ensures.value ∙ ap (text_eq head) (some.as_str.ensures.value ∙ sym same)
+                    ∙ ap is_eq (equals_itself text_total head) in
+                  grind_qf only (equal, some.is_itself-is, known.if-is_itself.is))
+            | inr none ↦ absurd (grind_qf only (known.is_none.ensures.value, none.in-None.is, way.if-is_none.is))
+          ] in
+          ap nows way.found-is ∙ sym (take-all front limit fits)
+            ∙ ap (take limit) (first.0 ∙ ap (scan_from from) (sym (reshaped-covered region other list covered)))
+    ]

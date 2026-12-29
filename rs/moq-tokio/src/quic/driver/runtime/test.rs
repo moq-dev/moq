@@ -55,11 +55,9 @@ fn only_an_mtu_probe_may_be_too_large_quietly() {
 	assert_eq!(slot.metrics.tx_oversized(), 1);
 
 	// The warning is throttled, but even the short final segment counts.
-	let train = Transmit {
-		contents: &[0; 2500],
-		segment_size: Some(1200),
-		..transmit()
-	};
+	let mut train = transmit();
+	train.contents = &[0; 2500];
+	train.segment_size = Some(1200);
 	assert!(matches!(
 		slot.poll_send(&train, Payload::Data, &mut cx),
 		Poll::Ready(Ok(()))
@@ -80,10 +78,8 @@ fn only_an_mtu_probe_may_be_too_large_quietly() {
 fn oversized_send_with_zero_segment_size_counts_one_datagram() {
 	let slot = Slot::new(Box::new(TestSocket(|| io::Error::from_raw_os_error(libc::EMSGSIZE))));
 	let mut cx = Context::from_waker(Waker::noop());
-	let packet = Transmit {
-		segment_size: Some(0),
-		..transmit()
-	};
+	let mut packet = transmit();
+	packet.segment_size = Some(0);
 	assert!(matches!(
 		slot.poll_send(&packet, Payload::Data, &mut cx),
 		Poll::Ready(Ok(()))
@@ -104,13 +100,7 @@ fn a_released_slot_loses_sends() {
 }
 
 fn transmit() -> Transmit<'static> {
-	Transmit {
-		destination: SocketAddr::from(([127, 0, 0, 1], 4433)),
-		ecn: None,
-		contents: &[],
-		segment_size: None,
-		src_ip: None,
-	}
+	Transmit::new(SocketAddr::from(([127, 0, 0, 1], 4433)), &[])
 }
 
 #[derive(Debug)]
@@ -143,17 +133,9 @@ impl AsyncUdpSocket for TestSocket {
 /// while each of its datagrams still fits.
 #[test]
 fn a_probe_is_a_lone_datagram_past_the_mtu() {
-	let transmit = |size, segment_size| kuic::Transmit {
-		remote: SocketAddr::from(([127, 0, 0, 1], 4433)),
-		ecn: None,
-		size,
-		segment_size,
-		local_ip: None,
-	};
-
-	assert_eq!(Payload::of(&transmit(1200, None), 1200), Payload::Data);
-	assert_eq!(Payload::of(&transmit(1201, None), 1200), Payload::MtuProbe);
-	assert_eq!(Payload::of(&transmit(12_000, Some(1200)), 1200), Payload::Data);
+	assert_eq!(Payload::of(1200, None, 1200), Payload::Data);
+	assert_eq!(Payload::of(1201, None, 1200), Payload::MtuProbe);
+	assert_eq!(Payload::of(12_000, Some(1200), 1200), Payload::Data);
 }
 
 /// Simulate a full send buffer until a real loopback packet makes the socket readable.

@@ -29,7 +29,7 @@ from .types import (
 
 if TYPE_CHECKING:
     from .datagram import DatagramProducer, DatagramRequests
-    from .subscribe import BroadcastConsumer, GroupConsumer, TrackConsumer
+    from .subscribe import BroadcastConsumer, GroupConsumer, OrderedTrackConsumer, TrackConsumer
 
 
 class GroupProducer:
@@ -180,7 +180,8 @@ class TrackProducer:
 
         The group starts at the frame's ``timestamp``, converted to the track's timescale; on a
         scale-less track it is :meth:`Timestamp.unscaled` at the group's key. A start at or
-        before a group the track holds is refused.
+        before a group the track holds raises ``moq.Error.Invalid``, whose reason names the lowest
+        start it still takes.
         """
         return GroupProducer(self._inner.append_group(Frame(payload, timestamp)._ffi()))
 
@@ -207,6 +208,12 @@ class TrackProducer:
         from .subscribe import TrackConsumer
 
         return TrackConsumer(self._inner.consume(_subscription(subscription)))
+
+    def consume_ordered(self, subscription: Subscription | None = None) -> OrderedTrackConsumer:
+        """Create a start-order consumer that reads directly from this producer's track."""
+        from .subscribe import OrderedTrackConsumer
+
+        return OrderedTrackConsumer(self._inner.consume_ordered(_subscription(subscription)))
 
     def close(self) -> None:
         """Release the track without finishing it, without waiting for garbage collection.
@@ -497,7 +504,8 @@ class BroadcastProducer:
 
     def publish_track(self, name: str, info: TrackInfo | None = None) -> TrackProducer:
         """Create a track. Send any bytes, no codec validation. ``info`` sets track
-        properties (priority, cache, timescale); omit for defaults."""
+        properties (priority, cache, timescale); omit for defaults. Raises
+        ``moq.Error.Duplicate`` while a live track holds the name."""
         return TrackProducer(self._inner.publish_track(name, _track_info(info)))
 
     def consume(self) -> BroadcastConsumer:

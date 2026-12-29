@@ -1,0 +1,25 @@
+//! Reads one range of a track, wherever its groups are: those from before the reader came with `FETCH`, by way of the cache, and
+//! those from then on out of the live track.
+//!
+//! The two meet at one key, the latest group's when the reader joined. A [`TrackReader`] has every group below that from its
+//! [`Past`](past::Past) and every other from the live track, and a [`Ledger`](ledger::Ledger) of the keys that it is done with, so no
+//! group comes twice and none is left out without a word.
+//!
+//! It does no I/O and never waits. Its owner numbers it, polls it, and hands it what comes of the fetches with [`pump`].
+//!
+//! If the session of a fetch breaks, the owner may go on with it over another one under the same number. It then asks for what
+//! comes after the last group that arrived, since groups come in order. What upstream said is missing doesn't count for that unless
+//! it is next: it may be said before the groups that are below it.
+
+#![never_panics]
+#![total]
+
+pub mod ledger;
+pub mod past;
+mod pump;
+mod reader;
+mod subscription;
+
+pub use pump::{Waiting, pump};
+pub use reader::{Item, TrackReader, edge};
+pub use subscription::{End, Start, Subscription};

@@ -12,7 +12,7 @@ mod quic;
 /// Enter the fallback runtime until the guard drops, unless the caller is already in one
 /// or in the `kio::clock` simulator, which runs what the guard would hand the fallback.
 pub(crate) fn enter() -> Option<tokio::runtime::EnterGuard<'static>> {
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	if kio::clock::sim::is_running() {
 		return None;
 	}
@@ -28,14 +28,14 @@ pub(crate) enum Spawner {
 	/// The caller's tokio runtime, else the fallback.
 	Tokio(tokio::runtime::Handle),
 	/// The `kio::clock` simulator the caller was running in.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	Sim,
 }
 
 impl Spawner {
 	/// The `kio::clock` simulator when called inside one, else the caller's runtime or the fallback.
 	pub(crate) fn current() -> Self {
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		if kio::clock::sim::is_running() {
 			return Self::Sim;
 		}
@@ -66,14 +66,14 @@ impl Spawner {
 	pub(crate) fn enter(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
 		match self {
 			Self::Tokio(handle) => Some(handle.enter()),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Self::Sim => None,
 		}
 	}
 
 	/// Run `future` in the background, with nobody to join it. The simulator names a task by the
 	/// caller.
-	#[cfg_attr(feature = "test-support", track_caller)]
+	#[cfg_attr(feature = "_test", track_caller)]
 	pub(crate) fn spawn<F>(&self, future: F)
 	where
 		F: Future + Send + 'static,
@@ -84,7 +84,7 @@ impl Spawner {
 		let task = boxed(futures_util::FutureExt::map(future, drop));
 		match self {
 			Self::Tokio(handle) => drop(handle.spawn(task)),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Self::Sim => drop(kio::clock::sim::spawn(task)),
 		}
 	}
@@ -96,7 +96,7 @@ pub(crate) fn udp_socket(socket: std::net::UdpSocket) -> std::io::Result<tokio::
 	let runtime = Spawner::current().quic_io()?;
 	let _guard = match &runtime {
 		Spawner::Tokio(handle) => handle.enter(),
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		Spawner::Sim => return Err(std::io::Error::other("a simulated endpoint needs a simulated socket")),
 	};
 	tokio::net::UdpSocket::from_std(socket)
@@ -104,7 +104,7 @@ pub(crate) fn udp_socket(socket: std::net::UdpSocket) -> std::io::Result<tokio::
 
 fn fallback() -> &'static tokio::runtime::Runtime {
 	// Its workers would wake the simulator's tasks at moments no seed replays.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	assert!(
 		!kio::clock::sim::is_running(),
 		"moq-tokio's fallback runtime started inside kio's simulator; give the simulated client a `sim` host or `network`"

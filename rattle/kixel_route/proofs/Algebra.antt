@@ -1,0 +1,175 @@
+-- The cases by which `kixel-net` ties its router to its Agda proof, as steps of our rule. `Vectors.antt` has them.
+--
+-- Agda says the cost of a priority from the top, and a path from the node that holds the route. A link's `claimed` and a
+-- claim's `top` are decided outside the rule, by who asks, so they are here.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, and_then, bool_cmp, int_cmp, nat_cmp
+from Rattle.core.types use cmp-Reverse as Reverse
+from Rattle.kixel_net.types use node-NodeId as NodeId
+from Rattle.kixel_route.specs.Rule use
+    Floors, Link, adopted, claim_order, exported, extend, knows, node_cmp, over, rank_cmp, route_order
+from Rattle.kixel_route.types use
+    claim-Attr as Attr, claim-Claim as Claim, offer-Hop as Hop, offer-NodeName as NodeName, offer-Offer as Offer
+from RattleGenerated.Prelude use None, Option, Some
+from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌
+from RattleOwnership.References use RefValue
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+abbrev pub named : ℕ → NodeId
+named id = record { id = id }
+
+abbrev pub node : (relay : ℕ) → (marked : Bool) → NodeName
+node relay marked = record { relay = named relay; marked = marked }
+
+abbrev pub hop : (relay : ℕ) → (marked : Bool) → (session : ℕ) → Hop
+hop relay marked session = record { node = node relay marked; session = session }
+
+abbrev pub short_of : (penalty : ℕ) → ℤ
+short_of penalty = pos 127 -ℤ pos penalty
+
+-- ---- Routes
+
+abbrev pub route : (draining : Bool) → (penalty cost : ℕ) → (marked : Bool) → List Hop → Offer
+route draining penalty cost marked path =
+    record { path = path; draining = draining; priority = short_of penalty; cost = cost; marked = marked }
+
+abbrev pub link : (cost penalty : ℕ) → (drains : Bool) → (draining : List (NodeName × Unit {0})) → Floors
+    → (marked_here marked_there : Bool) → (session : ℕ) → Link
+link cost penalty drains draining floors marked_here marked_there session = record {
+  cost = cost;
+  priority = short_of penalty;
+  drains = drains;
+  known = knows draining [] floors;
+  marked_here = marked_here;
+  marked_there = marked_there;
+  session = session;
+}
+
+-- A neighbour that announces no claim doesn't offer its route to itself.
+abbrev pub cross : (claimed : Bool) → Link → (me : NodeName) → Offer → Option Offer
+cross claimed link me offer = cond (claimed || ltb 1 (length offer.path)) (extend link me offer) None
+
+abbrev pub first_of : {A : Type 0} → Ordering → A → A → A
+first_of Greater _ other = other
+first_of Less one _ = one
+first_of Equal one _ = one
+
+-- The route as its neighbour offered it, without the hop that the node adds.
+abbrev pub before_last : List Hop → List Hop
+before_last [] = []
+before_last (_ ∷ []) = []
+before_last (hop ∷ (next ∷ rest)) = hop ∷ before_last (next ∷ rest)
+
+abbrev pub ordered : (from : NodeName) → Offer → (Bool × Reverse ℤ × ℕ) × Bool × Bool × ℕ × Option NodeName × ℕ
+ordered from it = route_order (record { via = from.relay.id; offer = record it { path = before_last it.path } }) None
+
+abbrev pub last_cmp : Option NodeName → Option NodeName → Ordering
+last_cmp None None = Equal
+last_cmp None (Some _) = Less
+last_cmp (Some _) None = Greater
+last_cmp (Some one) (Some other) = node_cmp one other
+
+-- Field by field, as Rust compares tuples.
+abbrev pub routes_cmp : (one other : (Bool × Reverse ℤ × ℕ) × Bool × Bool × ℕ × Option NodeName × ℕ) → Ordering
+routes_cmp one other =
+    and_then (rank_cmp one.0.0 one.0.1.field-0 one.0.2 other.0.0 other.0.1.field-0 other.0.2)
+      (and_then (bool_cmp one.1 other.1)
+        (and_then (bool_cmp one.2 other.2)
+          (and_then (nat_cmp one.3 other.3) (and_then (last_cmp one.4 other.4) (nat_cmp one.5 other.5)))))
+
+-- What `order` puts first, with no next hop in use.
+abbrev pub choose : (from : NodeName) → Option Offer → (from' : NodeName) → Option Offer → Option Offer
+choose _ None _ other = other
+choose _ (Some one) _ None = Some one
+choose from (Some one) from' (Some other) =
+    Some (first_of (routes_cmp (ordered from one) (ordered from' other)) one other)
+
+-- ---- Claims
+
+abbrev pub claim : (epoch above : ℕ) → (draining : Bool) → (penalty cost : ℕ) → (marked : Bool) → List NodeId → Claim
+claim epoch above draining penalty cost marked chain = record {
+  item = record { epoch = epoch; above = above };
+  cost = cost;
+  priority = short_of penalty;
+  draining = draining;
+  unavailable = false;
+  chain = chain;
+  marked = marked;
+}
+
+-- A claim that a node may take, whom it files it under, its key for the giver, and how it orders.
+pub record Taken : Type 0 where
+  pub claim : Claim
+  pub claimant : NodeName
+  pub giver : ℕ
+  pub order : (Bool × Reverse ℤ × ℕ) × Bool × ℕ × NodeName
+
+-- What the vectors say of it.
+abbrev pub shown : Option Taken → Option (Claim × NodeName × ℕ)
+shown None = None
+shown (Some it) = Some (it.claim, it.claimant, it.giver)
+
+-- By the closest to its own path, and then the newest.
+abbrev pub precedence_cmp : (epoch above epoch' above' : ℕ) → Ordering
+precedence_cmp epoch above epoch' above' = and_then (nat_cmp above above') (nat_cmp epoch' epoch)
+
+-- Without those below the best precedence that the node knows of.
+abbrev pub within_top : (epoch above : ℕ) → Taken → Option Taken
+within_top epoch above it =
+    first_of (precedence_cmp it.claim.item.epoch it.claim.item.above epoch above) (Some it) None
+
+abbrev pub lowers : (lowered : ℕ) → Option Claim → Option Claim
+lowers _ None = None
+lowers lowered (Some it) =
+    Some (record it { item = record { epoch = it.item.epoch; above = it.item.above + lowered } })
+
+-- A neighbour across a grant tells its claim, `lowered` below the claim's own path. A publisher tells its own as it is.
+abbrev pub told : (giver : Option NodeId) → (marked_there : Bool) → (lowered : ℕ) → Claim → Option Claim
+told None _ _ claim = Some claim
+told (Some giver) marked_there lowered claim = lowers lowered (exported claim giver true marked_there)
+
+abbrev pub owned : (me : NodeId) → (key : ℕ) → (drains : Bool) → Claim → Taken
+owned me key drains it = record {
+  claim = record it { draining = it.draining || drains };
+  claimant = record { relay = me; marked = it.marked };
+  giver = key;
+  order = claim_order (record it { draining = it.draining || drains }) None (record { relay = me; marked = it.marked });
+}
+
+abbrev pub takes_in : (epoch above : ℕ) → (me : NodeId) → (key : ℕ) → (drains : Bool) → Option Claim → Option Taken
+takes_in _ _ _ _ _ None = None
+takes_in epoch above me key drains (Some it) = within_top epoch above (owned me key drains it)
+
+abbrev pub adopt : (epoch above : ℕ) → (me : NodeId) → (cost penalty : ℕ) → (marks drains : Bool) → (key : ℕ)
+    → Option Claim → Option Taken
+adopt _ _ _ _ _ _ _ _ None = None
+adopt epoch above me cost penalty marks drains key (Some given) =
+    takes_in epoch above me key drains (adopted given me true cost (short_of penalty) marks)
+
+-- The claim of an announcer in the same routing domain, over the route to it.
+abbrev pub follow : (epoch above : ℕ) → Offer → (origin : NodeName) → Claim → Option Taken
+follow epoch above route origin given = within_top epoch above (record {
+  claim = over given route;
+  claimant = origin;
+  giver = 0;
+  order = claim_order given (Some (record { now = route })) origin;
+})
+
+abbrev pub claims_cmp : (one other : (Bool × Reverse ℤ × ℕ) × Bool × ℕ × NodeName) → Ordering
+claims_cmp one other =
+    and_then (rank_cmp one.0.0 one.0.1.field-0 one.0.2 other.0.0 other.0.1.field-0 other.0.2)
+      (and_then (bool_cmp one.1 other.1) (and_then (nat_cmp one.2 other.2) (node_cmp one.3 other.3)))
+
+abbrev pub pick : Option Taken → Option Taken → Option Taken
+pick None other = other
+pick (Some one) None = Some one
+pick (Some one) (Some other) =
+    Some (first_of
+      (and_then
+        (precedence_cmp one.claim.item.epoch one.claim.item.above other.claim.item.epoch other.claim.item.above)
+        (and_then (claims_cmp one.order other.order) (nat_cmp one.giver other.giver)))
+      one other)

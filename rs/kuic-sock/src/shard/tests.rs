@@ -48,7 +48,7 @@ const CID_LEN: usize = 8;
 /// member's stride, so nothing but the reduction can be steering, and the
 /// non-SRT marker set.
 #[cfg(target_os = "linux")]
-fn cid(shard: Shard) -> [u8; CID_LEN] {
+fn cid(shard: &Shard) -> [u8; CID_LEN] {
 	use rand::RngExt;
 	let mut id: [u8; CID_LEN] = rand::random();
 	let count = u32::from(shard.count());
@@ -96,7 +96,7 @@ fn a_group_hands_out_every_slot_on_one_port() {
 			Shard {
 				index,
 				count: COUNT,
-				generations: 1
+				alone: None
 			}
 		);
 		assert_eq!(member.into_inner().local_addr().unwrap(), addr);
@@ -207,7 +207,7 @@ fn a_connection_id_reaches_its_own_member() {
 	let addr = group.addr();
 
 	for (index, shard) in shards.into_iter().enumerate() {
-		let id = cid(shard);
+		let id = cid(&shard);
 		for (form, packet) in chosen(id).into_iter().chain(invented(id)) {
 			send(&packet, addr);
 			assert_eq!(
@@ -238,22 +238,33 @@ fn a_successor_serves_beside_its_predecessor() {
 			.map(|index| Shard {
 				index,
 				count: COUNT * 2,
-				generations: 2,
+				alone: Some(Arc::default()),
 			})
 			.collect::<Vec<_>>(),
 		"the first process serves the first generation, named against both"
 	);
 
+	// An aborted handoff gives the same generation its reset permission back.
+	let (_, alone) = old_shards[0].handoff().unwrap();
+	assert!(alone.load(Ordering::Acquire));
+	drop(old.handoff().unwrap());
+	assert!(!alone.load(Ordering::Acquire));
+	old.steering().unwrap().steer(Steer::Alone).unwrap();
+	assert!(alone.load(Ordering::Acquire));
+
 	// Until the successor steers, it receives nothing at all.
 	let mut new = Bound::adopt(old.handoff().unwrap()).unwrap();
 	let (new_sockets, new_shards) = serve(&mut new);
+	assert!(!alone.load(Ordering::Acquire));
+	let (_, successor_alone) = new_shards[0].handoff().unwrap();
+	assert!(!successor_alone.load(Ordering::Acquire));
 	assert_eq!(
 		new_shards,
 		(COUNT..COUNT * 2)
 			.map(|index| Shard {
 				index,
 				count: COUNT * 2,
-				generations: 2,
+				alone: Some(Arc::default()),
 			})
 			.collect::<Vec<_>>(),
 		"the successor serves the generation its predecessor left free"
@@ -270,7 +281,7 @@ fn a_successor_serves_beside_its_predecessor() {
 	new.steer(Steer::Beside).unwrap();
 	for (generation, sockets, shards) in [(0, &old_sockets, &old_shards), (1, &new_sockets, &new_shards)] {
 		for (index, shard) in shards.iter().enumerate() {
-			for (form, packet) in chosen(cid(*shard)) {
+			for (form, packet) in chosen(cid(shard)) {
 				send(&packet, addr);
 				assert_eq!(
 					receiver(sockets),
@@ -298,17 +309,18 @@ fn a_successor_serves_beside_its_predecessor() {
 	drop(old_sockets);
 	drop(old);
 	new.steering().unwrap().steer(Steer::Alone).unwrap();
+	assert!(successor_alone.load(Ordering::Acquire));
 	for (index, shard) in new_shards.iter().enumerate() {
-		for (form, packet) in chosen(cid(*shard)) {
+		for (form, packet) in chosen(cid(shard)) {
 			send(&packet, addr);
 			assert_eq!(receiver(&new_sockets), Some(index), "a {form} left member {index}");
 		}
 		// The predecessor's member at the same position.
 		let stale = Shard {
 			index: shard.index() - COUNT,
-			..*shard
+			..shard.clone()
 		};
-		for (form, packet) in chosen(cid(stale)) {
+		for (form, packet) in chosen(cid(&stale)) {
 			send(&packet, addr);
 			assert_eq!(
 				receiver(&new_sockets),
@@ -379,7 +391,7 @@ fn non_quic_flows_stay_on_one_member() {
 						let shard = Shard {
 							index: index as u16,
 							count: group.len() as u16,
-							generations: 2,
+							alone: Some(Arc::default()),
 						};
 						let remote = sender.local_addr().unwrap();
 						assert_eq!(usize::from(shard.owner(remote).index()), owner, "{name} from {remote}");
@@ -463,7 +475,7 @@ fn dropping_a_serving_handle_does_not_resize_the_group() {
 
 	let mut packet = [0; CID_LEN + 1];
 	packet[0] = 0x40;
-	packet[1..].copy_from_slice(&cid(shard));
+	packet[1..].copy_from_slice(&cid(&shard));
 	let sender = plain(LOOPBACK);
 	sender.send_to(&packet, group.addr()).unwrap();
 

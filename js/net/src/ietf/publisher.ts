@@ -8,6 +8,7 @@ import { enforceGrant } from "../auth_session.ts";
 import { changes } from "../auth_tally.ts";
 import type { Audience } from "../bandwidth.ts";
 import type * as broadcast from "../broadcast.ts";
+import type { WebTransportLike } from "../connection/transport.ts";
 import { Withdrawal } from "../connection/withdrawal.ts";
 import type * as datagram from "../datagram.ts";
 import * as DatagramStream from "../datagram_stream.ts";
@@ -422,7 +423,7 @@ export class Publisher {
 	withdraw(): Promise<void> {
 		return this.#withdrawal.close();
 	}
-	#quic: WebTransport;
+	#quic: WebTransportLike;
 	#datagramWriter?: ReturnType<typeof DatagramStream.datagramWriter>;
 	#session: Session;
 	#requiresSolicitation: boolean;
@@ -485,7 +486,7 @@ export class Publisher {
 		work,
 	}: {
 		/** The WebTransport session, for uni streams. */
-		quic: WebTransport;
+		quic: WebTransportLike;
 		/** The session abstraction for bidi streams and request IDs. */
 		session: Session;
 		/** The origin whose broadcasts this session serves; omit to publish nothing. */

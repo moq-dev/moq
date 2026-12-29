@@ -16,11 +16,11 @@ use slab::Slab;
 use thiserror::Error;
 use tracing::{debug, error, trace, warn};
 
-pub use crate::config::endpoint::{CidGenerator, Config};
+pub use crate::config::endpoint::Config;
 use crate::{
 	ConfigError, INITIAL_MTU, Instant, MAX_CID_SIZE, MIN_INITIAL_SIZE, RESET_TOKEN_SIZE, ResetToken, Side, Transmit,
 	TransportError, Version,
-	cid_generator::ConnectionIdGenerator,
+	cid_generator::CidGenerator,
 	client,
 	coding::BufMutExt,
 	config::endpoint::Resolved,
@@ -92,10 +92,12 @@ pub struct Endpoint {
 	rng: StdRng,
 	index: ConnectionIndex,
 	connections: Slab<ConnectionMeta>,
+
 	/// The paths besides path 0 of each connection that has any, which only a connection that
 	/// negotiated multipath has; a connection's entry, never empty, goes with its last path
 	other_paths: FxHashMap<ConnectionHandle, FxHashMap<PathId, PathMeta>>,
-	local_cid_generator: Box<dyn ConnectionIdGenerator>,
+	local_cid_generator: Arc<dyn CidGenerator>,
+
 	config: Resolved,
 	server_config: Option<Arc<server::Config>>,
 	/// Whether the underlying UDP socket promises not to fragment packets
@@ -324,6 +326,7 @@ impl Endpoint {
 					size: buf.len(),
 					segment_size: None,
 					local_ip,
+					local: None,
 				}))
 			}
 			error => {
@@ -397,12 +400,6 @@ impl Endpoint {
 			// Unprotected or 0-RTT, sent before the peer could have learned a reset token
 			debug!("ignoring non-initial packet for unknown connection {}", dst_cid);
 			None
-		} else if self.local_cid_generator.validate(dst_cid).is_err() {
-			debug!("dropping packet with invalid CID");
-			None
-		} else if dst_cid.is_empty() {
-			trace!("dropping unrecognized packet without ID");
-			None
 		} else {
 			// If we got this far, we're receiving a seemingly valid packet for an unknown
 			// connection. Send a stateless reset if possible. A Handshake packet draws one too:
@@ -421,6 +418,11 @@ impl Endpoint {
 		dst_cid: ConnectionId,
 		buf: &mut Vec<u8>,
 	) -> Option<Transmit> {
+		// This also covers an Initial received by a client-only endpoint.
+		if dst_cid.is_empty() || !self.local_cid_generator.validate(dst_cid) {
+			debug!("dropping packet without a local CID");
+			return None;
+		}
 		if self
 			.resets
 			.limited(addresses.remote.ip(), now, self.config.min_reset_interval)
@@ -469,6 +471,7 @@ impl Endpoint {
 			size: buf.len(),
 			segment_size: None,
 			local_ip: addresses.local_ip,
+			local: None,
 		})
 	}
 
@@ -1146,6 +1149,7 @@ impl Endpoint {
 			size: buf.len(),
 			segment_size: None,
 			local_ip: incoming.addresses.local_ip,
+			local: None,
 		})
 	}
 
@@ -1307,6 +1311,7 @@ impl Endpoint {
 			size: buf.len(),
 			segment_size: None,
 			local_ip: addresses.local_ip,
+			local: None,
 		}
 	}
 
@@ -1829,9 +1834,21 @@ pub struct Received {
 	pub ecn: Option<EcnCodepoint>,
 	/// The datagram's payload, which may hold several coalesced QUIC packets
 	pub data: BytesMut,
-	/// When the datagram arrived, as precisely as the socket knows, or `None` to report no
-	/// receive timestamp for it to a peer that asks for them
-	pub arrival: Option<Instant>,
+	/// When the datagram arrived, or `None` if the socket doesn't know, which measures its ACK
+	/// Delay from the `now` it is handled at and reports no receive timestamp for it
+	pub arrival: Option<Arrival>,
+}
+
+/// When a [`Received`] datagram arrived
+///
+/// A GRO batch has one stamp for all its datagrams, so each carries the same `at`, and only the
+/// first is one to `report`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Arrival {
+	/// When it arrived, as precisely as the socket knows, which its ACK Delay counts from
+	pub at: Instant,
+	/// Whether to report `at` as its receive timestamp, to a peer that asks for them
+	pub report: bool,
 }
 
 /// An outgoing connection for [`Endpoint::connect`]

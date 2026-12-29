@@ -1,0 +1,6 @@
+
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+
+abbrev pub IsFull : {A : Type 0} → Option A → Type 0
+IsFull None = ⊥
+IsFull (Some _) = ⊤

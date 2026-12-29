@@ -46,6 +46,8 @@ mod test {
 	#[derive(serde::Deserialize)]
 	struct Vector {
 		name: String,
+		/// A header already observed before this group.
+		previous: Option<String>,
 		first: bool,
 		frame: String,
 		/// Absent when both implementations must refuse the frame.
@@ -62,6 +64,10 @@ mod test {
 
 		for vector in vectors {
 			let mut decoder = super::super::Decoder::<Value>::new(Default::default());
+			if let Some(previous) = vector.previous {
+				decoder.group().decode(previous.as_bytes()).unwrap();
+				while decoder.next_event().is_some() {}
+			}
 			let mut group = decoder.group();
 			if !vector.first {
 				group
@@ -94,6 +100,9 @@ mod test {
 				.map(|event| {
 					use super::super::Event;
 					match event {
+						Event::Checkpoint { index, records } => {
+							json!({"checkpoint": {"index": index, "records": records}})
+						}
 						Event::Push { index, value } => json!({"push": {"index": index, "value": value}}),
 						Event::Pop(range) => json!({"pop": {"start": range.start, "end": range.end}}),
 						Event::Skip(range) => json!({"skip": {"start": range.start, "end": range.end}}),

@@ -52,7 +52,8 @@ var (
 	ErrDropped = ffi.ErrMoqErrorDropped
 	// ErrBusy is returned when a call races an in-flight call on the same handle, such as a second video Write before the first returns.
 	ErrBusy = ffi.ErrMoqErrorBusy
-	// ErrConnect is returned when establishing a client session fails.
+	// ErrConnect is returned when establishing a client session fails for now. A dial that can
+	// never work matches no sentinel: RetryOf answers RetryNever.
 	ErrConnect = ffi.ErrMoqErrorConnect
 	// ErrBind is returned when the server fails to bind its listening address.
 	ErrBind = ffi.ErrMoqErrorBind
@@ -72,7 +73,7 @@ var (
 	ErrUnsupported = ffi.ErrMoqErrorUnsupported
 	// ErrUnsupportedConfig is returned when media setup refuses a rendition or decoder output.
 	ErrUnsupportedConfig = ffi.ErrMoqErrorUnsupportedConfig
-	// ErrAlreadyCommitted is returned when a track already reading one way (arrival order, start order, or a typed reader) is asked to read another; subscribe again for a second cursor.
+	// ErrAlreadyCommitted is returned when a group is already owned by another reader, such as a raw and typed media reader; subscribe again for a second group handle.
 	ErrAlreadyCommitted = ffi.ErrMoqErrorAlreadyCommitted
 	// ErrInvalidIdentity is returned when an identity is empty or longer than 256 UTF-8 bytes.
 	ErrInvalidIdentity = ffi.ErrMoqErrorInvalidIdentity

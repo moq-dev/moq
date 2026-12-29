@@ -2,6 +2,55 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### Track consumers split by read order
+
+`TrackConsumer` now exposes arrival-order `RecvGroup` and `Groups`. Use `BroadcastConsumer.SubscribeTrackOrdered` or `TrackProducer.ConsumeOrdered` for an `OrderedTrackConsumer` with `NextGroup`, `ReadFrame`, and `Groups`.
+
+The Go wrapper keeps `ClientTLS`, `ServerTLS`, and `WebSocketConfig` for source compatibility. It now rejects contradictory trust settings, unpaired client certificate/key fields, mismatched server certificate/key lists, generated TLS combined with file identities, and a disabled WebSocket fallback with a delay. These return `ErrConfig`.
+
+### Server binds in `Listen`
+
+`Listen` now calls the async native constructor. `LocalAddr` and `CertFingerprints` are available
+immediately, and `CertFingerprints` no longer returns an error.
+
+### `video.NamedBackend("openh264")` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
+
+Decode with `video.SoftwareBackend()` or `video.NamedBackend("kodecs-h264")` instead. `"openh264"` still names the software encoder.
+
+### Settled dials and local mistakes match no sentinel ([#14799](https://github.com/moq-dev/moq/pull/14799))
+
+These errors changed kind, and the new kinds have no `Err*` sentinel. `moq.RetryOf(err)` returns `RetryNever` for each.
+
+- A dial that can never work, such as a URL no transport dials or a 404, no longer matches `ErrConnect`. `ErrConnect` now means a later dial may work.
+- A track name the broadcast already holds no longer matches `ErrInternal`, `ErrMedia`, or `ErrCodec`.
+- A timestamp that does not fit its track no longer matches `ErrProtocol`, and `ProtocolErrorOf` returns nil for it. Nor does a media write that goes back before the previous group match `ErrCodec` or `ErrMux`, or an unscaled encoded frame `ErrCodec`.
+
+```go
+// Before
+if errors.Is(err, moq.ErrConnect) {
+    return redial()
+}
+// After
+if retry, ok := moq.RetryOf(err); ok && retry == moq.RetrySame && !moq.IsAuth(err) {
+    return redial()
+}
+```
+
+### `Session.Closed(ctx)` no longer closes the session
+
+When `ctx` ends, `Closed` returns `ctx.Err()` and leaves the session connected. It used to disconnect with `Cancel(0)`. Existing code still compiles, so check each caller that cancelled `ctx` to disconnect: without an explicit `Cancel` or `Shutdown`, the session stays connected until it is garbage collected.
+
+```go
+go func() {
+    defer session.Cancel(0) // or Shutdown() to drain first
+    _ = session.Closed(ctx)
+}()
+```
+
+`Server.Serve(ctx)` still closes its sessions when `ctx` ends.
+
 ## 0.7 -> 0.22
 
 ### `Dial` takes a `ClientConfig`

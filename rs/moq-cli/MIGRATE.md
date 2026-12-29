@@ -2,6 +2,69 @@
 
 How to update your invocation and config for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### `moq auth generate --root` requires a role
+
+Passing `--root` without one of `--publish`, `--subscribe`, `--push`, or
+`--listen` now fails. Omit `--root` for an unscoped signing key, or add the
+role prefix that the key should be allowed to mint.
+
+### Auth and WebSocket settings fail closed
+
+Certificate-rule revocations must replace the whole rule table with
+`revoked = true`; a mixed table is rejected and the previous valid policy stays
+active. `--auth-root` and `--cluster-api-root` require HTTPS endpoints, and
+`--connect-websocket-enabled=false` cannot be combined with a delay. See the
+[moq-auth](../moq-auth/MIGRATE.md), [moq-relay](../moq-relay/MIGRATE.md), and
+[moq-tokio](../moq-tokio/MIGRATE.md) migration guides for details.
+
+### `moq play --decoder openh264` is `--decoder kodecs-h264` ([#14783](https://github.com/moq-dev/moq/pull/14783))
+
+`openh264` no longer names a decoder. `--decoder software` and `--decoder auto` need no
+change, though [some streams decode differently](../moq-video/MIGRATE.md#022---023). A build
+with the `openh264` feature still encodes with it.
+
+### `--metrics` uses one versioned NDJSON envelope ([#13881](https://github.com/moq-dev/moq/issues/13881))
+
+Readers of `moq play`, `moq import`, and `moq export` metrics must read the shared envelope on
+every line. It has a nested `schema` object with `version`, `command`, and `session` fields, plus a
+camelCase `type` and command-specific payload. `sample`, `start`, and `summary` are the currently
+emitted record types. The final `summary` line carries the session's `finishedMs` and `status` so a
+reader can distinguish a clean end (`ok`) from an error or signal shutdown (`error` or `aborted`).
+
+The old unwrapped audio samples and the file-playback `manifest` record are replaced by this
+envelope. Field names such as `output_latency`, `peer_implementation`, and `sample_rate` are now
+`outputLatency`, `peerImplementation`, and `sampleRate`. `frame` records carry decoded picture
+sizes, `start` records carry the first paced media timestamp, and the summary's nested `schema.media`
+block carries the finished media manifest. `schema.transport` carries connection metadata when
+available. All timestamps and durations are milliseconds as floating-point values.
+`moq import --metrics` records the `start` payload before the first paced frame, and every
+metrics-enabled stage flushes a final summary when it ends or is interrupted. Update consumers to
+ignore unknown record types and to unwrap only `sample` payloads when they need audio-quality
+samples.
+A `--metrics` path that is also a media file the command reads or writes, or another stage's metrics
+file, is refused before anything opens.
+
+### `--listen-lb-*` and `--listen-preferred-*` are removed ([#14741](https://github.com/moq-dev/moq/pull/14741))
+
+`--listen-lb-id`, `--listen-lb-nonce`, `--listen-lb-forward-bind`, `--listen-lb-forward-key`, `--listen-lb-forward-peers`, `--listen-preferred-v4`, and `--listen-preferred-v6` are unknown flags, and their `MOQ_LISTEN_LB_*` and `MOQ_LISTEN_PREFERRED_*` variables stop startup.
+They serve a fleet sharing one address: run `moq-relay`, which keeps them, and point `moq --connect` at it.
+
+### Every boolean flag is `--flag[=BOOL]` ([#14741](https://github.com/moq-dev/moq/pull/14741))
+
+`--flag` and `--flag=true` turn it on, and `--flag=false` turns it off, for every boolean flag.
+Switches such as `fetch --json` now read an attached value; any value but `true` or `false` is refused.
+A separate word is never read as the value: write `--flag=false`, not `--flag false`.
+`MOQ_CLUSTER_LAN` and `MOQ_CLUSTER_STANDBY` also take only `true` or `false` now: any other value, such as `1`, `0`, `yes`, or empty, stops startup.
+
+### `moq auth` writes bare prefixes
+
+Upgrade readers to at least 0.22 before deploying 0.23 writers. `generate`, `sign`,
+`verify`, and `serve` now write `alice` and `""` where 0.22 wrote `alice/**` and `**`.
+Both releases read either spelling as the same subtree. The flags are unchanged.
+See the [moq-auth migration guide](../moq-auth/MIGRATE.md) for existing tokens and keys.
+
 ## 0.22.8 -> 0.22.9
 
 ### `moq export fmp4`, `mp4`, `h264`, and `h265` read from the start ([#13631](https://github.com/moq-dev/moq/pull/13631))

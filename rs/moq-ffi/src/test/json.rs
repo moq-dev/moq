@@ -103,7 +103,7 @@ async fn json_snapshot_refreshes_for_a_joiner() {
 	let joiner = subscribe(&broadcast, "meta").await;
 	let refreshed = kio::clock::timeout(TIMEOUT, async {
 		loop {
-			let group = joiner.recv_group().await.unwrap().expect("expected a group");
+			let group = joiner.next_group().await.unwrap().expect("expected a group");
 			if group.start() > 0 {
 				return group;
 			}
@@ -146,7 +146,7 @@ async fn json_demand() {
 	assert!(!snapshot_demand.wanted());
 
 	let snapshot_consumer = MoqJsonSnapshotConsumer::new(&broadcast.consume().unwrap(), "status".into(), None).unwrap();
-	let stream_consumer = MoqJsonStreamConsumer::new(&*subscribe(&broadcast, "events").await).unwrap();
+	let stream_consumer = MoqJsonStreamConsumer::new(&broadcast.consume().unwrap(), "events".into(), None).unwrap();
 
 	kio::clock::timeout(TIMEOUT, snapshot_demand.until_wanted())
 		.await
@@ -205,7 +205,7 @@ async fn json_window_roundtrip() {
 		matches!(track.demand(), Err(MoqError::Closed)),
 		"the producer takes over the track"
 	);
-	let consumer = MoqJsonWindowConsumer::new(&*subscribe(&broadcast, "log").await).unwrap();
+	let consumer = MoqJsonWindowConsumer::new(&broadcast.consume().unwrap(), "log".into(), None).unwrap();
 
 	for n in 0..3 {
 		producer.push(format!(r#"{{"n":{n}}}"#), us(n * 1000)).unwrap();
@@ -255,7 +255,7 @@ async fn json_window_finish_serves_a_late_subscriber() {
 	drop(producer);
 	drop(track);
 
-	let consumer = MoqJsonWindowConsumer::new(&*subscribe(&broadcast, "log").await).unwrap();
+	let consumer = MoqJsonWindowConsumer::new(&broadcast.consume().unwrap(), "log".into(), None).unwrap();
 	assert_eq!(
 		next_window(&consumer).await,
 		Some(MoqJsonWindowTimed {
@@ -277,7 +277,7 @@ async fn json_window_cut_restates_the_window() {
 	let track = broadcast.publish_track("log".into(), Some(timed_info())).unwrap();
 	let producer = MoqJsonWindowProducer::new(&track, config.clone()).unwrap();
 	let raw = subscribe(&broadcast, "log").await;
-	let consumer = MoqJsonWindowConsumer::new(&*subscribe(&broadcast, "log").await).unwrap();
+	let consumer = MoqJsonWindowConsumer::new(&broadcast.consume().unwrap(), "log".into(), None).unwrap();
 
 	for n in 0..3 {
 		producer.push(format!(r#"{{"n":{n}}}"#), us(n * 1000)).unwrap();
@@ -305,7 +305,7 @@ async fn json_window_cut_restates_the_window() {
 
 	let group = kio::clock::timeout(TIMEOUT, async {
 		loop {
-			let group = raw.recv_group().await.unwrap().expect("expected a group");
+			let group = raw.next_group().await.unwrap().expect("expected a group");
 			if group.start() > 0 {
 				return group;
 			}
@@ -368,12 +368,12 @@ async fn json_window_refreshes_a_bounded_checkpoint_for_a_joiner() {
 	// The join crosses the ratio, so the producer restates the window without another edit.
 	let joiner = subscribe(&broadcast, "log").await;
 	kio::clock::timeout(TIMEOUT, async {
-		while joiner.recv_group().await.unwrap().expect("expected a group").start() == 0 {}
+		while joiner.next_group().await.unwrap().expect("expected a group").start() == 0 {}
 	})
 	.await
 	.expect("timed out waiting for the refresh");
 
-	let consumer = MoqJsonWindowConsumer::new(&*subscribe(&broadcast, "log").await).unwrap();
+	let consumer = MoqJsonWindowConsumer::new(&broadcast.consume().unwrap(), "log".into(), None).unwrap();
 	let events = [
 		MoqJsonWindowEvent::Skip { start: 0, end: 3 },
 		window_push(3, 3),
@@ -409,11 +409,7 @@ fn json_window_refuses_an_untimed_track() {
 		checkpoint_records: None,
 	};
 	let refused = MoqJsonWindowProducer::new(&track, config);
-	assert!(
-		matches!(&refused, Err(MoqError::Protocol { details }) if details.kind == MoqProtocolKind::TimestampMismatch),
-		"{:?}",
-		refused.err()
-	);
+	assert!(matches!(&refused, Err(MoqError::Invalid { .. })), "{:?}", refused.err());
 	assert!(track.demand().is_ok(), "a refused track stays open");
 }
 
@@ -431,7 +427,7 @@ async fn json_window_demand() {
 	assert_eq!(demand.name(), "log");
 	assert!(!demand.wanted());
 
-	let consumer = MoqJsonWindowConsumer::new(&*subscribe(&broadcast, "log").await).unwrap();
+	let consumer = MoqJsonWindowConsumer::new(&broadcast.consume().unwrap(), "log".into(), None).unwrap();
 	kio::clock::timeout(TIMEOUT, demand.until_wanted())
 		.await
 		.expect("timed out waiting for the json window to become used")
@@ -456,7 +452,7 @@ async fn json_stream_roundtrip() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("events".into(), Some(timed_info())).unwrap();
 	let producer = MoqJsonStreamProducer::new(&broadcast, &track).unwrap();
-	let consumer = MoqJsonStreamConsumer::new(&*subscribe(&broadcast, "events").await).unwrap();
+	let consumer = MoqJsonStreamConsumer::new(&broadcast.consume().unwrap(), "events".into(), None).unwrap();
 
 	for n in 0..3 {
 		producer.append(format!(r#"{{"n":{n}}}"#), us(n * 1000)).unwrap();
@@ -480,23 +476,14 @@ async fn json_on_requested_track() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let dynamic = broadcast.requests().unwrap();
 
-	// The subscribe stays pending until the request is accepted, so run it concurrently.
-	let subscribe = {
-		let consumer = broadcast.consume().unwrap();
-		tokio::spawn(async move { consumer.subscribe_track("events".into(), None).await })
-	};
+	// The consumer subscribes as it is constructed, which asks for the track.
+	let consumer = MoqJsonStreamConsumer::new(&broadcast.consume().unwrap(), "events".into(), None).unwrap();
 	let request = kio::clock::timeout(TIMEOUT, dynamic.requested_track())
 		.await
 		.expect("timed out waiting for requested track")
 		.unwrap()
 		.expect("the requests ended");
 	let producer = MoqJsonStreamProducer::new(&broadcast, &request.accept(Some(timed_info())).unwrap()).unwrap();
-	let track = kio::clock::timeout(TIMEOUT, subscribe)
-		.await
-		.expect("timed out waiting for the subscribe")
-		.unwrap()
-		.unwrap();
-	let consumer = MoqJsonStreamConsumer::new(&track).unwrap();
 
 	producer.append(r#"{"n":1}"#.into(), us(1000)).unwrap();
 	let value = kio::clock::timeout(TIMEOUT, consumer.next())
@@ -507,37 +494,131 @@ async fn json_on_requested_track() {
 	assert_eq!(value.value, r#"{"n":1}"#);
 }
 
-/// A JSON consumer refuses a track that has already read a group, and closes one it takes over.
+/// A window reader whose newest group loses its stream to a more urgent track's, on a session short
+/// of stream credit, reads it again and carries on, without the publisher opening another.
+#[tokio::test(start_paused = true)]
+async fn json_window_reads_a_lost_group_again() {
+	// The session's own control stream takes one.
+	let (publisher, viewer) = memory_pair_with("moq-lite-07", Some(2)).await;
+	let route = publisher
+		.publish()
+		.route("live".into(), MoqRouteOptions::default())
+		.unwrap();
+	let broadcast = route.broadcast();
+	let log = broadcast.publish_track("log".into(), Some(timed_info())).unwrap();
+	let raw = log.consume_ordered(None).unwrap();
+	let window = MoqJsonWindowProducer::new(
+		&log,
+		MoqJsonWindowConfig {
+			checkpoint_records: None,
+		},
+	)
+	.unwrap();
+	let urgent = broadcast.publish_track("urgent".into(), Some(timed_info())).unwrap();
+
+	let remote = kio::clock::timeout(TIMEOUT, viewer.consume().request("live".into(), None))
+		.await
+		.expect("the path resolves")
+		.unwrap();
+	let consumer = MoqJsonWindowConsumer::new(&remote, "log".into(), None).unwrap();
+	let range = MoqRange {
+		priority: 9,
+		..Default::default()
+	};
+	let asked = MoqSubscription {
+		ranges: Some(vec![range]),
+		..moq_subscription_defaults()
+	};
+	let urgent_reader = kio::clock::timeout(TIMEOUT, remote.subscribe_track_ordered("urgent".into(), Some(asked)))
+		.await
+		.expect("the subscription answers")
+		.unwrap();
+
+	for index in 0..6 {
+		window.push(index.to_string(), us(index)).unwrap();
+		let event = kio::clock::timeout(TIMEOUT, consumer.next())
+			.await
+			.expect("the lost group is read again")
+			.unwrap()
+			.expect("an open window");
+		let value = index.to_string();
+		assert_eq!(event.event, MoqJsonWindowEvent::Push { index, value });
+
+		// Its stream takes the window's, and gives it back.
+		let group = urgent.append_group(frame(us(index), b"now")).unwrap();
+		group.finish().unwrap();
+		kio::clock::timeout(TIMEOUT, urgent_reader.next_group())
+			.await
+			.expect("the urgent group takes the window's stream")
+			.unwrap()
+			.expect("an open track");
+	}
+	window.finish().unwrap();
+	let group = raw.next_group().await.unwrap().expect("the window's group");
+	assert_eq!(group.start(), 0);
+	assert!(
+		raw.next_group().await.unwrap().is_none(),
+		"the publisher opened no other group"
+	);
+}
+
+/// Each consumer asks for the subscription it is given as it is constructed, and refuses one it
+/// cannot carry.
 #[tokio::test]
-async fn json_consumer_takes_an_unread_track() {
-	let broadcast = MoqBroadcastProducer::new().unwrap();
-	let track = broadcast.publish_track("events".into(), None).unwrap();
+async fn json_consumers_ask_for_their_subscription() {
+	type Open = fn(&MoqBroadcastConsumer, String, MoqSubscription) -> Result<Arc<dyn std::any::Any>, MoqError>;
+	let open: [(&str, Open); 3] = [
+		("snapshot", |broadcast, name, asked| {
+			Ok(MoqJsonSnapshotConsumer::new(broadcast, name, Some(asked))?)
+		}),
+		("stream", |broadcast, name, asked| {
+			Ok(MoqJsonStreamConsumer::new(broadcast, name, Some(asked))?)
+		}),
+		("window", |broadcast, name, asked| {
+			Ok(MoqJsonWindowConsumer::new(broadcast, name, Some(asked))?)
+		}),
+	];
+	let broadcast = moq_net::broadcast::Info::default().produce();
+	let consumer = MoqBroadcastConsumer::new(broadcast.consume());
+	for (name, open) in open {
+		let track = broadcast
+			.create_track(name, Some(moq_net::track::Info::default()))
+			.unwrap();
+		let open = |asked| open(&consumer, name.into(), asked);
+		let defaults = moq_subscription_defaults();
+		let range = MoqRange {
+			priority: 7,
+			..Default::default()
+		};
+		let scaled = MoqRange {
+			start: Some(us(1)),
+			..range
+		};
+		let delay = MoqDelay {
+			min: Some(Duration::ZERO),
+			max: None,
+		};
 
-	let read = broadcast
-		.consume()
-		.unwrap()
-		.subscribe_track("events".into(), None)
-		.await
+		let _reader = open(MoqSubscription {
+			ranges: Some(vec![range]),
+			..defaults
+		})
 		.unwrap();
-	track
-		.append_group(frame(MoqTimestamp::unscaled(0), b""))
-		.unwrap()
-		.finish()
-		.unwrap();
-	kio::clock::timeout(TIMEOUT, read.recv_group())
-		.await
-		.expect("timed out waiting for a group")
-		.unwrap()
-		.expect("expected a group");
-	assert!(matches!(
-		MoqJsonStreamConsumer::new(&read),
-		Err(MoqError::AlreadyCommitted)
-	));
-
-	let unread = subscribe(&broadcast, "events").await;
-	MoqJsonStreamConsumer::new(&unread).unwrap();
-	assert!(matches!(unread.recv_group().await, Err(MoqError::Cancelled)));
-	assert!(matches!(MoqJsonStreamConsumer::new(&unread), Err(MoqError::Closed)));
+		let asked = track.subscription().expect("subscribed at construction");
+		assert_eq!(asked.ranges[0].priority, 7, "{name}");
+		assert!(
+			open(MoqSubscription {
+				ranges: Some(vec![scaled]),
+				..defaults
+			})
+			.is_err(),
+			"{name}: a scaled start"
+		);
+		assert!(
+			matches!(open(MoqSubscription { delay, ..defaults }), Err(MoqError::Unsupported)),
+			"{name}: a stated min"
+		);
+	}
 }
 
 /// JSON tracks are advertised in the catalog (no `set_catalog_section` needed) and retired on finish.

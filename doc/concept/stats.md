@@ -17,7 +17,7 @@ A publisher can advertise a stats track (`stats: { track }`) and solicit viewer 
 - **CLI**: `moq import --report` and `--echo-path <path>`; `moq export --echo <name>` or `moq play --echo <name>`; read them with `moq export report`, `moq export health`, and `moq export echo`. See [Reports and feedback](/bin/cli/reports).
 - **Browser**: `<moq-publish stats echo-path="...">` and `<moq-watch echo="...">`.
 
-`.echo` feedback broadcasts are deprecated: 0.23.0 replaces them with `feedback` over `LISTEN`/`PUBLISH`. Publisher stats and health grading stay.
+`.echo` feedback broadcasts are deprecated: 0.23.0 replaces them with `feedback` over pushed tracks (`push`/`listen`, `LISTEN`/`PUBLISH` on the wire). Publisher stats and health grading stay.
 
 ### Contribution link
 
@@ -72,11 +72,17 @@ All thresholds and the 5-second staleness window are configurable.
 
 ## Relay broadcasts
 
-In [full stats mode](/bin/relay/config#stats), each relay publishes a hidden broadcast at `<prefix>/node/<node>` (default `.stats/node/<node>`). Use [`moq-stats`](https://docs.rs/moq-stats) (Rust) to read it, or [`moq fetch`](/bin/inspect#stats) to look at the raw frames: it does not apply the merge patches. Aggregate mode exposes node totals on [`/metrics`](/bin/relay/http#get-metrics) only.
+In [full stats mode](/bin/relay/config#stats), a relay publishes one broadcast per **level** at `<level>/.stats/node/<node>` (`stats.prefix` renames `.stats`). A level is a root a session connects at, or a prefix its grant lets it read, and its broadcast lasts while such a session does:
 
-### Root broadcasts
+- Whoever may read `room/alice` finds its stats at `room/alice/.stats/node/<node>`, with no other grant.
+- They cover the broadcasts at or beneath the level, named relative to it, and the sessions connected at or beneath it, never anything beside or above it.
+- Each node of a [cluster](/bin/relay/cluster) publishes its own, so sum them for the whole level.
+- Only the node itself publishes its stats. The rest of `.stats`, such as other nodes' stats, is open to cluster links and closed to clients.
+- `.stats` is a hidden path, so [discovering](/concept/moq-lite) it is opt-in, and reading it counts toward no traffic totals.
 
-With `stats.roots = true`, each authorization root also receives its own isolated stats broadcast at `<root>/<prefix>/node/<node>`, readable with a grant scoped to that root alone.
+The server's root is no level: node-wide totals are on [`/metrics`](/bin/relay/http#get-metrics), in aggregate mode too. An embedder can publish the whole node's broadcast at `.stats/node/<node>` by holding `Registry::level` for the empty path.
+
+A level's broadcast lists its tracks all along, but builds each only while someone reads it.
 
 ### Bucket tracks
 
@@ -84,11 +90,13 @@ Counters are split by **tier** (from the auth grant or `--cluster-tier`) and gro
 
 | Track | Contents |
 | --- | --- |
-| `totals.json` | Cumulative node-wide totals per tier (use this for billing). |
+| `totals.json` | Cumulative totals for the whole level per tier (use this for billing). |
 | `[<bucket>/]bucket.<epoch>.json` | Per-path traffic and per-label session presence within one bucket; discovered via `TRACKS` (`moq-lite-07`). |
 | `[<label>/]presence.json` | On-demand session presence for one stats label. |
-| `[<label>/]outcomes.json` | On-demand refusal and abnormal-close events for one stats label. Node broadcast only, not root broadcasts. |
+| `[<label>/]outcomes.json` | On-demand session outcomes for one stats label. Only on the whole node's broadcast. |
 | `[<path>/]prefix.json` | On-demand traffic rollup for a broadcast prefix and its children. |
+
+Peers can name any number of broadcasts, so each level keeps a bounded number of paths apart ([`stats.max_entries_per_prefix`](/bin/relay/config#stats)). Past it, a new path is counted under its parent prefix instead, and every total stays exact.
 
 ### Traffic
 
@@ -113,6 +121,11 @@ Each `publisher` (egress) and `subscriber` (ingress) entry reports cumulative co
 
 `lag` and `drift` histograms count bytes in disjoint buckets keyed by exclusive upper edge (`50ms`, `100ms`, `250ms`, `500ms`, `1s`, `2s`, `5s`, `inf`); empty buckets are omitted.
 
+Each per-path `Usage` value also carries two live fields alongside its cumulative counters:
+
+- `publishers` (ingress only): sorted, deduplicated opaque publisher IDs currently active on that path, capped at 64 IDs and omitted when empty. Appears in bucket `paths` entries and in prefix `self` and `children` entries.
+- `announced`: Unix timestamps in milliseconds (`{ publisher?, subscriber? }`) recording when each side began holding the path announced on bucket `paths` entries.
+
 ### Presence
 
 Each label or tier reports session, wire, and routing counters:
@@ -127,9 +140,9 @@ Each label or tier reports session, wire, and routing counters:
 | `cwnd_blocked_us` / `pacing_blocked_us` | Microseconds writes waited on congestion window or pacer (omitted while zero). |
 | `credit_stalls` / `credit_stalled_us` | Episodes and microseconds writes blocked on peer connection flow-control credit (`MAX_DATA`). |
 | `credit_held_readers_us` / `credit_held_evicted_us` | Microseconds the receive window was held by lagging or evicted readers. |
-| `sessions_refused` | Pre-admission refusals by reason: `refused`, `unavailable`, `request`, `forbidden`, `membership`, `expired`, `limit` (too many live sessions). In 0.22, individual `outcomes.json` records report `limit` as `refused`; counters and summaries do not. |
-| `sessions_failed` | Abnormal closes of admitted sessions by kind: `idle_timeout`, `transport`, `application`, `expired`. |
+| `sessions_refused` | Pre-admission refusals by reason: `refused`, `unavailable`, `request`, `forbidden`, `membership`, `expired`, `limit` (too many live sessions). |
+| `sessions_failed` | Abnormal closes of admitted sessions by kind: `idle_timeout`, `transport`, `expired`, `protocol_violation`, `unauthorized`, `too_many_requests`, and `application` for any other. |
 | `announces_peak` / `subscriptions_peak` / `tracks_peak` | Highest simultaneous counts held by any single session (compare with `[limits.*]`). |
 | `routes` | Cluster routing counters: `changed`, `rewritten`, `sent`/`received` (`dead`, `drain`), `refused` (`path`, `scope`, `looped`), and `closed` (`stalled`, `malformed`, `role`, `unasked`, `other`). |
 
-All counter tracks are compressed JSON snapshots (full frame 0 + RFC 7396 merge-patch deltas). Counters are cumulative per node identity: subtract two snapshots to compute rates, and treat a new identity, a new bucket `<epoch>`, or a decreasing counter as a reset. The on-demand presence and prefix tracks count only while someone subscribes, so never subtract across two subscriptions. See [`moq-stats`](https://docs.rs/moq-stats) for the full JSON schemas.
+Counter tracks (`totals.json`, `bucket.<epoch>.json`, `presence.json`, `prefix.json`) are compressed JSON snapshots (full frame 0 + RFC 7396 merge-patch deltas), whereas `outcomes.json` is an append stream (`moq_json::stream`, one outcome per frame, one group per nonempty interval). Counters are cumulative per node identity: subtract two snapshots to compute rates, and treat a new identity, a new bucket `<epoch>`, or a decreasing counter as a reset. The on-demand presence and prefix tracks count only while someone subscribes, so never subtract across two subscriptions. See [`moq-stats`](https://docs.rs/moq-stats) for the full JSON schemas.

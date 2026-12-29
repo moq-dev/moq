@@ -12,7 +12,7 @@ pub struct Route {
 	/// The broadcast path, each URL segment percent-decoded and escaped into one path segment.
 	/// An embedder that scopes its origin rewrites this relative to that scope before looking it up.
 	pub broadcast: moq_net::Path,
-	/// The include ID and publisher identity, when the resource belongs to one.
+	/// The include and its publisher identity, when the resource belongs to one.
 	pub include: Option<Include>,
 	/// The resource requested under the broadcast.
 	pub resource: Resource,
@@ -21,16 +21,18 @@ pub struct Route {
 /// The include catalog and stream named inside a broadcast's identity URL.
 ///
 /// An include's resource nests under the served broadcast as
-/// `{broadcast}/@{token}/include/{id}/{kind}/{rendition}/@{include-token}/`
+/// `{broadcast}/@{token}/include/{hash}/{kind}/{rendition}/@{include-token}/`
 /// followed by the [`Resource`] file (`media.m3u8`, `init.{hash}.mp4`, or `seg/{segment}.m4s`).
+/// The include's `{hash}` has a fixed length, so a long ID is not repeated in every URL.
 /// The broadcast's own `@{token}` comes first, so [`Route::broadcast`] stays the parent's
 /// path and a path-based policy check covers its includes. A denied include answers
 /// `403`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Include {
-	/// The include ID in the parent catalog, percent-decoded.
-	pub id: String,
+	/// The hash naming the include, percent-decoded: the first 8 bytes of the SHA-256 of its ID
+	/// in the parent catalog, as 16 lowercase hex digits. Any other text names no include.
+	pub hash: String,
 	/// The include's identity token, percent-decoded and without its `@`.
 	pub token: String,
 }
@@ -41,8 +43,6 @@ pub struct Include {
 pub enum Resource {
 	/// `master.m3u8`: the HLS multivariant playlist of the identity serving the broadcast now.
 	Master,
-	/// `manifest.mpd`: the DASH manifest of the identity serving the broadcast now.
-	Manifest,
 	/// `@{token}/{kind}/{rendition}/media.m3u8`: a rendition's HLS media playlist.
 	#[non_exhaustive]
 	Media {
@@ -79,6 +79,29 @@ pub enum Resource {
 		/// The segment the file name addresses.
 		segment: segments::Id,
 	},
+	/// `@{token}/{kind}/{rendition}/part/{segment}.{part}.m4s`: one fixed-time LL-HLS part,
+	/// cut from the cached groups when requested.
+	#[non_exhaustive]
+	Part {
+		/// The publisher identity's URL token, percent-decoded and without its `@`.
+		token: String,
+		/// The rendition's kind.
+		kind: Kind,
+		/// The rendition's name, percent-decoded.
+		rendition: String,
+		/// The segment the file name addresses.
+		segment: segments::Id,
+		/// The part's position among the listed windows.
+		part: usize,
+	},
+}
+
+impl Include {
+	/// The [`hash`](Self::hash) naming the include `id`.
+	pub(crate) fn hash(id: &str) -> String {
+		// The hash only has to tell apart the includes one catalog lists.
+		super::short_hash(&rind::digest::digest(&rind::digest::SHA256, id.as_bytes()))
+	}
 }
 
 impl Route {
@@ -86,7 +109,7 @@ impl Route {
 	/// when it addresses nothing, including a broadcast that is no valid [`moq_net::Path`].
 	///
 	/// The broadcast occupies every segment before the resource suffix, which for every
-	/// resource but the master and manifest starts with the `@{token}` segment. Each segment is
+	/// resource but the master starts with the `@{token}` segment. Each segment is
 	/// percent-decoded. A broadcast segment's decoded bytes are one path segment's content, so an
 	/// encoded `/` is escaped into its segment rather than splitting it, and cannot smuggle a
 	/// different broadcast past a policy check on [`broadcast`](Self::broadcast).
@@ -108,17 +131,17 @@ impl Route {
 		// Put the child identity after the rendition: this suffix cannot also be an
 		// ordinary rendition URL for a longer broadcast path. The kind would occupy
 		// that URL's @identity slot, so the two grammars are disjoint.
-		// A playlist names no rendition, so the whole path before it is the broadcast.
+		// The master playlist names no rendition, so the whole path before it is the broadcast.
 		let tail = match parts.as_slice() {
-			[.., file] if file == "master.m3u8" || file == "manifest.mpd" => 0,
-			[.., directory, _] if directory == "seg" => 2,
+			[.., file] if file == "master.m3u8" => 0,
+			[.., directory, _] if directory == "seg" || directory == "part" => 2,
 			[.., file] if file == "media.m3u8" || init_hash(file).is_some() => 1,
 			_ => 0,
 		};
 		let end = parts.len() - tail;
 		let include = if tail != 0 {
 			match &parts[..end] {
-				[.., parent, directory, id, kind, _, child]
+				[.., parent, directory, hash, kind, _, child]
 					if directory == "include"
 						&& parse_token(parent).is_some()
 						&& Kind::parse(kind).is_some()
@@ -127,7 +150,7 @@ impl Route {
 					// Every slot has the include shape; otherwise the ordinary arms below
 					// parse the untouched parts as a longer broadcast path.
 					let include = Include {
-						id: id.clone(),
+						hash: hash.clone(),
 						token: parse_token(child)?,
 					};
 					parts.remove(end - 1);
@@ -142,7 +165,6 @@ impl Route {
 
 		let (broadcast, resource) = match parts.as_slice() {
 			[broadcast @ .., file] if file == "master.m3u8" => (broadcast, Resource::Master),
-			[broadcast @ .., file] if file == "manifest.mpd" => (broadcast, Resource::Manifest),
 			[broadcast @ .., identity, kind, rendition, file] if file == "media.m3u8" => (
 				broadcast,
 				Resource::Media {
@@ -166,9 +188,22 @@ impl Route {
 					token: parse_token(identity)?,
 					kind: Kind::parse(kind)?,
 					rendition: rendition.clone(),
-					segment: segments::Id::parse(file.strip_suffix(".m4s")?)?,
+					segment: segments::Id::parse(file.strip_suffix(".m4s").or_else(|| file.strip_suffix(".vtt"))?)?,
 				},
 			),
+			[broadcast @ .., identity, kind, rendition, directory, file] if directory == "part" => {
+				let (segment, part) = segments::parse_part(file.strip_suffix(".m4s")?)?;
+				(
+					broadcast,
+					Resource::Part {
+						token: parse_token(identity)?,
+						kind: Kind::parse(kind)?,
+						rendition: rendition.clone(),
+						segment,
+						part,
+					},
+				)
+			}
 			_ => return None,
 		};
 

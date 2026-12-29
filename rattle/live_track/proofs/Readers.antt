@@ -1,0 +1,90 @@
+-- `reader.rt`.
+from RattleGenerated.Prelude use ThisTarget
+mod Readers ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
+from Rattle.live_track.crate.needs use
+    reader-impl-Reader-first-heads-preserved-3-goal,
+    reader-impl-Reader-first-returns-goal,
+    reader-impl-Reader-first-returns-then-next-next-goal,
+    reader-impl-Reader-step-index-heads-allowed-goal,
+    reader-impl-Reader-step-overflow_add-next-goal,
+    reader-impl-Reader-step-returns-then-is_stale-goal
+from Rattle.live_track.crate.proofs.Heads use not_newest, numbered_at
+from Rattle.live_track.specs use Best, FirstAt, IsFirst, Wants
+from Rattle.live_track.types use reader-Reader, ring-Head
+from RattleGenerated.Prelude use List, Option, Some, None, inl, inr, length, refl, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ℕ
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub reader-impl-Reader-step-index-heads-allowed {𝓁} : reader-impl-Reader-step-index-heads-allowed-goal {𝓁}
+reader-impl-Reader-step-index-heads-allowed known past =
+    let heads = known.args.ring.now.heads in
+    let first = subst (IsFirst (record known.args.self.old { low = known.if-low-low.self-low }) heads) known.in-Some.is known.first-at.ensures.value in
+    absurd (omega (past, at_bound heads known.in-Some.field-0 first.1.0))
+
+pub reader-impl-Reader-step-overflow_add-next {𝓁} : reader-impl-Reader-step-overflow_add-next-goal {𝓁}
+reader-impl-Reader-step-overflow_add-next known =
+    let ring = known.args.ring.now in
+    omega (numbered_at ring.next known.in-Some.field-0 ring.heads known.index-heads.result.now known.ranges.ring-invariant.numbered
+      known.index-heads.ensures.value, known.ranges.ring-next)
+
+pub reader-impl-Reader-step-returns-then-is_stale {𝓁} : reader-impl-Reader-step-returns-then-is_stale-goal {𝓁}
+reader-impl-Reader-step-returns-then-is_stale known =
+    let old = known.args.self.old in
+    let ring = known.args.ring.now in
+    let reader = record old { low = known.if-low-low.self-low } in
+    let head = known.index-heads.result.now in
+    let at = known.in-Some.field-0 in
+    let here = known.index-heads.ensures.value in
+    let first = subst (IsFirst reader ring.heads) known.in-Some.is known.first-at.ensures.value in
+    let same : first.0 ≡ head = grind only (first.1.0, here) in
+    let next = ap (λ it. it.next) known.end-self in
+    let more = known.is_stale.ensures.value known.if-is_stale.is in
+    let it = subst (FirstAt reader ring.heads at) same first.1 in
+    record {
+      from = ap (λ it. it.from) known.end-self;
+      next = omega (next, it.1.0);
+      got = inr (at, head, it, next, (sym known.key-start.ensures.value, refl, λ newest.
+        not_newest ring.low at _ ring.heads head known.ranges.ring-invariant.sorted here more (sym known.key-start.ensures.value) newest));
+    }
+
+pub reader-impl-Reader-first-returns-then-next-next {𝓁} : reader-impl-Reader-first-returns-then-next-next-goal {𝓁}
+reader-impl-Reader-first-returns-then-next-next known at head is wants =
+    let ring = known.args.ring.now in
+    omega (numbered_at ring.next at ring.heads head known.ranges.ring-invariant.numbered is, wants.0, known.if-next-next.is)
+
+-- This one isn't before the best.
+later : (reader : reader-Reader) (heads : List ring-Head) (next count now_count : ℕ) (best : Option ℕ) (least : ℕ) (head : ring-Head)
+    → Best reader heads next count best least → now_count ≡ count + 1 → get_elem? heads count ≡ Some head → least ≤ head.seq → head.seq < next
+    → Best reader heads next now_count best least
+later _ heads _ count _ None least head best one is not below =
+    (best.0, λ at it before found wants. elim (same_or_not at count) [
+      | inl same ↦ omega (best.0, not, below)
+      | inr other ↦ best.1 at it (omega (before, one, other)) found wants
+      ])
+later _ heads _ count _ (Some at) least head best one is not _ =
+    (best.0, best.1, best.2, best.3, λ other it before found wants. elim (same_or_not other count) [
+      | inl same ↦ grind (is, found, same, not)
+      | inr differs ↦ best.4 other it (omega (before, one, differs)) found wants
+      ])
+
+pub reader-impl-Reader-first-heads-preserved-3 {𝓁} : reader-impl-Reader-first-heads-preserved-3-goal {𝓁}
+reader-impl-Reader-first-heads-preserved-3 known =
+    let ring = known.args.ring.now in
+    later known.args.self.now ring.heads ring.next known.heads.count known.count.result known.heads.best known.heads.least known.index-heads-2.result.now
+      known.heads.invariant known.count.is known.index-heads-2.ensures.value known.if-seq-least.is
+      (numbered_at ring.next known.heads.count ring.heads _ known.ranges.ring-invariant.numbered known.index-heads-2.ensures.value)
+
+-- It has seen all of them.
+seen : (reader : reader-Reader) (heads : List ring-Head) (next count : ℕ) (best : Option ℕ) (least : ℕ)
+    → Best reader heads next count best least → length heads ≤ count → IsFirst reader heads best
+seen _ heads _ _ None _ best all = λ at it found wants. best.1 at it (omega (at_bound heads at found, all)) found wants
+seen _ heads _ _ (Some _) _ best all =
+    (best.0, (best.1, best.2, λ other it found wants. omega (best.3, best.4 other it (omega (at_bound heads other found, all)) found wants)))
+
+pub reader-impl-Reader-first-returns {𝓁} : reader-impl-Reader-first-returns-goal {𝓁}
+reader-impl-Reader-first-returns known =
+    let ring = known.args.ring.now in
+    seen known.args.self.now ring.heads ring.next known.heads.count known.heads.best known.heads.least known.heads.invariant
+      (omega (known.heads-test.is, known.len-len.ensures.value))

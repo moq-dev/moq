@@ -1,4 +1,6 @@
 use super::*;
+use crate::Builder;
+use std::sync::Arc;
 
 /// The environment with none of the relay's own variables set, current or released.
 fn clean() -> test_env::Env {
@@ -31,16 +33,21 @@ fn merge_file(config: &mut Config, cli: &usage_rs::config::CliLayer, toml: &str)
 	config.merge_into(cli, &env, Some(source)).unwrap();
 }
 
+/// Resolve `config` with nothing added to it.
+fn settle(config: Config) -> anyhow::Result<Config> {
+	Builder::from(config).resolve().map(|resolved| resolved.config)
+}
+
 /// Resolve `body` alone, which must be accepted.
-fn resolve(body: &str) -> Resolved {
+fn resolve(body: &str) -> Config {
 	let config: Config = toml::from_str(body).expect("parse");
-	config.resolve().unwrap_or_else(|err| panic!("{body}: {err}"))
+	settle(config).unwrap_or_else(|err| panic!("{body}: {err}"))
 }
 
 /// Resolve `body` alone, which must be refused naming `needle`.
 fn refuse(body: &str, needle: &str) {
 	let config: Config = toml::from_str(body).expect("parse");
-	let err = config.resolve().expect_err(body).to_string();
+	let err = settle(config).expect_err(body).to_string();
 	assert!(err.contains(needle), "{body}: {err}");
 }
 
@@ -374,7 +381,7 @@ fn unusable_settings_are_refused() {
 	}
 	for (toml, args, needles) in REFUSED {
 		let row = format!("{toml:?} {args:?}");
-		let err = load(toml, args).and_then(Config::resolve).expect_err(&row);
+		let err = load(toml, args).and_then(settle).expect_err(&row);
 		let err = format!("{err:#}");
 		for needle in *needles {
 			assert!(err.contains(needle), "{row}: missing {needle:?} from {err}");
@@ -383,7 +390,7 @@ fn unusable_settings_are_refused() {
 		assert!(!err.contains("fixture") && !err.contains("-> url"), "{row}: {err}");
 		if args.is_empty() {
 			let read = toml::from_str::<Config>(toml).map_err(anyhow::Error::from);
-			assert!(read.and_then(Config::resolve).is_err(), "{row} resolved");
+			assert!(read.and_then(settle).is_err(), "{row} resolved");
 		}
 	}
 	// The dial template's own keys still resolve.
@@ -393,15 +400,139 @@ fn unusable_settings_are_refused() {
 		"--connect-version=moq-lite-05",
 		"--connect-tls-root=ca.pem",
 	];
-	load("", &template).and_then(Config::resolve).unwrap();
+	load("", &template).and_then(settle).unwrap();
 	// A nonce with no server id is only seen by the listener when a file sets it.
 	let listen = load("[listen.lb]\nnonce = 8\n", &[]).unwrap().listen;
-	let err = listen
-		.init(Default::default())
-		.err()
-		.expect("a nonce alone started")
-		.to_string();
+	let mut server = moq_tokio::server::Config::default();
+	server.listen = listen.config;
+	server.routing = listen.routing;
+	let err = server.init().err().expect("a nonce alone started").to_string();
 	assert!(err.contains("requires --listen-lb-id"), "{err}");
+}
+
+/// The `[listen]` halves share one section: the relay takes the flags `moq` does not, a file's
+/// keys reach the half that declares them, and a key neither declares is refused.
+#[test]
+fn listen_takes_both_halves() {
+	if !clean().isolate() {
+		return;
+	}
+	let args = [
+		"--listen=127.0.0.1:4443",
+		"--listen-lb-id=01",
+		"--listen-lb-nonce=8",
+		"--listen-lb-forward-bind=127.0.0.1:9000",
+		"--listen-lb-forward-key=forward.key",
+		"--listen-lb-forward-peers=peers.toml",
+		"--listen-preferred-v4=192.0.2.1:443",
+		"--listen-preferred-v6=[2001:db8::1]:443",
+	];
+	let file = r#"
+[listen]
+bind = "127.0.0.1:4443"
+preferred_v4 = "192.0.2.1:443"
+preferred_v6 = "[2001:db8::1]:443"
+[listen.lb]
+id = "01"
+nonce = 8
+[listen.lb.forward]
+bind = "127.0.0.1:9000"
+key = "forward.key"
+peers = "peers.toml"
+"#;
+	// The flags beside a file cross the merge's TOML round trip.
+	for config in [
+		load("", &args),
+		load("[listen]\ntimeout = '5s'", &args),
+		load(file, &[]),
+	] {
+		let listen = config.unwrap().listen;
+		assert!(listen.config.bind.is_some());
+		assert_eq!(listen.routing.preferred_v4, Some("192.0.2.1:443".parse().unwrap()));
+		assert_eq!(listen.routing.preferred_v6, Some("[2001:db8::1]:443".parse().unwrap()));
+		assert_eq!(listen.routing.lb.id, Some("01".parse().unwrap()));
+		assert_eq!(listen.routing.lb.nonce, Some(8));
+		let forward = &listen.routing.lb.forward;
+		assert_eq!(forward.bind, Some("127.0.0.1:9000".parse().unwrap()));
+		assert_eq!(forward.key.as_deref(), Some("forward.key".as_ref()));
+		assert_eq!(forward.peers.as_deref(), Some("peers.toml".as_ref()));
+	}
+	for (toml, key) in [
+		("[listen]\npreferred = '192.0.2.1:443'", "preferred"),
+		("[listen.lb]\nserver = '01'", "server"),
+	] {
+		let err = format!("{:#}", load(toml, &[]).unwrap_err());
+		assert!(err.contains(&format!("unknown field `{key}`")), "{err}");
+	}
+}
+
+/// A boolean variable is `true` or `false`, so a typo or `0` is refused rather than guessed at.
+#[test]
+fn boolean_variables_take_only_true_or_false() {
+	if !clean()
+		.set("MOQ_STATS_ENABLED", "false")
+		.set("MOQ_WEB_WS", "0")
+		.isolate()
+	{
+		return;
+	}
+	let err = load("", &[]).unwrap_err();
+	assert!(format!("{err:?}").contains("--web-ws"), "{err:?}");
+	// A flag outranks its variable, so only the other one is read.
+	let config = load("", &["--web-ws"]).unwrap();
+	assert_eq!((config.web.ws, config.stats.enabled), (Some(true), Some(false)));
+}
+
+/// Every boolean flag is `--flag[=BOOL]`: bare means true, only an attached value overrides
+/// it, and the next word stays the config file. `moq` holds its own to the same form.
+#[test]
+fn boolean_flags_share_one_form() {
+	if !clean().isolate() {
+		return;
+	}
+	let help = match Config::parse_and_merge(["moq-relay", "--help"]).unwrap() {
+		Parsed::Answer(help) => help,
+		Parsed::Run(_) => panic!("--help ran"),
+	};
+	let mut found = Vec::new();
+	for meta in spec().root.flags.iter().filter(|meta| !meta.builtin) {
+		let flag = meta.flag;
+		let name = format!("--{}", flag.longs[0]);
+		assert!(
+			flag.takes_value,
+			"{name} is a switch, so it renders apart from the rest"
+		);
+		if flag.default_missing != Some(b"true".as_slice()) {
+			continue;
+		}
+		assert!(meta.hide || help.contains(&format!("{name}[=BOOL]")), "{name}: {help}");
+		for spelling in [name.clone(), format!("{name}=true"), format!("{name}=false")] {
+			let args = [spelling.as_ref(), "relay.toml".as_ref()];
+			let cli = Cli::parse_from(&args).unwrap_or_else(|err| panic!("{spelling}: {err:?}"));
+			assert_eq!(cli.config.file.as_deref(), Some("relay.toml"), "{spelling}");
+		}
+		assert!(Cli::parse_from(&[format!("{name}=1").as_ref()]).is_err(), "{name}=1");
+		found.push(name);
+	}
+	for name in [
+		"--web-ws",
+		"--quic-gso",
+		"--quic-mtu-discovery",
+		"--connect-websocket-enabled",
+	] {
+		assert!(found.iter().any(|found| found == name), "{name} is not in {found:?}");
+	}
+
+	// Bare is true and `false` overrides, the default-on ones included.
+	let on = load("", &["--web-ws", "--quic-gso", "--cluster-standby"]).unwrap();
+	assert_eq!(
+		(on.web.ws, on.quic.gso, on.cluster.standby),
+		(Some(true), Some(true), Some(true))
+	);
+	let off = load("[web]\nws = true", &["--web-ws=false", "--quic-gso=false"]).unwrap();
+	assert_eq!((off.web.resolved_ws(), off.quic.gso), (false, Some(false)));
+	assert_eq!(load("", &[]).unwrap().web.ws, None);
+	assert!(load("", &[]).unwrap().web.resolved_ws());
 }
 
 /// Released variables are refused together, even set to the old default, naming their replacements.
@@ -481,7 +612,7 @@ fn the_relay_default_applies() {
 		("[quic]\nmax_streams = 128\n", &[], 128),
 		("[quic]\nmax_streams = 128\n", &["--quic-max-streams=4096"], 4096),
 	] {
-		let config = load(toml, args).and_then(Config::resolve).unwrap();
+		let config = load(toml, args).and_then(settle).unwrap();
 		assert_eq!(config.quic.max_streams, Some(expected), "{toml}{args:?}");
 	}
 }
@@ -560,22 +691,26 @@ fn session_limits_merge_without_crossing_peer_policy() {
 /// Settings that span sections are refused together at resolve, naming what is missing.
 #[test]
 fn cross_section_settings_are_refused() {
-	refuse("[runtime]\npin = true\n", "runtime.pin requires QUIC workers");
 	refuse(
 		"[runtime]\nworkers = \"shared\"\npin = true\n",
 		"runtime.pin requires QUIC workers",
 	);
-	resolve("[runtime]\nworkers = \"auto\"\npin = true\n");
+	#[cfg(target_os = "linux")]
+	resolve("[runtime]\npin = true\n");
+	#[cfg(not(target_os = "linux"))]
+	refuse("[runtime]\npin = true\n", "runtime.pin requires QUIC workers");
+	#[cfg(uring)]
+	resolve("[listen]\nbind = \"127.0.0.1:0\"\n[runtime]\nio_uring = true\n");
+	#[cfg(not(uring))]
 	refuse(
-		"[listen]\nbind = \"127.0.0.1:0\"\n[runtime]\nio_uring = true\n",
-		"runtime.io_uring requires QUIC workers",
+		"[listen]\nbind = \"127.0.0.1:0\"\n[runtime]\nworkers = 1\nio_uring = true\n",
+		"runtime.io_uring",
 	);
 
 	for mode in ["off", "aggregate"] {
 		refuse(&format!("[stats]\nenabled = true\nmode = '{mode}'"), "--stats-enabled");
-		refuse(&format!("[stats]\nroots = true\nmode = '{mode}'"), "--stats-roots");
 	}
-	resolve("[stats]\nmode = 'full'\nenabled = true\nroots = true");
+	resolve("[stats]\nmode = 'full'\nenabled = true");
 	// Any way of joining a cluster makes the stats node required.
 	for cluster in [
 		"[cluster]\nnode = \"https://a.example\"\n",
@@ -602,8 +737,6 @@ fn cross_section_settings_are_refused() {
 		"[stats]\nenabled = true\nprefix = \".stats*\"\n",
 		"invalid stats.prefix",
 	);
-	refuse("[stats]\nroots = true\n", "--stats-roots requires --stats-enabled");
-	resolve("[stats]\nenabled = true\nroots = true\n");
 	for mode in ["off", "aggregate", "full"] {
 		refuse(
 			&format!("[stats]\nmode = \"{mode}\"\nmax_tiers = 0\n"),
@@ -616,7 +749,32 @@ fn cross_section_settings_are_refused() {
 		"[cluster.api]\nroot = [\"api.pem\"]\n",
 		"--cluster-api-root requires --cluster-api-url",
 	);
+	refuse(
+		"[cluster.api]\nurl = \"http://api.example/peers\"\nroot = [\"api.pem\"]\n",
+		"--cluster-api-root requires --cluster-api-url with an https:// URL",
+	);
 	resolve("[cluster.api]\nurl = \"https://api.example/peers\"\nroot = [\"api.pem\"]\n");
+	let auth: Config = toml::from_str("[auth]\nurl = \"http://auth.example/\"\nroot = [\"auth.pem\"]\n").unwrap();
+	let err = auth.auth.validate(false).unwrap_err().to_string();
+	assert!(
+		err.contains("--auth-root requires --auth-url with an https:// URL"),
+		"{err}"
+	);
+	let auth =
+		settle(toml::from_str::<Config>("[auth]\nurl = \"https://auth.example/\"\nroot = [\"auth.pem\"]\n").unwrap())
+			.unwrap();
+	auth.auth.validate(false).unwrap();
+	let err = settle(toml::from_str::<Config>("[auth]\nroot = [\"auth.pem\"]\n").unwrap())
+		.unwrap_err()
+		.to_string();
+	assert!(
+		err.contains("--auth-root requires --auth-url with an https:// URL"),
+		"{err}"
+	);
+	refuse(
+		"[connect.websocket]\nenabled = false\ndelay = \"50ms\"\n",
+		"invalid [connect.websocket]",
+	);
 	for alone in [
 		"[cluster]\ntoken = \"cluster.jwt\"\n",
 		"[cluster]\nnode = \"https://a.example\"\nconnect = [\"https://a.example\"]\ntoken = \"cluster.jwt\"\n",
@@ -683,8 +841,7 @@ fn cross_section_settings_are_refused() {
 			&format!("{quic}{shared}{handoff}"),
 			"handoff.socket requires QUIC workers",
 		);
-		refuse(&format!("{quic}{handoff}"), "handoff.socket requires QUIC workers");
-		resolve(&format!("{quic}[runtime]\nworkers = \"auto\"\n{handoff}"));
+		resolve(&format!("{quic}{handoff}"));
 		resolve(&format!("{quic}[runtime]\nworkers = 1\n{handoff}"));
 		// With no QUIC listener there is no group to hand on.
 		resolve(&format!("[listen.tcp]\nbind = \"127.0.0.1:0\"\n{handoff}"));
@@ -727,7 +884,7 @@ fn cross_section_settings_are_refused() {
 	);
 }
 
-/// Unset workers stay shared, `auto` settles on what this relay can serve, and a
+/// Unset workers settle on what this relay can serve, `auto` does the same, and a
 /// count is never replaced.
 #[test]
 fn auto_workers_settle_on_what_the_relay_serves() {
@@ -736,8 +893,12 @@ fn auto_workers_settle_on_what_the_relay_serves() {
 	let workers = |body: &str| resolve(body).runtime.workers;
 	let auto = "[runtime]\nworkers = \"auto\"\n";
 	let one = Workers::Count(std::num::NonZeroU16::MIN);
+	let default = match cfg!(target_os = "linux") {
+		true => Workers::Auto,
+		false => Workers::Shared,
+	};
 	for quic in ["", "[listen]\nbind = \"127.0.0.1:0\"\n"] {
-		assert_eq!(workers(quic), Workers::Shared);
+		assert_eq!(workers(quic), default, "{quic}");
 		assert_eq!(workers(&format!("{quic}{auto}")), Workers::Auto);
 	}
 	for unserved in [
@@ -778,12 +939,12 @@ fn lan_discovery_needs_something_to_advertise() {
 	// A resolver may serve the dialed name with another certificate, so the
 	// generated one is not pinned and the node URL is needed again.
 	let generated = "[listen.tls]\ngenerate = [\"localhost\"]\n[cluster.lan]\nenabled = true\n";
-	let mut config: Config = toml::from_str(generated).expect("parse");
-	assert!(config.pins_lan_fingerprint());
-	config.clone().resolve().expect("a generated certificate to pin");
-	config.listen.tls.resolver = Some(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
-	assert!(!config.pins_lan_fingerprint());
-	let err = config.resolve().expect_err("nothing to pin").to_string();
+	let config: Config = toml::from_str(generated).expect("parse");
+	let pinned = Builder::from(config.clone()).resolve();
+	assert!(pinned.expect("a generated certificate to pin").pins_lan_fingerprint());
+	let resolver = Arc::new(rustls::server::ResolvesServerCertUsingSni::new());
+	let resolved = Builder::from(config).with_listen_resolver(resolver).resolve();
+	let err = resolved.err().expect("nothing to pin").to_string();
 	assert!(err.contains("--cluster-node"), "{err}");
 }
 
@@ -849,7 +1010,7 @@ async fn cli_stats_build_without_an_interval() {
 		std::ffi::OsString::from("--stats-enabled"),
 	];
 	let config = Config::parse(args).expect("config load");
-	assert!(config.stats.enabled);
+	assert_eq!(config.stats.enabled, Some(true));
 	let _ = cluster::Cluster::new(cluster::Options::default().with_stats(config.stats)).expect("stats build");
 }
 
@@ -891,7 +1052,7 @@ fn the_config_can_be_embedded() {
 
 	assert_eq!(parsed.own.as_deref(), Some("mine"));
 	assert_eq!(
-		parsed.relay.listen.bind.map(|bind| bind.to_string()),
+		parsed.relay.listen.config.bind.map(|bind| bind.to_string()),
 		Some("[::]:4443".to_string()),
 		"the flattened relay config received its own flag"
 	);
@@ -993,124 +1154,42 @@ fn debug_redacts_secrets() {
 	assert_eq!(config.source("auth.url"), Some("--auth-url"));
 }
 
+/// The config is plain data: every setting survives a trip through TOML, and equality sees each.
 #[test]
-fn any_client_cert_needs_embedded_admission() {
-	let mut config = Config::default();
-	config.listen.tls.any_client_cert = true;
-	assert!(config.clone().resolve().is_ok());
-	config.auth.url = Some("http://localhost/".parse().unwrap());
-	assert!(config.resolve().is_err());
+fn configs_compare_and_round_trip() {
+	if !clean().isolate() {
+		return;
+	}
+	let config = load(SETTINGS, &[]).unwrap();
+	assert_eq!(config, config.clone());
+	assert_ne!(config, Config::default());
+	// Where a setting came from is not part of its value.
+	let mut read: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+	assert_eq!(read.source("connect.timeout"), None);
+	assert!(config.source("connect.timeout").is_some());
+	assert_eq!(read, config);
+	read.cluster.max_hops = Some(9);
+	assert_ne!(read, config);
 }
 
-/// Merging a file keeps the TLS settings an embedder set programmatically, which
-/// the file's TOML round trip would otherwise reset.
+/// A custom controller has no TOML form, so a config carrying one refuses a file rather than
+/// losing it. [`Builder::with_congestion_control`] is where it goes.
 #[test]
-fn merging_a_file_keeps_programmatic_tls() {
+fn a_custom_controller_in_the_config_refuses_a_file() {
 	if !clean().isolate() {
 		return;
 	}
 	let (parsed, cli) = Cli::parse_from_with_settings(&[] as &[&std::ffi::OsStr]).unwrap();
-	let identity = moq_tokio::tls::Identity::generate(["localhost"]).unwrap();
-	let reload = moq_tokio::tls::ReloadTrigger::default();
-	let resolver: Arc<dyn rustls::server::ResolvesServerCert> =
-		Arc::new(rustls::server::ResolvesServerCertUsingSni::new());
 	let mut config = parsed.config;
-	let new_provider = || Arc::new(rind_rustls::default_provider());
-	let providers = [new_provider(), new_provider(), new_provider(), new_provider()];
-	let [listen, connect, https, cluster] = providers.clone();
-	config.listen.tls.provider = Some(listen);
-	config.connect.tls.provider = Some(connect);
-	config.web.https.provider = Some(https);
-	config.cluster.listen.provider = Some(cluster);
-	config.listen.tls.identity = Some(identity.clone());
-	config.listen.tls.reload = Some(reload.clone());
-	let outbound = moq_tokio::tls::Identity::generate(["peer.test"]).unwrap();
-	config.connect.tls.identity = Some(outbound.clone());
-	config.connect.tls.reload = Some(reload.clone());
-	config.listen.tls.any_client_cert = true;
-	config.listen.tls.require = true;
-	config.listen.tls.resolver = Some(resolver.clone());
-	config.web.https.resolver = Some(resolver.clone());
-	config.web.https.acme_tls_alpn01 = true;
-
-	merge_file(&mut config, &cli, "[cluster]\nmax_hops = 7\n");
-	assert_eq!(config.cluster.max_hops, Some(7), "the file was merged");
-
-	let kept = [
-		config.listen.tls.provider.as_ref(),
-		config.connect.tls.provider.as_ref(),
-		config.web.https.provider.as_ref(),
-		config.cluster.listen.provider.as_ref(),
-	];
-	for (kept, original) in kept.into_iter().zip(providers) {
-		assert!(Arc::ptr_eq(kept.unwrap(), &original));
-	}
-	let tls = &config.listen.tls;
-	assert_eq!(
-		tls.identity.as_ref().map(|identity| identity.fingerprint()),
-		Some(identity.fingerprint())
-	);
-	assert!(tls.any_client_cert);
-	assert!(tls.require);
-	assert!(tls.resolver.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
-	let https = config.web.https.resolver.as_ref();
-	assert!(https.is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
-	assert!(config.web.https.acme_tls_alpn01);
-	assert!(config.listen.tls.reload.is_some());
-	assert!(config.connect.tls.reload.is_some());
-	let connect = config.connect.tls.identity.as_ref();
-	assert_eq!(
-		connect.map(|identity| identity.fingerprint()),
-		Some(outbound.fingerprint())
-	);
-}
-
-/// Merging a file keeps every other setting an embedder set in code, including a custom
-/// congestion controller (which has no TOML form), unless the file names its own.
-#[test]
-fn merging_a_file_keeps_programmatic_settings() {
-	if !clean().isolate() {
-		return;
-	}
-	let (parsed, cli) = Cli::parse_from_with_settings(&[] as &[&std::ffi::OsStr]).unwrap();
-	let custom: Arc<dyn kongest::Factory + Send + Sync> = Arc::new(kongest::Unlimited);
-	let mut config = parsed.config;
-	config.listen.implementation = Some("listener/1".into());
-	config.stats.registry.tracks = true;
-	config.stats.observer = Some(moq_stats::produce::Observer::new(|_| {}));
-	config.connect.implementation = Some("dialer/2".into());
-	config.connect.backoff.healthy = Some(std::time::Duration::from_secs(7).into());
-	config.quic.congestion_control = Some(moq_tokio::quic::CongestionControl::Custom(custom.clone()));
-	#[cfg(feature = "test-support")]
-	{
-		config.listen.decline_solicit = true;
-		config.connect.decline_solicit = true;
-	}
-
-	let mut kept = config.clone();
-	merge_file(&mut kept, &cli, "[cluster]\nmax_hops = 7\n");
-	assert_eq!(kept.cluster.max_hops, Some(7), "the file was merged");
-	assert_eq!(kept.listen.implementation.as_deref(), Some("listener/1"));
-	assert!(kept.stats.registry.tracks);
-	assert!(kept.stats.observer.is_some(), "the observer survives a TOML merge");
-	assert_eq!(kept.connect.implementation.as_deref(), Some("dialer/2"));
-	assert_eq!(
-		kept.connect.backoff.healthy,
-		Some(std::time::Duration::from_secs(7).into())
-	);
-	assert!(matches!(
-		&kept.quic.congestion_control,
-		Some(moq_tokio::quic::CongestionControl::Custom(kept)) if Arc::ptr_eq(kept, &custom)
-	));
-	#[cfg(feature = "test-support")]
-	assert!(kept.listen.decline_solicit && kept.connect.decline_solicit);
-
-	// A controller the file names replaces the custom one.
-	merge_file(&mut config, &cli, "[quic]\ncongestion_control = \"cubic\"\n");
-	assert_eq!(
-		config.quic.congestion_control,
-		Some(moq_tokio::quic::CongestionControl::Cubic)
-	);
+	config.quic.congestion_control = Some(moq_tokio::quic::CongestionControl::Custom(Arc::new(kongest::Unlimited)));
+	let value = toml::Value::Table(Default::default());
+	let file = moq_tokio::cli::FileSource {
+		path: std::path::Path::new("relay.toml"),
+		value: &value,
+	};
+	let env = usage_rs::config::EnvLayer::from_process();
+	let err = config.merge_into(&cli, &env, Some(file)).unwrap_err().to_string();
+	assert!(err.contains("Builder::with_congestion_control"), "{err}");
 }
 
 /// The tier limit follows CLI > file > the embedder's registry > 64, and every tier up to it
@@ -1122,8 +1201,9 @@ fn stats_max_tiers_sets_the_registry_limit() {
 		return;
 	}
 	// The number of tiers a cluster built from `config` admits, trying up to 200.
-	let admitted = |config: Config| {
-		let options = cluster::Options::default().with_stats(config.stats);
+	let admitted_by = |config: Config, registry| {
+		let mut options = cluster::Options::default().with_stats(config.stats);
+		options.stats_registry = registry;
 		let (cluster, _driver) = cluster::Cluster::new(options).unwrap();
 		(0..200)
 			.filter(|i| {
@@ -1132,6 +1212,7 @@ fn stats_max_tiers_sets_the_registry_limit() {
 			})
 			.count()
 	};
+	let admitted = |config| admitted_by(config, Default::default());
 	let full = "[stats]\nmode = \"full\"\n";
 	let file = "[stats]\nmode = \"full\"\nmax_tiers = 100\n";
 	assert_eq!(admitted(load(full, &[]).unwrap()), 64);
@@ -1139,10 +1220,11 @@ fn stats_max_tiers_sets_the_registry_limit() {
 	assert_eq!(admitted(load(file, &["--stats-max-tiers", "80"]).unwrap()), 80);
 
 	let mut embedded = load(full, &[]).unwrap();
-	embedded.stats.registry.max_tiers = 7;
-	assert_eq!(admitted(embedded.clone()), 7);
+	let mut registry = moq_net::stats::Config::default();
+	registry.max_tiers = 7;
+	assert_eq!(admitted_by(embedded.clone(), registry.clone()), 7);
 	embedded.stats.max_tiers = Some(9);
-	assert_eq!(admitted(embedded), 9);
+	assert_eq!(admitted_by(embedded, registry), 9);
 
 	for invalid in ["-1", "many", "99999999999999999999"] {
 		assert!(
@@ -1156,23 +1238,49 @@ fn stats_max_tiers_sets_the_registry_limit() {
 #[test]
 fn stats_observer_requires_full_mode() {
 	for mode in [crate::stats::Mode::Off, crate::stats::Mode::Aggregate] {
-		let config = crate::stats::Config {
-			mode: Some(mode),
-			observer: Some(moq_stats::produce::Observer::new(|_| {})),
-			..Default::default()
-		};
-		let error = config.check(&Default::default()).expect_err("unsupported mode");
-		assert!(error.to_string().contains("stats.observer"), "{error}");
-
-		let config = crate::stats::Config {
-			mode: Some(mode),
-			observer: Some(moq_stats::produce::Observer::new(|_| {})),
-			..Default::default()
-		};
-		let error = config
-			.build(moq_tokio::origin::spawn())
-			.err()
-			.expect("unsupported mode");
-		assert!(error.to_string().contains("stats.observer"), "{error}");
+		let mut config = Config::default();
+		config.stats.mode = Some(mode);
+		let mut options = cluster::Options::default().with_stats(config.stats.clone());
+		let observer = moq_stats::produce::Observer::new(|_| {});
+		options.stats_observer = Some(observer.clone());
+		let resolved = Builder::from(config).with_stats_observer(observer).resolve();
+		for error in [resolved.err(), cluster::Cluster::new(options).err()] {
+			let error = error.expect("unsupported mode").to_string();
+			assert!(error.contains("stats observer requires stats.mode=full"), "{error}");
+		}
 	}
+}
+
+/// The entry cap follows CLI > file > the embedder's registry > 256, and reaches the registry.
+#[tokio::test(start_paused = true)]
+async fn stats_max_entries_per_prefix_sets_the_registry_limit() {
+	if !clean().isolate() {
+		return;
+	}
+	// The rows a cluster built from `config` counts 300 broadcasts in one room on.
+	let rows = |config: Config, registry| {
+		let mut options = cluster::Options::default().with_stats(config.stats);
+		options.stats_registry = registry;
+		let (cluster, _driver) = cluster::Cluster::new(options).unwrap();
+		let session = cluster
+			.stats
+			.tier(Default::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::empty()));
+		let origin = cluster.origin.clone().with_stats(session);
+		let _routes: Vec<_> = (0..300)
+			.map(|i| origin.route(format!("room/{i}"), Default::default()).unwrap())
+			.collect();
+		let mut report = moq_net::stats::Report::default();
+		cluster.stats.report(&mut report, kio::clock::now());
+		// Beside the room's own, which counts the rest.
+		report.traffic.len() - 1
+	};
+	let full = "[stats]\nmode = \"full\"\n";
+	let file = "[stats]\nmode = \"full\"\nmax_entries_per_prefix = 100\n";
+	assert_eq!(rows(load(full, &[]).unwrap(), Default::default()), 256);
+	assert_eq!(rows(load(file, &[]).unwrap(), Default::default()), 100);
+	let flag = load(file, &["--stats-max-entries-per-prefix=0"]).unwrap();
+	assert_eq!(rows(flag, Default::default()), 0);
+	let registry = moq_net::stats::Config::default().with_max_entries_per_prefix(7);
+	assert_eq!(rows(load(full, &[]).unwrap(), registry), 7);
 }

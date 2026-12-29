@@ -1,0 +1,129 @@
+-- What each loop keeps true.
+
+from RattleGenerated.Prelude use None, ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kixel_route.crate.given use 
+    claim-has-given, claim-takes-given, offer-impl-Here-is_closed-given,
+    offer-impl-Here-is_draining-given, offer-impl-Offer-onward-given,
+    offer-impl-Offer-visits-given, offer-names-given, prefix-below-given,
+    prefix-below_except_from-given, prefix-below_set-given, prefix-first_in-given, prefix-reshaped-given,
+    prefix-skipped-given, prefix-within_set-given
+from Rattle.kixel_net.specs.Lemmas.Paths use Has
+from Rattle.kixel_net.specs.Path use heads, texts
+from Rattle.kixel_route.specs.Prefix use
+    Beyond, Climbs, Ends, any_between, bare, first_in, firsts, names, nows, scan_below, scan_except,
+    scan_from
+from Rattle.kixel_route.specs.Rule use crosses, drained, drains_on, fresh, on_chain, shut_after, visits
+from Rattle.std.contracts use
+    collections-btree_map-BTreeMap-kept_invariants-Hidden, collections-btree_map-BTreeMap-read-Hidden,
+    collections-btree_set-BTreeSet-kept_invariants-Hidden, collections-btree_set-BTreeSet-read-Hidden,
+    shared-ArcStr-read-Hidden
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌, ◌≤◌
+from native.List use length
+from std.List use List, [], ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub prefix-below {𝓁} : ⦃a : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃b : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄ → ⦃c : shared-ArcStr-read-Hidden {𝓁}⦄
+    → (generics : _) → prefix-below-given {𝓁, _} generics
+prefix-below generics = record {
+  entries = λ now.
+      (nows now.found ++ scan_below now.prefix.now.text now.entries-iterator
+        ≡ scan_below now.prefix.now.text now.map.now)
+      × Climbs now.entries-iterator × Beyond now.prefix.now.text now.entries-iterator;
+}
+
+abbrev pub offer-impl-Offer-onward {𝓁} : offer-impl-Offer-onward-given {𝓁, _}
+offer-impl-Offer-onward = record { hops = λ now. now.path ++ now.hops-iterator ≡ now.self.now.path; }
+
+abbrev pub claim-takes {𝓁} : claim-takes-given {𝓁, _}
+claim-takes = record {
+  relays = λ now. fresh now.seen now.me.id now.relays-iterator ≡ fresh [] now.me.id now.chain.now;
+}
+
+abbrev pub claim-has {𝓁} : claim-has-given {𝓁, _}
+claim-has = record {
+  relays = λ now. on_chain now.relay.id now.relays-iterator ≡ on_chain now.relay.id now.chain.now;
+}
+
+abbrev pub offer-names {𝓁} : offer-names-given {𝓁, _}
+offer-names = record { hops = λ now. crosses now.relay.id now.hops-iterator ≡ crosses now.relay.id now.path.now; }
+
+abbrev pub offer-impl-Offer-visits {𝓁} : offer-impl-Offer-visits-given {𝓁, _}
+offer-impl-Offer-visits = record {
+  hops = λ now. visits now.node now.hops-iterator ≡ visits now.node now.self.now.path;
+}
+
+abbrev pub offer-impl-Here-is_draining {𝓁} : offer-impl-Here-is_draining-given {𝓁, _}
+offer-impl-Here-is_draining = record {
+  hops = λ now.
+      drains_on (drained now.self.now.draining.now) now.hops-iterator
+      ≡ drains_on (drained now.self.now.draining.now) now.path.now;
+}
+
+abbrev pub offer-impl-Here-is_closed {𝓁} : offer-impl-Here-is_closed-given {𝓁, _}
+offer-impl-Here-is_closed = record {
+  hops = λ now.
+      shut_after now.self.now.dead.now now.self.now.closed.now now.far now.hops-iterator
+      ≡ shut_after now.self.now.dead.now now.self.now.closed.now None now.path.now;
+}
+
+abbrev pub prefix-below_set {𝓁} : prefix-below_set-given {𝓁, _}
+prefix-below_set = record {
+  paths = λ now.
+      (names now.found ++ scan_below now.prefix.now.text (bare now.paths-iterator)
+        ≡ scan_below now.prefix.now.text now.set.now)
+      × Climbs (bare now.paths-iterator) × Beyond now.prefix.now.text (bare now.paths-iterator);
+}
+
+abbrev pub prefix-within_set {𝓁} : prefix-within_set-given {𝓁, _}
+prefix-within_set = record {
+  below = λ now.
+      names now.found ++ names now.below-iterator
+      ≡ names now.found-initial ++ scan_below now.prefix.now.text now.set.now;
+}
+
+abbrev pub prefix-first_in {𝓁} : prefix-first_in-given {𝓁, _}
+prefix-first_in = record {
+  heads-2 = λ now. first_in now.regions.now (texts now.heads-iterator) ≡ first_in now.regions.now (heads now.path.now.text);
+}
+
+abbrev pub prefix-skipped {𝓁} : prefix-skipped-given {𝓁, _}
+prefix-skipped = record {
+  heads-2 = λ now.
+      (any_between now.prefix.now.text now.path.now.text now.skips.now (texts now.heads-iterator)
+        ≡ any_between now.prefix.now.text now.path.now.text now.skips.now (heads now.path.now.text))
+      × ((at : List ℕ) → Has at (texts now.heads-iterator) → Has at (heads now.path.now.text));
+}
+
+-- No map has more entries.
+abbrev pub prefix-below_except_from-entries-bound {𝓀} : {A : Type 𝓀} → A → ℕ
+prefix-below_except_from-entries-bound _ = 2 ^ 64
+
+abbrev pub prefix-below_except_from {𝓁} : ⦃a : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃b : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → ⦃c : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → ⦃d : collections-btree_set-BTreeSet-kept_invariants-Hidden {𝓁}⦄ → ⦃e : shared-ArcStr-read-Hidden {𝓁}⦄
+    → (generics : _) → prefix-below_except_from-given {𝓁, _} generics
+prefix-below_except_from generics = record {
+  entries = λ now.
+      (nows now.found ++ scan_except now.prefix.now.text now.skips.now now.entries
+        ≡ scan_from now.from (scan_except now.prefix.now.text now.skips.now now.map.now))
+      × Climbs now.entries × Beyond now.prefix.now.text now.entries × Ends now.map.now now.entries
+      × (length now.found ≤ now.limit);
+  entries-measure = λ now. length now.entries;
+}
+
+abbrev pub prefix-reshaped {𝓁} : ⦃a : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃b : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → ⦃c : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    → ⦃d : collections-btree_set-BTreeSet-kept_invariants-Hidden {𝓁}⦄ → ⦃e : shared-ArcStr-read-Hidden {𝓁}⦄
+    → (generics : _) → prefix-reshaped-given {𝓁, _} generics
+prefix-reshaped generics = record {
+  below = λ now.
+      nows now.found ++ nows now.below-iterator
+      ≡ nows now.found-initial
+        ++ firsts (now.limit - length now.found-initial)
+             (scan_from now.from (scan_except now.region.now.text now.other.now now.map.now));
+}

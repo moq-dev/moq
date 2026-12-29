@@ -8,7 +8,7 @@ use hang::catalog::{Reference, VideoConfig};
 
 use super::super::segments;
 use super::Rendition;
-use super::config::{Config, PartTarget};
+use super::config::Config;
 use super::init::Run;
 use super::snapshot::broken;
 
@@ -19,7 +19,6 @@ pub(crate) struct Handoff {
 	next: u64,
 	/// Its `EXT-X-TARGETDURATION`, which a replacement serving the same playlist URI keeps.
 	target_duration: u64,
-	part_target: Arc<Mutex<PartTarget>>,
 	/// The retired identity, whose lineage the replacement takes (see [`Rendition::after`]).
 	retired: Arc<Rendition>,
 	/// It lists or still waits to list a segment, which the replacement keeps listing.
@@ -139,17 +138,6 @@ impl Rendition {
 		if handoff.lists {
 			lineage.push(handoff.retired.clone());
 		}
-		// It keeps its part target too, so the two share one. If it isn't fixed yet, what this
-		// catalog declares must fit, and so must the parts a predecessor still lists, whose length
-		// only its first cut tells.
-		if let Some(declared) = self.part_target() {
-			let mut shared = handoff.part_target.lock().expect("part target lock poisoned");
-			match lineage.is_empty() {
-				true => shared.fix(declared),
-				false => shared.raise(declared),
-			}
-		}
-		self.part_target = handoff.part_target.clone();
 		self.claim = kio::Producer::new(Claim {
 			start,
 			// A group still to be placed has no number yet, so it leaves `start` at zero.
@@ -174,6 +162,7 @@ impl Rendition {
 	/// It keeps the groups it read before the catalog update, except a [`handover`](Self::handover):
 	/// the media and the catalog are separate tracks, so the successor's first group can arrive first.
 	pub(crate) fn retire(self: &Arc<Self>, successor: Option<&VideoConfig>) -> Handoff {
+		self.fanout.update_media_edge(self.key(), None);
 		let (next, pending) = {
 			let mut claim = self.claim();
 			claim.retired = true;
@@ -197,7 +186,6 @@ impl Rendition {
 		Handoff {
 			next,
 			target_duration: self.target_duration,
-			part_target: self.part_target.clone(),
 			retired: self.clone(),
 			lists,
 		}
@@ -353,6 +341,7 @@ impl Rendition {
 	/// Drop the window after its timeline went back, and with it every predecessor: the new
 	/// timeline may reuse their segment numbers, under the same tag once a config returns.
 	pub(crate) fn rewind(&self) {
+		self.fanout.update_media_edge(self.key(), None);
 		self.live.clear();
 		*self.lineage_mut() = Lineage::default();
 	}
@@ -371,6 +360,16 @@ impl Rendition {
 		if !rows.is_empty() && self.media.admits(&self.live) {
 			let shortened = self.live.shortened();
 			self.live.push_all(rows, self.fanout.window, self.expiry());
+			if self.kind != super::Kind::Text {
+				let edge = self
+					.live
+					.window()
+					.segments
+					.first()
+					.zip(self.live.window().segments.last())
+					.map(|(first, last)| (first.segment, last.segment));
+				self.fanout.update_media_edge(self.key(), edge);
+			}
 			if !shortened && self.live.shortened() {
 				tracing::warn!(
 					rendition = %self.name,
@@ -392,14 +391,10 @@ impl Rendition {
 	/// The rows go first: renders read the run before the rows, so one that sees the new label
 	/// never lists the old run's segments under it.
 	pub(crate) fn restart(&self, generation: Option<Arc<str>>) {
-		// A build parked on the old run's open group would hold `building`, so the new run could
-		// never start its own.
-		self.build.lock().expect("build lock poisoned").take();
+		self.fanout.update_media_edge(self.key(), None);
 		self.live.clear();
-		// A closed window keeps its rows, so it keeps their parts too: nothing would index them again.
-		#[cfg(feature = "server")]
-		if !self.live.window().closed {
-			*self.parts.write_any() = Arc::default();
+		if let Ok(mut frames) = self.text_frames.lock() {
+			frames.clear();
 		}
 		// Its predecessors' rows are the previous run's too.
 		*self.lineage_mut() = Lineage::default();
@@ -423,11 +418,9 @@ impl Rendition {
 		watcher.stopped = true;
 		watcher.idle.take();
 		watcher.media.take();
-		watcher.parts.take();
+		watcher.text.take();
+		self.fanout.update_media_edge(self.key(), None);
 		self.live.cut();
-		// Wakes a reload held for a cut nothing publishes any more, now that the window shows why.
-		#[cfg(feature = "server")]
-		let _ = self.parts.close();
 	}
 
 	/// Fail this rendition's window with `err`.
@@ -438,12 +431,16 @@ impl Rendition {
 	/// A cursor over this rendition's segments, with their media, in order.
 	/// For a recorder mirroring the broadcast; see [`segments::Consumer`].
 	pub fn segments(self: &Arc<Self>) -> segments::Consumer {
+		// Recorders consume every rendition, including audio the automatic player leaves opt-in.
+		// Starting the watcher here also covers a recorder attached after the catalog was listed.
+		self.watch();
 		self.live.subscribe(self.clone())
 	}
 
 	/// Close the window after recording its end or failure, so segment cursors drain it.
 	/// An unmarked close fails the recording instead of reporting completion.
 	pub(crate) fn close(&self) {
+		self.fanout.update_media_edge(self.key(), None);
 		self.live.close();
 	}
 }

@@ -9,8 +9,8 @@
 //! [`open`] picks the best backend for a [`Codec`] and [`Config`], trying
 //! hardware candidates (platform-gated: VideoToolbox on macOS and iOS, Media Foundation
 //! / DXVA on Windows, MediaCodec on Android, NVDEC, VAAPI, then V4L2 on Linux) before
-//! the software decoders this build enables (OpenH264 then kodecs-h264 for H.264, libvpx for VP8
-//! and VP9), exactly like the encode side. Only backends that support the
+//! the software decoders (kodecs-h264 for H.264, plus libvpx for VP8 and VP9 when
+//! enabled), exactly like the encode side. Only backends that support the
 //! requested codec are considered: there is no software H.265 or AV1 decoder, so
 //! those tracks have no fallback below the hardware path. VP8 / VP9 backends
 //! take one coded frame per call.
@@ -29,8 +29,6 @@ use crate::device::Drives;
 use crate::{Error, Frame, Size};
 
 mod kodecs_h264;
-#[cfg(feature = "openh264")]
-mod openh264;
 
 #[cfg(test)]
 pub(crate) mod probe;
@@ -53,7 +51,7 @@ mod mediacodec;
 mod submitted;
 
 #[cfg(all(target_os = "linux", feature = "nvidia"))]
-mod nvdec;
+pub(crate) mod nvdec;
 
 // Crate-visible so `decode::Consumer`'s end-of-track test can name the one
 // backend that holds pictures back; nothing outside the tests reaches for it.
@@ -243,7 +241,6 @@ pub const NAMES: &[&str] = &[
 	"nvdec",
 	"vaapi",
 	"v4l2",
-	"openh264",
 	"kodecs-h264",
 	"vpx",
 ];
@@ -320,14 +317,6 @@ const HARDWARE: &[Candidate] = &[
 ];
 
 const SOFTWARE: &[Candidate] = &[
-	#[cfg(feature = "openh264")]
-	Candidate {
-		name: openh264::NAME,
-		supports: |c| matches!(c, Codec::H264),
-		configured: |stream| openh264::Openh264::configuration(stream).is_ok(),
-		open: openh264::Openh264::open,
-		drives: Drives::Own,
-	},
 	Candidate {
 		name: kodecs_h264::NAME,
 		supports: |c| matches!(c, Codec::H264),
@@ -805,19 +794,17 @@ mod tests {
 			Err(Error::UnknownDecoder { name, codec, available }) => {
 				assert_eq!(name, "vappi");
 				assert_eq!(codec, crate::decode::Codec::H264);
-				#[cfg(feature = "openh264")]
-				assert!(available.contains(openh264::NAME), "nothing offered: {available}");
-				#[cfg(not(feature = "openh264"))]
-				assert!(!available.contains("openh264"), "disabled backend offered: {available}");
+				assert!(available.contains(kodecs_h264::NAME), "nothing offered: {available}");
+				assert!(!available.contains("openh264"), "an encoder offered: {available}");
 			}
 			Err(other) => panic!("expected UnknownDecoder, got {other:?}"),
 			Ok(backend) => panic!("expected UnknownDecoder, opened {}", backend.name()),
 		}
 	}
 
-	#[cfg(not(feature = "openh264"))]
+	/// `openh264` names only an encoder, whether or not its feature is on.
 	#[test]
-	fn kodecs_h264_software_backend_is_selected_without_openh264() {
+	fn kodecs_h264_is_the_only_software_h264_decoder() {
 		let mut config = Config::new();
 		config.backend = Choice::Software;
 		assert_eq!(open(&Codec::H264.into(), &config).unwrap().name(), "kodecs-h264");

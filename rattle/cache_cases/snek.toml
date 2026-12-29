@@ -1,0 +1,16 @@
+# Runs group_cache and fetch_coalesce, for the tests beside it. No crate uses this one.
+deps = ["fetch_coalesce", "group_cache", "kio", "slab_store"]
+
+# The Rust that `snek rs` makes of its MIR.
+[rs]
+# What safe Rust can call.
+exports = [
+    "cache_cases::fetch_cases",
+    "cache_cases::group_cases",
+    "cache_cases::world::impl-World::close",
+    "cache_cases::world::impl-World::new",
+    "cache_cases::world::impl-World::take",
+]
+
+# What Rattle's interpreter runs, for the tests to compare.
+interpreted = ["cache_cases::fetch_cases", "cache_cases::group_cases"]

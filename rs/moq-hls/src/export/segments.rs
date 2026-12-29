@@ -27,9 +27,8 @@ use super::Rendition;
 use super::rendition::{Cutting, Fetch, LoadInit};
 use crate::Result;
 
-/// A segment as its URL names it: `seg/[{generation}.]{tag}.{sequence}.m4s`, or `t{pts}` in
-/// place of the sequence for the DASH `$Time$` form. Parsed by
-/// [`Route::parse`](super::Route::parse) and answered by [`Rendition::segment`].
+/// A segment as its URL names it: `seg/[{generation}.]{tag}.{sequence}.m4s`.
+/// Parsed by [`Route::parse`](super::Route::parse) and answered by [`Rendition::segment`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Id {
@@ -41,13 +40,11 @@ pub struct Id {
 	pub at: At,
 }
 
-/// Where a segment sits in its track's numbering: two names for the same bytes.
+/// Where a segment sits in its track's numbering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
 	/// The segment's number, as HLS playlists address it.
 	Sequence(u64),
-	/// The segment's start in milliseconds, as the DASH manifest addresses it.
-	Pts(u64),
 }
 
 impl Id {
@@ -58,12 +55,17 @@ impl Id {
 			[generation, tag, at] => (Some(generation.to_string()), tag.to_string(), *at),
 			_ => return None,
 		};
-		let at = match at.strip_prefix('t') {
-			Some(pts) => At::Pts(pts.parse().ok()?),
-			None => At::Sequence(at.parse().ok()?),
-		};
+		let at = At::Sequence(at.parse().ok()?);
 		Some(Self { generation, tag, at })
 	}
+}
+
+/// Parse a part file name without its `.m4s` extension.
+pub(crate) fn parse_part(stem: &str) -> Option<(Id, usize)> {
+	let mut fields = stem.split('.').collect::<Vec<_>>();
+	let part = fields.pop()?.parse().ok()?;
+	let id = Id::parse(&fields.join("."))?;
+	Some((id, part))
 }
 
 /// The producing side of a rendition's segment window.
@@ -101,6 +103,9 @@ struct State {
 	phase: Phase,
 	/// Bumped whenever the window is cleared, so a cursor can tell its position is stale.
 	resets: u64,
+	/// The `resets` for which the media watcher last read up to the live edge, `None` until it
+	/// first does: its rows are only the backlog's oldest until then.
+	caught_up: Option<u64>,
 	/// Total rows appended, so a cursor can detect eviction even before its first read.
 	produced: u64,
 	/// The segment still collecting groups, when its parts may be served before it is listed.
@@ -132,8 +137,12 @@ pub(crate) struct Open {
 	pub tag: Arc<str>,
 	/// Its number on the grid.
 	pub segment: u64,
+	/// Where the segment starts, which its parts' windows are counted from.
+	pub pts: moq_net::Timestamp,
 	/// Its groups so far, by start.
 	pub groups: super::grid::Groups,
+	/// Its parts so far, each closed for good.
+	pub parts: Vec<super::playlist::Part>,
 	/// It will be listed starting a new discontinuity.
 	pub broken: bool,
 }
@@ -260,12 +269,14 @@ pub(crate) struct Row {
 	pub tag: Arc<str>,
 	/// The groups the segment holds, by start.
 	pub groups: super::grid::Groups,
+	/// The parts it lists, each a fixed window of its groups' timing.
+	pub parts: Vec<super::playlist::Part>,
 	/// Presentation duration.
 	pub duration: Duration,
 	/// Where its `EXTINF` starts, after any time covered by the preceding segment.
 	pub pts: moq_net::Timestamp,
-	/// Where its media starts: its first group's first sample, which its CMAF `tfdt` carries, and
-	/// so what its DASH `S@t` and wall-clock time name. For a gap this is its adjusted start.
+	/// Where its media starts, as given by its first sample's CMAF `tfdt` and wall-clock time.
+	/// For a gap this is its adjusted start.
 	pub media: moq_net::Timestamp,
 	/// The segment's ending presentation timestamp (`pts + duration`), for window eviction.
 	pub end: Duration,
@@ -290,9 +301,6 @@ pub(crate) struct Row {
 /// A consistent read of the window, for rendering one playlist (the serve path only).
 pub(crate) struct Window {
 	/// A backwards jump may reuse both a segment number and its first group.
-	#[cfg(feature = "server")]
-	pub resets: u64,
-	#[cfg(feature = "server")]
 	pub open: Option<Open>,
 	/// The `EXT-X-MEDIA-SEQUENCE` of the first listed segment.
 	pub sequence: u64,
@@ -382,6 +390,10 @@ impl Cursor {
 }
 
 /// The next segment a [`Consumer`] should emit, resolved from the window.
+#[expect(
+	clippy::large_enum_variant,
+	reason = "a ready row avoids an allocation on the recording path"
+)]
 enum Next {
 	/// A segment is ready to fetch, at the cursor's position.
 	Ready(Row),
@@ -395,10 +407,7 @@ impl State {
 	/// Snapshot the current window. Every row is a complete segment, so all are listed.
 	fn window(&self) -> Window {
 		Window {
-			#[cfg(feature = "server")]
 			open: self.open.clone(),
-			#[cfg(feature = "server")]
-			resets: self.resets,
 			sequence: self.sequence,
 			discontinuity: self.rows.front().map_or(self.discontinuity, |row| row.discontinuity),
 			segments: self.rows.iter().cloned().collect(),
@@ -419,6 +428,20 @@ impl State {
 		self.open = None;
 	}
 
+	/// Clear a window after an index jumps forward, without making the watch resubscribe. Existing
+	/// cursors are told they lost their rows, while the watcher keeps its decoded index and marks the
+	/// next row as a discontinuity.
+	fn reset_window(&mut self) {
+		self.rows.clear();
+		self.listed.clear();
+		self.grace.clear();
+		self.retained.clear();
+		self.media_count = 0;
+		self.media_duration = Duration::ZERO;
+		self.lost_before = self.produced;
+		self.open = None;
+	}
+
 	/// The rows served at `now`: those listed, then the media that left the playlist too recently
 	/// for its players to be done with it.
 	fn served(&self, now: Instant) -> impl Iterator<Item = &Row> {
@@ -433,12 +456,6 @@ impl State {
 	/// The served row numbered `segment` by the track tagged `tag`.
 	fn row(&self, tag: &str, segment: u64, now: Instant) -> Option<&Row> {
 		self.served(now).find(|row| row.segment == segment && &*row.tag == tag)
-	}
-
-	/// The served row of `tag` whose media starts exactly at `time` milliseconds.
-	fn row_at(&self, tag: &str, time: u64, now: Instant) -> Option<&Row> {
-		self.served(now)
-			.find(|row| !row.stop && row.media.as_millis() == Ok(time as u128) && &*row.tag == tag)
 	}
 
 	/// A playlist lasting `span` lists every row.
@@ -463,9 +480,7 @@ impl State {
 
 	/// Whether segment `at` of `tag` is open, or listed cut short after opening under it.
 	fn serves_open(&self, tag: &str, at: At, now: Instant) -> bool {
-		let At::Sequence(segment) = at else {
-			return false;
-		};
+		let At::Sequence(segment) = at;
 		let open = self
 			.open
 			.as_ref()
@@ -477,14 +492,9 @@ impl State {
 		matches!(self.phase, Phase::Live)
 	}
 
-	/// Whether a row serves segment `at` of the track tagged `tag`, as [`Producer::row`] and
-	/// [`Producer::segment_number_at`] find it.
-	fn holds(&self, tag: &str, at: At, now: Instant) -> bool {
-		match at {
-			At::Sequence(segment) => self.row(tag, segment, now),
-			At::Pts(time) => self.row_at(tag, time, now),
-		}
-		.is_some()
+	/// Whether a row serves segment `at` of the track tagged `tag`.
+	fn holds(&self, tag: &str, At::Sequence(segment): At, now: Instant) -> bool {
+		self.row(tag, segment, now).is_some()
 	}
 
 	/// Append a burst of rows, which readers see only whole.
@@ -593,6 +603,7 @@ impl Producer {
 				discontinuity: 0,
 				phase: Phase::Live,
 				resets: 0,
+				caught_up: None,
 				produced: 0,
 				open: None,
 				shortened: false,
@@ -638,6 +649,15 @@ impl Producer {
 			&& !matches!(state.phase, Phase::Cut)
 		{
 			state.reset();
+		}
+	}
+
+	/// Clear rows after a forward text-index jump while preserving the watch's subscription.
+	pub(crate) fn clear_window(&self) {
+		if let Ok(mut state) = self.state.write()
+			&& state.live()
+		{
+			state.reset_window();
 		}
 	}
 
@@ -762,6 +782,7 @@ impl Producer {
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
+		// Most frames close no part, and wake nobody.
 		if !state.live() || state.open == open {
 			return;
 		}
@@ -788,7 +809,49 @@ impl Producer {
 		self.state.read().resets
 	}
 
-	/// Register before taking the playlist snapshot, including changes to its open segment.
+	/// [`clear`](Self::clear) the window as its media watcher stops: the next one joins on a backlog
+	/// of its own.
+	#[cfg(feature = "server")]
+	pub fn leave(&self) {
+		if let Ok(mut state) = self.state.write()
+			&& !matches!(state.phase, Phase::Cut)
+		{
+			state.reset();
+			state.caught_up = None;
+		}
+	}
+
+	/// The media watcher read up to the live edge, unless the window was cleared more than `resets`
+	/// times since.
+	pub fn mark_caught_up(&self, resets: u64) {
+		if let Ok(mut state) = self.state.write()
+			&& state.resets == resets
+		{
+			state.caught_up = Some(resets);
+		}
+	}
+
+	/// Whether [`mark_caught_up`](Self::mark_caught_up) last marked the window after `resets` clears.
+	#[cfg(feature = "server")]
+	pub fn caught_up(&self, resets: u64) -> bool {
+		self.state.read().caught_up == Some(resets)
+	}
+
+	/// Poll until the media watcher first reads up to the live edge, or lists no more rows. Clearing
+	/// the window under it refills from live media alone, with no backlog to wait for.
+	pub fn poll_joined(&self, waiter: &kio::Waiter) -> Poll<()> {
+		match self
+			.state
+			.poll_ref(waiter, |state| match state.caught_up.is_some() || !state.live() {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			}) {
+			Poll::Ready(_) => Poll::Ready(()),
+			Poll::Pending => Poll::Pending,
+		}
+	}
+
+	/// Register before taking a playlist snapshot, including changes to its open segment.
 	#[cfg(feature = "server")]
 	pub fn observe(&self, waiter: &kio::Waiter) {
 		let _ = self.state.poll_ref(waiter, |_| Poll::<()>::Pending);
@@ -832,15 +895,6 @@ impl Producer {
 		}
 	}
 
-	/// The number of the segment whose media starts exactly at `time` milliseconds (DASH `$Time$`
-	/// addressing), or `None` when no [served](Self::row) row starts there. Exact match is safe
-	/// because the rendered `S@t` and this lookup convert the same [`Row::media`] the same way. A
-	/// stop is never rendered, so it never answers, even where content resumes at its pts.
-	pub fn segment_number_at(&self, tag: &str, time: u64) -> Option<u64> {
-		let state = self.state.read();
-		state.row_at(tag, time, kio::clock::now()).map(|row| row.segment)
-	}
-
 	/// The first groups of the newest segments holding media, to bootstrap an inline-parameter-set
 	/// codec's init from (a segment starts at a group, and a group at a keyframe), in the order to
 	/// try them: the newest whose first group is complete, read from cache at once, then the
@@ -877,14 +931,9 @@ impl Producer {
 	#[cfg(feature = "server")]
 	pub fn poll_indexed(&self, waiter: &kio::Waiter, tag: &str, at: At) -> Poll<()> {
 		let now = kio::clock::now();
-		let reached = |row: &Row| match at {
-			// Every tag numbers segments on the one grid, so a later one passed it.
-			At::Sequence(segment) => row.segment > segment || row.segment == segment && &*row.tag == tag,
-			At::Pts(time) => {
-				let media = row.media.as_millis().is_ok_and(|media| media >= u128::from(time));
-				!row.stop && &*row.tag == tag && media
-			}
-		};
+		let At::Sequence(segment) = at;
+		// Every tag numbers segments on the one grid, so a later one passed it.
+		let reached = |row: &Row| row.segment > segment || row.segment == segment && &*row.tag == tag;
 		match self.state.poll_ref(waiter, |state| {
 			let serves = state.holds(tag, at, now) || state.serves_open(tag, at, now);
 			match !state.live() || serves || state.rows.iter().any(reached) {
@@ -969,6 +1018,7 @@ impl Producer {
 			skip_budget: kio::coop::Budget::new(3),
 			feed: None,
 			fetch: None,
+			text_read: None,
 			progress: Progress::default(),
 		}
 	}
@@ -1021,12 +1071,6 @@ impl Parts {
 	#[cfg(feature = "server")]
 	pub(crate) fn listed(&self) -> bool {
 		self.listed
-	}
-
-	/// Read on from part `next`, for a reader that already knows those before it.
-	#[cfg(feature = "server")]
-	pub(crate) fn resume(&mut self, next: usize) {
-		self.next = next;
 	}
 
 	/// The next part, or how the segment ended.
@@ -1112,6 +1156,8 @@ pub struct Consumer {
 	feed: Option<Feed>,
 	/// The next row's media being fetched or sized, kept across polls.
 	fetch: Option<Fetch>,
+	/// The next text row's WebVTT body being decoded, kept across polls.
+	text_read: Option<super::rendition::text::Read>,
 	progress: Progress,
 }
 
@@ -1200,6 +1246,9 @@ impl Consumer {
 	/// The rendition's CMAF init segment, built once and cached; `None` until it can be built
 	/// (an inline-parameter-set codec needs the first segment first).
 	pub async fn init(&self) -> Result<Option<Bytes>> {
+		if self.rendition.kind == super::Kind::Text {
+			return Ok(None);
+		}
 		let mut load = LoadInit::default();
 		kio::wait(|waiter| self.rendition.poll_latest_init(waiter, &mut load)).await
 	}
@@ -1213,6 +1262,43 @@ impl Consumer {
 	/// never advances the cursor.
 	#[kio::wrapper]
 	pub fn poll_peek(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Info>>> {
+		if self.rendition.kind == super::Kind::Text {
+			loop {
+				let row = ready!(self.poll_row(waiter))?;
+				let Some(row) = row else {
+					return Poll::Ready(Ok(None));
+				};
+				if row.stop {
+					self.text_read = None;
+					self.cursor.read();
+					return Poll::Ready(Ok(Some(Info {
+						segment: row.segment,
+						bytes: 0,
+						duration: row.duration,
+						program_date_time: self.rendition.wall_clock(row.media),
+						discontinuity: row.discontinuity,
+					})));
+				}
+				let result = {
+					let read = self.text_read.get_or_insert_default();
+					ready!(read.poll(&self.rendition, &row, waiter))
+				};
+				self.text_read = None;
+				let body = result?;
+				let Some(body) = body else {
+					ready!(self.poll_skip(waiter, row.segment))?;
+					continue;
+				};
+				self.cursor.read();
+				return Poll::Ready(Ok(Some(Info {
+					segment: row.segment,
+					bytes: body.len(),
+					duration: row.duration,
+					program_date_time: self.rendition.wall_clock(row.media),
+					discontinuity: row.discontinuity,
+				})));
+			}
+		}
 		if self.fetch.as_ref().is_some_and(|fetch| !fetch.sizes()) {
 			self.fetch = None;
 			*self.progress.waiting.lock().expect("recording status poisoned") = None;
@@ -1269,6 +1355,9 @@ impl Consumer {
 	/// media drains after End or Restart. A replacement's media is never read under the old rows.
 	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Segment>>> {
+		if self.rendition.kind == super::Kind::Text {
+			return self.poll_next_text(waiter);
+		}
 		if self.fetch.as_ref().is_some_and(Fetch::sizes) {
 			self.fetch = None;
 			*self.progress.waiting.lock().expect("recording status poisoned") = None;
@@ -1302,6 +1391,47 @@ impl Consumer {
 			program_date_time: self.rendition.wall_clock(row.media),
 			discontinuity: row.discontinuity,
 		})))
+	}
+
+	fn poll_next_text(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Segment>>> {
+		loop {
+			let row = ready!(self.poll_row(waiter))?;
+			let Some(row) = row else {
+				return Poll::Ready(Ok(None));
+			};
+			if row.stop {
+				self.cursor.emit();
+				return Poll::Ready(Ok(Some(Segment {
+					segment: row.segment,
+					media: None,
+					duration: row.duration,
+					program_date_time: self.rendition.wall_clock(row.media),
+					discontinuity: row.discontinuity,
+				})));
+			}
+			let read = self.text_read.get_or_insert_default();
+			let body = match ready!(read.poll(&self.rendition, &row, waiter)) {
+				Ok(body) => body,
+				Err(err) => {
+					self.text_read = None;
+					return Poll::Ready(Err(err));
+				}
+			};
+			let Some(media) = body else {
+				self.text_read = None;
+				ready!(self.poll_skip(waiter, row.segment))?;
+				continue;
+			};
+			self.text_read = None;
+			self.cursor.emit();
+			return Poll::Ready(Ok(Some(Segment {
+				segment: row.segment,
+				media: Some(media),
+				duration: row.duration,
+				program_date_time: self.rendition.wall_clock(row.media),
+				discontinuity: row.discontinuity,
+			})));
+		}
 	}
 
 	fn poll_skip(&mut self, waiter: &kio::Waiter, segment: u64) -> Poll<Result<()>> {
@@ -1401,6 +1531,7 @@ mod tests {
 			segment,
 			tag: Arc::from(tag("video.hls", b"")),
 			groups: super::super::grid::Groups::one(group),
+			parts: Vec::new(),
 			duration: Duration::from_millis(duration_ms),
 			pts,
 			media: pts,
@@ -1412,23 +1543,6 @@ mod tests {
 			content: None,
 			original: None,
 		}
-	}
-
-	// Content that resumes at the pts it stopped shares a `$Time$` with the stop, which the MPD
-	// omits, so the time names the resumed segment.
-	#[test]
-	fn a_time_names_the_resumed_segment_not_the_stop() {
-		let live = Producer::new(0);
-		let window = Duration::from_secs(30);
-		live.push(row(0, 0, 0, 4_000), window);
-		let mut stop = row(1, 1, 4_000, 0);
-		stop.groups = Default::default();
-		stop.stop = true;
-		live.push(stop, window);
-		live.push(row(2, 1, 4_000, 4_000), window);
-		let tag = tag("video.hls", b"");
-		assert_eq!(live.segment_number_at(&tag, 4_000), Some(2));
-		assert_eq!(live.segment_number_at(&tag, 0), Some(0));
 	}
 
 	#[test]
@@ -1686,7 +1800,7 @@ mod tests {
 		assert_ne!(tag("video.hls", b"x"), tag("video.hlsx", b""));
 		assert_eq!(tag("video.hls", b"").len(), 11);
 		// Edges on other releases derive the same URLs: the first 4 bytes of SHA-256("video.hls\0a").
-		assert_eq!(tag("video.hls", b"a"), "r8-93317179");
+		assert_eq!(tag("video.hls", b"a"), "r9-93317179");
 		assert!(tag("a.b/c", b"")[3..].chars().all(|c| c.is_ascii_hexdigit()));
 	}
 

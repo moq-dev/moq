@@ -25,7 +25,7 @@ pub(crate) fn init_default() {
 	if let State::Unset = *state {
 		// Fails on the host's own subscriber, or a `RUST_LOG` we cannot apply, which may be meant for
 		// another library. Neither may fail the call that started the runtime: `moq_log_level` reports it.
-		if let Ok(handle) = Log::new(Level::ERROR).init_handle() {
+		if let Ok(handle) = Log::new(Level::ERROR).init() {
 			*state = State::Default(handle);
 		}
 	}
@@ -47,7 +47,7 @@ pub fn moq_log_level(level: String) -> Result<(), MoqError> {
 
 	let mut state = STATE.lock().checked()?;
 	match &*state {
-		State::Unset => Log::new(level).init(),
+		State::Unset => Log::new(level).init().map(drop),
 		State::Default(handle) => handle.set_level(level),
 		State::Chosen => {
 			return Err(MoqError::Log {

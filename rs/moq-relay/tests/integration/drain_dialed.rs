@@ -30,6 +30,7 @@ struct Node {
 	cluster: moq_relay::cluster::Cluster,
 	/// An embedder's clone, which must not keep the stats broadcast going.
 	_producer: moq_stats::Producer,
+	_whole: moq_net::stats::Level,
 	trigger: shutdown::Trigger,
 	shutdown: shutdown::Observer,
 	running: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -40,8 +41,8 @@ impl Node {
 	/// peer and admitting every session as one.
 	async fn start(name: &str, peers: &[u16], drain: Duration) -> Self {
 		let mut config = crate::relay_config();
-		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-		config.listen.tls.generate = vec!["localhost".into()];
+		config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tls.generate = vec!["localhost".into()];
 		config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 		config.drain_timeout = Some(drain.into());
 		// Counted, but published only once.
@@ -52,7 +53,7 @@ impl Node {
 		config.connect.websocket.enabled = Some(false);
 		// Only lite-07 carries the route layer, which a relay offers only when asked.
 		let lite07: moq_net::Version = "moq-lite-07".parse().unwrap();
-		config.listen.version = vec![lite07];
+		config.listen.config.version = vec![lite07];
 		config.connect.version = vec![lite07];
 		config.cluster.connect = peers
 			.iter()
@@ -73,6 +74,8 @@ impl Node {
 		});
 		let port = relay.quic_addr().expect("bound UDP").port();
 		let stats = relay.cluster().stats.clone();
+		// Before the only drain.
+		let whole = stats.level(moq_net::Path::empty());
 		let origin = relay.cluster().origin.clone();
 		let cluster = relay.cluster().clone();
 		let producer = relay.stats().clone();
@@ -90,6 +93,7 @@ impl Node {
 			origin,
 			cluster,
 			_producer: producer,
+			_whole: whole,
 			trigger,
 			shutdown,
 			running,
@@ -482,7 +486,10 @@ async fn stats_end_with_the_accepted_sessions(a: &Node, l: Node, drain: Duration
 	// The link and the publisher, which has left.
 	assert_eq!((sessions.sessions_started, sessions.sessions_ended), (2, 1), "{last:?}");
 	let failed = sessions.sessions_failed;
-	let failed = failed.idle_timeout + failed.transport + failed.application + failed.expired;
+	let failed: u64 = moq_net::stats::Failure::ALL
+		.iter()
+		.map(|&kind| failed.count(kind))
+		.sum();
 	assert_eq!(failed, u64::from(crashes), "{last:?}");
 
 	let observer = l.shutdown.clone();
@@ -597,7 +604,7 @@ async fn http_reads_reach_the_final_stats(path: &str) -> moq_stats::Totals {
 
 	let mut sum = moq_stats::Totals::default();
 	for totals in last_frame(totals).await.values() {
-		sum.add(*totals);
+		sum.add(totals.clone());
 	}
 	l.stop().await;
 	assert!(started.elapsed() < DRAIN, "L held its link to the deadline");

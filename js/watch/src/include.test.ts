@@ -106,7 +106,7 @@ it("reads a listed include's catalog but no media, keeping its rendition IDs its
 		}
 
 		// An unlisted ID leaves the child disabled.
-		expect(source.include(selection, "unknown").in.enabled.peek()).toBe(false);
+		expect(source.include(selection, "unknown").enabled.peek()).toBe(false);
 
 		// Dropping the selection releases the media; closing the root releases the catalog.
 		selection.close();
@@ -192,7 +192,9 @@ it("tracks the include entry without reopening it on unrelated catalog updates",
 	const firstCatalog = defined(publish(origin, "room/first.hang").createTrack(Catalog.TRACK));
 	new Json.Snapshot.Producer<Catalog.Root>({ track: firstCatalog, deltas: false }).update({}, key());
 	publish(origin, "room/second.hang");
-	const catalog = new Signal(Catalog.RootSchema.parse({ include: { extra: { broadcast: "./first.hang" } } }));
+	const catalog = new Signal<Catalog.Root | undefined>(
+		Catalog.RootSchema.parse({ include: { extra: { broadcast: "./first.hang" } } }),
+	);
 	const parent = new Broadcast({
 		origin,
 		name: Path.from("room/main.hang"),
@@ -235,7 +237,7 @@ it("tracks the include entry without reopening it on unrelated catalog updates",
 		// Removing the entry disables the child.
 		catalog.set(Catalog.RootSchema.parse({}));
 		await waitFor(child.out.active, (value) => value === undefined);
-		expect(child.in.enabled.peek()).toBe(false);
+		expect(child.enabled.peek()).toBe(false);
 		expect(child.out.active.peek()).toBeUndefined();
 	} finally {
 		owner.close();
@@ -323,7 +325,7 @@ it("shares the parent's resolution across catalog updates", async () => {
 				empty: { broadcast: "" },
 			},
 		});
-	const catalog = new Signal(entries());
+	const catalog = new Signal<Catalog.Root | undefined>(entries());
 	const parent = new Broadcast({
 		origin,
 		name: Path.from("room/main.hang"),
@@ -344,8 +346,8 @@ it("shares the parent's resolution across catalog updates", async () => {
 		expect(self.out.active.peek()).toBe(parent.out.active.peek());
 		const empty = parent.include(owner, "empty");
 		await waitFor(empty.out.active, (value) => value !== undefined && value === parent.out.active.peek());
-		expect(empty.in.name.peek()).toBe(Path.from("room/main.hang"));
-		expect(empty.in.enabled.peek()).toBe(true);
+		expect(empty.path.peek()).toBe(Path.from("room/main.hang"));
+		expect(empty.enabled.peek()).toBe(true);
 
 		expect(extraCatalog.demand().wanted.peek()).toBe(true);
 		let withdrawals = 0;
@@ -422,7 +424,7 @@ it("offers every include's renditions to selection, subscribing only the selecte
 			video: { renditions: own },
 			include: { ladder: { broadcast: "./ladder.hang" } },
 		});
-	const catalog = new Signal(root({ hd: sized(1920, 1080, 5_000_000) }));
+	const catalog = new Signal<Catalog.Root | undefined>(root({ hd: sized(1920, 1080, 5_000_000) }));
 	const broadcast = new Broadcast({ origin, name: Path.from("room/main.hang"), catalogFormat: "manual", catalog });
 	const rate = new Signal<number | undefined>(1_000_000);
 	const source = new Source({ broadcast, rate });

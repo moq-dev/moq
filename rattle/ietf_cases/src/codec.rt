@@ -1,0 +1,170 @@
+//! Reads bytes as each thing that a peer may send, and writes them again.
+
+use kixel_net::Path;
+use moq_coding::coding::Encoder;
+use moq_wire_ietf::Facts;
+use moq_wire_ietf_data::datagram::Datagram;
+use moq_wire_ietf_data::{ext, fetch, props, subgroup};
+use moq_wire_ietf_wire::filter::{Fill, Filter, Last, Location, Order};
+use moq_wire_ietf_wire::message::{self, Message, Track, Wanted};
+use moq_wire_ietf_wire::params::Params;
+use moq_wire_ietf_wire::setup::Setup;
+use moq_wire_ietf_wire::{Fault, Version};
+
+use crate::net::version;
+
+/// What bytes are read as.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum What {
+    /// A control message with its type and its length.
+    Message,
+    /// The properties of a track.
+    Track,
+    /// Those that we say of it to whoever subscribes, by way of its `ext`.
+    Facts,
+    /// The properties of an object.
+    Object,
+    /// All of a stream with a group.
+    Subgroup,
+    /// All of a stream with what was fetched.
+    Fetch,
+    Datagram,
+}
+
+fn message(bytes: &[u8], version: Version) -> Option<Vec<u8>> {
+    let raw = match message::split(bytes, version) {
+        Ok(Some(raw)) if raw.len == bytes.len() => raw,
+        _ => return None,
+    };
+    Message::read(raw, version).ok()?.write(version).ok()
+}
+
+fn subgroup(bytes: &[u8], version: Version) -> Option<Vec<u8>> {
+    let mut rest = bytes;
+    let mut reader = subgroup::Reader::new(version);
+    let mut w = Encoder::new(Vec::new(), version.form());
+    let mut writer = None;
+    for _ in 0..=bytes.len() {
+        match reader.next(&mut rest).ok()? {
+            subgroup::Got::Header(header) => writer = Some(subgroup::Writer::new(header, &mut w).ok()?),
+            subgroup::Got::Object { id, properties, len } => {
+                writer.as_mut()?.object(id, properties, len, &mut w).ok()?;
+            }
+            subgroup::Got::Bytes(bytes) => w.slice(bytes),
+            subgroup::Got::EndOfGroup { id } => writer.as_mut()?.end(id, false, &mut w).ok()?,
+            subgroup::Got::EndOfTrack { id } => writer.as_mut()?.end(id, true, &mut w).ok()?,
+            subgroup::Got::More => break,
+        }
+    }
+    if reader.may_end() && rest.is_empty() { Some(w.finish()) } else { None }
+}
+
+fn fetch(bytes: &[u8], version: Version) -> Option<Vec<u8>> {
+    let mut rest = bytes;
+    let mut reader = fetch::Reader::new(version, Order::Ascending);
+    let mut w = Encoder::new(Vec::new(), version.form());
+    let mut writer = None;
+    for _ in 0..=bytes.len() {
+        match reader.next(&mut rest).ok()? {
+            fetch::Got::Header { id } => writer = Some(fetch::Writer::new(id, version, &mut w).ok()?),
+            fetch::Got::Object { at, is_datagram: _, properties, len } => {
+                writer.as_mut()?.object(at, 128, properties, len, &mut w).ok()?;
+            }
+            fetch::Got::Bytes(bytes) => w.slice(bytes),
+            fetch::Got::Range { last, is_known } => writer.as_mut()?.range(last, is_known, &mut w).ok()?,
+            fetch::Got::End { is_track: _ } => writer.as_mut()?.end(&mut w).ok()?,
+            fetch::Got::More => break,
+        }
+    }
+    if reader.may_end() && rest.is_empty() { Some(w.finish()) } else { None }
+}
+
+/// What a session of the draft `to` writes for bytes that one of the draft `from` read, or `None` if that refused them. Only
+/// properties go from one draft to another.
+pub fn again(what: What, bytes: &[u8], from: u64, to: u64) -> Option<Vec<u8>> {
+    let from = version(from)?;
+    let to = version(to)?;
+    match what {
+        What::Message => message(bytes, from),
+        What::Track => props::Track::read(bytes, from).ok()?.write(from),
+        What::Facts => Facts::read(bytes, from).ok()?.write(to),
+        What::Object => {
+            let mut object = props::Object::read(bytes, from).ok()?;
+            object.rest = match object.rest {
+                Some(rest) => ext::object(&rest, from, to),
+                None => None,
+            };
+            object.write(to)
+        }
+        What::Subgroup => subgroup(bytes, from),
+        What::Fetch => fetch(bytes, from),
+        What::Datagram => Datagram::read(bytes, from).ok()?.write(from).ok(),
+    }
+}
+
+/// The `ext` that a session of this draft gives a track that came with these properties.
+pub fn track_ext(properties: &[u8], draft: u64) -> Option<Vec<u8>> {
+    Facts::read(properties, version(draft)?).ok()?.ext
+}
+
+/// Why a control message is refused: the session closes with a code, or only the request gets one.
+pub fn fault(bytes: &[u8], draft: u64) -> Option<(bool, u64)> {
+    let version = version(draft)?;
+    let fault = match message::split(bytes, version) {
+        Ok(None) => return None,
+        Ok(Some(raw)) => match Message::read(raw, version) {
+            Ok(_) => return None,
+            Err(fault) => fault,
+        },
+        Err(fault) => fault,
+    };
+    match fault {
+        Fault::Session(code) => Some((true, code)),
+        Fault::Request(code) => Some((false, code)),
+    }
+}
+
+/// The SETUP of a peer that says nothing of itself.
+pub fn setup(draft: u64) -> Vec<u8> {
+    let Some(version) = version(draft) else { return Vec::new() };
+    match Message::setup(&Setup::default(), version).and_then(|message| message.write(version)) {
+        Ok(bytes) => bytes,
+        Err(_) => Vec::new(),
+    }
+}
+
+/// One of the requests that a peer may have for the track `cam/video`.
+pub fn request(kind: u8, id: u64, draft: u64) -> Vec<u8> {
+    let (Some(version), Ok(namespace)) = (version(draft), Path::new("cam")) else { return Vec::new() };
+    let track = Track { namespace: namespace.clone(), name: "video".to_string() };
+    let params = Params::default();
+    let start = Location { group: 0, object: 0 };
+    let message = match kind % 9 {
+        0 => Message::Subscribe { id, track, params },
+        1 => {
+            let fill = if version.since(20) {
+                Some(Fill { filter: Some(Filter::Back(1)), order: None, is_ranged: false })
+            } else {
+                None
+            };
+            Message::Subscribe { id, track, params: Params { filter: Some(Filter::Next), fill, ..params } }
+        }
+        2 => Message::TrackStatus { id, track, params },
+        3 if version.since(20) => {
+            let last = Some(Last { group: 3, object: None });
+            let filter = Some(Filter::Range { start, last });
+            Message::Fetch { id, wanted: Wanted::Track(track), params: Params { filter, ..params } }
+        }
+        3 => Message::Fetch { id, wanted: Wanted::Range { track, start, end: Location { group: 3, object: 0 } }, params },
+        4 if version.since(20) => Message::Fetch { id, wanted: Wanted::Track(track), params },
+        4 => Message::Fetch { id, wanted: Wanted::Joining { id: id.saturating_sub(2), back: 0 }, params },
+        5 => Message::PublishNamespace { id, namespace: Path::new("other").unwrap_or(namespace), params },
+        6 => Message::SubscribeNamespace { id, prefix: Path::empty(), params },
+        7 => {
+            let params = Params { forward: Some(false), ..params };
+            Message::Publish { id, track, alias: 9, params, properties: Vec::new() }
+        }
+        _ => Message::Update { id, params },
+    };
+    message.write(version).unwrap_or(Vec::new())
+}

@@ -27,8 +27,8 @@ pub struct Args {
 	pub group: Option<u64>,
 
 	/// Print one JSON object per frame instead of the concatenated payloads.
-	#[usage(long)]
-	pub json: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub json: Option<bool>,
 }
 
 /// One frame of `--json` output.
@@ -143,7 +143,10 @@ async fn fetch_from(
 		// arriving in parallel is never missed if the peer does not yet serve `path`.
 		let mut following = consumer.follow(path, None)?;
 
-		let direct = match connection.as_ref().and_then(|conn| conn.consume_broadcast(path).ok()) {
+		let direct = match connection
+			.as_ref()
+			.and_then(|conn| conn.live()?.consume_broadcast(path).ok())
+		{
 			Some(broadcast) => {
 				let binding = moq_mux::Source::new(consumer.clone(), broadcast).bind(None)?;
 				fetch_group(&binding, &args.track, args.group).await.ok()
@@ -177,7 +180,7 @@ async fn fetch_from(
 			.await
 			.with_context(|| format!("failed to read group {start} of `{}`", args.track))?
 		{
-			match args.json {
+			match args.json.unwrap_or_default() {
 				true => {
 					let mut line = serde_json::to_vec(&Frame {
 						group: start,

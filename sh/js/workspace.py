@@ -171,9 +171,12 @@ def selection(root, paths, units=None):
         "directories": {name: p["directory"] for name, p in packages.items()},
         "manifests": {name: p["manifest"] for name, p in packages.items()},
         "inputs": sorted(set().union(*(p["inputs"] for p in packages.values()))),
+        # Keep the complete reader map so unitized runs can classify inputs from unselected packages.
+        "input_readers": {name: p["inputs"] for name, p in packages.items()},
         "all": fallback,
         # An explicit `--all`, unlike a shared input selecting every package, builds the full site.
         "full": paths is None and units is None,
+        "units": units is not None,
     }
 
 
@@ -202,13 +205,27 @@ def test_capacity():
     below makes the same budget apply to every workspace.py process in this checkout.
     """
     cpus = max(1, os.cpu_count() or 1)
-    base = max(1, min(8, cpus // 2))
+    base = max(1, min(8, worker_budget(), cpus // 2))
     try:
         load = max(0.0, os.getloadavg()[0])
     except (AttributeError, OSError):
         load = 0.0
     pressure = max(0.0, 1.0 - max(0.0, load - 1.0) / cpus)
     return max(1, min(base, math.floor(base * pressure)))
+
+
+def worker_budget():
+    """The shared per-checkout worker budget used by non-test Bun work."""
+    cpus = max(1, os.cpu_count() or 1)
+    value = os.environ.get("QUEST_WORKERS")
+    if value:
+        budget = int(value)
+        if budget < 1:
+            raise ValueError("QUEST_WORKERS must be a positive integer")
+        return budget
+    if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("CHECK_DEDICATED_HOST") == "1":
+        return cpus
+    return min(cpus, 8)
 
 
 def closure(manifests, names, fields=("dependencies", "peerDependencies")):
@@ -226,17 +243,29 @@ def closure(manifests, names, fields=("dependencies", "peerDependencies")):
     return found
 
 
-def unmapped(root, paths):
+def unmapped(root, paths, packages=None):
     """Existing inputs the dispatcher's static JS impact map misses, so changing one would skip its readers."""
-    impact = re.compile(
-        re.search(r"^module js '([^']*)'", (root / "sh/dispatch.d/js.sh").read_text(encoding="utf-8"), re.M).group(1)
-    )
+    dispatch = (root / "sh/dispatch.d/js.sh").read_text(encoding="utf-8")
+    patterns = dict(re.findall(r"^module (js|js_doc) '([^']*)'", dispatch, re.M))
+    package_impact = re.compile(f"(?:{patterns['js']})")
+    site_impact = re.compile(f"(?:{patterns.get('js_doc', patterns['js'])})")
+
+    def impacts(path):
+        if packages is None:
+            return package_impact, site_impact
+        readers = [name for name, targets in packages.items() if any(reads(path, target) for target in targets)]
+        if readers and set(readers) <= {SITE, SITE_REFERENCE}:
+            return package_impact, site_impact
+        return (package_impact,)
+
     # A directory input matches through the files under it, and an import through its file.
     return [
         path
         for path in paths
         if any((root / c).exists() for c in (path, *(path + e for e in SOURCES)))
-        and not any(impact.search(c) for c in (path, path + "/", *(path + e for e in SOURCES)))
+        and not any(
+            impact.search(c) for impact in impacts(path) for c in (path, path + "/", *(path + e for e in SOURCES))
+        )
     ]
 
 
@@ -299,24 +328,36 @@ def site_key(root, plan, built):
 
 
 @contextlib.contextmanager
-def dist_lock():
-    """Serialize this script's builds, and the checks reading their dist/, across concurrent runs.
-
-    `quest test` runs each package as its own concurrent workspace.py, and each one needs
-    dist/ for itself and the dependencies its checks load, so one run's build must not delete
-    a dist/ another run is building or reading.
-    """
+def dist_lock(name=None, shared=False):
+    """Lock one package's dist, or the whole tree for an external command."""
     (ROOT / ".tmp").mkdir(exist_ok=True)
-    with (ROOT / ".tmp/js-dist.lock").open("ab") as lock:
+    if name is None:
+        path = ROOT / ".tmp/js-dist.lock"
+    else:
+        digest = hashlib.sha256(name.encode()).hexdigest()[:16]
+        path = ROOT / f".tmp/js-dist-{digest}.lock"
+    with path.open("ab") as lock:
         # Native Windows supports sequential recipes; Unix coordinates parallel runs.
         if os.name != "nt":
             import fcntl
 
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, mode | fcntl.LOCK_NB)
             except BlockingIOError:
-                print("js: waiting for another run's dist/ builds", flush=True)
-                fcntl.flock(lock, fcntl.LOCK_EX)
+                print(f"js: waiting for {name or 'the'} dist/ lock", flush=True)
+                fcntl.flock(lock, mode)
+        yield
+
+
+@contextlib.contextmanager
+def dist_locks(names, shared=True, exclusive=()):
+    """Hold package dist locks in a stable order to avoid lock inversions."""
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(dist_lock(None, shared=True))
+        exclusive = set(exclusive)
+        for name in sorted(set(names)):
+            stack.enter_context(dist_lock(name, shared=shared and name not in exclusive))
         yield
 
 
@@ -434,7 +475,7 @@ def run(action, plan):
     # dependency resolves to its sources, so no build in this run reads a dist/ another one writes
     # (dist_lock covers concurrent runs), and more at once would only queue on the CPUs and
     # stretch the tests' wall-clock deadlines.
-    slots = threading.BoundedSemaphore(os.cpu_count() or 1)
+    slots = threading.BoundedSemaphore(worker_budget())
     printing = threading.Lock()
 
     def script(verb, name, args=()):
@@ -496,26 +537,56 @@ def run(action, plan):
             futures = [pool.submit(run_shard, index, shard) for index, shard in enumerate(shards)]
             return all(future.result() for future in as_completed(futures))
 
-    def scripts(verb, names=packages, report=None):
+    def scripts(
+        verb,
+        names=packages,
+        report=None,
+        raise_failed=True,
+        dispatch_record=None,
+        dispatch_finished=None,
+        dispatch_finished_lock=None,
+    ):
         names = [
             name
             for name in names
             if verb in plan["manifests"][name].get("scripts", {}) and not (verb == "build" and name in INSTALL_BUILT)
         ]
+
+        def invoke(name):
+            if verb != "build":
+                return script(verb, name), False
+            with dist_locks((name,), shared=False):
+                if dispatch_record:
+                    with dispatch_finished_lock:
+                        if dispatch_record.is_file():
+                            dispatch_finished.update(dispatch_record.read_text(encoding="utf-8").splitlines())
+                        if name in dispatch_finished:
+                            return True, True
+                ok = script(verb, name)
+                if ok and report:
+                    report(name)
+                    return True, True
+                return ok, False
+
         with ThreadPoolExecutor(max_workers=max(1, len(names))) as pool:
             if verb == "test":
                 pending = {pool.submit(test_script, name): name for name in names}
             else:
-                pending = {pool.submit(script, verb, name): name for name in names}
+                pending = {pool.submit(invoke, name): name for name in names}
             failed = []
             for future in as_completed(pending):
                 name = pending[future]
-                if not future.result():
+                result = future.result()
+                reported = False
+                if isinstance(result, tuple):
+                    result, reported = result
+                if not result:
                     failed.append(name)
-                elif report:
+                elif report and not reported:
                     report(name)
-        if failed:
+        if failed and raise_failed:
             raise RuntimeError(f"js: {verb} failed in {' '.join(sorted(failed))}")
+        return failed
 
     # Only the local dispatcher creates this marker in its private TMPDIR.
     dispatch = None
@@ -533,72 +604,85 @@ def run(action, plan):
         published = {name for name, p in packages.items() if "release" in p["manifest"].get("scripts", {})}
         reads = ("dependencies", "peerDependencies", "optionalDependencies")
         extra = sorted((set(extra) | closure(manifests, published, reads)) - set(names) - INSTALL_BUILT)
-        with dist_lock():
-            # Include unselected dependencies here, but keep them out of the site cache key.
-            record = dispatch.with_name("moq-js-success") if dispatch else None
-            finished = set(record.read_text(encoding="utf-8").splitlines()) if record and record.is_file() else set()
+        # Include unselected dependencies here, but keep them out of the site cache key.
+        record = dispatch.with_name("moq-js-success") if dispatch else None
+        finished = set(record.read_text(encoding="utf-8").splitlines()) if record and record.is_file() else set()
+        finished_lock = threading.Lock()
 
-            def success(name):
+        def success(name):
+            with finished_lock:
                 finished.add(name)
                 if record:
                     with record.open("a", encoding="utf-8") as output:
                         print(name, file=output)
 
-            remaining = [name for name in [*names, *extra] if name not in finished]
-            if not published:
-                scripts("build", remaining, success)
-                parallel(*checks)
-                return
-            building = {
-                name
-                for name in [*names, *extra]
-                if "build" in manifests[name].get("scripts", {}) and name not in INSTALL_BUILT
-            }
-            waits = {name: closure(manifests, [name], reads) & building for name in published}
-            declared = {name for name in building if "release" in manifests[name].get("scripts", {})}
-            pending = sorted(published)
-            args = ["bun", "js/common/api.ts", "check", "-"]
-            with subprocess.Popen(args, stdin=subprocess.PIPE, text=True) as renderer:
+        remaining = [name for name in [*names, *extra] if name not in finished]
+        if not published:
+            scripts(
+                "build",
+                remaining,
+                success,
+                dispatch_record=record,
+                dispatch_finished=finished,
+                dispatch_finished_lock=finished_lock,
+            )
+            parallel(*checks)
+            return
+        building = {
+            name
+            for name in [*names, *extra]
+            if "build" in manifests[name].get("scripts", {}) and name not in INSTALL_BUILT
+        }
+        waits = {name: closure(manifests, [name], reads) & building for name in published}
+        declared = {name for name in building if "release" in manifests[name].get("scripts", {})}
+        failed = scripts(
+            "build",
+            remaining,
+            success,
+            raise_failed=False,
+            dispatch_record=record,
+            dispatch_finished=finished,
+            dispatch_finished_lock=finished_lock,
+        )
+        # API reports read every published package's dist/ and its built
+        # dependencies. Hold shared locks after all writers have finished so
+        # independent package builds overlap without readers racing a writer.
+        report_locks = declared | (set(published) & finished)
+        args = ["bun", "js/common/api.ts", "check", "-"]
+        with (
+            dist_locks(report_locks, shared=True),
+            subprocess.Popen(args, stdin=subprocess.PIPE, text=True) as renderer,
+        ):
 
-                def send(name):
-                    if renderer.stdin.closed:
-                        return
-                    try:
-                        renderer.stdin.write(
-                            json.dumps({"dir": packages[name]["directory"], "built": built(name)}) + "\n"
-                        )
-                        renderer.stdin.flush()
-                    except BrokenPipeError:
-                        # Keep collecting build failures. Closing can retry the failed flush.
-                        with contextlib.suppress(BrokenPipeError):
-                            renderer.stdin.close()
+            def send(name):
+                if renderer.stdin.closed:
+                    return
+                try:
+                    renderer.stdin.write(json.dumps({"dir": packages[name]["directory"], "built": built(name)}) + "\n")
+                    renderer.stdin.flush()
+                except BrokenPipeError:
+                    # Keep collecting build failures. Closing can retry the failed flush.
+                    with contextlib.suppress(BrokenPipeError):
+                        renderer.stdin.close()
 
-                # A report waits for every dependency build, so a failed one leaves its dependents unreported
-                # rather than rendering them against sources.
-                def flush():
-                    for name in list(pending):
-                        own = name not in building or name in finished
-                        if own and waits[name] <= finished:
-                            pending.remove(name)
-                            send(name)
+            # Only the dependencies the report reads, so its cache key never depends on build order.
+            def built(name):
+                return sorted(plan["directories"][dep] for dep in waits[name] & declared)
 
-                def report(name):
-                    success(name)
-                    flush()
-
-                # Only the dependencies the report reads, so its cache key never depends on build order.
-                def built(name):
-                    return sorted(plan["directories"][dep] for dep in waits[name] & declared)
-
-                flush()
-                scripts("build", remaining, report)
-                disconnected = renderer.stdin.closed
-                renderer.stdin.close()
-                parallel(*checks)
-                if renderer.wait():
-                    raise subprocess.CalledProcessError(renderer.returncode, args)
-                if disconnected:
-                    raise RuntimeError("js: API reporter exited before receiving every package")
+            failed_set = set(failed)
+            for name in sorted(published):
+                if (name not in building or name in finished) and not (waits[name] & failed_set):
+                    send(name)
+            disconnected = renderer.stdin.closed
+            renderer.stdin.close()
+            parallel(*checks)
+            report_status = renderer.wait()
+            if disconnected:
+                raise RuntimeError("js: API reporter exited before receiving every package")
+        if failed:
+            raise RuntimeError(f"js: build failed in {' '.join(sorted(failed))}")
+        if report_status:
+            raise subprocess.CalledProcessError(renderer.returncode, args)
 
     def parallel(*tasks):
         if len(tasks) <= 1:
@@ -618,7 +702,7 @@ def run(action, plan):
         build(packages)
         return
 
-    missing = unmapped(ROOT, plan["inputs"])
+    missing = unmapped(ROOT, plan["inputs"], plan["input_readers"])
     if missing:
         raise RuntimeError(
             "add these cross-tree JS inputs to the js pattern in sh/dispatch.d/js.sh: " + " ".join(missing)
@@ -661,6 +745,23 @@ def run(action, plan):
             finally:
                 Path(name).unlink()
 
+    def static_checks():
+        """Run repository-wide checks once per dispatch, outside package units."""
+        parallel(
+            lambda: command("python3", "sh/rs/stats-docs.py"),
+            lambda: command("python3", "sh/protocol-registry.py"),
+            check_import_meta_env,
+            lambda: command("python3", "sh/js/playwright.py"),
+            lambda: command("bun", "js/common/deps.ts"),
+            check_harnesses,
+        )
+
+    if action == "static":
+        static_checks()
+        return
+    if not plan["units"]:
+        static_checks()
+
     built = [
         name
         for name, package in packages.items()
@@ -682,7 +783,7 @@ def run(action, plan):
 
             def inputs_key():
                 # It reads the built declarations, which another run's build may be replacing.
-                with dist_lock():
+                with dist_locks(set(built) | {SITE}, shared=True):
                     return site_key(ROOT, plan, built) + mode
 
             key = inputs_key()
@@ -695,8 +796,9 @@ def run(action, plan):
             # output checks such as the fragment check.
             if (ROOT / LOCAL_SITE_OUTPUT).exists():
                 shutil.rmtree(ROOT / LOCAL_SITE_OUTPUT)
-            if not script("build", SITE, local_site(ROOT, full)):
-                raise RuntimeError(f"js: build failed in {SITE}")
+            with dist_locks(set(built) | {SITE}, exclusive=(SITE,)):
+                if not script("build", SITE, local_site(ROOT, full)):
+                    raise RuntimeError(f"js: build failed in {SITE}")
             # Record the pass only when nothing it read changed while it ran, since the render holds no
             # dist lock.
             if inputs_key() == key:
@@ -710,41 +812,38 @@ def run(action, plan):
     missing = sorted(closure(plan["manifests"], loaded) - set(packages) - INSTALL_BUILT)
 
     def check_dist():
-        if loaded:
-            command("node", "sh/js/dist-imports.test.mjs", *(packages[name]["directory"] for name in loaded))
-        if "@moq/clock" in packages:
-            command("bun", "sh/js/clock-copies.mjs")
-        for name in ("@moq/watch", "@moq/publish"):
-            if name in packages:
-                path = "./" + packages[name]["directory"] + "/dist/index.js"
-                command("bun", "-e", f"await import({json.dumps(path)})")
-        for name, package in packages.items():
-            manifest = package["manifest"]
-            license = manifest.get("license", "")
-            if (
-                manifest.get("private")
-                or not isinstance(license, str)
-                or not (
-                    re.search(r"(?:^|[^A-Za-z0-9])MIT(?:[^A-Za-z0-9]|$)", license)
-                    and re.search(r"(?:^|[^A-Za-z0-9])Apache-2\.0(?:[^A-Za-z0-9]|$)", license)
-                )
-            ):
-                continue
-            dist = ROOT / package["directory"] / "dist"
-            missing = [notice for notice in ("LICENSE-APACHE", "LICENSE-MIT") if not (dist / notice).is_file()]
-            if missing:
-                raise RuntimeError(f"{name}: dist is missing {', '.join(missing)}")
+        with dist_locks(set(packages) | set(missing), shared=True):
+            if loaded:
+                command("node", "sh/js/dist-imports.test.mjs", *(packages[name]["directory"] for name in loaded))
+            if "@moq/clock" in packages:
+                command("bun", "sh/js/clock-copies.mjs")
+            for name in ("@moq/watch", "@moq/publish"):
+                if name in packages:
+                    path = "./" + packages[name]["directory"] + "/dist/index.js"
+                    command("bun", "-e", f"await import({json.dumps(path)})")
+            for name, package in packages.items():
+                manifest = package["manifest"]
+                license = manifest.get("license", "")
+                if (
+                    manifest.get("private")
+                    or not isinstance(license, str)
+                    or not (
+                        re.search(r"(?:^|[^A-Za-z0-9])MIT(?:[^A-Za-z0-9]|$)", license)
+                        and re.search(r"(?:^|[^A-Za-z0-9])Apache-2\.0(?:[^A-Za-z0-9]|$)", license)
+                    )
+                ):
+                    continue
+                dist = ROOT / package["directory"] / "dist"
+                missing_notices = [
+                    notice for notice in ("LICENSE-APACHE", "LICENSE-MIT") if not (dist / notice).is_file()
+                ]
+                if missing_notices:
+                    raise RuntimeError(f"{name}: dist is missing {', '.join(missing_notices)}")
 
-    # Static checks and package typechecks read no dist/, so they overlap the builds and the checks
+    # Package typechecks read no dist/, so they overlap the builds and the checks
     # of their output.
     parallel(
-        lambda: command("python3", "sh/rs/stats-docs.py"),
-        lambda: command("python3", "sh/protocol-registry.py"),
-        check_import_meta_env,
-        lambda: command("python3", "sh/js/playwright.py"),
-        lambda: command("bun", "js/common/deps.ts"),
         lambda: scripts("check"),
-        check_harnesses,
         lambda: (build(built, check_dist, extra=missing), site()),
     )
 
@@ -767,7 +866,7 @@ def main():
         with dist_lock():
             sys.exit(subprocess.run(sys.argv[2:]).returncode)
     action, source, *names = sys.argv[1:]
-    if action not in ("check", "test", "build", "plan"):
+    if action not in ("check", "test", "build", "plan", "static"):
         raise ValueError(f"unsupported action: {action}")
     if names and source != "--units":
         raise ValueError(main.__doc__)

@@ -10,8 +10,8 @@ description: Answer relay auth requests and mint/verify JWTs in TypeScript
 
 TypeScript twin of [`moq-auth`](/lib/rs/moq-auth):
 
-- **Auth server contract**: validate incoming [moq-relay](/bin/relay/auth) requests with `RequestSchema` and build valid grant responses with `GrantSchema.parse(grant)` in a Worker or Node/Bun server. In 0.22, `RefusalSchema` parses the reason `"limit"` as `"refused"`; to send it, write the refusal JSON yourself.
-- **JWTs**: generate keys, sign and verify relay tokens (interchangeable with Rust and `moq auth`), and authorize paths against prefix grants (with optional `{ path, rate }` bitrate caps).
+- **Auth server contract**: validate incoming [moq-relay](/bin/relay/auth) requests with `RequestSchema` and build valid grant responses with `GrantSchema.parse(grant)` (covering `publish`/`subscribe`, `dial`/`accept`, `push`/`listen`, `mounts`, `publisher`, `metadata`, `link`, and bitrate caps) in a Worker or Node/Bun server. All exported schemas (`RequestSchema`, `GrantSchema`, `RefusalSchema`, `ClaimsSchema`, `JwkSchema`) are opaque `zod/mini` validators; call `.parse()`/`.safeParse()` rather than classic Zod combinators.
+- **JWTs & keys**: generate keys (`SigningKey.generate`), import directional `SigningKey` / `VerifyingKey` / `VerifyingSet`, sign and verify relay tokens (interchangeable with Rust and `moq auth`), and authorize paths against prefix grants (`Prefix`, `Prefixes`, optional `{ path, rate }` bitrate caps).
 
 ```bash
 bun add @moq/auth

@@ -395,7 +395,14 @@ async fn a_forbidding_recheck_carries_its_detail_to_the_end() {
 		let ended = consumer.closed().await;
 		assert_eq!(consumer.detail(), expected, "{reason}");
 		consumer.close(ended, Bytes::default());
-		assert_eq!(log.end().await.detail, expected, "{reason}");
+		assert_eq!(
+			match log.end().await.event {
+				Event::End { detail, .. } => detail,
+				_ => None,
+			},
+			expected,
+			"{reason}"
+		);
 	}
 }
 
@@ -422,7 +429,7 @@ async fn forbid_reports_the_named_detail() {
 		),
 		"{end:?}"
 	);
-	assert_eq!(end.detail, Some(detail));
+	assert!(matches!(end.event, Event::End { detail: Some(ref got), .. } if got == &detail));
 }
 
 /// Regression: a cadence past the clock's range overflowed `Instant` and panicked

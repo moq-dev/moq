@@ -1,0 +1,859 @@
+//! Whether a request has a way from here: the one rule behind where [`Router::step`] and [`Router::standing`] send it, what
+//! a client is shown, and what a routing neighbour is told of the claims it holds.
+//!
+//! A neighbour says of each claim it gives whether it has a way ([`Reach`]), and one that refused a request has none for a
+//! while. Taken at their word, relays could each count on the next one's other way in a circle that leads nowhere. So a
+//! detour leaves the routes the relays offer only once: a relay calls its way a [`Reach::Detour`] only if it leads through a
+//! neighbour whose own is [`Reach::Open`], and those follow the offered routes, which cross no node twice.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+
+use kio::clock::Instant;
+use kixel_net::Path;
+use kixel_route::claim::{ClaimOrder, claim_order, precedence};
+use kixel_route::offer::order;
+use kixel_route::{Best, Broadcast, Change, Claim, Error, Key, Metric, Msg, Next, NodeName, Offer, Order, Queued, Reach};
+use scope_view::ScopeView;
+
+use crate::router::Router;
+
+/// Whether one next hop, or the best of several, takes a request: the better first.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Lead {
+    /// It goes there. For a routing neighbour that sent it, that is this much of a way.
+    To(Next, Reach),
+    /// A route leads there whose neighbour has yet to hear of the claim.
+    Soon,
+    /// It has none now, and may again.
+    Shut,
+    /// It leads back to who asks, or to one that may not serve the path: nothing but a change of those opens it.
+    Barred,
+}
+
+/// Where a request that names no node stands ([`Router::standing`]).
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// It follows `origin`'s claim filed at `filing`.
+    Open { origin: NodeName, filing: Path, next: Next, reach: Reach },
+    /// It waits for a claim that is about to have a way.
+    Soon,
+    /// Every claim it may follow has lost its way, and may have one again.
+    Shut,
+    /// No claim that it may follow ever leads to someone who may serve it, or there is none.
+    Barred,
+}
+
+/// How the givers of one claim order: draining, priority, cost, mark, and session.
+type Giver = (bool, Reverse<i8>, Metric, bool, Key);
+
+impl Lead {
+    /// How far it is from being a way.
+    fn depth(self) -> u8 {
+        match self {
+            Lead::To(_, _) => 0,
+            Lead::Soon => 1,
+            Lead::Shut => 2,
+            Lead::Barred => 3,
+        }
+    }
+}
+
+impl Router {
+    // ---- What takes a request
+
+    /// Whether `peer` is a stream of the session that `asker` is one of, which is never sent back what it asks for.
+    fn is_behind(&self, asker: Option<Key>, peer: Key) -> bool {
+        let Some(asker) = asker else { return false };
+        if asker == peer {
+            return true;
+        }
+        match (self.tag(asker), self.tag(peer)) {
+            (Some(asker), Some(peer)) => asker == peer,
+            _ => false,
+        }
+    }
+
+    /// Whether `peer` refused a request at `path` that follows `claim`, or one for the claim itself, a while ago.
+    fn is_refused(&self, peer: Key, claim: &Broadcast, path: &Path) -> bool {
+        if self.refused.is_empty() {
+            return false;
+        }
+        if let Some(peers) = self.refused.get(claim) {
+            if peers.contains_key(&peer) {
+                return true;
+            }
+        }
+        if claim.0 == *path {
+            return false;
+        }
+        match self.refused.get(&(path.clone(), claim.1.clone())) {
+            Some(peers) => peers.contains_key(&peer),
+            None => false,
+        }
+    }
+
+    /// Whether whoever gives a claim serves all that is below it too, as far as this node knows.
+    pub(crate) fn serves_alike(&self) -> bool {
+        self.limits.is_empty() && self.partial.is_empty() && self.refused.is_empty()
+    }
+
+    /// Whether `peer`, which gave `claim`, may serve the part of it at `path`.
+    pub fn serves(&self, peer: Key, claim: &Broadcast, path: &Path) -> bool {
+        if let Some(limit) = self.limits.get(&peer) {
+            if !limit.allows(path) {
+                return false;
+            }
+        }
+        if self.partial.is_empty() {
+            return true;
+        }
+        match self.partial.get(&(peer, claim.clone())) {
+            Some(limit) => limit.allows(path),
+            None => true,
+        }
+    }
+
+    /// Whether a request at `path` from `asker` that follows `origin`'s `claim` may take `next`, and how good a way that is.
+    pub fn lead(&self, origin: NodeName, next: Next, claim: &Broadcast, path: &Path, asker: Option<Key>) -> Lead {
+        match next {
+            Next::Local(peer) => self.lead_to(peer, claim, path, asker),
+            Next::Via(via) => {
+                for route in self.usable(origin) {
+                    if route.via == via {
+                        return self.lead_by(origin, &route, claim, path, asker);
+                    }
+                }
+                Lead::Shut
+            }
+        }
+    }
+
+    /// [`Router::lead`] to `peer`, which gave this node the claim.
+    pub(crate) fn lead_to(&self, peer: Key, claim: &Broadcast, path: &Path, asker: Option<Key>) -> Lead {
+        if self.is_behind(asker, peer) || !self.serves(peer, claim, path) {
+            return Lead::Barred;
+        }
+        if self.is_refused(peer, claim, path) {
+            return Lead::Shut;
+        }
+        Lead::To(Next::Local(peer), Reach::Open)
+    }
+
+    /// [`Router::lead`] by `route`, one usable to `origin`.
+    pub(crate) fn lead_by(&self, origin: NodeName, route: &Best, claim: &Broadcast, path: &Path, asker: Option<Key>) -> Lead {
+        if self.is_behind(asker, route.via) {
+            return Lead::Barred;
+        }
+        if let Some(asker) = asker {
+            if let Some(asker) = self.peers.get(&asker) {
+                if let Some(node) = asker.routing() {
+                    if route.offer.visits(node) {
+                        return Lead::Barred;
+                    }
+                }
+            }
+        }
+        if self.is_refused(route.via, claim, path) {
+            return Lead::Shut;
+        }
+        if !self.holds(origin, route.via, claim) {
+            return Lead::Soon;
+        }
+        match self.reach_of(origin, route.via, claim) {
+            Reach::Shut => Lead::Shut,
+            reach => Lead::To(Next::Via(route.via), reach),
+        }
+    }
+
+    /// Whether `via`'s copy of `origin`'s claims holds `broadcast` as this node knows it: available, and of the same
+    /// precedence. A neighbour routes to `origin` before its claims reach it, and refuses a request for a claim it has not
+    /// heard, or heard only unavailable or in an older revision.
+    fn holds(&self, origin: NodeName, via: Key, broadcast: &Broadcast) -> bool {
+        let Some(known) = self.known_claim(origin, broadcast) else { return false };
+        let Some(offers) = self.routes.heard().get(&origin) else { return false };
+        let Some(heard) = offers.get(&via) else { return false };
+        match heard.items.get(broadcast) {
+            Some(claim) => !claim.unavailable && precedence(claim.item) == precedence(known.item),
+            None => false,
+        }
+    }
+
+    /// What `via` last said of its way to `origin`'s claim.
+    fn reach_of(&self, origin: NodeName, via: Key, broadcast: &Broadcast) -> Reach {
+        let Some(offers) = self.routes.heard().get(&origin) else { return Reach::Open };
+        let Some(heard) = offers.get(&via) else { return Reach::Open };
+        match heard.reach.get(broadcast) {
+            Some(reach) => *reach,
+            None => Reach::Open,
+        }
+    }
+
+    /// The best next hop for a request at `path` from `asker` that follows `origin`'s `claim`, available or not.
+    pub(crate) fn leads(&self, origin: NodeName, claim: &Broadcast, path: &Path, asker: Option<Key>) -> Lead {
+        if self.is_self(origin) {
+            self.leads_to(origin, claim, path, asker)
+        } else {
+            self.leads_by(origin, claim, path, asker)
+        }
+    }
+
+    /// Of this node's own claim: the neighbour it restates the claim from, else the best other one that gave it.
+    fn leads_to(&self, origin: NodeName, claim: &Broadcast, path: &Path, asker: Option<Key>) -> Lead {
+        let Some(source) = self.sources.get(claim) else { return Lead::Shut };
+        let first = self.lead_to(source.peer, claim, path, asker);
+        if let Lead::To(_, _) = first {
+            return first;
+        }
+        let mut none = first;
+        let Some(held) = self.known_claim(origin, claim) else { return none };
+        let Some(givers) = self.givers.get(claim) else { return none };
+        let (mut is_upstream, mut is_view_local) = (false, false);
+        if let Some(asker) = asker {
+            if let Some(asker) = self.peers.get(&asker) {
+                is_upstream = asker.port.upstream;
+                is_view_local = asker.port.view_local;
+            }
+        }
+        let mut pick: Option<(Giver, Lead)> = None;
+        for (peer, given) in givers {
+            if *peer == source.peer
+                || given.unavailable
+                || precedence(given.item) != precedence(held.item)
+                || self.stale_copy(claim, given, crate::copies::Holder::Peer(*peer))
+                || (is_upstream && given.marked)
+                || (is_view_local && !self.is_local(*peer))
+            {
+                continue;
+            }
+            let lead = self.lead_to(*peer, claim, path, asker);
+            let Lead::To(_, _) = lead else {
+                if lead.depth() < none.depth() {
+                    none = lead;
+                }
+                continue;
+            };
+            let key =
+                (given.draining || self.is_demoted(*peer), Reverse(given.priority), given.cost, given.marked, *peer);
+            let is_better = match &pick {
+                Some((best, _)) => key < *best,
+                None => true,
+            };
+            if is_better {
+                pick = Some((key, lead));
+            }
+        }
+        match pick {
+            Some((_, lead)) => lead,
+            None => none,
+        }
+    }
+
+    /// Of another node's claim: the route to it, which this node offers on, else the best other usable one.
+    fn leads_by(&self, origin: NodeName, claim: &Broadcast, path: &Path, asker: Option<Key>) -> Lead {
+        let Some(best) = self.routes.best().get(&origin) else { return Lead::Shut };
+        let first = self.lead_by(origin, best, claim, path, asker);
+        if let Lead::To(_, _) = first {
+            return first;
+        }
+        let mut none = first;
+        let mut pick: Option<((Reach, Order), Key)> = None;
+        for route in self.usable(origin) {
+            if route.via == best.via {
+                continue;
+            }
+            match self.lead_by(origin, &route, claim, path, asker) {
+                Lead::To(_, reach) => {
+                    let key = (reach, order(&route, Some(best.via)));
+                    let is_better = match &pick {
+                        Some((best, _)) => key < *best,
+                        None => true,
+                    };
+                    if is_better {
+                        pick = Some((key, route.via));
+                    }
+                }
+                lead => {
+                    if lead.depth() < none.depth() {
+                        none = lead;
+                    }
+                }
+            }
+        }
+        match pick {
+            // About to go by the route it offers.
+            Some((_, via)) if first == Lead::Soon => Lead::To(Next::Via(via), Reach::Open),
+            Some(((reach, _), via)) => Lead::To(Next::Via(via), aside(reach)),
+            None => none,
+        }
+    }
+
+    /// Whether a request that follows `origin`'s `claim`, available, has or is about to have a next hop.
+    pub(crate) fn is_open(&self, origin: NodeName, claim: &Broadcast, path: &Path, asker: Option<Key>) -> bool {
+        match self.leads(origin, claim, path, asker) {
+            Lead::To(_, _) | Lead::Soon => true,
+            Lead::Shut | Lead::Barred => false,
+        }
+    }
+
+    /// Whether `asker`, or this node itself, may follow `origin`'s `claim`, given that it reaches here.
+    pub fn follows(&self, asker: Option<Key>, origin: NodeName, claim: &Broadcast) -> bool {
+        let Some(asker) = asker else { return true };
+        match self.peers.get(&asker) {
+            // A routing neighbour holds claims whose chain no grant would take.
+            Some(peer) if peer.routing().is_some() => self.admits(asker, origin, claim),
+            _ => self.tellable(asker, origin, claim),
+        }
+    }
+
+    /// Whether a request for `broadcast` that `asker` sent, or this node itself, waits here while it is [`Standing::Shut`].
+    /// A relay finds another way itself once it knows that this one has none. So one that can't be told that never waits,
+    /// and one that can only for a claim that it holds, since it is told of each of these and never of a path below one.
+    pub fn may_wait(&self, asker: Option<Key>, broadcast: &Broadcast) -> bool {
+        let Some(asker) = asker else { return true };
+        let Some(peer) = self.peers.get(&asker) else { return false };
+        if peer.routing().is_none() {
+            return true;
+        }
+        if !peer.port.reach {
+            return false;
+        }
+        for origin in self.claimants_of(broadcast) {
+            if self.follows(Some(asker), origin, broadcast) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Where a request for `broadcast` that names no node goes that `asker` sent, or this node itself: along the closest
+    /// claim of its tier that `asker` may follow and that has a way.
+    pub fn standing(&self, broadcast: &Broadcast, asker: Option<Key>) -> Standing {
+        let (path, identity) = broadcast;
+        let mut none = Standing::Barred;
+        // The closest claim, whether it has a way or not: the one that every node's offered routes lead to.
+        let mut closest: Option<ClaimOrder> = None;
+        let mut pick: Option<(ClaimOrder, Path, Lead)> = None;
+        for (filing, at) in self.covering_tier(broadcast) {
+            let claim = (filing, identity.clone());
+            let claims = self.claims_of(&claim);
+            if claims.is_empty() {
+                // Lost, and shown until its debounce ends.
+                none = Standing::Shut;
+            }
+            for (origin, held) in claims {
+                if !self.follows(asker, origin, &claim) || precedence(held.item) != at {
+                    continue;
+                }
+                let mut route: Option<&Offer> = None;
+                if !self.is_self(origin) {
+                    if let Some(best) = self.routes.best().get(&origin) {
+                        route = Some(&best.offer);
+                    }
+                }
+                if held.unavailable || (route.is_none() && !self.is_self(origin)) {
+                    none = Standing::Shut;
+                    continue;
+                }
+                let key = claim_order(held, route, origin);
+                let is_closest = match &closest {
+                    Some(closest) => key < *closest,
+                    None => true,
+                };
+                if is_closest {
+                    closest = Some(key);
+                }
+                let is_better = match &pick {
+                    Some((best, _, _)) => key < *best,
+                    None => true,
+                };
+                if !is_better {
+                    continue;
+                }
+                match self.leads(origin, &claim, path, asker) {
+                    Lead::Barred => {}
+                    Lead::Shut => none = Standing::Shut,
+                    lead => pick = Some((key, claim.0.clone(), lead)),
+                }
+            }
+        }
+        let Some((key, filing, lead)) = pick else { return none };
+        let Lead::To(next, reach) = lead else { return Standing::Soon };
+        let reach = match next {
+            // It ends here.
+            Next::Local(_) => reach,
+            Next::Via(_) => if closest == Some(key) { reach } else { aside(reach) },
+        };
+        // Some request leaves that way for another if there is one, so nobody else may leave theirs for this one.
+        let reach = if reach == Reach::Open && self.strays(next, broadcast) { Reach::Detour } else { reach };
+        if reach == Reach::Shut && self.is_told(asker) {
+            return Standing::Shut;
+        }
+        Standing::Open { origin: key.3, filing, next, reach }
+    }
+
+    // ---- What changes it
+
+    /// `peer` may serve only what `limit` allows of what it gives, or all of it without one.
+    pub fn limit(&mut self, peer: Key, limit: Option<ScopeView>) {
+        let Some(state) = self.peers.get(&peer) else { return };
+        for broadcast in state.broadcasts() {
+            self.dirty.insert(broadcast);
+        }
+        match limit {
+            Some(limit) => {
+                self.limits.insert(peer, limit);
+            }
+            None => {
+                self.limits.remove(&peer);
+                self.has_relented = true;
+            }
+        }
+    }
+
+    /// [`Router::limit`], of one claim that `peer` gives.
+    pub fn limit_claim(&mut self, peer: Key, broadcast: &Broadcast, limit: Option<ScopeView>) {
+        let key = (peer, broadcast.clone());
+        let was = match limit {
+            Some(limit) => {
+                self.partial.insert(key, limit);
+                true
+            }
+            None => self.partial.remove(&key).is_some(),
+        };
+        if was {
+            self.has_relented = true;
+            self.dirty.insert(broadcast.clone());
+        }
+    }
+
+    /// `peer` said that it has no way for a request for `broadcast`: none goes there before `until`.
+    pub fn refuse(&mut self, peer: Key, broadcast: &Broadcast, until: Instant) {
+        if !self.peers.contains_key(&peer) {
+            return;
+        }
+        match self.refused.entry(broadcast.clone()).or_default().insert(peer, until) {
+            Some(was) => {
+                self.refusals.remove(&(was, broadcast.clone(), peer));
+            }
+            None => self.stray(peer, broadcast),
+        }
+        self.refusals.insert((until, broadcast.clone(), peer));
+        self.doubt(broadcast);
+        self.refresh();
+    }
+
+    /// A request for `broadcast` takes the way over `peer` only if there is no other, or as any again. Whoever sends one
+    /// there finds a better way itself among the [`Router::ways`] that are [`Reach::Open`].
+    pub fn avoid(&mut self, peer: Key, broadcast: &Broadcast, is_avoided: bool) {
+        if is_avoided {
+            if self.avoided.entry(broadcast.clone()).or_default().insert(peer) {
+                self.stray(peer, broadcast);
+            }
+            return;
+        }
+        let mut is_its = false;
+        let mut is_last = false;
+        if let Some(peers) = self.avoided.get_mut(broadcast) {
+            is_its = peers.remove(&peer);
+            is_last = peers.is_empty();
+        }
+        if is_last {
+            self.avoided.remove(broadcast);
+        }
+        if is_its {
+            self.unstray(peer, broadcast);
+        }
+    }
+
+    /// A request for `broadcast` may leave the way over `peer` from now on, for one more reason.
+    fn stray(&mut self, peer: Key, broadcast: &Broadcast) {
+        for above in broadcast.0.ancestors() {
+            let claim = (above, broadcast.1.clone());
+            let count = self.strays.entry(claim.clone()).or_default().entry(peer).or_default();
+            *count = count.saturating_add(1);
+            self.unsure.insert(claim);
+        }
+    }
+
+    /// One of those reasons is gone.
+    fn unstray(&mut self, peer: Key, broadcast: &Broadcast) {
+        for above in broadcast.0.ancestors() {
+            let claim = (above, broadcast.1.clone());
+            let mut is_last = false;
+            if let Some(peers) = self.strays.get_mut(&claim) {
+                let left = match peers.get(&peer) {
+                    Some(count) => count.saturating_sub(1),
+                    None => 0,
+                };
+                if left == 0 {
+                    peers.remove(&peer);
+                } else {
+                    peers.insert(peer, left);
+                }
+                is_last = peers.is_empty();
+            }
+            if is_last {
+                self.strays.remove(&claim);
+            }
+            self.unsure.insert(claim);
+        }
+    }
+
+    /// Whether a request for `broadcast`, or for one below it, may leave the way over `next`.
+    fn strays(&self, next: Next, broadcast: &Broadcast) -> bool {
+        let (Next::Local(peer) | Next::Via(peer)) = next;
+        match self.strays.get(broadcast) {
+            Some(peers) => peers.contains_key(&peer),
+            None => false,
+        }
+    }
+
+    /// The claims of `origin` that a request may leave its way under.
+    fn strays_of(&self, origin: NodeName) -> Vec<Broadcast> {
+        let mut found = Vec::new();
+        let Some(known) = self.known.get(&origin) else { return found };
+        // Whichever are fewer, since many routes may change at once.
+        if known.items.len() < self.strays.len() {
+            for broadcast in known.items.keys() {
+                if self.strays.contains_key(broadcast) {
+                    found.push(broadcast.clone());
+                }
+            }
+        } else {
+            for broadcast in self.strays.keys() {
+                if known.items.contains_key(broadcast) {
+                    found.push(broadcast.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether `asker` is a routing neighbour that is told which claims have no way.
+    fn is_told(&self, asker: Option<Key>) -> bool {
+        let Some(asker) = asker else { return false };
+        match self.peers.get(&asker) {
+            Some(peer) => peer.port.reach && peer.routing().is_some(),
+            None => false,
+        }
+    }
+
+    /// Whether anyone refused a request for `broadcast` a while ago.
+    pub fn refuses(&self, broadcast: &Broadcast) -> bool {
+        self.refused.contains_key(broadcast)
+    }
+
+    /// How many refusals this node still heeds.
+    pub fn refusals(&self) -> usize {
+        self.refusals.len()
+    }
+
+    /// Nobody asks for `broadcast` any more. Who refused it is forgotten, unless a claim is filed there, which stays without
+    /// that way: shown again at once, it would be asked for at once.
+    pub fn pardon(&mut self, broadcast: &Broadcast) {
+        if !self.refused.contains_key(broadcast) || !self.claimants_of(broadcast).is_empty() {
+            return;
+        }
+        let Some(peers) = self.refused.remove(broadcast) else { return };
+        for (peer, until) in peers {
+            self.refusals.remove(&(until, broadcast.clone(), peer));
+            self.unstray(peer, broadcast);
+        }
+        self.has_relented = true;
+        self.doubt(broadcast);
+        self.refresh();
+    }
+
+    /// Heed `peer`'s refusal of `broadcast` no more.
+    fn relent(&mut self, peer: Key, broadcast: &Broadcast) {
+        let mut is_its = false;
+        let mut is_last = false;
+        if let Some(peers) = self.refused.get_mut(broadcast) {
+            is_its = peers.remove(&peer).is_some();
+            is_last = peers.is_empty();
+        }
+        if is_last {
+            self.refused.remove(broadcast);
+        }
+        if is_its {
+            self.unstray(peer, broadcast);
+        }
+        self.has_relented = true;
+        self.doubt(broadcast);
+    }
+
+    /// Relent of each refusal that ended by now.
+    pub(crate) fn relent_due(&mut self) {
+        for _ in 0..self.refusals.len() {
+            match self.refusals.first() {
+                Some((until, _, _)) if *until <= self.now => {}
+                _ => return,
+            }
+            let Some((_, broadcast, peer)) = self.refusals.pop_first() else { return };
+            self.relent(peer, &broadcast);
+        }
+    }
+
+    /// The session to `peer` closed: nothing of what it may serve, refused, or was told of ways is left.
+    pub(crate) fn unreach(&mut self, peer: Key) {
+        if self.limits.remove(&peer).is_some() {
+            self.has_relented = true;
+        }
+        for refusal in std::mem::take(&mut self.refusals) {
+            if refusal.2 == peer {
+                self.relent(peer, &refusal.1);
+            } else {
+                self.refusals.insert(refusal);
+            }
+        }
+    }
+
+    /// A request at `broadcast` may go elsewhere than it did, or nowhere.
+    fn doubt(&mut self, broadcast: &Broadcast) {
+        self.dirty.insert(broadcast.clone());
+        // This node's own claim may come from another neighbour, or be available again.
+        if self.givers.contains_key(broadcast) {
+            let mut items = Vec::with_capacity(1);
+            items.push((broadcast.clone(), Change::Lost));
+            self.restate_batch(items);
+        }
+    }
+
+    /// The routes to `origin` changed. Each of its claims that doesn't simply follow the best one may stand otherwise.
+    pub(crate) fn reroute(&mut self, origin: NodeName)
+        ensures { self.new.routes ≡ self.old.routes }
+    {
+        self.rerouted.insert(origin);
+        let mut found: Vec<Broadcast> = Vec::new();
+        if let Some(offers) = self.routes.heard().get(&origin) {
+            for heard in offers.values() {
+                for broadcast in heard.reach.keys() {
+                    found.push(broadcast.clone());
+                }
+            }
+        }
+        for broadcast in self.strays_of(origin) {
+            found.push(broadcast);
+        }
+        for broadcast in found {
+            self.dirty.insert(broadcast);
+        }
+    }
+
+    // ---- What routing neighbours say of it, and are told
+
+    /// `from` says whether it has a way to `origin`'s claim, which it gave.
+    pub(crate) fn hear_reach(
+        &mut self,
+        from: Key,
+        origin: NodeName,
+        broadcast: Broadcast,
+        reach: Reach,
+    ) -> Result<(), Error> {
+        let takes = match self.peers.get(&from) {
+            Some(peer) => peer.port.reach,
+            None => false,
+        };
+        if !takes {
+            return Err(Error::Role);
+        }
+        self.routes.reach(origin, from, &broadcast, reach)?;
+        self.dirty.insert(broadcast);
+        Ok(())
+    }
+
+    /// Tell each routing neighbour that takes it which of the claims it holds from here have a way for its requests, where
+    /// that changed since it was last told.
+    pub(crate) fn signal(&mut self) {
+        let mut due = std::mem::take(&mut self.unsure);
+        let rerouted = std::mem::take(&mut self.rerouted);
+        let mut peers: BTreeSet<Key> = BTreeSet::new();
+        for peer in self.routing.iter() {
+            if let Some(state) = self.peers.get(peer) {
+                if state.port.reach {
+                    peers.insert(*peer);
+                }
+            }
+        }
+        if peers.is_empty() {
+            return;
+        }
+        self.collect_mixed(&rerouted, &mut due);
+        for origin in rerouted {
+            self.collect_rerouted(origin, &mut due);
+        }
+        for broadcast in due {
+            self.signal_claim(&peers, &broadcast);
+        }
+    }
+
+    /// Add to `due` each broadcast that a request may follow a claim filed above for instead, by one of the nodes the routes to
+    /// which changed.
+    fn collect_mixed(&self, rerouted: &BTreeSet<NodeName>, due: &mut BTreeSet<Broadcast>) {
+        if rerouted.is_empty() {
+            return;
+        }
+        for broadcast in self.raised.mixed() {
+            let (path, identity) = &broadcast;
+            let mut is_below = false;
+            for above in path.ancestors() {
+                let claim = (above, identity.clone());
+                if !self.is_raised(identity, path, &claim.0) {
+                    continue;
+                }
+                for origin in self.claimants_of(&claim) {
+                    is_below = is_below || rerouted.contains(&origin);
+                }
+            }
+            if is_below {
+                due.insert(broadcast);
+            }
+        }
+    }
+
+    /// Add to `due` each broadcast that may have another way than before, now that the routes to `origin` changed. Those are
+    /// few, whatever `origin` claims: any other of its claims has the offered route for whoever holds it, before and after.
+    fn collect_rerouted(&self, origin: NodeName, due: &mut BTreeSet<Broadcast>) {
+        // Another node claims it too.
+        if let Some(ranked) = self.ranked.get(&origin) {
+            for broadcast in ranked.iter() {
+                if self.shared(broadcast) {
+                    due.insert(broadcast.clone());
+                }
+            }
+        }
+        // A neighbour said that it has another way, or none, or refused a request, or is avoided.
+        if let Some(offers) = self.routes.heard().get(&origin) {
+            for heard in offers.values() {
+                for broadcast in heard.reach.keys() {
+                    due.insert(broadcast.clone());
+                }
+            }
+        }
+        for broadcast in self.strays_of(origin) {
+            due.insert(broadcast);
+        }
+        // Or did, when the neighbours were last told.
+        for peer in self.holders(origin) {
+            if let Some(told) = self.reaches.get(&(peer, origin)) {
+                for broadcast in told.keys() {
+                    due.insert(broadcast.clone());
+                }
+            }
+        }
+    }
+
+    fn signal_claim(&mut self, peers: &BTreeSet<Key>, broadcast: &Broadcast) {
+        let is_plain = self.is_plain(broadcast);
+        if is_plain && self.reaches.is_empty() {
+            return;
+        }
+        let mut told: Vec<(Key, NodeName, Reach)> = Vec::new();
+        // One request each, however many nodes claim it.
+        let mut found: BTreeMap<Key, Reach> = BTreeMap::new();
+        for origin in self.claimants_of(broadcast) {
+            let is_available = match self.known_claim(origin, broadcast) {
+                Some(claim) => !claim.unavailable,
+                None => false,
+            };
+            for peer in self.holders(origin) {
+                if !peers.contains(&peer) {
+                    continue;
+                }
+                let mut reach = Reach::Open;
+                if !is_plain && is_available {
+                    reach = match found.get(&peer) {
+                        Some(reach) => *reach,
+                        None => self.reach_for(peer, broadcast),
+                    };
+                    found.insert(peer, reach);
+                }
+                told.push((peer, origin, reach));
+            }
+        }
+        for (peer, origin, reach) in told {
+            let was = self.reaches.entry((peer, origin)).or_default();
+            let was = if reach == Reach::Open { was.remove(broadcast) } else { was.insert(broadcast.clone(), reach) };
+            if was.unwrap_or(Reach::Open) != reach {
+                self.out.push((peer, Queued::new(Msg::Reach { origin, broadcast: broadcast.clone(), reach })));
+            }
+            let is_empty = match self.reaches.get(&(peer, origin)) {
+                Some(claims) => claims.is_empty(),
+                None => false,
+            };
+            if is_empty {
+                self.reaches.remove(&(peer, origin));
+            }
+        }
+    }
+
+    /// What `peer` is to be told of a request for `broadcast`.
+    fn reach_for(&self, peer: Key, broadcast: &Broadcast) -> Reach {
+        match self.standing(broadcast, Some(peer)) {
+            Standing::Open { reach, .. } => reach,
+            Standing::Soon => Reach::Open,
+            Standing::Shut | Standing::Barred => Reach::Shut,
+        }
+    }
+
+    /// Whether a request for `broadcast` from whoever is offered a route to its only claimant follows that route, as nearly
+    /// every one does.
+    fn is_plain(&self, broadcast: &Broadcast) -> bool {
+        let claimants = self.claimants_of(broadcast);
+        let Some(origin) = claimants.first() else { return true };
+        let Some(claim) = self.known_claim(*origin, broadcast) else { return false };
+        if claimants.len() > 1 || claim.unavailable || self.strays.contains_key(broadcast) {
+            return false;
+        }
+        let tier = self.covering_tier(broadcast);
+        for (filing, at) in tier.iter() {
+            if *filing != broadcast.0 || precedence(claim.item) != *at {
+                return false;
+            }
+        }
+        if tier.is_empty() {
+            return false;
+        }
+        if self.is_self(*origin) {
+            return self.sources.contains_key(broadcast);
+        }
+        let Some(best) = self.routes.best().get(origin) else { return false };
+        match self.lead_by(*origin, best, broadcast, &broadcast.0, None) {
+            Lead::To(_, reach) => reach == Reach::Open,
+            Lead::Soon | Lead::Shut | Lead::Barred => false,
+        }
+    }
+
+    /// `peer` holds `origin`'s claims from here no more.
+    pub(crate) fn unsignal(&mut self, peer: Key, origin: NodeName)
+        ensures { self.new.routes ≡ self.old.routes }
+    {
+        self.reaches.remove(&(peer, origin));
+    }
+
+    /// `origin` claims `broadcast` no more, so nobody holds what they were told of its way.
+    pub(crate) fn unsignal_claim(&mut self, origin: NodeName, broadcast: &Broadcast) {
+        if self.reaches.is_empty() {
+            return;
+        }
+        for peer in self.holders(origin) {
+            let mut is_empty = false;
+            if let Some(claims) = self.reaches.get_mut(&(peer, origin)) {
+                claims.remove(broadcast);
+                is_empty = claims.is_empty();
+            }
+            if is_empty {
+                self.reaches.remove(&(peer, origin));
+            }
+        }
+    }
+}
+
+/// How good a way is that leaves the offered routes for a neighbour whose own way is `reach`.
+fn aside(reach: Reach) -> Reach {
+    match reach {
+        Reach::Open => Reach::Detour,
+        Reach::Detour | Reach::Shut => Reach::Shut,
+    }
+}

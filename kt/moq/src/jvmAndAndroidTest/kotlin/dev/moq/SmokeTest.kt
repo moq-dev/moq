@@ -205,7 +205,7 @@ class SmokeTest {
             assertFailsWith<MoqException> {
                 Moq.connect(
                     "https://localhost:0/test",
-                    ClientConfig(tls = ClientTls(insecure = true)),
+                    ClientConfig(tls = ClientTls(uniffi.moq.MoqClientTrust.Insecure)),
                 )
             }
         assertTrue(
@@ -225,8 +225,8 @@ class SmokeTest {
             Moq.connect(
                 "https://localhost:0/test",
                 ClientConfig(
-                    tls = ClientTls(insecure = true),
-                    websocket = WebSocketConfig(enabled = false, delay = java.time.Duration.ZERO),
+                    tls = ClientTls(uniffi.moq.MoqClientTrust.Insecure),
+                    websocket = uniffi.moq.MoqWebSocketConfig.Disabled,
                 ),
             )
         }
@@ -239,7 +239,10 @@ class SmokeTest {
     @Test
     fun `close releases the session without blocking`() = runTest {
         Server.listen(
-                ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
+                ServerConfig(
+                    bind = "127.0.0.1:0",
+                    tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")),
+                )
             )
             .use { server ->
                 // Not requests().first(): ending that collection cancels the server.
@@ -249,7 +252,7 @@ class SmokeTest {
                         "https://${server.localAddr}",
                         ClientConfig(
                             bind = "127.0.0.1:0",
-                            tls = ClientTls(insecure = true),
+                            tls = ClientTls(uniffi.moq.MoqClientTrust.Insecure),
                             once = true,
                         ),
                     )
@@ -270,7 +273,10 @@ class SmokeTest {
         block: suspend (Moq, TrackProducer) -> T,
     ): T = coroutineScope {
         Server.listen(
-                ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
+                ServerConfig(
+                    bind = "127.0.0.1:0",
+                    tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")),
+                )
             )
             .use { server ->
                 // Settled first, so a block that disconnects at once cannot fail the subscribe.
@@ -291,7 +297,7 @@ class SmokeTest {
                         "https://${server.localAddr}",
                         ClientConfig(
                             bind = "127.0.0.1:0",
-                            tls = ClientTls(insecure = true),
+                            tls = ClientTls(uniffi.moq.MoqClientTrust.Insecure),
                             once = true,
                         ),
                     ) { moq ->
@@ -390,10 +396,10 @@ class SmokeTest {
         val defaults = uniffi.moq.moqClientDefaults()
         assertNotNull(defaults.quic.maxStreams)
         // Unset, so each transport keeps its own idle timeout, which the library reports apart.
-        assertNull(defaults.quic.idleTimeout)
+        assertEquals(uniffi.moq.MoqBound.Default, defaults.quic.idleTimeout)
         val idle = idleTimeoutDefaults()
         assertTrue(idle.qmux > idle.quic)
-        assertNotNull(defaults.timeout)
+        assertTrue(defaults.timeout is uniffi.moq.MoqBound.Duration)
         assertNull(defaults.quic.congestionControl)
         assertTrue(versions().isNotEmpty())
         val congestion: CongestionControl = CongestionControl.kbr()
@@ -439,14 +445,15 @@ class SmokeTest {
             )
         val client: ClientConfig =
             ClientConfig(
-                tls = ClientTls(insecure = true),
+                tls = ClientTls(uniffi.moq.MoqClientTrust.Insecure),
                 quic = QuicConfig(maxStreams = 4096uL),
-                websocket = WebSocketConfig(enabled = false),
+                websocket = uniffi.moq.MoqWebSocketConfig.Disabled,
                 backoff = backoff,
             )
-        val server: ServerConfig = ServerConfig(tls = ServerTls(generate = listOf("localhost")))
+        val server: ServerConfig =
+            ServerConfig(tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")))
         assertEquals(4096uL, client.quic.maxStreams)
-        assertEquals(listOf("localhost"), server.tls.generate)
+        assertEquals(uniffi.moq.MoqServerTls.Generate(listOf("localhost")), server.tls)
         val status: ConnectionPhase = ConnectionPhaseConnected(version = "moq-lite-03")
         assertEquals(4_000_000uL, hint.bitrate)
         assertEquals(true, snapshot.deltas)
@@ -633,8 +640,8 @@ class SmokeTest {
         broadcast: BroadcastProducer,
         requests: BroadcastRequests,
         name: String,
-    ): Pair<TrackRequest, Deferred<TrackConsumer>> {
-        val subscribe = async { broadcast.consume().subscribeTrack(name, null) }
+    ): Pair<TrackRequest, Deferred<OrderedTrackConsumer>> {
+        val subscribe = async { broadcast.consume().subscribeTrackOrdered(name, null) }
         val request = assertNotNull(requests.requestedTrack())
         assertEquals(name, request.name())
         return request to subscribe
@@ -652,7 +659,7 @@ class SmokeTest {
 
                 // Published upfront, a track is never asked for again: its reader fails.
                 val upfront = broadcast.publishTrack("upfront", null)
-                val reader = broadcast.consume().subscribeTrack("upfront", null)
+                val reader = broadcast.consume().subscribeTrackOrdered("upfront", null)
                 upfront.close()
                 assertFailsWith<MoqException.Dropped> { reader.readFrame() }
 
@@ -680,7 +687,7 @@ class SmokeTest {
     fun `raw writes on a scale-less track carry the group key`() = runTest {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("untimed", null)
-            val consumer = track.consume(null)
+            val consumer = track.consumeOrdered(null)
             track.writeFrame(
                 Frame(payload = "payload".encodeToByteArray(), timestamp = Timestamp.unscaled(0uL))
             )
@@ -737,11 +744,12 @@ class SmokeTest {
     }
 
     @Test
-    fun `catalog handle closes with its broadcast`() {
+    fun `catalog handle ends with its broadcast`() {
         val broadcast = BroadcastProducer()
         val catalog = CatalogProducer(broadcast)
         catalog.setSection("app", "{\"value\":42}")
         catalog.now()
+        broadcast.end()
         broadcast.close()
         assertFailsWith<MoqException.Closed> { catalog.removeSection("app") }
         assertFailsWith<MoqException.Closed> { catalog.now() }
@@ -859,7 +867,7 @@ class SmokeTest {
                             TrackInfo(maxAge = java.time.Duration.ZERO, timescale = it)
                         },
                     )
-                val consumer = track.consume(null)
+                val consumer = track.consumeOrdered(null)
                 track.writeFrame(Frame(payload = ByteArray(0), timestamp = timestamp))
                 assertEquals(timestamp, consumer.readFrame()?.timestamp)
             }
@@ -1040,9 +1048,9 @@ class SmokeTest {
         BroadcastProducer().use { broadcast ->
             broadcast.requests().use { requests ->
                 val info = TrackInfo(maxAge = java.time.Duration.ZERO, timescale = 1_000uL)
-                val (served, subscribe) = requested(broadcast, requests, "events")
+                val late = StreamConsumer(broadcast.consume(), "events")
+                val served = assertNotNull(requests.requestedTrack())
                 val producer = StreamProducer(broadcast, served.accept(info))
-                val late = StreamConsumer(subscribe.await())
                 producer.close()
 
                 val request = assertNotNull(requests.requestedTrack())
@@ -1095,7 +1103,7 @@ class SmokeTest {
                     ),
                 )
             val producer = WindowProducer(track, config)
-            val consumer = WindowConsumer(broadcast.consume().subscribeTrack("log", null))
+            val consumer = WindowConsumer(broadcast.consume(), "log")
             for (n in 1..3) producer.push(
                 Status(state = "live$n"),
                 timestamp = Timestamp(n.toULong(), 1_000uL),
@@ -1199,7 +1207,10 @@ class SmokeTest {
     @Test
     fun `server listens and reports its certificate`() = runTest {
         Server.listen(
-                ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
+                ServerConfig(
+                    bind = "127.0.0.1:0",
+                    tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")),
+                )
             )
             .use { server ->
                 assertTrue(server.localAddr.startsWith("127.0.0.1:"), "bound: ${server.localAddr}")
@@ -1217,7 +1228,7 @@ class SmokeTest {
             track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(0uL))).finish()
             // Finished, so a handle left open would read the end instead of failing.
             track.finish()
-            val consumer = broadcast.consume().subscribeTrack("thrown", null)
+            val consumer = broadcast.consume().subscribeTrackOrdered("thrown", null)
             assertFailsWith<IllegalStateException> {
                 consumer.groups().collect { error("collector failed") }
             }
@@ -1228,7 +1239,10 @@ class SmokeTest {
     @Test
     fun `ending a requests collection leaves the server listening`() = runTest {
         Server.listen(
-                ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
+                ServerConfig(
+                    bind = "127.0.0.1:0",
+                    tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")),
+                )
             )
             .use { server ->
                 assertNull(withTimeoutOrNull(10.milliseconds) { server.requests().first() })
@@ -1240,7 +1254,10 @@ class SmokeTest {
     fun `closing the server ends its requests flow`() = runTest {
         val server =
             Server.listen(
-                ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
+                ServerConfig(
+                    bind = "127.0.0.1:0",
+                    tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")),
+                )
             )
         server.close()
         server.close()
@@ -1253,7 +1270,7 @@ class SmokeTest {
                 ServerConfig(
                     bind = "127.0.0.1:0",
                     versions = listOf("moq-lite-07"),
-                    tls = ServerTls(generate = listOf("localhost")),
+                    tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")),
                 )
             )
             .use { server ->
@@ -1266,7 +1283,7 @@ class SmokeTest {
                         "https://${server.localAddr}",
                         ClientConfig(
                             versions = listOf("moq-lite-07"),
-                            tls = ClientTls(insecure = true),
+                            tls = ClientTls(uniffi.moq.MoqClientTrust.Insecure),
                             once = true,
                         ),
                     )
@@ -1286,13 +1303,19 @@ class SmokeTest {
     @Test
     fun `viewers watch, update, and release`() = runTest {
         Server.listen(
-                ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
+                ServerConfig(
+                    bind = "127.0.0.1:0",
+                    tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")),
+                )
             )
             .use { server ->
                 val accepted = async { server.server.accept()!!.accept() }
                 Moq.connect(
                         "https://${server.localAddr}",
-                        ClientConfig(tls = ClientTls(insecure = true), once = true),
+                        ClientConfig(
+                            tls = ClientTls(uniffi.moq.MoqClientTrust.Insecure),
+                            once = true,
+                        ),
                     )
                     .use { moq ->
                         val viewers: Viewers = moq.viewers()
@@ -1317,13 +1340,21 @@ class SmokeTest {
     fun `closing a server releases its port`() = runTest {
         val first =
             Server.listen(
-                ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
+                ServerConfig(
+                    bind = "127.0.0.1:0",
+                    tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")),
+                )
             )
         val addr = first.localAddr
         first.close()
 
         // No retry: close() released the listening socket before returning.
-        Server.listen(ServerConfig(bind = addr, tls = ServerTls(generate = listOf("localhost"))))
+        Server.listen(
+                ServerConfig(
+                    bind = addr,
+                    tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")),
+                )
+            )
             .use { rebound ->
                 assertEquals(addr, rebound.localAddr)
             }
@@ -1358,7 +1389,7 @@ class SmokeTest {
     }
 
     @Test
-    fun `closing a route retracts it while its broadcast lives on`() = runTest {
+    fun `closing a route releases only its handle`() = runTest {
         OriginProducer(OriginConfig()).use { origin ->
             val consumer = origin.consume()
             val announced = consumer.announced(AnnounceConfig())
@@ -1368,10 +1399,27 @@ class SmokeTest {
                 consumer.request("live")
 
                 route.close()
-                assertIs<AnnounceEventAbsent>(announced.nextRoute())
-                assertFailsWith<MoqException> { consumer.request("live") }
+                consumer.request("live")
                 broadcast.publishTrack("events", null)
                 broadcast.end()
+                assertIs<AnnounceEventAbsent>(announced.nextRoute())
+                assertFailsWith<MoqException> { consumer.request("live") }
+            }
+        }
+    }
+
+    @Test
+    fun `cancelling a route retracts it under a live track`() = runTest {
+        OriginProducer(OriginConfig()).use { origin ->
+            val consumer = origin.consume()
+            val announced = consumer.announced(AnnounceConfig())
+            origin.route("live", RouteOptions()).use { route ->
+                val track = route.broadcast().use { it.publishTrack("events", null) }
+                assertIs<AnnounceEventPresent>(announced.nextRoute())
+                route.cancel()
+                assertIs<AnnounceEventAbsent>(announced.nextRoute())
+                assertFailsWith<MoqException> { consumer.request("live") }
+                track.close()
             }
         }
     }
@@ -1584,7 +1632,7 @@ class SmokeTest {
                 ServerConfig(
                     bind = "127.0.0.1:0",
                     versions = version,
-                    tls = ServerTls(generate = listOf("localhost")),
+                    tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")),
                 )
             )
             .use { server ->
@@ -1596,7 +1644,7 @@ class SmokeTest {
                         ClientConfig(
                             bind = "127.0.0.1:0",
                             versions = version,
-                            tls = ClientTls(insecure = true),
+                            tls = ClientTls(uniffi.moq.MoqClientTrust.Insecure),
                             once = true,
                             tokens = listOf("setup"),
                         ),
@@ -1646,7 +1694,7 @@ class SmokeTest {
                 ServerConfig(
                     bind = "127.0.0.1:0",
                     versions = version,
-                    tls = ServerTls(generate = listOf("localhost")),
+                    tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")),
                 )
             )
             .use { server ->
@@ -1657,7 +1705,7 @@ class SmokeTest {
                         ClientConfig(
                             bind = "127.0.0.1:0",
                             versions = version,
-                            tls = ClientTls(insecure = true),
+                            tls = ClientTls(uniffi.moq.MoqClientTrust.Insecure),
                             once = true,
                         ),
                     )
@@ -1699,7 +1747,7 @@ class SmokeTest {
                 ServerConfig(
                     bind = "127.0.0.1:0",
                     versions = version,
-                    tls = ServerTls(generate = listOf("localhost")),
+                    tls = uniffi.moq.MoqServerTls.Generate(listOf("localhost")),
                     publish = origin,
                 )
             )
@@ -1713,7 +1761,7 @@ class SmokeTest {
                                 ClientConfig(
                                     bind = "127.0.0.1:0",
                                     versions = version,
-                                    tls = ClientTls(insecure = true),
+                                    tls = ClientTls(uniffi.moq.MoqClientTrust.Insecure),
                                     consume = viewer,
                                     once = true,
                                 ),
@@ -1748,16 +1796,21 @@ class SmokeTest {
     fun `cancelling the client stops its first dial`() = runTest {
         // A bound socket that never answers keeps the first dial pending until the cancel.
         DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { silent ->
-            Client(ClientConfig(bind = "127.0.0.1:0", tls = ClientTls(insecure = true))).use {
-                client ->
-                // Caught inside, so the failure doesn't also cancel the test's scope.
-                val connecting =
-                    async(start = CoroutineStart.UNDISPATCHED) {
-                        runCatching { client.connect("https://127.0.0.1:${silent.localPort}") }
-                    }
-                client.cancel()
-                assertIs<MoqException.Cancelled>(connecting.await().exceptionOrNull())
-            }
+            Client(
+                    ClientConfig(
+                        bind = "127.0.0.1:0",
+                        tls = ClientTls(uniffi.moq.MoqClientTrust.Insecure),
+                    )
+                )
+                .use { client ->
+                    // Caught inside, so the failure doesn't also cancel the test's scope.
+                    val connecting =
+                        async(start = CoroutineStart.UNDISPATCHED) {
+                            runCatching { client.connect("https://127.0.0.1:${silent.localPort}") }
+                        }
+                    client.cancel()
+                    assertIs<MoqException.Cancelled>(connecting.await().exceptionOrNull())
+                }
         }
     }
 

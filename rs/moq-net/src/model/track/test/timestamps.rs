@@ -11,19 +11,13 @@ fn an_appended_rewind_is_refused() {
 
 	let mut group = producer.append_next().unwrap();
 	let refused = group.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
-	assert!(
-		matches!(refused, Err(Error::Stream(StreamError::TimestampMismatch))),
-		"{refused:?}"
-	);
+	assert!(matches!(refused, Err(Error::Timestamp(_))), "{refused:?}");
 	assert_eq!(group.frame_count(), 0);
 	assert_eq!(group.handle().timestamp(), None);
 
 	// Starts strictly increase, so an equal start is refused like a rewind.
 	let tie = group.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]));
-	assert!(
-		matches!(tie, Err(Error::Stream(StreamError::TimestampMismatch))),
-		"{tie:?}"
-	);
+	assert!(matches!(tie, Err(Error::Timestamp(_))), "{tie:?}");
 	group.put_at(1001, "x");
 }
 
@@ -33,10 +27,7 @@ fn a_rewound_single_frame_group_is_aborted() {
 	let mut producer = track_producer("test", Info::timed());
 	append_at(&mut producer, 1000);
 	let refused = producer.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
-	assert!(
-		matches!(refused, Err(Error::Stream(StreamError::TimestampMismatch))),
-		"{refused:?}"
-	);
+	assert!(matches!(refused, Err(Error::Timestamp(_))), "{refused:?}");
 	// Aborted, so the track reclaims it at once.
 	assert!(!producer.state.read().data.lookup.contains_key(&500));
 }
@@ -46,15 +37,12 @@ fn a_rewound_single_frame_group_is_aborted() {
 fn a_rewind_is_refused_whichever_group_lands_first() {
 	let producer = track_producer("test", Info::timed());
 	start_at_millis(&producer, 5, 1000).unwrap().finish().unwrap();
-	assert!(matches!(
-		start_at_millis(&producer, 3, 2000),
-		Err(Error::Stream(StreamError::TimestampMismatch))
-	));
+	assert!(matches!(start_at_millis(&producer, 3, 2000), Err(Error::Timestamp(_))));
 	start_at_millis(&producer, 3, 500).unwrap().finish().unwrap();
 	for millis in [400, 500, 1000] {
 		assert!(matches!(
 			start_at_millis(&producer, 4, millis),
-			Err(Error::Stream(StreamError::TimestampMismatch))
+			Err(Error::Timestamp(_))
 		));
 	}
 	start_at_millis(&producer, 4, 800).unwrap().finish().unwrap();
@@ -72,10 +60,7 @@ fn every_write_path_refuses_a_rewind() {
 	frames
 		.push(frame::Frame::new(rewound, bytes::Bytes::from_static(b"x")))
 		.unwrap();
-	assert!(matches!(
-		batched.write_frames(&mut frames),
-		Err(Error::Stream(StreamError::TimestampMismatch))
-	));
+	assert!(matches!(batched.write_frames(&mut frames), Err(Error::Timestamp(_))));
 	assert_eq!(frames.len(), 1, "the batch is left to retry");
 	assert_eq!(batched.frame_count(), 0);
 
@@ -87,10 +72,7 @@ fn every_write_path_refuses_a_rewind() {
 			timestamp: rewound,
 		})
 		.err();
-	assert!(
-		matches!(refused, Some(Error::Stream(StreamError::TimestampMismatch))),
-		"{refused:?}"
-	);
+	assert!(matches!(refused, Some(Error::Timestamp(_))), "{refused:?}");
 	assert_eq!(handle.frame_count(), 0);
 	assert!(handle.is_aborted(), "a refused frame aborts its group");
 }
@@ -187,10 +169,7 @@ fn an_evicted_predecessor_still_bounds_a_delayed_stamp() {
 	evict(&producer, 1);
 
 	let refused = delayed.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
-	assert!(
-		matches!(refused, Err(Error::Stream(StreamError::TimestampMismatch))),
-		"{refused:?}"
-	);
+	assert!(matches!(refused, Err(Error::Timestamp(_))), "{refused:?}");
 	delayed.put_at(1500, "x");
 }
 
@@ -210,7 +189,7 @@ fn a_late_group_below_the_watermark_is_unverified() {
 	for millis in [500, 3500] {
 		assert!(matches!(
 			start_at_millis(&producer, 1, millis),
-			Err(Error::Stream(StreamError::TimestampMismatch))
+			Err(Error::Timestamp(_))
 		));
 	}
 	let late = start_at_millis(&producer, 1, 2900).unwrap();
@@ -240,10 +219,7 @@ fn a_replaced_aborted_group_still_bounds_later_ones() {
 		None,
 		"a late replacement is unverified"
 	);
-	assert!(matches!(
-		start_at_millis(&producer, 1, 600),
-		Err(Error::Stream(StreamError::TimestampMismatch))
-	));
+	assert!(matches!(start_at_millis(&producer, 1, 600), Err(Error::Timestamp(_))));
 	start_at_millis(&producer, 1, 1500).unwrap().finish().unwrap();
 }
 
@@ -304,4 +280,160 @@ fn an_abandoned_refetch_still_bounds_the_group_below() {
 	let edge = state.drift_edge(&Servable::ALL);
 	assert!(state.is_stale(0, &edge, Duration::from_secs(990)));
 	assert!(!state.is_stale(0, &edge, Duration::from_secs(991)));
+}
+
+/// A refused append names the lowest start the track still takes, so one retry at it lands.
+#[test]
+fn a_refused_append_names_the_lowest_start_left() {
+	let at = |millis| Timestamp::from_millis(millis).unwrap();
+	let frame = |millis| Frame::new(at(millis), &b"x"[..]);
+	let refused = |producer: &Producer, millis| match producer.append_group(frame(millis)) {
+		Err(Error::Timestamp(TimestampError::Start { start, newest, lowest })) => {
+			assert_eq!(start, at(millis));
+			(newest, lowest)
+		}
+		other => panic!("{millis}: {:?}", other.err()),
+	};
+
+	// A repeat, a rewind, and a start inside the newest group's frames.
+	let producer = track_producer("test", Info::timed());
+	producer.append_group(frame(5)).unwrap().finish().unwrap();
+	let mut newest = producer.append_group(frame(10)).unwrap();
+	assert_eq!(refused(&producer, 10), (Some(at(10)), at(11)));
+	newest.write_frame(frame(20)).unwrap();
+	for millis in [3, 10, 15, 20] {
+		assert_eq!(refused(&producer, millis), (Some(at(10)), at(21)), "{millis}");
+	}
+	newest.finish_at(30).unwrap();
+	assert_eq!(refused(&producer, 29), (Some(at(10)), at(30)));
+	producer.append_group(frame(30)).unwrap().finish().unwrap();
+
+	// A start skipped ahead is as final as a group, so the advice passes over it.
+	producer.requests().skip_groups(31..50);
+	assert_eq!(refused(&producer, 30), (Some(at(30)), at(50)));
+	assert_eq!(
+		producer.append_group(frame(30)).err().unwrap().to_string(),
+		"a group can't start at 30ms, with the newest group at 30ms: stamp it at or after 50ms"
+	);
+	producer.append_group(frame(50)).unwrap().finish().unwrap();
+}
+
+/// The start a refusal prints lands when written back in nanoseconds, even when the track's tick is
+/// no whole number of them.
+#[test]
+fn a_refusals_printed_start_lands_at_any_timescale() {
+	let printed = |err: Error| {
+		let message = err.to_string();
+		let advice = message.rsplit(' ').next().unwrap().to_string();
+		let digits = advice.trim_end_matches(|c: char| !c.is_ascii_digit());
+		let unit = match &advice[digits.len()..] {
+			"s" => 1_000_000_000,
+			"ms" => 1_000_000,
+			"µs" => 1_000,
+			"ns" => 1,
+			unit => panic!("{unit} in {message}"),
+		};
+		Timestamp::from_nanos(digits.parse::<u64>().unwrap() * unit).unwrap()
+	};
+	for scale in [1, 30, 1_000, 44_100, 48_000, 90_000, 1_000_000, 1_000_000_000] {
+		let scale = Timescale::new(scale).unwrap();
+		let producer = track_producer("test", Info::default().with_timescale(scale));
+		let frame = |timestamp| Frame::new(timestamp, &b"x"[..]);
+		producer
+			.append_group(frame(Timestamp::new(1, scale).unwrap()))
+			.unwrap()
+			.finish()
+			.unwrap();
+		for tick in 1..50 {
+			let repeat = producer.append_group(frame(Timestamp::new(tick, scale).unwrap()));
+			let start = printed(repeat.err().unwrap());
+			let group = producer
+				.append_group(frame(start))
+				.unwrap_or_else(|err| panic!("{scale:?}: {err}"));
+			assert_eq!(group.start, tick + 1, "{scale:?}");
+			group.finish().unwrap();
+		}
+	}
+}
+
+/// Every other mistake names what it broke, in the track's timescale.
+#[test]
+fn a_refused_timestamp_names_its_mistake() {
+	let at = |millis| Timestamp::from_millis(millis).unwrap();
+	let frame = |timestamp| Frame::new(timestamp, &b"x"[..]);
+	let why = |err: Error| match err {
+		Error::Timestamp(why) => why,
+		err => panic!("{err:?}"),
+	};
+	let timed = track_producer("timed", Info::timed());
+	let untimed = track_producer("untimed", Info::default());
+
+	let err = timed.append_group(frame(Timestamp::unscaled(0))).err().unwrap();
+	assert_eq!(why(err), TimestampError::Unscaled);
+	let err = untimed.append_group(frame(at(0))).err().unwrap();
+	assert_eq!(why(err), TimestampError::Untimed);
+	let fine = track_producer("fine", Info::default().with_timescale(Timescale::NANO));
+	let err = fine
+		.append_group(frame(Timestamp::from_secs(1 << 60).unwrap()))
+		.err()
+		.unwrap();
+	assert_eq!(why(err), TimestampError::Overflow);
+
+	let mut group = timed.append_group(frame(at(10))).unwrap();
+	group.write_frame(frame(at(15))).unwrap();
+	assert_eq!(
+		why(group.write_frame(frame(at(12))).unwrap_err()),
+		TimestampError::Frame {
+			timestamp: at(12),
+			latest: at(15)
+		}
+	);
+	timed.append_group(frame(at(20))).unwrap().finish().unwrap();
+	assert_eq!(
+		why(group.write_frame(frame(at(20))).unwrap_err()),
+		TimestampError::Next {
+			timestamp: at(20),
+			next: at(20)
+		}
+	);
+	assert_eq!(
+		why(group.finish_at(14).err().unwrap()),
+		TimestampError::End {
+			end: at(14),
+			latest: at(15)
+		}
+	);
+	let mut group = untimed.append_group(frame(Timestamp::unscaled(3))).unwrap();
+	assert_eq!(
+		why(group.write_frame(frame(Timestamp::unscaled(4))).unwrap_err()),
+		TimestampError::Key {
+			timestamp: Timestamp::unscaled(4),
+			key: Timestamp::unscaled(3)
+		}
+	);
+}
+
+/// A writer reads its own mistake, but the readers of the group it ended see the code a relay
+/// would hand them: whichever side wrote it, they read the same error.
+#[kio::test]
+async fn a_group_ended_by_a_refused_timestamp_reads_as_its_wire_code() {
+	let at = |millis| Timestamp::from_millis(millis).unwrap();
+	let streamed = |group: group::Producer| {
+		let timestamp = at(5);
+		group.create_frame(frame::Info { size: 1, timestamp }).err()
+	};
+	let ended = |group: group::Producer| group.finish_at(5).err();
+	for end in [&streamed as &dyn Fn(_) -> Option<Error>, &ended] {
+		let producer = track_producer("test", Info::timed());
+		let group = producer.append_group(Frame::new(at(10), &b"x"[..])).unwrap();
+		let mut reader = group.consume();
+		assert!(reader.read_frame().await.unwrap().is_some());
+		assert!(matches!(end(group), Some(Error::Timestamp(_))));
+		let read = reader.read_frame().await;
+		assert!(
+			matches!(read, Err(Error::Stream(StreamError::TimestampMismatch))),
+			"{:?}",
+			read.err()
+		);
+	}
 }

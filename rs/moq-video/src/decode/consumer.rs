@@ -251,7 +251,7 @@ impl Consumer {
 		})
 	}
 
-	/// The decoder backend name in use, e.g. `"videotoolbox"` or `"openh264"`.
+	/// The decoder backend name in use, e.g. `"videotoolbox"` or `"kodecs-h264"`.
 	pub fn name(&self) -> &str {
 		&self.name
 	}

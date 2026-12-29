@@ -21,15 +21,15 @@ impl Source {
 
 /// Distinct broadcasts supplying a resource, ordered by path and stream identity.
 ///
-/// Masters and DASH manifests name the root catalog and the sources of visible variants.
+/// Master playlists name the root catalog and the sources of visible variants.
 /// A media playlist names the owners of its listed segments and any reported sibling renditions,
 /// or its binding when ended without segments. Included resources also name the included catalog. A catalog-only
 /// init can name the catalog before its media resolves.
 ///
 /// Share a cache entry only when [`is_shareable`](Self::is_shareable) and after authorizing
-/// the route and every source. Key playlists and manifests on the query too, since child
+/// the route and every source. Key playlists on the query too, since child
 /// URLs carry it. Omitted variants leave no trace here. Never serve a restricted viewer's
-/// filtered master or manifest to a viewer with broader grants.
+/// filtered master to a viewer with broader grants.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Sources(pub(super) std::collections::BTreeSet<Source>);
 

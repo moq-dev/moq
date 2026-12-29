@@ -253,6 +253,37 @@ A claim stays under the route whose batch started it; naming it in another's is 
 A receiver keeps each neighbour's copy of a node's claims, and adopts the one with the highest `Revision`, so a stale copy neither withdraws a claim nor revives one.
 A claim absent from a newer copy was lost, unless withdrawn with `Lost = 0`.
 
+### Claims without a Way {#reach}
+A node MUST NOT leave a claim out of its copy of another node's, or change one there, since the copy says what that node announced.
+Yet a request can find no way from it to a claim that it holds, as when the next node refused one a moment ago, or a newer `Epoch` outranks the claim and has no way itself.
+`CLAIM_REACH` tells a neighbour so, for one claim and one link, and is no part of any `Revision`.
+
+An endpoint lists in the `Reach` parameter of its `SETUP` ({{setup}}) the services it takes the message for.
+A node sends it only on a Route Stream that exchanges routes, for a service both endpoints listed.
+Any other `CLAIM_REACH`, or one that names a Claim ID the stream has no live claim for, is a `PROTOCOL_VIOLATION`.
+
+`Reach` says how a request for the claim's path and Identity ({{request-routing}}), coming over this link, leaves the sender:
+
+| Reach | Name     | Meaning                                                                                                                                                   |
+|:------|:---------|:----------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `0`   | `OPEN`   | To the claim that ranks first ({{ranking}}), by the route the sender offers to it or as the sender's own, and `OPEN` all the way.                         |
+| `1`   | `DETOUR` | With one step off that way: to another claim or by another route, through a neighbour that is `OPEN` for it, or along it to a neighbour that is `DETOUR`. |
+| `2`   | `SHUT`   | Nowhere the receiver may use.                                                                                                                             |
+
+A claim starts out `OPEN`, and stays what it was last told until the next `CLAIM_REACH` for its Claim ID, whatever a `CLAIM_UPDATE` says.
+A sender tells each change once it knows of one, and MAY skip any that a later one replaced.
+
+- A receiver sends a request for a claim that is `SHUT` over another link that has a way, and MUST NOT take the claim itself for lost or `Unavailable`.
+- A node that would step aside to a neighbour that is itself `DETOUR` is `SHUT`.
+  A request thus leaves the offered routes only once, and those cross no node twice, so nodes never count on each other in a circle.
+- A node that avoids its own way though it is up, as while a peer on it stalls, is `DETOUR` too, and so is one that avoids it, or was refused there, for only some path below the claim.
+  It sends a neighbour's request that way, or to another neighbour that is `OPEN`.
+- A claim that the next node has yet to hear of is `OPEN`: the request waits for it, as {{request-routing}} says.
+- A request that crossed the `CLAIM_REACH` still gets an answer: with no way, the sender resets it with `UNROUTABLE`, or MAY hold it until the claim has a way again or its asker resets it.
+- A claim that the sender itself announces and has no way to, as when the edge that gave it refuses requests, is `Unavailable` under the sender's own `Revision` instead.
+
+A peer that lists nothing is told nothing, and learns of a missing way from `UNROUTABLE` alone.
+
 ### Closed Links and Drains {#closed-links}
 When a link closes, and no link with a lower Session Number to the same node remains open, the node sends one `DEAD` to each neighbour it sent a route through that hop, and each neighbour passes it on once.
 `Hop` is the end that saw the link close, with its Session Number, and `Far Node ID` the other end.
@@ -409,7 +440,7 @@ Any other stream type in the range is reset with `NOT_SUPPORTED`: the link itsel
 
 ## Routing a Request {#request-routing}
 A request follows the claim for its `Broadcast Path` and `Identity` that ranks first ({{ranking}}), and a node forwards it naming that claim's `Identity`, over a link whose peer told it the claim.
-A node MUST NOT send one back over the link it came from.
+A node MUST NOT send one back over the link it came from, and takes the next claim or link where the first is `SHUT` ({{reach}}).
 It resets one with `UNROUTABLE` when it has no way to such a claim, but holds one while it has a route to a node whose claims have yet to arrive.
 
 A relay MAY move what it reads to another claim with the same `(Identity, Minted)` pair as {{moql}} "Moving a Subscription" says.
@@ -573,6 +604,7 @@ A Parameter ID MUST NOT repeat, known or not.
 | `0x6` | Services       | `(i)` to the end, each a service's number              | none         |
 | `0x7` | Probe          | `(i)`, above 2 read as 2 ({{probe}})                   | 0            |
 | `0x8` | Implementation | UTF-8 to the end, at least one and at most 1,024 bytes | none         |
+| `0x9` | Reach          | `(i)` to the end, each a service's number ({{reach}})  | none         |
 
 Unknown service numbers are ignored.
 
@@ -740,6 +772,13 @@ DEAD Message {
   Message Length (i),
   Hop (..),
   Far Node ID (..),
+}
+
+CLAIM_REACH Message {
+  Type (i) = 0xa,
+  Message Length (i),
+  Claim ID (i),
+  Reach (8),              ; 0 = OPEN, 1 = DETOUR, 2 = SHUT
 }
 ~~~
 
@@ -969,6 +1008,7 @@ This document has no IANA actions.
 - Moved the MoQ service to the streams and framing of `moq-lite-08`: added Fetch (`0x23`) with `FETCH_PATH`, removed Track (`0x26`) and `Node` from requests, and added datagram context `0x21`.
 - Carried what a Track published over {{moqt}} needs in its `Ext`, replacing `TRACK_PROPERTIES`, `Group State`, and `Object Record`.
 - Specified relay routing, Node IDs, and ranking here, which `moq-lite-08` no longer does.
+- Added `CLAIM_REACH`, by which a node tells a neighbour that a claim has no way through it, and the `Reach` parameter that offers it.
 - Spelled out the framing of Publish Group Streams and the checks on their end, which are unchanged.
 
 

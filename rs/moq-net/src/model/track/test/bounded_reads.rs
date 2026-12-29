@@ -411,6 +411,31 @@ async fn a_fetch_asks_a_group_its_feed_dropped_even_once_forgotten() {
 	}
 }
 
+/// A widened subscription never repeats groups it already dropped below its old start.
+/// Even after the pool forgets the drop, a bounded oldest read must ask for just those groups.
+#[test]
+fn a_zero_capacity_oldest_read_asks_dropped_history_below_the_feed_floor() {
+	for order in [Order::Ascending, Order::Descending] {
+		let (mut producer, _pool) = pooled_producer(0);
+		producer.received();
+		producer.proven();
+		producer.start_resolved(2).unwrap();
+		let requests = producer.requests();
+		producer.drop_received(0..2, Vec::new());
+		producer.forget_lost();
+		producer.start_resolved(0).unwrap();
+
+		let mut reader = producer.subscribe(
+			Subscription::default()
+				.with_ranges([Range::from(Start::Oldest).with_end(2)])
+				.with_max(None)
+				.ordered(order),
+		);
+		assert_eq!(read_now(&mut reader, false), None, "{order:?}: waiting for history");
+		assert_eq!(asked(&requests), Some((Position::group(0), 2)), "{order:?}");
+	}
+}
+
 /// An unbounded read of a copy whose feed brought no group asks a fill for the one it dropped,
 /// though a full pool forgot the drop before the read: nothing else says a group exists.
 #[test]

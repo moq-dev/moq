@@ -21,6 +21,15 @@ list=${2:?$usage}
 
 cd "$(git rev-parse --show-toplevel)"
 
+# Direct invocations enter the managed shell before touching Cargo. The
+# supervised invocation below then captures one metadata snapshot for all
+# package, feature, target, and platform helpers.
+if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
+    exec bash sh/local.sh bash sh/rs/select.sh "$@"
+fi
+
+metadata=$(cargo metadata --locked --format-version 1 --no-deps)
+
 # Print `ALL`, nothing (no crate affected), or cargo package ids.
 select_packages() {
     # The flake pins the cross toolchain, zig, and send-depth's nightly.
@@ -50,7 +59,7 @@ select_packages() {
             echo ALL
             return
         fi
-        lock_seeds=$(python3 sh/rs/lock-seeds.py "$CHANGED_BASE")
+        lock_seeds=$(python3 sh/rs/lock-seeds.py "$CHANGED_BASE" --metadata-stdin <<<"$metadata")
         if [[ "$lock_seeds" == ALL ]]; then
             echo ALL
             return
@@ -58,9 +67,6 @@ select_packages() {
     fi
 
     # `--no-deps` keeps this to workspace members and off the network.
-    local metadata
-    metadata=$(cargo metadata --format-version 1 --no-deps)
-
     # The separator is normalized first so Windows paths split too.
     metadata=$(jq --binary '.workspace_root |= gsub("\\\\"; "/") | .packages |= map(.manifest_path |= gsub("\\\\"; "/"))' <<<"$metadata")
 
@@ -140,10 +146,9 @@ select_packages() {
                     | ltrimstr($root) | sub("[^/]*$"; ""); . as $dir | any($paths[]; startswith($dir))))
             | .name' <<<"$metadata"
     } | sort -u)
-    # The unifier is a build input, not a dependent. A cfg(any()) dependency
-    # only pairs versions and matches no target.
+    # The unifier is a build input, not a dependent.
     edges=$(jq --binary -r '.packages[] | select(.name != "workspace-features") | .name as $name
-        | .dependencies[] | select(.target != "cfg(any())") | "\($name) \(.name) \(.kind // "normal")"' <<<"$metadata")
+        | .dependencies[] | "\($name) \(.name) \(.kind // "normal")"' <<<"$metadata")
 
     # A library is rebuilt when a normal or build dependency changed, so walk
     # those edges backwards until the selection stops growing. A dev-dependency
@@ -261,7 +266,9 @@ platform_crates() {
 # required features are off without a word. $2 is `tests` for tested targets
 # (`.test`), `bins-examples` for `--bins --examples`, or `all` for `--all-targets`.
 required_features() {
-    cargo metadata --locked --format-version 1 --no-deps | jq --binary -r --arg names "$1" --arg all "$packages" --arg which "$2" '
+    local data=${metadata:-}
+    [[ -n "$data" ]] || data=$(cargo metadata --locked --format-version 1 --no-deps)
+    jq --binary -r --arg names "$1" --arg all "$packages" --arg which "$2" '
         ($names | split(" ") | map(select(. != ""))) as $want
         | .packages[]
         | select($all == "ALL" or (.name as $n | $want | index($n) != null))
@@ -273,7 +280,7 @@ required_features() {
             or ($which == "bins-examples" and any(.kind[]; . == "bin" or . == "example"))
         )
         | (.["required-features"] // [])[]
-        | "\($name)/\(.)"' | LC_ALL=C sort -u | tr '\n' ' '
+        | "\($name)/\(.)"' <<<"$data" | LC_ALL=C sort -u | tr '\n' ' '
 }
 
 # Prints Cargo arguments (`--package <id>`, `--bench <name>`, `--example <name>`,
@@ -284,7 +291,9 @@ required_features() {
 # Features are bare names, which Cargo enables on each selected package that has
 # them, since a qualified `moq-uring/_fuzz` is refused under `--package` on macOS.
 lint_target_args() {
-    cargo metadata --locked --format-version 1 --no-deps | jq --binary -r --arg names "$1" --arg all "$packages" '
+    local data=${metadata:-}
+    [[ -n "$data" ]] || data=$(cargo metadata --locked --format-version 1 --no-deps)
+    jq --binary -r --arg names "$1" --arg all "$packages" '
         ($names | split(" ") | map(select(. != ""))) as $want
         | [
             .packages[]
@@ -297,20 +306,22 @@ lint_target_args() {
             ([$pkgs[].be[] | select(.kind // [] | index("bench")) | .name] | unique | .[] | ("--bench", .)),
             ([$pkgs[].be[] | select(.kind // [] | index("example")) | .name] | unique | .[] | ("--example", .)),
             ([$pkgs[].be[] | (.["required-features"] // [])[]] | unique | if length > 0 then ("--features", join(" ")) else empty end)
-        end'
+        end' <<<"$data"
 }
 
 # Prints `true` when any selected crate in $1 (or any crate under ALL)
 # has a library target, else `false`. `cargo clippy --lib` fails on a selection
 # of bin-only crates, such as moq-cli, rather than skipping them.
 has_lib() {
-    cargo metadata --locked --format-version 1 --no-deps | jq --binary -r --arg names "$1" --arg all "$packages" '
+    local data=${metadata:-}
+    [[ -n "$data" ]] || data=$(cargo metadata --locked --format-version 1 --no-deps)
+    jq --binary -r --arg names "$1" --arg all "$packages" '
         ($names | split(" ") | map(select(. != ""))) as $want
         | any(
             .packages[];
             ($all == "ALL" or (.name as $n | $want | index($n) != null))
             and any(.targets[]; .kind // [] | any(. == "lib" or . == "rlib" or . == "dylib" or . == "cdylib" or . == "staticlib" or . == "proc-macro"))
-        )'
+        )' <<<"$data"
 }
 
 case "$packages" in
@@ -324,10 +335,6 @@ esac
 
 # Selection and empty crate sets stay outside admission. The paths are
 # root-relative because the `cd` above invalidates a relative `$0`.
-if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
-    exec bash sh/local.sh bash sh/rs/select.sh "$@"
-fi
-
 workspace=(--workspace)
 if [[ "$packages" == ALL ]]; then
     flags=("${workspace[@]}")
@@ -378,7 +385,8 @@ case "$action" in
         # generates moq.h from rs/libmoq/src alone, so transitive upstream edits
         # cannot alter the header (and `test rs` still compiles libmoq against them).
         if [[ "$fail" -eq 0 && "$action" == lint ]] && seeded libmoq; then just rs c-tests --syntax || fail=1; fi
-        # moq-cli's media tasks are behind `play`; only check-test runs tests.
+        # moq-cli's media tasks are behind `play`; run their dedicated player and
+        # renderer tests after the shared test build when the crate is selected.
         if [[ "$fail" -eq 0 && "$action" == check-test ]] && wants moq-cli; then just rs play || fail=1; fi
         # kuic's suite again on the many-path route, matched as a whole name, since `wants` takes
         # `kuic-sock` for kuic.
@@ -399,7 +407,9 @@ case "$action" in
             if [[ "$action" == sweep ]]; then build+=(--exclude moq-gst); fi
         else
             # Unify features even on transitive workspace dependencies. The
-            # unifier has no test target, so only selected tests are linked.
+            # unifier has no test target, so only selected tests are linked. Keep
+            # moq-cli/play out of this shared build because just rs play enables
+            # its wgpu/winit stack in a dedicated lane.
             build+=(--package workspace-features)
             for name in $names; do features+=("workspace-features/$name"); done
         fi
@@ -432,6 +442,17 @@ case "$action" in
             run=(--no-tests=pass -E "$filter")
         fi
         just rs test "${build[@]}" ${run[@]+"${run[@]}"} ${timings[@]+"${timings[@]}"}
+        # Run the isolated player and renderer tests after the shared build so
+        # `play` coverage remains in the merge gate without enlarging it.
+        if wants '(moq-cli|moq-video)'; then just rs play || exit 1; fi
+        # The merge gate's default test run covers the pinned corpus under FIFO. Replay it once
+        # under the schedule and seed that exposed the schedule-dependent cache-oracle bugs too.
+        if wants moq-net; then
+            KIO_SIM_SEED=1759502628 KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=random \
+                just rs test "${build[@]}" --no-fail-fast -E 'package(=moq-net) & test(/^cache_oracle::found_bugs_stay_fixed::/)'
+            KIO_SIM_SEED=36 KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=random \
+                just rs test "${build[@]}" --no-fail-fast -E 'package(=moq-net) & test(=route_change::outage_tail_seed_36)'
+        fi
         # kuic's suite again on the many-path route, from the same build.
         if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
             KUIC_TEST_MAX_PATHS=4 just rs test "${build[@]}" -E 'package(=kuic) & kind(lib)'
@@ -455,7 +476,7 @@ case "$action" in
         # libraries they depend on. The nightly native lanes build the rest.
         if [[ "$action" == cross ]]; then
             if [[ "$packages" == ALL ]]; then
-                packages=$(cargo metadata --locked --format-version 1 --no-deps | jq --binary -r '.packages[] | "--package \(.id)"' | tr '\n' ' ')
+                packages=$(jq --binary -r '.packages[] | "--package \(.id)"' <<<"$metadata" | tr '\n' ' ')
             fi
             platform=" $(
                 set -e

@@ -22,6 +22,14 @@ public final class BroadcastConsumer: Sendable {
         return TrackConsumer(try await ffi.subscribeTrack(name: name, subscription: subscription))
     }
 
+    /// Subscribe to a track and read groups in start order.
+    public func subscribeTrackOrdered(name: String, subscription: Subscription? = nil) async throws
+        -> OrderedTrackConsumer
+    {
+        try checkSubscription(subscription)
+        return OrderedTrackConsumer(try await ffi.subscribeTrackOrdered(name: name, subscription: subscription))
+    }
+
     /// Subscribe to a track's metadata by name: its groups and each frame's header, without
     /// the payload. A subscription of its own beside any `subscribeTrack` of the same track; to
     /// read the payload after all, subscribe to the track from the group reached.

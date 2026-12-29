@@ -18,27 +18,27 @@ fn parses_multisegment_broadcast_and_encoded_rendition() {
 }
 
 #[test]
-fn parses_encoded_dash_rendition_as_one_segment() {
+fn parses_encoded_rendition_as_one_segment() {
 	let parsed = |path| {
 		let route = Route::parse(path)?;
 		let rendition = match &route.resource {
 			Resource::Media { rendition, .. }
 			| Resource::Init { rendition, .. }
-			| Resource::Segment { rendition, .. } => rendition.clone(),
-			Resource::Master | Resource::Manifest => return None,
+			| Resource::Segment { rendition, .. }
+			| Resource::Part { rendition, .. } => rendition.clone(),
+			Resource::Master => return None,
 		};
 		Some((route.broadcast.to_string(), rendition))
 	};
 
-	// The manifest for broadcast `live` and rendition `video/1080p` emits these paths.
-	// Unencoded, the same name names no identity.
 	let cases = [
 		("/live/@run/video/video%2F1080p/init.0123abcd.mp4", "video/1080p"),
-		("/live/@run/video/video%2F1080p/seg/ab12cd34.t2000.m4s", "video/1080p"),
+		("/live/@run/video/video%2F1080p/seg/ab12cd34.1.m4s", "video/1080p"),
 		("/live/@run/video/cam%3F1/init.0123abcd.mp4", "cam?1"),
 		("/live/@run/video/cam%231/media.m3u8", "cam#1"),
 		("/live/@run/audio/100%25/init.0123abcd.mp4", "100%"),
-		("/live/@run/video/price%249/seg/ab12cd34.t0.m4s", "price$9"),
+		("/live/@run/video/price%249/seg/ab12cd34.0.m4s", "price$9"),
+		("/live/@run/video/price%249/part/ab12cd34.3.1.m4s", "price$9"),
 	];
 	for (path, rendition) in cases {
 		assert_eq!(parsed(path), Some(("live".into(), rendition.into())), "{path}");
@@ -60,7 +60,6 @@ fn parses_all_resource_routes() {
 		},
 	};
 	assert_eq!(resource("/project/live/master.m3u8"), Some(Resource::Master));
-	assert_eq!(resource("/project/live/manifest.mpd"), Some(Resource::Manifest));
 	assert_eq!(
 		resource("/project/live/@run/audio/main/init.0123abcd.mp4"),
 		Some(Resource::Init {
@@ -79,14 +78,20 @@ fn parses_all_resource_routes() {
 		Some(segment(Some("run-1"), At::Sequence(42)))
 	);
 	assert_eq!(
-		resource("/project/live/@run/video/main/seg/ab12cd34.t2000.m4s"),
-		Some(segment(None, At::Pts(2000)))
-	);
-	assert_eq!(
-		resource("/project/live/@run/video/main/seg/init.ab12cd34.t2000.m4s"),
-		Some(segment(Some("init"), At::Pts(2000)))
+		resource("/project/live/@run/text/captions/seg/run-1.ab12cd34.42.vtt"),
+		Some(Resource::Segment {
+			token: "run".to_string(),
+			kind: Kind::Text,
+			rendition: "captions".to_string(),
+			segment: Id {
+				generation: Some("run-1".to_string()),
+				tag: "ab12cd34".to_string(),
+				at: At::Sequence(42),
+			},
+		})
 	);
 	assert!(Route::parse("/master.m3u8").is_none());
+	assert!(Route::parse("/project/live/manifest.mpd").is_none());
 	assert!(
 		Route::parse("/project/live/video/main/media.m3u8").is_none(),
 		"a rendition URL names its identity"
@@ -96,7 +101,7 @@ fn parses_all_resource_routes() {
 	assert!(Route::parse("/project/live/@run/data/main/media.m3u8").is_none());
 	assert!(Route::parse("/project/live/@run/video/main/init.mp4").is_none());
 	assert!(Route::parse("/project/live/@run/video/main/init..mp4").is_none());
-	assert!(Route::parse("/project/live/@run/video/main/seg/ab12cd34.tx.m4s").is_none());
+	assert!(Route::parse("/project/live/@run/video/main/seg/ab12cd34.t0.m4s").is_none());
 	assert!(
 		Route::parse("/project/live/@run/video/main/seg/42.m4s").is_none(),
 		"a segment URL names its record track"
@@ -134,7 +139,7 @@ fn an_encoded_separator_stays_in_its_broadcast_segment() {
 
 #[test]
 fn include_resources_keep_the_parent_policy_path() {
-	for suffix in ["media.m3u8", "init.abcd.mp4", "seg/abcd.7.m4s"] {
+	for suffix in ["media.m3u8", "init.abcd.mp4", "seg/abcd.7.m4s", "part/abcd.7.0.m4s"] {
 		let route = Route::parse(&format!(
 			"/room/live/@parent/include/a%2Fb/video/same%2Fname/@child/{suffix}"
 		))
@@ -143,12 +148,15 @@ fn include_resources_keep_the_parent_policy_path() {
 		assert_eq!(
 			route.include,
 			Some(Include {
-				id: "a/b".into(),
+				hash: "a/b".into(),
 				token: "child".into()
 			})
 		);
 		let token = match route.resource {
-			Resource::Media { token, .. } | Resource::Init { token, .. } | Resource::Segment { token, .. } => token,
+			Resource::Media { token, .. }
+			| Resource::Init { token, .. }
+			| Resource::Segment { token, .. }
+			| Resource::Part { token, .. } => token,
 			_ => panic!("wrong resource"),
 		};
 		assert_eq!(token, "parent");
@@ -173,19 +181,17 @@ fn include_resources_keep_the_parent_policy_path() {
 }
 
 #[test]
-fn a_playlist_names_the_whole_path_before_it() {
-	for (file, resource) in [("master.m3u8", Resource::Master), ("manifest.mpd", Resource::Manifest)] {
-		// The second broadcast has an include's shape, which only a rendition's resource can name.
-		for broadcast in ["live/seg", "room/@parent/include/id/video/main/@child/seg"] {
-			assert_eq!(
-				Route::parse(&format!("/{broadcast}/{file}")),
-				Some(Route {
-					broadcast: moq_net::Path::from_static(broadcast),
-					include: None,
-					resource: resource.clone(),
-				}),
-				"{broadcast}/{file}"
-			);
-		}
+fn the_master_names_the_whole_path_before_it() {
+	// The second broadcast has an include's shape, which only a rendition's resource can name.
+	for broadcast in ["live/seg", "room/@parent/include/id/video/main/@child/seg"] {
+		assert_eq!(
+			Route::parse(&format!("/{broadcast}/master.m3u8")),
+			Some(Route {
+				broadcast: moq_net::Path::from_static(broadcast),
+				include: None,
+				resource: Resource::Master,
+			}),
+			"{broadcast}/master.m3u8"
+		);
 	}
 }

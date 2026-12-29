@@ -1,0 +1,22 @@
+-- What each loop keeps true.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.scope_view.crate.given use scope-impl-Scopes-allows-given, scope-impl-Scopes-revoke-given
+from Rattle.scope_view.specs use Gone, Stands
+from Rattle.std.specs.Collections.BTree use Each
+
+-- Each scope in the chain so far stands, so all do if the rest does.
+abbrev pub scope-impl-Scopes-allows {𝓁} : scope-impl-Scopes-allows-given {𝓁, _}
+scope-impl-Scopes-allows = record {
+  chain = λ now.
+      let Stand = Stands now.self.now.live now.path.now in
+      Each Stand now.chain-iterator → Each Stand now.scope.now.chain;
+}
+
+abbrev pub scope-impl-Scopes-revoke {𝓁} : scope-impl-Scopes-revoke-given {𝓁, _}
+scope-impl-Scopes-revoke = record {
+  loop-id = λ now. (id : ℕ) → Gone now.args.self.old id → Gone now.self.old id;
+}

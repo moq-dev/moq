@@ -6,7 +6,7 @@ Each `.tla` header states its model and scope, each rule and `.cfg` comment says
 
 ## Subscription and session checks
 
-Run the Rust `klaw` searches with the session driver enabled.
+Run the Rust `klaw` searches:
 
 ```sh
 quest gate just rs test -p moq-net --lib -E 'test(accounting_model) | test(pressure_model) | test(fold_model) | test(shed_model) | test(relay_model) | test(tail_model) | test(announce_model) | test(lifecycle_model)'
@@ -19,7 +19,7 @@ quest gate just rs test -p moq-net --lib -E 'test(accounting_model) | test(press
 ## Stream credit
 
 Both credit models run in Rust. For receive credit, see [kuic's invariant checks](../../kuic/README.md#invariant-checks).
-Run the [send-credit checks](../src/transport/open/model.rs) with the async session driver enabled.
+Run the [send-credit checks](../src/transport/open/model.rs):
 
 ```sh
 quest gate just rs test -p moq-net --lib -E 'test(transport::open) | test(serve_group_test)'

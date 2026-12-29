@@ -21,7 +21,7 @@ use super::{
 	Error as ConnectionError, ThinRetransmits,
 	datagram::{self, DatagramState},
 	spaces::Retransmits,
-	stats::FrameStats,
+	stats::FrameCounters,
 	streams::{Streams, StreamsState, recv, send},
 };
 use crate::{
@@ -165,7 +165,7 @@ pub struct Connection {
 	streams: StreamsState,
 	/// Control frames waiting to be written
 	pending: Retransmits,
-	stats: FrameStats,
+	stats: FrameCounters,
 
 	/// Our transport parameters went out: the first record carries them, whether the peer's
 	/// arrived first or the connection already ended
@@ -217,7 +217,7 @@ impl Connection {
 			config,
 			streams,
 			pending: Retransmits::default(),
-			stats: FrameStats::default(),
+			stats: FrameCounters::default(),
 			params_sent: false,
 			peer: None,
 			end: End::Open,

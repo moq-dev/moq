@@ -15,6 +15,8 @@ struct Mock {
 	full: bool,
 	/// The peer sent a Close, after which tungstenite refuses writes.
 	closed: bool,
+	/// Our side finished closing, which must happen only once.
+	shutdown: bool,
 }
 
 impl Stream for Mock {
@@ -56,7 +58,9 @@ impl Sink<Message> for Mock {
 		}
 	}
 
-	fn poll_close(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+	fn poll_close(mut self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+		assert!(!self.shutdown, "closed twice");
+		self.shutdown = true;
 		Poll::Ready(Ok(()))
 	}
 }
@@ -72,8 +76,9 @@ fn transport(
 			sent: Vec::new(),
 			full: false,
 			closed: false,
+			shutdown: false,
 		},
-		moq_net::transport::Address::Uri,
+		kixel_net::transport::Address::Uri,
 	);
 	if let Some(ping) = ping {
 		transport = transport.with_ping(ping);
@@ -192,6 +197,45 @@ async fn a_close_drops_a_due_ping() {
 		Poll::Ready(Ok(()))
 	));
 	assert_eq!(pings(&transport), 0);
+}
+
+/// Closing sends our Close once, then discards what the peer still sends until it finishes:
+/// its own Close, the end of the stream, or an error.
+#[tokio::test]
+async fn closing_drains_the_peer_until_it_finishes() {
+	for finish in [
+		Some(Ok(Message::Close(None))),
+		Some(Err(tungstenite::Error::AlreadyClosed)),
+		None,
+	] {
+		let label = format!("{finish:?}");
+		let (peer, mut transport) = transport(None, 16382);
+		let mut close = std::pin::pin!(kio::wait(|waiter| transport.poll_close(waiter)));
+		for _ in 0..3 {
+			assert!(futures_util::poll!(&mut close).is_pending(), "{label}: closed early");
+			peer.unbounded_send(Ok(Message::Binary(Bytes::from_static(b"late"))))
+				.unwrap();
+		}
+		assert!(futures_util::poll!(&mut close).is_pending(), "{label}: closed early");
+		match finish {
+			Some(message) => peer.unbounded_send(message).unwrap(),
+			None => drop(peer),
+		}
+		close.await.expect("graceful close");
+	}
+}
+
+/// A peer whose Close was already read has nothing left to drain, so closing does not wait for
+/// it to drop the socket.
+#[tokio::test]
+async fn closing_after_the_peers_close_does_not_wait() {
+	let (peer, mut transport) = transport(None, 16382);
+	peer.unbounded_send(Ok(Message::Close(None))).unwrap();
+	assert!(matches!(recv(&mut transport).await, Err(Error::Closed)));
+	assert!(matches!(
+		transport.poll_close(&kio::Waiter::noop()),
+		Poll::Ready(Ok(()))
+	));
 }
 
 /// Without a ping, a silent but open peer just leaves `recv` pending.

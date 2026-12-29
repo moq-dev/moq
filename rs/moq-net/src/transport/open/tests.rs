@@ -207,6 +207,67 @@ fn a_waiting_open_resets_the_lowest_stream() {
 	assert!(matches!(open(&mut next, 4), Poll::Ready(Ok(_))));
 }
 
+/// A stream lowered below an open already waiting for credit wakes the open, which resets the
+/// stream and then takes the credit the reset returns.
+#[kio::test]
+async fn lowering_a_stream_makes_room_for_a_waiting_open() {
+	use super::super::{Error as _, memory, poll::RecvStream as _, poll::SendStream as _, poll::Session as _};
+
+	let (a, b) = memory::pair({
+		let mut config = memory::Config::default();
+		config.max_concurrent_uni_streams = Some(2);
+		config
+	});
+	let session = boxed::Session::new(a);
+	let noop = kio::Waiter::noop();
+	let open = |open: &mut Open, waiter: &kio::Waiter, priority| {
+		session.poll_open_group(open, waiter, SendOptions { group: None, priority }, 7)
+	};
+	let [mut low, mut kept] = [(); 2].map(|()| {
+		let Poll::Ready(Ok(stream)) = open(&mut Open::default(), &noop, 255) else {
+			panic!("credit is free");
+		};
+		stream
+	});
+	let wakes = Arc::new(Wakes::default());
+	let writer = kio::Waiter::new(wakes.clone().into());
+	while low.poll_write(&writer, &[0; 1024]).is_ready() {}
+	assert!(kept.poll_write(&noop, b"group").is_ready());
+
+	let mut urgent = Open::default();
+	let mut opened = std::pin::pin!(kio::wait(|waiter| open(&mut urgent, waiter, 255)));
+	assert!(
+		kio::clock::timeout(Duration::from_secs(1), &mut opened).await.is_err(),
+		"nothing ranks below the open"
+	);
+	assert!(!low.preempted());
+
+	low.set_priority(254);
+	assert!(kio::clock::timeout(Duration::from_secs(1), &mut opened).await.is_err());
+	assert!(low.preempted());
+	assert!(
+		wakes.0.load(Ordering::SeqCst) > 0,
+		"the parked writer learns of the reset"
+	);
+	let Poll::Ready(Err(err)) = low.poll_write(&noop, b"more") else {
+		panic!("the reset stream fails its writer");
+	};
+	assert_eq!(err.stream_error(), Some(7));
+	kept.set_priority(253);
+	assert!(kio::clock::timeout(Duration::from_secs(1), &mut opened).await.is_err());
+	assert!(!kept.preempted(), "one reset in flight per waiting open");
+
+	let Poll::Ready(Ok(mut recv)) = b.poll_accept_uni(&noop) else {
+		panic!("the peer accepts the stream");
+	};
+	while let Poll::Ready(Ok(Some(_))) = recv.poll_read_chunk(&noop, 1024) {}
+	drop((low, recv));
+	kio::clock::timeout(Duration::from_secs(1), opened)
+		.await
+		.expect("the reset returned the credit")
+		.unwrap();
+}
+
 /// A reset's credit taken by a later, higher open leaves the open that reset still owed
 /// one, so the next open to arrive can make room again.
 #[test]
@@ -367,6 +428,194 @@ fn tied_groups_never_reset_each_other() {
 		"a higher group priority resets a lower"
 	);
 	drop(higher);
+}
+
+/// A session on a transport with send groups, out of stream credit once `credit` turns false.
+struct Grouped {
+	session: boxed::Session,
+	credit: kio::Producer<bool>,
+}
+
+impl Grouped {
+	fn new() -> Self {
+		let credit = kio::Producer::new(true);
+		let sink = crate::lite::test_transport::SinkSession::gated_open_uni(credit.consume()).with_groups();
+		Self {
+			session: boxed::Session::new(sink),
+			credit,
+		}
+	}
+
+	fn group(&self, priority: i64) -> boxed::Group {
+		super::super::poll::Session::send_group(&self.session, priority).expect("the sink opens groups")
+	}
+
+	/// Open a stream at each `(group, stream priority)`, then run out of credit.
+	fn fill(&self, streams: &[(&boxed::Group, i64)]) -> Vec<boxed::SendStream> {
+		let opened = streams
+			.iter()
+			.map(|(group, priority)| {
+				let mut open = GroupOpener::new(group, *priority);
+				let Poll::Ready(Ok(stream)) = open.poll(&self.session) else {
+					panic!("credit is free");
+				};
+				stream
+			})
+			.collect();
+		*self.credit.write().ok().expect("the gate stays open") = false;
+		opened
+	}
+}
+
+/// One open in a send group, polled again only once woken, as a task would be.
+struct GroupOpener {
+	open: Open,
+	group: boxed::Group,
+	priority: i64,
+	wakes: Arc<Wakes>,
+	waiter: kio::Waiter,
+}
+
+impl GroupOpener {
+	fn new(group: &boxed::Group, priority: i64) -> Self {
+		let wakes = Arc::new(Wakes::default());
+		Self {
+			open: Open::default(),
+			group: group.clone(),
+			priority,
+			waiter: kio::Waiter::new(wakes.clone().into()),
+			wakes,
+		}
+	}
+
+	/// An open left waiting for credit.
+	fn waiting(session: &boxed::Session, group: &boxed::Group, priority: i64) -> Self {
+		let mut open = Self::new(group, priority);
+		assert!(open.poll(session).is_pending());
+		open
+	}
+
+	fn poll(&mut self, session: &boxed::Session) -> Poll<Result<boxed::SendStream, boxed::Error>> {
+		let options = SendOptions {
+			group: Some(&self.group),
+			priority: self.priority,
+		};
+		session.poll_open_group(&mut self.open, &self.waiter, options, 7)
+	}
+
+	/// Run the task if it was woken, returning how often it was.
+	fn run(&mut self, session: &boxed::Session) -> usize {
+		let wakes = self.wakes.0.swap(0, Ordering::SeqCst);
+		if wakes > 0 {
+			assert!(self.poll(session).is_pending());
+		}
+		wakes
+	}
+}
+
+fn preempted(streams: &[boxed::SendStream]) -> Vec<bool> {
+	streams.iter().map(|stream| stream.preempted()).collect()
+}
+
+/// Lowering a send group has an open already waiting above it reset one of its streams.
+/// Raising it wakes nothing, and lowering it only to a tie resets nothing.
+#[test]
+fn lowering_a_group_makes_room_for_a_waiting_open() {
+	use super::super::poll::SendGroup as _;
+
+	let grouped = Grouped::new();
+	let session = &grouped.session;
+	let [mut served, urgent] = [5, 5].map(|priority| grouped.group(priority));
+	let streams = grouped.fill(&[(&served, 1), (&served, 2), (&served, 3)]);
+	let mut waiting = GroupOpener::waiting(session, &urgent, 0);
+
+	served.set_priority(9);
+	assert_eq!(waiting.run(session), 0, "raising a group makes no room");
+	served.set_priority(5);
+	waiting.run(session);
+	assert_eq!(preempted(&streams), [false; 3], "a tied group waits its turn");
+
+	// Any clone moves the group.
+	served.clone().set_priority(1);
+	assert_eq!(waiting.run(session), 1);
+	assert_eq!(preempted(&streams), [true, false, false], "one reset per waiting open");
+	served.set_priority(0);
+	waiting.run(session);
+	assert_eq!(preempted(&streams), [true, false, false], "the open is owed credit");
+
+	let _next = GroupOpener::waiting(session, &urgent, 0);
+	assert_eq!(preempted(&streams), [true, true, false], "another open resets another");
+}
+
+/// An open waiting in the group that falls falls with it, so it never resets a stream of its
+/// own group that outranks it.
+#[test]
+fn lowering_a_group_spares_the_streams_above_its_own_waiting_open() {
+	use super::super::poll::SendGroup as _;
+
+	let grouped = Grouped::new();
+	let mut group = grouped.group(5);
+	let streams = grouped.fill(&[(&group, 2)]);
+	let mut waiting = GroupOpener::waiting(&grouped.session, &group, 1);
+	group.set_priority(1);
+	assert_eq!(waiting.run(&grouped.session), 1);
+	assert_eq!(preempted(&streams), [false]);
+}
+
+/// Streams moved to a lower send group one at a time wake a waiting open once, which resets the
+/// lowest of them wherever it came in the move.
+#[test]
+fn moving_streams_to_a_lower_group_makes_room_for_a_waiting_open() {
+	use super::super::poll::SendStream as _;
+
+	let grouped = Grouped::new();
+	let session = &grouped.session;
+	let [served, urgent, lower] = [5, 5, 1].map(|priority| grouped.group(priority));
+	let mut streams = grouped.fill(&[(&served, 3), (&served, 2), (&served, 1)]);
+	let mut waiting = GroupOpener::waiting(session, &urgent, 0);
+
+	streams[0].set_group(&served);
+	assert_eq!(waiting.run(session), 0, "the stream has not moved");
+	for stream in &mut streams {
+		stream.set_group(&lower);
+	}
+	assert_eq!(waiting.run(session), 1, "one pass for the whole move");
+	assert_eq!(preempted(&streams), [false, false, true]);
+}
+
+/// Moving a stream to a tied send group has a newer open already waiting in that group reset
+/// it, though its group priority never fell.
+#[test]
+fn moving_a_stream_beside_a_newer_waiting_open_makes_room() {
+	use super::super::poll::SendStream as _;
+
+	let grouped = Grouped::new();
+	let session = &grouped.session;
+	let [served, tied] = [5, 5].map(|priority| grouped.group(priority));
+	let mut streams = grouped.fill(&[(&served, 1), (&served, 3)]);
+	let mut waiting = GroupOpener::waiting(session, &tied, 2);
+
+	streams[1].set_group(&tied);
+	waiting.run(session);
+	assert_eq!(preempted(&streams), [false, false], "a newer stream outranks the open");
+	streams[0].set_group(&tied);
+	waiting.run(session);
+	assert_eq!(preempted(&streams), [true, false]);
+}
+
+/// A group outliving its session neither keeps the session's opens alive nor needs them.
+#[test]
+fn lowering_a_group_after_its_session_is_gone_does_nothing() {
+	use super::super::poll::SendGroup as _;
+
+	let grouped = Grouped::new();
+	let mut group = grouped.group(5);
+	let Grouped { session, .. } = grouped;
+	let lines = Arc::downgrade(&session.opens);
+	drop(session);
+	assert!(lines.upgrade().is_none());
+	group.set_priority(1);
+	assert_eq!(group.rank().0, 1);
 }
 
 /// A wake may poll inline. By then the new stream must be visible to preemption

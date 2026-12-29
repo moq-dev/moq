@@ -1,0 +1,100 @@
+//! An object in a datagram.
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+use moq_wire_ietf_wire::Version;
+
+use crate::Broken;
+
+const HAS_PROPERTIES: u64 = 0x01;
+const IS_END: u64 = 0x02;
+const IS_FIRST: u64 = 0x04;
+const NO_PRIORITY: u64 = 0x08;
+const HAS_STATUS: u64 = 0x20;
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Datagram<'a> {
+    pub alias: u64,
+    pub group: u64,
+    pub object: u64,
+    pub priority: Option<u8>,
+    /// The group has no later object.
+    pub is_end: bool,
+    /// Empty if it has none.
+    pub properties: &'a [u8],
+    /// `None` if it only says that the object isn't there.
+    pub payload: Option<&'a [u8]>,
+}
+
+impl<'a> Datagram<'a> {
+    pub fn read(bytes: &'a [u8], version: Version) -> Result<Datagram<'a>, Broken> {
+        match Datagram::read_all(&mut Decoder::new(bytes, version.form())) {
+            Ok(datagram) => Ok(datagram),
+            Err(_) => Err(Broken::Session),
+        }
+    }
+
+    fn read_all(r: &mut Decoder<'a>) -> Result<Datagram<'a>, DecodeError> {
+        let kind = r.varint()?;
+        if kind > 0x2f || kind & 0x10 != 0 || kind & (HAS_STATUS | IS_END) == HAS_STATUS | IS_END {
+            return Err(DecodeError::InvalidValue);
+        }
+        let alias = r.varint()?;
+        let group = r.varint()?;
+        let object = r.varint_if(kind & IS_FIRST == 0)?.unwrap_or(0);
+        let priority = r.u8_if(kind & NO_PRIORITY == 0)?;
+        let mut properties: &'a [u8] = &[];
+        if kind & HAS_PROPERTIES != 0 {
+            properties = r.bytes()?;
+            if properties.is_empty() {
+                return Err(DecodeError::InvalidValue);
+            }
+        }
+        let mut payload = None;
+        if kind & HAS_STATUS != 0 {
+            let status = r.varint()?;
+            // What isn't there has no properties.
+            if !matches!(status, 0 | 3 | 4) || (status != 0 && !properties.is_empty()) || !r.is_empty() {
+                return Err(DecodeError::InvalidValue);
+            }
+            if status == 0 {
+                payload = Some(r.rest());
+            }
+        } else {
+            payload = Some(r.rest());
+        }
+        Ok(Datagram { alias, group, object, priority, is_end: kind & IS_END != 0, properties, payload })
+    }
+
+    /// The whole datagram, whose object has a payload.
+    pub fn write(&self, version: Version) -> Result<Vec<u8>, EncodeError> {
+        let Some(payload) = self.payload else { return Err(EncodeError::Unsupported) };
+        let mut kind = 0;
+        if !self.properties.is_empty() {
+            kind |= HAS_PROPERTIES;
+        }
+        if self.is_end {
+            kind |= IS_END;
+        }
+        if self.object == 0 {
+            kind |= IS_FIRST;
+        }
+        if self.priority.is_none() {
+            kind |= NO_PRIORITY;
+        }
+        let mut w = Encoder::new(Vec::new(), version.form());
+        w.varint(kind)?;
+        w.varint(self.alias)?;
+        w.varint(self.group)?;
+        if self.object != 0 {
+            w.varint(self.object)?;
+        }
+        if let Some(priority) = self.priority {
+            w.u8(priority);
+        }
+        if !self.properties.is_empty() {
+            w.bytes(self.properties)?;
+        }
+        w.slice(payload);
+        Ok(w.finish())
+    }
+}

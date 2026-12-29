@@ -45,7 +45,7 @@ const AUDIO = [frames(0, 9000, 20, 100), frames(15000, 17000, 20, 100)];
 const origin = new Moq.Origin.Producer();
 const connection = await Moq.Connection.connect({
 	url: new URL(url),
-	websocket: { enabled: false },
+	websocket: false,
 	publish: origin.consume(),
 	...(version ? { versions: [version] } : {}),
 });
@@ -90,7 +90,7 @@ try {
 			audio: { renditions: renditions.audio },
 			sync: { interval: Catalog.u53(INTERVAL) },
 		}),
-		Moq.Time.Timestamp.now(),
+		Moq.Time.Timestamp.fromInstant(Moq.Clock.now()),
 	);
 	catalog.finish();
 	publication.announce();

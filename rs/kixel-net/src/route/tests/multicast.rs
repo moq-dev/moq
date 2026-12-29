@@ -35,6 +35,10 @@ impl Stats {
 				self.claim_msgs += 1;
 				self.claim_items += changes.len();
 			}
+			Msg::Reach { .. } => {
+				self.claim_msgs += 1;
+				self.claim_items += 1;
+			}
 			Msg::Ask(_) | Msg::Edited | Msg::Synced(_) => self.interest_msgs += 1,
 		}
 	}
@@ -317,6 +321,7 @@ impl RelaySim {
 			upstream,
 			local: false,
 			view_local: false,
+			reach: true,
 			role,
 		}
 	}

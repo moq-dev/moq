@@ -10,7 +10,7 @@ use moq_tokio::{Connection, quic};
 use rustls::CipherSuite;
 
 use crate::{
-	fresh_port::{CLIENT, DIAL, connect, drop_flow, fail, listen, observed, reconnected, run, template},
+	fresh_port::{CLIENT, DIAL, connect, drop_flow, fail, insecure, listen, observed, reconnected, run, template},
 	support::{self, Broadcast, Viewer, read_frame},
 };
 
@@ -20,13 +20,13 @@ const MOVED_ANY: SocketAddr = SocketAddr::new(MOVED, 0);
 
 /// The address the server sees `connection` at once it is no longer `before`.
 async fn moved(connection: &Connection, before: SocketAddr) -> SocketAddr {
-	let monitor = connection.monitor();
+	let mut watch = connection.monitor().watch();
+	let mut state = watch.current();
 	loop {
-		let state = observed(connection).await;
-		match state.observed_address {
-			Some(addr) if addr != before => return addr,
-			_ => monitor.state_changed(state.revision).await.unwrap(),
-		};
+		if let Some(addr) = state.observed_address.filter(|addr| *addr != before) {
+			return addr;
+		}
+		state = watch.changed().await.unwrap();
 	}
 }
 
@@ -166,7 +166,8 @@ fn a_rebind_needs_a_live_socket_of_the_clients_own() {
 			.retain(|suite| suite.suite() != CipherSuite::TLS13_AES_128_GCM_SHA256);
 		let mut config = moq_tokio::client::Config::default();
 		config.connect = template();
-		config.connect.tls.provider = Some(Arc::new(provider));
+		config.connect.tls = Default::default();
+		config.tls = Some(insecure(Some(Arc::new(provider))));
 		let client = config.init().unwrap();
 		let err = refusal(client.rebind(MOVED_ANY).unwrap_err());
 		assert!(matches!(*err, quic::Error::Config(_)), "{err}");

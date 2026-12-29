@@ -30,6 +30,29 @@ gateway/JS parser fuzzers and later verification waves (`kla-non-core`,
 `kuic-cc-sim`, `ts-verify`, `video-quality`) in `0.22.x` (rejected: promoting
 only 6 quests; leaving verification in `0.22.x`; promoting parser fuzzers too).
 
+Completed 2026-12-28 in [the cache-oracle sweep bug cleanup](https://github.com/moq-dev/moq/pull/14816)
+after all seventeen child fixes landed on `main`. The merge gate replays the
+pinned corpus under its default FIFO settings and under random scheduling with
+probe mode and seed `1759502628`. Nightly's replay gate from
+[#14647](https://github.com/moq-dev/moq/pull/14647) covers the corpus under
+three seeds. The broader random sweep still has the separate
+[#14495](https://github.com/moq-dev/moq/issues/14495) follow-up.
+
+Completed 2026-12-28 in [the io_uring soak fix](https://github.com/moq-dev/moq/pull/14856).
+The relay soak checks the UDP pools against their configured ceiling and
+keeps the 12 KiB/s live-heap limit on the remaining allocations.
+
+Completed 2026-12-28 in [#14850](https://github.com/moq-dev/moq/pull/14850).
+File playback drains queued audio and video when a publisher finishes and
+disconnects immediately. The broader [CLI test clock migration](/quest/0.24/strict-tests/cli.md)
+remains separate.
+
+Completed 2026-12-28: the test-flakes-11 epic. All four child fixes landed on
+`main`: [#14854](https://github.com/moq-dev/moq/pull/14854) (JS history reads),
+[#14860](https://github.com/moq-dev/moq/pull/14860) (CLI testsrc relay),
+[#14861](https://github.com/moq-dev/moq/pull/14861) (HLS startup seek), and
+[#14884](https://github.com/moq-dev/moq/pull/14884) (HLS cold playlist stall).
+
 Place a quest here when it fixes a bug or regression in shipped code, improves
 development velocity or test/CI confidence (including the prioritized core
 verification wave above), wraps up the `0.22.0` cut, or ports

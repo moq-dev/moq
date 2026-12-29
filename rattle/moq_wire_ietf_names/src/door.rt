@@ -1,0 +1,149 @@
+//! AUTHORIZATION TOKENs of requests, which nobody here can judge.
+
+use moq_wire_ietf_session::Ask;
+use moq_wire_ietf_wire::error::request;
+use moq_wire_ietf_wire::token::Token;
+
+/// The most tokens of a session that are known at once. A session has one of them, and another one when that is renewed.
+pub const MAX_TOKENS: usize = 16;
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum State {
+    Pending,
+    Good,
+    Bad,
+}
+
+#[derive(Drop)]
+struct Known {
+    token: Token,
+    number: u64,
+    state: State,
+}
+
+/// What a request has to do.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum Then {
+    Go(Ask),
+    /// It comes back from [`Door::judged`].
+    Wait,
+    Refuse(u64),
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Knock {
+    /// Someone has to look at this token, widen the session's scopes by what it grants, and say so with this number.
+    pub judge: Option<(u64, Token)>,
+    pub then: Then,
+}
+
+/// The tokens of one session. Each is looked at once, however many requests bring it.
+#[derive(Drop)]
+pub struct Door {
+    known: Vec<Known>,
+    next: u64,
+    held: Vec<(u64, u64, Ask)>,
+}
+
+impl Door {
+    pub fn new() -> Door
+        ensures { specs.Bounded result }
+    {
+        Door { known: Vec::new(), next: 0, held: Vec::new() }
+    }
+
+    fn find(&mut self, token: &Token) -> Option<&mut Known> {
+        for known in self.known.iter_mut() {
+            if known.token == *token {
+                return Some(known);
+            }
+        }
+        None
+    }
+
+    fn has(&self, token: &Token) -> bool {
+        self.known.iter().any(|it| it.token == *token)
+    }
+
+    /// Makes room for one more. A pending one stays, since a request may wait for it.
+    fn has_room(&mut self) -> bool
+        ensures {
+            specs.Bounded self.old
+            → specs.Bounded self.new × (result ≡ true → length self.new.known < 16)
+        }
+    {
+        if self.known.len() < MAX_TOKENS {
+            return true;
+        }
+        match self.known.iter().position(|it| it.state != State::Pending) {
+            Some(at) => {
+                self.known.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Someone has to look at this token if it is a new one, as [`Knock::judge`] says.
+    pub fn show(&mut self, token: Token) -> Option<(u64, Token)>
+        ensures { specs.Bounded self.old → specs.Bounded self.new }
+    {
+        if self.has(&token) || !self.has_room() {
+            return None;
+        }
+        let number = self.next;
+        self.next = number.wrapping_add(1);
+        self.known.push(Known { token: token.clone(), number, state: State::Pending });
+        Some((number, token))
+    }
+
+    /// The request `id` came with this token. `is_covered` says whether it may go on without one.
+    pub fn knock(&mut self, id: u64, ask: Ask, token: Option<Token>, is_covered: bool) -> Knock {
+        let Some(token) = token else {
+            let then = if is_covered { Then::Go(ask) } else { Then::Refuse(request::UNAUTHORIZED) };
+            return Knock { judge: None, then };
+        };
+        let judge = self.show(token.clone());
+        if is_covered {
+            return Knock { judge, then: Then::Go(ask) };
+        }
+        let then = match self.find(&token) {
+            Some(Known { state: State::Pending, number, .. }) => {
+                let number = *number;
+                self.held.push((number, id, ask));
+                Then::Wait
+            }
+            // Whatever it grants counts by now.
+            Some(_) => Then::Refuse(request::UNAUTHORIZED),
+            None => Then::Refuse(request::EXCESSIVE_LOAD),
+        };
+        Knock { judge, then }
+    }
+
+    /// Someone looked at a token, and widened the scopes if it is good. These requests waited for that: look again whether each is
+    /// covered, and refuse it if not.
+    pub fn judged(&mut self, number: u64, is_good: bool) -> Vec<(u64, Ask)> {
+        for known in self.known.iter_mut() {
+            if known.number == number {
+                known.state = if is_good { State::Good } else { State::Bad };
+            }
+        }
+        let mut ready = Vec::new();
+        let mut held = Vec::new();
+        for (waits, id, ask) in std::mem::take(&mut self.held) {
+            if waits == number {
+                ready.push((id, ask));
+            } else {
+                held.push((waits, id, ask));
+            }
+        }
+        self.held = held;
+        ready
+    }
+
+    /// The request is over. It comes back if it waited.
+    pub fn gone(&mut self, id: u64) -> Option<Ask> {
+        let at = self.held.iter().position(|it| it.1 == id)?;
+        Some(self.held.remove(at).2)
+    }
+}

@@ -94,13 +94,10 @@ mod tests {
 			.unwrap();
 		let slot = super::super::Slot::new(wrap_udp_socket(socket.into()).unwrap());
 
-		let transmit = kuic_sock::udp::Transmit {
-			destination: SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), 1),
-			ecn: None,
-			contents: b"hello",
-			segment_size: None,
-			src_ip: None,
-		};
+		let transmit = kuic_sock::udp::Transmit::new(
+			SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), 1),
+			b"hello",
+		);
 		let result = std::future::poll_fn(|cx| slot.poll_send(&transmit, crate::quic::driver::Payload::Data, cx)).await;
 
 		let err = result.expect_err("an unroutable send must reach the connection");

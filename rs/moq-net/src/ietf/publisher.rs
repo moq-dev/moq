@@ -354,6 +354,30 @@ fn live_edge(track: &track::Consumer) -> LiveEdge {
 	}
 }
 
+/// Ready once the newest group holds an object, unless the upstream never said it has one.
+///
+/// A moq-lite upstream reports a group's frames before they reach this copy, whose stream may
+/// have opened the group already. A snapshot between the two would call the track empty, or
+/// name an older group's object, though the first object is on its way. The group ending or a
+/// newer one starting settles it too.
+///
+/// Only for a join at the live edge: SUBSCRIBE_OK names the edge once, and a relay told of no
+/// Largest Object takes the track as empty and never asks for its history.
+fn poll_first_object(track: &track::Consumer, waiter: &kio::Waiter) -> Poll<()> {
+	let Some(reported) = track.reported_frame() else {
+		return Poll::Ready(());
+	};
+	let Some(group) =
+		(track.peek_latest()).filter(|group| group.start == reported.group && group_last_id(group).is_none())
+	else {
+		return Poll::Ready(());
+	};
+	if group.poll_closed(waiter).is_ready() {
+		return Poll::Ready(());
+	}
+	track.poll_past(Some(track::Position::group(reported.group)), waiter)
+}
+
 /// Snapshot the newest edge of a track known in egress Object IDs: moq-timestamp IDs on a
 /// timed track, frame ordinals on an untimed one, or a relayed copy's own. A FETCH weighs a
 /// newer moq-lite report against it separately.

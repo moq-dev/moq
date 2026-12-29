@@ -55,7 +55,7 @@ function setup(initial: SourceType = "camera") {
 
 	Announce.run(effect, announcing, {
 		camera,
-		onCameraError: () => source.set(undefined),
+		onStartupError: () => source.set(undefined),
 		mode,
 		source: effect.computed((effect) => (effect.get(connected) ? effect.get(source) : undefined)),
 		video,
@@ -189,7 +189,7 @@ test("capture gaps keep the broadcast identity and its track sequences", async (
 	await start(env);
 	const net = env.broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer");
-	const request = env.broadcast.in.origin.peek()?.follow(env.broadcast.in.name.peek());
+	const request = env.broadcast.in.origin.peek()?.follow(env.broadcast.name.peek());
 	if (!request) throw new Error("expected a follower");
 	const identity = request.active.peek()?.identity;
 	const active: boolean[] = [];
@@ -270,11 +270,41 @@ test.each(Object.keys(boundaries) as (keyof typeof boundaries)[])(
 	},
 );
 
-test("always needs no selection", async () => {
-	using env = setup();
-	await start(env);
-	env.source.set(undefined);
-	env.mode.set("always");
+test("a muted microphone held open announces after capture settles", async () => {
+	using env = setup("microphone");
+	env.audio.enabled.set(false);
+	await settle();
+	expect(env.announcing.peek()).toBe(false);
+
+	env.audio.source.set({});
+	await settle();
+	expect(env.announcing.peek()).toBe(false);
+
+	env.audio.settled.set(true);
+	await settle();
+	expect(env.announcing.peek()).toBe(true);
+});
+
+test("a muted microphone released before capture waits, then latches across a device swap", async () => {
+	using env = setup("microphone");
+	env.audio.enabled.set(false);
+	await settle();
+	expect(env.announcing.peek()).toBe(false);
+
+	// `idle="release"` leaves the microphone uncaptured while it is muted.
+	env.audio.source.set({});
+	env.audio.settled.set(true);
+	await settle();
+	expect(env.announcing.peek()).toBe(true);
+
+	// A device swap temporarily removes the captured track, but the selected microphone stays latched.
+	env.audio.source.set(undefined);
+	env.audio.settled.set(false);
+	await settle();
+	expect(env.announcing.peek()).toBe(true);
+
+	env.audio.source.set({});
+	env.audio.settled.set(true);
 	await settle();
 	expect(env.announcing.peek()).toBe(true);
 });
@@ -290,54 +320,53 @@ test.each(["screen", "file"] as const)("%s retracts when its captured media ends
 	expect(env.announcing.peek()).toBe(false);
 });
 
-test.each(["screen", "file"] as const)("switching from %s to camera waits for the camera", async (from) => {
-	using env = setup(from);
-	await start(env);
-
-	// The source picker swaps directly; the camera has captured nothing yet.
-	env.source.set("camera");
-	env.video.source.set(undefined);
-	env.audio.source.set(undefined);
-	env.video.settled.set(false);
-	env.audio.settled.set(false);
-	await settle();
-	expect(env.announcing.peek()).toBe(false);
-
-	// Video alone, such as with a denied microphone, can't advertise a partial camera publication.
-	env.video.source.set({});
-	env.video.settled.set(true);
-	await settle();
-	expect(env.announcing.peek()).toBe(false);
-
-	env.audio.source.set({});
-	env.audio.settled.set(true);
-	await settle();
-	expect(env.announcing.peek()).toBe(true);
-});
-
-test.each(["source", "always"] as const)(
-	"camera failure in %s mode only clears the initial selection",
-	async (mode) => {
-		using env = setup();
-		env.mode.set(mode);
-		const failure = {
-			kind: "ended",
-			reason: "error",
-			error: new DOMException("missing", "NotFoundError"),
-		} as const;
-		await settle();
-		env.camera.set(failure);
-		await settle();
-		expect(env.source.peek()).toBeUndefined();
-		expect(env.announcing.peek()).toBe(mode === "always");
-
-		env.camera.set({ kind: "prompting" });
-		env.source.set("camera");
+test.each(["screen", "file", "microphone"] as const)(
+	"switching from %s to camera waits for the camera",
+	async (from) => {
+		using env = setup(from);
 		await start(env);
+
+		// The source picker swaps directly; the camera has captured nothing yet.
+		env.source.set("camera");
 		env.video.source.set(undefined);
-		env.camera.set(failure);
+		env.audio.source.set(undefined);
+		env.video.settled.set(false);
+		env.audio.settled.set(false);
 		await settle();
-		expect(env.source.peek()).toBe("camera");
+		expect(env.announcing.peek()).toBe(false);
+
+		// Video alone, such as with a denied microphone, can't advertise a partial camera publication.
+		env.video.source.set({});
+		env.video.settled.set(true);
+		await settle();
+		expect(env.announcing.peek()).toBe(false);
+
+		env.audio.source.set({});
+		env.audio.settled.set(true);
+		await settle();
 		expect(env.announcing.peek()).toBe(true);
 	},
 );
+
+test("camera failure only clears the initial selection", async () => {
+	using env = setup();
+	const failure = {
+		kind: "ended",
+		reason: "error",
+		error: new DOMException("missing", "NotFoundError"),
+	} as const;
+	await settle();
+	env.camera.set(failure);
+	await settle();
+	expect(env.source.peek()).toBeUndefined();
+	expect(env.announcing.peek()).toBe(false);
+
+	env.camera.set({ kind: "prompting" });
+	env.source.set("camera");
+	await start(env);
+	env.video.source.set(undefined);
+	env.camera.set(failure);
+	await settle();
+	expect(env.source.peek()).toBe("camera");
+	expect(env.announcing.peek()).toBe(true);
+});

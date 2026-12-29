@@ -1,0 +1,276 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Lists
+
+from Rattle.waiters.crate.needs use
+    impl-Waiters-sit-invariant_of-self-2-goal, impl-Waiters-park-write-requires-goal, impl-Waiters-park-invariant_of-self-goal,
+    impl-Waiters-park-returns-in-Some-clause-fresh-goal, impl-Waiters-park-invariant_of-self-2-goal, impl-Waiters-park-returns-clause-fresh-goal,
+    impl-Waiters-unpark-returns-then-slot-len-clause-gone-goal, impl-Waiters-unpark-invariant_of-self-then-at-len-goal,
+    impl-Waiters-unpark-returns-then-at-len-clause-gone-goal, impl-Waiters-unpark-returns-then-at-len-clause-others-goal,
+    impl-Waiters-unpark-write-2-requires-goal, impl-Waiters-unpark-invariant_of-self-2-goal,
+    impl-Waiters-unpark-returns-clause-gone-goal, impl-Waiters-unpark-returns-clause-others-goal,
+    impl-Waiters-wake-write-requires-goal, impl-Waiters-wake-parked-preserved-goal, impl-Waiters-wake-returns-clause-woken-goal,
+    pop-returns-clause-some-goal
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, at_set_other, at_set_same, with_last
+from Rattle.waiters.crate.proofs.Lists use Both, entry, idle, inside_list, no_chair, none_waits, others_popped, others_replaced, one_chair, parks, popped, renamed, replaced, sits_at, tasks_pushed
+from Rattle.waiters.types use Chair
+from Rattle.waiters.specs use Waits, tasks
+from RattleGenerated.Prelude use Some, None, length, refl, ◌≡◌, ◌≢◌, ◌<◌, ◌-◌, ◌++◌, ◌∷◌, []
+from native.List use get_elem?, length-append, length-set, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub impl-Waiters-sit-invariant_of-self-2 {𝓁} : impl-Waiters-sit-invariant_of-self-2-goal {𝓁}
+impl-Waiters-sit-invariant_of-self-2 known =
+    let own = known.ranges.self-invariant in
+    let both = subst (λ chairs. Both chairs known.args.self.old.parked) (sym known.push.ensures.value)
+      (one_chair known.args.self.old.chairs known.args.self.old.parked (own.listed, own.seated)) in
+    record { listed = both.0; seated = both.1 }
+
+pub impl-Waiters-park-write-requires {𝓁} : impl-Waiters-park-write-requires-goal {𝓁}
+impl-Waiters-park-write-requires known =
+    let own = known.ranges.self-invariant in
+    let here : get_elem? known.args.self.old.chairs known.args.seat.now.slot ≡ Some known.element-value.value =
+      grind only (known.deref.ensures.value, known.element-value.is) in
+    inside_list known.args.self.old.chairs known.args.self.old.parked _ _ _ here known.in-Some.is (own.listed, own.seated)
+
+pub impl-Waiters-park-invariant_of-self {𝓁} : impl-Waiters-park-invariant_of-self-goal {𝓁}
+impl-Waiters-park-invariant_of-self known =
+    let own = known.ranges.self-invariant in
+    let here : get_elem? known.args.self.old.chairs known.args.seat.now.slot ≡ Some known.element-value.value =
+      grind only (known.deref.ensures.value, known.element-value.is) in
+    let both = subst (Both known.args.self.old.chairs) (sym known.write.ensures.value)
+      (renamed known.args.self.old.chairs known.args.self.old.parked _ _ known.args.task _ here known.in-Some.is (own.listed, own.seated)) in
+    record { listed = both.0; seated = both.1 }
+
+pub impl-Waiters-park-returns-in-Some-clause-fresh {𝓁} : impl-Waiters-park-returns-in-Some-clause-fresh-goal {𝓁}
+impl-Waiters-park-returns-in-Some-clause-fresh known _ =
+    let own = known.ranges.self-invariant in
+    let here : get_elem? known.args.self.old.chairs known.args.seat.now.slot ≡ Some known.element-value.value =
+      grind only (known.deref.ensures.value, known.element-value.is) in
+    let inside = inside_list known.args.self.old.chairs known.args.self.old.parked _ _ _ here known.in-Some.is (own.listed, own.seated) in
+    (ap (λ n. record { count = n }) known.if-count-count.is, (known.in-Some.field-0,
+      ap (λ self. get_elem? self.parked known.in-Some.field-0) known.end-self
+      ∙ ap (λ all. get_elem? all known.in-Some.field-0) known.write.ensures.value
+      ∙ at_set_same known.args.self.old.parked known.in-Some.field-0 _ inside))
+
+pub impl-Waiters-park-invariant_of-self-2 {𝓁} : impl-Waiters-park-invariant_of-self-2-goal {𝓁}
+impl-Waiters-park-invariant_of-self-2 known =
+    let own = known.ranges.self-invariant in
+    let chairs = known.args.self.old.chairs in
+    let parked = known.args.self.old.parked in
+    let here : get_elem? chairs known.args.seat.now.slot ≡ Some known.element-value.value =
+      grind only (known.deref.ensures.value, known.element-value.is) in
+    let both = parks chairs parked _ known.args.task _ here known.in-None.is (own.listed, own.seated) in
+    let one = subst (λ n. Both (set chairs known.args.seat.now.slot (sits_at n)) (parked ++ [ entry known.args.seat.now.slot known.args.task ]))
+      (sym known.len-2.ensures.value) both in
+    let two = subst (λ it. Both it (parked ++ [ entry known.args.seat.now.slot known.args.task ])) (sym known.write-2.ensures.value) one in
+    let three = subst (Both known.borrow-write-2.new) (sym known.push.ensures.value) two in
+    record { listed = three.0; seated = three.1 }
+
+pub impl-Waiters-park-returns-clause-fresh {𝓁} : impl-Waiters-park-returns-clause-fresh-goal {𝓁}
+impl-Waiters-park-returns-clause-fresh known _ =
+    let parked = known.args.self.old.parked in
+    (ap (λ n. record { count = n }) known.if-count-count.is, (length parked,
+      ap (λ self. get_elem? self.parked (length parked)) known.end-self
+      ∙ ap (λ all. get_elem? all (length parked)) known.push.ensures.value
+      ∙ at_end parked _))
+
+pub pop-returns-clause-some {𝓁} : pop-returns-clause-some-goal {𝓁}
+pop-returns-clause-some g known last is =
+    let old = known.args.items.old in
+    with_last old (length old - 1) (omega) (sym known.pop.ensures.last ∙ is)
+    ∙ ap (λ front. front ++ [ last ]) (sym known.pop.ensures.rest)
+
+-- ---- `unpark`
+
+pub impl-Waiters-unpark-returns-then-slot-len-clause-gone {𝓁} : impl-Waiters-unpark-returns-then-slot-len-clause-gone-goal {𝓁}
+impl-Waiters-unpark-returns-then-slot-len-clause-gone known task waits =
+    let own = known.ranges.self-invariant in
+    no_chair known.args.self.old.chairs known.args.self.old.parked known.args.seat.now.slot task
+      (omega (known.if-slot-len.is, known.len.ensures.value)) (own.listed, own.seated)
+      (subst (λ self. Waits known.args.seat.now.slot task self.parked) known.end-self waits)
+
+pub impl-Waiters-unpark-invariant_of-self-then-at-len {𝓁} : impl-Waiters-unpark-invariant_of-self-then-at-len-goal {𝓁}
+impl-Waiters-unpark-invariant_of-self-then-at-len known =
+    let own = known.ranges.self-invariant in
+    let chairs = known.args.self.old.chairs in
+    let parked = known.args.self.old.parked in
+    let slot = known.args.seat.now.slot in
+    let at = known.in-Some.field-0 in
+    let last = known.in-Some-pop.field-0 in
+    let front = known.borrow-pop.new in
+    let here : get_elem? chairs slot ≡ Some known.element-value.value =
+      grind only (known.deref.ensures.value, known.element-value.is) in
+    let is_front : parked ≡ front ++ [ last ] = known.pop-last.ensures.some last known.in-Some-pop.is in
+    let both : Both chairs (front ++ [ last ]) = subst (Both chairs) is_front (own.listed, own.seated) in
+    let inside = inside_list chairs (front ++ [ last ]) slot at _ here known.in-Some.is both in
+    let ends : at ≡ length front = grind (inside, known.if-at-len.is, known.len-2.ensures.value, length-append front [ last ]) in
+    let slots : last.slot ≡ slot =
+      let mine = both.0 slot at _ here known.in-Some.is in
+      grind (mine.1, mine.2, at_end front last, ends) in
+    let one = subst (λ n. Both (set chairs n idle) front) slots (popped chairs front last both) in
+    let two = subst (λ it. Both it front) (sym known.write.ensures.value) one in
+    record { listed = two.0; seated = two.1 }
+
+pub impl-Waiters-unpark-returns-then-at-len-clause-gone {𝓁} : impl-Waiters-unpark-returns-then-at-len-clause-gone-goal {𝓁}
+impl-Waiters-unpark-returns-then-at-len-clause-gone known task waits =
+    let own = known.ranges.self-invariant in
+    let chairs = known.args.self.old.chairs in
+    let parked = known.args.self.old.parked in
+    let slot = known.args.seat.now.slot in
+    let at = known.in-Some.field-0 in
+    let last = known.in-Some-pop.field-0 in
+    let front = known.borrow-pop.new in
+    let here : get_elem? chairs slot ≡ Some known.element-value.value =
+      grind only (known.deref.ensures.value, known.element-value.is) in
+    let is_front : parked ≡ front ++ [ last ] = known.pop-last.ensures.some last known.in-Some-pop.is in
+    let both : Both chairs (front ++ [ last ]) = subst (Both chairs) is_front (own.listed, own.seated) in
+    let inside = inside_list chairs (front ++ [ last ]) slot at _ here known.in-Some.is both in
+    let ends : at ≡ length front = grind (inside, known.if-at-len.is, known.len-2.ensures.value, length-append front [ last ]) in
+    let slots : last.slot ≡ slot =
+      let mine = both.0 slot at _ here known.in-Some.is in
+      grind (mine.1, mine.2, at_end front last, ends) in
+    let one = subst (λ n. Both (set chairs n idle) front) slots (popped chairs front last both) in
+    none_waits (set chairs slot idle) front slot task idle (at_set_same chairs slot idle (at_bound chairs slot here)) refl one
+      (subst (λ self. Waits slot task self.parked) known.end-self waits)
+
+pub impl-Waiters-unpark-returns-then-at-len-clause-others {𝓁} : impl-Waiters-unpark-returns-then-at-len-clause-others-goal {𝓁}
+impl-Waiters-unpark-returns-then-at-len-clause-others known slot2 task other waits =
+    let own = known.ranges.self-invariant in
+    let chairs = known.args.self.old.chairs in
+    let parked = known.args.self.old.parked in
+    let slot = known.args.seat.now.slot in
+    let at = known.in-Some.field-0 in
+    let last = known.in-Some-pop.field-0 in
+    let front = known.borrow-pop.new in
+    let here : get_elem? chairs slot ≡ Some known.element-value.value =
+      grind only (known.deref.ensures.value, known.element-value.is) in
+    let is_front : parked ≡ front ++ [ last ] = known.pop-last.ensures.some last known.in-Some-pop.is in
+    let both : Both chairs (front ++ [ last ]) = subst (Both chairs) is_front (own.listed, own.seated) in
+    let inside = inside_list chairs (front ++ [ last ]) slot at _ here known.in-Some.is both in
+    let ends : at ≡ length front = grind (inside, known.if-at-len.is, known.len-2.ensures.value, length-append front [ last ]) in
+    let slots : last.slot ≡ slot =
+      let mine = both.0 slot at _ here known.in-Some.is in
+      grind (mine.1, mine.2, at_end front last, ends) in
+    subst (λ self. Waits slot2 task self.parked) (sym known.end-self)
+      (others_popped front last slot2 task (λ same. other (same ∙ slots)) (subst (Waits slot2 task) is_front waits))
+
+pub impl-Waiters-unpark-write-2-requires {𝓁} : impl-Waiters-unpark-write-2-requires-goal {𝓁}
+impl-Waiters-unpark-write-2-requires known =
+    let own = known.ranges.self-invariant in
+    let chairs = known.args.self.old.chairs in
+    let parked = known.args.self.old.parked in
+    let slot = known.args.seat.now.slot in
+    let at = known.in-Some.field-0 in
+    let last = known.in-Some-pop.field-0 in
+    let front = known.borrow-pop.new in
+    let here : get_elem? chairs slot ≡ Some known.element-value.value =
+      grind only (known.deref.ensures.value, known.element-value.is) in
+    let is_front : parked ≡ front ++ [ last ] = known.pop-last.ensures.some last known.in-Some-pop.is in
+    let both : Both chairs (front ++ [ last ]) = subst (Both chairs) is_front (own.listed, own.seated) in
+    let ends = both.1 (length front) last (at_end front last) in
+    omega (ap length known.write.ensures.value, length-set chairs slot idle, at_bound chairs last.slot ends.1)
+
+pub impl-Waiters-unpark-invariant_of-self-2 {𝓁} : impl-Waiters-unpark-invariant_of-self-2-goal {𝓁}
+impl-Waiters-unpark-invariant_of-self-2 known =
+    let own = known.ranges.self-invariant in
+    let chairs = known.args.self.old.chairs in
+    let parked = known.args.self.old.parked in
+    let slot = known.args.seat.now.slot in
+    let at = known.in-Some.field-0 in
+    let last = known.in-Some-pop.field-0 in
+    let front = known.borrow-pop.new in
+    let here : get_elem? chairs slot ≡ Some known.element-value.value =
+      grind only (known.deref.ensures.value, known.element-value.is) in
+    let is_front : parked ≡ front ++ [ last ] = known.pop-last.ensures.some last known.in-Some-pop.is in
+    let both : Both chairs (front ++ [ last ]) = subst (Both chairs) is_front (own.listed, own.seated) in
+    let inside : at < length front = omega (known.if-at-len.is, known.len-2.ensures.value) in
+    let one = replaced chairs front last slot at _ here known.in-Some.is inside both in
+    let two = subst (λ it. Both (set it last.slot (sits_at at)) (set front at last)) (sym known.write.ensures.value) one in
+    let three = subst (λ it. Both it (set front at last)) (sym known.write-2.ensures.value) two in
+    let four = subst (Both known.borrow-write-2.new) (sym known.write-3.ensures.value) three in
+    record { listed = four.0; seated = four.1 }
+
+pub impl-Waiters-unpark-returns-clause-gone {𝓁} : impl-Waiters-unpark-returns-clause-gone-goal {𝓁}
+impl-Waiters-unpark-returns-clause-gone known task waits =
+    let own = known.ranges.self-invariant in
+    let chairs = known.args.self.old.chairs in
+    let parked = known.args.self.old.parked in
+    let slot = known.args.seat.now.slot in
+    let at = known.in-Some.field-0 in
+    let last = known.in-Some-pop.field-0 in
+    let front = known.borrow-pop.new in
+    let here : get_elem? chairs slot ≡ Some known.element-value.value =
+      grind only (known.deref.ensures.value, known.element-value.is) in
+    let is_front : parked ≡ front ++ [ last ] = known.pop-last.ensures.some last known.in-Some-pop.is in
+    let both : Both chairs (front ++ [ last ]) = subst (Both chairs) is_front (own.listed, own.seated) in
+    let inside : at < length front = omega (known.if-at-len.is, known.len-2.ensures.value) in
+    let one = replaced chairs front last slot at _ here known.in-Some.is inside both in
+    let two = subst (λ it. Both (set it last.slot (sits_at at)) (set front at last)) (sym known.write.ensures.value) one in
+    let three = subst (λ it. Both it (set front at last)) (sym known.write-2.ensures.value) two in
+    let four = subst (Both known.borrow-write-2.new) (sym known.write-3.ensures.value) three in
+    let differ : slot ≢ last.slot = λ same.
+      let ends = both.1 (length front) last (at_end front last) in
+      let ats : length front ≡ at = grind (ends.1, ends.2, here, known.in-Some.is, same) in
+      absurd (omega (ats, inside)) in
+    let empty : get_elem? known.borrow-write-2.new slot ≡ Some idle =
+      ap (λ it. get_elem? it slot) known.write-2.ensures.value
+      ∙ at_set_other known.borrow-write.new last.slot slot (sits_at at) differ
+      ∙ ap (λ it. get_elem? it slot) known.write.ensures.value
+      ∙ at_set_same chairs slot idle (at_bound chairs slot here) in
+    none_waits known.borrow-write-2.new known.borrow-write-3.new slot task idle empty refl four
+      (subst (λ self. Waits slot task self.parked) known.end-self waits)
+
+pub impl-Waiters-unpark-returns-clause-others {𝓁} : impl-Waiters-unpark-returns-clause-others-goal {𝓁}
+impl-Waiters-unpark-returns-clause-others known slot2 task other waits =
+    let own = known.ranges.self-invariant in
+    let chairs = known.args.self.old.chairs in
+    let parked = known.args.self.old.parked in
+    let slot = known.args.seat.now.slot in
+    let at = known.in-Some.field-0 in
+    let last = known.in-Some-pop.field-0 in
+    let front = known.borrow-pop.new in
+    let here : get_elem? chairs slot ≡ Some known.element-value.value =
+      grind only (known.deref.ensures.value, known.element-value.is) in
+    let is_front : parked ≡ front ++ [ last ] = known.pop-last.ensures.some last known.in-Some-pop.is in
+    let both : Both chairs (front ++ [ last ]) = subst (Both chairs) is_front (own.listed, own.seated) in
+    let inside : at < length front = omega (known.if-at-len.is, known.len-2.ensures.value) in
+    let mine = both.0 slot at _ here known.in-Some.is in
+    let mine_at : get_elem? front at ≡ Some mine.0 = sym (at_front front [ last ] at inside) ∙ mine.1 in
+    subst (λ self. Waits slot2 task self.parked) (sym known.end-self)
+      (subst (Waits slot2 task) (sym known.write-3.ensures.value)
+        (others_replaced front last mine.0 at slot2 task mine_at (λ same. other (same ∙ mine.2)) (subst (Waits slot2 task) is_front waits)))
+
+-- ---- `wake`
+
+pub impl-Waiters-wake-write-requires {𝓁} : impl-Waiters-wake-write-requires-goal {𝓁}
+impl-Waiters-wake-write-requires known =
+    let own = known.parked.invariant in
+    let last = known.in-Some.field-0 in
+    let front = known.borrow-pop.new in
+    let is_front : known.parked.self-parked ≡ front ++ [ last ] = known.pop.ensures.some last known.in-Some.is in
+    let both : Both known.parked.self-chairs (front ++ [ last ]) = subst (Both known.parked.self-chairs) is_front (own.listed, own.seated) in
+    at_bound known.parked.self-chairs last.slot (both.1 (length front) last (at_end front last)).1
+
+pub impl-Waiters-wake-parked-preserved {𝓁} : impl-Waiters-wake-parked-preserved-goal {𝓁}
+impl-Waiters-wake-parked-preserved known =
+    let own = known.parked.invariant in
+    let last = known.in-Some.field-0 in
+    let front = known.borrow-pop.new in
+    let is_front : known.parked.self-parked ≡ front ++ [ last ] = known.pop.ensures.some last known.in-Some.is in
+    let both : Both known.parked.self-chairs (front ++ [ last ]) = subst (Both known.parked.self-chairs) is_front (own.listed, own.seated) in
+    let one = subst (λ it. Both it front) (sym known.write.ensures.value) (popped known.parked.self-chairs front last both) in
+    record {
+      listed = one.0;
+      seated = one.1;
+      told = ap (λ all. all ++ tasks front) known.push.ensures.value ∙ append_assoc known.parked.woken [ last.task ] (tasks front)
+        ∙ ap (λ all. known.parked.woken ++ all) (sym (tasks_pushed front last) ∙ ap tasks (sym is_front)) ∙ own.told;
+    }
+
+pub impl-Waiters-wake-returns-clause-woken {𝓁} : impl-Waiters-wake-returns-clause-woken-goal {𝓁}
+impl-Waiters-wake-returns-clause-woken known =
+    let none = known.pop.ensures.none known.in-None.is in
+    known.end-woken ∙ sym (append-nil known.parked.woken) ∙ ap (λ all. known.parked.woken ++ tasks all) (sym none.0) ∙ known.parked.invariant.told

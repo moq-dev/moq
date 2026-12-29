@@ -1,5 +1,5 @@
-//! HLS endpoints: pull a remote playlist into MoQ (import), or serve HLS and
-//! DASH over HTTP from MoQ broadcasts (export), fetching media groups on demand.
+//! HLS endpoints: pull a remote playlist into MoQ (import), or serve MoQ broadcasts
+//! over HTTP (export), fetching media groups on demand.
 
 use moq_mux::catalog::Stream as _;
 use std::net::SocketAddr;
@@ -28,8 +28,19 @@ pub struct ImportArgs {
 
 	/// Publish each fMP4 fragment whole as CMAF instead of splitting it into one frame per
 	/// sample. Keeps the source's exact sample timing, but every player has to parse ISO BMFF.
-	#[usage(long)]
-	pub cmaf: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub cmaf: Option<bool>,
+}
+
+impl ImportArgs {
+	/// The playlist's path when it is a local file.
+	pub(crate) fn local_playlist(&self) -> Option<&std::path::Path> {
+		(!is_remote(&self.playlist)).then(|| self.playlist.as_ref())
+	}
+}
+
+fn is_remote(playlist: &str) -> bool {
+	playlist.starts_with("http://") || playlist.starts_with("https://")
 }
 
 /// HLS export (serve over HTTP, record to a directory) args.
@@ -60,10 +71,10 @@ pub struct ExportArgs {
 	#[usage(long, default = "16s")]
 	pub window: moq_tokio::cli::Duration,
 
-	/// Serve live playlists as Low-Latency HLS instead of classic HLS. Fetches recent segments to
-	/// index their parts, and needs any CDN in front to key playlists by the full query.
-	#[usage(long)]
-	pub low_latency: bool,
+	/// Serve live playlists as Low-Latency HLS instead of classic HLS. Needs any CDN in front
+	/// to key playlists by the full query.
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub low_latency: Option<bool>,
 
 	/// Browser CORS policy for the HLS listener.
 	#[usage(flatten)]
@@ -173,10 +184,10 @@ impl Tls {
 		found
 	}
 
-	fn into_config(self) -> anyhow::Result<moq_tokio::tls::Listen> {
+	fn into_config(self) -> anyhow::Result<moq_tokio::tls::cli::Listen> {
 		let deprecated = self.deprecated();
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
-		let mut config = moq_tokio::tls::Listen::default();
+		let mut config = moq_tokio::tls::cli::Listen::default();
 		config.cert = self.cert;
 		config.key = self.key;
 		config.generate = self.generate;
@@ -209,7 +220,7 @@ pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::I
 	let mut listed = catalog.consume()?;
 
 	let mut config = moq_hls::import::Config::new(playlist_url(&args.playlist)?);
-	config.cmaf = args.cmaf;
+	config.cmaf = args.cmaf.unwrap_or_default();
 	let mut importer = moq_hls::import::Import::new(route.broadcast().clone(), catalog, config)?;
 
 	tracing::info!(%name, "importing HLS");
@@ -267,7 +278,7 @@ async fn run_announced(
 }
 
 fn playlist_url(playlist: &str) -> anyhow::Result<Url> {
-	if playlist.starts_with("http://") || playlist.starts_with("https://") {
+	if is_remote(playlist) {
 		return Url::parse(playlist).context("invalid HLS playlist URL");
 	}
 
@@ -280,10 +291,9 @@ fn playlist_url(playlist: &str) -> anyhow::Result<Url> {
 	Url::from_file_path(&absolute).map_err(|_| anyhow::anyhow!("invalid HLS playlist path: {}", absolute.display()))
 }
 
-/// Serve HLS and DASH over HTTP for exactly the broadcast `name`, reached at
-/// `/<name>/master.m3u8` and `/<name>/manifest.mpd`. No other broadcast is served by request, not
-/// even one beneath `name`, though its catalog may reference or include any broadcast the Origin
-/// reaches, which plays under `name`.
+/// Serve HLS over HTTP for exactly the broadcast `name` at `/<name>/master.m3u8`.
+/// Requests cannot reach any other broadcast, even one beneath `name`. The catalog may
+/// reference or include any broadcast the Origin reaches, which plays under `name`.
 ///
 /// Only one catalog is read: the format `catalog` names, else the one `name`'s suffix picks (Hang
 /// by default). A recording waits for the broadcast to be served, unless `stop` is cancelled first.
@@ -300,7 +310,7 @@ pub async fn export(
 	config.catalog_format = catalog;
 	// Serving and recording share one server, which follows the publisher identities: a recording
 	// ends at what its identity listed once another takes the broadcast over.
-	let server = server(&origin, &path, config, args.low_latency)?;
+	let server = server(&origin, &path, config, args.low_latency.unwrap_or_default())?;
 
 	let tls = args.tls.into_config()?;
 	let listen = match (args.listen, &args.output) {
@@ -311,7 +321,7 @@ pub async fn export(
 		Some(listen) => Some(serve(server.clone(), listen, tls, &args.cors)?),
 		None => {
 			anyhow::ensure!(
-				tls.cert.is_empty() && tls.key.is_empty() && tls.generate.is_empty() && tls.root.is_empty(),
+				!tls.configured(),
 				"the HLS listener's TLS flags only apply with `export hls --hls-listen`"
 			);
 			anyhow::ensure!(
@@ -319,7 +329,7 @@ pub async fn export(
 				"`--cors-origin` only applies to `export hls --hls-listen`"
 			);
 			anyhow::ensure!(
-				!args.low_latency,
+				!args.low_latency.unwrap_or_default(),
 				"`--low-latency` only applies to `export hls --hls-listen`"
 			);
 			None
@@ -369,14 +379,16 @@ fn server(
 	let mut config = moq_hls::server::Config::from(export);
 	config.references = Some(origin.clone());
 	config.low_latency = low_latency;
-	Ok(moq_hls::Server::new(served, config))
+	let (server, driver) = moq_hls::Server::new(served, config);
+	tokio::spawn(driver.run());
+	Ok(server)
 }
 
 /// Bind the HLS listener, returning the server to run.
 fn serve(
 	server: moq_hls::Server,
 	listen: SocketAddr,
-	tls: moq_tokio::tls::Listen,
+	tls: moq_tokio::tls::cli::Listen,
 	cors: &crate::web::Cors,
 ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
 	let app = cors.layer(server.router(), &[Method::GET])?;
@@ -385,7 +397,8 @@ fn serve(
 	} else {
 		let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 		Some(
-			tls.server_config(alpn)
+			moq_tokio::tls::Listen::try_from(tls)
+				.and_then(|tls| tls.server_config(alpn))
 				.context("check --hls-tls-cert, --hls-tls-key, --hls-tls-generate and --hls-tls-root")?,
 		)
 	};
@@ -512,7 +525,7 @@ pub(crate) mod test {
 			legacy_listen: None,
 			tls: Tls::default(),
 			window: std::time::Duration::from_secs(16).into(),
-			low_latency: false,
+			low_latency: Some(false),
 			cors: Default::default(),
 		};
 		let origin = moq_tokio::origin::spawn();
@@ -580,7 +593,7 @@ pub(crate) mod test {
 			legacy_listen: None,
 			tls: Tls::default(),
 			window: std::time::Duration::from_secs(16).into(),
-			low_latency: false,
+			low_latency: Some(false),
 			cors: Default::default(),
 		};
 		let format = Some(moq_mux::catalog::CatalogFormat::Msf);
@@ -623,7 +636,7 @@ pub(crate) mod test {
 		};
 		let args = ImportArgs {
 			playlist: dir.path().join("media.m3u8").to_str().unwrap().to_string(),
-			cmaf: false,
+			cmaf: Some(false),
 		};
 		let importing = tokio::spawn(import(target, args, moq_net::Identity::random()));
 
@@ -664,7 +677,7 @@ pub(crate) mod test {
 			};
 			let args = ImportArgs {
 				playlist: dir.path().join("media.m3u8").to_str().unwrap().to_string(),
-				cmaf: false,
+				cmaf: Some(false),
 			};
 			let importing = tokio::spawn(import(target, args, moq_net::Identity::random()));
 			let kept = crate::moq::test::cached(&consumer, "hls", std::time::Duration::from_secs(10)).await;
@@ -722,7 +735,7 @@ pub(crate) mod test {
 		};
 		let args = ImportArgs {
 			playlist: playlist.to_str().unwrap().to_string(),
-			cmaf: false,
+			cmaf: Some(false),
 		};
 		let importing = tokio::spawn(import(target, args, moq_net::Identity::random()));
 

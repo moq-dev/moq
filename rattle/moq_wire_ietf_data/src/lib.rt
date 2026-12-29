@@ -1,0 +1,24 @@
+//! What moq-transport puts on its data streams and in datagrams, and the properties that tracks and objects have.
+//!
+//! [`ext`] keeps the properties that nothing else here has a field for as bytes, which the relays between two sessions carry
+//! and never read. That is the only trace that moq-transport leaves in a track.
+
+#![never_panics]
+#![total]
+
+pub mod datagram;
+pub mod ext;
+pub mod fetch;
+pub mod props;
+pub mod subgroup;
+
+/// How much is lost to something that we can't take.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Broken {
+    /// The peer broke the protocol, so the session closes.
+    Session,
+    /// The track is malformed, so none of it can be trusted.
+    Track,
+    /// Only this group or this datagram goes, which isn't wrong but nothing that we can carry on.
+    Group,
+}

@@ -31,13 +31,15 @@
 //!   the separator stays unconditional rather than context-sensitive.
 
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use moq_mux::container::ts::{TrackFilter, TrackKind};
 
 use crate::publish::PublishFormat;
-use crate::subscribe::{AnnexBCodec, CatalogFormatArg, ExportMode, RtpArgs, SelectArgs, SubscribeArgs, TsMode};
+use crate::subscribe::{
+	AnnexBCodec, CatalogFormatArg, ExportMode, RtpArgs, SelectArgs, SubscribeArgs, TextFormat, TsMode,
+};
 
 // The globals plus the first stage; later stages are parsed as a [`Stage`]. Keep
 // the doc comment to one line: Usage renders the rest as `--help` body text, where
@@ -209,6 +211,20 @@ impl Invocation {
 		Ok(())
 	}
 
+	/// Refuse reconnect policy settings on a one-shot dial. The settings would otherwise be
+	/// silently ignored after the client is configured with `Mode::Once`.
+	pub fn one_shot(&self, command: &str) -> anyhow::Result<()> {
+		let reconnect = |flag: &&&usage_rs::Flag<'_>| {
+			flag.longs
+				.first()
+				.is_some_and(|name| name.starts_with("connect-backoff-") || name.starts_with("connect-goaway-"))
+		};
+		if let Some(flags) = Self::names(self.given.iter().filter(reconnect)) {
+			anyhow::bail!("`{command}` connects once and takes no reconnect settings; drop {flags}");
+		}
+		Ok(())
+	}
+
 	/// Refuse listener, auth, and drain settings when nothing listens, rather
 	/// than silently ignoring them. Answered from the command line, like
 	/// [`Self::reject`].
@@ -332,6 +348,10 @@ impl Invocation {
 			if let Command::Import(import) = command
 				&& let ImportSource::Raw(raw) = &import.source
 			{
+				anyhow::ensure!(
+					!(import.metrics.is_some() && raw.metrics.is_some()),
+					"set `--metrics` once, before `raw` or after it, not both"
+				);
 				raw.validate()?;
 			}
 			if let Command::Import(import) = command
@@ -340,7 +360,7 @@ impl Invocation {
 				testsrc.validate()?;
 			}
 			if let Command::Import(import) = command
-				&& import.report
+				&& import.report.unwrap_or_default()
 				&& let Some(reason) = import.source.catalog_refusal()
 			{
 				anyhow::bail!("--report names a track in the catalog the import builds, but {reason}");
@@ -446,15 +466,33 @@ impl Invocation {
 					anyhow::bail!("a video elementary stream has no audio; remove {flag}");
 				}
 			}
+			match &export.sink {
+				ExportSink::Vtt(_) | ExportSink::Subrip(_) => {
+					if let Some(flag) = export.select.media_flag() {
+						anyhow::bail!("a text sidecar has no video or audio; remove {flag}");
+					}
+				}
+				ExportSink::Mkv(_) => {}
+				sink => anyhow::ensure!(
+					export.select.text_name.is_none() || sink.ignores_shared_selection().is_some(),
+					"--text-name requires `export mkv`, `export vtt` or `export subrip`"
+				),
+			}
 			if let Some(sink) = export.sink.ignores_shared_selection()
 				&& let Some(flag) = export.select.flag()
 			{
-				if matches!(&export.sink, ExportSink::Ts(ts) if !ts.passthrough) {
+				if matches!(&export.sink, ExportSink::Ts(ts) if !ts.passthrough.unwrap_or_default()) {
 					anyhow::bail!("`export ts` takes --track after ts instead of {flag}");
 				}
 				anyhow::bail!("`export {sink}` can't select renditions; remove {flag}");
 			}
 		}
+
+		let (mut metrics, mut media) = (Vec::new(), Vec::new());
+		for command in &self.stages {
+			command.files(&mut metrics, &mut media);
+		}
+		crate::metrics::check_paths(&metrics, &media)?;
 
 		// One stage is what the CLI has always run, so nothing below can bite.
 		if self.stages.len() == 1 {
@@ -500,7 +538,6 @@ fn parse_error(
 	let mut flags = spec.root.flags.to_vec();
 	for flag in &mut flags {
 		let name = flag.flag.longs.first().copied().unwrap_or_default();
-		flag.hide |= name.starts_with("listen-lb-") || name.starts_with("listen-preferred-");
 		if matches!(
 			&err,
 			usage_rs::Error::Help { long: false, .. } | usage_rs::Error::MissingArgsHelp { .. }
@@ -641,7 +678,7 @@ impl MoqSide {
 
 	/// Whether `--cluster-lan` asked this process to mesh over the LAN.
 	pub fn lan(&self) -> bool {
-		self.cluster.lan.enabled
+		self.cluster.lan.enabled()
 	}
 
 	/// The server to bind, which the LAN mesh shares with ordinary clients.
@@ -658,6 +695,7 @@ impl MoqSide {
 				.get_or_insert_with(|| moq_tokio::listen::Bind::Addr("[::]:0".parse().unwrap()));
 			if config.tls.generate.is_empty() && config.tls.cert.is_empty() {
 				config.tls.generate = vec!["moq-cluster-lan".to_string()];
+				config.tcp.tls.get_or_insert(false);
 			}
 		}
 		config
@@ -678,6 +716,7 @@ impl MoqSide {
 	/// Stands in for the Usage `required` the `moq` group can't carry, since
 	/// `devices` is exempt.
 	pub fn validate(&self) -> anyhow::Result<()> {
+		self.auth.validate_root()?;
 		anyhow::ensure!(
 			self.target.url.is_some() || self.serves() || self.cluster_dials(),
 			"a MoQ side is required: pass --connect <url> to dial a relay, a --listen option to self-host, --cluster-lan to mesh over the LAN, or --cluster-connect to join a cluster"
@@ -801,6 +840,7 @@ impl Command {
 				found.flag("subscribe", None, "export");
 				found
 			}
+			Self::Auth(auth) => auth.deprecated(),
 			_ => moq_tokio::cli::Deprecated::default(),
 		}
 	}
@@ -812,6 +852,38 @@ impl Command {
 			Self::Publish(import) => Self::Import(import),
 			Self::Subscribe(export) => Self::Export(export),
 			other => other,
+		}
+	}
+
+	/// Collect the metrics files this stage writes, and the media files and directories it reads or writes.
+	fn files<'a>(&'a self, metrics: &mut Vec<&'a Path>, media: &mut Vec<&'a Path>) {
+		match self {
+			Self::Import(import) => {
+				metrics.extend(import.metrics.as_deref());
+				match &import.source {
+					ImportSource::Raw(raw) => {
+						metrics.extend(raw.metrics.as_deref());
+						media.extend(raw.video_file.as_deref());
+						media.extend(raw.audio_file.as_deref());
+					}
+					ImportSource::Hls(hls) => media.extend(hls.local_playlist()),
+					_ => {}
+				}
+			}
+			Self::Export(export) => {
+				metrics.extend(export.metrics.as_deref());
+				match &export.sink {
+					ExportSink::Mp4(Recorded { output, .. }) => media.push(output),
+					ExportSink::Hls(hls) => media.extend(hls.output.as_deref()),
+					_ => {}
+				}
+			}
+			Self::Play(play) => {
+				metrics.extend(play.metrics.as_deref());
+				media.extend(play.output_video.as_deref());
+				media.extend(play.output_audio.as_deref());
+			}
+			_ => {}
 		}
 	}
 
@@ -879,7 +951,7 @@ pub struct Import {
 	///
 	/// A freshness bound, not a delivery one: it never makes a subscriber play further behind
 	/// live, it caps how far back a FETCH can still reach (and how long a subscriber may ask to
-	/// wait for a late group). The default suits a segmented egress (HLS/DASH), which may only
+	/// wait for a late group). The default suits a segmented egress such as HLS, which may only
 	/// advertise segments that are still fetchable; lower it when nothing reads history. Above
 	/// 30s, this process also caches groups nobody reads for that long, memory permitting. The
 	/// catalog shares the bound so a reader playing behind live still receives its updates.
@@ -903,8 +975,12 @@ pub struct Import {
 
 	/// Name a media report track in the catalog's `stats` section and fill it with what each
 	/// track has written, about once a second while subscribed. Available on media imports that build a catalog.
-	#[usage(long)]
-	pub report: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub report: Option<bool>,
+
+	/// Write versioned newline-delimited metrics for this import.
+	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]
+	pub metrics: Option<std::path::PathBuf>,
 
 	/// Solicit viewer feedback in the catalog: `export --echo <NAME>` publishes `<NAME>.echo`
 	/// under this prefix, resolved against the broadcast like a relative URL (`viewers` from
@@ -995,9 +1071,11 @@ impl ImportSource {
 	pub fn stdin_format(&self) -> Option<PublishFormat> {
 		Some(match self {
 			Self::H264 => PublishFormat::H264,
-			Self::Fmp4(args) => PublishFormat::Fmp4 { cmaf: args.cmaf },
+			Self::Fmp4(args) => PublishFormat::Fmp4 {
+				cmaf: args.cmaf.unwrap_or_default(),
+			},
 			Self::Mp4 => PublishFormat::Mp4,
-			Self::Ts(args) if args.passthrough => PublishFormat::TsPassthrough {
+			Self::Ts(args) if args.passthrough.unwrap_or_default() => PublishFormat::TsPassthrough {
 				pcr_pid: args.pcr_pid.map(|pid| pid.0),
 			},
 			Self::Ts(args) => PublishFormat::Ts {
@@ -1038,7 +1116,7 @@ impl ImportSource {
 			Self::Archive(_) => Some("`import archive` serves its recording until stopped"),
 			#[cfg(feature = "capture")]
 			Self::Capture(_) => Some("`import capture` has no clean end"),
-			Self::Raw(raw) if raw.looping => Some("`import raw --loop` has no clean end"),
+			Self::Raw(raw) if raw.looping.unwrap_or_default() => Some("`import raw --loop` has no clean end"),
 			Self::Testsrc(testsrc) if testsrc.duration.is_none() => {
 				Some("`import testsrc` without `--duration` has no clean end")
 			}
@@ -1063,8 +1141,8 @@ impl ImportSource {
 pub struct Fmp4Import {
 	/// Publish each fragment whole as CMAF instead of splitting it into one frame per sample.
 	/// Keeps the source's exact sample timing, but every player has to parse ISO BMFF.
-	#[usage(long)]
-	pub cmaf: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub cmaf: Option<bool>,
 }
 
 /// The MPEG-TS stdin container: which programs of a multiplex to publish.
@@ -1080,8 +1158,8 @@ pub struct TsImport {
 	/// Publish the multiplex whole instead of demultiplexing it: every 188-byte packet verbatim,
 	/// on one track the catalog's `mpegts` section names. Scrambled streams, private PIDs, and the
 	/// PSI and SI ride through as authored. Bytes before the first group are dropped.
-	#[usage(long, conflicts = "--program")]
-	pub passthrough: bool,
+	#[usage(long, conflicts = "--program", value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub passthrough: Option<bool>,
 
 	/// Pace `--passthrough` on this PID's PCR rather than the `PCR_PID` of the PAT's first
 	/// program. Decimal, or hex with `0x`.
@@ -1220,6 +1298,10 @@ pub struct Export {
 	#[usage(long, value_name = "NAME")]
 	pub echo: Option<crate::report::EchoName>,
 
+	/// Write versioned newline-delimited metrics for this export.
+	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]
+	pub metrics: Option<std::path::PathBuf>,
+
 	/// The single sink draining the Origin.
 	#[usage(subcommand)]
 	pub sink: ExportSink,
@@ -1237,7 +1319,9 @@ impl Export {
 			ExportSink::Mkv(args) => found.extend(args.container.deprecated()),
 			ExportSink::Ts(args) => found.extend(args.deprecated()),
 			ExportSink::Flv(args) => found.extend(args.deprecated()),
-			ExportSink::H264(args) | ExportSink::H265(args) => found.extend(args.deprecated()),
+			ExportSink::H264(args) | ExportSink::H265(args) | ExportSink::Vtt(args) | ExportSink::Subrip(args) => {
+				found.extend(args.deprecated())
+			}
 			ExportSink::Rtmp(rtmp) => found.extend(rtmp.deprecated()),
 			ExportSink::Hls(hls) => found.extend(hls.deprecated()),
 			ExportSink::Rtc(_) => found.flag("export rtc", None, "export webrtc"),
@@ -1265,7 +1349,11 @@ pub enum ExportSink {
 	H264(Container),
 	/// H.265 Annex-B elementary stream to stdout.
 	H265(Container),
-	/// Serve HLS (LL-HLS with `--low-latency`) and DASH over HTTP.
+	/// One text rendition as a WebVTT file to stdout.
+	Vtt(Container),
+	/// One text rendition as a SubRip (`.srt`) file to stdout.
+	Subrip(Container),
+	/// Serve HLS over HTTP (LL-HLS with `--low-latency`).
 	Hls(crate::hls::ExportArgs),
 	/// RTMP: push to a remote (`--connect`) or serve plays (`--listen`).
 	Rtmp(crate::rtmp::ExportArgs),
@@ -1292,7 +1380,14 @@ impl ExportSink {
 	/// Sinks that ignore the shared rendition flags. TS selects streams with its own --track.
 	fn ignores_shared_selection(&self) -> Option<&'static str> {
 		Some(match self {
-			Self::Fmp4(_) | Self::Mp4(_) | Self::Mkv(_) | Self::Flv(_) | Self::H264(_) | Self::H265(_) => return None,
+			Self::Fmp4(_)
+			| Self::Mp4(_)
+			| Self::Mkv(_)
+			| Self::Flv(_)
+			| Self::H264(_)
+			| Self::H265(_)
+			| Self::Vtt(_)
+			| Self::Subrip(_) => return None,
 			Self::Ts(_) => "ts",
 			Self::Hls(_) => "hls",
 			Self::Rtmp(_) => "rtmp",
@@ -1319,7 +1414,13 @@ impl ExportSink {
 	/// report sinks).
 	pub fn is_stdout(&self) -> bool {
 		match self {
-			Self::Fmp4(_) | Self::Mkv(_) | Self::Flv(_) | Self::H264(_) | Self::H265(_) => true,
+			Self::Fmp4(_)
+			| Self::Mkv(_)
+			| Self::Flv(_)
+			| Self::H264(_)
+			| Self::H265(_)
+			| Self::Vtt(_)
+			| Self::Subrip(_) => true,
 			Self::Ts(args) => args.rtp.is_none(),
 			_ => self.report().is_some(),
 		}
@@ -1344,8 +1445,8 @@ impl ExportSink {
 			Self::Ts(args) => ExportMode::Ts {
 				delay: args.delay.map(Into::into),
 				follow: args.follow.into(),
-				stitch: args.stitch,
-				mode: if args.passthrough {
+				stitch: args.stitch.unwrap_or_default(),
+				mode: if args.passthrough.unwrap_or_default() {
 					TsMode::Passthrough {
 						rtp: args.rtp.clone().map(|destination| RtpArgs {
 							destination,
@@ -1369,6 +1470,14 @@ impl ExportSink {
 			},
 			Self::H265(args) => ExportMode::AnnexB {
 				codec: AnnexBCodec::H265,
+				max_delay: args.max_delay.map(Into::into),
+			},
+			Self::Vtt(args) => ExportMode::Text {
+				format: TextFormat::Vtt,
+				max_delay: args.max_delay.map(Into::into),
+			},
+			Self::Subrip(args) => ExportMode::Text {
+				format: TextFormat::Subrip,
 				max_delay: args.max_delay.map(Into::into),
 			},
 			_ => return None,
@@ -1480,10 +1589,12 @@ pub struct Transport {
 
 	/// Follow another publisher identity that replaces the broadcast, as a full program switch:
 	/// a new PMT from its catalog, flagged as a break on every PID.
-	#[usage(long)]
-	pub stitch: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub stitch: Option<bool>,
 
-	/// Subscribe to matching streams. Repeat for a union. Omit to take all. Program SI stays.
+	/// Subscribe to matching streams. Repeat for a union. By default take all video and data
+	/// and automatically selectable audio. Only a name, language or PID selects opt-in audio.
+	/// Program SI stays.
 	/// Use video, audio, scte35, teletext, pid=501 (or pid=0x1f5), name=TRACK, lang=eng
 	/// or KIND:lang=eng. Match the source code ignoring case. TS descriptors use three
 	/// letters. An audio rendition can also carry a two-letter language code.
@@ -1507,8 +1618,8 @@ pub struct Transport {
 	/// dropped, leaving a continuity error. `--stitch` carries on with a replacement's
 	/// packets verbatim from its first group, behind added packets that declare the
 	/// seam on each PID buffered across it.
-	#[usage(long, conflicts("--mux-rate"))]
-	pub passthrough: bool,
+	#[usage(long, conflicts("--mux-rate"), value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub passthrough: Option<bool>,
 
 	/// Send `--passthrough`'s multiplex as RTP (RFC 2250) to `udp://HOST:PORT` instead of
 	/// stdout, for an SMPTE ST 2022-7 pair: seven packets a datagram, numbered and stamped by
@@ -1599,3 +1710,6 @@ mod retention_test;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod metrics_test;

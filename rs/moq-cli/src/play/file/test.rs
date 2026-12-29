@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use hang::catalog::VideoCodec;
 use moq_mux::catalog::hang::Wire;
 use moq_net::bandwidth::{Rate, Viewers};
@@ -7,25 +8,29 @@ use moq_net::bandwidth::{Rate, Viewers};
 use super::*;
 use crate::wav::test::{LEAD_IN, PLAYBACK_DELAY, PLAYBACK_STRETCH, Playback};
 
-/// Each line is tagged by its kind, and the manifest leaves out what it doesn't know.
+type VideoManifest = crate::metrics::Video;
+type VideoRendition = crate::metrics::VideoRendition;
+const MAX_RENDITIONS: usize = 64;
+
+/// Each payload leaves out what it doesn't know. The shared envelope adds its kind.
 #[test]
 fn records_are_tagged() {
 	let frame = serde_json::to_value(Record::Frame {
 		index: 2,
-		pts: 66_666,
-		wall: 1,
-		at: 5,
+		pts: 66.666,
+		wall: 1.0,
+		at: 5.0,
 		width: 320,
 		height: 180,
 	})
 	.unwrap();
 	assert_eq!(
 		frame,
-		serde_json::json!({"type": "frame", "index": 2, "pts": 66_666, "wall": 1, "at": 5, "width": 320, "height": 180})
+		serde_json::json!({"index": 2, "pts": 66.666, "wall": 1.0, "at": 5.0, "width": 320, "height": 180})
 	);
 
 	let mut video = VideoManifest {
-		frames: 3,
+		frames: Some(3),
 		..Default::default()
 	};
 	for name in ["video/sd", "video/hd", "video/sd"] {
@@ -34,20 +39,17 @@ fn records_are_tagged() {
 	let manifest = Manifest {
 		moq: "1.0.0",
 		implementation: "moq-rs",
-		start: 7,
-		peer_implementation: Some("relay/2".into()),
+		start: 7.0,
 		video: Some(video),
 		..Default::default()
 	};
-	let manifest = serde_json::to_value(Record::Manifest(Box::new(manifest))).unwrap();
+	let manifest = serde_json::to_value(manifest).unwrap();
 	assert_eq!(
 		manifest,
 		serde_json::json!({
-			"type": "manifest",
 			"moq": "1.0.0",
 			"implementation": "moq-rs",
-			"start": 7,
-			"peer_implementation": "relay/2",
+			"start": 7.0,
 			"video": {
 				"rendition": "video/sd",
 				"codec": "vp8",
@@ -160,14 +162,16 @@ fn the_canvas_is_the_largest_rendition_in_reach() {
 
 /// Pictures the file's size are written untouched, and others scaled to it either way, each
 /// recorded at the size it was decoded.
-#[test]
-fn pictures_are_scaled_to_the_file() {
+#[tokio::test]
+async fn pictures_are_scaled_to_the_file() {
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let directory = tempfile::tempdir().unwrap();
 	let (video, metrics) = (directory.path().join("out.y4m"), directory.path().join("out.ndjson"));
 	let mut writers = Writers {
 		video: Some(Video::Pending(video.clone())),
 		audio: None,
-		metrics: Some(create(&metrics).unwrap()),
+		progress: None,
+		metrics: Some(crate::metrics::Writer::create(&metrics, "play").unwrap()),
 	};
 	let header = y4m::Header {
 		size: moq_video::Size::new(8, 4),
@@ -186,12 +190,12 @@ fn pictures_are_scaled_to_the_file() {
 		writers
 			.picture(
 				moq_video::Frame::new(timestamp, surface),
-				Stamp { wall: 0, at: 0 },
+				Stamp { wall: 0.0, at: 0.0 },
 				header,
 			)
 			.unwrap();
 	}
-	writers.finish(Manifest::default()).unwrap();
+	writers.finish(Manifest::default(), "ok").unwrap();
 
 	let mut reader = y4m::Reader::new(std::io::BufReader::new(File::open(video).unwrap())).unwrap();
 	assert_eq!(reader.header(), header);
@@ -221,8 +225,7 @@ struct Published {
 }
 
 impl Published {
-	/// Publish at `room` on `origin`, and send every picture in real time.
-	async fn send(origin: moq_net::origin::Producer) -> Self {
+	fn new(origin: moq_net::origin::Producer) -> Self {
 		let route = origin.route("room", moq_net::origin::RouteOptions::default()).unwrap();
 		let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
 		let track = route
@@ -230,21 +233,27 @@ impl Published {
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
 		let config = VideoConfig::new(VideoCodec::VP8);
-		let mut video = catalog
+		let video = catalog
 			.video(track, Wire::legacy(moq_mux::container::Kind::Video), config)
 			.unwrap();
-		for index in 0..PICTURES {
-			let timestamp = moq_net::Timestamp::from_micros(index * FRAME_DURATION.as_micros() as u64).unwrap();
-			let picture = moq_mux::container::Frame::new(timestamp, bytes::Bytes::from_static(b"picture"));
-			video.write(picture.with_keyframe(index == 0)).unwrap();
-			kio::clock::sleep(FRAME_DURATION).await;
-		}
 		Self {
 			origin,
 			route,
 			catalog,
 			video,
 		}
+	}
+
+	/// Publish at `room` on `origin`, and send every picture in real time.
+	async fn send(origin: moq_net::origin::Producer) -> Self {
+		let mut published = Self::new(origin);
+		for index in 0..PICTURES {
+			let timestamp = moq_net::Timestamp::from_micros(index * FRAME_DURATION.as_micros() as u64).unwrap();
+			let picture = moq_mux::container::Frame::new(timestamp, bytes::Bytes::from_static(b"picture"));
+			published.video.write(picture.with_keyframe(index == 0)).unwrap();
+			kio::clock::sleep(FRAME_DURATION).await;
+		}
+		published
 	}
 }
 
@@ -255,9 +264,18 @@ fn lines(path: &Path) -> (Vec<serde_json::Value>, serde_json::Value) {
 		.lines()
 		.map(|line| serde_json::from_str(line).unwrap())
 		.collect();
-	let manifest = lines.pop().expect("no metrics");
-	assert_eq!(manifest["type"], "manifest", "{manifest}");
-	(lines, manifest)
+	let summary = lines.pop().expect("no metrics");
+	assert_eq!(summary["type"], "summary", "{summary}");
+	assert_eq!(summary["schema"]["version"], 1, "{summary}");
+	assert_eq!(summary["schema"]["command"], "play", "{summary}");
+	assert!(
+		matches!(
+			summary["schema"]["session"]["status"].as_str(),
+			Some("ok" | "error" | "aborted")
+		),
+		"{summary}"
+	);
+	(lines, summary["schema"]["media"].clone())
 }
 
 /// The size each picture was decoded at.
@@ -308,7 +326,7 @@ async fn record_within(
 
 impl Recorded {
 	fn pts(&self) -> Vec<u64> {
-		let pts = |frame: &serde_json::Value| frame["pts"].as_u64().unwrap();
+		let pts = |frame: &serde_json::Value| (frame["pts"].as_f64().unwrap() * 1_000.0).round() as u64;
 		self.frames.iter().map(pts).collect()
 	}
 
@@ -330,7 +348,8 @@ impl Recorded {
 		let Some(last) = frames.last().filter(|_| sent().starts_with(&pts)) else {
 			panic!("lost or repeated a picture that later ones followed, wrote {pts:?}, {context}");
 		};
-		let due = last["at"].as_u64().unwrap() + missing - last["pts"].as_u64().unwrap();
+		let due = (last["at"].as_f64().unwrap() * 1_000.0).round() as u64 + missing
+			- (last["pts"].as_f64().unwrap() * 1_000.0).round() as u64;
 		if *ended < due {
 			panic!("playback ended before picture {missing} was due at {due} us, {context}");
 		}
@@ -353,7 +372,7 @@ struct Dropped<'a> {
 
 impl Drop for Dropped<'_> {
 	fn drop(&mut self) {
-		self.at.set(micros(self.start.elapsed()));
+		self.at.set(self.start.elapsed().as_micros() as u64);
 	}
 }
 
@@ -397,7 +416,16 @@ async fn record_until(
 	};
 	let play = async {
 		let network = tokio::task::JoinSet::new();
-		let play = record(player, select, outputs, None, &mut feedback, network, stop);
+		let play = record(
+			player,
+			select,
+			outputs,
+			None,
+			&mut feedback,
+			network,
+			stop,
+			Arc::new(std::sync::atomic::AtomicBool::new(false)),
+		);
 		let publish = async {
 			publish(origin).await;
 			if matches!(writing, Writing::Held) {
@@ -424,10 +452,13 @@ async fn record_until(
 	let (frames, manifest) = lines(&metrics);
 	assert_eq!(manifest["video"]["frames"], frames.len() as u64, "{manifest}");
 	// Both clocks pace the pictures alike, from the start of playback.
-	let start = manifest["start"].as_u64().unwrap();
+	let start = manifest["start"].as_f64().unwrap();
 	for frame in &frames {
-		let (wall, at) = (frame["wall"].as_u64().unwrap(), frame["at"].as_u64().unwrap());
-		assert!(wall.abs_diff(start + at) <= 1, "{frame} on a playback from {start}");
+		let (wall, at) = (frame["wall"].as_f64().unwrap(), frame["at"].as_f64().unwrap());
+		assert!(
+			(wall - (start + at)).abs() <= 0.001,
+			"{frame} on a playback from {start}"
+		);
 	}
 	let mut reader = y4m::Reader::new(std::io::BufReader::new(File::open(video).unwrap())).unwrap();
 	let mut pictures = 0;
@@ -462,6 +493,105 @@ async fn a_finished_broadcast_exits_cleanly() {
 	})
 	.await
 	.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_broadcast_closes_before_a_second_subscription() {
+	finish_without_linger(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_broadcast_exits_even_when_online_was_coalesced() {
+	finish_without_linger(false).await;
+}
+
+/// Drive the player and file presenter separately. The origin stays open to reconnect,
+/// and no spawned task gets a turn between seeing Online and the publisher leaving.
+async fn finish_without_linger(present_online: bool) {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let mut published = Published::new(moq_tokio::origin::spawn());
+	let track = published
+		.route
+		.broadcast()
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut audio = published
+		.catalog
+		.audio(
+			track,
+			Wire::legacy(moq_mux::container::Kind::Audio),
+			hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, wav::SAMPLE_RATE, 1),
+		)
+		.unwrap();
+	let directory = tempfile::tempdir().unwrap();
+	let metrics = directory.path().join("out.ndjson");
+	let wav = directory.path().join("out.wav");
+	let outputs = Outputs {
+		video: Some(directory.path().join("out.y4m")),
+		audio: Some(wav.clone()),
+		metrics: Some(metrics.clone()),
+		format: Default::default(),
+		start: Instant::now(),
+		audio_trace: None,
+		hold: None,
+	};
+	let mut config = moq_watch::Config::new(moq_watch::audio::Output::Pcm(outputs.format));
+	config.delay = moq_watch::Delay::Fixed(Duration::ZERO);
+	config.stretch = Duration::ZERO;
+	let select = config.select.clone();
+	let (player, mut driver) =
+		moq_watch::Player::test(published.origin.consume(), moq_net::Path::new("room").unwrap(), config).unwrap();
+	let mut feedback = Feedback::new(None, Default::default());
+	let play = record(
+		player,
+		select,
+		outputs,
+		None,
+		&mut feedback,
+		tokio::task::JoinSet::new(),
+		std::future::pending(),
+		Arc::new(std::sync::atomic::AtomicBool::new(false)),
+	);
+	tokio::pin!(play);
+	// Attach both readers while still offline.
+	assert!(play.as_mut().now_or_never().is_none());
+	tokio::select! {
+		() = kio::wait(|waiter| driver.poll_run(waiter)) => panic!("player stopped before subscribing"),
+		() = async {
+			for mut demand in [audio.demand(), published.video.demand()] {
+				while !demand.wanted_changed().await.unwrap() {}
+			}
+		} => {}
+	}
+	// One mix block, due after the publisher has already left.
+	let samples = (u128::from(wav::SAMPLE_RATE) * MOMENT.as_millis() / 1000) as usize;
+	let packet = moq_mux::container::Frame::new(moq_net::Timestamp::ZERO, 0.25f32.to_le_bytes().repeat(samples));
+	audio.write(packet.with_keyframe(true)).unwrap();
+	published.video.write(keyframe(0)).unwrap();
+	let waiter = kio::Waiter::noop();
+	assert!(driver.poll_run(&waiter).is_pending());
+	if present_online {
+		assert!(play.as_mut().now_or_never().is_none());
+	}
+	let _audio = audio.finish().unwrap();
+	let _video = published.video.finish().unwrap();
+	published.catalog.finish().unwrap();
+	published.route.broadcast().close();
+	assert!(published.route.broadcast().consume().is_closed());
+	assert!(driver.poll_run(&waiter).is_pending());
+	clock.advance(MOMENT).unwrap();
+	assert!(driver.poll_run(&waiter).is_pending());
+
+	// A single poll must reach the drain and drop the player, releasing the driver.
+	assert!(play.as_mut().now_or_never().is_none());
+	assert!(driver.poll_run(&waiter).is_ready(), "still waiting for the publisher");
+	play.await.unwrap();
+	let (frames, _) = lines(&metrics);
+	assert_eq!(frames.len(), 1);
+	assert_eq!(frames[0]["pts"], 0.0);
+	let playback = Playback::read(&wav, moq_audio::Layout::Stereo, "zero linger");
+	assert_eq!(playback.frames, samples as u64);
+	assert_eq!(playback.first_signal, Some(0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -732,6 +862,7 @@ async fn a_mono_file_records_what_its_audio_gave_up() {
 		&mut feedback,
 		tokio::task::JoinSet::new(),
 		std::future::pending(),
+		Arc::new(std::sync::atomic::AtomicBool::new(false)),
 	);
 	tokio::select! {
 		biased;
@@ -750,16 +881,16 @@ async fn a_mono_file_records_what_its_audio_gave_up() {
 	let (_, manifest) = lines(&metrics);
 	let audio = &manifest["audio"];
 	assert_eq!(audio["channels"], 1, "{manifest}");
-	assert_eq!(audio["at"], MOMENT.as_micros() as u64, "{manifest}");
-	let start = manifest["start"].as_u64().unwrap() + MOMENT.as_micros() as u64;
+	assert_eq!(audio["at"], MOMENT.as_secs_f64() * 1000.0, "{manifest}");
+	let start = manifest["start"].as_f64().unwrap() + MOMENT.as_secs_f64() * 1000.0;
 	assert!(
-		audio["start"].as_u64().unwrap().abs_diff(start) <= 1,
+		(audio["start"].as_f64().unwrap() - start).abs() <= 0.001,
 		"both clocks agree: {manifest}"
 	);
 	assert_eq!(audio["underruns"], 1, "{manifest}");
-	assert!(audio["accelerated"].as_u64().unwrap() > 0, "{manifest}");
+	assert!(audio["accelerated"].as_f64().unwrap() > 0.0, "{manifest}");
 	assert_eq!(audio["skips"], 0, "{manifest}");
-	assert_eq!(audio["trimmed"], 0, "{manifest}");
+	assert_eq!(audio["trimmed"], 0.0, "{manifest}");
 }
 
 /// Deschedule the file presenter for a whole clip plus the PCM reader's 200 ms history.
@@ -833,6 +964,7 @@ async fn stalled(clock: &kio::clock::Installed, buffered: bool) {
 		&mut feedback,
 		tokio::task::JoinSet::new(),
 		std::future::pending(),
+		Arc::new(std::sync::atomic::AtomicBool::new(false)),
 	);
 	tokio::pin!(play);
 
@@ -892,7 +1024,7 @@ async fn stalled(clock: &kio::clock::Installed, buffered: bool) {
 	let playback = Playback::read(&wav, format.layout, "paused-clock combined");
 	assert_eq!(manifest["audio"]["frames"], playback.frames, "{manifest}");
 	assert_eq!(manifest["audio"]["skips"], 0, "{manifest}");
-	assert_eq!(manifest["audio"]["trimmed"], 0, "{manifest}");
+	assert_eq!(manifest["audio"]["trimmed"], 0.0, "{manifest}");
 	let blocks = trace.lock().unwrap();
 	let mut next = 0;
 	let mut gap = None;

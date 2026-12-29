@@ -1,17 +1,29 @@
-//! Rendering the media playlist and the DASH representation from the listed window.
+//! Rendering the media playlist from the listed window.
 
 use std::sync::Arc;
 use std::task::{Poll, ready};
 use std::time::Duration;
 
-use super::super::playlist::{LowLatency, Segment, Snapshot};
-use super::super::{Sources, mpd, segments};
+use super::super::playlist::{LowLatency, OpenSegment, Segment, Snapshot, recent};
+use super::super::{Sources, segments};
 use super::Rendition;
-use super::config::{Config, TIMESCALE};
 use super::init::LoadInit;
 use crate::Result;
 
 impl Rendition {
+	/// The segments its predecessors still have open, each with its identity: the playlist keeps
+	/// listing one until that predecessor lists or drops it.
+	///
+	/// Read before the rows, so a segment listed in between is found in either.
+	fn inherited_opens(&self) -> Vec<(Arc<Rendition>, segments::Open)> {
+		let open = |previous: Arc<Rendition>| {
+			let window = previous.live.window();
+			let open = window.open.filter(|_| !window.closed)?;
+			Some((previous, open))
+		};
+		self.lineage().into_iter().filter_map(open).collect()
+	}
+
 	/// Ready once the playlist is renderable or failed, i.e. once
 	/// [`media_playlist`](Self::media_playlist) would return `Some` or an error: it lists a
 	/// segment, or its media track ended, its media is denied, or its window failed. Bounding the
@@ -23,29 +35,18 @@ impl Rendition {
 			return Poll::Ready(());
 		}
 		// A replacement's playlist lists its predecessors' segments until it has its own.
-		if self.live.poll_listed(waiter).is_ready()
-			|| self
-				.listed_lineage()
-				.iter()
-				.any(|rendition| rendition.live.poll_rows(waiter).is_ready())
-		{
+		if self.live.poll_listed(waiter).is_ready() || self.poll_inherits(waiter).is_ready() {
 			return Poll::Ready(());
 		}
 		Poll::Pending
 	}
 
-	/// Ready once the DASH [representation](Self::representation) lists a segment or this
-	/// rendition fails, as [`poll_playable`](Self::poll_playable) does for the media playlist:
-	/// this identity lists a segment of its own (or its media track ended), its media is denied,
-	/// or its window failed. A predecessor's segments don't count: the DASH manifest lists none of
-	/// them.
-	#[cfg_attr(test, kio::wrapper)]
-	pub(crate) fn poll_represented(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.poll_media(waiter);
-		if self.media.refusal().is_some() || self.media.is_minted() {
-			return Poll::Ready(());
+	/// Ready once a predecessor has segments this playlist lists.
+	fn poll_inherits(&self, waiter: &kio::Waiter) -> Poll<()> {
+		match (self.listed_lineage().iter()).any(|rendition| rendition.live.poll_rows(waiter).is_ready()) {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
 		}
-		self.live.poll_listed(waiter)
 	}
 
 	/// Render this rendition's media playlist from its current window, or `None` when there is
@@ -90,6 +91,12 @@ impl Rendition {
 		// Read the run before the rows (see `restart`).
 		let run = self.run();
 		let (mut snapshot, sources) = self.snapshot_as(run.generation.clone(), low_latency.is_some())?;
+		if self.kind == super::Kind::Text {
+			if snapshot.segments.is_empty() && (!snapshot.finished || self.live.unserved()) {
+				return Ok(None);
+			}
+			return Ok(Some((super::super::render_text_media(&snapshot, query)?, sources)));
+		}
 		snapshot.hold_back = low_latency.map(|ll| ll.hold_back);
 		snapshot.skip &= low_latency.is_some_and(|ll| ll.skip);
 		if low_latency.is_none() {
@@ -145,10 +152,11 @@ impl Rendition {
 	}
 
 	/// Wait until the media playlist is servable, then render it: at least one segment is
-	/// listed and the `EXT-X-MAP` init segment it names is built, so a player never loads a
+	/// listed, the segments the track already held are too, and the `EXT-X-MAP` init segment it names is built, so a player never loads a
 	/// map that 404s. `None` when the init cannot be built yet.
 	///
-	/// Waits without bound for the first segment; bounding it is the caller's policy. `query`
+	/// Waits without bound for those segments; bounding it is the caller's policy, as is falling
+	/// back to [`media_playlist`](Self::media_playlist) for what is listed so far. `query`
 	/// propagates exactly as in [`media_playlist`](Self::media_playlist).
 	///
 	/// A failed rendition or catalog fails it as in [`media_playlist`](Self::media_playlist).
@@ -183,18 +191,14 @@ impl Rendition {
 	}
 
 	/// Snapshot the media playlist from the current window, labeled `generation`.
-	fn snapshot_as(&self, generation: Option<Arc<str>>, ll: bool) -> Result<(Snapshot, Sources)> {
+	pub(super) fn snapshot_as(&self, generation: Option<Arc<str>>, ll: bool) -> Result<(Snapshot, Sources)> {
 		self.media.sync(&self.live);
 		let mut window = self.live.window();
 		if let Some(err) = self.failure(&window) {
 			return Err(err);
 		}
 		let finished = window.ended;
-		#[cfg(feature = "server")]
 		let has_open = ll && window.open.is_some();
-		#[cfg(not(feature = "server"))]
-		let has_open = false;
-		#[cfg(feature = "server")]
 		let opens = match ll && !finished {
 			true => self.inherited_opens(),
 			false => Vec::new(),
@@ -208,26 +212,16 @@ impl Rendition {
 		if !window.segments.is_empty() || (finished && inherited.is_empty()) || has_open {
 			self.add_sources(&mut sources);
 		}
-		#[cfg(feature = "server")]
 		let inherited_open = {
 			let last = window.segments.last().or(inherited.last().map(|(_, row)| row));
 			let next = last.and_then(|row| row.segment.checked_add(1));
 			opens.into_iter().find(|(_, open)| Some(open.segment) == next)
 		};
-		#[cfg(feature = "server")]
 		if let Some((owner, _)) = &inherited_open {
 			owner.add_sources(&mut sources);
 		}
 		Ok((
-			self.snapshot_from_window(
-				inherited,
-				window,
-				finished,
-				generation,
-				ll,
-				#[cfg(feature = "server")]
-				inherited_open,
-			),
+			self.snapshot_from_window(inherited, window, finished, generation, ll, inherited_open),
 			sources,
 		))
 	}
@@ -266,7 +260,7 @@ impl Rendition {
 		finished: bool,
 		generation: Option<Arc<str>>,
 		ll: bool,
-		#[cfg(feature = "server")] inherited_open: Option<(Arc<Rendition>, segments::Open)>,
+		inherited_open: Option<(Arc<Rendition>, segments::Open)>,
 	) -> Snapshot {
 		let media_sequence = inherited.first().map_or(window.sequence, |(_, row)| row.segment);
 		let discontinuity_sequence = inherited
@@ -288,69 +282,20 @@ impl Rendition {
 			})
 			.chain(window.segments.iter().map(|row| (None, row)));
 		let mut previous = None;
-		#[cfg(feature = "server")]
-		let index = self.parts.read().clone();
-		#[cfg(feature = "server")]
-		let index = if index.resets == window.resets {
-			index
-		} else {
-			Arc::default()
-		};
-		#[cfg(feature = "server")]
-		let mut rows: Vec<_> = rows.collect();
-		#[cfg(not(feature = "server"))]
 		let rows: Vec<_> = rows.collect();
-		#[cfg(not(feature = "server"))]
-		let _ = ll;
-		// Do not publish a completed segment before its CMAF parts have finished cutting. A
-		// subsequent playlist cannot add PART tags after the parent URI has appeared.
-		#[cfg(feature = "server")]
-		let mut popped = None;
-		#[cfg(feature = "server")]
-		if ll && !finished {
-			while let Some((_, row)) = rows.last() {
-				if row.stop && row.duration.is_zero() {
-					let cutting = rows[..rows.len() - 1]
-						.iter()
-						.rev()
-						.find(|(_, previous)| !previous.stop)
-						.is_some_and(|(_, previous)| {
-							index.is_listed_cutting(&generation, &previous.tag, previous.segment, &previous.groups)
-						});
-					if cutting {
-						rows.pop();
-						continue;
-					}
-				}
-				if !row.stop && index.is_listed_cutting(&generation, &row.tag, row.segment, &row.groups) {
-					popped = rows.pop();
-					continue;
-				}
-				break;
-			}
-		}
-		#[cfg(feature = "server")]
+		// Parts stay listed for three target durations, half what a delta update never skips.
+		let boundary = Duration::from_secs(self.target_duration.saturating_mul(3));
+		let recent = recent(boundary, rows.iter().rev().map(|(_, row)| row.duration));
+		let parts_from = match ll {
+			true => rows.len() - recent,
+			false => rows.len(),
+		};
 		let next = rows.last().and_then(|(_, row)| row.segment.checked_add(1));
-		#[cfg(feature = "server")]
-		let popped_open = popped.as_ref().and_then(|(map, row)| {
-			(!finished
-				&& rows
-					.last()
-					.is_none_or(|(_, previous)| previous.segment.checked_add(1) == Some(row.segment)))
-			.then(|| {
-				(
-					map.clone(),
-					(*row).clone(),
-					rows.last()
-						.is_some_and(|(_, previous)| previous.discontinuity != row.discontinuity),
-				)
-			})
-		});
-		#[cfg(feature = "server")]
 		let leads = rows.is_empty();
 		let segments = rows
 			.into_iter()
-			.map(|(map, s)| {
+			.enumerate()
+			.map(|(index, (map, s))| {
 				let discontinuity = previous.replace(s.discontinuity).is_some_and(|p| p != s.discontinuity);
 				Segment {
 					segment: s.segment,
@@ -360,44 +305,28 @@ impl Rendition {
 					gap: s.stop,
 					discontinuity,
 					program_date_time: self.wall_clock(s.media),
-					#[cfg(feature = "server")]
-					parts: index.get(&generation, &s.tag, s.segment, &s.groups, true),
-					#[cfg(not(feature = "server"))]
-					parts: Vec::new(),
+					parts: match index >= parts_from {
+						true => s.parts.clone(),
+						false => Vec::new(),
+					},
 				}
 			})
 			.collect();
-		#[cfg(feature = "server")]
-		let open = if let Some((map, row, discontinuity)) = popped_open {
-			(!index.is_unavailable(&generation, &row.tag, row.segment, &row.groups)).then(|| {
-				super::super::playlist::OpenSegment {
-					segment: row.segment,
-					tag: row.tag.to_string(),
-					map,
-					discontinuity,
-					parts: index.get(&generation, &row.tag, row.segment, &row.groups, false),
-				}
-			})
-		} else {
-			let own = window.open.map(|open| (None, open));
-			let inherited = inherited_open.map(|(owner, open)| (Some(owner.inherited_map()), open));
-			own.into_iter()
-				.chain(inherited)
-				.find(|(_, open)| Some(open.segment) == next)
-				.filter(|(_, open)| {
-					!finished && !index.is_unavailable(&generation, &open.tag, open.segment, &open.groups)
-				})
-				.map(|(map, open)| super::super::playlist::OpenSegment {
-					segment: open.segment,
-					tag: open.tag.to_string(),
-					map,
-					discontinuity: !leads && open.broken,
-					parts: index.get(&generation, &open.tag, open.segment, &open.groups, false),
-				})
-		};
-		// A predecessor's init that is not built can't be mapped yet.
-		#[cfg(feature = "server")]
-		let open = open.filter(|open| open.map.as_deref() != Some(""));
+		let own = window.open.map(|open| (None, open));
+		let inherited = inherited_open.map(|(owner, open)| (Some(owner.inherited_map()), open));
+		let open = own
+			.into_iter()
+			.chain(inherited)
+			.find(|(_, open)| !finished && Some(open.segment) == next)
+			// A predecessor's init that is not built can't be mapped yet.
+			.filter(|(map, _)| map.as_deref() != Some(""))
+			.map(|(map, open)| OpenSegment {
+				segment: open.segment,
+				tag: open.tag.to_string(),
+				map,
+				discontinuity: !leads && open.broken,
+				parts: open.parts,
+			});
 		Snapshot {
 			target_duration: self.target_duration,
 			media_sequence,
@@ -406,12 +335,9 @@ impl Rendition {
 			finished,
 			vod: false,
 			generation,
-			part_target: self.part_target(),
+			part_target: Some(self.part_target()),
 			hold_back: None,
-			#[cfg(feature = "server")]
 			open,
-			#[cfg(not(feature = "server"))]
-			open: None,
 			skip,
 		}
 	}
@@ -426,17 +352,25 @@ impl Rendition {
 
 	/// Poll until [`is_advertised`](Self::is_advertised), for the master route's long-poll.
 	pub(crate) fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
-		// Its playlist answers an error, so new players start on a sibling instead.
+		if self.kind == super::Kind::Text {
+			return match self.poll_resolved(waiter) {
+				Poll::Ready(true) => Poll::Ready(()),
+				Poll::Ready(false) | Poll::Pending => Poll::Pending,
+			};
+		}
+		// A rendition whose media failed alone cannot make a usable master entry, whether it is
+		// automatic or explicitly selectable.
 		if self.failed_alone() {
 			return Poll::Pending;
 		}
+		if !self.autoselect() {
+			return match self.poll_resolved(waiter) {
+				Poll::Ready(true) => Poll::Ready(()),
+				Poll::Ready(false) | Poll::Pending => Poll::Pending,
+			};
+		}
 		// Only a predecessor's segments could play.
-		if self.live.unserved()
-			&& !self
-				.listed_lineage()
-				.iter()
-				.any(|rendition| rendition.live.poll_rows(waiter).is_ready())
-		{
+		if self.live.unserved() && self.poll_inherits(waiter).is_pending() {
 			return Poll::Pending;
 		}
 		self.poll_playable(waiter)
@@ -449,77 +383,6 @@ impl Rendition {
 			&& self.authorize().is_ok()
 			&& self.poll_resolved(&kio::Waiter::noop()) == Poll::Ready(true)
 			&& !self.is_minted()
-	}
-
-	/// This rendition's DASH representation: its master-level metadata plus its segments as
-	/// `(t, d)` pairs in milliseconds (the row values verbatim, so `$Time$` addressing resolves
-	/// exactly). `None` until the init is known, as for [`media_playlist`](Self::media_playlist),
-	/// and failing like it. Also `None` while it lists a time past `u64::MAX` milliseconds, which
-	/// `S@t` cannot carry: a coarse track timescale reaches that far, and HLS still serves it.
-	pub(crate) fn representation(&self) -> Result<Option<mpd::Representation>> {
-		// Read the run before the rows (see `restart`).
-		let run = self.run();
-		self.media.sync(&self.live);
-		if self.media.is_minted() {
-			return Ok(None);
-		}
-		let window = self.live.window();
-		if let Some(err) = self.failure(&window) {
-			return Err(err);
-		}
-		let Some(init) = self.built_init(&run) else {
-			return Ok(None);
-		};
-		let ended = window.ended;
-		let Some(segments) = window
-			.segments
-			.iter()
-			.filter(|row| !row.stop)
-			.map(|row| {
-				// Timed by its media, as its `tfdt` is, from its first sample to where its content
-				// ends: each end in whole milliseconds, so a contiguous next segment's `t` meets it.
-				let t = u64::try_from(super::super::span(row.media).as_millis()).ok()?;
-				let end = u64::try_from(row.content.unwrap_or(row.end).as_millis()).ok()?;
-				Some((t, end.saturating_sub(t)))
-			})
-			// A zero-duration segment cannot be requested by DASH timing.
-			.filter(|segment| segment.is_none_or(|(_, d)| d > 0))
-			.collect::<Option<Vec<_>>>()
-		else {
-			return Ok(None);
-		};
-		let depth = match self.live.shortened() {
-			// It lists less than the window for good, so only what it lists may be sought.
-			true => segments.last().map_or(Duration::ZERO, |(t, d)| {
-				Duration::from_millis(t.saturating_add(*d).saturating_sub(segments[0].0)).min(self.fanout.window)
-			}),
-			false => self.fanout.window,
-		};
-		let (framerate, sample_rate, channel_count) = match &self.config {
-			Config::Video(_) => (self.metadata().framerate, None, None),
-			Config::Audio(config) => (None, Some(config.sample_rate), Some(config.channel_count)),
-		};
-		let tag = self
-			.segment_tag(self.media.source().and_then(|source| source.identity).as_ref())
-			.to_string();
-		Ok(Some(mpd::Representation {
-			name: self.name.clone(),
-			kind: self.kind,
-			bandwidth: self.bandwidth(),
-			codec: self.codec.clone(),
-			width: self.width,
-			height: self.height,
-			framerate,
-			sample_rate,
-			channel_count,
-			timescale: TIMESCALE,
-			segments,
-			ended,
-			depth,
-			tag,
-			init: init.hash.clone(),
-			generation: run.generation.clone(),
-		}))
 	}
 }
 
@@ -534,6 +397,9 @@ enum Playlist {
 		mapped: bool,
 		load: LoadInit,
 	},
+	/// Waiting for the watcher to list its backlog, once the init is built: a caller that gives up
+	/// on the rest can then render what is listed.
+	Joining,
 	/// Building this identity's own init, which it mapped since the render was checked.
 	Again(LoadInit),
 	Done,
@@ -576,6 +442,9 @@ impl Playlist {
 					if rendition.media.is_minted() {
 						return Poll::Ready(Ok(None));
 					}
+					if rendition.kind == super::Kind::Text {
+						return Poll::Ready(rendition.render_playlist(query, low_latency));
+					}
 					// Build the inits the listed segments map. An inline-codec init needs a keyframe
 					// group fetched first. Building it caches, so the player's follow-up GET of the
 					// init is free.
@@ -615,8 +484,19 @@ impl Playlist {
 					*load = LoadInit::default();
 					if inherited.pop().is_none() {
 						// This identity's own init, which it maps.
-						return Poll::Ready(rendition.render_playlist(query, low_latency));
+						*self = Self::Joining;
 					}
+				}
+				Self::Joining => {
+					// The first segments listed are only the oldest of what the watcher joined on. A
+					// player starting on those alone runs out before its next reload. A predecessor's
+					// rows already hold a whole window.
+					if rendition.poll_inherits(waiter).is_pending() {
+						ready!(rendition.live.poll_joined(waiter));
+						rendition.check()?;
+					}
+					// Cached, unless the publisher restarted meanwhile.
+					*self = Self::Again(LoadInit::default());
 				}
 				Self::Again(load) => {
 					if ready!(load.poll(rendition, waiter))?.is_none() {

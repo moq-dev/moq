@@ -116,7 +116,6 @@ impl Settings {
 		// Tests sit out short backoffs instead of the real seconds; elements expose none of these.
 		#[cfg(test)]
 		{
-			connect.backoff.healthy = Some(TEST_HEALTHY.into());
 			connect.backoff.initial = Some(Duration::from_millis(10).into());
 			connect.backoff.max = Some(Duration::from_millis(50).into());
 		}
@@ -139,12 +138,27 @@ impl Settings {
 	}
 }
 
+/// Build the client an element dials with.
+pub(crate) fn client(
+	connect: moq_tokio::connect::Config,
+	quic: moq_tokio::quic::Config,
+) -> moq_tokio::Result<moq_tokio::Client> {
+	let mut config = moq_tokio::client::Config::from(connect);
+	config.quic = quic;
+	#[cfg(test)]
+	{
+		config.healthy = Some(TEST_HEALTHY);
+	}
+	config.init()
+}
+
 /// Wait until the reconnect loop `monitor` follows has closed.
 pub(crate) async fn closed(monitor: &moq_tokio::connection::Monitor) {
 	use moq_tokio::connection::Phase;
-	let mut state = monitor.state();
+	let mut watch = monitor.lifecycle();
+	let mut state = watch.current();
 	while !matches!(state.phase, Phase::Closed { .. }) {
-		match monitor.state_changed(state.revision).await {
+		match watch.changed().await {
 			Ok(next) => state = next,
 			Err(_) => break,
 		}

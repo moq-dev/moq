@@ -1,0 +1,124 @@
+-- The goals of an Announce Stream's lists.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Announce ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.moq_coding.specs use Fits, IsText, flag, varint
+use Rattle.moq_lite08_wire.crate.needs as needs
+from Rattle.moq_lite08_wire.specs.Announce use add, adds
+from Rattle.moq_lite08_wire.specs.Lists use Every, each
+from Rattle.moq_lite08_wire.specs.Reads use ended, next
+from native.List use length
+from std.List use [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use sym, ◌∙◌, ◌≡◌
+
+pub announce-write_ids-loop-id-preserved {𝓁} : needs.announce-write_ids-loop-id-preserved-goal {𝓁}
+unfolding each Every
+announce-write_ids-loop-id-preserved known = grind (auto, append_assoc)
+
+pub announce-write_ids-returns-clause-wrote {𝓁} : needs.announce-write_ids-returns-clause-wrote-goal {𝓁}
+unfolding each
+announce-write_ids-returns-clause-wrote known = grind (auto, append-nil)
+
+pub announce-write_ids-returns-clause-carries {𝓁} : needs.announce-write_ids-returns-clause-carries-goal {𝓁}
+unfolding Every
+announce-write_ids-returns-clause-carries known = grind auto
+
+pub announce-read_ids-loop-r-init {𝓁} : needs.announce-read_ids-loop-r-init-goal {𝓁}
+announce-read_ids-loop-r-init known =
+    (grind auto, grind auto, omega, λ all rest is fits.
+      let form = known.args.r.old.form in
+      let reads = known.varint-count.ensures.inverse (length all) (each (varint form) all ++ rest)
+          (is ∙ append_assoc (varint form (length all)) (each (varint form) all) rest) (fits.0) in
+      (all, grind_qf, reads.1, fits.1, grind_qf (reads.0, known.in_ok-count.is)))
+
+pub announce-read_ids-returns-in_err-varint-clause-inverse {𝓁} : needs.announce-read_ids-returns-in_err-varint-clause-inverse-goal {𝓁}
+announce-read_ids-returns-in_err-varint-clause-inverse known all rest is fits =
+    let form = known.args.r.old.form in
+    let step = next (varint form) (Fits form) all rest _ _ _ (known.loop-r.invariant.3 all rest is fits) omega in
+    let one = known.varint.ensures.inverse step.0 (each (varint form) step.1 ++ rest) (grind_qf (step.2)) (grind_qf (step.3)) in
+    grind_qf
+
+pub announce-read_ids-loop-r-preserved {𝓁} : needs.announce-read_ids-loop-r-preserved-goal {𝓁}
+announce-read_ids-loop-r-preserved known =
+    (grind auto, grind auto, omega, λ all rest is fits.
+      let form = known.args.r.old.form in
+      let step = next (varint form) (Fits form) all rest _ _ _ (known.loop-r.invariant.3 all rest is fits) omega in
+      let one = known.varint.ensures.inverse step.0 (each (varint form) step.1 ++ rest) (grind_qf (step.2)) (grind_qf (step.3)) in
+      let got = step.4 _ (one.1) in
+      (got.0, grind_qf (got.1, one, known.push.ensures.value), got.2, got.3, omega (got.4)))
+
+pub announce-read_ids-returns-clause-inverse {𝓁} : needs.announce-read_ids-returns-clause-inverse-goal {𝓁}
+announce-read_ids-returns-clause-inverse known all rest is fits =
+    let form = known.args.r.old.form in
+    let none_left : known.in_ok-count.field-0 - known.loop-r.for-counter ≡ 0 = omega in
+    let last = ended (varint form) (Fits form) all rest _ _ (rw none_left at known.loop-r.invariant.3 all rest is fits) in
+    grind_qf
+
+pub announce-write_adds-loop-add-preserved {𝓁} : needs.announce-write_adds-loop-add-preserved-goal {𝓁}
+unfolding each Every
+announce-write_adds-loop-add-preserved known = grind (auto, append_assoc)
+
+pub announce-write_adds-returns-clause-wrote {𝓁} : needs.announce-write_adds-returns-clause-wrote-goal {𝓁}
+unfolding each
+announce-write_adds-returns-clause-wrote known = grind (auto, append-nil)
+
+pub announce-write_adds-returns-clause-carries {𝓁} : needs.announce-write_adds-returns-clause-carries-goal {𝓁}
+unfolding Every
+announce-write_adds-returns-clause-carries known = grind auto
+
+pub announce-read_adds-loop-r-init {𝓁} : needs.announce-read_adds-loop-r-init-goal {𝓁}
+announce-read_adds-loop-r-init known =
+    (grind auto, grind auto, omega, λ all rest is fits.
+      let form = known.args.r.old.form in
+      let reads = known.varint-count.ensures.inverse (length all) (each (add form) all ++ rest)
+          (is ∙ append_assoc (varint form (length all)) (each (add form) all) rest) (fits.0) in
+      (all, grind_qf, reads.1, fits.1, grind_qf (reads.0, known.in_ok-count.is)))
+
+pub announce-read_adds-returns-in_err-prefix-clause-inverse {𝓁} : needs.announce-read_adds-returns-in_err-prefix-clause-inverse-goal {𝓁}
+announce-read_adds-returns-in_err-prefix-clause-inverse known all rest is fits =
+    let form = known.args.r.old.form in
+    let step = next (add form) (λ it. IsText form it.prefix.now) all rest _ _ _ (known.loop-r.invariant.3 all rest is fits) omega in
+    let one = known.str-prefix.ensures.inverse step.0.prefix ((flag step.0.hidden ∷ []) ++ (each (add form) step.1 ++ rest)) (grind (append_assoc, step.2)) (grind_qf (step.3)) in
+    grind_qf
+
+pub announce-read_adds-returns-in_err-hidden-clause-inverse {𝓁} : needs.announce-read_adds-returns-in_err-hidden-clause-inverse-goal {𝓁}
+announce-read_adds-returns-in_err-hidden-clause-inverse known all rest is fits =
+    let form = known.args.r.old.form in
+    let step = next (add form) (λ it. IsText form it.prefix.now) all rest _ _ _ (known.loop-r.invariant.3 all rest is fits) omega in
+    let one = known.str-prefix.ensures.inverse step.0.prefix ((flag step.0.hidden ∷ []) ++ (each (add form) step.1 ++ rest)) (grind (append_assoc, step.2)) (grind_qf (step.3)) in
+    let two = known.bool-hidden.ensures.inverse step.0.hidden (each (add form) step.1 ++ rest) (grind_qf one) in
+    grind_qf
+
+pub announce-read_adds-loop-r-preserved {𝓁} : needs.announce-read_adds-loop-r-preserved-goal {𝓁}
+announce-read_adds-loop-r-preserved known =
+    (grind auto, grind auto, omega, λ all rest is fits.
+      let form = known.args.r.old.form in
+      let step = next (add form) (λ it. IsText form it.prefix.now) all rest _ _ _ (known.loop-r.invariant.3 all rest is fits) omega in
+      let one = known.str-prefix.ensures.inverse step.0.prefix ((flag step.0.hidden ∷ []) ++ (each (add form) step.1 ++ rest)) (grind (append_assoc, step.2)) (grind_qf (step.3)) in
+      let two = known.bool-hidden.ensures.inverse step.0.hidden (each (add form) step.1 ++ rest) (grind_qf one) in
+      let got = step.4 _ (two.1) in
+      (got.0, grind_qf (got.1, one, two, known.push.ensures.value), got.2, got.3, omega (got.4)))
+
+pub announce-read_adds-returns-clause-inverse {𝓁} : needs.announce-read_adds-returns-clause-inverse-goal {𝓁}
+announce-read_adds-returns-clause-inverse known all rest is fits =
+    let form = known.args.r.old.form in
+    let none_left : known.in_ok-count.field-0 - known.loop-r.for-counter ≡ 0 = omega in
+    let last = ended (add form) (λ it. IsText form it.prefix.now) all rest _ _ (rw none_left at known.loop-r.invariant.3 all rest is fits) in
+    grind_qf
+
+pub announce-read_request-returns-in_err-adds-clause-inverse {𝓁} : needs.announce-read_request-returns-in_err-adds-clause-inverse-goal {𝓁}
+announce-read_request-returns-in_err-adds-clause-inverse known remove all is first second =
+    let form = known.args.r.old.form in
+    let one = known.read_ids-remove.ensures.inverse remove (adds form all) is first in
+    let two = known.read_adds-adds.ensures.inverse all [] (grind (auto, one, sym (append-nil (adds form all)))) (grind (auto, second)) in
+    grind (auto, one, two)
+
+pub announce-read_request-returns-clause-inverse {𝓁} : needs.announce-read_request-returns-clause-inverse-goal {𝓁}
+announce-read_request-returns-clause-inverse known remove all is first second =
+    let form = known.args.r.old.form in
+    let one = known.read_ids-remove.ensures.inverse remove (adds form all) is first in
+    let two = known.read_adds-adds.ensures.inverse all [] (grind (auto, one, sym (append-nil (adds form all)))) (grind (auto, second)) in
+    grind (auto, one, two)

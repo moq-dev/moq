@@ -9,6 +9,13 @@ for ported in rattle/*/ported.txt; do
     while read -r _ path; do rattle_scope+="|${path//./\\.}\$"; done <"$ported"
 done
 module rattle "$rattle_scope)" \
-    tools='snek jq' flake=rattle2
+    tools='snek jq cargo' flake=rattle2
 
-check_rattle() { run bash sh/local.sh just rattle; }
+check_rattle() {
+    if cached; then
+        task --only rattle
+    else
+        run bash sh/local.sh just rattle
+        run bash sh/local.sh just rattle-rust
+    fi
+}

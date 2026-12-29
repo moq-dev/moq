@@ -364,7 +364,8 @@ async fn record(
 		moq_archive::Producer::new(moq_archive::Store::new(folders.store, key), broadcast, config)
 			.run()
 			.await
-			.with_context(|| format!("recording `{path}` failed"))
+			.with_context(|| format!("recording `{path}` failed"))?;
+		Ok(())
 	}
 	.await;
 	(identity, result)

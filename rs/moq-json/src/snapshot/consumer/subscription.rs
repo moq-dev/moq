@@ -1,55 +1,40 @@
 use super::*;
 
+/// `max` behind the live edge, at priority 5.
+fn live(max: Duration) -> Subscription {
+	let start = Start::Live {
+		min: None,
+		max: Some(max),
+	};
+	moq_net::track::Range::from(start).with_priority(5).into()
+}
+
 #[test]
-fn a_reader_can_update_its_live_delay_window() {
+fn a_reader_retunes_its_subscription_and_delay() {
 	let track = moq_net::broadcast::Info::new()
 		.produce()
 		.create_track("data", moq_net::track::Info::default())
 		.unwrap();
-	let mut consumer = Consumer::<serde_json::Value>::new(
-		track.consume(),
-		Config {
-			priority: 5,
-			delay: std::time::Duration::from_millis(100),
-			..Default::default()
-		},
-	);
-	assert_eq!(
-		track.subscription().expect("the consumer subscribed").ranges,
-		[moq_net::track::Range::from(moq_net::track::Start::Live {
-			min: None,
-			max: Some(std::time::Duration::from_millis(100)),
-		})
-		.with_priority(5)]
-	);
-	consumer
-		.set_delay(Delay {
-			min: std::time::Duration::from_millis(250),
-			max: std::time::Duration::from_millis(1000),
-		})
-		.unwrap();
-	assert_eq!(
-		track.subscription().expect("the consumer retuned").ranges,
-		[moq_net::track::Range::from(moq_net::track::Start::Live {
-			min: None,
-			max: Some(std::time::Duration::from_millis(1000)),
-		})
-		.with_priority(5)]
-	);
-	consumer
-		.set_delay(Delay {
-			min: std::time::Duration::from_millis(25),
-			max: std::time::Duration::from_millis(75),
-		})
-		.unwrap();
-	assert_eq!(
-		track.subscription().expect("the consumer retuned").ranges,
-		[moq_net::track::Range::from(moq_net::track::Start::Live {
-			min: None,
-			max: Some(std::time::Duration::from_millis(75)),
-		})
-		.with_priority(5)]
-	);
+	let ms = Duration::from_millis;
+	let config = Config {
+		subscription: live(ms(10)),
+		delay: Some(ms(100)),
+		..Default::default()
+	};
+	let mut consumer = Consumer::<serde_json::Value>::new(track.consume(), config);
+	let asked = || track.subscription().expect("the consumer subscribed").ranges;
+	assert_eq!(asked(), live(ms(100)).ranges, "the delay replaces the live max");
+	consumer.set_delay(ms(1000)).unwrap();
+	assert_eq!(asked(), live(ms(1000)).ranges);
+	// A delay set outlives the subscription it was set over, which it leaves as asked.
+	consumer.update(live(ms(20))).unwrap();
+	assert_eq!(asked(), live(ms(1000)).ranges);
+	consumer.set_delay(None).unwrap();
+	assert_eq!(asked(), live(ms(20)).ranges);
+	// Only a live join has a delay to replace.
+	consumer.set_delay(ms(50)).unwrap();
+	consumer.update(Start::Oldest.into()).unwrap();
+	assert_eq!(asked(), Subscription::from(Start::Oldest).ranges);
 }
 
 #[test]

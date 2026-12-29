@@ -1,0 +1,45 @@
+-- The goals of the encoder that put a body's size before it.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Encode ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌
+use Rattle.moq_coding.crate.needs as needs
+from Rattle.moq_coding.crate.proofs.Decode use splits
+from Rattle.moq_coding.specs.Coding use two_bytes
+from Rattle.moq_coding.specs.Varint use varint
+from native.List use drop, length, length-append, take
+from std.List use List, append_assoc, ◌++◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Rotating what is after `front` by as much as `size` puts that before `body`.
+pub rotated : (at count : ℕ) (front body size : List ℕ) → length front ≡ at → length size ≡ count
+    → let whole = (front ++ body) ++ size in
+      let tail = drop at whole in
+      take at whole ++ (drop (length tail - count) tail ++ take (length tail - count) tail)
+        ≡ front ++ (size ++ body)
+rotated at count front body size starts sized =
+    let whole = (front ++ body) ++ size in
+    let tail = drop at whole in
+    let outer = splits at whole front (body ++ size) (append_assoc front body size) starts in
+    let few : length tail - count ≡ length body =
+      omega (ap length (outer.1), length-append body size, sized) in
+    let inner = splits (length tail - count) tail body size (outer.1) (sym few) in
+    grind_qf (outer.0, inner.0, inner.1)
+
+pub coding-encode-impl-Encoder-fill-returns-clause-wrote {𝓁} :
+    needs.coding-encode-impl-Encoder-fill-returns-clause-wrote-goal {𝓁}
+coding-encode-impl-Encoder-fill-returns-clause-wrote known front body is sized ok =
+    let size = varint known.args.self.old.form (length body) in
+    let same : known.len-end.result - known.args.prefix.body ≡ length body =
+      omega (ap length is, length-append front body, sized, known.len-end.ensures.value) in
+    let moved = rotated known.args.prefix.body (length size) front body size sized refl in
+    grind (length-append)
+
+pub coding-encode-impl-Encoder-fill_u16-returns-clause-wrote {𝓁} :
+    needs.coding-encode-impl-Encoder-fill_u16-returns-clause-wrote-goal {𝓁}
+coding-encode-impl-Encoder-fill_u16-returns-clause-wrote known front body is sized ok =
+    let same : length known.args.self.old.buf - known.args.prefix.body ≡ length body =
+      omega (ap length is, length-append front body, sized) in
+    let moved = rotated known.args.prefix.body 2 front body (two_bytes (length body)) sized refl in
+    grind (length-append)

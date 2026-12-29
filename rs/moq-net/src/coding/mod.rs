@@ -3,6 +3,8 @@
 mod codes;
 mod decode;
 mod encode;
+#[cfg(test)]
+mod parity;
 mod reader;
 mod stream;
 pub mod varint;

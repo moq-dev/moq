@@ -11,8 +11,8 @@ Core media library for [Media over QUIC](https://moq.dev/) (MoQ). Provides share
 
 ## Features
 
-- **Catalog** - JSON track describing other tracks and their codec properties (audio, video, chat, location, etc.)
-- **Container** - Media framing: CMAF (fMP4), Legacy (varint-timestamp + raw codec bitstream), and LOC
+- **Catalog** - JSON track describing tracks and codec properties (`video`, `audio`, `text`, `thumbnail`, `json`, `binary`, `sync`, `stats`, `include`, `mpegts`)
+- **Container** - Media framing: CMAF (fMP4), Legacy (varint-timestamp + raw codec bitstream), LOC, CTS, and Raw
 - **Codec helpers** - `Catalog.Aac`, `Catalog.Opus`, and `Catalog.Hex` for the codec fields a catalog carries, plus latency computation. No WebCodecs polyfill or browser detection: `@moq/watch` and `@moq/publish` load the libav fallback ([`@moq/libav`](https://www.npmjs.com/package/@moq/libav)) themselves
 
 Browser support detection is provided by [`<moq-watch-support>`](https://www.npmjs.com/package/@moq/watch) and [`<moq-publish-support>`](https://www.npmjs.com/package/@moq/publish).
@@ -20,11 +20,9 @@ Browser support detection is provided by [`<moq-watch-support>`](https://www.npm
 ## Installation
 
 ```bash
-npm add @moq/hang
-# or
-pnpm add @moq/hang
-yarn add @moq/hang
 bun add @moq/hang
+# or
+npm add @moq/hang
 ```
 
 ## JavaScript API
@@ -35,7 +33,7 @@ import * as Hang from "@moq/hang";
 // Catalog - describes tracks and their codec properties
 import * as Catalog from "@moq/hang/catalog";
 
-// Container - Legacy and LOC framing
+// Container - Legacy, LOC, CTS, and Raw framing
 import * as Container from "@moq/hang/container";
 
 // CMAF decoding is a separate synchronous module, loaded only when needed.

@@ -104,7 +104,7 @@ mod tests {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[test]
 	fn socket_statistics_refresh_wire_counters() {
-		use moq_net::transport::{Wire, WireSource};
+		use kixel_net::transport::{Wire, WireSource};
 		use std::io::{Read, Write};
 
 		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -125,7 +125,7 @@ mod tests {
 	/// descriptor) outlives it.
 	#[tokio::test]
 	async fn dropped_driver_ends_the_connection() {
-		use moq_net::transport::poll::Session as _;
+		use kixel_net::transport::poll::Session as _;
 
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let addr = listener.local_addr().unwrap();

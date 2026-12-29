@@ -30,13 +30,17 @@ func checkTrackInfo(_ info: TrackInfo?) throws {
 }
 
 func checkQuic(_ quic: QuicConfig) throws {
-    try checkDuration(quic.idleTimeout, "quic.idleTimeout")
+    if case .duration(let value) = quic.idleTimeout {
+        try checkDuration(value, "quic.idleTimeout")
+    }
     try checkDuration(quic.pingInterval, "quic.pingInterval")
 }
 
 func checkBackoff(_ backoff: Backoff) throws {
     try checkDuration(backoff.initial, "backoff.initial")
-    try checkDuration(backoff.max, "backoff.max")
+    if case .duration(let value) = backoff.max {
+        try checkDuration(value, "backoff.max")
+    }
     try checkDuration(backoff.timeout, "backoff.timeout")
 }
 

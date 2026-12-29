@@ -36,7 +36,7 @@ async fn main() -> anyhow::Result<()> {
 		.connect(url::Url::parse(&urls[0])?)
 		.await?;
 	ensure!(
-		connection.version() == Some(version.parse().map_err(anyhow::Error::msg)?),
+		connection.live().context("connection went offline")?.version == version.parse().map_err(anyhow::Error::msg)?,
 		"wrong negotiated version"
 	);
 	let mut following = consumer.follow("handover", None)?;

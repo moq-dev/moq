@@ -28,7 +28,7 @@ async function play({ player, lowLatencyMode }: { player: string; lowLatencyMode
 	if (!video) throw new Error("missing video");
 	// Only the baseline sets anything: the player under test runs hls.js defaults.
 	const hls = new Hls(lowLatencyMode === undefined ? {} : { lowLatencyMode });
-	// The video appended: each part by the length of its byte range, and the whole segments' ends.
+	// The video appended: each part by its size, and the whole segments' ends.
 	const parts: number[] = [];
 	const segments: number[] = [];
 	const latencies: number[] = [];
@@ -55,8 +55,7 @@ async function play({ player, lowLatencyMode }: { player: string; lowLatencyMode
 		if (type !== "video" || frag.sn === "initSegment") return;
 		console.log("appended", frag.level, frag.sn, part?.index);
 		if (part) {
-			const [from = 0, to = 0] = part.byteRange;
-			parts.push(to - from);
+			parts.push(part.stats.total);
 		} else {
 			segments.push(frag.end);
 		}
@@ -109,7 +108,7 @@ try {
 		classic.evaluate(play, { player: "classic", lowLatencyMode: false }),
 	]);
 	console.log({ ...report, parts: report.parts.length }, { classic: baseline.latency });
-	// It starts in a complete segment, then plays everything published since from byte-range parts.
+	// It starts in a complete segment, then plays everything published since from parts.
 	assert(report.start < report.complete);
 	assert(report.parts.length > 0 && report.parts.every((bytes) => bytes > 0));
 	assert(report.segments.every((end) => end <= report.complete));

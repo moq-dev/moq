@@ -3,6 +3,7 @@
 ```ts
 import { Audio } from "@moq/watch";
 import { Broadcast } from "@moq/watch";
+import { BroadcastReader } from "@moq/watch";
 import { CatalogFormat } from "@moq/watch";
 import { Connection } from "@moq/net";
 import { Delay } from "@moq/watch";
@@ -11,18 +12,43 @@ import { Effect } from "@moq/signals";
 import { Getter } from "@moq/signals";
 import { Mode } from "@moq/watch";
 import { Path } from "@moq/net";
+import { PlayerQuality } from "@moq/watch";
 import { Root } from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import { Sync } from "@moq/watch";
 import { Text } from "@moq/watch";
+import { Timeline } from "@moq/watch";
+import { TimelineDelay } from "@moq/watch";
 import { Video } from "@moq/watch";
 import { Wall } from "@moq/clock";
+
+export class MoqSync extends HTMLElement {
+	constructor();
+	attributeChangedCallback(name: "cap" | "delay", oldValue: null | string, newValue: null | string): void;
+	get cap(): Duration;
+	set cap(value: Duration);
+	close(): void;
+	connectedCallback(): void;
+	readonly controls: {
+		cap: Signal<Duration>;
+		delay: Signal<TimelineDelay>;
+	};
+	get delay(): TimelineDelay;
+	set delay(value: TimelineDelay);
+	disconnectedCallback(): void;
+	static observedAttributes: readonly ["delay", "cap"];
+	get timeline(): Timeline;
+}
+
+export { PlayerSecondaryError } from "@moq/watch";
+
+export { PlayerState } from "@moq/watch";
 
 export default class extends HTMLElement {
 	constructor();
 	get archive(): Path.Valid | undefined;
 	set archive(value: Path.Valid | string | undefined);
-	attributeChangedCallback(name: "audio-priority" | "backend" | "captions" | "catalog-format" | "delay" | "echo" | "follow" | "lookahead" | "muted" | "name" | "paused" | "stretch" | "url" | "versions" | "video-priority" | "visible" | "volume", oldValue: null | string, newValue: null | string): void;
+	attributeChangedCallback(name: "archive" | "audio-priority" | "backend" | "captions" | "catalog-format" | "delay" | "delay-max" | "delay-min" | "echo" | "follow" | "lookahead" | "mode" | "muted" | "name" | "paused" | "speed" | "stretch" | "url" | "versions" | "video-priority" | "visible" | "volume", oldValue: null | string, newValue: null | string): void;
 	readonly audio: Audio.Decoder;
 	get audioPriority(): number;
 	set audioPriority(value: number);
@@ -42,13 +68,16 @@ export default class extends HTMLElement {
 	readonly controls: {
 		audio: {
 			muted: Signal<boolean>;
+			pan: Signal<number | undefined>;
 			priority: Signal<number>;
 			target: Signal<Audio.Target | undefined>;
 			volume: Signal<number>;
 		};
 		delay: Signal<Delay>;
 		lookahead: Signal<Duration>;
+		mode: Signal<Mode>;
 		paused: Signal<boolean>;
+		speed: Signal<number>;
 		stretch: Signal<Duration>;
 		text: {
 			target: Signal<string | undefined>;
@@ -79,10 +108,12 @@ export default class extends HTMLElement {
 	set muted(value: boolean);
 	get name(): Path.Valid;
 	set name(value: Path.Valid | string);
-	static observedAttributes: readonly ["url", "versions", "name", "paused", "volume", "muted", "visible", "backend", "video-priority", "audio-priority", "follow", "delay", "lookahead", "stretch", "catalog-format", "captions", "echo"];
+	static observedAttributes: readonly ["url", "versions", "name", "archive", "mode", "speed", "paused", "volume", "muted", "visible", "backend", "video-priority", "audio-priority", "follow", "delay", "delay-min", "delay-max", "lookahead", "stretch", "catalog-format", "captions", "echo"];
 	readonly out: {
-		readonly broadcast?: Getter<Broadcast>;
+		readonly broadcast: Getter<BroadcastReader>;
 		readonly connection: Getter<Connection>;
+		readonly quality: Getter<PlayerQuality>;
+		readonly state: Getter<import("@moq/watch").PlayerState>;
 	};
 	get paused(): boolean;
 	set paused(value: boolean);
@@ -90,6 +121,8 @@ export default class extends HTMLElement {
 	reset(): void;
 	seek(timestamp: Duration | Wall): void;
 	readonly signals: Effect;
+	get speed(): number;
+	set speed(value: number);
 	get stretch(): Duration;
 	set stretch(value: Duration);
 	readonly sync: Sync;

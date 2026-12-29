@@ -11,7 +11,7 @@ use object_store::ObjectStore;
 
 use super::Shared;
 use super::index::{Index, Start};
-use super::object::{self, Frame, Object};
+use super::object::{self, Fault, Frame, Object};
 use crate::layout::{At, End, Header, SkipSet, Table};
 use crate::{Error, Info, Result};
 
@@ -992,7 +992,7 @@ async fn search<S: ObjectStore>(shared: &Shared<S>, index: &Mutex<Index>, pts: u
 		let object = match load(shared, index, start, &path, timed, false).await {
 			Ok(object) => object,
 			Err(Read::Missing) => return Search::Pruned,
-			Err(Read::Failed) => return Search::Failed,
+			Err(Read::Failed(_)) => return Search::Failed,
 		};
 		let index = index.lock().unwrap();
 		let table = &object.table;
@@ -1009,7 +1009,9 @@ async fn search<S: ObjectStore>(shared: &Shared<S>, index: &Mutex<Index>, pts: u
 
 enum Read {
 	Missing,
-	Failed,
+	/// The object can't be read, and what its groups are refused with: an error that says to ask
+	/// again while the store fails, or a final one for an object that never decodes.
+	Failed(moq_net::StreamError),
 }
 
 /// Read an indexed object's table, with every payload it can bring along when `whole`,
@@ -1025,17 +1027,18 @@ async fn load<S: ObjectStore>(
 	found(object::open(shared, index, path, start, timed, whole).await)
 }
 
-fn found<T>(read: Result<Option<T>>) -> std::result::Result<T, Read> {
+fn found<T>(read: std::result::Result<Option<T>, Fault>) -> std::result::Result<T, Read> {
 	match read {
 		Ok(Some(read)) => Ok(read),
 		Ok(None) => Err(Read::Missing),
-		Err(_) => Err(Read::Failed),
+		Err(Fault::Store(_)) => Err(Read::Failed(moq_net::StreamError::Internal)),
+		Err(Fault::Malformed(_)) => Err(Read::Failed(moq_net::StreamError::MalformedTrack)),
 	}
 }
 
 /// Answer `fill`'s `key` with group `sequence` from the objects holding it, drop the run of
-/// sequences around it that the archive does not hold, or refuse it for now when the store
-/// fails. The group is the key's own, or one below it containing a time start.
+/// sequences around it that the archive does not hold, or refuse it when the store fails or
+/// the object doesn't decode. The group is the key's own, or one below it containing a time start.
 ///
 /// Returns false when the archive has passed the group and has nothing to serve.
 async fn serve_group<S: ObjectStore>(
@@ -1097,8 +1100,8 @@ async fn serve_open<S: ObjectStore>(
 			fill.drop_groups(key..key + 1);
 			return true;
 		}
-		Either::Right((Err(Read::Failed), _)) => {
-			fill.refuse_groups(key..key + 1, moq_net::StreamError::Internal.into());
+		Either::Right((Err(Read::Failed(err)), _)) => {
+			fill.refuse_groups(key..key + 1, err.into());
 			return true;
 		}
 	};
@@ -1181,7 +1184,7 @@ async fn replay_open<S: ObjectStore>(
 			.await
 			.map_err(|read| match read {
 				Read::Missing => moq_net::Error::from(moq_net::StreamError::NotFound),
-				Read::Failed => moq_net::Error::from(moq_net::StreamError::Internal),
+				Read::Failed(err) => moq_net::Error::from(err),
 			})?;
 		if frames.len() == 0 {
 			return Err(moq_net::Error::from(moq_net::StreamError::NotFound).into());
@@ -1310,7 +1313,7 @@ async fn serve_stored<S: ObjectStore>(
 	// Past every group the index holds, which the recording may yet reach.
 	let ahead = after.is_none();
 
-	// What a failed read answers, `keys` once the store fails.
+	// What a failed read answers, `keys` once the object can't be read.
 	let failed = |read, keys| match read {
 		// Retention pruning the newest object says nothing of a group the recording has yet
 		// to reach.
@@ -1320,8 +1323,8 @@ async fn serve_stored<S: ObjectStore>(
 			true
 		}
 		// The store still lists it, so a later reader asks again.
-		Read::Failed => {
-			fill.refuse_groups(keys, moq_net::StreamError::Internal.into());
+		Read::Failed(err) => {
+			fill.refuse_groups(keys, err.into());
 			true
 		}
 	};
@@ -1552,7 +1555,7 @@ async fn serve_stored<S: ObjectStore>(
 }
 
 /// Answer the hole from `from` up to the object starting at `after`, above `lower`, which holds
-/// the group just below it, or refuse it for now when the store fails.
+/// the group just below it, or refuse it when that object can't be read.
 async fn hole_below<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
@@ -1580,11 +1583,8 @@ async fn hole_below<S: ObjectStore>(
 				Either::Right((Ok(object), _)) => Some(object),
 				// Pruned since it was listed, so nothing bounds the hole from above.
 				Either::Right((Err(Read::Missing), _)) => None,
-				Either::Right((Err(Read::Failed), _)) => {
-					fill.refuse_groups(
-						from.min(key)..after.0.max(key + 1),
-						moq_net::StreamError::Internal.into(),
-					);
+				Either::Right((Err(Read::Failed(err)), _)) => {
+					fill.refuse_groups(from.min(key)..after.0.max(key + 1), err.into());
 					return;
 				}
 			}

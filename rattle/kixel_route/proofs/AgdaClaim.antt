@@ -1,0 +1,1420 @@
+-- `Claim.agda` and `ClaimVectors.agda` of `rs/kixel-net/verify/route-algebra`, as `kixel-ai/rattle2`'s
+-- `just route-algebra` translated them. `Agda.antt` has what it uses.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌/◌
+from Rattle.kixel_route.crate.proofs.Agda use
+    Edge, Ordered, Path, any, bool, first_of_two, is_empty, is_on, keyed, leads_to, lex, list, mapped, nat, newest,
+    second_of_two, unit, zipped
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from RattleGenerated.Prelude use max
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub Who : Type 0
+Who = (ℕ × ℕ)
+
+abbrev pub Extra : Type 0
+Extra = (Who × ℕ)
+
+abbrev pub e₀ : Extra
+e₀ = ((0, 0), 0)
+
+abbrev pub Precedence : Type 0
+Precedence = (ℕ × (Option ℕ))
+
+pub record Valid : Type 0 where
+  pub lead : Precedence
+  pub draining : Bool
+  pub penalty : ℕ
+  pub cost : ℕ
+  pub marked : Bool
+  pub path : Path
+  pub extra : Extra
+
+abbrev pub route : Precedence → Bool → ℕ → ℕ → Bool → Path → Extra → Valid
+route v0 v1 v2 v3 v4 v5 v6 = record { lead = v0; draining = v1; penalty = v2; cost = v3; marked = v4; path = v5; extra = v6 }
+
+pub data Weight : Type 0 where
+  invalid : Weight
+  valid : Valid → Weight
+
+abbrev pub trivial : Weight
+trivial = (valid (route ((0, none)) false 0 0 false [] e₀))
+
+pub record Step : Type 0 where
+  pub up : Bool
+  pub cost : ℕ
+  pub penalty : ℕ
+  pub drains : Bool
+  pub marked-here : Bool
+  pub marked-there : Bool
+  pub adopts : Bool
+  pub lowered : ℕ
+  pub run : (Option ℕ)
+  pub top : Precedence
+  pub me : ℕ
+  pub giver : ℕ
+
+abbrev pub step : Bool → ℕ → ℕ → Bool → Bool → Bool → Bool → ℕ → ((Option ℕ)) → Precedence → ℕ → ℕ → Step
+step v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 = record { up = v0; cost = v1; penalty = v2; drains = v3; marked-here = v4; marked-there = v5; adopts = v6; lowered = v7; run = v8; top = v9; me = v10; giver = v11 }
+
+abbrev pub max-chain : ℕ
+max-chain = 32
+
+abbrev pub runs-key : ((Option ℕ) → (ℕ × ℕ))
+runs-key none = (0, 0)
+runs-key (some n) = (1, n)
+
+abbrev pub runs : (Ordered (Option ℕ))
+runs = (keyed runs-key (lex nat newest))
+
+abbrev pub OC : (Ordered Precedence)
+OC = (lex nat runs)
+
+abbrev pub first : ((Option ℕ) → ((Option ℕ) → (Option ℕ)))
+first none r = r
+first (some n) _ = (some n)
+
+abbrev pub rise : (Step → (Precedence → Precedence))
+rise f it2 = ((it2.0 + f.lowered), (first it2.1 f.run))
+
+abbrev pub refuses : (Step → (Edge → (Valid → Bool)))
+refuses f _ v = ((not f.up) || ((v.marked && f.marked-there) || ((f.adopts && (leb max-chain (length v.path))) || (not (OC.below (rise f v.lead) f.top)))))
+
+abbrev pub policy-refuses : (Step → (Edge → (Valid → Bool)))
+policy-refuses = refuses
+
+abbrev pub policy-rise : (Step → (Precedence → Precedence))
+policy-rise = rise
+
+abbrev pub policy-drains : (Step → Bool)
+policy-drains = (λ (it : Step). it.drains)
+
+abbrev pub policy-marks : (Step → (Edge → (Path → Bool)))
+policy-marks = (λ it3. (λ it4. (λ it5. false)))
+
+abbrev pub policy-penalty : (Step → ℕ)
+policy-penalty = (λ (it : Step). it.penalty)
+
+abbrev pub policy-cost : (Step → ℕ)
+policy-cost = (λ (it : Step). it.cost)
+
+abbrev pub policy-marked : (Step → Bool)
+policy-marked = (λ (it : Step). it.marked-here)
+
+abbrev pub tag : (Step → (Edge → (Valid → Extra)))
+tag f _ v = (cond f.adopts ((f.me, (cond (v.marked || f.marked-here) 1 0)), f.giver) ((first_of_two v.extra), 0))
+
+abbrev pub policy-tag : (Step → (Edge → (Valid → Extra)))
+policy-tag = tag
+
+abbrev pub extend : (Step → (Edge → (Weight → Weight)))
+extend f e invalid = invalid
+extend f it1 (valid v) = (cond (leads_to (it1.0, it1.1) v.path) (cond (is_on it1.0 v.path) invalid (cond (policy-refuses f (it1.0, it1.1) v) invalid (valid (route (policy-rise f v.lead) (v.draining || ((policy-drains f) || (policy-marks f (it1.0, it1.1) v.path))) (max (policy-penalty f) v.penalty) ((policy-cost f) + v.cost) (v.marked || (policy-marked f)) ((it1.0, it1.1) ∷ v.path) (policy-tag f (it1.0, it1.1) v))))) (cond (is_on it1.0 v.path) invalid invalid))
+
+abbrev pub key : (Valid → (Precedence × (Bool × (ℕ × (ℕ × (Bool × (Path × Extra)))))))
+key v = (v.lead, (v.draining, (v.penalty, (v.cost, (v.marked, (v.path, v.extra))))))
+
+abbrev pub OE : (Ordered Extra)
+OE = (lex (lex nat nat) nat)
+
+abbrev pub OT : (Ordered (Path × Extra))
+OT = (keyed (λ it7. (it7.1, it7.0)) (lex OE (list (lex nat nat))))
+
+abbrev pub OL : (Ordered (Path × Extra))
+OL = (keyed (λ it6. ((length (first_of_two it6)), it6)) (lex nat OT))
+
+abbrev pub OK : (Ordered (Precedence × (Bool × (ℕ × (ℕ × (Bool × (Path × Extra)))))))
+OK = (lex OC (lex bool (lex nat (lex nat (lex bool OL)))))
+
+abbrev pub OV : (Ordered Valid)
+OV = (keyed key OK)
+
+-- `_⊕_`
+abbrev pub least : Weight → Weight → Weight
+least invalid other = other
+least (valid one) invalid = valid one
+least (valid one) (valid other) = cond (OV.below one other) (valid one) (valid other)
+
+case-1 : (extend (step true 3 128 false false false true 0 none (0, (some 2)) 5 3) (5, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 2)) false 128 3 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 3)))
+case-1 = refl
+
+case-2 : (extend (step true 3 0 false false false false 0 none (1, (some 1)) 7 0) (7, 9) (valid (route (0, (some 1)) false 0 10 false ((9, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 5))))
+    ≡ (valid (route (0, (some 1)) false 0 13 false ((7, 9) ∷ ((9, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((9, 0), 0)))
+case-2 = refl
+
+case-3 : (extend (step true 1 255 false false false true 0 none (0, (some 2)) 9 8) (9, 4) (valid (route (0, (some 2)) true 0 0 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 8))))
+    ≡ (valid (route (0, (some 2)) true 255 1 false ((9, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 8)))
+case-3 = refl
+
+case-4 : (extend (step true 1 122 true false false true 0 none (0, (some 0)) 6 8) (6, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 0)) true 122 1 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 8)))
+case-4 = refl
+
+case-5 : (extend (step true 3 122 false true false true 1 none (0, (some 0)) 9 2) (9, 3) (valid (route (0, (some 0)) false 255 2 false ((3, 45) ∷ ((45, 32) ∷ ((32, 16) ∷ ((16, 62) ∷ ((62, 51) ∷ ((51, 35) ∷ ((35, 52) ∷ ((52, 24) ∷ ((24, 41) ∷ ((41, 11) ∷ ((11, 59) ∷ ((59, 49) ∷ ((49, 37) ∷ ((37, 4) ∷ ((4, 23) ∷ ((23, 6) ∷ ((6, 46) ∷ ((46, 12) ∷ ((12, 27) ∷ ((27, 33) ∷ ((33, 36) ∷ ((36, 10) ∷ ((10, 30) ∷ ((30, 31) ∷ ((31, 54) ∷ ((54, 22) ∷ ((22, 5) ∷ ((5, 18) ∷ ((18, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((3, 0), 6))))
+    ≡ invalid
+case-5 = refl
+
+case-6 : (extend (step true 2 0 false true false true 0 none (0, (some 2)) 7 8) (7, 5) (valid (route (0, (some 2)) true 127 15 true ((5, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((3, 1), 0))))
+    ≡ (valid (route (0, (some 2)) true 127 17 true ((7, 5) ∷ ((5, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((7, 1), 8)))
+case-6 = refl
+
+case-7 : (extend (step true 3 122 false false false true 0 none (0, (some 2)) 7 3) (7, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 2)) false 122 3 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 3)))
+case-7 = refl
+
+case-8 : (extend (step true 11 0 false false false false 0 none (2, (some 1)) 9 0) (9, 8) (valid (route (1, (some 1)) false 128 2 true ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 1), 4))))
+    ≡ (valid (route (1, (some 1)) false 128 13 true ((9, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((8, 1), 0)))
+case-8 = refl
+
+case-9 : (extend (step true 4 0 false false true true 0 none (1, (some 2)) 3 3) (3, 9) (valid (route (1, (some 2)) false 255 8 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 3))))
+    ≡ (valid (route (1, (some 2)) false 255 12 false ((3, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 3)))
+case-9 = refl
+
+case-10 : (extend (step true 2 122 false true false true 0 none (0, (some 2)) 10 8) (10, 9) (valid (route (0, (some 2)) false 0 5 false ((9, 3) ∷ ((3, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((9, 0), 3))))
+    ≡ (valid (route (0, (some 2)) false 122 7 true ((10, 9) ∷ ((9, 3) ∷ ((3, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))))) ((10, 1), 8)))
+case-10 = refl
+
+case-11 : (extend (step true 2 255 false false false true 0 none (0, (some 2)) 9 7) (9, 3) (valid (route (0, (some 1)) true 127 6 true ((3, 8) ∷ ((8, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ [])))) ((3, 1), 2))))
+    ≡ invalid
+case-11 = refl
+
+case-12 : (extend (step true 5 255 false false false false 0 none (0, (some 2)) 7 0) (7, 9) (valid (route (0, (some 2)) false 127 8 true ((9, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 4))))
+    ≡ (valid (route (0, (some 2)) false 255 13 true ((7, 9) ∷ ((9, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((9, 1), 0)))
+case-12 = refl
+
+case-13 : (extend (step true 8 128 false true false false 0 none (1, (some 1)) 5 0) (5, 3) (valid (route (1, (some 1)) true 127 1 false ((3, 44) ∷ ((44, 10) ∷ ((10, 9) ∷ ((9, 58) ∷ ((58, 34) ∷ ((34, 36) ∷ ((36, 49) ∷ ((49, 47) ∷ ((47, 61) ∷ ((61, 6) ∷ ((6, 26) ∷ ((26, 16) ∷ ((16, 43) ∷ ((43, 55) ∷ ((55, 23) ∷ ((23, 33) ∷ ((33, 50) ∷ ((50, 14) ∷ ((14, 19) ∷ ((19, 51) ∷ ((51, 45) ∷ ((45, 31) ∷ ((31, 35) ∷ ((35, 15) ∷ ((15, 52) ∷ ((52, 60) ∷ ((60, 39) ∷ ((39, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))) ((3, 0), 9))))
+    ≡ (valid (route (1, (some 1)) true 128 9 true ((5, 3) ∷ ((3, 44) ∷ ((44, 10) ∷ ((10, 9) ∷ ((9, 58) ∷ ((58, 34) ∷ ((34, 36) ∷ ((36, 49) ∷ ((49, 47) ∷ ((47, 61) ∷ ((61, 6) ∷ ((6, 26) ∷ ((26, 16) ∷ ((16, 43) ∷ ((43, 55) ∷ ((55, 23) ∷ ((23, 33) ∷ ((33, 50) ∷ ((50, 14) ∷ ((14, 19) ∷ ((19, 51) ∷ ((51, 45) ∷ ((45, 31) ∷ ((31, 35) ∷ ((35, 15) ∷ ((15, 52) ∷ ((52, 60) ∷ ((60, 39) ∷ ((39, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((3, 0), 0)))
+case-13 = refl
+
+case-14 : (extend (step true 4 128 false false false false 0 none (1, (some 2)) 3 0) (3, 10) (valid (route (0, (some 2)) false 255 1 true ((10, 5) ∷ ((5, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((10, 1), 7))))
+    ≡ (valid (route (0, (some 2)) false 255 5 true ((3, 10) ∷ ((10, 5) ∷ ((5, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))))) ((10, 1), 0)))
+case-14 = refl
+
+case-15 : (extend (step true 2 122 true false false true 0 none (0, (some 0)) 5 4) (5, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 0)) true 122 2 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 4)))
+case-15 = refl
+
+case-16 : (extend (step true 3 255 true true false true 0 none (1, (some 1)) 8 5) (8, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 1)) true 255 3 true ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 1), 5)))
+case-16 = refl
+
+case-17 : (extend (step true 1 0 false true false false 0 none (0, (some 2)) 3 0) (3, 6) (valid (route (0, (some 1)) false 122 5 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 7))))
+    ≡ invalid
+case-17 = refl
+
+case-18 : (extend (step true 4 127 false false false true 1 none (1, (some 0)) 6 9) (6, 4) (valid (route (0, (some 0)) true 255 19 false ((4, 7) ∷ ((7, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((7, 0), 0))))
+    ≡ (valid (route (1, (some 0)) true 255 23 false ((6, 4) ∷ ((4, 7) ∷ ((7, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))))) ((6, 0), 9)))
+case-18 = refl
+
+case-19 : (extend (step true 2 122 false false false false 0 none (1, (some 0)) 4 0) (4, 8) (valid (route (1, (some 0)) false 127 1 true ((8, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((8, 1), 1))))
+    ≡ (valid (route (1, (some 0)) false 127 3 true ((4, 8) ∷ ((8, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((8, 1), 0)))
+case-19 = refl
+
+case-20 : (extend (step true 1 122 true false false true 0 none (1, (some 0)) 3 9) (3, 4) (valid (route (1, (some 0)) false 255 11 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 1))))
+    ≡ (valid (route (1, (some 0)) true 255 12 false ((3, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 9)))
+case-20 = refl
+
+case-21 : (extend (step true 3 255 false false true true 0 none (1, (some 0)) 4 9) (4, 6) (valid (route (1, (some 0)) true 128 10 false ((6, 18) ∷ ((18, 7) ∷ ((7, 50) ∷ ((50, 52) ∷ ((52, 28) ∷ ((28, 5) ∷ ((5, 27) ∷ ((27, 49) ∷ ((49, 61) ∷ ((61, 45) ∷ ((45, 23) ∷ ((23, 21) ∷ ((21, 36) ∷ ((36, 31) ∷ ((31, 20) ∷ ((20, 8) ∷ ((8, 39) ∷ ((39, 34) ∷ ((34, 10) ∷ ((10, 32) ∷ ((32, 40) ∷ ((40, 42) ∷ ((42, 62) ∷ ((62, 47) ∷ ((47, 43) ∷ ((43, 59) ∷ ((59, 16) ∷ ((16, 41) ∷ ((41, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((6, 0), 7))))
+    ≡ (valid (route (1, (some 0)) true 255 13 false ((4, 6) ∷ ((6, 18) ∷ ((18, 7) ∷ ((7, 50) ∷ ((50, 52) ∷ ((52, 28) ∷ ((28, 5) ∷ ((5, 27) ∷ ((27, 49) ∷ ((49, 61) ∷ ((61, 45) ∷ ((45, 23) ∷ ((23, 21) ∷ ((21, 36) ∷ ((36, 31) ∷ ((31, 20) ∷ ((20, 8) ∷ ((8, 39) ∷ ((39, 34) ∷ ((34, 10) ∷ ((10, 32) ∷ ((32, 40) ∷ ((40, 42) ∷ ((42, 62) ∷ ((62, 47) ∷ ((47, 43) ∷ ((43, 59) ∷ ((59, 16) ∷ ((16, 41) ∷ ((41, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))))) ((4, 0), 9)))
+case-21 = refl
+
+case-22 : (extend (step true 6 0 false false false false 0 none (0, (some 2)) 9 0) (9, 7) (valid (route (0, (some 2)) false 128 2 true ((7, 10) ∷ ((10, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((7, 1), 8))))
+    ≡ (valid (route (0, (some 2)) false 128 8 true ((9, 7) ∷ ((7, 10) ∷ ((10, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))))) ((7, 1), 0)))
+case-22 = refl
+
+case-23 : (extend (step true 9 255 false false false false 0 none (1, (some 2)) 8 0) (8, 10) (valid (route (1, (some 2)) false 127 8 false ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 7))))
+    ≡ (valid (route (1, (some 2)) false 255 17 false ((8, 10) ∷ ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((10, 0), 0)))
+case-23 = refl
+
+case-24 : (extend (step true 4 0 false false false true 0 none (0, (some 1)) 10 5) (10, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 1)) false 0 4 false ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 0), 5)))
+case-24 = refl
+
+case-25 : (extend (step true 10 255 true false false false 0 none (0, (some 1)) 5 0) (5, 10) (valid (route (1, (some 1)) false 127 4 true ((10, 8) ∷ ((8, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((10, 1), 8))))
+    ≡ invalid
+case-25 = refl
+
+case-26 : (extend (step true 11 128 false false false false 0 none (1, (some 2)) 3 0) (3, 10) (valid (route (1, (some 2)) false 255 2 false ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 0), 6))))
+    ≡ (valid (route (1, (some 2)) false 255 13 false ((3, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 0)))
+case-26 = refl
+
+case-27 : (extend (step true 5 255 true false false false 0 none (0, (some 1)) 6 0) (6, 9) (valid (route (0, (some 1)) false 127 11 true ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 1), 7))))
+    ≡ (valid (route (0, (some 1)) true 255 16 true ((6, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 0)))
+case-27 = refl
+
+case-28 : (extend (step true 1 255 true false true true 0 none (0, (some 0)) 6 7) (6, 9) (valid (route (0, (some 0)) false 127 8 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 5))))
+    ≡ (valid (route (0, (some 0)) true 255 9 false ((6, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 7)))
+case-28 = refl
+
+case-29 : (extend (step true 11 122 false false false false 0 none (0, (some 1)) 8 0) (8, 6) (valid (route (0, (some 1)) false 0 0 false ((6, 7) ∷ ((7, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((6, 0), 2))))
+    ≡ (valid (route (0, (some 1)) false 122 11 false ((8, 6) ∷ ((6, 7) ∷ ((7, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))))) ((6, 0), 0)))
+case-29 = refl
+
+case-30 : (extend (step true 10 127 false false false false 0 none (2, (some 0)) 6 0) (6, 9) (valid (route (1, (some 0)) false 255 5 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 6))))
+    ≡ (valid (route (1, (some 0)) false 255 15 false ((6, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 0)))
+case-30 = refl
+
+case-31 : (extend (step true 2 0 false false false true 1 none (1, (some 1)) 10 4) (10, 5) (valid (route (1, (some 1)) true 127 6 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 1))))
+    ≡ invalid
+case-31 = refl
+
+case-32 : (extend (step true 1 127 false true false true 0 none (1, (some 2)) 8 6) (8, 5) (valid (route (0, (some 2)) false 255 12 false ((5, 4) ∷ ((4, 10) ∷ ((10, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))))) ((4, 0), 0))))
+    ≡ (valid (route (0, (some 2)) false 255 13 true ((8, 5) ∷ ((5, 4) ∷ ((4, 10) ∷ ((10, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))))) ((8, 1), 6)))
+case-32 = refl
+
+case-33 : (extend (step true 2 128 true false false false 0 none (0, (some 0)) 10 0) (10, 8) (valid (route (0, (some 0)) true 255 5 false ((8, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((8, 0), 8))))
+    ≡ (valid (route (0, (some 0)) true 255 7 false ((10, 8) ∷ ((8, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((8, 0), 0)))
+case-33 = refl
+
+case-34 : (extend (step true 3 122 true true false false 0 none (1, (some 2)) 8 0) (8, 6) (valid (route (1, (some 2)) false 128 4 false ((6, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 5))))
+    ≡ (valid (route (1, (some 2)) true 128 7 true ((8, 6) ∷ ((6, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((6, 0), 0)))
+case-34 = refl
+
+case-35 : (extend (step true 4 0 false true false true 0 none (0, (some 3)) 9 8) (9, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ invalid
+case-35 = refl
+
+case-36 : (extend (step true 4 127 false false false true 0 none (0, (some 1)) 8 9) (8, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 1)) false 127 4 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 9)))
+case-36 = refl
+
+case-37 : (extend (step true 2 0 true false false true 0 none (1, (some 2)) 4 7) (4, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 2)) true 0 2 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 7)))
+case-37 = refl
+
+case-38 : (extend (step true 2 128 false true true true 1 none (1, (some 2)) 4 1) (4, 10) (valid (route (0, (some 2)) true 128 11 false ((10, 9) ∷ ((9, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((9, 0), 0))))
+    ≡ (valid (route (1, (some 2)) true 128 13 true ((4, 10) ∷ ((10, 9) ∷ ((9, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))))) ((4, 1), 1)))
+case-38 = refl
+
+case-39 : (extend (step true 4 128 true false false false 0 none (0, (some 1)) 4 0) (4, 5) (valid (route (0, (some 1)) true 127 8 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 8))))
+    ≡ (valid (route (0, (some 1)) true 128 12 false ((4, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 0)))
+case-39 = refl
+
+case-40 : (extend (step true 3 0 false false false true 1 none (1, (some 1)) 10 2) (10, 8) (valid (route (0, (some 1)) true 255 11 false ((8, 9) ∷ ((9, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((9, 0), 0))))
+    ≡ (valid (route (1, (some 1)) true 255 14 false ((10, 8) ∷ ((8, 9) ∷ ((9, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))))) ((10, 0), 2)))
+case-40 = refl
+
+case-41 : (extend (step true 3 128 false true false false 0 none (1, (some 0)) 10 0) (10, 6) (valid (route (1, (some 0)) false 0 1 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 7))))
+    ≡ (valid (route (1, (some 0)) false 128 4 true ((10, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 0)))
+case-41 = refl
+
+case-42 : (extend (step true 3 128 false false false true 1 none (2, (some 2)) 5 2) (5, 4) (valid (route (1, (some 2)) false 0 14 false ((4, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 0))))
+    ≡ (valid (route (2, (some 2)) false 128 17 false ((5, 4) ∷ ((4, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((5, 0), 2)))
+case-42 = refl
+
+case-43 : (extend (step true 3 0 true false false true 0 none (0, (some 1)) 9 1) (9, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 1)) true 0 3 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 1)))
+case-43 = refl
+
+case-44 : (extend (step true 1 128 true true false true 0 none (1, (some 0)) 4 6) (4, 6) (valid (route (1, (some 0)) false 128 2 true ((6, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((5, 1), 0))))
+    ≡ (valid (route (1, (some 0)) true 128 3 true ((4, 6) ∷ ((6, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((4, 1), 6)))
+case-44 = refl
+
+case-45 : (extend (step true 4 128 false false false true 0 none (0, (some 0)) 6 7) (6, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 0)) false 128 4 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 7)))
+case-45 = refl
+
+case-46 : (extend (step true 3 0 false false false true 1 none (2, (some 1)) 4 1) (4, 9) (valid (route (1, (some 1)) false 128 9 false ((9, 5) ∷ ((5, 43) ∷ ((43, 50) ∷ ((50, 35) ∷ ((35, 61) ∷ ((61, 37) ∷ ((37, 49) ∷ ((49, 22) ∷ ((22, 46) ∷ ((46, 55) ∷ ((55, 39) ∷ ((39, 57) ∷ ((57, 26) ∷ ((26, 10) ∷ ((10, 41) ∷ ((41, 60) ∷ ((60, 30) ∷ ((30, 18) ∷ ((18, 31) ∷ ((31, 28) ∷ ((28, 25) ∷ ((25, 47) ∷ ((47, 16) ∷ ((16, 56) ∷ ((56, 11) ∷ ((11, 34) ∷ ((34, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))) ((5, 0), 0))))
+    ≡ (valid (route (2, (some 1)) false 128 12 false ((4, 9) ∷ ((9, 5) ∷ ((5, 43) ∷ ((43, 50) ∷ ((50, 35) ∷ ((35, 61) ∷ ((61, 37) ∷ ((37, 49) ∷ ((49, 22) ∷ ((22, 46) ∷ ((46, 55) ∷ ((55, 39) ∷ ((39, 57) ∷ ((57, 26) ∷ ((26, 10) ∷ ((10, 41) ∷ ((41, 60) ∷ ((60, 30) ∷ ((30, 18) ∷ ((18, 31) ∷ ((31, 28) ∷ ((28, 25) ∷ ((25, 47) ∷ ((47, 16) ∷ ((16, 56) ∷ ((56, 11) ∷ ((11, 34) ∷ ((34, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((4, 0), 1)))
+case-46 = refl
+
+case-47 : (extend (step true 8 122 false false false false 0 none (0, (some 0)) 3 0) (3, 8) (valid (route (1, (some 0)) false 128 9 true ((8, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((8, 1), 7))))
+    ≡ invalid
+case-47 = refl
+
+case-48 : (extend (step true 4 122 true false true true 0 none (2, (some 0)) 4 8) (4, 9) (valid (route (1, (some 0)) false 128 11 false ((9, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 0))))
+    ≡ (valid (route (1, (some 0)) true 128 15 false ((4, 9) ∷ ((9, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((4, 0), 8)))
+case-48 = refl
+
+case-49 : (extend (step true 4 127 false true false true 1 none (1, (some 1)) 5 6) (5, 10) (valid (route (0, (some 1)) false 0 10 false ((10, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 4))))
+    ≡ (valid (route (1, (some 1)) false 127 14 true ((5, 10) ∷ ((10, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((5, 1), 6)))
+case-49 = refl
+
+case-50 : (extend (step true 2 122 false false false false 0 none (0, (some 2)) 3 0) (3, 7) (valid (route (0, (some 2)) false 0 10 false ((7, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 2))))
+    ≡ (valid (route (0, (some 2)) false 122 12 false ((3, 7) ∷ ((7, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((7, 0), 0)))
+case-50 = refl
+
+case-51 : (extend (step true 2 127 false false false true 0 none (0, (some 3)) 10 3) (10, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ invalid
+case-51 = refl
+
+case-52 : (extend (step true 12 255 true false false false 0 none (0, (some 0)) 3 0) (3, 7) (valid (route (0, (some 0)) false 0 10 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 9))))
+    ≡ (valid (route (0, (some 0)) true 255 22 false ((3, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 0)))
+case-52 = refl
+
+case-53 : (extend (step true 1 122 true false false false 0 none (0, (some 0)) 9 0) (9, 4) (valid (route (1, (some 0)) true 128 1 false ((4, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 9))))
+    ≡ invalid
+case-53 = refl
+
+case-54 : (extend (step true 1 128 false false false true 1 none (0, (some 2)) 3 7) (3, 10) (valid (route (0, (some 2)) false 255 19 false ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 0))))
+    ≡ invalid
+case-54 = refl
+
+case-55 : (extend (step true 7 127 true false false false 0 none (1, (some 2)) 4 0) (4, 10) (valid (route (1, (some 2)) false 122 11 false ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 0), 3))))
+    ≡ (valid (route (1, (some 2)) true 127 18 false ((4, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 0)))
+case-55 = refl
+
+case-56 : (extend (step true 1 122 true false true true 0 none (0, (some 1)) 8 1) (8, 10) (valid (route (0, (some 1)) true 127 6 false ((10, 45) ∷ ((45, 56) ∷ ((56, 23) ∷ ((23, 38) ∷ ((38, 33) ∷ ((33, 54) ∷ ((54, 36) ∷ ((36, 49) ∷ ((49, 28) ∷ ((28, 12) ∷ ((12, 60) ∷ ((60, 14) ∷ ((14, 11) ∷ ((11, 53) ∷ ((53, 5) ∷ ((5, 48) ∷ ((48, 57) ∷ ((57, 47) ∷ ((47, 24) ∷ ((24, 20) ∷ ((20, 55) ∷ ((55, 13) ∷ ((13, 30) ∷ ((30, 15) ∷ ((15, 27) ∷ ((27, 58) ∷ ((58, 44) ∷ ((44, 31) ∷ ((31, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((10, 0), 9))))
+    ≡ (valid (route (0, (some 1)) true 127 7 false ((8, 10) ∷ ((10, 45) ∷ ((45, 56) ∷ ((56, 23) ∷ ((23, 38) ∷ ((38, 33) ∷ ((33, 54) ∷ ((54, 36) ∷ ((36, 49) ∷ ((49, 28) ∷ ((28, 12) ∷ ((12, 60) ∷ ((60, 14) ∷ ((14, 11) ∷ ((11, 53) ∷ ((53, 5) ∷ ((5, 48) ∷ ((48, 57) ∷ ((57, 47) ∷ ((47, 24) ∷ ((24, 20) ∷ ((20, 55) ∷ ((55, 13) ∷ ((13, 30) ∷ ((30, 15) ∷ ((15, 27) ∷ ((27, 58) ∷ ((58, 44) ∷ ((44, 31) ∷ ((31, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))))) ((8, 0), 1)))
+case-56 = refl
+
+case-57 : (extend (step true 5 127 false false false false 0 none (1, (some 0)) 5 0) (5, 6) (valid (route (1, (some 0)) false 122 11 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 1))))
+    ≡ (valid (route (1, (some 0)) false 127 16 false ((5, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 0)))
+case-57 = refl
+
+case-58 : (extend (step true 11 122 false true false false 0 none (1, (some 1)) 4 0) (4, 7) (valid (route (1, (some 1)) false 127 4 false ((7, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 1))))
+    ≡ (valid (route (1, (some 1)) false 127 15 true ((4, 7) ∷ ((7, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((7, 0), 0)))
+case-58 = refl
+
+case-59 : (extend (step true 4 122 false false false true 0 none (0, (some 0)) 9 5) (9, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 0)) false 122 4 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 5)))
+case-59 = refl
+
+case-60 : (extend (step true 2 127 true true false true 0 none (1, (some 0)) 6 6) (6, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 0)) true 127 2 true ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 1), 6)))
+case-60 = refl
+
+case-61 : (extend (step true 1 0 true true true true 1 none (2, (some 0)) 6 7) (6, 4) (valid (route (1, (some 0)) false 122 7 false ((4, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 3))))
+    ≡ (valid (route (2, (some 0)) true 122 8 true ((6, 4) ∷ ((4, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((6, 1), 7)))
+case-61 = refl
+
+case-62 : (extend (step true 4 0 false false false true 0 none (0, (some 0)) 6 2) (6, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 0)) false 0 4 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 2)))
+case-62 = refl
+
+case-63 : (extend (step true 4 128 false false false false 0 none (0, (some 1)) 4 0) (4, 3) (valid (route (0, (some 1)) false 127 6 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 5))))
+    ≡ (valid (route (0, (some 1)) false 128 10 false ((4, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 0)))
+case-63 = refl
+
+case-64 : (extend (step true 7 127 false true false false 0 none (1, (some 0)) 3 0) (3, 8) (valid (route (1, (some 0)) false 128 0 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 6))))
+    ≡ (valid (route (1, (some 0)) false 128 7 true ((3, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((8, 0), 0)))
+case-64 = refl
+
+case-65 : (extend (step true 2 0 false false true true 0 none (1, (some 1)) 5 9) (5, 7) (valid (route (0, (some 0)) true 255 13 true ((7, 10) ∷ ((10, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((10, 1), 0))))
+    ≡ invalid
+case-65 = refl
+
+case-66 : (extend (step true 4 255 false false false true 1 none (1, (some 1)) 10 6) (10, 7) (valid (route (0, (some 1)) false 122 6 true ((7, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((7, 1), 6))))
+    ≡ (valid (route (1, (some 1)) false 255 10 true ((10, 7) ∷ ((7, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((10, 1), 6)))
+case-66 = refl
+
+case-67 : (extend (step true 12 122 false false false false 0 none (1, (some 2)) 3 0) (3, 7) (valid (route (1, (some 2)) true 0 0 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 7))))
+    ≡ (valid (route (1, (some 2)) true 122 12 false ((3, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 0)))
+case-67 = refl
+
+case-68 : (extend (step true 6 255 false false false false 0 none (1, (some 0)) 5 0) (5, 9) (valid (route (1, (some 0)) true 0 4 false ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 6))))
+    ≡ (valid (route (1, (some 0)) true 255 10 false ((5, 9) ∷ ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((9, 0), 0)))
+case-68 = refl
+
+case-69 : (extend (step true 10 255 false false false false 0 none (0, (some 0)) 8 0) (8, 3) (valid (route (1, (some 0)) false 122 5 false ((3, 9) ∷ ((9, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((3, 0), 6))))
+    ≡ invalid
+case-69 = refl
+
+case-70 : (extend (step true 2 128 false false false false 0 none (1, (some 2)) 3 0) (3, 6) (valid (route (1, (some 2)) false 128 0 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 1))))
+    ≡ (valid (route (1, (some 2)) false 128 2 false ((3, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 0)))
+case-70 = refl
+
+case-71 : (extend (step true 1 128 false true true true 0 none (0, (some 2)) 6 2) (6, 7) (valid (route (0, (some 1)) true 0 4 false ((7, 9) ∷ ((9, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((7, 0), 1))))
+    ≡ invalid
+case-71 = refl
+
+case-72 : (extend (step true 11 128 true false false false 0 none (1, (some 2)) 5 0) (5, 6) (valid (route (0, (some 2)) false 127 6 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 5))))
+    ≡ (valid (route (0, (some 2)) true 128 17 false ((5, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 0)))
+case-72 = refl
+
+case-73 : (extend (step true 3 128 false false false true 0 none (0, (some 1)) 9 7) (9, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ invalid
+case-73 = refl
+
+case-74 : (extend (step true 2 122 false false false true 0 none (1, (some 2)) 10 1) (10, 9) (valid (route (1, (some 2)) true 122 11 false ((9, 4) ∷ ((4, 25) ∷ ((25, 26) ∷ ((26, 44) ∷ ((44, 38) ∷ ((38, 31) ∷ ((31, 14) ∷ ((14, 39) ∷ ((39, 49) ∷ ((49, 60) ∷ ((60, 52) ∷ ((52, 24) ∷ ((24, 15) ∷ ((15, 54) ∷ ((54, 17) ∷ ((17, 18) ∷ ((18, 33) ∷ ((33, 41) ∷ ((41, 45) ∷ ((45, 50) ∷ ((50, 37) ∷ ((37, 6) ∷ ((6, 46) ∷ ((46, 21) ∷ ((21, 3) ∷ ((3, 61) ∷ ((61, 62) ∷ ((62, 43) ∷ ((43, 29) ∷ ((29, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))))) ((4, 0), 0))))
+    ≡ (valid (route (1, (some 2)) true 122 13 false ((10, 9) ∷ ((9, 4) ∷ ((4, 25) ∷ ((25, 26) ∷ ((26, 44) ∷ ((44, 38) ∷ ((38, 31) ∷ ((31, 14) ∷ ((14, 39) ∷ ((39, 49) ∷ ((49, 60) ∷ ((60, 52) ∷ ((52, 24) ∷ ((24, 15) ∷ ((15, 54) ∷ ((54, 17) ∷ ((17, 18) ∷ ((18, 33) ∷ ((33, 41) ∷ ((41, 45) ∷ ((45, 50) ∷ ((50, 37) ∷ ((37, 6) ∷ ((6, 46) ∷ ((46, 21) ∷ ((21, 3) ∷ ((3, 61) ∷ ((61, 62) ∷ ((62, 43) ∷ ((43, 29) ∷ ((29, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))))) ((10, 0), 1)))
+case-74 = refl
+
+case-75 : (extend (step true 4 0 false false false true 0 none (2, (some 0)) 6 3) (6, 10) (valid (route (1, (some 0)) true 128 5 true ((10, 9) ∷ ((9, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((9, 1), 0))))
+    ≡ (valid (route (1, (some 0)) true 128 9 true ((6, 10) ∷ ((10, 9) ∷ ((9, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))))) ((6, 1), 3)))
+case-75 = refl
+
+case-76 : (extend (step true 5 128 false true false false 0 none (0, (some 2)) 8 0) (8, 9) (valid (route (0, (some 2)) false 255 2 false ((9, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 3))))
+    ≡ (valid (route (0, (some 2)) false 255 7 true ((8, 9) ∷ ((9, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ [])))) ((9, 0), 0)))
+case-76 = refl
+
+case-77 : (extend (step true 3 0 true true false true 1 none (2, (some 2)) 3 2) (3, 4) (valid (route (0, (some 2)) true 122 11 true ((4, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((4, 1), 1))))
+    ≡ (valid (route (1, (some 2)) true 122 14 true ((3, 4) ∷ ((4, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((3, 1), 2)))
+case-77 = refl
+
+case-78 : (extend (step true 3 0 false false false false 0 none (1, (some 1)) 7 0) (7, 5) (valid (route (1, (some 1)) true 0 2 false ((5, 61) ∷ ((61, 37) ∷ ((37, 50) ∷ ((50, 30) ∷ ((30, 49) ∷ ((49, 20) ∷ ((20, 41) ∷ ((41, 60) ∷ ((60, 29) ∷ ((29, 54) ∷ ((54, 38) ∷ ((38, 57) ∷ ((57, 15) ∷ ((15, 51) ∷ ((51, 32) ∷ ((32, 12) ∷ ((12, 58) ∷ ((58, 45) ∷ ((45, 6) ∷ ((6, 16) ∷ ((16, 4) ∷ ((4, 59) ∷ ((59, 48) ∷ ((48, 23) ∷ ((23, 22) ∷ ((22, 17) ∷ ((17, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))) ((5, 0), 2))))
+    ≡ (valid (route (1, (some 1)) true 0 5 false ((7, 5) ∷ ((5, 61) ∷ ((61, 37) ∷ ((37, 50) ∷ ((50, 30) ∷ ((30, 49) ∷ ((49, 20) ∷ ((20, 41) ∷ ((41, 60) ∷ ((60, 29) ∷ ((29, 54) ∷ ((54, 38) ∷ ((38, 57) ∷ ((57, 15) ∷ ((15, 51) ∷ ((51, 32) ∷ ((32, 12) ∷ ((12, 58) ∷ ((58, 45) ∷ ((45, 6) ∷ ((6, 16) ∷ ((16, 4) ∷ ((4, 59) ∷ ((59, 48) ∷ ((48, 23) ∷ ((23, 22) ∷ ((22, 17) ∷ ((17, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))) ((5, 0), 0)))
+case-78 = refl
+
+case-79 : (extend (step true 4 122 true false true true 0 none (1, (some 1)) 9 2) (9, 5) (valid (route (1, (some 1)) false 122 11 false ((5, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 3))))
+    ≡ (valid (route (1, (some 1)) true 122 15 false ((9, 5) ∷ ((5, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((9, 0), 2)))
+case-79 = refl
+
+case-80 : (extend (step true 3 128 false false false true 0 none (0, (some 1)) 8 7) (8, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ invalid
+case-80 = refl
+
+case-81 : (extend (step true 2 127 false true false true 0 none (0, (some 2)) 6 1) (6, 7) (valid (route (1, (some 0)) false 128 13 false ((7, 9) ∷ ((9, 5) ∷ ((5, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))))) ((9, 0), 0))))
+    ≡ invalid
+case-81 = refl
+
+case-82 : (extend (step true 6 128 false true false false 0 none (1, (some 2)) 5 0) (5, 7) (valid (route (1, (some 2)) true 255 7 false ((7, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 2))))
+    ≡ (valid (route (1, (some 2)) true 255 13 true ((5, 7) ∷ ((7, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((7, 0), 0)))
+case-82 = refl
+
+case-83 : (extend (step true 4 128 true true true true 1 none (1, (some 0)) 6 5) (6, 9) (valid (route (1, (some 0)) true 255 13 true ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 0))))
+    ≡ invalid
+case-83 = refl
+
+case-84 : (extend (step true 3 127 true true false true 0 none (0, (some 2)) 4 1) (4, 10) (valid (route (1, (some 2)) false 127 1 false ((10, 24) ∷ ((24, 46) ∷ ((46, 20) ∷ ((20, 5) ∷ ((5, 54) ∷ ((54, 28) ∷ ((28, 45) ∷ ((45, 9) ∷ ((9, 51) ∷ ((51, 12) ∷ ((12, 11) ∷ ((11, 35) ∷ ((35, 61) ∷ ((61, 26) ∷ ((26, 49) ∷ ((49, 27) ∷ ((27, 8) ∷ ((8, 50) ∷ ((50, 19) ∷ ((19, 21) ∷ ((21, 22) ∷ ((22, 36) ∷ ((36, 30) ∷ ((30, 56) ∷ ((56, 17) ∷ ((17, 52) ∷ ((52, 55) ∷ ((55, 39) ∷ ((39, 29) ∷ ((29, 42) ∷ ((42, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))))) ((10, 0), 8))))
+    ≡ invalid
+case-84 = refl
+
+case-85 : (extend (step true 4 255 false false false true 1 none (0, (some 2)) 9 6) (9, 3) (valid (route (0, (some 2)) true 122 7 false ((3, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 2))))
+    ≡ invalid
+case-85 = refl
+
+case-86 : (extend (step true 11 127 false true false false 0 none (1, (some 1)) 7 0) (7, 3) (valid (route (1, (some 1)) false 0 0 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 8))))
+    ≡ (valid (route (1, (some 1)) false 127 11 true ((7, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 0)))
+case-86 = refl
+
+case-87 : (extend (step true 4 122 false false false true 0 none (0, (some 0)) 7 3) (7, 10) (valid (route (0, (some 0)) false 127 2 false ((10, 9) ∷ ((9, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ [])))) ((10, 0), 3))))
+    ≡ (valid (route (0, (some 0)) false 127 6 false ((7, 10) ∷ ((10, 9) ∷ ((9, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))))) ((7, 0), 3)))
+case-87 = refl
+
+case-88 : (extend (step true 7 127 false true false false 0 none (0, (some 2)) 6 0) (6, 7) (valid (route (0, (some 2)) true 255 7 false ((7, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 8))))
+    ≡ (valid (route (0, (some 2)) true 255 14 true ((6, 7) ∷ ((7, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((7, 0), 0)))
+case-88 = refl
+
+case-89 : (extend (step true 1 128 false false true true 1 none (0, (some 2)) 8 3) (8, 9) (valid (route (1, (some 0)) true 255 12 true ((9, 7) ∷ ((7, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((7, 1), 0))))
+    ≡ invalid
+case-89 = refl
+
+case-90 : (extend (step true 11 122 false true false false 0 none (1, (some 1)) 6 0) (6, 8) (valid (route (1, (some 1)) true 0 10 true ((8, 30) ∷ ((30, 3) ∷ ((3, 38) ∷ ((38, 9) ∷ ((9, 54) ∷ ((54, 32) ∷ ((32, 21) ∷ ((21, 39) ∷ ((39, 56) ∷ ((56, 36) ∷ ((36, 53) ∷ ((53, 49) ∷ ((49, 27) ∷ ((27, 50) ∷ ((50, 43) ∷ ((43, 62) ∷ ((62, 45) ∷ ((45, 20) ∷ ((20, 24) ∷ ((24, 33) ∷ ((33, 47) ∷ ((47, 40) ∷ ((40, 29) ∷ ((29, 35) ∷ ((35, 25) ∷ ((25, 5) ∷ ((5, 31) ∷ ((31, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))) ((8, 1), 2))))
+    ≡ (valid (route (1, (some 1)) true 122 21 true ((6, 8) ∷ ((8, 30) ∷ ((30, 3) ∷ ((3, 38) ∷ ((38, 9) ∷ ((9, 54) ∷ ((54, 32) ∷ ((32, 21) ∷ ((21, 39) ∷ ((39, 56) ∷ ((56, 36) ∷ ((36, 53) ∷ ((53, 49) ∷ ((49, 27) ∷ ((27, 50) ∷ ((50, 43) ∷ ((43, 62) ∷ ((62, 45) ∷ ((45, 20) ∷ ((20, 24) ∷ ((24, 33) ∷ ((33, 47) ∷ ((47, 40) ∷ ((40, 29) ∷ ((29, 35) ∷ ((35, 25) ∷ ((25, 5) ∷ ((5, 31) ∷ ((31, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((8, 1), 0)))
+case-90 = refl
+
+case-91 : (extend (step true 7 255 false false false false 0 none (0, (some 0)) 4 0) (4, 6) (valid (route (0, (some 0)) true 255 11 false ((6, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 4))))
+    ≡ (valid (route (0, (some 0)) true 255 18 false ((4, 6) ∷ ((6, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((6, 0), 0)))
+case-91 = refl
+
+case-92 : (extend (step true 3 127 true false false true 0 none (1, (some 0)) 5 1) (5, 10) (valid (route (1, (some 0)) false 127 9 true ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 0))))
+    ≡ (valid (route (1, (some 0)) true 127 12 true ((5, 10) ∷ ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((5, 1), 1)))
+case-92 = refl
+
+case-93 : (extend (step true 2 127 false false false false 0 none (0, (some 0)) 8 0) (8, 7) (valid (route (0, (some 0)) false 0 5 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 1))))
+    ≡ (valid (route (0, (some 0)) false 127 7 false ((8, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 0)))
+case-93 = refl
+
+case-94 : (extend (step true 1 0 false true false true 0 none (0, (some 2)) 8 3) (8, 9) (valid (route (0, (some 2)) false 122 1 false ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 9))))
+    ≡ (valid (route (0, (some 2)) false 122 2 true ((8, 9) ∷ ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((8, 1), 3)))
+case-94 = refl
+
+case-95 : (extend (step true 12 255 false false false false 0 none (0, (some 1)) 7 0) (7, 5) (valid (route (0, (some 1)) true 0 7 true ((5, 8) ∷ ((8, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((5, 1), 2))))
+    ≡ (valid (route (0, (some 1)) true 255 19 true ((7, 5) ∷ ((5, 8) ∷ ((8, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))))) ((5, 1), 0)))
+case-95 = refl
+
+case-96 : (extend (step true 1 127 false false false false 0 none (0, (some 0)) 9 0) (9, 5) (valid (route (0, (some 0)) true 128 1 true ((5, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((5, 1), 2))))
+    ≡ (valid (route (0, (some 0)) true 128 2 true ((9, 5) ∷ ((5, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((5, 1), 0)))
+case-96 = refl
+
+case-97 : (extend (step true 10 128 false true false false 0 none (1, (some 0)) 7 0) (7, 3) (valid (route (1, (some 0)) false 128 9 true ((3, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((3, 1), 3))))
+    ≡ (valid (route (1, (some 0)) false 128 19 true ((7, 3) ∷ ((3, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ [])))) ((3, 1), 0)))
+case-97 = refl
+
+case-98 : (extend (step true 1 128 false true false true 0 none (0, (some 0)) 4 4) (4, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 0)) false 128 1 true ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 1), 4)))
+case-98 = refl
+
+case-99 : (extend (step true 4 127 false false false false 0 none (0, (some 1)) 5 0) (5, 8) (valid (route (0, (some 0)) false 127 1 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 9))))
+    ≡ invalid
+case-99 = refl
+
+case-100 : (extend (step true 10 128 true false false false 0 none (1, (some 1)) 5 0) (5, 4) (valid (route (1, (some 1)) false 0 3 false ((4, 59) ∷ ((59, 43) ∷ ((43, 25) ∷ ((25, 55) ∷ ((55, 41) ∷ ((41, 22) ∷ ((22, 10) ∷ ((10, 58) ∷ ((58, 30) ∷ ((30, 23) ∷ ((23, 12) ∷ ((12, 9) ∷ ((9, 35) ∷ ((35, 49) ∷ ((49, 36) ∷ ((36, 60) ∷ ((60, 47) ∷ ((47, 39) ∷ ((39, 21) ∷ ((21, 33) ∷ ((33, 46) ∷ ((46, 6) ∷ ((6, 32) ∷ ((32, 20) ∷ ((20, 53) ∷ ((53, 18) ∷ ((18, 8) ∷ ((8, 37) ∷ ((37, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((4, 0), 3))))
+    ≡ (valid (route (1, (some 1)) true 128 13 false ((5, 4) ∷ ((4, 59) ∷ ((59, 43) ∷ ((43, 25) ∷ ((25, 55) ∷ ((55, 41) ∷ ((41, 22) ∷ ((22, 10) ∷ ((10, 58) ∷ ((58, 30) ∷ ((30, 23) ∷ ((23, 12) ∷ ((12, 9) ∷ ((9, 35) ∷ ((35, 49) ∷ ((49, 36) ∷ ((36, 60) ∷ ((60, 47) ∷ ((47, 39) ∷ ((39, 21) ∷ ((21, 33) ∷ ((33, 46) ∷ ((46, 6) ∷ ((6, 32) ∷ ((32, 20) ∷ ((20, 53) ∷ ((53, 18) ∷ ((18, 8) ∷ ((8, 37) ∷ ((37, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))))) ((4, 0), 0)))
+case-100 = refl
+
+case-101 : (extend (step true 3 0 false false false false 0 none (0, (some 0)) 5 0) (5, 8) (valid (route (1, (some 0)) false 0 9 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 5))))
+    ≡ invalid
+case-101 = refl
+
+case-102 : (extend (step true 7 127 true true false false 0 none (1, (some 2)) 9 0) (9, 10) (valid (route (1, (some 2)) false 0 3 false ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 0), 7))))
+    ≡ (valid (route (1, (some 2)) true 127 10 true ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 0)))
+case-102 = refl
+
+case-103 : (extend (step true 6 128 false false false false 0 none (1, (some 2)) 7 0) (7, 5) (valid (route (1, (some 2)) false 128 10 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 7))))
+    ≡ (valid (route (1, (some 2)) false 128 16 false ((7, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 0)))
+case-103 = refl
+
+case-104 : (extend (step true 4 128 false false false true 0 none (1, (some 1)) 9 8) (9, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 1)) false 128 4 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 8)))
+case-104 = refl
+
+case-105 : (extend (step true 3 0 true false true true 0 none (0, (some 2)) 7 8) (7, 9) (valid (route (0, (some 2)) true 128 0 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 1))))
+    ≡ (valid (route (0, (some 2)) true 128 3 false ((7, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 8)))
+case-105 = refl
+
+case-106 : (extend (step true 7 128 true false false false 0 none (1, (some 0)) 3 0) (3, 7) (valid (route (1, (some 0)) true 128 0 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 3))))
+    ≡ (valid (route (1, (some 0)) true 128 7 false ((3, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 0)))
+case-106 = refl
+
+case-107 : (extend (step true 1 127 false false false true 0 none (0, (some 0)) 6 4) (6, 4) (valid (route (0, (some 0)) false 122 4 false ((4, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 5))))
+    ≡ (valid (route (0, (some 0)) false 127 5 false ((6, 4) ∷ ((4, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((6, 0), 4)))
+case-107 = refl
+
+case-108 : (extend (step true 4 127 true false false true 1 none (1, (some 1)) 9 2) (9, 5) (valid (route (0, (some 1)) false 255 3 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 1))))
+    ≡ (valid (route (1, (some 1)) true 255 7 false ((9, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 2)))
+case-108 = refl
+
+case-109 : (extend (step true 6 255 false false false false 0 none (0, (some 2)) 6 0) (6, 3) (valid (route (0, (some 2)) false 0 8 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 9))))
+    ≡ (valid (route (0, (some 2)) false 255 14 false ((6, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 0)))
+case-109 = refl
+
+case-110 : (extend (step true 1 255 false false false true 0 none (1, (some 2)) 6 2) (6, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 2)) false 255 1 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 2)))
+case-110 = refl
+
+case-111 : (extend (step true 2 255 false true false true 0 none (0, (some 1)) 6 4) (6, 9) (valid (route (0, (some 1)) false 127 6 true ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 8))))
+    ≡ (valid (route (0, (some 1)) false 255 8 true ((6, 9) ∷ ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((6, 1), 4)))
+case-111 = refl
+
+case-112 : (extend (step true 6 255 false false false false 0 none (1, (some 2)) 5 0) (5, 3) (valid (route (1, (some 2)) false 0 3 false ((3, 9) ∷ ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((3, 0), 1))))
+    ≡ (valid (route (1, (some 2)) false 255 9 false ((5, 3) ∷ ((3, 9) ∷ ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))))) ((3, 0), 0)))
+case-112 = refl
+
+case-113 : (extend (step true 3 122 true false false true 0 none (2, (some 0)) 5 9) (5, 7) (valid (route (1, (some 0)) false 255 10 true ((7, 8) ∷ ((8, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((8, 0), 0))))
+    ≡ (valid (route (1, (some 0)) true 255 13 true ((5, 7) ∷ ((7, 8) ∷ ((8, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))))) ((5, 1), 9)))
+case-113 = refl
+
+case-114 : (extend (step true 5 128 false false false false 0 none (1, (some 2)) 5 0) (5, 6) (valid (route (1, (some 2)) false 127 5 true ((6, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 9))))
+    ≡ (valid (route (1, (some 2)) false 128 10 true ((5, 6) ∷ ((6, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((6, 1), 0)))
+case-114 = refl
+
+case-115 : (extend (step true 1 127 false false false false 0 none (0, (some 0)) 5 0) (5, 3) (valid (route (0, (some 0)) true 128 6 true ((3, 22) ∷ ((22, 61) ∷ ((61, 9) ∷ ((9, 26) ∷ ((26, 8) ∷ ((8, 54) ∷ ((54, 43) ∷ ((43, 45) ∷ ((45, 4) ∷ ((4, 31) ∷ ((31, 60) ∷ ((60, 11) ∷ ((11, 46) ∷ ((46, 20) ∷ ((20, 59) ∷ ((59, 39) ∷ ((39, 34) ∷ ((34, 36) ∷ ((36, 53) ∷ ((53, 62) ∷ ((62, 44) ∷ ((44, 18) ∷ ((18, 51) ∷ ((51, 30) ∷ ((30, 55) ∷ ((55, 35) ∷ ((35, 13) ∷ ((13, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))) ((3, 1), 9))))
+    ≡ (valid (route (0, (some 0)) true 128 7 true ((5, 3) ∷ ((3, 22) ∷ ((22, 61) ∷ ((61, 9) ∷ ((9, 26) ∷ ((26, 8) ∷ ((8, 54) ∷ ((54, 43) ∷ ((43, 45) ∷ ((45, 4) ∷ ((4, 31) ∷ ((31, 60) ∷ ((60, 11) ∷ ((11, 46) ∷ ((46, 20) ∷ ((20, 59) ∷ ((59, 39) ∷ ((39, 34) ∷ ((34, 36) ∷ ((36, 53) ∷ ((53, 62) ∷ ((62, 44) ∷ ((44, 18) ∷ ((18, 51) ∷ ((51, 30) ∷ ((30, 55) ∷ ((55, 35) ∷ ((35, 13) ∷ ((13, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((3, 1), 0)))
+case-115 = refl
+
+case-116 : (extend (step true 3 127 false false true true 0 none (0, (some 1)) 7 4) (7, 10) (valid (route (0, (some 1)) true 128 11 true ((10, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((10, 1), 1))))
+    ≡ invalid
+case-116 = refl
+
+case-117 : (extend (step true 10 255 false true false false 0 none (0, (some 1)) 9 0) (9, 8) (valid (route (0, (some 0)) false 127 1 true ((8, 10) ∷ ((10, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((8, 1), 3))))
+    ≡ invalid
+case-117 = refl
+
+case-118 : (extend (step true 2 122 false true false true 0 none (1, (some 1)) 3 4) (3, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 1)) false 122 2 true ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 1), 4)))
+case-118 = refl
+
+case-119 : (extend (step true 2 128 false false false true 0 none (1, (some 0)) 10 1) (10, 5) (valid (route (1, (some 0)) false 122 7 false ((5, 8) ∷ ((8, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((5, 0), 9))))
+    ≡ (valid (route (1, (some 0)) false 128 9 false ((10, 5) ∷ ((5, 8) ∷ ((8, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))))) ((10, 0), 1)))
+case-119 = refl
+
+case-120 : (extend (step true 3 122 false false false true 0 none (1, (some 2)) 9 9) (9, 7) (valid (route (1, (some 2)) true 122 9 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 8))))
+    ≡ (valid (route (1, (some 2)) true 122 12 false ((9, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 9)))
+case-120 = refl
+
+case-121 : (extend (step true 3 127 false true false false 0 none (1, (some 2)) 6 0) (6, 5) (valid (route (1, (some 2)) false 128 10 false ((5, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 9))))
+    ≡ (valid (route (1, (some 2)) false 128 13 true ((6, 5) ∷ ((5, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((5, 0), 0)))
+case-121 = refl
+
+case-122 : (extend (step true 4 128 false false false true 1 none (1, (some 2)) 9 5) (9, 8) (valid (route (0, (some 2)) true 122 8 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 3))))
+    ≡ (valid (route (1, (some 2)) true 128 12 false ((9, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 5)))
+case-122 = refl
+
+case-123 : (extend (step true 2 0 false true true true 1 none (1, (some 1)) 4 2) (4, 7) (valid (route (0, (some 2)) false 255 8 true ((7, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((7, 1), 4))))
+    ≡ invalid
+case-123 = refl
+
+case-124 : (extend (step true 1 127 false false false true 0 none (0, (some 2)) 5 2) (5, 3) (valid (route (0, (some 1)) false 122 10 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 1))))
+    ≡ invalid
+case-124 = refl
+
+case-125 : (extend (step true 4 255 true true true true 1 none (1, (some 0)) 3 3) (3, 10) (valid (route (0, (some 0)) true 128 12 false ((10, 5) ∷ ((5, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((5, 0), 0))))
+    ≡ (valid (route (1, (some 0)) true 255 16 true ((3, 10) ∷ ((10, 5) ∷ ((5, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))))) ((3, 1), 3)))
+case-125 = refl
+
+case-126 : (extend (step true 11 122 false true false false 0 none (0, (some 2)) 10 0) (10, 3) (valid (route (0, (some 2)) false 0 8 true ((3, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((3, 1), 9))))
+    ≡ (valid (route (0, (some 2)) false 122 19 true ((10, 3) ∷ ((3, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((3, 1), 0)))
+case-126 = refl
+
+case-127 : (extend (step true 2 128 true true false true 0 none (0, (some 1)) 3 4) (3, 8) (valid (route (0, (some 1)) false 127 23 false ((8, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 0))))
+    ≡ (valid (route (0, (some 1)) true 128 25 true ((3, 8) ∷ ((8, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((3, 1), 4)))
+case-127 = refl
+
+case-128 : (extend (step true 2 127 false false false false 0 none (2, (some 1)) 3 0) (3, 6) (valid (route (1, (some 1)) false 0 10 true ((6, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 7))))
+    ≡ (valid (route (1, (some 1)) false 127 12 true ((3, 6) ∷ ((6, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((6, 1), 0)))
+case-128 = refl
+
+case-129 : (extend (step true 1 122 false true false false 0 none (0, (some 3)) 7 0) (7, 10) (valid (route (0, (some 2)) true 255 8 false ((10, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 7))))
+    ≡ invalid
+case-129 = refl
+
+case-130 : (extend (step true 3 0 false false false true 1 none (2, (some 0)) 9 4) (9, 6) (valid (route (1, (some 0)) false 128 5 true ((6, 8) ∷ ((8, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((8, 0), 0))))
+    ≡ (valid (route (2, (some 0)) false 128 8 true ((9, 6) ∷ ((6, 8) ∷ ((8, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))))) ((9, 1), 4)))
+case-130 = refl
+
+case-131 : (extend (step true 4 127 false false false false 0 none (0, (some 0)) 5 0) (5, 6) (valid (route (1, (some 0)) false 128 1 true ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 1), 4))))
+    ≡ invalid
+case-131 = refl
+
+case-132 : (extend (step true 2 0 false false true true 0 none (0, (some 3)) 10 5) (10, 7) (valid (route (0, (some 2)) false 128 2 false ((7, 3) ∷ ((3, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((7, 0), 7))))
+    ≡ invalid
+case-132 = refl
+
+case-133 : (extend (step true 4 0 false false false true 0 none (0, (some 1)) 3 7) (3, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 1)) false 0 4 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 7)))
+case-133 = refl
+
+case-134 : (extend (step true 10 128 false false false false 0 none (0, (some 2)) 10 0) (10, 5) (valid (route (0, (some 2)) false 128 4 true ((5, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((5, 1), 6))))
+    ≡ (valid (route (0, (some 2)) false 128 14 true ((10, 5) ∷ ((5, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((5, 1), 0)))
+case-134 = refl
+
+case-135 : (extend (step true 1 127 true false false false 0 none (1, (some 2)) 9 0) (9, 7) (valid (route (1, (some 2)) true 122 5 true ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 1), 8))))
+    ≡ (valid (route (1, (some 2)) true 127 6 true ((9, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((7, 1), 0)))
+case-135 = refl
+
+case-136 : (extend (step true 4 127 false false false true 0 none (0, (some 1)) 10 9) (10, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 1)) false 127 4 false ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 0), 9)))
+case-136 = refl
+
+case-137 : (extend (step true 4 0 false false false true 0 none (0, (some 1)) 9 3) (9, 6) (valid (route (0, (some 0)) true 0 0 false ((6, 16) ∷ ((16, 32) ∷ ((32, 52) ∷ ((52, 50) ∷ ((50, 39) ∷ ((39, 44) ∷ ((44, 49) ∷ ((49, 26) ∷ ((26, 18) ∷ ((18, 23) ∷ ((23, 33) ∷ ((33, 14) ∷ ((14, 35) ∷ ((35, 40) ∷ ((40, 58) ∷ ((58, 17) ∷ ((17, 46) ∷ ((46, 57) ∷ ((57, 29) ∷ ((29, 45) ∷ ((45, 37) ∷ ((37, 31) ∷ ((31, 10) ∷ ((10, 54) ∷ ((54, 8) ∷ ((8, 25) ∷ ((25, 15) ∷ ((15, 20) ∷ ((20, 56) ∷ ((56, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))))) ((6, 0), 5))))
+    ≡ invalid
+case-137 = refl
+
+case-138 : (extend (step true 4 127 false false false true 1 none (2, (some 0)) 8 1) (8, 4) (valid (route (1, (some 0)) false 0 3 false ((4, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 2))))
+    ≡ (valid (route (2, (some 0)) false 127 7 false ((8, 4) ∷ ((4, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((8, 0), 1)))
+case-138 = refl
+
+case-139 : (extend (step true 8 255 false true false false 0 none (1, (some 0)) 10 0) (10, 7) (valid (route (1, (some 0)) false 128 11 false ((7, 21) ∷ ((21, 31) ∷ ((31, 50) ∷ ((50, 41) ∷ ((41, 54) ∷ ((54, 45) ∷ ((45, 55) ∷ ((55, 34) ∷ ((34, 29) ∷ ((29, 23) ∷ ((23, 20) ∷ ((20, 13) ∷ ((13, 56) ∷ ((56, 49) ∷ ((49, 27) ∷ ((27, 39) ∷ ((39, 26) ∷ ((26, 5) ∷ ((5, 59) ∷ ((59, 53) ∷ ((53, 62) ∷ ((62, 43) ∷ ((43, 8) ∷ ((8, 35) ∷ ((35, 12) ∷ ((12, 52) ∷ ((52, 42) ∷ ((42, 4) ∷ ((4, 36) ∷ ((36, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))))) ((7, 0), 5))))
+    ≡ (valid (route (1, (some 0)) false 255 19 true ((10, 7) ∷ ((7, 21) ∷ ((21, 31) ∷ ((31, 50) ∷ ((50, 41) ∷ ((41, 54) ∷ ((54, 45) ∷ ((45, 55) ∷ ((55, 34) ∷ ((34, 29) ∷ ((29, 23) ∷ ((23, 20) ∷ ((20, 13) ∷ ((13, 56) ∷ ((56, 49) ∷ ((49, 27) ∷ ((27, 39) ∷ ((39, 26) ∷ ((26, 5) ∷ ((5, 59) ∷ ((59, 53) ∷ ((53, 62) ∷ ((62, 43) ∷ ((43, 8) ∷ ((8, 35) ∷ ((35, 12) ∷ ((12, 52) ∷ ((52, 42) ∷ ((42, 4) ∷ ((4, 36) ∷ ((36, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))))) ((7, 0), 0)))
+case-139 = refl
+
+case-140 : (extend (step true 12 122 false false false false 0 none (1, (some 2)) 6 0) (6, 10) (valid (route (1, (some 2)) false 0 9 false ((10, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 3))))
+    ≡ (valid (route (1, (some 2)) false 122 21 false ((6, 10) ∷ ((10, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((10, 0), 0)))
+case-140 = refl
+
+case-141 : (extend (step true 1 255 false true true true 1 none (2, (some 1)) 7 6) (7, 3) (valid (route (1, (some 1)) false 255 21 false ((3, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 0))))
+    ≡ (valid (route (2, (some 1)) false 255 22 true ((7, 3) ∷ ((3, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((7, 1), 6)))
+case-141 = refl
+
+case-142 : (extend (step true 1 0 false true false false 0 none (2, (some 1)) 7 0) (7, 8) (valid (route (1, (some 1)) true 0 5 true ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 1), 3))))
+    ≡ (valid (route (1, (some 1)) true 0 6 true ((7, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((8, 1), 0)))
+case-142 = refl
+
+case-143 : (extend (step true 3 122 false false false true 0 none (0, (some 0)) 9 4) (9, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 0)) false 122 3 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 4)))
+case-143 = refl
+
+case-144 : (extend (step true 1 0 false false true true 1 none (1, (some 1)) 4 8) (4, 7) (valid (route (0, (some 1)) false 127 22 true ((7, 10) ∷ ((10, 8) ∷ ((8, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))))) ((10, 0), 0))))
+    ≡ invalid
+case-144 = refl
+
+case-145 : (extend (step true 1 122 false false false true 0 none (1, (some 2)) 10 8) (10, 5) (valid (route (0, (some 2)) true 122 8 true ((5, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 0))))
+    ≡ (valid (route (0, (some 2)) true 122 9 true ((10, 5) ∷ ((5, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((10, 1), 8)))
+case-145 = refl
+
+case-146 : (extend (step true 3 255 false false false true 0 none (0, (some 1)) 5 4) (5, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 1)) false 255 3 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 4)))
+case-146 = refl
+
+case-147 : (extend (step true 7 128 false false false false 0 none (0, (some 3)) 9 0) (9, 4) (valid (route (0, (some 2)) false 255 9 true ((4, 5) ∷ ((5, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((4, 1), 2))))
+    ≡ invalid
+case-147 = refl
+
+case-148 : (extend (step true 3 128 false false false true 0 none (0, (some 0)) 3 6) (3, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 0)) false 128 3 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 6)))
+case-148 = refl
+
+case-149 : (extend (step true 4 0 false true false true 0 none (0, (some 0)) 9 4) (9, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 0)) false 0 4 true ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 1), 4)))
+case-149 = refl
+
+case-150 : (extend (step true 3 122 false false true true 1 none (0, (some 2)) 3 7) (3, 5) (valid (route (0, (some 2)) false 127 12 false ((5, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 0))))
+    ≡ invalid
+case-150 = refl
+
+case-151 : (extend (step true 8 128 false true false false 0 none (1, (some 2)) 8 0) (8, 4) (valid (route (1, (some 2)) false 128 0 true ((4, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((4, 1), 2))))
+    ≡ (valid (route (1, (some 2)) false 128 8 true ((8, 4) ∷ ((4, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((4, 1), 0)))
+case-151 = refl
+
+case-152 : (extend (step true 3 0 true false false true 1 none (1, (some 2)) 4 3) (4, 6) (valid (route (0, (some 2)) false 128 15 true ((6, 7) ∷ ((7, 9) ∷ ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))))) ((7, 0), 0))))
+    ≡ (valid (route (1, (some 2)) true 128 18 true ((4, 6) ∷ ((6, 7) ∷ ((7, 9) ∷ ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))))) ((4, 1), 3)))
+case-152 = refl
+
+case-153 : (extend (step true 1 255 false false false true 1 none (1, (some 1)) 6 1) (6, 10) (valid (route (0, (some 1)) false 255 6 true ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 1), 6))))
+    ≡ (valid (route (1, (some 1)) false 255 7 true ((6, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 1)))
+case-153 = refl
+
+case-154 : (extend (step true 4 122 true false true true 0 none (0, (some 1)) 9 1) (9, 6) (valid (route (0, (some 2)) true 122 17 true ((6, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((4, 1), 0))))
+    ≡ invalid
+case-154 = refl
+
+case-155 : (extend (step true 4 0 false true false true 0 none (0, (some 2)) 4 9) (4, 7) (valid (route (0, (some 1)) true 255 7 true ((7, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((10, 1), 0))))
+    ≡ invalid
+case-155 = refl
+
+case-156 : (extend (step true 4 255 true false true true 1 none (2, (some 1)) 10 5) (10, 7) (valid (route (1, (some 1)) false 127 4 false ((7, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 5))))
+    ≡ (valid (route (2, (some 1)) true 255 8 false ((10, 7) ∷ ((7, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((10, 0), 5)))
+case-156 = refl
+
+case-157 : (extend (step true 3 128 true false true true 0 none (2, (some 0)) 7 2) (7, 4) (valid (route (1, (some 0)) true 128 7 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 6))))
+    ≡ (valid (route (1, (some 0)) true 128 10 false ((7, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 2)))
+case-157 = refl
+
+case-158 : (extend (step true 2 122 false false false true 0 none (0, (some 2)) 4 4) (4, 10) (valid (route (0, (some 2)) true 127 11 true ((10, 6) ∷ ((6, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((6, 1), 0))))
+    ≡ (valid (route (0, (some 2)) true 127 13 true ((4, 10) ∷ ((10, 6) ∷ ((6, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))))) ((4, 1), 4)))
+case-158 = refl
+
+case-159 : (extend (step true 5 122 true true false false 0 none (1, (some 0)) 3 0) (3, 6) (valid (route (0, (some 0)) false 255 11 false ((6, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 8))))
+    ≡ (valid (route (0, (some 0)) true 255 16 true ((3, 6) ∷ ((6, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((6, 0), 0)))
+case-159 = refl
+
+case-160 : (extend (step true 1 0 true true false false 0 none (0, (some 3)) 6 0) (6, 9) (valid (route (0, (some 2)) true 0 4 false ((9, 4) ∷ ((4, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((9, 0), 6))))
+    ≡ invalid
+case-160 = refl
+
+case-161 : (extend (step true 1 255 false true false true 0 none (0, (some 1)) 8 4) (8, 6) (valid (route (0, (some 1)) true 0 6 false ((6, 4) ∷ ((4, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((6, 0), 2))))
+    ≡ (valid (route (0, (some 1)) true 255 7 true ((8, 6) ∷ ((6, 4) ∷ ((4, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))))) ((8, 1), 4)))
+case-161 = refl
+
+case-162 : (extend (step true 5 122 true true false false 0 none (1, (some 0)) 8 0) (8, 10) (valid (route (1, (some 0)) true 122 11 false ((10, 52) ∷ ((52, 16) ∷ ((16, 57) ∷ ((57, 26) ∷ ((26, 49) ∷ ((49, 62) ∷ ((62, 42) ∷ ((42, 9) ∷ ((9, 59) ∷ ((59, 3) ∷ ((3, 38) ∷ ((38, 36) ∷ ((36, 22) ∷ ((22, 31) ∷ ((31, 48) ∷ ((48, 40) ∷ ((40, 55) ∷ ((55, 4) ∷ ((4, 27) ∷ ((27, 50) ∷ ((50, 33) ∷ ((33, 21) ∷ ((21, 28) ∷ ((28, 5) ∷ ((5, 32) ∷ ((32, 44) ∷ ((44, 53) ∷ ((53, 23) ∷ ((23, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((10, 0), 8))))
+    ≡ (valid (route (1, (some 0)) true 122 16 true ((8, 10) ∷ ((10, 52) ∷ ((52, 16) ∷ ((16, 57) ∷ ((57, 26) ∷ ((26, 49) ∷ ((49, 62) ∷ ((62, 42) ∷ ((42, 9) ∷ ((9, 59) ∷ ((59, 3) ∷ ((3, 38) ∷ ((38, 36) ∷ ((36, 22) ∷ ((22, 31) ∷ ((31, 48) ∷ ((48, 40) ∷ ((40, 55) ∷ ((55, 4) ∷ ((4, 27) ∷ ((27, 50) ∷ ((50, 33) ∷ ((33, 21) ∷ ((21, 28) ∷ ((28, 5) ∷ ((5, 32) ∷ ((32, 44) ∷ ((44, 53) ∷ ((53, 23) ∷ ((23, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))))) ((10, 0), 0)))
+case-162 = refl
+
+case-163 : (extend (step true 11 127 false false false false 0 none (0, (some 0)) 4 0) (4, 10) (valid (route (0, (some 0)) true 255 0 false ((10, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 5))))
+    ≡ (valid (route (0, (some 0)) true 255 11 false ((4, 10) ∷ ((10, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((10, 0), 0)))
+case-163 = refl
+
+case-164 : (extend (step true 1 127 false false false true 0 none (0, (some 2)) 4 3) (4, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 2)) false 127 1 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 3)))
+case-164 = refl
+
+case-165 : (extend (step true 2 0 false true false true 0 none (0, (some 0)) 6 6) (6, 4) (valid (route (0, (some 0)) false 122 6 true ((4, 3) ∷ ((3, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((4, 1), 6))))
+    ≡ (valid (route (0, (some 0)) false 122 8 true ((6, 4) ∷ ((4, 3) ∷ ((3, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))))) ((6, 1), 6)))
+case-165 = refl
+
+case-166 : (extend (step true 6 0 false false false false 0 none (0, (some 1)) 9 0) (9, 6) (valid (route (0, (some 1)) false 122 4 true ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 1), 5))))
+    ≡ (valid (route (0, (some 1)) false 122 10 true ((9, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 0)))
+case-166 = refl
+
+case-167 : (extend (step true 3 127 true false true true 1 none (0, (some 0)) 10 6) (10, 8) (valid (route (1, (some 2)) false 255 15 true ((8, 4) ∷ ((4, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((4, 0), 0))))
+    ≡ invalid
+case-167 = refl
+
+case-168 : (extend (step true 2 0 false false false true 0 none (0, (some 1)) 9 1) (9, 7) (valid (route (0, (some 1)) false 122 2 true ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 1), 7))))
+    ≡ (valid (route (0, (some 1)) false 122 4 true ((9, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 1)))
+case-168 = refl
+
+case-169 : (extend (step true 2 128 true false false true 1 none (2, (some 0)) 7 6) (7, 8) (valid (route (1, (some 0)) false 255 11 false ((8, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((8, 0), 5))))
+    ≡ (valid (route (2, (some 0)) true 255 13 false ((7, 8) ∷ ((8, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((7, 0), 6)))
+case-169 = refl
+
+case-170 : (extend (step true 7 127 false true false false 0 none (1, (some 2)) 4 0) (4, 7) (valid (route (1, (some 2)) false 0 2 true ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 1), 4))))
+    ≡ (valid (route (1, (some 2)) false 127 9 true ((4, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((7, 1), 0)))
+case-170 = refl
+
+case-171 : (extend (step true 2 0 false false false true 0 none (0, (some 0)) 10 6) (10, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 0)) false 0 2 false ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 0), 6)))
+case-171 = refl
+
+case-172 : (extend (step true 1 0 false true true true 0 none (1, (some 0)) 9 8) (9, 7) (valid (route (0, (some 0)) false 255 8 true ((7, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 0))))
+    ≡ invalid
+case-172 = refl
+
+case-173 : (extend (step true 2 128 false false false true 0 none (0, (some 1)) 9 5) (9, 3) (valid (route (0, (some 1)) true 255 11 false ((3, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 9))))
+    ≡ (valid (route (0, (some 1)) true 255 13 false ((9, 3) ∷ ((3, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((9, 0), 5)))
+case-173 = refl
+
+case-174 : (extend (step true 4 255 true false false true 1 none (2, (some 2)) 6 7) (6, 9) (valid (route (1, (some 2)) false 127 1 false ((9, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 3))))
+    ≡ (valid (route (2, (some 2)) true 255 5 false ((6, 9) ∷ ((9, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((6, 0), 7)))
+case-174 = refl
+
+case-175 : (extend (step true 3 0 false false false true 0 none (0, (some 0)) 6 8) (6, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 0)) false 0 3 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 8)))
+case-175 = refl
+
+case-176 : (extend (step true 11 255 true false false false 0 none (0, (some 2)) 7 0) (7, 10) (valid (route (0, (some 2)) false 0 1 false ((10, 17) ∷ ((17, 34) ∷ ((34, 38) ∷ ((38, 23) ∷ ((23, 11) ∷ ((11, 44) ∷ ((44, 51) ∷ ((51, 62) ∷ ((62, 60) ∷ ((60, 59) ∷ ((59, 31) ∷ ((31, 14) ∷ ((14, 24) ∷ ((24, 50) ∷ ((50, 47) ∷ ((47, 3) ∷ ((3, 20) ∷ ((20, 55) ∷ ((55, 8) ∷ ((8, 33) ∷ ((33, 49) ∷ ((49, 13) ∷ ((13, 46) ∷ ((46, 30) ∷ ((30, 57) ∷ ((57, 52) ∷ ((52, 61) ∷ ((61, 28) ∷ ((28, 42) ∷ ((42, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))))) ((10, 0), 5))))
+    ≡ (valid (route (0, (some 2)) true 255 12 false ((7, 10) ∷ ((10, 17) ∷ ((17, 34) ∷ ((34, 38) ∷ ((38, 23) ∷ ((23, 11) ∷ ((11, 44) ∷ ((44, 51) ∷ ((51, 62) ∷ ((62, 60) ∷ ((60, 59) ∷ ((59, 31) ∷ ((31, 14) ∷ ((14, 24) ∷ ((24, 50) ∷ ((50, 47) ∷ ((47, 3) ∷ ((3, 20) ∷ ((20, 55) ∷ ((55, 8) ∷ ((8, 33) ∷ ((33, 49) ∷ ((49, 13) ∷ ((13, 46) ∷ ((46, 30) ∷ ((30, 57) ∷ ((57, 52) ∷ ((52, 61) ∷ ((61, 28) ∷ ((28, 42) ∷ ((42, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))))) ((10, 0), 0)))
+case-176 = refl
+
+case-177 : (extend (step true 5 0 false false false false 0 none (1, (some 2)) 3 0) (3, 6) (valid (route (0, (some 2)) false 0 1 true ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 1), 7))))
+    ≡ (valid (route (0, (some 2)) false 0 6 true ((3, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 0)))
+case-177 = refl
+
+case-178 : (extend (step true 3 0 false false false true 0 none (0, (some 0)) 3 7) (3, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 0)) false 0 3 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 7)))
+case-178 = refl
+
+case-179 : (extend (step true 4 0 false false false false 0 none (0, (some 2)) 3 0) (3, 5) (valid (route (0, (some 1)) false 128 1 false ((5, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 9))))
+    ≡ invalid
+case-179 = refl
+
+case-180 : (extend (step true 3 122 false false false true 0 none (0, (some 2)) 6 7) (6, 4) (valid (route (1, (some 2)) true 127 11 true ((4, 8) ∷ ((8, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((8, 1), 0))))
+    ≡ invalid
+case-180 = refl
+
+case-181 : (extend (step true 1 127 true false false true 1 none (1, (some 0)) 4 1) (4, 9) (valid (route (0, (some 0)) false 128 10 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 4))))
+    ≡ (valid (route (1, (some 0)) true 128 11 false ((4, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 1)))
+case-181 = refl
+
+case-182 : (extend (step true 3 128 true true false false 0 none (1, (some 0)) 10 0) (10, 7) (valid (route (1, (some 0)) false 255 10 true ((7, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((7, 1), 8))))
+    ≡ (valid (route (1, (some 0)) true 255 13 true ((10, 7) ∷ ((7, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((7, 1), 0)))
+case-182 = refl
+
+case-183 : (extend (step true 11 127 false true false false 0 none (2, (some 2)) 9 0) (9, 8) (valid (route (1, (some 2)) false 122 5 true ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 1), 9))))
+    ≡ (valid (route (1, (some 2)) false 127 16 true ((9, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((8, 1), 0)))
+case-183 = refl
+
+case-184 : (extend (step true 2 122 true true true true 0 none (0, (some 1)) 4 7) (4, 5) (valid (route (0, (some 0)) false 255 4 false ((5, 33) ∷ ((33, 13) ∷ ((13, 52) ∷ ((52, 14) ∷ ((14, 60) ∷ ((60, 12) ∷ ((12, 17) ∷ ((17, 38) ∷ ((38, 56) ∷ ((56, 23) ∷ ((23, 43) ∷ ((43, 24) ∷ ((24, 9) ∷ ((9, 41) ∷ ((41, 54) ∷ ((54, 35) ∷ ((35, 57) ∷ ((57, 27) ∷ ((27, 47) ∷ ((47, 45) ∷ ((45, 6) ∷ ((6, 36) ∷ ((36, 61) ∷ ((61, 49) ∷ ((49, 8) ∷ ((8, 58) ∷ ((58, 62) ∷ ((62, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))) ((5, 0), 3))))
+    ≡ invalid
+case-184 = refl
+
+case-185 : (extend (step true 1 122 false true false false 0 none (1, (some 0)) 6 0) (6, 7) (valid (route (1, (some 0)) false 0 10 true ((7, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((7, 1), 4))))
+    ≡ (valid (route (1, (some 0)) false 122 11 true ((6, 7) ∷ ((7, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((7, 1), 0)))
+case-185 = refl
+
+case-186 : (extend (step true 3 0 false true false false 0 none (1, (some 0)) 5 0) (5, 3) (valid (route (1, (some 0)) false 0 0 false ((3, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 4))))
+    ≡ (valid (route (1, (some 0)) false 0 3 true ((5, 3) ∷ ((3, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((3, 0), 0)))
+case-186 = refl
+
+case-187 : (extend (step true 4 128 false false true true 1 none (1, (some 1)) 5 5) (5, 6) (valid (route (0, (some 0)) false 0 8 true ((6, 7) ∷ ((7, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((6, 1), 7))))
+    ≡ invalid
+case-187 = refl
+
+case-188 : (extend (step true 1 0 false false false true 1 none (3, (some 0)) 4 7) (4, 3) (valid (route (1, (some 0)) false 255 10 true ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 1), 7))))
+    ≡ (valid (route (2, (some 0)) false 255 11 true ((4, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((4, 1), 7)))
+case-188 = refl
+
+case-189 : (extend (step true 3 128 true false false true 1 none (2, (some 1)) 9 7) (9, 8) (valid (route (1, (some 1)) false 127 4 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 6))))
+    ≡ (valid (route (2, (some 1)) true 128 7 false ((9, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 7)))
+case-189 = refl
+
+case-190 : (extend (step true 3 0 false false true true 0 none (0, (some 1)) 9 1) (9, 10) (valid (route (0, (some 2)) false 127 7 true ((10, 5) ∷ ((5, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((5, 1), 0))))
+    ≡ invalid
+case-190 = refl
+
+case-191 : (extend (step true 1 128 false false false true 1 none (1, (some 2)) 6 8) (6, 4) (valid (route (0, (some 2)) false 255 9 true ((4, 10) ∷ ((10, 16) ∷ ((16, 55) ∷ ((55, 12) ∷ ((12, 19) ∷ ((19, 54) ∷ ((54, 34) ∷ ((34, 3) ∷ ((3, 40) ∷ ((40, 48) ∷ ((48, 20) ∷ ((20, 26) ∷ ((26, 21) ∷ ((21, 28) ∷ ((28, 14) ∷ ((14, 42) ∷ ((42, 43) ∷ ((43, 46) ∷ ((46, 49) ∷ ((49, 33) ∷ ((33, 36) ∷ ((36, 18) ∷ ((18, 7) ∷ ((7, 62) ∷ ((62, 15) ∷ ((15, 35) ∷ ((35, 11) ∷ ((11, 27) ∷ ((27, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((10, 1), 0))))
+    ≡ (valid (route (1, (some 2)) false 255 10 true ((6, 4) ∷ ((4, 10) ∷ ((10, 16) ∷ ((16, 55) ∷ ((55, 12) ∷ ((12, 19) ∷ ((19, 54) ∷ ((54, 34) ∷ ((34, 3) ∷ ((3, 40) ∷ ((40, 48) ∷ ((48, 20) ∷ ((20, 26) ∷ ((26, 21) ∷ ((21, 28) ∷ ((28, 14) ∷ ((14, 42) ∷ ((42, 43) ∷ ((43, 46) ∷ ((46, 49) ∷ ((49, 33) ∷ ((33, 36) ∷ ((36, 18) ∷ ((18, 7) ∷ ((7, 62) ∷ ((62, 15) ∷ ((15, 35) ∷ ((35, 11) ∷ ((11, 27) ∷ ((27, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))))) ((6, 1), 8)))
+case-191 = refl
+
+case-192 : (extend (step true 12 255 false true false false 0 none (0, (some 1)) 3 0) (3, 10) (valid (route (0, (some 1)) false 127 9 false ((10, 8) ∷ ((8, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((10, 0), 4))))
+    ≡ (valid (route (0, (some 1)) false 255 21 true ((3, 10) ∷ ((10, 8) ∷ ((8, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))))) ((10, 0), 0)))
+case-192 = refl
+
+case-193 : (extend (step true 2 128 true true false true 0 none (1, (some 2)) 5 2) (5, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0))))
+    ≡ (valid (route (0, (some 2)) true 128 2 true ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 1), 2)))
+case-193 = refl
+
+case-194 : (extend (step true 1 255 false true true true 0 none (1, (some 0)) 5 4) (5, 8) (valid (route (1, (some 0)) true 255 2 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 1))))
+    ≡ (valid (route (1, (some 0)) true 255 3 true ((5, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((5, 1), 4)))
+case-194 = refl
+
+case-195 : (extend (step true 7 128 false false false false 0 none (1, (some 0)) 10 0) (10, 3) (valid (route (0, (some 0)) false 122 1 false ((3, 31) ∷ ((31, 62) ∷ ((62, 51) ∷ ((51, 13) ∷ ((13, 22) ∷ ((22, 33) ∷ ((33, 49) ∷ ((49, 24) ∷ ((24, 39) ∷ ((39, 9) ∷ ((9, 47) ∷ ((47, 6) ∷ ((6, 25) ∷ ((25, 27) ∷ ((27, 4) ∷ ((4, 48) ∷ ((48, 46) ∷ ((46, 5) ∷ ((5, 45) ∷ ((45, 43) ∷ ((43, 18) ∷ ((18, 56) ∷ ((56, 61) ∷ ((61, 58) ∷ ((58, 44) ∷ ((44, 40) ∷ ((40, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))) ((3, 0), 2))))
+    ≡ (valid (route (0, (some 0)) false 128 8 false ((10, 3) ∷ ((3, 31) ∷ ((31, 62) ∷ ((62, 51) ∷ ((51, 13) ∷ ((13, 22) ∷ ((22, 33) ∷ ((33, 49) ∷ ((49, 24) ∷ ((24, 39) ∷ ((39, 9) ∷ ((9, 47) ∷ ((47, 6) ∷ ((6, 25) ∷ ((25, 27) ∷ ((27, 4) ∷ ((4, 48) ∷ ((48, 46) ∷ ((46, 5) ∷ ((5, 45) ∷ ((45, 43) ∷ ((43, 18) ∷ ((18, 56) ∷ ((56, 61) ∷ ((61, 58) ∷ ((58, 44) ∷ ((44, 40) ∷ ((40, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))) ((3, 0), 0)))
+case-195 = refl
+
+case-196 : (extend (step true 6 122 true false false false 0 none (0, (some 2)) 10 0) (10, 3) (valid (route (1, (some 2)) false 255 11 false ((3, 4) ∷ ((4, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((3, 0), 2))))
+    ≡ invalid
+case-196 = refl
+
+case-197 : (extend (step true 3 0 false false true true 0 none (0, (some 2)) 5 7) (5, 9) (valid (route (0, (some 2)) false 128 2 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 1))))
+    ≡ (valid (route (0, (some 2)) false 128 5 false ((5, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 7)))
+case-197 = refl
+
+case-198 : (extend (step true 12 255 false false false false 0 none (1, (some 0)) 6 0) (6, 10) (valid (route (1, (some 0)) false 127 2 true ((10, 4) ∷ ((4, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((10, 1), 6))))
+    ≡ (valid (route (1, (some 0)) false 255 14 true ((6, 10) ∷ ((10, 4) ∷ ((4, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))))) ((10, 1), 0)))
+case-198 = refl
+
+case-199 : (extend (step true 8 128 true false false false 0 none (1, (some 2)) 9 0) (9, 3) (valid (route (1, (some 2)) true 255 6 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 6))))
+    ≡ (valid (route (1, (some 2)) true 255 14 false ((9, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 0)))
+case-199 = refl
+
+case-200 : (extend (step true 4 122 false false false false 0 none (1, (some 2)) 10 0) (10, 6) (valid (route (0, (some 2)) false 122 7 true ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 1), 8))))
+    ≡ (valid (route (0, (some 2)) false 122 11 true ((10, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 0)))
+case-200 = refl
+
+case-201 : (least (extend (step true 7 127 false false false false 0 none (1, (some 2)) 5 0) (5, 4) (valid (route (1, (some 2)) false 122 0 true ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 1), 1)))) (extend (step true 7 127 false false false false 0 none (1, (some 2)) 5 0) (5, 3) (valid (route (1, (some 2)) false 122 0 true ((3, 170) ∷ ((170, 2) ∷ ((2, 1) ∷ []))) ((3, 1), 1)))))
+    ≡ (valid (route (1, (some 2)) false 127 7 true ((5, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((4, 1), 0)))
+case-201 = refl
+
+case-202 : (least (extend (step true 5 0 false false false false 0 none (0, (some 2)) 7 0) (7, 3) (valid (route (0, (some 2)) false 127 3 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 8)))) (extend (step true 5 0 false false false false 0 none (0, (some 2)) 7 0) (7, 10) (valid (route (0, (some 2)) false 127 3 false ((10, 154) ∷ ((154, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 8)))))
+    ≡ (valid (route (0, (some 2)) false 127 8 false ((7, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 0)))
+case-202 = refl
+
+case-203 : (least (extend (step true 10 127 false false false false 0 none (1, (some 0)) 4 0) (4, 8) (valid (route (1, (some 0)) false 255 9 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 5)))) (extend (step true 10 127 false true false false 0 none (1, (some 0)) 4 0) (4, 9) (valid (route (1, (some 0)) false 255 9 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 5)))))
+    ≡ (valid (route (1, (some 0)) false 255 19 false ((4, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((8, 0), 0)))
+case-203 = refl
+
+case-204 : (least (extend (step true 6 127 false false false false 0 none (0, (some 1)) 9 0) (9, 8) (valid (route (0, (some 1)) false 127 1 false ((8, 36) ∷ ((36, 20) ∷ ((20, 10) ∷ ((10, 51) ∷ ((51, 4) ∷ ((4, 37) ∷ ((37, 58) ∷ ((58, 22) ∷ ((22, 49) ∷ ((49, 3) ∷ ((3, 59) ∷ ((59, 54) ∷ ((54, 55) ∷ ((55, 13) ∷ ((13, 44) ∷ ((44, 42) ∷ ((42, 38) ∷ ((38, 18) ∷ ((18, 31) ∷ ((31, 50) ∷ ((50, 25) ∷ ((25, 53) ∷ ((53, 14) ∷ ((14, 11) ∷ ((11, 16) ∷ ((16, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))) ((8, 0), 8)))) (extend (step true 6 127 false true false false 0 none (0, (some 1)) 9 0) (9, 6) (valid (route (0, (some 1)) false 127 1 false ((6, 36) ∷ ((36, 20) ∷ ((20, 10) ∷ ((10, 51) ∷ ((51, 4) ∷ ((4, 37) ∷ ((37, 58) ∷ ((58, 22) ∷ ((22, 49) ∷ ((49, 3) ∷ ((3, 59) ∷ ((59, 54) ∷ ((54, 55) ∷ ((55, 13) ∷ ((13, 44) ∷ ((44, 42) ∷ ((42, 38) ∷ ((38, 18) ∷ ((18, 31) ∷ ((31, 50) ∷ ((50, 25) ∷ ((25, 53) ∷ ((53, 14) ∷ ((14, 11) ∷ ((11, 16) ∷ ((16, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))) ((6, 0), 8)))))
+    ≡ (valid (route (0, (some 1)) false 127 7 false ((9, 8) ∷ ((8, 36) ∷ ((36, 20) ∷ ((20, 10) ∷ ((10, 51) ∷ ((51, 4) ∷ ((4, 37) ∷ ((37, 58) ∷ ((58, 22) ∷ ((22, 49) ∷ ((49, 3) ∷ ((3, 59) ∷ ((59, 54) ∷ ((54, 55) ∷ ((55, 13) ∷ ((13, 44) ∷ ((44, 42) ∷ ((42, 38) ∷ ((38, 18) ∷ ((18, 31) ∷ ((31, 50) ∷ ((50, 25) ∷ ((25, 53) ∷ ((53, 14) ∷ ((14, 11) ∷ ((11, 16) ∷ ((16, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))) ((8, 0), 0)))
+case-204 = refl
+
+case-205 : (least (extend (step true 4 127 false false false true 1 none (1, (some 0)) 9 4) (9, 4) (valid (route (0, (some 0)) false 128 2 true ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 1), 7)))) (extend (step true 3 0 false false false true 0 none (1, (some 0)) 9 2) (9, 10) (valid (route (0, (some 1)) true 0 1 false ((10, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 6)))))
+    ≡ (valid (route (0, (some 1)) true 0 4 false ((9, 10) ∷ ((10, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((9, 0), 2)))
+case-205 = refl
+
+case-206 : (least (extend (step true 1 255 false true true true 0 none (0, (some 1)) 10 8) (10, 5) (valid (route (0, (some 1)) false 122 8 false ((5, 7) ∷ ((7, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((5, 0), 7)))) (extend (step true 7 0 false false false false 0 none (0, (some 1)) 10 0) (10, 4) (valid (route (0, (some 1)) false 255 5 false ((4, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 1)))))
+    ≡ (valid (route (0, (some 1)) false 255 9 true ((10, 5) ∷ ((5, 7) ∷ ((7, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))))) ((10, 1), 8)))
+case-206 = refl
+
+case-207 : (least (extend (step true 3 0 false false false true 1 none (2, (some 2)) 8 1) (8, 6) (valid (route (0, (some 2)) false 127 7 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 6)))) (extend (step true 3 0 false false false true 1 none (2, (some 2)) 8 2) (8, 4) (valid (route (0, (some 2)) false 127 7 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 6)))))
+    ≡ (valid (route (1, (some 2)) false 127 10 false ((8, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((8, 0), 1)))
+case-207 = refl
+
+case-208 : (least (extend (step true 3 127 false false false true 1 none (1, (some 0)) 10 8) (10, 6) (valid (route (0, (some 0)) true 128 10 true ((6, 57) ∷ ((57, 15) ∷ ((15, 39) ∷ ((39, 47) ∷ ((47, 33) ∷ ((33, 25) ∷ ((25, 22) ∷ ((22, 17) ∷ ((17, 11) ∷ ((11, 4) ∷ ((4, 20) ∷ ((20, 44) ∷ ((44, 30) ∷ ((30, 41) ∷ ((41, 46) ∷ ((46, 53) ∷ ((53, 54) ∷ ((54, 35) ∷ ((35, 21) ∷ ((21, 38) ∷ ((38, 23) ∷ ((23, 13) ∷ ((13, 42) ∷ ((42, 18) ∷ ((18, 8) ∷ ((8, 5) ∷ ((5, 43) ∷ ((43, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))) ((6, 1), 9)))) (extend (step true 1 128 true false false true 0 none (1, (some 0)) 10 3) (10, 4) (valid (route (0, (some 0)) true 255 13 false ((4, 3) ∷ ((3, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((3, 0), 0)))))
+    ≡ (valid (route (0, (some 0)) true 255 14 false ((10, 4) ∷ ((4, 3) ∷ ((3, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))))) ((10, 0), 3)))
+case-208 = refl
+
+case-209 : (least (extend (step true 12 127 false false false false 0 none (0, (some 1)) 9 0) (9, 4) (valid (route (1, (some 1)) true 128 4 false ((4, 43) ∷ ((43, 47) ∷ ((47, 37) ∷ ((37, 23) ∷ ((23, 52) ∷ ((52, 8) ∷ ((8, 42) ∷ ((42, 46) ∷ ((46, 21) ∷ ((21, 17) ∷ ((17, 11) ∷ ((11, 55) ∷ ((55, 58) ∷ ((58, 19) ∷ ((19, 25) ∷ ((25, 20) ∷ ((20, 41) ∷ ((41, 31) ∷ ((31, 3) ∷ ((3, 49) ∷ ((49, 34) ∷ ((34, 28) ∷ ((28, 16) ∷ ((16, 40) ∷ ((40, 5) ∷ ((5, 44) ∷ ((44, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))) ((4, 0), 1)))) (extend (step true 12 127 false false false false 0 none (0, (some 1)) 9 0) (9, 10) (valid (route (1, (some 1)) true 128 4 false ((10, 43) ∷ ((43, 47) ∷ ((47, 37) ∷ ((37, 23) ∷ ((23, 52) ∷ ((52, 8) ∷ ((8, 42) ∷ ((42, 46) ∷ ((46, 21) ∷ ((21, 17) ∷ ((17, 11) ∷ ((11, 55) ∷ ((55, 58) ∷ ((58, 19) ∷ ((19, 25) ∷ ((25, 20) ∷ ((20, 41) ∷ ((41, 31) ∷ ((31, 3) ∷ ((3, 49) ∷ ((49, 34) ∷ ((34, 28) ∷ ((28, 16) ∷ ((16, 40) ∷ ((40, 5) ∷ ((5, 44) ∷ ((44, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))) ((10, 0), 1)))))
+    ≡ invalid
+case-209 = refl
+
+case-210 : (least (extend (step true 3 122 false false true true 1 none (0, (some 0)) 9 1) (9, 3) (valid (route (1, (some 1)) true 255 21 true ((3, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((10, 1), 0)))) (extend (step true 3 122 false false true true 1 none (0, (some 0)) 9 2) (9, 6) (valid (route (1, (some 1)) true 255 21 true ((6, 10) ∷ ((10, 176) ∷ ((176, 2) ∷ ((2, 1) ∷ [])))) ((10, 1), 0)))))
+    ≡ invalid
+case-210 = refl
+
+case-211 : (least (extend (step true 4 127 true true false false 0 none (1, (some 2)) 3 0) (3, 5) (valid (route (1, (some 2)) false 122 0 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 4)))) (extend (step true 4 127 true true false false 0 none (1, (some 2)) 3 0) (3, 9) (valid (route (1, (some 2)) false 122 0 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 4)))))
+    ≡ (valid (route (1, (some 2)) true 127 4 true ((3, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 0)))
+case-211 = refl
+
+case-212 : (least (extend (step true 4 255 false false false true 0 none (1, (some 1)) 7 5) (7, 5) (valid (route (1, (some 1)) true 255 14 false ((5, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 0)))) (extend (step true 3 0 false true false true 0 none (1, (some 1)) 7 3) (7, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ (valid (route (0, (some 1)) false 0 3 true ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 1), 3)))
+case-212 = refl
+
+case-213 : (least (extend (step true 2 0 true false false true 1 none (2, (some 2)) 8 2) (8, 5) (valid (route (0, (some 2)) false 128 10 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 9)))) (extend (step true 2 0 true false false true 1 none (2, (some 2)) 8 3) (8, 7) (valid (route (0, (some 2)) false 128 10 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 9)))))
+    ≡ (valid (route (1, (some 2)) true 128 12 false ((8, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((8, 0), 2)))
+case-213 = refl
+
+case-214 : (least (extend (step true 3 0 false false false true 1 none (1, (some 0)) 3 6) (3, 7) (valid (route (1, (some 0)) true 127 11 true ((7, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 0)))) (extend (step true 2 128 false true false true 0 none (1, (some 0)) 3 3) (3, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ (valid (route (0, (some 1)) false 128 2 true ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 1), 3)))
+case-214 = refl
+
+case-215 : (least (extend (step true 4 122 false true false true 0 none (0, (some 2)) 10 4) (10, 7) (valid (route (0, (some 2)) false 255 10 true ((7, 4) ∷ ((4, 3) ∷ ((3, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))))) ((4, 0), 0)))) (extend (step true 4 122 false true false true 0 none (0, (some 2)) 10 5) (10, 9) (valid (route (0, (some 2)) false 255 10 true ((9, 4) ∷ ((4, 3) ∷ ((3, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))))) ((4, 0), 0)))))
+    ≡ (valid (route (0, (some 2)) false 255 14 true ((10, 7) ∷ ((7, 4) ∷ ((4, 3) ∷ ((3, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))))) ((10, 1), 4)))
+case-215 = refl
+
+case-216 : (least (extend (step true 10 127 false false false false 0 none (1, (some 1)) 6 0) (6, 4) (valid (route (1, (some 1)) false 128 1 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 5)))) (extend (step true 2 0 false false false true 0 none (1, (some 1)) 6 4) (6, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ (valid (route (0, (some 0)) false 0 2 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 4)))
+case-216 = refl
+
+case-217 : (least (extend (step true 1 127 true true true true 0 none (0, (some 1)) 8 8) (8, 5) (valid (route (0, (some 1)) false 128 4 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 2)))) (extend (step true 9 0 true false false false 0 none (0, (some 1)) 8 0) (8, 7) (valid (route (0, (some 1)) false 122 7 true ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 1), 3)))))
+    ≡ (valid (route (0, (some 1)) true 122 16 true ((8, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((7, 1), 0)))
+case-217 = refl
+
+case-218 : (least (extend (step true 4 122 false false false true 0 none (0, (some 0)) 8 5) (8, 6) (valid (route (0, (some 0)) false 122 4 false ((6, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 3)))) (extend (step true 2 122 false true false true 1 none (0, (some 0)) 8 7) (8, 10) (valid (route (1, (some 2)) false 122 11 false ((10, 46) ∷ ((46, 14) ∷ ((14, 9) ∷ ((9, 55) ∷ ((55, 21) ∷ ((21, 18) ∷ ((18, 5) ∷ ((5, 27) ∷ ((27, 36) ∷ ((36, 20) ∷ ((20, 33) ∷ ((33, 15) ∷ ((15, 61) ∷ ((61, 23) ∷ ((23, 19) ∷ ((19, 62) ∷ ((62, 24) ∷ ((24, 52) ∷ ((52, 54) ∷ ((54, 41) ∷ ((41, 16) ∷ ((16, 22) ∷ ((22, 49) ∷ ((49, 53) ∷ ((53, 48) ∷ ((48, 40) ∷ ((40, 50) ∷ ((50, 34) ∷ ((34, 12) ∷ ((12, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))))) ((10, 0), 2)))))
+    ≡ (valid (route (0, (some 0)) false 122 8 false ((8, 6) ∷ ((6, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((8, 0), 5)))
+case-218 = refl
+
+case-219 : (least (extend (step true 9 255 false false false false 0 none (2, (some 1)) 6 0) (6, 5) (valid (route (1, (some 1)) true 127 4 true ((5, 4) ∷ ((4, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((5, 1), 4)))) (extend (step true 1 122 false false false true 0 none (2, (some 1)) 6 3) (6, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ (valid (route (0, (some 1)) false 122 1 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 3)))
+case-219 = refl
+
+case-220 : (least (extend (step true 2 128 false false false true 0 none (0, (some 3)) 5 1) (5, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 7 127 false false false false 0 none (0, (some 3)) 5 0) (5, 3) (valid (route (0, (some 0)) false 122 8 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 4)))))
+    ≡ invalid
+case-220 = refl
+
+case-221 : (least (extend (step true 1 128 false false true true 1 none (0, (some 0)) 4 1) (4, 3) (valid (route (0, (some 0)) false 255 11 true ((3, 6) ∷ ((6, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((6, 0), 0)))) (extend (step true 6 127 false false false false 0 none (0, (some 0)) 4 0) (4, 3) (valid (route (0, (some 2)) true 0 8 true ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 1), 6)))))
+    ≡ (valid (route (0, (some 2)) true 127 14 true ((4, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((3, 1), 0)))
+case-221 = refl
+
+case-222 : (least (extend (step true 4 255 true false false false 0 none (0, (some 1)) 4 0) (4, 10) (valid (route (0, (some 0)) false 128 4 false ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 2)))) (extend (step true 4 255 true false false false 0 none (0, (some 1)) 4 0) (4, 5) (valid (route (0, (some 0)) false 128 4 false ((5, 9) ∷ ((9, 190) ∷ ((190, 2) ∷ ((2, 1) ∷ [])))) ((5, 0), 2)))))
+    ≡ invalid
+case-222 = refl
+
+case-223 : (least (extend (step true 1 128 true false false true 0 none (0, (some 1)) 5 8) (5, 6) (valid (route (0, (some 0)) false 0 8 false ((6, 52) ∷ ((52, 9) ∷ ((9, 60) ∷ ((60, 25) ∷ ((25, 46) ∷ ((46, 32) ∷ ((32, 18) ∷ ((18, 41) ∷ ((41, 43) ∷ ((43, 35) ∷ ((35, 44) ∷ ((44, 33) ∷ ((33, 55) ∷ ((55, 30) ∷ ((30, 28) ∷ ((28, 31) ∷ ((31, 4) ∷ ((4, 57) ∷ ((57, 56) ∷ ((56, 21) ∷ ((21, 27) ∷ ((27, 39) ∷ ((39, 3) ∷ ((3, 49) ∷ ((49, 42) ∷ ((42, 54) ∷ ((54, 51) ∷ ((51, 12) ∷ ((12, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((6, 0), 3)))) (extend (step true 5 255 true false false false 0 none (0, (some 1)) 5 0) (5, 10) (valid (route (0, (some 0)) false 122 7 false ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 0), 9)))))
+    ≡ invalid
+case-223 = refl
+
+case-224 : (least (extend (step true 8 128 true false false false 0 none (1, (some 2)) 7 0) (7, 3) (valid (route (1, (some 2)) false 0 6 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 2)))) (extend (step true 8 128 true false false false 0 none (1, (some 2)) 7 0) (7, 9) (valid (route (1, (some 2)) false 0 6 false ((9, 145) ∷ ((145, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 2)))))
+    ≡ (valid (route (1, (some 2)) true 128 14 false ((7, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 0)))
+case-224 = refl
+
+case-225 : (least (extend (step true 12 127 false false false false 0 none (1, (some 1)) 7 0) (7, 8) (valid (route (1, (some 1)) false 128 11 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 6)))) (extend (step true 12 127 false false false false 0 none (1, (some 1)) 7 0) (7, 6) (valid (route (1, (some 1)) false 128 11 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 6)))))
+    ≡ (valid (route (1, (some 1)) false 128 23 false ((7, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 0)))
+case-225 = refl
+
+case-226 : (least (extend (step true 10 122 false false false false 0 none (2, (some 2)) 10 0) (10, 4) (valid (route (1, (some 2)) false 255 11 false ((4, 3) ∷ ((3, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((4, 0), 4)))) (extend (step true 3 127 false false true true 1 none (2, (some 2)) 10 7) (10, 9) (valid (route (1, (some 2)) false 255 5 false ((9, 4) ∷ ((4, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((9, 0), 5)))))
+    ≡ (valid (route (1, (some 2)) false 255 21 false ((10, 4) ∷ ((4, 3) ∷ ((3, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))))) ((4, 0), 0)))
+case-226 = refl
+
+case-227 : (least (extend (step true 4 127 false false false false 0 none (0, (some 0)) 5 0) (5, 6) (valid (route (1, (some 0)) false 122 0 true ((6, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 2)))) (extend (step true 1 128 false false false true 1 none (0, (some 0)) 5 9) (5, 6) (valid (route (1, (some 2)) false 127 13 false ((6, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 0)))))
+    ≡ invalid
+case-227 = refl
+
+case-228 : (least (extend (step true 4 122 false false false false 0 none (1, (some 1)) 6 0) (6, 5) (valid (route (1, (some 1)) false 128 9 true ((5, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((5, 1), 1)))) (extend (step true 7 127 false true false false 0 none (1, (some 1)) 6 0) (6, 7) (valid (route (0, (some 2)) true 127 8 false ((7, 32) ∷ ((32, 47) ∷ ((47, 9) ∷ ((9, 17) ∷ ((17, 26) ∷ ((26, 15) ∷ ((15, 33) ∷ ((33, 5) ∷ ((5, 11) ∷ ((11, 27) ∷ ((27, 3) ∷ ((3, 20) ∷ ((20, 19) ∷ ((19, 28) ∷ ((28, 13) ∷ ((13, 40) ∷ ((40, 59) ∷ ((59, 41) ∷ ((41, 48) ∷ ((48, 34) ∷ ((34, 24) ∷ ((24, 21) ∷ ((21, 23) ∷ ((23, 36) ∷ ((36, 56) ∷ ((56, 51) ∷ ((51, 55) ∷ ((55, 10) ∷ ((10, 43) ∷ ((43, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))))) ((7, 0), 1)))))
+    ≡ (valid (route (0, (some 2)) true 127 15 true ((6, 7) ∷ ((7, 32) ∷ ((32, 47) ∷ ((47, 9) ∷ ((9, 17) ∷ ((17, 26) ∷ ((26, 15) ∷ ((15, 33) ∷ ((33, 5) ∷ ((5, 11) ∷ ((11, 27) ∷ ((27, 3) ∷ ((3, 20) ∷ ((20, 19) ∷ ((19, 28) ∷ ((28, 13) ∷ ((13, 40) ∷ ((40, 59) ∷ ((59, 41) ∷ ((41, 48) ∷ ((48, 34) ∷ ((34, 24) ∷ ((24, 21) ∷ ((21, 23) ∷ ((23, 36) ∷ ((36, 56) ∷ ((56, 51) ∷ ((51, 55) ∷ ((55, 10) ∷ ((10, 43) ∷ ((43, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))))) ((7, 0), 0)))
+case-228 = refl
+
+case-229 : (least (extend (step true 3 122 false false true true 0 none (1, (some 1)) 3 4) (3, 6) (valid (route (0, (some 0)) false 127 7 true ((6, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 9)))) (extend (step true 9 255 false false false false 0 none (1, (some 1)) 3 0) (3, 6) (valid (route (1, (some 1)) false 127 2 true ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 1), 4)))))
+    ≡ (valid (route (1, (some 1)) false 255 11 true ((3, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 0)))
+case-229 = refl
+
+case-230 : (least (extend (step true 2 128 false false false true 0 none (0, (some 2)) 5 8) (5, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 8 255 false false false false 0 none (0, (some 2)) 5 0) (5, 10) (valid (route (1, (some 0)) false 0 2 false ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 0), 8)))))
+    ≡ (valid (route (0, (some 2)) false 128 2 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 8)))
+case-230 = refl
+
+case-231 : (least (extend (step true 10 128 false false false false 0 none (0, (some 0)) 9 0) (9, 5) (valid (route (1, (some 0)) true 255 2 false ((5, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 5)))) (extend (step true 10 128 false false false false 0 none (0, (some 0)) 9 0) (9, 10) (valid (route (1, (some 0)) true 255 2 false ((10, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 5)))))
+    ≡ invalid
+case-231 = refl
+
+case-232 : (least (extend (step true 10 122 true false false false 0 none (0, (some 0)) 10 0) (10, 6) (valid (route (0, (some 0)) true 122 3 true ((6, 17) ∷ ((17, 60) ∷ ((60, 21) ∷ ((21, 7) ∷ ((7, 4) ∷ ((4, 36) ∷ ((36, 23) ∷ ((23, 41) ∷ ((41, 49) ∷ ((49, 61) ∷ ((61, 14) ∷ ((14, 55) ∷ ((55, 59) ∷ ((59, 57) ∷ ((57, 30) ∷ ((30, 12) ∷ ((12, 11) ∷ ((11, 39) ∷ ((39, 38) ∷ ((38, 3) ∷ ((3, 28) ∷ ((28, 46) ∷ ((46, 58) ∷ ((58, 53) ∷ ((53, 33) ∷ ((33, 20) ∷ ((20, 48) ∷ ((48, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))) ((6, 1), 5)))) (extend (step true 10 122 true false false false 0 none (0, (some 0)) 10 0) (10, 8) (valid (route (0, (some 0)) true 122 3 true ((8, 17) ∷ ((17, 60) ∷ ((60, 21) ∷ ((21, 7) ∷ ((7, 4) ∷ ((4, 36) ∷ ((36, 23) ∷ ((23, 41) ∷ ((41, 49) ∷ ((49, 61) ∷ ((61, 14) ∷ ((14, 55) ∷ ((55, 59) ∷ ((59, 57) ∷ ((57, 30) ∷ ((30, 12) ∷ ((12, 11) ∷ ((11, 39) ∷ ((39, 38) ∷ ((38, 3) ∷ ((3, 28) ∷ ((28, 46) ∷ ((46, 58) ∷ ((58, 53) ∷ ((53, 33) ∷ ((33, 20) ∷ ((20, 48) ∷ ((48, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))) ((8, 1), 5)))))
+    ≡ (valid (route (0, (some 0)) true 122 13 true ((10, 6) ∷ ((6, 17) ∷ ((17, 60) ∷ ((60, 21) ∷ ((21, 7) ∷ ((7, 4) ∷ ((4, 36) ∷ ((36, 23) ∷ ((23, 41) ∷ ((41, 49) ∷ ((49, 61) ∷ ((61, 14) ∷ ((14, 55) ∷ ((55, 59) ∷ ((59, 57) ∷ ((57, 30) ∷ ((30, 12) ∷ ((12, 11) ∷ ((11, 39) ∷ ((39, 38) ∷ ((38, 3) ∷ ((3, 28) ∷ ((28, 46) ∷ ((46, 58) ∷ ((58, 53) ∷ ((53, 33) ∷ ((33, 20) ∷ ((20, 48) ∷ ((48, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((6, 1), 0)))
+case-232 = refl
+
+case-233 : (least (extend (step true 4 255 true false true true 1 none (0, (some 1)) 9 1) (9, 7) (valid (route (1, (some 1)) false 0 8 true ((7, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((7, 1), 7)))) (extend (step true 7 127 true false false false 0 none (0, (some 1)) 9 0) (9, 3) (valid (route (1, (some 2)) true 128 7 true ((3, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((3, 1), 2)))))
+    ≡ invalid
+case-233 = refl
+
+case-234 : (least (extend (step true 4 255 false false true true 0 none (1, (some 1)) 7 4) (7, 10) (valid (route (1, (some 1)) false 0 5 false ((10, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 9)))) (extend (step true 3 122 false false false true 0 none (1, (some 1)) 7 8) (7, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ (valid (route (0, (some 1)) false 122 3 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 8)))
+case-234 = refl
+
+case-235 : (least (extend (step true 4 127 false false false false 0 none (2, (some 1)) 6 0) (6, 3) (valid (route (1, (some 1)) false 128 11 false ((3, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 4)))) (extend (step true 4 127 false false false false 0 none (2, (some 1)) 6 0) (6, 5) (valid (route (1, (some 1)) false 128 11 false ((5, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 4)))))
+    ≡ (valid (route (1, (some 1)) false 128 15 false ((6, 3) ∷ ((3, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ [])))) ((3, 0), 0)))
+case-235 = refl
+
+case-236 : (least (extend (step true 1 122 false false false true 0 none (0, (some 2)) 9 6) (9, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 3 255 false false false false 0 none (0, (some 2)) 9 0) (9, 3) (valid (route (0, (some 1)) false 122 8 true ((3, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((3, 1), 5)))))
+    ≡ (valid (route (0, (some 2)) false 122 1 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 6)))
+case-236 = refl
+
+case-237 : (least (extend (step true 10 0 true false false false 0 none (1, (some 1)) 6 0) (6, 5) (valid (route (1, (some 1)) false 255 9 false ((5, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 3)))) (extend (step true 8 0 false true false false 0 none (1, (some 1)) 6 0) (6, 8) (valid (route (0, (some 2)) false 255 10 true ((8, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((8, 1), 3)))))
+    ≡ (valid (route (0, (some 2)) false 255 18 true ((6, 8) ∷ ((8, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((8, 1), 0)))
+case-237 = refl
+
+case-238 : (least (extend (step true 4 128 false false false true 1 none (1, (some 2)) 10 4) (10, 6) (valid (route (0, (some 2)) false 122 4 true ((6, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 0)))) (extend (step true 4 128 false false false true 1 none (1, (some 2)) 10 5) (10, 4) (valid (route (0, (some 2)) false 122 4 true ((4, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 0)))))
+    ≡ (valid (route (1, (some 2)) false 128 8 true ((10, 6) ∷ ((6, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((10, 1), 4)))
+case-238 = refl
+
+case-239 : (least (extend (step true 4 128 false true false true 0 none (0, (some 1)) 6 5) (6, 4) (valid (route (0, (some 1)) true 0 10 true ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 1), 3)))) (extend (step true 9 255 false false false false 0 none (0, (some 1)) 6 0) (6, 9) (valid (route (1, (some 1)) false 127 6 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 5)))))
+    ≡ (valid (route (0, (some 1)) true 128 14 true ((6, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 5)))
+case-239 = refl
+
+case-240 : (least (extend (step true 4 128 false false false true 0 none (1, (some 1)) 7 1) (7, 10) (valid (route (1, (some 1)) false 255 7 false ((10, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 7)))) (extend (step true 4 128 false true false true 0 none (1, (some 1)) 7 2) (7, 6) (valid (route (1, (some 1)) false 255 7 false ((6, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 7)))))
+    ≡ (valid (route (1, (some 1)) false 255 11 false ((7, 10) ∷ ((10, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ [])))) ((7, 0), 1)))
+case-240 = refl
+
+case-241 : (least (extend (step true 1 128 false true false true 0 none (0, (some 0)) 3 9) (3, 7) (valid (route (0, (some 0)) false 128 17 false ((7, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 0)))) (extend (step true 1 128 false true false true 0 none (0, (some 0)) 3 1) (3, 8) (valid (route (0, (some 0)) false 128 17 false ((8, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 0)))))
+    ≡ (valid (route (0, (some 0)) false 128 18 true ((3, 8) ∷ ((8, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((3, 1), 1)))
+case-241 = refl
+
+case-242 : (least (extend (step true 2 122 false false false true 0 none (0, (some 3)) 10 3) (10, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 1 255 false false true true 0 none (0, (some 3)) 10 9) (10, 7) (valid (route (1, (some 0)) false 122 3 false ((7, 10) ∷ ((10, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((7, 0), 6)))))
+    ≡ invalid
+case-242 = refl
+
+case-243 : (least (extend (step true 3 122 false true false true 1 none (1, (some 0)) 9 8) (9, 8) (valid (route (0, (some 0)) false 0 11 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 7)))) (extend (step true 3 122 false true false true 1 none (1, (some 0)) 9 9) (9, 4) (valid (route (0, (some 0)) false 0 11 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 7)))))
+    ≡ (valid (route (1, (some 0)) false 122 14 true ((9, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 8)))
+case-243 = refl
+
+case-244 : (least (extend (step true 9 127 false true false false 0 none (1, (some 1)) 6 0) (6, 8) (valid (route (1, (some 1)) false 127 5 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 5)))) (extend (step true 9 127 false true false false 0 none (1, (some 1)) 6 0) (6, 5) (valid (route (1, (some 1)) false 127 5 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 5)))))
+    ≡ (valid (route (1, (some 1)) false 127 14 true ((6, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 0)))
+case-244 = refl
+
+case-245 : (least (extend (step true 9 255 false false false false 0 none (0, (some 2)) 9 0) (9, 10) (valid (route (0, (some 2)) false 122 4 false ((10, 3) ∷ ((3, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((10, 0), 8)))) (extend (step true 9 255 false true false false 0 none (0, (some 2)) 9 0) (9, 8) (valid (route (0, (some 2)) false 122 4 false ((8, 3) ∷ ((3, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((8, 0), 8)))))
+    ≡ (valid (route (0, (some 2)) false 255 13 false ((9, 10) ∷ ((10, 3) ∷ ((3, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))))) ((10, 0), 0)))
+case-245 = refl
+
+case-246 : (least (extend (step true 3 127 false false true true 1 none (1, (some 1)) 5 6) (5, 6) (valid (route (0, (some 2)) true 255 12 true ((6, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 0)))) (extend (step true 3 127 false false true true 1 none (1, (some 1)) 5 7) (5, 10) (valid (route (0, (some 2)) true 255 12 true ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 0)))))
+    ≡ invalid
+case-246 = refl
+
+case-247 : (least (extend (step true 1 255 true true true true 1 none (2, (some 2)) 8 2) (8, 10) (valid (route (0, (some 2)) false 127 0 false ((10, 9) ∷ ((9, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ [])))) ((10, 0), 4)))) (extend (step true 1 255 true false true true 1 none (2, (some 2)) 8 3) (8, 6) (valid (route (0, (some 2)) false 127 0 false ((6, 9) ∷ ((9, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ [])))) ((6, 0), 4)))))
+    ≡ (valid (route (1, (some 2)) true 255 1 false ((8, 6) ∷ ((6, 9) ∷ ((9, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))))) ((8, 0), 3)))
+case-247 = refl
+
+case-248 : (least (extend (step true 10 255 false false false false 0 none (1, (some 2)) 3 0) (3, 7) (valid (route (1, (some 2)) false 255 7 false ((7, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 5)))) (extend (step true 3 127 false true true true 1 none (1, (some 2)) 3 2) (3, 10) (valid (route (0, (some 2)) true 127 9 false ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 0), 4)))))
+    ≡ (valid (route (1, (some 2)) false 255 17 false ((3, 7) ∷ ((7, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((7, 0), 0)))
+case-248 = refl
+
+case-249 : (least (extend (step true 4 0 false false false true 1 none (2, (some 1)) 4 5) (4, 8) (valid (route (1, (some 1)) false 255 4 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 3)))) (extend (step true 4 0 false false false true 1 none (2, (some 1)) 4 6) (4, 6) (valid (route (1, (some 1)) false 255 4 false ((6, 142) ∷ ((142, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 3)))))
+    ≡ (valid (route (2, (some 1)) false 255 8 false ((4, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 5)))
+case-249 = refl
+
+case-250 : (least (extend (step true 6 128 false false false false 0 none (0, (some 2)) 10 0) (10, 9) (valid (route (0, (some 2)) false 127 11 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 9)))) (extend (step true 6 128 false true false false 0 none (0, (some 2)) 10 0) (10, 5) (valid (route (0, (some 2)) false 127 11 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 9)))))
+    ≡ (valid (route (0, (some 2)) false 128 17 false ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 0)))
+case-250 = refl
+
+case-251 : (least (extend (step true 3 255 false false false true 0 none (0, (some 2)) 4 9) (4, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 2 127 true true true true 1 none (0, (some 2)) 4 7) (4, 10) (valid (route (1, (some 1)) true 128 7 true ((10, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((10, 1), 1)))))
+    ≡ invalid
+case-251 = refl
+
+case-252 : (least (extend (step true 8 122 true false false false 0 none (2, (some 2)) 6 0) (6, 8) (valid (route (1, (some 2)) false 255 9 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 9)))) (extend (step true 8 122 true true false false 0 none (2, (some 2)) 6 0) (6, 7) (valid (route (1, (some 2)) false 255 9 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 9)))))
+    ≡ (valid (route (1, (some 2)) true 255 17 false ((6, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((8, 0), 0)))
+case-252 = refl
+
+case-253 : (least (extend (step true 4 122 false false false false 0 none (0, (some 1)) 10 0) (10, 9) (valid (route (0, (some 0)) false 122 8 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 7)))) (extend (step true 4 122 false false false false 0 none (0, (some 1)) 10 0) (10, 6) (valid (route (0, (some 0)) false 122 8 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 7)))))
+    ≡ invalid
+case-253 = refl
+
+case-254 : (least (extend (step true 11 127 false false false false 0 none (0, (some 1)) 7 0) (7, 3) (valid (route (0, (some 1)) true 128 11 false ((3, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 2)))) (extend (step true 11 127 false true false false 0 none (0, (some 1)) 7 0) (7, 10) (valid (route (0, (some 1)) true 128 11 false ((10, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 2)))))
+    ≡ (valid (route (0, (some 1)) true 128 22 false ((7, 3) ∷ ((3, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((3, 0), 0)))
+case-254 = refl
+
+case-255 : (least (extend (step true 11 122 true true false false 0 none (0, (some 1)) 5 0) (5, 4) (valid (route (1, (some 1)) false 122 8 false ((4, 9) ∷ ((9, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((4, 0), 5)))) (extend (step true 11 122 true true false false 0 none (0, (some 1)) 5 0) (5, 10) (valid (route (1, (some 1)) false 122 8 false ((10, 9) ∷ ((9, 3) ∷ ((3, 181) ∷ ((181, 2) ∷ ((2, 1) ∷ []))))) ((10, 0), 5)))))
+    ≡ invalid
+case-255 = refl
+
+case-256 : (least (extend (step true 7 122 false true false false 0 none (1, (some 2)) 6 0) (6, 4) (valid (route (0, (some 2)) true 122 1 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 7)))) (extend (step true 7 122 false true false false 0 none (1, (some 2)) 6 0) (6, 9) (valid (route (0, (some 2)) true 122 1 false ((9, 168) ∷ ((168, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 7)))))
+    ≡ (valid (route (0, (some 2)) true 122 8 true ((6, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 0)))
+case-256 = refl
+
+case-257 : (least (extend (step true 1 255 false false true true 1 none (2, (some 0)) 5 2) (5, 6) (valid (route (1, (some 0)) true 128 0 false ((6, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 3)))) (extend (step true 1 255 false true true true 1 none (2, (some 0)) 5 3) (5, 9) (valid (route (1, (some 0)) true 128 0 false ((9, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 3)))))
+    ≡ (valid (route (2, (some 0)) true 255 1 false ((5, 6) ∷ ((6, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((5, 0), 2)))
+case-257 = refl
+
+case-258 : (least (extend (step true 3 0 false false true true 1 none (1, (some 1)) 10 7) (10, 9) (valid (route (0, (some 1)) false 122 14 false ((9, 7) ∷ ((7, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((7, 0), 0)))) (extend (step true 2 127 true false false true 0 none (1, (some 1)) 10 9) (10, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ (valid (route (0, (some 2)) true 127 2 false ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 0), 9)))
+case-258 = refl
+
+case-259 : (least (extend (step true 1 255 false true false false 0 none (0, (some 2)) 4 0) (4, 7) (valid (route (0, (some 2)) true 127 7 true ((7, 8) ∷ ((8, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((7, 1), 7)))) (extend (step true 1 255 false false false false 0 none (0, (some 2)) 4 0) (4, 5) (valid (route (0, (some 2)) true 127 7 true ((5, 8) ∷ ((8, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ [])))) ((5, 1), 7)))))
+    ≡ (valid (route (0, (some 2)) true 255 8 true ((4, 5) ∷ ((5, 8) ∷ ((8, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))))) ((5, 1), 0)))
+case-259 = refl
+
+case-260 : (least (extend (step true 11 128 true true false false 0 none (0, (some 2)) 10 0) (10, 4) (valid (route (0, (some 1)) false 128 7 true ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 1), 1)))) (extend (step true 11 128 true true false false 0 none (0, (some 2)) 10 0) (10, 9) (valid (route (0, (some 1)) false 128 7 true ((9, 174) ∷ ((174, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 1)))))
+    ≡ invalid
+case-260 = refl
+
+case-261 : (least (extend (step true 3 122 false true false true 0 none (1, (some 2)) 3 1) (3, 7) (valid (route (1, (some 2)) false 255 14 false ((7, 6) ∷ ((6, 5) ∷ ((5, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))))) ((6, 0), 0)))) (extend (step true 3 127 false false false true 0 none (1, (some 2)) 3 5) (3, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ (valid (route (0, (some 2)) false 127 3 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 5)))
+case-261 = refl
+
+case-262 : (least (extend (step true 1 255 true false false true 0 none (0, (some 3)) 10 6) (10, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 1 255 false true false true 1 none (0, (some 3)) 10 1) (10, 3) (valid (route (1, (some 1)) false 128 1 false ((3, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((3, 0), 3)))))
+    ≡ invalid
+case-262 = refl
+
+case-263 : (least (extend (step true 1 0 false true false true 0 none (0, (some 2)) 5 5) (5, 3) (valid (route (0, (some 1)) false 128 12 true ((3, 6) ∷ ((6, 25) ∷ ((25, 47) ∷ ((47, 48) ∷ ((48, 29) ∷ ((29, 45) ∷ ((45, 7) ∷ ((7, 35) ∷ ((35, 52) ∷ ((52, 50) ∷ ((50, 12) ∷ ((12, 51) ∷ ((51, 49) ∷ ((49, 20) ∷ ((20, 11) ∷ ((11, 15) ∷ ((15, 56) ∷ ((56, 33) ∷ ((33, 59) ∷ ((59, 24) ∷ ((24, 4) ∷ ((4, 62) ∷ ((62, 30) ∷ ((30, 60) ∷ ((60, 16) ∷ ((16, 22) ∷ ((22, 14) ∷ ((14, 13) ∷ ((13, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((6, 0), 0)))) (extend (step true 1 127 false false false true 0 none (0, (some 2)) 5 4) (5, 4) (valid (route (0, (some 2)) true 128 6 true ((4, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((4, 1), 9)))))
+    ≡ (valid (route (0, (some 2)) true 128 7 true ((5, 4) ∷ ((4, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((5, 1), 4)))
+case-263 = refl
+
+case-264 : (least (extend (step true 2 127 true true false true 1 none (0, (some 2)) 8 7) (8, 4) (valid (route (0, (some 2)) true 127 7 true ((4, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((10, 1), 0)))) (extend (step true 4 127 true false false true 0 none (0, (some 2)) 8 2) (8, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ (valid (route (0, (some 2)) true 127 4 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 2)))
+case-264 = refl
+
+case-265 : (least (extend (step true 1 255 false false false false 0 none (0, (some 1)) 3 0) (3, 5) (valid (route (0, (some 1)) false 128 7 true ((5, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((5, 1), 1)))) (extend (step true 4 127 false true false true 1 none (0, (some 1)) 3 8) (3, 6) (valid (route (0, (some 1)) false 128 9 true ((6, 5) ∷ ((5, 7) ∷ ((7, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))))) ((5, 0), 0)))))
+    ≡ (valid (route (0, (some 1)) false 255 8 true ((3, 5) ∷ ((5, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((5, 1), 0)))
+case-265 = refl
+
+case-266 : (least (extend (step true 2 0 false false false true 0 none (1, (some 2)) 7 5) (7, 5) (valid (route (1, (some 2)) false 255 12 true ((5, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((8, 0), 0)))) (extend (step true 2 0 false false false true 0 none (1, (some 2)) 7 6) (7, 10) (valid (route (1, (some 2)) false 255 12 true ((10, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((8, 0), 0)))))
+    ≡ (valid (route (1, (some 2)) false 255 14 true ((7, 5) ∷ ((5, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((7, 1), 5)))
+case-266 = refl
+
+case-267 : (least (extend (step true 1 122 true false false true 0 none (1, (some 1)) 10 2) (10, 6) (valid (route (1, (some 1)) false 0 0 true ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 1), 4)))) (extend (step true 1 122 true false false true 0 none (1, (some 1)) 10 3) (10, 7) (valid (route (1, (some 1)) false 0 0 true ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 1), 4)))))
+    ≡ (valid (route (1, (some 1)) true 122 1 true ((10, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((10, 1), 2)))
+case-267 = refl
+
+case-268 : (least (extend (step true 1 127 true false false true 0 none (0, (some 2)) 10 4) (10, 8) (valid (route (0, (some 2)) true 128 3 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 1)))) (extend (step true 1 127 true false false true 0 none (0, (some 2)) 10 5) (10, 7) (valid (route (0, (some 2)) true 128 3 false ((7, 116) ∷ ((116, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 1)))))
+    ≡ (valid (route (0, (some 2)) true 128 4 false ((10, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 4)))
+case-268 = refl
+
+case-269 : (least (extend (step true 3 128 false false false true 1 none (2, (some 2)) 9 1) (9, 5) (valid (route (1, (some 2)) false 127 6 false ((5, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 4)))) (extend (step true 3 128 false true false true 1 none (2, (some 2)) 9 2) (9, 10) (valid (route (1, (some 2)) false 127 6 false ((10, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 4)))))
+    ≡ (valid (route (2, (some 2)) false 128 9 false ((9, 5) ∷ ((5, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((9, 0), 1)))
+case-269 = refl
+
+case-270 : (least (extend (step true 11 0 true true false false 0 none (0, (some 1)) 10 0) (10, 5) (valid (route (0, (some 0)) true 122 10 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 7)))) (extend (step true 2 255 false true false true 0 none (0, (some 1)) 10 6) (10, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ (valid (route (0, (some 1)) false 255 2 true ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 1), 6)))
+case-270 = refl
+
+case-271 : (least (extend (step true 3 0 false true true true 0 none (1, (some 0)) 5 2) (5, 6) (valid (route (1, (some 0)) false 122 6 false ((6, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 2)))) (extend (step true 3 0 false true true true 0 none (1, (some 0)) 5 3) (5, 4) (valid (route (1, (some 0)) false 122 6 false ((4, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 2)))))
+    ≡ (valid (route (1, (some 0)) false 122 9 true ((5, 6) ∷ ((6, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((5, 1), 2)))
+case-271 = refl
+
+case-272 : (least (extend (step true 1 128 false true true true 1 none (2, (some 0)) 4 9) (4, 5) (valid (route (1, (some 0)) false 128 7 false ((5, 10) ∷ ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((5, 0), 8)))) (extend (step true 1 127 false false false true 0 none (2, (some 0)) 4 7) (4, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ (valid (route (0, (some 1)) false 127 1 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 7)))
+case-272 = refl
+
+case-273 : (least (extend (step true 7 0 true false false false 0 none (0, (some 2)) 6 0) (6, 5) (valid (route (0, (some 2)) false 255 10 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 6)))) (extend (step true 4 127 false true false false 0 none (0, (some 2)) 6 0) (6, 10) (valid (route (0, (some 0)) false 127 8 false ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 0), 1)))))
+    ≡ (valid (route (0, (some 2)) true 255 17 false ((6, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 0)))
+case-273 = refl
+
+case-274 : (least (extend (step true 1 122 false false false true 0 none (0, (some 1)) 5 4) (5, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 8 127 false true false false 0 none (0, (some 1)) 5 0) (5, 6) (valid (route (0, (some 2)) false 128 7 true ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 1), 1)))))
+    ≡ (valid (route (0, (some 2)) false 128 15 true ((5, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 0)))
+case-274 = refl
+
+case-275 : (least (extend (step true 1 255 false false false false 0 none (1, (some 2)) 4 0) (4, 3) (valid (route (0, (some 2)) false 128 0 true ((3, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((3, 1), 2)))) (extend (step true 1 255 false false false false 0 none (1, (some 2)) 4 0) (4, 6) (valid (route (0, (some 2)) false 128 0 true ((6, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 2)))))
+    ≡ (valid (route (0, (some 2)) false 255 1 true ((4, 3) ∷ ((3, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((3, 1), 0)))
+case-275 = refl
+
+case-276 : (least (extend (step true 11 0 false true false false 0 none (0, (some 1)) 4 0) (4, 7) (valid (route (1, (some 1)) true 127 2 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 7)))) (extend (step true 11 0 false true false false 0 none (0, (some 1)) 4 0) (4, 10) (valid (route (1, (some 1)) true 127 2 false ((10, 187) ∷ ((187, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 7)))))
+    ≡ invalid
+case-276 = refl
+
+case-277 : (least (extend (step true 5 122 false false false false 0 none (0, (some 0)) 6 0) (6, 7) (valid (route (0, (some 0)) true 128 0 false ((7, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 9)))) (extend (step true 2 255 false false false true 0 none (0, (some 0)) 6 8) (6, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ (valid (route (0, (some 0)) false 255 2 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 8)))
+case-277 = refl
+
+case-278 : (least (extend (step true 1 122 true false false true 1 none (3, (some 2)) 5 4) (5, 6) (valid (route (1, (some 2)) false 122 10 false ((6, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 5)))) (extend (step true 1 122 true false false true 1 none (3, (some 2)) 5 5) (5, 9) (valid (route (1, (some 2)) false 122 10 false ((9, 8) ∷ ((8, 108) ∷ ((108, 2) ∷ ((2, 1) ∷ [])))) ((9, 0), 5)))))
+    ≡ (valid (route (2, (some 2)) true 122 11 false ((5, 6) ∷ ((6, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((5, 0), 4)))
+case-278 = refl
+
+case-279 : (least (extend (step true 4 255 false false false true 0 none (1, (some 0)) 5 9) (5, 7) (valid (route (1, (some 0)) false 128 12 false ((7, 10) ∷ ((10, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ [])))) ((10, 0), 0)))) (extend (step true 3 122 false true false true 0 none (1, (some 0)) 5 8) (5, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ (valid (route (0, (some 0)) false 122 3 true ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 1), 8)))
+case-279 = refl
+
+case-280 : (least (extend (step true 3 0 true false false false 0 none (0, (some 1)) 7 0) (7, 4) (valid (route (0, (some 1)) false 255 8 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 6)))) (extend (step true 3 128 false false false true 1 none (0, (some 1)) 7 3) (7, 9) (valid (route (1, (some 1)) false 128 1 true ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 1), 6)))))
+    ≡ (valid (route (0, (some 1)) true 255 11 false ((7, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 0)))
+case-280 = refl
+
+case-281 : (least (extend (step true 2 255 false false false true 0 none (0, (some 1)) 7 6) (7, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 1 128 false true true true 0 none (0, (some 1)) 7 8) (7, 5) (valid (route (1, (some 1)) true 255 10 true ((5, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 0)))))
+    ≡ (valid (route (0, (some 1)) false 255 2 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 6)))
+case-281 = refl
+
+case-282 : (least (extend (step true 3 127 false false false false 0 none (0, (some 2)) 8 0) (8, 7) (valid (route (0, (some 1)) false 122 2 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 1)))) (extend (step true 4 0 false false false true 0 none (0, (some 2)) 8 3) (8, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ invalid
+case-282 = refl
+
+case-283 : (least (extend (step true 2 128 true true false false 0 none (1, (some 0)) 7 0) (7, 6) (valid (route (0, (some 0)) false 127 6 false ((6, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 7)))) (extend (step true 7 128 true false false false 0 none (1, (some 0)) 7 0) (7, 10) (valid (route (1, (some 2)) false 255 0 true ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 1), 2)))))
+    ≡ (valid (route (0, (some 0)) true 128 8 true ((7, 6) ∷ ((6, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((6, 0), 0)))
+case-283 = refl
+
+case-284 : (least (extend (step true 2 128 false true false true 1 none (2, (some 0)) 9 8) (9, 5) (valid (route (1, (some 0)) false 127 11 false ((5, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 3)))) (extend (step true 2 128 false true false true 1 none (2, (some 0)) 9 9) (9, 10) (valid (route (1, (some 0)) false 127 11 false ((10, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 3)))))
+    ≡ (valid (route (2, (some 0)) false 128 13 true ((9, 5) ∷ ((5, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((9, 1), 8)))
+case-284 = refl
+
+case-285 : (least (extend (step true 2 0 false true false true 0 none (0, (some 0)) 8 5) (8, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 4 122 false false false false 0 none (0, (some 0)) 8 0) (8, 7) (valid (route (0, (some 2)) false 127 4 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 7)))))
+    ≡ (valid (route (0, (some 2)) false 127 8 false ((8, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 0)))
+case-285 = refl
+
+case-286 : (least (extend (step true 2 255 false false false true 0 none (0, (some 2)) 9 1) (9, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 4 0 false true false false 0 none (0, (some 2)) 9 0) (9, 7) (valid (route (0, (some 1)) false 0 5 false ((7, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 4)))))
+    ≡ (valid (route (0, (some 2)) false 255 2 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 1)))
+case-286 = refl
+
+case-287 : (least (extend (step true 10 128 false false false false 0 none (0, (some 0)) 4 0) (4, 10) (valid (route (0, (some 0)) false 0 9 true ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 1), 9)))) (extend (step true 10 128 false false false false 0 none (0, (some 0)) 4 0) (4, 8) (valid (route (0, (some 0)) false 0 9 true ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 1), 9)))))
+    ≡ (valid (route (0, (some 0)) false 128 19 true ((4, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((8, 1), 0)))
+case-287 = refl
+
+case-288 : (least (extend (step true 6 127 true true false false 0 none (0, (some 0)) 9 0) (9, 6) (valid (route (0, (some 0)) false 255 11 false ((6, 5) ∷ ((5, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((6, 0), 9)))) (extend (step true 6 127 true false false false 0 none (0, (some 0)) 9 0) (9, 8) (valid (route (0, (some 0)) false 255 11 false ((8, 5) ∷ ((5, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((8, 0), 9)))))
+    ≡ (valid (route (0, (some 0)) true 255 17 false ((9, 8) ∷ ((8, 5) ∷ ((5, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))))) ((8, 0), 0)))
+case-288 = refl
+
+case-289 : (least (extend (step true 2 127 false false false true 0 none (1, (some 0)) 9 1) (9, 10) (valid (route (0, (some 0)) false 127 9 true ((10, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((8, 1), 0)))) (extend (step true 2 127 false true false true 0 none (1, (some 0)) 9 2) (9, 4) (valid (route (0, (some 0)) false 127 9 true ((4, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((8, 1), 0)))))
+    ≡ (valid (route (0, (some 0)) false 127 11 true ((9, 10) ∷ ((10, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ [])))) ((9, 1), 1)))
+case-289 = refl
+
+case-290 : (least (extend (step true 11 0 true false false false 0 none (1, (some 1)) 10 0) (10, 5) (valid (route (1, (some 1)) false 255 8 false ((5, 9) ∷ ((9, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((5, 0), 1)))) (extend (step true 11 0 true false false false 0 none (1, (some 1)) 10 0) (10, 4) (valid (route (1, (some 1)) false 255 8 false ((4, 9) ∷ ((9, 7) ∷ ((7, 114) ∷ ((114, 2) ∷ ((2, 1) ∷ []))))) ((4, 0), 1)))))
+    ≡ (valid (route (1, (some 1)) true 255 19 false ((10, 5) ∷ ((5, 9) ∷ ((9, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))))) ((5, 0), 0)))
+case-290 = refl
+
+case-291 : (least (extend (step true 9 255 false false false false 0 none (1, (some 2)) 5 0) (5, 8) (valid (route (1, (some 2)) false 0 11 true ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 1), 8)))) (extend (step true 6 128 false false false false 0 none (1, (some 2)) 5 0) (5, 6) (valid (route (0, (some 0)) false 127 3 true ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 1), 1)))))
+    ≡ (valid (route (0, (some 0)) false 128 9 true ((5, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 0)))
+case-291 = refl
+
+case-292 : (least (extend (step true 3 255 false true false true 0 none (0, (some 2)) 3 4) (3, 9) (valid (route (0, (some 2)) false 255 4 false ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 0)))) (extend (step true 3 255 false true false true 0 none (0, (some 2)) 3 5) (3, 7) (valid (route (0, (some 2)) false 255 4 false ((7, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 0)))))
+    ≡ (valid (route (0, (some 2)) false 255 7 true ((3, 9) ∷ ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ [])))) ((3, 1), 4)))
+case-292 = refl
+
+case-293 : (least (extend (step true 3 127 true true false true 0 none (0, (some 1)) 7 4) (7, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 11 127 false false false false 0 none (0, (some 1)) 7 0) (7, 6) (valid (route (0, (some 1)) false 122 2 true ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 1), 3)))))
+    ≡ (valid (route (0, (some 1)) false 127 13 true ((7, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 1), 0)))
+case-293 = refl
+
+case-294 : (least (extend (step true 2 127 false true false true 0 none (1, (some 1)) 9 7) (9, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 1 127 false true false false 0 none (1, (some 1)) 9 0) (9, 6) (valid (route (0, (some 1)) false 122 3 false ((6, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 5)))))
+    ≡ (valid (route (0, (some 1)) false 127 2 true ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 1), 7)))
+case-294 = refl
+
+case-295 : (least (extend (step true 2 0 false true false true 0 none (0, (some 0)) 6 4) (6, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 2 127 false true false false 0 none (0, (some 0)) 6 0) (6, 4) (valid (route (0, (some 1)) false 255 9 false ((4, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 9)))))
+    ≡ (valid (route (0, (some 1)) false 255 11 true ((6, 4) ∷ ((4, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((4, 0), 0)))
+case-295 = refl
+
+case-296 : (least (extend (step true 2 0 false false false false 0 none (0, (some 0)) 4 0) (4, 8) (valid (route (0, (some 0)) false 127 3 false ((8, 5) ∷ ((5, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((8, 0), 7)))) (extend (step true 12 122 false true false false 0 none (0, (some 0)) 4 0) (4, 10) (valid (route (1, (some 0)) true 122 10 false ((10, 8) ∷ ((8, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((10, 0), 6)))))
+    ≡ (valid (route (0, (some 0)) false 127 5 false ((4, 8) ∷ ((8, 5) ∷ ((5, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))))) ((8, 0), 0)))
+case-296 = refl
+
+case-297 : (least (extend (step true 10 122 false false false false 0 none (1, (some 0)) 5 0) (5, 6) (valid (route (1, (some 0)) false 127 9 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 2)))) (extend (step true 10 122 false true false false 0 none (1, (some 0)) 5 0) (5, 7) (valid (route (1, (some 0)) false 127 9 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 2)))))
+    ≡ (valid (route (1, (some 0)) false 127 19 false ((5, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ []))) ((6, 0), 0)))
+case-297 = refl
+
+case-298 : (least (extend (step true 3 122 false true false true 0 none (0, (some 0)) 8 5) (8, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 5 122 false false false false 0 none (0, (some 0)) 8 0) (8, 4) (valid (route (1, (some 1)) false 255 7 true ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 1), 8)))))
+    ≡ (valid (route (0, (some 0)) false 122 3 true ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 1), 5)))
+case-298 = refl
+
+case-299 : (least (extend (step true 3 0 false false false false 0 none (1, (some 0)) 8 0) (8, 9) (valid (route (1, (some 0)) false 255 7 false ((9, 10) ∷ ((10, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 8)))) (extend (step true 4 128 false true false true 0 none (1, (some 0)) 8 6) (8, 10) (valid (route (1, (some 0)) false 127 12 false ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 0)))))
+    ≡ (valid (route (1, (some 0)) false 128 16 true ((8, 10) ∷ ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((8, 1), 6)))
+case-299 = refl
+
+case-300 : (least (extend (step true 6 255 true true false false 0 none (0, (some 0)) 9 0) (9, 8) (valid (route (0, (some 0)) false 122 11 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 8)))) (extend (step true 6 255 true true false false 0 none (0, (some 0)) 9 0) (9, 10) (valid (route (0, (some 0)) false 122 11 false ((10, 2) ∷ ((2, 1) ∷ [])) ((10, 0), 8)))))
+    ≡ (valid (route (0, (some 0)) true 255 17 true ((9, 8) ∷ ((8, 2) ∷ ((2, 1) ∷ []))) ((8, 0), 0)))
+case-300 = refl
+
+case-301 : (least (extend (step true 3 255 false false false true 1 none (1, (some 1)) 3 2) (3, 7) (valid (route (0, (some 1)) false 122 2 false ((7, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 3)))) (extend (step true 3 255 false false false true 1 none (1, (some 1)) 3 3) (3, 8) (valid (route (0, (some 1)) false 122 2 false ((8, 5) ∷ ((5, 135) ∷ ((135, 2) ∷ ((2, 1) ∷ [])))) ((8, 0), 3)))))
+    ≡ (valid (route (1, (some 1)) false 255 5 false ((3, 7) ∷ ((7, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((3, 0), 2)))
+case-301 = refl
+
+case-302 : (least (extend (step true 2 122 false true false true 0 none (0, (some 2)) 5 7) (5, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 1 255 true false false false 0 none (0, (some 2)) 5 0) (5, 7) (valid (route (0, (some 2)) false 255 5 true ((7, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((7, 1), 6)))))
+    ≡ (valid (route (0, (some 2)) false 122 2 true ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 1), 7)))
+case-302 = refl
+
+case-303 : (least (extend (step true 7 128 false true false false 0 none (1, (some 1)) 10 0) (10, 8) (valid (route (1, (some 1)) false 127 0 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 8)))) (extend (step true 7 128 false true false false 0 none (1, (some 1)) 10 0) (10, 4) (valid (route (1, (some 1)) false 127 0 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 8)))))
+    ≡ (valid (route (1, (some 1)) false 128 7 true ((10, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 0)))
+case-303 = refl
+
+case-304 : (least (extend (step true 10 255 false false false false 0 none (1, (some 0)) 5 0) (5, 9) (valid (route (1, (some 0)) false 255 2 false ((9, 2) ∷ ((2, 1) ∷ [])) ((9, 0), 8)))) (extend (step true 7 128 false false false false 0 none (1, (some 0)) 5 0) (5, 4) (valid (route (1, (some 2)) false 255 2 true ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 1), 3)))))
+    ≡ (valid (route (1, (some 2)) false 255 9 true ((5, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((4, 1), 0)))
+case-304 = refl
+
+case-305 : (least (extend (step true 1 0 false true true true 1 none (3, (some 2)) 10 7) (10, 8) (valid (route (1, (some 2)) false 0 11 false ((8, 3) ∷ ((3, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((8, 0), 6)))) (extend (step true 1 0 false true true true 1 none (3, (some 2)) 10 8) (10, 4) (valid (route (1, (some 2)) false 0 11 false ((4, 3) ∷ ((3, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((4, 0), 6)))))
+    ≡ (valid (route (2, (some 2)) false 0 12 true ((10, 8) ∷ ((8, 3) ∷ ((3, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))))) ((10, 1), 7)))
+case-305 = refl
+
+case-306 : (least (extend (step true 4 128 false false false true 0 none (0, (some 0)) 7 5) (7, 2) (valid (route (0, (some 0)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 9 128 false true false false 0 none (0, (some 0)) 7 0) (7, 9) (valid (route (1, (some 0)) false 127 2 false ((9, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((9, 0), 7)))))
+    ≡ (valid (route (0, (some 0)) false 128 4 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 5)))
+case-306 = refl
+
+case-307 : (least (extend (step true 3 0 true false true true 0 none (1, (some 2)) 6 7) (6, 8) (valid (route (1, (some 1)) false 127 1 true ((8, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((8, 1), 6)))) (extend (step true 3 0 true false true true 0 none (1, (some 2)) 6 8) (6, 10) (valid (route (1, (some 1)) false 127 1 true ((10, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((10, 1), 6)))))
+    ≡ invalid
+case-307 = refl
+
+case-308 : (least (extend (step true 9 128 false false false false 0 none (0, (some 0)) 3 0) (3, 6) (valid (route (0, (some 0)) false 255 8 false ((6, 2) ∷ ((2, 1) ∷ [])) ((6, 0), 4)))) (extend (step true 9 128 false false false false 0 none (0, (some 0)) 3 0) (3, 4) (valid (route (0, (some 0)) false 255 8 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 4)))))
+    ≡ (valid (route (0, (some 0)) false 255 17 false ((3, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 0)))
+case-308 = refl
+
+case-309 : (least (extend (step true 4 122 false false false true 0 none (0, (some 2)) 3 9) (3, 2) (valid (route (0, (some 2)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 2 122 true true true true 0 none (0, (some 2)) 3 4) (3, 7) (valid (route (1, (some 2)) true 122 10 true ((7, 4) ∷ ((4, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((7, 1), 4)))))
+    ≡ (valid (route (0, (some 2)) false 122 4 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 9)))
+case-309 = refl
+
+case-310 : (least (extend (step true 1 128 false false true true 0 none (1, (some 0)) 3 6) (3, 4) (valid (route (1, (some 1)) false 122 12 true ((4, 5) ∷ ((5, 51) ∷ ((51, 50) ∷ ((50, 12) ∷ ((12, 18) ∷ ((18, 41) ∷ ((41, 44) ∷ ((44, 53) ∷ ((53, 59) ∷ ((59, 9) ∷ ((9, 52) ∷ ((52, 33) ∷ ((33, 13) ∷ ((13, 57) ∷ ((57, 30) ∷ ((30, 35) ∷ ((35, 8) ∷ ((8, 36) ∷ ((36, 60) ∷ ((60, 38) ∷ ((38, 29) ∷ ((29, 10) ∷ ((10, 20) ∷ ((20, 14) ∷ ((14, 54) ∷ ((54, 17) ∷ ((17, 32) ∷ ((32, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))) ((5, 1), 0)))) (extend (step true 1 128 false true true true 0 none (1, (some 0)) 3 7) (3, 7) (valid (route (1, (some 1)) false 122 12 true ((7, 5) ∷ ((5, 51) ∷ ((51, 50) ∷ ((50, 12) ∷ ((12, 18) ∷ ((18, 41) ∷ ((41, 44) ∷ ((44, 53) ∷ ((53, 59) ∷ ((59, 9) ∷ ((9, 52) ∷ ((52, 33) ∷ ((33, 13) ∷ ((13, 57) ∷ ((57, 30) ∷ ((30, 35) ∷ ((35, 8) ∷ ((8, 36) ∷ ((36, 60) ∷ ((60, 38) ∷ ((38, 29) ∷ ((29, 10) ∷ ((10, 20) ∷ ((20, 14) ∷ ((14, 54) ∷ ((54, 17) ∷ ((17, 32) ∷ ((32, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))) ((5, 1), 0)))))
+    ≡ invalid
+case-310 = refl
+
+case-311 : (least (extend (step true 4 0 false false false true 0 none (2, (some 1)) 9 8) (9, 10) (valid (route (1, (some 1)) false 122 17 false ((10, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((4, 0), 0)))) (extend (step true 1 127 true true true true 0 none (2, (some 1)) 9 9) (9, 4) (valid (route (0, (some 0)) false 255 1 false ((4, 2) ∷ ((2, 1) ∷ [])) ((4, 0), 4)))))
+    ≡ (valid (route (0, (some 0)) true 255 2 true ((9, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 9)))
+case-311 = refl
+
+case-312 : (least (extend (step true 3 127 false false false true 0 none (0, (some 2)) 4 5) (4, 7) (valid (route (0, (some 2)) false 122 1 true ((7, 10) ∷ ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((7, 1), 8)))) (extend (step true 3 127 false false false true 0 none (0, (some 2)) 4 6) (4, 5) (valid (route (0, (some 2)) false 122 1 true ((5, 10) ∷ ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((5, 1), 8)))))
+    ≡ (valid (route (0, (some 2)) false 127 4 true ((4, 7) ∷ ((7, 10) ∷ ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))))) ((4, 1), 5)))
+case-312 = refl
+
+case-313 : (least (extend (step true 4 0 false false false true 1 none (2, (some 2)) 4 9) (4, 8) (valid (route (1, (some 2)) false 128 6 true ((8, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((8, 1), 9)))) (extend (step true 4 0 false false false true 1 none (2, (some 2)) 4 1) (4, 9) (valid (route (1, (some 2)) false 128 6 true ((9, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((9, 1), 9)))))
+    ≡ (valid (route (2, (some 2)) false 128 10 true ((4, 9) ∷ ((9, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) ((4, 1), 1)))
+case-313 = refl
+
+case-314 : (least (extend (step true 8 128 false true false false 0 none (0, (some 1)) 4 0) (4, 7) (valid (route (0, (some 1)) false 128 10 false ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 0), 8)))) (extend (step true 8 128 false false false false 0 none (0, (some 1)) 4 0) (4, 5) (valid (route (0, (some 1)) false 128 10 false ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 0), 8)))))
+    ≡ (valid (route (0, (some 1)) false 128 18 false ((4, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ []))) ((5, 0), 0)))
+case-314 = refl
+
+case-315 : (least (extend (step true 1 255 false false false false 0 none (1, (some 1)) 3 0) (3, 7) (valid (route (1, (some 1)) false 0 11 true ((7, 2) ∷ ((2, 1) ∷ [])) ((7, 1), 6)))) (extend (step true 5 127 false false false false 0 none (1, (some 1)) 3 0) (3, 10) (valid (route (1, (some 2)) false 255 9 true ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ []))) ((10, 1), 4)))))
+    ≡ (valid (route (1, (some 2)) false 255 14 true ((3, 10) ∷ ((10, 9) ∷ ((9, 2) ∷ ((2, 1) ∷ [])))) ((10, 1), 0)))
+case-315 = refl
+
+case-316 : (least (extend (step true 2 122 false false false true 0 none (1, (some 1)) 8 1) (8, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))) (extend (step true 3 255 false false false false 0 none (1, (some 1)) 8 0) (8, 3) (valid (route (1, (some 0)) false 127 4 false ((3, 2) ∷ ((2, 1) ∷ [])) ((3, 0), 6)))))
+    ≡ (valid (route (0, (some 1)) false 122 2 false ((8, 2) ∷ ((2, 1) ∷ [])) ((8, 0), 1)))
+case-316 = refl
+
+case-317 : (least (extend (step true 2 128 false true false false 0 none (2, (some 1)) 4 0) (4, 5) (valid (route (1, (some 1)) false 0 8 true ((5, 2) ∷ ((2, 1) ∷ [])) ((5, 1), 5)))) (extend (step true 9 128 false true false false 0 none (2, (some 1)) 4 0) (4, 10) (valid (route (0, (some 0)) false 127 0 false ((10, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ []))) ((10, 0), 5)))))
+    ≡ (valid (route (0, (some 0)) false 128 9 true ((4, 10) ∷ ((10, 7) ∷ ((7, 2) ∷ ((2, 1) ∷ [])))) ((10, 0), 0)))
+case-317 = refl
+
+case-318 : (least (extend (step true 2 127 false true true true 0 none (0, (some 1)) 5 6) (5, 3) (valid (route (0, (some 0)) true 255 20 false ((3, 8) ∷ ((8, 6) ∷ ((6, 2) ∷ ((2, 1) ∷ [])))) ((8, 0), 0)))) (extend (step true 1 255 false false false false 0 none (0, (some 1)) 5 0) (5, 7) (valid (route (1, (some 0)) false 127 3 false ((7, 3) ∷ ((3, 2) ∷ ((2, 1) ∷ []))) ((7, 0), 9)))))
+    ≡ invalid
+case-318 = refl
+
+case-319 : (least (extend (step true 5 255 false false false false 0 none (0, (some 2)) 5 0) (5, 8) (valid (route (0, (some 2)) false 122 4 false ((8, 6) ∷ ((6, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ [])))) ((8, 0), 2)))) (extend (step true 1 0 true false false true 0 none (0, (some 2)) 5 6) (5, 2) (valid (route (0, (some 1)) false 0 0 false ((2, 1) ∷ []) ((2, 0), 0)))))
+    ≡ (valid (route (0, (some 2)) false 255 9 false ((5, 8) ∷ ((8, 6) ∷ ((6, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ []))))) ((8, 0), 0)))
+case-319 = refl
+
+case-320 : (least (extend (step true 8 128 false false false false 0 none (0, (some 2)) 8 0) (8, 7) (valid (route (0, (some 2)) false 128 6 true ((7, 37) ∷ ((37, 23) ∷ ((23, 47) ∷ ((47, 30) ∷ ((30, 49) ∷ ((49, 46) ∷ ((46, 36) ∷ ((36, 24) ∷ ((24, 21) ∷ ((21, 52) ∷ ((52, 25) ∷ ((25, 26) ∷ ((26, 10) ∷ ((10, 18) ∷ ((18, 58) ∷ ((58, 60) ∷ ((60, 9) ∷ ((9, 38) ∷ ((38, 29) ∷ ((29, 27) ∷ ((27, 4) ∷ ((4, 41) ∷ ((41, 50) ∷ ((50, 43) ∷ ((43, 12) ∷ ((12, 61) ∷ ((61, 35) ∷ ((35, 44) ∷ ((44, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((7, 1), 4)))) (extend (step true 8 128 false false false false 0 none (0, (some 2)) 8 0) (8, 6) (valid (route (0, (some 2)) false 128 6 true ((6, 37) ∷ ((37, 23) ∷ ((23, 47) ∷ ((47, 30) ∷ ((30, 49) ∷ ((49, 46) ∷ ((46, 36) ∷ ((36, 24) ∷ ((24, 21) ∷ ((21, 52) ∷ ((52, 25) ∷ ((25, 26) ∷ ((26, 10) ∷ ((10, 18) ∷ ((18, 58) ∷ ((58, 60) ∷ ((60, 9) ∷ ((9, 38) ∷ ((38, 29) ∷ ((29, 27) ∷ ((27, 4) ∷ ((4, 41) ∷ ((41, 50) ∷ ((50, 43) ∷ ((43, 12) ∷ ((12, 61) ∷ ((61, 35) ∷ ((35, 44) ∷ ((44, 2) ∷ ((2, 1) ∷ [])))))))))))))))))))))))))))))) ((6, 1), 4)))))
+    ≡ (valid (route (0, (some 2)) false 128 14 true ((8, 6) ∷ ((6, 37) ∷ ((37, 23) ∷ ((23, 47) ∷ ((47, 30) ∷ ((30, 49) ∷ ((49, 46) ∷ ((46, 36) ∷ ((36, 24) ∷ ((24, 21) ∷ ((21, 52) ∷ ((52, 25) ∷ ((25, 26) ∷ ((26, 10) ∷ ((10, 18) ∷ ((18, 58) ∷ ((58, 60) ∷ ((60, 9) ∷ ((9, 38) ∷ ((38, 29) ∷ ((29, 27) ∷ ((27, 4) ∷ ((4, 41) ∷ ((41, 50) ∷ ((50, 43) ∷ ((43, 12) ∷ ((12, 61) ∷ ((61, 35) ∷ ((35, 44) ∷ ((44, 2) ∷ ((2, 1) ∷ []))))))))))))))))))))))))))))))) ((6, 1), 0)))
+case-320 = refl

@@ -1,0 +1,297 @@
+//! Timestamps and timescales.
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::time::Duration;
+
+use kio::clock::{Instant, Wall};
+
+use crate::coding::varint::MAX_QUIC;
+
+const MAX_TIMESTAMP: u64 = 0x1fff_ffff_ffff_ffff;
+
+/// `value * to / from`, if it is a timestamp.
+const fn rescale(value: u64, from: u64, to: u64) -> Option<u64>
+    requires { 1 ≤ from }
+    ensures bounded { (scaled : ℕ) → result ≡ Some scaled → (scaled ≤ 0x1fffffffffffffff) × (scaled ≡ value * to / from) }
+{
+    let scaled = value as u128 * to as u128 / from as u128;
+    if scaled <= MAX_TIMESTAMP as u128 { Some(scaled as u64) } else { None }
+}
+
+/// Returned when a [`Timestamp`] or [`Timescale`] operation would exceed its range.
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub struct TimeOverflow;
+
+impl fmt::Display for TimeOverflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("time overflow")
+    }
+}
+
+/// The number of units per second: never zero, and at most a QUIC varint's largest value.
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Timescale {
+    units: u64,
+    ghost fits: { (1 ≤ units) × (units ≤ 0x3fffffffffffffff) },
+}
+
+impl Timescale {
+    /// One unit per second.
+    pub const SECOND: Timescale = Timescale { units: 1 };
+    /// 1,000 units per second.
+    pub const MILLI: Timescale = Timescale { units: 1_000 };
+    /// 1,000,000 units per second.
+    pub const MICRO: Timescale = Timescale { units: 1_000_000 };
+    /// 1,000,000,000 units per second.
+    pub const NANO: Timescale = Timescale { units: 1_000_000_000 };
+
+    /// The scale of this many units per second.
+    pub const fn new(units: u64) -> Result<Timescale, TimeOverflow>
+        ensures inverse {
+            1 ≤ units → units ≤ 0x3fffffffffffffff → (scale : _) × (result ≡ Ok scale) × (scale.units ≡ units)
+        }
+    {
+        if units == 0 || units > MAX_QUIC { Err(TimeOverflow) } else { Ok(Timescale { units }) }
+    }
+
+    /// The units per second.
+    pub const fn as_u64(self) -> u64
+        ensures { (result ≡ self.units) × (1 ≤ result) }
+    {
+        self.units
+    }
+}
+
+impl fmt::Debug for Timescale {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.units {
+            1 => f.write_str("Timescale::SECOND"),
+            1_000 => f.write_str("Timescale::MILLI"),
+            1_000_000 => f.write_str("Timescale::MICRO"),
+            1_000_000_000 => f.write_str("Timescale::NANO"),
+            units => write!(f, "Timescale({units})"),
+        }
+    }
+}
+
+impl fmt::Display for Timescale {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.units, f)
+    }
+}
+
+/// A timestamp in some scale, or a bare key that has none.
+///
+/// A scaled value is at most `2^61 - 1`, so that a zigzag delta of two fits a QUIC varint.
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+pub struct Timestamp {
+    value: u64,
+    scale: Option<Timescale>,
+}
+
+impl Timestamp {
+    /// The zero timestamp.
+    pub const ZERO: Timestamp = Timestamp { value: 0, scale: Some(Timescale::SECOND) };
+
+    /// `value` units of `scale`.
+    pub const fn new(value: u64, scale: Timescale) -> Result<Timestamp, TimeOverflow> {
+        Timestamp::bounded(value, Some(scale))
+    }
+
+    /// A key that orders like a timestamp, without a scale.
+    pub const fn unscaled(key: u64) -> Timestamp {
+        Timestamp { value: key, scale: None }
+    }
+
+    const fn bounded(value: u64, scale: Option<Timescale>) -> Result<Timestamp, TimeOverflow> {
+        if scale.is_some() && value > MAX_TIMESTAMP { Err(TimeOverflow) } else { Ok(Timestamp { value, scale }) }
+    }
+
+    /// `value` units, of which a second has `units_per_second`.
+    pub const fn from_scale(value: u64, units_per_second: u64) -> Result<Timestamp, TimeOverflow> {
+        Timestamp::new(value, Timescale::new(units_per_second)?)
+    }
+
+    /// This many seconds.
+    pub const fn from_secs(seconds: u64) -> Result<Timestamp, TimeOverflow> {
+        Timestamp::new(seconds, Timescale::SECOND)
+    }
+
+    /// This many milliseconds.
+    pub const fn from_millis(millis: u64) -> Result<Timestamp, TimeOverflow> {
+        Timestamp::new(millis, Timescale::MILLI)
+    }
+
+    /// This many microseconds.
+    pub const fn from_micros(micros: u64) -> Result<Timestamp, TimeOverflow> {
+        Timestamp::new(micros, Timescale::MICRO)
+    }
+
+    /// This many nanoseconds.
+    pub const fn from_nanos(nanos: u64) -> Result<Timestamp, TimeOverflow> {
+        Timestamp::new(nanos, Timescale::NANO)
+    }
+
+    /// The raw value, in units of [`scale`](Timestamp::scale).
+    pub const fn value(self) -> u64 {
+        self.value
+    }
+
+    /// The scale, or `None` for a bare key.
+    pub const fn scale(self) -> Option<Timescale> {
+        self.scale
+    }
+
+    /// Whether the value is zero.
+    pub const fn is_zero(self) -> bool {
+        self.value == 0
+    }
+
+    const fn scaled(self) -> Result<Timescale, TimeOverflow> {
+        match self.scale {
+            Some(scale) => Ok(scale),
+            None => Err(TimeOverflow),
+        }
+    }
+
+    /// This time in another scale, rounded down.
+    pub const fn convert(self, new_scale: Timescale) -> Result<Timestamp, TimeOverflow> {
+        let scale = self.scaled()?;
+        if scale.as_u64() == new_scale.as_u64() {
+            return Ok(self);
+        }
+        match rescale(self.value, scale.as_u64(), new_scale.as_u64()) {
+            Some(value) => Ok(Timestamp { value, scale: Some(new_scale) }),
+            None => Err(TimeOverflow),
+        }
+    }
+
+    /// The value in another scale, rounded down.
+    pub const fn as_scale(self, target: Timescale) -> Result<u128, TimeOverflow> {
+        let scale = self.scaled()?;
+        Ok(self.value as u128 * target.as_u64() as u128 / scale.as_u64() as u128)
+    }
+
+    /// Whole seconds.
+    pub const fn as_secs(self) -> Result<u64, TimeOverflow> {
+        Ok(self.value / self.scaled()?.as_u64())
+    }
+
+    /// Whole milliseconds.
+    pub const fn as_millis(self) -> Result<u128, TimeOverflow> {
+        self.as_scale(Timescale::MILLI)
+    }
+
+    /// Whole microseconds.
+    pub const fn as_micros(self) -> Result<u128, TimeOverflow> {
+        self.as_scale(Timescale::MICRO)
+    }
+
+    /// Whole nanoseconds.
+    pub const fn as_nanos(self) -> Result<u128, TimeOverflow> {
+        self.as_scale(Timescale::NANO)
+    }
+
+    const fn same_scale(self, other: Timestamp) -> bool {
+        match (self.scale, other.scale) {
+            (Some(one), Some(two)) => one.as_u64() == two.as_u64(),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// The sum of two times in the same scale.
+    pub const fn checked_add(self, other: Timestamp) -> Result<Timestamp, TimeOverflow> {
+        if !self.same_scale(other) {
+            return Err(TimeOverflow);
+        }
+        match self.value.checked_add(other.value) {
+            Some(value) => Timestamp::bounded(value, self.scale),
+            None => Err(TimeOverflow),
+        }
+    }
+
+    /// The difference of two times in the same scale.
+    pub const fn checked_sub(self, other: Timestamp) -> Result<Timestamp, TimeOverflow> {
+        if !self.same_scale(other) {
+            return Err(TimeOverflow);
+        }
+        match self.value.checked_sub(other.value) {
+            Some(value) => Timestamp::bounded(value, self.scale),
+            None => Err(TimeOverflow),
+        }
+    }
+
+    /// This timestamp, if it has a scale.
+    pub const fn timed(self) -> Option<Timestamp> {
+        if self.scale.is_some() { Some(self) } else { None }
+    }
+
+    /// A received timestamp, or else a bare key.
+    pub const fn received(timestamp: Option<Timestamp>, key: u64) -> Timestamp {
+        match timestamp {
+            Some(timestamp) => timestamp,
+            None => Timestamp::unscaled(key),
+        }
+    }
+
+    /// The later of two, or this one if they don't compare.
+    pub fn later(self, other: Timestamp) -> Timestamp {
+        if other.compare(self) == Some(Ordering::Greater) { other } else { self }
+    }
+
+    /// Which time is first, exactly, or `None` if only one has a scale. Equal times in two scales go by the scale.
+    ///
+    /// In moq-net this is `PartialOrd`.
+    pub fn compare(self, other: Timestamp) -> Option<Ordering> {
+        let (one, two) = match (self.scale, other.scale) {
+            (None, None) => return Some(self.value.cmp(&other.value)),
+            (Some(one), Some(two)) => (one.as_u64(), two.as_u64()),
+            _ => return None,
+        };
+        let left = self.value as u128 * two as u128;
+        let right = other.value as u128 * one as u128;
+        Some(left.cmp(&right).then(one.cmp(&two)).then(self.value.cmp(&other.value)))
+    }
+
+    /// Whole monotonic milliseconds since [`Instant::ZERO`].
+    pub fn from_instant(instant: Instant) -> Result<Timestamp, TimeOverflow> {
+        Timestamp::from_millis(instant.to_nanos() / 1_000_000)
+    }
+
+    /// Whole wall-clock milliseconds since [`Wall::UNIX_EPOCH`].
+    pub fn from_wall(wall: Wall) -> Result<Timestamp, TimeOverflow> {
+        Timestamp::from_millis(wall.to_nanos() / 1_000_000)
+    }
+
+    /// The time of a duration, in nanoseconds.
+    pub fn from_duration(duration: Duration) -> Result<Timestamp, TimeOverflow> {
+        match u64::try_from(duration.as_nanos()) {
+            Ok(nanos) => Timestamp::from_nanos(nanos),
+            Err(_) => Err(TimeOverflow),
+        }
+    }
+
+    /// The duration of this time.
+    pub fn to_duration(self) -> Result<Duration, TimeOverflow> {
+        let nanos = self.as_nanos()?;
+        Ok(Duration::new(self.as_secs()?, (nanos % 1_000_000_000) as u32))
+    }
+}
+
+impl fmt::Debug for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Ok(nanos) = self.as_nanos() else { return write!(f, "#{}", self.value) };
+        // Choose the largest unit where we don't need decimal places.
+        if nanos % 1_000_000_000 == 0 {
+            write!(f, "{}s", nanos / 1_000_000_000)
+        } else if nanos % 1_000_000 == 0 {
+            write!(f, "{}ms", nanos / 1_000_000)
+        } else if nanos % 1_000 == 0 {
+            write!(f, "{}µs", nanos / 1_000)
+        } else {
+            write!(f, "{nanos}ns")
+        }
+    }
+}

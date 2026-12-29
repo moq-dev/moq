@@ -4,78 +4,42 @@ use std::task::{Poll, ready};
 
 use hang::catalog::Container;
 use moq_mux::container::Container as _;
-use moq_net::{Timestamp, frame, group, meta, track};
+use moq_net::{Timestamp, group, meta, track};
 
 use super::Rendition;
-use super::config::Config;
-use super::read::{First, Reach};
+use super::read::{First, Opened, Reach, times};
 
-/// A timed container whose transport timestamps track the newest sample so far.
-#[derive(Clone, Copy)]
-pub(super) enum Headers {
-	Legacy,
-	Raw,
-	Loc,
+/// Whether a live index places `rendition`'s groups by their frame times alone, reading no payload.
+pub(super) fn timed(rendition: &Rendition) -> bool {
+	!rendition.resizes() && by_headers(rendition.config.container())
 }
 
-impl Headers {
-	/// The headers a live index follows, or `None` when it needs payloads.
-	pub(super) fn for_rendition(rendition: &Rendition) -> Option<Self> {
-		if rendition.resizes() {
-			return None;
-		}
-		Self::for_container(match &rendition.config {
-			Config::Video(config) => &config.container,
-			Config::Audio(config) => &config.container,
-		})
-	}
-
-	/// The headers `container` places groups by, or `None` when only payloads can.
-	pub(super) fn for_container(container: &Container) -> Option<Self> {
-		match container {
-			Container::Legacy => Some(Self::Legacy),
-			Container::Raw => Some(Self::Raw),
-			Container::Loc => Some(Self::Loc),
-			// A CMAF frame can hold an entire fragment.
-			_ => None,
-		}
-	}
-
-	/// Only frame zero can make a group a discontinuity. A trailing duration marker
-	/// never needs a live probe: only the final group's timing uses it.
-	fn candidate(self, header: frame::Info) -> bool {
-		match self {
-			Self::Raw => false,
-			// Rescaling can move the timestamp across a QUIC varint width boundary.
-			// The decoder also accepts non-minimal encodings.
-			Self::Legacy => matches!(header.size, 1 | 2 | 4 | 8),
-			// Unknown LOC properties can fill the entire frame at any size.
-			Self::Loc => true,
-		}
-	}
+/// Whether the transport times of `container`'s frames track the newest sample so far.
+pub(super) fn by_headers(container: &Container) -> bool {
+	// A CMAF frame can hold an entire fragment.
+	matches!(container, Container::Legacy | Container::Raw | Container::Loc)
 }
 
 pub(super) enum Opening {
-	Headers(meta::Subscribing, track::Consumer, Headers),
+	Headers(meta::Subscribing, track::Consumer),
 	Payload(track::Subscribing),
 }
 
 impl Opening {
-	/// Follow `track` under `subscription`, as `headers` when they place its groups.
+	/// Follow `track` under `subscription`, by its `headers` alone when they place its groups.
 	pub(super) fn new(
 		broadcast: &moq_net::broadcast::Consumer,
 		track: track::Consumer,
-		headers: Option<Headers>,
+		headers: bool,
 		subscription: track::Subscription,
 	) -> moq_net::Result<Self> {
 		let track = track.unmetered();
-		if let Some(format) = headers {
+		if headers {
 			match broadcast.meta(track.name()) {
 				Ok(meta) => {
 					return Ok(Self::Headers(
 						meta.unmetered().subscribe(subscription).into_inner(),
 						track,
-						format,
 					));
 				}
 				// End refuses fresh lookups. The info query already pinned the payload copy,
@@ -89,16 +53,14 @@ impl Opening {
 
 	pub(super) fn poll(&self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Reader>> {
 		Poll::Ready(Ok(match self {
-			Self::Headers(sub, track, format) => {
-				Reader::Headers(ready!(sub.poll_ok(waiter))?.ordered(), track.clone(), *format)
-			}
+			Self::Headers(sub, track) => Reader::Headers(ready!(sub.poll_ok(waiter))?.ordered(), track.clone()),
 			Self::Payload(sub) => Reader::Payload(ready!(sub.poll_ok(waiter))?.ordered()),
 		}))
 	}
 }
 
 pub(super) enum Reader {
-	Headers(meta::Ordered, track::Consumer, Headers),
+	Headers(meta::Ordered, track::Consumer),
 	Payload(track::Ordered),
 }
 
@@ -149,9 +111,9 @@ impl Reader {
 
 	pub(super) fn poll_next_item(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<Item>>> {
 		match self {
-			Self::Headers(reader, _, format) => reader.poll_next_item(waiter).map_ok(|item| {
+			Self::Headers(reader, _) => reader.poll_next_item(waiter).map_ok(|item| {
 				item.map(|item| match item {
-					moq_net::meta::Item::Group(group) => Item::Group(Group::Headers(group, *format)),
+					moq_net::meta::Item::Group(group) => Item::Group(Group::Headers(group)),
 					moq_net::meta::Item::Gap { range, .. } => Item::Gap {
 						range: range.clone(),
 						skipped: reader.is_skipped(range.clone()),
@@ -175,21 +137,21 @@ impl Reader {
 
 #[derive(Clone)]
 pub(super) enum Group {
-	Headers(meta::Group, Headers),
+	Headers(meta::Group),
 	Payload(group::Consumer),
 }
 
 impl Group {
 	pub(super) fn start(&self) -> u64 {
 		match self {
-			Self::Headers(group, _) => group.start,
+			Self::Headers(group) => group.start,
 			Self::Payload(group) => group.start,
 		}
 	}
 
 	pub(super) fn poll_end(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<u64>>> {
 		Poll::Ready(Ok(match self {
-			Self::Headers(group, _) => {
+			Self::Headers(group) => {
 				ready!(group.poll_finished(waiter))?;
 				group.end()
 			}
@@ -200,25 +162,31 @@ impl Group {
 		}))
 	}
 
-	/// The most recent presentation time after one more frame, while placing a live group.
+	/// The group's next frame holding a sample, adding what it decodes to `reach`.
 	pub(super) fn poll_reach(
 		&mut self,
 		waiter: &kio::Waiter,
 		container: &moq_mux::catalog::hang::Wire,
+		fragment: bool,
 		reach: &mut Reach,
-	) -> Poll<moq_net::Result<Option<Timestamp>>> {
+	) -> Poll<moq_net::Result<Option<Frames>>> {
 		match self {
-			Self::Headers(group, _) => group
-				.poll_next_header(waiter)
-				.map_ok(|header| header.map(|header| header.timestamp)),
+			Self::Headers(group) => group.poll_next_header(waiter).map_ok(|header| {
+				header.map(|header| Frames {
+					newest: header.timestamp,
+					times: header.timestamp.as_nanos().into_iter().collect(),
+				})
+			}),
 			Self::Payload(group) => loop {
 				let Some(frame) = ready!(group.poll_read_frame(waiter))? else {
 					return Poll::Ready(Ok(None));
 				};
+				let wire = frame.timestamp;
 				if let Ok(decoded) = container.decode(frame) {
+					let times = times(wire, fragment, &decoded).collect();
 					reach.add(decoded);
 					if let Some(newest) = reach.newest() {
-						return Poll::Ready(Ok(Some(newest)));
+						return Poll::Ready(Ok(Some(Frames { newest, times })));
 					}
 				}
 			},
@@ -226,58 +194,67 @@ impl Group {
 	}
 }
 
-pub(super) enum Start {
-	Placed(Option<First>),
-	/// The first header might be a marker. Wait only until a second frame or the end.
-	Check(frame::Info),
+/// What one more read of a group found.
+pub(super) struct Frames {
+	/// The most recent presentation time so far.
+	pub(super) newest: Timestamp,
+	/// When each new frame arrives, in nanoseconds and decode order (see [`times`]).
+	pub(super) times: Vec<u128>,
 }
 
-impl Headers {
-	pub(super) fn first(self, start: u64, header: frame::Info) -> Start {
-		if header.size == 0 {
-			// Only raw can hold an empty sample without a prefix. A bare data
-			// discontinuity on a prefixed track decodes to no sample.
-			Start::Placed(matches!(self, Self::Raw).then_some(First::Marker(header.timestamp)))
-		} else if self.candidate(header) {
-			Start::Check(header)
-		} else {
-			Start::Placed(First::header(start, header))
+/// A group whose first frame arrived, until its timing says what it holds.
+///
+/// One frame time and no stated end past it is nothing to play: the publisher marks a pause that
+/// way, so the content before it stops there. No size or payload is read to tell. A publisher
+/// sending one timed frame a group states its ends to be listed.
+pub(super) struct Candidate {
+	group: meta::Group,
+	first: Timestamp,
+	place: Timestamp,
+}
+
+impl Candidate {
+	/// `group`, its first frame at `first`, or `None` when nothing places it.
+	pub(super) fn new(group: meta::Group, first: Timestamp) -> Option<Self> {
+		let place = Timestamp::new(group.start, first.scale()?).ok()?;
+		Some(Self { group, first, place })
+	}
+
+	/// Where the grid places it, and its first frame's time.
+	pub(super) fn at(&self) -> (Timestamp, Timestamp) {
+		(self.place, self.first)
+	}
+
+	pub(super) fn group(&self) -> &meta::Group {
+		&self.group
+	}
+
+	/// Ready once a later frame or the group's end says what it holds.
+	pub(super) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<First>> {
+		while let Some(next) = ready!(self.group.poll_next_header(waiter))? {
+			if next.timestamp.value() > self.first.value() {
+				return Poll::Ready(Ok(self.media(Some(next.timestamp))));
+			}
 		}
+		Poll::Ready(Ok(match self.group.end() {
+			Some(end) if end > self.first.value() => self.media(None),
+			_ => First::Marker(self.first),
+		}))
 	}
-}
 
-impl First {
-	pub(super) fn header(start: u64, header: frame::Info) -> Option<Self> {
-		let scale = header.timestamp.scale()?;
-		let place = Timestamp::new(start, scale).ok()?;
-		Some(Self::Media(
-			place,
-			header.timestamp,
-			Reach::default(),
-			None,
-			Some(scale),
-		))
-	}
-}
-
-#[test]
-fn marker_candidates_include_rescaled_legacy_and_extended_loc() {
-	use moq_mux::container::loc;
-	let mut legacy = bytes::BytesMut::new();
-	hang::container::Frame {
-		timestamp: moq_net::Timestamp::from_micros(64).unwrap(),
-		payload: Default::default(),
-	}
-	.encode(&mut legacy)
-	.unwrap();
-	let mut loc = vec![24, 16, 0, 1, 20];
-	loc.extend([0; 20]);
-	assert!(loc::decode(loc.clone().into()).unwrap().payload.is_empty());
-	for (format, size) in [(Headers::Legacy, legacy.len()), (Headers::Loc, loc.len())] {
-		let header = moq_net::frame::Info {
-			timestamp: moq_net::Timestamp::from_millis(0).unwrap(),
-			size: size as u64,
-		};
-		assert!(matches!(format.first(0, header), Start::Check(_)));
+	/// It holds media, its next frame time `next` if that said so.
+	pub(super) fn media(&self, next: Option<Timestamp>) -> First {
+		let times = [Some(self.first), next].into_iter().flatten();
+		First::Media(Box::new(Opened {
+			place: self.place,
+			media: self.first,
+			frames: Frames {
+				newest: next.unwrap_or(self.first),
+				times: times.filter_map(|at| at.as_nanos().ok()).collect(),
+			},
+			reach: Reach::default(),
+			size: None,
+			scale: self.first.scale(),
+		}))
 	}
 }

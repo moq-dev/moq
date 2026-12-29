@@ -1,0 +1,619 @@
+//! What all sessions of a node share: its routes, and one track with its bridge, its cache, its fetches, its timing and its
+//! datagrams.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use fetch_coalesce::coalesce::{Action as Told, Coalescer};
+use fetch_coalesce::handler::{Answer, FetchHandler};
+use fetch_coalesce::span::Span;
+use group_cache::shard::Shard;
+use kio::clock::Instant;
+use kixel_route::{Broadcast, Msg};
+use live_datagrams::LiveDatagrams;
+use live_track::frame::Frame;
+use live_track::id::Id;
+use live_track::ring::{Cause, End, TrackEnd};
+use live_track::timing::Timing;
+use moq_coding::StreamError;
+use moq_lite08::{Cast, Engine, Facts, Half, Listing, Reply, Serve, Wanted};
+use moq_lite08_wire::auth::Auth;
+use moq_lite08_wire::control::Probe;
+use moq_lite08_wire::datagram::{Datagram, Datagrams, DatagramsUpdate, limit};
+use moq_lite08_wire::fetch::Fetch;
+use moq_lite08_wire::info::DatagramsInfo;
+use moq_lite08_wire::setup::Setup;
+use moq_lite08_wire::subscribe::{Start, Subscribe, SubscribeUpdate};
+use moq_lite08_wire::tracks::TracksAnswer;
+use route_node::{Access, BroadcastRef, PeerId, Permit, RelayPath, RouteId, RouteNode, TrackRef};
+use slab_store::store::StreamSlab;
+use track_bridge::{Ask, Attached, Desk, Dropped, Drops, Finish, Took, TrackBridge, Which};
+use track_reader::past::Past;
+use track_reader::{TrackReader, Waiting};
+use waiters::Owed;
+
+use crate::origin::Origin;
+
+/// The numbers of the sources that aren't the bridge's.
+pub(crate) const TIMING: u64 = u64::MAX;
+pub(crate) const DATAGRAMS: u64 = u64::MAX - 1;
+
+/// The only track.
+pub(crate) const TRACK: &str = "video";
+
+/// A stream of one session.
+pub(crate) type At = (u64, u64);
+
+/// A subscription of a peer. Without a line, it wants the track's timing.
+pub(crate) struct Server {
+    pub(crate) at: At,
+    pub(crate) serve: Serve,
+    pub(crate) which: Option<Which>,
+    pub(crate) ask: Ask,
+    pub(crate) said: Option<RelayPath>,
+}
+
+/// A fetch of a peer.
+pub(crate) struct Reader {
+    pub(crate) at: At,
+    pub(crate) waiter: u64,
+    pub(crate) reply: Reply,
+    pub(crate) said: Option<RelayPath>,
+}
+
+/// A peer that wants datagrams.
+pub(crate) struct Listener {
+    pub(crate) at: At,
+    pub(crate) cast: Cast,
+    pub(crate) said: Option<RelayPath>,
+}
+
+pub(crate) struct Lister {
+    pub(crate) at: At,
+    pub(crate) listing: Listing,
+    pub(crate) is_told: bool,
+}
+
+/// What upstream was asked for, and what it answered.
+pub(crate) struct Upstream {
+    pub(crate) told: VecDeque<Told>,
+    pub(crate) answers: VecDeque<(u64, Answer)>,
+}
+
+impl FetchHandler for Upstream {
+    fn open(&mut self, fetch: u64, span: Span, is_probe: bool, priority: i8) {
+        self.told.push_back(Told::Open { fetch, span, is_probe, priority });
+    }
+
+    fn update(&mut self, fetch: u64, priority: i8) {
+        self.told.push_back(Told::Update { fetch, priority });
+    }
+
+    fn cancel(&mut self, fetch: u64) {
+        self.told.push_back(Told::Cancel { fetch });
+    }
+
+    fn next(&mut self, _slab: &mut StreamSlab) -> Option<(u64, Answer)> {
+        self.answers.pop_front()
+    }
+}
+
+pub(crate) struct Readers {
+    pub(crate) all: Vec<Reader>,
+}
+
+impl Waiting for Readers {
+    fn reader(&mut self, _waiter: u64) -> Option<&mut TrackReader> {
+        None
+    }
+
+    fn fetch(&mut self, waiter: u64) -> Option<&mut Past> {
+        for at in 0..self.all.len() {
+            if self.all.get(at)?.waiter == waiter {
+                return Some(self.all.get_mut(at)?.reply.past());
+            }
+        }
+        None
+    }
+}
+
+/// The past of the track, or of its timing, which are two things.
+pub(crate) struct Shop {
+    /// Its number in the cache.
+    pub(crate) number: u32,
+    pub(crate) coalescer: Coalescer,
+    pub(crate) upstream: Upstream,
+    pub(crate) readers: Readers,
+    /// The streams of its fetches.
+    pub(crate) fetches: BTreeMap<u64, At>,
+}
+
+impl Shop {
+    pub(crate) fn new(number: u32) -> Shop {
+        Shop {
+            number,
+            coalescer: Coalescer::new(),
+            upstream: Upstream { told: VecDeque::new(), answers: VecDeque::new() },
+            readers: Readers { all: Vec::new() },
+            fetches: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Pace {
+    pub(crate) track: Timing,
+    pub(crate) live_key: Option<Option<u64>>,
+    pub(crate) drops: Drops,
+    pub(crate) is_failed: bool,
+    /// The publisher in this process gives it.
+    pub(crate) is_local: bool,
+}
+
+#[derive(Drop)]
+pub(crate) struct Air {
+    pub(crate) track: LiveDatagrams,
+    pub(crate) facts: Facts,
+}
+
+pub(crate) struct Hub {
+    pub(crate) slab: StreamSlab,
+    pub(crate) shard: Shard,
+    pub(crate) routes: RouteNode,
+    pub(crate) name: BroadcastRef,
+    pub(crate) track: TrackRef,
+    pub(crate) broadcast: Broadcast,
+    pub(crate) bridge: TrackBridge,
+    pub(crate) route: Option<RouteId>,
+    pub(crate) origin: Origin,
+    /// The publisher in this process as a source, and from where on.
+    pub(crate) feeds: BTreeMap<u64, u64>,
+    pub(crate) content: Shop,
+    pub(crate) times: Shop,
+    pub(crate) pace: Option<Pace>,
+    pub(crate) air: Option<Air>,
+    /// What upstream was asked for them, if it was.
+    pub(crate) heard: Option<(i8, Option<u64>)>,
+    /// Upstream refused them or gave them up, which whoever listens has to know.
+    pub(crate) is_deaf: bool,
+    pub(crate) facts: Option<Facts>,
+    pub(crate) track_end: Option<u64>,
+    pub(crate) servers: Vec<Server>,
+    pub(crate) listeners: Vec<Listener>,
+    pub(crate) lists: Vec<Lister>,
+    /// What peers changed of their subscriptions, for the streams of those.
+    pub(crate) updates: Vec<(At, SubscribeUpdate)>,
+    /// The highest key that a peer asked a new group for, until upstream knows, and that the publisher here was asked for.
+    pub(crate) wanted: Option<u64>,
+    pub(crate) asked: Option<u64>,
+    /// Streams that get no more than an error.
+    pub(crate) refused: Vec<(u64, Half, StreamError)>,
+    /// Streams that their peer has no use for.
+    pub(crate) stopped: Vec<At>,
+    /// Sessions that have to close.
+    pub(crate) broken: Vec<u64>,
+    /// Where each source comes from, and through which relays each stream does.
+    pub(crate) sources: BTreeMap<u64, At>,
+    pub(crate) asks: BTreeMap<u64, Ask>,
+    pub(crate) paths: BTreeMap<At, RelayPath>,
+    pub(crate) woken: Vec<Owed>,
+    pub(crate) now: Instant,
+    pub(crate) waiters: u64,
+    /// The session that is speaking.
+    pub(crate) at: Speaker,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Speaker {
+    pub(crate) link: u64,
+    pub(crate) peer: PeerId,
+    pub(crate) base: u8,
+    pub(crate) says_paths: bool,
+}
+
+/// Runs a call of the bridge with all that it needs.
+macro_rules! bridge {
+    ($hub:expr, $name:ident ( $($arg:expr),* ) ) => {{
+        let mut desk = Desk {
+            slab: &mut $hub.slab,
+            shard: &mut $hub.shard,
+            number: 0,
+            now: $hub.now,
+            woken: &mut $hub.woken,
+        };
+        $hub.bridge.$name($($arg,)* &mut desk)
+    }};
+}
+pub(crate) use bridge;
+
+impl Hub {
+    pub(crate) fn shop(&mut self, timing: bool) -> &mut Shop {
+        if timing { &mut self.times } else { &mut self.content }
+    }
+
+    /// Whether upstream has yet to be told something, or someone was woken.
+    pub(crate) fn is_asking(&self) -> bool {
+        !self.content.upstream.told.is_empty() || !self.times.upstream.told.is_empty() || !self.woken.is_empty()
+    }
+
+    /// A source is over, and with it what its stream said.
+    fn retire(&mut self, source: u64) {
+        self.asks.remove(&source);
+        if let Some(at) = self.sources.remove(&source) {
+            self.paths.remove(&at);
+        }
+    }
+
+    /// Leave to answer this request, or why there is none. The broadcast is as the peer names it. There is only one here, so that is
+    /// the one that wins its path.
+    fn admit(&mut self, broadcast: &Wanted, access: Access) -> Result<Permit, StreamError> {
+        let scope = self.routes.scope_of(self.at.peer, access).ok_or(StreamError::Unauthorized)?;
+        let mount = self.routes.mount(scope).ok_or(StreamError::Unauthorized)?;
+        let path = mount.absolute(&broadcast.0).ok_or(StreamError::Unauthorized)?;
+        let is_it = match &broadcast.1 {
+            Some(identity) => *identity == self.broadcast.1,
+            None => true,
+        };
+        if path != self.broadcast.0 || !is_it {
+            return Err(StreamError::NotFound);
+        }
+        self.routes.permit(scope, self.name.id()).ok_or(StreamError::Unauthorized)
+    }
+
+    pub(crate) fn refuse(&mut self, half: Half, error: StreamError) {
+        self.refused.push((self.at.link, half, error));
+    }
+
+    /// Whether a fetch of this peer would come back to it, or to another session of the same node.
+    fn is_circular(&mut self) -> bool {
+        let id = self.name.id();
+        self.routes.answer(id, None) != self.routes.answer(id, Some(self.at.peer))
+    }
+
+    fn know(&mut self, facts: &Facts, track_end: Option<u64>) {
+        self.facts = Some(facts.clone());
+        if track_end.is_some() {
+            self.track_end = track_end;
+        }
+    }
+
+    pub(crate) fn drop_answers(&mut self, timing: bool) {
+        let Hub { slab, content, times, .. } = self;
+        let shop = if timing { times } else { content };
+        'answers: while let Some((_, answer)) = shop.upstream.answers.pop_front() {
+            if let Answer::Group(group) = answer {
+                group.release(slab);
+            }
+        }
+    }
+}
+
+fn millis(count: Option<u64>) -> Option<std::time::Duration> {
+    count.map(std::time::Duration::from_millis)
+}
+
+impl Engine for Hub {
+    fn slab(&mut self) -> &mut StreamSlab {
+        &mut self.slab
+    }
+
+    fn subscribe(&mut self, half: Half, broadcast: Wanted, ask: Subscribe<'_>) {
+        let permit = match self.admit(&broadcast, Access::Subscribe) {
+            Ok(permit) => permit,
+            Err(error) => return self.refuse(half, error),
+        };
+        if ask.track != TRACK {
+            self.routes.end_permit(permit);
+            return self.refuse(half, StreamError::NotFound);
+        }
+        let at = (self.at.link, half.stream());
+        let start = match ask.start {
+            Start::Latest => None,
+            Start::Position { group, frame } => Some((group, frame)),
+        };
+        let mut wants = Ask { priority: ask.priority, max_delay: millis(ask.max_delay) };
+        let which = if ask.mode.is_timing() {
+            None
+        } else {
+            let peer = Some(self.at.peer);
+            match bridge!(self, attach(peer, wants, start, &mut self.routes, None)) {
+                Attached::To(which) => Some(which),
+                Attached::Refused(_) => {
+                    self.routes.end_permit(permit);
+                    return self.refuse(half, StreamError::Unroutable);
+                }
+            }
+        };
+        wants.priority = ask.priority;
+        let serve = Serve::new(half, &ask, permit, self.at.base, self.at.says_paths);
+        self.servers.push(Server { at, serve, which, ask: wants, said: None });
+    }
+
+    fn subscribe_update(&mut self, stream: u64, update: SubscribeUpdate) {
+        let at = (self.at.link, stream);
+        for server in self.servers.iter_mut() {
+            if server.at == at {
+                let ask = Ask { priority: update.priority, max_delay: millis(update.max_delay) };
+                if let Some(which) = server.which {
+                    self.bridge.update(which, server.ask, ask);
+                }
+                server.ask = ask;
+            }
+        }
+        self.wanted = self.wanted.max(update.refresh);
+        self.updates.push((at, update));
+    }
+
+    fn fetch(&mut self, half: Half, broadcast: Wanted, ask: Fetch<'_>) {
+        if ask.track != TRACK {
+            return self.refuse(half, StreamError::NotFound);
+        }
+        if self.is_circular() {
+            return self.refuse(half, StreamError::Unroutable);
+        }
+        let permit = match self.admit(&broadcast, Access::Subscribe) {
+            Ok(permit) => permit,
+            Err(error) => return self.refuse(half, error),
+        };
+        let at = (self.at.link, half.stream());
+        let waiter = self.waiters;
+        self.waiters = waiter.wrapping_add(1);
+        let reply = Reply::new(half, &ask, permit, waiter, self.at.says_paths);
+        self.shop(ask.mode.is_timing()).readers.all.push(Reader { at, waiter, reply, said: None });
+    }
+
+    fn fetch_update(&mut self, stream: u64, priority: i8) {
+        let at = (self.at.link, stream);
+        for shop in [&mut self.content, &mut self.times] {
+            for reader in shop.readers.all.iter_mut() {
+                if reader.at == at {
+                    reader.reply.update(priority, &mut shop.coalescer);
+                }
+            }
+        }
+    }
+
+    fn datagrams(&mut self, half: Half, broadcast: Wanted, ask: Datagrams<'_>) {
+        if ask.track != TRACK {
+            return self.refuse(half, StreamError::NotFound);
+        }
+        let permit = match self.admit(&broadcast, Access::Subscribe) {
+            Ok(permit) => permit,
+            Err(error) => return self.refuse(half, error),
+        };
+        let at = (self.at.link, half.stream());
+        let cast = Cast::new(half, &ask, permit, self.at.base, self.at.says_paths);
+        self.listeners.push(Listener { at, cast, said: None });
+    }
+
+    fn datagrams_update(&mut self, stream: u64, update: DatagramsUpdate) {
+        let at = (self.at.link, stream);
+        for listener in self.listeners.iter_mut() {
+            if listener.at == at {
+                listener.cast.update(&update);
+            }
+        }
+    }
+
+    fn tracks(&mut self, half: Half, broadcast: Wanted) {
+        match self.admit(&broadcast, Access::Subscribe) {
+            Ok(permit) => {
+                let at = (self.at.link, half.stream());
+                self.lists.push(Lister { at, listing: Listing::new(half, permit), is_told: false });
+            }
+            Err(error) => self.refuse(half, error),
+        }
+    }
+
+    fn stopped(&mut self, stream: u64) {
+        self.stopped.push((self.at.link, stream));
+    }
+
+    fn opened(&mut self, source: u64, facts: Facts, live_key: Option<u64>, track_end: Option<u64>) {
+        self.know(&facts, track_end);
+        if source == TIMING {
+            if let Some(pace) = &mut self.pace {
+                pace.live_key = Some(live_key);
+            }
+            return;
+        }
+        match facts.opening(live_key, track_end, &mut self.slab) {
+            Some(opening) => bridge!(self, opened(source, opening, &mut self.routes, None)),
+            None => bridge!(self, failed(source, &mut self.routes, None)),
+        }
+    }
+
+    fn open(&mut self, source: u64, id: Id, first: u64) -> Took {
+        if source != TIMING {
+            return bridge!(self, open(source, id, first));
+        }
+        let Some(pace) = &mut self.pace else { return Took::Stop };
+        match pace.track.open(id, first, self.now, &mut self.woken) {
+            Ok(()) => Took::Kept,
+            Err(_) => Took::Stop,
+        }
+    }
+
+    fn frame(&mut self, source: u64, key: u64, frame: Frame) -> Took {
+        bridge!(self, frame(source, key, frame, None))
+    }
+
+    fn time(&mut self, source: u64, key: u64, delta: u64) -> Took {
+        let (TIMING, Some(pace)) = (source, &mut self.pace) else { return Took::Stop };
+        match pace.track.append(key, delta, &mut self.woken) {
+            Ok(()) => Took::Kept,
+            Err(_) => Took::Stop,
+        }
+    }
+
+    fn end(&mut self, source: u64, key: u64, finish: Finish) {
+        if source != TIMING {
+            return bridge!(self, end(source, key, finish));
+        }
+        let end = match finish {
+            Finish::Whole { end_ts } => End::Complete { end_ts },
+            Finish::Cut => End::Incomplete(Cause::Truncated),
+        };
+        if let Some(pace) = &mut self.pace {
+            let _ = pace.track.end(key, end, &mut self.woken).is_ok();
+        }
+    }
+
+    fn skip(&mut self, source: u64, id: Id) {
+        if source != TIMING {
+            return bridge!(self, skip(source, id));
+        }
+        if let Some(pace) = &mut self.pace {
+            let _ = pace.track.skip(id, self.now, &mut self.woken).is_ok();
+        }
+    }
+
+    fn drop_groups(&mut self, source: u64, dropped: Dropped) {
+        if source != TIMING {
+            return bridge!(self, drop_groups(source, dropped));
+        }
+        if let Some(pace) = &mut self.pace {
+            pace.drops.push(dropped);
+        }
+    }
+
+    fn finish(&mut self, source: u64, end: TrackEnd) {
+        self.track_end = Some(match end.last_key {
+            Some(key) => key.saturating_add(1),
+            None => 0,
+        });
+        self.retire(source);
+        if source != TIMING {
+            return bridge!(self, finish(source, end, None));
+        }
+        if let Some(pace) = &mut self.pace {
+            let _ = pace.track.finish(end, &mut self.woken).is_ok();
+        }
+    }
+
+    fn closed(&mut self, source: u64) {
+        self.retire(source);
+        if source != TIMING {
+            return bridge!(self, closed(source, &mut self.routes, None));
+        }
+        if let Some(pace) = &mut self.pace {
+            pace.is_failed = true;
+        }
+    }
+
+    fn failed(&mut self, source: u64, error: StreamError) {
+        // The route table alone tells one that has no way from the others.
+        if error == StreamError::Unroutable {
+            self.routes.refused(self.at.peer, self.name.id());
+        }
+        if source != TIMING {
+            self.retire(source);
+            return bridge!(self, failed(source, &mut self.routes, None));
+        }
+        self.closed(source);
+    }
+
+    fn datagrams_opened(&mut self, _source: u64, info: DatagramsInfo<'_>) {
+        let ext = match info.ext {
+            Some(ext) => self.slab.append_whole(ext),
+            None => None,
+        };
+        let facts = Facts {
+            priority: info.priority,
+            max_age: None,
+            scale: info.scale,
+            refresh: moq_lite08_wire::info::Refresh { ratio: None, interval: None },
+            deflate: false,
+            ext: info.ext.map(|ext| ext.to_vec()),
+        };
+        self.air = match LiveDatagrams::new(ext, 64, &mut self.slab) {
+            Some(track) => Some(Air { track, facts }),
+            None => None,
+        };
+    }
+
+    fn datagram(&mut self, _source: u64, datagram: Datagram<'_>) {
+        let ext = match datagram.ext {
+            Some(ext) => self.slab.append_whole(ext),
+            None => None,
+        };
+        let payload = if datagram.payload.is_empty() { None } else { self.slab.append_whole(datagram.payload) };
+        self.publish(live_datagrams::Datagram { ts: datagram.timestamp, payload, ext });
+    }
+
+    fn datagrams_over(&mut self, _source: u64, error: Option<StreamError>) {
+        self.retire(DATAGRAMS);
+        self.heard = None;
+        if error == Some(StreamError::Unroutable) {
+            self.routes.refused(self.at.peer, self.name.id());
+        }
+        match (&mut self.air, error) {
+            (Some(air), None) => air.track.finish(&mut self.woken),
+            // Whoever wants them asks again, which finds another way if there is one.
+            _ => self.is_deaf = true,
+        }
+    }
+
+    fn learned(&mut self, _fetch: u64, facts: Facts, track_end: Option<u64>) {
+        self.know(&facts, track_end);
+    }
+
+    fn answer(&mut self, fetch: u64, answer: Answer) {
+        let is_over = matches!(answer, Answer::End | Answer::Failed);
+        let shop = self.shop(fetch % 2 == 1);
+        let at = if is_over { shop.fetches.remove(&(fetch / 2)) } else { None };
+        shop.upstream.answers.push_back((fetch / 2, answer));
+        if let Some(at) = at {
+            self.paths.remove(&at);
+        }
+    }
+
+    fn listed(&mut self, _list: u64, _change: TracksAnswer<'_>) {}
+
+    fn list_over(&mut self, _list: u64, _error: Option<StreamError>) {}
+
+    fn heard(&mut self, msg: Msg) {
+        let mut msgs = Vec::new();
+        msgs.push(msg);
+        if self.routes.recv(self.at.peer, msgs).is_err() {
+            self.broken.push(self.at.link);
+        }
+    }
+
+    fn path(&mut self, stream: u64, path: RelayPath) {
+        self.paths.insert((self.at.link, stream), path);
+    }
+
+    fn setup(&mut self, _setup: Setup<'_>) {}
+
+    fn granted(&mut self, _stream: u64, _grant: Option<Auth<'_>>) {}
+
+    fn token(&mut self, _stream: u64, _token: &[u8]) {}
+
+    fn forgotten(&mut self, _stream: u64) {}
+
+    fn goaway(&mut self, _uri: &str, _timeout: Option<u64>) {
+        self.routes.goaway(self.at.peer);
+    }
+
+    fn probe(&mut self, _stream: u64, _probe: Probe) {}
+}
+
+impl Hub {
+    pub(crate) fn publish(&mut self, datagram: live_datagrams::Datagram) {
+        match &mut self.air {
+            Some(air) => {
+                let _ = air.track.publish(datagram, self.now, &mut self.slab, &mut self.woken).is_ok();
+            }
+            None => datagram.release(&mut self.slab),
+        }
+    }
+
+    /// The least urgent demand of all who listen, for whoever asks upstream.
+    pub(crate) fn hears(&self) -> (i8, Option<u64>) {
+        let mut priority = i8::MIN;
+        for listener in self.listeners.iter() {
+            priority = priority.max(listener.cast.wants().0);
+        }
+        (priority, limit(None))
+    }
+}

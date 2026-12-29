@@ -15,14 +15,6 @@ fn listen() -> Config {
 fn check_refuses_a_partial_listener() {
 	listen().check().unwrap();
 	Config::default().check().unwrap();
-	assert!(
-		Config {
-			provider: Some(moq_tokio::crypto::provider()),
-			..Default::default()
-		}
-		.check()
-		.is_err()
-	);
 
 	let refuse = |config: Config, expected: &str| {
 		let error = config.check().expect_err(expected).to_string();
@@ -53,24 +45,30 @@ fn server_requires_a_certificate_and_drops_the_public_extras() {
 	public.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	public.tls.cert = vec!["public.crt".into()];
 	public.tls.root = vec!["public-ca.pem".into()];
-	public.preferred_v4 = Some("192.0.2.1:443".parse().unwrap());
 	public.version = vec!["moq-lite-06".parse().unwrap()];
 
-	assert!(Config::default().server(&public).is_none());
-	let mut cluster = listen();
+	assert!(Config::default().server(&public, None, None).is_none());
 	let provider = moq_tokio::crypto::provider();
-	cluster.provider = Some(provider.clone());
-	let server = cluster.server(&public).unwrap();
-	assert!(std::sync::Arc::ptr_eq(server.tls.provider.as_ref().unwrap(), &provider));
+	let (server, tls, relay) = listen().server(&public, Some(provider.clone()), None).unwrap();
+	assert!(std::sync::Arc::ptr_eq(tls.provider.as_ref().unwrap(), &provider));
+	assert_eq!(
+		server.tls,
+		Default::default(),
+		"the public identity stays off this port"
+	);
 	assert_eq!(server.bind, listen().bind);
 	assert_eq!(server.tcp.bind, None);
-	assert_eq!(server.preferred_v4, None);
 	assert_eq!(server.version, public.version, "versions follow --listen");
-	assert!(server.tls.require);
-	assert_eq!(server.tls.cert, listen().cert);
-	assert_eq!(server.tls.root, listen().root);
+	assert_eq!(tls.cert, listen().cert);
 	assert_eq!(
-		server.pre_handshake.as_ref().unwrap().max_per_source.get(),
+		tls.client_auth,
+		moq_tokio::tls::ClientAuth::Roots {
+			roots: listen().root,
+			require: true
+		}
+	);
+	assert_eq!(
+		relay.pre_handshake.as_ref().unwrap().max_per_source.get(),
 		DEFAULT_MAX_HANDSHAKES_PER_SOURCE
 	);
 }
@@ -80,8 +78,7 @@ fn server_requires_a_certificate_and_drops_the_public_extras() {
 fn the_cluster_listener_keys_its_own_resets() {
 	let mut public = moq_tokio::listen::Config::default();
 	public.reset.secret = Some("reset.key".into());
-	let cluster = listen().server(&public).unwrap();
+	let (cluster, _, relay) = listen().server(&public, None, None).unwrap();
 	assert_eq!(cluster.reset.secret, public.reset.secret);
-	assert_eq!(public.reset.label, None);
-	assert_eq!(cluster.reset.label.as_deref(), Some("cluster"));
+	assert_eq!(relay.reset_label.as_deref(), Some("cluster"));
 }

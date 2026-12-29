@@ -218,7 +218,8 @@ export type RendererProps = Inputs<RendererInput> & {
  *
  * There is no WebCodecs decoder for text, so this parses cue payloads directly. Cues are scheduled
  * against the shared {@link Sync} clock (not wall time) so they line up with the audio/video frames.
- * A caption-only broadcast (no audio/video to anchor the clock) shows nothing until media arrives.
+ * A caption-only broadcast (no audio/video to anchor the clock) follows the shared timeline
+ * when linked, and otherwise shows nothing until media arrives.
  *
  * A `cea608` track is decoded byte pair by byte pair instead, and drawn on its own 15 x 32 grid of DOM
  * text nodes.
@@ -322,7 +323,10 @@ export class Renderer {
 		});
 		const order = new Derived([this.sync.out.buffered], mediaOrder);
 		// A late transcript is within its tolerance as the captions join too.
-		const reach = new Derived([delay], ({ max }) => ({ min: max, max }));
+		const reach = new Derived([delay, this.sync.out.budget], ({ max }, budget) => ({
+			min: max,
+			max: max.max(budget),
+		}));
 		const place = new Signal<Container.Place | undefined>(undefined);
 		const consume = (sub: Moq.Track.Subscriber, refill: Container.ConsumerProps["refill"]) => {
 			const consumer = new Container.Consumer(sub, { format, delay, refill });

@@ -32,7 +32,7 @@ const DEFAULT_JOIN = Duration.secs(2);
  * The catalog's declared join interval is the longest GOP, fixed for the network broadcast, so a
  * live raise past it stops there.
  */
-export function keyframeInterval(requested: Duration | undefined, declared: Duration | undefined): Duration {
+function keyframeInterval(requested: Duration | undefined, declared: Duration | undefined): Duration {
 	const interval = requested ?? DEFAULT_JOIN;
 	return declared === undefined ? interval : interval.min(declared);
 }
@@ -112,8 +112,8 @@ export type EncoderInput = {
 	enabled: Getter<boolean>;
 
 	/**
-	 * The broadcast to register the rendition on. Undefined resolves the config for a local preview
-	 * but has nowhere to publish.
+	 * The broadcast to register the rendition on. When undefined, the encoder still resolves
+	 * its config but has nowhere to publish.
 	 */
 	broadcast: Getter<Broadcast | undefined>;
 
@@ -121,8 +121,9 @@ export type EncoderInput = {
 	capture: Getter<Capture | undefined>;
 
 	/**
-	 * The connection's bandwidth allocator. While a subscriber is attached, the encoder
-	 * reserves its ceiling and follows the grant instead of the whole-session estimate.
+	 * The bandwidth allocator to draw from, or undefined (the default) for the broadcast's own. While a
+	 * subscriber is attached, the encoder reserves its ceiling and follows the grant instead of the
+	 * whole-session estimate.
 	 */
 	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
 };
@@ -148,8 +149,7 @@ export type EncoderOutput = {
 	catalog: Getter<Catalog.VideoConfig | undefined>;
 	/**
 	 * The resolved WebCodecs config (codec, bitrate, dimensions), available even with no subscriber.
-	 * Exposed so a local preview can re-encode with identical settings to mirror the wire output. In
-	 * constant mode `bitrate` is the applied rate, which takes a new grant at the next frame, or at the
+	 * In constant mode `bitrate` is the applied rate, which takes a new grant at the next frame, or at the
 	 * next keyframe in a browser that starts one for every new bitrate, as Firefox does. In
 	 * `bitrateMode: "quantizer"` the encoder picks each frame's QP to keep its output under `bitrate`,
 	 * which follows the grant immediately.
@@ -426,6 +426,7 @@ export class Encoder {
 		// Publish the resolved catalog config; undefined (until one resolves) leaves it out of the catalog.
 		effect.proxy(rendition.config, this.out.catalog);
 		effect.proxy<Report.RenditionInput | undefined>(rendition.stats, this.out.stats);
+		effect.proxy(rendition.failure, this.out.error);
 
 		// Encode while enabled and the broadcast hands over the track (with `onDemand: "all"`, a subscriber is attached).
 		effect.run((effect) => {
@@ -445,7 +446,7 @@ export class Encoder {
 		effect.run((effect) => {
 			const enabled = effect.get(this.in.enabled);
 			const track = effect.get(rendition.track);
-			const allocator = effect.get(this.in.bandwidth);
+			const allocator = effect.get(this.in.bandwidth) ?? effect.get(broadcast.in.bandwidth);
 			if (!enabled || !track || !allocator || effect.get(this.#fatal)) return;
 
 			const demanded = track.demand().wanted;

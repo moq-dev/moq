@@ -314,3 +314,21 @@ fn from_transport_selects_the_matching_registry() {
 		Error::Transport(_)
 	));
 }
+
+/// A local timestamp mistake is told apart from a peer's, and both reach the wire as one code.
+#[test]
+fn a_local_timestamp_mistake_has_the_wire_code_of_a_peers() {
+	let local = Error::from(TimestampError::Untimed);
+	let peer = Error::Stream(StreamError::TimestampMismatch);
+	assert_eq!(local.stream(), None);
+	assert_eq!(peer.stream(), Some(&StreamError::TimestampMismatch));
+	for err in [&local, &peer] {
+		assert_eq!(StreamError::from(err), StreamError::TimestampMismatch);
+		assert_eq!(SessionError::from(err), SessionError::Internal);
+		assert_eq!(err.retry(), Retry::Never);
+	}
+	assert!(matches!(
+		local.wire_timestamp(),
+		Error::Stream(StreamError::TimestampMismatch)
+	));
+}

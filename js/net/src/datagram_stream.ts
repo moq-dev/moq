@@ -1,4 +1,6 @@
 /** Compatibility helpers for browser WebTransport datagram stream shape changes. */
+
+import type { WebTransportLike } from "./connection/transport.ts";
 import type { SendStream } from "./stream.ts";
 
 /** The current standards-track datagram send stream, plus Chrome's legacy writable property. */
@@ -9,23 +11,23 @@ interface DatagramDuplex {
 	createWritable?: (options: { sendOrder: number }) => SendStream;
 }
 
-function datagrams(quic: WebTransport): DatagramDuplex | undefined {
+function datagrams(quic: WebTransportLike): DatagramDuplex | undefined {
 	return quic.datagrams;
 }
 
 /** The max outgoing datagram payload size, or 0 when this transport cannot send datagrams. */
-export function maxDatagramSize(quic: WebTransport): number {
+export function maxDatagramSize(quic: WebTransportLike): number {
 	const size = datagrams(quic)?.maxDatagramSize;
 	return typeof size === "number" && size > 0 ? size : 0;
 }
 
 /** Whether this transport exposes a receive channel for datagrams. */
-export function canReceiveDatagrams(quic: WebTransport): boolean {
+export function canReceiveDatagrams(quic: WebTransportLike): boolean {
 	return datagrams(quic)?.readable !== undefined;
 }
 
 /** Get a datagram reader, or undefined when this browser/transport does not expose one. */
-export function datagramReader(quic: WebTransport): ReadableStreamDefaultReader<Uint8Array> | undefined {
+export function datagramReader(quic: WebTransportLike): ReadableStreamDefaultReader<Uint8Array> | undefined {
 	const readable = datagrams(quic)?.readable;
 	if (!readable) {
 		console.warn("datagram receive disabled: WebTransport datagrams.readable is unavailable");
@@ -48,7 +50,7 @@ export interface Sender {
 }
 
 /** Opens independent prioritized queues on current transports, sharing the legacy writer otherwise. */
-export function datagramWriter(quic: WebTransport):
+export function datagramWriter(quic: WebTransportLike):
 	| {
 			open(order: number): Sender;
 			close(): void;

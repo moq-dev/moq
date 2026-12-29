@@ -47,7 +47,7 @@ pub mod datagram {
 pub mod stream;
 pub(crate) use stream::{Dir, Id as StreamId};
 
-mod path;
+pub mod path;
 
 mod config;
 mod limits;
@@ -73,7 +73,7 @@ pub use crate::transport_error::{Code as TransportErrorCode, Error as TransportE
 use kongest as congestion;
 
 mod cid_generator;
-pub use crate::cid_generator::{ConnectionIdGenerator, InvalidCid, RandomConnectionIdGenerator};
+pub use crate::cid_generator::{CidGenerator, RandomConnectionIdGenerator};
 
 mod token;
 use token::ResetToken;
@@ -153,6 +153,7 @@ impl ops::Not for Side {
 /// An outgoing packet
 #[derive(Debug)]
 #[must_use]
+#[non_exhaustive]
 pub struct Transmit {
 	/// The address to send the datagram to
 	pub remote: SocketAddr,
@@ -165,6 +166,10 @@ pub struct Transmit {
 	pub segment_size: Option<usize>,
 	/// The local IP address to send the datagram from, if the socket chooses one
 	pub local_ip: Option<IpAddr>,
+	/// The local handle supplied to [`Connection::open_path`](connection::Connection::open_path).
+	/// Use its socket and interface for every datagram in this transmit. Stateless replies,
+	/// path 0, and paths opened by the peer use the default socket and have no handle.
+	pub local: Option<path::Local>,
 }
 
 //

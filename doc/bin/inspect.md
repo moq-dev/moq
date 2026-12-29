@@ -13,6 +13,8 @@ Inspect a running relay with [`moq`](/bin/cli) over MoQ or `curl` against its [H
 | Watch live changes | `moq ... announced [prefix] \| cat` | (none) |
 | Read a catalog or group | `moq ... --broadcast <name> fetch <track>` | `GET /fetch/<path>/<name>/<track>` |
 
+<a id="announced"></a>
+
 ## What is live
 
 ```bash
@@ -22,10 +24,13 @@ curl http://localhost:4443/announced/anon
 
 Paths are relative to the URL path and scoped by your token. `moq announced` updates live in a terminal; piped (`| cat`), it emits `+ path` / `- path` lines (or JSON lines with `--json`). Segments starting with `.` (like `.stats`) stay hidden unless named explicitly.
 
+<a id="fetch"></a>
+
 ## What is in a group
 
 ```bash
 moq --connect http://localhost:4443/anon --broadcast demo/bbb.hang fetch catalog.json | jq
+moq --connect http://localhost:4443/anon --broadcast demo/bbb.hang fetch video/hd --group 42000 --json
 curl http://localhost:4443/fetch/anon/demo/bbb.hang/catalog.json | jq
 ```
 
@@ -33,11 +38,11 @@ Returns the newest group's concatenated frames, or a specific group with `--grou
 
 ## Stats
 
-With [full stats mode](/bin/relay/config#stats) enabled (aggregate mode only exposes [`/metrics`](/bin/relay/http#get-metrics)), dial `.stats` with a token authorized for it:
+With [full stats mode](/bin/relay/config#stats) enabled (aggregate mode only exposes [`/metrics`](/bin/relay/http#get-metrics)), a relay publishes the stats of each path beneath it, at `.stats/node/<node>`, to whoever may read the path:
 
 ```bash
-moq --connect http://localhost:4443/.stats announced
-moq --connect http://localhost:4443/.stats --broadcast node/local/host fetch totals.json | jq
+moq --connect http://localhost:4443/demo announced .stats
+moq --connect http://localhost:4443/demo --broadcast .stats/node/local/host fetch totals.json | jq
 ```
 
 `totals.json` holds cumulative counters per tier; `bucket.<epoch>.json` holds per-path traffic and per-label presence; `<path>/prefix.json` rolls up a prefix on demand. See [Stats](/concept/stats) for fields.

@@ -9,6 +9,8 @@ description: AsyncSequence MoQ client, server, media, and codec bindings for iOS
 
 `Moq` Swift package: `AsyncSequence` streams, `Sendable` handles, and `Task` cancellation wired to the Rust core via a prebuilt XCFramework (`MoqFFI`) for iOS 16+, iOS Simulator, and macOS 12.3+.
 
+> **Maintenance-only:** the Swift wrapper receives bug fixes and compile-compatibility updates only (new features land in Rust, TypeScript, Python, C++, and C).
+
 ```swift ignore
 dependencies: [
     .package(url: "https://github.com/moq-dev/moq-swift", from: "<version>"),   // latest: see the badge above
@@ -45,7 +47,7 @@ for try await event in try session.consume.announced(prefix: "live") {
 ```swift
 // Publish encoded frames, or raw pixels with the codec inside the binding (VideoToolbox).
 // opusInit, packet, pts, and rgba come from your encoder or capture source.
-// Hidden until the catalog is filled; hold the route while it should stay announced.
+// Hidden until the catalog is filled.
 let route = try session.publish.route(path: "my-stream.hang", hidden: true)
 let broadcast = route.broadcast
 let audio = try Media.TrackProducer.audio(broadcast: broadcast, initData: Media.AudioInit(format: .opus(), data: opusInit))
@@ -76,9 +78,9 @@ See [What every binding can do](/lib/#what-every-binding-can-do) and [Layers](/l
 
 - **Concurrency & memory**: cancelling a Swift `Task` cancels the underlying native wait; hop to `@MainActor` before updating UI. Call `close()` (or release promptly) on decoded `Video.Consumer` frames so VideoToolbox buffers do not stall.
 - **Timestamps**: exact `Timestamp(value:scale:)` records (or `Timestamp.unscaled(key)` on untimed tracks); use `Media.CatalogProducer.now()` for the broadcast clock.
-- **Every message**: by default a raw track serves only its newest group, so a chat or event log silently loses most messages. To deliver them all, set both sides: `TrackInfo(maxAge: nil)` on the publisher and `ranges = [Subscription.Range(start: .unscaled(0))]` on a copy of `Subscription.default` on the subscriber, a range starting at time 0 on any track. Iterate the track and read every frame of each group for publish order: the track's `readFrame()` returns only a group's first frame, and `recvGroup()` returns held groups newest first. Caches still drop idle groups (after 30 seconds by default), so this replays recent messages, not a full history.
+- **Every message**: by default a raw track serves only its newest group, so a chat or event log silently loses most messages. To deliver them all, set both sides: `TrackInfo(maxAge: nil)` on the publisher and `ranges = [Subscription.Range(start: .unscaled(0))]` on a copy of `Subscription.default` on the subscriber, a range starting at time 0 on any track. Use `subscribeTrackOrdered` or `consumeOrdered` for start-order iteration. `TrackConsumer.recvGroup()` reads arrival order. Caches still drop idle groups (after 30 seconds by default), so this replays recent messages, not a full history.
 - **Stats**: `session.stats()` reports `version`, `rtt`, `estimatedSendRateBps`, `bytesSent`, `bytesReceived`, `bytesLost`, `packetsSent`, `packetsReceived`, `packetsLost`, and `datagramsUnrouted` (`nil` when unavailable). Use `session.recvBandwidth()` or `session.viewers()` for receive-rate estimates.
-- **Errors**: match `MoqError` cases (`reason:` and `details`); exceeding relay [session limits](/bin/relay/config#session-and-peer) reports `ProtocolKind.tooManyRequests`.
+- **Errors**: inspect `err.isAuth`, `err.isShutdown`, `err.retry`, and `err.protocolError`, or match `MoqError` cases (`reason:` and `details`); exceeding relay [session limits](/bin/relay/config#session-and-peer) reports `ProtocolKind.tooManyRequests`.
 
 ## Reference
 

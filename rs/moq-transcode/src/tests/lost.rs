@@ -127,7 +127,7 @@ fn open_gop() -> [Vec<Frame>; 2] {
 }
 
 /// The backends that drop a damaged delta picture without failing. VideoToolbox fails instead.
-const DROPPING: [&str; 2] = ["openh264", "kodecs-h264"];
+const DROPPING: [&str; 1] = ["kodecs-h264"];
 
 #[tokio::test(start_paused = true)]
 async fn a_live_group_that_lost_a_picture_is_aborted() {
@@ -210,12 +210,14 @@ async fn a_fetched_open_gop_is_whole() {
 	}
 }
 
-/// OpenH264 can't start at a non-IDR keyframe, so a fetch of that group has no pictures at all.
+/// A decoder can't start at a damaged keyframe, so a fetch of that group has no pictures at all.
 /// It is aborted rather than finished empty.
 #[tokio::test(start_paused = true)]
 async fn a_fetched_open_gop_its_decoder_cannot_start_at_is_aborted() {
-	let groups = open_gop();
-	let transcode = Transcode::new("openh264", &groups[0][0]).await;
+	let mut groups = open_gop();
+	let keyframe = &mut groups[1][0].payload;
+	*keyframe = keyframe.slice(..keyframe.len() / 2);
+	let transcode = Transcode::new("kodecs-h264", &groups[0][0]).await;
 	for group in groups {
 		media_group(&transcode.source, Open::Append, group).finish().unwrap();
 	}

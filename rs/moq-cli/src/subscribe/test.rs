@@ -19,7 +19,11 @@ fn formats() -> [ExportMode; 3] {
 	]
 }
 
-async fn snapshot(mode: ExportMode, mixed: bool, name: Option<&str>) -> anyhow::Result<Catalog> {
+async fn snapshot(mode: ExportMode, mixed: bool, names: &[&str]) -> anyhow::Result<Catalog> {
+	snapshot_with_text(mode, mixed, names, false).await
+}
+
+async fn snapshot_with_text(mode: ExportMode, mixed: bool, names: &[&str], text: bool) -> anyhow::Result<Catalog> {
 	let origin = moq_tokio::origin::spawn();
 	let publication = origin.route("demo", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut producer = catalog::Producer::<()>::new(&mut publication.broadcast().clone(), Default::default()).unwrap();
@@ -28,7 +32,15 @@ async fn snapshot(mode: ExportMode, mixed: bool, name: Option<&str>) -> anyhow::
 		.audio
 		.renditions
 		.insert("dolby".into(), AudioConfig::new(AudioCodec::Ac3, 48_000, 2));
+	if text {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.text.renditions.insert("en".into(), config);
+	}
 	if mixed {
+		let mut dub = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
+		dub.autoselect = false;
+		catalog.audio.renditions.insert("dub".into(), dub);
 		catalog.audio.renditions.insert(
 			"aac".into(),
 			AudioConfig::new(AudioCodec::AAC(AAC { profile: 2 }), 48_000, 2),
@@ -57,7 +69,7 @@ async fn snapshot(mode: ExportMode, mixed: bool, name: Option<&str>) -> anyhow::
 		mode,
 		catalog: None,
 		select: SelectArgs {
-			audio_name: name.map(str::to_owned),
+			audio_name: names.iter().map(|name| name.to_string()).collect(),
 			..Default::default()
 		},
 	};
@@ -69,23 +81,40 @@ async fn snapshot(mode: ExportMode, mixed: bool, name: Option<&str>) -> anyhow::
 #[tokio::test(start_paused = true)]
 async fn default_export_skips_dolby() {
 	for format in formats() {
-		let catalog = snapshot(format, true, None).await.unwrap();
+		let catalog = snapshot(format, true, &[]).await.unwrap();
 		assert_eq!(catalog.audio.renditions.keys().collect::<Vec<_>>(), ["aac"]);
 		assert!(catalog.video.renditions.contains_key("video"));
 	}
 }
 
 #[tokio::test(start_paused = true)]
+async fn explicit_export_can_record_primary_and_opt_in_audio_together() {
+	for format in formats() {
+		let catalog = snapshot(format, true, &["aac", "dub"]).await.unwrap();
+		assert_eq!(catalog.audio.renditions.keys().collect::<Vec<_>>(), ["aac", "dub"]);
+	}
+}
+
+#[tokio::test(start_paused = true)]
 async fn explicit_dolby_fails_even_with_video() {
 	for format in formats() {
-		assert!(snapshot(format, true, Some("dolby")).await.is_err());
+		assert!(snapshot(format, true, &["dolby"]).await.is_err());
 	}
 }
 
 #[tokio::test(start_paused = true)]
 async fn dolby_alone_fails() {
 	for format in formats() {
-		assert!(snapshot(format, false, None).await.is_err());
+		assert!(snapshot(format, false, &[]).await.is_err());
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp4_keeps_captions_when_only_the_audio_is_unsupported() {
+	for mode in formats().into_iter().take(2) {
+		let catalog = snapshot_with_text(mode, false, &[], true).await.unwrap();
+		assert!(catalog.audio.renditions.is_empty());
+		assert!(catalog.text.renditions.contains_key("en"));
 	}
 }
 
@@ -584,4 +613,68 @@ async fn follow_the_catalog(removed: bool) {
 			assert_eq!(live, newest, "{format} live");
 		}
 	}
+}
+
+/// The text `moq export <args>` writes of the broadcast at `vod`.
+async fn sidecar(origin: &moq_net::origin::Producer, args: &[&str]) -> String {
+	use crate::args::{Command, Invocation};
+
+	let mut argv = vec!["moq", "export", "--broadcast", "vod"];
+	argv.extend_from_slice(args);
+	let invocation = Invocation::try_parse_from(argv).unwrap();
+	let Command::Export(export) = &invocation.stages[0] else {
+		panic!("expected export")
+	};
+	let options = export
+		.sink
+		.subscribe(export.catalog_format, export.select.clone())
+		.unwrap();
+	let consumer = origin.consume();
+	let resolved = (consumer.follow("vod", None).unwrap().available().await)
+		.unwrap()
+		.unwrap();
+	let mut written = Vec::new();
+	Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang)
+		.run(options, &mut written)
+		.await
+		.unwrap();
+	String::from_utf8(written).unwrap()
+}
+
+/// The sidecars write one text rendition, the named one or the first, from the start.
+#[tokio::test(start_paused = true)]
+async fn sidecars_write_one_text_rendition() {
+	use hang::catalog::{TextConfig, TextFormat};
+
+	let origin = moq_tokio::origin::spawn();
+	let route = origin.route("vod", moq_net::origin::RouteOptions::hidden()).unwrap();
+	let mut catalog = catalog::Producer::<()>::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+	let mut kept = Vec::new();
+	for (name, text) in [("de", "eins & zwei"), ("en", "one & two")] {
+		let info = hang::container::track_info(hang::catalog::PRIORITY.audio);
+		let track = route.broadcast().create_track(name, info).unwrap();
+		let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data);
+		let mut media = moq_mux::container::Producer::new(track, wire);
+		for (at, text) in [(1000, text), (2500, "last")] {
+			let timestamp = moq_net::Timestamp::from_millis(at).unwrap();
+			let frame = moq_mux::container::Frame::new(timestamp, text.as_bytes().to_vec()).with_keyframe(true);
+			media.write(frame).unwrap();
+		}
+		media.cut(Some(moq_net::Timestamp::from_millis(4000).unwrap())).unwrap();
+		kept.push(media.finish().unwrap());
+		let mut config = TextConfig::new(TextFormat::Utf8);
+		config.container = hang::catalog::Container::Legacy;
+		(catalog.modify(None).unwrap().text.renditions).insert(name.to_string(), config);
+	}
+	catalog.finish().unwrap();
+	route.announce().unwrap();
+
+	assert_eq!(
+		sidecar(&origin, &["--text-name", "en", "vtt"]).await,
+		"WEBVTT\n\n00:00:01.000 --> 00:00:02.500\none &amp; two\n\n00:00:02.500 --> 00:00:04.000\nlast\n\n"
+	);
+	assert_eq!(
+		sidecar(&origin, &["subrip"]).await,
+		"1\n00:00:01,000 --> 00:00:02,500\neins & zwei\n\n2\n00:00:02,500 --> 00:00:04,000\nlast\n\n"
+	);
 }

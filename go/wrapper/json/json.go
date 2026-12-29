@@ -1,10 +1,9 @@
 // Package json publishes and consumes JSON tracks, mirroring the moq-json crate.
 //
-// Each type wraps a track from package moq: a producer takes over a
-// [moq.TrackProducer] (the snapshot and stream producers also advertise it in
-// their broadcast's catalog, which has no window mode), and a consumer takes
-// over a [moq.TrackConsumer] that has not read a group yet. The track can come
-// from a request as well as by name. Compression is the track's: publish JSON
+// A producer takes over a [moq.TrackProducer], from a request as well as by name
+// (the snapshot and stream producers also advertise it in their broadcast's
+// catalog, which has no window mode), and a consumer subscribes to a track by name
+// on a [moq.BroadcastConsumer]. Compression is the track's: publish JSON
 // with [moq.TrackInfo] Compression set, and a consumer reads it with no option of
 // its own. Every write (a snapshot update, a stream append, a window push or
 // pop) takes a timestamp on the broadcast clock, the epoch every track in the
@@ -190,8 +189,11 @@ func NewSnapshotConsumer(broadcast *moq.BroadcastConsumer, name string, options 
 	if err := bridge.NonNegative(&options.Delay, "snapshot delay"); err != nil {
 		return nil, err
 	}
-	config := ffi.MoqJsonSnapshotConsumerConfig{Priority: options.Priority, Delay: options.Delay}
-	inner, err := ffi.NewMoqJsonSnapshotConsumer(bridge.BroadcastConsumer(broadcast), name, &config)
+	subscription := ffi.MoqSubscription{
+		Delay:  ffi.MoqDelay{Max: &options.Delay},
+		Ranges: &[]ffi.MoqRange{{Priority: options.Priority}},
+	}
+	inner, err := ffi.NewMoqJsonSnapshotConsumer(bridge.BroadcastConsumer(broadcast), name, &subscription)
 	if err != nil {
 		return nil, err
 	}
@@ -227,10 +229,16 @@ type StreamConsumer struct {
 	inner *ffi.MoqJsonStreamConsumer
 }
 
-// NewStreamConsumer reads track as a lossless append-log JSON track. It takes over
-// track, whose handle is closed afterward, and fails if track has already read a group.
-func NewStreamConsumer(track *moq.TrackConsumer) (*StreamConsumer, error) {
-	inner, err := ffi.NewMoqJsonStreamConsumer(bridge.TrackConsumer(track))
+// NewStreamConsumer subscribes to the track named name on broadcast and reads it as a
+// lossless append-log JSON track. The consumer owns its subscription, nil meaning
+// [moq.DefaultSubscription]; a read waits for it to resolve and fails if it cannot. A stated
+// Delay.Min is refused as unsupported.
+func NewStreamConsumer(broadcast *moq.BroadcastConsumer, name string, subscription *moq.Subscription) (*StreamConsumer, error) {
+	sub, err := bridge.Subscription(subscription)
+	if err != nil {
+		return nil, err
+	}
+	inner, err := ffi.NewMoqJsonStreamConsumer(bridge.BroadcastConsumer(broadcast), name, sub)
 	if err != nil {
 		return nil, err
 	}
@@ -394,10 +402,16 @@ type WindowConsumer struct {
 	inner *ffi.MoqJsonWindowConsumer
 }
 
-// NewWindowConsumer reads track as a JSON window track. It takes over track,
-// whose handle is closed afterward, and fails if track has already read a group.
-func NewWindowConsumer(track *moq.TrackConsumer) (*WindowConsumer, error) {
-	inner, err := ffi.NewMoqJsonWindowConsumer(bridge.TrackConsumer(track))
+// NewWindowConsumer subscribes to the track named name on broadcast and reads it as a JSON
+// window track. The consumer owns its subscription, nil meaning [moq.DefaultSubscription], and
+// subscribes again when its newest group is lost; a read waits for it to resolve and fails if
+// it cannot. A stated Delay.Min is refused as unsupported.
+func NewWindowConsumer(broadcast *moq.BroadcastConsumer, name string, subscription *moq.Subscription) (*WindowConsumer, error) {
+	sub, err := bridge.Subscription(subscription)
+	if err != nil {
+		return nil, err
+	}
+	inner, err := ffi.NewMoqJsonWindowConsumer(bridge.BroadcastConsumer(broadcast), name, sub)
 	if err != nil {
 		return nil, err
 	}

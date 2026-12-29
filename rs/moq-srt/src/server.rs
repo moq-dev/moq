@@ -43,7 +43,7 @@ use crate::health::Health;
 use crate::rate::{self, Credit, Meter};
 use crate::srt::{Connection, Incoming, Listener};
 use crate::ts::Join;
-use crate::{Encryption, ImportMode, Passphrase, Program, Refused, Result};
+use crate::{Encryption, ImportMode, Refused, Result};
 
 /// Why an SRT publish or subscribe was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,7 +419,7 @@ impl Pending {
 ///
 /// Yielded by [`Server::accept`], classified by the stream id's `m=` mode.
 /// Inspect [`resource`](Self::resource) / [`stream_id`](Self::stream_id), then
-/// [`reject`](Self::reject), [`handshake_encryption`](Self::handshake_encryption),
+/// [`reject`](Self::reject), [`handshake`](Self::handshake),
 /// or match to handle each direction separately. Dropping it drops the connection.
 #[non_exhaustive]
 pub enum Request {
@@ -466,10 +466,10 @@ impl Request {
 	///
 	/// Returns [`Error::Refused`](crate::Error::Refused) if the caller's encryption does
 	/// not match or its AES key is shorter than [`Encryption::key_size`].
-	pub async fn handshake_encryption(self, encryption: Option<&Encryption>) -> Result<Connected> {
+	pub async fn handshake(self, encryption: Option<&Encryption>) -> Result<Connected> {
 		match self {
-			Self::Publish(publish) => publish.handshake_encryption(encryption).await.map(Connected::Publish),
-			Self::Play(play) => play.handshake_encryption(encryption).await.map(Connected::Play),
+			Self::Publish(publish) => publish.handshake(encryption).await.map(Connected::Publish),
+			Self::Play(play) => play.handshake(encryption).await.map(Connected::Play),
 		}
 	}
 }
@@ -511,28 +511,16 @@ impl Publish {
 		self.0.peer
 	}
 
-	/// Complete the SRT handshake, encrypting with `passphrase` when there is one, without
-	/// reading any media.
+	/// Complete the SRT handshake without reading any media. `None` selects plaintext.
 	///
-	/// Resolves once the caller is connected, or fails with [`Error::Refused`](crate::Error::Refused) when its
-	/// encryption does not match, so an embedder can tell a refused caller from a started
-	/// session before admitting, metering, or logging it. Then [`Published::serve`] the
-	/// session, or drop the handle to close it.
+	/// Fails with [`Error::Refused`](crate::Error::Refused) if the caller's encryption does
+	/// not match or its AES key is shorter than [`Encryption::key_size`]. On success, call
+	/// [`Published::serve`] or drop the handle to close the connection.
 	///
-	/// A completed handshake proves the caller's keys unwrap with `passphrase`, not that it
-	/// holds the passphrase now: a replayed key exchange completes it too, though without
-	/// the keys it carries the replayer can neither send nor read media.
-	#[deprecated(note = "use `handshake_encryption` instead, removed in 0.23")]
-	pub async fn handshake(self, passphrase: Option<&Passphrase>) -> Result<Published> {
-		let encryption = passphrase.map(|passphrase| Encryption::new(passphrase.clone()));
-		self.handshake_encryption(encryption.as_ref()).await
-	}
-
-	/// Complete the SRT handshake with the configured encryption.
-	///
-	/// Fails with [`Error::Refused`](crate::Error::Refused) for a caller whose encryption does not
-	/// match, or whose AES key is shorter than [`Encryption::key_size`].
-	pub async fn handshake_encryption(self, encryption: Option<&Encryption>) -> Result<Published> {
+	/// An encrypted handshake confirms that the passphrase unwraps the caller's keys.
+	/// A replayed key exchange can also complete the handshake, though without the keys
+	/// the replayer can neither send nor read media.
+	pub async fn handshake(self, encryption: Option<&Encryption>) -> Result<Published> {
 		let peer = self.0.peer;
 		let socket = self.0.accept(encryption, MediaDirection::Receive).await?;
 		Ok(Published {
@@ -542,15 +530,11 @@ impl Publish {
 		})
 	}
 
-	/// Accept the publish: [`handshake`](Self::handshake) with the [`Import`]'s passphrase,
-	/// then [`serve`](Published::serve) it.
-	pub async fn accept(self, import: Import<'_>) -> Result<()> {
-		let encryption = import.encryption()?;
-		import.selection()?;
-		self.handshake_encryption(encryption.as_ref())
-			.await?
-			.serve_inner(import)
-			.await
+	/// Complete the [`handshake`](Self::handshake) with [`Import::encryption`], then
+	/// [`serve`](Published::serve) the publish.
+	pub async fn accept(self, mut import: Import<'_>) -> Result<()> {
+		let published = self.handshake(import.encryption.take().as_ref()).await?;
+		published.serve(import).await
 	}
 
 	/// Reject the publish with a verdict the client can distinguish on the wire.
@@ -571,12 +555,12 @@ pub struct Published {
 	encrypted: bool,
 }
 
-#[expect(deprecated, reason = "retain the 0.22 compatibility fields until 0.23")]
 impl Published {
 	/// Announce the [`Import`]'s broadcast in its publisher and pump the connection's MPEG-TS
 	/// into it, published as its ingest says, until the client disconnects.
 	///
-	/// The import's encryption is checked against the completed handshake.
+	/// Set encryption during the handshake. If [`Import::encryption`] is set here, this
+	/// aborts the connection and returns [`Error::EncryptionOnServe`](crate::Error::EncryptionOnServe).
 	///
 	/// The publisher is whatever the caller wants the media published into (e.g. a
 	/// relay's shared origin, optionally scoped per the authenticated token). This
@@ -594,14 +578,11 @@ impl Published {
 	/// The ingest's max age is unrelated to the SRT receive latency [`Server::bind`]
 	/// negotiates, which is a transport buffer on this hop.
 	pub async fn serve(self, import: Import<'_>) -> Result<()> {
-		if import.encryption.is_some() || import.passphrase.is_some() {
+		if import.encryption.is_some() {
 			self.socket.abort();
 			return Err(crate::Error::EncryptionOnServe);
 		}
-		self.serve_inner(import).await
-	}
 
-	async fn serve_inner(self, import: Import<'_>) -> Result<()> {
 		let Self {
 			socket,
 			peer,
@@ -640,23 +621,12 @@ impl Play {
 		self.0.peer
 	}
 
-	/// Complete the SRT handshake, encrypting with `passphrase` when there is one, without
-	/// sending any media.
+	/// Complete the SRT handshake without sending any media. `None` selects plaintext.
 	///
-	/// As [`Publish::handshake`]: resolves once the caller is connected, or fails with
-	/// [`Error::Refused`](crate::Error::Refused) when its encryption does not match. Then [`Played::serve`] the
-	/// session, or drop the handle to close it.
-	#[deprecated(note = "use `handshake_encryption` instead, removed in 0.23")]
-	pub async fn handshake(self, passphrase: Option<&Passphrase>) -> Result<Played> {
-		let encryption = passphrase.map(|passphrase| Encryption::new(passphrase.clone()));
-		self.handshake_encryption(encryption.as_ref()).await
-	}
-
-	/// Complete the SRT handshake with the configured encryption.
-	///
-	/// Fails with [`Error::Refused`](crate::Error::Refused) for a caller whose encryption does not
-	/// match, or whose AES key is shorter than [`Encryption::key_size`].
-	pub async fn handshake_encryption(self, encryption: Option<&Encryption>) -> Result<Played> {
+	/// As with [`Publish::handshake`], mismatched encryption or an AES key shorter than
+	/// [`Encryption::key_size`] fails with [`Error::Refused`](crate::Error::Refused).
+	/// On success, call [`Played::serve`] or drop the handle to close the connection.
+	pub async fn handshake(self, encryption: Option<&Encryption>) -> Result<Played> {
 		let peer = self.0.peer;
 		let socket = self.0.accept(encryption, MediaDirection::Send).await?;
 		Ok(Played {
@@ -666,14 +636,11 @@ impl Play {
 		})
 	}
 
-	/// Accept the play: [`handshake`](Self::handshake) with the [`Export`]'s passphrase,
-	/// then [`serve`](Played::serve) it.
-	pub async fn accept(self, export: Export<'_>) -> Result<()> {
-		let encryption = export.encryption()?;
-		self.handshake_encryption(encryption.as_ref())
-			.await?
-			.serve_inner(export)
-			.await
+	/// Complete the [`handshake`](Self::handshake) with [`Export::encryption`], then
+	/// [`serve`](Played::serve) the play.
+	pub async fn accept(self, mut export: Export<'_>) -> Result<()> {
+		let played = self.handshake(export.encryption.take().as_ref()).await?;
+		played.serve(export).await
 	}
 
 	/// Reject the play with a verdict the client can distinguish on the wire.
@@ -693,12 +660,12 @@ pub struct Played {
 	encrypted: bool,
 }
 
-#[expect(deprecated, reason = "retain the 0.22 compatibility fields until 0.23")]
 impl Played {
 	/// Resolve the [`Export`]'s broadcast in its subscriber and stream its MPEG-TS
 	/// down to the caller until either side ends.
 	///
-	/// The export's encryption is checked against the completed handshake.
+	/// Set encryption during the handshake. If [`Export::encryption`] is set here, this
+	/// aborts the connection and returns [`Error::EncryptionOnServe`](crate::Error::EncryptionOnServe).
 	///
 	/// Waits for the broadcast to be announced (so a caller may connect before the
 	/// publisher), cancelling cleanly if the caller disconnects first. A broadcast that
@@ -707,14 +674,11 @@ impl Played {
 	/// One that finishes while it plays still drains. This future
 	/// resolves when playback ends, so callers usually run it on its own task.
 	pub async fn serve(self, export: Export<'_>) -> Result<()> {
-		if export.encryption.is_some() || export.passphrase.is_some() {
+		if export.encryption.is_some() {
 			self.socket.abort();
 			return Err(crate::Error::EncryptionOnServe);
 		}
-		self.serve_inner(export).await
-	}
 
-	async fn serve_inner(self, export: Export<'_>) -> Result<()> {
 		let Self {
 			socket,
 			peer,
@@ -735,25 +699,17 @@ pub struct Import<'a> {
 	pub broadcast: moq_net::Path,
 	/// How the ingested broadcast is published.
 	pub ingest: moq_mux::Ingest,
-	/// Publish one program of a multi-program feed, or each as its own broadcast under
-	/// [`broadcast`](Self::broadcast). `None` (the default) fails an ingest whose PAT lists
-	/// more than one in semantic mode.
-	#[deprecated(note = "use `mode` instead, removed in 0.23")]
-	pub program: Option<Program>,
-	/// How the MPEG-TS feed is imported.
+	/// How to import the MPEG-TS feed. The default, [`ImportMode::Semantic`] with no
+	/// [`Program`](crate::Program), refuses a feed with multiple programs.
 	pub mode: ImportMode,
 	/// Where the connection's wire bytes are counted, which an embedder registers a clone of
 	/// with [`stats::Session::wire`](moq_net::stats::Session::wire) before accepting, and holds the
 	/// guard it returns until the accepting future resolves, since dropping it ends the registration.
 	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
 	pub wire: Wire,
-	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
-	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
-	/// and [`Client`](crate::Client); `serve` rejects it when the handshake was plaintext.
-	#[deprecated(note = "use `encryption` instead, removed in 0.23")]
-	pub passphrase: Option<Passphrase>,
-	/// The encryption used by the connection. A listener refuses a caller whose AES key is
-	/// shorter than its [`Encryption::key_size`].
+	/// Encryption for `accept` or [`Client`](crate::Client), defaulting to plaintext.
+	/// A listener refuses a caller whose AES key is shorter than [`Encryption::key_size`].
+	/// Leave this unset for `serve`, which runs after the handshake.
 	pub encryption: Option<Encryption>,
 	/// A live cap on the MPEG-TS the publisher sends, or `None` (the default) to never cap it.
 	///
@@ -768,27 +724,7 @@ pub struct Import<'a> {
 	pub rate: Option<moq_net::bandwidth::Limit>,
 }
 
-#[expect(deprecated, reason = "retain the 0.22 compatibility fields until 0.23")]
 impl<'a> Import<'a> {
-	pub(crate) fn selection(&self) -> Result<ImportMode> {
-		if self.program.is_some() && self.mode != ImportMode::default() {
-			return Err(crate::Error::ProgramModeConflict);
-		}
-		Ok(match (self.mode, self.program) {
-			(mode, None) => mode,
-			(_, Some(program)) => ImportMode::Semantic(Some(program)),
-		})
-	}
-
-	pub(crate) fn encryption(&self) -> Result<Option<Encryption>> {
-		match (&self.encryption, &self.passphrase) {
-			(Some(_), Some(_)) => Err(crate::Error::EncryptionConflict),
-			(Some(encryption), None) => Ok(Some(encryption.clone())),
-			(None, Some(passphrase)) => Ok(Some(Encryption::new(passphrase.clone()))),
-			(None, None) => Ok(None),
-		}
-	}
-
 	/// Publish into `publisher` under `broadcast` with the default [`Ingest`](moq_mux::Ingest),
 	/// refusing a multiplex.
 	pub fn new(publisher: &'a origin::Producer, broadcast: impl Into<moq_net::Path>) -> Self {
@@ -796,10 +732,8 @@ impl<'a> Import<'a> {
 			publisher,
 			broadcast: broadcast.into(),
 			ingest: moq_mux::Ingest::default(),
-			program: None,
 			mode: ImportMode::default(),
 			wire: Wire::new(),
-			passphrase: None,
 			encryption: None,
 			rate: None,
 		}
@@ -830,13 +764,9 @@ pub struct Export<'a> {
 	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
 	/// Its lost bytes are those sent again to repair loss.
 	pub wire: Wire,
-	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
-	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
-	/// and [`Client`](crate::Client); `serve` rejects it when the handshake was plaintext.
-	#[deprecated(note = "use `encryption` instead, removed in 0.23")]
-	pub passphrase: Option<Passphrase>,
-	/// The encryption used by the connection. A listener refuses a caller whose AES key is
-	/// shorter than its [`Encryption::key_size`].
+	/// Encryption for `accept` or [`Client`](crate::Client), defaulting to plaintext.
+	/// A listener refuses a caller whose AES key is shorter than [`Encryption::key_size`].
+	/// Leave this unset for `serve`, which runs after the handshake.
 	pub encryption: Option<Encryption>,
 	/// A live cap on the media sent, retransmissions included, or `None` (the default) to never
 	/// cap it.
@@ -860,7 +790,6 @@ pub struct Export<'a> {
 	pub rate: Option<moq_net::bandwidth::Limit>,
 }
 
-#[expect(deprecated, reason = "retain the 0.22 compatibility fields until 0.23")]
 impl<'a> Export<'a> {
 	/// Send `broadcast` from `subscriber`, ending the stream when its publisher does.
 	pub fn new(subscriber: &'a origin::Consumer, broadcast: impl Into<moq_net::Path>) -> Self {
@@ -871,18 +800,8 @@ impl<'a> Export<'a> {
 			stitch: false,
 			passthrough: false,
 			wire: Wire::new(),
-			passphrase: None,
 			encryption: None,
 			rate: None,
-		}
-	}
-
-	pub(crate) fn encryption(&self) -> Result<Option<Encryption>> {
-		match (&self.encryption, &self.passphrase) {
-			(Some(_), Some(_)) => Err(crate::Error::EncryptionConflict),
-			(Some(encryption), None) => Ok(Some(encryption.clone())),
-			(None, Some(passphrase)) => Ok(Some(Encryption::new(passphrase.clone()))),
-			(None, None) => Ok(None),
 		}
 	}
 }
@@ -940,12 +859,11 @@ pub(crate) async fn serve_publish(mut socket: Connection, peer: SocketAddr, mut 
 /// Demux what the publisher sends into `import` until it shuts the connection down or the ingest
 /// stops, failing past the cap, on media that won't demux, or once the publisher goes silent.
 async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts::Publisher> {
-	let selection = import.selection()?;
 	let path = import.broadcast.as_str();
 	// A budget of its own, so this publisher's newest groups never crowd out another's.
 	let limited = (import.ingest.live_edges).map(|limit| import.publisher.clone().with_live_edges(Some(limit)));
 	let origin = limited.as_ref().unwrap_or(import.publisher);
-	let mut publisher = crate::ts::Publisher::new(origin, path, import.ingest.catalog(), selection)?;
+	let mut publisher = crate::ts::Publisher::new(origin, path, import.ingest.catalog(), import.mode)?;
 	let mut limit = import.rate;
 	let mut meter = Meter::new(limit.as_mut().and_then(|limit| limit.get()), Instant::now());
 	loop {

@@ -1,0 +1,260 @@
+//! Variable-length integers: QUIC's two-bit length tag, and moq-transport's leading ones.
+//!
+//! [`specs/Varint.antt`](../../specs/Varint.antt) says which bytes an integer is written as. `write` gives those, and
+//! `read` gives the integer back.
+
+use std::fmt;
+
+/// The number does not fit the target: a varint's form, or a narrower integer.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Drop)]
+pub struct BoundsExceeded;
+
+impl fmt::Display for BoundsExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("value out of range")
+    }
+}
+
+/// More bytes than any message has. `usize::MAX` isn't one number for 32 and 64 bits, so `mir2rs` refuses it for 32.
+pub const HUGE: usize = u32::MAX as usize;
+
+/// The largest value the QUIC form can carry.
+pub const MAX_QUIC: u64 = 0x3fff_ffff_ffff_ffff;
+
+/// The longest varint that either form reads, minimal or not.
+pub const MAX_LEN: usize = 9;
+
+/// How a protocol version lays out a varint on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Drop)]
+pub enum Form {
+    /// QUIC's two-bit length tag, up to [`MAX_QUIC`].
+    Quic,
+    /// Leading one bits count the length, up to `u64::MAX`.
+    LeadingOnes,
+}
+
+/// How many bytes `value` takes on the wire in `form`, or [`BoundsExceeded`] if it does not fit.
+pub fn size(value: u64, form: Form) -> Result<usize, BoundsExceeded>
+    ensures fits { (count : ℕ) → result ≡ Ok count → specs.Fits form value }
+    ensures count { (count : ℕ) → result ≡ Ok count → count ≡ length (specs.varint form value) }
+{
+    Ok(match form {
+        Form::Quic => {
+            if value < 0x40 {
+                1
+            } else if value < 0x4000 {
+                2
+            } else if value < 0x4000_0000 {
+                4
+            } else if value <= MAX_QUIC {
+                8
+            } else {
+                return Err(BoundsExceeded);
+            }
+        }
+        Form::LeadingOnes => {
+            if value < 0x80 {
+                1
+            } else if value < 0x4000 {
+                2
+            } else if value < 0x20_0000 {
+                3
+            } else if value < 0x1000_0000 {
+                4
+            } else if value < 0x8_0000_0000 {
+                5
+            } else if value < 0x400_0000_0000 {
+                6
+            } else if value < 0x100_0000_0000_0000 {
+                8
+            } else {
+                9
+            }
+        }
+    })
+}
+
+/// The byte of `value` that `place` divides out.
+macro_rules! byte {
+    ($value:expr, $place:expr) => {
+        ($value / $place % 0x100) as u8
+    };
+}
+
+/// Appends the shortest encoding of `value` in `form`.
+///
+/// It fails past [`MAX_QUIC`] in the QUIC form, and writes nothing.
+pub fn write(value: u64, form: Form, out: &mut Vec<u8>) -> Result<(), BoundsExceeded>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.varint form value }
+    ensures fits { result ≡ Ok tt → specs.Fits form value }
+    ensures refused { result ≢ Ok tt → out.new ≡ out.old }
+{
+    match form {
+        Form::Quic => write_quic(value, out),
+        Form::LeadingOnes => {
+            write_leading_ones(value, out);
+            Ok(())
+        }
+    }
+}
+
+fn write_quic(value: u64, out: &mut Vec<u8>) -> Result<(), BoundsExceeded>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.varint types.Quic value }
+    ensures fits { result ≡ Ok tt → specs.Fits types.Quic value }
+    ensures refused { result ≢ Ok tt → out.new ≡ out.old }
+{
+    if value < 0x40 {
+        out.push(value as u8);
+    } else if value < 0x4000 {
+        out.extend_from_slice(&[(0x40 + value / 0x100) as u8, byte!(value, 1)]);
+    } else if value < 0x4000_0000 {
+        out.extend_from_slice(&[
+            (0x80 + value / 0x100_0000) as u8,
+            byte!(value, 0x1_0000),
+            byte!(value, 0x100),
+            byte!(value, 1),
+        ]);
+    } else if value <= MAX_QUIC {
+        out.extend_from_slice(&[
+            (0xc0 + value / 0x100_0000_0000_0000) as u8,
+            byte!(value, 0x1_0000_0000_0000),
+            byte!(value, 0x100_0000_0000),
+            byte!(value, 0x1_0000_0000),
+            byte!(value, 0x100_0000),
+            byte!(value, 0x1_0000),
+            byte!(value, 0x100),
+            byte!(value, 1),
+        ]);
+    } else {
+        return Err(BoundsExceeded);
+    }
+    Ok(())
+}
+
+fn write_leading_ones(value: u64, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.leading_ones value }
+{
+    if value < 0x80 {
+        out.push(value as u8);
+    } else if value < 0x4000 {
+        out.extend_from_slice(&[(0x80 + value / 0x100) as u8, byte!(value, 1)]);
+    } else if value < 0x20_0000 {
+        out.extend_from_slice(&[(0xc0 + value / 0x1_0000) as u8, byte!(value, 0x100), byte!(value, 1)]);
+    } else if value < 0x1000_0000 {
+        out.extend_from_slice(&[
+            (0xe0 + value / 0x100_0000) as u8,
+            byte!(value, 0x1_0000),
+            byte!(value, 0x100),
+            byte!(value, 1),
+        ]);
+    } else if value < 0x8_0000_0000 {
+        out.extend_from_slice(&[
+            (0xf0 + value / 0x1_0000_0000) as u8,
+            byte!(value, 0x100_0000),
+            byte!(value, 0x1_0000),
+            byte!(value, 0x100),
+            byte!(value, 1),
+        ]);
+    } else if value < 0x400_0000_0000 {
+        out.extend_from_slice(&[
+            (0xf8 + value / 0x100_0000_0000) as u8,
+            byte!(value, 0x1_0000_0000),
+            byte!(value, 0x100_0000),
+            byte!(value, 0x1_0000),
+            byte!(value, 0x100),
+            byte!(value, 1),
+        ]);
+    } else if value < 0x100_0000_0000_0000 {
+        // The 7-byte form is skipped: one byte longer, but legal on every draft.
+        out.extend_from_slice(&[
+            0xfe,
+            byte!(value, 0x1_0000_0000_0000),
+            byte!(value, 0x100_0000_0000),
+            byte!(value, 0x1_0000_0000),
+            byte!(value, 0x100_0000),
+            byte!(value, 0x1_0000),
+            byte!(value, 0x100),
+            byte!(value, 1),
+        ]);
+    } else {
+        out.extend_from_slice(&[
+            0xff,
+            byte!(value, 0x100_0000_0000_0000),
+            byte!(value, 0x1_0000_0000_0000),
+            byte!(value, 0x100_0000_0000),
+            byte!(value, 0x1_0000_0000),
+            byte!(value, 0x100_0000),
+            byte!(value, 0x1_0000),
+            byte!(value, 0x100),
+            byte!(value, 1),
+        ]);
+    }
+}
+
+/// Reads a varint in `form` from the front of `buf`, and gives it and the rest, or `None` if `buf` ends early.
+pub fn read(buf: &[u8], form: Form) -> Option<(u64, &[u8])>
+    ensures inverse {
+        (value : ℕ) (rest : List ℕ) → buf.now ≡ specs.varint form value ++ rest → specs.Fits form value
+        → specs.Reads result value rest
+    }
+    ensures shorter { specs.Shorter result buf.now }
+{
+    match form {
+        Form::Quic => read_quic(buf),
+        Form::LeadingOnes => read_leading_ones(buf),
+    }
+}
+
+/// The number that some bytes are, with the most significant first.
+macro_rules! number {
+    ($first:expr $(, $byte:expr)*) => {{
+        let value = $first as u64;
+        $(let value = value * 0x100 + $byte as u64;)*
+        value
+    }};
+}
+
+fn read_quic(buf: &[u8]) -> Option<(u64, &[u8])>
+    ensures inverse {
+        (value : ℕ) (rest : List ℕ) → buf.now ≡ specs.varint types.Quic value ++ rest
+        → specs.Fits types.Quic value → specs.Reads result value rest
+    }
+    ensures shorter { specs.Shorter result buf.now }
+{
+    match buf {
+        &[a, ref rest @ ..] if a < 0x40 => Some((a as u64, rest)),
+        &[a, b, ref rest @ ..] if a < 0x80 => Some((number!(a - 0x40, b), rest)),
+        &[a, b, c, d, ref rest @ ..] if 0x80 <= a && a < 0xc0 => Some((number!(a - 0x80, b, c, d), rest)),
+        &[a, b, c, d, e, f, g, h, ref rest @ ..] if 0xc0 <= a => Some((number!(a - 0xc0, b, c, d, e, f, g, h), rest)),
+        _ => None,
+    }
+}
+
+fn read_leading_ones(buf: &[u8]) -> Option<(u64, &[u8])>
+    ensures inverse {
+        (value : ℕ) (rest : List ℕ) → buf.now ≡ specs.leading_ones value ++ rest → value < 2 ^ 64
+        → specs.Reads result value rest
+    }
+    ensures shorter { specs.Shorter result buf.now }
+{
+    match buf {
+        &[a, ref rest @ ..] if a < 0x80 => Some((a as u64, rest)),
+        &[a, b, ref rest @ ..] if a < 0xc0 => Some((number!(a - 0x80, b), rest)),
+        &[a, b, c, ref rest @ ..] if 0xc0 <= a && a < 0xe0 => Some((number!(a - 0xc0, b, c), rest)),
+        &[a, b, c, d, ref rest @ ..] if 0xe0 <= a && a < 0xf0 => Some((number!(a - 0xe0, b, c, d), rest)),
+        &[a, b, c, d, e, ref rest @ ..] if 0xf0 <= a && a < 0xf8 => {
+            Some((number!(a - 0xf0, b, c, d, e), rest))
+        }
+        &[a, b, c, d, e, f, ref rest @ ..] if 0xf8 <= a && a < 0xfc => {
+            Some((number!(a - 0xf8, b, c, d, e, f), rest))
+        }
+        &[a, b, c, d, e, f, g, ref rest @ ..] if 0xfc <= a && a < 0xfe => {
+            Some((number!(a - 0xfc, b, c, d, e, f, g), rest))
+        }
+        &[a, b, c, d, e, f, g, h, ref rest @ ..] if a == 0xfe => Some((number!(b, c, d, e, f, g, h), rest)),
+        &[a, b, c, d, e, f, g, h, i, ref rest @ ..] if a == 0xff => {
+            Some((number!(b, c, d, e, f, g, h, i), rest))
+        }
+        _ => None,
+    }
+}

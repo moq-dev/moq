@@ -132,6 +132,101 @@ fn nvdec_decodes_after_a_flush() {
 	}
 }
 
+/// A decode config sharing `pool`.
+fn pooled_config(pool: &crate::decode::Pool) -> DecodeConfig {
+	DecodeConfig {
+		pool: Some(pool.clone()),
+		..decode_config(None)
+	}
+}
+
+/// A pool of `max_idle` decoders for pictures up to `width` by `height`, no larger than a test
+/// needs: they share the GPU's memory with every other test.
+fn pool(max_idle: usize, width: u32, height: u32) -> crate::decode::Pool {
+	let mut config = crate::decode::PoolConfig::new(max_idle.try_into().unwrap());
+	config.max_picture = crate::Size::new(width, height);
+	crate::decode::Pool::new(config)
+}
+
+/// Decode a ten-frame software-encoded gradient of `w` by `h`, checking its pictures.
+fn decode_gradient(config: &DecodeConfig, w: u32, h: u32) {
+	let encoder = Encoder::new(&EncodeConfig {
+		backend: EncodeBackend::Software,
+		..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
+	})
+	.unwrap();
+	let decoder = Nvdec::open(&Codec::H264.into(), config).expect("NVDEC H.264 decoder");
+	let expected = I420::from_rgba_inferred(&gradient_rgba(w, h), crate::Size::new(w, h)).unwrap();
+	let decoded = round_trip(encoder, decoder, w, h);
+	assert_eq!(decoded.len(), 10);
+	for (timestamp, i420) in &decoded {
+		assert_eq!((i420.width, i420.height), (w, h), "at {timestamp}");
+		assert!(mae(i420.y(), expected.y()) < 8, "Y plane corrupt");
+		assert!(mae(i420.u(), expected.u()) < 8, "U plane corrupt");
+	}
+}
+
+/// Streams of any size that fits decode through the pool's one decoder, which comes back as
+/// each closes.
+#[test]
+#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+fn a_pooled_decoder_serves_one_stream_after_another() {
+	let pool = pool(2, 640, 368);
+	let config = pooled_config(&pool);
+	pool.prewarm(Codec::H264, &config).unwrap();
+	assert_eq!(pool.idle(), 1, "prewarm created a decoder");
+
+	for (w, h) in [(320, 240), (640, 360), (160, 128)] {
+		decode_gradient(&config, w, h);
+		// The pool has room for a second, so a stream that created its own would leave two.
+		assert_eq!(
+			pool.idle(),
+			1,
+			"the {w}x{h} stream took the one decoder and gave it back"
+		);
+	}
+}
+
+/// A stream larger than the pool's pictures creates a decoder of its own and leaves the
+/// pool as it was, also when it closes.
+#[test]
+#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+fn a_stream_past_the_pool_picture_bypasses_the_pool() {
+	let pool = pool(2, 160, 128);
+	decode_gradient(&pooled_config(&pool), 320, 240);
+	assert_eq!(pool.idle(), 0, "a decoder sized to one stream never joins the pool");
+}
+
+/// A pool of pictures no device decodes says so when asked for one, and costs the streams
+/// the device does decode nothing.
+#[test]
+#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+fn a_pool_picture_past_the_device_leaves_streams_decoding() {
+	let pool = pool(2, 16384, 16384);
+	let config = pooled_config(&pool);
+	assert!(matches!(
+		pool.prewarm(Codec::H264, &config),
+		Err(Error::UnsupportedCodec(reason)) if reason.contains("decode range")
+	));
+	decode_gradient(&config, 320, 240);
+	assert_eq!(pool.idle(), 0);
+}
+
+/// A device NVDEC does not drive never gets a decoder on the first GPU, where no stream of
+/// that config would look for it.
+#[test]
+#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+fn a_device_of_another_kind_prewarms_nothing() {
+	let pool = pool(1, 320, 240);
+	let config = DecodeConfig {
+		backend: DecodeBackend::Auto,
+		device: crate::Device::Video("/dev/video11".into()),
+		..pooled_config(&pool)
+	};
+	pool.prewarm(Codec::H264, &config).unwrap();
+	assert_eq!(pool.idle(), 0);
+}
+
 /// H.264 through the real hardware: openh264 encodes a gradient (Annex-B,
 /// inline SPS/PPS) and NVDEC decodes it. Asserts the downloaded NV12 -> I420
 /// picture matches the input (a layout bug shears a plane and blows the MAE)

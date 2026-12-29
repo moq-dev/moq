@@ -133,6 +133,7 @@ fn row(segment: u64, media: bool) -> Row {
 		tag: Arc::from("model"),
 		original: None,
 		groups: if media { Groups::one(segment) } else { Groups::default() },
+		parts: Vec::new(),
 		duration: LENGTH,
 		pts,
 		media: pts,
@@ -777,8 +778,7 @@ impl Graced {
 				listed: Duration::ZERO,
 				left: None,
 			};
-			self.gone
-				.retain(|gone| gone.segment != known.segment && gone.at != known.at);
+			self.gone.retain(|gone| gone.segment != known.segment);
 			self.known.push(known);
 		}
 		let span = window.iter().map(|row| row.duration).sum();
@@ -792,43 +792,28 @@ impl Graced {
 		Ok(())
 	}
 
-	/// Whether each way to address `known` finds it at `now`, if they agree.
-	fn serves(&self, known: &Known, now: Instant) -> Result<bool, &'static str> {
-		let time = known.at * LENGTH.as_millis() as u64;
-		let state = &self.state;
-		let found = [
-			state.row("model", known.segment, now).map(|row| row.segment),
-			state.row_at("model", time, now).map(|row| row.segment),
-			state
-				.holds("model", At::Sequence(known.segment), now)
-				.then_some(known.segment),
-			state.holds("model", At::Pts(time), now).then_some(known.segment),
-		];
-		match found {
-			[None, None, None, None] => Ok(false),
-			found if found == [Some(known.segment); 4] => Ok(true),
-			_ => Err("AddressesAgree"),
-		}
+	fn serves(&self, known: &Known, now: Instant) -> bool {
+		self.state.holds("model", At::Sequence(known.segment), now)
 	}
 
 	fn check(&self) -> Result<(), &'static str> {
 		for known in &self.known {
 			let Some(until) = known.until() else {
-				if !self.serves(known, self.now)? {
+				if !self.serves(known, self.now) {
 					return Err("ListedIsServed");
 				}
 				continue;
 			};
 			let past = until.saturating_add(Duration::from_nanos(1));
-			if self.now <= until && !(self.serves(known, self.now)? && self.serves(known, until)?) {
+			if self.now <= until && !(self.serves(known, self.now) && self.serves(known, until)) {
 				return Err("ServedThroughGrace");
 			}
-			if self.serves(known, past.max(self.now))? {
+			if self.serves(known, past.max(self.now)) {
 				return Err("ServedPastGrace");
 			}
 		}
 		for gone in &self.gone {
-			if self.serves(gone, self.now)? {
+			if self.serves(gone, self.now) {
 				return Err("ResetServesNothing");
 			}
 		}
@@ -1050,7 +1035,6 @@ fn identity(state: &State, id: &Id, serves: bool) -> Result<(), &'static str> {
 	if state.serves_open(&id.tag, id.at, now) != serves
 		|| state.serves_open("other", id.at, now)
 		|| state.serves_open(&id.tag, At::Sequence(2), now)
-		|| state.serves_open(&id.tag, At::Pts(0), now)
 	{
 		return Err("OpenIdentity");
 	}
@@ -1069,7 +1053,9 @@ fn a_cut_that_loses_its_original_tag_is_caught() {
 	live.set_open(Some(super::Open {
 		tag: listed.tag.clone(),
 		segment: listed.segment,
+		pts: listed.pts,
 		groups: listed.groups.clone(),
+		parts: listed.parts.clone(),
 		broken: listed.broken,
 	}));
 	identity(&live.state.read(), &id, true).unwrap();

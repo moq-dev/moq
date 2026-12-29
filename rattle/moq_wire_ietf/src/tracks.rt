@@ -1,0 +1,455 @@
+//! The tracks of a namespace, which a SUBSCRIBE_TRACKS lists.
+//!
+//! The peer answers with a PUBLISH for each. We take that without having it send anything, and then it stands for the track in the
+//! list. It is also what somebody who reads the track gets it from: an update has it send, and another one has it stop once nobody
+//! reads it. To what the peer skips we subscribe, and hold that in the same way.
+
+use std::collections::BTreeSet;
+
+use kixel_net::Path;
+use moq_wire_ietf_session::{Answer, Ask as Request, Session, Transport};
+use moq_wire_ietf_wire::filter::{Filter, Location, Order};
+use moq_wire_ietf_wire::message::Track;
+use moq_wire_ietf_wire::params::Params;
+use moq_wire_ietf_wire::{Fault, error::request, error::session};
+use track_bridge::Start;
+
+use crate::engine::Engine;
+use crate::facts::Facts;
+use crate::pull::{Pull, Sub, priority};
+
+/// The most tracks that a peer may have us hold. No broadcast of ours has a hundredth of that.
+pub const MAX_TRACKS: usize = 1 << 14;
+
+/// A SUBSCRIBE_TRACKS. A peer refuses one whose prefix overlaps with that of another, so one of them serves every list below its
+/// prefix.
+#[derive(Drop)]
+pub(crate) struct Search {
+    prefix: Path,
+    /// `None` as long as it waits for others to be over.
+    pub(crate) id: Option<u64>,
+    /// We gave it up, and the peer may not know that yet.
+    is_leaving: bool,
+    /// Where the peer offered tracks that it may not publish, while nobody listed those. A list of one needs another request.
+    denied: BTreeSet<Path>,
+}
+
+impl Search {
+    fn new(prefix: Path) -> Search {
+        Search { prefix, id: None, is_leaving: false, denied: BTreeSet::new() }
+    }
+}
+
+/// What a subscription has beside that as long as it stands for a track in a list.
+#[derive(Drop)]
+pub(crate) struct Hold {
+    /// `None` until the peer says that.
+    pub(crate) facts: Option<Facts>,
+    /// The peer was told last to send objects.
+    pub(crate) is_on: bool,
+    /// It was told so for somebody who no longer wants what that asked for. It has to stop first, and then may begin again.
+    is_stale: bool,
+}
+
+impl Hold {
+    /// Whether the peer has yet to say that it begins, or what this is.
+    pub(crate) fn is_opening(&self) -> bool {
+        self.facts.is_none() || self.is_on && !self.is_stale
+    }
+}
+
+impl Pull {
+    // ---- Lists
+
+    /// Lists the tracks of a namespace by this number, until that is [taken back](Pull::unlist) or the list fails. False if the
+    /// session is closed. Take it back too once the peer's claim to the namespace ends, as when what its token granted does.
+    pub fn list<E: Engine, T: Transport>(
+        &mut self,
+        list: u64,
+        namespace: Path,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) -> bool {
+        if session.is_closed() {
+            return false;
+        }
+        let stale = self.searches.iter().find(|search| !search.is_leaving && search.denied.contains(&namespace));
+        if let Some(prefix) = stale.map(|search| search.prefix.clone()) {
+            self.fail_below(&prefix, engine, session, out);
+        }
+        for sub in self.subs.values() {
+            // One that is broader may have these already.
+            if let (Some(Hold { facts: Some(facts), .. }), true) = (&sub.hold, sub.track.namespace == namespace) {
+                engine.listed(list, &sub.track.name, facts);
+            }
+        }
+        if !self.is_covered(&namespace) {
+            self.searches.push(Search::new(namespace.clone()));
+        }
+        self.lists.insert(list, namespace);
+        self.tidy(engine, session, out);
+        true
+    }
+
+    /// Nobody wants the list any more.
+    pub fn unlist<E: Engine, T: Transport>(&mut self, list: u64, engine: &mut E, session: &mut Session, out: &mut T) {
+        if self.lists.remove(&list).is_some() {
+            self.tidy(engine, session, out);
+        }
+    }
+
+    /// Whether one that isn't leaving has the namespace.
+    fn is_covered(&self, namespace: &Path) -> bool {
+        self.searches.iter().any(|search| !search.is_leaving && namespace.has_prefix(&search.prefix))
+    }
+
+    /// Has the peer know of just the searches that are wanted, and lets go of tracks that none of them has and nobody reads.
+    fn tidy<E: Engine, T: Transport>(&mut self, engine: &mut E, session: &mut Session, out: &mut T) {
+        for at in 0..self.searches.len() {
+            let Some(search) = self.searches.get(at) else { break };
+            let prefix = &search.prefix;
+            let is_wanted = self.lists.values().any(|namespace| namespace.has_prefix(prefix));
+            let has_broader = self.searches.iter().any(|other| {
+                !other.is_leaving && other.prefix != *prefix && prefix.has_prefix(&other.prefix)
+            });
+            if is_wanted && !has_broader {
+                continue;
+            }
+            if let Some(search) = self.searches.get_mut(at) {
+                search.is_leaving = true;
+                if let Some(id) = search.id {
+                    session.withdraw(id, out);
+                }
+            }
+        }
+        self.searches.retain(|search| search.id.is_some() || !search.is_leaving);
+        let mut unread = Vec::new();
+        for (id, sub) in self.subs.iter() {
+            let is_read = sub.source.is_some() || sub.datagrams.is_some();
+            if sub.hold.is_some() && !is_read && !self.is_covered(&sub.track.namespace) {
+                unread.push(*id);
+            }
+        }
+        for id in unread {
+            self.forget(id, engine, session, out);
+        }
+        for at in 0..self.searches.len() {
+            let Some(Search { prefix, id: None, .. }) = self.searches.get(at) else { continue };
+            let is_early = self.searches.iter().any(|other| {
+                other.is_leaving && (other.prefix.has_prefix(prefix) || prefix.has_prefix(&other.prefix))
+            });
+            if is_early {
+                continue;
+            }
+            let params = Params { token: self.token.clone(), forward: Some(false), ..Params::default() };
+            // Any prefix that is a path fits, so only a session that is closed doesn't take it. That has every list fail.
+            let id = session.ask(Request::List { prefix: prefix.clone(), params }, out);
+            if let Some(search) = self.searches.get_mut(at) {
+                search.id = id;
+            }
+        }
+    }
+
+    /// A SUBSCRIBE_TRACKS was refused, or is over. False if it isn't one.
+    pub(crate) fn search_over<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) -> bool {
+        let Some(at) = self.searches.iter().position(|search| search.id == Some(id)) else { return false };
+        let Search { prefix, is_leaving, .. } = self.searches.remove(at);
+        if is_leaving {
+            self.tidy(engine, session, out);
+        } else {
+            self.fail_below(&prefix, engine, session, out);
+        }
+        true
+    }
+
+    /// Any list that the namespace is searched for with may lack a track.
+    pub(crate) fn fail_list<E: Engine, T: Transport>(
+        &mut self,
+        namespace: &Path,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let search = self.searches.iter().find(|search| !search.is_leaving && namespace.has_prefix(&search.prefix));
+        let Some(prefix) = search.map(|search| search.prefix.clone()) else { return };
+        self.fail_below(&prefix, engine, session, out);
+    }
+
+    /// The peer offered a track that it may not publish. Only a list of that namespace lacks it.
+    pub(crate) fn deny<E: Engine, T: Transport>(
+        &mut self,
+        namespace: &Path,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        if !self.lists.values().any(|listed| listed == namespace) {
+            for search in self.searches.iter_mut() {
+                let is_its = !search.is_leaving && namespace.has_prefix(&search.prefix);
+                if is_its && search.denied.len() < MAX_TRACKS {
+                    search.denied.insert(namespace.clone());
+                    return;
+                }
+            }
+        }
+        self.fail_list(namespace, engine, session, out);
+    }
+
+    fn fail_below<E: Engine, T: Transport>(
+        &mut self,
+        prefix: &Path,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let mut failed = Vec::new();
+        for (list, namespace) in self.lists.iter() {
+            if namespace.has_prefix(prefix) {
+                failed.push(*list);
+            }
+        }
+        for list in failed {
+            self.lists.remove(&list);
+            engine.list_failed(list);
+        }
+        self.tidy(engine, session, out);
+    }
+
+    // ---- Their tracks
+
+    /// Tells of a track that is held from now on.
+    pub(crate) fn list_one<E: Engine>(&self, id: u64, engine: &mut E) {
+        let Some(sub) = self.subs.get(&id) else { return };
+        let Some(Hold { facts: Some(facts), .. }) = &sub.hold else { return };
+        for (list, namespace) in self.lists.iter() {
+            if *namespace == sub.track.namespace {
+                engine.listed(*list, &sub.track.name, facts);
+            }
+        }
+    }
+
+    /// The peer ended a subscription. If that stood for a track in a list, either the track ended or nobody knows.
+    pub(crate) fn unlist_one<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        has_ended: bool,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        let Some(hold) = sub.hold.take() else { return };
+        let Track { namespace, name } = sub.track.clone();
+        if !has_ended {
+            return self.fail_list(&namespace, engine, session, out);
+        }
+        if hold.facts.is_none() {
+            return;
+        }
+        for (list, listed) in self.lists.iter() {
+            if *listed == namespace {
+                engine.unlisted(*list, &name);
+            }
+        }
+    }
+
+    /// Has a subscription of ours stand for its track, if there is one. A session may have no other.
+    fn adopt<E: Engine>(&mut self, track: &Track, engine: &mut E) -> bool {
+        let Some(id) = self.of(track) else { return false };
+        let Some(sub) = self.subs.get_mut(&id) else { return false };
+        if sub.hold.is_none() {
+            // Without facts it has no answer yet, which then says them.
+            sub.hold = Some(Hold { facts: sub.facts.clone(), is_on: true, is_stale: false });
+            self.list_one(id, engine);
+        }
+        true
+    }
+
+    fn has_room(&self) -> bool {
+        self.subs.values().filter(|sub| sub.hold.is_some()).count() < MAX_TRACKS
+    }
+
+    /// The peer has a track that it doesn't offer.
+    pub fn skipped<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        suffix: &Path,
+        name: String,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let search = self.searches.iter().find(|search| search.id == Some(id) && !search.is_leaving);
+        let Some(prefix) = search.map(|search| search.prefix.clone()) else { return };
+        let Ok(namespace) = prefix.join(suffix) else {
+            // We can't ask for anything there.
+            return self.fail_below(&prefix, engine, session, out);
+        };
+        let track = Track { namespace, name };
+        if self.adopt(&track, engine) {
+            return;
+        }
+        let mut sub = Sub::new(track, None, None, Start::Latest, 0);
+        sub.hold = Some(Hold { facts: None, is_on: false, is_stale: false });
+        let params = Params { forward: Some(false), order: Some(Order::Descending), ..self.params(0) };
+        if !self.has_room() || !self.ask(sub, params, session, out) {
+            self.fail_below(&prefix, engine, session, out);
+        }
+    }
+
+    /// The peer offers a track. It answers that at once, and holds the track if a list may want it.
+    pub fn offered<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        track: Track,
+        alias: u64,
+        params: &Params,
+        properties: &[u8],
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let namespace = track.namespace.clone();
+        if !self.is_covered(&namespace) {
+            let is_late = self.searches.iter().any(|search| namespace.has_prefix(&search.prefix));
+            return session.refuse(id, if is_late { request::UNINTERESTED } else { request::NOT_SUPPORTED }, out);
+        }
+        if self.adopt(&track, engine) {
+            let is_new = self.version.since(20);
+            return session.refuse(id, if is_new { request::UNINTERESTED } else { request::DUPLICATE_SUBSCRIPTION }, out);
+        }
+        // Draft 18 has the answer say that it is to hold still. Later the offer does, as we asked for.
+        let is_loud = self.version.since(20) && params.forward != Some(false);
+        let facts = match Facts::read(properties, self.version) {
+            Ok(_) if is_loud => Err(request::NOT_SUPPORTED),
+            Ok(_) if !self.has_room() => Err(request::EXCESSIVE_LOAD),
+            Ok(facts) => Ok(facts),
+            Err(Fault::Session(code)) => return session.close(code, out),
+            Err(Fault::Request(code)) => Err(code),
+        };
+        let facts = match facts {
+            Ok(facts) => facts,
+            Err(code) => {
+                session.refuse(id, code, out);
+                return self.fail_list(&namespace, engine, session, out);
+            }
+        };
+        if self.aliases.contains_key(&alias) {
+            return session.close(session::DUPLICATE_TRACK_ALIAS, out);
+        }
+        let still = Params { forward: Some(false), ..Params::default() };
+        if !session.accept(id, Answer::Ok { params: still, properties: Vec::new() }, out) {
+            return self.fail_list(&namespace, engine, session, out);
+        }
+        let mut sub = Sub::new(track, None, None, Start::Latest, 0);
+        sub.alias = Some(alias);
+        sub.hold = Some(Hold { facts: Some(facts), is_on: false, is_stale: false });
+        self.aliases.insert(alias, id);
+        self.subs.insert(id, sub);
+        self.list_one(id, engine);
+        self.retry();
+    }
+
+    // ---- Who reads them
+
+    /// Nobody reads a subscription any more. Only one that stands for a track stays.
+    pub(crate) fn rest<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let is_held = match self.subs.get(&id) {
+            Some(sub) => sub.hold.is_some() && sub.done.is_none() && self.is_covered(&sub.track.namespace),
+            None => return,
+        };
+        if is_held {
+            self.again(id, engine, session, out);
+        } else {
+            self.forget(id, engine, session, out);
+        }
+    }
+
+    /// Somebody else reads a subscription that stands for a track, or nobody. What it sends now is of no use for that.
+    pub(crate) fn again<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        self.hush(id, engine, session, out);
+        if let Some(Sub { hold: Some(hold), .. }) = self.subs.get_mut(&id) {
+            hold.is_stale = hold.is_on;
+        }
+        self.turn(id, engine, session, out);
+    }
+
+    /// Has the peer send, or stop, as is wanted now. It has at most one wish to answer at a time, and the next one goes out after
+    /// that.
+    pub(crate) fn turn<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        let is_read = sub.source.is_some() || sub.datagrams.is_some();
+        let (start, has_groups, wanted) = (sub.start, sub.source.is_some(), sub.wanted);
+        let Some(hold) = &mut sub.hold else { return };
+        let is_on = is_read && !hold.is_stale;
+        if hold.facts.is_none() || is_on == hold.is_on {
+            return;
+        }
+        let mut params = Params { forward: Some(is_on), ..Params::default() };
+        if is_on {
+            params.priority = Some(priority(wanted));
+            params.filter = Some(Filter::Next);
+            params.fill = if has_groups { self.fill(start) } else { None };
+        }
+        let has_fill = params.fill.is_some();
+        let Some(update) = session.update(id, params, out) else { return };
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        if let Some(hold) = &mut sub.hold {
+            hold.is_on = is_on;
+            hold.is_stale = false;
+        }
+        if is_on {
+            sub.priority = wanted;
+            if has_fill {
+                sub.fill = Some(update);
+                self.joins.insert(update, id);
+            }
+        } else {
+            // Streams that waited for it to begin have nothing to wait for.
+            self.retry();
+        }
+    }
+
+    /// The peer did as an update said.
+    pub(crate) fn turned<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        largest: Option<Location>,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let Some(sub) = self.subs.get(&id) else { return };
+        let Some(hold) = &sub.hold else { return };
+        if let (true, None, Some(facts)) = (hold.is_opening(), &sub.facts, &hold.facts) {
+            let facts = facts.clone();
+            self.start(id, largest, facts, engine, session, out);
+        }
+        self.turn(id, engine, session, out);
+    }
+}

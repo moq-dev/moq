@@ -24,7 +24,7 @@ fn settings_merge() {
 		return;
 	}
 	let config = parse("", &[]).unwrap();
-	assert!(!config.enabled);
+	assert!(!config.enabled());
 	assert_eq!((config.client.tunnels, config.peer.tunnels), (128, 1024));
 	assert_eq!((config.client.flows, config.peer.flows), (128, 1024));
 	assert!(config.listen(1 << 20, NonZeroU64::MIN).unwrap().is_none());
@@ -32,7 +32,7 @@ fn settings_merge() {
 	let file = "[kixel]\nenabled = true\nmetadata = { user = \"relay\" }\n\
 		[kixel.client]\ntunnels = 5\nflows = 6\n[kixel.peer]\nbuffer = \"1KiB\"\n";
 	let config = parse(file, &["--kixel-client-tunnels", "7"]).unwrap();
-	assert!(config.enabled);
+	assert!(config.enabled());
 	let resolved = config.resolve().unwrap();
 	let (client, peer) = (resolved.client, resolved.peer);
 	assert_eq!((client.tunnels.tunnels, client.tunnels.buffer), (7, 64 << 10));
@@ -48,8 +48,12 @@ fn settings_merge() {
 	let peer = resolved.peer.push;
 	assert_eq!((peer.publishes, peer.groups, peer.bytes), (9, 4, 2 << 10));
 
-	assert!(parse("", &["--kixel"]).unwrap().enabled);
-	assert!(!parse("[kixel]\nenabled = true\n", &["--kixel=false"]).unwrap().enabled);
+	assert!(parse("", &["--kixel"]).unwrap().enabled());
+	assert!(
+		!parse("[kixel]\nenabled = true\n", &["--kixel=false"])
+			.unwrap()
+			.enabled()
+	);
 }
 
 /// What no tunnel could run with is refused before anything is bound, on or off.
@@ -79,7 +83,7 @@ fn unusable_settings_are_refused() {
 #[test]
 fn a_link_drains_for_as_long_as_the_relay() {
 	let config = Config {
-		enabled: true,
+		enabled: Some(true),
 		..Default::default()
 	};
 	let grace = Duration::from_secs(3);
@@ -109,7 +113,7 @@ fn a_tunnel_opens_with_its_share_of_the_connection() {
 #[test]
 fn a_link_is_confined_as_its_grant_says() {
 	let config = Config {
-		enabled: true,
+		enabled: Some(true),
 		..Default::default()
 	};
 	let node = NodeId::new(1).unwrap();

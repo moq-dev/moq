@@ -1,5 +1,6 @@
-import { Signal } from "@moq/signals";
+import { Derived, type Getter, Signal } from "@moq/signals";
 import type * as Audio from "../audio/index.ts";
+import { asError } from "../error.ts";
 import type * as Video from "../video/index.ts";
 
 /** Audio and video captured by a publish source. */
@@ -63,7 +64,7 @@ export function ended(error: unknown): State {
 	// The spec reports a refused permission or dismissed picker as NotAllowedError, and nothing else does.
 	if (error instanceof DOMException && error.name === "NotAllowedError")
 		return { kind: "ended", reason: "dismissed" };
-	return { kind: "ended", reason: "error", error: error instanceof Error ? error : new Error(String(error)) };
+	return { kind: "ended", reason: "error", error: asError(error) };
 }
 
 /**
@@ -74,7 +75,16 @@ export class Phase {
 	readonly state = new Signal<State>(OFF);
 	readonly source = new Signal<Media | undefined>(undefined);
 
+	/** A failure that left the rest of the media live, until the next phase. */
+	readonly partial = new Signal<Error | undefined>(undefined);
+
+	/** Why the source failed, or undefined while it hasn't. A dismissal is the user's choice, not a failure. */
+	readonly error: Getter<Error | undefined> = new Derived([this.state, this.partial], (state, partial) =>
+		state.kind === "ended" && state.reason === "error" ? state.error : partial,
+	);
+
 	set(state: State): void {
+		this.partial.set(undefined);
 		this.source.set(state.kind === "live" ? state.media : undefined);
 		this.state.set(state);
 	}

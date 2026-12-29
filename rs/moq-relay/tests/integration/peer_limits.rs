@@ -22,9 +22,9 @@ pub(crate) const BARE_IDLE: Duration = Duration::from_secs(300);
 pub(crate) fn config(dir: &std::path::Path) -> Config {
 	let (cert, key) = certificate(dir);
 	let mut config = crate::relay_config();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = vec![cert];
-	config.listen.tls.key = vec![key];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.cert = vec![cert];
+	config.listen.config.tls.key = vec![key];
 	config.quic.max_streams = Some(VIEWER_STREAMS);
 	config.limits.peer.quic.max_streams = std::num::NonZeroU64::new(4 * PROBE as u64).unwrap();
 	config
@@ -44,9 +44,7 @@ struct Seen {
 /// credit it holds once SETUP arrives: the relay widens before that, so any
 /// widening would already show.
 async fn probe(port: u16, peer: bool) -> Seen {
-	let mut connect = moq_tokio::connect::Config::default();
-	connect.tls.insecure = Some(true);
-	let mut tls = connect.tls.build().expect("tls config");
+	let mut tls = crate::insecure_tls();
 	tls.alpn_protocols = vec![b"moq-lite-06".to_vec()];
 	let endpoint =
 		driver::endpoint::Endpoint::new(Default::default(), std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
@@ -247,8 +245,7 @@ pub(crate) fn bare_server(connect: &moq_tokio::connect::Config) -> driver::endpo
 /// Start a cluster whose one static peer is `server`, and accept its dial.
 async fn static_dial(
 	server: &driver::endpoint::Endpoint,
-	connect: moq_tokio::connect::Config,
-	quic: moq_tokio::quic::Config,
+	client: moq_tokio::client::Config,
 ) -> (
 	driver::connection::Connection,
 	tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -257,7 +254,7 @@ async fn static_dial(
 	let mut options = moq_relay::cluster::Options::new(Default::default());
 	options.config.connect = vec![moq_relay::cluster::Peer::new(format!("moql://127.0.0.1:{port}/"))];
 	options.peer.quic.max_streams = std::num::NonZeroU64::new(4 * PROBE as u64).unwrap();
-	let cluster = crate::spawn_cluster(options).with_connect(connect, quic);
+	let cluster = crate::spawn_cluster(options).with_connect(client);
 	let running = tokio::spawn(cluster.start().await.expect("cluster start").run());
 	let conn = kio::clock::timeout(TIMEOUT, server.accept())
 		.await
@@ -278,9 +275,9 @@ async fn cluster_dials_widen_a_plain_client() {
 	let mut connect = moq_tokio::connect::Config::default();
 	connect.tls.insecure = Some(true);
 	let server = bare_server(&connect);
-	let mut quic = moq_tokio::quic::Config::default();
-	quic.max_streams = Some(VIEWER_STREAMS);
-	let (conn, running) = static_dial(&server, connect, quic).await;
+	let mut client = moq_tokio::client::Config::from(connect);
+	client.quic.max_streams = Some(VIEWER_STREAMS);
+	let (conn, running) = static_dial(&server, client).await;
 
 	let mut streams = Vec::new();
 	while streams.len() < PROBE {
@@ -310,7 +307,7 @@ async fn static_peer_dials_from_the_configured_bind() {
 		.expect("probe addr");
 	connect.bind = Some(bind);
 	let server = bare_server(&connect);
-	let (conn, running) = static_dial(&server, connect, Default::default()).await;
+	let (conn, running) = static_dial(&server, connect.into()).await;
 
 	assert_eq!(conn.remote_address(), bind, "the dial keeps the configured bind");
 
@@ -328,7 +325,7 @@ async fn tokio_worker_peer_session_widens_quic_limits() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let mut config = config(dir.path());
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-	config.runtime.pin = false;
+	config.runtime.pin = Some(false);
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.quic_addr().expect("workers bound an address").port();
 	peer_widens_and_viewer_does_not(relay, port).await;
@@ -349,8 +346,8 @@ async fn uring_peer_session_widens_quic_limits() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let mut config = config(dir.path());
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-	config.runtime.pin = false;
-	config.runtime.io_uring = true;
+	config.runtime.pin = Some(false);
+	config.runtime.io_uring = Some(true);
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.quic_addr().expect("workers bound an address").port();
 	peer_widens_and_viewer_does_not(relay, port).await;

@@ -1,6 +1,7 @@
 //! Connect to peers and manage MoQ sessions.
 
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use url::Url;
@@ -13,10 +14,86 @@ use crate::ffi::{Poisonable, Task};
 use crate::origin::{MoqOriginConsumer, MoqOriginProducer};
 use crate::server::MoqTransport;
 
+/// The origins a MoQ session uses for its two directions.
+///
+/// `Separate` keeps publishing and consuming isolated. Missing sides are materialized as
+/// distinct fresh origins. `Shared` intentionally wires both directions to one origin.
+#[derive(Clone, uniffi::Enum)]
+pub enum MoqSessionOrigins {
+	/// Use one origin for each direction, creating a fresh origin for missing sides.
+	Separate {
+		/// The origin whose broadcasts are published to the peer.
+		#[uniffi(default = None)]
+		publish: Option<Arc<MoqOriginProducer>>,
+		/// The origin that receives broadcasts consumed from the peer.
+		#[uniffi(default = None)]
+		consume: Option<Arc<MoqOriginProducer>>,
+	},
+	/// Use one origin for both publishing and consuming.
+	Shared {
+		/// The origin shared by both directions.
+		origin: Arc<MoqOriginProducer>,
+	},
+}
+
+impl Default for MoqSessionOrigins {
+	fn default() -> Self {
+		Self::Separate {
+			publish: None,
+			consume: None,
+		}
+	}
+}
+
+impl MoqSessionOrigins {
+	/// Fill missing per-direction origins from a server's configured origins.
+	pub(crate) fn inherit(self, fallback: &Self) -> Self {
+		match self {
+			Self::Shared { .. } => self,
+			Self::Separate { publish, consume } => {
+				let (fallback_publish, fallback_consume) = match fallback {
+					Self::Shared { origin } => (Some(origin.clone()), Some(origin.clone())),
+					Self::Separate { publish, consume } => (publish.clone(), consume.clone()),
+				};
+				Self::Separate {
+					publish: publish.or(fallback_publish),
+					consume: consume.or(fallback_consume),
+				}
+			}
+		}
+	}
+}
+
+/// A duration bound that uses the native default, a value, or no bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum MoqBound {
+	/// Use the native default.
+	#[default]
+	Default,
+	/// Use this duration as the bound.
+	Duration {
+		/// The duration to use.
+		value: Duration,
+	},
+	/// Disable the bound.
+	Unlimited,
+}
+
+impl MoqBound {
+	pub(crate) fn resolve(self) -> Option<moq_tokio::cli::Bound> {
+		match self {
+			Self::Default => None,
+			Self::Duration { value } => Some(value.into()),
+			Self::Unlimited => Some(moq_tokio::cli::Bound::NONE),
+		}
+	}
+}
+
 /// Configuration for [`MoqClient::new`], mirroring moq-tokio's client config.
 ///
-/// Every field has a default, so set only what you need; [`moq_client_defaults`] reports
-/// them.
+/// The generated binding constructor requires `timeout`, `tls`, `quic`, `websocket`, `mode`, and `origins`.
+/// Use [`moq_client_defaults`] for a complete native configuration, then change only what you
+/// need.
 #[derive(Clone, Default, uniffi::Record)]
 pub struct MoqClientConfig {
 	/// Local UDP address to bind, e.g. `0.0.0.0:0`. Null binds an ephemeral dual-stack port.
@@ -26,17 +103,15 @@ pub struct MoqClientConfig {
 	/// Empty offers every supported version; [`moq_versions`] lists them.
 	#[uniffi(default = [])]
 	pub versions: Vec<String>,
-	/// Credentials each session's dials present. The first is the connection credential, unless
-	/// the URL carries its own `?jwt=`; each other one widens the session's grant. Replace a
-	/// session's through [`MoqSession::tokens`].
+	/// Credentials each session's dials present. A caller-configured URL carrying `?jwt=` cannot
+	/// be combined with a non-empty list. Peer-supplied GOAWAY redirects may carry their own
+	/// `?jwt=` alongside these credentials. Each token after the first widens the session's grant.
+	/// Replace a session's tokens through [`MoqSession::tokens`].
 	#[uniffi(default = [])]
 	pub tokens: Vec<String>,
-	/// How long one connect may take, dial and handshake together; 0 is refused. Null uses 30s.
-	#[uniffi(default = None)]
-	pub timeout: Option<Duration>,
-	/// Wait forever for a connect instead. Refused with `timeout` set.
-	#[uniffi(default = false)]
-	pub timeout_unlimited: bool,
+	/// How long one connect may take, dial and handshake together. `Default` uses the native
+	/// default, `Duration` sets a value (zero is refused), and `Unlimited` removes the local bound.
+	pub timeout: MoqBound,
 	/// Happy Eyeballs: how long before the next resolved address is also dialed. 0 dials
 	/// every address at once.
 	#[uniffi(default = None)]
@@ -45,76 +120,134 @@ pub struct MoqClientConfig {
 	#[uniffi(default = None)]
 	pub resolution_delay: Option<Duration>,
 	/// Certificate trust and the mTLS identity.
-	#[uniffi(default)]
 	pub tls: MoqClientTls,
 	/// QUIC transport tuning.
-	#[uniffi(default)]
 	pub quic: MoqQuicConfig,
 	/// The WebSocket fallback, raced against QUIC for networks that block UDP.
-	#[uniffi(default)]
 	pub websocket: MoqWebSocketConfig,
-	/// Dial once instead of redialing with backoff whenever the transport drops.
-	///
-	/// With this set, the transport's close ends the session (surfaced via
-	/// [`MoqSession::closed`]).
-	#[uniffi(default = false)]
-	pub once: bool,
-	/// Retry pacing for the automatic reconnect.
-	#[uniffi(default)]
-	pub backoff: MoqBackoff,
+	/// Whether to connect once or redial with the nested reconnect policy.
+	pub mode: MoqReconnectMode,
+	/// How long a session must stay up to count as healthy. Null uses 1 second. Zero is refused.
+	/// This threshold also decides whether a short session counts as a failed attempt and resets
+	/// the retry delay and timeout window.
+	#[uniffi(default = None)]
+	pub healthy: Option<Duration>,
 	/// Your own `name/version` product tokens, space-separated, advertised in SETUP ahead of
 	/// moq-ffi's: `my-app/1.0` advertises `my-app/1.0 moq-ffi/0.4.12 moq-net-rs/0.3.10`.
 	#[uniffi(default = None)]
 	pub implementation: Option<String>,
-	/// The origin whose broadcasts are published to the remote.
-	///
-	/// With neither `publish` nor `consume` set, each session's two sides share one fresh
-	/// origin, so a broadcast announced on it is also discoverable through it. Setting either
-	/// opts out of that and gives the other side its own fresh origin.
-	#[uniffi(default = None)]
-	pub publish: Option<Arc<MoqOriginProducer>>,
-	/// The origin that receives broadcasts consumed from the remote. See `publish`.
-	#[uniffi(default = None)]
-	pub consume: Option<Arc<MoqOriginProducer>>,
+	/// The origins used to publish and consume broadcasts.
+	pub origins: MoqSessionOrigins,
 }
 
-/// Certificate trust and the mTLS identity for a [`MoqClientConfig`].
+/// How a client handles a session ending or a peer's GOAWAY.
+#[derive(Clone, Debug, uniffi::Enum)]
+pub enum MoqReconnectMode {
+	/// Redial with the configured pacing and handover policy.
+	Redial {
+		/// Retry pacing.
+		backoff: MoqBackoff,
+		/// GOAWAY handover policy.
+		goaway: MoqHandover,
+		/// Handling for a GOAWAY without a redirect.
+		restart: MoqRestart,
+	},
+	/// Connect once and end when the session ends.
+	Once,
+}
+
+impl Default for MoqReconnectMode {
+	fn default() -> Self {
+		Self::Redial {
+			backoff: MoqBackoff::default(),
+			goaway: MoqHandover::default(),
+			restart: MoqRestart::Redial,
+		}
+	}
+}
+
+/// How a client follows a URI named by a peer's GOAWAY.
+#[derive(Clone, Copy, Debug, Default, uniffi::Enum)]
+pub enum MoqRedirect {
+	/// Follow only a URI on the current host.
+	#[default]
+	SameHost,
+	/// Follow the URI, including a host change.
+	Follow,
+	/// Ignore a URI and redial the configured targets.
+	Ignore,
+}
+
+/// How long a predecessor remains while its replacement starts.
+#[derive(Clone, Debug, Default, uniffi::Record)]
+pub struct MoqHandover {
+	/// How to handle the URI in GOAWAY.
+	pub redirect: MoqRedirect,
+	/// Maximum handover duration. Null uses 10 seconds.
+	#[uniffi(default = None)]
+	pub handover: Option<Duration>,
+}
+
+/// How a GOAWAY without a URI restarts a peer.
+#[derive(Clone, Copy, Debug, Default, uniffi::Enum)]
+pub enum MoqRestart {
+	/// Redial the same addresses immediately.
+	#[default]
+	Redial,
+	/// Redial once while the old session drains.
+	Handoff,
+}
+
+/// A PEM certificate chain and private key used for mTLS or server identity.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MoqTlsKeyPair {
+	/// Path to the PEM certificate chain.
+	pub cert: String,
+	/// Path to the matching PEM private key.
+	pub key: String,
+}
+
+/// The peer certificate trust policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum MoqClientTrust {
+	/// Verify against the platform roots.
+	#[default]
+	System,
+	/// Verify against custom root certificates.
+	Roots {
+		/// One or more PEM root certificate paths, read when the client is built.
+		roots: Vec<String>,
+		/// Also trust the platform roots.
+		system: bool,
+	},
+	/// Pin the peer certificate, including self-signed certificates.
+	Fingerprints {
+		/// One or more hex SHA-256 fingerprints as returned by `MoqServer.cert_fingerprints`.
+		hashes: Vec<String>,
+	},
+	/// Skip verification. For local development only.
+	Insecure,
+}
+
+/// Certificate trust and the optional mTLS identity for a [`MoqClientConfig`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MoqClientTls {
-	/// Skip certificate verification. Local development only.
-	#[uniffi(default = false)]
-	pub insecure: bool,
-	/// PEM root certificate files to trust instead of the platform roots, read once by `MoqClient::new`.
-	#[uniffi(default = [])]
-	pub roots: Vec<String>,
-	/// Whether to also trust the platform roots. Null trusts them only when `roots` is empty.
+	/// How to verify the server certificate.
+	pub trust: MoqClientTrust,
+	/// Client credentials to present for mutual TLS.
 	#[uniffi(default = None)]
-	pub system_roots: Option<bool>,
-	/// SHA-256 certificate fingerprints, hex-encoded, to pin the peer to.
-	///
-	/// The native equivalent of WebTransport's `serverCertificateHashes`, accepting what
-	/// `MoqServer.cert_fingerprints` reports, so a self-signed certificate is trusted without
-	/// disabling verification.
-	#[uniffi(default = [])]
-	pub fingerprints: Vec<String>,
-	/// PEM certificate chain file to present when the relay requires mTLS, read once by
-	/// `MoqClient::new`. Pair with `key`.
-	#[uniffi(default = None)]
-	pub cert: Option<String>,
-	/// PEM private key file to present when the relay requires mTLS, read once by
-	/// `MoqClient::new`. Pair with `cert`.
-	#[uniffi(default = None)]
-	pub key: Option<String>,
-	/// Server name to verify the certificate against (SNI), instead of the URL's host.
+	pub identity: Option<MoqTlsKeyPair>,
+	/// Override the URL host for certificate verification and SNI.
 	#[uniffi(default = None)]
 	pub host_name: Option<String>,
 }
 
 /// QUIC transport tuning, mirroring moq-tokio's QUIC config. The WebSocket fallback takes only
-/// `max_streams`, `idle_timeout`, `idle_timeout_unlimited`, and `ping_interval`.
+/// `max_streams`, `idle_timeout`, and `ping_interval`.
 ///
-/// Null fields use the library default, which [`moq_client_defaults`] reports where there is
-/// one; `gso` and `mtu_discovery` leave the choice to the backend.
+/// `Default` bounds use each transport's native default, which [`moq_idle_timeout_defaults`]
+/// reports; `Duration` sets one value for both transports and `Unlimited` removes the local
+/// bound. `gso` and `mtu_discovery` leave the choice to the backend.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MoqQuicConfig {
 	/// Cap on the concurrent QUIC streams the peer may open toward this endpoint, and on those
@@ -124,15 +257,10 @@ pub struct MoqQuicConfig {
 	/// endpoint subscribing to many tracks wants this raised.
 	#[uniffi(default = None)]
 	pub max_streams: Option<u64>,
-	/// How long an idle connection survives before it is dropped; 0 is refused. Null keeps each
-	/// transport's own default, which [`moq_idle_timeout_defaults`] reports; set, it governs the
-	/// WebSocket fallback too.
-	#[uniffi(default = None)]
-	pub idle_timeout: Option<Duration>,
-	/// Never drop an idle connection locally; the peer's idle timeout still applies. Refused
-	/// with `idle_timeout` set.
-	#[uniffi(default = false)]
-	pub idle_timeout_unlimited: bool,
+	/// How long an idle connection survives before it is dropped. `Default` keeps each transport's
+	/// own default, which [`moq_idle_timeout_defaults`] reports. `Duration` governs the WebSocket
+	/// fallback too, and `Unlimited` removes the local bound. Zero is refused.
+	pub idle_timeout: MoqBound,
 	/// PING interval; 0 is refused. Null derives it from the effective idle timeout.
 	#[uniffi(default = None)]
 	pub ping_interval: Option<Duration>,
@@ -198,7 +326,7 @@ impl TryFrom<MoqQuicConfig> for moq_tokio::quic::Config {
 		let mut quic = Self::default();
 		quic.max_streams = config.max_streams;
 		// moq-tokio refuses a zero idle timeout or PING interval itself.
-		quic.idle_timeout = bound(config.idle_timeout, config.idle_timeout_unlimited, "quic.idle_timeout")?;
+		quic.idle_timeout = config.idle_timeout.resolve();
 		quic.ping_interval = config.ping_interval.map(Into::into);
 		quic.gso = config.gso;
 		quic.mtu_discovery = config.mtu_discovery;
@@ -212,42 +340,37 @@ impl TryFrom<MoqQuicConfig> for moq_tokio::quic::Config {
 	}
 }
 
-/// A duration `unlimited` turns off, as moq-tokio's `Bound`; setting both is refused.
-fn bound(value: Option<Duration>, unlimited: bool, name: &str) -> Result<Option<moq_tokio::cli::Bound>, MoqError> {
-	match (value, unlimited) {
-		(Some(_), true) => Err(MoqError::Config {
-			reason: format!("{name} and {name}_unlimited are exclusive"),
-		}),
-		(Some(value), false) => Ok(Some(value.into())),
-		(None, true) => Ok(Some(moq_tokio::cli::Bound::NONE)),
-		(None, false) => Ok(None),
-	}
+/// The WebSocket fallback for a [`MoqClientConfig`], raced against QUIC for `http(s)` URLs.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MoqWebSocketConfig {
+	/// Race WebSocket against QUIC.
+	Enabled {
+		/// QUIC head start. Null uses the native default and zero starts both together.
+		#[uniffi(default = None)]
+		delay: Option<Duration>,
+	},
+	/// Dial only QUIC for HTTP(S) URLs.
+	Disabled,
 }
 
-/// The WebSocket fallback for a [`MoqClientConfig`], raced against QUIC for `http(s)` URLs.
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
-pub struct MoqWebSocketConfig {
-	/// Whether the fallback runs. Null enables it; disable it for a relay that only serves
-	/// QUIC, so a failed QUIC dial reports its own error.
-	#[uniffi(default = None)]
-	pub enabled: Option<bool>,
-	/// Head start QUIC gets before the fallback joins the race. Null uses 200ms, and 0 races
-	/// both at once.
-	#[uniffi(default = None)]
-	pub delay: Option<Duration>,
+impl Default for MoqWebSocketConfig {
+	fn default() -> Self {
+		Self::Enabled { delay: None }
+	}
 }
 
 /// Retry pacing for the automatic reconnect.
 ///
-/// Until the peer has accepted a session's credential or drained a session with a GOAWAY
-/// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a
-/// closed session, such as a refused credential, ends the connection with its error rather
-/// than retrying, unless the relay closed it with `TOO_MANY_REQUESTS`. The delay starts at `initial`, multiplies by `multiplier` after each
-/// failed attempt, and caps at `max`.
-/// After `timeout` of consecutive failures the connection gives up for good; the window
-/// resets whenever a session stays up past 1s. Each null field uses moq-tokio's default:
-/// 200ms, x2, 5s, and no give-up. Zero means zero: retry at once, or give up at the first
-/// failure.
+/// Until the peer has accepted a session's credential or drained a session with a GOAWAY,
+/// a failed dial or a closed session, such as a refused credential, ends the connection with
+/// its error rather than retrying, unless the relay closed it with `TOO_MANY_REQUESTS`. On
+/// versions without a credential answer, [`MoqClientConfig::healthy`] decides when uptime
+/// establishes the session and whether a short session counts as a failed attempt. The delay
+/// starts at `initial`, multiplies by `multiplier` after
+/// each failed attempt, and caps at `max`.
+/// After `timeout` of consecutive failures the connection gives up for good. Each null field
+/// uses moq-tokio's default: 200ms, x2, 5s, and no give-up. Zero means zero: retry at once, or
+/// give up at the first failure.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MoqBackoff {
 	/// Delay before the first reconnect attempt. 0 retries at once.
@@ -256,12 +379,8 @@ pub struct MoqBackoff {
 	/// Multiplier applied to the delay after each failure. 0 or 1 keeps it constant.
 	#[uniffi(default = None)]
 	pub multiplier: Option<u32>,
-	/// Maximum delay between reconnect attempts. Null uses 5s, and 0 retries at once.
-	#[uniffi(default = None)]
-	pub max: Option<Duration>,
-	/// Lift the cap on the delay, which then grows without bound. Refused with `max` set.
-	#[uniffi(default = false)]
-	pub max_unlimited: bool,
+	/// Maximum delay between reconnect attempts. The default uses 5s, and zero retries at once.
+	pub max: MoqBound,
 	/// Time spent retrying before giving up. Null never gives up, and 0 gives up at the
 	/// first failure.
 	#[uniffi(default = None)]
@@ -277,9 +396,18 @@ impl MoqBackoff {
 		if let Some(multiplier) = self.multiplier {
 			backoff.multiplier = multiplier;
 		}
-		backoff.max = bound(self.max, self.max_unlimited, "backoff.max")?;
+		backoff.max = self.max.resolve();
 		backoff.timeout = self.timeout.map(Into::into);
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+pub(crate) fn redial_mode(backoff: MoqBackoff) -> MoqReconnectMode {
+	MoqReconnectMode::Redial {
+		backoff,
+		goaway: MoqHandover::default(),
+		restart: MoqRestart::Redial,
 	}
 }
 
@@ -305,7 +433,7 @@ pub(crate) fn implementation(prefix: Option<&str>) -> Result<String, MoqError> {
 /// The settings a default [`MoqClientConfig`] dials with, for a settings UI to show.
 ///
 /// Dialing with it behaves the same as the default. Knobs whose default depends on the backend
-/// (`tls.system_roots`, `quic.gso`, `quic.mtu_discovery`, `quic.congestion_control`) stay null,
+/// (`quic.gso`, `quic.mtu_discovery`, `quic.congestion_control`) stay null,
 /// as do the ones that are off by default. `quic.idle_timeout` stays null too, since its default
 /// differs per transport and a set value governs both: [`moq_idle_timeout_defaults`] reports each.
 #[uniffi::export]
@@ -317,30 +445,44 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 	let quic = moq_tokio::quic::Config::default().resolve();
 
 	MoqClientConfig {
-		timeout: resolved.timeout,
-		timeout_unlimited: resolved.timeout.is_none(),
+		timeout: resolved
+			.timeout
+			.map(|value| MoqBound::Duration { value })
+			.unwrap_or(MoqBound::Unlimited),
 		race: Some(resolved.race),
 		resolution_delay: Some(resolved.resolution_delay),
 		quic: MoqQuicConfig {
 			max_streams: Some(quic.max_streams),
 			// Unset: QUIC and the WebSocket fallback each keep their own default.
-			idle_timeout: None,
-			idle_timeout_unlimited: false,
+			idle_timeout: MoqBound::Default,
 			// Unset: derived from the idle timeout the peers negotiate.
 			ping_interval: quic.ping_interval,
 			..Default::default()
 		},
-		websocket: MoqWebSocketConfig {
-			enabled: Some(websocket.enabled),
-			delay: Some(websocket.delay),
+		websocket: if websocket.enabled {
+			MoqWebSocketConfig::Enabled {
+				delay: Some(websocket.delay),
+			}
+		} else {
+			MoqWebSocketConfig::Disabled
 		},
-		backoff: MoqBackoff {
-			initial: Some(backoff.initial()),
-			multiplier: Some(backoff.multiplier),
-			max: backoff.max(),
-			max_unlimited: backoff.max().is_none(),
-			timeout: backoff.timeout(),
+		mode: MoqReconnectMode::Redial {
+			backoff: MoqBackoff {
+				initial: Some(backoff.initial()),
+				multiplier: Some(backoff.multiplier),
+				max: backoff
+					.max()
+					.map(|value| MoqBound::Duration { value })
+					.unwrap_or(MoqBound::Unlimited),
+				timeout: backoff.timeout(),
+			},
+			goaway: MoqHandover {
+				redirect: MoqRedirect::SameHost,
+				handover: Some(Duration::from_secs(10)),
+			},
+			restart: MoqRestart::Redial,
 		},
+		healthy: Some(Duration::from_secs(1)),
 		..Default::default()
 	}
 }
@@ -397,16 +539,16 @@ fn parse_tokens(tokens: Vec<String>) -> Result<Vec<moq_net::auth::Token>, MoqErr
 /// Native QUIC/WebTransport client state: the configured endpoint and the wired origins.
 struct Client {
 	client: moq_tokio::Client,
-	publish: Option<Arc<MoqOriginProducer>>,
-	consume: Option<Arc<MoqOriginProducer>>,
+	origins: MoqSessionOrigins,
 }
 
 impl Client {
 	fn new(config: MoqClientConfig) -> Result<Self, MoqError> {
 		let _guard = crate::ffi::enter();
 
-		let mut connect = moq_tokio::connect::Config::default();
-		connect.implementation = Some(implementation(config.implementation.as_deref())?);
+		let mut client = moq_tokio::client::Config::default();
+		client.implementation = Some(implementation(config.implementation.as_deref())?);
+		let connect = &mut client.connect;
 		if let Some(bind) = config.bind {
 			let bind = bind.parse().map_err(|err| MoqError::Config {
 				reason: format!("invalid bind address {bind}: {err}"),
@@ -415,42 +557,80 @@ impl Client {
 		}
 		connect.version = parse_versions(&config.versions)?;
 		let tokens = parse_tokens(config.tokens)?;
-		connect.timeout = bound(config.timeout, config.timeout_unlimited, "timeout")?;
+		connect.timeout = config.timeout.resolve();
 		connect.race = config.race.map(Into::into);
 		connect.resolution_delay = config.resolution_delay.map(Into::into);
 
 		let tls = config.tls;
-		connect.tls.insecure = Some(tls.insecure);
-		connect.tls.root = tls.roots.into_iter().map(Into::into).collect();
-		connect.tls.system_roots = tls.system_roots;
-		connect.tls.fingerprint = tls.fingerprints;
-		connect.tls.cert = tls.cert.map(Into::into);
-		connect.tls.key = tls.key.map(Into::into);
+		match tls.trust {
+			MoqClientTrust::System => connect.tls.system_roots = Some(true),
+			MoqClientTrust::Roots { roots, system } => {
+				if roots.is_empty() {
+					return Err(MoqError::Config {
+						reason: "tls roots cannot be empty".into(),
+					});
+				}
+				connect.tls.root = roots.into_iter().map(Into::into).collect();
+				connect.tls.system_roots = Some(system);
+			}
+			MoqClientTrust::Fingerprints { hashes } => {
+				if hashes.is_empty() {
+					return Err(MoqError::Config {
+						reason: "tls fingerprints cannot be empty".into(),
+					});
+				}
+				connect.tls.fingerprint = hashes;
+			}
+			MoqClientTrust::Insecure => connect.tls.insecure = Some(true),
+		}
+		if let Some(identity) = tls.identity {
+			connect.tls.cert = Some(identity.cert.into());
+			connect.tls.key = Some(identity.key.into());
+		}
 		connect.tls.host_name = tls.host_name;
 
-		connect.websocket.enabled = config.websocket.enabled;
-		if let Some(delay) = config.websocket.delay {
-			connect.websocket.delay = Some(delay.into());
+		match config.websocket {
+			MoqWebSocketConfig::Enabled { delay } => {
+				connect.websocket.enabled = Some(true);
+				connect.websocket.delay = delay.map(Into::into);
+			}
+			MoqWebSocketConfig::Disabled => connect.websocket.enabled = Some(false),
 		}
 
-		config.backoff.apply(&mut connect.backoff)?;
+		let mode = config.mode.clone();
+		if let MoqReconnectMode::Redial { backoff, goaway, .. } = &mode {
+			backoff.clone().apply(&mut connect.backoff)?;
+			connect.goaway.redirect = match goaway.redirect {
+				MoqRedirect::Follow => moq_tokio::connection::Redirect::Follow,
+				MoqRedirect::SameHost => moq_tokio::connection::Redirect::SameHost,
+				MoqRedirect::Ignore => moq_tokio::connection::Redirect::Ignore,
+			};
+			connect.goaway.handover = goaway.handover.map(Into::into);
+		}
+		client.healthy = config.healthy;
 
-		let quic = config.quic.try_into()?;
+		client.quic = config.quic.try_into()?;
 
 		// Building the endpoint here, not at connect, is what surfaces an unreadable
-		// certificate or a half-configured mTLS identity from `new`.
-		let client = connect
-			.init(quic)
+		// certificate or an unreadable mTLS identity from `new`.
+		let client = client
+			.init()
 			.map_err(|err| MoqError::Config {
 				reason: format!("{err}"),
 			})?
-			.with_reconnect(!config.once)
+			.with_reconnect(!matches!(mode, MoqReconnectMode::Once))
+			.with_restart(match mode {
+				MoqReconnectMode::Redial {
+					restart: MoqRestart::Handoff,
+					..
+				} => moq_tokio::Restart::Handoff,
+				_ => moq_tokio::Restart::Redial,
+			})
 			.with_credentials(tokens);
 
 		Ok(Self {
 			client,
-			publish: config.publish,
-			consume: config.consume,
+			origins: config.origins,
 		})
 	}
 
@@ -458,7 +638,7 @@ impl Client {
 	fn dial(&self, url: Url) -> Dialing {
 		// Materialize both origin sides so the session can publish/subscribe and the FFI can
 		// always hand back a publish/consume origin.
-		let (publish, subscribe) = crate::origin::resolve_pair(self.publish.as_ref(), self.consume.as_ref());
+		let (publish, subscribe) = crate::origin::resolve_pair(&self.origins);
 
 		let connecting = self
 			.client
@@ -495,6 +675,9 @@ struct Dialing {
 /// broken connection.
 pub(crate) fn map_closed_error(err: moq_tokio::Error) -> MoqError {
 	match err {
+		moq_tokio::Error::UrlJwtWithTokens => MoqError::Config {
+			reason: "a caller-configured URL carrying ?jwt= cannot be combined with tokens or dials".into(),
+		},
 		moq_tokio::Error::Panic => MoqError::Task {
 			reason: "background task panicked".into(),
 		},
@@ -505,26 +688,24 @@ pub(crate) fn map_closed_error(err: moq_tokio::Error) -> MoqError {
 		err => match err.connect_error() {
 			Some(moq_tokio::ConnectError::Unauthorized) => MoqError::Unauthorized,
 			Some(moq_tokio::ConnectError::Forbidden) => MoqError::Forbidden,
-			_ => MoqError::Connect {
-				reason: format!("{err}"),
-			},
+			_ => connect_failure(&err),
 		},
+	}
+}
+
+/// A connection attempt that failed: [`MoqError::Refused`] when moq-tokio says every later one
+/// repeats it, else [`MoqError::Connect`].
+pub(crate) fn connect_failure(err: &moq_tokio::Error) -> MoqError {
+	let reason = err.to_string();
+	match err.retry() {
+		moq_net::Retry::Never => MoqError::Refused { reason },
+		_ => MoqError::Connect { reason },
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn binding_revision_ignores_address_reports() {
-		let mut observation =
-			moq_tokio::connection::Observation::connected(moq_tokio::Transport::Quic, moq_net::Version::ALL[0]);
-		let initial = MoqConnectionState::from(observation.clone());
-		observation.observed_address = Some("192.0.2.1:443".parse().unwrap());
-		observation.revision += 1;
-		assert_eq!(MoqConnectionState::from(observation).revision, initial.revision);
-	}
 
 	#[test]
 	fn maps_native_auth_connect_errors() {
@@ -536,6 +717,72 @@ mod tests {
 			map_closed_error(moq_tokio::ConnectError::Forbidden.into()),
 			MoqError::Forbidden
 		));
+	}
+
+	#[test]
+	fn maps_url_jwt_with_tokens_to_config() {
+		assert!(matches!(
+			map_closed_error(moq_tokio::Error::UrlJwtWithTokens),
+			MoqError::Config { .. }
+		));
+	}
+
+	/// Every failure answers the same retry through the binding as moq-tokio gave it.
+	#[test]
+	fn a_connect_failure_keeps_its_retry_verdict() {
+		use crate::error::MoqRetry;
+		use moq_tokio::Error;
+
+		let unanswered = || Error::ConnectTimeout(std::time::Duration::from_secs(1));
+		let undialable = || Error::NoBackend("no transport dials this URL");
+		let race = |quic, websocket| Error::TransportRace {
+			quic: Arc::new(quic),
+			websocket: Arc::new(websocket),
+		};
+		let answered = |status| {
+			Error::from(moq_tokio::websocket::Error::Connect {
+				message: format!("HTTP {status}"),
+				status: Some(status),
+			})
+		};
+		let refused = [
+			Error::PinnedRedirect,
+			Error::RefusedRedirect("https://elsewhere".into()),
+			undialable(),
+			race(undialable(), undialable()),
+			answered(404),
+		];
+		let retryable = [
+			unanswered(),
+			Error::ConnectFailed,
+			Error::Io(Arc::new(std::io::ErrorKind::ConnectionRefused.into())),
+			race(undialable(), unanswered()),
+			answered(503),
+		];
+		for err in &refused {
+			assert!(matches!(connect_failure(err), MoqError::Refused { .. }), "{err:?}");
+		}
+		for err in &retryable {
+			assert!(matches!(connect_failure(err), MoqError::Connect { .. }), "{err:?}");
+		}
+
+		let others = [
+			Error::Panic,
+			Error::Stopped,
+			moq_tokio::ConnectError::Unauthorized.into(),
+			moq_tokio::ConnectError::Forbidden.into(),
+			moq_net::Error::Version.into(),
+			moq_net::Error::from(moq_net::SessionError::TooManyRequests).into(),
+		];
+		for err in refused.into_iter().chain(retryable).chain(others) {
+			let verdict = match err.retry() {
+				moq_net::Retry::Same => MoqRetry::Same,
+				moq_net::Retry::Reroute => MoqRetry::Reroute,
+				_ => MoqRetry::Never,
+			};
+			let message = format!("{err:?}");
+			assert_eq!(map_closed_error(err).retry(), verdict, "{message}");
+		}
 	}
 
 	/// A session that ended must report the close, not a dial failure. Auth
@@ -615,7 +862,10 @@ mod tests {
 
 		let missing = MoqClientConfig {
 			tls: MoqClientTls {
-				roots: vec!["/nonexistent/root.pem".into()],
+				trust: MoqClientTrust::Roots {
+					roots: vec!["/nonexistent/root.pem".into()],
+					system: false,
+				},
 				..Default::default()
 			},
 			..Default::default()
@@ -662,6 +912,32 @@ mod tests {
 		assert!(matches!(err, MoqError::Connect { .. }), "{err:?}");
 	}
 
+	#[tokio::test]
+	async fn connect_rejects_caller_url_jwt_with_tokens() {
+		let client = MoqClient::new(MoqClientConfig {
+			tokens: vec!["configured".into()],
+			..Default::default()
+		})
+		.unwrap();
+		for url in ["https://127.0.0.1:1/?jwt=", "https://127.0.0.1:1/?jwt=caller"] {
+			let err = client.connect(url.into()).await.err().expect("URL jwt must be refused");
+			assert!(matches!(err, MoqError::Config { .. }), "{err:?}");
+		}
+	}
+
+	/// A URL no transport dials fails for good, so a caller stops redialing it.
+	#[tokio::test]
+	async fn connect_refuses_a_url_no_transport_dials() {
+		let client = MoqClient::new(MoqClientConfig::default()).unwrap();
+		let err = client
+			.connect("gopher://127.0.0.1:1/".into())
+			.await
+			.err()
+			.expect("nothing dials gopher");
+		assert!(matches!(err, MoqError::Refused { .. }), "{err:?}");
+		assert_eq!(err.retry(), crate::error::MoqRetry::Never);
+	}
+
 	#[test]
 	fn new_accepts_the_defaults_and_known_versions() {
 		MoqClient::new(MoqClientConfig::default()).unwrap();
@@ -669,12 +945,7 @@ mod tests {
 			bind: Some("127.0.0.1:0".into()),
 			versions: vec!["moq-lite-03".into()],
 			tokens: vec!["credential".into()],
-			once: true,
-			backoff: MoqBackoff {
-				timeout: Some(Duration::ZERO),
-				max_unlimited: true,
-				..Default::default()
-			},
+			mode: MoqReconnectMode::Once,
 			..Default::default()
 		})
 		.unwrap();
@@ -708,10 +979,11 @@ impl MoqClient {
 	/// credential or draining it with a GOAWAY, or, on moq-lite 03/04, which never answer it,
 	/// staying up 1s), as a relay refusing a credential does. It is never retried, so an app
 	/// started before its relay is reachable calls this again. Only a relay out of capacity
-	/// (`TOO_MANY_REQUESTS`) is redialed with backoff, unless [`MoqClientConfig::once`] is set.
+	/// (`TOO_MANY_REQUESTS`) is redialed with backoff, unless [`MoqClientConfig::mode`] is
+	/// [`MoqReconnectMode::Once`].
 	///
 	/// Once established, the session reconnects with backoff when the transport drops (unless
-	/// [`MoqClientConfig::once`] is set), and broadcasts consumed through it ride out the gap.
+	/// [`MoqReconnectMode::Once`] is set), and broadcasts consumed through it ride out the gap.
 	/// Read [`MoqSession::state`] and wait with [`MoqSession::state_changed`] for reconnects;
 	/// [`MoqSession::closed`] waits for the terminal result.
 	///
@@ -755,10 +1027,13 @@ pub struct MoqTokens {
 impl MoqTokens {
 	/// Replace the credentials every dial presents, such as before the current ones expire.
 	///
-	/// The first is the connection credential, unless the URL carries its own `?jwt=`; each
-	/// other one widens the grant over in-band AUTH. The next dial presents them, and a live
-	/// session that supports in-band AUTH presents them at once, withdrawing each replaced
-	/// token once its replacements are answered, even when one is refused.
+	/// A caller-configured URL carrying `?jwt=` cannot be combined with a non-empty list.
+	/// This does not check that: the next dial of such a URL ends the session with `Config`. The
+	/// first token is the connection credential, and each other one widens the grant over in-band
+	/// AUTH. A peer-supplied GOAWAY redirect's own non-empty `?jwt=` is the connection credential
+	/// instead, and then every token rides AUTH. The next dial presents them, and a live session
+	/// that supports in-band AUTH presents them at once, withdrawing each replaced token once its
+	/// replacements are answered, even when one is refused.
 	pub fn set(&self, tokens: Vec<String>) -> Result<(), MoqError> {
 		self.inner.set(parse_tokens(tokens)?);
 		Ok(())
@@ -884,12 +1159,12 @@ pub struct MoqConnectionState {
 	pub phase: MoqConnectionPhase,
 }
 
-impl From<moq_tokio::connection::Observation> for MoqConnectionState {
-	fn from(state: moq_tokio::connection::Observation) -> Self {
+impl MoqConnectionState {
+	fn observed(revision: u64, state: moq_tokio::connection::Observation) -> Self {
 		use moq_tokio::connection::Phase;
 		let failure = |failure: Option<moq_tokio::Error>| failure.map(map_closed_error);
 		Self {
-			revision: state.lifecycle_revision,
+			revision,
 			connects: state.connects,
 			phase: match state.phase {
 				Phase::Connecting { failure: err, .. } => MoqConnectionPhase::Connecting { failure: failure(err) },
@@ -910,11 +1185,53 @@ impl From<moq_tokio::connection::Observation> for MoqConnectionState {
 	}
 }
 
+/// Keep the bindings' single opaque revision local to this session. One cursor advances
+/// under the lock, so simultaneous foreign waiters see the same revision for the same
+/// observation, even when two consecutive failures have identical diagnostics.
+struct Lifecycle {
+	watch: moq_tokio::connection::Watch,
+	latest: moq_tokio::connection::Observation,
+	revision: u64,
+}
+
+impl Lifecycle {
+	fn new(connection: &moq_tokio::Connection) -> Self {
+		let mut watch = connection.monitor().lifecycle();
+		Self {
+			latest: watch.current(),
+			watch,
+			revision: 1,
+		}
+	}
+
+	fn refresh(&mut self, waiter: &kio::Waiter) -> Poll<moq_tokio::Result<()>> {
+		self.watch.poll_changed(waiter).map_ok(|next| {
+			self.latest = next;
+			self.revision += 1;
+		})
+	}
+
+	fn state(&mut self) -> MoqConnectionState {
+		// The last observation stays readable after the cursor reports its terminal error.
+		let _ = self.refresh(&kio::Waiter::noop());
+		MoqConnectionState::observed(self.revision, self.latest.clone())
+	}
+
+	fn poll_changed(&mut self, waiter: &kio::Waiter, after: u64) -> Poll<Result<MoqConnectionState, MoqError>> {
+		if self.revision != after {
+			return Poll::Ready(Ok(self.state()));
+		}
+		self.refresh(waiter)
+			.map_ok(|()| MoqConnectionState::observed(self.revision, self.latest.clone()))
+			.map_err(map_closed_error)
+	}
+}
+
 /// What backs a [`MoqSession`]: a client connection (a loop that may redial), or a
 /// server-accepted session (one transport; the peer redialing yields a fresh `accept()`).
 #[derive(Clone)]
 enum Inner {
-	Connection(moq_tokio::Connection),
+	Connection(moq_tokio::Connection, Arc<std::sync::Mutex<Lifecycle>>),
 	Session(Accepted),
 }
 
@@ -1024,7 +1341,8 @@ impl MoqSession {
 		publish: crate::origin::Origin,
 		subscribe: crate::origin::Origin,
 	) -> Self {
-		Self::build(Inner::Connection(connection), publish, subscribe)
+		let lifecycle = Arc::new(std::sync::Mutex::new(Lifecycle::new(&connection)));
+		Self::build(Inner::Connection(connection, lifecycle), publish, subscribe)
 	}
 
 	/// Wrap a server-accepted session (see `MoqServer::accept`).
@@ -1041,7 +1359,7 @@ impl MoqSession {
 		match inner {
 			// Persistent across reconnects: `None` while disconnected, then a grant
 			// again on the next connection. Reservations survive the gap.
-			Inner::Connection(connection) => connection.allocator(),
+			Inner::Connection(connection, _) => connection.allocator(),
 			Inner::Session(session) => session.allocator(),
 		}
 	}
@@ -1077,7 +1395,7 @@ impl MoqSession {
 	/// Abort the live transport (if any) with `err` and stop any dial or reconnect loop.
 	fn teardown(&self, err: moq_net::Error) {
 		match &self.inner {
-			Inner::Connection(connection) => connection.abort(err),
+			Inner::Connection(connection, _) => connection.abort(err),
 			Inner::Session(session) => session.abort(err),
 		}
 	}
@@ -1102,7 +1420,7 @@ impl MoqSession {
 	/// A client may use a different transport after reconnecting.
 	pub fn transport(&self) -> Option<MoqTransport> {
 		match &self.inner {
-			Inner::Connection(connection) => connection.transport().map(MoqTransport::from),
+			Inner::Connection(connection, _) => connection.live().map(|live| live.transport.into()),
 			Inner::Session(session) => session
 				.poll_closed(&kio::Waiter::noop())
 				.is_pending()
@@ -1123,7 +1441,7 @@ impl MoqSession {
 		let terminal = self
 			.watch(self.closed.run(|inner| async move {
 				match &*inner {
-					Inner::Connection(connection) => connection.closed().await.map_err(map_closed_error),
+					Inner::Connection(connection, _) => connection.closed().await.map_err(map_closed_error),
 					Inner::Session(session) => session.closed().await,
 				}
 			}))
@@ -1151,7 +1469,7 @@ impl MoqSession {
 	pub fn state(&self) -> MoqConnectionState {
 		let _runtime = crate::ffi::enter();
 		match &self.inner {
-			Inner::Connection(connection) => connection.monitor().state().into(),
+			Inner::Connection(_, lifecycle) => lifecycle.lock().recover().state(),
 			Inner::Session(session) => session.state(),
 		}
 	}
@@ -1164,12 +1482,9 @@ impl MoqSession {
 	pub async fn state_changed(&self, after: u64) -> Result<MoqConnectionState, MoqError> {
 		self.watch(Task::new(self.inner.clone()).run(|inner| async move {
 			match &*inner {
-				Inner::Connection(connection) => Ok(connection
-					.monitor()
-					.lifecycle_changed(after)
-					.await
-					.map_err(map_closed_error)?
-					.into()),
+				Inner::Connection(_, lifecycle) => {
+					kio::wait(|waiter| lifecycle.lock().recover().poll_changed(waiter, after)).await
+				}
 				Inner::Session(session) => {
 					let state = session.state();
 					if state.revision != after {
@@ -1240,7 +1555,7 @@ impl MoqSession {
 		let consumer = self.consumer.clone();
 		let task = crate::ffi::spawn(async move {
 			let completed = match inner {
-				Inner::Connection(connection) => connection.close().await.map_err(map_closed_error),
+				Inner::Connection(connection, _) => connection.close().await.map_err(map_closed_error),
 				Inner::Session(session) => session.close().await,
 			};
 			let completed = publisher
@@ -1290,7 +1605,10 @@ impl MoqSession {
 	pub fn consume_broadcast(&self, path: String) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let broadcast = match &self.inner {
-			Inner::Connection(connection) => connection.consume_broadcast(path)?,
+			Inner::Connection(connection, _) => connection
+				.live()
+				.ok_or(moq_net::Error::Closed)?
+				.consume_broadcast(path)?,
 			Inner::Session(session) => session.consume_broadcast(path)?,
 		};
 		Ok(Arc::new(MoqBroadcastConsumer::standalone(
@@ -1319,7 +1637,7 @@ impl MoqSession {
 	/// viewer reads `None` while disconnected and resumes on the next connection.
 	pub fn viewers(&self) -> Arc<crate::bandwidth::MoqViewers> {
 		Arc::new(crate::bandwidth::MoqViewers::new(match &self.inner {
-			Inner::Connection(connection) => connection.viewers(),
+			Inner::Connection(connection, _) => connection.viewers(),
 			Inner::Session(session) => session.viewers(),
 		}))
 	}
@@ -1330,7 +1648,7 @@ impl MoqSession {
 	/// reconnect, reading `None` while offline.
 	pub fn grants(&self) -> Arc<MoqGrantConsumer> {
 		Arc::new(MoqGrantConsumer::new(&match &self.inner {
-			Inner::Connection(connection) => connection.auth(),
+			Inner::Connection(connection, _) => connection.auth(),
 			Inner::Session(session) => session.auth(),
 		}))
 	}
@@ -1353,7 +1671,7 @@ impl MoqSession {
 			});
 		}
 		let auth = match &self.inner {
-			Inner::Connection(connection) => connection.auth(),
+			Inner::Connection(connection, _) => connection.auth(),
 			Inner::Session(session) => session.auth(),
 		};
 		Ok(Arc::new(MoqCredential::new(auth.add(token)?)))
@@ -1364,7 +1682,7 @@ impl MoqSession {
 	/// `None` for a server-accepted session, which presents none.
 	pub fn tokens(&self) -> Option<Arc<MoqTokens>> {
 		match &self.inner {
-			Inner::Connection(connection) => Some(Arc::new(MoqTokens {
+			Inner::Connection(connection, _) => Some(Arc::new(MoqTokens {
 				inner: connection.tokens(),
 			})),
 			Inner::Session(_) => None,
@@ -1374,7 +1692,7 @@ impl MoqSession {
 	/// Hold receive-estimate demand until the returned consumer is released.
 	pub fn recv_bandwidth(&self) -> Option<Arc<crate::bandwidth::MoqBandwidthConsumer>> {
 		let consumer = match &self.inner {
-			Inner::Connection(connection) => Some(connection.recv_bandwidth()),
+			Inner::Connection(connection, _) => Some(connection.recv_bandwidth()),
 			Inner::Session(session) => session.recv_bandwidth(),
 		}?;
 		Some(Arc::new(crate::bandwidth::MoqBandwidthConsumer::new(consumer)))
@@ -1390,7 +1708,7 @@ impl MoqSession {
 	pub fn stats(&self) -> MoqConnectionStats {
 		let _guard = crate::ffi::enter();
 		match &self.inner {
-			Inner::Connection(connection) => match connection.monitor().snapshot() {
+			Inner::Connection(connection, _) => match connection.monitor().snapshot() {
 				Some(snapshot) => MoqConnectionStats::new(snapshot.stats, Some(snapshot.version)),
 				None => MoqConnectionStats::new(Default::default(), None),
 			},

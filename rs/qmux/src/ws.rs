@@ -4,8 +4,8 @@ use tokio::net::TcpStream;
 use crate::pacing::Paced;
 use crate::protocol::validate_protocol;
 use crate::transport::WsTransport;
+use kixel_net::transport::Address;
 use kuic::Side;
-use moq_net::transport::Address;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -530,7 +530,7 @@ mod tests {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[tokio::test]
 	async fn a_websocket_counts_the_tcp_bytes_it_moved() {
-		use moq_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
+		use kixel_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
 
 		const PAYLOAD: usize = 100_000;
 

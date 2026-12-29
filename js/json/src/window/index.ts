@@ -24,10 +24,13 @@
  * byte caps, or when the caller cuts. A {@link Consumer} never surfaces a roll.
  * `Config.checkpointRecords` bounds the suffix repeated on each roll for a long-lived window.
  *
- * A reader gets a `push` event when a record arrives, `pop` when a contiguous span leaves, and
- * `skip` when a span was dropped before this reader saw it. A reader that keeps up sees pushes and
- * pops; one that falls a group behind learns from the header's offset which records it will never
- * get rather than silently missing them.
+ * The first header delivers its records together in a `checkpoint`, even when the first write
+ * happens after the reader joins. An empty header delivers no records. Each subsequent append
+ * yields a `push`, even when it opens a group.
+ *
+ * A reader catching up sees `pop` for records that left the window, then `skip` for records it
+ * missed. If the header also adds records, or adds several records at once, it delivers just the
+ * unseen suffix in one checkpoint. The consumer's `at` is the header time.
  *
  * {@link Producer} and {@link Consumer} own a track: pass `{ track, ... }`. {@link Encoder} and
  * {@link Decoder} are the same logic without it, for when something else is already in charge of the

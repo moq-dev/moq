@@ -19,7 +19,6 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use axum::http;
 use moq_auth::guard::Capabilities;
 use moq_auth::{Bytes, Grant, Request, lease};
 use moq_auth::{Prefix, Prefixes};
@@ -41,7 +40,7 @@ pub(crate) const RELAY: &str = concat!("moq-relay/", env!("CARGO_PKG_VERSION"));
 /// Where every session's grant comes from. Exactly one of `url` and the public
 /// prefixes is set; [`validate`](Self::validate) refuses anything else.
 #[serde_as]
-#[derive(usage_rs::Args, Clone, Default, Serialize, Deserialize)]
+#[derive(usage_rs::Args, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -143,6 +142,7 @@ impl Config {
 	/// of who decides has one answer. `client_ca` is whether any listener verifies
 	/// client certificates, which public rules would grant what they grant anyone.
 	pub fn validate(&self, client_ca: bool) -> anyhow::Result<()> {
+		self.validate_root()?;
 		match (&self.url, self.public_grant()) {
 			(Some(_), Some(_)) => anyhow::bail!("--auth-url and --auth-public cannot both be set; the server decides"),
 			(None, None) => anyhow::bail!(
@@ -153,6 +153,15 @@ impl Config {
 			),
 			_ => {}
 		}
+		Ok(())
+	}
+
+	/// Refuse a custom trust root unless it is used for an HTTPS auth server.
+	pub fn validate_root(&self) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			self.root.is_empty() || self.url.as_ref().is_some_and(|url| url.scheme() == "https"),
+			"--auth-root requires --auth-url with an https:// URL"
+		);
 		Ok(())
 	}
 
@@ -297,6 +306,7 @@ fn session_error(err: &Error) -> moq_net::SessionError {
 	}
 }
 
+#[cfg(feature = "web")]
 impl axum::response::IntoResponse for Error {
 	fn into_response(self) -> axum::response::Response {
 		http::StatusCode::from(self).into_response()
@@ -339,6 +349,8 @@ pub struct Granted {
 	pub tier: Tier,
 	/// The path this session's stats record under, empty when the grant names none.
 	pub label: Path,
+	/// The opaque publisher identity used for live ingress stats, when supplied.
+	pub publisher: Option<String>,
 	/// How the session links into the cluster, absent for a client: a peer's routes
 	/// entered elsewhere, and an upstream is never offered another upstream's routes.
 	pub link: Option<moq_auth::Link>,
@@ -381,6 +393,7 @@ impl Granted {
 			listen: grant.listen.clone(),
 			tier: crate::configured_tier(grant.tier.clone()).map_err(invalid)?,
 			label: Path::new(grant.label.as_deref().unwrap_or_default()).map_err(invalid)?,
+			publisher: grant.publisher.clone(),
 			link: grant.link,
 		})
 	}
@@ -433,6 +446,24 @@ impl Granted {
 			.with_listen(self.listen.clone())
 	}
 
+	/// Hold a stats level for each of `prefixes`, relative to `root` and read by a session
+	/// under this scope, wherever its mounts place it: whoever may read a path may read its
+	/// stats, which exist only while a level is held.
+	pub(crate) fn levels<'a>(
+		&self,
+		stats: &moq_net::stats::Session,
+		prefixes: impl IntoIterator<Item = &'a moq_net::Prefix>,
+	) -> Vec<moq_net::stats::Level> {
+		let level = |prefix: &moq_net::Prefix| {
+			let prefix = Path::new(prefix.as_str()).ok()?;
+			let mounted = (self.mounts.iter()).find_map(|(at, target)| Some((target, prefix.strip_prefix(at)?)));
+			let (above, beneath) = mounted.unwrap_or((&self.root, prefix.clone()));
+			// One too long to join is no path anyone can read.
+			stats.level(above.join(&beneath).ok()?)
+		};
+		prefixes.into_iter().filter_map(level).collect()
+	}
+
 	/// Whether the session may dial or accept a tunnel anywhere.
 	pub(crate) fn tunnels(&self) -> bool {
 		!self.dial.is_empty() || !self.accept.is_empty()
@@ -461,7 +492,7 @@ const TIER_LIMIT: &str = "stats tier limit reached, grant names a new tier";
 pub(crate) struct LiveTier(Arc<Mutex<Tier>>);
 
 impl LiveTier {
-	fn new(tier: Tier) -> Self {
+	pub(crate) fn new(tier: Tier) -> Self {
 		Self(Arc::new(Mutex::new(tier)))
 	}
 
@@ -470,7 +501,7 @@ impl LiveTier {
 	}
 
 	fn retag(&self, stats: &moq_net::stats::Session, fresh: &Granted) -> Result<(), lease::Reason> {
-		if !stats.try_retag(fresh.tier.clone(), &fresh.label) {
+		if !stats.try_retag_with_publisher(fresh.tier.clone(), &fresh.label, fresh.publisher.clone()) {
 			return Err(TIER_LIMIT.into());
 		}
 		*self.0.lock().unwrap_or_else(PoisonError::into_inner) = fresh.tier.clone();
@@ -502,6 +533,8 @@ pub struct Lease {
 	expires: Option<kio::clock::Instant>,
 	/// The session's stats context, moved to a re-checked tier.
 	pub(crate) stats: moq_net::stats::Session,
+	/// What the grant lets the session read, held in `stats` unless `watch` holds each credential's.
+	levels: Vec<moq_net::stats::Level>,
 	/// The tier `stats` was last moved to.
 	pub(crate) tier: LiveTier,
 	/// What holds the connection to its grant's caps, or `None` on a transport that
@@ -588,6 +621,7 @@ impl Lease {
 			session: None,
 			serves: None,
 			stats: Default::default(),
+			levels: Vec::new(),
 			pacer,
 			caps,
 		})
@@ -609,6 +643,7 @@ impl Lease {
 	/// serves less than the grant may allow. In-band credentials are not held to it.
 	pub(crate) fn restrict(&mut self, serves: moq_net::auth::Grant) {
 		self.token.restrict(&serves);
+		self.levels = self.token.levels(&self.stats, &self.token.subscribe.path);
 		self.serves = Some(serves);
 	}
 
@@ -621,8 +656,10 @@ impl Lease {
 
 	/// Attach the session's stats context, so a re-checked tier retags it live and
 	/// [`supervise`](crate::supervise) hears the session start and stop publishing. Give the
-	/// session's request the same one.
+	/// session's request the same one. While it lives, the lease also holds a
+	/// [level](moq_net::stats::Session::level) for every prefix the grant lets the session read.
 	pub fn with_stats(mut self, stats: moq_net::stats::Session) -> Self {
+		self.levels = self.token.levels(&stats, &self.token.subscribe.path);
 		self.stats = stats;
 		self
 	}
@@ -770,13 +807,22 @@ impl Lease {
 							return lease::Reason::Narrowed;
 						}
 						// Check the tier before changing caps or authorizing new paths.
-						if fresh.tier != self.token.tier || fresh.label != self.token.label {
+						if fresh.tier != self.token.tier
+							|| fresh.label != self.token.label
+							|| fresh.publisher != self.token.publisher
+						{
 							if let Err(reason) = self.tier.retag(&self.stats, &fresh) {
 								return reason;
 							}
-							tracing::info!(tier = %fresh.tier, label = %fresh.label, "stats tier or label changed");
+							tracing::info!(
+								tier = %fresh.tier,
+								label = %fresh.label,
+								publisher = ?fresh.publisher,
+								"stats tier, label, or publisher changed"
+							);
 							self.token.tier = fresh.tier.clone();
 							self.token.label = fresh.label.clone();
+							self.token.publisher = fresh.publisher.clone();
 						}
 						if caps != self.caps {
 							tracing::info!(%caps, "bitrate caps changed");
@@ -805,6 +851,8 @@ impl Lease {
 							);
 							session.authorize(&fresh.wire());
 							self.token.publish.path = fresh.publish.path;
+							// Hold the new before releasing the old, so a view both name lives on.
+							self.levels = self.token.levels(&self.stats, &fresh.subscribe.path);
 							self.token.subscribe.path = fresh.subscribe.path;
 							self.token.dial = fresh.dial;
 							self.token.accept = fresh.accept;
@@ -1167,6 +1215,7 @@ impl Auth {
 	}
 
 	/// Scope trace headers to this read and its lease, even on a shared HTTP connection.
+	#[cfg(feature = "web")]
 	pub(crate) async fn admit_http(&self, request: Request, headers: &http::HeaderMap) -> Result<Lease, Error> {
 		let mut auth = self.clone();
 		if let Decider::Server { client, .. } = &mut auth.decider {

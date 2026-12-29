@@ -8,8 +8,11 @@
 //! compiles no Verus crate.
 
 use std::num::NonZero;
+use std::time::Duration;
 
+use crate::clock::Instant;
 use crate::coding::varint::MAX_QUIC;
+use kio::clock::Wall;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -310,6 +313,18 @@ impl Timestamp {
 		}
 	}
 
+	/// `value` ticks of a track whose timescale is `scale`, for an error to name: a value past the
+	/// range, such as an end a caller made up, reads as the highest tick.
+	pub(crate) fn tick(value: u64, scale: Option<Timescale>) -> Self {
+		Self {
+			value: match scale {
+				Some(_) => value.min(MAX_TIMESTAMP),
+				None => value,
+			},
+			scale,
+		}
+	}
+
 	/// `value` at `scale`, bounded to `2^61 - 1` when it carries a time.
 	const fn bounded(value: u64, scale: Option<Timescale>) -> Result<Self, TimeOverflow> {
 		match (scale, bounded(value as u128, MAX_TIMESTAMP)) {
@@ -332,6 +347,23 @@ impl Timestamp {
 	/// Returns [`TimeOverflow`] if the scale is zero or the value is out of range.
 	pub fn from_scale(value: u64, units_per_second: u64) -> Result<Self, TimeOverflow> {
 		Self::new(value, Timescale::new(units_per_second)?)
+	}
+
+	/// Whole monotonic milliseconds since [`Instant::ZERO`] on the instant's clock.
+	/// Unlike [`From<Instant>`], this uses no jittered anchor.
+	pub fn from_instant(instant: Instant) -> Result<Self, TimeOverflow> {
+		Self::from_millis(instant.duration_since(Instant::ZERO).as_millis() as u64)
+	}
+
+	/// Nanoseconds elapsed since an origin chosen by the caller, as in [`TryFrom<Duration>`].
+	/// Returns [`TimeOverflow`] past `2^61 - 1` nanoseconds.
+	pub fn from_duration(duration: Duration) -> Result<Self, TimeOverflow> {
+		Self::try_from(duration)
+	}
+
+	/// Whole wall-clock milliseconds since [`Wall::UNIX_EPOCH`].
+	pub fn from_wall(wall: Wall) -> Result<Self, TimeOverflow> {
+		Self::from_millis(wall.saturating_duration_since(Wall::UNIX_EPOCH).as_millis() as u64)
 	}
 
 	/// Convert a number of seconds to a timestamp at [`Timescale::SECOND`].
@@ -516,19 +548,42 @@ impl TryFrom<Timestamp> for std::time::Duration {
 
 impl std::fmt::Debug for Timestamp {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		let Ok(nanos) = self.as_nanos() else {
-			return write!(f, "#{}", self.value);
-		};
+		match self.as_nanos() {
+			Ok(nanos) => fmt_nanos(nanos, f),
+			Err(_) => write!(f, "#{}", self.value),
+		}
+	}
+}
 
-		// Choose the largest unit where we don't need decimal places.
-		if nanos.is_multiple_of(1_000_000_000) {
-			write!(f, "{}s", nanos / 1_000_000_000)
-		} else if nanos.is_multiple_of(1_000_000) {
-			write!(f, "{}ms", nanos / 1_000_000)
-		} else if nanos.is_multiple_of(1_000) {
-			write!(f, "{}µs", nanos / 1_000)
-		} else {
-			write!(f, "{}ns", nanos)
+/// Print `nanos` in the largest unit that needs no decimal places.
+fn fmt_nanos(nanos: u128, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+	if nanos.is_multiple_of(1_000_000_000) {
+		write!(f, "{}s", nanos / 1_000_000_000)
+	} else if nanos.is_multiple_of(1_000_000) {
+		write!(f, "{}ms", nanos / 1_000_000)
+	} else if nanos.is_multiple_of(1_000) {
+		write!(f, "{}µs", nanos / 1_000)
+	} else {
+		write!(f, "{}ns", nanos)
+	}
+}
+
+/// Prints a timestamp for a caller to use, rounded up to a whole nanosecond where [`Timestamp`]'s
+/// own `Debug` rounds down.
+///
+/// A write rounds down to its track's tick, so a 90 kHz tick printed as `22222ns` would come back
+/// as the tick before it.
+pub(crate) struct Usable(pub(crate) Timestamp);
+
+impl std::fmt::Display for Usable {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let Self(timestamp) = self;
+		match timestamp.scale {
+			Some(scale) => fmt_nanos(
+				(timestamp.value as u128 * 1_000_000_000).div_ceil(scale.as_u64() as u128),
+				f,
+			),
+			None => write!(f, "{timestamp:?}"),
 		}
 	}
 }

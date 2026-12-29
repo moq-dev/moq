@@ -2,7 +2,7 @@
 //! two parsers cannot disagree on a token, key, key set, grant, signable root, refusal
 //! detail, or wire field name without both failing.
 
-use crate::{Claims, Grant, Key, KeySet};
+use crate::{Claims, Grant, SigningKey, VerifyingKey, VerifyingSet};
 use kio::clock::Wall;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -121,13 +121,43 @@ fn canonical(claims: &Claims) -> Value {
 	out
 }
 
+enum CorpusKey {
+	Signing(SigningKey),
+	Verifying(crate::VerifyingKey),
+}
+
+impl std::ops::Deref for CorpusKey {
+	type Target = crate::Jwk;
+	fn deref(&self) -> &Self::Target {
+		match self {
+			Self::Signing(key) => key,
+			Self::Verifying(key) => key,
+		}
+	}
+}
+
+impl CorpusKey {
+	fn verify(&self, token: &str) -> crate::Result<crate::Claims> {
+		match self {
+			Self::Signing(key) => key.verifying()?.verify(token),
+			Self::Verifying(key) => key.verify(token),
+		}
+	}
+}
+
 #[kio::test]
 async fn tokens() {
 	let corpus = corpus();
 	let keys: BTreeMap<_, _> = corpus
 		.keys
 		.into_iter()
-		.map(|(name, jwk)| (name, serde_json::from_value::<Key>(jwk).unwrap()))
+		.map(|(name, jwk)| {
+			let key = match serde_json::from_value::<SigningKey>(jwk.clone()) {
+				Ok(key) => CorpusKey::Signing(key),
+				Err(_) => CorpusKey::Verifying(serde_json::from_value(jwk).unwrap()),
+			};
+			(name, key)
+		})
 		.collect();
 
 	for case in corpus.tokens {
@@ -137,7 +167,12 @@ async fn tokens() {
 			(None, Some(payload)) => {
 				let mut header = jsonwebtoken::Header::new(key.algorithm.jwt());
 				header.kid = key.kid.as_ref().map(ToString::to_string);
-				jsonwebtoken::encode(&header, &payload, key.to_encoding_key().unwrap()).unwrap()
+				match key {
+					CorpusKey::Signing(key) => {
+						jsonwebtoken::encode(&header, &payload, key.to_encoding_key().unwrap()).unwrap()
+					}
+					CorpusKey::Verifying(_) => panic!("corpus payload needs a signing key"),
+				}
 			}
 			_ => panic!("{}: give exactly one of token or payload", case.name),
 		};
@@ -165,10 +200,14 @@ async fn documents() {
 	type Parse = fn(Value) -> Result<(), String>;
 	let parsers: [(&str, Vec<Case>, Parse); 3] = [
 		("jwk", corpus.jwk, |jwk| {
-			Key::from_str(&text(jwk)).map(drop).map_err(|err| err.to_string())
+			VerifyingKey::from_str(&text(jwk))
+				.map(drop)
+				.map_err(|err| err.to_string())
 		}),
 		("sets", corpus.sets, |jwks| {
-			KeySet::from_str(&text(jwks)).map(drop).map_err(|err| err.to_string())
+			VerifyingSet::from_str(&text(jwks))
+				.map(drop)
+				.map_err(|err| err.to_string())
 		}),
 		("grants", corpus.grants, |grant| {
 			let grant: Grant = serde_json::from_value(grant).map_err(|err| err.to_string())?;
@@ -189,7 +228,7 @@ async fn documents() {
 #[test]
 fn roots() {
 	let corpus = corpus();
-	let key: Key = serde_json::from_value(corpus.keys["hs256"].clone()).unwrap();
+	let key: SigningKey = serde_json::from_value(corpus.keys["hs256"].clone()).unwrap();
 	let all = crate::Prefixes::all();
 	for case in corpus.roots {
 		let claims = Claims::default().with_root(&case.root).with_publish(all.clone());
@@ -230,13 +269,13 @@ async fn limits() {
 	assert_eq!(crate::key::MAX_TOKEN_BYTES, token_bytes);
 	assert_eq!(moq_net::Path::MAX_BYTES, prefix_bytes);
 
-	let key: Key = serde_json::from_value(corpus.keys["hs256"].clone()).unwrap();
-	let set = KeySet::new([key.clone()]).unwrap();
+	let key: SigningKey = serde_json::from_value(corpus.keys["hs256"].clone()).unwrap();
+	let set = VerifyingSet::new([key.verifying().unwrap()]).unwrap();
 	// Refused by length before it is read, and one byte shorter for what it holds.
 	let refused = format!("longer than {token_bytes} bytes");
 	let long = "a".repeat(token_bytes + 1);
 	for (token, by_length) in [(&long[..], true), (&long[1..], false)] {
-		for verified in [key.verify(token), set.verify(token)] {
+		for verified in [key.verifying().unwrap().verify(token), set.verify(token)] {
 			let err = verified.unwrap_err().to_string();
 			assert_eq!(err.contains(&refused), by_length, "{err}");
 		}

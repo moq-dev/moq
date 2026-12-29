@@ -3,43 +3,49 @@ import * as Json from "@moq/json";
 import type * as Moq from "@moq/net";
 import { Path } from "@moq/net";
 import * as z from "zod/mini";
-import { AudioSchema } from "./audio.ts";
-import { BinarySchema } from "./binary.ts";
-import { EchoSchema } from "./echo.ts";
+import type { Shape } from "../shape.ts";
+import { type Audio, AudioSchema } from "./audio.ts";
+import { type Binary, BinarySchema } from "./binary.ts";
+import { type Echo, EchoSchema } from "./echo.ts";
 import { TRACK } from "./format.ts";
-import { IncludeSchema } from "./include.ts";
-import { JsonSchema } from "./json.ts";
+import { type Include, IncludeSchema } from "./include.ts";
+import { JsonSchema, type Json as JsonSection } from "./json.ts";
 import type { RelativeBroadcast } from "./path.ts";
 import { PRIORITY } from "./priority.ts";
 import { countSchema, renditions, SKIPPED } from "./section.ts";
-import { StatsSchema } from "./stats.ts";
-import { TextSchema } from "./text.ts";
-import { ThumbnailSchema } from "./thumbnail.ts";
-import { TimelineSchema } from "./timeline.ts";
+import { type Stats, StatsSchema } from "./stats.ts";
+import { type Text, TextSchema } from "./text.ts";
+import { type Thumbnail, ThumbnailSchema } from "./thumbnail.ts";
+import { type Timeline, TimelineSchema } from "./timeline.ts";
 import { track } from "./track.ts";
 import { UnsupportedVersion, VERSION, VersionSchema } from "./version.ts";
-import { VideoConfigSchema, VideoSchema } from "./video.ts";
+import { FramerateSchema, type Video, VideoSchema } from "./video.ts";
 
 export { UnsupportedVersion, VERSION } from "./version.ts";
 
 const PidSchema = z.number().check(z.int(), z.gte(1), z.lte(0x1ffe));
 
 /** The track carrying a whole MPEG-2 transport stream as raw 188-byte packets. */
-export const PassthroughTrackSchema = z.looseObject({
-	/** The track name. */
+export const PassthroughTrackSchema: z.ZodMiniType<PassthroughTrack> = z.looseObject({
 	track: z.string(),
+	randomAccess: z._default(z.boolean(), false),
+	pcrPid: z.optional(PidSchema),
+} satisfies Shape<PassthroughTrack>);
+
+/** A Hang MPEG-TS passthrough track and its pacing PID. */
+export type PassthroughTrack = {
+	[key: string]: unknown;
+	/** The track name. */
+	track: string;
 	/**
 	 * True while the PAT lists one program with at most one video stream and every group so far began
 	 * at a `random_access_indicator`. It does not promise that tables, codec configuration, or a clock
 	 * reference have arrived by a group's start.
 	 */
-	randomAccess: z._default(z.boolean(), false),
+	randomAccess: boolean;
 	/** The PID whose PCR paces the multiplex, 1 to 8190; absent uses the first program's `PCR_PID`. */
-	pcrPid: z.optional(PidSchema),
-});
-
-/** A Hang MPEG-TS passthrough track and its pacing PID. */
-export type PassthroughTrack = z.infer<typeof PassthroughTrackSchema>;
+	pcrPid?: number | undefined;
+};
 
 // Thrown rather than reported as an issue, so it surfaces as itself and before any section, which
 // the newer draft may have reshaped.
@@ -50,42 +56,27 @@ const RootVersionSchema = VersionSchema.check(
 	}),
 );
 
-const BaseSchema = z.looseObject({
-	// First, so it is checked before any section.
-	/** The catalog format version; one newer than this build supports refuses the catalog. */
-	version: z.optional(RootVersionSchema),
-	/** The video renditions. */
-	video: z.optional(VideoSchema),
-	/** The audio renditions. */
-	audio: z.optional(AudioSchema),
-	/** The broadcast's timeline, omitted when it holds nothing. */
-	sync: z.optional(TimelineSchema),
-	/** The broadcast's stats track. */
-	stats: z.optional(StatsSchema),
-	/**
-	 * Where viewers may publish feedback to the broadcast.
-	 *
-	 * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
-	 */
-	echo: z.optional(EchoSchema),
-	/** The caption and subtitle renditions. */
-	text: z.optional(TextSchema),
-	/** Still images for a preview without subscribing to video. */
-	thumbnail: z.optional(ThumbnailSchema),
-	/** JSON data tracks. */
-	json: z.optional(JsonSchema),
-	/** Opaque binary data tracks. */
-	binary: z.optional(BinarySchema),
-	/** Whole broadcasts listed alongside this one, keyed by ID, such as transcoded renditions of the source. */
-	include: z.optional(renditions(IncludeSchema, "include")),
-	/** The MPEG-TS extension section. */
-	mpegts: z.optional(
-		z.looseObject({
-			/** The track carrying the whole transport stream unmodified. */
-			passthrough: z.optional(PassthroughTrackSchema),
-		}),
-	),
-});
+const BaseSchema = z
+	.looseObject({
+		// First, so it is checked before any section.
+		version: z.optional(RootVersionSchema),
+		video: z.optional(VideoSchema),
+		audio: z.optional(AudioSchema),
+		sync: z.optional(TimelineSchema),
+		stats: z.optional(StatsSchema),
+		echo: z.optional(EchoSchema),
+		text: z.optional(TextSchema),
+		thumbnail: z.optional(ThumbnailSchema),
+		json: z.optional(JsonSchema),
+		binary: z.optional(BinarySchema),
+		include: z.optional(renditions(IncludeSchema, "include")),
+		mpegts: z.optional(
+			z.looseObject({
+				passthrough: z.optional(PassthroughTrackSchema),
+			}),
+		),
+	} satisfies Shape<Root>)
+	.check(z.refine((root) => validMpegts(root), "invalid MPEG-TS metadata or conflicting track"));
 
 /**
  * The root catalog: the base sections every hang broadcast carries.
@@ -98,8 +89,8 @@ const BaseSchema = z.looseObject({
  *
  * This is a *loose* object: unknown root sections pass through validation untouched, so an
  * application can add its own sections (e.g. `com.example.scte35`) without modifying hang. A base consumer
- * ignores the extra sections; an extended consumer validates them with its own schema, typically
- * built via `z.extend(RootSchema, { ... })`. An application names its own sections with a
+ * ignores the extra sections; an extended consumer validates them with its own schema,
+ * built by {@link extend}. An application names its own sections with a
  * namespaced key (`com.example.telemetry`): every section defined here must have its shape when
  * present, or parsing refuses the whole catalog, the same as Rust. The `mpegts` section
  * (draft-lcurley-moq-mpegts) is an extension with a typed passthrough entry. Other MPEG-TS
@@ -111,12 +102,65 @@ const BaseSchema = z.looseObject({
  * an entry whose `version` is above {@link VERSION}; {@link skipped} reports it. A publisher writes
  * the entry versions with {@link encode}.
  */
-export const RootSchema = BaseSchema.check(
-	z.refine((root) => validMpegts(root), "invalid MPEG-TS metadata or conflicting track"),
-);
+export const RootSchema: z.ZodMiniType<Root> = BaseSchema;
+
+/**
+ * {@link RootSchema} with an application's own root `sections` validated and typed, each by the
+ * `zod/mini` schema under its key:
+ *
+ * ```ts
+ * const Schema = Catalog.extend({ "com.example.scte35": z.optional(z.object({ spliceId: z.number() })) });
+ * type Root = z.infer<typeof Schema>;
+ * ```
+ *
+ * Every other root section still passes through untouched. A malformed section refuses the whole
+ * catalog, so make one optional unless every broadcast carries it. Throws when a key names a section
+ * hang defines.
+ */
+export function extend<S extends z.core.$ZodLooseShape>(
+	sections: S,
+): z.ZodMiniType<Root & z.output<z.ZodMiniObject<S>>> {
+	return z.extend(BaseSchema, sections) as z.ZodMiniType<Root & z.output<z.ZodMiniObject<S>>>;
+}
 
 /** The root catalog object: the media sections, `sync`, the data track sections, plus any app extensions. */
-export type Root = z.infer<typeof RootSchema>;
+export type Root = {
+	[key: string]: unknown;
+	/** The catalog format version; one newer than this build supports refuses the catalog. */
+	version?: number | undefined;
+	/** The video renditions. */
+	video?: Video | undefined;
+	/** The audio renditions. */
+	audio?: Audio | undefined;
+	/** The broadcast's timeline, omitted when it holds nothing. */
+	sync?: Timeline | undefined;
+	/** The broadcast's stats track. */
+	stats?: Stats | undefined;
+	/**
+	 * Where viewers may publish feedback to the broadcast.
+	 *
+	 * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+	 */
+	echo?: Echo | undefined;
+	/** The caption and subtitle renditions. */
+	text?: Text | undefined;
+	/** Still images for a preview without subscribing to video. */
+	thumbnail?: Thumbnail | undefined;
+	/** JSON data tracks. */
+	json?: JsonSection | undefined;
+	/** Opaque binary data tracks. */
+	binary?: Binary | undefined;
+	/** Whole broadcasts listed alongside this one, keyed by ID, such as transcoded renditions of the source. */
+	include?: Record<string, Include> | undefined;
+	/** The MPEG-TS extension section. */
+	mpegts?:
+		| {
+				[key: string]: unknown;
+				/** The track carrying the whole transport stream unmodified. */
+				passthrough?: PassthroughTrack | undefined;
+		  }
+		| undefined;
+};
 
 // Validate the extension without replacing its opaque metadata on a round trip.
 const SiPid = z.string().check(
@@ -147,7 +191,7 @@ const Table = z.object({ track: z.string() });
 // Published catalogs before table IDs carried inline sections.
 const Inline = z.strictObject({ sections: z.array(z.string()), interval: z.optional(z.number()) });
 
-function validMpegts(root: z.infer<typeof BaseSchema>, base?: Moq.Path.Valid): boolean {
+function validMpegts(root: Root, base?: Moq.Path.Valid): boolean {
 	if (!root.mpegts) return true;
 	const metadata = Metadata.safeParse(root.mpegts);
 	if (!metadata.success) return false;
@@ -197,7 +241,7 @@ export interface Skipped {
 	/** Skipped text renditions. */
 	text: Record<string, number>;
 	/** Skipped still image renditions. */
-	thumbnail?: Record<string, number>;
+	thumbnail: Record<string, number>;
 	/** Skipped JSON tracks. */
 	json: Record<string, number>;
 	/** Skipped binary tracks. */
@@ -343,12 +387,12 @@ export class TooManyIncludes extends Error {
  */
 export const SNAPSHOT = {
 	schema: RootSchema,
-	priority: PRIORITY.catalog,
+	subscription: { ranges: [{ start: { live: { min: null } }, priority: PRIORITY.catalog }] },
 	snapshotOnly: true,
 	check: (frame: Uint8Array) => {
 		if (frame.byteLength > MAX_BYTES) throw new TooLarge(MAX_BYTES);
 	},
-} as const;
+} satisfies Omit<Json.Snapshot.Consumer.Config<Root>, "track">;
 
 /** Refuse more than 256 renditions or 256 includes, conflicting rendition IDs, or conflicting MPEG-TS track metadata. */
 export function checkRenditions(root: Root): Root {
@@ -386,7 +430,7 @@ export function encode(root: Root): Root {
 	if (value.video) {
 		const renditions = versioned(unwrapped(value.video.renditions), entryVersion);
 		for (const config of Object.values(renditions)) {
-			VideoConfigSchema.shape.framerate.parse(config.framerate);
+			FramerateSchema.parse(config.framerate);
 			if (config.framerate === 0) delete config.framerate;
 		}
 		value.video = { ...value.video, renditions };

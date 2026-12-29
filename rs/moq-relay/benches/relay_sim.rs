@@ -36,7 +36,7 @@
 //! [`simulation::Outcomes`] and its own counters. A call returns the relays' clusters, so
 //! `retained_bytes` reads what the relays still hold once the run ends.
 //!
-//! Run with `cargo bench -p moq-relay --features test-support --bench relay_sim`, and replay or
+//! Run with `cargo bench -p moq-relay --features _test --bench relay_sim`, and replay or
 //! pick a seed with `KIO_SIM_SEED`.
 #![expect(
 	deprecated,
@@ -154,7 +154,7 @@ impl Relay {
 		cache.duration = Some(Duration::MAX.into());
 		cache.headroom = Some(moq_relay::Size::NONE);
 		let mut options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));
-		options.kixel.enabled = kixel;
+		options.kixel.enabled = Some(kixel);
 		let (cluster, driver) = cluster::Cluster::new(options).expect("cluster init");
 		drop(kio::clock::sim::spawn(async move {
 			if let Err(err) = driver.run().await {
@@ -177,7 +177,7 @@ impl Relay {
 		connect.tls.fingerprint = listener.certificates().fingerprints();
 		let started = cluster
 			.clone()
-			.with_connect(connect, Default::default())
+			.with_connect(connect.into())
 			.with_dialer(dialer)
 			.start()
 			.await

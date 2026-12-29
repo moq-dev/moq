@@ -6,8 +6,8 @@
 //!
 //! | | RTP-in (ingest into MoQ) | RTP-out (egress from MoQ) |
 //! |---|---|---|
-//! | HTTP server | [`Server::publish_router`] (WHIP server) | [`Server::subscribe_router`] (WHEP server) |
-//! | HTTP client | [`Client::pull_ingest`] (WHEP client) | [`Client::publish`] (WHIP client) |
+//! | HTTP server | [`whip::accept`] | [`whep::accept`] |
+//! | HTTP client | `Client::pull(Pull)` (WHEP) | `Client::publish(Push)` (WHIP) |
 //!
 //! The two HTTP-client paths and the two HTTP-server paths share a single
 //! internal session driver and the same per-codec adapters; the per-direction
@@ -15,10 +15,12 @@
 //!
 //! ## Embedding
 //!
-//! Build a [`Server`] and pass your own origin handles when merging
-//! [`Server::publish_router`] / [`Server::subscribe_router`] into your own axum
-//! app, or dial out with [`Client`]. A command-line interface is provided by the
-//! `moq-cli` binary, on top of this library.
+//! [`Server::bind`] and the two `accept` functions work with no features. Enable
+//! any of these default features independently with `default-features = false`:
+//!
+//! - `server` adds `Server::publish_router` and `Server::subscribe_router` for axum.
+//! - `demux` adds `Server::feed` to share a QUIC listener's UDP port via `moq-tokio`.
+//! - `client` adds `Client::new(client::Config)` to dial out with reqwest.
 //!
 //! The bundled routers are unauthenticated: they derive the broadcast name from
 //! the request path. To own the HTTP route and authorize requests yourself
@@ -27,14 +29,11 @@
 //! handler. Return the [`Response::answer`] in your HTTP response, then run
 //! [`Response::run`] to drive the media session for its lifetime. To learn when the
 //! peer connects, such as to stop counting it as unconnected, take
-//! [`Response::connected`] before running it. The routers sit
-//! behind the default `server` feature, so such an embedder can drop them and axum
-//! with `default-features = false`.
+//! [`Response::connected`] before running it.
 //!
 //! ## Runtime
 //!
-//! The crate is a tokio edge, built on `moq-tokio`, axum, and tokio sockets. The bundled
-//! routers spawn session drivers on the current tokio runtime; `accept` callers run
+//! The bundled routers spawn session drivers on the current tokio runtime. `accept` callers run
 //! [`Response::run`] themselves.
 //!
 //! ## Bitstream gotcha
@@ -53,13 +52,14 @@
 	)
 )]
 
+#[cfg(feature = "client")]
 pub mod client;
 /// Test support for the `fuzz/` harness: the target bodies and their seeds.
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
 mod rate;
 pub mod server;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub mod sim;
 mod task;
 
@@ -75,11 +75,12 @@ mod ingest;
 mod sdp;
 mod session;
 
-pub use client::Client;
+#[cfg(feature = "client")]
+pub use client::{Client, Pull, Push};
 pub use error::*;
 pub use server::{Response, Server, whep, whip};
 
-#[cfg(all(test, feature = "server"))]
+#[cfg(all(test, feature = "client", feature = "server"))]
 mod tests;
 
 #[cfg(test)]

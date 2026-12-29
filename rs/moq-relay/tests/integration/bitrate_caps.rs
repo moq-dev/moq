@@ -38,7 +38,7 @@ enum Dial {
 	/// Real sockets on loopback.
 	Real(url::Url),
 	/// A simulated host serving at `addr`, trusting `fingerprints`.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	Sim {
 		network: driver::sim::Network,
 		addr: SocketAddr,
@@ -60,7 +60,7 @@ impl Dial {
 					.expect("client init")
 					.with_reconnect(false)
 			}
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Dial::Sim {
 				network, fingerprints, ..
 			} => {
@@ -78,7 +78,7 @@ impl Dial {
 	fn addr(&self) -> SocketAddr {
 		match self {
 			Dial::Real(url) => ([127, 0, 0, 1], url.port().unwrap()).into(),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Dial::Sim { addr, .. } => *addr,
 		}
 	}
@@ -86,7 +86,7 @@ impl Dial {
 	fn url(&self) -> url::Url {
 		match self {
 			Dial::Real(url) => url.clone(),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Dial::Sim { addr, .. } => format!("moqt://{addr}/room").parse().unwrap(),
 		}
 	}
@@ -96,7 +96,7 @@ impl Dial {
 		let _ = host;
 		let socket: driver::endpoint::Socket = match self {
 			Dial::Real(..) => std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Dial::Sim { network, .. } => (Box::new(network.bind(SocketAddr::new(host, 4433)))
 				as Box<dyn driver::endpoint::AsyncUdpSocket>)
 				.into(),
@@ -244,21 +244,21 @@ async fn qmux(scheme: &'static str) {
 	kio::clock::host_time();
 	moq_tokio::crypto::install_default();
 	let mut config = crate::relay_config();
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	let addr = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
 	#[cfg(unix)]
 	let dir = tempfile::tempdir_in("/tmp").unwrap();
 	match scheme {
 		#[cfg(unix)]
-		"unix" => config.listen.unix.bind = Some(dir.path().join("relay.sock")),
+		"unix" => config.listen.config.unix.bind = Some(dir.path().join("relay.sock")),
 		"ws" => {
-			config.web.ws = true;
+			config.web.ws = Some(true);
 			config.web.http.listen = addr;
 		}
 		_ => {
-			config.listen.tcp.bind = addr;
-			config.listen.tcp.tls = Some(scheme == "tls");
+			config.listen.config.tcp.bind = addr;
+			config.listen.config.tcp.tls = Some(scheme == "tls");
 		}
 	}
 	let mut relay = moq_relay::Relay::load(config).await.unwrap().with_signals(false);
@@ -312,9 +312,7 @@ async fn qmux_websocket() {
 /// Before admission the relay credits only the SETUP window, so a client cannot bank
 /// the full one; once admitted, the window opens.
 async fn window_opens_once_admitted(dial: &Dial, admissions: &mut Admissions, host: std::net::IpAddr) {
-	let mut connect = moq_tokio::connect::Config::default();
-	connect.tls.insecure = Some(true);
-	let mut tls = connect.tls.build().expect("tls config");
+	let mut tls = crate::insecure_tls();
 	tls.alpn_protocols = vec![b"moq-lite-06".to_vec()];
 	let endpoint = dial.endpoint(host);
 	let conn = endpoint
@@ -391,7 +389,7 @@ async fn window_opens_once_admitted(dial: &Dial, admissions: &mut Admissions, ho
 }
 
 /// The relay on kio's QUIC simulator, serving through an embedder that answers each admission.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod sim {
 	use std::{net::SocketAddr, time::Duration};
 
@@ -466,8 +464,8 @@ mod uring {
 		let mut config: Config = crate::peer_limits::config(dir.path());
 		config.quic.max_streams = None;
 		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-		config.runtime.pin = false;
-		config.runtime.io_uring = true;
+		config.runtime.pin = Some(false);
+		config.runtime.io_uring = Some(true);
 		let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
 		let port = relay.quic_addr().expect("workers bound an address").port();
 		let mut admissions = relay.admissions().expect("embedded auth");

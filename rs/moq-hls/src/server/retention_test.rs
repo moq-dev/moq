@@ -30,9 +30,9 @@ async fn a_name_without_a_catalog_is_not_retained() {
 			routes.push((route.broadcast().requests(), route));
 		}
 	});
-	let server = Server::new(origin.consume(), Config::default());
+	let server = Server::spawned(origin.consume(), Config::default());
 
-	for file in ["master.m3u8", "manifest.mpd", "@x/video/x/media.m3u8"] {
+	for file in ["master.m3u8", "@x/video/x/media.m3u8"] {
 		for n in 0..4 {
 			let uri = format!("/live/{n}/{file}");
 			let request = Request::get(&uri).body(Body::empty()).unwrap();
@@ -75,7 +75,7 @@ async fn a_slow_broadcast_warms_up_between_requests() {
 	catalog.video.renditions.insert("video".into(), video);
 	listing.update(&catalog, moq_net::Timestamp::ZERO).unwrap();
 	settle().await;
-	let server = Server::new(origin.consume(), Config::default());
+	let server = Server::spawned(origin.consume(), Config::default());
 	let refused = async || {
 		let request = Request::get("/live/master.m3u8").body(Body::empty()).unwrap();
 		let response = server.router().oneshot(request).await.unwrap();
@@ -101,7 +101,7 @@ async fn a_slow_broadcast_warms_up_between_requests() {
 #[tokio::test(start_paused = true)]
 async fn an_unserving_replacement_keeps_the_served_identity() {
 	let origin = moq_tokio::origin::spawn();
-	let server = Server::new(origin.consume(), Config::default());
+	let server = Server::spawned(origin.consume(), Config::default());
 	let old = origin.route("live", RouteOptions::default()).unwrap();
 	let token = crate::export::token(&old.identity());
 	settle().await;

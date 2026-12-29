@@ -190,7 +190,7 @@ static void on_value(void *user_data, moq_error *error, void *value)
 	out->value = value;
 }
 
-static void on_string(void *user_data, moq_error *error, char *value)
+static void on_server(void *user_data, moq_error *error, moq_server *value)
 {
 	on_value(user_data, error, value);
 }
@@ -215,7 +215,22 @@ static void on_audio(void *user_data, moq_error *error, moq_audio_consumer *valu
 	on_value(user_data, error, value);
 }
 
-static void on_track(void *user_data, moq_error *error, moq_track_consumer *value)
+static void on_encoder(void *user_data, moq_error *error, moq_video_encoder *value)
+{
+	on_value(user_data, error, value);
+}
+
+static void on_catalog_consumer(void *user_data, moq_error *error, moq_media_catalog_consumer *value)
+{
+	on_value(user_data, error, value);
+}
+
+static void on_catalog(void *user_data, moq_error *error, moq_catalog *value)
+{
+	on_value(user_data, error, value);
+}
+
+static void on_track(void *user_data, moq_error *error, moq_ordered_track_consumer *value)
 {
 	on_value(user_data, error, value);
 }
@@ -253,6 +268,43 @@ static void on_announce(void *user_data, moq_error *error, moq_announce_event *v
 static void on_token_status(void *user_data, moq_error *error, moq_token_status *value)
 {
 	on_value(user_data, error, value);
+}
+
+/* Pass a borrowed color and an optional preset, then free both owned reports. */
+static void video_settings(void)
+{
+	moq_video_color color = {MOQ_VIDEO_MATRIX_BT709, MOQ_VIDEO_RANGE_FULL, MOQ_VIDEO_PRIMARIES_BT709,
+				 MOQ_VIDEO_TRANSFER_BT709};
+	moq_video_encoder_input input = moq_video_encoder_input_default();
+	CHECK(!input.color);
+	input.format = moq_video_pixel_format_i420();
+	input.width = 64;
+	input.height = 48;
+	input.framerate = (moq_video_frame_rate){30, 1};
+	input.color = &color;
+	moq_video_backend backend = {.tag = MOQ_VIDEO_BACKEND_SOFTWARE};
+	moq_video_encoder_output output = moq_video_encoder_output_default();
+	CHECK(!output.preset.has_value);
+	output.codec = moq_video_codec_h264();
+	output.backend = &backend;
+	output.preset = (moq_optional_video_preset){true, MOQ_VIDEO_PRESET_QUALITY};
+	result opened = {0};
+	moq_task *task = moq_video_encoder_open(&input, &output, on_encoder, &opened);
+	moq_video_encoder *encoder = await(&opened, "open video encoder");
+	moq_task_free(task);
+	moq_video_pixel_format_free(input.format);
+	moq_video_codec_free(output.codec);
+
+	char *name = NULL;
+	ok(moq_video_encoder_name(encoder, &name), "encoder backend");
+	CHECK(strcmp(name, "openh264") == 0);
+	moq_string_free(name);
+	moq_video_applied *applied = NULL;
+	ok(moq_video_encoder_applied(encoder, &applied), "applied video settings");
+	moq_video_encoder_free(encoder);
+	CHECK(applied->preset.has_value && applied->preset.value == MOQ_VIDEO_PRESET_BALANCED);
+	CHECK(applied->controls[0] && applied->cut && applied->frame_drops == MOQ_VIDEO_FRAME_DROPS_ALLOWED);
+	moq_video_applied_free(applied);
 }
 
 /* The default acceptor grants SETUP but refuses extra credentials. */
@@ -328,18 +380,23 @@ static void minted_identity(void)
 	server_config.bind = "127.0.0.1:0";
 	server_config.versions.data = versions;
 	server_config.versions.len = 1;
-	server_config.tls.generate.data = generate;
-	server_config.tls.generate.len = 1;
-	server_config.publish = origin;
-	moq_server *server = NULL;
-	ok(moq_server_new(&server_config, &server), "lite-06 server new");
+	server_config.tls.tag = MOQ_SERVER_TLS_GENERATE;
+	server_config.tls.generate.hostnames.data = generate;
+	server_config.tls.generate.hostnames.len = 1;
+	server_config.origins.tag = MOQ_SESSION_ORIGINS_SEPARATE;
+	server_config.origins.separate.publish = origin;
 	result listening = {0};
-	moq_task *task = moq_server_listen(server, on_string, &listening);
-	char *addr = await(&listening, "lite-06 listen");
+	moq_task *task = moq_server_listen(&server_config, on_server, &listening);
+	moq_server *server = await(&listening, "lite-06 listen");
 	moq_task_free(task);
+	char *addr = moq_server_local_addr(server);
 
 	moq_client_config client_config = moq_client_config_default();
-	client_config.tls.insecure = true;
+	CHECK(client_config.mode.tag == MOQ_RECONNECT_MODE_REDIAL);
+	CHECK(client_config.tls.trust.tag == MOQ_CLIENT_TRUST_SYSTEM);
+	CHECK(client_config.websocket.tag == MOQ_WEB_SOCKET_CONFIG_ENABLED);
+	CHECK(client_config.mode.redial.goaway.redirect == MOQ_REDIRECT_SAME_HOST);
+	client_config.tls.trust.tag = MOQ_CLIENT_TRUST_INSECURE;
 	client_config.versions = server_config.versions;
 	client_config.implementation = MOQ_IMPLEMENTATION;
 	moq_client *client = NULL;
@@ -354,7 +411,9 @@ static void minted_identity(void)
 	moq_request *request = await(&accepting, "lite-06 accept");
 	CHECK(request);
 	result serving = {0};
-	moq_task *serve_task = moq_request_accept(request, NULL, NULL, on_session, &serving);
+	moq_session_origins request_origins = {0};
+	request_origins.tag = MOQ_SESSION_ORIGINS_SEPARATE;
+	moq_task *serve_task = moq_request_accept(request, &request_origins, on_session, &serving);
 	moq_session *served = await(&serving, "lite-06 request accept");
 	moq_session *session = await(&connecting, "lite-06 connect");
 	moq_task_free(accept_task);
@@ -425,6 +484,59 @@ static void minted_identity(void)
 	moq_origin_producer_free(origin);
 }
 
+/* A catalog carries the media clock and JSON tracks separately from writable extensions. */
+static void catalog_sections(moq_broadcast_producer *broadcast, moq_broadcast_consumer *remote)
+{
+	const uint8_t aac_lc_stereo[] = {0x12, 0x10};
+	moq_audio_init init = {.format = moq_audio_format_aac(), .data = {aac_lc_stereo, sizeof(aac_lc_stereo)}};
+	moq_media_target target = {.tag = MOQ_MEDIA_TARGET_NAMED};
+	moq_media_track_producer *audio = NULL;
+	ok(moq_media_track_producer_audio(broadcast, &target, &init, &audio), "AAC producer");
+	moq_audio_format_free(init.format);
+	moq_track_info info = moq_track_info_default();
+	info.timescale.has_value = true;
+	info.timescale.value = 1000;
+	moq_track_producer *track = NULL;
+	ok(moq_broadcast_producer_publish_track(broadcast, "events", &info, &track), "events track");
+	moq_json_stream_producer *events = NULL;
+	ok(moq_json_stream_producer_new(broadcast, track, &events), "events producer");
+	moq_track_producer_free(track);
+	moq_media_catalog_producer *writer = NULL;
+	ok(moq_media_catalog_producer_new(broadcast, &writer), "catalog producer");
+	ok(moq_media_catalog_producer_set_section(writer, "app", "42"), "application section");
+
+	result subscribed = {0};
+	moq_task *task = moq_media_catalog_consumer_subscribe(remote, 0, on_catalog_consumer, &subscribed);
+	moq_media_catalog_consumer *reader = await(&subscribed, "subscribe catalog");
+	moq_task_free(task);
+	result next = {0};
+	task = moq_media_catalog_consumer_next(reader, on_catalog, &next);
+	moq_catalog *catalog = await(&next, "read catalog");
+	moq_task_free(task);
+	CHECK(catalog && catalog->audio.len == 1);
+	moq_string_string_map standard = catalog->standard_sections;
+	const char *json = NULL, *sync = NULL;
+	for (size_t i = 0; i < standard.len; i++) {
+		if (strcmp(standard.keys[i], "json") == 0) {
+			json = standard.values[i];
+		} else if (strcmp(standard.keys[i], "sync") == 0) {
+			sync = standard.values[i];
+		}
+	}
+	CHECK(standard.len == 2 && json && sync);
+	CHECK(strcmp(json, "{\"tracks\":{\"events\":{\"mode\":\"stream\"}}}") == 0);
+	CHECK(strstr(sync, "\"clock\""));
+	moq_string_string_map app = catalog->sections;
+	CHECK(app.len == 1 && strcmp(app.keys[0], "app") == 0 && strcmp(app.values[0], "42") == 0);
+	ok(moq_media_catalog_producer_set_section(writer, app.keys[0], app.values[0]), "republish application section");
+
+	moq_catalog_free(catalog);
+	moq_media_catalog_consumer_free(reader);
+	moq_media_catalog_producer_free(writer);
+	moq_json_stream_producer_free(events);
+	moq_media_track_producer_free(audio);
+}
+
 /* Negative controls for `just c sanitize`: each mode commits one fault that one sanitizer reports,
  * and exits 0 if none does, so a lane that stopped instrumenting fails instead of passing. */
 static int fault(int argc, const char *mode)
@@ -478,23 +590,13 @@ int main(int argc, char **argv)
 	moq_subscription bare = moq_subscription_default();
 	CHECK(!bare.delay.max.has_value);
 
+	video_settings();
 	minted_identity();
-
-	/* A synchronous error is a returned value with Rust's Display message. */
-	moq_server_config unbound_config = moq_server_config_default();
-	moq_server *unbound = NULL;
-	ok(moq_server_new(&unbound_config, &unbound), "server new");
-	moq_string_list *fingerprints = NULL;
-	moq_error *error = moq_server_cert_fingerprints(unbound, &fingerprints);
-	CHECK(error && error->tag == MOQ_ERROR_BIND);
-	CHECK(strcmp(moq_error_message(error), "bind: not listening; call listen() first") == 0);
-	moq_error_free(error);
-	moq_server_free(unbound);
 
 	/* Publisher: a server whose origin serves one broadcast with one track. */
 	moq_origin_config origin_config = moq_origin_config_default();
 	moq_origin_producer *origin = moq_origin_producer_new(&origin_config);
-	/* Hidden until its track exists; the route keeps it announced while it is held. */
+	/* Hidden until its track exists. */
 	moq_route_options route_options = moq_route_options_default();
 	route_options.hidden = true;
 	moq_identity *camera = NULL;
@@ -513,6 +615,11 @@ int main(int argc, char **argv)
 	info.timescale.value = 1000000;
 	moq_track_producer *track = NULL;
 	ok(moq_broadcast_producer_publish_track(broadcast, "data", &info, &track), "publish_track");
+	moq_track_producer *taken = NULL;
+	moq_error *error = NULL;
+	error = moq_broadcast_producer_publish_track(broadcast, "data", &info, &taken);
+	CHECK(error && error->tag == MOQ_ERROR_DUPLICATE && !taken);
+	moq_error_free(error);
 	ok(moq_route_announce(route), "announce");
 
 	const char *generate[] = {"localhost"};
@@ -521,19 +628,20 @@ int main(int argc, char **argv)
 	server_config.bind = "127.0.0.1:0";
 	server_config.versions.data = versions;
 	server_config.versions.len = 1;
-	server_config.tls.generate.data = generate;
-	server_config.tls.generate.len = 1;
-	server_config.publish = origin;
-	moq_server *server = NULL;
-	ok(moq_server_new(&server_config, &server), "server new");
+	server_config.tls.tag = MOQ_SERVER_TLS_GENERATE;
+	server_config.tls.generate.hostnames.data = generate;
+	server_config.tls.generate.hostnames.len = 1;
+	server_config.origins.tag = MOQ_SESSION_ORIGINS_SEPARATE;
+	server_config.origins.separate.publish = origin;
 	result listening = {0};
-	moq_task *task = moq_server_listen(server, on_string, &listening);
-	char *addr = await(&listening, "listen");
+	moq_task *task = moq_server_listen(&server_config, on_server, &listening);
+	moq_server *server = await(&listening, "listen");
 	moq_task_free(task);
+	char *addr = moq_server_local_addr(server);
 
 	/* Both halves of the handshake are pending at once, and complete on this thread. */
 	moq_client_config client_config = moq_client_config_default();
-	client_config.tls.insecure = true;
+	client_config.tls.trust.tag = MOQ_CLIENT_TRUST_INSECURE;
 	client_config.versions = server_config.versions;
 	const char *credentials[] = {"setup"};
 	client_config.tokens.data = credentials;
@@ -555,7 +663,9 @@ int main(int argc, char **argv)
 	CHECK(implementation && strncmp(implementation, "moq-c/", 6) == 0);
 	moq_string_free(implementation);
 	result serving = {0};
-	moq_task *serve_task = moq_request_accept(request, NULL, NULL, on_session, &serving);
+	moq_session_origins request_origins = {0};
+	request_origins.tag = MOQ_SESSION_ORIGINS_SEPARATE;
+	moq_task *serve_task = moq_request_accept(request, &request_origins, on_session, &serving);
 	moq_session *served = await(&serving, "request accept");
 	moq_session *session = await(&connecting, "connect");
 	moq_task_free(accept_task);
@@ -571,6 +681,7 @@ int main(int argc, char **argv)
 	task = moq_following_available(following, on_broadcast, &available);
 	moq_broadcast_consumer *remote = await(&available, "available");
 	moq_task_free(task);
+	catalog_sections(broadcast, remote);
 	/* An Opus decoder opens at 48 kHz even when the catalog lists another rate. */
 	moq_track_producer *mic = NULL;
 	ok(moq_broadcast_producer_publish_track(broadcast, "mic", &info, &mic), "publish mic");
@@ -593,19 +704,19 @@ int main(int argc, char **argv)
 	moq_track_producer_free(mic);
 
 	result subscribed = {0};
-	task = moq_broadcast_consumer_subscribe_track(remote, "data", NULL, on_track, &subscribed);
-	moq_track_consumer *consumer = await(&subscribed, "subscribe_track");
+	task = moq_broadcast_consumer_subscribe_track_ordered(remote, "data", NULL, on_track, &subscribed);
+	moq_ordered_track_consumer *consumer = await(&subscribed, "subscribe_track_ordered");
 	moq_task_free(task);
 
 	/* Freeing a pending task cancels the read, and its callback never runs, even while the
 	 * next read below pumps the loop. */
 	result cancelled = {0};
-	task = moq_track_consumer_read_frame(consumer, on_frame, &cancelled);
+	task = moq_ordered_track_consumer_read_frame(consumer, on_frame, &cancelled);
 	moq_task_free(task);
 
 	/* The consumer survives the cancelled read and delivers the next frame. */
 	result reading = {0};
-	task = moq_track_consumer_read_frame(consumer, on_frame, &reading);
+	task = moq_ordered_track_consumer_read_frame(consumer, on_frame, &reading);
 	const uint8_t hello[] = {'h', 'e', 'l', 'l', 'o'};
 	moq_frame frame = {
 		.payload = {.data = hello, .len = sizeof(hello)},
@@ -626,7 +737,7 @@ int main(int argc, char **argv)
 	/* Reading past a finished track delivers no frame. */
 	ok(moq_track_producer_finish(track), "track finish");
 	result ended = {0};
-	task = moq_track_consumer_read_frame(consumer, on_frame, &ended);
+	task = moq_ordered_track_consumer_read_frame(consumer, on_frame, &ended);
 	CHECK(await(&ended, "read_frame at end") == NULL);
 	moq_task_free(task);
 
@@ -654,7 +765,7 @@ int main(int argc, char **argv)
 	moq_session_cancel(served, 0);
 	moq_server_cancel(server);
 
-	moq_track_consumer_free(consumer);
+	moq_ordered_track_consumer_free(consumer);
 	moq_broadcast_consumer_free(remote);
 	moq_following_free(following);
 	moq_origin_consumer_free(remote_origin);
@@ -671,10 +782,9 @@ int main(int argc, char **argv)
 	/* A first dial that fails ends the connect with its error rather than retrying; the server
      * is gone, so the dial fails. */
 	moq_client_config retry_config = moq_client_config_default();
-	retry_config.timeout.has_value = true;
-	retry_config.timeout.value = 100000000; /* 100ms */
-	retry_config.websocket.enabled.has_value = true;
-	retry_config.websocket.enabled.value = false;
+	retry_config.timeout.tag = MOQ_BOUND_DURATION;
+	retry_config.timeout.duration.value = 100000000; /* 100ms */
+	retry_config.websocket.tag = MOQ_WEB_SOCKET_CONFIG_DISABLED;
 	moq_client *retrying = NULL;
 	ok(moq_client_new(&retry_config, &retrying), "client new");
 	result dialing = {0};
@@ -687,6 +797,18 @@ int main(int argc, char **argv)
 	CHECK(dialing.error);
 	CHECK(dialing.error->tag == MOQ_ERROR_CONNECT);
 	moq_error_free(dialing.error);
+
+	/* No transport dials this scheme, so the error says not to dial again. */
+	result undialable = {0};
+	task = moq_client_connect(retrying, "gopher://127.0.0.1:1", on_session, &undialable);
+	if (!pump(&undialable.done, 5000)) {
+		fprintf(stderr, "undialable connect timed out\n");
+		abort();
+	}
+	moq_task_free(task);
+	CHECK(undialable.error);
+	CHECK(undialable.error->tag == MOQ_ERROR_REFUSED);
+	moq_error_free(undialable.error);
 	moq_client_free(retrying);
 
 	/* A read whose frame arrives just before shutdown has its callback in flight, so it may run
@@ -701,10 +823,10 @@ int main(int argc, char **argv)
 	moq_route_free(late_route);
 	moq_track_producer *late_track = NULL;
 	ok(moq_broadcast_producer_publish_track(late_broadcast, "data", &info, &late_track), "late track");
-	moq_track_consumer *late = NULL;
-	ok(moq_track_producer_consume(late_track, NULL, &late), "late consume");
+	moq_ordered_track_consumer *late = NULL;
+	ok(moq_track_producer_consume_ordered(late_track, NULL, &late), "late consume ordered");
 	result in_flight = {0};
-	task = moq_track_consumer_read_frame(late, on_late, &in_flight);
+	task = moq_ordered_track_consumer_read_frame(late, on_late, &in_flight);
 	ok(moq_track_producer_write_frame(late_track, &frame), "late write");
 
 	/* Stop the runtime and the dispatcher before the process tears down. */
@@ -719,7 +841,7 @@ int main(int argc, char **argv)
 		moq_frame_free(in_flight.value);
 	}
 	moq_task_free(task);
-	moq_track_consumer_free(late);
+	moq_ordered_track_consumer_free(late);
 	moq_track_producer_free(late_track);
 	moq_broadcast_producer_free(late_broadcast);
 	moq_origin_producer_free(late_origin);

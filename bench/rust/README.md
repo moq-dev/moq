@@ -30,11 +30,10 @@ bench` alone runs each benchmark once, as a check.
 
 ## H.264 software codecs
 
-`moq-video`'s `h264` target compares `kodecs-h264` and `openh264` through the inline
-codecs. Each call opens a codec, processes 30 frames and flushes it. Throughput
-counts output frames. Setup checks both decoders agree byte for byte on moving
-Constrained Baseline clips at 360p, 720p and 1080p and a 720p High profile clip
-with CABAC and B-frames. Encoding uses the same moving I420 input for both
+`moq-video`'s `h264` target decodes through `kodecs-h264` and compares its encoder
+with `openh264`, through the inline codecs. Each call opens a codec, processes 30 frames and flushes it. Throughput
+counts output frames. The decode clips are moving Constrained Baseline at 360p, 720p
+and 1080p, and 720p High profile with CABAC and B-frames. Encoding uses the same moving I420 input for both
 backends with frame drops disabled. At 30 fps the Rust encoder requests one,
 one and two threads respectively, and at 1080p60 it requests four, subject to
 available parallelism. Setup decodes each encoder's output to check all 30 frames.
@@ -73,7 +72,7 @@ Run the same session scenarios through relay admission, auth, cluster routing,
 and stats over the in-memory transport:
 
 ```bash
-nix develop --command just bench -- -p moq-relay --features test-support --bench session
+nix develop --command just bench -- -p moq-relay --features _test --bench session
 ```
 
 The relay and model targets share shapes and complete-payload assertions, and
@@ -162,7 +161,7 @@ A relay crashing under a fleet of reconnecting clients runs on the same simulato
 the relay and every client on its own host:
 
 ```bash
-nix develop --command just bench -- -p moq-relay --features test-support --bench relay_reconnect_burst
+nix develop --command just bench -- -p moq-relay --features _test --bench relay_reconnect_burst
 ```
 
 Each client publishes a broadcast over a 1 Mbit/s access link whose bottleneck queue
@@ -194,7 +193,7 @@ Relays serve on simulated QUIC hosts the same way, each call one seeded run whos
 links queue until they drop rather than losing packets at random:
 
 ```bash
-nix develop --command just bench -- -p moq-relay --features test-support --bench relay_sim
+nix develop --command just bench -- -p moq-relay --features _test --bench relay_sim
 ```
 
 `slow_viewer_isolation` sweeps viewers (8, 32, 64) by the share on a bufferbloated link
@@ -239,7 +238,7 @@ seed, `KIO_SIM_SEED` or the first default, since queueing alone draws nothing fr
 returns the relays' state, so `retained_bytes` reads what they hold once the run ends. It runs
 weekly in its own leg on x86-64, timing its head alone, since a paired run of calls this long
 outgrows the hour. It stays out of the nightly instruction count for the same reason; count it
-locally with `nix run .#swole -- sim -- -p moq-relay --features test-support --bench relay_sim`.
+locally with `nix run .#swole -- sim -- -p moq-relay --features _test --bench relay_sim`.
 
 ## Gateways
 

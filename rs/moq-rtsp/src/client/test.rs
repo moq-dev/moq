@@ -72,7 +72,7 @@ fn pull(
 	let (broadcast, catalog) = broadcast();
 	let pull = tokio::spawn({
 		let (broadcast, catalog) = (broadcast.clone(), catalog.clone());
-		async move { client.pull(&broadcast, &catalog).await }
+		async move { client.pull(&broadcast, &catalog).await.map(|(end, _)| end) }
 	});
 	(broadcast, catalog, pull)
 }
@@ -225,7 +225,7 @@ impl Case {
 		let client = client(server.url()).waiting(self.wait);
 		let pull = tokio::spawn({
 			let (broadcast, catalog) = (broadcast.clone(), catalog.clone());
-			async move { client.pull_finished(&broadcast, &catalog).await }
+			async move { client.pull(&broadcast, &catalog).await }
 		});
 
 		let mut session = within("PLAY", server.accept(self.rtptime)).await;
@@ -889,8 +889,8 @@ async fn two_sessions_restart_together_on_a_jump() {
 				let sd_catalog = catalog.clone();
 				let hd_catalog = catalog.clone();
 				let (end, finished) = {
-					let mut sd_pull = std::pin::pin!(sd_client.pull_finished(broadcast, &sd_catalog));
-					let mut hd_pull = std::pin::pin!(hd_client.pull_finished(broadcast, &hd_catalog));
+					let mut sd_pull = std::pin::pin!(sd_client.pull(broadcast, &sd_catalog));
+					let mut hd_pull = std::pin::pin!(hd_client.pull(broadcast, &hd_catalog));
 					let selected = tokio::select! {
 						end = &mut sd_pull => end.unwrap(),
 						end = &mut hd_pull => end.unwrap(),
@@ -941,6 +941,23 @@ async fn two_sessions_restart_together_on_a_jump() {
 	assert_ne!(identities[1], identities[0], "the restart mints a fresh identity");
 }
 
+#[test]
+fn client_debug_omits_credentials_even_in_embedded_urls() {
+	for (url, expected) in [
+		(
+			"rtsp://u:pw@[::1]:8554/live?token=a,https://secret/k#hidden",
+			"rtsp://[::1]:8554",
+		),
+		("rtsp://cam/a,foo,rtsp://user:pass@cam/b", "rtsp://cam"),
+		("rtsp://cam/a;rtsp://user:pass@cam/b#hidden", "rtsp://cam"),
+		("rtsp://cam/user=admin&password=secret&channel=1", "rtsp://cam"),
+		("rtsp://cam/proxy/rtsp%3A%2F%2Fuser%3Apass%40cam%2Fb", "rtsp://cam"),
+	] {
+		let client = client(url.parse().unwrap());
+		assert_eq!(format!("{client:?}"), format!("Client {{ url: {expected:?}, .. }}"));
+	}
+}
+
 /// Credentials come out of the URL, never reach a log, and still authenticate.
 #[tokio::test]
 #[tracing_test::traced_test]
@@ -950,6 +967,8 @@ async fn credentials_ride_the_userinfo() {
 	let mut url = server.url();
 	url.set_username("admin").unwrap();
 	url.set_password(Some("p%40ss%20word")).unwrap();
+	url.set_path("/live,foo,rtsp://nested:private@cam/b");
+	url.set_query(Some("token=secret,https://hidden/k"));
 
 	let client = client(url);
 	let debug = format!("{client:?}");
@@ -962,6 +981,7 @@ async fn credentials_ride_the_userinfo() {
 	assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
 	assert!(logs_contain("RTSP session playing"));
 	assert!(!logs_contain("p@ss") && !logs_contain("p%40ss"));
+	assert!(!logs_contain("private") && !logs_contain("secret") && !logs_contain("hidden"));
 }
 
 /// A camera that keeps the session up but stops sending media ends the pull, so a caller
@@ -1133,7 +1153,8 @@ async fn two_sessions_sharing_a_catalog_each_land_at_capture() {
 	a.close().await;
 	b.close().await;
 	for pull in pulls {
-		assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
+		let (end, _) = within("the pull", pull).await.unwrap().unwrap();
+		assert_eq!(end, End::Closed);
 	}
 
 	let mut walls = Vec::new();
@@ -1175,7 +1196,10 @@ async fn describe_error(response: impl AsRef<[u8]>) -> String {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let url = format!("rtsp://{}/live?token=s3cret", listener.local_addr().unwrap());
+	let url = format!(
+		"rtsp://{}/user:private@cam/live?token=s3cret",
+		listener.local_addr().unwrap()
+	);
 	let (_broadcast, _catalog, pull) = pull(client(url.parse().unwrap()));
 	let (mut socket, _) = within("the dial", listener.accept()).await.unwrap();
 	// The client sends nothing past the DESCRIBE until it is answered.
@@ -1189,13 +1213,16 @@ async fn describe_error(response: impl AsRef<[u8]>) -> String {
 }
 
 #[tokio::test]
-async fn an_error_never_shows_a_query() {
+async fn an_error_never_shows_a_camera_path_or_query() {
 	kio::clock::host_time(); // real sockets
 	// retina quotes the URL it dialed.
 	let err =
 		describe_error("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\r\n").await;
-	assert!(err.contains("/live has unexpected content type text/html"), "{err}");
-	assert!(!err.contains("s3cret"), "{err}");
+	assert!(err.contains("rtsp://127.0.0.1:"), "{err}");
+	assert!(err.contains(" has unexpected content type text/html"), "{err}");
+	for leak in ["private", "/live", "s3cret"] {
+		assert!(!err.contains(leak), "{err}");
+	}
 
 	// retina dumps the bytes of a message cut short, `?token=s3cret` starting its second row.
 	let err = describe_error("RTSP/1.0 200 OK\r\nContent-Base: rtsp://cam/live/aa?token=s3cret").await;

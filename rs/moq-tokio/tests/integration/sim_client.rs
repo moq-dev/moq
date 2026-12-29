@@ -63,7 +63,7 @@ fn transports() {
 				.await
 				.unwrap_or_else(|_| panic!("{scheme} seed {seed}: the track never finished"));
 				assert_eq!(groups, (0..GROUPS).collect::<Vec<_>>(), "{scheme} seed {seed}");
-				assert_eq!(connection.transport(), Some(transport), "{scheme} seed {seed}");
+				assert_eq!(connection.live().unwrap().transport, transport, "{scheme} seed {seed}");
 			});
 		}
 	}
@@ -247,6 +247,30 @@ fn reconnect() {
 	});
 }
 
+/// A single-socket listener builds one embedder generator and observes all server-issued IDs.
+#[test]
+fn listener_uses_embedder_cid_generator() {
+	kio::clock::sim::run(async {
+		let network = Network::new(0);
+		let addr = server_addr(1);
+		let recorder = crate::cids::Recorder::default();
+		let mut server = Server::with_cids(&network, addr, identity(), Some(recorder.cids())).await;
+		let (connection, _publisher) = publish(&network, &[addr], "moqt", &server.fingerprints.clone(), |_| {});
+		let _connection = kio::clock::timeout(TIMEOUT, connection)
+			.await
+			.expect("never connected")
+			.expect("dial failed");
+		let _session = kio::clock::timeout(TIMEOUT, server.sessions.recv())
+			.await
+			.expect("never connected")
+			.expect("server stopped");
+		let built = recorder.built();
+		assert_eq!(built.len(), 1);
+		assert_eq!((built[0].worker, &built[0].shard), (0, &None));
+		assert!(built[0].issued().len() >= 2, "server issued too few IDs");
+	});
+}
+
 /// A server accepting on a simulated host, relaying what its sessions publish
 struct Server {
 	addr: SocketAddr,
@@ -272,9 +296,19 @@ impl Server {
 	}
 
 	async fn with_identity(network: &Network, addr: SocketAddr, tls: moq_tokio::tls::Serve) -> Self {
+		Self::with_cids(network, addr, tls, None).await
+	}
+
+	async fn with_cids(
+		network: &Network,
+		addr: SocketAddr,
+		tls: moq_tokio::tls::Serve,
+		cids: Option<moq_tokio::quic::Cids>,
+	) -> Self {
 		let mut config = moq_tokio::server::Config::default();
 		config.listen.bind = Some(moq_tokio::listen::Bind::Addr(addr));
 		config.tls = Some(tls);
+		config.listen.cids = cids;
 		config.sim = Some(network.host(addr.ip()));
 		let mut listener = config.init().expect("init server").listen().await.expect("listen");
 		assert_eq!(listener.local_addr().expect("bound"), addr);
@@ -448,7 +482,7 @@ fn lossy_link() -> Link {
 }
 
 /// How long each session on a bouncing fleet lives before its server sends the GOAWAY. Twice
-/// the 50ms healthy bar [`bounced_backoff`] sets, so every session counts as healthy.
+/// the 50ms healthy bar [`client`] takes from [`bounced_backoff`], so every session counts as healthy.
 const LIFE: Duration = Duration::from_millis(100);
 
 /// Send every session `server` accepts the GOAWAY `uri(n)` once it has lived [`LIFE`], `n`
@@ -475,12 +509,10 @@ fn bounce(
 	}));
 }
 
-/// A backoff starting at 50ms that doubles up to `max`, giving up after `timeout`, and that
-/// counts a session as healthy once it outlives the initial delay.
+/// A backoff starting at 50ms that doubles up to `max`, giving up after `timeout`.
 fn bounced_backoff(max: Duration, timeout: Option<Duration>) -> moq_tokio::Backoff {
 	let mut backoff = moq_tokio::Backoff::default();
 	backoff.initial = Some((Duration::from_millis(50)).into());
-	backoff.healthy = Some((Duration::from_millis(50)).into());
 	backoff.multiplier = 2;
 	backoff.max = Some((max).into());
 	backoff.timeout = Some((timeout).into());
@@ -532,13 +564,15 @@ fn server_url(server: SocketAddr) -> url::Url {
 	format!("moqt://{server}/").parse().unwrap()
 }
 
-/// A client on `host` following GOAWAYs under `backoff`.
+/// A client on `host` following GOAWAYs under `backoff`, which counts a session as healthy once it
+/// outlives the initial delay `backoff` sets.
 fn client(network: &Network, host: IpAddr, fingerprints: &[String], backoff: moq_tokio::Backoff) -> moq_tokio::Client {
 	let mut connect = moq_tokio::connect::Config::default();
 	connect.bind = Some(SocketAddr::new(host, 4433));
 	connect.tls.fingerprint = fingerprints.to_vec();
-	connect.backoff = backoff;
 	let mut config = moq_tokio::client::Config::default();
+	config.healthy = backoff.initial.map(Into::into);
+	connect.backoff = backoff;
 	config.connect = connect;
 	config.sim = Some(moq_tokio::client::Sim::Host(network.host(host)));
 	config.init().expect("init client")

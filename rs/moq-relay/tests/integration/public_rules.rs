@@ -37,7 +37,7 @@ async fn spawn_relay(auth: auth::Config) -> (u16, tokio::task::JoinHandle<()>) {
 	let cluster = crate::spawn_cluster(cluster::Options::default());
 
 	let mut web_config = web::Config::default();
-	web_config.ws = true;
+	web_config.ws = Some(true);
 	web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
 	let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
 		.build()
@@ -211,7 +211,7 @@ async fn http_routes_follow_the_anon_rules() {
 #[tokio::test]
 async fn auth_server_public_rules_are_rooted_at_slash() {
 	let dir = tempfile::tempdir().expect("tempdir");
-	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).expect("generate key");
+	let key = moq_auth::SigningKey::generate(moq_auth::Algorithm::HS256, None).expect("generate key");
 	let key_path = dir.path().join("key.jwk");
 	key.to_file(&key_path).expect("write key");
 
@@ -249,7 +249,7 @@ async fn a_client_ca_needs_an_auth_server() {
 		let mut config = moq_relay::Config::default();
 		config.auth = anon();
 		match web {
-			false => config.listen.tls.root = vec!["ca.pem".into()],
+			false => config.listen.config.tls.root = vec!["ca.pem".into()],
 			true => config.web.https.root = vec!["ca.pem".into()],
 		}
 		let error = match moq_relay::Relay::load(config).await {
@@ -267,8 +267,8 @@ async fn a_client_ca_needs_an_auth_server() {
 async fn a_client_ca_needs_a_verifying_listener() {
 	let mut config = moq_relay::Config::default();
 	config.auth.url = Some("http://127.0.0.1:4440/".parse().expect("parse url"));
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
-	config.listen.tls.root = vec!["ca.pem".into()];
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
+	config.listen.config.tls.root = vec!["ca.pem".into()];
 	let error = match moq_relay::Relay::load(config).await {
 		Ok(_) => panic!("a stream-only relay accepted a client CA"),
 		Err(error) => error.to_string(),
@@ -282,7 +282,7 @@ async fn a_client_ca_needs_a_verifying_listener() {
 #[tokio::test]
 async fn an_issued_root_with_an_escaped_separator_is_dialable() {
 	let dir = tempfile::tempdir().expect("tempdir");
-	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).expect("generate key");
+	let key = moq_auth::SigningKey::generate(moq_auth::Algorithm::HS256, None).expect("generate key");
 	let key_path = dir.path().join("key.jwk");
 	key.to_file(&key_path).expect("write key");
 

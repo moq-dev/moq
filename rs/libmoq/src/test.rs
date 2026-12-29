@@ -1238,6 +1238,54 @@ fn json_stream_publish_consume() {
 	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_origin_close(origin), 0);
 }
+
+/// C keeps its one-push-per-callback contract, including a late join at a multi-record header.
+#[test]
+fn json_window_checkpoint_callbacks() {
+	let origin = id(moq_origin_create());
+	let path = b"json-window";
+	let broadcast = publish_broadcast(origin, path);
+	let name = b"events";
+	let track = publish_named_track(broadcast, name);
+	let group = id(track_group(track, br#"{"offset":7,"records":[10,20]}"#, micros(100)));
+	let push = br#"{"push":30}"#;
+	assert_eq!(
+		unsafe { moq_publish_group_frame(group, push.as_ptr(), push.len(), &micros(200)) },
+		0
+	);
+	assert_eq!(moq_publish_group_finish(group), 0);
+	assert_eq!(moq_publish_track_finish(track), 0);
+
+	let consume = request_broadcast(origin, path);
+	let cb = Callback::new();
+	id(unsafe {
+		moq_consume_json_window(
+			consume,
+			name.as_ptr().cast(),
+			name.len(),
+			Some(channel_callback),
+			cb.ptr,
+		)
+	});
+	for (index, value, at) in [(7, b"10", 100), (8, b"20", 100), (9, b"30", 200)] {
+		let handle = id(cb.recv());
+		let mut event: moq_json_window_event = unsafe { std::mem::zeroed() };
+		assert_eq!(unsafe { moq_consume_json_window_event(handle, &mut event) }, 0);
+		assert_eq!(event.kind, moq_json_window_kind::MOQ_JSON_WINDOW_KIND_PUSH);
+		assert_eq!(event.start..event.end, index..index + 1);
+		assert_eq!(read_timestamp(event.timestamp), micros(at));
+		assert_eq!(
+			unsafe { std::slice::from_raw_parts(event.json.cast::<u8>(), event.json_len) },
+			value
+		);
+		assert_eq!(moq_consume_json_window_event_free(handle), 0);
+	}
+	assert_eq!(cb.recv_terminal(), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
 #[test]
 fn close_invalid_or_zero_ids() {
 	assert!(moq_origin_close(9999) < 0);

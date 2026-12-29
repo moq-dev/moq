@@ -748,6 +748,54 @@ async fn an_unreadable_object_is_not_read_per_key() {
 	}
 }
 
+/// An object of a finished recording that never decodes is no failure to ask past: the read reports
+/// its groups lost between the ones around it, then ends cleanly, on either object version.
+#[tokio::test(start_paused = true)]
+async fn a_malformed_object_reads_as_a_gap() {
+	for v3 in [false, true] {
+		let archive = Archive::new();
+		archive.track("video", 0, true).await;
+		for pair in [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9]] {
+			let entries = pair.map(|sequence| Entry {
+				end: Some(sequence * 1_000 + 1_000),
+				..timed(sequence, 0..3)
+			});
+			archive
+				.store_object("video", 0, entries.into(), v3.then(Vec::new))
+				.await;
+		}
+		archive
+			.raw("video/0000000000000004000-0000000000000000000", b"damaged")
+			.await;
+
+		let broadcast = broadcast::Info::new().produce();
+		let _served = open(&archive.store, &broadcast, Config::default().with_finished(true)).await;
+		let track = broadcast.consume().track("video").unwrap();
+		let all = Subscription::default().with_ranges([from(0).with_order(Order::Ascending)]);
+		let mut reader = track.subscribe(all).await.unwrap().ordered();
+		let (mut groups, mut lost) = (Vec::new(), Vec::new());
+		while let Some(item) = timeout(5 * REFRESH, reader.next_item())
+			.await
+			.expect("answered")
+			.unwrap()
+		{
+			match item {
+				track::Item::Group(group) => groups.push(group.start),
+				track::Item::Gap { range, .. } => {
+					assert!(!reader.is_skipped(range.clone()), "v3 {v3}: {range:?} was lost");
+					lost.push(range);
+				}
+				_ => unreachable!("ordered items are groups or gaps"),
+			}
+		}
+		assert_eq!(groups, [0, 1, 2, 3, 6, 7, 8, 9].map(|n| n * 1_000), "v3 {v3}");
+		assert!(
+			(lost.iter()).any(|range| range.contains(&4_000) && range.contains(&5_000)),
+			"v3 {v3}: {lost:?}"
+		);
+	}
+}
+
 /// A track whose newest object can't be read when a reader picks it ends that reader alone: the
 /// others keep reading, and a later reader gets the track once the store recovers.
 #[tokio::test(start_paused = true)]
@@ -1693,8 +1741,7 @@ async fn consumer_serves_v3_objects_and_keeps_media_listing_skip_free() {
 		.unwrap();
 	let cfg = crate::producer::Config::default()
 		.with_duration(Duration::from_secs(1))
-		.with_flush(Duration::from_secs(2))
-		.with_version(3);
+		.with_flush(Duration::from_secs(2));
 	let recording = tokio::spawn(crate::Producer::new(store.clone(), source.consume(), cfg).run());
 	while video.subscription().is_none() {
 		sleep(Duration::from_millis(1)).await;

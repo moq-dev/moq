@@ -20,6 +20,9 @@ const INTERSECTION_THRESHOLD = 0.01;
  */
 export type Visible = "never" | "always" | (string & {});
 
+/** What holds back video that is only hidden. @internal */
+export type Hidden = "tab" | "offscreen";
+
 /** Signals the renderer reads. */
 export type RendererInput = {
 	/** The canvas to draw into, or undefined to draw nothing. */
@@ -66,6 +69,16 @@ export class Renderer {
 	// The owner combines this with `paused` to drive the decoder's `enabled` input.
 	#visible = new Signal(false);
 
+	#hidden = new Signal<Hidden | undefined>(undefined);
+	/**
+	 * Why {@link RendererOutput.visible} holds video back: its tab is hidden, or the canvas is further
+	 * from the viewport than the configured distance. Undefined while visible, and where neither is the
+	 * cause: `"never"`, no canvas, or a canvas not measured yet.
+	 *
+	 * @internal Part of the player's state.
+	 */
+	readonly hidden: Getter<Hidden | undefined> = this.#hidden;
+
 	#video: Video.Renderer;
 
 	/** The derived outputs, read-only. */
@@ -94,8 +107,9 @@ export class Renderer {
 			frame: this.decoder.out.frame,
 			display: this.decoder.out.display,
 			presentation: new Derived(
-				[this.decoder.source.out.catalog, this.decoder.out.interlaced],
-				(catalog, interlaced) => ({ rotation: catalog?.rotation, flip: catalog?.flip, interlaced }),
+				[this.decoder.source.out.catalog, this.decoder.out.interlaced, this.decoder.still],
+				(catalog, interlaced, still) =>
+					still ? {} : { rotation: catalog?.rotation, flip: catalog?.flip, interlaced },
 			),
 			backend: this.in.backend,
 		});
@@ -158,13 +172,17 @@ export class Renderer {
 		// Without a place in the viewport, only the tab's visibility applies, and a worker has no tab.
 		const offscreen = typeof OffscreenCanvas !== "undefined" && canvas instanceof OffscreenCanvas;
 		const page = typeof document === "undefined" ? undefined : document;
-		let intersecting = offscreen;
+		let intersecting: boolean | undefined = offscreen ? true : undefined;
 		const update = () => {
-			this.#visible.set(intersecting && !page?.hidden);
+			this.#visible.set(intersecting === true && !page?.hidden);
+			this.#hidden.set(page?.hidden ? "tab" : intersecting === false ? "offscreen" : undefined);
 		};
 		update();
 		if (page) effect.event(page, "visibilitychange", update);
-		effect.cleanup(() => this.#visible.set(false));
+		effect.cleanup(() => {
+			this.#visible.set(false);
+			this.#hidden.set(undefined);
+		});
 		if (offscreen) return;
 
 		const callback = (entries: IntersectionObserverEntry[]) => {

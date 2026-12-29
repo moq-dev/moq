@@ -25,7 +25,7 @@ stream key, make a decision, and `accept` or `reject` it. This mirrors
 policy live in your loop.
 
 ```rust
-let mut server = moq_rtmp::Server::bind("0.0.0.0:1935".parse()?).await?;
+let mut server = moq_rtmp::Server::bind("0.0.0.0:1935".parse()?, Default::default()).await?;
 let consumer = origin.consume(); // players are served out of this
 loop {
     let request = server.accept().await;
@@ -58,8 +58,8 @@ loop {
 
 Two ways to serve `rtmps://`:
 
-- **Let the gateway terminate TLS.** Call `Server::with_tls` with
-  `Tls::Optional` and a `rustls::ServerConfig`, and the listener serves RTMPS
+- **Let the gateway terminate TLS.** Set `Config::tls` to
+  `Tls::Optional` with a `rustls::ServerConfig`, and the listener serves RTMPS
   alongside plaintext RTMP on the same port: a client that opens with a TLS
   ClientHello is TLS-terminated, any other is served as plaintext. Build the
   config from a `moq_tokio::tls::Listen` instance (RTMPS has no ALPN), or supply
@@ -72,9 +72,9 @@ Two ways to serve `rtmps://`:
   tls.generate = vec!["your-domain.com".to_string()]; // or set tls.cert / tls.key
   let server_config = tls.server_config(vec![])?; // RTMPS has no ALPN
 
-  let server = moq_rtmp::Server::bind("0.0.0.0:1935".parse()?)
-      .await?
-      .with_tls(moq_rtmp::Tls::Required(server_config)); // or Tls::Optional: rtmp:// too
+  let mut config = moq_rtmp::Config::default();
+  config.tls = moq_rtmp::Tls::Required(server_config); // or Tls::Optional: rtmp:// too
+  let server = moq_rtmp::Server::bind("0.0.0.0:1935".parse()?, config).await?;
   ```
 
 - **Bring your own transport.** Accept the connection and complete the TLS
@@ -118,25 +118,28 @@ let dial = async {
         .await
         .map_err(|_| moq_rtmp::Error::Session("the remote did not accept in time".into()))?
 };
-publish.forward(moq_rtmp::Import::new(&origin, path), dial).await?;
+publish
+    .forward(moq_rtmp::Import::new(&origin, path), dial, moq_rtmp::Isolation::Coupled)
+    .await
+    .joined()?;
 ```
 
 `Client::connect` only sets up the transport; the remote is first spoken to by `forward`,
 `publish`, or `pull`. To have a destination ready ahead of its source, call `forward` early
 and hold the `Forward`, reading and flushing it so the remote's pings are answered.
 
-Either side ending ends both: the remote failing or closing drops the client,
-and the client unpublishing or disconnecting does the same at the remote. The
+The remote failing or closing drops the client, and the client unpublishing or
+disconnecting does the same at the remote. `Isolation::Coupled` also ends the remote
+when the local broadcast fails. The
 client runs at the remote's pace, as it would dialing the remote directly, and
 nothing is transcoded, so the remote must take the client's codecs and framing.
 
 To keep the remote running when the local broadcast fails (a refused path, a timestamp
-restart), pass `Isolation::ProtectRemote` to `Publish::forward_with`, which reports how
-each leg ended:
+restart), pass `Isolation::ProtectRemote` and read how each leg ended:
 
 ```rust
 let ended = publish
-    .forward_with(moq_rtmp::Import::new(&origin, path), dial, moq_rtmp::Isolation::ProtectRemote)
+    .forward(moq_rtmp::Import::new(&origin, path), dial, moq_rtmp::Isolation::ProtectRemote)
     .await;
 if let Err(err) = &ended.local {
     tracing::warn!(%err, "the broadcast failed");

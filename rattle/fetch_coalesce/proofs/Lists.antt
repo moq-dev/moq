@@ -1,0 +1,131 @@
+-- Lists whose elements come at the end and go from anywhere.
+
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.fetch_coalesce.specs.Lanes use Among, Apart, Away, Each, HasLane, IsAway, IsBelow, IsClear
+from Rattle.fetch_coalesce.types use lanes-Lane as Lane
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], drop, length, take, ℕ, inl, inr, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌
+
+pub past-first : {A : Type 0} (index : ℕ) (first : A) (rest : List A)
+    → drop (suc index + 1) (first ∷ rest) ≡ drop (index + 1) rest
+past-first index first rest = ap (λ at. drop at (first ∷ rest)) {x = suc index + 1} {y = suc (index + 1)} omega
+
+mod _ {A : Type 0} (P : A → Type 0) where
+  pub each-without : (index : ℕ) (list : List A) → Each P list → Each P (take index list ++ drop (index + 1) list)
+  each-without index [] each = grind
+  each-without zero (first ∷ rest) each = each.1
+  each-without (suc index) (first ∷ rest) each = 
+      (each.0,
+       subst⁻¹ (λ tail. Each P (take index rest ++ tail)) (past-first index first rest) (each-without index rest each.1))
+
+  pub each-at : (index : ℕ) (list : List A) (it : A) → Each P list → HasAt list index it → P it
+  each-at index [] it each is = absurd (grind only is)
+  each-at zero (first ∷ rest) it each is = subst P {x = first} {y = it} (grind only is) each.0
+  each-at (suc index) (first ∷ rest) it each is = each-at index rest it each.1 is
+
+  pub each-more : (list : List A) (it : A) → Each P list → P it → Each P (list ++ [ it ])
+  each-more [] it each new = (new, tt)
+  each-more (first ∷ rest) it each new = (each.0, each-more rest it each.1 new)
+
+pub each-map : {A : Type 0} (P Q : A → Type 0) → ((it : A) → P it → Q it) → (list : List A) → Each P list → Each Q list
+each-map P Q step [] each = tt
+each-map P Q step (first ∷ rest) each = (step first each.0, each-map P Q step rest each.1)
+
+pub each-map2 : {A : Type 0} (P Q R : A → Type 0) → ((it : A) → P it → Q it → R it) → (list : List A) → Each P list
+    → Each Q list → Each R list
+each-map2 P Q R step [] one two = tt
+each-map2 P Q R step (first ∷ rest) one two =
+    (step first one.0 two.0, each-map2 P Q R step rest one.1 two.1)
+
+pub turn : (one other : Lane) → Away one other → Away other one
+turn one other away = grind
+
+pub apart-without : (index : ℕ) (lanes : List Lane) → Apart lanes → Apart (take index lanes ++ drop (index + 1) lanes)
+apart-without index [] apart = grind
+apart-without zero (first ∷ rest) apart = apart.1
+apart-without (suc index) (first ∷ rest) apart =
+    subst⁻¹ (λ tail. Apart (first ∷ (take index rest ++ tail))) (past-first index first rest)
+      (each-without (Away first) index rest apart.0, apart-without index rest apart.1)
+
+pub away-at : (index : ℕ) (lanes : List Lane) (it : Lane) → Apart lanes → HasAt lanes index it
+    → Each (Away it) (take index lanes ++ drop (index + 1) lanes)
+away-at index [] it apart is = absurd (grind only is)
+away-at zero (first ∷ rest) it apart is = subst (λ at. Each (Away at) rest) {x = first} {y = it} (grind only is) apart.0
+away-at (suc index) (first ∷ rest) it apart is =
+    subst⁻¹ (λ tail. Each (Away it) (first ∷ (take index rest ++ tail))) (past-first index first rest)
+      (turn first it (each-at (Away first) index rest it apart.0 is), away-at index rest it apart.1 is)
+
+pub apart-more : (lanes : List Lane) (it : Lane) → Apart lanes → Each (Away it) lanes → Apart (lanes ++ [ it ])
+apart-more [] it apart away = (tt, tt)
+apart-more (first ∷ rest) it apart away =
+    (each-more (Away first) rest it apart.0 (turn it first away.0), apart-more rest it apart.1 away.1)
+
+pub longer : {A : Type 0} (list : List A) (it : A) → length (list ++ [ it ]) ≡ length list + 1
+longer [] it = refl
+longer (first ∷ rest) it = let more = longer rest it in omega
+
+mod _ {A : Type 0} (P : A → Type 0) where
+  pub among-more : (list : List A) (it : A) → Among P list → Among P (list ++ [ it ])
+  among-more [] it none = absurd none
+  among-more (first ∷ rest) it (inl is) = inl is
+  among-more (first ∷ rest) it (inr is) = inr (among-more rest it is)
+
+  pub among-last : (list : List A) (it : A) → P it → Among P (list ++ [ it ])
+  among-last [] it is = inl is
+  among-last (first ∷ rest) it is = inr (among-last rest it is)
+
+  pub each-front : (list : List A) (it : A) → Each P (list ++ [ it ]) → Each P list × P it
+  each-front [] it each = (tt, each.0)
+  each-front (first ∷ rest) it each = let more = each-front rest it each.1 in ((each.0, more.0), more.1)
+
+-- What isn't the element that goes stays.
+pub among-without : {A : Type 0} (P : A → Type 0) (index : ℕ) (list : List A) (it : A) → HasAt list index it → (P it → ⊥)
+    → Among P list → Among P (take index list ++ drop (index + 1) list)
+among-without P index [] it is other none = absurd none
+among-without P zero (first ∷ rest) it is other (inl first-is) = absurd (other (subst P (grind only is) first-is))
+among-without P zero (first ∷ rest) it is other (inr there) = there
+among-without {A = A} P (suc index) (first ∷ rest) it is other there =
+    subst⁻¹ (λ tail. Among P (first ∷ (take index rest ++ tail))) (past-first index first rest)
+      (by there (among-without P index rest it is other))
+  where
+    by : Among P (first ∷ rest) → (Among P rest → Among P (take index rest ++ drop (index + 1) rest))
+        → Among P (first ∷ (take index rest ++ drop (index + 1) rest))
+    by (inl first-is) more = inl first-is
+    by (inr there) more = inr (more there)
+
+-- What an iterator over a list has left, at an index.
+pub at-drop : {A : Type 0} (index : ℕ) (all rest : List A) (it : A) → it ∷ rest ≡ drop index all
+    → HasAt all index it × (rest ≡ drop (index + 1) all)
+at-drop index [] rest it is = absurd (grind only is)
+at-drop zero (first ∷ more) rest it is = (grind only is, grind only is)
+at-drop (suc index) (first ∷ more) rest it is =
+    let found = at-drop index more rest it is in (found.0, found.1 ∙ sym (past-first index first more))
+
+pub popped : {A : Type 0} (list : List A) (it : A) → HasAt list (length list - 1) it
+    → list ≡ take (length list - 1) list ++ [ it ]
+popped {A = A} list it is = by list (length list) refl is
+  where
+    by : (list : List A) (size : ℕ) → length list ≡ size → HasAt list (size - 1) it → list ≡ take (size - 1) list ++ [ it ]
+    by [] size same is = absurd (grind only is)
+    by (first ∷ rest) zero same is = absurd (omega only same)
+    by (first ∷ rest) (suc zero) same is = grind only (same, is)
+    by (first ∷ rest) (suc (suc size)) same is =
+        subst⁻¹ (λ at. first ∷ rest ≡ take at (first ∷ rest) ++ [ it ]) {x = suc (suc size) - 1} {y = suc size} omega
+          (ap (λ tail. first ∷ tail)
+            (subst (λ at. rest ≡ take at rest ++ [ it ]) {x = suc size - 1} {y = size} omega
+              (by rest (suc size) (omega only same)
+                (subst (λ at. HasAt (first ∷ rest) at it) {x = suc (suc size) - 1} {y = suc (suc size - 1)} omega is))))
+
+pub opened : (ids at end : ℕ) (lanes : List Lane) → Each (IsBelow ids) lanes
+    → Each (IsClear at end) lanes ⊎ (end ≤ at) → Each (IsAway ids at end) lanes
+opened ids at end lanes fresh (inl gap) =
+    each-map2 (IsBelow ids) (IsClear at end) (IsAway ids at end) (λ other below clear. grind) lanes fresh gap
+opened ids at end lanes fresh (inr none) = each-map (IsBelow ids) (IsAway ids at end) (λ other below. grind) lanes fresh
+
+pub changed : (id was at end less : ℕ) (lanes : List Lane) → less ≤ end
+    → (was ≤ at) ⊎ Each (IsClear at was) lanes → Each (IsAway id was end) lanes → Each (IsAway id at less) lanes
+changed id was at end less lanes is (inl above) away =
+    each-map (IsAway id was end) (IsAway id at less) (λ other apart. grind) lanes away
+changed id was at end less lanes is (inr gap) away =
+    each-map2 (IsAway id was end) (IsClear at was) (IsAway id at less) (λ other apart clear. grind) lanes away gap

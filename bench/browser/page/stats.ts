@@ -119,7 +119,7 @@ async function setup(config: Sampling): Promise<void> {
 			url: config.mode === "pooled" ? url(0) : url(index),
 			share: shared ? undefined : false,
 			// Any WebSocket option forces a private loop, so pooled shapes take the defaults.
-			websocket: config.mode === "private" || config.mode === "receive" ? { enabled: false } : undefined,
+			websocket: config.mode === "private" || config.mode === "receive" ? false : undefined,
 		});
 		handles.push(connection);
 		cleanup.push(() => connection.close());
@@ -157,7 +157,7 @@ async function receive(config: Sampling): Promise<void> {
 	const publisher = await Moq.Connection.connect({
 		url: new URL(config.url),
 		publish: publishing.consume(),
-		websocket: { enabled: false },
+		websocket: false,
 	});
 	let frame = 0;
 	const timer = setInterval(() => {

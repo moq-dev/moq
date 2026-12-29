@@ -8,7 +8,7 @@ export function publish(origin: Moq.Origin.Producer) {
 	if (!track) throw new Error("the chat track already exists");
 
 	const encoder = new TextEncoder();
-	const now = Moq.Time.Timestamp.now();
+	const now = Moq.Time.Timestamp.fromInstant(Moq.Clock.now());
 	const group = track.appendGroup({ payload: encoder.encode("Hello"), timestamp: now });
 	group.writeFrame({ payload: encoder.encode("MoQ!"), timestamp: now });
 	// Both frames share a timestamp. With another group, pass its start here instead.

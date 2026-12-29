@@ -42,3 +42,50 @@ test("audio-only sampling holds probe demand until its final RTT sample", async 
 		installed.close();
 	}
 });
+
+test("the final sample reads corrections counted since the last one, across a rendition switch", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const empty = new Signal(undefined);
+	const counted = (n: number) => ({
+		underruns: n,
+		skips: n,
+		trimmed: Duration.millis(n),
+		accelerated: Duration.millis(n),
+	});
+	const stats = new Signal(counted(1));
+	const track = new Signal("high");
+	const watch = {
+		connection: { probe: empty },
+		audio: {
+			out: { stalled: new Signal(false), context: empty, root: empty, timestamp: empty, stats },
+			source: { out: { config: empty, track } },
+		},
+		video: { source: { out: { track: empty } } },
+		renderer: { painted: empty },
+		sync: { out: { delay: new Signal(Duration.ZERO), jitter: empty }, now: () => undefined },
+		broadcast: { out: { catalog: empty } },
+	} as unknown as MoqWatch;
+	const measurement = probe(watch);
+	try {
+		await clock.advance(Duration.millis(250));
+		// Counted between the switch and the new rendition's first sample.
+		track.set("low");
+		stats.set(counted(4));
+		await measurement.finish();
+		const corrections = measurement
+			.drain()
+			.map(({ playerUnderruns, playerSkips, trimmed, accelerated }) => [
+				playerUnderruns,
+				playerSkips,
+				trimmed,
+				accelerated,
+			]);
+		expect(corrections).toEqual([
+			[1, 1, 1, 1],
+			[4, 4, 4, 4],
+		]);
+	} finally {
+		installed.close();
+	}
+});

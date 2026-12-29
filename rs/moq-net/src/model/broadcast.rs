@@ -1635,6 +1635,26 @@ impl Consumer {
 		}
 	}
 
+	/// Ready once [`Self::datagrams_lookup`] would reach a local datagram track `name`, or a
+	/// local handler to ask for it, following an origin's front to its source. Stays pending on
+	/// a relayed broadcast (see [`Self::has_local_datagrams`]) and once the broadcast ends.
+	pub(crate) fn poll_local_datagrams(&self, name: &str, waiter: &kio::Waiter) -> Poll<()> {
+		let front = {
+			let state = ready!(self.state.poll(waiter, |state| {
+				let answers = state.datagram_handlers > 0 || state.datagrams.get(name).is_some();
+				match !state.closing && (state.datagram_front.is_some() || (!state.relayed && answers)) {
+					true => Poll::Ready(()),
+					false => Poll::Pending,
+				}
+			}));
+			state.datagram_front.clone()
+		};
+		match front {
+			Some(front) => ready!(front.poll_source(waiter)).poll_local_datagrams(name, waiter),
+			None => Poll::Ready(()),
+		}
+	}
+
 	/// Whether the source of this broadcast keeps a name's stream track and datagram track
 	/// apart: a local one, or a moq-lite 07 peer's. The others carry a name's two kinds on one
 	/// subscription, so a datagram beside a stream track of that name may be the same

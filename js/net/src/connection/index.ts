@@ -4,6 +4,6 @@
  * @module
  */
 export { type AcceptProps, accept } from "./accept.ts";
-export { type ConnectProps, connect } from "./connect.ts";
+export { connect } from "./connect.ts";
 export { Connection } from "./pool.ts";
 export type { Session } from "./session.ts";

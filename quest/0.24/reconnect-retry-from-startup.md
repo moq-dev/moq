@@ -4,11 +4,11 @@
 
 Expose `moq_net::Reconnect::with_retry_from_startup` through `moq-tokio` (`connect::Config` / `Client`), `moq-ffi` (active bindings: Python, C++, and C; Go/Swift/Kotlin are frozen per `AGENTS.md`), and `@moq/net` `Connection` (`Backoff.retryFromStartup`), keeping `Dials` single-owner per connection, so long-lived daemons and streaming clients can retry startup dial failures through the built-in reconnect loop instead of wrapping `connect` in outer backoff loops.
 
-Non-goals: allowing a single `Dials` queue to be re-claimed across multiple `Reconnect` policies (startup retry keeps one policy and one `Dials` queue alive across failed initial dials), replacing `once: bool` with `Mode` (covered by [Replace reconnect::Config.once with an explicit Mode enum](/quest/0.23/reconnect-mode-enum.md)), or changing the default fail-fast startup behavior (`retry_from_startup = false`).
+Non-goals: allowing a single `Dials` queue to be re-claimed across multiple `Reconnect` policies (startup retry keeps one policy and one `Dials` queue alive across failed initial dials), or changing the default fail-fast startup behavior (`retry_from_startup = false`).
 
 ## Plan
 
-Punted from `0.22.x` 2026-12-26 (maintainer-requested backlog prune), overriding the deferral rejected below. It lands in either order with [the `Mode` enum](/quest/0.23/reconnect-mode-enum.md), whose `Redial` keeps `Backoff`.
+Punted from `0.22.x` 2026-12-26 (maintainer-requested backlog prune), overriding the deferral rejected below.
 
 Decided 2026-12-25 (maintainer, `/quest-plan`):
 - ✅ Expose `retry_from_startup` across `moq-tokio`, `moq-ffi` (+ all retained bindings), and `@moq/net` in `0.22.x` while keeping `Dials` single-owner per connection, and split dynamic `Addrs` updates into their own quest (rejected: deferring to `0.23`'s `Mode` enum; loosening `Dials` single-owner semantics).
@@ -40,9 +40,3 @@ Implementation guidance:
   - Once released, `moq-dev/moq.pro`, `kixel-ai/kixel.ai`, and `moq-dev/obs` can delete their outer startup-reconnect loops and custom `Dials` recreation wrappers.
 
 Public API: additive (`retry_from_startup` on `moq-tokio`, additive setter on `moq-ffi` + active bindings during an additive phase or record field during a breaking phase, and `retryFromStartup?: boolean` on `@moq/net` `Connection` `Backoff`). Wire: none.
-
-## Related
-
-- [Replace reconnect::Config.once with an explicit Mode enum](/quest/0.23/reconnect-mode-enum.md) - folds `Backoff` (including `retry_from_startup`) under `Mode::Redial` in `0.23`
-- [Design moq-tokio Connection live-state monitoring and explicit redial](/quest/0.23/tokio-connection-monitor-live.md) - complementary `0.23` connection lifecycle controls
-- [Design @moq/net Connection lifecycle controls](/quest/0.23/js-app-api-redesign.md) - complementary `0.23` JS connection controls

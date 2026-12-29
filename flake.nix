@@ -306,22 +306,32 @@
             gzip
           ];
 
-        # Linters / formatters used by `just check` and `just fix`, which
-        # skip a module whose tools aren't on $PATH. CI sets CI_STRICT=1,
-        # which turns that skip into an error (see the tools map in
-        # sh/dispatch.sh), so this list plus rustDeps' nixfmt and that one have
-        # to stay in step.
-        lintDeps =
+        # Use Bun's native CLI and integrity hash without installing the workspace.
+        biome = import ./nix/biome-cli.nix {
+          inherit pkgs system;
+          bunLock = builtins.readFile ./bun.lock;
+        };
+        biome-cli = biome.package;
+
+        # Scoped Rust and JS checks share these linters. Workflow checks
+        # and Swift formatting need the full shell.
+        lintDeps = with pkgs; [
+          shellcheck
+          shfmt
+          taplo
+          rumdl
+          biome-cli
+          # The same version uv.lock pins.
+          ruff
+          nixfmt
+        ];
+
+        fullLintDeps =
           with pkgs;
-          [
-            shellcheck
-            shfmt
+          lintDeps
+          ++ [
             actionlint
             zizmor
-            taplo
-            rumdl
-            # Formats and lints every Python file; the same version uv.lock pins.
-            ruff
           ]
           # Apple's formatter, so `just swift check` checks formatting off macOS
           # too; the merge queue is what enforces it. cache.nixos.org stopped
@@ -761,10 +771,9 @@
           # fetches it.
           route-proof = import ./nix/route-proof.nix { inherit system; };
 
-          # Nightly `just rs verify` proves kio's log and moq-net's timestamp
-          # arithmetic with Verus. Its own toolchain
-          # pin (nix/verus.nix), so neither the dev shell nor `nix flake check`
-          # fetches it; Linux only, as Verus's release is.
+          # Nightly `just rs verify` uses Verus's own toolchain pin (nix/verus.nix)
+          # so neither the dev shell nor `nix flake check` fetches it.
+          # Linux only, as Verus's release is.
           verus = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
             let
               verus = pkgs.callPackage ./nix/verus.nix { inherit (pkgs) rust-bin; };
@@ -866,12 +875,12 @@
           base = mkDevShell { };
           rs = mkDevShell {
             rust = true;
-            packages = rustDeps ++ gstreamerDeps ++ [ snek ];
+            packages = rustDeps ++ gstreamerDeps ++ lintDeps ++ [ snek ];
             env.IN_MOQ_NARROW_SHELL = "rs";
           };
           js = mkDevShell {
             browser = true;
-            packages = jsDeps ++ [ snek ];
+            packages = jsDeps ++ lintDeps ++ [ snek ];
             env.IN_MOQ_NARROW_SHELL = "js";
           };
           ffi = mkDevShell {
@@ -892,7 +901,7 @@
               ++ draftsDeps
               ++ infraDeps
               ++ packagingDeps
-              ++ lintDeps
+              ++ fullLintDeps
               ++ [ snek ]
               # Installer tests use dash.
               ++ [ pkgs.dash ]
@@ -916,6 +925,20 @@
         # Which compiler cache those runs get is a workflow concern
         # (`.github/actions/rust-cache`); nothing here configures it.
         checks = {
+          # A compatible lockfile-only upgrade must use the resolved package version even when
+          # package.json keeps its ^2.6.12 range.
+          biome-lock-version =
+            let
+              fixture = biome.resolve ''
+                "@biomejs/biome": ["@biomejs/biome@2.6.13", "", {}, "sha512-Zml4dHVyZS1iaW9tZQ=="],
+                "@biomejs/cli-linux-x64": ["@biomejs/cli-linux-x64@2.6.13", "", {}, "sha512-Zml4dHVyZS1jbGk="],
+                "@biomejs/cli-linux-arm64": ["@biomejs/cli-linux-arm64@2.6.13", "", {}, "sha512-Zml4dHVyZS1jbGk="],
+                "@biomejs/cli-darwin-arm64": ["@biomejs/cli-darwin-arm64@2.6.13", "", {}, "sha512-Zml4dHVyZS1jbGk="],
+              '';
+            in
+            assert fixture.version == "2.6.13";
+            assert fixture.hash == "sha512-Zml4dHVyZS1jbGk=";
+            pkgs.runCommand "biome-lock-version" { } "touch $out";
           # The per-crate source filter keeps what moq-video embeds.
           package-source-assets = pkgs.runCommand "package-source-assets" { } ''
             test -f "${overlayPkgs.moq-cli.src}/rs/moq-video/src/frame/nv12_resize.ptx"

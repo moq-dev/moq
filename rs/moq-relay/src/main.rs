@@ -21,7 +21,7 @@ async fn main() -> anyhow::Result<()> {
 	// Extra routes and cloned handles go on the returned `Relay`; `run` keeps
 	// the listeners and workers.
 	let config = Config::load()?;
-	if config.handoff.supervise {
+	if config.handoff.supervise.unwrap_or_default() {
 		let code = supervise::supervise(&config.handoff).await?;
 		std::process::exit(code);
 	}

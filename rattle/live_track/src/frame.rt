@@ -1,0 +1,172 @@
+//! A frame, whose bytes lie in slabs.
+
+use slab_store::store::{SliceRef, StreamSlab};
+
+ghost { from Rattle.slab_store.specs use Accounts };
+
+/// The largest payload, compressed or not.
+pub const MAX_FRAME_BYTES: u32 = 32 * 1024 * 1024;
+/// The largest `ext` of a frame.
+pub const MAX_FRAME_EXT: u32 = 64 * 1024;
+/// What a frame counts for beside its bytes, so that empty ones have a limit too.
+pub const FRAME_COST: u32 = 128;
+/// The most pieces of a payload after its first. The largest one may come in chunks of 512 bytes.
+pub const MAX_PIECES: u32 = 65_536;
+/// What each of those counts for in its group's window.
+pub const PIECE_COST: u32 = 16;
+
+/// A frame's bytes, in as many pieces as it takes. They are one, unless a slab ends in the middle.
+#[derive(Drop)]
+pub struct Payload {
+    first: Option<SliceRef>,
+    rest: Vec<SliceRef>,
+    len: u32,
+    ghost front: { first ≡ None → rest ≡ [] },
+    ghost sized: { len ≡ specs.size (specs.of_option first ++ rest) },
+    ghost small: { len ≤ types.frame-MAX_FRAME_BYTES },
+    ghost few: { length rest ≤ types.frame-MAX_PIECES },
+}
+
+impl Payload {
+    pub fn new() -> Payload
+        ensures { specs.payload_pieces result ≡ [] }
+    {
+        Payload { first: None, rest: Vec::new(), len: 0 }
+    }
+
+    /// How many bytes there are.
+    #[inline]
+    pub fn len(&self) -> u32
+        ensures { (result ≡ self.now.len) × (result ≤ types.frame-MAX_FRAME_BYTES) }
+    {
+        self.len
+    }
+
+    /// Adds the bytes that come next. It gives them back if a frame can't be that large, or have that many pieces.
+    pub fn push(&mut self, piece: SliceRef) -> Option<SliceRef>
+        ensures { specs.Pushes self.old piece result self.new }
+        ensures refuses { result ≢ None → (types.frame-MAX_FRAME_BYTES < self.old.len + piece.len) ⊎ (length self.old.rest ≡ types.frame-MAX_PIECES) }
+    {
+        if piece.len() > MAX_FRAME_BYTES - self.len || self.rest.len() == MAX_PIECES as usize {
+            return Some(piece);
+        }
+        self.len += piece.len();
+        if self.first.is_none() {
+            self.first = Some(piece);
+            return None;
+        }
+        self.rest.push(piece);
+        None
+    }
+
+    /// The pieces, in order.
+    #[inline]
+    pub fn piece(&self, index: usize) -> Option<&SliceRef> {
+        match index.checked_sub(1) {
+            None => self.first.as_ref(),
+            Some(index) => self.rest.get(index),
+        }
+    }
+
+    /// Copies these bytes in. `None` if there are too many, or if the slabs have no room.
+    pub fn copy(store: &mut StreamSlab, bytes: &[u8]) -> Option<Payload>
+        ensures { specs.Copies store.old.slabs bytes.now result store.new.slabs }
+        ensures reads {
+            (it : _) (lost others : _) → result ≡ Some it → Accounts store.old.slabs lost others
+            → specs.content_of store.new.slabs (specs.payload_pieces it) ≡ bytes.now
+        }
+    {
+        if bytes.len() > MAX_FRAME_BYTES as usize {
+            return None;
+        }
+        if bytes.is_empty() {
+            return Some(Payload::new());
+        }
+        // Small frames that come whole share slabs of their own.
+        if let Some(piece) = store.append_whole(bytes) {
+            let len = piece.len();
+            return Some(Payload { first: Some(piece), rest: Vec::new(), len });
+        }
+        let mut payload = Payload::new();
+        let mut rest = bytes;
+        'pieces: while !rest.is_empty() {
+            let Some(piece) = store.append(rest) else {
+                payload.release(store);
+                return None;
+            };
+            rest = rest.split_at(piece.len() as usize).1;
+            if let Some(piece) = payload.push(piece) {
+                store.release(piece);
+                payload.release(store);
+                return None;
+            }
+        }
+        Some(payload)
+    }
+
+    /// Gives all of it back.
+    pub fn release(self, store: &mut StreamSlab)
+        ensures { specs.Frees store.old.slabs (specs.payload_pieces self) store.new.slabs }
+    {
+        let Payload { first, mut rest, len: _ } = self;
+        'rest: while let Some(piece) = rest.pop() {
+            store.release(piece);
+        }
+        let Some(piece) = first else { return };
+        store.release(piece);
+    }
+}
+
+/// What a track gives its readers.
+#[derive(Drop)]
+pub struct Frame {
+    /// In the track's timescale.
+    pub ts: u64,
+    /// As it goes over the wire, so compressed if the track is.
+    pub payload: Payload,
+    /// How large the payload is once it isn't compressed any more. Only frames of a compressed track have it.
+    pub inflated_size: Option<u32>,
+    /// Bytes beside the payload that only some other protocol reads.
+    pub ext: Option<SliceRef>,
+}
+
+impl Frame {
+    /// What it counts for in its group's window.
+    #[inline]
+    pub(crate) fn weight(&self) -> u64
+        ensures { result ≡ specs.weight self.now }
+        ensures small { specs.Small self.now → result ≤ specs.max_weight }
+    {
+        let ext = match &self.ext {
+            Some(ext) => ext.len(),
+            None => 0,
+        };
+        let pieces = self.payload.rest.len() as u64 * PIECE_COST as u64;
+        self.payload.len() as u64 + pieces + ext as u64 + FRAME_COST as u64
+    }
+
+    /// Whether a track that is compressed, or isn't, may have it.
+    pub(crate) fn fits(&self, is_compressed: bool) -> bool
+        ensures { result ≡ true → specs.Small self.now × specs.Sized is_compressed self.now }
+    {
+        if let Some(ext) = &self.ext {
+            if ext.len() > MAX_FRAME_EXT {
+                return false;
+            }
+        }
+        match self.inflated_size {
+            Some(size) => is_compressed && size <= MAX_FRAME_BYTES,
+            None => !is_compressed,
+        }
+    }
+
+    /// Gives its bytes back.
+    pub fn release(self, store: &mut StreamSlab)
+        ensures { specs.Frees store.old.slabs (specs.frame_pieces self) store.new.slabs }
+    {
+        let Frame { ts: _, payload, inflated_size: _, ext } = self;
+        payload.release(store);
+        let Some(ext) = ext else { return };
+        store.release(ext);
+    }
+}

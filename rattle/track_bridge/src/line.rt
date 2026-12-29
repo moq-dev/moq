@@ -1,0 +1,1071 @@
+//! One live track and where it comes from.
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use group_cache::shard::Shard;
+use kio::clock::Instant;
+use live_track::frame::Frame;
+use live_track::id::Id;
+use live_track::ring::{Cause, End, Refused, TrackEnd};
+use live_track::track::{Info, Limits, LiveTrack};
+use route_node::{BroadcastId, PeerId, RouteNode, Ticket};
+use slab_store::store::StreamSlab;
+use waiters::{Owed, Waiters};
+
+use crate::demand::{Ask, Demand};
+use crate::drops::{Dropped, Drops, MAX_DROPS};
+use crate::gaps::{Gaps, MAX_GAPS};
+use crate::handoff::{self, cause};
+use crate::route::{Choice, Via, choose, want};
+use crate::seam::{Open, Part, Seam, Side};
+
+/// The most groups that a track has here. A reader's `max_delay` and the length of the groups decide how many it takes.
+pub const MAX_GROUPS: u32 = 1024;
+
+/// What a peer that a source failed at is avoided for, while another one brings the track.
+const PENALTY: Duration = Duration::from_secs(10);
+
+/// What a call works on, which its caller lends it.
+#[derive(Drop)]
+pub struct Desk<'a> {
+    pub slab: &'a mut StreamSlab,
+    /// The part of the cache that has the track, and its number there.
+    pub shard: &'a mut Shard,
+    pub number: u32,
+    pub now: Instant,
+    /// Everyone here has to be woken.
+    pub woken: &'a mut Vec<Owed>,
+}
+
+/// Where a subscription starts.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// With the latest group.
+    Latest,
+    /// With the first group at or above a key. If that is the group of this key, it starts at this frame of it, and waits if there
+    /// is no such frame yet.
+    Position { group: u64, frame: u64 },
+}
+
+/// What to send upstream.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// `SUBSCRIBE`. All that comes of it names the `source`.
+    Subscribe { source: u64, via: Via, start: Start, ask: Ask },
+    /// `SUBSCRIBE_UPDATE`.
+    Update { source: u64, ask: Ask },
+    /// It is not needed any more, so nothing that still comes of it counts.
+    Unsubscribe { source: u64 },
+    /// The track now comes from this peer, or by way of it, so it can't get it from here: reset what it reads, as unroutable, and
+    /// let it ask again.
+    Detach { peer: PeerId },
+}
+
+/// `SUBSCRIBE_OK`.
+#[derive(Drop)]
+pub struct Opening {
+    pub info: Info,
+    /// The lowest key that the subscription brings, if the track has a group yet: that of the latest one, or for a `Position` that of
+    /// the group which it names, or of a later one if the source can't bring that.
+    pub live_key: Option<u64>,
+    /// Whether the track ended already. Its last groups and its [`TrackEnd`] still come.
+    pub has_ended: bool,
+    /// The track's ticks a second, or 0 if its timestamps have no scale.
+    pub timescale: u64,
+    /// How long the publisher has a group be kept once a later one came.
+    pub max_age: Option<Duration>,
+}
+
+/// How a group's stream ended.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Finish {
+    /// All of its frames came.
+    Whole { end_ts: Option<u64> },
+    /// The stream stopped, and nobody said that this was all.
+    Cut,
+}
+
+/// What became of something that a source brought.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Took {
+    Kept,
+    /// The track had it already.
+    Duplicate,
+    /// The track has no use for more of this group from this source, which can stop sending it.
+    Stop,
+}
+
+/// Where a line's track is.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// It is live, or will be, or it ended as its publisher said.
+    Fine,
+    /// Nothing brings it any more, though its publisher didn't end it.
+    Failed,
+}
+
+/// One subscription upstream.
+#[derive(Clone, Copy, Drop)]
+struct Source {
+    id: u64,
+    via: Via,
+    /// It brings all groups from this key on.
+    from: u64,
+    /// It was asked for the latest group.
+    is_latest: bool,
+    /// It was answered.
+    is_ok: bool,
+    /// All came that it has.
+    is_done: bool,
+    told: Ask,
+}
+
+/// It has to be [closed](Line::close), since it waits for its routes to change.
+pub struct Line {
+    broadcast: BroadcastId,
+    asker: Option<PeerId>,
+    track: Option<LiveTrack>,
+    /// The readers that came before the track did.
+    early: Waiters,
+    active: Option<Source>,
+    next: Option<Source>,
+    seam: Seam,
+    ticket: Option<Ticket>,
+    status: Status,
+    /// Where the first one who read it wanted to go on.
+    hint: Option<(u64, u64)>,
+    /// The latest group when upstream was asked for that, or the first one that came since. `None` until one of them is known.
+    live_key: Option<Option<u64>>,
+    /// Up to where groups were dropped.
+    lost_to: u64,
+    /// A source left while there was another one, whose drops nobody was told of.
+    is_unsaid: bool,
+    /// Which groups have yet to come.
+    gaps: Gaps,
+    newest_ts: Option<u64>,
+    timescale: u64,
+    max_age: Option<Duration>,
+    /// The track ends with this, once its last group has come.
+    ending: Option<TrackEnd>,
+    has_ended: bool,
+    pub(crate) demand: Demand,
+    drops: Drops,
+    ids: u64,
+    limits: Limits,
+    pub(crate) actions: VecDeque<Action>,
+}
+
+fn via(source: Option<Source>) -> Option<Via>
+    ensures { result ≡ None ↔ source ≡ None }
+{
+    match source {
+        Some(source) => Some(source.via),
+        None => None,
+    }
+}
+
+/// One more than the last group's key, or 0 if there never was one.
+fn end_of(end: TrackEnd) -> u64 {
+    match end.last_key {
+        Some(key) => key.saturating_add(1),
+        None => 0,
+    }
+}
+
+impl Line {
+    /// `ids` is its first source's id, and it uses every other one from there.
+    pub(crate) fn new(broadcast: BroadcastId, asker: Option<PeerId>, hint: Option<(u64, u64)>, ids: u64) -> Line {
+        Line {
+            broadcast,
+            asker,
+            track: None,
+            early: Waiters::new(),
+            active: None,
+            next: None,
+            seam: Seam::new(),
+            ticket: None,
+            status: Status::Fine,
+            hint,
+            live_key: None,
+            lost_to: 0,
+            is_unsaid: false,
+            gaps: Gaps::new(),
+            newest_ts: None,
+            timescale: 0,
+            max_age: None,
+            ending: None,
+            has_ended: false,
+            demand: Demand::new(),
+            drops: Drops::new(),
+            ids,
+            limits: Limits::DEFAULT,
+            actions: VecDeque::new(),
+        }
+    }
+
+    /// The id that its next source would have.
+    pub(crate) fn ids(&self) -> u64 {
+        self.ids
+    }
+
+    // ---- For readers
+
+    /// `None` until upstream answered.
+    pub fn track(&self) -> Option<&LiveTrack> {
+        self.track.as_ref()
+    }
+
+    /// Whom to wake once anything here changes: the readers of the track, or those who wait for there to be one.
+    pub fn waiters(&mut self) -> &mut Waiters {
+        match &mut self.track {
+            Some(track) => track.waiters(),
+            None => &mut self.early,
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
+    /// The latest group's key, once upstream said whether there is one. While no source is there nobody knows, unless the track
+    /// is over.
+    pub fn live_key(&self) -> Option<Option<u64>> {
+        if !is_answered(self.active) && !is_answered(self.next) && self.ending.is_none() {
+            return None;
+        }
+        let said = self.live_key?;
+        let Some(track) = &self.track else { return Some(said) };
+        let Some(came) = track.live_key() else { return Some(said) };
+        Some(Some(match said {
+            Some(said) => said.max(came),
+            None => came,
+        }))
+    }
+
+    /// The latest group's key, if this knows of all. A drop says nothing about whether the groups exist, so one that goes further
+    /// than what came leaves that open.
+    pub fn edge(&self) -> Option<u64> {
+        if let Some(end) = self.ending {
+            return end.last_key;
+        }
+        let key = self.live_key()??;
+        if self.lost_to > key.saturating_add(1) { None } else { Some(key) }
+    }
+
+    /// Whether its publisher ended the track, though some of it may still be on its way.
+    pub fn has_ended(&self) -> bool {
+        self.has_ended || self.ending.is_some()
+    }
+
+    /// The newest timestamp of the track, and its ticks a second.
+    pub fn clock(&self) -> (Option<u64>, u64) {
+        (self.newest_ts, self.timescale)
+    }
+
+    /// What upstream said since `at` that it won't send. A new reader begins at [`Line::drops`].
+    pub fn next_drop(&self, at: &mut u64) -> Option<Dropped> {
+        self.drops.next(at)
+    }
+
+    pub fn drops(&self) -> u64 {
+        self.drops.start()
+    }
+
+    // ---- Where it comes from
+
+    pub(crate) fn asker(&self) -> Option<PeerId> {
+        self.asker
+    }
+
+    /// From now on it asks on behalf of this peer.
+    pub(crate) fn ask_for(&mut self, asker: PeerId, routes: &mut RouteNode, desk: &mut Desk<'_>) {
+        self.asker = Some(asker);
+        self.reroute(None, routes, desk);
+    }
+
+    /// Whether a source of it asks this peer.
+    pub(crate) fn asks(&self, peer: PeerId) -> bool
+        ensures { result ≡ false → specs.NotAsked peer self.now }
+    {
+        asks(self.active, peer) || asks(self.next, peer)
+    }
+
+    pub(crate) fn ticket(&self) -> Option<u64> {
+        match &self.ticket {
+            Some(ticket) => Some(ticket.id()),
+            None => None,
+        }
+    }
+
+    /// The peer that more of the track comes from, or will.
+    pub(crate) fn peer(&self) -> Option<PeerId> {
+        let source = if is_done(self.next) { self.active } else { self.next };
+        if is_done(source) {
+            return None;
+        }
+        match source?.via {
+            Via::Peer(peer, _) => Some(peer),
+            Via::Local(_) => None,
+        }
+    }
+
+    /// The peer that this source asks.
+    pub(crate) fn peer_of(&self, source: u64) -> Option<PeerId> {
+        match self.at(self.side(source)?)?.via {
+            Via::Peer(peer, _) => Some(peer),
+            Via::Local(_) => None,
+        }
+    }
+
+    fn side(&self, source: u64) -> Option<Side>
+        ensures { (side : _) → result ≡ Some side → specs.IsSource source (specs.source_at side self.now) }
+    {
+        if is(self.active, source) {
+            return Some(Side::Active);
+        }
+        if is(self.next, source) { Some(Side::Next) } else { None }
+    }
+
+    fn at(&self, side: Side) -> Option<Source> {
+        match side {
+            Side::Active => self.active,
+            Side::Next => self.next,
+        }
+    }
+
+    /// Whether all that there ever will be of the track came.
+    fn is_over(&self) -> bool {
+        match &self.track {
+            Some(track) => track.ended().is_some() && self.seam.opens.is_empty(),
+            None => false,
+        }
+    }
+
+    /// Looks at the routes again. `closed` is the source that just went.
+    pub(crate) fn reroute(&mut self, closed: Option<Via>, routes: &mut RouteNode, desk: &mut Desk<'_>) {
+        if self.is_over() {
+            self.stop(routes);
+            return;
+        }
+        let answer = routes.answer(self.broadcast, self.asker);
+        // From here on, any change of that wakes the line.
+        let ticket = routes.watch(self.broadcast, self.asker);
+        if let Some(ticket) = self.ticket.replace(ticket) {
+            routes.cancel(ticket);
+        }
+        match choose(want(answer), via(self.active), via(self.next), closed) {
+            Choice::Go(via) => self.go(via, desk),
+            Choice::Stay => self.leave(Side::Next, true),
+            Choice::Keep => {}
+            Choice::Fail => self.fail(routes, desk),
+        }
+        self.settle(desk);
+    }
+
+    /// Asks there too.
+    fn go(&mut self, via: Via, desk: &mut Desk<'_>) {
+        self.leave(Side::Next, true);
+        let id = self.ids;
+        self.ids = id.saturating_add(2);
+        let ask = self.demand.most(self.max_age);
+        let start = self.start(desk.now, ask.max_delay);
+        let from = match start {
+            Start::Latest => 0,
+            Start::Position { group, .. } => group,
+        };
+        let is_latest = start == Start::Latest;
+        let source = Source { id, via, from, is_latest, is_ok: false, is_done: false, told: ask };
+        if self.active.is_none() {
+            self.active = Some(source);
+            self.seam.join(Side::Active, from);
+        } else {
+            self.next = Some(source);
+            self.seam.join(Side::Next, from);
+        }
+        self.actions.push_back(Action::Subscribe { source: id, via, start, ask });
+    }
+
+    /// Where another source has to start, for nothing to be missing and as little as possible to come twice.
+    fn start(&self, now: Instant, max_delay: Option<Duration>) -> Start {
+        let (Some(track), Some(_)) = (&self.track, self.live_key) else {
+            return match self.hint {
+                Some((group, frame)) => Start::Position { group, frame },
+                None => Start::Latest,
+            };
+        };
+        // The newest group is enough while the active source ends the older ones itself.
+        let newest = if self.active.is_some() { self.seam.newest() } else { None };
+        let found = match self.lost(track, now, max_delay) {
+            Some(key) => Some(key),
+            None => newest,
+        };
+        if let Some(group) = found {
+            return match track.frames(group) {
+                Some((_, frame)) => Start::Position { group, frame },
+                None => Start::Position { group, frame: 0 },
+            };
+        }
+        Start::Position { group: self.gaps.edge(), frame: 0 }
+    }
+
+    /// The oldest group that someone still wants and no source brings.
+    fn lost(&self, track: &LiveTrack, now: Instant, max_delay: Option<Duration>) -> Option<u64> {
+        let mut found = None;
+        for open in self.seam.opens.iter() {
+            let key = open.key;
+            if open.is_dead() && found.is_none_or(|found| key < found) && is_wanted(track, key, now, max_delay) {
+                found = Some(key);
+            }
+        }
+        // An active source still brings those that are missing.
+        let (Some(gap), None) = (self.gaps.first(), self.active) else { return found };
+        if found.is_none_or(|found| gap < found) && is_missed(track, gap, now, max_delay) { Some(gap) } else { found }
+    }
+
+    /// The active source is gone, and the one that took its place began too late to bring all that is open. So its peer is asked
+    /// again, from the oldest of those on.
+    fn recover(&mut self, desk: &mut Desk<'_>) {
+        if self.next.is_some() {
+            return;
+        }
+        let Some(active) = self.active else { return };
+        let Some(track) = &self.track else { return };
+        if self.lost(track, desk.now, self.demand.most(self.max_age).max_delay).is_some() {
+            self.go(active.via, desk);
+        }
+    }
+
+    /// Lets go of a source.
+    fn leave(&mut self, side: Side, is_told: bool) {
+        let Some(source) = self.at(side) else { return };
+        self.seam.leave(side);
+        self.is_unsaid = self.is_unsaid || self.next.is_some();
+        if side == Side::Active {
+            self.active = self.next;
+        }
+        self.next = None;
+        if is_told {
+            self.actions.push_back(Action::Unsubscribe { source: source.id });
+        }
+    }
+
+    /// Nothing brings the track any more. Its readers get to know, and whoever comes later asks again.
+    fn fail(&mut self, routes: &mut RouteNode, desk: &mut Desk<'_>) {
+        self.stop(routes);
+        self.status = Status::Failed;
+        // By then the live edge is elsewhere, and nobody misses what was in between.
+        self.live_key = None;
+        self.hint = None;
+        self.gaps = Gaps::new();
+        'opens: for _ in 0..self.seam.opens.len() {
+            let Some(open) = self.seam.opens.last() else { break };
+            let key = open.key;
+            self.end_group(key, End::Incomplete(Cause::Truncated), desk);
+        }
+        self.waiters().wake(desk.woken);
+    }
+
+    /// Lets go of all sources.
+    fn stop(&mut self, routes: &mut RouteNode) {
+        self.leave(Side::Next, true);
+        self.leave(Side::Active, true);
+        if let Some(ticket) = self.ticket.take() {
+            routes.cancel(ticket);
+        }
+    }
+
+    /// Someone reads it. `hint` is where that goes on, which counts for the first subscription.
+    pub(crate) fn attach(
+        &mut self,
+        ask: Ask,
+        hint: Option<(u64, u64)>,
+        routes: &mut RouteNode,
+        desk: &mut Desk<'_>,
+    ) {
+        if self.active.is_none() && (hint.is_none() || self.demand.readers() == 0) {
+            // Where one that left wanted to go on is of no use, nor is that to whoever wants what is live.
+            self.hint = hint;
+        }
+        self.demand.add(ask);
+        if self.active.is_none() && self.ticket.is_none() && !self.is_over() {
+            self.status = Status::Fine;
+            if self.hint.is_none() {
+                self.hint = hint;
+            }
+            self.reroute(None, routes, desk);
+        } else if let (None, None, Some(source)) = (hint, self.live_key, self.next.or(self.active)) {
+            if !source.is_latest && !source.is_done {
+                // It only goes on from the hint, and doesn't say where the track is.
+                self.hint = None;
+                self.go(source.via, desk);
+            }
+        }
+        self.tell();
+    }
+
+    /// Has the sources know what the readers want by now.
+    pub(crate) fn tell(&mut self) {
+        let ask = self.demand.most(self.max_age);
+        if self.demand.readers() == 0 {
+            // There is nobody to want anything, and the caller decides how long the track may stay.
+            return;
+        }
+        if let Some(source) = self.active {
+            if source.told != ask {
+                self.active = Some(Source { told: ask, ..source });
+                self.actions.push_back(Action::Update { source: source.id, ask });
+            }
+        }
+        if let Some(source) = self.next {
+            if source.told != ask {
+                self.next = Some(Source { told: ask, ..source });
+                self.actions.push_back(Action::Update { source: source.id, ask });
+            }
+        }
+    }
+
+    // ---- What a source says
+
+    /// The source is there. The first one says what the track is, which never changes.
+    pub(crate) fn opened(&mut self, source: u64, opening: Opening, routes: &mut RouteNode, desk: &mut Desk<'_>) {
+        let Opening { info, live_key, has_ended, timescale, max_age } = opening;
+        let Some(side) = self.side(source) else {
+            release(info, desk.slab);
+            return;
+        };
+        let seat = match side {
+            Side::Active => &mut self.active,
+            Side::Next => &mut self.next,
+        };
+        *seat = answered(*seat, live_key);
+        let is_latest = seat.is_some_and(|it| it.is_latest);
+        self.has_ended = self.has_ended || has_ended;
+        if self.track.is_some() {
+            release(info, desk.slab);
+        } else {
+            let Some(mut track) = LiveTrack::new(info, self.limits, desk.slab) else {
+                self.failed(source, routes, desk);
+                return;
+            };
+            // Whoever came before the track did keeps its seat.
+            self.early.wake(desk.woken);
+            std::mem::swap(track.waiters(), &mut self.early);
+            self.track = Some(track);
+            self.timescale = timescale;
+            self.max_age = max_age;
+            desk.shard.open(desk.number, max_age);
+        }
+        // Where a `Position` begins isn't where the track is.
+        if is_latest || live_key.is_none() {
+            self.live_key = Some(match (self.live_key, live_key) {
+                (Some(Some(before)), Some(key)) => Some(before.max(key)),
+                (Some(Some(before)), None) => Some(before),
+                (_, key) => key,
+            });
+        }
+        // Where it is live may be known now.
+        self.waiters().wake(desk.woken);
+        self.gaps.begin(live_key.unwrap_or(0));
+        if let Some(key) = live_key {
+            // It has no more of what is before.
+            self.seam.refuse(side, Dropped { start: 0, end: key });
+        }
+        self.tell();
+        self.settle(desk);
+    }
+
+    /// A group begins, at this frame.
+    pub(crate) fn open(&mut self, source: u64, id: Id, first: u64, desk: &mut Desk<'_>) -> Took {
+        let Some(side) = self.side(source) else { return Took::Stop };
+        let key = id.key();
+        if self.live_key.is_none() {
+            self.live_key = Some(Some(key));
+            self.waiters().wake(desk.woken);
+        }
+        let other = self.part_of(if side == Side::Active { Side::Next } else { Side::Active }, key);
+        let Some(track) = &mut self.track else { return Took::Stop };
+        if let Some((_, next)) = track.frames(key) {
+            if self.seam.part(key, side) != Some(Part::May) {
+                return Took::Stop;
+            }
+            // It would leave out what is between.
+            let is_joined = first <= next;
+            self.seam.set(key, side, if is_joined { Part::At(first) } else { Part::No });
+            self.settle(desk);
+            return if is_joined { Took::Kept } else { Took::Stop };
+        }
+        let max_delay = self.demand.most(self.max_age).max_delay;
+        let longest = self.demand.longest(self.max_age);
+        if longest.is_some() && track.is_crowded(desk.now, longest) {
+            self.limits = deeper(self.limits, track);
+            track.deepen(self.limits);
+        }
+        match track.open(id, first, desk.now, desk.slab, desk.woken) {
+            Ok(()) => {}
+            Err(Refused::Late) => {
+                self.come(id, desk);
+                self.dropped(Dropped { start: key, end: key + 1 }, desk);
+                return Took::Stop;
+            }
+            Err(_) => return Took::Stop,
+        }
+        let mine = Part::At(first);
+        self.seam.add(match side {
+            Side::Active => Open { key, active: mine, next: other },
+            Side::Next => Open { key, active: other, next: mine },
+        });
+        if let (Some(max_delay), true) = (max_delay, self.seam.opens.len() == 1) {
+            // Those before it are all over, so the cache was offered them.
+            track.trim(desk.now, max_delay, desk.slab, desk.woken);
+        }
+        self.prune();
+        self.come(id, desk);
+        desk.shard.arrive(desk.number, key, handoff::prev(id.prev()), desk.now);
+        self.finish_now(desk);
+        self.settle(desk);
+        Took::Kept
+    }
+
+    /// What a source may do for a group that the other one began.
+    fn part_of(&self, side: Side, key: u64) -> Part {
+        match self.at(side) {
+            Some(source) if key >= source.from && !source.is_done && !self.seam.is_refused(side, key) => Part::May,
+            _ => Part::No,
+        }
+    }
+
+    /// The groups that the track let go of are nobody's.
+    fn prune(&mut self) {
+        let Some(track) = &self.track else { return };
+        'prune: for _ in 0..self.seam.opens.len() {
+            let mut gone = None;
+            for open in self.seam.opens.iter() {
+                if track.frames(open.key).is_none() {
+                    gone = Some(open.key);
+                    break;
+                }
+            }
+            let Some(key) = gone else { return };
+            self.seam.remove(key);
+        }
+    }
+
+    /// The source's next frame of a group. Only one that the track lacks goes in, whichever source brings it first.
+    pub(crate) fn frame(&mut self, source: u64, key: u64, frame: Frame, desk: &mut Desk<'_>) -> Took
+        ensures { result ≡ types.line-Took.Kept → specs.IsNext source key self.old }
+    {
+        let Some((side, at, next)) = self.place(source, key) else {
+            frame.release(desk.slab);
+            return Took::Stop;
+        };
+        if at != next {
+            frame.release(desk.slab);
+            if at > next {
+                return Took::Stop;
+            }
+            // The track has it already.
+            self.seam.set(key, side, Part::At(at.saturating_add(1)));
+            self.settle(desk);
+            return Took::Duplicate;
+        }
+        let ts = frame.ts;
+        let is_in = match &mut self.track {
+            Some(track) => track.append(key, frame, desk.slab, desk.woken).is_ok(),
+            None => {
+                frame.release(desk.slab);
+                false
+            }
+        };
+        if !is_in {
+            // It is one that the track may not have, so what follows is of no use.
+            self.seam.set(key, side, Part::No);
+            self.settle(desk);
+            return Took::Stop;
+        }
+        self.newest_ts = Some(match self.newest_ts {
+            Some(before) => before.max(ts),
+            None => ts,
+        });
+        self.seam.set(key, side, Part::At(at.saturating_add(1)));
+        self.settle(desk);
+        Took::Kept
+    }
+
+    /// Where the source is in this group, and where the track is.
+    fn place(&self, source: u64, key: u64) -> Option<(Side, u64, u64)>
+        ensures { (it : _) → result ≡ Some it → specs.IsAt source key self.now it }
+    {
+        let side = self.side(source)?;
+        let Some(Part::At(at)) = self.seam.part(key, side) else { return None };
+        let (_, next) = self.track.as_ref()?.frames(key)?;
+        Some((side, at, next))
+    }
+
+    /// The stream of a group ended.
+    pub(crate) fn end(&mut self, source: u64, key: u64, finish: Finish, desk: &mut Desk<'_>) {
+        let Some((side, _, _)) = self.place(source, key) else { return };
+        let Some(from) = self.at(side) else { return };
+        match finish {
+            Finish::Whole { end_ts } => self.end_group(key, End::Complete { end_ts }, desk),
+            Finish::Cut => match cause(from.via) {
+                Cause::Declared => self.end_group(key, End::Incomplete(Cause::Declared), desk),
+                Cause::Truncated => self.seam.set(key, side, Part::No),
+            },
+        }
+        self.settle(desk);
+    }
+
+    /// A group is over, whoever said so. The cache may have it now.
+    fn end_group(&mut self, key: u64, end: End, desk: &mut Desk<'_>) {
+        self.seam.remove(key);
+        let Some(track) = &mut self.track else { return };
+        if track.end(key, end, desk.woken).is_ok() {
+            handoff::offer(track, key, desk.shard, desk.number, desk.now, desk.slab);
+        }
+    }
+
+    /// There never was a group of this key, or its publisher took it back. That is for good.
+    pub(crate) fn skip(&mut self, source: u64, id: Id, desk: &mut Desk<'_>) {
+        if self.side(source).is_none() {
+            return;
+        }
+        let key = id.key();
+        desk.shard.skip(desk.number, key, handoff::prev(id.prev()), desk.slab);
+        if !self.retract(id, desk) {
+            self.dropped(Dropped { start: key, end: key + 1 }, desk);
+        }
+        self.come(id, desk);
+        self.finish_now(desk);
+        self.settle(desk);
+    }
+
+    /// Has the track say so to its readers. If there is no room for that, it makes some.
+    fn retract(&mut self, id: Id, desk: &mut Desk<'_>) -> bool {
+        let max_delay = self.demand.most(self.max_age).max_delay;
+        let Some(track) = &mut self.track else { return true };
+        let mut refused = track.skip(id, desk.now, desk.slab, desk.woken);
+        if refused == Err(Refused::Full) {
+            if let Some(max_delay) = max_delay {
+                track.trim(desk.now, max_delay, desk.slab, desk.woken);
+                refused = track.skip(id, desk.now, desk.slab, desk.woken);
+            }
+        }
+        if refused == Err(Refused::Full) {
+            self.limits = deeper(self.limits, track);
+            track.deepen(self.limits);
+            refused = track.skip(id, desk.now, desk.slab, desk.woken);
+        }
+        self.prune();
+        match refused {
+            Ok(()) => {
+                self.seam.remove(id.key());
+                true
+            }
+            Err(Refused::Full | Refused::Late) => false,
+            // Its readers know what became of the group.
+            Err(_) => true,
+        }
+    }
+
+    /// The source won't send these groups. Another one may, and `FETCH` too, so this is only advice.
+    pub(crate) fn drop_groups(&mut self, source: u64, dropped: Dropped, desk: &mut Desk<'_>) {
+        let Some(side) = self.side(source) else { return };
+        self.seam.refuse(side, dropped);
+        if self.next.is_none() {
+            self.dropped(dropped, desk);
+        }
+        self.settle(desk);
+    }
+
+    fn dropped(&mut self, dropped: Dropped, desk: &mut Desk<'_>) {
+        self.lost_to = self.lost_to.max(dropped.end);
+        self.gaps.pass(dropped.start, dropped.end);
+        let more = self.gaps.fill(dropped.start, dropped.end);
+        self.drops.push(dropped);
+        if let Some((start, end)) = more {
+            self.drops.push(Dropped { start, end });
+        }
+        self.waiters().wake(desk.woken);
+    }
+
+    /// The track is over. Its last group may still be on its way.
+    pub(crate) fn finish(&mut self, source: u64, end: TrackEnd, desk: &mut Desk<'_>) {
+        let Some(side) = self.side(source) else { return };
+        let seat = match side {
+            Side::Active => &mut self.active,
+            Side::Next => &mut self.next,
+        };
+        *seat = done(*seat);
+        // All that it began is over too.
+        self.seam.deny(side, 0, u64::MAX);
+        if self.ending.is_none() {
+            self.ending = Some(end);
+        }
+        if self.live_key.is_none() {
+            self.live_key = Some(end.last_key);
+            if let Some(key) = end.last_key {
+                // It never got to say more than that, and its groups are later ones.
+                self.dropped(Dropped { start: key, end: key.saturating_add(1) }, desk);
+            }
+        }
+        self.finish_now(desk);
+        self.settle(desk);
+    }
+
+    fn finish_now(&mut self, desk: &mut Desk<'_>) {
+        let Some(end) = self.ending else { return };
+        if let Some((start, end)) = self.gaps.reach(end_of(end)) {
+            self.dropped(Dropped { start, end }, desk);
+        }
+        // A source that is done handed over all that it had, so what is missing of that never comes. Another may still have it.
+        'sources: for source in [self.active, self.next] {
+            if let Some(Source { is_done: true, from, .. }) = source {
+                self.lose(from, u64::MAX, desk);
+            }
+        }
+        if is_done(self.active) && is_done(self.next) {
+            self.lose(0, u64::MAX, desk);
+        }
+        let Some(track) = &mut self.track else { return };
+        if self.gaps.first().is_some() || track.ended().is_some() {
+            return;
+        }
+        if track.finish(end, desk.woken).is_ok() {
+            desk.shard.end_track(desk.number, end_of(end));
+        }
+    }
+
+    /// The source went, and not because the track is over: its session closed, or it has no way to the track any more. Whether
+    /// the track goes on is up to the routes alone.
+    pub(crate) fn closed(&mut self, source: u64, routes: &mut RouteNode, desk: &mut Desk<'_>) {
+        let Some(side) = self.side(source) else { return };
+        let Some(gone) = self.at(side) else { return };
+        self.leave(side, false);
+        if side == Side::Active {
+            self.recover(desk);
+        }
+        if let Via::Peer(peer, _) = gone.via {
+            routes.refused(peer, self.broadcast);
+        }
+        self.reroute(Some(gone.via), routes, desk);
+        self.settle(desk);
+    }
+
+    /// The source says that it can't bring the track, on a session that is fine. If another one does, that goes on alone.
+    pub(crate) fn failed(&mut self, source: u64, routes: &mut RouteNode, desk: &mut Desk<'_>) {
+        let Some(side) = self.side(source) else { return };
+        let Some(gone) = self.at(side) else { return };
+        self.leave(side, false);
+        if self.active.is_none() {
+            self.fail(routes, desk);
+            return;
+        }
+        if side == Side::Active {
+            self.recover(desk);
+        }
+        if let Via::Peer(peer, _) = gone.via {
+            routes.penalize(peer, self.broadcast, PENALTY);
+        }
+        self.settle(desk);
+    }
+
+    // ---- After every change
+
+    /// Ends the groups that nobody brings more of, and lets go of a source that isn't needed any more.
+    fn settle(&mut self, desk: &mut Desk<'_>) {
+        if self.active.is_none() {
+            // Another source may go on with them.
+            return;
+        }
+        self.end_dead(desk);
+        let from = match (self.active, self.next) {
+            (Some(active), Some(next)) => active.from.min(next.from),
+            (Some(it), None) | (None, Some(it)) => it.from,
+            (None, None) => 0,
+        };
+        self.lose(0, from, desk);
+        self.lose_refused(desk);
+        if self.is_taken_over() {
+            self.leave(Side::Active, true);
+            self.end_dead(desk);
+        }
+        self.finish_now(desk);
+        if self.is_over() {
+            self.leave(Side::Next, true);
+            self.leave(Side::Active, true);
+        }
+    }
+
+    /// A group came, or was taken back.
+    fn come(&mut self, id: Id, desk: &mut Desk<'_>) {
+        if let Some((start, end)) = self.gaps.come(id) {
+            self.dropped(Dropped { start, end }, desk);
+        }
+    }
+
+    /// Has the readers know of the groups between these keys that didn't come, since no source brings them any more.
+    fn lose(&mut self, from: u64, to: u64, desk: &mut Desk<'_>) {
+        'gaps: for _ in 0..=MAX_GAPS {
+            let Some((start, end)) = self.gaps.between(from, to) else { return };
+            self.dropped(Dropped { start, end }, desk);
+        }
+    }
+
+    /// The same for what the active source refused, and the other one doesn't bring either.
+    fn lose_refused(&mut self, desk: &mut Desk<'_>) {
+        // While there were two, nobody was told what one of them refused.
+        let is_unsaid = self.next.is_none() && std::mem::take(&mut self.is_unsaid);
+        if !is_unsaid && self.gaps.first().is_none() {
+            return;
+        }
+        let to = match self.next {
+            Some(next) => next.from,
+            None => u64::MAX,
+        };
+        let mut at = 0;
+        'refused: for _ in 0..MAX_DROPS {
+            let Some(Dropped { start, end }) = self.seam.refused.next(&mut at) else { return };
+            self.lose(start, end.min(to), desk);
+            let start = start.max(self.gaps.edge());
+            if is_unsaid && start < end {
+                self.dropped(Dropped { start, end }, desk);
+            }
+        }
+    }
+
+    fn end_dead(&mut self, desk: &mut Desk<'_>) {
+        'dead: for _ in 0..self.seam.opens.len() {
+            let Some(key) = self.seam.dead() else { return };
+            self.end_group(key, End::Incomplete(Cause::Truncated), desk);
+        }
+    }
+
+    /// Whether the next source brings all that the active one does.
+    fn is_taken_over(&self) -> bool
+        ensures { result ≡ true → specs.Caught self.now }
+    {
+        let Some(next) = self.next else { return false };
+        let Some(track) = &self.track else { return false };
+        // The active one may still bring what is before.
+        if !next.is_ok || self.gaps.is_open(next.from) || self.gaps.edge() < next.from {
+            return false;
+        }
+        for open in self.seam.opens.iter() {
+            let Some((_, at)) = track.frames(open.key) else { return false };
+            if !open.is_taken_over(at) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Lets go of all, once nobody reads it.
+    pub(crate) fn close(self, routes: &mut RouteNode, desk: &mut Desk<'_>) -> VecDeque<Action> {
+        let mut line = self;
+        line.stop(routes);
+        line.early.wake(desk.woken);
+        if let Some(track) = &mut line.track {
+            track.close(desk.slab, desk.woken);
+        }
+        let Line {
+            broadcast: _,
+            asker: _,
+            track: _,
+            early: _,
+            active: _,
+            next: _,
+            seam: _,
+            ticket,
+            status: _,
+            hint: _,
+            live_key: _,
+            lost_to: _,
+            is_unsaid: _,
+            gaps: _,
+            newest_ts: _,
+            timescale: _,
+            max_age: _,
+            ending: _,
+            has_ended: _,
+            demand: _,
+            drops: _,
+            ids: _,
+            limits: _,
+            actions,
+        } = line;
+        if let Some(ticket) = ticket {
+            routes.cancel(ticket);
+        }
+        actions
+    }
+}
+
+fn is(source: Option<Source>, id: u64) -> bool
+    ensures { result ≡ true → (it : _) × (source ≡ Some it) × (it.id ≡ id) }
+{
+    match source {
+        Some(source) => source.id == id,
+        None => false,
+    }
+}
+
+fn asks(source: Option<Source>, peer: PeerId) -> bool
+    ensures { result ≡ false → specs.NotVia peer source }
+{
+    match source {
+        Some(Source { via: Via::Peer(it, _), .. }) => it == peer,
+        _ => false,
+    }
+}
+
+fn answered(source: Option<Source>, live_key: Option<u64>) -> Option<Source> {
+    let source = source?;
+    Some(Source { is_ok: true, from: source.from.max(live_key.unwrap_or(0)), ..source })
+}
+
+fn done(source: Option<Source>) -> Option<Source> {
+    Some(Source { is_done: true, ..source? })
+}
+
+fn is_answered(source: Option<Source>) -> bool {
+    source.is_some_and(|it| it.is_ok)
+}
+
+/// Whether it brings nothing more, as one that isn't there does.
+fn is_done(source: Option<Source>) -> bool {
+    source.is_none_or(|it| it.is_done)
+}
+
+pub(crate) fn release(info: Info, slab: &mut StreamSlab) {
+    let Info { compression: _, ext } = info;
+    if let Some(ext) = ext {
+        slab.release(ext);
+    }
+}
+
+/// Whether anyone who waits so long at most still wants this group.
+fn is_wanted(track: &LiveTrack, key: u64, now: Instant, max_delay: Option<Duration>) -> bool {
+    let Some(max_delay) = max_delay else { return true };
+    match track.stale_at(key, max_delay) {
+        Some(at) => now < at,
+        None => true,
+    }
+}
+
+/// Whether anyone who waits so long at most still wants the groups that are missing from this key on. A later one came by then.
+fn is_missed(track: &LiveTrack, key: u64, now: Instant, max_delay: Option<Duration>) -> bool {
+    let Some(max_delay) = max_delay else { return true };
+    match track.key_from(key).and_then(|later| track.arrived_at(later)) {
+        Some(at) => now.saturating_duration_since(at) <= max_delay,
+        None => true,
+    }
+}
+
+/// Twice as many groups in as many bytes, unless those of this track are too large for that.
+fn deeper(limits: Limits, track: &LiveTrack) -> Limits {
+    if limits.groups >= MAX_GROUPS || track.heaviest() > (limits.window / 2) as u64 {
+        return limits;
+    }
+    Limits { groups: limits.groups.saturating_mul(2), window: limits.window / 2 }
+}

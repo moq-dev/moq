@@ -4,10 +4,10 @@
 //! advances once every message in flight has landed, so a test never waits on the host. A
 //! network of named relays is [`moq_relay::sim::Net`].
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 use moq_net::transport::memory;
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 use moq_relay::{Accepted, Connection, auth, cluster};
 
 /// The version a test speaks unless it pins one: the newest the relay offers.
@@ -21,7 +21,7 @@ pub fn newest() -> moq_net::Version {
 /// The relay's half runs as [`Connection::run`] on its own simulator task, reported
 /// to the decider as QUIC. Lite 05+ answers SETUP before the verdict, so a refused session
 /// may connect and then close.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub async fn connect(
 	client: moq_net::Client,
 	version: moq_net::Version,
@@ -33,7 +33,7 @@ pub async fn connect(
 
 /// [`connect`], reported to the decider as arriving over `transport`, whose handshake
 /// verified the peer as `identity`.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub async fn connect_as(
 	client: moq_net::Client,
 	version: moq_net::Version,
@@ -49,7 +49,7 @@ pub async fn connect_as(
 }
 
 /// [`connect`] over a link with `config`, returning the client's driver for the caller to run.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub async fn connect_over(
 	client: moq_net::Client,
 	version: moq_net::Version,
@@ -60,7 +60,7 @@ pub async fn connect_over(
 	dial(client, version, config, cluster, auth, moq_auth::Transport::Quic, None).await
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 async fn dial(
 	client: moq_net::Client,
 	version: moq_net::Version,
@@ -95,7 +95,7 @@ async fn dial(
 
 /// An `Auth` granting everything under `public`, `public_publish`, and
 /// `public_subscribe` to anyone, as the `[auth]` config does.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub fn public(public: &[&str], publish: &[&str], subscribe: &[&str]) -> auth::Auth {
 	let prefixes = |texts: &[&str]| texts.iter().map(|text| text.parse().expect("prefix")).collect();
 	let mut config = auth::Config::default();
@@ -108,14 +108,14 @@ pub fn public(public: &[&str], publish: &[&str], subscribe: &[&str]) -> auth::Au
 }
 
 /// A standalone cluster with default options, driven on the simulator.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub fn cluster() -> cluster::Cluster {
 	spawn_cluster(cluster::Options::default())
 }
 
 /// Build a cluster and drive it on a simulator task, as [`crate::spawn_cluster`]
 /// does on Tokio. A failed driver panics the run.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub fn spawn_cluster(mut options: cluster::Options) -> cluster::Cluster {
 	// Unbounded unless the test brings a cache, so evictions never depend on host memory.
 	options.cache.get_or_insert_with(moq_relay::cache::Cache::unbounded);
@@ -131,7 +131,7 @@ pub fn spawn_cluster(mut options: cluster::Options) -> cluster::Cluster {
 /// Record every route change `announced` delivers, and whether each is active, as it
 /// arrives: a cursor read only later would coalesce a retraction and its re-announce
 /// into nothing.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub fn record(mut announced: moq_net::origin::Routes) -> std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>> {
 	let updates = std::sync::Arc::<std::sync::Mutex<Vec<(String, bool)>>>::default();
 	let recorded = updates.clone();
@@ -164,11 +164,11 @@ pub fn record(mut announced: moq_net::origin::Routes) -> std::sync::Arc<std::syn
 
 /// Start `cluster`'s peer dials on a simulator task, with the dial template the
 /// relay defaults to, and return it.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub async fn start(cluster: cluster::Cluster, connect: moq_tokio::connect::Config) -> cluster::Cluster {
 	let started = cluster
 		.clone()
-		.with_connect(connect, Default::default())
+		.with_connect(connect.into())
 		.start()
 		.await
 		.expect("cluster start");
@@ -181,7 +181,7 @@ pub async fn start(cluster: cluster::Cluster, connect: moq_tokio::connect::Confi
 }
 
 /// Run `test` on the simulator, on a thread with room for the relay's large futures.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub fn run<F: std::future::Future<Output = ()> + 'static>(test: fn() -> F) {
 	std::thread::Builder::new()
 		.stack_size(32 * 1024 * 1024)
@@ -192,7 +192,7 @@ pub fn run<F: std::future::Future<Output = ()> + 'static>(test: fn() -> F) {
 }
 
 /// [`run`], failing unless `test` takes every recovery branch in `sites`.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub fn run_reaching<F: std::future::Future<Output = ()> + 'static>(sites: &'static [&'static str], test: fn() -> F) {
 	std::thread::Builder::new()
 		.stack_size(32 * 1024 * 1024)
@@ -207,7 +207,7 @@ pub fn run_reaching<F: std::future::Future<Output = ()> + 'static>(sites: &'stat
 }
 
 /// Run `test` on a fixed simulator seed for a reproducible regression.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub fn run_seeded<F: std::future::Future<Output = ()> + 'static>(seed: u64, test: fn() -> F) {
 	std::thread::Builder::new()
 		.stack_size(32 * 1024 * 1024)

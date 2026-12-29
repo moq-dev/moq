@@ -471,7 +471,7 @@ fn an_append_starts_at_a_timestamp_matching_its_track() {
 	);
 	assert!(matches!(
 		timed.append_empty(Timestamp::unscaled(2_000)),
-		Err(Error::Stream(StreamError::TimestampMismatch))
+		Err(Error::Timestamp(_))
 	));
 	assert_eq!(timed.largest().map(|largest| largest.group), Some(1_000));
 
@@ -479,7 +479,7 @@ fn an_append_starts_at_a_timestamp_matching_its_track() {
 	assert_eq!(untimed.append_empty(Timestamp::unscaled(5)).unwrap().start, 5);
 	assert!(matches!(
 		untimed.append_empty(Timestamp::from_millis(6).unwrap()),
-		Err(Error::Stream(StreamError::TimestampMismatch))
+		Err(Error::Timestamp(_))
 	));
 	assert_eq!(untimed.largest().map(|largest| largest.group), Some(5));
 	untimed

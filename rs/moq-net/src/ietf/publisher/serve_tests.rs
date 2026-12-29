@@ -58,7 +58,7 @@ async fn datagrams_beside_a_stream_track_stop_where_the_kinds_are_apart() {
 			if apart {
 				datagrams.write(dg).unwrap();
 			} else {
-				datagrams.write_wire(dg, key as u64).unwrap();
+				datagrams.write_received(dg, Some(key as u64)).unwrap();
 			}
 			// Retraction leaves this subscription in flight on its last source.
 			if key == 2 {
@@ -274,6 +274,47 @@ fn filter_update(version: Version, id: u64, filter: Filter) -> Vec<u8> {
 	.encode_msg(&mut Encoder::new(&mut body, version.into()), version)
 	.unwrap();
 	ietf::message::framed(ietf::SubscribeUpdate::ID, &body, version)
+}
+
+/// A newest group stalled between its header and its first object holds back only a join that
+/// starts from it: a fixed range below it is served from what is held.
+#[kio::test]
+async fn a_stalled_newest_group_holds_no_fixed_range_back() {
+	for fixed in [true, false] {
+		let mut h = serve(Version::Draft22);
+		publish_groups(&mut h, 2);
+		h.track.report_largest(track::Position { group: 3, frame: 0 }, false);
+		let mut group = h.track.create_empty(group::Info { start: 3 }).unwrap();
+
+		let filter = match fixed {
+			true => Filter::Absolute {
+				start: Location { group: 1, object: 0 },
+				end: Some(EndLocation { group: 3, object: None }),
+			},
+			false => Filter::NextObject,
+		};
+		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), h.publisher.version)
+			.await
+			.unwrap();
+		let publisher = h.publisher.clone();
+		let mut serve = std::pin::pin!(publisher.run_subscribe_stream(stream, subscribe(filter, None)));
+		if fixed {
+			serve_until(serve.as_mut(), "the held groups", || occurrences(&h.log, b"frame") == 2).await;
+			continue;
+		}
+		for _ in 0..100 {
+			assert!(futures_util::poll!(serve.as_mut()).is_pending());
+			settle().await;
+		}
+		assert!(h.log.writes.lock().unwrap().is_empty(), "answered without its edge");
+		group
+			.write_frame(Frame::new(group.key_time(), b"first".as_slice()))
+			.unwrap();
+		serve_until(serve.as_mut(), "SUBSCRIBE_OK", || {
+			!h.log.writes.lock().unwrap().is_empty()
+		})
+		.await;
+	}
 }
 
 /// A draft-18 subscription that joined partway through a group leaves that group's head to

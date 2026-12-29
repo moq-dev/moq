@@ -1,0 +1,168 @@
+//! The broadcasts and tracks that someone refers to, each by a small number.
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::sync::Arc;
+
+use kixel_net::{Identity, Path};
+use kixel_route::Broadcast;
+
+use crate::decide::Departure;
+use crate::intern::Interner;
+
+/// Names a broadcast for as long as a [`BroadcastRef`] to it is out, or the origin has a route of its own for it.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BroadcastId(pub u32);
+
+/// Names a track of a broadcast for as long as a [`TrackRef`] to it is out.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TrackId(pub u32);
+
+/// Keeps a broadcast's number. It is linear: give it back to [`RouteNode::release`](crate::RouteNode::release).
+pub struct BroadcastRef {
+    id: u32,
+}
+
+impl BroadcastRef {
+    pub fn id(&self) -> BroadcastId {
+        BroadcastId(self.id)
+    }
+}
+
+/// Keeps a track's number, and its broadcast's. It is linear: give it back to
+/// [`RouteNode::release_track`](crate::RouteNode::release_track).
+pub struct TrackRef {
+    id: u32,
+    broadcast: u32,
+}
+
+impl TrackRef {
+    pub fn id(&self) -> TrackId {
+        TrackId(self.id)
+    }
+
+    pub fn broadcast(&self) -> BroadcastId {
+        BroadcastId(self.broadcast)
+    }
+}
+
+/// The names in use.
+#[derive(Clone, Drop)]
+pub struct Names {
+    /// The identity first, so that all of one identity below a path are together.
+    broadcasts: Interner<(Identity, Path)>,
+    tracks: Interner<(u32, Arc<str>)>,
+    /// Why each broadcast that has no way was last let go of.
+    departed: BTreeMap<u32, Departure>,
+}
+
+impl Names {
+    pub fn new() -> Names {
+        Names { broadcasts: Interner::new(), tracks: Interner::new(), departed: BTreeMap::new() }
+    }
+
+    pub fn open(&mut self, path: Path, identity: Identity) -> Option<BroadcastRef> {
+        let (id, _) = self.broadcasts.open((identity, path))?;
+        Some(BroadcastRef { id })
+    }
+
+    /// The number of `broadcast`, for something that the node keeps itself, until [`Names::release_id`]. The node can be
+    /// dropped, so it holds no linear reference.
+    pub fn hold(&mut self, broadcast: &Broadcast) -> Option<u32> {
+        let (path, identity) = broadcast;
+        let (id, _) = self.broadcasts.open((identity.clone(), path.clone()))?;
+        Some(id)
+    }
+
+    pub fn share(&mut self, broadcast: &BroadcastRef) -> Option<BroadcastRef> {
+        if self.broadcasts.retain(broadcast.id) { Some(BroadcastRef { id: broadcast.id }) } else { None }
+    }
+
+    /// Another reference to a broadcast in use.
+    pub fn refer(&mut self, id: u32) -> Option<BroadcastRef> {
+        if self.broadcasts.retain(id) { Some(BroadcastRef { id }) } else { None }
+    }
+
+    /// Its number, if nobody refers to the broadcast any more.
+    pub fn release(&mut self, broadcast: BroadcastRef) -> Option<u32> {
+        let BroadcastRef { id } = broadcast;
+        self.release_id(id)
+    }
+
+    /// The same for a reference that is only a number, as [`Names::hold`] gives.
+    pub fn release_id(&mut self, id: u32) -> Option<u32> {
+        self.broadcasts.release(id)?;
+        self.departed.remove(&id);
+        Some(id)
+    }
+
+    pub fn open_track(&mut self, broadcast: &BroadcastRef, name: &str) -> Option<TrackRef> {
+        let (id, is_new) = self.tracks.open((broadcast.id, name.into()))?;
+        if is_new && !self.broadcasts.retain(broadcast.id) {
+            self.tracks.release(id);
+            return None;
+        }
+        Some(TrackRef { id, broadcast: broadcast.id })
+    }
+
+    /// Its broadcast's number, if nobody refers to that any more.
+    pub fn release_track(&mut self, track: TrackRef) -> Option<u32> {
+        let TrackRef { id, broadcast } = track;
+        self.tracks.release(id)?;
+        self.release_id(broadcast)
+    }
+
+    pub fn broadcast(&self, id: u32) -> Option<Broadcast> {
+        let (identity, path) = self.broadcasts.key(id)?;
+        Some((path.clone(), identity.clone()))
+    }
+
+    pub fn track(&self, id: TrackId) -> Option<Arc<str>> {
+        let (_, name) = self.tracks.key(id.0)?;
+        Some(name.clone())
+    }
+
+    /// The broadcasts in use that a claim of `claim` covers.
+    pub fn under(&self, claim: &Broadcast) -> Vec<u32>
+        ensures { (id : ℕ) → specs.Covers self.now claim.now id → specs.Has id result }
+    {
+        let (path, identity) = claim;
+        let ids = self.broadcasts.ids();
+        let mut found = Vec::new();
+        if !path.is_empty() {
+            if let Some(id) = ids.get(&(identity.clone(), path.clone())) {
+                found.push(*id);
+            }
+        }
+        let from = (identity.clone(), path.floor());
+        'names: for ((of, below), id) in ids.range((Bound::Included(&from), Bound::Unbounded)) {
+            if *of != *identity || !below.has_prefix(path) {
+                break;
+            }
+            found.push(*id);
+        }
+        found
+    }
+
+    pub fn depart(&mut self, id: u32, departure: Option<Departure>)
+        ensures { self.new.broadcasts ≡ self.old.broadcasts }
+    {
+        match departure {
+            Some(departure) => {
+                self.departed.insert(id, departure);
+            }
+            None => {
+                self.departed.remove(&id);
+            }
+        }
+    }
+
+    pub fn departed(&self, id: u32) -> Option<Departure> {
+        self.departed.get(&id).copied()
+    }
+
+    /// How many broadcasts and tracks are in use.
+    pub fn len(&self) -> (usize, usize) {
+        (self.broadcasts.len().0, self.tracks.len().0)
+    }
+}

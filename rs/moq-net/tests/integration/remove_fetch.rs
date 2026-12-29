@@ -171,6 +171,9 @@ async fn standalone_fetch_uses_one_shot_subscribe_with_group_end() {
 		}
 		assert_eq!(got, vec!["f0", "f1", "f2", "f3", "f4"]);
 		assert_eq!(fetched.end(), Some(500));
+		// The one-shot subscribe is demand until the publisher hears it ended, which can be after its
+		// last frame is read. A live subscription would outlast that while the group is held.
+		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert!(
 			track.subscription().is_none(),
 			"one-shot fetch creates no live subscription"

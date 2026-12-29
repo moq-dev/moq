@@ -71,7 +71,7 @@ async fn unwatched_renditions_cross_two_hops_without_payload() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_an_ambiguous_single_frame_marker_needs_a_live_probe() {
+async fn a_lone_frame_with_no_later_end_is_a_pause() {
 	for container in [Container::Legacy, Container::Raw, Container::Loc] {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = joined();
@@ -100,8 +100,7 @@ async fn only_an_ambiguous_single_frame_marker_needs_a_live_probe() {
 			};
 			Frame::new(timestamp, data)
 		};
-		// A small first sample, a trailing stop, and a small sample with positive duration
-		// all have enough context to place without probing.
+		// A trailing stop, or an end past the only frame, says the group holds media.
 		let mut first = track.append_group(frame(0, &[1])).unwrap();
 		first.write_frame(frame(1_500, &[])).unwrap();
 		first.finish().unwrap();
@@ -110,9 +109,10 @@ async fn only_an_ambiguous_single_frame_marker_needs_a_live_probe() {
 			.unwrap()
 			.finish_at(4_000)
 			.unwrap();
-		track.append_group(frame(4_000, &[])).unwrap().finish().unwrap();
+		// Timing alone tells, whatever the frame weighs.
+		track.append_group(frame(4_000, IDR)).unwrap().finish().unwrap();
 		track.append_group(frame(6_000, IDR)).unwrap().finish_at(8_000).unwrap();
-		// The same marker can declare an end at its timestamp.
+		// The same pause can declare an end at its timestamp.
 		track.append_group(frame(8_000, &[])).unwrap().finish_at(8_000).unwrap();
 		track
 			.append_group(frame(10_000, IDR))
@@ -122,11 +122,7 @@ async fn only_an_ambiguous_single_frame_marker_needs_a_live_probe() {
 		let _ended = track.finish().unwrap();
 		until_finished(&rendition).await;
 		assert_eq!(gaps(&rendition.snapshot()), [2, 4], "{container:?}");
-		assert_eq!(
-			probes(&rendition),
-			if container == Container::Raw { 0 } else { 2 },
-			"{container:?}"
-		);
+		assert_eq!(probes(&rendition), 0, "{container:?}");
 	}
 }
 
@@ -153,18 +149,12 @@ async fn final_group_without_a_declared_end_recovers_reordering_and_opus_duratio
 		.unwrap();
 	}
 	group.finish().unwrap();
-	create_with(
-		&audio.track,
-		hang::container::Frame {
-			timestamp: moq_net::Timestamp::ZERO,
-			payload: bytes::Bytes::from_static(&[0xf8, 0xff, 0xfe]),
-		},
-	)
-	.finish()
-	.unwrap();
+	let mut group = create_with(&audio.track, opus_frame(0));
+	opus_frame(20).write_to(&mut group).unwrap();
+	group.finish().unwrap();
 	video.finish();
 	audio.finish();
-	for (name, end) in [("video", 120), ("audio", 20)] {
+	for (name, end) in [("video", 120), ("audio", 40)] {
 		let rendition = test.rendition(name);
 		until_finished(&rendition).await;
 		assert_eq!(rendition.rows()[0].content, Some(Duration::from_millis(end)), "{name}");
@@ -173,7 +163,7 @@ async fn final_group_without_a_declared_end_recovers_reordering_and_opus_duratio
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_aborted_marker_candidate_only_loses_its_segment() {
+async fn a_group_aborted_at_its_first_frame_only_loses_its_segment() {
 	let test = Groups::with(&[], &["audio"]);
 	let mut audio = test.publish("audio");
 	let rendition = test.rendition("audio");
@@ -239,7 +229,8 @@ async fn only_a_skip_with_a_declared_end_stops_the_pending_group() {
 		let test = Groups::with(&[], &["audio"]);
 		let mut audio = test.publish("audio");
 		create_with(&audio.track, opus_frame(0)).finish_at(1_000).unwrap();
-		let group = create_with(&audio.track, opus_frame(1_000));
+		let mut group = create_with(&audio.track, opus_frame(1_000));
+		opus_frame(1_020).write_to(&mut group).unwrap();
 		if declared {
 			group.finish_at(1_500).unwrap();
 		} else {

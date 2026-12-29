@@ -1,0 +1,69 @@
+-- What each loop keeps true.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌≤◌
+use Rattle.kixel_relay.crate.given as given
+from Rattle.kixel_relay.specs.Routes use Apart, Held, If, Key, heard_of, least, offers_of, usable
+from Rattle.kixel_relay.types use peer-Heard as Heard
+from Rattle.kixel_route.specs.Rule use knows, route_order
+from Rattle.kixel_route.types use offer-Best as Best
+from Rattle.std.specs.Collections.BTree use Each
+from RattleGenerated.Prelude use None, Option, Some
+from native.List use length
+from std.List use [], ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub picked : Option (Best × Key) → Option Best
+picked None = None
+picked (Some it) = Some it.0
+
+abbrev pub table-least {𝓁} : given.table-least-given {𝓁, _}
+table-least = record {
+  usable = λ now.
+      (least now.current (picked now.pick) now.usable-iterator ≡ least now.current None now.args.usable)
+      × If (λ (it : Best × Key). it.1 ≡ route_order it.0 now.current) now.pick;
+}
+
+abbrev pub routes-impl-Router-usable {𝓁} : given.routes-impl-Router-usable-given {𝓁, _}
+routes-impl-Router-usable = record {
+  offers = λ now.
+      let router = now.self.now in
+      let known = knows [] router.dead router.closed in
+      let left = now.offers-iterator.left in
+      (now.usable ++ usable known router.peers left
+        ≡ usable known router.peers (offers_of (heard_of router.routes.heard now.origin)))
+      × Each (Held router.routes.me.relay.id) now.usable
+      × Each (λ (it : ℕ × Heard). Apart router.routes.me.relay.id it.1.offer) left
+      × (now.offers-iterator.len ≡ length left);
+}
+
+-- ---- What a neighbour's backlog queues
+
+abbrev pub stands-impl-Router-resolve_stand {𝓁} : given.stands-impl-Router-resolve_stand-given {𝓁, _}
+stands-impl-Router-resolve_stand = record { tier = λ now. now.self.old.out ≡ now.args.self.old.out; }
+
+abbrev pub backlog-impl-Router-begin {𝓁} : given.backlog-impl-Router-begin-given {𝓁, _}
+backlog-impl-Router-begin = record {
+  added = λ now. now.self.old.out ≡ now.args.self.old.out;
+  removed = λ now. now.self.old.out ≡ now.args.self.old.out;
+}
+
+-- Each claim it visits is told by one message at most.
+abbrev pub backlog-impl-Router-advance {𝓁} : given.backlog-impl-Router-advance-given {𝓁, _}
+backlog-impl-Router-advance = record {
+  due = λ now.
+      length now.self.old.out + length now.due-iterator ≤ length now.args.self.old.out + length now.due;
+}
+
+abbrev pub backlog-impl-Router-due {𝓁} : given.backlog-impl-Router-due-given {𝓁, _}
+backlog-impl-Router-due = record { all = λ now. length now.due ≤ now.limit; }
+
+-- A step costs at least 1, and tells two messages at most for each claim it costs.
+abbrev pub backlog-impl-Router-work_off {𝓁} : given.backlog-impl-Router-work_off-given {𝓁, _}
+backlog-impl-Router-work_off = record {
+  steps = λ now.
+      (length now.self.old.out + 2 * now.left ≤ length now.args.self.old.out + 2 * now.limit) × (now.left ≤ now.limit);
+  steps-measure = λ now. now.left;
+}

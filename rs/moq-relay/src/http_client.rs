@@ -189,7 +189,12 @@ pub(crate) fn server_tls(
 ) -> anyhow::Result<rustls::ClientConfig> {
 	let mut config = moq_tokio::tls::Connect::default();
 	config.provider = Some(tls.crypto_provider().clone());
-	config.root = roots.to_vec();
+	if !roots.is_empty() {
+		config.trust = moq_tokio::tls::Trust::Roots {
+			roots: roots.to_vec(),
+			system: false,
+		};
+	}
 	let mut client = config.build().context("failed to build HTTP server trust")?;
 	// The mesh verifier, hostname override and pins do not apply to HTTP servers.
 	// Share the identity resolver so certificate reloads reach both clients.
@@ -403,16 +408,18 @@ mod tests {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		for mode in ["insecure", "root", "fingerprint"] {
 			let mut mesh = moq_tokio::tls::Connect::default();
-			match mode {
-				"insecure" => mesh.insecure = Some(true),
-				"root" => mesh.root = vec![root.clone()],
-				"fingerprint" => {
-					mesh.fingerprint = vec![hex::encode(
-						rind::digest::digest(&rind::digest::SHA256, cert.der()).as_ref(),
-					)]
-				}
+			mesh.trust = match mode {
+				"insecure" => moq_tokio::tls::Trust::Insecure,
+				"root" => moq_tokio::tls::Trust::Roots {
+					roots: vec![root.clone()],
+					system: false,
+				},
+				"fingerprint" => moq_tokio::tls::Trust::fingerprints([hex::encode(
+					rind::digest::digest(&rind::digest::SHA256, cert.der()).as_ref(),
+				)])
+				.unwrap(),
 				_ => unreachable!(),
-			}
+			};
 			for trusted in [false, true] {
 				let auth = crate::auth::Config {
 					root: if trusted { vec![root.clone()] } else { Vec::new() },
@@ -575,12 +582,17 @@ mod tests {
 		};
 		let mut config = moq_tokio::tls::Connect::default();
 		config.provider = Some(Arc::new(rind_rustls::default_provider()));
-		config.root = vec![write("mesh.pem", mesh.cert.pem())];
-		config.cert = Some(write("client.pem", identity.pem()));
-		config.key = Some(write(
-			"client-key.pem",
-			pem::encode(&pem::Pem::new("PRIVATE KEY", identity_key.serialized_der())),
-		));
+		config.trust = moq_tokio::tls::Trust::Roots {
+			roots: vec![write("mesh.pem", mesh.cert.pem())],
+			system: false,
+		};
+		config.identity = moq_tokio::tls::ClientIdentity::Files {
+			cert: write("client.pem", identity.pem()),
+			key: write(
+				"client-key.pem",
+				pem::encode(&pem::Pem::new("PRIVATE KEY", identity_key.serialized_der())),
+			),
+		};
 		let mesh_tls = config.build().unwrap();
 		let api_root = write("api.pem", api.cert.pem());
 		let mut roots = rustls::RootCertStore::empty();

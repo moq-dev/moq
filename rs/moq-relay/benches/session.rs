@@ -1,6 +1,6 @@
 //! The model benchmark's scenarios through the relay's admission, cluster, and stats.
 //!
-//! Run with `cargo bench -p moq-relay --features test-support --bench session`.
+//! Run with `cargo bench -p moq-relay --features _test --bench session`.
 
 #[path = "../../moq-net/benches/session/mod.rs"]
 mod session;

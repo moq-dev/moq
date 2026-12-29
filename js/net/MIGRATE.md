@@ -2,6 +2,24 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### Choose compatible connection options
+
+For both `Connection.connect` and `new Connection`, replace `websocket: { enabled: false }` with `websocket: false` and do the same for `webtransport`.
+Remove `enabled: true` and keep any other options. Both transports default to enabled, and at least one must stay enabled.
+Drop `algorithm` from each `serverCertificateHashes` entry. The hash is always SHA-256.
+
+When passing a connected `transport` to `Connection.connect`, remove `versions`, `urlAuth`, `webtransport`, and `websocket`.
+When using a binary `setupToken`, omit both `tokens` and `urlAuth`.
+
+For `new Connection`, omit `share: true` when passing caller-owned origins, transport options, credentials, `urlAuth`, `backoff`, `timeout`, `goaway`, or `cost`.
+Omit `share` to let the handle choose a private loop when needed, or set `share: false` to require one.
+
+`Connection.ConnectProps` and `Connection.Props` are now unions. Replace `interface MyProps extends Connection.Props` with an intersection such as `type MyProps = Connection.Props & { name: string }`.
+To omit a property while preserving the combinations, distribute `Omit` over the union with `type WithoutUrl<T> = T extends unknown ? Omit<T, "url"> : never`.
+If `share` is a boolean variable, narrow it before including private options, for example `new Connection(share ? { url, share } : { url, share, tokens })`.
+
 ## 0.22.x (next patch)
 
 ### Resume fill groups at the requested frame

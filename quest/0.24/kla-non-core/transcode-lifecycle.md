@@ -26,7 +26,7 @@ Scope:
 
 Public API: none. Wire: none.
 
-Decided 2026-12-22 (maintainer, 0.22 release audit): `#12845` is reverted to `0.23` ([moq-dev/moq#13279](https://github.com/moq-dev/moq/pull/13279), [transcode-warm-pool](/quest/0.23/transcode-warm-pool.md)), so drop the warm-pool transitions here and prove the baseline `moq-transcode` rung, feed, and billing lifecycle.
+Decided 2026-12-22 (maintainer, 0.22 release audit): `#12845` is reverted to `0.23` ([moq-dev/moq#13279](https://github.com/moq-dev/moq/pull/13279)), so drop the warm-pool transitions here and prove the baseline `moq-transcode` rung, feed, and billing lifecycle.
 
 ## Related
 

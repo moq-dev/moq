@@ -7,7 +7,9 @@ use crate::listen;
 use crate::quic::Resolved;
 use crate::quic::ServerId;
 use futures_util::future::BoxFuture;
+#[cfg(feature = "http-cert")]
 use moq_crypto::tls::FingerprintVerifier;
+#[cfg(feature = "http-cert")]
 use moq_net::loopback;
 use std::io;
 use std::net;
@@ -32,10 +34,12 @@ fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 }
 
 /// The longest body a fingerprint fetch reads: SHA-256 as hex, and a line ending.
+#[cfg(feature = "http-cert")]
 const MAX_FINGERPRINT: usize = 64 + "\r\n".len();
 
 /// Fetch the certificate fingerprint served at `url`, from that host alone and reading at
 /// most [`MAX_FINGERPRINT`] bytes.
+#[cfg(feature = "http-cert")]
 async fn fetch_fingerprint(url: url::Url) -> Result<[u8; 32]> {
 	let fetch = |err: reqwest::Error| Error::FetchFingerprint(crate::error::message(err));
 	let mut response = reqwest::Client::builder()
@@ -114,7 +118,7 @@ pub enum Error {
 
 	/// A client on a simulated host was asked to look a name up, which only a real resolver can.
 	/// The payload is the name.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	#[error("{0} can't be resolved from a simulated host; dial an IP literal or pinned addresses")]
 	SimResolve(String),
 
@@ -222,6 +226,10 @@ pub enum Error {
 	/// each reads back only its own encoding.
 	#[error("QUIC-LB connection IDs cannot be combined with per-core workers")]
 	ShardWithQuicLb,
+
+	/// A shared custom generator was supplied for a reuseport listener.
+	#[error("invalid connection ID generator")]
+	CidGenerator(#[source] crate::quic::CidsError),
 
 	/// The stateless reset secret file could not be read or does not hold 64 hexadecimal characters.
 	#[error("invalid stateless reset secret")]
@@ -363,7 +371,7 @@ pub(crate) struct Client {
 pub struct Dialer {
 	endpoint: driver::endpoint::Endpoint,
 	/// Whether the server listens on a simulated host, where only QUIC reaches the network.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	simulated: bool,
 }
 
@@ -379,7 +387,7 @@ impl Dialer {
 	pub(crate) fn is_running(&self) -> bool {
 		self.endpoint.is_running()
 	}
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub(crate) fn is_simulated(&self) -> bool {
 		self.simulated
 	}
@@ -447,7 +455,7 @@ enum Socket {
 	/// A UDP socket at this address
 	Udp(net::SocketAddr),
 	/// This port, or an ephemeral one for 0, on a simulated host
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	Sim(driver::sim::Host, u16),
 	/// A server's endpoint, which the client shares and never replaces or closes
 	Server(Dialer),
@@ -458,7 +466,7 @@ impl Bind {
 	fn ephemeral(&self) -> bool {
 		match &self.socket {
 			Socket::Udp(addr) => addr.port() == 0,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Socket::Sim(_, port) => *port == 0,
 			Socket::Server(_) => false,
 		}
@@ -472,7 +480,7 @@ impl Bind {
 					.map_err(|err| Error::BindSocket(crate::error::bind(*addr, err)))?;
 				Ok((socket.into(), None))
 			}
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Socket::Sim(host, port) => {
 				let (socket, seed) = host.bind(*port).map_err(Error::BindSocket)?;
 				Ok((socket.into(), Some(seed)))
@@ -501,7 +509,7 @@ impl Bind {
 	fn at(&self, addr: net::SocketAddr) -> Result<Self> {
 		let socket = match &self.socket {
 			Socket::Udp(current) => Socket::Udp(in_family(addr, current.ip())?),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Socket::Sim(host, _) => {
 				let addr = in_family(addr, host.ip())?;
 				let host = match addr.ip().is_unspecified() {
@@ -559,25 +567,27 @@ impl Client {
 	pub fn is_simulated(&self) -> bool {
 		match &self.endpoints.lock().unwrap().bind.socket {
 			Socket::Udp(_) => false,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Socket::Sim(..) => true,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Socket::Server(dialer) => dialer.simulated,
-			#[cfg(not(feature = "test-support"))]
+			#[cfg(not(feature = "_test"))]
 			Socket::Server(_) => false,
 		}
 	}
 
 	pub fn new(
 		config: &connect::Config,
+		tls: &crate::tls::Connect,
 		quic: &crate::quic::Config,
 		provider: crate::crypto::Provider,
 	) -> Result<Self> {
-		Self::udp(config, quic, provider, client_udp)
+		Self::udp(config, tls, quic, provider, client_udp)
 	}
 
 	fn udp(
 		config: &connect::Config,
+		tls: &crate::tls::Connect,
 		quic: &crate::quic::Config,
 		provider: crate::crypto::Provider,
 		default: impl FnOnce() -> std::io::Result<(net::SocketAddr, net::UdpSocket)>,
@@ -587,6 +597,7 @@ impl Client {
 		if let Some(addr) = config.bind {
 			return Self::bound(
 				config,
+				tls,
 				quic,
 				Bind {
 					socket: Socket::Udp(addr),
@@ -600,18 +611,20 @@ impl Client {
 			provider,
 		};
 		let endpoint = bind.start(socket.into(), None)?;
-		Self::started(config, quic, bind, endpoint)
+		Self::started(config, tls, quic, bind, endpoint)
 	}
 
 	/// [`Self::new`], dialing from `dialer`'s endpoint instead of binding a socket.
 	pub fn shared(
 		config: &connect::Config,
+		tls: &crate::tls::Connect,
 		quic: &crate::quic::Config,
 		provider: crate::crypto::Provider,
 		dialer: Dialer,
 	) -> Result<Self> {
 		Self::bound(
 			config,
+			tls,
 			quic,
 			Bind {
 				socket: Socket::Server(dialer),
@@ -621,15 +634,17 @@ impl Client {
 	}
 
 	/// [`Self::new`], binding each endpoint on `host` at the configured port.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub fn simulated(
 		config: &connect::Config,
+		tls: &crate::tls::Connect,
 		quic: &crate::quic::Config,
 		provider: crate::crypto::Provider,
 		host: driver::sim::Host,
 	) -> Result<Self> {
 		Self::bound(
 			config,
+			tls,
 			quic,
 			Bind {
 				socket: Socket::Sim(host, config.resolve().bind.port()),
@@ -638,13 +653,19 @@ impl Client {
 		)
 	}
 
-	fn bound(config: &connect::Config, quic: &crate::quic::Config, bind: Bind) -> Result<Self> {
+	fn bound(
+		config: &connect::Config,
+		tls: &crate::tls::Connect,
+		quic: &crate::quic::Config,
+		bind: Bind,
+	) -> Result<Self> {
 		let endpoint = bind.endpoint()?;
-		Self::started(config, quic, bind, endpoint)
+		Self::started(config, tls, quic, bind, endpoint)
 	}
 
 	fn started(
 		config: &connect::Config,
+		tls: &crate::tls::Connect,
 		quic: &crate::quic::Config,
 		bind: Bind,
 		endpoint: driver::endpoint::Endpoint,
@@ -676,8 +697,8 @@ impl Client {
 			endpoints,
 			owner: None,
 			transport,
-			http_bootstrap: crate::tls::allows_http_bootstrap(&config.tls),
-			host_name: config.tls.host_name.clone(),
+			http_bootstrap: crate::tls::allows_http_bootstrap(tls),
+			host_name: tls.host_name.clone(),
 			failover_delay: resolved.race,
 			resolution_delay: resolved.resolution_delay,
 			keylog,
@@ -796,7 +817,10 @@ impl Client {
 		let mut url = addr.url().clone();
 		let mut config = tls.clone();
 		// Whether the configured trust verifies the server, rather than a pin fetched over plaintext.
+		#[cfg(feature = "http-cert")]
 		let mut trusted = true;
+		#[cfg(not(feature = "http-cert"))]
+		let trusted = true;
 
 		let target = url.host().ok_or(Error::InvalidDnsName)?;
 		// URL brackets delimit IPv6 literals, but aren't part of the TLS server name.
@@ -817,7 +841,7 @@ impl Client {
 		let candidates = match addr.addresses() {
 			Some(addrs) => crate::resolve::Candidates::fixed(addrs.iter().copied()),
 			// A simulation has its own numeric addresses and no host resolver or NAT64.
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			None if self.is_simulated() => {
 				let ip = match target {
 					url::Host::Ipv4(ip) => ip.into(),
@@ -843,15 +867,25 @@ impl Client {
 
 				tracing::warn!(url = %RedactedUrl::new(&fingerprint), "performing insecure HTTP request for certificate");
 
-				// Even a plaintext fetch builds reqwest's TLS stack, which panics without a
-				// process default when another crate in the graph builds it as `rustls-no-provider`.
-				crate::crypto::install_default();
+				#[cfg(feature = "http-cert")]
+				{
+					// Even a plaintext fetch builds reqwest's TLS stack, which panics without a
+					// process default when another crate in the graph builds it as `rustls-no-provider`.
+					crate::crypto::install_default();
 
-				let fingerprint = fetch_fingerprint(fingerprint).await?;
+					let fingerprint = fetch_fingerprint(fingerprint).await?;
 
-				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint])?;
-				config.dangerous().set_certificate_verifier(Arc::new(verifier));
-				trusted = false;
+					let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint])?;
+					config.dangerous().set_certificate_verifier(Arc::new(verifier));
+					trusted = false;
+				}
+				#[cfg(not(feature = "http-cert"))]
+				{
+					return Err(Error::FetchFingerprint(
+						"the `http-cert` feature is disabled; enable it to use http:// certificate fingerprint bootstrap"
+							.into(),
+					));
+				}
 			} else {
 				tracing::warn!(
 					"ignoring insecure http:// fingerprint bootstrap; using the configured TLS verification"
@@ -997,7 +1031,7 @@ fn client_status(err: &web::Error) -> Option<u16> {
 pub(crate) struct Server {
 	pub quic: driver::endpoint::Endpoint,
 	/// Whether it listens on a simulated host.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	simulated: bool,
 	/// Builds each accepted client's identity against the listener's current roots.
 	pub(crate) tls: crate::tls::Serve,
@@ -1064,14 +1098,18 @@ pub(crate) enum PreHandshakePermit {
 
 pub(crate) struct Options {
 	pub config: listen::Config,
+	pub routing: listen::Routing,
+	#[cfg(any(feature = "_relay", test))]
+	pub relay: crate::server::Relay,
 	pub quic: Resolved,
 	/// The application protocols offered, most preferred first.
 	pub alpns: Vec<&'static str>,
-	pub member: Option<listen::Socket>,
+	/// The bound socket to serve, or `None` to bind the configured address.
+	pub socket: Option<crate::worker::Socket>,
 	pub tls: crate::tls::Serve,
 	pub demux: super::demux::Demux,
 	/// Bind on this simulated host instead of a UDP socket.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub sim: Option<driver::sim::Host>,
 }
 
@@ -1079,12 +1117,15 @@ impl Server {
 	pub fn new(options: Options) -> Result<Self> {
 		let Options {
 			config,
+			routing,
+			#[cfg(any(feature = "_relay", test))]
+			relay,
 			quic,
 			alpns,
-			member,
+			socket,
 			tls: served,
 			demux,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			sim,
 		} = options;
 		let mut transport = transport(&quic, "server")?;
@@ -1113,17 +1154,15 @@ impl Server {
 		server.transport = transport;
 		// Advertise the preferred_address transport parameter (RFC 9000 §9.6).
 		// The driver allocates a fresh CID + reset token for the address during the handshake.
-		server.preferred_address_v4 = config.preferred_v4;
-		server.preferred_address_v6 = config.preferred_v6;
+		server.preferred_address_v4 = routing.preferred_v4;
+		server.preferred_address_v6 = routing.preferred_v6;
 
-		let listen = config
-			.bind
-			.as_ref()
-			.map(crate::listen::Bind::resolve)
-			.transpose()
-			.map_err(Error::ResolveBind)?
-			.unwrap_or(crate::server::DEFAULT_BIND);
-		let load_balancer = config.load_balancer();
+		// A supplied socket replaces the configured address, which is then not looked up.
+		let listen = match (&socket, &config.bind) {
+			(None, Some(bind)) => bind.resolve().map_err(Error::ResolveBind)?,
+			_ => crate::server::DEFAULT_BIND,
+		};
+		let load_balancer = routing.load_balancer();
 
 		let mut endpoint_config = driver::endpoint::Config::default().with_server(server);
 		// The demux, and the shard steering filter, tell QUIC from the WebRTC media
@@ -1134,7 +1173,7 @@ impl Server {
 		if let Some(secret) = &config.reset.secret {
 			let secret = crate::secret::Secret::read(secret).map_err(Error::ResetSecret)?;
 			#[cfg(any(feature = "_relay", test))]
-			let secret = match &config.reset.label {
+			let secret = match &relay.reset_label {
 				Some(label) => secret.derive(&provider, label)?,
 				None => secret,
 			};
@@ -1142,8 +1181,13 @@ impl Server {
 		}
 
 		let mut forward = None;
-		// Configure connection ID generator with server ID if provided
-		if let Some(shard) = member.as_ref().map(listen::Socket::shard) {
+		if let Some(cids) = &config.cids {
+			// `listen` refuses one alongside a QUIC-LB server ID.
+			let (worker, shard) = socket
+				.as_ref()
+				.map_or((0, None), |socket| (socket.worker(), socket.shard()));
+			endpoint_config.cid_generator = Some(cids.build(worker, shard).map_err(Error::CidGenerator)?);
+		} else if let Some(shard) = socket.as_ref().and_then(crate::worker::Socket::shard) {
 			if load_balancer.is_some() {
 				return Err(Error::ShardWithQuicLb);
 			}
@@ -1152,12 +1196,9 @@ impl Server {
 				count = shard.count(),
 				"encoding the shard in connection IDs"
 			);
-			endpoint_config.cid_generator = Some(Arc::new(move || {
-				let mut cids = kuic::RandomConnectionIdGenerator::default();
-				cids.set_shard(shard.index(), shard.count())
-					.set_generations(shard.generations());
-				Box::new(cids)
-			}));
+			let mut cids = kuic::RandomConnectionIdGenerator::default();
+			cids.set_shard(shard.index(), shard.count(), shard.handoff());
+			endpoint_config.cid_generator = Some(Arc::new(cids));
 		} else if let Some(load_balancer) = load_balancer {
 			let server_id = load_balancer.id;
 			let nonce_len = load_balancer.nonce;
@@ -1183,14 +1224,15 @@ impl Server {
 					&provider,
 				)?);
 			}
-			endpoint_config.cid_generator = Some(Arc::new(move || {
-				Box::new(driver::forward::ServerIdGenerator::new(&server_id.0, nonce_len))
-			}));
+			endpoint_config.cid_generator = Some(Arc::new(driver::forward::ServerIdGenerator::new(
+				&server_id.0,
+				nonce_len,
+			)));
 		}
 
 		// A group socket was released only after every member bound and the
 		// steering filter covered the final array.
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		let simulated = match &sim {
 			Some(host) => {
 				let (socket, seed) = host.bind(listen.port()).map_err(Error::BindSocket)?;
@@ -1199,13 +1241,13 @@ impl Server {
 			}
 			None => None,
 		};
-		#[cfg(not(feature = "test-support"))]
+		#[cfg(not(feature = "_test"))]
 		let simulated = None;
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		let on_sim = simulated.is_some();
-		let socket: driver::endpoint::Socket = match (simulated, member) {
+		let socket: driver::endpoint::Socket = match (simulated, socket) {
 			(Some(socket), _) => socket,
-			(None, Some(member)) => member.into_inner().into(),
+			(None, Some(socket)) => socket.into_inner().into(),
 			(None, None) => crate::bind::udp(crate::bind::Udp::new(listen))
 				.map_err(|err| Error::BindSocket(crate::error::bind(listen, err)))?
 				.into(),
@@ -1220,7 +1262,7 @@ impl Server {
 		.map_err(endpoint_error)?;
 		super::demux::attach(&listener, &quic);
 		#[cfg(any(feature = "_relay", test))]
-		let per_source = config
+		let per_source = relay
 			.pre_handshake
 			.map(|policy| crate::source::Limit::new(None, Some(policy.max_per_source.get()), None));
 		#[cfg(not(any(feature = "_relay", test)))]
@@ -1232,7 +1274,7 @@ impl Server {
 
 		Ok(Self {
 			quic,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			simulated: on_sim,
 			tls: served,
 			_peers: peers,
@@ -1244,7 +1286,7 @@ impl Server {
 	pub fn dialer(&self) -> Dialer {
 		Dialer {
 			endpoint: self.quic.clone(),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			simulated: self.simulated,
 		}
 	}

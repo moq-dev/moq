@@ -39,15 +39,15 @@
 //! relaying its audio, video, and AMF0 script data messages (enhanced-RTMP multitrack
 //! included) to that remote as received. Nothing is transcoded, so the remote must take the client's
 //! codecs and framing. AMF3 data messages are skipped, as they are by [`Publish::accept`].
-//! [`Publish::forward_with`] picks whether the remote outlives a failure of the local broadcast.
+//! An [`Isolation`] picks whether the remote outlives a failure of the local broadcast.
 //!
 //! A command-line interface is provided by the `moq-cli` binary, on top of this
 //! library.
 //!
 //! RTMPS (RTMP over TLS) is supported two ways:
 //!
-//! - **Let the gateway terminate TLS**: call [`Server::with_tls`] with
-//!   [`Tls::Optional`] and a `rustls::ServerConfig`, and the listener serves
+//! - **Let the gateway terminate TLS**: set [`Config::tls`] to
+//!   [`Tls::Optional`] with a `rustls::ServerConfig`, and the listener serves
 //!   `rtmps://` alongside `rtmp://` on the same port, telling them apart by the
 //!   client's first byte. [`Tls::Required`] refuses the plaintext clients and
 //!   serves `rtmps://` only.
@@ -80,13 +80,16 @@ mod server;
 mod test;
 mod wire;
 
-/// Default FLV release delay and stalled-group budget.
-const DEFAULT_DELAY: Duration = Duration::from_millis(500);
-
-/// The delay of an export that holds frames for `delay`, then releases them.
+/// Have `export` hold each frame for `delay` before releasing it, or as long as its source needs.
 #[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
-fn released(delay: Duration) -> moq_mux::container::Delay {
-	moq_mux::container::Delay::default().with_min(delay).with_max(delay)
+fn delayed<S: moq_mux::catalog::Stream>(
+	export: moq_mux::container::flv::Export<S>,
+	delay: Option<Duration>,
+) -> moq_mux::container::flv::Export<S> {
+	match delay {
+		Some(delay) => export.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay)),
+		None => export.with_auto_delay(),
+	}
 }
 
 pub use cache::HeaderCache;
@@ -94,6 +97,6 @@ pub use dial::{Client, Connect, Forward, Message, MessageKind, Pull, Push};
 pub use error::{Error, Result};
 pub use receive::Receive;
 pub use server::{
-	Conn, Export, Forwarded, Import, Importer, Isolation, Play, Publish, Published, Request, Server, Stream, Tls,
-	configure_socket,
+	Config, Conn, Export, Forwarded, Import, Importer, Isolation, Play, Publish, Published, Request, Server, Stream,
+	Tls, configure_socket,
 };

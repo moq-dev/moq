@@ -18,7 +18,7 @@
 //! unopinionated about auth: the embedder (e.g. a relay verifying the stream key
 //! as a JWT) owns that policy.
 //!
-//! RTMPS (RTMP over TLS): [`Server::with_tls`] with [`Tls::Optional`] makes the
+//! RTMPS (RTMP over TLS): [`Config::tls`] set to [`Tls::Optional`] makes the
 //! listener terminate TLS before the RTMP handshake for any client that opens with
 //! a ClientHello, so `rtmps://` and `rtmp://` clients share one port with no other
 //! change; [`Tls::Required`] refuses the plaintext ones.
@@ -210,7 +210,7 @@ pub(crate) enum Transport {
 	/// A plaintext TCP connection (`rtmp://`).
 	Plain(TcpStream),
 
-	/// A TLS connection (`rtmps://`): terminated by [`Server::with_tls`], or dialed with
+	/// A TLS connection (`rtmps://`): terminated by a [`Server`], or dialed with
 	/// [`crate::Connect::with_tls`]. Boxed because a `TlsStream` is large relative to a
 	/// bare `TcpStream`.
 	Tls(Box<tokio_rustls::TlsStream<TcpStream>>),
@@ -269,10 +269,20 @@ pub enum Tls {
 	Required(std::sync::Arc<rustls::ServerConfig>),
 }
 
+/// How a [`Server`] listens.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct Config {
+	/// Whether to serve RTMPS (`rtmps://`) on the port. The default, [`Tls::Off`],
+	/// serves plaintext only. Build the TLS config with `moq_tokio::tls::Listen::server_config`
+	/// and an empty ALPN list (`vec![]`). Its resolver picks up reloaded certificate files
+	/// and renewals from a configured ACME resolver on new connections.
+	pub tls: Tls,
+}
+
 /// An RTMP server that yields each connection's pending request as a [`Request`].
 ///
-/// Build it with [`bind`](Self::bind), optionally enable RTMPS with [`with_tls`](Self::with_tls),
-/// then loop on [`accept`](Self::accept). The
+/// Build it with [`bind`](Self::bind), then loop on [`accept`](Self::accept). The
 /// handshake and the connect exchange happen inside `accept`, so a [`Request`] is
 /// only produced once a client actually wants to publish or play.
 pub struct Server {
@@ -301,31 +311,23 @@ pub struct Server {
 }
 
 impl Server {
-	/// Bind an RTMP listener on `addr` (RTMP's well-known port is 1935).
-	pub async fn bind(addr: SocketAddr) -> Result<Self> {
-		let listener = TcpListener::from_std(kuic_sock::bind::tcp(addr)?)?;
-
-		Ok(Self {
-			listener,
-			tls: None,
-			plaintext: true,
-			pending: Pending::new(),
-			accept_delay: ACCEPT_RETRY_MIN,
-			accept_retry: None,
-		})
-	}
-
-	/// Serve RTMPS (`rtmps://`) on this port as `tls` says. The default, [`Tls::Off`],
-	/// serves plaintext only. Build the config with `moq_tokio::tls::Listen::server_config`
-	/// and an empty ALPN list (`vec![]`). Its resolver picks up reloaded certificate files
-	/// and renewals from a configured ACME resolver on new connections.
-	pub fn with_tls(mut self, tls: Tls) -> Self {
-		(self.tls, self.plaintext) = match tls {
+	/// Bind an RTMP listener on `addr` (RTMP's well-known port is 1935), as `config` says.
+	pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
+		let (tls, plaintext) = match config.tls {
 			Tls::Off => (None, true),
 			Tls::Optional(config) => (Some(config.into()), true),
 			Tls::Required(config) => (Some(config.into()), false),
 		};
-		self
+		let listener = TcpListener::from_std(kuic_sock::bind::tcp(addr)?)?;
+
+		Ok(Self {
+			listener,
+			tls,
+			plaintext,
+			pending: Pending::new(),
+			accept_delay: ACCEPT_RETRY_MIN,
+			accept_retry: None,
+		})
 	}
 
 	/// The local address the listener is bound to.
@@ -578,22 +580,24 @@ pub struct Publish<S = Conn> {
 	peer: SocketAddr,
 }
 
-/// How a failure of one leg of a [`Publish::forward_with`] affects the other.
+/// How a failure of one leg of a [`Publish::forward`] affects the other.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Isolation {
-	/// Either leg failing ends both, as [`Publish::forward`] does.
+	/// Either leg failing ends both, and a broadcast path the origin refuses rejects the
+	/// client before the remote is dialed.
 	#[default]
 	Coupled,
 	/// The local broadcast failing leaves the remote running: a refused path, a timestamp
-	/// restart, or the broadcast closing. The remote failing still ends both.
+	/// restart, or the broadcast closing. A failed broadcast ends at once and is not
+	/// reopened. The remote failing still ends both.
 	ProtectRemote,
 }
 
-/// How each leg of a [`Publish::forward_with`] ended.
+/// How each leg of a [`Publish::forward`] ended.
 ///
 /// A leg ended by the other's failure, or by the client's connection failing, reports that
-/// same error.
+/// same error. Use [`joined`](Self::joined) when either failing is a failure.
 #[derive(Clone, Debug)]
 #[must_use = "either leg may have failed"]
 #[non_exhaustive]
@@ -614,8 +618,9 @@ impl Forwarded {
 		}
 	}
 
-	/// The first failure of either leg.
-	fn joined(self) -> Result<()> {
+	/// `Ok` once both legs ended cleanly, otherwise the local failure, or the remote's when
+	/// only it failed.
+	pub fn joined(self) -> Result<()> {
 		self.local.and(self.remote)
 	}
 }
@@ -673,36 +678,27 @@ impl<S: Stream> Publish<S> {
 	/// (`onMetaData`, cue points, captions), each with its payload and timestamp as sent,
 	/// including script data and malformed tags the [`Import`] skips. The remote must
 	/// accept whatever the client sends, its codecs and enhanced-RTMP multitrack included,
-	/// since nothing is transcoded for it. AMF3 data messages are skipped.
+	/// since nothing is transcoded for it. AMF3 data messages are skipped. Returns how each
+	/// leg ended.
 	///
 	/// `dial` opens the remote publish, typically [`Client::forward`](crate::Client::forward)
 	/// bounded by the caller's own deadline. It runs while the client waits for its reply, so
 	/// the client is told its publish succeeded only once the remote accepted it, and is
-	/// rejected when `dial` fails. `dial` starts only once the broadcast path is reserved, so a
-	/// refused path never reaches the remote, and a client that leaves first drops `dial`
-	/// unfinished, so a remote not yet asked to publish never is for a client already gone. The two legs end together: the remote failing, closing, or
-	/// sending an error status closes the client's connection, a failure of the import (such
-	/// as a timestamp restart) ends the remote's, and the client unpublishing or
-	/// disconnecting does the same to the remote. The client runs at the remote's pace, as it
-	/// would dialing the remote itself: a remote slower than the client backpressures it, and
-	/// one that takes no data for the media deadline ends both legs. Use
-	/// [`forward_with`](Self::forward_with) to keep the remote running when the import fails.
-	pub async fn forward<R: Stream>(
-		self,
-		import: Import<'_>,
-		dial: impl Future<Output = Result<Forward<R>>>,
-	) -> Result<()> {
-		self.forward_with(import, dial, Isolation::Coupled).await.joined()
-	}
-
-	/// Accept and relay the publish like [`forward`](Self::forward), with `isolation` deciding
-	/// whether one leg outlives the other's failure, and report how each leg ended.
+	/// rejected when `dial` fails. `dial` starts only once the broadcast path is reserved or
+	/// refused, and a client that leaves first drops it unfinished, so a remote not yet asked to
+	/// publish never is for a client already gone.
 	///
-	/// Under [`Isolation::ProtectRemote`] a broadcast path the origin refuses no longer rejects
-	/// the client: `dial` runs anyway and the publish is only relayed. A local leg that fails
-	/// ends its broadcast at once and is not reopened. The ingest's [`Stop`](moq_mux::Stop)
-	/// ends both legs under either policy.
-	pub async fn forward_with<R: Stream>(
+	/// The remote failing, closing, or sending an error status closes the client's connection,
+	/// and the client unpublishing or disconnecting does the same to the remote. `isolation`
+	/// decides whether a failure of the import (a refused broadcast path, or a timestamp
+	/// restart) ends the remote's leg too: under [`Isolation::Coupled`] a refused path rejects
+	/// the client without polling `dial`, while under [`Isolation::ProtectRemote`] the publish
+	/// is only relayed. The ingest's [`Stop`](moq_mux::Stop) ends both legs under either policy.
+	///
+	/// The client runs at the remote's pace, as it would dialing the remote itself: a remote
+	/// slower than the client backpressures it, and one that takes no data for the media
+	/// deadline ends both legs.
+	pub async fn forward<R: Stream>(
 		self,
 		import: Import<'_>,
 		dial: impl Future<Output = Result<Forward<R>>>,
@@ -1244,9 +1240,7 @@ impl<S: Stream> Play<S> {
 			.await
 			.map_err(|e| crate::Error::Session(format!("init FLV export: {e}")))?
 			.select(select);
-		let mut export = FlvExport::new(source, stream)
-			.with_delay(crate::released(delay))
-			.with_multitrack(capabilities.multitrack);
+		let mut export = crate::delayed(FlvExport::new(source, stream), delay).with_multitrack(capabilities.multitrack);
 
 		// Resolve the catalog and codec headers before Play.Start, too. Otherwise a
 		// broadcast that never produces a playable FLV header looks successful to the
@@ -1414,18 +1408,22 @@ pub struct Export<'a> {
 	pub subscriber: &'a origin::Consumer,
 	/// The broadcast to serve, relative to the consumer's root.
 	pub broadcast: moq_net::Path,
-	/// The FLV release delay and stalled-group budget. Defaults to 500 ms; zero releases
-	/// available frames immediately without deadline drops.
-	pub delay: Duration,
+	/// How far behind the source each frame is released, and how late a stalled group may fall
+	/// before it is skipped. `None`, the default, sizes it from the source: 500 ms past the
+	/// largest `delay + jitter` its catalog declares, so one that arrives in bursts, such as HLS
+	/// segments, goes out whole. Too short a delay for the source fails with
+	/// [`EmptyTrack`](moq_mux::Error::EmptyTrack); zero releases available frames immediately
+	/// without deadline drops.
+	pub delay: Option<Duration>,
 }
 
 impl<'a> Export<'a> {
-	/// Serve `broadcast` from `subscriber` with the default delay.
+	/// Serve `broadcast` from `subscriber`, as far behind it as it needs.
 	pub fn new(subscriber: &'a origin::Consumer, broadcast: impl Into<moq_net::Path>) -> Self {
 		Self {
 			subscriber,
 			broadcast: broadcast.into(),
-			delay: crate::DEFAULT_DELAY,
+			delay: None,
 		}
 	}
 }
@@ -1461,13 +1459,13 @@ pub(crate) fn play_selection(
 	let audio_refused = if capabilities.multitrack {
 		catalog
 			.audio
-			.enabled()
+			.autoselected()
 			.map(|(_, config)| config)
 			.find(|config| !audio_playable(config))
-	} else if catalog.audio.enabled().any(|(_, config)| audio_playable(config)) {
+	} else if catalog.audio.autoselected().any(|(_, config)| audio_playable(config)) {
 		None
 	} else {
-		catalog.audio.enabled().next().map(|(_, config)| config)
+		catalog.audio.autoselected().next().map(|(_, config)| config)
 	};
 	if let Some(config) = audio_refused {
 		return Err(match audio_fourcc(&config.codec) {

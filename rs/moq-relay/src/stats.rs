@@ -27,34 +27,28 @@ pub enum Mode {
 /// Configuration for the relay's stats collection.
 ///
 /// Set `mode = "full"` or `enabled = true` to attach a [`moq_stats::Producer`] to every session
-/// the relay accepts (and every cluster dial). The producer publishes a single
-/// `<prefix>/node/<node>` broadcast (or `<prefix>/node` when [`Self::node`] is
-/// unset) on the cluster origin, under a fresh identity each run. The broadcast
-/// carries a `totals.json` track of per-tier totals, one `<bucket>/bucket.<epoch>.json`
+/// the relay accepts (and every cluster dial). For every root a session is scoped to and
+/// every prefix its grant lets it read, called a level, the producer publishes a
+/// `<level>/<prefix>/node/<node>` broadcast (or `<level>/<prefix>/node` when [`Self::node`]
+/// is unset) on the cluster origin while such a session lives: a grant to read a path reads its
+/// stats, and no others'. It covers the traffic on the paths at or beneath the level, named
+/// relative to it, and the sessions scoped to it or beneath it. It carries a `totals.json`
+/// track of per-tier totals, one `<bucket>/bucket.<epoch>.json`
 /// track per [`Self::depth`] bucket with its per-path traffic and per-label
-/// sessions, and presence and prefix tracks on request, each a compressed JSON
-/// track; see `moq_stats` for the wire format and per-field semantics.
-#[derive(usage_rs::Args, Clone, Debug, Deserialize, Serialize)]
+/// sessions, and presence and prefix tracks, each a compressed JSON track built only while
+/// someone reads it; see `moq_stats` for the wire format and per-field semantics.
+///
+/// No broadcast covers the whole node, even for a session that may read all of it. Read its
+/// totals from `/metrics`, or hold [`Registry::level`](moq_net::stats::Registry::level) for the
+/// empty path on [`Cluster::stats`](crate::cluster::Cluster::stats).
+///
+/// No session publishes over this node's stats, and only a cluster link publishes other stats
+/// or anything else beneath `<prefix>` at any depth.
+#[derive(usage_rs::Args, Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
-	/// Programmatic collection settings for full and aggregate modes.
-	///
-	/// Call [`track_excluded_egress`](moq_net::stats::Config::track_excluded_egress)
-	/// on this field before starting the relay. A counter for the stats prefix
-	/// measures direct reads. For a mounted [`Self::roots`] view, register the
-	/// absolute path `<root>/<prefix>` separately. Each registration excludes
-	/// that subtree from ordinary reports on every tier.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub registry: moq_net::stats::Config,
-
-	/// Observe each drained stats report synchronously. Requires `mode = "full"`.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub observer: Option<moq_stats::produce::Observer>,
-
 	/// Select off, aggregate (internal /metrics only), or full (also publish stats).
 	/// Defaults to full when stats-enabled is true, else aggregate when internal-listen
 	/// is set, so /metrics counts traffic, and off otherwise. Only mode=off opts out.
@@ -71,12 +65,16 @@ pub struct Config {
 		long = "stats-enabled",
 		env = "MOQ_STATS_ENABLED",
 		setting = "stats.enabled",
-		bool_value
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
 	)]
-	pub enabled: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub enabled: Option<bool>,
 
-	/// Stats broadcast prefix, excluded from media totals in both collection modes. Defaults
-	/// to `.stats`. Future stats categories (e.g. host-level node stats)
+	/// Stats broadcast prefix, beneath each level and excluded from media totals at any depth in
+	/// both collection modes. Defaults to `.stats`. Future stats categories (e.g. host-level node stats)
 	/// will share the same prefix.
 	#[usage(
 		long = "stats-prefix",
@@ -106,11 +104,11 @@ pub struct Config {
 	pub node: Option<String>,
 
 	/// Number of leading broadcast-path segments to bucket stats by, one
-	/// `<bucket>/bucket.<epoch>.json` track per bucket on the node's broadcast. Defaults
-	/// to 0: a single `bucket.<epoch>.json` track for the whole node. Set to 1 to
-	/// publish a per-first-segment track (e.g. per tenant), so a consumer
-	/// subscribes to just that bucket rather than slurping every node's full
-	/// stats.
+	/// `<bucket>/bucket.<epoch>.json` track per bucket on each level's broadcast. Defaults
+	/// to 0: a single `bucket.<epoch>.json` track for the whole level. Segments count from
+	/// the start of the full path, so a level at least this deep has one bucket. With 2, the
+	/// `acme` level has a track per second segment (e.g. per room), so a consumer
+	/// subscribes to just that bucket rather than slurping the whole level's.
 	#[usage(
 		long = "stats-depth",
 		env = "MOQ_STATS_DEPTH",
@@ -123,23 +121,11 @@ pub struct Config {
 	/// session and traffic leave, e.g. "5m" or "30s". Defaults to 5 minutes. A
 	/// bucket that returns within it keeps its track and counters; one that
 	/// returns after it is a new track instance counted from zero. Applies to
-	/// buckets at `depth` 1 or more, and to a `roots` view being read once its
-	/// root's last session leaves. See [`moq_stats::produce::Config::linger`].
+	/// buckets at `depth` 1 or more, and to a level's broadcast being read once its
+	/// last session leaves. See [`moq_stats::produce::Config::linger`].
 	#[usage(long = "stats-linger", env = "MOQ_STATS_LINGER", setting = "stats.linger")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub linger: Option<moq_tokio::cli::Duration>,
-
-	/// Also publish each root's own stats inside that root. Defaults to false.
-	///
-	/// A session scoped to a root reads that root's view at `<prefix>/node/<node>`
-	/// under the root, with a grant on the root alone: the traffic on the root's
-	/// paths and the sessions scoped to it or beneath it, and nothing of any other
-	/// root. The relay publishes it at [`moq_stats::root_prefix`] and mounts it there
-	/// read-only, so no session can publish at `<root>/<prefix>` and reading it counts
-	/// as no root's traffic. Each view's tracks are built only while someone reads
-	/// them. Requires full publishing.
-	#[usage(long = "stats-roots", env = "MOQ_STATS_ROOTS", setting = "stats.roots", bool_value)]
-	pub roots: bool,
 
 	/// Most distinct named tiers (from grants and `cluster.tier`) in full mode, at least 1.
 	/// Defaults to 64.
@@ -147,10 +133,31 @@ pub struct Config {
 	/// A tier keeps its slot until the relay restarts, even once unused. Past the limit,
 	/// a session or HTTP request whose grant names a new tier is refused as forbidden, and
 	/// a live session whose grant moves to one is closed. The default tier takes no slot.
-	/// `None` keeps the limit already set on [`Self::registry`].
+	/// Unset keeps the limit of an embedder's registry.
 	#[usage(long = "stats-max-tiers", env = "MOQ_STATS_MAX_TIERS", setting = "stats.max_tiers")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub max_tiers: Option<usize>,
+
+	/// Most paths counted apart directly beneath any one prefix in full mode, with 33 times as
+	/// many beneath any one level in all. Defaults to 256.
+	///
+	/// Past either, a new path is counted on its prefix's own entry, so totals stay exact however
+	/// many paths peers name. Nothing is rolled up past a level a session holds. Zero counts by
+	/// level alone. Unset keeps the limit of an embedder's registry.
+	#[usage(
+		long = "stats-max-entries-per-prefix",
+		env = "MOQ_STATS_MAX_ENTRIES_PER_PREFIX",
+		setting = "stats.max_entries_per_prefix"
+	)]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub max_entries_per_prefix: Option<usize>,
+}
+
+/// What an embedder's stats collect and observe, beside what its [`Config`] says.
+#[derive(Default)]
+pub(crate) struct Hooks {
+	pub registry: moq_net::stats::Config,
+	pub observer: Option<moq_stats::produce::Observer>,
 }
 
 #[expect(
@@ -160,17 +167,15 @@ pub struct Config {
 impl Default for Config {
 	fn default() -> Self {
 		Self {
-			registry: Default::default(),
-			observer: None,
 			mode: None,
-			enabled: false,
+			enabled: None,
 			prefix: ".stats".into(),
 			interval: None,
 			node: None,
 			depth: 0,
 			linger: None,
-			roots: false,
 			max_tiers: None,
+			max_entries_per_prefix: None,
 		}
 	}
 }
@@ -180,14 +185,19 @@ impl Default for Config {
 	reason = "the legacy stats.enabled field remains as a compatibility input"
 )]
 impl Config {
+	fn enabled(&self) -> bool {
+		self.enabled.unwrap_or_default()
+	}
+
 	fn mode(&self) -> Mode {
-		self.mode.unwrap_or(if self.enabled { Mode::Full } else { Mode::Off })
+		self.mode.unwrap_or(if self.enabled() { Mode::Full } else { Mode::Off })
 	}
 
 	/// Collect aggregate totals when an internal listener will serve `/metrics` and
 	/// neither `mode` nor `enabled` chose otherwise, so its counters are not all zero.
+	#[cfg(all(feature = "web", feature = "metrics"))]
 	pub(crate) fn default_mode(&mut self, internal: bool) {
-		if internal && self.mode.is_none() && !self.enabled {
+		if internal && self.mode.is_none() && !self.enabled() {
 			self.mode = Some(Mode::Aggregate);
 		}
 	}
@@ -203,26 +213,18 @@ impl Config {
 	}
 
 	/// Refuse stats on a clustered relay without a node name: every node would
-	/// publish the same `<prefix>/node` broadcast and the origin keeps only one.
+	/// publish the same `<level>/<prefix>/node` broadcasts and the origin keeps only one.
 	/// Run by both `Config::resolve` and [`Cluster::new`](crate::cluster::Cluster::new),
 	/// which embedders call directly.
 	pub(crate) fn check(&self, cluster: &crate::cluster::Config) -> anyhow::Result<Option<crate::cluster::StatsPaths>> {
-		anyhow::ensure!(
-			self.observer.is_none() || self.mode() == Mode::Full,
-			"stats.observer requires stats.mode=full"
-		);
 		anyhow::ensure!(self.max_tiers != Some(0), "stats.max_tiers must be at least 1");
 		if self.mode() != Mode::Off {
 			self.prefix()?;
 		}
 		if self.mode() != Mode::Full {
 			anyhow::ensure!(
-				!self.enabled,
+				!self.enabled(),
 				"--stats-enabled conflicts with --stats-mode=off or aggregate"
-			);
-			anyhow::ensure!(
-				!self.roots,
-				"--stats-roots requires --stats-enabled or --stats-mode=full"
 			);
 			return Ok(None);
 		}
@@ -233,15 +235,26 @@ impl Config {
 			.map(Path::new)
 			.transpose()
 			.context("invalid stats.node")?;
-		let paths = crate::cluster::StatsPaths {
-			prefix: Path::new(&self.prefix).context("invalid stats.prefix")?,
-			roots: self.roots,
-			named: node.is_some_and(|node| !node.is_empty()),
-		};
-		if cluster.dials_statics() || cluster.node.is_some() || cluster.lan.enabled {
+		let named = node.as_ref().is_some_and(|node| !node.is_empty());
+		let prefix = Path::new(&self.prefix).context("invalid stats.prefix")?;
+		let own = prefix
+			.join(&Path::from_static("node"))
+			.and_then(|own| own.join(&node.unwrap_or_default()))
+			.context("stats.node is too long")?;
+		let paths = crate::cluster::StatsPaths { prefix, own, named };
+		if cluster.dials_statics() || cluster.node.is_some() || cluster.lan.enabled() {
 			paths.check_clustered()?;
 		}
 		Ok(Some(paths))
+	}
+
+	/// Refuse a hook this mode never calls. Run beside [`check`](Self::check).
+	pub(crate) fn check_hooks(&self, hooks: &Hooks) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			hooks.observer.is_none() || self.mode() == Mode::Full,
+			"a stats observer requires stats.mode=full"
+		);
+		Ok(())
 	}
 
 	fn prefix(&self) -> anyhow::Result<moq_net::Prefix> {
@@ -257,23 +270,25 @@ impl Config {
 	/// one unconditionally, keep the producer, and run any publisher on its driver. Fails on an
 	/// interval under 1 ms or an empty prefix.
 	pub(crate) fn build(
-		mut self,
+		self,
+		hooks: Hooks,
 		origin: origin::Producer,
 	) -> anyhow::Result<(moq_stats::Producer, Option<moq_stats::Publisher>)> {
-		anyhow::ensure!(
-			self.observer.is_none() || self.mode() == Mode::Full,
-			"stats.observer requires stats.mode=full"
-		);
+		self.check_hooks(&hooks)?;
+		let Hooks { mut registry, observer } = hooks;
 		if self.mode() == Mode::Off {
 			return Ok((moq_stats::Producer::disabled(), None));
 		}
 		if let Some(max) = self.max_tiers {
-			self.registry.max_tiers = max;
+			registry.max_tiers = max;
+		}
+		if let Some(max) = self.max_entries_per_prefix {
+			registry.max_entries_per_prefix = max;
 		}
 		let prefix = self.prefix()?;
 		if self.mode() == Mode::Aggregate {
 			// Other nodes may publish stats even when this node only collects them.
-			let config = self.registry.with_exclude(prefix);
+			let config = registry.with_exclude_nested(prefix);
 			return Ok((
 				moq_stats::Producer::from_registry(moq_net::stats::Registry::aggregate(config)),
 				None,
@@ -293,15 +308,12 @@ impl Config {
 			.context("invalid stats.node")?;
 		let depth = self.depth;
 		let linger = self.linger();
-		let roots = self.roots;
-		let observer = self.observer;
-		tracing::info!(%prefix, ?interval, node = ?node, depth, ?linger, roots, "stats publishing enabled");
+		tracing::info!(%prefix, ?interval, node = ?node, depth, ?linger, "stats publishing enabled");
 		let mut config = moq_stats::produce::Config::new(origin)
-			.with_registry(self.registry)
+			.with_registry(registry)
 			.with_prefix(prefix)
 			.with_node(node)
-			.with_depth(depth)
-			.with_roots(roots);
+			.with_depth(depth);
 		if let Some(observer) = observer {
 			config = config.with_observer(observer);
 		}

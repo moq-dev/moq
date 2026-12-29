@@ -1,0 +1,29 @@
+//! `group_cache` and `fetch_coalesce` in one [`World`](world::World), which takes a step at a time.
+//!
+//! Each `_cases` function makes steps of a script's bytes and folds every reply into a hash. `mir/cases.txt` has the bytes and
+//! what Rattle's interpreter answered. The Rust in `tests/` also takes steps itself.
+
+#![total]
+
+mod script;
+pub mod world;
+
+/// The cache: what goes in and out of two tracks, and its capacity.
+pub fn group_cases(bytes: &[u8]) -> u64 {
+    script::run(bytes, false)
+}
+
+/// Requests for the past of one track, and what a handler says to them.
+pub fn fetch_cases(bytes: &[u8]) -> u64 {
+    script::run(bytes, true)
+}
+
+/// Only a program has a verdict, and so MIR.
+#[partial]
+fn main() -> u8 {
+    let bytes = [1, 2, 3, 4, 5, 6, 7, 8];
+    let mut world = world::World::new(2, 4096);
+    world.take(world::Op::Totals);
+    world.close();
+    if group_cases(&bytes) ^ fetch_cases(&bytes) == 0 { 1 } else { 0 }
+}

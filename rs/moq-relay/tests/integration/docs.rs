@@ -57,7 +57,7 @@ async fn public() -> BTreeSet<(String, String)> {
 	let _ = rind_rustls::default_provider().install_default();
 	let mut config = moq_relay::web::Config::default();
 	// Its catch-all takes every path, which the page describes as the WebSocket fallback.
-	config.ws = false;
+	config.ws = Some(false);
 	let cluster = crate::spawn_cluster(Default::default());
 	let mut auth = moq_relay::auth::Config::default();
 	auth.public = vec![moq_auth::Prefix::all()];

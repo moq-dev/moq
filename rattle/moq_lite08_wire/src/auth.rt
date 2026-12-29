@@ -1,0 +1,133 @@
+//! AUTH: a credential, and what it lets its holder do.
+
+ghost { use Rattle.moq_coding.specs as coding };
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+use crate::Message;
+
+/// The longest reason, in bytes.
+pub const MAX_REASON: usize = 8192;
+/// The most milliseconds that a grant lasts, which every implementation counts without loss.
+pub const MAX_EXPIRES: u64 = 0x1f_ffff_ffff_ffff;
+
+/// A message on an Auth Stream, from either side.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub enum Auth<'a> {
+    /// What the receiver may do.
+    Grant {
+        /// What it may publish below.
+        publish: Vec<&'a str>,
+        /// What it may subscribe to below.
+        subscribe: Vec<&'a str>,
+        /// In how many milliseconds that ends, or 0 for never.
+        expires: u64,
+    },
+    /// The credential was refused, or lets it do nothing any more.
+    Error { code: u32, reason: &'a str },
+    /// A credential, from whoever opened the stream.
+    Token(&'a [u8]),
+}
+
+const GRANT: u64 = 0x0;
+const ERROR: u64 = 0x1;
+const TOKEN: u64 = 0x2;
+
+/// Writes how many there are, and then each.
+fn write_prefixes(w: &mut Encoder, prefixes: &[&str]) -> Result<(), EncodeError>
+    ensures wrote { coding.Encoded w result (specs.texts w.old.form prefixes.now) }
+    ensures carries { result ≡ Ok tt → specs.IsTexts w.old.form prefixes.now }
+{
+    w.varint(prefixes.len() as u64)?;
+    for prefix in prefixes {
+        w.string(prefix)?;
+    }
+    Ok(())
+}
+
+fn read_prefixes<'a>(r: &mut Decoder<'a>) -> Result<Vec<&'a str>, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures inverse {
+        (all : _) (rest : List ℕ) → r.old.buf.now ≡ specs.texts r.old.form all ++ rest → specs.IsTexts r.old.form all
+        → coding.Gives r result all rest
+    }
+{
+    let count = r.varint()?;
+    // It only grows as they come, and the message ends sometime.
+    let mut prefixes = Vec::new();
+    for _ in 0..count {
+        prefixes.push(r.str()?);
+    }
+    Ok(prefixes)
+}
+
+impl<'a> Message<'a> for Auth<'a> {
+    const TYPED: bool = true;
+    ghost wire_kind = { λ it. Some (specs.auth_kind it) };
+    ghost wire = { specs.auth };
+    ghost Is = { specs.IsAuth };
+
+    fn kind(&self) -> Option<u64> {
+        Some(match self {
+            Auth::Grant { .. } => GRANT,
+            Auth::Error { .. } => ERROR,
+            Auth::Token(_) => TOKEN,
+        })
+    }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        match self {
+            Auth::Grant { publish, subscribe, expires } => {
+                if *expires > MAX_EXPIRES {
+                    return Err(EncodeError::BoundsExceeded);
+                }
+                write_prefixes(w, publish)?;
+                write_prefixes(w, subscribe)?;
+                w.varint(*expires)
+            }
+            Auth::Error { code, reason } => {
+                if reason.len() > MAX_REASON {
+                    return Err(EncodeError::TooLarge);
+                }
+                w.varint(*code as u64)?;
+                w.string(reason)
+            }
+            Auth::Token(token) => {
+                if token.is_empty() {
+                    return Err(EncodeError::InvalidState);
+                }
+                w.bytes(token)
+            }
+        }
+    }
+
+    fn read(kind: Option<u64>, r: &mut Decoder<'a>) -> Result<Auth<'a>, DecodeError> {
+        match kind {
+            Some(GRANT) => {
+                let publish = read_prefixes(r)?;
+                let subscribe = read_prefixes(r)?;
+                let expires = r.varint()?;
+                if expires > MAX_EXPIRES {
+                    return Err(DecodeError::BoundsExceeded);
+                }
+                Ok(Auth::Grant { publish, subscribe, expires })
+            }
+            Some(ERROR) => {
+                let code = r.varint()?;
+                let reason = r.str()?;
+                if reason.len() > MAX_REASON {
+                    return Err(DecodeError::TooMany);
+                }
+                match u32::try_from(code) {
+                    Ok(code) => Ok(Auth::Error { code, reason }),
+                    Err(_) => Err(DecodeError::BoundsExceeded),
+                }
+            }
+            Some(TOKEN) => {
+                let token = r.bytes()?;
+                if token.is_empty() { Err(DecodeError::InvalidValue) } else { Ok(Auth::Token(token)) }
+            }
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}

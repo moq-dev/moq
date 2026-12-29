@@ -22,7 +22,7 @@ if (!url || !path || !version) throw new Error("usage: catalog.ts URL BROADCAST 
 const origin = new Moq.Origin.Producer();
 const connection = await Moq.Connection.connect({
 	url: new URL(url),
-	websocket: { enabled: false },
+	websocket: false,
 	versions: [version],
 	consume: origin,
 });
@@ -38,7 +38,7 @@ try {
 		const consumer = new Json.Snapshot.Consumer<Catalog.Root>({
 			track,
 			schema: Catalog.RootSchema,
-			priority: Catalog.PRIORITY.catalog,
+			subscription: { ranges: [{ start: { live: { min: null } }, priority: Catalog.PRIORITY.catalog }] },
 		});
 		try {
 			const { compression } = await track.info();

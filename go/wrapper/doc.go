@@ -9,7 +9,7 @@
 // most programs never need to import the ffi package directly.
 //
 // A typical full-duplex client wires a single origin as both publish source
-// and consume sink; Dial does this automatically when no origin is supplied.
+// and consume sink. Without one, Dial keeps the two directions isolated.
 // See the package README for a runnable example.
 //
 // # Cancellation
@@ -29,7 +29,7 @@
 // return. A range loop over a consumer's stream (All, Groups, Frames) is the
 // exception: when its context ends, it cancels the stream too, since the loop
 // is done with it. Claim.All likewise retracts its claim when ctx ends, though a
-// break leaves it advertised, while Server.All leaves the listener open. Calls
-// that own a session or listener (Listen, a session's Closed) tear it down when
-// cancelled.
+// break leaves it advertised, while Server.All leaves the listener open. Closed
+// likewise ends only its wait, so end a session with Cancel or Shutdown. A
+// cancelled Dial or Listen tears down the client or listener it was starting.
 package moq

@@ -5,26 +5,32 @@
  */
 
 import type * as Moq from "@moq/net";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
+import {
+	Effect,
+	type Getter,
+	getter,
+	type Inputs,
+	type Readonlys,
+	readonlys,
+	Signal,
+	type SignalInputs,
+} from "@moq/signals";
 import * as Watch from "@moq/watch";
 import { primary } from "./flow.ts";
 import { consume, type Preview, type UserInput } from "./metadata.ts";
 import { KIND, type Kind } from "./path.ts";
+import { pick, type Source } from "./source.ts";
 
-/** Signals a member reads. */
-export type MemberInput = {
-	/** Read-side origin that supplies the broadcast, normally a connection's `origin`. */
-	origin: Getter<Moq.Origin.Reader | undefined>;
-	/** Where the player claims a viewer target, normally the connection's `viewers`; absent claims nothing. */
-	viewers: Getter<Pick<Moq.Bandwidth.Viewers, "watch"> | undefined>;
-};
-
-/** Constructor options for {@link Member}. */
-export type MemberProps = Inputs<MemberInput> & {
+/** Constructor options for {@link Member}: where it is read from, and its playback settings. */
+export type MemberProps = Source & {
 	/** `camera` or `screen`. */
 	kind: Kind;
 	/** Broadcast path relative to the origin. */
 	path: Moq.Path.Valid;
+	/** Seed {@link Member.video}. */
+	video?: SignalInputs<Watch.PlayerVideo>;
+	/** Seed {@link Member.audio}. */
+	audio?: SignalInputs<Watch.PlayerAudio>;
 };
 
 /** Signals a member derives. */
@@ -40,15 +46,10 @@ export class Member {
 	/** Broadcast path relative to the origin. */
 	readonly path: Moq.Path.Valid;
 
-	/** The wired inputs, read-only. */
-	readonly in: Readonlys<MemberInput>;
-
-	/** Canvas to paint into; assign from the app. */
-	readonly canvas = new Signal<HTMLCanvasElement | undefined>(undefined);
-	/** Mute this member's audio; defaults to false. */
-	readonly muted = new Signal(false);
-	/** Playback volume, 0..1. */
-	readonly volume = new Signal(0.5);
+	/** The video settings: assign `canvas` to paint into it. The player's own `controls.video`. */
+	readonly video: Readonly<Watch.PlayerVideo>;
+	/** The audio settings, such as `muted`, `volume` and `pan`. The player's own `controls.audio`. */
+	readonly audio: Readonly<Watch.PlayerAudio>;
 
 	/**
 	 * The playback pipeline, e.g. `player.renderer.out.timestamp` for the painted video's media
@@ -62,23 +63,20 @@ export class Member {
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<MemberOutput>;
 
-	#signals = new Effect();
+	readonly #signals: Effect;
 
 	constructor(props: MemberProps) {
 		this.kind = props.kind;
 		this.path = props.path;
-		this.in = {
-			origin: getter(props.origin),
-			viewers: getter(props.viewers),
-		};
-
 		this.player = new Watch.Player({
-			origin: this.in.origin,
+			...pick(props),
 			name: props.path,
-			video: { canvas: this.canvas },
-			audio: { muted: this.muted, volume: this.volume },
-			viewer: { viewers: this.in.viewers },
+			video: props.video,
+			audio: props.audio,
 		});
+		this.#signals = new Effect();
+		this.video = this.player.controls.video;
+		this.audio = this.player.controls.audio;
 		this.#signals.cleanup(() => this.player.close());
 
 		const metadata = consume(this.player.broadcast);
@@ -94,18 +92,19 @@ export class Member {
 }
 
 /** Signals a remote reads. */
-export type RemoteInput = MemberInput & {
+export type RemoteInput = {
 	/** The live camera broadcast's path, watched while set. */
 	camera: Getter<Moq.Path.Valid | undefined>;
 	/** The live screen broadcast's path, watched while set. */
 	screen: Getter<Moq.Path.Valid | undefined>;
 };
 
-/** Constructor options for {@link Remote}. */
-export type RemoteProps = Inputs<RemoteInput> & {
-	/** Participant identity. */
-	identity: Moq.Path.Valid;
-};
+/** Constructor options for {@link Remote}: where it is read from, and its broadcasts' paths. */
+export type RemoteProps = Source &
+	Inputs<RemoteInput> & {
+		/** Participant identity. */
+		identity: Moq.Path.Valid;
+	};
 
 /** Signals a remote derives. */
 export type RemoteOutput = {
@@ -147,13 +146,13 @@ export class Remote {
 	/** Published participant identity and display fields. */
 	readonly user: Readonlys<UserInput> = readonlys(this.#user);
 
-	#signals = new Effect();
+	readonly #signals: Effect;
 
 	constructor(props: RemoteProps) {
+		const source = pick(props);
 		this.identity = props.identity;
+		this.#signals = new Effect();
 		this.in = {
-			origin: getter(props.origin),
-			viewers: getter(props.viewers),
 			camera: getter(props.camera),
 			screen: getter(props.screen),
 		};
@@ -165,7 +164,7 @@ export class Remote {
 			this.#signals.run((effect) => {
 				const current = effect.get(path);
 				if (current === undefined) return;
-				const member = new Member({ kind, path: current, origin: this.in.origin, viewers: this.in.viewers });
+				const member = new Member({ ...source, kind, path: current });
 				effect.cleanup(() => member.close());
 				effect.set(slot, member, undefined);
 			});

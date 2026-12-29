@@ -1,0 +1,43 @@
+# Runs moq_wire_ietf and all below it as a network of nodes, for the tests beside it. No crate uses this one.
+deps = [
+    "fetch_coalesce",
+    "group_cache",
+    "health_monitor",
+    "kio",
+    "kixel_net",
+    "kixel_node",
+    "kixel_route",
+    "live_datagrams",
+    "live_track",
+    "moq_coding",
+    "moq_wire_ietf",
+    "moq_wire_ietf_data",
+    "moq_wire_ietf_names",
+    "moq_wire_ietf_session",
+    "moq_wire_ietf_wire",
+    "route_node",
+    "slab_store",
+    "track_bridge",
+    "track_reader",
+    "waiters",
+]
+
+# The Rust that `snek rs` makes of its MIR.
+[rs]
+# What safe Rust can call.
+exports = [
+    "ietf_cases::codec::again",
+    "ietf_cases::codec::fault",
+    "ietf_cases::codec::request",
+    "ietf_cases::codec::setup",
+    "ietf_cases::codec::track_ext",
+    "ietf_cases::codec_cases",
+    "ietf_cases::net::impl-Net::close",
+    "ietf_cases::net::impl-Net::new",
+    "ietf_cases::net::impl-Net::take",
+    "ietf_cases::net_cases",
+    "ietf_cases::peer_cases",
+]
+
+# What Rattle's interpreter runs, for the tests to compare.
+interpreted = ["ietf_cases::codec_cases", "ietf_cases::net_cases", "ietf_cases::peer_cases"]

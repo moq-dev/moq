@@ -10,6 +10,7 @@ import * as Moq from "@moq/net";
 import { Signal } from "@moq/signals";
 import type { AudioFrame, Format } from "../../../../../js/publish/src/audio/capture.ts";
 import { type Codec, Encoder } from "../../../../../js/publish/src/audio/encoder.ts";
+import type { Broadcast } from "../../../../../js/publish/src/broadcast.ts";
 import { decoderDescription } from "../../../../../js/watch/src/audio/config.ts";
 import { Terminal } from "../../../../../js/watch/src/audio/terminal.ts";
 
@@ -117,8 +118,10 @@ export async function run(
 	const encoder = new Encoder("audio", {
 		broadcast: {
 			audio: () => rendition,
-			in: { maxAge: new Signal(undefined), onDemand: new Signal("off") },
-		} as never,
+			in: { bandwidth: new Signal(undefined) },
+			maxAge: new Signal(undefined),
+			onDemand: new Signal("off"),
+		} satisfies Partial<Record<keyof Broadcast, unknown>> as never,
 		capture: capture as never,
 		enabled,
 		config: { codec: (bitrate === undefined ? mime : { mime, bitrate }) satisfies Codec },

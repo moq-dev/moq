@@ -40,7 +40,6 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Implement lock-free SPMC LiveTrack, LiveDatagrams, and Timing track in Rattle](/quest/0.23/moq-net-redesign/live-track.md) - provides `rattle/live_track` bounded group/frame ring primitives
 - [Implement sans-IO kixel-00-wip link control driver in Rattle](/quest/0.24/rattle-kixel-push/kixel-link-driver.md) - provides the sans-IO `kixel-00-wip` link control driver, `Grant` updates, `kixel_node` routing plane, and `0x30..=0x3f` stream dispatch
 - [Implement Service::MoqPush wire codecs and bounded Counted group accounting in Rattle](/quest/0.24/rattle-kixel-push/moq-push-wire.md) - provides `PUBLISH`/`Answer`/`Tune`/`Report`/`Group` codecs and proven `Counted` group accounting
 

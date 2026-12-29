@@ -15,9 +15,11 @@ use std::time::Duration;
 
 use anyhow::Context;
 use kio::clock::{Instant, Wall};
+use serde::Serialize;
 
 use super::testsrc::{self, Tone};
 use super::{Mode, RawArgs, TestsrcArgs};
+use crate::metrics;
 use crate::{wav, y4m};
 
 /// How much audio each write carries: one Opus frame.
@@ -30,6 +32,24 @@ pub(crate) struct Files {
 	audio: Option<Audio>,
 	/// Start only once a subscriber wants a track, rather than at once.
 	demand: bool,
+	metrics: Option<metrics::Writer>,
+	lifecycle: metrics::Lifecycle,
+}
+
+impl Files {
+	pub(crate) fn metrics_lifecycle(&self) -> metrics::Lifecycle {
+		self.lifecycle.clone()
+	}
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Start {
+	/// Presentation timestamp of the first sample and picture, in milliseconds.
+	pts: f64,
+	/// Unix milliseconds at PTS zero, absent when the host has no wall clock.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	clock: Option<f64>,
 }
 
 /// Where in a source the next picture or block of samples is, once it is due.
@@ -182,8 +202,13 @@ struct Audio {
 }
 
 impl Files {
-	/// Open the files `args` name, refusing a header the encoders can't take.
-	pub(crate) fn open(args: &RawArgs, bandwidth: moq_net::bandwidth::Allocator) -> anyhow::Result<Self> {
+	/// Open the files `args` name, refusing a header the encoders can't take. The metrics report
+	/// how `lifecycle` ended.
+	pub(crate) fn open(
+		args: &RawArgs,
+		bandwidth: moq_net::bandwidth::Allocator,
+		lifecycle: metrics::Lifecycle,
+	) -> anyhow::Result<Self> {
 		let video = args
 			.video_file
 			.as_deref()
@@ -195,10 +220,21 @@ impl Files {
 			.map(|path| Audio::open(path, args, bandwidth))
 			.transpose()?;
 		anyhow::ensure!(video.is_some() || audio.is_some(), "nothing to import");
+		let metrics = args
+			.metrics
+			.as_deref()
+			.map(|path| {
+				let mut writer = metrics::Writer::create(path, "import")?;
+				writer.set_lifecycle(lifecycle.clone());
+				anyhow::Ok(writer)
+			})
+			.transpose()?;
 		Ok(Self {
 			video,
 			audio,
-			demand: args.demand,
+			demand: args.demand.unwrap_or_default(),
+			metrics,
+			lifecycle,
 		})
 	}
 
@@ -206,8 +242,14 @@ impl Files {
 	pub(crate) fn testsrc(args: &TestsrcArgs, bandwidth: moq_net::bandwidth::Allocator) -> anyhow::Result<Self> {
 		let source = Pictures::Test(testsrc::Pictures::new(args)?);
 		let mut config = config(&source);
+		#[cfg(test)]
+		if crate::integration::PROGRESS.try_with(|_| ()).is_ok() {
+			// Each picture advances the test clock. Use a synchronous, non-dropping encoder.
+			config.backend = moq_video::encode::Backend::Software;
+			config.frame_drops = moq_video::encode::FrameDrops::Never;
+		}
 		config.bitrate = args.bitrate.map(moq_net::bandwidth::Rate::from_bps);
-		let video = Video::new(source, config, args.demand, bandwidth.clone());
+		let video = Video::new(source, config, args.demand.unwrap_or_default(), bandwidth.clone());
 		let audio = (args.audio != Mode::Off).then(|| {
 			let mut audio = Audio::new(Samples::Test(Tone::new(args)), bandwidth);
 			audio.on_demand = args.audio == Mode::Demand;
@@ -216,7 +258,9 @@ impl Files {
 		Ok(Self {
 			video: Some(video),
 			audio,
-			demand: args.demand,
+			demand: args.demand.unwrap_or_default(),
+			metrics: None,
+			lifecycle: Default::default(),
 		})
 	}
 
@@ -230,51 +274,86 @@ impl Files {
 		catalog: &moq_mux::catalog::Producer,
 		stop: &moq_mux::Stop,
 		gate: moq_mux::catalog::Reserved,
-	) -> anyhow::Result<Finished> {
-		let Self { video, audio, demand } = self;
-		let mut ladder = match video {
-			Some(video) => Some(video.publish(broadcast, catalog).await?),
-			None => None,
-		};
-		let mut speaker = match audio {
-			Some(audio) => Some(audio.publish(broadcast, catalog)?),
-			None => None,
-		};
-		drop(gate);
+	) -> anyhow::Result<(Finished, Option<metrics::Writer>)> {
+		let Self {
+			video,
+			audio,
+			demand,
+			mut metrics,
+			lifecycle: _,
+		} = self;
+		let result = async {
+			let mut ladder = match video {
+				Some(video) => Some(video.publish(broadcast, catalog).await?),
+				None => None,
+			};
+			let mut speaker = match audio {
+				Some(audio) => Some(audio.publish(broadcast, catalog)?),
+				None => None,
+			};
+			drop(gate);
 
-		let demands: Vec<_> = (ladder.iter().flat_map(Ladder::demands))
-			.chain(speaker.iter().map(|audio| audio.producer.demand()))
-			.collect();
-		let started = !demand || crate::moq::until_stopped(stop, wanted(demands)).await.is_some();
-		if started {
-			// Read once both are published, so the start is the same for each and after PTS zero.
-			let pace = Pace::start(catalog.clock());
-			let video = async {
-				match &mut ladder {
-					Some(ladder) => ladder.run(&pace, stop).await,
-					None => Ok(()),
+			let demands: Vec<_> = (ladder.iter().flat_map(Ladder::demands))
+				.chain(speaker.iter().map(|audio| audio.producer.demand()))
+				.collect();
+			let started = !demand || crate::moq::until_stopped(stop, wanted(demands)).await.is_some();
+			if started {
+				// Read once both are published, so the start is the same for each and after PTS zero.
+				let pace = Pace::start(catalog.clock());
+				if let Some(metrics) = &mut metrics {
+					let start = Start {
+						pts: pace.clock.capture(pace.start)?.as_micros()? as f64 / 1_000.0,
+						clock: pace
+							.clock
+							.wall()
+							.as_ref()
+							.and_then(crate::moq::zero_micros)
+							.map(|micros| micros as f64 / 1_000.0),
+					};
+					metrics
+						.record("start", &start)
+						.context("failed to write playback metrics")?;
 				}
-			};
-			let audio = async {
-				match &mut speaker {
-					Some(audio) => audio.run(&pace, stop).await,
-					None => Ok(()),
+				let video = async {
+					match &mut ladder {
+						Some(ladder) => ladder.run(&pace, stop).await,
+						None => Ok(()),
+					}
+				};
+				let audio = async {
+					match &mut speaker {
+						Some(audio) => audio.run(&pace, stop).await,
+						None => Ok(()),
+					}
+				};
+				// Either failing fails the whole: a medium that stopped is no source to keep publishing.
+				tokio::try_join!(video, audio)?;
+			}
+
+			let mut finished = Finished::default();
+			if let Some(ladder) = ladder {
+				for producer in ladder.producers {
+					finished.video.push(producer.finish().await?);
 				}
-			};
-			// Either failing fails the whole: a medium that stopped is no source to keep publishing.
-			tokio::try_join!(video, audio)?;
+			}
+			if let Some(audio) = speaker {
+				finished.audio = Some(audio.producer.finish()?);
+			}
+			#[cfg(test)]
+			crate::integration::progress(|state| state.flushed = true);
+			Ok(finished)
 		}
+		.await;
 
-		let mut finished = Finished::default();
-		if let Some(ladder) = ladder {
-			for producer in ladder.producers {
-				finished.video.push(producer.finish().await?);
+		match result {
+			Ok(finished) => Ok((finished, metrics)),
+			Err(error) => {
+				if let Some(mut metrics) = metrics {
+					let _ = metrics.finish("error");
+				}
+				Err(error)
 			}
 		}
-		if let Some(audio) = speaker {
-			finished.audio = Some(audio.producer.finish()?);
-		}
-		Ok(finished)
 	}
 }
 
@@ -328,14 +407,14 @@ impl Video {
 			y4m::Reader::new(BufReader::new(file)).with_context(|| format!("failed to read {}", path.display()))?;
 		let source = Pictures::File {
 			reader,
-			looping: args.looping,
+			looping: args.looping.unwrap_or_default(),
 		};
 		let mut config = config(&source);
 		config.bitrate = args.encode.bitrate.map(moq_net::bandwidth::Rate::from_bps);
 		config.codec = args.encode.codec.into();
 		config.backend = args.encode.backend();
 		config.device = crate::device(&args.encode.vaapi_device, &args.encode.v4l2_encoder);
-		let mut video = Self::new(source, config, args.demand, bandwidth);
+		let mut video = Self::new(source, config, args.demand.unwrap_or_default(), bandwidth);
 		video.renditions = args.encode.renditions.clone();
 		video.renditions.sort_by(|a, b| a.scale().total_cmp(&b.scale()));
 		Ok(video)
@@ -432,6 +511,8 @@ impl Ladder {
 				producer.write(frame.clone()).await?;
 			}
 			index += 1;
+			#[cfg(test)]
+			crate::integration::progress(|state| state.encoded = index);
 			// A generated picture is skipped once a newer one is due, as a camera's would be, so an
 			// encoder too slow for the rate lowers it instead of falling ever further behind.
 			if live {
@@ -448,7 +529,7 @@ impl Audio {
 			wav::Reader::new(BufReader::new(file)).with_context(|| format!("failed to read {}", path.display()))?;
 		let source = Samples::File {
 			reader,
-			looping: args.looping,
+			looping: args.looping.unwrap_or_default(),
 		};
 		let mut audio = Self::new(source, bandwidth);
 		audio.options.config.kind = Some(args.audio_kind.into());
@@ -534,6 +615,8 @@ impl Speaker {
 				// Declares the pause, and stamps the next block written afresh.
 				self.producer.discontinuity()?;
 			}
+			#[cfg(test)]
+			crate::integration::progress(|state| state.captured = index);
 		}
 	}
 }

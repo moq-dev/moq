@@ -1,0 +1,231 @@
+//! What a node's reader sees.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kixel_net::{Identity, Path};
+use kixel_route::claim::precedence;
+use kixel_route::{Attr, Broadcast, NodeName, Precedence, Shown};
+
+use kio::clock::Instant;
+
+use crate::peer::Gone;
+use crate::router::Router;
+
+impl Router {
+    /// It is `now`: show offline each claim that waited out its debounce.
+    pub fn timeout(&mut self, now: Instant) {
+        self.catch_up();
+        self.clock(now);
+        self.relent_due();
+        self.refresh();
+        let mut due: BTreeMap<Identity, BTreeMap<Path, Option<Shown>>> = BTreeMap::new();
+        let mut gone: Vec<Broadcast> = Vec::new();
+        for _ in 0..self.deadlines.len() {
+            match self.deadlines.first() {
+                Some((at, _)) if *at <= self.now => {}
+                _ => break,
+            }
+            let Some((_, broadcast)) = self.deadlines.pop_first() else { break };
+            self.waiting.remove(&broadcast);
+            self.since.remove(&broadcast);
+            self.ungone(&broadcast);
+            due.entry(broadcast.1.clone()).or_default().insert(broadcast.0.clone(), None);
+        }
+        let ended: BTreeSet<Broadcast> = BTreeSet::new();
+        for (identity, claims) in due {
+            for path in claims.keys() {
+                gone.push((path.clone(), identity.clone()));
+            }
+            self.reader.apply(&identity, None, claims, &ended);
+        }
+        // An endpoint or scoped neighbour hears it lost only now.
+        for broadcast in gone.iter() {
+            self.raise(broadcast);
+        }
+        for broadcast in gone.iter() {
+            self.exports(broadcast, false);
+            self.part(broadcast);
+        }
+        for broadcast in gone.iter() {
+            for below in self.presented_below(broadcast) {
+                self.exports(&below, false);
+                self.unsure.insert(below);
+            }
+        }
+        if let Some(log) = &mut self.log {
+            for broadcast in gone {
+                log.broadcasts.insert(broadcast);
+            }
+        }
+    }
+
+    /// Show readers, endpoints, and scoped neighbours what [`Router::take`] changed. Whether anything had.
+    pub fn catch_up(&mut self) -> bool {
+        if self.dirty.is_empty() {
+            return false;
+        }
+        self.refresh();
+        true
+    }
+
+    /// Bring what the reader sees, and what endpoints and scoped neighbours are told, up to date for every broadcast that
+    /// may have changed. Every input but a [`Router::take`] ends with it, and routes wait for [`Router::drain`].
+    pub(crate) fn refresh(&mut self) {
+        let dirty = std::mem::take(&mut self.dirty);
+        let mut now: BTreeMap<Identity, BTreeMap<Path, Option<Shown>>> = BTreeMap::new();
+        for broadcast in dirty.iter() {
+            if let Some(shown) = self.look(broadcast) {
+                now.entry(broadcast.1.clone()).or_default().insert(broadcast.0.clone(), shown);
+            }
+        }
+        for (identity, claims) in now {
+            self.reader.apply(&identity, None, claims, &self.ended);
+        }
+        for broadcast in dirty.iter() {
+            self.raise(broadcast);
+        }
+        // Export live broadcasts before ended ones so a successor taking over a path in the same batch reaches scoped peers
+        // before the predecessor ends.
+        let mut gone: Vec<&Broadcast> = Vec::new();
+        // Whoever serves a claim may not serve every prefix that stands on it.
+        let every = !self.serves_alike() || self.has_relented;
+        self.has_relented = false;
+        for broadcast in dirty.iter() {
+            if self.shows(broadcast) {
+                self.exports(broadcast, every);
+            } else {
+                gone.push(broadcast);
+            }
+        }
+        for broadcast in gone {
+            self.exports(broadcast, every);
+            self.part(broadcast);
+        }
+        for broadcast in dirty.iter() {
+            for below in self.presented_below(broadcast) {
+                if !dirty.contains(&below) {
+                    self.exports(&below, every);
+                }
+                self.unsure.insert(below);
+            }
+            self.unsure.insert(broadcast.clone());
+        }
+        for broadcast in dirty.iter() {
+            self.ended.remove(broadcast);
+        }
+        self.dropped.clear();
+        if let Some(log) = &mut self.log {
+            for broadcast in dirty {
+                log.broadcasts.insert(broadcast);
+            }
+        }
+    }
+
+    /// What the reader is to see of `broadcast`, which may have changed: `None` to leave it as it is.
+    fn look(&mut self, broadcast: &Broadcast) -> Option<Option<Shown>> {
+        // A copy of a claim its publisher ended claims nothing.
+        let claims = self.claims_of(broadcast);
+        // Unreachable, it still shows what the claim of the best precedence says.
+        let mut first: Option<((Precedence, NodeName), Attr)> = None;
+        for (origin, claim) in claims {
+            let key = (precedence(claim.item), origin);
+            let is_better = match &first {
+                Some((best, _)) => key < *best,
+                None => true,
+            };
+            if is_better {
+                first = Some((key, claim.item));
+            }
+        }
+        if let Some((_, unreachable)) = first {
+            let closest: Option<Attr> = match self.closest_of(broadcast, None, None, Some(&broadcast.0)) {
+                Some((_, claim)) => Some(claim.item),
+                None => None,
+            };
+            self.unwait(broadcast);
+            let item = match closest {
+                Some(item) => {
+                    self.since.remove(broadcast);
+                    item
+                }
+                None => {
+                    // Unavailable since the reader first showed it so, lost or not.
+                    if !self.since.contains_key(broadcast) {
+                        self.since.insert(broadcast.clone(), self.now);
+                    }
+                    unreachable
+                }
+            };
+            return Some(Some(Shown { item, available: closest.is_some(), presented: false }));
+        }
+        if self.ended.contains(broadcast) {
+            self.unwait(broadcast);
+            self.since.remove(broadcast);
+            return Some(None);
+        }
+        // Lost: shown unavailable for the debounce, in case a claimant returns. The debounce runs from when the reader first
+        // showed it unavailable, so a claim a scoped neighbour told unavailable and then lost goes offline about when that
+        // neighbour's reader did.
+        let Some(was) = self.reader.get(&broadcast.1, &broadcast.0) else {
+            self.since.remove(broadcast);
+            return None;
+        };
+        if self.waiting.contains_key(broadcast) {
+            return None;
+        }
+        let since = match self.since.get(broadcast) {
+            Some(since) => *since,
+            None => self.now,
+        };
+        let at = since.saturating_add(self.debounce);
+        if at <= self.now {
+            self.since.remove(broadcast);
+            return Some(None);
+        }
+        self.since.insert(broadcast.clone(), since);
+        let item = self.keep_gone(broadcast, was.item);
+        self.await_until(broadcast, at);
+        Some(Some(Shown { item, available: false, presented: false }))
+    }
+
+    fn await_until(&mut self, broadcast: &Broadcast, at: Instant) {
+        self.waiting.insert(broadcast.clone(), at);
+        self.deadlines.insert((at, broadcast.clone()));
+    }
+
+    /// Keep the claims `broadcast`, just lost, showed: the ones with the `item` shown first, then by precedence and claimant
+    /// as an unreachable one is shown. Each neighbour is told the first it may be told. Returns what the reader shows: the
+    /// first one's item, since none has the one it showed once a claim replaced that and went before the reader was shown it.
+    fn keep_gone(&mut self, broadcast: &Broadcast, item: Attr) -> Attr {
+        let Some(dropped) = self.dropped.remove(broadcast) else { return item };
+        let mut ordered: BTreeMap<(bool, Precedence, NodeName), Gone> = BTreeMap::new();
+        for (claimant, gone) in dropped {
+            ordered.insert((gone.claim.item != item, precedence(gone.claim.item), claimant), gone);
+        }
+        let mut kept: Vec<Gone> = Vec::with_capacity(ordered.len());
+        for (_, gone) in ordered {
+            kept.push(gone);
+        }
+        let shown = match kept.first() {
+            Some(first) => first.claim.item,
+            None => return item,
+        };
+        self.gone.entry(broadcast.0.clone()).or_default().insert(broadcast.1.clone(), kept);
+        shown
+    }
+
+    fn unwait(&mut self, broadcast: &Broadcast) {
+        if let Some(at) = self.waiting.remove(broadcast) {
+            self.deadlines.remove(&(at, broadcast.clone()));
+        }
+        self.ungone(broadcast);
+    }
+
+    fn ungone(&mut self, broadcast: &Broadcast) {
+        let Some(gone) = self.gone.get_mut(&broadcast.0) else { return };
+        gone.remove(&broadcast.1);
+        if gone.is_empty() {
+            self.gone.remove(&broadcast.0);
+        }
+    }
+}

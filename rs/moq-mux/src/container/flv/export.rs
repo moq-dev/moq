@@ -26,6 +26,7 @@
 //! is muxed instead, each as an enhanced-RTMP multitrack track addressed by its own
 //! track id (use this only for a player that advertised the `Multitrack` capability).
 
+use std::collections::{BTreeMap, HashSet};
 use std::task::Poll;
 
 use super::Error;
@@ -43,6 +44,7 @@ use crate::codec::video::Reorder;
 use crate::container::consumer::Event;
 use crate::container::declared::{DeclaredClock, Floor};
 use crate::container::decode::{Bound, DecodeClock, MAX_REORDER_SPAN, Settle};
+use crate::container::name::{Name, Names};
 use crate::container::{ExportSource, Frame, merge};
 use moq_net::stats::Bill;
 
@@ -56,20 +58,20 @@ const MARGIN: std::time::Duration = std::time::Duration::from_millis(500);
 /// Unbinding unsubscribes the track; nothing was emitted from it yet.
 fn unbind<C: Reference>(
 	tracks: &mut Vec<FlvTrack>,
-	renditions: &[(&String, &C)],
+	catalog: &BTreeMap<String, C>,
+	best: Option<(&String, &C)>,
 	multitrack: bool,
 	source: &crate::Source,
 ) {
-	let bound = |track: &FlvTrack, (name, config): &(&String, &C)| {
-		**name == track.name && track.source.reads(source, name, *config)
-	};
 	if multitrack {
-		tracks.retain(|track| renditions.iter().any(|rendition| bound(track, rendition)));
-	} else if !tracks
-		.first()
-		.zip(renditions.first())
-		.is_some_and(|(track, rendition)| bound(track, rendition))
-	{
+		tracks.retain(|track| {
+			catalog
+				.get(&*track.name)
+				.is_some_and(|config| track.source.reads(source, &track.name, config))
+		});
+	} else if !tracks.first().zip(best).is_some_and(|(track, (name, config))| {
+		name.as_str() == &*track.name && track.source.reads(source, name, config)
+	}) {
 		tracks.clear();
 	}
 	// Ids follow bind order, so close the gaps an unbind left.
@@ -165,6 +167,7 @@ pub struct Export<S: Stream> {
 	/// the best video and audio rendition.
 	multitrack: bool,
 
+	names: Names,
 	video: Vec<FlvTrack>,
 	audio: Vec<FlvTrack>,
 
@@ -173,9 +176,9 @@ pub struct Export<S: Stream> {
 	/// The latest catalog, where a track that ended after the header finds a rendition to
 	/// continue on.
 	listed: Catalog,
-	disabled: crate::container::auto::Disabled<String>,
+	disabled: crate::container::auto::Disabled<Name>,
 	/// Renditions a track left after theirs ended, never picked again while still listed.
-	replaced: std::collections::HashSet<String>,
+	replaced: HashSet<Name>,
 	/// Milliseconds added to every tag's timestamps, so the decode times a declared reorder
 	/// depth puts before a group's earliest presentation still fit FLV's unsigned clock.
 	shift: u32,
@@ -203,7 +206,7 @@ type Held = (crate::jitter::Arrival<Frame>, Option<Bytes>, Bill);
 
 /// A subscribed rendition feeding the muxer.
 struct FlvTrack {
-	name: String,
+	name: Name,
 	/// The enhanced-RTMP track id, assigned by bind order within its kind. Only
 	/// used when muxing multitrack; a single-track FLV stream carries no id.
 	track_id: u8,
@@ -240,14 +243,14 @@ struct FlvTrack {
 	/// The config record the last sequence-header tag announced.
 	announced: Option<Bytes>,
 	/// Listed renditions whose trial failed: they ran alongside this track or had no more media.
-	alongside: std::collections::HashSet<String>,
+	alongside: HashSet<Name>,
 }
 
 /// A rendition a cleanly ended track may continue on, held apart from the track until its first
 /// frame decides: a successor's media starts after the track's last frame, while a rendition that
 /// ran alongside it overlaps.
 struct Trial {
-	name: String,
+	name: Name,
 	/// Reads from the oldest group held, whatever the export's delay, so an overlap shows.
 	source: ExportSource,
 	/// The catalog entry of a video rendition.
@@ -287,11 +290,11 @@ impl FlvTrack {
 	/// the header does ([`Export::update_catalog`]).
 	fn replace(
 		&mut self,
-		name: String,
+		name: Name,
 		source: ExportSource,
 		config: Option<hang::catalog::VideoConfig>,
 		shift: &mut u32,
-	) -> String {
+	) -> Name {
 		tracing::info!(track = %name, replaces = %self.name, "continuing an ended rendition");
 		if let Some(config) = config {
 			if self.flavor.has_composition_time() {
@@ -310,12 +313,12 @@ impl FlvTrack {
 	/// edge, and a finished one puts it on [`Trial`], in place of any other.
 	fn succeed(
 		&mut self,
-		name: String,
+		name: Name,
 		source: ExportSource,
 		config: Option<hang::catalog::VideoConfig>,
 		changed: bool,
 		shift: &mut u32,
-		replaced: &mut std::collections::HashSet<String>,
+		replaced: &mut HashSet<Name>,
 	) {
 		let source = source.continuing(&self.source);
 		self.empty = kio::clock::now();
@@ -375,7 +378,7 @@ impl FlvTrack {
 
 	/// Whether the track ended with nothing yet to continue it, or `None` where it owes the output
 	/// nothing. A failed track keeps waiting for a rendition to continue it.
-	fn ended(&self, disabled: &crate::container::auto::Disabled<String>) -> Option<bool> {
+	fn ended(&self, disabled: &crate::container::auto::Disabled<Name>) -> Option<bool> {
 		match self.read {
 			_ if disabled.contains(&self.name) => None,
 			Read::Omitted => None,
@@ -555,7 +558,7 @@ impl FlvTrack {
 			.source
 			.description()
 			.or(self.fallback_description.as_ref())
-			.ok_or_else(|| Error::MissingConfigRecord(self.name.clone()))?;
+			.ok_or_else(|| Error::MissingConfigRecord(self.name.to_string()))?;
 		Ok(Some(record.clone()))
 	}
 }
@@ -577,6 +580,7 @@ impl<S: Stream> Export<S> {
 			auto: false,
 			jitter: crate::jitter::Buffer::new(std::time::Duration::ZERO),
 			multitrack: false,
+			names: Names::default(),
 			video: Vec::new(),
 			audio: Vec::new(),
 			header_emitted: false,
@@ -747,7 +751,7 @@ impl<S: Stream> Export<S> {
 
 	fn empty(&self, track: &FlvTrack) -> crate::Error {
 		crate::Error::EmptyTrack {
-			track: track.name.clone(),
+			track: track.name.to_string(),
 			delay: self.jitter.delay(),
 		}
 	}
@@ -782,6 +786,16 @@ impl<S: Stream> Export<S> {
 	pub(super) fn with_max_bytes(mut self, bytes: usize) -> Self {
 		self.jitter = self.jitter.with_max_bytes(bytes);
 		self
+	}
+
+	#[cfg(test)]
+	pub(super) fn update_catalog_for_test(&mut self, catalog: Catalog) -> crate::Result<()> {
+		self.update_catalog(catalog)
+	}
+
+	#[cfg(test)]
+	pub(super) fn has_interned_name(&self, name: &str) -> bool {
+		self.names.get(name).is_some()
 	}
 
 	/// Read each track within its jitter window, preserving ingress timing before buffering.
@@ -820,7 +834,7 @@ impl<S: Stream> Export<S> {
 									// Its first frame past the ended track's last proves it.
 									Poll::Ready(Ok(Some(Event::Frame { .. }))) if !overlapped => {
 										if trial.changed {
-											return Err(Error::CodecChanged(track.name.clone()).into());
+											return Err(Error::CodecChanged(track.name.to_string()).into());
 										}
 										let trial = *slot.take().expect("just matched");
 										let mut source = trial.source;
@@ -993,16 +1007,16 @@ impl<S: Stream> Export<S> {
 	/// track still reads, only that rendition ends: a publisher that loses a source, such as a
 	/// microphone, may list a replacement, which continues it then. With nothing left reading,
 	/// the failure is the export's, as before. Returns whether a track continued on another rendition.
-	fn survive(&mut self, name: &str, err: crate::Error) -> crate::Result<bool> {
+	fn survive(&mut self, name: &Name, err: crate::Error) -> crate::Result<bool> {
 		let continued = self.replace_ended()?;
 		if self.tracks().all(FlvTrack::finished) {
 			return Err(err);
 		}
 		if self
 			.tracks()
-			.any(|track| track.name == name && matches!(track.read, Read::Lost))
+			.any(|track| track.name == *name && matches!(track.read, Read::Lost))
 		{
-			tracing::warn!(track = name, %err, "rendition failed; the export keeps its other media");
+			tracing::warn!(track = %name, %err, "rendition failed; the export keeps its other media");
 		}
 		Ok(continued)
 	}
@@ -1017,6 +1031,9 @@ impl<S: Stream> Export<S> {
 		let mut continued = false;
 		for index in 0..self.video.len() {
 			let track = &self.video[index];
+			if !matches!(track.read, Read::Lost | Read::Finished { .. }) || track.pending.is_some() {
+				continue;
+			}
 			let changed = |config| video_flavor(config).ok() != Some(track.flavor);
 			// The first of its own codec, else the first of another.
 			let Some((name, config)) = (self.listed.video.ranked())
@@ -1024,7 +1041,7 @@ impl<S: Stream> Export<S> {
 					self.eligible(&self.video, index, name, video_flavor(config).ok(), &config.container)
 				})
 				.min_by_key(|(_, config)| changed(config))
-				.filter(|(name, _)| track.trial().is_none_or(|trial| trial.name != **name))
+				.filter(|(name, _)| track.trial().is_none_or(|trial| &*trial.name != name.as_str()))
 			else {
 				continue;
 			};
@@ -1032,12 +1049,15 @@ impl<S: Stream> Export<S> {
 			let Some(source) = ExportSource::for_video(&self.source, name, config, self.delay)? else {
 				continue;
 			};
-			let (name, config) = (name.clone(), Some(config.clone()));
+			let (name, config) = (self.names.intern(name), Some(config.clone()));
 			self.video[index].succeed(name, source, config, changed, &mut self.shift, &mut self.replaced);
 			continued = true;
 		}
 		for index in 0..self.audio.len() {
 			let track = &self.audio[index];
+			if !matches!(track.read, Read::Lost | Read::Finished { .. }) || track.pending.is_some() {
+				continue;
+			}
 			let changed = |config| audio_flavor(config).ok() != Some(track.flavor);
 			// The first of its own codec, else the first of another.
 			let Some((name, config)) = (self.listed.audio.ranked())
@@ -1045,7 +1065,7 @@ impl<S: Stream> Export<S> {
 					self.eligible(&self.audio, index, name, audio_flavor(config).ok(), &config.container)
 				})
 				.min_by_key(|(_, config)| changed(config))
-				.filter(|(name, _)| track.trial().is_none_or(|trial| trial.name != **name))
+				.filter(|(name, _)| track.trial().is_none_or(|trial| &*trial.name != name.as_str()))
 			else {
 				continue;
 			};
@@ -1053,7 +1073,7 @@ impl<S: Stream> Export<S> {
 			let Some(source) = ExportSource::for_audio(&self.source, name, config, self.delay)? else {
 				continue;
 			};
-			let (name, config) = (name.clone(), None);
+			let (name, config) = (self.names.intern(name), None);
 			self.audio[index].succeed(name, source, config, changed, &mut self.shift, &mut self.replaced);
 			continued = true;
 		}
@@ -1077,7 +1097,15 @@ impl<S: Stream> Export<S> {
 		if track.pending.is_some() {
 			return false;
 		}
+		let carried = matches!(
+			container,
+			Container::Legacy | Container::Loc | Container::Raw | Container::Cts
+		);
+		if !carried {
+			return false;
+		}
 		let same = flavor == Some(track.flavor);
+		let interned = self.names.get(name);
 		let fits = match track.read {
 			Read::Live | Read::Omitted => false,
 			Read::Lost => same,
@@ -1085,23 +1113,24 @@ impl<S: Stream> Export<S> {
 			// that ran alongside it.
 			Read::Finished { .. } => {
 				let other = || track.source.latest().is_some() && !tracks.iter().any(|t| flavor == Some(t.flavor));
-				!track.alongside.contains(name) && (same || other())
+				!interned.is_some_and(|key| track.alongside.contains(key)) && (same || other())
 			}
 		};
-		let carried = matches!(
-			container,
-			Container::Legacy | Container::Loc | Container::Raw | Container::Cts
-		);
-		let taken = tracks.iter().enumerate().any(|(other, track)| {
-			track.name == name || (other != index && track.trial().is_some_and(|trial| trial.name == name))
+		if !fits {
+			return false;
+		}
+		let taken = interned.is_some_and(|key| {
+			tracks.iter().enumerate().any(|(other, track)| {
+				track.name == *key || (other != index && track.trial().is_some_and(|trial| trial.name == *key))
+			})
 		});
-		fits && carried && !taken && !self.replaced.contains(name)
+		!taken && !interned.is_some_and(|key| self.replaced.contains(key))
 	}
 
 	fn update_catalog(&mut self, mut catalog: Catalog) -> crate::Result<()> {
-		let tracks = self.video.iter().chain(&self.audio);
-		let held = |name: &String| tracks.clone().any(|track| track.name == *name);
-		self.disabled.update(&catalog, held, str::to_owned);
+		let held: HashSet<&Name> = self.video.iter().chain(&self.audio).map(|track| &track.name).collect();
+		self.disabled
+			.update(&catalog, |name| held.contains(name), |name| self.names.intern(name));
 		self.source.retain_selectable(&mut catalog);
 
 		// A single-track FLV stream binds one rendition of each kind; multitrack
@@ -1113,7 +1142,7 @@ impl<S: Stream> Export<S> {
 		// catalog moves to another track follows it, under a new sequence-header tag when
 		// its config record changes.
 		for track in &mut self.video {
-			if let Some(config) = catalog.video.renditions.get(&track.name) {
+			if let Some(config) = catalog.video.renditions.get(&*track.name) {
 				// A depth declared after the header deepens the shift, so its group's first DTS stays
 				// at or past zero. The shift never shrinks, so tag times keep increasing.
 				if self.header_emitted && track.flavor.has_composition_time() {
@@ -1123,7 +1152,7 @@ impl<S: Stream> Export<S> {
 			}
 			if let Read::Finished { trial: slot } = &mut track.read
 				&& let Some(trial) = slot
-				&& let Some(config) = catalog.video.renditions.get(&trial.name)
+				&& let Some(config) = catalog.video.renditions.get(&*trial.name)
 			{
 				// Another track under the same name is another candidate.
 				match trial.source.reads(&self.source, &trial.name, config) {
@@ -1135,27 +1164,27 @@ impl<S: Stream> Export<S> {
 		for track in &mut self.audio {
 			if let Read::Finished { trial: slot } = &mut track.read
 				&& let Some(trial) = slot
-				&& let Some(config) = catalog.audio.renditions.get(&trial.name)
+				&& let Some(config) = catalog.audio.renditions.get(&*trial.name)
 				&& !trial.source.reads(&self.source, &trial.name, config)
 			{
 				*slot = None;
 			}
 		}
-		self.replaced
-			.retain(|name| catalog.video.renditions.contains_key(name) || catalog.audio.renditions.contains_key(name));
+		self.replaced.retain(|name| {
+			catalog.video.renditions.contains_key(&**name) || catalog.audio.renditions.contains_key(&**name)
+		});
 		for track in self.video.iter_mut().chain(&mut self.audio) {
 			track.alongside.retain(|name| {
-				catalog.video.renditions.contains_key(name) || catalog.audio.renditions.contains_key(name)
+				catalog.video.renditions.contains_key(&**name) || catalog.audio.renditions.contains_key(&**name)
 			});
 		}
 		self.rotation.check(&catalog.video, "FLV");
-		self.listed = catalog.clone();
 		if !self.header_emitted {
 			self.bind_video(&catalog)?;
 			self.bind_audio(&catalog)?;
 			if self.auto {
 				let video = self.video.iter().filter_map(|track| track.config.as_ref());
-				let audio = (self.audio.iter()).filter_map(|track| catalog.audio.renditions.get(&track.name));
+				let audio = (self.audio.iter()).filter_map(|track| catalog.audio.renditions.get(&*track.name));
 				let declared = (video.map(|config| (config.delay, config.jitter)))
 					.chain(audio.map(|config| (config.delay, config.jitter)));
 				let delay = crate::container::auto::delay(MARGIN, declared);
@@ -1164,16 +1193,29 @@ impl<S: Stream> Export<S> {
 					self.resize(delay);
 				}
 			}
+			self.listed = catalog;
 		} else {
 			self.rebind(&catalog)?;
-			self.replace_ended()?;
 			if self.multitrack
 				&& (catalog.video.renditions.len() > self.video.len()
 					|| catalog.audio.renditions.len() > self.audio.len())
 			{
 				tracing::warn!("ignoring FLV rendition that appeared after the stream header");
 			}
+			self.listed = catalog;
+			self.replace_ended()?;
 		}
+
+		let mut kept: HashSet<&Name> = HashSet::new();
+		for track in self.video.iter().chain(&self.audio) {
+			kept.insert(&track.name);
+			if let Some(trial) = track.trial() {
+				kept.insert(&trial.name);
+			}
+			kept.extend(&track.alongside);
+		}
+		self.names
+			.retain(|name| kept.contains(name) || self.replaced.contains(name) || self.disabled.contains(name));
 
 		// A bound track leaving the catalog is read to its own end rather than refused. A
 		// publisher retires a rendition as its track finishes or drops, and the catalog
@@ -1192,14 +1234,14 @@ impl<S: Stream> Export<S> {
 	/// shape is fixed by the header, so the new track must carry the same codec.
 	fn rebind(&mut self, catalog: &Catalog) -> crate::Result<()> {
 		for (index, track) in self.video.iter_mut().enumerate() {
-			let Some(config) = catalog.video.renditions.get(&track.name) else {
+			let Some(config) = catalog.video.renditions.get(&*track.name) else {
 				continue;
 			};
 			if matches!(track.read, Read::Omitted) || track.source.reads(&self.source, &track.name, config) {
 				continue;
 			}
 			if video_flavor(config)? != track.flavor {
-				return Err(Error::CodecChanged(track.name.clone()).into());
+				return Err(Error::CodecChanged(track.name.to_string()).into());
 			}
 			ensure_legacy(&config.container, "video", &track.name)?;
 			if let Some(source) = ExportSource::for_video(&self.source, &track.name, config, self.delay)? {
@@ -1211,14 +1253,14 @@ impl<S: Stream> Export<S> {
 			}
 		}
 		for track in &mut self.audio {
-			let Some(config) = catalog.audio.renditions.get(&track.name) else {
+			let Some(config) = catalog.audio.renditions.get(&*track.name) else {
 				continue;
 			};
 			if matches!(track.read, Read::Omitted) || track.source.reads(&self.source, &track.name, config) {
 				continue;
 			}
 			if audio_flavor(config)? != track.flavor {
-				return Err(Error::CodecChanged(track.name.clone()).into());
+				return Err(Error::CodecChanged(track.name.to_string()).into());
 			}
 			ensure_legacy(&config.container, "audio", &track.name)?;
 			if let Some(source) = ExportSource::for_audio(&self.source, &track.name, config, self.delay)? {
@@ -1246,13 +1288,20 @@ impl<S: Stream> Export<S> {
 			ranked
 		};
 
-		unbind(&mut self.video, &renditions, self.multitrack, &self.source);
+		unbind(
+			&mut self.video,
+			&catalog.video.renditions,
+			renditions.first().copied(),
+			self.multitrack,
+			&self.source,
+		);
 
+		let existing: HashSet<Name> = self.video.iter().map(|t| t.name.clone()).collect();
 		for (name, config) in renditions {
 			if !self.multitrack && !self.video.is_empty() {
 				break;
 			}
-			if self.video.iter().any(|t| &t.name == name) {
+			if self.names.get(name).is_some_and(|key| existing.contains(key)) {
 				continue;
 			}
 			let flavor = video_flavor(config)?;
@@ -1263,7 +1312,7 @@ impl<S: Stream> Export<S> {
 			};
 			let track_id = u8::try_from(self.video.len()).map_err(|_| Error::TooManyTracks("video"))?;
 			self.video.push(FlvTrack {
-				name: name.clone(),
+				name: self.names.intern(name),
 				track_id,
 				source,
 				pending: None,
@@ -1304,14 +1353,21 @@ impl<S: Stream> Export<S> {
 			ranked
 		};
 
-		unbind(&mut self.audio, &renditions, self.multitrack, &self.source);
+		unbind(
+			&mut self.audio,
+			&catalog.audio.renditions,
+			renditions.first().copied(),
+			self.multitrack,
+			&self.source,
+		);
 
+		let existing: HashSet<Name> = self.audio.iter().map(|t| t.name.clone()).collect();
 		for (name, config) in renditions {
 			if !self.multitrack && !self.audio.is_empty() {
 				tracing::warn!("FLV export only supports one audio track; ignoring the rest (enable multitrack)");
 				break;
 			}
-			if self.audio.iter().any(|t| &t.name == name) {
+			if self.names.get(name).is_some_and(|key| existing.contains(key)) {
 				continue;
 			}
 			let flavor = audio_flavor(config)?;
@@ -1321,7 +1377,7 @@ impl<S: Stream> Export<S> {
 			};
 			let track_id = u8::try_from(self.audio.len()).map_err(|_| Error::TooManyTracks("audio"))?;
 			self.audio.push(FlvTrack {
-				name: name.clone(),
+				name: self.names.intern(name),
 				track_id,
 				source,
 				pending: None,

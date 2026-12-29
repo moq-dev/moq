@@ -1,0 +1,257 @@
+//! The stream of a group.
+//!
+//! A group can be in several subgroups with a stream each. Only the first one, 0, has a place here, so a stream of another one
+//! is [refused](Broken::Group) alone.
+
+use moq_coding::coding::{Decoder, EncodeError, Encoder};
+use moq_wire_ietf_wire::Version;
+
+use crate::Broken;
+use crate::props::MAX_OBJECT_PROPERTIES;
+
+/// The longest payload, which is also how long a frame can be here.
+pub const MAX_PAYLOAD: u64 = 32 * 1024 * 1024;
+
+const HAS_PROPERTIES: u64 = 0x01;
+const IS_FIRST_OBJECT: u64 = 0x02;
+const HAS_SUBGROUP: u64 = 0x04;
+const HAS_END: u64 = 0x08;
+const IS_GROUP: u64 = 0x10;
+const NO_PRIORITY: u64 = 0x20;
+const HAS_FIRST: u64 = 0x40;
+
+const NORMAL: u64 = 0;
+const END_OF_GROUP: u64 = 3;
+const END_OF_TRACK: u64 = 4;
+
+/// Whether a stream of this type has a group.
+pub fn is_subgroup(kind: u64) -> bool {
+    kind < 0x80 && kind & IS_GROUP != 0
+}
+
+/// How a group's stream starts.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub alias: u64,
+    pub group: u64,
+    /// Without one it is the track's.
+    pub priority: Option<u8>,
+    pub has_properties: bool,
+    /// The group ends where the stream does.
+    pub has_end: bool,
+    /// The first object here is the first one that the subgroup ever had.
+    pub has_first: bool,
+}
+
+impl Header {
+    pub fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        let mut kind = IS_GROUP;
+        if self.has_properties {
+            kind |= HAS_PROPERTIES;
+        }
+        if self.has_end {
+            kind |= HAS_END;
+        }
+        if self.has_first {
+            kind |= HAS_FIRST;
+        }
+        if self.priority.is_none() {
+            kind |= NO_PRIORITY;
+        }
+        w.varint(kind)?;
+        w.varint(self.alias)?;
+        w.varint(self.group)?;
+        if let Some(priority) = self.priority {
+            w.u8(priority);
+        }
+        Ok(())
+    }
+}
+
+/// The next thing on a stream.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Got<'a> {
+    Header(Header),
+    /// An object, whose payload has `len` bytes that come as [`Bytes`](Got::Bytes).
+    Object { id: u64, properties: &'a [u8], len: u32 },
+    Bytes(&'a [u8]),
+    /// The group has no object with this id, nor any later one.
+    EndOfGroup { id: u64 },
+    /// The same of the track.
+    EndOfTrack { id: u64 },
+    /// The rest has yet to come.
+    More,
+}
+
+/// Reads one stream. It keeps no bytes: what it can't use yet stays with the caller, and is a header of at most
+/// [`MAX_HEADER`] bytes.
+#[derive(Drop)]
+pub struct Reader {
+    version: Version,
+    header: Option<Header>,
+    /// The subgroup is whatever the first object's id is.
+    is_first: bool,
+    prior: Option<u64>,
+    /// How much of the payload has yet to come.
+    left: u32,
+    is_over: bool,
+}
+
+/// The longest header of an object: its id, the length of its properties and those, the length of its payload, and its status.
+pub const MAX_HEADER: usize = MAX_OBJECT_PROPERTIES + 4 * 9;
+
+impl Reader {
+    pub fn new(version: Version) -> Reader {
+        Reader { version, header: None, is_first: false, prior: None, left: 0, is_over: false }
+    }
+
+    /// Whether the stream may end here, between two objects.
+    pub fn may_end(&self) -> bool {
+        self.header.is_some() && self.left == 0
+    }
+
+    /// Takes the next thing from the front of `buf`.
+    pub fn next<'a>(&mut self, buf: &mut &'a [u8]) -> Result<Got<'a>, Broken> {
+        let mut r = Decoder::new(*buf, self.version.form());
+        if self.left > 0 {
+            let len = buf.len().min(self.left as usize);
+            if len == 0 {
+                return Ok(Got::More);
+            }
+            let Ok(bytes) = r.slice(len) else { return Ok(Got::More) };
+            self.left = self.left.saturating_sub(len as u32);
+            *buf = r.rest();
+            return Ok(Got::Bytes(bytes));
+        }
+        if self.is_over {
+            // Nothing comes after the end.
+            return if buf.is_empty() { Ok(Got::More) } else { Err(Broken::Track) };
+        }
+        let got = match self.header {
+            None => self.read_header(&mut r),
+            Some(header) => self.read_object(&mut r, header),
+        };
+        // It ran out in the middle, so it starts over once there is more.
+        if r.need() > 0 {
+            return Ok(Got::More);
+        }
+        let got = got?;
+        match &got {
+            Got::Header(header) => self.header = Some(*header),
+            Got::Object { id, len, .. } => {
+                self.prior = Some(*id);
+                self.left = *len;
+            }
+            Got::EndOfGroup { .. } | Got::EndOfTrack { .. } => self.is_over = true,
+            Got::Bytes(_) | Got::More => {}
+        }
+        *buf = r.rest();
+        Ok(got)
+    }
+
+    fn read_header<'a>(&mut self, r: &mut Decoder<'a>) -> Result<Got<'a>, Broken> {
+        let Ok(kind) = r.varint() else { return Err(Broken::Session) };
+        if !is_subgroup(kind) || kind & (IS_FIRST_OBJECT | HAS_SUBGROUP) == IS_FIRST_OBJECT | HAS_SUBGROUP {
+            return Err(Broken::Session);
+        }
+        let Ok(alias) = r.varint() else { return Err(Broken::Session) };
+        let Ok(group) = r.varint() else { return Err(Broken::Session) };
+        let Ok(subgroup) = r.varint_if(kind & HAS_SUBGROUP != 0) else { return Err(Broken::Session) };
+        let Ok(priority) = r.u8_if(kind & NO_PRIORITY == 0) else { return Err(Broken::Session) };
+        if subgroup.unwrap_or(0) != 0 {
+            return Err(Broken::Group);
+        }
+        self.is_first = kind & IS_FIRST_OBJECT != 0;
+        Ok(Got::Header(Header {
+            alias,
+            group,
+            priority,
+            has_properties: kind & HAS_PROPERTIES != 0,
+            has_end: kind & HAS_END != 0,
+            has_first: kind & HAS_FIRST != 0,
+        }))
+    }
+
+    fn read_object<'a>(&self, r: &mut Decoder<'a>, header: Header) -> Result<Got<'a>, Broken> {
+        let Ok(delta) = r.varint() else { return Err(Broken::Session) };
+        let id = match self.prior {
+            None => Some(delta),
+            Some(prior) => prior.checked_add(1).and_then(|next| next.checked_add(delta)),
+        };
+        let Some(id) = id else { return Err(Broken::Session) };
+        if self.is_first && self.prior.is_none() && id != 0 {
+            return Err(Broken::Group);
+        }
+        let mut properties: &'a [u8] = &[];
+        if header.has_properties {
+            let Ok(len) = r.varint() else { return Err(Broken::Session) };
+            if len > MAX_OBJECT_PROPERTIES as u64 {
+                return Err(Broken::Group);
+            }
+            let Ok(bytes) = r.slice(len as usize) else { return Err(Broken::Session) };
+            properties = bytes;
+        }
+        let Ok(len) = r.varint() else { return Err(Broken::Session) };
+        if len > MAX_PAYLOAD {
+            return Err(Broken::Group);
+        }
+        if len > 0 {
+            return Ok(Got::Object { id, properties, len: len as u32 });
+        }
+        let Ok(status) = r.varint() else { return Err(Broken::Session) };
+        match status {
+            NORMAL => Ok(Got::Object { id, properties, len: 0 }),
+            // They are about what isn't there, which has no properties.
+            END_OF_GROUP | END_OF_TRACK if !properties.is_empty() => Err(Broken::Session),
+            END_OF_GROUP => Ok(Got::EndOfGroup { id }),
+            END_OF_TRACK => Ok(Got::EndOfTrack { id }),
+            _ => Err(Broken::Session),
+        }
+    }
+}
+
+/// Writes one stream. All that it needs is the id of the object before.
+#[derive(Clone, Copy, Drop)]
+pub struct Writer {
+    has_properties: bool,
+    prior: Option<u64>,
+}
+
+impl Writer {
+    /// `w` gets the start of the stream.
+    pub fn new(header: Header, w: &mut Encoder) -> Result<Writer, EncodeError> {
+        header.write(w)?;
+        Ok(Writer { has_properties: header.has_properties, prior: None })
+    }
+
+    fn start(&mut self, id: u64, properties: &[u8], w: &mut Encoder) -> Result<(), EncodeError> {
+        let delta = match self.prior {
+            None => Some(id),
+            Some(prior) => id.checked_sub(prior).and_then(|more| more.checked_sub(1)),
+        };
+        let Some(delta) = delta else { return Err(EncodeError::InvalidState) };
+        w.varint(delta)?;
+        self.prior = Some(id);
+        if self.has_properties {
+            return w.bytes(properties);
+        }
+        if properties.is_empty() { Ok(()) } else { Err(EncodeError::InvalidState) }
+    }
+
+    /// Writes all of an object but its payload, whose `len` bytes come next.
+    pub fn object(&mut self, id: u64, properties: &[u8], len: u32, w: &mut Encoder) -> Result<(), EncodeError> {
+        self.start(id, properties, w)?;
+        w.varint(len as u64)?;
+        if len == 0 {
+            w.varint(NORMAL)?;
+        }
+        Ok(())
+    }
+
+    /// Says that the group has no object from this id on, or the whole track none.
+    pub fn end(&mut self, id: u64, is_track: bool, w: &mut Encoder) -> Result<(), EncodeError> {
+        self.start(id, &[], w)?;
+        w.varint(0)?;
+        w.varint(if is_track { END_OF_TRACK } else { END_OF_GROUP })
+    }
+}

@@ -4,47 +4,49 @@ import MoqFFI
 public final class Server: Sendable {
     let ffi: MoqServer
 
-    /// Create a server. Nothing binds until `listen()`.
+    /// Bind a server from its configuration.
     ///
     /// - Parameters:
     ///   - bind: The address to bind, e.g. `127.0.0.1:4443` or `localhost:0`; `nil` binds
     ///     `[::]:443`. DNS hostnames resolve at `listen()`.
     ///   - versions: Protocol versions to accept (`"moq-lite-03"`); empty accepts every
     ///     supported version.
-    ///   - tls: The served identity: PEM `cert`/`key` files, or hostnames to `generate`
-    ///     a self-signed certificate for (clients then pin `certFingerprints` or skip verification).
+    ///   - tls: The served identity, either `.files(certs:)` with paired PEM files or
+    ///     `.generate(hostnames:)` for a self-signed certificate.
     ///   - quic: QUIC tuning, such as each peer's inbound stream cap.
     ///   - implementation: The caller's own space-separated product tokens (`myapp/1.2`),
     ///     advertised in SETUP ahead of this package's.
     ///   - publish: The origin whose broadcasts are served to incoming sessions.
     ///   - consume: The origin that receives broadcasts published by incoming sessions.
     /// - Throws: `MoqError.Config` for a value the native side cannot use.
-    public init(
+    public static func listen(
         bind: String? = nil,
         versions: [String] = [],
-        tls: ServerTls = ServerTls(),
+        tls: ServerTls,
         quic: QuicConfig = QuicConfig(),
         implementation: String? = nil,
         publish: OriginProducer? = nil,
         consume: OriginProducer? = nil
-    ) throws {
+    ) async throws -> Server {
         try checkQuic(quic)
-        ffi = try MoqServer(
+        let ffi = try await MoqServer.listen(
             config: MoqServerConfig(
                 bind: bind,
                 versions: versions,
                 tls: tls,
                 quic: quic,
                 implementation: implementationTokens(implementation),
-                publish: publish?.ffi,
-                consume: consume?.ffi
+                origins: makeSessionOrigins(publish: publish, consume: consume)
             ))
+        return Server(ffi: ffi)
     }
+
+    private init(ffi: MoqServer) { self.ffi = ffi }
 
     /// Bind the listening socket. Returns the bound local address, useful when
     /// binding to an ephemeral port (`:0`).
-    public func listen() async throws -> String {
-        try await ffi.listen()
+    public var localAddr: String {
+        ffi.localAddr()
     }
 
     /// Accept the next incoming session. Returns `nil` once the server closes.
@@ -55,8 +57,8 @@ public final class Server: Sendable {
 
     /// SHA-256 fingerprints of the configured TLS certificates, hex-encoded.
     /// Useful for pinning a generated self-signed cert in a WebTransport client.
-    public func certFingerprints() throws -> [String] {
-        try ffi.certFingerprints()
+    public func certFingerprints() -> [String] {
+        ffi.certFingerprints()
     }
 
     /// Cancel any in-flight `listen()` or `accept()` call.
@@ -104,7 +106,7 @@ public final class Request: Sendable {
 
     /// Complete the handshake, inheriting server origins wherever an argument is nil.
     public func accept(publish: OriginProducer? = nil, consume: OriginProducer? = nil) async throws -> Session {
-        Session(try await ffi.accept(publish: publish?.ffi, consume: consume?.ffi))
+        Session(try await ffi.accept(origins: makeSessionOrigins(publish: publish, consume: consume)))
     }
 
     /// Reject the session with an application error code, sent verbatim.

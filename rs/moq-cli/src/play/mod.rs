@@ -65,7 +65,7 @@ pub async fn run(
 	let result = if start.args.files() {
 		file::run(start, monitor, &mut feedback, network).await
 	} else {
-		devices(start, broadcast, &mut feedback, network).await
+		devices(start, broadcast, monitor, &mut feedback, network).await
 	};
 	feedback.finish().await;
 	result
@@ -75,11 +75,12 @@ pub async fn run(
 async fn devices(
 	start: Start,
 	broadcast: String,
+	monitor: Option<moq_tokio::connection::Monitor>,
 	feedback: &mut Feedback,
 	network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
 	if start.args.select.video == Some(crate::subscribe::Mode::Off) {
-		headless::run(start, feedback, network).await
+		headless::run(start, monitor, feedback, network).await
 	} else if start.args.terminal() {
 		terminal::run(start, feedback, network).await
 	} else {
@@ -92,6 +93,7 @@ async fn devices(
 async fn devices(
 	start: Start,
 	_broadcast: String,
+	_monitor: Option<moq_tokio::connection::Monitor>,
 	feedback: &mut Feedback,
 	network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
@@ -103,6 +105,7 @@ async fn devices(
 async fn devices(
 	start: Start,
 	_broadcast: String,
+	_monitor: Option<moq_tokio::connection::Monitor>,
 	_feedback: &mut Feedback,
 	_network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {

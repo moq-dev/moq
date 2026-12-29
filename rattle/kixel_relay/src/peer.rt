@@ -1,0 +1,172 @@
+//! What a router keeps of each neighbour, and of what they say.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use kixel_net::{Identity, Path};
+use kixel_route::{Broadcast, Claim, Edit, Id, Key, NodeName, Offer, Port, Rank, Reach, Rev};
+
+use crate::backlog::Backlog;
+use crate::stands::Told;
+
+/// One neighbour.
+#[derive(Clone, Drop)]
+pub struct Peer {
+    pub port: Port,
+    /// How this node numbers the session in the hops of the routes it learns there.
+    pub session: u64,
+    /// The local transport session shared by independent streams. This stays separate from the sequence number carried
+    /// on routing hops.
+    pub tag: Option<u64>,
+    /// It sent GOAWAY.
+    pub draining: bool,
+    /// Its transport reports it stale, until it is live again.
+    pub stale: bool,
+    /// This node is leaving the session: every route over it, either way, ranks as draining. Lasts, unlike `stale`, which
+    /// the neighbour being heard again clears.
+    pub leaving: bool,
+    /// Its first marker arrived: what it sends now answers what this node asked.
+    pub answering: bool,
+    /// What it answers of what this node asked it for, each with whether its initial set arrived.
+    pub asked: BTreeMap<Path, bool>,
+    /// The edits of that set it has yet to answer, oldest first.
+    pub asking: VecDeque<Edit>,
+    /// What this node asks for after every queued edit, for validating the next one.
+    pub projected: BTreeSet<Path>,
+    /// What it asks this node for, none inside another.
+    pub asks: BTreeSet<Path>,
+    /// The forwarding nodes it offers a route to.
+    pub offers: BTreeSet<NodeName>,
+    /// Claims it gave this node, as an endpoint or across a grant.
+    pub given: BTreeMap<Path, BTreeMap<Identity, Claim>>,
+    /// Claims this node announced to it, by path, as an endpoint or across a grant.
+    pub told: BTreeMap<Path, BTreeMap<Identity, Told>>,
+    /// How many of them are broader than the prefix they are told at: held once for each such prefix, however few claims
+    /// they are ([`Router::presented`](crate::Router::presented)).
+    pub presented: usize,
+    /// What it asked for and has yet to be told.
+    pub backlog: Backlog,
+    /// Claims it was told until an edit in effect dropped them at both sides, though it asks for them still, that
+    /// [`Router::fill`](crate::Router::fill) has yet to tell it again. One that ends first ends there too.
+    pub owed: BTreeMap<Broadcast, Claim>,
+}
+
+/// The claim a lost broadcast showed, kept while it waits out the debounce so a neighbour that asks meanwhile is told it
+/// as one that asked before is.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Gone {
+    pub claimant: NodeName,
+    pub claim: Claim,
+    /// The neighbour that gave this node's own claim, which is never told it back.
+    pub source: Option<Source>,
+}
+
+/// The neighbour behind one of this node's own claims.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Source {
+    pub peer: Key,
+    /// The session survives in a lost claim even after the watch that supplied it closes.
+    pub tag: Option<u64>,
+    /// Its port is `local`, kept past the session so a claim it left behind is still known for one that entered here.
+    pub local: bool,
+}
+
+impl Peer {
+    pub fn given(&self, broadcast: &Broadcast) -> Option<&Claim> {
+        self.given.get(&broadcast.0)?.get(&broadcast.1)
+    }
+
+    pub fn broadcasts(&self) -> Vec<Broadcast> {
+        let mut all = Vec::new();
+        for (path, claims) in self.given.iter() {
+            for id in claims.keys() {
+                all.push((path.clone(), id.clone()));
+            }
+        }
+        all
+    }
+
+    /// Whether what it gives ranks as draining here: it sent GOAWAY, this node is leaving, or it is stale.
+    pub fn demoted(&self) -> bool
+        ensures { result ≡ specs.demoted self.now }
+    {
+        self.draining || self.stale || self.leaving
+    }
+
+    /// `offer` as it is sent there. A session that is being left ranks last at the neighbour too.
+    pub fn offered(&self, mut offer: Offer) -> Offer
+        ensures { result ≡ specs.offered self.now.leaving offer }
+    {
+        if self.leaving {
+            offer.draining = true;
+        }
+        offer
+    }
+
+    pub fn routing(&self) -> Option<NodeName>
+        ensures { result ≡ specs.routing self.now.port.role }
+    {
+        self.port.routing()
+    }
+}
+
+/// What one neighbour offers for one forwarding node, and its copy of that node's claims.
+#[derive(Clone, Drop)]
+pub struct Heard {
+    pub offer: Offer,
+    /// The neighbour named a closed session on this path, which ends the route until it offers another.
+    pub ended: bool,
+    pub floor: Rev,
+    pub items: BTreeMap<Broadcast, Claim>,
+    /// Those of `items` that the neighbour said it has another way to than this route, or none.
+    pub reach: BTreeMap<Broadcast, Reach>,
+}
+
+/// A forwarding node's claims as this node knows them, complete as of `floor`.
+#[derive(Clone, Drop, Default)]
+pub struct Known {
+    pub floor: Rev,
+    pub items: BTreeMap<Broadcast, Claim>,
+}
+
+/// Pairs of relays in the order they were added, each once.
+#[derive(Clone, Drop, Default)]
+pub struct Loose {
+    next: u64,
+    by_age: BTreeMap<u64, (Id, Id)>,
+    age: BTreeMap<(Id, Id), u64>,
+}
+
+impl Loose {
+    pub fn len(&self) -> usize {
+        self.age.len()
+    }
+
+    pub fn insert(&mut self, pair: (Id, Id)) {
+        if self.age.contains_key(&pair) {
+            return;
+        }
+        self.age.insert(pair, self.next);
+        self.by_age.insert(self.next, pair);
+        self.next = self.next.saturating_add(1);
+    }
+
+    pub fn remove(&mut self, pair: &(Id, Id)) {
+        if let Some(age) = self.age.remove(pair) {
+            self.by_age.remove(&age);
+        }
+    }
+
+    pub fn pop_oldest(&mut self) -> Option<(Id, Id)> {
+        let (_, pair) = self.by_age.pop_first()?;
+        self.age.remove(&pair);
+        Some(pair)
+    }
+}
+
+/// What a forwarding node's usable routes give the ways to its claims: each one's next hop, rank, and mark, and the next
+/// hop of the one in use.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Ways {
+    pub routes: Vec<(Key, Rank, bool)>,
+    pub best: Option<Key>,
+}

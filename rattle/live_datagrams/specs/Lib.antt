@@ -1,0 +1,111 @@
+pub mod Allows
+
+from Prim.Native.Nat use ◌%◌
+from Rattle.live_datagrams.types use Datagram, Life, LiveDatagrams, Next, Reader, Refused, Slot
+use Rattle.live_datagrams.types as types
+from Rattle.live_track.specs use Slabs, of_option
+from Rattle.live_track.specs.Pieces use Pieces
+pub from Rattle.waiters.specs use tasks
+from Rattle.slab_store.types use store-SliceRef
+from RattleGenerated.Prelude use Err, List, None, Ok, Option, Result, Some, [], length, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from native.List use get_elem?
+
+-- ---- Pieces
+
+abbrev pub pieces : Datagram → Pieces
+pieces datagram = of_option datagram.payload ++ of_option datagram.ext
+
+abbrev pub slots_pieces : List Slot → Pieces
+slots_pieces [] = []
+slots_pieces (slot ∷ rest) = pieces slot.datagram ++ slots_pieces rest
+
+abbrev pub track_pieces : LiveDatagrams → Pieces
+track_pieces track = of_option track.ext ++ slots_pieces track.slots
+
+abbrev pub len_of : Option store-SliceRef → ℕ
+len_of None = 0
+len_of (Some piece) = piece.len
+
+abbrev pub size : Datagram → ℕ
+size datagram = len_of datagram.payload + len_of datagram.ext
+
+-- ---- The ring
+
+abbrev pub IsMask : ℕ → Type 0
+IsMask mask = (exponent : ℕ) × (mask + 1 ≡ 2 ^ exponent) × (mask < 2 ^ 32)
+
+-- The slot of number `seq` is at `seq % (mask + 1)`, and none is older than there is room for.
+abbrev pub Placed : ℕ → ℕ → List Slot → Type 0
+Placed mask next slots =
+    (at : ℕ) (slot : Slot) → get_elem? slots at ≡ Some slot
+    → (slot.seq % (mask + 1) ≡ at) × (slot.seq < next) × (next ≤ slot.seq + length slots)
+
+abbrev pub Filled : ℕ → ℕ → Life → List Slot → Type 0
+Filled mask next life slots =
+    (length slots ≡ next) ⊎ (length slots ≡ mask + 1) ⊎ ((length slots ≡ 0) × (life ≡ types.Life.Closed))
+
+-- The oldest that is still here.
+abbrev pub first : LiveDatagrams → ℕ
+first track = track.next - length track.slots
+
+abbrev pub HasSlot : List Slot → Slot → Type 0
+HasSlot slots slot = (at : ℕ) × (get_elem? slots at ≡ Some slot)
+
+-- ---- Writers
+
+-- It lies there under the next number, and all but the oldest are still there.
+abbrev pub Puts : LiveDatagrams → Slot → LiveDatagrams → Type 0
+Puts old slot new = record {
+  next : new.next ≡ old.next + 1;
+  is_in : HasSlot new.slots slot;
+  keeps : (it : Slot) → HasSlot old.slots it → HasSlot new.slots it ⊎ (it.seq < first new);
+  first : first old ≤ first new;
+  life : new.life ≡ old.life;
+  waiters : new.waiters ≡ old.waiters;
+  ext : new.ext ≡ old.ext;
+}
+
+abbrev pub PublishesOk : LiveDatagrams → Datagram → ℕ → LiveDatagrams → Type 0
+PublishesOk old datagram seq new = record {
+  number : seq ≡ old.next;
+  next : new.next ≡ old.next + 1;
+  small : size datagram ≤ types.MAX_DATAGRAM_BYTES;
+  is_in : (slot : Slot) × HasSlot new.slots slot × (slot.seq ≡ seq) × (slot.datagram ≡ datagram);
+  keeps : (it : Slot) → HasSlot old.slots it → HasSlot new.slots it ⊎ (it.seq < first new);
+}
+
+abbrev pub Publishes : LiveDatagrams → Datagram → Result ℕ Refused → LiveDatagrams → Type 0
+Publishes old datagram (Ok seq) new = PublishesOk old datagram seq new
+Publishes old _ (Err _) new = new ≡ old
+
+-- Everyone who waited is owed a wake, and nobody waits any more.
+abbrev pub WakesAll : LiveDatagrams → List ℕ → LiveDatagrams → List ℕ → Type 0
+WakesAll old owed new now_owed = (new.waiters.parked ≡ []) × (now_owed ≡ owed ++ tasks old.waiters.parked)
+
+abbrev pub Wakes : LiveDatagrams → List ℕ → Result ℕ Refused → LiveDatagrams → List ℕ → Type 0
+Wakes old owed (Ok _) new now_owed = WakesAll old owed new now_owed
+Wakes old owed (Err _) new now_owed = (new ≡ old) × (now_owed ≡ owed)
+
+abbrev pub finished : Life → Life
+finished types.Life.Live = types.Life.Ended
+finished types.Life.Ended = types.Life.Ended
+finished types.Life.Closed = types.Life.Closed
+
+-- ---- Readers
+
+-- A reader without a limit skips only what is gone.
+abbrev pub Wants : LiveDatagrams → Reader → ℕ → Type 0
+Wants track reader seq =
+    (reader.next ≤ seq) × (first track ≤ seq) × ((seq ≤ reader.next) ⊎ (seq ≤ track.next))
+    × (reader.max_delay ≡ None → (seq ≡ reader.next) ⊎ (seq ≡ first track))
+
+abbrev pub Polls : LiveDatagrams → Reader → Next → Reader → Type 0
+Polls track old (types.Next.Got seq datagram) new =
+    (seq ≡ old.next) × (new ≡ record old { next = seq + 1 })
+    × ((slot : Slot) × HasSlot track.slots slot × (slot.seq ≡ seq) × (slot.datagram ≡ datagram.now))
+Polls track old (types.Next.Lost count) new =
+    (0 < count) × (new ≡ record old { next = old.next + count }) × (new.next ≤ track.next)
+    × (old.max_delay ≡ None → new.next ≡ first track)
+Polls track old types.Next.End new = (new ≡ old) × (track.next ≤ old.next) × (track.life ≡ types.Life.Ended)
+Polls track old types.Next.Closed new = (new ≡ old) × (track.next ≤ old.next) × (track.life ≡ types.Life.Closed)
+Polls track old types.Next.Pending new = (new ≡ old) × (track.next ≤ old.next) × (track.life ≡ types.Life.Live)

@@ -23,7 +23,7 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 /// A relay, which takes tunnels if `kixel` says so.
 fn relay(kixel: bool, shutdown: Option<shutdown::Observer>) -> Cluster {
 	let mut options = Options::new(Config::default());
-	options.kixel.enabled = kixel;
+	options.kixel.enabled = Some(kixel);
 	options.shutdown = shutdown;
 	Cluster::spawn(options).unwrap()
 }

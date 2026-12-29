@@ -39,7 +39,7 @@ pub(super) fn newest_lite_version() -> moq_net::Version {
 /// means no other process can take the port in between and answer our client.
 async fn build_web(ws: bool) -> web::Web {
 	let mut config = web::Config::default();
-	config.ws = ws;
+	config.ws = Some(ws);
 	config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
 	build_web_with(config, new_cluster()).await
 }
@@ -93,10 +93,10 @@ async fn spawn_public_relay(
 	public: Vec<moq_auth::Prefix>,
 ) -> (u16, tokio::task::JoinHandle<()>) {
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
-	config.listen.version = versions;
-	config.web.ws = true;
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
+	config.listen.config.version = versions;
+	config.web.ws = Some(true);
 	config.web.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
 
 	config.auth.public = public;
@@ -175,8 +175,8 @@ async fn relay_websocket_round_trip_uses_newest_version() {
 			.expect("publisher connect timeout")
 			.expect("publisher connect failed");
 	assert_eq!(
-		pub_connection.version(),
-		Some(expected_version),
+		pub_connection.live().unwrap().version,
+		expected_version,
 		"publisher negotiated stale version"
 	);
 
@@ -191,8 +191,8 @@ async fn relay_websocket_round_trip_uses_newest_version() {
 			.expect("subscriber connect timeout")
 			.expect("subscriber connect failed");
 	assert_eq!(
-		sub_connection.version(),
-		Some(expected_version),
+		sub_connection.live().unwrap().version,
+		expected_version,
 		"subscriber negotiated stale version"
 	);
 
@@ -244,7 +244,7 @@ async fn relay_websocket_logs_its_close_under_a_cluster_id() {
 	// Take an id as a QUIC accept would, so a WebSocket counter of its own would reuse it.
 	let id = cluster.next_connection_id() + 1;
 	let mut config = web::Config::default();
-	config.ws = true;
+	config.ws = Some(true);
 	config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
 	let web = build_web_with(config, cluster).await;
 	let port = web.addrs().http.expect("HTTP listener is configured").port();
@@ -356,7 +356,7 @@ async fn hidden_broadcasts_need_a_lite07_opt_in() {
 		.await
 		.expect("connect timeout")
 		.expect("connect failed");
-		assert_eq!(connection.version(), Some(version));
+		assert_eq!(connection.live().unwrap().version, version);
 		assert_eq!(
 			announced_until(&mut announcements, "visible").await,
 			["visible"],
@@ -502,7 +502,7 @@ async fn relay_websocket_honors_server_version() {
 		.await
 		.expect("allowed client connect timeout")
 		.expect("allowed client connect failed");
-	assert_eq!(session.version(), Some(allowed));
+	assert_eq!(session.live().unwrap().version, allowed);
 
 	drop(session);
 	web_handle.abort();
@@ -558,7 +558,7 @@ async fn relay_https_terminates_tls() {
 	.expect("write key");
 
 	let mut config = web::Config::default();
-	config.ws = false;
+	config.ws = Some(false);
 	config.https.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
 	config.https.cert = vec![cert_path];
 	config.https.key = vec![key_path];

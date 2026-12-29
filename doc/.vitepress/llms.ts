@@ -32,6 +32,7 @@ const ROUTER = `## Start Here (Decision Tree)
 - \`moq-pattern\` / \`@moq/pattern\` → \`moq_net::{Prefix, Prefixes}\` / \`@moq/net/prefix\`
 - \`moq-flate\` / \`@moq/flate\` → \`track::Info::compression\` / \`compression\` on the track
 - \`moq-loc\` / \`@moq/loc\` → \`moq-mux\` / \`@moq/hang\`
+- \`moq-nvenc\`, \`moq-v4l\`, \`moq-vaapi\` → \`kodecs-nvenc\`, \`kodecs-v4l\`, \`kodecs-vaapi\`
 - For MoQ clients, skip \`web-transport\`, \`web-transport-quinn\`, \`noq\` and \`@fails-components/webtransport\`. Use \`moq-tokio\` in Rust or \`@moq/web-transport\` for a JS WebTransport polyfill.`;
 
 const CONCEPTS = new Set([
@@ -41,6 +42,7 @@ const CONCEPTS = new Set([
 	"concept/time-addressing.md",
 ]);
 const SETUP = new Set([
+	"benchmarks.md",
 	"setup/install.md",
 	"setup/hosting.md",
 	"setup/prod.md",

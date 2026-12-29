@@ -1,0 +1,275 @@
+-- `track.rt`, and `timing.rt`.
+from RattleGenerated.Prelude use ThisTarget
+mod Tracks ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.live_track.crate.needs use
+    timing-impl-Timing-next_frame-returns-then-eq-goal,
+    track-impl-LiveTrack-append-returns-clause-frees-goal,
+    track-impl-LiveTrack-append-returns-in-Err-clause-frees-goal,
+    track-impl-LiveTrack-close-bodies-init-goal,
+    track-impl-LiveTrack-close-bodies-preserved-goal,
+    track-impl-LiveTrack-close-returns-clause-frees-goal,
+    track-impl-LiveTrack-evict-returns-clause-frees-goal,
+    track-impl-LiveTrack-next_frame-returns-then-eq-goal,
+    track-impl-LiveTrack-place-returns-clause-frees-goal,
+    track-impl-LiveTrack-place-returns-goal,
+    track-impl-LiveTrack-place-returns-in_err-place-clause-frees-goal,
+    track-impl-LiveTrack-place-returns-then-not-evicts-clause-frees-goal,
+    track-impl-LiveTrack-place-returns-then-not-evicts-goal,
+    track-impl-LiveTrack-skip-returns-clause-frees-goal,
+    track-impl-LiveTrack-skip-returns-then-is_final-clause-frees-goal,
+    track-impl-LiveTrack-skip-returns-then-next-eq18446744073709551615-clause-frees-goal,
+    track-impl-LiveTrack-trim-returns-then-not-is_stale-clause-frees-goal,
+    track-impl-LiveTrack-trim-stale-init-goal,
+    track-impl-LiveTrack-trim-stale-preserved-goal,
+    track-shed-returns-clause-frees-goal,
+    track-shed-returns-else-pop_front-clause-frees-goal
+from Rattle.live_track.specs.Lemmas.Accounting use
+    bodies_opened, body_changes, body_takes, first_goes, frees_after, lets_back, lets_front, lets_not, lets_still, lets_then, lets_under, put_at,
+    within_dropped
+from Rattle.live_track.crate.proofs.Heads use still_newest
+from Rattle.live_track.specs use
+    Admits, Evolves, Frees, IsNewest, Lets, bodies_pieces, frame_pieces, of_option, pieces, track_pieces
+from Rattle.slab_store.specs use All
+from Rattle.live_track.types use body-Body, ring-Head, ring-Ring, track-LiveTrack
+from Rattle.slab_store.types use store-Slab, store-StreamSlab
+from RattleGenerated.Prelude use List, Ok, Some, None, [], drop, inl, inr, length, refl, take, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ℕ
+from native.List use get_elem?, length-drop, set
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub track-shed-returns-else-pop_front-clause-frees {𝓁} : track-shed-returns-else-pop_front-clause-frees-goal {𝓁}
+track-shed-returns-else-pop_front-clause-frees known =
+    let old = known.args.bodies.old in
+    let none : old ≡ [] = nothing old (sym known.pop_front-body.ensures.first ∙ known.in-None.is) in
+    lets_still known.args.store.old.slabs known.args.store.new.slabs (bodies_pieces old) (bodies_pieces known.args.bodies.new)
+      (ap (λ (store : store-StreamSlab). store.slabs) known.end-store)
+      (ap bodies_pieces (known.pop_front-body.ensures.rest ∙ ap (drop 1) none ∙ sym none))
+  where
+  nothing : (bodies : List body-Body) → get_elem? bodies 0 ≡ None → bodies ≡ []
+  nothing [] _ = refl
+  nothing (_ ∷ _) is = absurd (grind only is)
+
+pub track-shed-returns-clause-frees {𝓁} : track-shed-returns-clause-frees-goal {𝓁}
+track-shed-returns-clause-frees known =
+    let old = known.args.bodies.old in
+    let one = known.in-Some.field-0 in
+    let is : old ≡ one ∷ drop 1 old = first_goes old one (sym known.pop_front-body.ensures.first ∙ known.in-Some.is) in
+    subst (λ all. Lets known.args.store.old.slabs (bodies_pieces old) known.args.store.new.slabs (bodies_pieces all)) (sym known.pop_front-body.ensures.rest)
+      (subst (λ all. Lets known.args.store.old.slabs all known.args.store.new.slabs (bodies_pieces (drop 1 old))) (sym (ap bodies_pieces is))
+        (lets_front known.args.store.old.slabs known.args.store.new.slabs (pieces one.frames) (bodies_pieces (drop 1 old)) known.clear.ensures.frees))
+
+pub track-impl-LiveTrack-evict-returns-clause-frees {𝓁} : track-impl-LiveTrack-evict-returns-clause-frees-goal {𝓁}
+track-impl-LiveTrack-evict-returns-clause-frees known =
+    let old = known.args.self.old in
+    subst (λ track. Lets known.args.store.old.slabs (track_pieces old) known.args.store.new.slabs (track_pieces track)) (sym known.end-self)
+      (lets_under known.args.store.old.slabs known.args.store.new.slabs (of_option old.ext) (bodies_pieces old.bodies) (bodies_pieces known.borrow-shed.new)
+        known.shed.ensures.frees)
+
+-- ---- `place`
+
+pub track-impl-LiveTrack-place-returns-in_err-place-clause-frees {𝓁} : track-impl-LiveTrack-place-returns-in_err-place-clause-frees-goal {𝓁}
+track-impl-LiveTrack-place-returns-in_err-place-clause-frees known =
+    lets_still known.args.store.old.slabs known.args.store.new.slabs (track_pieces known.args.self.old) (track_pieces known.args.self.new)
+      (ap (λ (store : store-StreamSlab). store.slabs) known.end-store) (ap track_pieces known.end-self)
+
+pub track-impl-LiveTrack-place-returns-then-not-evicts-clause-frees {𝓁} : track-impl-LiveTrack-place-returns-then-not-evicts-clause-frees-goal {𝓁}
+track-impl-LiveTrack-place-returns-then-not-evicts-clause-frees known =
+    let old = known.args.self.old in
+    lets_still known.args.store.old.slabs known.args.store.new.slabs (track_pieces old) (track_pieces known.args.self.new)
+      (ap (λ (store : store-StreamSlab). store.slabs) known.end-store)
+      (ap track_pieces known.end-self ∙ ap (λ bodies. of_option old.ext ++ bodies_pieces bodies) known.insert.ensures.value
+        ∙ ap (λ all. of_option old.ext ++ all) (bodies_opened known.in_ok-place.field-0.index old.bodies known.new.result known.new.ensures.value.1))
+
+pub track-impl-LiveTrack-place-returns-clause-frees {𝓁} : track-impl-LiveTrack-place-returns-clause-frees-goal {𝓁}
+track-impl-LiveTrack-place-returns-clause-frees known =
+    let old = known.args.self.old in
+    let new_is : track_pieces known.args.self.new ≡ of_option old.ext ++ bodies_pieces known.borrow-shed.new =
+      ap track_pieces known.end-self ∙ ap (λ bodies. of_option old.ext ++ bodies_pieces bodies) known.insert-2.ensures.value
+      ∙ ap (λ all. of_option old.ext ++ all) (bodies_opened known.in_ok-place.field-0.index known.borrow-shed.new known.new-2.result known.new-2.ensures.value.1) in
+    subst (Lets known.args.store.old.slabs (track_pieces old) known.args.store.new.slabs) (sym new_is)
+      (lets_under known.args.store.old.slabs known.args.store.new.slabs (of_option old.ext) (bodies_pieces old.bodies) (bodies_pieces known.borrow-shed.new)
+        known.shed.ensures.frees)
+
+pub track-impl-LiveTrack-place-returns-then-not-evicts {𝓁} : track-impl-LiveTrack-place-returns-then-not-evicts-goal {𝓁}
+track-impl-LiveTrack-place-returns-then-not-evicts known =
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    let place = known.in_ok-place.field-0 in
+    let did = subst (λ r. Admits known.args.id known.args.fate old.ring r known.borrow-admit.new) known.in_ok-place.is known.admit-place.ensures.value in
+    let ring : new.ring ≡ known.borrow-admit.new = ap (λ (it : track-LiveTrack). it.ring) known.end-self in
+    let bodies = ap (λ (it : track-LiveTrack). it.bodies) known.end-self ∙ known.insert.ensures.value in
+    let fits : place.index ≤ length old.bodies = omega (did.fits, did.grows known.if-not-evicts.is, known.ranges.self-invariant.paired) in
+    let body = known.new.ensures.value in
+    (record {
+      same = grind only known.end-self;
+      evolves = subst (Evolves old.ring) (sym ring) known.admit-place.ensures.evolves;
+      is_new = (did.is_new, did.low);
+      opened = (place.index, did.head.0, known.new.result, ap (λ (it : ring-Ring). get_elem? it.heads place.index) ring ∙ did.head.1, did.head.2, did.head.3,
+        ap (λ all. get_elem? all place.index) bodies ∙ put_at place.index old.bodies known.new.result fits, body.0, body.1);
+    }, ap (λ (it : track-LiveTrack). it.waiters) known.end-self)
+
+pub track-impl-LiveTrack-place-returns {𝓁} : track-impl-LiveTrack-place-returns-goal {𝓁}
+track-impl-LiveTrack-place-returns known =
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    let place = known.in_ok-place.field-0 in
+    let did = subst (λ r. Admits known.args.id known.args.fate old.ring r known.borrow-admit.new) known.in_ok-place.is known.admit-place.ensures.value in
+    let ring : new.ring ≡ known.borrow-admit.new = ap (λ (it : track-LiveTrack). it.ring) known.end-self in
+    let bodies = ap (λ (it : track-LiveTrack). it.bodies) known.end-self ∙ known.insert-2.ensures.value in
+    let stays = did.stays (grind only known.if-not-evicts.is) in
+    let fits : place.index ≤ length known.borrow-shed.new =
+      omega (did.fits, stays.0, stays.1, known.ranges.self-invariant.paired, ap length known.shed.ensures.value, length-drop 1 old.bodies) in
+    let body = known.new-2.ensures.value in
+    (record {
+      same = grind only known.end-self;
+      evolves = subst (Evolves old.ring) (sym ring) known.admit-place.ensures.evolves;
+      is_new = (did.is_new, did.low);
+      opened = (place.index, did.head.0, known.new-2.result, ap (λ (it : ring-Ring). get_elem? it.heads place.index) ring ∙ did.head.1, did.head.2, did.head.3,
+        ap (λ all. get_elem? all place.index) bodies ∙ put_at place.index known.borrow-shed.new known.new-2.result fits, body.0, body.1);
+    }, ap (λ (it : track-LiveTrack). it.waiters) known.end-self)
+
+-- ---- `append`, `skip`
+
+pub track-impl-LiveTrack-append-returns-in-Err-clause-frees {𝓁} : track-impl-LiveTrack-append-returns-in-Err-clause-frees-goal {𝓁}
+track-impl-LiveTrack-append-returns-in-Err-clause-frees known =
+    let old = track_pieces known.args.self.old in
+    subst (λ track. Lets known.args.store.old.slabs (old ++ frame_pieces known.args.frame) known.args.store.new.slabs (track_pieces track)) (sym known.end-self)
+      (lets_back known.args.store.old.slabs known.args.store.new.slabs (frame_pieces known.args.frame) old known.release.ensures.value)
+
+pub track-impl-LiveTrack-append-returns-clause-frees {𝓁} : track-impl-LiveTrack-append-returns-clause-frees-goal {𝓁}
+track-impl-LiveTrack-append-returns-clause-frees known =
+    let old = known.args.self.old in
+    let at = known.in-Ok.field-0 in
+    let gives = known.index_mut-bodies.ensures.value in
+    let one = known.index_mut-bodies.result in
+    let less = (known.writes.ensures.value at known.in-Ok.is).1 in
+    let new_is : track_pieces known.args.self.new ≡ of_option old.ext ++ bodies_pieces (set old.bodies at one.new) =
+      ap track_pieces known.end-self ∙ ap (λ bodies. of_option old.ext ++ bodies_pieces bodies) gives.1 in
+    subst (Lets known.args.store.old.slabs (track_pieces old ++ frame_pieces known.args.frame) known.args.store.new.slabs) (sym new_is)
+      (body_takes known.args.store.old.slabs known.args.store.new.slabs (of_option old.ext) (frame_pieces known.args.frame) old.bodies at one.old one.new
+        gives.0 less known.push.ensures.frees)
+
+pub track-impl-LiveTrack-skip-returns-then-is_final-clause-frees {𝓁} : track-impl-LiveTrack-skip-returns-then-is_final-clause-frees-goal {𝓁}
+track-impl-LiveTrack-skip-returns-then-is_final-clause-frees known =
+    lets_still known.args.store.old.slabs known.args.store.new.slabs (track_pieces known.args.self.old) (track_pieces known.args.self.new)
+      (ap (λ (store : store-StreamSlab). store.slabs) known.end-store) (ap track_pieces known.end-self)
+
+pub track-impl-LiveTrack-skip-returns-clause-frees {𝓁} : track-impl-LiveTrack-skip-returns-clause-frees-goal {𝓁}
+track-impl-LiveTrack-skip-returns-clause-frees known =
+    let old = known.args.self.old in
+    let at = known.in-Some.field-0 in
+    let gives = known.index_mut-bodies.ensures.value in
+    let one = known.index_mut-bodies.result in
+    let less : at < length old.bodies = omega (known.find-at.ensures.fits at known.in-Some.is, known.ranges.self-invariant.paired) in
+    let new_is : track_pieces known.args.self.new ≡ of_option old.ext ++ bodies_pieces (set old.bodies at one.new) =
+      ap track_pieces known.end-self ∙ ap (λ bodies. of_option old.ext ++ bodies_pieces bodies) gives.1 in
+    subst (Lets known.args.store.old.slabs (track_pieces old) known.args.store.new.slabs) (sym new_is)
+      (body_changes known.args.store.old.slabs known.args.store.new.slabs (of_option old.ext) old.bodies at one.old one.new gives.0 less
+        (subst (Lets known.args.store.old.slabs (pieces one.old.frames) known.args.store.new.slabs) (ap pieces (sym known.clear.ensures.empty)) known.clear.ensures.frees))
+
+-- ---- `trim`, `close`
+
+pub track-impl-LiveTrack-skip-returns-then-next-eq18446744073709551615-clause-frees {𝓁} : track-impl-LiveTrack-skip-returns-then-next-eq18446744073709551615-clause-frees-goal {𝓁}
+track-impl-LiveTrack-skip-returns-then-next-eq18446744073709551615-clause-frees known =
+    lets_still known.args.store.old.slabs known.args.store.new.slabs (track_pieces known.args.self.old) (track_pieces known.args.self.new)
+      (ap (λ (store : store-StreamSlab). store.slabs) known.end-store) (ap track_pieces known.end-self)
+
+pub track-impl-LiveTrack-trim-returns-then-not-is_stale-clause-frees {𝓁} : track-impl-LiveTrack-trim-returns-then-not-is_stale-clause-frees-goal {𝓁}
+track-impl-LiveTrack-trim-returns-then-not-is_stale-clause-frees known =
+    lets_still known.args.store.old.slabs known.args.store.new.slabs (track_pieces known.args.self.old) (track_pieces known.args.self.new)
+      (ap (λ (store : store-StreamSlab). store.slabs) known.end-store) (ap track_pieces known.end-self)
+
+pub track-impl-LiveTrack-trim-stale-init {𝓁} : track-impl-LiveTrack-trim-stale-init-goal {𝓁}
+track-impl-LiveTrack-trim-stale-init known = record {
+  lets = lets_not known.args.store.old.slabs (track_pieces known.args.self.old);
+  paired = known.ranges.self-invariant.paired;
+  waiters = refl;
+  newest = λ _ it. it;
+}
+
+-- The oldest goes, after some others did.
+evicted : (start before after : List store-Slab) (was : track-LiveTrack) (now next : track-LiveTrack)
+    → Lets start (track_pieces was) before (track_pieces now) → next.bodies ≡ drop 1 now.bodies → next.ext ≡ now.ext
+    → Lets before (track_pieces now) after (track_pieces next) → Lets start (track_pieces was) after (track_pieces next)
+evicted start before after was now next first bodies ext then_ =
+    let is : track_pieces next ≡ of_option now.ext ++ bodies_pieces (drop 1 now.bodies) =
+      ap (λ all. of_option next.ext ++ bodies_pieces all) bodies ∙ ap (λ it. of_option it ++ bodies_pieces (drop 1 now.bodies)) ext in
+    lets_then start before after (track_pieces was) (track_pieces now) (track_pieces next)
+      (λ P all. subst (All P) (sym is) (within_dropped (of_option now.ext) now.bodies P all)) first then_
+
+pub track-impl-LiveTrack-trim-stale-preserved {𝓁} : track-impl-LiveTrack-trim-stale-preserved-goal {𝓁}
+track-impl-LiveTrack-trim-stale-preserved known =
+    let did = known.evict.ensures in
+    let was = known.stale.invariant in
+    let now = known.stale.self in
+    let next = known.borrow-evict-2.new in
+    record {
+      lets = evicted known.args.store.old.slabs known.stale.store.slabs known.borrow-evict.new.slabs known.args.self.old now next was.lets did.bodies
+        did.same.1 did.frees;
+      paired = omega (ap length did.bodies, ap length did.heads, length-drop 1 now.bodies, length-drop 1 now.ring.heads, was.paired);
+      waiters = did.same.0 ∙ was.waiters;
+      newest = λ key newest. subst (IsNewest key) (sym did.heads)
+        (still_newest key now.ring.heads (known.is_stale-2.ensures.value known.stale-test.is) (was.newest key newest));
+    }
+
+pub track-impl-LiveTrack-close-bodies-init {𝓁} : track-impl-LiveTrack-close-bodies-init-goal {𝓁}
+track-impl-LiveTrack-close-bodies-init known = record {
+  lets = lets_not known.args.store.old.slabs (track_pieces known.args.self.old);
+  paired = known.ranges.self-invariant.paired ∙ ap (λ (ring : ring-Ring). length ring.heads) (sym known.finish.ensures.value);
+  waiters = refl;
+}
+
+pub track-impl-LiveTrack-close-bodies-preserved {𝓁} : track-impl-LiveTrack-close-bodies-preserved-goal {𝓁}
+track-impl-LiveTrack-close-bodies-preserved known =
+    let did = known.evict.ensures in
+    let was = known.bodies.invariant in
+    let now = known.bodies.self in
+    let next = known.borrow-evict-2.new in
+    record {
+      lets = evicted known.args.store.old.slabs known.bodies.store.slabs known.borrow-evict.new.slabs known.args.self.old now next was.lets did.bodies
+        did.same.1 did.frees;
+      paired = omega (ap length did.bodies, ap length did.heads, length-drop 1 now.bodies, length-drop 1 now.ring.heads, was.paired);
+      waiters = did.same.0 ∙ was.waiters;
+    }
+
+pub track-impl-LiveTrack-close-returns-clause-frees {𝓁} : track-impl-LiveTrack-close-returns-clause-frees-goal {𝓁}
+track-impl-LiveTrack-close-returns-clause-frees known =
+    let now = known.bodies.self in
+    let ext = known.in-Some.field-0 in
+    let none : now.bodies ≡ [] = empty now.bodies (omega (known.bodies-test.is, known.len.ensures.value, known.bodies.invariant.paired)) in
+    let left : track_pieces now ≡ [ ext ] =
+      ap (λ bodies. of_option now.ext ++ bodies_pieces bodies) none ∙ append-nil (of_option now.ext)
+      ∙ ap of_option (sym known.take-ext.ensures.value ∙ known.in-Some.is) in
+    lets_then known.args.store.old.slabs known.bodies.store.slabs known.args.store.new.slabs (track_pieces known.args.self.old) [ ext ] [] (λ _ _. tt)
+      (subst (Lets known.args.store.old.slabs (track_pieces known.args.self.old) known.bodies.store.slabs) left known.bodies.invariant.lets)
+      known.release.ensures.keeps
+  where
+  empty : (bodies : List body-Body) → length bodies ≡ 0 → bodies ≡ []
+  empty [] _ = refl
+  empty (_ ∷ _) is = absurd (omega is)
+
+-- ---- `next_frame`
+
+pub track-impl-LiveTrack-next_frame-returns-then-eq {𝓁} : track-impl-LiveTrack-next_frame-returns-then-eq-goal {𝓁}
+track-impl-LiveTrack-next_frame-returns-then-eq known =
+    let track = known.args.self.now in
+    let at = known.in-Some.field-0 in
+    let found = known.find-at.ensures.some at known.in-Some.is in
+    let body = has_some track.bodies at (omega (known.find-at.ensures.fits at known.in-Some.is, known.ranges.self-invariant.paired)) in
+    let head = known.index-heads.result.now in
+    let same : found.0 ≡ head = grind only (found.1, known.index-heads.ensures.value) in
+    (known.end-cursor, (at, head, body.0, known.index-heads.ensures.value, ap (λ (it : ring-Head). it.id.key) (sym same) ∙ found.2, body.1,
+      grind (known.eq.ensures.value, known.if-eq.is)))
+
+pub timing-impl-Timing-next_frame-returns-then-eq {𝓁} : timing-impl-Timing-next_frame-returns-then-eq-goal {𝓁}
+timing-impl-Timing-next_frame-returns-then-eq known =
+    let track = known.args.self.now in
+    let at = known.in-Some.field-0 in
+    let found = known.find-at.ensures.some at known.in-Some.is in
+    let body = has_some track.bodies at (omega (known.find-at.ensures.fits at known.in-Some.is, known.ranges.self-invariant.paired)) in
+    let head = known.index-heads.result.now in
+    let same : found.0 ≡ head = grind only (found.1, known.index-heads.ensures.value) in
+    (known.end-cursor, (at, head, body.0, known.index-heads.ensures.value, ap (λ (it : ring-Head). it.id.key) (sym same) ∙ found.2, body.1,
+      grind (known.eq.ensures.value, known.if-eq.is)))

@@ -54,14 +54,17 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+mod supplied;
+pub(crate) use supplied::Supplied;
+
 /// Handing this relay's sockets to the relay that replaces it. Linux only.
-#[derive(usage_rs::Args, Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(usage_rs::Args, Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Config {
 	/// A Unix socket where this relay serves its sockets to the relay that replaces
 	/// it, and where it first looks for the relay it replaces. Unset disables handoff.
-	/// Needs `runtime.workers`, since the QUIC port is handed on as a reuseport group.
+	/// Refuses `runtime.workers = "shared"`, since the QUIC port is handed on as a reuseport group.
 	#[usage(
 		long = "handoff-socket",
 		name = "handoff-socket",
@@ -83,18 +86,23 @@ pub struct Config {
 		long = "handoff-supervise",
 		env = "MOQ_HANDOFF_SUPERVISE",
 		setting = "handoff.supervise",
-		bool_value
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
 	)]
-	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub supervise: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub supervise: Option<bool>,
 }
 
 /// What one handed-on socket serves, which is how the successor finds it again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Role {
-	/// The QUIC port's reuseport group.
+	/// The QUIC port's reuseport group, or an embedder's lone socket.
 	Quic,
+	/// `cluster.listen.bind`, which is never handed on.
+	Cluster,
 	/// `listen.tcp.bind`.
 	Tcp,
 	/// `listen.unix.bind`.
@@ -203,6 +211,28 @@ fn serves(held: SocketAddr, requested: SocketAddr) -> bool {
 #[cfg(target_os = "linux")]
 pub(crate) use imp::{Handoff, Sockets};
 
+/// What holds the QUIC workers' port for as long as they serve.
+#[cfg(target_os = "linux")]
+#[expect(dead_code, reason = "held only to keep the sockets bound")]
+pub(crate) enum Held {
+	/// The steered group this relay bound or took over.
+	Steered(kuic_sock::shard::Bound),
+	/// The sockets an embedder bound.
+	Supplied(moq_tokio::worker::External),
+}
+
+/// The relay's tokio QUIC workers, however their sockets were bound.
+#[cfg(target_os = "linux")]
+pub(crate) type Workers = moq_tokio::worker::Workers<Held>;
+#[cfg(not(target_os = "linux"))]
+pub(crate) type Workers = moq_tokio::worker::Workers;
+
+/// The group serving [`Workers`].
+#[cfg(target_os = "linux")]
+pub(crate) type WorkerGroup = moq_tokio::worker::Group<Held>;
+#[cfg(not(target_os = "linux"))]
+pub(crate) type WorkerGroup = moq_tokio::worker::Group;
+
 #[cfg(target_os = "linux")]
 mod imp {
 	use std::collections::HashMap;
@@ -220,7 +250,7 @@ mod imp {
 	use tokio::sync::oneshot;
 	use tokio::task::JoinSet;
 
-	use super::{BATCH, Config, Entry, Events, Hello, LINK, Role, TOOK, VERSION, serves};
+	use super::{BATCH, Config, Entry, Events, Held, Hello, LINK, Role, Supplied, TOOK, VERSION, serves};
 	use crate::cluster::{Cluster, beside::Beside};
 
 	/// The connection to the relay this one replaces.
@@ -233,11 +263,13 @@ mod imp {
 	}
 
 	/// The sockets a starting relay binds or takes over, and the copies it keeps to
-	/// hand on in turn. Disabled without `handoff.socket`, when every method returns
-	/// `None` and each listener binds as it always has.
+	/// hand on in turn. Without `handoff.socket` nothing is handed on, and each listener
+	/// serves the socket an embedder supplied or, given `None`, binds as it always has.
 	pub(crate) struct Sockets {
 		/// `None` when handoff is off.
 		path: Option<PathBuf>,
+		/// What an embedder bound and nothing has taken yet, empty when handoff is on.
+		supplied: Supplied,
 		/// What the predecessor handed over and nothing has taken yet.
 		inherited: HashMap<Role, (Entry, Vec<OwnedFd>)>,
 		/// What a successor gets, in the order it is sent.
@@ -252,6 +284,7 @@ mod imp {
 		pub(crate) fn disabled() -> Self {
 			Self {
 				path: None,
+				supplied: Supplied::default(),
 				inherited: HashMap::new(),
 				exports: Vec::new(),
 				steering: None,
@@ -259,10 +292,14 @@ mod imp {
 			}
 		}
 
-		/// Find the relay this one replaces, taking its sockets when one answers.
-		pub(crate) async fn open(config: &Config) -> anyhow::Result<Self> {
+		/// Find the relay this one replaces, taking its sockets when one answers. Without
+		/// handoff, serve the `supplied` ones instead; [`Supplied::settle`] refused both.
+		pub(crate) async fn open(config: &Config, supplied: Supplied) -> anyhow::Result<Self> {
 			let Some(path) = &config.socket else {
-				return Ok(Self::disabled());
+				return Ok(Self {
+					supplied,
+					..Self::disabled()
+				});
 			};
 			let mut sockets = Self {
 				path: Some(path.clone()),
@@ -418,28 +455,56 @@ mod imp {
 			Ok(Some(bound))
 		}
 
-		/// The tokio QUIC workers: on the predecessor's group, or a fresh one with room
-		/// for a successor when handoff is on.
+		/// The QUIC worker sockets an embedder bound, with the generators `cids` builds.
+		pub(crate) fn external(
+			&mut self,
+			cids: Option<moq_tokio::quic::Cids>,
+		) -> anyhow::Result<Option<moq_tokio::worker::External>> {
+			let Some(sockets) = self.supplied.workers.take() else {
+				return Ok(None);
+			};
+			for socket in &sockets {
+				socket.set_nonblocking(true)?;
+			}
+			let cids = cids.context("externally bound QUIC workers need connection ID generators")?;
+			Ok(Some(moq_tokio::worker::External::new(sockets, cids)?))
+		}
+
+		/// The tokio QUIC workers: on an embedder's sockets, on the predecessor's group,
+		/// or a fresh one with room for a successor when handoff is on.
 		pub(crate) fn workers(
 			&mut self,
-			server: moq_tokio::server::Config,
+			mut server: moq_tokio::server::Config,
 			config: moq_tokio::worker::Config,
-		) -> anyhow::Result<moq_tokio::worker::Workers> {
+		) -> anyhow::Result<super::Workers> {
+			if let Some(external) = self.external(server.listen.cids.clone())? {
+				server.listen.cids = None;
+				let workers = moq_tokio::worker::ExternalWorkers::from_external(server, external, config.pin)?;
+				return Ok(workers.map_sockets(Held::Supplied));
+			}
 			if !self.enabled() {
-				return Ok(moq_tokio::worker::Workers::bind(server, config)?);
+				let workers = moq_tokio::worker::Workers::bind(server, config)?;
+				return Ok(workers.map_sockets(Held::Steered));
 			}
 			let addr = match &server.listen.bind {
 				Some(bind) => bind.resolve().context("failed to resolve listen.bind")?,
 				None => moq_tokio::server::DEFAULT_BIND,
 			};
 			let group = self.group(addr, config.count)?.expect("handoff is on");
-			Ok(moq_tokio::worker::Workers::from_group(server, group, config.pin)?)
+			let workers = moq_tokio::worker::Workers::from_group(server, group, config.pin)?;
+			Ok(workers.map_sockets(Held::Steered))
 		}
 
-		/// A TCP listener for `role` on `addr`: the predecessor's, or a fresh one.
+		/// The UDP socket an embedder bound for `role`, which is never handed on.
+		pub(crate) fn udp(&mut self, role: Role) -> anyhow::Result<Option<std::net::UdpSocket>> {
+			self.supplied.udp(role)
+		}
+
+		/// A TCP listener for `role` on `addr`: the predecessor's, or a fresh one. Without
+		/// handoff, the embedder's.
 		pub(crate) fn tcp(&mut self, role: Role, addr: SocketAddr) -> anyhow::Result<Option<std::net::TcpListener>> {
 			if !self.enabled() {
-				return Ok(None);
+				return self.supplied.tcp(role);
 			}
 			let listener = match self.take(role, |entry| entry.addr.is_some_and(|held| serves(held, addr))) {
 				Some((_, mut fds)) => {
@@ -461,20 +526,31 @@ mod imp {
 			Ok(Some(listener))
 		}
 
-		/// A Unix listener for `role` at `path`: the predecessor's, or a fresh one.
+		/// A Unix listener for `role` at `path`: the predecessor's, or a fresh one. Without
+		/// handoff, the embedder's.
 		pub(crate) fn unix(
 			&mut self,
 			role: Role,
 			path: &Path,
 		) -> anyhow::Result<Option<std::os::unix::net::UnixListener>> {
 			if !self.enabled() {
-				return Ok(None);
+				return self.supplied.unix(role);
 			}
 			let listener = match self.take(role, |entry| entry.path.as_deref() == Some(path)) {
 				Some((_, mut fds)) => {
 					std::os::unix::net::UnixListener::from(fds.pop().context("the predecessor sent no socket")?)
 				}
-				None => bind_unix(path)?,
+				None => {
+					let listener = bind_unix(path)?;
+					if role == Role::Unix {
+						// As the listener sets on a path it binds itself: the parent directory or
+						// the uid/gid/pid allowlist is the access gate. `Control` stays private.
+						use std::os::unix::fs::PermissionsExt as _;
+						std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))
+							.with_context(|| format!("failed to set the mode of {}", path.display()))?;
+					}
+					listener
+				}
 			};
 			listener.set_nonblocking(true)?;
 			let entry = Entry {
@@ -489,11 +565,24 @@ mod imp {
 		}
 
 		/// Take the handoff socket itself, ready to serve a successor. `None` without
-		/// handoff.
+		/// handoff. Fails if an embedder's socket was left without a listener.
 		pub(crate) fn finish(mut self) -> anyhow::Result<Option<Handoff>> {
+			self.supplied.finish()?;
 			let Some(path) = self.path.clone() else {
 				return Ok(None);
 			};
+			#[cfg(not(feature = "web"))]
+			{
+				let unavailable = self
+					.inherited
+					.keys()
+					.filter(|role| matches!(role, Role::WebHttp | Role::WebHttps | Role::Internal))
+					.collect::<Vec<_>>();
+				anyhow::ensure!(
+					unavailable.is_empty(),
+					"cannot take over {unavailable:?} without the `web` feature; build with `web` or stop the predecessor without handoff"
+				);
+			}
 			let control = self.unix(Role::Control, &path)?.expect("handoff is on");
 			// Whatever the predecessor held that this relay no longer serves stays with
 			// the predecessor until it exits.
@@ -614,14 +703,14 @@ mod imp {
 			}
 		}
 
-		/// Take every new QUIC handshake from the relay this one replaces, while it
-		/// keeps the connections it holds. A no-op without one.
+		/// Take every new QUIC handshake. On a fresh group this also restores sole
+		/// ownership after copying the sockets for future offers.
 		pub(crate) fn steer_here(&self) -> anyhow::Result<()> {
-			if self.predecessor.is_none() {
-				return Ok(());
-			}
-			self.steer(shard::Steer::Beside)
-				.context("failed to steer new handshakes here")
+			let steer = match self.predecessor {
+				Some(_) => shard::Steer::Beside,
+				None => shard::Steer::Alone,
+			};
+			self.steer(steer).context("failed to steer new handshakes here")
 		}
 
 		/// Tell the relay this one replaces that this one serves, so it stops
@@ -782,6 +871,11 @@ mod imp {
 			hello.link = link.is_some();
 			hello.sockets = self.exports.iter().map(|(entry, _)| entry.clone()).collect();
 			let body = serde_json::to_vec(&hello)?;
+			// The successor can issue IDs as soon as it has the sockets, before TOOK.
+			// A failed offer or the successor's exit restores Steer::Alone.
+			if let Some(steering) = &self.steering {
+				steering.share();
+			}
 			send(&stream, &frame(&body), &[]).await?;
 			let fds: Vec<BorrowedFd<'_>> = self
 				.exports
@@ -962,15 +1056,15 @@ mod imp {
 /// Off Linux, handoff is refused when configured, and otherwise does nothing.
 #[cfg(not(target_os = "linux"))]
 mod imp {
-	use super::{Config, Role};
+	use super::{Config, Role, Supplied};
 
-	/// Handoff is Linux-only: with no socket configured every method declines.
-	pub(crate) struct Sockets;
+	/// Handoff is Linux-only: each method has only what an embedder supplied.
+	pub(crate) struct Sockets(Supplied);
 
 	impl Sockets {
-		pub(crate) async fn open(config: &Config) -> anyhow::Result<Self> {
+		pub(crate) async fn open(config: &Config, supplied: Supplied) -> anyhow::Result<Self> {
 			anyhow::ensure!(config.socket.is_none(), "handoff.socket is Linux-only");
-			Ok(Self)
+			Ok(Self(supplied))
 		}
 
 		pub(crate) fn replacing(&self) -> bool {
@@ -981,28 +1075,33 @@ mod imp {
 			&mut self,
 			server: moq_tokio::server::Config,
 			config: moq_tokio::worker::Config,
-		) -> anyhow::Result<moq_tokio::worker::Workers> {
+		) -> anyhow::Result<super::Workers> {
 			Ok(moq_tokio::worker::Workers::bind(server, config)?)
+		}
+
+		pub(crate) fn udp(&mut self, role: Role) -> anyhow::Result<Option<std::net::UdpSocket>> {
+			self.0.udp(role)
 		}
 
 		pub(crate) fn tcp(
 			&mut self,
-			_role: Role,
+			role: Role,
 			_addr: std::net::SocketAddr,
 		) -> anyhow::Result<Option<std::net::TcpListener>> {
-			Ok(None)
+			self.0.tcp(role)
 		}
 
 		#[cfg(unix)]
 		pub(crate) fn unix(
 			&mut self,
-			_role: Role,
+			role: Role,
 			_path: &std::path::Path,
 		) -> anyhow::Result<Option<std::os::unix::net::UnixListener>> {
-			Ok(None)
+			self.0.unix(role)
 		}
 
 		pub(crate) fn finish(self) -> anyhow::Result<Option<Handoff>> {
+			self.0.finish()?;
 			Ok(None)
 		}
 	}

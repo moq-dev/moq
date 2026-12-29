@@ -42,12 +42,7 @@ fn cases() -> Vec<Case> {
 }
 
 fn variant(name: String) -> AudioVariant {
-	AudioVariant {
-		uri: "media.m3u8".into(),
-		bandwidth: 128_000,
-		codec: "opus".into(),
-		name,
-	}
+	AudioVariant::new(name, "media.m3u8", 128_000, "opus")
 }
 
 /// Labels that each collide with every suffix handed out before them: half one label, then that
@@ -62,7 +57,7 @@ fn colliding(case: Case) -> Vec<AudioVariant> {
 
 #[bench(args = cases(), setup = colliding)]
 fn master_labels(audio: &[AudioVariant]) -> String {
-	master::render(&[], audio)
+	master::render(master::Playlist::new(&[], audio))
 }
 
 /// The master a recording renders after every segment, whose names a file system holds to 255 bytes.
@@ -72,7 +67,7 @@ fn recorded(count: usize) -> Vec<AudioVariant> {
 
 #[bench(args = [16, 256], setup = recorded)]
 fn recorded_master(audio: &[AudioVariant]) -> String {
-	master::render(&[], audio)
+	master::render(master::Playlist::new(&[], audio))
 }
 
 fn publish(broadcast: &moq_net::broadcast::Producer, catalog: &Catalog) -> moq_json::snapshot::Producer<Catalog> {
@@ -194,7 +189,8 @@ fn pending(case: Waiting) -> Pending {
 		let parent = origin.route("room/live", hidden()).unwrap();
 		catalogs.push(publish(parent.broadcast(), &root));
 		parent.announce().unwrap();
-		let server = Server::new(origin.consume(), Default::default());
+		let (server, driver) = Server::new(origin.consume(), Default::default());
+		tokio::spawn(driver.run());
 		let broadcaster = server.broadcaster("room/live").await.unwrap();
 		let broadcasters = (0..case.requests)
 			.map(|_| {

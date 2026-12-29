@@ -1,0 +1,318 @@
+-- The ring's goals.
+from RattleGenerated.Prelude use ThisTarget
+mod Rings ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.live_track.crate.needs use
+    ring-impl-Ring-admit-insert-2-requires-clause-low-goal,
+    ring-impl-Ring-admit-returns-goal,
+    ring-impl-Ring-admit-returns-then-len-depth-goal,
+    ring-impl-Ring-below-back-init-goal,
+    ring-impl-Ring-below-back-preserved-goal,
+    ring-impl-Ring-below-returns-then-key-key-clause-before-goal,
+    ring-impl-Ring-evict-returns-clause-evolves-goal,
+    ring-impl-Ring-find-returns-clause-fits-goal,
+    ring-impl-Ring-find-returns-else-search-clause-none-goal,
+    ring-impl-Ring-insert-invariant_of-self-goal,
+    ring-impl-Ring-insert-returns-clause-evolves-goal,
+    ring-impl-Ring-insert-returns-goal,
+    ring-impl-Ring-is_spare-returns-goal,
+    ring-impl-Ring-is_spare-returns-then-is_some-goal,
+    ring-impl-Ring-live_key-later-init-goal,
+    ring-impl-Ring-retract-invariant_of-self-goal,
+    ring-impl-Ring-retract-returns-clause-evolves-goal,
+    ring-impl-Ring-search-returns-then-at-len-goal,
+    ring-impl-Ring-search-returns-then-key-key-goal,
+    ring-impl-Ring-settle-invariant_of-self-goal,
+    ring-impl-Ring-settle-returns-clause-evolves-goal
+from Rattle.live_track.crate.proofs.Heads use
+    SameButFate, below_all, between, between_lacks, drop_all, above_first, at_from, evolves_drop, evolves_ins, from_step, has_retracts, has_set, not_first, retracts_above, retracts_has, retracts_numbered, set_first, set_skips, ins, ins_above, ins_at, ins_length, ins_numbered, low_after, not_newest, skipped_not, set_above, set_has, set_numbered
+from Rattle.live_track.specs use Above, AllBelow, AllFrom, Has, HasLater, IsNewest, Numbered, Searches, Skips
+from Rattle.live_track.types use ring-Head
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Err, List, Some, None, drop, inl, inr, length, refl, take, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ℕ
+from native.List use get_elem?, length-drop, length-set, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ring-impl-Ring-below-back-init {𝓁} : ring-impl-Ring-below-back-init-goal {𝓁}
+ring-impl-Ring-below-back-init known =
+    let heads = known.args.self.now.heads in
+    record {
+      fits = omega known.len-at.ensures.value;
+      after = subst (λ at. AllFrom known.args.key (drop at heads)) (sym known.len-at.ensures.value) (drop_all known.args.key heads);
+    }
+
+pub ring-impl-Ring-below-returns-then-key-key-clause-before {𝓁} : ring-impl-Ring-below-returns-then-key-key-clause-before-goal {𝓁}
+ring-impl-Ring-below-returns-then-key-key-clause-before known =
+    let heads = known.args.self.now.heads in
+    let at_is : suc (known.back.at - 1) ≡ known.back.at = omega known.back-test.is in
+    subst (λ at. AllBelow known.args.key (take at heads)) at_is
+      (below_all _ known.args.key (known.back.at - 1) heads known.index-heads.result.now known.ranges.self-invariant.sorted
+        known.index-heads.ensures.value (omega (known.key.ensures.value, known.if-key-key.is)))
+
+pub ring-impl-Ring-below-back-preserved {𝓁} : ring-impl-Ring-below-back-preserved-goal {𝓁}
+ring-impl-Ring-below-back-preserved known =
+    let heads = known.args.self.now.heads in
+    let at_is : known.back.at ≡ suc known.at.result = omega (known.back-test.is, known.at.is) in
+    record {
+      fits = omega (known.back.invariant.fits, at_is);
+      after = from_step known.args.key known.at.result heads known.index-heads.result.now
+        (ap (get_elem? heads) known.at.is ∙ known.index-heads.ensures.value) (omega (known.key.ensures.value, known.if-key-key.is))
+        (subst (λ at. AllFrom known.args.key (drop at heads)) at_is known.back.invariant.after);
+    }
+
+-- ---- `search`, `find`, `is_stale`
+
+pub ring-impl-Ring-search-returns-then-at-len {𝓁} : ring-impl-Ring-search-returns-then-at-len-goal {𝓁}
+ring-impl-Ring-search-returns-then-at-len known =
+    let heads = known.args.self.now.heads in
+    (known.below-at.ensures.fits,
+      between _ known.args.key known.below-at.result heads known.ranges.self-invariant.sorted known.below-at.ensures.before
+        known.below-at.ensures.after
+        (λ head is. absurd (omega (at_bound heads known.below-at.result is, known.if-at-len.is, known.len.ensures.value))))
+
+pub ring-impl-Ring-search-returns-then-key-key {𝓁} : ring-impl-Ring-search-returns-then-key-key-goal {𝓁}
+ring-impl-Ring-search-returns-then-key-key known =
+    let heads = known.args.self.now.heads in
+    (known.below-at.ensures.fits,
+      between _ known.args.key known.below-at.result heads known.ranges.self-invariant.sorted known.below-at.ensures.before
+        known.below-at.ensures.after
+        (λ head is same. grind (is, same, known.index-heads.ensures.value, known.key.ensures.value, known.if-key-key.is)))
+
+-- ---- `insert`
+
+pub ring-impl-Ring-insert-invariant_of-self {𝓁} : ring-impl-Ring-insert-invariant_of-self-goal {𝓁}
+ring-impl-Ring-insert-invariant_of-self known =
+    let old = known.args.self.old in
+    let own = known.ranges.self-invariant in
+    let is = known.insert.ensures.value in
+    let new = known.borrow-insert.new in
+    let low = known.if-len-depth.self-low in
+    let sorted = subst (Above old.low) (sym is) (ins_above old.low known.args.at _ old.heads own.sorted known.requires.low known.requires.between) in
+    let few : length new ≤ old.depth = omega (ap length is, ins_length known.args.at _ old.heads, known.requires.room) in
+    let tight : old.depth ≤ length new → (first : ring-Head) → get_elem? new 0 ≡ Some first → low ≡ first.id.key = λ full first here.
+      elim known.if-len-depth.branch [
+      | inl way ↦ grind (way.self-low-is, way.key-low.ensures.value, way.index-heads.ensures.value, here)
+      | inr way ↦ absurd (omega (full, few, way.if-len-depth.is, known.len.ensures.value))
+      ] in
+    record {
+      sorted = elim known.if-len-depth.branch [
+        | inl way ↦ above_first old.low low new sorted (tight (omega (way.if-len-depth.is, known.len.ensures.value)))
+        | inr way ↦ subst (λ n. Above n new) (sym way.self-low-is) sorted
+        ];
+      numbered = subst (Numbered (old.next + 1)) (sym is) (ins_numbered known.args.at _ old.heads own.numbered);
+      few = (own.few.0, few);
+      past = omega own.past;
+      tight = tight;
+    }
+
+pub ring-impl-Ring-insert-returns {𝓁} : ring-impl-Ring-insert-returns-goal {𝓁}
+ring-impl-Ring-insert-returns known =
+    let old = known.args.self.old in
+    let is = ap (λ ring. ring.heads) known.end-self ∙ known.insert.ensures.value in
+    record {
+      length = ap length is ∙ ins_length known.args.at _ old.heads;
+      head = (_, ap (λ all. get_elem? all known.args.at) is ∙ ins_at known.args.at _ old.heads known.requires.fits, refl, refl, refl);
+      life = ap (λ ring. ring.life) known.end-self;
+    }
+
+pub ring-impl-Ring-insert-returns-clause-evolves {𝓁} : ring-impl-Ring-insert-returns-clause-evolves-goal {𝓁}
+ring-impl-Ring-insert-returns-clause-evolves known =
+    let old = known.args.self.old in
+    let sorted = subst (Above old.low) (sym known.insert.ensures.value)
+      (ins_above old.low known.args.at _ old.heads known.ranges.self-invariant.sorted known.requires.low known.requires.between) in
+    let raised : old.low ≤ known.args.self.new.low = elim known.if-len-depth.branch [
+      | inl way ↦ omega (ap (λ ring. ring.low) known.end-self, way.self-low-is, way.key-low.ensures.value,
+          at_from old.low old.low 0 known.borrow-insert.new way.index-heads.result.now sorted omega way.index-heads.ensures.value)
+      | inr way ↦ omega (ap (λ ring. ring.low) known.end-self, way.self-low-is)
+      ] in
+    evolves_ins old known.args.self.new known.args.at _ old.heads refl
+      (ap (λ ring. ring.heads) known.end-self ∙ known.insert.ensures.value) raised
+      (ap (λ ring. ring.next) known.end-self) refl known.requires.low (between_lacks known.args.id.key known.args.at old.heads known.requires.between)
+
+-- ---- `admit`
+
+pub ring-impl-Ring-find-returns-clause-fits {𝓁} : ring-impl-Ring-find-returns-clause-fits-goal {𝓁}
+ring-impl-Ring-find-returns-clause-fits known at is =
+    let heads = known.args.self.now.heads in
+    let found = subst (Searches known.args.key heads) known.in-Ok.is known.search-at.ensures.value in
+    let same : at ≡ known.in-Ok.field-0 = grind only is in
+    omega (at_bound heads known.in-Ok.field-0 found.1, same)
+
+pub ring-impl-Ring-find-returns-else-search-clause-none {𝓁} : ring-impl-Ring-find-returns-else-search-clause-none-goal {𝓁}
+ring-impl-Ring-find-returns-else-search-clause-none known _ =
+    let heads = known.args.self.now.heads in
+    between_lacks known.args.key known.in-Err.field-0 heads (subst (Searches known.args.key heads) known.in-Err.is known.search-at.ensures.value).1
+
+pub ring-impl-Ring-admit-returns-then-len-depth {𝓁} : ring-impl-Ring-admit-returns-then-len-depth-goal {𝓁}
+ring-impl-Ring-admit-returns-then-len-depth known =
+    let old = known.args.self.old in
+    let key = known.args.id.key in
+    let key_is : known.key-2.result ≡ key = known.key-2.ensures.value in
+    let is = subst (λ k. Searches k old.heads (Err known.in-Err.field-0)) key_is
+      (subst (Searches known.key-2.result old.heads) known.in-Err.is known.search-at.ensures.value) in
+    let did = known.insert.ensures.value in
+    record {
+      low = omega (known.if-key-low.is, known.key.ensures.value);
+      is_new = between_lacks key known.in-Err.field-0 old.heads is.1;
+      fits = omega (is.0, did.length);
+      grows = λ _. did.length;
+      stays = λ no. grind only no;
+      spares = λ no. grind only no;
+      head = did.head;
+      life = did.life;
+    }
+
+pub ring-impl-Ring-admit-returns {𝓁} : ring-impl-Ring-admit-returns-goal {𝓁}
+ring-impl-Ring-admit-returns known =
+    let old = known.args.self.old in
+    let key = known.args.id.key in
+    let key_is : known.key-2.result ≡ key = known.key-2.ensures.value in
+    let is = subst (λ k. Searches k old.heads (Err known.in-Err.field-0)) key_is
+      (subst (Searches known.key-2.result old.heads) known.in-Err.is known.search-at.ensures.value) in
+    let did = known.insert-2.ensures.value in
+    let evict = known.evict.ensures in
+    let shorter : length known.borrow-evict.new.heads ≡ length old.heads - 1 = ap length evict.value ∙ length-drop 1 old.heads in
+    let own = known.ranges.self-invariant in
+    let some : 0 < length old.heads = omega (own.few.0, known.if-len-depth.is, known.len.ensures.value) in
+    record {
+      low = omega (known.if-key-low.is, known.key.ensures.value);
+      is_new = between_lacks key known.in-Err.field-0 old.heads is.1;
+      fits = omega (is.0, did.length, shorter, some);
+      grows = λ no. grind only no;
+      stays = λ _. (omega (did.length, shorter, some), some);
+      spares = λ _ skipped. elim known.not-then-eq.branch [
+        | inl way ↦ grind (skipped, way.if-eq.is, known.eq-2.ensures.value)
+        | inr way ↦ way.is_spare.ensures.value way.if-not-is_spare.is
+        ];
+      head = let it = did.head in (it.0, it.1, it.2, it.3, it.4 ∙ evict.same.0);
+      life = did.life ∙ evict.same.1;
+    }
+
+pub ring-impl-Ring-admit-insert-2-requires-clause-low {𝓁} : ring-impl-Ring-admit-insert-2-requires-clause-low-goal {𝓁}
+ring-impl-Ring-admit-insert-2-requires-clause-low known =
+    let old = known.args.self.old in
+    let key = known.args.id.key in
+    let is = subst (λ k. Searches k old.heads (Err known.in-Err.field-0)) known.key-2.ensures.value
+      (subst (Searches known.key-2.result old.heads) known.in-Err.is known.search-at.ensures.value) in
+    let own = known.ranges.self-invariant in
+    let full : old.depth ≤ length old.heads = omega (known.if-len-depth.is, known.len.ensures.value) in
+    let later = not_first old.low key known.in-Err.field-0 old.heads (omega (own.few.0, full)) is.1
+      (omega (known.if-key-low.is, known.key.ensures.value)) (own.tight full) in
+    low_after key known.in-Err.field-0 known.borrow-evict.new.low old.heads is.1 later is.0 known.evict.ensures.low
+
+-- ---- `is_spare`, `live_key`
+
+pub ring-impl-Ring-is_spare-returns-then-is_some {𝓁} : ring-impl-Ring-is_spare-returns-then-is_some-goal {𝓁}
+ring-impl-Ring-is_spare-returns-then-is_some known _ key newest first here same =
+    let ring = known.args.self.now in
+    not_newest ring.low 0 key ring.heads first known.ranges.self-invariant.sorted here
+      (known.later_at.ensures.some (λ none. grind (none, known.is_some.ensures.value, known.if-is_some.is))) same newest
+
+pub ring-impl-Ring-is_spare-returns {𝓁} : ring-impl-Ring-is_spare-returns-goal {𝓁}
+ring-impl-Ring-is_spare-returns known spare key newest first here same =
+    let ring = known.args.self.now in
+    elim known.match-get.branch [
+    | inl way ↦ skipped_not ring.low 0 key ring.heads first known.ranges.self-invariant.sorted here
+        (grind (spare, way.value-is, way.eq.ensures.value, way.in-Some.is, known.get.ensures.value, here)) same newest
+    | inr way ↦ absurd (grind (way.in-None.is, known.get.ensures.value, at_bound ring.heads 0 here))
+    ]
+
+pub ring-impl-Ring-live_key-later-init {𝓁} : ring-impl-Ring-live_key-later-init-goal {𝓁}
+ring-impl-Ring-live_key-later-init known = record {
+  fits = omega known.len-count.ensures.value;
+  none = λ at head past here. absurd (omega (past, known.len-count.ensures.value, at_bound known.args.self.now.heads at here));
+}
+
+-- ---- `settle`
+
+-- The oldest one has the same key as before.
+set_tight : (low depth at : ℕ) (heads all : List ring-Head) (old new : ring-Head)
+    → (get_elem? heads at ≡ Some old) × (all ≡ set heads at new) → new.id.key ≡ old.id.key
+    → (depth ≤ length heads → (first : ring-Head) → get_elem? heads 0 ≡ Some first → low ≡ first.id.key)
+    → depth ≤ length all → (first : ring-Head) → get_elem? all 0 ≡ Some first → low ≡ first.id.key
+set_tight low depth at heads all old new gives same tight full first here =
+    let was = set_first at heads old new first gives.0 same (subst (λ them. get_elem? them 0 ≡ Some first) gives.1 here) in
+    tight (omega (full, ap length gives.1, length-set heads at new)) was.0 was.1 ∙ sym was.2
+
+pub ring-impl-Ring-settle-invariant_of-self {𝓁} : ring-impl-Ring-settle-invariant_of-self-goal {𝓁}
+ring-impl-Ring-settle-invariant_of-self known =
+    let old = known.args.self.old in
+    let own = known.ranges.self-invariant in
+    let gives = known.index_mut-heads.ensures.value in
+    let one = known.index_mut-heads.result in
+    let same : SameButFate one.old one.new = (ap (λ it. it.id) known.end-value, ap (λ it. it.seq) known.end-value) in
+    record {
+      sorted = subst (Above old.low) (sym gives.1) (set_above old.low known.args.at old.heads one.old one.new gives.0 same own.sorted);
+      numbered = subst (Numbered old.next) (sym gives.1) (set_numbered old.next known.args.at old.heads one.old one.new gives.0 same own.numbered);
+      few = (own.few.0, omega (ap length gives.1, length-set old.heads known.args.at one.new, own.few.1));
+      past = own.past;
+      tight = set_tight old.low old.depth known.args.at old.heads known.borrow-index_mut.new one.old one.new gives (ap (λ it. it.key) same.0) own.tight;
+    }
+
+pub ring-impl-Ring-settle-returns-clause-evolves {𝓁} : ring-impl-Ring-settle-returns-clause-evolves-goal {𝓁}
+ring-impl-Ring-settle-returns-clause-evolves known =
+    let old = known.args.self.old in
+    let gives = known.index_mut-heads.ensures.value in
+    let one = known.index_mut-heads.result in
+    let same : SameButFate one.old one.new = (ap (λ it. it.id) known.end-value, ap (λ it. it.seq) known.end-value) in
+    let is = ap (λ ring. ring.heads) known.end-self ∙ gives.1 in
+    record {
+      low = omega (ap (λ ring. ring.low) known.end-self);
+      next = omega (ap (λ ring. ring.next) known.end-self);
+      kept = λ key seq has. inl (subst (λ all. Has all key seq) (sym is) (set_has known.args.at old.heads one.old one.new key seq gives.0 same has));
+      still = λ key seq _ skips.
+        subst (λ all. Skips all key seq) (sym is) (set_skips known.args.at old.heads one.old one.new key seq gives.0 (known.requires.real one.old gives.0) skips);
+      came = λ key seq has. inl (has_set known.args.at old.heads one.old one.new key seq gives.0 same (subst (λ all. Has all key seq) is has));
+    }
+
+-- ---- `retract`
+
+pub ring-impl-Ring-retract-invariant_of-self {𝓁} : ring-impl-Ring-retract-invariant_of-self-goal {𝓁}
+ring-impl-Ring-retract-invariant_of-self known =
+    let old = known.args.self.old in
+    let own = known.ranges.self-invariant in
+    let gives = known.index_mut-heads.ensures.value in
+    let one = known.index_mut-heads.result in
+    let same : one.new.id.key ≡ one.old.id.key = ap (λ it. it.id.key) known.end-head ∙ sym (known.requires.real one.old gives.0).0 in
+    let seq : one.new.seq ≡ old.next = ap (λ it. it.seq) known.end-head in
+    record {
+      sorted = subst (Above old.low) (sym gives.1) (retracts_above old.low known.args.at old.heads one.old one.new gives.0 same own.sorted);
+      numbered = subst (Numbered (old.next + 1)) (sym gives.1) (retracts_numbered old.next known.args.at old.heads one.new seq own.numbered);
+      few = (own.few.0, omega (ap length gives.1, length-set old.heads known.args.at one.new, own.few.1));
+      past = omega own.past;
+      tight = set_tight old.low old.depth known.args.at old.heads known.borrow-index_mut.new one.old one.new gives same own.tight;
+    }
+
+pub ring-impl-Ring-retract-returns-clause-evolves {𝓁} : ring-impl-Ring-retract-returns-clause-evolves-goal {𝓁}
+ring-impl-Ring-retract-returns-clause-evolves known =
+    let old = known.args.self.old in
+    let gives = known.index_mut-heads.ensures.value in
+    let one = known.index_mut-heads.result in
+    let real = known.requires.real one.old gives.0 in
+    let same : one.new.id.key ≡ one.old.id.key = ap (λ it. it.id.key) known.end-head ∙ sym real.0 in
+    let seq_is : one.new.seq ≡ old.next = ap (λ it. it.seq) known.end-head in
+    let fate = ap (λ it. it.fate) known.end-head in
+    let is = ap (λ ring. ring.heads) known.end-self ∙ gives.1 in
+    record {
+      low = omega (ap (λ ring. ring.low) known.end-self);
+      next = omega (ap (λ ring. ring.next) known.end-self);
+      kept = λ key seq has. elim (retracts_has known.args.at old.heads one.old one.new key seq gives.0 same fate has) [
+        | inl still ↦ inl (subst (λ all. Has all key seq) (sym is) still)
+        | inr skips ↦ inr (inr (one.new.seq, omega seq_is, subst (λ all. Skips all key one.new.seq) (sym is) skips))
+        ];
+      came = λ key seq has. elim (has_retracts known.args.at old.heads one.new key seq fate (subst (λ all. Has all key seq) is has)) [
+        | inl before ↦ inl before
+        | inr skips ↦ inr (inr (omega (seq_is, skips.0), subst (λ all. Skips all key seq) (sym is) skips.1))
+        ];
+      still = λ key seq _ skips.
+        subst (λ all. Skips all key seq) (sym is) (set_skips known.args.at old.heads one.old one.new key seq gives.0 real.1 skips);
+    }
+
+-- ---- `evict`
+
+pub ring-impl-Ring-evict-returns-clause-evolves {𝓁} : ring-impl-Ring-evict-returns-clause-evolves-goal {𝓁}
+ring-impl-Ring-evict-returns-clause-evolves known =
+    evolves_drop known.args.self.old known.args.self.new known.in-Some.field-0 (sym known.pop_front-head.ensures.first ∙ known.in-Some.is)
+      known.ranges.self-invariant.sorted (ap (λ ring. ring.heads) known.end-self ∙ known.pop_front-head.ensures.rest)
+      (ap (λ ring. ring.low) known.end-self ∙ ap (λ n. n + 1) known.key.ensures.value) (ap (λ ring. ring.next) known.end-self)

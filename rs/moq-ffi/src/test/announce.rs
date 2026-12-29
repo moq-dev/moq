@@ -389,7 +389,7 @@ async fn followed_broadcasts_resolve_siblings_under_the_prefix() {
 		.await
 		.expect("timed out resolving the reference")
 		.unwrap();
-	kio::clock::timeout(TIMEOUT, sibling.subscribe_track("video".into(), None))
+	kio::clock::timeout(TIMEOUT, sibling.subscribe_track_ordered("video".into(), None))
 		.await
 		.expect("timed out subscribing on the resolved broadcast")
 		.unwrap();
@@ -488,7 +488,7 @@ async fn resolve_returns_a_broadcast_that_resolves_further_references() {
 	assert_eq!(sibling.inner().info().path.as_str(), "a/source");
 
 	// The sibling is a full consumer: the referenced track subscribes on it directly.
-	kio::clock::timeout(TIMEOUT, sibling.subscribe_track("video".into(), None))
+	kio::clock::timeout(TIMEOUT, sibling.subscribe_track_ordered("video".into(), None))
 		.await
 		.expect("timed out subscribing on the resolved broadcast")
 		.unwrap();
@@ -544,10 +544,10 @@ async fn announce_and_withdraw_toggle_discovery() {
 	route.broadcast().close().unwrap();
 }
 
-/// The route alone keeps its broadcast announced: dropping the broadcast handle retracts
-/// nothing, while dropping or cancelling the route retracts it and its broadcast lives on.
+/// Either the route or its broadcast keeps the path announced, while cancelling the route retracts
+/// it and its broadcast lives on.
 #[tokio::test]
-async fn the_route_keeps_its_broadcast_announced() {
+async fn the_route_or_its_broadcast_keeps_the_path_announced() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let consumer = origin.consume();
 	let live = origin.route("live".into(), MoqRouteOptions::default()).unwrap();
@@ -558,29 +558,30 @@ async fn the_route_keeps_its_broadcast_announced() {
 
 	let dropped = origin.route("dropped".into(), MoqRouteOptions::default()).unwrap();
 	let dropped_broadcast = dropped.broadcast();
-	await_announced(&consumer, "dropped").await;
 	drop(dropped);
+	await_announced(&consumer, "dropped").await;
+
 	let cancelled = origin.route("cancelled".into(), MoqRouteOptions::default()).unwrap();
 	let cancelled_broadcast = cancelled.broadcast();
 	await_announced(&consumer, "cancelled").await;
 	cancelled.cancel();
 	assert!(matches!(cancelled.announce(), Err(MoqError::Cancelled)));
-	for path in ["dropped", "cancelled"] {
-		let unroutable = kio::clock::timeout(TIMEOUT, consumer.request(path.into(), None))
-			.await
-			.expect("an unroutable request answers at once");
-		assert!(unroutable.is_err(), "a retracted route is unroutable");
-	}
+	let unroutable = kio::clock::timeout(TIMEOUT, consumer.request("cancelled".into(), None))
+		.await
+		.expect("an unroutable request answers at once");
+	assert!(unroutable.is_err(), "a cancelled route is unroutable");
+
 	for broadcast in [dropped_broadcast, cancelled_broadcast] {
 		broadcast.publish_track("data".into(), None).unwrap();
 		broadcast.close().unwrap();
 	}
-
 	live.broadcast().close().unwrap();
-	let unroutable = kio::clock::timeout(TIMEOUT, consumer.request("live".into(), None))
-		.await
-		.expect("an unroutable request answers at once");
-	assert!(unroutable.is_err(), "a closed broadcast is unroutable");
+	for path in ["live", "dropped"] {
+		let unroutable = kio::clock::timeout(TIMEOUT, consumer.request(path.into(), None))
+			.await
+			.expect("an unroutable request answers at once");
+		assert!(unroutable.is_err(), "a closed broadcast is unroutable");
+	}
 }
 
 /// A route outliving its closed broadcast cannot announce, re-price, or withdraw the route

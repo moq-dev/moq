@@ -1,0 +1,72 @@
+//! The relays that a track crosses, which end a loop of relays that feed each other.
+//!
+//! This is what `SUBSCRIBE_PATH`, `FETCH_PATH` and `DATAGRAMS_PATH` of kixel-00 carry.
+
+use kixel_route::{Id, MAX_HOPS};
+
+/// Why a path is refused.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum BadPath {
+    /// It doesn't end with who sent it, or is longer than any path. The peer broke the protocol.
+    Malformed,
+    /// It names this relay already, or has no room for it: treat the request as one that the peer has no route for.
+    Looped,
+}
+
+/// The relays that content crosses, in that order, this one last.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct RelayPath {
+    relays: Vec<Id>,
+    ghost short: { (1 ≤ length relays) × (length relays ≤ 32) },
+}
+
+/// Whether `relays` names `relay`.
+fn names(relays: &[Id], relay: Id) -> bool
+    ensures { result ≡ specs.on_chain relay.id relays.now }
+{
+    'relays: for named in relays {
+        if named.get() == relay.get() {
+            return true;
+        }
+    }
+    false
+}
+
+impl RelayPath {
+    /// The path of what `me` has itself: its own track, its cache, or what it reads from a peer that says no path.
+    pub fn here(me: Id) -> RelayPath
+        ensures { result.relays ≡ [ me ] }
+    {
+        let mut relays = Vec::new();
+        relays.push(me);
+        RelayPath { relays }
+    }
+
+    /// The path that `me` passes on for what it reads from `sender`, which said `relays`.
+    pub fn through(relays: Vec<Id>, sender: Id, me: Id) -> Result<RelayPath, BadPath>
+        ensures extends { (path : _) → result ≡ Ok path → path.relays ≡ relays ++ [ me ] }
+        ensures loop_free { (path : _) → result ≡ Ok path → specs.on_chain me.id relays ≡ false }
+        ensures room { (path : _) → result ≡ Ok path → length relays < 32 }
+    {
+        let is_sent = match relays.last() {
+            Some(last) => last.get() == sender.get(),
+            None => false,
+        };
+        if !is_sent || relays.len() > MAX_HOPS {
+            return Err(BadPath::Malformed);
+        }
+        if relays.len() == MAX_HOPS || names(&relays, me) {
+            return Err(BadPath::Looped);
+        }
+        let mut relays = relays;
+        relays.push(me);
+        Ok(RelayPath { relays })
+    }
+
+    /// The relays, the one nearest to the publisher first.
+    pub fn relays(&self) -> &[Id]
+        ensures { result.now ≡ self.now.relays }
+    {
+        &self.relays
+    }
+}

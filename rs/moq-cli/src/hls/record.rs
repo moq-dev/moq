@@ -75,6 +75,11 @@ struct Variant {
 	bandwidth: u64,
 	width: Option<u32>,
 	height: Option<u32>,
+	autoselect: bool,
+	codec: String,
+	lang: Option<String>,
+	label: Option<String>,
+	caption: bool,
 }
 
 impl Variant {
@@ -83,6 +88,11 @@ impl Variant {
 			bandwidth: rendition.bandwidth(),
 			width: rendition.width,
 			height: rendition.height,
+			autoselect: rendition.autoselect(),
+			codec: rendition.codec.clone(),
+			lang: rendition.lang(),
+			label: rendition.label(),
+			caption: rendition.caption(),
 		}
 	}
 }
@@ -292,7 +302,7 @@ impl Recording {
 					rendition: None,
 					variant: Variant::of(&rendition),
 					codecs: BTreeSet::new(),
-					playlist: Playlist::new(rendition.target_duration()),
+					playlist: Playlist::new(rendition.target_duration(), rendition.kind == Kind::Text),
 					recording: None,
 					queued: VecDeque::new(),
 					identities: 0,
@@ -360,16 +370,20 @@ impl Recording {
 		let number = slot.playlist.next(segment.segment);
 		let mut map = None;
 		if let Some(media) = &segment.media {
-			if identity.init.is_none() {
-				let init = init.with_context(|| format!("{kind} rendition {name} has no init segment"))?;
-				let file = format!("init.{}.mp4", identity.index);
-				write(&slot.dir.join(&file), &init).await?;
-				identity.init = Some(file.clone());
-				map = Some(file);
+			if key.0 == Kind::Text {
+				write(&slot.dir.join(format!("{number}.vtt")), media).await?;
+			} else {
+				if identity.init.is_none() {
+					let init = init.with_context(|| format!("{kind} rendition {name} has no init segment"))?;
+					let file = format!("init.{}.mp4", identity.index);
+					write(&slot.dir.join(&file), &init).await?;
+					identity.init = Some(file.clone());
+					map = Some(file);
+				}
+				write(&slot.dir.join(format!("{number}.m4s")), media).await?;
 			}
-			write(&slot.dir.join(format!("{number}.m4s")), media).await?;
 		}
-		let init = identity.init.is_none();
+		let init = identity.init.is_none() && key.0 != Kind::Text;
 		slot.last = Some(Last {
 			track: identity.track.clone(),
 			segment: segment.segment,
@@ -400,7 +414,7 @@ impl Recording {
 		});
 		let listed: Vec<_> = listed.collect();
 		if self.master != listed {
-			write(&self.dir.join("master.m3u8"), self.render_master().as_bytes()).await?;
+			write(&self.dir.join("master.m3u8"), self.render_master()?.as_bytes()).await?;
 			self.master = listed;
 		}
 		Ok(())
@@ -412,29 +426,35 @@ impl Recording {
 	}
 
 	/// The master playlist over every rendition with a media playlist written.
-	fn render_master(&self) -> String {
+	fn render_master(&self) -> anyhow::Result<String> {
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
+		let mut subtitles = Vec::new();
 		for ((kind, name), slot) in self.written() {
 			let variant = slot.variant();
 			let codec = slot.codecs.iter().map(String::as_str).collect::<Vec<_>>().join(",");
 			match kind {
-				Kind::Video => video.push(master::VideoVariant {
-					uri: slot.uri.clone(),
-					bandwidth: variant.bandwidth,
-					width: variant.width,
-					height: variant.height,
-					codec,
-				}),
-				Kind::Audio => audio.push(master::AudioVariant {
-					name: name.clone(),
-					uri: slot.uri.clone(),
-					bandwidth: variant.bandwidth,
-					codec,
-				}),
+				Kind::Video => video.push(
+					master::VideoVariant::new(&slot.uri, variant.bandwidth, codec)
+						.with_resolution(variant.width, variant.height),
+				),
+				Kind::Audio => audio.push(
+					master::AudioVariant::new(name, &slot.uri, variant.bandwidth, codec)
+						.with_autoselect(variant.autoselect)
+						.with_lang(variant.lang),
+				),
+				Kind::Text => subtitles.push(
+					master::TextVariant::new(variant.label.unwrap_or_else(|| name.clone()), &slot.uri)
+						.with_lang(variant.lang)
+						.with_autoselect(variant.autoselect)
+						.with_caption(variant.caption),
+				),
+				_ => anyhow::bail!("cannot record {} rendition {name}", kind.as_str()),
 			}
 		}
-		master::render(&video, &audio)
+		Ok(master::render(
+			master::Playlist::new(&video, &audio).with_subtitles(&subtitles),
+		))
 	}
 
 	/// End every playlist with `EXT-X-ENDLIST`: the broadcast finished and every cursor drained.
@@ -491,6 +511,8 @@ impl Slot {
 struct Playlist {
 	pending: String,
 	last: Option<Previous>,
+	/// Whether this playlist contains WebVTT text segments rather than CMAF media.
+	text: bool,
 	/// The highest `EXT-X-VERSION` the entries need.
 	version: u32,
 	/// `EXT-X-TARGETDURATION`, in whole seconds: the first identity's, which the exporter serves
@@ -529,9 +551,10 @@ struct Entry {
 
 impl Playlist {
 	/// A playlist whose `EXT-X-TARGETDURATION` is `target` seconds.
-	fn new(target: u64) -> Self {
+	fn new(target: u64, text: bool) -> Self {
 		Self {
 			target,
+			text,
 			..Default::default()
 		}
 	}
@@ -547,7 +570,13 @@ impl Playlist {
 	/// duration. An entry past it is listed anyway, as the exporter lists it (and warns): refusing
 	/// it loses content, and raising the target would rewrite a header players already read.
 	fn push(&mut self, mut entry: Entry) {
-		self.version = self.version.max(if entry.gap { VERSION_GAP } else { VERSION });
+		self.version = self.version.max(if entry.gap {
+			VERSION_GAP
+		} else if self.text {
+			3
+		} else {
+			VERSION
+		});
 		if std::mem::take(&mut self.switching)
 			&& let Some(last) = self.last.as_ref()
 		{
@@ -592,11 +621,13 @@ impl Playlist {
 		if entry.gap {
 			out.push_str("#EXT-X-GAP\n");
 		}
+		let extension = if self.text { "vtt" } else { "m4s" };
 		writeln!(
 			out,
-			"#EXTINF:{:.5},\n{}.m4s",
+			"#EXTINF:{:.5},\n{}.{}",
 			entry.duration.as_secs_f64(),
-			entry.segment
+			entry.segment,
+			extension
 		)
 		.unwrap();
 		self.last = Some(Previous {

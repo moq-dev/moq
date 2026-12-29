@@ -1,0 +1,2 @@
+# It uses no other crate of ours, and ports crates.io's rangemap 1.10 rather than Rust in this repository, so it has no
+# ported.txt.

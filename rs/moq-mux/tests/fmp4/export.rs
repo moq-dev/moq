@@ -491,6 +491,11 @@ async fn synthesized_init_has_empty_chunk_offsets() {
 	use mp4_atom::Decode;
 
 	let (mut live, mut audio) = live_av();
+	let _text = live.add_track(".text", |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
 	live.track.write(video_frame(0, true)).unwrap();
 	audio.write(raw_frame(0, &[0x08, 0xaa], true)).unwrap();
 	let mut exporter = moq_mux::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
@@ -498,7 +503,7 @@ async fn synthesized_init_has_empty_chunk_offsets() {
 	let mut data = init.as_ref();
 	mp4_atom::Ftyp::decode(&mut data).unwrap();
 	let moov = mp4_atom::Moov::decode(&mut data).unwrap();
-	assert_eq!(moov.trak.len(), 2);
+	assert_eq!(moov.trak.len(), 3);
 	for trak in moov.trak {
 		let stbl = trak.mdia.minf.stbl;
 		assert!(stbl.stco.expect("missing stco").entries.is_empty());
@@ -1201,7 +1206,8 @@ async fn an_absorbed_parameter_set_starts_the_wait() {
 }
 
 /// An HEVC Main 10 source: the catalog's codec string carries no chroma format or bit
-/// depth, so the track waits for its SPS and declares the depth the SPS states.
+/// depth, so the track waits for its SPS and declares the depth the SPS states. Its
+/// parameter sets move into that record, so the sample entry is hvc1.
 #[tokio::test(start_paused = true)]
 async fn hevc_main10_is_described_from_its_sps() {
 	use ::hang::catalog::{Container, H265, VideoConfig};
@@ -1259,14 +1265,16 @@ async fn hevc_main10_is_described_from_its_sps() {
 		}
 	}
 	let trak = &moov.expect("init segment missing moov").trak[0];
-	let mp4_atom::Codec::Hev1(hev1) = &trak.mdia.minf.stbl.stsd.codecs[0] else {
-		panic!("expected an hev1 sample entry");
+	let mp4_atom::Codec::Hvc1(hvc1) = &trak.mdia.minf.stbl.stsd.codecs[0] else {
+		panic!("expected an hvc1 sample entry");
 	};
-	assert_eq!((hev1.visual.width, hev1.visual.height), (64, 64));
-	assert_eq!(hev1.hvcc.general_profile_idc, 2, "Main 10");
-	assert_eq!(hev1.hvcc.chroma_format_idc, 1, "4:2:0");
-	assert_eq!(hev1.hvcc.bit_depth_luma_minus8, 2, "10-bit luma");
-	assert_eq!(hev1.hvcc.bit_depth_chroma_minus8, 2, "10-bit chroma");
+	assert_eq!((hvc1.visual.width, hvc1.visual.height), (64, 64));
+	assert_eq!(hvc1.hvcc.general_profile_idc, 2, "Main 10");
+	assert_eq!(hvc1.hvcc.chroma_format_idc, 1, "4:2:0");
+	assert_eq!(hvc1.hvcc.bit_depth_luma_minus8, 2, "10-bit luma");
+	assert_eq!(hvc1.hvcc.bit_depth_chroma_minus8, 2, "10-bit chroma");
+	let sets: Vec<_> = (hvc1.hvcc.arrays.iter()).flat_map(|array| &array.nalus).collect();
+	assert_eq!(sets, [VPS, SPS, PPS], "the sets move out of the samples");
 }
 
 /// The catalog codec string and dimensions are enough, so the init is written

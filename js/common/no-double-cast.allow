@@ -44,7 +44,6 @@ js/net/src/window.test.ts
 js/publish/bench/audio-page.ts
 js/publish/bench/audio.ts
 js/publish/src/audio/types.test.ts
-js/publish/src/preview-transcode.test.ts
 js/publish/src/preview.test.ts
 js/publish/src/source-state.test.ts
 js/publish/src/source/device.test.ts
@@ -73,9 +72,6 @@ js/watch/src/offline.test.ts
 js/watch/src/playback.test-util.ts
 js/watch/src/player.test.ts
 js/watch/src/text/renderer.test.ts
-js/watch/src/ui/components/center-play.test.ts
-js/watch/src/ui/components/hidden-indicator.test.ts
-js/watch/src/ui/components/unsupported-indicator.test.ts
 js/watch/src/video/decoder.test.ts
 js/watch/src/video/renderer.test.ts
 js/watch/src/video/source.test.ts
@@ -84,18 +80,14 @@ test/audio-quality/clients/js/src/capture.test.ts
 test/audio-quality/clients/js/src/emitter.test.ts
 test/audio-quality/clients/js/src/probe.test.ts
 test/audio-quality/clients/js/src/probe.ts
-test/interop/clients/js/audio-unsupported/main.ts
-test/interop/clients/js/buffering/main.ts
 test/interop/clients/js/harness.test.ts
 test/interop/clients/js/harness.ts
 test/interop/clients/js/media.ts
 test/interop/clients/js/publish-ui.browser.ts
-test/interop/clients/js/source-selection/main.ts
 test/interop/clients/js/src/capabilities.ts
 test/interop/clients/js/src/contract.ts
 test/interop/clients/js/src/fixture.ts
 test/interop/clients/js/src/stalls.ts
-test/interop/clients/js/transcript-relay/main.ts
 test/interop/clients/js/ui-dom.browser.ts
 test/interop/clients/js/watch-ui/main.ts
 test/interop/compat/client.ts

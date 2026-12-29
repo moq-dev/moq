@@ -9,8 +9,9 @@ contract, the relay flags, and worked examples, see the
 Grants and claims name paths with prefixes from `@moq/net/prefix`: `foo` is `foo`
 and everything beneath it, and the empty prefix `""` is everything. Signing takes
 no wildcard, so `foo/**`, `**`, and `cam-*` are refused. Tokens, a parsed key's
-scope, `Key.public`, and `GrantSchema`'s output spell each prefix as the subtree
-pattern releases before 0.22 read, `foo/**` or `**`, and read that spelling back. A role is an `Access`:
+scope, `Jwk.public`, and `GrantSchema`'s output use bare prefixes.
+For compatibility with 0.22, `publish` and `subscribe` also read `foo/**` as
+`foo` and `**` as `""`. A role is an `Access`:
 its prefixes, or `{"path": [...], "rate": bps}` with a bitrate cap, read and
 written as it is. A grant's `publish` is a `Publish`, whose object form may also name
 `exclude_hidden` prefixes beneath which the session publishes no hidden path. A grant may
@@ -28,14 +29,15 @@ The package has no CLI: to generate keys and sign or verify tokens from a shell,
 
 ## Usage
 
-#### Generation
+### Generation
 
 You would first generate a key as so:
 
 ```typescript
-import { Key } from "@moq/auth";
+import { SigningKey } from "@moq/auth";
 // Use this for signing; pass a second argument to set its `kid`
-const key = await Key.generate("HS256");
+const key = await SigningKey.generate("HS256");
+const keyString = key.toBase64(); // Keep this shared secret private.
 ```
 
 Prefer `ES384` for asymmetric keys, since `ES256` and `EdDSA` rely on 256-bit curves.
@@ -45,9 +47,9 @@ Prefer `ES384` for asymmetric keys, since `ES256` and `EdDSA` rely on 256-bit cu
 You can sign a token as shown below:
 
 ```typescript
-import { type Claims, Key } from "@moq/auth";
+import { type Claims, Jwk } from "@moq/auth";
 
-const key = Key.parse(keyString); // See generate example above
+const key = await Jwk.intoSigning(Jwk.parse(keyString)); // See generate example above
 // Create claims
 const claims: Claims = {
   root: "demo",
@@ -58,7 +60,7 @@ const claims: Claims = {
 };
 
 // Sign a token
-const token = await Key.sign(key, claims);
+const token = await key.sign(claims);
 ```
 
 ### Verifying
@@ -66,10 +68,11 @@ const token = await Key.sign(key, claims);
 You can also verify a token, then scope it to a connection path the way `moq auth serve` does:
 
 ```typescript
-import { Claims, Key } from "@moq/auth";
+import { Claims, Jwk } from "@moq/auth";
 
-const claims = await Key.verify(key, token); // signature, kid, strict claims, and expiry
-const permissions = Claims.authorize(claims, "rooms/meeting-123"); // prefixes relative to the path
+const verifier = await Jwk.intoVerifying(Jwk.parse(keyString));
+const claims = await verifier.verify(token); // signature, kid, strict claims, and expiry
+const permissions = Claims.authorize(claims, "demo/bbb"); // prefixes relative to the path
 ```
 
 ### Answering a relay

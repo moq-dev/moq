@@ -1,7 +1,7 @@
 /** Reduce push-to-talk evidence without substituting missing observations with zero. @module */
 import { join } from "node:path";
 import type { measurement } from "./src/ptt";
-import type { Sample } from "./src/schema";
+import { readSamples, type Sample } from "./src/schema";
 
 // The driver's final write adds the page's state to the result.
 type Result = ReturnType<typeof measurement.result> & { state?: ReturnType<typeof measurement.state> };
@@ -9,10 +9,7 @@ const [directory, ...rest] = process.argv.slice(2);
 if (!directory || rest.length) throw new Error("usage: ptt-analyze.ts RUN_DIR");
 const result: Result = await Bun.file(join(directory, "presses.json")).json();
 // The native listener's `moq play --metrics`, on its own clock.
-const native: Sample[] = (await Bun.file(join(directory, "native.ndjson")).text())
-	.split("\n")
-	.filter((line) => line.trim() !== "")
-	.map((line) => JSON.parse(line));
+const native: Sample[] = readSamples(await Bun.file(join(directory, "native.ndjson")).text());
 // Where the native player resumed after each declared silence, by its first sample's timestamp.
 const utterances = new Map(
 	native

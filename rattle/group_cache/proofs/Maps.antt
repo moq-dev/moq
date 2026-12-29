@@ -1,0 +1,154 @@
+-- What a shard's maps keep when an entry is put, changed or taken out.
+
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, is_eq, nat_cmp
+from Rattle.group_cache.specs.Shards use bill_of, billed
+from Rattle.group_cache.types use entries-Entry as Entry
+from Rattle.std.specs.Collections.BTree use Alters, Each, altered, lookup
+from Rattle.core.specs.Lemmas.Traits.Cmp use nat_total
+from Rattle.std.specs.Lemmas.Ordered use lookup-removed, lookup-replaced
+from RattleGenerated.Prelude use None, Option, Some, cond, length, ℕ, ⊤, ◌+◌, ◌≡◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌
+
+abbrev pub If : {A : Type 0} → (A → Type 0) → Option A → Type 0
+If _ None = ⊤
+If P (Some it) = P it
+
+pub same : (one other : ℕ) → nat_cmp one other ≡ Equal → one ≡ other
+unfolding nat_cmp
+same one other is = grind
+
+mod _ {V : Type 0} (P : ℕ × V → Type 0) (key : ℕ) where
+  pub found : (list : List (ℕ × V)) → Each P list → If (λ value. P (key, value)) (lookup (nat_cmp key) list)
+  found [] each = tt
+  found (first ∷ rest) each = by (nat_cmp key first.0) refl (found rest each.1)
+    where
+      by : (it : Ordering) → nat_cmp key first.0 ≡ it → If (λ value. P (key, value)) (lookup (nat_cmp key) rest)
+          → If (λ value. P (key, value)) (lookup (nat_cmp key) (first ∷ rest))
+      by Less is more = subst⁻¹ (If (λ value. P (key, value))) {y = None} (grind only is) tt
+      by Equal is more =
+          subst⁻¹ (If (λ value. P (key, value))) {y = Some first.1} (grind only is)
+            (subst⁻¹ (λ at. P (at, first.1)) (same key first.0 is) each.0)
+      by Greater is more =
+          subst⁻¹ (If (λ value. P (key, value))) {y = lookup (nat_cmp key) rest} (grind only is) more
+
+  pub found-it : (list : List (ℕ × V)) → Each P list → (value : V) → lookup (nat_cmp key) list ≡ Some value → P (key, value)
+  found-it list each value is = subst (If (λ value. P (key, value))) is (found list each)
+
+  pub alters : (added : Option (ℕ × V)) (value : Option V) (list : List (ℕ × V))
+      → Each P list → If P added → If (λ value. P (key, value)) value → Each P (altered (nat_cmp key) added value list)
+  alters None value [] each new now = tt
+  alters (Some it) value [] each new now = (new, tt)
+  alters added value (first ∷ rest) each new now =
+      by (nat_cmp key first.0) refl added value new now (alters added value rest each.1 new now)
+    where
+      by : (it : Ordering) → nat_cmp key first.0 ≡ it → (added : Option (ℕ × V)) (value : Option V)
+          → If P added → If (λ value. P (key, value)) value → Each P (altered (nat_cmp key) added value rest)
+          → Each P (altered (nat_cmp key) added value (first ∷ rest))
+      by Less is None value new now more = subst⁻¹ (Each P) {y = first ∷ rest} (grind only is) each
+      by Less is (Some it) value new now more = subst⁻¹ (Each P) {y = it ∷ first ∷ rest} (grind only is) (new, each)
+      by Equal is added None new now more = subst⁻¹ (Each P) {y = rest} (grind only is) each.1
+      by Equal is added (Some value) new now more =
+          subst⁻¹ (Each P) {y = (first.0, value) ∷ rest} (grind only is)
+            (subst (λ at. P (at, value)) (same key first.0 is) now, each.1)
+      by Greater is added value new now more =
+          subst⁻¹ (Each P) {y = first ∷ altered (nat_cmp key) added value rest} (grind only is) (each.0, more)
+
+mod _ {V : Type 0} (query : ℕ → Ordering) where
+  pub gone : (list : List (ℕ × V)) → lookup query list ≡ None → altered query None None list ≡ list
+  gone [] _ = refl
+  gone (first ∷ rest) none = by (query first.0) refl (gone rest)
+    where
+      by : (it : Ordering) → query first.0 ≡ it
+          → (lookup query rest ≡ None → altered query None None rest ≡ rest)
+          → altered query None None (first ∷ rest) ≡ first ∷ rest
+      by Less is _ = grind only is
+      by Equal is _ = absurd (grind only (is, none))
+      by Greater is more = let same : altered query None None rest ≡ rest = more (grind only (is, none)) in grind only (is, same)
+
+  pub shorter : (list : List (ℕ × V)) (value : V) → lookup query list ≡ Some value
+      → length (altered query None None list) + 1 ≡ length list
+  shorter [] _ some = absurd (grind only some)
+  shorter (first ∷ rest) value some = by (query first.0) refl (shorter rest value)
+    where
+      by : (it : Ordering) → query first.0 ≡ it
+          → (lookup query rest ≡ Some value → length (altered query None None rest) + 1 ≡ length rest)
+          → length (altered query None None (first ∷ rest)) + 1 ≡ length (first ∷ rest)
+      by Less is _ = absurd (grind only (is, some))
+      by Equal is _ = grind only is
+      by Greater is more =
+          let one : length (altered query None None rest) + 1 ≡ length rest = more (grind only (is, some)) in grind only (is, one)
+
+  pub as_long : (new : V) (list : List (ℕ × V)) (value : V) → lookup query list ≡ Some value
+      → length (altered query None (Some new) list) ≡ length list
+  as_long _ [] _ some = absurd (grind only some)
+  as_long new (first ∷ rest) value some = by (query first.0) refl (as_long new rest value)
+    where
+      by : (it : Ordering) → query first.0 ≡ it
+          → (lookup query rest ≡ Some value → length (altered query None (Some new) rest) ≡ length rest)
+          → length (altered query None (Some new) (first ∷ rest)) ≡ length (first ∷ rest)
+      by Less is _ = absurd (grind only (is, some))
+      by Equal is _ = grind only is
+      by Greater is more =
+          let one : length (altered query None (Some new) rest) ≡ length rest = more (grind only (is, some)) in grind only (is, one)
+
+abbrev pub bill? : Option Entry → ℕ
+bill? None = 0
+bill? (Some entry) = bill_of entry.held
+
+mod _ (query : ℕ → Ordering) where
+  -- An entry that is there goes, or gets another value.
+  pub billed-changed : (value : Option Entry) (list : List (ℕ × Entry)) (old : Entry) → lookup query list ≡ Some old
+      → billed (altered query None value list) + bill_of old.held ≡ bill? value + billed list
+  billed-changed _ [] _ some = absurd (grind only some)
+  billed-changed value (first ∷ rest) old some = by (query first.0) refl value (billed-changed value rest old)
+    where
+      by : (it : Ordering) → query first.0 ≡ it → (value : Option Entry)
+          → (lookup query rest ≡ Some old
+            → billed (altered query None value rest) + bill_of old.held ≡ bill? value + billed rest)
+          → billed (altered query None value (first ∷ rest)) + bill_of old.held ≡ bill? value + billed (first ∷ rest)
+      by Less is value _ = absurd (grind only (is, some))
+      by Equal is None _ = grind only (is, some)
+      by Equal is (Some new) _ = grind only (is, some)
+      by Greater is value more =
+          let one : billed (altered query None value rest) + bill_of old.held ≡ bill? value + billed rest =
+            more (grind only (is, some)) in
+          grind only (is, one)
+
+  pub billed-added : (key : ℕ) (new : Entry) (list : List (ℕ × Entry)) → lookup query list ≡ None
+      → billed (altered query (Some (key, new)) (Some new) list) ≡ bill_of new.held + billed list
+  billed-added key new [] _ = refl
+  billed-added key new (first ∷ rest) none = by (query first.0) refl (billed-added key new rest)
+    where
+      by : (it : Ordering) → query first.0 ≡ it
+          → (lookup query rest ≡ None
+            → billed (altered query (Some (key, new)) (Some new) rest) ≡ bill_of new.held + billed rest)
+          → billed (altered query (Some (key, new)) (Some new) (first ∷ rest)) ≡ bill_of new.held + billed (first ∷ rest)
+      by Less is _ = grind only is
+      by Equal is _ = absurd (grind only (is, none))
+      by Greater is more =
+          let one : billed (altered query (Some (key, new)) (Some new) rest) ≡ bill_of new.held + billed rest =
+            more (grind only (is, none)) in
+          grind only (is, one)
+
+-- What isn't there doesn't come back when an entry goes or changes.
+mod _ {V : Type 0} (key sought : ℕ) (old new : List (ℕ × V)) where
+  pub still-removed : Alters nat_cmp old new (nat_cmp key) None None → lookup (nat_cmp sought) old ≡ None
+      → lookup (nat_cmp sought) new ≡ None
+  still-removed alters none =
+      let after = lookup-removed nat_total key sought old alters.0.0.ascends in
+      ap (lookup (nat_cmp sought)) alters.1 ∙ grind_qf only (after, none)
+
+  pub still-changed : (was now : V) → lookup (nat_cmp key) old ≡ Some was
+      → Alters nat_cmp old new (nat_cmp key) None (Some now) → lookup (nat_cmp sought) old ≡ None
+      → lookup (nat_cmp sought) new ≡ None
+  still-changed was now found alters none = by (nat_cmp sought key) refl
+    where
+      after : lookup (nat_cmp sought) new
+          ≡ cond (is_eq (nat_cmp sought key)) (Some now) (lookup (nat_cmp sought) old)
+      after = ap (lookup (nat_cmp sought)) alters.1 ∙ lookup-replaced nat_total key was now sought old alters.0.0.ascends found
+      by : (it : Ordering) → nat_cmp sought key ≡ it → lookup (nat_cmp sought) new ≡ None
+      by Less is = grind_qf only (after, is, none)
+      by Greater is = grind_qf only (after, is, none)
+      by Equal is =
+          absurd (grind_qf only (found, none, ap (λ at. lookup (nat_cmp at) old) (same sought key is)))

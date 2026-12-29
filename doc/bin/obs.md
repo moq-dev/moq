@@ -14,7 +14,7 @@ The OBS plugin adds a **MoQ** streaming dock/service and a **MoQ Source** to sto
 
 ## Install
 
-Download prebuilt archives for macOS (Apple Silicon) and Windows (x64) from the [`obs-moq-v0.6.28` release](https://github.com/moq-dev/moq/releases/tag/obs-moq-v0.6.28) and extract into your OBS plugins directory (archives are unsigned, so allow them past Gatekeeper/SmartScreen on first load). Source and build instructions live in [`moq-dev/obs`](https://github.com/moq-dev/obs).
+Download prebuilt archives for macOS (Apple Silicon) and Windows (x64) from the [latest `obs-moq` release](https://github.com/moq-dev/obs/releases/latest) (older builds live under [`moq-dev/moq` releases](https://github.com/moq-dev/moq/releases?q=obs-moq)) and extract into your OBS plugins directory (archives are unsigned, so allow them past Gatekeeper/SmartScreen on first load). Source and build instructions live in [`moq-dev/obs`](https://github.com/moq-dev/obs).
 
 ## Simulcast renditions
 

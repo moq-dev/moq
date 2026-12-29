@@ -168,22 +168,22 @@ test("producers publish only records their consumers read", async () => {
 		expect(() => window.push(value, key()), name).toThrow(TypeError);
 		window.push(1, key());
 		window.finish();
-		const windows = new Window.Consumer<unknown>({ track: windowTrack.subscribe() });
+		const windows = new Window.Consumer<unknown>({ track: windowTrack });
 		const events: unknown[] = [];
 		for (let event = await windows.next(); event; event = await windows.next()) events.push(event.value);
-		expect(events, name).toEqual([{ push: { index: 0, value: 0 } }, { push: { index: 1, value: 1 } }]);
+		expect(events, name).toEqual([{ checkpoint: { index: 0, records: [0] } }, { push: { index: 1, value: 1 } }]);
 
 		// A log missing a record ends unfinished rather than with a frame its reader rejects. The
 		// reader holds the log's group first: the aborted group leaves the cache, so a later one
 		// gets the unfinished end without record 0.
 		const streamTrack = new Track.Producer("stream", {});
 		const stream = new Stream.Producer<unknown>({ track: streamTrack });
-		const records = new Stream.Consumer<unknown>({ track: streamTrack.subscribe() });
+		const records = new Stream.Consumer<unknown>({ track: streamTrack });
 		stream.append(0, key());
 		expect((await records.next())?.value, name).toBe(0);
 		expect(() => stream.append(value, key()), name).toThrow(TypeError);
 		await expect(records.next(), name).rejects.toBeInstanceOf(NetError.Dropped);
-		const late = new Stream.Consumer<unknown>({ track: streamTrack.subscribe() });
+		const late = new Stream.Consumer<unknown>({ track: streamTrack });
 		await expect(late.next(), name).rejects.toBeInstanceOf(NetError.Dropped);
 	}
 });

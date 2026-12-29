@@ -70,6 +70,9 @@ export const FailuresSchema = zeros({
 	transport: counter,
 	application: counter,
 	expired: counter,
+	protocol_violation: counter,
+	unauthorized: counter,
+	too_many_requests: counter,
 });
 
 /** Route withdrawals by kind. */
@@ -138,7 +141,13 @@ export const TotalsSchema = zeros({ publisher: TrafficSchema, subscriber: Traffi
 export const AnnouncedSchema = zeros({ publisher: z.optional(z.number()), subscriber: z.optional(z.number()) });
 
 /** Egress and ingress for one part of a prefix or one broadcast path, and since when a path is announced. */
-export const UsageSchema = zeros({ publisher: TrafficSchema, subscriber: TrafficSchema, announced: AnnouncedSchema });
+export const UsageSchema = zeros({
+	publisher: TrafficSchema,
+	subscriber: TrafficSchema,
+	// Older stats frames omit this live gauge. Producers sort, deduplicate, and cap it per path.
+	publishers: z.optional(z.array(z.string())),
+	announced: AnnouncedSchema,
+});
 
 /** One tier's counters for a broadcast prefix: its rollup, the broadcast at exactly it, and each direct child. */
 export const PrefixSchema = zeros({
@@ -234,7 +243,22 @@ export const OutcomeSchema = z.discriminatedUnion("type", [
 		at: count,
 		endpoint,
 		duration_ms: count,
-		reason: z.enum(["idle_timeout", "transport", "application", "expired"]),
+		// Unknown reasons read as `application`, so a newer relay can add one.
+		reason: z.pipe(
+			z.string(),
+			z.catch(
+				z.enum([
+					"idle_timeout",
+					"transport",
+					"application",
+					"expired",
+					"protocol_violation",
+					"unauthorized",
+					"too_many_requests",
+				]),
+				"application",
+			),
+		),
 	}),
 	z.object({ type: z.literal("summary"), at: count, refused: RefusalsSchema, failed: FailuresSchema }),
 ]);

@@ -2,7 +2,14 @@
 //! the playlist is and where the import cursor stands in it.
 
 use super::*;
-use moq_mux::fuzz::measure;
+
+/// Measure `f` with logging off on this thread. A `traced_test` elsewhere in the process leaves a
+/// global subscriber behind, whose formatting would count toward what the import holds.
+fn measure<T>(f: impl FnOnce() -> T) -> (T, moq_mux::fuzz::Usage) {
+	tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+		moq_mux::fuzz::measure(f)
+	})
+}
 
 /// A live window of `count` gaps, which import without a fetch. Every name is as long.
 fn gaps(count: usize) -> String {

@@ -45,7 +45,7 @@ async function publish(config: Transport): Promise<void> {
 	const connection = await Moq.Connection.connect({
 		url: new URL(config.url),
 		publish: origin.consume(),
-		websocket: { enabled: false },
+		websocket: false,
 	});
 	if (connection.transport !== "webtransport") throw new Error(`publisher negotiated ${connection.transport}`);
 	cleanup.push(() => {
@@ -78,7 +78,7 @@ async function prepare(config: Transport): Promise<string> {
 	const connection = await Moq.Connection.connect({
 		url: new URL(config.url),
 		consume: origin,
-		websocket: { enabled: false },
+		websocket: false,
 	});
 	if (connection.transport !== "webtransport") throw new Error(`consumer negotiated ${connection.transport}`);
 	const request = origin.follow(Moq.Path.from(config.path));

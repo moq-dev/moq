@@ -383,6 +383,8 @@ pub(crate) struct Group {
 	/// Shared by every clone, like the group itself, so an open ranks by the group's current
 	/// priority and turn.
 	rank: Arc<GroupRank>,
+	/// Its session's opens, which a group outliving the session never keeps alive.
+	opens: Weak<open::Lines>,
 }
 
 /// Where a send group ranks against the session's others: its priority, then its turn.
@@ -416,14 +418,21 @@ impl Clone for Group {
 		Self {
 			inner: self.inner.clone_box(),
 			rank: self.rank.clone(),
+			opens: self.opens.clone(),
 		}
 	}
 }
 
 impl poll::SendGroup for Group {
+	/// Lowering a group lets the opens already waiting for credit preempt its streams.
 	fn set_priority(&mut self, priority: i64) {
-		self.rank.priority.store(priority, Ordering::Relaxed);
-		self.inner.set_priority(priority)
+		let previous = self.rank.priority.swap(priority, Ordering::Relaxed);
+		self.inner.set_priority(priority);
+		if priority < previous
+			&& let Some(opens) = self.opens.upgrade()
+		{
+			opens.lowered();
+		}
 	}
 }
 
@@ -920,7 +929,7 @@ pub(super) trait ErasedSession: Send + Sync {
 		options: SendOptions<'_, Group>,
 		budget: Budget,
 	) -> Poll<Result<(SendStream, RecvStream), Error>>;
-	fn send_group(&self, priority: i64) -> Option<Group>;
+	fn send_group(&self, priority: i64) -> Option<Box<dyn ErasedGroup>>;
 	fn send_datagram_buf(&self, payload: &mut dyn Buf, options: SendOptions<'_, Group>) -> Result<(), Error>;
 	fn poll_datagram_ready(&self, waiter: &kio::Waiter, options: SendOptions<'_, Group>) -> Poll<Result<(), Error>>;
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>>;
@@ -940,7 +949,7 @@ pub(super) trait ErasedSession: Send + Sync {
 	fn poll_liveness(&self, waiter: &kio::Waiter, last: Liveness) -> Poll<Liveness>;
 }
 
-trait ErasedGroup: Send + Sync {
+pub(super) trait ErasedGroup: Send + Sync {
 	fn clone_box(&self) -> Box<dyn ErasedGroup>;
 	fn set_priority(&mut self, priority: i64);
 	fn as_any(&self) -> &dyn Any;
@@ -1031,14 +1040,8 @@ impl<S: poll::Boxable> ErasedSession for S {
 			.map(|res| res.map(|bis| bi::<S>(bis, budget)).map_err(Error::new))
 	}
 
-	fn send_group(&self, priority: i64) -> Option<Group> {
-		poll::Session::send_group(self, priority).map(|group| Group {
-			inner: Box::new(group),
-			rank: Arc::new(GroupRank {
-				priority: priority.into(),
-				turn: AtomicU64::new(0),
-			}),
-		})
+	fn send_group(&self, priority: i64) -> Option<Box<dyn ErasedGroup>> {
+		poll::Session::send_group(self, priority).map(|group| Box::new(group) as Box<dyn ErasedGroup>)
 	}
 
 	fn send_datagram_buf(&self, payload: &mut dyn Buf, options: SendOptions<'_, Group>) -> Result<(), Error> {
@@ -1357,14 +1360,16 @@ impl poll::Session for Session {
 	}
 
 	fn send_group(&self, priority: i64) -> Option<Group> {
-		let group = self.inner.session.send_group(priority)?;
-		// A new group waits its turn behind the groups already waiting, not ahead of them.
-		group.take_turn(self.opens.next_turn());
-		Some(group)
-	}
-
-	fn send_datagram(&self, mut payload: Bytes, options: SendOptions<'_, Group>) -> Result<(), Error> {
-		self.inner.session.send_datagram_buf(&mut payload, options)
+		let inner = self.inner.session.send_group(priority)?;
+		Some(Group {
+			inner,
+			rank: Arc::new(GroupRank {
+				priority: priority.into(),
+				// A new group waits its turn behind the groups already waiting, not ahead of them.
+				turn: self.opens.next_turn().into(),
+			}),
+			opens: Arc::downgrade(&self.opens),
+		})
 	}
 
 	fn send_datagram_buf(&self, payload: &mut dyn Buf, options: SendOptions<'_, Group>) -> Result<(), Error> {
@@ -1472,18 +1477,45 @@ impl poll::SendStream for SendStream {
 		})
 	}
 
+	/// Lowering a listed stream lets the opens already waiting for credit preempt it.
 	fn set_priority(&mut self, priority: i64) {
-		if let Sender::Listed(listing) = &self.0 {
-			listing.listed.lock().priority = priority;
+		match &mut self.0 {
+			Sender::Own(held) => held.stream.set_priority(priority),
+			Sender::Listed(listing) => {
+				let lowered = {
+					let mut state = listing.listed.lock();
+					let lowered = state.status == Status::Open && priority < state.priority;
+					state.priority = priority;
+					state.stream.stream.set_priority(priority);
+					lowered
+				};
+				// The line locks each listed stream, so this one must be unlocked first.
+				if lowered {
+					listing.lines.lowered();
+				}
+			}
 		}
-		self.with(|held| held.stream.set_priority(priority))
 	}
 
+	/// Moving a listed stream lets the opens already waiting for credit preempt it, even at an
+	/// equal priority, since an open preempts older streams of its own group.
 	fn set_group(&mut self, group: &Group) {
-		if let Sender::Listed(listing) = &self.0 {
-			listing.listed.lock().group = Some(group.rank.clone());
+		match &mut self.0 {
+			Sender::Own(held) => held.stream.set_group(group),
+			Sender::Listed(listing) => {
+				let moved = {
+					let mut state = listing.listed.lock();
+					let same = state.group.as_ref().is_some_and(|rank| Arc::ptr_eq(rank, &group.rank));
+					state.group = Some(group.rank.clone());
+					state.stream.stream.set_group(group);
+					state.status == Status::Open && !same
+				};
+				// The line locks each listed stream, so this one must be unlocked first.
+				if moved {
+					listing.lines.lowered();
+				}
+			}
 		}
-		self.with(|held| held.stream.set_group(group))
 	}
 
 	fn finish(&mut self) -> Result<(), Error> {

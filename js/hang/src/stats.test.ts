@@ -112,8 +112,9 @@ test("unknown track fields are ignored and flattened snapshot extensions survive
 	const input = { mpegts: { packets: 42 } };
 	expect(Stats.SnapshotSchema.parse(input)).toEqual(input);
 	expect(Echo.SnapshotSchema.parse(input)).toEqual(input);
-	const extended = z.extend(Echo.SnapshotSchema, { mpegts: z.object({ packets: z.number() }) });
-	expect(extended.parse(input)).toEqual(input);
+	// A reader validates its own section from the parsed snapshot.
+	const sections = z.object({ mpegts: z.object({ packets: z.number() }) });
+	expect(sections.parse(Echo.SnapshotSchema.parse(input))).toEqual(input);
 });
 
 test("shared invalid counters refuse instead of rounding", async () => {

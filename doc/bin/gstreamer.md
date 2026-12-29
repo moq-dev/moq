@@ -41,8 +41,8 @@ Supported request pads (`sink_%u`):
 
 Key properties:
 
-- **Element**: `url`, `broadcast`, `linger` (ms to stay announced after EOS, default `30000`), `cache-expiry` (ms, default `30000`), `connect-version`, `connect-tls-insecure`, `connect-websocket-enabled`, `connect-idle-timeout`, plus read-only `status`, `connected`, `connection-stats`, and `sessions`.
-- **Per-pad**: `track` (custom track name), `container=loc` (use [LOC](/concept/standard#loc) instead of legacy hang), `track-demand` (observe viewer demand and bandwidth grants to gate upstream encoders; keep encoding while it is null, since media needs a first frame before viewers can find it, then follow `wanted`), and `bandwidth-ceiling`.
+- **Element**: `url`, `broadcast`, `linger` (ms to stay announced after EOS, default `30000`), `cache-expiry` (ms, default `30000`), `connect-version`, `connect-tls-insecure`, `connect-websocket-enabled`, `connect-idle-timeout`, `quic-ping-interval` (ms, default `0`), `quic-keylog` (reads `SSLKEYLOGFILE`), plus read-only `status`, `connected`, `moq-version`, `estimated-send-rate`, `estimated-recv-rate`, `connection-stats`, and `sessions`.
+- **Per-pad**: `track` (custom track name), `container=loc` (use [LOC](/concept/standard#loc) instead of legacy hang), `track-demand` (observe viewer demand and bandwidth grants to gate upstream encoders; keep encoding while it is null, since media needs a first frame before viewers can find it, then follow `wanted`), `bandwidth-ceiling`, and read-only `track-status` / `track-error`.
 - Each pipeline run publishes under a fresh [identity](/concept/moq-lite#publisher-identities) and reconnects automatically after the initial session succeeds.
 
 ## moqsrc

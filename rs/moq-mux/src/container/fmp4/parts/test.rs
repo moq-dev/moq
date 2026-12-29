@@ -63,8 +63,8 @@ async fn cmaf_fragments_read_into_the_parts_their_samples_cut() {
 	let counts: Vec<_> = read.iter().map(|part| samples(&part.bytes).len()).collect();
 	assert_eq!(
 		counts,
-		[4, 4, 4, 4, 4, 4, 4, 2],
-		"a part ends inside each fragment, and the fourth spans both"
+		[3, 3, 3, 3, 3, 3, 3, 3, 3, 3],
+		"parts follow presentation-time windows"
 	);
 	assert_eq!(joined(&read), joined(&fed));
 }

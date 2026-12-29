@@ -232,7 +232,7 @@ async fn a_fill_answers_a_time_start_from_its_floor() {
 		.finish()
 		.unwrap();
 	let reader = track
-		.consume(Some(MoqSubscription {
+		.consume_ordered(Some(MoqSubscription {
 			delay: MoqDelay {
 				min: Some(Duration::ZERO),
 				max: Some(Duration::from_secs(10)),

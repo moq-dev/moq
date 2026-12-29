@@ -1,16 +1,9 @@
 //! The token and grant encodings released issuers and verifiers depend on.
 //!
-//! Tokens are written in the documented shape, `root`, `publish`, and `subscribe`. Releases
-//! before 0.22 read each member as a pattern, so a bare `p` would be the one path `p`: until
-//! the version migrations `wire::alias` names, each prefix is written as the subtree pattern
-//! `p/**`, and the empty prefix as `**`, which every release reads as the same subtree. What
-//! released issuers write is read back alike: the `put`/`get` prefixes they write when every
-//! member is a subtree, and the `publish`/`subscribe` patterns they write otherwise, whose
-//! `p/**` and `**` members read as prefixes.
-//! Published moq-auth 0.2.1 refuses a role written as an object, so a capped role is a
-//! shape it refuses in full rather than misread.
+//! 0.23 writes bare prefixes. Both 0.22 and 0.23 read these, the subtree patterns 0.22
+//! writes (`p/**` and `**`), and legacy `put`/`get` prefixes.
 
-use moq_auth::{Algorithm, Claims, Key};
+use moq_auth::{Algorithm, Claims, SigningKey};
 use serde_json::{Value, json};
 
 fn prefixes(texts: &[&str]) -> moq_auth::Prefixes {
@@ -19,8 +12,8 @@ fn prefixes(texts: &[&str]) -> moq_auth::Prefixes {
 
 /// Sign and verify `claims` with our own key, returning the JSON written on the wire.
 fn wire(claims: &Claims) -> Value {
-	let key = Key::generate(Algorithm::HS256, None).unwrap();
-	let verified = key.verify(&key.sign(claims).unwrap()).unwrap();
+	let key = SigningKey::generate(Algorithm::HS256, None).unwrap();
+	let verified = key.verifying().unwrap().verify(&key.sign(claims).unwrap()).unwrap();
 	let wire = serde_json::to_value(claims).unwrap();
 	assert_eq!(serde_json::to_value(verified).unwrap(), wire);
 	wire
@@ -36,29 +29,29 @@ fn grant(claims: &Claims) -> Value {
 }
 
 #[kio::test]
-async fn grants_are_written_as_subtree_patterns() {
+async fn grants_are_written_as_bare_prefixes() {
 	for (claims, expected) in [
 		(
 			Claims::default()
 				.with_root("room")
 				.with_publish(prefixes(&["alice"]))
 				.with_subscribe(prefixes(&[""])),
-			json!({"root": "room", "publish": ["alice/**"], "subscribe": ["**"]}),
+			json!({"root": "room", "publish": ["alice"], "subscribe": [""]}),
 		),
 		(
 			Claims::default().with_root("room").with_publish(prefixes(&["alice"])),
-			json!({"root": "room", "publish": ["alice/**"]}),
+			json!({"root": "room", "publish": ["alice"]}),
 		),
 		(
 			Claims::default().with_subscribe(prefixes(&["room/chat", "lobby/chat"])),
-			json!({"subscribe": ["lobby/chat/**", "room/chat/**"]}),
+			json!({"subscribe": ["lobby/chat", "room/chat"]}),
 		),
 		(
 			// A member beneath another adds nothing, so it is never written.
 			Claims::default()
 				.with_root("room")
 				.with_publish(prefixes(&["bob", "alice/cam", "alice"])),
-			json!({"root": "room", "publish": ["alice/**", "bob/**"]}),
+			json!({"root": "room", "publish": ["alice", "bob"]}),
 		),
 	] {
 		assert_eq!(wire(&claims), expected, "{claims:?}");
@@ -109,42 +102,41 @@ fn other_wildcards_are_refused() {
 	}
 }
 
-/// What `moq auth generate` writes into a key's scope, which a released signer and verifier
-/// read as the same subtrees, and what moq 0.14.17's writes, which reads back alike.
+/// The same scope written by `moq auth generate` in 0.23, 0.22, and 0.14.17.
 #[test]
-fn key_scopes_are_written_as_subtree_patterns() {
+fn key_scopes_are_written_as_bare_prefixes() {
 	let scope = moq_auth::Scope::new("compat", prefixes(&["video"]), prefixes(&[""]));
 	let wire = serde_json::to_value(&scope).unwrap();
-	assert_eq!(
-		wire,
-		json!({"root": "compat", "publish": ["video/**"], "subscribe": ["**"]})
-	);
+	assert_eq!(wire, json!({"root": "compat", "publish": ["video"], "subscribe": [""]}));
 	assert_eq!(serde_json::from_value::<moq_auth::Scope>(wire).unwrap(), scope);
-	let released = json!({"root": "compat", "put": ["video"], "get": [""]});
-	assert_eq!(serde_json::from_value::<moq_auth::Scope>(released).unwrap(), scope);
+	for released in [
+		json!({"root": "compat", "publish": ["video/**"], "subscribe": ["**"]}),
+		json!({"root": "compat", "put": ["video"], "get": [""]}),
+	] {
+		assert_eq!(serde_json::from_value::<moq_auth::Scope>(released).unwrap(), scope);
+	}
 }
 
 /// A token `@moq/auth` minted in the `moq-token` prefix form, before tokens were patterns.
 #[kio::test]
 async fn legacy_prefixes_verify_as_prefixes() {
-	let key: Key = r#"{"kty":"oct","alg":"HS256","k":"xm6xsSkfFqzPU3KfcbAcF2_h0OkStxQ_nNqVPYl0ync","kid":"js-test-key","key_ops":["sign","verify"]}"#
+	let key: SigningKey = r#"{"kty":"oct","alg":"HS256","k":"xm6xsSkfFqzPU3KfcbAcF2_h0OkStxQ_nNqVPYl0ync","kid":"js-test-key","key_ops":["sign","verify"]}"#
 		.parse()
 		.unwrap();
 	// {"root":"live","put":["camera1"],"get":["camera1","camera2"],"iat":1775176754}
 	let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImpzLXRlc3Qta2V5In0.eyJyb290IjoibGl2ZSIsInB1dCI6WyJjYW1lcmExIl0sImdldCI6WyJjYW1lcmExIiwiY2FtZXJhMiJdLCJpYXQiOjE3NzUxNzY3NTR9.tHNQtHh_HCIKxXOexDCM7AkjqWzbULLZzjEckfOGRfY";
 
-	let claims = key.verify(token).unwrap();
+	let claims = key.verifying().unwrap().verify(token).unwrap();
 	assert_eq!(claims.publish.path, prefixes(&["camera1"]));
 	assert_eq!(claims.subscribe.path, prefixes(&["camera1", "camera2"]));
 	// Signed again, it is written in the documented shape.
 	assert_eq!(
 		wire(&claims),
-		json!({"root": "live", "publish": ["camera1/**"], "subscribe": ["camera1/**", "camera2/**"], "iat": 1775176754}),
+		json!({"root": "live", "publish": ["camera1"], "subscribe": ["camera1", "camera2"], "iat": 1775176754}),
 	);
 }
 
-/// A capped role is an object every published verifier refuses in full, so an old
-/// relay never admits the paths while dropping the cap.
+/// A capped role keeps its cap alongside the bare prefixes.
 #[kio::test]
 async fn capped_roles_are_written_as_objects() {
 	let rate = moq_auth::Rate::from_bps(8_000_000).unwrap();
@@ -154,11 +146,11 @@ async fn capped_roles_are_written_as_objects() {
 	for (claims, expected) in [
 		(
 			claims.clone().with_publish_rate(rate),
-			json!({"publish": {"path": ["alice/**"], "rate": 8_000_000}, "subscribe": ["**"]}),
+			json!({"publish": {"path": ["alice"], "rate": 8_000_000}, "subscribe": [""]}),
 		),
 		(
 			claims.with_subscribe_rate(rate),
-			json!({"publish": ["alice/**"], "subscribe": {"path": ["**"], "rate": 8_000_000}}),
+			json!({"publish": ["alice"], "subscribe": {"path": [""], "rate": 8_000_000}}),
 		),
 	] {
 		assert_eq!(wire(&claims), expected, "{claims:?}");

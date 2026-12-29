@@ -154,18 +154,17 @@ func benchThroughput(b *testing.B, c benchCase) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	b.Cleanup(func() { runtime.KeepAlive(route) })
 	broadcast := route.Broadcast()
 	b.Cleanup(func() { _ = broadcast.Close() })
 	tracks := make([]*moq.TrackProducer, c.publishers)
-	consumers := make([]*moq.TrackConsumer, 0, c.publishers*c.subscribers)
+	consumers := make([]*moq.OrderedTrackConsumer, 0, c.publishers*c.subscribers)
 	for p := range tracks {
 		tracks[p], err = broadcast.PublishTrack(fmt.Sprint(p), timedInfo())
 		if err != nil {
 			b.Fatal(err)
 		}
 		for range c.subscribers {
-			consumer, err := tracks[p].Consume(nil)
+			consumer, err := tracks[p].ConsumeOrdered(nil)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -185,7 +184,7 @@ func benchThroughput(b *testing.B, c benchCase) {
 		done := make(chan error, len(consumers))
 		for _, consumer := range consumers {
 			go func() {
-				group, err := consumer.RecvGroup(ctx)
+				group, err := consumer.NextGroup(ctx)
 				if err == nil && group == nil {
 					err = fmt.Errorf("track ended")
 				}

@@ -51,7 +51,9 @@ from moq_ffi import MoqTokenVerdict as TokenVerdict
 
 from ._records import (
     Backoff,
+    Bound,
     ClientTls,
+    ClientTrust,
     ConnectionStats,
     Datagram,
     Delay,
@@ -60,8 +62,10 @@ from ._records import (
     Grant,
     QuicConfig,
     Range,
+    ServerTls,
     Subscription,
     Timestamp,
+    TlsKeyPair,
     TokenStatus,
     TrackInfo,
     TrackRefresh,
@@ -70,7 +74,9 @@ from ._records import (
 
 __all__ = [
     "Backoff",
+    "Bound",
     "ClientTls",
+    "ClientTrust",
     "Compression",
     "ConnectionStats",
     "ConnectionPhase",
@@ -93,9 +99,11 @@ __all__ = [
     "RateTarget",
     "Retry",
     "RouteInfo",
+    "ServerTls",
     "StableIdentity",
     "Subscription",
     "Timestamp",
+    "TlsKeyPair",
     "TokenStatus",
     "TokenVerdict",
     "TrackInfo",

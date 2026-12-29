@@ -1,0 +1,1692 @@
+//! One relay or one client, with a session for each of its peers.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use fetch_coalesce::span::{End as Until, Order, Span, Start as From};
+use group_cache::group::{Group, Prev, State};
+use kixel_net::{Identity, Path, Prefix, Prefixes};
+use kixel_route::{Msg, Port as Link_, Role};
+use live_datagrams::{Next as Heard, Reader as Listener};
+use live_track::id::Id;
+use live_track::reader::{Cursor, Next, Reader};
+use live_track::ring::End;
+use live_track::track::{Compression, Info, Step};
+use moq_wire_ietf::{
+    About, Datagrams, Edge, Engine, Facts, Link, Plan, Reply, Serve, Served, Want, edge, fill, is_open_ended, plan,
+    priority_of, status,
+};
+use moq_wire_ietf_wire::filter::Location;
+use moq_wire_ietf_wire::message::Wanted;
+use moq_wire_ietf_wire::params::Params;
+use moq_wire_ietf_wire::setup::Setup;
+use moq_wire_ietf_wire::token::Token;
+use moq_wire_ietf_wire::{Version, error::request};
+use route_node::{Event, Grants, PeerId, Permit, Rules, ScopeId};
+use slab_store::store::StreamSlab;
+use track_bridge::{Ask, Attached, Dropped, Finish, Line, Opening, Start, Status, Which};
+use track_reader::past::{Past, Step as Read};
+use track_reader::{Item, Subscription, TrackReader};
+
+use crate::hub::{Ears, Errand, Hub, Listed, at};
+use crate::port::Port;
+use crate::said::{Brought, Piece, Say, Whole, cached, live, state};
+
+/// The token that gets a peer all that there is.
+pub const GOOD: &[u8] = b"good";
+
+/// What a reader got.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Got {
+    /// A group from this frame on, some of which may follow.
+    Open { key: u64, prev: Prev, first: u64 },
+    Frame { key: u64, index: u64, frame: Piece },
+    End { key: u64, state: State },
+    /// The rest of the group won't come.
+    Lost { key: u64 },
+    Skipped { key: u64 },
+    Dropped { start: u64, end: u64 },
+    Datagram(Piece),
+    Finished,
+    Failed,
+}
+
+/// One of ours, or a peer's behind a native session.
+#[derive(Drop)]
+struct View {
+    entry: usize,
+    ask: Ask,
+    cursors: VecDeque<Cursor>,
+    is_over: bool,
+}
+
+/// A reader that waits for its broadcast.
+#[derive(Drop)]
+struct Early {
+    reader: u64,
+    path: Path,
+    name: String,
+    /// `None` for one of the datagrams.
+    want: Option<Subscription>,
+}
+
+/// A FETCH or a fill on its way out.
+#[derive(Drop)]
+struct Bringing {
+    is_fill: bool,
+    /// `None` for a fill.
+    wanted: Option<Wanted>,
+    params: Params,
+    plan: Option<Plan>,
+    reply: Option<Reply>,
+    /// The fetch among the track's own.
+    past: Option<u64>,
+}
+
+/// What a peer is served.
+#[derive(Drop)]
+enum Task {
+    /// SUBSCRIBE.
+    Live { which: Which, ask: Ask, serve: Serve, ears: Option<Datagrams>, is_filled: bool },
+    /// TRACK_STATUS.
+    Status { which: Which, ask: Ask, params: Params },
+    Fetch { which: Option<(Which, Ask)>, bringing: Bringing },
+    /// The same for a native session.
+    Native { which: Which, ask: Ask, server: Server },
+    NativeFetch { past: u64 },
+    NativeEars { reader: Option<Listener> },
+}
+
+#[derive(Drop)]
+struct Job {
+    peer: u64,
+    id: u64,
+    entry: usize,
+    task: Task,
+}
+
+/// One session.
+#[derive(Drop)]
+struct Peer {
+    id: PeerId,
+    /// The scope that its token widens.
+    scope: ScopeId,
+    /// `None` for a native one.
+    link: Option<Link>,
+    port: Port,
+    /// What came on each stream and has to wait, by our number, and whether that is all.
+    inputs: BTreeMap<u64, (Vec<u8>, bool)>,
+    /// What a native one says.
+    says: VecDeque<Say>,
+    /// What we asked a native one for.
+    sources: Vec<u64>,
+    fetches: Vec<u64>,
+    ears: Vec<u64>,
+    is_closed: bool,
+}
+
+/// It has to be closed, or all that it holds leaks.
+pub struct Node {
+    pub hub: Hub,
+    peers: BTreeMap<u64, Peer>,
+    jobs: VecDeque<Job>,
+    permits: Vec<((u64, u64), Permit)>,
+    /// The groups that are on their way out in part, by the number of their fetch.
+    held: Vec<(u64, Group)>,
+    early: Vec<Early>,
+    views: BTreeMap<u64, View>,
+    ears: BTreeMap<u64, (usize, Option<Listener>)>,
+    got: BTreeMap<u64, Vec<Got>>,
+}
+
+/// What a native session is told of a live track.
+#[derive(Drop)]
+struct Server {
+    start: Start,
+    reader: Option<Reader>,
+    cursors: VecDeque<Cursor>,
+    from: u64,
+    drops: u64,
+    /// The group that it was asked to go on with, until this node has all that is before that frame.
+    parked: Option<(Id, u64)>,
+    passed: Option<Dropped>,
+}
+
+/// What a native session is told first, and where its groups begin. `None` until that is known.
+fn begin(line: &Line, start: Start) -> Option<(Option<u64>, Option<Dropped>)> {
+    let latest = line.live_key()?;
+    let Start::Position { group, frame } = start else { return Some((latest, None)) };
+    let track = line.track()?;
+    if let Some((first, _)) = track.frames(group) {
+        if first <= frame {
+            return Some((Some(group), None));
+        }
+    }
+    let Some(latest) = latest else { return Some((None, None)) };
+    if group >= latest {
+        return Some((Some(group), None));
+    }
+    let next = track.key_from(group.saturating_add(1)).unwrap_or(latest);
+    Some((Some(next), Some(Dropped { start: group, end: next })))
+}
+
+/// What a native server does next.
+enum Told {
+    Say(Say),
+    Last(Say),
+    Again,
+    Pending,
+}
+
+impl Server {
+    fn new(start: Start) -> Server {
+        Server { start, reader: None, cursors: VecDeque::new(), from: 0, drops: 0, parked: None, passed: None }
+    }
+
+    fn next(&mut self, number: u64, line: &Line, facts: &Option<Facts>, hub: (&StreamSlab, kio::clock::Instant)) -> Told {
+        let (slab, now) = hub;
+        if self.reader.is_none() {
+            let (Some((live_key, passed)), Some(facts)) = (begin(line, self.start), facts) else {
+                return if line.status() == Status::Failed { Told::Last(Say::Failed { number }) } else { Told::Pending };
+            };
+            self.from = live_key.unwrap_or(0);
+            self.reader = Some(Reader::new(self.from, None));
+            self.passed = passed;
+            self.drops = line.drops();
+            return Told::Say(Say::Opened { number, facts: facts.clone(), live_key, has_ended: line.has_ended() });
+        }
+        if let Some(dropped) = self.passed.take() {
+            return Told::Say(Say::Drop { number, dropped });
+        }
+        let Some(track) = line.track() else { return Told::Pending };
+        'cursors: for _ in 0..self.cursors.len() {
+            let Some(mut cursor) = self.cursors.pop_front() else { break };
+            let key = cursor.key();
+            match track.next_frame(&mut cursor, now, None) {
+                Step::Frame { index: _, frame } => {
+                    let frame = Piece::of(frame, slab);
+                    self.cursors.push_front(cursor);
+                    return Told::Say(Say::Frame { number, key, frame });
+                }
+                Step::Pending => self.cursors.push_back(cursor),
+                Step::End(End::Complete { end_ts }) => {
+                    return Told::Say(Say::End { number, key, finish: Finish::Whole { end_ts } });
+                }
+                Step::End(End::Incomplete(_)) | Step::Evicted { .. } | Step::Stale => {
+                    return Told::Say(Say::End { number, key, finish: Finish::Cut });
+                }
+                Step::Skipped => {}
+            }
+        }
+        if let Some(Dropped { start, end }) = line.next_drop(&mut self.drops) {
+            let start = start.max(self.from);
+            if start < end {
+                return Told::Say(Say::Drop { number, dropped: Dropped { start, end } });
+            }
+            return Told::Again;
+        }
+        if let Some((id, first)) = self.parked {
+            let key = id.key();
+            match track.frames(key) {
+                Some((_, next)) if next >= first => {
+                    self.parked = None;
+                    self.cursors.push_back(Cursor::new(key, first));
+                    return Told::Say(Say::Open { number, id, first });
+                }
+                Some(_) if track.end_of(key).is_none() => {}
+                _ => {
+                    self.parked = None;
+                    let dropped = Dropped { start: key, end: key.saturating_add(1) };
+                    return Told::Say(Say::Drop { number, dropped });
+                }
+            }
+        }
+        let Some(reader) = &mut self.reader else { return Told::Pending };
+        match track.next_group(reader, now) {
+            Next::Group(id) => {
+                let key = id.key();
+                let from = match self.start {
+                    Start::Position { group, frame } if group == key => frame,
+                    _ => 0,
+                };
+                let (first, next) = match track.frames(key) {
+                    Some((first, next)) => (first.max(from), next),
+                    None => (from, from),
+                };
+                if next < first {
+                    self.parked = Some((id, first));
+                    return Told::Again;
+                }
+                self.cursors.push_back(Cursor::new(key, first));
+                Told::Say(Say::Open { number, id, first })
+            }
+            Next::Skipped(id) => Told::Say(Say::Skip { number, id }),
+            Next::Dropped { start, end } => Told::Say(Say::Drop { number, dropped: Dropped { start, end } }),
+            Next::End(end) => {
+                if !self.cursors.is_empty() || self.parked.is_some() {
+                    return Told::Pending;
+                }
+                Told::Last(Say::Finish { number, end })
+            }
+            Next::Closed => Told::Last(Say::Failed { number }),
+            Next::Pending => {
+                if line.status() == Status::Failed && self.cursors.is_empty() {
+                    return Told::Last(Say::Failed { number });
+                }
+                Told::Pending
+            }
+        }
+    }
+}
+
+fn any() -> Ask {
+    Ask { priority: 0, max_delay: None }
+}
+
+fn asks(params: &Params) -> Ask {
+    Ask { priority: priority_of(params.priority.unwrap_or(128)), max_delay: None }
+}
+
+impl Peer {
+    fn say(&mut self, say: Say) {
+        if !self.is_closed {
+            self.says.push_back(say);
+        }
+    }
+}
+
+impl Node {
+    pub fn new(number: u64, is_relay: bool, capacity: u64) -> Option<Node> {
+        Some(Node {
+            hub: Hub::new(number, is_relay, capacity)?,
+            peers: BTreeMap::new(),
+            jobs: VecDeque::new(),
+            permits: Vec::new(),
+            held: Vec::new(),
+            early: Vec::new(),
+            views: BTreeMap::new(),
+            ears: BTreeMap::new(),
+            got: BTreeMap::new(),
+        })
+    }
+
+    pub fn close(self) -> bool {
+        let Node { hub, peers: _, jobs: _, permits, held, early: _, views: _, ears: _, got: _ } = self;
+        let mut hub = hub;
+        let mut permits = permits;
+        'permits: while let Some((_, permit)) = permits.pop() {
+            hub.routes.end_permit(permit);
+        }
+        permits.destroy_empty();
+        let mut held = held;
+        'held: while let Some((_, group)) = held.pop() {
+            group.release(&mut hub.slab);
+        }
+        held.destroy_empty();
+        hub.close()
+    }
+
+    // ---- Sessions
+
+    /// A session begins. A peer that `is_limited` gets no more than `pub` until its token says otherwise. Without a version it is a
+    /// native one.
+    pub fn connect(
+        &mut self,
+        number: u64,
+        version: Option<Version>,
+        is_client: bool,
+        is_limited: bool,
+        token: Option<Token>,
+    ) -> bool {
+        let mut prefixes = Prefixes::all();
+        if is_limited {
+            prefixes = match "pub".parse::<Prefix>() {
+                Ok(prefix) => Prefixes::from_vec(Vec::from([prefix])),
+                Err(_) => Prefixes::new(),
+            };
+        }
+        let rules = Rules::new(Path::empty(), Prefixes::all());
+        let Some(scope) = self.hub.routes.derive(None, rules) else { return false };
+        self.hub.routes.set_scope(scope, prefixes);
+        let port = Link_ {
+            cost: 1,
+            priority: 0,
+            upstream: false,
+            local: true,
+            view_local: false,
+            reach: version.is_none(),
+            role: if version.is_some() { Role::Endpoint } else { Role::Scoped(Vec::new()) },
+        };
+        let Ok(id) = self.hub.routes.connect(port, Grants { publish: scope, subscribe: scope }) else { return false };
+        let mut port = Port::new();
+        let link = match version {
+            Some(version) => {
+                let seed = (self.hub.count() as u128) << 64;
+                // A credential goes with each request, as a peer may ask for.
+                let setup = Setup { knows_hidden: true, is_solicited: is_client, ..Setup::default() };
+                let mut link = Link::new(id, version, is_client, setup, token, seed);
+                link.session.start(&mut port);
+                Some(link)
+            }
+            None => None,
+        };
+        self.peers.insert(
+            number,
+            Peer {
+                id,
+                scope,
+                link,
+                port,
+                inputs: BTreeMap::new(),
+                says: VecDeque::new(),
+                sources: Vec::new(),
+                fetches: Vec::new(),
+                ears: Vec::new(),
+                is_closed: false,
+            },
+        );
+        true
+    }
+
+    pub fn port(&mut self, number: u64) -> Option<&mut Port> {
+        Some(&mut self.peers.get_mut(&number)?.port)
+    }
+
+    pub fn is_closed(&self, number: u64) -> bool {
+        self.peers.get(&number).map_or(true, |peer| peer.is_closed)
+    }
+
+    /// The peer opened a stream, which gets this number here.
+    pub fn accepted(&mut self, number: u64, is_bidi: bool) -> Option<u64> {
+        let peer = self.peers.get_mut(&number)?;
+        let stream = peer.link.as_mut()?.session.accepted(is_bidi);
+        peer.inputs.insert(stream, (Vec::new(), false));
+        Some(stream)
+    }
+
+    /// The bytes came on a stream, and maybe its end.
+    pub fn came(&mut self, number: u64, stream: u64, bytes: &[u8], is_fin: bool) {
+        let Some(peer) = self.peers.get_mut(&number) else { return };
+        if !peer.inputs.contains_key(&stream) {
+            peer.inputs.insert(stream, (Vec::new(), false));
+        }
+        if let Some(input) = peer.inputs.get_mut(&stream) {
+            input.0.extend_from_slice(bytes);
+            input.1 = input.1 || is_fin;
+        }
+        self.digest(number, stream, false);
+    }
+
+    /// Hands a session what waits on a stream.
+    fn digest(&mut self, number: u64, stream: u64, is_resumed: bool) {
+        let Some(peer) = self.peers.get_mut(&number) else { return };
+        let Some(link) = &mut peer.link else { return };
+        // The adapter may have all that came, and even know that nothing follows.
+        let (bytes, is_fin) = peer.inputs.remove(&stream).unwrap_or((Vec::new(), false));
+        let mut rest = bytes.as_slice();
+        if (is_resumed || !rest.is_empty()) && !link.recv(stream, &mut rest, &mut self.hub, &mut peer.port) {
+            peer.inputs.insert(stream, (rest.to_vec(), is_fin));
+            return;
+        }
+        if is_fin {
+            link.fin(stream, &mut self.hub, &mut peer.port);
+        }
+    }
+
+    pub fn was_reset(&mut self, number: u64, stream: u64) {
+        let Some(peer) = self.peers.get_mut(&number) else { return };
+        peer.inputs.remove(&stream);
+        if let Some(link) = &mut peer.link {
+            link.reset(stream, &mut self.hub, &mut peer.port);
+        }
+    }
+
+    /// The peer stopped a stream of ours.
+    pub fn was_stopped(&mut self, number: u64, stream: u64) {
+        let Some(peer) = self.peers.get_mut(&number) else { return };
+        let mut fill = None;
+        'jobs: for job in self.jobs.iter_mut() {
+            if job.peer != number {
+                continue;
+            }
+            match &mut job.task {
+                Task::Live { serve, .. } => {
+                    if serve.stopped(stream, &mut peer.port) {
+                        return;
+                    }
+                }
+                Task::Fetch { bringing: Bringing { is_fill: true, reply, .. }, .. } => {
+                    if reply.as_ref().map_or(false, |reply| reply.stream() == Some(stream)) {
+                        if let Some(reply) = reply.take() {
+                            reply.close(&mut peer.port);
+                        }
+                        fill = Some(job.id);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(id) = fill {
+            return self.finish(number, id, true);
+        }
+        if let Some(link) = &mut peer.link {
+            link.reset(stream, &mut self.hub, &mut peer.port);
+        }
+    }
+
+    pub fn datagram(&mut self, number: u64, bytes: &[u8]) {
+        let Some(peer) = self.peers.get_mut(&number) else { return };
+        if let Some(link) = &mut peer.link {
+            link.datagram(bytes, &mut self.hub, &mut peer.port);
+        }
+    }
+
+    /// The connection is gone.
+    pub fn cut(&mut self, number: u64, code: u64) {
+        let Some(peer) = self.peers.get_mut(&number) else { return };
+        match &mut peer.link {
+            Some(link) => link.session.closed(code),
+            None => self.gone(number),
+        }
+    }
+
+    /// Time passed, so whatever stream was still on its way is lost.
+    pub fn tire(&mut self) {
+        for peer in self.peers.values_mut() {
+            let Some(link) = &mut peer.link else { continue };
+            for id in link.pull.waiting() {
+                link.pull.give_up(id, &mut self.hub, &mut link.session, &mut peer.port);
+            }
+        }
+    }
+
+    /// The session is over: whoever reads for the peer goes first, and only then the route table forgets it.
+    fn gone(&mut self, number: u64) {
+        let Some(peer) = self.peers.get_mut(&number) else { return };
+        if peer.is_closed {
+            return;
+        }
+        peer.is_closed = true;
+        let id = peer.id;
+        let sources = std::mem::take(&mut peer.sources);
+        let fetches = std::mem::take(&mut peer.fetches);
+        let ears = std::mem::take(&mut peer.ears);
+        let mut ids = Vec::new();
+        for job in self.jobs.iter() {
+            if job.peer == number {
+                ids.push(job.id);
+            }
+        }
+        for id in ids {
+            self.end(number, id);
+        }
+        for source in sources {
+            self.hub.closed(source);
+        }
+        for fetch in fetches {
+            self.hub.bring(fetch, Brought::Failed);
+        }
+        for source in ears {
+            self.hub.datagrams_over(source, false);
+        }
+        self.hub.routes.disconnect(id);
+    }
+
+    // ---- Jobs
+
+    fn job(&mut self, peer: u64, id: u64, entry: usize, task: Task) {
+        self.jobs.push_back(Job { peer, id, entry, task });
+    }
+
+    fn attach(&mut self, number: u64, entry: usize, ask: Ask, hint: Option<(u64, u64)>) -> Option<Which> {
+        let peer = self.peers.get(&number)?.id;
+        let (it, routes, mut desk) = self.hub.with(entry)?;
+        match it.bridge.attach(Some(peer), ask, hint, routes, None, &mut desk) {
+            Attached::To(which) => Some(which),
+            Attached::Refused(_) => None,
+        }
+    }
+
+    /// Lets go of what a job holds, and of its permit unless that is only a fill's.
+    fn put_away(&mut self, job: Job) {
+        let Job { peer: number, id, entry, task } = job;
+        let Some(peer) = self.peers.get(&number) else { return };
+        let peer = peer.id;
+        let mut past = None;
+        let which = match task {
+            Task::Live { which, ask, .. } | Task::Status { which, ask, .. } | Task::Native { which, ask, .. } => {
+                Some((which, ask))
+            }
+            Task::Fetch { which, bringing } => {
+                past = bringing.past;
+                which
+            }
+            Task::NativeFetch { past: it } => {
+                past = Some(it);
+                None
+            }
+            Task::NativeEars { .. } => None,
+        };
+        if let Some((it, routes, mut desk)) = self.hub.with(entry) {
+            if let Some((which, ask)) = which {
+                it.bridge.detach(which, Some(peer), ask, routes, &mut desk);
+            }
+            if let Some(past) = past {
+                if let Some(at) = at(&it.waiting.fetches, past) {
+                    let (_, past) = it.waiting.fetches.remove(at);
+                    past.close(&mut it.coalescer, &mut desk);
+                }
+            }
+        }
+        if let Some(past) = past {
+            if let Some(at) = at(&self.held, past) {
+                let (_, group) = self.held.remove(at);
+                group.release(&mut self.hub.slab);
+            }
+        }
+        if !self.jobs.iter().any(|it| it.peer == number && it.id == id) {
+            self.release(number, id);
+        }
+    }
+
+    fn release(&mut self, number: u64, id: u64) {
+        let mut found = None;
+        'permits: for it in 0..self.permits.len() {
+            if self.permits.get(it).map_or(false, |it| it.0 == (number, id)) {
+                found = Some(it);
+                break;
+            }
+        }
+        let Some(it) = found else { return };
+        if it < self.permits.len() {
+            let (_, permit) = self.permits.remove(it);
+            self.hub.routes.end_permit(permit);
+        }
+    }
+
+    /// Takes a job off the list: that of a fill, or the other one of this id.
+    fn finish(&mut self, number: u64, id: u64, is_fill: bool) {
+        let found = self.jobs.iter().position(|job| {
+            job.peer == number && job.id == id && match &job.task {
+                Task::Fetch { bringing, .. } => bringing.is_fill == is_fill,
+                _ => !is_fill,
+            }
+        });
+        if let Some(job) = found.and_then(|it| self.jobs.remove(it)) {
+            self.put_away(job);
+        }
+    }
+
+    /// The request is over, so all that serves it is.
+    fn end(&mut self, number: u64, id: u64) {
+        for _ in 0..self.jobs.len() {
+            let Some(mut job) = self.jobs.pop_front() else { break };
+            if job.peer != number || job.id != id {
+                self.jobs.push_back(job);
+                continue;
+            }
+            if let Some(peer) = self.peers.get_mut(&number) {
+                match &mut job.task {
+                    Task::Live { serve, .. } => serve.close(&mut peer.port),
+                    Task::Fetch { bringing, .. } => {
+                        if let Some(reply) = bringing.reply.take() {
+                            reply.close(&mut peer.port);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.put_away(job);
+        }
+    }
+
+    // ---- What a session of moq-transport wants
+
+    fn wants(&mut self, number: u64) -> bool {
+        let mut is_busy = false;
+        for _ in 0..1000 {
+            let Some(peer) = self.peers.get_mut(&number) else { return is_busy };
+            let Some(link) = &mut peer.link else { return is_busy };
+            if let Some(want) = link.next(&mut self.hub, &mut peer.port) {
+                self.want(number, want);
+                is_busy = true;
+                continue;
+            }
+            let Some(stream) = link.resumed() else { return is_busy };
+            self.digest(number, stream, true);
+            is_busy = true;
+        }
+        is_busy
+    }
+
+    fn refuse(&mut self, number: u64, id: u64, code: u64) {
+        let Some(peer) = self.peers.get_mut(&number) else { return };
+        if let Some(link) = &mut peer.link {
+            link.session.refuse(id, code, &mut peer.port);
+        }
+    }
+
+    fn want(&mut self, number: u64, want: Want) {
+        match want {
+            Want::Judge { number: judged, token } => {
+                let is_good = token.value.as_slice() == GOOD;
+                let Some(peer) = self.peers.get_mut(&number) else { return };
+                if is_good {
+                    self.hub.routes.set_scope(peer.scope, Prefixes::all());
+                }
+                if let Some(link) = &mut peer.link {
+                    link.judged(judged, is_good);
+                }
+            }
+            Want::Track { id, broadcast, permit, name, about, params } => {
+                self.permits.push(((number, id), permit));
+                let Some(entry) = self.hub.enter(broadcast, &name) else {
+                    self.release(number, id);
+                    return self.refuse(number, id, request::EXCESSIVE_LOAD);
+                };
+                if let Err(code) = self.start(number, id, entry, about, params) {
+                    self.release(number, id);
+                    self.refuse(number, id, code);
+                }
+            }
+            Want::Join { id, wanted, params } => {
+                let of = match &wanted {
+                    Wanted::Joining { id, .. } | Wanted::JoiningAt { id, .. } => *id,
+                    _ => return self.refuse(number, id, request::INTERNAL_ERROR),
+                };
+                let sub = self.jobs.iter().find(|job| {
+                    job.peer == number && job.id == of && matches!(&job.task, Task::Live { .. })
+                });
+                let Some(Job { entry, .. }) = sub else {
+                    return self.refuse(number, id, request::INVALID_JOINING_REQUEST_ID);
+                };
+                let bringing =
+                    Bringing { is_fill: false, wanted: Some(wanted), params, plan: None, reply: None, past: None };
+                self.job(number, id, *entry, Task::Fetch { which: None, bringing });
+            }
+            Want::Updated { id, update, params } => self.updated(number, id, update, params),
+            Want::Gone { id } => self.end(number, id),
+            Want::Leaving { uri: _, timeout: _ } => {
+                if let Some(peer) = self.peers.get(&number) {
+                    self.hub.routes.goaway(peer.id);
+                }
+            }
+            Want::Closed(_) => self.gone(number),
+        }
+    }
+
+    fn start(&mut self, number: u64, id: u64, entry: usize, about: About, params: Params) -> Result<(), u64> {
+        let version = match self.peers.get(&number) {
+            Some(Peer { link: Some(link), .. }) => link.session.version(),
+            _ => return Err(request::INTERNAL_ERROR),
+        };
+        let ask = asks(&params);
+        let task = match about {
+            About::Subscribe => {
+                let serve = Serve::new(id, version, params)?;
+                let Some(which) = self.attach(number, entry, ask, None) else { return Err(request::DOES_NOT_EXIST) };
+                Task::Live { which, ask, serve, ears: None, is_filled: false }
+            }
+            About::Status => {
+                let Some(which) = self.attach(number, entry, ask, None) else { return Err(request::DOES_NOT_EXIST) };
+                Task::Status { which, ask, params }
+            }
+            About::Fetch(wanted) => {
+                let which = if is_open_ended(&wanted, &params) {
+                    let Some(which) = self.attach(number, entry, ask, None) else {
+                        return Err(request::DOES_NOT_EXIST);
+                    };
+                    Some((which, ask))
+                } else {
+                    None
+                };
+                let bringing =
+                    Bringing { is_fill: false, wanted: Some(wanted), params, plan: None, reply: None, past: None };
+                Task::Fetch { which, bringing }
+            }
+        };
+        self.job(number, id, entry, task);
+        Ok(())
+    }
+
+    fn updated(&mut self, number: u64, id: u64, update: u64, params: Params) {
+        let Some(peer) = self.peers.get_mut(&number) else { return };
+        let Some(link) = &mut peer.link else { return };
+        let mut filled = None;
+        let mut has_failed = false;
+        'jobs: for job in self.jobs.iter_mut() {
+            if job.peer != number || job.id != id {
+                continue;
+            }
+            match &mut job.task {
+                Task::Live { which, ask, serve, .. } => {
+                    let Some((it, _, _)) = self.hub.with(job.entry) else { return };
+                    let is_timed = it.facts.as_ref().map_or(false, |facts| facts.timescale > 0);
+                    let Some(line) = it.bridge.line(*which) else { return };
+                    let result = match serve.update(&params, line, &mut peer.port) {
+                        Ok(cut) => match fill(&params, cut, is_timed) {
+                            Ok(plan) => {
+                                filled = plan.map(|plan| (job.entry, plan));
+                                Ok(cut.map(|cut| cut.location))
+                            }
+                            Err(code) => Err(code),
+                        },
+                        Err(code) => Err(code),
+                    };
+                    has_failed = result.is_err();
+                    if filled.is_some() {
+                        serve.filled();
+                    }
+                    let now = asks(serve.params());
+                    it.bridge.update(*which, *ask, now);
+                    *ask = now;
+                    link.session.updated(id, result, &mut peer.port);
+                    break;
+                }
+                Task::Fetch { bringing, .. } if !bringing.is_fill => {
+                    if let (Some(reply), Some(priority)) = (&mut bringing.reply, params.priority) {
+                        reply.update(priority, &mut peer.port);
+                    }
+                    link.session.updated(id, Ok(None), &mut peer.port);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if has_failed {
+            return self.end(number, id);
+        }
+        if let Some((entry, plan)) = filled {
+            let bringing = Bringing { is_fill: true, wanted: None, params, plan: Some(plan), reply: None, past: None };
+            self.job(number, update, entry, Task::Fetch { which: None, bringing });
+        }
+    }
+
+    // ---- What tracks want of peers
+
+    fn send(&mut self, errand: Errand) {
+        match errand {
+            Errand::Subscribe { number, peer, start, ask } => {
+                let Some(name) = self.track(number) else { return };
+                let Some(peer) = self.by_id(peer) else { return self.hub.closed(number) };
+                let Some(peer) = self.peers.get_mut(&peer) else { return };
+                let Some(link) = &mut peer.link else {
+                    peer.sources.push(number);
+                    let (path, identity, name) = name;
+                    return peer.say(Say::Subscribe { number, path, identity, name, start, ask });
+                };
+                let track = link.track(&name.0, &name.2, &self.hub.routes);
+                let is_asked = match track {
+                    Some(track) => {
+                        link.pull.subscribe(number, track, start, ask, &mut self.hub, &mut link.session, &mut peer.port)
+                    }
+                    None => false,
+                };
+                if !is_asked {
+                    self.hub.failed(number);
+                }
+            }
+            Errand::Update { number, ask } => {
+                'peers: for peer in self.peers.values_mut() {
+                    if let Some(link) = &mut peer.link {
+                        link.pull.update(number, ask, &mut link.session, &mut peer.port);
+                    } else if peer.sources.contains(&number) {
+                        peer.say(Say::Update { number, ask });
+                    }
+                }
+            }
+            Errand::Unsubscribe { number } => {
+                'peers: for peer in self.peers.values_mut() {
+                    if let Some(link) = &mut peer.link {
+                        link.pull.unsubscribe(number, &mut self.hub, &mut link.session, &mut peer.port);
+                    } else if peer.sources.contains(&number) {
+                        peer.sources.retain(|it| *it != number);
+                        peer.say(Say::Unsubscribe { number });
+                    }
+                }
+            }
+            Errand::Detach { entry, peer } => {
+                let mut gone = Vec::new();
+                for (number, it) in self.peers.iter() {
+                    if it.id.0 == peer {
+                        for job in self.jobs.iter() {
+                            if job.peer == *number && job.entry == entry {
+                                gone.push((*number, job.id));
+                            }
+                        }
+                    }
+                }
+                for (number, id) in gone {
+                    self.end(number, id);
+                    let Some(peer) = self.peers.get_mut(&number) else { continue };
+                    match &mut peer.link {
+                        Some(link) => link.end(id, &mut peer.port),
+                        None => peer.say(Say::Failed { number: id }),
+                    }
+                }
+            }
+            Errand::Fetch { number, peer, span, is_probe, priority } => {
+                let Some(name) = self.track(number) else { return };
+                let Some(peer) = self.by_id(peer) else { return self.hub.bring(number, Brought::Failed) };
+                let Some(peer) = self.peers.get_mut(&peer) else { return };
+                let Some(link) = &mut peer.link else {
+                    peer.fetches.push(number);
+                    let (path, identity, name) = name;
+                    return peer.say(Say::Fetch { number, path, identity, name, span, is_probe, priority });
+                };
+                match link.track(&name.0, &name.2, &self.hub.routes) {
+                    Some(track) => link.pull.fetch(
+                        number,
+                        track,
+                        span,
+                        is_probe,
+                        priority,
+                        &mut self.hub,
+                        &mut link.session,
+                        &mut peer.port,
+                    ),
+                    None => self.hub.bring(number, Brought::Failed),
+                }
+            }
+            Errand::UpdateFetch { number, priority } => {
+                'peers: for peer in self.peers.values_mut() {
+                    if let Some(link) = &mut peer.link {
+                        link.pull.update_fetch(number, priority, &mut link.session, &mut peer.port);
+                    }
+                }
+            }
+            Errand::CancelFetch { number } => {
+                'peers: for peer in self.peers.values_mut() {
+                    if let Some(link) = &mut peer.link {
+                        link.pull.cancel_fetch(number, &mut self.hub, &mut link.session, &mut peer.port);
+                    } else if peer.fetches.contains(&number) {
+                        peer.fetches.retain(|it| *it != number);
+                        peer.say(Say::CancelFetch { number });
+                    }
+                }
+            }
+            Errand::Listen { number, peer } => {
+                let Some(name) = self.track(number) else { return };
+                let Some(peer) = self.by_id(peer) else { return self.hub.datagrams_over(number, false) };
+                let Some(peer) = self.peers.get_mut(&peer) else { return };
+                let Some(link) = &mut peer.link else {
+                    peer.ears.push(number);
+                    let (path, identity, name) = name;
+                    return peer.say(Say::Listen { number, path, identity, name });
+                };
+                let is_asked = match link.track(&name.0, &name.2, &self.hub.routes) {
+                    Some(track) => {
+                        link.pull.datagrams(number, track, 0, &mut self.hub, &mut link.session, &mut peer.port)
+                    }
+                    None => false,
+                };
+                if !is_asked {
+                    self.hub.datagrams_over(number, false);
+                }
+            }
+        }
+    }
+
+    fn track(&self, number: u64) -> Option<(Path, Identity, String)> {
+        let entry = self.hub.entries.get((number >> 32) as usize)?;
+        Some((entry.path.clone(), entry.identity.clone(), entry.name.clone()))
+    }
+
+    fn by_id(&self, id: u64) -> Option<u64> {
+        for (number, peer) in self.peers.iter() {
+            if peer.id.0 == id && !peer.is_closed {
+                return Some(*number);
+            }
+        }
+        None
+    }
+
+    // ---- Native sessions
+
+    pub fn say(&mut self, number: u64) -> Option<Say> {
+        self.peers.get_mut(&number)?.says.pop_front()
+    }
+
+    pub fn hear(&mut self, number: u64, say: Say) {
+        if self.is_closed(number) {
+            return;
+        }
+        match say {
+            Say::Route(msg) => {
+                let Some(peer) = self.peers.get(&number) else { return };
+                let mut msgs = Vec::new();
+                msgs.push(msg);
+                let _ = self.hub.routes.recv(peer.id, msgs);
+            }
+            Say::Subscribe { number: id, path, identity, name, start, ask } => {
+                let hint = match start {
+                    Start::Latest => None,
+                    Start::Position { group, frame } => Some((group, frame)),
+                };
+                if let Some(entry) = self.hub.enter_as(&path, identity, &name) {
+                    if let Some(which) = self.attach(number, entry, ask, hint) {
+                        let server = Server::new(start);
+                        return self.job(number, id, entry, Task::Native { which, ask, server });
+                    }
+                }
+                if let Some(peer) = self.peers.get_mut(&number) {
+                    peer.say(Say::Failed { number: id });
+                }
+            }
+            Say::Update { number: id, ask: now } => {
+                'jobs: for job in self.jobs.iter_mut() {
+                    if job.peer != number || job.id != id {
+                        continue;
+                    }
+                    if let Task::Native { which, ask, .. } = &mut job.task {
+                        if let Some((it, _, _)) = self.hub.with(job.entry) {
+                            it.bridge.update(*which, *ask, now);
+                            *ask = now;
+                        }
+                    }
+                }
+            }
+            Say::Unsubscribe { number: id } | Say::CancelFetch { number: id } | Say::Unlisten { number: id } => {
+                self.end(number, id);
+            }
+            Say::Opened { number, facts, live_key, has_ended } => {
+                let info = Info { compression: Compression::None, ext: self.hub.ext(&facts) };
+                let opening =
+                    Opening { info, live_key, has_ended, timescale: facts.timescale, max_age: facts.max_age };
+                self.hub.opened(number, &facts, opening);
+            }
+            Say::Failed { number: source } => {
+                self.forget(number, source);
+                self.hub.failed(source);
+            }
+            Say::Open { number, id, first } => {
+                self.hub.open(number, id, first);
+            }
+            Say::Frame { number, key, frame } => {
+                if let Some(frame) = frame.frame(&mut self.hub.slab) {
+                    self.hub.frame(number, key, frame);
+                }
+            }
+            Say::End { number, key, finish } => self.hub.end(number, key, finish),
+            Say::Skip { number, id } => self.hub.skip(number, id),
+            Say::Drop { number, dropped } => self.hub.drop_groups(number, dropped),
+            Say::Finish { number: source, end } => {
+                self.forget(number, source);
+                self.hub.finish(source, end);
+            }
+            Say::Fetch { number: id, path, identity, name, span, is_probe: _, priority } => {
+                let Some(entry) = self.hub.enter_as(&path, identity, &name) else { return };
+                let past = self.hub.count();
+                if let Some(it) = self.hub.entries.get_mut(entry) {
+                    it.waiting.fetches.push((past, Past::serve(past, span, priority)));
+                }
+                self.job(number, id, entry, Task::NativeFetch { past });
+            }
+            Say::Bring { number: fetch, brought } => {
+                let Some(peer) = self.peers.get_mut(&number) else { return };
+                if !peer.fetches.contains(&fetch) {
+                    return;
+                }
+                if brought == Brought::End || brought == Brought::Failed {
+                    peer.fetches.retain(|it| *it != fetch);
+                }
+                self.hub.bring(fetch, brought);
+            }
+            Say::Listen { number: id, path, identity, name } => {
+                let Some(entry) = self.hub.enter_as(&path, identity, &name) else { return };
+                self.job(number, id, entry, Task::NativeEars { reader: None });
+            }
+            Say::Listened { number, facts } => {
+                let ext = self.hub.ext(&facts);
+                self.hub.datagrams_opened(number, &facts, ext);
+            }
+            Say::Datagram { number, datagram } => {
+                let datagram = datagram.datagram(&mut self.hub.slab);
+                self.hub.datagram(number, datagram);
+            }
+            Say::Silent { number: source, has_ended } => {
+                if let Some(peer) = self.peers.get_mut(&number) {
+                    peer.ears.retain(|it| *it != source);
+                }
+                self.hub.datagrams_over(source, has_ended);
+            }
+        }
+    }
+
+    fn forget(&mut self, number: u64, source: u64) {
+        if let Some(peer) = self.peers.get_mut(&number) {
+            peer.sources.retain(|it| *it != source);
+        }
+    }
+
+    // ---- Readers here
+
+    pub fn read(&mut self, reader: u64, path: Path, name: String, want: Option<Subscription>) {
+        self.got.insert(reader, Vec::new());
+        self.early.push(Early { reader, path, name, want });
+    }
+
+    /// Whether a reader got its broadcast.
+    fn admit(&mut self) -> bool {
+        let mut is_busy = false;
+        for Early { reader, path, name, want } in std::mem::take(&mut self.early) {
+            let entry = match self.hub.find(&path) {
+                Some(identity) => self.hub.enter_as(&path, identity, &name),
+                None => None,
+            };
+            let Some(entry) = entry else {
+                self.early.push(Early { reader, path, name, want });
+                continue;
+            };
+            is_busy = true;
+            let Some(want) = want else {
+                self.ears.insert(reader, (entry, None));
+                continue;
+            };
+            let ask = Ask { priority: want.priority, max_delay: want.max_delay };
+            if let Some((entry, routes, mut desk)) = self.hub.with(entry) {
+                entry.waiting.readers.push((reader, TrackReader::new(reader, want)));
+                entry.bridge.attach(None, ask, None, routes, None, &mut desk);
+            }
+            self.views.insert(reader, View { entry, ask, cursors: VecDeque::new(), is_over: false });
+        }
+        is_busy
+    }
+
+    /// Lists the tracks that a peer has of a broadcast.
+    pub fn list(&mut self, number: u64, list: u64, path: Path) -> bool {
+        let Some(peer) = self.peers.get_mut(&number) else { return false };
+        let Some(link) = &mut peer.link else { return false };
+        let Some(track) = link.track(&path, "", &self.hub.routes) else { return false };
+        self.hub.lists.insert(list, Listed { tracks: BTreeMap::new(), has_failed: false });
+        link.pull.list(list, track.namespace, &mut self.hub, &mut link.session, &mut peer.port)
+    }
+
+    pub fn unlist(&mut self, number: u64, list: u64) {
+        self.hub.lists.remove(&list);
+        let Some(peer) = self.peers.get_mut(&number) else { return };
+        if let Some(link) = &mut peer.link {
+            link.pull.unlist(list, &mut self.hub, &mut link.session, &mut peer.port);
+        }
+    }
+
+    pub fn stop(&mut self, reader: u64) {
+        self.early.retain(|it| it.reader != reader);
+        self.ears.remove(&reader);
+        let Some(View { entry, ask, .. }) = self.views.remove(&reader) else { return };
+        let Some((it, routes, mut desk)) = self.hub.with(entry) else { return };
+        if let Some(at) = at(&it.waiting.readers, reader) {
+            let (_, reader) = it.waiting.readers.remove(at);
+            reader.close(&mut it.coalescer, &mut desk);
+        }
+        it.bridge.detach(Which::Primary, None, ask, routes, &mut desk);
+    }
+
+    /// Lets go of a track that nobody reads.
+    pub fn quit(&mut self, path: &Path, name: &str) -> bool {
+        let Some(errands) = self.hub.quit(path, name) else { return false };
+        for errand in errands {
+            self.send(errand);
+        }
+        true
+    }
+
+    /// What a reader got since this was last taken.
+    pub fn got(&mut self, reader: u64) -> Vec<Got> {
+        match self.got.get_mut(&reader) {
+            Some(got) => std::mem::take(got),
+            None => Vec::new(),
+        }
+    }
+
+    fn poll_readers(&mut self) -> bool {
+        let mut is_busy = false;
+        'views: for (reader, view) in self.views.iter_mut() {
+            let (Some(got), Some((it, _, mut desk))) = (self.got.get_mut(reader), self.hub.with(view.entry)) else {
+                continue;
+            };
+            for _ in 0..1000 {
+                let Some(line) = it.bridge.line_mut(Which::Primary) else { break };
+                let mut has_more = false;
+                if let Some(track) = line.track() {
+                    'cursors: for _ in 0..view.cursors.len() {
+                        let Some(mut cursor) = view.cursors.pop_front() else { break };
+                        let key = cursor.key();
+                        match track.next_frame(&mut cursor, desk.now, view.ask.max_delay) {
+                            Step::Frame { index, frame } => {
+                                got.push(Got::Frame { key, index, frame: Piece::of(frame, desk.slab) });
+                                view.cursors.push_back(cursor);
+                                has_more = true;
+                            }
+                            Step::Pending => view.cursors.push_back(cursor),
+                            Step::End(end) => got.push(Got::End { key, state: state(end) }),
+                            Step::Skipped | Step::Evicted { .. } | Step::Stale => got.push(Got::Lost { key }),
+                        }
+                    }
+                }
+                let Some(waiting) = at(&it.waiting.readers, *reader) else { break };
+                if !view.is_over {
+                    let Some((_, reader)) = it.waiting.readers.get_mut(waiting) else { break };
+                    match reader.poll(line, &mut it.coalescer, &mut desk) {
+                        Item::Group(group) => {
+                            let Whole { key, prev, state, frames } = Whole::of(&group, desk.slab);
+                            group.release(desk.slab);
+                            got.push(Got::Open { key, prev, first: 0 });
+                            let mut index: u64 = 0;
+                            for frame in frames {
+                                got.push(Got::Frame { key, index, frame });
+                                index = index.saturating_add(1);
+                            }
+                            got.push(Got::End { key, state });
+                            has_more = true;
+                        }
+                        Item::Live { id, frame } => {
+                            got.push(Got::Open { key: id.key(), prev: cached(id.prev()), first: frame });
+                            view.cursors.push_back(Cursor::new(id.key(), frame));
+                            has_more = true;
+                        }
+                        Item::Skipped(id) => {
+                            got.push(Got::Skipped { key: id.key() });
+                            has_more = true;
+                        }
+                        Item::Dropped { start, end } => {
+                            got.push(Got::Dropped { start, end });
+                            has_more = true;
+                        }
+                        Item::End => {
+                            if view.cursors.is_empty() {
+                                got.push(Got::Finished);
+                                view.is_over = true;
+                            }
+                        }
+                        Item::Failed => {
+                            if view.cursors.is_empty() {
+                                got.push(Got::Failed);
+                                view.is_over = true;
+                            }
+                        }
+                        Item::Pending => {}
+                        Item::Again => has_more = true,
+                    }
+                }
+                if !has_more {
+                    break;
+                }
+                is_busy = true;
+            }
+        }
+        is_busy
+    }
+
+    fn poll_ears(&mut self) -> bool {
+        let mut is_busy = false;
+        let mut errands = Vec::new();
+        'ears: for (reader, (entry, listener)) in self.ears.iter_mut() {
+            if let Some(errand) = self.hub.listen(*entry) {
+                errands.push(errand);
+            }
+            let (Some(got), Some((it, _, desk))) = (self.got.get_mut(reader), self.hub.with(*entry)) else { continue };
+            let Some(datagrams) = &it.datagrams else { continue };
+            if listener.is_none() {
+                *listener = Some(datagrams.reader(None));
+                is_busy = true;
+            }
+            let Some(listener) = listener else { continue };
+            for _ in 0..1000 {
+                match datagrams.poll(listener, desk.now) {
+                    Heard::Got { datagram, .. } => got.push(Got::Datagram(Piece::heard(datagram, desk.slab))),
+                    Heard::Lost(_) => {}
+                    Heard::Pending => break,
+                    Heard::End => {
+                        if got.last() != Some(&Got::Finished) {
+                            got.push(Got::Finished);
+                        }
+                        break;
+                    }
+                    Heard::Closed => {
+                        if got.last() != Some(&Got::Failed) {
+                            got.push(Got::Failed);
+                        }
+                        break;
+                    }
+                }
+                is_busy = true;
+            }
+        }
+        for errand in errands {
+            is_busy = true;
+            self.send(errand);
+        }
+        is_busy
+    }
+
+    // ---- All of it
+
+    /// Does what there is to do. False if that was nothing.
+    pub fn step(&mut self) -> bool {
+        let mut is_busy = false;
+        let mut numbers = Vec::new();
+        for number in self.peers.keys() {
+            numbers.push(*number);
+        }
+        for number in numbers {
+            is_busy = self.wants(number) || is_busy;
+            let Some(peer) = self.peers.get_mut(&number) else { continue };
+            if peer.link.is_none() && !peer.is_closed {
+                for _ in 0..1000 {
+                    let Some(msg) = self.hub.routes.wire(peer.id) else { break };
+                    peer.say(Say::Route(msg));
+                    is_busy = true;
+                }
+            }
+        }
+        for _ in 0..1000 {
+            let Some(event) = self.hub.routes.event() else { break };
+            is_busy = true;
+            self.event(event);
+        }
+        for at in 0..self.hub.entries.len() {
+            for _ in 0..1000 {
+                let Some(errand) = self.hub.errand(at) else { break };
+                self.send(errand);
+                is_busy = true;
+            }
+        }
+        for _ in 0..self.jobs.len() {
+            let Some(job) = self.jobs.pop_front() else { break };
+            is_busy = self.work(job) || is_busy;
+        }
+        is_busy = self.admit() || is_busy;
+        is_busy = self.poll_readers() || is_busy;
+        is_busy = self.poll_ears() || is_busy;
+        self.hub.settle();
+        is_busy
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Woken(ticket) => {
+                for at in 0..self.hub.entries.len() {
+                    if let Some((it, routes, mut desk)) = self.hub.with(at) {
+                        if it.bridge.woken(ticket, routes, None, &mut desk) {
+                            return;
+                        }
+                    }
+                }
+            }
+            Event::Revoked(permit) => {
+                let mut found = None;
+                'permits: for ((number, id), it) in self.permits.iter() {
+                    if it.id() == permit {
+                        found = Some((*number, *id));
+                    }
+                }
+                let Some((number, id)) = found else { return };
+                self.end(number, id);
+                self.release(number, id);
+                if let Some(peer) = self.peers.get_mut(&number) {
+                    if let Some(link) = &mut peer.link {
+                        link.end(id, &mut peer.port);
+                    }
+                }
+            }
+            Event::RouteEnded(_) | Event::Close(_) => {}
+        }
+    }
+
+    /// Goes on with a job, and keeps it if there may be more to do. False if there was nothing for now.
+    fn work(&mut self, job: Job) -> bool {
+        let mut job = job;
+        let mut is_busy = false;
+        for _ in 0..1000 {
+            match self.advance(&mut job) {
+                Served::Again => is_busy = true,
+                Served::Pending => {
+                    self.jobs.push_back(job);
+                    return is_busy;
+                }
+                Served::Over => {
+                    self.put_away(job);
+                    return true;
+                }
+            }
+        }
+        self.jobs.push_back(job);
+        true
+    }
+
+    fn advance(&mut self, job: &mut Job) -> Served {
+        let Job { peer: number, id, entry, task } = job;
+        let (number, id, entry) = (*number, *id, *entry);
+        if let Task::Live { .. } | Task::NativeEars { .. } = task {
+            if let Some(errand) = self.hub.listen(entry) {
+                self.send(errand);
+                return Served::Again;
+            }
+        }
+        let Some(peer) = self.peers.get_mut(&number) else { return Served::Over };
+        if peer.is_closed {
+            return Served::Over;
+        }
+        let Some((it, _, mut desk)) = self.hub.with(entry) else { return Served::Over };
+        let is_timed = it.facts.as_ref().map_or(false, |facts| facts.timescale > 0);
+        match task {
+            Task::Live { which, serve, ears, is_filled, .. } => {
+                let (Some(link), Some(line)) = (&mut peer.link, it.bridge.line(*which)) else { return Served::Over };
+                let facts = it.facts.clone().unwrap_or(Facts::default());
+                let mut result = Served::Pending;
+                let is_mute = !serve.is_answered() && line.status() == Status::Failed;
+                if is_mute && it.ears != Ears::Failed {
+                    // It has no groups, so it may have datagrams.
+                    if ears.is_none() {
+                        let Some(datagrams) = &it.datagrams else { return Served::Pending };
+                        let accepted =
+                            Datagrams::accept(id, serve.params(), datagrams, &facts, &mut link.session, &mut peer.port);
+                        if accepted.is_none() {
+                            return Served::Over;
+                        }
+                        *ears = accepted;
+                        return Served::Again;
+                    }
+                } else {
+                    result =
+                        serve.next(line, &facts, desk.slab, desk.now, &mut link.session, &mut peer.port);
+                    if result == Served::Over {
+                        return result;
+                    }
+                    if let (true, None, Some(datagrams)) = (serve.is_answered(), &ears, &it.datagrams) {
+                        *ears = Some(Datagrams::beside(id, datagrams, &facts, link.session.version()));
+                    }
+                }
+                if let (Some(ears), Some(datagrams)) = (ears, &it.datagrams) {
+                    match ears.next(datagrams, desk.slab, desk.now, &mut link.session, &mut peer.port) {
+                        Served::Over if is_mute => return Served::Over,
+                        Served::Again => result = Served::Again,
+                        _ => {}
+                    }
+                }
+                if serve.is_answered() && !std::mem::replace(is_filled, true) {
+                    if let Ok(Some(plan)) = fill(serve.params(), serve.cut(), is_timed) {
+                        serve.filled();
+                        let params = serve.params().clone();
+                        let bringing =
+                            Bringing { is_fill: true, wanted: None, params, plan: Some(plan), reply: None, past: None };
+                        self.job(number, id, entry, Task::Fetch { which: None, bringing });
+                        return Served::Again;
+                    }
+                }
+                result
+            }
+            Task::Status { which, params, .. } => {
+                let (Some(link), Some(line)) = (&mut peer.link, it.bridge.line(*which)) else { return Served::Over };
+                let largest = match edge(line, is_timed) {
+                    Edge::Unknown if line.status() == Status::Failed => {
+                        link.session.refuse(id, request::DOES_NOT_EXIST, &mut peer.port);
+                        return Served::Over;
+                    }
+                    Edge::Unknown if !line.has_ended() => return Served::Pending,
+                    Edge::At(cut) => Some(cut.location),
+                    _ => None,
+                };
+                let facts = it.facts.clone().unwrap_or(Facts::default());
+                status(id, params, largest, &facts, &mut link.session, &mut peer.port);
+                Served::Over
+            }
+            Task::Fetch { which, bringing } => self.bring(number, id, entry, *which, bringing),
+            Task::Native { which, server, .. } => {
+                let Some(line) = it.bridge.line(*which) else { return Served::Over };
+                match server.next(id, line, &it.facts, (desk.slab, desk.now)) {
+                    Told::Say(say) => {
+                        peer.say(say);
+                        Served::Again
+                    }
+                    Told::Last(say) => {
+                        peer.say(say);
+                        Served::Over
+                    }
+                    Told::Again => Served::Again,
+                    Told::Pending => Served::Pending,
+                }
+            }
+            Task::NativeFetch { past } => {
+                let live = match it.bridge.line(Which::Primary) {
+                    Some(line) if line.status() == Status::Fine => track_reader::edge(line),
+                    _ => None,
+                };
+                let Some(at) = at(&it.waiting.fetches, *past) else { return Served::Over };
+                let Some((_, past)) = it.waiting.fetches.get_mut(at) else { return Served::Over };
+                let step = past.poll(live, &mut it.coalescer, &mut desk);
+                let brought = match step {
+                    Read::Span { start, end } => {
+                        if let Some(facts) = &it.facts {
+                            peer.say(Say::Bring { number: id, brought: Brought::Facts(facts.clone()) });
+                        }
+                        Brought::Resolved { start: if start < end { Some(start) } else { None }, end: Some(end) }
+                    }
+                    Read::Group(group) => {
+                        let whole = Whole::of(&group, desk.slab);
+                        group.release(desk.slab);
+                        Brought::Group(whole)
+                    }
+                    Read::Skipped { start, end } => Brought::Skipped { from: start, to: end },
+                    Read::Dropped { start, end } => Brought::Gone { from: start, to: end },
+                    Read::Refused { start: _, end: _ } => {
+                        peer.say(Say::Bring { number: id, brought: Brought::Failed });
+                        return Served::Over;
+                    }
+                    Read::Waiting => return Served::Pending,
+                    Read::Again => return Served::Again,
+                    Read::Done => {
+                        peer.say(Say::Bring { number: id, brought: Brought::End });
+                        return Served::Over;
+                    }
+                };
+                peer.say(Say::Bring { number: id, brought });
+                Served::Again
+            }
+            Task::NativeEars { reader } => {
+                if it.ears == Ears::Failed {
+                    peer.say(Say::Silent { number: id, has_ended: false });
+                    return Served::Over;
+                }
+                let (Some(datagrams), Some(facts)) = (&it.datagrams, &it.facts) else { return Served::Pending };
+                let Some(reader) = reader else {
+                    *reader = Some(datagrams.reader(None));
+                    peer.say(Say::Listened { number: id, facts: facts.clone() });
+                    return Served::Again;
+                };
+                match datagrams.poll(reader, desk.now) {
+                    Heard::Got { datagram, .. } => {
+                        peer.say(Say::Datagram { number: id, datagram: Piece::heard(datagram, desk.slab) });
+                        Served::Again
+                    }
+                    Heard::Lost(_) => Served::Again,
+                    Heard::Pending => Served::Pending,
+                    Heard::End => {
+                        peer.say(Say::Silent { number: id, has_ended: true });
+                        Served::Over
+                    }
+                    Heard::Closed => {
+                        peer.say(Say::Silent { number: id, has_ended: false });
+                        Served::Over
+                    }
+                }
+            }
+        }
+    }
+
+    /// Goes on with a FETCH or a fill.
+    fn bring(
+        &mut self,
+        number: u64,
+        id: u64,
+        entry: usize,
+        which: Option<(Which, Ask)>,
+        bringing: &mut Bringing,
+    ) -> Served {
+        let past_number = self.hub.count();
+        let mut newest = None;
+        if let Some(Wanted::Joining { id: of, .. } | Wanted::JoiningAt { id: of, .. }) = &bringing.wanted {
+            let of = *of;
+            for job in self.jobs.iter() {
+                if job.peer == number && job.id == of {
+                    if let Task::Live { serve, .. } = &job.task {
+                        if !serve.is_answered() {
+                            return Served::Pending;
+                        }
+                        newest = serve.cut();
+                    }
+                }
+            }
+        }
+        let Some(peer) = self.peers.get_mut(&number) else { return Served::Over };
+        let Some(link) = &mut peer.link else { return Served::Over };
+        let Some((it, _, mut desk)) = self.hub.with(entry) else { return Served::Over };
+        let is_timed = it.facts.as_ref().map_or(false, |facts| facts.timescale > 0);
+        let Some(line) = it.bridge.line(which.map_or(Which::Primary, |it| it.0)) else { return Served::Over };
+        let Some(plan) = bringing.plan else {
+            let Some(wanted) = &bringing.wanted else { return Served::Over };
+            if newest.is_none() {
+                match edge(line, is_timed) {
+                    Edge::At(cut) => newest = Some(cut),
+                    Edge::Unknown if which.is_some() && line.status() == Status::Fine && !line.has_ended() => {
+                        return Served::Pending;
+                    }
+                    _ => {}
+                }
+            }
+            match plan(wanted, &bringing.params, newest, is_timed) {
+                Ok(plan) => bringing.plan = Some(plan),
+                Err(code) => {
+                    link.session.refuse(id, code, &mut peer.port);
+                    return Served::Over;
+                }
+            }
+            return Served::Again;
+        };
+        let facts = it.facts.clone();
+        if bringing.reply.is_none() {
+            if let (Some(span), None) = (plan.span, bringing.past) {
+                bringing.past = Some(past_number);
+                let priority = asks(&bringing.params).priority;
+                it.waiting.fetches.push((past_number, Past::serve(past_number, span, priority)));
+                return Served::Again;
+            }
+            let mut plan = plan;
+            if let Some(past) = bringing.past {
+                let Some(at) = at(&it.waiting.fetches, past) else { return Served::Over };
+                let Some((_, past)) = it.waiting.fetches.get_mut(at) else { return Served::Over };
+                let live = if line.status() == Status::Fine { track_reader::edge(line) } else { None };
+                match past.poll(live, &mut it.coalescer, &mut desk) {
+                    Read::Span { start, end } => {
+                        if start < end {
+                            let span = Span { from: From::Key(start), end: Until::Before(end), order: Order::Ascending };
+                            plan.span = Some(span);
+                        } else if plan.head.is_none() {
+                            let reply = Reply::new(id, bringing.is_fill, &bringing.params, &Facts::default(), link.session.version());
+                            reply.fail(request::INVALID_RANGE, &mut link.session, &mut peer.port);
+                            return Served::Over;
+                        }
+                    }
+                    Read::Waiting => return Served::Pending,
+                    Read::Again => return Served::Again,
+                    Read::Group(group) => {
+                        // It never comes before the span.
+                        group.release(desk.slab);
+                        return Served::Over;
+                    }
+                    Read::Skipped { start: _, end: _ }
+                    | Read::Dropped { start: _, end: _ }
+                    | Read::Refused { start: _, end: _ }
+                    | Read::Done => {
+                        let reply = Reply::new(id, bringing.is_fill, &bringing.params, &Facts::default(), link.session.version());
+                        reply.fail(request::DOES_NOT_EXIST, &mut link.session, &mut peer.port);
+                        return Served::Over;
+                    }
+                }
+            }
+            let facts = facts.unwrap_or(Facts::default());
+            let mut reply = Reply::new(id, bringing.is_fill, &bringing.params, &facts, link.session.version());
+            if !reply.begin(plan, &bringing.params, false, &mut link.session, &mut peer.port) {
+                return Served::Over;
+            }
+            bringing.reply = Some(reply);
+            return Served::Again;
+        }
+        let Some(reply) = &mut bringing.reply else { return Served::Over };
+        if reply.is_full(&peer.port) {
+            return Served::Pending;
+        }
+        if let Some(past) = bringing.past {
+            if let Some(held) = at(&self.held, past) {
+                let sent: Result<bool, moq_coding::coding::EncodeError> = match self.held.get(held) {
+                    Some((_, group)) => reply.group(group, desk.slab, &mut peer.port),
+                    None => Ok(true),
+                };
+                if sent == Ok(false) {
+                    return Served::Pending;
+                }
+                if held < self.held.len() {
+                    let (_, group) = self.held.remove(held);
+                    group.release(desk.slab);
+                }
+                if sent.is_ok() {
+                    return Served::Again;
+                }
+                if let Some(reply) = bringing.reply.take() {
+                    reply.fail(request::INTERNAL_ERROR, &mut link.session, &mut peer.port);
+                }
+                return Served::Over;
+            }
+            let Some(waiting) = at(&it.waiting.fetches, past) else { return Served::Over };
+            let live = if line.status() == Status::Fine { track_reader::edge(line) } else { None };
+            let step = match it.waiting.fetches.get_mut(waiting) {
+                Some((_, it_)) => it_.poll(live, &mut it.coalescer, &mut desk),
+                None => return Served::Over,
+            };
+            match step {
+                Read::Group(group) => self.held.push((past, group)),
+                Read::Span { start: _, end: _ } | Read::Again => {}
+                Read::Skipped { start, end } => reply.absent(start, end, true),
+                Read::Dropped { start, end } => reply.absent(start, end, false),
+                Read::Refused { start, end } => reply.absent(start, end, false),
+                Read::Waiting => return Served::Pending,
+                Read::Done => {
+                    if waiting < it.waiting.fetches.len() {
+                        let (_, past) = it.waiting.fetches.remove(waiting);
+                        past.close(&mut it.coalescer, &mut desk);
+                    }
+                    bringing.past = None;
+                }
+            }
+            return Served::Again;
+        }
+        let mut result = Ok(true);
+        if let Some(cut) = plan.head {
+            result = match line.track() {
+                Some(track) => {
+                    let id = match track.next_group(&mut Reader::new(cut.key, None), desk.now) {
+                        Next::Group(id) if id.key() == cut.key => Some(id),
+                        _ => None,
+                    };
+                    reply.head(cut, id, track, desk.slab, &mut peer.port)
+                }
+                None => Err(moq_coding::coding::EncodeError::InvalidState),
+            };
+        }
+        match result {
+            Ok(false) => return Served::Pending,
+            Ok(true) => {
+                if let Some(reply) = bringing.reply.take() {
+                    reply.finish(&mut link.session, &mut peer.port);
+                }
+            }
+            Err(_) => {
+                if let Some(reply) = bringing.reply.take() {
+                    reply.fail(request::INTERNAL_ERROR, &mut link.session, &mut peer.port);
+                }
+            }
+        }
+        Served::Over
+    }
+}

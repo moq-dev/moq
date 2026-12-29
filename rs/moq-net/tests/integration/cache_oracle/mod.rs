@@ -11,6 +11,7 @@
 //! a bug in [`CASES`], named for the bug, and in [`KNOWN`] until it is fixed.
 
 mod check;
+mod found_bugs_stay_fixed;
 mod script;
 mod wire;
 mod world;
@@ -35,18 +36,25 @@ const GATE: u32 = 24;
 /// up about once in ten, and may break the rules [`KNOWN`] does.
 const SWEEP: u32 = 200;
 
-/// The recovery branches a cache takes that must stay reachable.
-const RECOVERY: [&str; 10] = [
-	"a backfill asks a new route for what lies under its resume point",
-	"a fetch asks upstream",
-	"a group is evicted under pressure",
-	"a group outlives its max age with no feed",
-	"a group read moves to another route partway",
-	"a relay answers from its cache",
-	"a route is replaced while it serves",
-	"a subscription is told SUBSCRIBE_DROP",
-	"a subscription is told SUBSCRIBE_OLD",
-	"a subscription is told SUBSCRIBE_SKIP",
+/// The recovery branches a cache takes that must stay reachable, each with a script of [`CASES`] that
+/// reaches it whatever the schedule.
+const RECOVERY: [(&str, &str); 10] = [
+	(
+		"a backfill asks a new route for what lies under its resume point",
+		"backfill_places_time",
+	),
+	("a fetch asks upstream", "fetch_under_pending_start"),
+	("a group is evicted under pressure", "pending_start_arrival_evicted"),
+	("a group outlives its max age with no feed", "lapsed_copy_served"),
+	("a group read moves to another route partway", "history_reader_handover"),
+	("a relay answers from its cache", "gap_closed_by_feed"),
+	("a route is replaced while it serves", "group_taken_before_handover"),
+	("a subscription is told SUBSCRIBE_DROP", "drop_behind_folded_gap"),
+	(
+		"a subscription is told SUBSCRIBE_OLD",
+		"aborted_successor_reported_edge_old",
+	),
+	("a subscription is told SUBSCRIBE_SKIP", "raised_start_over_skips"),
 ];
 
 /// What the scripts that race nothing must reach: a warm relay to compare, and one that lost some of
@@ -200,49 +208,7 @@ fn a_cache_serves_nothing_past_its_max_age() {
 #[test]
 fn a_racing_cache_stays_lawful() {
 	let replay = replay();
-	sweep(&replay, script::racing(), &RECOVERY);
-}
-
-/// Every script in [`CASES`] breaks what [`KNOWN`] says it does and nothing else. Only the default
-/// schedule must break it all, as some of the bugs need their tasks in order.
-#[test]
-fn found_bugs_stay_fixed() {
-	let replay = replay();
-	let mut known = BTreeMap::new();
-	for Known { issue, cases } in KNOWN {
-		known.extend(cases.iter().map(|(case, rules)| (*case, (*issue, *rules))));
-	}
-	let root = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
-	let cases = std::fs::read_dir(PathBuf::from(root).join(CASES)).expect("the shared cases");
-	let mut cases: Vec<PathBuf> = cases.map(|case| case.unwrap().path()).collect();
-	cases.sort();
-	let seed = env("KIO_SIM_SEED", SEED);
-	let scheduled = ["KIO_SIM_SEED", "KIO_SIM_SCHEDULE", "KIO_SIM_PROBE"].map(std::env::var_os);
-	let default = scheduled.iter().all(Option::is_none);
-	let mut coverage = Assertions::new(RECOVERY);
-	let mut wrong = Vec::new();
-	for path in cases {
-		let name = path.file_stem().unwrap().to_str().unwrap();
-		let case = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap_or_else(|err| panic!("{name}: {err}"));
-		let (issue, rules) = known.remove(name).unwrap_or_default();
-		let excused: BTreeSet<Rule> = rules.iter().copied().collect();
-		match coverage.observe(|| attempt(&replay, seed, case, &excused)) {
-			Ok(broke) => {
-				if let Some(fixed) = fixed_expectation(name, issue, &excused, &broke, default) {
-					wrong.push(fixed);
-				}
-			}
-			// Its panic is already printed, with the command that replays it.
-			Err(_) => wrong.push(format!("{name} breaks more than {excused:?}")),
-		}
-	}
-	wrong.extend(
-		known
-			.into_keys()
-			.map(|name| format!("{name} is known but has no script")),
-	);
-	assert!(wrong.is_empty(), "{wrong:#?}");
-	coverage.verify();
+	sweep(&replay, script::racing(), &RECOVERY.map(|(site, _)| site));
 }
 
 #[test]

@@ -1,0 +1,76 @@
+//! Lists of keys and values, whose keys ascend and are written as the difference to the one before.
+//!
+//! An even key has a number and an odd one has bytes, so a list can be read whose keys nobody here knows.
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+/// The most pairs of one list. Every list of a message has this bound.
+pub const MAX_PAIRS: usize = 64;
+/// The longest value.
+pub const MAX_VALUE: usize = 65535;
+
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Value {
+    Int(u64),
+    Bytes(Vec<u8>),
+}
+
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Pair {
+    pub key: u64,
+    pub value: Value,
+}
+
+impl Pair {
+    pub fn int(key: u64, value: u64) -> Pair {
+        Pair { key, value: Value::Int(value) }
+    }
+
+    pub fn bytes(key: u64, value: Vec<u8>) -> Pair {
+        Pair { key, value: Value::Bytes(value) }
+    }
+}
+
+/// Reads one pair whose key is relative to `prior`.
+pub fn read_one(r: &mut Decoder<'_>, prior: u64) -> Result<Pair, DecodeError> {
+    let Some(key) = prior.checked_add(r.varint()?) else { return Err(DecodeError::BoundsExceeded) };
+    if key % 2 == 0 {
+        return Ok(Pair::int(key, r.varint()?));
+    }
+    let value = r.bytes()?;
+    if value.len() > MAX_VALUE {
+        return Err(DecodeError::BoundsExceeded);
+    }
+    Ok(Pair::bytes(key, value.to_vec()))
+}
+
+/// Reads pairs until nothing is left.
+pub fn read(r: &mut Decoder<'_>) -> Result<Vec<Pair>, DecodeError> {
+    let mut pairs = Vec::new();
+    let mut prior = 0;
+    for _ in 0..MAX_PAIRS {
+        if r.is_empty() {
+            return Ok(pairs);
+        }
+        let pair = read_one(r, prior)?;
+        prior = pair.key;
+        pairs.push(pair);
+    }
+    if r.is_empty() { Ok(pairs) } else { Err(DecodeError::TooMany) }
+}
+
+/// Writes the pairs, whose keys may come in any order. Those that are equal keep theirs.
+pub fn write(w: &mut Encoder, pairs: &[Pair]) -> Result<(), EncodeError> {
+    let mut order: Vec<&Pair> = pairs.iter().collect();
+    order.sort_by_key(|pair| pair.key);
+    let mut prior = 0;
+    for pair in order {
+        w.varint(pair.key.saturating_sub(prior))?;
+        prior = pair.key;
+        match &pair.value {
+            Value::Int(value) => w.varint(*value)?,
+            Value::Bytes(value) => w.bytes(value)?,
+        }
+    }
+    Ok(())
+}

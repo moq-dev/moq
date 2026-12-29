@@ -70,8 +70,9 @@ mod probe {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default())?;
-		let mut options = encode::Capture::default();
-		options.capture.source = source;
+		let mut config = moq_video::capture::Config::default();
+		config.source = source;
+		let options = encode::Capture::new(config);
 		let (publication, driver) = encode::publish_capture(broadcast.clone(), catalog.clone(), options)?;
 		let frames = Arc::new(AtomicU64::new(0));
 		tokio::select! {

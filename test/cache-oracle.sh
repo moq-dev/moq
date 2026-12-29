@@ -20,10 +20,11 @@ failed=0
 oracle() {
     just rs test -P sweep --success-output final -p moq-net --release --test integration -E "$1" || failed=1
 }
-# Under these two seeds the random schedule hit bugs that FIFO, all the merge gate runs, does not.
-for seed in 206 1759502628 "$MOQ_CACHE_SEED"; do
+# Under these seeds the random schedule hit bugs that FIFO does not. The merge gate replays one of
+# them, while this Nightly lane checks all three and the fresh sweep under the requested seed.
+for seed in 206 1759502628 272207215 "$MOQ_CACHE_SEED"; do
     echo "Cache oracle: replaying found bugs with KIO_SIM_SEED=$seed"
-    KIO_SIM_SEED=$seed oracle 'test(=cache_oracle::found_bugs_stay_fixed)'
+    KIO_SIM_SEED=$seed oracle 'test(/^cache_oracle::found_bugs_stay_fixed::/)'
 done
 oracle 'test(/^cache_oracle::a_/)'
 [[ $failed == 0 ]] || exit 1

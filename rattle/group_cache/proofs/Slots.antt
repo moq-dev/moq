@@ -1,0 +1,40 @@
+-- A track's keys lie side by side in a shard's map.
+
+from Rattle.core.specs.Traits.Cmp use Less, Greater, nat_cmp
+from Rattle.group_cache.crate.proofs.Maps use found-it
+from Rattle.group_cache.specs.History use Held
+from Rattle.group_cache.specs.Shards use AllFit, Fits, Pasts, view_of
+from Rattle.group_cache.types use entries-Entry as Entry
+from Rattle.std.specs.Collections.BTree use lookup
+from RattleGenerated.Prelude use List, Some, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌
+from std.Path use subst
+
+pub track_of : (track key : ℕ) → key < 2 ^ 64 → (track * 2 ^ 64 + key) / 2 ^ 64 ≡ track
+track_of track key small = omega
+
+pub key_of : (track key : ℕ) → key < 2 ^ 64 → (track * 2 ^ 64 + key) % 2 ^ 64 ≡ key
+key_of track key small = omega
+
+pub read : (pasts : Pasts) (track key : ℕ) → key < 2 ^ 64 → (list : List (ℕ × Entry)) (entry : Entry) → AllFit pasts list
+    → lookup (nat_cmp (track * 2 ^ 64 + key)) list ≡ Some entry → Held (pasts track) (view_of key entry)
+read pasts track key small list entry fits is =
+    let fit = found-it (Fits pasts) (track * 2 ^ 64 + key) list fits entry is in
+    subst (λ at. Held (pasts track) (view_of at entry)) (key_of track key small)
+      (subst (λ at. Held (pasts at) (view_of ((track * 2 ^ 64 + key) % 2 ^ 64) entry)) (track_of track key small) fit)
+
+-- The same, for a place in the map that a search found.
+pub read-at : (pasts : Pasts) (track at : ℕ) → track * 2 ^ 64 ≤ at → at < track * 2 ^ 64 + 2 ^ 64
+    → (list : List (ℕ × Entry)) (entry : Entry) → AllFit pasts list → lookup (nat_cmp at) list ≡ Some entry
+    → Held (pasts track) (view_of (at - track * 2 ^ 64) entry)
+read-at pasts track at above below list entry fits is =
+    let whole : at ≡ track * 2 ^ 64 + (at - track * 2 ^ 64) = omega in
+    read pasts track (at - track * 2 ^ 64) omega list entry fits
+      (subst (λ it. lookup (nat_cmp it) list ≡ Some entry) whole is)
+
+pub not-less : (one other : ℕ) → nat_cmp one other ≢ Less → other ≤ one
+unfolding nat_cmp
+not-less one other is = grind
+
+pub not-greater : (one other : ℕ) → nat_cmp one other ≢ Greater → one ≤ other
+unfolding nat_cmp
+not-greater one other is = grind

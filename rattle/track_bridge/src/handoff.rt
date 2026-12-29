@@ -1,0 +1,106 @@
+//! Gives a group that is over to the cache.
+
+use group_cache::group::{Cut, Frame, Group, Prev, State, release_all};
+use group_cache::shard::{Arrival, Shard};
+use kio::clock::Instant;
+use live_track::body::Body;
+use live_track::frame;
+use live_track::id;
+use live_track::ring::{Cause, End};
+use live_track::track::{LiveTrack, Whole};
+use slab_store::store::{SliceRef, StreamSlab};
+
+use crate::route::Via;
+
+/// Who says that a group stays incomplete, if its source stopped without its end. Only the track's own publisher can know. A peer
+/// may have lost its own source, and then there is more of the group elsewhere.
+pub(crate) fn cause(via: Via) -> Cause
+    ensures { specs.IsDeclared result ↔ specs.IsLocal via }
+{
+    match via {
+        Via::Local(_) => Cause::Declared,
+        Via::Peer(_, _) => Cause::Truncated,
+    }
+}
+
+fn state(end: End) -> State
+    ensures { result ≡ specs.state_of end }
+{
+    match end {
+        End::Complete { end_ts } => State::Complete { end_ts },
+        End::Incomplete(Cause::Declared) => State::Incomplete(Cut::Declared),
+        End::Incomplete(Cause::Truncated) => State::Incomplete(Cut::Truncated),
+    }
+}
+
+pub(crate) fn prev(prev: id::Prev) -> Prev {
+    match prev {
+        id::Prev::First => Prev::First,
+        id::Prev::Group(key) => Prev::Group(key),
+        id::Prev::Unknown => Prev::Unknown,
+    }
+}
+
+fn piece(piece: &SliceRef, slab: &mut StreamSlab) -> Option<SliceRef> {
+    slab.slice(piece, 0, piece.len())
+}
+
+/// The same frame for the cache, which reads the same bytes.
+fn share(frame: &frame::Frame, slab: &mut StreamSlab) -> Option<Frame> {
+    let mut shared = Frame { ts: frame.ts, payload: None, rest: Vec::new(), inflated_size: frame.inflated_size, ext: None };
+    let is_whole = 'pieces: {
+        if let Some(first) = frame.payload.piece(0) {
+            shared.payload = piece(first, slab);
+            if shared.payload.is_none() {
+                break 'pieces false;
+            }
+        }
+        'rest: for index in 1..usize::MAX {
+            let Some(it) = frame.payload.piece(index) else { break };
+            let Some(it) = piece(it, slab) else { break 'pieces false };
+            shared.rest.push(it);
+        }
+        let Some(ext) = &frame.ext else { break 'pieces true };
+        shared.ext = piece(ext, slab);
+        shared.ext.is_some()
+    };
+    if !is_whole {
+        shared.release(slab);
+        return None;
+    }
+    Some(shared)
+}
+
+fn frames(body: &Body, slab: &mut StreamSlab) -> Option<Vec<Frame>> {
+    let mut frames = Vec::new();
+    'frames: for index in body.first()..body.next() {
+        let shared = match body.get(index) {
+            Some(frame) => share(frame, slab),
+            None => None,
+        };
+        let Some(frame) = shared else {
+            release_all(frames, slab);
+            return None;
+        };
+        frames.push(frame);
+    }
+    Some(frames)
+}
+
+/// What a cache may hold of this group: all of its frames, from the first one on, as the track says that they ended.
+pub(crate) fn group(whole: Whole<'_>, slab: &mut StreamSlab) -> Option<Group>
+    ensures { (it : _) → result ≡ Some it → specs.Hands whole it }
+{
+    let frames = frames(whole.body, slab)?;
+    let id = whole.id;
+    Group::new(id.key(), prev(id.prev()), whole.body.first(), state(whole.end), frames, slab)
+}
+
+/// Offers the group to the cache, unless the track lacks some of what came of it. A track that went on in the middle of a group
+/// never had the start of it, and one that lets go of old frames has it no more.
+pub(crate) fn offer(track: &LiveTrack, key: u64, shard: &mut Shard, number: u32, now: Instant, slab: &mut StreamSlab) {
+    let Some(whole) = track.whole(key) else { return };
+    let Some(group) = group(whole, slab) else { return };
+    let at = track.arrived_at(key).unwrap_or(now);
+    shard.insert(number, group, Arrival::Live { at, superseded: track.superseded_at(key) }, now, slab);
+}

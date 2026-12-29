@@ -1,0 +1,7 @@
+-- Where a request that counts back from the live edge begins.
+
+from Rattle.fetch_coalesce.types use span-Start as Start, span-Live as Live
+from RattleGenerated.Prelude use cond, leb, ℕ, ◌-◌
+
+abbrev pub back_from : Live → ℕ → Start
+back_from live ticks = cond (leb live.key (live.ts - ticks)) (Start.Key live.key) (Start.Time (live.ts - ticks))

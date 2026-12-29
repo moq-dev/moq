@@ -21,6 +21,39 @@ pub use duration::Duration;
 pub use merge::{FileSource, Merge};
 pub use moq_crypto::cli::Deprecated;
 
+/// Provenance for CLI and environment settings, including file settings with `toml`.
+///
+/// The underlying resolution retains values so the merge can apply precedence, but callers only
+/// need to ask where a setting came from. Keeping that resolution behind this type makes a traced
+/// configuration unable to print URLs, credentials, or other resolved values by accident.
+#[derive(Clone, Default)]
+pub struct Origins(Option<usage_rs::config::Resolved>);
+
+impl From<usage_rs::config::Resolved> for Origins {
+	fn from(resolved: usage_rs::config::Resolved) -> Self {
+		Self(Some(resolved))
+	}
+}
+
+impl Origins {
+	/// Return the origin of the winning value for a dotted setting key.
+	pub fn origin_key(&self, key: &str) -> Option<&usage_rs::config::Origin> {
+		self.0.as_ref()?.origin_key(key)
+	}
+}
+
+impl PartialEq for Origins {
+	fn eq(&self, _: &Self) -> bool {
+		true
+	}
+}
+
+impl std::fmt::Debug for Origins {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("Origins(..)")
+	}
+}
+
 /// What a Usage parse result asks the process to do.
 #[non_exhaustive]
 pub enum Answer {

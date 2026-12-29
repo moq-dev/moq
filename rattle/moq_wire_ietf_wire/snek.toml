@@ -1,0 +1,2 @@
+# The control messages of moq-transport. It ports no file line by line, so it has no ported.txt.
+deps = ["kixel_net", "moq_coding", "paths"]

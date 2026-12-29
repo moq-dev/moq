@@ -22,8 +22,8 @@ import { refusedIndicator } from "./components/refused-indicator.ts";
 import { settingsPanel } from "./components/settings-panel.ts";
 import { tapForSound } from "./components/tap-for-sound.ts";
 import { unsupportedIndicator } from "./components/unsupported-indicator.ts";
-import { observeIndicators } from "./indicators.ts";
 import type { Tab, UiState } from "./state.ts";
+import { isPaused } from "./status.ts";
 import styles from "./styles/index.css?inline";
 
 /** Importable without a DOM. Keep the native base in declarations. @internal */
@@ -76,7 +76,6 @@ export default class MoqWatchUi extends HTMLElement {
 		if (!watch) return;
 
 		const state: UiState = {
-			indicators: observeIndicators(effect, watch),
 			chrome: new Signal(true),
 			panel: new Signal(false),
 			tab: new Signal<Tab>("quality"),
@@ -91,13 +90,13 @@ export default class MoqWatchUi extends HTMLElement {
 		const center = DOM.create("div", { className: "center" });
 		center.append(
 			centerPlay(effect, watch),
-			bufferingIndicator(effect, state.indicators),
-			offlineIndicator(effect, state.indicators),
-			refusedIndicator(effect, watch, state.indicators),
-			unsupportedIndicator(effect, state.indicators),
-			failedIndicator(effect, watch, state.indicators),
+			bufferingIndicator(effect, watch),
+			offlineIndicator(effect, watch),
+			refusedIndicator(effect, watch),
+			unsupportedIndicator(effect, watch),
+			failedIndicator(effect, watch),
 			hiddenIndicator(effect, watch),
-			tapForSound(effect, watch, state.indicators),
+			tapForSound(effect, watch),
 		);
 
 		// Top scrim keeps the bottom bar legible and hosts ambient gradient.
@@ -175,13 +174,15 @@ export default class MoqWatchUi extends HTMLElement {
 		effect.event(this, "pointerdown", bump);
 		effect.event(this, "focusin", bump);
 
-		const pinned = () => watch.controls.paused.peek() || state.panel.peek();
+		// Its own signal, so a state change that leaves playback as paused as it was never shows the chrome.
+		const paused = effect.computed((e) => isPaused(e.get(watch.out.state)));
+		const pinned = () => paused.peek() || state.panel.peek();
 
 		// Reveal on activity and reschedule the hide timer. Reruns when pinned
 		// state changes too, so leaving pinned (e.g. closing settings while
 		// playing) re-arms the auto-hide. effect.timer auto-clears on rerun.
 		effect.run((e) => {
-			const isPinned = e.get(watch.controls.paused) || e.get(state.panel);
+			const isPinned = e.get(paused) || e.get(state.panel);
 			e.get(activity);
 			state.chrome.set(true);
 			if (isPinned) return;

@@ -8,6 +8,7 @@ import {
 	checkResolvable,
 	DuplicateRendition,
 	encode,
+	extend,
 	type Root,
 	RootSchema,
 	skipped,
@@ -73,12 +74,22 @@ test("thumbnail tracks round-trip with their image size and reference", () => {
 
 test("extended schema validates app sections", () => {
 	const Scte35Schema = z.object({ spliceId: z.number() });
-	const ExtendedSchema = z.extend(RootSchema, { scte35: z.optional(Scte35Schema) });
+	const ExtendedSchema = extend({ scte35: z.optional(Scte35Schema) });
 
 	expect(ExtendedSchema.parse({ scte35: { spliceId: 7 } }).scte35).toEqual({ spliceId: 7 });
 
 	// The extended schema enforces the app's section type.
 	expect(() => ExtendedSchema.parse({ scte35: { spliceId: "nope" } })).toThrow();
+
+	// A parsed root stays a `Root`, with every other section and the root's own checks intact.
+	const parsed = ExtendedSchema.parse({ scte35: { spliceId: 7 }, stats: { track: "stats.json" }, other: 1 });
+	const root: Root = parsed;
+	const spliceId: number | undefined = parsed.scte35?.spliceId;
+	expect([root.stats?.track, root.other, spliceId]).toEqual(["stats.json", 1, 7]);
+	expect(ExtendedSchema.safeParse({ mpegts: { tracks: { bad: {} } } }).success).toBe(false);
+
+	// Sections hang defines keep their shape.
+	expect(() => extend({ stats: z.string() })).toThrow();
 });
 
 test("rendition broadcast reference is parsed and normalized", () => {
@@ -320,7 +331,7 @@ test("an ID used by both video and audio is refused", () => {
 test("a newer catalog version is refused", () => {
 	const reshaped = { video: { renditions: { hd: { codec: 42 } } }, version: 5 };
 	expect(() => RootSchema.parse(reshaped)).toThrow(UnsupportedVersion);
-	const ExtendedSchema = z.extend(RootSchema, { scte35: z.optional(z.string()) });
+	const ExtendedSchema = extend({ scte35: z.optional(z.string()) });
 	expect(() => ExtendedSchema.parse(reshaped)).toThrow(UnsupportedVersion);
 });
 

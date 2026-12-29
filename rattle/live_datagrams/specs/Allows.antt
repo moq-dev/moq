@@ -1,0 +1,8 @@
+-- What this crate may do: use the heap, and make no system call. So a caller with a limit may call it.
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, allocations
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances : List (String × Allowance)
+allowances = [ ("", allocations) ]

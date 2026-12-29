@@ -42,7 +42,7 @@ async fn video_publish_named_track() {
 			},
 			init()
 		),
-		Err(MoqError::Codec { .. })
+		Err(MoqError::Duplicate)
 	));
 
 	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
@@ -85,7 +85,14 @@ async fn video_rung_sits_below_its_lower_and_disables() {
 	let priority = |name: &str| {
 		let consumer = consumer.clone();
 		let name = name.to_string();
-		async move { consumer.subscribe_track(name, None).await.unwrap().info().priority }
+		async move {
+			consumer
+				.subscribe_track_ordered(name, None)
+				.await
+				.unwrap()
+				.info()
+				.priority
+		}
 	};
 	assert_eq!(priority("low").await, hang::catalog::PRIORITY.video);
 	assert_eq!(priority("high").await, hang::catalog::PRIORITY.video - 1);
@@ -138,8 +145,8 @@ async fn stream_rung_is_funded_after_its_lower_and_resumes_at_a_keyframe() {
 	)
 	.unwrap();
 
-	let low_track = consumer.subscribe_track("low".into(), None).await.unwrap();
-	let high_track = consumer.subscribe_track("high".into(), None).await.unwrap();
+	let low_track = consumer.subscribe_track_ordered("low".into(), None).await.unwrap();
+	let high_track = consumer.subscribe_track_ordered("high".into(), None).await.unwrap();
 	assert_eq!(low_track.info().priority, hang::catalog::PRIORITY.video);
 	assert_eq!(high_track.info().priority, hang::catalog::PRIORITY.video - 1);
 
@@ -261,7 +268,7 @@ async fn track_stream_producer_publishes_its_last_access_unit() {
 		video_init(MoqVideoFormat::h264(), Vec::new()),
 	)
 	.unwrap();
-	let track = consumer.subscribe_track("video".into(), None).await.unwrap();
+	let track = consumer.subscribe_track_ordered("video".into(), None).await.unwrap();
 
 	let idr = [0x65, 0x88, 0x84, 0x21];
 	let mut bytes = h264_init();
@@ -353,6 +360,71 @@ async fn video_publish_consume() {
 	broadcast.close().unwrap();
 }
 
+/// Read the VUI from the first encoded keyframe. At this size inferring the
+/// matrix would give BT.601 limited, even for a caller supplying BT.709.
+#[tokio::test]
+async fn video_encoder_signals_color_and_reports_effective_preset() {
+	use crate::video::*;
+	use MoqVideoPreset::{Balanced, LowLatency, Quality};
+	use hang::catalog::ColorRange;
+
+	let sd = MoqVideoColor {
+		matrix: MoqVideoMatrix::Bt601,
+		range: MoqVideoRange::Limited,
+		primaries: MoqVideoPrimaries::Smpte170m,
+		transfer: MoqVideoTransfer::Bt709,
+	};
+	let hd = MoqVideoColor {
+		matrix: MoqVideoMatrix::Bt709,
+		primaries: MoqVideoPrimaries::Bt709,
+		..sd
+	};
+	let full = |color| MoqVideoColor {
+		range: MoqVideoRange::Full,
+		..color
+	};
+	for (color, code, range, preset, effective) in [
+		(None, 6, ColorRange::Limited, None, LowLatency),
+		(Some(full(sd)), 6, ColorRange::Full, Some(LowLatency), LowLatency),
+		(Some(hd), 1, ColorRange::Limited, Some(Balanced), Balanced),
+		// OpenH264 maps Quality to the same complexity as Balanced.
+		(Some(full(hd)), 1, ColorRange::Full, Some(Quality), Balanced),
+	] {
+		let mut camera = super::on_demand::camera(None);
+		camera.input.color = color;
+		camera.output.preset = preset;
+		let encoder = MoqVideoEncoder::open(camera.input, camera.output).await.unwrap();
+		assert_eq!(encoder.name().unwrap(), "openh264");
+		let applied = encoder.applied().unwrap();
+		assert_eq!(applied.preset, Some(effective));
+		assert!(!applied.controls.is_empty());
+		assert!(applied.cut);
+		assert_eq!(applied.frame_drops, MoqVideoFrameDrops::Allowed);
+
+		encoder
+			.encode(MoqVideoFrame {
+				timestamp: us(0),
+				data: [255, 0, 0, 255].repeat(320 * 240),
+			})
+			.await
+			.unwrap();
+		encoder.flush().await.unwrap();
+		let packet = encoder.receive().unwrap().unwrap();
+		let vui = moq_mux::codec::h264::config(&packet.data).unwrap().color.unwrap();
+		assert_eq!(vui.matrix, Some(code));
+		assert_eq!(vui.range, Some(range));
+		assert_eq!(vui.primaries, Some(code));
+		assert_eq!(vui.transfer, Some(1));
+	}
+
+	let mut camera = super::on_demand::camera(None);
+	camera.output.preset = Some(MoqVideoPreset::Unknown);
+	assert!(matches!(
+		MoqVideoEncoder::open(camera.input, camera.output).await,
+		Err(MoqError::UnsupportedConfig { .. })
+	));
+}
+
 /// The raw-video publish path: hand mid-gray RGBA to `MoqVideoProducer` and check
 /// that the encoder's own output reaches a subscriber, described by a catalog
 /// rendition the importer built from the encoded keyframe.
@@ -374,6 +446,12 @@ async fn video_raw_publish_consume() {
 					numerator: 30_000,
 					denominator: 1001,
 				},
+				color: Some(MoqVideoColor {
+					matrix: MoqVideoMatrix::Bt601,
+					range: MoqVideoRange::Full,
+					primaries: MoqVideoPrimaries::Bt709,
+					transfer: MoqVideoTransfer::Bt709,
+				}),
 			},
 			output: MoqVideoEncoderOutput {
 				codec: MoqVideoCodec::h264(),
@@ -382,6 +460,7 @@ async fn video_raw_publish_consume() {
 				// Software so the test is deterministic everywhere: `Auto` would
 				// reach for a hardware backend that CI runners don't have.
 				backend: Some(MoqVideoBackend::Software),
+				preset: Some(MoqVideoPreset::Quality),
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -391,8 +470,14 @@ async fn video_raw_publish_consume() {
 	.await
 	.unwrap();
 	assert_eq!(video.demand().unwrap().name(), "camera");
+	assert_eq!(video.name().unwrap().as_deref(), Some("openh264"));
+	let applied = video.applied().unwrap().unwrap();
+	assert_eq!(applied.preset, Some(MoqVideoPreset::Balanced));
 	let local_consumer = broadcast.consume().unwrap();
-	let demand_consumer = local_consumer.subscribe_track("camera".into(), None).await.unwrap();
+	let demand_consumer = local_consumer
+		.subscribe_track_ordered("camera".into(), None)
+		.await
+		.unwrap();
 	kio::clock::timeout(TIMEOUT, video.demand().unwrap().until_wanted())
 		.await
 		.expect("timed out waiting for video demand")
@@ -415,6 +500,9 @@ async fn video_raw_publish_consume() {
 			.await
 			.unwrap();
 	}
+
+	assert_eq!(video.name().unwrap(), None);
+	assert_eq!(video.applied().unwrap(), None);
 
 	let consumer = origin.consume();
 	let announced = consumer.announced(MoqAnnounceConfig::default()).unwrap();
@@ -475,8 +563,16 @@ async fn video_raw_publish_consume() {
 		.unwrap()
 		.expect("expected frame");
 	assert!(!frame.payload.is_empty(), "frame should carry encoded video");
+	assert_eq!(video.name().unwrap().as_deref(), Some("openh264"));
+	assert_eq!(video.applied().unwrap(), Some(applied));
+	let vui = moq_mux::codec::h264::config(&frame.payload).unwrap().color.unwrap();
+	assert_eq!(vui.matrix, Some(6));
+	assert_eq!(vui.primaries, Some(1));
+	assert_eq!(vui.range, Some(hang::catalog::ColorRange::Full));
 
 	video.finish().await.unwrap();
+	assert!(matches!(video.name(), Err(MoqError::Closed)));
+	assert!(matches!(video.applied(), Err(MoqError::Closed)));
 	broadcast.close().unwrap();
 }
 
@@ -504,12 +600,14 @@ async fn an_unwatched_video_rung_publishes_nothing() {
 						numerator: 30,
 						denominator: 1,
 					},
+					color: None,
 				},
 				output: MoqVideoEncoderOutput {
 					codec: MoqVideoCodec::h264(),
 					bitrate: Some(bitrate),
 					join: None,
 					backend: Some(MoqVideoBackend::Software),
+					preset: None,
 				},
 				track: Some(track.into()),
 				bandwidth: Some(bandwidth.clone()),
@@ -596,6 +694,7 @@ async fn video_decode_frame_ownership() {
 					numerator: 30,
 					denominator: 1,
 				},
+				color: None,
 			},
 			output: MoqVideoEncoderOutput {
 				codec: MoqVideoCodec::h264(),
@@ -603,6 +702,7 @@ async fn video_decode_frame_ownership() {
 				join: None,
 				// Software so the encode is deterministic everywhere.
 				backend: Some(MoqVideoBackend::Software),
+				preset: None,
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -647,6 +747,29 @@ async fn video_decode_frame_ownership() {
 	)
 	.await
 	.unwrap();
+	assert!(MoqVideoDecoderOutput::default().estimate, "video estimates by default");
+	assert!(
+		portable.delay() > Duration::ZERO,
+		"the default estimate has a frame floor"
+	);
+	let fixed = crate::video::MoqVideoConsumer::subscribe(
+		&broadcast_consumer,
+		crate::video::MoqVideoTrackConfig {
+			id: track.clone(),
+			rendition: rendition.clone(),
+			output: MoqVideoDecoderOutput {
+				delay: Some(MoqDelay {
+					min: Some(Duration::from_millis(80)),
+					max: None,
+				}),
+				estimate: false,
+				..Default::default()
+			},
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(fixed.delay(), Duration::from_millis(80));
 	let surface_output = MoqVideoDecoderOutput {
 		surface: true,
 		..Default::default()
@@ -691,6 +814,12 @@ async fn video_decode_frame_ownership() {
 		}
 	};
 	let frame = next(&portable).await;
+	let fixed_frame = next(&fixed).await;
+	assert_eq!(fixed.delay(), Duration::from_millis(80));
+	assert!(
+		portable.delay() > Duration::ZERO,
+		"the default estimate remains positive after a read"
+	);
 	let retained = match &retaining {
 		Some(decoder) => Some(next(decoder).await),
 		None => None,
@@ -698,10 +827,11 @@ async fn video_decode_frame_ownership() {
 
 	// Release everything upstream of the frames before reading them.
 	portable.cancel();
+	fixed.cancel();
 	if let Some(decoder) = &retaining {
 		decoder.cancel();
 	}
-	drop((portable, retaining));
+	drop((portable, fixed, retaining, fixed_frame));
 	video.finish().await.unwrap();
 	broadcast.close().unwrap();
 
@@ -765,12 +895,14 @@ async fn video_decode_start() {
 					numerator: 30,
 					denominator: 1,
 				},
+				color: None,
 			},
 			output: MoqVideoEncoderOutput {
 				codec: MoqVideoCodec::h264(),
 				bitrate: None,
 				join: None,
 				backend: Some(MoqVideoBackend::Software),
+				preset: None,
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -783,7 +915,10 @@ async fn video_decode_start() {
 	let consumer = origin.consume();
 	let broadcast_consumer = await_announced(&consumer, "video-decode-start").await;
 	// Keep the camera encoding while the two groups accumulate for late decoders.
-	let raw = broadcast_consumer.subscribe_track("camera".into(), None).await.unwrap();
+	let raw = broadcast_consumer
+		.subscribe_track_ordered("camera".into(), None)
+		.await
+		.unwrap();
 
 	// Two groups, the second starting at frame 10.
 	const NEWEST_US: u64 = 10 * 33_333;
@@ -802,7 +937,7 @@ async fn video_decode_start() {
 	}
 
 	// The newest group must be cached before `Latest` subscribes, or it would join the first.
-	while kio::clock::timeout(TIMEOUT, raw.recv_group())
+	while kio::clock::timeout(TIMEOUT, raw.next_group())
 		.await
 		.expect("timed out")
 		.unwrap()
@@ -893,6 +1028,7 @@ async fn video_raw_publish_from_many_threads() {
 					numerator: 30,
 					denominator: 1,
 				},
+				color: None,
 			},
 			output: MoqVideoEncoderOutput {
 				codec: MoqVideoCodec::h264(),
@@ -901,6 +1037,7 @@ async fn video_raw_publish_from_many_threads() {
 				bitrate: Some(1_000_000),
 				join: None,
 				backend: Some(MoqVideoBackend::Software),
+				preset: None,
 			},
 			track: None,
 			bandwidth: None,
@@ -963,12 +1100,14 @@ async fn video_raw_publish_rejects_bad_frames() {
 			numerator: 30,
 			denominator: 1,
 		},
+		color: None,
 	};
 	let output = || MoqVideoEncoderOutput {
 		codec: MoqVideoCodec::h264(),
 		bitrate: None,
 		join: None,
 		backend: Some(MoqVideoBackend::Software),
+		preset: None,
 	};
 
 	// A zero framerate is rejected before any track is advertised.
@@ -1081,6 +1220,7 @@ async fn video_subscribe_configuration_boundary() {
 			display_aspect: None,
 			bitrate: None,
 			framerate: None,
+			jitter: None,
 		};
 		let result = MoqVideoConsumer::subscribe(
 			&consumer,
@@ -1124,4 +1264,33 @@ async fn video_subscribe_configuration_boundary() {
 		}
 	}
 	broadcast.close().unwrap();
+}
+
+/// An encoded frame below the previous group is the caller's mistake, not a bitstream failure.
+#[tokio::test]
+async fn an_encoded_rewind_is_invalid() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = MoqMediaTrackProducer::video(
+		&broadcast,
+		MoqMediaTarget::Named { name: None },
+		video_init(MoqVideoFormat::h264(), h264_init()),
+	)
+	.unwrap();
+	let keyframe = |value| {
+		let mut payload = h264_init();
+		payload.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]);
+		MoqFrame {
+			payload,
+			timestamp: MoqTimestamp {
+				value,
+				scale: Some(1_000_000),
+			},
+		}
+	};
+	track.write_frame(keyframe(2_000_000)).unwrap();
+	let err = track.write_frame(keyframe(1_000_000)).unwrap_err();
+	assert!(
+		matches!(&err, MoqError::Invalid { reason } if reason.contains("stamp it later")),
+		"{err:?}"
+	);
 }

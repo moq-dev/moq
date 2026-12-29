@@ -29,8 +29,8 @@ public final class OriginProducer: Sendable {
     /// origin's consumers and peers alike, until `Route.announce()`, so create it hidden to
     /// fill the catalog first. It serves a fresh identity, kept across `withdraw` and
     /// `announce`, unless `identity` names one, with `epoch` ordering its runs; `cost` prices
-    /// it, lower wins. Hold the route: releasing or cancelling it retracts it, and
-    /// `BroadcastProducer.close()` ends both.
+    /// it, lower wins. It stays announced while any handle publishing on its broadcast is held,
+    /// until `Route.cancel()` retracts it or `BroadcastProducer.close()` ends both.
     public func route(
         path: String, hidden: Bool = false, cost: UInt64 = 0, identity: StableIdentity? = nil
     ) throws -> Route {
@@ -98,8 +98,9 @@ public final class BroadcastRequest: Sendable {
 
 /// An exact route on an origin, owning one broadcast.
 ///
-/// Releasing or cancelling it retracts the route, as does closing its broadcast; a
-/// `BroadcastProducer` alone does not keep it announced.
+/// It stays announced while any handle publishing on its broadcast is held: the route, the
+/// `BroadcastProducer`, its catalog, or any track producer or request handler. `cancel()` retracts
+/// it at once, closing its broadcast ends both, and releasing the last of those handles does too.
 public final class Route: Sendable {
     let ffi: MoqRoute
 

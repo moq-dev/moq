@@ -64,7 +64,3 @@ miri_seeds="-Zmiri-many-seeds=0..$seeds"
 # Stacked Borrows with leak checking.
 MIRIFLAGS="$miri_seeds" run kio "${kio_tests[@]}"
 MIRIFLAGS="$miri_seeds" run moq-net "${net_tests[@]}"
-
-# Tree Borrows and no leak check for the global collector, as in sh/rs/miri.sh.
-epoch_flags="$miri_seeds -Zmiri-tree-borrows -Zmiri-ignore-leaks"
-MIRIFLAGS="$epoch_flags" run kio log::trace::concurrent_readers_see_every_entry

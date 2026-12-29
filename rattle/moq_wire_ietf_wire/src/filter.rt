@@ -1,0 +1,314 @@
+//! Which objects a request is about.
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+use crate::version::Version;
+
+/// An object by its group and its number there.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Default)]
+pub struct Location {
+    pub group: u64,
+    pub object: u64,
+}
+
+impl Location {
+    pub fn read(r: &mut Decoder<'_>) -> Result<Location, DecodeError> {
+        Ok(Location { group: r.varint()?, object: r.varint()? })
+    }
+
+    pub fn write(self, w: &mut Encoder) -> Result<(), EncodeError> {
+        w.varint(self.group)?;
+        w.varint(self.object)
+    }
+
+    /// Whether it comes before `other`.
+    pub fn before(self, other: Location) -> bool {
+        self.group < other.group || (self.group == other.group && self.object < other.object)
+    }
+}
+
+/// What names every object of a group, where a last one is meant.
+pub const WHOLE_GROUP: u64 = (1 << 62) - 1;
+
+/// The last group, and the last object there. Without that it is the whole group.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Last {
+    pub group: u64,
+    pub object: Option<u64>,
+}
+
+impl Last {
+    /// The end of a FETCH_OK. Draft 18 names the object after the last one, and later ones the last.
+    pub fn read(r: &mut Decoder<'_>, version: Version) -> Result<Last, DecodeError> {
+        let Location { group, object } = Location::read(r)?;
+        let object = if !version.since(20) {
+            object.checked_sub(1)
+        } else if object >= WHOLE_GROUP {
+            None
+        } else {
+            Some(object)
+        };
+        Ok(Last { group, object })
+    }
+
+    pub fn write(self, w: &mut Encoder, version: Version) -> Result<(), EncodeError> {
+        let object = match self.object {
+            Some(object) if !version.since(20) => object.saturating_add(1),
+            Some(object) => object,
+            None if !version.since(20) => 0,
+            None => WHOLE_GROUP,
+        };
+        Location { group: self.group, object }.write(w)
+    }
+}
+
+/// LOCATION_FILTER.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Filter {
+    /// Every object.
+    All,
+    /// What comes after the newest object.
+    Next,
+    /// From this many groups before the next one on, so 1 is the newest group.
+    Back(u64),
+    Range { start: Location, last: Option<Last> },
+}
+
+impl Filter {
+    pub fn read(r: &mut Decoder<'_>, version: Version) -> Result<Filter, DecodeError> {
+        if version.since(22) {
+            return Filter::read_typed(r);
+        }
+        let mut body = Decoder::new(r.bytes()?, r.form());
+        let filter = if version.since(20) { Filter::read_counted(&mut body)? } else { Filter::read_tagged(&mut body)? };
+        if body.is_empty() { Ok(filter) } else { Err(DecodeError::TrailingBytes) }
+    }
+
+    /// Since draft 22 a type says which fields follow.
+    fn read_typed(r: &mut Decoder<'_>) -> Result<Filter, DecodeError> {
+        let kind = r.varint()?;
+        match kind {
+            0 => Ok(Filter::All),
+            1 => Ok(Filter::Back(r.varint()?)),
+            2 | 3 | 4 => {
+                let start = Location::read(r)?;
+                if kind == 2 {
+                    return Ok(Filter::Range { start, last: None });
+                }
+                let group = after(start.group, r.varint()?)?;
+                let object = r.varint_if(kind == 4)?;
+                Ok(Filter::Range { start, last: Some(Last { group, object }) })
+            }
+            5 => Ok(Filter::Next),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+
+    /// In draft 20 it is how many fields there are that says what they mean.
+    fn read_counted(r: &mut Decoder<'_>) -> Result<Filter, DecodeError> {
+        if r.is_empty() {
+            return Ok(Filter::All);
+        }
+        let group = r.varint()?;
+        if r.is_empty() {
+            return Ok(Filter::Back(group));
+        }
+        let start = Location { group, object: r.varint()? };
+        if r.is_empty() {
+            return Ok(if group == 0 && start.object == 0 { Filter::Next } else { Filter::Range { start, last: None } });
+        }
+        let group = after(group, r.varint()?)?;
+        let is_there = !r.is_empty();
+        let object = r.varint_if(is_there)?;
+        Ok(Filter::Range { start, last: Some(Last { group, object }) })
+    }
+
+    fn read_tagged(r: &mut Decoder<'_>) -> Result<Filter, DecodeError> {
+        match r.varint()? {
+            1 => Ok(Filter::Back(0)),
+            2 => Ok(Filter::Next),
+            3 => Ok(Filter::Range { start: Location::read(r)?, last: None }),
+            4 => {
+                let start = Location::read(r)?;
+                let group = after(start.group, r.varint()?)?;
+                Ok(Filter::Range { start, last: Some(Last { group, object: None }) })
+            }
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+
+    pub fn write(self, w: &mut Encoder, version: Version) -> Result<(), EncodeError> {
+        if version.since(22) {
+            return self.write_typed(w);
+        }
+        let mut body = Encoder::new(Vec::new(), w.form());
+        if version.since(20) {
+            self.write_counted(&mut body)?;
+        } else {
+            self.write_tagged(&mut body)?;
+        }
+        w.bytes(&body.finish())
+    }
+
+    fn write_typed(self, w: &mut Encoder) -> Result<(), EncodeError> {
+        match self {
+            Filter::All => w.varint(0),
+            Filter::Next => w.varint(5),
+            Filter::Back(groups) => {
+                w.varint(1)?;
+                w.varint(groups)
+            }
+            Filter::Range { start, last } => {
+                w.varint(match last {
+                    None => 2,
+                    Some(Last { object: None, .. }) => 3,
+                    Some(_) => 4,
+                })?;
+                write_range(w, start, last)
+            }
+        }
+    }
+
+    fn write_counted(self, w: &mut Encoder) -> Result<(), EncodeError> {
+        match self {
+            Filter::All => Ok(()),
+            Filter::Next => Location::default().write(w),
+            Filter::Back(groups) => w.varint(groups),
+            // Two zeros would be `Next`, and from there on is everything.
+            Filter::Range { start: Location { group: 0, object: 0 }, last: None } => Ok(()),
+            Filter::Range { start, last } => write_range(w, start, last),
+        }
+    }
+
+    fn write_tagged(self, w: &mut Encoder) -> Result<(), EncodeError> {
+        match self {
+            Filter::All => {
+                w.varint(3)?;
+                Location::default().write(w)
+            }
+            Filter::Next => w.varint(2),
+            Filter::Back(0) => w.varint(1),
+            // Draft 18 can't say these. A wider range would bring what nobody asked for.
+            Filter::Back(_) | Filter::Range { last: Some(Last { object: Some(_), .. }), .. } => {
+                Err(EncodeError::Unsupported)
+            }
+            Filter::Range { start, last } => {
+                w.varint(if last.is_none() { 3 } else { 4 })?;
+                write_range(w, start, last)
+            }
+        }
+    }
+}
+
+fn after(group: u64, delta: u64) -> Result<u64, DecodeError> {
+    match group.checked_add(delta) {
+        Some(group) => Ok(group),
+        None => Err(DecodeError::BoundsExceeded),
+    }
+}
+
+fn write_range(w: &mut Encoder, start: Location, last: Option<Last>) -> Result<(), EncodeError> {
+    start.write(w)?;
+    let Some(Last { group, object }) = last else { return Ok(()) };
+    let Some(delta) = group.checked_sub(start.group) else { return Err(EncodeError::InvalidState) };
+    w.varint(delta)?;
+    w.varint_if(object)
+}
+
+/// Which groups come first.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Order {
+    Ascending,
+    Descending,
+}
+
+impl Order {
+    pub fn read(r: &mut Decoder<'_>) -> Result<Order, DecodeError> {
+        match r.u8()? {
+            1 => Ok(Order::Ascending),
+            2 => Ok(Order::Descending),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Order::Ascending => 1,
+            Order::Descending => 2,
+        }
+    }
+}
+
+/// FILL_PARAMETERS: a subscriber wants what is there already too, on a stream of its own.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Fill {
+    /// Without one it is the subscription's.
+    pub filter: Option<Filter>,
+    pub order: Option<Order>,
+    /// It has a filter that we don't know, so what we'd send is more than was asked for.
+    pub is_ranged: bool,
+}
+
+impl Fill {
+    pub fn read(r: &mut Decoder<'_>, version: Version) -> Result<Fill, DecodeError> {
+        if version.since(23) {
+            return Fill::read_counted(r, version);
+        }
+        let mut body = Decoder::new(r.bytes()?, r.form());
+        let fill = Fill::read_counted(&mut body, version)?;
+        if body.is_empty() { Ok(fill) } else { Err(DecodeError::TrailingBytes) }
+    }
+
+    fn read_counted(r: &mut Decoder<'_>, version: Version) -> Result<Fill, DecodeError> {
+        let count = r.varint()?;
+        if count > crate::kvp::MAX_PAIRS as u64 {
+            return Err(DecodeError::TooMany);
+        }
+        let mut fill = Fill { filter: None, order: None, is_ranged: false };
+        let mut prior = 0;
+        for it in 0..count {
+            let delta = r.varint()?;
+            let key = after(prior, delta)?;
+            prior = key;
+            let is_range = key >= 0x25 && key <= 0x28;
+            if it > 0 && delta == 0 && !is_range {
+                return Err(DecodeError::Duplicate);
+            }
+            match key {
+                0x0a => {
+                    r.varint()?;
+                }
+                0x20 => {
+                    r.u8()?;
+                }
+                0x21 => fill.filter = Some(Filter::read(r, version)?),
+                0x22 => fill.order = Some(Order::read(r)?),
+                _ if is_range => {
+                    r.bytes()?;
+                    fill.is_ranged = true;
+                }
+                _ => return Err(DecodeError::InvalidValue),
+            }
+        }
+        Ok(fill)
+    }
+
+    pub fn write(self, w: &mut Encoder, version: Version) -> Result<(), EncodeError> {
+        let mut body = Encoder::new(Vec::new(), w.form());
+        body.varint(self.filter.is_some() as u64 + self.order.is_some() as u64)?;
+        if let Some(filter) = self.filter {
+            body.varint(0x21)?;
+            filter.write(&mut body, version)?;
+        }
+        if let Some(order) = self.order {
+            body.varint(if self.filter.is_some() { 1 } else { 0x22 })?;
+            body.u8(order.code());
+        }
+        let body = body.finish();
+        if version.since(23) {
+            w.slice(&body);
+            return Ok(());
+        }
+        w.bytes(&body)
+    }
+}

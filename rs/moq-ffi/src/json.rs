@@ -3,8 +3,9 @@
 //! Wraps [`moq_json`] so native callers can publish and consume JSON on a track, in one of three
 //! modes: `snapshot` (lossy latest-value, RFC 7396 merge-patch deltas), `stream` (lossless
 //! append-log), or `window` (a sliding run of records pushed at the back and popped from the
-//! front). Each type is constructed from the track it wraps, so a track accepted from a request
-//! works as well as one created by name. Values cross the boundary as JSON strings; the caller
+//! front). A producer is constructed from the track it wraps, so a track accepted from a request
+//! works as well as one created by name, and a consumer from a broadcast and a track's name, which
+//! it subscribes to itself. Values cross the boundary as JSON strings; the caller
 //! parses and serializes on its own side.
 
 use std::sync::Arc;
@@ -12,13 +13,12 @@ use std::task::{Poll, ready};
 
 use serde_json::Value;
 
-use crate::consumer::{MoqBroadcastConsumer, MoqTrackConsumer};
+use crate::consumer::{MoqBroadcastConsumer, MoqSubscription};
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
 use crate::ffi::{Poisonable, Polled};
-use crate::join::Join;
 use crate::media::MoqTimestamp;
-use crate::producer::{Child, Children, MoqBroadcastProducer, MoqTrackProducer};
+use crate::producer::{Adopted, Child, Hold, MoqBroadcastProducer, MoqTrackProducer};
 
 /// Options for a JSON snapshot producer (lossy latest-value mode).
 ///
@@ -31,34 +31,6 @@ pub struct MoqJsonSnapshotConfig {
 	/// instead.
 	#[uniffi(default = true)]
 	pub deltas: bool,
-}
-
-/// Options for a JSON snapshot consumer's subscription, mirroring
-/// [`moq_json::snapshot::consumer::Config`].
-///
-/// A null config means priority 0 and a zero delay. Uniffi can't default a duration, so Kotlin
-/// names `delay` in a config it builds, while the Python, Go, and Swift wrappers default it to
-/// zero.
-#[derive(Clone, Copy, Debug, uniffi::Record)]
-pub struct MoqJsonSnapshotConsumerConfig {
-	/// Delivery priority of the subscription, higher first, as
-	/// [`MoqRange::priority`](crate::consumer::MoqRange::priority).
-	#[uniffi(default = 0)]
-	pub priority: i8,
-	/// The reader's playout delay behind the live edge, the subscription's `delay.min` and
-	/// `delay.max`. Zero skips a snapshot the moment a newer one arrives. A reader that holds each
-	/// snapshot until media reaches its timestamp sets its delay, so a superseded snapshot it may
-	/// still need stays deliverable that long and `next()` yields it.
-	pub delay: std::time::Duration,
-}
-
-impl From<MoqJsonSnapshotConsumerConfig> for moq_json::snapshot::consumer::Config {
-	fn from(config: MoqJsonSnapshotConsumerConfig) -> Self {
-		let mut out = Self::default();
-		out.priority = config.priority;
-		out.delay = config.delay;
-		out
-	}
 }
 
 /// Options for a JSON window producer (a sliding run of records).
@@ -101,13 +73,109 @@ mod tests {
 	fn record_defaults_match_moq_json() {
 		let snapshot = moq_json::snapshot::Config::default();
 		assert!(snapshot.deltas, "update #[uniffi(default)] on deltas");
-		let consumer = moq_json::snapshot::consumer::Config::default();
-		assert_eq!(consumer.priority, 0, "update #[uniffi(default)] on priority");
 		let window = moq_json::window::Config::default();
 		assert_eq!(
 			window.checkpoint_records, None,
 			"update #[uniffi(default)] on MoqJsonWindowConfig::checkpoint_records"
 		);
+	}
+}
+
+// ---- Reading ----
+
+/// A JSON consumer that subscribes itself, and so says when that subscription resolved.
+trait Subscribes {
+	fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<moq_json::Result<moq_net::track::Info>>;
+}
+
+impl Subscribes for moq_json::snapshot::Consumer<Value> {
+	fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<moq_json::Result<moq_net::track::Info>> {
+		Self::poll_info(self, waiter)
+	}
+}
+
+impl Subscribes for moq_json::stream::Consumer<Value> {
+	fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<moq_json::Result<moq_net::track::Info>> {
+		Self::poll_info(self, waiter)
+	}
+}
+
+impl Subscribes for moq_json::window::Consumer<Value> {
+	fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<moq_json::Result<moq_net::track::Info>> {
+		Self::poll_info(self, waiter)
+	}
+}
+
+/// A track's reader, once its subscription answers.
+#[expect(
+	clippy::large_enum_variant,
+	reason = "one per consumer, opening only until its first read answers"
+)]
+enum Reader<C: Subscribes + 'static> {
+	/// Opening through the broadcast's binding, which follows a cold on-demand claim onto its job.
+	Opening(moq_mux::binding::Open<Opening<C>>),
+	Reading(C),
+	/// The subscription failed during construction, surfaced on the first read.
+	Failed(moq_mux::Error),
+}
+
+impl<C: Subscribes> Reader<C> {
+	/// Subscribe to the track `name` on `broadcast`, as `read` turns a track and what to ask of it
+	/// into a consumer.
+	fn new(
+		broadcast: &MoqBroadcastConsumer,
+		name: String,
+		subscription: Option<MoqSubscription>,
+		read: fn(moq_net::track::Consumer, moq_net::track::Subscription) -> C,
+	) -> Result<Self, MoqError> {
+		let subscription = match subscription {
+			// The deprecated min needs a raw reader's own handling of its live joins.
+			Some(subscription) if subscription.delay.min.is_some() => return Err(MoqError::Unsupported),
+			Some(subscription) => subscription.try_into()?,
+			None => moq_net::track::Subscription::default(),
+		};
+		let Some(binding) = broadcast.routed_binding()? else {
+			return Ok(Self::Reading(read(broadcast.inner.track(&name)?, subscription)));
+		};
+		let mut open = binding
+			.open(move |broadcast| Ok(Opening(Some(read(broadcast.track(&name)?, subscription.clone())))))
+			.into_inner();
+		// Start the subscription now so publisher demand is visible before the first read.
+		Ok(match open.poll_ok(&kio::Waiter::noop()) {
+			Poll::Ready(Ok((_, consumer))) => Self::Reading(consumer),
+			Poll::Ready(Err(err)) => Self::Failed(err),
+			Poll::Pending => Self::Opening(open),
+		})
+	}
+
+	fn poll_reading(&mut self, waiter: &kio::Waiter) -> Poll<Result<&mut C, MoqError>> {
+		if let Self::Opening(open) = self {
+			match ready!(open.poll_ok(waiter)) {
+				Ok((_, consumer)) => *self = Self::Reading(consumer),
+				Err(err) => {
+					*self = Self::Failed(err.clone());
+					return Poll::Ready(Err(err.into()));
+				}
+			}
+		}
+		match self {
+			Self::Reading(consumer) => Poll::Ready(Ok(consumer)),
+			Self::Failed(err) => Poll::Ready(Err(err.clone().into())),
+			Self::Opening(..) => unreachable!("opened above"),
+		}
+	}
+}
+
+/// Opens a reader on a track at once, answering when the reader's own subscription resolves, so it
+/// subscribes without first waiting for the track's info.
+struct Opening<C>(Option<C>);
+
+impl<C: Subscribes> kio::Task for Opening<C> {
+	type Output = moq_mux::Result<C>;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+		ready!(self.0.as_mut().expect("answers once").poll_info(waiter))?;
+		Poll::Ready(Ok(self.0.take().expect("answers once")))
 	}
 }
 
@@ -130,6 +198,8 @@ pub struct MoqJsonSnapshotProducer {
 
 	/// Closed on finish or drop, which stops the refresh task.
 	alive: kio::Producer<()>,
+
+	hold: Hold,
 }
 
 impl MoqJsonSnapshotProducer {
@@ -168,6 +238,7 @@ impl Child for MoqJsonSnapshotProducer {
 		let producer = self.inner.lock().recover().take();
 		let _ = self.alive.close();
 		drop(producer);
+		self.hold.release();
 	}
 }
 
@@ -180,18 +251,14 @@ impl Drop for MoqJsonSnapshotProducer {
 }
 
 /// Refuse a track another broadcast created, whose catalog entry would advertise a track this
-/// broadcast does not carry. A finished track has left its family, so its owner cannot be
-/// checked, and it takes no new records anyway.
-fn same_broadcast(state: &crate::producer::BroadcastProducer, family: Option<&Children>) -> Result<(), MoqError> {
-	match family {
-		Some(family) if family.same(&state.children) => Ok(()),
-		Some(_) => Err(MoqError::Codec {
-			reason: "the track belongs to another broadcast".into(),
-		}),
-		None => Err(MoqError::Codec {
-			reason: "the track already finished".into(),
-		}),
-	}
+/// broadcast does not carry, or one that finished, which takes no new records.
+fn publishable(broadcast: &MoqBroadcastProducer, track: &Adopted<'_>) -> Result<(), MoqError> {
+	let reason = match Arc::ptr_eq(&broadcast.owner, track.owner) {
+		_ if track.finished => "the track already finished",
+		false => "the track belongs to another broadcast",
+		true => return Ok(()),
+	};
+	Err(MoqError::Codec { reason: reason.into() })
 }
 
 #[uniffi::export]
@@ -213,14 +280,14 @@ impl MoqJsonSnapshotProducer {
 	) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let config = moq_mux::json::Config::default().with_deltas(config.deltas);
-		let this = track.adopt(|track, family| {
-			let producer = broadcast.with_state(|state| {
-				same_broadcast(state, family)?;
-				Ok(state.catalog.json_snapshot::<Value>(track, config)?)
-			})?;
+		let this = track.adopt(|track| {
+			publishable(broadcast, &track)?;
+			let producer =
+				broadcast.with_state(|state| Ok(state.catalog.json_snapshot::<Value>(track.raw, config)?))?;
 			Ok(Self {
 				inner: Arc::new(std::sync::Mutex::new(Some(producer))),
 				alive: kio::Producer::new(()),
+				hold: Hold::new(track.owner),
 			})
 		})?;
 		crate::ffi::spawn(Self::refresh(this.inner.clone(), this.alive.consume()));
@@ -286,55 +353,7 @@ impl MoqJsonValue {
 /// Consumes a JSON snapshot track, yielding each reconstructed state or skipping to the newest.
 #[derive(uniffi::Object)]
 pub struct MoqJsonSnapshotConsumer {
-	reads: Polled<Snapshot>,
-}
-
-/// A snapshot track's reader, once its subscription answers.
-#[expect(
-	clippy::large_enum_variant,
-	reason = "one per consumer, opening only until its first read answers"
-)]
-enum Snapshot {
-	/// Opening through the broadcast's binding, which follows a cold on-demand claim onto its job.
-	Opening(moq_mux::binding::Open<SnapshotOpening>),
-	Reading(moq_json::snapshot::Consumer<Value>),
-	/// The subscription failed during construction, surfaced on the first read.
-	Failed(moq_mux::Error),
-}
-
-impl Snapshot {
-	fn poll_reading(
-		&mut self,
-		waiter: &kio::Waiter,
-	) -> Poll<Result<&mut moq_json::snapshot::Consumer<Value>, MoqError>> {
-		if let Self::Opening(open) = self {
-			match ready!(open.poll_ok(waiter)) {
-				Ok((_, consumer)) => *self = Self::Reading(consumer),
-				Err(err) => {
-					*self = Self::Failed(err.clone());
-					return Poll::Ready(Err(err.into()));
-				}
-			}
-		}
-		match self {
-			Self::Reading(consumer) => Poll::Ready(Ok(consumer)),
-			Self::Failed(err) => Poll::Ready(Err(err.clone().into())),
-			Self::Opening(..) => unreachable!("opened above"),
-		}
-	}
-}
-
-/// Opens a snapshot reader on a track at once, answering when the reader's own subscription
-/// resolves, so it subscribes without first waiting for the track's info.
-struct SnapshotOpening(Option<moq_json::snapshot::Consumer<Value>>);
-
-impl kio::Task for SnapshotOpening {
-	type Output = moq_mux::Result<moq_json::snapshot::Consumer<Value>>;
-
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
-		ready!(self.0.as_mut().expect("answers once").poll_info(waiter))?;
-		Poll::Ready(Ok(self.0.take().expect("answers once")))
-	}
+	reads: Polled<Reader<moq_json::snapshot::Consumer<Value>>>,
 }
 
 #[uniffi::export]
@@ -345,38 +364,27 @@ impl MoqJsonSnapshotConsumer {
 	/// On a cold on-demand path, its first read follows the claim onto the job it started, as
 	/// every read of `broadcast` does.
 	///
-	/// The consumer owns its subscription, at `config`'s priority and delay (null for priority 0 and
-	/// a zero delay): a read waits for it to resolve and fails if it cannot. Reads a compressed
-	/// track the same as a plain one.
-	#[uniffi::constructor(default(config = None))]
+	/// The consumer owns its subscription, asking for `subscription` (null for moq-net's defaults):
+	/// a read waits for it to resolve and fails if it cannot. A stated `delay.min` is refused as
+	/// unsupported. Reads a compressed track the same as a plain one.
+	///
+	/// A zero `delay.max` skips a snapshot the moment a newer one arrives. A reader that holds each
+	/// snapshot until media reaches its timestamp sets it to its playout delay, so a superseded
+	/// snapshot it may still need stays deliverable that long and `next()` yields it.
+	#[uniffi::constructor(default(subscription = None))]
 	pub fn new(
 		broadcast: &MoqBroadcastConsumer,
 		name: String,
-		config: Option<MoqJsonSnapshotConsumerConfig>,
+		subscription: Option<MoqSubscription>,
 	) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let config: moq_json::snapshot::consumer::Config = config.map(Into::into).unwrap_or_default();
-		let snapshot = match broadcast.routed_binding()? {
-			Some(binding) => {
-				let mut open = binding
-					.open(move |broadcast| {
-						Ok(SnapshotOpening(Some(moq_json::snapshot::Consumer::new(
-							broadcast.track(&name)?,
-							config.clone(),
-						))))
-					})
-					.into_inner();
-				// Start the subscription now so publisher demand is visible before the first read.
-				match open.poll_ok(&kio::Waiter::noop()) {
-					Poll::Ready(Ok((_, consumer))) => Snapshot::Reading(consumer),
-					Poll::Ready(Err(err)) => Snapshot::Failed(err),
-					Poll::Pending => Snapshot::Opening(open),
-				}
-			}
-			None => Snapshot::Reading(moq_json::snapshot::Consumer::new(broadcast.inner.track(&name)?, config)),
-		};
+		let reader = Reader::new(broadcast, name, subscription, |track, subscription| {
+			let mut config = moq_json::snapshot::consumer::Config::default();
+			config.subscription = subscription;
+			moq_json::snapshot::Consumer::new(track, config)
+		})?;
 		Ok(Arc::new(Self {
-			reads: Polled::new(snapshot).supervised(broadcast.driver.clone()),
+			reads: Polled::new(reader).supervised(broadcast.driver.clone()),
 		}))
 	}
 
@@ -386,8 +394,8 @@ impl MoqJsonSnapshotConsumer {
 	pub async fn next(&self) -> Result<Option<MoqJsonValue>, MoqError> {
 		let value = self
 			.reads
-			.wait(|snapshot, waiter| {
-				let consumer = ready!(snapshot.poll_reading(waiter))?;
+			.wait(|reader, waiter| {
+				let consumer = ready!(reader.poll_reading(waiter))?;
 				Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?))
 			})
 			.await?;
@@ -400,8 +408,8 @@ impl MoqJsonSnapshotConsumer {
 	pub async fn latest(&self) -> Result<Option<MoqJsonValue>, MoqError> {
 		let value = self
 			.reads
-			.wait(|snapshot, waiter| {
-				let consumer = ready!(snapshot.poll_reading(waiter))?;
+			.wait(|reader, waiter| {
+				let consumer = ready!(reader.poll_reading(waiter))?;
 				Poll::Ready(Ok(ready!(consumer.poll_latest(waiter))?))
 			})
 			.await?;
@@ -432,6 +440,7 @@ impl MoqJsonSnapshotConsumer {
 #[derive(uniffi::Object)]
 pub struct MoqJsonStreamProducer {
 	inner: std::sync::Mutex<Option<moq_mux::json::Stream<Value>>>,
+	hold: Hold,
 }
 
 impl Child for MoqJsonStreamProducer {
@@ -439,6 +448,7 @@ impl Child for MoqJsonStreamProducer {
 		let _guard = crate::ffi::enter();
 		let producer = self.inner.lock().recover().take();
 		drop(producer);
+		self.hold.release();
 	}
 }
 
@@ -464,13 +474,13 @@ impl MoqJsonStreamProducer {
 	pub fn new(broadcast: &MoqBroadcastProducer, track: &MoqTrackProducer) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let config = moq_mux::json::Config::default();
-		track.adopt(|track, family| {
-			let producer = broadcast.with_state(|state| {
-				same_broadcast(state, family)?;
-				Ok(state.catalog.json_stream::<Value>(track, config)?)
-			})?;
+		track.adopt(|track| {
+			publishable(broadcast, &track)?;
+			let producer =
+				broadcast.with_state(|state| Ok(state.catalog.json_stream::<Value>(track.raw, config)?))?;
 			Ok(Self {
 				inner: std::sync::Mutex::new(Some(producer)),
+				hold: Hold::new(track.owner),
 			})
 		})
 	}
@@ -512,22 +522,34 @@ impl MoqJsonStreamProducer {
 /// Consumes an ordered log of JSON records, yielding every record in order.
 #[derive(uniffi::Object)]
 pub struct MoqJsonStreamConsumer {
-	reads: Polled<(moq_json::stream::Consumer<Value>, Join)>,
+	reads: Polled<Reader<moq_json::stream::Consumer<Value>>>,
 }
 
 #[uniffi::export]
 impl MoqJsonStreamConsumer {
-	/// Read `track` as a JSON stream track (lossless append-log).
+	/// Subscribe to the track `name` on `broadcast` and read it as a JSON stream track (lossless
+	/// append-log).
 	///
-	/// Reads a compressed track the same as a plain one. Takes over `track`, whose handle is
-	/// closed afterward; errors if it has already read a group.
-	#[uniffi::constructor]
-	pub fn new(track: &MoqTrackConsumer) -> Result<Arc<Self>, MoqError> {
+	/// On a cold on-demand path, its first read follows the claim onto the job it started, as
+	/// every read of `broadcast` does.
+	///
+	/// The consumer owns its subscription, asking for `subscription` (null for moq-net's defaults)
+	/// oldest first: a read waits for it to resolve and fails if it cannot. A stated `delay.min` is
+	/// refused as unsupported. Reads a compressed track the same as a plain one.
+	#[uniffi::constructor(default(subscription = None))]
+	pub fn new(
+		broadcast: &MoqBroadcastConsumer,
+		name: String,
+		subscription: Option<MoqSubscription>,
+	) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let (track, join, driver) = track.take()?;
-		let consumer = moq_json::stream::Consumer::<Value>::new(track, Default::default());
+		let reader = Reader::new(broadcast, name, subscription, |track, subscription| {
+			let mut config = moq_json::stream::consumer::Config::default();
+			config.subscription = subscription;
+			moq_json::stream::Consumer::new(track, config)
+		})?;
 		Ok(Arc::new(Self {
-			reads: Polled::new((consumer, join)).supervised(driver),
+			reads: Polled::new(reader).supervised(broadcast.driver.clone()),
 		}))
 	}
 
@@ -535,7 +557,10 @@ impl MoqJsonStreamConsumer {
 	pub async fn next(&self) -> Result<Option<MoqJsonValue>, MoqError> {
 		let value = self
 			.reads
-			.wait(|(consumer, _), waiter| Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?)))
+			.wait(|reader, waiter| {
+				let consumer = ready!(reader.poll_reading(waiter))?;
+				Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?))
+			})
 			.await?;
 		MoqJsonValue::new(value)
 	}
@@ -575,9 +600,7 @@ pub struct MoqJsonWindowProducer {
 	/// Closed on finish or drop, which stops the refresh task.
 	alive: kio::Producer<()>,
 
-	/// The broadcast's children, which keep the finished window so a late subscriber still finds
-	/// it. `None` when the track had already finished before this handle took it.
-	family: Option<Children>,
+	hold: Hold,
 }
 
 impl MoqJsonWindowProducer {
@@ -628,6 +651,7 @@ impl Child for MoqJsonWindowProducer {
 		let producer = self.inner.lock().recover().take();
 		let _ = self.alive.close();
 		drop(producer);
+		self.hold.release();
 	}
 }
 
@@ -651,16 +675,18 @@ impl MoqJsonWindowProducer {
 	pub fn new(track: &MoqTrackProducer, config: MoqJsonWindowConfig) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let config = config.try_into()?;
-		let this = track.adopt(|track, family| {
-			if track.info().timescale.is_none() {
-				return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
+		let this = track.adopt(|Adopted { raw, owner, .. }| {
+			if raw.info().timescale.is_none() {
+				return Err(MoqError::Invalid {
+					reason: "every window edit is timed, so its track needs a timescale".into(),
+				});
 			}
 			Ok(Self {
 				inner: Arc::new(std::sync::Mutex::new(Some(moq_json::window::Producer::new(
-					track, config,
+					raw, config,
 				)))),
 				alive: kio::Producer::new(()),
-				family: family.cloned(),
+				hold: Hold::new(owner),
 			})
 		})?;
 		crate::ffi::spawn(Self::refresh(this.inner.clone(), this.alive.consume()));
@@ -710,12 +736,10 @@ impl MoqJsonWindowProducer {
 	/// The broadcast keeps the finished window until it ends, so a late subscriber still finds it.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
+		let owner = self.hold.owner()?;
 		let producer = self.inner.lock().checked()?.take().ok_or(MoqError::Closed)?;
 		let _ = self.alive.close();
-		let finished = producer.finish()?;
-		if let Some(family) = &self.family {
-			family.keep(finished);
-		}
+		owner.keep(producer.finish()?);
 		Ok(())
 	}
 }
@@ -793,22 +817,50 @@ impl MoqJsonWindowTimed {
 /// Consumes a sliding window of JSON records, yielding each push, pop, and skip in order.
 #[derive(uniffi::Object)]
 pub struct MoqJsonWindowConsumer {
-	reads: Polled<(moq_json::window::Consumer<Value>, Join)>,
+	reads: Polled<WindowReads>,
+}
+
+struct WindowReads {
+	reader: Reader<moq_json::window::Consumer<Value>>,
+	// The bindings deliver one push per record, all at the header's timestamp.
+	checkpoint: Option<WindowCheckpoint>,
+}
+
+struct WindowCheckpoint {
+	index: u64,
+	records: std::vec::IntoIter<Value>,
+	at: moq_net::Timestamp,
 }
 
 #[uniffi::export]
 impl MoqJsonWindowConsumer {
-	/// Read `track` as a JSON window track.
+	/// Subscribe to the track `name` on `broadcast` and read it as a JSON window track.
 	///
-	/// Reads a compressed track the same as a plain one. Takes over `track`, whose handle is
-	/// closed afterward; errors if it has already read a group.
-	#[uniffi::constructor]
-	pub fn new(track: &MoqTrackConsumer) -> Result<Arc<Self>, MoqError> {
+	/// On a cold on-demand path, its first read follows the claim onto the job it started, as
+	/// every read of `broadcast` does.
+	///
+	/// The consumer owns its subscription, asking for `subscription` (null for moq-net's defaults):
+	/// a read waits for it to resolve and fails if it cannot. A stated `delay.min` is refused as
+	/// unsupported. It subscribes again when its newest group is lost, and never repeats a change.
+	/// Reads a compressed track the same as a plain one.
+	#[uniffi::constructor(default(subscription = None))]
+	pub fn new(
+		broadcast: &MoqBroadcastConsumer,
+		name: String,
+		subscription: Option<MoqSubscription>,
+	) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let (track, join, driver) = track.take()?;
-		let consumer = moq_json::window::Consumer::<Value>::new(track, Default::default());
+		let reader = Reader::new(broadcast, name, subscription, |track, subscription| {
+			let mut config = moq_json::window::consumer::Config::default();
+			config.subscription = subscription;
+			moq_json::window::Consumer::new(track, config)
+		})?;
 		Ok(Arc::new(Self {
-			reads: Polled::new((consumer, join)).supervised(driver),
+			reads: Polled::new(WindowReads {
+				reader,
+				checkpoint: None,
+			})
+			.supervised(broadcast.driver.clone()),
 		}))
 	}
 
@@ -816,9 +868,43 @@ impl MoqJsonWindowConsumer {
 	///
 	/// Group rolls never surface: a restated record this reader already has yields nothing.
 	pub async fn next(&self) -> Result<Option<MoqJsonWindowTimed>, MoqError> {
+		use moq_json::{Timed, window::Event};
+
 		let event = self
 			.reads
-			.wait(|(consumer, _), waiter| Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?)))
+			.wait(|reads, waiter| {
+				loop {
+					if let Some(batch) = &mut reads.checkpoint {
+						let value = batch.records.next().expect("nonempty window checkpoint");
+						let push = Timed::new(
+							Event::Push {
+								index: batch.index,
+								value,
+							},
+							batch.at,
+						);
+						batch.index += 1;
+						if batch.records.len() == 0 {
+							reads.checkpoint = None;
+						}
+						return Poll::Ready(Ok(Some(push)));
+					}
+					let consumer = ready!(reads.reader.poll_reading(waiter))?;
+					let next = ready!(consumer.poll_next(waiter))?;
+					let Some(Timed {
+						value: Event::Checkpoint { index, records },
+						at,
+					}) = next
+					else {
+						return Poll::Ready(Ok(next));
+					};
+					reads.checkpoint = Some(WindowCheckpoint {
+						index,
+						records: records.into_iter(),
+						at,
+					});
+				}
+			})
 			.await?;
 		MoqJsonWindowTimed::new(event)
 	}

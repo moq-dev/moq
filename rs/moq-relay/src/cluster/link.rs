@@ -19,7 +19,7 @@ use super::{Options, Peer};
 /// It counts in the relay's drain from the moment it is taken, as the relay's own
 /// dialed links do, and the drain waits for that count with no deadline: one never
 /// drained or dropped keeps [`Relay::run`](crate::Relay::run) from returning. Once
-/// the [cluster drain](crate::Config::cluster_shutdown) starts (by default,
+/// the [cluster drain](crate::Builder::with_cluster_shutdown) starts (by default,
 /// [`Relay::shutdown`](crate::Relay::shutdown)), stop redialing the link, then
 /// pass the live session to [`drain`](Self::drain), or drop the link if no session is
 /// up; a session redialed after that runs uncounted and is cut off when the relay
@@ -71,6 +71,8 @@ pub struct PeerLinkConfig {
 	pub handover: Duration,
 	/// How to handle every GOAWAY. Defaults to [`moq_net::reconnect::Restart::Handoff`].
 	pub restart: moq_net::reconnect::Restart,
+	/// How long a session must stay up to count as healthy. Defaults to 1 s.
+	pub healthy: Duration,
 	/// Deadline for each dial and handshake. `None` waits indefinitely.
 	pub timeout: Option<Duration>,
 }
@@ -78,10 +80,14 @@ pub struct PeerLinkConfig {
 impl Default for PeerLinkConfig {
 	fn default() -> Self {
 		let config = moq_net::reconnect::Config::default();
+		let moq_net::reconnect::Mode::Redial { backoff, goaway, .. } = config.mode else {
+			unreachable!()
+		};
 		Self {
-			backoff: config.backoff,
-			handover: config.goaway.handover,
+			backoff,
+			handover: goaway.handover,
 			restart: moq_net::reconnect::Restart::Handoff,
+			healthy: config.healthy,
 			timeout: config.timeout,
 		}
 	}
@@ -104,7 +110,7 @@ impl PeerLink {
 	pub fn stats(&self) -> &moq_net::stats::Session {
 		&self.stats
 	}
-	/// Run this link until the [cluster drain](crate::Config::cluster_shutdown) or a terminal reconnect result.
+	/// Run this link until the [cluster drain](crate::Builder::with_cluster_shutdown) or a terminal reconnect result.
 	///
 	/// Each dial receives the link's origins, limits, stats and a stable random peer ID.
 	/// Override it with [`moq_net::Client::with_peer_node`] when the peer identity is known.
@@ -122,10 +128,15 @@ impl PeerLink {
 
 		let mut shutdown = self.serving.shutdown.clone();
 		let mut reconnect = moq_net::reconnect::Config::default();
-		reconnect.backoff = config.backoff;
-		reconnect.goaway.handover = config.handover;
-		reconnect.restart = config.restart;
+		let mut goaway = moq_net::reconnect::Handover::default();
+		goaway.handover = config.handover;
+		reconnect.mode = moq_net::reconnect::Mode::Redial {
+			backoff: config.backoff,
+			goaway,
+			restart: config.restart,
+		};
 		reconnect.timeout = config.timeout;
+		reconnect.healthy = config.healthy;
 		let mut policy = moq_net::Reconnect::<_, PeerError>::direct(reconnect, vec![()], kio::clock::now())?
 			.with_retry_from_startup(true);
 		let mut established = false;

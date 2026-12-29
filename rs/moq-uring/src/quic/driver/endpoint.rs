@@ -17,7 +17,7 @@ use std::task::Poll;
 use bytes::BytesMut;
 use kuic::{
 	Transmit,
-	endpoint::{ConnectionHandle, DatagramEvent, Dial, Incoming, Received},
+	endpoint::{Arrival, ConnectionHandle, DatagramEvent, Dial, Incoming, Received},
 };
 use rustc_hash::FxHashMap;
 
@@ -142,7 +142,8 @@ impl Endpoint {
 		// Every `udp::Socket` refuses to fragment, so a probe too large for the
 		// path is lost rather than delivered in pieces, and discovery can trust
 		// what arrives. Each connection's transport still decides whether to probe.
-		let mut endpoint = super::endpoint_config(socket.shard(), config.reset_secret, server, config.provider);
+
+		let mut endpoint = super::endpoint_config(socket.shard(), &config, server);
 		// The demux recognizes QUIC by its fixed bit.
 		endpoint.grease_quic_bit &= config.demux.is_none();
 		let endpoint = kuic::endpoint::Endpoint::new(endpoint, true)?;
@@ -368,8 +369,11 @@ impl Inner {
 		wall.sample(read, kio::clock::Wall::now());
 		self.wall.set(wall);
 		// The kernel's stamp, or the receive's own instant without one. One stamp covers a GRO
-		// coalesce, so only its first datagram reports an arrival.
-		let mut arrival = Some(packet.timestamp().and_then(|at| wall.map(at)).unwrap_or(read));
+		// coalesce, so only its first datagram reports it.
+		let mut arrival = Arrival {
+			at: packet.timestamp().and_then(|at| wall.map(at)).unwrap_or(read),
+			report: true,
+		};
 
 		let stride = packet.stride();
 		while !payload.is_empty() {
@@ -385,8 +389,9 @@ impl Inner {
 				local_ip: dst_ip,
 				ecn,
 				data: segment,
-				arrival: arrival.take(),
+				arrival: Some(arrival),
 			};
+			arrival.report = false;
 			let event = self.endpoint.borrow_mut().handle(now, received, &mut buf);
 			match event {
 				Some(DatagramEvent::ConnectionEvent(key, event)) => {

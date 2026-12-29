@@ -30,6 +30,12 @@ export type CameraOutput = {
 	 * screen is portrait, otherwise 0. Feed it to a Video.Capture, which checks the live frames.
 	 */
 	orientation: Getter<number>;
+	/**
+	 * What the browser reported once the device could not be opened or reopened, also in `state`. Clears on
+	 * the next attempt. A refused permission is the user's choice rather than an error: `state` reports
+	 * it as `dismissed`.
+	 */
+	error: Getter<Error | undefined>;
 };
 
 /** Captures video from a camera, tracking the available devices. */
@@ -61,6 +67,7 @@ export class Camera {
 	readonly #out = {
 		state: this.#state.state,
 		source: this.#state.source,
+		error: this.#state.error,
 		orientation: new Signal(0),
 	};
 	/** The derived outputs, read-only. */

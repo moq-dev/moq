@@ -96,7 +96,7 @@ async fn a_session_shares_its_link_with_tunnels_and_flows() {
 		assert!(session.link().is_some());
 
 		let connection = within(connecting.into_future()).await.unwrap();
-		assert_eq!(connection.transport(), Some(transport));
+		assert_eq!(connection.live().unwrap().transport, transport);
 		let event = within(announced.next()).await.unwrap();
 		assert!(
 			matches!(&event, moq_net::announce::Event::Present(update) if update.prefix.as_str() == "cam"),
@@ -137,7 +137,7 @@ async fn a_peer_without_links_gets_the_session_alone() {
 		let session = within(request.with_subscriber(heard).ok()).await.unwrap();
 		assert!(session.link().is_none());
 		let connection = within(connecting.into_future()).await.unwrap();
-		assert_eq!(connection.version(), Some(session.version()), "{transport}");
+		assert_eq!(connection.live().unwrap().version, session.version(), "{transport}");
 		within(announced.next()).await.unwrap();
 	}
 }
@@ -155,7 +155,7 @@ async fn a_client_offers_no_links_by_default() {
 		};
 		let _session = within(request.ok()).await.unwrap();
 		let connection = within(connecting.into_future()).await.unwrap();
-		assert_eq!(connection.transport(), Some(transport));
+		assert_eq!(connection.live().unwrap().transport, transport);
 	}
 }
 

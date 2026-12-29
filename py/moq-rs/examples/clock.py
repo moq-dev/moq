@@ -17,7 +17,7 @@ import moq
 
 
 async def publish(url: str, broadcast_name: str, track_name: str, insecure: bool) -> None:
-    async with moq.Client(url, tls=moq.ClientTls(insecure=insecure)) as client:
+    async with moq.Client(url, tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()) if insecure else None) as client:
         route = client.route(broadcast_name, hidden=True)
         track = route.broadcast.publish_track(track_name, moq.TrackInfo(timescale=1_000_000))
         route.announce()
@@ -40,7 +40,7 @@ async def publish(url: str, broadcast_name: str, track_name: str, insecure: bool
 
 
 async def subscribe(url: str, broadcast_name: str, track_name: str, insecure: bool) -> None:
-    async with moq.Client(url, tls=moq.ClientTls(insecure=insecure)) as client:
+    async with moq.Client(url, tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()) if insecure else None) as client:
         print(f"waiting for {broadcast_name!r} at {url}")
         broadcast = await client.follow(broadcast_name)
         assert broadcast is not None

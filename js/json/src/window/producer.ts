@@ -41,7 +41,7 @@ export class Producer<T> {
 	#failed?: Error;
 
 	/** Wrap a track to publish a window into it. */
-	constructor(config: Producer.Config) {
+	constructor(config: Producer.Config<T>) {
 		this.#track = config.track;
 		this.#encoder = new Encoder(config);
 
@@ -215,7 +215,7 @@ export class Producer<T> {
 /** Types for {@link Producer}. */
 export namespace Producer {
 	/** Window producer options, including the destination track. */
-	export type Config = CodecConfig & {
+	export type Config<T = unknown> = CodecConfig<T> & {
 		/** The track to write to. */
 		track: Moq.Track.Producer;
 	};

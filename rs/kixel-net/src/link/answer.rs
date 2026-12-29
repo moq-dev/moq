@@ -172,6 +172,14 @@ impl Answer {
 				stream.dead(false);
 				out.push(Route::Dead { hop, far });
 			}
+			Msg::Reach {
+				origin,
+				broadcast,
+				reach,
+			} => {
+				let held = self.routes.get(&origin).and_then(|sent| sent.claims.get(&broadcast));
+				out.extend(held.map(|held| Route::Reach { id: held.id, reach }));
+			}
 			Msg::Announce { changes } => {
 				for ((path, identity), change) in changes {
 					self.announce(stream, path, identity, change, out);

@@ -1,3 +1,7 @@
+[![Documentation](https://docs.rs/moq-transcode/badge.svg)](https://docs.rs/moq-transcode)
+[![Crates.io](https://img.shields.io/crates/v/moq-transcode.svg)](https://crates.io/crates/moq-transcode)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
+
 # moq-transcode
 
 Just-in-time live transcoding for hang broadcasts.
@@ -11,9 +15,9 @@ Nothing is encoded until someone asks, Cloudflare-style just-in-time per rung:
 
 - **Subscribe** through the live edge to start live encoding. Before a rung
   sees its first source group, use a live join or an open-ended range.
-  Active rungs share one source subscription and decoder. Set `Config::linger`
-  to keep encoding across brief gaps in live demand. A session budget disables
-  linger. Track-info queries, specific group fetches and past-only subscriptions
+  Active rungs share one source subscription and decoder. A linger in
+  `Config::lifecycle` keeps encoding across brief gaps in live demand.
+  Track-info queries, specific group fetches and past-only subscriptions
   never extend it. After linger, the rung finishes its open group unless it goes
   eight seconds without a decoded frame. Then it aborts the unwatched group
   and releases the session.
@@ -33,14 +37,11 @@ uses the Direct3D11 video processor by default; set
 `Config::output` to `Output::Cpu` to decode to CPU pixels and resize
 there.
 
-The features mirror `moq-video`: `nvidia`, `vaapi`, and `v4l2` are on by default
-along with pure-Rust `kodecs-h264` H.264 decoding, while software H.264 encoding
+The features mirror `moq-video`: the default feature set is empty, so add
+`nvidia`, `vaapi`, or `v4l2` explicitly for hardware backends. Pure-Rust
+`kodecs-h264` H.264 decoding is always enabled, while software H.264 encoding
 is opt-in (`openh264`, or the slower pure-Rust `kodecs-h264-encode`). Add
-`--features openh264` on a GPU-less host; a software-only build can use
-`--no-default-features --features openh264`. That feature also makes `openh264`
-the preferred software decoder. It starts only at IDR pictures, so open-GOP
-groups are aborted; set `Config::decoder`'s backend to `Named("kodecs-h264")` to
-transcode them.
+`--features openh264` on a GPU-less host for a software-only build.
 
 ## Library
 
@@ -71,9 +72,28 @@ catalog that declares no frame rate encodes its uncapped rungs at 30 fps.
 It uses the catalog, H.264 sequence headers and decoder flags to detect fields,
 keeping one frame per input frame at the original timestamp. NVDEC filters before
 scaling. Other decoders that return fields use a CPU filter that keeps the top
-field and interpolates missing rows before sharing the frame. OpenH264 and VA-API cannot
+field and interpolates missing rows before sharing the frame. kodecs-h264 and VA-API cannot
 open sources advertised as interlaced. Use `always` for combed video marked
 progressive or `off` to leave the decoded rows untouched.
+
+An idle rung holds no codec by default. A GPU driver opens NVDEC decoders and NVENC
+encoders one at a time across every process, so rungs gaining demand together wait for
+each other's. `Config::lifecycle` is one policy for the encoders:
+
+- `Lifecycle::OnDemand { linger }`, the default with no linger, opens one per rung with demand.
+- `Lifecycle::Limited(sessions)` does too, within a budget shared between transcoders.
+- `Lifecycle::Warm { linger }` keeps one open per published video rung, trading GPU memory
+  and idle sessions for the wait.
+
+`Config::decoder.pool` is the same trade for decoders, whatever the policy: it reuses NVDEC
+decoders between the transcoders sharing the pool.
+
+```rust
+config.lifecycle = moq_transcode::Lifecycle::Warm { linger: std::time::Duration::from_secs(5) };
+let idle = std::num::NonZeroUsize::new(4).unwrap();
+let pool = moq_video::decode::Pool::new(moq_video::decode::PoolConfig::new(idle));
+config.decoder.pool = Some(pool);
+```
 
 `Config::ladder` is a `Ladder`, built from rungs in any order:
 
@@ -166,7 +186,7 @@ Publish something first (e.g. `moq import capture` from
 [`moq-cli`](https://doc.moq.dev/bin/cli)), then:
 
 ```bash
-cargo run -p moq-transcode --example transcode -- \
+cargo run -p moq-transcode --features openh264,nvidia,vaapi,v4l2 --example transcode -- \
     --url http://localhost:4443/anon --source my-broadcast
 ```
 

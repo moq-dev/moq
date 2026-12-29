@@ -21,6 +21,7 @@ export namespace Source {
 		enabled: Getter<boolean>;
 	};
 	export type CameraOutput = {
+		error: Getter<Error | undefined>;
 		orientation: Getter<number>;
 		source: Getter<Source.Media | undefined>;
 		state: Getter<Source.State>;
@@ -71,6 +72,7 @@ export namespace Source {
 		enabled: Getter<boolean>;
 	};
 	export type FileOutput = {
+		error: Getter<Error | undefined>;
 		source: Getter<Source.Media | undefined>;
 		state: Getter<Source.State>;
 	};
@@ -94,6 +96,7 @@ export namespace Source {
 		enabled: Getter<boolean>;
 	};
 	export type MicrophoneOutput = {
+		error: Getter<Error | undefined>;
 		source: Getter<Source.Media | undefined>;
 		state: Getter<Source.State>;
 	};
@@ -113,6 +116,7 @@ export namespace Source {
 		enabled: Getter<boolean>;
 	};
 	export type ScreenOutput = {
+		error: Getter<Error | undefined>;
 		source: Getter<Source.Media | undefined>;
 		state: Getter<Source.State>;
 	};

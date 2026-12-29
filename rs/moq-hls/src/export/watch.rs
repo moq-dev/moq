@@ -69,6 +69,7 @@ impl Role {
 		let mut kept = catalog::hang::Catalog::default();
 		kept.video = catalog.video;
 		kept.audio = catalog.audio;
+		kept.text = catalog.text;
 		let (cost, share) = (limit::Cost::new(&kept), root.read().share);
 		if !cost.fits(share) {
 			tracing::warn!(

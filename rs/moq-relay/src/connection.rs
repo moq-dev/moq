@@ -38,7 +38,7 @@ impl From<auth::Error> for Rejection {
 pub struct Connection(Request);
 
 /// The requests a [`Connection`] serves: a moq-tokio one of either protocol, or an in-memory
-/// accepted session with `test-support`. An io_uring worker's runs through [`Serving`] itself,
+/// accepted session with `_test`. An io_uring worker's runs through [`Serving`] itself,
 /// since its future is not `Send`.
 #[expect(
 	clippy::large_enum_variant,
@@ -47,7 +47,7 @@ pub struct Connection(Request);
 enum Request {
 	Tokio(Serving<moq_tokio::server::Request>),
 	Link(Serving<crate::incoming::Linking>),
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	Accepted(Serving<crate::incoming::Accepted>),
 }
 
@@ -68,7 +68,7 @@ impl Connection {
 	}
 
 	/// Wrap an in-memory accepted session, as [`new`](Self::new) does a moq-tokio request.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub fn accepted(request: crate::incoming::Accepted, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
 		Self(Request::Accepted(Serving::new(request, cluster, auth)))
 	}
@@ -105,7 +105,7 @@ impl Connection {
 				let (lifecycle, shared, start) = serving.begin();
 				(lifecycle, shared, start)
 			}
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Request::Accepted(serving) => {
 				let (lifecycle, shared, start) = serving.begin();
 				(lifecycle, shared, start)
@@ -119,7 +119,7 @@ impl Connection {
 		Self(match request {
 			Request::Tokio(serving) => Request::Tokio(serving.map(lifecycle)),
 			Request::Link(serving) => Request::Link(serving.map(lifecycle)),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Request::Accepted(serving) => Request::Accepted(serving.map(lifecycle)),
 		})
 	}
@@ -164,7 +164,7 @@ impl<R: Incoming> Serving<R> {
 	}
 
 	/// See [`Connection::run`], for a request whose startup is not `Send`, or the simulator's.
-	#[cfg(any(uring, feature = "test-support"))]
+	#[cfg(any(uring, feature = "_test"))]
 	pub(crate) fn run(self) -> impl std::future::Future<Output = ()> {
 		let (lifecycle, shared, start) = self.begin();
 		lifecycle.start_then_serve(shared, start)

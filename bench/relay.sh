@@ -77,7 +77,11 @@ relay_config() {
                 '[listen.tcp]'
                 "bind = \"$RELAY_HOST:$((port + 2))\""
             )
-            if [[ $TRANSPORT == tls ]]; then stream_config+=('tls = true'); fi
+            if [[ $TRANSPORT == tls ]]; then
+                stream_config+=('tls = true')
+            else
+                stream_config+=('tls = false')
+            fi
             ;;
         wss)
             stream_config=(

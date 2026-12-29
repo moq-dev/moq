@@ -2,6 +2,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
 	collections::{BTreeMap, BTreeSet, VecDeque},
+	num::NonZeroU64,
 	sync::Arc,
 	task::Poll,
 	time::Duration,
@@ -141,15 +142,37 @@ pub(super) struct Subscriptions {
 
 /// The connection a subscription serves, so a bandwidth allocator can tell its own readers
 /// from another connection's and from local ones.
+///
+/// Several sessions can serve one allocator at once, each in an audience [`within`](Self::within)
+/// its own: a subscription there counts for the allocator's too.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Audience(u64);
+pub(crate) struct Audience {
+	id: NonZeroU64,
+	/// The one session among those `id` covers, or `None` for all of them.
+	session: Option<NonZeroU64>,
+}
 
 impl Audience {
 	/// A connection no subscription counts for yet.
 	// Only sessions adopt an audience.
 	pub(crate) fn new() -> Self {
+		Self {
+			id: Self::next(),
+			session: None,
+		}
+	}
+
+	/// One more session of this audience, which no subscription counts for yet.
+	pub(crate) fn within(self) -> Self {
+		Self {
+			id: self.id,
+			session: Some(Self::next()),
+		}
+	}
+
+	fn next() -> NonZeroU64 {
 		static NEXT: AtomicU64 = AtomicU64::new(0);
-		Self(NEXT.fetch_add(1, Ordering::Relaxed))
+		NonZeroU64::MIN.saturating_add(NEXT.fetch_add(1, Ordering::Relaxed))
 	}
 }
 
@@ -162,8 +185,8 @@ pub(super) struct Seat {
 impl Seat {
 	/// Count a subscription in `audience` on the track whose demand `subscriptions` is.
 	pub(super) fn new(subscriptions: SubscriptionsLock, audience: Audience) -> Self {
-		let mut wakes = subscriptions.lock().seat_in(audience, true);
-		wakes.wake();
+		let wakes = subscriptions.lock().seat_in(audience, true);
+		wakes.into_iter().for_each(|mut wakes| wakes.wake());
 		Self {
 			subscriptions,
 			audience,
@@ -173,8 +196,8 @@ impl Seat {
 
 impl Drop for Seat {
 	fn drop(&mut self) {
-		let mut wakes = self.subscriptions.lock().seat_in(self.audience, false);
-		wakes.wake();
+		let wakes = self.subscriptions.lock().seat_in(self.audience, false);
+		wakes.into_iter().for_each(|mut wakes| wakes.wake());
 	}
 }
 
@@ -465,9 +488,24 @@ impl Subscriptions {
 		}
 	}
 
-	/// Count a subscription in `audience`, or uncount one when not `seated`, waking the
-	/// audiences' watchers when `audience` gains its first or loses its last.
-	fn seat_in(&mut self, audience: Audience, seated: bool) -> kio::WaiterList {
+	/// Count a subscription in `audience` and the one it is [`within`](Audience::within), or
+	/// uncount one when not `seated`, waking each one's watchers when it gains its first or
+	/// loses its last.
+	fn seat_in(&mut self, audience: Audience, seated: bool) -> [kio::WaiterList; 2] {
+		let all = Audience {
+			session: None,
+			..audience
+		};
+		[
+			self.seat_one(all, seated),
+			match audience.session {
+				Some(_) => self.seat_one(audience, seated),
+				None => Default::default(),
+			},
+		]
+	}
+
+	fn seat_one(&mut self, audience: Audience, seated: bool) -> kio::WaiterList {
 		let moved = match seated {
 			true => add(&mut self.audiences, audience),
 			false => remove(&mut self.audiences, audience),

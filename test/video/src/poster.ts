@@ -2,7 +2,6 @@ import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Legacy, MAX_AGE } from "@moq/hang/container";
 import { Origin, Path, Time } from "@moq/net";
-import { Signal } from "@moq/signals";
 import { Player } from "@moq/watch";
 
 // Real WebCodecs and rendering, with publication controlled independently of wall time.
@@ -46,11 +45,8 @@ async function poster(audio: boolean, buffered: boolean, initiallyPaused = false
 	producerRoute.announce();
 	const canvas = document.createElement("canvas");
 	document.body.append(canvas);
-	const enabled = new Signal(true);
-	const paused = new Signal(initiallyPaused);
 	const player = new Player({
-		enabled,
-		paused,
+		paused: initiallyPaused,
 		origin,
 		name,
 		catalogFormat: "manual",
@@ -92,8 +88,8 @@ async function poster(audio: boolean, buffered: boolean, initiallyPaused = false
 	};
 	return {
 		push,
-		enabled: (value: boolean) => enabled.set(value),
-		paused: (value: boolean) => paused.set(value),
+		enabled: (value: boolean) => player.controls.enabled.set(value),
+		paused: (value: boolean) => player.controls.paused.set(value),
 		async audio() {
 			if (!audioTrack) throw new Error("no audio track");
 			const encode = new AudioEncoder({
@@ -136,7 +132,7 @@ async function poster(audio: boolean, buffered: boolean, initiallyPaused = false
 				decoded: !!player.video.out.frame.peek(),
 				downloading: player.video.in.enabled.peek(),
 				playing: player.sync.playing.peek(),
-				paused: player.in.paused.peek(),
+				paused: player.controls.paused.peek(),
 				color: rgba[0] > 160 ? "red" : rgba[2] > 160 ? "blue" : "black",
 				audioTimestamp: player.audio.out.timestamp.peek()?.asMillis(),
 				audioState: player.audio.out.context.peek()?.state,

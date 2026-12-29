@@ -15,9 +15,9 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 ```
 
-- **Catalog**: Zod schemas (`Catalog.RootSchema`, extensible via `z.extend`), live watching (`Catalog.watch(broadcast, { delay })`), and rendition ranking (`Catalog.Video.ranked`, `Catalog.Audio.ranked`).
-- **Containers**: `Container.Legacy`, `Container.Loc`, and optional `@moq/hang/cmaf` for fMP4 decoding.
-- **Codec helpers**: `Catalog.Aac`, `Catalog.Opus`, and `Catalog.Hex`.
+- **Catalog**: opaque `zod/mini` schemas (`Catalog.RootSchema`, and `Catalog.extend({ ... })` taking `zod/mini` schemas to validate custom root sections; use `.parse()`/`.safeParse()`, not classic Zod combinators like `.extend()`/`.shape`), live watching (`Catalog.watch(broadcast, { delay })`), and rendition ranking (`Catalog.Video.ranked`, `Catalog.Audio.ranked`).
+- **Containers**: `Container.Legacy`, `Container.Loc`, `Container.Cts`, `Container.Raw`, and optional `@moq/hang/cmaf` for fMP4 decoding.
+- **Codec & telemetry helpers**: `Catalog.Aac`, `Catalog.Opus`, `Catalog.Hex`, plus `Health`, `Stats`, `Report`, and `Thumbnail`.
 
 ## Wall clock
 
@@ -31,3 +31,5 @@ for await (const { value: root } of Catalog.watch(broadcast)) {
 	const captured = Catalog.wallClockTime(clock, Math.floor(frame.timestamp.asMicros()), 1_000_000);
 }
 ```
+
+To align live broadcasts on the same page, pass a shared [`Watch.Timeline`](/lib/js/watch#playing-in-step) to their players. Each uses its own catalog clock to place its frames.

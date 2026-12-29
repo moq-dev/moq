@@ -9,7 +9,7 @@ use crate::{
 	route::{
 		NodeName,
 		node::{Attr, Claim},
-		relay::{Hop, Offer},
+		relay::{Hop, Offer, Reach},
 	},
 	stream::{Metadata, RefuseCode},
 };
@@ -90,9 +90,10 @@ fn setup_layout() {
 		services: [Service::Moq, Service::Stream].into(),
 		probe: ProbeLevel::Increase,
 		implementation: Some("a/1 é/2".to_owned()),
+		reach: [Service::Moq].into(),
 	};
 	let bytes = [
-		&[38, 8][..],
+		&[41, 9][..],
 		&[1, 1, 9],
 		&[2, 4, b'/', b'a', b'?', b'b'],
 		&[3, 1, 3],
@@ -101,6 +102,7 @@ fn setup_layout() {
 		&[6, 2, 0x10, 0x20],
 		&[7, 1, 2],
 		&[8, 8, b'a', b'/', b'1', b' ', 0xc3, 0xa9, b'/', b'2'],
+		&[9, 1, 0x20],
 	]
 	.concat();
 	golden(setup, &bytes);
@@ -289,14 +291,18 @@ fn route_layout() {
 		far: NodeName::new(node(2)),
 	};
 	golden(dead, &typed(9, &[1, 0, 6, 2, 0]));
+	for (reach, byte) in [(Reach::Open, 0), (Reach::Detour, 1), (Reach::Shut, 2)] {
+		golden(Route::Reach { id: 4, reach }, &typed(10, &[4, byte]));
+	}
 }
 
 #[test]
 fn route_messages_refuse_nonsense() {
-	let refused: [(u8, &[u8]); 15] = [
-		// Unknown types, the first of them the DRAIN of `moq-lite-07`, well-formed there.
-		(0x0a, &[2, 0]),
+	let refused: [(u8, &[u8]); 16] = [
+		// An unknown type, and a claim of an unknown reach or none.
 		(0x0b, &[]),
+		(0x0a, &[2, 3]),
+		(0x0a, &[2]),
 		// A tail, a flag of 2, and a field cut short.
 		(6, &[0]),
 		(1, &[4, 2]),

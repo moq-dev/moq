@@ -10,9 +10,9 @@
 //! and catalog clock. A server close, failure, timeline jump, or incompatible resume ends the
 //! pull. After [`End::Jumped`], restart under a fresh identity with a fresh catalog. Two
 //! sessions (say a camera's SD and HD URLs) can publish renditions of one broadcast by
-//! sharing its catalog; each shifts onto the catalog's clock.
-//! [`Client::pull_finished`] additionally returns finished rendition handles. Keep those handles
-//! alive until after `catalog.finish()` so late subscribers still see the finished renditions.
+//! sharing its catalog. Each shifts onto the catalog's clock.
+//! [`Client::pull`] returns both the [`End`] reason and a [`Finished`] handle. Keep the handle
+//! alive through `catalog.finish()` so late subscribers still see the finished renditions.
 //!
 //! `moq import rtsp` in `moq-cli` wraps this with reconnect and a fresh identity per run.
 //!
@@ -22,7 +22,7 @@
 
 mod client;
 mod error;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "_test"))]
 pub mod fake;
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;

@@ -3497,7 +3497,8 @@ impl Subscriber {
 			return Ok(None);
 		};
 		// The Group ID rides beside the datagram, so a relay forwards it unchanged.
-		if let Err(err) = producer.write_wire(crate::datagram::Datagram::new(timestamp, payload), datagram.group_id) {
+		let received = crate::datagram::Datagram::new(timestamp, payload);
+		if let Err(err) = producer.write_received(received, Some(datagram.group_id)) {
 			tracing::debug!(%err, "dropping a datagram the track refused");
 		}
 		Ok(None)

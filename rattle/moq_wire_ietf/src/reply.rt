@@ -1,0 +1,526 @@
+//! What a peer gets of what is over: the answer to a FETCH or a TRACK_STATUS, and the head of a subscription.
+
+use std::collections::BTreeMap;
+
+use fetch_coalesce::span::{End, Order as Way, Span, Start};
+use group_cache::group::{Group, Prev as Before, State};
+use kio::clock::Instant;
+use live_track::id::{Id, Prev};
+use live_track::reader::Cursor;
+use live_track::ring;
+use live_track::track::{LiveTrack, Step};
+use moq_coding::coding::{EncodeError, Encoder};
+use moq_wire_ietf_data::{fetch, props};
+use moq_wire_ietf_session::{Answer, Open, Session, Transport};
+use moq_wire_ietf_wire::filter::{Filter, Last, Location, Order, WHOLE_GROUP};
+use moq_wire_ietf_wire::message::Wanted;
+use moq_wire_ietf_wire::params::Params;
+use moq_wire_ietf_wire::{Version, error::request, error::stream};
+use slab_store::store::{SliceRef, StreamSlab};
+
+use crate::facts::{DEFAULT_PRIORITY, Facts};
+use crate::place::{Places, gap, properties};
+use crate::serve::{Cut, rank, said, write};
+
+/// What a FETCH or a fill is about.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// Whole groups, which a [`Past`](track_reader::past::Past) brings.
+    pub span: Option<Span>,
+    /// The frames after those, which the live track has.
+    pub head: Option<Cut>,
+    /// The first object, and the last one if that isn't the last of its group. Those of the same groups beyond these don't go.
+    pub first: Location,
+    pub last: Option<Location>,
+}
+
+/// Whether the peer leaves it to us where a FETCH ends. [`plan`] then has to know the newest object.
+pub fn is_open_ended(wanted: &Wanted, params: &Params) -> bool {
+    match wanted {
+        Wanted::Track(_) => !matches!(params.filter, Some(Filter::Range { last: Some(_), .. })),
+        Wanted::Range { .. } | Wanted::Joining { .. } | Wanted::JoiningAt { .. } => false,
+    }
+}
+
+fn span(from: u64, end: u64) -> Option<Span> {
+    if from < end { Some(Span { from: Start::Key(from), end: End::Before(end), order: Way::Ascending }) } else { None }
+}
+
+/// Everything from a group on up to the newest object.
+fn up_to(from: u64, cut: Cut) -> Result<Plan, u64> {
+    if from > cut.key {
+        return Err(request::INVALID_RANGE);
+    }
+    let first = Location { group: from, object: 0 };
+    Ok(Plan { span: span(from, cut.key), head: Some(cut), first, last: None })
+}
+
+/// The first of the last so many groups. Only groups that are numbered one by one can be counted.
+fn back(cut: Cut, groups: u64, is_timed: bool) -> Result<u64, u64> {
+    if groups > 0 && is_timed {
+        return Err(request::NOT_SUPPORTED);
+    }
+    Ok(cut.key.saturating_sub(groups))
+}
+
+fn filtered(filter: Option<Filter>, newest: Option<Cut>, is_timed: bool) -> Result<Plan, u64> {
+    if let Some(Filter::Range { start, last: Some(Last { group, object }) }) = filter {
+        if group < start.group || group == start.group && object.map_or(false, |object| object < start.object) {
+            return Err(request::INVALID_RANGE);
+        }
+        let plan = match newest {
+            Some(cut) if group >= cut.key => up_to(start.group, cut)?,
+            _ => {
+                let span = span(start.group, group.saturating_add(1));
+                Plan { span, head: None, first: start, last: None }
+            }
+        };
+        return Ok(Plan { first: start, last: object.map(|object| Location { group, object }), ..plan });
+    }
+    let Some(cut) = newest else { return Err(request::NOT_SUPPORTED) };
+    match filter {
+        None | Some(Filter::All) => up_to(0, cut),
+        Some(Filter::Next) | Some(Filter::Back(0)) => Err(request::INVALID_RANGE),
+        Some(Filter::Back(groups)) => up_to(back(cut, groups.saturating_sub(1), is_timed)?, cut),
+        Some(Filter::Range { start, .. }) => Ok(Plan { first: start, ..up_to(start.group, cut)? }),
+    }
+}
+
+/// Groups go out only in ascending order, which one that is alone has in any case.
+fn ordered(plan: Plan, order: Option<Order>) -> Result<Plan, u64> {
+    let past = match plan.span {
+        Some(Span { from: Start::Key(from), end: End::Before(end), .. }) => end.saturating_sub(from),
+        _ => 0,
+    };
+    let groups = past.saturating_add(plan.head.is_some() as u64);
+    if groups > 1 && order == Some(Order::Descending) { Err(request::NOT_SUPPORTED) } else { Ok(plan) }
+}
+
+/// What a FETCH is about, or why it is refused. `newest` is the newest object if that is known here, or the
+/// [cut](crate::Serve::cut) of the subscription that a joining one names.
+pub fn plan(wanted: &Wanted, params: &Params, newest: Option<Cut>, is_timed: bool) -> Result<Plan, u64> {
+    if params.is_ranged {
+        return Err(request::INVALID_FILTER);
+    }
+    let plan = match wanted {
+        Wanted::Track(_) => filtered(params.filter, newest, is_timed),
+        Wanted::Range { start, end, .. } => {
+            // It names the object after the last.
+            let last = Some(Last { group: end.group, object: end.object.checked_sub(1) });
+            filtered(Some(Filter::Range { start: *start, last }), newest, is_timed)
+        }
+        Wanted::Joining { back: groups, .. } => {
+            let Some(cut) = newest else { return Err(request::INVALID_RANGE) };
+            up_to(back(cut, *groups, is_timed)?, cut)
+        }
+        Wanted::JoiningAt { group, .. } => {
+            let Some(cut) = newest else { return Err(request::INVALID_RANGE) };
+            up_to(*group, cut)
+        }
+    }?;
+    ordered(plan, params.order)
+}
+
+/// What a fill of a subscription with these parameters is about. `None` if there is none, or nothing in it.
+pub fn fill(params: &Params, newest: Option<Cut>, is_timed: bool) -> Result<Option<Plan>, u64> {
+    let (Some(fill), Some(cut)) = (params.fill, newest) else { return Ok(None) };
+    let filter = fill.filter.or(params.filter);
+    match filter {
+        Some(Filter::Next) | Some(Filter::Back(0)) => Ok(None),
+        Some(Filter::Range { start, .. }) if start.group > cut.key => Ok(None),
+        filter => Ok(Some(ordered(filtered(filter, newest, is_timed)?, fill.order)?)),
+    }
+}
+
+/// Answers a TRACK_STATUS.
+pub fn status<T: Transport>(
+    id: u64,
+    params: &Params,
+    largest: Option<Location>,
+    facts: &Facts,
+    session: &mut Session,
+    out: &mut T,
+) {
+    let Some(properties) = said(facts, params, session.version()) else {
+        return session.refuse(id, request::UNSUPPORTED_EXTENSION, out);
+    };
+    if session.accept(id, Answer::Ok { params: Params { largest, ..Params::default() }, properties }, out) {
+        session.finish(id, out);
+    }
+}
+
+/// A stream with the groups of a FETCH or of a fill, one after another. Its owner gets the groups and hands them over, in order.
+/// It hands the same one over again until that is all sent, and waits for the transport in between.
+#[derive(Drop)]
+pub struct Reply {
+    id: u64,
+    version: Version,
+    is_fill: bool,
+    subscriber: u8,
+    facts: Facts,
+    stream: Option<u64>,
+    writer: Option<fetch::Writer>,
+    /// The group under way, its next frame, and how much of that went once its header did.
+    places: Option<Places>,
+    next: u64,
+    piece: Option<usize>,
+    /// What isn't there, by its first group: the group after its last, and whether that is known. Each waits for its turn, of which
+    /// there are no more than of groups that the cache has in the span.
+    gaps: BTreeMap<u64, (u64, bool)>,
+    /// All before this group is said.
+    said: u64,
+    first: Location,
+    last: Option<Location>,
+}
+
+impl Reply {
+    /// The answer to the FETCH with this id, or the fill of the SUBSCRIBE or the REQUEST_UPDATE with it.
+    pub fn new(id: u64, is_fill: bool, params: &Params, facts: &Facts, version: Version) -> Reply {
+        Reply {
+            id,
+            version,
+            is_fill,
+            subscriber: params.priority.unwrap_or(DEFAULT_PRIORITY),
+            facts: facts.clone(),
+            stream: None,
+            writer: None,
+            places: None,
+            next: 0,
+            piece: None,
+            gaps: BTreeMap::new(),
+            said: 0,
+            first: Location::default(),
+            last: None,
+        }
+    }
+
+    pub fn stream(&self) -> Option<u64> {
+        self.stream
+    }
+
+    /// Whether there is no room for more just now.
+    pub fn is_full<T: Transport>(&self, out: &T) -> bool {
+        match self.stream {
+            Some(stream) => out.is_full(stream),
+            None => false,
+        }
+    }
+
+    /// Opens the stream, and answers the FETCH with how far it goes. False if the request is gone.
+    pub fn begin<T: Transport>(
+        &mut self,
+        plan: Plan,
+        params: &Params,
+        is_last: bool,
+        session: &mut Session,
+        out: &mut T,
+    ) -> bool {
+        self.first = plan.first;
+        self.last = plan.last;
+        if !self.is_fill {
+            let mut end = match plan {
+                Plan { head: Some(cut), .. } => Last { group: cut.key, object: Some(cut.location.object) },
+                Plan { span: Some(Span { end: End::Before(end), .. }), .. } => {
+                    Last { group: end.saturating_sub(1), object: None }
+                }
+                _ => Last { group: 0, object: None },
+            };
+            if let Some(Location { group, object: last }) = plan.last {
+                if group == end.group {
+                    end.object = Some(end.object.map_or(last, |object| object.min(last)));
+                }
+            }
+            // One that wants less doesn't get to the newest object.
+            let largest = match plan.head {
+                Some(cut) if plan.last.map_or(true, |last| !last.before(cut.location)) => Some(cut.location),
+                _ => None,
+            };
+            let Some(properties) = said(&self.facts, params, self.version) else {
+                session.refuse(self.id, request::UNSUPPORTED_EXTENSION, out);
+                return false;
+            };
+            if !session.accept(self.id, Answer::Fetched { is_end: is_last, end, largest, properties }, out) {
+                return false;
+            }
+        }
+        let mut w = Encoder::new(Vec::new(), self.version.form());
+        let Ok(writer) = fetch::Writer::new(self.id, self.version, &mut w) else { return false };
+        let rank = rank(self.subscriber, self.facts.priority, Order::Ascending, 0);
+        let stream = session.open(Open::Data(rank), out);
+        out.write(stream, &w.finish());
+        self.stream = Some(stream);
+        self.writer = Some(writer);
+        true
+    }
+
+    /// The peer wants it sooner or later than before.
+    pub fn update<T: Transport>(&mut self, priority: u8, out: &mut T) {
+        self.subscriber = priority;
+        if let Some(stream) = self.stream {
+            out.rank(stream, rank(priority, self.facts.priority, Order::Ascending, 0));
+        }
+    }
+
+    /// Writes the start of the next frame. False if that isn't one that the peer wants.
+    fn object<T: Transport>(
+        &mut self,
+        id: Option<Id>,
+        key: u64,
+        ts: u64,
+        ext: Option<&SliceRef>,
+        len: u32,
+        slab: &StreamSlab,
+        out: &mut T,
+    ) -> Result<bool, EncodeError> {
+        let (Some(stream), Some(writer)) = (self.stream, &mut self.writer) else {
+            return Err(EncodeError::InvalidState);
+        };
+        let mut places = self.places.unwrap_or(Places::new(key, self.facts.timescale > 0));
+        let (object, tie) = places.place(ts);
+        self.places = Some(places);
+        let is_early = key == self.first.group && object < self.first.object;
+        if is_early || self.last.map_or(false, |last| key == last.group && object > last.object) {
+            return Ok(false);
+        }
+        let group_gap = if self.next == 0 { id.and_then(gap) } else { None };
+        let list = properties(ext, self.facts.version(), self.version, group_gap, tie, slab);
+        let mut w = Encoder::new(Vec::new(), self.version.form());
+        writer.object(Location { group: key, object }, self.facts.priority, &list, len, &mut w)?;
+        out.write(stream, &w.finish());
+        Ok(true)
+    }
+
+    /// Says how a group ends.
+    fn close_group<T: Transport>(
+        &mut self,
+        key: u64,
+        end: Result<Option<u64>, ()>,
+        out: &mut T,
+    ) -> Result<(), EncodeError> {
+        let (Some(stream), Some(writer)) = (self.stream, &mut self.writer) else {
+            return Err(EncodeError::InvalidState);
+        };
+        let mut places = self.places.take().unwrap_or(Places::new(key, self.facts.timescale > 0));
+        self.next = 0;
+        self.piece = None;
+        self.said = key.saturating_add(1);
+        let last = self.last.filter(|last| last.group == key).map(|last| last.object);
+        if let Some(last) = last {
+            if places.last.map_or(false, |object| object >= last) {
+                // The peer didn't ask for its end.
+                return Ok(());
+            }
+        }
+        let mut w = Encoder::new(Vec::new(), self.version.form());
+        match end {
+            Ok(end_ts) => {
+                if let (Some(ts), true) = (end_ts, self.facts.timescale > 0) {
+                    let (object, tie) = places.place(ts);
+                    if last.map_or(false, |last| object > last) {
+                        return Ok(());
+                    }
+                    let fin = props::Object { tie, is_fin: true, ..props::Object::default() };
+                    let list = fin.write(self.version).unwrap_or(Vec::new());
+                    writer.object(Location { group: key, object }, self.facts.priority, &list, 0, &mut w)?;
+                }
+                writer.end(&mut w)?;
+            }
+            // There may be more of it.
+            Err(()) => {
+                let object = last.unwrap_or(WHOLE_GROUP);
+                writer.range(Location { group: key, object }, false, &mut w)?;
+            }
+        }
+        out.write(stream, &w.finish());
+        Ok(())
+    }
+
+    /// Sends a whole group, or as much as there is room for. True once that is all.
+    pub fn group<T: Transport>(
+        &mut self,
+        group: &Group,
+        slab: &StreamSlab,
+        out: &mut T,
+    ) -> Result<bool, EncodeError> {
+        let Some(stream) = self.stream else { return Err(EncodeError::InvalidState) };
+        let key = group.key();
+        self.catch_up(key, out)?;
+        let id = Id::new(
+            key,
+            match group.prev() {
+                Before::First => Prev::First,
+                Before::Group(before) => Prev::Group(before),
+                Before::Unknown => Prev::Unknown,
+            },
+        );
+        for _ in 0..=group.frames().len() {
+            let Some(frame) = usize::try_from(self.next).ok().and_then(|at| group.frames().get(at)) else { break };
+            if out.is_full(stream) {
+                return Ok(false);
+            }
+            if self.piece.is_none() {
+                let mut len = match &frame.payload {
+                    Some(piece) => piece.len(),
+                    None => 0,
+                };
+                for piece in frame.rest.iter() {
+                    len = len.saturating_add(piece.len());
+                }
+                if !self.object(id, key, frame.ts, frame.ext.as_ref(), len, slab, out)? {
+                    self.next = self.next.saturating_add(1);
+                    continue;
+                }
+            }
+            let mut at = self.piece.unwrap_or(0);
+            for _ in at..=frame.rest.len() {
+                let piece = match at.checked_sub(1) {
+                    None => frame.payload.as_ref(),
+                    Some(at) => frame.rest.get(at),
+                };
+                if out.is_full(stream) {
+                    self.piece = Some(at);
+                    return Ok(false);
+                }
+                if let Some(bytes) = piece.and_then(|piece| slab.get(piece)) {
+                    out.write(stream, bytes);
+                }
+                at = at.saturating_add(1);
+            }
+            self.piece = None;
+            self.next = self.next.saturating_add(1);
+        }
+        let end = match group.state() {
+            State::Complete { end_ts } => Ok(end_ts),
+            State::Incomplete(_) => Err(()),
+        };
+        self.close_group(key, end, out)?;
+        Ok(true)
+    }
+
+    /// These groups never were, or nobody can tell. The peer gets to know once all before that is said, whatever the order in which
+    /// this comes.
+    pub fn absent(&mut self, start: u64, end: u64, is_known: bool) {
+        if start < end {
+            self.gaps.insert(start, (end, is_known));
+        }
+    }
+
+    /// Says what isn't there before a group.
+    fn catch_up<T: Transport>(&mut self, key: u64, out: &mut T) -> Result<(), EncodeError> {
+        for _ in 0..self.gaps.len() {
+            let Some((start, (end, is_known))) = self.gaps.first_key_value().map(|it| (*it.0, *it.1)) else { break };
+            if start >= key {
+                break;
+            }
+            self.gaps.remove(&start);
+            if let Some((after, was_known)) = self.gaps.get(&end).copied() {
+                if was_known == is_known && end < key {
+                    // Both in one.
+                    self.gaps.remove(&end);
+                    self.gaps.insert(start, (after, is_known));
+                    continue;
+                }
+            }
+            let Some(last) = end.checked_sub(1) else { continue };
+            if end <= self.said {
+                continue;
+            }
+            let (Some(stream), Some(writer)) = (self.stream, &mut self.writer) else {
+                return Err(EncodeError::InvalidState);
+            };
+            let mut w = Encoder::new(Vec::new(), self.version.form());
+            writer.range(Location { group: last, object: WHOLE_GROUP }, is_known, &mut w)?;
+            out.write(stream, &w.finish());
+            self.said = end;
+        }
+        Ok(())
+    }
+
+    /// Sends the frames of the newest group up to the cut. True once that is all.
+    pub fn head<T: Transport>(
+        &mut self,
+        cut: Cut,
+        id: Option<Id>,
+        track: &LiveTrack,
+        slab: &StreamSlab,
+        out: &mut T,
+    ) -> Result<bool, EncodeError> {
+        let Some(stream) = self.stream else { return Err(EncodeError::InvalidState) };
+        self.catch_up(cut.key, out)?;
+        for _ in 0..u64::MAX {
+            if self.next >= cut.frames {
+                break;
+            }
+            if out.is_full(stream) {
+                return Ok(false);
+            }
+            let mut cursor = Cursor::new(cut.key, self.next);
+            let Step::Frame { frame, .. } = track.next_frame(&mut cursor, Instant::from_nanos(0), None) else {
+                // The track let go of it.
+                return Err(EncodeError::InvalidState);
+            };
+            if self.piece.is_none() {
+                if !self.object(id, cut.key, frame.ts, frame.ext.as_ref(), frame.payload.len(), slab, out)? {
+                    self.next = self.next.saturating_add(1);
+                    continue;
+                }
+            }
+            let mut at = self.piece.unwrap_or(0);
+            if !write(&frame.payload, &mut at, stream, slab, out) {
+                self.piece = Some(at);
+                return Ok(false);
+            }
+            self.piece = None;
+            self.next = self.next.saturating_add(1);
+        }
+        // Whoever reads this knows that the group goes on after it, unless it is told otherwise.
+        if let Some(ring::End::Complete { end_ts }) = track.end_of(cut.key) {
+            if track.frames(cut.key).map_or(false, |frames| frames.1 == cut.frames) {
+                self.close_group(cut.key, Ok(end_ts), out)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// That was all.
+    pub fn finish<T: Transport>(mut self, session: &mut Session, out: &mut T) {
+        if self.catch_up(u64::MAX, out).is_err() {
+            return self.fail(request::INTERNAL_ERROR, session, out);
+        }
+        if let Some(stream) = self.stream {
+            out.finish(stream);
+        }
+        if !self.is_fill {
+            session.finish(self.id, out);
+        }
+    }
+
+    /// There is no more of it, whatever the reason.
+    pub fn fail<T: Transport>(self, code: u64, session: &mut Session, out: &mut T) {
+        match self.stream {
+            Some(stream) => {
+                out.reset(stream, stream::INTERNAL_ERROR);
+                if !self.is_fill {
+                    session.finish(self.id, out);
+                }
+            }
+            None if !self.is_fill => session.refuse(self.id, code, out),
+            None => {
+                // Nothing but the stream itself can say that a fill failed.
+                let mut w = Encoder::new(Vec::new(), self.version.form());
+                if fetch::Writer::new(self.id, self.version, &mut w).is_ok() {
+                    let stream = session.open(Open::Data(rank(self.subscriber, 0, Order::Ascending, 0)), out);
+                    out.write(stream, &w.finish());
+                    out.reset(stream, stream::INTERNAL_ERROR);
+                }
+            }
+        }
+    }
+
+    /// The peer doesn't want it any more.
+    pub fn close<T: Transport>(self, out: &mut T) {
+        if let Some(stream) = self.stream {
+            out.reset(stream, stream::CANCELLED);
+        }
+    }
+}

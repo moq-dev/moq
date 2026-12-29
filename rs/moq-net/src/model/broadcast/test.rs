@@ -1892,6 +1892,40 @@ async fn a_kept_track_ends_bounded_reads_cleanly_and_live_ones_dropped() {
 	assert!(matches!(live.recv_group().await, Err(Error::Dropped)));
 }
 
+/// A live join a relay already placed names the groups it reads, so one ending below a finished
+/// track's end reads the same once the producer left, handler or not, though no group starts
+/// there: it was refused as a track never published.
+#[kio::test]
+async fn a_placed_join_below_a_kept_track_s_end_ends_cleanly() {
+	for handled in [false, true] {
+		let producer = Info::new().produce();
+		let dynamic = handled.then(|| producer.requests());
+		let consumer = producer.consume();
+		let mut track = producer.create_track("video", kept_info()).unwrap();
+		track.create_group(keyed(1000)).unwrap().finish_at(1500).unwrap();
+		track.finish_at(crate::track::Position::group(2001)).unwrap();
+		let live = crate::track::Start::live(Some(std::time::Duration::ZERO));
+		let mut placed = crate::track::Subscription::from(live).with_end(2000);
+		placed.placed.insert(0, 1500);
+		let video = consumer.track("video").unwrap();
+		let mut published = video.subscribe(placed.clone()).await.unwrap();
+		assert_eq!(published.recv_group().await.unwrap().unwrap().start, 1000);
+		drop(published);
+		drop(track);
+		let mut kept = consumer.track("video").unwrap().subscribe(placed).await.unwrap();
+		assert_eq!(
+			kept.recv_group().await.unwrap().unwrap().start,
+			1000,
+			"handled {handled}"
+		);
+		assert!(kept.recv_group().await.unwrap().is_none(), "handled {handled}");
+		if let Some(mut dynamic) = dynamic {
+			dynamic.assert_no_request();
+		}
+		producer.close();
+	}
+}
+
 /// With a handler serving the broadcast, a live read of a dropped track asks it for the track
 /// anew, while a read bounded below where it was cut is still answered from what was kept.
 #[kio::test]

@@ -36,7 +36,7 @@
 //!     }
 //! });
 //!
-//! // Then wait on `Monitor::lifecycle_changed` for `Transport::WebTransport`.
+//! // Use a cursor from `Monitor::lifecycle` to watch for `Transport::WebTransport`.
 //! # }
 //! ```
 //!
@@ -44,7 +44,7 @@
 //!   session's idle timeout.
 //! - Bound the test with `tokio::time::timeout`, which runs on the host's clock.
 //!   `kio::clock::timeout` runs on the manual one.
-//! - On a multi-thread runtime, also enable this crate's `test-support` feature in
+//! - On a multi-thread runtime, also enable this crate's `_test` feature in
 //!   dev-dependencies. Otherwise QUIC runs on an I/O thread that reads the host's clock.
 
 use std::collections::VecDeque;
@@ -361,7 +361,7 @@ pub(crate) fn won(url: &Url) -> bool {
 }
 
 /// WebSocket configuration for the client.
-#[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -374,6 +374,7 @@ pub struct Config {
 		long = "connect-websocket-enabled",
 		env = "MOQ_CONNECT_WEBSOCKET_ENABLED",
 		setting = "connect.websocket.enabled",
+		value_name = "BOOL",
 		default_missing = "true",
 		num_args = 0..=1,
 		require_equals = true,
@@ -403,7 +404,7 @@ pub struct Config {
 ///
 /// Separate args rather than Usage aliases, since an alias renames the flag but
 /// leaves its env var behind.
-#[derive(Clone, Debug, Default, usage_rs::Args)]
+#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub(crate) struct Legacy {
 	#[usage(
@@ -411,6 +412,7 @@ pub(crate) struct Legacy {
 		long = "websocket-enabled",
 		env = "MOQ_CLIENT_WEBSOCKET_ENABLED",
 		hide = true,
+		value_name = "BOOL",
 		default_missing = "true",
 		num_args = 0..=1,
 		require_equals = true,
@@ -430,6 +432,16 @@ pub(crate) struct Legacy {
 const DEFAULT_DELAY: time::Duration = time::Duration::from_millis(200);
 
 impl Config {
+	/// Refuse settings that would silently discard the WebSocket delay.
+	pub fn validate(&self) -> crate::Result<()> {
+		if self.enabled == Some(false) && self.delay.is_some() {
+			return Err(crate::Error::NoBackend(
+				"connect.websocket.delay cannot be set when connect.websocket.enabled is false",
+			));
+		}
+		Ok(())
+	}
+
 	/// The released spellings in use, each paired with what replaced it. Reached
 	/// through [`crate::connect::Config::deprecated`].
 	pub(crate) fn deprecated(&self) -> crate::cli::Deprecated {
@@ -1619,6 +1631,7 @@ mod legacy_tests {
 	fn canonical_spellings_apply() {
 		let config = parse(&["--connect-websocket-enabled=false", "--connect-websocket-delay", "2s"]);
 		assert!(config.deprecated().is_empty());
+		assert!(config.validate().is_err());
 		let resolved = config.resolve();
 		assert!(!resolved.enabled);
 		assert_eq!(resolved.delay, time::Duration::from_secs(2));

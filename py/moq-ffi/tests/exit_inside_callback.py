@@ -59,7 +59,7 @@ async def main() -> None:
     track = broadcast.publish_track("data", moq_ffi.MoqTrackInfo(max_age=None, timescale=1_000_000))
 
     consumer = await origin.consume().request("exit")
-    subscriber = await consumer.subscribe_track("data", None)
+    subscriber = await consumer.subscribe_track_ordered("data", None)
 
     # Written once the read is parked: its first step polls it.
     read = asyncio.ensure_future(subscriber.read_frame())

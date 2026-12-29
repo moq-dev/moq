@@ -1,0 +1,34 @@
+//! Where every request on one origin goes, and what each peer may be told, from one table.
+//!
+//! [`RouteNode`] owns the [`kixel_node::Node`] that the sessions of an origin share, and files the origin's own routes in it
+//! directly. So there is no second table to keep in step, and [`RouteNode::decide`] is the only place that says where a
+//! request goes, whether a track bridge asks for itself or for a peer.
+//!
+//! It has one owner and does no I/O. What a caller has to act on is a value that it takes: messages for a peer from
+//! [`RouteNode::wire`], and tickets, permits, routes, and sessions that something happened to from [`RouteNode::event`].
+
+#![total]
+#![never_panics]
+
+mod asks;
+mod decide;
+mod intern;
+mod listing;
+mod locals;
+mod names;
+mod node;
+mod peers;
+mod penalties;
+mod relays;
+mod waits;
+
+pub use decide::{Answer, Loss, RouteDecision};
+pub use intern::Counts;
+pub use listing::{Listed, Listing};
+pub use locals::RouteId;
+pub use names::{BroadcastId, BroadcastRef, TrackId, TrackRef};
+pub use node::{Event, RouteNode, Usage};
+pub use peers::{Access, Grants, PeerId};
+pub use relays::{BadPath, RelayPath};
+pub use scope_view::{Mount, Permit, Rules, ScopeId, ScopeView};
+pub use waits::Ticket;

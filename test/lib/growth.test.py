@@ -28,6 +28,16 @@ def records(label, values, interval=5, counter=None):
     return out
 
 
+def uring_records(rx_counts, leak_per_cycle=0):
+    # Each 64 KiB receive plus recvmsg headers costs jemalloc an 80 KiB allocation.
+    samples = records("uring", [40 * MIB] * len(rx_counts), interval=1.5)
+    for i, (sample, count) in enumerate(zip(samples, rx_counts)):
+        pool = count * 80 * 1024 + 32 * MIB
+        sample.update(pool_bytes=count * (64 * 1024 + 264) + 32 * MIB, pool_allocated=pool, pool_limit=52 * MIB)
+        sample["allocated"] += pool + i * leak_per_cycle
+    return samples
+
+
 class Judge(unittest.TestCase):
     def judge(self, samples, *args):
         with tempfile.TemporaryDirectory() as tmp:
@@ -45,6 +55,45 @@ class Judge(unittest.TestCase):
         values = [40 * MIB + rng.choice([0, 8 * MIB]) + rng.randrange(MIB) for _ in range(120)]
         status, err, _ = self.judge(records("relay", values), "--max", "allocated=1024")
         self.assertEqual(status, 0, err)
+
+    def test_bounded_pool_steps_leave_a_flat_heap(self):
+        samples = uring_records([128] * 50 + [256] * 50)
+        status, err, report = self.judge(samples, "--max", "allocated=12288")
+        self.assertEqual(status, 0, err)
+        relay = report["processes"]["uring"]
+        self.assertEqual(relay["allocated"], {"first": 40 * MIB, "last": 40 * MIB, "slope": 0})
+        self.assertEqual(relay["pool_bytes"]["last"], samples[-1]["pool_bytes"])
+        self.assertEqual(relay["pool_allocated"]["peak"], 52 * MIB)
+
+    def test_steady_pools_and_legacy_samples(self):
+        samples = uring_records([64] * 20) + records("tokio", [40 * MIB] * 20)
+        status, err, report = self.judge(samples, "--max", "allocated=12288")
+        self.assertEqual(status, 0, err)
+        self.assertEqual(report["processes"]["uring"]["allocated"], report["processes"]["tokio"]["allocated"])
+        self.assertNotIn("pool_bytes", report["processes"]["tokio"])
+
+    def test_session_leak_still_fails_alongside_pool_growth(self):
+        # mutations/allocated.patch retains 8 KiB per closed session, four per cycle.
+        samples = uring_records([64] * 50 + [128] * 50, leak_per_cycle=4 * 8192)
+        status, err, report = self.judge(samples, "--max", "allocated=12288")
+        self.assertEqual(status, 1)
+        self.assertIn("uring allocated grew +21.3 KiB/s", err)
+        self.assertEqual(report["processes"]["uring"]["allocated"]["slope"], 4 * 8192 / 1.5)
+
+    def test_pool_over_ceiling_fails_even_if_transient(self):
+        samples = uring_records([256] * 10 + [257] + [256] * 9)
+        status, err, _ = self.judge(samples, "--max", "allocated=12288")
+        self.assertEqual(status, 1)
+        self.assertIn("uring pool_allocated", err)
+
+    def test_inconsistent_pool_samples_fail(self):
+        samples = uring_records([64] * 20)
+        samples[-1]["allocated"] = samples[-1]["pool_allocated"] - 1
+        with self.assertRaisesRegex(SystemExit, "uring.*pool"):
+            self.judge(samples, "--max", "allocated=12288")
+        del samples[-1]["pool_bytes"]
+        with self.assertRaisesRegex(SystemExit, "uring missing pool"):
+            self.judge(samples, "--max", "allocated=12288")
 
     def test_slow_leak_under_swings_fails_naming_the_process(self):
         # 4 KiB/s under the same swings, the shape a per-group leak takes at 60 groups/s.
@@ -124,6 +173,14 @@ class Judge(unittest.TestCase):
 
 
 class HeapLines(unittest.TestCase):
+    def test_optional_pool_fields(self):
+        line = "jemalloc heap allocated=100 resident=200 tasks=3 worker_tasks=4"
+        heap = {"allocated": 100, "resident": 200, "tasks": 3, "worker_tasks": 4}
+        self.assertEqual(
+            growth.heap_lines(f"{line} pool_bytes=65 pool_allocated=80 pool_limit=160\n{line}\n"),
+            [{**heap, "pool_bytes": 65, "pool_allocated": 80, "pool_limit": 160}, heap],
+        )
+
     def test_reads_colored_tracing_fields(self):
         log = (
             "\x1b[2m2026-11-25T10:00:00Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mmoq_tokio::jemalloc\x1b[0m\x1b[2m:\x1b[0m "

@@ -2,24 +2,46 @@
 
 use super::*;
 
+#[test]
+fn session_origins_default_is_isolated_and_shared_is_explicit() {
+	assert!(matches!(
+		MoqSessionOrigins::default(),
+		MoqSessionOrigins::Separate {
+			publish: None,
+			consume: None
+		}
+	));
+
+	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
+	let shared = MoqSessionOrigins::Shared { origin: origin.clone() };
+	match shared {
+		MoqSessionOrigins::Shared { origin: shared } => assert!(Arc::ptr_eq(&origin, &shared)),
+		MoqSessionOrigins::Separate { .. } => unreachable!(),
+	}
+}
+
 #[tokio::test]
 async fn server_new_validates_the_config() {
 	let server = |bind: &str| {
-		MoqServer::new(MoqServerConfig {
+		MoqServer::listen(MoqServerConfig {
 			bind: Some(bind.into()),
-			..Default::default()
+			..localhost_server()
 		})
 	};
-	assert!(server("127.0.0.1:0").is_ok());
-	assert!(server("[::]:443").is_ok());
-	assert!(server("localhost:4443").is_ok());
-	assert!(matches!(server("localhost:443:8443"), Err(MoqError::Config { .. })));
-	assert!(matches!(server("not-an-address"), Err(MoqError::Config { .. })));
+	assert!(server("127.0.0.1:0").await.is_ok());
+	assert!(server("[::1]:0").await.is_ok());
+	assert!(server("localhost:0").await.is_ok());
+	assert!(matches!(
+		server("localhost:443:8443").await,
+		Err(MoqError::Config { .. })
+	));
+	assert!(matches!(server("not-an-address").await, Err(MoqError::Config { .. })));
 
-	let version = MoqServer::new(MoqServerConfig {
+	let version = MoqServer::listen(MoqServerConfig {
 		versions: vec!["moq-lite-99".into()],
-		..Default::default()
-	});
+		..localhost_server()
+	})
+	.await;
 	assert!(matches!(version, Err(MoqError::Config { .. })));
 }
 
@@ -41,7 +63,13 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 	let defaults = moq_client_defaults();
 
 	let connect = moq_tokio::connect::Config::default().resolve();
-	assert_eq!(defaults.timeout, connect.timeout);
+	assert_eq!(
+		defaults.timeout,
+		connect
+			.timeout
+			.map(|value| MoqBound::Duration { value })
+			.unwrap_or(MoqBound::Unlimited)
+	);
 	assert_eq!(defaults.race, Some(connect.race));
 	assert_eq!(defaults.resolution_delay, Some(connect.resolution_delay));
 
@@ -53,29 +81,42 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 	assert_eq!(quic.max_streams, unset.max_streams);
 	// Passed back, the defaults leave each transport at its own idle timeout, which
 	// `moq_idle_timeout_defaults` reports.
-	assert_eq!(
-		(defaults.quic.idle_timeout, defaults.quic.idle_timeout_unlimited),
-		(None, false)
-	);
+	assert_eq!(defaults.quic.idle_timeout, MoqBound::Default);
 	let idle = crate::session::moq_idle_timeout_defaults();
 	assert_eq!(quic.idle_timeout, Some(idle.quic));
 	assert_eq!(idle.qmux, Duration::from_secs(30));
 	assert_eq!(quic.ping_interval, unset.ping_interval);
-	assert_eq!(defaults.websocket.enabled, Some(true));
+	assert_eq!(
+		defaults.websocket,
+		MoqWebSocketConfig::Enabled {
+			delay: Some(moq_tokio::websocket::Config::default().resolve().delay)
+		}
+	);
 	let backoff = moq_tokio::connection::Backoff::default();
-	assert_eq!(defaults.backoff.initial, Some(backoff.initial()));
-	assert_eq!(defaults.backoff.max, backoff.max());
-	assert!(!defaults.backoff.max_unlimited);
-	assert_eq!(defaults.backoff.timeout, backoff.timeout());
+	let crate::session::MoqReconnectMode::Redial {
+		backoff: configured, ..
+	} = defaults.mode.clone()
+	else {
+		panic!("default mode is once")
+	};
+	assert_eq!(configured.initial, Some(backoff.initial()));
+	assert_eq!(
+		configured.max,
+		backoff
+			.max()
+			.map(|value| MoqBound::Duration { value })
+			.unwrap_or(MoqBound::Unlimited)
+	);
+	assert_eq!(configured.timeout, backoff.timeout());
 	let mut reapplied = moq_tokio::connection::Backoff::default();
-	defaults.backoff.clone().apply(&mut reapplied).unwrap();
+	configured.apply(&mut reapplied).unwrap();
 	assert_eq!(
 		(reapplied.initial(), reapplied.max(), reapplied.timeout()),
 		(backoff.initial(), backoff.max(), backoff.timeout())
 	);
 
 	// The backend picks these, so there is no single value to report.
-	assert_eq!(defaults.tls.system_roots, None);
+	assert!(matches!(defaults.tls.trust, MoqClientTrust::System));
 	assert_eq!(defaults.quic.gso, None);
 	assert_eq!(defaults.quic.mtu_discovery, None);
 	assert_eq!(defaults.quic.congestion_control, None);
@@ -99,14 +140,14 @@ fn a_backoff_bound_is_unset_off_zero_or_a_value() {
 		(MoqBackoff::default(), (defaults.max(), defaults.timeout())),
 		(
 			MoqBackoff {
-				max_unlimited: true,
+				max: MoqBound::Unlimited,
 				..Default::default()
 			},
 			(None, None),
 		),
 		(
 			MoqBackoff {
-				max: Some(Duration::ZERO),
+				max: MoqBound::Duration { value: Duration::ZERO },
 				timeout: Some(Duration::ZERO),
 				..Default::default()
 			},
@@ -114,7 +155,7 @@ fn a_backoff_bound_is_unset_off_zero_or_a_value() {
 		),
 		(
 			MoqBackoff {
-				max: Some(three),
+				max: MoqBound::Duration { value: three },
 				timeout: Some(three),
 				..Default::default()
 			},
@@ -125,16 +166,15 @@ fn a_backoff_bound_is_unset_off_zero_or_a_value() {
 	}
 	assert!(defaults.timeout().is_none(), "unset is already off");
 
-	let both = MoqBackoff {
-		max: Some(three),
-		max_unlimited: true,
+	let explicit_default = MoqBackoff {
+		max: MoqBound::Default,
 		..Default::default()
 	};
-	assert!(matches!(resolve(both), Err(MoqError::Config { .. })));
+	assert_eq!(resolve(explicit_default).unwrap().0, defaults.max());
 }
 
-/// The connect timeout and QUIC idle timeout read unset as the default and `*_unlimited` as
-/// off, and refuse a zero, which once meant off, or both at once.
+/// The connect timeout and QUIC idle timeout use an explicit default, duration, or unlimited
+/// bound without a runtime conflict bag.
 #[test]
 fn a_timeout_is_unset_unlimited_or_a_nonzero_value() {
 	let quic = |quic: MoqQuicConfig| {
@@ -143,12 +183,12 @@ fn a_timeout_is_unset_unlimited_or_a_nonzero_value() {
 	let unset = moq_tokio::quic::Config::default().resolve().idle_timeout;
 	assert_eq!(quic(MoqQuicConfig::default()).unwrap().unwrap(), unset);
 	let off = MoqQuicConfig {
-		idle_timeout_unlimited: true,
+		idle_timeout: MoqBound::Unlimited,
 		..Default::default()
 	};
 	assert_eq!(quic(off).unwrap().unwrap(), None);
 	let zero = MoqQuicConfig {
-		idle_timeout: Some(Duration::ZERO),
+		idle_timeout: MoqBound::Duration { value: Duration::ZERO },
 		..Default::default()
 	};
 	assert!(quic(zero).unwrap().is_err());
@@ -157,28 +197,29 @@ fn a_timeout_is_unset_unlimited_or_a_nonzero_value() {
 		..Default::default()
 	};
 	assert!(quic(zero_ping).unwrap().is_err());
-	let both = MoqQuicConfig {
-		idle_timeout: Some(Duration::from_secs(1)),
-		idle_timeout_unlimited: true,
+	let explicit = MoqQuicConfig {
+		idle_timeout: MoqBound::Duration {
+			value: Duration::from_secs(1),
+		},
 		..Default::default()
 	};
-	assert!(matches!(quic(both), Err(MoqError::Config { .. })));
+	assert!(quic(explicit).unwrap().is_ok());
 
-	let client = |timeout, timeout_unlimited| {
+	let client = |timeout| {
 		MoqClient::new(MoqClientConfig {
 			timeout,
-			timeout_unlimited,
 			..Default::default()
 		})
 	};
-	assert!(client(None, true).is_ok());
-	assert!(client(Some(Duration::from_secs(1)), false).is_ok());
+	assert!(client(MoqBound::Unlimited).is_ok());
+	assert!(
+		client(MoqBound::Duration {
+			value: Duration::from_secs(1)
+		})
+		.is_ok()
+	);
 	assert!(matches!(
-		client(Some(Duration::ZERO), false),
-		Err(MoqError::Config { .. })
-	));
-	assert!(matches!(
-		client(Some(Duration::from_secs(1)), true),
+		client(MoqBound::Duration { value: Duration::ZERO }),
 		Err(MoqError::Config { .. })
 	));
 }
@@ -225,18 +266,15 @@ async fn client_new_validates_the_connection_knobs() {
 fn keylog_client(fingerprints: Vec<String>) -> Result<Arc<MoqClient>, MoqError> {
 	MoqClient::new(MoqClientConfig {
 		tls: MoqClientTls {
+			trust: MoqClientTrust::Fingerprints { hashes: fingerprints },
 			host_name: Some("localhost".into()),
-			fingerprints,
 			..Default::default()
 		},
 		quic: MoqQuicConfig {
 			keylog: Some(true),
 			..Default::default()
 		},
-		websocket: MoqWebSocketConfig {
-			enabled: Some(false),
-			delay: None,
-		},
+		websocket: MoqWebSocketConfig::Disabled,
 		..Default::default()
 	})
 }
@@ -247,7 +285,10 @@ fn client_keylog_requires_sslkeylogfile() {
 	if !test_env::Env::without(&["SSLKEYLOGFILE"]).isolate() {
 		return;
 	}
-	assert!(matches!(keylog_client(Vec::new()), Err(MoqError::Config { .. })));
+	assert!(matches!(
+		keylog_client(vec!["00".repeat(32)]),
+		Err(MoqError::Config { .. })
+	));
 }
 
 /// `quic.keylog` writes the client's session secrets to the file `SSLKEYLOGFILE` names.
@@ -262,16 +303,13 @@ async fn client_keylog_writes_session_keys() {
 	let path = std::env::var_os("SSLKEYLOGFILE").expect("isolate sets SSLKEYLOGFILE");
 	let _ = std::fs::remove_file(&path);
 
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 	let accept_server = server.clone();
 	let accept = tokio::spawn(async move {
 		let request = accept_server
@@ -279,10 +317,13 @@ async fn client_keylog_writes_session_keys() {
 			.await
 			.expect("accept errored")
 			.expect("accept returned None");
-		request.accept(None, None).await.expect("handshake failed")
+		request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("handshake failed")
 	});
 
-	let client = keylog_client(server.cert_fingerprints().unwrap()).unwrap();
+	let client = keylog_client(server.cert_fingerprints()).unwrap();
 	let session = kio::clock::timeout(TIMEOUT, client.connect(format!("https://{addr}")))
 		.await
 		.expect("connect timed out")
@@ -303,4 +344,40 @@ async fn client_keylog_writes_session_keys() {
 	server_session.cancel(0);
 	client.cancel();
 	server.cancel();
+}
+
+#[tokio::test]
+async fn empty_tls_selections_never_fall_back_to_defaults() {
+	for trust in [
+		MoqClientTrust::Roots {
+			roots: vec![],
+			system: true,
+		},
+		MoqClientTrust::Roots {
+			roots: vec![],
+			system: false,
+		},
+		MoqClientTrust::Fingerprints { hashes: vec![] },
+	] {
+		let result = MoqClient::new(MoqClientConfig {
+			tls: MoqClientTls {
+				trust,
+				..Default::default()
+			},
+			..Default::default()
+		});
+		assert!(matches!(result, Err(MoqError::Config { .. })));
+	}
+	for tls in [
+		MoqServerTls::Files { certs: vec![] },
+		MoqServerTls::Generate { hostnames: vec![] },
+	] {
+		let result = MoqServer::listen(MoqServerConfig {
+			tls,
+			bind: Some("127.0.0.1:0".into()),
+			..localhost_server()
+		})
+		.await;
+		assert!(matches!(result, Err(MoqError::Config { .. })));
+	}
 }

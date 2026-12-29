@@ -10,7 +10,7 @@ import * as Publish from "@moq/publish";
 import { Local, type Member, Room } from "@moq/room";
 import * as Signals from "@moq/signals";
 
-const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443";
+const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443/demo";
 
 const $ = <T extends HTMLElement>(id: string): T => {
 	const el = document.getElementById(id);
@@ -130,15 +130,14 @@ function join(): void {
 		enabled: true,
 	});
 	local = new Local({
-		origin: connection.origin,
-		bandwidth: connection.allocator,
+		connection,
 		identity,
 		enabled: true,
+		camera: { enabled: true },
+		microphone: { enabled: true },
 		user: { id: name, name },
 	});
-	local.camera.enabled.set(true);
-	local.microphone.enabled.set(true);
-	room = new Room({ origin: connection.origin, viewers: connection.viewers, identity });
+	room = new Room({ connection, identity });
 
 	const localCanvas = document.createElement("canvas");
 	tile("local", name, localCanvas, true);
@@ -183,18 +182,18 @@ function join(): void {
 					if (existing) existing.label.textContent = title;
 					continue;
 				}
-				previous?.canvas.set(undefined);
+				previous?.video.canvas.set(undefined);
 				dropTile(key);
 				members.set(key, member);
 				const canvas = document.createElement("canvas");
 				tile(key, title, canvas);
-				member.canvas.set(canvas);
+				member.video.canvas.set(canvas);
 			}
 		}
 
 		for (const [key, member] of members) {
 			if (live.has(key)) continue;
-			member.canvas.set(undefined);
+			member.video.canvas.set(undefined);
 			members.delete(key);
 			dropTile(key);
 		}

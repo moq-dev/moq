@@ -12,6 +12,7 @@ import { browser, DECODE, PACKET, QUANTUM_MS } from "./playback.test-util.ts";
 import { Player } from "./player.ts";
 import { FRAME, frames, GOP, NAME, type RecordOptions, record, watch } from "./recording.test-util.ts";
 import * as captions from "./text/captions.ts";
+import type * as Video from "./video/index.ts";
 
 // Captions render through media-captions, which needs a real DOM: note what each frame shows instead.
 const shown: { at: number; text: string[] }[] = [];
@@ -66,7 +67,7 @@ async function play(
 		device: ReturnType<typeof browser>;
 		player: InstanceType<typeof Player>;
 		paused: Signal<boolean>;
-		visible: Signal<"always" | "never">;
+		visible: Signal<Video.Visible>;
 		mode: Signal<"live" | "dvr">;
 	}) => Promise<void>,
 	options: Options = {},
@@ -131,7 +132,7 @@ async function play(
 	build(recording);
 	if (!options.growing) recording.finish();
 	const paused = new Signal(false);
-	const visible = new Signal<"always" | "never">("always");
+	const visible = new Signal<Video.Visible>("always");
 	const mode = new Signal<"live" | "dvr">(options.live ? "live" : "dvr");
 	const player = new Player({
 		origin,
@@ -213,6 +214,51 @@ test("seeking reads the catalog in effect at the target, then follows it across 
 			expect(crossed.audible[0]).toBeLessThan(FRAME);
 			expect(crossed.audible.at(-1)).toBeGreaterThan(2 * GOP - FRAME);
 			expect(player.broadcast.out.catalog.peek()?.video?.renditions["1.hd"]).toBeDefined();
+		},
+	);
+});
+
+test("faster playback keeps its speed across sessions, whose tracks end before the recording does", async () => {
+	await play(
+		(recording) => {
+			recording.session(0, 0);
+			recording.write(0, 6 * GOP);
+			recording.session(1, 6 * GOP);
+			recording.write(6 * GOP, 20 * GOP);
+		},
+		async ({ clock, device, player }) => {
+			await clock.advance(Duration.millis(DECODE));
+			player.controls.speed.set(2);
+			for (let at = 0; at < 8 * GOP; at += GOP) {
+				await watch(clock, device, GOP);
+				expect(player.sync.speed.peek()).toBe(2);
+			}
+			expect(player.sync.now()?.asMillis()).toBeGreaterThan(15 * GOP);
+		},
+	);
+});
+
+test.each([0.5, 2])("an audio-only recording at %dx is over only once the playhead reaches its end", async (speed) => {
+	await play(
+		(recording) => {
+			recording.session(0, 0, { video: false, audio: true });
+			recording.write(0, 4 * GOP);
+		},
+		async ({ clock, device, player }) => {
+			await clock.advance(Duration.millis(DECODE));
+			player.controls.speed.set(speed);
+			await watch(clock, device, (3 * GOP) / speed);
+			expect(player.sync.speed.peek()).toBe(speed);
+			expect(player.broadcast.out.status.peek()).toBe("live");
+			await watch(clock, device, (2 * GOP) / speed);
+			expect(player.broadcast.out.status.peek()).toBe("offline");
+			expect(player.sync.speed.peek()).toBe(Math.min(speed, 1));
+
+			// Nothing of that end outlasts it: normal speed plays on from a seek.
+			player.controls.speed.set(1);
+			player.seek(Duration.millis(GOP));
+			expect((await watch(clock, device, GOP)).audible.length).toBeGreaterThan(GOP / 2 / QUANTUM_MS);
+			expect(player.broadcast.out.status.peek()).toBe("live");
 		},
 	);
 });
@@ -897,7 +943,7 @@ test("DVR priming exits refill drain without flushing once async decode outputs 
 });
 
 test("seeking requires DVR mode", () => {
-	const player = new Player({ name: NAME });
+	const player = new Player({ origin: undefined, name: NAME });
 	try {
 		expect(() => player.seek(Duration.secs(1))).toThrow();
 	} finally {

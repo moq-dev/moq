@@ -1,4 +1,4 @@
-//! One segment cut into parts: CMAF fragments of a step of decode time, back to back.
+//! One segment cut into parts: CMAF fragments of fixed time windows, back to back.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -28,10 +28,9 @@ pub struct Part {
 /// Cuts one segment's frames, fed in decode order, into [`Part`]s; see
 /// [`Muxer::parts`](super::Muxer::parts).
 ///
-/// Each sample is timed once, as soon as the frames that time it arrive, and never revised. A part
-/// closes after the first sample that brings its decode time to a step or more, once another frame
-/// follows to start the next part, so a part runs past the step by less than its last sample. A
-/// part is final once cut: nothing fed later changes its bytes, so the same frames cut the same
+/// Each frame belongs to the window containing its wire timestamp. Empty windows are skipped.
+/// A final remainder of up to a sixteenth of a step extends the previous window. Waiting for
+/// that much lookahead before closing a part means the same frames always cut the same
 /// bytes however they arrive. The parts back to back decode as
 /// [`Muxer::fragment`](super::Muxer::fragment) encodes the segment whole, except where only frames
 /// still to come could show how to time a sample:
@@ -51,8 +50,14 @@ pub struct Parts {
 	info: super::FragmentInfo,
 	/// The segment's `mfhd` sequence, before each part's index is added.
 	sequence: u32,
-	/// The decode ticks a part reaches before it closes.
-	step: u64,
+	start: u128,
+	step: u128,
+	/// Running maximum in nanoseconds from the start, including the clock's lookahead.
+	latest: u128,
+	/// Window numbers in input order, including frames held by a declared clock.
+	windows: VecDeque<u128>,
+	/// The window containing the open part's samples.
+	window: u128,
 	default_frame: Duration,
 	opus: bool,
 	timing: Timing,
@@ -64,8 +69,6 @@ pub struct Parts {
 	queue: VecDeque<(Frame, usize)>,
 	/// The open part's samples, timed, in decode order.
 	open: Vec<Sample>,
-	/// The decode ticks the open part's samples span.
-	elapsed: u64,
 	/// Where the next part's decode timeline starts, once the first part set it.
 	base: Option<u64>,
 	/// How many parts were cut.
@@ -142,18 +145,20 @@ impl Parts {
 	pub(super) fn new(
 		info: super::FragmentInfo,
 		segment: u64,
-		step: Duration,
+		(start, step): (Timestamp, Duration),
 		default_frame: Duration,
 		opus: bool,
 		depth: Option<usize>,
 		reorder: bool,
 	) -> crate::Result<Self> {
-		// A step shorter than a tick cuts a part per sample.
-		let step = super::timestamp_ticks(Timestamp::try_from(step)?, info.timescale)?.max(1);
 		Ok(Self {
 			info,
 			sequence: (segment as u32).wrapping_mul(SEQUENCE_PARTS),
-			step,
+			start: start.as_nanos()?,
+			step: step.as_nanos().max(1),
+			latest: 0,
+			windows: VecDeque::new(),
+			window: 0,
 			default_frame,
 			opus,
 			timing: match depth {
@@ -177,7 +182,6 @@ impl Parts {
 			group: 0,
 			queue: VecDeque::new(),
 			open: Vec::new(),
-			elapsed: 0,
 			base: None,
 			cut: 0,
 			reading: None,
@@ -197,8 +201,14 @@ impl Parts {
 
 	/// Feed the segment's next frame, in decode order, returning the parts it closes. A group's
 	/// first frame is a keyframe, as [`Muxer::poll_read_parts`](super::Muxer::poll_read_parts)
-	/// marks it.
+	/// marks it. The running maximum of presentation times supplies the wire time.
 	pub fn push(&mut self, frame: Frame) -> crate::Result<Vec<Part>> {
+		self.push_at(frame.timestamp, frame)
+	}
+
+	pub(super) fn push_at(&mut self, stamp: Timestamp, frame: Frame) -> crate::Result<Vec<Part>> {
+		self.latest = self.latest.max(stamp.as_nanos()?.saturating_sub(self.start));
+		self.windows.push_back(self.latest / self.step);
 		let scale = self.info.timescale.as_u64();
 		if frame.keyframe && self.fed {
 			if let Timing::Declared(declared) = &mut self.timing {
@@ -239,9 +249,9 @@ impl Parts {
 		self.advance(Fed::More)
 	}
 
-	/// End the segment, its content stopping at `end` when known, returning the parts left: the
-	/// final one, unless the segment had no frames.
-	pub fn finish(mut self, end: Option<Timestamp>) -> crate::Result<Vec<Part>> {
+	/// End the segment at its listed duration, capping sample times at the content end when known.
+	pub fn finish(mut self, duration: Duration, end: Option<Timestamp>) -> crate::Result<Vec<Part>> {
+		self.latest = self.latest.max(duration.as_nanos());
 		if let Timing::Declared(declared) = &mut self.timing {
 			let mut out = VecDeque::new();
 			declared.clock.release(true, self.info.timescale.as_u64(), &mut out)?;
@@ -258,9 +268,6 @@ impl Parts {
 			for sample in self.open.iter_mut().filter(|sample| sample.stated) {
 				cap(&mut sample.frame, end, scale)?;
 			}
-			self.elapsed = self.open.iter().try_fold(0u64, |sum, sample| {
-				crate::Result::Ok(sum.saturating_add(ticks(&sample.frame, scale)?))
-			})?;
 		}
 		let mut parts = self.advance(Fed::All { end })?;
 		if !self.open.is_empty() {
@@ -269,21 +276,32 @@ impl Parts {
 		Ok(parts)
 	}
 
-	/// Time each frame that can be, closing the open part once it spans a step and a frame follows it.
+	/// Time each frame once. A frame just over a boundary stays queued until it is clear
+	/// whether the segment's tail will fold into the preceding window.
 	fn advance(&mut self, fed: Fed) -> crate::Result<Vec<Part>> {
 		let mut parts = Vec::new();
-		loop {
-			if self.elapsed >= self.step && !self.open.is_empty() && !self.queue.is_empty() {
+		let last = self.latest.saturating_sub(self.step / 16 + 1) / self.step;
+		while let Some(&window) = self.windows.front() {
+			let window = match fed {
+				Fed::More => window,
+				Fed::All { .. } => window.min(last),
+			};
+			if !self.open.is_empty() && window > self.window {
+				if self.window >= last {
+					break;
+				}
 				parts.push(self.close(None)?);
 			}
 			if !self.ready(fed) {
-				return Ok(parts);
+				break;
 			}
+			self.window = window;
+			self.windows.pop_front();
 			let (frame, group) = self.queue.pop_front().expect("ready");
 			let sample = self.time(frame, group, fed)?;
-			self.elapsed = self.elapsed.saturating_add(ticks(&sample.frame, self.info.timescale)?);
 			self.open.push(sample);
 		}
+		Ok(parts)
 	}
 
 	/// Whether the next frame can be timed: once the segment ended, when its duration is its own,
@@ -387,7 +405,6 @@ impl Parts {
 	fn close(&mut self, end: Option<Timestamp>) -> crate::Result<Part> {
 		let scale = self.info.timescale;
 		let mut frames: Vec<Frame> = self.open.drain(..).map(|sample| sample.frame).collect();
-		self.elapsed = 0;
 		let base = match self.base {
 			Some(base) => base,
 			// DASH and the preceding segment use the opening keyframe, even when leading pictures
@@ -412,14 +429,6 @@ impl Parts {
 			independent: self.info.kind == super::Kind::Audio || frames[0].keyframe,
 		})
 	}
-}
-
-/// The decode ticks `frame`'s duration spans.
-fn ticks(frame: &Frame, scale: moq_net::Timescale) -> crate::Result<u64> {
-	Ok(match frame.duration {
-		Some(duration) => u64::from(super::trun_duration(duration, scale)?),
-		None => 0,
-	})
 }
 
 /// Cap a duration `frame` states at `end`, as a segment's end caps every sample crossing it.

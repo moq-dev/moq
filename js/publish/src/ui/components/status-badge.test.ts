@@ -78,7 +78,7 @@ function setup() {
 				auth: new Signal({ grant: state.grant }),
 			}),
 		},
-		broadcast: { in: { name: state.name, announce: state.announce } },
+		broadcast: { name: state.name, announce: state.announce },
 		sources: {
 			video: holder(Camera, state.video.device),
 			audio: holder(Microphone, state.audio.device),

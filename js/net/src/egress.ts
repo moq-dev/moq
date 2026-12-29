@@ -1,3 +1,5 @@
+import type { WebTransportLike } from "./connection/transport.ts";
+
 /** A send stream as {@link Egress} reads it. */
 export interface Sending {
 	/** The bytes handed to the stream so far. */
@@ -69,10 +71,10 @@ export class Egress {
 	}
 }
 
-const sessions = new WeakMap<WebTransport, Egress>();
+const sessions = new WeakMap<WebTransportLike, Egress>();
 
 /** What `quic`'s send streams owe, shared by everything opening on it. */
-export function egressOf(quic: WebTransport): Egress {
+export function egressOf(quic: WebTransportLike): Egress {
 	let egress = sessions.get(quic);
 	if (!egress) {
 		egress = new Egress();

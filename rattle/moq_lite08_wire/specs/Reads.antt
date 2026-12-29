@@ -1,0 +1,30 @@
+-- Loops that read the values of a list.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.moq_lite08_wire.specs.Lists use Every, Reading, each
+from native.List use length
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use sym, ◌∙◌, ◌≡◌
+
+-- What a step of a loop that reads a list finds.
+pub next : {A : Type 0} (wire : A → List ℕ) (P : A → Type 0) (all : List A) (rest : List ℕ)
+    (done : List A) (buf : List ℕ) (count : ℕ)
+    → Reading wire P all rest done buf count → 1 ≤ count
+    → (value : A) × (more : List A) × (buf ≡ wire value ++ (each wire more ++ rest)) × P value
+      × ((after : List ℕ) → after ≡ each wire more ++ rest
+         → Reading wire P all rest (done ++ [ value ]) after (count - 1))
+unfolding each Every
+next wire P all rest done buf count ([], _, _, _, none_left) some_left = absurd (omega (none_left, some_left))
+next wire P all rest done buf count (value ∷ more, is, bytes, (fits, every), many) some_left =
+  ( value, more,
+    bytes ∙ append_assoc (wire value) (each wire more) rest,
+    fits,
+    λ after same. (more, is ∙ sym (append_assoc done [ value ] more), same, every, omega (many)) )
+
+-- And at its end.
+pub ended : {A : Type 0} (wire : A → List ℕ) (P : A → Type 0) (all : List A) (rest : List ℕ)
+    (done : List A) (buf : List ℕ)
+    → Reading wire P all rest done buf 0 → (all ≡ done) × (buf ≡ rest)
+unfolding each Every
+ended wire P all rest done buf ([], is, bytes, _, _) = (is ∙ append-nil done, bytes)
+ended wire P all rest done buf (_ ∷ _, _, _, _, many) = absurd (omega many)

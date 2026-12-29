@@ -5,7 +5,7 @@
  *
  * @module
  */
-import { Instant, now } from "@moq/clock";
+import { type Duration, Instant, type Wall } from "@moq/clock";
 import { StreamCode, Stream as StreamError } from "./error.ts";
 import { toNumber } from "./util/bigint.ts";
 
@@ -55,7 +55,7 @@ function assertTimestampValue(value: number): void {
  * own scale, so a track can pick its units and conversions can't silently mix them up.
  *
  * A scaled value must be finite and in `[0, Number.MAX_SAFE_INTEGER]`. Fractions are allowed
- * ({@link Timestamp.now}, scale conversion). Encoding rounds down to an integer at the
+ * ({@link Timestamp.fromInstant}, scale conversion). Encoding rounds down to an integer at the
  * track timescale, as the Rust `Timestamp::convert` does. Integer timestamps are exact through `2^53 - 1` units; this package
  * does not use BigInt for timestamps. {@link Timestamp.as} also refuses a converted
  * value that leaves that range, so a legal source timestamp cannot become an unencodable
@@ -98,9 +98,19 @@ export class Timestamp {
 		return timestamp;
 	}
 
-	/** The installed clock's monotonic instant in milliseconds, not wall-clock time. */
-	static now(): Timestamp {
-		return new Timestamp(now().since(Instant.ZERO).asMillis(), Timescale.MILLI);
+	/** Monotonic milliseconds since `Instant.ZERO` on the instant's clock. */
+	static fromInstant(instant: Instant): Timestamp {
+		return Timestamp.fromDuration(instant.since(Instant.ZERO));
+	}
+
+	/** Milliseconds elapsed since an origin chosen by the caller. */
+	static fromDuration(duration: Duration): Timestamp {
+		return Timestamp.fromMillis(duration.asMillis());
+	}
+
+	/** Wall-clock milliseconds since the Unix epoch. */
+	static fromWall(wall: Wall): Timestamp {
+		return Timestamp.fromMillis(wall.asUnixMillis());
 	}
 
 	/** A timestamp of `secs` seconds. */

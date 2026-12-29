@@ -1,6 +1,7 @@
 package moq
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -16,8 +17,20 @@ func TestClientConfigFfiMapsZeroValuesToNativeDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClientConfig{}.ffi() failed: %v", err)
 	}
-	// The wrapper's own product token is the one field it always sets.
-	if !reflect.DeepEqual(got, ffi.MoqClientConfig{Implementation: &implementation}) {
+	// The wrapper supplies its own product token and the native default redial policy.
+	if !reflect.DeepEqual(got, ffi.MoqClientConfig{
+		Implementation: &implementation,
+		Timeout:        ffi.MoqBoundDefault{},
+		Tls:            ffi.MoqClientTls{Trust: ffi.MoqClientTrustSystem{}},
+		Websocket:      ffi.MoqWebSocketConfigEnabled{},
+		Quic:           ffi.MoqQuicConfig{IdleTimeout: ffi.MoqBoundDefault{}},
+		Mode: ffi.MoqReconnectModeRedial{
+			Backoff: ffi.MoqBackoff{Max: ffi.MoqBoundDefault{}},
+			Goaway:  ffi.MoqHandover{Redirect: ffi.MoqRedirectSameHost},
+			Restart: ffi.MoqRestartRedial,
+		},
+		Origins: ffi.MoqSessionOriginsSeparate{},
+	}) {
 		t.Errorf("ClientConfig{}.ffi() = %+v, want the native defaults", got)
 	}
 
@@ -25,7 +38,7 @@ func TestClientConfigFfiMapsZeroValuesToNativeDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ffi() failed: %v", err)
 	}
-	if got.Timeout == nil || *got.Timeout != 0 || got.Quic.PingInterval == nil || *got.Quic.PingInterval != 0 {
+	if got.Timeout != (ffi.MoqBoundDuration{Value: 0}) || got.Quic.PingInterval == nil || *got.Quic.PingInterval != 0 {
 		t.Errorf("an explicit zero duration was dropped: timeout %v, ping interval %v", got.Timeout, got.Quic.PingInterval)
 	}
 
@@ -39,7 +52,12 @@ func TestServerConfigFfiMapsZeroValuesToNativeDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ServerConfig{}.ffi() failed: %v", err)
 	}
-	if !reflect.DeepEqual(got, ffi.MoqServerConfig{Implementation: &implementation}) {
+	if !reflect.DeepEqual(got, ffi.MoqServerConfig{
+		Tls:            ffi.MoqServerTlsFiles{},
+		Implementation: &implementation,
+		Quic:           ffi.MoqQuicConfig{IdleTimeout: ffi.MoqBoundDefault{}},
+		Origins:        ffi.MoqSessionOriginsSeparate{},
+	}) {
 		t.Errorf("ServerConfig{}.ffi() = %+v, want the native defaults", got)
 	}
 }
@@ -54,5 +72,28 @@ func TestImplementationPrefixesCallerTokens(t *testing.T) {
 	server, err := ServerConfig{Implementation: "myapp/1.2"}.ffi()
 	if err != nil || server.Implementation == nil || *server.Implementation != want {
 		t.Errorf("server implementation = %v, %v; want %q", server.Implementation, err, want)
+	}
+}
+
+func TestConflictingTLSAndWebSocketOptions(t *testing.T) {
+	for _, c := range []ClientConfig{
+		{TLS: ClientTLS{Insecure: true, Roots: []string{"ca.pem"}}},
+		{TLS: ClientTLS{Fingerprints: []string{"pin"}, SystemRoots: ptr(true)}},
+		{TLS: ClientTLS{SystemRoots: ptr(false)}},
+		{TLS: ClientTLS{Cert: "client.pem"}},
+		{WebSocket: WebSocketConfig{Enabled: ptr(false), Delay: ptr(time.Duration(0))}},
+	} {
+		if _, err := c.ffi(); err == nil || !errors.Is(err, ErrConfig) {
+			t.Errorf("accepted conflicting config %+v", c)
+		}
+	}
+	for _, tls := range []ServerTLS{
+		{Cert: []string{"leaf.pem"}},
+		{Key: []string{"leaf.key"}},
+		{Generate: []string{"localhost"}, Cert: []string{"leaf.pem"}, Key: []string{"leaf.key"}},
+	} {
+		if _, err := (ServerConfig{TLS: tls}).ffi(); err == nil || !errors.Is(err, ErrConfig) {
+			t.Errorf("accepted conflicting TLS %+v", tls)
+		}
 	}
 }

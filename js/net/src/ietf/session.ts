@@ -1,3 +1,4 @@
+import type { WebTransportLike } from "../connection/transport.ts";
 import { type OpenOptions, Stream } from "../stream.ts";
 import type { IetfVersion } from "./version.ts";
 
@@ -22,14 +23,14 @@ export interface Session {
 
 /** A thin wrapper around WebTransport: each request gets its own bidi stream. */
 export class NativeSession implements Session {
-	#quic: WebTransport;
+	#quic: WebTransportLike;
 	// moq-transport reserves even request IDs for the client and odd for the server,
 	// so the two peers' ID spaces never overlap.
 	#requestId: bigint;
 	readonly version: IetfVersion;
 	readonly client: boolean;
 
-	constructor(quic: WebTransport, version: IetfVersion, client: boolean) {
+	constructor(quic: WebTransportLike, version: IetfVersion, client: boolean) {
 		this.#quic = quic;
 		this.version = version;
 		this.client = client;

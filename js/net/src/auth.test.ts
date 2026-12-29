@@ -13,7 +13,6 @@ import {
 import { useManualClock } from "./clock.test-util.ts";
 import { establish } from "./connection/connect.ts";
 import { accept as acceptSession, connect as connectSession, type Session } from "./connection/index.ts";
-import type { Opened } from "./connection/session.ts";
 import { defined } from "./defined.test-util.ts";
 import { SessionCode, SessionError, StreamCode, StreamError, toStreamCode } from "./error.ts";
 import { appendFrame } from "./frame.test-util.ts";
@@ -82,7 +81,7 @@ function refusals() {
 }
 
 interface Pair {
-	client: Opened;
+	client: Session;
 	server: Session;
 	transport: MockTransport;
 }

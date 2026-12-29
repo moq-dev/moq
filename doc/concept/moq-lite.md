@@ -7,7 +7,7 @@ description: "The generic live pub/sub layer: broadcasts, tracks, groups, frames
 
 `moq-lite` is the live pub/sub protocol at the core of MoQ. It is a small, forward-compatible subset of IETF [moq-transport](/concept/standard), simple enough to implement in an afternoon while interoperating with third-party relays such as [Cloudflare](https://moq.dev/blog/first-cdn). The wire spec is [draft-lcurley-moq-lite at `moq-lite-07`](https://github.com/moq-dev/moq/blob/6ce04716a703e889eed4f9142a25de6e37ca6b59/drafts/draft-lcurley-moq-lite.md); the [working draft](/draft/moq-lite) describes `moq-lite-08`, which nothing negotiates yet.
 
-Clients negotiate `moq-lite-07` by default and fall back to older versions or `moq-transport` (drafts 18–22) automatically.
+Clients negotiate `moq-lite-07` by default and fall back to older versions or `moq-transport` (drafts 18, 20, and 22, plus opt-in 23) automatically.
 
 ## Terminology
 
@@ -36,16 +36,11 @@ A broadcast has no "finished" state: online means announced, offline means withd
 
 ### Publisher identities
 
-Every route carries a **publisher identity** naming one continuous stream timeline at a path, plus an **epoch** counter within that identity.
-
-- **Same identity resumes**: when a stream is carried across multiple routes or CDNs, subscriptions fail over mid-group without interruption.
-- **New identity restarts**: when an encoder restarts (resetting its timestamps), it gets a fresh identity. Followers switch to the new stream cleanly instead of stalling on old timestamps, and relays drop the old stream's cache.
-
-See [Identity and recovery](/concept/identity) for the full contract.
+Every route carries a **publisher identity** and **epoch**: same identity fails over mid-group across routes or CDNs, while a fresh identity tells followers to switch cleanly to a restarted encoder. See [Identity and recovery](/concept/identity).
 
 ### Multiple CDNs
 
-An application can connect to multiple relays or CDNs at once under one origin and rank them with a per-link priority (`with_priority` in Rust, `withPriority` in JS; higher wins, default `0`). Traffic prefers the highest-priority healthy route and fails over seamlessly when routes share a publisher identity (`moq-lite-07`).
+Connect to multiple relays or CDNs under one origin and rank them with `with_priority` (Rust) or `withPriority` (JS); higher wins, and routes sharing an identity fail over seamlessly on `moq-lite-07`. See [Routing and federation](/concept/routing).
 
 ### Hidden broadcasts
 
@@ -98,7 +93,7 @@ A publisher can opt a track into **refresh** so subscribers can request a fresh 
 
 - **Byte ratio**: a newly joining subscriber automatically asks for a fresh group if the current group's deltas exceed `ratio` times its first frame.
 - **Interval**: rate-limits how often refreshes trigger, coalescing concurrent viewer requests through relays.
-- **Explicit request**: a subscriber calls `refresh()` on its track consumer; the publisher watches `demand().refresh` and opens a new group.
+- **Explicit request**: a subscriber calls `refresh()` on its active subscription (`track::Subscriber`/`track::Control` in Rust, `Track.Subscriber`/`Track.Ordered` in JS); the publisher watches `demand().refresh().await` / `poll_refresh` in Rust or the `demand().refresh` signal in JS and opens a new group.
 
 ## Datagrams
 
@@ -110,4 +105,4 @@ They also work over the WebSocket and TCP fallbacks (QMux, `qmux-01` or newer), 
 
 ## What moq-lite leaves out
 
-Compared with full IETF `moq-transport`, `moq-lite` omits server push, multi-group fetches, subgroups (use a track per layer instead), object gaps, per-object metadata, and pause/resume (unsubscribe instead). See [Standards](/concept/standard) for interop details.
+Compared with full IETF `moq-transport`, `moq-lite` omits server push, separate multi-group `FETCH` (ranged `SUBSCRIBE` covers multi-group reads), subgroups (use a track per layer instead), object gaps, per-object metadata, and pause/resume (unsubscribe instead). See [Standards](/concept/standard) for interop details.

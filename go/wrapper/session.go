@@ -18,12 +18,11 @@ type Session struct {
 
 // Closed blocks until the session closes and returns the reason. A graceful
 // close reports an error for which IsShutdown returns true. After Shutdown, it
-// waits for the drain and reports delivery failures. Cancelling ctx gives
-// up waiting and shuts the session down, so a caller that no longer cares about
-// the connection can tear it down by cancelling. That teardown is a Cancel(0), a
-// clean close, so a later Closed (after Shutdown) or Client.Close reports ErrClosed.
+// waits for the drain and reports delivery failures. Cancelling ctx ends only
+// this wait and returns ctx.Err(), leaving the session connected: call Cancel or
+// Shutdown to end it.
 func (s *Session) Closed(ctx context.Context) error {
-	return bridge.CallErr(ctx, s.abort, s.inner.Closed)
+	return bridge.CallErr(ctx, nil, s.inner.Closed)
 }
 
 // ConnectionState is one coherent lifecycle snapshot.
@@ -270,9 +269,17 @@ type Tokens struct {
 }
 
 // Set replaces the credentials every dial presents, such as before the current
-// ones expire. The first is the connection credential, unless the URL carries
-// its own ?jwt=; each other one widens the grant over in-band AUTH. The next
-// dial presents them, and a live session with in-band AUTH presents them at
+// ones expire. The first is the connection credential, and each other one
+// widens the grant over in-band AUTH. A peer-supplied GOAWAY redirect's own
+// non-empty ?jwt= is the connection credential instead, and then every token
+// rides AUTH.
+//
+// A caller-configured URL carrying ?jwt= cannot be combined with a non-empty
+// list. Set does not check that: it returns nil and the live session serves on,
+// but the next dial of that URL ends the session with a config error. Remove
+// ?jwt= from the URL before relying on Set.
+//
+// The next dial presents them, and a live session with in-band AUTH presents them at
 // once, withdrawing each replaced token once its replacements are answered,
 // even when one is refused. An empty token is refused.
 func (t *Tokens) Set(tokens ...string) error {
@@ -556,11 +563,6 @@ func (s *Session) ConsumeBroadcast(path string) (*BroadcastConsumer, error) {
 // Finish or close live tracks first; the drain times out after one second.
 func (s *Session) Shutdown() {
 	s.inner.Shutdown()
-}
-
-// abort tears the session down without draining, for a cancelled ctx.
-func (s *Session) abort() {
-	s.inner.Cancel(0)
 }
 
 // Cancel closes the session abruptly with an application error code.

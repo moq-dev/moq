@@ -3,6 +3,7 @@ package moq
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -83,9 +84,9 @@ func TestRouteKeepsTheOrigin(t *testing.T) {
 	}
 }
 
-// Releasing a route, which is what its finalizer does, retracts it: the
-// broadcast alone keeps nothing announced, though it lives on until closed.
-func TestReleasingARouteRetractsIt(t *testing.T) {
+// Releasing a route, which is what its finalizer does, retracts nothing while
+// its broadcast is held. Closing the broadcast does.
+func TestReleasingARouteKeepsItsBroadcastAnnounced(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -99,18 +100,96 @@ func TestReleasingARouteRetractsIt(t *testing.T) {
 	if route.Broadcast() != broadcast {
 		t.Fatal("Broadcast must return the same producer on every call")
 	}
-	if _, err := consumer.Request(ctx, "live", nil); err != nil {
-		t.Fatalf("Request = %v, want the route's broadcast", err)
-	}
 	route.inner.Destroy()
 
-	if _, err := consumer.Request(ctx, "live", nil); err == nil {
-		t.Fatal("a released route must be unroutable")
+	if _, err := consumer.Request(ctx, "live", nil); err != nil {
+		t.Fatalf("Request = %v, want the broadcast still announced", err)
 	}
 	if _, err := broadcast.PublishTrack("data", nil); err != nil {
 		t.Fatalf("PublishTrack = %v, want the broadcast still open", err)
 	}
 	if err := broadcast.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := consumer.Request(ctx, "live", nil); err == nil {
+		t.Fatal("a closed broadcast must be unroutable")
+	}
+}
+
+// The collector finalizing a route and its broadcast takes nothing offline
+// under a track still writing (#12937).
+func TestATrackSurvivesItsCollectedRoute(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	origin := NewOriginProducer()
+	defer runtime.KeepAlive(origin)
+	consumer := origin.Consume()
+
+	// A helper that returns only the track, as a publisher does.
+	collected := make(chan struct{})
+	start := func() *TrackProducer {
+		route, err := origin.Route("live", RouteOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		track, err := route.Broadcast().PublishTrack("data", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runtime.SetFinalizer(route, func(*Route) { close(collected) })
+		return track
+	}
+	track := start()
+	collectUntil(ctx, t, collected)
+	// The wrapper's finalizer kept the native handles it names for a later cycle. Finalizers run
+	// one at a time, so theirs ran once an object left to each of the next two cycles got its own.
+	for range 2 {
+		type sentinel struct{ done chan struct{} }
+		done := make(chan struct{})
+		runtime.SetFinalizer(&sentinel{done}, func(s *sentinel) { close(s.done) })
+		collectUntil(ctx, t, done)
+	}
+
+	live, err := consumer.Request(ctx, "live", nil)
+	if err != nil {
+		t.Fatalf("Request = %v, want the track's broadcast", err)
+	}
+	reader, err := live.SubscribeTrackOrdered(ctx, "data", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Cancel()
+	group, err := track.AppendGroup(Frame{Payload: []byte("hello"), Timestamp: Unscaled(0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := group.FinishAt(1); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := reader.ReadFrame(ctx)
+	if err != nil || frame == nil || string(frame.Payload) != "hello" {
+		t.Fatalf("ReadFrame = (%v, %v), want hello", frame, err)
+	}
+
+	// It was the last handle publishing, so releasing it retracts the route.
+	track.Close()
+	if _, err := consumer.Request(ctx, "live", nil); err == nil {
+		t.Fatal("the route outlived its last publishing handle")
+	}
+}
+
+// collectUntil runs the collector until a finalizer closes done.
+func collectUntil(ctx context.Context, t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	for {
+		runtime.GC()
+		select {
+		case <-done:
+			return
+		case <-ctx.Done():
+			t.Fatal("the collector never ran the finalizer")
+		case <-time.After(time.Millisecond):
+		}
 	}
 }

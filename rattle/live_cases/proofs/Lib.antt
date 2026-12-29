@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Rattle.live_cases.crate.needs use tail-settle-destroy_empty-requires-goal, tail-settle-woken-smaller-goal
+
+pub tail-settle-woken-smaller {𝓁} : tail-settle-woken-smaller-goal {𝓁}
+tail-settle-woken-smaller known = grind default_tactic
+
+pub tail-settle-destroy_empty-requires {𝓁} : tail-settle-destroy_empty-requires-goal {𝓁}
+tail-settle-destroy_empty-requires known = grind default_tactic

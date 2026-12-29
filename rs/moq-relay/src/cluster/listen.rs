@@ -7,7 +7,7 @@ use std::path::PathBuf;
 /// certificate chaining to [`root`](Self::root), so the public listener need
 /// ask no client for one.
 #[serde_with::serde_as]
-#[derive(usage_rs::Args, Clone, Debug, Serialize, Deserialize)]
+#[derive(usage_rs::Args, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
@@ -23,10 +23,6 @@ pub struct Config {
 	)]
 	#[serde(skip_serializing_if = "is_default_max_handshakes_per_source")]
 	pub max_handshakes_per_source: usize,
-	/// Override the process-default rustls provider for this cluster listener.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub provider: Option<moq_tokio::crypto::Provider>,
 
 	/// Listen for cluster peers over QUIC (UDP) on this address, apart from
 	/// `--listen`. A client presenting no certificate that chains to
@@ -93,7 +89,6 @@ const DEFAULT_MAX_HANDSHAKES_PER_SOURCE: usize = 4;
 impl Default for Config {
 	fn default() -> Self {
 		Self {
-			provider: None,
 			bind: None,
 			cert: Vec::new(),
 			key: Vec::new(),
@@ -103,19 +98,11 @@ impl Default for Config {
 	}
 }
 
-// Like web::Https, these settings only forward the provider to the TLS builder.
-impl std::panic::UnwindSafe for Config {}
-impl std::panic::RefUnwindSafe for Config {}
-
 impl Config {
 	/// Refuse a listener that would serve no identity or admit a client
 	/// without a certificate, and identity settings with no listener to use them.
 	pub(crate) fn check(&self) -> anyhow::Result<()> {
 		if self.bind.is_none() {
-			anyhow::ensure!(
-				self.provider.is_none(),
-				"cluster.listen.provider needs --cluster-listen"
-			);
 			anyhow::ensure!(
 				self.cert.is_empty() && self.key.is_empty() && self.root.is_empty(),
 				"--cluster-listen-cert, --cluster-listen-key, and --cluster-listen-root need --cluster-listen"
@@ -137,10 +124,19 @@ impl Config {
 		Ok(())
 	}
 
-	/// The cluster listener's accept side, or `None` when unset: `public`'s
+	/// The cluster listener's accept side and TLS policy, or `None` when unset: `public`'s
 	/// versions, timeout, and reset secret under a label of its own, with this address
-	/// and identity and none of its stream listeners, preferred addresses, or QUIC-LB encoding.
-	pub(crate) fn server(&self, public: &moq_tokio::listen::Config) -> Option<moq_tokio::listen::Config> {
+	/// and identity and none of its stream listeners.
+	pub(crate) fn server(
+		&self,
+		public: &moq_tokio::listen::Config,
+		provider: Option<moq_tokio::crypto::Provider>,
+		cids: Option<moq_tokio::quic::Cids>,
+	) -> Option<(
+		moq_tokio::listen::Config,
+		moq_tokio::tls::Listen,
+		moq_tokio::server::Relay,
+	)> {
 		let bind = self.bind.clone()?;
 		let mut listen = public.clone();
 		listen.bind = Some(bind);
@@ -149,25 +145,26 @@ impl Config {
 		{
 			listen.unix = Default::default();
 		}
-		listen.preferred_v4 = None;
-		listen.preferred_v6 = None;
-		listen.lb = Default::default();
-		// Its own reset key: neither port's tokens are valid for the other's connections.
-		// Extending the public label keeps the two apart whatever an embedder set.
-		let label = public.reset.label.as_deref().unwrap_or_default();
-		listen.reset.label = Some(format!("cluster{label}"));
-		listen.pre_handshake = Some(moq_tokio::listen::PreHandshake {
-			max_per_source: std::num::NonZeroUsize::new(self.max_handshakes_per_source)
-				.expect("cluster listener admission was validated"),
-		});
+		listen.cids = cids;
+		let relay = moq_tokio::server::Relay {
+			ietf: true,
+			// Its own reset key: neither port's tokens are valid for the other's connections.
+			reset_label: Some("cluster".to_string()),
+			pre_handshake: Some(moq_tokio::server::PreHandshake {
+				max_per_source: std::num::NonZeroUsize::new(self.max_handshakes_per_source)
+					.expect("cluster listener admission was validated"),
+			}),
+		};
+		listen.tls = Default::default();
 		let mut tls = moq_tokio::tls::Listen::default();
-		tls.provider = self.provider.clone();
+		tls.provider = provider;
 		tls.cert = self.cert.clone();
 		tls.key = self.key.clone();
-		tls.root = self.root.clone();
-		tls.require = true;
-		listen.tls = tls;
-		Some(listen)
+		tls.client_auth = moq_tokio::tls::ClientAuth::Roots {
+			roots: self.root.clone(),
+			require: true,
+		};
+		Some((listen, tls, relay))
 	}
 }
 

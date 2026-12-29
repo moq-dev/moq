@@ -1,0 +1,46 @@
+-- What each loop keeps true.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.kixel_moq.crate.given use
+    path-has-given, path-is_once-given, path-read_relays-given, path-write_relays-given
+from Rattle.kixel_moq.specs use IsNamed, IsRelay, on_chain, once, relay, relays
+from Rattle.kixel_net.types use node-NodeId as NodeId
+from Rattle.moq_coding.specs use Fits
+from Rattle.moq_lite08_wire.specs use Every, Reading, each
+from native.List use length
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub path-has {𝓁} : path-has-given {𝓁, _}
+path-has = record {
+  relays = λ now. on_chain now.relay.id now.relays-iterator ≡ on_chain now.relay.id now.args.relays.now;
+}
+
+abbrev pub path-is_once {𝓁} : path-is_once-given {𝓁, _}
+path-is_once = record {
+  relays = λ now. once now.rest.now ≡ once now.args.relays.now;
+  relays-measure = λ now. length now.rest;
+}
+
+abbrev pub path-write_relays {𝓁} : path-write_relays-given {𝓁, _}
+path-write_relays = record {
+  loop-relay = λ now. let form = now.args.w.old.form in
+      (now.w.old.form ≡ form) × (length now.args.w.old.buf ≤ length now.w.old.buf)
+      × (now.w.old.buf ++ each (relay form) now.relay-iterator ≡ now.args.w.old.buf ++ relays form now.args.relays.now)
+      × Fits form (length now.args.relays.now)
+      × (Every (IsRelay form) now.relay-iterator → Every (IsRelay form) now.args.relays.now);
+}
+
+abbrev pub path-read_relays {𝓁} : path-read_relays-given {𝓁, _}
+path-read_relays = record {
+  loop-r = λ now. let form = now.args.r.old.form in
+      (now.r.old.form ≡ form) × (length now.r.old.buf.now ≤ length now.args.r.old.buf.now)
+      × (now.for-counter ≤ now.for-end)
+      × ((all : List NodeId) (rest : List ℕ) → now.args.r.old.buf.now ≡ relays form all ++ rest
+         → IsNamed form all → length all ≤ 32
+         → Reading (relay form) (IsRelay form) all rest now.relays now.r.old.buf.now
+             (now.for-end - now.for-counter));
+}

@@ -1,0 +1,146 @@
+//! What the script of `coding` calls, by the names that `rs/moq-net/src/coding/parity/codec.rs` has too.
+
+use std::cmp::Ordering;
+use std::fmt::{Debug, Display, Write};
+use std::time::Duration;
+
+use moq_coding::coding::{Encoder, varint};
+use moq_coding::{SessionError, StreamError};
+
+pub use moq_coding::coding::{DecodeError, Decoder, EncodeError, Form};
+pub use moq_coding::{Timescale, Timestamp};
+
+pub fn size(value: u64, form: Form) -> Option<usize> {
+    varint::size(value, form).ok()
+}
+
+pub fn decode_error(error: DecodeError) -> u8 {
+    match error {
+        DecodeError::Short => 1,
+        DecodeError::Long => 2,
+        DecodeError::InvalidString => 3,
+        DecodeError::InvalidMessage(_) => 4,
+        DecodeError::InvalidSubscribeLocation => 5,
+        DecodeError::InvalidValue => 6,
+        DecodeError::TooMany => 7,
+        DecodeError::BoundsExceeded => 8,
+        DecodeError::ExpectedEnd => 9,
+        DecodeError::MessageTooLarge { .. } => 10,
+        DecodeError::Duplicate => 11,
+        DecodeError::TrailingBytes => 12,
+        DecodeError::Version => 13,
+    }
+}
+
+pub fn encode_error(error: EncodeError) -> u8 {
+    match error {
+        EncodeError::BoundsExceeded => 1,
+        EncodeError::TooLarge => 2,
+        EncodeError::Short => 3,
+        EncodeError::InvalidState => 4,
+        EncodeError::TooMany => 5,
+        EncodeError::Version => 6,
+        EncodeError::Unsupported => 7,
+    }
+}
+
+/// An encoder and the buffer that it writes to.
+pub struct Writer {
+    encoder: Encoder,
+}
+
+impl Writer {
+    pub fn new(form: Form) -> Writer {
+        Writer { encoder: Encoder::new(Vec::new(), form) }
+    }
+
+    pub fn slice(&mut self, bytes: &[u8]) {
+        self.encoder.slice(bytes);
+    }
+
+    pub fn u8(&mut self, value: u8) {
+        self.encoder.u8(value);
+    }
+
+    pub fn bool(&mut self, value: bool) {
+        self.encoder.bool(value);
+    }
+
+    pub fn varint(&mut self, value: u64) -> Result<(), EncodeError> {
+        self.encoder.varint(value)
+    }
+
+    pub fn varint_opt(&mut self, value: Option<u64>) -> Result<(), EncodeError> {
+        self.encoder.varint_opt(value)
+    }
+
+    pub fn bytes(&mut self, bytes: &[u8]) -> Result<(), EncodeError> {
+        self.encoder.bytes(bytes)
+    }
+
+    pub fn string(&mut self, text: &str) -> Result<(), EncodeError> {
+        self.encoder.string(text)
+    }
+
+    /// A body, with its size before it as a varint or a `u16`, or dropped again. Gives how long it was.
+    pub fn body(&mut self, bytes: &[u8], is_wide: bool, is_kept: bool) -> Result<usize, EncodeError> {
+        let prefix = self.encoder.prefix();
+        self.encoder.slice(bytes);
+        let len = self.encoder.since(&prefix);
+        if !is_kept {
+            self.encoder.discard(prefix);
+        } else if is_wide {
+            self.encoder.fill_u16(prefix)?;
+        } else {
+            self.encoder.fill(prefix)?;
+        }
+        Ok(len)
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        let Writer { encoder } = self;
+        encoder.finish()
+    }
+}
+
+/// What a session code means, and the code that it is sent as.
+pub fn session(code: u32) -> (u32, String) {
+    let error = SessionError::from_code(code);
+    (error.to_code(), shown(&error))
+}
+
+/// What a stream code means, and the code that it is sent as.
+pub fn stream(code: u32) -> (u32, String) {
+    let error = StreamError::from_code(code);
+    (error.to_code(), shown(&error))
+}
+
+/// As `{:?}` and `{}` give it.
+fn shown<T: Debug + Display>(it: &T) -> String {
+    let mut text = String::new();
+    if write!(text, "{it:?} {it}").is_err() {
+        text.push('?');
+    }
+    text
+}
+
+/// As `{:?}` gives it.
+pub fn time_shown(it: Timestamp) -> String {
+    let mut text = String::new();
+    if write!(text, "{it:?}").is_err() {
+        text.push('?');
+    }
+    text
+}
+
+pub fn scale_shown(it: Timescale) -> String {
+    shown(&it)
+}
+
+pub fn compare(one: Timestamp, other: Timestamp) -> Option<Ordering> {
+    one.compare(other)
+}
+
+pub fn to_duration(it: Timestamp) -> Option<Duration> {
+    it.to_duration().ok()
+}

@@ -9,6 +9,7 @@ const MOVED: Record<string, string> = {
 	"/demo": "/bin/demo",
 	"/demo/moq-boy": "/bin/demo",
 	"/bin/web": "/bin/demo",
+	"/bin/cli/inspect": "/bin/inspect",
 	"/concept/layer": "/concept/",
 	"/concept/layer/quic": "/concept/transport",
 	"/concept/layer/web-transport": "/concept/transport",

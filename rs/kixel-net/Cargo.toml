@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "kixel-net"
 description = "Media-agnostic networking primitives, poll transport traits, and sans-IO path-vector router"
 authors = ["Luke Curley"]
@@ -29,7 +30,7 @@ _kixel = []
 _wire = []
 
 # Test-only constants and helpers for downstream crates' dev-dependencies. Off by default.
-test-support = []
+_test = []
 
 [dependencies]
 arrayvec = "0.7"
@@ -54,6 +55,10 @@ workspace-hack = { path = "../workspace-hack" }
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["_fuzz"]
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
 
 # Not the workspace's lints: `cargo kani` sets `kani` for the route proofs. The clippy lints repeat the workspace's.
 [lints.rust]

@@ -16,6 +16,8 @@ export interface Schema<T> {
 	parse(value: unknown): T;
 }
 
+export { Timed } from "@moq/net";
+
 export function deepEqual(a: unknown, b: unknown): boolean;
 
 export function next(track: Track.Producer, at: Time.Timestamp): Time.Timestamp;

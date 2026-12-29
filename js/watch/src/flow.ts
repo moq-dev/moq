@@ -1,5 +1,11 @@
 import type { Status } from "./broadcast.ts";
 
+/**
+ * Why media due to play is missing: it never arrived, it aged out or was evicted before it was read, or
+ * it arrived and waits on the decoder. @internal
+ */
+export type Cause = "network" | "evicted" | "decoder";
+
 /** What remains after discovery, catalog completion and playout settle. @internal */
 export function status(
 	progress: Exclude<Status, "connecting" | "offline"> | "absent",

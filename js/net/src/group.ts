@@ -404,7 +404,7 @@ export interface Finished {
  * import * as Moq from "@moq/net";
  * const timescale = Moq.Time.Timescale.MILLI;
  * const track = new Moq.Track.Producer("data", { timescale });
- * const last = Moq.Time.Timestamp.now();
+ * const last = Moq.Time.Timestamp.fromInstant(Moq.Clock.now());
  * const group = track.appendGroup({ payload: new Uint8Array([1]), timestamp: last });
  * // This sample spans one tick. `last` is already in the track's timescale.
  * group.finishAt(BigInt(Math.floor(last.value)) + 1n);

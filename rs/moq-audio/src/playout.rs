@@ -384,12 +384,21 @@ impl<O: Output> Playout<O> {
 			let shared = schedule.delay();
 			let ahead = reach(device);
 			backpressure.set_latency(shared.min(ahead), shared.saturating_sub(ahead));
-			if let Some((end, mapped)) = wrote
-				&& let Some(due) = moq_net::Timestamp::try_from(mapped)
+			let playhead = match wrote {
+				Some((end, mapped)) => moq_net::Timestamp::try_from(mapped)
 					.ok()
-					.and_then(|end| presentation.due(end))
-			{
-				backpressure.observe(end, due);
+					.and_then(|mapped| Some((end, presentation.due(mapped)?))),
+				// Before the first write the clock already says what is due, so audio arriving behind
+				// the other tracks is not held for the shared delay on top of how late it came.
+				None => {
+					let now = Instant::now();
+					schedule
+						.position(now)
+						.and_then(|position| Some((moq_net::Timestamp::try_from(position).ok()?, now)))
+				}
+			};
+			if let Some((media, at)) = playhead {
+				backpressure.observe(media, at);
 			}
 		};
 		steer(sink.output_latency(), None);
@@ -444,12 +453,22 @@ impl<O: Output> Playout<O> {
 				target_role.set_delay(delay);
 			}
 		};
-		let retarget = |delay: Option<Duration>| {
-			let Some((previous, output)) = *jitter.lock().unwrap() else {
-				return;
-			};
-			publish(previous.network, output, delay);
+		// What stands in for the last write until there is one.
+		let opening = {
+			let network = bound_delay(consumer.delay());
+			(network, audible(network, sink.output_latency()).saturating_sub(network))
 		};
+		let retarget = |delay: Option<Duration>| {
+			let (network, output) = match *jitter.lock().unwrap() {
+				Some((previous, output)) => (previous.network, output),
+				None if delay.is_none() => return,
+				None => opening,
+			};
+			publish(network, output, delay);
+		};
+		// A rendition stated to trail the others may reach audio past the join cutoff only once it has
+		// made up that delay. Hold it from the start, or video plays on live until then.
+		retarget(control.delay());
 		// This is the receiver backlog, separate from the sink's startup cushion.
 		// Even a short lookahead must stop reads once that window is full.
 		let queue_limit = if lookahead.is_zero() { cap } else { lookahead.min(cap) };

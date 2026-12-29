@@ -1,0 +1,365 @@
+//! All of one session: its requests, its namespaces, its tokens, and what it brings.
+
+use std::collections::VecDeque;
+
+use kixel_net::Path;
+use moq_wire_ietf_names::{Door, Knock, Namespaces, Resolved, Then, called, covers, resolve};
+use moq_wire_ietf_session::{Ask, Event, Flow, Session, Transport};
+use moq_wire_ietf_wire::message::{Track, Wanted};
+use moq_wire_ietf_wire::params::Params;
+use moq_wire_ietf_wire::setup::Setup;
+use moq_wire_ietf_wire::token::Token;
+use moq_wire_ietf_wire::{Version, error::request};
+use route_node::{BroadcastRef, PeerId, Permit, RouteNode};
+
+use crate::engine::Engine;
+use crate::pull::Pull;
+
+/// What the peer asks for of one track.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum About {
+    /// A [`Serve`](crate::Serve) or a [`Datagrams`](crate::Datagrams) answers it.
+    Subscribe,
+    /// [`status`](crate::status) answers it.
+    Status,
+    /// A [`Reply`](crate::Reply) answers it.
+    Fetch(Wanted),
+}
+
+/// What the owner of a [`Link`] has to see to.
+pub enum Want {
+    /// Someone has to look at this token, widen the peer's scopes by what it grants, and [say so](Link::judged) with this number.
+    Judge { number: u64, token: Token },
+    /// The peer asks for a track. The owner gives the broadcast and the permit back once the request is over, and ends it with
+    /// [`end`](Link::end) if the permit ends first.
+    Track { id: u64, broadcast: BroadcastRef, permit: Permit, name: String, about: About, params: Params },
+    /// The peer asks for the head of a subscription of its own.
+    Join { id: u64, wanted: Wanted, params: Params },
+    /// The peer wants a request otherwise, which needs an [`updated`](Session::updated).
+    Updated { id: u64, update: u64, params: Params },
+    /// A request of the peer is over.
+    Gone { id: u64 },
+    /// The peer goes away in so many milliseconds, and names where else to connect. Move what it brings elsewhere.
+    Leaving { uri: String, timeout: u64 },
+    /// The session closed. The owner detaches whatever the peer read, and only then has the route table forget it.
+    Closed(u64),
+}
+
+/// How a request goes on.
+#[derive(Drop)]
+enum Ready {
+    Ask(Ask),
+    Update { update: u64, params: Params },
+}
+
+/// One session, between its transport and the rest of a node. Its owner hands it what the transport got, and then takes from
+/// [`next`](Link::next) what there is to do until that is nothing.
+#[derive(Drop)]
+pub struct Link {
+    peer: PeerId,
+    /// The credential for what we ask of the peer.
+    token: Option<Token>,
+    seed: u128,
+    pub session: Session,
+    pub pull: Pull,
+    door: Door,
+    /// `None` until the peer's SETUP is here.
+    names: Option<Namespaces>,
+    /// Requests that may go on now.
+    ready: VecDeque<(u64, Ready)>,
+    /// Streams that wait for the peer's SETUP.
+    early: Vec<u64>,
+    resumed: Vec<u64>,
+}
+
+impl Link {
+    /// `peer` has its place in the route table already. `seed` has to be random, as [`Namespaces::new`] says.
+    pub fn new(peer: PeerId, version: Version, is_client: bool, setup: Setup, token: Option<Token>, seed: u128) -> Link {
+        Link {
+            peer,
+            token: token.clone(),
+            seed,
+            session: Session::new(version, is_client, setup),
+            pull: Pull::new(version, token),
+            door: Door::new(),
+            names: None,
+            ready: VecDeque::new(),
+            early: Vec::new(),
+            resumed: Vec::new(),
+        }
+    }
+
+    // ---- What the transport got
+
+    /// Takes what came on a stream. False if the rest of `bytes` has to stay in the transport until the stream is
+    /// [`resumed`](Link::resumed).
+    pub fn recv<E: Engine, T: Transport>(
+        &mut self,
+        stream: u64,
+        bytes: &mut &[u8],
+        engine: &mut E,
+        out: &mut T,
+    ) -> bool {
+        if !self.pull.has(stream) {
+            match self.session.recv(stream, bytes, out) {
+                Flow::Taken => return true,
+                Flow::Later => {
+                    self.early.push(stream);
+                    return false;
+                }
+                Flow::Data(first) => self.pull.begin(stream, first),
+            }
+        }
+        self.pull.recv(stream, bytes, engine, &mut self.session, out) != Flow::Later
+    }
+
+    /// The peer finished a stream, all of whose bytes were taken.
+    pub fn fin<E: Engine, T: Transport>(&mut self, stream: u64, engine: &mut E, out: &mut T) {
+        if self.pull.has(stream) {
+            self.pull.fin(stream, engine, &mut self.session, out);
+        } else {
+            self.session.fin(stream, out);
+        }
+    }
+
+    /// The peer gave a stream up, or stopped a request.
+    pub fn reset<E: Engine, T: Transport>(&mut self, stream: u64, engine: &mut E, out: &mut T) {
+        if self.pull.has(stream) {
+            self.pull.reset(stream, engine, &mut self.session, out);
+        } else {
+            self.session.reset(stream, out);
+        }
+    }
+
+    pub fn datagram<E: Engine, T: Transport>(&mut self, bytes: &[u8], engine: &mut E, out: &mut T) {
+        self.pull.datagram(bytes, engine, &mut self.session, out);
+    }
+
+    /// A stream that waited and may go on now, if it is still open. It has to be [read](Link::recv) again, even if none of its bytes are
+    /// left in the transport.
+    pub fn resumed(&mut self) -> Option<u64> {
+        self.resumed.pop().or_else(|| self.pull.resumed())
+    }
+
+    // ---- What there is to do
+
+    /// Someone looked at a token.
+    pub fn judged(&mut self, number: u64, is_good: bool) {
+        for (id, ask) in self.door.judged(number, is_good) {
+            self.ready.push_back((id, Ready::Ask(ask)));
+        }
+    }
+
+    /// Ends a request of the peer, whose permit ended.
+    pub fn end<T: Transport>(&mut self, id: u64, out: &mut T) {
+        self.session.cancel(id, moq_wire_ietf_wire::error::stream::CANCELLED, out);
+    }
+
+    /// What the peer calls this track, to ask it for that.
+    pub fn track(&self, path: &Path, name: &str, routes: &RouteNode) -> Option<Track> {
+        Some(Track { namespace: called(routes, self.peer, path)?, name: name.to_string() })
+    }
+
+    /// The next thing to do, or `None` once there is nothing.
+    pub fn next<E: Engine, T: Transport>(&mut self, engine: &mut E, out: &mut T) -> Option<Want> {
+        let mut is_pumped = false;
+        for _ in 0..u64::MAX {
+            if let Some((id, ready)) = self.ready.pop_front() {
+                let want = match ready {
+                    Ready::Ask(Ask::Offer { track, alias, params, properties }) => {
+                        if self.may_publish(&track.namespace, engine.routes()) {
+                            self.pull.offered(id, track, alias, &params, &properties, engine, &mut self.session, out);
+                        } else {
+                            self.session.refuse(id, request::UNAUTHORIZED, out);
+                            self.pull.deny(&track.namespace, engine, &mut self.session, out);
+                        }
+                        None
+                    }
+                    Ready::Ask(ask) => self.go(id, ask, engine.routes(), out),
+                    Ready::Update { update, params } => self.updated(id, update, params, out),
+                };
+                if let Some(want) = want {
+                    return Some(want);
+                }
+                is_pumped = false;
+                continue;
+            }
+            match self.session.event() {
+                Some(event) => {
+                    is_pumped = false;
+                    if let Some(want) = self.take(event, engine, out) {
+                        return Some(want);
+                    }
+                }
+                None if is_pumped => return None,
+                None => {
+                    is_pumped = true;
+                    if let Some(names) = &mut self.names {
+                        names.pump(engine.routes(), &mut self.session, out);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn take<E: Engine, T: Transport>(
+        &mut self,
+        event: Event,
+        engine: &mut E,
+        out: &mut T,
+    ) -> Option<Want> {
+        match event {
+            Event::Opened(setup) => {
+                self.names = Some(Namespaces::new(self.peer, &setup, self.token.clone(), self.seed));
+                self.resumed.append(&mut self.early);
+                let (number, token) = self.door.show(setup.token?)?;
+                Some(Want::Judge { number, token })
+            }
+            Event::Asked { id, ask } => self.asked(id, ask, engine, out),
+            Event::Updated { id, update, params } => {
+                let judge = params.token.clone().and_then(|token| self.door.show(token));
+                self.ready.push_back((id, Ready::Update { update, params }));
+                let (number, token) = judge?;
+                Some(Want::Judge { number, token })
+            }
+            Event::Accepted { id, answer } => {
+                if !self.pull.accepted(id, answer, engine, &mut self.session, out) {
+                    self.names.as_mut()?.answered(id, engine.routes());
+                }
+                None
+            }
+            Event::Refused { id, code: _ } | Event::Gone { id } => {
+                if self.pull.refused(id, engine, &mut self.session, out) {
+                    return None;
+                }
+                if let Some(Ask::Offer { track, .. }) = self.door.gone(id) {
+                    self.pull.fail_list(&track.namespace, engine, &mut self.session, out);
+                }
+                self.ready.retain(|it| it.0 != id);
+                if self.names.as_mut().map_or(false, |names| names.gone(id, engine.routes())) {
+                    return None;
+                }
+                Some(Want::Gone { id })
+            }
+            Event::Settled { id, is_ok, params } => {
+                self.pull.settled(id, is_ok, params.largest, engine, &mut self.session, out);
+                None
+            }
+            Event::Skipped { id, suffix, name } => {
+                self.pull.skipped(id, &suffix, name, engine, &mut self.session, out);
+                None
+            }
+            Event::Found { id, suffix, is_there } => {
+                self.names.as_mut()?.found(id, &suffix, is_there, engine.routes(), &mut self.session, out);
+                None
+            }
+            Event::Missed(namespace) => {
+                self.pull.fail_list(&namespace, engine, &mut self.session, out);
+                None
+            }
+            Event::Done { id, status, streams } => {
+                self.pull.done(id, status, streams, engine, &mut self.session, out);
+                None
+            }
+            Event::Leaving { uri, timeout } => Some(Want::Leaving { uri, timeout }),
+            Event::Closed(code) => {
+                self.pull.closed(engine);
+                self.ready.clear();
+                self.early.clear();
+                self.resumed.clear();
+                self.names = None;
+                Some(Want::Closed(code))
+            }
+        }
+    }
+
+    /// Whether the peer may publish the namespace, as its scope is now.
+    fn may_publish(&self, namespace: &Path, routes: &RouteNode) -> bool {
+        self.names.as_ref().map_or(false, |names| names.may_publish(namespace, routes))
+    }
+
+    /// A new request.
+    fn asked<E: Engine, T: Transport>(&mut self, id: u64, ask: Ask, engine: &mut E, out: &mut T) -> Option<Want> {
+        let routes = engine.routes();
+        let (token, is_covered) = match &ask {
+            Ask::Subscribe { track, params } | Ask::Status { track, params } => {
+                (&params.token, covers(routes, self.peer, &track.namespace))
+            }
+            Ask::Fetch { wanted: Wanted::Track(track), params }
+            | Ask::Fetch { wanted: Wanted::Range { track, .. }, params } => {
+                (&params.token, covers(routes, self.peer, &track.namespace))
+            }
+            // Its subscription may, or this may not either.
+            Ask::Fetch { params, .. } => (&params.token, true),
+            Ask::Announce { namespace, params } => {
+                (&params.token, self.may_publish(namespace, routes))
+            }
+            // It is told of what it may see, however much that is.
+            Ask::Discover { params, .. } => (&params.token, true),
+            Ask::Offer { track, params, .. } => (&params.token, self.may_publish(&track.namespace, routes)),
+            Ask::List { params, .. } => (&params.token, false),
+        };
+        let Knock { judge, then } = self.door.knock(id, ask.clone(), token.clone(), is_covered);
+        match then {
+            Then::Go(ask) => self.ready.push_back((id, Ready::Ask(ask))),
+            Then::Wait => {}
+            Then::Refuse(code) => {
+                self.session.refuse(id, code, out);
+                if let Ask::Offer { track, .. } = &ask {
+                    self.pull.deny(&track.namespace, engine, &mut self.session, out);
+                }
+            }
+        }
+        let (number, token) = judge?;
+        Some(Want::Judge { number, token })
+    }
+
+    /// A request that may go on as far as its token goes.
+    fn go<T: Transport>(&mut self, id: u64, ask: Ask, routes: &mut RouteNode, out: &mut T) -> Option<Want> {
+        let (track, about, params) = match ask {
+            Ask::Subscribe { track, params } => (track, About::Subscribe, params),
+            Ask::Status { track, params } => (track, About::Status, params),
+            Ask::Fetch { wanted, params } => {
+                let track = match &wanted {
+                    Wanted::Track(track) | Wanted::Range { track, .. } => track.clone(),
+                    Wanted::Joining { .. } | Wanted::JoiningAt { .. } => return Some(Want::Join { id, wanted, params }),
+                };
+                (track, About::Fetch(wanted), params)
+            }
+            Ask::Announce { namespace, params: _ } => {
+                self.names.as_mut()?.publish(id, namespace, routes, &mut self.session, out);
+                return None;
+            }
+            Ask::Discover { prefix, params } => {
+                self.names.as_mut()?.watch(id, prefix, &params, routes, &mut self.session, out);
+                return None;
+            }
+            Ask::List { .. } | Ask::Offer { .. } => {
+                self.session.refuse(id, request::NOT_SUPPORTED, out);
+                return None;
+            }
+        };
+        match resolve(routes, self.peer, &track.namespace) {
+            Resolved::Found { broadcast, permit } => {
+                Some(Want::Track { id, broadcast, permit, name: track.name, about, params })
+            }
+            // Nobody waits here for a namespace to come, however long the peer would.
+            Resolved::Missing => {
+                self.session.refuse(id, request::DOES_NOT_EXIST, out);
+                None
+            }
+            Resolved::Unauthorized => {
+                self.session.refuse(id, request::UNAUTHORIZED, out);
+                None
+            }
+        }
+    }
+
+    fn updated<T: Transport>(&mut self, id: u64, update: u64, params: Params, out: &mut T) -> Option<Want> {
+        if self.names.as_mut()?.update(id, &params, &mut self.session, out) {
+            return None;
+        }
+        Some(Want::Updated { id, update, params })
+    }
+}

@@ -7,6 +7,8 @@
 # per standard, and every consumer at that standard links them. CXX picks the
 # compiler on Unix; Windows uses MSVC.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../workers.sh
+source "$(dirname "$0")/../workers.sh"
 
 if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
     exec bash "$(dirname "$0")/../local.sh" bash "$0" "$@"
@@ -37,7 +39,17 @@ if [[ $# -gt 0 ]]; then
     fi
 fi
 
+worker_budget=$(moq_workers)
+package_parallel=()
+if [[ -z "${CMAKE_BUILD_PARALLEL_LEVEL:-}" ]]; then
+    package_parallel=(--parallel "$worker_budget")
+fi
+
 cd "$(dirname "${BASH_SOURCE[0]}")/../../cpp"
+
+# Keep the shared native binding build out of Rust's target directory. This is
+# absolute because CMake's Cargo invocation runs from the repository root.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(cd .. && pwd)/target/ffi}"
 
 # A source build checks formatting first; the release jobs that pass an input
 # check a build of sources already gated.
@@ -78,7 +90,7 @@ else
         (cd .. && cargo build-ffi)
     fi
     "${cmake_command[@]}" -S moq -B "$build/package" -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_LIBDIR=lib -DMOQ_FFI_DIR="$ffi_dir"
-    "${cmake_command[@]}" --build "$build/package" --config Release
+    "${cmake_command[@]}" --build "$build/package" --config Release "${package_parallel[@]}"
     rm -rf "$prefix"
     cmake --install "$build/package" --config Release --prefix "$prefix"
 fi
@@ -127,7 +139,7 @@ finish() {
 
 build_std() {
     "${cmake_command[@]}" -S moq/test -B "$build/test-$1" -DCMAKE_BUILD_TYPE= -DCMAKE_CXX_STANDARD="$1" -DCMAKE_PREFIX_PATH="$prefix"
-    "${cmake_command[@]}" --build "$build/test-$1" --config Release --parallel
+    "${cmake_command[@]}" --build "$build/test-$1" --config Release "${test_parallel[@]}"
     run "$build/test-$1" probe
     run "$build/test-$1" probe truncated-bytes
 }
@@ -173,6 +185,14 @@ benchmark() {
 
 windows=
 [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* ]] || windows=1
+active_builds=2
+[[ -n "$windows" ]] || active_builds=4
+test_jobs=$((worker_budget / active_builds))
+((test_jobs >= 1)) || test_jobs=1
+test_parallel=()
+if [[ -z "${CMAKE_BUILD_PARALLEL_LEVEL:-}" ]]; then
+    test_parallel=(--parallel "$test_jobs")
+fi
 start test-17 test_17
 start test-23 build_std 23
 if [[ -z "$windows" ]]; then
@@ -180,3 +200,9 @@ if [[ -z "$windows" ]]; then
     start benchmark benchmark
 fi
 finish
+
+# Wait for every consumer to pass before dropping the install and linked
+# probes (including test-17's interop client). Leave other builds, e.g. bench, alone.
+if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
+    rm -rf "$prefix" "$build/package/moq-ffi" "$build/test-17" "$build/test-23" "$build/pkg-config" "$build/xcode"
+fi

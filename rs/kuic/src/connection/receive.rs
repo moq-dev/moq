@@ -22,7 +22,9 @@ use super::{
 	timer::Timer,
 };
 use crate::{
-	Instant, TransportError, TransportErrorCode, congestion, frame,
+	Instant, TransportError, TransportErrorCode, congestion,
+	endpoint::Arrival,
+	frame,
 	packet::{FixedLengthConnectionIdParser, Header, InitialHeader, LongType, Packet, PartialDecode, SpaceId},
 	path::Id as PathId,
 	shared::{
@@ -54,7 +56,7 @@ impl PacketTime {
 /// An authenticated 1-RTT packet received before the handshake completed
 pub(super) struct EarlyPacket {
 	received: Instant,
-	arrival: Option<Instant>,
+	arrival: Option<Arrival>,
 	remote: SocketAddr,
 	local_ip: Option<IpAddr>,
 	ecn: Option<EcnCodepoint>,
@@ -65,7 +67,7 @@ pub(super) struct EarlyPacket {
 /// A packet received before the keys of its packet number space were available
 pub(super) struct UndecryptablePacket {
 	received: Instant,
-	arrival: Option<Instant>,
+	arrival: Option<Arrival>,
 	path: PathId,
 	remote: SocketAddr,
 	local_ip: Option<IpAddr>,
@@ -281,11 +283,11 @@ impl<R: Route> Conn<R> {
 		// The ACK Delay field measures from arrival, so event-loop lag isn't folded into the peer's RTT
 		space
 			.pending_acks
-			.insert_one(packet, self.arrival.unwrap_or(time.received));
+			.insert_one(packet, self.arrival.map_or(time.received, |arrival| arrival.at));
 		if space_id == SpaceId::Data
-			&& let (Some(log), Some(arrival)) = (&mut self.receive_timestamps, self.arrival)
+			&& let (Some(log), Some(Arrival { at, report: true })) = (&mut self.receive_timestamps, self.arrival)
 		{
-			log.received(packet, arrival, usize::from(p.data.current_mtu()));
+			log.received(packet, at, usize::from(p.data.current_mtu()));
 		}
 		if packet >= space.rx_packet {
 			space.rx_packet = packet;

@@ -14,6 +14,7 @@ import { type Dispose, type Getter, race } from "@moq/signals";
 import type * as announce from "../announced.ts";
 import type { Grant } from "../auth.ts";
 import { Cursor, changes } from "../auth_tally.ts";
+import type { WebTransportLike } from "../connection/transport.ts";
 import type { BroadcastCache } from "../consume.ts";
 import { error, ProtocolViolation, peerEnded } from "../error.ts";
 import { Cost, routesEqual, WireRoute } from "../hop.ts";
@@ -47,7 +48,7 @@ export interface Request {
 
 /** What the session's route layer is built on. */
 export interface Session {
-	quic: WebTransport;
+	quic: WebTransportLike;
 	version: Version;
 	consumes: BroadcastCache;
 	/** The session's announce cap: one slot per live claim. */

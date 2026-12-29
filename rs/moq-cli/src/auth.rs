@@ -18,6 +18,19 @@ pub struct Args {
 }
 
 impl Args {
+	/// The released spellings in use, each paired with what replaced it.
+	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
+		let mut found = moq_tokio::cli::Deprecated::default();
+		if let Command::Sign {
+			legacy_unbounded: Some(_),
+			..
+		} = &self.command
+		{
+			found.flag("--unbounded", None, "--ttl");
+		}
+		found
+	}
+
 	/// Whether this subcommand runs a multi-threaded HTTP server (`auth serve`) rather than
 	/// a single-request client call (`sessions` / `revalidate`).
 	pub fn needs_multi_thread(&self) -> bool {
@@ -47,14 +60,19 @@ impl Args {
 					None => moq_auth::KeyId::random(),
 				};
 
-				let mut key = moq_auth::Key::generate(algorithm, Some(id.clone()))?;
-				if [&publish, &subscribe, &push, &listen]
+				let mut key = moq_auth::SigningKey::generate(algorithm, Some(id.clone()))?;
+				let scoped = [&publish, &subscribe, &push, &listen]
 					.iter()
-					.any(|role| !role.is_empty())
-				{
+					.any(|role| !role.is_empty());
+				if root.is_some() && !scoped {
+					anyhow::bail!(
+						"--root requires at least one of --publish, --subscribe, --push, or --listen; omit --root to generate an unscoped key"
+					);
+				}
+				if scoped {
 					let prefixes = |role: Vec<Prefix>| role.into_iter().collect::<moq_auth::Prefixes>();
 					key = key.with_scope(
-						moq_auth::Scope::new(root, prefixes(publish), prefixes(subscribe))
+						moq_auth::Scope::new(root.unwrap_or_default(), prefixes(publish), prefixes(subscribe))
 							.with_push(prefixes(push))
 							.with_listen(prefixes(listen)),
 					)?;
@@ -73,7 +91,7 @@ impl Args {
 				// stdout redirected into the other file).
 				// The public key is derived first, so a symmetric key fails without leaving a file.
 				let public = named(public_dir, public)
-					.map(|path| anyhow::Ok((key.public()?, Output::create(&path, false)?, path)))
+					.map(|path| anyhow::Ok((key.to_jwk().public()?, Output::create(&path, false)?, path)))
 					.transpose()?;
 				let output = Output::create(&private, true)?;
 				if let Some((_, public, path)) = &public
@@ -93,7 +111,7 @@ impl Args {
 				if let Some((public, out, _)) = &public {
 					out.write(public)?;
 				}
-				output.write(&key)?;
+				output.write(&key.to_jwk())?;
 				Ok(None)
 			}
 
@@ -106,19 +124,16 @@ impl Args {
 				listen,
 				expires,
 				ttl,
-				unbounded,
 				issued,
 				id,
+				legacy_unbounded: _,
 			} => {
 				let key = read_key(&key)?;
-				let expires = match (unbounded, expires) {
-					(true, _) => None,
-					(false, Some(expires)) => Some(expires.into()),
-					(false, None) => Some(
-						kio::clock::wall()
-							.checked_add(ttl.into())
-							.context("--ttl reaches past the system clock's range")?,
-					),
+				let expires = match expires {
+					Some(expires) => expires.into(),
+					None => kio::clock::wall()
+						.checked_add(ttl.into())
+						.context("--ttl reaches past the system clock's range")?,
 				};
 
 				let payload = moq_auth::Claims::default()
@@ -127,11 +142,11 @@ impl Args {
 					.with_subscribe(subscribe)
 					.with_push(push)
 					.with_listen(listen)
-					.with_expires(expires)
+					.with_expires(Some(expires))
 					.with_issued(issued.map(Into::into))
 					.with_id(id.as_deref().map(moq_auth::TokenId::decode).transpose()?);
 
-				let token = key.sign(&payload)?;
+				let token = key.into_signing()?.sign(&payload)?;
 				println!("{token}");
 				Ok(None)
 			}
@@ -140,7 +155,7 @@ impl Args {
 				if is_dash(&key) && is_dash(&token) {
 					anyhow::bail!("--key and --in cannot both read from stdin");
 				}
-				let key = read_key(&key)?;
+				let key = read_key(&key)?.into_verifying()?;
 				let token = read_token(&token)?;
 				let payload = key.verify(&token)?;
 
@@ -234,9 +249,9 @@ enum Command {
 		#[usage(long, conflicts = "--public", value_hint = usage_rs::ValueHint::DirPath)]
 		public_dir: Option<PathBuf>,
 
-		/// Root path for the optional key scope. Only applied alongside --publish, --subscribe, --push, or --listen.
-		#[usage(long, default = "")]
-		root: String,
+		/// Root path for the key scope. Requires --publish, --subscribe, --push, or --listen.
+		#[usage(long)]
+		root: Option<String>,
 
 		/// Publish prefixes the key may grant (repeatable); each covers its path and everything beneath it, `""` everything.
 		#[usage(long)]
@@ -282,16 +297,12 @@ enum Command {
 		listen: Vec<Prefix>,
 
 		/// Expiration time as a unix timestamp, instead of `--ttl` from now.
-		#[usage(long, conflicts("--ttl", "--unbounded"))]
+		#[usage(long, conflicts = "--ttl")]
 		expires: Option<UnixTimestamp>,
 
 		/// How long the token lasts from now, written as its `exp`.
-		#[usage(long, default = "1h", conflicts = "--unbounded")]
+		#[usage(long, default = "1h")]
 		ttl: moq_tokio::cli::Duration,
-
-		/// Write no `exp`, so the token never expires.
-		#[usage(long)]
-		unbounded: bool,
 
 		/// Issued-at time as a unix timestamp.
 		#[usage(long)]
@@ -300,6 +311,10 @@ enum Command {
 		/// The token ID, written as its `jti`, such as one you record to revoke it. None unless given.
 		#[usage(long)]
 		id: Option<String>,
+
+		/// The released flag that wrote no `exp`.
+		#[usage(name = "unbounded", long = "unbounded", hide = true, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+		legacy_unbounded: Option<bool>,
 	},
 
 	/// Answer a relay's auth requests with keys, public rules, an mTLS grant, tiers, and session limits.
@@ -988,7 +1003,7 @@ impl Output {
 	}
 
 	/// Replace the contents with `key`, or print it for stdout.
-	fn write(&self, key: &moq_auth::Key) -> anyhow::Result<()> {
+	fn write(&self, key: &moq_auth::Jwk) -> anyhow::Result<()> {
 		let encoded = key.to_base64()?;
 		let Some(handle) = &self.handle else {
 			println!("{encoded}");
@@ -1022,12 +1037,12 @@ impl Output {
 	}
 }
 
-fn read_key(path: &std::path::Path) -> anyhow::Result<moq_auth::Key> {
+fn read_key(path: &std::path::Path) -> anyhow::Result<moq_auth::Jwk> {
 	if is_dash(path) {
 		let contents = io::read_to_string(io::stdin())?;
 		contents.parse().context("failed to parse key from stdin")
 	} else {
-		moq_auth::Key::from_file(path).with_context(|| format!("failed to read key from {}", path.display()))
+		moq_auth::Jwk::from_file(path).with_context(|| format!("failed to read key from {}", path.display()))
 	}
 }
 
@@ -1129,24 +1144,18 @@ mod tests {
 
 	#[test]
 	fn sign_writes_an_hour_of_exp_by_default() {
-		let Command::Sign { ttl, unbounded, .. } = parse(&["moq", "auth", "sign", "--key", "k.jwk"]).unwrap().command
-		else {
+		let Command::Sign { ttl, .. } = parse(&["moq", "auth", "sign", "--key", "k.jwk"]).unwrap().command else {
 			panic!("expected sign");
 		};
 		assert_eq!(std::time::Duration::from(ttl), std::time::Duration::from_secs(3600));
-		assert!(!unbounded);
-		for args in [
-			&["--unbounded", "--ttl", "1d"][..],
-			&["--unbounded", "--expires", "1"],
-			&["--ttl", "1d", "--expires", "1"],
-		] {
-			let argv: Vec<&str> = ["moq", "auth", "sign", "--key", "k.jwk"]
-				.iter()
-				.chain(args)
-				.copied()
-				.collect();
-			assert!(parse(&argv).is_err(), "{args:?} must conflict");
-		}
+		let argv = ["moq", "auth", "sign", "--key", "k.jwk", "--ttl", "1d", "--expires", "1"];
+		assert!(parse(&argv).is_err(), "--ttl and --expires must conflict");
+	}
+
+	#[test]
+	fn sign_refuses_the_released_unbounded_flag() {
+		let err = parse(&["moq", "auth", "sign", "--key", "k.jwk", "--unbounded"]).unwrap_err();
+		assert!(err.to_string().contains("--unbounded -> --ttl"), "{err}");
 	}
 
 	#[test]
@@ -1384,7 +1393,9 @@ link = "none"
 		assert_eq!(policy.revalidate, Some(std::time::Duration::from_secs(30)));
 		assert_eq!(policy.mtls.subscribe, ["".parse().unwrap()].into_iter().collect());
 		assert_eq!(policy.mtls_link, Some(moq_auth::Link::Peer));
-		let rule = &policy.certificates[&leaf.parse().unwrap()];
+		let moq_auth::serve::Rule::Grant(rule) = &policy.certificates[&leaf.parse().unwrap()] else {
+			panic!("the file rule must be a grant");
+		};
 		let publish = rule.publish.as_ref().expect("the rule names publish");
 		assert_eq!(publish.path, ["alice".parse().unwrap()].into_iter().collect());
 		assert_eq!(publish.rate, moq_auth::Rate::from_bps(1_000_000).ok());
@@ -1447,7 +1458,10 @@ revoked = true
 			.with_push(["push".parse().unwrap()].into_iter().collect::<moq_auth::Prefixes>())
 			.with_listen(["listen".parse().unwrap()].into_iter().collect::<moq_auth::Prefixes>());
 		assert_eq!(policy.mtls_link, Some(moq_auth::Link::Peer));
-		assert!(policy.certificates[&leaf.parse().unwrap()].revoked);
+		assert!(matches!(
+			policy.certificates[&leaf.parse().unwrap()],
+			moq_auth::serve::Rule::Revoked
+		));
 
 		let mut request = moq_auth::Request::new("relay", moq_auth::Transport::Quic, "/");
 		request.tls = Some(moq_auth::Peer::new("client", leaf));
@@ -1599,7 +1613,7 @@ revoked = true
 		// What the relay actually does with these two files: the public half has to
 		// verify what the private half signed. `sign` only prints to stdout, so the
 		// token itself comes from the library.
-		let token = moq_auth::Key::from_file(&private)
+		let token = moq_auth::SigningKey::from_file(&private)
 			.unwrap()
 			.sign(
 				&moq_auth::Claims::default()
@@ -1640,7 +1654,7 @@ revoked = true
 				_ => scope.with_listen(inbox()),
 			};
 			scope.root = "demo".into();
-			assert_eq!(moq_auth::Key::from_file(&path).unwrap().scope, Some(scope));
+			assert_eq!(moq_auth::SigningKey::from_file(&path).unwrap().scope, Some(scope));
 
 			for (flag, signs) in [
 				(role, true),
@@ -1667,9 +1681,33 @@ revoked = true
 			.map(|e| e.unwrap().path())
 			.collect();
 		assert_eq!(written.len(), 1, "expected exactly one key, got {written:?}");
-		let key = moq_auth::Key::from_file(&written[0]).unwrap();
+		let key = moq_auth::SigningKey::from_file(&written[0]).unwrap();
 		let kid = key.kid.as_ref().expect("generate assigns a kid");
 		assert_eq!(written[0].file_name().unwrap().to_str().unwrap(), format!("{kid}.jwk"));
+	}
+
+	#[tokio::test]
+	async fn generate_root_requires_a_role_and_plain_generate_is_unscoped() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("private.jwk");
+		let err = run(&[
+			"moq",
+			"auth",
+			"generate",
+			"--out",
+			path.to_str().unwrap(),
+			"--root",
+			"tenant-a",
+		])
+		.await
+		.unwrap_err();
+		assert!(err.to_string().contains("--root requires at least one"), "{err}");
+		assert!(!path.exists());
+
+		run(&["moq", "auth", "generate", "--out", path.to_str().unwrap()])
+			.await
+			.unwrap();
+		assert_eq!(moq_auth::SigningKey::from_file(path).unwrap().scope, None);
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1701,7 +1739,7 @@ revoked = true
 		.await
 		.unwrap();
 
-		let token = moq_auth::Key::from_file(&private)
+		let token = moq_auth::SigningKey::from_file(&private)
 			.unwrap()
 			.sign(
 				&moq_auth::Claims::default()
@@ -1709,7 +1747,10 @@ revoked = true
 					.with_publish(["alice".parse().unwrap()]),
 			)
 			.unwrap();
-		moq_auth::Key::from_file(&public).unwrap().verify(&token).unwrap();
+		moq_auth::VerifyingKey::from_file(&public)
+			.unwrap()
+			.verify(&token)
+			.unwrap();
 
 		let err = run(&[
 			"moq",
@@ -1723,7 +1764,7 @@ revoked = true
 		.await
 		.unwrap_err();
 		assert!(err.to_string().contains("must not name the private key"), "{err:#}");
-		assert!(moq_auth::Key::from_file(&private).is_ok());
+		assert!(moq_auth::SigningKey::from_file(&private).is_ok());
 	}
 
 	#[tokio::test]
@@ -1844,7 +1885,7 @@ revoked = true
 
 		let (mut reader, writer) = std::io::pipe().unwrap();
 		let path = PathBuf::from(format!("/dev/fd/{}", writer.as_raw_fd()));
-		let key = moq_auth::Key::generate(Algorithm::ES256, None).unwrap();
+		let key = moq_auth::SigningKey::generate(Algorithm::ES256, None).unwrap();
 		Output::create(&path, false).unwrap().write(&key).unwrap();
 		drop(writer);
 		let mut written = String::new();

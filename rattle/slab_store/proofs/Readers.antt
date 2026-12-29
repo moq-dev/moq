@@ -1,0 +1,81 @@
+-- How many slabs have readers, after one of them changed. No goal is cited here.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.slab_store.specs.Lemmas.Lending use Changed
+from Rattle.slab_store.specs use Accounts, in_use, readers_of
+from Rattle.slab_store.types use store-Slab, store-SliceRef
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, eqb, length, refl, ℕ, ◌+◌, ◌++◌, ◌^◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from native.List use get_elem?, length-append, length-set, set
+from std.Path use ap, sym, ◌∙◌
+
+abbrev Slabs : Type 0
+Slabs = List store-Slab
+
+-- What one slab counts for.
+abbrev pub one : store-Slab → ℕ
+one slab = cond (eqb slab.readers 0) 0 1
+
+after_set : (slabs : Slabs) (i : ℕ) (s t : store-Slab) → get_elem? slabs i ≡ Some s → in_use (set slabs i t) + one s ≡ in_use slabs + one t
+after_set [] _ _ _ at = grind
+after_set (first ∷ rest) zero s t at =
+    let is : first ≡ s = grind in
+    let same : one first ≡ one s = ap one is in
+    omega same
+after_set (first ∷ rest) (suc i) s t at = omega (after_set rest i s t (grind))
+
+after_push : (slabs : Slabs) (t : store-Slab) → in_use (slabs ++ [ t ]) ≡ in_use slabs + one t
+after_push [] _ = omega
+after_push (_ ∷ rest) t = omega (after_push rest t)
+
+-- As many slabs have readers, and there are few enough for their numbers.
+abbrev pub Counted : ℕ → Slabs → Type 0
+Counted count slabs = (count ≡ in_use slabs) × (length slabs < 2 ^ 32)
+
+pub recounted : (old new : Slabs) (i : ℕ) (s t : store-Slab) (before after : ℕ) → Changed old new i s t
+    → after + one s ≡ before + one t → Counted before old → Counted after new
+recounted old new i s t before after is step counted =
+    let size : length new ≡ length old = ap length is.1 ∙ length-set old i t in
+    let count : in_use new + one s ≡ in_use old + one t = ap (λ slabs. in_use slabs + one s) is.1 ∙ after_set old i s t is.0 in
+    (omega (count, step, counted.0), omega (size, counted.1))
+
+-- Nobody came or left.
+pub as_many : (old new : Slabs) (i : ℕ) (s t : store-Slab) (count : ℕ) → Changed old new i s t → t.readers ≡ s.readers
+    → Counted count old → Counted count new
+as_many old new i s t count is same counted =
+    let ones : one t ≡ one s = ap (λ n. cond (eqb n 0) 0 1) same in
+    recounted old new i s t count count is (omega ones) counted
+
+pub one_more : (slabs : Slabs) (t : store-Slab) (count : ℕ) → t.readers ≡ 0 → length slabs + 1 < 2 ^ 32 → Counted count slabs
+    → Counted count (slabs ++ [ t ])
+one_more slabs t count unread few counted =
+    let none : one t ≡ 0 = grind in
+    (omega (after_push slabs t, none, counted.0), omega (length-append slabs [ t ], few))
+
+-- If no piece is out, no slab has readers.
+pub unread : (slabs : Slabs) → ((i : ℕ) (slab : store-Slab) → get_elem? slabs i ≡ Some slab → slab.readers ≡ 0) → in_use slabs ≡ 0
+unread [] _ = refl
+unread (first ∷ rest) all =
+    let here : first.readers ≡ 0 = all 0 first refl in
+    let none : one first ≡ 0 = grind only here in
+    omega (none, unread rest (λ i slab at. all (suc i) slab at))
+
+most : (slabs : Slabs) → in_use slabs ≤ length slabs
+most [] = omega
+most (first ∷ rest) =
+    let small : one first ≤ 1 = grind in
+    omega (small, most rest)
+
+-- One that nobody reads isn't counted yet, so there is a number for one more.
+pub not_all : (slabs : Slabs) (i : ℕ) (s t : store-Slab) → get_elem? slabs i ≡ Some s → s.readers ≡ 0 → t.readers ≡ 1
+    → in_use slabs + 1 ≤ length slabs
+not_all slabs i s t at none some =
+    let before : one s ≡ 0 = grind only none in
+    let after : one t ≡ 1 = grind only some in
+    omega (after_set slabs i s t at, most (set slabs i t), length-set slabs i t, before, after)
+
+-- And one that somebody reads is counted.
+pub counted_one : (slabs : Slabs) (i : ℕ) (s : store-Slab) → get_elem? slabs i ≡ Some s → one s ≤ in_use slabs
+counted_one [] i s at = grind
+counted_one (first ∷ rest) zero s at = let is : first ≡ s = grind in omega (ap one is)
+counted_one (first ∷ rest) (suc i) s at = omega (counted_one rest i s (grind))

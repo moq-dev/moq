@@ -4,18 +4,25 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import timedelta
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 from moq_ffi import (
+    MoqBound,
     MoqClient,
     MoqClientConfig,
     MoqCongestionControl,
+    MoqHandover,
     MoqIdleTimeouts,
+    MoqReconnectMode,
+    MoqRedirect,
+    MoqRestart,
+    MoqSessionOrigins,
+    MoqWebSocketConfig,
     moq_idle_timeout_defaults,
     moq_versions,
 )
 
-from ._records import Backoff, ClientTls, QuicConfig, WebSocketConfig, _implementation, _strs
+from ._records import Backoff, ClientTls, QuicConfig, WebSocketConfig, _bound, _implementation, _strs
 from .origin import AnnounceConsumer, Following, OriginConsumer, OriginProducer, Route
 from .session import Session
 from .subscribe import BroadcastConsumer
@@ -23,6 +30,56 @@ from .types import Identity, StableIdentity
 
 CongestionControl = MoqCongestionControl
 IdleTimeouts = MoqIdleTimeouts
+Redirect = MoqRedirect
+Handover = MoqHandover
+Restart = MoqRestart
+
+
+class SessionOrigins:
+    """Constructors for the publishing and consuming origin topology."""
+
+    @staticmethod
+    def SEPARATE(
+        publish: OriginProducer | None = None,
+        consume: OriginProducer | None = None,
+    ) -> MoqSessionOrigins:
+        return cast(
+            MoqSessionOrigins,
+            MoqSessionOrigins.SEPARATE(
+                publish=None if publish is None else publish._inner,
+                consume=None if consume is None else consume._inner,
+            ),
+        )
+
+    @staticmethod
+    def SHARED(origin: OriginProducer) -> MoqSessionOrigins:
+        return cast(MoqSessionOrigins, MoqSessionOrigins.SHARED(origin._inner))
+
+
+class ReconnectMode:
+    """Reconnect policy constructors for :class:`Client`.
+
+    ``ONCE()`` ends after the first session. ``REDIAL`` accepts the ergonomic
+    :class:`Backoff` record and defaults to the standard GOAWAY and restart policies.
+    The raw generated values remain available from :mod:`moq_ffi`.
+    """
+
+    ONCE: type[MoqReconnectMode] = cast(type[MoqReconnectMode], MoqReconnectMode.ONCE)
+
+    @staticmethod
+    def REDIAL(
+        backoff: Backoff | None = None,
+        goaway: Handover | None = None,
+        restart: Restart = Restart.REDIAL,
+    ) -> MoqReconnectMode:
+        return cast(
+            MoqReconnectMode,
+            MoqReconnectMode.REDIAL(
+                backoff=(backoff or Backoff())._ffi(),
+                goaway=goaway or Handover(redirect=Redirect.SAME_HOST),
+                restart=restart,
+            ),
+        )
 
 
 class _Connected(NamedTuple):
@@ -48,8 +105,7 @@ def idle_timeout_defaults() -> IdleTimeouts:
 class Client:
     """High-level MoQ client with automatic origin wiring.
 
-    In simple mode (no origin provided), both sides share one origin, so a broadcast
-    announced here is also discoverable here:
+    In simple mode (no origin provided), publishing and consuming use isolated origins:
 
         async with Client("https://relay.example.com") as client:
             async for event in client.announced():
@@ -58,39 +114,42 @@ class Client:
     In advanced mode, provide your own origin for full control:
 
         origin = OriginProducer()
-        client = Client("https://relay.example.com", publish=origin, consume=origin)
+        client = Client("https://relay.example.com", origins=SessionOrigins.SHARED(origin))
 
     The WebSocket fallback races QUIC for ``http(s)`` URLs after a 200 ms head start.
-    Pass ``websocket=WebSocketConfig(enabled=False)`` against a QUIC-only relay, or a
+    Pass ``websocket=WebSocketConfig.DISABLED()`` against a QUIC-only relay, or a
     ``delay`` to change the head start:
 
-        client = Client("https://relay.example.com", websocket=WebSocketConfig(delay=timedelta(milliseconds=50)))
+        fallback = WebSocketConfig.ENABLED(delay=timedelta(milliseconds=50))
+        client = Client("https://relay.example.com", websocket=fallback)
 
     For a relay that requires mTLS, pass a paired client certificate and key:
 
-        client = Client("https://relay.example.com", tls=ClientTls(cert="client.pem", key="client.key"))
+        identity = TlsKeyPair(cert="client.pem", key="client.key")
+        client = Client("https://relay.example.com", tls=ClientTls(identity=identity))
 
     Entering returns once the first session is established. It raises the first dial's
-    error instead, such as ``moq.Error.Connect`` or a relay refusing the credential
+    error instead, such as ``moq.Error.Connect``, ``moq.Error.Refused``
+    when no later dial can work, or a relay refusing the credential
     (see ``moq.is_auth``), and never retries it: enter again to retry. Only a relay out of
     capacity (``TOO_MANY_REQUESTS``) is retried with backoff.
 
     Once established, the session reconnects with backoff when the transport drops, and
-    broadcasts consumed through it ride out the gap. Pass ``once=True`` for a one-shot
-    dial, or a :class:`Backoff` to tune the retry pacing; watch
-    :meth:`Session.state_changed` for the disconnect/reconnect transitions.
+    broadcasts consumed through it ride out the gap. Pass ``mode=ReconnectMode.ONCE()``
+    for a one-shot dial, or ``mode=ReconnectMode.REDIAL(backoff=...)`` to tune retry
+    pacing. Watch :meth:`Session.state_changed` for the disconnect/reconnect transitions.
 
     ``versions`` restricts the protocol versions offered, most preferred first, spelled
     like ``"moq-lite-03"``; empty offers every supported version, which :func:`versions` lists.
 
-    ``tokens`` are credentials every dial presents. The first is the connection credential,
-    sent in SETUP and, while an offered version can't carry it there, the URL's ``?jwt=``;
-    each other one widens the session's grant over in-band AUTH. A URL that already carries
-    ``?jwt=`` keeps it, and then every token rides AUTH. Replace them before they expire
-    through :meth:`tokens`.
+    ``tokens`` are credentials every dial presents. A caller-configured URL carrying
+    ``?jwt=`` cannot be combined with a non-empty list. The first token is the connection
+    credential and each other one widens the session's grant over in-band AUTH. A peer-supplied
+    GOAWAY redirect's own non-empty ``?jwt=`` is the connection credential instead, and then
+    every token rides AUTH. Replace them before they expire through :meth:`tokens`.
 
     ``timeout`` bounds one connect, dial and handshake together (zero is refused), and
-    ``timeout_unlimited=True`` waits forever instead.
+    ``timeout=Bound.UNLIMITED()`` waits forever instead.
     ``race`` and ``resolution_delay`` pace Happy Eyeballs. ``tls`` sets certificate trust
     and the mTLS identity (:class:`ClientTls`), and ``quic`` tunes the transport
     (:class:`QuicConfig`). ``None`` keeps the library default throughout.
@@ -106,38 +165,32 @@ class Client:
         bind: str | None = None,
         versions: Sequence[str] = (),
         tokens: Sequence[str] = (),
-        timeout: timedelta | None = None,
-        timeout_unlimited: bool = False,
+        timeout: timedelta | MoqBound | None = None,
         race: timedelta | None = None,
         resolution_delay: timedelta | None = None,
         tls: ClientTls | None = None,
         quic: QuicConfig | None = None,
-        websocket: WebSocketConfig | None = None,
-        once: bool = False,
-        backoff: Backoff | None = None,
+        websocket: MoqWebSocketConfig | None = None,
+        mode: MoqReconnectMode | None = None,
+        healthy: timedelta | None = None,
         implementation: str | None = None,
-        publish: OriginProducer | None = None,
-        consume: OriginProducer | None = None,
+        origins: MoqSessionOrigins | None = None,
     ) -> None:
         self._url = url
-        # With neither side given, moq-ffi wires one shared origin to both, so a broadcast
-        # announced here is discoverable via announced() (loopback).
         self._config = MoqClientConfig(
             bind=bind,
             versions=_strs(versions, "versions"),
             tokens=_strs(tokens, "tokens"),
-            timeout=timeout,
-            timeout_unlimited=timeout_unlimited,
+            timeout=_bound(timeout),
             race=race,
             resolution_delay=resolution_delay,
             tls=(tls or ClientTls())._ffi(),
             quic=(quic or QuicConfig())._ffi(),
-            websocket=(websocket or WebSocketConfig())._ffi(),
-            once=once,
-            backoff=(backoff or Backoff())._ffi(),
+            websocket=WebSocketConfig.ENABLED() if websocket is None else websocket,
+            mode=mode or ReconnectMode.REDIAL(),
+            healthy=healthy,
             implementation=_implementation(implementation),
-            publish=None if publish is None else publish._inner,
-            consume=None if consume is None else consume._inner,
+            origins=origins or SessionOrigins.SEPARATE(),
         )
 
         # Connecting while a bare MoqClient, until exit.
@@ -178,7 +231,7 @@ class Client:
             state.inner.cancel()
 
     def route(self, path: str, *, hidden: bool = False, cost: int = 0, identity: StableIdentity | None = None) -> Route:
-        """Create a route at ``path`` owning a broadcast to fill; hold it to keep it announced.
+        """Create a route at ``path`` owning a broadcast to fill.
 
         See :meth:`OriginProducer.route`.
         """
@@ -224,18 +277,16 @@ def connect(
     bind: str | None = None,
     versions: Sequence[str] = (),
     tokens: Sequence[str] = (),
-    timeout: timedelta | None = None,
-    timeout_unlimited: bool = False,
+    timeout: timedelta | MoqBound | None = None,
     race: timedelta | None = None,
     resolution_delay: timedelta | None = None,
     tls: ClientTls | None = None,
     quic: QuicConfig | None = None,
-    websocket: WebSocketConfig | None = None,
-    once: bool = False,
-    backoff: Backoff | None = None,
+    websocket: MoqWebSocketConfig | None = None,
+    mode: MoqReconnectMode | None = None,
+    healthy: timedelta | None = None,
     implementation: str | None = None,
-    publish: OriginProducer | None = None,
-    consume: OriginProducer | None = None,
+    origins: MoqSessionOrigins | None = None,
 ) -> Client:
     """Shorthand for constructing a :class:`Client`.
 
@@ -250,15 +301,13 @@ def connect(
         versions=versions,
         tokens=tokens,
         timeout=timeout,
-        timeout_unlimited=timeout_unlimited,
         race=race,
         resolution_delay=resolution_delay,
         tls=tls,
         quic=quic,
         websocket=websocket,
-        once=once,
-        backoff=backoff,
+        mode=mode,
+        healthy=healthy,
         implementation=implementation,
-        publish=publish,
-        consume=consume,
+        origins=origins,
     )

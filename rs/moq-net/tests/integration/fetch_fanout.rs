@@ -174,6 +174,10 @@ struct Fanned {
 }
 
 async fn fanned(up: &str, down: &str, count: u64, viewers: usize) -> Fanned {
+	fanned_with_age(up, down, count, viewers, None).await
+}
+
+async fn fanned_with_age(up: &str, down: &str, count: u64, viewers: usize, max_age: Option<Duration>) -> Fanned {
 	let publisher = origin(1);
 	let broadcast = publisher.route("room", origin::RouteOptions::default()).unwrap();
 	let track = broadcast
@@ -182,7 +186,7 @@ async fn fanned(up: &str, down: &str, count: u64, viewers: usize) -> Fanned {
 			"video",
 			track::Info::default()
 				.with_timescale(moq_net::Timescale::MILLI)
-				.with_max_age(None),
+				.with_max_age(max_age),
 		)
 		.unwrap();
 	for _ in 0..count {
@@ -425,6 +429,136 @@ fn write_group(track: &track::Producer, key: u64) {
 		))
 		.unwrap();
 	group.finish().unwrap();
+}
+
+/// A live reset cannot tell the relay that the publisher later skipped the group. The
+/// first fetch must learn that from a fresh lite-07 subscription, the next from the cache.
+#[kio::test]
+async fn a_warm_relay_fetches_the_skip_of_an_open_group() {
+	for key in [2000, 0] {
+		let chain = fanned_with_age("moq-lite-07", "moq-lite-07", 0, 3, Some(Duration::ZERO)).await;
+		let append = |key| {
+			chain
+				.track
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(key).unwrap(),
+					b"payload".as_ref(),
+				))
+				.unwrap()
+		};
+		// The single-route Drain case opens group 0 before the reader joins.
+		let open = (key == 0).then(|| append(key));
+		let mut live = chain.viewers[0].track("video").unwrap().subscribe(None).await.unwrap();
+		let open = open.unwrap_or_else(|| append(key));
+		let mut group = live.recv_group().await.unwrap().unwrap();
+		assert_eq!(group.start, key);
+		assert!(group.read_frame().await.unwrap().is_some());
+		append(4000).finish_at(4001).unwrap();
+		assert_eq!(live.recv_group().await.unwrap().unwrap().start, 4000);
+		assert!(group.read_frame().await.is_err());
+		open.skip();
+
+		// One live SUBSCRIBE (2) and one recovery, even for two independent viewers.
+		for viewer in &chain.viewers[1..] {
+			let result = viewer.track("video").unwrap().fetch_group(key, None).await.err();
+			assert!(
+				matches!(result, Some(moq_net::Error::Stream(moq_net::StreamError::Skip))),
+				"{result:?}"
+			);
+			let asks = chain.upstream.server_transport.bidi_types();
+			assert_eq!(asks.iter().filter(|&&kind| kind == 2).count(), 2);
+		}
+	}
+}
+
+/// The same reset with no skip behind it: a bounded read asks upstream once and ends with that
+/// answer, rather than wait on the verdict the live copy was lost with.
+#[kio::test]
+async fn a_warm_relay_answers_a_bounded_read_of_an_unskipped_open_group() {
+	for key in [2000, 0] {
+		let chain = fanned_with_age("moq-lite-07", "moq-lite-07", 0, 3, Some(Duration::ZERO)).await;
+		let append = |key| {
+			chain
+				.track
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(key).unwrap(),
+					b"payload".as_ref(),
+				))
+				.unwrap()
+		};
+		let open = (key == 0).then(|| append(key));
+		let mut live = chain.viewers[0].track("video").unwrap().subscribe(None).await.unwrap();
+		let _open = open.unwrap_or_else(|| append(key));
+		let mut group = live.recv_group().await.unwrap().unwrap();
+		assert_eq!(group.start, key);
+		assert!(group.read_frame().await.unwrap().is_some());
+		append(4000).finish_at(4001).unwrap();
+		assert_eq!(live.recv_group().await.unwrap().unwrap().start, 4000);
+		assert!(group.read_frame().await.is_err());
+
+		for (index, viewer) in chain.viewers[1..].iter().enumerate() {
+			let mut reader = viewer
+				.track("video")
+				.unwrap()
+				.subscribe(track::Subscription::default().with_ranges([support::keys(key..=key)]))
+				.await
+				.unwrap()
+				.ordered();
+			let item = reader.next_item().await.unwrap().unwrap();
+			let track::Item::Gap { range, error, .. } = item else {
+				panic!("group {key} was served");
+			};
+			assert_eq!(range, key..key + 1);
+			assert!(
+				matches!(error, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+				"{error:?}"
+			);
+			// The live subscription, then one recovery a read: its drop speaks for no other.
+			let asks = chain.upstream.server_transport.bidi_types();
+			assert_eq!(asks.iter().filter(|&&kind| kind == 2).count(), index + 2);
+		}
+	}
+}
+
+/// A relay adds a fetch of an expired group to the subscription it already holds upstream. The
+/// publisher names the group given up as it answers the range, rather than once something else
+/// wakes the subscription.
+#[kio::test]
+async fn a_fetch_of_an_expired_group_added_to_a_subscription_is_answered() {
+	for finished in [false, true] {
+		let chain = fanned_with_age("moq-lite-07", "moq-lite-07", 0, 2, Some(Duration::ZERO)).await;
+		let append = |key| {
+			chain
+				.track
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(key).unwrap(),
+					b"payload".as_ref(),
+				))
+				.unwrap()
+		};
+		append(0).finish().unwrap();
+		let _open = append(2000);
+		if finished {
+			let _ = chain.track.clone().finish().unwrap();
+		}
+		// Still open, so the relay's subscription for it stays.
+		let _held = chain.viewers[0]
+			.track("video")
+			.unwrap()
+			.fetch_group(2000, None)
+			.await
+			.unwrap();
+		kio::clock::sleep(Duration::from_secs(2)).await;
+		let fetch = chain.viewers[1].track("video").unwrap().fetch_group(0, None);
+		let result = kio::clock::timeout(Duration::from_secs(1), fetch)
+			.await
+			.unwrap_or_else(|_| panic!("finished={finished}: the fetch stalled"));
+		assert!(
+			matches!(result, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+			"{:?}",
+			result.err()
+		);
+	}
 }
 
 /// A relay fetch waiting on a group its upstream subscription still covers asks for it once

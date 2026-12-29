@@ -67,14 +67,14 @@ for vendor in "${!vendors[@]}"; do
                 exit 1
             }
             LD_LIBRARY_PATH="$loader/lib" VK_DRIVER_FILES="${icd[0]}" MOQ_GPU_VENDOR="$vendor" \
-                just rs test -p moq-video --run-ignored only -E 'test(vulkan_gpu_device)'
+                just rs test -p moq-video --features vulkan-video --run-ignored only -E 'test(vulkan_gpu_device)'
             # A real driver exports memory where Mesa's software one cannot.
             tests='test(=render::export::vulkan::tests::vulkan_export_round_trips) | test(/^render::export::tests::(choosing_passes_over|a_named_encoder)_/)'
             if [[ "$vendor" == 0x1002 ]]; then
                 tests+=' | test(radv_encodes_a_native_bgra_slot_at_two_sizes) | test(radv_exporter_prefers_vulkan_to_vaapi)'
             fi
             LD_LIBRARY_PATH="$loader/lib" VK_DRIVER_FILES="${icd[0]}" \
-                just rs test -p moq-video --features render,openh264,vulkan-video --lib --run-ignored only -E "$tests"
+                just rs test -p moq-video --features render,openh264,vaapi,vulkan-video --lib --run-ignored only -E "$tests"
             # The Vulkan probes run once per vendor. Exercise every VA-API node,
             # including multiple cards using the same driver.
             va=$(nix build --inputs-from . --no-link --print-out-paths nixpkgs#libva.out)
@@ -92,7 +92,7 @@ for vendor in "${!vendors[@]}"; do
                 echo "Testing VA-API $driver on $node"
                 LD_LIBRARY_PATH="$loader/lib:$va/lib" VK_DRIVER_FILES="${icd[0]}" \
                     LIBVA_DRIVERS_PATH="$media/lib/dri" LIBVA_DRIVER_NAME="$driver" VAAPI_TEST_DEVICE="$node" \
-                    just rs test -p moq-video -p moq-transcode --features moq-video/openh264,moq-video/render,moq-video/vulkan-video --lib \
+                    just rs test -p moq-video -p moq-transcode --features moq-video/openh264,moq-video/render,moq-video/vaapi,moq-video/vulkan-video,moq-transcode/vaapi --lib \
                     --run-ignored only -E "$va_tests"
             done
             ;;

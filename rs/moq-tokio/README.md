@@ -4,7 +4,7 @@
 
 [![Documentation](https://docs.rs/moq-tokio/badge.svg)](https://docs.rs/moq-tokio/)
 [![Crates.io](https://img.shields.io/crates/v/moq-tokio.svg)](https://crates.io/crates/moq-tokio)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
 
 # moq-tokio
 
@@ -17,7 +17,7 @@ Establishes MoQ connections over a few different transports, all compiled in and
 - **WebSocket** as a fallback when QUIC isn't available
 - **TCP**, **TLS**, and **Unix sockets** (Unix only) via [qmux](https://crates.io/crates/qmux)
 
-Also handles TLS, certificate generation, logging setup, and reconnection logic, with Usage-derived configuration ready for binaries.
+Also handles TLS, certificate generation, logging setup, and reconnection logic, with Usage-derived configuration ready for binaries. Default Cargo features are `env-filter`, `http-cert`, `mdns`, `toml`, and `watch` (plus optional `json` and `jemalloc`).
 
 ## Examples
 
@@ -46,8 +46,15 @@ Call `Client::rebind(address)` when the device changes networks: live QUIC sessi
 socket on the new address without a redial, and later dials leave from it. Watching the network
 interfaces belongs to the caller.
 
-Set `listen.tls.provider` and `connect.tls.provider` in Rust to choose a rustls crypto provider
-per listener or dialer. Each QUIC endpoint shares its TLS provider, including after a reconnect.
+To request a fresh session after a network or credential change, call `Connection::redial()`.
+This wakes backoff, restarts a pending dial, or hands the serving session over to a replacement.
+Clones share the change. Use `connection.monitor().lifecycle()` to follow the handover or
+`connection.monitor().watch()` to include address reports. Read `connection.live()` once to
+get the transport, version, peer identity and statistics from the same session.
+
+`listen.tls` and `connect.tls` hold flags and TOML keys. For what they cannot say, set
+`server::Config::tls` or `client::Config::tls` to a policy built in Rust, such as one whose
+`provider` chooses a rustls crypto provider for that listener or dialer. Each QUIC endpoint shares its TLS provider, including after a reconnect.
 A client sharing a listener's socket inherits its provider. An explicit provider must be the
 same handle. Other unset fields use the process default, installing rind if needed. See `moq_tokio::crypto` for
 what stays on rind. On rind, TLS setup checks support

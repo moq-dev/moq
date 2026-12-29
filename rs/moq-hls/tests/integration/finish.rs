@@ -86,7 +86,7 @@ async fn the_final_playlist_keeps_its_last_parts() {
 
 	publisher.write(0, 15, 1);
 	let media = media_uri(&app, "live").await;
-	listed(&app, &media, ".3.m4s\",BYTERANGE-START").await;
+	listed(&app, &media, "part/").await;
 	let held = tokio::spawn(async move { get(&app, &format!("{media}?_HLS_msn=3&_HLS_part=2")).await });
 	kio::clock::sleep(std::time::Duration::from_millis(100)).await;
 	assert!(!held.is_finished(), "part 2 of segment 3 is still open");
@@ -100,8 +100,18 @@ async fn the_final_playlist_keeps_its_last_parts() {
 	assert_eq!(response.status(), axum::http::StatusCode::OK);
 	let playlist = std::str::from_utf8(response.body()).expect("utf-8");
 	assert!(playlist.ends_with("#EXT-X-ENDLIST\n"), "{playlist}");
-	let parts = playlist
-		.lines()
-		.filter(|line| line.starts_with("#EXT-X-PART:") && line.contains(".3.m4s"));
+	let parts = playlist.lines().filter(|line| {
+		let Some(uri) = line
+			.strip_prefix("#EXT-X-PART:")
+			.and_then(|line| line.split_once("URI=\""))
+			.and_then(|(_, uri)| uri.split_once('"').map(|(uri, _)| uri))
+		else {
+			return false;
+		};
+		uri.strip_suffix(".m4s")
+			.and_then(|uri| uri.rsplit('.').nth(1))
+			.and_then(|segment| segment.parse::<u64>().ok())
+			== Some(3)
+	});
 	assert_eq!(parts.count(), 4, "{playlist}");
 }

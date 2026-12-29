@@ -12,7 +12,7 @@ Reactive state primitives used across every `@moq/*` package.
 
 | Class | Role |
 | --- | --- |
-| `Signal<T>` | Mutable observable (`peek()`, `set()`, `update()`, `subscribe()`). |
+| `Signal<T>` | Mutable observable (`peek()`, `set()`, `update()`, `mutate()`, `subscribe()`, `watch()`). |
 | `Computed<T>` | Read-only derived signal. |
 | `Effect` | Reactive scope that reruns on tracked changes and cleans up resources automatically. |
 | `Once<T>` | Single-settlement terminal signal (used for `closed`). |

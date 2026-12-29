@@ -105,6 +105,9 @@ enum Profile {
 	/// GROUP_END before the successor for every other group, and frames for the rest; the
 	/// other GROUP_ENDs arrive after the successor, which ignores them.
 	Mixed,
+	/// Neither, but each successor's first frame before it is known to hold media, as an edge
+	/// reading headers does.
+	Next,
 	/// [`Early`](Self::Early), also hearing the newest group's GROUP_END before the track's end,
 	/// as an edge with GROUP_END does. Left out of [`PROFILES`] until
 	/// <https://github.com/moq-dev/moq/issues/12381> is fixed; see
@@ -112,7 +115,7 @@ enum Profile {
 	EarlyFinal,
 }
 
-const PROFILES: [Profile; 3] = [Profile::Successor, Profile::Early, Profile::Mixed];
+const PROFILES: [Profile; 4] = [Profile::Successor, Profile::Early, Profile::Mixed, Profile::Next];
 
 /// A group's frames as the stream lays them out once its end `until` is known.
 #[derive(Clone, Copy, Debug)]
@@ -205,14 +208,18 @@ impl Stream {
 			}
 		};
 		for (index, group) in self.groups.iter().enumerate().skip(join) {
-			let slots = grid.group(index as u64, ms(group.start), ms(group.start));
+			let mut slots = match profile {
+				Profile::Next => grid.next(ms(group.start), ms(group.start)),
+				_ => Vec::new(),
+			};
+			slots.extend(grid.group(index as u64, ms(group.start), ms(group.start)));
 			list(slots, false, &mut epoch, &mut out);
 			// The newest group's frames and end are heard only with the track's end.
 			let Some(laid) = laid.get(index).filter(|_| index + 1 < self.groups.len()) else {
 				continue;
 			};
 			let (frame, end) = match profile {
-				Profile::Successor => (false, false),
+				Profile::Successor | Profile::Next => (false, false),
 				Profile::Early | Profile::EarlyFinal => (true, true),
 				Profile::Mixed => (index % 2 == 0, index % 2 == 1),
 			};
@@ -703,7 +710,7 @@ fn open_parts(history: &[Sample]) -> Result<Coverage, &'static str> {
 
 	let muxer = Muxer::video(&video_config()).unwrap();
 	let cut = |segment, groups: &Groups, step| {
-		let mut parts = muxer.parts(segment, step).unwrap();
+		let mut parts = muxer.parts(segment, Timestamp::from_micros(0).unwrap(), step).unwrap();
 		let mut bytes = Vec::new();
 		for (start, frame) in &frames {
 			if groups.starts().any(|key| key == *start) {

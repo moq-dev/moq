@@ -38,10 +38,13 @@ pub struct ExportArgs {
 	#[usage(flatten)]
 	pub endpoint: Args,
 
-	/// FLV frame release delay and stalled-group budget. Late video resumes at
-	/// its next keyframe; zero releases available frames without deadline drops.
-	#[usage(long, default = "500ms")]
-	pub delay: moq_tokio::cli::Duration,
+	/// How far behind the source each frame is released (e.g. `2s`), and how late a stalled
+	/// group may fall before it is skipped. Late video resumes at its next keyframe; zero
+	/// releases available frames without deadline drops.
+	/// Omit it to wait as long as the source needs: 500ms past the largest `delay` and `jitter`
+	/// its catalog declares, so a source sent in bursts, such as HLS segments, goes out whole.
+	#[usage(long)]
+	pub delay: Option<moq_tokio::cli::Duration>,
 
 	/// The released spelling of `--delay`.
 	#[usage(long = "max-age", hide = true)]
@@ -69,7 +72,7 @@ impl ExportArgs {
 pub async fn listen_import(target: ImportTarget, addr: SocketAddr) -> anyhow::Result<()> {
 	let ImportTarget { origin, name, ingest } = target;
 	let name = moq_net::Path::new(&name)?;
-	let mut server = Server::bind(addr)
+	let mut server = Server::bind(addr, Default::default())
 		.await
 		.with_context(|| format!("failed to bind RTMP listener at {addr}"))?;
 	tracing::info!(%addr, %name, "RTMP listening (import)");
@@ -118,10 +121,10 @@ pub async fn listen_export(
 	origin: moq_net::origin::Consumer,
 	addr: SocketAddr,
 	name: String,
-	delay: Duration,
+	delay: Option<Duration>,
 ) -> anyhow::Result<()> {
 	let name = moq_net::Path::new(&name)?;
-	let mut server = Server::bind(addr)
+	let mut server = Server::bind(addr, Default::default())
 		.await
 		.with_context(|| format!("failed to bind RTMP listener at {addr}"))?;
 	tracing::info!(%addr, %name, "RTMP listening (export)");
@@ -176,7 +179,7 @@ pub async fn connect_export(
 	origin: moq_net::origin::Consumer,
 	url: Url,
 	name: String,
-	delay: Duration,
+	delay: Option<Duration>,
 	stop: CancellationToken,
 ) -> anyhow::Result<()> {
 	let name = moq_net::Path::new(&name)?;

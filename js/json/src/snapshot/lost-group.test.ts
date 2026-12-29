@@ -6,21 +6,11 @@ import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import * as Moq from "@moq/net";
 import { useManualClock } from "../../../net/src/clock.test-util.ts";
-import { accept, connect } from "../../../net/src/connection/index.ts";
-import { ALPN_07 } from "../../../net/src/lite/index.ts";
-import { createMockTransportPair } from "../../../net/src/mock.ts";
-import { lines } from "../../../net/src/open.ts";
-import { wireOf } from "../../../net/src/wire.ts";
+import { lossy, type Via } from "../lossy.test-util.ts";
 import { Consumer } from "./consumer.ts";
 import { Producer } from "./producer.ts";
 
 const manual = useManualClock();
-const url = new URL("https://localhost:4443/test");
-const path = Moq.Path.from("room");
-
-// How the reader reaches the track: off its session directly, through its own origin, or with a
-// relay between the two. A reset is of the stream the relay sends, or the one it receives.
-type Via = "session" | "origin" | "relay" | "relay upstream";
 
 interface Options {
 	via: Via;
@@ -31,70 +21,21 @@ interface Options {
 
 async function chain({ via, read = "latest", info, delay }: Options) {
 	const clock = manual();
-	const source = new Moq.Origin.Producer();
-	const viewer = new Moq.Origin.Producer();
-	const track = source.route(path).broadcast.createTrack("state", {
-		timescale: Moq.Time.Timescale.MILLI,
-		refresh: { ratio: 8 },
-		...info,
+	const run = await lossy(clock, {
+		via,
+		info,
+		open(track) {
+			const reader = new Consumer<{ n: number }>({ track, delay });
+			return { next: async () => (await reader[read]())?.value.n, close: () => reader.close() };
+		},
 	});
-	if (!track) throw new Error("no track");
-	const producer = new Producer<{ n: number; pad: string }>({ track });
-
-	const last = createMockTransportPair(ALPN_07);
-	const links = [last];
-	const sessions: { abort(): void }[] = [];
-	let serving = source;
-	if (via.startsWith("relay")) {
-		const first = createMockTransportPair(ALPN_07);
-		links.unshift(first);
-		const [ingest, publisher] = await Promise.all([
-			connect({ url, transport: first.client }),
-			accept({ url, transport: first.server, publish: source.consume() }),
-		]);
-		sessions.push(ingest, publisher);
-		serving = new Moq.Origin.Producer();
-		const claim = serving.claim(path);
-		void (async () => {
-			for await (const request of claim.requested()) request.serve(wireOf(ingest).consume(request.path));
-		})();
-	}
-	const [client, server] = await Promise.all([
-		connect({ url, transport: last.client, consume: viewer }),
-		accept({ url, transport: last.server, publish: serving.consume() }),
-	]);
-	sessions.push(client, server);
-	const broadcast = via === "session" ? wireOf(client).consume(path) : await viewer.request(path).broadcast();
-	const reader = new Consumer<{ n: number }>({ track: broadcast.track("state"), delay });
-
-	const seen: number[] = [];
-	const reading = (async () => {
-		for (let state = await reader[read](); state; state = await reader[read]()) seen.push(state.value.n);
-	})();
-	await clock.advance(Duration.ZERO);
-
-	const lossy = links[via === "relay upstream" ? 0 : links.length - 1].server;
-	let resets = 0;
+	const producer = new Producer<{ n: number; pad: string }>({ track: run.track });
 	return {
+		...run,
 		clock,
 		producer,
-		track,
-		seen,
-		resets: () => resets,
 		update(n: number) {
 			producer.update({ n, pad: PAD }, Moq.Time.Timestamp.fromMillis(n * 1000));
-		},
-		/** Reset every open group stream, as an open short of stream credit does to the lowest. */
-		lose() {
-			for (const stream of lines(lossy).streams.list()) {
-				stream.preempt();
-				resets++;
-			}
-		},
-		async close() {
-			reader.close();
-			await reading;
-			for (const session of sessions) session.abort();
 		},
 	};
 }

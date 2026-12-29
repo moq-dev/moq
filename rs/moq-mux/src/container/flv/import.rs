@@ -658,7 +658,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					Timestamp::from_millis(offset.unsigned_abs() as u64)?.convert(
 						timestamp
 							.scale()
-							.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?,
+							.ok_or(moq_net::Error::from(moq_net::TimestampError::Unscaled))?,
 					)?,
 				)?,
 			),

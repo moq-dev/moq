@@ -34,17 +34,15 @@ impl Live {
 			)
 			.unwrap();
 		insert(&mut catalog, track.name().to_string());
-		let kind = if catalog
-			.modify(None)
-			.unwrap()
-			.video
-			.renditions
-			.contains_key(track.name())
-		{
+		let snapshot = catalog.modify(None).unwrap();
+		let kind = if snapshot.video.renditions.contains_key(track.name()) {
 			moq_mux::container::Kind::Video
+		} else if snapshot.text.renditions.contains_key(track.name()) {
+			moq_mux::container::Kind::Data
 		} else {
 			moq_mux::container::Kind::Audio
 		};
+		drop(snapshot);
 		let format = moq_mux::catalog::hang::Wire::legacy(kind);
 		Self {
 			track: moq_mux::container::Producer::new(track, format),
@@ -61,16 +59,26 @@ impl Live {
 		name: &str,
 		insert: impl FnOnce(&mut moq_mux::catalog::Producer, String),
 	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
+		self.add_track_in(
+			name,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
+			insert,
+		)
+	}
+
+	pub(crate) fn add_track_in(
+		&mut self,
+		name: &str,
+		wire: moq_mux::catalog::hang::Wire,
+		insert: impl FnOnce(&mut moq_mux::catalog::Producer, String),
+	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
 		let name = self.broadcast.unique_name(name);
 		let track = self
 			.broadcast
 			.create_track(name, hang::container::track_info(::hang::catalog::PRIORITY.audio))
 			.unwrap();
 		insert(&mut self.catalog, track.name().to_string());
-		moq_mux::container::Producer::new(
-			track,
-			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
-		)
+		moq_mux::container::Producer::new(track, wire)
 	}
 
 	/// One Avc3-shape H.264 rendition (320x240 at 30 fps).
@@ -97,6 +105,14 @@ impl Live {
 		config.container = Container::Legacy;
 		Self::new(".audio", |catalog, name| {
 			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
+		})
+	}
+
+	/// One Legacy text rendition.
+	pub(crate) fn text(mut config: ::hang::catalog::TextConfig) -> Self {
+		config.container = Container::Legacy;
+		Self::new(".text", |catalog, name| {
+			catalog.modify(None).unwrap().text.renditions.insert(name, config);
 		})
 	}
 
@@ -815,12 +831,12 @@ impl moq_net::transport::poll::Session for Gated {
 		self.inner.send_group(priority)
 	}
 
-	fn send_datagram(
+	fn send_datagram_buf(
 		&self,
-		mut payload: Bytes,
+		payload: &mut dyn bytes::Buf,
 		options: moq_net::transport::poll::SendOptions<'_, moq_net::transport::poll::Ungrouped>,
 	) -> Result<(), Self::Error> {
-		self.inner.send_datagram_buf(&mut payload, options)
+		self.inner.send_datagram_buf(payload, options)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> std::task::Poll<Result<Bytes, Self::Error>> {

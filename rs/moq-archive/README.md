@@ -1,6 +1,6 @@
 [![Documentation](https://docs.rs/moq-archive/badge.svg)](https://docs.rs/moq-archive/)
 [![Crates.io](https://img.shields.io/crates/v/moq-archive.svg)](https://crates.io/crates/moq-archive)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
 
 # moq-archive
 
@@ -15,6 +15,10 @@ and continues recording the others without marking the refused track complete.
 A restarted producer resumes each track where it stopped, and an optional DVR
 window prunes old objects. The host picks the prefix and runs one producer per
 broadcast.
+
+`Producer::run` returns a `Summary` of where each track ended. To hand a live
+broadcast to a successor under a fresh prefix, start it there with
+`producer::Config::with_starts`.
 
 `Consumer` serves a stored prefix back as an ordinary broadcast: every track,
 the archived catalog included, with its original groups, frames, timescale,

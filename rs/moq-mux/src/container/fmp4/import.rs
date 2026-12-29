@@ -59,6 +59,7 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 
 	audio_lang: Option<String>,
 	audio_label: Option<String>,
+	audio_preference: i32,
 	/// The least jitter each video and audio track declares.
 	jitter: Option<Duration>,
 
@@ -474,6 +475,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			select: None,
 			audio_lang: None,
 			audio_label: None,
+			audio_preference: 0,
 			jitter: None,
 			cmaf: false,
 			tracks: HashMap::default(),
@@ -555,6 +557,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		if !label.trim().is_empty() {
 			self.audio_label = Some(label);
 		}
+		self
+	}
+
+	/// Preference for every imported audio track. HLS uses this to promote DEFAULT=YES.
+	pub fn with_audio_preference(mut self, preference: i32) -> Self {
+		self.audio_preference = preference;
 		self
 	}
 
@@ -1031,6 +1039,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let mut config = super::config::audio(trak, container)?;
 		config.lang = self.audio_lang.clone().or(config.lang);
 		config.label = self.audio_label.clone().or(config.label);
+		config.preference = self.audio_preference;
 		config.jitter = config.jitter.max(self.jitter);
 		Ok(config)
 	}

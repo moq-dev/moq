@@ -8,8 +8,8 @@
 //! there and starves everything else the executor runs.
 //!
 //! ```sh
-//! cargo run --release -p moq-video --example sink-executor -- 4 native
-//! cargo run --release -p moq-video --example sink-executor -- 4 cpu
+//! cargo run --release -p moq-video --features openh264 --example sink-executor -- 4 native
+//! cargo run --release -p moq-video --features openh264 --example sink-executor -- 4 cpu
 //! ```
 #![expect(
 	clippy::disallowed_methods,

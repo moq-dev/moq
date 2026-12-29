@@ -7,8 +7,9 @@
 //! cluster dials at once. A single demux task receives; each connection keeps
 //! a driver task of its own for timers and egress.
 //!
-//! Every connection id this endpoint issues is 8 random bytes, fixed-length
-//! because a short header does not encode the id's length. Ids
+//! The default connection ID generator issues 8 random bytes, fixed-length
+//! because a short header does not encode the id's length. Custom generators
+//! may choose another length and encoding. Ids
 //! rotate as peers consume them (`NEW_CONNECTION_ID`), so a migrating client
 //! stays routable; an Initial for an unsupported version gets a version
 //! negotiation packet back.
@@ -17,9 +18,10 @@
 //! every connection driver run, whichever thread built the endpoint. A socket
 //! adopted as a member of a steered `SO_REUSEPORT` group (one worker per core
 //! on one port; see [`udp::Bound`](crate::udp::Bound)) brings its slot along,
-//! and every id the endpoint issues then names that shard
+//! and every ID from the default generator then names that shard
 //! (`kuic::RandomConnectionIdGenerator::set_shard`), so the kernel keeps
-//! delivering a connection's packets to the worker that owns it. Dials
+//! delivering a connection's packets to the worker that owns it. A custom
+//! generator on a steered socket must preserve that property. Dials
 //! through the endpoint carry it too, which is what steers a cluster peer's
 //! responses back to the dialing worker.
 //!
@@ -78,6 +80,10 @@ pub struct Config {
 	/// [`udp::Config`](crate::udp::Config) gives it, so that answers leave QUIC some. The endpoint
 	/// then never greases the QUIC bit, which tells the protocols apart.
 	pub demux: Option<super::demux::Port>,
+
+	/// The generator for every connection ID the endpoint issues, in place of random ones naming
+	/// the socket's shard, if any. A socket in a steered group still needs IDs naming its shard.
+	pub cid_generator: Option<std::sync::Arc<dyn super::CidGenerator>>,
 }
 
 // By hand, so the reset secret never reaches a log.
@@ -91,6 +97,7 @@ impl std::fmt::Debug for Config {
 			.field("reset_secret", &self.reset_secret.map(|_| "[redacted]"))
 			.field("provider", &self.provider)
 			.field("demux", &self.demux)
+			.field("cid_generator", &self.cid_generator.is_some())
 			.finish()
 	}
 }
@@ -105,6 +112,7 @@ impl Default for Config {
 			reset_secret: None,
 			provider: None,
 			demux: None,
+			cid_generator: None,
 		}
 	}
 }

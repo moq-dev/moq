@@ -44,9 +44,23 @@ client.close().await;
 
 Pass server-issued `moq_net::auth::Token` values to `with_credentials`, or omit it for
 public access. `connect` waits for initial admission. Keep the returned `Connection`
-while using the [origin](/lib/rs/#quick-start) across reconnects. Use `monitor.failure()`
-to inspect the last failed attempt. Close each connection before closing the client
-so queued data can drain.
+while using the [origin](/lib/rs/#quick-start) across reconnects (`with_reconnect(false)`
+disables redialing; `with_restart(Restart::Handoff)` overlaps replacement connections).
+Update discovered addresses in place with `connection.set_addrs(addrs)` (pair with
+`Client::with_target_switch(moq_net::reconnect::TargetSwitch::Failback)` to return to a
+restored preferred address), or call `client.rebind(...)` after a network interface change
+to move QUIC sockets (WebSocket, TCP, and Unix sessions stay on their existing socket; call
+`connection.redial()` to request a replacement session).
+Use `monitor.failure()` to inspect the last failed attempt. Close each connection before
+closing the client so queued data can drain.
+
+A caller-configured URL carrying `?jwt=` cannot be combined with non-empty credentials or
+per-dial signers, including an empty `?jwt=`. A `GOAWAY` redirect supplied by the peer may
+carry `?jwt=` alongside the configured credentials.
+
+**Cargo features**: `default = ["env-filter", "http-cert", "mdns", "toml", "watch"]` (use
+`mdns` for LAN peer discovery, `http-cert` for `http://` dev certificate pinning; opt-in
+`json` and `jemalloc`).
 
 ## Accept sessions
 

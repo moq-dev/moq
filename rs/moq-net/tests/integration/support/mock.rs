@@ -1031,15 +1031,15 @@ impl poll::Session for MockSession {
 		None
 	}
 
-	fn send_datagram(
+	fn send_datagram_buf(
 		&self,
-		mut payload: Bytes,
+		payload: &mut dyn bytes::Buf,
 		options: poll::SendOptions<'_, poll::Ungrouped>,
 	) -> Result<(), Self::Error> {
 		if self.side.no_datagrams.load(Ordering::Relaxed) {
 			return Ok(());
 		}
-		self.inner.send_datagram_buf(&mut payload, options)
+		self.inner.send_datagram_buf(payload, options)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>> {

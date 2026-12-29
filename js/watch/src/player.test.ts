@@ -5,16 +5,44 @@ import { Echo } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import { Bandwidth, Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
+import { FakeConnection } from "../../net/src/connection/fake.test-util.ts";
 import { Player } from "./player.ts";
+import { Timeline } from "./timeline.ts";
+import type * as Video from "./video/index.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 import { stubSupport } from "./webcodecs.test-util.ts";
 
 let installed: Installed;
+let clock: Manual;
 beforeEach(() => {
-	installed = new Manual().install();
+	clock = new Manual();
+	installed = clock.install();
 });
 afterEach(() => {
 	installed.close();
+});
+
+test("Player links to a timeline through its catalog clock, and plays apart without one", async () => {
+	const origin = new Origin.Producer();
+	const group = new Timeline();
+	const clock = { wall: Catalog.u53(1_000_000), timescale: 1_000_000 };
+	const timed = new Player({ origin, catalogFormat: "manual", catalog: { sync: { clock } }, timeline: group });
+	const untimed = new Player({ origin, catalogFormat: "manual", catalog: {}, timeline: group });
+	const alone = new Player({ origin, catalogFormat: "manual", catalog: { sync: { clock } } });
+	try {
+		await yieldNow();
+		expect(timed.sync.in.clock.peek()).toEqual(clock);
+		expect(timed.sync.out.timeline.peek()).toEqual({ kind: "joined" });
+		// A catalog without a clock plays apart at once, before it subscribes at the group's delay.
+		expect(untimed.sync.in.clock.peek()).toBeNull();
+		expect(untimed.sync.out.timeline.peek()).toEqual({ kind: "apart" });
+		expect(alone.sync.in.timeline.peek()).toBeUndefined();
+		expect(alone.sync.out.timeline.peek()).toEqual({ kind: "none" });
+	} finally {
+		for (const player of [timed, untimed, alone]) player.close();
+		group.close();
+		origin.close();
+	}
 });
 
 test.each(["table", "consumer", "structural"] as const)("Player borrows a %s origin", async (role) => {
@@ -30,6 +58,7 @@ test.each(["table", "consumer", "structural"] as const)("Player borrows a %s ori
 			request: consumer.request.bind(consumer),
 			follow: consumer.follow.bind(consumer),
 			announced: consumer.announced.bind(consumer),
+			routes: consumer.routes.bind(consumer),
 		},
 	};
 	const name = Path.from("live.hang");
@@ -56,7 +85,7 @@ test("Player owns the shared pipeline and feeds output policy into decoders", as
 	const enabled = new Signal(true);
 	const paused = new Signal(false);
 	const muted = new Signal(false);
-	const player = new Player({ enabled, paused, audio: { muted }, video: { visible: "always" } });
+	const player = new Player({ origin: undefined, enabled, paused, audio: { muted }, video: { visible: "always" } });
 	try {
 		await waitFor(player.text.in.broadcast, (value) => value === player.broadcast);
 		expect(player.video.source.in.broadcast.peek()).toBe(player.broadcast);
@@ -83,10 +112,27 @@ test("Player owns the shared pipeline and feeds output policy into decoders", as
 
 		enabled.set(false);
 		await waitFor(player.video.in.enabled, (value) => value === false);
-		expect(player.broadcast.in.enabled.peek()).toBe(false);
+		expect(player.broadcast.enabled.peek()).toBe(false);
 		expect(player.video.in.enabled.peek()).toBe(false);
 		expect(player.audio.in.enabled.peek()).toBe(false);
 		expect(player.textRenderer.in.enabled.peek()).toBe(false);
+	} finally {
+		player.close();
+	}
+});
+
+test("historical speed stops audio downloads except at one", async () => {
+	const mode = new Signal<"live" | "dvr">("dvr");
+	const speed = new Signal(1);
+	const player = new Player({ origin: undefined, mode, speed, video: { visible: "never" } });
+	try {
+		await waitFor(player.audio.in.enabled, (value) => value === true);
+		speed.set(2);
+		await waitFor(player.audio.in.enabled, (value) => value === false);
+		speed.set(0.5);
+		await waitFor(player.audio.in.enabled, (value) => value === false);
+		speed.set(1);
+		await waitFor(player.audio.in.enabled, (value) => value === true);
 	} finally {
 		player.close();
 	}
@@ -161,7 +207,14 @@ test("Player claims its viewer only while it downloads, and an override replaces
 	const enabled = new Signal(true);
 	const muted = new Signal(false);
 	const max = new Signal<number | undefined>(1_500_000);
-	const player = new Player({ enabled, audio: { muted }, video: { visible: "never" }, viewer: { viewers, max } });
+	const player = new Player({
+		origin: undefined,
+		viewers,
+		enabled,
+		audio: { muted },
+		video: { visible: "never" },
+		viewer: { max },
+	});
 	try {
 		await waitFor(viewers.target, (value) => value === 1_500_000);
 		expect(viewers.target.peek()).toBe(1_500_000);
@@ -219,12 +272,57 @@ function stubAudioContext(): Disposable {
 	};
 }
 
+test("startup excludes the time its connection was disabled", async () => {
+	using fake = new FakeConnection();
+	const enabled = new Signal(false);
+	// What the fake lacks, laid over it so that it never dials the URL.
+	const connection: FakeConnection = Object.create(fake, {
+		url: { value: new Signal(new URL("https://relay.test/")) },
+		status: { value: new Signal("connected") },
+		enabled: { value: enabled },
+		closed: { value: new Signal(undefined) },
+	});
+	const name = Path.from("live.hang");
+	const player = new Player({ connection, name, catalogFormat: "manual", catalog: {} });
+	const stop = player.out.quality.subscribe(() => {});
+	const paint = async (timestamp: number) => {
+		(player.renderer.painted as Signal<VideoFrame | undefined>).set({ timestamp, close() {} } as VideoFrame);
+		await yieldNow();
+		await clock.advance(Duration.secs(1));
+	};
+	try {
+		await yieldNow();
+		await clock.advance(Duration.secs(60));
+		enabled.set(true);
+		await yieldNow();
+		const publication = fake.origin.peek()?.route(name);
+		await waitFor(player.out.state, ({ kind }) => kind === "playing");
+		await clock.advance(Duration.millis(100));
+		await paint(0);
+		expect(player.out.quality.peek().startupMs).toBe(100);
+
+		// Turning it off again starts the measure over.
+		enabled.set(false);
+		await yieldNow();
+		await clock.advance(Duration.secs(60));
+		enabled.set(true);
+		await yieldNow();
+		await clock.advance(Duration.millis(200));
+		await paint(1);
+		expect(player.out.quality.peek().startupMs).toBe(200);
+		publication?.broadcast.close();
+	} finally {
+		stop();
+		player.close();
+	}
+});
+
 test("Player selects video from its viewer grant less audio, moving up as the grant rises", async () => {
 	using _decoders = stubSupport({ video: () => true, audio: () => true });
 	using _context = stubAudioContext();
 	const estimate = new Signal<number | undefined>(undefined);
 	const viewers = new Bandwidth.Viewers(estimate);
-	const visible = new Signal<"always" | "never">("always");
+	const visible = new Signal<Video.Visible>("always");
 	const video = (width: number, height: number, bitrate: number) =>
 		Catalog.VideoConfigSchema.parse({
 			codec: "avc1.640028",
@@ -253,11 +351,12 @@ test("Player selects video from its viewer grant less audio, moving up as the gr
 		},
 	};
 	const player = new Player({
+		origin: undefined,
+		viewers,
 		name: Path.from("live"),
 		catalogFormat: "manual",
 		catalog,
 		video: { visible },
-		viewer: { viewers },
 	});
 	try {
 		await waitFor(viewers.target, (value) => value === 5_100_000);
@@ -298,7 +397,7 @@ test("Player selects video from its viewer grant less audio, moving up as the gr
 
 test("Player feedback merges each decoder's counters for the watched catalog", () => {
 	const name = Path.from("room/live");
-	const player = new Player({ name });
+	const player = new Player({ origin: undefined, name });
 	try {
 		const paths: Path.Valid[] = [];
 		player.video.feedback = (path) => {

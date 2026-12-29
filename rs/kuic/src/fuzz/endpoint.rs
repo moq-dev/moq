@@ -40,7 +40,7 @@ fn server() -> Endpoint {
 		..Default::default()
 	};
 	config.reset_secret = Some([0x52; 32]);
-	config.cid_generator = Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(CID_LEN))));
+	config.cid_generator = Some(Arc::new(RandomConnectionIdGenerator::new(CID_LEN)));
 	Endpoint::new(config, true).unwrap()
 }
 
@@ -52,7 +52,7 @@ fn client() -> (Endpoint, ConnectionHandle, Connection, Vec<u8>) {
 		rng_seed: Some([0; 32]),
 		..Default::default()
 	};
-	config.cid_generator = Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0))));
+	config.cid_generator = Some(Arc::new(RandomConnectionIdGenerator::new(0)));
 	let mut ep = Endpoint::new(config, true).unwrap();
 	let mut dial = Plaintext::client();
 	dial.initial_dst_cid_provider = Arc::new(|| ConnectionId::new(&[0x1d; CID_LEN]));
@@ -69,7 +69,7 @@ fn client() -> (Endpoint, ConnectionHandle, Connection, Vec<u8>) {
 		)
 		.unwrap();
 	let mut buf = Vec::new();
-	let (transmit, _) = conn.transmit(Instant::ZERO, 1, &mut buf).expect("the client's Initial");
+	let transmit = conn.transmit(Instant::ZERO, 1, &mut buf).expect("the client's Initial");
 	buf.truncate(transmit.size);
 	(ep, handle, conn, buf)
 }
@@ -186,7 +186,7 @@ pub(super) fn seeds(datagrams: &[Vec<u8>]) -> Vec<Seed> {
 	buf.clear();
 	// Pacing holds the second Initial until the client's next timer.
 	let paced = conn.poll_timeout().expect("the pacer's timer");
-	let (transmit, _) = conn.transmit(paced, 1, &mut buf).expect("the Initial after the Retry");
+	let transmit = conn.transmit(paced, 1, &mut buf).expect("the Initial after the Retry");
 	push(0, &buf[..transmit.size]);
 
 	// The server accepts, and its first flight answers the client.
@@ -197,7 +197,7 @@ pub(super) fn seeds(datagrams: &[Vec<u8>]) -> Vec<Seed> {
 	};
 	let (_, mut accepted) = ep.accept(incoming, now, &mut buf).expect("accepted");
 	buf.clear();
-	while let Some((transmit, _)) = accepted.transmit(now, 1, &mut buf) {
+	while let Some(transmit) = accepted.transmit(now, 1, &mut buf) {
 		push(1, &buf[..transmit.size]);
 		buf.clear();
 	}

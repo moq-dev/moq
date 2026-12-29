@@ -48,28 +48,34 @@ async fn shutdown_cancels_and_drops_cleanly() {
 	}
 
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		publish: Some(server_origin.clone()),
-		..Default::default()
+		origins: MoqSessionOrigins::Separate {
+			publish: Some(server_origin.clone()),
+			consume: None,
+		},
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 
 	let accept_server = server.clone();
 	let accept = tokio::spawn(async move {
 		let request = accept_server.accept().await.unwrap().expect("accept returned None");
-		request.accept(None, None).await.expect("handshake failed")
+		request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("handshake failed")
 	});
 
 	let client_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
-		consume: Some(client_origin.clone()),
+		origins: MoqSessionOrigins::Separate {
+			publish: None,
+			consume: Some(client_origin.clone()),
+		},
 		..Default::default()
 	})
 	.unwrap();
@@ -87,7 +93,7 @@ async fn shutdown_cancels_and_drops_cleanly() {
 	let track = broadcast.publish_track("data".into(), None).unwrap();
 	let consumer = client_origin.consume();
 	let bc = await_announced(&consumer, "hello").await;
-	let subscriber = kio::clock::timeout(TIMEOUT, bc.subscribe_track("data".into(), None))
+	let subscriber = kio::clock::timeout(TIMEOUT, bc.subscribe_track_ordered("data".into(), None))
 		.await
 		.expect("subscribe timed out")
 		.expect("subscribe failed");
@@ -195,7 +201,7 @@ async fn shutdown_without_waiter_survives_session_disposal() {
 	let broadcast = create_announced(&publisher.publish(), "tail");
 	let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 	let remote = await_announced(&subscriber.consume(), "tail").await;
-	let reader = remote.subscribe_track("data".into(), None).await.unwrap();
+	let reader = remote.subscribe_track_ordered("data".into(), None).await.unwrap();
 	shutdown_ready(&track, &reader).await;
 	let group = track
 		.append_group(MoqFrame {
@@ -220,7 +226,7 @@ async fn shutdown_failure_survives_a_discarded_waiter() {
 	let broadcast = create_announced(&publisher.publish(), "live");
 	let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 	let remote = await_announced(&subscriber.consume(), "live").await;
-	let reader = remote.subscribe_track("data".into(), None).await.unwrap();
+	let reader = remote.subscribe_track_ordered("data".into(), None).await.unwrap();
 	shutdown_ready(&track, &reader).await;
 	publisher.shutdown();
 	publisher.shutdown();
@@ -248,7 +254,7 @@ async fn a_closed_session_ends_its_tracks_as_closed() {
 			let broadcast = create_announced(&publisher.publish(), "live");
 			let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 			let remote = await_announced(&subscriber.consume(), "live").await;
-			let reader = remote.subscribe_track("data".into(), None).await.unwrap();
+			let reader = remote.subscribe_track_ordered("data".into(), None).await.unwrap();
 			shutdown_ready(&track, &reader).await;
 			match publisher_closes {
 				true => publisher.cancel(0),
@@ -302,14 +308,14 @@ async fn a_closed_session_ends_an_open_group_as_a_shutdown() {
 			let broadcast = create_announced(&publisher.publish(), "live");
 			let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 			let remote = await_announced(&subscriber.consume(), "live").await;
-			let reader = remote.subscribe_track("data".into(), None).await.unwrap();
+			let reader = remote.subscribe_track_ordered("data".into(), None).await.unwrap();
 			let open = track
 				.append_group(MoqFrame {
 					timestamp: us(1_000),
 					payload: b"first".to_vec(),
 				})
 				.unwrap();
-			let group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+			let group = kio::clock::timeout(TIMEOUT, reader.next_group())
 				.await
 				.expect("the open group arrives")
 				.expect("recv_group")
@@ -345,7 +351,7 @@ async fn shutdown_pair() -> (Arc<MoqServer>, Arc<MoqSession>, Arc<MoqSession>) {
 }
 
 /// TRACK_INFO holds demand before SUBSCRIBE; receiving a frame proves live delivery started.
-async fn shutdown_ready(track: &MoqTrackProducer, reader: &MoqTrackConsumer) {
+async fn shutdown_ready(track: &MoqTrackProducer, reader: &MoqOrderedTrackConsumer) {
 	let group = track
 		.append_group(MoqFrame {
 			timestamp: us(0),
@@ -373,7 +379,7 @@ async fn shutdown_delivers_the_finished_track() {
 		let broadcast = create_announced(&publisher.publish(), "tail");
 		let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 		let remote = await_announced(&subscriber.consume(), "tail").await;
-		let reader = kio::clock::timeout(TIMEOUT, remote.subscribe_track("data".into(), None))
+		let reader = kio::clock::timeout(TIMEOUT, remote.subscribe_track_ordered("data".into(), None))
 			.await
 			.expect("subscribe")
 			.unwrap();
@@ -426,7 +432,7 @@ async fn shutdown_times_out_on_an_unfinished_track() {
 		let broadcast = create_announced(&publisher.publish(), "live");
 		let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 		let remote = await_announced(&subscriber.consume(), "live").await;
-		let reader = kio::clock::timeout(TIMEOUT, remote.subscribe_track("data".into(), None))
+		let reader = kio::clock::timeout(TIMEOUT, remote.subscribe_track_ordered("data".into(), None))
 			.await
 			.expect("subscribe")
 			.unwrap();
@@ -532,13 +538,13 @@ fn shutdown_waits_for_a_polled_call() {
 #[tokio::test]
 async fn shutdown_after_cancel_reports_the_cancel() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
+	.await
 	.unwrap();
-	let addr = server.listen().await.expect("listen failed");
+	let addr = server.local_addr();
 	let url = format!("https://{addr}");
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
@@ -554,7 +560,10 @@ async fn shutdown_after_cancel_reports_the_cancel() {
 			.await
 			.expect("accept errored")
 			.expect("accept returned None");
-		request.accept(None, None).await.expect("accept failed")
+		request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("accept failed")
 	});
 	let session = kio::clock::timeout(TIMEOUT, client.connect(url))
 		.await

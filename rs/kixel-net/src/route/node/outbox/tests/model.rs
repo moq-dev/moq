@@ -185,10 +185,10 @@ impl Check {
 
 	fn drain(mut self, writer: &mut Outbox) -> Result<bool, &'static str> {
 		let work = writer.pending();
-		// One route and one claim per interval, at most one extra
-		// partially sent scoped delta (withdrawal then restart).
+		// One route, one claim and one way to it per interval, at most one
+		// extra partially sent scoped delta (withdrawal then restart).
 		let markers = self.markers.len();
-		if writer.raw.is_empty() && work > markers + 2 * (markers + 1) {
+		if writer.raw.is_empty() && work > markers + 3 * (markers + 1) {
 			return Err("PendingBound");
 		}
 		// Stop producing at *any* prefix. A reset may emit a withdrawal,

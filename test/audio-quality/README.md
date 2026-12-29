@@ -444,8 +444,9 @@ with the rewrite its `source` names, so re-recording `relay-mic` redoes it.
 
 [`clients/js/src/schema.ts`](clients/js/src/schema.ts) is the contract. The page emits `Sample`s,
 [`src/analyze.ts`](clients/js/src/analyze.ts) reduces a row to a `Summary`, and `grade.ts` reads that
-against the budgets. `moq play --metrics` emits the same `Sample`s, so a native row is comparable by
-construction, as is any other lane that emits the same `Summary`.
+against the budgets. `moq play --metrics` emits the same `Sample` payloads inside the versioned
+metrics envelope, so a native row is comparable by construction, as is any other lane that emits
+the same `Summary`. Harness readers unwrap `sample` records and ignore the final `summary` record.
 
 **Units.** Every duration is milliseconds as a float, every count an integer, every share a fraction
 of 1. Samples missing at the device rate are converted to ms before they reach a summary.
@@ -492,7 +493,7 @@ output. The player's own count, which its stats panel shows, is read alongside:
   a trim, in either player.
 - `accelerated_ms`: `audio.out.stats.accelerated`, the media the time stretch removed by
   playing faster. Inaudible by design, so it is reported rather than budgeted.
-- `clicks`, `buzz_ms`: what the [click detector](#clicks) found at the output, from the tap.
+- `clicks`, `buzz_ms`: what the [click detector](#clicks-and-clipping) found at the output, from the tap.
   Reported rather than budgeted until the playout fixes remove the known discontinuities. Unset
   natively.
 - `stalled`: the share of the window the ring spent stalled, refilling rather than playing. A gap

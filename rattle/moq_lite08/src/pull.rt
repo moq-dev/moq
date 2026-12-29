@@ -1,0 +1,146 @@
+//! What comes of a fetch of ours.
+
+use fetch_coalesce::handler::Answer;
+use group_cache::group::{Cut, Frame, Group, Prev as Before, State};
+use live_track::ring;
+use moq_coding::StreamError;
+use moq_lite08_wire::Prev;
+use moq_lite08_wire::fetch::{FetchAnswer, FetchOk};
+use slab_store::store::StreamSlab;
+
+use crate::engine::Engine;
+use crate::facts::Facts;
+use crate::intake::{Got, Intake, Whole};
+use crate::session::{Fault, read};
+
+/// The group that is on its way. Nobody gets it before it is there, for only then is it known what it lacks.
+#[derive(Drop)]
+struct Coming {
+    key: u64,
+    prev: Prev,
+    intake: Intake,
+    frames: Vec<Whole>,
+    bytes: u64,
+}
+
+#[derive(Drop)]
+pub(crate) struct Pull {
+    fetch: u64,
+    timing: bool,
+    /// `None` until it is answered.
+    facts: Option<Facts>,
+    coming: Option<Coming>,
+}
+
+fn held_prev(prev: Prev) -> Before {
+    match prev {
+        Prev::First => Before::First,
+        Prev::Group(key) => Before::Group(key),
+        Prev::Unknown => Before::Unknown,
+    }
+}
+
+impl Pull {
+    pub(crate) fn new(fetch: u64, timing: bool) -> Pull {
+        Pull { fetch, timing, facts: None, coming: None }
+    }
+
+    /// Whether a message comes next, and not a part of a group.
+    pub(crate) fn is_between(&self) -> bool {
+        self.coming.is_none()
+    }
+
+    /// Reads the next message or frame. False if that has yet to come whole.
+    pub(crate) fn step<E: Engine>(&mut self, rest: &mut &[u8], limit: u64, engine: &mut E) -> Result<bool, Fault> {
+        let Some(coming) = &mut self.coming else { return self.message(rest, engine) };
+        let got = match coming.intake.next(rest, engine.slab()) {
+            Ok(Some(got)) => got,
+            Ok(None) => return Ok(false),
+            Err(error) => return Err(Fault::Stream(error)),
+        };
+        let end = match got {
+            Got::Frame(frame) => {
+                coming.bytes = coming.bytes.saturating_add(frame.cost());
+                coming.frames.push(frame);
+                None
+            }
+            Got::Time(delta) => {
+                let frame = Whole::time(coming.key.saturating_add(delta));
+                coming.bytes = coming.bytes.saturating_add(frame.cost());
+                coming.frames.push(frame);
+                None
+            }
+            Got::Last(end) => Some(end),
+        };
+        if coming.bytes > limit {
+            return Err(Fault::Stream(StreamError::GroupTooLarge));
+        }
+        if let Some(end) = end {
+            self.whole(end, engine)?;
+        }
+        Ok(true)
+    }
+
+    fn whole<E: Engine>(&mut self, end: ring::End, engine: &mut E) -> Result<(), Fault> {
+        let Some(Coming { key, prev, intake: _, frames: came, bytes: _ }) = self.coming.take() else { return Ok(()) };
+        let state = match end {
+            ring::End::Complete { end_ts } => State::Complete { end_ts },
+            ring::End::Incomplete(_) => State::Incomplete(Cut::Truncated),
+        };
+        let mut frames = Vec::new();
+        for frame in came {
+            frames.push(frame.held());
+        }
+        match Group::new(key, held_prev(prev), 0, state, frames, engine.slab()) {
+            Some(group) => {
+                engine.answer(self.fetch, Answer::Group(group));
+                Ok(())
+            }
+            None => Err(Fault::Stream(StreamError::MalformedTrack)),
+        }
+    }
+
+    fn message<E: Engine>(&mut self, rest: &mut &[u8], engine: &mut E) -> Result<bool, Fault> {
+        let Some(answer) = read::<FetchAnswer<'_>>(rest)? else { return Ok(false) };
+        match (answer, &self.facts) {
+            (FetchAnswer::Ok(FetchOk { info, start, end, track_end, largest: _ }), None) => {
+                let facts = Facts::of(&info);
+                self.facts = Some(facts.clone());
+                engine.learned(self.fetch, facts, track_end);
+                engine.answer(self.fetch, Answer::Resolved { start, end });
+            }
+            (FetchAnswer::Group { key, prev, has_ext }, Some(facts)) => {
+                if key == u64::MAX || has_ext && self.timing {
+                    return Err(Fault::Stream(StreamError::MalformedTrack));
+                }
+                let intake = Intake::new(key, facts.shape(self.timing, has_ext), 0, true);
+                self.coming = Some(Coming { key, prev, intake, frames: Vec::new(), bytes: 0 });
+            }
+            (FetchAnswer::Missing { start, end, is_gone }, Some(_)) => {
+                let answer =
+                    if is_gone { Answer::Gone { from: start, to: end } } else { Answer::Skipped { from: start, to: end } };
+                engine.answer(self.fetch, answer);
+            }
+            _ => return Err(Fault::Session(moq_coding::SessionError::ProtocolViolation)),
+        }
+        Ok(true)
+    }
+
+    /// Nothing more comes. `is_finished` says that the peer had nothing more to say.
+    pub(crate) fn close<E: Engine>(self, is_finished: bool, engine: &mut E) {
+        let is_whole = is_finished && self.facts.is_some() && self.coming.is_none();
+        let fetch = self.fetch;
+        self.release(engine.slab());
+        engine.answer(fetch, if is_whole { Answer::End } else { Answer::Failed });
+    }
+
+    /// Gives back what came of a group.
+    pub(crate) fn release(self, slab: &mut StreamSlab) {
+        if let Some(Coming { key: _, prev: _, intake, frames, bytes: _ }) = self.coming {
+            intake.release(slab);
+            for frame in frames {
+                frame.release(slab);
+            }
+        }
+    }
+}

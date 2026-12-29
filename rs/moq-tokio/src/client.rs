@@ -26,6 +26,32 @@ pub struct Config {
 	/// The dial template: how to reach a peer and be trusted, whichever peer it is.
 	pub connect: crate::connect::Config,
 
+	/// The TLS policy to dial with, in place of the flags in
+	/// [`connect.tls`](crate::connect::Config::tls), which must be empty when this is set.
+	///
+	/// For what no flag or config file can say, such as a crypto provider or an in-memory
+	/// client certificate. `None` converts `connect.tls`.
+	pub tls: Option<crate::tls::Connect>,
+
+	/// The implementation to advertise in SETUP, as space-separated `name/version`
+	/// product tokens. `None` advertises [`moq_net::IMPLEMENTATION`]; empty advertises
+	/// nothing.
+	pub implementation: Option<String>,
+
+	/// How long a session must stay up to count as healthy. Defaults to 1s; zero is refused.
+	///
+	/// A healthy session establishes the connection even when its peer never answered the
+	/// credential, as on moq-lite 03/04. A healthy session's end resets the delay and the
+	/// timeout in the reconnect policy's backoff. One that ends sooner is a failed
+	/// attempt, so a peer that accepts and then drops every session still escalates the delay
+	/// and exhausts the timeout.
+	pub healthy: Option<std::time::Duration>,
+
+	/// Decline MoQ Solicit, acting as a moq-transport peer without it. A test's door, not a
+	/// setting.
+	#[cfg(feature = "_test")]
+	pub decline_solicit: bool,
+
 	/// QUIC socket and transport settings, shared with [`crate::Server`].
 	pub quic: crate::quic::Config,
 
@@ -37,12 +63,21 @@ pub struct Config {
 
 	/// What the client dials from in place of real sockets, for tests on `kio::clock::sim`.
 	/// `None` dials over sockets.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub sim: Option<Sim>,
 }
 
+impl From<crate::connect::Config> for Config {
+	fn from(connect: crate::connect::Config) -> Self {
+		Self {
+			connect,
+			..Default::default()
+		}
+	}
+}
+
 /// What a [`Client`] dials from in place of real sockets, for tests on `kio::clock::sim`.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[derive(Clone, Debug)]
 pub enum Sim {
 	/// The simulated host the QUIC endpoint binds on, at the configured bind port, in place of
@@ -102,11 +137,11 @@ enum Transports {
 		quic: bool,
 		websocket: bool,
 	},
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	Host {
 		quic: bool,
 	},
-	#[cfg(any(test, feature = "test-support"))]
+	#[cfg(any(test, feature = "_test"))]
 	Network,
 }
 
@@ -121,9 +156,9 @@ impl Transports {
 		}
 		let (quic, websocket) = match self {
 			Self::Sockets { quic, websocket } => (quic, websocket),
-			#[cfg(any(test, feature = "test-support"))]
+			#[cfg(any(test, feature = "_test"))]
 			Self::Network => return Ok(()),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Self::Host { quic } => {
 				if !simulated_scheme(scheme) {
 					return Err(Error::SimScheme(scheme.to_string()));
@@ -156,32 +191,45 @@ impl Transports {
 }
 
 impl Config {
+	/// The TLS policy every dial runs under: [`tls`](Self::tls) when it is set, else what the
+	/// [`connect.tls`](crate::connect::Config::tls) flags convert to.
+	///
+	/// Refuses both at once, and flags that contradict each other.
+	pub fn resolve_tls(&self) -> crate::Result<crate::tls::Connect> {
+		match &self.tls {
+			Some(_) if self.connect.tls.configured() => Err(crate::tls::Error::ConflictingConnect.into()),
+			Some(tls) => Ok(tls.clone()),
+			None => Ok(self.connect.tls.clone().try_into()?),
+		}
+	}
+
 	// A dialer replaces the socket these would pick, so neither may be quietly ignored.
-	fn checked_provider(&self) -> crate::Result<Option<crate::crypto::Provider>> {
+	fn checked_provider(&self, tls: &crate::tls::Connect) -> crate::Result<Option<crate::crypto::Provider>> {
 		if let Some(dialer) = &self.dialer {
 			if self.connect.bind.is_some() {
 				return Err(Error::DialerConflict("connect.bind"));
 			}
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			if self.sim.is_some() {
 				return Err(Error::DialerConflict("sim"));
 			}
-			return Ok(Some(dialer.provider(self.connect.tls.provider.as_ref())?));
+			return Ok(Some(dialer.provider(tls.provider.as_ref())?));
 		}
-		Ok(self.connect.tls.provider.clone())
+		Ok(tls.provider.clone())
 	}
 
 	/// Check whether the configured transports can carry this URL without opening sockets
 	/// or loading certificates. [Initialization](Self::init) can still fail.
 	pub fn dialable(&self, url: &Url) -> crate::Result<()> {
-		let provider = self.checked_provider()?.unwrap_or_else(crate::crypto::provider);
+		let tls = self.resolve_tls()?;
+		let provider = self.checked_provider(&tls)?.unwrap_or_else(crate::crypto::provider);
 		let quic = kuic::crypto::runs_quic(&provider);
 		if !quic && self.dialer.is_some() {
 			return Err(missing_quic_suite());
 		}
 		let quic = quic && self.dialer.as_ref().is_none_or(crate::quic::Dialer::is_running);
-		let client_cert = crate::tls::has_client_cert(&self.connect.tls);
-		#[cfg(feature = "test-support")]
+		let client_cert = crate::tls::has_client_cert(&tls);
+		#[cfg(feature = "_test")]
 		{
 			if matches!(self.sim, Some(Sim::Host(_)))
 				|| self.dialer.as_ref().is_some_and(crate::quic::Dialer::is_simulated)
@@ -201,56 +249,67 @@ impl Config {
 
 	/// Build the [`Client`] this config describes, binding the QUIC socket up front.
 	pub fn init(self) -> crate::Result<Client> {
-		let provider = self.checked_provider()?;
-		let Config {
-			connect: mut config,
-			quic,
-			dialer,
-			#[cfg(feature = "test-support")]
-			sim,
-		} = self;
-
 		// Refuse here, where every client is built, so a caller that skipped its own check
 		// can't reach a dial that quietly ignored half of what it was given.
-		let mut deprecated = config.deprecated();
-		deprecated.extend(quic.deprecated());
+		let mut deprecated = self.connect.deprecated();
+		deprecated.extend(self.quic.deprecated());
 		if !deprecated.is_empty() {
 			return Err(Error::Deprecated(deprecated));
 		}
 
+		let mut trust = self.resolve_tls()?;
+		trust.provider = self.checked_provider(&trust)?;
+		let Config {
+			connect: config,
+			tls: _,
+			implementation,
+			healthy,
+			#[cfg(feature = "_test")]
+			decline_solicit,
+			quic,
+			dialer,
+			#[cfg(feature = "_test")]
+			sim,
+		} = self;
+
 		quic.validate()?;
-		config.backoff.validate()?;
+		config.websocket.validate()?;
+		config.backoff.warn_zero();
+		// A zero bar would count every session as healthy and reset the timeout forever under
+		// a peer that drops each one on sight.
+		if healthy.is_some_and(|healthy| healthy.is_zero()) {
+			return Err(Error::BackoffHealthy);
+		}
 		if config.resolve().timeout.is_some_and(|timeout| timeout.is_zero()) {
 			return Err(Error::ZeroBound("connect.timeout"));
 		}
-		config.tls.provider = provider;
 
 		// Only the rustls-backed transports use this. The plaintext qmux
 		// transports must not require a rustls crypto provider.
-		let tls = config.tls.build()?;
+		let tls = trust.build()?;
 
 		let qmux = crate::qmux_config(&quic.resolve());
 		// A provider that can't run QUIC still dials the stream transports.
 		let provider = tls.crypto_provider().clone();
 		let runs_quic = kuic::crypto::runs_quic(&provider);
 		let quic = match (runs_quic, dialer) {
-			(true, Some(dialer)) => Some(crate::quic::Client::shared(&config, &quic, provider, dialer)?),
+			(true, Some(dialer)) => Some(crate::quic::Client::shared(&config, &trust, &quic, provider, dialer)?),
 			// A dialer serves only QUIC, so it is never quietly left unused.
 			(false, Some(_)) => return Err(missing_quic_suite()),
 			(runs_quic, None) => match runs_quic {
 				// Every dial goes through the network, so a bound socket would only run its
 				// driver on a real runtime beside the simulator.
-				#[cfg(feature = "test-support")]
+				#[cfg(feature = "_test")]
 				_ if matches!(sim, Some(Sim::Network(_))) => None,
-				#[cfg(not(feature = "test-support"))]
-				true => Some(crate::quic::Client::new(&config, &quic, provider)?),
-				#[cfg(feature = "test-support")]
+				#[cfg(not(feature = "_test"))]
+				true => Some(crate::quic::Client::new(&config, &trust, &quic, provider)?),
+				#[cfg(feature = "_test")]
 				true => Some(match sim.clone() {
-					Some(Sim::Host(host)) => crate::quic::Client::simulated(&config, &quic, provider, host)?,
-					_ => crate::quic::Client::new(&config, &quic, provider)?,
+					Some(Sim::Host(host)) => crate::quic::Client::simulated(&config, &trust, &quic, provider, host)?,
+					_ => crate::quic::Client::new(&config, &trust, &quic, provider)?,
 				}),
 				// A simulated host reaches its network only over QUIC.
-				#[cfg(feature = "test-support")]
+				#[cfg(feature = "_test")]
 				false if matches!(sim, Some(Sim::Host(_))) => return Err(missing_quic_suite()),
 				false => None,
 			},
@@ -263,40 +322,47 @@ impl Config {
 			race: resolved.race,
 			resolution_delay: resolved.resolution_delay,
 		};
-		let tls_host_name = config.tls.host_name.clone();
-		let client_cert = crate::tls::has_client_cert(&config.tls);
-		let trust = config.tls.clone();
+		let client_cert = crate::tls::has_client_cert(&trust);
 		let mut policy = moq_net::reconnect::Config::default();
-		policy.backoff = config.backoff.resolve();
-		policy.goaway = config.goaway.resolve();
+		policy.mode = moq_net::reconnect::Mode::Redial {
+			backoff: config.backoff.resolve(),
+			goaway: config.goaway.resolve(),
+			restart: moq_net::reconnect::Restart::default(),
+		};
+		let redial = policy.mode;
+		if let Some(healthy) = healthy {
+			policy.healthy = healthy;
+		}
 		policy.timeout = resolved.timeout;
-		policy.pinned = !config.tls.fingerprint.is_empty();
+		policy.pinned = matches!(trust.trust, crate::tls::Trust::Fingerprints(_));
 
 		let mut moq = moq_net::Client::new().with_versions(versions.clone());
 		#[cfg(feature = "_relay")]
 		{
 			moq = moq.with_ietf(config.ietf);
 		}
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		{
-			moq = moq.with_solicit(!config.decline_solicit);
+			moq = moq.with_solicit(!decline_solicit);
 		}
-		if let Some(implementation) = &config.implementation {
+		if let Some(implementation) = implementation {
 			moq = moq.with_implementation(implementation);
 		}
 
 		Ok(Client {
 			moq,
 			peer_node: None,
+			allocator: None,
 			versions,
 			link: None,
 			credentials: Credentials::default(),
 			policy,
+			redial,
 			target_switch: moq_net::reconnect::TargetSwitch::Keep,
 			client_cert,
 			pace,
 			websocket: config.websocket,
-			tls_host_name,
+			tls_host_name: trust.host_name.clone(),
 			tls,
 			trust,
 			quic,
@@ -305,7 +371,7 @@ impl Config {
 			dialer: None,
 			#[cfg(test)]
 			prober: None,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			network: match sim {
 				Some(Sim::Network(network)) => Some(network),
 				_ => None,
@@ -322,6 +388,9 @@ pub struct Client {
 	pub(crate) moq: moq_net::Client,
 	/// The node from [`Client::with_peer_node`], or `None` for a fresh one per [`Connection`](crate::Connection).
 	pub(crate) peer_node: Option<moq_net::NodeId>,
+	/// From [`Client::with_allocator`], or `None` for one per [`Connection`](crate::Connection)
+	/// over its own estimate.
+	pub(crate) allocator: Option<moq_net::bandwidth::Allocator>,
 	/// The single resolved set of protocol versions, used for credentials and moq ALPNs across
 	/// every transport (passed into the QUIC backend's `connect` and used directly for
 	/// raw TCP/UDS qmux and WebSocket). Resolved once in [`Config::init`] so the ALPN list
@@ -333,6 +402,8 @@ pub struct Client {
 	pub(crate) credentials: Credentials,
 	/// The connect deadline, backoff, and GOAWAY handling each [`Connection`](crate::Connection) runs under.
 	pub(crate) policy: moq_net::reconnect::Config,
+	/// The configured redial policy restored by [`Client::with_reconnect(true)`].
+	redial: moq_net::reconnect::Mode,
 	/// How live connections react to caller-provided target updates.
 	pub(crate) target_switch: moq_net::reconnect::TargetSwitch,
 	/// Whether dials present an mTLS client certificate, refusing schemes that can't.
@@ -360,7 +431,7 @@ pub struct Client {
 	#[cfg(test)]
 	pub(crate) prober: Option<std::sync::Arc<Prober>>,
 	/// Where every dial goes instead of the network; see [`Sim::Network`].
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	network: Option<crate::sim::Network>,
 }
 
@@ -413,9 +484,14 @@ impl Client {
 		self
 	}
 
-	/// Share `allocator`'s reservations with every session this client dials.
-	pub(crate) fn with_allocator(mut self, allocator: moq_net::bandwidth::Allocator) -> Self {
-		self.moq = self.moq.with_allocator(allocator);
+	/// Share `allocator`'s reservations with every session this client dials, across every
+	/// [`Connection`](crate::Connection): see [`moq_net::Client::with_allocator`].
+	///
+	/// [`Connection::allocator`](crate::Connection::allocator) is then this one, so a publisher
+	/// that also listens can reserve on one allocator for both. Without it, each connection
+	/// divides its own estimate.
+	pub fn with_allocator(mut self, allocator: moq_net::bandwidth::Allocator) -> Self {
+		self.allocator = Some(allocator);
 		self
 	}
 
@@ -465,7 +541,11 @@ impl Client {
 	///
 	/// Defaults to true. Each clone can choose its own reconnect policy.
 	pub fn with_reconnect(mut self, reconnect: bool) -> Self {
-		self.policy.once = !reconnect;
+		if reconnect {
+			self.policy.mode = self.redial;
+		} else {
+			self.policy.mode = moq_net::reconnect::Mode::Once;
+		}
 		self
 	}
 
@@ -479,7 +559,16 @@ impl Client {
 
 	/// Choose what a GOAWAY naming no URI does. Defaults to [`Restart::Redial`].
 	pub fn with_restart(mut self, restart: Restart) -> Self {
-		self.policy.restart = restart;
+		if let moq_net::reconnect::Mode::Redial { backoff, goaway, .. } = self.redial {
+			self.redial = moq_net::reconnect::Mode::Redial {
+				backoff,
+				goaway,
+				restart,
+			};
+			if matches!(self.policy.mode, moq_net::reconnect::Mode::Redial { .. }) {
+				self.policy.mode = self.redial;
+			}
+		}
 		self
 	}
 
@@ -582,7 +671,7 @@ impl Client {
 	/// Check a configured peer here to refuse it up front rather than redial it forever.
 	pub fn dialable(&self, url: &Url) -> crate::Result<()> {
 		let quic = self.quic.as_ref().is_some_and(|quic| !quic.is_closed());
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		if self.quic.as_ref().is_some_and(crate::quic::Client::is_simulated) {
 			return Transports::Host { quic }.dialable(url, self.client_cert);
 		}
@@ -590,7 +679,7 @@ impl Client {
 		if self.dialer.is_some() {
 			return Transports::Network.dialable(url, self.client_cert);
 		}
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		if self.network.is_some() {
 			return Transports::Network.dialable(url, self.client_cert);
 		}
@@ -686,7 +775,7 @@ impl Client {
 		if let Some(dialer) = &self.dialer {
 			return dialer(addr, moq, record.clone()).await;
 		}
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		if let Some(network) = &self.network {
 			let link = network.dial(addr.url().clone(), self.versions.clone()).await?;
 			let (session, driver) = moq.connect(moq_net::clock::Instant::now(), link).await?;
@@ -1162,7 +1251,7 @@ where
 
 /// Whether a client on a simulated host can dial `scheme`: only QUIC's, without the `http://`
 /// bootstrap's fetch over TCP.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 fn simulated_scheme(scheme: &str) -> bool {
 	matches!(scheme, "https" | "moqt" | "moql")
 }
@@ -1249,12 +1338,44 @@ mod tests {
 		));
 	}
 
+	/// A typed policy replaces the flags, so setting both is refused instead of dropping one.
+	#[test]
+	fn a_typed_policy_refuses_configured_flags() {
+		let url: Url = "moqt://relay.invalid/".parse().unwrap();
+		let mut config = Config {
+			tls: Some(crate::tls::trusting(crate::tls::Trust::Insecure)),
+			..Default::default()
+		};
+		assert_eq!(config.resolve_tls().unwrap().trust, crate::tls::Trust::Insecure);
+		config.connect.tls.root = vec!["ca.pem".into()];
+		for refused in [
+			config.resolve_tls().map(drop),
+			config.dialable(&url),
+			config.clone().init().map(drop),
+		] {
+			assert!(
+				matches!(&refused, Err(Error::Tls(err)) if matches!(**err, crate::tls::Error::ConflictingConnect)),
+				"{refused:?}"
+			);
+		}
+		config.tls = None;
+		let rooted = crate::tls::Trust::Roots {
+			roots: vec!["ca.pem".into()],
+			system: false,
+		};
+		assert_eq!(config.resolve_tls().unwrap().trust, rooted);
+	}
+
 	/// A client certificate refuses every scheme that can't present it, before dialing.
 	#[tokio::test]
 	async fn client_cert_refuses_schemes_that_cannot_present_it() {
-		let mut config = crate::connect::Config::default();
-		config.tls.identity = Some(crate::tls::Identity::generate(["client"]).unwrap());
-		let mut client = config.init(Default::default()).unwrap().with_reconnect(false);
+		let mut tls = crate::tls::Connect::default();
+		tls.identity = crate::tls::Identity::generate(["client"]).unwrap().into();
+		let config = Config {
+			tls: Some(tls),
+			..Default::default()
+		};
+		let mut client = config.init().unwrap().with_reconnect(false);
 		let dialed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 		let record = dialed.clone();
 		client.dialer = Some(std::sync::Arc::new(move |addr: crate::connect::Addr, _, _| {

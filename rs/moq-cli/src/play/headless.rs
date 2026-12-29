@@ -1,12 +1,14 @@
 //! Audio-only playback through the real speaker, without a display event loop.
 
 use anyhow::Context;
+use moq_relay::shutdown::Signals;
 
 use super::metrics::Metrics;
 use super::{Feedback, Start, over};
 
 pub(super) async fn run(
 	start: Start,
+	monitor: Option<moq_tokio::connection::Monitor>,
 	feedback: &mut Feedback,
 	mut network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
@@ -15,7 +17,7 @@ pub(super) async fn run(
 	let (mut player, speaker) = start.speaker(moq_video::Output::Cpu)?;
 	let (mut metrics, observe) = match &path {
 		Some(path) => {
-			let (metrics, observe) = Metrics::create(path, player.clock(), player.playhead())?;
+			let (metrics, observe) = Metrics::create(path, player.clock(), player.playhead(), monitor.as_ref())?;
 			(Some(metrics), Some(observe))
 		}
 		None => (None, None),
@@ -24,15 +26,15 @@ pub(super) async fn run(
 	// The player opens the speaker once, when audio first plays, and keeps it.
 	let mut observing = observe.is_some();
 
-	// One listener for the whole run: a fresh `ctrl_c()` per iteration misses a signal sent between polls.
-	let ctrl_c = tokio::signal::ctrl_c();
-	tokio::pin!(ctrl_c);
+	let mut signals = Signals::new()?;
+	let mut aborted = false;
 	let result = loop {
 		tokio::select! {
 			() = player.changed() => {
 				let status = player.status();
 				feedback.follow(&status);
 				if let Some(metrics) = &mut metrics {
+					metrics.update_media(&player);
 					metrics.trimmed(&player.stats());
 				}
 				if let Some(result) = over(&status) {
@@ -61,7 +63,10 @@ pub(super) async fn run(
 					None => Ok(()),
 				};
 			},
-			result = &mut ctrl_c => break result.context("failed to wait for Ctrl-C"),
+			() = signals.recv() => {
+				aborted = true;
+				break Ok(());
+			},
 			result = async { metrics.as_mut().expect("guarded").tick().await }, if metrics.is_some() => {
 				if let Err(error) = result {
 					break Err(error);
@@ -70,9 +75,16 @@ pub(super) async fn run(
 		}
 	};
 	// While the speaker still plays, so the last sample closes any gap it is in.
+	let status = if aborted {
+		"aborted"
+	} else if result.is_err() {
+		"error"
+	} else {
+		"ok"
+	};
 	let result = match metrics {
-		Some(metrics) if result.is_ok() => metrics.finish().await,
-		_ => result,
+		Some(metrics) => result.and(metrics.finish(status).await),
+		None => result,
 	};
 	drop(player);
 	network.shutdown().await;
@@ -158,6 +170,10 @@ mod tests {
 
 		let written = std::fs::read_to_string(&path).unwrap();
 		let last: serde_json::Value = serde_json::from_str(written.lines().last().unwrap()).unwrap();
+		assert_eq!(last["type"], "summary", "{last}");
+		assert_eq!(last["schema"]["version"], 1, "{last}");
+		assert_eq!(last["schema"]["command"], "play", "{last}");
+		assert_eq!(last["schema"]["session"]["status"], "ok", "{last}");
 		assert!(last["at"].is_f64(), "{last}");
 		for unmeasured in ["render", "timestamp", "quanta", "gaps"] {
 			assert!(last.get(unmeasured).is_none(), "{unmeasured} with no speaker: {last}");

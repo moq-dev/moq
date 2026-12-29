@@ -24,10 +24,6 @@ Implementation steps:
 
 Public API: additive `"builtin"` AEC mode and reactive AEC stats on `@moq/publish`. Wire: none.
 
-## Waiting
-
-- moq-dev/kodecs: [moq-dev/kodecs#582](https://github.com/moq-dev/kodecs/issues/582) (native-Rattle `kodecs-aec` providing AEC3, NS, AGC2, and soft-knee limiter for `wasm32`) lands and is consumable in `@moq/publish`.
-
 ## Required
 
 - [Share one playback AudioContext, mixer AudioWorklet, and lock-free audio ring](/quest/0.23.x/browser-shared-audio-mixer.md) - supplies the shared playback mixer reference-tap hook (SAB ring / `MessageChannel` fallback)

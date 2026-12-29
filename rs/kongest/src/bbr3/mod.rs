@@ -563,6 +563,8 @@ pub(crate) struct Bbr3 {
     /// The RTT-based lossless capacity-drop detector, enabled by [`Config::kbr`], until the peer's
     /// receive timestamps hand `bw_delay` to the delay bound.
     rtt_step_down: Option<RttStepDown>,
+    /// [`Controller::name`], fixed when built, since the delay bound takes `rtt_step_down` away.
+    name: &'static str,
     #[cfg(feature = "_ablation")]
     ablation: Ablation,
 }
@@ -784,6 +786,7 @@ impl Bbr3 {
             bw_delay: f64::INFINITY,
             delay_round_delivered: 0,
             rtt_step_down: config.rtt_step_down.then(RttStepDown::default),
+            name: if config.rtt_step_down { "kbr" } else { "bbr" },
             #[cfg(feature = "_ablation")]
             ablation: config.ablation.clone(),
         }
@@ -2290,6 +2293,10 @@ impl Bbr3 {
 }
 
 impl Controller for Bbr3 {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
     /// equivalent to BBROnTransmit: checks for a restart from idle. The packet's stamp carries
     /// C.app_limited as it stood, since stamping never changes it.
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.2.2>

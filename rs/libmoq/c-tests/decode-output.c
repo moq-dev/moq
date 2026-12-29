@@ -315,8 +315,8 @@ int main(void) {
         .width = 160,
         .height = 120,
         .backend = MOQ_VIDEO_DECODER_BACKEND_NAMED,
-        .decoder = "openh264",
-        .decoder_len = sizeof("openh264") - 1,
+        .decoder = "kodecs-h264",
+        .decoder_len = sizeof("kodecs-h264") - 1,
     };
     decode_once(&c, catalog, &small_i420, 160, 120, 160 * 120 * 3 / 2, producer);
 

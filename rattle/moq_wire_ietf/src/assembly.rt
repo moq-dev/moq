@@ -1,0 +1,223 @@
+//! Makes the frames of a group out of objects.
+//!
+//! An object's id says how much of a sparse group is missing before it, or when the object is on a track whose groups are timed. A
+//! frame's index says neither: the frames of a group are numbered from 0 with none left out.
+
+use group_cache::group as held;
+use live_track::frame::{Frame, MAX_FRAME_EXT, Payload};
+use live_track::id::{Id, Prev};
+use moq_wire_ietf_data::{Broken, props};
+use slab_store::store::{SliceRef, StreamSlab};
+
+/// A frame that isn't whole yet.
+#[derive(Drop)]
+struct Partial {
+    ts: u64,
+    left: u32,
+    /// Its bytes, or `None` if nobody wants them.
+    pieces: Option<Vec<SliceRef>>,
+    ext: Option<SliceRef>,
+}
+
+/// A frame as it came.
+#[derive(Drop)]
+pub(crate) struct Whole {
+    ts: u64,
+    pieces: Vec<SliceRef>,
+    ext: Option<SliceRef>,
+}
+
+fn release_all(pieces: Vec<SliceRef>, slab: &mut StreamSlab) {
+    for piece in pieces {
+        slab.release(piece);
+    }
+}
+
+impl Whole {
+    pub(crate) fn live(self, slab: &mut StreamSlab) -> Option<Frame> {
+        let Whole { ts, pieces, ext } = self;
+        let mut payload = Payload::new();
+        let mut is_whole = true;
+        for piece in pieces {
+            if let Some(piece) = payload.push(piece) {
+                slab.release(piece);
+                is_whole = false;
+            }
+        }
+        let frame = Frame { ts, payload, inflated_size: None, ext };
+        if !is_whole {
+            frame.release(slab);
+            return None;
+        }
+        Some(frame)
+    }
+
+    pub(crate) fn held(self) -> held::Frame {
+        let Whole { ts, pieces, ext } = self;
+        let mut frame = held::Frame { ts, payload: None, rest: Vec::new(), inflated_size: None, ext };
+        for piece in pieces {
+            if frame.payload.is_none() {
+                frame.payload = Some(piece);
+            } else {
+                frame.rest.push(piece);
+            }
+        }
+        frame
+    }
+
+    pub(crate) fn release(self, slab: &mut StreamSlab) {
+        let Whole { ts: _, pieces, ext } = self;
+        release_all(pieces, slab);
+        if let Some(ext) = ext {
+            slab.release(ext);
+        }
+    }
+}
+
+/// One group, whose objects come in order, though maybe over one stream after another.
+#[derive(Drop)]
+pub(crate) struct Assembly {
+    pub(crate) key: u64,
+    is_timed: bool,
+    /// The first frame that is wanted.
+    from: u64,
+    /// The index of the next frame.
+    next: u64,
+    /// The id of the last object.
+    last: Option<u64>,
+    pub(crate) end_ts: Option<u64>,
+    partial: Option<Partial>,
+}
+
+impl Assembly {
+    pub(crate) fn new(key: u64, is_timed: bool, from: u64) -> Assembly {
+        Assembly { key, is_timed, from, next: 0, last: None, end_ts: None, partial: None }
+    }
+
+    /// The group's id, as its first object tells it. A group that nothing is said of comes right after the one before, unless its
+    /// number is a time.
+    pub(crate) fn id(&self, first: Option<&props::Object>) -> Option<Id> {
+        let gap = match first {
+            Some(object) => object.group_gap,
+            None => None,
+        };
+        let prev = match gap {
+            Some(gap) if gap == self.key => Prev::First,
+            Some(gap) => match self.key.checked_sub(gap).and_then(|above| above.checked_sub(1)) {
+                Some(before) => Prev::Group(before),
+                None => return None,
+            },
+            None if self.is_timed => Prev::Unknown,
+            None => match self.key.checked_sub(1) {
+                Some(before) => Prev::Group(before),
+                None => Prev::First,
+            },
+        };
+        Id::new(self.key, prev)
+    }
+
+    /// The first frame that comes of it.
+    pub(crate) fn first(&self) -> u64 {
+        self.from
+    }
+
+    /// Whether all is there up to the last object that came.
+    pub(crate) fn may_end(&self) -> bool {
+        self.partial.is_none()
+    }
+
+    /// An object begins, whose `len` bytes follow. `is_first` says that the group has none before it, if none came.
+    pub(crate) fn object(
+        &mut self,
+        id: u64,
+        object: props::Object,
+        len: u32,
+        is_first: bool,
+        slab: &mut StreamSlab,
+    ) -> Result<(), Broken> {
+        // Nothing may be where the peer says that nothing is.
+        let floor = match self.last {
+            Some(last) => match last.checked_add(1) {
+                Some(floor) => floor,
+                None => return Err(Broken::Track),
+            },
+            None => 0,
+        };
+        let Some(start) = id.checked_sub(object.gap) else { return Err(Broken::Track) };
+        if start < floor || self.partial.is_some() || self.end_ts.is_some() {
+            return Err(Broken::Track);
+        }
+        if self.last.is_none() && start > 0 && !is_first {
+            // What it starts with is missing, so nobody could tell which frame this is.
+            return Err(Broken::Group);
+        }
+        let ts = if self.is_timed {
+            match self.key.checked_add(id).and_then(|late| late.checked_sub(object.tie)) {
+                Some(ts) if self.last.is_some() || ts == self.key => ts,
+                _ => return Err(Broken::Group),
+            }
+        } else {
+            self.key
+        };
+        self.last = Some(id);
+        if object.is_fin {
+            if len > 0 {
+                return Err(Broken::Track);
+            }
+            self.end_ts = if self.is_timed { Some(ts) } else { None };
+            return Ok(());
+        }
+        if self.next < self.from {
+            self.partial = Some(Partial { ts, left: len, pieces: None, ext: None });
+            return Ok(());
+        }
+        let mut kept = None;
+        if let Some(rest) = object.rest {
+            if rest.len() > MAX_FRAME_EXT as usize {
+                return Err(Broken::Group);
+            }
+            kept = slab.append_whole(&rest);
+            if kept.is_none() {
+                return Err(Broken::Group);
+            }
+        }
+        self.partial = Some(Partial { ts, left: len, pieces: Some(Vec::new()), ext: kept });
+        Ok(())
+    }
+
+    /// The next bytes of the object. False if there is no room for them.
+    pub(crate) fn bytes(&mut self, bytes: &[u8], slab: &mut StreamSlab) -> bool {
+        let Some(partial) = &mut self.partial else { return true };
+        partial.left = partial.left.saturating_sub(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
+        let Some(pieces) = &mut partial.pieces else { return true };
+        let mut rest = bytes;
+        for _ in 0..=bytes.len() {
+            if rest.is_empty() {
+                break;
+            }
+            let Some(piece) = slab.append(rest) else { return false };
+            rest = rest.get(piece.len() as usize..).unwrap_or(&[]);
+            pieces.push(piece);
+        }
+        rest.is_empty()
+    }
+
+    /// The next frame, once it is whole.
+    pub(crate) fn frame(&mut self) -> Option<Whole> {
+        if self.partial.as_ref()?.left > 0 {
+            return None;
+        }
+        let Partial { ts, left: _, pieces, ext } = self.partial.take()?;
+        self.next = self.next.saturating_add(1);
+        Some(Whole { ts, pieces: pieces?, ext })
+    }
+
+    pub(crate) fn release(self, slab: &mut StreamSlab) {
+        if let Some(Partial { ts: _, left: _, pieces, ext }) = self.partial {
+            release_all(pieces.unwrap_or(Vec::new()), slab);
+            if let Some(ext) = ext {
+                slab.release(ext);
+            }
+        }
+    }
+}

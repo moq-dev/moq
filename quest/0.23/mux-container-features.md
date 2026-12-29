@@ -46,7 +46,6 @@ Public API: breaking (moves `moq_mux::container::{flv,fmp4,isobmff,mp4,mkv,ts}` 
 
 ## Related
 
-- [Empty default features on moq-video and moq-transcode](/quest/0.23/empty-media-default-features.md) - sibling `0.23` feature-default cleanup
 - [Adopt kodecs-flv in moq-mux](/quest/0.24/kodecs-flv.md) - future `kodecs` extraction for FLV
 - [Adopt kodecs-mkv in moq-mux](/quest/0.24/kodecs-mkv.md) - future `kodecs` extraction for MKV
 - [Adopt kodecs-mp4 in moq-mux](/quest/0.24/kodecs-mp4.md) - future `kodecs` extraction for MP4/fMP4

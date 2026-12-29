@@ -209,7 +209,8 @@ pub async fn run(ctx: Connection) -> anyhow::Result<()> {
 	// The state loop doubles as the keep-alive: it tracks connect/disconnect for
 	// the gauge and returns once the reconnect loop gives up.
 	let monitor = reconnect.monitor();
-	let mut observed = monitor.state();
+	let mut watch = monitor.watch();
+	let mut observed = watch.current();
 	let mut connected = false;
 	loop {
 		// A GOAWAY's migration still serves on the old session, so it stays connected.
@@ -225,7 +226,7 @@ pub async fn run(ctx: Connection) -> anyhow::Result<()> {
 		}
 		connected = serving;
 		tokio::select! {
-			changed = monitor.state_changed(observed.revision) => match changed {
+			changed = watch.changed() => match changed {
 				Ok(next) => observed = next,
 				Err(err) => {
 					tracing::warn!(connection, %err, "connection gave up");

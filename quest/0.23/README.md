@@ -6,11 +6,11 @@ A lean, coherent `0.23.0` breaking cut covering semver-breaking public API,
 CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
 
 - **Wave 0 (Foundations & Crate Graph)**: `drop-unsafe-feature`,
-  `delete-kio-log`, `delete-post-022-rolling-shims`,
-  `qmux-decouple-from-moq-net`, `rename-test-support-to-private-test`,
-  `kongest-020-cleanup`, `quic-multipath/path-api` (including
-  `kuic_sock::udp::Transmit`), `kuic-gro-arrival`, `reset-token-owner`,
-  `grant-alias-delete`, `remove-deprecated-apis`.
+  `delete-kio-log`, `qmux-decouple-from-moq-net`,
+  [QUIC path API](https://github.com/moq-dev/moq/pull/14764) (including
+  `kuic_sock::udp::Transmit`), `kuic-gro-arrival`,
+  [stateless reset ownership](https://github.com/moq-dev/moq/pull/14807),
+  `remove-deprecated-apis`.
 - **Wave 1 (Core Model, Wire, & Relay/Auth/Tokio)**: `moq-auth-rattle/*`
   (standalone `snek-v0.2.0` + foundation crates), `moq-net-redesign/*` (clean-slate
   native-Rattle `moq-net` + `moq-wire*` + `moq-lite-08` split `SUBSCRIBE`/`FETCH`
@@ -20,36 +20,28 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `track-finish-unification`, `timestamp-explicit-epochs`, `kixel-net/*`
   (`js-kixel-net`, `js-kixel-push`, `lite-08-and-defaults` with `AUTH_GRANT`,
   `drop-moq-cluster`), `moq-publish`, `feedback-publish`,
-  `remove-wire-min-age`, `relay-programmatic-builder` (with typed
-  `tls::{Connect, Listen}`), `cid-generator`, `relay-kixel-embedder-api`
-  (`Cluster::kixel()`), `auth-signing-verifying-keys`, `auth-limit-refusal-023`,
+  `remove-wire-min-age`, `relay-kixel-embedder-api`
+  (`Cluster::kixel()`), `auth-signing-verifying-keys`,
   `tokio-connection-monitor-live`, `moq-tokio-log-init-handle`,
-  `tokio-mdns-and-http-cert-features`, `cli-relay-flag-cleanup`,
+  `cli-relay-flag-cleanup`,
   `cli-unified-metrics-schema`, `relay-session-failure-and-drain-metrics`,
-  `stats-grant-publisher-id`, `stats-scoped-per-level`,
   `retire-private-cross-crate-features`, `narrow-rust-crate-roots`.
-- **Wave 2 (JS Ecosystem, Media, Gateways, & FFI)**: `js-app-api-redesign`
-  (unified `@moq/{watch,publish,room}` `Connection`/source, writable `Signal`
-  controls, symmetric `Local`/`Member`, unified `@moq/publish` `out.error`,
-  required telemetry/DVR fields), `js-022-additive-shims`,
-  `js-net-dom-free-dts-and-engines`, `js-opaque-zod-schemas`,
-  `watch-playback-state/*`, `watch-playback-speed`, `watch-sync-broadcasts`,
+- **Wave 2 (JS Ecosystem, Media, Gateways, & FFI)**: [playback state](https://github.com/moq-dev/moq/pull/14798), [playback quality](https://github.com/moq-dev/moq/pull/14814), [playback speed](https://github.com/moq-dev/moq/pull/14842), `watch-sync-broadcasts`,
   `js-watch-bounded-auto-delay`, `publish-microphone-source`,
-  `delete-preview-transcode`, `json-window-rejoin` (all three JSON consumers +
+  `json-window-rejoin` (all three JSON consumers +
   `Delay`/schema/`Timed`), `json-window-checkpoint-event`,
   `hang-rendition-window` + `catalog-finished-tracks` + `audio-config-selection`,
-  `hls-master-and-kind-extensible`, `delete-hls-dash`, `hls-part-windows`,
-  `hls-include-hash`, `hls-server-no-tokio-spawn`, `mux-container-features`,
+  [HLS parts as fixed time windows](https://github.com/moq-dev/moq/pull/14725),
+  `hls-server-no-tokio-spawn`, `mux-container-features`,
   `mux-exporter-delay-and-ts-cleanup`, `mux-consumer-subscribe`,
   `webrtc-client-and-demux-feature`, `rtsp-drop-moq-tokio-and-unify-pull`,
-  `srt-drop-deprecated-program`, `rtmp-export-source-delay`,
   `media-capture-symmetry`, `empty-media-default-features`,
-  `video-remove-openh264-decode`, `vulkan-slot-unsafe`, `wgpu-31`,
-  `capture-list`, `transcode-warm-pool`, `archive-producer-summary`,
-  `archive-write-v3`, `ffi-client-config-enums`, `ffi-catalog-standard-sections`,
-  `ffi-refused-error`, `ffi-route-ownership`, `ffi-video-encoder-preset-color`,
-  `ffi-video-estimate-and-c-implementation-tokens`, `route-health-standby-bindings`,
-  `reconnect-mode-enum`, `go-closed-ctx`.
+  `wgpu-31`,
+  `capture-list`,
+  `ffi-catalog-standard-sections`,
+  `ffi-refused-error`,
+  [video encoder settings in the bindings](https://github.com/moq-dev/moq/pull/14813),
+  `ffi-video-estimate-and-c-implementation-tokens`, `route-health-standby-bindings`.
 
 Strictly additive work sits in [0.23.x](/quest/0.23.x/README.md) (held until
 `0.23.0` publishes and resets `phase = "additive"`), while `0.22.0` active bug

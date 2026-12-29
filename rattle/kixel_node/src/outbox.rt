@@ -1,0 +1,1001 @@
+//! What one session has yet to send its peer, kept as large as the state it changes.
+//!
+//! The router queues every change as it happens, while the peer reads at its own pace. A log of those changes grows with
+//! how often the table changes while the peer falls behind, so the outbox keeps only where each route and claim must end
+//! up, against what the peer already holds, and sends that once the session's writer is ready. kixel-net's own
+//! documentation says what stays in which order, and why.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
+
+use kixel_net::Path;
+use kixel_route::claim::precedence;
+use kixel_route::prefix::within_any;
+use kixel_route::{Broadcast, Change, Claim, Clear, Edit, Held, Hop, Msg, NodeName, Offer, Queued, Reach, Rev};
+
+use crate::node::Output;
+use crate::schedule::{Step, order_origins};
+
+/// How many changes later flushes may add to what waits as queued before the outbox coalesces it: a peer reading a little
+/// behind is still sent each change as queued.
+pub const RAW: usize = 64;
+
+/// What a session has yet to act on.
+#[derive(Clone, Drop)]
+pub struct Outbox {
+    /// Edits of what this node asks the peer for, oldest first. They answer nothing the peer asked, so they order with
+    /// nothing else sent.
+    asks: VecDeque<Edit>,
+    /// What the router queued, as it queued it, while `epochs` is empty.
+    raw: VecDeque<Queued>,
+    /// The flush of the router `raw` last took a message from.
+    flush: u64,
+    /// How many changes `raw` holds.
+    weight: usize,
+    /// What it has yet to send, cut at each marker, oldest first.
+    epochs: VecDeque<Epoch>,
+    /// The route of each forwarding node the peer holds from this node, as sent.
+    wire: BTreeMap<NodeName, Wired>,
+    /// Sequence for breaking ties between independent claims messages.
+    seq: u64,
+    serve: VecDeque<Output>,
+    /// How many claims broader than a prefix the peer asks for the node told it, at each.
+    pub presented: usize,
+    /// The session is leaving: it sends nothing more.
+    muted: bool,
+    /// The router has yet to queue some of what the peer asked for.
+    filling: bool,
+    /// How many messages were sent since it last queued some.
+    popped: usize,
+}
+
+/// A route the peer holds.
+#[derive(Clone, Drop)]
+pub struct Wired {
+    /// A route reset implicitly withdraws all of these, including claims the router no longer knows about when the peer
+    /// catches up.
+    pub claims: BTreeSet<Broadcast>,
+    /// Those the peer was told have another way than the route, or none.
+    pub reach: BTreeMap<Broadcast, Reach>,
+    pub path: Vec<Hop>,
+    /// A closed session it names ended it at the peer, until the next offer.
+    pub ended: bool,
+}
+
+/// What was queued between two markers, and the markers that close it.
+#[derive(Clone, Drop)]
+struct Epoch {
+    /// The routes and claims of each forwarding node.
+    origins: BTreeMap<NodeName, Origin>,
+    phase: Phase,
+    /// Closed sessions to name, each with its far end, in the order the router named them.
+    dead: VecDeque<(Hop, NodeName)>,
+    /// Claims an edit dropped that ended before the peer was sent them again. Each is announced, then ended: `None` once it
+    /// was.
+    parting: BTreeMap<Broadcast, Option<Claim>>,
+    /// Claims to announce.
+    arrive: BTreeMap<Broadcast, Arrive>,
+    /// Claims the peer holds that go, and why.
+    depart: BTreeMap<Broadcast, Change>,
+    /// Those of `depart` another claim arriving at the same path stands in for, which go once it arrived.
+    replaced: BTreeMap<Broadcast, Change>,
+    /// The markers after it: nothing queued later joins it.
+    markers: VecDeque<Marker>,
+}
+
+#[derive(Clone, Drop)]
+enum Phase {
+    Collecting,
+    Announcing,
+    /// Claims and route withdrawals in reverse send order, fixed until sent.
+    Ordered(Vec<Step>),
+}
+
+#[derive(Clone, Drop)]
+enum Marker {
+    /// An `Edited`, which drops every route at both sides when `cleared`.
+    Edited { cleared: bool },
+    Synced(Path),
+}
+
+/// What to send of one forwarding node's route.
+#[derive(Clone, Drop)]
+pub enum Route {
+    /// Nothing.
+    Same,
+    Offer(Offer),
+    /// End the route the peer holds.
+    End,
+    /// End the route the peer holds, then offer this one: its copy of the claims starts empty again, as the router assumes
+    /// after a withdrawal.
+    Reset(Offer),
+}
+
+/// One forwarding node's route and claims to send.
+#[derive(Clone, Drop)]
+pub struct Origin {
+    pub route: Route,
+    /// The peer's copy of the claims starts empty before these: the route starts here.
+    pub fresh: bool,
+    pub claims: BTreeMap<Broadcast, Pending>,
+    /// What to tell of the ways to claims, once the peer holds these.
+    pub reach: BTreeMap<Broadcast, Reach>,
+    /// The newest floor queued, even when the changes cancel out.
+    pub floor: Option<Rev>,
+    /// When its newest claims message was queued.
+    pub seq: u64,
+}
+
+#[derive(Clone, Drop)]
+pub struct Pending {
+    pub change: Change,
+    /// The peer held the claim before this epoch.
+    pub held: bool,
+}
+
+/// A claim to announce to an endpoint or scoped neighbour.
+#[derive(Clone, Drop)]
+struct Arrive {
+    claim: Claim,
+    /// The peer held the claim before this epoch.
+    held: bool,
+    /// The peer held the claim until an edit dropped it, and was not sent it since.
+    dropped: bool,
+    /// The claim's run as it was available, when it turned unavailable since: a neighbour takes a run only once told it
+    /// available, so that goes first.
+    taken: Option<Claim>,
+}
+
+/// Whether a path has this hop.
+fn crosses(path: &[Hop], hop: Hop) -> bool {
+    for named in path {
+        if *named == hop {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a live route the peer holds has this hop.
+fn is_live(wire: &BTreeMap<NodeName, Wired>, hop: Hop) -> bool {
+    for wired in wire.values() {
+        if !wired.ended && crosses(&wired.path, hop) {
+            return true;
+        }
+    }
+    false
+}
+
+impl Route {
+    /// The route to offer, if any.
+    pub fn offer(&self) -> Option<&Offer> {
+        match self {
+            Route::Offer(offer) | Route::Reset(offer) => Some(offer),
+            Route::Same | Route::End => None,
+        }
+    }
+
+    pub fn is_same(&self) -> bool {
+        match self {
+            Route::Same => true,
+            Route::Offer(_) | Route::Reset(_) | Route::End => false,
+        }
+    }
+
+    fn is_end(&self) -> bool {
+        match self {
+            Route::End => true,
+            Route::Offer(_) | Route::Reset(_) | Route::Same => false,
+        }
+    }
+
+    /// Whether it ends the route the peer holds.
+    pub fn ends(&self) -> bool {
+        match self {
+            Route::End | Route::Reset(_) => true,
+            Route::Offer(_) | Route::Same => false,
+        }
+    }
+}
+
+impl Origin {
+    fn new(route: Route, fresh: bool) -> Origin {
+        Origin { route, fresh, claims: BTreeMap::new(), reach: BTreeMap::new(), floor: None, seq: 0 }
+    }
+
+    /// The peer drops its copy of the claims.
+    fn clear(&mut self) {
+        self.claims.clear();
+        self.reach.clear();
+        self.floor = None;
+        self.fresh = true;
+    }
+
+    fn change(&mut self, broadcast: Broadcast, change: Change, existed: bool) {
+        let live = change.is_live();
+        let held = match self.claims.remove(&broadcast) {
+            Some(pending) => {
+                // It comes back before the peer hears that it went, and starts out with a way, whatever the peer was told.
+                if live && !pending.change.is_live() {
+                    self.reach.insert(broadcast.clone(), Reach::Open);
+                }
+                pending.held
+            }
+            None => existed && !self.fresh,
+        };
+        if !live {
+            self.reach.remove(&broadcast);
+        }
+        // A claim the peer never held that goes again is never sent.
+        if live || held {
+            self.claims.insert(broadcast, Pending { change, held });
+        }
+    }
+
+    /// Whether it has nothing left to send.
+    fn is_idle(&self) -> bool {
+        self.route.is_same() && self.floor.is_none() && self.reach.is_empty()
+    }
+}
+
+/// Whether to keep a withdrawal that both ends may have dropped: a later epoch may withdraw a start retired here, and only
+/// the first withdrawal of a claim already sent has an observer.
+fn keep(key: &Broadcast, removed: &BTreeSet<Path>, absent: &mut BTreeSet<Broadcast>) -> bool {
+    !within_any(&key.0, removed) || absent.insert(key.clone())
+}
+
+impl Epoch {
+    fn new() -> Epoch {
+        Epoch {
+            origins: BTreeMap::new(),
+            phase: Phase::Collecting,
+            dead: VecDeque::new(),
+            parting: BTreeMap::new(),
+            arrive: BTreeMap::new(),
+            depart: BTreeMap::new(),
+            replaced: BTreeMap::new(),
+            markers: VecDeque::new(),
+        }
+    }
+
+    fn is_collecting(&self) -> bool {
+        match &self.phase {
+            Phase::Collecting => true,
+            Phase::Announcing | Phase::Ordered(_) => false,
+        }
+    }
+
+    /// Only the front epoch can be partway through sending its routes. A slow writer therefore adds at most one extra delta
+    /// between markers.
+    fn accepts_changes(&self) -> bool {
+        self.markers.is_empty() && self.is_collecting()
+    }
+
+    fn is_empty(&self) -> bool {
+        let is_ordered = match &self.phase {
+            Phase::Ordered(order) => !order.is_empty(),
+            Phase::Collecting | Phase::Announcing => false,
+        };
+        self.origins.is_empty()
+            && self.dead.is_empty()
+            && !is_ordered
+            && self.parting.is_empty()
+            && self.arrive.is_empty()
+            && self.depart.is_empty()
+            && self.replaced.is_empty()
+    }
+
+    /// Fix the order of the routes, if several compete or a closed session cuts some.
+    fn schedule(&mut self, wire: &BTreeMap<NodeName, Wired>) {
+        // A lone origin can still cancel its pending claims after the offer. Once origins compete, none may keep jumping
+        // ahead of the others.
+        if !self.is_collecting() || (self.origins.is_empty() && self.dead.is_empty()) {
+            return;
+        }
+        let mut idle: Vec<NodeName> = Vec::new();
+        for (id, origin) in self.origins.iter() {
+            if !wire.contains_key(id) && origin.route.offer().is_none() {
+                idle.push(*id);
+            }
+        }
+        for id in idle {
+            self.origins.remove(&id);
+        }
+        if self.origins.len() > 1 || !self.dead.is_empty() {
+            let dead = std::mem::take(&mut self.dead);
+            self.phase = Phase::Ordered(order_origins(dead, &self.origins, wire));
+        }
+    }
+
+    /// The next message of what was queued before the markers, or `None` once all of it is sent or says nothing to the peer
+    /// as `wire` stands.
+    fn next(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Option<Msg> {
+        self.schedule(wire);
+        // Each turn takes an origin off that has nothing left to say, which may bring a closed session up next.
+        for _ in 0..self.origins.len().saturating_add(1) {
+            if let Some(msg) = self.next_dead(wire) {
+                return Some(msg);
+            }
+            if !self.settle(wire) {
+                break;
+            }
+        }
+        if !self.origins.is_empty() {
+            return self.next_origin(wire);
+        }
+        // Freeze the scoped delta too. Repeated changes to one path must not indefinitely postpone the withdrawal of
+        // another.
+        if !self.depart.is_empty() || !self.parting.is_empty() || !self.arrive.is_empty() {
+            self.phase = Phase::Announcing;
+        }
+        // Free every unrelated slot before starting replacements.
+        for _ in 0..self.depart.len() {
+            let Some((broadcast, change)) = self.depart.pop_first() else { break };
+            if !self.arrive.contains_key(&broadcast) && self.replacement(&broadcast).is_some() {
+                self.replaced.insert(broadcast, change);
+                continue;
+            }
+            let mut changes = Vec::with_capacity(1);
+            changes.push((broadcast, change));
+            return Some(Msg::Announce { changes });
+        }
+        // Before the same claim starts again.
+        if let Some((broadcast, claim)) = self.parting.pop_first() {
+            let change = match claim {
+                Some(claim) => {
+                    self.parting.insert(broadcast.clone(), None);
+                    Change::Live(claim)
+                }
+                None => Change::Ended,
+            };
+            let mut changes = Vec::with_capacity(1);
+            changes.push((broadcast, change));
+            return Some(Msg::Announce { changes });
+        }
+        // Start a replacement and retire its predecessor in the same write. The next path can reuse the spare slot even at
+        // the announce cap.
+        if let Some((broadcast, change)) = self.replaced.pop_first() {
+            let mut changes = Vec::with_capacity(2);
+            if let Some(key) = self.replacement(&broadcast) {
+                if let Some(arrival) = self.arrival(key) {
+                    changes.push(arrival);
+                }
+            }
+            changes.push((broadcast, change));
+            return Some(Msg::Announce { changes });
+        }
+        let first: Broadcast = match self.arrive.first_key_value() {
+            Some((key, _)) => key.clone(),
+            None => return None,
+        };
+        let mut changes = Vec::with_capacity(1);
+        changes.push(self.arrival(first)?);
+        Some(Msg::Announce { changes })
+    }
+
+    /// The nearest claim that arrives at the same path.
+    fn replacement(&self, broadcast: &Broadcast) -> Option<Broadcast> {
+        if let Some((below, _)) = self.arrive.range((Bound::Unbounded, Bound::Excluded(broadcast))).next_back() {
+            if below.0 == broadcast.0 {
+                return Some(below.clone());
+            }
+        }
+        if let Some((above, _)) = self.arrive.range((Bound::Included(broadcast), Bound::Unbounded)).next() {
+            if above.0 == broadcast.0 {
+                return Some(above.clone());
+            }
+        }
+        None
+    }
+
+    /// What to announce next of `key`, which arrives.
+    fn arrival(&mut self, key: Broadcast) -> Option<(Broadcast, Change)> {
+        let mut arrive = self.arrive.remove(&key)?;
+        let claim = match arrive.taken.take() {
+            Some(taken) => {
+                arrive.held = true;
+                self.arrive.insert(key.clone(), arrive);
+                taken
+            }
+            None => arrive.claim,
+        };
+        Some((key, Change::Live(claim)))
+    }
+
+    /// The closed session to name next. Only a route still standing at the peer can witness one.
+    fn next_dead(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Option<Msg> {
+        let Phase::Ordered(order) = &mut self.phase else { return None };
+        for _ in 0..order.len() {
+            let Some(Step::Dead(hop, far)) = order.last().copied() else { break };
+            order.pop();
+            if is_live(wire, hop) {
+                return Some(Msg::Dead { hop, far });
+            }
+        }
+        None
+    }
+
+    /// The forwarding node whose route and claims go next, and whether the order says so.
+    fn upcoming(&self) -> Option<(NodeName, bool)> {
+        if let Phase::Ordered(order) = &self.phase {
+            if let Some(Step::Origin(id)) = order.last() {
+                if self.origins.contains_key(id) {
+                    return Some((*id, true));
+                }
+            }
+        }
+        let (id, _) = self.origins.first_key_value()?;
+        Some((*id, false))
+    }
+
+    /// Once the claims of the origin that goes next were sent, forget what is left to tell of the ways to them that the peer
+    /// knows already, or that is of a claim it doesn't hold. Whether that was all there was of the origin.
+    fn settle(&mut self, wire: &BTreeMap<NodeName, Wired>) -> bool {
+        let Some((id, scheduled)) = self.upcoming() else { return false };
+        let Some(origin) = self.origins.get_mut(&id) else { return false };
+        if !origin.route.is_same() || origin.floor.is_some() {
+            return false;
+        }
+        let wired = wire.get(&id);
+        for _ in 0..origin.reach.len() {
+            let Some((broadcast, reach)) = origin.reach.pop_first() else { break };
+            let is_news = match wired {
+                Some(wired) => {
+                    let was = match wired.reach.get(&broadcast) {
+                        Some(was) => *was,
+                        None => Reach::Open,
+                    };
+                    was != reach && wired.claims.contains(&broadcast)
+                }
+                None => false,
+            };
+            if is_news {
+                origin.reach.insert(broadcast, reach);
+                break;
+            }
+        }
+        if !origin.is_idle() {
+            return false;
+        }
+        self.finish(id, scheduled);
+        true
+    }
+
+    /// Nothing is left to say of this origin.
+    fn finish(&mut self, id: NodeName, scheduled: bool) {
+        self.origins.remove(&id);
+        if scheduled {
+            if let Phase::Ordered(order) = &mut self.phase {
+                order.pop();
+            }
+        }
+    }
+
+    /// Keep a reset's withdrawal, new offer and snapshot together in dependency order.
+    fn next_origin(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Option<Msg> {
+        let (id, scheduled) = self.upcoming()?;
+        let origin = self.origins.get_mut(&id)?;
+        let msg = match std::mem::replace(&mut origin.route, Route::Same) {
+            Route::Reset(offer) => {
+                if wire.contains_key(&id) {
+                    origin.route = Route::Offer(offer);
+                    Msg::Route { origin: id, offer: None }
+                } else {
+                    Msg::Route { origin: id, offer: Some(offer) }
+                }
+            }
+            Route::Offer(offer) => Msg::Route { origin: id, offer: Some(offer) },
+            Route::End => Msg::Route { origin: id, offer: None },
+            Route::Same if origin.floor.is_none() => {
+                let (broadcast, reach) = origin.reach.pop_first()?;
+                Msg::Reach { origin: id, broadcast, reach }
+            }
+            Route::Same => {
+                // A receiver charges Starts immediately but applies the delta only at its floor. Release slots first, even
+                // for a lower-sorting Start.
+                let mut changes: Vec<(Broadcast, Change)> = Vec::with_capacity(origin.claims.len());
+                let mut live: Vec<(Broadcast, Change)> = Vec::new();
+                for (broadcast, pending) in std::mem::take(&mut origin.claims) {
+                    if pending.change.is_live() {
+                        live.push((broadcast, pending.change));
+                    } else {
+                        changes.push((broadcast, pending.change));
+                    }
+                }
+                for change in live {
+                    changes.push(change);
+                }
+                let floor = origin.floor.take().unwrap_or(0);
+                Msg::Claims { origin: id, changes, floor }
+            }
+        };
+        if origin.is_idle() {
+            self.finish(id, scheduled);
+        }
+        Some(msg)
+    }
+
+    /// With `existed`, the peer held the claim before it, and with `dropped`, until an edit dropped it.
+    fn announce(&mut self, broadcast: Broadcast, change: Change, existed: bool, dropped: bool) {
+        let was = self.arrive.remove(&broadcast);
+        // A held claim's withdrawal must precede its restart, even at the same path.
+        let departs = self.depart.contains_key(&broadcast);
+        match change {
+            Change::Live(claim) => {
+                let mut held = departs || existed;
+                let mut dropped = dropped;
+                // The run as it was available, if this turns it unavailable.
+                let mut taken: Option<Claim> = None;
+                if let Some(was) = was {
+                    held = departs || was.held;
+                    dropped = dropped || was.dropped;
+                    if claim.unavailable {
+                        taken = if was.claim.unavailable { was.taken } else { Some(was.claim) };
+                    }
+                }
+                if let Some(was) = taken.take() {
+                    if precedence(was.item) == precedence(claim.item) {
+                        taken = Some(was);
+                    }
+                }
+                self.arrive.insert(broadcast, Arrive { claim, held, dropped, taken });
+            }
+            Change::Ended | Change::Lost => {
+                let held = match was {
+                    Some(was) => {
+                        // Only its end says that it was not lost.
+                        if was.dropped && !was.held && change == Change::Ended {
+                            let claim = match was.taken {
+                                Some(taken) => taken,
+                                None => was.claim,
+                            };
+                            self.parting.insert(broadcast, Some(claim));
+                            return;
+                        }
+                        was.held
+                    }
+                    None => existed || departs,
+                };
+                if held {
+                    self.depart.insert(broadcast, change);
+                }
+            }
+        }
+    }
+
+    /// Add the claims whose publisher ended them to `ended`.
+    fn ended(&self, ended: &mut BTreeSet<Broadcast>) {
+        for departs in [&self.depart, &self.replaced] {
+            for (key, change) in departs.iter() {
+                if *change == Change::Ended {
+                    ended.insert(key.clone());
+                }
+            }
+        }
+    }
+
+    /// Both ends drop what lies within `removed`: forget what was queued of it, but the withdrawals that [`keep`] keeps, and
+    /// any claim of `ended` that an earlier edit dropped, which is still told both.
+    fn retire(&mut self, removed: &BTreeSet<Path>, ended: &BTreeSet<Broadcast>, absent: &mut BTreeSet<Broadcast>) {
+        for (key, change) in std::mem::take(&mut self.depart) {
+            if keep(&key, removed, absent) {
+                self.depart.insert(key, change);
+            }
+        }
+        for (key, change) in std::mem::take(&mut self.replaced) {
+            if keep(&key, removed, absent) {
+                self.replaced.insert(key, change);
+            }
+        }
+        for (key, arrival) in std::mem::take(&mut self.arrive) {
+            if !within_any(&key.0, removed) || (arrival.dropped && ended.contains(&key)) {
+                self.arrive.insert(key, arrival);
+            } else if !arrival.held {
+                absent.insert(key);
+            }
+        }
+    }
+}
+
+/// How many changes `msg` carries.
+fn weight(msg: &Msg) -> usize {
+    match msg {
+        Msg::Claims { changes, .. } | Msg::Announce { changes } => changes.len().saturating_add(1),
+        _ => 1,
+    }
+}
+
+fn clears_nothing(clear: &Clear) -> bool {
+    match clear {
+        Clear::None => true,
+        Clear::Routes | Clear::Prefixes(_) => false,
+    }
+}
+
+impl Outbox {
+    pub fn new() -> Outbox {
+        Outbox {
+            asks: VecDeque::new(),
+            raw: VecDeque::new(),
+            flush: 0,
+            weight: 0,
+            epochs: VecDeque::new(),
+            wire: BTreeMap::new(),
+            seq: 0,
+            serve: VecDeque::new(),
+            presented: 0,
+            muted: false,
+            filling: false,
+            popped: 0,
+        }
+    }
+
+    /// Whether nothing is left to send.
+    pub fn is_empty(&self) -> bool {
+        self.asks.is_empty() && self.raw.is_empty() && self.epochs.is_empty()
+    }
+
+    /// Whether the router has yet to queue some of what the peer asked for.
+    pub fn filling(&self) -> bool {
+        self.filling
+    }
+
+    /// The router queued some of what the peer asked for, and has yet to queue more if `filling`.
+    pub fn fill(&mut self, filling: bool) {
+        self.filling = filling && !self.muted;
+        self.popped = 0;
+    }
+
+    /// Whether as many messages were sent since the router last queued some of what the peer asked for as it queues at
+    /// once ([`RAW`]): under constant change nothing else would let it.
+    pub fn starved(&self) -> bool {
+        self.filling && self.popped >= RAW
+    }
+
+    /// Queue a change to what the session serves.
+    pub fn serve(&mut self, output: Output) {
+        self.serve.push_back(output);
+    }
+
+    /// The next change to what the session serves.
+    pub fn served(&mut self) -> Option<Output> {
+        self.serve.pop_front()
+    }
+
+    /// Forget every change to what the session serves.
+    pub fn unserve(&mut self) {
+        self.serve.clear();
+    }
+
+    /// Drop the epochs at either end left with nothing to send, so none is ever held.
+    fn trim(&mut self) {
+        for _ in 0..self.epochs.len() {
+            match self.epochs.front() {
+                Some(epoch) if epoch.is_empty() && epoch.markers.is_empty() => {}
+                _ => break,
+            }
+            self.epochs.pop_front();
+        }
+        for _ in 0..self.epochs.len() {
+            match self.epochs.back() {
+                Some(epoch) if epoch.is_empty() && epoch.markers.is_empty() => {}
+                _ => break,
+            }
+            self.epochs.pop_back();
+        }
+    }
+
+    /// Takes the epoch what is queued now joins, which the caller puts back at the end.
+    fn open(&mut self) -> Epoch {
+        match self.epochs.pop_back() {
+            Some(epoch) => {
+                if epoch.accepts_changes() {
+                    return epoch;
+                }
+                self.epochs.push_back(epoch);
+            }
+            None => {}
+        }
+        Epoch::new()
+    }
+
+    /// Take what the router queued for the peer, in its `flush`th flush.
+    pub fn push(&mut self, queued: Queued, flush: u64) {
+        if self.muted {
+            return;
+        }
+        if let Msg::Ask(edit) = &queued.msg {
+            self.asks.push_back(edit.clone());
+            return;
+        }
+        // The peer read nearly everything before this flush: what it reads next is this, as queued.
+        let weight = self.weight.saturating_add(weight(&queued.msg));
+        let room =
+            self.raw.is_empty() || (self.flush == flush && clears_nothing(&queued.clear)) || weight <= RAW;
+        if self.epochs.is_empty() && room {
+            self.flush = flush;
+            self.weight = weight;
+            self.raw.push_back(queued);
+            return;
+        }
+        // The peer fell behind: coalesce what it has yet to read, and what follows until sent.
+        self.weight = 0;
+        for queued in std::mem::take(&mut self.raw) {
+            self.queue(queued);
+        }
+        self.queue(queued);
+        self.trim();
+    }
+
+    fn queue(&mut self, queued: Queued) {
+        let Queued { msg, existed, clear } = queued;
+        match msg {
+            Msg::Ask(edit) => self.asks.push_back(edit),
+            Msg::Edited => self.edited(clear),
+            Msg::Synced(prefix) => self.mark(Marker::Synced(prefix)),
+            Msg::Route { origin, offer } => self.route(origin, offer, existed.at(0)),
+            Msg::Claims { origin, changes, floor } => {
+                self.seq = self.seq.saturating_add(1);
+                let mut epoch = self.open();
+                let mut pending = match epoch.origins.remove(&origin) {
+                    Some(pending) => pending,
+                    None => Origin::new(Route::Same, false),
+                };
+                // The router sends no claims behind a route's end until it starts again.
+                if !pending.route.is_end() {
+                    pending.floor = Some(floor);
+                    pending.seq = self.seq;
+                    let mut index: usize = 0;
+                    for (broadcast, change) in changes {
+                        pending.change(broadcast, change, existed.at(index));
+                        index = index.saturating_add(1);
+                    }
+                }
+                epoch.origins.insert(origin, pending);
+                self.epochs.push_back(epoch);
+            }
+            Msg::Reach { origin, broadcast, reach } => {
+                let mut epoch = self.open();
+                let mut pending = match epoch.origins.remove(&origin) {
+                    Some(pending) => pending,
+                    None => Origin::new(Route::Same, false),
+                };
+                if !pending.route.is_end() {
+                    pending.reach.insert(broadcast, reach);
+                }
+                epoch.origins.insert(origin, pending);
+                self.epochs.push_back(epoch);
+            }
+            Msg::Dead { hop, far } => {
+                // Only a route the peer holds by the time it is sent can be named: a route still queued in this epoch goes
+                // after it.
+                let mut epoch = self.open();
+                let mut is_named = is_live(&self.wire, hop);
+                for earlier in self.epochs.iter() {
+                    for origin in earlier.origins.values() {
+                        if let Some(offer) = origin.route.offer() {
+                            if offer.crosses(hop) {
+                                is_named = true;
+                            }
+                        }
+                    }
+                }
+                for (named, _) in epoch.dead.iter() {
+                    if *named == hop {
+                        is_named = false;
+                    }
+                }
+                if is_named {
+                    epoch.dead.push_back((hop, far));
+                }
+                self.epochs.push_back(epoch);
+            }
+            // The router never sends one.
+            Msg::Drain { .. } => {}
+            Msg::Announce { changes } => {
+                let mut epoch = self.open();
+                let dropped = match &existed {
+                    Held::Dropped => true,
+                    Held::Uniform(_) | Held::Each(_) => false,
+                };
+                let mut index: usize = 0;
+                for (broadcast, change) in changes {
+                    epoch.announce(broadcast, change, existed.at(index), dropped);
+                    index = index.saturating_add(1);
+                }
+                self.epochs.push_back(epoch);
+            }
+        }
+    }
+
+    /// An edit drops these reads at both ends, even if a snapshot was only partly sent. Keep each response, joining adjacent
+    /// marker queues as their deltas disappear.
+    fn edited(&mut self, clear: Clear) {
+        let mut removed: BTreeSet<Path> = BTreeSet::new();
+        let cleared = match clear {
+            Clear::None => {
+                self.mark(Marker::Edited { cleared: false });
+                return;
+            }
+            Clear::Routes => true,
+            Clear::Prefixes(paths) => {
+                for path in paths {
+                    removed.insert(path);
+                }
+                false
+            }
+        };
+        let mut ended: BTreeSet<Broadcast> = BTreeSet::new();
+        for epoch in self.epochs.iter() {
+            epoch.ended(&mut ended);
+        }
+        let mut absent: BTreeSet<Broadcast> = BTreeSet::new();
+        for epoch in std::mem::take(&mut self.epochs) {
+            let mut epoch = epoch;
+            if cleared {
+                let mut rest = Epoch::new();
+                rest.markers = epoch.markers;
+                epoch = rest;
+            } else {
+                epoch.retire(&removed, &ended, &mut absent);
+            }
+            if epoch.is_empty() {
+                if let Some(previous) = self.epochs.back_mut() {
+                    for marker in epoch.markers {
+                        previous.markers.push_back(marker);
+                    }
+                    continue;
+                }
+            }
+            self.epochs.push_back(epoch);
+        }
+        self.mark(Marker::Edited { cleared });
+    }
+
+    fn mark(&mut self, marker: Marker) {
+        if let Some(epoch) = self.epochs.back_mut() {
+            epoch.markers.push_back(marker);
+            return;
+        }
+        let mut epoch = Epoch::new();
+        epoch.markers.push_back(marker);
+        self.epochs.push_back(epoch);
+    }
+
+    /// The router offered `id`'s route, or ended it with `None`. With `held`, the peer held a route to it before, as the
+    /// router sees it.
+    fn route(&mut self, id: NodeName, offer: Option<Offer>, held: bool) {
+        let wired = self.wire.contains_key(&id);
+        let mut epoch = self.open();
+        let Some(mut origin) = epoch.origins.remove(&id) else {
+            let origin = match offer {
+                Some(offer) => Origin::new(Route::Offer(offer), !held),
+                None => Origin::new(Route::End, true),
+            };
+            epoch.origins.insert(id, origin);
+            self.epochs.push_back(epoch);
+            return;
+        };
+        let previous = std::mem::replace(&mut origin.route, Route::Same);
+        match offer {
+            Some(offer) => {
+                origin.route = if previous.ends() { Route::Reset(offer) } else { Route::Offer(offer) };
+                epoch.origins.insert(id, origin);
+            }
+            None => {
+                // A route that started in this epoch and never reached the peer goes without a word.
+                let never_sent = previous.offer().is_some() && !previous.ends() && origin.fresh && !wired;
+                if !never_sent {
+                    origin.route = Route::End;
+                    origin.clear();
+                    epoch.origins.insert(id, origin);
+                }
+            }
+        }
+        self.epochs.push_back(epoch);
+    }
+
+    /// The next message to send, if any.
+    pub fn pop(&mut self) -> Option<Msg> {
+        self.popped = self.popped.saturating_add(1);
+        let msg = self.next();
+        self.trim();
+        msg
+    }
+
+    fn next(&mut self) -> Option<Msg> {
+        if let Some(edit) = self.asks.pop_front() {
+            return Some(Msg::Ask(edit));
+        }
+        let (msg, cleared) = self.take()?;
+        self.sent(&msg, cleared);
+        Some(msg)
+    }
+
+    /// The next message, and whether it is an `Edited` at which both sides drop every route.
+    fn take(&mut self) -> Option<(Msg, bool)> {
+        if let Some(queued) = self.raw.pop_front() {
+            self.weight = self.weight.saturating_sub(weight(&queued.msg));
+            let cleared = match queued.clear {
+                Clear::Routes => true,
+                Clear::None | Clear::Prefixes(_) => false,
+            };
+            return Some((queued.msg, cleared));
+        }
+        for _ in 0..self.epochs.len() {
+            let epoch = self.epochs.front_mut()?;
+            if let Some(msg) = epoch.next(&self.wire) {
+                return Some((msg, false));
+            }
+            match epoch.markers.pop_front() {
+                Some(Marker::Edited { cleared }) => return Some((Msg::Edited, cleared)),
+                Some(Marker::Synced(prefix)) => return Some((Msg::Synced(prefix), false)),
+                None => {
+                    self.epochs.pop_front();
+                }
+            }
+        }
+        None
+    }
+
+    /// Track what the peer holds once `msg` reaches it.
+    fn sent(&mut self, msg: &Msg, cleared: bool) {
+        match msg {
+            Msg::Route { origin, offer: Some(offer) } => {
+                let (claims, reach) = match self.wire.remove(origin) {
+                    Some(wired) => (wired.claims, wired.reach),
+                    None => (BTreeSet::new(), BTreeMap::new()),
+                };
+                self.wire.insert(*origin, Wired { claims, reach, path: offer.path.clone(), ended: false });
+            }
+            Msg::Claims { origin, changes, .. } => {
+                if let Some(wired) = self.wire.get_mut(origin) {
+                    for (key, change) in changes {
+                        if change.is_live() {
+                            wired.claims.insert(key.clone());
+                        } else {
+                            wired.claims.remove(key);
+                            wired.reach.remove(key);
+                        }
+                    }
+                }
+            }
+            Msg::Reach { origin, broadcast, reach } => {
+                if let Some(wired) = self.wire.get_mut(origin) {
+                    if *reach == Reach::Open {
+                        wired.reach.remove(broadcast);
+                    } else {
+                        wired.reach.insert(broadcast.clone(), *reach);
+                    }
+                }
+            }
+            Msg::Route { origin, offer: None } => {
+                self.wire.remove(origin);
+            }
+            Msg::Dead { hop, .. } => {
+                for wired in self.wire.values_mut() {
+                    if crosses(&wired.path, *hop) {
+                        wired.ended = true;
+                    }
+                }
+            }
+            Msg::Edited => {
+                if cleared {
+                    self.wire.clear();
+                }
+            }
+            Msg::Drain { .. } | Msg::Announce { .. } | Msg::Ask(_) | Msg::Synced(_) => {}
+        }
+    }
+
+    /// The session is leaving: nothing more is sent.
+    pub fn mute(&mut self) {
+        self.muted = true;
+        self.filling = false;
+        self.asks.clear();
+        self.raw.clear();
+        self.weight = 0;
+        self.epochs.clear();
+        self.wire.clear();
+    }
+}

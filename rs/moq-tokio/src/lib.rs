@@ -74,6 +74,7 @@ pub mod jemalloc;
 pub mod link;
 pub mod listen;
 mod log;
+#[cfg(feature = "mdns")]
 pub mod mdns;
 pub mod origin;
 pub mod panic;
@@ -82,7 +83,7 @@ mod resolve;
 mod runtime;
 pub mod secret;
 pub mod server;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub mod sim;
 #[cfg(not(feature = "_relay"))]
 mod source;

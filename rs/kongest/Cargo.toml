@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "kongest"
 description = "QUIC congestion controllers for Media over QUIC"
 version = "0.1.5"
@@ -13,9 +14,8 @@ categories = ["multimedia", "network-programming", "algorithms"]
 
 [features]
 # Test support for the candidates under test and the comparisons that run them: the `gcc` and
-# `scream` controllers, BBR3's delay bound, and the probe hooks GoogCC overrides
-# (`Controller::paces_probe`, `Controller::on_probe_target`), which kuic calls only under its
-# own `lab`. Meant for dev-dependencies; not for applications.
+# `scream` controllers, BBR3's delay bound, and the probe hook GoogCC overrides
+# (`Controller::probe_clusters`), which kuic calls only under its own `lab`. Meant for dev-dependencies; not for applications.
 lab = ["dep:tracing"]
 # BBR3 ablations for bench/cc-sim: setters on `bbr3::Config` that turn off the app-limited
 # ProbeRTT skip and the aged bandwidth estimate, and count ProbeRTT entries. Private (`_`), so
@@ -33,6 +33,10 @@ cpu-time = "1.0.0"
 kio = { path = "../kio", features = ["runtime"] }
 stats_alloc = "0.1.10"
 workspace-hack = { path = "../workspace-hack" }
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
 
 # Kani builds the same sources as the transport. Keep the workspace's clippy lints.
 [lints.rust]

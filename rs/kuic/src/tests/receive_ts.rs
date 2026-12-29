@@ -208,6 +208,75 @@ fn reports_arrival_times() {
 	assert!(spread <= 2_000, "forward delay varied by {spread}ns on a fixed path");
 }
 
+/// Every datagram of a GRO batch the event loop reads late measures its ACK Delay from the
+/// batch's one stamp, which only the first reports as a receive timestamp
+#[test]
+fn gro_batch_shares_one_arrival() {
+	const DATAGRAMS: u64 = 4;
+	const LAG: Duration = Duration::from_millis(7);
+
+	let _guard = subscribe();
+	let recorder = Recorder::new(MEDIA);
+	let (mut pair, client_ch, server_ch) = pair_with(&recorder, Some(TIMESTAMPS), None);
+	pair.drive();
+	for _ in 0..DATAGRAMS {
+		// Past the pacer's gap after the last one
+		pair.time = pair.time.saturating_add(Duration::from_millis(1));
+		pair.client_conn_mut(client_ch).ping();
+		pair.drive_client();
+	}
+	let batch: Vec<_> = pair.server.inbound.drain(..).collect();
+	assert_eq!(batch.len() as u64, DATAGRAMS);
+
+	// The kernel stamps the batch once it all arrived, and the event loop reads it `LAG` later
+	let at = batch.last().unwrap().0;
+	pair.time = at.saturating_add(LAG);
+	let mut report = true;
+	for (_, ecn, data) in batch {
+		let received = Received {
+			remote: pair.client.addr,
+			local_ip: None,
+			ecn,
+			data,
+			arrival: Some(Arrival { at, report }),
+		};
+		report = false;
+		let event = pair.server.endpoint.handle(pair.time, received, &mut Vec::new());
+		let Some(DatagramEvent::ConnectionEvent(ch, event)) = event else {
+			panic!("the server routes its client's datagram");
+		};
+		assert_eq!(ch, server_ch);
+		pair.server_conn_mut(server_ch).handle_event(event);
+	}
+
+	pair.client.capture_inbound_packets = true;
+	pair.drive();
+	let acks: Vec<_> = pair
+		.client
+		.captured_packets
+		.iter()
+		.flat_map(|packet| frame::Iter::new(Bytes::copy_from_slice(packet), false).unwrap())
+		.filter_map(|frame| match frame.unwrap() {
+			frame::Frame::Ack(ack) => Some(ack),
+			_ => None,
+		})
+		.collect();
+	let [ack] = &acks[..] else {
+		panic!("{} ACKs of one batch", acks.len());
+	};
+	let exponent = TransportParameters::default().ack_delay_exponent.into_inner();
+	assert_eq!(ack.delay_micros(exponent), LAG.as_micros() as u64);
+	// It also acknowledges a packet from before the batch
+	let first = ack.largest + 1 - DATAGRAMS;
+	let reported: Vec<_> = ack
+		.receive_timestamps()
+		.unwrap()
+		.map(|(packet, _)| packet)
+		.filter(|packet| *packet >= first)
+		.collect();
+	assert_eq!(reported, [first]);
+}
+
 /// Without asking, a peer sends none, and the controller sees no receive time
 #[test]
 fn none_unless_asked() {

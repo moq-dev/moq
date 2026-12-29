@@ -35,6 +35,7 @@ async fn everywhere(link: Option<Config>) -> Everywhere {
 	};
 	let plain = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 	listen.tcp.bind = Some(plain.local_addr().unwrap());
+	listen.tcp.tls = Some(false);
 	#[cfg(unix)]
 	let dir = tempfile::tempdir_in("/tmp").unwrap();
 	#[cfg(unix)]
@@ -371,6 +372,7 @@ async fn unread_tunnels(limits: Limits, config: fn(&Limits, NonZeroU64) -> Confi
 		..Default::default()
 	};
 	listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	listen.tcp.tls = Some(false);
 	let config = server::Config {
 		listen,
 		quic,

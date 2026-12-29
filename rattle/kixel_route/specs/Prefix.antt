@@ -1,0 +1,152 @@
+-- What a lookup by prefix finds, by a scan of the whole map.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Sequences.Slice.Bound use Bound, Excluded, Included
+from Rattle.core.specs.Traits.Cmp use Greater, Less, Ordering, is_gt, list_eq
+from Rattle.kixel_net.specs.Path use floor, text_cmp, under, within
+from Rattle.kixel_net.types use path-Path as Path
+from Rattle.std.specs.Collections.BTree use Each, has
+from RattleGenerated.Prelude use None, Option, Some
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+abbrev pub start_by : List ℕ → RefValue Path → Bound (RefValue Path)
+start_by [] floor = Excluded floor
+start_by (_ ∷ _) floor = Included floor
+
+abbrev pub start_of : RefValue Path → Bound (RefValue Path)
+start_of floor = start_by floor.now.text floor
+
+-- This path doesn't sort before the paths below that one.
+abbrev pub At : (above text : List ℕ) → Type 0
+At above text = (text_cmp (floor above) text ≢ Greater) × (above ≡ [] → text ≢ [])
+
+-- A set is a map to nothing.
+abbrev pub bare : List Path → List (Path × Unit {0})
+bare paths = map (λ (it : Path). (it, tt)) paths
+
+abbrev pub names : List (RefValue Path) → List (Path × Unit {0})
+names found = map (λ (it : RefValue Path). (it.now, tt)) found
+
+abbrev pub is_text : (one other : List ℕ) → Bool
+is_text = list_eq eqb
+
+-- Whether this text is in the set.
+abbrev pub is_in : (text : List ℕ) → List (Path × Unit {0}) → Bool
+is_in _ [] = false
+is_in text (first ∷ rest) = is_text text first.0.text || is_in text rest
+
+-- Whether this text is within one of the set, and whether it lies strictly below one.
+abbrev pub any_within : (set : List (Path × Unit {0})) (text : List ℕ) → Bool
+any_within [] _ = false
+any_within (first ∷ rest) text = within first.0.text text || any_within rest text
+
+abbrev pub any_covers : (set : List (Path × Unit {0})) (text : List ℕ) → Bool
+any_covers [] _ = false
+any_covers (first ∷ rest) text = under first.0.text text || any_covers rest text
+
+-- Whether this text lies strictly below one of `skips` that lies strictly below `above`.
+abbrev pub is_skipped : (above : List ℕ) (skips : List (Path × Unit {0})) (text : List ℕ) → Bool
+is_skipped _ [] _ = false
+is_skipped above (first ∷ rest) text =
+    (under above first.0.text && under first.0.text text) || is_skipped above rest text
+
+-- Below one of `other`, all but `region` itself reads alike on both sides. At one, all does.
+abbrev pub is_reshaped : (region : List ℕ) (other : List (Path × Unit {0})) (text : List ℕ) → Bool
+is_reshaped region other text =
+    cond (any_covers other region) (is_text region text)
+      (cond (is_in region other) false (within region text && not (is_skipped region other text)))
+
+-- How a set is looked up by a text.
+abbrev pub looks_up : (text : List ℕ) → Path → Ordering
+looks_up text it = text_cmp text it.text
+
+-- The first of these texts that the set has.
+abbrev pub first_in : (set : List (Path × Unit {0})) → List (List ℕ) → Option (List ℕ)
+first_in _ [] = None
+first_in set (text ∷ rest) = cond (has (looks_up text) set) (Some text) (first_in set rest)
+
+-- Whether the set has one of these texts that is longer than `above` and shorter than `text`.
+abbrev pub any_between : (above text : List ℕ) (set : List (Path × Unit {0})) → List (List ℕ) → Bool
+any_between _ _ _ [] = false
+any_between above text set (head ∷ rest) =
+    ((ltb (length above) (length head) && ltb (length head) (length text)) && has (looks_up head) set)
+      || any_between above text set rest
+
+-- Whether this text sorts before where a lookup begins, and where in the paths with this floor it does.
+abbrev pub is_past : (from : Option (RefValue Path)) (text : List ℕ) → Bool
+is_past None _ = false
+is_past (Some from) text = is_gt (Some (text_cmp from.now.text text))
+
+abbrev pub start_from : (from : Option (RefValue Path)) (floor : RefValue Path) → Bound (RefValue Path)
+start_from None floor = start_of floor
+start_from (Some from) floor = cond (is_past (Some from) floor.now.text) (Included from) (start_of floor)
+
+mod _ {V : Type 0} where
+  -- What a list of borrowed entries reads.
+  abbrev pub nows : List (RefValue Path × RefValue V) → List (Path × V)
+  nows found = map (λ (it : RefValue Path × RefValue V). (it.0.now, it.1.now)) found
+
+  -- Each entry whose path lies strictly below this one, in order.
+  abbrev pub scan_below : (above : List ℕ) → List (Path × V) → List (Path × V)
+  scan_below _ [] = []
+  scan_below above (first ∷ rest) =
+      cond (under above first.0.text) (first ∷ scan_below above rest) (scan_below above rest)
+
+  -- Each entry that is this path or lies below it.
+  abbrev pub scan_within : (above : List ℕ) → List (Path × V) → List (Path × V)
+  scan_within _ [] = []
+  scan_within above (first ∷ rest) =
+      cond (within above first.0.text) (first ∷ scan_within above rest) (scan_within above rest)
+
+  -- Each entry whose path lies strictly below this one, but not strictly below one of `skips` that does too.
+  abbrev pub scan_except : (above : List ℕ) (skips : List (Path × Unit {0})) → List (Path × V) → List (Path × V)
+  scan_except _ _ [] = []
+  scan_except above skips (first ∷ rest) =
+      cond (under above first.0.text && not (is_skipped above skips first.0.text))
+        (first ∷ scan_except above skips rest) (scan_except above skips rest)
+
+  -- Each entry that reads otherwise once a reader of `region` comes or goes, beside one of `other`.
+  abbrev pub scan_reshaped : (region : List ℕ) (other : List (Path × Unit {0})) → List (Path × V) → List (Path × V)
+  scan_reshaped _ _ [] = []
+  scan_reshaped region other (first ∷ rest) =
+      cond (is_reshaped region other first.0.text) (first ∷ scan_reshaped region other rest)
+        (scan_reshaped region other rest)
+
+  -- Each entry that doesn't sort before where the lookup begins, and the first of a list.
+  abbrev pub scan_from : (from : Option (RefValue Path)) → List (Path × V) → List (Path × V)
+  scan_from _ [] = []
+  scan_from from (first ∷ rest) = cond (is_past from first.0.text) (scan_from from rest) (first ∷ scan_from from rest)
+
+  abbrev pub firsts : (limit : ℕ) → List (Path × V) → List (Path × V)
+  firsts = take
+
+  abbrev pub is_some_in : List (Path × V) → Bool
+  is_some_in [] = false
+  is_some_in (_ ∷ _) = true
+
+  -- The entry at this path, if any.
+  abbrev pub scan_at : (at : List ℕ) → List (Path × V) → List (Path × V)
+  scan_at _ [] = []
+  scan_at at (first ∷ rest) = cond (is_text at first.0.text) (first ∷ scan_at at rest) (scan_at at rest)
+
+  -- ---- For the loops
+
+  -- The rest of a list after some of its entries.
+  abbrev pub Ends : (list part : List (Path × V)) → Type 0
+  Ends list part = (front : List (Path × V)) × (list ≡ front ++ part)
+
+  -- Each path sorts after those before it.
+  abbrev pub Climbs : List (Path × V) → Type 0
+  Climbs [] = Unit {0}
+  Climbs (first ∷ rest) =
+      Each (λ (it : Path × V). text_cmp first.0.text it.0.text ≡ Less) rest × Climbs rest
+
+  -- No path sorts before those below this one.
+  abbrev pub Beyond : (above : List ℕ) → List (Path × V) → Type 0
+  Beyond above list = Each (λ (it : Path × V). At above it.0.text) list

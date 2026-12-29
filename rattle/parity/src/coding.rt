@@ -1,0 +1,255 @@
+//! `moq_coding`: varints, the decoder and the encoder, error codes, and times.
+
+use std::cmp::Ordering;
+
+use kio::clock::{Instant, Wall};
+
+use super::codec::{
+    Decoder, Form, Timescale, Timestamp, Writer, compare, decode_error, encode_error, scale_shown, session, size, stream,
+    time_shown, to_duration,
+};
+use super::script::{Script, put, put_bool, put_duration, put_option, put_text};
+
+/// Mostly next to a power of two, where a varint or a time changes its size.
+fn number(script: &mut Script<'_>) -> u64 {
+    if script.one_in(4) {
+        let mut number: u64 = 0;
+        for _ in 0..8 {
+            number = number.wrapping_mul(0x100).wrapping_add(script.byte() as u64);
+        }
+        return number;
+    }
+    // Past the last power, around 0.
+    let power = 1u64.checked_shl(script.below(65) as u32).unwrap_or(0);
+    let near = script.below(6) as u64;
+    power.wrapping_add(near).wrapping_sub(3)
+}
+
+fn form(script: &mut Script<'_>) -> Form {
+    if script.one_in(3) { Form::Quic } else { Form::LeadingOnes }
+}
+
+/// The next few bytes of the script.
+fn some(script: &mut Script<'_>, most: u8) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for _ in 0..script.below(most) {
+        bytes.push(script.byte());
+    }
+    bytes
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn put_wide(out: &mut Vec<u8>, number: Option<u128>) {
+    put_bool(out, number.is_some());
+    let number = number.unwrap_or(0);
+    put(out, (number % 0x1_0000_0000_0000_0000) as u64);
+    put(out, (number / 0x1_0000_0000_0000_0000) as u64);
+}
+
+/// Reads whatever is asked for from any bytes, in turn.
+fn decode(script: &mut Script<'_>, bytes: &[u8], form: Form, out: &mut Vec<u8>) {
+    let mut decoder = Decoder::new(bytes, form);
+    for _ in 0..script.below(6).saturating_add(1) {
+        let failed = match script.below(10) {
+            0 | 1 => decoder.varint().map(|it| put(out, it)),
+            2 => decoder.varint_opt().map(|it| put_option(out, it)),
+            3 => decoder.u8().map(|it| out.push(it)),
+            4 => decoder.u16().map(|it| put(out, it as u64)),
+            5 => decoder.bool().map(|it| put_bool(out, it)),
+            6 => decoder.bytes().map(|it| put_bytes(out, it)),
+            7 => decoder.str().map(|it| put_text(out, it)),
+            8 => {
+                let len = script.below(5) as usize;
+                decoder.slice(len).map(|it| put_bytes(out, it))
+            }
+            _ => {
+                let len = script.below(5) as usize;
+                decoder.sub(len).map(|mut it| {
+                    put_bool(out, it.form() == form);
+                    put_bytes(out, it.rest());
+                    put_bool(out, it.is_empty());
+                })
+            }
+        };
+        if let Err(error) = failed {
+            out.push(decode_error(error.clone()));
+            out.push(decode_error(error.complete()));
+        }
+        put(out, decoder.remaining() as u64);
+        put(out, decoder.position() as u64);
+        put(out, decoder.need() as u64);
+        put_bool(out, decoder.is_empty());
+    }
+}
+
+/// Writes a few values, and gives the bytes, or why one was refused.
+fn encode(script: &mut Script<'_>, form: Form, out: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut writer = Writer::new(form);
+    for _ in 0..script.below(5).saturating_add(1) {
+        let result = match script.below(9) {
+            0 | 1 => writer.varint(number(script)),
+            2 => writer.varint_opt(if script.one_in(3) { None } else { Some(number(script)) }),
+            3 => {
+                writer.u8(script.byte());
+                writer.bool(script.one_in(2));
+                writer.slice(&some(script, 5));
+                Ok(())
+            }
+            4 => writer.bytes(&some(script, 9)),
+            5 => writer.string("é/b".repeat(script.below(4) as usize).as_str()),
+            _ => {
+                // Around where a size needs another byte, or no longer fits.
+                let len: usize = match script.below(8) {
+                    0..=2 => script.below(9) as usize,
+                    3 => 63,
+                    4 => 64,
+                    5 => 127,
+                    6 => 128,
+                    _ => if script.one_in(2) { 65_535 } else { 65_536 },
+                };
+                let mut body = Vec::new();
+                for index in 0..len {
+                    body.push((index % 251) as u8);
+                }
+                writer.body(&body, script.one_in(2), !script.one_in(5)).map(|len| put(out, len as u64))
+            }
+        };
+        if let Err(error) = result {
+            out.push(encode_error(error));
+            let _ = writer.finish();
+            return None;
+        }
+    }
+    let bytes = writer.finish();
+    put_bytes(out, &bytes);
+    Some(bytes)
+}
+
+/// Around those that a registry or an application has.
+fn code(script: &mut Script<'_>) -> u32 {
+    let near = script.byte() as u32;
+    match script.below(4) {
+        0 | 1 => near % 80,
+        2 => near + 65_535 - 64,
+        _ => u32::MAX - near,
+    }
+}
+
+fn scale(script: &mut Script<'_>) -> Option<Timescale> {
+    let units = match script.below(8) {
+        0 => 1,
+        1 => 1_000,
+        2 => 1_000_000,
+        3 => 1_000_000_000,
+        4 => 90_000,
+        5 => 48_000,
+        _ => number(script),
+    };
+    Timescale::new(units).ok()
+}
+
+fn time(script: &mut Script<'_>) -> Option<Timestamp> {
+    let value = number(script);
+    if script.one_in(6) { Some(Timestamp::unscaled(value)) } else { Timestamp::new(value, scale(script)?).ok() }
+}
+
+fn put_time(out: &mut Vec<u8>, time: Option<Timestamp>) {
+    put_bool(out, time.is_some());
+    let Some(time) = time else { return };
+    put(out, time.value());
+    put_option(out, time.scale().map(|it| it.as_u64()));
+    put_text(out, &time_shown(time));
+}
+
+/// All that one or two times answer.
+fn times(script: &mut Script<'_>, out: &mut Vec<u8>) -> Option<()> {
+    let one = time(script);
+    put_time(out, one);
+    let one = one?;
+    let to = scale(script)?;
+    put_text(out, &scale_shown(to));
+    put_time(out, one.convert(to).ok());
+    put_wide(out, one.as_scale(to).ok());
+    put_option(out, one.as_secs().ok());
+    put_wide(out, one.as_millis().ok());
+    put_wide(out, one.as_micros().ok());
+    put_wide(out, one.as_nanos().ok());
+    put_bool(out, one.is_zero());
+    put_time(out, one.timed());
+    let duration = to_duration(one);
+    put_bool(out, duration.is_some());
+    if let Some(duration) = duration {
+        put_duration(out, duration);
+    }
+    let elapsed = script.duration();
+    put_time(out, Timestamp::from_duration(elapsed).ok());
+    put_time(out, Timestamp::from_instant(Instant::ZERO.saturating_add(elapsed)).ok());
+    put_time(out, Timestamp::from_wall(Wall::UNIX_EPOCH.saturating_add(elapsed)).ok());
+    // Often of the same scale, or the same moment in another.
+    let other = match script.below(4) {
+        0 | 1 => {
+            let value = number(script);
+            match one.scale() {
+                Some(scale) => Timestamp::new(value, scale).ok(),
+                None => Some(Timestamp::unscaled(value)),
+            }
+        }
+        2 => one.convert(to).ok(),
+        _ => time(script),
+    };
+    put_time(out, other);
+    let other = other?;
+    put_time(out, one.checked_add(other).ok());
+    put_time(out, one.checked_sub(other).ok());
+    put_time(out, Some(one.later(other)));
+    put_time(out, Some(Timestamp::received(other.timed(), one.value())));
+    out.push(match compare(one, other) {
+        None => 0,
+        Some(Ordering::Less) => 1,
+        Some(Ordering::Equal) => 2,
+        Some(Ordering::Greater) => 3,
+    });
+    Some(())
+}
+
+pub fn run(bytes: &[u8]) -> Vec<u8> {
+    let mut script = Script::new(bytes);
+    let mut out = Vec::new();
+    for _ in 0..script.len() {
+        let Some(step) = script.next() else { break };
+        out.push(step);
+        match step % 8 {
+            0 | 1 => {
+                let form = form(&mut script);
+                let bytes = some(&mut script, 24);
+                decode(&mut script, &bytes, form, &mut out);
+            }
+            2 | 3 => {
+                let form = form(&mut script);
+                if let Some(bytes) = encode(&mut script, form, &mut out) {
+                    decode(&mut script, &bytes, form, &mut out);
+                }
+            }
+            4 => {
+                let value = number(&mut script);
+                for form in [Form::Quic, Form::LeadingOnes] {
+                    put_option(&mut out, size(value, form).map(|it| it as u64));
+                }
+            }
+            5 => {
+                for (code, text) in [session(code(&mut script)), stream(code(&mut script))] {
+                    put(&mut out, code as u64);
+                    put_text(&mut out, &text);
+                }
+            }
+            _ => {
+                times(&mut script, &mut out);
+            }
+        }
+    }
+    out
+}

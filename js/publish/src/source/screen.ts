@@ -27,6 +27,11 @@ export type ScreenOutput = {
 	state: Getter<State>;
 	/** The captured surface while live, otherwise undefined. */
 	source: Getter<Media | undefined>;
+	/**
+	 * What the browser reported when it could not capture, also in `state`. Clears on the next enable. A
+	 * dismissed picker is the user's choice rather than an error: `state` reports it as `dismissed`.
+	 */
+	error: Getter<Error | undefined>;
 };
 
 /** Captures a screen, window, or tab that the user picks. */
@@ -45,6 +50,7 @@ export class Screen {
 	readonly out: Readonlys<ScreenOutput> = readonlys({
 		state: this.#state.state,
 		source: this.#state.source,
+		error: this.#state.error,
 	});
 
 	#signals = new Effect();

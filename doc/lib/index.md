@@ -11,12 +11,12 @@ Two primary implementations (Rust and TypeScript) plus six native bindings wrapp
 | --- | --- | --- |
 | <img class="language-icon" src="/icons/languages/rust.svg" alt="" /> [Rust](/lib/rs/) | `moq-net`, `hang`, and friends on crates.io | Servers, CLIs, native apps, hardware codecs, custom gateways. |
 | <img class="language-icon" src="/icons/languages/typescript.svg" alt="" /> [TypeScript](/lib/js/) | `@moq/*` on npm | Browsers (WebTransport + WebCodecs) and Node/Bun/Deno. |
+| <img class="language-icon" src="/icons/languages/python.svg" alt="" /> [Python](/lib/py/) | `moq-rs` on PyPI | Scripts, ML pipelines, voice/video AI agents. |
+| [C++](/lib/cpp/) | `moq-cpp` via CMake or pkg-config | C++17/20 apps, game engines, plugins (no exceptions/RTTI required). |
+| <img class="language-icon" src="/icons/languages/c.svg" alt="" /> [C](/lib/c/) | `moq-c` (`c/moq`) and `libmoq` (0.22 maintenance) | Plain-C API for C and other FFIs (C++ should use `moq-cpp`). |
 | <img class="language-icon" src="/icons/languages/swift.svg" alt="" /> [Swift](/lib/swift/) | `Moq` via SwiftPM | iOS 16+, iPadOS, macOS 12.3+ (maintenance-only: bug fixes and compile compatibility). |
 | <img class="language-icon" src="/icons/languages/kotlin.svg" alt="" /> [Kotlin](/lib/kt/) | `dev.moq:moq` on maven.moq.dev | Android 8.0+ and desktop JVM (maintenance-only: bug fixes and compile compatibility). |
-| <img class="language-icon" src="/icons/languages/python.svg" alt="" /> [Python](/lib/py/) | `moq-rs` on PyPI | Scripts, ML pipelines, voice/video AI agents. |
 | <img class="language-icon" src="/icons/languages/go.svg" alt="" /> [Go](/lib/go/) | `moq.dev/moq` | Go services and tooling (maintenance-only: bug fixes and compile compatibility). |
-| [C++](/lib/cpp/) | `moq-cpp` via CMake or pkg-config | C++17/20 apps, game engines, plugins (no exceptions/RTTI required). |
-| <img class="language-icon" src="/icons/languages/c.svg" alt="" /> [C](/lib/c/) | `libmoq` | Plain-C ABI for C and other FFIs (C++ should use `moq-cpp`). |
 
 ## Choose the layer
 
@@ -35,12 +35,12 @@ See [Examples](/setup/examples) for runnable code and [Layers](/lib/layers) for 
 
 ## What every binding can do
 
-Python, C++, Swift, Kotlin, and Go wrap the same Rust core (`moq-ffi` via UniFFI), and `libmoq` exposes the same core over C. Python and C++ are actively developed alongside Rust and TypeScript; Go, Swift, and Kotlin are frozen to bug fixes and compile compatibility, and `libmoq` is maintenance-only on 0.22 until generated `moq-c` replaces it. Active bindings share one feature set and behavior:
+Python, C++, generated C (`moq-c`), Swift, Kotlin, and Go wrap the same Rust core (`moq-ffi` via UniFFI), while `libmoq` exposes the older hand-written C ABI. Python, C++, and generated `moq-c` are actively developed alongside Rust and TypeScript; Go, Swift, Kotlin, and `libmoq` are maintenance-only (bug fixes and compile compatibility). Active bindings share one feature set and behavior:
 
 - **Connect or serve**: dial relays with TLS/mTLS options and JWT tokens (`tokens` array rather than `?jwt=` in the URL), or accept incoming sessions with path-based admission.
 - **Automatic reconnect**: fails fast if the very first dial is refused (e.g., bad URL or auth) unless the relay is out of capacity (`TOO_MANY_REQUESTS`), then reconnects with backoff after any established session drops. In a browser, `@moq/net` also tries a failed first dial once more each time the page comes back online or into view, or when you call `Connection.retry()`.
 - **Discovery & on-demand routing**: list broadcasts by prefix (`announced`), follow publisher restarts (`follow`), request one stream (`request`), announce routes (`route`), or serve paths lazily (`claim`).
-- **Media & codecs**: publish/subscribe encoded media (catalog populated automatically from bitstreams), import container streams (`fmp4`, etc.), or pass raw pixels/PCM to built-in hardware codecs (VideoToolbox, Media Foundation, MediaCodec, NVENC/NVDEC, VAAPI, V4L2) with OpenH264 software fallback.
+- **Media & codecs**: publish/subscribe encoded media (catalog populated automatically from bitstreams), import container streams (`fmp4`, etc.), or pass raw pixels/PCM to built-in hardware codecs (VideoToolbox, Media Foundation, MediaCodec, NVENC/NVDEC, VAAPI, V4L2) with software H.264 fallback (OpenH264 encode, kodecs-h264 decode).
 - **Adaptive bitrate & simulcast**: track send-rate estimates, chain simulcast video rungs via `lower`, and divide receive-rate estimates across watched broadcasts via `viewers()`.
 - **Raw tracks, datagrams, and JSON**: stream tracks with per-subscriber priority/delay, unreliable datagram tracks, per-group DEFLATE compression, group fetch by start, and JSON snapshots/streams/windows.
 - **In-band auth & renewal (`moq-lite-07`)**: watch the relay's approved grant (`grants()`) and renew/swap tokens on a live session without reconnecting (`tokens()` / `credential()`).

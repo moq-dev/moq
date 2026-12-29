@@ -4,8 +4,9 @@
  * This file is the schema, not a description of one. The page emits {@link Sample}s, `analyze.ts`
  * reduces them to a {@link Summary}, and `grade.ts` reads that against `budgets.json`. {@link METRICS}
  * says for every graded number what it counts, which clock it sits on, and how a series became one
- * value. `moq play --metrics` writes the same {@link Sample}s natively, and any other lane that emits
- * the same {@link Summary} is comparable to this one by construction.
+ * value. `moq play --metrics` writes the same {@link Sample}s natively inside the shared metrics
+ * envelope, and any other lane that emits the same {@link Summary} is comparable to this one by
+ * construction.
  *
  * Conventions, stated once for everything below:
  *
@@ -537,11 +538,37 @@ export type Utterance = {
 	timestamp: Ms;
 };
 
+/** The versioned envelope shared by every `moq --metrics` NDJSON line. */
+type MetricsSchema = {
+	version: 1;
+	command: "play" | "import" | "export";
+	session: {
+		startedMs: Ms;
+		finishedMs?: Ms;
+		status?: "ok" | "error" | "aborted";
+	};
+	/** The negotiated transport, when this process dialed a relay. */
+	transport?: {
+		kind: string;
+		version?: string;
+		peerImplementation?: string;
+	};
+	/** Command-specific media metadata, present on playback summaries. */
+	media?: Record<string, unknown>;
+};
+
+/** A command-specific metrics payload carried by the shared envelope. */
+type MetricsRecord<T> = {
+	schema: MetricsSchema;
+	type: string;
+} & T;
+
 /**
  * One probe sample: what the player could read at that instant, plus what the tap reported since.
  *
  * The browser probe writes these from the page; `moq play --metrics` writes them natively, from its
- * device callback, with the equivalents noted below and every field it cannot read left out.
+ * device callback, inside a {@link MetricsRecord} with the equivalents noted below and every field
+ * it cannot read left out.
  */
 export type Sample = {
 	/** `performance.now()`: the `viewer` clock. Natively, the process's monotonic clock. */
@@ -630,6 +657,22 @@ export type Sample = {
 	/** Native only: utterances resumed since the previous sample. */
 	utterances?: Utterance[];
 };
+
+/** Read native metrics while also accepting the browser probe's unwrapped samples. */
+export function readSamples(text: string): Sample[] {
+	return text
+		.split("\n")
+		.filter((line) => line.trim() !== "")
+		.flatMap((line) => {
+			const value = JSON.parse(line) as MetricsRecord<Sample> | Sample;
+			if (typeof value === "object" && value !== null && "schema" in value && "type" in value) {
+				if (value.type !== "sample") return [];
+				const { schema: _schema, type: _type, ...sample } = value;
+				return [sample as Sample];
+			}
+			return [value as Sample];
+		});
+}
 
 /** What the page, or the native driver, reports once the session is up. */
 export type Environment = {

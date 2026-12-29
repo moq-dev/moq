@@ -40,34 +40,36 @@ fn only_an_unavailable_family_changes_the_default_client_bind() {
 	}
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 fn sim_server(
 	network: &driver::sim::Network,
 	addr: net::SocketAddr,
-	pre_handshake: Option<listen::PreHandshake>,
+	pre_handshake: Option<crate::server::PreHandshake>,
 ) -> Server {
-	sim_server_with(network, addr, pre_handshake, crate::tls::generated())
+	sim_server_with(network, addr, pre_handshake, crate::tls::serve())
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 fn sim_server_with(
 	network: &driver::sim::Network,
 	addr: net::SocketAddr,
-	pre_handshake: Option<listen::PreHandshake>,
-	tls: crate::tls::Listen,
+	pre_handshake: Option<crate::server::PreHandshake>,
+	tls: crate::tls::Serve,
 ) -> Server {
 	let config = listen::Config {
 		bind: Some(listen::Bind::Addr(addr)),
-		tls,
-		pre_handshake,
 		..Default::default()
 	};
-	let tls = config.tls.load().unwrap();
 	Server::new(Options {
 		config,
+		routing: Default::default(),
+		relay: crate::server::Relay {
+			pre_handshake,
+			..Default::default()
+		},
 		quic: crate::quic::Config::default().resolve(),
 		alpns: moq_net::Versions::default().alpns(),
-		member: None,
+		socket: None,
 		tls,
 		demux: Default::default(),
 		sim: Some(network.host(addr.ip())),
@@ -75,22 +77,26 @@ fn sim_server_with(
 	.expect("sim server init")
 }
 
-#[cfg(feature = "test-support")]
+/// A dialer pinning the certificates a server reports.
+fn pinning(fingerprints: Vec<String>) -> crate::tls::Connect {
+	crate::tls::trusting(crate::tls::Trust::fingerprints(fingerprints).unwrap())
+}
+
+#[cfg(feature = "_test")]
 fn sim_client(
 	network: &driver::sim::Network,
 	bind: net::SocketAddr,
 	fingerprints: Vec<String>,
 ) -> (Client, rustls::ClientConfig) {
-	let mut tls_config = crate::tls::Connect::default();
-	tls_config.fingerprint = fingerprints;
+	let policy = pinning(fingerprints);
 	let config = connect::Config {
 		bind: Some(bind),
-		tls: tls_config,
 		..Default::default()
 	};
-	let tls = config.tls.build().expect("tls config");
+	let tls = policy.build().expect("tls config");
 	let client = Client::simulated(
 		&config,
+		&policy,
 		&crate::quic::Config::default(),
 		tls.crypto_provider().clone(),
 		network.host(bind.ip()),
@@ -99,7 +105,7 @@ fn sim_client(
 	(client, tls)
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
 	const LATENCY: Duration = Duration::from_millis(50);
@@ -115,7 +121,7 @@ fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
 		let protected = sim_server(
 			&network,
 			protected_addr,
-			Some(listen::PreHandshake {
+			Some(crate::server::PreHandshake {
 				max_per_source: std::num::NonZeroUsize::new(1).unwrap(),
 			}),
 		);
@@ -133,8 +139,7 @@ fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
 		let alpns = moq_net::Versions::default().alpns();
 		let offered: Vec<Vec<u8>> = alpns.iter().map(|a| a.as_bytes().to_vec()).collect();
 
-		let mut protected_tls = crate::tls::Connect::default();
-		protected_tls.fingerprint = protected.certificates().fingerprints();
+		let protected_tls = pinning(protected.certificates().fingerprints());
 		let mut protected_rustls = protected_tls.build().expect("protected tls");
 		protected_rustls.alpn_protocols = offered.clone();
 		let protected_cfg = driver::client::Config::new(Arc::new(protected_rustls));
@@ -164,8 +169,7 @@ fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
 		let unvalidated_elapsed = kio::clock::Instant::now() - start;
 
 		// 2. The public listener does not require Retry, so a fresh source completes one RTT sooner.
-		let mut public_tls = crate::tls::Connect::default();
-		public_tls.fingerprint = public.certificates().fingerprints();
+		let public_tls = pinning(public.certificates().fingerprints());
 		let mut public_rustls = public_tls.build().expect("public tls");
 		public_rustls.alpn_protocols = offered;
 		let public_cfg = driver::client::Config::new(Arc::new(public_rustls));
@@ -229,7 +233,7 @@ fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
 	});
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials_or_public_listener() {
 	kio::clock::sim::run(async {
@@ -243,7 +247,7 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 		let protected = sim_server(
 			&network,
 			protected_addr,
-			Some(listen::PreHandshake {
+			Some(crate::server::PreHandshake {
 				max_per_source: std::num::NonZeroUsize::new(1).unwrap(),
 			}),
 		);
@@ -424,7 +428,7 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 /// Dial `server` from `source` in the background, over a path with `latency` each way.
 ///
 /// Resolves to how long the handshake took, once it completes.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 fn sim_dial(
 	network: &driver::sim::Network,
 	server: &Server,
@@ -450,7 +454,7 @@ fn sim_dial(
 
 /// Unproven peers fill only their own budget: past it a client pays a Retry and lands in the
 /// validated one, which is bounded too.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn public_backlog_sends_retry_only_once_full() {
 	const LATENCY: Duration = Duration::from_millis(50);
@@ -524,7 +528,7 @@ fn public_backlog_sends_retry_only_once_full() {
 }
 
 /// A flood of attempts over the bound yields to the rest of the accept loop before it is drained.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn rejected_attempts_yield_to_the_accept_loop() {
 	use futures_util::FutureExt;
@@ -534,8 +538,7 @@ fn rejected_attempts_yield_to_the_accept_loop() {
 		let mut server = sim_server(&network, "10.0.0.1:443".parse().unwrap(), None);
 		server.set_backlog(0);
 
-		let mut tls = crate::tls::Connect::default();
-		tls.fingerprint = server.certificates().fingerprints();
+		let tls = pinning(server.certificates().fingerprints());
 		let config = driver::client::Config::new(Arc::new(tls.build().expect("tls config")));
 		let client = network
 			.endpoint("10.0.0.2:1000".parse().unwrap(), driver::endpoint::Config::default())
@@ -570,6 +573,7 @@ async fn pinned_ipv6_connection_with_host_override() {
 
 /// The certificate fetch goes out without a process-default crypto provider installed,
 /// even when reqwest is built with rustls but no provider.
+#[cfg(feature = "http-cert")]
 #[tokio::test]
 async fn http_dial_needs_no_installed_provider() {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -589,9 +593,15 @@ async fn http_dial_needs_no_installed_provider() {
 		bind: Some("127.0.0.1:0".parse().unwrap()),
 		..Default::default()
 	};
-	let tls = config.tls.build().expect("tls config");
-	let client =
-		Client::new(&config, &crate::quic::Config::default(), tls.crypto_provider().clone()).expect("client init");
+	let policy = crate::tls::Connect::default();
+	let tls = policy.build().expect("tls config");
+	let client = Client::new(
+		&config,
+		&policy,
+		&crate::quic::Config::default(),
+		tls.crypto_provider().clone(),
+	)
+	.expect("client init");
 	let url: Url = format!("http://127.0.0.1:{port}/").parse().unwrap();
 	let alpns = moq_net::Versions::default().alpns();
 	let result = kio::clock::timeout(
@@ -614,6 +624,35 @@ async fn http_dial_needs_no_installed_provider() {
 	);
 }
 
+/// A default-off build fails before dialing when HTTP certificate bootstrap is requested.
+#[cfg(not(feature = "http-cert"))]
+#[tokio::test]
+async fn http_dial_reports_disabled_http_cert() {
+	let config = connect::Config {
+		bind: Some("127.0.0.1:0".parse().unwrap()),
+		..Default::default()
+	};
+	let policy = crate::tls::Connect::default();
+	let tls = policy.build().expect("tls config");
+	let client = Client::new(
+		&config,
+		&policy,
+		&crate::quic::Config::default(),
+		tls.crypto_provider().clone(),
+	)
+	.expect("client init");
+	let url: Url = "http://127.0.0.1:1/".parse().unwrap();
+	let alpns = moq_net::Versions::default().alpns();
+	let error = match client.connect(&tls, url.into(), &alpns, None, Default::default()).await {
+		Err(error) => error,
+		Ok(_) => panic!("disabled HTTP certificate bootstrap must fail"),
+	};
+	assert!(
+		matches!(&error, Error::FetchFingerprint(message) if message.contains("http-cert") && message.contains("disabled")),
+		"{error}"
+	);
+}
+
 #[test]
 fn fingerprint_fetch_error_explains_http_bootstrap() {
 	let error = Error::FetchFingerprint("connection refused".into());
@@ -624,6 +663,7 @@ fn fingerprint_fetch_error_explains_http_bootstrap() {
 }
 
 /// Serve `reply` to one request, and return the URL to fetch it from.
+#[cfg(feature = "http-cert")]
 async fn serve_once(host: &str, reply: Vec<u8>) -> Url {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -640,6 +680,7 @@ async fn serve_once(host: &str, reply: Vec<u8>) -> Url {
 	format!("http://{host}:{port}/certificate.sha256").parse().unwrap()
 }
 
+#[cfg(feature = "http-cert")]
 fn http_reply(status: &str, headers: &str, body: &str) -> Vec<u8> {
 	format!(
 		"HTTP/1.1 {status}\r\n{headers}content-length: {}\r\n\r\n{body}",
@@ -649,6 +690,7 @@ fn http_reply(status: &str, headers: &str, body: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+#[cfg(feature = "http-cert")]
 async fn fingerprint_fetch_reads_at_most_a_fingerprint() {
 	crate::crypto::install_default();
 	let hex = "ab".repeat(32);
@@ -680,6 +722,7 @@ async fn fingerprint_fetch_reads_at_most_a_fingerprint() {
 }
 
 #[tokio::test]
+#[cfg(feature = "http-cert")]
 async fn fingerprint_fetch_refuses_redirects() {
 	crate::crypto::install_default();
 	let hex = "ab".repeat(32);
@@ -698,6 +741,7 @@ async fn fingerprint_fetch_refuses_redirects() {
 
 /// The pin comes from the host being dialed, not from whatever `HTTP_PROXY` names.
 #[test]
+#[cfg(feature = "http-cert")]
 fn fingerprint_fetch_skips_proxies() {
 	// Port 0 never accepts, so a proxied fetch fails.
 	let env = test_env::Env::without(&["NO_PROXY", "no_proxy", "REQUEST_METHOD"])
@@ -729,18 +773,19 @@ async fn one_port_serves_quic_and_webrtc() {
 	let quic = crate::quic::Config::default();
 	let config = listen::Config {
 		bind: Some("[::]:0".parse().unwrap()),
-		tls: crate::tls::generated(),
 		..Default::default()
 	};
-	let tls = config.tls.load().unwrap();
+	let tls = crate::tls::serve();
 	let server = Server::new(Options {
 		config,
+		routing: Default::default(),
+		relay: Default::default(),
 		quic: quic.resolve(),
 		alpns: moq_net::Versions::default().alpns(),
-		member: None,
+		socket: None,
 		tls,
 		demux,
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		sim: None,
 	})
 	.expect("server init");
@@ -762,15 +807,13 @@ async fn one_port_serves_quic_and_webrtc() {
 		peer.send(datagram).await.unwrap();
 	}
 
-	let mut tls_config = crate::tls::Connect::default();
-	tls_config.fingerprint = server.certificates().fingerprints();
+	let policy = pinning(server.certificates().fingerprints());
 	let config = connect::Config {
 		bind: Some("127.0.0.1:0".parse().unwrap()),
-		tls: tls_config,
 		..Default::default()
 	};
-	let tls = config.tls.build().expect("tls config");
-	let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
+	let tls = policy.build().expect("tls config");
+	let client = Client::new(&config, &policy, &quic, tls.crypto_provider().clone()).expect("client init");
 	let url: Url = format!("moqt://localhost:{port}/test").parse().unwrap();
 	let alpns = moq_net::Versions::default().alpns();
 	let dial = client.connect(&tls, url.into(), &alpns, None, Default::default());
@@ -785,15 +828,9 @@ async fn one_port_serves_quic_and_webrtc() {
 			assert_eq!(datagram.remote, peer.local_addr().unwrap());
 			received.push(datagram.data.to_vec());
 		}
-		feed.send(&kuic_sock::udp::Transmit {
-			destination: peer.local_addr().unwrap(),
-			ecn: None,
-			contents: b"reply",
-			segment_size: None,
-			src_ip: None,
-		})
-		.await
-		.unwrap();
+		feed.send(&kuic_sock::udp::Transmit::new(peer.local_addr().unwrap(), b"reply"))
+			.await
+			.unwrap();
 		let mut buf = [0; 16];
 		let (len, from) = peer.recv_from(&mut buf).await.unwrap();
 		(received, buf[..len].to_vec(), from.port())
@@ -821,36 +858,36 @@ async fn pinned_connection(bind: &str, host_name: Option<&str>) {
 	let quic = crate::quic::Config::default();
 	let config = listen::Config {
 		bind: Some(bind.parse().unwrap()),
-		tls: crate::tls::generated(),
-		pre_handshake: Some(listen::PreHandshake {
-			max_per_source: std::num::NonZeroUsize::new(4).unwrap(),
-		}),
 		..Default::default()
 	};
-	let tls = config.tls.load().unwrap();
+	let tls = crate::tls::serve();
 	let server = Server::new(Options {
 		config,
+		routing: Default::default(),
+		relay: crate::server::Relay {
+			pre_handshake: Some(crate::server::PreHandshake {
+				max_per_source: std::num::NonZeroUsize::new(4).unwrap(),
+			}),
+			..Default::default()
+		},
 		quic: quic.resolve(),
 		alpns: moq_net::Versions::default().alpns(),
-		member: None,
+		socket: None,
 		tls,
 		demux: Default::default(),
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		sim: None,
 	})
 	.expect("server init");
 	let addr = server.local_addr();
-	let mut tls_config = crate::tls::Connect::default();
-	tls_config.fingerprint = server.certificates().fingerprints();
-	assert!(!tls_config.fingerprint.is_empty());
-	tls_config.host_name = host_name.map(str::to_owned);
+	let mut policy = pinning(server.certificates().fingerprints());
+	policy.host_name = host_name.map(str::to_owned);
 	let config = connect::Config {
 		bind: Some(bind.parse().unwrap()),
-		tls: tls_config,
 		..Default::default()
 	};
-	let tls = config.tls.build().expect("tls config");
-	let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
+	let tls = policy.build().expect("tls config");
+	let client = Client::new(&config, &policy, &quic, tls.crypto_provider().clone()).expect("client init");
 	let url: Url = format!("moqt://{addr}/.cluster/test").parse().unwrap();
 	let alpns = moq_net::Versions::default().alpns();
 	let dial = client.connect(&tls, url.into(), &alpns, None, Default::default());
@@ -919,6 +956,10 @@ fn each_algorithm_builds_its_controller() {
 	let unlimited = build(CongestionControl::Unlimited);
 	assert_eq!(unlimited.window(), u64::MAX);
 	assert!(!unlimited.probes());
+
+	for key in ["kbr", "bbr", "cubic", "unlimited"] {
+		assert_eq!(build(key.parse().unwrap()).name(), key);
+	}
 }
 
 /// What each end of a live loopback connection reports of its congestion controller.
@@ -947,19 +988,20 @@ impl Controller {
 async fn live(quic: crate::quic::Config) -> Live {
 	let server_config = listen::Config {
 		bind: Some("127.0.0.1:0".parse().unwrap()),
-		tls: crate::tls::generated(),
 		..Default::default()
 	};
 
-	let tls = server_config.tls.load().unwrap();
+	let tls = crate::tls::serve();
 	let server = Server::new(Options {
 		config: server_config,
+		routing: Default::default(),
+		relay: Default::default(),
 		quic: quic.resolve(),
 		alpns: moq_net::Versions::default().alpns(),
-		member: None,
+		socket: None,
 		tls,
 		demux: Default::default(),
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		sim: None,
 	})
 	.expect("server init");
@@ -971,18 +1013,14 @@ async fn live(quic: crate::quic::Config) -> Live {
 		Controller::of(&conn)
 	}));
 
-	// tls::Connect has a private field, so it can't be built with a struct literal.
-	let mut tls_config = crate::tls::Connect::default();
-	tls_config.insecure = Some(true);
-
+	let policy = crate::tls::trusting(crate::tls::Trust::Insecure);
 	let client_config = connect::Config {
 		bind: Some("127.0.0.1:0".parse().unwrap()),
-		tls: tls_config,
 		..Default::default()
 	};
 
-	let tls = client_config.tls.build().expect("tls config");
-	let client = Client::new(&client_config, &quic, tls.crypto_provider().clone()).expect("client init");
+	let tls = policy.build().expect("tls config");
+	let client = Client::new(&client_config, &policy, &quic, tls.crypto_provider().clone()).expect("client init");
 	// Dial the loopback IP directly so the system resolver is never involved.
 	let url: Url = format!("moqt://127.0.0.1:{}", addr.port()).parse().unwrap();
 
@@ -1119,7 +1157,7 @@ fn peers_file_is_shared_and_refused_whole() {
 
 /// The certificate reported is the one the client was served, though it asks for its session only
 /// after the server moved on to another.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn a_reload_before_the_request_keeps_the_certificate_served() {
 	kio::clock::sim::run(async {
@@ -1140,11 +1178,9 @@ fn a_reload_before_the_request_keeps_the_certificate_served() {
 
 		let network = driver::sim::Network::new(1);
 		let (server, addr) = ("10.0.0.1:443".parse().unwrap(), "10.0.0.2:4433".parse().unwrap());
-		let listening = sim_server_with(&network, server, None, listen);
+		let listening = sim_server_with(&network, server, None, listen.load().unwrap());
 
-		let mut tls = crate::tls::Connect::default();
-		tls.insecure = Some(true);
-		let mut tls = tls.build().unwrap();
+		let mut tls = crate::tls::trusting(crate::tls::Trust::Insecure).build().unwrap();
 		tls.alpn_protocols = vec![web::ALPN.into()];
 		let endpoint = network.endpoint(addr, Default::default()).unwrap();
 		let dialing = endpoint
@@ -1173,10 +1209,16 @@ fn a_reload_before_the_request_keeps_the_certificate_served() {
 async fn an_ipv4_fallback_survives_fresh_ports_and_rebinds() {
 	kio::clock::host_time();
 	let config = connect::Config::default();
-	let mut client = Client::udp(&config, &Default::default(), crate::crypto::provider(), || {
-		let addr = "0.0.0.0:0".parse().unwrap();
-		Ok((addr, crate::bind::udp(crate::bind::Udp::new(addr))?))
-	})
+	let mut client = Client::udp(
+		&config,
+		&Default::default(),
+		&Default::default(),
+		crate::crypto::provider(),
+		|| {
+			let addr = "0.0.0.0:0".parse().unwrap();
+			Ok((addr, crate::bind::udp(crate::bind::Udp::new(addr))?))
+		},
+	)
 	.unwrap();
 	let mut previous = client.quic.local_addr();
 	assert!(previous.is_ipv4());
@@ -1205,13 +1247,25 @@ async fn explicit_binds_never_choose_another_family() {
 		bind: Some("[::]:0".parse().unwrap()),
 		..Default::default()
 	};
-	let client = Client::udp(&config, &Default::default(), crate::crypto::provider(), || {
-		panic!("an explicit wildcard tried the default bind")
-	})
+	let client = Client::udp(
+		&config,
+		&Default::default(),
+		&Default::default(),
+		crate::crypto::provider(),
+		|| panic!("an explicit wildcard tried the default bind"),
+	)
 	.unwrap();
 	assert!(client.quic.local_addr().is_ipv6());
 	config.bind = Some(client.quic.local_addr());
-	assert!(Client::new(&config, &Default::default(), crate::crypto::provider()).is_err());
+	assert!(
+		Client::new(
+			&config,
+			&Default::default(),
+			&Default::default(),
+			crate::crypto::provider()
+		)
+		.is_err()
+	);
 	client.close().await;
 }
 
@@ -1239,12 +1293,13 @@ fn a_rebind_keeps_the_address_family() {
 
 /// A client whose socket failed with its network still moves: its next redial leaves from the new
 /// address, which only an ephemeral bind makes.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn a_rebind_without_a_live_endpoint_moves_the_next_redial() {
 	kio::clock::sim::run(async {
 		let network = driver::sim::Network::new(0);
-		let (mut client, _tls) = sim_client(&network, "10.0.0.2:0".parse().unwrap(), Vec::new());
+		// Nothing is dialed, so the pin matches no server.
+		let (mut client, _tls) = sim_client(&network, "10.0.0.2:0".parse().unwrap(), vec!["00".repeat(32)]);
 		drop(client.quic.close(driver::VarInt::from_u32(0), "lost"));
 
 		let fixed = client.rebind("10.0.0.9:4433".parse().unwrap());

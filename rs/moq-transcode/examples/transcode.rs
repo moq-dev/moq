@@ -3,7 +3,7 @@
 //
 // Publish something first (e.g. `moq import capture` from moq-cli), then:
 //
-//     cargo run -p moq-transcode --example transcode -- \
+//     cargo run -p moq-transcode --features openh264,nvidia,vaapi,v4l2 --example transcode -- \
 //         --url http://localhost:4443/anon --source my-broadcast
 //
 // When the derivative is nested beneath the source, its catalog references the

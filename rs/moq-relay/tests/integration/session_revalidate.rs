@@ -200,7 +200,7 @@ impl Fixture {
 		let stats = cluster.stats.clone();
 		let (url, handle) = if websocket {
 			let mut web_config = web::Config::default();
-			web_config.ws = true;
+			web_config.ws = Some(true);
 			web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
 			let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
 				.with_sessions(sessions.clone())

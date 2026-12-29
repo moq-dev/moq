@@ -10,7 +10,7 @@ A crate with a private feature needs a command of its own, since Cargo unifies f
 packages one command selects. Selecting only crates that leave each other's private features off is
 not enough: their public ones pull more crates into a shared dependency, whose blanket impls
 then show on every type. Cargo locks a target directory for a whole build, so each lane has one,
-kept under LANES_DIR for the next run.
+under LANES_DIR. The supervisor keeps these for the re-export checks, then discards them locally.
 
 The job with the most crates below it starts first. A job compiles everything below its own crates,
 so those are the long ones, and the last to start sets when the run ends. None waits for the crates
@@ -32,6 +32,28 @@ from pathlib import Path
 # Each lane keeps its own copy of the dependencies (about 1.2 GB), so a small host gets one, as a
 # hosted runner has little disk. API_DIFF_LANES overrides the count.
 CPUS_PER_LANE = 4
+
+
+def worker_budget(cpus):
+    value = os.environ.get("QUEST_WORKERS")
+    if value:
+        budget = int(value)
+        if budget < 1:
+            raise ValueError("QUEST_WORKERS must be a positive integer")
+        return budget
+    if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("CHECK_DEDICATED_HOST") == "1":
+        return cpus
+    return min(cpus, 8)
+
+
+def cargo_jobs(default):
+    value = os.environ.get("CARGO_BUILD_JOBS")
+    if value:
+        jobs = int(value)
+        if jobs < 1:
+            raise ValueError("CARGO_BUILD_JOBS must be a positive integer")
+        return jobs
+    return default
 
 
 def longest_first(jobs, packages):
@@ -58,10 +80,19 @@ def main():
     packages = json.loads(Path(sys.argv[2]).read_text())["packages"]
     jobs = longest_first([line.split("\t") for line in sys.stdin.read().splitlines()], packages)
     cpus = os.cpu_count() or 1
-    limit = int(os.environ.get("API_DIFF_LANES") or cpus // CPUS_PER_LANE)
+    budget = worker_budget(cpus)
+    requested = os.environ.get("API_DIFF_LANES")
+    if requested:
+        limit = int(requested)
+        if limit < 1:
+            raise ValueError("API_DIFF_LANES must be a positive integer")
+    else:
+        limit = max(1, budget // CPUS_PER_LANE)
+    cargo_budget = cargo_jobs(budget)
+    limit = min(limit, budget, cargo_budget)
     count = max(1, min(limit, len(jobs)))
     # The lanes together start no more compilers than one Cargo would.
-    parallel = f"-j{max(1, cpus // count)}"
+    parallel = f"-j{max(1, cargo_budget // count)}"
     lanes = queue.SimpleQueue()
     for lane in range(count):
         lanes.put(root / str(lane))

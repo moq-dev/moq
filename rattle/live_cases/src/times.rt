@@ -1,0 +1,113 @@
+//! The times of a track, behind calls that safe Rust can make.
+
+use super::tail::{delay, nanos, settle};
+use kio::clock::Instant;
+use live_track::id::Id;
+use live_track::reader::{Cursor, Next, Reader};
+use live_track::ring::{End, Refused, TrackEnd};
+use live_track::timing::{Limits, Step, Timing};
+use std::time::Duration;
+use waiters::{Epoch, Seat};
+
+/// What a reader of a group's times does next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Time {
+    Frame { index: u64, delta: u64 },
+    End(End),
+    Skipped,
+    Evicted { first: Option<u64> },
+    Stale,
+    Pending,
+}
+
+#[derive(Drop)]
+pub struct Times {
+    timing: Timing,
+    tasks: Vec<u64>,
+}
+
+impl Times {
+    pub fn new(groups: u32, stamps: u32) -> Times {
+        Times { timing: Timing::new(Limits { groups, stamps }), tasks: Vec::new() }
+    }
+
+    pub fn woken(&mut self) -> Option<u64> {
+        self.tasks.pop()
+    }
+
+    pub fn open(&mut self, id: Id, first_frame: u64, now: u64) -> Result<(), Refused> {
+        let mut woken = Vec::new();
+        let result = self.timing.open(id, first_frame, Instant::from_nanos(now), &mut woken);
+        settle(woken, &mut self.tasks);
+        result
+    }
+
+    pub fn append(&mut self, key: u64, delta: u64) -> Result<(), Refused> {
+        let mut woken = Vec::new();
+        let result = self.timing.append(key, delta, &mut woken);
+        settle(woken, &mut self.tasks);
+        result
+    }
+
+    pub fn end(&mut self, key: u64, end: End) -> Result<(), Refused> {
+        let mut woken = Vec::new();
+        let result = self.timing.end(key, end, &mut woken);
+        settle(woken, &mut self.tasks);
+        result
+    }
+
+    pub fn skip(&mut self, id: Id, now: u64) -> Result<(), Refused> {
+        let mut woken = Vec::new();
+        let result = self.timing.skip(id, Instant::from_nanos(now), &mut woken);
+        settle(woken, &mut self.tasks);
+        result
+    }
+
+    pub fn finish(&mut self, end: TrackEnd) -> Result<(), Refused> {
+        let mut woken = Vec::new();
+        let result = self.timing.finish(end, &mut woken);
+        settle(woken, &mut self.tasks);
+        result
+    }
+
+    pub fn close(&mut self) {
+        let mut woken = Vec::new();
+        self.timing.close(&mut woken);
+        settle(woken, &mut self.tasks);
+    }
+
+    pub fn reader(from: u64, max_delay: Option<u64>) -> Reader {
+        Reader::new(from, delay(max_delay))
+    }
+
+    pub fn next_group(&self, reader: &mut Reader, now: u64) -> Next {
+        self.timing.next_group(reader, Instant::from_nanos(now))
+    }
+
+    pub fn next_frame(&self, cursor: &mut Cursor, now: u64, max_delay: Option<u64>) -> Time {
+        match self.timing.next_frame(cursor, Instant::from_nanos(now), delay(max_delay)) {
+            Step::Frame { index, delta } => Time::Frame { index, delta },
+            Step::End(end) => Time::End(end),
+            Step::Skipped => Time::Skipped,
+            Step::Evicted { first } => Time::Evicted { first },
+            Step::Stale => Time::Stale,
+            Step::Pending => Time::Pending,
+        }
+    }
+
+    pub fn stale_at(&self, key: u64, max_delay: u64) -> Option<u64> {
+        nanos(self.timing.stale_at(key, Duration::from_nanos(max_delay)))
+    }
+
+    pub fn sit(&mut self) -> Seat {
+        self.timing.waiters().sit()
+    }
+
+    pub fn epoch(&mut self) -> Epoch {
+        self.timing.waiters().epoch()
+    }
+
+    pub fn park(&mut self, seat: &Seat, epoch: Epoch, task: u64) -> bool {
+        self.timing.waiters().park(seat, epoch, task)
+    }
+}

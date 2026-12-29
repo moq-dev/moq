@@ -5,7 +5,8 @@ import { afterDial } from "../../net/src/connection/goaway.ts";
 import { SessionCode, SessionError } from "../../net/src/error.ts";
 import { choose as audio } from "./audio/selection.ts";
 import { audioStalled, hasTail, status, videoBuffering, videoEnabled } from "./flow.ts";
-import { indicators } from "./ui/indicators.ts";
+import { playerState } from "./state.ts";
+import { isWaiting } from "./ui/status.ts";
 import { enabledRenditions, choose as video } from "./video/selection.ts";
 
 type Media = "waiting" | "playing" | "stalled" | "ended";
@@ -107,38 +108,26 @@ test("discovery, catalog updates and independently draining audio and video", ()
 			const audioDry = audioStalled(s.audio !== "playing", () => s.audio === "ended");
 			if ((s.video === "ended" && videoDry) || (s.audio === "ended" && audioDry))
 				throw new Error("finished track buffering");
-			const {
-				badge,
-				buffering: spinning,
-				offline,
-				refused,
-				unsupported,
-			} = indicators({
-				url,
-				connection: net,
-				broadcast: state,
+			const shown = playerState({
+				enabled: true,
 				paused: s.paused,
-				videoStalled: videoDry,
-				audioStalled: !s.muted && audioDry,
+				live: true,
+				connection: { url, status: net, error: s.net === "refused" ? relay : undefined, stopped: false },
+				broadcast: {
+					status: state,
+					active: s.catalog !== "absent",
+					error: state === "error" ? broadcast : undefined,
+				},
+				stalled: videoDry || (!s.muted && audioDry) ? {} : undefined,
 				audioBlocked: false,
-				connectionError: s.net === "refused" ? relay : undefined,
-				broadcastError: state === "error" ? broadcast : undefined,
 			});
-			const overlay = offline || refused || unsupported;
-			const connectionShown = badge?.variant === "connecting" || badge?.text === "Disconnected";
-			if (
-				!s.paused &&
-				s.visible &&
-				s.video !== "playing" &&
-				s.video !== "ended" &&
-				!spinning &&
-				!overlay &&
-				!connectionShown
-			)
+			const spinning = isWaiting(shown);
+			const offline = shown.kind === "offline";
+			const refused = shown.kind === "failed" && shown.source === "connection";
+			if (!s.paused && s.visible && s.video !== "playing" && s.video !== "ended" && shown.kind === "playing")
 				throw new Error("NeverFrozenSilently");
 			if (offline && (s.source === "live" || s.net !== "synced")) throw new Error("OfflineMeansOffline");
-			if (s.net === "refused" && (offline || refused !== "Could not connect"))
-				throw new Error("RefusalIsExplained");
+			if (s.net === "refused" && !refused) throw new Error("RefusalIsExplained");
 			if (
 				finished &&
 				s.catalog === "live" &&

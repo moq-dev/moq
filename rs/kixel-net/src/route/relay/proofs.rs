@@ -597,6 +597,7 @@ fn any_port() -> Port {
 		upstream: kani::any(),
 		local: false,
 		view_local: false,
+		reach: true,
 		role: Role::Endpoint,
 	}
 }

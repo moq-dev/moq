@@ -37,12 +37,6 @@ enum Endpoint {
 
 const TOKEN: &str = "canary-7f3e";
 
-fn bearer() -> crate::client::PublishOptions {
-	crate::client::PublishOptions::default()
-		.with_bearer_token(TOKEN)
-		.unwrap()
-}
-
 /// Every `Authorization` value in `headers`.
 fn authorization(headers: &axum::http::HeaderMap) -> Vec<&str> {
 	let values = headers.get_all(axum::http::header::AUTHORIZATION).iter();
@@ -92,7 +86,7 @@ async fn publish_refuses_to_redirect_a_bearer_to_another_origin() {
 	let address = serve(app).await;
 	for (path, hops) in [("/first", vec!["/first"]), ("/second", vec!["/second", "/first"])] {
 		let url = format!("http://user:pass@{address}{path}?jwt=query").parse().unwrap();
-		let push = publish_with(&origin, url, bearer()).await;
+		let push = publish_with(&origin, url, Some(TOKEN)).await;
 		let err = tokio::select! {
 			result = push => result.unwrap().unwrap_err(),
 			_ = foreign.accept() => panic!("dialed another origin from {path}"),
@@ -171,14 +165,11 @@ async fn publish_to(endpoint: Endpoint) {
 		);
 		url = format!("http://user:pass@{}/start?jwt=a%2Bb", serve(app).await);
 	}
-	let mut options = Default::default();
-	if matches!(endpoint, Endpoint::Bearer | Endpoint::BearerForeignLocation) {
-		options = bearer();
-	}
+	let token = matches!(endpoint, Endpoint::Bearer | Endpoint::BearerForeignLocation).then_some(TOKEN);
 	if matches!(endpoint, Endpoint::Bearer) {
 		url = format!("http://user:pass@{address}/start?jwt=a%2Bb");
 	}
-	let push = publish_with(&origin, url.parse().unwrap(), options).await;
+	let push = publish_with(&origin, url.parse().unwrap(), token).await;
 	let mut played = opus_output(&follow(&ingest, "live").await).await;
 	source.play(OPUS_PACKET, &mut played).await;
 	source.finish(NEW_PACKET);
@@ -256,7 +247,7 @@ async fn delete_without_close_notify_finishes_and_lingers() {
 	let stop = ingest.stop.clone();
 	let address = serve(server.publish_router(origin.clone(), ingest, None)).await;
 	let offer = crate::peer::absent(str0m::media::Direction::SendOnly);
-	let client = Client::new().unwrap();
+	let client = Client::new(Default::default()).unwrap();
 	let url = format!("http://{address}/live").parse().unwrap();
 	let response = client.exchange(&url, offer, None).await.unwrap();
 	let location = response

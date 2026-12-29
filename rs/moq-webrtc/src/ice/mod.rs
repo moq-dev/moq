@@ -24,7 +24,7 @@ mod sources;
 #[cfg(test)]
 pub(crate) use sources::MAX_CANDIDATES;
 mod wire;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub(crate) use wire::Receive;
 
 /// Keeps suppression from outliving its scope: tracing decides once whether anything wants a
@@ -45,11 +45,17 @@ pub(crate) fn poll_output(rtc: &mut str0m::Rtc, raw_packets: bool) -> Result<str
 	}
 }
 
-pub(crate) use agent::{Agent, Error, SocketError, canonical};
+#[cfg(any(feature = "client", feature = "_test"))]
+pub(crate) use agent::SocketError;
+pub(crate) use agent::{Agent, Error, canonical};
 pub(crate) use answer::Answer;
 #[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use answer::ffmpeg_reply;
-pub(crate) use wire::{INBOX, Inbound, Link, Packet, Pin, Sender, Socket, Transmit, reader};
+#[cfg(any(feature = "demux", feature = "_test"))]
+pub(crate) use wire::Transmit;
+#[cfg(any(feature = "client", feature = "_test"))]
+pub(crate) use wire::reader;
+pub(crate) use wire::{INBOX, Inbound, Link, Packet, Pin, Sender, Socket};
 
 #[derive(Default)]
 struct WarnLimit {

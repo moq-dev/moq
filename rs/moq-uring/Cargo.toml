@@ -72,7 +72,7 @@ moq-net = { path = "../moq-net" }
 # The socket-queue benchmark's rate-limited path.
 moq-shaper = { path = "../moq-shaper" }
 # The reference QUIC and WebTransport peers the interop tests and benches dial.
-moq-tokio = { path = "../moq-tokio", features = ["test-support"] }
+moq-tokio = { path = "../moq-tokio", features = ["_test"] }
 # Tests run workers on a manual clock.
 moq-uring = { path = ".", features = ["_manual"] }
 nix = { workspace = true, features = ["net", "socket", "uio"] }

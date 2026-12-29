@@ -1,3 +1,7 @@
+[![Documentation](https://docs.rs/moq-uring/badge.svg)](https://docs.rs/moq-uring)
+[![Crates.io](https://img.shields.io/crates/v/moq-uring.svg)](https://crates.io/crates/moq-uring)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
+
 # moq-uring
 
 Experimental Linux io\_uring support for the native MoQ stack: a
@@ -44,7 +48,7 @@ local (`!Send`) task set, and the UDP sockets bound through it.
   task to run it on the worker. Web mode maps stream and close codes through the
   HTTP/3 error space.
 - **qlog**: `quic::qlog::Sink` points a group of workers at a directory and
-  `quic::Transport::qlog` turns capture on. The pinned worker never writes to
+  `quic::transport::Config::qlog` turns capture on. The pinned worker never writes to
   the file: the QUIC stacks want a `Send + Sync` writer, which cannot hold the
   worker's `!Send` ring handle, so a trace is staged in memory and handed to
   one background thread for every worker sharing the sink.

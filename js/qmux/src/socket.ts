@@ -1,8 +1,8 @@
 import { Duration, sleep } from "@moq/clock";
 import type { SendSink } from "./scheduler.ts";
 
-/** The slice of the `WebSocket` API QMux relies on, satisfied by Node's `ws`.
- *  The platform `WebSocket` (browser, Deno, Bun) is accepted as itself. */
+/** The slice of the `WebSocket` API QMux relies on. The platform `WebSocket` (browser, Node, Deno,
+ *  Bun) and Node's `ws` both fit it without a cast. */
 export interface WebSocketLike {
 	/** How binary messages arrive; set to `arraybuffer`. */
 	binaryType: string;
@@ -16,35 +16,37 @@ export interface WebSocketLike {
 	readonly protocol: string;
 	/** The extensions the server selected. */
 	readonly extensions: string;
-	/** Queue a message to send. */
-	send(data: string | ArrayBufferLike | ArrayBufferView): void;
+	/** Queue a binary message to send. QMux sends nothing else, and never bytes over shared memory. */
+	send(data: Uint8Array<ArrayBuffer>): void;
 	/** Close the connection, with an optional code and reason. */
 	close(code?: number, reason?: string): void;
+	// Each handler is typed as a method, whose parameter TypeScript compares bivariantly: a platform
+	// `WebSocket` types it by its own event class, which `strictFunctionTypes` would otherwise refuse.
 	/** Called once the handshake completes. */
-	onopen: ((ev: unknown) => void) | null;
+	onopen: { handle(ev: unknown): void }["handle"] | null;
 	/** Called with each message received. */
 	onmessage:
-		| ((ev: {
-				/** The message payload. */
-				data: unknown;
-		  }) => void)
+		| {
+				handle(ev: {
+					/** The message payload. */
+					data: unknown;
+				}): void;
+		  }["handle"]
 		| null;
 	/** Called when the connection fails. */
-	onerror: ((ev: unknown) => void) | null;
+	onerror: { handle(ev: unknown): void }["handle"] | null;
 	/** Called once the connection closes. */
 	onclose:
-		| ((ev: {
-				/** The close code, if the peer sent one. */
-				code?: number;
-				/** The close reason, if the peer sent one. */
-				reason?: string;
-		  }) => void)
+		| {
+				handle(ev: {
+					/** The close code, if the peer sent one. */
+					code?: number;
+					/** The close reason, if the peer sent one. */
+					reason?: string;
+				}): void;
+		  }["handle"]
 		| null;
 }
-
-/** A socket a session can own. The platform `WebSocket` types its event handlers
- *  too precisely to fit {@link WebSocketLike}, so it is named on its own. */
-export type Socket = WebSocketLike | WebSocket;
 
 /** Keep the useful part of an implementation-specific WebSocket failure, passing each piece through `clean`. */
 function websocketErrorDetail(
@@ -142,7 +144,7 @@ function hiddenTimer(): Worker | null {
 }
 
 export class WebSocketSink implements SendSink {
-	readonly #ws: Socket;
+	readonly #ws: WebSocketLike;
 	#mark: number;
 	#error?: Error;
 	#waiting?: PromiseWithResolvers<void>;
@@ -150,7 +152,7 @@ export class WebSocketSink implements SendSink {
 	#worker?: Worker | null;
 	#tickPending = false;
 
-	constructor(ws: Socket, highWaterMark: number) {
+	constructor(ws: WebSocketLike, highWaterMark: number) {
 		this.#ws = ws;
 		this.#mark = highWaterMark;
 	}

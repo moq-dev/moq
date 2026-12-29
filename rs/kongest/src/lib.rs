@@ -32,10 +32,18 @@ pub use unlimited::Unlimited;
 
 /// Common interface for different congestion controllers
 pub trait Controller: Send + Sync {
+    /// The algorithm's name, for statistics and logging.
+    ///
+    /// A built-in controller's is its `[quic] congestion_control` key, such as `kbr` or `cubic`,
+    /// or its module's name for a `lab` candidate. It never changes over the controller's life.
+    fn name(&self) -> &'static str {
+        "custom"
+    }
+
     /// A packet counted in flight was just sent, and [`Delivery::on_sent`] stamped it `packet`.
     ///
     /// The transport stores the stamp with the packet and hands it back in [`Acked`] or [`Lost`].
-    /// A controller may write its own fields of it, such as GCC's probe cluster. A packet sent
+    /// A controller may write its public fields. A packet sent
     /// before the controller was built, or rebuilt, is never handed back.
     fn on_sent(&mut self, sent: Sent, packet: &mut Packet);
 
@@ -151,33 +159,31 @@ pub trait Controller: Send + Sync {
         false
     }
 
-    /// Whether each probe is a cluster the controller sizes and paces itself, so a transport
-    /// filling [`Metrics::probe_inflight`] sends at the controller's [`Controller::pace`]
-    /// rather than holding its duplicates to the session's probe target
+    /// The controller's own probe clusters, if it sizes and paces each probe itself, so a
+    /// transport filling [`Metrics::probe_inflight`] sends at the controller's
+    /// [`Controller::pace`] rather than holding its duplicates to the session's probe target
     ///
     /// A controller that probes by a gain on its estimate for as long as its cycle allows, as
     /// BBR3 does, leaves the target to bound what its probes cost. One that reads a probe at the
     /// rate it was sent, as GoogCC does, learns only that rate from a probe held below it, and
     /// bounds the cost by the cluster's size.
     #[cfg(feature = "lab")]
-    fn paces_probe(&self) -> bool {
-        false
+    fn probe_clusters(&mut self) -> Option<&mut dyn ProbeClusters> {
+        None
     }
-
-    /// The session's probe target, the rate in bytes per second the application wants to send,
-    /// or `None` for none
-    ///
-    /// The transport reports it to each controller it builds and whenever it changes. A
-    /// controller that sizes its own probes, as GoogCC does, may aim them at it.
-    #[cfg(feature = "lab")]
-    #[expect(
-        unused_variables,
-        reason = "a no-op default that keeps the parameter names for implementors"
-    )]
-    fn on_probe_target(&mut self, bytes_per_second: Option<std::num::NonZeroU64>) {}
 
     /// Duplicate the controller's state
     fn clone_box(&self) -> Box<dyn Controller>;
+}
+
+/// Probe clusters a controller sizes and paces itself, from [`Controller::probe_clusters`].
+#[cfg(feature = "lab")]
+pub trait ProbeClusters {
+    /// Aim the clusters at `bytes_per_second`, the rate the application wants to send, or `None`
+    /// for none
+    ///
+    /// The transport reports it to each controller it builds and whenever it changes.
+    fn set_target(&mut self, bytes_per_second: Option<std::num::NonZeroU64>);
 }
 
 /// A packet the transport just sent.
@@ -420,7 +426,7 @@ mod tests {
 
     fn factories() -> Vec<(&'static str, Arc<dyn Factory>)> {
         vec![
-            ("bbr3", Arc::new(bbr3::Config::default())),
+            ("bbr", Arc::new(bbr3::Config::default())),
             ("kbr", Arc::new(bbr3::Config::kbr())),
             ("cubic", Arc::new(cubic::Config::default())),
             #[cfg(feature = "lab")]
@@ -438,6 +444,42 @@ mod tests {
             rtt: Duration::from_millis(100),
             seed: 0,
         }
+    }
+
+    /// Each built-in controller reports its configuration key, and so does its clone.
+    #[test]
+    fn built_in_controllers_report_their_names() {
+        for (name, factory) in factories() {
+            let controller = factory.build(init(1200));
+            assert_eq!(controller.name(), name);
+            assert_eq!(controller.clone_box().name(), name);
+        }
+    }
+
+    /// A controller that names nothing, as an application's own may.
+    #[derive(Clone)]
+    struct Unnamed;
+
+    impl Controller for Unnamed {
+        fn on_sent(&mut self, _sent: Sent, _packet: &mut Packet) {}
+        fn on_ack(&mut self, _ack: Ack<'_>, _delivery: &mut Delivery) {}
+        fn on_loss(&mut self, _loss: Loss<'_>, _delivery: &Delivery) {}
+        fn on_ce(&mut self, _ce: Ce) {}
+        fn on_mtu_update(&mut self, _new_mtu: u16) {}
+        fn window(&self) -> u64 {
+            u64::MAX
+        }
+        fn pace(&mut self, _now: Instant, _bytes: u64) -> Option<Instant> {
+            None
+        }
+        fn clone_box(&self) -> Box<dyn Controller> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[test]
+    fn unnamed_controllers_are_custom() {
+        assert_eq!(Unnamed.name(), "custom");
     }
 
     /// The window holds two datagrams at the path MTU (RFC 9002 section 7.2's minimum), or the

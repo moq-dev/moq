@@ -165,10 +165,11 @@ func targetFFI(target Target) (ffi.MoqMediaTarget, error) {
 	return nil, errors.New("media: a named target or a non-nil requested track is required")
 }
 
-// CatalogProducer updates a catalog without keeping its broadcast open.
+// CatalogProducer updates a catalog, keeping its broadcast live while reachable as a track
+// producer does.
 type CatalogProducer struct{ inner *ffi.MoqMediaCatalogProducer }
 
-// NewCatalogProducer creates a weak catalog handle for broadcast.
+// NewCatalogProducer creates a catalog handle for broadcast.
 func NewCatalogProducer(broadcast *moq.BroadcastProducer) (*CatalogProducer, error) {
 	inner, err := ffi.NewMoqMediaCatalogProducer(bridge.BroadcastProducer(broadcast))
 	if err != nil {

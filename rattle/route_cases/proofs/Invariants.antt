@@ -1,0 +1,26 @@
+-- What each loop counts down.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.route_cases.crate.given use
+    health-release_tracks-given, mesh-close_all-given, world-cancel_all-given, world-close_all-given, world-end_all-given, world-release_all-given
+from native.List use length
+
+abbrev pub world-close_all {𝓁} : world-close_all-given {𝓁, _}
+world-close_all = record { relays = λ _. Unit {0}; relays-measure = λ now. length now.relays; }
+
+abbrev pub world-cancel_all {𝓁} : world-cancel_all-given {𝓁, _}
+world-cancel_all = record { waiters = λ _. Unit {0}; waiters-measure = λ now. length now.waiters; }
+
+abbrev pub world-end_all {𝓁} : world-end_all-given {𝓁, _}
+world-end_all = record { passes = λ _. Unit {0}; passes-measure = λ now. length now.passes; }
+
+abbrev pub world-release_all {𝓁} : world-release_all-given {𝓁, _}
+world-release_all = record { names = λ _. Unit {0}; names-measure = λ now. length now.names; }
+
+abbrev pub health-release_tracks {𝓁} : health-release_tracks-given {𝓁, _}
+health-release_tracks = record { tracks = λ _. Unit {0}; tracks-measure = λ now. length now.tracks; }
+
+abbrev pub mesh-close_all {𝓁} : mesh-close_all-given {𝓁, _}
+mesh-close_all = record { relays = λ _. Unit {0}; relays-measure = λ now. length now.relays; }

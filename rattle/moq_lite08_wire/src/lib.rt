@@ -1,0 +1,50 @@
+//! The messages of moq-lite-08: what each is written as, and read back from.
+//!
+//! It only knows bytes. Text stays text here: whoever reads a message makes its `Path` or `Identity`, and closes the session if
+//! that fails, as it does for any error of a message on a control stream. What a reader gives borrows from the bytes it read,
+//! so nothing is held for a length that a peer only claims.
+//!
+//! [`Message`] says how a message is framed, and which round trip is proved for each.
+
+#![total]
+#![never_panics]
+
+pub mod announce;
+pub mod auth;
+pub mod control;
+pub mod datagram;
+pub mod fields;
+pub mod frame;
+pub mod info;
+pub mod message;
+pub mod setup;
+pub mod subscribe;
+pub mod fetch;
+pub mod tracks;
+
+use moq_coding::coding::Form;
+
+pub use fields::{Mode, Order, Prev, Target};
+pub use info::{DatagramsInfo, TrackInfo};
+pub use message::{Message, decode, encode};
+
+/// Every varint of moq-lite-08 is written so.
+pub const FORM: Form = Form::LeadingOnes;
+
+/// What a stream is for, by the number that starts it. A Kixel link adds [`KIXEL`] to those that it carries.
+pub mod stream {
+    pub const SUBSCRIBE: u64 = 0x2;
+    pub const FETCH: u64 = 0x3;
+    pub const PROBE: u64 = 0x4;
+    pub const AUTH: u64 = 0x7;
+    pub const TRACKS: u64 = 0x8;
+    pub const DATAGRAMS: u64 = 0x9;
+
+    pub const GROUP: u64 = 0x0;
+    pub const SETUP: u64 = 0x1;
+    pub const ANNOUNCE: u64 = 0x3;
+    pub const GOAWAY: u64 = 0x5;
+
+    /// Where the MoQ service of a Kixel link starts.
+    pub const KIXEL: u64 = 0x20;
+}

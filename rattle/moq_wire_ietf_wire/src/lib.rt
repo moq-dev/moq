@@ -1,0 +1,23 @@
+//! What moq-transport puts on its control streams: SETUP, requests, and their answers.
+//!
+//! It holds bytes and values and no state of a session. It knows drafts 18, 20, 22, and 23. [`Version`] says which one a
+//! session speaks, and nothing outside of the `moq_wire_ietf` crates knows of any.
+//!
+//! A message is read once all of it is here. [`message::split`] bounds how long it can be, and what a reader keeps is never
+//! longer than that.
+
+#![never_panics]
+#![total]
+
+pub mod error;
+pub mod filter;
+pub mod kvp;
+pub mod message;
+pub mod names;
+pub mod params;
+pub mod setup;
+pub mod token;
+mod version;
+
+pub use error::Fault;
+pub use version::Version;

@@ -62,7 +62,7 @@ class DenyTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        for path in ("sh/jq.sh", "sh/api-diff/run.sh", "sh/api-diff/floors.py"):
+        for path in ("sh/jq.sh", "sh/workers.sh", "sh/api-diff/run.sh", "sh/api-diff/floors.py"):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / path, self.root / path)
         for path, text in FILES.items():

@@ -10,6 +10,7 @@ import type { Consumer as BroadcastConsumer } from "../broadcast.ts";
 import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
+import { StreamCode } from "../error.ts";
 import { WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { ALPN as IETF_ALPN } from "../ietf/version.ts";
@@ -43,7 +44,13 @@ function keys(...ranges: { start: bigint; end?: bigint }[]): Subscription {
  * from the relay, each serving its viewer the relay's received copy of the publisher's broadcast,
  * or by `via`, the logical front a route of that broadcast lands in. Mirrors the Rust `fanned`.
  */
-async function fanned(count: number, viewers: number, via: "session" | "front" = "session", up: string = ALPN_07) {
+async function fanned(
+	count: number,
+	viewers: number,
+	via: "session" | "front" = "session",
+	up: string = ALPN_07,
+	maxAge: Duration | null = null,
+) {
 	const upstream = createMockTransportPair(up, up === ALPN_07 ? { latency: LATENCY } : {});
 	const source = new OriginProducer();
 	const relay = new OriginProducer();
@@ -81,7 +88,7 @@ async function fanned(count: number, viewers: number, via: "session" | "front" =
 		}
 	})();
 	const broadcast = source.route(path).broadcast;
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge }));
 	for (let key = 0; key < count; key++) write(track, key);
 	// What the relay writes on each bidi stream it opens upstream, and the publisher on each uni.
 	const asked = upstream.server.recordBidiWrites();
@@ -110,6 +117,169 @@ async function fanned(count: number, viewers: number, via: "session" | "front" =
 		},
 	};
 }
+
+// A stream that reset before it finished leaves the next read owed its own answer.
+test.each(["fetch", "bounded read"])("fetch fanout: a warm relay answers a %s after an abort", async (next) => {
+	using clock = manual();
+	const chain = await fanned(0, 2, "front");
+	try {
+		const open = chain.track.appendGroup({ payload: enc.encode("payload"), timestamp: Timestamp.fromMillis(0) });
+		const group = await clock.drive(chain.viewers[0].track("video").fetchGroup(0n));
+		expect(await clock.drive(group.readFrame())).toBeDefined();
+		open.abort();
+		expect(await clock.drive(group.readFrame()).catch((error) => error)).toBeInstanceOf(Error);
+		group.close();
+		const track = chain.viewers[1].track("video");
+		if (next === "fetch") {
+			const result = await clock.drive(track.fetchGroup(0n)).catch((error) => error);
+			expect(result).toMatchObject({ code: StreamCode.NotFound });
+		} else {
+			const history = track.subscribe({ ranges: [{ end: 0n }] });
+			expect(await clock.drive(history.recvGroup())).toBeUndefined();
+			history.close();
+		}
+	} finally {
+		await chain.close();
+	}
+});
+
+// A bounded read resumes the copy while a live join is being placed. The publisher can
+// still start the join at the whole group the relay holds, even with no track max age.
+test("fetch fanout: a live join beside a bounded read keeps its fresh first group", async () => {
+	using clock = manual();
+	const chain = await fanned(1, 3, "front");
+	try {
+		await fetchWhole(clock, chain.viewers[0], 0n);
+		write(chain.track, 82);
+		const bounded = chain.viewers[1].track("video").subscribe(keys({ start: 0n, end: 0n }));
+		const live = chain.viewers[2].track("video").subscribe({
+			ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.millis(200) } } }],
+		});
+		expect(await readGroups(clock, bounded, 1)).toEqual([0n]);
+		expect(await readGroups(clock, live, 2)).toEqual([0n, 82n]);
+		bounded.close();
+		live.close();
+	} finally {
+		await chain.close();
+	}
+});
+
+// Both missing groups were stale for the live reader. Its narrower budget cannot answer
+// the bounded reader's own fetch of the two keys on either side of the skip.
+test("fetch fanout: history ends after two refusals beside a narrow live join", async () => {
+	using clock = manual();
+	const chain = await fanned(0, 2, "front", ALPN_07, Duration.secs(5));
+	try {
+		const append = (key: number) =>
+			chain.track
+				.appendGroup({ payload: enc.encode("payload"), timestamp: Timestamp.fromMillis(key) })
+				.finishAt(BigInt(key + 1));
+		for (const key of [0, 2000, 4000]) append(key);
+		const live = chain.viewers[0]
+			.track("video")
+			.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: SECOND } } }] });
+		expect(await readGroups(clock, live, 1)).toEqual([4000n]);
+		append(8000);
+		expect(await readGroups(clock, live, 1)).toEqual([8000n]);
+		const history = chain.viewers[1].track("video").subscribe({ ranges: [{ end: 2000n }] });
+		expect(await clock.drive(history.recvGroup())).toBeUndefined();
+		history.close();
+		live.close();
+	} finally {
+		await chain.close();
+	}
+});
+
+// A live group whose stream reset before the publisher skipped it must be recovered through a
+// fresh subscription. Once learned, the permanent skip is reusable by later fetches.
+test.each([2000, 0])("fetch fanout: a warm relay fetches the skip of open group %i", async (key) => {
+	using clock = manual();
+	const chain = await fanned(0, 3, "session", ALPN_07, Duration.ZERO);
+	try {
+		const append = (at: number) =>
+			chain.track.appendGroup({ payload: enc.encode("payload"), timestamp: Timestamp.fromMillis(at) });
+		const early = key === 0 ? append(key) : undefined;
+		const live = chain.viewers[0].track("video").subscribe();
+		await clock.drive(live.info());
+		const open = early ?? append(key);
+		const group = defined(await clock.drive(live.recvGroup()));
+		expect(group.start).toBe(BigInt(key));
+		expect(await clock.drive(group.readFrame())).toBeDefined();
+		append(4000).finishAt(4001n);
+		expect(await readGroups(clock, live, 1)).toEqual([4000n]);
+		const reset = await clock.drive(group.readFrame()).catch((error) => error);
+		expect(reset).toBeInstanceOf(Error);
+		open.skip();
+		for (const viewer of chain.viewers.slice(1)) {
+			const fetch = viewer.track("video").fetchGroup(BigInt(key));
+			const result = await clock.drive(fetch).catch((error) => error);
+			expect(result).toMatchObject({ code: StreamCode.Skip });
+			expect(chain.subscribes()).toHaveLength(2);
+		}
+		group.close();
+		live.close();
+	} finally {
+		await chain.close();
+	}
+});
+
+// The same reset with no skip behind it: a bounded read asks upstream once and ends with that answer,
+// rather than wait on the verdict the live copy was lost with. Mirrors the Rust
+// `a_warm_relay_answers_a_bounded_read_of_an_unskipped_open_group`.
+test.each([2000, 0])("fetch fanout: a warm relay answers a bounded read of unskipped open group %i", async (key) => {
+	using clock = manual();
+	const chain = await fanned(0, 3, "session", ALPN_07, Duration.ZERO);
+	try {
+		const append = (at: number) =>
+			chain.track.appendGroup({ payload: enc.encode("payload"), timestamp: Timestamp.fromMillis(at) });
+		const early = key === 0 ? append(key) : undefined;
+		const live = chain.viewers[0].track("video").subscribe();
+		await clock.drive(live.info());
+		if (!early) append(key);
+		const group = defined(await clock.drive(live.recvGroup()));
+		expect(group.start).toBe(BigInt(key));
+		expect(await clock.drive(group.readFrame())).toBeDefined();
+		append(4000).finishAt(4001n);
+		expect(await readGroups(clock, live, 1)).toEqual([4000n]);
+		expect(await clock.drive(group.readFrame()).catch((error) => error)).toBeInstanceOf(Error);
+		for (const [index, viewer] of chain.viewers.slice(1).entries()) {
+			const at = BigInt(key);
+			const reader = viewer
+				.track("video")
+				.subscribe(keys({ start: at, end: at }))
+				.ordered();
+			const item = await clock.drive(timeout(STALL, reader.nextItem()));
+			expect(item).toMatchObject({ kind: "gap", start: at, end: at + 1n, error: { code: StreamCode.NotFound } });
+			// The live subscription, then one recovery a read: its drop speaks for no other.
+			expect(chain.subscribes()).toHaveLength(index + 2);
+			reader.close();
+		}
+		group.close();
+		live.close();
+	} finally {
+		await chain.close();
+	}
+});
+
+// A relay adds a fetch of an expired group to the subscription it already holds upstream. The
+// publisher names the group given up as it answers the range, though another is still being sent and
+// the track is over. Mirrors the Rust `a_fetch_of_an_expired_group_added_to_a_subscription_is_answered`.
+test.each([false, true])("fetch fanout: a fetch of an expired group is answered, finished %p", async (finished) => {
+	using clock = manual();
+	const chain = await fanned(1, 2, "session", ALPN_07, Duration.ZERO);
+	try {
+		chain.track.appendGroup({ payload: enc.encode("payload"), timestamp: Timestamp.fromMillis(2000) });
+		if (finished) chain.track.finish();
+		const held = await clock.drive(timeout(STALL, chain.viewers[0].track("video").fetchGroup(2000n)));
+		await clock.advance(SECOND);
+		const fetch = chain.viewers[1].track("video").fetchGroup(0n);
+		const result = await clock.drive(timeout(STALL, fetch)).catch((error) => error);
+		expect(result).toMatchObject({ code: StreamCode.NotFound });
+		held.close();
+	} finally {
+		await chain.close();
+	}
+});
 
 /** Write group `key` of `track` with one frame presenting at `key` ms, its key. */
 function write(track: Producer, key: number): void {

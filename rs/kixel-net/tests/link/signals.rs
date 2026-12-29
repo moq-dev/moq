@@ -7,10 +7,10 @@ use kixel_net::{
 	route::relay::Edit,
 };
 
-use crate::support::*;
+use crate::link::support::*;
 
 /// The work of a link is under way from the first thing started until the last one ends, whichever
-/// handle counted it, and whoever waits hears of both.
+/// handle counted it, and whoever waits hears of the end.
 #[test]
 fn work_is_under_way_until_all_of_it_ends() {
 	let mut world = World::new();
@@ -18,14 +18,10 @@ fn work_is_under_way_until_all_of_it_ends() {
 	let pair = world.link(client, |_| server);
 	let work = pair.client.work();
 	ready(work.poll_idle(&noop()));
-	assert!(work.poll_idle_changed(&noop(), true).is_pending());
 
 	let (woken, waiter) = Flag::waiter();
-	assert!(work.poll_idle_changed(&waiter, true).is_pending());
 	let first = work.start();
-	assert!(woken.take());
-	assert!(!ready(work.poll_idle_changed(&noop(), true)));
-
+	assert!(work.poll_idle(&waiter).is_pending());
 	let second = pair.client.clone().work().clone().start();
 	assert!(work.poll_idle(&waiter).is_pending());
 	drop(first);
@@ -34,7 +30,6 @@ fn work_is_under_way_until_all_of_it_ends() {
 	drop(second);
 	assert!(woken.take());
 	ready(work.poll_idle(&noop()));
-	assert!(ready(work.poll_idle_changed(&noop(), false)));
 	// The other end counts its own.
 	let _busy = work.start();
 	ready(pair.server.work().poll_idle(&noop()));

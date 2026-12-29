@@ -83,19 +83,71 @@ pub struct Config {
 	/// scaler support it. CPU output downloads at the decoder and scales on the CPU.
 	pub output: moq_video::Output,
 
-	/// How many video encoder sessions may be open at once, shared by every transcoder whose
-	/// config holds a clone. A hardware encoder refuses sessions past a device limit, which a
-	/// device shared with other work reaches sooner, so past the budget an encoder waits for
-	/// one to close instead. The default sets no budget.
-	pub sessions: Sessions,
+	/// How long each rung holds its encoder, on demand by default.
+	pub lifecycle: Lifecycle,
+}
 
-	/// How long each audio or video rung keeps encoding after live demand ends.
-	/// Returning demand reuses the session. After expiry the rung finishes its
-	/// open group, aborting it after eight seconds without a decoded frame.
-	/// Either way it releases the encoder and its share of the source decode.
-	/// [`crate::active::Rendition::frames`] includes video encoded while idle.
-	/// Defaults to zero. It cannot be combined with [`Self::sessions`].
-	pub linger: Duration,
+/// When rungs open and close their encoders.
+///
+/// A rung whose last live viewer leaves finishes its open group, aborting it after eight seconds
+/// without a decoded frame, then releases its share of the source decode.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Lifecycle {
+	/// Open an encoder when a rung gains demand and close it once demand ends.
+	OnDemand {
+		/// How long each audio or video rung keeps encoding after live demand ends, for returning
+		/// demand to reuse. [`crate::active::Rendition::frames`] includes video encoded meanwhile.
+		linger: Duration,
+	},
+
+	/// [`Self::OnDemand`] without a linger, on a budget of video encoder sessions. A hardware
+	/// encoder refuses sessions past a device limit, which a device shared with other work
+	/// reaches sooner, so past the budget an encoder waits for one to close instead.
+	Limited(Sessions),
+
+	/// Keep each video rung's encoder open while the rung has no demand, so a viewer rarely waits
+	/// for one. They open one at a time once the ladder is published, and close as their rungs
+	/// retire. Fetched groups and audio still open their own.
+	///
+	/// Each costs an idle hardware session, so leave room on the device for every rung of every
+	/// source, and one more to probe a new rung. Past that limit, encoders open on demand, and a
+	/// ladder following a source change closes an idle encoder of its own to probe with.
+	Warm {
+		/// As in [`Self::OnDemand`]: how long a rung keeps encoding, not how long its encoder
+		/// stays open.
+		linger: Duration,
+	},
+}
+
+impl Default for Lifecycle {
+	/// On demand, without a linger.
+	fn default() -> Self {
+		Self::OnDemand { linger: Duration::ZERO }
+	}
+}
+
+impl Lifecycle {
+	/// How long a rung keeps encoding after live demand ends.
+	pub(crate) fn linger(&self) -> Duration {
+		match self {
+			Self::OnDemand { linger } | Self::Warm { linger } => *linger,
+			Self::Limited(_) => Duration::ZERO,
+		}
+	}
+
+	/// The budget video encoders share, if any.
+	pub(crate) fn sessions(&self) -> Option<&Sessions> {
+		match self {
+			Self::Limited(sessions) => Some(sessions),
+			Self::OnDemand { .. } | Self::Warm { .. } => None,
+		}
+	}
+
+	/// Whether idle video rungs keep their encoders.
+	pub(crate) fn is_warm(&self) -> bool {
+		matches!(self, Self::Warm { .. })
+	}
 }
 
 /// Which implementation decodes the source, and on what hardware.
@@ -109,6 +161,12 @@ pub struct Decoder {
 	/// The hardware it opens; see [`decode::Config::device`](moq_video::decode::Config::device).
 	/// Name the encoders' device too, so a decoded frame reaches them without a copy.
 	pub device: moq_video::Device,
+
+	/// Idle hardware decoders shared by every transcoder whose config holds a clone: each
+	/// transcoder adds one per source track it moves to while there is room, and its decoder
+	/// goes back when nobody watches. `None` (the default) creates a decoder whenever a rung
+	/// gains demand.
+	pub pool: Option<moq_video::decode::Pool>,
 }
 
 /// Which implementation encodes the rungs, and on what hardware.
@@ -136,10 +194,6 @@ pub struct Encoder {
 }
 
 impl Config {
-	pub(crate) fn effective_linger(&self) -> Duration {
-		self.linger
-	}
-
 	/// The source decoder: the configured implementation and device,
 	/// delivering frames where the resize expects them, at native size.
 	pub(crate) fn decoder(&self) -> moq_video::decode::Config {
@@ -148,6 +202,7 @@ impl Config {
 		decoder.output = self.output;
 		decoder.deinterlace = self.deinterlace;
 		decoder.device = self.decoder.device.clone();
+		decoder.pool = self.decoder.pool.clone();
 		decoder
 	}
 
@@ -170,16 +225,14 @@ impl Config {
 	}
 }
 
-/// A budget of open encoder sessions, shared by its clones.
+/// A budget of open video encoder sessions for [`Lifecycle::Limited`], shared by its clones:
+/// every transcoder whose config holds one.
 ///
 /// Encoders that serve, each rung's live encoder and each fetched group's, share the budget's
 /// serving sessions. One more session is kept for probing a new rung's catalog entry, so a
 /// catalog update never waits on serving encoders that only the new catalog would retire.
-#[derive(Clone, Debug, Default)]
-pub struct Sessions(Option<Budget>);
-
 #[derive(Clone, Debug)]
-struct Budget {
+pub struct Sessions {
 	serving: Arc<Semaphore>,
 	/// One permit, so probes across every clone take turns on the kept session.
 	probe: Arc<Semaphore>,
@@ -189,33 +242,26 @@ impl Sessions {
 	/// At most `serving` serving encoders open at once across every clone, plus one probe:
 	/// leave room for `serving + 1` sessions on the device.
 	pub fn new(serving: NonZeroUsize) -> Self {
-		Self(Some(Budget {
+		Self {
 			serving: Arc::new(Semaphore::new(serving.get())),
 			probe: Arc::new(Semaphore::new(1)),
-		}))
+		}
 	}
 
-	/// Whether a budget is set.
-	pub(crate) fn is_set(&self) -> bool {
-		self.0.is_some()
+	/// Wait for a serving session, held until the permit drops.
+	pub(crate) async fn serve(&self) -> OwnedSemaphorePermit {
+		acquire(self.serving.clone()).await
 	}
 
-	/// Wait for a serving session, held until the permit drops; `None` without a budget.
-	pub(crate) async fn serve(&self) -> Option<OwnedSemaphorePermit> {
-		Some(acquire(self.0.as_ref()?.serving.clone()).await)
-	}
-
-	/// Wait for the probe's session, held until the permit drops; `None` without a budget.
-	pub(crate) async fn probe(&self) -> Option<OwnedSemaphorePermit> {
-		Some(acquire(self.0.as_ref()?.probe.clone()).await)
+	/// Wait for the probe's session, held until the permit drops.
+	pub(crate) async fn probe(&self) -> OwnedSemaphorePermit {
+		acquire(self.probe.clone()).await
 	}
 
 	/// The serving sessions still free, for tests.
 	#[cfg(test)]
 	pub(crate) fn available(&self) -> usize {
-		self.0
-			.as_ref()
-			.map_or(usize::MAX, |budget| budget.serving.available_permits())
+		self.serving.available_permits()
 	}
 }
 
@@ -253,7 +299,7 @@ mod tests {
 	async fn an_abandoned_open_holds_its_session_until_it_ends() {
 		let sessions = Sessions::new(NonZeroUsize::MIN);
 		let (finish, finished) = tokio::sync::oneshot::channel::<()>();
-		let mut open = Box::pin(opening(sessions.serve().await, async move {
+		let mut open = Box::pin(opening(Some(sessions.serve().await), async move {
 			let _ = finished.await;
 		}));
 		// Polled once, so the open is under way, then abandoned.

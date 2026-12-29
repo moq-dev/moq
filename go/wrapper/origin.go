@@ -55,8 +55,9 @@ func optional[T any](object *T) **T {
 // invisible and unroutable, for this origin's consumers and peers alike, until
 // [Route.Announce], so create it hidden to fill the catalog first. It serves a
 // fresh identity, kept across [Route.Withdraw] and [Route.Announce], unless
-// options names one. Keep the route reachable: [Route.Cancel], or the collector
-// reclaiming it, retracts it, and [BroadcastProducer.Close] ends both.
+// options names one. It stays announced while any handle publishing on its
+// broadcast is reachable, until [Route.Cancel] retracts it or
+// [BroadcastProducer.Close] ends both.
 func (o *OriginProducer) Route(path string, options RouteOptions) (*Route, error) {
 	inner, err := o.inner.Route(path, options)
 	if err != nil {
@@ -81,9 +82,10 @@ func (o *OriginProducer) Claim(prefix string, options RouteOptions) (*Claim, err
 
 // Route is an exact route on an origin, owning one broadcast.
 //
-// [Route.Cancel], or the collector reclaiming it, retracts the route, as does
-// closing its broadcast; a [BroadcastProducer] alone does not keep it
-// announced.
+// It stays announced while any handle publishing on its broadcast is reachable:
+// the route, the [BroadcastProducer], its catalog, or any track producer or
+// request handler. [Route.Cancel] retracts it at once, closing its broadcast
+// ends both, and the collector reclaiming the last of those handles does too.
 type Route struct {
 	inner     *ffi.MoqRoute
 	broadcast *BroadcastProducer
@@ -136,9 +138,9 @@ func (r *Route) SetAuth(credential *Credential) error {
 	return r.inner.SetAuth(credential.ffi())
 }
 
-// Cancel retracts the route now, rather than when the collector reclaims it.
-// Later calls fail with ErrCancelled. Its broadcast lives on until
-// [BroadcastProducer.Close].
+// Cancel retracts the route now, however many handles still publish on its
+// broadcast. Later calls fail with ErrCancelled. The broadcast lives on,
+// unannounced, until [BroadcastProducer.Close].
 func (r *Route) Cancel() {
 	r.inner.Cancel()
 }

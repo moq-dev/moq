@@ -35,6 +35,7 @@ use std::time::Duration;
 
 use moq_net::Timestamp;
 
+use super::playlist::Part;
 use super::rendition::MAX_SEGMENT_GROUPS;
 
 /// The shortest segment an export cuts (maintainer, 2026-11-03): a join interval shorter than this,
@@ -47,15 +48,15 @@ pub(crate) const MIN_SEGMENT: Duration = Duration::from_secs(1);
 /// different media on edges running different rules. Every segment tag leads with it (see
 /// [`segments::tag`](super::segments::tag)), so an edge refuses another rules' URL at once.
 ///
-/// 8 cuts each segment into the fewest equal parts no longer than [`MAX_PART`], using the shared
-/// decode step for audio and video without an additional group-boundary split.
-pub(crate) const RULES: u32 = 8;
+/// 9 cuts each segment into fixed windows of its groups' timing no longer than [`MAX_PART`], and
+/// places a group holding one frame time and no end past it as a pause.
+pub(crate) const RULES: u32 = 9;
 
 /// The longest part a segment is cut into: Low-Latency HLS plays a part behind the live edge, so
 /// this bounds the latency parts add (maintainer, 2026-12-07).
 pub(crate) const MAX_PART: Duration = Duration::from_millis(500);
 
-/// The decode time each part of a segment `length` long spans: the length split into the fewest
+/// The time each part of a segment `length` long spans: the length split into the fewest
 /// equal steps no longer than [`MAX_PART`], so 2 s cuts into four 500 ms parts and 1.2 s into
 /// three of 400 ms. It derives from the length alone, so every edge cuts alike.
 pub(crate) fn part_step(length: Duration) -> Duration {
@@ -160,6 +161,138 @@ impl Groups {
 	}
 }
 
+/// When the frames of a segment's groups arrive, kept only as far as it decides which fixed windows
+/// hold one, in decode order as [`moq_mux::container::fmp4::Parts`] cuts them.
+///
+/// A time is dropped once the times kept around it are within one step of each other: wherever the
+/// windows start, at most one boundary falls between those two, so the time shares a window with one
+/// of them. That loses no window and keeps about one time a step, however many frames a group holds.
+/// A group's first time always stays, since a part opening on it opens on a keyframe.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Times {
+	/// Nanoseconds, never decreasing within a group.
+	at: Vec<u128>,
+	/// Where each group's times end in `at`.
+	ends: Vec<usize>,
+	/// More than [`Times::MAX`] were needed, so nothing past the last one kept is known.
+	full: bool,
+}
+
+impl Times {
+	/// The most times kept for one segment, so a peer that never ends a group costs bounded memory.
+	/// At a time a step this is over an hour of one open segment, where a catalog declares a join
+	/// interval of seconds. Past it, the parts already listed stay and no later one is.
+	pub(crate) const MAX: usize = 16 * 1024;
+
+	/// Start the next group.
+	fn begin(&mut self) {
+		self.ends.push(self.at.len());
+	}
+
+	/// The newest group's next frame, in decode order, arrived for `at`.
+	fn push(&mut self, at: u128, step: u128) {
+		let first = match self.ends.as_slice() {
+			[] => return,
+			[_] => 0,
+			[.., first, _] => *first,
+		};
+		if self.full {
+			return;
+		}
+		// The cutter places a frame by the latest time up to it.
+		let at = match self.at[first..].last() {
+			Some(latest) if at <= *latest => return,
+			_ => at,
+		};
+		while self.at.len() >= first + 2 && at - self.at[self.at.len() - 2] <= step {
+			self.at.pop();
+		}
+		if self.at.len() < Self::MAX {
+			self.at.push(at);
+		} else {
+			self.full = true;
+		}
+		*self.ends.last_mut().expect("a group began") = self.at.len();
+	}
+
+	/// Add every group of `later`.
+	fn append(&mut self, later: &Self, step: u128) {
+		let mut from = 0;
+		for &end in &later.ends {
+			self.begin();
+			for &at in &later.at[from..end] {
+				self.push(at, step);
+			}
+			from = end;
+		}
+		self.full |= later.full;
+	}
+
+	/// The times of the first `groups` groups.
+	pub(crate) fn through(&self, groups: usize) -> Self {
+		let ends = &self.ends[..groups.min(self.ends.len())];
+		let kept = ends.last().copied().unwrap_or(0);
+		Self {
+			at: self.at[..kept].to_vec(),
+			ends: ends.to_vec(),
+			full: self.full && kept == self.at.len(),
+		}
+	}
+
+	/// The parts a segment starting at `start` lists, one a window of `step` that holds a frame, as
+	/// [`moq_mux::container::fmp4::Parts`] cuts them: each states the step, whatever its frames span.
+	///
+	/// `duration` is the segment's once it ended: its last part states what is left of it, up to a
+	/// sixteenth of a step more, which would otherwise be a window of its own. While it is open, only
+	/// the parts no later frame can join are listed.
+	pub(crate) fn parts(&self, start: Timestamp, step: Duration, duration: Option<Duration>) -> Vec<Part> {
+		let start = super::nanos(start);
+		let width = step.as_nanos().max(1);
+		let mut windows: Vec<(u128, bool)> = Vec::new();
+		let mut latest = 0;
+		let mut from = 0;
+		for &end in &self.ends {
+			for (index, at) in self.at[from..end].iter().enumerate() {
+				latest = at.saturating_sub(start).max(latest);
+				let window = latest / width;
+				if windows.last().is_none_or(|(last, _)| *last != window) {
+					windows.push((window, index == 0));
+				}
+			}
+			from = end;
+		}
+		// Past the times kept, a later frame may join the last window known.
+		let duration = duration.filter(|_| !self.full).map(|duration| duration.as_nanos());
+		let last = latest.max(duration.unwrap_or(0)).saturating_sub(width / 16 + 1) / width;
+		match duration {
+			Some(_) => {
+				for (window, _) in &mut windows {
+					*window = (*window).min(last);
+				}
+				windows.dedup_by_key(|(window, _)| *window);
+			}
+			None => windows.retain(|(window, _)| *window < last),
+		}
+		let mut parts: Vec<_> = windows
+			.iter()
+			.map(|(_, independent)| Part {
+				duration: step,
+				independent: *independent,
+				tag: None,
+			})
+			.collect();
+		// Media outrunning its segment's duration by a window, as an overrunning GOP's does, leaves
+		// none of it.
+		if let (Some(part), Some((window, _)), Some(duration)) = (parts.last_mut(), windows.last(), duration)
+			&& duration > window * width
+			&& duration - window * width <= width + width / 16
+		{
+			part.duration = Duration::from_nanos_u128(duration - window * width);
+		}
+		parts
+	}
+}
+
 /// Only a declared stop proves how much of the next slot this segment covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ContentEnd {
@@ -184,6 +317,8 @@ pub(crate) enum Slot {
 		segment: u64,
 		/// Its groups, by start.
 		groups: Groups,
+		/// When its groups' frames arrive.
+		times: Times,
 		/// Its first group's place on the grid.
 		pts: Timestamp,
 		/// Its first group's first sample's pts, where its media starts.
@@ -219,7 +354,7 @@ pub(crate) enum Slot {
 
 /// A group seen but not yet placed: placing it needs its end, unless one of its frames passes the
 /// next line first.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Group {
 	start: u64,
 	/// Where the grid places it.
@@ -228,6 +363,8 @@ struct Group {
 	media: Timestamp,
 	/// Where its GROUP_END says its content ends, once known.
 	stop: Option<Timestamp>,
+	/// When its frames arrive.
+	times: Times,
 }
 
 /// The segment collecting groups, completed once a group lands in a later one or its newest group
@@ -236,6 +373,7 @@ struct Group {
 struct Open {
 	segment: u64,
 	groups: Groups,
+	times: Times,
 	pts: Timestamp,
 	media: Timestamp,
 	whole: bool,
@@ -259,6 +397,8 @@ enum Closed {
 pub(crate) struct Grid {
 	/// The segment length in nanoseconds, at least one.
 	length: u128,
+	/// The [`part_step`] of that length, in nanoseconds.
+	step: u128,
 	/// How far past a line a group may start and still start that line's segment, in nanoseconds.
 	slack: u128,
 	/// The newest group, until its end places it.
@@ -294,9 +434,11 @@ impl Grid {
 
 	/// List at most `max_gaps` gaps for one skip and one more start than a segment can fetch.
 	pub fn with_limit(length: Duration, max_gaps: usize, max_groups: u64) -> Self {
+		let step = part_step(length).as_nanos();
 		let length = length.as_nanos().max(1);
 		Self {
 			length,
+			step,
 			slack: length / u128::from(SLACK),
 			pending: None,
 			open: None,
@@ -332,6 +474,11 @@ impl Grid {
 		self.open.as_ref().map(|open| (open.segment, &open.groups, open.whole))
 	}
 
+	/// When the frames of the open segment's groups so far arrive.
+	pub fn open_times(&self) -> Option<&Times> {
+		self.open.as_ref().map(|open| &open.times)
+	}
+
 	/// Where the open segment's first group starts, for deciding whether a predecessor already
 	/// covered it. Its `EXTINF` can start earlier, at its line, but no media fills that time.
 	pub fn open_start(&self) -> Option<Timestamp> {
@@ -347,15 +494,14 @@ impl Grid {
 	/// waiting for its end.
 	pub fn unplaced(&self) -> Option<u64> {
 		let open = self.open.as_ref().and_then(|open| open.groups.first());
-		open.or(self.pending.map(|group| group.start))
+		open.or(self.pending.as_ref().map(|group| group.start))
 	}
 
 	/// Whether a segment numbered `start` or later waits to be completed: one is open, or a group
 	/// waits for its end, which may place it in the segment after the one it starts in.
 	pub fn waiting(&self, start: u64) -> bool {
 		self.open.as_ref().is_some_and(|open| open.segment >= start)
-			|| self
-				.pending
+			|| (self.pending.as_ref())
 				.is_some_and(|group| super::nanos(group.pts) / self.length + 1 >= u128::from(start))
 	}
 
@@ -395,7 +541,7 @@ impl Grid {
 	/// own, and it ends where the next starts, at or before the next line. A gap runs from its line
 	/// to the next start, at most one length. Only a final segment whose content runs past the next
 	/// line can exceed it.
-	fn start(&self, segment: u64, pts: Timestamp) -> Timestamp {
+	pub(crate) fn start(&self, segment: u64, pts: Timestamp) -> Timestamp {
 		let line = self.line(segment);
 		if super::nanos(pts) > super::nanos(line) {
 			line
@@ -425,11 +571,14 @@ impl Grid {
 			let segment = self.segment(pending.pts, Some(pts)).expect("bounded");
 			self.place(pending, segment, &mut out);
 		}
+		let mut times = Times::default();
+		times.begin();
 		let group = Group {
 			start,
 			pts,
 			media,
 			stop: None,
+			times,
 		};
 		// A group starting on a line, or within the slack past one, needs no end to place, so the
 		// segment before it completes now.
@@ -440,19 +589,31 @@ impl Grid {
 		out
 	}
 
+	/// The newest group's next frames, in decode order, arrive for `times`, in nanoseconds.
+	pub fn extend(&mut self, times: &[u128]) {
+		let newest = match (&mut self.pending, &mut self.open) {
+			(Some(group), _) => &mut group.times,
+			// A group past the listed ones leaves its segment a gap, which lists no part.
+			(None, Some(open)) if open.groups.overflow.is_none() => &mut open.times,
+			_ => return,
+		};
+		for at in times {
+			newest.push(*at, self.step);
+		}
+	}
+
 	/// A frame of the newest group starts at `pts`. Once that is past the line after the group's
 	/// start, the group contains the line, so it is placed in that line's segment now rather than
 	/// when its end is known: the same segment its end would give it. Returns the segments it
 	/// completes.
 	pub fn reach(&mut self, pts: Timestamp) -> Vec<Slot> {
 		let mut out = Vec::new();
-		let Some(pending) = self.pending else {
-			return out;
-		};
-		let slot = super::nanos(pending.pts) / self.length;
-		if super::nanos(pts) > (slot + 1) * self.length {
-			self.pending = None;
-			self.place(pending, slot as u64 + 1, &mut out);
+		let length = self.length;
+		let line = |group: &Group| super::nanos(group.pts) / length + 1;
+		let passed = |group: &mut Group| super::nanos(pts) > line(group) * length;
+		if let Some(pending) = self.pending.take_if(passed) {
+			let segment = line(&pending) as u64;
+			self.place(pending, segment, &mut out);
 		}
 		out
 	}
@@ -478,6 +639,43 @@ impl Grid {
 		out
 	}
 
+	/// The next group is placed at `pts` and its first frame is at `media`, before it is known to hold
+	/// content or mark a pause. Returns the segments either completes alike, so none waits to learn
+	/// which: feed it to [`group`](Self::group) or [`stop`](Self::stop) once known.
+	pub fn next(&mut self, pts: Timestamp, media: Timestamp) -> Vec<Slot> {
+		let mut out = Vec::new();
+		if self.last.is_some_and(|last| pts < last || media < last) {
+			return out;
+		}
+		let bounded = |group: &Group| self.segment(group.pts, Some(pts)) == self.segment(group.pts, Some(media));
+		if !self.pending.as_ref().is_none_or(bounded) {
+			return out;
+		}
+		if let Some(pending) = self.pending.take() {
+			let segment = self.segment(pending.pts, Some(pts)).expect("bounded");
+			self.place(pending, segment, &mut out);
+		}
+		self.complete(pts, media, &mut out);
+		out
+	}
+
+	/// Complete the open segment at its line once whatever follows its content is placed at `pts`, on
+	/// the line or after it, and presents at `media`, within the slack past it. Any further past the
+	/// line, only media leaves the time up to it to the next segment.
+	fn complete(&mut self, pts: Timestamp, media: Timestamp, out: &mut Vec<Slot>) {
+		let (length, slack) = (self.length, self.slack);
+		let ends = |open: &mut Open| {
+			let line = u128::from(open.segment + 1) * length;
+			super::nanos(pts) >= line && super::nanos(media) <= line + slack
+		};
+		if let Some(open) = self.open.take_if(ends) {
+			self.closed = Some(Closed::Clean(open.segment));
+			let end = self.line(open.segment + 1);
+			let content = open.stop.map_or(ContentEnd::Inferred(media), ContentEnd::Declared);
+			out.push(self.media(open, end, content));
+		}
+	}
+
 	/// The newest group ends at `at`, as its GROUP_END says: its content stops there, without
 	/// completing any segment early. Returns whether that group is placed.
 	pub fn declare(&mut self, at: Timestamp) -> bool {
@@ -499,13 +697,15 @@ impl Grid {
 
 	/// A discontinuity marker at `at` stopped the content: the newest group ends there rather than
 	/// where the next group starts, unless its GROUP_END said first, as the fragment reads it.
-	/// Returns the segments it completes.
+	/// Returns the segments it completes: at the line, one it stops there or within the slack past
+	/// it, as media starting there would.
 	pub fn stop(&mut self, at: Timestamp) -> Vec<Slot> {
 		let mut out = Vec::new();
 		if let Some(pending) = self.pending.take() {
 			let segment = self.segment(pending.pts, Some(at)).expect("bounded");
 			self.place(pending, segment, &mut out);
 		}
+		self.complete(at, at, &mut out);
 		if let Some(open) = self.open.as_mut() {
 			open.stop.get_or_insert(at);
 		}
@@ -549,6 +749,7 @@ impl Grid {
 			segment: open.segment,
 			start: self.start(open.segment, open.pts),
 			groups: open.groups,
+			times: open.times,
 			pts: open.pts,
 			media: open.media,
 			end,
@@ -564,6 +765,9 @@ impl Grid {
 		let (before, continuous) = match self.open.take() {
 			Some(mut open) if segment == open.segment => {
 				open.groups.push(group.start, self.max_listed);
+				if open.groups.overflow.is_none() {
+					open.times.append(&group.times, self.step);
+				}
 				// The content resumed within the segment, so it runs to whatever ends this group.
 				open.stop = group.stop;
 				self.open = Some(open);
@@ -623,6 +827,7 @@ impl Grid {
 		self.open = Some(Open {
 			segment,
 			groups: Groups::one(group.start),
+			times: group.times,
 			pts: group.pts,
 			media: group.media,
 			whole,
@@ -653,6 +858,116 @@ mod test {
 
 	fn ms(ms: u64) -> Timestamp {
 		Timestamp::from_millis(ms).unwrap()
+	}
+
+	const STEP: Duration = Duration::from_millis(500);
+
+	/// Feed `groups` of frame times, in milliseconds.
+	fn times(groups: &[Vec<u64>]) -> Times {
+		let mut times = Times::default();
+		for group in groups {
+			times.begin();
+			for at in group {
+				times.push(u128::from(*at) * 1_000_000, STEP.as_nanos());
+			}
+		}
+		times
+	}
+
+	/// The parts of a segment starting at zero as `(duration in ms, independent)`.
+	fn listed_parts(times: &Times, duration: Option<u64>) -> Vec<(u64, bool)> {
+		(times.parts(ms(0), STEP, duration.map(Duration::from_millis)).iter())
+			.map(|part| (part.duration.as_millis() as u64, part.independent))
+			.collect()
+	}
+
+	/// However long a group runs, its first windows stay listed, and what it costs follows its time
+	/// rather than its frames.
+	#[test]
+	fn a_long_group_lists_every_window() {
+		let mut grid = Grid::new(Duration::from_secs(2), 256);
+		grid.group(0, ms(0), ms(0));
+		let minutes = 10;
+		for at in (0..minutes * 60_000).step_by(16) {
+			grid.extend(&[at * 1_000_000]);
+		}
+		let times = grid.open_times().unwrap();
+		let windows = minutes as usize * 120;
+		assert!(times.at.len() <= 2 * windows, "{} times", times.at.len());
+		// The last window may still take a frame.
+		assert_eq!(times.parts(ms(0), STEP, None).len(), windows - 1);
+	}
+
+	/// A group that never ends costs bounded memory, and keeps the parts it listed first.
+	#[test]
+	fn an_endless_group_keeps_its_first_parts() {
+		let far = 2 * Times::MAX as u64;
+		let times = times(&[(0..far).map(|second| second * 1_000).collect()]);
+		assert_eq!(times.at.len(), Times::MAX);
+		let open = listed_parts(&times, None);
+		assert_eq!(open.len(), Times::MAX - 1, "the last one known may still take a frame");
+		assert_eq!(listed_parts(&times, Some(far * 1_000)), open);
+	}
+
+	/// A last window no longer than a sixteenth of a step joins the one before it.
+	#[test]
+	fn a_segments_tail_joins_its_last_part() {
+		let times = times(&[vec![0, 500]]);
+		assert_eq!(listed_parts(&times, None), []);
+		assert_eq!(listed_parts(&times, Some(510)), [(510, true)]);
+		assert_eq!(listed_parts(&times, Some(531)), [(531, true)]);
+		assert_eq!(listed_parts(&times, Some(600)), [(500, true), (100, false)]);
+		// It ends at its last frame, as an untimed last sample leaves it, or before.
+		let times = self::times(&[vec![0, 500, 900]]);
+		assert_eq!(listed_parts(&times, Some(900)), [(500, true), (400, false)]);
+		assert_eq!(listed_parts(&times, Some(400)), [(500, true), (500, false)]);
+	}
+
+	/// Cutting a segment short of a group drops that group's windows with it.
+	#[test]
+	fn times_are_cut_with_their_groups() {
+		let times = times(&[vec![0, 200, 400], vec![500, 800, 1_100, 1_490]]);
+		assert_eq!(listed_parts(&times, None), [(500, true), (500, true)]);
+		assert_eq!(listed_parts(&times.through(1), None), []);
+		assert_eq!(listed_parts(&times.through(1), Some(500)), [(500, true)]);
+	}
+
+	/// The next group's start completes a segment alike whether it then holds media or marks a pause.
+	#[test]
+	fn a_segment_completes_before_its_successor_is_known() {
+		let starts = [0, 60, 500, 1_700, 2_000, 2_060, 2_300, 3_900, 4_000, 4_100, 6_200];
+		let run = |starts: &[u64], pause: Option<u64>, end: Option<u64>, early: bool| {
+			let mut grid = Grid::new(Duration::from_secs(2), 256);
+			let mut slots = Vec::new();
+			for &start in starts {
+				if early {
+					slots.extend(grid.next(ms(start), ms(start)));
+				}
+				slots.extend(match Some(start) == pause {
+					true => grid.stop(ms(start)),
+					false => grid.group(start, ms(start), ms(start)),
+				});
+			}
+			slots.extend(grid.finish(None, end.map(ms)));
+			let content = |slot: &Slot| match slot {
+				Slot::Media { content, .. } => content.timestamp().as_millis().ok(),
+				_ => None,
+			};
+			let contents: Vec<_> = slots.iter().map(content).collect();
+			(listed(slots), contents)
+		};
+		for (i, &first) in starts.iter().enumerate() {
+			for (j, &second) in starts.iter().enumerate().skip(i + 1) {
+				for &third in &starts[j + 1..] {
+					// Ending on a pause, nothing after it says where the segment before it ends.
+					for (pause, end) in [(None, Some(9_000)), (Some(second), Some(9_000)), (Some(third), None)] {
+						let groups = [first, second, third];
+						let late = run(&groups, pause, end, false);
+						assert_eq!(run(&groups, pause, end, true), late, "{groups:?} pausing at {pause:?}");
+					}
+				}
+			}
+		}
 	}
 
 	/// A slot as `(segment, groups, EXTINF start ms, end ms)`, with no groups for a gap.

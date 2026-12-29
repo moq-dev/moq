@@ -1,0 +1,106 @@
+-- What the Agda proof in `rs/kixel-net/verify/route-algebra` takes from its libraries, written by hand as tests that
+-- compute: the names of the standard library 2.0, of agda-routing, and of `Order.agda`. `AgdaRoute.antt` and
+-- `AgdaClaim.antt` are the rest, which `kixel-ai/rattle2`'s `just route-algebra` translated.
+--
+-- Agda's relations are types there, each with a proof that decides it. Here each is what that proof decides, so these say
+-- when a relation holds. That they say it right is only tested, by the cases that end those two files.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, leb
+from std.Bool use Bool, beq, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- ---- Data.List, Data.Product and Data.Maybe
+
+mod _ {A : Type 0} where
+  abbrev pub any : (A → Bool) → List A → Bool
+  any _ [] = false
+  any test (it ∷ rest) = test it || any test rest
+
+  abbrev pub is_empty : List A → Bool
+  is_empty [] = true
+  is_empty (_ ∷ _) = false
+
+mod _ {A B : Type 0} where
+  abbrev pub mapped : (A → B) → List A → List B
+  mapped _ [] = []
+  mapped it (first ∷ rest) = it first ∷ mapped it rest
+
+  abbrev pub zipped : List A → List B → List (A × B)
+  zipped [] _ = []
+  zipped (_ ∷ _) [] = []
+  zipped (one ∷ ones) (other ∷ others) = (one, other) ∷ zipped ones others
+
+  abbrev pub first_of_two : A × B → A
+  first_of_two pair = pair.0
+
+  abbrev pub second_of_two : A × B → B
+  second_of_two pair = pair.1
+
+-- ---- RoutingLib.Routing.Basics.Path.Uncertified
+
+abbrev pub Edge : Type 0
+Edge = ℕ × ℕ
+
+abbrev pub Path : Type 0
+Path = List Edge
+
+-- `e ⇿ p`: an edge between two nodes leads to where the path starts, or the path is empty.
+abbrev pub leads_to : Edge → Path → Bool
+leads_to edge [] = not (eqb edge.0 edge.1)
+leads_to edge (first ∷ _) = not (eqb edge.0 edge.1) && eqb edge.1 first.0
+
+-- `i ∈ₚ p`: an edge of the path starts or ends at the node.
+abbrev pub is_on : ℕ → Path → Bool
+is_on node [] = false
+is_on node (edge ∷ rest) = (eqb node edge.0 || eqb node edge.1) || is_on node rest
+
+-- ---- Order.agda
+
+-- A total order: whether two are equal, and whether one is at or below the other.
+pub record Ordered (A : Type 0) : Type 0 where
+  pub same : A → A → Bool
+  pub below : A → A → Bool
+
+abbrev pub nat : Ordered ℕ
+nat = record { same = eqb; below = leb }
+
+abbrev pub newest : Ordered ℕ
+newest = record { same = eqb; below = λ one other. leb other one }
+
+abbrev pub bool : Ordered Bool
+bool = record { same = beq; below = λ one other. not one || other }
+
+-- The one that Agda has for the type with one value.
+abbrev pub unit : Ordered (Unit {0})
+unit = record { same = λ _ _. true; below = λ _ _. true }
+
+abbrev pub lists_same : {A : Type 0} → Ordered A → List A → List A → Bool
+lists_same _ [] [] = true
+lists_same _ [] (_ ∷ _) = false
+lists_same _ (_ ∷ _) [] = false
+lists_same it (one ∷ ones) (other ∷ others) = it.same one other && lists_same it ones others
+
+abbrev pub lists_below : {A : Type 0} → Ordered A → List A → List A → Bool
+lists_below _ [] _ = true
+lists_below _ (_ ∷ _) [] = false
+lists_below it (one ∷ ones) (other ∷ others) =
+    (it.below one other && not (it.same one other)) || (it.same one other && lists_below it ones others)
+
+abbrev pub list : {A : Type 0} → Ordered A → Ordered (List A)
+list it = record { same = lists_same it; below = lists_below it }
+
+mod _ {A B : Type 0} where
+  abbrev pub lex : Ordered A → Ordered B → Ordered (A × B)
+  lex firsts seconds = record {
+    same = λ one other. firsts.same one.0 other.0 && seconds.same one.1 other.1;
+    below = λ one other.
+        (firsts.below one.0 other.0 && not (firsts.same one.0 other.0))
+        || (firsts.same one.0 other.0 && seconds.below one.1 other.1);
+  }
+
+  abbrev pub keyed : (A → B) → Ordered B → Ordered A
+  keyed key it = record {
+    same = λ one other. it.same (key one) (key other);
+    below = λ one other. it.below (key one) (key other);
+  }

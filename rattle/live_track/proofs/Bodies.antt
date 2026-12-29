@@ -1,0 +1,94 @@
+-- `body.rt`.
+from RattleGenerated.Prelude use ThisTarget
+mod Bodies ⦃this_target : ThisTarget⦄ where
+
+from Rattle.live_track.crate.needs use
+    body-impl-Body-clear-frames-init-goal,
+    body-impl-Body-clear-frames-preserved-goal,
+    body-impl-Body-push-overflow_add-weight-goal,
+    body-impl-Body-push-shed-init-goal,
+    body-impl-Body-push-shed-preserved-goal
+from Rattle.live_track.specs.Lemmas.Accounting use
+    first_goes, lets_front, lets_not, lets_same, lets_then, one_weighs, pieces_pushed, same, same_is, small_pushed, total_pushed, within_back
+from Rattle.live_track.specs use AllSmall, Lets, frame_pieces, pieces, total, weight
+from Rattle.live_track.types use frame-Frame
+from RattleGenerated.Prelude use List, Some, None, [], drop, inl, inr, length, refl, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ℕ
+from native.List use drop-drop, get_elem?, length-append, length-drop
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub body-impl-Body-clear-frames-init {𝓁} : body-impl-Body-clear-frames-init-goal {𝓁}
+body-impl-Body-clear-frames-init known =
+    let own = known.ranges.self-invariant in
+    record { weighed = own.weighed; counted = own.counted; small = own.small; lets = lets_not known.args.store.old.slabs (pieces known.args.self.old.frames) }
+
+pub body-impl-Body-clear-frames-preserved {𝓁} : body-impl-Body-clear-frames-preserved-goal {𝓁}
+body-impl-Body-clear-frames-preserved known =
+    let old = known.frames.self-frames in
+    let one = known.in-Some.field-0 in
+    let is : old ≡ one ∷ drop 1 old = first_goes old one (sym known.pop_front.ensures.first ∙ known.in-Some.is) in
+    let rest : known.borrow-pop_front.new ≡ drop 1 old = known.pop_front.ensures.rest in
+    let was = known.frames.invariant in
+    record {
+      weighed = omega (was.weighed, ap total is, ap total rest, known.weight.ensures.value);
+      counted = omega (was.counted, ap length is, ap length rest);
+      small = subst AllSmall (sym rest) (subst AllSmall is was.small).1;
+      lets = subst (λ all. Lets known.args.store.old.slabs (pieces known.args.self.old.frames) known.borrow-release.new.slabs (pieces all)) (sym rest)
+        (lets_then known.args.store.old.slabs known.frames.store.slabs known.borrow-release.new.slabs (pieces known.args.self.old.frames)
+          (frame_pieces one ++ pieces (drop 1 old)) (pieces (drop 1 old)) (within_back (frame_pieces one) (pieces (drop 1 old)))
+          (subst (λ all. Lets known.args.store.old.slabs (pieces known.args.self.old.frames) known.frames.store.slabs (pieces all)) is was.lets)
+          (lets_front known.frames.store.slabs known.borrow-release.new.slabs (frame_pieces one) (pieces (drop 1 old)) known.release.ensures.value));
+    }
+
+pub body-impl-Body-push-overflow_add-weight {𝓁} : body-impl-Body-push-overflow_add-weight-goal {𝓁}
+body-impl-Body-push-overflow_add-weight known =
+    let own = known.ranges.self-invariant in
+    let new = known.weight.ensures.small known.requires.small in
+    elim own.light [
+      | inl light ↦ omega (light, known.ranges.self-window, new)
+      | inr few ↦ omega (own.weighed, one_weighs known.args.self.old.frames own.small few, new)
+    ]
+
+pub body-impl-Body-push-shed-init {𝓁} : body-impl-Body-push-shed-init-goal {𝓁}
+body-impl-Body-push-shed-init known =
+    let own = known.ranges.self-invariant in
+    let old = known.args.self.old in
+    let frame = known.args.frame in
+    let start = known.args.store.old.slabs in
+    let is = known.push_back.ensures.value in
+    let none : 0 ≡ old.first - old.first = omega in
+    record {
+      weighed = omega (own.weighed, known.weight.ensures.value, ap total is, total_pushed old.frames frame);
+      small = subst AllSmall (sym is) (small_pushed old.frames frame own.small known.requires.small);
+      some = omega (ap length is, length-append old.frames [ frame ]);
+      first = omega;
+      next = omega (ap length is, length-append old.frames [ frame ]);
+      frames = is ∙ ap (λ n. drop n (old.frames ++ [ frame ])) none;
+      lets = subst (λ all. Lets start (pieces old.frames ++ frame_pieces frame) start all) (sym (ap pieces is ∙ pieces_pushed old.frames frame))
+        (lets_not start (pieces old.frames ++ frame_pieces frame));
+    }
+
+pub body-impl-Body-push-shed-preserved {𝓁} : body-impl-Body-push-shed-preserved-goal {𝓁}
+body-impl-Body-push-shed-preserved known =
+    let old = known.shed.self-frames in
+    let all_ = known.args.self.old.frames ++ [ known.args.frame ] in
+    let one = known.in-Some.field-0 in
+    let is : old ≡ one ∷ drop 1 old = first_goes old one (sym known.pop_front-oldest.ensures.first ∙ known.in-Some.is) in
+    let rest : known.borrow-pop_front.new ≡ drop 1 old = known.pop_front-oldest.ensures.rest in
+    let was = known.shed.invariant in
+    let start = known.args.store.old.slabs in
+    let before = pieces known.args.self.old.frames ++ frame_pieces known.args.frame in
+    let gone = known.shed.self-first - known.args.self.old.first in
+    record {
+      weighed = omega (was.weighed, ap total is, ap total rest, known.weight-then-len-gt1.ensures.value);
+      small = subst AllSmall (sym rest) (subst AllSmall is was.small).1;
+      some = omega (known.if-len-gt1.is, known.len.ensures.value, ap length rest, length-drop 1 old);
+      first = omega was.first;
+      next = omega (was.next, ap length is, ap length rest);
+      frames = rest ∙ ap (drop 1) was.frames ∙ drop-drop 1 gone all_
+        ∙ (let more : gone + 1 ≡ known.shed.self-first + 1 - known.args.self.old.first = omega was.first in ap (λ n. drop n all_) more);
+      lets = subst (λ all. Lets start before known.borrow-release.new.slabs (pieces all)) (sym rest)
+        (lets_then start known.shed.store.slabs known.borrow-release.new.slabs before
+          (frame_pieces one ++ pieces (drop 1 old)) (pieces (drop 1 old)) (within_back (frame_pieces one) (pieces (drop 1 old)))
+          (subst (λ all. Lets start before known.shed.store.slabs (pieces all)) is was.lets)
+          (lets_front known.shed.store.slabs known.borrow-release.new.slabs (frame_pieces one) (pieces (drop 1 old)) known.release.ensures.value));
+    }

@@ -1,0 +1,61 @@
+-- The bytes of what an Announce Stream has.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.moq_coding.specs use Fits, Form, IsText, flag, prefixed, varint
+from Rattle.moq_lite08_wire.specs.Fields use flags
+from Rattle.moq_lite08_wire.specs.Lists use Every, each
+from Rattle.moq_lite08_wire.types use announce-Add as Add, announce-Announce as Announce, announce-Claim as Claim
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub claim : Form → Claim → List ℕ
+claim form it =
+    varint form it.epoch ++ (varint form it.cost ++ (varint form it.above
+      ++ (flags it.unavailable it.draining ∷ (it.priority ∷ []))))
+
+abbrev pub IsClaim : Form → Claim → Type 0
+IsClaim form it = Fits form it.epoch × Fits form it.cost × Fits form it.above × (it.cost ≤ 0x3fffffffffffffff)
+
+abbrev pub IsIdentity : List ℕ → Type 0
+IsIdentity it = (1 ≤ length it) × (length it ≤ 256)
+
+abbrev pub ids : Form → List ℕ → List ℕ
+ids form all = varint form (length all) ++ each (varint form) all
+
+abbrev pub IsIds : Form → List ℕ → Type 0
+IsIds form all = Fits form (length all) × Every (Fits form) all
+
+abbrev pub add : Form → Add → List ℕ
+add form it = prefixed form it.prefix.now ++ (flag it.hidden ∷ [])
+
+abbrev pub adds : Form → List Add → List ℕ
+adds form all = varint form (length all) ++ each (add form) all
+
+abbrev pub IsAdds : Form → List Add → Type 0
+IsAdds form all = Fits form (length all) × Every (λ it. IsText form it.prefix.now) all
+
+abbrev pub announce_kind : Announce → ℕ
+announce_kind (Announce.Start _ _ _ _) = 0
+announce_kind (Announce.End _ _) = 1
+announce_kind (Announce.Update _ _) = 2
+announce_kind (Announce.Synced _) = 4
+announce_kind (Announce.Request _ _) = 5
+announce_kind Announce.Ok = 6
+
+abbrev pub announce : Announce → Form → List ℕ
+announce (Announce.Start path identity minted it) form =
+    prefixed form path.now ++ (prefixed form identity.now ++ (flag minted ∷ claim form it))
+announce (Announce.End id lost) form = varint form id ++ (flag lost ∷ [])
+announce (Announce.Update id it) form = varint form id ++ claim form it
+announce (Announce.Synced id) form = varint form id
+announce (Announce.Request remove all) form = ids form remove ++ adds form all
+announce Announce.Ok form = []
+
+abbrev pub IsAnnounce : Announce → Form → Type 0
+IsAnnounce (Announce.Start path identity _ it) form =
+    IsText form path.now × IsText form identity.now × IsIdentity identity.now × IsClaim form it
+IsAnnounce (Announce.End id _) form = Fits form id
+IsAnnounce (Announce.Update id it) form = Fits form id × IsClaim form it
+IsAnnounce (Announce.Synced id) form = Fits form id
+IsAnnounce (Announce.Request remove all) form = IsIds form remove × IsAdds form all
+IsAnnounce Announce.Ok form = Unit {0}

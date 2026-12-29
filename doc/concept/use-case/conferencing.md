@@ -6,10 +6,8 @@ description: How MoQ compares with WebRTC for real-time conferencing
 # MoQ vs WebRTC
 
 WebRTC is the integrated real-time communications stack browsers ship, so it
-is what conferencing uses in a tab. It is less dominant than it looks: Zoom, Teams,
-and Discord run custom RTP stacks in their native apps and keep WebRTC for
-browser compatibility, and the one vendor that controls `libwebrtc` gets its
-features first.
+is the default for browser calls, though its fixed jitter buffer, SDP/ICE/TURN
+complexity, and SFU fan-out limits push larger apps toward custom stacks.
 
 For a staged move from LiveKit or WebRTC, see the [LiveKit and WebRTC migration
 guide](/migrate/livekit).

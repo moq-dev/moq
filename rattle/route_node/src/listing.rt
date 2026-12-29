@@ -1,0 +1,50 @@
+//! What the origin announces, for many readers to share.
+
+use std::collections::BTreeMap;
+
+use kixel_net::{Identity, Path};
+use kixel_node::Node;
+use kixel_route::Attr;
+use scope_view::ScopeView;
+
+/// One claim, as a listing shows it.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// What its publisher says of it.
+    pub item: Attr,
+    /// Whether a request for it has a way now. While it doesn't, the claim may come back or go.
+    pub available: bool,
+}
+
+/// Everything the origin announced when it was taken. It never changes, so a reader needs no lock.
+#[derive(Clone, Drop)]
+pub struct Listing {
+    claims: BTreeMap<(Path, Identity), Listed>,
+}
+
+impl Listing {
+    pub(crate) fn of(node: &Node) -> Listing {
+        let mut claims = BTreeMap::new();
+        for ((identity, path), shown) in node.router().shown() {
+            let listed = Listed { item: shown.item, available: shown.available };
+            claims.insert((path.clone(), identity.clone()), listed);
+        }
+        Listing { claims }
+    }
+
+    /// Every claim, by path.
+    pub fn claims(&self) -> &BTreeMap<(Path, Identity), Listed> {
+        &self.claims
+    }
+
+    /// The claims that `view` allows, each by the path that its holder knows.
+    pub fn seen(&self, view: &ScopeView) -> Vec<(Path, Identity, Listed)> {
+        let mut seen = Vec::new();
+        for ((path, identity), listed) in self.claims.iter() {
+            if let Some(path) = view.shown(path) {
+                seen.push((path, identity.clone(), *listed));
+            }
+        }
+        seen
+    }
+}

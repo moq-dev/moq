@@ -25,7 +25,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use moq_auth::serve::{Denial, Keys, Policy, Server};
-use moq_auth::{Algorithm, Claims, Event, Grant, Key, KeyId, KeySet, Request, Transport, lease};
+use moq_auth::{Algorithm, Claims, Event, Grant, KeyId, Request, SigningKey, Transport, VerifyingSet, lease};
 
 const ALGORITHMS: [Algorithm; 12] = [
 	Algorithm::HS256,
@@ -71,8 +71,8 @@ fn kid(name: &str) -> Option<KeyId> {
 }
 
 /// The half a server verifies with: the public key, or the shared secret.
-fn verifier(key: &Key) -> Key {
-	key.public().unwrap_or_else(|_| key.clone())
+fn verifier(key: &SigningKey) -> moq_auth::VerifyingKey {
+	key.verifying().unwrap()
 }
 
 fn write(path: &Path, contents: &str) {
@@ -88,13 +88,17 @@ fn generate(root: &Path) {
 	for algorithm in ALGORITHMS {
 		let name = format!("{algorithm:?}");
 		let id = name.to_lowercase();
-		let key = Key::generate(algorithm, kid(&id)).unwrap();
+		let key = SigningKey::generate(algorithm, kid(&id)).unwrap();
 		let public = verifier(&key);
 		let dir = root.join(&name);
 		std::fs::create_dir_all(dir.join("dir")).unwrap();
+		key.to_file(dir.join("signing.jwk")).unwrap();
 		public.to_file(dir.join("key.jwk")).unwrap();
 		public.to_file(dir.join("dir").join(format!("{id}.jwk"))).unwrap();
-		KeySet::new([public]).unwrap().to_file(dir.join("set.jwks")).unwrap();
+		VerifyingSet::new([public])
+			.unwrap()
+			.to_file(dir.join("set.jwks"))
+			.unwrap();
 		write(&dir.join("token"), &key.sign(&valid()).unwrap());
 		if algorithm == Algorithm::ES256 {
 			let expired = claims(kio::clock::Manual::WALL_START - Duration::from_secs(1));
@@ -102,13 +106,13 @@ fn generate(root: &Path) {
 		}
 	}
 
-	let keys: Vec<Key> = (0..*SET_SIZES.last().unwrap())
-		.map(|index| Key::generate(Algorithm::ES256, kid(&format!("k{index}"))).unwrap())
+	let keys: Vec<SigningKey> = (0..*SET_SIZES.last().unwrap())
+		.map(|index| SigningKey::generate(Algorithm::ES256, kid(&format!("k{index}"))).unwrap())
 		.collect();
 	let dir = root.join("set");
 	std::fs::create_dir_all(&dir).unwrap();
 	for size in SET_SIZES {
-		KeySet::new(keys[..size].iter().map(verifier))
+		VerifyingSet::new(keys[..size].iter().map(verifier))
 			.unwrap()
 			.to_file(dir.join(format!("{size}.jwks")))
 			.unwrap();
@@ -131,7 +135,7 @@ fn generate(root: &Path) {
 	// Two versions of one kid, swapped in and out while clients present tokens from both.
 	std::fs::create_dir_all(root.join("rotate")).unwrap();
 	for version in ["a", "b"] {
-		let key = Key::generate(Algorithm::ES256, kid("rotate")).unwrap();
+		let key = SigningKey::generate(Algorithm::ES256, kid("rotate")).unwrap();
 		verifier(&key)
 			.to_file(root.join("rotate").join(format!("{version}.jwk")))
 			.unwrap();
@@ -140,16 +144,16 @@ fn generate(root: &Path) {
 			&key.sign(&valid()).unwrap(),
 		);
 	}
-	let stranger = Key::generate(Algorithm::ES256, kid("missing")).unwrap();
+	let stranger = SigningKey::generate(Algorithm::ES256, kid("missing")).unwrap();
 	write(&root.join("set").join("missing"), &stranger.sign(&valid()).unwrap());
 
 	// The other refusals, against the ES256 directory.
 	let refuse = root.join("refuse");
 	// The directory's kid, another key: the signature fails.
-	let forger = Key::generate(Algorithm::ES256, kid("es256")).unwrap();
+	let forger = SigningKey::generate(Algorithm::ES256, kid("es256")).unwrap();
 	write(&refuse.join("forged"), &forger.sign(&valid()).unwrap());
 	write(&refuse.join("unknown_kid"), &keys[0].sign(&valid()).unwrap());
-	let bare = Key::generate(Algorithm::ES256, None).unwrap();
+	let bare = SigningKey::generate(Algorithm::ES256, None).unwrap();
 	write(&refuse.join("missing_kid"), &bare.sign(&valid()).unwrap());
 	write(&refuse.join("malformed"), "not-a-jwt");
 
@@ -287,7 +291,7 @@ fn decide(input: &Decide) -> Result<Grant, Denial> {
 }
 
 mod stage {
-	use moq_auth::{Algorithm, Jwk, Key, KeySet};
+	use moq_auth::{Algorithm, Jwk, VerifyingKey, VerifyingSet};
 	use swole::bench;
 
 	use super::{ALGORITHMS, SET_SIZES, block_on, fixture, read};
@@ -297,13 +301,13 @@ mod stage {
 	}
 
 	#[bench(args = ALGORITHMS, setup = key_text)]
-	fn parse_key(text: &str) -> Key {
+	fn parse_key(text: &str) -> VerifyingKey {
 		text.parse().unwrap()
 	}
 
 	/// A used key, so it holds its crypto material, and a token it verifies.
-	fn used(algorithm: Algorithm) -> (Key, String) {
-		let key = Key::from_file(fixture().join(format!("{algorithm:?}/key.jwk"))).unwrap();
+	fn used(algorithm: Algorithm) -> (moq_auth::VerifyingKey, String) {
+		let key = moq_auth::VerifyingKey::from_file(fixture().join(format!("{algorithm:?}/key.jwk"))).unwrap();
 		let token = read(format!("{algorithm:?}/token"));
 		key.verify(&token).unwrap();
 		(key, token)
@@ -311,23 +315,23 @@ mod stage {
 
 	fn exported(algorithm: Algorithm) -> (Jwk, String) {
 		let (key, token) = used(algorithm);
-		(key.export(), token)
+		(key.to_jwk(), token)
 	}
 
 	/// A fresh import derives the crypto material on first use.
 	#[bench(args = ALGORITHMS, setup = exported)]
 	fn verify_cold((jwk, token): &(Jwk, String)) -> moq_auth::Claims {
-		let key = jwk.clone().import().unwrap();
+		let key = jwk.clone().into_verifying().unwrap();
 		key.verify(token).unwrap()
 	}
 
 	#[bench(args = ALGORITHMS, setup = exported)]
-	fn import((jwk, _): &(Jwk, String)) -> Key {
-		jwk.clone().import().unwrap()
+	fn import((jwk, _): &(Jwk, String)) -> VerifyingKey {
+		jwk.clone().into_verifying().unwrap()
 	}
 
 	#[bench(args = ALGORITHMS, setup = used)]
-	fn verify_warm((key, token): &(Key, String)) -> moq_auth::Claims {
+	fn verify_warm((key, token): &(moq_auth::VerifyingKey, String)) -> moq_auth::Claims {
 		key.verify(token).unwrap()
 	}
 
@@ -359,17 +363,17 @@ mod stage {
 	}
 
 	#[bench(args = SET_SIZES, setup = set_text)]
-	fn parse_set(text: &str) -> KeySet {
+	fn parse_set(text: &str) -> VerifyingSet {
 		text.parse().unwrap()
 	}
 
 	/// A set and the `kid` of its last key.
-	fn set(size: usize) -> (KeySet, String) {
+	fn set(size: usize) -> (VerifyingSet, String) {
 		(set_text(size).parse().unwrap(), format!("k{}", size - 1))
 	}
 
 	#[bench(args = SET_SIZES, setup = set)]
-	fn lookup((set, kid): &(KeySet, String)) -> std::sync::Arc<Key> {
+	fn lookup((set, kid): &(VerifyingSet, String)) -> std::sync::Arc<moq_auth::VerifyingKey> {
 		set.find(kid).unwrap()
 	}
 }
@@ -554,8 +558,8 @@ struct Sessions {
 
 /// A server already holding `live` sessions, each from its own address with its own token.
 fn live(live: usize) -> Sessions {
-	let path = fixture().join("HS256").join("key.jwk");
-	let key = Key::from_file(&path).unwrap();
+	let path = fixture().join("HS256").join("signing.jwk");
+	let key = SigningKey::from_file(&path).unwrap();
 	let mut policy = Policy::default();
 	policy.keys = Some(Keys::File(path));
 	policy.limits.token = Some(usize::MAX);
@@ -581,6 +585,7 @@ fn live(live: usize) -> Sessions {
 		reason: lease::Reason::Shutdown,
 		duration: Duration::ZERO,
 		bytes: moq_auth::Bytes::default(),
+		detail: None,
 	};
 	Sessions { server, connect, end }
 }

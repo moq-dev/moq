@@ -1,0 +1,46 @@
+-- The goals of TRACKS, whose last field has fields itself.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Tracks ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.moq_lite08_wire.crate.needs as needs
+from Rattle.moq_lite08_wire.specs.Info use datagrams_info, track_info
+from Rattle.moq_lite08_wire.specs.Fields use target
+from Rattle.moq_lite08_wire.types use tracks-Listed as Listed
+from std.List use [], append-nil
+from std.Path use sym, ◌∙◌
+
+pub tracks-impl-Message-a-for-Tracks-a-read-returns {𝓁} : needs.tracks-impl-Message-a-for-Tracks-a-read-returns-goal {𝓁}
+tracks-impl-Message-a-for-Tracks-a-read-returns known = record { inverse = λ msg kind is fits.
+    let form = known.args.r.old.form in
+    let one = known.read_target.ensures.inverse msg.target [] (is ∙ sym (append-nil (target form msg.target))) fits in
+    grind (auto, one) }
+
+pub tracks-impl-Listed-a-read-returns-in_err-read-clause-inverse {𝓁} : needs.tracks-impl-Listed-a-read-returns-in_err-read-clause-inverse-goal {𝓁}
+tracks-impl-Listed-a-read-returns-in_err-read-clause-inverse known (Listed.Groups it) kind is fits =
+    let form = known.args.r.old.form in
+    let one = known.read.ensures.inverse it [] (is ∙ sym (append-nil (track_info form it))) fits in
+    grind (auto, one)
+tracks-impl-Listed-a-read-returns-in_err-read-clause-inverse known (Listed.Datagrams it) kind is fits = grind auto
+
+pub tracks-impl-Listed-a-read-returns-in-Groups-clause-inverse {𝓁} : needs.tracks-impl-Listed-a-read-returns-in-Groups-clause-inverse-goal {𝓁}
+tracks-impl-Listed-a-read-returns-in-Groups-clause-inverse known (Listed.Groups it) kind is fits =
+    let form = known.args.r.old.form in
+    let one = known.read.ensures.inverse it [] (is ∙ sym (append-nil (track_info form it))) fits in
+    grind (auto, one)
+tracks-impl-Listed-a-read-returns-in-Groups-clause-inverse known (Listed.Datagrams it) kind is fits = grind auto
+
+pub tracks-impl-Listed-a-read-returns-in_err-read-2-clause-inverse {𝓁} : needs.tracks-impl-Listed-a-read-returns-in_err-read-2-clause-inverse-goal {𝓁}
+tracks-impl-Listed-a-read-returns-in_err-read-2-clause-inverse known (Listed.Groups it) kind is fits = grind auto
+tracks-impl-Listed-a-read-returns-in_err-read-2-clause-inverse known (Listed.Datagrams it) kind is fits =
+    let form = known.args.r.old.form in
+    let one = known.read-in-Datagrams.ensures.inverse it [] (is ∙ sym (append-nil (datagrams_info form it))) fits in
+    grind (auto, one)
+
+pub tracks-impl-Listed-a-read-returns-in-Datagrams-clause-inverse {𝓁} : needs.tracks-impl-Listed-a-read-returns-in-Datagrams-clause-inverse-goal {𝓁}
+tracks-impl-Listed-a-read-returns-in-Datagrams-clause-inverse known (Listed.Groups it) kind is fits = grind auto
+tracks-impl-Listed-a-read-returns-in-Datagrams-clause-inverse known (Listed.Datagrams it) kind is fits =
+    let form = known.args.r.old.form in
+    let one = known.read-in-Datagrams.ensures.inverse it [] (is ∙ sym (append-nil (datagrams_info form it))) fits in
+    grind (auto, one)

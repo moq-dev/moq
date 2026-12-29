@@ -307,3 +307,10 @@ joins! {
 	congested_fmp4: catches_up_once(Format::Fmp4, SHORT);
 	congested_player: catches_up_once(Format::Player, SHORT);
 }
+
+/// With the random schedule and lost-wakeup probe, the relay delivers the older
+/// group first and the viewer runs out of budget after frame 229.
+#[test]
+fn older_wire_seed_1() {
+	kio::clock::sim::run_seeded(1, plays_whole_groups("moq-lite-06", Format::Fmp4, SHORT));
+}

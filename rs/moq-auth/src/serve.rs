@@ -21,7 +21,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use kio::clock::Instant;
 
-use crate::{Access, Event, Grant, Key, KeyId, KeySet, Link, Permissions, Prefixes, Request, Token};
+use crate::{Access, Event, Grant, KeyId, Link, Permissions, Prefixes, Request, Token, VerifyingKey, VerifyingSet};
 
 /// Where the signing keys a `jwt` is verified against come from.
 ///
@@ -42,10 +42,10 @@ pub enum Keys {
 	/// the same keys. Nothing is read from disk: to rotate them, pass a policy holding
 	/// the new set to [`Server::update`], which replaces only this server's keys, and
 	/// hand the new set to every other verifier too, since one still holding the old
-	/// set accepts a removed key until it does. A [`KeySet`] never repeats a `kid`, whether
-	/// built with [`KeySet::new`] or parsed, so the set a token verifies against is
+	/// set accepts a removed key until it does. A [`VerifyingSet`] never repeats a `kid`, whether
+	/// built with [`VerifyingSet::new`] or parsed, so the set a token verifies against is
 	/// the one a file holding the same keys would give.
-	Loaded(Arc<KeySet>),
+	Loaded(Arc<VerifyingSet>),
 }
 
 /// Caps on live sessions, counted from `connect` and `end` events.
@@ -129,17 +129,14 @@ impl From<RuleLink> for Option<Link> {
 	}
 }
 
-/// What sessions presenting one certificate, or any certificate issued under it, are
-/// granted in place of the server-wide mTLS grant. Each field left `None` inherits
-/// the server-wide value; patterns that are set replace the shared ones, never add to them.
-/// Use [`Rule::revoked()`] to refuse any chain containing this certificate.
-///
-/// `#[non_exhaustive]`, so start from [`Rule::default`] and set the fields.
+/// The grant a certificate rule may give in place of the server-wide mTLS grant.
+/// Each field left `None` inherits the server-wide value; patterns that are set
+/// replace the shared ones, never add to them.
 #[serde_with::skip_serializing_none]
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
-pub struct Rule {
+pub struct CertRule {
 	/// What it may publish, rooted at `/`, with an optional bitrate cap.
 	pub publish: Option<Access>,
 	/// What it may subscribe to, rooted at `/`, with an optional bitrate cap.
@@ -152,18 +149,105 @@ pub struct Rule {
 	pub link: Option<RuleLink>,
 	/// The tier stamped on its grants.
 	pub tier: Option<String>,
-	/// Refuse the session if this certificate appears anywhere in the verified chain.
-	/// This overrides all grants, including rules closer to the leaf.
-	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub revoked: bool,
+}
+
+/// What sessions presenting one certificate, or any certificate issued under it, are
+/// granted in place of the server-wide mTLS grant, or whether they are refused.
+///
+/// The TOML representation remains a flat table for compatibility. A table with
+/// `revoked = true` is a [`Rule::Revoked`], while grant fields form a
+/// [`Rule::Grant`]. Contradictory combinations are rejected while parsing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Rule {
+	/// Grant the certificate the listed permissions.
+	Grant(CertRule),
+	/// Refuse any chain containing this certificate.
+	Revoked,
+}
+
+impl Default for Rule {
+	fn default() -> Self {
+		Self::Grant(CertRule::default())
+	}
 }
 
 impl Rule {
 	/// Revoke this certificate and every certificate issued under it.
 	pub fn revoked() -> Self {
+		Self::Revoked
+	}
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleTable {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	publish: Option<Access>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	subscribe: Option<Access>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	push: Option<Prefixes>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	listen: Option<Prefixes>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	link: Option<RuleLink>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	tier: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	revoked: Option<bool>,
+}
+
+impl From<CertRule> for RuleTable {
+	fn from(rule: CertRule) -> Self {
 		Self {
-			revoked: true,
-			..Default::default()
+			publish: rule.publish,
+			subscribe: rule.subscribe,
+			push: rule.push,
+			listen: rule.listen,
+			link: rule.link,
+			tier: rule.tier,
+			revoked: None,
+		}
+	}
+}
+
+impl serde::Serialize for Rule {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let table = match self {
+			Self::Grant(rule) => RuleTable::from(rule.clone()),
+			Self::Revoked => RuleTable {
+				publish: None,
+				subscribe: None,
+				push: None,
+				listen: None,
+				link: None,
+				tier: None,
+				revoked: Some(true),
+			},
+		};
+		table.serialize(serializer)
+	}
+}
+
+impl<'de> serde::Deserialize<'de> for Rule {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let table = RuleTable::deserialize(deserializer)?;
+		let grant = CertRule {
+			publish: table.publish,
+			subscribe: table.subscribe,
+			push: table.push,
+			listen: table.listen,
+			link: table.link,
+			tier: table.tier,
+		};
+		match table.revoked {
+			Some(true) if grant != CertRule::default() => Err(serde::de::Error::custom(
+				"revoked = true cannot be combined with certificate grant fields; remove revoked or all grant fields",
+			)),
+			Some(true) => Ok(Self::Revoked),
+			Some(false) => Err(serde::de::Error::custom("revoked = false is not allowed")),
+			None => Ok(Self::Grant(grant)),
 		}
 	}
 }
@@ -238,22 +322,36 @@ enum Format {
 }
 
 impl Format {
-	fn parse(self, json: &str) -> Result<KeySet, Denial> {
+	fn parse(self, json: &str) -> crate::Result<VerifyingSet> {
 		match self {
 			Self::Key => {
-				let key = json.parse::<Key>().map_err(|_| Denial::UnknownKey)?;
-				Ok(KeySet::new([key]).expect("one key never repeats a kid"))
+				let key = json.parse::<VerifyingKey>()?;
+				Ok(VerifyingSet::new([key]).expect("one key never repeats a kid"))
 			}
-			Self::Set => json
-				.parse()
-				.map_err(|err: crate::Error| Denial::InvalidToken(err.to_string())),
+			Self::Set => json.parse(),
 		}
 	}
 }
 
+fn key_file_error(path: &Path, error: impl std::fmt::Display) -> crate::Error {
+	crate::KeyError::InvalidFile {
+		path: path.display().to_string(),
+		reason: error.to_string(),
+	}
+	.into()
+}
+
+fn validate_key_file(path: &Path, format: Format) -> crate::Result<()> {
+	let json = std::fs::read_to_string(path).map_err(|error| key_file_error(path, error))?;
+	format
+		.parse(&json)
+		.map(|_| ())
+		.map_err(|error| key_file_error(path, error))
+}
+
 struct Cached {
 	stamp: (kio::clock::Wall, u64),
-	keys: Arc<KeySet>,
+	keys: Arc<VerifyingSet>,
 }
 
 impl std::fmt::Debug for KeyCache {
@@ -265,10 +363,11 @@ impl std::fmt::Debug for KeyCache {
 impl KeyCache {
 	/// The keys in `path`, parsed again only when its modification time or size changed
 	/// since they were cached. A file that is gone forgets its keys.
-	async fn load(&self, path: &Path, format: Format) -> Result<Arc<KeySet>, Denial> {
+	async fn load(&self, path: &Path, format: Format) -> Result<Arc<VerifyingSet>, Denial> {
 		let lock = || self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 		let entry = (path.to_owned(), format);
 		let Ok(meta) = tokio::fs::metadata(path).await else {
+			tracing::warn!(path = %path.display(), "configured auth key file is missing or unreadable during reload");
 			lock().remove(&entry);
 			return Err(Denial::UnknownKey);
 		};
@@ -280,8 +379,16 @@ impl KeyCache {
 		{
 			return Ok(cached.keys.clone());
 		}
-		let json = tokio::fs::read_to_string(path).await.map_err(|_| Denial::UnknownKey)?;
-		let keys = Arc::new(format.parse(&json)?);
+		let json = tokio::fs::read_to_string(path).await.map_err(|error| {
+			lock().remove(&entry);
+			tracing::warn!(path = %path.display(), reason = %error, "failed to reload auth key file");
+			Denial::UnknownKey
+		})?;
+		let keys = Arc::new(format.parse(&json).map_err(|error| {
+			lock().remove(&entry);
+			tracing::warn!(path = %path.display(), reason = %error, "failed to parse auth key file during reload");
+			Denial::UnknownKey
+		})?);
 		// A file without a modification time this clock holds parses every time.
 		if let Some(stamp) = stamp {
 			lock().insert(
@@ -475,7 +582,7 @@ impl Policy {
 
 	/// Keep the nearest rule while checking its issuers for revocation. A relay
 	/// that predates [`chain`](crate::Peer::chain) reports only the leaf.
-	fn rule(&self, peer: &crate::Peer) -> Result<Option<&Rule>, Denial> {
+	fn rule(&self, peer: &crate::Peer) -> Result<Option<&CertRule>, Denial> {
 		if self.certificates.is_empty() {
 			return Ok(None);
 		}
@@ -487,10 +594,12 @@ impl Policy {
 		for hash in chain {
 			let fingerprint = hash.parse::<Fingerprint>().map_err(|_| Denial::MalformedChain)?;
 			if let Some(rule) = self.certificates.get(&fingerprint) {
-				if rule.revoked {
-					return Err(Denial::Revoked);
+				match rule {
+					Rule::Revoked => return Err(Denial::Revoked),
+					Rule::Grant(rule) => {
+						nearest.get_or_insert(rule);
+					}
 				}
-				nearest.get_or_insert(rule);
 			}
 		}
 		Ok(nearest)
@@ -552,12 +661,7 @@ fn authorize(rules: &Permissions, path: &str) -> Result<Permissions, Denial> {
 /// is refused, never decided on the anonymous or mTLS rules.
 fn jwt(request: &Request) -> Result<Option<Cow<'_, str>>, Denial> {
 	let query = match (request.event.auth(), &request.token) {
-		// TEMPORARY migration: a relay before this change rewrote an attached credential into
-		// `jwt` in the query and cleared the token. Delete once no such relay runs beside us.
-		(Some(_), None) => match query_jwt(request)? {
-			Some(jwt) => Some(jwt),
-			None => return Err(Denial::MalformedToken("an attachment needs a token".into())),
-		},
+		(Some(_), None) => return Err(Denial::MalformedToken("an attachment needs a token".into())),
 		(Some(_), Some(_)) => None,
 		(None, _) => query_jwt(request)?,
 	};
@@ -833,6 +937,7 @@ impl Server {
 	/// a bound, bounds grants past the clock's range, caps sessions without the
 	/// re-check that ages out a dead relay's, or stamps an invalid tier.
 	pub fn new(policy: Policy) -> crate::Result<Self> {
+		Self::validate_keys(&policy)?;
 		Ok(Self {
 			policy: Arc::new(std::sync::RwLock::new(Arc::new(Self::validate(policy)?))),
 			sessions: Default::default(),
@@ -844,6 +949,9 @@ impl Server {
 	/// keeping the current one then. Live sessions take it at their next re-check, and
 	/// the session table carries over.
 	pub fn update(&self, policy: Policy) -> crate::Result<()> {
+		if let Err(error) = Self::validate_keys(&policy) {
+			tracing::warn!(reason = %error, "configured auth key source is invalid during policy update");
+		}
 		let policy = Arc::new(Self::validate(policy)?);
 		*self.policy.write().unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
 		Ok(())
@@ -856,8 +964,38 @@ impl Server {
 			.clone()
 	}
 
+	fn validate_keys(policy: &Policy) -> crate::Result<()> {
+		match &policy.keys {
+			Some(Keys::File(path)) => validate_key_file(path, Format::Key)?,
+			Some(Keys::Set(path)) => validate_key_file(path, Format::Set)?,
+			Some(Keys::Dir(dir)) => {
+				let entries = std::fs::read_dir(dir).map_err(|error| key_file_error(dir, error))?;
+				for entry in entries {
+					let entry = entry.map_err(|error| key_file_error(dir, error))?;
+					let path = entry.path();
+					// A key directory is a collection of `{kid}.jwk` files. Ignore
+					// operator notes and other unrelated entries, while following symlinks.
+					if path.extension().and_then(|ext| ext.to_str()) != Some("jwk") {
+						continue;
+					}
+					if std::fs::metadata(&path)
+						.map_err(|error| key_file_error(&path, error))?
+						.is_file()
+					{
+						validate_key_file(&path, Format::Key)?;
+					}
+				}
+			}
+			Some(Keys::Loaded(_)) | None => {}
+		}
+		Ok(())
+	}
+
 	fn validate(policy: Policy) -> crate::Result<Policy> {
-		let tiers = policy.certificates.values().filter_map(|rule| rule.tier.as_ref());
+		let tiers = policy.certificates.values().filter_map(|rule| match rule {
+			Rule::Grant(rule) => rule.tier.as_ref(),
+			Rule::Revoked => None,
+		});
 		for tier in policy.tier.iter().chain(tiers) {
 			crate::tier::validate(tier)?;
 		}

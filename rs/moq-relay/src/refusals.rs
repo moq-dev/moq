@@ -86,6 +86,7 @@ impl Refusals {
 			.refusal_tier(tier)
 			.refuse(moq_net::stats::Refusal::new(label, err.into()).with_endpoint(endpoint(request)));
 	}
+	#[cfg(all(feature = "web", feature = "metrics"))]
 	pub(crate) fn snapshot(&self) -> moq_net::stats::Refusals {
 		let mut counts = moq_net::stats::Refusals::default();
 		for (_, presence) in self.registry.snapshot().sessions() {

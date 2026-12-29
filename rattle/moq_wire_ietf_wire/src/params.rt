@@ -1,0 +1,290 @@
+//! The parameters of requests and of their answers.
+//!
+//! A value has no length of its own, so a parameter that a message may not have can't be skipped, and closes the session.
+
+use kixel_net::Path;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+use crate::error::Fault;
+use crate::filter::{Fill, Filter, Location, Order};
+use crate::kvp::MAX_PAIRS;
+use crate::names;
+use crate::token::{self, Token};
+use crate::version::Version;
+
+const OBJECT_DELIVERY_TIMEOUT: u64 = 0x02;
+const AUTHORIZATION_TOKEN: u64 = 0x03;
+const RENDEZVOUS_TIMEOUT: u64 = 0x04;
+const SUBGROUP_DELIVERY_TIMEOUT: u64 = 0x06;
+const EXPIRES: u64 = 0x08;
+const LARGEST_OBJECT: u64 = 0x09;
+const FILL_TIMEOUT: u64 = 0x0a;
+const FORWARD: u64 = 0x10;
+const PAUSED: u64 = 0x11;
+const SUBSCRIBER_PRIORITY: u64 = 0x20;
+const LOCATION_FILTER: u64 = 0x21;
+const GROUP_ORDER: u64 = 0x22;
+const FILL_PARAMETERS: u64 = 0x23;
+const NEW_GROUP_REQUEST: u64 = 0x32;
+const TRACK_NAMESPACE_PREFIX: u64 = 0x34;
+const INCLUDE_PROPERTIES: u64 = 0x35;
+const SUBSCRIBE_TRACKS_ID: u64 = 0x36;
+/// Of the MoQ Hidden extension.
+const HIDDEN: u64 = 0x40b5e;
+
+/// Which message has the parameters.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Of {
+    /// TRACK_STATUS too.
+    Subscribe,
+    Update,
+    Fetch,
+    /// Any answer that has some.
+    Ok,
+    PublishNamespace,
+    SubscribeNamespace,
+    SubscribeTracks,
+    Publish,
+    /// Only draft 18 has an answer of its own for a PUBLISH.
+    PublishOk,
+    Nothing,
+}
+
+impl Of {
+    fn has(self, key: u64, version: Version) -> bool {
+        let since20 = version.since(20);
+        let is_range = since20 && key >= 0x25 && key <= 0x28;
+        match self {
+            Of::Subscribe => match key {
+                OBJECT_DELIVERY_TIMEOUT | AUTHORIZATION_TOKEN | RENDEZVOUS_TIMEOUT | SUBGROUP_DELIVERY_TIMEOUT => true,
+                SUBSCRIBER_PRIORITY | LOCATION_FILTER | GROUP_ORDER | NEW_GROUP_REQUEST => true,
+                FORWARD => !version.since(23),
+                PAUSED => version.since(23),
+                FILL_PARAMETERS | INCLUDE_PROPERTIES => since20,
+                _ => is_range,
+            },
+            Of::Update => match key {
+                OBJECT_DELIVERY_TIMEOUT | AUTHORIZATION_TOKEN | SUBGROUP_DELIVERY_TIMEOUT => true,
+                SUBSCRIBER_PRIORITY | LOCATION_FILTER | NEW_GROUP_REQUEST => true,
+                FORWARD => !version.since(23),
+                TRACK_NAMESPACE_PREFIX => true,
+                PAUSED => version.since(23),
+                FILL_PARAMETERS => since20,
+                0x29 => since20,
+                _ => is_range,
+            },
+            Of::Fetch => match key {
+                AUTHORIZATION_TOKEN | FILL_TIMEOUT | SUBSCRIBER_PRIORITY | GROUP_ORDER => true,
+                LOCATION_FILTER | INCLUDE_PROPERTIES => since20,
+                _ => is_range,
+            },
+            Of::Ok => key == EXPIRES || key == LARGEST_OBJECT,
+            Of::PublishNamespace => key == AUTHORIZATION_TOKEN,
+            Of::SubscribeNamespace => key == AUTHORIZATION_TOKEN || key == HIDDEN,
+            Of::SubscribeTracks => match key {
+                AUTHORIZATION_TOKEN => true,
+                FORWARD => !version.since(23),
+                PAUSED => version.since(23),
+                OBJECT_DELIVERY_TIMEOUT | RENDEZVOUS_TIMEOUT | SUBGROUP_DELIVERY_TIMEOUT => since20,
+                SUBSCRIBER_PRIORITY | LOCATION_FILTER | GROUP_ORDER | FILL_PARAMETERS => since20,
+                NEW_GROUP_REQUEST | INCLUDE_PROPERTIES | 0x29 => since20,
+                _ => is_range,
+            },
+            Of::Publish => match key {
+                AUTHORIZATION_TOKEN | EXPIRES | LARGEST_OBJECT => true,
+                FORWARD => !version.since(23),
+                PAUSED => version.since(23),
+                OBJECT_DELIVERY_TIMEOUT | SUBGROUP_DELIVERY_TIMEOUT => since20,
+                SUBSCRIBER_PRIORITY | LOCATION_FILTER | GROUP_ORDER => since20,
+                FILL_PARAMETERS | SUBSCRIBE_TRACKS_ID => version.since(23),
+                _ => false,
+            },
+            Of::PublishOk => key == FORWARD,
+            Of::Nothing => false,
+        }
+    }
+}
+
+/// Every parameter that means something here. `None` where the message had none.
+#[derive(Clone, Drop, PartialEq, Eq, Default)]
+pub struct Params {
+    pub token: Option<Token>,
+    /// How long the peer waits for someone to publish the track, in milliseconds.
+    pub rendezvous: Option<u64>,
+    pub largest: Option<Location>,
+    /// Whether objects are wanted now. Draft 23 asks the opposite, which nobody has to know.
+    pub forward: Option<bool>,
+    pub priority: Option<u8>,
+    pub filter: Option<Filter>,
+    pub order: Option<Order>,
+    pub fill: Option<Fill>,
+    /// It has a filter by subgroup, object, priority, or property.
+    pub is_ranged: bool,
+    pub new_group: Option<u64>,
+    /// Which namespaces are wanted instead.
+    pub prefix: Option<Path>,
+    /// Whether the answer has the track's properties.
+    pub properties: Option<bool>,
+    pub hidden: Option<bool>,
+}
+
+impl Params {
+    pub fn read(r: &mut Decoder<'_>, of: Of, version: Version) -> Result<Params, Fault> {
+        let count = r.varint()?;
+        if count > MAX_PAIRS as u64 {
+            return Err(Fault::from(DecodeError::TooMany));
+        }
+        let mut params = Params::default();
+        let mut tokens = Vec::new();
+        let mut key: u64 = 0;
+        for it in 0..count {
+            let delta = r.varint()?;
+            let Some(next) = key.checked_add(delta) else { return Err(Fault::from(DecodeError::BoundsExceeded)) };
+            key = next;
+            if !of.has(key, version) {
+                return Err(Fault::from(DecodeError::InvalidValue));
+            }
+            let may_repeat = key == AUTHORIZATION_TOKEN || (key >= 0x25 && key <= 0x29);
+            if it > 0 && delta == 0 && !may_repeat {
+                return Err(Fault::from(DecodeError::Duplicate));
+            }
+            if key == AUTHORIZATION_TOKEN {
+                tokens.push(token::of_request(r.bytes()?, version)?);
+            } else {
+                params.read_one(r, key, version)?;
+            }
+        }
+        // Last, since a message that is malformed costs the session whatever its tokens are.
+        params.token = token::single(tokens)?;
+        Ok(params)
+    }
+
+    fn read_one(&mut self, r: &mut Decoder<'_>, key: u64, version: Version) -> Result<(), DecodeError> {
+        match key {
+            RENDEZVOUS_TIMEOUT => self.rendezvous = Some(r.varint()?),
+            LARGEST_OBJECT => self.largest = Some(Location::read(r)?),
+            FORWARD => self.forward = Some(r.bool()?),
+            PAUSED => self.forward = Some(!r.bool()?),
+            SUBSCRIBER_PRIORITY => self.priority = Some(r.u8()?),
+            LOCATION_FILTER => self.filter = Some(Filter::read(r, version)?),
+            GROUP_ORDER => self.order = Some(Order::read(r)?),
+            FILL_PARAMETERS => self.fill = Some(Fill::read(r, version)?),
+            NEW_GROUP_REQUEST => self.new_group = Some(r.varint()?),
+            TRACK_NAMESPACE_PREFIX => self.prefix = Some(names::read(r)?),
+            INCLUDE_PROPERTIES => self.properties = Some(r.bool()?),
+            HIDDEN => match r.varint()? {
+                0 => self.hidden = Some(false),
+                1 => self.hidden = Some(true),
+                _ => return Err(DecodeError::InvalidValue),
+            },
+            // Timeouts, which cost more to keep than what they would save, and what a namespace says as well.
+            OBJECT_DELIVERY_TIMEOUT | SUBGROUP_DELIVERY_TIMEOUT | EXPIRES | FILL_TIMEOUT | SUBSCRIBE_TRACKS_ID => {
+                r.varint()?;
+            }
+            _ => {
+                r.bytes()?;
+                self.is_ranged = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes those that the message has in this draft. An old peer closes the session over one that it doesn't know, so what
+    /// it can't be asked for it isn't.
+    pub fn write(&self, w: &mut Encoder, of: Of, version: Version) -> Result<(), EncodeError> {
+        let mut list = List { body: Encoder::new(Vec::new(), w.form()), count: 0, prior: 0, of, version };
+        if let Some(token) = &self.token {
+            if let Some(w) = list.next(AUTHORIZATION_TOKEN)? {
+                w.bytes(&token::write(token, version)?)?;
+            }
+        }
+        if let Some(millis) = self.rendezvous {
+            if let Some(w) = list.next(RENDEZVOUS_TIMEOUT)? {
+                w.varint(millis)?;
+            }
+        }
+        if let Some(largest) = self.largest {
+            if let Some(w) = list.next(LARGEST_OBJECT)? {
+                largest.write(w)?;
+            }
+        }
+        if let Some(forward) = self.forward {
+            if let Some(w) = list.next(FORWARD)? {
+                w.bool(forward);
+            }
+            if let Some(w) = list.next(PAUSED)? {
+                w.bool(!forward);
+            }
+        }
+        if let Some(priority) = self.priority {
+            if let Some(w) = list.next(SUBSCRIBER_PRIORITY)? {
+                w.u8(priority);
+            }
+        }
+        if let Some(filter) = self.filter {
+            // None is the same as everything.
+            if filter != Filter::All {
+                if let Some(w) = list.next(LOCATION_FILTER)? {
+                    filter.write(w, version)?;
+                }
+            }
+        }
+        if let Some(order) = self.order {
+            if let Some(w) = list.next(GROUP_ORDER)? {
+                w.u8(order.code());
+            }
+        }
+        if let Some(fill) = self.fill {
+            if let Some(w) = list.next(FILL_PARAMETERS)? {
+                fill.write(w, version)?;
+            }
+        }
+        if let Some(group) = self.new_group {
+            if let Some(w) = list.next(NEW_GROUP_REQUEST)? {
+                w.varint(group)?;
+            }
+        }
+        if let Some(prefix) = &self.prefix {
+            if let Some(w) = list.next(TRACK_NAMESPACE_PREFIX)? {
+                names::write(w, prefix)?;
+            }
+        }
+        if self.properties == Some(false) {
+            if let Some(w) = list.next(INCLUDE_PROPERTIES)? {
+                w.bool(false);
+            }
+        }
+        if self.hidden == Some(true) {
+            if let Some(w) = list.next(HIDDEN)? {
+                w.varint(1)?;
+            }
+        }
+        let List { body, count, .. } = list;
+        w.varint(count)?;
+        w.slice(&body.finish());
+        Ok(())
+    }
+}
+
+/// What is written so far.
+#[derive(Drop)]
+struct List {
+    body: Encoder,
+    count: u64,
+    prior: u64,
+    of: Of,
+    version: Version,
+}
+
+impl List {
+    /// Where the value goes, or `None` if the message may not have it.
+    fn next(&mut self, key: u64) -> Result<Option<&mut Encoder>, EncodeError> {
+        if !self.of.has(key, self.version) {
+            return Ok(None);
+        }
+        self.body.varint(key.saturating_sub(self.prior))?;
+        self.prior = key;
+        self.count = self.count.saturating_add(1);
+        Ok(Some(&mut self.body))
+    }
+}

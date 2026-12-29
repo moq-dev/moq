@@ -1,0 +1,76 @@
+//! Maps to sets, which never keep an empty set.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kixel_net::Path;
+use kixel_route::prefix::below;
+use kixel_route::{Hop, NodeName};
+
+/// Files `value` under `key`, and says whether it is new there.
+pub fn file<K: Ord + Drop, V: Ord + Drop>(map: &mut BTreeMap<K, BTreeSet<V>>, key: K, value: V) -> bool {
+    map.entry(key).or_default().insert(value)
+}
+
+/// Takes `value` from under `key`, and says whether that was the last one there.
+pub fn unfile<K: Ord + Drop, V: Ord + Drop>(map: &mut BTreeMap<K, BTreeSet<V>>, key: &K, value: &V) -> bool {
+    let Some(values) = map.get_mut(key) else { return false };
+    values.remove(value);
+    if !values.is_empty() {
+        return false;
+    }
+    map.remove(key);
+    true
+}
+
+/// Adds every value of `more`.
+pub fn join<T: Ord + Drop>(all: &mut BTreeSet<T>, more: Vec<T>) {
+    for value in more {
+        all.insert(value);
+    }
+}
+
+/// A copy of everything in a set.
+pub fn copied<T: Ord + Copy>(set: &BTreeSet<T>) -> Vec<T> {
+    let mut all = Vec::with_capacity(set.len());
+    for value in set {
+        all.push(*value);
+    }
+    all
+}
+
+/// The paths at or above `path`, the deepest first.
+pub fn covering(path: &Path) -> Vec<Path> {
+    let mut all = path.ancestors();
+    all.reverse();
+    all
+}
+
+/// Drop exactly the paths covered by an edit, including the prefix itself.
+pub fn remove_region<V: Drop>(map: &mut BTreeMap<Path, V>, prefix: &Path) -> Vec<(Path, V)> {
+    let mut paths: Vec<Path> = Vec::new();
+    if map.contains_key(prefix) {
+        paths.push(prefix.clone());
+    }
+    for (path, _) in below(map, prefix) {
+        paths.push(path.clone());
+    }
+    let mut removed = Vec::new();
+    for path in paths {
+        if let Some(entry) = map.remove_entry(&path) {
+            removed.push(entry);
+        }
+    }
+    removed
+}
+
+/// The entries of the hops of `node`, whatever their sessions.
+pub fn of_node<'a, V>(map: &'a BTreeMap<Hop, V>, node: NodeName) -> Vec<(&'a Hop, &'a V)> {
+    let mut found = Vec::new();
+    for (hop, value) in map.range(Hop::first_of(node)..) {
+        if hop.node != node {
+            break;
+        }
+        found.push((hop, value));
+    }
+    found
+}

@@ -5,6 +5,7 @@ use super::*;
 use crate::test::*;
 use crate::wire::test as peer;
 
+mod burst;
 mod forward;
 mod ingest;
 mod play;
@@ -152,7 +153,9 @@ async fn connect_result_advertises_capabilities() {
 #[tokio::test]
 async fn a_full_table_of_idle_sockets_still_admits_a_publisher() {
 	kio::clock::host_time(); // real RTMP over TCP
-	let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config::default())
+		.await
+		.unwrap();
 	for index in 0..128 {
 		let source = std::net::Ipv4Addr::new(10, 0, 0, index % 8);
 		server.pending.push(source.into(), std::future::pending());
@@ -163,7 +166,9 @@ async fn a_full_table_of_idle_sockets_still_admits_a_publisher() {
 #[tokio::test]
 async fn dual_stack_listener_accepts_an_ipv4_publisher() {
 	kio::clock::host_time();
-	let mut server = Server::bind("[::]:0".parse().unwrap()).await.unwrap();
+	let mut server = Server::bind("[::]:0".parse().unwrap(), Config::default())
+		.await
+		.unwrap();
 	accept_one(&mut server, None, true).await;
 }
 
@@ -236,7 +241,7 @@ async fn accept_one(server: &mut Server, tls: Option<&tokio_rustls::TlsConnector
 fn tls_fixture() -> (std::sync::Arc<rustls::ServerConfig>, tokio_rustls::TlsConnector) {
 	let identity = moq_tokio::tls::Identity::generate(["localhost"]).unwrap();
 	let mut connect = moq_tokio::tls::Connect::default();
-	connect.fingerprint = vec![identity.fingerprint().to_string()];
+	connect.trust = moq_tokio::tls::Trust::fingerprints([identity.fingerprint()]).unwrap();
 	let mut listen = moq_tokio::tls::Listen::default();
 	listen.identity = Some(identity);
 	let connector = std::sync::Arc::new(connect.build().unwrap()).into();
@@ -248,12 +253,17 @@ fn tls_fixture() -> (std::sync::Arc<rustls::ServerConfig>, tokio_rustls::TlsConn
 #[tokio::test]
 async fn a_server_yields_each_request() {
 	kio::clock::host_time(); // real RTMP over TCP
-	let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config::default())
+		.await
+		.unwrap();
 	for publish in [true, false] {
 		accept_one(&mut server, None, publish).await;
 	}
-	let (config, connector) = tls_fixture();
-	let mut server = server.with_tls(Tls::Optional(config));
+	let (tls, connector) = tls_fixture();
+	let config = Config {
+		tls: Tls::Optional(tls),
+	};
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), config).await.unwrap();
 	accept_one(&mut server, Some(&connector), true).await;
 	accept_one(&mut server, None, false).await;
 }
@@ -263,11 +273,11 @@ async fn a_server_yields_each_request() {
 #[tokio::test]
 async fn rtmps_required_refuses_plaintext() {
 	kio::clock::host_time(); // real RTMP over TCP
-	let (config, connector) = tls_fixture();
-	let mut server = Server::bind("127.0.0.1:0".parse().unwrap())
-		.await
-		.unwrap()
-		.with_tls(Tls::Required(config));
+	let (tls, connector) = tls_fixture();
+	let config = Config {
+		tls: Tls::Required(tls),
+	};
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), config).await.unwrap();
 	let addr = server.local_addr().unwrap();
 
 	// The connection is handled inside `accept`, so drive it while the plaintext client

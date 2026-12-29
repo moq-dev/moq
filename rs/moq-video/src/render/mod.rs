@@ -43,7 +43,7 @@
 //!
 //! // Bind each layer's `planes` and draw them all in one pass.
 //! # let draw = |_: &[moq_video::render::Imported]| -> wgpu::CommandBuffer { todo!() };
-//! let submission = queue.submit([draw(&layers)]);
+//! let submission = queue.submit([draw(&layers)]).expect("submit render");
 //! importer.retain(submission, layers.iter().filter_map(|layer| layer.keepalive.clone()));
 //! # Ok(())
 //! # }
@@ -60,8 +60,8 @@
 // `PixelBuffer` is deliberately not a doc link: the variant is Apple-only, so a
 // link to it fails the `-D warnings` rustdoc build on every other platform.
 //!
-//! Linux callers open the device with [`request_device`], which enables
-//! [`wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF`] for that import. A CPU
+//! Linux callers open the device with [`request_device`]. wgpu enables DMA-BUF
+//! import wherever the Vulkan driver supports it. A CPU
 //! frame is uploaded as planes. Any other GPU surface, and any import that
 //! fails, is an error rather than a download, so a frame's path is settled
 //! where it is produced: decode or capture with [`output`] of the device to

@@ -350,6 +350,13 @@ impl ReceiveWindow {
 	}
 }
 
+/// The smallest connection receive window a transport that leases may offer: 1 MiB.
+///
+/// A session keeps each unit it is still assembling leased, and a unit larger than the
+/// window can never complete, so no protocol may assemble a unit that, with its framing,
+/// exceeds this.
+pub const MIN_RECEIVE_WINDOW: u64 = 1024 * 1024;
+
 /// Limits to change on a live session with [`poll::Session::set_limits`]. Each `None` leaves
 /// its limit as it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -490,19 +497,11 @@ pub mod poll {
 		/// handle is dropped and its streams finish.
 		fn send_group(&self, priority: i64) -> Option<<Self::SendStream as SendStream>::Group>;
 
-		/// Send a contiguous datagram. See [`Self::send_datagram_buf`] for scheduling and delivery.
-		#[deprecated(note = "use send_datagram_buf instead (send_datagram will be removed in 0.23)")]
-		fn send_datagram(
-			&self,
-			payload: Bytes,
-			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
-		) -> Result<(), Self::Error>;
-
 		/// Send the remaining bytes as one datagram scheduled by `options`, best-effort.
 		///
 		/// Consumes the buffer on success. On error the cursor may have advanced.
 		/// Chain a header onto a [`Bytes`] payload so transports can retain the payload
-		/// without copying it. The default coalesces chunks for older transports.
+		/// without copying it.
 		///
 		/// The datagram is ranked among its group's streams by its priority, like a stream's
 		/// own [priority](SendStream::set_priority), and goes ahead of a stream of equal
@@ -521,10 +520,7 @@ pub mod poll {
 			&self,
 			payload: &mut dyn Buf,
 			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
-		) -> Result<(), Self::Error> {
-			#[expect(deprecated, reason = "fallback for older transports until 0.23")]
-			self.send_datagram(payload.copy_to_bytes(payload.remaining()), options)
-		}
+		) -> Result<(), Self::Error>;
 
 		/// Poll until the transport has little queued ahead of a datagram sent with `options`.
 		///
@@ -797,13 +793,6 @@ pub mod poll {
 			(**self).send_group(priority)
 		}
 
-		fn send_datagram(
-			&self,
-			mut payload: Bytes,
-			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
-		) -> Result<(), Self::Error> {
-			self.send_datagram_buf(&mut payload, options)
-		}
 		fn send_datagram_buf(
 			&self,
 			payload: &mut dyn bytes::Buf,

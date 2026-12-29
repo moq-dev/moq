@@ -19,7 +19,7 @@
 //! caller spawns on its runtime or polls as one of its own tasks.
 //!
 //! `moq-video` includes a pure-Rust H.264 decoder. Enable `mediacodec`, `nvidia`, `v4l2`, or
-//! `vaapi` for hardware decoding, `openh264` for faster software H.264, or `vpx` for VP8/VP9.
+//! `vaapi` for hardware decoding, or `vpx` for VP8/VP9.
 //! Speaker output requires `speaker`. If no decoder can play a rendition, the player reports
 //! why through [`Status::Failed`].
 //!

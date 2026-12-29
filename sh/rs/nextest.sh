@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../workers.sh
+source "$(dirname "$0")/../workers.sh"
 
 # nextest has no environment binding for this flag. Explicit runner options
 # take precedence; arguments after `--` are test filters instead.
@@ -26,6 +28,8 @@ fi
 # calls and caller overrides take precedence.
 if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
     export TOKIO_WORKER_THREADS="${TOKIO_WORKER_THREADS-2}"
+    if [[ -z "${NEXTEST_TEST_THREADS+x}" ]]; then NEXTEST_TEST_THREADS=$(moq_workers); fi
+    export NEXTEST_TEST_THREADS
 fi
 
 # Rings share the user's locked-memory accounting across processes. Hosted CI

@@ -13,15 +13,17 @@ pub use kixel_net::auth::{EmptyToken, Token};
 
 /// The tokens a connection presents on every session it dials, and the peer's answer to them.
 ///
-/// The first is the connection credential, which each dial carries in SETUP or its URL,
-/// unless the URL already has a `?jwt=`. Every other token rides its own AUTH stream on the
-/// sessions of [`handle`](Self::handle), widening the grant. Replacing them presents the new
-/// ones on the live session at once, withdrawing the granted ones they replace only after
-/// every new one has its answer, so the grant never narrows in between.
+/// The first is the connection credential, which each dial carries in SETUP or its URL. Every
+/// other token rides its own AUTH stream on the sessions of [`handle`](Self::handle), widening
+/// the grant. A caller-configured URL carrying `?jwt=` cannot be combined with a non-empty token
+/// set. A peer-supplied GOAWAY redirect may carry one, which when non-empty is that dial's
+/// connection credential instead, so every token, the first included, rides AUTH. Replacing them presents the new ones on the live session at once, withdrawing the granted
+/// ones they replace only after every new one has its answer, so the grant never narrows in
+/// between.
 ///
-/// [`Reconnect::with_tokens`](crate::Reconnect::with_tokens) presents them on every dial,
-/// whose [`Attempt::client`](crate::reconnect::Attempt::client) builds each session on
-/// [`handle`](Self::handle); aborting the handle ends the policy.
+/// [`Reconnect::new`](crate::Reconnect::new) presents them on every dial, whose
+/// [`Attempt::client`](crate::reconnect::Attempt::client) builds each session on [`handle`](Self::handle);
+/// aborting the handle ends the policy.
 ///
 /// With [per-dial signing](crate::Reconnect::with_dials), each set belongs only to the
 /// session it was signed for. Clones observe the latest dial's set.
@@ -53,6 +55,15 @@ impl Dial {
 }
 
 impl Tokens {
+	/// Whether this handle currently has no caller-configured tokens to present.
+	pub fn is_empty(&self) -> bool {
+		let state = self.handle.state.read();
+		state
+			.configured
+			.as_ref()
+			.is_none_or(|configured| configured.tokens.is_empty())
+	}
+
 	/// Once a signer owns the set, only a dial can replace it.
 	pub(crate) fn drive(&self) {
 		let mut state = self.handle.state.lock();
@@ -760,6 +771,14 @@ fn target_query(url: &Url) -> Option<String> {
 			.and_then(|(_, path)| path.split_once('?').map(|(_, query)| query.to_string())),
 		_ => url.query().map(str::to_string),
 	}
+}
+
+/// Whether the URL carries a `jwt` query parameter, including an empty one.
+pub fn has_jwt(url: &Url) -> bool {
+	let outer = url.query_pairs().any(|(key, _)| key == "jwt");
+	let target = target_query(url)
+		.is_some_and(|query| url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "jwt"));
+	outer || target
 }
 
 /// The non-empty `jwt` the URL's request target already carries.

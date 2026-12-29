@@ -13,28 +13,28 @@ fn claims() -> Claims {
 }
 
 mod jwt {
-	use moq_auth::{Algorithm, Claims, Key};
+	use moq_auth::{Algorithm, Claims, SigningKey, VerifyingKey};
 	use swole::bench;
 
 	use super::{ALGORITHMS, claims};
 
-	fn signer(algorithm: Algorithm) -> (Key, Claims) {
-		(Key::generate(algorithm, None).unwrap(), claims())
+	fn signer(algorithm: Algorithm) -> (SigningKey, Claims) {
+		(SigningKey::generate(algorithm, None).unwrap(), claims())
 	}
 
 	#[bench(args = ALGORITHMS, setup = signer)]
-	fn sign((key, claims): &(Key, Claims)) -> String {
+	fn sign((key, claims): &(SigningKey, Claims)) -> String {
 		key.sign(claims).unwrap()
 	}
 
-	fn token(algorithm: Algorithm) -> (Key, String) {
-		let key = Key::generate(algorithm, None).unwrap();
+	fn token(algorithm: Algorithm) -> (VerifyingKey, String) {
+		let key = SigningKey::generate(algorithm, None).unwrap();
 		let token = key.sign(&claims()).unwrap();
-		(key, token)
+		(key.verifying().unwrap(), token)
 	}
 
 	#[bench(args = ALGORITHMS, setup = token)]
-	fn verify((key, token): &(Key, String)) -> Claims {
+	fn verify((key, token): &(VerifyingKey, String)) -> Claims {
 		key.verify(token).unwrap()
 	}
 }

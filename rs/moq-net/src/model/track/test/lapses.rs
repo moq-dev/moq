@@ -80,6 +80,102 @@ fn a_new_feed_lapses_every_group_past_the_max_age() {
 	}
 }
 
+/// A read resumes a copy that sat unfed. If the new feed aborts before it can replace
+/// the expired group, the reader can drain only the fresh successor.
+#[test]
+fn an_aborted_feed_leaves_no_lapsed_group_to_drain() {
+	let age = Duration::from_secs(1);
+	let producer = unfed_copy(age);
+	elapse(&producer, age);
+	let mut reader = producer.subscribe(Subscription::default().with_range(1000..));
+	producer.set_fed(Fed::All);
+	land(&producer, 2000);
+	producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+	assert_eq!(drain_groups(&mut reader), [2000]);
+}
+
+/// A bounded feed can fail without another subscription ever replacing it.
+#[test]
+fn a_bounded_feed_checks_for_lapses_when_it_aborts() {
+	let age = Duration::from_secs(1);
+	let producer = unfed_copy(age);
+	producer.set_fed(Fed::Groups(std::iter::once(0..1001).collect()));
+	let mut reader = producer.subscribe(Subscription::default().with_range(1000..));
+	elapse(&producer, age);
+	producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
+	assert!(drain_groups(&mut reader).is_empty());
+}
+
+#[test]
+fn a_whole_final_group_stays_available_on_a_live_feed() {
+	let age = Duration::from_secs(1);
+	let mut producer = unfed_copy(age);
+	producer.set_fed(Fed::All);
+	producer.finish_at(Position::group(1001)).unwrap();
+	elapse(&producer, age);
+	let mut next = producer.subscribe(Subscription::default().with_range(1000..));
+	assert_eq!(drain_groups(&mut next), [1000]);
+}
+
+/// Closing the session after a settled end leaves the last group for a reader
+/// that opened in time but has yet to drain it.
+#[test]
+fn a_settled_end_keeps_the_last_group_on_teardown() {
+	let age = Duration::from_secs(1);
+	let mut producer = unfed_copy(age);
+	producer.set_fed(Fed::Groups(std::iter::once(0..1001).collect()));
+	producer.skip_groups(1..1000);
+	let mut read = placed_through(1000);
+	read.ranges[0].order = Order::Ascending;
+	let mut reader = producer.subscribe(read);
+	producer.finish_at(Position::group(1001)).unwrap();
+	producer.finish_shared().unwrap();
+	assert_eq!(reader.assert_group().start, 0);
+	elapse(&producer, age);
+	producer.abort(Error::Timeout).unwrap();
+	assert_eq!(reader.assert_group().start, 1000);
+	assert!(matches!(
+		reader.poll_recv_group(&kio::Waiter::noop()),
+		Poll::Ready(Ok(None))
+	));
+}
+
+/// A fill may be visible on the live feed too. Another reader joins its
+/// response even if it has been open for a whole max age.
+#[test]
+fn readers_share_a_fill_of_the_open_tail() {
+	let age = Duration::from_secs(1);
+	let mut producer = unfed_copy(age);
+	producer.set_fed(Fed::All);
+	producer.finish_at(Position::group(2001)).unwrap();
+	let Received::Group(mut group) = producer.fill_group_at(group::Info { start: 2000 }, 0, age).unwrap() else {
+		panic!("no earlier copy");
+	};
+	group.put_at(2000, "x");
+	elapse(&producer, age);
+	let mut next = producer.subscribe(Subscription::default().with_range(2000..));
+	assert_eq!(drain_groups(&mut next), [2000]);
+	group.finish().unwrap();
+}
+
+/// The final group's stream can outlive the track's end. A later lookup must
+/// revalidate it, while a reader holding it still gets the stream's end.
+#[test]
+fn a_declared_tail_can_expire_while_open() {
+	let age = Duration::from_secs(1);
+	let mut producer = unfed_copy(age);
+	producer.set_fed(Fed::All);
+	let group = start_at_millis(&producer, 2000, 2000).unwrap();
+	let mut first = producer.subscribe(Subscription::default().with_range(2000..));
+	let held = first.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	producer.finish_at(Position::group(2001)).unwrap();
+	elapse(&producer, age);
+	let mut next = producer.subscribe(Subscription::default().with_range(2000..));
+	assert!(drain_groups(&mut next).is_empty());
+	group.finish().unwrap();
+	assert!(held.is_finished());
+}
+
 /// What starts the clock over for a group held, in [`a_lapsed_group_stays_lapsed`].
 #[derive(Clone, Copy, Debug)]
 enum Restart {

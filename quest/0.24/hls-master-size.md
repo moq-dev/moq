@@ -12,7 +12,7 @@ From the 2026-12-15 security scan (ANT-2026-39851FZ4, 932NEL39), in `rs/moq-hls/
 - Render bodies line by line from the shared snapshot and the one query, which still goes on every child URL.
 - Number duplicate `NAME`s instead of repeating a character.
 
-Shorter include URLs change a published field, so they wait for [hls-include-hash](/quest/0.23/hls-include-hash.md). The part URLs that [#12733](https://github.com/moq-dev/moq/pull/12733) added to media playlists count too. Public API: none. Wire: none.
+Include URLs already name the include by a fixed-length hash. The part URLs that [#12733](https://github.com/moq-dev/moq/pull/12733) added to media playlists count too. Public API: none. Wire: none.
 
 Include in the commit message and the PR description:
 

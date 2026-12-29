@@ -1,4 +1,5 @@
 import { type Instant, now } from "@moq/clock";
+import type { WebTransportLike } from "./connection/transport.ts";
 import { type Egress, egressOf, type Sending } from "./egress.ts";
 import { fromTransport, StreamCode, streamCode, TooFarBehind, toStreamCode, toTransport } from "./error.ts";
 import { sharedStreamCode } from "./ietf/error.ts";
@@ -212,12 +213,11 @@ export class Stream {
 		this.reader = reader;
 	}
 
-	static async accept(quic: WebTransport, version: StreamVersion): Promise<Stream | undefined> {
+	static async accept(quic: WebTransportLike, version: StreamVersion): Promise<Stream | undefined> {
 		for (;;) {
 			const pause = acceptBudget.poll();
 			if (pause !== undefined) await pause;
-			const reader =
-				quic.incomingBidirectionalStreams.getReader() as ReadableStreamDefaultReader<WebTransportBidirectionalStream>;
+			const reader = quic.incomingBidirectionalStreams.getReader();
 			const next = await reader.read().finally(() => reader.releaseLock());
 
 			if (next.done) return;
@@ -235,7 +235,7 @@ export class Stream {
 	 *   against the session's other streams
 	 */
 	/** Open a stream, waiting its turn for the peer's stream credit. */
-	static async open(quic: WebTransport, options: OpenOptions): Promise<Stream> {
+	static async open(quic: WebTransportLike, options: OpenOptions): Promise<Stream> {
 		const opened = await lines(quic).bi.open(options.sendOrder ?? 0);
 		return new Stream({ readable: opened.readable, writable: opened.writable, version: options.version });
 	}
@@ -246,7 +246,7 @@ export class Stream {
 	 * in line. A transport failure still throws.
 	 */
 	static async tryOpen(
-		quic: WebTransport,
+		quic: WebTransportLike,
 		options: OpenOptions & {
 			signal: AbortSignal;
 			/** Fail with `StreamCredit` once the peer stops returning stream credit. */
@@ -1016,7 +1016,7 @@ export class Writer implements OpenStream, Sending {
 	 *   against the session's other streams
 	 */
 	/** Open a send-only stream, waiting its turn for the peer's stream credit. */
-	static async open(quic: WebTransport, options: OpenOptions): Promise<Writer> {
+	static async open(quic: WebTransportLike, options: OpenOptions): Promise<Writer> {
 		const session = lines(quic);
 		const writable = await session.uni.open(options.sendOrder ?? 0);
 		return Writer.#opened(writable, options.version, options.sendOrder ?? 0, session);
@@ -1027,7 +1027,7 @@ export class Writer implements OpenStream, Sending {
 	 * so the caller can drop whatever it meant to send. The stream its create admits later goes
 	 * to the next open in line. A transport failure, or a rejected `cancel`, still throws.
 	 */
-	static async tryOpen(quic: WebTransport, options: TryOpenOptions): Promise<Writer | undefined> {
+	static async tryOpen(quic: WebTransportLike, options: TryOpenOptions): Promise<Writer | undefined> {
 		const session = lines(quic);
 		const rank = options.sendOrder ?? 0;
 		// The line ranks the stream it hands out by its last read, which can differ from a read now.
@@ -1067,10 +1067,8 @@ export class Readers {
 	#reader: ReadableStreamDefaultReader<ReadableStream<Uint8Array>>;
 	#version: StreamVersion;
 
-	constructor(quic: WebTransport, version: StreamVersion) {
-		this.#reader = quic.incomingUnidirectionalStreams.getReader() as ReadableStreamDefaultReader<
-			ReadableStream<Uint8Array>
-		>;
+	constructor(quic: WebTransportLike, version: StreamVersion) {
+		this.#reader = quic.incomingUnidirectionalStreams.getReader();
 		this.#version = version;
 	}
 

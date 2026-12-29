@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kio::clock::sim::{self, JoinHandle};
+use kixel_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
 use kuic::Side;
-use moq_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::Role;
@@ -78,7 +78,7 @@ fn budget() -> usize {
 	const MIB: usize = 1 << 20;
 	const RECORD: usize = 16 * 1024;
 	let streams = 2 * MAX_STREAMS as usize;
-	let windows = moq_net::transport::MIN_RECEIVE_WINDOW as usize + MIB + SEND_WINDOW as usize;
+	let windows = kixel_net::transport::MIN_RECEIVE_WINDOW as usize + MIB + SEND_WINDOW as usize;
 	let transport = 2 * 128 * 1024 + 2 * RECORD;
 	windows + streams * RECORD + transport
 }
@@ -659,7 +659,7 @@ impl Peer {
 				let socket =
 					WebSocketStream::from_raw_socket(tap.clone(), Role::Client, Some(ws::capped(&config))).await;
 				let transport = Inject {
-					inner: WsTransport::new(socket, moq_net::transport::Address::Uri),
+					inner: WsTransport::new(socket, kixel_net::transport::Address::Uri),
 					queue: injected.clone(),
 				};
 				let (session, driver) = Session::start(transport, Side::Client, config).await.ok()?;

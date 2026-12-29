@@ -1,5 +1,5 @@
 use super::*;
-use moq_net::bandwidth::Rate;
+use kixel_net::Rate;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 

@@ -129,6 +129,51 @@ fn a_read_snapshot_is_not_read_twice() {
 	);
 }
 
+/// Even a narrowed pick waits for a new snapshot, which may already have arrived.
+#[test]
+fn a_failure_waits_for_exactly_the_next_snapshot() {
+	for narrowed in [false, true] {
+		for newer in [false, true] {
+			let (mut playback, mut half, _) = playing("current");
+			playback.read(&mut half, narrowed);
+			if newer {
+				playback.received(Default::default());
+			}
+			playback.failed_task(&mut half, 1, track("current"));
+			assert_eq!(playback.wants(&half), newer);
+			assert_eq!(playback.claiming(&half), newer);
+			assert!(!playback.finished(&track("current")));
+			assert!(!playback.available(&track("current")));
+			assert!(playback.available(&track("next")));
+			playback.received(Default::default());
+			assert!(playback.wants(&half));
+			playback.read(&mut half, false);
+			assert!(!playback.wants(&half));
+			assert!(!playback.available(&track("current")));
+		}
+	}
+}
+
+#[test]
+fn a_cut_during_retirement_keeps_the_ready_upgrade_and_its_narrowed_read() {
+	for newer in [false, true] {
+		let (mut playback, mut audio, _) = playing("low");
+		audio.upgrade();
+		playback.read(&mut audio, true);
+		assert!(audio.hand_over("high"));
+		if newer {
+			playback.received(Default::default());
+		}
+		playback.failed_task(&mut audio, 1, track("low"));
+		assert_eq!(audio.opening(), Some(&"high"));
+		assert!(!playback.wants(&audio));
+		playback.started(&mut audio, running(2, "high"));
+		playback.ended(&mut audio, 2, true);
+		assert!(playback.wants(&audio), "the upgrade skipped other renditions");
+		assert!(!playback.available(&track("low")));
+	}
+}
+
 /// A switching half picks a replacement from the snapshot on hand while it plays on, and
 /// picks once per snapshot: a newer one asks again until the replacement starts.
 #[test]

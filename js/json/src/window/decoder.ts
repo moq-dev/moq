@@ -18,10 +18,19 @@ function index(value: unknown, label: string): number {
 /**
  * One change to the window, as the consumer sees it.
  *
- * A record is `push`ed when it first reaches this consumer. Contiguous spans are `pop`ped when they
- * leave the window or `skip`ped when they were dropped before this consumer saw them.
+ * The first header delivers its records as one `checkpoint`, even if the first write happened after
+ * subscription. Subsequent single appends are `push` events, including those that open a group.
  */
 export type Event<T> =
+	| {
+			/** The unseen suffix of the initial header or a catch-up header. Any pops and skips come first. */
+			checkpoint: {
+				/** Absolute index of the first record in this batch. */
+				index: number;
+				/** Consecutive records, oldest first. Always nonempty. */
+				records: T[];
+			};
+	  }
 	| {
 			/** A record reached this consumer. */
 			push: {
@@ -39,8 +48,6 @@ export type Event<T> =
 			/** Records dropped before this consumer saw them. */
 			skip: Span;
 	  };
-
-type Queued<T> = Event<T> | { offset: number; records: T[]; next: number };
 
 /** A half-open range of absolute record indices. */
 export interface Span {
@@ -61,8 +68,7 @@ export interface Group {
  * Reconstructs window events from frame payloads.
  *
  * The track-free core of {@link Consumer}. It tracks indices, not contents: it knows where the
- * window starts and how far it has delivered, which is all it needs to turn a header into the
- * pushes, pops, and skips the reader has not already been told about.
+ * window starts and how far it has delivered, so only unseen records reach the reader.
  *
  * Group rolls are invisible here on purpose. A header restates the window, and this decoder emits
  * only what is new, so a reader sees one continuous stream of edits no matter how often the
@@ -79,11 +85,10 @@ export class Decoder<T> {
 
 	// Absolute index of the window's front, once a group header has positioned us.
 	#front = 0;
-	#len = 0;
 	// Next index to deliver, or undefined before the first header. A fresh consumer adopts the first
 	// header's offset rather than skipping everything that came before it.
 	#delivered?: number;
-	#events: Queued<T>[] = [];
+	#events: Event<T>[] = [];
 	#nextEvent = 0;
 
 	/** Create a decoder that has not yet been positioned by a group header. */
@@ -135,7 +140,7 @@ export class Decoder<T> {
 
 	/** Absolute index of the next record to arrive. */
 	get end(): number {
-		return this.#front + this.#len;
+		return this.#delivered ?? 0;
 	}
 
 	/** Absolute index of the oldest record in the window, and of the next to arrive. */
@@ -144,44 +149,29 @@ export class Decoder<T> {
 	}
 
 	/**
-	 * Take the next event produced by the frames decoded so far. A pushed record that fails the
-	 * `schema` throws here, when it is delivered: the publisher broke the track's contract, so
-	 * every later call throws the same error.
+	 * Take the next event produced by the frames decoded so far. If any record fails the `schema`,
+	 * this call and every later one throw the same error. No partial checkpoint is delivered.
 	 */
 	next(): Event<T> | undefined {
 		if (this.#failed) throw this.#failed.error;
-		const queued = this.#events[this.#nextEvent];
-		if (!queued) {
-			this.#clearEvents();
-			return undefined;
-		}
-
-		if ("records" in queued) {
-			const next = queued.next++;
-			if (queued.next >= queued.records.length) this.#advanceEvent();
-			return { push: { index: queued.offset + next, value: this.#validate(queued.records[next]) } };
-		}
-
-		this.#advanceEvent();
-		if ("push" in queued) return { push: { index: queued.push.index, value: this.#validate(queued.push.value) } };
-		return queued;
-	}
-
-	#validate(value: unknown): T {
-		if (!this.#schema) return value as T;
+		const event = this.#events[this.#nextEvent];
+		if (!event) return undefined;
+		if (++this.#nextEvent === this.#events.length) this.#clearEvents();
+		if (!this.#schema) return event;
 		try {
-			return this.#schema.parse(value);
+			if ("push" in event) {
+				event.push.value = this.#schema.parse(event.push.value);
+			} else if ("checkpoint" in event) {
+				const { records } = event.checkpoint;
+				for (let i = 0; i < records.length; i++) records[i] = this.#schema.parse(records[i]);
+			}
+			return event;
 		} catch (error) {
 			this.#failed = { error };
 			// Nothing is delivered after a failure, so hold nothing either.
 			this.#clearEvents();
 			throw error;
 		}
-	}
-
-	#advanceEvent(): void {
-		this.#nextEvent += 1;
-		if (this.#nextEvent >= this.#events.length) this.#clearEvents();
 	}
 
 	#clearEvents(): void {
@@ -194,61 +184,45 @@ export class Decoder<T> {
 		if (start < offset) throw new Error("window checkpoint starts before its offset");
 		const end = start + records.length;
 		if (!Number.isSafeInteger(end)) throw new Error("window range exceeds the safe integer range");
-		let delivered = this.#delivered;
-
-		if (delivered === undefined) {
-			// First position: adopt the publisher's offset rather than skipping all of history.
-			delivered = offset;
-			this.#range("skip", offset, start);
-		} else {
-			if (offset < this.#front || end < delivered) throw new Error("window header moved backwards");
-
-			// Records that left the window while we were away. Those we had delivered are pops; those we
-			// never saw are skips. Keep each gap compact: the offset is untrusted and may jump by far
-			// more indices than a consumer could materialize individually.
-			this.#range("pop", this.#front, Math.min(delivered, offset));
-			this.#range("skip", delivered, start);
+		if (this.#delivered !== undefined) {
+			if (offset < this.#front || end < this.#delivered) throw new Error("window header moved backwards");
+			this.#range("pop", this.#front, Math.min(this.#delivered, offset));
 		}
+		// Adopt the first offset. Keep even an arbitrarily large gap in one span.
+		const delivered = this.#delivered ?? offset;
+		this.#range("skip", delivered, start);
 
-		// Keep the unseen tail as one batch and materialize each push only when the caller asks for it.
-		const next = Math.max(delivered - start, 0);
-		if (next < records.length) {
-			this.#events.push({ offset: start, records, next });
+		// A roll can carry an ordinary append, including every push with ops disabled.
+		const index = Math.max(delivered, start);
+		if (this.#delivered === index && offset === this.#front && end === index + 1) {
+			this.#events.push({ push: { index, value: records[records.length - 1] as T } });
+		} else if (index < end) {
+			this.#events.push({
+				checkpoint: { index, records: index === start ? records : records.slice(index - start) },
+			});
 		}
 
 		this.#front = offset;
-		this.#len = end - offset;
-		this.#delivered = Math.max(delivered, end);
+		this.#delivered = end;
 	}
 
 	/** One record joined the back. */
 	#applyPush(value: T): void {
 		if (this.#delivered === undefined) throw new Error("window op before group header");
 
-		const index = this.#front + this.#len;
+		const index = this.#delivered;
 		if (!Number.isSafeInteger(index + 1)) throw new Error("window range exceeds the safe integer range");
-		this.#len += 1;
-
-		if (index >= this.#delivered) {
-			this.#events.push({ push: { index, value } });
-			this.#delivered = index + 1;
-		}
+		this.#events.push({ push: { index, value } });
+		this.#delivered = index + 1;
 	}
 
 	/** Records left the front. */
 	#applyPop(count: number): void {
 		if (this.#delivered === undefined) throw new Error("window op before group header");
-		if (count > this.#len) {
-			throw new Error(`pop of ${count} exceeds the ${this.#len} record(s) in the window`);
-		}
-
-		const end = this.#front + count;
-		this.#range("pop", this.#front, Math.min(this.#delivered, end));
-		this.#range("skip", Math.max(this.#delivered, this.#front), end);
-
-		this.#front = end;
-		this.#len -= count;
-		this.#delivered = Math.max(this.#delivered, this.#front);
+		const len = this.#delivered - this.#front;
+		if (count > len) throw new Error(`pop of ${count} exceeds the ${len} record(s) in the window`);
+		this.#range("pop", this.#front, this.#front + count);
+		this.#front += count;
 	}
 
 	#range(kind: "pop" | "skip", start: number, end: number): void {

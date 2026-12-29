@@ -9,19 +9,14 @@ import { ALPN, ALPN_05, ALPN_06, ALPN_07, Version as Lite } from "../lite/versio
 import { createMockTransportPair, manual } from "../mock.ts";
 import { Stream } from "../stream.ts";
 import { accept } from "./accept.ts";
-import { type ConnectProps, carried, connect as connectSession, reachable } from "./connect.ts";
+import { connect, type Options } from "./connect.test-util.ts";
+import { type ConnectProps, carried, connect as connectSession, reachable, type WebSocketProps } from "./connect.ts";
 import { VERSIONS } from "./handshake.ts";
 import { StubSocket } from "./websocket.test-util.ts";
 
 const url = new URL("https://example.com/test");
 
-type Options = Omit<ConnectProps, "url">;
-// The options of a dial, which takes no supplied transport.
-type DialOptions = Omit<Options, "transport">;
-
-function connect(url: URL, props: Options = {}) {
-	return connectSession({ url, ...props });
-}
+type DialOptions = Pick<ConnectProps, "versions"> & { websocket?: WebSocketProps };
 
 // A relay URL as the token flow hands it to us.
 const SECRET = "super-secret-jwt";
@@ -81,7 +76,7 @@ async function offered(alpn: string, props: DialOptions = {}) {
 	}
 	stubTransport(StubWebTransport);
 
-	const connection = await connect(url, { websocket: { enabled: false }, ...props });
+	const connection = await connect(url, { websocket: false, ...props });
 	connection.abort();
 	return { protocols, version: connection.version };
 }
@@ -120,11 +115,23 @@ test("a raw QUIC URL dials WebTransport over https", async () => {
 	stubTransport(StubWebTransport);
 
 	const connection = await connect(new URL("moqt://example.com:4443/anon?jwt=x"), {
-		websocket: { enabled: false },
+		websocket: false,
 	});
 	connection.abort();
 
 	expect(dialed).toBe("https://example.com:4443/anon?jwt=x");
+});
+
+test("a caller URL jwt cannot be combined with configured tokens", async () => {
+	for (const target of [new URL("https://example.com/test?jwt="), authUrl]) {
+		await expect(connect(target, { tokens: ["configured"] })).rejects.toThrow(TypeError);
+	}
+	await expect(
+		connect(url, {
+			tokens: ["configured"],
+			websocket: { url: new URL("wss://example.com/test?jwt=fallback") },
+		}),
+	).rejects.toThrow(TypeError);
 });
 
 // Serve `/certificate.sha256` from `respond`.
@@ -162,7 +169,7 @@ test("an http:// URL pins the fetched fingerprint and dials https", async () => 
 	stubTransport(StubWebTransport);
 
 	try {
-		const connection = await connect(server.url, { websocket: { enabled: false } });
+		const connection = await connect(server.url, { websocket: false });
 		connection.abort();
 	} finally {
 		server.stop();
@@ -195,7 +202,7 @@ test("a fingerprint fetch slower than the hedge starts no second dial", async ()
 	const captured = captureConsole();
 
 	try {
-		const connecting = connect(server.url, { websocket: { enabled: false } });
+		const connecting = connect(server.url, { websocket: false });
 		await requested.promise;
 		await clock.advance(Duration.millis(1_000));
 		// The hedge logs inside its timer callback, so this catches it as deterministically as the
@@ -235,7 +242,7 @@ test("an http:// fingerprint longer than a SHA-256 is refused without reading th
 	stubTransport(CountingWebTransport);
 
 	try {
-		await expect(connect(server.url, { websocket: { enabled: false } })).rejects.toThrow(
+		await expect(connect(server.url, { websocket: false })).rejects.toThrow(
 			"fingerprint is longer than 64 hex characters",
 		);
 		expect(dials).toBe(0);
@@ -253,12 +260,10 @@ test("an http:// fingerprint of the wrong length or status is refused", async ()
 	const short = fingerprintServer(() => new Response("ab".repeat(31)));
 	const missing = fingerprintServer(() => new Response("no certificate\n", { status: 404 }));
 	try {
-		await expect(connect(short.url, { websocket: { enabled: false } })).rejects.toThrow(
+		await expect(connect(short.url, { websocket: false })).rejects.toThrow(
 			"fingerprint is 62 characters, expected 64 hex characters",
 		);
-		await expect(connect(missing.url, { websocket: { enabled: false } })).rejects.toThrow(
-			"fingerprint fetch failed: HTTP 404",
-		);
+		await expect(connect(missing.url, { websocket: false })).rejects.toThrow("fingerprint fetch failed: HTTP 404");
 	} finally {
 		short.stop();
 		missing.stop();
@@ -273,7 +278,7 @@ test("an http:// fingerprint redirect never reaches the portal", async () => {
 		throw new Error("unexpected dial");
 	});
 	try {
-		await expect(connect(server.url, { websocket: { enabled: false } })).rejects.toThrow(
+		await expect(connect(server.url, { websocket: false })).rejects.toThrow(
 			"fingerprint fetch redirected (HTTP 302)",
 		);
 		expect(server.requests()).toBe(1);
@@ -293,7 +298,7 @@ test("a browser's opaque fingerprint redirect is refused without a visible HTTP 
 	Object.defineProperty(redirect, "type", { value: "opaqueredirect" });
 	const fetch = spyOn(globalThis, "fetch").mockResolvedValue(redirect);
 	try {
-		await expect(connect(new URL("http://relay.example/"), { websocket: { enabled: false } })).rejects.toThrow(
+		await expect(connect(new URL("http://relay.example/"), { websocket: false })).rejects.toThrow(
 			"fingerprint fetch redirected, possible captive portal",
 		);
 	} finally {
@@ -325,7 +330,7 @@ test("aborting connect aborts a pending http:// fingerprint fetch", async () => 
 	});
 
 	const controller = new AbortController();
-	const pending = connect(server.url, { websocket: { enabled: false }, signal: controller.signal });
+	const pending = connect(server.url, { websocket: false, signal: controller.signal });
 	try {
 		await Promise.race([requested.promise, pending]);
 		expect(server.requests()).toBe(1);
@@ -347,7 +352,7 @@ test("a failed connect names why the transport failed", async () => {
 	}
 	stubTransport(FailingWebTransport);
 
-	await expect(connect(url, { websocket: { enabled: false } })).rejects.toThrow("handshake refused");
+	await expect(connect(url, { websocket: false })).rejects.toThrow("handshake refused");
 });
 
 test("connect logs the relay URL without its credentials", async () => {
@@ -357,7 +362,7 @@ test("connect logs the relay URL without its credentials", async () => {
 	const captured = captureConsole();
 
 	try {
-		const connection = await connect(authUrl, { websocket: { enabled: false } });
+		const connection = await connect(authUrl, { websocket: false });
 		connection.abort();
 	} finally {
 		captured.restore();
@@ -392,7 +397,7 @@ test("already-aborted signal rejects without connecting", async () => {
 	const controller = new AbortController();
 	controller.abort();
 
-	const err = await connect(url, { signal: controller.signal, websocket: { enabled: false } }).then(
+	const err = await connect(url, { signal: controller.signal, websocket: false }).then(
 		() => undefined,
 		(reason: unknown) => reason,
 	);
@@ -419,7 +424,7 @@ test("abort mid-connect rejects with the reason and closes the transport", async
 	const controller = new AbortController();
 	const reason = new Error("deadline");
 
-	const result = connect(url, { signal: controller.signal, websocket: { enabled: false } }).then(
+	const result = connect(url, { signal: controller.signal, websocket: false }).then(
 		() => undefined,
 		(err: unknown) => err,
 	);
@@ -450,7 +455,7 @@ test("abort after a successful connect does nothing", async () => {
 	});
 
 	const controller = new AbortController();
-	const connection = await connect(url, { signal: controller.signal, websocket: { enabled: false } });
+	const connection = await connect(url, { signal: controller.signal, websocket: false });
 
 	controller.abort();
 	await settle();
@@ -608,26 +613,25 @@ test("the removed per-transport protocols fail loudly", async () => {
 	}
 });
 
-test("a supplied transport warns that it ignores the dial's transport options", async () => {
-	onTestFinished(new Manual().install().close);
-	const warn = spyOn(console, "warn").mockImplementation(() => {});
-	onTestFinished(() => warn.mockRestore());
-	const pair = createMockTransportPair(ALPN_06);
-	const [server, client] = await Promise.all([
-		accept({ url, transport: pair.server }),
-		connect(url, { transport: pair.client, websocket: { enabled: false } }),
-	]);
-	expect(warn).toHaveBeenCalledWith("webtransport and websocket options are ignored with a supplied transport");
-	client.abort();
-	server.abort();
+test("a supplied transport refuses every dial option", async () => {
+	const transport = {} as WebTransport;
+	// @ts-expect-error The transport already negotiated its protocol.
+	await expect(connectSession({ url, transport, versions: [ALPN_06] })).rejects.toThrow(TypeError);
+	// @ts-expect-error No URL is dialed, even if the option is false.
+	await expect(connectSession({ url, transport, urlAuth: false })).rejects.toThrow(TypeError);
+	// @ts-expect-error No browser dial to configure.
+	await expect(connectSession({ url, transport, webtransport: {} })).rejects.toThrow(TypeError);
+	// @ts-expect-error No fallback to disable.
+	await expect(connectSession({ url, transport, websocket: false })).rejects.toThrow(TypeError);
 });
 
-test("a supplied transport refuses a spread credential or version list at runtime", async () => {
-	const transport = {} as WebTransport;
-	for (const extra of [{ urlAuth: true }, { versions: ["moq-lite-06"] }]) {
-		const spread: { transport: WebTransport } = { transport, ...extra };
-		await expect(connect(url, spread)).rejects.toThrow(TypeError);
-	}
+test("a dial requires a transport and rejects the removed enabled option", async () => {
+	// @ts-expect-error At least one transport must be enabled.
+	await expect(connectSession({ url, webtransport: false, websocket: false })).rejects.toThrow(TypeError);
+	// @ts-expect-error Use false instead of an enabled flag.
+	await expect(connectSession({ url, webtransport: { enabled: false } })).rejects.toThrow(TypeError);
+	// @ts-expect-error Even with other options, enabled is no longer accepted.
+	await expect(connectSession({ url, websocket: { enabled: true, url } })).rejects.toThrow(TypeError);
 });
 
 test("a supplied WebTransport, which can't probe its peer, has no liveness", async () => {
@@ -672,7 +676,7 @@ test("a peer cannot select outside the explicit versions", async () => {
 	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair(ALPN_05);
 	stubWebTransport(pair.client);
-	await expect(connect(url, { versions: ["moq-lite-06"], websocket: { enabled: false } })).rejects.toThrow(
+	await expect(connect(url, { versions: ["moq-lite-06"], websocket: false })).rejects.toThrow(
 		`server selected an unoffered protocol: ${ALPN_05}`,
 	);
 });
@@ -682,7 +686,7 @@ test("an IETF version name negotiates its ALPN", async () => {
 	const pair = createMockTransportPair(Ietf.ALPN.DRAFT_22);
 	stubWebTransport(pair.client);
 	const [client, server] = await Promise.all([
-		connect(url, { versions: ["moq-transport-22"], websocket: { enabled: false } }),
+		connect(url, { versions: ["moq-transport-22"], websocket: false }),
 		accept({ url, transport: pair.server }),
 	]);
 	expect(client.version).toBe("moq-transport-22");
@@ -704,7 +708,7 @@ for (const protocol of ["", undefined]) {
 			Object.defineProperty(pair.client, "protocol", { value: protocol });
 			stubWebTransport(pair.client);
 			const [client, server] = await Promise.all([
-				connect(url, { versions, websocket: { enabled: false } }),
+				connect(url, { versions, websocket: false }),
 				accept({ url, transport: pair.server }),
 			]);
 			expect(client.version).toBe(want);
@@ -721,7 +725,7 @@ test("SETUP refuses a version the client did not name", async () => {
 	stubWebTransport(pair.client);
 	const connecting = connect(url, {
 		versions: ["moq-lite-07", "moq-lite-06"],
-		websocket: { enabled: false },
+		websocket: false,
 	});
 	// Handled now, since the refusal can land while the write below yields.
 	connecting.catch(() => {});
@@ -754,7 +758,7 @@ test("a client refuses an unknown 62-bit version selected in the SETUP", async (
 	using clock = manual();
 	const pair = createMockTransportPair("");
 	stubWebTransport(pair.client);
-	const connecting = connect(url, { websocket: { enabled: false } });
+	const connecting = connect(url, { websocket: false });
 	// Handled now, since the refusal can land while the write below yields.
 	connecting.catch(() => {});
 	const stream = await Stream.accept(pair.server, Lite.DRAFT_02);
@@ -781,7 +785,7 @@ test("a peer without an ALPN is refused when no named version negotiates in SETU
 	using clock = manual();
 	const pair = createMockTransportPair("");
 	stubWebTransport(pair.client);
-	const connecting = connect(url, { versions: ["moq-transport-22"], websocket: { enabled: false } });
+	const connecting = connect(url, { versions: ["moq-transport-22"], websocket: false });
 	// The refusal waits out the grace a peer's close code gets.
 	await clock.drive(connecting.catch(() => {}));
 	await expect(connecting).rejects.toThrow("no version negotiates in SETUP");
@@ -794,7 +798,7 @@ test.each(IETF_VERSIONS)("a client refuses %s selected in the moql SETUP", async
 	using clock = manual();
 	const pair = createMockTransportPair("");
 	stubWebTransport(pair.client);
-	const connecting = connect(url, { websocket: { enabled: false } });
+	const connecting = connect(url, { websocket: false });
 	// Handled now, since the refusal can land while the write below yields.
 	connecting.catch(() => {});
 	const stream = await Stream.accept(pair.server, Lite.DRAFT_02);
@@ -968,7 +972,7 @@ test("a dial nothing answers fails with ConnectTimeout after the default timeout
 	using clock = manual();
 	const silent = silentWebTransport();
 	try {
-		const attempt = track(connect(url, { websocket: { enabled: false } }));
+		const attempt = track(connect(url, { websocket: false }));
 		await clock.advance(Duration.millis(29_999));
 		expect(attempt.outcome()).toBeUndefined();
 
@@ -988,9 +992,7 @@ test("a null timeout waits for the caller, and a zero one is refused", async () 
 	const silent = silentWebTransport();
 	try {
 		const controller = new AbortController();
-		const attempt = track(
-			connect(url, { websocket: { enabled: false }, timeout: null, signal: controller.signal }),
-		);
+		const attempt = track(connect(url, { websocket: false, timeout: null, signal: controller.signal }));
 		await clock.advance(Duration.millis(600_000));
 		expect(attempt.outcome()).toBeUndefined();
 
@@ -1009,7 +1011,7 @@ test("the caller's abort wins over the timeout and disarms it", async () => {
 	const silent = silentWebTransport();
 	try {
 		const controller = new AbortController();
-		const attempt = track(connect(url, { websocket: { enabled: false }, signal: controller.signal }));
+		const attempt = track(connect(url, { websocket: false, signal: controller.signal }));
 		await clock.advance(Duration.millis(10_000));
 		const reason = new Error("teardown");
 		controller.abort(reason);
@@ -1089,7 +1091,7 @@ test("a dial still unopened after 500 ms is hedged, and the hedge wins when the 
 	using clock = manual();
 	const plan = webTransportPlan(clock, (dial) => (dial === 0 ? "hang" : "ok"));
 	try {
-		const attempt = connect(url, { websocket: { enabled: false } });
+		const attempt = connect(url, { websocket: false });
 		await clock.advance(Duration.millis(499));
 		expect(plan.dials.length).toBe(1);
 
@@ -1108,7 +1110,7 @@ test("a dial that opens within 500 ms is not hedged", async () => {
 	using clock = manual();
 	const plan = webTransportPlan(clock, () => "ok");
 	try {
-		const connection = await connect(url, { websocket: { enabled: false } });
+		const connection = await connect(url, { websocket: false });
 		await clock.advance(Duration.millis(5_000));
 		expect(plan.dials.length).toBe(1);
 		connection.abort();
@@ -1121,7 +1123,7 @@ test("a dial that fails outright is not hedged", async () => {
 	using clock = manual();
 	const plan = webTransportPlan(clock, () => ({ failAfter: Duration.millis(100) }));
 	try {
-		const attempt = track(connect(url, { websocket: { enabled: false } }));
+		const attempt = track(connect(url, { websocket: false }));
 		await clock.advance(Duration.millis(5_000));
 		await settle();
 		expect(plan.dials.length).toBe(1);
@@ -1136,7 +1138,7 @@ test("when a dial and its hedge both fail, the first dial's reason is reported",
 	// The hedge dials at 500 ms and fails at 600 ms; the first fails at 1.5 s.
 	const plan = webTransportPlan(clock, (dial) => ({ failAfter: Duration.millis(dial === 0 ? 1_500 : 100) }));
 	try {
-		const attempt = track(connect(url, { websocket: { enabled: false } }));
+		const attempt = track(connect(url, { websocket: false }));
 		await clock.advance(Duration.millis(2_000));
 		await settle();
 		expect(plan.dials.length).toBe(2);
@@ -1157,7 +1159,7 @@ test("when a dial and its hedge open in the same turn, one wins and the other is
 		return "ok";
 	});
 	try {
-		const attempt = connect(url, { websocket: { enabled: false } });
+		const attempt = connect(url, { websocket: false });
 		await clock.advance(Duration.millis(500));
 		const connection = await attempt;
 		await settle();
@@ -1176,7 +1178,7 @@ test("a hedge that opens after the first dial failed still wins", async () => {
 		dial === 0 ? { failAfter: Duration.millis(1_500) } : { openWhen: sleep(Duration.millis(1_500)) },
 	);
 	try {
-		const attempt = connect(url, { websocket: { enabled: false } });
+		const attempt = connect(url, { websocket: false });
 		await clock.advance(Duration.millis(2_000));
 		const connection = await attempt;
 		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 500]);
@@ -1209,7 +1211,7 @@ test("a hidden WebTransport dial defers its hedge until the page becomes visible
 	browser.doc.hidden = true;
 	const plan = webTransportPlan(clock, (dial) => (dial === 0 ? "hang" : "ok"));
 	try {
-		const attempt = connect(url, { websocket: { enabled: false } });
+		const attempt = connect(url, { websocket: false });
 		await clock.advance(Duration.millis(2_000));
 		expect(plan.dials.map((dial) => dial.at)).toEqual([0]);
 
@@ -1230,7 +1232,7 @@ test("a dial that hides before the hedge timer defers its hedge until visible ag
 	const browser = stubBrowserGlobals();
 	const plan = webTransportPlan(clock, (dial) => (dial === 0 ? "hang" : "ok"));
 	try {
-		const attempt = connect(url, { websocket: { enabled: false } });
+		const attempt = connect(url, { websocket: false });
 		await clock.advance(Duration.millis(400));
 		expect(plan.dials.length).toBe(1);
 
@@ -1257,7 +1259,7 @@ test("an offline WebTransport dial defers its hedge until online and visible", a
 	browser.nav.onLine = false;
 	const plan = webTransportPlan(clock, (dial) => (dial === 0 ? "hang" : "ok"));
 	try {
-		const attempt = connect(url, { websocket: { enabled: false } });
+		const attempt = connect(url, { websocket: false });
 		await clock.advance(Duration.millis(2_000));
 		expect(plan.dials.map((dial) => dial.at)).toEqual([0]);
 
@@ -1301,7 +1303,7 @@ test("a deferred hedge removes its listeners when the first dial settles or is c
 	const opened = Promise.withResolvers<void>();
 	let plan = webTransportPlan(clock, () => ({ openWhen: opened.promise }));
 	try {
-		const attempt = connect(url, { websocket: { enabled: false } });
+		const attempt = connect(url, { websocket: false });
 		await clock.advance(Duration.millis(1_000));
 		expect(plan.dials.length).toBe(1);
 		expect(signals.length).toBe(2);
@@ -1321,7 +1323,7 @@ test("a deferred hedge removes its listeners when the first dial settles or is c
 	plan = webTransportPlan(clock, () => "hang");
 	const controller = new AbortController();
 	try {
-		const attempt = track(connect(url, { websocket: { enabled: false }, signal: controller.signal }));
+		const attempt = track(connect(url, { websocket: false, signal: controller.signal }));
 		await clock.advance(Duration.millis(1_000));
 		expect(plan.dials.length).toBe(1);
 		expect(signals.length).toBe(2);
@@ -1411,7 +1413,7 @@ test("the caller's abort wins over a timeout that fires in the same turn", async
 	const silent = silentWebTransport();
 	try {
 		const controller = new AbortController();
-		const attempt = track(connect(url, { websocket: { enabled: false }, signal: controller.signal }));
+		const attempt = track(connect(url, { websocket: false, signal: controller.signal }));
 		await settle();
 		const reason = new Error("teardown");
 		// Fire the timeout without running any task, then abort before one runs.
@@ -1657,7 +1659,7 @@ for (const scheme of ["ws", "wss"]) {
 		using clock = manual();
 		const transports = webTransportPlan(clock, () => "ok");
 		try {
-			await expect(connect(target, { websocket: { enabled: false } })).rejects.toThrow(
+			await expect(connect(target, { websocket: false })).rejects.toThrow(
 				`WebSocket is disabled but required for ${scheme}:// URLs`,
 			);
 			expect(await reachable(target, {}, new AbortController().signal)).toBeUndefined();

@@ -16,12 +16,12 @@ use url::Url;
 
 use crate::{
 	Error, Result,
-	client::{Client, PublishOptions},
+	client::{Client, Push},
 	egress::EgressSource,
 	sdp, session,
 };
 
-pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source, options: PublishOptions) -> Result<()> {
+pub(super) async fn publish(client: &Client, Push { url, source, bearer }: Push) -> Result<()> {
 	let source = EgressSource::new(source).await?;
 	let codecs = source.catalog_codecs();
 	if codecs.is_empty() {
@@ -54,7 +54,7 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source, opt
 	}
 	let (offer, pending) = api.apply().ok_or(Error::NoSdpChanges)?;
 
-	let res = client.exchange(&url, offer, options.bearer.as_ref()).await?;
+	let res = client.exchange(&url, offer, bearer.as_ref()).await?;
 	// A redirect can move the session. Only delete resources on the answering origin.
 	let resource = res
 		.headers()
@@ -92,9 +92,7 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source, opt
 		}
 	}
 
-	client
-		.delete(resource, options.bearer.as_ref().filter(|_| dialed))
-		.await
+	client.delete(resource, bearer.as_ref().filter(|_| dialed)).await
 }
 
 pub(super) fn log_connected(url: &Url) {

@@ -16,6 +16,7 @@ use std::time::Duration;
 use kio::clock::Instant;
 
 use str0m::{Candidate, Event, Rtc};
+#[cfg(any(feature = "client", test, windows))]
 use tokio::net::UdpSocket;
 
 use crate::egress::{EgressClock, EgressSource, EgressState, Format, Group, WriteRequest, Writes};
@@ -129,6 +130,7 @@ impl Session {
 
 	/// Rebuild the peer's answers to ICE checks, once signed with `password`, its ICE password
 	/// from its description.
+	#[cfg(feature = "client")]
 	pub(crate) fn set_peer_password(&mut self, password: Option<String>) {
 		self.agent.set_peer_password(password);
 	}
@@ -139,6 +141,7 @@ impl Session {
 	}
 
 	/// Open a locally offered media line after its answer has been applied.
+	#[cfg(feature = "client")]
 	pub(crate) fn open_media(&mut self, mid: str0m::media::Mid) -> Result<()> {
 		self.handle_media(mid)
 	}
@@ -267,6 +270,7 @@ impl Session {
 				Err(crate::ice::Error::Timeout) => return Err(Error::IceTimeout),
 				Err(crate::ice::Error::Full) => return Err(Error::SessionLimit),
 				Err(crate::ice::Error::Rtc(err)) => return Err(Error::Rtc(err)),
+				#[cfg(any(feature = "client", feature = "_test"))]
 				Err(crate::ice::Error::Socket(crate::ice::SocketError(err))) => return Err(Error::Io(err)),
 			}
 		}
@@ -1015,6 +1019,7 @@ pub(crate) fn rtc_config() -> str0m::RtcConfig {
 /// str0m mint its own ICE credentials). The server egress path uses
 /// [`rtc_config_with_codecs`] directly so it can inject the mux's known
 /// credentials before building.
+#[cfg(any(feature = "client", test))]
 pub fn rtc_with_codecs(codecs: &[str0m::format::Codec]) -> Rtc {
 	rtc_config_with_codecs(codecs).build(kio::clock::now().into_std())
 }
@@ -1025,6 +1030,7 @@ pub fn rtc_with_codecs(codecs: &[str0m::format::Codec]) -> Rtc {
 ///
 /// The client paths are 1:1 (one socket per dialed session, no demux); the
 /// server paths share one socket via `crate::server::mux` instead.
+#[cfg(any(feature = "client", test))]
 pub fn bind_udp(policy: kuic_sock::DialPolicy) -> Result<crate::ice::Socket> {
 	let (_, udp) = client_udp()?;
 	// ICE pairs by family. Advertise both loopbacks only if the kernel actually
@@ -1047,6 +1053,7 @@ pub fn bind_udp(policy: kuic_sock::DialPolicy) -> Result<crate::ice::Socket> {
 
 /// Bind the default client socket, falling back to IPv4 only when IPv6 is
 /// unavailable. The selected wildcard family is retained by the caller.
+#[cfg(any(feature = "client", test))]
 fn client_udp() -> std::io::Result<(SocketAddr, std::net::UdpSocket)> {
 	let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
 	match kuic_sock::bind::udp(kuic_sock::bind::Udp::new(v6)) {
@@ -1060,6 +1067,7 @@ fn client_udp() -> std::io::Result<(SocketAddr, std::net::UdpSocket)> {
 	}
 }
 
+#[cfg(any(feature = "client", test))]
 fn unavailable_family(err: &std::io::Error) -> bool {
 	#[cfg(unix)]
 	const UNSUPPORTED: &[i32] = &[libc::EAFNOSUPPORT, libc::EPROTONOSUPPORT];

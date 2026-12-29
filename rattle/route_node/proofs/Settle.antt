@@ -1,0 +1,75 @@
+-- Settling leaves nobody behind that waits for what was touched.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Settle ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering
+use Rattle.route_node.crate.needs as needs
+from Rattle.route_node.crate.proofs.Wakes use has-back, has-front, wake-more
+from Rattle.route_node.specs use Has, In, Is, Waking, Woken, waiting
+from Rattle.route_node.types use node-RouteNode as RouteNode
+from Rattle.std.specs.Collections.BTree use altered, entries, keys, pick
+from RattleGenerated.Prelude use Some
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub node-impl-RouteNode-tell-routed-preserved {𝓁} : needs.node-impl-RouteNode-tell-routed-preserved-goal {𝓁}
+node-impl-RouteNode-tell-routed-preserved known =
+    let id = known.in-Some.field-0 in
+    let first = known.args.self.old.waits in
+    let old = known.routed.self-waits in
+    let was = known.routed.invariant in
+    let split : known.routed.routed-iterator.left ≡ id ∷ known.borrow-next.new.left =
+      grind only (was.0, known.next.ensures.value, known.in-Some.is) in
+    let told = known.wake.ensures in
+    (grind only (was.0, known.next.ensures.value, known.in-Some.is),
+     wake-more {first = first} {old = old} {new = known.borrow-wake.new} id
+       (subst (λ left. Waking Is (keys (entries known.args.self.old.routed)) left first old) split was.1)
+       told.none told.told told.others)
+
+-- What a set has, it still has with one more.
+kept : {K : Type 0} {key : K} (query : K → Ordering) (more : K) (list : List (K × Unit {0}))
+    → Has key (keys list) → Has key (keys (altered query (Some (more, tt)) (Some tt) list))
+kept query more [] has = absurd has
+kept {key = key} query more (first ∷ rest) has =
+    by (query first.0) (elim has [ inl same ↦ inl same | inr has ↦ inr (kept {key = key} query more rest has) ])
+  where
+    by : (it : Ordering) → Has key (keys (first ∷ altered query (Some (more, tt)) (Some tt) rest))
+        → Has key (keys (pick it ((more, tt) ∷ first ∷ rest) ((first.0, tt) ∷ rest)
+            (first ∷ altered query (Some (more, tt)) (Some tt) rest)))
+    by Less _ = inr has
+    by Equal _ = has
+    by Greater later = later
+
+pub node-impl-RouteNode-touch-returns {𝓁} : needs.node-impl-RouteNode-touch-returns-goal {𝓁}
+node-impl-RouteNode-touch-returns known =
+    (grind only known.end-self, grind only known.end-self, λ claim has.
+      subst (λ (now : RouteNode). In claim now.touched) (sym known.end-self)
+        (subst (Has claim) (ap keys (sym known.insert.ensures.value.1.1))
+          (kept {key = claim} _ known.args.claim (entries known.args.self.old.touched) has)))
+
+pub node-impl-RouteNode-report-wakes-preserved {𝓁} : needs.node-impl-RouteNode-report-wakes-preserved-goal {𝓁}
+node-impl-RouteNode-report-wakes-preserved known =
+    let id = known.in-Some-next.field-0 in
+    let was = known.wakes.invariant in
+    let events = known.wakes.self-events in
+    let split : known.wakes.wakes-iterator ≡ id ∷ known.borrow-next-2.new =
+      grind_qf only (known.next-2.ensures.value, known.in-Some-next.is) in
+    let more = known.push_back-2.ensures.value in
+    (was.0, λ ticket has. elim (subst (λ left. Has ticket left ⊎ Has (Woken ticket) events) split (was.1 ticket has)) [
+      | inl (inl same) ↦ inr (subst⁻¹ (Has (Woken ticket)) more (has-back events [ Woken id ] (inl (ap Woken same))))
+      | inl (inr later) ↦ inl later
+      | inr told ↦ inr (subst⁻¹ (Has (Woken ticket)) more (has-front events [ Woken id ] told))
+    ])
+
+pub decide-impl-RouteNode-penalize-returns {𝓁} : needs.decide-impl-RouteNode-penalize-returns-goal {𝓁}
+decide-impl-RouteNode-penalize-returns known =
+    let told = known.wake.ensures in
+    let said = known.report.ensures in
+    let id = known.args.broadcast.field-0 in
+    let waits = known.args.self.old.waits in
+    let none : waiting known.args.self.new.waits.pending id ≡ [] =
+      ap (λ (pending : _). waiting pending id) said.pending ∙ told.none in
+    inr (none, λ ticket has.
+      said.woken ticket (subst⁻¹ (Has ticket) told.told (has-back waits.woken (waiting waits.pending id) has)))
