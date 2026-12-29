@@ -409,6 +409,22 @@ impl ExportSource {
 		Ok(Some(export))
 	}
 
+	/// Subscribe to a text rendition. Text has no codec-shape transform or description.
+	///
+	/// Rejects an escaping `broadcast` reference like [`Self::for_video`].
+	pub(crate) fn for_text(
+		source: &crate::Source,
+		name: &str,
+		config: &hang::catalog::TextConfig,
+		delay: crate::container::Delay,
+	) -> Result<Option<Self>, crate::Error> {
+		let media = HangWire::new(&config.container, crate::container::Kind::Data)?;
+		let Some(target) = Target::of(source, name, config) else {
+			return Ok(None);
+		};
+		Ok(Some(Self::new(source, name, target, media, delay)))
+	}
+
 	/// Subscribe to a verbatim `mpegts` stream rendition (SCTE-35, private PES, ...).
 	/// No codec-shape transform and no description: the frames are Legacy-framed
 	/// verbatim bytes the muxer writes back out as PES or private sections.
@@ -683,6 +699,19 @@ impl ExportSource {
 	/// expired or lost group, not a declared end, a restart, or a move). Taken once per frame.
 	pub(crate) fn take_heard(&mut self) -> crate::jitter::Delivered {
 		std::mem::take(&mut self.heard)
+	}
+
+	/// Whether media before the event last read may have been lost, as [`Consumer::take_missed`] says.
+	pub(crate) fn take_missed(&mut self) -> bool {
+		match &mut self.state {
+			SourceState::Active(active) => active.consumer.take_missed(),
+			_ => false,
+		}
+	}
+
+	/// How far the last group read through presents, which a declared end can put past its frames.
+	pub(crate) fn group_end(&self) -> Option<Duration> {
+		self.reached.end()
 	}
 
 	/// Whether any frame was read, even one that never came out as an [`Event::Frame`].

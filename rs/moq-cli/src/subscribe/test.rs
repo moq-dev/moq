@@ -596,3 +596,67 @@ async fn follow_the_catalog(removed: bool) {
 		}
 	}
 }
+
+/// The text `moq export <args>` writes of the broadcast at `vod`.
+async fn sidecar(origin: &moq_net::origin::Producer, args: &[&str]) -> String {
+	use crate::args::{Command, Invocation};
+
+	let mut argv = vec!["moq", "export", "--broadcast", "vod"];
+	argv.extend_from_slice(args);
+	let invocation = Invocation::try_parse_from(argv).unwrap();
+	let Command::Export(export) = &invocation.stages[0] else {
+		panic!("expected export")
+	};
+	let options = export
+		.sink
+		.subscribe(export.catalog_format, export.select.clone())
+		.unwrap();
+	let consumer = origin.consume();
+	let resolved = (consumer.follow("vod", None).unwrap().available().await)
+		.unwrap()
+		.unwrap();
+	let mut written = Vec::new();
+	Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang)
+		.run(options, &mut written)
+		.await
+		.unwrap();
+	String::from_utf8(written).unwrap()
+}
+
+/// The sidecars write one text rendition, the named one or the first, from the start.
+#[tokio::test(start_paused = true)]
+async fn sidecars_write_one_text_rendition() {
+	use hang::catalog::{TextConfig, TextFormat};
+
+	let origin = moq_tokio::origin::spawn();
+	let route = origin.route("vod", moq_net::origin::RouteOptions::hidden()).unwrap();
+	let mut catalog = catalog::Producer::<()>::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+	let mut kept = Vec::new();
+	for (name, text) in [("de", "eins & zwei"), ("en", "one & two")] {
+		let info = hang::container::track_info(hang::catalog::PRIORITY.audio);
+		let track = route.broadcast().create_track(name, info).unwrap();
+		let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data);
+		let mut media = moq_mux::container::Producer::new(track, wire);
+		for (at, text) in [(1000, text), (2500, "last")] {
+			let timestamp = moq_net::Timestamp::from_millis(at).unwrap();
+			let frame = moq_mux::container::Frame::new(timestamp, text.as_bytes().to_vec()).with_keyframe(true);
+			media.write(frame).unwrap();
+		}
+		media.cut(Some(moq_net::Timestamp::from_millis(4000).unwrap())).unwrap();
+		kept.push(media.finish().unwrap());
+		let mut config = TextConfig::new(TextFormat::Utf8);
+		config.container = hang::catalog::Container::Legacy;
+		(catalog.modify(None).unwrap().text.renditions).insert(name.to_string(), config);
+	}
+	catalog.finish().unwrap();
+	route.announce().unwrap();
+
+	assert_eq!(
+		sidecar(&origin, &["--text-name", "en", "vtt"]).await,
+		"WEBVTT\n\n00:00:01.000 --> 00:00:02.500\none &amp; two\n\n00:00:02.500 --> 00:00:04.000\nlast\n\n"
+	);
+	assert_eq!(
+		sidecar(&origin, &["subrip"]).await,
+		"1\n00:00:01,000 --> 00:00:02,500\neins & zwei\n\n2\n00:00:02,500 --> 00:00:04,000\nlast\n\n"
+	);
+}

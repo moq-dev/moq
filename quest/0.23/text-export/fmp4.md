@@ -28,10 +28,6 @@ Include in the commit message and the PR description:
 Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-UTXZ3S31.
 ```
 
-## Required
-
-- [Restore shared text export core](/quest/0.23/text-export/core.md)
-
 ## Role
 
 - advice

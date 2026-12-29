@@ -34,6 +34,10 @@ pub enum ExportMode {
 		codec: AnnexBCodec,
 		max_delay: Option<Duration>,
 	},
+	Text {
+		format: TextFormat,
+		max_delay: Option<Duration>,
+	},
 	Ts {
 		delay: Option<Duration>,
 		follow: Duration,
@@ -46,6 +50,13 @@ pub enum ExportMode {
 pub enum AnnexBCodec {
 	H264,
 	H265,
+}
+
+/// The file one text rendition is written as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextFormat {
+	Vtt,
+	Subrip,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -154,6 +165,10 @@ pub struct SelectArgs {
 	/// Select audio (on by default); off leaves video only.
 	#[usage(long, value_enum)]
 	pub audio: Option<Mode>,
+
+	/// Pick the text rendition with this exact name (`vtt` and `subrip` only).
+	#[usage(long)]
+	pub text_name: Option<String>,
 }
 
 impl SelectArgs {
@@ -203,11 +218,21 @@ impl SelectArgs {
 			selection = selection.audio(audio);
 		}
 
+		if let Some(name) = &self.text_name {
+			selection = selection.text(select::Text::default().name(name));
+		}
+
 		selection
 	}
 
 	/// The first selection flag passed, to name it when a sink can't honor it.
 	pub(crate) fn flag(&self) -> Option<&'static str> {
+		self.media_flag()
+			.or_else(|| self.text_name.is_some().then_some("--text-name"))
+	}
+
+	/// The first flag passed that selects video or audio, for a sink with neither.
+	pub(crate) fn media_flag(&self) -> Option<&'static str> {
 		[
 			(self.video_name.is_some(), "--video-name"),
 			(self.video_codec.is_some(), "--video-codec"),
@@ -647,13 +672,15 @@ impl Subscribe {
 	}
 
 	/// Open the catalog before dropping the probe it joined. Without a max delay,
-	/// MP4 and Annex B replay each track the catalog listed from the start.
+	/// MP4, Annex B, and text replay each track the catalog listed from the start.
 	async fn stream(&mut self, args: &SubscribeArgs) -> anyhow::Result<ExportCatalog> {
 		let (replay, codecs) = match args.mode {
 			ExportMode::Fmp4 { max_delay, .. } | ExportMode::Mp4 { max_delay, .. } => {
 				(max_delay.is_none(), CodecSupport::Mp4)
 			}
-			ExportMode::AnnexB { max_delay, .. } => (max_delay.is_none(), CodecSupport::Any),
+			ExportMode::AnnexB { max_delay, .. } | ExportMode::Text { max_delay, .. } => {
+				(max_delay.is_none(), CodecSupport::Any)
+			}
 			ExportMode::Mkv { .. } => (false, CodecSupport::Mkv),
 			ExportMode::Flv { .. } | ExportMode::Ts { .. } => (false, CodecSupport::Any),
 		};
@@ -727,6 +754,20 @@ impl Subscribe {
 					}
 					AnnexBCodec::H265 => {
 						let mut export = moq_mux::codec::h265::Export::new(self.source, stream).with_delay(delay);
+						write_chunks(stdout, |waiter| export.poll_next(waiter)).await
+					}
+				}
+			}
+			ExportMode::Text { format, max_delay } => {
+				let stream = self.stream(&args).await?;
+				let delay = Delay::default().with_max(max_delay);
+				match format {
+					TextFormat::Vtt => {
+						let mut export = moq_mux::container::vtt::Export::new(self.source, stream).with_delay(delay);
+						write_chunks(stdout, |waiter| export.poll_next(waiter)).await
+					}
+					TextFormat::Subrip => {
+						let mut export = moq_mux::container::srt::Export::new(self.source, stream).with_delay(delay);
 						write_chunks(stdout, |waiter| export.poll_next(waiter)).await
 					}
 				}

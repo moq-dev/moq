@@ -37,7 +37,9 @@ use std::time::Duration;
 use moq_mux::container::ts::{TrackFilter, TrackKind};
 
 use crate::publish::PublishFormat;
-use crate::subscribe::{AnnexBCodec, CatalogFormatArg, ExportMode, RtpArgs, SelectArgs, SubscribeArgs, TsMode};
+use crate::subscribe::{
+	AnnexBCodec, CatalogFormatArg, ExportMode, RtpArgs, SelectArgs, SubscribeArgs, TextFormat, TsMode,
+};
 
 // The globals plus the first stage; later stages are parsed as a [`Stage`]. Keep
 // the doc comment to one line: Usage renders the rest as `--help` body text, where
@@ -463,6 +465,17 @@ impl Invocation {
 				if let Some(flag) = export.select.audio_flag() {
 					anyhow::bail!("a video elementary stream has no audio; remove {flag}");
 				}
+			}
+			match &export.sink {
+				ExportSink::Vtt(_) | ExportSink::Subrip(_) => {
+					if let Some(flag) = export.select.media_flag() {
+						anyhow::bail!("a text sidecar has no video or audio; remove {flag}");
+					}
+				}
+				sink => anyhow::ensure!(
+					export.select.text_name.is_none() || sink.ignores_shared_selection().is_some(),
+					"--text-name picks what `export vtt` and `export subrip` write; remove it"
+				),
 			}
 			if let Some(sink) = export.sink.ignores_shared_selection()
 				&& let Some(flag) = export.select.flag()
@@ -1304,7 +1317,9 @@ impl Export {
 			ExportSink::Mkv(args) => found.extend(args.container.deprecated()),
 			ExportSink::Ts(args) => found.extend(args.deprecated()),
 			ExportSink::Flv(args) => found.extend(args.deprecated()),
-			ExportSink::H264(args) | ExportSink::H265(args) => found.extend(args.deprecated()),
+			ExportSink::H264(args) | ExportSink::H265(args) | ExportSink::Vtt(args) | ExportSink::Subrip(args) => {
+				found.extend(args.deprecated())
+			}
 			ExportSink::Rtmp(rtmp) => found.extend(rtmp.deprecated()),
 			ExportSink::Hls(hls) => found.extend(hls.deprecated()),
 			ExportSink::Rtc(_) => found.flag("export rtc", None, "export webrtc"),
@@ -1332,6 +1347,10 @@ pub enum ExportSink {
 	H264(Container),
 	/// H.265 Annex-B elementary stream to stdout.
 	H265(Container),
+	/// One text rendition as a WebVTT file to stdout.
+	Vtt(Container),
+	/// One text rendition as a SubRip (`.srt`) file to stdout.
+	Subrip(Container),
 	/// Serve HLS over HTTP (LL-HLS with `--low-latency`).
 	Hls(crate::hls::ExportArgs),
 	/// RTMP: push to a remote (`--connect`) or serve plays (`--listen`).
@@ -1359,7 +1378,14 @@ impl ExportSink {
 	/// Sinks that ignore the shared rendition flags. TS selects streams with its own --track.
 	fn ignores_shared_selection(&self) -> Option<&'static str> {
 		Some(match self {
-			Self::Fmp4(_) | Self::Mp4(_) | Self::Mkv(_) | Self::Flv(_) | Self::H264(_) | Self::H265(_) => return None,
+			Self::Fmp4(_)
+			| Self::Mp4(_)
+			| Self::Mkv(_)
+			| Self::Flv(_)
+			| Self::H264(_)
+			| Self::H265(_)
+			| Self::Vtt(_)
+			| Self::Subrip(_) => return None,
 			Self::Ts(_) => "ts",
 			Self::Hls(_) => "hls",
 			Self::Rtmp(_) => "rtmp",
@@ -1386,7 +1412,13 @@ impl ExportSink {
 	/// report sinks).
 	pub fn is_stdout(&self) -> bool {
 		match self {
-			Self::Fmp4(_) | Self::Mkv(_) | Self::Flv(_) | Self::H264(_) | Self::H265(_) => true,
+			Self::Fmp4(_)
+			| Self::Mkv(_)
+			| Self::Flv(_)
+			| Self::H264(_)
+			| Self::H265(_)
+			| Self::Vtt(_)
+			| Self::Subrip(_) => true,
 			Self::Ts(args) => args.rtp.is_none(),
 			_ => self.report().is_some(),
 		}
@@ -1436,6 +1468,14 @@ impl ExportSink {
 			},
 			Self::H265(args) => ExportMode::AnnexB {
 				codec: AnnexBCodec::H265,
+				max_delay: args.max_delay.map(Into::into),
+			},
+			Self::Vtt(args) => ExportMode::Text {
+				format: TextFormat::Vtt,
+				max_delay: args.max_delay.map(Into::into),
+			},
+			Self::Subrip(args) => ExportMode::Text {
+				format: TextFormat::Subrip,
 				max_delay: args.max_delay.map(Into::into),
 			},
 			_ => return None,

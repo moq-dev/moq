@@ -279,6 +279,10 @@ impl Args {
 
 		self.select.validate()?;
 		anyhow::ensure!(
+			self.select.text_name.is_none(),
+			"playback shows no text; remove --text-name"
+		);
+		anyhow::ensure!(
 			self.render == Render::Window || self.select.video != Some(Mode::Off),
 			"terminal rendering conflicts with --video off"
 		);

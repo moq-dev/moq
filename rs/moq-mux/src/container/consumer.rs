@@ -245,6 +245,9 @@ pub struct Consumer<F: Container> {
 	// once the group it landed on shows where it starts: its first frame is held until then.
 	unproven: bool,
 
+	// Whether groups may have been lost since [`Self::take_missed`], however the timeline runs on.
+	missed: bool,
+
 	// The item a gap was returned ahead of.
 	next: Option<Item>,
 
@@ -371,6 +374,13 @@ pub(crate) struct Cadence {
 pub(crate) struct Reached {
 	end: Option<std::time::Duration>,
 	cadence: Cadence,
+}
+
+impl Reached {
+	/// How far the last group read through presents.
+	pub(crate) fn end(&self) -> Option<std::time::Duration> {
+		self.end
+	}
 }
 
 /// The cursor's group's frames read so far.
@@ -721,6 +731,7 @@ impl<F: Container> Consumer<F> {
 			pictures: Pictures::default(),
 			gap: false,
 			unproven: false,
+			missed: false,
 			next: None,
 			group: 0,
 			arrived: None,
@@ -946,6 +957,13 @@ impl<F: Container> Consumer<F> {
 			return Poll::Ready(Ok(Some(gap(edge, resume)?)));
 		}
 		Poll::Ready(Ok(Some(item)))
+	}
+
+	/// Whether any group since the last call was lost, or stepped over with nothing declaring it
+	/// skipped. Unlike a gap, this holds even where the next group seems to continue the timeline: a
+	/// text cue's cadence says nothing about the next one.
+	pub(crate) fn take_missed(&mut self) -> bool {
+		std::mem::take(&mut self.missed)
 	}
 
 	/// Whether the error that ended the reader was its track's own failure, rather than its media.
@@ -1210,6 +1228,7 @@ impl<F: Container> Consumer<F> {
 				// the group past it continues the timeline, which its first frame shows.
 				if !self.is_skipped(self.current..next) {
 					self.unproven = true;
+					self.missed = true;
 				}
 				self.current = next;
 				self.note_group_edge();
@@ -1554,6 +1573,7 @@ impl<F: Container> Consumer<F> {
 	// Media this reader will never deliver: the next item is preceded by a gap.
 	fn lose(&mut self) {
 		self.gap = true;
+		self.missed = true;
 		self.unproven = false;
 	}
 

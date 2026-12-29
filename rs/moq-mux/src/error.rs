@@ -52,6 +52,10 @@ pub enum Error {
 	#[error("ts: {0}")]
 	Ts(crate::container::ts::Error),
 
+	/// A text rendition's cues couldn't be converted.
+	#[error("text: {0}")]
+	Text(#[from] crate::container::text::Error),
+
 	/// Error parsing or building MKV / WebM streams.
 	#[error("mkv: {0}")]
 	Mkv(#[from] crate::container::mkv::Error),

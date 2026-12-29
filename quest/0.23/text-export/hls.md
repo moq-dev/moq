@@ -40,10 +40,6 @@ Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-5BGN0L59.
 Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-GO937XPE.
 ```
 
-## Required
-
-- [Restore shared text export core](/quest/0.23/text-export/core.md)
-
 ## Role
 
 - advice

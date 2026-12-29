@@ -13,6 +13,6 @@ mod ext;
 
 pub(crate) use consumer::Consumer;
 pub use container::Wire;
-pub(crate) use container::supported;
+pub(crate) use container::{supported, supported_text};
 pub use hang::Catalog;
 pub use hang::catalog::{CatalogExt, Extra};

@@ -254,6 +254,15 @@ fn selection_flags() {
 			("--audio-name stereo h264", Refused(&["--audio-name"])),
 			("--audio-codec aac h265", Refused(&["--audio-codec"])),
 			("--audio on h264", Refused(&["--audio"])),
+			// A sidecar is text alone, and the only sink that writes it.
+			("--text-name en vtt", Runs),
+			("--text-name en subrip --max-delay 1s", Runs),
+			("--video off vtt", Refused(&["--video"])),
+			("--audio-name stereo subrip", Refused(&["--audio-name"])),
+			("--text-name en fmp4", Refused(&["--text-name"])),
+			("--text-name en mkv", Refused(&["--text-name"])),
+			("--text-name en flv", Refused(&["--text-name"])),
+			("--text-name en h264", Refused(&["--text-name"])),
 		],
 	);
 	// A sink that applies no selection refuses every flag of it.
@@ -275,6 +284,7 @@ fn selection_flags() {
 			"--audio-codec aac",
 			"--audio off",
 			"--audio on",
+			"--text-name en",
 		] {
 			let err = accept(&format!("{RELAY} export {flag} {sink}")).unwrap_err();
 			assert!(err.contains(argv(flag)[1]), "{flag} {sink}: {err}");
@@ -917,6 +927,15 @@ fn export_values() {
 			export_mode(&format!("export {name} --max-delay 2s")),
 			ExportMode::AnnexB {
 				codec,
+				max_delay: secs(2)
+			}
+		);
+	}
+	for (name, format) in [("vtt", TextFormat::Vtt), ("subrip", TextFormat::Subrip)] {
+		assert_eq!(
+			export_mode(&format!("export {name} --max-delay 2s")),
+			ExportMode::Text {
+				format,
 				max_delay: secs(2)
 			}
 		);
