@@ -51,11 +51,21 @@ async function play({ player, lowLatencyMode }: { player: string; lowLatencyMode
 		// The baseline only measures live latency, so don't wait for it to play out its hold-back.
 		if (!details.live && lowLatencyMode === false) done.resolve();
 	});
+	// Sizes are taken as each part loads: a playlist reload can replace the part before it is appended,
+	// and hls.js 1.7.5 leaves the replacement's stats zeroed.
+	const loaded = new Map<string, number>();
+	const partKey = (frag: { level: number; sn: number | "initSegment" }, part: { index: number }) =>
+		`${frag.level}/${frag.sn}/${part.index}`;
+	hls.on(Hls.Events.FRAG_LOADED, (_, { frag, part }) => {
+		if (frag.type !== "main" || frag.sn === "initSegment" || !part) return;
+		// Not the payload's length: it may already have been transferred to the transmuxer's worker.
+		loaded.set(partKey(frag, part), part.stats.total);
+	});
 	hls.on(Hls.Events.BUFFER_APPENDED, (_, { type, frag, part }) => {
 		if (type !== "video" || frag.sn === "initSegment") return;
 		console.log("appended", frag.level, frag.sn, part?.index);
 		if (part) {
-			parts.push(part.stats.total);
+			parts.push(loaded.get(partKey(frag, part)) ?? 0);
 		} else {
 			segments.push(frag.end);
 		}

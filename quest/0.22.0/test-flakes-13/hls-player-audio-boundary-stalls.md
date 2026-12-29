@@ -65,21 +65,8 @@ Steps:
    4-CPU-pinned runs (matching `#14980`'s 4-CPU budget without starving
    real-time software decoding).
 
-Shared issue handoff: [#14980](https://github.com/moq-dev/moq/issues/14980) is
-shared with
-[hls-ll-part-stats-accounting.md](/quest/0.22.0/test-flakes-13/hls-ll-part-stats-accounting.md).
-If this quest finishes before `hls-ll-part-stats-accounting.md`, transfer
-`## Closes` for `#14980` to
-[hls-ll-part-stats-accounting.md](/quest/0.22.0/test-flakes-13/hls-ll-part-stats-accounting.md)
-(and omit `Closes #14980` from this quest's PR) instead of closing `#14980`
-early.
-
 Public API: none. Wire: none.
 
 ## Closes
 
 - [#14980](https://github.com/moq-dev/moq/issues/14980)
-
-## Related
-
-- [hls-ll-part-stats-accounting.md](/quest/0.22.0/test-flakes-13/hls-ll-part-stats-accounting.md) - sibling quest covering the `player::low_latency` `part.stats.total` accounting bug from `#14980`
