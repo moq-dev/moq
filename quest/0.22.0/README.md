@@ -47,6 +47,12 @@ File playback drains queued audio and video when a publisher finishes and
 disconnects immediately. The broader [CLI test clock migration](/quest/0.24/strict-tests/cli.md)
 remains separate.
 
+Completed 2026-12-28: the test-flakes-11 epic. All four child fixes landed on
+`main`: [#14854](https://github.com/moq-dev/moq/pull/14854) (JS history reads),
+[#14860](https://github.com/moq-dev/moq/pull/14860) (CLI testsrc relay),
+[#14861](https://github.com/moq-dev/moq/pull/14861) (HLS startup seek), and
+[#14884](https://github.com/moq-dev/moq/pull/14884) (HLS cold playlist stall).
+
 Place a quest here when it fixes a bug or regression in shipped code, improves
 development velocity or test/CI confidence (including the prioritized core
 verification wave above), wraps up the `0.22.0` cut, or ports
