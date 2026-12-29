@@ -4,6 +4,10 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Track consumers split by read order
+
+`TrackConsumer` now exposes arrival-order `RecvGroup` and `Groups`. Use `BroadcastConsumer.SubscribeTrackOrdered` or `TrackProducer.ConsumeOrdered` for an `OrderedTrackConsumer` with `NextGroup`, `ReadFrame`, and `Groups`.
+
 The Go wrapper keeps `ClientTLS`, `ServerTLS`, and `WebSocketConfig` for source compatibility. It now rejects contradictory trust settings, unpaired client certificate/key fields, mismatched server certificate/key lists, generated TLS combined with file identities, and a disabled WebSocket fallback with a delay. These return `ErrConfig`.
 
 ### Server binds in `Listen`

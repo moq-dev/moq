@@ -47,7 +47,7 @@ async fn raw_reads_follow_a_cold_claim_onto_its_job_and_stay() {
 		.expect("the fetch follows onto the job");
 	let read = fetched.read_frame().await.unwrap().expect("the group's frame");
 	assert_eq!(read.payload, b"job0".to_vec());
-	let reader = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track("data".into(), None))
+	let reader = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track_ordered("data".into(), None))
 		.await
 		.expect("the subscription answers")
 		.expect("the subscription reads the same job");
@@ -67,7 +67,7 @@ async fn raw_reads_follow_a_cold_claim_onto_its_job_and_stay() {
 		.await
 		.expect("the broadcast ends with the job its reads settled on")
 		.unwrap();
-	let again = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track("data".into(), None))
+	let again = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track_ordered("data".into(), None))
 		.await
 		.expect("the read settles rather than waiting on the path");
 	assert!(again.is_err(), "a read after the job ended followed the path");
@@ -143,7 +143,7 @@ async fn datagrams_and_serve_do_not_settle_a_cold_claim() {
 	serve_task.await.unwrap();
 
 	// Stream reads still follow the cold claim onto its job.
-	let reader = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track("data".into(), None))
+	let reader = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track_ordered("data".into(), None))
 		.await
 		.expect("the subscription answers")
 		.expect("stream read follows the cold claim onto its job");
@@ -313,7 +313,7 @@ async fn sibling_resolution_does_not_pin_stale_siblings_on_parent() {
 		.expect("first resolve")
 		.unwrap();
 	let first_id = resolved_first.inner().info().identity.clone();
-	kio::clock::timeout(TIMEOUT, resolved_first.subscribe_track("audio".into(), None))
+	kio::clock::timeout(TIMEOUT, resolved_first.subscribe_track_ordered("audio".into(), None))
 		.await
 		.expect("first subscribe")
 		.unwrap();
@@ -342,7 +342,7 @@ async fn sibling_resolution_does_not_pin_stale_siblings_on_parent() {
 		.await
 		.expect("second resolve")
 		.unwrap();
-	kio::clock::timeout(TIMEOUT, resolved_second.subscribe_track("audio2".into(), None))
+	kio::clock::timeout(TIMEOUT, resolved_second.subscribe_track_ordered("audio2".into(), None))
 		.await
 		.expect("second subscribe")
 		.expect("parent handle should resolve the replacement sibling, not a stale pin");
@@ -444,7 +444,7 @@ async fn closed_follows_a_routed_broadcast_onto_its_replacement() {
 		"the identity that took the path over still serves"
 	);
 	// Reads follow it too.
-	let reader = kio::clock::timeout(TIMEOUT, routed.subscribe_track("data".into(), None))
+	let reader = kio::clock::timeout(TIMEOUT, routed.subscribe_track_ordered("data".into(), None))
 		.await
 		.expect("the subscription answers")
 		.expect("the subscription reads the replacement");

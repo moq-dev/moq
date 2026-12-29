@@ -85,7 +85,14 @@ async fn video_rung_sits_below_its_lower_and_disables() {
 	let priority = |name: &str| {
 		let consumer = consumer.clone();
 		let name = name.to_string();
-		async move { consumer.subscribe_track(name, None).await.unwrap().info().priority }
+		async move {
+			consumer
+				.subscribe_track_ordered(name, None)
+				.await
+				.unwrap()
+				.info()
+				.priority
+		}
 	};
 	assert_eq!(priority("low").await, hang::catalog::PRIORITY.video);
 	assert_eq!(priority("high").await, hang::catalog::PRIORITY.video - 1);
@@ -138,8 +145,8 @@ async fn stream_rung_is_funded_after_its_lower_and_resumes_at_a_keyframe() {
 	)
 	.unwrap();
 
-	let low_track = consumer.subscribe_track("low".into(), None).await.unwrap();
-	let high_track = consumer.subscribe_track("high".into(), None).await.unwrap();
+	let low_track = consumer.subscribe_track_ordered("low".into(), None).await.unwrap();
+	let high_track = consumer.subscribe_track_ordered("high".into(), None).await.unwrap();
 	assert_eq!(low_track.info().priority, hang::catalog::PRIORITY.video);
 	assert_eq!(high_track.info().priority, hang::catalog::PRIORITY.video - 1);
 
@@ -261,7 +268,7 @@ async fn track_stream_producer_publishes_its_last_access_unit() {
 		video_init(MoqVideoFormat::h264(), Vec::new()),
 	)
 	.unwrap();
-	let track = consumer.subscribe_track("video".into(), None).await.unwrap();
+	let track = consumer.subscribe_track_ordered("video".into(), None).await.unwrap();
 
 	let idr = [0x65, 0x88, 0x84, 0x21];
 	let mut bytes = h264_init();
@@ -467,7 +474,10 @@ async fn video_raw_publish_consume() {
 	let applied = video.applied().unwrap().unwrap();
 	assert_eq!(applied.preset, Some(MoqVideoPreset::Balanced));
 	let local_consumer = broadcast.consume().unwrap();
-	let demand_consumer = local_consumer.subscribe_track("camera".into(), None).await.unwrap();
+	let demand_consumer = local_consumer
+		.subscribe_track_ordered("camera".into(), None)
+		.await
+		.unwrap();
 	kio::clock::timeout(TIMEOUT, video.demand().unwrap().until_wanted())
 		.await
 		.expect("timed out waiting for video demand")
@@ -905,7 +915,10 @@ async fn video_decode_start() {
 	let consumer = origin.consume();
 	let broadcast_consumer = await_announced(&consumer, "video-decode-start").await;
 	// Keep the camera encoding while the two groups accumulate for late decoders.
-	let raw = broadcast_consumer.subscribe_track("camera".into(), None).await.unwrap();
+	let raw = broadcast_consumer
+		.subscribe_track_ordered("camera".into(), None)
+		.await
+		.unwrap();
 
 	// Two groups, the second starting at frame 10.
 	const NEWEST_US: u64 = 10 * 33_333;
@@ -924,7 +937,7 @@ async fn video_decode_start() {
 	}
 
 	// The newest group must be cached before `Latest` subscribes, or it would join the first.
-	while kio::clock::timeout(TIMEOUT, raw.recv_group())
+	while kio::clock::timeout(TIMEOUT, raw.next_group())
 		.await
 		.expect("timed out")
 		.unwrap()

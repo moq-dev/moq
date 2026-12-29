@@ -16,7 +16,7 @@ async def test_raw_timestamps_are_exact():
     """A present zero stays present, and one 90 kHz tick reads back as itself, not the 11 µs it floors to."""
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("video", moq.TrackInfo(timescale=90_000))
-    consumer = track.consume()
+    consumer = track.consume_ordered()
     for value in [0, 1]:
         track.write_frame(b"frame", moq.Timestamp(value, 90_000))
         frame = await asyncio.wait_for(consumer.read_frame(), timeout=5.0)
@@ -24,7 +24,7 @@ async def test_raw_timestamps_are_exact():
         assert frame.timestamp == moq.Timestamp(value, 90_000)
 
     unscaled = broadcast.publish_track("events", moq.TrackInfo(timescale=None))
-    unscaled_consumer = unscaled.consume()
+    unscaled_consumer = unscaled.consume_ordered()
     # A scale-less track's frame carries its group key, and refuses time.
     with pytest.raises(moq.Error.Invalid):
         unscaled.write_frame(b"event", moq.Timestamp(0, 90_000))
@@ -65,7 +65,7 @@ def test_timedelta_conversions():
 async def test_json_timestamp_round_trip(mode: str, timestamp: moq.Timestamp):
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("value", moq.TrackInfo(timescale=timestamp.scale))
-    consumer = track.consume()
+    consumer = track.consume_ordered()
     value = {"n": 1}
     if mode == "snapshot":
         snapshot = moq.json.SnapshotProducer(broadcast, track)

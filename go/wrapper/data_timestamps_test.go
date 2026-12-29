@@ -53,7 +53,7 @@ func TestDataTimestamps(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				consumer, err := track.Consume(nil)
+				consumer, err := track.ConsumeOrdered(nil)
 				if err != nil {
 					t.Fatal(err)
 				}

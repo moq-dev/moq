@@ -69,6 +69,7 @@ from .subscribe import (
     GroupConsumer,
     MetaConsumer,
     MetaGroup,
+    OrderedTrackConsumer,
     TrackConsumer,
 )
 from .types import (
@@ -188,6 +189,7 @@ __all__ = [
     "TokenVerdict",
     "TokenWatch",
     "Tokens",
+    "OrderedTrackConsumer",
     "TrackConsumer",
     "TrackDemand",
     "TrackRequests",

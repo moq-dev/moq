@@ -230,7 +230,7 @@ static void on_catalog(void *user_data, moq_error *error, moq_catalog *value)
 	on_value(user_data, error, value);
 }
 
-static void on_track(void *user_data, moq_error *error, moq_track_consumer *value)
+static void on_track(void *user_data, moq_error *error, moq_ordered_track_consumer *value)
 {
 	on_value(user_data, error, value);
 }
@@ -704,19 +704,19 @@ int main(int argc, char **argv)
 	moq_track_producer_free(mic);
 
 	result subscribed = {0};
-	task = moq_broadcast_consumer_subscribe_track(remote, "data", NULL, on_track, &subscribed);
-	moq_track_consumer *consumer = await(&subscribed, "subscribe_track");
+	task = moq_broadcast_consumer_subscribe_track_ordered(remote, "data", NULL, on_track, &subscribed);
+	moq_ordered_track_consumer *consumer = await(&subscribed, "subscribe_track_ordered");
 	moq_task_free(task);
 
 	/* Freeing a pending task cancels the read, and its callback never runs, even while the
 	 * next read below pumps the loop. */
 	result cancelled = {0};
-	task = moq_track_consumer_read_frame(consumer, on_frame, &cancelled);
+	task = moq_ordered_track_consumer_read_frame(consumer, on_frame, &cancelled);
 	moq_task_free(task);
 
 	/* The consumer survives the cancelled read and delivers the next frame. */
 	result reading = {0};
-	task = moq_track_consumer_read_frame(consumer, on_frame, &reading);
+	task = moq_ordered_track_consumer_read_frame(consumer, on_frame, &reading);
 	const uint8_t hello[] = {'h', 'e', 'l', 'l', 'o'};
 	moq_frame frame = {
 		.payload = {.data = hello, .len = sizeof(hello)},
@@ -737,7 +737,7 @@ int main(int argc, char **argv)
 	/* Reading past a finished track delivers no frame. */
 	ok(moq_track_producer_finish(track), "track finish");
 	result ended = {0};
-	task = moq_track_consumer_read_frame(consumer, on_frame, &ended);
+	task = moq_ordered_track_consumer_read_frame(consumer, on_frame, &ended);
 	CHECK(await(&ended, "read_frame at end") == NULL);
 	moq_task_free(task);
 
@@ -765,7 +765,7 @@ int main(int argc, char **argv)
 	moq_session_cancel(served, 0);
 	moq_server_cancel(server);
 
-	moq_track_consumer_free(consumer);
+	moq_ordered_track_consumer_free(consumer);
 	moq_broadcast_consumer_free(remote);
 	moq_following_free(following);
 	moq_origin_consumer_free(remote_origin);
@@ -823,10 +823,10 @@ int main(int argc, char **argv)
 	moq_route_free(late_route);
 	moq_track_producer *late_track = NULL;
 	ok(moq_broadcast_producer_publish_track(late_broadcast, "data", &info, &late_track), "late track");
-	moq_track_consumer *late = NULL;
-	ok(moq_track_producer_consume(late_track, NULL, &late), "late consume");
+	moq_ordered_track_consumer *late = NULL;
+	ok(moq_track_producer_consume_ordered(late_track, NULL, &late), "late consume ordered");
 	result in_flight = {0};
-	task = moq_track_consumer_read_frame(late, on_late, &in_flight);
+	task = moq_ordered_track_consumer_read_frame(late, on_late, &in_flight);
 	ok(moq_track_producer_write_frame(late_track, &frame), "late write");
 
 	/* Stop the runtime and the dispatcher before the process tears down. */
@@ -841,7 +841,7 @@ int main(int argc, char **argv)
 		moq_frame_free(in_flight.value);
 	}
 	moq_task_free(task);
-	moq_track_consumer_free(late);
+	moq_ordered_track_consumer_free(late);
 	moq_track_producer_free(late_track);
 	moq_broadcast_producer_free(late_broadcast);
 	moq_origin_producer_free(late_origin);

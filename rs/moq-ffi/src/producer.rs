@@ -6,7 +6,9 @@ use std::task::{Poll, ready};
 
 use moq_mux::catalog::hang::Extra;
 
-use crate::consumer::{MoqBroadcastConsumer, MoqGroupConsumer, MoqOrder, MoqSubscription, MoqTrackConsumer};
+use crate::consumer::{
+	MoqBroadcastConsumer, MoqGroupConsumer, MoqOrder, MoqOrderedTrackConsumer, MoqSubscription, MoqTrackConsumer,
+};
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
 use crate::ffi::{Background, OneShot, Poisonable, Polled};
@@ -1177,6 +1179,26 @@ impl MoqTrackProducer {
 			.join()?;
 		let track = raw.subscribe(subscription);
 		Ok(Arc::new(MoqTrackConsumer::new(
+			track,
+			true,
+			delay,
+			Background::default(),
+		)))
+	}
+
+	/// Create an ordered consumer that reads this track in start order.
+	pub fn consume_ordered(
+		&self,
+		subscription: Option<MoqSubscription>,
+	) -> Result<Arc<MoqOrderedTrackConsumer>, MoqError> {
+		let _guard = crate::ffi::enter();
+		let mut phase = self.phase.lock().checked()?;
+		let raw = phase.raw()?;
+		let (subscription, delay) = subscription
+			.unwrap_or_else(crate::consumer::moq_subscription_defaults)
+			.join()?;
+		let track = raw.subscribe(subscription);
+		Ok(Arc::new(MoqOrderedTrackConsumer::new(
 			track,
 			true,
 			delay,

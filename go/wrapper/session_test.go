@@ -55,7 +55,7 @@ func TestClosedTimeoutKeepsTheSession(t *testing.T) {
 		}
 	}
 
-	consumer := must(must(client.Request(ctx, "live", nil))(t).SubscribeTrack(ctx, "data", nil))(t)
+	consumer := must(must(client.Request(ctx, "live", nil))(t).SubscribeTrackOrdered(ctx, "data", nil))(t)
 	defer consumer.Cancel()
 	if err := track.WriteFrame(moq.Frame{Payload: []byte("alive"), Timestamp: ts(1_000)}); err != nil {
 		t.Fatal(err)

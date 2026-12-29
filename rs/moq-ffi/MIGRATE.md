@@ -5,6 +5,10 @@ These are the UniFFI names; each language wrapper has its own `MIGRATE.md` in it
 
 ## 0.22 -> 0.23
 
+### Track consumers split by read order
+
+`MoqTrackConsumer` now reads arrival-order groups with `recv_group` only. Start-order reads use the new `MoqOrderedTrackConsumer`, selected with `MoqBroadcastConsumer::subscribe_track_ordered` or `MoqTrackProducer::consume_ordered`; it provides `next_group` and `read_frame`. Regenerate bindings and update callers that used `next_group` or `read_frame` on `MoqTrackConsumer` to select the ordered method at subscription time. `MoqError::AlreadyCommitted` remains for `MoqGroupConsumer::take`.
+
 TLS and WebSocket configuration now use typed UniFFI variants. Construct `MoqClientTrust::System`, `Roots { roots, system }`, `Fingerprints { hashes }`, or `Insecure`, pair client credentials in `MoqTlsKeyPair`, choose `MoqServerTls::Files { certs }` or `Generate { hostnames }`, and choose `MoqWebSocketConfig::Enabled { delay }` or `Disabled`. Empty selections fail during configuration.
 
 ### Servers bind in the async constructor

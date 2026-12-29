@@ -254,6 +254,19 @@ func (t *TrackProducer) Consume(subscription *Subscription) (*TrackConsumer, err
 	return &TrackConsumer{inner: inner}, nil
 }
 
+// ConsumeOrdered creates a start-order consumer for this track.
+func (t *TrackProducer) ConsumeOrdered(subscription *Subscription) (*OrderedTrackConsumer, error) {
+	sub, err := subscriptionFFI(subscription)
+	if err != nil {
+		return nil, err
+	}
+	inner, err := t.inner.ConsumeOrdered(sub)
+	if err != nil {
+		return nil, err
+	}
+	return &OrderedTrackConsumer{inner: inner}, nil
+}
+
 // Finish ends the track at the live edge, or past the highest group a requests drop gave up
 // above it. The handle remains for groups below its end until Close.
 func (t *TrackProducer) Finish() error {

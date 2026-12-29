@@ -337,13 +337,8 @@ pub enum MoqError {
 	#[error("unsupported")]
 	Unsupported,
 
-	/// This track or group already committed to another way of reading it.
-	///
-	/// A track is read in arrival order or in start order, never both, and the first group read picks the order. A group is
-	/// read raw or by a media group consumer, and the first frame read picks raw. Reaching
-	/// for another one afterwards is this error rather than [`Self::Unsupported`]: each works
-	/// fine here, the handle just isn't reading the way you asked for. Read through a second
-	/// consumer if you genuinely need both.
+	/// A group is already committed to another reader, such as a raw or media group consumer.
+	/// Read through a second group handle if both views are needed.
 	#[error("already committed to another way of reading")]
 	AlreadyCommitted,
 

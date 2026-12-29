@@ -928,9 +928,9 @@ final class SmokeTests: XCTestCase {
     /// Subscribe to `name`, returning the request it makes and the subscribe its answer completes.
     private func requested(
         _ broadcast: BroadcastProducer, _ requests: BroadcastRequests, _ name: String
-    ) async throws -> (TrackRequest, Task<TrackConsumer, Error>) {
+    ) async throws -> (TrackRequest, Task<OrderedTrackConsumer, Error>) {
         let consumer = try broadcast.consume()
-        let subscribe = Task { try await consumer.subscribeTrack(name: name) }
+        let subscribe = Task { try await consumer.subscribeTrackOrdered(name: name) }
         let asked = try await requests.requestedTrack()
         let request = try XCTUnwrap(asked)
         XCTAssertEqual(try request.name, name)
@@ -954,7 +954,7 @@ final class SmokeTests: XCTestCase {
 
         // Published upfront, a track is never asked for again: its reader fails.
         var upfront: TrackProducer? = try broadcast.publishTrack(name: "upfront")
-        let reader = try await broadcast.consume().subscribeTrack(name: "upfront")
+        let reader = try await broadcast.consume().subscribeTrackOrdered(name: "upfront")
         upfront = nil
         do {
             _ = try await reader.readFrame()
@@ -1057,7 +1057,7 @@ final class SmokeTests: XCTestCase {
     func testScaleLessTrackCarriesGroupKey() async throws {
         let broadcast = try BroadcastProducer()
         let track = try broadcast.publishTrack(name: "untimed")
-        let consumer = try track.consume()
+        let consumer = try track.consumeOrdered()
         // A scale-less track has no time, so a frame names its group's key instead.
         XCTAssertThrowsError(try track.writeFrame(Data("timed".utf8), timestamp: micros(0)))
         try track.writeFrame(Data("payload".utf8), timestamp: .unscaled(0))
@@ -1106,7 +1106,7 @@ final class SmokeTests: XCTestCase {
         let track = try broadcast.publishTrack(
             name: "status", info: TrackInfo(maxAge: 0, refresh: TrackRefresh(ratio: 0)))
         let demand = try track.demand()
-        let consumer = try track.consume()
+        let consumer = try track.consumeOrdered()
         try await demand.refresh()
         _ = consumer
         try track.finish()
@@ -1116,7 +1116,7 @@ final class SmokeTests: XCTestCase {
     func testRawTrackTimestamps() async throws {
         let broadcast = try BroadcastProducer()
         let track = try broadcast.publishTrack(name: "events", info: TrackInfo(maxAge: 0, timescale: 1_000_000))
-        let consumer = try track.consume()
+        let consumer = try track.consumeOrdered()
 
         let payload = Data("ready".utf8)
         try track.writeFrame(payload, timestamp: micros(12_345))
@@ -1141,7 +1141,7 @@ final class SmokeTests: XCTestCase {
     func testTimestampsAreExact() async throws {
         let broadcast = try BroadcastProducer()
         let track = try broadcast.publishTrack(name: "video", info: TrackInfo(maxAge: 0, timescale: 90_000))
-        let consumer = try track.consume()
+        let consumer = try track.consumeOrdered()
 
         // A present zero stays present, and one 90 kHz tick reads back as itself rather than
         // the 11 µs it floors to.

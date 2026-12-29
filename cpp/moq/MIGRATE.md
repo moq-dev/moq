@@ -2,6 +2,10 @@
 
 ## 0.22 -> 0.23
 
+### Track consumers split by read order
+
+Regenerate the bindings. `moq::TrackConsumer` now exposes arrival-order `recv_group` only. Use `subscribe_track_ordered` or `consume_ordered` to obtain `moq::OrderedTrackConsumer` for `next_group` and `read_frame`.
+
 TLS and WebSocket configuration now use generated tagged variants. Use `ClientTrust::kSystem`, `kRoots`, `kFingerprints`, or `kInsecure`, pair client credentials in `TlsKeyPair`, choose `ServerTls::kFiles` or `kGenerate`, and choose `WebSocketConfig::kEnabled` or `kDisabled`. Empty selections fail during configuration.
 
 ### Server binds in its async constructor

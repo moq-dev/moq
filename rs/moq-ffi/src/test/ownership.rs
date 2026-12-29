@@ -141,7 +141,7 @@ async fn publish(kind: &str, route: &MoqRoute) -> Option<(Handle, Handle)> {
 fn spawn_subscribe_any(broadcast: &MoqBroadcastProducer, name: &str) -> tokio::task::JoinHandle<()> {
 	let consumer = broadcast.consume().unwrap();
 	let name = name.to_string();
-	tokio::spawn(async move { drop(consumer.subscribe_track(name, None).await) })
+	tokio::spawn(async move { drop(consumer.subscribe_track_ordered(name, None).await) })
 }
 
 const KINDS: [&str; 23] = [
@@ -199,7 +199,7 @@ async fn handles_that_publish_nothing_let_the_broadcast_go() {
 	let broadcast = route.broadcast();
 	let track = broadcast.publish_track("track".into(), Some(timed_info())).unwrap();
 	let _demand = track.demand().unwrap();
-	let _reader = track.consume(None).unwrap();
+	let _reader = track.consume_ordered(None).unwrap();
 	let _group = track.append_group(frame(us(0), b"head")).unwrap();
 	let _timebase = MoqMediaTimebase::new(broadcast.clone()).unwrap();
 	let _local = broadcast.consume().unwrap();
@@ -223,7 +223,7 @@ async fn a_track_returned_alone_still_reaches_readers() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let track = start(&origin);
 	let live = await_announced(&origin.consume(), "live").await;
-	let reader = live.subscribe_track("track".into(), None).await.unwrap();
+	let reader = live.subscribe_track_ordered("track".into(), None).await.unwrap();
 	track.append_group(frame(us(0), b"hello")).unwrap().finish().unwrap();
 	let read = kio::clock::timeout(TIMEOUT, reader.read_frame())
 		.await

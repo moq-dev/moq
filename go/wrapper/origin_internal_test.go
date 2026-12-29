@@ -155,7 +155,7 @@ func TestATrackSurvivesItsCollectedRoute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Request = %v, want the track's broadcast", err)
 	}
-	reader, err := live.SubscribeTrack(ctx, "data", nil)
+	reader, err := live.SubscribeTrackOrdered(ctx, "data", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

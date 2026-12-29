@@ -110,7 +110,7 @@ struct Coroutine {
 	std::coroutine_handle<promise_type> handle;
 };
 
-Coroutine read_one(std::shared_ptr<moq::TrackConsumer> consumer, std::optional<moq::Frame> &out, Latch &done)
+Coroutine read_one(std::shared_ptr<moq::OrderedTrackConsumer> consumer, std::optional<moq::Frame> &out, Latch &done)
 {
 	auto frame = co_await consumer->read_frame();
 	out = ok(std::move(frame), "co_await read_frame");
@@ -186,7 +186,7 @@ void timestamp_roundtrip()
 	timed.max_age = std::chrono::nanoseconds::zero();
 	timed.timescale = 90000;
 	auto track = ok(broadcast->publish_track("timed", timed), "publish timed track");
-	auto consumer = ok(track->consume(std::nullopt), "consume timed track");
+	auto consumer = ok(track->consume_ordered(std::nullopt), "consume timed track");
 	for (uint64_t value : {0, 1}) {
 		ok(track->write_frame({bytes("tick"), moq::Timestamp{value, 90000}}), "write tick");
 		auto frame = ok(consumer->read_frame().get(), "read tick");
@@ -207,7 +207,7 @@ void timestamp_roundtrip()
 	CHECK(std::holds_alternative<moq::Error::kInvalid>(unscaled.error().get_variant()));
 
 	auto untimed = ok(broadcast->publish_track("untimed", std::nullopt), "publish scale-less track");
-	auto untimed_consumer = ok(untimed->consume(std::nullopt), "consume scale-less track");
+	auto untimed_consumer = ok(untimed->consume_ordered(std::nullopt), "consume scale-less track");
 	// An unscaled timestamp on a timed track is refused.
 	CHECK(!track->write_frame({bytes("tick"), moq::Timestamp{2, std::nullopt}}));
 	ok(untimed->write_frame({bytes("untimed"), moq::Timestamp{3, std::nullopt}}), "write unscaled");
@@ -231,7 +231,7 @@ void byte_payloads()
 
 	auto broadcast = ok(moq::BroadcastProducer::init(), "bytes broadcast");
 	auto track = ok(broadcast->publish_track("bytes", std::nullopt), "publish bytes track");
-	auto consumer = ok(track->consume(std::nullopt), "consume bytes track");
+	auto consumer = ok(track->consume_ordered(std::nullopt), "consume bytes track");
 	uint64_t key = 0;
 	for (const std::vector<uint8_t> &payload :
 	     {std::vector<uint8_t>{}, {0}, {1, 0, 2, 0}, {0xc3, 0xa9, 0xff, 0x80}, all, large}) {
@@ -606,7 +606,7 @@ int main(int argc, char **argv)
 	// The first available() is never offline.
 	auto remote = ok(announced->available().get(), "available");
 	CHECK(remote);
-	auto consumer = ok(remote->subscribe_track("data", std::nullopt).get(), "subscribe_track");
+	auto consumer = ok(remote->subscribe_track_ordered("data", std::nullopt).get(), "subscribe_track_ordered");
 
 	// Cancel a read that has nothing to deliver yet.
 	auto pending = consumer->read_frame();

@@ -436,7 +436,7 @@ func finishSubscribe(ctx context.Context, client *moq.Client, broadcast string, 
 		return err
 	}
 	defer live.Cancel()
-	group, err := live.NextGroup(ctx)
+	group, err := live.RecvGroup(ctx)
 	if err != nil {
 		return err
 	}
@@ -459,7 +459,7 @@ func finishSubscribe(ctx context.Context, client *moq.Client, broadcast string, 
 	if frame != nil {
 		return errors.New("session health group did not end after one frame")
 	}
-	next, err := live.NextGroup(ctx)
+	next, err := live.RecvGroup(ctx)
 	if err != nil {
 		return err
 	}

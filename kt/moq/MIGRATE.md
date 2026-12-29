@@ -2,6 +2,10 @@
 
 ## 0.22 -> 0.23
 
+### Track consumers split by read order
+
+`TrackConsumer` now reads arrival-order groups with `recvGroup`. Start-order reads use the generated `OrderedTrackConsumer` selected with `subscribeTrackOrdered` or `consumeOrdered`; it provides `nextGroup` and `readFrame`.
+
 TLS and WebSocket configuration now use typed variants. Use `ClientTrustSystem`, `ClientTrustRoots`, `ClientTrustFingerprints`, or `ClientTrustInsecure`, pair client credentials in `TlsKeyPair`, choose `ServerTlsFiles` or `ServerTlsGenerate`, and choose `WebSocketConfigEnabled` or `WebSocketConfigDisabled`. Empty selections fail during configuration.
 
 `Server.listen(config)` now returns an already-bound server. Use `localAddr` immediately and

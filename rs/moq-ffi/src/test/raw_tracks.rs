@@ -7,14 +7,14 @@ use super::*;
 fn streaming_track() -> (
 	moq_net::broadcast::Producer,
 	moq_net::track::Producer,
-	Arc<MoqTrackConsumer>,
+	Arc<MoqOrderedTrackConsumer>,
 ) {
 	streaming_track_with(None)
 }
 
 /// Run `read_frame` until it has taken the group `demand` watches, proving it did not treat
 /// the current group as EOF, then abort that call. The group stays in the reader.
-async fn cancel_parked_read_frame(consumer: &Arc<MoqTrackConsumer>, demand: moq_net::group::Demand) {
+async fn cancel_parked_read_frame(consumer: &Arc<MoqOrderedTrackConsumer>, demand: moq_net::group::Demand) {
 	let mut read = {
 		let consumer = consumer.clone();
 		spawn_parked(async move { consumer.read_frame().await }).await
@@ -51,7 +51,7 @@ async fn raw_track_info_reports_publisher_properties() {
 		compression: Some(MoqCompression::deflate()),
 	};
 	let track = broadcast.publish_track("status".into(), Some(info)).unwrap();
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 
 	let got = consumer.info();
 	assert_eq!(got.priority, 7);
@@ -71,7 +71,7 @@ async fn raw_track_info_reports_publisher_properties() {
 async fn raw_track_update_does_not_wait_for_pending_read() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("status".into(), Some(timed_info())).unwrap();
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 
 	let read = {
 		let consumer = consumer.clone();
@@ -127,7 +127,7 @@ async fn a_stated_min_keeps_everything_since_the_join() {
 	};
 	let consumer = broadcast.consume().unwrap();
 	let remote = async || {
-		let track = consumer.subscribe_track("status".into(), Some(subscription.clone()));
+		let track = consumer.subscribe_track_ordered("status".into(), Some(subscription.clone()));
 		track.await.unwrap()
 	};
 	let write = |at: std::ops::Range<u64>| {
@@ -137,9 +137,15 @@ async fn a_stated_min_keeps_everything_since_the_join() {
 		}
 	};
 
-	let first = [track.consume(Some(subscription.clone())).unwrap(), remote().await];
+	let first = [
+		track.consume_ordered(Some(subscription.clone())).unwrap(),
+		remote().await,
+	];
 	write(1..4);
-	let second = [track.consume(Some(subscription.clone())).unwrap(), remote().await];
+	let second = [
+		track.consume_ordered(Some(subscription.clone())).unwrap(),
+		remote().await,
+	];
 	write(4..7);
 	track.finish().unwrap();
 
@@ -158,7 +164,7 @@ async fn a_stated_min_keeps_everything_since_the_join() {
 async fn raw_untimed_frames_roundtrip() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("untimed".into(), None).unwrap();
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 	assert_eq!(consumer.info().timescale, None);
 	// A scale-less frame's timestamp is its group key: a track write opens the group there.
 	track
@@ -223,7 +229,7 @@ fn raw_timed_writes_need_a_scale() {
 async fn raw_frame_timestamps() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("status".into(), Some(timed_info())).unwrap();
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 
 	let payload = b"ready".to_vec();
 	track
@@ -265,7 +271,7 @@ async fn timestamps_are_exact() {
 		..timed_info()
 	};
 	let track = broadcast.publish_track("video".into(), Some(info)).unwrap();
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 
 	// A present zero stays present, and one 90 kHz tick reads back as itself rather than
 	// the 11 µs it floors to.
@@ -423,7 +429,7 @@ fn track_requests_drops_are_not_final() {
 async fn close_after_finish_keeps_the_end() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("closed".into(), Some(timed_info())).unwrap();
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 
 	track
 		.write_frame(MoqFrame {
@@ -503,9 +509,7 @@ async fn track_read_frame_passes_an_aborted_group() {
 	);
 }
 
-/// The ordered cursor commits on first use, so every later read has to reach the same
-/// converted handle. Repeating the conversion (or dropping it on the way through) leaves
-/// the track in its transient state and panics the next read.
+/// Ordered consumers can repeatedly read groups and frames without a runtime cursor conversion.
 #[tokio::test]
 async fn raw_track_next_group_is_repeatable() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
@@ -513,7 +517,7 @@ async fn raw_track_next_group_is_repeatable() {
 	let consumer = broadcast
 		.consume()
 		.unwrap()
-		.subscribe_track("commands".into(), None)
+		.subscribe_track_ordered("commands".into(), None)
 		.await
 		.unwrap();
 
@@ -521,14 +525,12 @@ async fn raw_track_next_group_is_repeatable() {
 		.into_iter()
 		.enumerate()
 	{
-		// Each group starts at its frame's time, and starts strictly increase.
 		track
 			.write_frame(MoqFrame {
 				payload: payload.clone(),
 				timestamp: us(at as u64),
 			})
 			.unwrap();
-
 		let group = kio::clock::timeout(TIMEOUT, consumer.next_group())
 			.await
 			.expect("timed out waiting for a group")
@@ -541,54 +543,33 @@ async fn raw_track_next_group_is_repeatable() {
 			.expect("expected a frame");
 		assert_eq!(frame.payload, payload);
 	}
-
-	// The arrival cursor is gone once the track committed to start order.
-	assert!(matches!(consumer.recv_group().await, Err(MoqError::AlreadyCommitted)));
 }
 
-/// The first group read commits the cursor either way: mixing arrival and start
-/// reads on one track is refused rather than silently interleaving two cursors.
+/// Arrival-order and start-order subscriptions are separate handles chosen at subscription time.
 #[tokio::test]
-async fn raw_track_group_order_commits_on_first_read() {
+async fn raw_track_arrival_and_ordered_consumers_are_distinct() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("commands".into(), Some(timed_info())).unwrap();
-	let consumer = broadcast
-		.consume()
-		.unwrap()
-		.subscribe_track("commands".into(), None)
-		.await
-		.unwrap();
-
+	let consumer = broadcast.consume().unwrap();
+	let arrival = consumer.subscribe_track("commands".into(), None).await.unwrap();
+	let ordered = consumer.subscribe_track_ordered("commands".into(), None).await.unwrap();
 	track
 		.write_frame(MoqFrame {
 			payload: b"one".to_vec(),
 			timestamp: us(0),
 		})
 		.unwrap();
-
-	// An arrival read commits the track to arrival order.
-	let group = kio::clock::timeout(TIMEOUT, consumer.recv_group())
+	let arrival_group = kio::clock::timeout(TIMEOUT, arrival.recv_group())
 		.await
-		.expect("timed out waiting for a group")
+		.expect("timed out waiting for arrival group")
 		.unwrap()
-		.expect("expected a group");
-	assert_eq!(group.start(), 0);
-	assert!(matches!(consumer.next_group().await, Err(MoqError::AlreadyCommitted)));
-	assert!(matches!(consumer.read_frame().await, Err(MoqError::AlreadyCommitted)));
-
-	// The commitment refuses the other cursor without poisoning this one.
-	track
-		.write_frame(MoqFrame {
-			payload: b"two".to_vec(),
-			timestamp: us(1),
-		})
-		.unwrap();
-	let group = kio::clock::timeout(TIMEOUT, consumer.recv_group())
+		.expect("arrival group");
+	let ordered_group = kio::clock::timeout(TIMEOUT, ordered.next_group())
 		.await
-		.expect("timed out waiting for a group")
+		.expect("timed out waiting for ordered group")
 		.unwrap()
-		.expect("expected a group");
-	assert_eq!(group.start(), 1);
+		.expect("ordered group");
+	assert_eq!(arrival_group.start(), ordered_group.start());
 }
 
 /// `largest` follows the newest group and its newest frame.
@@ -620,7 +601,7 @@ async fn raw_read_frame_skips_a_group_reset_as_old() {
 			Some(moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)),
 		)
 		.unwrap();
-	let consumer = MoqTrackConsumer::new(
+	let consumer = MoqOrderedTrackConsumer::new(
 		track.subscribe(None),
 		true,
 		Default::default(),
@@ -899,7 +880,7 @@ async fn delay_min_places_a_range_with_no_start() {
 
 	let first = async |min| {
 		let consumer = track
-			.consume(Some(MoqSubscription {
+			.consume_ordered(Some(MoqSubscription {
 				delay: MoqDelay { min, max: None },
 				ranges: Some(vec![MoqRange {
 					order: Some(MoqOrder::Ascending),
@@ -907,7 +888,7 @@ async fn delay_min_places_a_range_with_no_start() {
 				}]),
 			}))
 			.unwrap();
-		kio::clock::timeout(TIMEOUT, consumer.recv_group())
+		kio::clock::timeout(TIMEOUT, consumer.next_group())
 			.await
 			.expect("timed out waiting for a cached group")
 			.unwrap()
@@ -978,7 +959,7 @@ async fn range_times_select_the_containing_groups() {
 	// Every group a read hands out before it ends, by start. Start order ends at the first
 	// group past the range, where arrival order waits for a straggler until it ages out.
 	let starts = async |subscription| {
-		let consumer = track.consume(Some(subscription)).unwrap();
+		let consumer = track.consume_ordered(Some(subscription)).unwrap();
 		let mut starts = Vec::new();
 		while let Some(group) = kio::clock::timeout(TIMEOUT, consumer.next_group())
 			.await
@@ -1003,7 +984,7 @@ async fn range_times_select_the_containing_groups() {
 	// An exclusive end at 0 asked for nothing: an empty list, unlike the omitted default.
 	assert_eq!(starts(subscription(Some(Vec::new()))).await, Vec::<u64>::new());
 
-	let open = track.consume(Some(subscription(None))).unwrap();
+	let open = track.consume_ordered(Some(subscription(None))).unwrap();
 	kio::clock::timeout(TIMEOUT, open.next_group())
 		.await
 		.expect("timed out waiting for a cached group")
@@ -1019,7 +1000,7 @@ async fn range_times_select_the_containing_groups() {
 			}),
 		)
 		.unwrap();
-	let consumer = untimed.consume(None).unwrap();
+	let consumer = untimed.consume_ordered(None).unwrap();
 	consumer.update(between(0, None)).unwrap();
 }
 

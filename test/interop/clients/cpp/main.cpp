@@ -445,7 +445,7 @@ int subscribe(
         auto watch = ok(session->consume()->follow(path + ".health", nullptr), "health watch");
         auto health = until(watch->available(), read_deadline, "health available");
         if (!health) fail("first health available() reported offline");
-        auto track = until(health->subscribe_track("live", std::nullopt), read_deadline, "health subscribe");
+        auto track = until(health->subscribe_track_ordered("live", std::nullopt), read_deadline, "health subscribe");
         auto group = until(track->next_group(), read_deadline, "health group");
         if (!group) fail("missing health group");
         auto frame = until(group->read_frame(), read_deadline, "health frame");

@@ -73,7 +73,7 @@ var (
 	ErrUnsupported = ffi.ErrMoqErrorUnsupported
 	// ErrUnsupportedConfig is returned when media setup refuses a rendition or decoder output.
 	ErrUnsupportedConfig = ffi.ErrMoqErrorUnsupportedConfig
-	// ErrAlreadyCommitted is returned when a track already reading one way (arrival order, start order, or a typed reader) is asked to read another; subscribe again for a second cursor.
+	// ErrAlreadyCommitted is returned when a group is already owned by another reader, such as a raw and typed media reader; subscribe again for a second group handle.
 	ErrAlreadyCommitted = ffi.ErrMoqErrorAlreadyCommitted
 	// ErrInvalidIdentity is returned when an identity is empty or longer than 256 UTF-8 bytes.
 	ErrInvalidIdentity = ffi.ErrMoqErrorInvalidIdentity

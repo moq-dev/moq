@@ -103,7 +103,7 @@ async fn json_snapshot_refreshes_for_a_joiner() {
 	let joiner = subscribe(&broadcast, "meta").await;
 	let refreshed = kio::clock::timeout(TIMEOUT, async {
 		loop {
-			let group = joiner.recv_group().await.unwrap().expect("expected a group");
+			let group = joiner.next_group().await.unwrap().expect("expected a group");
 			if group.start() > 0 {
 				return group;
 			}
@@ -305,7 +305,7 @@ async fn json_window_cut_restates_the_window() {
 
 	let group = kio::clock::timeout(TIMEOUT, async {
 		loop {
-			let group = raw.recv_group().await.unwrap().expect("expected a group");
+			let group = raw.next_group().await.unwrap().expect("expected a group");
 			if group.start() > 0 {
 				return group;
 			}
@@ -368,7 +368,7 @@ async fn json_window_refreshes_a_bounded_checkpoint_for_a_joiner() {
 	// The join crosses the ratio, so the producer restates the window without another edit.
 	let joiner = subscribe(&broadcast, "log").await;
 	kio::clock::timeout(TIMEOUT, async {
-		while joiner.recv_group().await.unwrap().expect("expected a group").start() == 0 {}
+		while joiner.next_group().await.unwrap().expect("expected a group").start() == 0 {}
 	})
 	.await
 	.expect("timed out waiting for the refresh");
@@ -506,7 +506,7 @@ async fn json_window_reads_a_lost_group_again() {
 		.unwrap();
 	let broadcast = route.broadcast();
 	let log = broadcast.publish_track("log".into(), Some(timed_info())).unwrap();
-	let raw = log.consume(None).unwrap();
+	let raw = log.consume_ordered(None).unwrap();
 	let window = MoqJsonWindowProducer::new(
 		&log,
 		MoqJsonWindowConfig {
@@ -529,7 +529,7 @@ async fn json_window_reads_a_lost_group_again() {
 		ranges: Some(vec![range]),
 		..moq_subscription_defaults()
 	};
-	let urgent_reader = kio::clock::timeout(TIMEOUT, remote.subscribe_track("urgent".into(), Some(asked)))
+	let urgent_reader = kio::clock::timeout(TIMEOUT, remote.subscribe_track_ordered("urgent".into(), Some(asked)))
 		.await
 		.expect("the subscription answers")
 		.unwrap();
@@ -547,17 +547,17 @@ async fn json_window_reads_a_lost_group_again() {
 		// Its stream takes the window's, and gives it back.
 		let group = urgent.append_group(frame(us(index), b"now")).unwrap();
 		group.finish().unwrap();
-		kio::clock::timeout(TIMEOUT, urgent_reader.recv_group())
+		kio::clock::timeout(TIMEOUT, urgent_reader.next_group())
 			.await
 			.expect("the urgent group takes the window's stream")
 			.unwrap()
 			.expect("an open track");
 	}
 	window.finish().unwrap();
-	let group = raw.recv_group().await.unwrap().expect("the window's group");
+	let group = raw.next_group().await.unwrap().expect("the window's group");
 	assert_eq!(group.start(), 0);
 	assert!(
-		raw.recv_group().await.unwrap().is_none(),
+		raw.next_group().await.unwrap().is_none(),
 		"the publisher opened no other group"
 	);
 }

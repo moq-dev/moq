@@ -4,6 +4,10 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Track consumers split by read order
+
+Regenerate the headers and libraries. `moq_track_consumer` now exposes arrival-order `recv_group` only. Use `moq_broadcast_consumer_subscribe_track_ordered` or `moq_track_producer_consume_ordered` to obtain `moq_ordered_track_consumer` for `next_group` and `read_frame`.
+
 The generated C records now use tagged TLS and WebSocket variants. Set `moq_client_config.tls.trust.tag` to a `MOQ_CLIENT_TRUST_*` value, pair identities in `moq_tls_key_pair`, choose `MOQ_SERVER_TLS_FILES` or `MOQ_SERVER_TLS_GENERATE`, and choose `MOQ_WEB_SOCKET_CONFIG_ENABLED` or `MOQ_WEB_SOCKET_CONFIG_DISABLED`. Empty selections fail during configuration.
 
 ### Server binds in its async constructor

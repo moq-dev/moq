@@ -122,7 +122,7 @@ async fn server_client_run_end(version: &str) {
 	let unfinished = broadcast
 		.publish_track("unfinished".into(), Some(timed_info()))
 		.unwrap();
-	let unfinished_consumer = bc.subscribe_track("unfinished".into(), None).await.unwrap();
+	let unfinished_consumer = bc.subscribe_track_ordered("unfinished".into(), None).await.unwrap();
 	let group = unfinished.append_group(group_frame(b"still live")).unwrap();
 	group.finish().unwrap();
 	assert_eq!(
@@ -315,7 +315,7 @@ async fn a_proxy_origin_relays_between_sessions() {
 		.expect("the relay never forwarded the broadcast")
 		.unwrap()
 		.unwrap();
-	let consumer = relayed.subscribe_track("events".into(), None).await.unwrap();
+	let consumer = relayed.subscribe_track_ordered("events".into(), None).await.unwrap();
 	track.append_group(group_frame(b"relayed")).unwrap().finish().unwrap();
 	let frame = kio::clock::timeout(TIMEOUT, consumer.read_frame())
 		.await
@@ -1215,7 +1215,7 @@ async fn session_consume_broadcast_subscribes_directly() {
 		group.finish().unwrap();
 
 		let broadcast = viewer.consume_broadcast("direct/live".into()).unwrap();
-		let consumer = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track("data".into(), None))
+		let consumer = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track_ordered("data".into(), None))
 			.await
 			.expect("subscribe timed out")
 			.expect("subscribe succeeded");

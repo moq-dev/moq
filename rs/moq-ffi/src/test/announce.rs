@@ -389,7 +389,7 @@ async fn followed_broadcasts_resolve_siblings_under_the_prefix() {
 		.await
 		.expect("timed out resolving the reference")
 		.unwrap();
-	kio::clock::timeout(TIMEOUT, sibling.subscribe_track("video".into(), None))
+	kio::clock::timeout(TIMEOUT, sibling.subscribe_track_ordered("video".into(), None))
 		.await
 		.expect("timed out subscribing on the resolved broadcast")
 		.unwrap();
@@ -488,7 +488,7 @@ async fn resolve_returns_a_broadcast_that_resolves_further_references() {
 	assert_eq!(sibling.inner().info().path.as_str(), "a/source");
 
 	// The sibling is a full consumer: the referenced track subscribes on it directly.
-	kio::clock::timeout(TIMEOUT, sibling.subscribe_track("video".into(), None))
+	kio::clock::timeout(TIMEOUT, sibling.subscribe_track_ordered("video".into(), None))
 		.await
 		.expect("timed out subscribing on the resolved broadcast")
 		.unwrap();

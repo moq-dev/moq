@@ -245,14 +245,16 @@ same either way. Opaque bytes go on a plain `TrackProducer`.
 
 - **`BroadcastConsumer`**. Subscribe to tracks within a broadcast.
   - `await .subscribe_track(name, subscription=None) → TrackConsumer`
+  - `await .subscribe_track_ordered(name, subscription=None) → OrderedTrackConsumer`
   - `await .subscribe_meta(name, subscription=None) → MetaConsumer`. Each frame's header (declared size and timestamp) without its payload, as a subscription of its own.
-- **`TrackConsumer`**. Async iterator of raw groups, in start order.
-  - `await .next_group() → GroupConsumer | None`. Start order; what the default iteration yields.
-  - `await .recv_group() → GroupConsumer | None`. Arrival order, which may be out of start order; groups already held come in the subscription's group order, newest first unless it asks ascending. Prefer it when latency matters more than order.
-  - `.groups_as_arrived()`. Async iterator over `recv_group()`.
-  - `.read_frame() -> Frame | None` returns the first frame of the next group. Empty and failed groups are skipped; `None` is track EOF, and it raises only when the track ends with an error, or with `AlreadyCommitted` once the track was read with `recv_group()`.
+- **`TrackConsumer`**. Async iterator of raw groups in arrival order.
+  - `await .recv_group() → GroupConsumer | None`. Arrival order, which may be out of start order. Groups already held use the subscription's group order.
+  - `.groups()` and `.groups_as_arrived()`. Async iterators over `recv_group()`.
   - `.info() → TrackInfo`
   - `.update(subscription)`. Change delivery priority, staleness, or group range after subscribing.
+- **`TrackProducer.consume_ordered()`** and **`OrderedTrackConsumer`**. Choose this at consume or subscribe time for start-order reads.
+  - `await .next_group() → GroupConsumer | None` and `async for group in .groups()` read groups in start order.
+  - `await .read_frame() → Frame | None` returns the first frame of each group. Empty and failed groups are skipped.
 - **`GroupConsumer`**. Async iterator of raw `Frame`s.
   - `.read_frame() -> Frame | None` returns a raw frame, or `None` at the end of the group.
 - **`MetaConsumer`**. Async iterator of metadata groups, in arrival order.

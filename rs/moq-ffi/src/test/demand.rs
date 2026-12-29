@@ -46,7 +46,7 @@ async fn raw_track_activity() {
 	let demand = track.demand().unwrap();
 	assert_eq!(demand.name(), "status");
 
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 	kio::clock::timeout(TIMEOUT, demand.until_wanted())
 		.await
 		.expect("timed out waiting for raw track to become used")
@@ -75,7 +75,7 @@ async fn cancelled_track_consumer_releases_its_demand() {
 	let _other = track.subscribe(None);
 	let alone = track.subscription();
 
-	let consumer = MoqTrackConsumer::new(
+	let consumer = MoqOrderedTrackConsumer::new(
 		track.subscribe(history()),
 		true,
 		Default::default(),
@@ -145,7 +145,7 @@ async fn demand_handle_outlives_finish() {
 	let media_demand = media.demand().unwrap();
 	assert_eq!(media_demand.name(), media.demand().unwrap().name());
 
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 	kio::clock::timeout(TIMEOUT, track_demand.until_wanted())
 		.await
 		.expect("timed out waiting for the raw track to become used")
@@ -187,7 +187,7 @@ async fn demand_refresh_asks_for_a_group() {
 		"nobody asks"
 	);
 
-	let first = track.consume(None).unwrap();
+	let first = track.consume_ordered(None).unwrap();
 	kio::clock::timeout(TIMEOUT, demand.refresh())
 		.await
 		.expect("timed out waiting for the first group to be asked for")
@@ -199,7 +199,7 @@ async fn demand_refresh_asks_for_a_group() {
 		"the group answered it"
 	);
 
-	let join = track.consume(None).unwrap();
+	let join = track.consume_ordered(None).unwrap();
 	kio::clock::timeout(TIMEOUT, demand.refresh())
 		.await
 		.expect("timed out waiting for the join to ask for a group")
@@ -231,7 +231,7 @@ async fn subscriber_refresh_returns_once_sent() {
 	};
 	let track = broadcast.publish_track("status".into(), Some(info)).unwrap();
 	let demand = track.demand().unwrap();
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 	let group = track.append_group(frame(us(0), b"key")).unwrap();
 	group.write_frame(frame(us(1), b"delta")).unwrap();
 	let noop = || std::task::Context::from_waker(std::task::Waker::noop());
@@ -277,7 +277,7 @@ fn standalone_refresh_waits_out_the_interval() {
 	};
 	let track = broadcast.publish_track("status".into(), Some(info)).unwrap();
 	let demand = track.demand().unwrap();
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 	drop(broadcast);
 	track.append_group(frame(us(0), b"")).unwrap().finish().unwrap();
 
@@ -312,7 +312,7 @@ async fn track_request_demand_survives_accept() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let dynamic = broadcast.requests().unwrap();
 	let consumer = broadcast.consume().unwrap();
-	let subscribe = tokio::spawn(async move { consumer.subscribe_track("events".into(), None).await });
+	let subscribe = tokio::spawn(async move { consumer.subscribe_track_ordered("events".into(), None).await });
 	let request = dynamic.requested_track().await.unwrap().expect("the requests ended");
 	let demand = request.demand().unwrap();
 	assert_eq!(demand.name(), "events");
@@ -323,7 +323,7 @@ async fn track_request_demand_survives_accept() {
 	demand.until_wanted().await.unwrap();
 	consumer.cancel();
 	demand.until_unwanted().await.unwrap();
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 	demand.until_wanted().await.unwrap();
 	consumer.cancel();
 	demand.until_unwanted().await.unwrap();
@@ -352,7 +352,7 @@ async fn demand_cancelled_before_free_leaves_the_change() {
 			.is_pending()
 	);
 	ffi_caught_up().await;
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 	let wanted = kio::clock::timeout(TIMEOUT, demand.wanted_changed())
 		.await
 		.expect("the abandoned wait stole the change")

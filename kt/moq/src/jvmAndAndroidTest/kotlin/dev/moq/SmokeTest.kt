@@ -640,8 +640,8 @@ class SmokeTest {
         broadcast: BroadcastProducer,
         requests: BroadcastRequests,
         name: String,
-    ): Pair<TrackRequest, Deferred<TrackConsumer>> {
-        val subscribe = async { broadcast.consume().subscribeTrack(name, null) }
+    ): Pair<TrackRequest, Deferred<OrderedTrackConsumer>> {
+        val subscribe = async { broadcast.consume().subscribeTrackOrdered(name, null) }
         val request = assertNotNull(requests.requestedTrack())
         assertEquals(name, request.name())
         return request to subscribe
@@ -659,7 +659,7 @@ class SmokeTest {
 
                 // Published upfront, a track is never asked for again: its reader fails.
                 val upfront = broadcast.publishTrack("upfront", null)
-                val reader = broadcast.consume().subscribeTrack("upfront", null)
+                val reader = broadcast.consume().subscribeTrackOrdered("upfront", null)
                 upfront.close()
                 assertFailsWith<MoqException.Dropped> { reader.readFrame() }
 
@@ -687,7 +687,7 @@ class SmokeTest {
     fun `raw writes on a scale-less track carry the group key`() = runTest {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("untimed", null)
-            val consumer = track.consume(null)
+            val consumer = track.consumeOrdered(null)
             track.writeFrame(
                 Frame(payload = "payload".encodeToByteArray(), timestamp = Timestamp.unscaled(0uL))
             )
@@ -867,7 +867,7 @@ class SmokeTest {
                             TrackInfo(maxAge = java.time.Duration.ZERO, timescale = it)
                         },
                     )
-                val consumer = track.consume(null)
+                val consumer = track.consumeOrdered(null)
                 track.writeFrame(Frame(payload = ByteArray(0), timestamp = timestamp))
                 assertEquals(timestamp, consumer.readFrame()?.timestamp)
             }
@@ -1228,7 +1228,7 @@ class SmokeTest {
             track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(0uL))).finish()
             // Finished, so a handle left open would read the end instead of failing.
             track.finish()
-            val consumer = broadcast.consume().subscribeTrack("thrown", null)
+            val consumer = broadcast.consume().subscribeTrackOrdered("thrown", null)
             assertFailsWith<IllegalStateException> {
                 consumer.groups().collect { error("collector failed") }
             }

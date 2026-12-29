@@ -116,7 +116,7 @@ func TestDynamicBroadcastRequest(t *testing.T) {
 		t.Fatal(res.err)
 	}
 
-	trackConsumer, err := res.broadcast.SubscribeTrack(ctx, "status", nil)
+	trackConsumer, err := res.broadcast.SubscribeTrackOrdered(ctx, "status", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -790,7 +790,7 @@ func TestTrackDemandRefresh(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
-	consumer, err := track.Consume(nil)
+	consumer, err := track.ConsumeOrdered(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -824,7 +824,7 @@ func TestTrackConsumerRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	consumer, err := track.Consume(nil)
+	consumer, err := track.ConsumeOrdered(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -864,7 +864,7 @@ func TestTrackInfoCompression(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		consumer, err := track.Consume(nil)
+		consumer, err := track.ConsumeOrdered(nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1113,7 +1113,7 @@ func TestTrackPublishConsume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	consumer, err := track.Consume(nil)
+	consumer, err := track.ConsumeOrdered(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1241,7 +1241,7 @@ func TestAscendingSubscriptionReadsCachedBacklogOldestFirst(t *testing.T) {
 
 	order := moq.OrderAscending
 	start := moq.Unscaled(0)
-	consumer, err := track.Consume(&moq.Subscription{
+	consumer, err := track.ConsumeOrdered(&moq.Subscription{
 		Delay:  moq.Delay{Max: 10 * time.Second},
 		Ranges: []moq.Range{{Start: &start, Order: &order}},
 	})
@@ -1252,7 +1252,7 @@ func TestAscendingSubscriptionReadsCachedBacklogOldestFirst(t *testing.T) {
 
 	var starts []uint64
 	for range 3 {
-		group, err := consumer.RecvGroup(ctx)
+		group, err := consumer.NextGroup(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1325,12 +1325,12 @@ func TestDynamicTrackRequest(t *testing.T) {
 	}
 
 	type subscribeResult struct {
-		track *moq.TrackConsumer
+		track *moq.OrderedTrackConsumer
 		err   error
 	}
 	subscribe := make(chan subscribeResult, 1)
 	go func() {
-		track, err := consumer.SubscribeTrack(ctx, "events", nil)
+		track, err := consumer.SubscribeTrackOrdered(ctx, "events", nil)
 		subscribe <- subscribeResult{track: track, err: err}
 	}()
 
@@ -1355,7 +1355,7 @@ func TestDynamicTrackRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var trackConsumer *moq.TrackConsumer
+	var trackConsumer *moq.OrderedTrackConsumer
 	select {
 	case res := <-subscribe:
 		if res.err != nil {
@@ -1574,7 +1574,7 @@ func TestConsumerCancelConcurrent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	consumer, err := track.Consume(nil)
+	consumer, err := track.ConsumeOrdered(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1684,7 +1684,7 @@ func TestSubscribeTrackCancelKeepsTheBroadcast(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	subscribed := make(chan error, 1)
 	go func() {
-		_, err := consumer.SubscribeTrack(ctx, "never", nil)
+		_, err := consumer.SubscribeTrackOrdered(ctx, "never", nil)
 		subscribed <- err
 	}()
 
@@ -1706,7 +1706,7 @@ func TestSubscribeTrackCancelKeepsTheBroadcast(t *testing.T) {
 
 	resolved := make(chan error, 1)
 	go func() {
-		_, err := consumer.SubscribeTrack(waitCtx, "later", nil)
+		_, err := consumer.SubscribeTrackOrdered(waitCtx, "later", nil)
 		resolved <- err
 	}()
 
@@ -1752,7 +1752,7 @@ func TestUsedCancelKeepsTheTrack(t *testing.T) {
 	readCtx, readCancel := context.WithTimeout(context.Background(), testTimeout)
 	defer readCancel()
 
-	consumer, err := track.Consume(nil)
+	consumer, err := track.ConsumeOrdered(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1776,15 +1776,15 @@ func TestUsedCancelKeepsTheTrack(t *testing.T) {
 
 // requested subscribes to name and returns the request the subscribe makes, with a wait for the
 // subscribe, which answering the request completes.
-func requested(ctx context.Context, t *testing.T, consumer *moq.BroadcastConsumer, dynamic *moq.BroadcastRequests, name string) (*moq.TrackRequest, func() *moq.TrackConsumer) {
+func requested(ctx context.Context, t *testing.T, consumer *moq.BroadcastConsumer, dynamic *moq.BroadcastRequests, name string) (*moq.TrackRequest, func() *moq.OrderedTrackConsumer) {
 	t.Helper()
 	type subscribed struct {
-		track *moq.TrackConsumer
+		track *moq.OrderedTrackConsumer
 		err   error
 	}
 	subscribe := make(chan subscribed, 1)
 	go func() {
-		track, err := consumer.SubscribeTrack(ctx, name, nil)
+		track, err := consumer.SubscribeTrackOrdered(ctx, name, nil)
 		subscribe <- subscribed{track, err}
 	}()
 	request, err := dynamic.RequestedTrack(ctx)
@@ -1794,7 +1794,7 @@ func requested(ctx context.Context, t *testing.T, consumer *moq.BroadcastConsume
 	if got, err := request.Name(); err != nil || got != name {
 		t.Fatalf("request name = %q, %v; want %s", got, err, name)
 	}
-	return request, func() *moq.TrackConsumer {
+	return request, func() *moq.OrderedTrackConsumer {
 		t.Helper()
 		res := <-subscribe
 		if res.err != nil {
@@ -1845,7 +1845,7 @@ func TestCloseEndsAnOnDemandTrack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := consumer.SubscribeTrack(ctx, "upfront", nil)
+	reader, err := consumer.SubscribeTrackOrdered(ctx, "upfront", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1913,7 +1913,7 @@ func TestNativeEncodersServeARenewal(t *testing.T) {
 	defer cancel()
 
 	// Close the producer serving a request a reader made, returning the renewal for it.
-	renewal := func(name string, subscribed func() *moq.TrackConsumer, close func()) (*moq.TrackConsumer, *moq.TrackRequest) {
+	renewal := func(name string, subscribed func() *moq.OrderedTrackConsumer, close func()) (*moq.OrderedTrackConsumer, *moq.TrackRequest) {
 		t.Helper()
 		late := subscribed()
 		close()
@@ -1926,7 +1926,7 @@ func TestNativeEncodersServeARenewal(t *testing.T) {
 		}
 		return late, request
 	}
-	read := func(late *moq.TrackConsumer) {
+	read := func(late *moq.OrderedTrackConsumer) {
 		t.Helper()
 		frame, err := late.ReadFrame(ctx)
 		if err != nil || frame == nil {
@@ -2013,7 +2013,7 @@ func TestCancelDoesNotLeakGoroutines(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, err := consumer.SubscribeTrack(ctx, fmt.Sprintf("never-%d", i), nil)
+			_, err := consumer.SubscribeTrackOrdered(ctx, fmt.Sprintf("never-%d", i), nil)
 			if !errors.Is(err, context.Canceled) {
 				t.Errorf("SubscribeTrack error = %v, want context.Canceled", err)
 			}

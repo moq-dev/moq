@@ -93,7 +93,7 @@ async fn shutdown_cancels_and_drops_cleanly() {
 	let track = broadcast.publish_track("data".into(), None).unwrap();
 	let consumer = client_origin.consume();
 	let bc = await_announced(&consumer, "hello").await;
-	let subscriber = kio::clock::timeout(TIMEOUT, bc.subscribe_track("data".into(), None))
+	let subscriber = kio::clock::timeout(TIMEOUT, bc.subscribe_track_ordered("data".into(), None))
 		.await
 		.expect("subscribe timed out")
 		.expect("subscribe failed");
@@ -201,7 +201,7 @@ async fn shutdown_without_waiter_survives_session_disposal() {
 	let broadcast = create_announced(&publisher.publish(), "tail");
 	let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 	let remote = await_announced(&subscriber.consume(), "tail").await;
-	let reader = remote.subscribe_track("data".into(), None).await.unwrap();
+	let reader = remote.subscribe_track_ordered("data".into(), None).await.unwrap();
 	shutdown_ready(&track, &reader).await;
 	let group = track
 		.append_group(MoqFrame {
@@ -226,7 +226,7 @@ async fn shutdown_failure_survives_a_discarded_waiter() {
 	let broadcast = create_announced(&publisher.publish(), "live");
 	let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 	let remote = await_announced(&subscriber.consume(), "live").await;
-	let reader = remote.subscribe_track("data".into(), None).await.unwrap();
+	let reader = remote.subscribe_track_ordered("data".into(), None).await.unwrap();
 	shutdown_ready(&track, &reader).await;
 	publisher.shutdown();
 	publisher.shutdown();
@@ -254,7 +254,7 @@ async fn a_closed_session_ends_its_tracks_as_closed() {
 			let broadcast = create_announced(&publisher.publish(), "live");
 			let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 			let remote = await_announced(&subscriber.consume(), "live").await;
-			let reader = remote.subscribe_track("data".into(), None).await.unwrap();
+			let reader = remote.subscribe_track_ordered("data".into(), None).await.unwrap();
 			shutdown_ready(&track, &reader).await;
 			match publisher_closes {
 				true => publisher.cancel(0),
@@ -308,14 +308,14 @@ async fn a_closed_session_ends_an_open_group_as_a_shutdown() {
 			let broadcast = create_announced(&publisher.publish(), "live");
 			let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 			let remote = await_announced(&subscriber.consume(), "live").await;
-			let reader = remote.subscribe_track("data".into(), None).await.unwrap();
+			let reader = remote.subscribe_track_ordered("data".into(), None).await.unwrap();
 			let open = track
 				.append_group(MoqFrame {
 					timestamp: us(1_000),
 					payload: b"first".to_vec(),
 				})
 				.unwrap();
-			let group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+			let group = kio::clock::timeout(TIMEOUT, reader.next_group())
 				.await
 				.expect("the open group arrives")
 				.expect("recv_group")
@@ -351,7 +351,7 @@ async fn shutdown_pair() -> (Arc<MoqServer>, Arc<MoqSession>, Arc<MoqSession>) {
 }
 
 /// TRACK_INFO holds demand before SUBSCRIBE; receiving a frame proves live delivery started.
-async fn shutdown_ready(track: &MoqTrackProducer, reader: &MoqTrackConsumer) {
+async fn shutdown_ready(track: &MoqTrackProducer, reader: &MoqOrderedTrackConsumer) {
 	let group = track
 		.append_group(MoqFrame {
 			timestamp: us(0),
@@ -379,7 +379,7 @@ async fn shutdown_delivers_the_finished_track() {
 		let broadcast = create_announced(&publisher.publish(), "tail");
 		let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 		let remote = await_announced(&subscriber.consume(), "tail").await;
-		let reader = kio::clock::timeout(TIMEOUT, remote.subscribe_track("data".into(), None))
+		let reader = kio::clock::timeout(TIMEOUT, remote.subscribe_track_ordered("data".into(), None))
 			.await
 			.expect("subscribe")
 			.unwrap();
@@ -432,7 +432,7 @@ async fn shutdown_times_out_on_an_unfinished_track() {
 		let broadcast = create_announced(&publisher.publish(), "live");
 		let track = broadcast.publish_track("data".into(), Some(timed_info())).unwrap();
 		let remote = await_announced(&subscriber.consume(), "live").await;
-		let reader = kio::clock::timeout(TIMEOUT, remote.subscribe_track("data".into(), None))
+		let reader = kio::clock::timeout(TIMEOUT, remote.subscribe_track_ordered("data".into(), None))
 			.await
 			.expect("subscribe")
 			.unwrap();

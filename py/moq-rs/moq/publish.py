@@ -29,7 +29,7 @@ from .types import (
 
 if TYPE_CHECKING:
     from .datagram import DatagramProducer, DatagramRequests
-    from .subscribe import BroadcastConsumer, GroupConsumer, TrackConsumer
+    from .subscribe import BroadcastConsumer, GroupConsumer, OrderedTrackConsumer, TrackConsumer
 
 
 class GroupProducer:
@@ -208,6 +208,12 @@ class TrackProducer:
         from .subscribe import TrackConsumer
 
         return TrackConsumer(self._inner.consume(_subscription(subscription)))
+
+    def consume_ordered(self, subscription: Subscription | None = None) -> OrderedTrackConsumer:
+        """Create a start-order consumer that reads directly from this producer's track."""
+        from .subscribe import OrderedTrackConsumer
+
+        return OrderedTrackConsumer(self._inner.consume_ordered(_subscription(subscription)))
 
     def close(self) -> None:
         """Release the track without finishing it, without waiting for garbage collection.

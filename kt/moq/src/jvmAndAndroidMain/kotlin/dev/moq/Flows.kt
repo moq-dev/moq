@@ -24,21 +24,17 @@ fun dev.moq.video.Consumer.reads(): Flow<dev.moq.video.Read> = pull({ cancel() }
 /** Stream of encoded media frames, gaps, and encoder ends in delivery order. */
 fun dev.moq.media.TrackConsumer.reads(): Flow<dev.moq.media.Read> = pull({ cancel() }) { next() }
 
+/** Stream of groups in arrival order, including out-of-order deliveries. */
+fun TrackConsumer.groups(): Flow<GroupConsumer> = pull({ cancel() }) { recvGroup() }
+
+/** Compatibility alias for [TrackConsumer.groups]. */
+fun TrackConsumer.groupsAsArrived(): Flow<GroupConsumer> = groups()
+
 /** Stream of groups in start order, skipping forward if the reader falls behind. */
-fun TrackConsumer.groups(): Flow<GroupConsumer> = pull({ cancel() }) { nextGroup() }
+fun OrderedTrackConsumer.groups(): Flow<GroupConsumer> = pull({ cancel() }) { nextGroup() }
 
-/**
- * Stream of groups in arrival order, including out-of-order deliveries. Groups already held come in
- * the subscription's order, newest first unless it asks ascending, as `recvGroup` returns them.
- */
-fun TrackConsumer.groupsAsArrived(): Flow<GroupConsumer> = pull({ cancel() }) { recvGroup() }
-
-/**
- * Stream of timestamped raw frames from one-frame-per-group tracks.
- *
- * Completed empty groups are skipped, and so are failed ones. The flow ends when the track ends.
- */
-fun TrackConsumer.frames(): Flow<Frame> = pull({ cancel() }) { readFrame() }
+/** Stream of timestamped raw frames from one-frame-per-group tracks. */
+fun OrderedTrackConsumer.frames(): Flow<Frame> = pull({ cancel() }) { readFrame() }
 
 /** Stream of best-effort datagrams in arrival order. */
 fun DatagramConsumer.datagrams(): Flow<Datagram> = pull({ cancel() }) { recv() }

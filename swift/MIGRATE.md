@@ -4,6 +4,10 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Track consumers split by read order
+
+`TrackConsumer` now reads arrival-order groups with `recvGroup()` and `groups`. Use `subscribeTrackOrdered` or `consumeOrdered` for an `OrderedTrackConsumer` with `nextGroup()` and `readFrame()`.
+
 TLS and WebSocket configuration now use typed enum cases. Use `ClientTrust.system`, `.roots`, `.fingerprints`, or `.insecure`, pair client credentials in `TlsKeyPair`, choose `ServerTls.files(certs:)` or `.generate(hostnames:)`, and choose `WebSocketConfig.enabled(delay:)` or `.disabled`. Empty selections fail during configuration.
 
 ### Server binds in `Server.listen`

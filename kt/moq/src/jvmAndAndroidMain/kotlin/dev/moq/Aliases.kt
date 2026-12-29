@@ -327,10 +327,11 @@ typealias TrackRequests = uniffi.moq.MoqTrackRequests
  */
 typealias TrackDemand = uniffi.moq.MoqTrackDemand
 
-/**
- * The read side of a raw track: yields groups in start order, skipping ahead if it falls behind.
- */
+/** The read side of a raw track: yields groups in arrival order. */
 typealias TrackConsumer = uniffi.moq.MoqTrackConsumer
+
+/** The read side of a raw track: yields groups and frames in start order. */
+typealias OrderedTrackConsumer = uniffi.moq.MoqOrderedTrackConsumer
 
 /** A run of groups readers miss: accept each group you have and drop the rest. */
 typealias Fill = uniffi.moq.MoqFill

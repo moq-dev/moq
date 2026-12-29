@@ -106,7 +106,7 @@ async fn audio_groups_close_at_one_hundred_milliseconds() {
 	let track = broadcast
 		.consume()
 		.unwrap()
-		.subscribe_track(
+		.subscribe_track_ordered(
 			"mic".into(),
 			Some(MoqSubscription {
 				delay: MoqDelay { min: None, max: None },
@@ -132,7 +132,7 @@ async fn audio_groups_close_at_one_hundred_milliseconds() {
 		if cut {
 			media.cut().unwrap();
 		}
-		let group = kio::clock::timeout(TIMEOUT, track.recv_group())
+		let group = kio::clock::timeout(TIMEOUT, track.next_group())
 			.await
 			.expect("timed out waiting for a group")
 			.unwrap()
@@ -295,26 +295,26 @@ fn write_legacy(group: &mut moq_net::group::Producer, transport_us: u64, media_u
 async fn legacy_track() -> (
 	moq_net::broadcast::Producer,
 	moq_net::track::Producer,
-	Arc<MoqTrackConsumer>,
+	Arc<MoqOrderedTrackConsumer>,
 ) {
 	let broadcast = moq_net::broadcast::Info::new().produce();
 	let track = broadcast.create_track("audio", hang::container::track_info(0)).unwrap();
 	let consumer = MoqBroadcastConsumer::new(broadcast.consume())
-		.subscribe_track("audio".into(), None)
+		.subscribe_track_ordered("audio".into(), None)
 		.await
 		.unwrap();
 	(broadcast, track, consumer)
 }
 
-async fn recv_raw_group(track: &MoqTrackConsumer) -> Arc<MoqGroupConsumer> {
-	kio::clock::timeout(TIMEOUT, track.recv_group())
+async fn recv_raw_group(track: &MoqOrderedTrackConsumer) -> Arc<MoqGroupConsumer> {
+	kio::clock::timeout(TIMEOUT, track.next_group())
 		.await
 		.expect("timed out waiting for a group")
 		.unwrap()
 		.expect("expected a group")
 }
 
-async fn recv_media_group(track: &MoqTrackConsumer) -> Arc<MoqMediaGroupConsumer> {
+async fn recv_media_group(track: &MoqOrderedTrackConsumer) -> Arc<MoqMediaGroupConsumer> {
 	let group = recv_raw_group(track).await;
 	MoqMediaGroupConsumer::new(&group, audio_rendition(MoqContainer::Legacy)).unwrap()
 }
@@ -484,7 +484,10 @@ async fn media_track_activity_and_name() {
 		.expect("expected a catalog");
 	assert!(catalog.audio.contains_key(&track_name));
 
-	let track_consumer = broadcast_consumer.subscribe_track(track_name, None).await.unwrap();
+	let track_consumer = broadcast_consumer
+		.subscribe_track_ordered(track_name, None)
+		.await
+		.unwrap();
 	kio::clock::timeout(TIMEOUT, media.demand().unwrap().until_wanted())
 		.await
 		.expect("timed out waiting for media track to become used")

@@ -5,7 +5,7 @@ use crate::consumer::MoqBroadcastConsumer;
 use crate::consumer::MoqFetchGroupOptions;
 use crate::consumer::MoqGroupConsumer;
 use crate::consumer::MoqMetaConsumer;
-use crate::consumer::MoqTrackConsumer;
+use crate::consumer::MoqOrderedTrackConsumer;
 use crate::consumer::{MoqDelay, MoqOrder, MoqRange, MoqSubscription, moq_subscription_defaults};
 use crate::datagram::*;
 use crate::error::{MoqError, MoqProtocolKind};
@@ -180,7 +180,7 @@ fn streaming_track_with(
 ) -> (
 	moq_net::broadcast::Producer,
 	moq_net::track::Producer,
-	Arc<MoqTrackConsumer>,
+	Arc<MoqOrderedTrackConsumer>,
 ) {
 	let broadcast = moq_net::broadcast::Info::default().produce();
 	let track = broadcast
@@ -190,7 +190,7 @@ fn streaming_track_with(
 		)
 		.unwrap();
 	let subscription = subscription.map(|subscription| moq_net::track::Subscription::try_from(subscription).unwrap());
-	let consumer = Arc::new(MoqTrackConsumer::new(
+	let consumer = Arc::new(MoqOrderedTrackConsumer::new(
 		track.subscribe(subscription),
 		true,
 		Default::default(),
@@ -394,11 +394,11 @@ fn h264_init() -> Vec<u8> {
 }
 
 /// Subscribe to `name` on `broadcast` as a raw track, for a typed consumer to take over.
-async fn subscribe(broadcast: &MoqBroadcastProducer, name: &str) -> Arc<MoqTrackConsumer> {
+async fn subscribe(broadcast: &MoqBroadcastProducer, name: &str) -> Arc<MoqOrderedTrackConsumer> {
 	broadcast
 		.consume()
 		.unwrap()
-		.subscribe_track(name.into(), None)
+		.subscribe_track_ordered(name.into(), None)
 		.await
 		.unwrap()
 }
@@ -428,9 +428,9 @@ impl Target {
 }
 
 /// The reader's end, past any groups it still had to read: it must end with an error.
-async fn ended(reader: &MoqTrackConsumer, name: &str) -> MoqError {
+async fn ended(reader: &MoqOrderedTrackConsumer, name: &str) -> MoqError {
 	loop {
-		match kio::clock::timeout(TIMEOUT, reader.recv_group())
+		match kio::clock::timeout(TIMEOUT, reader.next_group())
 			.await
 			.unwrap_or_else(|_| panic!("timed out waiting for {name} to end"))
 		{
@@ -442,15 +442,18 @@ async fn ended(reader: &MoqTrackConsumer, name: &str) -> MoqError {
 }
 
 /// Subscribe to `name` without waiting, for a track a request handler has yet to serve.
-fn spawn_subscribe(broadcast: &MoqBroadcastProducer, name: &str) -> tokio::task::JoinHandle<Arc<MoqTrackConsumer>> {
+fn spawn_subscribe(
+	broadcast: &MoqBroadcastProducer,
+	name: &str,
+) -> tokio::task::JoinHandle<Arc<MoqOrderedTrackConsumer>> {
 	let consumer = broadcast.consume().unwrap();
 	let name = name.to_string();
-	tokio::spawn(async move { consumer.subscribe_track(name, None).await.unwrap() })
+	tokio::spawn(async move { consumer.subscribe_track_ordered(name, None).await.unwrap() })
 }
 
 /// Wait for the next group `reader` reads, which must come.
-async fn next_group(reader: &MoqTrackConsumer, name: &str) {
-	let group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+async fn next_group(reader: &MoqOrderedTrackConsumer, name: &str) {
+	let group = kio::clock::timeout(TIMEOUT, reader.next_group())
 		.await
 		.unwrap_or_else(|_| panic!("timed out waiting for {name}'s group"))
 		.unwrap();
@@ -483,11 +486,11 @@ async fn requested(claim: &MoqClaim) -> Result<Arc<MoqBroadcastRequest>, MoqErro
 fn raw_track() -> (
 	Arc<MoqBroadcastProducer>,
 	Arc<crate::producer::MoqTrackProducer>,
-	Arc<crate::consumer::MoqTrackConsumer>,
+	Arc<crate::consumer::MoqOrderedTrackConsumer>,
 ) {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("events".into(), Some(timed_info())).unwrap();
-	let consumer = track.consume(None).unwrap();
+	let consumer = track.consume_ordered(None).unwrap();
 	(broadcast, track, consumer)
 }
 

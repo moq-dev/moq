@@ -32,7 +32,7 @@ async def polled() -> None:
     """
     await asyncio.sleep(0)
     track = moq.BroadcastProducer().publish_track("polled")
-    consumer = track.consume()
+    consumer = track.consume_ordered()
     track.write_frame(b"ready", moq.Timestamp.unscaled(0))
     assert await consumer.read_frame() is not None
 
@@ -571,7 +571,7 @@ async def test_finish_serves_until_closed():
 
     # A late subscriber still drains the finished track while the broadcast is up.
     late = await consumer.request("finish")
-    reader = await late.subscribe_track("status")
+    reader = await late.subscribe_track_ordered("status")
     frame = await asyncio.wait_for(reader.read_frame(), timeout=5)
     assert frame is not None and frame.payload == b"tail"
 
@@ -581,7 +581,7 @@ async def test_finish_serves_until_closed():
 
 async def requested(dynamic: moq.BroadcastRequests, consumer: moq.BroadcastConsumer, name: str):
     """Subscribe to `name` and return the request the subscribe makes, with the pending subscribe."""
-    subscribe = asyncio.ensure_future(consumer.subscribe_track(name))
+    subscribe = asyncio.ensure_future(consumer.subscribe_track_ordered(name))
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
     assert request is not None
     assert request.name == name
@@ -603,7 +603,7 @@ async def test_release_ends_an_on_demand_track():
 
     # Published upfront, a track is never asked for again: its reader fails.
     upfront = broadcast.publish_track("upfront")
-    reader = await consumer.subscribe_track("upfront")
+    reader = await consumer.subscribe_track_ordered("upfront")
     del upfront
     with pytest.raises(moq.Error.Dropped):
         await asyncio.wait_for(reader.read_frame(), timeout=5.0)
@@ -684,7 +684,7 @@ async def test_publish_track_info_and_subscription():
     info = moq.TrackInfo(priority=5, max_age=timedelta(seconds=2))
     track = broadcast.publish_track("status", info)
 
-    consumer = track.consume(moq.Subscription(ranges=[moq.Range(priority=3)]))
+    consumer = track.consume_ordered(moq.Subscription(ranges=[moq.Range(priority=3)]))
     track.write_frame(b"ready", moq.Timestamp.unscaled(0))
 
     frame = await asyncio.wait_for(consumer.read_frame(), timeout=5.0)
@@ -736,9 +736,9 @@ def test_track_info_max_age():
         (moq.TrackInfo(max_age=None), None),
     ]
     for i, (info, max_age) in enumerate(cases):
-        got = broadcast.publish_track(f"t{i}", info).consume().info()
+        got = broadcast.publish_track(f"t{i}", info).consume_ordered().info()
         assert got.max_age == max_age
-        again = broadcast.publish_track(f"again{i}", got).consume().info()
+        again = broadcast.publish_track(f"again{i}", got).consume_ordered().info()
         assert again.max_age == max_age
     broadcast.close()
 
@@ -747,9 +747,9 @@ def test_track_info_reads_refresh_back():
     """A received refresh republishes unchanged, and a bare one asks for nothing."""
     broadcast = moq.BroadcastProducer()
     refresh = moq.TrackRefresh(ratio=2, interval=timedelta(milliseconds=500))
-    got = broadcast.publish_track("refresh", moq.TrackInfo(refresh=refresh)).consume().info()
+    got = broadcast.publish_track("refresh", moq.TrackInfo(refresh=refresh)).consume_ordered().info()
     assert got.refresh == refresh
-    assert broadcast.publish_track("plain").consume().info().refresh == moq.TrackRefresh()
+    assert broadcast.publish_track("plain").consume_ordered().info().refresh == moq.TrackRefresh()
     broadcast.close()
 
 
@@ -762,7 +762,7 @@ async def test_demand_refresh_waits_for_a_group_request():
     await polled()
     assert not pending.done(), "nobody asks"
 
-    consumer = track.consume()
+    consumer = track.consume_ordered()
     await asyncio.wait_for(pending, timeout=5.0)
     track.write_frame(b"key", moq.Timestamp.unscaled(0))
     pending = asyncio.ensure_future(demand.refresh())
@@ -783,7 +783,7 @@ async def test_subscriber_refresh_returns_once_sent():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("status", moq.TrackInfo(refresh=moq.TrackRefresh(ratio=0)))
     demand = track.demand()
-    consumer = track.consume()
+    consumer = track.consume_ordered()
     group = track.append_group(b"key", moq.Timestamp.unscaled(0))
     group.write_frame(b"delta", moq.Timestamp.unscaled(0))
 
@@ -807,10 +807,10 @@ def test_track_info_reads_compression_back():
     """A received compression compares equal to the selector and names itself."""
     broadcast = moq.BroadcastProducer()
     info = moq.TrackInfo(compression=moq.Compression.deflate())
-    got = broadcast.publish_track("deflate", info).consume().info()
+    got = broadcast.publish_track("deflate", info).consume_ordered().info()
     assert got.compression == moq.Compression.deflate()
     assert got.compression is not None and got.compression.name() == "deflate"
-    assert broadcast.publish_track("plain").consume().info().compression is None
+    assert broadcast.publish_track("plain").consume_ordered().info().compression is None
     broadcast.close()
 
 
@@ -955,7 +955,7 @@ async def test_json_window_roundtrip():
 async def test_json_window_cut_restates_the_window():
     broadcast = moq.BroadcastProducer()
     producer = moq.json.WindowProducer(broadcast.publish_track("log", moq.TrackInfo(timescale=1_000)))
-    raw = await broadcast.consume().subscribe_track("log")
+    raw = await broadcast.consume().subscribe_track_ordered("log")
     consumer = moq.json.WindowConsumer(broadcast.consume(), "log")
 
     for n in range(3):
@@ -972,7 +972,7 @@ async def test_json_window_cut_restates_the_window():
     producer.cut()
     producer.push({"n": 3}, moq.Timestamp(4, 1_000))
     while True:
-        group = await asyncio.wait_for(raw.recv_group(), timeout=5.0)
+        group = await asyncio.wait_for(raw.next_group(), timeout=5.0)
         assert group is not None
         if group.start > 0:
             break
@@ -994,9 +994,9 @@ async def test_json_window_skips_records_outside_the_checkpoint():
         producer.push({"n": n}, moq.Timestamp(n, 1_000))
 
     # The join crosses the refresh ratio, so the producer restates the bounded checkpoint.
-    joiner = await broadcast.consume().subscribe_track("log")
+    joiner = await broadcast.consume().subscribe_track_ordered("log")
     while True:
-        group = await asyncio.wait_for(joiner.recv_group(), timeout=5.0)
+        group = await asyncio.wait_for(joiner.next_group(), timeout=5.0)
         assert group is not None
         if group.start > 0:
             break
@@ -1081,7 +1081,7 @@ async def test_dynamic_track_request():
     consumer = broadcast.consume()
 
     # The subscribe stays pending until the request is accepted below; run it concurrently.
-    subscribe = asyncio.create_task(consumer.subscribe_track("events"))
+    subscribe = asyncio.create_task(consumer.subscribe_track_ordered("events"))
 
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
     assert request is not None
@@ -1191,7 +1191,7 @@ async def test_dynamic_broadcast_request():
         _ = request.path
 
     broadcast = await asyncio.wait_for(requesting, timeout=5.0)
-    track_consumer = await broadcast.subscribe_track("status")
+    track_consumer = await broadcast.subscribe_track_ordered("status")
     payload = b"served dynamically"
     track.write_frame(payload, moq.Timestamp(20_000, 1_000_000))
 
@@ -1216,7 +1216,7 @@ async def test_dynamic_serves_held_content_without_an_exact_route():
     with pytest.raises(Exception):
         request.serve(source)
     broadcast = await requesting
-    reader = await broadcast.subscribe_track("status")
+    reader = await broadcast.subscribe_track_ordered("status")
     track.write_frame(b"held", moq.Timestamp(1, 1_000_000))
     frame = await reader.read_frame()
     assert frame is not None and frame.payload == b"held"
@@ -1417,7 +1417,7 @@ async def test_raw_publish_consume():
         assert announcement.prefix == "robot/arm"
 
         broadcast_consumer = await consumer.request(announcement.prefix)
-        raw_consumer = await broadcast_consumer.subscribe_track("events")
+        raw_consumer = await broadcast_consumer.subscribe_track_ordered("events")
 
         payload = b'{"cmd": "button_changed", "arm": "left", "button": "THUMB", "state": "PRESSED"}'
         raw.write_frame(payload, moq.Timestamp.unscaled(0))
@@ -1442,7 +1442,7 @@ async def test_raw_multiple_frames():
     async for announcement in routes(consumer.announced()):
         broadcast_consumer = await consumer.request(announcement.prefix)
         subscription = moq.Subscription(delay=moq.Delay(max=timedelta(seconds=1)), ranges=FROM_GROUP_0)
-        raw_consumer = await broadcast_consumer.subscribe_track("commands", subscription)
+        raw_consumer = await broadcast_consumer.subscribe_track_ordered("commands", subscription)
 
         messages = [
             b'{"cmd": "led", "arm": "left", "led": "THUMB", "state": 1}',
@@ -1467,7 +1467,7 @@ async def test_raw_producer_consume_direct():
     """Consume a raw track directly from the producer, no origin/broadcast plumbing."""
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("direct", moq.TrackInfo(max_age=None))
-    consumer = track.consume(moq.Subscription(delay=moq.Delay(max=timedelta(seconds=1)), ranges=FROM_GROUP_0))
+    consumer = track.consume_ordered(moq.Subscription(delay=moq.Delay(max=timedelta(seconds=1)), ranges=FROM_GROUP_0))
 
     track.write_frame(b"hello", moq.Timestamp.unscaled(0))
     track.write_frame(b"world", moq.Timestamp.unscaled(1))
@@ -1490,7 +1490,7 @@ async def test_ascending_subscription_reads_a_cached_backlog_oldest_first():
         group = track.append_group(b"x", moq.Timestamp(ms, 1_000))
         group.finish()
 
-    consumer = track.consume(
+    consumer = track.consume_ordered(
         moq.Subscription(
             delay=moq.Delay(max=timedelta(seconds=10)),
             ranges=[moq.Range(start=moq.Timestamp.unscaled(0), order=moq.Order.ASCENDING)],
@@ -1498,7 +1498,7 @@ async def test_ascending_subscription_reads_a_cached_backlog_oldest_first():
     )
     starts = []
     for _ in range(3):
-        group = await asyncio.wait_for(consumer.recv_group(), timeout=5.0)
+        group = await asyncio.wait_for(consumer.next_group(), timeout=5.0)
         assert group is not None
         starts.append(group.start)
     assert starts == [0, 1_000, 2_000]
@@ -1514,13 +1514,13 @@ async def test_range_time_starts_at_the_group_containing_it():
         group.finish()
 
     start = moq.Timestamp.unscaled(1_500)
-    consumer = track.consume(
+    consumer = track.consume_ordered(
         moq.Subscription(
             delay=moq.Delay(max=timedelta(seconds=10)),
             ranges=[moq.Range(start=start, order=moq.Order.ASCENDING)],
         )
     )
-    group = await asyncio.wait_for(consumer.recv_group(), timeout=5.0)
+    group = await asyncio.wait_for(consumer.next_group(), timeout=5.0)
     assert group is not None
     assert group.start == 1_000
 
@@ -1534,10 +1534,10 @@ async def test_delay_min_places_a_range_with_no_start():
         group.finish()
 
     async def first(min: timedelta | None) -> int:
-        consumer = track.consume(
+        consumer = track.consume_ordered(
             moq.Subscription(delay=moq.Delay(min=min, max=None), ranges=[moq.Range(order=moq.Order.ASCENDING)])
         )
-        group = await asyncio.wait_for(consumer.recv_group(), timeout=5.0)
+        group = await asyncio.wait_for(consumer.next_group(), timeout=5.0)
         assert group is not None
         return group.start
 
@@ -1566,7 +1566,7 @@ async def test_broadcast_producer_consume_direct():
     raw = broadcast.publish_track("events")
     consumer = broadcast.consume()
 
-    raw_consumer = await consumer.subscribe_track("events")
+    raw_consumer = await consumer.subscribe_track_ordered("events")
     raw.write_frame(b"event-0", moq.Timestamp.unscaled(0))
 
     async for group in raw_consumer:
@@ -1587,7 +1587,7 @@ async def test_raw_group_start():
 
     async for announcement in routes(consumer.announced()):
         broadcast_consumer = await consumer.request(announcement.prefix)
-        raw_consumer = await broadcast_consumer.subscribe_track(
+        raw_consumer = await broadcast_consumer.subscribe_track_ordered(
             "seq", moq.Subscription(delay=moq.Delay(max=timedelta(seconds=1)), ranges=FROM_GROUP_0)
         )
 
@@ -1621,7 +1621,7 @@ async def test_default_iteration_is_start_order():
     raw = broadcast.publish_track("ordering", moq.TrackInfo(max_age=None))
 
     subscription = moq.Subscription(delay=moq.Delay(max=timedelta(seconds=1)), ranges=FROM_GROUP_0)
-    seq_consumer = raw.consume(subscription)
+    seq_consumer = raw.consume_ordered(subscription)
     arr_consumer = raw.consume(subscription)
 
     # Group 3 is created after 5, so it goes through a requests handle; cancelling it skips the
@@ -1632,7 +1632,7 @@ async def test_default_iteration_is_start_order():
             group.finish()
 
     # Arrival order sees them as produced, newest start first.
-    assert [g.start async for g in _take(arr_consumer.groups_as_arrived(), 2)] == [5, 3]
+    assert [g.start async for g in _take(arr_consumer.groups(), 2)] == [5, 3]
 
     # The default iteration sorts them back into ascending start order.
     assert [g.start async for g in _take(seq_consumer, 2)] == [3, 5]
@@ -1753,7 +1753,7 @@ async def test_raw_multi_frame_group():
 
     async for announcement in routes(consumer.announced()):
         broadcast_consumer = await consumer.request(announcement.prefix)
-        raw_consumer = await broadcast_consumer.subscribe_track("chunks")
+        raw_consumer = await broadcast_consumer.subscribe_track_ordered("chunks")
 
         chunks = [b"chunk-0", b"chunk-1", b"chunk-2"]
         group_producer = raw.append_group(chunks[0], moq.Timestamp.unscaled(0))
@@ -1773,7 +1773,7 @@ async def test_read_frame_one_per_group():
     """read_frame() returns the first frame of each successive group."""
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("status", moq.TrackInfo(max_age=None))
-    consumer = track.consume(moq.Subscription(delay=moq.Delay(max=timedelta(seconds=1)), ranges=FROM_GROUP_0))
+    consumer = track.consume_ordered(moq.Subscription(delay=moq.Delay(max=timedelta(seconds=1)), ranges=FROM_GROUP_0))
 
     track.write_frame(b"ready", moq.Timestamp.unscaled(0))
     track.write_frame(b"running", moq.Timestamp.unscaled(1))
@@ -1794,7 +1794,7 @@ async def test_raw_read_frame_preserves_timestamp():
     """read_frame() returns raw payloads with their presentation timestamp."""
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("status", moq.TrackInfo(timescale=1_000_000))
-    consumer = track.consume()
+    consumer = track.consume_ordered()
 
     track.write_frame(b"ready", moq.Timestamp(12_345, 1_000_000))
     frame = await consumer.read_frame()
@@ -1816,7 +1816,7 @@ async def test_read_frame_skips_remaining_frames_in_group():
     """read_frame() only returns the first frame of a multi-frame group."""
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("mixed", moq.TrackInfo(max_age=None))
-    consumer = track.consume(moq.Subscription(delay=moq.Delay(max=timedelta(seconds=1)), ranges=FROM_GROUP_0))
+    consumer = track.consume_ordered(moq.Subscription(delay=moq.Delay(max=timedelta(seconds=1)), ranges=FROM_GROUP_0))
 
     group = track.append_group(b"first", moq.Timestamp.unscaled(0))
     group.write_frame(b"second-ignored", moq.Timestamp.unscaled(group.start))
@@ -1836,7 +1836,7 @@ async def test_read_frame_returns_none_when_track_finished():
     """read_frame() returns None once the producer finishes with no more groups."""
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("done")
-    consumer = track.consume()
+    consumer = track.consume_ordered()
 
     track.write_frame(b"only", moq.Timestamp.unscaled(0))
     track.finish()
@@ -2199,7 +2199,7 @@ async def test_a_track_returned_alone_keeps_its_broadcast_live():
     track = start()
     gc.collect()
     live = await asyncio.wait_for(consumer.request("live"), timeout=5.0)
-    reader = await asyncio.wait_for(live.subscribe_track("data"), timeout=5.0)
+    reader = await asyncio.wait_for(live.subscribe_track_ordered("data"), timeout=5.0)
     track.append_group(b"hello", moq.Timestamp.unscaled(0)).finish_at(1)
     frame = await asyncio.wait_for(reader.read_frame(), timeout=5.0)
     assert frame is not None and frame.payload == b"hello"

@@ -225,7 +225,7 @@ func TestReconnectAcrossRelayRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	trackConsumer, err := before.SubscribeTrack(ctx, "data", nil)
+	trackConsumer, err := before.SubscribeTrackOrdered(ctx, "data", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestReconnectAcrossRelayRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resumed, err := after.SubscribeTrack(ctx, "data", nil)
+	resumed, err := after.SubscribeTrackOrdered(ctx, "data", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

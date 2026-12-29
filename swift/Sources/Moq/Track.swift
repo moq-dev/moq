@@ -1,84 +1,74 @@
 import Foundation
 import MoqFFI
 
-/// Read side of a raw track. Iterating yields groups in start order, skipping
-/// forward if the reader falls behind: `for try await group in track { ... }`.
+/// Read side of a raw track in arrival order.
 public final class TrackConsumer: AsyncSequence, Sendable {
-    /// The group emitted by this sequence, in start order.
     public typealias Element = GroupConsumer
 
     let ffi: MoqTrackConsumer
 
-    init(_ ffi: MoqTrackConsumer) {
-        self.ffi = ffi
-    }
+    init(_ ffi: MoqTrackConsumer) { self.ffi = ffi }
 
-    /// The next group in start order, skipping forward on fall-behind. `nil`
-    /// once the track ends. Shares the ordered cursor with `readFrame`: a group
-    /// one method has already taken is not returned by the other.
-    public func nextGroup() async throws -> GroupConsumer? {
-        (try await ffi.nextGroup()).map(GroupConsumer.init)
-    }
-
-    /// The next group in arrival order, which may be out of start order: groups
-    /// already held come in the subscription's group order, newest first unless it
-    /// asks ascending. `nil` once the track ends.
     public func recvGroup() async throws -> GroupConsumer? {
         (try await ffi.recvGroup()).map(GroupConsumer.init)
     }
 
-    /// Read the first raw frame of the next group. Convenience for
-    /// one-frame-per-group tracks (status/command style). Completed empty groups
-    /// are skipped, and so are failed ones. `nil` only once the track ends, and
-    /// it throws only when the track ends with an error, or with `AlreadyCommitted`
-    /// once this track was read with `recvGroup`. Cancelling one call
-    /// keeps the current group so a later `readFrame` or `nextGroup` still sees it.
-    public func readFrame() async throws -> Frame? {
-        try await ffi.readFrame()
-    }
+    public func info() -> TrackInfo { ffi.info() }
 
-    /// The publisher-side properties learned during subscription.
-    public func info() -> TrackInfo {
-        ffi.info()
-    }
-
-    /// Change this subscriber's delivery preferences. Throws on a range time the track
-    /// can't serve.
     public func update(subscription: Subscription) throws {
         try checkSubscription(subscription)
         try ffi.update(subscription: subscription)
     }
 
-    /// Ask the publisher for a group newer than the newest held, returning once the request
-    /// is sent. Judged by the track's `TrackRefresh`: it is sent once the newest group is old
-    /// enough, when whatever serves the track reads it (the session forwarding it upstream, or
-    /// a local publisher waiting in `TrackDemand.refresh()`). Concurrent calls share one
-    /// request and all return when it is sent. Cancelling the task before then withdraws its
-    /// request. Returns at once when there is nothing to send, or when a newer group lands
-    /// first. The new group arrives through the normal reads, such as `nextGroup`.
-    public func refresh() async throws {
-        try await ffi.refresh()
-    }
+    public func refresh() async throws { try await ffi.refresh() }
+    public func cancel() { ffi.cancel() }
 
-    /// Cancel all current and future reads.
-    public func cancel() {
-        ffi.cancel()
-    }
-
-    /// Groups in arrival order, including out-of-order deliveries. Groups already held come in
-    /// the subscription's order, newest first unless it asks ascending, as `recvGroup` returns
-    /// them. The default `AsyncSequence` iteration uses start order instead.
-    public var groupsAsArrived: AsyncThrowingStream<GroupConsumer, Swift.Error> {
+    public var groups: AsyncThrowingStream<GroupConsumer, Swift.Error> {
         moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] in
             (try await ffi.recvGroup()).map(GroupConsumer.init)
         }
     }
 
-    /// Create an iterator that cancels native reads when iteration ends.
+    /// Compatibility alias for the arrival-order group stream.
+    @available(*, deprecated, renamed: "groups")
+    public var groupsAsArrived: AsyncThrowingStream<GroupConsumer, Swift.Error> { groups }
+
     public func makeAsyncIterator() -> AsyncThrowingStream<GroupConsumer, Swift.Error>.Iterator {
+        groups.makeAsyncIterator()
+    }
+}
+
+/// Read side of a raw track in start order.
+public final class OrderedTrackConsumer: AsyncSequence, Sendable {
+    public typealias Element = GroupConsumer
+
+    let ffi: MoqOrderedTrackConsumer
+
+    init(_ ffi: MoqOrderedTrackConsumer) { self.ffi = ffi }
+
+    public func nextGroup() async throws -> GroupConsumer? {
+        (try await ffi.nextGroup()).map(GroupConsumer.init)
+    }
+
+    public func readFrame() async throws -> Frame? { try await ffi.readFrame() }
+    public func info() -> TrackInfo { ffi.info() }
+
+    public func update(subscription: Subscription) throws {
+        try checkSubscription(subscription)
+        try ffi.update(subscription: subscription)
+    }
+
+    public func refresh() async throws { try await ffi.refresh() }
+    public func cancel() { ffi.cancel() }
+
+    public var groups: AsyncThrowingStream<GroupConsumer, Swift.Error> {
         moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] in
             (try await ffi.nextGroup()).map(GroupConsumer.init)
-        }.makeAsyncIterator()
+        }
+    }
+
+    public func makeAsyncIterator() -> AsyncThrowingStream<GroupConsumer, Swift.Error>.Iterator {
+        groups.makeAsyncIterator()
     }
 }
 
@@ -251,6 +241,12 @@ public final class TrackProducer: Sendable {
     public func consume(subscription: Subscription? = nil) throws -> TrackConsumer {
         try checkSubscription(subscription)
         return TrackConsumer(try ffi.consume(subscription: subscription))
+    }
+
+    /// A start-order read handle for this track.
+    public func consumeOrdered(subscription: Subscription? = nil) throws -> OrderedTrackConsumer {
+        try checkSubscription(subscription)
+        return OrderedTrackConsumer(try ffi.consumeOrdered(subscription: subscription))
     }
 
     /// A watch-only handle to the track's name and whether it has subscribers.

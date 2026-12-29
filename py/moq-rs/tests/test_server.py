@@ -644,7 +644,7 @@ async def test_client_context_keeps_the_body_error():
                 sessions.append(await request.accept())
                 accepted.set()
 
-        async def drain(reader: moq.TrackConsumer) -> None:
+        async def drain(reader: moq.OrderedTrackConsumer) -> None:
             async for _ in reader:
                 pass
 
@@ -671,7 +671,7 @@ async def test_client_context_keeps_the_body_error():
                         assert announcement.prefix == "live"
                         break
                     consumer = await asyncio.wait_for(consume.request("live"), timeout=5.0)
-                    reader = await asyncio.wait_for(consumer.subscribe_track("data"), timeout=5.0)
+                    reader = await asyncio.wait_for(consumer.subscribe_track_ordered("data"), timeout=5.0)
                     reading.append(asyncio.create_task(drain(reader)))
                     demand = track.demand()
                     while not await asyncio.wait_for(demand.wanted_changed(), timeout=5.0):
@@ -861,7 +861,7 @@ async def test_proxy_origin_relays_between_sessions():
                 async with viewer.follow("relayed") as following:
                     broadcast = await asyncio.wait_for(following.available(), timeout=10)
                     assert broadcast is not None
-                    reader = await asyncio.wait_for(broadcast.subscribe_track("data"), timeout=10)
+                    reader = await asyncio.wait_for(broadcast.subscribe_track_ordered("data"), timeout=10)
                     track.append_group(b"relayed", moq.Timestamp(0, 1_000_000)).finish()
                     frame = await asyncio.wait_for(reader.read_frame(), timeout=10)
                     assert frame is not None and frame.payload == b"relayed"

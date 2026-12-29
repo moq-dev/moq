@@ -7,7 +7,7 @@ async fn track_request_demand_ends_on_rejection() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let dynamic = broadcast.requests().unwrap();
 	let consumer = broadcast.consume().unwrap();
-	let subscribe = tokio::spawn(async move { consumer.subscribe_track("events".into(), None).await });
+	let subscribe = tokio::spawn(async move { consumer.subscribe_track_ordered("events".into(), None).await });
 	let request = dynamic.requested_track().await.unwrap().expect("the requests ended");
 	let demand = request.demand().unwrap();
 	request.reject(404).unwrap();
@@ -26,7 +26,7 @@ async fn dynamic_track_request() {
 	// concurrent task.
 	let subscribe = {
 		let consumer = consumer.clone();
-		tokio::spawn(async move { consumer.subscribe_track("events".into(), None).await })
+		tokio::spawn(async move { consumer.subscribe_track_ordered("events".into(), None).await })
 	};
 
 	let request = kio::clock::timeout(TIMEOUT, dynamic.requested_track())
@@ -73,7 +73,7 @@ async fn dynamic_track_request_can_abort() {
 	// unaccepted request rejects it, so the subscribe fails instead of succeeding.
 	let subscribe = {
 		let consumer = consumer.clone();
-		tokio::spawn(async move { consumer.subscribe_track("unknown".into(), None).await })
+		tokio::spawn(async move { consumer.subscribe_track_ordered("unknown".into(), None).await })
 	};
 
 	let track = kio::clock::timeout(TIMEOUT, dynamic.requested_track())
@@ -135,7 +135,7 @@ async fn a_track_request_reports_its_answer() {
 	let consumer = broadcast.consume().unwrap();
 	let subscribe = |name: &'static str| {
 		let consumer = consumer.clone();
-		tokio::spawn(async move { consumer.subscribe_track(name.into(), None).await })
+		tokio::spawn(async move { consumer.subscribe_track_ordered(name.into(), None).await })
 	};
 	let _first = subscribe("first");
 	let first = kio::clock::timeout(TIMEOUT, dynamic.requested_track())
@@ -284,7 +284,7 @@ async fn dynamic_broadcast_request() {
 		.expect("request task panicked")
 		.unwrap();
 
-	let track_consumer = broadcast.subscribe_track("status".into(), None).await.unwrap();
+	let track_consumer = broadcast.subscribe_track_ordered("status".into(), None).await.unwrap();
 	let payload = b"served dynamically".to_vec();
 	track
 		.write_frame(MoqFrame {
