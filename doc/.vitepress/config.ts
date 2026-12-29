@@ -4,6 +4,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type DefaultTheme, defineConfig, type HeadConfig } from "vitepress";
+import { codeTheme } from "./code-theme";
 import { syncDrafts } from "./drafts";
 import { brokenFragments } from "./fragments";
 import { markdownPath, writeLlms } from "./llms";
@@ -203,7 +204,8 @@ export default defineConfig({
 	appearance: "force-dark",
 
 	themeConfig: {
-		logo: "/favicon.svg",
+		logo: { src: "/logo.svg", alt: "Media over QUIC" },
+		siteTitle: false,
 
 		nav: [
 			{ text: "Setup", link: "/setup/" },
@@ -458,7 +460,7 @@ export default defineConfig({
 	},
 
 	markdown: {
-		theme: "github-dark",
+		theme: codeTheme,
 		lineNumbers: true,
 	},
 

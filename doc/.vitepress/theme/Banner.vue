@@ -19,8 +19,8 @@
 <style scoped>
 .moq-banner {
 	border-bottom: 1px solid var(--vp-c-divider);
-	background-color: var(--vp-c-brand-soft);
-	padding: 0.5rem 1.5rem;
+	background-color: var(--moq-surface);
+	padding: 0.4rem 1.5rem;
 	text-align: center;
 	font-size: 0.85rem;
 	line-height: 1.4;
@@ -35,7 +35,7 @@
 
 .moq-banner p {
 	margin: 0.15rem 0;
-	color: var(--vp-c-text-2);
+	color: var(--vp-c-text-3);
 }
 
 .moq-banner strong {

@@ -1,135 +1,316 @@
-:root {
-	--moq-banner-height: 2.55rem;
-
-	/* Brand colors - green accent matching moq.dev */
-	--vp-c-brand-1: #16a34a;
-	--vp-c-brand-2: #15803d;
-	--vp-c-brand-3: #14532d;
-	--vp-c-brand-soft: rgba(22, 163, 74, 0.14);
-
-	/* Dark slate theme matching moq.dev */
-	--vp-c-bg: #0f172a;
-	--vp-c-bg-alt: #1e293b;
-	--vp-c-bg-elv: #1e293b;
-	--vp-c-bg-soft: #334155;
-
-	/* Text colors */
-	--vp-c-text-1: #e2e8f0;
-	--vp-c-text-2: #cbd5e1;
-	--vp-c-text-3: #94a3b8;
-
-	/* Border colors */
-	--vp-c-border: #334155;
-	--vp-c-divider: #334155;
-	--vp-c-gutter: #1e293b;
-
-	/* Sidebar */
-	--vp-sidebar-bg-color: #0f172a;
-
-	/* Code blocks */
-	--vp-code-bg: rgba(0, 0, 0, 0.5);
-	--vp-code-block-bg: rgba(0, 0, 0, 0.5);
-
-	/* Custom home colors */
-	--vp-home-hero-name-color: #22c55e;
-
-	/* Button colors */
-	--vp-button-brand-bg: #16a34a;
-	--vp-button-brand-hover-bg: #15803d;
-	--vp-button-brand-active-bg: #14532d;
-}
-
+/* The palette, type, and drawn accents of moq.dev (its src/layouts/global.css). */
+:root,
 .dark {
-	/* Override dark mode with same colors for consistency */
+	--moq-banner-height: 2.4rem;
+	--moq-surface: #131d33;
+	--moq-surface-2: #1a2540;
+	--moq-line: #1f2a42;
+	--moq-line-strong: #2c3a57;
+	--moq-ink: #eef2f8;
+	--moq-tint: rgb(148 163 184 / 8%);
+	--moq-font-display: "Public Sans", "DM Sans", system-ui, sans-serif;
+	--moq-font-label: "DM Mono", ui-monospace, monospace;
+
+	--vp-font-family-base: "DM Sans", system-ui, -apple-system, sans-serif;
+	--vp-font-family-mono: "JetBrains Mono", ui-monospace, monospace;
+
+	--vp-c-brand-1: #4ade80;
+	--vp-c-brand-2: #22c55e;
+	--vp-c-brand-3: #22c55e;
+	--vp-c-brand-soft: rgb(34 197 94 / 12%);
+
 	--vp-c-bg: #0f172a;
-	--vp-c-bg-alt: #1e293b;
-	--vp-c-bg-elv: #1e293b;
-	--vp-c-bg-soft: #334155;
+	--vp-c-bg-alt: #0f172a;
+	--vp-c-bg-elv: #131d33;
+	--vp-c-bg-soft: #1a2540;
+
+	--vp-c-text-1: #eef2f8;
+	--vp-c-text-2: #c4cddc;
+	--vp-c-text-3: #8c99b0;
+
+	--vp-c-border: #2c3a57;
+	--vp-c-divider: #1f2a42;
+	--vp-c-gutter: #1f2a42;
+
+	--vp-code-color: #eef2f8;
+	--vp-code-bg: #1a2540;
+	--vp-code-block-bg: #020617;
+	--vp-code-block-divider-color: #1f2a42;
+	--vp-code-line-height: 1.65;
+
+	--vp-button-brand-bg: #22c55e;
+	--vp-button-brand-text: #052e14;
+	--vp-button-brand-hover-bg: #3bca71;
+	--vp-button-brand-hover-text: #052e14;
+	--vp-button-brand-active-bg: #16a34a;
+	--vp-button-brand-active-text: #052e14;
+	--vp-button-alt-bg: #1a2540;
+	--vp-button-alt-text: #eef2f8;
+	--vp-button-alt-border: #2c3a57;
+	--vp-button-alt-hover-bg: #1a2540;
+	--vp-button-alt-hover-text: #eef2f8;
+	--vp-button-alt-hover-border: #8c99b0;
+	--vp-button-alt-active-bg: #131d33;
+	--vp-button-alt-active-text: #eef2f8;
+
+	--vp-custom-block-info-bg: #131d33;
+	--vp-custom-block-info-border: #2c3a57;
+	--vp-custom-block-info-text: #c4cddc;
+
+	scrollbar-color: #2c3a57 transparent;
+	scrollbar-width: thin;
 }
 
-/* Custom heading styles with green underline like moq.dev */
+::selection {
+	background: rgb(34 197 94 / 25%);
+	color: var(--moq-ink);
+}
+
+/* Prose */
+
 .vp-doc h1,
 .vp-doc h2,
-.vp-doc h3 {
-	text-decoration: underline;
-	text-decoration-color: #22c55e;
-	text-underline-offset: 0.25em;
-	color: #ffffff;
+.vp-doc h3,
+.vp-doc h4 {
+	font-family: var(--moq-font-display);
+	font-weight: 700;
+	letter-spacing: -0.025em;
+	color: var(--moq-ink);
+	text-wrap: balance;
+}
+
+/* A marker stroke as wide as the words, in place of a ruled line. */
+.vp-doc h1,
+.vp-doc h2 {
+	width: fit-content;
+	max-width: 100%;
+	border: 0;
+	background: url("/drawn/stroke.svg") no-repeat 0 100%;
 }
 
 .vp-doc h1 {
-	text-decoration-thickness: 8px;
-	margin-top: 3rem;
-	margin-bottom: 2rem;
+	margin: 0 0 2rem;
+	padding: 0 0.3rem 0.85rem 0;
+	font-size: 2.5rem;
+	line-height: 1.1;
+	background-size: 100% 0.7rem;
 }
 
 .vp-doc h2 {
-	text-decoration-thickness: 4px;
+	margin: 3.5rem 0 1.25rem;
+	padding: 0 0.2rem 0.6rem 0;
+	font-size: 1.65rem;
+	line-height: 1.2;
+	background-size: 100% 0.42rem;
+}
+
+/* The stock offset matches the top padding removed above. */
+.vp-doc h2 .header-anchor {
+	top: 0;
 }
 
 .vp-doc h3 {
-	text-decoration-thickness: 2px;
-	font-size: 1.5rem;
+	margin-top: 2.25rem;
+	font-size: 1.25rem;
 }
 
-/* Links with green underline like moq.dev */
-.vp-doc a {
-	color: #22c55e;
-	font-weight: 700;
+/* Bold is emphasis and green is a link, so the two never look alike. */
+.vp-doc strong {
+	font-weight: 600;
+	color: var(--moq-ink);
+}
+
+.vp-doc a:not(.header-anchor) {
+	font-weight: 500;
+	color: var(--vp-c-brand-1);
 	text-decoration: underline;
-	text-decoration-color: #22c55e;
+	text-decoration-color: rgb(74 222 128 / 40%);
 	text-decoration-thickness: 2px;
 	text-underline-offset: 0.25em;
+	transition: text-decoration-color 0.2s;
 }
 
-.vp-doc a:hover {
-	color: #16a34a;
-	text-decoration-color: #16a34a;
+.vp-doc a:not(.header-anchor):hover {
+	text-decoration-color: var(--vp-c-brand-1);
 }
 
-/* Strong/bold text in green */
-.vp-doc strong {
-	color: #22c55e;
-	font-weight: 700;
+.vp-doc p,
+.vp-doc li {
+	color: var(--vp-c-text-2);
+	line-height: 1.7;
 }
 
-/* Code styling */
-.vp-doc :not(pre) > code {
-	color: #ffffff;
-	background-color: rgba(0, 0, 0, 0.5);
-}
-
-/* Lists */
 .vp-doc li {
 	margin: 0.25rem 0;
 }
 
-/* Images */
+.vp-doc li::marker {
+	color: var(--vp-c-text-3);
+}
+
 .vp-doc img {
-	border-radius: 0.5rem;
+	border-radius: 0.75rem;
 	margin: 0 auto;
 }
 
-/* Tables */
+/* Badges sit in a row at the start of the page. */
+.vp-doc p > a > img {
+	display: inline-block;
+	margin-right: 0.4rem;
+	border-radius: 0.25rem;
+	vertical-align: middle;
+}
+
+.vp-doc :not(pre) > code {
+	padding: 0.15em 0.4em;
+	border-radius: 0.3rem;
+	font-size: 0.84em;
+}
+
+.vp-doc a > code {
+	color: var(--vp-c-brand-1);
+}
+
+.vp-doc div[class*="language-"],
+.vp-doc .vp-code-group .tabs {
+	border: 1px solid var(--moq-line);
+}
+
+.vp-doc div[class*="language-"] {
+	border-radius: 0.75rem;
+}
+
+.vp-doc .vp-code-group .tabs {
+	border-bottom: 0;
+	border-radius: 0.75rem 0.75rem 0 0;
+	background: var(--moq-surface);
+}
+
+.vp-doc .custom-block {
+	border-radius: 0.75rem;
+}
+
+/* Tables: ruled rows instead of a boxed grid. */
 .vp-doc table {
-	margin: 2.5rem 0;
+	margin: 1.75rem 0 2.25rem;
+}
+
+.vp-doc tr {
+	border-top: 1px solid var(--moq-line);
+	background: none;
+	transition: background-color 0.15s;
+}
+
+.vp-doc thead tr {
+	border-top: 0;
+}
+
+.vp-doc tr:nth-child(2n) {
+	background: none;
+}
+
+.vp-doc tbody tr:hover {
+	background: var(--moq-tint);
+}
+
+.vp-doc th,
+.vp-doc td {
+	padding: 0.7rem 1rem;
+	border: 0;
+	line-height: 1.6;
+	vertical-align: top;
 }
 
 .vp-doc th {
-	font-weight: 700;
-	color: #ffffff;
-	background-color: #1e293b;
-	border-bottom: 2px solid #22c55e;
+	font-family: var(--moq-font-label);
+	font-size: 0.72rem;
+	font-weight: 500;
+	letter-spacing: 0.07em;
+	text-transform: uppercase;
+	color: var(--vp-c-text-3);
+	background: none;
 }
 
-.vp-doc tr:nth-child(even) {
-	background-color: rgba(30, 41, 59, 0.5);
+/* Flags, commands, and claims are case-sensitive. */
+.vp-doc th code {
+	letter-spacing: normal;
+	text-transform: none;
 }
 
-/* Navbar background */
+.vp-doc td {
+	font-size: 0.92rem;
+	color: var(--vp-c-text-2);
+}
+
+.vp-doc th:first-child,
+.vp-doc td:first-child {
+	padding-left: 0.5rem;
+}
+
+.vp-doc td:first-child {
+	color: var(--moq-ink);
+}
+
+.vp-doc .language-icon {
+	width: 2rem;
+	height: 2rem;
+	object-fit: contain;
+	display: inline-block;
+	vertical-align: middle;
+	margin-right: 1rem;
+	border-radius: 0;
+}
+
+.vp-doc td:has(.language-icon) {
+	white-space: nowrap;
+	min-width: 10rem;
+}
+
+.vp-doc tr:has(.language-icon) td {
+	vertical-align: middle;
+}
+
+/* Navbar */
+
+.VPNavBar .VPNavBarTitle .logo {
+	width: 9.6rem;
+	height: 2.1rem;
+	margin-right: 0;
+	object-fit: contain;
+	object-position: left;
+}
+
+/* One hairline under the whole bar; the stock one breaks at the sidebar. */
+.VPNavBar .divider {
+	display: none;
+}
+
+.VPNavBar .VPNavBarTitle .title {
+	border-bottom: 0;
+}
+
 .VPNav {
-	background-color: #0f172a;
-	border-bottom-color: #334155;
+	border-bottom: 1px solid var(--moq-line);
+	background-color: var(--vp-c-bg);
+}
+
+/* The hero already shows the wordmark, so the navbar holds the icon until it
+   scrolls away. The box keeps its width, so nothing beside it moves. */
+.VPNavBar.home.top .VPNavBarTitle .logo {
+	content: url("/favicon.svg");
+}
+
+@media (min-width: 768px) {
+	.VPNavBar .DocSearch-Button {
+		border: 1px solid var(--moq-line-strong);
+		border-radius: 0.5rem;
+		background: var(--moq-surface);
+	}
+}
+
+.VPNavBar .VPNavBarMenuLink,
+.VPNavBar .VPNavBarMenuGroup {
+	font-size: 0.95rem;
 }
 
 /* The layout-top notice already clears the fixed navbar. */
@@ -145,86 +326,94 @@
 	display: none;
 }
 
-/* Sidebar styling */
-.VPSidebar {
-	background-color: #0f172a;
+.VPLocalSearchBox .search-input {
+	font-family: inherit;
 }
+
+/* Sidebar */
 
 @media (min-width: 960px) {
 	.Layout .VPSidebar {
 		top: calc(var(--vp-nav-height) + var(--moq-banner-height));
 		height: calc(100vh - var(--vp-nav-height) - var(--moq-banner-height));
-		padding-top: 0;
+		padding-top: 0.75rem;
+		border-right: 1px solid var(--moq-line);
 	}
 }
 
-/* Home hero styling */
-.VPHero .name {
-	color: #22c55e;
+.VPSidebar .VPSidebarItem.level-0 > .item > .text,
+.VPSidebar .VPSidebarItem.level-0 > .item > .link > .text,
+.VPDocAsideOutline .outline-title {
+	font-family: var(--moq-font-label);
+	font-size: 0.72rem;
+	font-weight: 500;
+	letter-spacing: 0.07em;
+	text-transform: uppercase;
+	color: var(--vp-c-text-3);
 }
 
-.vp-doc .language-icon {
-	width: 2rem;
-	height: 2rem;
-	object-fit: contain;
-	display: inline-block;
-	vertical-align: middle;
-	margin-right: 1rem;
+/* The page you are on gets the marker, like the headings. */
+.VPSidebarItem:not(.level-0).is-link.is-active > .item > .link > .text {
+	flex-grow: 0;
+	width: fit-content;
+	color: var(--moq-ink);
+	background: url("/drawn/stroke.svg") no-repeat 0 100% / 100% 0.32rem;
 }
 
-.vp-doc td:has(.language-icon) {
-	white-space: nowrap;
-	min-width: 10rem;
+/* Previous and next */
+
+.VPDocFooter .pager-link {
+	border-color: var(--moq-line);
+	border-radius: 0.75rem;
+	background: var(--moq-surface);
 }
 
-/* Feature layout - emoji in top right corner */
-.VPFeature {
+.VPDocFooter .pager-link:hover {
+	border-color: var(--moq-line-strong);
+}
+
+/* Home */
+
+.VPHome {
 	position: relative;
-	padding-top: 0rem;
-	background-color: transparent !important;
-	border: 2px solid #334155 !important;
 }
 
-.VPFeature .icon {
-	background-color: #0f172a !important;
-	position: absolute !important;
-	top: 1rem;
-	right: 1rem;
-	width: 2rem !important;
-	height: 2rem !important;
-	font-size: 1.5rem !important;
-	display: flex !important;
-	align-items: center !important;
-	justify-content: center !important;
-	margin: 0 !important;
+.VPHero .VPButton.medium {
+	border-radius: 0.5rem;
+	font-size: 0.95rem;
 }
 
-.VPFeature .title {
-	font-size: 1.5rem !important;
-	margin-top: 0 !important;
-	padding-top: 0 !important;
-	text-decoration: underline;
-	text-decoration-color: #22c55e;
-	text-decoration-thickness: 2px;
-	text-underline-offset: 0.25em;
+/* The notice is in flow here, so drop the stock offset that slides the hero
+   under a fixed navbar. */
+.VPHome .VPHero {
+	position: relative;
+	margin-top: 0;
+	padding: 3.5rem 1.5rem 3rem;
 }
 
-.VPFeature .details {
-	margin-top: 0.5rem;
+@media (min-width: 1100px) {
+	.VPHome .VPHero {
+		display: flex;
+		flex-direction: column;
+		justify-content: center;
+		height: 27rem;
+		margin-bottom: 3.5rem;
+		padding-block: 0 2.5rem;
+	}
 }
 
-.VPHero .tagline {
-	color: #cbd5e1;
+.VPHome .moq-mesh {
+	height: 27rem;
+	border-bottom: 1px solid var(--moq-line);
+	background:
+		radial-gradient(50% 60% at 50% 0, rgb(34 197 94 / 14%), transparent 75%),
+		linear-gradient(rgb(255 255 255 / 2.4%) 1px, transparent 1px) 0 0 / 34px 34px,
+		linear-gradient(90deg, rgb(255 255 255 / 2.4%) 1px, transparent 1px) 0 0 / 34px 34px;
 }
 
-/* Footer */
-.VPFooter {
-	background-color: #0f172a;
-	border-top-color: #334155;
-}
-
-/* Hero logo - display logo above action buttons */
+/* The logo sits above the action buttons. */
 .VPHero .container {
+	width: 100%;
 	display: flex;
 	flex-direction: column;
 	align-items: center;
@@ -234,14 +423,161 @@
 	content: "";
 	display: block;
 	width: 100%;
-	max-width: 800px;
-	height: 120px;
-	background-image: url("/logo.svg");
-	background-size: contain;
-	background-repeat: no-repeat;
-	background-position: center;
+	max-width: 640px;
+	aspect-ratio: 1600 / 350;
+	background: url("/logo.svg") center / contain no-repeat;
+}
+
+.VPHero .container .main {
+	max-width: none;
 }
 
 .VPHero .actions {
 	justify-content: center;
+}
+
+/* One ruled panel rather than nine boxes. */
+.VPFeatures .items {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+	gap: 1px;
+	margin: 0;
+	border: 1px solid var(--moq-line);
+	border-radius: 1rem;
+	overflow: hidden;
+	background: var(--moq-line);
+}
+
+.VPFeatures .items > .item[class] {
+	width: 100%;
+	padding: 0;
+}
+
+.VPFeatures .container::before {
+	content: "";
+	display: block;
+	width: 9rem;
+	aspect-ratio: 1216.8 / 272.8;
+	margin: 0 0 0.75rem 0.25rem;
+	background: url("/drawn/what.svg") center / contain no-repeat;
+	transform: rotate(-2deg);
+}
+
+.VPFeatures .VPFeature {
+	border: 0;
+	border-radius: 0;
+	background: var(--vp-c-bg);
+	transition: background-color 0.2s;
+}
+
+.VPFeatures .VPFeature:hover {
+	background: var(--moq-surface);
+}
+
+.VPFeature .box {
+	display: grid;
+	grid-template-columns: 2.25rem 1fr;
+	column-gap: 1rem;
+	align-content: start;
+	padding: 1.5rem;
+}
+
+.VPFeature .VPImage {
+	grid-row: 1 / 3;
+	width: 2.25rem;
+	height: 2.25rem;
+	object-fit: contain;
+}
+
+.VPFeature:hover .VPImage {
+	animation: moq-boil 0.6s steps(1) infinite;
+}
+
+.VPFeatures .VPFeature .title {
+	font-size: 1.05rem;
+	line-height: 1.4;
+	color: var(--moq-ink);
+}
+
+.VPFeature .details {
+	padding-top: 0.25rem;
+	font-size: 0.92rem;
+	line-height: 1.6;
+	color: var(--vp-c-text-3);
+}
+
+.VPHome .vp-doc h2 {
+	margin-top: 4rem;
+}
+
+@media (min-width: 768px) {
+	.VPHome .vp-doc table {
+		display: table;
+		width: 100%;
+	}
+
+	.VPHome .vp-doc td:first-child {
+		width: 15rem;
+		font-weight: 600;
+	}
+}
+
+/* Each row stacks on a phone, so neither column is squeezed. */
+@media (max-width: 767px) {
+	.VPHome .vp-doc thead {
+		display: none;
+	}
+
+	.VPHome .vp-doc tr {
+		display: block;
+		padding: 0.9rem 0;
+	}
+
+	.VPHome .vp-doc td {
+		display: block;
+		padding: 0;
+	}
+
+	.VPHome .vp-doc td:first-child {
+		margin-bottom: 0.2rem;
+		font-weight: 600;
+	}
+}
+
+/* Footer, with the MoQ cat looking over its top edge. */
+
+.VPFooter {
+	border-top-color: var(--moq-line) !important;
+	background: var(--moq-surface) !important;
+}
+
+.VPFooter::before {
+	content: "";
+	position: absolute;
+	right: 10%;
+	bottom: 100%;
+	width: 9rem;
+	height: 6rem;
+	background: url("/drawn/cat.svg") top center / 100% auto no-repeat;
+	animation: moq-boil 0.6s steps(1) infinite;
+}
+
+/* Redraw jitter, like a hand-drawn animation. */
+@keyframes moq-boil {
+	0% {
+		transform: none;
+	}
+	33% {
+		transform: rotate(-1.5deg) translateX(0.5px);
+	}
+	66% {
+		transform: rotate(1deg) translateX(-0.5px);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.VPFooter::before,
+	.VPFeature:hover .VPImage {
+		animation: none;
+	}
 }
