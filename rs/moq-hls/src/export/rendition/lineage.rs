@@ -145,7 +145,7 @@ impl Rendition {
 			next: start,
 			..Claim::default()
 		});
-		self.live = Arc::new(segments::Producer::new(start));
+		self.live = Arc::new(segments::Producer::new(start).with_front(handoff.retired.live.front()));
 		self.lineage = Mutex::new(Lineage::Owned(lineage));
 		// Only the owner releases them, and it may be replaced before it lists or renders anything.
 		self.inherited(&[]);
@@ -360,28 +360,28 @@ impl Rendition {
 		if !rows.is_empty() && self.media.admits(&self.live) {
 			let shortened = self.live.shortened();
 			self.live.push_all(rows, self.fanout.window, self.expiry());
+			let own = self.live.window().segments;
 			if self.kind != super::Kind::Text {
-				let edge = self
-					.live
-					.window()
-					.segments
-					.first()
-					.zip(self.live.window().segments.last())
-					.map(|(first, last)| (first.segment, last.segment));
+				let edge = (own.first().zip(own.last())).map(|(first, last)| (first.segment, last.segment));
 				self.fanout.update_media_edge(self.key(), edge);
+			}
+			// Also releases the predecessors this push slid out, even with nobody rendering.
+			let inherited = self.inherited(&own);
+			if self.kind == super::Kind::Audio {
+				let first = inherited.first().map(|(_, row)| row).or(own.first());
+				let start = first
+					.filter(|_| self.is_enabled() && self.autoselect())
+					.map(|row| super::super::span(row.media));
+				self.fanout.set_audio_start(&self.name, start);
 			}
 			if !shortened && self.live.shortened() {
 				tracing::warn!(
 					rendition = %self.name,
 					window = ?self.fanout.window,
 					max_age = ?self.expiry().map(|expiry| expiry.max_age),
-					segments = self.live.window().segments.len(),
+					segments = own.len(),
 					"the track's max age can't serve the whole playlist window; listing fewer segments"
 				);
-			}
-			// Release the predecessors this push slid out, even with nobody rendering.
-			if !self.lineage().is_empty() {
-				self.inherited(&self.live.window().segments);
 			}
 		}
 	}

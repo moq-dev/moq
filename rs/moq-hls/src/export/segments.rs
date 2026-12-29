@@ -113,6 +113,10 @@ struct State {
 	/// A row was dropped only because its media would [expire](Expiry), so the playlist lists less
 	/// than its window.
 	shortened: bool,
+	/// The segment the last playlist served opened at, which no later one opens before.
+	front: Option<u64>,
+	/// A row left the playlist since the window was last cleared.
+	slid: bool,
 }
 
 /// A row that left the playlist, served through `until`.
@@ -308,6 +312,10 @@ pub(crate) struct Window {
 	pub discontinuity: u64,
 	/// Listed segments, oldest first.
 	pub segments: Vec<Row>,
+	/// The segment the last playlist served opened at (see [`Producer::opened_at`]).
+	pub front: Option<u64>,
+	/// Whether a row left it since it was last cleared, so it opens wherever it slid to.
+	pub slid: bool,
 	/// Whether the media track (and so the playlist) has ended.
 	pub ended: bool,
 	/// Why the window failed, if it did.
@@ -411,6 +419,8 @@ impl State {
 			sequence: self.sequence,
 			discontinuity: self.rows.front().map_or(self.discontinuity, |row| row.discontinuity),
 			segments: self.rows.iter().cloned().collect(),
+			front: self.front,
+			slid: self.slid,
 			ended: matches!(self.phase, Phase::Ended | Phase::Unserved | Phase::Cut),
 			failed: self.failure(),
 			closed: false,
@@ -426,6 +436,8 @@ impl State {
 		self.media_duration = Duration::ZERO;
 		self.resets += 1;
 		self.open = None;
+		self.front = None;
+		self.slid = false;
 	}
 
 	/// Clear a window after an index jumps forward, without making the watch resubscribe. Existing
@@ -548,6 +560,7 @@ impl State {
 			}
 			let at = self.produced - self.rows.len() as u64;
 			let expired = self.rows.pop_front().unwrap();
+			self.slid = true;
 			let listed = self.listed.pop_front().unwrap();
 			if !expired.stop {
 				let until = grace(now, &expired, listed);
@@ -607,6 +620,8 @@ impl Producer {
 				produced: 0,
 				open: None,
 				shortened: false,
+				front: None,
+				slid: false,
 			}),
 		}
 	}
@@ -809,6 +824,28 @@ impl Producer {
 		self.state.read().resets
 	}
 
+	/// The segment the last playlist served opened at.
+	pub fn front(&self) -> Option<u64> {
+		self.state.read().front
+	}
+
+	/// Go on with a playlist that opened at `front` under a predecessor.
+	pub fn with_front(self, front: Option<u64>) -> Self {
+		self.state.write_any().front = front;
+		self
+	}
+
+	/// A playlist opening at `segment` was served, unless the window was cleared more than `resets`
+	/// times since.
+	pub fn opened_at(&self, segment: u64, resets: u64) {
+		if self.front() < Some(segment)
+			&& let Ok(mut state) = self.state.write()
+			&& state.resets == resets
+		{
+			state.front = state.front.max(Some(segment));
+		}
+	}
+
 	/// [`clear`](Self::clear) the window as its media watcher stops: the next one joins on a backlog
 	/// of its own.
 	#[cfg(feature = "server")]
@@ -852,7 +889,6 @@ impl Producer {
 	}
 
 	/// Register before taking a playlist snapshot, including changes to its open segment.
-	#[cfg(feature = "server")]
 	pub fn observe(&self, waiter: &kio::Waiter) {
 		let _ = self.state.poll_ref(waiter, |_| Poll::<()>::Pending);
 	}

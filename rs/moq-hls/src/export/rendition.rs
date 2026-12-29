@@ -1,6 +1,7 @@
 //! One rendition: playlists from its media groups on the broadcast's grid, and segments fetched on
 //! demand.
 
+mod align;
 mod config;
 mod demand;
 mod fetch;

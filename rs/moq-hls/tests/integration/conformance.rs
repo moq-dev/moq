@@ -544,6 +544,8 @@ impl Seen {
 		let grid = DURATION.as_secs_f64();
 		// Each segment number's decoded start, per rendition, to compare across the ladder.
 		let mut starts: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
+		// Recorded segments no playlist listed.
+		let mut left_out: Vec<(String, Vec<u64>)> = Vec::new();
 		for (uri, playlist) in &self.playlists {
 			let name = &self.names[uri];
 			let numbers: Vec<u64> = playlist.keys().copied().collect();
@@ -615,8 +617,42 @@ impl Seen {
 				.into_iter()
 				.flat_map(|r| r.keys().copied())
 				.collect();
-			if recording != listed {
+			// A recording also keeps the leading video the playlist leaves out: only what starts before
+			// the audio does.
+			let from = recording.iter().position(|number| Some(number) == listed.first());
+			let (unlisted, shared) = recording.split_at(from.unwrap_or(0));
+			if shared != listed {
 				fail(format!("{name}: recorded {recording:?} but listed {listed:?}"));
+			}
+			if !unlisted.is_empty() {
+				left_out.push((name.clone(), unlisted.to_vec()));
+			}
+		}
+		let audio = self.playlists.iter().find(|(uri, _)| uri.contains("/audio/"));
+		let audio = audio.and_then(|(_, playlist)| playlist.first_key_value());
+		let (_, first) = audio.expect("an audio playlist");
+		let audio = self.decode(first, &mut fail).await.map_or(0.0, |probe| probe.start);
+		for (uri, playlist) in &self.playlists {
+			let name = &self.names[uri];
+			let Some((_, unlisted)) = left_out.iter().find(|(left, _)| left == name) else {
+				continue;
+			};
+			// It would have been listed under the init of the segment after it.
+			let init = &self.bodies[&playlist.values().next().unwrap().init];
+			for number in unlisted {
+				let segment = &recorded.segments[name][number];
+				let start = match probe(&[&init[..], &segment[..]].concat()).await {
+					Ok(probe) => probe.start - reorder(init, segment),
+					Err(err) => {
+						fail(format!("{name}: left out segment {number}: {err}"));
+						continue;
+					}
+				};
+				if !uri.contains("/video/") || start >= audio {
+					fail(format!(
+						"{name}: left out segment {number} at {start} with audio from {audio}"
+					));
+				}
 			}
 		}
 		// The renditions share segment numbers, but each cuts at its own keyframes: some number

@@ -104,6 +104,8 @@ struct Feed {
 	media_edges: BTreeMap<Key, (u64, u64)>,
 	/// The aggregate edge, maintained as media rows move rather than scanned by every text cue.
 	media_edge: Option<(u64, u64)>,
+	/// Where the playlist of each audio rendition a player may pick by itself starts, by name.
+	audio_starts: BTreeMap<String, Duration>,
 	/// Each rendition's discontinuity count.
 	discontinuities: Discontinuities,
 	/// The longest duration the first catalog batch declared, in whole seconds rounded up: the
@@ -299,6 +301,7 @@ impl Producer {
 					targets: Vec::new(),
 					media_edges: BTreeMap::new(),
 					media_edge: None,
+					audio_starts: BTreeMap::new(),
 					discontinuities: Discontinuities::default(),
 					baseline: None,
 					failed: None,
@@ -582,7 +585,12 @@ impl Fanout {
 		let mut feed = self.feed.write().unwrap_or_else(|_| unreachable!("fanout is open"));
 		let previous = match edge {
 			Some(edge) => feed.media_edges.insert(key, edge),
-			None => feed.media_edges.remove(&key),
+			None => {
+				if key.0 == Kind::Audio {
+					feed.audio_starts.remove(&key.1);
+				}
+				feed.media_edges.remove(&key)
+			}
 		};
 		let aggregate = feed.media_edge;
 		let stale = match (aggregate, previous, edge) {
@@ -620,6 +628,28 @@ impl Fanout {
 			Poll::Ready(Err(feed)) => Poll::Ready(feed.media_edge),
 			Poll::Pending => Poll::Pending,
 		}
+	}
+
+	/// Audio rendition `name` lists media from `start`, or none a player would pick by itself.
+	pub(super) fn set_audio_start(&self, name: &str, start: Option<Duration>) {
+		if self.feed.read().audio_starts.get(name).copied() == start {
+			return;
+		}
+		let mut feed = self.feed.write().unwrap_or_else(|_| unreachable!("fanout is open"));
+		match start {
+			Some(start) => feed.audio_starts.insert(name.to_string(), start),
+			None => feed.audio_starts.remove(name),
+		};
+	}
+
+	/// Where the earliest listed audio starts, if any is listed.
+	pub(super) fn audio_start(&self) -> Option<Duration> {
+		self.feed.read().audio_starts.values().min().copied()
+	}
+
+	/// Wake `waiter` on the next change to what the renditions share.
+	pub(super) fn observe(&self, waiter: &kio::Waiter) {
+		let _ = self.feed.poll_ref(waiter, |_| Poll::<()>::Pending);
 	}
 
 	fn watching(&self) -> bool {
@@ -677,6 +707,7 @@ impl Fanout {
 			feed.discontinuities.restart();
 			feed.media_edges.clear();
 			feed.media_edge = None;
+			feed.audio_starts.clear();
 		}
 		let live = feed.live();
 		drop(feed);

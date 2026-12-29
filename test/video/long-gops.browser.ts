@@ -6,9 +6,9 @@ import { play } from "./src/hls";
 const base = process.argv[2];
 const browser = await chromium.launch({ channel: "chromium" });
 try {
-	const watch = async (name: string, url: string, startLevel: number, allowInitialLiveStartupSkip = false) => ({
+	const watch = async (name: string, url: string, startLevel: number) => ({
 		name,
-		...(await play(browser, base, url, { startLevel, allowInitialLiveStartupSkip })),
+		...(await play(browser, base, url, { startLevel })),
 	});
 	const alone = async (name: string) => {
 		const master = await (await fetch(`${base}/${name}/master.m3u8?start=6`)).text();
@@ -21,7 +21,7 @@ try {
 		watch("live even", "/even/master.m3u8", 1),
 		watch("live long", "/long/master.m3u8", 0),
 		watch("live long", "/long/master.m3u8", 1),
-		watch("live raised", "/raised/master.m3u8", 1, true),
+		watch("live raised", "/raised/master.m3u8", 1),
 		watch("range even", "/even/master.m3u8?start=6", 1),
 		watch("range even alone", await alone("even"), -1),
 		watch("range long", "/long/master.m3u8?start=6", 1),

@@ -1,3 +1,4 @@
+mod align;
 #[path = "../../tests/fixtures/avc.rs"]
 pub(super) mod avc;
 mod catalog_format;

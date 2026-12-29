@@ -90,6 +90,7 @@ impl Rendition {
 		}
 		// Read the run before the rows (see `restart`).
 		let run = self.run();
+		let resets = self.live.resets();
 		let (mut snapshot, sources) = self.snapshot_as(run.generation.clone(), low_latency.is_some())?;
 		if self.kind == super::Kind::Text {
 			if snapshot.segments.is_empty() && (!snapshot.finished || self.live.unserved()) {
@@ -148,12 +149,15 @@ impl Rendition {
 			},
 			false => String::new(),
 		};
-		Ok(Some((super::super::render_media(&snapshot, &init, query)?, sources)))
+		let playlist = super::super::render_media(&snapshot, &init, query)?;
+		self.live.opened_at(snapshot.media_sequence, resets);
+		Ok(Some((playlist, sources)))
 	}
 
 	/// Wait until the media playlist is servable, then render it: at least one segment is
-	/// listed, the segments the track already held are too, and the `EXT-X-MAP` init segment it names is built, so a player never loads a
-	/// map that 404s. `None` when the init cannot be built yet.
+	/// listed, the segments the track already held are too, a video playlist has one its broadcast's
+	/// audio covers to open at, and the `EXT-X-MAP` init segment it names is built, so a player never
+	/// loads a map that 404s. `None` when the init cannot be built yet.
 	///
 	/// Waits without bound for those segments; bounding it is the caller's policy, as is falling
 	/// back to [`media_playlist`](Self::media_playlist) for what is listed so far. `query`
@@ -203,7 +207,7 @@ impl Rendition {
 			true => self.inherited_opens(),
 			false => Vec::new(),
 		};
-		let inherited = self.playlist_rows(&mut window.segments);
+		let inherited = self.playlist_rows(&mut window);
 		// Collect only after trimming, once per owner, before the snapshot loses row ownership.
 		let mut sources = Sources::default();
 		for rows in inherited.chunk_by(|a, b| Arc::ptr_eq(&a.0, &b.0)) {
@@ -226,9 +230,11 @@ impl Rendition {
 		))
 	}
 
-	/// Apply the same live edge to init loading, source attribution and rendering.
-	pub(super) fn playlist_rows(&self, own: &mut Vec<segments::Row>) -> Vec<(Arc<Rendition>, segments::Row)> {
-		let mut inherited = self.inherited(own);
+	/// Apply the same live edge and [opening](super::align) to init loading, source attribution and
+	/// rendering.
+	pub(super) fn playlist_rows(&self, window: &mut segments::Window) -> Vec<(Arc<Rendition>, segments::Row)> {
+		let mut inherited = self.inherited(&window.segments);
+		let own = &mut window.segments;
 		// hls.js loads the last entry even when it has no duration. Keep covered slots out of the
 		// rendered rows until the following segment lists.
 		let covered = |row: &segments::Row| row.stop && row.duration.is_zero();
@@ -239,6 +245,14 @@ impl Rendition {
 			while inherited.last().is_some_and(|(_, row)| covered(row)) {
 				inherited.pop();
 			}
+		}
+		let skip = self.uncovered(&inherited, window);
+		let theirs = skip.min(inherited.len());
+		inherited.drain(..theirs);
+		window.segments.drain(..skip - theirs);
+		if let Some(first) = window.segments.first() {
+			window.sequence = first.segment;
+			window.discontinuity = first.discontinuity;
 		}
 		inherited
 	}
@@ -397,8 +411,8 @@ enum Playlist {
 		mapped: bool,
 		load: LoadInit,
 	},
-	/// Waiting for the watcher to list its backlog, once the init is built: a caller that gives up
-	/// on the rest can then render what is listed.
+	/// Waiting for the watcher to list its backlog and a segment the audio covers, once the init is
+	/// built: a caller that gives up on the rest can then render what is listed.
 	Joining,
 	/// Building this identity's own init, which it mapped since the render was checked.
 	Again(LoadInit),
@@ -449,7 +463,7 @@ impl Playlist {
 					// group fetched first. Building it caches, so the player's follow-up GET of the
 					// init is free.
 					let mut window = rendition.live.window();
-					let mut inherited = rendition.playlist_rows(&mut window.segments);
+					let mut inherited = rendition.playlist_rows(&mut window);
 					inherited.dedup_by(|(a, _), (b, _)| Arc::ptr_eq(a, b));
 					let mapped = !window.segments.is_empty() || inherited.is_empty();
 					// Loaded in reverse, popping the oldest first.
@@ -493,6 +507,7 @@ impl Playlist {
 					// rows already hold a whole window.
 					if rendition.poll_inherits(waiter).is_pending() {
 						ready!(rendition.live.poll_joined(waiter));
+						ready!(rendition.poll_opens(waiter));
 						rendition.check()?;
 					}
 					// Cached, unless the publisher restarted meanwhile.

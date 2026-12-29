@@ -10,7 +10,6 @@ declare global {
 export interface Config {
 	startLevel: number;
 	errorPenaltyExpireMs?: number;
-	allowInitialLiveStartupSkip?: boolean;
 }
 
 /** Play `url` to its end through hls.js, on a page of its own, and report how that went. */
@@ -22,10 +21,9 @@ export async function play(browser: Browser, base: string, url: string, config: 
 	const report = await page.evaluate(
 		async ({ url, config }) => {
 			const { Hls } = window;
-			const { allowInitialLiveStartupSkip = false, ...hlsConfig } = config;
 			const video = document.querySelector("video");
 			if (!video) throw new Error("missing video");
-			const hls = new Hls(hlsConfig);
+			const hls = new Hls(config);
 			const errors: string[] = [];
 			const playlists: string[] = [];
 			const audioPlaylists: string[] = [];
@@ -55,7 +53,6 @@ export async function play(browser: Browser, base: string, url: string, config: 
 			// The master playlist's EXT-X-START, and the seek hls.js opens with to honor it.
 			let startOffset: number | null = null;
 			let startSeek: number | undefined;
-			let initialSeek: { time: number; buffered: [number, number] | undefined } | undefined;
 			hls.on(Hls.Events.MANIFEST_LOADED, (_, { startTimeOffset }) => {
 				startOffset = startTimeOffset;
 			});
@@ -65,7 +62,6 @@ export async function play(browser: Browser, base: string, url: string, config: 
 					// hls.js moves a start that is not buffered by up to this much.
 					const tolerance = Math.max(hls.config.maxBufferHole, hls.config.maxFragLookUpTolerance);
 					const { currentTime } = video;
-					if (initialSeek === undefined) initialSeek = { time: currentTime, buffered: buffered()[0] };
 					if (startOffset !== null && Math.abs(currentTime - startOffset) <= tolerance)
 						startSeek = currentTime;
 				},
@@ -133,21 +129,7 @@ export async function play(browser: Browser, base: string, url: string, config: 
 				};
 				// Chrome may present the frame at 0 before the declared start seek, so playback then
 				// continues from where that seek landed. Any other startup skip is a jump.
-				const startupRange = initialSeek?.buffered;
-				const liveStartupSkip =
-					allowInitialLiveStartupSkip &&
-					previous?.mediaTime === 0 &&
-					initialSeek !== undefined &&
-					startupRange !== undefined &&
-					previous.mediaTime < startupRange[0] &&
-					initialSeek.time >= startupRange[0] &&
-					initialSeek.time <= startupRange[1] &&
-					mediaTime >= startupRange[0] &&
-					mediaTime <= startupRange[1];
-				const from =
-					previous?.mediaTime === 0 && (startSeek !== undefined || liveStartupSkip)
-						? (startSeek ?? initialSeek?.time)
-						: previous?.mediaTime;
+				const from = previous?.mediaTime === 0 && startSeek !== undefined ? startSeek : previous?.mediaTime;
 				if (mediaTime > 0) startSeek = undefined;
 				if (previous !== undefined && from !== undefined && mediaTime - from > 1) {
 					jumps.push([previous.mediaTime, mediaTime]);
