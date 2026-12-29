@@ -75,16 +75,12 @@ impl Legacy {
 			return Poll::Pending;
 		};
 		if this.datagrams.is_none() {
-			// A relayed broadcast is left unasked, for the stream track's not-found to ask.
-			if !this.broadcast.has_local_datagrams() {
-				return Poll::Pending;
-			}
-			// So is a name nothing can answer yet, such as before a handler exists: only a
-			// handler's refusal is final.
-			let Ok(consumer) = this.broadcast.datagrams_lookup(&this.name) else {
-				return Poll::Pending;
-			};
-			this.datagrams = Some(Some(consumer));
+			// A relayed broadcast is left unasked, for the stream track's not-found to ask. So
+			// is a name nothing can answer yet, until a handler exists: asking it anyway joins
+			// and leaves an origin's front, waking whoever watches that.
+			ready!(this.broadcast.poll_local_datagrams(&this.name, waiter));
+			// One that stopped answering since is a refusal, as a handler leaving is.
+			this.datagrams = Some(this.broadcast.datagrams_lookup(&this.name).ok());
 		}
 		let asked = this.datagrams.as_mut().expect("asked above");
 		let Some(consumer) = asked else {

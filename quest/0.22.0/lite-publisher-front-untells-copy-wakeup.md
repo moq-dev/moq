@@ -8,11 +8,11 @@ Non-goals: disabling or relaxing `KIO_SIM_PROBE=1`, excluding seed `272207215` o
 
 ## Plan
 
-Decided 2026-12-28 (`/quest-import` triage of `#14882`, following the 2026-12-28 maintainer placement precedent in [rs-sweep-moq-net-failures.md](/quest/0.22.0/rs-sweep-moq-net-failures.md)): ✅ fix in `quest/0.22.0/` rather than leaving Nightly/Weekly `release-gate` sim suites exposed until `0.23` cutover, as a separate quest from [rs-sweep-moq-net-failures.md](/quest/0.22.0/rs-sweep-moq-net-failures.md) (already owned by open PR `#14877`) and without blocking emergency `release` patch/backport cuts in `quest/0/` (rejected: folding into `cutover-rs.md`, folding into claimed `rs-sweep-moq-net-failures.md`, or filing in `quest/0/`).
+Decided 2026-12-28 (`/quest-import` triage of `#14882`, following the 2026-12-28 maintainer placement precedent in rs-sweep-moq-net-failures.md): ✅ fix in `quest/0.22.0/` rather than leaving Nightly/Weekly `release-gate` sim suites exposed until `0.23` cutover, as a separate quest from rs-sweep-moq-net-failures.md (already owned by open PR `#14877`) and without blocking emergency `release` patch/backport cuts in `quest/0/` (rejected: folding into `cutover-rs.md`, folding into claimed `rs-sweep-moq-net-failures.md`, or filing in `quest/0/`).
 
 ### Milestone placement (`0.22.0` rather than `0`)
 
-`test/cache-oracle.sh` is listed as a release-check suite in [release-checks.md](/quest/0.24/release-checks.md#L31). However, per `#14882`, seed `272207215` was discovered during a local 60-seed random-schedule sweep while testing PR `#14878` (1 of 60 random seeds failed; 59 passed), not by a Nightly batch or release-check alert. Under [quest/README.md](/quest/README.md) (`0` holds failures found by a release check or Nightly batch in a release-check suite) and the 2026-12-28 maintainer placement precedent in [rs-sweep-moq-net-failures.md](/quest/0.22.0/rs-sweep-moq-net-failures.md), this locally discovered failure belongs in `quest/0.22.0/` so it runs immediately after `quest/0/` without blocking emergency `release` backports; promote this quest to `quest/0/` if a release check or Nightly alert fails on it.
+`test/cache-oracle.sh` is listed as a release-check suite in [release-checks.md](/quest/0.24/release-checks.md#L31). However, per `#14882`, seed `272207215` was discovered during a local 60-seed random-schedule sweep while testing PR `#14878` (1 of 60 random seeds failed; 59 passed), not by a Nightly batch or release-check alert. Under [quest/README.md](/quest/README.md) (`0` holds failures found by a release check or Nightly batch in a release-check suite) and the 2026-12-28 maintainer placement precedent in rs-sweep-moq-net-failures.md, this locally discovered failure belongs in `quest/0.22.0/` so it runs immediately after `quest/0/` without blocking emergency `release` backports; promote this quest to `quest/0/` if a release check or Nightly alert fails on it.
 
 ### Failing symptom & scope
 
@@ -48,7 +48,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#14882](https://github.com/moq-dev/moq/issues/14882)
-
-## Related
-
-- [Fix moq-net rs sweep lost wakeups and history_after_live failures](/quest/0.22.0/rs-sweep-moq-net-failures.md) - same legacy `lite::publisher` wakeup area; already owned by open PR `#14877`

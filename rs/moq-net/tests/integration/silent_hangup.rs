@@ -347,7 +347,13 @@ impl HangUp {
 		if self.late.is_some() {
 			session.hold_unis();
 		}
-		(last..last + 7).for_each(&mut write);
+		write(last);
+		if last == 0 {
+			// The reader pauses in the first group to land, and a reset takes what it has yet to
+			// open. Both groups landing at one instant would leave that choice to the task order.
+			kio::clock::sleep(TRIP * 2).await;
+		}
+		(last + 1..last + 7).for_each(&mut write);
 		kio::clock::sleep(TRIP * 5).await;
 		if self.whole {
 			group

@@ -1425,7 +1425,7 @@ impl Consumer {
 
 	/// Ready once [`Self::written`] is past `past`: with `None`, once the track holds a group.
 	/// Stays pending on a track that closed without getting there.
-	pub(in super::super) fn poll_past(&self, past: Option<Position>, waiter: &kio::Waiter) -> Poll<()> {
+	pub(crate) fn poll_past(&self, past: Option<Position>, waiter: &kio::Waiter) -> Poll<()> {
 		self.with_backend(|state| {
 			let Some(state) = state else {
 				return Poll::Pending;

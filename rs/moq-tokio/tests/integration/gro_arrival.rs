@@ -45,7 +45,9 @@ struct Lagging {
 #[derive(Debug, Default)]
 struct Held {
 	datagrams: VecDeque<(Instant, Wall, RecvMeta, Vec<u8>)>,
-	sleep: Option<Pin<Box<Sleep>>>,
+	/// Until when the batch being waited for is held, kept across polls: a new timer each time
+	/// would look like progress nothing woke the reader for
+	sleep: Option<(Instant, Pin<Box<Sleep>>)>,
 }
 
 impl AsyncUdpSocket for Lagging {
@@ -69,7 +71,10 @@ impl AsyncUdpSocket for Lagging {
 		};
 		let read = arrived.saturating_add(*self.lag.lock().unwrap());
 		if kio::clock::now() < read {
-			let sleep = held.sleep.insert(Box::pin(kio::clock::sleep_until(read)));
+			if held.sleep.as_ref().is_none_or(|(until, _)| *until != read) {
+				held.sleep = Some((read, Box::pin(kio::clock::sleep_until(read))));
+			}
+			let (_, sleep) = held.sleep.as_mut().expect("set above");
 			if sleep.as_mut().poll(cx).is_pending() {
 				return Poll::Pending;
 			}

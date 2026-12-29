@@ -777,6 +777,9 @@ enum FeedStart {
 		/// Whether the subscription asked under a max age, so its publisher may still hold the
 		/// groups below the start that it left out as stale.
 		limited: bool,
+		/// The first group the subscription asked for, 0 for one from the oldest: it says nothing of
+		/// the ones below, whatever its max age.
+		asked: u64,
 	},
 }
 

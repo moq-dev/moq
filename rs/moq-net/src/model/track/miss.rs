@@ -3355,7 +3355,8 @@ impl TrackState {
 	///
 	/// A feed whose end is known re-offers nothing, so only a fill can bring what an earlier
 	/// live join left out. A reader asking for unlimited history there needs no budget to judge
-	/// it by, while a finite one stays behind the start.
+	/// it by, while a finite one stays behind the start. A feed asked for without a max age left
+	/// nothing out from the first group it asked for, so there only the groups below that are asked.
 	pub(super) fn unasked(&self, keys: ops::Range<u64>, named: Option<u64>, asked: &Budget) -> RangeSet<u64> {
 		let mut unasked = RangeSet::new();
 		let upstream = &self.data.upstream;
@@ -3368,16 +3369,26 @@ impl TrackState {
 		if below.is_empty() || fillable {
 			return unasked;
 		}
-		let left_out = matches!(
-			upstream.start,
-			super::FeedStart::Declared(_) | super::FeedStart::Resolved { limited: true, .. }
-		);
+		// An unlimited feed brought every group from where it was asked, but says nothing of the
+		// ones below.
+		let left_out = match upstream.start {
+			super::FeedStart::Declared(start)
+			| super::FeedStart::Resolved {
+				start, limited: true, ..
+			} => start,
+			super::FeedStart::Resolved { start, asked, .. } => asked.min(start),
+			super::FeedStart::Unknown | super::FeedStart::Pending(_) => 0,
+		};
+		let left_out = left_out.clamp(below.start, below.end);
 		// With nothing unlimited asked, no run needs a look of its own.
-		if self.final_key().is_none() || !left_out || asked.widest() != Duration::MAX {
+		if self.final_key().is_none() || left_out == below.start || asked.widest() != Duration::MAX {
 			unasked.insert(below);
 			return unasked;
 		}
-		for (run, budget) in asked.runs(below) {
+		if left_out < below.end {
+			unasked.insert(left_out..below.end);
+		}
+		for (run, budget) in asked.runs(below.start..left_out) {
 			if budget != Duration::MAX {
 				unasked.insert(run);
 			}

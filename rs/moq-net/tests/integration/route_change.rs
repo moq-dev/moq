@@ -896,6 +896,12 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 					pair.client_transport.set_latency(Duration::from_secs(3600));
 				}
 			}
+			if (key, frame) == (E_NOTICES + 1, 0) {
+				// Once this frame has set the live edge, which ages what `O` still holds: released
+				// as it is written, the task order would pick whether `O` serves a group first.
+				kio::clock::sleep(STEP / 2).await;
+				p_o.server_transport.release_unis_by_priority();
+			}
 			kio::clock::sleep(STEP).await;
 		}
 		group.finish().unwrap();
@@ -911,8 +917,6 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 			p_o.server_transport.hold_unis();
 			m1_e.server.abort(Error::Stream(moq_net::StreamError::Cancel));
 			m1_e.client.abort(Error::Stream(moq_net::StreamError::Cancel));
-			kio::clock::sleep(STEP).await;
-			p_o.server_transport.release_unis_by_priority();
 		}
 		while let Ok((group, frame)) = rx.try_recv() {
 			let (_, payload) = frame.unwrap_or_else(|err| panic!("group {group} failed: {err}"));

@@ -12,7 +12,7 @@ Imported 2026-12-28 from [#14903](https://github.com/moq-dev/moq/issues/14903) (
 
 ### Milestone placement (`0.22.0` rather than `0`)
 
-Follows the 2026-12-28 `#14712` local-discovery precedent recorded in [rs-sweep-moq-net-failures.md](/quest/0.22.0/rs-sweep-moq-net-failures.md): keeps Weekly release `just rs sweep` green on `main` without blocking `quest/0/` emergency cuts or churning open PR `#14877`. Promote to `quest/0/` per [quest/README.md](/quest/README.md) if a release check or Weekly release alert fails on it.
+Follows the 2026-12-28 `#14712` local-discovery precedent recorded in rs-sweep-moq-net-failures.md: keeps Weekly release `just rs sweep` green on `main` without blocking `quest/0/` emergency cuts or churning open PR `#14877`. Promote to `quest/0/` per [quest/README.md](/quest/README.md) if a release check or Weekly release alert fails on it.
 
 ### Context & verified locations
 
@@ -47,4 +47,3 @@ Public API: none. Wire: none.
 - [#14903](https://github.com/moq-dev/moq/issues/14903) - parent issue (`sweep-silent-hangup-group-reset-order.md` owns `## Closes`)
 - [Fix silent_hangup group reset vs track finish task-order race](/quest/0.22.0/sweep-silent-hangup-group-reset-order.md) - sibling failure split from `#14903`
 - [Fix moq-lite-06 live join partial group before jump](/quest/0.22.0/sweep-lite06-live-join-partial-group.md) - sibling failure split from `#14903`
-- [Fix moq-net rs sweep lost wakeups and history_after_live failures](/quest/0.22.0/rs-sweep-moq-net-failures.md) - sibling `rs sweep` epic (`#14712`, open PR `#14877`)

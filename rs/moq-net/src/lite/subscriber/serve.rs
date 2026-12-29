@@ -1730,7 +1730,7 @@ impl ServeLoop {
 							active.requested.unwrap_or(0)..served,
 							&track::Hole::stale(budget).capped(active.stale_cap),
 						),
-						(true, Some(served), None) => self.serving.start_resolved(served),
+						(true, Some(served), None) => self.serving.start_unlimited(served, active.requested),
 						_ => self.serving.start_at(served),
 					};
 				}

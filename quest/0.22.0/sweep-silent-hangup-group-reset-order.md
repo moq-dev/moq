@@ -14,7 +14,7 @@ Decided 2026-12-28 (maintainer, `/quest-import` of [#14903](https://github.com/m
 
 ### Milestone placement (`0.22.0` rather than `0`)
 
-Follows the 2026-12-28 `#14712` local-discovery precedent recorded in [rs-sweep-moq-net-failures.md](/quest/0.22.0/rs-sweep-moq-net-failures.md): keeps Weekly release `just rs sweep` green on `main` without blocking `quest/0/` emergency release cuts or churning open PR `#14877`. Promote to `quest/0/` per [quest/README.md](/quest/README.md) if a release check or Weekly release alert fails on it.
+Follows the 2026-12-28 `#14712` local-discovery precedent recorded in rs-sweep-moq-net-failures.md: keeps Weekly release `just rs sweep` green on `main` without blocking `quest/0/` emergency release cuts or churning open PR `#14877`. Promote to `quest/0/` per [quest/README.md](/quest/README.md) if a release check or Weekly release alert fails on it.
 
 ### Context & verified locations
 
@@ -47,6 +47,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix moq-net rs sweep lost wakeups and history_after_live failures](/quest/0.22.0/rs-sweep-moq-net-failures.md) - sibling `rs sweep` epic (`#14712`, open PR `#14877`)
 - [Fix moq-lite-06 live join partial group before jump](/quest/0.22.0/sweep-lite06-live-join-partial-group.md) - sibling failure split from `#14903`
 - [Fix route_change outage tail delivering group past 4 s budget](/quest/0.22.0/sweep-route-change-outage-tail-budget.md) - sibling failure split from `#14903`

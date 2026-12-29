@@ -860,9 +860,10 @@ impl TrackState {
 		let owed = received || self.fills_fetches();
 		let answered = matches!(self.data.upstream.edge, EdgeSource::Answer { .. });
 		let mut from = match self.data.upstream.start {
-			FeedStart::Declared(start) | FeedStart::Resolved { start, limited: false } if received && !answered => {
-				placed.max(start)
-			}
+			FeedStart::Declared(start)
+			| FeedStart::Resolved {
+				start, limited: false, ..
+			} if received && !answered => placed.max(start),
 			_ => placed,
 		};
 		for (&key, _) in self.walked(from..) {

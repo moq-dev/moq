@@ -374,6 +374,69 @@ fn received_objects_outdate_the_report_after_eviction() {
 	}
 }
 
+/// A moq-lite upstream reports a group's frames before they reach a copy that already opened the
+/// group. A SUBSCRIBE_OK snapshotted in between would call the track empty, so it waits for the
+/// first object, or for the group to end or be passed. A group the upstream never reported holds
+/// up nothing, nor does one this copy has yet to open.
+#[kio::test]
+async fn a_reported_group_is_waited_for_its_first_object() {
+	#[derive(Clone, Copy, Debug)]
+	enum Settled {
+		Object,
+		Finished,
+		Aborted,
+		Passed,
+	}
+	let waiter = kio::Waiter::noop();
+	for settled in [Settled::Object, Settled::Finished, Settled::Aborted, Settled::Passed] {
+		let track = track::Producer::new(
+			std::sync::Arc::new(crate::broadcast::Info::default()),
+			"video",
+			crate::track::Info::timed(),
+		);
+		let cache = track.consume();
+		let write = |group: &mut group::Producer| {
+			let time = crate::Timestamp::from_millis(9).unwrap();
+			group.write_frame(Frame::new(time, b"frame".as_slice())).unwrap();
+		};
+		track.report_largest(track::Position { group: 5, frame: 4 }, false);
+		assert!(
+			poll_first_object(&cache, &waiter).is_ready(),
+			"{settled:?}: not held yet"
+		);
+		let mut group = track.create_empty(group::Info { start: 5 }).unwrap();
+		assert_eq!(live_edge(&cache).largest, None);
+
+		assert!(poll_first_object(&cache, &waiter).is_pending(), "{settled:?}");
+		let settle = async {
+			kio::clock::sleep(std::time::Duration::from_millis(1)).await;
+			let mut newer = None;
+			match settled {
+				Settled::Object => write(&mut group),
+				Settled::Finished => drop(group.finish().unwrap()),
+				Settled::Aborted => group.handle().abort(Error::Stream(StreamError::Evicted)).unwrap(),
+				Settled::Passed => write(newer.insert(track.create_empty(group::Info { start: 9 }).unwrap())),
+			}
+			newer
+		};
+		let settling = kio::wait(|waiter| poll_first_object(&cache, waiter));
+		let settling = kio::clock::timeout(std::time::Duration::from_millis(10), settling);
+		let (woken, _newer) = futures_util::future::join(settling, settle).await;
+		assert!(woken.is_ok(), "{settled:?} wakes it");
+	}
+
+	let track = track::Producer::new(
+		std::sync::Arc::new(crate::broadcast::Info::default()),
+		"video",
+		crate::track::Info::timed(),
+	);
+	let _open = track.create_empty(group::Info { start: 5 }).unwrap();
+	assert!(
+		poll_first_object(&track.consume(), &waiter).is_ready(),
+		"nothing reported"
+	);
+}
+
 /// A relay holding groups of a requested track stages them before committing, so the
 /// Largest Location that SUBSCRIBE_OK snapshots as soon as the subscribe resolves always
 /// names the replayed group (#5862). Raced on real threads, many times.

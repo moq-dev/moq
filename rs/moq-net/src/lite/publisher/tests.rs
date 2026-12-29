@@ -1064,6 +1064,42 @@ async fn a_waiting_subscribe_sends_the_datagrams_written_since_its_track_info() 
 	}
 }
 
+/// Lite-05/06: a SUBSCRIBE waiting on a stream track nobody answers, with nothing to answer its
+/// datagram track either, is served once a handler for datagram tracks attaches or the track is
+/// published. That alone wakes it, on the origin's front it is read through.
+#[kio::test]
+async fn a_waiting_subscribe_hears_a_datagram_track_that_comes_later() {
+	for version in [Version::Lite05, Version::Lite06] {
+		for handler in [false, true] {
+			let (room, tracks) = LegacyRoom::new(version, |room| room.requests());
+			let mut subscribe = room.subscribe(0).await;
+			let serve = kio::clock::timeout(
+				Duration::from_millis(10),
+				kio::wait(|waiter| subscribe.poll(waiter).map(|_| ())),
+			);
+			let answer = async {
+				kio::clock::sleep(Duration::from_millis(1)).await;
+				let mut datagrams = match handler {
+					true => {
+						let request = tracks.datagrams().requested().await.unwrap();
+						request.accept(datagram::Info::default())
+					}
+					false => events(room.broadcast.broadcast()),
+				};
+				kio::clock::sleep(Duration::from_millis(1)).await;
+				write_datagram(&mut datagrams, "late");
+				datagrams
+			};
+			let (served, _datagrams) = futures_util::future::join(serve, answer).await;
+			assert!(
+				served.is_err(),
+				"{version:?}, handler {handler}: the subscription is live"
+			);
+			room.assert_sent("late");
+		}
+	}
+}
+
 /// Lite-05/06: with two TRACKs of one name open, a SUBSCRIBE reads from the older answer,
 /// so a datagram written between the two still reaches the SUBSCRIBE of the first. A hold reads
 /// the datagram track that answered its TRACK, though: once that is replaced, a SUBSCRIBE reads

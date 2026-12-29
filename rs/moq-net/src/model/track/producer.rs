@@ -938,9 +938,16 @@ impl Producer {
 	/// update can cross the response, so that budget is unknown: every older group stays
 	/// fillable, and a fill that finds none ends empty.
 	pub(crate) fn start_resolved(&mut self, key: u64) -> Result<()> {
+		self.start_unlimited(key, None)
+	}
+
+	/// [`Self::start_resolved`] a start asked under no max age, from group `asked`, or from the
+	/// oldest for `None`: the publisher left nothing out from there on.
+	pub(crate) fn start_unlimited(&mut self, key: u64, asked: Option<u64>) -> Result<()> {
 		self.modify()?.set_start(FeedStart::Resolved {
 			start: key,
 			limited: false,
+			asked: asked.unwrap_or(0),
 		});
 		Ok(())
 	}
@@ -953,6 +960,7 @@ impl Producer {
 		state.set_start(FeedStart::Resolved {
 			start: key,
 			limited: true,
+			asked: stale.start,
 		});
 		if !stale.is_empty() {
 			// A stale verdict ends no copy still arriving.

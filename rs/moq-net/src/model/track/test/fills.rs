@@ -199,6 +199,27 @@ fn an_unlimited_reader_fills_below_an_ended_feeds_start() {
 	}
 }
 
+/// A feed asked for without a max age, but only from group `asked`, left nothing out from there on
+/// and says nothing of the groups below: once it ends, an unlimited reader asks a fill for those
+/// alone, rather than calling them absent.
+#[test]
+fn an_unlimited_reader_fills_below_where_an_unlimited_feed_was_asked() {
+	for (asked, start, fill) in [(None, 3, None), (Some(2), 3, Some((0, 2))), (Some(3), 3, Some((0, 3)))] {
+		let case = format!("asked {asked:?}");
+		let mut producer = received_producer(Info::timed());
+		producer.fills_from_start();
+		let requests = producer.requests();
+		producer.start_unlimited(start, asked).unwrap();
+		write_group(&producer, start);
+		let mut reader = producer.subscribe(Subscription::default().with_ranges([Range::ALL]));
+		assert_eq!(drain_groups(&mut reader), [start], "{case}");
+		assert_eq!(asked_fill(&requests), None, "{case}: the feed runs");
+		producer.finish_at(Position::group(start + 1)).unwrap();
+		assert!(drain_groups(&mut reader).is_empty(), "{case}");
+		assert_eq!(asked_fill(&requests), fill, "{case}");
+	}
+}
+
 /// A finite reader's budget still cannot be judged below an ended feed's start on a wire whose
 /// fills cannot carry it, so it asks nothing there, alone or beside an unlimited range that asks
 /// its own groups.

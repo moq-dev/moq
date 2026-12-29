@@ -927,13 +927,14 @@ function forget(sink: TrackState, group: GroupConsumer): boolean {
 
 /**
  * Whether a read of `ranges` lies wholly below `edge`, where a track was cut: every range is empty,
- * or starts at a time or the oldest group and ends below it, so the read wants nothing a live feed
- * would bring. Mirrors the Rust `Subscription::below`.
+ * or ends below it and is no live join, unless one `placed` at its group already, so the read wants
+ * nothing a live feed would bring. Mirrors the Rust `Subscription::below`.
  */
-function below(ranges: readonly Range[], edge: bigint): boolean {
-	return ranges.every((range) => {
+function below(ranges: readonly Range[], placed: ReadonlyMap<number, bigint> | undefined, edge: bigint): boolean {
+	return ranges.every((range, index) => {
 		if (typeof range.start === "bigint" && range.end !== undefined && range.end < range.start) return true;
-		return typeof range.start !== "object" && range.end !== undefined && range.end < edge;
+		const joins = typeof range.start === "object" && !placed?.has(index);
+		return !joins && range.end !== undefined && range.end < edge;
 	});
 }
 
@@ -5365,13 +5366,16 @@ export class Producer {
 		const start = this.#fillFloor(named);
 		if (start === undefined) return [];
 		const { starts, served } = this.#wire ?? {};
-		// A start resolved for an unlimited subscription left nothing out, and a pending one is unknown.
+		// A start resolved for an unlimited subscription left nothing out from the group it asked for, but
+		// says nothing of the ones below. A pending one is unknown.
 		const everything = starts?.fillsFromStart && starts.resolvesStart && served?.limited === false;
+		const leftOut = everything ? min(served.requested ?? 0n, start) : start;
 		// With nothing unlimited asked, no run needs a look of its own.
 		const finite = asked.widest() < NO_MAX_DELAY;
-		if (this.#state.end.peek() === undefined || everything || finite || this.#vouchedFeed() === "pending")
+		if (this.#state.end.peek() === undefined || leftOut === 0n || finite || this.#vouchedFeed() === "pending")
 			return [{ start: 0n, end: start }];
-		return asked.runs(0n, start).flatMap(([run, budget]) => (budget < NO_MAX_DELAY ? [run] : []));
+		const below = asked.runs(0n, leftOut).flatMap(([run, budget]) => (budget < NO_MAX_DELAY ? [run] : []));
+		return leftOut < start ? [...below, { start: leftOut, end: start }] : below;
 	}
 
 	// A copy whose wire names every start owes its tail until its session settles it: that
@@ -5786,7 +5790,7 @@ export class Producer {
 					(history || (own ? holds(read.key) : this.#restores(read.key) && !this.#lapsed(read.key)))
 				);
 			case "subscribe": {
-				const under = this.#edge !== undefined && below(read.ranges, this.#edge);
+				const under = this.#edge !== undefined && below(read.ranges, read.placed, this.#edge);
 				if (own) return under || (!handled && (history || this.#delivers(read.ranges, read.placed)));
 				return under && this.#holdsRead(read.ranges, read.placed, (key) => !this.#lapsed(key));
 			}
@@ -5853,7 +5857,7 @@ export class Producer {
 		if (!error) return undefined;
 		const read = sink.update.peek();
 		const ranges = read?.ranges ?? [];
-		return below(ranges, this.#edge ?? 0n) && (!this.#copy || this.#holdsRead(ranges, read?.placed))
+		return below(ranges, read?.placed, this.#edge ?? 0n) && (!this.#copy || this.#holdsRead(ranges, read?.placed))
 			? undefined
 			: error;
 	}
@@ -8925,11 +8929,12 @@ export class Subscriber {
 		const cut = producer && hooks.trackCut(producer);
 		if (!cut) return undefined;
 		const end = this.#cursor.peek().end;
+		const read = this.#state.update.peek();
 		if (
 			cut.error === undefined ||
 			this.#fetch !== undefined ||
 			(end !== undefined && end <= cut.edge) ||
-			below(this.#state.update.peek()?.ranges ?? [], cut.edge)
+			below(read?.ranges ?? [], read?.placed, cut.edge)
 		)
 			return this.#done();
 		return { kind: "error", error: cut.error };

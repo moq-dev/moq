@@ -6,7 +6,7 @@ use moq_net::frame::Frame;
 
 use std::time::Duration;
 
-use moq_net::{Timestamp, Version, origin, track};
+use moq_net::{Timestamp, Version, broadcast, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -30,6 +30,17 @@ async fn upstream(version: Version, publisher: &origin::Producer, subscriber: &o
 	options.client_publish = Some(publisher.consume().with_hidden(true));
 	options.server_subscribe = Some(subscriber.clone());
 	connect_mock(options).await
+}
+
+/// The `stats` broadcast once its announcement reached `origin`, which the setup handshakes of the
+/// sessions it crosses can finish before.
+async fn available(origin: &origin::Producer) -> broadcast::Consumer {
+	let mut following = origin.consume().follow("stats", None).unwrap();
+	kio::clock::timeout(TIMEOUT, following.available())
+		.await
+		.unwrap()
+		.unwrap()
+		.expect("stats announced")
 }
 
 #[kio::test]
@@ -64,13 +75,7 @@ async fn an_open_group_past_the_ceiling_reaches_an_oldest_reader() {
 	// The relays join only now.
 	let _upstream = upstream(version, &publisher, &relay).await;
 	let _downstream = upstream(version, &relay, &reader).await;
-	// The two setup handshakes can finish before the announcement crosses both hops.
-	let mut following = reader.consume().follow("stats", None).unwrap();
-	let consumer = kio::clock::timeout(TIMEOUT, following.available())
-		.await
-		.unwrap()
-		.unwrap()
-		.expect("stats announced");
+	let consumer = available(&reader).await;
 	let subscription = track::Subscription::default().with_ranges([track::Range::from(track::Start::Oldest)]);
 	let mut subscriber = kio::clock::timeout(TIMEOUT, consumer.track("bucket").unwrap().subscribe(subscription))
 		.await
@@ -112,7 +117,7 @@ async fn an_expired_fetch_stays_old_across_relays() {
 	let _upstream = upstream(version, &publisher, &relay).await;
 	let _downstream = upstream(version, &relay, &reader).await;
 	for (hop, origin) in [("relay", &relay), ("reader", &reader)] {
-		let remote = origin.consume().request("stats", None).await.unwrap();
+		let remote = available(origin).await;
 		let result = remote
 			.track("bucket")
 			.unwrap()
@@ -144,7 +149,7 @@ async fn an_expired_fetch_stays_old_across_warm_relays() {
 	let _open = producer.append_group(at(0)).unwrap();
 	let _upstream = upstream(version, &publisher, &relay).await;
 	let _downstream = upstream(version, &relay, &reader).await;
-	let remote = reader.consume().request("stats", None).await.unwrap();
+	let remote = available(&reader).await;
 	let mut live = remote.track("bucket").unwrap().subscribe(None).await.unwrap();
 	let mut group = live.recv_group().await.unwrap().unwrap();
 	assert_eq!(group.start, 0);
@@ -153,7 +158,7 @@ async fn an_expired_fetch_stays_old_across_warm_relays() {
 	assert_eq!(live.recv_group().await.unwrap().unwrap().start, 1);
 	assert!(group.read_frame().await.is_err());
 	for (hop, origin) in [("relay", &relay), ("reader", &reader)] {
-		let remote = origin.consume().request("stats", None).await.unwrap();
+		let remote = available(origin).await;
 		let result = remote
 			.track("bucket")
 			.unwrap()
