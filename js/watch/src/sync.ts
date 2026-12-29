@@ -73,7 +73,8 @@ export const DELAY_MAX = Container.DELAY_MAX;
 
 // How long a track's arrivals must all trail its anchor before the anchor follows them later: the
 // estimator's window, so the clock and the target measure lateness against the same fastest frame.
-const FOLLOW = 2000;
+/** @internal */
+export const FOLLOW = 2000;
 
 // Cover a cold join on a Bluetooth output, but don't spend tens of seconds easing a catalog jump.
 const MAX_EASE = Duration.millis(500);
@@ -278,6 +279,9 @@ export type Part = {
 	anchor?: number;
 	// Keep the completed minimum in schedule coordinates so a reference handoff rebases it.
 	minimum: Signal<number | undefined>;
+	// Set once another rendition replaced the one that set the anchor: the anchor it left, and how much
+	// of the replacement's declared delay the target held when last read, both in milliseconds.
+	replaced?: { base?: number; held: number };
 	// The furthest playhead this track's own skips jumped to, restored when it takes the reference.
 	floor?: number;
 	// The window of arrivals that decides whether the anchor follows a lasting step later.
@@ -437,7 +441,8 @@ export class Clock {
 	}
 
 	// Move a track's anchor later once a whole window of its arrivals trailed it by more than half the
-	// network target, as after a lasting increase in path delay. In step with a group,
+	// network target, as after a lasting increase in path delay. A replacement that trails the anchor by
+	// its declared delay is no step. In step with a group,
 	// the delay also holds the gap to the slowest member, which would hide a step up to half of it.
 	// Reports whether the anchor moved.
 	follow(part: Part, at: number, ref: number): boolean {
@@ -457,11 +462,10 @@ export class Clock {
 		// After bootstrap, require two full windows for a rise but follow faster arrivals immediately.
 		part.window = { start: at, least: ref, last: window.least };
 		part.minimum.set(Math.min(window.last ?? window.least, window.least));
-		if (part.anchor === undefined || window.least - part.anchor <= this.#network.asMillis() / 2) {
-			return false;
-		}
-		part.anchor = window.least;
-		part.mark = window.least;
+		const least = window.least - this.#held(part, this.out.delay.peek());
+		if (part.anchor === undefined || least - part.anchor <= this.#network.asMillis() / 2) return false;
+		part.anchor = least;
+		part.mark = least;
 		return true;
 	}
 
@@ -555,6 +559,59 @@ export class Clock {
 		return late;
 	}
 
+	// Another rendition replaced the track's. One whose whole window of arrivals was too late to play,
+	// `least` the earliest reference among them, takes the step `follow` would find in its own.
+	replace(part: Part, least?: number): void {
+		part.replaced = { base: part.anchor, held: 0 };
+		const held = this.#held(part, this.out.delay.peek());
+		part.replaced.held = held;
+		const current = this.out.reference.peek();
+		if (least === undefined || part.anchor === undefined || current === undefined) return;
+		part.window = undefined;
+		part.minimum.set(least);
+		part.anchor = Math.max(part.anchor, least - held);
+		part.mark = part.anchor;
+		if (this.owner === part) this.handoff(current);
+		this.settle();
+	}
+
+	// Whether the clock could wait for a replacement of `part` whose earliest reference is `least`:
+	// alone it moves the reference, but past the other tracks only the delay does, up to what `mode` bounds.
+	reaches(part: Part, least: number, mode: Delay): boolean {
+		let most = mode === "instant" ? Duration.ZERO : DELAY_MAX;
+		if (Duration.is(mode)) most = mode;
+		else if (typeof mode === "object") most = mode.max ?? DELAY_MAX;
+		return this.parts
+			.peek()
+			.every((other) => other === part || other.anchor === undefined || least - other.anchor <= most.asMillis());
+	}
+
+	// How much of a replacement's declared delay a resolved `delay` holds, in milliseconds. Moving the
+	// anchor for that part too would hold it twice, while a fixed or capped delay may hold none.
+	#held(part: Part, delay: Duration): number {
+		const target = part.replaced ? part.props.target.peek() : undefined;
+		if (!target) return 0;
+		const { extra, output = Duration.ZERO } = targetParts(target);
+		return extra.saturatingSub(output).min(delay.saturatingSub(this.#network).saturatingSub(output)).asMillis();
+	}
+
+	// The catalog may declare only later what a replacement's anchor already moved for. The delay now
+	// holds that, so give it back, leaving the playhead where it is.
+	#declare(delay: Duration): void {
+		const part = this.owner;
+		const reference = this.out.reference.peek();
+		if (!part?.replaced || part.anchor === undefined || reference === undefined) return;
+		const { base = part.anchor, held: before } = part.replaced;
+		const held = this.#held(part, delay);
+		part.replaced.held = held;
+		const rise = delay.saturatingSub(this.out.delay.peek()).asMillis();
+		const twice = Math.min(part.anchor - base, held - before, rise);
+		if (twice <= 0) return;
+		part.anchor -= twice;
+		part.mark = part.anchor;
+		this.out.reference.set(reference - twice);
+	}
+
 	// The track with the earliest anchor, which holds the reference.
 	earliest(): Part | undefined {
 		let earliest: Part | undefined;
@@ -603,6 +660,7 @@ export class Clock {
 		part.anchor = undefined;
 		part.zero = undefined;
 		part.floor = undefined;
+		part.replaced = undefined;
 		part.window = undefined;
 		part.minimum.set(undefined);
 		part.evidence = undefined;
@@ -690,6 +748,7 @@ export class Clock {
 			part.anchor = undefined;
 			part.zero = undefined;
 			part.floor = undefined;
+			part.replaced = undefined;
 			part.window = undefined;
 			part.minimum.set(undefined);
 			part.evidence = undefined;
@@ -762,6 +821,7 @@ export class Clock {
 		const deviceRise = output.saturatingSub(this.#output).asMillis();
 		this.#network = network;
 		this.#output = output;
+		this.#declare(delay);
 		const reference = this.out.reference.peek();
 		// A reference handed to a later track moves the playhead back as the delay it no longer needs
 		// moves it forward, so only the rest of the fall is left to ease.
@@ -967,6 +1027,19 @@ export class Track {
 	/** Fold a received frame into the clock and report whether it arrived too late for its turn. */
 	received(timestamp: Duration, arrival: Instant = now()): boolean {
 		return this.#clock.received(this.#part, timestamp, arrival);
+	}
+
+	/**
+	 * Carry on with another rendition on the same timeline. `least` is the earliest reference among its
+	 * arrivals, in milliseconds, when a whole {@link FOLLOW} window of them came too late to play.
+	 */
+	replace(least?: number): void {
+		this.#clock.replace(this.#part, least);
+	}
+
+	/** Whether the clock could wait, under `policy`, for a replacement whose earliest reference is `least` milliseconds. */
+	reaches(least: number, policy: Delay): boolean {
+		return this.#clock.reaches(this.#part, least, policy);
 	}
 
 	/**

@@ -599,6 +599,14 @@ its backlog span no whole window, so they never move it; a congestion that
 holds every frame past half the delay for a whole window is a step for as long
 as it lasts, and the first frame through after it moves the anchor back.
 
+Another rendition taking over a track, such as one trailing the rest by its
+declared `delay`, is not a step: the target already holds that delay, and moving
+the anchor for it too would hold it twice. Only what the replacement trails past
+its declared delay counts. One whose arrivals are all too late to play for a
+whole window takes that step as it takes over, since it would otherwise never
+play. A fixed or capped delay that can't reach it past the other tracks keeps
+the outgoing rendition instead.
+
 A move is lag like any other: audio slows down within its stretch threshold or
 pads past it, and video holds a frame. No latency is added to absorb a step
 before it is evidence, so the frames between the step and the move are late.

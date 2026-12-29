@@ -48,7 +48,7 @@ Public API: none (spike). Wire: none.
 ## Related
 
 - [Redesign moq-net and moq-lite-08 in native Rattle for 0.23](/quest/0.23/moq-net-redesign/README.md) - establishes the `mir2rs` + `snek js` WasmGC pipeline and `rattle/` conventions this spike reuses
-- [Verify and fix live delayed audio rendition switching across watch and HLS](/quest/0.22.0/delayed-audio-rendition-switching.md) - stays independent; concrete cross-codebase parity pain point this spike aims to unify
+- [Verify and fix live delayed audio rendition switching across watch and HLS](https://github.com/moq-dev/moq/pull/14891) - stays independent; concrete cross-codebase parity pain point this spike aims to unify
 - [Share one playback AudioContext, mixer AudioWorklet, and lock-free audio ring](/quest/0.23.x/browser-shared-audio-mixer.md) - complementary browser audio I/O fast path below the playout policy core
 - [Redesign HLS shared catalog history and decoupled TS recording export](/quest/0.23.x/hls-history-and-ts-recording.md) - separate recording pacer decoupling from `moq-mux/src/jitter.rs`
 

@@ -986,6 +986,7 @@ mod tests {
 	mod cold_master;
 	mod cold_media;
 	mod continuity;
+	mod delayed_audio;
 	mod delta;
 	mod grace;
 	mod open_segment;

@@ -23,6 +23,8 @@ const GOP: u64 = 10;
 
 use super::fakes::Fakes;
 
+mod delayed;
+
 /// A broadcast at `room`, announced, with its catalog.
 fn publish(origin: &moq_net::origin::Producer) -> (moq_net::origin::Route, catalog::Producer) {
 	let route = origin.route("room", moq_net::origin::RouteOptions::hidden()).unwrap();

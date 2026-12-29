@@ -1,5 +1,5 @@
 import * as Browser from "@moq/browser";
-import { Duration, type Wall } from "@moq/clock";
+import { Duration, Instant, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
@@ -18,7 +18,7 @@ import {
 	subscribeDvr,
 	subscribeMedia,
 } from "../media.ts";
-import { DELAY_MAX, isAutoDelay, type Sync, type Track } from "../sync.ts";
+import { DELAY_MAX, FOLLOW, isAutoDelay, type Sync, type Track } from "../sync.ts";
 import { AudioBuffer, holeWait } from "./buffer.ts";
 import {
 	type DecoderConfig,
@@ -189,6 +189,9 @@ type Attempt = {
 	// Where the read started against its join, and the latest group it read.
 	place: Signal<Container.Place | undefined>;
 	reached?: bigint;
+	// While pending, when its first frame arrived, the latest, and the earliest reference among them, in
+	// milliseconds.
+	trail?: { since: number; latest: number; least: number };
 	refill?: Container.ConsumerProps["refill"];
 };
 
@@ -939,8 +942,9 @@ export class Decoder {
 		this.#active = undefined;
 	}
 
-	#activate(attempt: Attempt): void {
+	#activate(attempt: Attempt, least?: number): void {
 		const phase = this.#phase.peek();
+		if (this.#active) this.#track.replace(least);
 		this.#stopActive();
 		this.#active = attempt;
 		this.#pending.set(undefined);
@@ -1028,7 +1032,9 @@ export class Decoder {
 
 			// Classify ingress before decoder backpressure changes the delivery clock.
 			const timestamp = frame.timestamp;
-			const late = attempt.active.peek() && this.#track.received(timestamp, frame.arrival);
+			const active = attempt.active.peek();
+			const late = active && this.#track.received(timestamp, frame.arrival);
+			if (!active) trail(attempt, frame);
 
 			const duration = packetDuration(config.codec, frame);
 			if (duration !== undefined) {
@@ -1144,7 +1150,8 @@ export class Decoder {
 		// submitting the replacement, but never wait for media that hasn't arrived.
 		while (!attempt.active.peek() && this.sync.playing.peek() && !this.#finish.peek()) {
 			const tail = this.#decodeBuffered.peek().at(-1)?.end;
-			if (!tail || tail.ge(frame.timestamp)) break;
+			// A tail the clock left behind, as when the delay it needed fell with the switch, never lands.
+			if (!tail || tail.ge(frame.timestamp) || ring.stale(tail.asMicros())) break;
 			// Queued timestamps precede the decoder's pre-skip adjustment. A resampler
 			// can also retain a fraction of a frame for interpolation.
 			const through = tail.add(Duration.micros(this.#active?.terminal.delay ?? 0)).add(ADJACENT);
@@ -1404,7 +1411,12 @@ export class Decoder {
 		// A joining decoder can see history behind the playing ring. Use it only to
 		// prime the codec, never to truncate audio that's still due.
 		const end = timestamp + (frames / sample.sampleRate) * 1_000_000;
-		if (ring.stale(end) || (!attempt.active.peek() && ring.rendered(end))) return;
+		const stale = ring.stale(end);
+		if (!attempt.active.peek() && (stale || ring.rendered(end))) {
+			this.#overdue(attempt);
+			return;
+		}
+		if (stale) return;
 
 		// Firefox's Opus decoder sometimes outputs more channels than requested
 		// (e.g. 6 for stereo). Only the advertised planes carry source audio.
@@ -1467,6 +1479,17 @@ export class Decoder {
 		ring?.truncate(cut.asMicros());
 		if (takeover.end !== undefined) ring?.end(takeover.end);
 		this.#truncateDecodeBuffered(cut);
+	}
+
+	// A replacement that only ever arrives behind the playhead never lands a frame to take over with,
+	// as one trailing by more than its catalog says. Once a whole window of its arrivals has, move the
+	// clock back to where it plays, or keep the outgoing audio if its delay can't reach that far. A
+	// buffered playhead moves for no arrival.
+	#overdue(attempt: Attempt): void {
+		const { trail } = attempt;
+		if (!trail || trail.latest - trail.since < FOLLOW || attempt.refill) return;
+		if (!this.#track.reaches(trail.least, this.sync.policy.peek())) return;
+		this.#activate(attempt, trail.least);
 	}
 
 	// Hand over to a replacement that declared an end before any PCM. It may be muted, with nothing to
@@ -1562,6 +1585,14 @@ export class Decoder {
 		this.#signals.close();
 		this.#out.jitter.set(undefined);
 	}
+}
+
+// Fold a pending replacement's arrival into its trail.
+function trail(attempt: Attempt, { arrival, timestamp }: Container.ReceivedFrame): void {
+	const at = arrival.since(Instant.ZERO).asMillis();
+	const ref = at - timestamp.asMillis();
+	const { since, least } = attempt.trail ?? { since: at, least: ref };
+	attempt.trail = { since, latest: at, least: Math.min(least, ref) };
 }
 
 // How far before where it plays a join reads, so the codec converges first.
