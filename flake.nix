@@ -313,23 +313,25 @@
         };
         biome-cli = biome.package;
 
-        # Linters / formatters used by `just check` and `just fix`, which
-        # skip a module whose tools aren't on $PATH. CI sets CI_STRICT=1,
-        # which turns that skip into an error (see the tools map in
-        # sh/dispatch.sh), so this list plus rustDeps' nixfmt and that one have
-        # to stay in step.
-        lintDeps =
+        # Scoped Rust and JS checks share these linters. Workflow checks
+        # and Swift formatting need the full shell.
+        lintDeps = with pkgs; [
+          shellcheck
+          shfmt
+          taplo
+          rumdl
+          biome-cli
+          # The same version uv.lock pins.
+          ruff
+          nixfmt
+        ];
+
+        fullLintDeps =
           with pkgs;
-          [
-            shellcheck
-            shfmt
+          lintDeps
+          ++ [
             actionlint
             zizmor
-            taplo
-            rumdl
-            biome-cli
-            # Formats and lints every Python file; the same version uv.lock pins.
-            ruff
           ]
           # Apple's formatter, so `just swift check` checks formatting off macOS
           # too; the merge queue is what enforces it. cache.nixos.org stopped
@@ -873,12 +875,12 @@
           base = mkDevShell { };
           rs = mkDevShell {
             rust = true;
-            packages = rustDeps ++ gstreamerDeps ++ [ snek ];
+            packages = rustDeps ++ gstreamerDeps ++ lintDeps ++ [ snek ];
             env.IN_MOQ_NARROW_SHELL = "rs";
           };
           js = mkDevShell {
             browser = true;
-            packages = jsDeps ++ [ snek ];
+            packages = jsDeps ++ lintDeps ++ [ snek ];
             env.IN_MOQ_NARROW_SHELL = "js";
           };
           ffi = mkDevShell {
@@ -899,7 +901,7 @@
               ++ draftsDeps
               ++ infraDeps
               ++ packagingDeps
-              ++ lintDeps
+              ++ fullLintDeps
               ++ [ snek ]
               # Installer tests use dash.
               ++ [ pkgs.dash ]

@@ -85,6 +85,12 @@ fix_js() { run just js fix-changed "$js_list"; }
 test_js_test() { if cached; then task --only js-test; else run just js test-changed "$js_list"; fi; }
 check_dead_code() { run just js dead-code; }
 check_audio_quality() { run just test audio-quality --replays --enforce; }
-check_audio_properties() { run just test audio-properties; }
+check_audio_properties() {
+    if [[ ${IN_MOQ_NARROW_SHELL:-} == js ]]; then
+        run nix develop .#rs -c just test audio-properties
+    else
+        run just test audio-properties
+    fi
+}
 check_video_quality() { run python3 test/video-quality/analyze.test.py; }
 check_workers() { run just js workers; }

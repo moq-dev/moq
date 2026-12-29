@@ -27,7 +27,7 @@ jobs:
   build:
     name: CI
     outputs:
-      nvidia: ${{ steps.nvidia.outputs.affected }}
+      nvidia: ${{ steps.check.outputs.nvidia }}
     # GitHub's workflow restriction matches this called workflow, not its
     # caller, so it admits only this repository's merge groups and Kixel Queue's
     # main candidate itself: a caller run for any other event or repository gets
@@ -99,9 +99,6 @@ jobs:
           git clean -ffdx \
             -e node_modules -e /js/libav/dist -e .fallow -e .venv -e /kt/.gradle \
             -e /target
-          # Rustdoc bypasses mbx and rewrites shared trait.impl, type.impl,
-          # and search-index JS in place. Cancellation can leave them truncated.
-          rm -rf target/doc target/check-doc/doc
 
       # The group's or candidate's base: the diff `main`'s dispatcher selects
       # from, as the host gate passed its own BASE, and the JS API baseline on
@@ -129,9 +126,21 @@ jobs:
       - name: Rust cache
         uses: ./.github/actions/rust-cache
 
+      # Check and Gate are mutually exclusive. Rustdoc rewrites shared JS
+      # indexes in place, so discard both trees if the last build didn't finish.
+      - name: Prepare rustdoc cache
+        run: |
+          mkdir -p "$(readlink -m target)"
+          if [[ -e target/.rustdoc-incomplete ]]; then
+            rm -rf target/doc target/check-doc/doc
+          fi
+          touch target/.rustdoc-incomplete
+
       - name: Check
         id: check
         env:
+          # Use the dispatcher's diff and toolchain for the native queue.
+          CHECK_NVIDIA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' }}
           # The scoped API diff downloads FFI release assets.
           GH_TOKEN: ${{ github.token }}
         if: github.event_name != 'merge_group' || github.event.merge_group.base_ref != 'refs/heads/release'
@@ -142,14 +151,6 @@ jobs:
           rm -rf target/cargo-timings target/api-diff
           exec nix develop --command just ci "$BASE"
 
-      - name: NVIDIA test scope
-        id: nvidia
-        if: github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'
-        run: |
-          affected=$(nix develop --command just rs nvidia-affected "$BASE")
-          [[ "$affected" == true || "$affected" == false ]]
-          printf 'affected=%s\n' "$affected" >> "$GITHUB_OUTPUT"
-
       # A `release` group (a cut, a backport, or a release-plz PR) runs every
       # module: what lands there publishes, and a backport or release-plz PR
       # has no Nightly behind it to catch what a diff selection skips.
@@ -158,6 +159,10 @@ jobs:
         run: |
           rm -rf target/cargo-timings
           exec nix develop --command just gate
+
+      - name: Mark rustdoc cache complete
+        if: success()
+        run: rm -f target/.rustdoc-incomplete
 
       # `main` leaves these isolated shapes to Nightly's Features, which never
       # runs on a backport.

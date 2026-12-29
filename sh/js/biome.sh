@@ -44,7 +44,7 @@ fi
 ((${#files[@]})) || exit 0
 
 biome_command=(biome)
-if [[ -z ${IN_MOQ_DEV_SHELL:-} ]] || ! command -v biome >/dev/null; then
+if [[ -z ${IN_MOQ_DEV_SHELL:-} && -z ${IN_MOQ_NARROW_SHELL:-} ]] || ! command -v biome >/dev/null; then
     biome_command=(bun biome)
     uv run --no-project python sh/js/install.py frozen --no-scripts
 fi

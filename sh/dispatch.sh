@@ -259,6 +259,8 @@ for module in "${modules[@]}"; do
     done
     if ((${#absent[@]} == 0)); then
         selected+=("$module")
+    elif [[ "${IN_MOQ_NARROW_SHELL:-}" == js && "$module" == audio_properties ]]; then
+        selected+=("$module")
     elif [[ -n "${IN_MOQ_NARROW_SHELL:-}" && -z "${IN_MOQ_DEV_SHELL:-}" &&
         (-n "${scope[$module]}" || -v "only[$module]") ]]; then
         echo "error: narrow .$IN_MOQ_NARROW_SHELL dev shell is missing tools for $module: ${absent[*]}" >&2

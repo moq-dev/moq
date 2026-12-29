@@ -23,6 +23,7 @@ def dispatch_env(**overrides):
         "IN_MOQ_DEV_SHELL",
         "IN_MOQ_NARROW_SHELL",
         "ALLOW_HOST_TOOLCHAIN",
+        "CHECK_NVIDIA",
         "CHECK_JOBS",
         "CHECK_MODULES",
         "CHECK_FAIL_FAST",
