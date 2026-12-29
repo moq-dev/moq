@@ -56,10 +56,11 @@ def libav_source():
     return derivation
 
 
-def fingerprint():
+def fingerprint(scripts):
     digest = hashlib.sha256(subprocess.check_output(["bun", "--version"]))
     # Include the postinstall build inputs as well as dependency manifests.
-    digest.update(libav_source().encode())
+    if scripts:
+        digest.update(libav_source().encode())
     manifest = json.loads((ROOT / "package.json").read_text())
     manifests = {b"package.json"}
     for workspace in manifest["workspaces"]:
@@ -85,7 +86,15 @@ def fingerprint():
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("mode", choices=("frozen", "update"))
+parser.add_argument("--no-scripts", action="store_true", help="install dependencies without running package scripts")
 args = parser.parse_args()
+
+# Keep Bun's cache on the usual per-user cache filesystem so checkouts on
+# /scratch can hardlink packages instead of copying them across filesystems.
+os.environ.setdefault(
+    "BUN_INSTALL_CACHE_DIR",
+    os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "bun/install/cache"),
+)
 
 (ROOT / ".tmp").mkdir(exist_ok=True)
 with (ROOT / ".tmp/bun-install.lock").open("ab") as lock:
@@ -98,17 +107,22 @@ with (ROOT / ".tmp/bun-install.lock").open("ab") as lock:
         except BlockingIOError:
             print("waiting for another workspace dependency install", file=sys.stderr, flush=True)
             fcntl.flock(lock, fcntl.LOCK_EX)
-    current = fingerprint()
-    stamp = ROOT / "node_modules/.moq-install"
-    # Identical inputs reuse the tree while other invocations consume it.
-    # Dependency edits invalidate it; stop consumers before changing inputs.
-    if (
-        not stamp.exists()
-        or stamp.read_text() != current
-        or not (ROOT / "js/libav/dist/libav-opus-aac-af.mjs").exists()
+    deps = ROOT / "node_modules/.moq-install-no-scripts"
+    full = ROOT / "node_modules/.moq-install"
+    stamp = deps if args.no_scripts else full
+    reusable = (deps, full) if args.no_scripts else (full,)
+    if not any(path.exists() and path.read_text() == fingerprint(not args.no_scripts) for path in reusable) or (
+        not args.no_scripts and not (ROOT / "js/libav/dist/libav-opus-aac-af.mjs").exists()
     ):
-        stamp.unlink(missing_ok=True)
-        subprocess.run(
-            ["bun", "install", *(["--frozen-lockfile"] if args.mode == "frozen" else [])], cwd=ROOT, check=True
-        )
-        stamp.write_text(fingerprint())
+        # Both stamps describe the same tree. Invalidate both even if Bun fails midway.
+        deps.unlink(missing_ok=True)
+        full.unlink(missing_ok=True)
+        command = ["bun", "install"]
+        if args.mode == "frozen":
+            command.append("--frozen-lockfile")
+        if args.no_scripts:
+            command.append("--ignore-scripts")
+        subprocess.run(command, cwd=ROOT, check=True)
+        deps.write_text(fingerprint(False))
+        if not args.no_scripts:
+            full.write_text(fingerprint(True))

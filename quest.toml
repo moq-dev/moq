@@ -12,8 +12,8 @@
 # What every task runs through: the recipe menu, the supervisor that admits local suites, and the
 # quest wrapper it gates with.
 invalidate_all = ["justfile", "sh/local.sh", "sh/local.ts", "sh/quest.sh"]
-# The Nix the flake imports; flake.nix and flake.lock count already.
-shell = ["nix/"]
+# The flake imports Nix files and reads the Biome version and integrity hash; flake.nix and flake.lock count already.
+shell = ["nix/", "package.json", "bun.lock"]
 # After a disk miss, look the digest up on the host's configured cache server, else Kixel Quest,
 # without credentials. Only a host holding a write token shares its own passes.
 task_cache = "public"
@@ -255,7 +255,7 @@ paths = [
     "sh/js/biome.sh",
     "js/common/*.allow",
 ]
-inputs = ["**/bun.lock", "sh/js/install.py"]
+inputs = ["**/bun.lock", "sh/js/install.py", "flake.nix", "flake.lock", "nix/biome-cli.nix"]
 run = "just biome"
 
 [tests.markdown]

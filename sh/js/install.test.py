@@ -110,7 +110,9 @@ else:
             bun = root / "bin/bun"
             bun.write_text("""#!/bin/sh
 if [ "$1" = --version ]; then exec cat bun-version; fi
-echo install >> calls
+echo "$* $BUN_INSTALL_CACHE_DIR" >> calls
+mkdir -p node_modules
+case "$*" in *--ignore-scripts*) exit 0 ;; esac
 mkdir -p node_modules js/libav/dist
 touch js/libav/dist/libav-opus-aac-af.mjs
 """)
@@ -130,13 +132,26 @@ echo "/nix/store/$( (grep emscripten flake.lock; cat js/libav/package.nix) | cks
                 path = root / name
                 return len(path.read_text().splitlines()) if path.exists() else 0
 
-            def run():
+            def run(*options):
                 """Run install.py, returning how many installs and evaluations it caused."""
                 before = count("calls"), count("evals")
-                subprocess.run([sys.executable, "sh/js/install.py", "frozen"], cwd=root, env=env, check=True)
+                subprocess.run([sys.executable, "sh/js/install.py", "frozen", *options], cwd=root, env=env, check=True)
                 return count("calls") - before[0], count("evals") - before[1]
 
+            env.pop("BUN_INSTALL_CACHE_DIR", None)
+            env["XDG_CACHE_HOME"] = str(root / "cache")
+            self.assertEqual(run("--no-scripts"), (1, 0))
+            self.assertIn(f"--ignore-scripts {root}/cache/bun/install/cache", (root / "calls").read_text())
+            self.assertFalse((root / "js/libav/dist").exists())
+            self.assertEqual(run("--no-scripts"), (0, 0))
+            env["BUN_INSTALL_CACHE_DIR"] = "override"
             self.assertEqual(run(), (1, 1))
+            self.assertTrue((root / "calls").read_text().strip().endswith("override"))
+            self.assertEqual(run("--no-scripts"), (0, 0))
+            (root / "bun.lock").write_text("other")
+            self.assertEqual(run("--no-scripts"), (1, 0))
+            (root / "bun.lock").write_text("lock")
+            self.assertEqual(run(), (1, 0))
             self.assertEqual(run(), (0, 0))
 
             for name, text, expected in (

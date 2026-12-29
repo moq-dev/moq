@@ -13,9 +13,9 @@
 # fix runs it first, since Biome can fix sources that the package build
 # rejects, such as a type-only export. `just biome` also holds js/common/*.allow, the
 # shrinking lint lists, so editing one selects it without widening Biome's own run.
-module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|ya?ml)$|(^|/)\.gitignore$|^sh/js/biome\.sh$|^js/common/[^/]*\.allow$' \
+module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|ya?ml)$|(^|/)\.gitignore$|^sh/js/biome\.sh$|^js/common/[^/]*\.allow$|^flake\.(nix|lock)$|^nix/biome-cli\.nix$' \
     tools='bun uv' fix \
-    full='\.grit$|(^|/)(tsconfig[^/]*\.json|package\.json|bun\.lockb?|biome\.jsonc|\.gitignore)$|^sh/js/biome\.sh$'
+    full='\.grit$|(^|/)(tsconfig[^/]*\.json|package\.json|bun\.lockb?|biome\.jsonc|\.gitignore)$|^sh/js/biome\.sh$|^(flake\.(nix|lock)|nix/biome-cli\.nix)$'
 # The JS tests also read shared JSON vectors; sh/js/workspace.py
 # fails a check that reads a cross-tree input this pattern misses.
 # Root Nix inputs own the browser version every npm Playwright pin matches.

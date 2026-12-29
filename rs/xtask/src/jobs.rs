@@ -80,7 +80,6 @@ impl Pool {
 					if lines.is_empty() {
 						return Ok(());
 					}
-					run(Command::new("uv").args(["run", "--no-project", "python", "sh/js/install.py", "frozen"]))?;
 				}
 				for line in lines {
 					let mut words = line.split_whitespace();

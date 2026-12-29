@@ -137,12 +137,9 @@ api-diff *args:
 ci-select $BASE="":
     sh/dispatch.sh ci "$BASE" --query
 
-# Check every supported source file, or --files=LIST's. Always check the shrinking lists in js/common/*.allow.
+# Check every supported source file, or --files=LIST's. Script and allow-list edits also check both lint ratchets.
 biome *args:
-    uv run --no-project python sh/js/install.py frozen
-    bun js/common/no-double-cast.ts
-    bun js/common/no-polling-interval.ts
-    sh/js/biome.sh {{ args }}
+    sh/js/biome.sh --ratchets {{ args }}
 
 # Apply Biome's fixes; installs without a frozen lockfile, like the other fixers.
 biome-fix *args:

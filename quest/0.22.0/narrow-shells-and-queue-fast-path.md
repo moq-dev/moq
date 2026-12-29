@@ -33,5 +33,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Decouple biome and tooling checks from bun install and enable Bun cache hardlinking](/quest/0.22.0/decouple-biome-and-js-install.md) - packages `biome` in `lintDeps` so narrow shells run `just biome` without `node_modules`
 - [moq's release checks take about 20 minutes](/quest/0.24/release-checks-fast.md) - parallelizes and caches the slow release-gate suites

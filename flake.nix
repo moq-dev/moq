@@ -306,6 +306,13 @@
             gzip
           ];
 
+        # Use Bun's native CLI and integrity hash without installing the workspace.
+        biome = import ./nix/biome-cli.nix {
+          inherit pkgs system;
+          bunLock = builtins.readFile ./bun.lock;
+        };
+        biome-cli = biome.package;
+
         # Linters / formatters used by `just check` and `just fix`, which
         # skip a module whose tools aren't on $PATH. CI sets CI_STRICT=1,
         # which turns that skip into an error (see the tools map in
@@ -320,6 +327,7 @@
             zizmor
             taplo
             rumdl
+            biome-cli
             # Formats and lints every Python file; the same version uv.lock pins.
             ruff
           ]
@@ -915,6 +923,20 @@
         # Which compiler cache those runs get is a workflow concern
         # (`.github/actions/rust-cache`); nothing here configures it.
         checks = {
+          # A compatible lockfile-only upgrade must use the resolved package version even when
+          # package.json keeps its ^2.6.12 range.
+          biome-lock-version =
+            let
+              fixture = biome.resolve ''
+                "@biomejs/biome": ["@biomejs/biome@2.6.13", "", {}, "sha512-Zml4dHVyZS1iaW9tZQ=="],
+                "@biomejs/cli-linux-x64": ["@biomejs/cli-linux-x64@2.6.13", "", {}, "sha512-Zml4dHVyZS1jbGk="],
+                "@biomejs/cli-linux-arm64": ["@biomejs/cli-linux-arm64@2.6.13", "", {}, "sha512-Zml4dHVyZS1jbGk="],
+                "@biomejs/cli-darwin-arm64": ["@biomejs/cli-darwin-arm64@2.6.13", "", {}, "sha512-Zml4dHVyZS1jbGk="],
+              '';
+            in
+            assert fixture.version == "2.6.13";
+            assert fixture.hash == "sha512-Zml4dHVyZS1jbGk=";
+            pkgs.runCommand "biome-lock-version" { } "touch $out";
           # The per-crate source filter keeps what moq-video embeds.
           package-source-assets = pkgs.runCommand "package-source-assets" { } ''
             test -f "${overlayPkgs.moq-cli.src}/rs/moq-video/src/frame/nv12_resize.ptx"
