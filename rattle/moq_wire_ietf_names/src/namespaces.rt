@@ -1,0 +1,453 @@
+//! PUBLISH_NAMESPACE and SUBSCRIBE_NAMESPACE, of either side.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kixel_net::identity::wire::minted;
+use kixel_net::{Identity, Path};
+use kixel_route::{Attr, Broadcast, Change, Claim, Edit, Msg};
+use moq_wire_ietf_session::{Answer, Ask, Session, Transport};
+use moq_wire_ietf_wire::error::{request, session, stream};
+use moq_wire_ietf_wire::params::Params;
+use moq_wire_ietf_wire::token::Token;
+use moq_wire_ietf_wire::names;
+use moq_wire_ietf_wire::setup::Setup;
+use route_node::{Access, PeerId, RouteNode};
+
+/// The most namespaces that a peer may have the route table hold, and the most that our searches may find. No peer of ours has a
+/// hundredth of that.
+pub const MAX_NAMESPACES: usize = 1 << 16;
+
+/// A namespace that the peer has. It may say so twice, by publishing it and in answer to our search.
+#[derive(Drop)]
+struct Given {
+    identity: Identity,
+    holders: u64,
+}
+
+/// A SUBSCRIBE_NAMESPACE of ours.
+#[derive(Drop)]
+struct Search {
+    prefix: Path,
+    is_answered: bool,
+    /// What the peer said is there, and whether the route table was told. It isn't as long as we offer the peer the same.
+    found: BTreeMap<Path, bool>,
+}
+
+/// A SUBSCRIBE_NAMESPACE of the peer.
+#[derive(Drop)]
+struct Watch {
+    prefix: Path,
+    /// It wants to know of hidden namespaces too.
+    has_hidden: bool,
+}
+
+/// The namespaces of one session, whose peer has its place in the route table already. After each call to it, or once the
+/// table has news, [`pump`](Namespaces::pump) it.
+#[derive(Drop)]
+pub struct Namespaces {
+    peer: PeerId,
+    /// The credential for what we ask of the peer.
+    token: Option<Token>,
+    /// A peer that solicits is told only what it asks for.
+    is_solicited: bool,
+    /// moq-transport has no identity for a stream, so each namespace gets one here.
+    seed: u128,
+    minted: u64,
+    given: BTreeMap<Path, Given>,
+    /// The PUBLISH_NAMESPACEs of the peer.
+    published: BTreeMap<u64, Path>,
+    searches: BTreeMap<u64, Search>,
+    /// The claims that the peer may know of. It isn't told that a path has two.
+    ours: BTreeMap<Path, BTreeSet<Identity>>,
+    has_asked: bool,
+    /// Our PUBLISH_NAMESPACEs, which stay here even if the peer took none.
+    offers: BTreeMap<Path, u64>,
+    watches: BTreeMap<u64, Watch>,
+}
+
+/// What a session claims for its peer, who says nothing but that it has it.
+fn claim() -> Change {
+    Change::Live(Claim {
+        item: Attr { epoch: 0, above: 0 },
+        cost: 0,
+        priority: 0,
+        draining: false,
+        unavailable: false,
+        chain: Vec::new(),
+        marked: false,
+    })
+}
+
+impl Watch {
+    /// How the peer calls the namespace, if it asked for it.
+    fn suffix(&self, path: &Path) -> Option<Path> {
+        let suffix = path.strip_prefix(&self.prefix)?;
+        if suffix.is_hidden() && !self.has_hidden { None } else { Some(suffix) }
+    }
+}
+
+impl Namespaces {
+    /// `setup` is the peer's. `seed` has to be random, since no two sessions may name two streams the same.
+    pub fn new(peer: PeerId, setup: &Setup, token: Option<Token>, seed: u128) -> Namespaces {
+        Namespaces {
+            peer,
+            token,
+            is_solicited: setup.is_solicited,
+            seed,
+            minted: 0,
+            given: BTreeMap::new(),
+            published: BTreeMap::new(),
+            searches: BTreeMap::new(),
+            ours: BTreeMap::new(),
+            has_asked: false,
+            offers: BTreeMap::new(),
+            watches: BTreeMap::new(),
+        }
+    }
+
+    fn params(&self) -> Params {
+        Params { token: self.token.clone(), ..Params::default() }
+    }
+
+    // ---- What the peer has
+
+    /// Whether the peer may publish the namespace, as its scope is now.
+    pub fn may_publish(&self, namespace: &Path, routes: &RouteNode) -> bool
+        ensures { result ≡ true → (path : _) × specs.MayPublish routes.now self.now.peer path }
+    {
+        match self.absolute(namespace, routes) {
+            Some(path) => routes.allows(self.peer, Access::Publish, &path),
+            None => false,
+        }
+    }
+
+    /// What the node calls the namespace. `None` if it lies outside of what the peer's scope shows.
+    fn absolute(&self, namespace: &Path, routes: &RouteNode) -> Option<Path> {
+        let mount = routes.mount(routes.scope_of(self.peer, Access::Publish)?)?;
+        let path = mount.absolute(namespace)?;
+        if mount.shown(&path)? == *namespace { Some(path) } else { None }
+    }
+
+    /// The peer published a namespace.
+    pub fn publish<T: Transport>(
+        &mut self,
+        id: u64,
+        namespace: Path,
+        routes: &mut RouteNode,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        if !self.may_publish(&namespace, routes) {
+            return session.refuse(id, request::UNAUTHORIZED, out);
+        }
+        // It may come before anything was asked of the peer, and the table takes nothing until then.
+        self.pump(routes, session, out);
+        if !self.hold(&namespace, routes) {
+            return session.refuse(id, request::EXCESSIVE_LOAD, out);
+        }
+        self.published.insert(id, namespace);
+        session.accept(id, Answer::Ok { params: Params::default(), properties: Vec::new() }, out);
+    }
+
+    /// The peer has the namespace, or has it once more. False if that is one too many.
+    fn hold(&mut self, namespace: &Path, routes: &mut RouteNode) -> bool {
+        if let Some(given) = self.given.get_mut(namespace) {
+            given.holders = given.holders.saturating_add(1);
+            return true;
+        }
+        if self.given.len() >= MAX_NAMESPACES {
+            return false;
+        }
+        let identity = minted(self.seed.wrapping_add(self.minted as u128));
+        self.minted = self.minted.wrapping_add(1);
+        self.given.insert(namespace.clone(), Given { identity: identity.clone(), holders: 1 });
+        if self.say(namespace, identity, claim(), routes) {
+            return true;
+        }
+        self.given.remove(namespace);
+        false
+    }
+
+    fn release(&mut self, namespace: &Path, routes: &mut RouteNode) {
+        let Some(given) = self.given.get_mut(namespace) else { return };
+        given.holders = given.holders.saturating_sub(1);
+        if given.holders > 0 {
+            return;
+        }
+        if let Some(Given { identity, .. }) = self.given.remove(namespace) {
+            // If the namespace comes back it is another stream, for all that anybody knows.
+            self.say(namespace, identity, Change::Ended, routes);
+        }
+    }
+
+    fn say(&self, namespace: &Path, identity: Identity, change: Change, routes: &mut RouteNode) -> bool {
+        let mut changes = Vec::new();
+        changes.push(((namespace.clone(), identity), change));
+        let mut msgs = Vec::new();
+        msgs.push(Msg::Announce { changes });
+        routes.recv(self.peer, msgs).is_ok()
+    }
+
+    /// What our search found, or no longer finds.
+    pub fn found<T: Transport>(
+        &mut self,
+        id: u64,
+        suffix: &Path,
+        is_there: bool,
+        routes: &mut RouteNode,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let Some(search) = self.searches.get_mut(&id) else { return };
+        // No node takes a path that is too long, and the peer can't be asked for anything there.
+        let Ok(namespace) = search.prefix.join(suffix) else { return };
+        if !is_there {
+            if search.found.remove(&namespace) == Some(true) {
+                self.release(&namespace, routes);
+            }
+            return;
+        }
+        if search.found.contains_key(&namespace) || self.absolute(&namespace, routes).is_none() {
+            return;
+        }
+        let mut count: usize = 0;
+        for search in self.searches.values() {
+            count = count.saturating_add(search.found.len());
+        }
+        // A relay may say what it has from us. To ask it for that would lead back here.
+        let is_held = !self.ours.contains_key(&namespace);
+        if count >= MAX_NAMESPACES || is_held && !self.hold(&namespace, routes) {
+            return session.close(session::INTERNAL_ERROR, out);
+        }
+        if let Some(search) = self.searches.get_mut(&id) {
+            search.found.insert(namespace, is_held);
+        }
+    }
+
+    /// We no longer offer the namespace, so if the peer said that it has it, that is from somebody else.
+    fn fall_back(&mut self, namespace: &Path, routes: &mut RouteNode) {
+        let mut ids = Vec::new();
+        for (id, search) in self.searches.iter() {
+            if search.found.get(namespace) == Some(&false) {
+                ids.push(*id);
+            }
+        }
+        for id in ids {
+            let is_held = self.hold(namespace, routes);
+            if let Some(search) = self.searches.get_mut(&id) {
+                search.found.insert(namespace.clone(), is_held);
+            }
+        }
+    }
+
+    // ---- What the peer wants to know
+
+    /// The peer asks for the namespaces with a prefix.
+    pub fn watch<T: Transport>(
+        &mut self,
+        id: u64,
+        prefix: Path,
+        params: &Params,
+        routes: &mut RouteNode,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        if !session.accept(id, Answer::Ok { params: Params::default(), properties: Vec::new() }, out) {
+            return;
+        }
+        let watch = Watch { prefix, has_hidden: params.hidden == Some(true) };
+        self.tell_all(id, &watch, true, session, out);
+        self.watches.insert(id, watch);
+        self.want_all(routes);
+    }
+
+    /// The peer wants something else of a request, which may be another prefix. False if the request isn't one of these.
+    pub fn update<T: Transport>(&mut self, id: u64, params: &Params, session: &mut Session, out: &mut T) -> bool {
+        if self.published.contains_key(&id) {
+            session.updated(id, Ok(None), out);
+            return true;
+        }
+        let Some(mut watch) = self.watches.remove(&id) else { return false };
+        if params.prefix.is_some() {
+            // What it hears after the answer is about the new prefix.
+            self.tell_all(id, &watch, false, session, out);
+        }
+        if session.updated(id, Ok(None), out) {
+            if let Some(prefix) = &params.prefix {
+                watch.prefix = prefix.clone();
+                self.tell_all(id, &watch, true, session, out);
+            }
+        }
+        self.watches.insert(id, watch);
+        true
+    }
+
+    fn tell_all<T: Transport>(&self, id: u64, watch: &Watch, is_there: bool, session: &mut Session, out: &mut T) {
+        for path in self.ours.keys() {
+            if let Some(suffix) = watch.suffix(path) {
+                session.tell(id, suffix, is_there, out);
+            }
+        }
+    }
+
+    /// Has the route table say what the peer may see. It says all of it, since prefixes that the peer asks for can overlap.
+    fn want_all(&mut self, routes: &mut RouteNode) {
+        if self.has_asked {
+            return;
+        }
+        self.has_asked = true;
+        let mut add = Vec::new();
+        add.push(Path::empty());
+        let mut msgs = Vec::new();
+        msgs.push(Msg::Ask(Edit { remove: Vec::new(), add }));
+        let _ = routes.recv(self.peer, msgs);
+    }
+
+    /// Whether the peer knows of the path changes.
+    fn change<T: Transport>(
+        &mut self,
+        broadcast: Broadcast,
+        change: Change,
+        routes: &mut RouteNode,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let (path, identity) = broadcast;
+        let is_live = match &change {
+            Change::Live(claim) => !claim.unavailable,
+            Change::Ended | Change::Lost => false,
+        };
+        if session.version().since(20) && names::is_reserved(&path) {
+            return;
+        }
+        if is_live {
+            if let Some(identities) = self.ours.get_mut(&path) {
+                identities.insert(identity);
+                return;
+            }
+            let mut identities = BTreeSet::new();
+            identities.insert(identity);
+            self.ours.insert(path.clone(), identities);
+        } else {
+            let Some(identities) = self.ours.get_mut(&path) else { return };
+            identities.remove(&identity);
+            if !identities.is_empty() {
+                return;
+            }
+            self.ours.remove(&path);
+            self.fall_back(&path, routes);
+        }
+        for (id, watch) in self.watches.iter() {
+            if let Some(suffix) = watch.suffix(&path) {
+                session.tell(*id, suffix, is_live, out);
+            }
+        }
+        if self.is_solicited || path.is_hidden() {
+            return;
+        }
+        if !is_live {
+            if let Some(id) = self.offers.remove(&path) {
+                session.cancel(id, stream::CANCELLED, out);
+            }
+            return;
+        }
+        let ask = Ask::Announce { namespace: path.clone(), params: self.params() };
+        if let Some(id) = session.ask(ask, out) {
+            self.offers.insert(path, id);
+        }
+    }
+
+    // ---- The session and the table
+
+    /// A request is over, or was refused. False if it isn't one of these.
+    pub fn gone(&mut self, id: u64, routes: &mut RouteNode) -> bool {
+        if let Some(namespace) = self.published.remove(&id) {
+            self.release(&namespace, routes);
+            return true;
+        }
+        if self.watches.remove(&id).is_some() {
+            return true;
+        }
+        self.answered(id, routes);
+        if let Some(search) = self.searches.remove(&id) {
+            for (namespace, is_held) in search.found {
+                if is_held {
+                    self.release(&namespace, routes);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// The peer answered a request of ours. It may refuse a search, as many do that have nothing to find.
+    pub fn answered(&mut self, id: u64, routes: &mut RouteNode) {
+        let Some(search) = self.searches.get_mut(&id) else { return };
+        if !std::mem::replace(&mut search.is_answered, true) {
+            let mut msgs = Vec::new();
+            msgs.push(Msg::Synced(search.prefix.clone()));
+            let _ = routes.recv(self.peer, msgs);
+        }
+    }
+
+    /// Passes on what the route table has to say.
+    pub fn pump<T: Transport>(&mut self, routes: &mut RouteNode, session: &mut Session, out: &mut T) {
+        if !self.is_solicited {
+            self.want_all(routes);
+        }
+        for _ in 0..u64::MAX {
+            let Some(msg) = routes.wire(self.peer) else { return };
+            match msg {
+                Msg::Ask(Edit { remove, add }) => {
+                    for prefix in remove {
+                        self.unsearch(&prefix, routes, session, out);
+                    }
+                    let mut msgs = Vec::new();
+                    msgs.push(Msg::Edited);
+                    let _ = routes.recv(self.peer, msgs);
+                    for prefix in add {
+                        self.search(prefix, routes, session, out);
+                    }
+                }
+                Msg::Announce { changes } => {
+                    for (broadcast, change) in changes {
+                        self.change(broadcast, change, routes, session, out);
+                    }
+                }
+                // Only a peer that exchanges routes gets any other, or has a use for what is left.
+                _ => {}
+            }
+        }
+    }
+
+    fn search<T: Transport>(&mut self, prefix: Path, routes: &mut RouteNode, session: &mut Session, out: &mut T) {
+        let mut params = self.params();
+        if let Some(setup) = session.peer() {
+            // Another peer would close the session.
+            params.hidden = if setup.knows_hidden { Some(true) } else { None };
+        }
+        match session.ask(Ask::Discover { prefix: prefix.clone(), params }, out) {
+            Some(id) => {
+                self.searches.insert(id, Search { prefix, is_answered: false, found: BTreeMap::new() });
+            }
+            None => {
+                let mut msgs = Vec::new();
+                msgs.push(Msg::Synced(prefix));
+                let _ = routes.recv(self.peer, msgs);
+            }
+        }
+    }
+
+    fn unsearch<T: Transport>(&mut self, prefix: &Path, routes: &mut RouteNode, session: &mut Session, out: &mut T) {
+        let mut ids = Vec::new();
+        for (id, search) in self.searches.iter() {
+            if search.prefix == *prefix {
+                ids.push(*id);
+            }
+        }
+        for id in ids {
+            session.cancel(id, stream::CANCELLED, out);
+            self.gone(id, routes);
+        }
+    }
+}

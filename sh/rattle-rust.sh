@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Test what Rattle's proofs don't cover: sh/rattle-rust.sh [asan|miri]
 #
-# - The Rust that `snek` makes of rattle/parity, rattle/live_cases, rattle/cache_cases, rattle/route_cases and
-#   rattle/bridge_cases, and so of every crate there, answers what Rattle's interpreter answered, in debug and in release, and slab_store, rangemap, the
-#   live rings and the group cache also from safe Rust.
+# - The Rust that `snek` makes of rattle/parity and each rattle/*_cases, and so of every crate there, answers what Rattle's
+#   interpreter answered, in debug and in release, and slab_store, rangemap, the live rings and the group cache also from
+#   safe Rust.
 # - The Rust that ships, in rs/kixel-net and rs/moq-net, answers the same as the port of it.
 #
 # `asan` runs the first under AddressSanitizer with its leak check instead, and `miri` some of its cases under Miri. They
@@ -20,7 +20,7 @@ case "$mode" in
         ;;
 esac
 
-crates=(parity live_cases cache_cases route_cases bridge_cases)
+crates=(parity live_cases cache_cases route_cases bridge_cases ietf_cases)
 snek fetch "${crates[@]}"
 # Runs Cargo in each crate. They are workspaces of their own, without the profiles of the root's .config/nextest.toml.
 translated() {

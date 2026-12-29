@@ -1,0 +1,1080 @@
+//! What we ask of the peer: subscriptions, fetches, and what a track is.
+//!
+//! A subscription over moq-transport brings only what comes after the newest object. What came of a group before that comes on a
+//! stream of its own, the head, which the subscription asks for along with it. So the one group that was under way comes in two
+//! parts: its tail waits in the transport until all of the head is here.
+
+use std::collections::BTreeMap;
+
+use fetch_coalesce::handler::Answer as Got;
+use fetch_coalesce::span::{End, Span, Start as From};
+use kixel_net::Path;
+use live_datagrams::Datagram as Kept;
+use live_track::ring::TrackEnd;
+use live_track::track::{Compression, Info};
+use moq_wire_ietf_data::datagram::Datagram;
+use moq_wire_ietf_data::{Broken, props};
+use moq_wire_ietf_session::{Answer, Ask as Request, Session, Transport};
+use moq_wire_ietf_wire::filter::{Fill, Filter, Last, Location, Order};
+use moq_wire_ietf_wire::message::{Track, Wanted};
+use moq_wire_ietf_wire::params::Params;
+use moq_wire_ietf_wire::token::Token;
+use moq_wire_ietf_wire::{Fault, Version, error::done, error::session, error::stream};
+use track_bridge::{Ask, Dropped, Finish, Opening, Start};
+
+use crate::assembly::Assembly;
+use crate::engine::Engine;
+use crate::facts::Facts;
+use crate::lanes::Lane;
+use crate::tracks::{Hold, Search};
+
+/// What we say of a priority, of which the greatest is served first here and the least there.
+pub fn priority(ours: i8) -> u8 {
+    (127 - ours as i16) as u8
+}
+
+/// The other way round.
+pub fn priority_of(theirs: u8) -> i8 {
+    (127 - theirs as i16) as i8
+}
+
+/// How far the head of a subscription is.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub(crate) enum Head {
+    /// There is nothing before what the subscription brings.
+    None,
+    Waiting,
+    Reading,
+    Over,
+}
+
+/// How the peer ended a subscription.
+#[derive(Clone, Copy, Drop, Debug)]
+pub(crate) struct Done {
+    has_ended: bool,
+    streams: u64,
+}
+
+/// A subscription, for whoever wants the groups of a track, or its datagrams, or both. They share it, since a session has but one
+/// for each track.
+#[derive(Drop)]
+pub(crate) struct Sub {
+    pub(crate) track: Track,
+    pub(crate) source: Option<u64>,
+    pub(crate) datagrams: Option<u64>,
+    /// The engine opened the datagrams.
+    pub(crate) has_datagrams: bool,
+    /// Set as long as it stands for the track in a list.
+    pub(crate) hold: Option<Hold>,
+    pub(crate) start: Start,
+    pub(crate) priority: i8,
+    pub(crate) wanted: i8,
+    /// `None` until the peer takes it.
+    pub(crate) alias: Option<u64>,
+    /// What the engine was told, which is nothing while nobody reads it.
+    pub(crate) facts: Option<Facts>,
+    /// The newest object by then.
+    pub(crate) largest: Option<Location>,
+    pub(crate) head: Head,
+    /// The FETCH for the head, in draft 18.
+    pub(crate) join: Option<u64>,
+    /// The update that asked for the head, in later drafts.
+    pub(crate) fill: Option<u64>,
+    /// The group whose head is here and whose tail isn't.
+    pub(crate) joint: Option<Assembly>,
+    /// How many streams began, and how many of these are open.
+    pub(crate) seen: u64,
+    pub(crate) open: u64,
+    pub(crate) last_key: Option<u64>,
+    /// How many groups after the newest one of back then are over.
+    pub(crate) later: u32,
+    /// The peer said that the track has no group after this one, or none at all.
+    pub(crate) ending: Option<Option<u64>>,
+    pub(crate) done: Option<Done>,
+}
+
+impl Sub {
+    pub(crate) fn new(track: Track, source: Option<u64>, datagrams: Option<u64>, start: Start, ours: i8) -> Sub {
+        Sub {
+            track,
+            source,
+            datagrams,
+            has_datagrams: false,
+            hold: None,
+            start,
+            priority: ours,
+            wanted: ours,
+            alias: None,
+            facts: None,
+            largest: None,
+            head: Head::None,
+            join: None,
+            fill: None,
+            joint: None,
+            seen: 0,
+            open: 0,
+            last_key: None,
+            later: 0,
+            ending: None,
+            done: None,
+        }
+    }
+
+    /// Whether the peer has yet to say how it goes on, for which a stream has to wait.
+    pub(crate) fn is_opening(&self) -> bool {
+        self.facts.is_none() && self.hold.as_ref().map_or(true, |hold| hold.is_opening())
+    }
+
+    /// The first group that is wanted, and the first frame there.
+    pub(crate) fn from(&self) -> (u64, u64) {
+        match (self.start, self.largest) {
+            (Start::Position { group, frame }, _) => (group, frame),
+            (Start::Latest, Some(largest)) => (largest.group, 0),
+            (Start::Latest, None) => (0, 0),
+        }
+    }
+
+    pub(crate) fn is_timed(&self) -> bool {
+        self.facts.as_ref().map_or(false, |facts| facts.timescale > 0)
+    }
+
+    pub(crate) fn assembly(&self, key: u64) -> Assembly {
+        let (group, frame) = self.from();
+        Assembly::new(key, self.is_timed(), if key == group { frame } else { 0 })
+    }
+}
+
+/// How far a fetch is.
+#[derive(Drop)]
+pub(crate) struct Fetch {
+    pub(crate) number: u64,
+    track: Track,
+    span: Span,
+    is_probe: bool,
+    priority: i8,
+    wanted: i8,
+    /// It asked what the newest object is, and for no group yet.
+    is_status: bool,
+    /// The first group, and the one after the last.
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+    /// There is a group after the last one, so that is over whatever the peer says.
+    is_past: bool,
+    /// The last group may go on after what comes of it.
+    pub(crate) is_open: bool,
+    /// `None` until the peer takes it.
+    pub(crate) facts: Option<Facts>,
+}
+
+impl Fetch {
+    /// Whether it names each group that it is about.
+    fn is_keyed(&self) -> bool {
+        match (self.span.from, self.span.end) {
+            (From::Key(_), End::Before(_)) => !self.is_probe,
+            _ => false,
+        }
+    }
+}
+
+/// All that we ask of one peer. Hand it each [`Event`](moq_wire_ietf_session::Event) that has the id of a request of ours, and each
+/// stream that has objects.
+#[derive(Drop)]
+pub struct Pull {
+    pub(crate) version: Version,
+    /// The credential for each request.
+    pub(crate) token: Option<Token>,
+    pub(crate) subs: BTreeMap<u64, Sub>,
+    /// The subscription that a FETCH has the head of.
+    pub(crate) joins: BTreeMap<u64, u64>,
+    pub(crate) fetches: BTreeMap<u64, Fetch>,
+    pub(crate) aliases: BTreeMap<u64, u64>,
+    pub(crate) lanes: BTreeMap<u64, Lane>,
+    /// The namespaces whose tracks are listed, by the engine's number for each list.
+    pub(crate) lists: BTreeMap<u64, Path>,
+    pub(crate) searches: Vec<Search>,
+    /// Streams to try again.
+    pub(crate) resumed: Vec<u64>,
+}
+
+impl Pull {
+    pub fn new(version: Version, token: Option<Token>) -> Pull {
+        Pull {
+            version,
+            token,
+            subs: BTreeMap::new(),
+            joins: BTreeMap::new(),
+            fetches: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            lanes: BTreeMap::new(),
+            lists: BTreeMap::new(),
+            searches: Vec::new(),
+            resumed: Vec::new(),
+        }
+    }
+
+    /// A stream that was put off and may go on now, if it is still open, with whatever is left of it, be it nothing. Take each after
+    /// every call.
+    pub fn resumed(&mut self) -> Option<u64> {
+        self.resumed.pop()
+    }
+
+    pub(crate) fn params(&self, ours: i8) -> Params {
+        Params { token: self.token.clone(), priority: Some(priority(ours)), ..Params::default() }
+    }
+
+    // ---- Subscriptions
+
+    /// The subscription for a track, if there is one.
+    pub(crate) fn of(&self, track: &Track) -> Option<u64> {
+        for (id, sub) in self.subs.iter() {
+            if sub.track == *track && sub.done.is_none() {
+                return Some(*id);
+            }
+        }
+        None
+    }
+
+    /// Asks for the groups of a track. False if the peer can't be asked for that.
+    pub fn subscribe<E: Engine, T: Transport>(
+        &mut self,
+        source: u64,
+        track: Track,
+        start: Start,
+        ask: Ask,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) -> bool {
+        // Whoever has the datagrams alone never asked for the head, so it takes another subscription for both.
+        let mut sub = Sub::new(track, Some(source), None, start, ask.priority);
+        if let Some(id) = self.of(&sub.track) {
+            let Some(before) = self.subs.get_mut(&id) else { return false };
+            if before.source.is_some() {
+                return false;
+            }
+            if before.hold.is_some() {
+                before.source = Some(source);
+                before.start = start;
+                before.wanted = ask.priority;
+                self.again(id, engine, session, out);
+                return true;
+            }
+            sub.datagrams = before.datagrams;
+            sub.has_datagrams = before.has_datagrams;
+            self.forget(id, engine, session, out);
+        }
+        let params = Params { order: Some(Order::Descending), fill: self.fill(start), ..self.params(ask.priority) };
+        self.ask(sub, params, session, out)
+    }
+
+    /// What a subscription asks for the head with. Draft 18 has nothing like it.
+    pub(crate) fn fill(&self, start: Start) -> Option<Fill> {
+        if !self.version.since(20) {
+            return None;
+        }
+        let filter = match start {
+            Start::Latest => Filter::Back(1),
+            Start::Position { group, .. } => Filter::Range { start: Location { group, object: 0 }, last: None },
+        };
+        Some(Fill { filter: Some(filter), order: Some(Order::Ascending), is_ranged: false })
+    }
+
+    /// Asks for the datagrams of a track.
+    pub fn datagrams<E: Engine, T: Transport>(
+        &mut self,
+        source: u64,
+        track: Track,
+        ours: i8,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) -> bool {
+        if let Some(id) = self.of(&track) {
+            let Some(sub) = self.subs.get_mut(&id) else { return false };
+            if sub.datagrams.is_some() {
+                return false;
+            }
+            sub.datagrams = Some(source);
+            open_datagrams(sub, engine);
+            if sub.source.is_none() {
+                sub.wanted = ours;
+            }
+            self.turn(id, engine, session, out);
+            return true;
+        }
+        self.ask(Sub::new(track, None, Some(source), Start::Latest, ours), self.params(ours), session, out)
+    }
+
+    pub(crate) fn ask<T: Transport>(&mut self, sub: Sub, params: Params, session: &mut Session, out: &mut T) -> bool {
+        let params = Params { filter: Some(Filter::Next), ..params };
+        let Some(id) = session.ask(Request::Subscribe { track: sub.track.clone(), params }, out) else { return false };
+        self.subs.insert(id, sub);
+        true
+    }
+
+    fn by_source(&self, source: u64, is_datagrams: bool) -> Option<u64> {
+        for (id, sub) in self.subs.iter() {
+            if (if is_datagrams { sub.datagrams } else { sub.source }) == Some(source) {
+                return Some(*id);
+            }
+        }
+        None
+    }
+
+    /// Whoever wants the groups wants them with another priority.
+    pub fn update<T: Transport>(&mut self, source: u64, ask: Ask, session: &mut Session, out: &mut T) {
+        let Some(id) = self.by_source(source, false) else { return };
+        if let Some(sub) = self.subs.get_mut(&id) {
+            sub.wanted = ask.priority;
+        }
+        self.renew(id, session, out);
+    }
+
+    /// Has the peer know of the priority that is wanted now. The peer has at most one wish of a request to answer, and the next one
+    /// goes out after that.
+    pub(crate) fn renew<T: Transport>(&mut self, id: u64, session: &mut Session, out: &mut T) {
+        if let Some(sub) = self.subs.get_mut(&id) {
+            let is_still = sub.hold.as_ref().map_or(false, |hold| !hold.is_on);
+            if sub.wanted != sub.priority && sub.done.is_none() && !is_still {
+                let params = Params { priority: Some(priority(sub.wanted)), ..Params::default() };
+                if session.update(id, params, out).is_some() {
+                    sub.priority = sub.wanted;
+                }
+            }
+        }
+        if let Some(fetch) = self.fetches.get_mut(&id) {
+            if fetch.wanted != fetch.priority && !fetch.is_status {
+                let params = Params { priority: Some(priority(fetch.wanted)), ..Params::default() };
+                if session.update(id, params, out).is_some() {
+                    fetch.priority = fetch.wanted;
+                }
+            }
+        }
+    }
+
+    /// Nobody wants the groups any more.
+    pub fn unsubscribe<E: Engine, T: Transport>(
+        &mut self,
+        source: u64,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let Some(id) = self.by_source(source, false) else { return };
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        sub.source = None;
+        if sub.datagrams.is_none() || sub.done.is_some() {
+            self.rest(id, engine, session, out);
+        } else {
+            self.stop_lanes(id, engine, out);
+        }
+    }
+
+    /// Nobody wants the datagrams any more.
+    pub fn drop_datagrams<E: Engine, T: Transport>(
+        &mut self,
+        source: u64,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let Some(id) = self.by_source(source, true) else { return };
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        sub.datagrams = None;
+        sub.has_datagrams = false;
+        if sub.source.is_none() {
+            self.rest(id, engine, session, out);
+        }
+    }
+
+    /// Lets go of a subscription and of all that comes of it.
+    pub(crate) fn forget<E: Engine, T: Transport>(&mut self, id: u64, engine: &mut E, session: &mut Session, out: &mut T) {
+        self.hush(id, engine, session, out);
+        let Some(sub) = self.subs.remove(&id) else { return };
+        if let Some(alias) = sub.alias {
+            self.aliases.remove(&alias);
+        }
+        session.cancel(id, stream::CANCELLED, out);
+        self.retry();
+    }
+
+    /// Lets go of all that came of a subscription.
+    pub(crate) fn hush<E: Engine, T: Transport>(&mut self, id: u64, engine: &mut E, session: &mut Session, out: &mut T) {
+        self.stop_lanes(id, engine, out);
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        sub.last_key = sub.last_key.max(sub.largest.map(|largest| largest.group));
+        sub.facts = None;
+        sub.largest = None;
+        sub.head = Head::None;
+        sub.open = 0;
+        sub.later = 0;
+        if let Some(joint) = sub.joint.take() {
+            joint.release(engine.slab());
+        }
+        if let Some(fill) = sub.fill.take() {
+            self.joins.remove(&fill);
+        }
+        if let Some(join) = sub.join.take() {
+            self.joins.remove(&join);
+            session.cancel(join, stream::CANCELLED, out);
+        }
+    }
+
+    /// Stops the streams of a request.
+    fn stop_lanes<E: Engine, T: Transport>(&mut self, id: u64, engine: &mut E, out: &mut T) {
+        let mut gone = Vec::new();
+        for (stream, lane) in self.lanes.iter() {
+            if lane.of() == Some(id) {
+                gone.push(*stream);
+            }
+        }
+        for stream in gone {
+            if let Some(lane) = self.lanes.remove(&stream) {
+                lane.release(engine.slab());
+                out.stop(stream, stream::CANCELLED);
+            }
+        }
+    }
+
+    /// Something changed that a stream may have waited for.
+    pub(crate) fn retry(&mut self) {
+        for (stream, lane) in self.lanes.iter_mut() {
+            if lane.wake() {
+                self.resumed.push(*stream);
+            }
+        }
+    }
+
+    // ---- Fetches
+
+    /// Asks for the groups of a span, or if it is a probe only for where that ends. The engine gets what comes of it.
+    pub fn fetch<E: Engine, T: Transport>(
+        &mut self,
+        number: u64,
+        track: Track,
+        span: Span,
+        is_probe: bool,
+        ours: i8,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let mut fetch = Fetch {
+            number,
+            track,
+            span,
+            is_probe,
+            priority: ours,
+            wanted: ours,
+            is_status: true,
+            from: 0,
+            to: 0,
+            is_past: false,
+            is_open: false,
+            facts: None,
+        };
+        let id = match (span.from, span.end) {
+            (From::Key(from), End::Before(to)) if !is_probe => {
+                fetch.from = from;
+                fetch.to = to;
+                fetch.is_past = self.is_past(&fetch.track, to);
+                if fetch.is_past || !self.is_vague() {
+                    fetch.is_status = false;
+                    self.range(&fetch, None, session, out)
+                } else {
+                    self.ask_status(&fetch, session, out)
+                }
+            }
+            // Any other span depends on what the newest group is.
+            _ => self.ask_status(&fetch, session, out),
+        };
+        match id {
+            Some(id) => {
+                self.fetches.insert(id, fetch);
+            }
+            None => engine.answer(number, Got::Failed),
+        }
+    }
+
+    fn ask_status<T: Transport>(&self, fetch: &Fetch, session: &mut Session, out: &mut T) -> Option<u64> {
+        session.ask(Request::Status { track: fetch.track.clone(), params: self.params(fetch.wanted) }, out)
+    }
+
+    /// Whether a FETCH_OK that names the last object leaves open if that is the last of its group, or the newest there is as yet.
+    fn is_vague(&self) -> bool {
+        self.version.since(20) && !self.version.since(23)
+    }
+
+    /// Whether a subscription knows of a group at `key` or after it.
+    fn is_past(&self, track: &Track, key: u64) -> bool {
+        for sub in self.subs.values() {
+            if sub.track == *track {
+                let newest = sub.last_key.max(sub.largest.map(|largest| largest.group));
+                return newest.map_or(false, |newest| newest >= key);
+            }
+        }
+        false
+    }
+
+    /// Sends the FETCH. Without a `largest` the last group is one that is over.
+    fn range<T: Transport>(
+        &self,
+        fetch: &Fetch,
+        largest: Option<Location>,
+        session: &mut Session,
+        out: &mut T,
+    ) -> Option<u64> {
+        let last = fetch.to.checked_sub(1)?;
+        let start = Location { group: fetch.from, object: 0 };
+        if fetch.from > last {
+            return None;
+        }
+        let mut params = self.params(fetch.wanted);
+        params.order = Some(Order::Ascending);
+        let is_live = largest.map_or(false, |largest| largest.group == last);
+        let wanted = if self.version.since(20) {
+            // Whoever names the newest group asks for objects that may not be there yet.
+            let last = if is_live { None } else { Some(Last { group: last, object: None }) };
+            params.filter = Some(Filter::Range { start, last });
+            Wanted::Track(fetch.track.clone())
+        } else {
+            let object = match largest {
+                Some(largest) if is_live => largest.object.saturating_add(1),
+                _ => 0,
+            };
+            Wanted::Range { track: fetch.track.clone(), start, end: Location { group: last, object } }
+        };
+        session.ask(Request::Fetch { wanted, params }, out)
+    }
+
+    fn by_number(&self, number: u64) -> Option<u64> {
+        for (id, fetch) in self.fetches.iter() {
+            if fetch.number == number {
+                return Some(*id);
+            }
+        }
+        None
+    }
+
+    pub fn update_fetch<T: Transport>(&mut self, number: u64, ours: i8, session: &mut Session, out: &mut T) {
+        let Some(id) = self.by_number(number) else { return };
+        if let Some(fetch) = self.fetches.get_mut(&id) {
+            fetch.wanted = ours;
+        }
+        self.renew(id, session, out);
+    }
+
+    /// Nobody waits for it any more.
+    pub fn cancel_fetch<E: Engine, T: Transport>(
+        &mut self,
+        number: u64,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let Some(id) = self.by_number(number) else { return };
+        self.fetches.remove(&id);
+        self.stop_lanes(id, engine, out);
+        session.cancel(id, stream::CANCELLED, out);
+    }
+
+    /// The fetch is over.
+    pub(crate) fn end_fetch<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        is_failed: bool,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let Some(fetch) = self.fetches.remove(&id) else { return };
+        self.stop_lanes(id, engine, out);
+        if is_failed {
+            session.cancel(id, stream::CANCELLED, out);
+            engine.answer(fetch.number, Got::Failed);
+        } else {
+            session.finish(id, out);
+            engine.answer(fetch.number, Got::End);
+        }
+    }
+
+    /// The peer says what the newest object is.
+    fn located<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        largest: Option<Location>,
+        facts: Facts,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let Some(mut fetch) = self.fetches.remove(&id) else { return };
+        session.finish(id, out);
+        engine.learned(fetch.number, &facts);
+        let Some(largest) = largest else {
+            if fetch.is_keyed() {
+                return engine.answer(fetch.number, Got::Failed);
+            }
+            engine.answer(fetch.number, Got::Resolved { start: None, end: None });
+            return engine.answer(fetch.number, Got::End);
+        };
+        let edge = largest.group.saturating_add(1);
+        let from = match fetch.span.from {
+            From::Key(key) => Some(key),
+            // Without a timescale a group's key is its time.
+            From::Time(ts) if facts.timescale == 0 || ts >= largest.group => Some(ts.min(largest.group)),
+            From::LiveBack(0) => Some(largest.group),
+            // Nothing in moq-transport finds a group by its time.
+            From::Time(_) | From::LiveBack(_) => None,
+        };
+        let to = match fetch.span.end {
+            End::Before(key) => key.min(edge),
+            End::Latest => edge,
+            End::BeforeLatest => largest.group,
+        };
+        let Some(from) = from else { return engine.answer(fetch.number, Got::Failed) };
+        fetch.from = from;
+        fetch.to = to;
+        if from >= to && fetch.is_keyed() {
+            // Those groups may come yet.
+            return engine.answer(fetch.number, Got::Failed);
+        }
+        if fetch.is_probe || from >= to {
+            engine.answer(fetch.number, Got::Resolved { start: Some(from), end: Some(to) });
+            return engine.answer(fetch.number, Got::End);
+        }
+        fetch.is_status = false;
+        fetch.is_open = to == edge;
+        fetch.is_past = to < edge;
+        match self.range(&fetch, Some(largest), session, out) {
+            Some(id) => {
+                self.fetches.insert(id, fetch);
+            }
+            None => engine.answer(fetch.number, Got::Failed),
+        }
+    }
+
+    // ---- Answers
+
+    /// The peer took a request. False if it isn't one of these.
+    pub fn accepted<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        answer: Answer,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) -> bool {
+        let (params, properties, end, alias, is_end) = match answer {
+            Answer::Subscribed { alias, params, properties } => (params, properties, None, alias, false),
+            Answer::Fetched { is_end, end, largest: _, properties } => (Params::default(), properties, Some(end), 0, is_end),
+            Answer::Ok { params, properties } => (params, properties, None, 0, false),
+        };
+        if self.joins.contains_key(&id) {
+            self.retry();
+            return true;
+        }
+        if self.searches.iter().any(|search| search.id == Some(id)) {
+            return true;
+        }
+        if !self.subs.contains_key(&id) && !self.fetches.contains_key(&id) {
+            return false;
+        }
+        let facts = match Facts::read(&properties, self.version) {
+            Ok(facts) => facts,
+            Err(Fault::Session(code)) => {
+                session.close(code, out);
+                return true;
+            }
+            // The track is one that we can't carry.
+            Err(Fault::Request(_)) => {
+                self.fail(id, engine, session, out);
+                return true;
+            }
+        };
+        if let Some(fetch) = self.fetches.get_mut(&id) {
+            if fetch.is_status {
+                self.located(id, params.largest, facts, engine, session, out);
+                return true;
+            }
+            if let Some(end) = end {
+                fetch.to = fetch.to.min(end.group.saturating_add(1)).max(fetch.from);
+                fetch.is_open = (fetch.is_open || end.object.is_some()) && !is_end && !fetch.is_past;
+            } else {
+                // If it has the newest object, only the stream says whether that is the last of its group.
+                fetch.is_open = false;
+                if let Some(largest) = params.largest {
+                    fetch.to = fetch.to.min(largest.group.saturating_add(1)).max(fetch.from);
+                    fetch.is_open = largest.group < fetch.to && !fetch.is_past;
+                }
+            }
+            engine.learned(fetch.number, &facts);
+            fetch.facts = Some(facts);
+            engine.answer(fetch.number, Got::Resolved { start: Some(fetch.from), end: Some(fetch.to) });
+            self.retry();
+            return true;
+        }
+        if self.aliases.contains_key(&alias) {
+            session.close(session::DUPLICATE_TRACK_ALIAS, out);
+            return true;
+        }
+        self.subscribed(id, alias, params.largest, facts, engine, session, out);
+        true
+    }
+
+    fn subscribed<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        alias: u64,
+        largest: Option<Location>,
+        facts: Facts,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        self.aliases.insert(alias, id);
+        sub.alias = Some(alias);
+        if let Some(hold) = &mut sub.hold {
+            hold.facts = Some(facts.clone());
+            let is_still = !hold.is_opening();
+            self.list_one(id, engine);
+            if is_still {
+                self.turn(id, engine, session, out);
+                return self.retry();
+            }
+        }
+        self.start(id, largest, facts, engine, session, out);
+    }
+
+    /// Objects come from now on.
+    pub(crate) fn start<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        largest: Option<Location>,
+        facts: Facts,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        sub.largest = largest;
+        if let Some(source) = sub.source {
+            let live_key = match (sub.start, largest) {
+                // It starts there even if the group has yet to come, or came in part.
+                (Start::Position { group, .. }, _) => Some(group),
+                (Start::Latest, Some(largest)) => Some(largest.group),
+                (Start::Latest, None) => None,
+            };
+            let info = Info { compression: Compression::None, ext: ext(&facts, engine) };
+            let opening =
+                Opening { info, live_key, has_ended: false, timescale: facts.timescale, max_age: facts.max_age };
+            engine.opened(source, &facts, opening);
+            if let Some(Location { group, .. }) = largest {
+                if sub.from().0 <= group {
+                    sub.head = Head::Waiting;
+                }
+            }
+        }
+        sub.facts = Some(facts);
+        open_datagrams(sub, engine);
+        if sub.head == Head::Waiting && !self.version.since(20) {
+            // A joining FETCH would be refused if the track ended in the meantime, and this one says the same.
+            let (group, _) = sub.from();
+            let Location { group: last, object } = sub.largest.unwrap_or(Location::default());
+            let wanted = Wanted::Range {
+                track: sub.track.clone(),
+                start: Location { group, object: 0 },
+                end: Location { group: last, object: object.saturating_add(1) },
+            };
+            let params = Params {
+                token: self.token.clone(),
+                priority: Some(priority(sub.wanted)),
+                order: Some(Order::Ascending),
+                ..Params::default()
+            };
+            sub.join = session.ask(Request::Fetch { wanted, params }, out);
+            match sub.join {
+                Some(join) => {
+                    self.joins.insert(join, id);
+                }
+                None => self.behead(id, engine),
+            }
+        }
+        self.retry();
+    }
+
+    /// A request is refused, or its track can't be carried.
+    pub(crate) fn fail<E: Engine, T: Transport>(&mut self, id: u64, engine: &mut E, session: &mut Session, out: &mut T) {
+        if self.fetches.contains_key(&id) {
+            return self.end_fetch(id, true, engine, session, out);
+        }
+        let Some(sub) = self.subs.get(&id) else { return };
+        let (source, datagrams) = (sub.source, sub.datagrams);
+        let missed = if sub.hold.is_some() { Some(sub.track.namespace.clone()) } else { None };
+        self.forget(id, engine, session, out);
+        if let Some(namespace) = missed {
+            self.fail_list(&namespace, engine, session, out);
+        }
+        if let Some(source) = source {
+            engine.failed(source);
+        }
+        if let Some(datagrams) = datagrams {
+            engine.datagrams_over(datagrams, false);
+        }
+    }
+
+    /// The peer refused a request, or its stream is over. False if it isn't one of these.
+    pub fn refused<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) -> bool {
+        if let Some(sub) = self.joins.get(&id).copied() {
+            self.joins.remove(&id);
+            if let Some(it) = self.subs.get_mut(&sub) {
+                it.join = None;
+                if it.head == Head::Waiting {
+                    self.behead(sub, engine);
+                }
+            }
+            return true;
+        }
+        if self.search_over(id, engine, session, out) {
+            return true;
+        }
+        if !self.subs.contains_key(&id) && !self.fetches.contains_key(&id) {
+            return false;
+        }
+        if let Some(mut fetch) = self.fetches.remove(&id) {
+            if fetch.is_status && fetch.is_keyed() {
+                // Some peers know of nothing but the FETCH. Then the last group counts as open, unless they say otherwise.
+                fetch.is_status = false;
+                match self.range(&fetch, None, session, out) {
+                    Some(id) => {
+                        self.fetches.insert(id, fetch);
+                    }
+                    None => engine.answer(fetch.number, Got::Failed),
+                }
+                return true;
+            }
+            self.fetches.insert(id, fetch);
+        }
+        self.fail(id, engine, session, out);
+        true
+    }
+
+    /// An update was answered. One that was refused costs the subscription, which the peer ends by itself.
+    pub fn settled<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        is_ok: bool,
+        largest: Option<Location>,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        if is_ok {
+            self.turned(id, largest, engine, session, out);
+        }
+        self.renew(id, session, out);
+    }
+
+    /// The peer ended a subscription, for which it opened so many streams.
+    pub fn done<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        status: u64,
+        streams: u64,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        let has_ended = status == done::TRACK_ENDED;
+        sub.done = Some(Done { has_ended, streams });
+        // Any datagram may be lost, so nobody waits for one.
+        if let Some(datagrams) = sub.datagrams.take() {
+            engine.datagrams_over(datagrams, has_ended && sub.facts.is_some());
+        }
+        self.unlist_one(id, has_ended, engine, session, out);
+        self.conclude(id, false, engine, session, out);
+    }
+
+    /// Ends a subscription that the peer ended, once all of its streams are over, or at once if it `is_late`.
+    pub(crate) fn conclude<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        is_late: bool,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        let Some(Done { has_ended, streams }) = sub.done else { return };
+        // It ended before it said that it had begun, so nobody knows what there was. That takes another request.
+        if let (Some(source), None) = (sub.source, &sub.facts) {
+            self.forget(id, engine, session, out);
+            return engine.failed(source);
+        }
+        // A peer that says 0 didn't count, so more may come.
+        let is_counted = streams > 0 && sub.seen >= streams;
+        let has_all = sub.source.is_none() || sub.open == 0 && is_counted && sub.join.is_none();
+        if !has_all && !is_late {
+            return;
+        }
+        let source = sub.source;
+        if let (Some(source), Some(joint)) = (source, sub.joint.take()) {
+            // No tail came, so there is none unless a stream got lost. A peer that didn't count would have sent it by now.
+            let is_whole = has_all || streams == 0 && sub.open == 0 && sub.join.is_none();
+            let finish = if is_whole && has_ended { Finish::Whole { end_ts: joint.end_ts } } else { Finish::Cut };
+            engine.end(source, joint.key, finish);
+            joint.release(engine.slab());
+        }
+        let last_key = match sub.ending {
+            Some(last) => last,
+            None => sub.last_key.max(sub.largest.map(|largest| largest.group)),
+        };
+        self.forget(id, engine, session, out);
+        if let Some(source) = source {
+            if has_ended {
+                engine.finish(source, TrackEnd { last_key, end_ts: None });
+            } else {
+                engine.failed(source);
+            }
+        }
+    }
+
+    /// The subscriptions that the peer ended and that still wait for a stream, which may have been lost before anybody could tell
+    /// whose it was. Whoever waited a few seconds for one [gives up](Pull::give_up).
+    pub fn waiting(&self) -> Vec<u64> {
+        let mut waiting = Vec::new();
+        for (id, sub) in self.subs.iter() {
+            if sub.done.is_some() {
+                waiting.push(*id);
+            }
+        }
+        waiting
+    }
+
+    pub fn give_up<E: Engine, T: Transport>(&mut self, id: u64, engine: &mut E, session: &mut Session, out: &mut T) {
+        self.conclude(id, true, engine, session, out);
+    }
+
+    /// The session closed, so nothing comes any more.
+    pub fn closed<E: Engine>(&mut self, engine: &mut E) {
+        for (_, lane) in std::mem::take(&mut self.lanes) {
+            lane.release(engine.slab());
+        }
+        for (_, sub) in std::mem::take(&mut self.subs) {
+            if let Some(joint) = sub.joint {
+                joint.release(engine.slab());
+            }
+            if let Some(source) = sub.source {
+                engine.closed(source);
+            }
+            if let Some(datagrams) = sub.datagrams {
+                engine.datagrams_over(datagrams, false);
+            }
+        }
+        for (_, fetch) in std::mem::take(&mut self.fetches) {
+            engine.answer(fetch.number, Got::Failed);
+        }
+        for (list, _) in std::mem::take(&mut self.lists) {
+            engine.list_failed(list);
+        }
+        self.searches.clear();
+        self.joins.clear();
+        self.aliases.clear();
+        self.resumed.clear();
+    }
+
+    /// The head won't come, or no more of it. So nobody gets the group that it goes up to.
+    pub(crate) fn behead<E: Engine>(&mut self, id: u64, engine: &mut E) {
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        let was = std::mem::replace(&mut sub.head, Head::Over);
+        if let (Head::Waiting, Some(source), Some(largest)) = (was, sub.source, sub.largest) {
+            let start = sub.from().0;
+            let end = largest.group.saturating_add(1);
+            if start < end {
+                engine.drop_groups(source, Dropped { start, end });
+            }
+        }
+        self.retry();
+    }
+
+    // ---- Datagrams
+
+    /// A datagram came. One for a track that nobody has is lost, as any may be.
+    pub fn datagram<E: Engine, T: Transport>(&mut self, bytes: &[u8], engine: &mut E, session: &mut Session, out: &mut T) {
+        if is_padding(bytes, self.version) {
+            return;
+        }
+        let datagram = match Datagram::read(bytes, self.version) {
+            Ok(datagram) => datagram,
+            Err(_) => return session.close(session::PROTOCOL_VIOLATION, out),
+        };
+        let Some(id) = self.aliases.get(&datagram.alias).copied() else { return };
+        let Some(sub) = self.subs.get(&id) else { return };
+        // Each datagram is a group of one here.
+        let (Some(source), 0, Some(payload)) = (sub.datagrams, datagram.object, datagram.payload) else { return };
+        let object = match props::Object::read(datagram.properties, self.version) {
+            Ok(object) => object,
+            Err(Broken::Track) => return self.malformed(id, engine, session, out),
+            Err(_) => return,
+        };
+        if object.is_fin {
+            return;
+        }
+        // Two at the same time can't have the same number.
+        let Some(ts) = datagram.group.checked_sub(object.tie) else { return };
+        let slab = engine.slab();
+        let mut kept = Kept { ts, payload: None, ext: None };
+        if !payload.is_empty() {
+            kept.payload = slab.append_whole(payload);
+            if kept.payload.is_none() {
+                return;
+            }
+        }
+        if let Some(rest) = object.rest {
+            kept.ext = slab.append_whole(&rest);
+            if kept.ext.is_none() {
+                return kept.release(slab);
+            }
+        }
+        engine.datagram(source, kept);
+    }
+
+    /// Nothing of the track can be trusted.
+    pub(crate) fn malformed<E: Engine, T: Transport>(
+        &mut self,
+        id: u64,
+        engine: &mut E,
+        session: &mut Session,
+        out: &mut T,
+    ) {
+        self.fail(id, engine, session, out);
+    }
+}
+
+fn is_padding(bytes: &[u8], version: Version) -> bool {
+    match moq_coding::coding::Decoder::new(bytes, version.form()).varint() {
+        Ok(kind) => kind == moq_wire_ietf_session::PADDING,
+        Err(_) => false,
+    }
+}
+
+/// The `ext` of the track in a slab. No slab is so small that it has no room for one, unless all are full.
+fn ext<E: Engine>(facts: &Facts, engine: &mut E) -> Option<slab_store::store::SliceRef> {
+    engine.slab().append_whole(facts.ext.as_ref()?)
+}
+
+/// Has the engine open the datagrams of a subscription that goes on, if it wants those and didn't yet.
+fn open_datagrams<E: Engine>(sub: &mut Sub, engine: &mut E) {
+    let (Some(source), Some(facts), false) = (sub.datagrams, &sub.facts, sub.has_datagrams) else { return };
+    let ext = ext(facts, engine);
+    engine.datagrams_opened(source, facts, ext);
+    sub.has_datagrams = true;
+}

@@ -12,9 +12,11 @@ pub from Rattle.route_node.specs.Lists use referred
 from Rattle.route_node.specs.Order use Covered
 from Rattle.route_node.types use
     Upstream, decide-Answer as Answer, decide-RouteDecision as RouteDecision, names-Names as Names, node-Event as Event,
-    node-RouteNode as RouteNode, peers-PeerId as PeerId, waits-Waits as Waits
+    node-RouteNode as RouteNode, peers-Access as Access, peers-PeerId as PeerId, waits-Waits as Waits
 pub from Rattle.route_node.types use Woken
 from Rattle.std.specs.Collections.BTree use BTreeMap, entries, has, keys, lookup
+from Rattle.scope_view.specs use Allows
+from Rattle.scope_view.types use scope-ScopeId as ScopeId
 from RattleGenerated.Prelude use None, Option, Some, ◌≢◌, ◌⊎◌
 from std.Bool use true
 from std.List use List, []
@@ -73,6 +75,19 @@ Waking {A} Reaches all left first now =
 -- What a number reaches: itself.
 abbrev pub Is : ℕ → ℕ → Type 0
 Is it id = it ≡ id
+
+-- The scope that is the peer's grant for this, if it has a session.
+abbrev pub scope_of : RouteNode → PeerId → Access → Option ScopeId
+scope_of node peer access =
+    elim (lookup (nat_cmp peer.field-0) (entries node.peers)) [
+        None ↦ None
+      | Some it ↦ elim access [ Access.Publish ↦ Some it.grants.publish | Access.Subscribe ↦ Some it.grants.subscribe ]
+    ]
+
+-- The peer's grant covers the path now, and so does all that the grant lies within.
+abbrev pub Permits : RouteNode → PeerId → Access → Path → Type 0
+Permits node peer access path =
+    elim (scope_of node peer access) [ None ↦ ⊥ | Some scope ↦ Allows node.permits.scopes.live scope.field-0 path ]
 
 -- A request isn't sent back to the peer that sent it.
 abbrev pub Onward : Option PeerId → Answer → Type 0

@@ -1,0 +1,68 @@
+//! Where a frame goes among the objects of its group.
+
+use live_track::id::{Id, Prev};
+use moq_wire_ietf_data::{ext, props};
+use moq_wire_ietf_wire::Version;
+use slab_store::store::{SliceRef, StreamSlab};
+
+/// Numbers the frames of one group, from its first one on. Every session that has all of them gives each the same number.
+#[derive(Clone, Copy, Drop, Debug)]
+pub(crate) struct Places {
+    key: u64,
+    is_timed: bool,
+    pub(crate) last: Option<u64>,
+}
+
+impl Places {
+    pub(crate) fn new(key: u64, is_timed: bool) -> Places {
+        Places { key, is_timed, last: None }
+    }
+
+    /// The id of an object right after the last one.
+    pub(crate) fn next(&self) -> u64 {
+        match self.last {
+            Some(last) => last.saturating_add(1),
+            None => 0,
+        }
+    }
+
+    /// The next object, which is at `ts`: its id, and how much later that makes it than it is.
+    pub(crate) fn place(&mut self, ts: u64) -> (u64, u64) {
+        let next = self.next();
+        let id = if self.is_timed { ts.saturating_sub(self.key).max(next) } else { next };
+        self.last = Some(id);
+        let tie = if self.is_timed { self.key.saturating_add(id).saturating_sub(ts) } else { 0 };
+        (id, tie)
+    }
+}
+
+/// How many ids just below a group nobody ever used, if that is more than none.
+pub(crate) fn gap(id: Id) -> Option<u64> {
+    let gap = match id.prev() {
+        Prev::First => id.key(),
+        Prev::Group(before) => id.key().saturating_sub(before).saturating_sub(1),
+        Prev::Unknown => 0,
+    };
+    if gap > 0 { Some(gap) } else { None }
+}
+
+/// The properties of an object. Those from another session are in the draft `from`, if they can be read.
+pub(crate) fn properties(
+    kept: Option<&SliceRef>,
+    from: Option<Version>,
+    to: Version,
+    group_gap: Option<u64>,
+    tie: u64,
+    slab: &StreamSlab,
+) -> Vec<u8> {
+    let rest = match (kept.and_then(|kept| slab.get(kept)), from) {
+        (Some(bytes), Some(from)) => ext::object(bytes, from, to),
+        _ => None,
+    };
+    let object = props::Object { group_gap, gap: 0, tie, is_fin: false, rest };
+    match object.write(to) {
+        Some(bytes) => bytes,
+        // What another session made of them doesn't fit any more, so only what says where the object is goes on.
+        None => props::Object { rest: None, ..object }.write(to).unwrap_or(Vec::new()),
+    }
+}

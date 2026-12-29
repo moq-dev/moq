@@ -4,11 +4,11 @@
 
 Implement the primary native wire protocol adapters (**`moq-lite-08-wip`** edge pub/sub + bounded pull, and **`kixel-00-wip` `Service::Moq` (`0x20..0x2F`)** mesh routing + loop-free `SUBSCRIBE_PATH` / `FETCH_PATH` / `DATAGRAMS_PATH`) in native Rattle as small, single-owner, `#![never_panics]`, `#![total]`, memory-bounded sans-IO crates (`rattle/moq_lite08_wire`, `rattle/moq_lite08`, and `rattle/kixel_moq`, `<= ~1,000` LOC each, ~2.5k LOC total), driving `rattle/route_node`, `rattle/track_bridge`, `rattle/track_reader`, `rattle/group_cache`, `rattle/live_track`, and `rattle/live_datagrams`.
 
-Non-goals: `moq-lite-01..07` compatibility (owned by [wire-lite07-compat.md](/quest/0.23/moq-net-redesign/wire-lite07-compat.md)), `moq-transport` IETF support (owned by [wire-ietf.md](/quest/0.23/moq-net-redesign/wire-ietf.md)), `Service::MoqPush` (`0x30..0x3F`, stays in [rattle-kixel-push](/quest/0.24/rattle-kixel-push/README.md)), or `rs/moq-net` cutover.
+Non-goals: `moq-lite-01..07` compatibility (owned by [wire-lite07-compat.md](/quest/0.23/moq-net-redesign/wire-lite07-compat.md)), `moq-transport` IETF support (owned by [`rattle/moq_wire_ietf`](/rattle/README.md)), `Service::MoqPush` (`0x30..0x3F`, stays in [rattle-kixel-push](/quest/0.24/rattle-kixel-push/README.md)), or `rs/moq-net` cutover.
 
 ## Plan
 
-Runs in Wave 3 in parallel with [wire-lite07-compat.md](/quest/0.23/moq-net-redesign/wire-lite07-compat.md) and [wire-ietf.md](/quest/0.23/moq-net-redesign/wire-ietf.md). Implements the specification in [draft-lcurley-moq-lite](/drafts/draft-lcurley-moq-lite.md) and [draft-lcurley-kixel](/drafts/draft-lcurley-kixel.md).
+Runs in Wave 3 in parallel with [wire-lite07-compat.md](/quest/0.23/moq-net-redesign/wire-lite07-compat.md). Implements the specification in [draft-lcurley-moq-lite](/drafts/draft-lcurley-moq-lite.md) and [draft-lcurley-kixel](/drafts/draft-lcurley-kixel.md).
 
 - **Wire codecs (`rattle/moq_lite08_wire`, `<= ~1,000` LOC):**
   - Exact codecs for all `moq-lite-08` messages (`SETUP` with strict RFC 3986 `path-abempty [ "?" query ]` target validation, edge flat `ANNOUNCE`, uni `GOAWAY`, 1-RTT `AUTH` / `AUTH_GRANT` / `AUTH_ERROR`, `TRACKS` with Track Resync always on, `DATAGRAMS` / `DATAGRAMS_UPDATE` / `DATAGRAMS_INFO`, `SUBSCRIBE` / `SUBSCRIBE_UPDATE` / `SUBSCRIBE_OK` / `SUBSCRIBE_END` / `SUBSCRIBE_DROP` / `SUBSCRIBE_SKIP`, `FETCH` / `FETCH_UPDATE { Priority }` / `FETCH_OK` / `FETCH_GROUP` / `FETCH_MISSING`, and uni `GROUP` in both `Payload` and `Timing` modes).

@@ -1,0 +1,2 @@
+# Who has which namespaces, between a session of moq-transport and the route table.
+deps = ["kixel_net", "kixel_route", "scope_view", "route_node", "moq_wire_ietf_wire", "moq_wire_ietf_session"]

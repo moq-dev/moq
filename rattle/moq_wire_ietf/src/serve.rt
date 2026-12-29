@@ -1,0 +1,630 @@
+//! What a peer gets of a live track: the groups of its subscription, and the datagrams.
+
+use std::collections::VecDeque;
+
+use kio::clock::Instant;
+use live_datagrams::{LiveDatagrams, Next as Sent, Reader as Ears};
+use live_track::frame::Payload;
+use live_track::id::Id;
+use live_track::reader::{Cursor, Next, Reader};
+use live_track::ring::End;
+use live_track::track::{LiveTrack, Step};
+use moq_coding::coding::{EncodeError, Encoder};
+use moq_wire_ietf_data::datagram::Datagram;
+use moq_wire_ietf_data::{props, subgroup};
+use moq_wire_ietf_session::{Answer, Open, Rank, Session, Transport};
+use moq_wire_ietf_wire::filter::{Filter, Last, Location, Order};
+use moq_wire_ietf_wire::params::Params;
+use moq_wire_ietf_wire::{Version, error::done, error::request, error::stream};
+use slab_store::store::StreamSlab;
+use track_bridge::{Line, Status};
+
+use crate::facts::{DEFAULT_PRIORITY, Facts};
+use crate::place::{Places, gap, properties};
+
+/// The most groups that one step passes over.
+const MAX_STEPS: usize = 64;
+
+/// What became of a step.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Served {
+    /// It got on, and there may be more to do.
+    Again,
+    /// There is nothing to send, or the transport is full.
+    Pending,
+    /// The request is over, and answered.
+    Over,
+}
+
+/// The properties of the track for an answer to these parameters. `None` if they are too long.
+pub(crate) fn said(facts: &Facts, params: &Params, version: Version) -> Option<Vec<u8>> {
+    if params.properties == Some(false) { Some(Vec::new()) } else { facts.write(version) }
+}
+
+/// The rank of a group for a subscriber that wants the groups in this order.
+pub(crate) fn rank(subscriber: u8, publisher: u8, order: Order, key: u64) -> Rank {
+    let group = match order {
+        Order::Ascending => key,
+        Order::Descending => u64::MAX - key,
+    };
+    Rank { subscriber, publisher, group }
+}
+
+/// Writes what is left of a payload while the stream has room. True once that is all.
+pub(crate) fn write<T: Transport>(
+    payload: &Payload,
+    piece: &mut usize,
+    stream: u64,
+    slab: &StreamSlab,
+    out: &mut T,
+) -> bool {
+    for _ in 0..u64::MAX {
+        let Some(it) = payload.piece(*piece) else { return true };
+        if out.is_full(stream) {
+            return false;
+        }
+        if let Some(bytes) = slab.get(it) {
+            out.write(stream, bytes);
+        }
+        *piece = piece.saturating_add(1);
+    }
+    false
+}
+
+/// A group on its way.
+#[derive(Drop)]
+struct Sending {
+    id: Id,
+    stream: u64,
+    writer: subgroup::Writer,
+    places: Places,
+    /// The next frame.
+    next: u64,
+    /// How many pieces of it went already, once its header did.
+    piece: Option<usize>,
+}
+
+/// The newest object as of when a subscription began.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Cut {
+    pub key: u64,
+    /// How many frames the group had.
+    pub frames: u64,
+    pub location: Location,
+}
+
+/// What there is of a live track now.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// It has no object yet.
+    Empty,
+    /// Its newest object is there.
+    At(Cut),
+    /// Upstream has the newest object, and it is still on its way here.
+    Unknown,
+}
+
+/// The newest object of the track. `is_timed` says whether the track's groups are numbered by time.
+pub fn edge(line: &Line, is_timed: bool) -> Edge {
+    let Some(latest) = line.live_key() else { return Edge::Unknown };
+    let Some(latest) = latest else { return Edge::Empty };
+    let Some(track) = line.track() else { return Edge::Unknown };
+    let Some((_, frames)) = track.frames(latest) else { return Edge::Unknown };
+    if frames > 0 {
+        return match locate(track, latest, frames, is_timed) {
+            Some(cut) => Edge::At(cut),
+            None => Edge::Unknown,
+        };
+    }
+    if track.end_of(latest).is_none() {
+        // Its first frame comes any moment, unless its publisher waits for something.
+        return Edge::Unknown;
+    }
+    Edge::Empty
+}
+
+/// Where the last one of so many frames is.
+fn locate(track: &LiveTrack, key: u64, frames: u64, is_timed: bool) -> Option<Cut> {
+    let mut places = Places::new(key, is_timed);
+    if is_timed {
+        // An object's id depends on those before it, if they were at the same time.
+        let (first, _) = track.frames(key)?;
+        let mut cursor = Cursor::new(key, first);
+        for _ in first..frames {
+            let Step::Frame { frame, .. } = track.next_frame(&mut cursor, Instant::from_nanos(0), None) else {
+                return None;
+            };
+            places.place(frame.ts);
+        }
+    } else {
+        places.last = frames.checked_sub(1);
+    }
+    Some(Cut { key, frames, location: Location { group: key, object: places.last? } })
+}
+
+/// A live subscription of the peer. Its owner reads the line for it, and [steps](Serve::next) it once the line woke it or the
+/// transport has room again.
+#[derive(Drop)]
+pub struct Serve {
+    id: u64,
+    version: Version,
+    params: Params,
+    subscriber: u8,
+    facts: Facts,
+    is_answered: bool,
+    /// `None` until it is answered, and while the peer pauses it.
+    reader: Option<Reader>,
+    cut: Option<Cut>,
+    /// It gets the newest group from the object after that one on.
+    has_tail: bool,
+    /// The last group that it wants.
+    last: Option<u64>,
+    sending: VecDeque<Sending>,
+    streams: u64,
+    is_over: bool,
+}
+
+impl Serve {
+    /// `params` are those of the SUBSCRIBE. It is refused with this code if the peer wants something that we don't have.
+    pub fn new(id: u64, version: Version, params: Params) -> Result<Serve, u64> {
+        if params.is_ranged || params.fill.map_or(false, |fill| fill.is_ranged) {
+            return Err(if version.since(20) { request::INVALID_FILTER } else { request::NOT_SUPPORTED });
+        }
+        let subscriber = params.priority.unwrap_or(DEFAULT_PRIORITY);
+        Ok(Serve {
+            id,
+            version,
+            subscriber,
+            params,
+            facts: Facts::default(),
+            is_answered: false,
+            reader: None,
+            cut: None,
+            has_tail: false,
+            last: None,
+            sending: VecDeque::new(),
+            streams: 0,
+            is_over: false,
+        })
+    }
+
+    /// The parameters that it goes by now.
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// The newest object when it began or went on, up to which a fill or a joining FETCH goes. `None` until it is answered, or if
+    /// there was none.
+    pub fn cut(&self) -> Option<Cut> {
+        self.cut
+    }
+
+    pub fn is_answered(&self) -> bool {
+        self.is_answered
+    }
+
+    /// Whether the peer wants nothing for now. Then its owner may let go of the line until an update says otherwise.
+    pub fn is_paused(&self) -> bool {
+        self.params.forward == Some(false)
+    }
+
+    /// Another stream was opened for it: that of a fill.
+    pub fn filled(&mut self) {
+        self.streams = self.streams.saturating_add(1);
+    }
+
+    /// Finds where it begins, which is `None` until the track says that.
+    fn join(&mut self, line: &Line, is_timed: bool) -> Option<Reader> {
+        let (cut, live) = match edge(line, is_timed) {
+            Edge::Unknown if line.has_ended() && line.track().is_some() => (None, 0),
+            Edge::Unknown => return None,
+            Edge::Empty => (None, 0),
+            Edge::At(cut) => (Some(cut), cut.key),
+        };
+        let mut from = live;
+        self.has_tail = false;
+        self.last = None;
+        match self.params.filter {
+            // Nobody asked for less, and what is over is there for a FETCH.
+            None | Some(Filter::All) | Some(Filter::Back(1)) => {}
+            Some(Filter::Next) => self.has_tail = cut.is_some(),
+            Some(Filter::Back(0)) => from = if cut.is_some() { live.saturating_add(1) } else { 0 },
+            Some(Filter::Back(groups)) => {
+                // Only groups that are numbered one by one can be counted.
+                from = if is_timed { live } else { live.saturating_add(1).saturating_sub(groups) };
+            }
+            Some(Filter::Range { start, last }) => {
+                from = start.group;
+                self.last = last.map(|Last { group, .. }| group);
+            }
+        }
+        self.cut = cut;
+        Some(Reader::new(from, None))
+    }
+
+    /// Answers it once that can be done.
+    fn begin<T: Transport>(&mut self, line: &Line, facts: &Facts, session: &mut Session, out: &mut T) -> Served {
+        let Some(reader) = self.join(line, facts.timescale > 0) else { return Served::Pending };
+        let Some(properties) = said(facts, &self.params, self.version) else {
+            session.refuse(self.id, request::UNSUPPORTED_EXTENSION, out);
+            return self.end();
+        };
+        let params = Params { largest: self.cut.map(|cut| cut.location), ..Params::default() };
+        self.facts = facts.clone();
+        self.is_answered = true;
+        if !self.is_paused() {
+            self.reader = Some(reader);
+        }
+        // No other request of the peer has this id, so no other track has it as its alias.
+        if !session.accept(self.id, Answer::Subscribed { alias: self.id, params, properties }, out) {
+            return self.end();
+        }
+        Served::Again
+    }
+
+    fn end(&mut self) -> Served {
+        self.is_over = true;
+        Served::Over
+    }
+
+    /// The peer sent an update once this was answered. It says where the newest object is by now, or an error that ends the
+    /// subscription. If the update asks for a fill, that is a [`Reply`](crate::Reply) with the update's id.
+    pub fn update<T: Transport>(&mut self, params: &Params, line: &Line, out: &mut T) -> Result<Option<Cut>, u64> {
+        if params.is_ranged || params.fill.map_or(false, |fill| fill.is_ranged) {
+            return Err(request::INVALID_FILTER);
+        }
+        if params.new_group.is_some() {
+            return Err(request::NOT_SUPPORTED);
+        }
+        match params.filter {
+            None => {}
+            Some(Filter::Range { start, last }) => {
+                self.last = last.map(|Last { group, .. }| group);
+                if let Some(reader) = &self.reader {
+                    if start.group > reader.low() {
+                        self.reader = Some(Reader::new(start.group, None));
+                    }
+                }
+                self.params.filter = params.filter;
+            }
+            Some(filter) if self.params.filter == Some(filter) => {}
+            Some(_) => return Err(request::NOT_SUPPORTED),
+        }
+        if let Some(priority) = params.priority {
+            self.subscriber = priority;
+            self.params.priority = Some(priority);
+            for sending in self.sending.iter() {
+                out.rank(sending.stream, self.rank(sending.id.key()));
+            }
+        }
+        let was_paused = self.is_paused();
+        if params.forward.is_some() {
+            self.params.forward = params.forward;
+        }
+        let is_timed = self.facts.timescale > 0;
+        if self.is_paused() {
+            self.reader = None;
+            self.reset_all(out);
+        } else if was_paused {
+            // Nothing carries over from before the pause.
+            self.reader = Some(self.join(line, is_timed).unwrap_or(Reader::new(0, None)));
+        }
+        Ok(match edge(line, is_timed) {
+            Edge::At(cut) => Some(cut),
+            Edge::Empty | Edge::Unknown => None,
+        })
+    }
+
+    fn reset_all<T: Transport>(&mut self, out: &mut T) {
+        for sending in std::mem::take(&mut self.sending) {
+            out.reset(sending.stream, stream::CANCELLED);
+        }
+    }
+
+    fn rank(&self, key: u64) -> Rank {
+        rank(self.subscriber, self.facts.priority, self.params.order.unwrap_or(Order::Descending), key)
+    }
+
+    /// The peer is gone, or doesn't want it any more: gives up each stream.
+    pub fn close<T: Transport>(&mut self, out: &mut T) {
+        self.reset_all(out);
+        self.is_over = true;
+    }
+
+    /// The peer has no use for one of its streams. False if it has none of this number.
+    pub fn stopped<T: Transport>(&mut self, stream: u64, out: &mut T) -> bool {
+        let Some(at) = self.sending.iter().position(|it| it.stream == stream) else { return false };
+        self.sending.remove(at);
+        out.reset(stream, stream::CANCELLED);
+        true
+    }
+
+    /// Ends the subscription, whose streams have to be over.
+    fn finish<T: Transport>(&mut self, status: u64, session: &mut Session, out: &mut T) -> Served {
+        session.done(self.id, status, self.streams, out);
+        self.end()
+    }
+
+    /// The next thing that the peer gets. `facts` are those of the track once the line has one, and the same each time.
+    pub fn next<T: Transport>(
+        &mut self,
+        line: &Line,
+        facts: &Facts,
+        slab: &StreamSlab,
+        now: Instant,
+        session: &mut Session,
+        out: &mut T,
+    ) -> Served {
+        if self.is_over {
+            return Served::Over;
+        }
+        if !self.is_answered {
+            if line.status() == Status::Failed {
+                session.refuse(self.id, request::DOES_NOT_EXIST, out);
+                return self.end();
+            }
+            return self.begin(line, facts, session, out);
+        }
+        let Some(track) = line.track() else { return Served::Pending };
+        let mut is_busy = false;
+        for _ in 0..self.sending.len() {
+            let Some(mut sending) = self.sending.pop_front() else { break };
+            match self.send(&mut sending, track, slab, now, out) {
+                Ok(Going::On) => {
+                    is_busy = true;
+                    self.sending.push_back(sending);
+                }
+                Ok(Going::Wait) => self.sending.push_back(sending),
+                Ok(Going::Over) => is_busy = true,
+                Err(_) => {
+                    out.reset(sending.stream, stream::INTERNAL_ERROR);
+                    is_busy = true;
+                }
+            }
+        }
+        let mut has_more = false;
+        for step in 0..MAX_STEPS {
+            let Some(reader) = &mut self.reader else { break };
+            has_more = step == MAX_STEPS - 1;
+            match track.next_group(reader, now) {
+                Next::Group(id) => {
+                    if self.last.map_or(true, |last| id.key() <= last) && self.open(id, track, session, out).is_ok() {
+                        return Served::Again;
+                    }
+                }
+                Next::Skipped(_) | Next::Dropped { .. } => {}
+                Next::End(_) => {
+                    if self.sending.is_empty() {
+                        return self.finish(done::TRACK_ENDED, session, out);
+                    }
+                    has_more = false;
+                    break;
+                }
+                Next::Closed => {
+                    self.close(out);
+                    return self.finish(done::INTERNAL_ERROR, session, out);
+                }
+                Next::Pending => {
+                    if self.sending.is_empty() {
+                        if line.status() == Status::Failed {
+                            return self.finish(done::INTERNAL_ERROR, session, out);
+                        }
+                        if self.last.map_or(false, |last| track.live_key().map_or(false, |live| live > last)) {
+                            // Later drafts have no word for that, and a peer takes any other for an error.
+                            let is_new = self.version.since(20);
+                            let status = if is_new { done::TRACK_ENDED } else { done::SUBSCRIPTION_ENDED };
+                            return self.finish(status, session, out);
+                        }
+                    }
+                    has_more = false;
+                    break;
+                }
+            }
+        }
+        if is_busy || has_more { Served::Again } else { Served::Pending }
+    }
+
+    /// Opens the stream of a group.
+    fn open<T: Transport>(
+        &mut self,
+        id: Id,
+        track: &LiveTrack,
+        session: &mut Session,
+        out: &mut T,
+    ) -> Result<(), EncodeError> {
+        let key = id.key();
+        let is_timed = self.facts.timescale > 0;
+        let first = track.frames(key).map_or(0, |frames| frames.0);
+        let mut places = Places::new(key, is_timed);
+        let mut next = first;
+        match self.cut {
+            Some(cut) if self.has_tail && cut.key == key => {
+                // The peer has what is before that, or asks for it.
+                next = cut.frames.max(first);
+                places.last = Some(cut.location.object);
+            }
+            _ => {
+                if first > 0 && !is_timed {
+                    places.last = first.checked_sub(1);
+                }
+            }
+        }
+        let has_properties = is_timed || self.facts.ext.is_some() || gap(id).is_some();
+        let header = subgroup::Header {
+            alias: self.id,
+            group: key,
+            // It is the track's.
+            priority: None,
+            has_properties,
+            has_end: false,
+            has_first: next == 0,
+        };
+        let mut w = Encoder::new(Vec::new(), self.version.form());
+        let writer = subgroup::Writer::new(header, &mut w)?;
+        self.streams = self.streams.saturating_add(1);
+        let stream = session.open(Open::Data(self.rank(key)), out);
+        out.write(stream, &w.finish());
+        self.sending.push_back(Sending { id, stream, writer, places, next, piece: None });
+        Ok(())
+    }
+
+    /// Goes on with a group.
+    fn send<T: Transport>(
+        &self,
+        sending: &mut Sending,
+        track: &LiveTrack,
+        slab: &StreamSlab,
+        now: Instant,
+        out: &mut T,
+    ) -> Result<Going, EncodeError> {
+        let Sending { id, stream, writer, places, next, piece } = sending;
+        if out.is_full(*stream) {
+            return Ok(Going::Wait);
+        }
+        let mut cursor = Cursor::new(id.key(), *next);
+        let mut w = Encoder::new(Vec::new(), self.version.form());
+        match track.next_frame(&mut cursor, now, None) {
+            Step::Frame { frame, .. } => {
+                if piece.is_none() {
+                    let (object, tie) = places.place(frame.ts);
+                    let group_gap = if *next == 0 { gap(*id) } else { None };
+                    let from = self.facts.version();
+                    let list = properties(frame.ext.as_ref(), from, self.version, group_gap, tie, slab);
+                    writer.object(object, &list, frame.payload.len(), &mut w)?;
+                    out.write(*stream, &w.finish());
+                }
+                let mut at = piece.unwrap_or(0);
+                if write(&frame.payload, &mut at, *stream, slab, out) {
+                    *piece = None;
+                    *next = next.saturating_add(1);
+                } else {
+                    *piece = Some(at);
+                }
+                Ok(Going::On)
+            }
+            Step::Pending => Ok(Going::Wait),
+            Step::End(End::Complete { end_ts }) => {
+                if let (Some(ts), true) = (end_ts, self.facts.timescale > 0) {
+                    let (object, tie) = places.place(ts);
+                    let fin = props::Object { tie, is_fin: true, ..props::Object::default() };
+                    writer.object(object, &fin.write(self.version).unwrap_or(Vec::new()), 0, &mut w)?;
+                }
+                writer.end(places.next(), false, &mut w)?;
+                out.write(*stream, &w.finish());
+                out.finish(*stream);
+                Ok(Going::Over)
+            }
+            // A stream that is finished would say that this was all.
+            Step::End(End::Incomplete(_)) | Step::Evicted { .. } => {
+                out.reset(*stream, stream::TOO_FAR_BEHIND);
+                Ok(Going::Over)
+            }
+            Step::Stale => {
+                out.reset(*stream, stream::DELIVERY_TIMEOUT);
+                Ok(Going::Over)
+            }
+            Step::Skipped => {
+                out.reset(*stream, stream::CANCELLED);
+                Ok(Going::Over)
+            }
+        }
+    }
+}
+
+/// What a stream does next.
+enum Going {
+    On,
+    Wait,
+    Over,
+}
+
+/// The datagrams of a track, for a peer that asked for the track.
+#[derive(Drop)]
+pub struct Datagrams {
+    id: u64,
+    version: Version,
+    facts: Facts,
+    reader: Ears,
+    /// The group of the last one.
+    last: Option<u64>,
+    is_alone: bool,
+}
+
+impl Datagrams {
+    /// Those beside the groups of a request that a [`Serve`] answers. That one says when the request is over.
+    pub fn beside(id: u64, track: &LiveDatagrams, facts: &Facts, version: Version) -> Datagrams {
+        // moq-transport has no word for how long one may wait, so none is too old.
+        Datagrams { id, version, facts: facts.clone(), reader: track.reader(None), last: None, is_alone: false }
+    }
+
+    /// Answers the request of a track that has no groups. `None` if it is gone, or if we can't say what the track is.
+    pub fn accept<T: Transport>(
+        id: u64,
+        params: &Params,
+        track: &LiveDatagrams,
+        facts: &Facts,
+        session: &mut Session,
+        out: &mut T,
+    ) -> Option<Datagrams> {
+        let version = session.version();
+        let Some(properties) = said(facts, params, version) else {
+            session.refuse(id, request::UNSUPPORTED_EXTENSION, out);
+            return None;
+        };
+        if !session.accept(id, Answer::Subscribed { alias: id, params: Params::default(), properties }, out) {
+            return None;
+        }
+        Some(Datagrams { is_alone: true, ..Datagrams::beside(id, track, facts, version) })
+    }
+
+    /// Sends the next one.
+    pub fn next<T: Transport>(
+        &mut self,
+        track: &LiveDatagrams,
+        slab: &StreamSlab,
+        now: Instant,
+        session: &mut Session,
+        out: &mut T,
+    ) -> Served {
+        match track.poll(&mut self.reader, now) {
+            Sent::Got { datagram, .. } => {
+                // Each is a group of its own, so two at the same time can't both have that as their number.
+                let group = match self.last {
+                    Some(last) => datagram.ts.max(last.saturating_add(1)),
+                    None => datagram.ts,
+                };
+                self.last = Some(group);
+                let tie = if self.facts.timescale > 0 { group.saturating_sub(datagram.ts) } else { 0 };
+                let list = properties(datagram.ext.as_ref(), self.facts.version(), self.version, None, tie, slab);
+                let payload = match &datagram.payload {
+                    Some(payload) => slab.get(payload).unwrap_or(&[]),
+                    None => &[],
+                };
+                let object = Datagram {
+                    alias: self.id,
+                    group,
+                    object: 0,
+                    priority: None,
+                    is_end: false,
+                    properties: &list,
+                    payload: Some(payload),
+                };
+                if let Ok(bytes) = object.write(self.version) {
+                    out.datagram(&bytes);
+                }
+                Served::Again
+            }
+            Sent::Lost(_) => Served::Again,
+            Sent::Pending => Served::Pending,
+            Sent::End => self.end(done::TRACK_ENDED, session, out),
+            Sent::Closed => self.end(done::INTERNAL_ERROR, session, out),
+        }
+    }
+
+    fn end<T: Transport>(&self, status: u64, session: &mut Session, out: &mut T) -> Served {
+        if self.is_alone {
+            session.done(self.id, status, 0, out);
+        }
+        Served::Over
+    }
+}

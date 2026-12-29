@@ -8,7 +8,7 @@ Non-goals: changing published `moq-lite-01..07` wire bytes (`AGENTS.md`: never b
 
 ## Plan
 
-Runs in Wave 3 in parallel with [wire-lite08.md](/quest/0.23/moq-net-redesign/wire-lite08.md) and [wire-ietf.md](/quest/0.23/moq-net-redesign/wire-ietf.md).
+Runs in Wave 3 in parallel with [wire-lite08.md](/quest/0.23/moq-net-redesign/wire-lite08.md).
 
 - **Why `moq-lite-07` bridging is clean with `(key = start_ts, prev: Prev)`:**
   - `lite-07`'s `Group Start` IS our core `key: u64`: **zero key-remapping tables** and **zero failover loss across mixed `0.22 <-> 0.23` relay clusters!**

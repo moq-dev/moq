@@ -1,0 +1,800 @@
+//! SETUP and the requests.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use kixel_net::Path;
+use moq_coding::coding::Decoder;
+use moq_wire_ietf_data::fetch::FETCH;
+use moq_wire_ietf_data::subgroup::is_subgroup;
+use moq_wire_ietf_wire::filter::{Last, Location};
+use moq_wire_ietf_wire::message::{self, Message, Track, Wanted};
+use moq_wire_ietf_wire::params::Params;
+use moq_wire_ietf_wire::setup::{MAX_REQUEST_UPDATES, SETUP, Setup};
+use moq_wire_ietf_wire::{Fault, Version, error::done, error::request, error::session, error::stream, names};
+
+use crate::transport::{Open, Transport};
+
+/// A stream or a datagram that is only there to fill the link.
+pub const PADDING: u64 = 0x132b3e28;
+/// No request has this id or a higher one.
+const MAX_REQUEST_ID: u64 = 1 << 62;
+
+/// What a request is about.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Subscribe,
+    Status,
+    Fetch,
+    /// PUBLISH_NAMESPACE.
+    Announce,
+    /// SUBSCRIBE_NAMESPACE.
+    Discover,
+    /// SUBSCRIBE_TRACKS.
+    List,
+    /// PUBLISH.
+    Offer,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum Ask {
+    Subscribe { track: Track, params: Params },
+    /// TRACK_STATUS.
+    Status { track: Track, params: Params },
+    Fetch { wanted: Wanted, params: Params },
+    /// PUBLISH_NAMESPACE.
+    Announce { namespace: Path, params: Params },
+    /// SUBSCRIBE_NAMESPACE.
+    Discover { prefix: Path, params: Params },
+    /// SUBSCRIBE_TRACKS, which the peer can't ask of us.
+    List { prefix: Path, params: Params },
+    /// PUBLISH, which only the peer sends. Once it is taken, it is a subscription as if we had asked for it.
+    Offer { track: Track, alias: u64, params: Params, properties: Vec<u8> },
+}
+
+impl Ask {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Ask::Subscribe { .. } => Kind::Subscribe,
+            Ask::Status { .. } => Kind::Status,
+            Ask::Fetch { .. } => Kind::Fetch,
+            Ask::Announce { .. } => Kind::Announce,
+            Ask::Discover { .. } => Kind::Discover,
+            Ask::List { .. } => Kind::List,
+            Ask::Offer { .. } => Kind::Offer,
+        }
+    }
+
+    fn message(self, id: u64) -> Message {
+        match self {
+            Ask::Subscribe { track, params } => Message::Subscribe { id, track, params },
+            Ask::Status { track, params } => Message::TrackStatus { id, track, params },
+            Ask::Fetch { wanted, params } => Message::Fetch { id, wanted, params },
+            Ask::Announce { namespace, params } => Message::PublishNamespace { id, namespace, params },
+            Ask::Discover { prefix, params } => Message::SubscribeNamespace { id, prefix, params },
+            Ask::List { prefix, params } => Message::SubscribeTracks { id, prefix, params },
+            Ask::Offer { track, alias, params, properties } => {
+                Message::Publish { id, track, alias, params, properties }
+            }
+        }
+    }
+}
+
+/// How a request is answered at first.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum Answer {
+    Subscribed { alias: u64, params: Params, properties: Vec<u8> },
+    /// The newest object is `largest` if that is among what was asked for. It is all that goes from draft 23 on, and what comes is then
+    /// an [`Ok`](Answer::Ok). Before that only the others do.
+    Fetched { is_end: bool, end: Last, largest: Option<Location>, properties: Vec<u8> },
+    Ok { params: Params, properties: Vec<u8> },
+}
+
+/// What the peer did.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum Event {
+    /// Its SETUP came. What it sent before that waits, so try each stream again that was put off.
+    Opened(Setup),
+    /// It wants something. It needs an [`accept`](Session::accept) or a [`refuse`](Session::refuse).
+    Asked { id: u64, ask: Ask },
+    /// It wants that otherwise. `update` is the id of what it sent, and it needs an [`updated`](Session::updated).
+    Updated { id: u64, update: u64, params: Params },
+    /// It took our request.
+    Accepted { id: u64, answer: Answer },
+    /// It didn't, which was the last of that.
+    Refused { id: u64, code: u64 },
+    /// What came of our update.
+    Settled { id: u64, is_ok: bool, params: Params },
+    /// A namespace is there or no longer is, below the prefix that we asked for.
+    Found { id: u64, suffix: Path, is_there: bool },
+    /// It has a track below the prefix that we asked for the tracks of, and doesn't offer it.
+    Skipped { id: u64, suffix: Path, name: String },
+    /// It offered a track of this namespace in a way that we can't take, and was refused.
+    Missed(Path),
+    /// It ended the subscription, for which it opened so many streams. Nothing else of the request follows.
+    Done { id: u64, status: u64, streams: u64 },
+    /// The request is over on either side.
+    Gone { id: u64 },
+    /// It wants to go, and names where else to connect. It says so but once.
+    Leaving { uri: String, timeout: u64 },
+    /// The session closed with this code, and nothing of it is left.
+    Closed(u64),
+}
+
+/// What became of what a stream brought.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Flow {
+    Taken,
+    /// It has to wait for the peer's SETUP.
+    Later,
+    /// It has objects, which are none of the session's business from now on. These bytes come before whatever is left.
+    Data(Vec<u8>),
+}
+
+/// How far a request is.
+#[derive(Drop)]
+struct Request {
+    id: u64,
+    kind: Kind,
+    is_ours: bool,
+    is_answered: bool,
+    /// How many updates have no answer yet.
+    updates: u64,
+    /// We gave it up, and wait for the peer to do the same.
+    is_withdrawn: bool,
+}
+
+impl Request {
+    fn new(id: u64, kind: Kind, is_ours: bool) -> Request {
+        Request { id, kind, is_ours, is_answered: false, updates: 0, is_withdrawn: false }
+    }
+
+    /// Whether the peer is the one that publishes. It answers our updates, and says when that is over.
+    fn is_pull(&self) -> bool {
+        self.is_ours || self.kind == Kind::Offer
+    }
+}
+
+#[derive(Drop)]
+enum Role {
+    /// The peer's, which has yet to say what for.
+    New,
+    Control,
+    /// The peer's, whose request has yet to come.
+    Blank,
+    Request(Request),
+}
+
+#[derive(Drop)]
+struct Stream {
+    role: Role,
+    /// The start of a message, or of the stream's type.
+    buf: Vec<u8>,
+}
+
+/// Why a stream has nothing more to say.
+enum Stop {
+    /// Only this stream, which is seen to.
+    Stream,
+    Session(u64),
+}
+
+#[derive(Drop)]
+pub struct Session {
+    version: Version,
+    is_client: bool,
+    setup: Setup,
+    peer: Option<Setup>,
+    is_closed: bool,
+    is_leaving: bool,
+    control: u64,
+    next_stream: u64,
+    next_peer: u64,
+    next_id: u64,
+    streams: BTreeMap<u64, Stream>,
+    /// The stream of each request, by its id.
+    requests: BTreeMap<u64, u64>,
+    events: VecDeque<Event>,
+}
+
+const VIOLATION: Stop = Stop::Session(session::PROTOCOL_VIOLATION);
+
+impl Session {
+    /// `setup` is what this side says of itself.
+    pub fn new(version: Version, is_client: bool, setup: Setup) -> Session {
+        Session {
+            version,
+            is_client,
+            setup,
+            peer: None,
+            is_closed: false,
+            is_leaving: false,
+            control: 0,
+            next_stream: 0,
+            next_peer: 1,
+            next_id: if is_client { 0 } else { 1 },
+            streams: BTreeMap::new(),
+            requests: BTreeMap::new(),
+            events: VecDeque::new(),
+        }
+    }
+
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    pub fn is_client(&self) -> bool {
+        self.is_client
+    }
+
+    /// What the peer says of itself, once it did.
+    pub fn peer(&self) -> Option<&Setup> {
+        self.peer.as_ref()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.is_closed
+    }
+
+    /// What happened, in order. Take each after every call.
+    pub fn event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    /// Whether the request is still open.
+    pub fn has(&self, id: u64) -> bool {
+        self.requests.contains_key(&id)
+    }
+
+    // ---- Streams
+
+    /// Sends the SETUP. It comes first.
+    pub fn start<T: Transport>(&mut self, out: &mut T) {
+        self.control = self.open(Open::Control, out);
+        match Message::setup(&self.setup, self.version).and_then(|message| message.write(self.version)) {
+            Ok(bytes) => out.write(self.control, &bytes),
+            // Whoever made it gave it something too long.
+            Err(_) => self.close(session::INTERNAL_ERROR, out),
+        }
+    }
+
+    /// Opens a stream, for the session or for objects.
+    pub fn open<T: Transport>(&mut self, what: Open, out: &mut T) -> u64 {
+        let stream = self.next_stream;
+        self.next_stream = stream.saturating_add(2);
+        out.open(stream, what);
+        stream
+    }
+
+    /// The peer opened a stream. This is its number.
+    pub fn accepted(&mut self, is_bidi: bool) -> u64 {
+        let stream = self.next_peer;
+        self.next_peer = stream.saturating_add(2);
+        if !self.is_closed {
+            let role = if is_bidi { Role::Blank } else { Role::New };
+            self.streams.insert(stream, Stream { role, buf: Vec::new() });
+        }
+        stream
+    }
+
+    /// Takes what came on a stream that isn't for objects.
+    pub fn recv<T: Transport>(&mut self, stream: u64, bytes: &mut &[u8], out: &mut T) -> Flow {
+        let Some(mut it) = self.streams.remove(&stream) else {
+            *bytes = &[];
+            return Flow::Taken;
+        };
+        if let Role::New = it.role {
+            // The type is short, so this is done after a few bytes.
+            let before = it.buf.len();
+            for byte in bytes.iter().take(9) {
+                it.buf.push(*byte);
+            }
+            let Ok(kind) = Decoder::new(&it.buf, self.version.form()).varint() else {
+                *bytes = &[];
+                self.streams.insert(stream, it);
+                return Flow::Taken;
+            };
+            if is_subgroup(kind) || kind == FETCH {
+                it.buf.truncate(before);
+                return Flow::Data(it.buf);
+            }
+            if kind == PADDING {
+                *bytes = &[];
+                out.stop(stream, stream::CANCELLED);
+                return Flow::Taken;
+            }
+            if kind != SETUP || self.peer.is_some() || self.has_control() {
+                self.close(session::PROTOCOL_VIOLATION, out);
+                return Flow::Taken;
+            }
+            it.buf.truncate(before);
+            it.role = Role::Control;
+        }
+        if self.peer.is_none() && !matches!(it.role, Role::Control) {
+            self.streams.insert(stream, it);
+            return Flow::Later;
+        }
+        it.buf.extend_from_slice(*bytes);
+        *bytes = &[];
+        match self.messages(stream, &mut it, out) {
+            Ok(()) => {
+                if !self.is_closed {
+                    self.streams.insert(stream, it);
+                }
+            }
+            Err(Stop::Stream) => {}
+            Err(Stop::Session(code)) => self.close(code, out),
+        }
+        Flow::Taken
+    }
+
+    /// Whether the peer's control stream began.
+    fn has_control(&self) -> bool {
+        self.streams.values().any(|it| matches!(it.role, Role::Control))
+    }
+
+    fn messages<T: Transport>(&mut self, stream: u64, it: &mut Stream, out: &mut T) -> Result<(), Stop> {
+        let buf = std::mem::take(&mut it.buf);
+        let mut rest = buf.as_slice();
+        for _ in 0..=buf.len() {
+            let raw = match message::split(rest, self.version) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => break,
+                Err(_) => return Err(VIOLATION),
+            };
+            rest = rest.get(raw.len..).unwrap_or(&[]);
+            match Message::read(raw, self.version) {
+                Ok(message) => self.take(stream, &mut it.role, message, out)?,
+                Err(Fault::Session(code)) => return Err(Stop::Session(code)),
+                Err(Fault::Request(code)) => return Err(self.fault(stream, &it.role, code, out)),
+            }
+        }
+        it.buf = rest.to_vec();
+        Ok(())
+    }
+
+    /// The request or the update that came last is one that we can't take, though nothing is wrong with the session.
+    fn fault<T: Transport>(&mut self, stream: u64, role: &Role, code: u64, out: &mut T) -> Stop {
+        self.send(stream, &Message::Error { code, retry: 0, reason: String::new() }, out);
+        if let Role::Request(Request { id, kind, is_ours: false, is_answered, .. }) = role {
+            if *kind == Kind::Subscribe && *is_answered {
+                self.send_done(stream, done::UPDATE_FAILED, u64::MAX, out);
+            }
+            self.requests.remove(id);
+            self.events.push_back(Event::Gone { id: *id });
+        }
+        out.finish(stream);
+        out.stop(stream, stream::CANCELLED);
+        Stop::Stream
+    }
+
+    fn take<T: Transport>(&mut self, stream: u64, role: &mut Role, message: Message, out: &mut T) -> Result<(), Stop> {
+        match role {
+            Role::New => Err(VIOLATION),
+            Role::Control => self.control(message),
+            Role::Blank => {
+                *role = Role::Request(self.asked(stream, message, out)?);
+                Ok(())
+            }
+            Role::Request(request) if request.is_pull() => self.answered(stream, request, message, out),
+            Role::Request(request) => self.changed(request, message),
+        }
+    }
+
+    fn control(&mut self, message: Message) -> Result<(), Stop> {
+        match message {
+            Message::Setup(body) if self.peer.is_none() => match Setup::read(&body, !self.is_client, self.version) {
+                Ok(setup) => {
+                    self.peer = Some(setup.clone());
+                    self.events.push_back(Event::Opened(setup));
+                    Ok(())
+                }
+                Err(Fault::Session(code)) => Err(Stop::Session(code)),
+                Err(Fault::Request(_)) => Err(VIOLATION),
+            },
+            Message::GoAway { uri, timeout } if self.peer.is_some() => {
+                // Only a server knows of another one.
+                if !self.is_client && !uri.is_empty() {
+                    return Err(VIOLATION);
+                }
+                if !self.is_leaving {
+                    self.is_leaving = true;
+                    self.events.push_back(Event::Leaving { uri, timeout });
+                }
+                Ok(())
+            }
+            _ => Err(VIOLATION),
+        }
+    }
+
+    // ---- Requests of the peer
+
+    /// Whether the peer may give this id to something new.
+    fn is_fresh(&self, id: u64) -> bool {
+        let parity = if self.is_client { 1 } else { 0 };
+        id < MAX_REQUEST_ID && id % 2 == parity && !self.requests.contains_key(&id)
+    }
+
+    fn asked<T: Transport>(&mut self, stream: u64, message: Message, out: &mut T) -> Result<Request, Stop> {
+        let mut missed = None;
+        let (id, ask) = match message {
+            Message::Subscribe { id, track, params } => (id, Ok(Ask::Subscribe { track, params })),
+            Message::TrackStatus { id, track, params } => (id, Ok(Ask::Status { track, params })),
+            Message::Fetch { id, wanted, params } => (id, Ok(Ask::Fetch { wanted, params })),
+            Message::PublishNamespace { id, namespace, params } => (id, Ok(Ask::Announce { namespace, params })),
+            Message::SubscribeNamespace { id, prefix, params } => (id, Ok(Ask::Discover { prefix, params })),
+            Message::Publish { id, track, alias, params, properties } => {
+                (id, Ok(Ask::Offer { track, alias, params, properties }))
+            }
+            Message::PublishUnfit { id, namespace, code } => {
+                missed = Some(namespace);
+                (id, Err(code))
+            }
+            // We don't offer tracks.
+            Message::SubscribeTracks { id, .. } => (id, Err(request::NOT_SUPPORTED)),
+            _ => return Err(VIOLATION),
+        };
+        if !self.is_fresh(id) {
+            return Err(Stop::Session(session::INVALID_REQUEST_ID));
+        }
+        let ask = match ask {
+            Ok(ask) if self.version.since(20) && is_reserved(&ask) => Err(request::DOES_NOT_EXIST),
+            ask => ask,
+        };
+        match ask {
+            Ok(ask) => {
+                let kind = ask.kind();
+                self.requests.insert(id, stream);
+                self.events.push_back(Event::Asked { id, ask });
+                Ok(Request::new(id, kind, false))
+            }
+            Err(code) => {
+                if let Some(namespace) = missed {
+                    self.events.push_back(Event::Missed(namespace));
+                }
+                Err(self.fault(stream, &Role::Blank, code, out))
+            }
+        }
+    }
+
+    /// Whatever else comes after the peer's request.
+    fn changed(&mut self, request: &mut Request, message: Message) -> Result<(), Stop> {
+        match message {
+            Message::Update { id, params } if request.kind != Kind::Status => {
+                if !self.is_fresh(id) {
+                    return Err(Stop::Session(session::INVALID_REQUEST_ID));
+                }
+                if request.updates >= MAX_REQUEST_UPDATES {
+                    return Err(VIOLATION);
+                }
+                request.updates = request.updates.saturating_add(1);
+                self.events.push_back(Event::Updated { id: request.id, update: id, params });
+                Ok(())
+            }
+            // It says where to go with this one request, which has nowhere else to go.
+            Message::GoAway { .. } => Ok(()),
+            _ => Err(VIOLATION),
+        }
+    }
+
+    // ---- Answers of the peer
+
+    fn answered<T: Transport>(
+        &mut self,
+        stream: u64,
+        request: &mut Request,
+        message: Message,
+        out: &mut T,
+    ) -> Result<(), Stop> {
+        let id = request.id;
+        if request.is_withdrawn || matches!(message, Message::GoAway { .. }) {
+            return Ok(());
+        }
+        if request.is_ours && !request.is_answered {
+            let answer = match (message, request.kind) {
+                (Message::Error { code, .. }, _) => {
+                    self.requests.remove(&id);
+                    self.events.push_back(Event::Refused { id, code });
+                    out.finish(stream);
+                    return Err(Stop::Stream);
+                }
+                (Message::SubscribeOk { alias, params, properties }, Kind::Subscribe) => {
+                    Answer::Subscribed { alias, params, properties }
+                }
+                (Message::FetchOk { is_end, end, properties }, Kind::Fetch) => {
+                    Answer::Fetched { is_end, end, largest: None, properties }
+                }
+                (Message::Ok { params, properties }, Kind::Fetch) if self.version.since(23) => {
+                    Answer::Ok { params, properties }
+                }
+                (Message::Ok { params, properties }, Kind::Status | Kind::Announce | Kind::Discover | Kind::List) => {
+                    Answer::Ok { params, properties }
+                }
+                _ => return Err(VIOLATION),
+            };
+            request.is_answered = true;
+            self.events.push_back(Event::Accepted { id, answer });
+            return Ok(());
+        }
+        match (message, request.kind) {
+            (Message::Ok { params, .. }, _) if request.updates > 0 => {
+                request.updates = request.updates.saturating_sub(1);
+                self.events.push_back(Event::Settled { id, is_ok: true, params });
+                Ok(())
+            }
+            (Message::Error { .. }, _) if request.updates > 0 => {
+                request.updates = request.updates.saturating_sub(1);
+                self.events.push_back(Event::Settled { id, is_ok: false, params: Params::default() });
+                Ok(())
+            }
+            (Message::Namespace(suffix), Kind::Discover) => {
+                self.events.push_back(Event::Found { id, suffix, is_there: true });
+                Ok(())
+            }
+            (Message::NamespaceDone(suffix), Kind::Discover) => {
+                self.events.push_back(Event::Found { id, suffix, is_there: false });
+                Ok(())
+            }
+            (Message::PublishSkipped { suffix, name }, Kind::List) => {
+                self.events.push_back(Event::Skipped { id, suffix, name });
+                Ok(())
+            }
+            (Message::PublishDone { status, streams, .. }, Kind::Subscribe | Kind::Offer) => {
+                self.requests.remove(&id);
+                self.events.push_back(Event::Done { id, status, streams });
+                out.finish(stream);
+                Err(Stop::Stream)
+            }
+            _ => Err(VIOLATION),
+        }
+    }
+
+    // ---- How streams end
+
+    /// The peer finished a stream that isn't for objects.
+    pub fn fin<T: Transport>(&mut self, stream: u64, out: &mut T) {
+        let Some(it) = self.streams.remove(&stream) else { return };
+        if !it.buf.is_empty() {
+            return self.close(session::PROTOCOL_VIOLATION, out);
+        }
+        match it.role {
+            Role::New => {}
+            Role::Control | Role::Blank => self.close(session::PROTOCOL_VIOLATION, out),
+            Role::Request(request) => {
+                let Request { id, kind, is_ours, is_answered, is_withdrawn, .. } = request;
+                if is_withdrawn {
+                    return self.gone(id);
+                }
+                let has_all = matches!(kind, Kind::Status | Kind::Fetch);
+                let goes_on = if is_ours {
+                    // Nothing more has to come of these.
+                    has_all && is_answered
+                } else {
+                    kind != Kind::Offer && (self.version.since(20) || has_all)
+                };
+                if goes_on {
+                    self.streams.insert(stream, Stream { role: Role::Request(request), buf: Vec::new() });
+                    return;
+                }
+                self.gone(id);
+                out.finish(stream);
+            }
+        }
+    }
+
+    fn gone(&mut self, id: u64) {
+        self.requests.remove(&id);
+        self.events.push_back(Event::Gone { id });
+    }
+
+    /// The peer gave up a stream that isn't for objects, or asked us to.
+    pub fn reset<T: Transport>(&mut self, stream: u64, out: &mut T) {
+        let Some(it) = self.streams.remove(&stream) else {
+            if stream == self.control && !self.is_closed {
+                self.close(session::PROTOCOL_VIOLATION, out);
+            }
+            return;
+        };
+        match it.role {
+            Role::New => {}
+            Role::Control => self.close(session::PROTOCOL_VIOLATION, out),
+            Role::Blank => out.reset(stream, stream::CANCELLED),
+            Role::Request(Request { id, is_withdrawn, .. }) => {
+                self.gone(id);
+                if is_withdrawn {
+                    return;
+                }
+                out.reset(stream, stream::CANCELLED);
+                out.stop(stream, stream::CANCELLED);
+            }
+        }
+    }
+
+    // ---- What we say
+
+    fn send<T: Transport>(&mut self, stream: u64, message: &Message, out: &mut T) -> bool {
+        match message.write(self.version) {
+            Ok(bytes) => {
+                out.write(stream, &bytes);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn send_done<T: Transport>(&mut self, stream: u64, status: u64, streams: u64, out: &mut T) {
+        self.send(stream, &Message::PublishDone { status, streams, reason: String::new() }, out);
+    }
+
+    /// Asks the peer for something. `None` if this draft can't say it, or if the session closed.
+    pub fn ask<T: Transport>(&mut self, ask: Ask, out: &mut T) -> Option<u64> {
+        if self.is_closed {
+            return None;
+        }
+        let id = self.next_id;
+        let kind = ask.kind();
+        let Ok(bytes) = ask.message(id).write(self.version) else { return None };
+        self.next_id = id.saturating_add(2);
+        let stream = self.open(Open::Request, out);
+        out.write(stream, &bytes);
+        let request = Request::new(id, kind, true);
+        self.streams.insert(stream, Stream { role: Role::Request(request), buf: Vec::new() });
+        self.requests.insert(id, stream);
+        Some(id)
+    }
+
+    /// Wants a request of ours otherwise. It says no while the peer has yet to answer the last such wish. Otherwise it is the id of
+    /// the update.
+    pub fn update<T: Transport>(&mut self, id: u64, params: Params, out: &mut T) -> Option<u64> {
+        let stream = *self.requests.get(&id)?;
+        let Some(Stream { role: Role::Request(request), .. }) = self.streams.get_mut(&stream) else { return None };
+        if !request.is_pull() || request.is_withdrawn || request.updates > 0 {
+            return None;
+        }
+        let update = self.next_id;
+        let Ok(bytes) = (Message::Update { id: update, params }).write(self.version) else { return None };
+        request.updates = 1;
+        self.next_id = update.saturating_add(2);
+        out.write(stream, &bytes);
+        Some(update)
+    }
+
+    /// Takes a request of the peer. False if that is gone by now.
+    pub fn accept<T: Transport>(&mut self, id: u64, answer: Answer, out: &mut T) -> bool {
+        let Some(stream) = self.requests.get(&id).copied() else { return false };
+        let Some(Stream { role: Role::Request(request), .. }) = self.streams.get_mut(&stream) else { return false };
+        request.is_answered = true;
+        let is_offer = request.kind == Kind::Offer;
+        let message = match answer {
+            Answer::Ok { params, .. } if is_offer && !self.version.since(20) => Message::PublishOk(params),
+            Answer::Subscribed { alias, params, properties } => Message::SubscribeOk { alias, params, properties },
+            Answer::Ok { params, properties } => Message::Ok { params, properties },
+            Answer::Fetched { is_end: _, end: _, largest, properties } if self.version.since(23) => {
+                Message::Ok { params: Params { largest, ..Params::default() }, properties }
+            }
+            Answer::Fetched { is_end, end, largest: _, properties } => Message::FetchOk { is_end, end, properties },
+        };
+        if self.send(stream, &message, out) {
+            return true;
+        }
+        self.cancel(id, stream::INTERNAL_ERROR, out);
+        false
+    }
+
+    /// Doesn't take a request of the peer. That is over.
+    pub fn refuse<T: Transport>(&mut self, id: u64, code: u64, out: &mut T) {
+        let Some(stream) = self.forget(id) else { return };
+        self.send(stream, &Message::Error { code, retry: 0, reason: String::new() }, out);
+        out.finish(stream);
+        out.stop(stream, stream::CANCELLED);
+    }
+
+    /// Says what came of an update. If it failed so did the request, whose streams have to go then.
+    pub fn updated<T: Transport>(&mut self, id: u64, is_ok: Result<Option<Location>, u64>, out: &mut T) -> bool {
+        let Some(stream) = self.requests.get(&id).copied() else { return false };
+        let Some(Stream { role: Role::Request(request), .. }) = self.streams.get_mut(&stream) else { return false };
+        request.updates = request.updates.saturating_sub(1);
+        let kind = request.kind;
+        match is_ok {
+            Ok(largest) => {
+                let params = Params { largest, ..Params::default() };
+                self.send(stream, &Message::Ok { params, properties: Vec::new() }, out)
+            }
+            Err(code) => {
+                self.send(stream, &Message::Error { code, retry: 0, reason: String::new() }, out);
+                if kind == Kind::Subscribe {
+                    self.send_done(stream, done::UPDATE_FAILED, u64::MAX, out);
+                }
+                self.forget(id);
+                out.finish(stream);
+                out.stop(stream, stream::CANCELLED);
+                false
+            }
+        }
+    }
+
+    /// Says that a namespace is there or no longer is, below the prefix that the peer asked for.
+    pub fn tell<T: Transport>(&mut self, id: u64, suffix: Path, is_there: bool, out: &mut T) {
+        let Some(stream) = self.requests.get(&id).copied() else { return };
+        let message = if is_there { Message::Namespace(suffix) } else { Message::NamespaceDone(suffix) };
+        self.send(stream, &message, out);
+    }
+
+    /// Ends a subscription of the peer, once all of its streams are over.
+    pub fn done<T: Transport>(&mut self, id: u64, status: u64, streams: u64, out: &mut T) {
+        let Some(stream) = self.forget(id) else { return };
+        self.send_done(stream, status, streams, out);
+        out.finish(stream);
+        out.stop(stream, stream::CANCELLED);
+    }
+
+    /// The request had all, so neither side has more to say.
+    pub fn finish<T: Transport>(&mut self, id: u64, out: &mut T) {
+        let Some(stream) = self.forget(id) else { return };
+        out.finish(stream);
+    }
+
+    /// Gives up a request, whoever made it.
+    pub fn cancel<T: Transport>(&mut self, id: u64, code: u64, out: &mut T) {
+        let Some(stream) = self.forget(id) else { return };
+        out.reset(stream, code);
+        out.stop(stream, code);
+    }
+
+    /// Gives up a request of ours that the next one can't overlap with. It is [`Gone`](Event::Gone) once the peer gave it up too.
+    pub fn withdraw<T: Transport>(&mut self, id: u64, out: &mut T) {
+        let Some(stream) = self.requests.get(&id).copied() else { return };
+        let Some(Stream { role: Role::Request(request), .. }) = self.streams.get_mut(&stream) else { return };
+        if std::mem::replace(&mut request.is_withdrawn, true) {
+            return;
+        }
+        if self.version.since(20) {
+            out.reset(stream, stream::CANCELLED);
+        } else {
+            out.finish(stream);
+        }
+    }
+
+    fn forget(&mut self, id: u64) -> Option<u64> {
+        let stream = self.requests.remove(&id)?;
+        self.streams.remove(&stream);
+        Some(stream)
+    }
+
+    /// Says that this side goes away in so many milliseconds. Only a server names where else to connect.
+    pub fn leave<T: Transport>(&mut self, uri: String, timeout: u64, out: &mut T) {
+        if !self.is_closed && (uri.is_empty() || !self.is_client) {
+            self.send(self.control, &Message::GoAway { uri, timeout }, out);
+        }
+    }
+
+    pub fn close<T: Transport>(&mut self, code: u64, out: &mut T) {
+        if self.is_closed {
+            return;
+        }
+        self.is_closed = true;
+        self.streams.clear();
+        self.requests.clear();
+        self.events.push_back(Event::Closed(code));
+        out.close(code);
+    }
+
+    /// The transport closed.
+    pub fn closed(&mut self, code: u64) {
+        if self.is_closed {
+            return;
+        }
+        self.is_closed = true;
+        self.streams.clear();
+        self.requests.clear();
+        self.events.push_back(Event::Closed(code));
+    }
+}
+
+fn is_reserved(ask: &Ask) -> bool {
+    match ask {
+        Ask::Subscribe { track, .. } | Ask::Status { track, .. } | Ask::Fetch { wanted: Wanted::Track(track), .. } => {
+            names::is_reserved(&track.namespace)
+        }
+        _ => false,
+    }
+}

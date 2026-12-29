@@ -1,0 +1,189 @@
+//! Tracks by value, as a publisher makes them, as readers get them, and as `kixel-00` and `moq-lite-08` carry them.
+//!
+//! The adapters of these two have their own tests. Here a native hop is what they say, with each field that they have, and an `ext`
+//! that they carry as bytes.
+
+use fetch_coalesce::span::Span;
+use group_cache::group::{self as held, Cut, Group, Prev, State};
+use kixel_net::{Identity, Path};
+use kixel_route::Msg;
+use live_datagrams::Datagram;
+use live_track::frame::{Frame, Payload};
+use live_track::id;
+use live_track::ring::{End, TrackEnd};
+use moq_wire_ietf::Facts;
+use slab_store::store::{SliceRef, StreamSlab};
+use track_bridge::{Ask, Dropped, Finish, Start};
+
+/// A frame or a datagram.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub ts: u64,
+    pub payload: Vec<u8>,
+    pub ext: Option<Vec<u8>>,
+}
+
+/// A group, from its first frame on.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Whole {
+    pub key: u64,
+    pub prev: Prev,
+    pub state: State,
+    pub frames: Vec<Piece>,
+}
+
+/// An answer to a fetch.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Brought {
+    Facts(Facts),
+    Resolved { start: Option<u64>, end: Option<u64> },
+    Group(Whole),
+    Skipped { from: u64, to: u64 },
+    Gone { from: u64, to: u64 },
+    End,
+    Failed,
+}
+
+/// What a native session says. Each side numbers what it asks for.
+#[derive(Clone, Drop)]
+pub enum Say {
+    Route(Msg),
+    Subscribe { number: u64, path: Path, identity: Identity, name: String, start: Start, ask: Ask },
+    Update { number: u64, ask: Ask },
+    Unsubscribe { number: u64 },
+    Opened { number: u64, facts: Facts, live_key: Option<u64>, has_ended: bool },
+    Failed { number: u64 },
+    Open { number: u64, id: id::Id, first: u64 },
+    Frame { number: u64, key: u64, frame: Piece },
+    End { number: u64, key: u64, finish: Finish },
+    Skip { number: u64, id: id::Id },
+    Drop { number: u64, dropped: Dropped },
+    Finish { number: u64, end: TrackEnd },
+    Fetch { number: u64, path: Path, identity: Identity, name: String, span: Span, is_probe: bool, priority: i8 },
+    CancelFetch { number: u64 },
+    Bring { number: u64, brought: Brought },
+    Listen { number: u64, path: Path, identity: Identity, name: String },
+    Unlisten { number: u64 },
+    Listened { number: u64, facts: Facts },
+    Datagram { number: u64, datagram: Piece },
+    Silent { number: u64, has_ended: bool },
+}
+
+pub fn live(prev: Prev) -> id::Prev {
+    match prev {
+        Prev::First => id::Prev::First,
+        Prev::Group(key) => id::Prev::Group(key),
+        Prev::Unknown => id::Prev::Unknown,
+    }
+}
+
+pub fn cached(prev: id::Prev) -> Prev {
+    match prev {
+        id::Prev::First => Prev::First,
+        id::Prev::Group(key) => Prev::Group(key),
+        id::Prev::Unknown => Prev::Unknown,
+    }
+}
+
+pub fn state(end: End) -> State {
+    match end {
+        End::Complete { end_ts } => State::Complete { end_ts },
+        End::Incomplete(live_track::ring::Cause::Declared) => State::Incomplete(Cut::Declared),
+        End::Incomplete(live_track::ring::Cause::Truncated) => State::Incomplete(Cut::Truncated),
+    }
+}
+
+fn bytes_of(slab: &StreamSlab, slice: &Option<SliceRef>) -> Option<Vec<u8>> {
+    Some(slab.get(slice.as_ref()?)?.to_vec())
+}
+
+impl Piece {
+    pub fn of(frame: &Frame, slab: &StreamSlab) -> Piece {
+        let mut payload = Vec::new();
+        'pieces: for number in 0..usize::MAX {
+            let Some(piece) = frame.payload.piece(number) else { break };
+            payload.extend_from_slice(slab.get(piece).unwrap_or(&[]));
+        }
+        Piece { ts: frame.ts, payload, ext: bytes_of(slab, &frame.ext) }
+    }
+
+    pub fn heard(datagram: &Datagram, slab: &StreamSlab) -> Piece {
+        let payload = bytes_of(slab, &datagram.payload).unwrap_or(Vec::new());
+        Piece { ts: datagram.ts, payload, ext: bytes_of(slab, &datagram.ext) }
+    }
+
+    /// `None` if the slabs have no room.
+    pub fn frame(&self, slab: &mut StreamSlab) -> Option<Frame> {
+        let payload = Payload::copy(slab, &self.payload)?;
+        let ext = match &self.ext {
+            Some(ext) => match slab.append_whole(ext) {
+                Some(ext) => Some(ext),
+                None => {
+                    payload.release(slab);
+                    return None;
+                }
+            },
+            None => None,
+        };
+        Some(Frame { ts: self.ts, payload, inflated_size: None, ext })
+    }
+
+    pub fn datagram(&self, slab: &mut StreamSlab) -> Datagram {
+        let payload = if self.payload.is_empty() { None } else { slab.append_whole(&self.payload) };
+        let ext = match &self.ext {
+            Some(ext) => slab.append_whole(ext),
+            None => None,
+        };
+        Datagram { ts: self.ts, payload, ext }
+    }
+
+    fn held(&self, slab: &mut StreamSlab) -> Option<held::Frame> {
+        let mut frame = held::Frame { ts: self.ts, payload: None, rest: Vec::new(), inflated_size: None, ext: None };
+        let mut rest = self.payload.as_slice();
+        'pieces: for _ in 0..=self.payload.len() {
+            if rest.is_empty() {
+                break;
+            }
+            let Some(piece) = slab.append(rest) else {
+                frame.release(slab);
+                return None;
+            };
+            rest = rest.get(piece.len() as usize..).unwrap_or(&[]);
+            if frame.payload.is_none() {
+                frame.payload = Some(piece);
+            } else {
+                frame.rest.push(piece);
+            }
+        }
+        if let Some(ext) = &self.ext {
+            frame.ext = slab.append_whole(ext);
+        }
+        Some(frame)
+    }
+}
+
+impl Whole {
+    pub fn of(group: &Group, slab: &StreamSlab) -> Whole {
+        let mut frames = Vec::new();
+        'frames: for frame in group.frames().iter() {
+            let mut payload = bytes_of(slab, &frame.payload).unwrap_or(Vec::new());
+            'rest: for piece in frame.rest.iter() {
+                payload.extend_from_slice(slab.get(piece).unwrap_or(&[]));
+            }
+            frames.push(Piece { ts: frame.ts, payload, ext: bytes_of(slab, &frame.ext) });
+        }
+        Whole { key: group.key(), prev: group.prev(), state: group.state(), frames }
+    }
+
+    pub fn group(&self, slab: &mut StreamSlab) -> Option<Group> {
+        let mut made = Vec::new();
+        'frames: for frame in self.frames.iter() {
+            let Some(frame) = frame.held(slab) else {
+                held::release_all(made, slab);
+                return None;
+            };
+            made.push(frame);
+        }
+        Group::new(self.key, self.prev, 0, self.state, made, slab)
+    }
+}

@@ -34,6 +34,7 @@ paths = [
     "bench/fanout/session/Cargo.lock",
     "rattle/bridge_cases/Cargo.lock",
     "rattle/cache_cases/Cargo.lock",
+    "rattle/ietf_cases/Cargo.lock",
     "rattle/live_cases/Cargo.lock",
     "rattle/parity/Cargo.lock",
     "rattle/route_cases/Cargo.lock",

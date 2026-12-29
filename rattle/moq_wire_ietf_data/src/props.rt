@@ -1,0 +1,292 @@
+//! The properties of tracks and objects.
+//!
+//! A publisher can seal some of them in one list, `IMMUTABLE`, which goes on as it came or not at all. Those that say where an
+//! object is in its group, or how long it takes there, are read here and written anew for each session, since an object has
+//! another number there. An object can't go on if one of them is sealed.
+
+use moq_coding::coding::{Decoder, Encoder};
+use moq_wire_ietf_wire::filter::Order;
+use moq_wire_ietf_wire::kvp::{self, Pair, Value};
+use moq_wire_ietf_wire::{Fault, Version, error::request, error::session};
+
+use crate::Broken;
+
+/// The longest list of an object.
+pub const MAX_OBJECT_PROPERTIES: usize = 65536;
+
+// Of a track.
+const MAX_CACHE_DURATION: u64 = 0x04;
+const DEFAULT_PUBLISHER_PRIORITY: u64 = 0x0e;
+const DEFAULT_PUBLISHER_GROUP_ORDER: u64 = 0x22;
+const DYNAMIC_GROUPS: u64 = 0x30;
+const COMPRESSION: u64 = 0x40b6c;
+const ID_TIMESCALE: u64 = 0x40b70;
+/// Whoever doesn't know one of these may neither read nor forward the track.
+const MANDATORY: u64 = 0x4000;
+const MANDATORY_LAST: u64 = 0x7fff;
+
+// Of either.
+const IMMUTABLE: u64 = 0x0b;
+
+// Of an object.
+const PRIOR_GROUP_ID_GAP: u64 = 0x3c;
+const PRIOR_OBJECT_ID_GAP: u64 = 0x3e;
+const INFLATED: u64 = 0x40b6e;
+const TIMESTAMP_TIE: u64 = 0x40b72;
+const GROUP_FIN: u64 = 0x40b74;
+
+/// The pairs that the publisher sealed. `None` if they are malformed, as they are if they seal others in turn.
+fn sealed(pairs: &[Pair], version: Version) -> Option<Vec<Pair>> {
+    let mut found: Option<Vec<Pair>> = None;
+    for pair in pairs {
+        if pair.key != IMMUTABLE {
+            continue;
+        }
+        let Value::Bytes(bytes) = &pair.value else { return None };
+        if found.is_some() {
+            return None;
+        }
+        let Ok(inner) = kvp::read(&mut Decoder::new(bytes, version.form())) else { return None };
+        if inner.iter().any(|pair| pair.key == IMMUTABLE) {
+            return None;
+        }
+        found = Some(inner);
+    }
+    Some(found.unwrap_or(Vec::new()))
+}
+
+/// The pairs as a draft writes them.
+pub(crate) fn bytes_of(pairs: &[Pair], version: Version) -> Option<Vec<u8>> {
+    let mut w = Encoder::new(Vec::new(), version.form());
+    match kvp::write(&mut w, pairs) {
+        Ok(()) => Some(w.finish()),
+        Err(_) => None,
+    }
+}
+
+/// What a track says of itself.
+#[derive(Clone, Drop, PartialEq, Eq, Default)]
+pub struct Track {
+    /// The ticks a second in which its groups are numbered. Without them the numbers are a count.
+    pub timescale: Option<u64>,
+    /// The lower one is served first.
+    pub priority: Option<u8>,
+    pub order: Option<Order>,
+    /// Whether a subscriber can ask for a new group.
+    pub is_dynamic: bool,
+    /// How long a cache may keep an object, in milliseconds.
+    pub max_age: Option<u64>,
+    /// All that has no field above, sealed ones too.
+    pub rest: Vec<Pair>,
+}
+
+impl Track {
+    /// Reads what an answer has at its end. A track is refused that we can't carry, whatever else is true of the session.
+    pub fn read(bytes: &[u8], version: Version) -> Result<Track, Fault> {
+        let malformed = Fault::Session(session::PROTOCOL_VIOLATION);
+        let Ok(pairs) = kvp::read(&mut Decoder::new(bytes, version.form())) else { return Err(malformed) };
+        let Some(sealed) = sealed(&pairs, version) else { return Err(malformed) };
+        let mut track = Track::default();
+        let mut seen: Vec<u64> = Vec::new();
+        let mut is_foreign = false;
+        for pair in sealed.iter() {
+            is_foreign = is_foreign || is_mandatory(pair.key);
+            track.take(pair, &mut seen)?;
+        }
+        for pair in pairs {
+            is_foreign = is_foreign || is_mandatory(pair.key);
+            if !track.take(&pair, &mut seen)? {
+                track.rest.push(pair);
+            }
+        }
+        // It comes last, since a list that is malformed is no reason to refuse only the track.
+        if is_foreign || seen.contains(&COMPRESSION) {
+            return Err(Fault::Request(request::UNSUPPORTED_EXTENSION));
+        }
+        Ok(track)
+    }
+
+    /// Whether the publisher sealed that a subscriber can ask for a new group.
+    pub fn seals_dynamic(&self, version: Version) -> bool {
+        let Some(sealed) = sealed(&self.rest, version) else { return false };
+        self.is_dynamic && sealed.iter().any(|pair| pair.key == DYNAMIC_GROUPS)
+    }
+
+    /// Whether the pair has a field here. Each such one comes once, sealed or not.
+    fn take(&mut self, pair: &Pair, seen: &mut Vec<u64>) -> Result<bool, Fault> {
+        let malformed = Fault::Session(session::PROTOCOL_VIOLATION);
+        let Value::Int(value) = pair.value else { return Ok(false) };
+        match pair.key {
+            MAX_CACHE_DURATION => self.max_age = Some(value),
+            DEFAULT_PUBLISHER_PRIORITY => {
+                let Ok(priority) = u8::try_from(value) else { return Err(malformed) };
+                self.priority = Some(priority);
+            }
+            DEFAULT_PUBLISHER_GROUP_ORDER => {
+                self.order = match value {
+                    1 => Some(Order::Ascending),
+                    2 => Some(Order::Descending),
+                    _ => return Err(malformed),
+                }
+            }
+            DYNAMIC_GROUPS if value <= 1 => self.is_dynamic = value == 1,
+            COMPRESSION if value == 1 => {}
+            DYNAMIC_GROUPS | COMPRESSION => return Err(malformed),
+            // 0 is the same as none.
+            ID_TIMESCALE => self.timescale = if value == 0 { None } else { Some(value) },
+            _ => return Ok(false),
+        }
+        if seen.contains(&pair.key) {
+            return Err(malformed);
+        }
+        seen.push(pair.key);
+        Ok(true)
+    }
+
+    /// Writes all of it, but for what is sealed in `rest` already. `None` if it is too large.
+    pub fn write(&self, version: Version) -> Option<Vec<u8>> {
+        let inner = sealed(&self.rest, version)?;
+        let mut pairs = Vec::new();
+        for pair in self.known() {
+            if !inner.iter().any(|sealed| sealed.key == pair.key) {
+                pairs.push(pair);
+            }
+        }
+        for pair in self.rest.iter() {
+            pairs.push(pair.clone());
+        }
+        if pairs.len() > kvp::MAX_PAIRS {
+            return None;
+        }
+        bytes_of(&pairs, version)
+    }
+
+    fn known(&self) -> Vec<Pair> {
+        let mut pairs = Vec::new();
+        if let Some(millis) = self.max_age {
+            pairs.push(Pair::int(MAX_CACHE_DURATION, millis));
+        }
+        if let Some(priority) = self.priority {
+            pairs.push(Pair::int(DEFAULT_PUBLISHER_PRIORITY, priority as u64));
+        }
+        if let Some(order) = self.order {
+            pairs.push(Pair::int(DEFAULT_PUBLISHER_GROUP_ORDER, order.code() as u64));
+        }
+        if self.is_dynamic {
+            pairs.push(Pair::int(DYNAMIC_GROUPS, 1));
+        }
+        if let Some(timescale) = self.timescale {
+            pairs.push(Pair::int(ID_TIMESCALE, timescale));
+        }
+        pairs
+    }
+}
+
+fn is_mandatory(key: u64) -> bool {
+    key >= MANDATORY && key <= MANDATORY_LAST
+}
+
+/// Whether an object's place in its group, or the session it came over, decides what this property says.
+fn is_placed(key: u64) -> bool {
+    matches!(key, PRIOR_OBJECT_ID_GAP | INFLATED | TIMESTAMP_TIE | GROUP_FIN)
+}
+
+/// What an object says of itself.
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Default)]
+pub struct Object {
+    /// No group has any of so many ids just below this object's group.
+    pub group_gap: Option<u64>,
+    /// No object has any of so many ids just below this one's.
+    pub gap: u64,
+    /// How much later its ids make it than it is.
+    pub tie: u64,
+    /// It is no object, and says when the group ends.
+    pub is_fin: bool,
+    /// All that has no field above, sealed ones too, as the draft writes them. `None` if there are none.
+    pub rest: Option<Vec<u8>>,
+}
+
+impl Object {
+    /// Reads the list of an object that isn't compressed, which none here is.
+    pub fn read(bytes: &[u8], version: Version) -> Result<Object, Broken> {
+        if bytes.is_empty() {
+            return Ok(Object::default());
+        }
+        if bytes.len() > MAX_OBJECT_PROPERTIES {
+            return Err(Broken::Group);
+        }
+        let Ok(pairs) = kvp::read(&mut Decoder::new(bytes, version.form())) else { return Err(Broken::Track) };
+        let Some(inner) = sealed(&pairs, version) else { return Err(Broken::Track) };
+        let mut object = Object::default();
+        let mut seen: Vec<u64> = Vec::new();
+        let mut is_stuck = false;
+        for pair in inner.iter() {
+            object.take(pair, &mut seen)?;
+            is_stuck = is_stuck || is_placed(pair.key);
+        }
+        let mut rest = Vec::new();
+        for pair in pairs {
+            if !object.take(&pair, &mut seen)? {
+                rest.push(pair);
+            }
+        }
+        if is_stuck {
+            return Err(Broken::Group);
+        }
+        if !rest.is_empty() {
+            object.rest = bytes_of(&rest, version);
+        }
+        Ok(object)
+    }
+
+    /// Whether the pair has a field here.
+    fn take(&mut self, pair: &Pair, seen: &mut Vec<u64>) -> Result<bool, Broken> {
+        let Value::Int(value) = pair.value else { return Ok(false) };
+        match pair.key {
+            PRIOR_GROUP_ID_GAP => self.group_gap = Some(value),
+            PRIOR_OBJECT_ID_GAP => self.gap = value,
+            TIMESTAMP_TIE => self.tie = value,
+            GROUP_FIN if value == 0 => self.is_fin = true,
+            GROUP_FIN | INFLATED => return Err(Broken::Track),
+            _ => return Ok(false),
+        }
+        if seen.contains(&pair.key) {
+            return Err(Broken::Track);
+        }
+        seen.push(pair.key);
+        Ok(true)
+    }
+
+    /// Writes all of it. `rest` has to be in this draft. `None` if that is too long, or if it isn't a list.
+    pub fn write(&self, version: Version) -> Option<Vec<u8>>
+        ensures { (bytes : _) → result ≡ Some bytes → length bytes ≤ 65536 }
+    {
+        let mut pairs = match &self.rest {
+            Some(rest) => match kvp::read(&mut Decoder::new(rest, version.form())) {
+                Ok(pairs) => pairs,
+                Err(_) => return None,
+            },
+            None => Vec::new(),
+        };
+        let inner = sealed(&pairs, version)?;
+        if let Some(gap) = self.group_gap {
+            if gap > 0 && !inner.iter().any(|pair| pair.key == PRIOR_GROUP_ID_GAP) {
+                pairs.push(Pair::int(PRIOR_GROUP_ID_GAP, gap));
+            }
+        }
+        if self.gap > 0 {
+            pairs.push(Pair::int(PRIOR_OBJECT_ID_GAP, self.gap));
+        }
+        if self.tie > 0 {
+            pairs.push(Pair::int(TIMESTAMP_TIE, self.tie));
+        }
+        if self.is_fin {
+            pairs.push(Pair::int(GROUP_FIN, 0));
+        }
+        if pairs.len() > kvp::MAX_PAIRS {
+            return None;
+        }
+        let bytes = bytes_of(&pairs, version)?;
+        if bytes.len() > MAX_OBJECT_PROPERTIES { None } else { Some(bytes) }
+    }
+}

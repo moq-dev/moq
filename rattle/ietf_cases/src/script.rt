@@ -1,0 +1,437 @@
+//! Networks out of bytes, and what became of them as one number.
+
+use group_cache::group::{Prev, State};
+use track_bridge::Finish;
+
+use crate::codec::{self, What};
+use crate::net::{How, Join, Net, Op, Reply, Shape};
+use crate::node::Got;
+use crate::port::Act;
+use crate::said::Piece;
+
+const DRAFTS: [u64; 4] = [18, 20, 22, 23];
+
+#[derive(Drop)]
+struct Hash {
+    hash: u64,
+}
+
+impl Hash {
+    fn new() -> Hash {
+        Hash { hash: 0xcbf29ce484222325 }
+    }
+
+    fn word(&mut self, it: u64) {
+        self.hash = (self.hash ^ it).wrapping_mul(0x100000001b3).rotate_left(23);
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.word(bytes.len() as u64);
+        for byte in bytes {
+            self.word(*byte as u64);
+        }
+    }
+
+    fn maybe(&mut self, bytes: &Option<Vec<u8>>) {
+        match bytes {
+            Some(bytes) => {
+                self.word(1);
+                self.bytes(bytes);
+            }
+            None => self.word(0),
+        }
+    }
+
+    fn piece(&mut self, piece: &Piece) {
+        self.word(piece.ts);
+        self.bytes(&piece.payload);
+        self.maybe(&piece.ext);
+    }
+
+    fn got(&mut self, got: &Got) {
+        match got {
+            Got::Open { key, prev, first } => {
+                self.word(1);
+                self.word(*key);
+                self.word(match prev {
+                    Prev::First => 0,
+                    Prev::Unknown => 1,
+                    Prev::Group(key) => key.wrapping_add(2),
+                });
+                self.word(*first);
+            }
+            Got::Frame { key, index, frame } => {
+                self.word(2);
+                self.word(*key);
+                self.word(*index);
+                self.piece(frame);
+            }
+            Got::End { key, state } => {
+                self.word(3);
+                self.word(*key);
+                self.word(match state {
+                    State::Complete { end_ts: None } => 0,
+                    State::Complete { end_ts: Some(ts) } => ts.wrapping_add(2),
+                    State::Incomplete(_) => 1,
+                });
+            }
+            Got::Lost { key } => {
+                self.word(4);
+                self.word(*key);
+            }
+            Got::Skipped { key } => {
+                self.word(5);
+                self.word(*key);
+            }
+            Got::Dropped { start, end } => {
+                self.word(6);
+                self.word(*start);
+                self.word(*end);
+            }
+            Got::Datagram(piece) => {
+                self.word(7);
+                self.piece(piece);
+            }
+            Got::Finished => self.word(8),
+            Got::Failed => self.word(9),
+        }
+    }
+
+    fn reply(&mut self, reply: Reply) {
+        match reply {
+            Reply::Done => self.word(20),
+            Reply::Refused => self.word(21),
+            Reply::Closed => self.word(22),
+            Reply::Number(it) => self.word(it),
+            Reply::Got(all) => {
+                self.word(all.len() as u64);
+                for got in all.iter() {
+                    self.got(got);
+                }
+            }
+            Reply::Shape(None) => self.word(23),
+            Reply::Shape(Some(it)) => {
+                self.word(it.priority as u64);
+                self.word(it.timescale);
+                self.word(it.max_age.unwrap_or(1 << 40));
+                self.word(if it.is_dynamic { 1 } else { 0 });
+                self.maybe(&it.ext);
+            }
+            Reply::Is(it) => self.word(if it { 1 } else { 0 }),
+            Reply::Listed(None) => self.word(24),
+            Reply::Listed(Some(names)) => self.word(names.len() as u64),
+            Reply::Peer { streams, datagrams } => {
+                for (stream, act) in streams.iter() {
+                    self.word(*stream);
+                    match act {
+                        Act::Open { is_bidi } => self.word(if *is_bidi { 30 } else { 31 }),
+                        Act::Write(bytes) => self.bytes(bytes),
+                        Act::Finish => self.word(32),
+                        Act::Reset(code) => self.word(code.wrapping_add(100)),
+                        Act::Stop(code) => self.word(code.wrapping_add(200)),
+                    }
+                }
+                for bytes in datagrams.iter() {
+                    self.bytes(bytes);
+                }
+            }
+            Reply::Code(it) => self.word(it.unwrap_or(1 << 40)),
+            Reply::Crossed(all) => self.word(all.len() as u64),
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Script<'a> {
+    rest: &'a [u8],
+}
+
+impl Script<'_> {
+    fn byte(&mut self) -> u8 {
+        let Some((first, rest)) = self.rest.split_first() else { return 0 };
+        self.rest = rest;
+        *first
+    }
+
+    fn below(&mut self, count: u8) -> u8 {
+        let byte = self.byte();
+        if count == 0 { 0 } else { byte % count }
+    }
+
+    fn flag(&mut self) -> bool {
+        self.below(2) == 1
+    }
+
+    fn how(&mut self) -> How {
+        match self.below(5) {
+            0 => How::Native,
+            it => How::Draft(DRAFTS[(it - 1) as usize % 4]),
+        }
+    }
+
+    fn some(&mut self, most: u8) -> Vec<u8> {
+        let len = self.below(most);
+        let mut bytes = Vec::new();
+        for _ in 0..len {
+            bytes.push(self.byte());
+        }
+        bytes
+    }
+
+    /// Mostly properties that mean something.
+    fn ext(&mut self) -> Option<Vec<u8>> {
+        match self.below(4) {
+            0 => None,
+            // An audio level, and one that nobody knows.
+            1 => Some(Vec::from([0x0c, self.byte() % 128])),
+            2 => Some(Vec::from([0x0c, 1, 0x32, self.byte() % 128])),
+            _ => Some(self.some(6)),
+        }
+    }
+
+    fn shape(&mut self) -> Shape {
+        let draft = DRAFTS[self.below(4) as usize % 4];
+        Shape {
+            priority: if self.flag() { 128 } else { self.byte() },
+            timescale: if self.flag() { 1000 } else { 0 },
+            max_age: None,
+            is_dynamic: self.flag(),
+            ext: if self.flag() { codec::track_ext(&[], draft) } else { None },
+        }
+    }
+}
+
+fn cam() -> String {
+    "cam".to_string()
+}
+
+fn name(is_datagrams: bool) -> String {
+    if is_datagrams { "chat".to_string() } else { "video".to_string() }
+}
+
+/// A publisher, two relays, and a viewer, whose three connections speak whatever the first bytes say. The rest are what they do.
+pub fn nets(bytes: &[u8]) -> u64 {
+    let mut script = Script { rest: bytes };
+    let mut hash = Hash::new();
+    let mut net = Net::new(script.byte() as u64);
+    for is_relay in [false, true, true, false] {
+        net.take(Op::Node { is_relay });
+    }
+    hash.reply(net.take(Op::Connect { client: 0, server: 1, how: script.how(), is_limited: false, token: None }));
+    hash.reply(net.take(Op::Connect { client: 2, server: 1, how: script.how(), is_limited: false, token: None }));
+    hash.reply(net.take(Op::Connect { client: 3, server: 2, how: script.how(), is_limited: false, token: None }));
+    let video = script.shape();
+    let step: u64 = if video.timescale > 0 { 10 } else { 1 };
+    net.take(Op::Make {
+        node: 0,
+        path: cam(),
+        name: name(false),
+        shape: video,
+        has_groups: true,
+        has_datagrams: false,
+    });
+    let chat = script.shape();
+    net.take(Op::Make {
+        node: 0,
+        path: cam(),
+        name: name(true),
+        shape: chat,
+        has_groups: false,
+        has_datagrams: true,
+    });
+    net.take(Op::Publish { node: 0, path: cam() });
+    net.take(Op::Listen { node: 3, reader: 1, path: cam(), name: name(true) });
+    let mut key: u64 = 0;
+    let mut frames: u64 = 0;
+    let mut readers: u64 = 2;
+    hash.reply(net.take(Op::Open { node: 0, path: cam(), name: name(false), key, prev: Prev::First }));
+    for _ in 0..bytes.len() {
+        if script.rest.is_empty() {
+            break;
+        }
+        match script.below(9) {
+            0 | 1 => {
+                // Several can have the same time.
+                let ts = if step > 1 { key.saturating_add(frames / 2) } else { key };
+                let frame = Piece { ts, payload: script.some(200), ext: script.ext() };
+                hash.reply(net.take(Op::Write { node: 0, path: cam(), name: name(false), key, frame }));
+                frames = frames.saturating_add(1);
+            }
+            2 => {
+                let finish = match script.below(5) {
+                    0 => Finish::Cut,
+                    1 if step > 1 => Finish::Whole { end_ts: Some(key.saturating_add(frames)) },
+                    _ => Finish::Whole { end_ts: None },
+                };
+                hash.reply(net.take(Op::Close { node: 0, path: cam(), name: name(false), key, finish }));
+                let before = key;
+                let gap = if script.below(4) == 0 { 2 } else { 1 };
+                key = key.saturating_add(step * gap);
+                frames = 0;
+                let prev = Prev::Group(before);
+                hash.reply(net.take(Op::Open { node: 0, path: cam(), name: name(false), key, prev }));
+            }
+            3 => {
+                let ts = script.byte() as u64;
+                let datagram = Piece { ts, payload: script.some(30), ext: script.ext() };
+                hash.reply(net.take(Op::Send { node: 0, path: cam(), name: name(true), datagram }));
+            }
+            4 => {
+                let start = match script.below(3) {
+                    0 => Join::Latest,
+                    1 => Join::Oldest,
+                    _ => Join::Time(script.byte() as u64 % 40),
+                };
+                let node = if script.flag() { 3 } else { 2 };
+                let end = if script.below(4) == 0 { Some(script.byte() as u64 % 40) } else { None };
+                net.take(Op::Read { node, reader: readers, path: cam(), name: name(false), start, end, priority: 0 });
+                readers = readers.saturating_add(1);
+            }
+            5 => {
+                let reader = script.byte() as u64 % readers.max(1);
+                if script.below(4) == 0 {
+                    net.take(Op::Stop { node: 3, reader });
+                }
+            }
+            6 => {
+                if script.below(16) == 0 {
+                    let wire = script.below(3) as u64;
+                    net.take(Op::Cut { wire });
+                }
+            }
+            _ => {
+                // Everything there is has to come to rest.
+                let it = net.take(Op::Run);
+                if it != Reply::Is(true) {
+                    return 1;
+                }
+                for reader in 0..readers {
+                    hash.reply(net.take(Op::Got { node: 3, reader }));
+                    hash.reply(net.take(Op::Got { node: 2, reader }));
+                }
+            }
+        }
+    }
+    if net.take(Op::Run) != Reply::Is(true) {
+        return 1;
+    }
+    for reader in 0..readers {
+        hash.reply(net.take(Op::Got { node: 3, reader }));
+        hash.reply(net.take(Op::Got { node: 2, reader }));
+    }
+    if !net.close() {
+        return 0;
+    }
+    hash.hash
+}
+
+/// A relay with a peer that sends whatever it wants to, some of which makes sense.
+pub fn peers(bytes: &[u8]) -> u64 {
+    let mut script = Script { rest: bytes };
+    let mut hash = Hash::new();
+    let mut net = Net::new(1);
+    net.take(Op::Node { is_relay: true });
+    let draft = DRAFTS[script.below(4) as usize % 4];
+    let is_client = script.flag();
+    let Reply::Number(wire) = net.take(Op::Dial { node: 0, draft, is_client, is_limited: false }) else { return 1 };
+    let shape = script.shape();
+    net.take(Op::Make { node: 0, path: cam(), name: name(false), shape, has_groups: true, has_datagrams: true });
+    net.take(Op::Publish { node: 0, path: cam() });
+    net.take(Op::Open { node: 0, path: cam(), name: name(false), key: 0, prev: Prev::First });
+    let frame = Piece { ts: 0, payload: Vec::from([1, 2, 3]), ext: None };
+    net.take(Op::Write { node: 0, path: cam(), name: name(false), key: 0, frame });
+    let mut streams = Vec::new();
+    if script.below(8) > 0 {
+        // The SETUP that an empty one is.
+        if let Reply::Number(stream) = net.take(Op::PeerOpens { wire, is_bidi: false }) {
+            let setup = codec::setup(draft);
+            net.take(Op::PeerWrites { wire, stream, bytes: setup, is_fin: false });
+            streams.push(stream);
+        }
+    }
+    if script.flag() {
+        net.take(Op::List { wire, list: 0, path: cam() });
+    }
+    let mut id: u64 = if is_client { 1 } else { 0 };
+    for _ in 0..bytes.len() {
+        if script.rest.is_empty() {
+            break;
+        }
+        match script.below(8) {
+            0 => {
+                if let Reply::Number(stream) = net.take(Op::PeerOpens { wire, is_bidi: script.flag() }) {
+                    streams.push(stream);
+                }
+            }
+            1 | 2 => {
+                let at = script.byte() as usize;
+                let bytes = script.some(24);
+                let is_fin = script.below(8) == 0;
+                if !streams.is_empty() {
+                    if let Some(stream) = streams.get(at % streams.len()) {
+                        net.take(Op::PeerWrites { wire, stream: *stream, bytes, is_fin });
+                    }
+                }
+            }
+            3 | 4 | 5 => {
+                if let Reply::Number(stream) = net.take(Op::PeerOpens { wire, is_bidi: true }) {
+                    let mut bytes = codec::request(script.byte(), id, draft);
+                    if script.below(4) == 0 && !bytes.is_empty() {
+                        // One of them is another.
+                        let at = script.byte() as usize % bytes.len();
+                        if let Some(byte) = bytes.get_mut(at) {
+                            *byte = script.byte();
+                        }
+                    }
+                    net.take(Op::PeerWrites { wire, stream, bytes, is_fin: false });
+                    streams.push(stream);
+                    id = id.saturating_add(2);
+                }
+            }
+            6 => {
+                let bytes = script.some(24);
+                net.take(Op::PeerSends { wire, bytes });
+            }
+            _ => {
+                let at = script.byte() as usize;
+                if !streams.is_empty() {
+                    if let Some(stream) = streams.get(at % streams.len()) {
+                        let stream = *stream;
+                        net.take(if script.flag() { Op::PeerResets { wire, stream } } else { Op::PeerStops { wire, stream } });
+                    }
+                }
+            }
+        }
+        if net.take(Op::Run) != Reply::Is(true) {
+            return 1;
+        }
+        hash.reply(net.take(Op::PeerGot { wire }));
+        hash.reply(net.take(Op::Code { wire }));
+        hash.reply(net.take(Op::Listed { wire, list: 0 }));
+    }
+    if !net.close() {
+        return 0;
+    }
+    hash.hash
+}
+
+/// The bytes as each thing that a peer may send.
+pub fn codecs(bytes: &[u8]) -> u64 {
+    let mut hash = Hash::new();
+    let whats = [What::Message, What::Track, What::Facts, What::Object, What::Subgroup, What::Fetch, What::Datagram];
+    for what in whats {
+        for from in DRAFTS {
+            let once = codec::again(what, bytes, from, from);
+            hash.maybe(&once);
+            if let Some(once) = &once {
+                // What we write we read as the same.
+                if codec::again(what, once, from, from).as_ref() != Some(once) {
+                    return 0;
+                }
+            }
+        }
+        hash.maybe(&codec::again(what, bytes, 18, 23));
+        hash.maybe(&codec::again(what, bytes, 23, 18));
+    }
+    hash.hash
+}

@@ -450,7 +450,9 @@ impl RouteNode {
     }
 
     /// Whether the peer's grant for `access` covers `path`, as the node names it.
-    pub fn allows(&self, peer: PeerId, access: Access, path: &Path) -> bool {
+    pub fn allows(&self, peer: PeerId, access: Access, path: &Path) -> bool
+        ensures { result ≡ true → specs.Permits self.now peer access path.now }
+    {
         match self.scope_of(peer, access) {
             Some(scope) => self.permits.scopes().allows(scope, path),
             None => false,
@@ -458,7 +460,9 @@ impl RouteNode {
     }
 
     /// The scope that a peer's grant for `access` is, for a [`RouteNode::permit`] of what it does. `None` once it closed.
-    pub fn scope_of(&self, peer: PeerId, access: Access) -> Option<ScopeId> {
+    pub fn scope_of(&self, peer: PeerId, access: Access) -> Option<ScopeId>
+        ensures { result ≡ specs.scope_of self.now peer access }
+    {
         let grants = self.peers.get(&peer.0)?.grants;
         Some(match access {
             Access::Publish => grants.publish,

@@ -1,0 +1,16 @@
+//! One session of moq-transport, for either side: its SETUP, and the requests of both sides with their answers.
+//!
+//! It does no I/O and has no timer. What it sends goes to a [`Transport`], and what its peer wants or says comes as an
+//! [`Event`]. It has no idea of what a track or a broadcast is.
+//!
+//! A peer has as many requests as the transport lets it open streams. For each, the session keeps a message that isn't whole yet
+//! and nothing else that a peer can make longer.
+
+#![never_panics]
+#![total]
+
+mod session;
+mod transport;
+
+pub use session::{Answer, Ask, Event, Flow, Kind, PADDING, Session};
+pub use transport::{Open, Rank, Transport};

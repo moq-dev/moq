@@ -1,0 +1,3 @@
+# What moq-transport puts on its data streams and in datagrams, with its properties. It ports no file line by line, so it has no
+# ported.txt.
+deps = ["moq_coding", "moq_wire_ietf_wire"]

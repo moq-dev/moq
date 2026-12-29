@@ -1,0 +1,49 @@
+//! What carries a session: QUIC, or WebTransport, or whatever has streams.
+
+/// Which stream goes first. The least one does.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rank {
+    pub subscriber: u8,
+    pub publisher: u8,
+    /// Older groups first or later ones, as the subscriber wants it.
+    pub group: u64,
+}
+
+/// What a stream is for.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Open {
+    /// To the peer alone.
+    Control,
+    /// Both ways.
+    Request,
+    /// To the peer alone.
+    Data(Rank),
+}
+
+/// Each call takes effect, or is lost with the whole connection. It has to hold what it can't send yet, so whoever has much to
+/// say asks before that whether it [is full](Transport::is_full).
+///
+/// The session numbers the streams. Those that it opens are even, and those of its peer are odd.
+pub trait Transport {
+    fn open(&mut self, stream: u64, what: Open);
+
+    /// The rank of a data stream is another one now.
+    fn rank(&mut self, stream: u64, rank: Rank);
+
+    fn write(&mut self, stream: u64, bytes: &[u8]);
+
+    /// Whether the stream has enough to send for now.
+    fn is_full(&self, stream: u64) -> bool;
+
+    fn finish(&mut self, stream: u64);
+
+    /// Gives up what it sends.
+    fn reset(&mut self, stream: u64, code: u64);
+
+    /// Asks the peer to give up what that sends.
+    fn stop(&mut self, stream: u64, code: u64);
+
+    fn datagram(&mut self, bytes: &[u8]);
+
+    fn close(&mut self, code: u64);
+}

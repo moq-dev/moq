@@ -1,0 +1,80 @@
+//! What a track says of itself.
+
+use std::time::Duration;
+
+use moq_wire_ietf_data::{ext, props};
+use moq_wire_ietf_wire::filter::Order;
+use moq_wire_ietf_wire::{Fault, Version, error::request};
+
+/// The priority of a publisher or a subscriber that says none.
+pub const DEFAULT_PRIORITY: u8 = 128;
+
+/// What every session says of a track in fields of its own, and the rest in `ext`.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Facts {
+    /// As on the wire, where the least is served first.
+    pub priority: u8,
+    /// The track's ticks a second, or 0 if its timestamps have no scale.
+    pub timescale: u64,
+    /// How long a group is kept once there is a newer one.
+    pub max_age: Option<Duration>,
+    /// Whether a subscriber can ask for a new group. No subscriber of ours can, since nothing here passes that on.
+    pub is_dynamic: bool,
+    /// Only a track that moq-transport has anything to do with has one.
+    pub ext: Option<Vec<u8>>,
+}
+
+impl Default for Facts {
+    fn default() -> Facts {
+        Facts { priority: DEFAULT_PRIORITY, timescale: 0, max_age: None, is_dynamic: false, ext: None }
+    }
+}
+
+impl Facts {
+    /// Reads the properties at the end of an answer.
+    pub fn read(properties: &[u8], version: Version) -> Result<Facts, Fault> {
+        let track = props::Track::read(properties, version)?;
+        // Whoever reads that asks for new groups, which nothing here passes on, and nobody may take it out.
+        if track.seals_dynamic(version) {
+            return Err(Fault::Request(request::UNSUPPORTED_EXTENSION));
+        }
+        // Nobody can carry the track on without it, and nobody may leave out just a part.
+        let Some(ext) = ext::track(&track.rest, version) else {
+            return Err(Fault::Request(request::UNSUPPORTED_EXTENSION));
+        };
+        Ok(Facts {
+            priority: track.priority.unwrap_or(DEFAULT_PRIORITY),
+            timescale: track.timescale.unwrap_or(0),
+            max_age: track.max_age.map(Duration::from_millis),
+            is_dynamic: track.is_dynamic,
+            ext: Some(ext),
+        })
+    }
+
+    /// The properties for a session of this draft. Those that it can't have stay out. `None` if they are too long.
+    pub fn write(&self, version: Version) -> Option<Vec<u8>> {
+        let rest = match &self.ext {
+            Some(ext) => match ext::open(ext, version) {
+                Some((_, rest)) => rest,
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        let track = props::Track {
+            timescale: if self.timescale == 0 { None } else { Some(self.timescale) },
+            priority: if self.priority == DEFAULT_PRIORITY { None } else { Some(self.priority) },
+            order: Some(Order::Descending),
+            is_dynamic: false,
+            // moq-transport has objects expire even if they are the newest, and so a relay would lose those of a slow track.
+            max_age: None,
+            rest,
+        };
+        track.write(version)
+    }
+
+    /// The draft that the `ext` of each frame is in. `None` if they have none that a session of moq-transport can use.
+    pub fn version(&self) -> Option<Version> {
+        let ext = self.ext.as_ref()?;
+        Some(ext::open(ext, Version::Draft23)?.0)
+    }
+}

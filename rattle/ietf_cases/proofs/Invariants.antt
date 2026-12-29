@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.ietf_cases.crate.given use hub-impl-Entry-close-given, hub-impl-Hub-close-given, hub-impl-Hub-settle-given, net-impl-Parts-close-given, node-impl-Node-close-given
+from RattleGenerated.Prelude use length, ⊤
+
+abbrev pub hub-impl-Entry-close {𝓁} : hub-impl-Entry-close-given {𝓁, _}
+hub-impl-Entry-close = record {
+  readers = λ now. ⊤;
+  readers-measure = λ now. length now.readers;
+  fetches = λ now. ⊤;
+  fetches-measure = λ now. length now.fetches;
+  answers = λ now. ⊤;
+  answers-measure = λ now. length now.answers;
+  settled = λ now. ⊤;
+  settled-measure = λ now. length now.settled;
+}
+
+abbrev pub hub-impl-Hub-close {𝓁} : hub-impl-Hub-close-given {𝓁, _}
+hub-impl-Hub-close = record {
+  entries = λ now. ⊤;
+  entries-measure = λ now. length now.entries;
+  woken = λ now. ⊤;
+  woken-measure = λ now. length now.woken;
+}
+
+abbrev pub hub-impl-Hub-settle {𝓁} : hub-impl-Hub-settle-given {𝓁, _}
+hub-impl-Hub-settle = record {
+  woken = λ now. ⊤;
+  woken-measure = λ now. length now.self.woken;
+}
+
+abbrev pub node-impl-Node-close {𝓁} : node-impl-Node-close-given {𝓁, _}
+node-impl-Node-close = record {
+  permits = λ now. ⊤;
+  permits-measure = λ now. length now.permits;
+  held = λ now. ⊤;
+  held-measure = λ now. length now.held;
+}
+
+abbrev pub net-impl-Parts-close {𝓁} : net-impl-Parts-close-given {𝓁, _}
+net-impl-Parts-close = record {
+  nodes = λ now. ⊤;
+  nodes-measure = λ now. length now.nodes;
+}

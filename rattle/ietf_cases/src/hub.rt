@@ -1,0 +1,871 @@
+//! What all sessions of a node share: its routes, its cache, and each track with its bridge, its fetches and its datagrams.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use fetch_coalesce::coalesce::{Action as Fetch, Coalescer};
+use fetch_coalesce::handler::{Answer, FetchHandler};
+use fetch_coalesce::span::{End as Until, Span, Start as From};
+use group_cache::group::{Cut, Group, State};
+use group_cache::shard::Shard;
+use kio::clock::Instant;
+use kixel_net::identity::wire::minted;
+use kixel_net::{Identity, NodeId, Path, Prefixes};
+use kixel_route::{Attr, Claim, NodeName};
+use live_datagrams::{Datagram, LiveDatagrams};
+use live_track::frame::Frame;
+use live_track::id::Id;
+use live_track::ring::TrackEnd;
+use live_track::track::{Compression, Info};
+use moq_wire_ietf::{Engine, Facts};
+use route_node::{Answer as Way, BroadcastRef, RouteId, RouteNode, Rules, ScopeId, TrackRef};
+use slab_store::store::{SliceRef, StreamSlab};
+use track_bridge::{Ask, Desk, Dropped, Finish, Opening, Start, Took, TrackBridge};
+use track_reader::past::Past;
+use track_reader::{TrackReader, Waiting};
+use waiters::Owed;
+
+use crate::said::{Brought, Piece, Whole, live};
+
+/// How many datagrams a track keeps.
+const DATAGRAMS: u32 = 16;
+/// Sources, fetches and tracks have a number each, and one number for all.
+const SOURCES: u64 = 1 << 32;
+
+/// What upstream was asked for, and what it answered.
+struct Upstream {
+    told: VecDeque<Fetch>,
+    answers: VecDeque<(u64, Answer)>,
+}
+
+impl FetchHandler for Upstream {
+    fn open(&mut self, fetch: u64, span: Span, is_probe: bool, priority: i8) {
+        self.told.push_back(Fetch::Open { fetch, span, is_probe, priority });
+    }
+
+    fn update(&mut self, fetch: u64, priority: i8) {
+        self.told.push_back(Fetch::Update { fetch, priority });
+    }
+
+    fn cancel(&mut self, fetch: u64) {
+        self.told.push_back(Fetch::Cancel { fetch });
+    }
+
+    fn next(&mut self, _slab: &mut StreamSlab) -> Option<(u64, Answer)> {
+        self.answers.pop_front()
+    }
+}
+
+/// The readers and the fetches that are served, each with its number.
+pub struct Numbered {
+    pub readers: Vec<(u64, TrackReader)>,
+    pub fetches: Vec<(u64, Past)>,
+}
+
+pub fn at<T>(items: &[(u64, T)], number: u64) -> Option<usize>
+    ensures { (it : ℕ) → result ≡ Some it → it < length items.now }
+{
+    'at: for it in 0..items.len() {
+        if items[it].0 == number {
+            return Some(it);
+        }
+    }
+    None
+}
+
+impl Waiting for Numbered {
+    fn reader(&mut self, waiter: u64) -> Option<&mut TrackReader> {
+        let it = at(&self.readers, waiter)?;
+        Some(&mut self.readers[it].1)
+    }
+
+    fn fetch(&mut self, waiter: u64) -> Option<&mut Past> {
+        let it = at(&self.fetches, waiter)?;
+        Some(&mut self.fetches[it].1)
+    }
+}
+
+/// How far the datagrams of a track are.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Ears {
+    None,
+    Asked,
+    Open,
+    Failed,
+}
+
+/// A track that someone here wants.
+pub struct Entry {
+    pub broadcast: BroadcastRef,
+    pub track: TrackRef,
+    pub path: Path,
+    pub identity: Identity,
+    pub name: String,
+    pub bridge: TrackBridge,
+    pub coalescer: Coalescer,
+    upstream: Upstream,
+    pub waiting: Numbered,
+    /// What it says of itself, once anybody knows.
+    pub facts: Option<Facts>,
+    pub ears: Ears,
+    pub datagrams: Option<LiveDatagrams>,
+    /// The sources that read the track where it is made.
+    feeds: Vec<u64>,
+}
+
+/// A track that is made here.
+#[derive(Drop)]
+struct Home {
+    facts: Facts,
+    has_groups: bool,
+    has_datagrams: bool,
+    groups: BTreeMap<u64, Whole>,
+    open: Vec<u64>,
+    end: Option<TrackEnd>,
+}
+
+/// What to ask of a peer.
+#[derive(Drop)]
+pub enum Errand {
+    Subscribe { number: u64, peer: u64, start: Start, ask: Ask },
+    Update { number: u64, ask: Ask },
+    Unsubscribe { number: u64 },
+    Detach { entry: usize, peer: u64 },
+    Fetch { number: u64, peer: u64, span: Span, is_probe: bool, priority: i8 },
+    UpdateFetch { number: u64, priority: i8 },
+    CancelFetch { number: u64 },
+    Listen { number: u64, peer: u64 },
+}
+
+/// The tracks of a broadcast, as far as a peer lists them.
+#[derive(Clone, Drop)]
+pub struct Listed {
+    pub tracks: BTreeMap<String, Facts>,
+    pub has_failed: bool,
+}
+
+pub struct Hub {
+    pub slab: StreamSlab,
+    pub shard: Shard,
+    pub routes: RouteNode,
+    pub scope: ScopeId,
+    pub entries: Vec<Entry>,
+    homes: BTreeMap<(Path, String), Home>,
+    broadcasts: BTreeMap<Path, RouteId>,
+    pub woken: Vec<Owed>,
+    pub lists: BTreeMap<u64, Listed>,
+    pub now: Instant,
+    /// The number of the next reader or fetch.
+    next: u64,
+}
+
+/// The number of a track's source or fetch among those of all tracks.
+fn number(entry: usize, source: u64) -> u64 {
+    (entry as u64).saturating_mul(SOURCES).saturating_add(source)
+}
+
+/// The number of a track in the cache.
+fn shelf(entry: usize) -> u32 {
+    u32::try_from(entry).unwrap_or(u32::MAX)
+}
+
+fn split(number: u64) -> (usize, u64) {
+    ((number / SOURCES) as usize, number % SOURCES)
+}
+
+pub fn claim(cost: u64) -> Claim {
+    Claim {
+        item: Attr { epoch: 0, above: 0 },
+        cost,
+        priority: 0,
+        draining: false,
+        unavailable: false,
+        chain: Vec::new(),
+        marked: false,
+    }
+}
+
+fn drop_answer(answer: Answer, slab: &mut StreamSlab) {
+    match answer {
+        Answer::Group(group) => group.release(slab),
+        Answer::Resolved { .. } | Answer::Skipped { .. } | Answer::Gone { .. } | Answer::End | Answer::Failed => {}
+    }
+}
+
+impl Home {
+    fn new(facts: Facts, has_groups: bool, has_datagrams: bool) -> Home {
+        Home { facts, has_groups, has_datagrams, groups: BTreeMap::new(), open: Vec::new(), end: None }
+    }
+
+    fn latest(&self) -> Option<u64> {
+        self.groups.keys().next_back().copied()
+    }
+
+    /// All that there is of a span.
+    fn fetch(&self, span: Span, is_probe: bool) -> Vec<Brought> {
+        let mut all = Vec::new();
+        all.push(Brought::Facts(self.facts.clone()));
+        let Some(latest) = self.latest() else {
+            all.push(Brought::Resolved { start: None, end: Some(0) });
+            all.push(Brought::End);
+            return all;
+        };
+        let from = match span.from {
+            From::Key(key) => key,
+            From::Time(ts) => self.groups.range(..=ts).next_back().map_or(0, |it| *it.0),
+            From::LiveBack(back) => self.groups.range(..=latest.saturating_sub(back)).next_back().map_or(0, |it| *it.0),
+        };
+        let to = match span.end {
+            Until::Before(key) => key.min(latest.saturating_add(1)),
+            Until::Latest => latest.saturating_add(1),
+            Until::BeforeLatest => latest,
+        };
+        let start = self.groups.range(from..).next().map_or(to, |it| *it.0);
+        let start = if start < to { Some(start) } else { None };
+        all.push(Brought::Resolved { start, end: Some(to) });
+        if let (Some(start), false) = (start, is_probe) {
+            let mut at = start;
+            for (key, group) in self.groups.range(start..to) {
+                if at < *key {
+                    all.push(Brought::Skipped { from: at, to: *key });
+                }
+                all.push(Brought::Group(group.clone()));
+                at = key.saturating_add(1);
+            }
+            if at < to {
+                all.push(Brought::Skipped { from: at, to });
+            }
+        }
+        all.push(Brought::End);
+        all
+    }
+}
+
+impl Hub {
+    pub fn new(node: u64, is_relay: bool, capacity: u64) -> Option<Hub> {
+        let now = Instant::from_nanos(1_000_000_000_000);
+        let me = NodeName::new(NodeId::new(node)?);
+        let mut routes = RouteNode::new(me, is_relay, now);
+        let scope = routes.derive(None, Rules::new(Path::empty(), Prefixes::all()))?;
+        Some(Hub {
+            slab: StreamSlab::new(256, 1 << 16),
+            shard: Shard::new(capacity),
+            routes,
+            scope,
+            entries: Vec::new(),
+            homes: BTreeMap::new(),
+            broadcasts: BTreeMap::new(),
+            woken: Vec::new(),
+            lists: BTreeMap::new(),
+            now,
+            next: 1 << 40,
+        })
+    }
+
+    /// Whether nothing is left that somebody held.
+    pub fn close(self) -> bool {
+        let Hub { mut slab, mut shard, mut routes, scope: _, entries, homes: _, broadcasts: _, woken, lists: _, now, next: _ } = self;
+        let mut woken = woken;
+        let mut entries = entries;
+        'entries: while let Some(entry) = entries.pop() {
+            entry.close(&mut slab, &mut shard, &mut routes, &mut woken, now);
+        }
+        entries.destroy_empty();
+        'woken: while let Some(owed) = woken.pop() {
+            owed.settle();
+        }
+        woken.destroy_empty();
+        shard.close(&mut slab);
+        let usage = routes.usage();
+        slab.in_use() == 0 && usage.tracks == 0 && usage.tickets == 0 && usage.permits == 0
+    }
+
+    pub fn count(&mut self) -> u64 {
+        let next = self.next;
+        self.next = next.saturating_add(1);
+        next
+    }
+
+    /// Nobody has to be woken here, since each is looked at again after every step.
+    pub fn settle(&mut self) {
+        'woken: while let Some(owed) = self.woken.pop() {
+            owed.settle();
+        }
+    }
+
+    // ---- Tracks
+
+    /// The broadcast with this path that comes first.
+    pub fn find(&mut self, path: &Path) -> Option<Identity> {
+        let listing = self.routes.snapshot();
+        for ((claimed, identity), listed) in listing.claims().iter() {
+            if *claimed == *path && listed.available {
+                return Some(identity.clone());
+            }
+        }
+        None
+    }
+
+    fn index(&self, path: &Path, identity: &Identity, name: &str) -> Option<usize> {
+        self.entries.iter().position(|it| it.path == *path && it.identity == *identity && it.name.as_str() == name)
+    }
+
+    /// The track of this name. The broadcast is given back if there is one already.
+    pub fn enter(&mut self, broadcast: BroadcastRef, name: &str) -> Option<usize> {
+        let Some((path, identity)) = self.routes.broadcast(broadcast.id()) else {
+            self.routes.release(broadcast);
+            return None;
+        };
+        if let Some(at) = self.index(&path, &identity, name) {
+            self.routes.release(broadcast);
+            return Some(at);
+        }
+        let Some(track) = self.routes.open_track(&broadcast, name) else {
+            self.routes.release(broadcast);
+            return None;
+        };
+        let at = self.entries.len();
+        self.shard.open(shelf(at), None);
+        self.entries.push(Entry {
+            bridge: TrackBridge::new(broadcast.id(), track.id()),
+            broadcast,
+            track,
+            path,
+            identity,
+            name: name.to_string(),
+            coalescer: Coalescer::new(),
+            upstream: Upstream { told: VecDeque::new(), answers: VecDeque::new() },
+            waiting: Numbered { readers: Vec::new(), fetches: Vec::new() },
+            facts: None,
+            ears: Ears::None,
+            datagrams: None,
+            feeds: Vec::new(),
+        });
+        Some(at)
+    }
+
+    pub fn enter_as(&mut self, path: &Path, identity: Identity, name: &str) -> Option<usize> {
+        let broadcast = self.routes.open(path.clone(), identity)?;
+        self.enter(broadcast, name)
+    }
+
+    /// Lends out all that a call on a track's bridge needs.
+    pub fn with(&mut self, entry: usize) -> Option<(&mut Entry, &mut RouteNode, Desk<'_>)> {
+        let entries = &mut self.entries;
+        let it = entries.get_mut(entry)?;
+        let desk = Desk {
+            slab: &mut self.slab,
+            shard: &mut self.shard,
+            number: shelf(entry),
+            now: self.now,
+            woken: &mut self.woken,
+        };
+        Some((it, &mut self.routes, desk))
+    }
+
+    // ---- What is made here
+
+    pub fn publish(&mut self, path: Path) -> bool {
+        let identity = minted(self.count() as u128);
+        let filing = kixel_node::Filing::default();
+        let Some(route) = self.routes.publish(self.scope, &path, identity, claim(0), filing) else { return false };
+        self.routes.announce(route);
+        self.broadcasts.insert(path, route);
+        true
+    }
+
+    pub fn unpublish(&mut self, path: &Path) {
+        if let Some(route) = self.broadcasts.remove(path) {
+            self.routes.end(route);
+        }
+    }
+
+    pub fn make(&mut self, path: Path, name: String, facts: Facts, has_groups: bool, has_datagrams: bool) {
+        self.homes.insert((path, name), Home::new(facts, has_groups, has_datagrams));
+    }
+
+    /// The numbers of those who read a track where it is made.
+    fn feeds(&self, path: &Path, name: &str) -> Vec<u64> {
+        let mut feeds = Vec::new();
+        for at in 0..self.entries.len() {
+            let Some(entry) = self.entries.get(at) else { break };
+            if entry.path == *path && entry.name.as_str() == name {
+                for source in entry.feeds.iter() {
+                    feeds.push(number(at, *source));
+                }
+            }
+        }
+        feeds
+    }
+
+    pub fn open_group(&mut self, path: &Path, name: &str, id: Id) -> bool {
+        let Some(home) = self.homes.get_mut(&(path.clone(), name.to_string())) else { return false };
+        let group = Whole {
+            key: id.key(),
+            prev: crate::said::cached(id.prev()),
+            state: State::Incomplete(Cut::Truncated),
+            frames: Vec::new(),
+        };
+        home.groups.insert(id.key(), group);
+        home.open.push(id.key());
+        for number in self.feeds(path, name) {
+            self.open(number, id, 0);
+        }
+        true
+    }
+
+    pub fn write(&mut self, path: &Path, name: &str, key: u64, piece: Piece) -> bool {
+        let Some(home) = self.homes.get_mut(&(path.clone(), name.to_string())) else { return false };
+        let Some(group) = home.groups.get_mut(&key) else { return false };
+        if !home.open.contains(&key) {
+            return false;
+        }
+        group.frames.push(piece.clone());
+        for number in self.feeds(path, name) {
+            if let Some(frame) = piece.frame(&mut self.slab) {
+                self.frame(number, key, frame);
+            }
+        }
+        true
+    }
+
+    /// The group ends with this time, or stops.
+    pub fn close_group(&mut self, path: &Path, name: &str, key: u64, finish: Finish) -> bool {
+        let Some(home) = self.homes.get_mut(&(path.clone(), name.to_string())) else { return false };
+        let Some(group) = home.groups.get_mut(&key) else { return false };
+        group.state = match finish {
+            Finish::Whole { end_ts } => State::Complete { end_ts },
+            Finish::Cut => State::Incomplete(Cut::Declared),
+        };
+        home.open.retain(|it| *it != key);
+        for number in self.feeds(path, name) {
+            self.end(number, key, finish);
+        }
+        true
+    }
+
+    pub fn finish_track(&mut self, path: &Path, name: &str) -> bool {
+        let Some(home) = self.homes.get_mut(&(path.clone(), name.to_string())) else { return false };
+        let end = TrackEnd { last_key: home.latest(), end_ts: None };
+        home.end = Some(end);
+        for number in self.feeds(path, name) {
+            self.finish(number, end);
+        }
+        if let Some(at) = self.entries.iter().position(|it| it.path == *path && it.name.as_str() == name) {
+            self.hush(at, true);
+        }
+        true
+    }
+
+    pub fn send(&mut self, path: &Path, name: &str, piece: Piece) -> bool {
+        let Some(at) = self.entries.iter().position(|it| it.path == *path && it.name.as_str() == name) else {
+            return false;
+        };
+        let datagram = piece.datagram(&mut self.slab);
+        self.datagram(number(at, 0), datagram);
+        true
+    }
+
+    /// A source of a track that is made here.
+    fn feed(&mut self, at: usize, source: u64, start: Start) {
+        let Some(entry) = self.entries.get_mut(at) else { return };
+        let number = number(at, source);
+        let home = self.homes.get(&(entry.path.clone(), entry.name.clone()));
+        let Some(home) = home.filter(|it| it.has_groups) else { return self.failed(number) };
+        entry.feeds.push(source);
+        let (from, frame) = match start {
+            Start::Latest => (home.latest().unwrap_or(0), 0),
+            Start::Position { group, frame } => (group, frame),
+        };
+        let facts = home.facts.clone();
+        let live_key = home.latest().map(|latest| from.min(latest));
+        let end = home.end;
+        let mut groups = Vec::new();
+        for (key, group) in home.groups.range(from..) {
+            groups.push((group.clone(), home.open.contains(key)));
+        }
+        let info = Info { compression: Compression::None, ext: self.ext(&facts) };
+        let opening = Opening {
+            info,
+            live_key,
+            has_ended: end.is_some(),
+            timescale: facts.timescale,
+            max_age: facts.max_age,
+        };
+        self.opened(number, &facts, opening);
+        for (group, is_open) in groups {
+            let first = if group.key == from { frame } else { 0 };
+            let Some(id) = Id::new(group.key, live(group.prev)) else { continue };
+            self.open(number, id, first);
+            let mut index: u64 = 0;
+            for piece in group.frames.iter() {
+                if index >= first {
+                    if let Some(frame) = piece.frame(&mut self.slab) {
+                        self.frame(number, group.key, frame);
+                    }
+                }
+                index = index.saturating_add(1);
+            }
+            if !is_open {
+                let finish = match group.state {
+                    State::Complete { end_ts } => Finish::Whole { end_ts },
+                    State::Incomplete(_) => Finish::Cut,
+                };
+                self.end(number, group.key, finish);
+            }
+        }
+        if let Some(end) = end {
+            self.finish(number, end);
+        }
+    }
+
+    pub fn ext(&mut self, facts: &Facts) -> Option<SliceRef> {
+        self.slab.append_whole(facts.ext.as_ref()?)
+    }
+
+    // ---- What peers bring
+
+    pub fn bring(&mut self, fetch: u64, brought: Brought) {
+        let answer = match brought {
+            Brought::Facts(facts) => return self.learned(fetch, &facts),
+            Brought::Resolved { start, end } => Answer::Resolved { start, end },
+            Brought::Group(group) => match group.group(&mut self.slab) {
+                Some(group) => Answer::Group(group),
+                None => Answer::Gone { from: group.key, to: group.key.saturating_add(1) },
+            },
+            Brought::Skipped { from, to } => Answer::Skipped { from, to },
+            Brought::Gone { from, to } => Answer::Gone { from, to },
+            Brought::End => Answer::End,
+            Brought::Failed => Answer::Failed,
+        };
+        self.answer(fetch, answer);
+    }
+
+    pub fn skip(&mut self, source: u64, id: Id) {
+        let (entry, source) = split(source);
+        let Some((it, _, mut desk)) = self.with(entry) else { return };
+        it.bridge.skip(source, id, &mut desk);
+    }
+
+    /// No more datagrams come.
+    fn hush(&mut self, at: usize, has_ended: bool) {
+        let Some((it, _, desk)) = self.with(at) else { return };
+        if let Some(datagrams) = &mut it.datagrams {
+            if has_ended {
+                datagrams.finish(desk.woken);
+            } else {
+                datagrams.close(desk.slab, desk.woken);
+            }
+        } else {
+            it.ears = Ears::Failed;
+        }
+    }
+
+    /// Closes the bridge of a track that nobody reads, and has a new one for whoever does later. What the old one still wants comes as
+    /// an errand first.
+    pub fn quit(&mut self, path: &Path, name: &str) -> Option<Vec<Errand>> {
+        let at = self.entries.iter().position(|it| it.path == *path && it.name.as_str() == name)?;
+        let (it, routes, mut desk) = self.with(at)?;
+        if it.bridge.readers() > 0 {
+            return None;
+        }
+        let bridge = TrackBridge::new(it.broadcast.id(), it.track.id());
+        let mut errands = Vec::new();
+        for action in std::mem::replace(&mut it.bridge, bridge).close(routes, None, &mut desk) {
+            if let track_bridge::Action::Unsubscribe { source } = action {
+                it.feeds.retain(|it| *it != source);
+                errands.push(Errand::Unsubscribe { number: number(at, source) });
+            }
+        }
+        Some(errands)
+    }
+
+    // ---- What there is to do
+
+    /// Someone wants the datagrams of a track.
+    pub fn listen(&mut self, at: usize) -> Option<Errand> {
+        let entry = self.entries.get_mut(at)?;
+        if entry.ears != Ears::None {
+            return None;
+        }
+        match self.routes.answer(entry.broadcast.id(), None) {
+            Way::Local(_) => {
+                let home = self.homes.get(&(entry.path.clone(), entry.name.clone()));
+                let Some(home) = home.filter(|it| it.has_datagrams) else {
+                    entry.ears = Ears::Failed;
+                    return None;
+                };
+                let facts = home.facts.clone();
+                let ext = self.ext(&facts);
+                self.datagrams_opened(number(at, 0), &facts, ext);
+                None
+            }
+            Way::Upstream(peer, _) => {
+                entry.ears = Ears::Asked;
+                Some(Errand::Listen { number: number(at, 0), peer: peer.0 })
+            }
+            Way::Waiting => None,
+            _ => {
+                entry.ears = Ears::Failed;
+                None
+            }
+        }
+    }
+
+    /// The next thing that a track wants of someone else.
+    pub fn errand(&mut self, at: usize) -> Option<Errand> {
+        for _ in 0..1000 {
+            let entry = self.entries.get_mut(at)?;
+            if let Some(action) = entry.bridge.action() {
+                use track_bridge::{Action, Via};
+                match action {
+                    Action::Subscribe { source, via: Via::Local(_), start, ask: _ } => self.feed(at, source, start),
+                    Action::Subscribe { source, via: Via::Peer(peer, _), start, ask } => {
+                        return Some(Errand::Subscribe { number: number(at, source), peer: peer.0, start, ask });
+                    }
+                    Action::Update { source, ask } => return Some(Errand::Update { number: number(at, source), ask }),
+                    Action::Unsubscribe { source } => {
+                        entry.feeds.retain(|it| *it != source);
+                        return Some(Errand::Unsubscribe { number: number(at, source) });
+                    }
+                    Action::Detach { peer } => return Some(Errand::Detach { entry: at, peer: peer.0 }),
+                }
+                continue;
+            }
+            self.pump(at);
+            let entry = self.entries.get_mut(at)?;
+            let fetch = entry.upstream.told.pop_front()?;
+            match fetch {
+                Fetch::Open { fetch, span, is_probe, priority } => {
+                    match self.routes.answer(entry.broadcast.id(), None) {
+                        Way::Local(_) => {
+                            let home = self.homes.get(&(entry.path.clone(), entry.name.clone()));
+                            let all = match home.filter(|it| it.has_groups) {
+                                Some(home) => home.fetch(span, is_probe),
+                                None => Vec::from([Brought::Failed]),
+                            };
+                            for brought in all {
+                                self.bring(number(at, fetch), brought);
+                            }
+                        }
+                        Way::Upstream(peer, _) => {
+                            return Some(Errand::Fetch { number: number(at, fetch), peer: peer.0, span, is_probe, priority });
+                        }
+                        _ => entry.upstream.answers.push_back((fetch, Answer::Failed)),
+                    }
+                }
+                Fetch::Update { fetch, priority } => {
+                    return Some(Errand::UpdateFetch { number: number(at, fetch), priority });
+                }
+                Fetch::Cancel { fetch } => return Some(Errand::CancelFetch { number: number(at, fetch) }),
+            }
+        }
+        None
+    }
+
+    /// Hands on what fetches brought.
+    fn pump(&mut self, at: usize) {
+        let Some((it, _, mut desk)) = self.with(at) else { return };
+        for _ in 0..1000 {
+            let mut polled = Vec::new();
+            if !track_reader::pump(&mut it.waiting, &mut it.coalescer, &mut it.upstream, &mut polled, &mut desk) {
+                return;
+            }
+        }
+    }
+}
+
+impl Entry {
+    fn close(
+        self,
+        slab: &mut StreamSlab,
+        shard: &mut Shard,
+        routes: &mut RouteNode,
+        woken: &mut Vec<Owed>,
+        now: Instant,
+    ) {
+        let Entry {
+            broadcast,
+            track,
+            path: _,
+            identity: _,
+            name: _,
+            bridge,
+            mut coalescer,
+            upstream,
+            waiting,
+            facts: _,
+            ears: _,
+            datagrams,
+            feeds: _,
+        } = self;
+        let mut desk = Desk { slab, shard, number: 0, now, woken };
+        let Numbered { mut readers, mut fetches } = waiting;
+        'readers: while let Some((_, reader)) = readers.pop() {
+            reader.close(&mut coalescer, &mut desk);
+        }
+        readers.destroy_empty();
+        'fetches: while let Some((_, past)) = fetches.pop() {
+            past.close(&mut coalescer, &mut desk);
+        }
+        fetches.destroy_empty();
+        let mut actions = bridge.close(routes, None, &mut desk);
+        actions.clear();
+        let Upstream { told: _, mut answers } = upstream;
+        'answers: while let Some((_, answer)) = answers.pop_front() {
+            drop_answer(answer, desk.slab);
+        }
+        answers.destroy_empty();
+        let mut settled = coalescer.close();
+        'settled: while let Some(it) = settled.pop() {
+            it.redeem();
+        }
+        settled.destroy_empty();
+        if let Some(mut datagrams) = datagrams {
+            datagrams.close(desk.slab, desk.woken);
+        }
+        routes.release_track(track);
+        routes.release(broadcast);
+    }
+}
+
+impl Engine for Hub {
+    fn slab(&mut self) -> &mut StreamSlab {
+        &mut self.slab
+    }
+
+    fn routes(&mut self) -> &mut RouteNode {
+        &mut self.routes
+    }
+
+    fn opened(&mut self, source: u64, facts: &Facts, opening: Opening) {
+        let (entry, source) = split(source);
+        let Some((it, routes, mut desk)) = self.with(entry) else {
+            if let Some(ext) = opening.info.ext {
+                self.slab.release(ext);
+            }
+            return;
+        };
+        it.facts = Some(facts.clone());
+        it.bridge.opened(source, opening, routes, None, &mut desk);
+    }
+
+    fn open(&mut self, source: u64, id: Id, first: u64) -> Took {
+        let (entry, source) = split(source);
+        let Some((it, _, mut desk)) = self.with(entry) else { return Took::Stop };
+        it.bridge.open(source, id, first, &mut desk)
+    }
+
+    fn frame(&mut self, source: u64, key: u64, frame: Frame) -> Took {
+        let (entry, source) = split(source);
+        let Some((it, _, mut desk)) = self.with(entry) else {
+            frame.release(&mut self.slab);
+            return Took::Stop;
+        };
+        it.bridge.frame(source, key, frame, None, &mut desk)
+    }
+
+    fn end(&mut self, source: u64, key: u64, finish: Finish) {
+        let (entry, source) = split(source);
+        let Some((it, _, mut desk)) = self.with(entry) else { return };
+        it.bridge.end(source, key, finish, &mut desk);
+    }
+
+    fn drop_groups(&mut self, source: u64, dropped: Dropped) {
+        let (entry, source) = split(source);
+        let Some((it, _, mut desk)) = self.with(entry) else { return };
+        it.bridge.drop_groups(source, dropped, &mut desk);
+    }
+
+    fn finish(&mut self, source: u64, end: TrackEnd) {
+        let (entry, source) = split(source);
+        let Some((it, _, mut desk)) = self.with(entry) else { return };
+        it.bridge.finish(source, end, None, &mut desk);
+    }
+
+    fn closed(&mut self, source: u64) {
+        let (entry, source) = split(source);
+        let Some((it, routes, mut desk)) = self.with(entry) else { return };
+        it.bridge.closed(source, routes, None, &mut desk);
+    }
+
+    fn failed(&mut self, source: u64) {
+        let (entry, source) = split(source);
+        let Some((it, routes, mut desk)) = self.with(entry) else { return };
+        it.bridge.failed(source, routes, None, &mut desk);
+    }
+
+    fn datagrams_opened(&mut self, source: u64, facts: &Facts, ext: Option<SliceRef>) {
+        let (entry, _) = split(source);
+        let Some((it, _, desk)) = self.with(entry) else {
+            if let Some(ext) = ext {
+                self.slab.release(ext);
+            }
+            return;
+        };
+        if it.facts.is_none() {
+            it.facts = Some(facts.clone());
+        }
+        match LiveDatagrams::new(ext, DATAGRAMS, desk.slab) {
+            Some(datagrams) => {
+                it.ears = Ears::Open;
+                if let Some(mut before) = it.datagrams.replace(datagrams) {
+                    before.close(desk.slab, desk.woken);
+                }
+            }
+            None => it.ears = Ears::Failed,
+        }
+    }
+
+    fn datagram(&mut self, source: u64, datagram: Datagram) {
+        let (entry, _) = split(source);
+        let Some((it, _, desk)) = self.with(entry) else { return datagram.release(&mut self.slab) };
+        match &mut it.datagrams {
+            Some(datagrams) => {
+                let _ = datagrams.publish(datagram, desk.now, desk.slab, desk.woken);
+            }
+            None => datagram.release(desk.slab),
+        }
+    }
+
+    fn datagrams_over(&mut self, source: u64, has_ended: bool) {
+        self.hush(split(source).0, has_ended);
+    }
+
+    fn listed(&mut self, list: u64, name: &str, facts: &Facts) {
+        if let Some(listed) = self.lists.get_mut(&list) {
+            listed.tracks.insert(name.to_string(), facts.clone());
+        }
+    }
+
+    fn unlisted(&mut self, list: u64, name: &str) {
+        if let Some(listed) = self.lists.get_mut(&list) {
+            listed.tracks.remove(&name.to_string());
+        }
+    }
+
+    fn list_failed(&mut self, list: u64) {
+        if let Some(listed) = self.lists.get_mut(&list) {
+            listed.has_failed = true;
+        }
+    }
+
+    fn learned(&mut self, fetch: u64, facts: &Facts) {
+        let Some(entry) = self.entries.get_mut(split(fetch).0) else { return };
+        if entry.facts.is_none() {
+            entry.facts = Some(facts.clone());
+        }
+    }
+
+    fn answer(&mut self, fetch: u64, answer: Answer) {
+        let (entry, fetch) = split(fetch);
+        match self.entries.get_mut(entry) {
+            Some(entry) => entry.upstream.answers.push_back((fetch, answer)),
+            None => drop_answer(answer, &mut self.slab),
+        }
+    }
+}
+
+/// Whoever gets a group has to give it back.
+pub fn release(group: Group, slab: &mut StreamSlab) {
+    group.release(slab);
+}

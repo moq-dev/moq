@@ -23,6 +23,7 @@ This is the atomic Rust cutover in Wave 4. It requires the Wave 0 crate-graph cl
   - **Public `FetchHandler` & deleting `_archive` hooks:** Expose `FetchHandler` pull cursor publicly and migrate `rs/moq-archive` and `rs/moq-transcode` onto it, deleting `moq-net/_archive` (`expire_at`, `store_group`, `store_through`, `FillGroups::frame_end`, `accept_bounded`).
   - **Preserve per-track `Compression::Deflate`:** Keep `Compression::None | Compression::Deflate` on `track::Info` and `moq-lite-08` (2026-12-28 maintainer decision) so `catalog.json`, `moq-json`, and `moq-stats` retain wire compression across `0.22` and `0.23` without changing JSON payloads (relays pass compressed group slices verbatim between compressed hops; host `flate2` inflates/deflates at API and compressed<->uncompressed bridge boundaries).
   - **Keep core IETF-free:** Never expose `ietf::Version` or IETF-only public API (`AGENTS.md`); keep `ext` internal/adapter-scoped unless an explicit proxy need exists.
+  - **Host duties of `moq_wire_ietf`:** Call `Pull::give_up` for what `Pull::waiting` still names after a few seconds, since a `moq-transport` peer may end a subscription without saying how many streams it had. Serve track discovery with `Pull::list` and `Engine::{listed, unlisted, list_failed}`. Decide whether to carry `NEW_GROUP_REQUEST` and `DYNAMIC_GROUPS`, which the shipped relay forwards and the adapter neither advertises nor accepts, because the core has no way to ask a publisher for a group.
 - **Preserve shipped `Service::MoqPush` (`rs/moq-net/src/link/push/*`) in `0.23`:**
   - Keep `rs/moq-net/src/link/push/{mod,driver,egress,ingress,handoff,streams,switch,account}.rs` working in `0.23` (ahead of `0.24`'s [rattle-kixel-push](/quest/0.24/rattle-kixel-push/README.md) Rattle port, unblocking `0.23`'s [moq-publish.md](/quest/0.23/moq-publish.md) and [js-kixel-push.md](/quest/0.23/kixel-net/js-kixel-push.md)): preserve/move the `lite::push` wire codec (`0x30`/`0x32` `PUBLISH`, `Answer`, `Tune`, `Report`) into `rs/moq-wire-lite` and adapt `link/push`'s `GroupWriter`/`FrameIngest` calls onto `moq-wire-lite` and the new `LiveTrack` / `Group` handles before deleting legacy `rs/moq-net/src/lite/`.
   - Keep `rs/moq-net/tests/integration/push` green throughout the cutover.
@@ -50,7 +51,6 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 
 - [Implement moq-lite-08 and kixel-00 MoQ wire adapter in Rattle](/quest/0.23/moq-net-redesign/wire-lite08.md) - provides native `moq-lite-08` and `kixel-00` Rattle adapters
 - [Implement isolated moq-lite-07 and moq-lite-01..06 compatibility adapter](/quest/0.23/moq-net-redesign/wire-lite07-compat.md) - provides permanent `moq-lite-01..07` compatibility
-- [Implement isolated moq-transport adapter with opaque ext property proxying](/quest/0.23/moq-net-redesign/wire-ietf.md) - provides client and relay-edge `moq-transport` adapter
 
 ## Closes
 

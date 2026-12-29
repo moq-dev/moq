@@ -1,0 +1,46 @@
+//! Nodes that speak moq-transport with each other, and native sessions beside that, as one [`Net`](net::Net).
+//!
+//! Each of the `_cases` makes something of a script's bytes and folds all that comes of it into a hash. `mir/cases.txt` has the
+//! bytes and what Rattle's interpreter answered. The Rust in `tests/` also builds networks of its own, and compares what readers
+//! get with what the publisher made.
+
+#![total]
+
+pub mod codec;
+pub mod hub;
+pub mod net;
+pub mod node;
+pub mod port;
+pub mod said;
+mod script;
+
+/// A track that crosses three connections, each of some draft or native. 0 if something leaked, and 1 if it never came to rest.
+pub fn net_cases(bytes: &[u8]) -> u64 {
+    script::nets(bytes)
+}
+
+/// A relay whose peer sends anything. 0 and 1 are the same.
+pub fn peer_cases(bytes: &[u8]) -> u64 {
+    script::peers(bytes)
+}
+
+/// Every codec, with any bytes. 0 if one doesn't read what it wrote.
+pub fn codec_cases(bytes: &[u8]) -> u64 {
+    script::codecs(bytes)
+}
+
+/// Only a program has a verdict, and so MIR.
+#[partial]
+fn main() -> u8 {
+    let bytes = [1, 2, 3, 4, 5, 6, 7, 8];
+    let mut net = net::Net::new(1);
+    net.take(net::Op::Run);
+    net.close();
+    codec::again(codec::What::Message, &bytes, 18, 18);
+    codec::fault(&bytes, 18);
+    codec::track_ext(&bytes, 18);
+    codec::setup(18);
+    codec::request(0, 0, 18);
+    let answers = net_cases(&bytes) ^ peer_cases(&bytes) ^ codec_cases(&bytes);
+    if answers == 0 { 1 } else { 0 }
+}

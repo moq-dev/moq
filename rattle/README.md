@@ -24,14 +24,20 @@ its own `snek.toml`; the root [`snek.toml`](../snek.toml) pins what they share.
 | `health_monitor` | Nothing yet: moves a track away from a peer that sends no payload while another has some |
 | `track_bridge` | Nothing yet: the one writer of a live track, which asks upstream once and moves to another route in the middle of a group |
 | `track_reader` | Nothing yet: one range of a track, out of the cache, fetches, and the live track |
+| `moq_wire_ietf_wire` | The control messages of `rs/moq-net/src/ietf`, for `moq-transport` drafts 18, 20, 22, and 23 |
+| `moq_wire_ietf_data` | The same for subgroups, datagrams, fetches, and properties, and the `ext` that carries properties through relays |
+| `moq_wire_ietf_session` | Nothing: the streams and requests of one `moq-transport` session |
+| `moq_wire_ietf_names` | Nothing: namespaces, tokens, and which broadcast a request is about, on top of `route_node` |
+| `moq_wire_ietf` | Nothing: tracks between a `moq-transport` session and `track_bridge`, `track_reader`, and `live_datagrams`, and lists of the tracks that a peer has |
 | `parity` | Nothing: it runs the ports through scripts, for the tests [below](#tests) |
 | `live_cases` | Nothing: it runs the live rings through scripts, and gives safe Rust calls to them |
 | `cache_cases` | Nothing: it runs the cache and the coalescer through scripts, and gives safe Rust calls to them |
 | `route_cases` | Nothing: it runs three relays and their clients, and a monitored track, through scripts |
 | `bridge_cases` | Nothing: it runs one relay with all of these crates through scripts, and gives safe Rust calls to it |
+| `ietf_cases` | Nothing: it runs relays with `moq-transport` and native sessions between them, and peers that say anything, through scripts |
 
 A `kixel_*` crate never depends on a `moq_*` one, and `moq_coding` knows no wire version and nothing of
-`moq-transport`.
+`moq-transport`. All that is known of that is in the `moq_wire_ietf*` crates, and none of the others depends on them.
 
 No Rust or JS uses them yet: the hand-written Rust is what ships, and Rattle proves only the port. A crate's `ported.txt`
 pins the Git hash of each file it ports. When one of those changes, `just rattle` fails until you carry the change into
@@ -47,8 +53,8 @@ flake's `rattle2` input changes. No login is needed. The first proof downloads a
 
 After an edit, `snek prove CRATE` proves a crate. One that Rust, C, or JS is made of, by an `[rs]`, `[c]`, or `[js]` in
 its `snek.toml`, also commits hashes in its `mir/`: `snek prove --write` updates those, and `snek upload` publishes the
-MIR, which takes the store's `SNEK_R2_*` credentials. Only `parity`, `live_cases`, `cache_cases`, `route_cases`, and
-`bridge_cases` have one. The rest are libraries that they use, so an edit to one of them takes a `snek prove --write` and a `snek upload` of
+MIR, which takes the store's `SNEK_R2_*` credentials. Only `parity`, `live_cases`, `cache_cases`, `route_cases`,
+`bridge_cases`, and `ietf_cases` have one. The rest are libraries that they use, so an edit to one of them takes a `snek prove --write` and a `snek upload` of
 each that `just rattle` names too.
 
 ## What is proven
@@ -146,6 +152,19 @@ Of the track bridge and the track reader it proves this, for each call on its ow
 It is only tested that these add up: that a reader gets all that it wants, that it is told of what it doesn't get, and that
 it is woken for both. An adapter has to keep to what the docs of `track_bridge` and `track_reader` ask of it.
 
+Of the `moq-transport` adapter it proves this, whatever a peer sends:
+
+- **Survival:** no call panics or runs forever, and no payload is lost track of: each piece of a slab that a stream brings goes
+  to the engine or back to the slab.
+- **Properties:** the `ext` of a track has at most 4 KiB, and the properties of an object at most 64 KiB. What makes an
+  object's `ext` fit another draft leaves it as it is within one draft.
+- **Scopes:** the checks that let a peer publish a namespace, or ask for what is in one, say yes only if the peer's scope
+  covers it at that time.
+- **Tokens:** a session knows at most 16 at once.
+
+It is only tested that both ends mean the same by their bytes, and that requests, groups, and datagrams come out right. A
+host has to keep to what the docs of `Link` and `Transport` ask of it.
+
 `Router::standing` in `kixel_relay` alone decides where a request goes, what a client is shown, and what a relay is told
 of the claims it holds, so a claim that stands as available has a way or a ticket for either. The exception is a relay that
 can't be told that a claim has no way (`Port::reach` is false): one that speaks `moq-lite-07`, or a `kixel-00-wip` whose
@@ -155,7 +174,7 @@ proof of this and of what the router reports.
 
 | Not proven | Tested by |
 | --- | --- |
-| `mir2rs`, which makes Rust of the MIR, and `rustc` after it | `rattle/parity/tests`, `rattle/live_cases/tests`, `rattle/cache_cases/tests`, `rattle/route_cases/tests`, and `rattle/bridge_cases/tests`, in debug, in release, under AddressSanitizer, and (some cases) under Miri |
+| `mir2rs`, which makes Rust of the MIR, and `rustc` after it | `rattle/parity/tests`, `rattle/live_cases/tests`, `rattle/cache_cases/tests`, `rattle/route_cases/tests`, `rattle/bridge_cases/tests`, and `rattle/ietf_cases/tests`, in debug, in release, under AddressSanitizer, and (some cases) under Miri |
 | That a port does what the Rust it ports does | `route/node/parity.rs` in `rs/kixel-net` and `coding/parity.rs` in `rs/moq-net` |
 | That `rangemap` does what crates.io's does | `rattle/parity/tests/ranges.rs` |
 | That the specs of the live rings say what we want of them | `model.rs` and `feed.rs` in `rattle/live_cases/tests`, against naive copies, and `tail.rs` there |
@@ -169,6 +188,10 @@ proof of this and of what the router reports.
 | That a track leaves an encoder that hangs, also for one that joins late, and only for one that has more. That a peer which refuses probes isn't asked again at once, and that a stall counts once, however many tracks of a broadcast it holds up | The same |
 | That each reader gets every group that it wants once and whole, or is told, for each start, end, order, and capacity, with one fetch upstream however many ask, and that a route can end in the middle of a group with no frame sent twice | `reads.rs`, `failover.rs` and, for a single relay at its limits, `edges.rs` in `rattle/bridge_cases/tests`, which join up to 4 relays into a network and compare what readers get with what the publisher made |
 | The same, whichever stream arrives first, whenever readers come and go or routes end, come back, or stall, and if streams are lost. Nobody waits for what never comes | `any_order_of_streams` in `failover.rs` there, with random schedules, and `model.rs` in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
+| That what one `moq-transport` session writes another reads, for each pair of drafts and through native relays, whichever stream arrives first, and that a reader gets what it would without `moq-transport` | `drafts.rs` in `rattle/ietf_cases/tests` |
+| That properties of tracks, objects, and datagrams get through relays, unchanged to the same draft, and to another one only those that mean the same there | `proxy.rs` there |
+| That a peer which sends nonsense harms only its own session, that requests, tokens, and namespaces are answered as the drafts say, and that a list of a peer's tracks has all of them or fails | `peer.rs` there, where a test writes each byte that the peer sends |
+| That the codecs agree with `rs/moq-net` | `vectors.rs` there, with the bytes of its tests and of `vectors/protocol/ietf.json` |
 | That a request waits for one of the origin's own routes only if that would serve it once announced, and that such a route keeps the number of its broadcast | `own_holds` in `random.rs` and `own_routes_keep_to_their_scopes` in `model.rs` there, against a naive copy |
 
 ## Tests
@@ -177,8 +200,8 @@ Each script in `parity/src` reads a case's bytes as a list of steps, takes them,
 interpreter ran every case, and `parity/mir/cases.txt` has a hash of each answer. `just rattle-rust` checks that the
 translated Rust answers the same, and so does the Rust that ships, which the scripts also compile against: `api.rt` and
 `codec.rt` name what they call, and the `api.rs` and `codec.rs` of the Rust tests give the same names to the Rust. So a
-script uses only what is both Rattle and Rust. `live_cases`, `cache_cases`, `route_cases` and `bridge_cases` work the same
-way, but nothing ships that they could compare with. The `_faults` functions of `route_cases` check what has to hold after each step instead,
+script uses only what is both Rattle and Rust. `live_cases`, `cache_cases`, `route_cases`, `bridge_cases` and `ietf_cases` work
+the same way, but nothing ships that they could compare with. The `_faults` functions of `route_cases` check what has to hold after each step instead,
 and `ROUTE_CASES=1000000` runs that many random scripts of them rather than a few thousand. For `any_order_of_streams` of
 `bridge_cases`, `SEEDS=100000` does so, `SEED=8` runs one alone, and `TRACE=1` prints each step that a relay takes.
 

@@ -1,0 +1,92 @@
+//! Which broadcast a request is about.
+
+use kixel_net::{Identity, Path};
+use route_node::{Access, BroadcastRef, PeerId, Permit, RouteNode};
+use moq_wire_ietf_wire::error::request;
+
+/// What a request gets.
+pub enum Resolved {
+    /// The broadcast, and what says whether the request may go on. The holder gives both back.
+    Found { broadcast: BroadcastRef, permit: Permit },
+    /// Nothing has the namespace now.
+    Missing,
+    /// The peer may not have it.
+    Unauthorized,
+}
+
+impl Resolved {
+    /// Why a request is refused that has no broadcast.
+    pub fn code(&self) -> u64 {
+        match self {
+            Resolved::Found { .. } | Resolved::Missing => request::DOES_NOT_EXIST,
+            Resolved::Unauthorized => request::UNAUTHORIZED,
+        }
+    }
+}
+
+/// No other identity sorts before it.
+fn lowest() -> Option<Identity> {
+    "\0".parse().ok()
+}
+
+/// What the node calls a namespace that `peer` asks for. `None` if the peer may not have it, as its scope is now.
+fn covered(routes: &RouteNode, peer: PeerId, namespace: &Path) -> Option<Path>
+    ensures { (path : _) → result ≡ Some path → specs.MaySubscribe routes.now peer path }
+{
+    let mount = routes.mount(routes.scope_of(peer, Access::Subscribe)?)?;
+    let path = mount.absolute(namespace)?;
+    if mount.shown(&path)? == *namespace && routes.allows(peer, Access::Subscribe, &path) { Some(path) } else { None }
+}
+
+/// Whether the peer may ask for what is in a namespace.
+pub fn covers(routes: &RouteNode, peer: PeerId, namespace: &Path) -> bool
+    ensures { result ≡ true → (path : _) × specs.MaySubscribe routes.now peer path }
+{
+    covered(routes, peer, namespace).is_some()
+}
+
+/// What `peer` calls a path of the node, to ask it for what is there. `None` if that lies outside of what its scope shows.
+pub fn called(routes: &RouteNode, peer: PeerId, path: &Path) -> Option<Path> {
+    routes.mount(routes.scope_of(peer, Access::Publish)?)?.shown(path)
+}
+
+/// Finds what `peer` calls `namespace`: the claim there, or else the nearest one above it, since whoever publishes a namespace has
+/// all that is in it. The newest one that a request has a way to counts.
+pub fn resolve(routes: &mut RouteNode, peer: PeerId, namespace: &Path) -> Resolved
+    ensures {
+        (broadcast permit : _) → result ≡ types.resolve-Resolved.Found broadcast permit
+        → (path : _) × specs.MaySubscribe routes.old peer path
+    }
+{
+    let Some(scope) = routes.scope_of(peer, Access::Subscribe) else { return Resolved::Unauthorized };
+    let Some(path) = covered(routes, peer, namespace) else { return Resolved::Unauthorized };
+    let Some(lowest) = lowest() else { return Resolved::Missing };
+    let listing = routes.snapshot();
+    let mut best = None;
+    let mut rank = (false, 0);
+    let mut depth = 0;
+    let mut at: usize = 0;
+    for above in path.ancestors() {
+        at = at.saturating_add(1);
+        for ((claimed, identity), listed) in listing.claims().range((above.clone(), lowest.clone())..) {
+            if *claimed != above {
+                break;
+            }
+            let its = (listed.available, listed.item.epoch);
+            if best.is_none() || at > depth || its > rank {
+                best = Some(identity.clone());
+                rank = its;
+                depth = at;
+            }
+        }
+    }
+    let Some(identity) = best else { return Resolved::Missing };
+    let Some(broadcast) = routes.open(path, identity) else { return Resolved::Missing };
+    match routes.permit(scope, broadcast.id()) {
+        Some(permit) => Resolved::Found { broadcast, permit },
+        None => {
+            routes.release(broadcast);
+            Resolved::Unauthorized
+        }
+    }
+}

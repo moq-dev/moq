@@ -46,7 +46,9 @@ impl Permits {
         Permits { scopes: Scopes::new(), next: 0, held: BTreeMap::new(), under: BTreeSet::new(), revoked: Vec::new() }
     }
 
-    pub fn scopes(&self) -> &Scopes {
+    pub fn scopes(&self) -> &Scopes
+        ensures { result.now ≡ self.now.scopes }
+    {
         &self.scopes
     }
 

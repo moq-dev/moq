@@ -1,0 +1,422 @@
+//! The messages of the control and request streams.
+
+use kixel_net::Path;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+use crate::error::{Fault, session};
+use crate::filter::{Last, Location};
+use crate::names;
+use crate::params::{Of, Params};
+use crate::setup::{SETUP, Setup};
+use crate::version::Version;
+
+/// The longest message, without its type and its length.
+pub const MAX_MESSAGE: usize = 65535;
+/// The longest address of a GOAWAY.
+pub const MAX_URI: usize = 8192;
+
+const REQUEST_UPDATE: u64 = 0x02;
+const SUBSCRIBE: u64 = 0x03;
+const SUBSCRIBE_OK: u64 = 0x04;
+const REQUEST_ERROR: u64 = 0x05;
+const PUBLISH_NAMESPACE: u64 = 0x06;
+const REQUEST_OK: u64 = 0x07;
+const NAMESPACE: u64 = 0x08;
+const PUBLISH_DONE: u64 = 0x0b;
+const TRACK_STATUS: u64 = 0x0d;
+const NAMESPACE_DONE: u64 = 0x0e;
+const PUBLISH_SKIPPED: u64 = 0x0f;
+const GOAWAY: u64 = 0x10;
+const FETCH: u64 = 0x16;
+const FETCH_OK: u64 = 0x18;
+const PUBLISH: u64 = 0x1d;
+const PUBLISH_OK: u64 = 0x1e;
+const SUBSCRIBE_NAMESPACE: u64 = 0x50;
+const SUBSCRIBE_TRACKS: u64 = 0x51;
+
+/// A track by its namespace and its name.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Track {
+    pub namespace: Path,
+    pub name: String,
+}
+
+/// What a FETCH is about.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Wanted {
+    /// The filter among the parameters says which groups. Draft 18 has no such filter.
+    Track(Track),
+    /// Draft 18 names the first object and the one after the last, or 0 for all of the last group.
+    Range { track: Track, start: Location, end: Location },
+    /// All that a subscription passed over, from this many groups before its first one on.
+    Joining { id: u64, back: u64 },
+    /// The same from this group on.
+    JoiningAt { id: u64, group: u64 },
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum Message {
+    Setup(Vec<u8>),
+    Subscribe { id: u64, track: Track, params: Params },
+    /// `properties` are read by whoever knows properties. They end the message.
+    SubscribeOk { alias: u64, params: Params, properties: Vec<u8> },
+    TrackStatus { id: u64, track: Track, params: Params },
+    Update { id: u64, params: Params },
+    Fetch { id: u64, wanted: Wanted, params: Params },
+    /// Draft 23 answers with `Ok` instead.
+    FetchOk { is_end: bool, end: Last, properties: Vec<u8> },
+    Ok { params: Params, properties: Vec<u8> },
+    Error { code: u64, retry: u64, reason: String },
+    PublishNamespace { id: u64, namespace: Path, params: Params },
+    SubscribeNamespace { id: u64, prefix: Path, params: Params },
+    Namespace(Path),
+    NamespaceDone(Path),
+    PublishDone { status: u64, streams: u64, reason: String },
+    GoAway { uri: String, timeout: u64 },
+    /// An offer of a track, which only the peer makes.
+    Publish { id: u64, track: Track, alias: u64, params: Params, properties: Vec<u8> },
+    /// One whose tokens we can't take, though nothing else is wrong with it. Only the peer has to hear of this code.
+    PublishUnfit { id: u64, namespace: Path, code: u64 },
+    /// Only draft 18 has it, and the peer gets it rather than us.
+    PublishOk(Params),
+    /// A wish for an offer of each track.
+    SubscribeTracks { id: u64, prefix: Path, params: Params },
+    /// A track that would be among those, but that the peer doesn't offer.
+    PublishSkipped { suffix: Path, name: String },
+}
+
+/// A message by its type, whose body nobody has read yet.
+#[derive(Clone, Copy, Drop)]
+pub struct Raw<'a> {
+    pub kind: u64,
+    pub body: &'a [u8],
+    /// How many bytes it has with its type and its length.
+    pub len: usize,
+}
+
+/// Finds the message that a buffer starts with, or `None` until all of it is here. It says that a message is too long as soon
+/// as its length is here, so nobody has to hold more than [`MAX_MESSAGE`] and a few bytes for it.
+pub fn split(buf: &[u8], version: Version) -> Result<Option<Raw<'_>>, Fault> {
+    let mut r = Decoder::new(buf, version.form());
+    let Ok(kind) = r.varint() else { return Ok(None) };
+    let len = if version.since(23) {
+        let Ok(len) = r.varint() else { return Ok(None) };
+        len
+    } else {
+        let Ok(len) = r.u16() else { return Ok(None) };
+        len as u64
+    };
+    if len > MAX_MESSAGE as u64 {
+        return Err(Fault::Session(session::PROTOCOL_VIOLATION));
+    }
+    let Ok(body) = r.slice(len as usize) else { return Ok(None) };
+    Ok(Some(Raw { kind, body, len: r.position() }))
+}
+
+fn track(r: &mut Decoder<'_>) -> Result<Track, DecodeError> {
+    let (namespace, name) = names::read_track(r)?;
+    Ok(Track { namespace, name })
+}
+
+fn string(r: &mut Decoder<'_>) -> Result<String, DecodeError> {
+    let text = r.str()?;
+    let mut owned = String::new();
+    owned.push_str(text);
+    Ok(owned)
+}
+
+impl Message {
+    /// Reads a whole message, of which nothing may be left over.
+    pub fn read(raw: Raw<'_>, version: Version) -> Result<Message, Fault> {
+        let mut r = Decoder::new(raw.body, version.form());
+        let message = Message::read_body(&mut r, raw.kind, version)?;
+        if r.is_empty() { Ok(message) } else { Err(Fault::from(DecodeError::TrailingBytes)) }
+    }
+
+    fn read_body(r: &mut Decoder<'_>, kind: u64, version: Version) -> Result<Message, Fault> {
+        match kind {
+            SETUP => Ok(Message::Setup(r.rest().to_vec())),
+            SUBSCRIBE | TRACK_STATUS => {
+                let id = r.varint()?;
+                let track = track(r)?;
+                let params = Params::read(r, Of::Subscribe, version)?;
+                if kind == SUBSCRIBE {
+                    return Ok(Message::Subscribe { id, track, params });
+                }
+                Ok(Message::TrackStatus { id, track, params })
+            }
+            SUBSCRIBE_OK => {
+                let alias = r.varint()?;
+                let params = Params::read(r, Of::Ok, version)?;
+                Ok(Message::SubscribeOk { alias, params, properties: r.rest().to_vec() })
+            }
+            REQUEST_UPDATE => {
+                let id = r.varint()?;
+                Ok(Message::Update { id, params: Params::read(r, Of::Update, version)? })
+            }
+            FETCH => {
+                let id = r.varint()?;
+                let wanted = if version.since(20) { Wanted::Track(track(r)?) } else { Message::wanted(r)? };
+                Ok(Message::Fetch { id, wanted, params: Params::read(r, Of::Fetch, version)? })
+            }
+            FETCH_OK if !version.since(23) => {
+                let is_end = r.bool()?;
+                let end = Last::read(r, version)?;
+                Params::read(r, Of::Nothing, version)?;
+                Ok(Message::FetchOk { is_end, end, properties: r.rest().to_vec() })
+            }
+            REQUEST_OK => {
+                let params = Params::read(r, Of::Ok, version)?;
+                Ok(Message::Ok { params, properties: r.rest().to_vec() })
+            }
+            REQUEST_ERROR => {
+                let code = r.varint()?;
+                let retry = r.varint()?;
+                let reason = string(r)?;
+                if version.since(23) {
+                    crate::kvp::read(r)?;
+                }
+                Ok(Message::Error { code, retry, reason })
+            }
+            PUBLISH_NAMESPACE => {
+                let id = r.varint()?;
+                let namespace = names::read(r)?;
+                Ok(Message::PublishNamespace { id, namespace, params: Params::read(r, Of::PublishNamespace, version)? })
+            }
+            SUBSCRIBE_NAMESPACE => {
+                let id = r.varint()?;
+                let prefix = names::read(r)?;
+                Ok(Message::SubscribeNamespace { id, prefix, params: Params::read(r, Of::SubscribeNamespace, version)? })
+            }
+            NAMESPACE => {
+                let suffix = names::read(r)?;
+                if version.since(23) {
+                    Params::read(r, Of::Nothing, version)?;
+                }
+                Ok(Message::Namespace(suffix))
+            }
+            NAMESPACE_DONE => Ok(Message::NamespaceDone(names::read(r)?)),
+            PUBLISH_DONE => {
+                let status = r.varint()?;
+                let streams = r.varint()?;
+                Ok(Message::PublishDone { status, streams, reason: string(r)? })
+            }
+            GOAWAY => {
+                let uri = string(r)?;
+                if uri.len() > MAX_URI {
+                    return Err(Fault::from(DecodeError::InvalidValue));
+                }
+                let timeout = r.varint()?;
+                if !version.since(20) && !r.is_empty() {
+                    // The last request that it took, which we learn from each stream too.
+                    r.varint()?;
+                }
+                Ok(Message::GoAway { uri, timeout })
+            }
+            PUBLISH => {
+                let id = r.varint()?;
+                let track = track(r)?;
+                let alias = r.varint()?;
+                let params = Params::read(r, Of::Publish, version);
+                let properties = r.rest().to_vec();
+                match params {
+                    Ok(params) => Ok(Message::Publish { id, track, alias, params, properties }),
+                    Err(Fault::Request(code)) => Ok(Message::PublishUnfit { id, namespace: track.namespace, code }),
+                    Err(fault) => Err(fault),
+                }
+            }
+            SUBSCRIBE_TRACKS => {
+                let id = r.varint()?;
+                let prefix = names::read(r)?;
+                Ok(Message::SubscribeTracks { id, prefix, params: Params::read(r, Of::SubscribeTracks, version)? })
+            }
+            PUBLISH_SKIPPED => {
+                let suffix = names::read(r)?;
+                Ok(Message::PublishSkipped { suffix, name: string(r)? })
+            }
+            _ => Err(Fault::from(DecodeError::InvalidMessage(kind))),
+        }
+    }
+
+    fn wanted(r: &mut Decoder<'_>) -> Result<Wanted, DecodeError> {
+        match r.varint()? {
+            1 => {
+                let track = track(r)?;
+                Ok(Wanted::Range { track, start: Location::read(r)?, end: Location::read(r)? })
+            }
+            2 => Ok(Wanted::Joining { id: r.varint()?, back: r.varint()? }),
+            3 => Ok(Wanted::JoiningAt { id: r.varint()?, group: r.varint()? }),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+
+    /// Writes the message with its type and its length.
+    pub fn write(&self, version: Version) -> Result<Vec<u8>, EncodeError> {
+        let mut body = Encoder::new(Vec::new(), version.form());
+        let kind = self.write_body(&mut body, version)?;
+        let body = body.finish();
+        if body.len() > MAX_MESSAGE {
+            return Err(EncodeError::TooLarge);
+        }
+        let mut w = Encoder::new(Vec::new(), version.form());
+        w.varint(kind)?;
+        if version.since(23) {
+            w.varint(body.len() as u64)?;
+        } else {
+            w.u16(body.len() as u16);
+        }
+        w.slice(&body);
+        Ok(w.finish())
+    }
+
+    /// The type of the message whose body it writes.
+    fn write_body(&self, w: &mut Encoder, version: Version) -> Result<u64, EncodeError> {
+        match self {
+            Message::Setup(body) => {
+                w.slice(body);
+                Ok(SETUP)
+            }
+            Message::Subscribe { id, track, params } => {
+                w.varint(*id)?;
+                names::write_track(w, &track.namespace, &track.name)?;
+                params.write(w, Of::Subscribe, version)?;
+                Ok(SUBSCRIBE)
+            }
+            Message::TrackStatus { id, track, params } => {
+                w.varint(*id)?;
+                names::write_track(w, &track.namespace, &track.name)?;
+                params.write(w, Of::Subscribe, version)?;
+                Ok(TRACK_STATUS)
+            }
+            Message::SubscribeOk { alias, params, properties } => {
+                w.varint(*alias)?;
+                params.write(w, Of::Ok, version)?;
+                w.slice(properties);
+                Ok(SUBSCRIBE_OK)
+            }
+            Message::Update { id, params } => {
+                w.varint(*id)?;
+                params.write(w, Of::Update, version)?;
+                Ok(REQUEST_UPDATE)
+            }
+            Message::Fetch { id, wanted, params } => {
+                w.varint(*id)?;
+                Message::write_wanted(w, wanted, version)?;
+                params.write(w, Of::Fetch, version)?;
+                Ok(FETCH)
+            }
+            Message::FetchOk { is_end, end, properties } => {
+                if version.since(23) {
+                    return Err(EncodeError::Version);
+                }
+                w.bool(*is_end);
+                end.write(w, version)?;
+                w.varint(0)?;
+                w.slice(properties);
+                Ok(FETCH_OK)
+            }
+            Message::Ok { params, properties } => {
+                params.write(w, Of::Ok, version)?;
+                w.slice(properties);
+                Ok(REQUEST_OK)
+            }
+            Message::Error { code, retry, reason } => {
+                w.varint(*code)?;
+                w.varint(*retry)?;
+                w.string(reason)?;
+                Ok(REQUEST_ERROR)
+            }
+            Message::PublishNamespace { id, namespace, params } => {
+                w.varint(*id)?;
+                names::write(w, namespace)?;
+                params.write(w, Of::PublishNamespace, version)?;
+                Ok(PUBLISH_NAMESPACE)
+            }
+            Message::SubscribeNamespace { id, prefix, params } => {
+                w.varint(*id)?;
+                names::write(w, prefix)?;
+                params.write(w, Of::SubscribeNamespace, version)?;
+                Ok(SUBSCRIBE_NAMESPACE)
+            }
+            Message::Namespace(suffix) => {
+                names::write(w, suffix)?;
+                if version.since(23) {
+                    w.varint(0)?;
+                }
+                Ok(NAMESPACE)
+            }
+            Message::NamespaceDone(suffix) => {
+                names::write(w, suffix)?;
+                Ok(NAMESPACE_DONE)
+            }
+            Message::PublishDone { status, streams, reason } => {
+                w.varint(*status)?;
+                w.varint(*streams)?;
+                w.string(reason)?;
+                Ok(PUBLISH_DONE)
+            }
+            Message::GoAway { uri, timeout } => {
+                if uri.len() > MAX_URI {
+                    return Err(EncodeError::TooLarge);
+                }
+                w.string(uri)?;
+                w.varint(*timeout)?;
+                Ok(GOAWAY)
+            }
+            Message::PublishOk(params) => {
+                params.write(w, Of::PublishOk, version)?;
+                Ok(PUBLISH_OK)
+            }
+            Message::PublishUnfit { .. } => Err(EncodeError::Version),
+            Message::SubscribeTracks { id, prefix, params } => {
+                w.varint(*id)?;
+                names::write(w, prefix)?;
+                params.write(w, Of::SubscribeTracks, version)?;
+                Ok(SUBSCRIBE_TRACKS)
+            }
+            Message::Publish { id, track, alias, params, properties } => {
+                w.varint(*id)?;
+                names::write_track(w, &track.namespace, &track.name)?;
+                w.varint(*alias)?;
+                params.write(w, Of::Publish, version)?;
+                w.slice(properties);
+                Ok(PUBLISH)
+            }
+            Message::PublishSkipped { suffix, name } => {
+                names::write(w, suffix)?;
+                w.string(name)?;
+                Ok(PUBLISH_SKIPPED)
+            }
+        }
+    }
+
+    fn write_wanted(w: &mut Encoder, wanted: &Wanted, version: Version) -> Result<(), EncodeError> {
+        match wanted {
+            Wanted::Track(track) if version.since(20) => names::write_track(w, &track.namespace, &track.name),
+            Wanted::Range { track, start, end } if !version.since(20) => {
+                w.varint(1)?;
+                names::write_track(w, &track.namespace, &track.name)?;
+                start.write(w)?;
+                end.write(w)
+            }
+            Wanted::Joining { id, back } if !version.since(20) => {
+                w.varint(2)?;
+                w.varint(*id)?;
+                w.varint(*back)
+            }
+            Wanted::JoiningAt { id, group } if !version.since(20) => {
+                w.varint(3)?;
+                w.varint(*id)?;
+                w.varint(*group)
+            }
+            _ => Err(EncodeError::Version),
+        }
+    }
+
+    /// The SETUP that says all this.
+    pub fn setup(setup: &Setup, version: Version) -> Result<Message, EncodeError> {
+        let mut w = Encoder::new(Vec::new(), version.form());
+        setup.write(&mut w, version)?;
+        Ok(Message::Setup(w.finish()))
+    }
+}
