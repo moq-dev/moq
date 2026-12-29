@@ -111,7 +111,7 @@ impl kio::Task for Idle {
 			// Stopping the watcher must finish that handover too.
 			rendition.live.cut();
 		} else {
-			rendition.live.clear();
+			rendition.live.leave();
 			claim.covered = None;
 			*rendition.lineage_mut() = Lineage::default();
 		}
@@ -137,15 +137,6 @@ impl Rendition {
 		// The join can land inside a segment, which is not listed, and the newest is still open.
 		let target = Duration::from_secs(self.target_duration());
 		listed.saturating_add(target.saturating_mul(2)).max(FEED_MAX_DELAY)
-	}
-
-	pub(super) fn mark_caught_up(&self, resets: u64) {
-		*self.caught_up.lock().expect("caught-up lock poisoned") = Some(resets);
-	}
-
-	#[cfg(feature = "server")]
-	pub(super) fn caught_up(&self, resets: u64) -> bool {
-		*self.caught_up.lock().expect("caught-up lock poisoned") == Some(resets)
 	}
 
 	#[cfg(feature = "server")]

@@ -68,7 +68,7 @@ impl Rendition {
 		let Some((msn, part, _)) = reload.filter(|(_, _, reset)| *reset == resets) else {
 			return Poll::Ready(true);
 		};
-		if msn > last.saturating_add(2) && self.caught_up(resets) {
+		if msn > last.saturating_add(2) && self.live.caught_up(resets) {
 			return Poll::Ready(false);
 		}
 		if last > msn {

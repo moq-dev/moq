@@ -103,6 +103,9 @@ struct State {
 	phase: Phase,
 	/// Bumped whenever the window is cleared, so a cursor can tell its position is stale.
 	resets: u64,
+	/// The `resets` for which the media watcher last read up to the live edge, `None` until it
+	/// first does: its rows are only the backlog's oldest until then.
+	caught_up: Option<u64>,
 	/// Total rows appended, so a cursor can detect eviction even before its first read.
 	produced: u64,
 	/// The segment still collecting groups, when its parts may be served before it is listed.
@@ -586,6 +589,7 @@ impl Producer {
 				discontinuity: 0,
 				phase: Phase::Live,
 				resets: 0,
+				caught_up: None,
 				produced: 0,
 				open: None,
 				shortened: false,
@@ -780,6 +784,48 @@ impl Producer {
 
 	pub fn resets(&self) -> u64 {
 		self.state.read().resets
+	}
+
+	/// [`clear`](Self::clear) the window as its media watcher stops: the next one joins on a backlog
+	/// of its own.
+	#[cfg(feature = "server")]
+	pub fn leave(&self) {
+		if let Ok(mut state) = self.state.write()
+			&& !matches!(state.phase, Phase::Cut)
+		{
+			state.reset();
+			state.caught_up = None;
+		}
+	}
+
+	/// The media watcher read up to the live edge, unless the window was cleared more than `resets`
+	/// times since.
+	pub fn mark_caught_up(&self, resets: u64) {
+		if let Ok(mut state) = self.state.write()
+			&& state.resets == resets
+		{
+			state.caught_up = Some(resets);
+		}
+	}
+
+	/// Whether [`mark_caught_up`](Self::mark_caught_up) last marked the window after `resets` clears.
+	#[cfg(feature = "server")]
+	pub fn caught_up(&self, resets: u64) -> bool {
+		self.state.read().caught_up == Some(resets)
+	}
+
+	/// Poll until the media watcher first reads up to the live edge, or lists no more rows. Clearing
+	/// the window under it refills from live media alone, with no backlog to wait for.
+	pub fn poll_joined(&self, waiter: &kio::Waiter) -> Poll<()> {
+		match self
+			.state
+			.poll_ref(waiter, |state| match state.caught_up.is_some() || !state.live() {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			}) {
+			Poll::Ready(_) => Poll::Ready(()),
+			Poll::Pending => Poll::Pending,
+		}
 	}
 
 	/// Register before taking a playlist snapshot, including changes to its open segment.

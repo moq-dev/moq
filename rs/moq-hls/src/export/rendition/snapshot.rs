@@ -35,15 +35,18 @@ impl Rendition {
 			return Poll::Ready(());
 		}
 		// A replacement's playlist lists its predecessors' segments until it has its own.
-		if self.live.poll_listed(waiter).is_ready()
-			|| self
-				.listed_lineage()
-				.iter()
-				.any(|rendition| rendition.live.poll_rows(waiter).is_ready())
-		{
+		if self.live.poll_listed(waiter).is_ready() || self.poll_inherits(waiter).is_ready() {
 			return Poll::Ready(());
 		}
 		Poll::Pending
+	}
+
+	/// Ready once a predecessor has segments this playlist lists.
+	fn poll_inherits(&self, waiter: &kio::Waiter) -> Poll<()> {
+		match (self.listed_lineage().iter()).any(|rendition| rendition.live.poll_rows(waiter).is_ready()) {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		}
 	}
 
 	/// Render this rendition's media playlist from its current window, or `None` when there is
@@ -143,10 +146,11 @@ impl Rendition {
 	}
 
 	/// Wait until the media playlist is servable, then render it: at least one segment is
-	/// listed and the `EXT-X-MAP` init segment it names is built, so a player never loads a
+	/// listed, the segments the track already held are too, and the `EXT-X-MAP` init segment it names is built, so a player never loads a
 	/// map that 404s. `None` when the init cannot be built yet.
 	///
-	/// Waits without bound for the first segment; bounding it is the caller's policy. `query`
+	/// Waits without bound for those segments; bounding it is the caller's policy, as is falling
+	/// back to [`media_playlist`](Self::media_playlist) for what is listed so far. `query`
 	/// propagates exactly as in [`media_playlist`](Self::media_playlist).
 	///
 	/// A failed rendition or catalog fails it as in [`media_playlist`](Self::media_playlist).
@@ -354,12 +358,7 @@ impl Rendition {
 			};
 		}
 		// Only a predecessor's segments could play.
-		if self.live.unserved()
-			&& !self
-				.listed_lineage()
-				.iter()
-				.any(|rendition| rendition.live.poll_rows(waiter).is_ready())
-		{
+		if self.live.unserved() && self.poll_inherits(waiter).is_pending() {
 			return Poll::Pending;
 		}
 		self.poll_playable(waiter)
@@ -386,6 +385,9 @@ enum Playlist {
 		mapped: bool,
 		load: LoadInit,
 	},
+	/// Waiting for the watcher to list its backlog, once the init is built: a caller that gives up
+	/// on the rest can then render what is listed.
+	Joining,
 	/// Building this identity's own init, which it mapped since the render was checked.
 	Again(LoadInit),
 	Done,
@@ -467,8 +469,19 @@ impl Playlist {
 					*load = LoadInit::default();
 					if inherited.pop().is_none() {
 						// This identity's own init, which it maps.
-						return Poll::Ready(rendition.render_playlist(query, low_latency));
+						*self = Self::Joining;
 					}
+				}
+				Self::Joining => {
+					// The first segments listed are only the oldest of what the watcher joined on. A
+					// player starting on those alone runs out before its next reload. A predecessor's
+					// rows already hold a whole window.
+					if rendition.poll_inherits(waiter).is_pending() {
+						ready!(rendition.live.poll_joined(waiter));
+						rendition.check()?;
+					}
+					// Cached, unless the publisher restarted meanwhile.
+					*self = Self::Again(LoadInit::default());
 				}
 				Self::Again(load) => {
 					if ready!(load.poll(rendition, waiter))?.is_none() {

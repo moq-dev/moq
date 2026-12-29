@@ -144,26 +144,32 @@ fn announce(origin: &moq_net::origin::Producer, path: &str, identity: &Identity)
 
 pub(super) fn frames(track: &track::Producer, first: u64) {
 	for sequence in first..first + 3 {
-		// Keyed by its first frame's pts.
-		let timestamp = Timestamp::from_secs(sequence * 2).unwrap();
-		let mut buf = bytes::BytesMut::new();
-		hang::container::Frame {
-			timestamp,
-			payload: bytes::Bytes::from_static(if track.name() == "audio" {
-				&[0xf8, 0xff, 0xfe]
-			} else {
-				&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]
-			}),
-		}
-		.encode(&mut buf)
-		.unwrap();
-		track
-			.append_group(Frame::new(timestamp, buf.freeze()))
-			.unwrap()
-			// A second of media: with no end stated, audio's one frame would mark a pause.
-			.finish_at((sequence * 2 + 1) * 1_000_000)
-			.unwrap();
+		finish(open_group(track, sequence), sequence);
 	}
+}
+
+/// Publish the group holding the frame of the 2 s segment `sequence`.
+fn open_group(track: &track::Producer, sequence: u64) -> moq_net::group::Producer {
+	// Keyed by its first frame's pts.
+	let timestamp = Timestamp::from_secs(sequence * 2).unwrap();
+	let mut buf = bytes::BytesMut::new();
+	hang::container::Frame {
+		timestamp,
+		payload: bytes::Bytes::from_static(if track.name() == "audio" {
+			&[0xf8, 0xff, 0xfe]
+		} else {
+			&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]
+		}),
+	}
+	.encode(&mut buf)
+	.unwrap();
+	track.append_group(Frame::new(timestamp, buf.freeze())).unwrap()
+}
+
+/// End the group of [`open_group`] `sequence` after a second of media: with no end stated, audio's
+/// one frame would mark a pause.
+fn finish(group: moq_net::group::Producer, sequence: u64) {
+	group.finish_at((sequence * 2 + 1) * 1_000_000).unwrap();
 }
 
 /// Move the included video, now 640 wide, onto a new track.
@@ -617,6 +623,43 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	assert!(futures_util::poll!(Box::pin(recorder.next()).as_mut()).is_pending());
 	drop((broadcaster, server));
 	while demand.wanted_changed().await.unwrap() {}
+}
+
+/// A rendition released while idle waits for its new backlog as it did for its first.
+#[tokio::test(start_paused = true)]
+async fn a_resumed_playlist_lists_the_whole_backlog() {
+	let room = Room::new();
+	let _parent = room.live();
+	let include = room.ladder(&catalog());
+	let server = room.server();
+	master(
+		&server,
+		&format!("@{}/include/2f4df9f94e9b901f", token(&room.root)),
+		true,
+	)
+	.await;
+	let uri = room.uri("media.m3u8");
+	frames(&include.video, 0);
+	let (status, playlist) = request(&server, &uri).await;
+	assert_eq!(status, StatusCode::OK, "{playlist}");
+	let mut demand = include.video.demand();
+	wanted(&mut demand).await;
+	kio::clock::sleep(Duration::from_secs(21)).await;
+	while demand.wanted_changed().await.unwrap() {}
+
+	frames(&include.video, 3);
+	let open = open_group(&include.video, 6);
+	frames(&include.video, 7);
+	let mut resumed = Box::pin(request(&server, &uri));
+	assert!(
+		kio::clock::timeout(READY_TIMEOUT / 5, resumed.as_mut()).await.is_err(),
+		"answered from part of the backlog"
+	);
+	finish(open, 6);
+	let (status, playlist) = resumed.await;
+	assert_eq!(status, StatusCode::OK, "{playlist}");
+	assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:3\n"), "{playlist}");
+	assert_eq!(playlist.matches("\nseg/").count(), 6, "{playlist}");
 }
 
 #[tokio::test(start_paused = true)]

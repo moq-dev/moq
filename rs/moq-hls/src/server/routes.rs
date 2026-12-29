@@ -395,14 +395,10 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 			most.max(sibling.part_target())
 		});
 		let low_latency = Some(LowLatency { hold_back, skip });
-		let loaded = if !blocking && !lazy {
-			match kio::clock::timeout(READY_TIMEOUT, rendition.load_playlist(query, low_latency)).await {
-				Ok(result) => result,
-				Err(_) => rendition.render_playlist(query, low_latency),
-			}
-		} else {
-			rendition.load_playlist(query, low_latency).await
-		};
+		// A stalled backlog still answers what it listed so far.
+		let loaded = kio::clock::timeout(READY_TIMEOUT, rendition.load_playlist(query, low_latency))
+			.await
+			.unwrap_or_else(|_| rendition.render_playlist(query, low_latency));
 		let response = match loaded {
 			Ok(Some((mut body, mut sources))) => {
 				if !body.ends_with("#EXT-X-ENDLIST\n") {
@@ -452,14 +448,15 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 async fn classic(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
 	let demand = rendition.demand();
 	let child = child_query(query);
-	let playlist = rendition.playlist_with_sources(child.as_deref());
-	let loaded = if rendition.is_lazy() {
+	if rendition.is_lazy() {
 		// Unbounded on purpose: this request's demand starts an on-demand encode, whose first
 		// segment can take longer than `READY_TIMEOUT`. The wait ends with the client's connection.
-		playlist.await
-	} else {
-		kio::clock::timeout(READY_TIMEOUT, playlist).await.unwrap_or(Ok(None))
-	};
+		rendition.playable().await;
+	}
+	// A stalled backlog still answers what it listed so far.
+	let loaded = kio::clock::timeout(READY_TIMEOUT, rendition.playlist_with_sources(child.as_deref()))
+		.await
+		.unwrap_or_else(|_| rendition.media_playlist_with_sources(child.as_deref()));
 	let response = match loaded {
 		Ok(Some(playlist)) => m3u8(playlist),
 		Ok(None) => not_playable(rendition),
@@ -987,6 +984,7 @@ fn server_error(err: crate::Error) -> Response {
 #[cfg(test)]
 mod tests {
 	mod cold_master;
+	mod cold_media;
 	mod continuity;
 	mod delta;
 	mod grace;

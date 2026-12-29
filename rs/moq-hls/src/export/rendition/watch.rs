@@ -162,18 +162,24 @@ impl WatchMedia {
 		}
 	}
 
-	fn mark_caught_up(&mut self, start: u64) {
-		let Some(follow) = self.follow.as_ref() else {
-			return;
+	/// Mark the backlog read once the watcher reaches the largest group. That one may hold a single
+	/// frame for long, and tells nothing more about the segments before it.
+	fn mark_caught_up(&mut self) {
+		let reached = match &self.step {
+			Step::Candidate(candidate) => Some(candidate.group().start),
+			_ => self.follow.as_ref().and_then(|follow| follow.last_group),
 		};
-		if follow.last_group != Some(start) || !self.largest.is_some_and(|largest| start >= largest) {
+		if !reached
+			.zip(self.largest)
+			.is_some_and(|(reached, largest)| reached >= largest)
+		{
 			return;
 		}
 		if let Some(rendition) = self.rendition.upgrade() {
 			let reset = rendition.live.resets();
 			if self.caught_up != Some(reset) {
 				self.caught_up = Some(reset);
-				rendition.mark_caught_up(reset);
+				rendition.live.mark_caught_up(reset);
 				// The backlog is read, so a stuck or missing group holds up the live playlist only as
 				// long as a burst may take, not the whole window. A track that already ended refuses the
 				// update and has nothing left to wait for.
@@ -197,13 +203,12 @@ impl WatchMedia {
 			}
 			if self.caught_up.is_none()
 				&& let Some(groups) = self.groups.as_mut()
-				&& let Poll::Ready(Some(position)) = groups.poll_largest(waiter)
 			{
-				self.largest = Some(position.group);
-				// The publisher can report it after the group already landed.
-				if let Some(last) = self.follow.as_ref().and_then(|follow| follow.last_group) {
-					self.mark_caught_up(last);
+				if let Poll::Ready(Some(position)) = groups.poll_largest(waiter) {
+					self.largest = Some(position.group);
 				}
+				// Every group read passes here, as does a largest reported after its group landed.
+				self.mark_caught_up();
 			}
 			// The playlist still lists the predecessor's segments, so retiring ends it only once the
 			// predecessor has listed its last. Until then only dropping the rendition ends the watch.
@@ -522,7 +527,6 @@ impl WatchMedia {
 					};
 				}
 				Step::First(group, recovery) => {
-					let start = group.start();
 					let first = match group {
 						index::Group::Payload(group) => match ready!(group.poll_read_frame(waiter)) {
 							Ok(frame) => frame.and_then(|frame| {
@@ -573,13 +577,11 @@ impl WatchMedia {
 						self.step = Step::Recover(recovery);
 					}
 					let done = follow.first(&self.rendition, group, first);
-					self.mark_caught_up(start);
 					if let Some(done) = done {
 						return Poll::Ready(ended(done));
 					}
 				}
 				Step::Candidate(candidate) => {
-					let start = candidate.group().start;
 					let done = match ready!(candidate.poll(waiter)) {
 						Ok(first) => {
 							let group = index::Group::Headers(candidate.group().clone());
@@ -588,7 +590,6 @@ impl WatchMedia {
 						Err(err) => follow.unavailable(&self.rendition, candidate, err),
 					};
 					self.step = Step::Next;
-					self.mark_caught_up(start);
 					if let Some(done) = done {
 						return Poll::Ready(ended(done));
 					}

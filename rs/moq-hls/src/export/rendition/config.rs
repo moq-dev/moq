@@ -421,7 +421,6 @@ impl Rendition {
 			run: RwLock::default(),
 			building: Building::default(),
 			cuts: Mutex::default(),
-			caught_up: Mutex::default(),
 		})
 	}
 
@@ -469,7 +468,6 @@ impl Rendition {
 			run: RwLock::default(),
 			building: Building::default(),
 			cuts: Mutex::default(),
-			caught_up: Mutex::default(),
 		})
 	}
 

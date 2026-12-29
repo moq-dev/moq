@@ -155,8 +155,6 @@ pub struct Rendition {
 	/// Each segment being cut, by its run and first group, so concurrent requests for one segment
 	/// share one group fetch and one cut. Weak, so the cut ends once nobody reads it.
 	cuts: Mutex<HashMap<FetchKey, Weak<SharedCut>>>,
-	/// The media watcher has placed the first live largest group for this reset.
-	caught_up: Mutex<Option<u64>>,
 }
 
 #[cfg(test)]
