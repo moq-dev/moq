@@ -1,45 +1,63 @@
-# [M] Spike: single-source moq-json codec and state machine in Rattle
+# [M] Spike: evaluate rattle/moq_json graduation for rs/moq-json
 
 ## Goal
 
-Deliver a measured keep/drop verdict on replacing the hand-maintained Rust (`rs/moq-json`) and TypeScript (`js/json`) JSON-track codecs and state machines with one proven sans-IO Rattle crate (`rattle/moq_json`, ~500-800 LOC) emitting both Rust (`mir2rs`) and JavaScript (`snek js` WasmGC). The spike proves `#![never_panics]`, `#![total]`, duplicate-key refusal, 128-level nesting and 32 MiB frame bounds, and work/memory linear in payload size in 64-bit MIR, passes both `rs/moq-json` and `js/json` conformance vector suites against the single generated core, and measures WasmGC bundle size and encode/decode/merge throughput before committing to any cutover or expanding to `hang`.
+Deliver a measured Rust-only keep/drop verdict on graduating `kixel-ai/snek`'s existing proven 4-crate `rattle/moq_json{,_doc,_patch,_window}` (plus `json/` wrapper and `parity/json` vectors) into `rs/moq-json`, specifically benchmarking flat-block delta copy cost against post-`#14186` `rs/moq-json`'s incremental `O(|delta|)` sizing and auditing post-pin semantic and error-path gaps before committing to a cutover or closing `#14982` No-Go.
 
-Non-goals: cutting shipped `rs/moq-json` or `js/json` over in this spike; tackling `hang` catalog or container wire framing here (deferred to a follow-up if this spike succeeds); changing published Rust or JS public APIs or JSON-track wire formats (`version.json` `phase = "additive"`).
+Non-goals: cutting shipped `rs/moq-json` or `js/json` over in this spike; evaluating `js/json` via `mir2llvm -> wasm32` (decoupled as a deferred follow-up; `snek js` replaced the earlier WasmGC path); tackling `hang` catalog or container wire framing here; changing published Rust or JS public APIs or JSON-track wire formats (`version.json` `phase = "additive"`).
 
 ## Plan
 
 Decided 2026-12-28 (maintainer, `/quest-plan` rewrite spike audit):
 
-- ✅ Plan as a time-boxed keep/drop evaluation spike in `0.23.x` (rejected: full cutover epic now; holding in `0.24`).
-- ✅ Scope narrowly to `moq-json` alone first (~500-800 LOC pure state machine with existing cross-language vectors) for a fast `mir2rs` + `snek js` WasmGC verdict before considering `hang` catalog and container framing (rejected: combining `moq-json` and `hang` into one larger spike).
+- ✅ Plan as a time-boxed keep/drop evaluation spike in `0.23.x` narrowed to `moq-json` ahead of `hang` (rejected: full cutover epic immediately; holding in `0.24`; combining `moq-json` and `hang`).
 
-### Problem baseline (verified on `main`)
+Updated 2026-12-29 (maintainer, `/quest-import` of [#14982](https://github.com/moq-dev/moq/issues/14982)):
 
-`rs/moq-json` (7.5k prod / 11k total LOC) and `js/json` (3.1k prod / 7.6k total LOC), plus `rs/moq-ffi/src/json.rs` (918 LOC), hand-mirror identical sans-IO JSON-track semantics: snapshot/window/stream diffing, RFC 7396 merge-patch application, strict duplicate-key/depth/double-range/byte limits, rollover, and lost-group rejoin (e.g. `#14763` had to be implemented and vector-tested in both languages). Meanwhile `#14820` already hid Zod internals behind opaque JS schemas, and [moq-net-redesign](/quest/0.23/moq-net-redesign/README.md) targets `mir2rs` + `snek js` WasmGC (with a pure-TS contingency if `snek js` lags `0.23.0`).
+- ✅ Fold `#14982` into this `[M]` spike evaluating `kixel-ai/snek`'s existing 4 proven crates (`rattle/moq_json{,_doc,_patch,_window}`, `json/`, `parity/json`) instead of writing a clean-room prototype from scratch, scoped to a Rust-only keep/drop verdict decoupled from `js/json` (rejected: closing `#14982` No-Go immediately without side-by-side post-`#14186` measurements; skipping the spike for a direct `[L]` cutover epic).
 
-### What to prototype and measure
+### Verified baseline and two catches driving the evaluation
 
-1. **Isolated sans-IO Rattle core (`rattle/moq_json`, ~500-800 LOC):**
-   - Implement the pure snapshot, window, and stream diff/merge/codec/rollover state machines (`diff`, `merge`, `limits`, `snapshot`, `window`, `stream`) as a single-owner `#![never_panics]` `#![total]` Rattle crate with zero transport/I/O dependencies.
-   - Prove in 64-bit Rattle MIR: `#![never_panics]`, `#![total]`, duplicate-key refusal, 128-level nesting limit, IEEE-754 finite double-range validation, 32 MiB frame limit, work and memory linear in payload size, and lossless snapshot/window rollover invariants. Do **not** add a new cap on distinct keys per object (neither shipped `rs/moq-json` nor `js/json` imposes one, so adding one would silently change the accepted format).
-   - Document the proven-vs-tested trust boundary explicitly (64-bit MIR proven; `mir2rs`, `snek js`, and host JSON boundary adapters tested).
-2. **Dual-target parity and performance evaluation:**
-   - **If `cutover-js.md` took the pure-TS contingency** (so no `snek js` WasmGC packaging pipeline exists in `rattle/` yet): do not build WasmGC packaging from scratch inside this spike; either park the JS half behind `snek js` availability or record a Rust-only verdict and file the JS evaluation as a follow-up.
-   - Compile via both `mir2rs` and `snek js` (WasmGC, when available) and run the existing `rs/moq-json` and `js/json` vector, property, and lost-group test suites against the single core.
-   - Measure:
-     - Gzipped/brotli WasmGC bundle size delta for `@moq/json` (and whether shared WasmGC runtime overhead amortizes cleanly alongside `@moq/net` if `cutover-js.md` shipped WasmGC).
-     - Encode, diff, merge, and decode throughput vs current Rust (`serde_json`) and JS (TypeScript + Zod) implementations, noting JS <-> Wasm string/object boundary marshaling costs explicitly.
-     - Estimated net LOC deleted across `rs/moq-json` and `js/json`.
-3. **Keep/drop verdict and closeout:**
-   - Record a clear **keep** or **drop** verdict in the PR body, explicitly noting whether JS <-> Wasm JSON marshaling cost makes Rattle a net win for JSON-heavy tracks (which also informs whether `hang` catalog/framing should follow).
-   - Do not merge prototype edits into shipped `rs/moq-json` or `js/json` in this quest: land only the verdict (deleting this quest) and, on a **keep** verdict, file follow-up GitHub issue(s) for the `rs/moq-json` / `js/json` cutover (and optionally a `hang` follow-up spike).
+`rs/moq-json` (~9.9k total LOC across `diff`, `merge`, `strict`, `snapshot`, `window`, `stream`, `track`) and `kixel-ai/snek`'s frozen shadow crates (`rattle/moq_json{,_doc,_patch,_window}`, `generated/moq_json`, `json/`, and `parity/json`, pinned at `b4a2b70402`) diverged significantly after the pin. Two verified catches determine whether graduating `snek`'s crates is a net win:
+
+1. **Flat-block delta regression vs `#14186`:**
+   - `kixel-ai/snek`'s `rattle/moq_json/README.md` measured 10x more instructions on 1% delta reads over 1,000 objects (`583K` vs `~58K`), 3.3x on 80 routes, and 2.5x on 1,024 ints.
+   - Its old `0.06x` `max_size` advantage vanished when `#14186` (`7cdbc4b082`, `rs/moq-json/src/snapshot/decoder.rs:31-35`, `rs/moq-json/src/merge.rs:12-21`) made delta sizing incremental (`O(|delta|)`).
+   - Benchmark `snek`'s 4 crates side-by-side in `rs/moq-json/benches/` (`codec`, `allocations`, `table`, `window`) against `origin/main` `rs/moq-json` and determine whether an updated patcher closes the small-delta copy gap cleanly.
+2. **Post-pin semantic, API, and error-path drift (9 of 10 files since `b4a2b70402`):**
+   - `#14751` (`00384b518b`): atomic `Event::Checkpoint { index, records }` batch delivery (`rs/moq-json/src/window/decoder.rs:14-35`).
+   - `#14763` (`7f9ad86675`): per-track subscription (`rs/moq-json/src/track.rs`) and lost window group rejoin.
+   - `#13868` (`461e5e473a`): `deserialize_present` refusing `"start": null` (`rs/moq-json/src/window/op.rs:8-25`).
+   - `#13733` (`c5aab39664`): single-pass merge walk (`rs/moq-json/src/merge.rs`).
+   - `#13691` (`faa8aa8a47`): duplicate-key refusal in every encoder.
+   - `#13683` (`e5b38ba1aa`): window resync after a frame that fails to decode.
+   - `serde_path_to_error` field-path errors (`rs/moq-json/Cargo.toml:30`, `rs/moq-json/src/snapshot/decoder.rs:127`, `rs/moq-json/src/window/decoder.rs:236`).
+   - Budget model mismatch: `max_block` (8x text bytes) vs shipped `max_size` (compact JSON bytes, `rs/moq-json/src/snapshot/decoder.rs:35,72,97`).
+
+### What to benchmark and audit
+
+1. **Side-by-side Rust benchmark (`rs/moq-json/benches/`):**
+   - Compile `kixel-ai/snek`'s 4 crates via `snek rs emit` in a local spike harness and benchmark them side-by-side against `origin/main` `rs/moq-json` across `codec`, `allocations`, `table`, and `window`.
+   - Measure instruction counts, allocations, and throughput on small-delta updates over large documents as well as full snapshots and window streams, and test whether an updated patcher eliminates the flat-block delta copy regression without blowing up proof complexity.
+2. **Post-pin semantic, error-path, and parity audit:**
+   - Quantify the concrete work and proof surface required to close all post-`b4a2b70402` drift (`#14751`, `#14763`, `#13868`, `#13733`, `#13691`, `#13683`, `serde_path_to_error`, and `max_size` vs `max_block`) without introducing any new distinct-keys-per-object limit that silently narrows accepted inputs.
+   - Inventory unique `parity/json` regression vectors worth migrating into `rs/moq-json`, estimate net Rust LOC deleted, and state the proven-vs-tested trust boundary (64-bit MIR proven; `mir2rs`, `rustc`, and serde/host adapters tested).
+3. **Keep/drop verdict and closeout ownership rule:**
+   - Do **not** merge prototype edits into shipped `rs/moq-json`.
+   - Record a clear Rust-only **keep** or **drop (No-Go)** verdict with measured benchmark tables in the PR body.
+   - On a **drop (No-Go)** verdict: delete this quest and close `#14982` No-Go so `kixel-ai/snek` can retire `rattle/moq_json*`, `generated/moq_json`, `json/`, and `parity/json` (`quest/m14/retire-wave1/retire-moq-json.md`).
+   - On a **keep** verdict: delete this quest, create split `[M]` snapshot and `[M]` window cutover quests, move `## Closes` for `#14982` onto the cutover quest (do **not** close `#14982` from the spike PR), and file a separate follow-up issue for `js/json` (`mir2llvm -> wasm32`).
 
 Public API: none (spike). Wire: none.
 
+## Closes
+
+- [#14982](https://github.com/moq-dev/moq/issues/14982)
+
 ## Related
 
-- [Redesign moq-net and moq-lite-08 in native Rattle for 0.23](/quest/0.23/moq-net-redesign/README.md) - establishes the `mir2rs` + `snek js` WasmGC pipeline in `moq-dev/moq`
-- [Graduate moq_auth from rattle2 as native Rattle](/quest/0.24/moq-auth-rattle/README.md) - precedent single-source Rattle Rust + WasmGC graduation
+- [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - establishes the std-only `build.rs`, `release-rs.yml` materialization, and `snek rs verify-package` pipeline in `moq-dev/moq`
+- [Graduate rs/moq-auth authorization core to native Rattle](/quest/0.24/moq-auth-rattle/rs-cutover.md) - precedent Rust-first native Rattle graduation
 - [Port kixel-00-wip link control and Service::MoqPush to native Rattle](/quest/0.24/rattle-kixel-push/README.md) - parallel native Rattle sans-IO track
 
 ## Hosts
