@@ -432,6 +432,16 @@ pub(crate) struct Legacy {
 const DEFAULT_DELAY: time::Duration = time::Duration::from_millis(200);
 
 impl Config {
+	/// Refuse settings that would silently discard the WebSocket delay.
+	pub fn validate(&self) -> crate::Result<()> {
+		if self.enabled == Some(false) && self.delay.is_some() {
+			return Err(crate::Error::NoBackend(
+				"connect.websocket.delay cannot be set when connect.websocket.enabled is false",
+			));
+		}
+		Ok(())
+	}
+
 	/// The released spellings in use, each paired with what replaced it. Reached
 	/// through [`crate::connect::Config::deprecated`].
 	pub(crate) fn deprecated(&self) -> crate::cli::Deprecated {
@@ -1621,6 +1631,7 @@ mod legacy_tests {
 	fn canonical_spellings_apply() {
 		let config = parse(&["--connect-websocket-enabled=false", "--connect-websocket-delay", "2s"]);
 		assert!(config.deprecated().is_empty());
+		assert!(config.validate().is_err());
 		let resolved = config.resolve();
 		assert!(!resolved.enabled);
 		assert_eq!(resolved.delay, time::Duration::from_secs(2));

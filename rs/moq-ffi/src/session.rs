@@ -552,7 +552,9 @@ impl Client {
 		connect.tls.host_name = tls.host_name;
 
 		connect.websocket.enabled = config.websocket.enabled;
-		if let Some(delay) = config.websocket.delay {
+		if config.websocket.enabled != Some(false)
+			&& let Some(delay) = config.websocket.delay
+		{
 			connect.websocket.delay = Some(delay.into());
 		}
 

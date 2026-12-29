@@ -113,12 +113,16 @@ fn fingerprint(name: &str) -> String {
 	format!("{hex:0<64}")
 }
 
-fn rule(publish: &[&str], subscribe: &[&str]) -> Rule {
-	Rule {
+fn cert_rule(publish: &[&str], subscribe: &[&str]) -> CertRule {
+	CertRule {
 		publish: Some(prefixes(publish).into()),
 		subscribe: Some(prefixes(subscribe).into()),
 		..Default::default()
 	}
+}
+
+fn rule(publish: &[&str], subscribe: &[&str]) -> Rule {
+	Rule::Grant(cert_rule(publish, subscribe))
 }
 
 fn certificates(rules: impl IntoIterator<Item = (&'static str, Rule)>) -> BTreeMap<Fingerprint, Rule> {
@@ -126,6 +130,20 @@ fn certificates(rules: impl IntoIterator<Item = (&'static str, Rule)>) -> BTreeM
 		.into_iter()
 		.map(|(name, rule)| (fingerprint(name).parse().unwrap(), rule))
 		.collect()
+}
+
+#[test]
+fn certificate_rule_toml_rejects_contradictory_revocation() {
+	for body in ["revoked = true\npublish = [\"room\"]", "revoked = false"] {
+		assert!(
+			toml::from_str::<Rule>(body).is_err(),
+			"accepted contradictory rule: {body}"
+		);
+	}
+	assert!(matches!(
+		toml::from_str::<Rule>("revoked = true").unwrap(),
+		Rule::Revoked
+	));
 }
 
 /// A key on disk under its kid, the way `--key-dir` reads it.
@@ -228,11 +246,11 @@ async fn push_and_listen_reach_the_grant() {
 		mtls: pushes(&["inbox"], &["inbox/shared"]),
 		certificates: certificates([(
 			"collector",
-			Rule {
+			Rule::Grant(CertRule {
 				push: Some(Prefixes::new()),
 				listen: Some(prefixes(&["inbox/own"])),
 				..Default::default()
-			},
+			}),
 		)]),
 		..keyed(&dir)
 	};
@@ -531,21 +549,21 @@ async fn certificate_rules_scope_by_the_nearest_named_certificate() {
 		certificates: certificates([
 			(
 				"affiliate-ca",
-				Rule {
+				Rule::Grant(CertRule {
 					tier: Some("affiliate".into()),
 					link: Some(RuleLink::None),
 					publish: Some(
 						Access::new(prefixes(&["affiliate"])).with_rate(crate::Rate::from_bps(1_000_000).unwrap()),
 					),
-					..rule(&[], &["affiliate"])
-				},
+					..cert_rule(&[], &["affiliate"])
+				}),
 			),
 			(
 				"vip",
-				Rule {
+				Rule::Grant(CertRule {
 					subscribe: Some(prefixes(&[""]).into()),
 					..Default::default()
-				},
+				}),
 			),
 		]),
 		..Default::default()
@@ -628,10 +646,10 @@ async fn certificate_revocation_is_fail_closed_across_the_chain() {
 			certificates: certificates([
 				(
 					"leaf",
-					Rule {
+					Rule::Grant(CertRule {
 						publish: Some(prefixes(&["affiliate"]).into()),
 						..Default::default()
-					},
+					}),
 				),
 				(revoked, Rule::revoked()),
 			]),
@@ -672,10 +690,12 @@ async fn an_update_applies_at_the_next_recheck_and_a_bad_one_is_refused() {
 	let invalid = Policy {
 		certificates: certificates([(
 			"alice",
-			Rule {
+			Rule::Grant(CertRule {
 				tier: Some("not a tier!".into()),
-				..rule(&[""], &[""])
-			},
+				publish: Some(prefixes(&[""]).into()),
+				subscribe: Some(prefixes(&[""]).into()),
+				..Default::default()
+			}),
 		)]),
 		..Default::default()
 	};

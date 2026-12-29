@@ -61,13 +61,18 @@ impl Args {
 				};
 
 				let mut key = moq_auth::SigningKey::generate(algorithm, Some(id.clone()))?;
-				if [&publish, &subscribe, &push, &listen]
+				let scoped = [&publish, &subscribe, &push, &listen]
 					.iter()
-					.any(|role| !role.is_empty())
-				{
+					.any(|role| !role.is_empty());
+				if root.is_some() && !scoped {
+					anyhow::bail!(
+						"--root requires at least one of --publish, --subscribe, --push, or --listen; omit --root to generate an unscoped key"
+					);
+				}
+				if scoped {
 					let prefixes = |role: Vec<Prefix>| role.into_iter().collect::<moq_auth::Prefixes>();
 					key = key.with_scope(
-						moq_auth::Scope::new(root, prefixes(publish), prefixes(subscribe))
+						moq_auth::Scope::new(root.unwrap_or_default(), prefixes(publish), prefixes(subscribe))
 							.with_push(prefixes(push))
 							.with_listen(prefixes(listen)),
 					)?;
@@ -244,9 +249,9 @@ enum Command {
 		#[usage(long, conflicts = "--public", value_hint = usage_rs::ValueHint::DirPath)]
 		public_dir: Option<PathBuf>,
 
-		/// Root path for the optional key scope. Only applied alongside --publish, --subscribe, --push, or --listen.
-		#[usage(long, default = "")]
-		root: String,
+		/// Root path for the key scope. Requires --publish, --subscribe, --push, or --listen.
+		#[usage(long)]
+		root: Option<String>,
 
 		/// Publish prefixes the key may grant (repeatable); each covers its path and everything beneath it, `""` everything.
 		#[usage(long)]
@@ -1388,7 +1393,9 @@ link = "none"
 		assert_eq!(policy.revalidate, Some(std::time::Duration::from_secs(30)));
 		assert_eq!(policy.mtls.subscribe, ["".parse().unwrap()].into_iter().collect());
 		assert_eq!(policy.mtls_link, Some(moq_auth::Link::Peer));
-		let rule = &policy.certificates[&leaf.parse().unwrap()];
+		let moq_auth::serve::Rule::Grant(rule) = &policy.certificates[&leaf.parse().unwrap()] else {
+			panic!("the file rule must be a grant");
+		};
 		let publish = rule.publish.as_ref().expect("the rule names publish");
 		assert_eq!(publish.path, ["alice".parse().unwrap()].into_iter().collect());
 		assert_eq!(publish.rate, moq_auth::Rate::from_bps(1_000_000).ok());
@@ -1451,7 +1458,10 @@ revoked = true
 			.with_push(["push".parse().unwrap()].into_iter().collect::<moq_auth::Prefixes>())
 			.with_listen(["listen".parse().unwrap()].into_iter().collect::<moq_auth::Prefixes>());
 		assert_eq!(policy.mtls_link, Some(moq_auth::Link::Peer));
-		assert!(policy.certificates[&leaf.parse().unwrap()].revoked);
+		assert!(matches!(
+			policy.certificates[&leaf.parse().unwrap()],
+			moq_auth::serve::Rule::Revoked
+		));
 
 		let mut request = moq_auth::Request::new("relay", moq_auth::Transport::Quic, "/");
 		request.tls = Some(moq_auth::Peer::new("client", leaf));
@@ -1674,6 +1684,30 @@ revoked = true
 		let key = moq_auth::SigningKey::from_file(&written[0]).unwrap();
 		let kid = key.kid.as_ref().expect("generate assigns a kid");
 		assert_eq!(written[0].file_name().unwrap().to_str().unwrap(), format!("{kid}.jwk"));
+	}
+
+	#[tokio::test]
+	async fn generate_root_requires_a_role_and_plain_generate_is_unscoped() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("private.jwk");
+		let err = run(&[
+			"moq",
+			"auth",
+			"generate",
+			"--out",
+			path.to_str().unwrap(),
+			"--root",
+			"tenant-a",
+		])
+		.await
+		.unwrap_err();
+		assert!(err.to_string().contains("--root requires at least one"), "{err}");
+		assert!(!path.exists());
+
+		run(&["moq", "auth", "generate", "--out", path.to_str().unwrap()])
+			.await
+			.unwrap();
+		assert_eq!(moq_auth::SigningKey::from_file(path).unwrap().scope, None);
 	}
 
 	#[tokio::test(start_paused = true)]

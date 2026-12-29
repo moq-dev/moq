@@ -69,6 +69,7 @@ swole = { workspace = true }
 tempfile = { workspace = true }
 test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+toml = { workspace = true }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 

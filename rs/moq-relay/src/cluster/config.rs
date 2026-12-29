@@ -195,8 +195,13 @@ impl Config {
 	/// Refuse a setting that only a dialed peer or API reads, set with none to read it.
 	pub(crate) fn check_dials(&self) -> anyhow::Result<()> {
 		anyhow::ensure!(
-			self.api.root.is_empty() || self.api.url.is_some(),
-			"--cluster-api-root requires --cluster-api-url"
+			self.api.root.is_empty()
+				|| self
+					.api
+					.url
+					.as_deref()
+					.is_some_and(|url| url::Url::parse(url).is_ok_and(|url| url.scheme() == "https")),
+			"--cluster-api-root requires --cluster-api-url with an https:// URL"
 		);
 		anyhow::ensure!(
 			self.token.is_none() || self.dials_statics(),

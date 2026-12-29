@@ -531,6 +531,7 @@ fn boolean_flags_share_one_form() {
 	);
 	let off = load("[web]\nws = true", &["--web-ws=false", "--quic-gso=false"]).unwrap();
 	assert_eq!((off.web.resolved_ws(), off.quic.gso), (false, Some(false)));
+	assert_eq!(load("", &[]).unwrap().web.ws, None);
 	assert!(load("", &[]).unwrap().web.resolved_ws());
 }
 
@@ -748,7 +749,32 @@ fn cross_section_settings_are_refused() {
 		"[cluster.api]\nroot = [\"api.pem\"]\n",
 		"--cluster-api-root requires --cluster-api-url",
 	);
+	refuse(
+		"[cluster.api]\nurl = \"http://api.example/peers\"\nroot = [\"api.pem\"]\n",
+		"--cluster-api-root requires --cluster-api-url with an https:// URL",
+	);
 	resolve("[cluster.api]\nurl = \"https://api.example/peers\"\nroot = [\"api.pem\"]\n");
+	let auth: Config = toml::from_str("[auth]\nurl = \"http://auth.example/\"\nroot = [\"auth.pem\"]\n").unwrap();
+	let err = auth.auth.validate(false).unwrap_err().to_string();
+	assert!(
+		err.contains("--auth-root requires --auth-url with an https:// URL"),
+		"{err}"
+	);
+	let auth =
+		settle(toml::from_str::<Config>("[auth]\nurl = \"https://auth.example/\"\nroot = [\"auth.pem\"]\n").unwrap())
+			.unwrap();
+	auth.auth.validate(false).unwrap();
+	let err = settle(toml::from_str::<Config>("[auth]\nroot = [\"auth.pem\"]\n").unwrap())
+		.unwrap_err()
+		.to_string();
+	assert!(
+		err.contains("--auth-root requires --auth-url with an https:// URL"),
+		"{err}"
+	);
+	refuse(
+		"[connect.websocket]\nenabled = false\ndelay = \"50ms\"\n",
+		"invalid [connect.websocket]",
+	);
 	for alone in [
 		"[cluster]\ntoken = \"cluster.jwt\"\n",
 		"[cluster]\nnode = \"https://a.example\"\nconnect = [\"https://a.example\"]\ntoken = \"cluster.jwt\"\n",

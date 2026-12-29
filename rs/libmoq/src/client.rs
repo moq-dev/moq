@@ -143,7 +143,7 @@ pub unsafe fn parse_client(config: Option<&moq_client_config>) -> Result<Config,
 	if config.has_websocket_enabled {
 		out.connect.websocket.enabled = Some(config.websocket_enabled);
 	}
-	if config.has_websocket_delay {
+	if config.has_websocket_delay && !(config.has_websocket_enabled && !config.websocket_enabled) {
 		out.connect.websocket.delay = Some((std::time::Duration::from_micros(config.websocket_delay_us)).into());
 	}
 

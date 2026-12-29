@@ -716,6 +716,7 @@ impl MoqSide {
 	/// Stands in for the Usage `required` the `moq` group can't carry, since
 	/// `devices` is exempt.
 	pub fn validate(&self) -> anyhow::Result<()> {
+		self.auth.validate_root()?;
 		anyhow::ensure!(
 			self.target.url.is_some() || self.serves() || self.cluster_dials(),
 			"a MoQ side is required: pass --connect <url> to dial a relay, a --listen option to self-host, --cluster-lan to mesh over the LAN, or --cluster-connect to join a cluster"

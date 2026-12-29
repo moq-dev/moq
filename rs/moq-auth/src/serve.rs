@@ -129,17 +129,14 @@ impl From<RuleLink> for Option<Link> {
 	}
 }
 
-/// What sessions presenting one certificate, or any certificate issued under it, are
-/// granted in place of the server-wide mTLS grant. Each field left `None` inherits
-/// the server-wide value; patterns that are set replace the shared ones, never add to them.
-/// Use [`Rule::revoked()`] to refuse any chain containing this certificate.
-///
-/// `#[non_exhaustive]`, so start from [`Rule::default`] and set the fields.
+/// The grant a certificate rule may give in place of the server-wide mTLS grant.
+/// Each field left `None` inherits the server-wide value; patterns that are set
+/// replace the shared ones, never add to them.
 #[serde_with::skip_serializing_none]
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
-pub struct Rule {
+pub struct CertRule {
 	/// What it may publish, rooted at `/`, with an optional bitrate cap.
 	pub publish: Option<Access>,
 	/// What it may subscribe to, rooted at `/`, with an optional bitrate cap.
@@ -152,18 +149,105 @@ pub struct Rule {
 	pub link: Option<RuleLink>,
 	/// The tier stamped on its grants.
 	pub tier: Option<String>,
-	/// Refuse the session if this certificate appears anywhere in the verified chain.
-	/// This overrides all grants, including rules closer to the leaf.
-	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub revoked: bool,
+}
+
+/// What sessions presenting one certificate, or any certificate issued under it, are
+/// granted in place of the server-wide mTLS grant, or whether they are refused.
+///
+/// The TOML representation remains a flat table for compatibility. A table with
+/// `revoked = true` is a [`Rule::Revoked`], while grant fields form a
+/// [`Rule::Grant`]. Contradictory combinations are rejected while parsing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Rule {
+	/// Grant the certificate the listed permissions.
+	Grant(CertRule),
+	/// Refuse any chain containing this certificate.
+	Revoked,
+}
+
+impl Default for Rule {
+	fn default() -> Self {
+		Self::Grant(CertRule::default())
+	}
 }
 
 impl Rule {
 	/// Revoke this certificate and every certificate issued under it.
 	pub fn revoked() -> Self {
+		Self::Revoked
+	}
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleTable {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	publish: Option<Access>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	subscribe: Option<Access>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	push: Option<Prefixes>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	listen: Option<Prefixes>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	link: Option<RuleLink>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	tier: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	revoked: Option<bool>,
+}
+
+impl From<CertRule> for RuleTable {
+	fn from(rule: CertRule) -> Self {
 		Self {
-			revoked: true,
-			..Default::default()
+			publish: rule.publish,
+			subscribe: rule.subscribe,
+			push: rule.push,
+			listen: rule.listen,
+			link: rule.link,
+			tier: rule.tier,
+			revoked: None,
+		}
+	}
+}
+
+impl serde::Serialize for Rule {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let table = match self {
+			Self::Grant(rule) => RuleTable::from(rule.clone()),
+			Self::Revoked => RuleTable {
+				publish: None,
+				subscribe: None,
+				push: None,
+				listen: None,
+				link: None,
+				tier: None,
+				revoked: Some(true),
+			},
+		};
+		table.serialize(serializer)
+	}
+}
+
+impl<'de> serde::Deserialize<'de> for Rule {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let table = RuleTable::deserialize(deserializer)?;
+		let grant = CertRule {
+			publish: table.publish,
+			subscribe: table.subscribe,
+			push: table.push,
+			listen: table.listen,
+			link: table.link,
+			tier: table.tier,
+		};
+		match table.revoked {
+			Some(true) if grant != CertRule::default() => Err(serde::de::Error::custom(
+				"revoked = true cannot be combined with certificate grant fields; remove revoked or all grant fields",
+			)),
+			Some(true) => Ok(Self::Revoked),
+			Some(false) => Err(serde::de::Error::custom("revoked = false is not allowed")),
+			None => Ok(Self::Grant(grant)),
 		}
 	}
 }
@@ -498,7 +582,7 @@ impl Policy {
 
 	/// Keep the nearest rule while checking its issuers for revocation. A relay
 	/// that predates [`chain`](crate::Peer::chain) reports only the leaf.
-	fn rule(&self, peer: &crate::Peer) -> Result<Option<&Rule>, Denial> {
+	fn rule(&self, peer: &crate::Peer) -> Result<Option<&CertRule>, Denial> {
 		if self.certificates.is_empty() {
 			return Ok(None);
 		}
@@ -510,10 +594,12 @@ impl Policy {
 		for hash in chain {
 			let fingerprint = hash.parse::<Fingerprint>().map_err(|_| Denial::MalformedChain)?;
 			if let Some(rule) = self.certificates.get(&fingerprint) {
-				if rule.revoked {
-					return Err(Denial::Revoked);
+				match rule {
+					Rule::Revoked => return Err(Denial::Revoked),
+					Rule::Grant(rule) => {
+						nearest.get_or_insert(rule);
+					}
 				}
-				nearest.get_or_insert(rule);
 			}
 		}
 		Ok(nearest)
@@ -906,7 +992,10 @@ impl Server {
 	}
 
 	fn validate(policy: Policy) -> crate::Result<Policy> {
-		let tiers = policy.certificates.values().filter_map(|rule| rule.tier.as_ref());
+		let tiers = policy.certificates.values().filter_map(|rule| match rule {
+			Rule::Grant(rule) => rule.tier.as_ref(),
+			Rule::Revoked => None,
+		});
 		for tier in policy.tier.iter().chain(tiers) {
 			crate::tier::validate(tier)?;
 		}

@@ -4,6 +4,12 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Disabled WebSocket fallback cannot carry a delay
+
+`connect.websocket.enabled = false` combined with an explicit
+`connect.websocket.delay` now fails during client initialization. Remove the
+delay when disabling WebSocket, or leave WebSocket enabled.
+
 ### QUIC-LB and preferred addresses are `listen::Routing` ([#14741](https://github.com/moq-dev/moq/pull/14741))
 
 `listen::Config` and `listen::Resolved` no longer carry `lb`, `preferred_v4`, or `preferred_v6`, so a binary flattening `listen::Config` no longer takes `--listen-lb-*` or `--listen-preferred-*`.

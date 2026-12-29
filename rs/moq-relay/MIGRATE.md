@@ -5,6 +5,14 @@ Rolling a cluster across a release also follows the [upgrade guide](https://moq.
 
 ## 0.22 -> 0.23
 
+### Roots and WebSocket settings fail closed
+
+`auth.root` and `cluster.api.root` now require their paired URL to use
+`https://`. Remove the root for plaintext, Unix, or local-file endpoints, or
+move the endpoint to HTTPS. `web.ws` is unset until explicitly configured and
+still defaults to enabled through `resolved_ws()`. An explicit `web.ws` now
+requires `web.http.listen` or `web.https.listen`.
+
 ### Typed errors from `Cluster::connect`
 
 Change explicit return types from `anyhow::Result<Dial>` to

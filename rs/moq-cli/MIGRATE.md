@@ -4,6 +4,21 @@ How to update your invocation and config for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### `moq auth generate --root` requires a role
+
+Passing `--root` without one of `--publish`, `--subscribe`, `--push`, or
+`--listen` now fails. Omit `--root` for an unscoped signing key, or add the
+role prefix that the key should be allowed to mint.
+
+### Auth and WebSocket settings fail closed
+
+Certificate-rule revocations must replace the whole rule table with
+`revoked = true`; a mixed table is rejected and the previous valid policy stays
+active. `--auth-root` and `--cluster-api-root` require HTTPS endpoints, and
+`--connect-websocket-enabled=false` cannot be combined with a delay. See the
+[moq-auth](../moq-auth/MIGRATE.md), [moq-relay](../moq-relay/MIGRATE.md), and
+[moq-tokio](../moq-tokio/MIGRATE.md) migration guides for details.
+
 ### `moq play --decoder openh264` is `--decoder kodecs-h264` ([#14783](https://github.com/moq-dev/moq/pull/14783))
 
 `openh264` no longer names a decoder. `--decoder software` and `--decoder auto` need no

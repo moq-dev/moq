@@ -224,7 +224,7 @@ key = "/etc/moq/relay.key"
 
 Set default rights in `[mtls]` or with flags such as `--mtls-publish '' --mtls-subscribe '' --mtls-link peer` for a relay mesh. Per-certificate rules also accept `push` and `listen` alongside `publish`, `subscribe`, `link`, `tier`, and `revoked`. In the TOML file watched by `moq auth serve`, key each certificate rule by its SHA-256 fingerprint.
 
-**To revoke a certificate, set `revoked = true`.** The server refuses any verified chain containing that leaf, intermediate, or root, even if the leaf has its own grant or the `[mtls]` defaults change. A relay that reports only the leaf allows only leaf revocation. With `--revalidate`, live sessions pick up a change at their next revalidation. Otherwise, call `moq auth revalidate` to ask the relay to re-check live sessions.
+**To revoke a certificate, replace its rule table with only `revoked = true`.** The server refuses any verified chain containing that leaf, intermediate, or root, even if the `[mtls]` defaults change. A table that combines `revoked = true` with grant fields is rejected, so an auth reload keeps the last valid policy and the old grant remains active until the table is fixed. A relay that reports only the leaf allows only leaf revocation. With `--revalidate`, live sessions pick up a change at their next revalidation. Otherwise, call `moq auth revalidate` to ask the relay to re-check live sessions.
 
 Otherwise, the rule nearest the leaf wins. Omitted roles inherit the server-wide defaults. Existing rules with `publish = []` and `subscribe = []` still deny access when they win and no other roles grant access.
 

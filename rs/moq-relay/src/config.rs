@@ -530,6 +530,11 @@ impl Config {
 		// dial clients would otherwise check `[quic]` late or never. `[limits.peer.quic]`
 		// is checked by `Cluster::new`, which embedders call directly.
 		self.quic.validate().context("invalid [quic]")?;
+		self.connect
+			.websocket
+			.validate()
+			.context("invalid [connect.websocket]")?;
+		self.auth.validate_root()?;
 		self.settle_workers();
 		self.check_runtime(hooks.sockets.has_workers())?;
 		self.check_dial_bind()?;

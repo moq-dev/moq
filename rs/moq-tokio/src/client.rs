@@ -273,6 +273,7 @@ impl Config {
 		} = self;
 
 		quic.validate()?;
+		config.websocket.validate()?;
 		config.backoff.warn_zero();
 		// A zero bar would count every session as healthy and reset the timeout forever under
 		// a peer that drops each one on sight.

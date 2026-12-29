@@ -4,6 +4,16 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Certificate rules are typed grants or revocations
+
+`serve::Rule` is now `Rule::Grant(CertRule)` or `Rule::Revoked`. Match the enum
+before reading grant fields and construct grants through `CertRule`. The flat TOML
+table remains compatible for valid files. `revoked = false`, or `revoked = true`
+beside any grant field, is rejected instead of silently discarding the grant. To
+revoke a rule, replace the whole certificate table with `revoked = true`. A mixed
+table is rejected during reload, so the previous valid grant remains active until
+the file is corrected.
+
 ### Directional keys and end details
 
 `Key` and `KeySet` are replaced by directional types. Keep a JSON Web Key in the

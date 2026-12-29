@@ -46,7 +46,6 @@ pub struct Config {
 		long = "web-ws",
 		env = "MOQ_WEB_WS",
 		setting = "web.ws",
-		default = "true",
 		value_name = "BOOL",
 		default_missing = "true",
 		num_args = 0..=1,
@@ -406,6 +405,10 @@ impl Web {
 
 	/// Bind the configured listeners now, so [`addrs`](Self::addrs) reports ephemeral ports before serving.
 	pub fn bind(mut self) -> anyhow::Result<Self> {
+		anyhow::ensure!(
+			self.config.ws.is_none() || self.config.http.listen.is_some() || self.config.https.listen.is_some(),
+			"--web-ws requires --web-http-listen or --web-https-listen"
+		);
 		let https = &self.config.https;
 		if https.listen.is_none() {
 			for (flag, set) in [
@@ -1571,6 +1574,24 @@ mod tests {
 	mod caps;
 	use super::*;
 	use moq_net::frame::Frame;
+
+	#[tokio::test]
+	async fn explicit_websocket_setting_requires_a_web_listener() {
+		for ws in [Some(true), Some(false)] {
+			let web = Builder::new(
+				auth::Auth::refuse("test"),
+				spawn_cluster(),
+				certificates(),
+				Config {
+					ws,
+					..Default::default()
+				},
+			)
+			.build();
+			let err = web.bind().err().expect("explicit web.ws was ignored").to_string();
+			assert!(err.contains("--web-ws requires"), "{err}");
+		}
+	}
 
 	/// A listen config with `timeout`, where `None` waits forever.
 	fn listen(timeout: Option<std::time::Duration>) -> moq_tokio::listen::Config {

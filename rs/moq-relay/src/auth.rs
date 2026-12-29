@@ -142,6 +142,7 @@ impl Config {
 	/// of who decides has one answer. `client_ca` is whether any listener verifies
 	/// client certificates, which public rules would grant what they grant anyone.
 	pub fn validate(&self, client_ca: bool) -> anyhow::Result<()> {
+		self.validate_root()?;
 		match (&self.url, self.public_grant()) {
 			(Some(_), Some(_)) => anyhow::bail!("--auth-url and --auth-public cannot both be set; the server decides"),
 			(None, None) => anyhow::bail!(
@@ -152,6 +153,15 @@ impl Config {
 			),
 			_ => {}
 		}
+		Ok(())
+	}
+
+	/// Refuse a custom trust root unless it is used for an HTTPS auth server.
+	pub fn validate_root(&self) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			self.root.is_empty() || self.url.as_ref().is_some_and(|url| url.scheme() == "https"),
+			"--auth-root requires --auth-url with an https:// URL"
+		);
 		Ok(())
 	}
 
