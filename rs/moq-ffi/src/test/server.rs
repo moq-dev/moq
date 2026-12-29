@@ -97,6 +97,138 @@ async fn server_drop_releases_the_bound_port() {
 	rebound.cancel();
 }
 
+#[tokio::test]
+async fn abandoned_bind_settlement_is_scoped_to_the_requested_port() {
+	crate::ffi::start_host_clock();
+	let port_a = std::net::UdpSocket::bind("127.0.0.1:0")
+		.unwrap()
+		.local_addr()
+		.unwrap()
+		.port();
+	let port_b = std::net::UdpSocket::bind("127.0.0.1:0")
+		.unwrap()
+		.local_addr()
+		.unwrap()
+		.port();
+	let (release, abandoned) = tokio::sync::oneshot::channel();
+	record_abandoned(port_a, abandoned);
+
+	let other = kio::clock::timeout(
+		TIMEOUT,
+		MoqServer::listen(MoqServerConfig {
+			bind: Some(format!("127.0.0.1:{port_b}")),
+			..localhost_server()
+		}),
+	)
+	.await
+	.expect("an unrelated port should not wait for the abandoned bind")
+	.expect("the unrelated port should bind");
+	let ephemeral = kio::clock::timeout(
+		TIMEOUT,
+		MoqServer::listen(MoqServerConfig {
+			bind: Some("127.0.0.1:0".into()),
+			..localhost_server()
+		}),
+	)
+	.await
+	.expect("an ephemeral port should not wait for the abandoned bind")
+	.expect("the ephemeral port should bind");
+
+	release.send(()).unwrap();
+	settle_abandoned_binds(port_a).await;
+	other.cancel();
+	ephemeral.cancel();
+}
+
+#[tokio::test]
+async fn concurrent_same_port_settlement_waits_for_shutdown() {
+	crate::ffi::start_host_clock();
+	let port = std::net::UdpSocket::bind("127.0.0.1:0")
+		.unwrap()
+		.local_addr()
+		.unwrap()
+		.port();
+	let (release, abandoned) = tokio::sync::oneshot::channel();
+	record_abandoned(port, abandoned);
+	let first = tokio::spawn(settle_abandoned_binds(port));
+	tokio::task::yield_now().await;
+	let second = tokio::spawn(settle_abandoned_binds(port));
+	tokio::task::yield_now().await;
+	assert!(!second.is_finished(), "same-port settlement must wait for shutdown");
+	release.send(()).unwrap();
+	first.await.unwrap();
+	second.await.unwrap();
+}
+
+#[tokio::test]
+async fn abandoned_bind_settlement_is_shared_by_overlapping_addresses() {
+	crate::ffi::start_host_clock();
+	let port = std::net::UdpSocket::bind("127.0.0.1:0")
+		.unwrap()
+		.local_addr()
+		.unwrap()
+		.port();
+	let ipv6 = match MoqServer::listen(MoqServerConfig {
+		bind: Some(format!("[::]:{port}")),
+		..localhost_server()
+	})
+	.await
+	{
+		Ok(server) => server,
+		Err(_) => return,
+	};
+	drop(ipv6);
+
+	let ipv4 = kio::clock::timeout(
+		TIMEOUT,
+		MoqServer::listen(MoqServerConfig {
+			bind: Some(format!("127.0.0.1:{port}")),
+			..localhost_server()
+		}),
+	)
+	.await
+	.expect("the overlapping address should not wait forever")
+	.expect("the overlapping address should rebind after shutdown");
+	ipv4.cancel();
+}
+
+#[tokio::test]
+async fn completed_abandoned_bind_receivers_are_pruned() {
+	crate::ffi::start_host_clock();
+	let port = std::net::UdpSocket::bind("127.0.0.1:0")
+		.unwrap()
+		.local_addr()
+		.unwrap()
+		.port();
+	for _ in 0..32 {
+		let (release, abandoned) = tokio::sync::oneshot::channel();
+		drop(release);
+		record_abandoned(port, abandoned);
+	}
+	settle_abandoned_binds(port).await;
+	assert_eq!(
+		abandoned_bind_count(port),
+		0,
+		"completed receivers should not retain an abandoned-bind bucket"
+	);
+}
+
+#[tokio::test]
+async fn completed_receivers_are_pruned_across_all_ports() {
+	crate::ffi::start_host_clock();
+	let port_a = 1;
+	let port_b = 2;
+	let (release_a, abandoned_a) = tokio::sync::oneshot::channel();
+	let (release_b, abandoned_b) = tokio::sync::oneshot::channel();
+	record_abandoned(port_a, abandoned_a);
+	record_abandoned(port_b, abandoned_b);
+	drop(release_a);
+	drop(release_b);
+	prune_all_abandoned();
+	assert_eq!(abandoned_bind_count(port_a), 0);
+	assert_eq!(abandoned_bind_count(port_b), 0);
+}
+
 /// Dropping a constructor mid-bind leaves no listener stranded and the next constructor waits
 /// for the abandoned accept loop to release its socket before rebinding the same port.
 #[tokio::test]

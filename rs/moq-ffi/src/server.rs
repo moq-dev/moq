@@ -1,5 +1,6 @@
 //! Accept incoming MoQ sessions.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::MoqError;
@@ -87,6 +88,8 @@ struct Listening {
 	closed: Option<std::sync::mpsc::Receiver<()>>,
 	/// Completes after the listener has released its sockets.
 	abandoned: Option<tokio::sync::oneshot::Receiver<()>>,
+	/// The actual port selected by the listener, including for an ephemeral bind.
+	abandoned_port: u16,
 	/// The requests the loop accepted, read by one `accept` at a time.
 	queue: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<moq_tokio::server::Request>>>,
 	origins: MoqSessionOrigins,
@@ -111,69 +114,131 @@ impl Drop for Listening {
 	fn drop(&mut self) {
 		drop(self.stop.take());
 		if let Some(receiver) = self.abandoned.take() {
-			record_abandoned(receiver);
+			record_abandoned(self.abandoned_port, receiver);
 		}
 	}
 }
 
-static ABANDONED_BINDS: std::sync::OnceLock<std::sync::Mutex<Vec<tokio::sync::oneshot::Receiver<()>>>> =
-	std::sync::OnceLock::new();
-static SETTLE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+struct AbandonedBinds {
+	receivers: Vec<tokio::sync::oneshot::Receiver<()>>,
+	settle: Arc<tokio::sync::Mutex<()>>,
+}
 
-fn record_abandoned(receiver: tokio::sync::oneshot::Receiver<()>) {
-	ABANDONED_BINDS
-		.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-		.lock()
-		.recover()
-		.push(receiver);
+static ABANDONED_BINDS: std::sync::OnceLock<std::sync::Mutex<HashMap<u16, AbandonedBinds>>> =
+	std::sync::OnceLock::new();
+
+fn abandoned_binds() -> &'static std::sync::Mutex<HashMap<u16, AbandonedBinds>> {
+	ABANDONED_BINDS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn prune_abandoned(receivers: &mut Vec<tokio::sync::oneshot::Receiver<()>>) {
+	receivers.retain_mut(|receiver| {
+		matches!(
+			receiver.try_recv(),
+			Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+		)
+	});
+}
+
+fn prune_abandoned_binds(binds: &mut HashMap<u16, AbandonedBinds>) {
+	for state in binds.values_mut() {
+		prune_abandoned(&mut state.receivers);
+	}
+	binds.retain(|_, state| !state.receivers.is_empty() || Arc::strong_count(&state.settle) > 1);
+}
+
+pub(crate) fn record_abandoned(port: u16, receiver: tokio::sync::oneshot::Receiver<()>) {
+	let mut binds = abandoned_binds().lock().recover();
+	let state = binds.entry(port).or_insert_with(|| AbandonedBinds {
+		receivers: Vec::new(),
+		settle: Arc::new(tokio::sync::Mutex::new(())),
+	});
+	state.receivers.push(receiver);
+	prune_abandoned_binds(&mut binds);
 }
 
 struct AbandonedBindGuard {
+	port: u16,
 	receiver: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl Drop for AbandonedBindGuard {
 	fn drop(&mut self) {
 		if let Some(receiver) = self.receiver.take() {
-			record_abandoned(receiver);
+			record_abandoned(self.port, receiver);
 		}
 	}
 }
 
-async fn settle_abandoned_binds() {
-	let _settle = SETTLE_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+pub(crate) async fn settle_abandoned_binds(port: u16) {
+	let settle = {
+		let mut binds = abandoned_binds().lock().recover();
+		prune_abandoned_binds(&mut binds);
+		let Some(state) = binds.get_mut(&port) else { return };
+		if state.receivers.is_empty() && Arc::strong_count(&state.settle) == 1 {
+			binds.remove(&port);
+			return;
+		}
+		state.settle.clone()
+	};
+	let _settle = settle.lock().await;
 	loop {
-		let receiver = ABANDONED_BINDS
-			.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-			.lock()
-			.recover()
-			.pop();
+		let receiver = {
+			let mut binds = abandoned_binds().lock().recover();
+			let Some(state) = binds.get_mut(&port) else { break };
+			prune_abandoned(&mut state.receivers);
+			state.receivers.pop()
+		};
 		let Some(receiver) = receiver else { break };
 		// If this constructor is cancelled while waiting, leave the receiver available for
 		// the next retry instead of exposing the listener's still-closing socket.
 		let mut guard = AbandonedBindGuard {
+			port,
 			receiver: Some(receiver),
 		};
 		let _ = guard.receiver.as_mut().expect("guard receiver").await;
 		guard.receiver.take();
 	}
+	let mut binds = abandoned_binds().lock().recover();
+	prune_abandoned_binds(&mut binds);
+	if let Some(state) = binds.get(&port)
+		&& state.receivers.is_empty()
+		&& Arc::strong_count(&state.settle) == 2
+		&& Arc::ptr_eq(&state.settle, &settle)
+	{
+		binds.remove(&port);
+	}
+}
+
+#[cfg(test)]
+pub(crate) fn abandoned_bind_count(port: u16) -> usize {
+	abandoned_binds()
+		.lock()
+		.recover()
+		.get(&port)
+		.map_or(0, |state| state.receivers.len())
+}
+
+#[cfg(test)]
+pub(crate) fn prune_all_abandoned() {
+	let mut binds = abandoned_binds().lock().recover();
+	prune_abandoned_binds(&mut binds);
 }
 
 struct BindGuard {
 	stop: Option<tokio::sync::oneshot::Sender<()>>,
 	closed: Option<tokio::sync::oneshot::Receiver<()>>,
+	port: u16,
 }
 
 impl Drop for BindGuard {
 	fn drop(&mut self) {
 		let Some(stop) = self.stop.take() else { return };
 		drop(stop);
-		if let Some(closed) = self.closed.take() {
-			ABANDONED_BINDS
-				.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-				.lock()
-				.recover()
-				.push(closed);
+		if self.port != 0
+			&& let Some(closed) = self.closed.take()
+		{
+			record_abandoned(self.port, closed);
 		}
 	}
 }
@@ -188,7 +253,7 @@ impl Drop for BindGuard {
 /// request waits unclaimed.
 async fn serve(
 	server: moq_tokio::Server,
-	bound: tokio::sync::oneshot::Sender<Result<String, MoqError>>,
+	bound: tokio::sync::oneshot::Sender<Result<std::net::SocketAddr, MoqError>>,
 	queue: tokio::sync::mpsc::Sender<moq_tokio::server::Request>,
 	mut stop: tokio::sync::oneshot::Receiver<()>,
 	closed: std::sync::mpsc::Sender<()>,
@@ -208,7 +273,7 @@ async fn serve(
 	};
 	match listener.local_addr() {
 		Some(addr) => {
-			let _ = bound.send(Ok(addr.to_string()));
+			let _ = bound.send(Ok(addr));
 		}
 		None => {
 			let _ = bound.send(Err(MoqError::Bind {
@@ -247,6 +312,15 @@ async fn serve(
 }
 
 impl Settings {
+	fn bind_port(&self) -> u16 {
+		match &self.listen.bind {
+			Some(moq_tokio::listen::Bind::Addr(addr)) => addr.port(),
+			Some(moq_tokio::listen::Bind::Host(_, port)) => *port,
+			Some(_) => 0,
+			None => 443,
+		}
+	}
+
 	fn new(config: MoqServerConfig) -> Result<(Self, MoqSessionOrigins), MoqError> {
 		let mut listen = moq_tokio::listen::Config::default();
 		let implementation = crate::session::implementation(config.implementation.as_deref())?;
@@ -322,7 +396,13 @@ struct Started {
 impl MoqServer {
 	fn start(
 		settings: &Settings,
-	) -> Result<(tokio::sync::oneshot::Receiver<Result<String, MoqError>>, Started), MoqError> {
+	) -> Result<
+		(
+			tokio::sync::oneshot::Receiver<Result<std::net::SocketAddr, MoqError>>,
+			Started,
+		),
+		MoqError,
+	> {
 		let _guard = crate::ffi::enter();
 		let mut server = moq_tokio::server::Config::default();
 		server.listen = settings.listen.clone();
@@ -366,11 +446,17 @@ impl MoqServer {
 	/// Bind a server from `config`, failing on any value it cannot use.
 	pub async fn listen(config: MoqServerConfig) -> Result<Arc<Self>, MoqError> {
 		let (settings, origins) = Settings::new(config)?;
-		crate::ffi::run(async {
-			settle_abandoned_binds().await;
-			Ok::<_, MoqError>(())
-		})
-		.await?;
+		{
+			let mut binds = abandoned_binds().lock().recover();
+			prune_abandoned_binds(&mut binds);
+		}
+		if settings.bind_port() != 0 {
+			crate::ffi::run(async {
+				settle_abandoned_binds(settings.bind_port()).await;
+				Ok::<_, MoqError>(())
+			})
+			.await?;
+		}
 		let (bound, started) = Self::start(&settings)?;
 		let Started {
 			driver,
@@ -383,18 +469,21 @@ impl MoqServer {
 		let mut guard = BindGuard {
 			stop: Some(stop),
 			closed: Some(abandoned),
+			port: settings.bind_port(),
 		};
 		let addr = crate::ffi::run(async { bound.await.map_err(|_| MoqError::Cancelled)? }).await?;
+		let local_addr = addr.to_string();
 		let listening = Listening {
 			stop: Some(guard.stop.take().expect("bind guard armed")),
 			closed: Some(closed),
 			driver: Some(driver),
 			abandoned: guard.closed.take(),
+			abandoned_port: addr.port(),
 			queue,
 			origins,
 		};
 		Ok(Arc::new(Self {
-			local_addr: addr,
+			local_addr,
 			certificates,
 			phase: std::sync::Mutex::new(Phase::Listening(listening)),
 		}))
