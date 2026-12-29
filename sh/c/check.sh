@@ -36,6 +36,11 @@ fi
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../c"
 
+# All native bindings share one default moq-ffi build. Use an absolute path so
+# this remains the same target when CMake invokes Cargo from the repository
+# root, and keep it separate from Rust's target/.cargo-lock.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(cd .. && pwd)/target/ffi}"
+
 # A source build checks formatting first; the release jobs that pass an input
 # check a build of sources already gated.
 if [[ -z "$archive" && -z "$ffi_dir" ]]; then

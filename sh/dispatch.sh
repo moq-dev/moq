@@ -200,8 +200,13 @@ for word in ${CHECK_MODULES:-}; do
         exit 2
     fi
     names=("$name")
-    # js_test is js's test phase in a lane of its own, so naming js covers both.
-    [[ "$name" != js || " ${modules[*]} " != *" js_test "* ]] || names+=(js_test)
+    # js_test is js's test phase in a lane of its own, and js_doc owns the
+    # static/doc-only paths, so naming or excluding js covers all three.
+    if [[ "$name" == js ]]; then
+        [[ " ${modules[*]} " != *" js_test "* ]] || names+=(js_test)
+        [[ " ${modules[*]} " != *" js_doc "* ]] || names+=(js_doc)
+        [[ " ${modules[*]} " != *" js_static "* ]] || names+=(js_static)
+    fi
     for name in "${names[@]}"; do
         if [[ "$word" == -* ]]; then skip[$name]=1; else only[$name]=1; fi
     done
@@ -313,7 +318,7 @@ large_base=$base
 # turn a narrow package selection into the shared-input fallback.
 js_list=--all
 if [[ -z "$all" ]]; then
-    grep -E "${scope[js]}" "$selecting" >"$js_changed" || true
+    grep -E "(${scope[js]})|(${scope[js_doc]})" "$selecting" >"$js_changed" || true
     # shellcheck disable=SC2034 # sh/dispatch.d/ reads it.
     js_list=$js_changed
 fi
@@ -467,7 +472,15 @@ snapshot() (
     index=$(mktemp "$logs/index.XXXXXX")
     trap 'rm -f "$index"' EXIT
     cat "$(git rev-parse --git-path index)" >"$index"
-    GIT_INDEX_FILE=$index git add -A
+    # Quest records are workflow state, not inputs read by any Rust phase.
+    # Leave their index entries at the base version so editing a quest cannot
+    # invalidate an otherwise unchanged local memo.
+    # Start from HEAD so staged quest edits are restored to the base blob too.
+    # The temporary index then captures the current worktree for every other
+    # path, matching what git add -A would stage without touching the real index.
+    GIT_INDEX_FILE=$index git read-tree HEAD
+    GIT_INDEX_FILE=$index git rm -r --cached --ignore-unmatch -- quest/ >/dev/null
+    GIT_INDEX_FILE=$index git add -A -- . ':(exclude)quest/'
     GIT_INDEX_FILE=$index git write-tree
 )
 
@@ -493,7 +506,7 @@ memo_key() (
         # The base's lockfiles narrow the selection too, beyond the changed paths.
         [[ -n "$all" ]] || {
             echo "$CHANGED_BASE"
-            cat "$changed"
+            grep -Ev '^quest/' "$changed" || true
         }
         grep -Ev '^declare -x ((PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|MANAGERPID|CHECK_[A-Za-z0-9_]*|QUEST_GATE_[A-Za-z0-9_]*|CPU_PRESSURE_[A-Za-z0-9_]*|ANTIGRAVITY_SOURCE_METADATA|NEXTEST_NO_FAIL_FAST)(=|$)|NEXTEST_PROFILE(="(default|ci)?")?$)' <<<"$inherited"
         read -ra list <<<"${tools[$module]}"

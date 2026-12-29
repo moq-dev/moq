@@ -46,11 +46,7 @@ paths = [
 ]
 command = ["nix", "run", ".#land-generated"]
 
-# The JS packages' type checks, builds, API reports, and dist checks, cached per package. A change
-# reaches the packages whose files it touches and their dependents, as sh/js/workspace.py selects
-# them; `inputs` holds the rest of the dispatcher's js scope, which no package owns, so a change
-# there checks every package, as the dispatcher's fallback does. sh/quest-tasks.test.py holds
-# this list to that scope.
+# The JS packages' type checks, builds, API reports, and dist checks, cached per package.
 [tests.js-check]
 tier = "pr"
 workspace = "js"
@@ -62,8 +58,6 @@ inputs = [
     "package.json",
     "bun.lock",
     "biome.jsonc",
-    "drafts/",
-    "skills/",
     "js/common/",
     "js/justfile",
     "js/tsconfig.json",
@@ -71,44 +65,11 @@ inputs = [
     "rs/**/*.json",
     "vectors/",
     "sh/js/",
-    "sh/rs/stats-docs.py",
-    "sh/protocol-registry.py",
-    "rs/moq-net/INTEROP.md",
-    "test/*.*",
-    "test/justfile",
-    "test/audio-quality/*.*",
-    "test/audio-quality/clips/",
-    "test/audio-quality/profiles/",
-    "test/audio-quality/traces/",
-    "test/cc608/",
-    "test/datagram-tracks/",
-    "test/drill/",
-    "test/ietf-conformance/",
-    "test/interop/*.*",
-    "test/interop/clients/c/",
-    "test/interop/clients/cpp/",
-    "test/interop/clients/go/",
-    "test/interop/clients/kt/",
-    "test/interop/clients/python/",
-    "test/interop/clients/rust/",
-    "test/interop/clients/swift/",
-    "test/interop/compat/",
+    "doc/concept/audio-jitter/",
+    "test/audio-quality/",
+    "test/interop/clients/js/",
     "test/lib/",
-    "test/max-age/",
-    "test/mesh-replay/",
-    "test/mixed-cache/",
-    "test/native-play/",
-    "test/portrait/",
-    "test/quic-interop/",
-    "test/relay-fill/",
-    "test/smoke/",
-    "test/soak/",
-    "test/steady/",
-    "test/stream-limits/",
-    "test/transcode/",
-    "test/ts/",
-    "test/video-quality/",
-    "test/vr/",
+    "test/qmux/",
 ]
 run = 'python3 sh/js/workspace.py check --units $QUEST_UNITS'
 
@@ -124,8 +85,6 @@ inputs = [
     "package.json",
     "bun.lock",
     "biome.jsonc",
-    "drafts/",
-    "skills/",
     "js/common/",
     "js/justfile",
     "js/tsconfig.json",
@@ -133,44 +92,42 @@ inputs = [
     "rs/**/*.json",
     "vectors/",
     "sh/js/",
-    "sh/rs/stats-docs.py",
-    "test/*.*",
-    "test/justfile",
-    "test/audio-quality/*.*",
-    "test/audio-quality/clips/",
-    "test/audio-quality/profiles/",
-    "test/audio-quality/traces/",
-    "test/cc608/",
-    "test/datagram-tracks/",
-    "test/drill/",
-    "test/ietf-conformance/",
-    "test/interop/*.*",
-    "test/interop/clients/c/",
-    "test/interop/clients/cpp/",
-    "test/interop/clients/go/",
-    "test/interop/clients/kt/",
-    "test/interop/clients/python/",
-    "test/interop/clients/rust/",
-    "test/interop/clients/swift/",
-    "test/interop/compat/",
+    "test/audio-quality/",
+    "doc/concept/audio-jitter/",
+    "test/interop/clients/js/",
     "test/lib/",
-    "test/max-age/",
-    "test/mesh-replay/",
-    "test/mixed-cache/",
-    "test/native-play/",
-    "test/portrait/",
-    "test/quic-interop/",
-    "test/relay-fill/",
-    "test/smoke/",
-    "test/soak/",
-    "test/steady/",
-    "test/stream-limits/",
-    "test/transcode/",
-    "test/ts/",
-    "test/video-quality/",
-    "test/vr/",
+    "test/qmux/",
 ]
 run = 'python3 sh/js/workspace.py test --units $QUEST_UNITS'
+
+# Repository-wide JS checks run once per local dispatch, instead of once for
+# every package unit. Non-unit workspace.py checks still run this same set.
+[tests.js-static]
+tier = "pr"
+paths = [
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "package.json",
+    "**/package.json",
+    "bun.lock",
+    "biome.jsonc",
+    "doc/",
+    "drafts/draft-lcurley-moq-lite.md",
+    "drafts/draft-lcurley-qmux-websocket.md",
+    "js/",
+    "bench/browser/",
+    "demo/web/",
+    "test/",
+    "rs/moq-ffi/",
+    "rs/moq-net/INTEROP.md",
+    "rs/**/*.json",
+    "vectors/",
+    "sh/js/",
+    "sh/rs/stats-docs.py",
+    "sh/protocol-registry.py",
+    "test/tsconfig.json",
+]
+run = 'python3 sh/js/workspace.py static --all'
 
 # The doc site renders every published package's API from its sources through moq-doc-api, a
 # dev-dependency chain a package's digest leaves out, and Sphinx reads py/, so it caches as one
@@ -193,7 +150,6 @@ paths = [
     "rs/**/*.json",
     "vectors/",
     "sh/js/",
-    "sh/rs/stats-docs.py",
     "package.json",
     "bun.lock",
     "biome.jsonc",
@@ -213,20 +169,203 @@ python3 sh/js/workspace.py test --units moq-doc
 [tests.go]
 tier = "pr"
 paths = ["sdk/", "go/", "test/interop/clients/go/", "sh/go/", "doc/lib/go/", "doc/lib/samples.sh"]
-inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
+inputs = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "rs/hang/",
+    "rs/kio/",
+    "rs/kio/macros/",
+    "rs/kixel-net/",
+    "rs/kongest/",
+    "rs/kuic/",
+    "rs/kuic-sock/",
+    "rs/moq-audio/",
+    "rs/moq-crypto/",
+    "rs/moq-ffi/",
+    "rs/moq-json/",
+    "rs/moq-msf/",
+    "rs/moq-mux/",
+    "rs/moq-net/",
+    "rs/moq-tokio/",
+    "rs/moq-video/",
+    "rs/qmux/",
+]
 run = "just go check"
 
 [tests.c]
 tier = "pr"
 paths = ["sdk/", "c/", "sh/c/", "sh/cpp/in-tree/", "sh/clang-format.sh", ".clang-format", "cpp/moq/FFI_VERSION", "cpp/moq/cmake/moq-ffi.cmake"]
-inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
+inputs = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "rs/hang/",
+    "rs/kio/",
+    "rs/kio/macros/",
+    "rs/kixel-net/",
+    "rs/kongest/",
+    "rs/kuic/",
+    "rs/kuic-sock/",
+    "rs/moq-audio/",
+    "rs/moq-crypto/",
+    "rs/moq-ffi/",
+    "rs/moq-json/",
+    "rs/moq-msf/",
+    "rs/moq-mux/",
+    "rs/moq-net/",
+    "rs/moq-tokio/",
+    "rs/moq-video/",
+    "rs/qmux/",
+    "rs/libmoq/native-libs/",
+]
 run = "just c check"
 
 [tests.cpp]
 tier = "pr"
 paths = ["sdk/", "cpp/moq/", "test/interop/clients/cpp/", "sh/cpp/", "sh/clang-format.sh", ".clang-format", "doc/lib/cpp/", "doc/lib/samples.sh"]
-inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
+inputs = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "rs/hang/",
+    "rs/kio/",
+    "rs/kio/macros/",
+    "rs/kixel-net/",
+    "rs/kongest/",
+    "rs/kuic/",
+    "rs/kuic-sock/",
+    "rs/moq-audio/",
+    "rs/moq-crypto/",
+    "rs/moq-ffi/",
+    "rs/moq-json/",
+    "rs/moq-msf/",
+    "rs/moq-mux/",
+    "rs/moq-net/",
+    "rs/moq-tokio/",
+    "rs/moq-video/",
+    "rs/qmux/",
+    "rs/libmoq/native-libs/",
+]
 run = "just cpp check"
+
+# Native bindings all consume this exact normal/build dependency closure of
+# moq-ffi. sh/quest-tasks.test.py derives the closure from cargo metadata and
+# fails when a new workspace dependency is omitted here.
+[tests.py]
+tier = "pr"
+paths = ["sdk/", "py/", "test/interop/clients/python/", "sh/py/", "pyproject.toml", "uv.lock", "doc/lib/py/", "doc/lib/samples.sh"]
+inputs = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "rs/hang/",
+    "rs/kio/",
+    "rs/kio/macros/",
+    "rs/kixel-net/",
+    "rs/kongest/",
+    "rs/kuic/",
+    "rs/kuic-sock/",
+    "rs/moq-audio/",
+    "rs/moq-crypto/",
+    "rs/moq-ffi/",
+    "rs/moq-json/",
+    "rs/moq-msf/",
+    "rs/moq-mux/",
+    "rs/moq-net/",
+    "rs/moq-tokio/",
+    "rs/moq-video/",
+    "rs/qmux/",
+    "rs/uniffi-bindgen/",
+]
+run = """
+just py check
+just py pytest
+"""
+
+[tests.kt]
+tier = "pr"
+paths = ["sdk/", "kt/", "sh/kt/", "doc/lib/kt/", "doc/lib/samples.sh"]
+inputs = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "rs/hang/",
+    "rs/kio/",
+    "rs/kio/macros/",
+    "rs/kixel-net/",
+    "rs/kongest/",
+    "rs/kuic/",
+    "rs/kuic-sock/",
+    "rs/moq-audio/",
+    "rs/moq-crypto/",
+    "rs/moq-ffi/",
+    "rs/moq-json/",
+    "rs/moq-msf/",
+    "rs/moq-mux/",
+    "rs/moq-net/",
+    "rs/moq-tokio/",
+    "rs/moq-video/",
+    "rs/qmux/",
+    "rs/uniffi-bindgen/",
+]
+run = "just kt check"
+
+[tests.rattle]
+tier = "pr"
+paths = ["snek.toml", "rattle/"]
+inputs = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "sh/rattle-rust.sh",
+    "sh/rattle.sh",
+    "sh/jq.sh",
+    "vectors/protocol/",
+    "vectors/resume-model/regressions.json",
+    "rs/moq-auth/tests/path-parts.json",
+    "rs/moq-auth/src/path/strip.rs",
+    "rs/kio/",
+    "rs/qmux/",
+    "rs/workspace-hack/",
+    "rs/kuic/",
+    "rs/kixel-net/",
+    "rs/kongest/",
+    "rs/moq-crypto/",
+    "rs/moq-net/",
+    ".config/nextest.toml",
+]
+run = """
+bash sh/local.sh just rattle
+bash sh/local.sh just rattle-rust
+"""
+
+[tests.dead_code]
+tier = "pr"
+paths = [
+    "**/*.js",
+    "**/*.jsx",
+    "**/*.mjs",
+    "**/*.cjs",
+    "**/*.ts",
+    "**/*.tsx",
+    "**/*.mts",
+    "**/*.cts",
+    "**/*.vue",
+    "**/package.json",
+    "bun.lock",
+    ".fallowrc.jsonc",
+    "js/",
+    "test/",
+]
+inputs = ["sh/js/"]
+run = "just js dead-code"
 
 # Repository lints over every file they apply to. A diff that leaves their configuration alone
 # lints only its own files directly (see `full=` in sh/dispatch.sh); these run when it checks

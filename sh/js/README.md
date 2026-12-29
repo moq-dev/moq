@@ -2,7 +2,7 @@
 
 In GitHub Actions, `just check` and `just ci` pass the dispatcher’s JS-impacting paths to
 `just js check-changed|test-changed`. In the dev shell they run `quest.toml`'s `js-check`,
-`js-test`, and `js-doc` tasks instead: `quest test` selects packages the same way, skips each
+`js-test`, `js-static`, and `js-doc` tasks instead: `quest test` selects packages the same way, skips each
 one whose inputs match a recorded pass, and hands the rest to
 `workspace.py check|test --units NAME...`. The selector reads the root Bun workspace
 list and each package manifest, then selects changed packages and their
@@ -42,9 +42,9 @@ The CI setup query still uses the common module map, without requiring a JS tool
 
 Every selected package's checks, builds and tests run at once: a workspace dependency
 resolves to its sources, so no build reads a `dist/` another writes, and the suite is
-admitted to the host once as a whole. Static checks overlap the builds. The unselected published
-packages the selected ones depend on build alongside them, as do the runtime dependencies the Node
-check loads, which it loads after every build finishes. One API reporter reads each published
+admitted to the host once as a whole. Static checks finish before package builds. The unselected
+published packages the selected ones depend on build alongside them, as do the runtime dependencies
+the Node check loads. One API reporter reads each published
 package once it and its workspace dependencies have built, resolving each published dependency to the
 declarations its build emitted, as a consumer installs them. A failed build leaves its dependents
 unreported.

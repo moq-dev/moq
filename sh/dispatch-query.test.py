@@ -348,8 +348,9 @@ class QueryTests(unittest.TestCase):
         self.assertIn("these tools are missing: zizmor", result.stderr)
 
     def test_failure_keeps_running_lanes_and_starts_remaining_modules(self):
-        # The failed lane finishes before go releases the two parked lanes.
-        # No timing assumption can make cancellation look like completion.
+        # The failed lane releases the shared binding lane after both parked
+        # lanes have started. No timing assumption can make cancellation look
+        # like completion.
         blocked = {}
         for name, call in (("rs", '"rs test-changed "*'), ("cpp", '"cpp check"')):
             started = self.root / f"{name}.started"
@@ -362,7 +363,7 @@ class QueryTests(unittest.TestCase):
         )
         reads = "; ".join(f'read -r <"{started}"' for _, started, _ in blocked.values())
         releases = "; ".join(f'echo >"{released}"' for _, _, released in blocked.values())
-        self.stub_ci(f'case "$*" in\n{stub}    "biome"*) {reads}; exit 3 ;;\n    "go check") {releases} ;;\nesac\n')
+        self.stub_ci(f'case "$*" in\n{stub}    "biome"*) {reads}; {releases}; exit 3 ;;\nesac\n')
         self.change("rs/moq-ffi/src/lib.rs")
         self.change("js/net/src/index.ts")
         self.change("sh/example.sh")

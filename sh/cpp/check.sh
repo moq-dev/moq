@@ -47,6 +47,10 @@ fi
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../cpp"
 
+# Keep the shared native binding build out of Rust's target directory. This is
+# absolute because CMake's Cargo invocation runs from the repository root.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(cd .. && pwd)/target/ffi}"
+
 # A source build checks formatting first; the release jobs that pass an input
 # check a build of sources already gated.
 if [[ -z "$archive" && -z "$ffi_dir" ]]; then

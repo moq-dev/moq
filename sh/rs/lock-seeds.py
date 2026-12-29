@@ -154,30 +154,34 @@ def current(path):
     return tomllib.loads(file.read_text()) if file.exists() else {}
 
 
-def workspace_manifests():
+def workspace_manifests(metadata_text=None):
     """Each workspace crate's parsed manifest, by name, from the working tree."""
-    metadata = json.loads(
-        subprocess.run(
-            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
-            cwd=ROOT,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-    )
+    if metadata_text:
+        metadata = json.loads(metadata_text)
+    else:
+        metadata = json.loads(
+            subprocess.run(
+                ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+                cwd=ROOT,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
     return {
         package["name"]: tomllib.loads(Path(package["manifest_path"]).read_text()) for package in metadata["packages"]
     }
 
 
 def main():
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: python3 sh/rs/lock-seeds.py BASE")
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--metadata-stdin"):
+        raise SystemExit("usage: python3 sh/rs/lock-seeds.py BASE [--metadata-stdin]")
     base = sys.argv[1]
     seeds = set()
     old, new = at(base, "Cargo.toml"), current("Cargo.toml")
+    metadata_text = sys.stdin.read() if len(sys.argv) == 3 else ""
     if old != new:
-        found = manifest_seeds(old, new, workspace_manifests())
+        found = manifest_seeds(old, new, workspace_manifests(metadata_text))
         if found is None:
             print("ALL")
             return

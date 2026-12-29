@@ -23,6 +23,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GO_DIR="$(cd "$SCRIPT_DIR/../../go" && pwd)"
 WORKSPACE_DIR="$(cd "$GO_DIR/.." && pwd)"
 
+# c, cpp, kt, and go all consume the same default-feature moq-ffi build. Keep
+# it in its own target directory, shared by those lanes and independent from
+# Rust's target/.cargo-lock.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_DIR/target/ffi}"
+
 STAGE_PARENT="$WORKSPACE_DIR/dist"
 
 while [[ $# -gt 0 ]]; do

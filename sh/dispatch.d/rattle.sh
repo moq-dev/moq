@@ -12,6 +12,10 @@ module rattle "$rattle_scope)" \
     tools='snek jq cargo' flake=rattle2
 
 check_rattle() {
-    run bash sh/local.sh just rattle
-    run bash sh/local.sh just rattle-rust
+    if cached; then
+        task --only rattle
+    else
+        run bash sh/local.sh just rattle
+        run bash sh/local.sh just rattle-rust
+    fi
 }
