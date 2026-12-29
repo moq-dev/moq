@@ -15,7 +15,7 @@ mod reader;
 mod transcript;
 
 pub use decode::Decoder;
-use queue::Queue;
+pub(crate) use queue::Queue;
 pub(crate) use reader::Reader;
 
 use moq_net::Timestamp;

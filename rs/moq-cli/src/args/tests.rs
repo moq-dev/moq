@@ -254,13 +254,13 @@ fn selection_flags() {
 			("--audio-name stereo h264", Refused(&["--audio-name"])),
 			("--audio-codec aac h265", Refused(&["--audio-codec"])),
 			("--audio on h264", Refused(&["--audio"])),
-			// A sidecar is text alone, and the only sink that writes it.
+			// Sidecars are text alone. Matroska can carry it alongside media.
 			("--text-name en vtt", Runs),
 			("--text-name en subrip --max-delay 1s", Runs),
 			("--video off vtt", Refused(&["--video"])),
 			("--audio-name stereo subrip", Refused(&["--audio-name"])),
 			("--text-name en fmp4", Refused(&["--text-name"])),
-			("--text-name en mkv", Refused(&["--text-name"])),
+			("--text-name en mkv", Runs),
 			("--text-name en flv", Refused(&["--text-name"])),
 			("--text-name en h264", Refused(&["--text-name"])),
 		],

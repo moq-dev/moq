@@ -472,9 +472,10 @@ impl Invocation {
 						anyhow::bail!("a text sidecar has no video or audio; remove {flag}");
 					}
 				}
+				ExportSink::Mkv(_) => {}
 				sink => anyhow::ensure!(
 					export.select.text_name.is_none() || sink.ignores_shared_selection().is_some(),
-					"--text-name picks what `export vtt` and `export subrip` write; remove it"
+					"--text-name requires `export mkv`, `export vtt` or `export subrip`"
 				),
 			}
 			if let Some(sink) = export.sink.ignores_shared_selection()

@@ -23,7 +23,9 @@ moq ... export subrip > captions.srt
 
 `flv` and the RTMP exports carry on when a source changes its codec configuration, such as its resolution: the old track ends, and the rendition that starts after it follows under a new sequence header. A change of codec, such as H.264 to HEVC, ends the export with an error, unless the RTMP peer can't play the new codec: then only that medium ends. Media that ends with nothing after it leaves the rest playing.
 
-`vtt` and `subrip` write one text rendition (captions, subtitles, or a transcript) as a WebVTT or SubRip sidecar; `subrip` spells out its name because `srt` is the [SRT transport](/bin/srt). `--text-name` picks the rendition, by default the first the catalog lists in a supported format (`vtt`, `ttml`, `utf8`, or `transcript`), and no other export takes it. Cues are written in start order, each once every cue starting before it is final, so a transcript writes only its final segments. A `utf8` cue ends at the next one, or where the publisher says its media ends; one still showing when media is lost, or when the track ends, without such an end is dropped.
+`vtt` and `subrip` write one text rendition (captions, subtitles, or a transcript) as a WebVTT or SubRip sidecar; `subrip` spells out its name because `srt` is the [SRT transport](/bin/srt). `--text-name` picks the rendition, by default the first the catalog lists in a supported format (`vtt`, `ttml`, `utf8`, or `transcript`). Cues are written in start order, each once every cue starting before it is final, so a transcript writes only its final segments. A `utf8` cue ends at the next one, or where the publisher says its media ends; one still showing when media is lost, or when the track ends, without such an end is dropped.
+
+`mkv` includes every supported text rendition by default. Use `--text-name` to select one. With subtitles the output is Matroska. UTF-8 captions use `S_TEXT/UTF8` and the other formats use `S_TEXT/WEBVTT`.
 
 ## Latency
 
