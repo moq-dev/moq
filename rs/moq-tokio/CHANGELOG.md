@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `Client::with_allocator` hands every connection a client dials the allocator its publishers reserve on, as `server::Request::with_allocator` does for an accepted session.
+- `server::Config::udp` serves QUIC on a UDP socket the caller bound.
+- `worker::ExternalWorkers` serves a list of sockets the caller bound and steers, one worker each, from a `worker::External` that pairs them with their connection ID generators. `worker::Workers` and `worker::Group` are generic over the sockets they hold, defaulting to the steered group as before.
+
+### Changed
+
+- A Unix listener passed in `server::Streams::unix` keeps the mode its owner set, instead of getting `0666`.
 
 ## [0.22.7](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.6...moq-tokio-v0.22.7) - 2026-12-26
 

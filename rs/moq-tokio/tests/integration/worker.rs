@@ -882,3 +882,111 @@ async fn each_worker_builds_its_ids_from_the_embedders_generator() {
 		group.shutdown().await;
 	}
 }
+
+/// Sockets the caller bound and steers are served by one worker each, whose generator is
+/// built with its position and no shard, and stay bound until the group is gone.
+#[tokio::test]
+async fn external_sockets_are_served_one_per_worker() {
+	let _ = rind_rustls::default_provider().install_default();
+	let dir = tempfile::tempdir().unwrap();
+	let (cert, key) = certificate(dir.path());
+
+	let mut steered = kuic_sock::shard::bind(
+		"127.0.0.1:0".parse().unwrap(),
+		std::num::NonZeroU16::new(WORKERS).unwrap(),
+	)
+	.unwrap();
+	let addr = steered.addr();
+	let (mut sockets, mut shards) = (Vec::new(), Vec::new());
+	while let Some(member) = steered.member().unwrap() {
+		shards.push(member.shard());
+		sockets.push(member.into_inner());
+	}
+	drop(steered);
+	let built = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+	let record = built.clone();
+	let cids = moq_tokio::quic::Cids::new(move |worker, shard| {
+		record.lock().unwrap().push((worker, shard));
+		let shard = &shards[usize::from(worker)];
+		let mut cids = moq_tokio::quic::RandomConnectionIdGenerator::default();
+		cids.set_shard(shard.index(), shard.count(), shard.handoff());
+		std::sync::Arc::new(cids)
+	});
+
+	let external = worker::External::new(sockets, cids).unwrap();
+	assert_eq!(external.count().get(), WORKERS);
+	let mut server = moq_tokio::server::Config::default();
+	server.listen = listen_config(&cert, &key, 0);
+	server.listen.bind = None;
+	let workers = worker::ExternalWorkers::from_external(server, external, false).unwrap();
+	assert_eq!(workers.local_addr(), addr);
+	let owned = bound(addr);
+	let fingerprints = workers.certificates().fingerprints();
+	let mut group: worker::ExternalGroup = workers.split();
+	for member in group.members() {
+		member.serve(|server| async move {
+			let mut listener = server.listen().await.unwrap();
+			while let Ok(request) = listener.accept().await {
+				tokio::spawn(async move {
+					let _session = request.ok().await.unwrap();
+					std::future::pending::<()>().await;
+				});
+			}
+		});
+	}
+	let expected: Vec<_> = (0..WORKERS).map(|worker| (worker, None)).collect();
+	assert_eq!(*built.lock().unwrap(), expected);
+
+	let mut connect = moq_tokio::connect::Config::default();
+	connect.tls.fingerprint = fingerprints;
+	connect.websocket.enabled = Some(false);
+	let mut sessions = Vec::new();
+	for _ in 0..8 {
+		let client = connect.clone().init(Default::default()).unwrap().with_reconnect(false);
+		let url: url::Url = format!("https://{addr}/").parse().unwrap();
+		let session = kio::clock::timeout(std::time::Duration::from_secs(10), client.connect(url))
+			.await
+			.expect("connect timeout")
+			.expect("connect");
+		sessions.push(session);
+	}
+	group.shutdown().await;
+	assert_eq!(
+		sockets::still_open(&owned),
+		Default::default(),
+		"the port is still bound"
+	);
+}
+
+/// Sockets that could not serve one port, and generators that could not steer to them, are
+/// refused before any worker starts.
+#[tokio::test]
+async fn unservable_external_sockets_are_refused() {
+	let _ = rind_rustls::default_provider().install_default();
+	let socket = || UdpSocket::bind("127.0.0.1:0").unwrap();
+	let recorder = crate::cids::Recorder::default();
+	let refused = |sockets, cids| {
+		let err = worker::External::new(sockets, cids).expect_err("refused");
+		assert!(matches!(err, moq_tokio::Error::ExternalSockets(_)), "{err}");
+	};
+	refused(Vec::new(), recorder.cids());
+	refused(vec![socket(), socket()], recorder.cids());
+
+	let shared: std::sync::Arc<dyn moq_tokio::quic::CidGenerator> =
+		std::sync::Arc::new(moq_tokio::quic::RandomConnectionIdGenerator::default());
+	let lone = socket();
+	let twice = vec![lone.try_clone().unwrap(), lone.try_clone().unwrap()];
+	refused(twice, shared.clone().into());
+	let external = worker::External::new(vec![lone], shared.into()).expect("one socket needs no more");
+
+	// The sockets come with their generators, and a lone socket is no group's.
+	let mut server = moq_tokio::server::Config::default();
+	server.listen.tls.generate = vec!["localhost".into()];
+	server.listen.cids = Some(recorder.cids());
+	worker::ExternalWorkers::from_external(server, external, false).expect_err("two sources of generators");
+	let mut server = moq_tokio::server::Config::default();
+	server.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	server.listen.tls.generate = vec!["localhost".into()];
+	server.udp = Some(socket());
+	Workers::bind(server, config(1)).expect_err("a group serves no lone socket");
+}

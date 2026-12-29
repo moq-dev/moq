@@ -274,6 +274,10 @@ pub enum Error {
 		addr: std::net::SocketAddr,
 	},
 
+	/// The sockets a caller bound for a worker group cannot serve one. The string says why.
+	#[error("cannot serve QUIC workers on the supplied sockets: {0}")]
+	ExternalSockets(String),
+
 	/// The worker group's listen address did not resolve.
 	///
 	/// Resolved once for the whole group, so a DNS answer that rotates between

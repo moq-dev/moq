@@ -105,6 +105,12 @@ impl Cids {
 		}
 		Ok((self.build)(worker, shard))
 	}
+
+	/// Whether every endpoint gets the same generator.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn shared(&self) -> bool {
+		self.shared
+	}
 }
 
 /// Every endpoint shares the one generator. This is valid for a single socket, where no shard

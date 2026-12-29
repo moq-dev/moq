@@ -60,7 +60,7 @@ async fn reset_ownership_follows_the_handoff() {
 		window: crate::DEFAULT_DRAIN_TIMEOUT,
 	};
 
-	let (old, old_cids, old_group) = start(Sockets::open(&config).await.unwrap());
+	let (old, old_cids, old_group) = start(Sockets::open(&config, Default::default()).await.unwrap());
 	old.steer_here().unwrap();
 	let old_id = old_cids.generate_cid();
 	let mut stale = old_id;
@@ -70,7 +70,7 @@ async fn reset_ownership_follows_the_handoff() {
 	let (new, new_cids, _new_group) = tokio::select! {
 		result = old.run(events(handed, None)) => panic!("handoff stopped: {result:?}"),
 		new = async {
-			let (mut new, new_cids, group) = start(Sockets::open(&config).await.unwrap());
+			let (mut new, new_cids, group) = start(Sockets::open(&config, Default::default()).await.unwrap());
 			let new_id = new_cids.generate_cid();
 			assert!(!old_cids.validate(new_id));
 			assert!(!new_cids.validate(old_id));
@@ -131,7 +131,12 @@ async fn a_successor_that_hangs_does_not_hold_up_the_drain() {
 		socket: Some(dir.path().join("handoff.sock")),
 		..Default::default()
 	};
-	let old = Sockets::open(&config).await.unwrap().finish().unwrap().unwrap();
+	let old = Sockets::open(&config, Default::default())
+		.await
+		.unwrap()
+		.finish()
+		.unwrap()
+		.unwrap();
 	let window = Duration::from_secs(10);
 	let (handed, mut took) = tokio::sync::watch::channel(false);
 	let (drain, mut shutdown) = Observer::new(window);
@@ -147,7 +152,7 @@ async fn a_successor_that_hangs_does_not_hold_up_the_drain() {
 	tokio::select! {
 		result = old.run(events) => panic!("handoff stopped: {result:?}"),
 		() = async {
-			let hung = Sockets::open(&config).await.unwrap();
+			let hung = Sockets::open(&config, Default::default()).await.unwrap();
 			let left = kio::clock::Instant::now();
 			// SAFETY: raise has no memory-safety preconditions.
 			assert_eq!(unsafe { libc::raise(libc::SIGUSR2) }, 0);
@@ -203,7 +208,7 @@ async fn replace(new: &Cluster) -> (Old, Handoff) {
 		imp::send(&stream, &[LINK], &[theirs.as_fd()]).await.unwrap();
 		Old { stream, link: ours }
 	};
-	let (old, sockets) = tokio::join!(offer, Sockets::open(&config));
+	let (old, sockets) = tokio::join!(offer, Sockets::open(&config, Default::default()));
 	// The real old relay hands its control socket on; this one leaves the new one to bind it.
 	drop(listener);
 	let mut handoff = sockets.unwrap().finish().unwrap().unwrap();
@@ -280,4 +285,25 @@ async fn a_link_without_routes_does_not_hold_up_the_drain() {
 	took.await;
 	assert_eq!(started.elapsed(), window, "waited though this relay is stopping");
 	assert!(old.told());
+}
+
+/// The Unix listener opens to every user, as one bound without handoff does, while the
+/// handoff socket keeps the mode the umask gave it.
+#[tokio::test]
+async fn a_fresh_unix_listener_is_open_to_every_user() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let control = dir.path().join("handoff.sock");
+	let config = Config {
+		socket: Some(control.clone()),
+		..Default::default()
+	};
+	let mut sockets = Sockets::open(&config, Default::default()).await.unwrap();
+	let path = dir.path().join("relay.sock");
+	let _listener = sockets.unix(Role::Unix, &path).unwrap().unwrap();
+	let _handoff = sockets.finish().unwrap().unwrap();
+	let mode = |path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+	assert_eq!(mode(path), 0o666);
+	assert_ne!(mode(control), 0o666);
 }

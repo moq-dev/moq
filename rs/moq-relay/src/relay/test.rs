@@ -174,7 +174,7 @@ async fn taking_the_sockets_does_not_drain_before_streams_stop() {
 		socket: Some(dir.path().join("handoff.sock")),
 		..Default::default()
 	};
-	let mut old = Sockets::open(&config).await.unwrap();
+	let mut old = Sockets::open(&config, Default::default()).await.unwrap();
 	let addr = "127.0.0.1:0".parse().unwrap();
 	let mut server = moq_tokio::server::Config::default();
 	server.listen.tcp.bind = Some(addr);
@@ -195,7 +195,7 @@ async fn taking_the_sockets_does_not_drain_before_streams_stop() {
 	tokio::select! {
 		result = old.run(events) => panic!("handoff stopped: {result:?}"),
 		() = async {
-			let mut new = Sockets::open(&config).await.unwrap();
+			let mut new = Sockets::open(&config, Default::default()).await.unwrap();
 			let inherited = new.tcp(Role::Tcp, addr).unwrap().unwrap();
 			assert_eq!(listener.tcp_local_addr().unwrap(), inherited.local_addr().unwrap());
 			let mut new = new.finish().unwrap().unwrap();

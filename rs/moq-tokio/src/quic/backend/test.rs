@@ -69,7 +69,7 @@ fn sim_server_with(
 		},
 		quic: crate::quic::Config::default().resolve(),
 		alpns: moq_net::Versions::default().alpns(),
-		member: None,
+		socket: None,
 		tls,
 		demux: Default::default(),
 		sim: Some(network.host(addr.ip())),
@@ -782,7 +782,7 @@ async fn one_port_serves_quic_and_webrtc() {
 		relay: Default::default(),
 		quic: quic.resolve(),
 		alpns: moq_net::Versions::default().alpns(),
-		member: None,
+		socket: None,
 		tls,
 		demux,
 		#[cfg(feature = "_test")]
@@ -872,7 +872,7 @@ async fn pinned_connection(bind: &str, host_name: Option<&str>) {
 		},
 		quic: quic.resolve(),
 		alpns: moq_net::Versions::default().alpns(),
-		member: None,
+		socket: None,
 		tls,
 		demux: Default::default(),
 		#[cfg(feature = "_test")]
@@ -998,7 +998,7 @@ async fn live(quic: crate::quic::Config) -> Live {
 		relay: Default::default(),
 		quic: quic.resolve(),
 		alpns: moq_net::Versions::default().alpns(),
-		member: None,
+		socket: None,
 		tls,
 		demux: Default::default(),
 		#[cfg(feature = "_test")]

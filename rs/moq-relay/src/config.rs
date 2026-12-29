@@ -505,6 +505,10 @@ impl Config {
 	pub(crate) fn resolve(mut self, hooks: Hooks) -> anyhow::Result<Resolved> {
 		let deprecated = self.deprecated();
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
+		// First, since the sockets settle `runtime.workers`, which the checks below read.
+		hooks
+			.sockets
+			.settle(&self.handoff, &mut self.runtime, hooks.listen_cids.is_some())?;
 		if hooks.listen_cids.is_some() && self.listen.routing.lb.id.is_some() {
 			anyhow::bail!(
 				"with_listen_cids cannot be combined with listen.lb.id, which encodes its own connection IDs"
@@ -527,7 +531,7 @@ impl Config {
 		// is checked by `Cluster::new`, which embedders call directly.
 		self.quic.validate().context("invalid [quic]")?;
 		self.settle_workers();
-		self.check_runtime()?;
+		self.check_runtime(hooks.sockets.has_workers())?;
 		self.check_dial_bind()?;
 		self.check_handoff()?;
 		#[cfg(all(feature = "web", feature = "metrics"))]
@@ -601,6 +605,7 @@ impl Config {
 			cluster_provider: hooks.cluster_provider,
 			listen_cids: hooks.listen_cids,
 			cluster_cids: hooks.cluster_cids,
+			sockets: hooks.sockets,
 			stats: hooks.stats,
 			#[cfg(feature = "web")]
 			https_hooks,
@@ -650,7 +655,8 @@ impl Config {
 	}
 
 	/// Refuse worker options that need a worker group, or a build, this relay lacks.
-	fn check_runtime(&self) -> anyhow::Result<()> {
+	/// `supplied` says that an embedder bound the workers' sockets.
+	fn check_runtime(&self, supplied: bool) -> anyhow::Result<()> {
 		let workers = self.runtime.workers().is_some();
 		anyhow::ensure!(
 			!self.runtime.pin.unwrap_or_default() || workers,
@@ -662,9 +668,10 @@ impl Config {
 			"runtime.io_uring requires QUIC workers (runtime.workers)"
 		);
 		// The io_uring workers never default a bind: unset means stream-only when a
-		// tcp/unix listener is configured, which they cannot serve.
+		// tcp/unix listener is configured, which they cannot serve. Supplied sockets
+		// already have an address.
 		anyhow::ensure!(
-			!io_uring || self.listen.config.bind.is_some(),
+			!io_uring || supplied || self.listen.config.bind.is_some(),
 			"runtime.io_uring requires listen.bind"
 		);
 		#[cfg(not(feature = "uring"))]
@@ -781,6 +788,8 @@ pub(crate) struct Resolved {
 	pub listen_cids: Option<moq_tokio::quic::Cids>,
 	/// Cluster listener CID generators supplied through the builder.
 	pub cluster_cids: Option<moq_tokio::quic::Cids>,
+	/// The listening sockets the embedder bound.
+	pub sockets: crate::handoff::Supplied,
 	pub stats: stats::Hooks,
 	#[cfg(feature = "web")]
 	pub https_hooks: web::Hooks,

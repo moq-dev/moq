@@ -22,7 +22,57 @@
 // to bind with.
 mod group;
 
+#[cfg(target_os = "linux")]
+mod external;
+#[cfg(target_os = "linux")]
+pub use external::External;
 pub use group::{Group, Member, Spawner, Workers};
+
+/// [`Workers`] on sockets the caller bound. Linux only.
+#[cfg(target_os = "linux")]
+pub type ExternalWorkers = Workers<External>;
+
+/// The [`Group`] serving [`ExternalWorkers`]. Linux only.
+#[cfg(target_os = "linux")]
+pub type ExternalGroup = Group<External>;
+
+/// The bound socket one QUIC listener serves in place of binding its own.
+#[derive(Debug)]
+pub(crate) enum Socket {
+	/// A member of a complete steered group.
+	Member(kuic_sock::shard::Socket),
+	/// A socket the caller bound, whose steering, if any, only the caller knows.
+	External {
+		/// The worker serving it, zero for a lone listener.
+		worker: u16,
+		socket: std::net::UdpSocket,
+	},
+}
+
+impl Socket {
+	/// The worker that serves it, from zero.
+	pub(crate) fn worker(&self) -> u16 {
+		match self {
+			Self::Member(member) => member.worker(),
+			Self::External { worker, .. } => *worker,
+		}
+	}
+
+	/// Its slot in a steered group, if it is in one.
+	pub(crate) fn shard(&self) -> Option<kuic_sock::shard::Shard> {
+		match self {
+			Self::Member(member) => Some(member.shard()),
+			Self::External { .. } => None,
+		}
+	}
+
+	pub(crate) fn into_inner(self) -> std::net::UdpSocket {
+		match self {
+			Self::Member(member) => member.into_inner(),
+			Self::External { socket, .. } => socket,
+		}
+	}
+}
 
 /// How many QUIC workers to run, and whether to pin them.
 #[derive(Clone, Copy, Debug)]

@@ -264,12 +264,6 @@ pub struct Resolved {
 	pub reset_secret: Option<std::path::PathBuf>,
 }
 
-/// One server's socket in a complete `SO_REUSEPORT` group.
-///
-/// Crate-private on purpose: [`crate::worker::Workers`] is the only thing that
-/// forms a group here, and callers do not need its raw serving handles.
-pub(crate) use kuic_sock::shard::Socket;
-
 /// The released `--server-*` flags from before the accept side was named `listen`.
 ///
 /// They carry their original env vars, which is why these are separate args rather

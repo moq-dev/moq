@@ -325,3 +325,83 @@ fn cluster_cid_hooks_are_carried_separately() {
 	assert!(resolved.cluster_cids.is_some());
 	assert!(resolved.config.cluster.listen.bind.is_some());
 }
+
+fn udp() -> std::net::UdpSocket {
+	std::net::UdpSocket::bind("127.0.0.1:0").unwrap()
+}
+
+/// A lone socket is served from the shared runtime, and refused where workers were asked for.
+#[test]
+fn a_quic_socket_settles_on_the_shared_runtime() {
+	use crate::runtime::Workers;
+
+	let mut config = quic();
+	config.runtime.workers = Workers::Auto;
+	let resolved = Relay::builder(config.clone())
+		.with_quic_socket(udp())
+		.resolve()
+		.unwrap();
+	assert_eq!(resolved.config.runtime.workers, Workers::Shared);
+
+	let mut counted = config.clone();
+	counted.runtime.workers = Workers::Count(std::num::NonZeroU16::MIN);
+	refused(
+		Relay::builder(counted).with_quic_socket(udp()),
+		&["with_quic_socket", "runtime.workers"],
+	);
+	config.runtime.io_uring = Some(true);
+	refused(
+		Relay::builder(config).with_quic_socket(udp()),
+		&["with_quic_socket", "runtime.io_uring"],
+	);
+}
+
+/// Any supplied socket conflicts with taking them all from a predecessor.
+#[test]
+fn supplied_sockets_are_refused_beside_handoff() {
+	let mut config = quic();
+	config.runtime.workers = crate::runtime::Workers::Auto;
+	config.handoff.socket = Some("/nonexistent/handoff.sock".into());
+	refused(
+		Relay::builder(config.clone()).with_quic_socket(udp()),
+		&["handoff.socket", "with_quic_socket"],
+	);
+	#[cfg(target_os = "linux")]
+	refused(
+		Relay::builder(config).with_quic_worker_sockets(vec![udp()]),
+		&["handoff.socket", "with_quic_worker_sockets"],
+	);
+}
+
+/// A list of sockets sets the worker count, or has to match the one configured.
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_sockets_set_the_worker_count() {
+	use crate::runtime::Workers;
+
+	let cids = || moq_tokio::quic::Cids::new(|_, _| Arc::new(moq_tokio::quic::RandomConnectionIdGenerator::default()));
+	let count = |count| Workers::Count(std::num::NonZeroU16::new(count).unwrap());
+	let relay = |workers, sockets| {
+		let mut config = quic();
+		config.runtime.workers = workers;
+		Relay::builder(config).with_quic_worker_sockets((0..sockets).map(|_| udp()).collect())
+	};
+
+	for workers in [Workers::Shared, Workers::Auto, count(2)] {
+		let resolved = relay(workers, 2).with_listen_cids(cids()).resolve().unwrap();
+		assert_eq!(resolved.config.runtime.workers, count(2));
+	}
+	refused(
+		relay(count(3), 2).with_listen_cids(cids()),
+		&["runtime.workers", "3 workers", "2 sockets"],
+	);
+	refused(
+		relay(Workers::Auto, 0).with_listen_cids(cids()),
+		&["at least one socket"],
+	);
+	refused(relay(Workers::Auto, 2), &["with_listen_cids"]);
+	refused(
+		relay(Workers::Auto, 2).with_listen_cids(cids()).with_quic_socket(udp()),
+		&["with_quic_socket", "with_quic_worker_sockets"],
+	);
+}

@@ -31,6 +31,7 @@ use crate::{
 	auth,
 	cluster::{self, Scoped},
 	connection::Session,
+	handoff::Held,
 	shutdown,
 };
 
@@ -141,15 +142,16 @@ pub struct Workers {
 	failures: tokio::sync::mpsc::UnboundedReceiver<anyhow::Error>,
 	failures_tx: tokio::sync::mpsc::UnboundedSender<anyhow::Error>,
 
-	/// The reuseport group the workers bound into. Held for the group's
-	/// lifetime, because it is what holds the listen port against a second
-	/// group.
-	_group: kuic_sock::shard::Bound,
+	/// The sockets the workers serve. Held for the group's lifetime, so no member leaves
+	/// the kernel's group while its siblings serve, and a steered group keeps the
+	/// listen port from a second one.
+	_sockets: Held,
 }
 
 impl Workers {
 	/// Bind one socket per worker on the address `listen` describes, or serve the
-	/// group a handoff carries from the relay this one replaces.
+	/// sockets an embedder bound, or the group a handoff carries from the relay this
+	/// one replaces.
 	///
 	/// Shares one served identity with every member; stream listeners are served separately.
 	pub(crate) fn bind(
@@ -197,36 +199,50 @@ impl Workers {
 		// Named rather than defaulted: an unset `bind` means stream-only when
 		// a tcp/unix listener is configured, and defaulting to the usual
 		// address here would open a QUIC listener nobody asked for.
-		let requested: SocketAddr = {
+		let requested = || -> anyhow::Result<SocketAddr> {
 			use std::net::ToSocketAddrs;
 			let bind = bind.as_ref().context("io_uring workers need an explicit listen.bind")?;
 			let bind = bind.to_string();
 			bind.to_socket_addrs()
 				.with_context(|| format!("failed to resolve {bind}"))?
 				.next()
-				.with_context(|| format!("{bind} resolved to no address"))?
+				.with_context(|| format!("{bind} resolved to no address"))
 		};
 
-		// The group owns the reuseport invariants: it locks the port against a
-		// concurrently-constructing same-UID group (the bind probe covers one
-		// that already holds it), refuses a size the steering filter could not
-		// address, and binds members in the order the kernel numbers them by.
-		let mut group = match sockets.group(requested, config.count)? {
-			Some(group) => group,
-			None => kuic_sock::shard::bind(requested, config.count)
-				.with_context(|| format!("failed to bind the reuseport group on {requested}"))?,
+		// Supplied sockets are steered by whoever bound them, and already have an address.
+		let mut bound: Vec<moq_uring::udp::Bound> = Vec::new();
+		let (held, addr) = match sockets.external(cids.clone())? {
+			Some(external) => {
+				let members = external.members().context("failed to clone a supplied socket")?;
+				bound.extend(members.into_iter().map(Into::into));
+				let addr = external.local_addr();
+				(Held::Supplied(external), addr)
+			}
+			None => {
+				let requested = requested()?;
+				// The group owns the reuseport invariants: it locks the port against a
+				// concurrently-constructing same-UID group (the bind probe covers one
+				// that already holds it), refuses a size the steering filter could not
+				// address, and binds members in the order the kernel numbers them by.
+				let mut group = match sockets.group(requested, config.count)? {
+					Some(group) => group,
+					None => kuic_sock::shard::bind(requested, config.count)
+						.with_context(|| format!("failed to bind the reuseport group on {requested}"))?,
+				};
+				while let Some(member) = group.member().context("failed to clone a reuseport member")? {
+					bound.push(member.into());
+				}
+				// The requested address, with an ephemeral port resolved.
+				let addr = group.addr();
+				(Held::Steered(group), addr)
+			}
 		};
-		let count = group.count();
-		let mut members = Vec::with_capacity(count as usize);
-		while let Some(member) = group.member().context("failed to clone a reuseport member")? {
-			let index = member.worker();
-			let socket = moq_uring::udp::Bound::from(member);
+		let mut members = Vec::with_capacity(bound.len());
+		for (index, socket) in (0..).zip(bound) {
 			let port = moq_uring::quic::demux::Port::new(&server.demux, &socket)
-				.context("failed to share a reuseport member's port")?;
+				.context("failed to share a worker socket's port")?;
 			members.push(Member { index, socket, port });
 		}
-		// The requested address, with an ephemeral port resolved.
-		let addr = group.addr();
 
 		// Every configured version's ALPN, as the tokio listener advertises.
 		// `h3` rides along for browsers, which negotiate the moq version as a
@@ -273,10 +289,10 @@ impl Workers {
 			.map(|secret| *secret.as_bytes());
 
 		let (failures_tx, failures) = tokio::sync::mpsc::unbounded_channel();
-		tracing::info!(workers = count, %addr, "bound io_uring QUIC workers");
+		tracing::info!(workers = members.len(), %addr, "bound io_uring QUIC workers");
 
 		Ok(Self {
-			metrics: (0..count).map(|_| moq_uring::metrics::Metrics::default()).collect(),
+			metrics: members.iter().map(|_| moq_uring::metrics::Metrics::default()).collect(),
 			members,
 			addr,
 			server,
@@ -294,7 +310,7 @@ impl Workers {
 			starts: Vec::new(),
 			failures,
 			failures_tx,
-			_group: group,
+			_sockets: held,
 		})
 	}
 

@@ -4,7 +4,11 @@ use moq_tokio::tls;
 
 #[cfg(feature = "web")]
 use crate::web;
-use crate::{Config, Relay, stats};
+use crate::{
+	Config, Relay,
+	handoff::{Role, Supplied},
+	stats,
+};
 
 /// Assembles a [`Relay`] from its [`Config`] and what only a program can hand it.
 ///
@@ -46,6 +50,8 @@ pub(crate) struct Hooks {
 	pub listen_cids: Option<moq_tokio::quic::Cids>,
 	/// Custom connection ID generators for the cluster listener.
 	pub cluster_cids: Option<moq_tokio::quic::Cids>,
+	/// Listening sockets bound outside the relay.
+	pub sockets: Supplied,
 }
 
 /// What the public listener's TLS policy adds to the `listen.tls` flags.
@@ -313,6 +319,84 @@ impl Builder {
 	/// Supply connection ID generators for each cluster-listen QUIC endpoint.
 	pub fn with_cluster_cids(mut self, cids: impl Into<moq_tokio::quic::Cids>) -> Self {
 		self.hooks.cluster_cids = Some(cids.into());
+		self
+	}
+
+	/// Serve QUIC on this bound socket in place of binding `listen.bind`, whose address then
+	/// only says that QUIC is served.
+	///
+	/// Served from the shared runtime, which `runtime.workers = "auto"` then means. Refused on
+	/// a stream-only relay, and beside a worker count or `runtime.io_uring`, whose workers
+	/// each need a socket of their own (`with_quic_worker_sockets`, on Linux).
+	///
+	/// This and every other supplied socket is refused beside `handoff.socket`, and when its
+	/// listener is not enabled. Bind them with [`moq_tokio::bind`] for the options the
+	/// relay's own sockets get.
+	pub fn with_quic_socket(mut self, socket: std::net::UdpSocket) -> Self {
+		self.hooks.sockets.with_udp(Role::Quic, socket);
+		self
+	}
+
+	/// Serve QUIC from one worker per bound socket, all on one address, in place of binding
+	/// a steered reuseport group on `listen.bind`. Linux only.
+	///
+	/// The sockets set the worker count: leave `runtime.workers` as `auto` or `shared`, or
+	/// give it the same count. Set `runtime.io_uring` to run the workers on io_uring.
+	///
+	/// Whoever bound the sockets steers them, and has to deliver each connection's packets
+	/// to the worker that issued its connection ID. So this requires
+	/// [`with_listen_cids`](Self::with_listen_cids), built with [`moq_tokio::quic::Cids::new`]:
+	/// each worker's generator is built from the position of its socket here, and no shard.
+	/// The steering can tell QUIC by its fixed bit, which peers are never invited to clear.
+	#[cfg(target_os = "linux")]
+	pub fn with_quic_worker_sockets(mut self, sockets: Vec<std::net::UdpSocket>) -> Self {
+		self.hooks.sockets.with_workers(sockets);
+		self
+	}
+
+	/// Serve cluster peers on this bound socket in place of binding `cluster.listen.bind`,
+	/// which must be set to enable the listener.
+	pub fn with_cluster_socket(mut self, socket: std::net::UdpSocket) -> Self {
+		self.hooks.sockets.with_udp(Role::Cluster, socket);
+		self
+	}
+
+	/// Serve this listening socket in place of binding `listen.tcp.bind`, which must be set
+	/// to enable the listener.
+	pub fn with_tcp_socket(mut self, listener: std::net::TcpListener) -> Self {
+		self.hooks.sockets.with_tcp(Role::Tcp, listener);
+		self
+	}
+
+	/// Serve this listening socket in place of binding `listen.unix.bind`, which must be set
+	/// to enable the listener. The relay neither changes its mode nor unlinks its path.
+	#[cfg(unix)]
+	pub fn with_unix_socket(mut self, listener: std::os::unix::net::UnixListener) -> Self {
+		self.hooks.sockets.with_unix(Role::Unix, listener);
+		self
+	}
+
+	/// Serve this listening socket in place of binding `web.http.listen`, which must be set
+	/// to enable the listener.
+	#[cfg(feature = "web")]
+	pub fn with_http_socket(mut self, listener: std::net::TcpListener) -> Self {
+		self.hooks.sockets.with_tcp(Role::WebHttp, listener);
+		self
+	}
+
+	/// Serve this listening socket in place of binding `web.https.listen`, which must be set
+	/// to enable the listener.
+	#[cfg(feature = "web")]
+	pub fn with_https_socket(mut self, listener: std::net::TcpListener) -> Self {
+		self.hooks.sockets.with_tcp(Role::WebHttps, listener);
+		self
+	}
+
+	/// Serve this listening socket in place of binding `internal.listen`, which must be set
+	/// to enable the listener.
+	#[cfg(feature = "web")]
+	pub fn with_internal_socket(mut self, listener: std::net::TcpListener) -> Self {
+		self.hooks.sockets.with_tcp(Role::Internal, listener);
 		self
 	}
 

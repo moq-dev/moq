@@ -117,7 +117,7 @@ pub struct Relay {
 	/// The thread-per-core QUIC workers, already bound and waiting to be split
 	/// and run. `None` on the shared runtime, where `server` carries the QUIC
 	/// listener instead.
-	workers: Option<moq_tokio::worker::Workers>,
+	workers: Option<crate::handoff::Workers>,
 	/// The io_uring QUIC workers, already bound and waiting for
 	/// [`serve`](crate::uring::Spawned::serve). `None` unless `runtime.io_uring`
 	/// is set, in which case they own the QUIC listen address instead of `workers`.
@@ -169,6 +169,7 @@ impl Relay {
 			cluster_provider,
 			listen_cids,
 			cluster_cids,
+			sockets,
 			stats: stats_hooks,
 			#[cfg(feature = "web")]
 			https_hooks,
@@ -207,9 +208,10 @@ impl Relay {
 		#[cfg(feature = "web")]
 		let handshake_timeout = config.listen.config.resolved_timeout()?;
 
-		// Before anything binds: a relay already serving hands over its sockets, which
-		// every listener below takes in place of binding its own.
-		let mut sockets = crate::handoff::Sockets::open(&config.handoff).await?;
+		// Before anything binds: a relay already serving hands over its sockets, or the
+		// embedder supplied some, which every listener below takes in place of binding its own.
+		let supplied_workers = sockets.has_workers();
+		let mut sockets = crate::handoff::Sockets::open(&config.handoff, sockets).await?;
 
 		// Bind the QUIC workers first: they own the listen address when configured,
 		// so the server below must not also try to bind it.
@@ -267,6 +269,9 @@ impl Relay {
 				server.link = link;
 				let workers = sockets.workers(server, worker);
 				Some(workers.with_context(|| {
+					if supplied_workers {
+						return "failed to start the QUIC workers on the supplied sockets".to_string();
+					}
 					format!(
 						"failed to start the QUIC workers at {} (set runtime.workers = \"shared\" if reuseport steering is unavailable)",
 						config
@@ -319,6 +324,9 @@ impl Relay {
 		if let Some(path) = &listen.unix.bind {
 			server_config.streams.unix = sockets.unix(crate::handoff::Role::Unix, path)?;
 		}
+		if !quic_owned_elsewhere && listen.serves_quic() {
+			server_config.udp = sockets.udp(crate::handoff::Role::Quic)?;
+		}
 		server_config.listen = listen;
 		server_config.routing = config.listen.routing.clone();
 		server_config.relay = relay;
@@ -348,6 +356,7 @@ impl Relay {
 				peers.quic = config.quic.clone();
 				peers.admission = peer_shutdown.admission.clone();
 				peers.link = link;
+				peers.udp = sockets.udp(crate::handoff::Role::Cluster)?;
 				let peers = tls.load().map_err(moq_tokio::Error::from).and_then(|tls| {
 					peers.tls = Some(tls);
 					peers.init()
@@ -1133,7 +1142,7 @@ struct Teardown<C> {
 	closing: C,
 	server: moq_tokio::Listener,
 	peers: Option<moq_tokio::Listener>,
-	workers: Option<moq_tokio::worker::Group>,
+	workers: Option<crate::handoff::WorkerGroup>,
 	#[cfg(uring)]
 	uring: Option<crate::uring::Spawned>,
 }

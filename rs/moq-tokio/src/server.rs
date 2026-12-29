@@ -181,16 +181,16 @@ pub(crate) enum Parts {
 	/// The stream (`tcp`/`unix`) listeners only.
 	Streams,
 
-	/// The QUIC listener only, as one member of a `SO_REUSEPORT` group. Folding
-	/// the member in here is what stops a group member and a stream-only server
-	/// from being asked for at once.
-	Member(crate::listen::Socket),
+	/// The QUIC listener only, on one worker's socket. Folding the socket in
+	/// here is what stops a worker and a stream-only server from being asked for
+	/// at once.
+	Worker(crate::worker::Socket),
 }
 
 impl Parts {
 	/// Whether a QUIC backend should be built.
 	fn quic(&self) -> bool {
-		matches!(self, Self::All | Self::Member(_))
+		matches!(self, Self::All | Self::Worker(_))
 	}
 
 	/// Whether the `tcp`/`unix` listeners should be opened.
@@ -198,11 +198,11 @@ impl Parts {
 		matches!(self, Self::All | Self::Streams)
 	}
 
-	/// This server's socket in a complete group, when it is a member of one.
+	/// This server's worker socket, when it serves one.
 	/// Consuming, because only one backend may own the serving handle.
-	fn member(self) -> Option<crate::listen::Socket> {
+	fn worker(self) -> Option<crate::worker::Socket> {
 		match self {
-			Self::Member(member) => Some(member),
+			Self::Worker(socket) => Some(socket),
 			_ => None,
 		}
 	}
@@ -276,6 +276,15 @@ pub struct Config {
 	/// [`srt`](crate::quic::demux::Demux::srt) feed once the port is bound, or read its counters.
 	pub demux: crate::quic::demux::Demux,
 
+	/// The UDP socket the caller already holds, served for QUIC in place of binding
+	/// [`listen.bind`](crate::listen::Config::bind), which then only says that QUIC is
+	/// served. Refused without a QUIC listener, and by a
+	/// [worker group](crate::worker::Workers), which serves a socket per worker.
+	///
+	/// Bind it with [`bind::udp`](crate::bind::udp) for the buffers and dual-stack
+	/// options a listener of ours gets.
+	pub udp: Option<net::UdpSocket>,
+
 	/// Stream listeners the caller already holds, served in place of binding the
 	/// configured addresses.
 	pub streams: Streams,
@@ -318,7 +327,7 @@ pub struct PreHandshake {
 /// Each still needs its listener configured (`listen.tcp.bind`,
 /// `listen.unix.bind`), which says how to serve it; the socket replaces only the
 /// bind. A Unix socket's path belongs to whoever bound it, so a listener served
-/// from one never unlinks it.
+/// from one never changes its mode or unlinks it.
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct Streams {
@@ -394,6 +403,7 @@ impl Config {
 			stats: self.stats.clone(),
 			admission: self.admission.clone(),
 			demux: self.demux.clone(),
+			udp: None,
 			streams: Streams::default(),
 			#[cfg(feature = "_test")]
 			sim: self.sim.clone(),
@@ -513,6 +523,7 @@ impl Server {
 			subscriber,
 			stats,
 			demux,
+			udp,
 			streams: prebound,
 			#[cfg(feature = "_test")]
 			sim,
@@ -536,9 +547,18 @@ impl Server {
 			..resolved
 		};
 
-		// The member is a serving handle released by a complete reuseport group,
-		// so the backend may take it only once.
-		let member = parts.member();
+		if udp.is_some() && !build_quic {
+			return Err(Error::NoBackend("server::Config::udp needs a QUIC listener (--listen)"));
+		}
+		#[cfg(feature = "_test")]
+		if udp.is_some() && sim.is_some() {
+			return Err(Error::NoBackend("server::Config::udp cannot serve a simulated host"));
+		}
+		// A worker's socket is a serving handle its group released, so the backend
+		// may take it only once. A group never passes `udp` along.
+		let socket = parts
+			.worker()
+			.or_else(|| udp.map(|socket| crate::worker::Socket::External { worker: 0, socket }));
 
 		let quic = build_quic
 			.then(|| {
@@ -550,7 +570,7 @@ impl Server {
 					// Every qmux session this server accepts starts at the same windows.
 					quic: resolved.clone(),
 					alpns: protocols.alpns(),
-					member,
+					socket,
 					tls: tls.clone().expect("QUIC needs TLS"),
 					demux: demux.clone(),
 					#[cfg(feature = "_test")]
@@ -1257,16 +1277,20 @@ impl StreamListeners {
 				#[cfg(unix)]
 				StreamBind::Unix(path, prebound) => {
 					let listener = match prebound {
+						// Whoever bound it decides who may connect, and may be another user.
 						Some(listener) => crate::unix::Listener::from_std(listener, &path)?,
-						None => crate::unix::Listener::bind(&path).await?,
+						None => {
+							let listener = crate::unix::Listener::bind(&path).await?;
+							// Loose socket perms let workers run as a different user. The parent
+							// directory or uid/gid/pid allowlist is the access gate.
+							listener.set_mode(0o666)?;
+							listener
+						}
 					};
 					let listener = listener
 						.with_protocols(alpns)
 						.with_quic(&self.quic)
 						.with_accept_health(health);
-					// Loose socket perms let workers run as a different user. The parent
-					// directory or uid/gid/pid allowlist is the access gate.
-					listener.set_mode(0o666)?;
 					tracing::info!(path = %path.display(), allow = ?self.unix_allow, "listening (unix)");
 					pending.push(BoundListener::Unix(Box::new(listener)));
 				}
@@ -2098,6 +2122,43 @@ mod tests {
 			std::num::NonZeroU64::new(moq_net::transport::MIN_RECEIVE_WINDOW * 2)
 		);
 		assert_eq!(window.stream, 256 * 1024);
+	}
+
+	/// A UDP socket the caller holds is served in place of the default bind, by the
+	/// generator built for a lone endpoint, and refused where no QUIC listener takes it.
+	#[tokio::test]
+	async fn a_held_udp_socket_is_served() {
+		kio::clock::host_time(); // real sockets
+		crate::crypto::install_default();
+		let socket = net::UdpSocket::bind("127.0.0.1:0").unwrap();
+		let addr = socket.local_addr().unwrap();
+		let held = || {
+			let mut config = Config::default();
+			config.listen.tls.generate = vec!["localhost".into()];
+			config.udp = Some(socket.try_clone().unwrap());
+			config
+		};
+
+		let mut config = held();
+		config.listen.cids = Some(crate::quic::Cids::new(|worker, shard| {
+			assert_eq!((worker, shard), (0, None));
+			std::sync::Arc::new(crate::quic::RandomConnectionIdGenerator::default())
+		}));
+		let mut listener = config.init().expect("server init").listen().await.expect("listen");
+		assert_eq!(listener.local_addr(), Some(addr), "served the held socket");
+		let mut connect = crate::connect::Config::default();
+		connect.tls.insecure = Some(true);
+		let client = connect.init(Default::default()).expect("client init");
+		let _session = client.connect(format!("https://{addr}/").parse::<Url>().unwrap());
+		kio::clock::timeout(std::time::Duration::from_secs(10), listener.accept())
+			.await
+			.expect("the session never arrived")
+			.expect("accept");
+
+		let mut stream_only = held();
+		stream_only.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		assert!(matches!(stream_only.init(), Err(Error::NoBackend(_))));
+		assert!(matches!(held().init_streams(), Err(Error::NoBackend(_))));
 	}
 
 	/// Stream sockets the caller holds, as a process holds the ones it took over from its

@@ -73,6 +73,7 @@ mod stalled_reader;
 mod startup;
 #[cfg(feature = "_test")]
 mod stats_cache;
+mod supplied_sockets;
 mod tenant_matrix;
 // Rotations are awaited through the OS file watcher, whose timing only Linux keeps short.
 #[cfg(target_os = "linux")]

@@ -1104,7 +1104,8 @@ pub(crate) struct Options {
 	pub quic: Resolved,
 	/// The application protocols offered, most preferred first.
 	pub alpns: Vec<&'static str>,
-	pub member: Option<listen::Socket>,
+	/// The bound socket to serve, or `None` to bind the configured address.
+	pub socket: Option<crate::worker::Socket>,
 	pub tls: crate::tls::Serve,
 	pub demux: super::demux::Demux,
 	/// Bind on this simulated host instead of a UDP socket.
@@ -1121,7 +1122,7 @@ impl Server {
 			relay,
 			quic,
 			alpns,
-			member,
+			socket,
 			tls: served,
 			demux,
 			#[cfg(feature = "_test")]
@@ -1156,13 +1157,11 @@ impl Server {
 		server.preferred_address_v4 = routing.preferred_v4;
 		server.preferred_address_v6 = routing.preferred_v6;
 
-		let listen = config
-			.bind
-			.as_ref()
-			.map(crate::listen::Bind::resolve)
-			.transpose()
-			.map_err(Error::ResolveBind)?
-			.unwrap_or(crate::server::DEFAULT_BIND);
+		// A supplied socket replaces the configured address, which is then not looked up.
+		let listen = match (&socket, &config.bind) {
+			(None, Some(bind)) => bind.resolve().map_err(Error::ResolveBind)?,
+			_ => crate::server::DEFAULT_BIND,
+		};
 		let load_balancer = routing.load_balancer();
 
 		let mut endpoint_config = driver::endpoint::Config::default().with_server(server);
@@ -1184,11 +1183,11 @@ impl Server {
 		let mut forward = None;
 		if let Some(cids) = &config.cids {
 			// `listen` refuses one alongside a QUIC-LB server ID.
-			let (worker, shard) = member
+			let (worker, shard) = socket
 				.as_ref()
-				.map_or((0, None), |member| (member.worker(), Some(member.shard())));
+				.map_or((0, None), |socket| (socket.worker(), socket.shard()));
 			endpoint_config.cid_generator = Some(cids.build(worker, shard).map_err(Error::CidGenerator)?);
-		} else if let Some(shard) = member.as_ref().map(listen::Socket::shard) {
+		} else if let Some(shard) = socket.as_ref().and_then(crate::worker::Socket::shard) {
 			if load_balancer.is_some() {
 				return Err(Error::ShardWithQuicLb);
 			}
@@ -1246,9 +1245,9 @@ impl Server {
 		let simulated = None;
 		#[cfg(feature = "_test")]
 		let on_sim = simulated.is_some();
-		let socket: driver::endpoint::Socket = match (simulated, member) {
+		let socket: driver::endpoint::Socket = match (simulated, socket) {
 			(Some(socket), _) => socket,
-			(None, Some(member)) => member.into_inner().into(),
+			(None, Some(socket)) => socket.into_inner().into(),
 			(None, None) => crate::bind::udp(crate::bind::Udp::new(listen))
 				.map_err(|err| Error::BindSocket(crate::error::bind(listen, err)))?
 				.into(),
