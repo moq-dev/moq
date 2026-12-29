@@ -160,9 +160,10 @@ jobs:
     needs: alert
     # `alert`'s condition decides what alerts. Forward even when filing the issue failed.
     if: ${{ !cancelled() && needs.alert.outputs.forward == 'true' }}
-    uses: kixel-ai/quest/.github/workflows/ci-alert.yml@5ca6f8e2f526be3ce4ded60a8007f51839a92676 # v0.39.32
+    uses: kixel-ai/quest/.github/workflows/ci-alert.yml@917202a126c76e45de03db58867c994a47af415d # v0.39.38
     permissions:
       actions: read
+      checks: read
       contents: read
     with:
       run_id: ${{ github.event.workflow_run.id }}

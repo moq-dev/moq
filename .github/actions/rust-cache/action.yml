@@ -77,7 +77,7 @@ runs:
     # load that one instead of history and miss everything a different build
     # compiled.
     - name: Set up mbx (hosted)
-      uses: kixel-ai/quest/.github/actions/setup-mbx@3b2b794acdf7fab9ae98b8d602ea04fc1b34f95d # main
+      uses: kixel-ai/quest/.github/actions/setup-mbx@917202a126c76e45de03db58867c994a47af415d # main
       if: runner.environment != 'self-hosted' && github.repository_owner == 'moq-dev'
       with:
         auth: oidc
