@@ -548,8 +548,7 @@ class SelectTest(unittest.TestCase):
     def test_moq_net_tests_replay_cache_oracle_under_random_schedule(self):
         calls = self.selected("rs/moq-net/src/lib.rs", action="test", capture_replay=True)
         self.assertEqual(len(calls), 2)
-        self.assertIn("test(=cache_oracle::found_bugs_stay_fixed)", calls[1])
-        self.assertTrue(calls[1].endswith("found_bugs_stay_fixed)"))
+        self.assertTrue(calls[1].endswith("test(/^cache_oracle::found_bugs_stay_fixed::/)"))
 
     def test_non_moq_net_tests_skip_cache_oracle_replay(self):
         calls = self.selected("rs/moq-relay/src/lib.rs", action="test", capture_replay=True)

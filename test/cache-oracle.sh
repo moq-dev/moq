@@ -24,7 +24,7 @@ oracle() {
 # them, while this Nightly lane checks both and the fresh sweep under the requested seed.
 for seed in 206 1759502628 "$MOQ_CACHE_SEED"; do
     echo "Cache oracle: replaying found bugs with KIO_SIM_SEED=$seed"
-    KIO_SIM_SEED=$seed oracle 'test(=cache_oracle::found_bugs_stay_fixed)'
+    KIO_SIM_SEED=$seed oracle 'test(/^cache_oracle::found_bugs_stay_fixed::/)'
 done
 oracle 'test(/^cache_oracle::a_/)'
 [[ $failed == 0 ]] || exit 1

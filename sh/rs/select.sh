@@ -435,7 +435,7 @@ case "$action" in
         # under the schedule and seed that exposed the schedule-dependent cache-oracle bugs too.
         if wants moq-net; then
             KIO_SIM_SEED=1759502628 KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=random \
-                just rs test "${build[@]}" --no-fail-fast -E 'package(=moq-net) & test(=cache_oracle::found_bugs_stay_fixed)'
+                just rs test "${build[@]}" --no-fail-fast -E 'package(=moq-net) & test(/^cache_oracle::found_bugs_stay_fixed::/)'
         fi
         # kuic's suite again on the many-path route, from the same build.
         if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
