@@ -38,7 +38,7 @@ features:
   - icon:
       src: /emoji/globe.svg
     title: Modern Web
-    details: Utilizes WebTransport, WebCodecs, and WebAudio APIs for modern browser support without hacks.
+    details: Built on WebTransport, WebCodecs, and WebAudio, with automatic WebSocket fallback on Safari/iOS and restricted networks.
 
   - icon:
       src: /emoji/box.svg

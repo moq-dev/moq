@@ -12,7 +12,7 @@ MoQ is a stack of small, independent layers. Relays only implement the middle la
 | **Application** | Your product: rooms, auth, AI, telemetry, custom tracks. | You |
 | **[hang](/concept/hang)** | Media catalog, codec configs, timestamped frames, data tracks. | `hang`, `@moq/hang` |
 | **[moq-lite](/concept/moq-lite)** | Generic live pub/sub: broadcasts, tracks, groups, frames, datagrams. | `moq-net`, `@moq/net`, relays, CDNs |
-| **[Transport](/concept/transport)** | QUIC streams (WebTransport in browsers, automatic WebSocket fallback). | Browsers, `moq-tokio` |
+| **[Transport](/concept/transport)** | QUIC streams (WebTransport in browsers, automatic WebSocket fallback). | Browsers, `moq-tokio`, `moq-uring` |
 
 ## The mental model
 
@@ -22,15 +22,9 @@ Subscribers pull. Nothing leaves a publisher until someone subscribes, relays me
 
 ## Guides
 
-- **[Transport](/concept/transport)**: why QUIC, WebTransport, WebSocket fallback, raw QUIC, and local sockets.
+- **[Benchmarks](/benchmarks)**: measured latency, relay sizing, congestion control, and download sizes.
+- **[Transport](/concept/transport)**: QUIC, WebTransport, WebSocket fallback, congestion control, and local stream transports.
 - **[moq-lite](/concept/moq-lite)**: broadcasts, discovery, grants, subscriptions, priorities, refresh, and datagrams.
-- **[Addressing by time](/concept/time-addressing)**: seeking, fetching single groups, and publishing clean timelines.
-- **[Identity and recovery](/concept/identity)**: stream identities, restarts vs failover, and on-demand workers.
-- **[Routing and federation](/concept/routing)**: relay path ranking, upstream links, and local-to-CDN federation.
 - **[hang](/concept/hang)**: media catalog, containers, captions, thumbnails, and data tracks.
-- **[Archives](/concept/archives)**: recording broadcasts to object storage and serving them back.
-- **[Audio jitter](/concept/audio-jitter)**: automatic latency sizing and stall recovery.
-- **[Compressed tracks](/concept/compression)**: per-group DEFLATE compression for repetitive data.
-- **[Stats](/concept/stats)**: media quality reports, health grading, and relay traffic telemetry.
-- **[Standards](/concept/standard)**: IETF `moq-transport`, MSF, and LOC interoperability.
 - **[Use cases](/concept/use-case/)**: [MoQ vs WebRTC vs LL-HLS](/concept/use-case/compare), contribution, distribution, conferencing, IP cameras, interactive video, and AI.
+- **Deep dives**: [Addressing by time](/concept/time-addressing), [Identity and recovery](/concept/identity), [Routing and federation](/concept/routing), [Archives](/concept/archives), [Audio jitter](/concept/audio-jitter), [Compressed tracks](/concept/compression), [Stats](/concept/stats), and [Standards](/concept/standard).

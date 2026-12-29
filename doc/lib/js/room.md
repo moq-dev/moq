@@ -87,4 +87,4 @@ function read(effect: Effect, remote: Remote) {
 }
 ```
 
-Working demo, without chat: [`demo/web/src/meet.ts`](https://github.com/moq-dev/moq/blob/main/demo/web/src/meet.ts). Full API: [`js/room/README.md`](https://github.com/moq-dev/moq/blob/main/js/room/README.md).
+Working demo, without chat: [`demo/web/src/meet.ts`](https://github.com/moq-dev/moq/blob/main/demo/web/src/meet.ts). Full API: [API reference](/lib/js/api/room).

@@ -78,7 +78,7 @@ Both histograms weigh by bytes, not frames: `_count` is bytes, and `le` is in se
 
 ### GET /sessions
 
-Lists live sessions on this node. Filter with query parameters matching auth request fields (`id`, `prefix`, `remote` IP/CIDR, `transport`, `tls.name`, `identity`):
+Lists live sessions on this node. Filter with query parameters matching auth request fields (`id`, `prefix`, `remote` IP/CIDR, `transport`, `node`, `local`, `server_name`, `alpn`, `role`, `tls.name`, `tls.fingerprint`, `tls.issuer`, `identity`):
 
 ```bash
 curl 'http://127.0.0.1:9101/sessions?prefix=demo'
@@ -104,12 +104,12 @@ Forces immediate auth re-checking for every session matching the same query filt
 curl -X POST 'http://127.0.0.1:9101/sessions/revalidate?id=00ff'
 ```
 
-The reply names each matching session in `ids`, including one still being admitted, which `/sessions` does not list yet and which re-checks once admitted.
+The reply names each matching session in `ids` (`202 Accepted` when sessions match, `200 OK` with an empty list when none match), including one still being admitted, which `/sessions` does not list yet and which re-checks once admitted.
 
 ### GET /nodes
 
-Lists configured outbound cluster peers, their active transport and connection ID, `reconnects`, and time since last connect/disconnect:
+Lists configured outbound cluster peers, their active transport and connection ID, `observed_address`, `reconnects`, and time since last connect/disconnect:
 
 ```json
-{ "nodes": [{ "node": "https://us-east.example.com/", "connections": [{ "id": 3, "transport": "webtransport" }], "last_connected_seconds_ago": 12.5, "reconnects": 1, "last_disconnected_seconds_ago": 14.0 }] }
+{ "nodes": [{ "node": "https://us-east.example.com/", "connections": [{ "id": 3, "transport": "webtransport" }], "observed_address": null, "last_connected_seconds_ago": 12.5, "reconnects": 1, "last_disconnected_seconds_ago": 14.0 }] }
 ```

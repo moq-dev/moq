@@ -1,4 +1,6 @@
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
+[![Documentation](https://docs.rs/moq-crypto/badge.svg)](https://docs.rs/moq-crypto)
+[![Crates.io](https://img.shields.io/crates/v/moq-crypto.svg)](https://crates.io/crates/moq-crypto)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
 
 # moq-crypto
 

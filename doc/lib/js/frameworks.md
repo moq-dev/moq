@@ -153,7 +153,10 @@ declare module "react" {
 				follow?: true;
 				mode?: Watch["mode"];
 				archive?: string;
+				speed?: number;
 				delay?: "auto" | "instant";
+				"delay-min"?: string;
+				"delay-max"?: string;
 				"catalog-format"?: Watch["catalogFormat"];
 				"video-priority"?: number;
 				"audio-priority"?: number;
@@ -162,7 +165,7 @@ declare module "react" {
 			"moq-watch-ui": ElementProps<WatchUI>;
 			"moq-watch-support": SupportProps<WatchSupport>;
 			"moq-publish": MediaProps<Publish> & {
-				source?: "camera" | "screen" | "file";
+				source?: "camera" | "microphone" | "screen" | "file";
 				idle?: Publish["idle"];
 				preview?: Publish["preview"];
 				announce?: Publish["announce"];
@@ -186,7 +189,7 @@ After `await customElements.whenDefined("moq-watch")`, use the ref for these set
 - Set `el.follow = false` to disable following. React omits false attributes before
   registration, and an absent `follow` defaults to true.
 - Assign `Duration` values from `@moq/clock` for `lookahead`, `stretch`, or a fixed delay
-  such as `el.delay = Duration.millis(300)`. Only `"auto"` and `"instant"` work as JSX delays.
+  such as `el.delay = Duration.millis(300)` (or `{ min, max }` to bound `"auto"`). Only `"auto"` and `"instant"` work as JSX `delay` values.
 
 For [synchronized players](/lib/js/watch#playing-in-step), wait for
 `customElements.whenDefined("moq-sync")` and use the group's ref to set

@@ -29,7 +29,7 @@ The package has no CLI: to generate keys and sign or verify tokens from a shell,
 
 ## Usage
 
-#### Generation
+### Generation
 
 You would first generate a key as so:
 

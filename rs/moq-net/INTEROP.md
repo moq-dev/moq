@@ -46,7 +46,7 @@ moq-transport carries no [publisher identity](https://doc.moq.dev/concept/moq-li
 so the receiving session mints one per announcement.
 
 Bandwidth estimation is moq-lite only: moq-transport has no PROBE. On
-[moq-lite-07](https://github.com/moq-dev/moq/blob/6ce04716a703e889eed4f9142a25de6e37ca6b59/drafts/draft-lcurley-moq-lite.md#probe-probe), Rust sessions request PROBE
+[moq-lite-07](https://doc.moq.dev/draft/moq-lite), Rust sessions request PROBE
 only while an owned `recv_bandwidth()` consumer or a `viewers()` viewer is held.
 The consumer reads the estimate, and a viewer reads its share of it; session
 statistics do not request PROBE. The viewers' ceilings, summed, are the PROBE target, sent only

@@ -7,7 +7,7 @@ description: C++17/20 RAII objects, cancellable futures, and moq::expected over 
 
 [![GitHub release](https://img.shields.io/github/v/release/moq-dev/moq?filter=cpp-v*\&label=cpp)](https://github.com/moq-dev/moq/releases?q=cpp-v)
 
-`<moq/moq.hpp>`: RAII `std::shared_ptr` handles, cancellable `moq::Future<T>` (with C++20 `co_await`), and `moq::expected` error returns (builds cleanly with exceptions and RTTI disabled). For plain C, use [libmoq](/lib/c/).
+`<moq/moq.hpp>`: RAII `std::shared_ptr` handles, cancellable `moq::Future<T>` (with C++20 `co_await`), and `moq::expected` error returns (builds cleanly with exceptions and RTTI disabled). For plain C, use [C (`moq-c` / `libmoq`)](/lib/c/).
 
 ## Install
 
@@ -81,7 +81,7 @@ auto broadcast = route->broadcast();
 auto audio = ok(moq::MediaTrackProducer::audio(broadcast, moq::MediaTarget::kNamed{}, {moq::AudioFormat::opus(), opus_init}));
 ok(audio->write_frame({packet, moq::Timestamp{960, 48'000}}));   // 20 ms
 
-moq::VideoEncoderOutput output{moq::VideoCodec::h264(), std::nullopt, std::nullopt, std::nullopt};
+moq::VideoEncoderOutput output{moq::VideoCodec::h264()};
 auto catalog = ok(moq::MediaCatalogProducer::init(broadcast));
 auto video = ok(moq::VideoProducer::open(catalog, {{moq::VideoPixelFormat::rgba(), 1280, 720, {30000, 1001}}, output, "camera", nullptr}).get());
 ok(route->announce());
@@ -130,8 +130,9 @@ screen.reset();              // stopped watching: its share returns to camera
 
 ## Errors and defaults
 
-- Start subscriptions from `moq::subscription_defaults()` (a bare `moq::Subscription{}` leaves durations unset).
+- Start configs from their default helpers: `moq::client_defaults()`, `moq::server_defaults()`, `moq::quic_defaults()`, `moq::subscription_defaults()`, `moq::default_origins()`, and `moq::default_bound()` (bare records leave durations unset). Configure redialing via `moq::ReconnectMode`.
 - **Every message**: by default a raw track serves only its newest group, so a chat or event log silently loses most messages. To deliver them all, set both sides: a `moq::TrackInfo` with `max_age` unset on the publisher and `moq::subscription_defaults()` with `ranges` holding one `moq::Range` whose `start` is `moq::Timestamp{0, std::nullopt}` on the subscriber, a range starting at time 0 on any track. Read every frame of each group from `next_group()` for publish order: the track's `read_frame()` returns only a group's first frame, and `recv_group()` returns held groups newest first. Caches still drop idle groups (after 30 seconds by default), so this replays recent messages, not a full history.
+- **Stats**: `session->stats()` reports `version`, `rtt`, `estimated_send_rate_bps`, `bytes_sent`, `bytes_received`, `bytes_lost`, `packets_sent`, `packets_received`, `packets_lost`, and `datagrams_unrouted` (`std::nullopt` when unavailable); `session->transport()` reports the active transport. Use `session->recv_bandwidth()` or `session->viewers()` for receive-rate estimates.
 - `moq::Error` wraps a `std::variant` (`kCancelled`, `kUnauthorized`, `kProtocol`, `kBusy`, `kExpired`, `kUnsupportedCatalog`, etc.); branch on the variant rather than `error.to_string()`. Exceeding relay [session limits](/bin/relay/config#session-and-peer) reports `ProtocolKind::kTooManyRequests`.
 - Set `ClientConfig::implementation` to `moq::IMPLEMENTATION` so relays can log your client version.
 

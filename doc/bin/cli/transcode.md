@@ -40,6 +40,8 @@ moq ... transcode --no-video-rungs --audio-rung codec=opus,bitrate=32000,layout=
 - `--encoder-warm` keeps every video rung's encoder open while nobody watches it, so viewers rarely wait for one to open. Each holds an idle hardware session, so leave room on the GPU for every rung plus one. It conflicts with `--encoder-sessions`.
 - `--decoder-pool N` keeps up to N idle NVDEC decoders for H.264 and H.265 sources to reuse. Each allocates GPU buffers for coded pictures up to 1920x1088, whatever its stream's size: over 60 MB. Portrait 1080x1920 and larger streams bypass the pool and open their own decoder, and other decoders ignore it.
 
+Use `--output <path>` to override the `<broadcast>/transcode.hang` output name, `--no-thumbnail` to omit thumbnails, `--frames <native|cpu>` to control GPU/CPU frame transfer, and `--vaapi-device` / `--v4l2-encoder` / `--v4l2-decoder` to pin Linux devices.
+
 To serve the result from a gateway, name the transcoded broadcast. Its references to the source play as long as the session can read the source too:
 
 ```bash

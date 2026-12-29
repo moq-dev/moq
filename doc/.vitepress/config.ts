@@ -108,6 +108,57 @@ function installPythonReference(source: string, output: string) {
 
 let python: Promise<string> | undefined;
 
+const setupGroups: DefaultTheme.SidebarItem[] = [
+	{
+		text: "Get started",
+		link: "/setup/",
+		items: [
+			{ text: "Quick start", link: "/setup/" },
+			{ text: "Examples", link: "/setup/examples" },
+			{ text: "Install", link: "/setup/install" },
+		],
+	},
+	{
+		text: "Deploy & operate",
+		items: [
+			{ text: "Hosting & proxies", link: "/setup/hosting" },
+			{ text: "Production", link: "/setup/prod" },
+			{ text: "Redundant ingest", link: "/setup/redundancy" },
+			{ text: "Benchmarks", link: "/benchmarks" },
+			{ text: "Upgrade", link: "/setup/upgrade" },
+			{ text: "Troubleshooting", link: "/setup/troubleshooting" },
+		],
+	},
+	{
+		text: "Guides",
+		items: [
+			{ text: "Authentication", link: "/guide/auth" },
+			{ text: "Media & latency", link: "/guide/media" },
+			{ text: "Coding agents", link: "/setup/agent" },
+		],
+	},
+	{
+		text: "Migrate",
+		collapsed: true,
+		link: "/migrate/",
+		items: [
+			{ text: "Overview", link: "/migrate/" },
+			{ text: "LiveKit and WebRTC", link: "/migrate/livekit" },
+			{ text: "HLS and LL-HLS", link: "/migrate/hls" },
+			{ text: "WebSockets", link: "/migrate/websockets" },
+			{ text: "RTMP, SRT, and RTSP", link: "/migrate/ingest" },
+		],
+	},
+	{
+		text: "Contributing",
+		collapsed: true,
+		items: [
+			{ text: "Development", link: "/setup/dev" },
+			{ text: "Repository map", link: "/setup/repository" },
+		],
+	},
+];
+
 export default defineConfig({
 	title: "Media over QUIC",
 	description: "Real-time latency at massive scale",
@@ -166,85 +217,21 @@ export default defineConfig({
 					{ text: "Examples", link: "/setup/examples" },
 					{ text: "Rust", link: "/lib/rs/" },
 					{ text: "TypeScript", link: "/lib/js/" },
-					{ text: "Swift", link: "/lib/swift/" },
-					{ text: "Kotlin", link: "/lib/kt/" },
 					{ text: "Python", link: "/lib/py/" },
-					{ text: "Go", link: "/lib/go/" },
 					{ text: "C++", link: "/lib/cpp/" },
 					{ text: "C", link: "/lib/c/" },
+					{ text: "Swift (maintenance)", link: "/lib/swift/" },
+					{ text: "Kotlin (maintenance)", link: "/lib/kt/" },
+					{ text: "Go (maintenance)", link: "/lib/go/" },
 				],
 			},
 			{ text: "Drafts", link: "/draft/" },
 		],
 
 		sidebar: {
-			"/setup/": [
-				{
-					text: "Setup",
-					link: "/setup/",
-					items: [
-						{ text: "Quick start", link: "/setup/" },
-						{ text: "Examples", link: "/setup/examples" },
-						{ text: "Install", link: "/setup/install" },
-						{ text: "Hosting & proxies", link: "/setup/hosting" },
-						{ text: "Production", link: "/setup/prod" },
-						{ text: "Benchmarks", link: "/benchmarks" },
-						{ text: "Redundant ingest", link: "/setup/redundancy" },
-						{ text: "Upgrade", link: "/setup/upgrade" },
-						{ text: "Troubleshooting", link: "/setup/troubleshooting" },
-						{ text: "Coding agents", link: "/setup/agent" },
-					],
-				},
-				{
-					text: "Guides",
-					items: [
-						{ text: "Authentication", link: "/guide/auth" },
-						{ text: "Media & latency", link: "/guide/media" },
-					],
-				},
-				{
-					text: "Contributing",
-					collapsed: true,
-					items: [
-						{ text: "Development", link: "/setup/dev" },
-						{ text: "Repository map", link: "/setup/repository" },
-					],
-				},
-			],
-
-			"/guide/": [
-				{
-					text: "Guides",
-					items: [
-						{ text: "Authentication", link: "/guide/auth" },
-						{ text: "Media & latency", link: "/guide/media" },
-					],
-				},
-				{
-					text: "Setup",
-					link: "/setup/",
-					items: [
-						{ text: "Quick start", link: "/setup/" },
-						{ text: "Examples", link: "/setup/examples" },
-						{ text: "Install", link: "/setup/install" },
-						{ text: "Hosting & proxies", link: "/setup/hosting" },
-						{ text: "Production", link: "/setup/prod" },
-						{ text: "Benchmarks", link: "/benchmarks" },
-						{ text: "Redundant ingest", link: "/setup/redundancy" },
-						{ text: "Upgrade", link: "/setup/upgrade" },
-						{ text: "Troubleshooting", link: "/setup/troubleshooting" },
-						{ text: "Coding agents", link: "/setup/agent" },
-					],
-				},
-				{
-					text: "Contributing",
-					collapsed: true,
-					items: [
-						{ text: "Development", link: "/setup/dev" },
-						{ text: "Repository map", link: "/setup/repository" },
-					],
-				},
-			],
+			"/setup/": setupGroups,
+			"/benchmarks": setupGroups,
+			"/guide/": [setupGroups[2], setupGroups[0], setupGroups[1], setupGroups[3], setupGroups[4]],
 
 			"/concept/": [
 				{
@@ -307,6 +294,8 @@ export default defineConfig({
 						{ text: "RTMP, SRT, and RTSP", link: "/migrate/ingest" },
 					],
 				},
+				setupGroups[0],
+				setupGroups[2],
 			],
 
 			"/bin/": [
@@ -335,11 +324,10 @@ export default defineConfig({
 								{ text: "Play", link: "/bin/cli/play" },
 								{ text: "Transcode", link: "/bin/cli/transcode" },
 								{ text: "Archive", link: "/bin/cli/archive" },
-								{ text: "Announced and fetch", link: "/bin/cli/inspect" },
+								{ text: "Inspect a relay", link: "/bin/inspect" },
 								{ text: "Reports and feedback", link: "/bin/cli/reports" },
 								{ text: "Auth", link: "/bin/cli/auth" },
 								{ text: "MPEG-TS", link: "/bin/ts" },
-								{ text: "Inspect a relay", link: "/bin/inspect" },
 							],
 						},
 						{ text: "moq-studio", link: "/bin/studio" },
@@ -348,6 +336,7 @@ export default defineConfig({
 							items: [
 								{ text: "RTMP", link: "/bin/rtmp" },
 								{ text: "SRT", link: "/bin/srt" },
+								{ text: "RTSP", link: "/bin/rtsp" },
 								{ text: "WebRTC", link: "/bin/webrtc" },
 								{ text: "HLS", link: "/bin/hls" },
 							],
@@ -403,12 +392,18 @@ export default defineConfig({
 								{ text: "API reference", link: "/lib/js/api/" },
 							],
 						},
-						{ text: "Swift", link: "/lib/swift/" },
-						{ text: "Kotlin", link: "/lib/kt/" },
 						{ text: "Python", link: "/lib/py/" },
-						{ text: "Go", link: "/lib/go/" },
 						{ text: "C++", link: "/lib/cpp/" },
 						{ text: "C", link: "/lib/c/" },
+						{
+							text: "Maintenance-only bindings",
+							collapsed: true,
+							items: [
+								{ text: "Swift", link: "/lib/swift/" },
+								{ text: "Kotlin", link: "/lib/kt/" },
+								{ text: "Go", link: "/lib/go/" },
+							],
+						},
 						{ text: "Layers", link: "/lib/layers" },
 					],
 				},
@@ -426,7 +421,7 @@ export default defineConfig({
 		// navbar so they do not duplicate.
 		socialLinks: [
 			{ icon: "github", link: "https://github.com/moq-dev/moq" },
-			{ icon: "discord", link: "https://discord.gg/FCYF3p99mr" },
+			{ icon: "discord", link: "https://discord.moq.dev" },
 			{ icon: "x", link: "https://x.com/kixelated" },
 			{ icon: "bluesky", link: "https://bsky.app/profile/kixel.me" },
 			{ icon: "linkedin", link: "https://www.linkedin.com/in/luke-curley-635a457/" },

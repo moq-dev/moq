@@ -1,10 +1,10 @@
 [![Documentation](https://docs.rs/hang/badge.svg)](https://docs.rs/hang/)
 [![Crates.io](https://img.shields.io/crates/v/hang.svg)](https://crates.io/crates/hang)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
 
 # hang
 
-A media library built on top of `moq-lite` for streaming audio and video.
+A media library built on top of [`moq-net`](https://crates.io/crates/moq-net) for streaming audio and video.
 `hang` provides media-specific functionality, split into a few components:
 
 - **Broadcast**: A discoverable collection of tracks, documented using a catalog.
@@ -16,7 +16,7 @@ A media library built on top of `moq-lite` for streaming audio and video.
 
 ## Supported Codecs
 
-We most of the implement the [WebCodecs specification](https://www.w3.org/TR/webcodecs/#video-decoder-config).
+Follows the [WebCodecs specification](https://www.w3.org/TR/webcodecs/#video-decoder-config) for codec metadata.
 
 - **Video:** H.264, H.265, VP8, VP9, AV1
 - **Audio:** AAC, Opus

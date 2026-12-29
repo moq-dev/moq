@@ -6,13 +6,9 @@ description: Publish containers, elementary streams, raw files, IP cameras, and 
 # moq import
 
 - **Stdin formats (`ts`, `fmp4`, `mp4`, `flv`, `h264`)**: preserve source timestamps and publish as fast as stdin delivers (use `ffmpeg -re` for real-time file playback). Raw `h264` carries no timestamps, so its frames are stamped as they arrive. The wrong container fails at once, naming the `import` format to use instead. Use `import fmp4 --cmaf` to preserve CMAF fragments verbatim. For regular MP4 files with `moov` at the end (>64 MiB), move `moov` first with `ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4`. See [MPEG-TS](/bin/ts) for TS specifics.
-- **RTSP (`import rtsp`)**: pulls H.264/H.265 + AAC from IP cameras over outbound RTSP without re-encoding and reconnects automatically on drops. See [IP camera dashboards](/concept/use-case/cameras).
+- **Gateways & archives**: `import` also covers [RTMP](/bin/rtmp), [SRT](/bin/srt), [RTSP](/bin/rtsp), [WebRTC](/bin/webrtc), [HLS](/bin/hls), [capture](/bin/cli/capture), and [archives](/bin/cli/archive).
 - **Gateway memory**: each publisher a gateway takes (RTMP, SRT, RTSP, WebRTC, or HLS) holds at most 256 MiB, plus the frame being written, across the newest groups of its tracks. Past that it loses its own cached frames, never another publisher's, and keeps publishing.
-
-```bash
-moq --connect https://relay.example.com/anon --broadcast camera.hang \
-    import rtsp --connect rtsp://admin:secret@192.168.1.64/stream1
-```
+- **Metrics**: pass `import --metrics <path>` (or `import raw --metrics <path>`, not both) to record a versioned NDJSON session summary (`schema.session` and, when a transport is negotiated, `schema.transport`).
 
 ## Test pattern
 
@@ -39,9 +35,9 @@ moq ... import raw --video-file in.y4m --loop    # publish a clip forever
 moq ... import raw --video-file in.y4m --demand  # wait for a subscriber before pacing
 ```
 
-Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM or 32-bit float, mono or stereo. `--audio-kind voice` tunes the audio for speech and sends nothing through its silences; the default `music` codes the whole file. Supports the same `--bitrate`, `--audio-bitrate`, `--codec`, `--rendition`, `--hardware`, and `--software` flags as `import capture`. Unlike a capture, where scaled renditions encode only while watched, every `--rendition` encodes from the start while the connection can fund it, so late viewers can fetch the recent past. With `--demand`, each one encodes only while watched.
+Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM or 32-bit float, mono or stereo. `--audio-kind voice` tunes the audio for speech and sends nothing through its silences; the default `music` codes the whole file. Supports the same `--bitrate`, `--audio-bitrate`, `--codec`, `--rendition`, `--hardware`, `--software`, `--vaapi-device`, and `--v4l2-encoder` flags as `import capture`. Unlike a capture, where scaled renditions encode only while watched, every `--rendition` encodes from the start while the connection can fund it, so late viewers can fetch the recent past. With `--demand`, each one encodes only while watched.
 
 ## Retention
 
-- **`import --max-age`** (default `30s`): how long superseded groups stay fetchable for late joiners and HLS. Above `30s`, the publisher also caches them that long, memory permitting. Does not add playback latency.
+- **`import --max-age`** (default `30s`): how long superseded groups stay fetchable for late joiners and HLS. Above `30s`, the publisher also caches them that long, memory permitting. Does not add playback latency. `import archive` rejects `--max-age`.
 - **`import --linger`** (default `30s`): keeps a cleanly finished broadcast announced after EOF so late subscribers can drain the tail (`0s` closes immediately; Ctrl-C ends cleanly without lingering). A gateway lingers after a clean end such as an RTMP unpublish, SRT end, or WHIP `DELETE`; a dropped connection closes the broadcast at once. `import rtsp`, `import archive`, `import capture`, `import raw --loop`, and `import testsrc` without `--duration` take no linger.

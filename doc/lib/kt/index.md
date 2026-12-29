@@ -9,6 +9,8 @@ description: Coroutines and Flow MoQ bindings for Android and the JVM via dev.mo
 
 `dev.moq:moq` on `maven.moq.dev`: Kotlin Multiplatform wrapper with coroutines, `Flow` streams, and structured cancellation. Pulls in `dev.moq:moq-ffi` with prebuilt native libraries for Android 8.0+ (API 26: arm64-v8a, armeabi-v7a, x86_64) and desktop JVM (Linux, macOS, Windows).
 
+> **Maintenance-only:** the Kotlin wrapper receives bug fixes and compile-compatibility updates only (new features land in Rust, TypeScript, Python, C++, and C).
+
 ```kotlin ignore
 // settings.gradle.kts
 dependencyResolutionManagement {

@@ -9,6 +9,8 @@ description: Idiomatic Go bindings over cgo via moq.dev/moq
 
 `moq.dev/moq`: `context.Context` cancellation, Go `error` returns, and Go 1.23 range-over-func iterators over prebuilt `moq.dev/moq-ffi` static libraries (`CGO_ENABLED=1`). Targets: `linux/amd64`, `linux/arm64`, `darwin/arm64` (macOS 12.3+); `windows/amd64` is experimental.
 
+> **Maintenance-only:** the Go wrapper receives bug fixes and compile-compatibility updates only (new features land in Rust, TypeScript, Python, C++, and C).
+
 ```bash
 go get moq.dev/moq@latest
 ```

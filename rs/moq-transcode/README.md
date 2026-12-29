@@ -1,3 +1,7 @@
+[![Documentation](https://docs.rs/moq-transcode/badge.svg)](https://docs.rs/moq-transcode)
+[![Crates.io](https://img.shields.io/crates/v/moq-transcode.svg)](https://crates.io/crates/moq-transcode)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
+
 # moq-transcode
 
 Just-in-time live transcoding for hang broadcasts.
@@ -37,8 +41,7 @@ The features mirror `moq-video`: the default feature set is empty, so add
 `nvidia`, `vaapi`, or `v4l2` explicitly for hardware backends. Pure-Rust
 `kodecs-h264` H.264 decoding is always enabled, while software H.264 encoding
 is opt-in (`openh264`, or the slower pure-Rust `kodecs-h264-encode`). Add
-`--features openh264` on a GPU-less host. A software-only build can use
-`--no-default-features --features openh264`.
+`--features openh264` on a GPU-less host for a software-only build.
 
 ## Library
 

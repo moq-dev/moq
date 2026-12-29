@@ -37,11 +37,11 @@ listen = "[::]:4443"   # serves the dev certificate fingerprint for browsers
 public = ""            # anonymous access to everything (development only)
 ```
 
-Every TOML key is also a `--flag` or `MOQ_*` environment variable (`moq-relay --help` lists all flags). Working configs for dev, prod, and clusters live in [`demo/relay/`](https://github.com/moq-dev/moq/tree/main/demo/relay). See [Configuration](/bin/relay/config) for every section.
+Every TOML key is also a `--flag` or `MOQ_*` environment variable (`moq-relay --help` lists all flags). In scratch containers with no `curl`, run `moq-relay --healthcheck http://127.0.0.1:4443/health` against the `[web.http]` (or `[internal]`) listener as a built-in HTTP probe (exits 0 on 2xx). Working configs for dev, prod, and clusters live in [`demo/relay/`](https://github.com/moq-dev/moq/tree/main/demo/relay). See [Configuration](/bin/relay/config) for every section.
 
 ## Embed
 
-`moq-relay` is also a Rust library for adding custom HTTP routes, in-process workers, or custom admission logic on the same origin:
+`moq-relay` is also a Rust library for adding custom HTTP routes, in-process workers, or custom admission logic on the same origin. Its default Cargo features (`metrics`, `toml`, `uring`, `web`) power the standalone binary; library embedders can use `default-features = false` and opt into only the features they need (plus optional `jemalloc`):
 
 ```rust
 use axum::routing::get;

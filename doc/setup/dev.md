@@ -7,7 +7,7 @@ description: Build, test, and debug the MoQ repository
 
 The repository uses [Just](https://github.com/casey/just) inside a [Nix](https://nixos.org/download.html) dev shell (`nix develop`) so local tools match CI. Set `ALLOW_HOST_TOOLCHAIN=1` only if running outside Nix.
 
-Narrow shells are available for faster entry: `.#rs` (Rust), `.#js` (TypeScript/browser), `.#ffi` (bindings), `.#drafts`, `.#infra`, and `.#android` / `.#android-test` (Linux x86_64). Use the default shell for `just ci`; narrow shells can run checks whose selected tools are present.
+Narrow shells are available for faster entry: `.#rs` (Rust) and `.#js` (TypeScript/browser) can run `just check` and `just fix` for their selected tools; `.#ffi` (bindings), `.#drafts`, `.#infra`, and `.#android` / `.#android-test` (Linux x86\_64) run their direct module recipes (e.g. `just go check`, `just drafts check`, `just rs android`). Use the default shell for `just ci`.
 
 | Command | Purpose |
 | --- | --- |
@@ -19,7 +19,7 @@ Narrow shells are available for faster entry: `.#rs` (Rust), `.#js` (TypeScript/
 | `just gate [module]` | Run `just ci --all` (optionally scoped to one module like `rs`). |
 | `just rs fast <crate> [filter]` | Run one Rust crate's package-scoped nextest loop. |
 | `just js fast <package> [filter]` | Run one JS package's tests, TypeScript check, and changed-file Biome check. |
-| `just pub bbb <url>` | Publish Big Buck Bunny (`tos`, `clock`, `gst`, `hls` also available). |
+| `just pub bbb [url]` | Publish Big Buck Bunny (`tos [url]`, `clock <publish\|subscribe> [url]`, `gst <name> [url]`, and `hls <name> [url]` also available). |
 | `just relay` | Run a standalone local relay. |
 
 See [Repository map](/setup/repository) to locate crates, packages, and tests, and [Examples](/setup/examples) for runnable consumers.
@@ -39,14 +39,16 @@ See [`test/README.md`](https://github.com/moq-dev/moq/blob/main/test/README.md) 
 
 ## Editing documentation
 
-Follow `quest context docs`: keep guides concise and link to rustdoc, TSDoc, `--help`, and `drafts/` for full references. Register new pages in `doc/.vitepress/config.ts`.
+Keep guides concise and link to rustdoc, TSDoc, `--help`, and `drafts/` for full references. Register new pages in `doc/.vitepress/config.ts`.
 
 ```bash
 bun run --cwd doc dev       # live preview
-bun run --cwd doc check     # type-check, test, and build (including dead-link & fragment checks)
+bun run --cwd doc check     # type-check VitePress/site TypeScript
+bun run --cwd doc test      # run site unit tests
+bun run --cwd doc build     # build site (including TypeDoc, drafts, dead-link & fragment checks)
 ```
 
-Protocol specs live in `drafts/`; `doc/draft/` and `doc/lib/js/api/` are generated automatically during build.
+`just check` also lints Markdown with `rumdl` and type-checks Rust and TypeScript code fences via `doc/lib/snippets/check.py`. Protocol specs live in `drafts/`; `doc/draft/` and `doc/lib/js/api/` are generated automatically during build.
 
 ## Debugging
 
@@ -62,7 +64,7 @@ Use [Inspect a relay](/bin/inspect) (`moq announced`, `moq fetch`, or `curl`) to
 ## Windows
 
 - On **WSL**, use the Nix dev shell as on Linux (clone with LF line endings; disable `core.autocrlf`).
-- On **native Windows**, run `.\sh\setup.bat` from an Administrator terminal to install Git, Rust, Bun, Node, Just, CMake, FFmpeg, and VS Build Tools via `winget`, then run `just` recipes from **Git Bash** (not PowerShell or `cmd`).
+- On **native Windows**, run `.\sh\setup.bat` from an Administrator terminal to install Git, GitHub CLI, Rust, Bun, Node, uv, Just, CMake, FFmpeg, and VS Build Tools via `winget`, then run `just` recipes from **Git Bash** (not PowerShell or `cmd`).
 
 ## Before opening a pull request
 

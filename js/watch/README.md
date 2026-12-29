@@ -68,6 +68,7 @@ The simplest way to watch a stream:
 | `versions`       | comma-separated list       | stable versions | Protocol versions to offer, most preferred first, like `moq-transport-18,moq-lite-06` |
 | `mode`           | `live`, `dvr`              | `live`        | Join live or start at the oldest retained media on timed tracks. |
 | `archive`        | string                     | -             | Name of a broadcast holding this one's history past its max age, for `seek` in DVR mode. |
+| `speed`          | positive finite number     | `1`           | Playback rate in DVR mode (audio plays only at `1`). |
 | `paused`         | boolean                    | false         | Pause playback                           |
 | `muted`          | boolean                    | false         | Mute audio without changing volume       |
 | `visible`        | never, distance, or always | `20%`         | When to download video (see below)       |
@@ -76,7 +77,9 @@ The simplest way to watch a stream:
 | `video-priority` | integer, -128 to 127       | 60            | Delivery priority of the video track, higher sent first. It ranks against every subscription on the connection, so elements sharing a `url` can favor one video over another under congestion. Above every element's `audio-priority` (80 by default), video is sent ahead of audio. |
 | `audio-priority` | integer, -128 to 127       | 80            | Delivery priority of the audio track, ranked as `video-priority` is. |
 | `follow`         | boolean                    | true          | Follow the broadcast's announcements: wait for one before subscribing, and move to each restart. Ignored when the relay does not support broadcast discovery. |
-| `delay`          | `auto`, duration, `instant` | `auto`       | Distance from the live edge. `instant` paints frames as they decode and disables audio. |
+| `delay`          | `auto`, duration, `instant` | `auto`       | Distance from the live edge (`{ min, max }` in JS). `instant` paints frames as they decode and disables audio. |
+| `delay-min`      | duration                   | -             | Minimum automatic delay bound (with `delay="auto"`, up to `10s`). |
+| `delay-max`      | duration                   | -             | Maximum automatic delay bound (with `delay="auto"`, up to `10s`). |
 | `lookahead`      | duration                   | `0ms`         | How far future-dated media may run ahead of the live edge. Not a jitter buffer: live streams tune `delay`. |
 | `stretch`        | duration                   | `200ms`       | How far audio may trail the clock after a stall before it skips onto it. `0` turns the time stretch off, so received audio plays unaltered. |
 | `captions`       | string                     | off           | Text rendition to render. |
@@ -186,7 +189,9 @@ an `Effect` that sets the control.
 
 Per-media settings nest by kind: `video` holds `target`, `canvas`, `visible`,
 `backend`, and `priority`; `audio` holds `target`, `volume`, `muted`, `pan`, and
-`priority`; `text` holds the caption `target` and its `container`. A `target` pins a rendition by catalog
+`priority`; `text` holds the caption `target` and its `container`; `viewer` holds
+`max` (optional bandwidth claim ceiling for allocation and automatic rendition
+selection; a pinned rendition can exceed it). A `target` pins a rendition by catalog
 name or, for video, caps its size and bitrate. `pan` places the audio between the left (`-1`) and right (`1`)
 speakers. `<moq-watch>` exposes the same signals under its own `controls`.
 

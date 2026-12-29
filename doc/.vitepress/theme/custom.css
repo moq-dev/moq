@@ -141,7 +141,7 @@
    stock entries so the mobile overlay still has those links, and hide the
    duplicates here (VPNavBarExtra is also inside VPNavBar). */
 .VPNavBar .VPSocialLink[href="https://github.com/moq-dev/moq"],
-.VPNavBar .VPSocialLink[href="https://discord.gg/FCYF3p99mr"] {
+.VPNavBar .VPSocialLink[href="https://discord.moq.dev"] {
 	display: none;
 }
 

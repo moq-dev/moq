@@ -31,6 +31,7 @@ def pascal(field: str) -> str:
 # PascalCases it.
 PAGES = {
     "doc/lib/c/index.md": lambda field: field,
+    "doc/lib/cpp/index.md": lambda field: field,
     "doc/lib/py/index.md": lambda field: field,
     "doc/lib/swift/index.md": camel,
     "doc/lib/kt/index.md": camel,

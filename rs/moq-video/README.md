@@ -1,7 +1,11 @@
+[![Documentation](https://docs.rs/moq-video/badge.svg)](https://docs.rs/moq-video)
+[![Crates.io](https://img.shields.io/crates/v/moq-video.svg)](https://crates.io/crates/moq-video)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
+
 # moq-video
 
 Native video capture, encoding, decoding, and publishing for
-[Media over QUIC](https://github.com/moq-dev/moq).
+[Media over QUIC](https://github.com/moq-dev/moq). Guide: [doc.moq.dev/lib/rs/moq-video](https://doc.moq.dev/lib/rs/moq-video).
 
 The video counterpart to [`moq-audio`](https://crates.io/crates/moq-audio).
 Everything is native per-platform code with no ffmpeg dependency: capture, color
@@ -157,8 +161,8 @@ choice (`Auto` / `Hardware` / `Software` / a named backend).
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`), kodecs-h264 (feature `kodecs-h264-encode`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
-| H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | OpenH264 (feature `openh264`), kodecs-h264 (feature `kodecs-h264-encode`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`, NVIDIA Jetson), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
 | AV1 | none | none | none | VAAPI (feature `vaapi`) | none |
 
 Every backend emits Annex-B with in-band parameter sets (SPS/PPS, plus VPS for
@@ -371,7 +375,6 @@ Common feature sets:
 cargo add moq-video                                      # platform codecs on Apple/Windows, software H.264 decode elsewhere
 cargo add moq-video --features nvidia,vaapi              # add selected Linux hardware backends
 cargo add moq-video --features openh264                  # add the faster OpenH264 software encoder
-cargo add moq-video --no-default-features --features openh264  # software H.264 only
-cargo add moq-video --no-default-features --features nvidia    # Linux NVIDIA only
+cargo add moq-video --features nvidia                    # Linux NVIDIA only
 cargo add moq-video --features render                    # add the wgpu renderer
 ```

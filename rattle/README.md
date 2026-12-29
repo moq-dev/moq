@@ -1,6 +1,6 @@
 # Rattle crates
 
-Crates written in [Rattle](https://github.com/anthropics/rattle), whose proofs `snek` checks. Each is a folder here with
+Crates written in [Rattle](https://github.com/kixel-ai/rattle), whose proofs `snek` checks. Each is a folder here with
 its own `snek.toml`; the root [`snek.toml`](../snek.toml) pins what they share.
 
 | Crate | Ports |

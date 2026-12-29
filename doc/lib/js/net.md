@@ -17,7 +17,7 @@ const url = new URL("https://cdn.moq.dev/anon");
 
 // The origin is the routing table. The broadcast survives a reconnect.
 const origin = new Moq.Origin.Producer();
-const connection = await Moq.Connection.connect({
+const session = await Moq.Connection.connect({
     url,
     // For a protected path, also pass tokens: [yourToken].
     publish: origin.consume(),
@@ -48,7 +48,8 @@ route.announce();
 - **Subscriptions & `maxAge`**: `track.subscribe()` defaults to live edge only (`max: 0`). Authored tracks default to `maxAge: 0`; set a larger duration (or `null` for unlimited) if late joiners or fetches need history. Pass `{ ranges: [...] }` for time seeks, history, or live joins.
 - **Latest value**: read a status, snapshot, or renewed token with `broadcast.track(name).subscribe().ordered()` and `readFrame()`. It reads frames across groups and moves on from a group that was superseded, evicted, or aborted, so only the track's own error ends it.
 - **Group errors are gaps**: an error from a group's `readFrame()` ends only that group; continue reading the next group. Never match on error codes.
-- **Request failures**: `Moq.Errors.retry(err)` reports whether a failed track request should be retried or rerouted. For a reconnecting `Connection`, inspect its `error` and `failure` signals instead. Rust exposes `moq_net::Error::retry()` for requests and `moq_tokio::Error::is_auth()` for connection failures.
+- **Request failures**: `Moq.Errors.retry(err)` reports whether a failed track request should be retried or rerouted. For a reconnecting `Connection`, inspect its `error` and `failure` signals instead.
+- **Prefix helpers (`@moq/net/prefix`)**: subpath export with `Prefix`, `Prefixes`, `InvalidPrefix`, `parts`, `escape`, and `unescape` for path-prefix validation and matching.
 - **In-band auth** lets you inspect `connection.auth.peek()?.grant` and renew credentials by updating the `tokens` signal. To require it, pass `versions: Moq.Versions.supporting({ auth: true })` to `new Moq.Connection`. The filter keeps the default preference order. A connection rejects an empty list.
 - **URL credentials**: a caller-configured URL carrying `?jwt=` cannot be combined with non-empty `tokens` or `Dials`, including an empty `?jwt=`. A peer-supplied `GOAWAY` redirect may carry its own `?jwt=` alongside configured credentials.
 - **Publish grants**: an uncovered local broadcast is withheld and logged until a grant covers it. The connection stays up, requests for it are refused, and pending token answers settle before the check.

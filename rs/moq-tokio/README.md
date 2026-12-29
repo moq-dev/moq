@@ -4,7 +4,7 @@
 
 [![Documentation](https://docs.rs/moq-tokio/badge.svg)](https://docs.rs/moq-tokio/)
 [![Crates.io](https://img.shields.io/crates/v/moq-tokio.svg)](https://crates.io/crates/moq-tokio)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
 
 # moq-tokio
 
@@ -17,7 +17,7 @@ Establishes MoQ connections over a few different transports, all compiled in and
 - **WebSocket** as a fallback when QUIC isn't available
 - **TCP**, **TLS**, and **Unix sockets** (Unix only) via [qmux](https://crates.io/crates/qmux)
 
-Also handles TLS, certificate generation, logging setup, and reconnection logic, with Usage-derived configuration ready for binaries.
+Also handles TLS, certificate generation, logging setup, and reconnection logic, with Usage-derived configuration ready for binaries. Default Cargo features are `env-filter`, `http-cert`, `mdns`, `toml`, and `watch` (plus optional `json` and `jemalloc`).
 
 ## Examples
 

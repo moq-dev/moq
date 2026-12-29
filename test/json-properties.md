@@ -18,8 +18,9 @@ window, pushes are unique, and skips never cover received records. Shared
 `rs/moq-json/tests/window-vectors.json` fixtures pin both bytes and decoded events,
 or a refusal where `events` is absent.
 
-`just test json-properties` runs all four properties with 4096 cases and a fresh
-seed, prints that seed, then sweeps JS codec cost over document size and changed
+`just test json-properties` runs `just test audio-properties`, runs all four JSON
+properties with 4096 cases and a fresh seed (plus `@moq/signals` property tests),
+prints that seed, then sweeps JS codec cost over document size and changed
 keys. Nightly runs this recipe. Replay a failure
 with its printed settings:
 

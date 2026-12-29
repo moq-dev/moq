@@ -13,6 +13,8 @@ Inspect a running relay with [`moq`](/bin/cli) over MoQ or `curl` against its [H
 | Watch live changes | `moq ... announced [prefix] \| cat` | (none) |
 | Read a catalog or group | `moq ... --broadcast <name> fetch <track>` | `GET /fetch/<path>/<name>/<track>` |
 
+<a id="announced"></a>
+
 ## What is live
 
 ```bash
@@ -22,10 +24,13 @@ curl http://localhost:4443/announced/anon
 
 Paths are relative to the URL path and scoped by your token. `moq announced` updates live in a terminal; piped (`| cat`), it emits `+ path` / `- path` lines (or JSON lines with `--json`). Segments starting with `.` (like `.stats`) stay hidden unless named explicitly.
 
+<a id="fetch"></a>
+
 ## What is in a group
 
 ```bash
 moq --connect http://localhost:4443/anon --broadcast demo/bbb.hang fetch catalog.json | jq
+moq --connect http://localhost:4443/anon --broadcast demo/bbb.hang fetch video/hd --group 42000 --json
 curl http://localhost:4443/fetch/anon/demo/bbb.hang/catalog.json | jq
 ```
 

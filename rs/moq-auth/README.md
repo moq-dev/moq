@@ -1,8 +1,13 @@
+[![Documentation](https://docs.rs/moq-auth/badge.svg)](https://docs.rs/moq-auth)
+[![Crates.io](https://img.shields.io/crates/v/moq-auth.svg)](https://crates.io/crates/moq-auth)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/moq-dev/moq/blob/main/LICENSE-MIT)
+
 # moq-auth
 
 The authorization contract for Media over QUIC: the request a relay sends per
 session, the grant an auth server answers with, the lease a session holds, the
-HTTP client that drives it, and the JWT a client presents in its query.
+HTTP client that drives it (`client` feature, enabled by default), the
+embeddable reference server (`serve` feature), and the JWT a client presents.
 
 For the contract, the relay flags, and worked examples, see
 **[Authentication Documentation](https://github.com/moq-dev/moq/blob/main/doc/bin/relay/auth.md)**.

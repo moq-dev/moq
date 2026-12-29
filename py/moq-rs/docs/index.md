@@ -38,9 +38,13 @@ asyncio.run(main())
    connect
    ClientTls
    QuicConfig
+   CongestionControl
+   IdleTimeouts
+   idle_timeout_defaults
    WebSocketConfig
    Backoff
    ReconnectMode
+   SessionOrigins
    Handover
    Redirect
    Restart
@@ -48,12 +52,16 @@ asyncio.run(main())
    Session
    Request
    Transport
+   ConnectionPhase
+   ConnectionState
+   Credential
    GrantConsumer
    Tokens
    TokenWatch
    TokenStatus
    TokenVerdict
    Grant
+   versions
 ```
 
 ## Publishing
@@ -174,20 +182,30 @@ Every importer takes a broadcast; single-track imports choose a `Named` or `Requ
    TrackStreamProducer
    ContainerProducer
    ContainerInit
+   ContainerFormat
+   AudioInit
+   AudioFormat
    VideoInit
+   VideoFormat
    Timebase
    TrackConsumer
    GroupConsumer
+   DecodeStart
    Named
    Requested
+   Target
    MediaFrame
+   Read
+   Gap
+   End
+   Unknown
    catalog
 ```
 
 ## JSON tracks
 
 `moq.json` mirrors the `moq-json` crate: each type wraps a track from the
-broadcast, and producers advertise it in the catalog.
+broadcast; snapshot and stream producers also advertise it in the catalog (windows are raw tracks).
 
 ```{eval-rst}
 .. currentmodule:: moq.json
@@ -198,8 +216,15 @@ broadcast, and producers advertise it in the catalog.
 
    SnapshotProducer
    StreamProducer
+   WindowProducer
    SnapshotConsumer
    StreamConsumer
+   WindowConsumer
+   WindowEvent
+   WindowEventPush
+   WindowEventPop
+   WindowEventSkip
+   WindowEventUnknown
    Timed
 ```
 
@@ -242,8 +267,10 @@ Rust side ([`moq-ffi`](https://crates.io/crates/moq-ffi)).
    media.Container
    Timestamp
    Frame
+   FrameHeader
    media.MediaFrame
    Datagram
+   DatagramInfo
    media.Video
    media.VideoHint
    media.VideoProperties
@@ -251,6 +278,12 @@ Rust side ([`moq-ffi`](https://crates.io/crates/moq-ffi)).
    media.Audio
    media.AudioFormat
    Subscription
+   Range
+   Bound
+   Order
+   Delay
+   Position
+   Compression
    TrackInfo
    TrackRefresh
    FetchGroupOptions
@@ -270,6 +303,9 @@ Rust side ([`moq-ffi`](https://crates.io/crates/moq-ffi)).
    :nosignatures:
 
    Error
+   ErrorScope
+   ProtocolError
+   ProtocolKind
    is_auth
    is_shutdown
    protocol_error

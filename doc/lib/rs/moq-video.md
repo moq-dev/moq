@@ -14,8 +14,9 @@ Native Rust equivalent of `getUserMedia` + WebCodecs + GPU rendering, with no FF
 | --- | --- | --- |
 | `capture` | Camera, display, window, or app capture (apps on macOS only, the app's own screen on iOS) | AVFoundation + ScreenCaptureKit (macOS), AVFoundation + ReplayKit (iOS), V4L2 + X11/Portal/PipeWire (Linux), Media Foundation + Windows.Graphics.Capture (Windows) |
 | `encode` | Raw frames to H.264/H.265/AV1 tracks | VideoToolbox, Media Foundation, NVENC, Vulkan Video, VA-API (the only AV1 encoder), V4L2 M2M (including NVIDIA Jetson), MediaCodec (Android), OpenH264 (`openh264`) or kodecs-h264 (`kodecs-h264-encode`) |
-| `decode` | Subscribed tracks back to frames | VideoToolbox, Media Foundation/DXVA, NVDEC, VA-API, V4L2 M2M (including NVIDIA Jetson), MediaCodec (Android), kodecs-h264 (software H.264, always built in), libvpx (`vpx` for VP8/VP9) |
+| `decode` | Subscribed H.264/H.265/AV1 (plus VP8/VP9 via `vpx`) tracks back to frames | VideoToolbox, Media Foundation/DXVA, NVDEC, VA-API, V4L2 M2M (including NVIDIA Jetson), MediaCodec (Android), kodecs-h264 (software H.264, always built in), libvpx (`vpx` for VP8/VP9) |
 | `render` | Zero-copy `wgpu` texture rendering | Metal, Vulkan, DX12 |
+| `thumbnail` & `convert` | Periodic JPEG/PNG preview generation and pixel-format conversion | Pure Rust |
 | `gpu` | One GPU's sessions, memory, load, and health, for deciding whether another encode or decode fits (Linux only) | NVIDIA, AMD, Intel; a value the driver does not report is `None` |
 
 - **Hardware first, loaded dynamically**: selects GPU codecs automatically at runtime and keeps frames GPU-resident across capture, encode, decode, and render where supported. Pin a specific Linux GPU via `Device::Render("/dev/dri/renderD128".into())`.

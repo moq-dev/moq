@@ -13,7 +13,7 @@ Start with the [web components](#web-components) for media playback or publishin
 
 | Package | Purpose |
 | --- | --- |
-| [`@moq/net`](/lib/js/net) | Core pub/sub: connections, origins, broadcasts, tracks, groups, frames, discovery. |
+| [`@moq/net`](/lib/js/net) | Core pub/sub: connections, origins, broadcasts, tracks, groups, frames, discovery (`@moq/net/prefix` for prefix matching). |
 | [`@moq/hang`](/lib/js/hang) | Media catalog schemas, containers (`legacy`, `loc`, `cmaf`), and wall-clock helpers. |
 | [`@moq/watch`](/lib/js/watch) | Subscribe, decode, and render media (`<moq-watch>` + optional UI overlay). |
 | [`@moq/publish`](/lib/js/publish) | Capture, encode, and publish media (`<moq-publish>` + optional UI overlay). |
@@ -22,7 +22,7 @@ Start with the [web components](#web-components) for media playback or publishin
 | [`@moq/auth`](/lib/js/auth) | Relay auth contract schemas and JWT signing/verification. |
 | [`@moq/signals`](/lib/js/signals) | Reactive primitives powering all `@moq/*` state. |
 | [`@moq/clock`](/lib/js/clock) | Typed `Duration`, `Instant`, `Wall`, and deterministic test clock. |
-| [`@moq/qmux`](https://www.npmjs.com/package/@moq/qmux) | QMux WebSocket fallback transport (used automatically by `@moq/net`). |
+| [`@moq/qmux`](/lib/js/api/qmux) | QMux WebSocket fallback transport (used automatically by `@moq/net`). |
 | [`@moq/libav`](/lib/js/api/libav) | Opus/AAC WebCodecs fallback loaded automatically where `AudioDecoder` is missing (LGPL-2.1+). |
 | [`@moq/msf`](/lib/js/api/msf) | IETF MSF catalog support. |
 | [`@moq/obs`](https://github.com/moq-dev/obs/tree/main/js) | Configure a user's local OBS Studio for MoQ from a web page. |

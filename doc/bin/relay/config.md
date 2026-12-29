@@ -14,6 +14,8 @@ Run `moq-relay relay.toml`. Every key is also a CLI flag and `MOQ_*` environment
 bind = "[::]:443"                    # QUIC (UDP). Omit for a stream-only relay.
 # version = ["moq-lite-07"]          # Restrict accepted protocol versions.
 timeout = "30s"                      # Handshake + auth deadline, also closing HTTP connections that make no progress ("none" waits forever).
+# preferred_v4 = "198.51.100.1:443"  # Optional unicast IPv4 QUIC preferred_address for anycast relays.
+# preferred_v6 = "[2001:db8::1]:443" # Optional unicast IPv6 QUIC preferred_address.
 
 [listen.tls]
 cert = "cert.pem"                    # Certificate chain and private key (auto-reloaded on change).
@@ -104,6 +106,9 @@ io_uring = false                     # Experimental Linux 6.12+ io_uring workers
 ## \[web]
 
 ```toml
+[web]
+ws = true                            # Serve WebSocket fallback on [web.http] / [web.https].
+
 [web.http]
 listen = "[::]:4443"                 # HTTP: /certificate.sha256, /announced, /fetch, /health, /ready, ws:// fallback.
 
@@ -155,11 +160,13 @@ bind = "[::]:4443"
 cert = ["cluster.pem"]                               # Omit both cert and key to reuse the [listen.tls] pair.
 key = ["cluster.key"]
 root = ["cluster-ca.pem"]                            # Required. Only this CA admits cluster peers.
+max_handshakes_per_source = 4                        # Simultaneous pre-handshake connections per IPv4 or IPv6 /64.
 
 [cluster.lan]                                        # Automatic mDNS peer discovery on a LAN.
 enabled = true
 # secret = "/etc/moq/cluster.key"                    # Optional 64-hex-char shared secret, for relays only.
 # app = "default"
+# priority = 0                                       # Route priority (-128..127) for LAN peers.
 ```
 
 See [Clustering](/bin/relay/cluster).
@@ -230,7 +237,7 @@ mode = "full"                        # "off", "aggregate" (default when [interna
 prefix = ".stats"                    # Published at <level>/<prefix>/node/<node>.
 interval = "1s"                      # Snapshot interval.
 node = "sjc/1"                       # Node label for clustered stats.
-depth = 1                            # Bucket tracks by first N segments of the full path.
+depth = 0                            # Bucket tracks by first N segments of the full path (0 = one bucket per level).
 linger = "5m"                        # Keep empty bucket tracks and still-read broadcasts this long.
 max_tiers = 64                       # Most distinct named tiers until restart, at least 1 (full mode only).
 max_entries_per_prefix = 256         # Most paths counted apart directly beneath any prefix (full mode only).

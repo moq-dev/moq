@@ -12,5 +12,6 @@ moq ... --broadcast event import --report --echo-path viewers ts < feed.ts
 moq ... --broadcast event export report       # publisher stats as JSON lines
 moq ... --broadcast event export health       # graded health verdicts
 moq ... --broadcast event export --echo alice ts > out.ts
+moq ... --broadcast event play --echo alice
 moq ... --broadcast viewers export echo       # collect viewer feedback
 ```

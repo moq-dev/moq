@@ -493,7 +493,7 @@ output. The player's own count, which its stats panel shows, is read alongside:
   a trim, in either player.
 - `accelerated_ms`: `audio.out.stats.accelerated`, the media the time stretch removed by
   playing faster. Inaudible by design, so it is reported rather than budgeted.
-- `clicks`, `buzz_ms`: what the [click detector](#clicks) found at the output, from the tap.
+- `clicks`, `buzz_ms`: what the [click detector](#clicks-and-clipping) found at the output, from the tap.
   Reported rather than budgeted until the playout fixes remove the known discontinuities. Unset
   natively.
 - `stalled`: the share of the window the ring spent stalled, refilling rather than playing. A gap

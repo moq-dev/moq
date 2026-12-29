@@ -160,6 +160,8 @@ On `moq-lite-07` (the default), clients can present fresh JWTs over a live sessi
 | `root` | Base path (optional). |
 | `publish` | Prefixes allowed to publish under `root` (`""` = everything; omitted = none). |
 | `subscribe` | Prefixes allowed to subscribe to under `root`. |
+| `push` | Prefixes allowed to push tracks under `root` (over `kixel-00-wip`). |
+| `listen` | Prefixes allowed to listen for pushed tracks under `root` (over `kixel-00-wip`). |
 | `exp`, `iat`, `nbf` | Standard JWT timestamps (`exp` closes or drops the grant at expiry). |
 | `jti` | Optional token ID (`moq auth sign --id`) for revocation tracking. |
 | `iss`, `sub` | Accepted and ignored. |
@@ -220,7 +222,7 @@ cert = "/etc/moq/relay.pem"
 key = "/etc/moq/relay.key"
 ```
 
-Set default rights in `[mtls]` or with flags such as `--mtls-publish '' --mtls-subscribe '' --mtls-link peer` for a relay mesh. In the TOML file watched by `moq auth serve`, key each certificate rule by its SHA-256 fingerprint.
+Set default rights in `[mtls]` or with flags such as `--mtls-publish '' --mtls-subscribe '' --mtls-link peer` for a relay mesh. Per-certificate rules also accept `push` and `listen` alongside `publish`, `subscribe`, `link`, `tier`, and `revoked`. In the TOML file watched by `moq auth serve`, key each certificate rule by its SHA-256 fingerprint.
 
 **To revoke a certificate, set `revoked = true`.** The server refuses any verified chain containing that leaf, intermediate, or root, even if the leaf has its own grant or the `[mtls]` defaults change. A relay that reports only the leaf allows only leaf revocation. With `--revalidate`, live sessions pick up a change at their next revalidation. Otherwise, call `moq auth revalidate` to ask the relay to re-check live sessions.
 
@@ -289,7 +291,7 @@ The 0.14 relay's auth flags moved to `moq auth serve`, and the relay points
 | `--auth-public PREFIX` | `--public-publish PREFIX --public-subscribe PREFIX` |
 | `--auth-public-publish` / `--auth-public-subscribe` | `--public-publish` / `--public-subscribe` |
 | `--auth-public-api URL` | your own server answering the contract |
-| `--auth-mtls-tier LABEL` | `--tier LABEL` (one tier per server) |
+| `--auth-mtls-tier LABEL` | `--tier LABEL` (one tier per server on CLI, or per-certificate `tier` in TOML) |
 | `listen.tls.root` alone admitting a peer unscoped | `--mtls-publish '' --mtls-subscribe '' --mtls-link peer` |
 | `--auth-api` (token or proxy mode), `Cache-Control` | `--auth-url` pointed at any server answering the contract; `revalidate` and `expires` in the grant |
 | `--auth-domain` | your server reads `host` (present over plaintext too) and decides |

@@ -34,9 +34,10 @@ Install [Just](https://github.com/casey/just),
 [FFmpeg](https://ffmpeg.org/download.html), then:
 
 ```bash
-just install
 just
 ```
+
+Run `just install` only when contributing and running `just check` or `just fix` outside Nix.
 
 Windows users should run `.\sh\setup.bat` from the repository root first; see [Development](/setup/dev#windows).
 

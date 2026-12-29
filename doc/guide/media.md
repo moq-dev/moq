@@ -16,7 +16,7 @@ Start with **H.264 + Opus** if you want playback everywhere without transcoding.
 | **H.264 (AVC)** | Yes | Yes | Yes | Yes | Best universal baseline; hardware encode/decode almost everywhere. |
 | **H.265 (HEVC)** | Yes (HW) | Partial | Yes | Yes (HW) | Great compression on Apple/mobile; check desktop Linux/Firefox HW support. |
 | **VP9** | Yes | Yes | Partial | Builds with the `vpx` feature | Strong WebCodecs support in Chromium/Firefox; inconsistent on iOS. |
-| **AV1** | Yes | Yes | Newer Apple HW | NVIDIA only | Best bitrate efficiency; slower software encode without recent GPUs. |
+| **AV1** | Yes | Yes | Newer Apple HW | NVIDIA / Jetson (Linux) | Best bitrate efficiency; slower software encode without recent GPUs. |
 | **Opus** | Yes | Yes | Yes (via `@moq/libav` fallback where needed) | Yes | Best default for low-latency audio and voice. |
 | **AAC** | Yes | Yes | Yes | Yes | Use when ingesting RTMP/RTSP/HLS sources without re-encoding audio. |
 
@@ -58,11 +58,11 @@ Different knobs control different parts of the pipeline:
 
 | Knob | Where | What it controls |
 | --- | --- | --- |
-| `delay="auto"` (default) | `<moq-watch>` / `moq play` | Adaptive [audio jitter](/concept/audio-jitter) buffer: starts tight, grows during stalls, shrinks back smoothly. |
-| `delay="300ms"` | `<moq-watch>` / `moq play` | Fixed playout buffer behind live. Smaller = lower latency, less headroom for network jitter. |
+| `delay="auto"` / `--delay auto` (default) | `<moq-watch>` / `moq play` | Adaptive [jitter](/concept/audio-jitter) buffer: tracks arrival jitter across audio and video, grows during stalls, and shrinks back smoothly. Bound it with `delay-min`/`delay-max` (`--delay-min`/`--delay-max`). |
+| `delay="300ms"` / `--delay 300ms` | `<moq-watch>` / `moq play` | Fixed playout buffer behind live. Smaller = lower latency, less headroom for network jitter. |
 | `delay="instant"` | `<moq-watch>` | Paint video frames immediately with audio disabled (ideal for camera walls and teleop video). |
-| `stretch="200ms"` | `<moq-watch>` / `moq play` | Max audio lag absorbed by time-stretching before skipping forward (`"0"` disables). |
-| `lookahead="30s"` | `<moq-watch>` / `moq play` | Buffer ahead of live for faster-than-real-time bursts (e.g., AI TTS). Keep `0` for normal live streams. |
+| `stretch="200ms"` / `--stretch 200ms` | `<moq-watch>` / `moq play` | Max audio lag absorbed by time-stretching before skipping forward (`"0"` disables). |
+| `lookahead="30s"` / `--lookahead 30s` | `<moq-watch>` / `moq play` | Buffer ahead of live for faster-than-real-time bursts (e.g., AI TTS). Keep `0` for normal live streams. |
 | `--max-age 30s` | `moq import` | How long past groups stay available to late joiners, seeking, and HLS. A relay can drop them sooner when its [cache](/bin/relay/config#cache) is short on memory or they sit idle. **Does not add playback latency.** |
 
 ## Measuring quality
@@ -70,6 +70,6 @@ Different knobs control different parts of the pipeline:
 Turn on publisher reports and viewer feedback to measure glass-to-glass health instead of guessing:
 
 - **CLI**: publish with `--report --echo-path viewers`, then inspect live grades with `moq ... export health` and `moq ... export echo` ([CLI reports](/bin/cli/reports)).
-- **Browser**: set `stats` and `echo-path="viewers"` on `<moq-publish>`, set `echo="<viewer-id>"` on `<moq-watch>`, or read `player.feedback()` locally ([Stats](/concept/stats#media-reports)).
+- **Browser**: set `stats` and `echo-path="viewers"` on `<moq-publish>`, set `echo="<viewer-id>"` on `<moq-watch>`, observe `el.out.quality` / `el.out.state` locally, or read `player.feedback()` on headless `Watch.Player` ([Stats](/concept/stats#media-reports)).
 
 `.echo` feedback is deprecated: 0.23.0 replaces it with `feedback` over `LISTEN`/`PUBLISH`.

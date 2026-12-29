@@ -17,7 +17,7 @@ A publisher can advertise a stats track (`stats: { track }`) and solicit viewer 
 - **CLI**: `moq import --report` and `--echo-path <path>`; `moq export --echo <name>` or `moq play --echo <name>`; read them with `moq export report`, `moq export health`, and `moq export echo`. See [Reports and feedback](/bin/cli/reports).
 - **Browser**: `<moq-publish stats echo-path="...">` and `<moq-watch echo="...">`.
 
-`.echo` feedback broadcasts are deprecated: 0.23.0 replaces them with `feedback` over `LISTEN`/`PUBLISH`. Publisher stats and health grading stay.
+`.echo` feedback broadcasts are deprecated: 0.23.0 replaces them with `feedback` over pushed tracks (`push`/`listen`, `LISTEN`/`PUBLISH` on the wire). Publisher stats and health grading stay.
 
 ### Contribution link
 
@@ -121,10 +121,10 @@ Each `publisher` (egress) and `subscriber` (ingress) entry reports cumulative co
 
 `lag` and `drift` histograms count bytes in disjoint buckets keyed by exclusive upper edge (`50ms`, `100ms`, `250ms`, `500ms`, `1s`, `2s`, `5s`, `inf`); empty buckets are omitted.
 
-Each per-path `Usage` value also has an ingress-only `publishers` list of the sorted,
-deduplicated opaque publisher IDs currently active on that path, capped at 64 IDs and
-omitted when empty. It appears in bucket `paths` entries and in prefix `self` and `children`
-entries. The list is live even though the other `Usage` counters are cumulative.
+Each per-path `Usage` value also carries two live fields alongside its cumulative counters:
+
+- `publishers` (ingress only): sorted, deduplicated opaque publisher IDs currently active on that path, capped at 64 IDs and omitted when empty. Appears in bucket `paths` entries and in prefix `self` and `children` entries.
+- `announced`: Unix timestamps in milliseconds (`{ publisher?, subscriber? }`) recording when each side began holding the path announced on bucket `paths` entries.
 
 ### Presence
 
@@ -145,4 +145,4 @@ Each label or tier reports session, wire, and routing counters:
 | `announces_peak` / `subscriptions_peak` / `tracks_peak` | Highest simultaneous counts held by any single session (compare with `[limits.*]`). |
 | `routes` | Cluster routing counters: `changed`, `rewritten`, `sent`/`received` (`dead`, `drain`), `refused` (`path`, `scope`, `looped`), and `closed` (`stalled`, `malformed`, `role`, `unasked`, `other`). |
 
-All counter tracks are compressed JSON snapshots (full frame 0 + RFC 7396 merge-patch deltas). Counters are cumulative per node identity: subtract two snapshots to compute rates, and treat a new identity, a new bucket `<epoch>`, or a decreasing counter as a reset. The on-demand presence and prefix tracks count only while someone subscribes, so never subtract across two subscriptions. See [`moq-stats`](https://docs.rs/moq-stats) for the full JSON schemas.
+Counter tracks (`totals.json`, `bucket.<epoch>.json`, `presence.json`, `prefix.json`) are compressed JSON snapshots (full frame 0 + RFC 7396 merge-patch deltas), whereas `outcomes.json` is an append stream (`moq_json::stream`, one outcome per frame, one group per nonempty interval). Counters are cumulative per node identity: subtract two snapshots to compute rates, and treat a new identity, a new bucket `<epoch>`, or a decreasing counter as a reset. The on-demand presence and prefix tracks count only while someone subscribes, so never subtract across two subscriptions. See [`moq-stats`](https://docs.rs/moq-stats) for the full JSON schemas.

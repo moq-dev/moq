@@ -9,6 +9,7 @@ It's designed to be run in a datacenter, relaying media across multiple hops to 
 
 Configure it with flags, environment variables, or a TOML file passed as the argument (`moq-relay relay.toml`).
 Run `moq-relay --help` for every setting, or see the [configuration guide](https://doc.moq.dev/bin/relay/config) and an example [localhost.toml](https://github.com/moq-dev/moq/blob/main/demo/relay/localhost.toml).
+When embedding as a library, `default-features = false` drops the standalone server features (`metrics`, `toml`, `uring`, `web`); optional `jemalloc` is also available.
 
 ## Install
 

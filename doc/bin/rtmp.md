@@ -11,6 +11,9 @@ description: RTMP and Enhanced RTMP ingest, playback, and restreaming
 # Accept an OBS/FFmpeg push (server: rtmp://host:1935/live, any stream key)
 moq --connect https://relay.example.com/anon --broadcast live.hang import rtmp --listen '[::]:1935'
 
+# Pull from a remote RTMP server (URL must be rtmp[s]://host[:port]/<app>/<key>)
+moq --connect https://relay.example.com/anon --broadcast live.hang import rtmp --connect 'rtmp://origin.example.com/live/<key>'
+
 # Serve a MoQ broadcast to RTMP players
 moq --connect https://relay.example.com/anon --broadcast live.hang export rtmp --listen '[::]:1935'
 ffplay rtmp://localhost:1935/live

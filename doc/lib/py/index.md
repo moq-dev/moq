@@ -77,11 +77,11 @@ async def main():
         broadcast = route.broadcast
 
         # Already-encoded frames: the catalog is filled from the bitstream
+        catalog_producer = moq.media.CatalogProducer(broadcast)
         audio = moq.media.TrackProducer.audio(broadcast, moq.media.AudioInit(format=moq.media.AudioFormat.opus(), data=opus_init_bytes))
-        audio.write_frame(payload, moq.media.CatalogProducer(broadcast).now())
+        audio.write_frame(payload, catalog_producer.now())
 
         # Or raw pixels, encoded inside the binding (VideoToolbox, Media Foundation, NVENC, openh264)
-        catalog_producer = moq.media.CatalogProducer(broadcast)
         video = await moq.video.Producer.open(
             catalog_producer,
             moq.video.EncoderInput(format=moq.video.PixelFormat.rgba(), width=1280, height=720, framerate=moq.video.FrameRate(numerator=30000, denominator=1001)),
@@ -114,7 +114,7 @@ asyncio.run(main())
 
 See [What every binding can do](/lib/#what-every-binding-can-do) and [Layers](/lib/layers) for the shared API (`moq`, `moq.media`, `moq.json`, `moq.audio`, `moq.video`).
 
-- **Async & lifecycle**: `async with` on a client/session drains gracefully on clean exit and cancels on exception. Await one `video.write()` at a time per encoder (`moq.Error.Busy` on overlap). Drop decoded `moq.video.Consumer` frames promptly to avoid stalling hardware decoder buffers.
+- **Async & lifecycle**: `async with` on a client/session drains gracefully on clean exit and cancels on exception. Configure reconnect policy with `moq.ReconnectMode` (`ONCE` or `REDIAL`), origin sharing with `moq.SessionOrigins`, and encoder color/latency presets with `moq.video.Color` / `moq.video.Preset`. Await one `video.write()` at a time per encoder (`moq.Error.Busy` on overlap). Drop decoded `moq.video.Consumer` frames promptly to avoid stalling hardware decoder buffers.
 - **Fork before using moq**: a process forked after its parent used moq can't use it, and every new call raises `RuntimeError`. Fork first (importing moq and building a config are fine), or start workers with `multiprocessing.get_context("spawn")`, since `fork` is the Linux default before Python 3.14.
 - **Timestamps**: exact `moq.Timestamp(value, scale)` records (or `Timestamp.unscaled(key)` on untimed tracks); use `CatalogProducer.now()` for the broadcast clock.
 - **Every message**: by default a raw track serves only its newest group, so a chat or event log silently loses most messages. To deliver them all, set both sides: `TrackInfo(max_age=None)` on the publisher and `Subscription(ranges=[moq.Range(start=moq.Timestamp.unscaled(0))])` on the subscriber, a range starting at time 0 on any track. Iterate the track and read every frame of each group for publish order: the track's `read_frame()` returns only a group's first frame, and `recv_group()` returns held groups newest first. Caches still drop idle groups (after 30 seconds by default), so this replays recent messages, not a full history.

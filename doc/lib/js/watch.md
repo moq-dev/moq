@@ -39,6 +39,7 @@ Browser media player: subscribes to a broadcast, picks the best rendition for th
 | `backend` | Canvas renderer: `"auto"` (default: WebGPU then Canvas2D), `"webgpu"`, or `"2d"`. |
 | `follow` | Follow announcements and publisher restarts (default on). |
 | `catalog-format` | `"hang"`, `"msf"`, or `"manual"` (auto-detected from name by default). |
+| `video-priority`, `audio-priority` | Signed MoQ subscription priorities (`-128..127`) for video and audio tracks. |
 | `versions` | Comma-separated protocol version override. |
 | `echo` | Viewer name for publishing playback [feedback](/concept/stats#media-reports) when solicited by the catalog. Deprecated: 0.23.0 replaces it with `feedback`. |
 | `out-of-sync` | Read-only. Set when a player inside [`<moq-sync>`](#playing-in-step) plays independently. |
@@ -56,7 +57,7 @@ el.out.state.subscribe((state) => {
 });
 ```
 
-`live` is false while `mode="dvr"` plays history, `audioBlocked` is true until a gesture unlocks audio, and `videoHidden` says why hidden video is not downloading. The signals behind it stay available, such as `el.broadcast.out.status` and `el.video.out.error`.
+On `paused`, `buffering`, and `playing`, `live` is false while `mode="dvr"` plays history; on `buffering` and `playing`, `audioBlocked` is true until a gesture unlocks audio and `videoHidden` says why hidden video is not downloading. The signals behind it stay available, such as `el.broadcast.out.status` and `el.video.out.error`.
 
 ### Quality
 
@@ -107,7 +108,7 @@ The group replaces each member's delay, including automatic bounds, while they p
 
 A player missing a clock or outside the cap plays at its own delay and carries `out-of-sync` until it can rejoin. DVR mode, `delay="instant"` and nonzero `lookahead` are incompatible with the shared live clock. These players also play independently and report an error. A group delay larger than its cap prevents everyone from joining.
 
-For [programmatic playback](#without-the-element), pass the same `timeline` to each player, or use the element's `timeline` property to join an existing group.
+For [programmatic playback](#without-the-element), pass the same `timeline` to each player, or use `<moq-sync>`'s `timeline` property to join an existing group.
 
 ```ts
 import * as Moq from "@moq/net";
