@@ -523,8 +523,37 @@ export class Encoder {
 		const overrun = new Bucket();
 		let paying: number | undefined;
 		let budget = 0;
+		// The scaled delta frame that took the last new bitrate, until its output shows what that cost.
+		let retuned: number | undefined;
+		// Whether to draw frames at the encoder's size, once a new bitrate cost a keyframe it shouldn't have.
+		let drawing = false;
+		let resize: ((frame: VideoFrame, size: Size) => VideoFrame) | undefined;
 		effect.watch(this.#live, (live) => {
 			if (live) budget = live.rate;
+		});
+
+		// The last frame encoded before the latest reset: whatever the codec still outputs up to it belongs
+		// to the abandoned group. A timestamp rather than a count, since a realtime encoder may drop a
+		// frame without an output.
+		let discardBefore: number | undefined;
+		const reset = () => {
+			producer.reset();
+			quantizer?.control.reset();
+			overrun.level = 0;
+			discardBefore = lastEncoded;
+			// Kept until a frame is admitted, so a zero grant restarts on a keyframe once one returns.
+			this.#cut = true;
+		};
+		// An uplink too slow for what is queued would spend its new rate on stale video, so abandon the open
+		// group, whose stream drops what the page still holds.
+		effect.run((effect) => {
+			const cuts = effect.get(this.#reservation)?.reservation.cuts;
+			if (!cuts) return;
+			let last = cuts.peek();
+			effect.watch(cuts, (cuts) => {
+				if (cuts > last) reset();
+				last = cuts;
+			});
 		});
 
 		// An explicit cap can change the constant-bitrate config immediately. Quantizer mode takes
@@ -543,6 +572,8 @@ export class Encoder {
 		effect.spawn(async () => {
 			const encoder = new VideoEncoder({
 				output: (frame: EncodedVideoChunk) => {
+					// Neither published nor counted, even once the replacement group has started.
+					if (discardBefore !== undefined && frame.timestamp <= discardBefore) return;
 					if (lastOutput !== undefined && frame.timestamp <= lastOutput) {
 						this.#abort(
 							new Error(`encoder reordered a frame at ${frame.timestamp}us behind ${lastOutput}us`),
@@ -554,6 +585,9 @@ export class Encoder {
 					const key = frame.type === "key";
 					if (key) {
 						lastKeyframe = frame.timestamp;
+						// Chrome rekeys on every new bitrate while it scales the input, which the probe's
+						// unscaled frames don't show. Following each grant would then emit one per grant.
+						if (frame.timestamp === retuned) drawing = true;
 					}
 
 					this.#out.stats.update((stats) => ({
@@ -631,7 +665,19 @@ export class Encoder {
 					const qp = quantizer.control.next(frame.timestamp, keyFrame, bitrate);
 					options[quantizer.scale.codec] = { quantizer: qp };
 				}
-				encoder.encode(frame, options);
+				// Never back to the encoder's own scaling, since switching costs a keyframe too.
+				const size = configured;
+				if (!drawing || !size || !scales(frame, size)) {
+					encoder.encode(frame, options);
+					return;
+				}
+				resize ??= resizer();
+				const drawn = resize(frame, size);
+				try {
+					encoder.encode(drawn, options);
+				} finally {
+					drawn.close();
+				}
 			};
 
 			effect.run((effect) => {
@@ -719,6 +765,7 @@ export class Encoder {
 							const retune = keyFrame || live?.detected.retunes;
 							if (retune && !quantizer && configured && configured.bitrate !== bitrate) {
 								configure({ ...configured, bitrate });
+								if (!keyFrame && scales(frame, configured)) retuned = frame.timestamp;
 							}
 							if (keyFrame) {
 								lastKeyframe = frame.timestamp;
@@ -1259,6 +1306,25 @@ function fit(size: Size, ceiling: Size, align: number): Size {
 	const aligned = scaleAligned(size, 1, align);
 	if (aligned.width <= ceiling.width && aligned.height <= ceiling.height) return aligned;
 	return scaleAligned(size, Math.min(ceiling.width / size.width, ceiling.height / size.height), align);
+}
+
+// Whether an encoder configured for `size` has to scale `frame`.
+function scales(frame: VideoFrame, size: Size): boolean {
+	const { width, height } = frame.visibleRect ?? { width: frame.codedWidth, height: frame.codedHeight };
+	return width !== size.width || height !== size.height;
+}
+
+// Returns a function that draws a frame at another size, reusing one canvas. The caller closes both.
+function resizer(): (frame: VideoFrame, size: Size) => VideoFrame {
+	const canvas = new OffscreenCanvas(1, 1);
+	const context = canvas.getContext("2d", { alpha: false });
+	if (!context) throw new Error("video scaling needs Canvas2D");
+	return (frame, { width, height }) => {
+		if (canvas.width !== width) canvas.width = width;
+		if (canvas.height !== height) canvas.height = height;
+		context.drawImage(frame, 0, 0, width, height);
+		return new VideoFrame(canvas, { timestamp: frame.timestamp, duration: frame.duration ?? undefined });
+	};
 }
 
 // One black I420 picture the size of `config`, in limited range like most encoders expect.

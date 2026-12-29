@@ -1387,6 +1387,8 @@ interface Hooks {
 	demandPending: (demand: Demand) => Getter<bigint | undefined>;
 	/** Whether a subscriber, not just a held info lookup, wants the track; assigned by `track.ts`. */
 	demandSubscribed: (demand: Demand) => boolean;
+	/** The furthest position the demand's track reached. */
+	demandLargest: (demand: Demand) => Getter<Position | undefined>;
 	/**
 	 * How many subscriptions each audience holds on the track, whether or not they want it now.
 	 * Mirrors the Rust `Demand::poll_state_in`; assigned by `track.ts`.
@@ -1524,6 +1526,11 @@ interface Hooks {
 	 * forwarding it. Readers await `finished()` instead. Assigned by `track.ts`.
 	 */
 	subscriberEnd: (subscriber: Subscriber) => Position | undefined;
+	/**
+	 * The demand of the producer this subscriber reads directly, as a session serves a track published here,
+	 * or undefined for one following a received route. Assigned by `track.ts`.
+	 */
+	subscriberDemand: (subscriber: Subscriber) => Demand | undefined;
 	/** What this subscriber resolves its ranges against, for a test. Assigned by `track.ts`. */
 	subscriberHoldings: (subscriber: Subscriber) => Holdings;
 	/**

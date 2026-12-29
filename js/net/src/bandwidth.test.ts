@@ -2,9 +2,11 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
-import { Allocator, allocate, audience, Plan, Viewers, type Want } from "./bandwidth.ts";
+import { Allocator, allocate, audience, cut, Plan, Viewers, type Want } from "./bandwidth.ts";
+import type { Newest, Progress } from "./egress.ts";
 import { hooks } from "./internal.ts";
-import { Producer as TrackProducer } from "./track.ts";
+import { Timestamp } from "./time.ts";
+import { type Demand, Producer as TrackProducer } from "./track.ts";
 import { Observed } from "./util/observed.ts";
 
 let installed: Installed;
@@ -597,6 +599,130 @@ test("lowest follows the lowest reading connection", async () => {
 	expect(reservation.peek()).toBeUndefined();
 	expect(backup.allocator.reserve(track(VIDEO).demand(), 1).peek()).toBe(1);
 	backup.allocator.close();
+});
+
+/** A track whose newest group owes `outstanding`, by default with its first frame across. */
+function behind(track: Demand, newest: Partial<Newest> = {}) {
+	return new Map([
+		[
+			track,
+			{
+				group: 1n,
+				outstanding: 20_000,
+				headAcked: true,
+				afterHead: 20_000,
+				waiting: false,
+				progress: {},
+				...newest,
+			},
+		],
+	]);
+}
+
+test("a cut counts for a track behind on a connection that reads it, alone or through lowest", () => {
+	const primary = connection(2_000_000);
+	const backup = connection(5_000_000);
+	const producer = track(VIDEO);
+	const sibling = track(VIDEO);
+	hooks.subscribeIn(sibling, undefined, primary.audience);
+	const single = primary.allocator.reserve(producer.demand(), 10_000_000);
+	using both = Allocator.lowest([primary.allocator, backup.allocator]).reserve(producer.demand(), 10_000_000);
+	using other = primary.allocator.reserve(sibling.demand(), 10_000_000);
+	const cutOn = ({ allocator }: typeof primary) =>
+		cut(allocator, { limit: 10_000, tracks: behind(producer.demand()) });
+
+	// Nobody reads it, so it queued nothing.
+	cutOn(primary);
+	expect([single.cuts.peek(), both.cuts.peek()]).toEqual([0, 0]);
+
+	hooks.subscribeIn(producer, undefined, primary.audience);
+	cutOn(primary);
+	cutOn(backup);
+	expect([single.cuts.peek(), both.cuts.peek()]).toEqual([1, 1]);
+
+	hooks.subscribeIn(producer, undefined, backup.audience);
+	cutOn(backup);
+	expect([single.cuts.peek(), both.cuts.peek()]).toEqual([1, 2]);
+	expect(other.cuts.peek()).toBe(0);
+
+	primary.allocator.close();
+	backup.allocator.close();
+});
+
+test("a cut counts even where a higher priority leaves the track no share", () => {
+	const { allocator, audience } = connection(64_000);
+	const audio = track(AUDIO);
+	const video = track(VIDEO);
+	hooks.subscribeIn(audio, undefined, audience);
+	hooks.subscribeIn(video, undefined, audience);
+	using _voice = allocator.reserve(audio.demand(), 64_000);
+	using share = allocator.reserve(video.demand(), 1_000_000);
+	expect(share.peek()).toBe(0);
+	cut(allocator, { limit: 10_000, tracks: behind(video.demand()) });
+	expect(share.cuts.peek()).toBe(1);
+	allocator.close();
+});
+
+test("a cut spares a group within the limit, and a keyframe with less than the limit behind it", () => {
+	const { allocator, audience } = connection(2_000_000);
+	const producer = track(VIDEO);
+	hooks.subscribeIn(producer, undefined, audience);
+	using share = allocator.reserve(producer.demand(), 10_000_000);
+	const counts = (newest: Partial<Newest>) => {
+		const before = share.cuts.peek();
+		cut(allocator, { limit: 10_000, tracks: behind(producer.demand(), newest) });
+		return share.cuts.peek() > before;
+	};
+	expect(counts({ outstanding: 10_000 })).toBe(false);
+	expect(counts({ outstanding: 10_001 })).toBe(true);
+	// A 30 KB keyframe crossing by itself.
+	expect(counts({ outstanding: 30_000, headAcked: false, afterHead: 0 })).toBe(false);
+	expect(counts({ outstanding: 40_000, headAcked: false, afterHead: 10_000 })).toBe(false);
+	expect(counts({ outstanding: 40_001, headAcked: false, afterHead: 10_001 })).toBe(true);
+	allocator.close();
+});
+
+test("a cut spares the live group for a connection still reading older ones", () => {
+	const { allocator, audience } = connection(2_000_000);
+	const producer = track(VIDEO);
+	hooks.subscribeIn(producer, undefined, audience);
+	using share = allocator.reserve(producer.demand(), 10_000_000);
+	const cuts = (newest: Partial<Newest>) => {
+		cut(allocator, { limit: 10_000, tracks: behind(producer.demand(), newest) });
+		return share.cuts.peek();
+	};
+	producer.appendGroup({ payload: new Uint8Array(1), timestamp: Timestamp.unscaled(0n) }).finish();
+	producer.appendGroup({ payload: new Uint8Array(1), timestamp: Timestamp.unscaled(1n) });
+	const live = producer.largest()?.group ?? 0n;
+	// The live group queues behind a backfill sent ahead of it.
+	expect(cuts({ group: live, waiting: true })).toBe(0);
+	// Only the past is read, so giving up the live group would free nothing.
+	expect(cuts({ group: live - 1n })).toBe(0);
+	expect(cuts({ group: live })).toBe(1);
+	allocator.close();
+});
+
+test("once a group is given up, the next is spared until the peer has a later keyframe", () => {
+	const { allocator, audience } = connection(2_000_000);
+	const producer = track(VIDEO);
+	hooks.subscribeIn(producer, undefined, audience);
+	using share = allocator.reserve(producer.demand(), 10_000_000);
+	const cuts = (newest: Partial<Newest>) => {
+		cut(allocator, { limit: 10_000, tracks: behind(producer.demand(), newest) });
+		return share.cuts.peek();
+	};
+	const progress: Progress = { acked: 5n };
+	expect(cuts({ group: 5n, progress })).toBe(1);
+	// Its own keyframe landing late says nothing of the replacement, however much waits behind that.
+	expect(cuts({ group: 6n, headAcked: false, afterHead: 50_000, progress })).toBe(1);
+	// Nor does a third group take the replacement's place in line.
+	expect(cuts({ group: 7n, headAcked: false, afterHead: 50_000, progress })).toBe(1);
+	progress.acked = 6n;
+	expect(cuts({ group: 7n, headAcked: false, afterHead: 50_000, progress })).toBe(2);
+	expect(cuts({ group: 8n, progress })).toBe(2);
+	// Another session starts over.
+	expect(cuts({ group: 8n, progress: {} })).toBe(3);
+	allocator.close();
 });
 
 test("lowest follows the serving connection as a viewer moves between renditions", async () => {

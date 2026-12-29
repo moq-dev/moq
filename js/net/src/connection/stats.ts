@@ -1,5 +1,5 @@
 import { Duration, type Instant } from "@moq/clock";
-import { type Egressed, egressOf } from "../egress.ts";
+import { type Delivery, egressOf } from "../egress.ts";
 import type { Session } from "./session.ts";
 import { transportOf, type WebTransportLike } from "./transport.ts";
 /**
@@ -221,7 +221,7 @@ export function sampling(session: Session): boolean {
  *
  * @internal
  */
-export async function egress(session: Session): Promise<Egressed | undefined> {
+export async function egress(session: Session): Promise<Delivery | undefined> {
 	const quic = estimating.get(session);
 	return quic && egressOf(quic).read();
 }

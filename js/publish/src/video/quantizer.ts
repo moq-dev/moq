@@ -113,6 +113,13 @@ export class Quantizer {
 		this.#key = pixels * BPP * 2 ** (this.#base / this.#halving);
 	}
 
+	/** Forget a group the transport abandoned, whose late outputs the caller must not account. @internal */
+	reset(): void {
+		this.#bucket.level = 0;
+		this.#pending = [];
+		this.#encoded = undefined;
+	}
+
 	/**
 	 * Whether to encode the frame at `timestamp` (microseconds) under a budget of `bitrate` bits per
 	 * second: not while the bucket is full, as when the scene outgrows even the largest QP or the

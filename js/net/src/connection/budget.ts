@@ -74,13 +74,26 @@ export class Budget {
 	#owing?: Instant;
 	/** The candidates for the lowest round trip of the last {@link BASELINE}, rising from the front. */
 	#lowest: { at: Instant; rtt: Duration }[] = [];
+	#limit?: number;
+
+	/**
+	 * The bytes the link takes in the last reading's round trip and the queue allowed beyond it, where that
+	 * reading cut the rate because bytes waited beyond the round trip. Whatever owes more now is waiting here
+	 * or lost rather than crossing the path, so giving it up frees the link. A cut on the round trip alone
+	 * could be other traffic's queue, and leaves this undefined.
+	 */
+	get limit(): number | undefined {
+		return this.#limit;
+	}
 
 	/** The bits per second to divide among the connection's senders after `reading`. */
 	next(reading: Reading): number {
 		const { at, estimate } = reading;
 		const last = this.#recent.at(-1);
 		const phase = this.#phase;
-		const { queue, taken, waiting, window } = this.#standing(reading);
+		const { queue, taken, limit, window } = this.#standing(reading);
+		const waiting = limit !== undefined;
+		this.#limit = undefined;
 		if (queue.gt(TARGET)) {
 			const draining = phase.kind === "draining" ? phase : undefined;
 			// Each cut needs time to show: a whole reading window where bytes wait beyond the round trip, or the
@@ -95,6 +108,7 @@ export class Budget {
 				const from = draining && !waiting ? draining.rate : link;
 				const rate = Math.min(most, Math.max(LEAST, link * FLOOR, from * share));
 				this.#phase = { kind: "draining", rate, link, since: at };
+				this.#limit = limit;
 			} else {
 				// A backlog leaves at the link's rate, even one that a stall held back when the cut was made.
 				this.#phase = { ...draining, link: Math.max(draining.link, taken ?? 0) };
@@ -116,10 +130,11 @@ export class Budget {
 	}
 
 	/**
-	 * How long the least bytes owed throughout the last `window` waited beyond an empty path, whether that
-	 * is more than the round trip explains, and the media rate the link took meanwhile, where it shows.
+	 * How long the least bytes owed throughout the last `window` waited beyond an empty path, the
+	 * {@link limit} where that is more than the round trip explains, and the media rate the link took
+	 * meanwhile, where it shows.
 	 */
-	#standing(reading: Reading): { queue: Duration; taken?: number; waiting: boolean; window: Duration } {
+	#standing(reading: Reading): { queue: Duration; taken?: number; limit?: number; window: Duration } {
 		const { at, estimate, rtt, egress } = reading;
 		if (rtt !== undefined && !rtt.isZero()) {
 			while (this.#lowest.length > 0 && this.#lowest[this.#lowest.length - 1].rtt.ge(rtt)) this.#lowest.pop();
@@ -136,7 +151,7 @@ export class Budget {
 		while (this.#recent.length > 1 && at.since(this.#recent[1].at).ge(window)) this.#recent.shift();
 		const first = this.#recent[0];
 		const span = at.since(first.at);
-		if (base.isZero() || span.lt(window)) return { queue: Duration.ZERO, waiting: false, window };
+		if (base.isZero() || span.lt(window)) return { queue: Duration.ZERO, window };
 
 		let owed = Number.POSITIVE_INFINITY;
 		let trip: Duration | undefined;
@@ -157,8 +172,12 @@ export class Budget {
 		}
 		// By Little's law, the time a byte takes to be acknowledged, whether it waits here, on the path, or to
 		// be sent again.
-		const owes = Number.isFinite(owed) ? Duration.secs((owed * 8) / (taken ?? Math.max(LEAST, estimate))) : trip;
+		const takes = taken ?? Math.max(LEAST, estimate);
+		const owes = Number.isFinite(owed) ? Duration.secs((owed * 8) / takes) : trip;
 		const delay = owes.max(trip);
-		return { queue: delay.saturatingSub(base), taken, waiting: delay.saturatingSub(trip).gt(TARGET), window };
+		// Against the round trip now, since the least of the window understates a queue still growing.
+		const explained = trip.max(rtt ?? trip).saturatingAdd(TARGET);
+		const limit = delay.saturatingSub(trip).gt(TARGET) ? (takes * explained.asSecs()) / 8 : undefined;
+		return { queue: delay.saturatingSub(base), taken, limit, window };
 	}
 }

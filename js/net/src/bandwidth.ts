@@ -12,6 +12,7 @@
  * @module
  */
 import { Derived, Effect, type Getter, Signal } from "@moq/signals";
+import type { Newest } from "./egress.ts";
 import { hooks } from "./internal.ts";
 import type { Demand } from "./track.ts";
 
@@ -158,6 +159,8 @@ interface Entry {
 	rate: Signal<number | undefined>;
 	/** Whether this connection reads the track, which {@link Allocator.lowest} follows. */
 	read: Signal<boolean>;
+	/** See {@link Reservation.cuts}. */
+	cuts: Signal<number>;
 }
 
 /** One connection's slice of a claim, and whether that connection reads the track. */
@@ -184,6 +187,7 @@ interface Claim {
 	id: number;
 	rate: Signal<number | undefined>;
 	read: Signal<boolean>;
+	cuts: Signal<number>;
 }
 
 /**
@@ -230,6 +234,29 @@ function ceiling(max: number): number {
 		throw new Error(`reservation ceiling must be a finite non-negative number, got ${max}`);
 	}
 	return max;
+}
+
+/** What a connection's tracks owe once its estimate was cut for bytes already queued. */
+interface Backlog {
+	/** The most bytes a group may owe and still fit the link; see `Budget.limit`. */
+	limit: number;
+	tracks: ReadonlyMap<Demand, Newest>;
+}
+
+/**
+ * Whether giving up a track's newest group for a fresh keyframe helps, which it does only where:
+ *
+ * - The group itself owes more than the limit, rather than another track's, or an older group sent ahead of it.
+ * - The peer has a whole keyframe later than the last group given up. Giving up its replacement first would
+ *   send keyframe after keyframe with none arriving.
+ * - Its keyframe is across, or more than the limit waits behind it. A large keyframe crossing alone would
+ *   only start over.
+ */
+function replaceable({ outstanding, headAcked, afterHead, waiting, progress }: Newest, limit: number): boolean {
+	const { acked, replaced } = progress;
+	if (waiting || outstanding <= limit) return false;
+	if (replaced !== undefined && (acked === undefined || acked <= replaced)) return false;
+	return headAcked || afterHead > limit;
 }
 
 /** The ceilings summed in order, the way {@link Viewers.target} sums them. */
@@ -300,8 +327,8 @@ class Divider {
 
 	/** Claim up to `max`, active whenever `demand` is, or always without one. */
 	claim(demand: Demand | undefined, priority: number, max: number): Reservation {
-		const { id, rate } = this.enter(demand, priority, max);
-		return makeReservation(this.#registry, id, rate);
+		const { id, rate, cuts } = this.enter(demand, priority, max);
+		return makeReservation(this.#registry, id, rate, cuts);
 	}
 
 	/** {@link claim} without the reservation around it, for {@link Allocator.lowest} to combine. */
@@ -314,15 +341,33 @@ class Divider {
 		const id = this.#nextId++;
 		const rate = new Signal<number | undefined>(undefined);
 		const read = new Signal(false);
+		const cuts = new Signal(0);
 		// A closed registry hands back an inert reservation, so its target stays zero.
 		if (this.#alive.peek()) {
 			this.#mutate((entries) => {
-				entries.push({ id, demand, priority, max, rate, read });
+				entries.push({ id, demand, priority, max, rate, read, cuts });
 			});
 		}
 
 		this.#publish();
-		return { divider: this, id, rate, read };
+		return { divider: this, id, rate, read, cuts };
+	}
+
+	/** Tell each claim whose own track is behind to replace what it queued. */
+	cut({ limit, tracks }: Backlog): void {
+		const audience = this.#audience.peek();
+		for (const [track, newest] of tracks) {
+			if (!replaceable(newest, limit)) continue;
+			// A connection reading only the past says nothing of the group being written, which is the one
+			// given up.
+			const largest = hooks.demandLargest(track).peek();
+			if (largest && largest.group > newest.group) continue;
+			for (const entry of this.entries.peek()) {
+				if (entry.demand !== track || !demanded(entry, audience)) continue;
+				entry.cuts.update((cuts) => cuts + 1);
+				newest.progress.replaced = newest.group;
+			}
+		}
 	}
 
 	/**
@@ -476,6 +521,7 @@ export interface Handle {
 // Assigned by Allocator's static block, which runs before any instance exists.
 let reservedOf: (allocator: Allocator) => Getter<boolean>;
 let audienceOf: (allocator: Allocator) => Audience;
+let cutOf: (allocator: Allocator, backlog: Backlog) => void;
 
 /** The dividers each handle this module made claims on, which {@link Allocator.lowest} follows. */
 const dividersOf = new WeakMap<Handle, readonly Divider[]>();
@@ -499,6 +545,16 @@ export function audience(allocator: Allocator): Audience {
  */
 export function reserved(allocator: Allocator): Getter<boolean> {
 	return reservedOf(allocator);
+}
+
+/**
+ * After a cut of the estimate for bytes already queued, count one in {@link Reservation.cuts} of each track
+ * whose newest group is worth replacing.
+ *
+ * @internal
+ */
+export function cut(allocator: Allocator, backlog: Backlog): void {
+	cutOf(allocator, backlog);
 }
 
 /**
@@ -532,6 +588,7 @@ export class Allocator implements Handle {
 	static {
 		reservedOf = (allocator) => allocator.#divider.reserved;
 		audienceOf = (allocator) => allocator.#divider.audience();
+		cutOf = (allocator, backlog) => allocator.#divider.cut(backlog);
 	}
 
 	/**
@@ -735,7 +792,11 @@ class Lowest implements Handle {
 				for (const claim of claims) claim.divider.release(claim.id);
 			},
 		};
-		return makeReservation(registry, 0, rate);
+		const cuts = new Derived(
+			claims.map((claim) => claim.cuts),
+			(...cuts: number[]) => cuts.reduce((sum, count) => sum + count, 0),
+		);
+		return makeReservation(registry, 0, rate, cuts);
 	}
 }
 
@@ -814,7 +875,12 @@ export class Viewer implements Disposable {
 	}
 }
 
-let makeReservation: (registry: Registry, id: number, rate: Signal<number | undefined>) => Reservation;
+let makeReservation: (
+	registry: Registry,
+	id: number,
+	rate: Signal<number | undefined>,
+	cuts: Getter<number>,
+) => Reservation;
 
 /**
  * One track's standing claim on an {@link Allocator}, held for as long as the
@@ -828,16 +894,24 @@ export class Reservation implements Disposable {
 	readonly #registry: Registry;
 	readonly #id: number;
 	readonly #rate: Signal<number | undefined>;
+	/**
+	 * How many times the track's newest group was judged too far behind a connection reading it to be worth
+	 * finishing, so a sender should give it up and restart on a keyframe. A share lowered by a sibling, a longer
+	 * round trip, or another track's backlog is no cut.
+	 * @internal
+	 */
+	readonly cuts: Getter<number>;
 	#closed = false;
 
-	private constructor(registry: Registry, id: number, rate: Signal<number | undefined>) {
+	private constructor(registry: Registry, id: number, rate: Signal<number | undefined>, cuts: Getter<number>) {
+		this.cuts = cuts;
 		this.#registry = registry;
 		this.#id = id;
 		this.#rate = rate;
 	}
 
 	static {
-		makeReservation = (registry, id, rate) => new Reservation(registry, id, rate);
+		makeReservation = (registry, id, rate, cuts) => new Reservation(registry, id, rate, cuts);
 	}
 
 	/**

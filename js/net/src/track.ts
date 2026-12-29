@@ -1888,6 +1888,7 @@ export class Demand {
 		hooks.demandAsked = (demand) => demand.#signals.asked;
 		hooks.demandPending = (demand) => demand.#signals.pending;
 		hooks.demandSubscribed = (demand) => demand.#signals.subscribed();
+		hooks.demandLargest = (demand) => demand.#state.largest;
 		hooks.demandSeated = (demand) => demand.#signals.seated;
 	}
 
@@ -9006,6 +9007,7 @@ export class Subscriber {
 		};
 		hooks.subscriberEnd = (subscriber) =>
 			subscriber.#resume ? subscriber.#resume.end() : subscriber.#state.end.peek()?.at;
+		hooks.subscriberDemand = (subscriber) => subscriber.#state.producer?.demand();
 		hooks.subscriberHoldings = (subscriber) => subscriber.#holdings();
 		hooks.askSubscriber = (subscriber, ask) => {
 			if (subscriber.#resume) subscriber.#resume.ask(ask);
