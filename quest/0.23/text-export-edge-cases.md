@@ -37,6 +37,11 @@ The original implementation guidance lives with the owning child in
 [the staged epic](/quest/0.23/text-export/README.md). This quest records the final
 verification evidence and closes #10965 only after all checks pass.
 
+Decided 2026-12-19 (afk, `/quest-afk`): ✅ retain this quest as the final
+cross-format verifier and sole #10965 closer, with case five recorded as two
+owned checks so no regression is omitted (alternatives: leave implementation
+guidance here, which would duplicate the staged children).
+
 ## Required
 
 - [Restore shared text export core](/quest/0.23/text-export/core.md)
@@ -52,11 +57,6 @@ verification evidence and closes #10965 only after all checks pass.
 
 - [moq-dev/moq#10828](https://github.com/moq-dev/moq/pull/10828) - original export and review findings
 - [moq-dev/moq#10852](https://github.com/moq-dev/moq/issues/10852) - live text-only HLS playlist listing
-
-Decided 2026-12-19 (afk, `/quest-afk`): ✅ retain this quest as the final
-cross-format verifier and sole #10965 closer, with case five recorded as two
-owned checks so no regression is omitted (alternatives: leave implementation
-guidance here, which would duplicate the staged children).
 
 ## Role
 

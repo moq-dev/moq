@@ -20,11 +20,6 @@ the evicted macro rebuilds and fresh rustc loads both cached copies.
 Run `sh/rs/macos-cache-test.sh` on Apple Silicon before removing the native
 remap in the dev shell and Rust cache action with the same upstream fix.
 
-## Waiting
-
-- Maintainer (action): Review and post this [bug report](https://github.com/jdx/mr-boxington/discussions/new?category=troubleshooting-and-bug-reports)
-  and link the discussion here. Wait for an upstream fix before removing the workaround.
-
 **Cached serde metadata rejects a rebuilt serde_derive across Cargo homes**
 
 We were linting macOS and Windows targets from Linux on a docs-only change
@@ -58,6 +53,11 @@ Append the [required disclosure](https://github.com/jdx/mr-boxington/blob/main/A
 for Codex (openai/gpt-6.3-astra, version unavailable), then the signature below.
 
 (Written by GPT 6.3 Astra with medium effort)
+
+## Waiting
+
+- Maintainer (action): Review and post this [bug report](https://github.com/jdx/mr-boxington/discussions/new?category=troubleshooting-and-bug-reports)
+  and link the discussion here. Wait for an upstream fix before removing the workaround.
 
 ## Hosts
 
