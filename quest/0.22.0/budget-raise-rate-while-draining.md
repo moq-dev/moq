@@ -4,13 +4,19 @@
 
 Some video keeps flowing through an uplink drop, and the longest freeze is no worse than before [#13496](https://github.com/moq-dev/moq/pull/13496).
 
-Boundaries and non-goals: keep `phase = "additive"` (`just api-diff --deny` passes) and zero public API or wire changes, without raising the arbitrary `LEAST` (`64_000` bps) floor or reserving a video minimum in the allocator.
+Boundaries and non-goals: zero public API or wire changes, without raising the arbitrary `LEAST` (`64_000` bps) floor or reserving a video minimum in the allocator.
 
 ## Plan
 
 Decided 2026-12-25 (maintainer, closing [moq-dev/moq#13867](https://github.com/moq-dev/moq/pull/13867)): ✅ replan around draining or skipping the 85-130 KB already queued when the drop hits (rejected: raising `Budget`'s rate while draining, which was this quest's plan and failed; keeping only that PR's stall handling; accepting the longer freeze).
 
 Decided 2026-12-25 (maintainer): ✅ reset the queued video group on uplink drop and restart on a keyframe (rejected: capping how much video can queue beforehand).
+
+Decided 2026-12-29 (maintainer, closing [moq-dev/moq#14302](https://github.com/moq-dev/moq/pull/14302)): ✅ replan around the source of the excess keyframes first. Investigate why `video/mid` emits about 7–7.5 keyframes/s before the uplink drop, then redesign the draining or reset fix around that root cause (rejected: raising the budget rate while draining without explaining the keyframe burst).
+
+### What #14302 measured
+
+The closed PR's quiet three-seed `cellular-step` run on `fedora` measured a mean longest freeze of 2.06 s, versus 2.02 s on `main` and the 1.35 s pre-#13496 target. Time frozen was 38.6% versus 32.2% on `main`, and frames received were 59.5% versus 66.0%. Captures are in `/home/kixelated/.t3/worktrees/bench/pr14302/out`. The run confirms that the previous budget-raise approach did not recover the target, while the pre-drop `video/mid` keyframe rate needs explanation before choosing the next fix.
 
 ### What #13867 measured
 

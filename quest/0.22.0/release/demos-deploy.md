@@ -38,6 +38,8 @@ crates and npm packages, and [moq-dev/moq.dev#425](https://github.com/moq-dev/mo
 switched `moq.dev` to mount them from its `demos` submodule (with `nixos`'s
 CARLA services running from `moq-dev/demos`).
 
+Public API: none. Wire: none.
+
 ## Waiting
 
 - Maintainer (action): after the cut publishes, verify the hosted demos from
@@ -56,5 +58,3 @@ CARLA services running from `moq-dev/demos`).
 
   Then open both demos in a browser and drive a truck and a game; an agent can
   drive Chrome for that check.
-
-Public API: none. Wire: none.
