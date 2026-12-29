@@ -7,14 +7,17 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::sync::Mutex;
 
 use crate::wav::test::{PLAYBACK_DELAY, PLAYBACK_STRETCH, Playback};
 use crate::{wav, y4m};
 
-const TIMEOUT: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_secs(30);
 const WIDTH: u32 = 128;
 const HEIGHT: u32 = 72;
 const FPS: u32 = 30;
@@ -96,29 +99,92 @@ fn inputs(directory: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// Collect a child's stderr until it closes, for the failure message and the encoder log.
-fn stderr(child: &mut tokio::process::Child) -> tokio::task::JoinHandle<String> {
-	let mut stderr = BufReader::new(child.stderr.take().unwrap());
-	tokio::spawn(async move {
-		let mut output = String::new();
-		stderr.read_to_string(&mut output).await.unwrap();
-		output
-	})
+struct ChildStderr {
+	task: tokio::task::JoinHandle<String>,
+	collected: Arc<Mutex<Vec<u8>>>,
+	eof: Arc<AtomicBool>,
+}
+
+impl ChildStderr {
+	async fn snapshot(&self) -> (String, bool) {
+		let collected = self.collected.lock().await;
+		(
+			String::from_utf8_lossy(&collected).into_owned(),
+			self.eof.load(Ordering::Acquire),
+		)
+	}
+}
+
+fn collect_stderr<R>(mut stderr: R, initial: impl Into<Vec<u8>>) -> ChildStderr
+where
+	R: AsyncRead + Unpin + Send + 'static,
+{
+	let collected = Arc::new(Mutex::new(initial.into()));
+	let output = collected.clone();
+	let eof = Arc::new(AtomicBool::new(false));
+	let reached_eof = eof.clone();
+	let task = tokio::spawn(async move {
+		let mut buffer = [0; 4096];
+		loop {
+			let length = stderr.read(&mut buffer).await.unwrap();
+			if length == 0 {
+				reached_eof.store(true, Ordering::Release);
+				break;
+			}
+			output.lock().await.extend_from_slice(&buffer[..length]);
+		}
+		let output = output.lock().await;
+		String::from_utf8_lossy(&output).into_owned()
+	});
+	ChildStderr { task, collected, eof }
+}
+
+fn stderr(child: &mut tokio::process::Child) -> ChildStderr {
+	collect_stderr(BufReader::new(child.stderr.take().unwrap()), Vec::new())
 }
 
 /// Wait for `child` to exit successfully, returning its stderr.
-async fn exits(what: &str, mut child: tokio::process::Child, output: tokio::task::JoinHandle<String>) -> String {
-	let status = kio::clock::timeout(TIMEOUT, child.wait())
-		.await
-		.unwrap_or_else(|_| panic!("{what} never exited"))
-		.unwrap();
-	let output = output.await.unwrap();
-	assert!(status.success(), "{what} exited with {status}: {output}");
+async fn exits(what: &str, mut child: tokio::process::Child, output: ChildStderr) -> String {
+	exits_with_peer(what, &mut child, output, None).await
+}
+
+async fn exits_with_peer(
+	what: &str,
+	child: &mut tokio::process::Child,
+	output: ChildStderr,
+	peer: Option<(&str, &mut tokio::process::Child, &ChildStderr)>,
+) -> String {
+	let pid = child.id();
+	let status = match kio::clock::timeout(TIMEOUT, child.wait()).await {
+		Ok(status) => status.unwrap(),
+		Err(_) => {
+			let exit = child.try_wait().unwrap();
+			let (collected, stderr_eof) = output.snapshot().await;
+			let peer = if let Some((peer_what, peer, peer_output)) = peer {
+				let peer_pid = peer.id();
+				let peer_exit = peer.try_wait().unwrap();
+				let (peer_stderr, peer_stderr_eof) = peer_output.snapshot().await;
+				format!(
+					"; peer {peer_what} (pid {:?}) exit={peer_exit:?}; stderr_eof={peer_stderr_eof}; collected stderr:\n{peer_stderr}",
+					peer_pid
+				)
+			} else {
+				String::new()
+			};
+			panic!(
+				"{what} (pid {pid:?}) never exited after {TIMEOUT:?}; exit={exit:?}; stderr_eof={stderr_eof}; collected stderr:\n{collected}{peer}"
+			);
+		}
+	};
+	let output = output.task.await.unwrap();
+	assert!(status.success(), "{what} (pid {pid:?}) exited with {status}: {output}");
 	output
 }
 
 /// Use a separate demand-driven publisher for each player. Even on the same relay,
 /// starting the combined tracks cannot start the isolated audio before its reader joins.
 async fn round_trip(relay: Option<&super::Relay>, video: Option<&Path>, audio: &Path, linger: Duration) {
+	kio::clock::host_time(); // real sockets and processes
 	let directory = tempfile::tempdir().unwrap();
 	let socket = directory.path().join("moq.sock");
 	let wav = directory.path().join("out.wav");
@@ -170,7 +236,13 @@ async fn round_trip(relay: Option<&super::Relay>, video: Option<&Path>, audio: &
 	};
 	let mut player = play.spawn().unwrap_or_else(|err| panic!("{context}: {err}"));
 	let played = stderr(&mut player);
-	exits(&context, player, played).await;
+	exits_with_peer(
+		&context,
+		&mut player,
+		played,
+		Some(("publisher", &mut publisher, &published)),
+	)
+	.await;
 	// A lingering publisher stays connected through the player's final manifest, and one that
 	// left stays unreaped until here.
 	let pid = publisher.id().expect("publisher still serving") as libc::pid_t;
@@ -327,7 +399,7 @@ fn check_video(
 }
 
 /// Wait for the Unix listener before the player dials it, keeping all of stderr.
-async fn listening(publisher: &mut tokio::process::Child, context: &str) -> tokio::task::JoinHandle<String> {
+async fn listening(publisher: &mut tokio::process::Child, context: &str) -> ChildStderr {
 	let mut lines = BufReader::new(publisher.stderr.take().unwrap());
 	let mut log = String::new();
 	kio::clock::timeout(TIMEOUT, async {
@@ -345,11 +417,13 @@ async fn listening(publisher: &mut tokio::process::Child, context: &str) -> toki
 		}
 	})
 	.await
-	.unwrap_or_else(|_| panic!("{context}: listener never bound"));
-	tokio::spawn(async move {
-		lines.read_to_string(&mut log).await.unwrap();
-		log
-	})
+	.unwrap_or_else(|_| {
+		panic!(
+			"{context}: listener never bound (pid {:?}); collected stderr:\n{log}",
+			publisher.id()
+		)
+	});
+	collect_stderr(lines, log.into_bytes())
 }
 
 #[tokio::test]
