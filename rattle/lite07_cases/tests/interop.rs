@@ -15,7 +15,7 @@ use moq_net::{
 	origin::{self, RouteOptions},
 	track::{self, Compression, Info, Order, Range, Refresh, Start, Subscription},
 };
-use lite07_cases::Op;
+use lite07_cases::{Cut, LiveEnd, Op, Reply, State, serve_live_end_check};
 use relay::{Relay, dial, dial_as, dial_from, link, origin, soon};
 
 fn timed() -> Info {
@@ -753,4 +753,109 @@ async fn datagrams_survive_a_lost_path() {
 	assert_eq!(hear(&mut consumer).await.unwrap().payload, "second");
 	a.close();
 	b.close();
+}
+
+/// A moq-lite-07 bare FIN (no GROUP_END) delivers every frame via plain FIN while storing `Cause::Closed` in `LiveTrack`
+/// and `Cut::Truncated` in `GroupCache` so late readers still ask upstream; a stream reset between frames propagates as a reset.
+#[kio::test]
+async fn bare_fin_and_reset_between_frames_from_lite07() {
+	// Case 1: bare FIN (`group.finish()` without `finish_at` sends plain FIN without GROUP_END on moq-lite-07).
+	{
+		let (chain, track) = chain(1, timed(), &[]).await;
+		let mut sub = chain.subscribe(live()).await;
+		let mut group = track.append_group(Frame::new(ts(0), "a")).unwrap();
+		group.write_frame(Frame::new(ts(5), "b")).unwrap();
+		group.write_frame(Frame::new(ts(10), "c")).unwrap();
+		let mut got = soon("a group", sub.recv_group()).await.unwrap().unwrap();
+		for expected in ["a", "b", "c"] {
+			let frame = soon("a frame", got.read_frame()).await.unwrap().unwrap();
+			assert_eq!(frame.payload, expected);
+		}
+		#[allow(deprecated)]
+		let _finished = group.finish().unwrap();
+		assert!(
+			soon("plain FIN", got.read_frame()).await.unwrap().is_none(),
+			"bare FIN must arrive cleanly without resetting downstream"
+		);
+		assert_eq!(chain.relays[0].resets_sent(chain.far.1), 0, "bare FIN must not reset downstream");
+		assert_eq!(
+			chain.relays[0].take(Op::Inspect { path: "cam".into(), track: "video".into(), key: 0 }),
+			Reply::Group { live: Some(LiveEnd::Closed), cached: Some(State::Incomplete(Cut::Truncated)) }
+		);
+
+		// A fresh late reader asking for group 0 must still ask upstream (Cut::Truncated is not a direct cache hit).
+		let other = origin();
+		let _other = dial(&chain.relays[0], 7, None, Some(&other)).await;
+		let remote = follow(&other).await;
+		kio::clock::sleep(Duration::from_millis(50)).await;
+		let before = chain.bytes().0;
+		let mut late = soon("late track", remote.track("video").unwrap().subscribe(range(keys(0, 100)))).await.unwrap();
+		let mut late_group = soon("late group", late.recv_group()).await.unwrap().unwrap();
+		let mut late_frames = Vec::new();
+		while let Some(frame) = soon("late frame", late_group.read_frame()).await.unwrap() {
+			late_frames.push(String::from_utf8(frame.payload.to_vec()).unwrap());
+		}
+		assert_eq!(late_frames, ["a", "b", "c"]);
+		assert!(chain.bytes().0 > before, "late reader must ask upstream for bare-FIN Cut::Truncated group");
+		chain.close();
+	}
+
+	// Case 2: stream reset cleanly between frames propagates as a stream reset (never a clean FIN).
+	{
+		let (chain, track) = chain(1, timed(), &[]).await;
+		let mut sub = chain.subscribe(live()).await;
+		let mut group = track.append_group(Frame::new(ts(0), "a")).unwrap();
+		group.write_frame(Frame::new(ts(5), "b")).unwrap();
+		group.write_frame(Frame::new(ts(10), "c")).unwrap();
+		let mut got = soon("a group", sub.recv_group()).await.unwrap().unwrap();
+		for expected in ["a", "b", "c"] {
+			let frame = soon("a frame", got.read_frame()).await.unwrap().unwrap();
+			assert_eq!(frame.payload, expected);
+		}
+		assert_eq!(chain.relays[0].resets_sent(chain.far.1), 0);
+		chain.relays[0].reset_last_uni(chain.near.1);
+		assert_eq!(
+			chain.relays[0].take(Op::Inspect { path: "cam".into(), track: "video".into(), key: 0 }),
+			Reply::Group { live: Some(LiveEnd::Truncated), cached: Some(State::Incomplete(Cut::Truncated)) }
+		);
+		// Let the relay flush the downstream stream reset; the moq-net subscriber recovers via re-fetch
+		// and receives frame "d" (which a masked clean FIN would have permanently truncated at "c").
+		kio::clock::sleep(Duration::from_millis(50)).await;
+		assert!(
+			chain.relays[0].resets_sent(chain.far.1) > 0,
+			"stream reset between frames must reset the downstream group stream"
+		);
+		group.write_frame(Frame::new(ts(15), "d")).unwrap();
+		group.finish_at(20).unwrap();
+		let frame_d = soon("recovered frame d", got.read_frame()).await.unwrap().unwrap();
+		assert_eq!(frame_d.payload, "d");
+		assert!(soon("group end", got.read_frame()).await.unwrap().is_none());
+		chain.close();
+	}
+}
+
+/// Checks `moq_wire_lite::serve::Serving` across live and late (held) viewers, peer vs local sources, and sinks with or
+/// without `GROUP_END` (`moq-lite-07` vs `01..06`), with an empty `Closes`:
+/// - reverse `Cause::Closed` (e.g., from `moq-lite-08` or `moq-transport`) stays a plain FIN for both live and late viewers,
+///   while `Cause::Truncated` resets;
+/// - local given-up groups (`Cause::Declared` / `Cut::Declared`) emit non-claiming FIN only when `has_group_end` is true, and
+///   reset when `has_group_end` is false so `moq-lite-01..06` never caches an aborted group as complete.
+#[test]
+fn reverse_cause_closed_stays_plain_fin_through_moq_wire_lite() {
+	for has_group_end in [true, false] {
+		for is_late in [false, true] {
+			assert!(
+				serve_live_end_check(false, true, is_late, has_group_end),
+				"peer Cause::Closed must forward as plain FIN (is_late={is_late}, has_group_end={has_group_end})"
+			);
+			assert!(
+				serve_live_end_check(false, false, is_late, has_group_end),
+				"peer Cause::Truncated must forward as reset (is_late={is_late}, has_group_end={has_group_end})"
+			);
+			assert!(
+				serve_live_end_check(true, false, is_late, has_group_end),
+				"local Declared must respect has_group_end (is_late={is_late}, has_group_end={has_group_end})"
+			);
+		}
+	}
 }

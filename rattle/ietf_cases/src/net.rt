@@ -5,7 +5,7 @@ use std::slot::{self as room, Slot};
 use std::time::Duration;
 
 use fetch_coalesce::span::Order;
-use group_cache::group::Prev;
+use group_cache::group::{Prev, State};
 use kixel_net::Path;
 use live_track::id::Id;
 use moq_wire_ietf::Facts;
@@ -77,6 +77,8 @@ pub enum Op {
     Got { node: u64, reader: u64 },
     /// What the node knows of a track.
     Shape { node: u64, path: String, name: String },
+    /// The state of a group in the node's cache, if held.
+    Cached { node: u64, path: String, name: String, key: u64 },
     /// Whether the node knows of a broadcast here.
     Has { node: u64, path: String },
 
@@ -113,6 +115,7 @@ pub enum Reply {
     Number(u64),
     Got(Vec<Got>),
     Shape(Option<Shape>),
+    Cached(Option<State>),
     Is(bool),
     /// `None` if the list failed.
     Listed(Option<Vec<String>>),
@@ -333,7 +336,9 @@ impl Parts {
             Op::Cut { wire } => {
                 let Wire { a, b } = *self.wires.get(&wire)?;
                 self.nodes.get_mut(a)?.cut(wire, 0);
-                self.nodes.get_mut(b?)?.cut(wire, 0);
+                if let Some(b) = b {
+                    self.nodes.get_mut(b)?.cut(wire, 0);
+                }
             }
             Op::Publish { node, path } => {
                 let path = Path::new(&path).ok()?;
@@ -407,6 +412,18 @@ impl Parts {
                     }
                 }
                 return Some(Reply::Shape(None));
+            }
+            Op::Cached { node, path, name, key } => {
+                let path = Path::new(&path).ok()?;
+                let node = self.node(node)?;
+                for at in 0..node.hub.entries.len() {
+                    if node.hub.entries[at].path == path && node.hub.entries[at].name == name {
+                        let number = u32::try_from(at).unwrap_or(u32::MAX);
+                        let state = node.hub.shard.group(number, key).map(|group| group.state());
+                        return Some(Reply::Cached(state));
+                    }
+                }
+                return Some(Reply::Cached(None));
             }
             Op::Has { node, path } => {
                 let path = Path::new(&path).ok()?;

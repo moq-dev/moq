@@ -60,7 +60,7 @@ Execution waves:
   7. Done: [`rattle/`](/rattle/README.md) has `moq_lite08_wire`, `moq_lite08`, and `kixel_moq`, tested through `lite08_cases`, which joins sessions of both into relays. What joins a session to the route table, the bridge, and the cache lives in that harness (`hub.rt`, `node.rt`), for the cutover to take over
   8. Done: [`rattle/`](/rattle/README.md) has `moq_wire_lite07`, `moq_wire_lite06`, and what they share in `moq_wire_lite`, tested through `lite07_cases` against the `rs/moq-net` that ships
   9. Done: [`rattle/`](/rattle/README.md) has the `moq-transport` adapter in the `moq_wire_ietf*` crates, tested through `ietf_cases`. The docs of `Link` say what a host has to do for it
-  10. [Fix rattle/moq_wire_ietf subgroup FIN to honor header.has_end without masking resets](/quest/0.23/moq-net-redesign/wire-ietf-has-end.md) (`[S]`)
+  10. Done: `rattle/moq_wire_ietf` subgroup FIN honors `header.has_end` / `EndOfGroup` without masking resets, carrying `Cause::Closed` / `Finish::Closed` through `live_track`, `track_bridge`, `track_reader`, `moq_wire_lite{,06,07}`, `moq_lite08`, and `moq_wire_ietf`
   11. [Add exclude_nested, exclude_nested_exact, and prefix-scoped exclude_hidden to rattle/scope_view and route_node](/quest/0.23/moq-net-redesign/scope-view-nested-exclusions.md) (`[S]`)
 - **Wave 4 (Host cutovers & legacy deletion):**
   12. [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) (`[L]`)

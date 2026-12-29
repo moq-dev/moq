@@ -171,7 +171,7 @@ impl History for Model {
 						Some(it) if it.first == 0 => match it.end {
 							Some(Finish::Whole { .. }) => true,
 							Some(Finish::Cut) => may_lack,
-							None => false,
+							Some(Finish::Closed) | None => false,
 						},
 						Some(_) => false,
 						None => may_lack && net.is_dropped(tap, 7, *key),

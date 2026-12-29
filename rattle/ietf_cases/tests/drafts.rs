@@ -156,7 +156,7 @@ fn gaps_between_groups_stay_gaps() {
 	}
 }
 
-/// What stops is reset on each session, and nobody takes it for whole.
+/// What stops without claiming completion ends cleanly without becoming whole.
 #[test]
 fn a_group_that_stops_is_no_whole_one() {
 	for (dice, pair) in pairs() {

@@ -89,7 +89,7 @@ pub fn state(end: End) -> State {
     match end {
         End::Complete { end_ts } => State::Complete { end_ts },
         End::Incomplete(live_track::ring::Cause::Declared) => State::Incomplete(Cut::Declared),
-        End::Incomplete(live_track::ring::Cause::Truncated) => State::Incomplete(Cut::Truncated),
+        End::Incomplete(live_track::ring::Cause::Closed | live_track::ring::Cause::Truncated) => State::Incomplete(Cut::Truncated),
     }
 }
 

@@ -55,6 +55,7 @@ fn fold_end(hash: u64, end: End) -> u64 {
     match end {
         End::Complete { end_ts } => fold_option(fold(hash, 10), end_ts),
         End::Incomplete(Cause::Declared) => fold(hash, 11),
+        End::Incomplete(Cause::Closed) => fold(hash, 13),
         End::Incomplete(Cause::Truncated) => fold(hash, 12),
     }
 }
@@ -258,7 +259,8 @@ pub fn tracks(bytes: &[u8]) -> u64 {
                 let end = match number / 4 {
                     0 => End::Complete { end_ts: None },
                     1 => End::Complete { end_ts: Some(now) },
-                    2 | 3 => End::Incomplete(Cause::Declared),
+                    2 => End::Incomplete(Cause::Declared),
+                    3 => End::Incomplete(Cause::Closed),
                     _ => End::Incomplete(Cause::Truncated),
                 };
                 both(tail.end(key, end), times.end(key, end))

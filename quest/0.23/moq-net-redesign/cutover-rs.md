@@ -56,7 +56,6 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 ## Required
 
 - [Add exclude_nested, exclude_nested_exact, and prefix-scoped exclude_hidden to rattle/scope_view and route_node](/quest/0.23/moq-net-redesign/scope-view-nested-exclusions.md) - preserves `#14789`'s `ANT-2026-2X7Z6BIO` `.stats` exclusion and per-prefix `exclude_hidden` grants inside Rattle before deleting legacy `model/origin/producer.rs`
-- [Fix rattle/moq_wire_ietf subgroup FIN to honor header.has_end without masking resets](/quest/0.23/moq-net-redesign/wire-ietf-has-end.md) - fixes unproven-FIN cache soundness and bare-FIN vs reset viewer forwarding in `moq_wire_ietf` before shipping it
 
 ## Closes
 

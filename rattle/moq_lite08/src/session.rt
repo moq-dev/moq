@@ -391,10 +391,11 @@ impl<D: Dialect + Drop> Session<D> {
         match std::mem::replace(&mut it.role, Role::Done { is_strict: false }) {
             Role::Early(id) => self.landed(id, it.stream, engine),
             Role::Lane(Lane { id, source, key, intake }) => {
+                let is_clean = error.is_none() && intake.is_clean_end();
                 intake.release(engine.slab());
                 // Without its subscription, nobody waits for it.
                 if self.subs.contains_key(&id) {
-                    engine.end(source, key, Finish::Cut);
+                    engine.end(source, key, if is_clean { Finish::Closed } else { Finish::Cut });
                 }
                 self.landed(id, it.stream, engine);
             }
@@ -479,7 +480,7 @@ impl<D: Dialect + Drop> Session<D> {
             self.close(&SessionError::ProtocolViolation, out);
         }
         // An answer says all that there is only if its last message is whole. A group says itself what it lacks.
-        let is_lost = is_cut && matches!(&it.role, Role::Sub(_) | Role::Cast(_) | Role::Pull(_) | Role::List { .. });
+        let is_lost = is_cut && matches!(&it.role, Role::Sub(_) | Role::Cast(_) | Role::Pull(_) | Role::List { .. } | Role::Lane(_));
         self.part(&mut it, if is_lost { Some(&StreamError::MalformedTrack) } else { None }, engine, out);
         if is_new {
             it.lose(out);
@@ -645,7 +646,7 @@ impl<D: Dialect + Drop> Session<D> {
                     Got::Last(end) => {
                         engine.end(source, key, match end {
                             ring::End::Complete { end_ts } => Finish::Whole { end_ts },
-                            ring::End::Incomplete(_) => Finish::Cut,
+                            ring::End::Incomplete(_) => Finish::Closed,
                         });
                         it.role = Role::Done { is_strict: false };
                         self.landed(id, it.stream, engine);

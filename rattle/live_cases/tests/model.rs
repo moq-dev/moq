@@ -249,9 +249,10 @@ fn run(seed: u64, steps: usize) {
 				let ends = [
 					End::Complete { end_ts: Some(now) },
 					End::Incomplete(Cause::Declared),
+					End::Incomplete(Cause::Closed),
 					End::Incomplete(Cause::Truncated),
 				];
-				let end = ends[random.below(3) as usize];
+				let end = ends[random.below(4) as usize];
 				let expected = match naive.groups.get_mut(&key) {
 					None => Err(Refused::Missing),
 					Some(group) if group.fate != Fate::Open => Err(Refused::Closed),

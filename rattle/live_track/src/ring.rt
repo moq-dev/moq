@@ -16,6 +16,8 @@ use std::time::Duration;
 pub enum Cause {
     /// Its own publisher gave up on it.
     Declared,
+    /// Its stream ended cleanly, without saying that this was all.
+    Closed,
     /// It was cut off on the way, so elsewhere there may be more of it.
     Truncated,
 }

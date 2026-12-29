@@ -434,7 +434,7 @@ impl Hub {
         let Some(group) = home.groups.get_mut(&key) else { return false };
         group.state = match finish {
             Finish::Whole { end_ts } => State::Complete { end_ts },
-            Finish::Cut => State::Incomplete(Cut::Declared),
+            Finish::Closed | Finish::Cut => State::Incomplete(Cut::Declared),
         };
         home.open.retain(|it| *it != key);
         for number in self.feeds(path, name) {

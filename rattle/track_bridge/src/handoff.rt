@@ -29,7 +29,7 @@ fn state(end: End) -> State
     match end {
         End::Complete { end_ts } => State::Complete { end_ts },
         End::Incomplete(Cause::Declared) => State::Incomplete(Cut::Declared),
-        End::Incomplete(Cause::Truncated) => State::Incomplete(Cut::Truncated),
+        End::Incomplete(Cause::Closed | Cause::Truncated) => State::Incomplete(Cut::Truncated),
     }
 }
 

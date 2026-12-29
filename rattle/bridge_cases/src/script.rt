@@ -80,7 +80,8 @@ impl Script<'_> {
     fn finish(&mut self, key: u64) -> Finish {
         match self.below(4) {
             0 => Finish::Cut,
-            1 => Finish::Whole { end_ts: None },
+            1 => Finish::Closed,
+            2 => Finish::Whole { end_ts: None },
             _ => Finish::Whole { end_ts: Some(key.saturating_add(4)) },
         }
     }
@@ -320,6 +321,7 @@ impl Hash {
     fn finish(&mut self, it: Finish) {
         match it {
             Finish::Whole { end_ts } => self.maybe(end_ts),
+            Finish::Closed => self.word(3),
             Finish::Cut => self.word(2),
         }
     }

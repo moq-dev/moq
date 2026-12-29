@@ -7,7 +7,7 @@ use live_datagrams::{LiveDatagrams, Next as Sent, Reader as Ears};
 use live_track::frame::Payload;
 use live_track::id::Id;
 use live_track::reader::{Cursor, Next, Reader};
-use live_track::ring::End;
+use live_track::ring::{Cause, End};
 use live_track::track::{LiveTrack, Step};
 use moq_coding::coding::{EncodeError, Encoder};
 use moq_wire_ietf_data::datagram::Datagram;
@@ -514,8 +514,13 @@ impl Serve {
                 out.finish(*stream);
                 Ok(Going::Over)
             }
-            // A stream that is finished would say that this was all.
-            Step::End(End::Incomplete(_)) | Step::Evicted { .. } => {
+            Step::End(End::Incomplete(Cause::Declared | Cause::Closed)) => {
+                // Header was written with `has_end: false` and no `EndOfGroup` status was sent, so
+                // plain FIN delivers all frames without claiming group completion.
+                out.finish(*stream);
+                Ok(Going::Over)
+            }
+            Step::End(End::Incomplete(Cause::Truncated)) | Step::Evicted { .. } => {
                 out.reset(*stream, stream::TOO_FAR_BEHIND);
                 Ok(Going::Over)
             }

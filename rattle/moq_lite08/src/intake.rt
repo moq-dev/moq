@@ -211,6 +211,11 @@ impl Intake {
         Ok(Some(Got::Frame(Whole { ts, pieces, inflated_size, ext })))
     }
 
+    /// Whether a stream FIN here falls cleanly between frames after at least one frame (or a non-zero start).
+    pub(crate) fn is_clean_end(&self) -> bool {
+        self.partial.is_none() && (self.has_any || self.next > 0)
+    }
+
     /// Gives back what isn't whole.
     pub(crate) fn release(self, slab: &mut StreamSlab) {
         if let Some(Partial { ts: _, left: _, pieces, inflated_size: _, ext }) = self.partial {

@@ -1038,6 +1038,8 @@ impl Groups<'_> {
 }
 
 impl Sink for Groups<'_> {
+    fn has_group_end(&self) -> bool { true }
+
     fn say(&mut self, said: Response) {
         let mut w = wire::begin();
         let put = subscribe::put_response(&said, &mut w);

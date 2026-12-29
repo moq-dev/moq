@@ -227,7 +227,7 @@ pub(crate) fn session(bytes: &[u8]) -> u64 {
             Reply::Done => mix(hash, 1),
             Reply::Refused => mix(hash, 2),
             Reply::Took(count) => mix(mix(hash, 3), count),
-            Reply::Usage { .. } => hash,
+            Reply::Cached(_) | Reply::Usage { .. } => hash,
         };
         let (outs, msgs) = node.out(2);
         hash = mix_outs(mix(hash, msgs.len() as u64), outs);

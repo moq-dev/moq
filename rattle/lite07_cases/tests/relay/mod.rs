@@ -54,6 +54,8 @@ struct Conn {
 	/// Every byte that came from here, and went there.
 	received: u64,
 	sent: u64,
+	/// How many outgoing streams were reset on this session.
+	resets_sent: u64,
 	random: Random,
 }
 
@@ -233,6 +235,7 @@ impl Conn {
 				}
 			}
 			Out::Reset { stream, code } => {
+				self.resets_sent += 1;
 				if let Some(mut sending) = self.sending.remove(&stream) {
 					sending.stream.reset(code as u32);
 				}
@@ -378,6 +381,7 @@ impl Relay {
 			is_closed: false,
 			received: 0,
 			sent: 0,
+			resets_sent: 0,
 			random: Random { state: 1, one_of: 0 },
 		});
 		id
@@ -388,6 +392,11 @@ impl Relay {
 		let inner = self.inner.borrow();
 		let conn = inner.conns.iter().find(|it| it.id == conn).unwrap();
 		(conn.received, conn.sent)
+	}
+
+	/// How many outgoing streams were reset on a session.
+	pub fn resets_sent(&self, conn: u64) -> u64 {
+		self.inner.borrow().conns.iter().find(|it| it.id == conn).unwrap().resets_sent
 	}
 
 	/// From now on, one of so many reads of a session is bent.
@@ -401,6 +410,18 @@ impl Relay {
 	pub fn cut(&self, conn: u64) {
 		let inner = self.inner.borrow();
 		inner.conns.iter().find(|it| it.id == conn).unwrap().session.close(0, "cut");
+	}
+
+	/// Resets the most recently opened incoming unidirectional stream on `conn` cleanly between frames.
+	pub fn reset_last_uni(&self, conn: u64) {
+		let stream = {
+			let mut inner = self.inner.borrow_mut();
+			let c = inner.conns.iter_mut().find(|it| it.id == conn).unwrap();
+			let stream = *c.receiving.keys().filter(|id| *id % 4 == 3).max().expect("no incoming uni stream");
+			c.receiving.remove(&stream);
+			stream
+		};
+		self.take(Op::Reset { conn, stream });
 	}
 
 	/// Whether a session is still open.

@@ -49,6 +49,9 @@ pub enum Reset {
 
 /// The streams of one subscription, in whichever version its subscriber speaks.
 pub trait Sink {
+    /// Whether a bare FIN without `GROUP_END` stays distinct from a proven group end (`moq-lite-07` yes; `01..06` no).
+    fn has_group_end(&self) -> bool;
+
     /// On the stream that the subscription came on.
     fn say(&mut self, said: Response);
 
@@ -227,7 +230,9 @@ impl Flow {
                 }
                 match group.state() {
                     State::Complete { end_ts } => Flowed::Whole { end_ts: end_after(self.last_ts, end_ts) },
-                    State::Incomplete(Cut::Declared) => if is_through { Flowed::Closed } else { Flowed::Short },
+                    State::Incomplete(Cut::Declared) => {
+                        if is_through || sink.has_group_end() { Flowed::Closed } else { Flowed::Lost(Reset::Cut) }
+                    }
                     State::Incomplete(Cut::Truncated) => {
                         if self.more.is_some() {
                             return Flowed::Blocked;
@@ -238,7 +243,11 @@ impl Flow {
                             held.release(desk.slab);
                             return Flowed::Again;
                         }
-                        if is_through { Flowed::Closed } else { Flowed::Short }
+                        let is_closed = track.is_some_and(|track| {
+                            track.end_of(self.key) == Some(ring::End::Incomplete(Cause::Closed))
+                                && track.frames(self.key).is_some_and(|(_, next)| next <= self.at)
+                        });
+                        if is_through || is_closed { Flowed::Closed } else { Flowed::Short }
                     }
                 }
             }
@@ -270,7 +279,11 @@ impl Flow {
                         Flowed::Again
                     }
                     track::Step::End(ring::End::Complete { end_ts }) => Flowed::Whole { end_ts: end_after(self.last_ts, end_ts) },
-                    track::Step::End(ring::End::Incomplete(_)) => Flowed::Short,
+                    track::Step::End(ring::End::Incomplete(Cause::Closed)) => Flowed::Closed,
+                    track::Step::End(ring::End::Incomplete(Cause::Declared)) => {
+                        if sink.has_group_end() { Flowed::Closed } else { Flowed::Lost(Reset::Cut) }
+                    }
+                    track::Step::End(ring::End::Incomplete(Cause::Truncated)) => Flowed::Lost(Reset::Cut),
                     track::Step::Evicted { .. } => Flowed::Lost(Reset::Cut),
                     track::Step::Skipped => Flowed::Lost(Reset::Skipped),
                     track::Step::Stale => Flowed::Lost(Reset::Old),

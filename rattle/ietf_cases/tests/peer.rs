@@ -4,7 +4,7 @@ mod air;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use air::{Act, Air, CHAT, DRAFTS, How, Join, Op, Reply, State, VIDEO, few, piece, untimed};
+use air::{Act, Air, CHAT, Cut, DRAFTS, How, Join, Op, Reply, State, VIDEO, few, piece, untimed};
 
 const PROTOCOL_VIOLATION: u64 = 0x3;
 const INVALID_REQUEST_ID: u64 = 0x4;
@@ -109,6 +109,21 @@ impl Peer {
 
 	fn write(&self, air: &mut Air, stream: u64, bytes: &[u8]) {
 		self.send(air, stream, bytes, false);
+	}
+
+	fn reset(&self, air: &mut Air, stream: u64) {
+		air.op(Op::PeerResets {
+			wire: self.wire,
+			stream,
+		});
+	}
+
+	/// How many FETCH or TRACK_STATUS streams the node opened to this peer.
+	fn fetches(&self) -> usize {
+		self.came
+			.values()
+			.filter(|bytes| matches!(bytes.first(), Some(&FETCH) | Some(&TRACK_STATUS)))
+			.count()
 	}
 
 	/// Opens a stream for a request.
@@ -1726,5 +1741,319 @@ fn one_search_serves_all_below_it() {
 		assert!(it.peer.over.contains_key(&broad), "draft {draft}");
 		assert_eq!(it.air.code(it.peer.wire), None, "draft {draft}");
 		it.air.close();
+	}
+}
+
+/// Decodes a subgroup stream with small (< 128) header/object varints into `(has_end, group, payloads, has_end_of_group)`.
+fn decode_subgroup(bytes: &[u8]) -> (bool, u64, Vec<Vec<u8>>, bool) {
+	assert!(bytes.len() >= 3, "short subgroup header: {bytes:x?}");
+	let kind = bytes[0];
+	let has_properties = (kind & 0x01) != 0;
+	let has_subgroup = (kind & 0x04) != 0;
+	let has_end = (kind & 0x08) != 0;
+	let no_priority = (kind & 0x20) != 0;
+	let mut at = 1;
+	// alias
+	assert!(bytes[at] < 0x80);
+	at += 1;
+	// group
+	assert!(bytes[at] < 0x80);
+	let group = bytes[at] as u64;
+	at += 1;
+	if has_subgroup {
+		assert!(bytes[at] < 0x80);
+		at += 1;
+	}
+	if !no_priority {
+		at += 1;
+	}
+	let mut payloads = Vec::new();
+	let mut has_end_of_group = false;
+	while at < bytes.len() {
+		// delta
+		assert!(bytes[at] < 0x80);
+		at += 1;
+		if has_properties {
+			let prop_len = bytes[at] as usize;
+			assert!(prop_len < 0x80);
+			at += 1 + prop_len;
+		}
+		let len = bytes[at] as usize;
+		assert!(len < 0x80);
+		at += 1;
+		if len == 0 {
+			let status = bytes[at];
+			at += 1;
+			match status {
+				0 => payloads.push(Vec::new()),
+				3 | 4 => has_end_of_group = true,
+				other => panic!("unexpected object status {other} in {bytes:x?}"),
+			}
+		} else {
+			payloads.push(bytes[at..at + len].to_vec());
+			at += len;
+		}
+	}
+	(has_end, group, payloads, has_end_of_group)
+}
+
+/// Finds the subgroup stream for `group` delivered to `peer`.
+fn subgroup_of(peer: &Peer, group: u64) -> (u64, bool, Vec<Vec<u8>>, bool) {
+	for (stream, bytes) in peer.objects() {
+		if bytes.first().is_some_and(|kind| (0x10..0x80).contains(kind)) {
+			let (has_end, key, payloads, has_eog) = decode_subgroup(&bytes);
+			if key == group {
+				return (stream, has_end, payloads, has_eog);
+			}
+		}
+	}
+	panic!("no subgroup stream for group {group} in {:x?}", peer.objects());
+}
+
+/// Single-relay: `has_end = true` + FIN and `has_end = false` + `EndOfGroup` become `Complete` and serve from cache, while
+/// `has_end = false` + plain FIN stores `Cut::Truncated` (late readers still ask upstream) and forwards to a downstream
+/// `moq-transport` viewer via plain FIN without resetting the stream.
+#[test]
+fn subgroup_fin_honors_has_end_and_end_of_group() {
+	for draft in few(DRAFTS) {
+		let mut air = Air::empty(draft);
+		air.node(true);
+		let mut up = Peer::new(&mut air, 0, draft, true, false);
+		up.ask(&mut air, &message(draft, PUBLISH_NAMESPACE, &[0, 1, 3, b'c', b'a', b'm', 0]));
+		up.look(&mut air);
+
+		// Active live reader on the relay + raw downstream moq-transport viewer.
+		let live = air.read(0, Join::Latest, None);
+		let mut down = Peer::new(&mut air, 0, draft, true, false);
+		down.ask(&mut air, &subscribe(draft, 0));
+		up.look(&mut air);
+		let up_sub = up.asked(SUBSCRIBE).expect("relay did not subscribe upstream");
+		up.write(&mut air, up_sub, &message(draft, SUBSCRIBE_OK, &[9, 0]));
+		up.look(&mut air);
+		down.look(&mut air);
+
+		// Group 4: has_end = true (0x78) + plain FIN -> Complete & cached as proven boundary.
+		up.data(&mut air, &[0x78, 9, 4, 0, 1, b'a', 0, 1, b'b']);
+		up.look(&mut air);
+		down.look(&mut air);
+		assert_eq!(air.got(live).groups[&4].state, Some(State::Complete { end_ts: None }), "draft {draft}");
+		assert_eq!(air.cached(0, 4), Some(State::Complete { end_ts: None }), "draft {draft}");
+		let (s4, _, p4, eog4) = subgroup_of(&down, 4);
+		assert_eq!(p4, [b"a", b"b"], "draft {draft}");
+		assert!(eog4, "draft {draft}");
+		assert_eq!(down.over.get(&s4), Some(&false), "draft {draft}");
+
+		// Group 5: has_end = false (0x70) + explicit EndOfGroup (0, 0, 3) + FIN -> Complete & cached.
+		up.data(&mut air, &[0x70, 9, 5, 0, 1, b'c', 0, 1, b'd', 0, 0, 3]);
+		up.look(&mut air);
+		down.look(&mut air);
+		assert_eq!(air.got(live).groups[&5].state, Some(State::Complete { end_ts: None }), "draft {draft}");
+		assert_eq!(air.cached(0, 5), Some(State::Complete { end_ts: None }), "draft {draft}");
+		let (s5, _, p5, eog5) = subgroup_of(&down, 5);
+		assert_eq!(p5, [b"c", b"d"], "draft {draft}");
+		assert!(eog5, "draft {draft}");
+		assert_eq!(down.over.get(&s5), Some(&false), "draft {draft}");
+
+		// Group 6: has_end = false (0x70) + plain FIN (no EndOfGroup) -> Cut::Truncated in cache, clean plain FIN downstream.
+		// Send frame 'e' first so the active `live` reader opens group 6 while live, then send frame 'f' + plain FIN.
+		let s6_up = up.open(&mut air, false);
+		up.write(&mut air, s6_up, &[0x70, 9, 6, 0, 1, b'e']);
+		up.look(&mut air);
+		down.look(&mut air);
+		let _ = air.got(live);
+		up.send(&mut air, s6_up, &[0, 1, b'f'], true);
+		up.look(&mut air);
+		down.look(&mut air);
+		assert_eq!(
+			air.got(live).groups[&6].state,
+			Some(State::Incomplete(Cut::Truncated)),
+			"draft {draft}"
+		);
+		assert_eq!(air.cached(0, 6), Some(State::Incomplete(Cut::Truncated)), "draft {draft}");
+		let (s6, has_end6, p6, eog6) = subgroup_of(&down, 6);
+		assert_eq!(p6, [b"e", b"f"], "draft {draft}");
+		assert!(!has_end6 && !eog6, "unproven FIN must not claim end of group (draft {draft})");
+		assert_eq!(down.over.get(&s6), Some(&false), "unproven FIN must forward as plain FIN, not reset (draft {draft})");
+
+		// Late readers for proven groups 4 and 5 hit cache without asking upstream.
+		let fetches_before = up.fetches();
+		let hit4 = air.read(0, Join::Time(4), Some(4));
+		let hit5 = air.read(0, Join::Time(5), Some(5));
+		up.look(&mut air);
+		assert_eq!(air.got(hit4).groups[&4].state, Some(State::Complete { end_ts: None }), "draft {draft}");
+		assert_eq!(air.got(hit5).groups[&5].state, Some(State::Complete { end_ts: None }), "draft {draft}");
+		assert_eq!(up.fetches(), fetches_before, "proven groups must not fetch upstream (draft {draft})");
+
+		// Late reader for unproven bare-FIN group 6 MUST still ask upstream while upstream is reachable.
+		let _late6 = air.read(0, Join::Time(6), Some(6));
+		up.look(&mut air);
+		assert!(up.fetches() > fetches_before, "unproven bare-FIN group must ask upstream (draft {draft})");
+
+		assert_eq!(air.code(up.wire), None, "draft {draft}");
+		assert_eq!(air.code(down.wire), None, "draft {draft}");
+		air.close();
+	}
+}
+
+/// Upstream moq-transport stream reset cleanly between frames (with `has_end` false or true) or dropped upstream session
+/// reaches a downstream moq-transport viewer as a stream reset, never a clean FIN.
+#[test]
+fn upstream_reset_between_frames_or_session_drop_resets_downstream() {
+	for draft in few(DRAFTS) {
+		for has_end in [false, true] {
+			let mut air = Air::empty(draft);
+			air.node(true);
+			let mut up = Peer::new(&mut air, 0, draft, true, false);
+			up.ask(&mut air, &message(draft, PUBLISH_NAMESPACE, &[0, 1, 3, b'c', b'a', b'm', 0]));
+			up.look(&mut air);
+			let live = air.read(0, Join::Latest, None);
+			let mut down = Peer::new(&mut air, 0, draft, true, false);
+			down.ask(&mut air, &subscribe(draft, 0));
+			up.look(&mut air);
+			let up_sub = up.asked(SUBSCRIBE).unwrap();
+			up.write(&mut air, up_sub, &message(draft, SUBSCRIBE_OK, &[9, 0]));
+			up.look(&mut air);
+			down.look(&mut air);
+
+			// Open subgroup stream, deliver 5 complete frames, then reset cleanly between frames.
+			let stream = up.open(&mut air, false);
+			let kind = if has_end { 0x78 } else { 0x70 };
+			let mut bytes = vec![kind, 9, 4];
+			for i in 0..5u8 {
+				bytes.extend([0, 1, b'0' + i]);
+			}
+			up.write(&mut air, stream, &bytes);
+			up.look(&mut air);
+			down.look(&mut air);
+			let (down_stream, _, payloads, _) = subgroup_of(&down, 4);
+			assert_eq!(payloads.len(), 5, "draft {draft}, has_end {has_end}");
+			assert_eq!(down.over.get(&down_stream), None, "stream still open before reset");
+
+			up.reset(&mut air, stream);
+			up.look(&mut air);
+			down.look(&mut air);
+			assert_eq!(
+				air.got(live).groups[&4].state,
+				Some(State::Incomplete(Cut::Truncated)),
+				"draft {draft}, has_end {has_end}"
+			);
+			assert_eq!(
+				down.over.get(&down_stream),
+				Some(&true),
+				"reset between frames must reach downstream as reset (draft {draft}, has_end {has_end})"
+			);
+			air.close();
+		}
+
+		// Dropped upstream session mid-group also resets downstream.
+		let mut air = Air::empty(draft);
+		air.node(true);
+		let mut up = Peer::new(&mut air, 0, draft, true, false);
+		up.ask(&mut air, &message(draft, PUBLISH_NAMESPACE, &[0, 1, 3, b'c', b'a', b'm', 0]));
+		up.look(&mut air);
+		let mut down = Peer::new(&mut air, 0, draft, true, false);
+		down.ask(&mut air, &subscribe(draft, 0));
+		up.look(&mut air);
+		let up_sub = up.asked(SUBSCRIBE).unwrap();
+		up.write(&mut air, up_sub, &message(draft, SUBSCRIBE_OK, &[9, 0]));
+		up.look(&mut air);
+		down.look(&mut air);
+
+		let stream = up.open(&mut air, false);
+		up.write(&mut air, stream, &[0x70, 9, 4, 0, 1, b'a', 0, 1, b'b', 0, 1, b'c']);
+		up.look(&mut air);
+		down.look(&mut air);
+		let (down_stream, _, payloads, _) = subgroup_of(&down, 4);
+		assert_eq!(payloads.len(), 3, "draft {draft}");
+
+		air.does(Op::Cut { wire: up.wire });
+		air.run();
+		air.does(Op::Advance(10_000));
+		down.look(&mut air);
+		assert_eq!(
+			down.over.get(&down_stream),
+			Some(&true),
+			"dropped upstream session must reset downstream (draft {draft})"
+		);
+		air.close();
+	}
+}
+
+/// Two-relay mesh (Upstream -> Relay A -> native hop -> Relay B -> moq-transport viewer):
+/// - bare FIN (`has_end = false`, no `EndOfGroup`) delivers every frame via plain FIN while both relay caches store
+///   `Cut::Truncated` and late readers on Relay B still ask upstream;
+/// - reset cleanly between frames propagates across both relays to the downstream moq-transport viewer as a stream reset.
+#[test]
+fn two_relay_mesh_bare_fin_and_reset_between_frames() {
+	for draft in few(DRAFTS) {
+		let mut air = Air::empty(draft);
+		air.node(true); // Relay A (0)
+		air.node(true); // Relay B (1)
+		air.connect(1, 0, How::Native);
+		let mut up = Peer::new(&mut air, 0, draft, true, false);
+		up.ask(&mut air, &message(draft, PUBLISH_NAMESPACE, &[0, 1, 3, b'c', b'a', b'm', 0]));
+		up.look(&mut air);
+
+		let live_a = air.read(0, Join::Latest, None);
+		let live_b = air.read(1, Join::Latest, None);
+		let mut down = Peer::new(&mut air, 1, draft, true, false);
+		down.ask(&mut air, &subscribe(draft, 0));
+		up.look(&mut air);
+		let up_sub = up.asked(SUBSCRIBE).unwrap();
+		up.write(&mut air, up_sub, &message(draft, SUBSCRIBE_OK, &[9, 0]));
+		up.look(&mut air);
+		down.look(&mut air);
+
+		// Group 1: bare FIN (has_end = false, no EndOfGroup) -> plain FIN at downstream viewer, Cut::Truncated on both relays.
+		// Send frame 'x' first so active live readers attach while open, then send 'y', 'z' + plain FIN.
+		let s1_up = up.open(&mut air, false);
+		up.write(&mut air, s1_up, &[0x70, 9, 1, 0, 1, b'x']);
+		up.look(&mut air);
+		down.look(&mut air);
+		let _ = air.got(live_a);
+		let _ = air.got(live_b);
+		up.send(&mut air, s1_up, &[0, 1, b'y', 0, 1, b'z'], true);
+		up.look(&mut air);
+		down.look(&mut air);
+		assert_eq!(air.got(live_a).groups[&1].state, Some(State::Incomplete(Cut::Truncated)), "draft {draft}");
+		assert_eq!(air.got(live_b).groups[&1].state, Some(State::Incomplete(Cut::Truncated)), "draft {draft}");
+		assert_eq!(air.cached(0, 1), Some(State::Incomplete(Cut::Truncated)), "draft {draft}");
+		assert_eq!(air.cached(1, 1), Some(State::Incomplete(Cut::Truncated)), "draft {draft}");
+		let (s1, has_end1, p1, eog1) = subgroup_of(&down, 1);
+		assert_eq!(p1, [b"x", b"y", b"z"], "draft {draft}");
+		assert!(!has_end1 && !eog1, "draft {draft}");
+		assert_eq!(down.over.get(&s1), Some(&false), "bare FIN must stay plain FIN across two relays (draft {draft})");
+
+		// Late reader on Relay B still asks all the way upstream.
+		let fetches_before = up.fetches();
+		let _late_b = air.read(1, Join::Time(1), Some(1));
+		up.look(&mut air);
+		assert!(up.fetches() > fetches_before, "late reader on Relay B must ask upstream (draft {draft})");
+
+		// Group 2: stream reset cleanly between frames -> propagates as reset across both relays.
+		let stream = up.open(&mut air, false);
+		let mut bytes = vec![0x70, 9, 2];
+		for i in 0..5u8 {
+			bytes.extend([0, 1, b'a' + i]);
+		}
+		up.write(&mut air, stream, &bytes);
+		up.look(&mut air);
+		down.look(&mut air);
+		let (s2, _, p2, _) = subgroup_of(&down, 2);
+		assert_eq!(p2.len(), 5, "draft {draft}");
+		assert_eq!(down.over.get(&s2), None, "draft {draft}");
+
+		up.reset(&mut air, stream);
+		up.look(&mut air);
+		down.look(&mut air);
+		assert_eq!(
+			down.over.get(&s2),
+			Some(&true),
+			"reset between frames must propagate as reset across two relays (draft {draft})"
+		);
+
+		assert_eq!(air.code(up.wire), None, "draft {draft}");
+		assert_eq!(air.code(down.wire), None, "draft {draft}");
+		air.close();
 	}
 }

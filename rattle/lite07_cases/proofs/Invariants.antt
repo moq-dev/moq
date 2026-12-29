@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.lite07_cases.crate.given use world-impl-Hosted-close-given, world-impl-Parts-close-given, world-settle-given
+from Rattle.lite07_cases.crate.given use world-impl-Hosted-close-given, world-impl-Parts-close-given, world-serve_live_end_check-given, world-settle-given
 from RattleGenerated.Prelude use length, ⊤
 
 abbrev pub world-impl-Hosted-close {𝓁} : world-impl-Hosted-close-given {𝓁, _}
@@ -28,4 +28,10 @@ abbrev pub world-settle {𝓁} : world-settle-given {𝓁, _}
 world-settle = record {
   woken = λ now. ⊤;
   woken-measure = λ now. length now.woken;
+}
+
+abbrev pub world-serve_live_end_check {𝓁} : world-serve_live_end_check-given {𝓁, _}
+world-serve_live_end_check = record {
+  settled = λ now. ⊤;
+  settled-measure = λ now. length now.settled;
 }

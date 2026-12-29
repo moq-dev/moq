@@ -27,6 +27,8 @@ pub(crate) struct Open {
     pub(crate) key: u64,
     pub(crate) active: Part,
     pub(crate) next: Part,
+    /// The highest frame index at which a source ended this group cleanly without claiming it whole.
+    pub(crate) closed_at: Option<u64>,
 }
 
 impl Open {
@@ -103,6 +105,21 @@ impl Seam {
         self.opens[at] = self.opens[at].with(side, part);
     }
 
+    /// A source ended the stream cleanly at this frame, without saying that this was all.
+    pub(crate) fn close(&mut self, key: u64, side: Side, frame: u64) {
+        let Some(at) = self.find(key) else { return };
+        let open = self.opens[at].with(side, Part::No);
+        let closed_at = Some(match open.closed_at {
+            Some(prev) => prev.max(frame),
+            None => frame,
+        });
+        self.opens[at] = Open { closed_at, ..open };
+    }
+
+    pub(crate) fn closed_at(&self, key: u64) -> Option<u64> {
+        self.opens[self.find(key)?].closed_at
+    }
+
     pub(crate) fn add(&mut self, open: Open) {
         self.opens.push(open);
     }
@@ -136,7 +153,7 @@ impl Seam {
                 Side::Active => open.next,
                 Side::Next => open.active,
             };
-            self.opens[at] = Open { key: open.key, active: left, next: Part::No };
+            self.opens[at] = Open { key: open.key, active: left, next: Part::No, closed_at: open.closed_at };
         }
     }
 

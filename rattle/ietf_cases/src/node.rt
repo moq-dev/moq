@@ -9,7 +9,7 @@ use kixel_route::{Msg, Port as Link_, Role};
 use live_datagrams::{Next as Heard, Reader as Listener};
 use live_track::id::Id;
 use live_track::reader::{Cursor, Next, Reader};
-use live_track::ring::End;
+use live_track::ring::{Cause, End};
 use live_track::track::{Compression, Info, Step};
 use moq_wire_ietf::{
     About, Datagrams, Edge, Engine, Facts, Link, Plan, Reply, Serve, Served, Want, edge, fill, is_open_ended, plan,
@@ -211,7 +211,10 @@ impl Server {
                 Step::End(End::Complete { end_ts }) => {
                     return Told::Say(Say::End { number, key, finish: Finish::Whole { end_ts } });
                 }
-                Step::End(End::Incomplete(_)) | Step::Evicted { .. } | Step::Stale => {
+                Step::End(End::Incomplete(Cause::Declared | Cause::Closed)) => {
+                    return Told::Say(Say::End { number, key, finish: Finish::Closed });
+                }
+                Step::End(End::Incomplete(Cause::Truncated)) | Step::Evicted { .. } | Step::Stale => {
                     return Told::Say(Say::End { number, key, finish: Finish::Cut });
                 }
                 Step::Skipped => {}

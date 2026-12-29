@@ -7,21 +7,29 @@ use std::slot::{self as room, Slot};
 use std::time::Duration;
 
 use fetch_coalesce::coalesce::Coalescer;
+use fetch_coalesce::handler::{Answer as FetchAnswer, FetchHandler};
+use fetch_coalesce::span::{Order, Span};
+use group_cache::group::{Cut, Frame as HeldFrame, Group as HeldGroup, Prev as HeldPrev, State};
 use group_cache::shard::Shard;
 use kio::clock::Instant;
+use kixel_net::identity::wire::minted;
 use kixel_net::{Identity, NodeId, Path, Prefix, Prefixes};
-use kixel_route::{Broadcast, NodeName, Port, Role};
+use kixel_node::Filing;
+use kixel_route::{Attr, Broadcast, Change, Claim, Msg, NodeName, Port, Role};
+use live_track::frame::{Frame, Payload};
+use live_track::id::{Id, Prev};
+use live_track::ring::{Cause, End};
 use live_track::track::{Compression, Info};
 use moq_wire_lite::closes::Closes;
 use moq_wire_lite::feed::{self, Described, Feed, Heard, Over};
 use moq_wire_lite::fetch::{Call, Fetches};
-use moq_wire_lite::range::{Edit, Range, Refused, Response, Retune};
-use moq_wire_lite::serve::{Did, Serving, Sink};
+use moq_wire_lite::range::{Anchor, Edit, Range, Refused, Response, Retune};
+use moq_wire_lite::serve::{Did, Reset, Serving, Sink};
 use moq_wire_lite::session::{Declared, Event, Fault, Host, Refusal, TrackInfo, Wanted};
 use moq_wire_lite::stream::Out;
 use route_node::{Access, Answer, BroadcastRef, Event as RouteEvent, Grants, PeerId, RouteNode, Rules, ScopeId, TrackRef};
 use slab_store::store::StreamSlab;
-use track_bridge::{Action, Ask, Attached, Desk, TrackBridge, Via, Which};
+use track_bridge::{Action, Ask, Attached, Desk, Finish, Opening, TrackBridge, Via, Which};
 use track_reader::past::Past;
 use track_reader::{TrackReader, Waiting, pump};
 use waiters::Owed;
@@ -58,7 +66,17 @@ pub enum Op {
     /// Presents a token to the peer.
     Present { conn: u64, token: Vec<u8> },
     Goaway { conn: u64, uri: String },
+    /// Inspects a live and cached group ending for a hosted track.
+    Inspect { path: String, track: String, key: u64 },
     Usage,
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum LiveEnd {
+    Complete { end_ts: Option<u64> },
+    Declared,
+    Closed,
+    Truncated,
 }
 
 #[derive(Clone, Drop, Debug, PartialEq, Eq)]
@@ -69,6 +87,7 @@ pub enum Reply {
     Conn(u64),
     Is(bool),
     Out(Option<Out>),
+    Group { live: Option<LiveEnd>, cached: Option<State> },
     Usage { slabs: u64, cached: u64, tickets: u64 },
 }
 
@@ -230,7 +249,9 @@ fn all() -> Granted {
     (Prefixes::all(), Prefixes::all())
 }
 
-fn settle(woken: &mut Vec<Owed>) {
+fn settle(woken: &mut Vec<Owed>)
+    ensures { length woken.new ≡ 0 }
+{
     'woken: while let Some(owed) = woken.pop() {
         owed.settle();
     }
@@ -648,6 +669,22 @@ impl Parts {
                 }
                 None => return Reply::Refused,
             },
+            Op::Inspect { path, track, key } => {
+                let Ok(path) = Path::new(&path) else { return Reply::Refused };
+                'tracks: for hosted in self.tracks.iter() {
+                    if hosted.broadcast.0 == path && hosted.title == track && !hosted.is_meta {
+                        let live = hosted.bridge.line(Which::Primary).and_then(|line| line.track()).and_then(|t| t.end_of(key)).map(|end| match end {
+                            End::Complete { end_ts } => LiveEnd::Complete { end_ts },
+                            End::Incomplete(Cause::Declared) => LiveEnd::Declared,
+                            End::Incomplete(Cause::Closed) => LiveEnd::Closed,
+                            End::Incomplete(Cause::Truncated) => LiveEnd::Truncated,
+                        });
+                        let cached = self.core.shard.group(hosted.number, key).map(|group| group.state());
+                        return Reply::Group { live, cached };
+                    }
+                }
+                return Reply::Group { live: None, cached: None };
+            }
             Op::Usage => {
                 return Reply::Usage {
                     slabs: self.core.slab.in_use() as u64,
@@ -660,7 +697,7 @@ impl Parts {
     }
 
     fn take(&mut self, op: Op) -> Reply {
-        let is_look = matches!(op, Op::Next { .. } | Op::Wants { .. } | Op::Usage);
+        let is_look = matches!(op, Op::Next { .. } | Op::Wants { .. } | Op::Inspect { .. } | Op::Usage);
         let reply = self.act(op);
         if !is_look {
             'rounds: for _ in 0..MAX_ROUNDS {
@@ -1683,4 +1720,294 @@ impl World {
         self.is_open = false;
         self.parts.take().close()
     }
+}
+
+#[derive(Drop)]
+struct RecordSink {
+    has_group_end: bool,
+    opened: u64,
+    frames: u64,
+    finished: Option<Option<u64>>,
+    reset: Option<Reset>,
+}
+
+impl Sink for RecordSink {
+    fn has_group_end(&self) -> bool {
+        self.has_group_end
+    }
+
+    fn say(&mut self, _said: Response) {}
+
+    fn open(&mut self, _key: u64, _first: u64, _priority: i8) -> Option<u64> {
+        self.opened = self.opened.saturating_add(1);
+        Some(self.opened)
+    }
+
+    fn room(&self, _stream: u64) -> usize {
+        4096
+    }
+
+    fn frame(&mut self, _stream: u64, _ts: u64, _len: u64, _inflated_size: Option<u32>) {
+        self.frames = self.frames.saturating_add(1);
+    }
+
+    fn bytes(&mut self, _stream: u64, _bytes: &[u8]) {}
+
+    fn finish(&mut self, _stream: u64, end_ts: Option<u64>) {
+        self.finished = Some(end_ts);
+    }
+
+    fn reset(&mut self, _stream: u64, why: Reset) {
+        self.reset = Some(why);
+    }
+
+    fn tune(&mut self, _stream: u64, _priority: i8) {}
+}
+
+#[derive(Drop)]
+struct OneServing<'a> {
+    serving: &'a mut Serving,
+}
+
+impl Waiting for OneServing<'_> {
+    fn reader(&mut self, waiter: u64) -> Option<&mut TrackReader> {
+        self.serving.reader(waiter)
+    }
+
+    fn fetch(&mut self, waiter: u64) -> Option<&mut Past> {
+        self.serving.fetch(waiter)
+    }
+}
+
+#[derive(Drop)]
+struct StubFetch {
+    saw_open: bool,
+    pending: Option<(u64, u8)>,
+}
+
+impl FetchHandler for StubFetch {
+    fn open(&mut self, fetch: u64, _span: Span, _is_probe: bool, _priority: i8) {
+        self.saw_open = true;
+        self.pending = Some((fetch, 0));
+    }
+
+    fn update(&mut self, _fetch: u64, _priority: i8) {}
+
+    fn cancel(&mut self, _fetch: u64) {
+        self.pending = None;
+    }
+
+    fn next(&mut self, slab: &mut StreamSlab) -> Option<(u64, FetchAnswer)> {
+        let (fetch, step) = self.pending?;
+        match step {
+            0 => {
+                self.pending = Some((fetch, 1));
+                let piece = slab.append_whole(b"hello")?;
+                let mut frames = Vec::new();
+                frames.push(HeldFrame { ts: 0, payload: Some(piece), rest: Vec::new(), inflated_size: None, ext: None });
+                let held = HeldGroup::new(0, HeldPrev::First, 0, State::Incomplete(Cut::Truncated), frames, slab)?;
+                Some((fetch, FetchAnswer::Group(held)))
+            }
+            _ => {
+                self.pending = None;
+                Some((fetch, FetchAnswer::End))
+            }
+        }
+    }
+}
+
+fn poll_serving(
+    serving: &mut Serving,
+    bridge: &TrackBridge,
+    which: Which,
+    closes: &Closes,
+    coalescer: &mut Coalescer,
+    handler: &mut StubFetch,
+    desk: &mut Desk<'_>,
+    sink: &mut RecordSink,
+) {
+    let mut polled = Vec::new();
+    for _ in 0..8 {
+        let line = bridge.line(which);
+        let _ = serving.poll(line, closes, coalescer, desk, sink);
+        let mut waiting = OneServing { serving };
+        let _ = pump(&mut waiting, coalescer, handler, &mut polled, desk);
+        polled.clear();
+    }
+}
+
+/// Checks `moq_wire_lite::serve::Serving` across live and late (held) viewers, peer vs local sources, and sinks with or
+/// without `GROUP_END` (`moq-lite-07` vs `01..06`), with an empty `Closes`:
+/// - peer `Finish::Closed` (`Cause::Closed`) forwards as plain FIN for both live and late viewers;
+/// - peer `Finish::Cut` (`Cause::Truncated`) forwards as reset for both live and late viewers;
+/// - local `Finish::Cut` (`Cause::Declared` / `Cut::Declared`) forwards as plain FIN only when `has_group_end` is true, and
+///   resets when `has_group_end` is false so `moq-lite-01..06` never mistakes a given-up group for complete.
+pub fn serve_live_end_check(is_local: bool, is_closed: bool, is_late: bool, has_group_end: bool) -> bool {
+    let now = Instant::from_nanos(1_000_000_000_000);
+    let Some(me) = NodeId::new(1) else { return false };
+    let mut routes = RouteNode::new(NodeName::new(me), true, now);
+    let Some(scope) = routes.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return false };
+    let Ok(path) = Path::new("cam") else { return false };
+    let identity = minted(1);
+    let claim = Claim {
+        item: Attr { epoch: 0, above: 0 },
+        cost: 1,
+        priority: 0,
+        draining: false,
+        unavailable: false,
+        chain: Vec::new(),
+        marked: false,
+    };
+    let mut peer = None;
+    if is_local {
+        let Some(route) = routes.publish(scope, &path, identity.clone(), claim, Filing::default()) else {
+            routes.revoke_scope(scope);
+            return false;
+        };
+        routes.announce(route);
+    } else {
+        let port = Port { cost: 1, priority: 0, upstream: false, local: false, view_local: false, reach: true, role: Role::Endpoint };
+        let Ok(connected) = routes.connect(port, Grants { publish: scope, subscribe: scope }) else {
+            routes.revoke_scope(scope);
+            return false;
+        };
+        let mut changes = Vec::new();
+        changes.push(((path.clone(), identity.clone()), Change::Live(claim)));
+        let mut msgs = Vec::new();
+        msgs.push(Msg::Edited);
+        msgs.push(Msg::Synced(Path::empty()));
+        msgs.push(Msg::Announce { changes });
+        let _ = routes.recv(connected, msgs);
+        peer = Some(connected);
+    }
+    let Some(broadcast) = routes.open(path, identity) else {
+        if let Some(peer) = peer {
+            routes.disconnect(peer);
+        }
+        routes.revoke_scope(scope);
+        return false;
+    };
+    let Some(track) = routes.open_track(&broadcast, "video") else {
+        routes.release(broadcast);
+        if let Some(peer) = peer {
+            routes.disconnect(peer);
+        }
+        routes.revoke_scope(scope);
+        return false;
+    };
+
+    let mut slab = StreamSlab::new(64, 4096);
+    let mut shard = Shard::new(1 << 16);
+    shard.open(0, None);
+    let mut woken = Vec::new();
+    let mut bridge = TrackBridge::new(broadcast.id(), track.id());
+    let mut coalescer = Coalescer::new();
+    let mut serving = Serving::new(false);
+    let closes = Closes::new();
+    let mut sink = RecordSink { has_group_end, opened: 0, frames: 0, finished: None, reset: None };
+    let mut waiter = 1u64;
+
+    let mut ok = false;
+    'run: {
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
+        let ask = Ask { priority: 0, max_delay: None };
+        let Attached::To(which) = bridge.attach(None, ask, None, &mut routes, None, &mut desk) else { break 'run };
+        let Some(Action::Subscribe { source, via, .. }) = bridge.action() else { break 'run };
+        if is_local != matches!(via, Via::Local(_)) {
+            break 'run;
+        }
+        let opening = Opening {
+            info: Info { compression: Compression::None, ext: None },
+            live_key: Some(0),
+            has_ended: false,
+            timescale: 0,
+            max_age: None,
+        };
+        bridge.opened(source, opening, &mut routes, None, &mut desk);
+        let Some(id0) = Id::new(0, Prev::First) else { break 'run };
+        let _ = bridge.open(source, id0, 0, &mut desk);
+        let Some(payload) = Payload::copy(&mut desk.slab, b"hello") else { break 'run };
+        let _ = bridge.frame(source, 0, Frame { ts: 0, payload, inflated_size: None, ext: None }, None, &mut desk);
+
+        let finish = if is_closed { Finish::Closed } else { Finish::Cut };
+        let mut handler = StubFetch { saw_open: false, pending: None };
+        if !is_late {
+            let mut add = Vec::new();
+            add.push(Range { priority: 0, order: Order::Ascending, start: Anchor::Live { is_latest: true, max_age: None }, end: Anchor::None });
+            let edit = Edit { remove: &[], retune: &[], add: &add, is_wide: false };
+            if serving.edit(edit, &mut waiter, &mut coalescer, &mut desk, &mut sink).is_err() {
+                break 'run;
+            }
+            poll_serving(&mut serving, &bridge, which, &closes, &mut coalescer, &mut handler, &mut desk, &mut sink);
+            bridge.end(source, 0, finish, &mut desk);
+            poll_serving(&mut serving, &bridge, which, &closes, &mut coalescer, &mut handler, &mut desk, &mut sink);
+        } else {
+            bridge.end(source, 0, finish, &mut desk);
+            let mut add = Vec::new();
+            if is_local {
+                // Advance the live edge to group 1 so `Anchor::Position { group: 0 }` reads group 0 from cache (`From::Held`).
+                let Some(id1) = Id::new(1, Prev::Group(0)) else { break 'run };
+                let _ = bridge.open(source, id1, 0, &mut desk);
+                let Some(payload1) = Payload::copy(&mut desk.slab, b"next") else { break 'run };
+                let _ = bridge.frame(source, 1, Frame { ts: 1, payload: payload1, inflated_size: None, ext: None }, None, &mut desk);
+                add.push(Range {
+                    priority: 0,
+                    order: Order::Ascending,
+                    start: Anchor::Position { group: 0, frame: 0 },
+                    end: Anchor::Position { group: 1, frame: 0 },
+                });
+            } else {
+                add.push(Range { priority: 0, order: Order::Ascending, start: Anchor::Live { is_latest: true, max_age: None }, end: Anchor::None });
+            }
+            let edit = Edit { remove: &[], retune: &[], add: &add, is_wide: false };
+            if serving.edit(edit, &mut waiter, &mut coalescer, &mut desk, &mut sink).is_err() {
+                break 'run;
+            }
+            poll_serving(&mut serving, &bridge, which, &closes, &mut coalescer, &mut handler, &mut desk, &mut sink);
+            if !is_local && !handler.saw_open {
+                break 'run;
+            }
+        }
+
+        let live_end = bridge.line(which).and_then(|line| line.track()).and_then(|t| t.end_of(0));
+        let cached = desk.shard.group(0, 0).map(|g| g.state());
+        let expected_cause = if is_local {
+            Cause::Declared
+        } else if is_closed {
+            Cause::Closed
+        } else {
+            Cause::Truncated
+        };
+        let expected_cached = if is_local { State::Incomplete(Cut::Declared) } else { State::Incomplete(Cut::Truncated) };
+        let expect_fin = if is_local { has_group_end } else { is_closed };
+        let expected_fin = if expect_fin { Some(None) } else { None };
+        let expected_reset = if expect_fin { None } else { Some(Reset::Cut) };
+        ok = sink.frames == 1
+            && sink.finished == expected_fin
+            && sink.reset == expected_reset
+            && live_end == Some(End::Incomplete(expected_cause))
+            && cached == Some(expected_cached);
+    }
+
+    {
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
+        serving.close(&mut coalescer, &mut desk);
+        let mut actions = bridge.close(&mut routes, None, &mut desk);
+        actions.clear();
+    }
+    let mut settled = coalescer.close();
+    'settled: while let Some(it) = settled.pop() {
+        it.redeem();
+    }
+    settled.destroy_empty();
+    shard.close(&mut slab);
+    settle(&mut woken);
+    woken.destroy_empty();
+    routes.release_track(track);
+    routes.release(broadcast);
+    if let Some(peer) = peer {
+        routes.disconnect(peer);
+    }
+    routes.revoke_scope(scope);
+    ok && slab.in_use() == 0
 }

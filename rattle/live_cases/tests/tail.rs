@@ -350,13 +350,14 @@ fn a_frame_has_only_so_many_pieces() {
 #[test]
 fn each_group_ends_as_its_publisher_says() {
 	let mut tail = plain();
-	for key in 0..4 {
+	for key in 0..5 {
 		tail.open(id(key), 0, key).unwrap();
 		append(&mut tail, key, b"x");
 	}
 	let ends = [
 		End::Complete { end_ts: Some(9) },
 		End::Incomplete(Cause::Declared),
+		End::Incomplete(Cause::Closed),
 		End::Incomplete(Cause::Truncated),
 	];
 	for (key, end) in ends.into_iter().enumerate() {
@@ -370,14 +371,14 @@ fn each_group_ends_as_its_publisher_says() {
 	}
 	// One that is complete can't be taken back. The others can, and so can one that never came.
 	assert!(matches!(tail.skip(id(0), 9), Err(Refused::Closed)));
-	for key in [1, 2, 3, 6] {
+	for key in [1, 2, 3, 4, 6] {
 		tail.skip(Id::new(key, Prev::Group(0)).unwrap(), 9).unwrap();
 		assert_eq!(tail.next_frame(&mut Cursor::new(key, 0), 9, None).0, Read::Skipped);
 		assert!(matches!(tail.open(id(key), 0, 9), Err(Refused::Duplicate)));
 	}
 	let mut reader = Tail::reader(0, None);
 	assert_eq!(group(tail.next_group(&mut reader, 9)), 0);
-	for key in [1, 2, 3] {
+	for key in [1, 2, 3, 4] {
 		assert!(matches!(tail.next_group(&mut reader, 9), Next::Skipped(id) if id.key() == key));
 	}
 	assert!(

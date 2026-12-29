@@ -1292,6 +1292,8 @@ impl Groups<'_> {
 }
 
 impl Sink for Groups<'_> {
+    fn has_group_end(&self) -> bool { false }
+
     fn say(&mut self, said: Response) {
         self.peer.accept(self.request, 0);
         let Some(served) = self.peer.served.get_mut(&self.request) else { return };

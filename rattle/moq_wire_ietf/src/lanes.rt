@@ -319,7 +319,7 @@ impl Pull {
                     return Err(Broken::Group);
                 }
                 lane.is_over = true;
-                self.end_group(lane, source, engine);
+                self.end_group(lane, source, true, engine);
                 return Ok(None);
             }
             subgroup::Got::EndOfTrack { id } => {
@@ -336,7 +336,7 @@ impl Pull {
                     return Err(Broken::Group);
                 }
                 sub.ending = Some(Some(head.group));
-                self.end_group(lane, source, engine);
+                self.end_group(lane, source, true, engine);
                 return Ok(None);
             }
         }
@@ -351,15 +351,16 @@ impl Pull {
         Ok(None)
     }
 
-    /// The group of a stream is all there.
-    fn end_group<E: Engine>(&mut self, lane: &mut Lane, source: u64, engine: &mut E) {
+    /// The group of a stream ended cleanly; `is_whole` says whether completion was proven (`has_end` or `EndOfGroup`).
+    fn end_group<E: Engine>(&mut self, lane: &mut Lane, source: u64, is_whole: bool, engine: &mut E) {
         let Some(mut current) = lane.current.take() else { return };
         let key = current.assembly.key;
         if !current.is_open {
             current.id = current.assembly.id(None);
         }
         if open(source, &mut current, engine) {
-            engine.end(source, key, Finish::Whole { end_ts: current.assembly.end_ts });
+            let finish = if is_whole { Finish::Whole { end_ts: current.assembly.end_ts } } else { Finish::Closed };
+            engine.end(source, key, finish);
         }
         current.release(engine.slab());
         if let Some(id) = lane.of {
@@ -620,14 +621,15 @@ impl Pull {
             return session.close(session::PROTOCOL_VIOLATION, out);
         }
         let Some(id) = lane.of else { return lane.release(engine.slab()) };
-        if let What::Group { .. } = lane.what {
-            // There is only one subgroup here, so what it has is all that the group ever has.
+        if let What::Group { header, .. } = lane.what {
+            // Only `CONTAINS_END_OF_GROUP` (`has_end`) or an earlier `EndOfGroup`/`EndOfTrack` proves group completion.
+            let is_whole = header.map_or(false, |header| header.has_end);
             if let Some(source) = self.subs.get(&id).and_then(|sub| sub.source) {
                 if lane.current.as_ref().map_or(false, |current| !current.is_open) {
                     // It had nothing, not even an end.
                     return self.lose(lane, None, engine, session, out);
                 }
-                self.end_group(&mut lane, source, engine);
+                self.end_group(&mut lane, source, is_whole, engine);
             }
             lane.release(engine.slab());
             return self.leave(id, engine, session, out);

@@ -451,6 +451,7 @@ impl Engine for Hub {
         }
         let end = match finish {
             Finish::Whole { end_ts } => End::Complete { end_ts },
+            Finish::Closed => End::Incomplete(Cause::Closed),
             Finish::Cut => End::Incomplete(Cause::Truncated),
         };
         if let Some(pace) = &mut self.pace {

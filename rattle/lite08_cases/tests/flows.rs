@@ -3,7 +3,7 @@
 
 mod net;
 
-use lite08_cases::{Change, Did, Do, End, Finish, Msg, Note, Op, Order, Piece, Reply, Span, Start, Track};
+use lite08_cases::{Change, Cut, Did, Do, End, Finish, In, Msg, Note, Op, Order, Piece, Reply, Span, Start, State, Track};
 use net::*;
 
 fn span(from: Start, end: End) -> Span {
@@ -671,5 +671,137 @@ fn a_relay_hands_on_what_is_missing() {
 	net.run();
 	assert_eq!(missing(&net, tap, 8), [(1, 5, true)], "{:#?}", net.log);
 	net.assert_open();
+	net.close();
+}
+
+/// Across two real moq-lite-08 / kixel-00 relays:
+/// - a clean bare FIN delivers every frame via plain FIN (`Finish::Closed`) without resetting, while both relay caches store
+///   `Cut::Truncated` and late fetches still ask upstream;
+/// - an upstream stream reset cleanly between frames or a dropped upstream session propagates across both relays as a stream
+///   reset (`Finish::Cut`), never a clean FIN.
+#[test]
+fn two_relay_bare_fin_and_reset_between_frames() {
+	let mut net = chain(plain(), 2);
+	let tap = viewer(&mut net, 2);
+	net.ask(tap, subscribe(7));
+	net.run();
+
+	// Group 1: local publisher declares incomplete -> bare FIN over moq-lite-08 across Relay A (1) -> Relay B (2) -> Tap.
+	net.group(1);
+	net.frames(1, 5);
+	net.truth.get_mut(&1).unwrap().1 = Some(State::Incomplete(Cut::Declared));
+	net.op(0, Op::End { key: 1, state: State::Incomplete(Cut::Declared) });
+	net.run();
+
+	assert_eq!(net.live(tap, 7)[&1], Seen { first: 0, next: 5, end: Some(Finish::Closed) });
+	assert!(!net.is_dropped(tap, 7, 1), "clean bare FIN must not send Drop");
+	assert_eq!(net.op(1, Op::Cached { key: 1 }), Reply::Cached(Some(State::Incomplete(Cut::Truncated))));
+	assert_eq!(net.op(2, Op::Cached { key: 1 }), Reply::Cached(Some(State::Incomplete(Cut::Truncated))));
+	assert!(
+		!net.log.iter().any(|it| it.contains("Reset {")),
+		"clean bare FIN must not reset any hop: {:#?}",
+		net.log
+	);
+
+	// Late fetch on Relay B for group 1 must still reach upstream (publisher node 0) instead of hitting Cut::Truncated locally.
+	let log_before = net.log.len();
+	net.ask(tap, fetch(8, span(Start::Key(1), End::Before(2))));
+	net.run();
+	assert_eq!(net.fetched(tap, 8), Some(vec![1]));
+	assert!(
+		net.log[log_before..].iter().any(|it| it.starts_with("0 from 2: Open {")),
+		"late fetch for Cut::Truncated group must reach upstream: {:#?}",
+		&net.log[log_before..]
+	);
+
+	// Group 2: upstream opens group 2, delivers 5 complete frames through both relays to Tap, then resets cleanly between frames.
+	let before_g2 = net.log.len();
+	net.group(2);
+	net.frames(2, 5);
+	net.run();
+	assert_eq!(net.live(tap, 7)[&2], Seen { first: 0, next: 5, end: None });
+
+	// Find the unidirectional group stream opened from publisher (0) to Relay A (1) for group 2.
+	let g2_stream = net.log[before_g2..]
+		.iter()
+		.find_map(|entry| {
+			let rest = entry.strip_prefix("1 from 1: Open { stream: ")?;
+			let (num, tail) = rest.split_once(", is_bidi: false")?;
+			tail.starts_with(" }").then(|| num.parse::<u64>().ok())?
+		})
+		.unwrap_or_else(|| panic!("no uni group stream for group 2 in {:#?}", &net.log[before_g2..]));
+
+	let before_reset = net.log.len();
+	net.op(1, Op::Hear { link: 1, what: In::Reset { stream: g2_stream, code: CANCELLED } });
+	net.run();
+
+	assert_eq!(net.live(tap, 7)[&2], Seen { first: 0, next: 5, end: Some(Finish::Cut) });
+	assert!(
+		net.log[before_reset..].iter().any(|it| it.starts_with("2 from 2: Reset {")),
+		"Relay A must reset its moq-lite-08 stream to Relay B: {:#?}",
+		&net.log[before_reset..]
+	);
+	assert!(
+		net.log[before_reset..].iter().any(|it| it.starts_with(&format!("{tap} from 0: Reset {{"))),
+		"Relay B must reset its moq-lite-08 stream to Tap: {:#?}",
+		&net.log[before_reset..]
+	);
+
+	// Group 3: dropped upstream session mid-group also resets group 3's stream across Relay A -> Relay B -> Tap (never clean FIN).
+	let before_g3 = net.log.len();
+	net.group(3);
+	net.frames(3, 3);
+	net.run();
+	assert_eq!(net.live(tap, 7)[&3], Seen { first: 0, next: 3, end: None });
+	let g3_to_b = net.log[before_g3..]
+		.iter()
+		.find_map(|entry| {
+			let rest = entry.strip_prefix("2 from 2: Open { stream: ")?;
+			let (num, tail) = rest.split_once(", is_bidi: false")?;
+			tail.starts_with(" }").then(|| num.parse::<u64>().ok())?
+		})
+		.unwrap_or_else(|| panic!("no uni group stream for group 3 at Relay B in {:#?}", &net.log[before_g3..]));
+	let tap_prefix = format!("{tap} from 0: Open {{ stream: ");
+	let g3_to_tap = net.log[before_g3..]
+		.iter()
+		.find_map(|entry| {
+			let rest = entry.strip_prefix(&tap_prefix)?;
+			let (num, tail) = rest.split_once(", is_bidi: false")?;
+			tail.starts_with(" }").then(|| num.parse::<u64>().ok())?
+		})
+		.unwrap_or_else(|| panic!("no uni group stream for group 3 at Tap in {:#?}", &net.log[before_g3..]));
+	let before_cut = net.log.len();
+	net.cut(0);
+	net.run();
+	net.op(1, Op::Advance(10_000));
+	net.run();
+	net.op(2, Op::Advance(10_000));
+	net.run();
+	assert_ne!(net.live(tap, 7)[&3].end, Some(Finish::Closed), "dropped session must never emit Finish::Closed");
+	assert_eq!(net.ended(tap, 7), Some(UNROUTABLE));
+	assert_eq!(net.op(1, Op::Cached { key: 3 }), Reply::Cached(Some(State::Incomplete(Cut::Truncated))));
+	assert_eq!(net.op(2, Op::Cached { key: 3 }), Reply::Cached(Some(State::Incomplete(Cut::Truncated))));
+	assert!(
+		net.log[before_cut..]
+			.iter()
+			.any(|it| it == &format!("2 from 2: Reset {{ stream: {g3_to_b}, code: {CANCELLED} }}")),
+		"Relay A must reset group 3's moq-lite-08 stream to Relay B: {:#?}",
+		&net.log[before_cut..]
+	);
+	assert!(
+		net.log[before_cut..]
+			.iter()
+			.any(|it| it == &format!("{tap} from 0: Reset {{ stream: {g3_to_tap}, code: {CANCELLED} }}")),
+		"Relay B must reset group 3's moq-lite-08 stream to Tap: {:#?}",
+		&net.log[before_cut..]
+	);
+	assert!(
+		!net.log[before_cut..]
+			.iter()
+			.any(|it| it.contains(&format!("stream: {g3_to_tap},")) && it.contains("is_last: true")),
+		"dropped upstream session must never send clean FIN on group 3 stream: {:#?}",
+		&net.log[before_cut..]
+	);
+
 	net.close();
 }

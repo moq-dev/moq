@@ -358,7 +358,8 @@ impl Feed {
             }
             let finish = match over {
                 Over::Whole { end_ts } => Finish::Whole { end_ts: if self.is_counted { None } else { Some(end_ts) } },
-                Over::Closed | Over::Cut => Finish::Cut,
+                Over::Closed => Finish::Closed,
+                Over::Cut => Finish::Cut,
             };
             self.close_at(at, finish, bridge, desk);
         }
@@ -372,7 +373,7 @@ impl Feed {
         let key = group.key();
         let finish = if group.is_partial() { Finish::Cut } else { finish };
         group.close(desk.slab);
-        if finish == Finish::Cut {
+        if matches!(finish, Finish::Closed | Finish::Cut) {
             if self.cut.len() >= MAX_CUT {
                 self.cut.remove(0);
             }

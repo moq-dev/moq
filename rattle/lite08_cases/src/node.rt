@@ -68,6 +68,8 @@ pub enum Op {
     Finish,
     Datagram(Piece),
 
+    /// The cached state of a group, if held.
+    Cached { key: u64 },
     Usage,
 }
 
@@ -77,6 +79,7 @@ pub enum Reply {
     Refused,
     /// So many bytes of what came.
     Took(u64),
+    Cached(Option<State>),
     /// How much it holds, for how many. `asked` is the highest key that the publisher here was asked a new group for.
     Usage { slabs: u64, cached: u64, servers: u64, fetches: u64, paths: u64, asked: Option<u64> },
 }
@@ -353,6 +356,9 @@ impl Parts {
                 let ext = piece.ext.as_ref().and_then(|ext| self.hub.slab.append_whole(ext));
                 let payload = if piece.bytes.is_empty() { None } else { self.hub.slab.append_whole(&piece.bytes) };
                 self.hub.publish(live_datagrams::Datagram { ts: piece.ts, payload, ext });
+            }
+            Op::Cached { key } => {
+                return Reply::Cached(self.hub.shard.group(0, key).map(|group| group.state()));
             }
             Op::Usage => {
                 return Reply::Usage {

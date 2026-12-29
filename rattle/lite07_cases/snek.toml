@@ -4,6 +4,7 @@ deps = [
     "group_cache",
     "kio",
     "kixel_net",
+    "kixel_node",
     "kixel_route",
     "live_datagrams",
     "live_track",
@@ -28,6 +29,7 @@ exports = [
     "lite07_cases::world::impl-World::close",
     "lite07_cases::world::impl-World::new",
     "lite07_cases::world::impl-World::take",
+    "lite07_cases::world::serve_live_end_check",
 ]
 
 # What Rattle's interpreter runs, for the tests to compare.

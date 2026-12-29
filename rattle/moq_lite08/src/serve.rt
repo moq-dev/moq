@@ -6,7 +6,7 @@ use kio::clock::Instant;
 use live_track::frame::Frame;
 use live_track::id::{self, Id};
 use live_track::reader::{Cursor, Next, Reader};
-use live_track::ring::{End, TrackEnd};
+use live_track::ring::{Cause, End, TrackEnd};
 use live_track::timing::{self, Timing};
 use live_track::track::{self, LiveTrack};
 use moq_coding::StreamError;
@@ -740,8 +740,8 @@ impl Sending {
                 let end = match end {
                     End::Complete { end_ts } => Some(end_ts),
                     // A stream has at least a first frame before a FIN.
-                    End::Incomplete(_) if self.at.next == 0 => return Going::Lost(StreamError::Cancel),
-                    End::Incomplete(_) => None,
+                    End::Incomplete(Cause::Declared | Cause::Closed) if self.at.next > 0 => None,
+                    End::Incomplete(_) => return Going::Lost(StreamError::Cancel),
                 };
                 if self.at.end(pass, end, false, &self.half, out) {
                     Going::Over

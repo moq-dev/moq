@@ -17,7 +17,7 @@ use kixel_route::{Attr, Change, Claim, Msg, NodeName, Port, Role};
 use live_track::frame::{Frame, Payload};
 use live_track::id::{self, Id};
 use live_track::reader::{Cursor, Next, Reader};
-use live_track::ring::{End, TrackEnd};
+use live_track::ring::{Cause, End, TrackEnd};
 use live_track::track::{Compression, Info, LiveTrack, Step};
 use route_node::{Answer as Way, BroadcastRef, Event, Grants, PeerId, RouteId, RouteNode, Rules, ScopeId, TrackRef};
 use slab_store::store::StreamSlab;
@@ -466,8 +466,8 @@ fn cached(prev: id::Prev) -> Prev {
 fn state(end: End) -> State {
     match end {
         End::Complete { end_ts } => State::Complete { end_ts },
-        End::Incomplete(live_track::ring::Cause::Declared) => State::Incomplete(Cut::Declared),
-        End::Incomplete(live_track::ring::Cause::Truncated) => State::Incomplete(Cut::Truncated),
+        End::Incomplete(Cause::Declared) => State::Incomplete(Cut::Declared),
+        End::Incomplete(Cause::Closed | Cause::Truncated) => State::Incomplete(Cut::Truncated),
     }
 }
 
@@ -567,8 +567,10 @@ impl Server {
                 }
                 Step::Pending => self.cursors.push_back((cursor, had)),
                 Step::End(End::Complete { end_ts }) => return Sent::End { key, finish: Finish::Whole { end_ts } },
-                // A stream only stops, whoever gave up on the group.
-                Step::End(End::Incomplete(_)) | Step::Evicted { .. } | Step::Stale => {
+                Step::End(End::Incomplete(Cause::Declared | Cause::Closed)) => {
+                    return Sent::End { key, finish: Finish::Closed };
+                }
+                Step::End(End::Incomplete(Cause::Truncated)) | Step::Evicted { .. } | Step::Stale => {
                     return Sent::End { key, finish: Finish::Cut };
                 }
                 // `Skip` follows.

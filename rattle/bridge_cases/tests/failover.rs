@@ -603,3 +603,127 @@ fn any_order(seed: u64) -> (usize, usize) {
 	net.close();
 	(groups, cuts)
 }
+
+/// Handover after a peer source ends a group with `Finish::Closed`:
+/// - the group stays open for the second source to bring more frames and finish with `Finish::Whole`;
+/// - if the second source brings more frames and is cut (`Finish::Cut`), the group ends with `Cause::Truncated` (`Finish::Cut`);
+/// - if the second source brings no further frames (drops the group), the most-progressed source's `Finish::Closed` wins
+///   (`Sent::End { finish: Finish::Closed }`), the cache stores `Cut::Truncated`, and a late reader still asks upstream.
+#[test]
+fn handover_after_peer_closed_still_completes() {
+	#[derive(Clone, Copy)]
+	enum Second {
+		Whole,
+		MoreThenCut,
+		Drops,
+	}
+	for second in [Second::Whole, Second::MoreThenCut, Second::Drops] {
+		let mut net = Net::new(&[BIG]);
+		net.take(0, Op::Unpublish);
+		let peers = [1, 5].map(|cost| {
+			let Reply::Peer(peer) = net.take(0, Op::Connect) else { unreachable!() };
+			net.take(0, Op::Announce { peer, node: 40 + peer, cost });
+			peer
+		});
+		let viewer = 7;
+		let sub = 90;
+		let Reply::Peer(down_peer) = net.take(0, Op::Connect) else { unreachable!() };
+		net.take(0, Op::Read { reader: viewer, want: want(Join::Latest) });
+		net.take(0, Op::Serve { sub, peer: down_peer, start: None, priority: 0, max_delay: None });
+		let first_call = calls(&mut net);
+		assert_eq!(first_call, [(0, Some(peers[0]), None)]);
+		opened(&mut net, 0, Some(3));
+		net.take(0, Op::Open { source: 0, key: 3, prev: Prev::Group(2), first: 0 });
+		for index in 0..3 {
+			net.take(0, Op::Frame { source: 0, key: 3, index, len: 40 });
+		}
+		let mut got = drain(&mut net, viewer);
+
+		// Start handover to peer 1 (lower cost route) while group 3 is still open.
+		net.take(0, Op::Announce { peer: peers[1], node: 40 + peers[1], cost: 0 });
+		assert_eq!(calls(&mut net), [(2, Some(peers[1]), Some((3, 3)))]);
+
+		// Drain downstream server so it opens group 3 before it ends.
+		let mut sent = Vec::new();
+		while let Reply::Sent(it) = net.take(0, Op::Next { sub }) {
+			if it == Sent::Pending {
+				break;
+			}
+			sent.push(it);
+		}
+
+		// Peer 0 ends group 3 cleanly without claiming completion (`Finish::Closed`).
+		net.take(0, Op::EndGroup { source: 0, key: 3, finish: Finish::Closed });
+		got.extend(drain(&mut net, viewer));
+		// Handover source (peer 1) may still finish group 3, so it MUST NOT have ended yet!
+		assert!(
+			!got.iter().any(|it| matches!(it, Got::End { key: 3, .. })),
+			"Finish::Closed must not prematurely end group during handover: {got:?}"
+		);
+
+		opened(&mut net, 2, Some(3));
+		match second {
+			Second::Whole => {
+				net.take(0, Op::Open { source: 2, key: 3, prev: Prev::Group(2), first: 3 });
+				for index in 3..6 {
+					net.take(0, Op::Frame { source: 2, key: 3, index, len: 40 });
+				}
+				net.take(0, Op::EndGroup { source: 2, key: 3, finish: net::COMPLETE });
+			}
+			Second::MoreThenCut => {
+				net.take(0, Op::Open { source: 2, key: 3, prev: Prev::Group(2), first: 3 });
+				for index in 3..5 {
+					net.take(0, Op::Frame { source: 2, key: 3, index, len: 40 });
+				}
+				net.take(0, Op::EndGroup { source: 2, key: 3, finish: Finish::Cut });
+			}
+			Second::Drops => {
+				net.take(0, Op::Drop { source: 2, start: 3, end: 4 });
+			}
+		}
+		got.extend(drain(&mut net, viewer));
+		while let Reply::Sent(it) = net.take(0, Op::Next { sub }) {
+			if it == Sent::Pending {
+				break;
+			}
+			sent.push(it);
+		}
+
+		match second {
+			Second::Whole => {
+				let whole = State::Complete { end_ts: None };
+				assert!(got.contains(&Got::End { key: 3, frames: 6, state: whole }), "{got:?}");
+				assert_eq!(net.cached(0), [(3, 6, whole)]);
+				assert!(sent.contains(&Sent::End { key: 3, finish: net::COMPLETE }), "{sent:?}");
+			}
+			Second::MoreThenCut => {
+				let cut = State::Incomplete(Cut::Truncated);
+				assert!(got.contains(&Got::End { key: 3, frames: 5, state: cut }), "{got:?}");
+				assert_eq!(net.cached(0), [(3, 5, cut)]);
+				assert!(
+					sent.contains(&Sent::End { key: 3, finish: Finish::Cut }),
+					"cut after further progress must emit Finish::Cut: {sent:?}"
+				);
+			}
+			Second::Drops => {
+				let cut = State::Incomplete(Cut::Truncated);
+				assert!(got.contains(&Got::End { key: 3, frames: 3, state: cut }), "{got:?}");
+				assert_eq!(net.cached(0), [(3, 3, cut)]);
+				assert!(
+					sent.contains(&Sent::End { key: 3, finish: Finish::Closed }),
+					"most-progressed source closed cleanly, so downstream must observe Finish::Closed: {sent:?}"
+				);
+				// Late reader joining after `Cause::Closed` must still ask upstream (`is_cut` returns true).
+				let late = 8;
+				net.take(0, Op::Read { reader: late, want: ending(Join::Latest, Stop::Key(3)) });
+				let _ = drain(&mut net, late);
+				assert!(
+					matches!(net.take(0, Op::Fetch), Reply::Fetch(Some(_))),
+					"late reader must fetch upstream for Cause::Closed group"
+				);
+			}
+		}
+		net.take(0, Op::Unserve { sub });
+		net.close();
+	}
+}

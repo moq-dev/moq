@@ -471,7 +471,7 @@ impl TrackReader {
 
 /// Whether the group ended here before its publisher said so, so that there may be more of it elsewhere.
 fn is_cut(track: &LiveTrack, key: u64) -> bool {
-    track.end_of(key) == Some(ring::End::Incomplete(ring::Cause::Truncated))
+    matches!(track.end_of(key), Some(ring::End::Incomplete(ring::Cause::Truncated | ring::Cause::Closed)))
 }
 
 /// The live edge, as far as a request for the past can use it.

@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-pub use ietf_cases::{Act, Crossed, Finish, Got, How, Join, Net, Op, Piece, Prev, Reply, Shape, State};
+#[allow(unused_imports)]
+pub use ietf_cases::{Act, Crossed, Cut, Finish, Got, How, Join, Net, Op, Piece, Prev, Reply, Shape, State};
 
 pub const DRAFTS: [u64; 4] = [18, 20, 22, 23];
 pub const PATH: &str = "cam";
@@ -318,6 +319,18 @@ impl Air {
 			name: name.into(),
 		}) {
 			Reply::Shape(shape) => shape,
+			other => panic!("{other:?}"),
+		}
+	}
+
+	pub fn cached(&mut self, node: u64, key: u64) -> Option<State> {
+		match self.op(Op::Cached {
+			node,
+			path: PATH.into(),
+			name: VIDEO.into(),
+			key,
+		}) {
+			Reply::Cached(state) => state,
 			other => panic!("{other:?}"),
 		}
 	}

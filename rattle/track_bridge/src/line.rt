@@ -82,7 +82,9 @@ pub struct Opening {
 pub enum Finish {
     /// All of its frames came.
     Whole { end_ts: Option<u64> },
-    /// The stream stopped, and nobody said that this was all.
+    /// The stream ended cleanly, and nobody said that this was all.
+    Closed,
+    /// The stream was cut off, and nobody said that this was all.
     Cut,
 }
 
@@ -461,7 +463,8 @@ impl Line {
         'opens: for _ in 0..self.seam.opens.len() {
             let Some(open) = self.seam.opens.last() else { break };
             let key = open.key;
-            self.end_group(key, End::Incomplete(Cause::Truncated), desk);
+            let cause = self.incomplete_cause(key);
+            self.end_group(key, End::Incomplete(cause), desk);
         }
         self.waiters().wake(desk.woken);
     }
@@ -612,8 +615,8 @@ impl Line {
         }
         let mine = Part::At(first);
         self.seam.add(match side {
-            Side::Active => Open { key, active: mine, next: other },
-            Side::Next => Open { key, active: other, next: mine },
+            Side::Active => Open { key, active: mine, next: other, closed_at: None },
+            Side::Next => Open { key, active: other, next: mine, closed_at: None },
         });
         if let (Some(max_delay), true) = (max_delay, self.seam.opens.len() == 1) {
             // Those before it are all over, so the cache was offered them.
@@ -704,13 +707,17 @@ impl Line {
 
     /// The stream of a group ended.
     pub(crate) fn end(&mut self, source: u64, key: u64, finish: Finish, desk: &mut Desk<'_>) {
-        let Some((side, _, _)) = self.place(source, key) else { return };
+        let Some((side, at, _)) = self.place(source, key) else { return };
         let Some(from) = self.at(side) else { return };
         match finish {
             Finish::Whole { end_ts } => self.end_group(key, End::Complete { end_ts }, desk),
+            Finish::Closed => match cause(from.via) {
+                Cause::Declared => self.end_group(key, End::Incomplete(Cause::Declared), desk),
+                Cause::Closed | Cause::Truncated => self.seam.close(key, side, at),
+            },
             Finish::Cut => match cause(from.via) {
                 Cause::Declared => self.end_group(key, End::Incomplete(Cause::Declared), desk),
-                Cause::Truncated => self.seam.set(key, side, Part::No),
+                Cause::Closed | Cause::Truncated => self.seam.set(key, side, Part::No),
             },
         }
         self.settle(desk);
@@ -934,10 +941,19 @@ impl Line {
         }
     }
 
+    fn incomplete_cause(&self, key: u64) -> Cause {
+        let is_closed = match (self.seam.closed_at(key), self.track.as_ref().and_then(|track| track.frames(key))) {
+            (Some(closed_at), Some((_, next))) => closed_at >= next,
+            _ => false,
+        };
+        if is_closed { Cause::Closed } else { Cause::Truncated }
+    }
+
     fn end_dead(&mut self, desk: &mut Desk<'_>) {
         'dead: for _ in 0..self.seam.opens.len() {
             let Some(key) = self.seam.dead() else { return };
-            self.end_group(key, End::Incomplete(Cause::Truncated), desk);
+            let cause = self.incomplete_cause(key);
+            self.end_group(key, End::Incomplete(cause), desk);
         }
     }
 

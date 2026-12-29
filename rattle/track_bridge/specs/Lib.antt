@@ -89,6 +89,7 @@ WithinAge (Some age) (Some delay) = nanos delay ≤ nanos age
 abbrev pub state_of : End → State
 state_of (End.Complete end_ts) = State.Complete end_ts
 state_of (End.Incomplete Cause.Declared) = State.Incomplete Cut.Declared
+state_of (End.Incomplete Cause.Closed) = State.Incomplete Cut.Truncated
 state_of (End.Incomplete Cause.Truncated) = State.Incomplete Cut.Truncated
 
 -- A whole group from its first frame on, which ended as the track says.
@@ -102,6 +103,7 @@ IsLocal (Via.Peer _ _) = ⊥
 
 abbrev pub IsDeclared : Cause → Type 0
 IsDeclared Cause.Declared = ⊤
+IsDeclared Cause.Closed = ⊥
 IsDeclared Cause.Truncated = ⊥
 
 abbrev pub WaitsFor : Answer → Want → Type 0

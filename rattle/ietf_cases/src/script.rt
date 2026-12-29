@@ -117,6 +117,15 @@ impl Hash {
                 self.word(if it.is_dynamic { 1 } else { 0 });
                 self.maybe(&it.ext);
             }
+            Reply::Cached(None) => self.word(25),
+            Reply::Cached(Some(state)) => {
+                self.word(26);
+                self.word(match state {
+                    State::Complete { end_ts: None } => 0,
+                    State::Complete { end_ts: Some(ts) } => ts.wrapping_add(2),
+                    State::Incomplete(_) => 1,
+                });
+            }
             Reply::Is(it) => self.word(if it { 1 } else { 0 }),
             Reply::Listed(None) => self.word(24),
             Reply::Listed(Some(names)) => self.word(names.len() as u64),
