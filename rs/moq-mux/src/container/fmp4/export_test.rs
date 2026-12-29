@@ -2023,3 +2023,111 @@ async fn a_moved_rendition_may_change_its_display_aspect() {
 		Some((2, 1))
 	);
 }
+
+/// A live join with no advance notice of the newest group. The first stream
+/// starts delivering before the other arrives. Once the new group is 500 ms
+/// along, the old one expires even if it is still open.
+#[tokio::test(start_paused = true)]
+async fn live_join_starts_whole_in_either_arrival_order() {
+	use crate::catalog::hang::Wire;
+	use crate::container::{Container as _, Delay, Kind};
+	use std::time::Duration;
+
+	for older_first in [true, false] {
+		let live = Live::avc3();
+		let track = live.track.track();
+		let requests = track.requests();
+		let wire = Wire::legacy(Kind::Video);
+		let open = |start| {
+			let mut group = Lazy::creating(track, &requests);
+			wire.write(&mut group.writer(), &[video_frame(start, true)]).unwrap();
+			group
+		};
+		let first = open(if older_first { 0 } else { 2_000_000 });
+		let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+			.with_delay(Delay::default().with_max(Duration::from_millis(500)));
+		let init = chunk_now(&mut export).await.init().expect("init");
+		assert!(export.poll_next_chunk(&kio::Waiter::noop()).is_pending());
+
+		let (_older, mut newer) = if older_first {
+			requests.drop_groups(1..2_000_000).unwrap();
+			(first, open(2_000_000))
+		} else {
+			(open(0), first)
+		};
+		wire.write(&mut newer.writer(), &[video_frame(2_500_000, false)])
+			.unwrap();
+		newer.finish().unwrap();
+		let fragments = drain_now(&mut export).await;
+		assert_eq!(
+			presentation_times(&init, &fragments)[&1],
+			[2_000_000, 2_500_000],
+			"older first: {older_first}"
+		);
+	}
+}
+
+/// A group that fits the budget still goes out in full.
+#[tokio::test(start_paused = true)]
+async fn live_join_keeps_a_complete_first_group() {
+	let live = Live::avc3();
+	write_endless(&live, &[video_frame(0, true), video_frame(33_000, false)]);
+	write_endless(&live, &[video_frame(2_000_000, true)]);
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(std::time::Duration::from_secs(5)));
+	let init = chunk_now(&mut export).await.init().expect("init");
+	let fragments = drain_now(&mut export).await;
+	assert_eq!(presentation_times(&init, &fragments)[&1], [0, 33_000, 2_000_000]);
+}
+
+/// Even a link that cuts every group must start playing on the second.
+#[tokio::test(start_paused = true)]
+async fn live_join_skips_only_one_expiring_group() {
+	use crate::catalog::hang::Wire;
+	use crate::container::{Container as _, Delay, Kind};
+	use std::time::Duration;
+
+	let live = Live::avc3();
+	let track = live.track.track();
+	let requests = track.requests();
+	let wire = Wire::legacy(Kind::Video);
+	let open = |start| {
+		let mut group = Lazy::creating(track, &requests);
+		wire.write(&mut group.writer(), &[video_frame(start, true)]).unwrap();
+		group
+	};
+	let _first = open(0);
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(Delay::default().with_max(Duration::from_millis(500)));
+	let init = chunk_now(&mut export).await.init().expect("init");
+	let waiter = kio::Waiter::noop();
+	assert!(export.poll_next_chunk(&waiter).is_pending());
+	requests.drop_groups(1..2_000_000).unwrap();
+	let mut second = open(2_000_000);
+	wire.write(&mut second.writer(), &[video_frame(2_500_000, false)])
+		.unwrap();
+	assert!(export.poll_next_chunk(&waiter).is_pending());
+	requests.drop_groups(2_000_001..4_000_000).unwrap();
+	let mut third = open(4_000_000);
+	wire.write(&mut third.writer(), &[video_frame(4_500_000, false)])
+		.unwrap();
+	let fragment = chunk_now(&mut export).await.fragment().unwrap();
+	assert_eq!(presentation_times(&init, &[fragment])[&1], [2_000_000, 2_500_000]);
+}
+
+/// An abort alone gives the viewer nowhere else to start.
+#[tokio::test(start_paused = true)]
+async fn live_join_keeps_an_aborted_group_without_a_successor() {
+	use crate::container::Container as _;
+
+	let live = Live::avc3();
+	let mut first = Lazy::new(live.track.track());
+	let wire = crate::catalog::hang::Wire::legacy(crate::container::Kind::Video);
+	wire.write(&mut first.writer(), &[video_frame(0, true)]).unwrap();
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await);
+	let init = chunk_now(&mut export).await.init().expect("init");
+	assert!(export.poll_next_chunk(&kio::Waiter::noop()).is_pending());
+	first.abort();
+	let fragment = chunk_now(&mut export).await.fragment().unwrap();
+	assert_eq!(presentation_times(&init, &[fragment])[&1], [0]);
+}

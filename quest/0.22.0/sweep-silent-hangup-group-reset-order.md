@@ -44,7 +44,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#14903](https://github.com/moq-dev/moq/issues/14903)
-
-## Related
-
-- [Fix moq-lite-06 live join partial group before jump](/quest/0.22.0/sweep-lite06-live-join-partial-group.md) - sibling failure split from `#14903`

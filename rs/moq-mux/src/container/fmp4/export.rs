@@ -930,6 +930,15 @@ impl Fmp4Track {
 		self.describe()
 	}
 
+	/// Drop a live-join group's buffered prefix after its source cuts before any fragment was written.
+	fn discard_unwritten_group(&mut self) {
+		self.buffer = Buffer::Empty;
+		self.clock = Clock::default();
+		self.declared_group = None;
+		self.latest = None;
+		self.held = 0;
+	}
+
 	/// Drain a short group's lookahead before closing its last fragment. A
 	/// replacement continues the same output track, including its decode clock.
 	fn close_group(&mut self) -> Result<()> {
@@ -1328,7 +1337,9 @@ impl<S: Stream> Export<S> {
 				if !track.pending.is_empty() || track.buffer.is_closed() || (waiting && track.held >= INIT_SHARE) {
 					continue;
 				}
+				let mut cut = false;
 				while let Phase::Reading(subscription) = &mut track.phase {
+					let cuts = subscription.source.cuts();
 					let event = match subscription.source.poll_until(cutoff, waiter) {
 						Poll::Ready(Err(err)) if subscription.source.lost() => {
 							track.lose();
@@ -1339,6 +1350,10 @@ impl<S: Stream> Export<S> {
 					};
 					match event {
 						Poll::Ready(Some(Event::Frame { frame, arrived })) => {
+							// Replace a partial prefix only with a keyframe already here.
+							if std::mem::take(&mut cut) && frame.keyframe {
+								track.discard_unwritten_group();
+							}
 							// A keyframe may carry new parameter sets, so check it still matches.
 							if !track.described() || frame.keyframe {
 								if !track.describe()? {
@@ -1406,7 +1421,17 @@ impl<S: Stream> Export<S> {
 								}
 							}
 						}
+						// An abort can be followed by the gap it left before the next frame.
+						Poll::Ready(Some(Event::GroupEnd)) if cut => continue,
 						Poll::Ready(Some(Event::GroupEnd | Event::Cut { .. })) => {
+							// Only try the first cut. On a slow link every group can be cut.
+							if self.delay.max.is_some()
+								&& track.decode_end.is_none()
+								&& (cuts, subscription.source.cuts()) == (0, 1)
+							{
+								cut = true;
+								continue;
+							}
 							track.close_group()?;
 							if track.buffer.is_closed() || !track.pending.is_empty() {
 								break;
@@ -1419,6 +1444,10 @@ impl<S: Stream> Export<S> {
 							break;
 						}
 						Poll::Pending => {
+							// An abort without a successor still flushes what arrived.
+							if cut {
+								track.close_group()?;
+							}
 							// Its first keyframe may lie past the next catalog update, held back.
 							if waiting && !track.described() {
 								track.describe()?;
