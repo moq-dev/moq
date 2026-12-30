@@ -1158,11 +1158,11 @@ fn a_mount_names_the_claim_at_its_grant() {
 	assert_eq!(presented(mounted(), "m/b/c"), [("m/b/c".to_string(), 2)]);
 }
 
-/// A relay keeps publishers out of its stats prefix, whose broadcasts it publishes itself: a
-/// publisher's claim of the root is still shown at the prefix, and the relay's own more
+/// An embedder reserves a stats prefix by excluding it from a publisher's origin. The
+/// publisher's claim of the root is still shown at the prefix, and the embedder's more
 /// specific claims win their paths.
 #[kio::test]
-async fn the_relays_own_claims_win_its_excluded_prefix() {
+async fn the_embedders_own_claims_win_its_excluded_prefix() {
 	let origin = Hop::new(1).unwrap().produce();
 	let publisher = origin.exclude(".stats").unwrap();
 	let _claim = publisher.announce("", origin::RouteInfo::new()).unwrap();

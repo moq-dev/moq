@@ -13,7 +13,7 @@ fn root_drain(registry: &Registry, origin: &origin::Producer, depth: usize, ling
 		linger,
 		interval: Duration::from_secs(1),
 		observer: None,
-		hold: None,
+		_whole: registry.level(Path::empty()),
 	})
 }
 
@@ -155,7 +155,6 @@ async fn counters_run_while_unread() {
 async fn an_unread_view_ends_with_its_sessions() {
 	let registry = Registry::new(moq_net::stats::Config::new());
 	let origin = produce_origin();
-	hold_whole(&registry);
 	let mut drain = root_drain(&registry, &origin, 0, DEFAULT_LINGER);
 	for i in 0..20 {
 		drop(session(&registry, &format!("s{i}")));
@@ -341,7 +340,7 @@ async fn an_unread_view_keeps_only_what_ended() {
 	assert_eq!((x.sessions_started, x.sessions_ended), (2, 1));
 }
 
-/// Only the levels held get a view: none covers the whole node unless asked, and a level beneath a
+/// The producer holds the whole node's view. A level beneath a
 /// session's root has its own for as long as it is held, whoever publishes there.
 #[tokio::test(start_paused = true)]
 async fn each_held_level_has_its_own_view() {
@@ -356,7 +355,7 @@ async fn each_held_level_has_its_own_view() {
 		.map(|(path, ..)| path)
 		.collect();
 	announced.sort();
-	assert_eq!(announced, ["a/.stats/node", "a/room/.stats/node"]);
+	assert_eq!(announced, [".stats/node", "a/.stats/node", "a/room/.stats/node"]);
 
 	for path in ["a/room/cam", "a/other/cam"] {
 		moq_net::fuzz::bump_publisher_bytes(&registry, Path::new(path).unwrap(), &Tier::default(), 1);

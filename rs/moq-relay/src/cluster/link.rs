@@ -267,7 +267,7 @@ impl Cluster {
 		let (import, export) = self
 			.handles(&granted, origin::Priority::default())
 			.expect("an unscoped link exchanges both ways");
-		let Dialed { limits, stats, serving } = self.dialed(&granted);
+		let Dialed { limits, stats, serving } = self.dialed();
 		PeerLink {
 			publisher: export.expect("an unscoped link exports"),
 			subscriber: import.expect("an unscoped link imports"),

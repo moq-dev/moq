@@ -155,8 +155,9 @@ async fn a_moved_gateway_tier_retags_its_stats() {
 #[tokio::test(start_paused = true)]
 async fn new_tiers_over_the_limit_fail_admission_and_end_a_gateway_lease() {
 	let mut options = cluster::Options::default();
-	options.stats.mode = Some(crate::stats::Mode::Full);
-	options.stats_registry.max_tiers = 1;
+	let mut stats = moq_net::stats::Config::new();
+	stats.max_tiers = 1;
+	options.stats = moq_net::stats::Registry::new(stats);
 	let cluster = cluster::Cluster::spawn(options).unwrap();
 	let (auth, mut admissions) = auth::Auth::embedded("test");
 	let grant = |tier: &str| {
@@ -203,10 +204,9 @@ async fn new_tiers_over_the_limit_fail_admission_and_end_a_gateway_lease() {
 
 #[tokio::test(start_paused = true)]
 async fn gateway_admission_refuses_once_in_the_shared_stats_registry() {
-	let cluster = cluster::Cluster::spawn(cluster::Options::default().with_stats(crate::stats::Config {
-		mode: Some(crate::stats::Mode::Full),
-		..Default::default()
-	}))
+	let cluster = cluster::Cluster::spawn(
+		cluster::Options::default().with_stats(moq_net::stats::Registry::new(Default::default())),
+	)
 	.unwrap();
 	let registry = cluster.stats.clone();
 	let (auth, mut admissions) = auth::Auth::embedded("edge");
@@ -238,10 +238,9 @@ async fn gateway_admission_refuses_once_in_the_shared_stats_registry() {
 #[tokio::test]
 async fn embedded_expired_refusals_keep_verified_root_and_tier() {
 	tokio::time::pause();
-	let cluster = cluster::Cluster::spawn(cluster::Options::default().with_stats(crate::stats::Config {
-		mode: Some(crate::stats::Mode::Full),
-		..Default::default()
-	}))
+	let cluster = cluster::Cluster::spawn(
+		cluster::Options::default().with_stats(moq_net::stats::Registry::new(Default::default())),
+	)
 	.unwrap();
 	let registry = cluster.stats.clone();
 	registry

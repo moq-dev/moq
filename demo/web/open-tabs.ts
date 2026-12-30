@@ -4,7 +4,7 @@ import type { Plugin } from "vite";
 /**
  * Dev-only plugin that opens several pages in the browser once the dev server is
  * listening. Vite's `--open` only opens one URL; this opens a tab per path so
- * `just web` brings up the watch, publish, and stats demos side by side.
+ * `just web` brings up the watch and publish demos side by side.
  *
  * Pass `--open` to vite to also let it open the default page (don't; this
  * replaces it). Set DEMO_NO_OPEN=1 to skip opening entirely.

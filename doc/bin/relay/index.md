@@ -13,7 +13,7 @@ description: The MoQ relay server
 - **Path-scoped auth**: JWTs, mTLS, or a custom auth server; see [Authentication](/bin/relay/auth).
 - **Clustering**: multi-region routing, link costs, upstream boundaries, and LAN discovery; see [Clustering](/bin/relay/cluster).
 - **Group cache**: byte- and memory-headroom-governed RAM cache for late joiners and HLS.
-- **HTTP & telemetry**: `/health`, `/ready`, `/metrics`, `/announced`, `/fetch`, and live `.stats` broadcasts; see [HTTP](/bin/relay/http).
+- **HTTP & telemetry**: `/health`, `/ready`, `/metrics`, `/announced`, and `/fetch`; see [HTTP](/bin/relay/http).
 - **Zero-downtime upgrades**: Linux socket handoff without dropping active sessions; see [Production](/setup/prod#upgrades).
 
 ## Run
@@ -55,7 +55,7 @@ relay.with_web(web).run().await?;
 ```
 
 - `Relay::load` binds all sockets; clone any handles (`origin`, `shutdown_trigger`, `admissions`, `webrtc`, `srt`, `rtmp`) before calling `run()`.
-- `Relay::builder(config)` adds what no flag or TOML key can say before its own `load()`: crypto providers, in-memory certificates and resolvers, mandatory client certificates, custom connection ID generators (`with_listen_cids` and `with_cluster_cids`), a custom congestion controller, a stats observer, or a separate cluster drain.
+- `Relay::builder(config)` adds what no flag or TOML key can say before its own `load()`: crypto providers, in-memory certificates and resolvers, mandatory client certificates, custom connection ID generators (`with_listen_cids` and `with_cluster_cids`), a custom congestion controller, a [shared stats registry](/concept/stats#relay-broadcasts), or a separate cluster drain.
 - Pass sockets you bound yourself on the same builder, such as ones from systemd socket activation or steered by your own eBPF program. They replace only the bind, so the listener still has to be enabled in the config, except that QUIC needs no `listen.bind` unless a TCP or Unix listener is set:
   - `with_quic_socket`, `with_cluster_socket`, `with_tcp_socket`, `with_unix_socket`, `with_http_socket`, `with_https_socket`, and `with_internal_socket` each take one.
   - `with_quic_worker_sockets` (Linux) takes one per QUIC worker, on tokio or `io_uring`. It requires `with_listen_cids`, whose callback gets the worker's position and no shard, because your steering has to deliver each connection ID to the worker that issued it.

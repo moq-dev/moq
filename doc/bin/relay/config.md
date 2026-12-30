@@ -235,29 +235,16 @@ By default, the relay dynamically sizes its RAM cache to leave 10% of host (or c
 
 ```toml
 [stats]
-mode = "full"                        # "off", "aggregate" (default when [internal] is set), or "full" (publishes .stats broadcasts).
-prefix = ".stats"                    # Published at <level>/<prefix>/node/<node>.
-interval = "1s"                      # Snapshot interval.
-node = "sjc/1"                       # Node label for clustered stats.
-depth = 0                            # Bucket tracks by first N segments of the full path (0 = one bucket per level).
-linger = "5m"                        # Keep empty bucket tracks and still-read broadcasts this long.
-max_tiers = 64                       # Most distinct named tiers until restart, at least 1 (full mode only).
-max_entries_per_prefix = 256         # Most paths counted apart directly beneath any prefix (full mode only).
+mode = "aggregate"                   # "aggregate" or "off"
 ```
 
-Each root a session connects at and each prefix its grant lets it read is a level with [stats of its own](/concept/stats#relay-broadcasts), published while such a session lives. No grant beyond that is needed to read them, and nothing is published for the whole node: use [`/metrics`](/bin/relay/http#get-metrics). No session can publish over this node's stats, and only cluster links can publish anything beneath `prefix`, at any depth.
+`stats.mode` (`--stats-mode`, `MOQ_STATS_MODE`) defaults to `aggregate` when `internal.listen` is set and `off` otherwise. Aggregate mode counts traffic on all paths, including `.stats`, under `tier=""` on [`/metrics`](/bin/relay/http#get-metrics). Set `off` to disable traffic collection. The standalone relay publishes no stats broadcasts.
 
-Past `max_entries_per_prefix` paths directly beneath one prefix, or 33 times as many beneath one level, a new path is counted on its prefix's own entry, so totals stay exact. Nothing is rolled up past a level in use.
+Embedders can leave `stats.mode` unset and pass a `moq_net::stats::Registry` to `Relay::builder(config).with_stats(registry)` or `cluster::Options::with_stats(registry)`. Setting both a mode and a registry fails at load. Use `Registry::aggregate` with `stats::Config::with_exclude` to omit selected prefixes from metering. For per-tier metrics or [stats broadcasts](/concept/stats#relay-broadcasts), use `Registry::new` and drain reports regularly to prune retired entries.
 
-Each tier name takes one of `max_tiers` slots, `--cluster-tier` at startup and a grant's `tier` on first use, and keeps it until the relay restarts, even once nothing uses that tier. When every slot is taken:
+A full registry reserves `--cluster-tier` at startup and each grant's `tier` on first use for the registry's lifetime. Set `moq_net::stats::Config::max_tiers` before creating it (default 64). After the last slot is taken, new tiers are refused as forbidden, including HTTP `403` for `/announced` and `/fetch`. Moving a live session to an unavailable tier on revalidation closes it. The default tier and previously reserved tiers remain usable.
 
-- A new session whose grant names a new tier is refused as forbidden, and `/announced` and `/fetch` answer `403`.
-- A live session whose grant moves to a new tier on `revalidate` is closed.
-- Tiers that already have a slot, and grants with no tier, keep working.
-
-The relay logs `stats tier limit reached` once, and counts refusals in `moq_relay_sessions_refused_total{reason="forbidden"}`. Use tiers for a small fixed set such as billing classes or regions, and `label` for anything per customer. To fit more tiers, raise `max_tiers` (`--stats-max-tiers`, `MOQ_STATS_MAX_TIERS`) and restart. Each one adds its own series to [`/metrics`](/bin/relay/http#get-metrics).
-
-See [Stats](/concept/stats) for track schemas and [`moq-stats`](https://docs.rs/moq-stats) to consume them.
+Auth requests and [`/sessions`](/bin/relay/http#get-sessions) use `cluster.node` for `node`, or the empty string when unset. A stats publisher's node name is independent.
 
 ## Shutdown
 
@@ -265,11 +252,11 @@ See [Stats](/concept/stats) for track schemas and [`moq-stats`](https://docs.rs/
 drain_timeout = "10s"                # Top-level key (--drain-timeout / MOQ_DRAIN_TIMEOUT).
 ```
 
-On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster links so they reconnect elsewhere, waits up to `drain_timeout` for sessions to leave and finish auth `end` reports and for in-flight responses on the public [HTTP](/bin/relay/http#public) listeners to end, then exits. Those responses carry `Connection: close`, or a `GOAWAY` on HTTP/2, so clients reconnect elsewhere. Its own [stats](/concept/stats) broadcast ends with its final counters once the last accepted session and HTTP response end, so a collector reading it over a cluster link does not hold up the exit. [`/ready`](/bin/relay/http#public) answers `503` as soon as the drain starts. A second signal exits immediately. On Windows, Ctrl-C, Ctrl-Break, console close, and system shutdown start the same drain, but Windows can terminate the process after about five seconds on console close or system shutdown, before a longer `drain_timeout` or pending auth `end` reports complete.
+On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster links so they reconnect elsewhere, waits up to `drain_timeout` for sessions to leave and finish auth `end` reports and for in-flight responses on the public [HTTP](/bin/relay/http#public) listeners to end, then exits. Those responses carry `Connection: close`, or a `GOAWAY` on HTTP/2, so clients reconnect elsewhere. Embedders can finish [stats broadcasts](/concept/stats#relay-broadcasts) during this drain. [`/ready`](/bin/relay/http#public) answers `503` as soon as the drain starts. A second signal exits immediately. On Windows, Ctrl-C, Ctrl-Break, console close, and system shutdown start the same drain, but Windows can terminate the process after about five seconds on console close or system shutdown, before a longer `drain_timeout` or pending auth `end` reports complete.
 
 ## \[handoff]
 
-Zero-downtime upgrades on Linux: a newly started relay connects to the socket, takes over all listening ports from the running relay, and serves new connections while the old relay drains its existing sessions. Until the old relay exits, the two link as cluster peers, so a client that ignores `GOAWAY` and stays on the old one still reaches the [cluster](/bin/relay/cluster), and the cluster still reaches it. The new relay serves without waiting for that link, but the old one starts draining only once the link has carried its routes over, or after `drain_timeout`. An upgrade never fails for it: without it, such as when the old relay predates it, such a client may lose the cluster. The link leaves out the old relay's own [stats](/concept/stats): the new one publishes the node's once the old one exits. Requires `[runtime] workers` set to `"auto"` or a count (tokio or `io_uring`, with Linux defaulting to `"auto"`) and the same OS user, and refuses to start alongside a dedicated `[cluster.listen]` port, which cannot be handed off: drain and restart that relay instead. A build without the `web` feature refuses to take over HTTP or internal listeners because it cannot serve those descriptors. See [Production upgrades](/setup/prod#upgrades) for the systemd drop-in.
+Zero-downtime upgrades on Linux: a newly started relay connects to the socket, takes over all listening ports from the running relay, and serves new connections while the old relay drains its existing sessions. Until the old relay exits, the two link as cluster peers, so a client that ignores `GOAWAY` and stays on the old one still reaches the [cluster](/bin/relay/cluster), and the cluster still reaches it. The new relay serves without waiting for that link, but the old one starts draining only once the link has carried its routes over, or after `drain_timeout`. An upgrade never fails for it: without it, such as when the old relay predates it, such a client may lose the cluster. Embedders publishing stats should give each process a distinct node name during the overlap. Requires `[runtime] workers` set to `"auto"` or a count (tokio or `io_uring`, with Linux defaulting to `"auto"`) and the same OS user, and refuses to start alongside a dedicated `[cluster.listen]` port, which cannot be handed off: drain and restart that relay instead. A build without the `web` feature refuses to take over HTTP or internal listeners because it cannot serve those descriptors. See [Production upgrades](/setup/prod#upgrades) for the systemd drop-in.
 
 ```toml
 [handoff]

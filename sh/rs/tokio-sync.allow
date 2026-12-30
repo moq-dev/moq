@@ -38,9 +38,7 @@ rs/moq-gst/src/source/imp.rs 15 predates this list: `oneshot`, `watch`, `Notify`
 rs/moq-relay/src/auth.rs 3 predates this list: `Notify`, `oneshot`, `select!`
 rs/moq-relay/src/auth/refresh.rs 3 predates this list: `select!`
 rs/moq-relay/src/cache.rs 2 predates this list: `select!`
-rs/moq-relay/src/cluster.rs 2 predates this list: `select!`
 rs/moq-relay/src/cluster/beside.rs 3 predates this list: `oneshot`, `select!`
-rs/moq-relay/src/cluster/config.rs 1 predates this list: `oneshot`
 rs/moq-relay/src/cluster/dial.rs 7 predates this list: `watch`, `select!`
 rs/moq-relay/src/cluster/link.rs 1 predates this list: `select!`
 rs/moq-relay/src/cluster/mesh.rs 1 predates this list: `watch`
@@ -48,11 +46,11 @@ rs/moq-relay/src/cluster/remote.rs 4 predates this list: `select!`
 rs/moq-relay/src/cluster/start.rs 1 predates this list: `select!`
 rs/moq-relay/src/cluster/token.rs 6 predates this list: `watch`, `select!`
 rs/moq-relay/src/connection.rs 4 predates this list: `select!`
-rs/moq-relay/src/handoff.rs 5 predates this list: `oneshot`, `watch`, `select!`
+rs/moq-relay/src/handoff.rs 4 predates this list: `oneshot`, `watch`, `select!`
 rs/moq-relay/src/kixel.rs 2 predates this list: `oneshot`, `select!`
 rs/moq-relay/src/listener.rs 1 predates this list: `select!`
 rs/moq-relay/src/listener/idle.rs 1 predates this list: `Notify`
-rs/moq-relay/src/relay.rs 15 predates this list: `watch`, `oneshot`, `select!`
+rs/moq-relay/src/relay.rs 13 predates this list: `watch`, `select!`
 rs/moq-relay/src/session.rs 1 predates this list: `Notify`
 rs/moq-relay/src/shutdown.rs 13 predates this list: `watch`, `select!`
 rs/moq-relay/src/supervise.rs 1 predates this list: `select!`

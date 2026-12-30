@@ -22,13 +22,9 @@
 //! that fails or takes longer than `drain_timeout` holds up nothing, so neither does a wedged
 //! predecessor. The link closes once the old relay's accepted sessions have left and nothing reads through it.
 //!
-//! The two relays share the node's stats name for the length of the drain, and nothing
-//! else: each routes under its own Relay ID, which is what lets routes cross. Each
-//! serves its own sessions on its own origin, so a session is counted and named by
-//! the one that holds it. The new relay holds its stats broadcast back until the old
-//! one exits, so the node's broadcast has one identity at a time and the old one's
-//! last counters are read before the new one replaces it. The link leaves the old one's
-//! stats out: a collector reading them through it would hold the drain to its deadline.
+//! Each relay routes under its own Relay ID and counts its own sessions. Embedders
+//! publishing counters use distinct node names during the overlap and finish the old
+//! broadcast when [`Relay::accepted_left`](crate::Relay::accepted_left) resolves.
 //!
 //! A relay with a predecessor still serving beside it refuses a successor: the
 //! group has room for two generations. Either relay exiting leaves the other's
@@ -189,8 +185,6 @@ pub(crate) struct Events {
 	pub cluster: crate::cluster::Cluster,
 	/// Set once a successor took over: stop accepting and drain.
 	pub handed: tokio::sync::watch::Sender<bool>,
-	/// Dropped once no predecessor serves beside this relay.
-	pub alone: Option<tokio::sync::oneshot::Sender<()>>,
 	/// Starts this relay's drain.
 	pub drain: crate::shutdown::Trigger,
 	/// SIGUSR2, which a stand-in passes on as it leaves this relay to its successor.
@@ -351,11 +345,6 @@ mod imp {
 		/// Whether handoff is on.
 		pub(crate) fn enabled(&self) -> bool {
 			self.path.is_some()
-		}
-
-		/// Whether this relay took over from one still serving.
-		pub(crate) fn replacing(&self) -> bool {
-			self.predecessor.is_some()
 		}
 
 		/// The predecessor's socket for `role`, if it serves `requested`. One that
@@ -764,7 +753,6 @@ mod imp {
 			let Events {
 				cluster,
 				handed,
-				mut alone,
 				drain,
 				mut left,
 				window,
@@ -775,9 +763,6 @@ mod imp {
 				.context("failed to serve the handoff socket")?;
 			let mut links = std::mem::take(&mut self.links);
 			let mut predecessor = self.predecessor.as_ref().map(|predecessor| &*predecessor.stream);
-			if predecessor.is_none() {
-				alone.take();
-			}
 			let mut successor = Successor::Absent;
 
 			loop {
@@ -785,7 +770,6 @@ mod imp {
 					() = closed(predecessor), if predecessor.is_some() => {
 						tracing::info!("the relay this one replaced exited");
 						predecessor = None;
-						alone.take();
 						if let Err(err) = self.steer(shard::Steer::Alone) {
 							tracing::warn!(%err, "failed to take back the replaced relay's connections");
 						}
@@ -1065,10 +1049,6 @@ mod imp {
 		pub(crate) async fn open(config: &Config, supplied: Supplied) -> anyhow::Result<Self> {
 			anyhow::ensure!(config.socket.is_none(), "handoff.socket is Linux-only");
 			Ok(Self(supplied))
-		}
-
-		pub(crate) fn replacing(&self) -> bool {
-			false
 		}
 
 		pub(crate) fn workers(

@@ -66,7 +66,7 @@ enum Startup {
 ///
 /// The accessors borrow, and [`Self::run`] consumes the relay, so clone the
 /// application handles ([`Self::cluster`], [`Self::auth`],
-/// [`Self::stats`], [`Self::shutdown`], [`Self::shutdown_trigger`]) first,
+/// [`Self::shutdown`], [`Self::shutdown_trigger`]) first,
 /// then mount extra routes with `with_web` or `with_internal` when `web` is enabled.
 /// An application that decides admissions itself leaves `[auth]` empty and
 /// takes [`Self::admissions`]. `run` is the serving loop; it returns after
@@ -93,7 +93,7 @@ pub struct Relay {
 	/// config named a source; `run` refuses to start while this is still held.
 	admissions: Option<Admissions>,
 	cluster: cluster::Cluster,
-	/// The cluster's origin, cache, and stats work, polled for as long as [`Self::run`]
+	/// The cluster's origin and cache work, polled for as long as [`Self::run`]
 	/// runs. `None` only once `run` took it.
 	driver: Option<cluster::Driver>,
 	#[cfg(feature = "web")]
@@ -134,9 +134,14 @@ pub struct Relay {
 	/// The sockets this relay hands to the relay that replaces it. `None` unless
 	/// `handoff.socket` is set.
 	handoff: Option<crate::handoff::Handoff>,
-	/// Releases the stats publisher once the relay this one replaced has exited.
-	/// `None` unless it took over from one still serving.
-	alone: Option<tokio::sync::oneshot::Sender<()>>,
+	/// Each consumer holds the origin open for an embedder's final writes.
+	flushing: kio::Producer<()>,
+}
+
+/// Keeps the relay's origin alive during graceful shutdown. See [`Relay::accepted_left`].
+#[must_use = "keep this guard until the final writes are complete"]
+pub struct DrainGuard {
+	_flushing: kio::Consumer<()>,
 }
 
 impl Relay {
@@ -146,7 +151,7 @@ impl Relay {
 	}
 
 	/// Start from `config`, to add what no flag or file can say: crypto providers,
-	/// certificate resolvers, stats observers, and the like. Finish with
+	/// certificate resolvers, a stats registry, and the like. Finish with
 	/// [`Builder::load`].
 	pub fn builder(config: Config) -> Builder {
 		config.into()
@@ -170,21 +175,14 @@ impl Relay {
 			listen_cids,
 			cluster_cids,
 			sockets,
-			stats: stats_hooks,
+			stats,
 			#[cfg(feature = "web")]
 			https_hooks,
 		} = resolved;
 		config.quic = quic;
 		config.listen.config.cids = listen_cids;
 		let drain_timeout = config.drain_timeout();
-		// The name this relay reports in every auth request: the stats node label,
-		// else the cluster node URL, else nothing.
-		let node = config
-			.stats
-			.node
-			.clone()
-			.or_else(|| config.cluster.node.clone())
-			.unwrap_or_default();
+		let node = config.cluster.node.clone().unwrap_or_default();
 		// No `[auth]` source means the embedder decides: it takes the admissions
 		// before `run`, which refuses to start if nobody did.
 		let (auth, admissions) = match config.auth.is_empty() {
@@ -399,21 +397,12 @@ impl Relay {
 		});
 		let mut cluster_options = cluster::Options::new(config.cluster)
 			.with_cache(cache)
-			.with_stats(config.stats);
+			.with_stats(stats);
 		cluster_options.kixel = config.kixel;
 		cluster_options.implementation = Some(implementation.clone());
-		cluster_options.stats_registry = stats_hooks.registry;
-		cluster_options.stats_observer = stats_hooks.observer;
 		cluster_options.client = config.limits.client;
 		cluster_options.peer = config.limits.peer;
 		cluster_options.shutdown = Some(peer_shutdown.clone());
-		// The node's stats broadcast has one identity at a time: the relay this one
-		// replaces keeps it until it exits, and its last counters are read first.
-		let alone = sockets.replacing().then(|| {
-			let (alone, hold) = tokio::sync::oneshot::channel();
-			cluster_options.stats_hold = Some(hold);
-			alone
-		});
 		let (cluster, driver) = cluster::Cluster::new(cluster_options)?;
 		let mut client = moq_tokio::client::Config::default();
 		client.connect = config.connect;
@@ -567,7 +556,7 @@ impl Relay {
 			srt: demux.clone(),
 			demux,
 			handoff,
-			alone,
+			flushing: kio::Producer::new(()),
 		})
 	}
 
@@ -652,12 +641,27 @@ impl Relay {
 		&self.cluster
 	}
 
-	/// The stats producer, for publishing extra counters through the same registry.
-	/// The cluster holds it, so publishing lasts as long as the cluster and its
-	/// driver do, whether or not this handle is cloned, or until the relay's final
-	/// drain finds every accepted session gone and no public HTTP response in flight.
-	pub fn stats(&self) -> &moq_stats::Producer {
-		&self.cluster.shared.stats_producer
+	/// Reserve time for final writes before [`Self::run`] closes the cluster origin.
+	///
+	/// Take this future before starting `run`. It resolves once the final drain has
+	/// started and accepted sessions and public HTTP responses have ended or
+	/// reached their deadline. With
+	/// [`Builder::with_cluster_shutdown`] it waits for both clients and peers.
+	/// Dialed links can still carry subscriptions to the final frames.
+	///
+	/// Keep the guard while calling `moq_stats::Producer::finish` and awaiting
+	/// its publisher. Dropping the future or guard releases the reservation.
+	/// The final drain deadline bounds the wait. If `run` fails without draining,
+	/// discard the future.
+	pub fn accepted_left(&self) -> impl Future<Output = DrainGuard> + Send + 'static {
+		let shutdown = self.shutdown_trigger.cluster.as_ref().unwrap_or(&self.shutdown).clone();
+		let guard = DrainGuard {
+			_flushing: self.flushing.consume(),
+		};
+		async move {
+			shutdown.accepted_left().await;
+			guard
+		}
 	}
 
 	/// Graceful shutdown for public listeners and, by default, cluster peers.
@@ -829,7 +833,7 @@ impl Relay {
 			#[cfg(uring)]
 			uring,
 			mut handoff,
-			alone,
+			flushing,
 			..
 		} = self;
 
@@ -1066,7 +1070,6 @@ impl Relay {
 				let events = crate::handoff::Events {
 					cluster,
 					handed: handed_tx,
-					alone,
 					drain,
 					#[cfg(unix)]
 					left,
@@ -1111,7 +1114,7 @@ impl Relay {
 			// Joined, so a relay stopped as soon as it is READY still has the one it replaces drain.
 			_ = async {
 				tokio::join!(
-					drain(shutdown_trigger, shutdown.clone(), handlers.as_mut()),
+					drain(shutdown_trigger, shutdown.clone(), handlers.as_mut(), flushing),
 					futures_util::future::OptionFuture::from(took),
 				)
 			} => Ok(()),
@@ -1239,6 +1242,7 @@ async fn drain(
 	trigger: shutdown::Trigger,
 	mut shutdown: shutdown::Observer,
 	mut signals: Option<&mut shutdown::Signals>,
+	flushing: kio::Producer<()>,
 ) {
 	let window = shutdown.drain_timeout;
 	let mut cluster = trigger.cluster.clone().unwrap_or_else(|| shutdown.clone());
@@ -1268,13 +1272,17 @@ async fn drain(
 		}
 		() = async {
 			let drained = shutdown.drained().await;
-			if let Some(cluster) = &trigger.cluster {
+			let drained = if let Some(cluster) = &trigger.cluster {
 				log_drained(Some("external"), drained);
-				let drained = cluster.drained().await;
-				log_drained(None, drained);
+				cluster.drained().await
 			} else {
-				log_drained(None, drained);
+				drained
+			};
+			// Only `Relay::accepted_left` can add a guard, before `run` consumes the relay.
+			if flushing.wanted() {
+				let _ = cluster.until_deadline(flushing.wanted_changed(true)).await;
 			}
+			log_drained(None, drained);
 		} => {}
 	}
 }
@@ -1360,7 +1368,7 @@ mod tests {
 		let (trigger, shutdown) = crate::shutdown::Observer::new(window);
 		let _pending = shutdown.admission.enter();
 		trigger.start();
-		let draining = super::drain(trigger, shutdown, None);
+		let draining = super::drain(trigger, shutdown, None, kio::Producer::new(()));
 		tokio::pin!(draining);
 		assert!(draining.as_mut().now_or_never().is_none());
 		tokio::time::advance(window).await;
@@ -1384,7 +1392,7 @@ mod tests {
 			let mut signals = crate::shutdown::Signals::new().unwrap();
 			crate::shutdown::raise(libc::SIGTERM).await;
 			let started = kio::clock::now();
-			super::drain(trigger, shutdown, Some(&mut signals)).await;
+			super::drain(trigger, shutdown, Some(&mut signals), kio::Producer::new(())).await;
 			assert_eq!(started.elapsed(), std::time::Duration::ZERO, "waited out the drain");
 		}
 	}
@@ -1425,7 +1433,7 @@ mod tests {
 		let admission = shutdown.admission.clone();
 		let last = admission.enter().expect("admission open before the drain");
 		trigger.start();
-		let draining = super::drain(trigger, shutdown, None);
+		let draining = super::drain(trigger, shutdown, None, kio::Producer::new(()));
 		tokio::pin!(draining);
 		assert!(draining.as_mut().now_or_never().is_none());
 

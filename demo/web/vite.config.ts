@@ -12,9 +12,9 @@ export default defineConfig({
 		tailwindcss(),
 		worklet(),
 		consoleOverlay(),
-		// Open the stats, publish, and watch demos each in their own tab.
+		// Open the publish and watch demos in separate tabs.
 		// Order matters: the browser focuses the last tab, so watch ends up in front.
-		openTabs(["stats.html", "publish.html", "watch.html"]),
+		openTabs(["publish.html", "watch.html"]),
 	],
 	build: {
 		target: "esnext",
@@ -23,7 +23,6 @@ export default defineConfig({
 			input: {
 				watch: resolve(import.meta.dirname, "src/watch.html"),
 				publish: resolve(import.meta.dirname, "src/publish.html"),
-				stats: resolve(import.meta.dirname, "src/stats.html"),
 				meet: resolve(import.meta.dirname, "src/meet.html"),
 			},
 		},

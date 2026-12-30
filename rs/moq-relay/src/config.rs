@@ -91,7 +91,7 @@ pub struct Config {
 	#[serde(default)]
 	pub web: web::Config,
 
-	/// Stats collection and publishing. Off by default, or aggregate totals for
+	/// Stats collection. Off by default, or aggregate totals for
 	/// `/metrics` when `internal.listen` is set; see `stats.mode`.
 	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
@@ -453,10 +453,26 @@ impl Config {
 		self.check_runtime(hooks.sockets.has_workers())?;
 		self.check_dial_bind()?;
 		self.check_handoff()?;
-		#[cfg(all(feature = "web", feature = "metrics"))]
-		self.stats.default_mode(self.internal.listen.is_some());
-		self.stats.check(&self.cluster)?;
-		self.stats.check_hooks(&hooks.stats)?;
+		let stats = if let Some(registry) = hooks.stats {
+			anyhow::ensure!(
+				self.stats.mode.is_none(),
+				"with_stats and stats.mode are mutually exclusive"
+			);
+			registry
+		} else {
+			#[cfg(feature = "web")]
+			let internal = self.internal.listen.is_some();
+			#[cfg(not(feature = "web"))]
+			let internal = false;
+			match self.stats.mode.get_or_insert(if internal {
+				stats::Mode::Aggregate
+			} else {
+				stats::Mode::Off
+			}) {
+				stats::Mode::Off => moq_net::stats::Registry::disabled(),
+				stats::Mode::Aggregate => moq_net::stats::Registry::aggregate(Default::default()),
+			}
+		};
 		self.cluster.check_dials()?;
 		self.kixel.check()?;
 		let listen_hook = hooks.listen.configured();
@@ -525,7 +541,7 @@ impl Config {
 			listen_cids: hooks.listen_cids,
 			cluster_cids: hooks.cluster_cids,
 			sockets: hooks.sockets,
-			stats: hooks.stats,
+			stats,
 			#[cfg(feature = "web")]
 			https_hooks,
 		})
@@ -709,7 +725,7 @@ pub(crate) struct Resolved {
 	pub cluster_cids: Option<moq_tokio::quic::Cids>,
 	/// The listening sockets the embedder bound.
 	pub sockets: crate::handoff::Supplied,
-	pub stats: stats::Hooks,
+	pub stats: moq_net::stats::Registry,
 	#[cfg(feature = "web")]
 	pub https_hooks: web::Hooks,
 }

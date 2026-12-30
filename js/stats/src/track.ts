@@ -1,6 +1,6 @@
 import { Path } from "@moq/net";
 
-/** The prefix a relay publishes its stats broadcasts under by default. */
+/** The producer's default prefix for stats broadcasts. */
 export const PREFIX = ".stats";
 
 const PRESENCE = "presence.json";

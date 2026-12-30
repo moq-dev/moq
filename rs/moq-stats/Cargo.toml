@@ -18,8 +18,6 @@ default = []
 # Exposes one producer tick to the producer_tick bench, through the
 # `produce::bench` module, and moq-net's counter bump. Off by default.
 bench = ["moq-net/_fuzz"]
-# `Publisher::hold`, for a relay serving beside the one it replaces. `_` keeps it out of the API diff.
-_relay = []
 
 [dependencies]
 kio = { workspace = true, features = ["runtime"] }
@@ -35,8 +33,6 @@ uuid = { workspace = true }
 [dev-dependencies]
 futures-util = { workspace = true, features = ["async-await"] }
 moq-net = { path = "../moq-net", features = ["_fuzz"] }
-# `Publisher::hold`, for its test.
-moq-stats = { path = ".", features = ["_relay"] }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
 workspace-hack = { path = "../workspace-hack" }

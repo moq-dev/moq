@@ -2,7 +2,7 @@
 	"name": "@moq/stats",
 	"type": "module",
 	"version": "0.0.1",
-	"description": "Read a MoQ relay's published traffic stats: discover nodes and yield typed frames.",
+	"description": "Discover nodes and read typed traffic stats published over MoQ.",
 	"license": "(MIT OR Apache-2.0)",
 	"private": true,
 	"sideEffects": false,

@@ -38,11 +38,11 @@ Returns the newest group's concatenated frames, or a specific group with `--grou
 
 ## Stats
 
-With [full stats mode](/bin/relay/config#stats) enabled (aggregate mode only exposes [`/metrics`](/bin/relay/http#get-metrics)), a relay publishes the stats of each path beneath it, at `.stats/node/<node>`, to whoever may read the path:
+Standalone relays expose aggregate counters on [`/metrics`](/bin/relay/http#get-metrics). If an embedder [publishes stats](/concept/stats#relay-broadcasts) at `.stats/node/local/host`, connect with permission to read that prefix and request hidden announcements explicitly.
 
 ```bash
-moq --connect http://localhost:4443/demo announced .stats
-moq --connect http://localhost:4443/demo --broadcast .stats/node/local/host fetch totals.json | jq
+moq --connect https://relay.example.com announced .stats
+moq --connect https://relay.example.com --broadcast .stats/node/local/host fetch totals.json | jq
 ```
 
 `totals.json` holds cumulative counters per tier; `bucket.<epoch>.json` holds per-path traffic and per-label presence; `<path>/prefix.json` rolls up a prefix on demand. See [Stats](/concept/stats) for fields.

@@ -96,7 +96,7 @@ pub use config::{Config, Parsed, spec};
 pub use connection::{Connection, supervise};
 #[cfg(feature = "_test")]
 pub use incoming::Accepted;
-pub use relay::{Ready, Relay};
+pub use relay::{DrainGuard, Ready, Relay};
 pub use size::Size;
 #[cfg(feature = "_test")]
 pub use test_support::{TestRelay, test_config, test_relay};

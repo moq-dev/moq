@@ -29,9 +29,8 @@ async fn settle() {
 async fn finish_publishes_the_final_counters_and_ends() {
 	let origin = produce_origin();
 	let mut events = origin.consume().with_hidden(true).routes();
-	let config = Config::new(origin.clone()).with_node(Path::from_static("sjc"));
+	let config = Config::new(origin.clone(), test_registry()).with_node(Path::from_static("sjc"));
 	let (producer, publisher) = Producer::new(config).unwrap();
-	hold_whole(producer.registry());
 	let publisher = tokio::spawn(publisher.run());
 	let clone = producer.clone();
 	let session = || {
@@ -83,8 +82,7 @@ async fn finish_publishes_the_final_counters_and_ends() {
 #[tokio::test(start_paused = true)]
 async fn the_final_drain_passes_the_last_one() {
 	let origin = produce_origin();
-	let (producer, publisher) = Producer::new(Config::new(origin.clone())).unwrap();
-	hold_whole(producer.registry());
+	let (producer, publisher) = Producer::new(Config::new(origin.clone(), test_registry())).unwrap();
 	let Publisher(Run::Idle(task, ..)) = publisher else {
 		panic!("not yet run");
 	};
@@ -122,20 +120,16 @@ async fn the_final_drain_passes_the_last_one() {
 	assert_eq!(totals(&mut drain), first + 1);
 }
 
-/// A producer finished before its publisher first runs announces nothing, and neither a
-/// disabled producer nor one with no publisher minds a finish.
+/// A producer finished before its publisher first runs announces nothing.
 #[tokio::test(start_paused = true)]
 async fn finish_before_the_first_poll_announces_nothing() {
 	let origin = produce_origin();
 	let mut events = origin.consume().with_hidden(true).routes();
-	let (producer, publisher) = Producer::new(Config::new(origin.clone())).unwrap();
-	hold_whole(producer.registry());
+	let (producer, publisher) = Producer::new(Config::new(origin.clone(), test_registry())).unwrap();
 	producer.finish();
 	publisher.run().await;
 	settle().await;
 	assert_eq!(take_identities(&mut events), []);
-
-	Producer::disabled().finish();
 }
 
 /// Outcomes recorded since the last interval reach their reader before the track ends.
@@ -198,7 +192,7 @@ async fn observer_sees_periodic_and_final_pruned_reports() {
 	let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 	let origin = produce_origin();
 	let (producer, publisher) = Producer::new(
-		Config::new(origin)
+		Config::new(origin, test_registry())
 			.with_interval(std::time::Duration::from_secs(1))
 			.with_observer(observer(seen.clone())),
 	)
@@ -237,7 +231,8 @@ async fn observer_sees_periodic_and_final_pruned_reports() {
 async fn observer_has_no_final_report_when_producer_drops() {
 	let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 	let origin = produce_origin();
-	let (producer, publisher) = Producer::new(Config::new(origin).with_observer(observer(seen.clone()))).unwrap();
+	let (producer, publisher) =
+		Producer::new(Config::new(origin, test_registry()).with_observer(observer(seen.clone()))).unwrap();
 	let publisher = tokio::spawn(publisher.run());
 	drive_tick().await;
 	drop(producer);

@@ -39,17 +39,3 @@ listen = "[::]:4443"
 [auth]
 # Allow anonymous access to everything.
 public = ""
-
-# Publish a per-node stats broadcast beneath each path sessions connect at, such as /demo:
-#
-#   demo/.stats/node/local/host
-#
-# carrying totals.json and bucket.<epoch>.json tracks. See
-# doc/bin/relay/config.md for the field semantics.
-[stats]
-mode = "full"
-
-# `node` is the suffix that disambiguates per-relay broadcasts in a cluster.
-# It can be multi-segment (e.g. `sjc/1`, `sjc/2`) to nest multiple hosts under
-# a shared region key. Single-node setups can leave it unset.
-node = "local/host"

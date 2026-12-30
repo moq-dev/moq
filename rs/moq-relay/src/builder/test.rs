@@ -195,7 +195,7 @@ fn the_resolved_config_round_trips() {
 
 /// One relay dials another, each running on what only its builder was told: the accepting side
 /// demands a certificate, the dialing side presents its in-memory one and names itself, and both
-/// controllers and the stats observer run.
+/// controllers and the shared stats registry run.
 #[tokio::test]
 async fn hooks_reach_the_running_relay() {
 	kio::clock::host_time();
@@ -227,17 +227,12 @@ async fn hooks_reach_the_running_relay() {
 	let mut config = quic();
 	config.connect.tls.insecure = Some(true);
 	config.cluster.connect = vec![crate::cluster::Peer::new(format!("moqt://{addr}"))];
-	config.stats.mode = Some(stats::Mode::Full);
-	config.stats.node = Some("edge".into());
-	config.stats.interval = Some(std::time::Duration::from_millis(10).into());
-	let (observed, mut reports) = tokio::sync::mpsc::unbounded_channel();
+	let stats = moq_net::stats::Registry::new(Default::default());
 	let edge = Relay::builder(config)
 		.with_connect_identity(certificate.clone())
 		.with_implementation("edge/1")
 		.with_congestion_control(control)
-		.with_stats_observer(moq_stats::produce::Observer::new(move |_| {
-			let _ = observed.send(());
-		}))
+		.with_stats(stats.clone())
 		.load()
 		.await
 		.unwrap()
@@ -260,9 +255,7 @@ async fn hooks_reach_the_running_relay() {
 	assert_eq!(request.implementation.as_deref(), Some("edge/1"));
 	assert!(accepted.load(Ordering::Relaxed) > 0, "the listener paces with its own");
 	assert!(dialed.load(Ordering::Relaxed) > 0, "the dialer paces with its own");
-	kio::clock::timeout(TIMEOUT, reports.recv())
-		.await
-		.expect("the observer sees a report");
+	assert_eq!(stats.snapshot().sessions()[0].1.active(), 1);
 
 	// A client with no certificate never reaches admission.
 	let mut anonymous = moq_tokio::connect::Config::default();
@@ -404,4 +397,34 @@ fn worker_sockets_set_the_worker_count() {
 		relay(Workers::Auto, 2).with_listen_cids(cids()).with_quic_socket(udp()),
 		&["with_quic_socket", "with_quic_worker_sockets"],
 	);
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn standalone_metrics_count_hidden_stats_paths() {
+	let mut config = quic();
+	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
+	let stats = Relay::builder(config).resolve().unwrap().stats;
+	assert!(!stats.is_full());
+	moq_net::fuzz::bump_publisher_bytes(
+		&stats,
+		moq_net::Path::from_static(".stats/node/test"),
+		&Default::default(),
+		17,
+	);
+	assert_eq!(stats.snapshot().traffic()[0].2.bytes, 17);
+}
+
+#[tokio::test]
+async fn an_injected_registry_refuses_an_explicit_mode() {
+	for mode in [crate::stats::Mode::Aggregate, crate::stats::Mode::Off] {
+		let mut config = quic();
+		config.stats.mode = Some(mode);
+		let result = Relay::builder(config)
+			.with_stats(moq_net::stats::Registry::disabled())
+			.load()
+			.await;
+		let error = result.err().expect("conflicting stats choices").to_string();
+		assert!(error.contains("with_stats") && error.contains("stats.mode"), "{error}");
+	}
 }

@@ -818,10 +818,6 @@ listen = "127.0.0.1:{self.internal}"
 [auth]
 url = "http://127.0.0.1:{run.auth_port}/"
 
-[stats]
-mode = "full"
-node = "{self.name}"
-
 [cluster]
 {cluster}
 """

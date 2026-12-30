@@ -48,7 +48,3 @@ public = ""
 # `moq auth serve --key root.jwk --public-subscribe 'anon' --public-subscribe 'demo' --public-publish 'anon' --mtls-publish '' --mtls-subscribe '' --mtls-link peer`,
 # point the relay at it, and uncomment `listen.tls.root` above:
 # url = "http://127.0.0.1:4440/"
-
-[stats]
-mode = "full"
-node = "local/leaf0"

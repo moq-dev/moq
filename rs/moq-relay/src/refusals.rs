@@ -1,4 +1,4 @@
-//! Relay refusal collection, shared with published stats when enabled.
+//! Relay refusal collection in the node's stats registry.
 
 use crate::auth;
 pub(crate) use moq_net::stats::RefusalKind;

@@ -31,8 +31,7 @@ async fn peak(version: moq_net::Version) -> u64 {
 	cache.headroom = Some(moq_relay::Size::NONE);
 	let cache = cache.init().expect("cache");
 	let pool = cache.pool.clone();
-	let mut stats = moq_relay::stats::Config::default();
-	stats.mode = Some(moq_relay::stats::Mode::Full);
+	let stats = moq_net::stats::Registry::new(Default::default());
 	let cluster = memory::spawn_cluster(
 		moq_relay::cluster::Options::default()
 			.with_cache(cache)

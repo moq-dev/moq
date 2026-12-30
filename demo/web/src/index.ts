@@ -324,8 +324,7 @@ discovery.run((effect) => {
 			const entry = await effect.race([announced.next()]);
 			if (!entry) break;
 			const path = entry.prefix;
-			// Only catalog-backed broadcasts are watchable streams; this skips the relay's
-			// `.stats` broadcast (see the stats dashboard demo for that one).
+			// Only catalog-backed broadcasts are watchable streams.
 			if (!path.endsWith(".hang") && !path.endsWith(".msf")) continue;
 			if (entry.kind === "absent") live.delete(path);
 			else live.add(path);

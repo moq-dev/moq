@@ -62,7 +62,7 @@ fn bucket_epoch() -> Epoch {
 /// `<bucket>/bucket.<epoch>.json` track on `.stats/node/<node>`).
 fn node_producer(origin: &origin::Producer, node: &str) -> Producer {
 	crate::produce::spawned(Producer::new(
-		produce::Config::new(origin.clone())
+		produce::Config::new(origin.clone(), produce::test_registry())
 			.with_node(Path::try_from(node.to_string()).unwrap())
 			.with_depth(1),
 	))
@@ -446,7 +446,7 @@ async fn a_relisted_bucket_adds_its_new_epoch() {
 	// add to the old epoch's instead of regressing.
 	let origin = produce_origin();
 	let node = crate::produce::spawned(Producer::new(
-		produce::Config::new(origin.clone())
+		produce::Config::new(origin.clone(), produce::test_registry())
 			.with_node(Path::from_static("a"))
 			.with_depth(1)
 			.with_linger(Duration::ZERO),

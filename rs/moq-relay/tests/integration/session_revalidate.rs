@@ -322,6 +322,39 @@ async fn listed(fixture: &Fixture, n: usize) -> List {
 	list
 }
 
+/// A standalone relay has no node name. A clustered relay uses its cluster
+/// identity for both the authorization request and the operator's session view.
+#[tokio::test]
+async fn auth_and_sessions_share_the_cluster_node() {
+	let _clock = crate::manual();
+	moq_tokio::crypto::install_default();
+	for node in [None, Some("https://edge.example")] {
+		let script = Script::new(grant());
+		let mut config = crate::relay_config();
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
+		config.auth.url = Some(script.spawn().await);
+		config.cluster.node = node.map(str::to_owned);
+		let relay = moq_relay::Relay::load(config).await.unwrap().with_signals(false);
+		let trigger = relay.shutdown_trigger().clone();
+		let url = format!("tcp://{}/room", relay.tcp_addr().unwrap());
+		let fixture = Fixture {
+			url: url.parse().unwrap(),
+			internal: format!("http://{}/", relay.internal().addr().unwrap()).parse().unwrap(),
+			sessions: relay.sessions().clone(),
+			stats: relay.cluster().stats.clone(),
+			_relay: tokio::spawn(async move { relay.run().await.unwrap() }),
+		};
+		let session = connect(fixture.url.clone(), "127.0.0.1:0").await;
+		let listed = listed(&fixture, 1).await;
+		assert_eq!(script.seen.lock().unwrap()[0].node, node.unwrap_or_default());
+		assert_eq!(listed.sessions[0].node, node.unwrap_or_default());
+		drop(session);
+		trigger.start();
+		fixture._relay.await.unwrap();
+	}
+}
+
 /// A push by id closes a refused session with the clock standing still, so no
 /// cadence did, and `end` says `refused`.
 #[tokio::test]

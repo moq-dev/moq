@@ -9,7 +9,7 @@ use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-async fn relay(name: &str, peers: Vec<Peer>, version: &str) -> (url::Url, Registry) {
+async fn relay(peers: Vec<Peer>, version: &str) -> (url::Url, Registry) {
 	let mut config = crate::relay_config();
 	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.listen.config.tls.generate = vec!["localhost".into()];
@@ -19,10 +19,12 @@ async fn relay(name: &str, peers: Vec<Peer>, version: &str) -> (url::Url, Regist
 	config.connect.version = vec![version.parse().unwrap()];
 	config.cluster.connect = peers;
 	config.cluster.tier = Some("internal".into());
-	config.stats.mode = Some(moq_relay::stats::Mode::Full);
-	config.stats.node = Some(name.into());
-	config.stats.interval = Some(Duration::from_secs(3600).into());
-	let mut relay = Relay::load(config).await.unwrap().with_signals(false);
+	let mut relay = Relay::builder(config)
+		.with_stats(Registry::new(Default::default()))
+		.load()
+		.await
+		.unwrap()
+		.with_signals(false);
 	let mut admissions = relay.admissions().unwrap();
 	tokio::spawn(async move {
 		while let Some(admission) = admissions.next().await {
@@ -51,7 +53,7 @@ async fn finished_groups_reach_both_egress_meters() {
 	moq_tokio::crypto::install_default();
 	// The publisher and upstream serve both versions. Only the edge chooses
 	// the cluster dialect. Each transfer requests a fresh track.
-	let (a, upstream) = relay("a", vec![], "moq-lite-07").await;
+	let (a, upstream) = relay(vec![], "moq-lite-07").await;
 	let publisher = moq_tokio::origin::spawn();
 	let route = publisher.route("live", Default::default()).unwrap();
 	let mut requests = route.broadcast().requests();
@@ -86,7 +88,7 @@ async fn transfer(
 	requests: &mut moq_net::broadcast::Requests,
 	viewer: moq_tokio::Client,
 ) {
-	let (b, edge) = relay(version, vec![Peer::new(a.join("peer").unwrap().to_string())], version).await;
+	let (b, edge) = relay(vec![Peer::new(a.join("peer").unwrap().to_string())], version).await;
 	let origin = moq_tokio::origin::spawn();
 
 	let viewer = viewer.with_subscriber(origin.clone()).connect(b).await.unwrap();

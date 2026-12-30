@@ -23,10 +23,10 @@
 //!
 //! # Wire format
 //!
-//! A [`Producer`] publishes one broadcast per node for each *level*, a path held apart in
-//! its registry, at `<level>/<prefix>/node/<node>` (default prefix `.stats`), so whoever may
-//! read a level may read its stats and no others'. Each covers what is at or beneath the
-//! level, named relative to it; see [`produce::Config::prefix`]. Parse announce paths back with
+//! A [`Producer`] publishes node-wide counters at `<prefix>/node/<node>` (default
+//! prefix `.stats`). Additional levels held in the registry publish their own views
+//! relative to each level. Protect all of these paths with grants on a shared origin
+//! as described in [`produce::Config::prefix`]. Parse announce paths back with
 //! [`parse_node_path`]. Each announcement carries a fresh [`Identity`](moq_net::Identity) on its
 //! route, so a restarted node is a new broadcast at the same path; a reader
 //! tells them apart by the announced route's identity. The broadcast carries a
@@ -401,6 +401,14 @@ pub enum Error {
 	/// An [`aggregate::Consumer`] was configured with a zero grace.
 	#[error("aggregate grace must be non-zero")]
 	ZeroGrace,
+
+	/// A disabled or aggregate registry has no detailed report to publish.
+	#[error("publishing stats requires a full registry")]
+	NotFull,
+
+	/// Serving the published counters would itself change them.
+	#[error("the registry must exclude the stats prefix from metering")]
+	MeteredPrefix,
 }
 
 /// A [`Result`](std::result::Result) using this crate's [`Error`].

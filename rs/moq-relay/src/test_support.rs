@@ -22,7 +22,7 @@ pub struct TestRelay {
 /// The [`Config`] [`test_relay`] starts: ephemeral loopback ports, a generated
 /// certificate, public access to every path, and an unbounded cache.
 ///
-/// Adjust it, such as `stats.mode = Some(stats::Mode::Full)`, then pass it to [`TestRelay::start`].
+/// Adjust it, such as `stats.mode = Some(stats::Mode::Aggregate)`, then pass it to [`TestRelay::start`].
 pub fn test_config() -> Config {
 	let mut config = Config::default();
 	config.drain_timeout = Some(std::time::Duration::ZERO.into());
@@ -49,7 +49,7 @@ pub async fn test_relay() -> anyhow::Result<TestRelay> {
 impl TestRelay {
 	/// Load a relay from a [`Config`], or a [`Builder`] with hooks on it. Either must keep
 	/// the QUIC and HTTP listeners and the generated certificate that [`test_config`] sets.
-	/// Stats it enables are read through [`Relay::stats`].
+	/// Stats it enables are read through `relay.cluster().stats`.
 	pub async fn start(relay: impl Into<Builder>) -> anyhow::Result<Self> {
 		let relay = relay.into().load().await?.with_signals(false);
 		let quic = relay.quic_addr().context("relay has no QUIC listener")?;
@@ -120,11 +120,11 @@ mod tests {
 	async fn config_enables_stats() {
 		moq_tokio::crypto::install_default();
 		let off = test_relay().await.expect("load test relay");
-		assert!(!off.relay.stats().registry().is_enabled());
+		assert!(!off.relay.cluster().stats.is_enabled());
 
 		let mut config = test_config();
-		config.stats.mode = Some(crate::stats::Mode::Full);
+		config.stats.mode = Some(crate::stats::Mode::Aggregate);
 		let on = TestRelay::start(config).await.expect("load stats relay");
-		assert!(on.relay.stats().registry().is_enabled());
+		assert!(on.relay.cluster().stats.is_enabled());
 	}
 }

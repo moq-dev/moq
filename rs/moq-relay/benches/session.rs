@@ -11,7 +11,7 @@ use std::sync::Arc;
 use futures_util::FutureExt;
 use moq_auth::{Grant, Prefix, lease};
 use moq_net::{cache, origin};
-use moq_relay::{Accepted, Connection, auth, cluster, stats};
+use moq_relay::{Accepted, Connection, auth, cluster};
 use session::{Backend, MockConnectOptions, Pair, mock::create_mock_session_pair};
 use swole::bench;
 
@@ -88,7 +88,7 @@ struct Node(Arc<State>);
 struct State {
 	cluster: cluster::Cluster,
 	auth: auth::Auth,
-	/// The cluster's driver, which would otherwise run on until its stats publisher next ticks.
+	/// Drives the cluster's origin and cache.
 	driver: tokio::task::JoinHandle<anyhow::Result<()>>,
 	decider: tokio::task::JoinHandle<()>,
 }
@@ -115,9 +115,7 @@ impl Backend for Relay {
 		let mut options = cluster::Options::default();
 		// The shared sweeps include more announcements than a default ordinary client.
 		options.client.announces = options.peer.announces;
-		let mut stats = stats::Config::default();
-		stats.mode = Some(stats::Mode::Full);
-		stats.node = Some(id.to_string());
+		let stats = moq_net::stats::Registry::new(Default::default());
 		let (cluster, driver) = cluster::Cluster::new(options.with_cache(cache).with_stats(stats)).unwrap();
 		let driver = tokio::spawn(driver.run());
 

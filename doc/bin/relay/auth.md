@@ -27,7 +27,11 @@ With `[auth] url`, the relay POSTs JSON to your auth server on each session even
 
 If your server or a proxy in front of it checks the relay's own Basic secret, answer a wrong one with `401` and `WWW-Authenticate: Basic`. The relay then treats your server as unavailable instead of refusing the client: new sessions fail and count as `unavailable`, while live ones stay until `expires`. Leave that header off when you reject a client's credential, or the relay keeps its live session.
 
+The `node` field in requests and [`/sessions`](/bin/relay/http#get-sessions) is `cluster.node`, or `""` when unset. It no longer uses `stats.node`.
+
 A grant JSON object sets `publish` and `subscribe` prefix lists (optionally with [bitrate caps](#bitrate-caps) or `exclude_hidden`), plus optional `root`, read-only `mounts`, `expires`, `revalidate`, stats `tier`/`label`/`publisher`, [`metadata`](#connection-metadata), and `link` (`"peer"` or `"upstream"`, for other relays only). Use [`moq-auth`](/lib/rs/moq-auth) (Rust) or [`@moq/auth`](/lib/js/auth) (TypeScript) to parse requests and build valid grants.
+
+Protect [stats broadcasts](/concept/stats#relay-broadcasts) with explicit grants. Starting in 0.23, the relay treats `.stats` like other hidden paths. Before a mixed rollout with 0.22, keep client publishers off every stats prefix so they cannot forge an older relay's broadcasts. Use separate namespaces, or `"publish": {"path": [""], "exclude_hidden": [""]}` to deny hidden paths beneath a broad publish grant. Only grant stats reads to trusted consumers. A metering exclusion changes no permissions.
 
 `publisher` is an opaque ID copied into the live ingress `publishers` list in relay stats for each broadcast path. It is independent of `label`, is limited to 128 UTF-8 bytes, and is updated in place when a revalidation returns a different value. Relays before 0.23 refuse a grant that names it. Upgrade relays before auth servers emit it, or check the request's `relay` and send it only to a release that reads the field.
 

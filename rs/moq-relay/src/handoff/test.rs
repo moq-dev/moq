@@ -51,10 +51,9 @@ async fn reset_ownership_follows_the_handoff() {
 		let handoff = sockets.finish().unwrap().unwrap();
 		(handoff, cids, group)
 	};
-	let events = |handed, alone| Events {
+	let events = |handed| Events {
 		cluster: cluster(false),
 		handed,
-		alone,
 		drain: Observer::new(crate::DEFAULT_DRAIN_TIMEOUT).0,
 		left: None,
 		window: crate::DEFAULT_DRAIN_TIMEOUT,
@@ -68,7 +67,7 @@ async fn reset_ownership_follows_the_handoff() {
 	assert!(old_cids.validate(stale));
 	let (handed, mut took) = tokio::sync::watch::channel(false);
 	let (new, new_cids, _new_group) = tokio::select! {
-		result = old.run(events(handed, None)) => panic!("handoff stopped: {result:?}"),
+		result = old.run(events(handed)) => panic!("handoff stopped: {result:?}"),
 		new = async {
 			let (mut new, new_cids, group) = start(Sockets::open(&config, Default::default()).await.unwrap());
 			let new_id = new_cids.generate_cid();
@@ -83,11 +82,17 @@ async fn reset_ownership_follows_the_handoff() {
 		} => new,
 	};
 	drop(old_group);
-	let (alone, exited) = tokio::sync::oneshot::channel();
-	tokio::select! {
-		result = new.run(events(tokio::sync::watch::channel(false).0, Some(alone))) => panic!("handoff stopped: {result:?}"),
-		_ = exited => assert!(new_cids.validate(old_id)),
-	}
+	// The predecessor's socket closing wakes the handoff driver. That poll
+	// must take back ownership of the old generation's IDs.
+	let mut serving = std::pin::pin!(new.run(events(tokio::sync::watch::channel(false).0)));
+	std::future::poll_fn(|cx| {
+		assert!(serving.as_mut().poll(cx).is_pending());
+		match new_cids.validate(old_id) {
+			true => std::task::Poll::Ready(()),
+			false => std::task::Poll::Pending,
+		}
+	})
+	.await;
 }
 
 /// A link whose descriptor could not be sent costs only the link: the sockets still arrive.
@@ -144,7 +149,6 @@ async fn a_successor_that_hangs_does_not_hold_up_the_drain() {
 	let events = Events {
 		cluster,
 		handed,
-		alone: None,
 		drain,
 		left: Some(signal(SignalKind::user_defined2()).unwrap()),
 		window,

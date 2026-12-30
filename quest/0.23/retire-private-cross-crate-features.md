@@ -24,7 +24,6 @@ Prefer removing: check first whether the caller can use an existing public API. 
 | `moq-net/_web` | `moq-tokio`, `moq-uring` | Promote `transport::web` |
 | `moq-net/_loopback` | `moq-auth`, `moq-relay`, `moq-tokio` | Promote `loopback` |
 | `moq-tokio/_relay` (the rest) | `moq-relay` | Promote `jemalloc::run_with_workers`, and `server::Config::relay`'s `pre_handshake` and `reset_label` |
-| `moq-stats/_relay` | `moq-relay` (retired by [relay-drop-stats-publishing.md](/quest/0.23/relay-drop-stats-publishing.md)) | Delete `Publisher::hold` and `_relay` (handled in [relay-drop-stats-publishing.md](/quest/0.23/relay-drop-stats-publishing.md)) |
 | `kuic/_quiesce` | `moq-tokio`, `moq-uring` | Delete it if a shipping Chrome has [the close fix](/quest/parked/chromium-close-quiesce.md), else promote it |
 | `moq-uring/_probe` | `moq-relay/jemalloc` | Not in the maintainer's list, but the same problem: expose the task count without it |
 

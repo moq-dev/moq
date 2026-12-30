@@ -30,8 +30,8 @@ they roll against: debug relays on a 4-core runner fall behind at 32 broadcasts,
 run then measures the build instead of the protocol.
 
 Every relay listens on loopback with a QUIC idle timeout of 10s and a 10s drain, as
-the defaults are, and publishes its stats so its `/metrics` counts routes and control
-messages. A relay dials each link it owns through its own `moq-shaper`, which holds
+the defaults are, and enables its internal listener so `/metrics` counts routes and
+control messages. A relay dials each link it owns through its own `moq-shaper`, which holds
 datagrams behind a rate limit until its queue drops them: bufferbloat, never random
 loss. The run's auth server grants every session the whole tree and marks a session
 presenting the token `peer.<relay>` as a cluster peer.

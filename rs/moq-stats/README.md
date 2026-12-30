@@ -12,14 +12,18 @@ cargo add tokio --features macros,rt-multi-thread
 ```
 
 ```rust
-let config = moq_stats::produce::Config::new(origin);
+let settings = moq_net::stats::Config::new().with_exclude(".stats".parse()?);
+let registry = moq_net::stats::Registry::new(settings);
+let config = moq_stats::produce::Config::new(origin, registry.clone());
 let (producer, publisher) = moq_stats::Producer::new(config)?;
-tokio::spawn(publisher.run());
-let registry = producer.registry();
+let publishing = tokio::spawn(publisher.run());
 ```
 
-Use the registry to instrument sessions. Keep `producer` alive until you call
-`producer.finish()` or drop the last handle. The `bench` feature exposes the
+Use the registry to instrument sessions. The publisher must be the only
+drainer of this registry. Call `producer.finish()` and await `publishing` to
+flush the final counters. On shared origins, protect the prefix with grants.
+Metering exclusions alone do not prevent clients from publishing there.
+The `bench` feature exposes the
 producer tick for benchmarks.
 
 [Traffic statistics](https://doc.moq.dev/concept/stats) · [API reference](https://docs.rs/moq-stats) · [Source](https://github.com/moq-dev/moq/blob/main/rs/moq-stats/src/lib.rs)

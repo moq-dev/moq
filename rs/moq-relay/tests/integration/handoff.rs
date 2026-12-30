@@ -9,7 +9,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::FutureExt;
 use kixel_net::{
 	stream::{Acceptor, Claim, Dial, Dialed, Error, Metadata, RecvStream, RefuseCode, SendStream},
 	transport::poll::{RecvStream as _, SendStream as _},
@@ -61,9 +60,6 @@ fn config(dir: &Path, cert: &Path, key: &Path, backend: Backend) -> Config {
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
 	config.runtime.pin = Some(false);
 	config.auth.public = vec![moq_auth::Prefix::all()];
-	config.stats.mode = Some(moq_relay::stats::Mode::Full);
-	config.stats.node = Some("test".into());
-	config.stats.interval = Some(Duration::from_millis(50).into());
 	// Apart from the clients the tests count.
 	config.cluster.tier = Some(CLUSTER.into());
 	config.handoff.socket = Some(dir.join("handoff.sock"));
@@ -75,6 +71,11 @@ fn config(dir: &Path, cert: &Path, key: &Path, backend: Backend) -> Config {
 		Backend::Uring => config.runtime.io_uring = Some(true),
 	}
 	config
+}
+
+/// Keep client and inter-relay sessions on their own tiers.
+async fn load(config: Config) -> anyhow::Result<Relay> {
+	Relay::builder(config).with_stats(crate::stats_registry()).load().await
 }
 
 /// The client sessions of the relay behind `registry`.
@@ -179,15 +180,14 @@ async fn a_relay_takes_over_from_tokio_to_uring() {
 
 /// The new relay serves every listener the old one did, on the same sockets: new
 /// sessions reach it while the old one's stay, until those leave and it exits.
-/// Only then does the new relay publish the node's stats, and only then may a
-/// third relay take over.
+/// Only then may a third relay take over.
 async fn takes_over(from: Backend, to: Backend) {
 	kio::clock::host_time(); // real relays on real sockets
 	moq_tokio::crypto::install_default();
 	let dir = tempfile::tempdir().unwrap();
 	let (cert, key) = certificate(dir.path());
 
-	let old = Relay::load(config(dir.path(), &cert, &key, from))
+	let old = load(config(dir.path(), &cert, &key, from))
 		.await
 		.unwrap()
 		.with_signals(false);
@@ -196,7 +196,6 @@ async fn takes_over(from: Backend, to: Backend) {
 	let http = old.web_addrs().http.unwrap();
 	let internal = old.internal().addr().unwrap();
 	let old_stats = old.cluster().stats.clone();
-	let _old_whole = old_stats.level(moq_net::Path::empty());
 	// Holds the old relay's drain open, as a session that stays to the deadline would:
 	// a client leaves on GOAWAY at once.
 	let staying = old.shutdown().admission().enter().unwrap();
@@ -208,7 +207,7 @@ async fn takes_over(from: Backend, to: Backend) {
 	let held = connect(&quic).await;
 	serving(&old_stats, 1).await;
 
-	let new = Relay::load(config(dir.path(), &cert, &key, to))
+	let new = load(config(dir.path(), &cert, &key, to))
 		.await
 		.unwrap()
 		.with_signals(false);
@@ -217,8 +216,6 @@ async fn takes_over(from: Backend, to: Backend) {
 	assert_eq!(new.web_addrs().http, Some(http));
 	assert_eq!(new.internal().addr(), Some(internal));
 	let new_stats = new.cluster().stats.clone();
-	let _new_whole = new_stats.level(moq_net::Path::empty());
-	let new_origin = new.cluster().origin.consume();
 	let trigger = new.shutdown_trigger().clone();
 	let ready = new.ready();
 	let new_running = tokio::spawn(new.run());
@@ -238,25 +235,14 @@ async fn takes_over(from: Backend, to: Backend) {
 	);
 
 	// The group has room for two generations, both in use.
-	let refused = Relay::load(config(dir.path(), &cert, &key, to))
+	let refused = load(config(dir.path(), &cert, &key, to))
 		.await
 		.err()
 		.expect("a third relay took over while the old one served");
 	assert!(format!("{refused:#}").contains("refused"), "{refused:#}");
 
-	// One identity of the node's stats at a time: the old relay's, so far.
-	let mut stats = new_origin.follow(".stats/node/test", None).unwrap();
-	assert!(
-		stats.available().now_or_never().is_none(),
-		"published the node's stats beside the old relay"
-	);
-
 	drop((held, staying));
 	old_running.await.unwrap().unwrap();
-	// The node's stats, held until the old relay exited.
-	stats.available().await.unwrap().unwrap();
-
-	// Every handshake reaches the new relay now, and a third may take over.
 	let last = connect(&quic).await;
 	serving(&new_stats, 3).await;
 
@@ -278,7 +264,7 @@ async fn the_old_relay_outlives_a_new_one_that_dies() {
 	// only a close that reaches the old relay ends one there.
 	let config = || config(dir.path(), &cert, &key, Backend::Tokio);
 
-	let old = Relay::load(config()).await.unwrap().with_signals(false);
+	let old = load(config()).await.unwrap().with_signals(false);
 	let addr = old.quic_addr().unwrap();
 	let tcp = old.tcp_addr().unwrap();
 	let old_stats = old.cluster().stats.clone();
@@ -292,7 +278,7 @@ async fn the_old_relay_outlives_a_new_one_that_dies() {
 	let second = stays(&quic_url).await;
 	serving(&old_stats, 2).await;
 
-	let new = Relay::load(config()).await.unwrap().with_signals(false);
+	let new = load(config()).await.unwrap().with_signals(false);
 	let ready = new.ready();
 	let new_running = tokio::spawn(new.run());
 	ready.wait().await.unwrap();
@@ -307,7 +293,7 @@ async fn the_old_relay_outlives_a_new_one_that_dies() {
 	serving(&old_stats, 1).await;
 
 	// The next relay takes over from the old one, on the same sockets.
-	let next = Relay::load(config())
+	let next = load(config())
 		.await
 		.expect("the old relay refused the next one")
 		.with_signals(false);
@@ -483,25 +469,15 @@ impl Tunnel {
 	}
 }
 
-/// Read the node's stats on `origin` for as long as any relay publishes them, as a
-/// collector does, reporting each broadcast it reads a frame of.
-fn collect(
-	origin: &moq_net::origin::Producer,
-) -> (tokio::sync::mpsc::UnboundedReceiver<()>, tokio::task::JoinHandle<()>) {
-	let (report, reports) = tokio::sync::mpsc::unbounded_channel();
-	let mut node = origin.consume().follow(".stats/node/test", None).unwrap();
-	let reading = tokio::spawn(async move {
-		// `None` is a gap between two of them.
-		while let Ok(broadcast) = node.available().await {
-			let Some(broadcast) = broadcast else { continue };
-			let mut totals = moq_stats::consume::Consumer::new(broadcast).totals().unwrap();
-			if let Ok(Some(_)) = totals.next().await {
-				let _ = report.send(());
-			}
-			while let Ok(Some(_)) = totals.next().await {}
-		}
-	});
-	(reports, reading)
+/// Read the first frame. The publisher's interval exceeds the test, so the
+/// next frame can only come from the final drain.
+async fn collect(origin: &moq_net::origin::Producer, node: &str) -> moq_stats::consume::TotalsConsumer {
+	let path = format!(".stats/node/test/{node}");
+	let mut follow = origin.consume().follow(path.as_str(), None).unwrap();
+	let broadcast = follow.available().await.unwrap().unwrap();
+	let mut totals = moq_stats::Consumer::new(broadcast).totals().unwrap();
+	totals.next().await.unwrap().unwrap();
+	totals
 }
 
 #[tokio::test]
@@ -614,16 +590,15 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	let [on_old, on_new] = kixel;
 	let tunnels = on_old && on_new;
 
-	let mut old = Relay::load(config(on_old)).await.unwrap().with_signals(false);
+	let mut old = load(config(on_old)).await.unwrap().with_signals(false);
 	admit(&mut old, None);
 	let old_tunnels = old.cluster().kixel().map(|kixel| kixel.tunnels());
 	let addr = old.quic_addr().unwrap();
 	let old_id = old.cluster().id();
 	let old_stats = old.cluster().stats.clone();
-	let _old_whole = old_stats.level(moq_net::Path::empty());
 	let old_drain = old.shutdown().clone();
 	let ready = old.ready();
-	let old_running = tokio::spawn(old.run());
+	let old_running = crate::run_with_stats(old, "test/old", 0, NEVER);
 	ready.wait().await.unwrap();
 
 	// Another node of the cluster, which dials this one.
@@ -655,20 +630,16 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	let subscriber = established(staying().with_subscriber(subscribed.clone()), &url).await;
 	let mut outward = Feed::start("outward", &published, &peer_origin).await;
 	let mut inward = Feed::start("inward", &peer_origin, &subscribed).await;
-	// Another node's stats, beside the ones both relays publish under one name.
+	// Another node's stats travel like any other broadcast.
 	let mut sibling = Feed::start("client/.stats/node/peer", &peer_origin, &subscribed).await;
-	let (mut collected, collector) = collect(&peer_origin);
-	collected
-		.recv()
-		.await
-		.expect("the collector reads the old relay's stats");
+	drop(collect(&peer_origin, "old").await);
 	let staying = match tunnels {
 		true => Some(End::link(&dial().init(quic()).unwrap(), url.parse().unwrap()).await),
 		false => None,
 	};
 	let clients = 2 + u64::from(tunnels);
 
-	let mut new = Relay::load(config(on_new)).await.unwrap().with_signals(false);
+	let mut new = load(config(on_new)).await.unwrap().with_signals(false);
 	let (arrived, arrival) = oneshot::channel();
 	let (release, released) = oneshot::channel();
 	let hold = Hold {
@@ -680,10 +651,10 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	// A relay never uses a route that names its own ID, so one shared across the handoff
 	// would have each relay refuse the other's.
 	assert_ne!(new.cluster().id(), old_id, "both relays route under one ID");
-	let _new_whole = new.cluster().stats.level(moq_net::Path::empty());
+	let new_origin = new.cluster().origin.clone();
 	let new_trigger = new.shutdown_trigger().clone();
 	let ready = new.ready();
-	let new_running = tokio::spawn(new.run());
+	let new_running = crate::run_with_stats(new, "test/new", 0, NEVER);
 	ready.wait().await.unwrap();
 	drained(&publisher).await;
 	drained(&subscriber).await;
@@ -749,6 +720,10 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	assert_eq!(active(&old_stats), clients, "a client left the old relay");
 	assert!(!old_running.is_finished(), "the old relay exited under its clients");
 
+	// Read across the handoff link itself, so an unfinished predecessor
+	// publisher would keep the link busy until the drain deadline.
+	let mut predecessor = collect(&new_origin, "old").await;
+	let successor = collect(&peer_origin, "new").await;
 	// The feeds first, so nothing they leave behind is what ends the drain.
 	drop((outward, inward, later, after, sibling, sibling_after));
 	drop((publisher, subscriber, staying));
@@ -763,13 +738,12 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	}
 	old_running.await.unwrap().unwrap();
 	assert_eq!(old_drain.drained().await.forced, 0, "the drain cut a session off");
-	collected
-		.recv()
-		.await
-		.expect("the collector reads the new relay's stats");
+	let last = predecessor.next().await.unwrap().expect("predecessor's final frame");
+	assert_eq!(last[""].sessions.sessions_ended, clients);
+	assert!(predecessor.next().await.unwrap().is_none());
 
-	// Nothing reads through the peer's link to the new relay any more, so it closes at once.
-	collector.abort();
+	// Nothing reads through the peer's link to the new relay any more.
+	drop(successor);
 	peer_trigger.start();
 	peer_running.await.unwrap().unwrap();
 	new_trigger.start();

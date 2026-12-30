@@ -7,7 +7,7 @@ use moq_net::origin;
 use url::Url;
 
 #[cfg(doc)]
-use super::{Cluster, Driver};
+use super::Cluster;
 use super::{
 	api,
 	key::PeerKey,
@@ -356,12 +356,9 @@ pub(super) struct LanAuth {
 }
 
 /// Construction settings for a [`Cluster`]: identity, discovery, the origin cache,
-/// and stats publishing.
+/// and stats collection.
 ///
-/// The origin is built once from these, so cache settings cannot detach a handle
-/// taken after construction, and the stats publisher joins the [`Driver`] from the
-/// start. Independent services ([`Cluster::with_connect`]) attach afterwards
-/// without rebuilding it.
+/// [`Cluster::with_connect`] attaches a dial template without rebuilding the origin.
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Options {
@@ -390,22 +387,8 @@ pub struct Options {
 	/// of these but the idle window.
 	pub cache: Option<crate::cache::Cache>,
 
-	/// Stats publishing on the cluster's origin. Disabled by default.
-	pub stats: crate::stats::Config,
-
-	/// Collect stats as this describes, in full and aggregate modes; see
-	/// [`Builder::with_stats_registry`](crate::Builder::with_stats_registry).
-	pub stats_registry: moq_net::stats::Config,
-
-	/// Observe each drained stats report synchronously. Requires `stats.mode = "full"`.
-	pub stats_observer: Option<moq_stats::produce::Observer>,
-
-	/// Holds the stats broadcasts unannounced until this resolves, or its sender drops, so
-	/// a relay serving beside the one it replaces announces the node's broadcast only once
-	/// that one is gone. `None` announces from the start. Counters are still drained
-	/// meanwhile, and the first announced totals carry them; a bucket that empties leaves
-	/// after its [`linger`](crate::stats::Config::linger) as it does once announced.
-	pub stats_hold: Option<tokio::sync::oneshot::Receiver<()>>,
+	/// Shared counter registry. Defaults to [`moq_net::stats::Registry::disabled`].
+	pub stats: moq_net::stats::Registry,
 
 	/// The relay's drain, which every peer link this cluster dialed joins: once it
 	/// starts, each link stops redialing and sends its peer a GOAWAY, and the drain
@@ -434,8 +417,9 @@ impl Options {
 		self
 	}
 
-	/// Publish stats on the cluster's origin with this config.
-	pub fn with_stats(mut self, stats: crate::stats::Config) -> Self {
+	/// Collect in this registry. See [`Builder::with_stats`](crate::Builder::with_stats)
+	/// for the requirements on draining and permissions.
+	pub fn with_stats(mut self, stats: moq_net::stats::Registry) -> Self {
 		self.stats = stats;
 		self
 	}

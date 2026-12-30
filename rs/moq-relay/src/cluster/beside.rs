@@ -51,8 +51,8 @@ impl Cluster {
 		linking: Option<oneshot::Sender<()>>,
 	) -> anyhow::Result<()> {
 		// Counted from here, so a drain starting during the handshake waits for it.
-		// A successor under the same stats node name refuses this relay's own stats, as it does
-		// any peer's, so no collector reading them through it holds this drain to its deadline.
+		// An embedder uses distinct stats node names and finishes this process's
+		// broadcast once accepted sessions leave, freeing any reader on this link.
 		let link = self.peer_link(moq_auth::Link::Peer);
 
 		// A link carries tunnels, flows, and pushes too, where both generations run them. Else whatever moq-lite

@@ -8,7 +8,7 @@ description: Media quality reports and relay traffic counters published over MoQ
 MoQ publishes operational telemetry over MoQ itself, with no separate polling pipeline required:
 
 1. **Media reports**: optional per-broadcast publisher stats and viewer feedback (`echo`) advertised in the `hang` catalog.
-2. **Relay stats**: traffic, viewer, and session counters published by `moq-relay` under `.stats/` (and scraped via Prometheus at [`/metrics`](/bin/relay/http#get-metrics)).
+2. **Relay stats** are available as aggregate counters at [`/metrics`](/bin/relay/http#get-metrics). Embedders can publish detailed counters over MoQ with `moq-stats`.
 
 ## Media reports
 
@@ -72,31 +72,60 @@ All thresholds and the 5-second staleness window are configurable.
 
 ## Relay broadcasts
 
-In [full stats mode](/bin/relay/config#stats), a relay publishes one broadcast per **level** at `<level>/.stats/node/<node>` (`stats.prefix` renames `.stats`). A level is a root a session connects at, or a prefix its grant lets it read, and its broadcast lasts while such a session does:
+The [standalone relay](/bin/relay/config#stats) collects counters for `/metrics`. It publishes no MoQ stats broadcasts and creates no stats views under session roots, mounts, or subscription prefixes.
 
-- Whoever may read `room/alice` finds its stats at `room/alice/.stats/node/<node>`, with no other grant.
-- They cover the broadcasts at or beneath the level, named relative to it, and the sessions connected at or beneath it, never anything beside or above it.
-- Each node of a [cluster](/bin/relay/cluster) publishes its own, so sum them for the whole level.
-- Only the node itself publishes its stats. The rest of `.stats`, such as other nodes' stats, is open to cluster links and closed to clients.
-- `.stats` is a hidden path, so [discovering](/concept/moq-lite) it is opt-in, and reading it counts toward no traffic totals.
+An embedder can share a full registry between the relay and one `moq-stats` publisher. This example uses the cluster origin and a process-specific node name. Leave `stats.mode` unset.
 
-The server's root is no level: node-wide totals are on [`/metrics`](/bin/relay/http#get-metrics), in aggregate mode too. An embedder can publish the whole node's broadcast at `.stats/node/<node>` by holding `Registry::level` for the empty path.
+```rust
+let mut config = moq_relay::Config::default();
+config.listen.config.tcp.bind = Some("127.0.0.1:4443".parse()?);
+config.auth.public = vec!["cdn/acme".parse()?];
 
-A level's broadcast lists its tracks all along, but builds each only while someone reads it.
+let prefix: moq_net::Prefix = ".stats".parse()?;
+let settings = moq_net::stats::Config::new().with_exclude(prefix.clone());
+let registry = moq_net::stats::Registry::new(settings);
+let relay = moq_relay::Relay::builder(config).with_stats(registry.clone()).load().await?;
+let origin = relay.cluster().origin.clone();
+let stats = moq_stats::produce::Config::new(origin, registry)
+    .with_prefix(prefix)
+    .with_node(moq_net::Path::from_static("sjc/slot1"));
+let (producer, publisher) = moq_stats::Producer::new(stats)?;
+let left = relay.accepted_left();
+let publish = async {
+    let finish = async {
+        let guard = left.await;
+        producer.finish();
+        guard
+    };
+    // Keep the guard until the publisher has written and closed its tracks.
+    let ((), _guard) = tokio::join!(biased; publisher.run(), finish);
+};
+let mut running = std::pin::pin!(relay.run());
+tokio::select! {
+    result = &mut running => result?,
+    () = publish => running.await?,
+}
+```
+
+The producer publishes `.stats/node/sjc/slot1`. Give overlapping processes distinct names during handoff. The guard lets the publisher write its final frames while the origin and active dialed subscriptions are still available. It waits for accepted sessions and public HTTP responses to end, including the final peer drain when configured. The drain deadline still applies.
+
+Use one drainer per full registry. `Registry::report` prunes retired entries, so another drainer could take their final counters. A publisher handles this automatically. Without one, call `report` regularly yourself.
+
+The publisher requires a nonempty prefix excluded from metering to prevent feedback. Exclusions confer no access control. Use a dedicated origin or [grants](/bin/relay/auth) that keep non-relay publishers off the stats prefix and reserve reads for trusted subscribers. For example, scope media to `cdn/acme` and keep `.stats` at the root. Discovery of dotted paths is opt-in.
 
 ### Bucket tracks
 
-Counters are split by **tier** (from the auth grant or `--cluster-tier`) and grouped into buckets by the first `stats.depth` path segments:
+Counters are split by **tier** (from the auth grant or `--cluster-tier`) and grouped into buckets by the first `moq_stats::produce::Config::depth` path segments:
 
 | Track | Contents |
 | --- | --- |
-| `totals.json` | Cumulative totals for the whole level per tier (use this for billing). |
+| `totals.json` | Cumulative totals for the whole node per tier. |
 | `[<bucket>/]bucket.<epoch>.json` | Per-path traffic and per-label session presence within one bucket; discovered via `TRACKS` (`moq-lite-07`). |
 | `[<label>/]presence.json` | On-demand session presence for one stats label. |
 | `[<label>/]outcomes.json` | On-demand session outcomes for one stats label. Only on the whole node's broadcast. |
 | `[<path>/]prefix.json` | On-demand traffic rollup for a broadcast prefix and its children. |
 
-Peers can name any number of broadcasts, so each level keeps a bounded number of paths apart ([`stats.max_entries_per_prefix`](/bin/relay/config#stats)). Past it, a new path is counted under its parent prefix instead, and every total stays exact.
+`moq_net::stats::Config::max_entries_per_prefix` limits how many paths the registry counts separately directly beneath a prefix (default 256). Additional paths roll up to the parent while totals remain exact.
 
 ### Traffic
 

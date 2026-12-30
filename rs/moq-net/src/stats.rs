@@ -195,7 +195,7 @@
 //! A [`Registry`] omits paths matching [`Config::exclude`] from reports and
 //! snapshots. [`Config::track_excluded_egress`] counts delivered frame payload
 //! separately, visible only through the returned handle. The `moq-stats`
-//! publisher excludes its own top-level subtree this way, breaking the feedback
+//! publisher requires its prefix to be excluded this way, breaking the feedback
 //! loop where serving a stats broadcast would itself generate more stats
 //! traffic. [`Config::exclude_nested`] does the same wherever the name occurs in a
 //! path, as each level's own stats are published beneath it.
@@ -1386,7 +1386,8 @@ impl Config {
 	}
 
 	/// Add a prefix to exclude from tracking, with its subtree. May be chained to
-	/// exclude several.
+	/// exclude several. This affects metering only. Grants still control who may
+	/// publish or subscribe beneath the prefix.
 	pub fn with_exclude(mut self, prefix: Prefix) -> Self {
 		self.exclude.insert(prefix);
 		self
@@ -1569,6 +1570,16 @@ impl Registry {
 		!matches!(self.storage, Storage::Disabled)
 	}
 
+	/// Whether this registry collects per-path counters for [`Self::report`].
+	pub fn is_full(&self) -> bool {
+		self.full().is_some()
+	}
+
+	/// The effective settings, including exclusions registered for egress tracking.
+	pub fn config(&self) -> &Config {
+		&self.config
+	}
+
 	/// The shared state, panicking for a disabled registry. Tests build enabled
 	/// registries so this is always present.
 	#[cfg(test)]
@@ -1666,8 +1677,8 @@ impl Registry {
 	/// name, which that name's stats are of.
 	///
 	/// A session holds one for the [root](SessionInfo::root) it is scoped to, and
-	/// [`Session::level`] for whatever else its peer may read. Hold one for the empty path to
-	/// publish a view of the whole node. Does nothing on a disabled or aggregate registry.
+	/// [`Session::level`] for whatever else its peer may read. A `moq-stats` producer holds the empty path to
+	/// publish the whole node. Does nothing on a disabled or aggregate registry.
 	pub fn level(&self, path: impl Into<Path>) -> Level {
 		let path = path.into();
 		let path = match self.excluded(&path) {

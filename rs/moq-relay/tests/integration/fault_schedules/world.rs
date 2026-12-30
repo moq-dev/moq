@@ -468,8 +468,7 @@ impl Relay {
 		cache.headroom = Some(moq_relay::Size::NONE);
 		let cache = cache.init().expect("cache");
 		let pool = cache.pool.clone();
-		let mut stats = moq_relay::stats::Config::default();
-		stats.mode = Some(moq_relay::stats::Mode::Aggregate);
+		let stats = moq_net::stats::Registry::aggregate(Default::default());
 		let mut options = cluster::Options::new(config).with_cache(cache).with_stats(stats);
 		options.kixel.enabled = Some(world.mesh == Mesh::Kixel);
 		let (cluster, driver) = cluster::Cluster::new(options).expect("cluster init");

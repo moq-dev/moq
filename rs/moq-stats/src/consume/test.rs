@@ -48,7 +48,7 @@ use super::*;
 fn test_producer() -> (Producer, origin::Producer) {
 	let origin = produce_origin();
 	let producer = crate::produce::spawned(Producer::new(
-		produce::Config::new(origin.clone()).with_node(Path::from_static("sjc")),
+		produce::Config::new(origin.clone(), produce::test_registry()).with_node(Path::from_static("sjc")),
 	));
 	(producer, origin)
 }

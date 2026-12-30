@@ -311,7 +311,7 @@ impl Cluster {
 	) -> anyhow::Result<()> {
 		let tunnels = self.shared.kixel.is_some();
 		let mut target = target.clone();
-		let link = self.dialed(&target.granted()?);
+		let link = self.dialed();
 		// One node for every session this attempt dials, so a replacement is the same peer
 		// reconnecting: routes learned on either stay off both.
 		let node = moq_net::NodeId::random();

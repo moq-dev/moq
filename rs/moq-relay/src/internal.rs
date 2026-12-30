@@ -11,12 +11,9 @@
 //!   (`with_listeners`) and the per-worker health of
 //!   its io_uring runtime, the expiry of the TLS certificates it serves
 //!   (`with_certificates`), what the group cache holds, and the
-//!   progress of a shutdown drain ([`with_shutdown`](Internal::with_shutdown)). A distinct plane
-//!   from both the customer `web` surface and the MoQ `.stats` broadcast: the same
-//!   atomics, but a different transport and audience (an ops scraper, not a
-//!   customer or the dashboard/billing aggregators). The runtime counters are
-//!   Prometheus-only on purpose: they describe this process, not the traffic
-//!   crossing it, so they have no place on the `moq-stats` wire.
+//!   progress of a shutdown drain ([`with_shutdown`](Internal::with_shutdown)).
+//!   Embedders can share the traffic registry with a `moq_stats::Producer`.
+//!   Runtime health counters stay on this internal endpoint.
 //! - `/health` - a liveness mirror of the public probe, for internal checks
 //!   that don't want to hit the customer port.
 //! - `/ready` - a readiness mirror of the public probe: `503` once a shutdown drain

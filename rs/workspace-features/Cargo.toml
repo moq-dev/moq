@@ -36,7 +36,7 @@ moq-relay = { workspace = true, optional = true, features = ["_kixel", "_test", 
 moq-rtsp = { workspace = true, optional = true, features = ["_test"] }
 moq-shaper = { path = "../moq-shaper", optional = true, features = ["test"] }
 moq-srt = { workspace = true, optional = true, features = ["_sim", "demux"] }
-moq-stats = { workspace = true, optional = true, features = ["_relay", "default"] }
+moq-stats = { workspace = true, optional = true, features = ["default"] }
 moq-tokio = { workspace = true, optional = true, features = ["_kixel", "_manual", "_relay", "_test", "default", "env-filter", "http-cert", "json", "mdns", "toml", "watch"] }
 moq-transcode = { workspace = true, optional = true, features = ["default", "kodecs-h264-encode", "nvidia", "openh264", "v4l2", "vaapi"] }
 moq-uring = { workspace = true, optional = true, features = ["default", "quic"] }
@@ -63,7 +63,7 @@ moq-archive = ["dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-
 moq-audio = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:moq-audio", "dep:moq-crypto", "dep:moq-hls", "dep:moq-json", "dep:moq-mux", "dep:moq-net"]
 moq-auth = ["dep:kio", "dep:kixel-net", "dep:moq-auth", "dep:moq-crypto", "dep:moq-net"]
 moq-bench = ["dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-crypto", "dep:moq-net", "dep:moq-tokio", "dep:qmux"]
-moq-cli = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-audio", "dep:moq-auth", "dep:moq-crypto", "dep:moq-hls", "dep:moq-json", "dep:moq-mux", "dep:moq-net", "dep:moq-relay", "dep:moq-rtsp", "dep:moq-shaper", "dep:moq-srt", "dep:moq-stats", "dep:moq-tokio", "dep:moq-transcode", "dep:moq-uring", "dep:moq-video", "dep:moq-watch", "dep:moq-webrtc", "dep:qmux"]
+moq-cli = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-audio", "dep:moq-auth", "dep:moq-crypto", "dep:moq-hls", "dep:moq-json", "dep:moq-mux", "dep:moq-net", "dep:moq-relay", "dep:moq-rtsp", "dep:moq-shaper", "dep:moq-srt", "dep:moq-tokio", "dep:moq-transcode", "dep:moq-uring", "dep:moq-video", "dep:moq-watch", "dep:moq-webrtc", "dep:qmux"]
 moq-crypto = ["dep:kio", "dep:moq-crypto"]
 moq-ffi = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-audio", "dep:moq-crypto", "dep:moq-json", "dep:moq-mux", "dep:moq-net", "dep:moq-shaper", "dep:moq-tokio", "dep:moq-video", "dep:qmux"]
 moq-gst = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-audio", "dep:moq-crypto", "dep:moq-json", "dep:moq-mux", "dep:moq-net", "dep:moq-tokio", "dep:qmux"]
@@ -78,14 +78,14 @@ moq-relay = ["dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-so
 moq-rtmp = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-crypto", "dep:moq-json", "dep:moq-mux", "dep:moq-net", "dep:moq-tokio", "dep:qmux"]
 moq-rtsp = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:moq-json", "dep:moq-mux", "dep:moq-net", "dep:moq-rtsp"]
 moq-shaper = ["dep:kio", "dep:kuic-sock", "dep:moq-shaper"]
-moq-srt = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-auth", "dep:moq-crypto", "dep:moq-json", "dep:moq-mux", "dep:moq-net", "dep:moq-relay", "dep:moq-srt", "dep:moq-stats", "dep:moq-tokio", "dep:moq-uring", "dep:qmux"]
+moq-srt = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-auth", "dep:moq-crypto", "dep:moq-json", "dep:moq-mux", "dep:moq-net", "dep:moq-relay", "dep:moq-srt", "dep:moq-tokio", "dep:moq-uring", "dep:qmux"]
 moq-stats = ["dep:kio", "dep:kixel-net", "dep:moq-json", "dep:moq-net", "dep:moq-stats"]
 moq-tokio = ["dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-crypto", "dep:moq-net", "dep:moq-shaper", "dep:moq-tokio", "dep:qmux"]
 moq-transcode = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-audio", "dep:moq-crypto", "dep:moq-json", "dep:moq-mux", "dep:moq-net", "dep:moq-tokio", "dep:moq-transcode", "dep:moq-video", "dep:qmux"]
 moq-uring = ["dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-crypto", "dep:moq-net", "dep:moq-shaper", "dep:moq-tokio", "dep:moq-uring", "dep:qmux"]
 moq-video = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:moq-json", "dep:moq-mux", "dep:moq-net", "dep:moq-video"]
 moq-watch = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-audio", "dep:moq-crypto", "dep:moq-json", "dep:moq-mux", "dep:moq-net", "dep:moq-shaper", "dep:moq-tokio", "dep:moq-video", "dep:moq-watch", "dep:qmux"]
-moq-webrtc = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-auth", "dep:moq-crypto", "dep:moq-json", "dep:moq-mux", "dep:moq-net", "dep:moq-relay", "dep:moq-stats", "dep:moq-tokio", "dep:moq-uring", "dep:moq-webrtc", "dep:qmux"]
+moq-webrtc = ["dep:hang", "dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:kuic-sock", "dep:moq-auth", "dep:moq-crypto", "dep:moq-json", "dep:moq-mux", "dep:moq-net", "dep:moq-relay", "dep:moq-tokio", "dep:moq-uring", "dep:moq-webrtc", "dep:qmux"]
 qmux = ["dep:kio", "dep:kixel-net", "dep:kongest", "dep:kuic", "dep:moq-crypto", "dep:qmux"]
 test-env = []
 uniffi-bindgen = []

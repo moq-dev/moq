@@ -27,6 +27,7 @@ Every published package maintains a `MIGRATE.md` detailing API and CLI changes p
 4. **Upgrade relays to at least 0.22 before deploying a 0.23 auth server.** Grants no longer write `"peer": true` beside `link`, so an older relay serves a cluster peer as an ordinary client. `moq auth serve` also refuses the attached credentials that older relays send in the query. 0.23 relays still read `peer` from a 0.22 auth server.
 5. **Check Linux `runtime.workers` defaults.** On Linux, `moq-relay` now defaults `runtime.workers` to `"auto"` (one worker per CPU with `SO_REUSEPORT` steering). Hosts that cannot run `SO_REUSEPORT` steering fail startup unless configured with `runtime.workers = "shared"` (and without `[handoff]`).
 6. **Check boolean flags and `MOQ_*` env vars.** CLI boolean flags take only `--flag`, `--flag=true`, or `--flag=false` (never `--flag false`), and boolean `MOQ_*` env vars accept only exact `true` or `false` (rejecting `1`, `0`, `yes`, `off`, and empty strings).
+7. **Protect stats paths before upgrading any relay.** Standalone 0.23 relays collect [aggregate metrics](/bin/relay/config#stats) and allow clients to publish under `.stats` when their grants permit it. To prevent forged 0.22 broadcasts during a mixed rollout, [isolate stats namespaces in grants](/bin/relay/auth) and remove the old stats publishing settings before starting 0.23.
 
 ## 0.22 rollout checklist
 

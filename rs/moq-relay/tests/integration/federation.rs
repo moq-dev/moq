@@ -48,8 +48,7 @@ async fn relay_with_dial(
 	dial.version = vec!["moq-lite-07".parse().unwrap()];
 	let mut options = net.options(name, &[]);
 	options.config.connect = connect;
-	options.stats.mode = Some(moq_relay::stats::Mode::Full);
-	options.stats.node = Some(name.to_string());
+	options.stats = moq_net::stats::Registry::new(Default::default());
 	let cluster = memory::start(memory::spawn_cluster(options), dial).await;
 	drop(net.relay(name, &cluster, &admit(name), &shutdown::Observer::disabled()));
 	cluster

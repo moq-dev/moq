@@ -2,6 +2,19 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+Pass a full `moq_net::stats::Registry` to `produce::Config::new(origin, registry)`.
+Set `with_exclude` on the registry config before construction to cover the
+publisher's nonempty prefix. The producer now holds the whole node's view.
+The old `registry` field and `with_registry` setter are gone. Use a registry
+directly in place of `Producer::disabled` or `Producer::from_registry`.
+
+Use one publisher per registry because reporting prunes retired entries.
+Give simultaneous processes distinct node names instead of `Publisher::hold`.
+The `_relay` feature and `produce::Hold` are gone. See the
+[relay example](https://doc.moq.dev/concept/stats#relay-broadcasts) for final writes.
+
 ## 0.2 -> 0.22
 
 ### The stats broadcast is one per node, with totals, presence, prefix, and bucket tracks ([#6428](https://github.com/moq-dev/moq/pull/6428), [#7046](https://github.com/moq-dev/moq/pull/7046), [#5731](https://github.com/moq-dev/moq/pull/5731), [#8340](https://github.com/moq-dev/moq/pull/8340), [#7769](https://github.com/moq-dev/moq/pull/7769), [#9919](https://github.com/moq-dev/moq/pull/9919))

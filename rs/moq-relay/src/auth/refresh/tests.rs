@@ -289,63 +289,6 @@ async fn a_recheck_the_session_cannot_apply_ends_it() {
 	}
 }
 
-/// A session finds the stats of whatever any of its credentials reads, for as long as one does:
-/// a re-check, an attachment, and its withdrawal each move them.
-#[tokio::test(start_paused = true)]
-async fn stats_levels_follow_what_the_credentials_read() {
-	let reads = |prefixes: &[&str]| {
-		let mut grant = grant("a", 3000);
-		let prefixes = prefixes
-			.iter()
-			.map(|prefix| prefix.parse::<moq_auth::Prefix>().unwrap());
-		grant.subscribe = prefixes.collect::<moq_auth::Prefixes>().into();
-		grant
-	};
-	for in_band in [false, true] {
-		let (registry, stats) = recorded();
-		let levels = async || {
-			for _ in 0..64 {
-				tokio::task::yield_now().await;
-			}
-			let mut report = moq_net::stats::Report::default();
-			registry.report(&mut report, kio::clock::now());
-			report.levels.sort();
-			report.levels.iter().map(ToString::to_string).collect::<Vec<_>>()
-		};
-		let (producer, consumer) = lease::Producer::new(reads(&["one", "two"]));
-		let (lease, mut admissions) = paced(consumer, None).await;
-		let lease = lease.with_stats(stats);
-		let (client, session, lease, _driving) = connect_with(
-			lease,
-			moq_net::Client::new().with_publisher(moq_tokio::origin::spawn().consume()),
-			moq_tokio::origin::spawn(),
-			in_band,
-		)
-		.await;
-		let mut lease = lease.authorizing(session.auth().into());
-		let supervising = tokio::spawn(async move {
-			lease.ended().await;
-			drop(lease);
-		});
-		assert_eq!(levels().await, ["room/one", "room/two"]);
-		producer.update(reads(&["two", "three/four"]));
-		assert_eq!(levels().await, ["room/three/four", "room/two"]);
-
-		if in_band {
-			let attached = lease::Consumer::fixed(reads(&["two", "five"]));
-			let attached = attach(&client, &mut admissions, "extra", attached).await.unwrap();
-			assert_eq!(levels().await, ["room/five", "room/three/four", "room/two"]);
-			drop(attached);
-			assert_eq!(levels().await, ["room/three/four", "room/two"]);
-		}
-		drop(producer);
-		supervising.abort();
-		assert!(supervising.await.unwrap_err().is_cancelled());
-		drop((client, session));
-		assert_eq!(levels().await, [""; 0], "in_band={in_band}");
-	}
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_connection_retag_over_the_limit_ends_even_a_session_with_other_credentials() {
 	let (registry, stats) = recorded();

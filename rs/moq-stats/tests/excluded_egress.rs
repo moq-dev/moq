@@ -5,15 +5,13 @@ use moq_stats::{Producer, TOTALS_TRACK, produce::Config};
 async fn excluded_egress_stops_while_the_publisher_keeps_serving() {
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
 	tokio::spawn(moq_net::clock::run(driver));
-	let mut config = Config::new(origin.clone()).with_prefix(".metrics".parse().unwrap());
-	config.registry.tracks = true;
+	let prefix: moq_net::Prefix = ".metrics".parse().unwrap();
+	let mut config = stats::Config::new().with_tracks(true);
 	let tier = stats::Tier::new(Path::from_static("viewer"));
-	let total = config
-		.registry
-		.track_excluded_egress(config.prefix.clone(), tier.clone());
+	let total = config.track_excluded_egress(prefix.clone(), tier.clone());
+	let config = Config::new(origin.clone(), stats::Registry::new(config)).with_prefix(prefix);
 	let (producer, publisher) = Producer::new(config).unwrap();
-	let _whole = producer.registry().level(Path::empty());
-	tokio::spawn(publisher.run());
+	let publishing = tokio::spawn(publisher.run());
 	let session = producer
 		.registry()
 		.tier(tier)
@@ -42,6 +40,8 @@ async fn excluded_egress_stops_while_the_publisher_keeps_serving() {
 	total.stop();
 	assert_eq!(total.bytes(), bytes);
 	assert!(session.tracks().is_empty());
+	producer.finish();
+	publishing.await.unwrap();
 	let mut report = stats::Report::default();
 	producer.registry().report(&mut report, moq_net::clock::Instant::now());
 	assert!(report.traffic.is_empty());

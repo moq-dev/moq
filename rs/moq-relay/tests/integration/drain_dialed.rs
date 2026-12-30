@@ -28,9 +28,6 @@ struct Node {
 	stats: Registry,
 	origin: moq_net::origin::Producer,
 	cluster: moq_relay::cluster::Cluster,
-	/// An embedder's clone, which must not keep the stats broadcast going.
-	_producer: moq_stats::Producer,
-	_whole: moq_net::stats::Level,
 	trigger: shutdown::Trigger,
 	shutdown: shutdown::Observer,
 	running: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -40,15 +37,15 @@ impl Node {
 	/// A relay `name` draining over `drain`, dialing each port in `peers` as a cluster
 	/// peer and admitting every session as one.
 	async fn start(name: &str, peers: &[u16], drain: Duration) -> Self {
+		Self::build(name, peers, drain, None).await
+	}
+
+	async fn build(name: &str, peers: &[u16], drain: Duration, final_drain: Option<shutdown::Observer>) -> Self {
 		let mut config = crate::relay_config();
 		config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.listen.config.tls.generate = vec!["localhost".into()];
 		config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 		config.drain_timeout = Some(drain.into());
-		// Counted, but published only once.
-		config.stats.mode = Some(moq_relay::stats::Mode::Full);
-		config.stats.node = Some(name.into());
-		config.stats.interval = Some(Duration::from_secs(3600).into());
 		config.connect.tls.insecure = Some(true);
 		config.connect.websocket.enabled = Some(false);
 		// Only lite-07 carries the route layer, which a relay offers only when asked.
@@ -59,7 +56,11 @@ impl Node {
 			.iter()
 			.map(|port| moq_relay::cluster::Peer::new(format!("https://127.0.0.1:{port}/")))
 			.collect();
-		let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
+		let mut builder = Relay::builder(config).with_stats(crate::stats_registry());
+		if let Some(peers) = final_drain {
+			builder = builder.with_cluster_shutdown(peers);
+		}
+		let mut relay = builder.load().await.expect("load relay").with_signals(false);
 		// A peer grant, as a deployment's auth gives its relays: only a peer exchanges routes.
 		let mut admissions = relay.admissions().expect("embedded auth");
 		tokio::spawn(async move {
@@ -74,17 +75,15 @@ impl Node {
 		});
 		let port = relay.quic_addr().expect("bound UDP").port();
 		let stats = relay.cluster().stats.clone();
-		// Before the only drain.
-		let whole = stats.level(moq_net::Path::empty());
 		let origin = relay.cluster().origin.clone();
 		let cluster = relay.cluster().clone();
-		let producer = relay.stats().clone();
 		let trigger = relay.shutdown_trigger().clone();
 		let shutdown = relay.shutdown().clone();
 		let ready = relay.ready();
 		let http = relay.web_addrs().http.expect("bound HTTP");
 		let web = relay.web().routes().merge(embedded(&cluster));
-		let running = tokio::spawn(relay.with_web(web).run());
+		// Only the initial and final frames fall within the test.
+		let running = crate::run_with_stats(relay.with_web(web), name, 0, Duration::from_secs(3600));
 		ready.wait().await.expect("relay ready");
 		Self {
 			port,
@@ -92,8 +91,6 @@ impl Node {
 			stats,
 			origin,
 			cluster,
-			_producer: producer,
-			_whole: whole,
 			trigger,
 			shutdown,
 			running,
@@ -155,7 +152,7 @@ impl Node {
 
 	/// Resolve once this relay's route for `name` ranks as draining.
 	async fn drains(&self, name: &str) {
-		let mut routes = self.origin.consume().routes();
+		let mut routes = self.origin.consume().with_hidden(true).routes();
 		kio::clock::timeout(TIMEOUT, async {
 			loop {
 				let event = routes.next().await.expect("origin open");
@@ -496,6 +493,39 @@ async fn stats_end_with_the_accepted_sessions(a: &Node, l: Node, drain: Duration
 	l.stop().await;
 	assert!(started.elapsed() < drain, "L held its link to the deadline");
 	assert_eq!(observer.drained().await.forced, 0, "the stats held the link");
+}
+
+/// An external drain must leave stats alone until the final drain starts and
+/// every accepted peer has left. Both readers get the same last frame.
+#[tokio::test]
+async fn final_peer_drain_flushes_to_dialed_and_local_readers() {
+	const DRAIN: Duration = Duration::from_secs(600);
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let a = Node::start("a", &[], Duration::ZERO).await;
+	let (finish, peers) = shutdown::Observer::new(DRAIN);
+	let l = Node::build("l", &[a.port], DRAIN, Some(peers.clone())).await;
+	let peer = peers.serve();
+	let remote = collect(&a).await;
+	let mut local = collect(&l).await;
+	let meter = l
+		.stats
+		.tier(moq_net::stats::Tier::new(moq_net::Path::from_static("peer")));
+	let session = meter.session(moq_net::stats::SessionInfo::new(moq_net::Path::empty()));
+	l.trigger.start();
+	l.shutdown.drained().await;
+	assert!(futures_util::FutureExt::now_or_never(local.next()).is_none());
+	finish.start();
+	a.drains(".stats/node/l").await;
+	assert!(futures_util::FutureExt::now_or_never(local.next()).is_none());
+	drop(session);
+	drop(peer);
+	let (here, there) = tokio::join!(last_frame(local), last_frame(remote));
+	assert_eq!(here["peer"].sessions.sessions_ended, 1);
+	assert_eq!(here, there);
+	l.stop().await;
+	assert_eq!(peers.drained().await.forced, 0);
+	a.stop().await;
 }
 
 /// A neighbour's stats collector holds no link the relay dialed past its accepted sessions.

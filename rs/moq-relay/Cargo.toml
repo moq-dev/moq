@@ -82,8 +82,6 @@ kixel-net = { workspace = true, features = ["_kixel"] }
 kuic = { workspace = true }
 moq-auth = { workspace = true, features = ["client"] }
 moq-net = { workspace = true, features = ["_kixel", "_loopback"] }
-# `_relay` for `Publisher::hold`, which a relay beside the one it replaces takes.
-moq-stats = { workspace = true, features = ["_relay"] }
 # `_kixel` runs `[kixel]`, and `_relay` offers the lite-07 `ietf` extension on the relay's own links.
 moq-tokio = { workspace = true, features = ["_kixel", "_relay", "env-filter", "http-cert", "json", "mdns", "watch"] }
 # The /metrics text encoder; the protobuf features stay off.
@@ -145,6 +143,7 @@ moq-net = { path = "../moq-net", features = ["_relay", "_fuzz", "_test"] }
 # This crate's own tunnels, for its tests and benches.
 moq-relay = { path = ".", features = ["_kixel"] }
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
+moq-stats = { path = "../moq-stats" }
 # The tests dial and serve bare QUIC and WebTransport through moq-tokio's driver.
 moq-tokio = { path = "../moq-tokio", features = ["_test"] }
 pem = { workspace = true }

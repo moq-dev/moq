@@ -59,7 +59,9 @@ async fn every_track_sums_what_was_recorded() {
 	for seed in 0..6_u64 {
 		let depth = (seed % 3) as usize;
 		let origin = produce_origin();
-		let producer = spawned(Producer::new(Config::new(origin.clone()).with_depth(depth)));
+		let producer = spawned(Producer::new(
+			Config::new(origin.clone(), test_registry()).with_depth(depth),
+		));
 		let registry = producer.registry();
 		let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
 		let mut below = |limit: usize| {

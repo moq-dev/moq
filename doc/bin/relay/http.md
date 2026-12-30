@@ -45,7 +45,7 @@ The same probes as on the public listener, for checks that stay off the public p
 
 ### GET /metrics
 
-Prometheus OpenMetrics text. Setting `[internal]` enables `stats.mode = "aggregate"` by default (all tiers combined under `tier=""`); set `stats.mode = "full"` to keep tiers separate, up to [`stats.max_tiers`](/bin/relay/config#stats).
+Prometheus OpenMetrics text. Setting `internal.listen` defaults [`stats.mode`](/bin/relay/config#stats) to `aggregate`, combining all traffic under `tier=""`, including reads of `.stats`. Set `stats.mode = "off"` to opt out. Embedders can supply a full registry for per-tier counters. Scrapes read a snapshot and never prune the registry.
 
 Key metrics to watch and alert on:
 
@@ -77,6 +77,8 @@ Both histograms weigh by bytes, not frames: `_count` is bytes, and `le` is in se
 ```
 
 ### GET /sessions
+
+Each session's `node` is `cluster.node` or `""` when unset, matching the auth request.
 
 Lists live sessions on this node. Filter with query parameters matching auth request fields (`id`, `prefix`, `remote` IP/CIDR, `transport`, `node`, `local`, `server_name`, `alpn`, `role`, `tls.name`, `tls.fingerprint`, `tls.issuer`, `identity`):
 

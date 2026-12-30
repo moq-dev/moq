@@ -25,7 +25,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `tokio-connection-monitor-live`, `moq-tokio-log-init-handle`,
   `cli-relay-flag-cleanup`,
   `cli-unified-metrics-schema`, `relay-session-failure-and-drain-metrics`,
-  `relay-drop-stats-publishing`, `stats-single-node-simplification`,
+  [relay stats publishing](https://github.com/moq-dev/moq/pull/15045), `stats-single-node-simplification`,
   `rattle-drop-exclude-nested`,
   `retire-private-cross-crate-features`, `narrow-rust-crate-roots`,
   `narrow-moq-net-crate-root`.

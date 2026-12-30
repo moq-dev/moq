@@ -701,7 +701,6 @@ impl Cluster {
 	/// or API peers. With handles alone, set [the peer token](Peer::with_token).
 	/// A fixed dial port stays bound until [close](Self::close) and cannot be used
 	/// with relay handoff. Ephemeral registrations open no sockets here.
-	/// When publishing stats, set a distinct `stats.node` before registering peers.
 	///
 	/// Invalid peers and static configuration errors take precedence over
 	/// [closure](ConnectError::Closed) and [draining](ConnectError::Draining).
@@ -710,9 +709,6 @@ impl Cluster {
 		self.configured(&target).map_err(ConnectError::failed)?;
 		let config = self.peer_config(false, None).map_err(ConnectError::failed)?;
 		let own = self.shared.config.node.as_deref().map(PeerKey::canonicalize).as_ref() == Some(&target.key);
-		if !own && let Some(stats) = &self.shared.stats_paths {
-			stats.check_clustered().map_err(ConnectError::failed)?;
-		}
 		// Static/API peers reserve their socket at startup.
 		let bind = !own && !self.shared.config.dials_statics() && config.connect.resolve().bind.port() != 0;
 		if bind && self.shared.handoff {
@@ -754,18 +750,15 @@ impl Cluster {
 		})
 	}
 
-	/// What a dialed link scoped as `granted` runs with beside its [`handles`](Self::handles): its
-	/// limits, stats, and count in the drain. The relay's own dials and [`Self::peer_link`] both
-	/// take theirs from here.
-	pub(super) fn dialed(&self, granted: &auth::Granted) -> Dialed {
-		// Cluster dials use their configured stats tier and record under the link's
-		// root, as an accepted peer with the same grant does, with an empty label.
+	/// Limits, counters and drain participation shared by the relay's own dials
+	/// and [`Self::peer_link`].
+	pub(super) fn dialed(&self) -> Dialed {
 		// The link is one presence across reconnects: each session it dials records how it
 		// ended, and the last one to end decides whether the link failed.
 		let stats = self
 			.stats
 			.tier(self.cluster_tier())
-			.session(moq_net::stats::SessionInfo::new(Path::empty()).with_root(granted.root.clone()));
+			.session(moq_net::stats::SessionInfo::new(Path::empty()));
 		Dialed {
 			limits: self.shared.peer_limits,
 			stats,

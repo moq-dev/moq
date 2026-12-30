@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::Context;
 use moq_net::origin;
-use moq_net::{Path, stats::Tier};
+use moq_net::stats::Tier;
 use std::num::NonZeroUsize;
 
 use crate::critical::Child;
@@ -134,40 +134,8 @@ pub(crate) struct Shared {
 	/// [`Relay::run`](crate::Relay::run).
 	pub(crate) critical: crate::critical::Critical,
 
-	/// Keeps the stats publisher alive while any cluster handle lives and its
-	/// driver runs. The publisher stops when the last [`moq_stats::Producer`] clone
-	/// drops, and the driver holds only a `Weak` to this one; parking it here means
-	/// serving and publishing end together. The driver finishes it sooner on a drain,
-	/// once the accepted sessions have left.
-	pub(crate) stats_producer: Arc<moq_stats::Producer>,
-
-	/// Where the relay's own stats publisher writes, when enabled.
-	stats_paths: Option<StatsPaths>,
-
 	/// What it carries over kixel links, when enabled.
 	kixel: Option<crate::kixel::Kixel>,
-}
-
-/// Where a relay's stats live beneath each level on its origin.
-#[derive(Clone, Debug)]
-pub(crate) struct StatsPaths {
-	/// The prefix every node's are under. Only cluster links may publish there, at any depth;
-	/// client sessions cannot, whatever their grant, since the registry leaves it unmetered.
-	pub prefix: Path,
-	/// This node's own, which no session may publish.
-	pub own: Path,
-	/// Whether `own` names the node, rather than one that any unnamed relay shares.
-	pub named: bool,
-}
-
-impl StatsPaths {
-	pub(crate) fn check_clustered(&self) -> anyhow::Result<()> {
-		anyhow::ensure!(
-			self.named,
-			"Publishing stats on a clustered relay requires --stats-node, so each node publishes its own stats"
-		);
-		Ok(())
-	}
 }
 
 impl Cluster {
@@ -229,26 +197,21 @@ impl Cluster {
 	}
 
 	/// Creates a cluster with one origin, using [`Options`] for identity, cache,
-	/// and stats publishing.
+	/// and stats collection.
 	///
 	/// Use [`with_connect`](Self::with_connect) to enable dialing remote peers
 	/// (required when `config.connect` is non-empty). That builder does not
 	/// rebuild the origin.
 	///
-	/// Returns the cluster with its [`Driver`]: the origin's lifecycle work, the
-	/// cache governor, and the stats publisher. They run only while the owner polls
-	/// it. Poll it for as long as the cluster serves, whether or not
-	/// [`start`](Self::start) (the mesh half) is ever called;
-	/// [`Relay::run`](crate::Relay::run) does. Dropping it tears the origin down
-	/// and stops publishing stats, which a drain of [`Options::shutdown`] also does once
-	/// every accepted session has left. A stats publisher panic ends the driver like
-	/// its other work. Needs no Tokio runtime.
+	/// Poll the returned [`Driver`] for as long as the cluster serves, even if
+	/// [`start`](Self::start) is never called. It drives the origin and the cache
+	/// governor without needing a Tokio runtime. Dropping it tears the origin down.
 	///
 	/// The origin takes a fresh random Hop ID on every call.
 	///
 	/// Errors if the `peer.quic` receive window does not fit a QUIC varint,
 	/// `config.tier` is not a valid stats tier, a LAN option is set without
-	/// `--cluster-lan`, the stats config is invalid, or, with no
+	/// `--cluster-lan`, the registry cannot reserve the cluster tier, or, with no
 	/// [`Options::cache`], system memory cannot be read or watched for the default
 	/// cache governor.
 	pub fn new(options: Options) -> anyhow::Result<(Self, Driver)> {
@@ -260,9 +223,6 @@ impl Cluster {
 			client,
 			peer,
 			stats,
-			stats_registry,
-			stats_observer,
-			stats_hold,
 			shutdown,
 			#[cfg(feature = "_test")]
 			sim,
@@ -278,7 +238,6 @@ impl Cluster {
 		let cluster_tier = crate::configured_tier(config.tier.clone()).context("invalid --cluster-tier")?;
 		peer.quic.validate()?;
 		config.lan.validate()?;
-		let stats_paths = stats.check(&config)?;
 		let mut work = kio::Tasks::new();
 		let mut origin_config = origin::Config::default();
 		if let Some(max) = config.max_hops {
@@ -302,47 +261,7 @@ impl Cluster {
 		work.push(Child::new("origin driver", async move {
 			moq_net::clock::run(driver).await;
 		}));
-		// Publish through the same origin cluster peers read from.
-		let (stats_producer, publisher) = stats.build(
-			crate::stats::Hooks {
-				registry: stats_registry,
-				observer: stats_observer,
-			},
-			origin.clone(),
-		)?;
-		let stats_producer = Arc::new(stats_producer);
 		let shutdown = shutdown.unwrap_or_else(crate::shutdown::Observer::disabled);
-		if let Some(mut publisher) = publisher {
-			let producer = Arc::downgrade(&stats_producer);
-			let accepted_left = shutdown.clone().accepted_left();
-			let held = stats_hold.map(|release| (publisher.hold(), release));
-			work.push(Child::new("stats publisher", async move {
-				let mut publishing = std::pin::pin!(async move {
-					// Runs from the start even while held: the publisher is what prunes the registry.
-					let mut running = std::pin::pin!(publisher.run());
-					if let Some((hold, release)) = held {
-						tokio::select! {
-							biased;
-							() = &mut running => return,
-							// A dropped sender releases it as well as a send.
-							_ = release => drop(hold),
-						}
-					}
-					running.await;
-				});
-				tokio::select! {
-					biased;
-					() = &mut publishing => return,
-					() = accepted_left => {}
-				}
-				// A neighbour's collector reads these stats over a dialed link, which the
-				// drain holds while anything reads through it.
-				if let Some(producer) = producer.upgrade() {
-					producer.finish();
-				}
-				publishing.await;
-			}));
-		}
 		let kixel = match crate::kixel::Kixel::new(
 			&kixel,
 			origin.node(),
@@ -355,7 +274,6 @@ impl Cluster {
 			}
 			None => None,
 		};
-		let stats = stats_producer.registry().clone();
 		// Reserve the configured billing tier before grants can fill the registry.
 		// Even a late cluster dial must keep its configured attribution.
 		stats
@@ -387,8 +305,6 @@ impl Cluster {
 				refusals,
 				connection_ids: Arc::default(),
 				critical: Default::default(),
-				stats_paths,
-				stats_producer,
 				kixel,
 			}),
 		};
@@ -487,16 +403,9 @@ impl Cluster {
 	/// linked as [`origin::Link::Peer`] when the grant names a cluster peer and
 	/// [`origin::Link::Upstream`] when that peer is upstream.
 	/// Nothing is published beneath the grant's mounts, nor a hidden path beneath its
-	/// hidden exclusions, nor, while this relay publishes stats, at any path it does. Of the stats
-	/// other relays publish, only a link carries any.
+	/// hidden exclusions. Metering exclusions have no effect on these permissions.
 	pub fn publisher(&self, token: &auth::Granted) -> Option<origin::Producer> {
 		let mut origin = self.mounted(token)?;
-		if let Some(stats) = &self.shared.stats_paths {
-			origin = match token.link {
-				Some(_) => origin.exclude_nested_exact(&stats.own).ok()?,
-				None => origin.exclude_nested(&stats.prefix).ok()?,
-			};
-		}
 		for prefix in &token.exclude_hidden {
 			origin = origin.exclude_hidden(token.root.join(prefix).ok()?).ok()?;
 		}

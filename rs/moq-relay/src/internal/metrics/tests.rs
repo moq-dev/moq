@@ -362,14 +362,7 @@ async fn metrics_render_exposition() {
 		],
 	);
 
-	let config = crate::stats::Config {
-		mode: Some(crate::stats::Mode::Aggregate),
-		..Default::default()
-	};
-	assert!(config.check(&Default::default()).unwrap().is_none());
-	let (producer, publisher) = config.build(Default::default(), moq_tokio::origin::spawn()).unwrap();
-	assert!(publisher.is_none());
-	let body = media_exposition(producer.registry().clone()).await;
+	let body = media_exposition(moq_net::stats::Registry::aggregate(Default::default())).await;
 	assert!(!body.contains("region/sjc"));
 	assert_lines(
 		&body,

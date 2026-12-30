@@ -7,7 +7,6 @@ use super::*;
 use crate::{PrefixFrame, PresenceFrame, TotalsFrame};
 
 mod finish;
-mod hold;
 mod path_lifetime;
 mod rollup;
 mod root_views;
@@ -49,6 +48,7 @@ fn node(top: &mut Option<View>) -> &mut NodePublisher {
 /// with that broadcast announced.
 fn new_drain(registry: Registry, origin: origin::Producer, edit: impl FnOnce(&mut Task)) -> Drain {
 	let mut task = Task {
+		_whole: registry.level(Path::empty()),
 		registry,
 		origin,
 		prefix: Path::from_static(".stats"),
@@ -57,10 +57,8 @@ fn new_drain(registry: Registry, origin: origin::Producer, edit: impl FnOnce(&mu
 		linger: DEFAULT_LINGER,
 		interval: Duration::from_secs(1),
 		observer: None,
-		hold: None,
 	};
 	edit(&mut task);
-	hold_whole(&task.registry);
 	let mut drain = Drain::new(task);
 	drain.collect();
 	drain
@@ -148,12 +146,19 @@ fn a_joiner_over_the_ratio_gets_a_snapshot_next_interval() {
 fn an_unusable_config_is_refused() {
 	let (origin, _driver) = origin::Producer::new(origin::Config::default());
 	for micros in [0, 999] {
-		let built = Producer::new(Config::new(origin.clone()).with_interval(Duration::from_micros(micros)));
+		let built =
+			Producer::new(Config::new(origin.clone(), test_registry()).with_interval(Duration::from_micros(micros)));
 		assert!(matches!(built, Err(crate::Error::ShortInterval)));
 	}
-	let built = Producer::new(Config::new(origin).with_prefix(moq_net::Prefix::all()));
+	let built = Producer::new(Config::new(origin.clone(), test_registry()).with_prefix(moq_net::Prefix::all()));
 	assert!(matches!(built, Err(crate::Error::EmptyPrefix)));
-	assert!(!Producer::disabled().registry().is_enabled());
+	for registry in [Registry::disabled(), Registry::aggregate(Default::default())] {
+		let built = Producer::new(Config::new(origin.clone(), registry));
+		assert!(matches!(built, Err(crate::Error::NotFull)));
+	}
+	let registry = Registry::new(moq_net::stats::Config::new().with_exclude(".stats/other".parse().unwrap()));
+	let built = Producer::new(Config::new(origin, registry));
+	assert!(matches!(built, Err(crate::Error::MeteredPrefix)));
 }
 
 /// The advertised path appends a multi-segment node and drops an empty one.
@@ -510,7 +515,7 @@ async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net
 fn test_producer(node: Option<&str>) -> (Producer, origin::Producer) {
 	let origin = produce_origin();
 	let producer = crate::produce::spawned(Producer::new(
-		Config::new(origin.clone()).with_node(node.map(|s| Path::try_from(s.to_string()).unwrap())),
+		Config::new(origin.clone(), test_registry()).with_node(node.map(|s| Path::try_from(s.to_string()).unwrap())),
 	));
 	(producer, origin)
 }
@@ -765,7 +770,7 @@ async fn drains_an_interval_apart_never_share_a_number() {
 /// A producer on `origin` publishing as node `sjc` at depth 0.
 fn node_producer(origin: &origin::Producer) -> Producer {
 	crate::produce::spawned(Producer::new(
-		Config::new(origin.clone()).with_node(Path::from_static("sjc")),
+		Config::new(origin.clone(), test_registry()).with_node(Path::from_static("sjc")),
 	))
 }
 
@@ -815,8 +820,8 @@ async fn a_publisher_run_after_its_producer_dropped_announces_nothing() {
 	let origin = produce_origin();
 	let mut events = origin.consume().with_hidden(true).routes();
 
-	let (stale, publisher) = Producer::new(Config::new(origin.clone()).with_node(Path::from_static("sjc"))).unwrap();
-	hold_whole(stale.registry());
+	let (stale, publisher) =
+		Producer::new(Config::new(origin.clone(), test_registry()).with_node(Path::from_static("sjc"))).unwrap();
 	drop(stale);
 
 	let _newer = node_producer(&origin);
@@ -835,8 +840,8 @@ async fn a_publisher_run_after_its_producer_dropped_announces_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_publisher_finishes_its_tracks() {
 	let origin = produce_origin();
-	let (producer, publisher) = Producer::new(Config::new(origin.clone()).with_node(Path::from_static("sjc"))).unwrap();
-	hold_whole(producer.registry());
+	let (_producer, publisher) =
+		Producer::new(Config::new(origin.clone(), test_registry()).with_node(Path::from_static("sjc"))).unwrap();
 	let task = tokio::spawn(publisher.run());
 	drive_tick().await;
 	let (_, broadcast) = announced(&origin).await;
@@ -858,7 +863,10 @@ async fn short_lived_sub_is_surfaced_alongside_activity_windows() {
 	// entry surfaces because it moved, even though it's net-idle by drain time.
 	let origin = produce_origin();
 	let registry = moq_net::stats::Config::new().with_activity_windows([Tier::default()], 1);
-	let producer = spawned(Producer::new(Config::new(origin.clone()).with_registry(registry)));
+	let producer = spawned(Producer::new(Config::new(
+		origin.clone(),
+		Registry::new(registry.with_exclude(".stats".parse().unwrap())),
+	)));
 	let activity = producer.registry().activity_windows().unwrap();
 	{
 		// Subscribe, read one 123-byte frame, then drop everything within the
@@ -966,7 +974,7 @@ async fn a_path_stays_in_the_frame_while_its_counters_live() {
 fn bucketed_producer(linger: Duration) -> (Producer, origin::Producer) {
 	let origin = produce_origin();
 	let producer = crate::produce::spawned(Producer::new(
-		Config::new(origin.clone())
+		Config::new(origin.clone(), test_registry())
 			.with_node(Path::from_static("sjc"))
 			.with_depth(1)
 			.with_linger(linger),
@@ -979,7 +987,9 @@ fn bucketed_producer(linger: Duration) -> (Producer, origin::Producer) {
 #[tokio::test(start_paused = true)]
 async fn each_root_sees_only_its_own_subtree() {
 	let origin = produce_origin();
-	let producer = crate::produce::spawned(Producer::new(Config::new(origin.clone()).with_linger(Duration::ZERO)));
+	let producer = crate::produce::spawned(Producer::new(
+		Config::new(origin.clone(), test_registry()).with_linger(Duration::ZERO),
+	));
 	let registry = producer.registry();
 	let session = |root: &'static str, label: &'static str| {
 		registry
@@ -1069,7 +1079,7 @@ async fn each_root_sees_only_its_own_subtree() {
 #[tokio::test(start_paused = true)]
 async fn a_label_keeps_an_ended_roots_counts() {
 	let origin = produce_origin();
-	let producer = crate::produce::spawned(Producer::new(Config::new(origin.clone())));
+	let producer = crate::produce::spawned(Producer::new(Config::new(origin.clone(), test_registry())));
 	let session = |root: &'static str| {
 		producer
 			.registry()

@@ -766,7 +766,7 @@ The compressed-catalog lane then fans one Rust hang catalog out to three native 
 readers at once, each pinned to lite-07, lite-06, or moq-transport-22 and reading it as
 `@moq/watch` does. Only the lite-07 reader sees the flag; the other two share the relay's
 inflated copy, so `moq_relay_inflated_bytes_total` must grow by exactly the catalog's
-inflated size. The harness enables the relay's `[stats]` and `[internal]` listener for it.
+inflated size. The harness enables the relay's `[internal]` listener for aggregate counters.
 
 The HLS grid lane has the Rust publisher (moq-mux) and each native JS runtime
 (`@moq/hang`) publish one fixed frame schedule, with GOPs on and off the 2 s grid, a

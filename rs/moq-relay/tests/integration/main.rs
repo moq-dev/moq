@@ -88,6 +88,45 @@ mod wire_stats;
 #[cfg(all(feature = "_test", target_os = "linux", target_env = "gnu"))]
 kio::clock::sim::replayable!();
 
+/// A registry shared by the relay and one external stats publisher.
+fn stats_registry() -> moq_net::stats::Registry {
+	moq_net::stats::Registry::new(moq_net::stats::Config::new().with_exclude(".stats".parse().unwrap()))
+}
+
+/// Run an embedder's publisher alongside its relay. The guard keeps the origin
+/// alive while the final frames are written, even with no dialed links.
+fn run_with_stats(
+	relay: moq_relay::Relay,
+	node: &str,
+	depth: usize,
+	interval: std::time::Duration,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+	let cluster = relay.cluster();
+	let config = moq_stats::produce::Config::new(cluster.origin.clone(), cluster.stats.clone())
+		.with_node(moq_net::Path::new(node).unwrap())
+		.with_depth(depth)
+		.with_interval(interval);
+	let (producer, publisher) = moq_stats::Producer::new(config).unwrap();
+	let left = relay.accepted_left();
+	tokio::spawn(async move {
+		let publish = async move {
+			let mut running = std::pin::pin!(publisher.run());
+			let _guard = tokio::select! {
+				biased;
+				() = &mut running => panic!("publisher stopped before the drain"),
+				guard = left => guard,
+			};
+			producer.finish();
+			running.await;
+		};
+		let mut run = std::pin::pin!(relay.run());
+		tokio::select! {
+			result = &mut run => result,
+			() = publish => run.await,
+		}
+	})
+}
+
 /// Keep small loopback fixtures independent of host memory and cgroup pressure.
 /// Fixed pin sizing also avoids probing system memory at every startup.
 fn relay_config() -> moq_relay::Config {

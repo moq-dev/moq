@@ -34,6 +34,7 @@ impl Driver {
 	/// leading path segments, the way [`crate::Producer::new`] does.
 	pub fn new(registry: Registry, origin: origin::Producer, depth: usize) -> Self {
 		let task = Task {
+			_whole: registry.level(Path::empty()),
 			registry,
 			origin,
 			prefix: Path::from_static(".stats"),
@@ -42,7 +43,6 @@ impl Driver {
 			linger: Duration::from_secs(300),
 			interval: Duration::from_secs(1),
 			observer: None,
-			hold: None,
 		};
 		Self {
 			drain: Drain::new(task),

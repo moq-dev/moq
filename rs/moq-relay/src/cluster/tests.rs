@@ -1,7 +1,7 @@
 use std::{collections::HashMap, task::Poll, time::Duration};
 
 use futures_util::FutureExt as _;
-use moq_net::frame::Frame;
+use moq_net::{Path, frame::Frame, stats::Registry};
 use url::Url;
 
 use super::*;
@@ -40,35 +40,15 @@ async fn scoped_sessions_drain_by_grant() {
 	assert!(peer.deadline().is_some());
 }
 
-#[test]
-fn programmatic_peers_require_named_stats() {
-	for node in [None, Some(""), Some("west")] {
-		let mut options = Options::default();
-		options.stats.mode = Some(crate::stats::Mode::Full);
-		options.stats.node = node.map(str::to_owned);
-		let (cluster, _driver) = Cluster::new(options).unwrap();
-		let cluster = cluster.with_connect(Default::default());
-		let dial = cluster.connect(Peer::new("https://peer.example"));
-		assert_eq!(dial.is_ok(), node == Some("west"), "{node:?}");
-	}
-}
-
 #[tokio::test]
 async fn shutdown_preserves_registration_errors() {
 	let (stop, shutdown) = crate::shutdown::Observer::new(Duration::ZERO);
-	let mut options = Options {
-		shutdown: Some(shutdown),
-		..Default::default()
-	};
 	let (bare, _driver) = Cluster::new(Options {
-		shutdown: options.shutdown.clone(),
+		shutdown: Some(shutdown),
 		..Default::default()
 	})
 	.unwrap();
 	let cluster = bare.clone().with_connect(Default::default());
-	options.stats.mode = Some(crate::stats::Mode::Full);
-	let (stats, _stats_driver) = Cluster::new(options).unwrap();
-	let stats = stats.with_connect(Default::default());
 	let mut client = moq_tokio::client::Config::default();
 	client.connect.bind = Some("127.0.0.1:4443".parse().unwrap());
 	let mut handoff = bare.clone().with_connect(client);
@@ -83,7 +63,6 @@ async fn shutdown_preserves_registration_errors() {
 				"invalid cluster peer URL: invalid IPv6 address",
 			),
 			(&bare, peer.clone(), "dial template"),
-			(&stats, peer.clone(), "--stats-node"),
 			(&handoff, peer.clone(), "handoff.socket"),
 		] {
 			let err = cluster.connect(peer).unwrap_err();
@@ -94,7 +73,6 @@ async fn shutdown_preserves_registration_errors() {
 	stop.start();
 	check();
 	cluster.close().await;
-	stats.close().await;
 	check();
 }
 
@@ -395,19 +373,14 @@ async fn session_handles_apply_grant_hidden_exclusions() {
 		.expect("a hidden path elsewhere");
 }
 
-fn with_stats() -> Options {
-	Options::default().with_stats(crate::stats::Config {
-		mode: Some(crate::stats::Mode::Full),
-		..Default::default()
-	})
-}
-
 #[test]
 fn cluster_tier_is_reserved_before_the_first_dial() {
 	let options = |max_tiers| {
-		let mut options = with_stats();
+		let mut options = Options::default();
 		options.config.tier = Some("peer".into());
-		options.stats_registry.max_tiers = max_tiers;
+		let mut config = moq_net::stats::Config::new();
+		config.max_tiers = max_tiers;
+		options.stats = Registry::new(config);
 		options
 	};
 	assert!(Cluster::new(options(0)).is_err());
@@ -416,257 +389,73 @@ fn cluster_tier_is_reserved_before_the_first_dial() {
 	assert!(cluster.stats.try_tier(cluster.cluster_tier()).is_some());
 }
 
-#[test]
-fn invalid_stats_config_errors() {
-	let options = Options::default().with_stats(crate::stats::Config {
-		mode: Some(crate::stats::Mode::Full),
-		interval: Some(Duration::ZERO.into()),
-		..Default::default()
-	});
-	let err = Cluster::new(options).err().expect("a zero interval is refused");
-	assert!(format!("{err}").contains("stats.interval"), "got: {err}");
-}
-
-#[kio::test]
-async fn stats_end_with_the_driver() {
-	let (cluster, driver) = Cluster::new(with_stats()).unwrap();
-	let _whole = cluster.stats.level(Path::empty());
+/// An all-paths media grant is relative to the tenant root. Even an identical
+/// suffix cannot reach the embedder's sibling stats namespace.
+#[tokio::test]
+async fn media_grant_cannot_publish_in_a_sibling_stats_namespace() {
+	let cluster = Cluster::spawn(Options::default()).unwrap();
+	let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefixes::new());
+	grant.root = Some("cdn/acme".into());
+	let token = auth::Granted::new("/", &grant).unwrap();
+	let publisher = cluster.publisher(&token).unwrap();
+	let _route = publisher.route("stats/node/me", Default::default()).unwrap();
 	let consumer = cluster.origin.consume();
-	let path = Path::from_static(".stats/node");
-	let announced = async {
-		consumer
-			.follow(&path, None)
-			.unwrap()
-			.available()
-			.await
-			.unwrap()
-			.unwrap()
-	};
-	let futures_util::future::Either::Right((broadcast, driver)) =
-		futures_util::future::select(Box::pin(driver.run()), Box::pin(announced)).await
-	else {
-		panic!("the driver stopped before publishing stats");
-	};
-	assert!(!broadcast.is_closed());
-	drop(driver);
-	assert!(broadcast.is_closed(), "dropping the driver stopped the publisher");
-	drop(cluster);
+	consumer.request("cdn/acme/stats/node/me", None).await.unwrap();
+	assert!(consumer.request("stats/node/me", None).await.is_err());
 }
 
-/// A relay serving beside its predecessor drains its registry from the start, so a row that
-/// ended is pruned, and announces the node's stats only once released.
-#[kio::test]
-async fn held_stats_drain_before_they_are_announced() {
-	let (release, hold) = tokio::sync::oneshot::channel();
-	let mut options = with_stats();
-	options.stats_hold = Some(hold);
-	let (cluster, driver) = Cluster::new(options).unwrap();
-	let _whole = cluster.stats.level(Path::empty());
-	let check = async {
-		let ingress = cluster.origin.clone().with_stats(
-			cluster
-				.stats
-				.tier(Tier::default())
-				.session(moq_net::stats::SessionInfo::new(Path::empty())),
-		);
-		drop(ingress.route("room", moq_net::origin::RouteOptions::default()).unwrap());
-		kio::clock::sleep(Duration::from_secs(3)).await;
-		let mut report = moq_net::stats::Report::default();
-		cluster.stats.report(&mut report, kio::clock::now());
-		assert!(report.traffic.is_empty(), "nothing drained the registry while held");
-
-		let path = Path::from_static(".stats/node");
-		let consumer = cluster.origin.consume();
-		let mut node = consumer.follow(&path, None).unwrap();
-		assert!(
-			futures_util::FutureExt::now_or_never(node.available()).is_none(),
-			"announced while held"
-		);
-		release.send(()).unwrap();
-		node.available().await.unwrap().unwrap();
-	};
-	let futures_util::future::Either::Right(_) =
-		futures_util::future::select(Box::pin(driver.run()), Box::pin(check)).await
-	else {
-		panic!("the driver stopped before publishing stats");
-	};
+#[tokio::test]
+async fn metering_exclusions_do_not_restrict_a_client_publish_grant() {
+	let config = moq_net::stats::Config::new().with_exclude(".stats".parse().unwrap());
+	let cluster = Cluster::spawn(Options::default().with_stats(Registry::new(config))).unwrap();
+	let grant = moq_auth::Grant::new(".stats".parse::<moq_auth::Prefix>().unwrap(), moq_auth::Prefixes::new());
+	let token = auth::Granted::new("/", &grant).unwrap();
+	let publisher = cluster.publisher(&token).unwrap();
+	let _route = publisher.route(".stats/node/me", Default::default()).unwrap();
+	cluster.origin.consume().request(".stats/node/me", None).await.unwrap();
+	assert!(publisher.route("media", Default::default()).is_err());
 }
 
-/// A client's grant of everything can neither route nor claim anything beneath the stats prefix,
-/// however deep and wherever the session is rooted. A link carries other nodes' stats and
-/// whatever is beside them, but never this node's.
-#[test]
-fn nobody_publishes_over_this_nodes_stats() {
-	let mut options = with_stats();
-	options.stats.node = Some("me/1".into());
-	let (cluster, _driver) = Cluster::new(options).unwrap();
-	let options = || moq_net::origin::RouteOptions::default();
-	for link in [None, Some(moq_auth::Link::Peer), Some(moq_auth::Link::Upstream)] {
-		for root in ["", "a", "a/b", "a/.stats", "a/.stats/node", ".stats/node/me"] {
-			let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
-			(grant.root, grant.link) = (Some(root.into()), link);
-			let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
-			let publisher = cluster.publisher(lease.granted()).expect("publish grant");
-			let root = Path::new(root).unwrap();
-			for (path, linked, client) in [
-				("a/b/live", true, true),
-				("a/b/.statsish/node/me/1", true, true),
-				(".stats/node/me/1", false, false),
-				("a/.stats/node/me/1", false, false),
-				("a/b/.stats/node/me/1", false, false),
-				("a/b/c/.stats/node/me/1", false, false),
-				(".stats/node/me", true, false),
-				(".stats/node/other", true, false),
-				("a/b/.stats/node/other", true, false),
-				("a/.stats/node/me/12", true, false),
-				("a/b/.stats/fn/run", true, false),
-				("a/b/.stats", true, false),
-			] {
-				let Some(path) = Path::new(path).unwrap().strip_prefix(&root) else {
-					continue;
-				};
-				let expected = if link.is_some() { linked } else { client };
-				assert_eq!(
-					publisher.route(&path, options()).is_ok(),
-					expected,
-					"route {path} beneath {root:?}, link={link:?}"
-				);
-				assert_eq!(
-					publisher.claim(&path, options()).is_ok(),
-					expected,
-					"claim {path} beneath {root:?}, link={link:?}"
-				);
-			}
-		}
-	}
-}
-
-/// What a client may read, it may read the stats of, wherever its grant names it from: only what
-/// is counted there, and nothing beside or above it. Reading them generates no traffic row.
+/// An ancestor view would expose paths shadowed by the mount. Admit the
+/// session before the first drain so any level it opened would be announced.
 #[tokio::test(start_paused = true)]
-async fn a_grant_reads_the_stats_of_what_it_reads() {
-	// The root, a mount in it, what the grant may read, and where that finds the stats of `a/room`.
-	for (root, mount, reads, at) in [
-		("a/room", None, "", ".stats/node/me"),
-		("a", None, "room", "room/.stats/node/me"),
-		("", None, "a/room", "a/room/.stats/node/me"),
-		("", None, "a/room/.stats", "a/room/.stats/node/me"),
-		("pid", Some(("svc", "a/room")), "svc", "svc/.stats/node/me"),
-		("pid", Some(("svc", "a")), "svc/room", "svc/room/.stats/node/me"),
-	] {
-		let mut options = with_stats();
-		options.stats.node = Some("me".into());
-		let read = options.stats_registry.track_excluded_egress(
-			format!("{}/{}", root, at).trim_start_matches('/').parse().unwrap(),
-			Tier::default(),
-		);
-		let cluster = Cluster::spawn(options).expect("cluster");
-		let source = cluster
-			.stats
-			.tier(Tier::default())
-			.session(moq_net::stats::SessionInfo::new(Path::from_static("source")));
-		let ingress = cluster.origin.clone().with_stats(source);
-		let _live = ["a/room/cam", "a/other", "b"].map(|path| ingress.route(path, Default::default()).unwrap());
+async fn a_mount_never_exposes_ancestor_stats() {
+	let config = moq_net::stats::Config::new().with_exclude(".stats".parse().unwrap());
+	let registry = Registry::new(config);
+	let cluster = Cluster::spawn(Options::default().with_stats(registry.clone())).unwrap();
+	let mut grant = moq_auth::Grant::new(moq_auth::Prefixes::new(), moq_auth::Prefix::all());
+	grant.root = Some("acme".into());
+	grant.mounts.insert("dept/secret".into(), "public/welcome".into());
+	let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
+	let request = moq_auth::Request::new("test", moq_auth::Transport::Quic, "/");
+	let admitted = cluster.scope_session(lease, &request).unwrap();
+	let client = cluster
+		.subscriber(admitted.lease.granted())
+		.unwrap()
+		.consume()
+		.with_hidden(true);
+	let _welcome = cluster.origin.route("public/welcome/live", Default::default()).unwrap();
+	client.request("dept/secret/live", None).await.unwrap();
 
-		let mut grant = moq_auth::Grant::new(moq_net::Prefixes::new(), reads.parse::<moq_net::Prefix>().unwrap());
-		grant.root = Some(root.into());
-		grant
-			.mounts
-			.extend(mount.map(|(at, target)| (at.into(), target.into())));
-		let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
-		let request = moq_auth::Request::new("test", moq_auth::Transport::Quic, "/");
-		let admitted = cluster.scope_session(lease, &request).unwrap();
-		let consumer = cluster.subscriber(admitted.lease.granted()).unwrap().consume();
-		let consumer = consumer.with_stats(admitted.stats.clone());
-		let case = format!("{root:?} {mount:?} {reads:?}");
-		let mut follow = consumer.follow(at, None).unwrap();
-		let live = kio::clock::timeout(Duration::from_secs(5), follow.available());
-		let live = live.await.unwrap_or_else(|_| panic!("{case}: no stats"));
-		let mut bucket = moq_stats::Consumer::new(live.unwrap().unwrap())
-			.bucket(Path::empty())
-			.unwrap();
-		let paths = loop {
-			let frame = bucket.next().await.unwrap().unwrap();
-			if let Some(tier) = frame.tiers.get("") {
-				break tier.paths.keys().map(ToString::to_string).collect::<Vec<_>>();
-			}
-		};
-		assert_eq!(paths, ["cam"], "{case}");
-		assert!(read.bytes() > 0, "{case}");
-		for path in [".stats/node/me", "a/.stats/node/me", "b/.stats/node/me"] {
-			if path != at {
-				assert!(consumer.request(path, None).await.is_err(), "{case} reads {path}");
-			}
-		}
-		let mut report = moq_net::stats::Report::default();
-		cluster.stats.report(&mut report, moq_net::clock::Instant::now());
-		assert!(
-			report.traffic.iter().all(|row| !row.path.as_str().contains(".stats")),
-			"{case}: {:?}",
-			report.traffic
-		);
-		// Nothing else is published, not even for the whole node.
-		let mut routes = cluster.origin.consume().with_hidden(true).routes();
-		let views = std::iter::from_fn(|| routes.try_next())
-			.map(|route| route.announce.prefix.to_string())
+	let config = moq_stats::produce::Config::new(cluster.origin.clone(), registry).with_node(Path::from_static("me"));
+	let (producer, mut publisher) = moq_stats::Producer::new(config).unwrap();
+	assert!(publisher.poll_run(&kio::Waiter::noop()).is_pending());
+	let root = cluster.origin.consume().with_hidden(true);
+	root.request(".stats/node/me", None).await.unwrap();
+	let announced = |consumer: &moq_net::origin::Consumer| {
+		let mut routes = consumer.routes();
+		std::iter::from_fn(|| routes.try_next())
+			.map(|event| event.announce.prefix.to_string())
 			.filter(|path| path.contains(".stats"))
-			.collect::<Vec<_>>();
-		let mut expected = vec!["a/room/.stats/node/me".to_string()];
-		if !root.is_empty() && root != "a/room" {
-			expected.push(format!("{root}/.stats/node/me"));
-		}
-		expected.sort();
-		assert_eq!(views, expected, "{case}");
-		drop((bucket, follow, consumer, admitted));
-		kio::clock::sleep(Duration::from_secs(400)).await;
-		let mut routes = cluster.origin.consume().with_hidden(true).routes();
-		assert!(
-			std::iter::from_fn(|| routes.try_next()).all(|route| !route.announce.prefix.as_str().contains(".stats")),
-			"{case}: a view outlived its session"
-		);
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(announced(&root), [".stats/node/me"]);
+	assert!(announced(&client).is_empty());
+	for path in [".stats/node/me", "dept/.stats/node/me"] {
+		assert!(client.request(path, None).await.is_err(), "{path}");
 	}
-}
-
-/// Stats end with the last accepted session of the final drain: an external drain
-/// ahead of it ends nothing, nor does the final one while either still has a session.
-#[tokio::test(start_paused = true)]
-async fn stats_end_once_the_final_drain_has_no_accepted_session() {
-	use futures_util::FutureExt;
-
-	let (trigger, external) = crate::shutdown::Observer::new(Duration::from_secs(600));
-	let (final_trigger, peers) = crate::shutdown::Observer::new(Duration::from_secs(600));
-	let peers = peers.with_external(&external);
-	let options = Options {
-		stats: crate::stats::Config {
-			mode: Some(crate::stats::Mode::Full),
-			node: Some("test".to_string()),
-			..Default::default()
-		},
-		shutdown: Some(peers.clone()),
-		..Default::default()
-	};
-	let cluster = Cluster::spawn(options).expect("cluster");
-	let _whole = cluster.stats.level(Path::empty());
-	let mut follow = cluster.origin.consume().follow(".stats/node/test", None).unwrap();
-	let stats = moq_stats::Consumer::new(follow.available().await.unwrap().expect("announced"));
-	let mut totals = stats.totals().unwrap();
-	let mut ended = async || {
-		// Several intervals, so stats still running have ticked.
-		kio::clock::sleep(Duration::from_secs(5)).await;
-		std::iter::from_fn(|| totals.next().now_or_never()).any(|frame| frame.unwrap().is_none())
-	};
-
-	let _link = peers.serve_link();
-	trigger.start();
-	assert!(!ended().await, "the external drain alone ended the stats");
-	let client = external.serve();
-	let peer = peers.serve();
-	final_trigger.start();
-	assert!(!ended().await);
-	drop(peer);
-	assert!(!ended().await, "a client was still accepted");
-	drop(client);
-	assert!(ended().await, "the stats outlived the accepted sessions");
+	producer.finish();
+	publisher.run().await;
 }
 
 /// Each wait is drawn across the whole range below a ceiling that doubles to the
@@ -1050,58 +839,6 @@ fn peer_spellings_share_one_dial() {
 	}
 }
 
-/// The publish task ends once every clone of its producer drops, so it stops when the
-/// last `moq_stats::Producer` clone drops. The cluster must therefore hold the
-/// producer itself: a relay that keeps serving while silently publishing
-/// nothing is exactly the class of failure this rules out.
-///
-/// Asserts the broadcast is still live AFTER a few publish intervals, not
-/// merely that one appeared: the task publishes once before it can notice its
-/// producer is gone, so a first announcement races through either way and
-/// proves nothing.
-#[tokio::test(start_paused = true)]
-async fn stats_publishing_lasts_with_the_cluster() {
-	let config = crate::stats::Config {
-		mode: Some(crate::stats::Mode::Full),
-		node: Some("test".to_string()),
-		..Default::default()
-	};
-
-	let cluster = Cluster::spawn(Options::default().with_stats(config)).expect("cluster");
-	let _whole = cluster.stats.level(Path::empty());
-
-	let path = moq_net::Path::from_static(".stats/node/test");
-	let consumer = cluster.origin.consume();
-	let broadcast = kio::clock::timeout(
-		std::time::Duration::from_secs(5),
-		consumer.follow(&path, None).unwrap().available(),
-	)
-	.await
-	.expect("stats broadcast announced within 5s")
-	.expect("stats broadcast resolves")
-	.unwrap();
-	assert!(broadcast.info().identity.is_some(), "stats announce under an identity");
-
-	// Several publish intervals (1s each by default) later, the task is still
-	// running and its broadcast still announced: a request refuses a front whose
-	// route retracted.
-	kio::clock::sleep(std::time::Duration::from_millis(2500)).await;
-	let still_live = consumer.request(&path, None).await;
-	assert!(
-		still_live.is_ok(),
-		"stats broadcast unannounced after the producer handle was dropped: \
-		 the publish task stopped while the cluster kept serving"
-	);
-	drop(broadcast);
-}
-
-#[test]
-fn stats_build_without_a_runtime() {
-	let (cluster, driver) = Cluster::new(with_stats()).unwrap();
-	assert!(cluster.stats.is_enabled());
-	drop((cluster, driver));
-}
-
 /// A list naming a peer this relay cannot take as said is refused whole, without its credentials,
 /// from `api.url` and from `cluster.connect` alike.
 #[test]
@@ -1468,8 +1205,7 @@ async fn default_cache_is_governed() {
 	);
 }
 
-/// Cache settings land on the one origin serving and stats share. A handle
-/// cloned at construction stays on that origin.
+/// Cache settings land on the same origin as handles cloned at construction.
 #[tokio::test(start_paused = true)]
 async fn constructed_origin_keeps_cache_and_handles() {
 	let duration = Duration::from_secs(5);
@@ -1480,17 +1216,7 @@ async fn constructed_origin_keeps_cache_and_handles() {
 	let cache = cache.init().expect("cache");
 	let pool = cache.pool.clone();
 
-	let cluster = Cluster::spawn(
-		Options::new(Config::default())
-			.with_cache(cache)
-			.with_stats(crate::stats::Config {
-				mode: Some(crate::stats::Mode::Full),
-				node: Some("test".to_string()),
-				..Default::default()
-			}),
-	)
-	.expect("cluster");
-
+	let cluster = Cluster::spawn(Options::default().with_cache(cache)).expect("cluster");
 	let origin = cluster.origin.clone();
 	assert_eq!(origin.config().pool.expiry(), Some(duration));
 
@@ -1527,22 +1253,11 @@ async fn constructed_origin_keeps_cache_and_handles() {
 	refill.finish().unwrap();
 	assert_eq!(&read.await.unwrap().unwrap().payload[..], b"hello");
 
-	let _whole = cluster.stats.level(Path::empty());
 	let consumer = cluster.origin.consume();
 	kio::clock::timeout(Duration::from_secs(2), consumer.request("cam", None))
 		.await
 		.expect("broadcast resolves")
 		.expect("broadcast present");
-
-	let stats_path = moq_net::Path::from_static(".stats/node/test");
-	kio::clock::timeout(
-		Duration::from_secs(5),
-		consumer.follow(&stats_path, None).unwrap().available(),
-	)
-	.await
-	.expect("stats announced")
-	.expect("stats present")
-	.unwrap();
 }
 
 /// A bare `--cluster-connect` host stops a run, naming the form to write, rather than be dialed

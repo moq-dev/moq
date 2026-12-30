@@ -7,13 +7,12 @@ use crate::web;
 use crate::{
 	Config, Relay,
 	handoff::{Role, Supplied},
-	stats,
 };
 
 /// Assembles a [`Relay`] from its [`Config`] and what only a program can hand it.
 ///
 /// [`Config`] is plain data: every setting in it has a flag or a TOML key. What has neither,
-/// such as a crypto provider, a certificate resolver, or a stats observer, is set here, so
+/// such as a crypto provider, a certificate resolver, or a stats registry, is set here, so
 /// loading a file over the config never loses it. A hook for a listener the config leaves
 /// off is refused by [`load`](Self::load) rather than ignored.
 ///
@@ -36,7 +35,7 @@ pub struct Builder {
 #[derive(Default)]
 pub(crate) struct Hooks {
 	pub cluster_shutdown: Option<crate::shutdown::Observer>,
-	pub stats: stats::Hooks,
+	pub stats: Option<moq_net::stats::Registry>,
 	pub implementation: Option<String>,
 	pub congestion_control: Option<moq_tokio::quic::CongestionControl>,
 	/// How long a cluster dial must stay up to count as healthy.
@@ -137,7 +136,7 @@ impl Builder {
 	/// This performs the side effects of starting up (binding every socket, reading key
 	/// material), so a returned [`Relay`] reports its ephemeral ports and a taken port fails
 	/// here. Nothing runs yet: the cluster's [`Driver`](crate::cluster::Driver), which holds
-	/// the origin's lifecycle work and the cache governor and stats publisher, is only stored,
+	/// the origin's lifecycle work and the cache governor, is only stored,
 	/// and no session is admitted until [`Relay::run`] drives both.
 	pub fn load(self) -> impl Future<Output = anyhow::Result<Relay>> + Send {
 		// Only a pointer reaches the caller: a debug build reserves room in the
@@ -169,23 +168,17 @@ impl Builder {
 		self
 	}
 
-	/// Collect stats as `registry` describes, in full and aggregate modes.
+	/// Collect stats in this shared registry. [`Self::load`] refuses an explicit
+	/// `stats.mode` alongside it. A full registry needs one regular drainer of
+	/// [`Registry::report`](moq_net::stats::Registry::report) to prune retired entries.
+	/// A `moq_stats::Producer` can do this. Scraping `/metrics` alone never prunes.
 	///
-	/// Call [`track_excluded_egress`](moq_net::stats::Config::track_excluded_egress)
-	/// on it first to measure excluded reads. Register `<level>/<prefix>` for each level whose
-	/// stats reads to measure. Each registration excludes
-	/// that subtree from ordinary reports on every tier.
-	///
-	/// `stats.max_tiers` and `stats.max_entries_per_prefix` replace its limits when set. Unused while `stats.mode` is `off`, the
-	/// default without an internal listener.
-	pub fn with_stats_registry(mut self, registry: moq_net::stats::Config) -> Self {
-		self.hooks.stats.registry = registry;
-		self
-	}
-
-	/// Observe each drained stats report synchronously. Requires `stats.mode = "full"`.
-	pub fn with_stats_observer(mut self, observer: moq_stats::produce::Observer) -> Self {
-		self.hooks.stats.observer = Some(observer);
+	/// [`with_exclude`](moq_net::stats::Config::with_exclude) controls metering only.
+	/// When publishing stats on [`Cluster::origin`](crate::cluster::Cluster::origin),
+	/// keep non-relay publish grants off the stats prefix using disjoint namespaces
+	/// or `publish.exclude_hidden: [""]` for a dotted prefix like `.stats`.
+	pub fn with_stats(mut self, registry: moq_net::stats::Registry) -> Self {
+		self.hooks.stats = Some(registry);
 		self
 	}
 

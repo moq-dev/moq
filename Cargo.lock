@@ -4469,7 +4469,6 @@ dependencies = [
  "kio",
  "moq-json",
  "moq-net",
- "moq-stats",
  "serde",
  "serde_json",
  "serde_with",

@@ -15,47 +15,34 @@ use crate::{
 	Epoch, Prefix, TOTALS_TRACK, Totals, Usage, parse_prefix_track, parse_presence_track, prefix_track, presence_track,
 };
 
-/// Settings for a [`Producer`]. Construct with [`Config::new`] and chain
-/// the `with_*` setters (e.g.
-/// `Config::new(origin).with_prefix(".foo".parse()?)`), then hand it
-/// to [`Producer::new`]. For a relay with stats off, use [`Producer::disabled`].
+/// Settings for a [`Producer`]. Share a full [`Registry`] with the sessions it meters.
+/// Give each registry one drainer. [`Registry::report`] prunes retired entries, so
+/// another drainer could take the last counters before this publisher sees them.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
 	/// Origin the stats broadcast is created on.
 	pub origin: origin::Producer,
-	/// Collection settings. The publisher always adds its own prefix exclusions.
+	/// The registry shared with the metered sessions.
+	registry: Registry,
+	/// Publish at `<prefix>/node/<node>` (or `<prefix>/node` without a node).
+	/// The prefix defaults to `.stats` and must be nonempty and excluded from
+	/// metering by the registry. [`with_exclude`](moq_net::stats::Config::with_exclude)
+	/// only affects metering. On a shared origin, keep non-relay publish grants
+	/// off this prefix and restrict reads to trusted subscribers.
 	///
-	/// Before calling [`Producer::new`], keep the handle returned by
-	/// [`track_excluded_egress`](moq_net::stats::Config::track_excluded_egress)
-	/// on this field to measure delivered frame bytes for a prefix and tier.
-	/// A registration covers one level: `<level>/<prefix>` for its views, or
-	/// [`Self::prefix`] for the whole node's.
-	pub registry: moq_net::stats::Config,
-	/// Path each level's stats are published under, beneath the level (default `.stats`),
-	/// never empty. The full advertised path is `<level>/<prefix>/node/<node>` (or
-	/// `<level>/<prefix>/node` when `node` is unset), announced under a fresh
-	/// [`Identity`](moq_net::Identity) each time. The registry excludes it at every depth, so
-	/// serving a stats broadcast doesn't generate more stats.
-	///
-	/// The levels are those the registry holds: each non-empty
-	/// [root](moq_net::stats::SessionInfo::root) a session is scoped to, and whatever
-	/// [`Registry::level`] was called for. A level's view carries the traffic on paths at or
-	/// beneath it, named relative to it, and the sessions scoped to it or beneath it. It is
-	/// announced while the level is held, plus the [`Self::linger`] while someone reads it, and
-	/// a level held again after that is a new broadcast. Its counter tracks are listed all
-	/// along, but each is built on the drain after a reader asks for it and dropped once nobody
-	/// reads it.
-	///
-	/// Nothing holds the empty level by default, so no broadcast covers the whole node. One that
-	/// does gets its view at `<prefix>/node/<node>`, whose counter tracks are always built, and
-	/// which alone carries [`outcomes_track`](crate::outcomes_track).
+	/// The publisher holds the empty [level](Registry::level) for the node-wide
+	/// broadcast. Only that broadcast carries [`outcomes_track`](crate::outcomes_track).
+	/// Any additional levels, including nonempty [roots](moq_net::stats::SessionInfo::root),
+	/// publish at `<level>/<prefix>/node/<node>`. Exclude and protect those paths too.
+	/// Such views use relative paths and build counter tracks on demand.
 	pub prefix: moq_net::Prefix,
 	/// Node suffix that disambiguates broadcasts from different relays sharing a
 	/// cluster origin. Set this on every node in multi-relay deployments. May be
 	/// multi-segment (e.g. `sjc/1`, `sjc/2`) so a region with multiple hosts can
 	/// nest under a shared region key. An empty path is treated as unset.
-	/// Default none.
+	/// During handoff, give overlapping processes distinct names such as `sjc/1`
+	/// and `sjc/2`, so each can finish its own broadcast. Default none.
 	pub node: Option<Path>,
 	/// How long the publish task waits between drains. Default 1s. At least a
 	/// millisecond: group numbers are wall-clock milliseconds, so a track opens at
@@ -99,7 +86,7 @@ pub struct Config {
 impl std::fmt::Debug for Config {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Config")
-			.field("registry", &self.registry)
+			.field("registry", self.registry.config())
 			.field("prefix", &self.prefix)
 			.field("node", &self.node)
 			.field("interval", &self.interval)
@@ -113,10 +100,10 @@ impl std::fmt::Debug for Config {
 impl Config {
 	/// A config publishing on `origin` with default settings: `.stats` prefix, 1s
 	/// interval, and no node suffix.
-	pub fn new(origin: origin::Producer) -> Self {
+	pub fn new(origin: origin::Producer, registry: Registry) -> Self {
 		Self {
 			origin,
-			registry: Default::default(),
+			registry,
 			prefix: ".stats".parse().expect("a constant prefix parses"),
 			node: None,
 			interval: Duration::from_secs(1),
@@ -124,12 +111,6 @@ impl Config {
 			linger: DEFAULT_LINGER,
 			observer: None,
 		}
-	}
-
-	/// Set the collection settings used to build the registry. See [`Self::registry`].
-	pub fn with_registry(mut self, registry: moq_net::stats::Config) -> Self {
-		self.registry = registry;
-		self
 	}
 
 	/// Override the top-level prefix (default `.stats`). [`Producer::new`] refuses an empty one.
@@ -210,19 +191,16 @@ impl Observer {
 /// bucket's viewers returned 46 to 112 seconds after the last one left.
 const DEFAULT_LINGER: Duration = Duration::from_secs(300);
 
-/// Publishes a [`Registry`]'s counters as a stats broadcast per level, or nothing when [`disabled`](Self::disabled). Cheap to clone.
+/// Publishes a [`Registry`]'s counters as MoQ broadcasts. Cheap to clone.
 ///
-/// [`Producer::new`] builds the registry itself (wiring the config's prefix as
-/// excluded at every depth) and returns the [`Publisher`] to run; hand sessions
-/// tier-scoped handles via [`Registry::tier`] on [`Producer::registry`]. The
+/// Run the [`Publisher`] returned by [`Producer::new`] alongside the sessions. The
 /// publisher drains the registry every interval and writes a frame per changed
 /// track, running until [`Producer::finish`] or the last [`Producer`] clone is dropped.
 #[derive(Clone)]
 pub struct Producer {
 	registry: Registry,
-	/// Whether [`Self::finish`] was called. Present only with a publisher, which exits once this
-	/// closes with the last clone.
-	finished: Option<kio::Producer<bool>>,
+	/// Closes when the last clone drops.
+	finished: kio::Producer<bool>,
 }
 
 impl Producer {
@@ -235,7 +213,8 @@ impl Producer {
 	/// Returns [`Error::ShortInterval`](crate::Error::ShortInterval) if `config.interval` is under a
 	/// millisecond, [`Error::EmptyPrefix`](crate::Error::EmptyPrefix) if `config.prefix` is empty
 	/// (stats would then exclude every path), and [`Error::InvalidPrefix`](crate::Error::InvalidPrefix)
-	/// if it is no broadcast path.
+	/// if it is no broadcast path. Also refuses disabled and aggregate registries
+	/// and any registry whose exclusions do not cover the prefix.
 	pub fn new(config: Config) -> crate::Result<(Self, Publisher)> {
 		if config.interval < Duration::from_millis(1) {
 			return Err(crate::Error::ShortInterval);
@@ -259,7 +238,12 @@ impl Producer {
 		let node = node.filter(|p| !p.is_empty());
 
 		let path = Path::new(prefix.as_str()).map_err(crate::Error::InvalidPrefix)?;
-		let registry = Registry::new(registry.with_exclude_nested(prefix));
+		if !registry.is_full() {
+			return Err(crate::Error::NotFull);
+		}
+		if !registry.config().exclude.matches(prefix.as_str()) {
+			return Err(crate::Error::MeteredPrefix);
+		}
 		let finished = kio::Producer::new(false);
 		let task = Task {
 			registry: registry.clone(),
@@ -270,47 +254,25 @@ impl Producer {
 			linger,
 			interval,
 			observer,
-			hold: None,
+			_whole: registry.level(Path::empty()),
 		};
 		let publisher = Publisher(Run::Idle(Box::new(task), finished.consume(), tracing::Span::current()));
-		let producer = Self {
-			registry,
-			finished: Some(finished),
-		};
-		Ok((producer, publisher))
-	}
-
-	/// A producer that publishes nothing, for a relay with stats off: its registry is disabled
-	/// (bumps are dropped) and there is no [`Publisher`] to run.
-	pub fn disabled() -> Self {
-		Self::from_registry(Registry::disabled())
-	}
-
-	/// Wrap an existing registry without starting a publisher. Use [`Registry::aggregate`]
-	/// for node totals or arrange periodic [`Registry::report`] calls for a full registry.
-	pub fn from_registry(registry: Registry) -> Self {
-		Self {
-			registry,
-			finished: None,
-		}
+		Ok((Self { registry, finished }, publisher))
 	}
 
 	/// Publish the final counters at once, without waiting for the interval, then end the
 	/// stats broadcasts, even while clones of this producer live.
 	///
-	/// Does nothing without a [`Publisher`], or once finished. One not yet running announces
+	/// Does nothing once finished. A publisher not yet running announces
 	/// nothing. The registry keeps counting afterwards, but nothing publishes or drains it.
 	pub fn finish(&self) {
-		if let Some(finished) = &self.finished
-			&& let Ok(mut finished) = finished.write()
-		{
+		if let Ok(mut finished) = self.finished.write() {
 			*finished = true;
 		}
 	}
 
 	/// The registry this producer drains. Hand sessions tier-scoped handles via
 	/// [`Registry::tier`]; read node totals back with [`Registry::snapshot`].
-	/// Disabled (all bumps no-op) for a [disabled](Self::disabled) producer.
 	pub fn registry(&self) -> &Registry {
 		&self.registry
 	}
@@ -320,17 +282,9 @@ impl Producer {
 #[must_use = "nothing is published until the publisher runs"]
 pub struct Publisher(Run);
 
-/// Keeps a [`Publisher`]'s broadcasts unannounced until it drops. See [`Publisher::hold`].
-#[cfg(feature = "_relay")]
-#[must_use = "dropping the hold announces the broadcasts"]
-pub struct Hold {
-	/// Closes on drop, which is the release.
-	_held: kio::Producer<()>,
-}
-
 /// Where a [`Publisher`] is in its run.
 enum Run {
-	/// Not polled yet: announces on the first poll, unless held.
+	/// Not polled yet: announces on the first poll.
 	Idle(Box<Task>, kio::Consumer<bool>, tracing::Span),
 	Running(Box<Running>),
 	Done,
@@ -346,21 +300,6 @@ struct Running {
 }
 
 impl Publisher {
-	/// Announce nothing until the returned [`Hold`] drops. Taken before the first poll; a running
-	/// publisher has already announced.
-	///
-	/// The registry is drained from the first poll all the same, so entries that end meanwhile
-	/// are pruned, and the counters announced at the release include them. A producer that
-	/// finishes while held announces nothing.
-	#[cfg(feature = "_relay")]
-	pub fn hold(&mut self) -> Hold {
-		let held = kio::Producer::new(());
-		if let Run::Idle(task, ..) = &mut self.0 {
-			task.hold = Some(held.consume());
-		}
-		Hold { _held: held }
-	}
-
 	/// Publish until [`Producer::finish`] or the last [`Producer`] clone drops.
 	///
 	/// The broadcasts are announced from the first poll on and end when this resolves or
@@ -421,9 +360,6 @@ impl Running {
 			});
 			// Closing without a finish leaves the exit to the next tick.
 			let finished = matches!(finished, Poll::Ready(Ok(())));
-			if !finished {
-				self.drain.poll_release(waiter);
-			}
 			// Scheduled instants are at least an interval apart, even after a late tick,
 			// so each drain gets an interval of its own to open its groups in.
 			let tick = self.ticker.poll_tick(&mut waiter.context());
@@ -462,8 +398,8 @@ struct Task {
 	linger: Duration,
 	interval: Duration,
 	observer: Option<Observer>,
-	/// Every broadcast stays unannounced until this closes. `None` once it has, or if never held.
-	hold: Option<kio::Consumer<()>>,
+	/// Publish the node-wide view until the publisher stops.
+	_whole: moq_net::stats::Level,
 }
 
 /// The publish task's state, kept across drains so a steady-state drain
@@ -529,19 +465,6 @@ impl Drain {
 			tick: 0,
 			base: (now, since_epoch(now)),
 			last: None,
-		}
-	}
-
-	/// Announce every broadcast once the hold releases, each carrying the counters drained
-	/// meanwhile.
-	fn poll_release(&mut self, waiter: &kio::Waiter) {
-		match &self.task.hold {
-			Some(hold) if hold.poll_closed(waiter).is_ready() => self.task.hold = None,
-			_ => return,
-		}
-		for view in self.top.iter_mut().chain(self.views.values_mut()) {
-			// A refused view stays without a broadcast, as one refused at creation does.
-			view.node.take_if(|node| node.announce().is_err());
 		}
 	}
 
@@ -666,10 +589,9 @@ impl Drain {
 	fn publish_at(&mut self, stamp: Stamp) {
 		self.last = Some(stamp);
 		let linger = self.task.linger;
-		let held = self.task.hold.is_some();
 		// Dropping a view's publisher ends its broadcast.
-		self.top.take_if(|view| view.retired(stamp.at, linger, held));
-		self.views.retain(|_, view| !view.retired(stamp.at, linger, held));
+		self.top.take_if(|view| view.retired(stamp.at, linger));
+		self.views.retain(|_, view| !view.retired(stamp.at, linger));
 		// A label's presence track and a prefix's track exist only while
 		// requested. See `serve_requests`.
 		if let Some(view) = &mut self.top
@@ -1010,7 +932,7 @@ struct View {
 }
 
 impl View {
-	/// Announce `level`'s view at `<level>/<prefix>/node/<node>`, or only create it while held.
+	/// Announce `level`'s view at `<level>/<prefix>/node/<node>`.
 	/// The empty level's reads the drain's own report, so it keeps its counter tracks.
 	fn create(task: &Task, level: &Path) -> Self {
 		let whole = level.is_empty();
@@ -1052,8 +974,7 @@ impl View {
 	/// Whether the view ends: its level was released before this drain, the first to find it so
 	/// publishing the last counters, and nobody reads it or `linger` has passed. The linger keeps
 	/// a reader's view across a gap between holds, and an unread one has nobody to keep it for.
-	/// Nobody can read a `held` view yet, so it lingers for whoever does once it is announced.
-	fn retired(&mut self, now: Instant, linger: Duration, held: bool) -> bool {
+	fn retired(&mut self, now: Instant, linger: Duration) -> bool {
 		if self.live {
 			self.empty_since = None;
 			return false;
@@ -1062,8 +983,7 @@ impl View {
 			self.empty_since = Some(now);
 			return false;
 		};
-		(!held && !self.node.as_ref().is_some_and(NodePublisher::wanted))
-			|| now.saturating_duration_since(since) >= linger
+		!self.node.as_ref().is_some_and(NodePublisher::wanted) || now.saturating_duration_since(since) >= linger
 	}
 }
 
@@ -1735,24 +1655,20 @@ fn ancestors(path: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
 }
 
 impl NodePublisher {
-	/// Announce a broadcast at `advertised`, or only create it while `task` is held, with its
+	/// Announce a broadcast at `advertised` with its
 	/// totals track and, at depth 0, the one bucket's track, which are both listed for the
 	/// publisher's life and exist when `serve` says.
 	fn create(task: &Task, advertised: &Path, serve: Serve) -> Option<Self> {
 		// A fresh identity per announcement: a restart is a new broadcast, so no relay
 		// resumes it from groups cached under the old one.
-		let options = match task.hold {
-			Some(_) => origin::RouteOptions::hidden(),
-			None => origin::RouteOptions::default(),
-		};
-		let route = match task.origin.route(advertised, options) {
+		let route = match task.origin.route(advertised, origin::RouteOptions::default()) {
 			Ok(route) => route,
 			Err(err) => {
 				tracing::warn!(advertised = ?advertised.as_str(), ?err, "stats: origin rejected stats broadcast");
 				return None;
 			}
 		};
-		tracing::debug!(advertised = %advertised, held = task.hold.is_some(), "stats: publishing broadcast");
+		tracing::debug!(advertised = %advertised, "stats: publishing broadcast");
 
 		let dynamic = route.broadcast().requests();
 		let name = TOTALS_TRACK;
@@ -1805,13 +1721,6 @@ impl NodePublisher {
 			buckets,
 			retired: HashMap::new(),
 		})
-	}
-
-	/// Make a broadcast created while held visible.
-	fn announce(&self) -> Result<(), moq_net::Error> {
-		self.route
-			.announce()
-			.inspect_err(|err| tracing::warn!(?err, "stats: origin rejected stats broadcast"))
 	}
 
 	/// Whether anyone reads the broadcast: one of its tracks, or its listing, as a reader
@@ -2198,15 +2107,14 @@ fn advertised_path(prefix: &Path, node: Option<&Path>) -> Result<Path, moq_net::
 #[cfg(test)]
 pub(crate) fn spawned(built: crate::Result<(Producer, Publisher)>) -> Producer {
 	let (producer, publisher) = built.expect("a valid test config");
-	hold_whole(producer.registry());
 	tokio::spawn(publisher.run());
 	producer
 }
 
-/// Hold the empty level for `registry`'s life.
+/// A full registry for test publishers using the default prefix.
 #[cfg(test)]
-fn hold_whole(registry: &Registry) {
-	std::mem::forget(registry.level(Path::empty()));
+pub(crate) fn test_registry() -> Registry {
+	Registry::new(moq_net::stats::Config::new().with_exclude(".stats".parse().unwrap()))
 }
 
 #[cfg(test)]

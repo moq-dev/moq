@@ -7,7 +7,7 @@ Simplify `rs/moq-net` stats/origin exclusions, `rs/moq-stats`, and `js/stats` (`
 - Delete per-level `Level` refcounting, `exclude_nested`/`exclude_nested_exact`, `outcomes.json`, `presence.json`, and dead outcome/per-root `SessionInfo` fields (`Endpoint`, `SessionInfo::{endpoint, started, root}`).
 - Keep `Registry` cardinality bounds (`max_entries_per_prefix`) with bounded per-bucket isolation and a global row cap, single-sourced on `Registry` so `moq-stats` and `Registry` never drift out of sync or regress counters.
 
-Non-goals: changing `moq-relay` or `moq_stats::produce::Config::new(origin, registry)` (handled in [relay-drop-stats-publishing.md](/quest/0.23/relay-drop-stats-publishing.md)) or deleting `exclude_nested` from `rattle/` (handled in [rattle-drop-exclude-nested.md](/quest/0.23/rattle-drop-exclude-nested.md)).
+Non-goals: changing `moq-relay` or `moq_stats::produce::Config::new(origin, registry)` (handled in [#15045](https://github.com/moq-dev/moq/pull/15045)) or deleting `exclude_nested` from `rattle/` (handled in [rattle-drop-exclude-nested.md](/quest/0.23/rattle-drop-exclude-nested.md)).
 
 ## Plan
 
@@ -45,10 +45,6 @@ Implementation:
    - Mark the PR title with `!` and document all breaking API removals/changes in `## Impact`.
 
 Public API: breaking in `moq-net`, `moq-stats`, and `@moq/stats` (`0.23`, `phase = "breaking"`): removes `stats::{Level, Outcome, Outcomes, Endpoint}`, `Registry::{level, outcomes}`, `Session::level`, `Report::levels`, `SessionInfo::{endpoint, with_endpoint, started, root, with_root}`, `SessionEntry::root`, `Refusal::{endpoint, with_endpoint}`, `stats::Config::exclude_nested`, `origin::Producer::{exclude_nested, exclude_nested_exact}`, `moq_stats::produce::Config::{depth, with_depth}`, and `moq-stats` / `@moq/stats` `outcomes` and `presence` APIs; adds `stats::Config::{bucket_depth, max_buckets, max_rows}` / setters and an overflow counter. Wire: removes per-level `<level>/.stats/...` broadcasts, `<label>/outcomes.json`, and `<label>/presence.json` tracks; keeps `<prefix>/node/<node>` with `totals.json`, `<bucket>/bucket.<epoch>.json`, and `<path>/prefix.json`.
-
-## Required
-
-- [Remove stats broadcast publishing from moq-relay and demo/web](/quest/0.23/relay-drop-stats-publishing.md) - removes `moq-relay`'s uses of `Session::level`, `exclude_nested`/`exclude_nested_exact`, `SessionInfo::root`, and `refusals::endpoint`
 
 ## Related
 

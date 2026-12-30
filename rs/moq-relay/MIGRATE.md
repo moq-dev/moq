@@ -23,18 +23,26 @@ other failures. Invalid peers and static configuration errors still surface
 during shutdown. Treat `Failed(String)` as diagnostic text only, since it
 also covers transient socket errors.
 
-### Stats are scoped per authorization level and bounded by prefix ([#14789](https://github.com/moq-dev/moq/pull/14789))
+### Stats publishing moves to embedders
 
-`stats.roots`, `--stats-roots`, and `MOQ_STATS_ROOTS` are removed. Full stats are published for
-each authorization level, and a root-scoped session reads that level's stats under
-`<level>/<prefix>/node/<node>` when `stats.node` is set, or `<level>/<prefix>/node` when it is
-unset.
+Keep only `stats.mode` (`--stats-mode`, `MOQ_STATS_MODE`). Choose `aggregate` for
+`/metrics` (the default with `internal.listen`) or `off` (the default without it).
+Remove `enabled`, `roots`, `prefix`, `node`, `interval`, `depth`, `linger`, `max_tiers`,
+`max_entries_per_prefix` and their flags and environment variables. Aggregate
+metrics now include `.stats`. The auth request and `/sessions` use `cluster.node`
+or `""` for `node`.
 
-Set `stats.max_entries_per_prefix`, `--stats-max-entries-per-prefix`, or
-`MOQ_STATS_MAX_ENTRIES_PER_PREFIX` to control how many paths are counted apart directly beneath a
-prefix. It defaults to 256. Additional paths roll up to their prefix's own entry. A level also
-rolls up once it reaches 33 times this limit, even when an individual prefix still has room, while
-totals stay exact.
+Before mixing 0.22 and 0.23 relays, isolate stats namespaces in grants.
+Clients can publish beneath `.stats` if their grants allow it, including on
+paths used by 0.22 publishers. Keep media and stats disjoint or exclude
+hidden paths from client publish grants with `publish.exclude_hidden = [""]`.
+
+Use `Builder::with_stats(registry)` or `cluster::Options::with_stats(registry)`
+instead of `Mode::Full` and the registry, observer and hold hooks. Leave the
+mode unset. Configure tier and path limits on `moq_net::stats::Config`. Read
+`relay.cluster().stats` instead of `relay.stats()`. Give a full registry a single
+regular drainer, such as an [external publisher](https://doc.moq.dev/concept/stats#relay-broadcasts).
+Finish that publisher while holding the guard from `Relay::accepted_left()`.
 
 ### Linux relay workers default to `auto` ([#13744](https://github.com/moq-dev/moq/issues/13744))
 
@@ -65,7 +73,7 @@ Flags and TOML keys work as before.
 
 Set each variable to exactly `true` or `false`, as `MOQ_QUIC_GSO` already required.
 Anything else, such as `1`, `0`, `yes`, `off`, or an empty value, now stops startup. Before, `0`, `no`, `off`, and empty meant off, and any other word meant on.
-This applies to `MOQ_CLUSTER_LAN`, `MOQ_CLUSTER_STANDBY`, `MOQ_HANDOFF_SUPERVISE`, `MOQ_KIXEL`, `MOQ_RUNTIME_IO_URING`, `MOQ_RUNTIME_PIN`, `MOQ_STATS_ENABLED`, and `MOQ_WEB_WS`.
+This applies to `MOQ_CLUSTER_LAN`, `MOQ_CLUSTER_STANDBY`, `MOQ_HANDOFF_SUPERVISE`, `MOQ_KIXEL`, `MOQ_RUNTIME_IO_URING`, `MOQ_RUNTIME_PIN`, and `MOQ_WEB_WS`.
 
 In Rust, these are `None` until set, so a default can be told from a choice: wrap what you assign in `Some`.
 
@@ -74,7 +82,7 @@ In Rust, these are `None` until set, so a default can be told from a choice: wra
 | `web.ws` | `web::Config::resolved_ws()` (unset is on) |
 | `runtime.io_uring` | `runtime::Config::io_uring()` |
 | `cluster.lan.enabled` | `cluster::LanConfig::enabled()` |
-| `runtime.pin`, `stats.enabled`, `cluster.standby`, `handoff.supervise` | `unwrap_or_default()` |
+| `runtime.pin`, `cluster.standby`, `handoff.supervise` | `unwrap_or_default()` |
 
 ### `Config::listen` is `listen::Config` ([#14741](https://github.com/moq-dev/moq/pull/14741))
 

@@ -4,10 +4,10 @@
 
 # @moq/stats
 
-Read the traffic stats a [Media over QUIC](https://moq.dev/) relay publishes, the JavaScript counterpart of the Rust [`moq-stats`](https://docs.rs/moq-stats) consumer.
+Read traffic stats published by a [Media over QUIC](https://moq.dev/) embedder, the JavaScript counterpart of the Rust [`moq-stats`](https://docs.rs/moq-stats) consumer.
 See [the stats format](https://doc.moq.dev/concept/stats) for what each track and counter means.
 
-It is a private workspace package, not published to npm: the demo reads relay stats through it.
+This private workspace package reads broadcasts from `moq-stats`. Standalone relays expose aggregate metrics over HTTP.
 
 ```ts
 import type { Broadcast, Origin } from "@moq/net";
@@ -24,7 +24,7 @@ async function nodes(origin: Origin.Reader) {
 
 // `broadcast` is one node's stats broadcast, such as `origin.follow(path).active`'s value.
 async function traffic(broadcast: Broadcast.Consumer) {
-	// The whole node's bucket at the relay's default depth, followed across counter runs.
+	// The whole node's bucket at the producer's default depth, followed across counter runs.
 	const bucket = new Stats.Consumer(broadcast).bucket("");
 	for (let update = await bucket.next(); update; update = await bucket.next()) {
 		if (update.kind === "frame") console.log(update.frame.epoch, update.frame.tiers[""]?.paths);

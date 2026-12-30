@@ -27,7 +27,7 @@ async fn clustered(net: &Net, name: &str, peers: &[(&str, u64)]) -> cluster::Clu
 	let mut connect = moq_tokio::connect::Config::default();
 	connect.version = vec!["moq-lite-07".parse().unwrap()];
 	let mut options = net.options(name, &[]);
-	options.stats.mode = Some(moq_relay::stats::Mode::Aggregate);
+	options.stats = moq_net::stats::Registry::aggregate(Default::default());
 	options.config.connect = (peers.iter())
 		.map(|(peer, cost)| cluster::Peer::new(format!("{}?cost={cost}", net.url(peer))))
 		.collect();

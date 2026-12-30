@@ -38,16 +38,23 @@ struct Running {
 }
 
 async fn start(config: Config) -> Running {
+	launch(Relay::builder(config), None).await
+}
+
+async fn launch(builder: moq_relay::Builder, publish_depth: Option<usize>) -> Running {
 	let _ = rind_rustls::default_provider().install_default();
-	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
-	let stats = relay.stats().registry().clone();
+	let relay = builder.load().await.expect("load relay").with_signals(false);
+	let stats = relay.cluster().stats.clone();
 	let origin = relay.cluster().origin.consume();
 	let quic = relay.quic_addr().expect("quic listener bound");
 	let http = relay.web_addrs().http.expect("http listener bound");
 	let internal = relay.internal().addr().expect("internal listener bound");
 	let trigger = relay.shutdown_trigger().clone();
 	let ready = relay.ready();
-	let running = tokio::spawn(relay.run());
+	let running = match publish_depth {
+		Some(depth) => crate::run_with_stats(relay, "test", depth, Duration::from_millis(50)),
+		None => tokio::spawn(relay.run()),
+	};
 	ready.wait().await.expect("relay ready");
 	Running {
 		stats,
@@ -146,11 +153,7 @@ async fn membership_and_peer_closes_are_counted_separately() {
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), false);
 	config.auth.public = vec![moq_auth::Prefix::all()];
-	config.stats.mode = Some(moq_relay::stats::Mode::Full);
-	config.stats.node = Some("test".into());
-	config.stats.interval = Some(Duration::from_millis(50).into());
-	let relay = start(config).await;
-	let _whole = relay.stats.level(moq_net::Path::empty());
+	let relay = launch(Relay::builder(config).with_stats(crate::stats_registry()), Some(0)).await;
 	let broadcast = relay
 		.origin
 		.follow(".stats/node/test", None)
@@ -310,13 +313,7 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), false);
 	config.auth.public = vec!["anon".parse().unwrap()];
-	config.stats.mode = Some(moq_relay::stats::Mode::Full);
-	config.stats.depth = 1;
-	config.stats.node = Some("test".into());
-	// Totals publish on this interval, which each wait below would otherwise sit out.
-	config.stats.interval = Some(Duration::from_millis(50).into());
-	let relay = start(config).await;
-	let _whole = relay.stats.level(moq_net::Path::empty());
+	let relay = launch(Relay::builder(config).with_stats(crate::stats_registry()), Some(1)).await;
 	assert_refused(format!("https://{}/rooms", relay.quic).parse().unwrap(), false).await;
 	assert_eq!(
 		relay.refused("refused").await,
@@ -358,6 +355,17 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 		1,
 		"embedder stats and metrics share the counter"
 	);
+	let _session = relay
+		.stats
+		.tier(Tier::new(moq_net::Path::from_static("gateway")))
+		.session(moq_net::stats::SessionInfo::new(moq_net::Path::empty()));
+	let metrics = reqwest::get(&relay.metrics).await.unwrap().text().await.unwrap();
+	assert!(
+		metrics
+			.lines()
+			.any(|row| row == r#"moq_relay_sessions_opened_total{tier="gateway"} 1"#),
+		"{metrics}"
+	);
 	kio::clock::timeout(TIMEOUT, async {
 		loop {
 			let frame = totals.next().await.unwrap().unwrap();
@@ -394,8 +402,11 @@ async fn explicit_auth_server_refusal_counts_once() {
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), false);
 	config.auth.url = Some(url.parse().unwrap());
-	config.stats.mode = Some(moq_relay::stats::Mode::Full);
-	let relay = start(config).await;
+	let relay = launch(
+		Relay::builder(config).with_stats(moq_net::stats::Registry::new(Default::default())),
+		None,
+	)
+	.await;
 	assert_refused(format!("https://{}/room", relay.quic).parse().unwrap(), false).await;
 	assert_eq!(relay.refused("refused").await, 1);
 	assert_eq!(relay.stats.snapshot().sessions()[0].1.sessions_refused.refused, 1);
@@ -531,8 +542,11 @@ async fn a_session_limit_is_refused_as_too_many_requests() {
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), true);
 	config.auth.url = Some(auth_url);
-	config.stats.mode = Some(moq_relay::stats::Mode::Full);
-	let relay = start(config).await;
+	let relay = launch(
+		Relay::builder(config).with_stats(moq_net::stats::Registry::new(Default::default())),
+		None,
+	)
+	.await;
 	let dial = async |url: String| {
 		let client = client().with_subscriber(moq_tokio::origin::spawn());
 		let connecting = client.with_reconnect(false).connect(url.parse::<url::Url>().unwrap());
@@ -669,11 +683,12 @@ async fn expired_verified_tokens_count_under_the_token_root_and_admitted_auth_ti
 		let dir = tempfile::tempdir().unwrap();
 		let mut config = config(dir.path(), false);
 		config.auth.url = Some(auth_url.parse().unwrap());
-		config.stats.mode = Some(moq_relay::stats::Mode::Full);
-		// Only the first tick should fire. The next report would prune the
-		// closed session before we can inspect its label and tier below.
-		config.stats.interval = Some(Duration::from_secs(3600).into());
-		let relay = start(config).await;
+		// Drain the registry ourselves below, preserving the closed session.
+		let relay = launch(
+			Relay::builder(config).with_stats(moq_net::stats::Registry::new(Default::default())),
+			None,
+		)
+		.await;
 		if let Some(tier) = tier {
 			relay
 				.stats

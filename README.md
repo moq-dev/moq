@@ -305,7 +305,7 @@ Run the full local demo (relay, test stream, and web UI) from a checkout with [N
 nix develop -c just
 ```
 
-It opens the watch, publish, and stats pages in your browser (or visit <http://localhost:5173/watch.html>). No Nix? See the [quick start guide](https://doc.moq.dev/setup/).
+It opens the watch and publish pages in your browser (or visit <http://localhost:5173/watch.html>). No Nix? See the [quick start guide](https://doc.moq.dev/setup/).
 
 Run other commands inside `nix develop` so tool versions match CI:
 

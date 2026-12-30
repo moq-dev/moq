@@ -36,7 +36,7 @@ async fn clean_drain_logs_once_across_multiple_observers() {
 	trigger.start();
 
 	let ((), tally_a, tally_b, ()) = tokio::join!(
-		super::drain(trigger, shutdown, None),
+		super::drain(trigger, shutdown, None, kio::Producer::new(())),
 		first.drained(),
 		second.drained(),
 		async move {
@@ -79,7 +79,7 @@ async fn forced_drain_logs_once_across_multiple_observers() {
 	trigger.start();
 
 	let ((), tally_a, tally_b, ()) = tokio::join!(
-		super::drain(trigger, shutdown, None),
+		super::drain(trigger, shutdown, None, kio::Producer::new(())),
 		first.drained(),
 		second.drained(),
 		async move {
@@ -131,7 +131,7 @@ async fn two_phase_drain_logs_each_phase_once() {
 	trigger.start();
 
 	let ((), ext_tally, cluster_tally, ()) = tokio::join!(
-		super::drain(trigger, shutdown, None),
+		super::drain(trigger, shutdown, None, kio::Producer::new(())),
 		ext_obs.drained(),
 		cluster_obs.drained(),
 		async move {
@@ -187,7 +187,6 @@ async fn taking_the_sockets_does_not_drain_before_streams_stop() {
 	let events = Events {
 		cluster,
 		handed,
-		alone: None,
 		drain: drain.clone(),
 		left: None,
 		window: shutdown.drain_timeout,
@@ -210,5 +209,73 @@ async fn taking_the_sockets_does_not_drain_before_streams_stop() {
 			retiring.await;
 			assert!(shutdown.deadline().is_some());
 		} => {}
+	}
+}
+
+/// With no dialed link, only the guard can keep the origin alive during the
+/// final write. It must protect even an unpolled reservation, up to the deadline.
+#[tokio::test(start_paused = true)]
+async fn final_writes_hold_the_origin_until_release_or_deadline() {
+	use futures_util::FutureExt as _;
+	use moq_net::{Path, stats};
+	for release in [true, false] {
+		let mut config = crate::Config::default();
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		let window = Duration::from_secs(10);
+		config.drain_timeout = Some(window.into());
+		let registry = stats::Registry::new(stats::Config::new().with_exclude(".stats".parse().unwrap()));
+		let mut relay = crate::Relay::builder(config)
+			.with_stats(registry.clone())
+			.load()
+			.await
+			.unwrap()
+			.with_signals(false);
+		let _admissions = relay.admissions().unwrap();
+		let origin = relay.cluster().origin.clone();
+		let config = moq_stats::produce::Config::new(origin.clone(), registry.clone());
+		let (producer, publisher) = moq_stats::Producer::new(config).unwrap();
+		let ready = relay.ready();
+		let left = relay.accepted_left();
+		let trigger = relay.shutdown_trigger().clone();
+		let shutdown = relay.shutdown().clone();
+		let mut run = tokio::spawn(relay.run());
+		ready.wait().await.unwrap();
+		let publishing = tokio::spawn(publisher.run());
+		let broadcast = origin
+			.consume()
+			.follow(".stats/node", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		let mut totals = moq_stats::Consumer::new(broadcast).totals().unwrap();
+		totals.next().await.unwrap().unwrap();
+		let session = registry
+			.tier(stats::Tier::default())
+			.session(stats::SessionInfo::new(Path::empty()));
+		drop(session);
+		let started = kio::clock::now();
+		trigger.start();
+		shutdown.drained().await;
+		assert!((&mut run).now_or_never().is_none());
+		let guard = left.await;
+		assert!((&mut run).now_or_never().is_none());
+		if release {
+			producer.finish();
+			publishing.await.unwrap();
+			let last = totals.next().await.unwrap().unwrap();
+			assert_eq!(last[""].sessions.sessions_ended, 1);
+			assert!(totals.next().await.unwrap().is_none());
+			drop(guard);
+			run.await.unwrap().unwrap();
+			assert!(started.elapsed() < window);
+		} else {
+			run.await.unwrap().unwrap();
+			assert_eq!(started.elapsed(), window);
+			producer.finish();
+			publishing.await.unwrap();
+			drop(guard);
+		}
 	}
 }

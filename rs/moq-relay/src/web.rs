@@ -1180,11 +1180,7 @@ async fn admit_http(
 	let stats = token
 		.stats(&state.cluster.stats)
 		.inspect_err(|err| state.cluster.shared.refusals.record_auth(err, &request))?
-		.request(
-			moq_net::stats::SessionInfo::new(&token.label)
-				.with_root(token.root.clone())
-				.with_publisher(token.publisher.clone()),
-		);
+		.request(moq_net::stats::SessionInfo::new(&token.label).with_publisher(token.publisher.clone()));
 	let origin = origin.consume().with_stats(stats.clone());
 	Ok((lease.with_stats(stats), origin))
 }
@@ -1729,8 +1725,9 @@ mod tests {
 	async fn http_reads_refuse_unaccountable_tiers() {
 		let (auth, mut admissions) = auth::Auth::embedded("test");
 		let mut options = crate::cluster::Options::default();
-		options.stats.mode = Some(crate::stats::Mode::Full);
-		options.stats_registry.max_tiers = 0;
+		let mut stats = moq_net::stats::Config::new();
+		stats.max_tiers = 0;
+		options.stats = moq_net::stats::Registry::new(stats);
 		let cluster = crate::cluster::Cluster::spawn(options).unwrap();
 		let web = Builder::new(auth, cluster, certificates(), Config::default()).build();
 		let (response, ()) = tokio::join!(read(&web, "/announced/room"), async {

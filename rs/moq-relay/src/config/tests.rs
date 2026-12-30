@@ -86,8 +86,7 @@ public_publish = "uploads"
 ws = false
 https = { cert = ["a.pem", "b.pem"], key = ["a.key", "b.key"] }
 [stats]
-mode = "full"
-prefix = ".custom"
+mode = "off"
 [cache]
 duration = "30s"
 [internal]
@@ -279,6 +278,9 @@ const REFUSED: &[(&str, &[&str], &[&str])] = &[
 	("", &["--tls-cert=cert.pem"], &["--tls-cert"]),
 	("", &["--client-tls-root=ca.pem"], &["--client-tls-root"]),
 	("", &["--stats-enabled"], &["--stats-enabled"]),
+	("", &["--stats-mode=full"], &["full"]),
+	("", &["--stats-node=test"], &["--stats-node"]),
+	("[stats]\nprefix = '.stats'", &[], &["unknown field `prefix`"]),
 	("[stats]\nenabled = true", &[], &["unknown field `enabled`"]),
 	("[server]\nbind = '[::]:443'", &[], &["unknown field `server`"]),
 	(
@@ -657,35 +659,6 @@ fn cross_section_settings_are_refused() {
 		"runtime.io_uring",
 	);
 
-	// Any way of joining a cluster makes the stats node required.
-	for cluster in [
-		"[cluster]\nnode = \"https://a.example\"\n",
-		"[cluster]\nconnect = [\"https://b.example\"]\n",
-		"[cluster.api]\nurl = \"https://api.example/peers\"\n",
-	] {
-		resolve(&format!("[stats]\nmode = 'aggregate'\n{cluster}"));
-		refuse(&format!("[stats]\nmode = 'full'\n{cluster}"), "--stats-node");
-		resolve(&format!("[stats]\nmode = 'full'\nnode = \"a\"\n{cluster}"));
-		refuse(
-			&format!("[stats]\nmode = 'full'\nnode = \"\"\n{cluster}"),
-			"--stats-node",
-		);
-		// A malformed node was set, so the error names it rather than the missing flag.
-		refuse(
-			&format!("[stats]\nmode = 'full'\nnode = \"a//b\"\n{cluster}"),
-			"invalid stats.node",
-		);
-		resolve(cluster);
-	}
-	resolve("[stats]\nmode = 'full'\n");
-	refuse("[stats]\nmode = 'full'\nprefix = \".stats*\"\n", "invalid stats.prefix");
-	for mode in ["off", "aggregate", "full"] {
-		refuse(
-			&format!("[stats]\nmode = \"{mode}\"\nmax_tiers = 0\n"),
-			"stats.max_tiers must be at least 1",
-		);
-	}
-
 	// A setting only a dialed peer or API reads is refused with none to read it.
 	refuse(
 		"[cluster.api]\nroot = [\"api.pem\"]\n",
@@ -730,15 +703,6 @@ fn cross_section_settings_are_refused() {
 	] {
 		resolve(&format!("[cluster]\ntoken = \"cluster.jwt\"\n{peers}"));
 	}
-
-	// Embedders build a cluster without resolving, so it refuses the same.
-	let cluster: cluster::Config = toml::from_str("node = \"https://a.example\"\n").expect("parse");
-	let stats: crate::stats::Config = toml::from_str("mode = 'full'\n").expect("parse");
-	let err = cluster::Cluster::new(cluster::Options::new(cluster).with_stats(stats))
-		.err()
-		.expect("an unnamed clustered stats node must be refused")
-		.to_string();
-	assert!(err.contains("--stats-node"), "{err}");
 
 	// Cluster dials leave from the QUIC listener, so a dial bind beside one is refused.
 	for peers in [
@@ -939,23 +903,6 @@ fn repository_configs_load() {
 	}
 }
 
-/// Stats enabled from the CLI alone build at the producer's default interval:
-/// the parser fills a field it skips with its type's zero, not `Default`.
-#[tokio::test]
-async fn cli_stats_build_without_an_interval() {
-	if !clean().isolate() {
-		return;
-	}
-
-	let args = [
-		std::ffi::OsString::from("moq-relay"),
-		std::ffi::OsString::from("--stats-mode=full"),
-	];
-	let config = Config::parse(args).expect("config load");
-	assert_eq!(config.stats.mode, Some(crate::stats::Mode::Full));
-	let _ = cluster::Cluster::new(cluster::Options::default().with_stats(config.stats)).expect("stats build");
-}
-
 /// An embedder can flatten the relay's whole flag surface into its own CLI.
 ///
 /// This is the reason [`Config`] derives `Args` rather than `Cli`: a `Cli`
@@ -1134,97 +1081,4 @@ fn a_custom_controller_in_the_config_refuses_a_file() {
 	let env = usage_rs::config::EnvLayer::from_process();
 	let err = config.merge_into(&cli, &env, Some(file)).unwrap_err().to_string();
 	assert!(err.contains("Builder::with_congestion_control"), "{err}");
-}
-
-/// The tier limit follows CLI > file > the embedder's registry > 64, and every tier up to it
-/// is admitted.
-#[test]
-fn stats_max_tiers_sets_the_registry_limit() {
-	use moq_net::{Path, stats::Tier};
-	if !clean().isolate() {
-		return;
-	}
-	// The number of tiers a cluster built from `config` admits, trying up to 200.
-	let admitted_by = |config: Config, registry| {
-		let mut options = cluster::Options::default().with_stats(config.stats);
-		options.stats_registry = registry;
-		let (cluster, _driver) = cluster::Cluster::new(options).unwrap();
-		(0..200)
-			.filter(|i| {
-				let tier = Tier::new(Path::new(&format!("tier-{i}")).unwrap());
-				cluster.stats.try_tier(tier).is_some()
-			})
-			.count()
-	};
-	let admitted = |config| admitted_by(config, Default::default());
-	let full = "[stats]\nmode = \"full\"\n";
-	let file = "[stats]\nmode = \"full\"\nmax_tiers = 100\n";
-	assert_eq!(admitted(load(full, &[]).unwrap()), 64);
-	assert_eq!(admitted(load(file, &[]).unwrap()), 100);
-	assert_eq!(admitted(load(file, &["--stats-max-tiers", "80"]).unwrap()), 80);
-
-	let mut embedded = load(full, &[]).unwrap();
-	let mut registry = moq_net::stats::Config::default();
-	registry.max_tiers = 7;
-	assert_eq!(admitted_by(embedded.clone(), registry.clone()), 7);
-	embedded.stats.max_tiers = Some(9);
-	assert_eq!(admitted_by(embedded, registry), 9);
-
-	for invalid in ["-1", "many", "99999999999999999999"] {
-		assert!(
-			load(full, &[&format!("--stats-max-tiers={invalid}")]).is_err(),
-			"{invalid}"
-		);
-	}
-	assert!(load("[stats]\nmax_tiers = -1\n", &[]).is_err());
-}
-
-#[test]
-fn stats_observer_requires_full_mode() {
-	for mode in [crate::stats::Mode::Off, crate::stats::Mode::Aggregate] {
-		let mut config = Config::default();
-		config.stats.mode = Some(mode);
-		let mut options = cluster::Options::default().with_stats(config.stats.clone());
-		let observer = moq_stats::produce::Observer::new(|_| {});
-		options.stats_observer = Some(observer.clone());
-		let resolved = Builder::from(config).with_stats_observer(observer).resolve();
-		for error in [resolved.err(), cluster::Cluster::new(options).err()] {
-			let error = error.expect("unsupported mode").to_string();
-			assert!(error.contains("stats observer requires stats.mode=full"), "{error}");
-		}
-	}
-}
-
-/// The entry cap follows CLI > file > the embedder's registry > 256, and reaches the registry.
-#[tokio::test(start_paused = true)]
-async fn stats_max_entries_per_prefix_sets_the_registry_limit() {
-	if !clean().isolate() {
-		return;
-	}
-	// The rows a cluster built from `config` counts 300 broadcasts in one room on.
-	let rows = |config: Config, registry| {
-		let mut options = cluster::Options::default().with_stats(config.stats);
-		options.stats_registry = registry;
-		let (cluster, _driver) = cluster::Cluster::new(options).unwrap();
-		let session = cluster
-			.stats
-			.tier(Default::default())
-			.session(moq_net::stats::SessionInfo::new(moq_net::Path::empty()));
-		let origin = cluster.origin.clone().with_stats(session);
-		let _routes: Vec<_> = (0..300)
-			.map(|i| origin.route(format!("room/{i}"), Default::default()).unwrap())
-			.collect();
-		let mut report = moq_net::stats::Report::default();
-		cluster.stats.report(&mut report, kio::clock::now());
-		// Beside the room's own, which counts the rest.
-		report.traffic.len() - 1
-	};
-	let full = "[stats]\nmode = \"full\"\n";
-	let file = "[stats]\nmode = \"full\"\nmax_entries_per_prefix = 100\n";
-	assert_eq!(rows(load(full, &[]).unwrap(), Default::default()), 256);
-	assert_eq!(rows(load(file, &[]).unwrap(), Default::default()), 100);
-	let flag = load(file, &["--stats-max-entries-per-prefix=0"]).unwrap();
-	assert_eq!(rows(flag, Default::default()), 0);
-	let registry = moq_net::stats::Config::default().with_max_entries_per_prefix(7);
-	assert_eq!(rows(load(full, &[]).unwrap(), registry), 7);
 }

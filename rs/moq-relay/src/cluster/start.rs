@@ -15,8 +15,8 @@ use super::{
 };
 use crate::critical::Child;
 
-/// The work a [`Cluster`] needs to serve: its origin's lifecycle driver, cache
-/// governor, and stats publisher. Returned by [`Cluster::new`].
+/// The work a [`Cluster`] needs to serve: its origin's lifecycle driver and cache
+/// governor. Returned by [`Cluster::new`].
 ///
 /// Nothing runs on its own: poll it, or await [`run`](Self::run), for as long as the
 /// cluster serves. Dropping it tears the origin down, failing every later mutation.
@@ -82,8 +82,7 @@ impl Started {
 
 	/// Run the cluster's dials and peer sources on this task until they stop, or
 	/// until one of them or a task the relay cannot serve without (its
-	/// certificate reload) panics. The origin, cache governor, and
-	/// stats publisher are the [`Driver`]'s work.
+	/// certificate reload) panics. The origin and cache governor are the [`Driver`]'s work.
 	///
 	/// Standalone, this only waits for such a panic. Returning, a failure
 	/// included, closes every dial as [`Cluster::close`] does. A cancelled `run`

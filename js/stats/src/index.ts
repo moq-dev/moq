@@ -1,5 +1,5 @@
 /**
- * Read the traffic stats a MoQ relay publishes, the JavaScript counterpart of the Rust `moq-stats`
+ * Read traffic stats published by a MoQ embedder, the JavaScript counterpart of the Rust `moq-stats`
  * consumer.
  *
  * {@link Nodes} discovers each relay node's stats broadcast under a prefix (`.stats` by default);

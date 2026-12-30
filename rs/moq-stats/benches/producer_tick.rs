@@ -51,8 +51,6 @@ struct Relay {
 	_publishers: Vec<origin::Route>,
 	_cursors: Vec<origin::Routes>,
 	_sessions: Vec<stats::Session>,
-	/// The empty level, so the whole node's view is published.
-	_whole: stats::Level,
 	_held: Vec<moq_net::track::Subscriber>,
 }
 
@@ -63,7 +61,7 @@ impl Relay {
 	fn build(paths: usize, tiers: usize, changed_percent: usize, depth: usize, buckets: Option<usize>) -> Self {
 		let registry = stats::Registry::new(
 			stats::Config::new()
-				.with_exclude_nested(".stats".parse().expect("a prefix"))
+				.with_exclude(".stats".parse().expect("a prefix"))
 				// The sweep is over held rows, which the default cap would roll up.
 				.with_max_entries_per_prefix(usize::MAX),
 		);
@@ -106,7 +104,6 @@ impl Relay {
 		let depth = if buckets.is_some() { 1 } else { 0 };
 		let driver = Driver::new(registry.clone(), origin.clone(), depth);
 		Self {
-			_whole: registry.level(moq_net::Path::empty()),
 			registry,
 			tiers: tier_labels,
 			paths: path_names,
@@ -234,7 +231,6 @@ struct Presence {
 	_origin_driver: origin::Driver,
 	_sessions: Vec<stats::Session>,
 	_wire: Vec<stats::Wire>,
-	_whole: stats::Level,
 	_held: Vec<moq_net::track::Subscriber>,
 }
 
@@ -258,7 +254,6 @@ impl Presence {
 			.iter()
 			.map(|session| session.wire(moq_net::transport::Wire::new()))
 			.collect();
-		let whole = registry.level(moq_net::Path::empty());
 		let mut driver = Driver::new(registry.clone(), origin.clone(), 0);
 		driver.tick();
 		let held = names
@@ -273,7 +268,6 @@ impl Presence {
 			_origin_driver: origin_driver,
 			_sessions: sessions,
 			_wire: wire,
-			_whole: whole,
 			_held: held,
 		}
 	}

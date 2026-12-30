@@ -1042,7 +1042,7 @@ start_relay() {
         # only while stats are enabled.
         harness_port metrics
         METRICS_URL="http://127.0.0.1:${HARNESS_PORT}/metrics"
-        printf '\n[internal]\nlisten = "127.0.0.1:%s"\n\n[stats]\nmode = "full"\n' "$HARNESS_PORT" >>"$HARNESS_RUN/relay.toml"
+        printf '\n[internal]\nlisten = "127.0.0.1:%s"\n' "$HARNESS_PORT" >>"$HARNESS_RUN/relay.toml"
     fi
     # info stays the base, ahead of the inherited RUST_LOG so its own level still wins: a filter naming
     # only targets, such as quinn=debug, would otherwise silence every other warning, such as why the
