@@ -101,9 +101,10 @@ impl<'a> Streams<'a> {
 	/// Open a stream, its sending half scheduled by `options`, or wait for room for another
 	///
 	/// Room takes both the peer's stream limit in `dir` and our own
-	/// [`max_streams`](crate::Limits::max_streams), which counts each stream opened here until
-	/// the peer acknowledged the end of what we send and ended what it sends. Pending registers
-	/// `waiter` until either limit makes room. Fails once the connection is lost. Use `&kio::Waiter::noop()` to poll without waiting.
+	/// [`max_local_streams`](crate::Limits::max_local_streams), or
+	/// [`max_streams`](crate::Limits::max_streams) where unset. Ours counts each stream opened
+	/// here until the peer acknowledged the end of what we send and ended what it sends. Pending
+	/// registers `waiter` until either limit makes room. Fails once the connection is lost. Use `&kio::Waiter::noop()` to poll without waiting.
 	///
 	/// # Panics
 	/// - when `options.group` was opened on another connection

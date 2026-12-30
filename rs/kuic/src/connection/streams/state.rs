@@ -2,6 +2,7 @@ use std::{
 	collections::{BTreeSet, hash_map},
 	convert::TryFrom,
 	mem,
+	num::NonZeroU64,
 	ops::Range,
 };
 
@@ -128,6 +129,8 @@ pub(crate) struct StreamsState {
 	/// Configured limit on the streams each side may have open. May be smaller than
 	/// `allocated_remote_count` or `local_open` due to `set_max_concurrent` calls.
 	max_concurrent: [u64; 2],
+	/// Limit on the streams opened here in each direction, in place of `max_concurrent` once set
+	max_local: Option<NonZeroU64>,
 	/// Number of locally-initiated streams with either half's state still held
 	pub(super) local_open: [u64; 2],
 	/// Lowest remotely-initiated stream index that haven't actually been opened by the peer
@@ -316,6 +319,7 @@ impl StreamsState {
 			sent_max_remote: [max_remote_bi.into(), max_remote_uni.into()],
 			allocated_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
 			max_concurrent: [max_remote_bi.into(), max_remote_uni.into()],
+			max_local: None,
 			local_open: [0, 0],
 			next_remote: [0, 0],
 			skipped: Default::default(),
@@ -1742,9 +1746,23 @@ impl StreamsState {
 		}
 	}
 
+	/// See [`Limits::max_local_streams`](crate::Limits::max_local_streams)
+	pub(crate) fn set_max_local(&mut self, count: NonZeroU64) {
+		let full = [Dir::Bi, Dir::Uni].map(|dir| (dir, self.local_full(dir)));
+		self.max_local = Some(count);
+		for (dir, full) in full {
+			if full && !self.local_full(dir) {
+				self.waits.wake_open(dir);
+			}
+		}
+	}
+
 	/// Whether the streams opened here use up our own limit
 	pub(super) fn local_full(&self, dir: Dir) -> bool {
-		self.local_open[dir as usize] >= self.max_concurrent[dir as usize]
+		let max = self
+			.max_local
+			.map_or(self.max_concurrent[dir as usize], NonZeroU64::get);
+		self.local_open[dir as usize] >= max
 	}
 
 	#[cfg(test)]

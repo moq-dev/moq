@@ -52,6 +52,7 @@ Transport tuning applied to accepted and dialed connections:
 [quic]
 congestion_control = "kbr"           # "kbr" (default, BBR v3 tuned for live media), "bbr", "cubic", or "unlimited" (tests).
 max_streams = 10000                  # Concurrent streams each side may open, per direction.
+# max_local_streams = 10000          # Concurrent streams the relay may open, per direction (unset follows max_streams).
 # idle_timeout = "10s"               # Drop silent connections (default: 10s QUIC, 30s QMux/WebSocket; "none" disables).
 # ping_interval = "3s"               # Keep-alive interval (unset derives 3/10 of idle_timeout).
 gso = true                           # UDP segmentation offload.
@@ -63,7 +64,7 @@ send_window = 4194304                # Outgoing data held until acknowledged (4 
 # keylog = "/private/keys.log"       # TLS keylog for packet captures (mode 0600; debugging only).
 ```
 
-`max_streams` limits both ends of a connection: the streams a client may open and the streams the relay opens to it. MoQ opens a stream per group, so a value low enough to restrict clients can also hold back the groups the relay sends them.
+`max_streams` limits both ends of a connection: the streams a client may open and the streams the relay opens to it. MoQ opens a stream per group, so a value low enough to restrict clients can also hold back the groups the relay sends them. Set `max_local_streams` to give the relay's own streams a separate limit; the client's own stream limit still applies.
 
 <a id="session-and-peer"></a>
 
@@ -87,6 +88,7 @@ live_edges = "none"
 
 [limits.peer.quic]
 max_streams = 100000                 # Higher limits for multiplexed relay-to-relay links.
+# max_local_streams = 100000         # Streams the relay may open on them (unset follows this max_streams, not [quic]).
 receive_window = 67108864            # 64 MiB (~5 Gbps at 100 ms RTT).
 send_window = 67108864
 # ping_interval = "500ms"            # Notice quiet peer links sooner without probing every viewer.

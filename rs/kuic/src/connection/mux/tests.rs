@@ -1586,3 +1586,42 @@ fn unflushed_ends_hold_slots() {
 		assert!(pair.client.error().is_none(), "{version:?}");
 	}
 }
+
+/// `max_local_streams` limits the streams opened here in place of `max_streams`, at construction
+/// and live, while the peer keeps `max_streams`
+#[test]
+fn max_local_streams_splits_our_limit_from_the_peers() {
+	fn openable(conn: &mut Connection) -> [usize; 2] {
+		[Dir::Uni, Dir::Bi].map(|dir| std::iter::from_fn(|| conn.streams().open(dir, send::Options::default())).count())
+	}
+	for &version in Version::ALL {
+		let mut server = config(version);
+		server.limits.max_streams = NonZeroU64::new(2);
+		server.limits.max_local_streams = NonZeroU64::new(4);
+		let mut pair = Pair::with(config(version), server);
+		assert_eq!(openable(&mut pair.server), [4; 2], "{version:?}");
+		assert_eq!(openable(&mut pair.client), [2; 2], "{version:?}");
+
+		let waiting = [Counter::new(), Counter::new()];
+		for (dir, waiter) in [Dir::Uni, Dir::Bi].into_iter().zip(&waiting) {
+			let open = pair.server.streams().poll_open(waiter, dir, send::Options::default());
+			assert!(open.is_pending(), "{version:?}");
+		}
+		let set = |conn: &mut Connection, max_streams, max_local_streams| {
+			conn.set_limits(Limits {
+				max_streams: NonZeroU64::new(max_streams),
+				max_local_streams: NonZeroU64::new(max_local_streams),
+				..Limits::default()
+			})
+			.unwrap()
+		};
+		// Zero leaves a limit as it is.
+		set(&mut pair.server, 3, 0);
+		assert_eq!(waiting.each_ref().map(|w| w.wakes()), [0; 2], "{version:?}");
+		set(&mut pair.server, 0, 6);
+		assert_eq!(waiting.each_ref().map(|w| w.wakes()), [1; 2], "{version:?}");
+		assert_eq!(openable(&mut pair.server), [2; 2], "{version:?}");
+		pair.drive();
+		assert_eq!(openable(&mut pair.client), [1; 2], "{version:?}");
+	}
+}
