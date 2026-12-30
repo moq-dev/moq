@@ -95,6 +95,44 @@ pub struct DatagramsInfo {
     pub timescale: u64,
 }
 
+/// Which of the two track kinds of the same name a broadcast lists.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TrackKind {
+    Groups,
+    Datagrams,
+}
+
+/// A listed track's info on a Tracks Stream.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Listed {
+    Groups(TrackInfo),
+    Datagrams(DatagramsInfo),
+}
+
+impl Listed {
+    pub fn kind(&self) -> TrackKind {
+        match self {
+            Listed::Groups(_) => TrackKind::Groups,
+            Listed::Datagrams(_) => TrackKind::Datagrams,
+        }
+    }
+}
+
+/// What a publisher says on a Tracks Stream.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum TracksAnswer {
+    /// The broadcast lists this track now.
+    Add { name: String, info: Listed },
+    /// It lists it no more, unfinished.
+    Remove { kind: TrackKind, name: String },
+    /// It lists it no more because it finished.
+    Finish { kind: TrackKind, name: String },
+    /// Every track that there is was listed.
+    Synced,
+    /// The list lacks some again, until it is synced.
+    Incomplete,
+}
+
 /// Which way a client means to use the session.
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -147,6 +185,12 @@ pub enum Event {
     Ended { sub: u64 },
     /// The subscription `sub` is over. Not even what was on its way comes.
     Lost { sub: u64 },
+    /// The peer wants to list the tracks of a broadcast.
+    Tracks { stream: u64, path: Path, identity: Option<Identity>, node: Option<NodeName> },
+    /// What the peer answered on a Tracks Stream of this side, and that it ended or failed.
+    Listed { list: u64, change: TracksAnswer },
+    TracksEnded { list: u64 },
+    TracksLost { list: u64 },
     /// The peer presents a token, and takes it back.
     Token { stream: u64, token: Vec<u8> },
     Withdrawn { stream: u64 },

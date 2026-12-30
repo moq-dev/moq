@@ -10,16 +10,19 @@ use kixel_route::{Edit, Msg};
 use live_track::track::Compression;
 use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
 use moq_wire_lite::feed::{Heard, Over};
+use moq_wire_lite::gate::{Pass, TrackReply};
 use moq_wire_lite::range::{Anchor, Edge, Range, Response, Retune};
 use moq_wire_lite::readings::{Hold, Readings, Reads, is_theirs};
 use moq_wire_lite::serve::{Reset, Sink};
-use moq_wire_lite::session::{Declared, Event, Fault, Host, Refusal, TrackInfo, Wanted};
+use moq_wire_lite::session::{DatagramsInfo, Declared, Event, Fault, Host, Refusal, TrackInfo, Wanted};
 use moq_wire_lite::stream::{Out, Outbox, is_uni};
+use moq_wire_lite::wire::{MAX_PENDING_DATAGRAMS, settle_datagram_end};
+use route_node::{Permit, RouteNode};
 use track_reader::ledger::Ledger;
 
 use crate::announce::{self, Message};
 use crate::discovery::{Broken, Discovery};
-use crate::group::{Frames, Framing, Header, Piece, Writer};
+use crate::group::{Datagram, Frames, Framing, Header, Piece, Writer};
 use crate::hello;
 use crate::subscribe::{self, Bounds, Subscribe};
 use crate::track::{self, Fetch};
@@ -56,7 +59,7 @@ enum Kind {
     Announce { is_known: bool },
     Subscribe { is_known: bool },
     Fetch { is_known: bool },
-    Track { is_known: bool },
+    Track { is_known: bool, is_answered: bool },
     Goaway { is_known: bool },
     /// What it answers to this side's requests.
     Announced,
@@ -115,12 +118,27 @@ enum Work {
     /// It only asks what the track is.
     Info,
     Live(Live),
+    /// It asks for a datagram track over a moq-lite-05 or -06 SUBSCRIBE + TRACK.
+    Datagrams(DatagramsSub),
+}
+
+#[derive(Drop)]
+struct DatagramsSub {
+    stream: u64,
+    bounds: Bounds,
+    /// Whether TRACK_INFO has arrived.
+    is_known: bool,
+    /// Whether SUBSCRIBE_END has arrived, so FIN ends the datagram track cleanly.
+    is_ended: bool,
 }
 
 #[derive(Drop)]
 struct Live {
     stream: u64,
     bounds: Bounds,
+    /// Last priority and `max_age` put on the wire, so priority-only updates before `start` never leak a deferred `max_age`.
+    sent_priority: i8,
+    sent_max_age: Option<Duration>,
     /// The first group that it isn't for. `None` if it goes on for as long as the track does.
     until: Option<u64>,
     /// It changed before the peer said where it starts, so the peer hears of that later.
@@ -132,6 +150,8 @@ struct Live {
     last: Option<u64>,
     /// Those that came, or that the peer said don't.
     told: Ledger,
+    /// Drop spans heard before `start` resolved, replayed once `start` is known.
+    pre_drops: Ledger,
     /// How many of its groups are on their way.
     open: usize,
     /// The peer has nothing more on its stream.
@@ -153,6 +173,10 @@ struct Served {
     is_accepted: bool,
     /// It knows where it starts.
     is_started: bool,
+    /// Whether outgoing datagrams on this subscription carry timestamps instead of 0.
+    datagram_timed: bool,
+    /// One past the highest datagram sequence sent on this subscription, covered by SUBSCRIBE_END.
+    datagram_end: u64,
 }
 
 /// A group on its way to the peer.
@@ -181,6 +205,8 @@ pub struct Peer {
     discovery: Discovery,
     reading: Readings<Reading>,
     asked: BTreeMap<u64, Asked>,
+    /// Datagrams that arrived before their subscription's `TRACK_INFO` message.
+    pending_datagrams: VecDeque<(u64, u64, Vec<u8>)>,
     next_sub: u64,
     served: BTreeMap<u64, Served>,
     going: BTreeMap<u64, Going>,
@@ -215,6 +241,18 @@ fn max_age(range: &Range) -> Option<Duration> {
     }
 }
 
+fn mark_bounded(ledger: &mut Ledger, start: u64, end: u64) {
+    ledger.mark(start, end);
+    'compact: for _ in 0..2 {
+        if ledger.len() <= MAX_TOLD {
+            return;
+        }
+        if let Some((start, end)) = ledger.gap(0, u64::MAX) {
+            ledger.mark(start, end);
+        }
+    }
+}
+
 impl Live {
     /// This group's stream began.
     fn comes(&mut self, group: u64) {
@@ -225,14 +263,42 @@ impl Live {
         }
     }
 
-    /// These groups came, or don't. Once there are too many gaps between them, whoever waits gave up the oldest too.
+    /// These groups came, or don't. Compacts from key 0 so disjoint spans strictly below `start` stay bounded too.
     fn mark(&mut self, start: u64, end: u64) {
-        self.told.mark(start, end);
-        if self.told.len() > MAX_TOLD {
-            if let Some((start, end)) = self.told.gap(self.start.unwrap_or(0), u64::MAX) {
-                self.told.mark(start, end);
+        mark_bounded(&mut self.told, start, end);
+    }
+
+    /// Remembers a Drop received before `start` resolved, bounded by `MAX_TOLD`.
+    fn defer_drop(&mut self, start: u64, end: u64) {
+        mark_bounded(&mut self.pre_drops, start, end);
+    }
+
+    /// Extracts all pre-start Drop runs at or above `from`, clearing `pre_drops`.
+    fn take_pre_drops(&mut self, from: u64) -> Vec<(u64, u64)> {
+        let mut drops = Vec::new();
+        if self.pre_drops.len() == 0 {
+            return drops;
+        }
+        let mut pos = from;
+        'runs: for _ in 0..=MAX_TOLD {
+            if pos == u64::MAX {
+                break;
+            }
+            match self.pre_drops.gap(pos, u64::MAX) {
+                Some((gap_start, gap_end)) => {
+                    if gap_start > pos {
+                        drops.push((pos, gap_start));
+                    }
+                    pos = gap_end;
+                }
+                None => {
+                    drops.push((pos, u64::MAX));
+                    break;
+                }
             }
         }
+        self.pre_drops = Ledger::new();
+        drops
     }
 
     /// Whether it waits for nothing but groups that may never come, and which those are.
@@ -303,6 +369,7 @@ impl Peer {
             discovery: Discovery::new(version, me, seed),
             reading: Readings::new(),
             asked: BTreeMap::new(),
+            pending_datagrams: VecDeque::new(),
             next_sub: 0,
             served: BTreeMap::new(),
             going: BTreeMap::new(),
@@ -480,6 +547,8 @@ impl Peer {
         let work = Work::Live(Live {
             stream,
             bounds,
+            sent_priority: bounds.priority,
+            sent_max_age: bounds.max_age,
             until,
             is_stale: false,
             is_accepted: false,
@@ -487,6 +556,7 @@ impl Peer {
             end: None,
             last: None,
             told: Ledger::new(),
+            pre_drops: Ledger::new(),
             open: 0,
             is_over: false,
             quiet: None,
@@ -494,6 +564,39 @@ impl Peer {
         let info = if info.is_none() { self.ask_info(sub, wanted) } else { None };
         self.asked.insert(sub, Asked { info, work });
         sub
+    }
+
+    /// Asks a moq-lite-05 or -06 peer for a datagram track via SUBSCRIBE + TRACK. `None` below moq-lite-05.
+    pub fn datagrams(&mut self, wanted: &Wanted, priority: i8) -> Option<u64> {
+        if !self.version.has_datagrams() {
+            return None;
+        }
+        let sub = self.next_sub;
+        self.next_sub = sub.saturating_add(1);
+        if !self.discovery.has(&wanted.path, &wanted.identity) {
+            self.events.push_back(Event::Lost { sub });
+            return Some(sub);
+        }
+        let bounds = Bounds { priority, max_age: Some(Duration::ZERO), start: None, end: None };
+        let stream = self.request(SUBSCRIBE, Kind::Answers { sub });
+        let subscribe = Subscribe { id: sub, path: wanted.path.clone(), track: wanted.track.clone(), bounds };
+        let mut w = wire::begin();
+        let put = subscribe.put(&mut w, self.version);
+        self.put(stream, w, put);
+        let info = self.ask_info(sub, wanted);
+        let work = Work::Datagrams(DatagramsSub { stream, bounds, is_known: false, is_ended: false });
+        self.asked.insert(sub, Asked { info, work });
+        Some(sub)
+    }
+
+    /// Changes how urgently this side wants a datagram track.
+    pub fn prioritize(&mut self, sub: u64, priority: i8) {
+        let Some(Asked { work: Work::Datagrams(dg), .. }) = self.asked.get_mut(&sub) else { return };
+        dg.bounds.priority = priority;
+        let (stream, bounds) = (dg.stream, dg.bounds);
+        let mut w = wire::begin();
+        let put = subscribe::put_update(&mut w, &bounds, self.version);
+        self.put(stream, w, put);
     }
 
     /// Asks only what a track is.
@@ -526,31 +629,53 @@ impl Peer {
     pub fn retune(&mut self, sub: u64, it: Retune) {
         let Some(asked) = self.asked.get_mut(&sub) else { return };
         match &mut asked.work {
-            Work::Info => return,
+            Work::Info | Work::Datagrams(_) => return,
             Work::Live(live) => {
                 live.bounds.priority = it.priority;
                 if live.until.is_none() {
                     live.bounds.max_age = it.max_age;
                 }
-                live.is_stale = true;
+                live.is_stale = live.bounds.priority != live.sent_priority || live.bounds.max_age != live.sent_max_age;
             }
         }
         self.update(sub);
     }
 
     /// Tells the peer what changed about a subscription. An update has to say again where it starts, and without that moq-lite-06
-    /// would go back as far as its new `max_age`. So this waits until that is known.
+    /// would go back as far as its new `max_age`. So a `max_age` change waits until `live.start` is known; a priority update
+    /// before `live.start` transmits immediately using the last sent `max_age` while keeping any deferred `max_age` pending.
     fn update(&mut self, sub: u64) {
         let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&sub) else { return };
-        let Some(start) = live.start else { return };
         if !live.is_stale || !self.version.has_update() {
             return;
         }
-        live.is_stale = false;
-        if live.bounds.start.is_none() {
-            live.bounds.start = Some((start, 0));
-        }
-        let (stream, bounds) = (live.stream, live.bounds);
+        let (stream, bounds) = match live.start {
+            Some(start) => {
+                if live.bounds.start.is_none() {
+                    live.bounds.start = Some((start, 0));
+                }
+                live.sent_priority = live.bounds.priority;
+                live.sent_max_age = live.bounds.max_age;
+                live.is_stale = false;
+                (live.stream, live.bounds)
+            }
+            None => {
+                if live.bounds.priority == live.sent_priority {
+                    return;
+                }
+                live.sent_priority = live.bounds.priority;
+                live.is_stale = live.bounds.max_age != live.sent_max_age;
+                (
+                    live.stream,
+                    Bounds {
+                        priority: live.bounds.priority,
+                        max_age: live.sent_max_age,
+                        start: live.bounds.start,
+                        end: live.bounds.end,
+                    },
+                )
+            }
+        };
         let mut w = wire::begin();
         let put = subscribe::put_update(&mut w, &bounds, self.version);
         self.put(stream, w, put);
@@ -561,6 +686,7 @@ impl Peer {
 
     /// This side wants no more of its subscription.
     pub fn unsubscribe(&mut self, sub: u64) {
+        self.drop_pending_datagrams(sub);
         let Some(Asked { info, work }) = self.asked.remove(&sub) else { return };
         if let Some(info) = info {
             self.leave(info);
@@ -568,7 +694,43 @@ impl Peer {
         match work {
             Work::Info => {}
             Work::Live(live) => self.leave(live.stream),
+            Work::Datagrams(dg) => self.leave(dg.stream),
         }
+    }
+
+    fn drop_pending_datagrams(&mut self, sub: u64) {
+        let count = self.pending_datagrams.len();
+        'pending: for _ in 0..count {
+            let Some(item) = self.pending_datagrams.pop_front() else { break };
+            if item.0 != sub {
+                self.pending_datagrams.push_back(item);
+            }
+        }
+    }
+
+    fn flush_datagrams<H: Host>(&mut self, sub: u64, host: &mut H) -> bool {
+        let mut any = false;
+        let count = self.pending_datagrams.len();
+        'pending: for _ in 0..count {
+            let Some((id, seq, payload)) = self.pending_datagrams.pop_front() else { break };
+            if id == sub {
+                host.datagram(id, seq, &payload);
+                any = true;
+            } else {
+                self.pending_datagrams.push_back((id, seq, payload));
+            }
+        }
+        any
+    }
+
+    /// Whether `request` is a peer FETCH stream rather than a SUBSCRIBE stream.
+    pub fn is_fetch(&self, request: u64) -> bool {
+        self.served.get(&request).is_some_and(|served| served.is_fetch)
+    }
+
+    /// Whether a peer's TRACK stream is still open on its send side (held for a paired SUBSCRIBE).
+    pub fn is_track_open(&self, stream: u64) -> bool {
+        matches!(self.reading.get(stream), Some(reading) if matches!(reading.kind, Kind::Track { is_known: true, .. }))
     }
 
     fn leave(&mut self, stream: u64) {
@@ -576,15 +738,101 @@ impl Peer {
         self.out.cancel(stream, Refusal::Cancelled.code());
     }
 
-    /// Answers a request for what a track is.
-    pub fn describe(&mut self, stream: u64, info: &TrackInfo) {
+    /// Answers a request for what a track is, after rechecking that `permit` is still active.
+    pub fn describe(&mut self, stream: u64, info: &TrackInfo, routes: &RouteNode, permit: &Permit) -> bool {
+        if Pass::check(routes, permit).is_none() {
+            self.refuse(stream, Refusal::Unauthorized);
+            return false;
+        }
         let mut w = wire::begin();
         let put = track::put_info(info, &mut w, self.version);
         if !self.put(stream, w, put) {
             self.refuse(stream, Refusal::Internal);
-            return;
+            return false;
+        }
+        if let Some(reading) = self.reading.get_mut(stream) {
+            if let Kind::Track { is_answered, .. } = &mut reading.kind {
+                *is_answered = true;
+            }
         }
         self.out.fin(stream);
+        true
+    }
+
+    /// Answers a pending [`TrackReply`], rechecking its subscribe permit before writing and releasing it either way.
+    pub fn answer_track(&mut self, reply: TrackReply, info: &TrackInfo, routes: &mut RouteNode) -> bool {
+        let stream = reply.stream();
+        let is_sent = match reply.pass(routes) {
+            Some(_) => {
+                let mut w = wire::begin();
+                let put = track::put_info(info, &mut w, self.version);
+                if self.put(stream, w, put) {
+                    if let Some(reading) = self.reading.get_mut(stream) {
+                        if let Kind::Track { is_answered, .. } = &mut reading.kind {
+                            *is_answered = true;
+                        }
+                    }
+                    self.out.fin(stream);
+                    true
+                } else {
+                    self.refuse(stream, Refusal::Internal);
+                    false
+                }
+            }
+            None => {
+                self.refuse(stream, Refusal::Unauthorized);
+                false
+            }
+        };
+        reply.end(routes);
+        is_sent
+    }
+
+    /// Records whether datagrams sent on `request` carry timestamps or 0.
+    pub fn describe_datagrams(&mut self, request: u64, info: &DatagramsInfo, _pass: Pass<'_>) {
+        if let Some(served) = self.served.get_mut(&request) {
+            served.datagram_timed = info.timescale > 0;
+        }
+    }
+
+    /// Whether a datagram can be queued now.
+    pub fn may_datagram(&self) -> bool {
+        self.version.has_datagrams() && self.out.may_datagram()
+    }
+
+    /// Sends a single-frame group as a moq-lite-05 or -06 QUIC datagram on `request`, under an active subscribe [`Pass`].
+    pub fn datagram(&mut self, request: u64, ts: u64, payload: &[u8], _pass: Pass<'_>) {
+        if !self.version.has_datagrams() {
+            return;
+        }
+        let Some(served) = self.served.get_mut(&request) else { return };
+        if served.is_fetch {
+            return;
+        }
+        let wire_ts = if served.datagram_timed { ts } else { 0 };
+        let priority = served.range.priority;
+        if let Some(bytes) = (Datagram { id: served.id, sequence: ts, ts: wire_ts, payload }).write(self.version) {
+            served.datagram_end = served.datagram_end.max(ts.saturating_add(1));
+            self.out.datagram(bytes, priority);
+        }
+    }
+
+    /// Finishes a moq-lite-05 or -06 subscription served purely from a datagram track: drops `0..end`, declares `SUBSCRIBE_END`,
+    /// and FINs the subscription stream.
+    pub fn finish_datagrams(&mut self, request: u64) {
+        let Some(served) = self.served.remove(&request) else { return };
+        if !served.is_fetch && self.version.has_datagrams() {
+            let (end, drop_span) = settle_datagram_end(served.datagram_end, 0);
+            if let Some((start, stop)) = drop_span {
+                let mut w = wire::begin();
+                let put = subscribe::put_response(&mut w, &Response::Drop { start, end: stop }, self.version);
+                self.put(request, w, put);
+            }
+            let mut w = wire::begin();
+            let put = subscribe::put_response(&mut w, &Response::End { group: end }, self.version);
+            self.put(request, w, put);
+        }
+        self.out.fin(request);
     }
 
     /// Whether the subscriber takes more of what is said of its subscription. A fetch is told nothing.
@@ -597,7 +845,7 @@ impl Peer {
         self.served.get(&request).is_some_and(|served| served.framing.is_some())
     }
 
-    pub fn frame_as(&mut self, request: u64, info: &TrackInfo) {
+    pub fn frame_as(&mut self, request: u64, info: &TrackInfo, _pass: Pass<'_>) {
         if let Some(served) = self.served.get_mut(&request) {
             served.framing =
                 Some(Framing { is_timed: info.timescale > 0, is_compressed: info.compression == Compression::Deflate });
@@ -651,9 +899,9 @@ impl Peer {
         self.out.cancel(request, why.code());
     }
 
-    /// The streams of one of the peer's subscriptions.
-    pub fn sink(&mut self, request: u64) -> Groups<'_> {
-        Groups { peer: self, request }
+    /// The streams of one of the peer's subscriptions, under an active subscribe [`Pass`].
+    pub fn sink<'a>(&'a mut self, request: u64, pass: Pass<'a>) -> Groups<'a> {
+        Groups { peer: self, request, _pass: pass }
     }
 
     /// Asks the peer to leave, and to go on at this URI unless it is empty. Before moq-lite-04, a session only closes.
@@ -697,6 +945,32 @@ impl Peer {
         self.read(stream, reading, host);
     }
 
+    /// This datagram came. On moq-lite-05 and -06 it carries a single-frame group for an active subscription; datagrams for a
+    /// pending datagram subscription wait for `TRACK_INFO` in a bounded queue, and unknown or oversized ones are ignored.
+    pub fn recv_datagram<H: Host>(&mut self, bytes: &[u8], host: &mut H) {
+        let Some(Datagram { id, sequence, ts: _, payload }) = Datagram::read(bytes, self.version) else { return };
+        let Some(asked) = self.asked.get_mut(&id) else { return };
+        match &mut asked.work {
+            Work::Datagrams(dg) if dg.is_known => {
+                if let Some(info) = asked.info.take() {
+                    self.reading.remove(info);
+                    self.out.fin(info);
+                }
+                host.datagram(id, sequence, payload);
+            }
+            Work::Datagrams(_) => {
+                if self.pending_datagrams.len() >= MAX_PENDING_DATAGRAMS {
+                    self.pending_datagrams.pop_front();
+                }
+                self.pending_datagrams.push_back((id, sequence, payload.to_vec()));
+            }
+            Work::Live(_) => {
+                host.datagram(id, sequence, payload);
+            }
+            Work::Info => {}
+        }
+    }
+
     /// Reads on what had to wait, and asks for what is next of what is over.
     pub fn resume<H: Host>(&mut self, host: &mut H) {
         if std::mem::take(&mut self.is_settled) {
@@ -717,6 +991,20 @@ impl Peer {
                 }
             }
         }
+        let mut flush = Vec::new();
+        'pre: for (sub, asked) in self.asked.iter() {
+            if let Work::Live(live) = &asked.work {
+                if live.start.is_some() && live.pre_drops.len() > 0 {
+                    flush.push(*sub);
+                }
+            }
+        }
+        'flush: for sub in flush {
+            if self.flush_drops(sub, host) == Heard::Violation {
+                self.close(Fault::Violation);
+                return;
+            }
+        }
         let now = host.now();
         let version = self.version;
         let mut subs = Vec::new();
@@ -730,6 +1018,29 @@ impl Peer {
         'subs: for sub in subs {
             self.settle(sub, host);
         }
+    }
+
+    /// Replays any Drop spans heard before `start` resolved, once `host` accepts answers for `sub`.
+    fn flush_drops<H: Host>(&mut self, sub: u64, host: &mut H) -> Heard {
+        if !host.may_say(sub) {
+            return Heard::Fine;
+        }
+        let drops = match self.asked.get_mut(&sub) {
+            Some(Asked { work: Work::Live(live), .. }) => match live.start {
+                Some(start) if live.pre_drops.len() > 0 => live.take_pre_drops(start),
+                _ => return Heard::Fine,
+            },
+            _ => return Heard::Fine,
+        };
+        let mut result = Heard::Fine;
+        'drops: for (start, end) in drops {
+            match host.said(sub, Response::Drop { start, end }) {
+                Heard::Violation => return Heard::Violation,
+                Heard::Stop => result = Heard::Stop,
+                Heard::Fine => {}
+            }
+        }
+        result
     }
 
     /// When to [resume](Peer::resume) if nothing happens before.
@@ -765,6 +1076,9 @@ impl Peer {
             host.said(sub, Response::Drop { start, end });
         }
         if !is_over {
+            if let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&sub) {
+                live.quiet = None;
+            }
             return;
         }
         if let Some(group) = ended {
@@ -884,7 +1198,7 @@ impl Peer {
             }
             Kind::Announce { is_known: true }
             | Kind::Fetch { is_known: true }
-            | Kind::Track { is_known: true }
+            | Kind::Track { is_known: true, .. }
             | Kind::Goaway { is_known: true } => Ok(Then::Close(Fault::Violation)),
             Kind::Announce { is_known } => {
                 let (prefix, exclude) = read(announce::read_request(r, self.version))?;
@@ -925,7 +1239,7 @@ impl Peer {
                 self.serve(stream, 0, path, track, Range { priority, order: Order::Ascending, start, end }, true);
                 Ok(Then::More)
             }
-            Kind::Track { is_known } => {
+            Kind::Track { is_known, is_answered: _ } => {
                 let (path, track) = read(track::read_track(r))?;
                 *is_known = true;
                 let wanted = self.wanted(path, track);
@@ -967,11 +1281,35 @@ impl Peer {
             Kind::Info { sub } => {
                 let info = read(track::read_info(r, self.version))?;
                 let sub = *sub;
+                let mut is_datagrams = false;
                 if let Some(asked) = self.asked.get_mut(&sub) {
-                    asked.info = None;
-                    self.events.push_back(Event::Info { sub, info });
+                    match &mut asked.work {
+                        Work::Datagrams(dg) => {
+                            is_datagrams = true;
+                            dg.is_known = true;
+                            self.events.push_back(Event::DatagramsInfo {
+                                sub,
+                                info: DatagramsInfo { priority: info.priority, timescale: 0 },
+                            });
+                        }
+                        Work::Info | Work::Live(_) => {
+                            asked.info = None;
+                            self.events.push_back(Event::Info { sub, info });
+                        }
+                    }
                 }
-                self.out.fin(stream);
+                if is_datagrams {
+                    if self.flush_datagrams(sub, host) {
+                        if let Some(asked) = self.asked.get_mut(&sub) {
+                            if let Some(info) = asked.info.take() {
+                                self.reading.remove(info);
+                                self.out.fin(info);
+                            }
+                        }
+                    }
+                } else {
+                    self.out.fin(stream);
+                }
                 Ok(Then::Over)
             }
             Kind::Over => Ok(Then::Over),
@@ -987,7 +1325,17 @@ impl Peer {
     fn serve(&mut self, stream: u64, id: u64, path: Path, track: String, range: Range, is_fetch: bool) {
         self.served.insert(
             stream,
-            Served { id, is_fetch, range, number: 0, framing: None, is_accepted: false, is_started: false },
+            Served {
+                id,
+                is_fetch,
+                range,
+                number: 0,
+                framing: None,
+                is_accepted: false,
+                is_started: false,
+                datagram_timed: false,
+                datagram_end: 0,
+            },
         );
         let mut ranges = Vec::new();
         ranges.push(range);
@@ -1018,58 +1366,110 @@ impl Peer {
     /// What the publisher said of a subscription of this side.
     fn answer<H: Host>(&mut self, sub: u64, answer: subscribe::Answer, host: &mut H) -> Heard {
         let version = self.version;
-        let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&sub) else { return Heard::Stop };
-        live.quiet = None;
-        let start = match answer {
-            subscribe::Answer::Ok { start } => {
-                if std::mem::replace(&mut live.is_accepted, true) {
+        let Some(asked) = self.asked.get_mut(&sub) else { return Heard::Stop };
+        match &mut asked.work {
+            Work::Info => return Heard::Stop,
+            Work::Datagrams(dg) => {
+                return match answer {
+                    subscribe::Answer::End { .. } => {
+                        if std::mem::replace(&mut dg.is_ended, true) { Heard::Violation } else { Heard::Fine }
+                    }
+                    subscribe::Answer::Ok { .. }
+                    | subscribe::Answer::Start { .. }
+                    | subscribe::Answer::Drop { .. } => Heard::Fine,
+                };
+            }
+            Work::Live(live) => {
+                live.quiet = None;
+                let start = match answer {
+                    subscribe::Answer::Ok { start } => {
+                        if std::mem::replace(&mut live.is_accepted, true) {
+                            return Heard::Violation;
+                        }
+                        match start {
+                            Some(start) => start,
+                            None => return Heard::Fine,
+                        }
+                    }
+                    subscribe::Answer::Start { group } => group,
+                    subscribe::Answer::End { group } => {
+                        if live.end.is_some() {
+                            return Heard::Violation;
+                        }
+                        live.end = Some(group);
+                        if version.is_last() {
+                            if self.flush_drops(sub, host) == Heard::Violation {
+                                return Heard::Violation;
+                            }
+                            return host.said(sub, Response::End { group });
+                        }
+                        return Heard::Fine;
+                    }
+                    subscribe::Answer::Drop { start, end } => {
+                        live.mark(start, end);
+                        if live.start.is_some() {
+                            if self.flush_drops(sub, host) == Heard::Violation {
+                                return Heard::Violation;
+                            }
+                            return host.said(sub, Response::Drop { start, end });
+                        }
+                        // Retain until the start (explicit or implicit) resolves, then replay.
+                        live.defer_drop(start, end);
+                        return Heard::Fine;
+                    }
+                };
+                if live.start.is_some() {
                     return Heard::Violation;
                 }
-                match start {
-                    Some(start) => start,
-                    None => return Heard::Fine,
-                }
-            }
-            subscribe::Answer::Start { group } => group,
-            subscribe::Answer::End { group } => {
-                if live.end.is_some() {
+                live.start = Some(start);
+                self.update(sub);
+                let heard = host.said(sub, Response::Start { id: 0, start: Some(start), edge: Edge::Unknown });
+                if heard == Heard::Violation {
                     return Heard::Violation;
                 }
-                live.end = Some(group);
-                // What moq-lite-05 means by that is known once all groups are there.
-                return if version.is_last() { host.said(sub, Response::End { group }) } else { Heard::Fine };
+                match self.flush_drops(sub, host) {
+                    Heard::Violation => Heard::Violation,
+                    Heard::Stop => Heard::Stop,
+                    Heard::Fine => heard,
+                }
             }
-            subscribe::Answer::Drop { start, end } => {
-                live.mark(start, end);
-                // Before it starts, none of its groups were waited for.
-                return if live.start.is_some() { host.said(sub, Response::Drop { start, end }) } else { Heard::Fine };
-            }
-        };
-        if live.start.is_some() {
-            return Heard::Violation;
         }
-        live.start = Some(start);
-        self.update(sub);
-        host.said(sub, Response::Start { id: 0, start: Some(start), edge: Edge::Unknown })
     }
 
     fn group<H: Host>(&mut self, stream: u64, coming: &mut Coming, r: &mut Decoder<'_>, host: &mut H) -> Result<Then, Then> {
         let Header { id, group, first } = coming.header;
         let has_setup = self.version.has_setup();
-        let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&id) else {
-            self.out.stop(stream, Refusal::Cancelled.code());
-            return Ok(Then::Over);
+        let (needs_start, has_pre_drops) = match self.asked.get(&id) {
+            Some(Asked { work: Work::Live(live), .. }) => (!has_setup && live.start.is_none(), live.pre_drops.len() > 0),
+            _ => {
+                self.out.stop(stream, Refusal::Cancelled.code());
+                return Ok(Then::Over);
+            }
         };
         let heard = match &mut coming.frames {
             None => {
-                if !has_setup && live.start.is_none() {
+                if needs_start {
                     // Nothing else says where it starts.
                     if !host.may_say(id) {
                         return Ok(Then::Wait(Hold::Groups(id)));
                     }
-                    live.start = Some(group);
+                    if let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&id) {
+                        live.start = Some(group);
+                    }
                     self.update(id);
-                    host.said(id, Response::Start { id: 0, start: Some(group), edge: Edge::Unknown });
+                    if host.said(id, Response::Start { id: 0, start: Some(group), edge: Edge::Unknown }) == Heard::Violation {
+                        self.broken(stream, id);
+                        return Ok(Then::Over);
+                    }
+                }
+                if has_pre_drops {
+                    if !host.may_say(id) {
+                        return Ok(Then::Wait(Hold::Groups(id)));
+                    }
+                    if self.flush_drops(id, host) == Heard::Violation {
+                        self.broken(stream, id);
+                        return Ok(Then::Over);
+                    }
                 }
                 if !host.may_open(id) {
                     return Ok(Then::Wait(Hold::Groups(id)));
@@ -1151,13 +1551,43 @@ impl Peer {
                 }
             }
             Kind::Fetch { is_known: true } => self.gone(stream),
-            Kind::Track { is_known: true } => {}
+            Kind::Track { is_known: true, is_answered } => {
+                if is_answered {
+                    self.events.push_back(Event::Gone { stream });
+                }
+            }
             Kind::Goaway { is_known: true } => self.out.fin(stream),
             Kind::Answers { sub } => {
-                if let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&sub) {
-                    // Its groups may still be on their way.
-                    live.is_over = true;
-                    self.out.fin(stream);
+                match self.asked.get_mut(&sub) {
+                    Some(Asked { work: Work::Live(live), .. }) => {
+                        // Its groups may still be on their way.
+                        live.is_over = true;
+                        self.out.fin(stream);
+                    }
+                    Some(Asked { work: Work::Datagrams(dg), .. }) => {
+                        let is_ended = dg.is_ended;
+                        let is_known = dg.is_known;
+                        if is_ended {
+                            let _ = self.flush_datagrams(sub, host);
+                            if let Some(Asked { info, .. }) = self.asked.remove(&sub) {
+                                if let Some(info) = info {
+                                    self.reading.remove(info);
+                                    self.out.fin(info);
+                                }
+                            }
+                            self.out.fin(stream);
+                            if !is_known {
+                                self.events.push_back(Event::DatagramsInfo {
+                                    sub,
+                                    info: DatagramsInfo { priority: 0, timescale: 0 },
+                                });
+                            }
+                            self.events.push_back(Event::Ended { sub });
+                        } else {
+                            self.lost(sub);
+                        }
+                    }
+                    _ => {}
                 }
             }
             Kind::Info { sub } => self.lost(sub),
@@ -1223,6 +1653,12 @@ impl Peer {
                 self.unheard(stream);
             }
             Kind::Subscribe { is_known: true } | Kind::Fetch { is_known: true } => self.gone(stream),
+            Kind::Track { is_known: true, is_answered } => {
+                if !is_answered {
+                    self.out.reset(stream, Refusal::Cancelled.code());
+                }
+                self.events.push_back(Event::Gone { stream });
+            }
             Kind::Answers { sub } | Kind::Info { sub } => self.lost(sub),
             Kind::New
             | Kind::Group(None)
@@ -1270,7 +1706,7 @@ fn bidi(number: u64, version: Version) -> Option<Kind> {
         SUBSCRIBE => Some(Kind::Subscribe { is_known: false }),
         FETCH if version.has_setup() => Some(Kind::Fetch { is_known: false }),
         GOAWAY if version.has_goaway() => Some(Kind::Goaway { is_known: false }),
-        TRACK if version.has_setup() => Some(Kind::Track { is_known: false }),
+        TRACK if version.has_setup() => Some(Kind::Track { is_known: false, is_answered: false }),
         _ => None,
     }
 }
@@ -1280,6 +1716,7 @@ fn bidi(number: u64, version: Version) -> Option<Kind> {
 pub struct Groups<'a> {
     peer: &'a mut Peer,
     request: u64,
+    _pass: Pass<'a>,
 }
 
 impl Groups<'_> {
@@ -1306,12 +1743,22 @@ impl Sink for Groups<'_> {
                 return;
             }
         }
+        if let Response::End { group } = said {
+            let (end, drop_span) = settle_datagram_end(served.datagram_end, group);
+            if let Some((start, stop)) = drop_span {
+                let mut w = wire::begin();
+                let put = subscribe::put_response(&mut w, &Response::Drop { start, end: stop }, self.peer.version);
+                self.peer.put(self.request, w, put);
+            }
+            let mut w = wire::begin();
+            let put = subscribe::put_response(&mut w, &Response::End { group: end }, self.peer.version);
+            self.peer.put(self.request, w, put);
+            self.peer.events.push_back(Event::Finish { stream: self.request });
+            return;
+        }
         let mut w = wire::begin();
         let put = subscribe::put_response(&mut w, &said, self.peer.version);
         self.peer.put(self.request, w, put);
-        if let Response::End { .. } = said {
-            self.peer.events.push_back(Event::Finish { stream: self.request });
-        }
     }
 
     fn open(&mut self, group: u64, first: u64, priority: i8) -> Option<u64> {

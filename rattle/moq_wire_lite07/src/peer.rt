@@ -1,16 +1,19 @@
 //! One session: which stream carries what, both ways.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use kixel_net::Prefixes;
+use kixel_net::{Identity, Path, Prefixes};
 use kixel_route::{Msg, NodeName};
 use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
 use moq_wire_lite::feed::{Heard, Over};
+use moq_wire_lite::gate::{Pass, TrackReply};
 use moq_wire_lite::range::{Range, Response, Retune};
 use moq_wire_lite::readings::{Hold, Readings, Reads, is_theirs};
 use moq_wire_lite::serve::{Reset, Sink};
-use moq_wire_lite::session::{DatagramsInfo, Declared, Event, Fault, Host, Refusal, TrackInfo, Wanted};
+use moq_wire_lite::session::{DatagramsInfo, Declared, Event, Fault, Host, Refusal, TrackInfo, TracksAnswer, Wanted};
 use moq_wire_lite::stream::{Out, Outbox, is_uni};
+use moq_wire_lite::wire::MAX_PENDING_DATAGRAMS;
+use route_node::{Permit, RouteNode};
 
 use crate::announce::Message;
 use crate::discovery::{Broken, Discovery};
@@ -18,6 +21,7 @@ use crate::group::{Frames, Framing, Header, Piece, Writer};
 use crate::session::{self, Bidi, Setup, Uni, Verdict};
 use crate::subscribe::{self, Subscribe, Update};
 use crate::track;
+use crate::tracks::{self, MAX_LISTINGS, Names, TrackCount};
 use crate::wire::{self, FORM, Target};
 
 /// What comes on a stream.
@@ -32,6 +36,7 @@ enum Kind {
     /// A request of the peer. `is_known` once the first message was read.
     Subscribe { is_known: bool },
     Track { is_known: bool },
+    Tracks { is_known: bool },
     Datagrams { is_known: bool },
     Auth { is_known: bool },
     Goaway { is_known: bool },
@@ -40,6 +45,8 @@ enum Kind {
     Info { sub: u64 },
     /// What it answers for a datagram track.
     Carried { sub: u64 },
+    /// What it answers for a broadcast's listed tracks.
+    Listing { list: u64, names: Names },
     Verdicts { is_known: bool },
     /// Nothing more of it counts.
     Over,
@@ -140,9 +147,14 @@ pub struct Peer {
     reading: Readings<Reading>,
     asked: BTreeMap<u64, Asked>,
     carried: BTreeMap<u64, Carried>,
+    /// Datagrams that arrived before their subscription's `DATAGRAMS_INFO` message.
+    pending_datagrams: VecDeque<(u64, u64, Vec<u8>)>,
+    listing: BTreeMap<u64, u64>,
+    listed_total: TrackCount,
     next_sub: u64,
     served: BTreeMap<u64, Served>,
     carrying: BTreeMap<u64, Carrying>,
+    served_tracks: BTreeSet<u64>,
     going: BTreeMap<u64, Going>,
     events: VecDeque<Event>,
 }
@@ -204,9 +216,13 @@ impl Peer {
             reading: Readings::new(),
             asked: BTreeMap::new(),
             carried: BTreeMap::new(),
+            pending_datagrams: VecDeque::new(),
+            listing: BTreeMap::new(),
+            listed_total: TrackCount::new(),
             next_sub: 0,
             served: BTreeMap::new(),
             carrying: BTreeMap::new(),
+            served_tracks: BTreeSet::new(),
             going: BTreeMap::new(),
             events: VecDeque::new(),
         };
@@ -237,6 +253,11 @@ impl Peer {
 
     pub fn is_closed(&self) -> bool {
         self.out.is_closed()
+    }
+
+    /// Whether both sides offered `TRACK_RESYNC` in `SETUP`.
+    pub fn has_track_resync(&self) -> bool {
+        self.ours.track_resync && self.theirs.as_ref().is_some_and(|theirs| theirs.track_resync)
     }
 
     pub fn close(&mut self, fault: Fault) {
@@ -398,8 +419,43 @@ impl Peer {
         self.put(stream, w, put);
     }
 
+    /// Asks for the listed tracks of a broadcast on a Tracks Stream (0x8).
+    pub fn tracks(&mut self, path: &Path, identity: Option<&Identity>, node: Option<NodeName>) -> u64 {
+        let list = self.next_sub;
+        self.next_sub = list.saturating_add(1);
+        let stream = self.request(Bidi::Tracks, Kind::Listing { list, names: Names::new() });
+        let asks = tracks::Tracks { target: Target { path: path.clone(), identity: identity.cloned(), node } };
+        let mut w = wire::begin();
+        let put = asks.put(&mut w);
+        self.put(stream, w, put);
+        self.listing.insert(list, stream);
+        list
+    }
+
+    /// This side wants no more of a broadcast's track listing.
+    pub fn unlist(&mut self, list: u64) {
+        let Some(stream) = self.listing.remove(&list) else { return };
+        if let Some(reading) = self.reading.remove(stream) {
+            if let Kind::Listing { names, .. } = reading.kind {
+                self.listed_total.release(names.len());
+            }
+        }
+        self.out.cancel(stream, Refusal::Cancelled.code());
+    }
+
+    /// Writes one listing event onto an active peer TRACKS stream, proven active by `Pass`.
+    pub(crate) fn write_tracks(&mut self, stream: u64, change: &TracksAnswer, _pass: Pass<'_>) -> bool {
+        if !self.served_tracks.contains(&stream) {
+            return false;
+        }
+        let mut w = wire::begin();
+        let put = tracks::put_answer(change, &mut w);
+        self.put(stream, w, put)
+    }
+
     /// This side wants no more of its subscription.
     pub fn unsubscribe(&mut self, sub: u64) {
+        self.drop_pending_datagrams(sub);
         if let Some(carried) = self.carried.remove(&sub) {
             self.leave(carried.stream);
         }
@@ -409,6 +465,28 @@ impl Peer {
         }
         if let Some(info) = asked.info {
             self.leave(info);
+        }
+    }
+
+    fn drop_pending_datagrams(&mut self, sub: u64) {
+        let count = self.pending_datagrams.len();
+        'pending: for _ in 0..count {
+            let Some(item) = self.pending_datagrams.pop_front() else { break };
+            if item.0 != sub {
+                self.pending_datagrams.push_back(item);
+            }
+        }
+    }
+
+    fn flush_datagrams<H: Host>(&mut self, sub: u64, host: &mut H) {
+        let count = self.pending_datagrams.len();
+        'pending: for _ in 0..count {
+            let Some((id, ts, payload)) = self.pending_datagrams.pop_front() else { break };
+            if id == sub {
+                host.datagram(id, ts, &payload);
+            } else {
+                self.pending_datagrams.push_back((id, ts, payload));
+            }
         }
     }
 
@@ -427,19 +505,48 @@ impl Peer {
         }
     }
 
-    /// Answers a request for what a track is.
-    pub fn describe(&mut self, stream: u64, info: &TrackInfo) {
+    /// Answers a request for what a track is, after rechecking that `permit` is still active.
+    pub fn describe(&mut self, stream: u64, info: &TrackInfo, routes: &RouteNode, permit: &Permit) -> bool {
+        if Pass::check(routes, permit).is_none() {
+            self.refuse(stream, Refusal::Unauthorized);
+            return false;
+        }
         let mut w = wire::begin();
         let put = track::put_info(info, &mut w);
         if !self.put(stream, w, put) {
             self.refuse(stream, Refusal::Internal);
-            return;
+            return false;
         }
         self.out.fin(stream);
+        true
     }
 
-    /// Says what a datagram track is, ahead of its datagrams.
-    pub fn describe_datagrams(&mut self, request: u64, info: &DatagramsInfo) {
+    /// Answers a pending [`TrackReply`], rechecking its subscribe permit before writing and releasing it either way.
+    pub fn answer_track(&mut self, reply: TrackReply, info: &TrackInfo, routes: &mut RouteNode) -> bool {
+        let stream = reply.stream();
+        let is_sent = match reply.pass(routes) {
+            Some(_) => {
+                let mut w = wire::begin();
+                let put = track::put_info(info, &mut w);
+                if self.put(stream, w, put) {
+                    self.out.fin(stream);
+                    true
+                } else {
+                    self.refuse(stream, Refusal::Internal);
+                    false
+                }
+            }
+            None => {
+                self.refuse(stream, Refusal::Unauthorized);
+                false
+            }
+        };
+        reply.end(routes);
+        is_sent
+    }
+
+    /// Says what a datagram track is, ahead of its datagrams, under an active subscribe [`Pass`].
+    pub fn describe_datagrams(&mut self, request: u64, info: &DatagramsInfo, _pass: Pass<'_>) {
         let mut w = wire::begin();
         let put = track::put_datagrams_info(info, &mut w);
         self.put(request, w, put);
@@ -450,8 +557,8 @@ impl Peer {
         self.out.may_datagram()
     }
 
-    /// Sends one to whoever asked for its track. One that is too long isn't sent.
-    pub fn datagram(&mut self, request: u64, ts: u64, payload: &[u8]) {
+    /// Sends one to whoever asked for its track, under an active subscribe [`Pass`]. One that is too long isn't sent.
+    pub fn datagram(&mut self, request: u64, ts: u64, payload: &[u8], _pass: Pass<'_>) {
         let Some(carrying) = self.carrying.get(&request) else { return };
         let priority = carrying.priority;
         if let Some(bytes) = (track::Datagram { id: carrying.id, ts, payload }).write() {
@@ -469,7 +576,7 @@ impl Peer {
         self.served.get(&request).is_some_and(|served| served.framing.is_some())
     }
 
-    pub fn frame_as(&mut self, request: u64, info: &TrackInfo, is_meta: bool) {
+    pub fn frame_as(&mut self, request: u64, info: &TrackInfo, is_meta: bool, _pass: Pass<'_>) {
         if let Some(served) = self.served.get_mut(&request) {
             served.framing = Some(framing(info, is_meta));
         }
@@ -479,6 +586,7 @@ impl Peer {
     pub fn finish(&mut self, request: u64) {
         self.served.remove(&request);
         self.carrying.remove(&request);
+        self.served_tracks.remove(&request);
         self.out.fin(request);
     }
 
@@ -486,6 +594,7 @@ impl Peer {
     pub fn refuse(&mut self, request: u64, why: Refusal) {
         self.served.remove(&request);
         self.carrying.remove(&request);
+        self.served_tracks.remove(&request);
         let mut gone = Vec::new();
         'going: for (stream, going) in self.going.iter() {
             if going.request == request {
@@ -502,9 +611,9 @@ impl Peer {
         }
     }
 
-    /// The streams of one of the peer's subscriptions.
-    pub fn sink(&mut self, request: u64) -> Groups<'_> {
-        Groups { peer: self, request }
+    /// The streams of one of the peer's subscriptions, under an active subscribe [`Pass`].
+    pub fn sink<'a>(&'a mut self, request: u64, pass: Pass<'a>) -> Groups<'a> {
+        Groups { peer: self, request, _pass: pass }
     }
 
     /// Asks the peer to leave, and to go on at this URI unless it is empty.
@@ -545,11 +654,18 @@ impl Peer {
         self.read(stream, reading, host);
     }
 
-    /// This datagram came. One that nobody waits for is lost, as any may be.
+    /// This datagram came. One for a pending subscription waits for `DATAGRAMS_INFO` in a bounded queue; unknown ones are dropped.
     pub fn recv_datagram<H: Host>(&mut self, bytes: &[u8], host: &mut H) {
         let Some(track::Datagram { id, ts, payload }) = track::Datagram::read(bytes) else { return };
-        if self.carried.get(&id).is_some_and(|carried| carried.is_known) {
-            host.datagram(id, ts, payload);
+        match self.carried.get(&id) {
+            Some(carried) if carried.is_known => host.datagram(id, ts, payload),
+            Some(_) => {
+                if self.pending_datagrams.len() >= MAX_PENDING_DATAGRAMS {
+                    self.pending_datagrams.pop_front();
+                }
+                self.pending_datagrams.push_back((id, ts, payload.to_vec()));
+            }
+            None => {}
         }
     }
 
@@ -661,7 +777,10 @@ impl Peer {
                 Ok(Then::More)
             }
             // Streams come in any order, and who asks has to be known first, and what it lets this side send.
-            Kind::Subscribe { is_known: false } | Kind::Track { is_known: false } | Kind::Datagrams { is_known: false }
+            Kind::Subscribe { is_known: false }
+            | Kind::Track { is_known: false }
+            | Kind::Tracks { is_known: false }
+            | Kind::Datagrams { is_known: false }
                 if self.theirs.is_none() || self.undecided.is_some() =>
             {
                 Ok(Then::Wait(Hold::Session))
@@ -750,7 +869,10 @@ impl Peer {
                 self.events.push_back(Event::Datagrams { stream, wanted: wanted(target, track, false), priority });
                 Ok(Then::More)
             }
-            Kind::Track { is_known: true } | Kind::Auth { is_known: true } | Kind::Goaway { is_known: true } => {
+            Kind::Track { is_known: true }
+            | Kind::Tracks { is_known: true }
+            | Kind::Auth { is_known: true }
+            | Kind::Goaway { is_known: true } => {
                 Ok(Then::Close(Fault::Violation))
             }
             Kind::Track { is_known } => {
@@ -761,6 +883,22 @@ impl Peer {
                     return Ok(Then::Over);
                 }
                 self.events.push_back(Event::Track { stream, wanted: wanted(asked.target, asked.name, false) });
+                Ok(Then::More)
+            }
+            Kind::Tracks { is_known } => {
+                let tracks::Tracks { target } = read(tracks::Tracks::read(r))?;
+                *is_known = true;
+                if target.is_unroutable() {
+                    self.out.cancel(stream, Refusal::Unroutable.code());
+                    return Ok(Then::Over);
+                }
+                if self.served_tracks.len() >= MAX_LISTINGS {
+                    self.out.cancel(stream, Refusal::Cancelled.code());
+                    return Ok(Then::Over);
+                }
+                self.served_tracks.insert(stream);
+                let Target { path, identity, node } = target;
+                self.events.push_back(Event::Tracks { stream, path, identity, node });
                 Ok(Then::More)
             }
             Kind::Auth { is_known } => {
@@ -806,12 +944,59 @@ impl Peer {
             Kind::Carried { sub } => {
                 let info = read(track::read_datagrams_info(r))?;
                 let sub = *sub;
+                let mut flush = false;
                 if let Some(carried) = self.carried.get_mut(&sub) {
                     if std::mem::replace(&mut carried.is_known, true) {
                         return Ok(Then::Close(Fault::Violation));
                     }
                     self.events.push_back(Event::DatagramsInfo { sub, info });
+                    flush = true;
                 }
+                if flush {
+                    self.flush_datagrams(sub, host);
+                }
+                Ok(Then::More)
+            }
+            Kind::Listing { list, names } => {
+                if self.theirs.is_none() {
+                    return Ok(Then::Wait(Hold::Session));
+                }
+                let change = read(tracks::read_answer(r))?;
+                if matches!(change, TracksAnswer::Incomplete) && !self.has_track_resync() {
+                    return Ok(Then::Close(Fault::Violation));
+                }
+                match &change {
+                    TracksAnswer::Add { name, info } => {
+                        if names.has(info.kind(), name) {
+                            return Ok(Then::Close(Fault::Violation));
+                        }
+                        if names.is_full() || !self.listed_total.take() {
+                            self.listed_total.release(names.len());
+                            *names = Names::new();
+                            let list = *list;
+                            self.listing.remove(&list);
+                            self.out.cancel(stream, Refusal::Cancelled.code());
+                            self.events.push_back(Event::TracksLost { list });
+                            return Ok(Then::Over);
+                        }
+                        if !names.take(&change) {
+                            self.listed_total.release(1);
+                            return Ok(Then::Close(Fault::Violation));
+                        }
+                    }
+                    TracksAnswer::Remove { .. } | TracksAnswer::Finish { .. } => {
+                        if !names.take(&change) {
+                            return Ok(Then::Close(Fault::Violation));
+                        }
+                        self.listed_total.release(1);
+                    }
+                    TracksAnswer::Synced | TracksAnswer::Incomplete => {
+                        if !names.take(&change) {
+                            return Ok(Then::Close(Fault::Violation));
+                        }
+                    }
+                }
+                self.events.push_back(Event::Listed { list: *list, change });
                 Ok(Then::More)
             }
             Kind::Verdicts { .. } => {
@@ -908,6 +1093,12 @@ impl Peer {
             Kind::Goaway { is_known: true } => self.out.fin(stream),
             // It hears the answer all the same.
             Kind::Track { is_known: true } => {}
+            Kind::Tracks { is_known: true } => {
+                if self.served_tracks.contains(&stream) {
+                    self.refuse(stream, Refusal::Cancelled);
+                    self.events.push_back(Event::Gone { stream });
+                }
+            }
             Kind::Answers { sub } => self.lost(sub),
             Kind::Info { sub } => self.lost(sub),
             Kind::Carried { sub } => {
@@ -916,6 +1107,13 @@ impl Peer {
                     self.events.push_back(Event::Ended { sub });
                 } else {
                     self.lost(sub);
+                }
+            }
+            Kind::Listing { list, names } => {
+                self.listed_total.release(names.len());
+                if self.listing.remove(&list).is_some() {
+                    self.out.fin(stream);
+                    self.events.push_back(Event::TracksEnded { list });
                 }
             }
             // What it said last stands: a refusal, unless it said nothing.
@@ -931,6 +1129,7 @@ impl Peer {
             | Kind::Subscribe { .. }
             | Kind::Datagrams { .. }
             | Kind::Track { .. }
+            | Kind::Tracks { .. }
             | Kind::Auth { .. }
             | Kind::Goaway { .. } => {
                 self.close(Fault::Violation);
@@ -951,17 +1150,28 @@ impl Peer {
         match reading.kind {
             Kind::Group(Some(Coming { header, frames: Some(_) })) => host.done(header.id, header.key, Over::Cut),
             Kind::Setup { is_read: false } | Kind::Announce => self.close(Fault::Violation),
-            Kind::Subscribe { is_known: true } | Kind::Datagrams { is_known: true } => {
+            Kind::Subscribe { is_known: true } | Kind::Datagrams { is_known: true } | Kind::Tracks { is_known: true } => {
                 if self.is_served(stream) {
                     self.refuse(stream, Refusal::Cancelled);
                     self.events.push_back(Event::Gone { stream });
                 }
+            }
+            Kind::Track { is_known: true } => {
+                self.out.reset(stream, Refusal::Cancelled.code());
+                self.events.push_back(Event::Gone { stream });
             }
             Kind::Auth { .. } => {
                 self.out.reset(stream, Refusal::Cancelled.code());
                 self.events.push_back(Event::Withdrawn { stream });
             }
             Kind::Answers { sub } | Kind::Info { sub } | Kind::Carried { sub } => self.lost(sub),
+            Kind::Listing { list, names } => {
+                self.listed_total.release(names.len());
+                self.out.reset(stream, Refusal::Cancelled.code());
+                if self.listing.remove(&list).is_some() {
+                    self.events.push_back(Event::TracksLost { list });
+                }
+            }
             Kind::Verdicts { is_known } => {
                 self.decided(stream);
                 self.out.reset(stream, Refusal::Cancelled.code());
@@ -975,6 +1185,7 @@ impl Peer {
             | Kind::Subscribe { .. }
             | Kind::Datagrams { .. }
             | Kind::Track { .. }
+            | Kind::Tracks { .. }
             | Kind::Goaway { .. }
             | Kind::Over => self.out.reset(stream, Refusal::Cancelled.code()),
         }
@@ -998,7 +1209,7 @@ impl Peer {
     }
 
     fn is_served(&self, request: u64) -> bool {
-        self.served.contains_key(&request) || self.carrying.contains_key(&request)
+        self.served.contains_key(&request) || self.carrying.contains_key(&request) || self.served_tracks.contains(&request)
     }
 }
 
@@ -1014,6 +1225,7 @@ fn bidi(number: u64) -> Option<Kind> {
     Some(match Bidi::new(number)? {
         Bidi::Subscribe => Kind::Subscribe { is_known: false },
         Bidi::Track => Kind::Track { is_known: false },
+        Bidi::Tracks => Kind::Tracks { is_known: false },
         Bidi::Auth => Kind::Auth { is_known: false },
         Bidi::Goaway => Kind::Goaway { is_known: false },
         Bidi::Datagrams => Kind::Datagrams { is_known: false },
@@ -1025,6 +1237,7 @@ fn bidi(number: u64) -> Option<Kind> {
 pub struct Groups<'a> {
     peer: &'a mut Peer,
     request: u64,
+    _pass: Pass<'a>,
 }
 
 impl Groups<'_> {

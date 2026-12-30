@@ -1,0 +1,278 @@
+//! TRACKS (0x8): listing the tracks of a broadcast, both ways.
+
+use std::collections::BTreeSet;
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+use moq_wire_lite::gate::Pass;
+use moq_wire_lite::session::{Listed, Refusal, TrackKind, TracksAnswer};
+use route_node::{Permit, RouteNode};
+
+use crate::peer::Peer;
+use crate::track;
+use crate::wire::{self, MAX_MESSAGE, Target};
+
+/// The most tracks that a peer may list of one broadcast (matches shipping `rs/moq-net`'s per-session default).
+pub const MAX_TRACKS: usize = MAX_SESSION_TRACKS;
+
+/// The most tracks that a peer may have one session hold across all listings at once.
+pub const MAX_SESSION_TRACKS: usize = 100_000;
+
+/// The most concurrent TRACKS streams that a peer may ask one session to serve.
+pub const MAX_LISTINGS: usize = 16_384;
+
+const TRACKS_ADD: u64 = 0x0;
+const TRACKS_REMOVE: u64 = 0x1;
+const TRACKS_FINISH: u64 = 0x2;
+const SYNCED: u64 = 0x4;
+const TRACKS_INCOMPLETE: u64 = 0x5;
+
+const KIND_TRACK: u64 = 0x0;
+const KIND_DATAGRAMS: u64 = 0x1;
+
+/// Sent by the subscriber on a Tracks Stream (0x8) to list one broadcast's tracks.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Tracks {
+    pub target: Target,
+}
+
+impl Tracks {
+    pub fn read(r: &mut Decoder<'_>) -> Result<Tracks, DecodeError> {
+        let mut body = wire::body(r, MAX_MESSAGE)?;
+        let read = Target::read(&mut body);
+        wire::whole(&body, read).map(|target| Tracks { target })
+    }
+
+    pub fn put(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        let mut body = wire::begin();
+        self.target.put(&mut body)?;
+        wire::put(w, body)
+    }
+}
+
+fn read_kind(r: &mut Decoder<'_>) -> Result<TrackKind, DecodeError> {
+    match r.varint()? {
+        KIND_TRACK => Ok(TrackKind::Groups),
+        KIND_DATAGRAMS => Ok(TrackKind::Datagrams),
+        _ => Err(DecodeError::InvalidValue),
+    }
+}
+
+fn put_kind(w: &mut Encoder, kind: TrackKind) -> Result<(), EncodeError> {
+    w.varint(match kind {
+        TrackKind::Groups => KIND_TRACK,
+        TrackKind::Datagrams => KIND_DATAGRAMS,
+    })
+}
+
+/// Reads one publisher event on a Tracks Stream.
+pub fn read_answer(r: &mut Decoder<'_>) -> Result<TracksAnswer, DecodeError> {
+    let typ = r.varint()?;
+    let mut body = wire::body(r, MAX_MESSAGE)?;
+    let read = answer_fields(typ, &mut body);
+    wire::whole(&body, read)
+}
+
+fn answer_fields(typ: u64, r: &mut Decoder<'_>) -> Result<TracksAnswer, DecodeError> {
+    match typ {
+        TRACKS_ADD => {
+            let kind = read_kind(r)?;
+            let name = String::from(r.str()?);
+            let info = match kind {
+                TrackKind::Groups => Listed::Groups(track::read_info(r)?),
+                TrackKind::Datagrams => Listed::Datagrams(track::read_datagrams_info(r)?),
+            };
+            Ok(TracksAnswer::Add { name, info })
+        }
+        TRACKS_REMOVE => {
+            let kind = read_kind(r)?;
+            Ok(TracksAnswer::Remove { kind, name: String::from(r.str()?) })
+        }
+        TRACKS_FINISH => {
+            let kind = read_kind(r)?;
+            Ok(TracksAnswer::Finish { kind, name: String::from(r.str()?) })
+        }
+        SYNCED => Ok(TracksAnswer::Synced),
+        TRACKS_INCOMPLETE => Ok(TracksAnswer::Incomplete),
+        _ => Err(DecodeError::InvalidValue),
+    }
+}
+
+/// Writes one publisher event on a Tracks Stream.
+pub fn put_answer(change: &TracksAnswer, w: &mut Encoder) -> Result<(), EncodeError> {
+    let mut body = wire::begin();
+    let typ = match change {
+        TracksAnswer::Add { name, info } => {
+            put_kind(&mut body, info.kind())?;
+            body.string(name)?;
+            match info {
+                Listed::Groups(info) => track::put_info(info, &mut body)?,
+                Listed::Datagrams(info) => track::put_datagrams_info(info, &mut body)?,
+            }
+            TRACKS_ADD
+        }
+        TracksAnswer::Remove { kind, name } => {
+            put_kind(&mut body, *kind)?;
+            body.string(name)?;
+            TRACKS_REMOVE
+        }
+        TracksAnswer::Finish { kind, name } => {
+            put_kind(&mut body, *kind)?;
+            body.string(name)?;
+            TRACKS_FINISH
+        }
+        TracksAnswer::Synced => SYNCED,
+        TracksAnswer::Incomplete => TRACKS_INCOMPLETE,
+    };
+    let bytes = body.finish();
+    if bytes.len() > MAX_MESSAGE {
+        return Err(EncodeError::TooLarge);
+    }
+    w.varint(typ)?;
+    w.bytes(&bytes)
+}
+
+/// Bounded counter of all tracks a peer's outbound listings currently hold across a session.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct TrackCount {
+    total: usize,
+    ghost few: { total ≤ 100000 },
+}
+
+impl TrackCount {
+    pub(crate) fn new() -> TrackCount {
+        TrackCount { total: 0 }
+    }
+
+    pub(crate) fn take(&mut self) -> bool {
+        if self.total >= MAX_SESSION_TRACKS {
+            return false;
+        }
+        self.total += 1;
+        true
+    }
+
+    pub(crate) fn release(&mut self, count: usize) {
+        self.total = self.total.saturating_sub(count);
+    }
+}
+
+/// What a listing has so far, from which both sides tell which change makes sense.
+#[derive(Clone, Drop)]
+pub struct Names {
+    groups: BTreeSet<String>,
+    datagrams: BTreeSet<String>,
+    is_complete: bool,
+}
+
+impl Names {
+    pub fn new() -> Names {
+        Names { groups: BTreeSet::new(), datagrams: BTreeSet::new(), is_complete: false }
+    }
+
+    fn of(&mut self, kind: TrackKind) -> &mut BTreeSet<String> {
+        match kind {
+            TrackKind::Groups => &mut self.groups,
+            TrackKind::Datagrams => &mut self.datagrams,
+        }
+    }
+
+    pub fn has(&self, kind: TrackKind, name: &str) -> bool {
+        match kind {
+            TrackKind::Groups => self.groups.contains(name),
+            TrackKind::Datagrams => self.datagrams.contains(name),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.groups.len().saturating_add(self.datagrams.len())
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.len() >= MAX_TRACKS
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.is_complete
+    }
+
+    /// False, and it is as it was, for a change that no listing has here: one that adds a track again or past `MAX_TRACKS`,
+    /// takes away one that isn't listed, completes one that is complete, or marks incomplete one that isn't synced.
+    pub fn take(&mut self, change: &TracksAnswer) -> bool {
+        match change {
+            TracksAnswer::Add { name, info } => {
+                if self.is_full() {
+                    return false;
+                }
+                self.of(info.kind()).insert(name.clone())
+            }
+            TracksAnswer::Remove { kind, name } | TracksAnswer::Finish { kind, name } => self.of(*kind).remove(name),
+            TracksAnswer::Synced => !std::mem::replace(&mut self.is_complete, true),
+            TracksAnswer::Incomplete => std::mem::replace(&mut self.is_complete, false),
+        }
+    }
+}
+
+/// A request of the peer for the tracks of a broadcast. It is linear, for it has the subscribe [`Permit`], and only
+/// [`Listing::close`] or [`Listing::drop_gone`] uses it up.
+pub struct Listing {
+    stream: u64,
+    permit: Permit,
+    names: Names,
+    /// Both sides offered `TRACK_RESYNC` in `SETUP`.
+    resync: bool,
+    /// Once `SYNCED` went out on a session without `TRACK_RESYNC` (0.22.3 compatibility).
+    was_synced: bool,
+}
+
+impl Listing {
+    /// Answers a TRACKS request that came on `stream`. The `permit` is for its broadcast's subscribe path.
+    pub fn new(stream: u64, permit: Permit, resync: bool) -> Listing {
+        Listing { stream, permit, names: Names::new(), resync, was_synced: false }
+    }
+
+    pub fn stream(&self) -> u64 {
+        self.stream
+    }
+
+    /// Whether the stream has room for another listing event.
+    pub fn may_tell(&self, peer: &Peer) -> bool {
+        peer.may_answer(self.stream)
+    }
+
+    /// Tells the peer. False if it isn't told, and then the listing has to be closed: the permit isn't active, or the change
+    /// makes no sense.
+    pub fn tell(&mut self, routes: &RouteNode, change: &TracksAnswer, peer: &mut Peer) -> bool {
+        let Some(pass) = Pass::check(routes, &self.permit) else { return false };
+        if !self.resync {
+            match change {
+                TracksAnswer::Incomplete => return self.was_synced,
+                TracksAnswer::Synced if self.was_synced => return true,
+                TracksAnswer::Synced => self.was_synced = true,
+                TracksAnswer::Add { .. } | TracksAnswer::Remove { .. } | TracksAnswer::Finish { .. } => {}
+            }
+        }
+        self.names.take(change) && peer.write_tracks(self.stream, change, pass)
+    }
+
+    /// False once the permit was revoked. Then it has to be closed, even if there is nothing to tell.
+    pub fn is_active(&self, routes: &RouteNode) -> bool {
+        Pass::check(routes, &self.permit).is_some()
+    }
+
+    /// No more comes. Without a refusal, the broadcast ended. The peer is told `Unauthorized` if that is why.
+    pub fn close(self, why: Option<Refusal>, routes: &mut RouteNode, peer: &mut Peer) {
+        let why = if self.is_active(routes) { why } else { Some(Refusal::Unauthorized) };
+        let Listing { stream, permit, names: _, resync: _, was_synced: _ } = self;
+        match why {
+            Some(why) => peer.refuse(stream, why),
+            None => peer.finish(stream),
+        }
+        routes.end_permit(permit);
+    }
+
+    /// Releases the permit once the peer's session is already gone.
+    pub fn drop_gone(self, routes: &mut RouteNode) {
+        let Listing { stream: _, permit, names: _, resync: _, was_synced: _ } = self;
+        routes.end_permit(permit);
+    }
+}

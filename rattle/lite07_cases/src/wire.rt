@@ -1,7 +1,8 @@
 //! A session of whichever version its peer speaks.
 
-use kixel_net::Prefixes;
+use kixel_net::{Identity, Path, Prefixes};
 use kixel_route::{Msg, NodeName};
+use moq_wire_lite::gate::{Pass, TrackReply};
 use moq_wire_lite::range::{Range, Retune};
 use moq_wire_lite::session::{DatagramsInfo, Event, Fault, Host, Refusal, TrackInfo, Wanted};
 use moq_wire_lite::stream::{Out, Outbox};
@@ -10,6 +11,8 @@ use moq_wire_lite06::peer::Peer as Older;
 use moq_wire_lite06::wire::Version;
 use moq_wire_lite07::peer::Peer as Seven;
 use moq_wire_lite07::session::{Setup, Verdict};
+use moq_wire_lite07::tracks::Listing;
+use route_node::{Permit, RouteNode};
 
 /// What a session is for.
 #[derive(Clone, Copy, Drop)]
@@ -45,6 +48,7 @@ impl Wire {
             let mut setup = Setup::new();
             setup.node = if how.is_relay { Some(me) } else { None };
             setup.cost = Some(how.cost);
+            setup.track_resync = true;
             return Some(Wire::Seven(Seven::over(setup, out, hello)));
         }
         Some(Wire::Older(Older::over(Version::new(version)?, me.relay, how.cost, seed, out, hello)))
@@ -65,6 +69,30 @@ impl Wire {
             Wire::Hello { .. } => false,
             Wire::Seven(_) => false,
             Wire::Older(_) => true,
+        }
+    }
+
+    /// Whether its version bridges datagram tracks over SUBSCRIBE + TRACK (moq-lite-05 and -06).
+    pub fn has_legacy_datagrams(&self) -> bool {
+        match self {
+            Wire::Hello { .. } | Wire::Seven(_) => false,
+            Wire::Older(peer) => peer.version().has_datagrams(),
+        }
+    }
+
+    /// Whether `request` is a legacy FETCH stream rather than a SUBSCRIBE stream.
+    pub fn is_fetch(&self, request: u64) -> bool {
+        match self {
+            Wire::Hello { .. } | Wire::Seven(_) => false,
+            Wire::Older(peer) => peer.is_fetch(request),
+        }
+    }
+
+    /// Whether a peer's legacy TRACK stream is still open on its send side.
+    pub fn is_track_open(&self, stream: u64) -> bool {
+        match self {
+            Wire::Hello { .. } | Wire::Seven(_) => false,
+            Wire::Older(peer) => peer.is_track_open(stream),
         }
     }
 
@@ -171,24 +199,49 @@ impl Wire {
         }
     }
 
-    /// `None` if the version has no datagram tracks.
+    /// `None` if the version has no TRACKS stream (0x8).
+    pub fn tracks(&mut self, path: &Path, identity: Option<&Identity>, node: Option<NodeName>) -> Option<u64> {
+        match self {
+            Wire::Seven(peer) => Some(peer.tracks(path, identity, node)),
+            Wire::Hello { .. } | Wire::Older(_) => None,
+        }
+    }
+
+    pub fn unlist(&mut self, list: u64) {
+        if let Wire::Seven(peer) = self {
+            peer.unlist(list);
+        }
+    }
+
+    pub fn accept_tracks(&self, stream: u64, permit: Permit) -> Result<Listing, Permit> {
+        match self {
+            Wire::Seven(peer) => Ok(Listing::new(stream, permit, peer.has_track_resync())),
+            Wire::Hello { .. } | Wire::Older(_) => Err(permit),
+        }
+    }
+
+    /// `None` if the version has no datagrams at all (below moq-lite-05).
     pub fn datagrams(&mut self, wanted: &Wanted, priority: i8) -> Option<u64> {
         match self {
             Wire::Hello { .. } => None,
             Wire::Seven(peer) => Some(peer.datagrams(wanted, priority)),
-            Wire::Older(_) => None,
+            Wire::Older(peer) => peer.datagrams(wanted, priority),
         }
     }
 
     pub fn prioritize(&mut self, sub: u64, priority: i8) {
-        if let Wire::Seven(peer) = self {
-            peer.prioritize(sub, priority);
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.prioritize(sub, priority),
+            Wire::Older(peer) => peer.prioritize(sub, priority),
         }
     }
 
-    pub fn describe_datagrams(&mut self, request: u64, info: &DatagramsInfo) {
-        if let Wire::Seven(peer) = self {
-            peer.describe_datagrams(request, info);
+    pub fn describe_datagrams(&mut self, request: u64, info: &DatagramsInfo, pass: Pass<'_>) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.describe_datagrams(request, info, pass),
+            Wire::Older(peer) => peer.describe_datagrams(request, info, pass),
         }
     }
 
@@ -196,19 +249,31 @@ impl Wire {
         match self {
             Wire::Hello { .. } => false,
             Wire::Seven(peer) => peer.may_datagram(),
-            Wire::Older(_) => false,
+            Wire::Older(peer) => peer.may_datagram(),
         }
     }
 
-    pub fn datagram(&mut self, request: u64, ts: u64, payload: &[u8]) {
-        if let Wire::Seven(peer) = self {
-            peer.datagram(request, ts, payload);
+    pub fn datagram(&mut self, request: u64, ts: u64, payload: &[u8], pass: Pass<'_>) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.datagram(request, ts, payload, pass),
+            Wire::Older(peer) => peer.datagram(request, ts, payload, pass),
+        }
+    }
+
+    pub fn finish_datagrams(&mut self, request: u64) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.finish(request),
+            Wire::Older(peer) => peer.finish_datagrams(request),
         }
     }
 
     pub fn recv_datagram<H: Host>(&mut self, bytes: &[u8], host: &mut H) {
-        if let Wire::Seven(peer) = self {
-            peer.recv_datagram(bytes, host);
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.recv_datagram(bytes, host),
+            Wire::Older(peer) => peer.recv_datagram(bytes, host),
         }
     }
 
@@ -243,11 +308,22 @@ impl Wire {
         }
     }
 
-    pub fn describe(&mut self, request: u64, info: &TrackInfo) {
+    pub fn describe(&mut self, stream: u64, info: &TrackInfo, routes: &RouteNode, permit: &Permit) -> bool {
         match self {
-            Wire::Hello { .. } => {}
-            Wire::Seven(peer) => peer.describe(request, info),
-            Wire::Older(peer) => peer.describe(request, info),
+            Wire::Hello { .. } => false,
+            Wire::Seven(peer) => peer.describe(stream, info, routes, permit),
+            Wire::Older(peer) => peer.describe(stream, info, routes, permit),
+        }
+    }
+
+    pub fn answer_track(&mut self, reply: TrackReply, info: &TrackInfo, routes: &mut RouteNode) -> bool {
+        match self {
+            Wire::Hello { .. } => {
+                let _ = reply.end(routes);
+                false
+            }
+            Wire::Seven(peer) => peer.answer_track(reply, info, routes),
+            Wire::Older(peer) => peer.answer_track(reply, info, routes),
         }
     }
 
@@ -267,11 +343,11 @@ impl Wire {
         }
     }
 
-    pub fn frame_as(&mut self, request: u64, info: &TrackInfo, is_meta: bool) {
+    pub fn frame_as(&mut self, request: u64, info: &TrackInfo, is_meta: bool, pass: Pass<'_>) {
         match self {
             Wire::Hello { .. } => {}
-            Wire::Seven(peer) => peer.frame_as(request, info, is_meta),
-            Wire::Older(peer) => peer.frame_as(request, info),
+            Wire::Seven(peer) => peer.frame_as(request, info, is_meta, pass),
+            Wire::Older(peer) => peer.frame_as(request, info, pass),
         }
     }
 
@@ -308,6 +384,11 @@ impl Wire {
                 let (out, stream) = hello.finish();
                 if let Some(wire) = Wire::over(version, me, how, seed, out, Some(stream)) {
                     *self = wire;
+                    if version <= 2 && is_end {
+                        if let Wire::Older(peer) = self {
+                            peer.recv(stream, &[], true, host);
+                        }
+                    }
                 }
             }
             Wire::Seven(peer) => peer.recv(stream, bytes, is_end, host),

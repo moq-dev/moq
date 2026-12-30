@@ -1,25 +1,82 @@
 //! One datagram track: who brings it, and everyone who reads it.
 
+use kio::clock::Instant;
 use kixel_route::Broadcast;
 use live_datagrams::{Datagram, LiveDatagrams, Next, Reader};
-use kio::clock::Instant;
+use moq_wire_lite::gate::{Pass, TrackReply};
 use moq_wire_lite::session::DatagramsInfo;
-use route_node::{BroadcastRef, PeerId, RouteNode};
+use route_node::{BroadcastRef, PeerId, Permit, RouteNode};
 use slab_store::store::StreamSlab;
 use waiters::Owed;
 
 /// The most datagrams that a track keeps for those who read slowly.
 const KEPT: u32 = 256;
 
-/// A peer that reads the track.
-#[derive(Drop)]
+/// A peer that reads the track. Linear because it holds its subscribe [`Permit`].
 pub struct Viewer {
     pub conn: u64,
     pub request: u64,
     pub peer: PeerId,
     pub priority: i8,
-    /// Once the peer was told what the track is.
+    pub permit: Permit,
+    /// True for a moq-lite-05 or -06 viewer whose datagrams travel on a SUBSCRIBE stream.
+    pub is_legacy: bool,
+    /// True when riding alongside a live stream track on a moq-lite-05 or -06 SUBSCRIBE: never refuses or finishes the stream alone.
+    pub is_shared: bool,
+    /// Whether the viewer was already given `DatagramsInfo`.
+    is_described: bool,
+    reader: Reader,
+}
+
+impl Viewer {
+    pub fn end(self, routes: &mut RouteNode) {
+        let Viewer {
+            conn: _,
+            request: _,
+            peer: _,
+            priority: _,
+            permit,
+            is_legacy: _,
+            is_shared: _,
+            is_described: _,
+            reader: _,
+        } = self;
+        routes.end_permit(permit);
+    }
+}
+
+/// A legacy moq-lite-05 or -06 TRACK request falling back to this datagram track.
+pub struct Asking {
+    pub conn: u64,
+    pub peer: PeerId,
+    pub reply: TrackReply,
+    /// Reader captured when the TRACK fell back, so datagrams arriving alongside info are preserved.
+    pub reader: Reader,
+}
+
+impl Asking {
+    pub fn end(self, routes: &mut RouteNode) -> u64 {
+        let Asking { conn: _, peer: _, reply, reader: _ } = self;
+        reply.end(routes)
+    }
+}
+
+/// An answered legacy moq-lite-05 or -06 TRACK stream holding its reader position until SUBSCRIBE arrives or TRACK closes.
+pub struct Hold {
+    pub conn: u64,
+    pub stream: u64,
+    pub peer: PeerId,
+    pub permit: Permit,
+    /// True when riding beside a stream track answered by `Hosted::describe`.
+    pub is_shared: bool,
     reader: Option<Reader>,
+}
+
+impl Hold {
+    pub fn end(self, routes: &mut RouteNode) {
+        let Hold { conn: _, stream: _, peer: _, permit, is_shared: _, reader: _ } = self;
+        routes.end_permit(permit);
+    }
 }
 
 /// The subscription that brings it.
@@ -48,9 +105,13 @@ pub struct Cast {
     pub title: String,
     pub name: BroadcastRef,
     pub viewers: Vec<Viewer>,
+    pub asking: Vec<Asking>,
+    pub holds: Vec<Hold>,
     pub source: Option<Source>,
+    /// Set when a moq-lite-05/06 stream subscription (`Hosted`) feeds this cast lazily without a dedicated source.
+    pub fed_by: Option<u32>,
     live: LiveDatagrams,
-    info: Option<DatagramsInfo>,
+    pub info: Option<DatagramsInfo>,
     /// Its publisher ended it, so nobody is asked for more.
     pub is_over: bool,
     /// Who was to bring it doesn't.
@@ -61,18 +122,60 @@ impl Cast {
     /// Without a routing reference left, it gives `name` back.
     pub fn new(number: u32, broadcast: Broadcast, title: String, name: BroadcastRef, slab: &mut StreamSlab) -> Result<Cast, BroadcastRef> {
         let Some(live) = LiveDatagrams::new(None, KEPT, slab) else { return Err(name) };
-        Ok(Cast { number, broadcast, title, name, viewers: Vec::new(), source: None, live, info: None, is_over: false, is_refused: false })
+        Ok(Cast {
+            number,
+            broadcast,
+            title,
+            name,
+            viewers: Vec::new(),
+            asking: Vec::new(),
+            holds: Vec::new(),
+            source: None,
+            fed_by: None,
+            live,
+            info: None,
+            is_over: false,
+            is_refused: false,
+        })
     }
 
     pub fn close(self, routes: &mut RouteNode, slab: &mut StreamSlab, woken: &mut Vec<Owed>) {
-        let Cast { number: _, broadcast: _, title: _, name, viewers: _, source: _, live, info: _, is_over: _, is_refused: _ } = self;
-        let mut live = live;
+        let Cast {
+            number: _,
+            broadcast: _,
+            title: _,
+            name,
+            mut viewers,
+            mut asking,
+            mut holds,
+            source: _,
+            fed_by: _,
+            mut live,
+            info: _,
+            is_over: _,
+            is_refused: _,
+        } = self;
+        'viewers: while let Some(viewer) = viewers.pop() {
+            viewer.end(routes);
+        }
+        viewers.destroy_empty();
+        'asking: while let Some(it) = asking.pop() {
+            let _ = it.end(routes);
+        }
+        asking.destroy_empty();
+        'holds: while let Some(hold) = holds.pop() {
+            hold.end(routes);
+        }
+        holds.destroy_empty();
         live.close(slab, woken);
         routes.release(name);
     }
 
     /// The most that anyone wants it.
     pub fn priority(&self) -> i8 {
+        if self.viewers.is_empty() {
+            return 0;
+        }
         let mut most = i8::MIN;
         for viewer in self.viewers.iter() {
             most = most.max(viewer.priority);
@@ -80,19 +183,86 @@ impl Cast {
         most
     }
 
-    pub fn view(&mut self, conn: u64, request: u64, peer: PeerId, priority: i8) {
-        self.viewers.push(Viewer { conn, request, peer, priority, reader: None });
+    /// Whether any viewer, asking request, or hold requires a dedicated upstream datagram subscription.
+    pub fn has_primary(&self) -> bool {
+        !self.asking.is_empty()
+            || self.viewers.iter().any(|viewer| !viewer.is_shared)
+            || self.holds.iter().any(|hold| !hold.is_shared)
+    }
+
+    /// Whether nothing keeps this cast alive.
+    pub fn is_empty(&self) -> bool {
+        self.viewers.is_empty() && self.asking.is_empty() && self.holds.is_empty()
+    }
+
+    /// Captures a reader at the current tail of the datagram track.
+    pub fn reader(&self) -> Reader {
+        self.live.reader(None)
+    }
+
+    /// Queues a legacy TRACK request waiting on this datagram track's info, capturing its reader position immediately.
+    pub fn ask(&mut self, conn: u64, peer: PeerId, reply: TrackReply) {
+        let reader = self.live.reader(None);
+        self.asking.push(Asking { conn, peer, reply, reader });
+    }
+
+    /// Retains a passive reader from an answered legacy TRACK until a paired SUBSCRIBE adopts it or TRACK closes.
+    pub fn hold(&mut self, conn: u64, stream: u64, peer: PeerId, permit: Permit, is_shared: bool, reader: Reader) {
+        self.holds.push(Hold { conn, stream, peer, permit, is_shared, reader: Some(reader) });
+    }
+
+    pub fn view(
+        &mut self,
+        conn: u64,
+        request: u64,
+        peer: PeerId,
+        priority: i8,
+        permit: Permit,
+        is_legacy: bool,
+        is_shared: bool,
+    ) {
+        let mut adopted = None;
+        if is_legacy {
+            'holds: for hold in self.holds.iter_mut() {
+                if hold.conn == conn {
+                    if let Some(reader) = hold.reader.take() {
+                        adopted = Some(reader);
+                        break;
+                    }
+                }
+            }
+        }
+        let reader = match adopted {
+            Some(reader) => reader,
+            None => self.live.reader(None),
+        };
+        self.viewers.push(Viewer {
+            conn,
+            request,
+            peer,
+            priority,
+            permit,
+            is_legacy,
+            is_shared,
+            is_described: false,
+            reader,
+        });
     }
 
     /// The peer that reads it at `at`, and by which request.
-    pub fn viewer(&self, at: usize) -> Option<(u64, u64)> {
+    pub fn viewer(&self, at: usize) -> Option<(u64, u64, bool, bool)> {
         let viewer = self.viewers.get(at)?;
-        Some((viewer.conn, viewer.request))
+        Some((viewer.conn, viewer.request, viewer.is_legacy, viewer.is_shared))
     }
 
-    pub fn remove(&mut self, at: usize) {
+    pub fn pass<'a>(&'a self, at: usize, routes: &'a RouteNode) -> Option<Pass<'a>> {
+        let viewer = self.viewers.get(at)?;
+        Pass::check(routes, &viewer.permit)
+    }
+
+    pub fn remove(&mut self, at: usize, routes: &mut RouteNode) {
         if at < self.viewers.len() {
-            self.viewers.remove(at);
+            self.viewers.remove(at).end(routes);
         }
     }
 
@@ -105,6 +275,7 @@ impl Cast {
     }
 
     pub fn find(&self, conn: u64, request: u64) -> Option<usize>
+        ensures { (it : ℕ) → result ≡ Some it → it < length self.now.viewers }
     {
         'viewers: for at in 0..self.viewers.len() {
             if self.viewers[at].conn == conn && self.viewers[at].request == request {
@@ -114,9 +285,68 @@ impl Cast {
         None
     }
 
+    pub fn find_asking(&self, conn: u64, stream: u64) -> Option<usize>
+        ensures { (it : ℕ) → result ≡ Some it → it < length self.now.asking }
+    {
+        'asking: for at in 0..self.asking.len() {
+            if self.asking[at].conn == conn && self.asking[at].reply.stream() == stream {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    pub fn find_hold(&self, conn: u64, stream: u64) -> Option<usize>
+        ensures { (it : ℕ) → result ≡ Some it → it < length self.now.holds }
+    {
+        'holds: for at in 0..self.holds.len() {
+            if self.holds[at].conn == conn && self.holds[at].stream == stream {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// Whether `conn` has an unadopted legacy TRACK hold on this cast.
+    pub fn has_hold_for(&self, conn: u64) -> bool {
+        self.holds.iter().any(|hold| hold.conn == conn && hold.reader.is_some())
+    }
+
+    pub fn remove_hold(&mut self, at: usize, routes: &mut RouteNode) {
+        if at < self.holds.len() {
+            self.holds.remove(at).end(routes);
+        }
+    }
+
     /// Nothing that a session wanted, or brought, counts any more.
-    pub fn leave(&mut self, conn: u64) {
-        self.viewers.retain(|viewer| viewer.conn != conn);
+    pub fn leave(&mut self, conn: u64, routes: &mut RouteNode) {
+        let mut at = 0;
+        'viewers: for _ in 0..self.viewers.len() {
+            let Some(viewer) = self.viewers.get(at) else { break };
+            if viewer.conn != conn {
+                at += 1;
+                continue;
+            }
+            self.viewers.remove(at).end(routes);
+        }
+        let mut at = 0;
+        'asking: for _ in 0..self.asking.len() {
+            let Some(it) = self.asking.get(at) else { break };
+            if it.conn != conn {
+                at += 1;
+                continue;
+            }
+            let _ = self.asking.remove(at).end(routes);
+        }
+        let mut at = 0;
+        'holds: for _ in 0..self.holds.len() {
+            let Some(hold) = self.holds.get(at) else { break };
+            if hold.conn != conn {
+                at += 1;
+                continue;
+            }
+            self.holds.remove(at).end(routes);
+        }
         if self.source.is_some_and(|source| source.conn == conn) {
             self.source = None;
         }
@@ -140,20 +370,21 @@ impl Cast {
     pub fn finish(&mut self, woken: &mut Vec<Owed>) {
         self.live.finish(woken);
         self.source = None;
+        self.fed_by = None;
         self.is_over = true;
     }
 
     /// Takes a step with the viewer at `at`. moq-lite-07 has no Max Delay for datagrams, so none is too old.
-    pub fn turn<'a>(&'a mut self, at: usize, now: Instant, slab: &'a StreamSlab) -> Turn<'a> {
+    pub fn turn<'a>(&mut self, at: usize, now: Instant, slab: &'a StreamSlab) -> Turn<'a> {
         let Some(viewer) = self.viewers.get_mut(at) else { return Turn::Wait };
         let Some(info) = self.info else {
             return if self.is_over { Turn::End } else { Turn::Wait };
         };
-        let Some(reader) = &mut viewer.reader else {
-            viewer.reader = Some(self.live.reader(None));
+        if !viewer.is_described {
+            viewer.is_described = true;
             return Turn::Describe(info);
-        };
-        match self.live.poll(reader, now) {
+        }
+        match self.live.poll(&mut viewer.reader, now) {
             Next::Got { seq: _, datagram } => {
                 let payload: &[u8] = match &datagram.payload {
                     Some(piece) => match slab.get(piece) {

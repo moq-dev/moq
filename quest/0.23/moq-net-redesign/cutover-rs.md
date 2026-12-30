@@ -14,7 +14,7 @@ This is the atomic Rust cutover in Wave 4. It requires the Wave 0 crate-graph cl
   - Use std-only zero-`build-dep` `build.rs` invoking `snek rs emit` in Git checkouts (switching to `src/generated/` when `rattle_packaged` is set in published `.crate` tarballs or `docs.rs`, with `.gitignore` on `src/generated/`).
   - Split standalone published wire crates: `rs/moq-wire-lite` (`moq-lite-01..08` + `kixel-00` MoQ codecs), `rs/moq-wire-ietf` (`moq-transport` codecs), and `rs/moq-wire` facade (preserving `moq_net::version` without exposing `kixel-00-wip` in `moq_net::Version`, absorbing deleted `quest/0.23/moq-wire-crate.md`).
   - `rattle/lite07_cases/src/world.rt` shows what `moq_wire_lite06` and `moq_wire_lite07` need of their host: `moq_wire_lite06`'s `Hello` in front where the transport names no version, a bridge of its own for frame sizes alone (`Meta = 1`), and `flate2` for `Out::Inflate`. Call `resume` again by `deadline`, for the last groups of an older peer may be late, and mark `Closes` for local groups that end without a span. Act on what `Event::Ready` declares (the path with its token, role, and cost) and on the address of `Event::Goaway`. Port `rattle/lite07_cases/tests` along, and keep a test build of the last `0.22` `moq-net` as their other end once the in-tree one runs on Rattle.
-  - [wire-lite07-finish.md](/quest/0.23/moq-net-redesign/wire-lite07-finish.md) lands `moq-lite-07` Tracks Stream (`0x8`), `moq-lite-05`/`-06` datagram groups, and `#14932`'s 3 Major review fixes inside Rattle ahead of this PR; wire their host hooks here cleanly before deleting the legacy engine.
+  - `rattle/moq_wire_lite{,06,07}` now include `moq-lite-07` Tracks Stream (`0x8`), `moq-lite-05`/`-06` datagram groups, and `#14932`'s 3 Major review fixes (`Pass`/`TrackReply` permits, bounded `Feed::told` below `live_key`, and `moq-lite-03`/`-04` pre-start Drop replay); wire their host hooks here cleanly before deleting the legacy engine.
   - Wire `snek rs materialize` into `rs/manual.just` / `.github/workflows/release-rs.yml` and verify every published crate passes `snek rs verify-package` (offline `cargo check` and `cargo test` with `snek` removed from `PATH` and an empty cache, well below `crates.io`'s 10 MiB limit).
   - Ensure Nix sandbox builds (`rs/Cargo.nix`, `nix/`) build cleanly offline, and update `sh/dispatch.sh` + `quest.toml` inputs so edits under `rattle/**` trigger `rs` tests and checks.
 - **Public `rs/moq-net` API surface (`0.23` `phase = "breaking"`):**
@@ -62,7 +62,6 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 ## Required
 
 - [Refactor moq_lite08 and kixel_moq to unified streaming SUBSCRIBE](/quest/0.23/moq-net-redesign/wire-lite08-unified-subscribe.md) - ships zero-HoLB unified `SUBSCRIBE` (no `0x3 FETCH`), `Mode::Info`, `SUBSCRIBE_DROP(Reason)`, and frame-streaming pulls before Rust cutover
-- [Finish moq_wire_lite07/06 tracks stream, datagrams, and review fixes](/quest/0.23/moq-net-redesign/wire-lite07-finish.md) - completes `moq-lite-07` `0x8` Tracks Stream, `moq-lite-05`/`-06` datagram groups, and `#14932`'s 3 Major findings in Rattle ahead of Rust cutover
 
 ## Closes
 

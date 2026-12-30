@@ -29,6 +29,7 @@ exports = [
     "lite07_cases::world::impl-World::close",
     "lite07_cases::world::impl-World::new",
     "lite07_cases::world::impl-World::take",
+    "lite07_cases::world::feed_bounded_below_live_key_check",
     "lite07_cases::world::serve_live_end_check",
 ]
 

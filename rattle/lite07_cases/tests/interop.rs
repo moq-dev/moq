@@ -7,16 +7,18 @@ mod relay;
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use moq_net::{
-	Session, Timescale, Timestamp, broadcast,
+	Session, Timescale, Timestamp, broadcast::{self, Kind, Listed, TracksEvent},
 	datagram::{self, Datagram},
 	frame::Frame,
 	goaway::Goaway,
 	origin::{self, RouteOptions},
 	track::{self, Compression, Info, Order, Range, Refresh, Start, Subscription},
+	transport::poll::{RecvStream as _, SendStream as _, Session as _},
 };
 use lite07_cases::{Cut, LiveEnd, Op, Reply, State, serve_live_end_check};
-use relay::{Relay, dial, dial_as, dial_from, link, origin, soon};
+use relay::{Relay, dial, dial_as, dial_from, link, origin, raw, soon};
 
 fn timed() -> Info {
 	Info::default().with_timescale(Timescale::MILLI).with_max_age(None)
@@ -630,7 +632,7 @@ async fn a_bent_session_harms_only_itself() {
 			write(&track, key * 100);
 			kio::clock::sleep(Duration::from_millis(150)).await;
 		}
-		let _ = reader.await;
+		reader.await.expect("reader panicked");
 		assert!(chain.relays[0].is_open(other), "seed {seed}");
 		chain.close();
 	}
@@ -858,4 +860,283 @@ fn reverse_cause_closed_stays_plain_fin_through_moq_wire_lite() {
 			);
 		}
 	}
+}
+
+/// moq-lite-07 Tracks Stream (0x8) relays initial track and datagram listings, Synced, live additions, removals, finishes,
+/// and clean broadcast end across single and multi-hop relays.
+#[kio::test]
+async fn tracks_listing_goes_through() {
+	for relays in [1, 3] {
+		let mut video = None;
+		let mut dg = None;
+		let mut chain = Chain::new(relays, |route| {
+			video = route.broadcast().create_track("video", timed());
+			dg = route.broadcast().create_datagrams("voice", voice());
+		})
+		.await;
+		let video = video.unwrap();
+		let dg = dg.unwrap();
+
+		let mut listing = chain.remote.tracks().unwrap();
+		let mut initial = std::collections::HashMap::new();
+		loop {
+			match soon("initial tracks event", listing.next()).await.unwrap().unwrap() {
+				TracksEvent::Added { name, info, .. } => {
+					initial.insert((info.kind(), name.to_string()), info);
+				}
+				TracksEvent::Synced => break,
+				other => panic!("unexpected before Synced: {other:?}"),
+			}
+		}
+		assert_eq!(initial.len(), 2, "relays={relays}: {initial:?}");
+		match initial.get(&(Kind::Track, "video".into())).unwrap() {
+			Listed::Track(info) => assert_eq!(info.timescale, Some(Timescale::MILLI)),
+			other => panic!("expected Track, got {other:?}"),
+		}
+		match initial.get(&(Kind::Datagrams, "voice".into())).unwrap() {
+			Listed::Datagrams(info) => assert_eq!(*info, voice()),
+			other => panic!("expected Datagrams, got {other:?}"),
+		}
+
+		// Live add, finish, and drop (remove).
+		let audio = chain.route.as_ref().unwrap().broadcast().create_track("audio", timed()).unwrap();
+		match soon("audio added", listing.next()).await.unwrap().unwrap() {
+			TracksEvent::Added { name, info, .. } => {
+				assert_eq!(name.as_ref(), "audio");
+				assert_eq!(info.kind(), Kind::Track);
+			}
+			other => panic!("expected Added audio, got {other:?}"),
+		}
+
+		// Dropping the Finished guard removes the finished track from the broadcast's inventory and emits TRACKS_FINISH.
+		drop(video.finish().unwrap());
+		match soon("video finished", listing.next()).await.unwrap().unwrap() {
+			TracksEvent::Finished { kind, name, .. } => {
+				assert_eq!((kind, name.as_ref()), (Kind::Track, "video"));
+			}
+			other => panic!("expected Finished video, got {other:?}"),
+		}
+
+		drop(audio);
+		match soon("audio removed", listing.next()).await.unwrap().unwrap() {
+			TracksEvent::Removed { kind, name, .. } => {
+				assert_eq!((kind, name.as_ref()), (Kind::Track, "audio"));
+			}
+			other => panic!("expected Removed audio, got {other:?}"),
+		}
+
+		dg.finish();
+		match soon("voice finished", listing.next()).await.unwrap().unwrap() {
+			TracksEvent::Finished { kind, name, .. } => {
+				assert_eq!((kind, name.as_ref()), (Kind::Datagrams, "voice"));
+			}
+			other => panic!("expected Finished voice, got {other:?}"),
+		}
+
+		drop(chain.route.take());
+		assert!(soon("tracks stream end", listing.next()).await.unwrap().is_none(), "relays={relays}");
+		chain.close();
+	}
+}
+
+/// A Tracks Stream survives route failover and reconciles stale tracks; a 0.22.3 peer that did not offer TRACK_RESYNC in SETUP
+/// receives no TRACKS_INCOMPLETE (0x5) and no repeat SYNCED (0x4) while still getting live updates.
+#[kio::test]
+async fn tracks_listing_survives_route_failover_and_compat_peer() {
+	let (publisher, subscriber) = (origin(), origin());
+	let route = publisher.route("cam", RouteOptions::hidden()).unwrap();
+	let video = route.broadcast().create_track("video", timed()).unwrap();
+	route.announce().unwrap();
+
+	let (a, b) = (Relay::new(1), Relay::new(2));
+	link(&a, &b, 7);
+	let (_one, near) = dial(&a, 7, Some(&publisher), None).await;
+	let _other = dial(&b, 7, Some(&publisher), None).await;
+	let _far = dial(&a, 7, None, Some(&subscriber)).await;
+
+	// Standard moq-lite-07 moq-net subscriber (offers TRACK_RESYNC).
+	let mut listing = follow(&subscriber).await.tracks().unwrap();
+	let mut saw_video = false;
+	loop {
+		match soon("initial event", listing.next()).await.unwrap().unwrap() {
+			TracksEvent::Added { name, .. } if name.as_ref() == "video" => saw_video = true,
+			TracksEvent::Synced => break,
+			other => panic!("unexpected: {other:?}"),
+		}
+	}
+	assert!(saw_video);
+
+	// Raw 0.22.3 peer omitting TRACK_RESYNC in SETUP (empty Setup = [1, 1, 0]).
+	let (compat, compat_id) = raw(&a, 7);
+	let mut setup = compat.open_uni(Default::default()).await.unwrap();
+	setup.write_chunk(Bytes::from_static(&[1, 1, 0])).await.unwrap();
+	setup.finish().unwrap();
+	// Accept relay's AUTH stream and grant full scope.
+	let (mut verdict, _auth_recv) = soon("compat relay auth", compat.accept_bi()).await.unwrap();
+	verdict.write_chunk(Bytes::from_static(&[0, 5, 1, 0, 1, 0, 0])).await.unwrap();
+	// Present empty token to relay.
+	let (mut auth_send, _auth_verdict) = compat.open_bi(Default::default()).await.unwrap();
+	auth_send.write_chunk(Bytes::from_static(&[7, 1, 0])).await.unwrap();
+	kio::clock::sleep(Duration::from_millis(50)).await;
+
+	// Open TRACKS (0x8) for "cam" on compat peer.
+	let (mut tracks_send, mut tracks_recv) = compat.open_bi(Default::default()).await.unwrap();
+	tracks_send.write_chunk(Bytes::from_static(&[8, 7, 3, b'c', b'a', b'm', 0, 0, 0])).await.unwrap();
+	let mut compat_buf = Vec::new();
+	soon("compat initial sync", async {
+		while !compat_buf.windows(2).any(|w| w == [4, 0]) {
+			let chunk = tracks_recv.read_chunk(4096).await.unwrap().unwrap();
+			compat_buf.extend_from_slice(&chunk);
+		}
+	})
+	.await;
+	let initial_len = compat_buf.len();
+
+	// Fail over from direct path `near` to relay `b`, then add a new track "extra".
+	a.cut(near);
+	kio::clock::sleep(Duration::from_millis(200)).await;
+	let _extra = route.broadcast().create_track("extra", timed()).unwrap();
+
+	// moq-net subscriber sees "extra" after failover (possibly after a re-Sync).
+	loop {
+		match soon("post-failover event", listing.next()).await.unwrap().unwrap() {
+			TracksEvent::Added { name, .. } if name.as_ref() == "extra" => break,
+			TracksEvent::Synced => {}
+			other => panic!("unexpected after failover: {other:?}"),
+		}
+	}
+
+	// Compat 0.22.3 peer sees ADD "extra" and NEVER sees TRACKS_INCOMPLETE ([5, 0]) or a second SYNCED ([4, 0]).
+	soon("compat extra", async {
+		while !compat_buf[initial_len..].windows(5).any(|w| w == b"extra") {
+			let chunk = tracks_recv.read_chunk(4096).await.unwrap().unwrap();
+			compat_buf.extend_from_slice(&chunk);
+		}
+	})
+	.await;
+	let after = &compat_buf[initial_len..];
+	assert!(!after.windows(2).any(|w| w == [5, 0]), "0.22.3 peer must not receive TRACKS_INCOMPLETE: {after:?}");
+	assert!(!after.windows(2).any(|w| w == [4, 0]), "0.22.3 peer must not receive repeat SYNCED: {after:?}");
+	assert!(a.is_open(compat_id));
+
+	drop((tracks_send, tracks_recv, auth_send, verdict, video, route));
+	a.close();
+	b.close();
+}
+
+/// A duplicate TRACKS stream on the same session cancels the older one; a moq-lite-06 upstream refuses TRACKS with NotSupported.
+#[kio::test]
+async fn tracks_listing_replaces_duplicate_and_refuses_older_upstream() {
+	// 1) Duplicate TRACKS replacement on the same session.
+	{
+		let (chain, _track) = chain(1, timed(), &[]).await;
+		let (peer, peer_id) = raw(&chain.relays[0], 7);
+		let mut setup = peer.open_uni(Default::default()).await.unwrap();
+		setup.write_chunk(Bytes::from_static(&[1, 1, 0])).await.unwrap();
+		setup.finish().unwrap();
+		let (mut verdict, _) = soon("relay auth", peer.accept_bi()).await.unwrap();
+		verdict.write_chunk(Bytes::from_static(&[0, 5, 1, 0, 1, 0, 0])).await.unwrap();
+		let (mut auth, _) = peer.open_bi(Default::default()).await.unwrap();
+		auth.write_chunk(Bytes::from_static(&[7, 1, 0])).await.unwrap();
+		kio::clock::sleep(Duration::from_millis(50)).await;
+
+		let req = Bytes::from_static(&[8, 7, 3, b'c', b'a', b'm', 0, 0, 0]);
+		let (mut s1, mut r1) = peer.open_bi(Default::default()).await.unwrap();
+		s1.write_chunk(req.clone()).await.unwrap();
+		let first = soon("first listing", r1.read_chunk(4096)).await.unwrap().unwrap();
+		assert!(!first.is_empty());
+
+		let (mut s2, mut r2) = peer.open_bi(Default::default()).await.unwrap();
+		s2.write_chunk(req).await.unwrap();
+		// Older listing stream r1 must be reset (Cancelled), while newer listing r2 gets ADD + SYNCED.
+		let old_end = soon("old listing cancelled", async {
+			loop {
+				match r1.read_chunk(4096).await {
+					Ok(Some(_)) => {}
+					other => return other,
+				}
+			}
+		})
+		.await;
+		assert!(old_end.is_err(), "older duplicate TRACKS stream must be reset, got {old_end:?}");
+		let mut second = Vec::new();
+		soon("second listing synced", async {
+			while !second.windows(2).any(|w| w == [4, 0]) {
+				second.extend_from_slice(&r2.read_chunk(4096).await.unwrap().unwrap());
+			}
+		})
+		.await;
+		assert!(chain.relays[0].is_open(peer_id));
+		drop((s1, r1, s2, r2, auth, verdict));
+		chain.close();
+	}
+
+	// 2) Upstream moq-lite-06 cannot serve TRACKS (0x8) -> refused cleanly with session intact.
+	{
+		let (publisher, subscriber) = (origin(), origin());
+		let route = publisher.route("cam", RouteOptions::hidden()).unwrap();
+		let _track = route.broadcast().create_track("video", Info::default()).unwrap();
+		route.announce().unwrap();
+		let relay = Relay::new(1);
+		let (_near, near_id) = dial(&relay, 6, Some(&publisher), None).await;
+		let (_far, far_id) = dial(&relay, 7, None, Some(&subscriber)).await;
+		let remote = follow(&subscriber).await;
+		let mut listing = remote.tracks().unwrap();
+		let err = soon("tracks refused on lite-06 upstream", listing.next()).await;
+		assert!(err.is_err(), "expected refusal for lite-06 upstream, got {err:?}");
+		assert!(relay.is_open(near_id) && relay.is_open(far_id));
+		relay.close();
+	}
+}
+
+/// Revoking a peer's subscribe token closes an active TRACKS stream with Unauthorized and blocks further track events.
+#[kio::test]
+async fn tracks_listing_enforces_revoked_scope() {
+	let relay = Relay::new(1);
+	relay.take(Op::Allow { token: b"cam".to_vec(), publish: "cam".into(), subscribe: "cam".into() });
+	let publisher = origin();
+	let route = publisher.route("cam", RouteOptions::hidden()).unwrap();
+	let _video = route.broadcast().create_track("video", timed()).unwrap();
+	route.announce().unwrap();
+	let _near = dial_as(&relay, 7, Some(&publisher), None, "cam").await;
+
+	let (peer, peer_id) = raw(&relay, 7);
+	let mut setup = peer.open_uni(Default::default()).await.unwrap();
+	setup.write_chunk(Bytes::from_static(&[1, 1, 0])).await.unwrap();
+	setup.finish().unwrap();
+	let (mut verdict, _) = soon("relay auth", peer.accept_bi()).await.unwrap();
+	verdict.write_chunk(Bytes::from_static(&[0, 5, 1, 0, 1, 0, 0])).await.unwrap();
+	let (mut auth, _) = peer.open_bi(Default::default()).await.unwrap();
+	auth.write_chunk(Bytes::from_static(&[7, 4, 3, b'c', b'a', b'm'])).await.unwrap();
+	kio::clock::sleep(Duration::from_millis(50)).await;
+
+	let (mut tracks_send, mut tracks_recv) = peer.open_bi(Default::default()).await.unwrap();
+	tracks_send.write_chunk(Bytes::from_static(&[8, 7, 3, b'c', b'a', b'm', 0, 0, 0])).await.unwrap();
+	let mut buf = Vec::new();
+	soon("initial sync", async {
+		while !buf.windows(2).any(|w| w == [4, 0]) {
+			buf.extend_from_slice(&tracks_recv.read_chunk(4096).await.unwrap().unwrap());
+		}
+	})
+	.await;
+
+	// Withdraw token by resetting auth stream; relay must reset TRACKS stream and never send "secret".
+	auth.reset(0);
+	kio::clock::sleep(Duration::from_millis(50)).await;
+	let _secret = route.broadcast().create_track("secret", timed()).unwrap();
+	let mut after = Vec::new();
+	let end = soon("tracks reset after revocation", async {
+		loop {
+			match tracks_recv.read_chunk(4096).await {
+				Ok(Some(chunk)) => after.extend_from_slice(&chunk),
+				other => return other,
+			}
+		}
+	})
+	.await;
+	assert!(end.is_err(), "revoked TRACKS stream must reset, got {end:?}");
+	assert!(!after.windows(6).any(|w| w == b"secret"), "secret leaked after revocation");
+	assert!(relay.is_open(peer_id));
+	drop((tracks_send, tracks_recv, verdict));
+	relay.close();
 }

@@ -10,6 +10,7 @@ pub mod assemble;
 pub mod closes;
 pub mod feed;
 pub mod fetch;
+pub mod gate;
 pub mod proven;
 pub mod range;
 pub mod readings;

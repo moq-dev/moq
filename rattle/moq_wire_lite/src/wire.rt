@@ -8,6 +8,19 @@ use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
 /// The most bytes that a message has, apart from its size.
 pub const MAX_MESSAGE: usize = 65_535;
 
+/// The most bytes that a QUIC datagram body has, with its header.
+pub const MAX_DATAGRAM: usize = 1200;
+
+/// The most datagrams held while waiting for their subscription's info message to arrive.
+pub const MAX_PENDING_DATAGRAMS: usize = 64;
+
+/// SUBSCRIBE_END's exclusive end given the stream track's own `floor` and one past the highest datagram sequence sent
+/// (`sent_end`), plus the span `floor..end` to drop first when datagrams rose past `floor`.
+pub fn settle_datagram_end(sent_end: u64, floor: u64) -> (u64, Option<(u64, u64)>) {
+    let end = sent_end.max(floor);
+    (end, if end > floor { Some((floor, end)) } else { None })
+}
+
 /// The bytes of the next message, once they are all there. No more than `max` of them are waited for.
 pub fn body<'a>(r: &mut Decoder<'a>, max: usize) -> Result<Decoder<'a>, DecodeError>
     ensures few { (body : _) → result ≡ Ok body → length body.buf.now ≤ max }

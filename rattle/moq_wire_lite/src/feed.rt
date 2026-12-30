@@ -129,6 +129,11 @@ impl Feed {
         self.live_key.is_some() && !self.is_open
     }
 
+    /// How many disjoint runs `told` currently retains.
+    pub fn told_len(&self) -> usize {
+        self.told.len()
+    }
+
     /// Whether the track ended, and it brought all that it said it would.
     pub fn is_over(&self) -> bool {
         self.is_over
@@ -212,18 +217,19 @@ impl Feed {
     }
 
     /// These came, or were said not to. Once there are too many gaps between them, the oldest is one that doesn't come.
+    ///
+    /// Compacts from key 0 so disjoint drops or skips strictly below `live_key` stay bounded by `MAX_TOLD` too, and runs up to
+    /// two passes because filling `[0, first_run)` alone only extends the first run without reducing the run count.
     fn mark(&mut self, start: u64, end: u64, bridge: &mut TrackBridge, desk: &mut Desk<'_>) {
         self.told.mark(start, end);
-        if self.told.len() <= MAX_TOLD {
-            return;
-        }
-        let from = match self.live_key {
-            Some(Some(key)) => key,
-            _ => 0,
-        };
-        if let Some((start, end)) = self.told.gap(from, u64::MAX) {
-            self.told.mark(start, end);
-            bridge.drop_groups(self.source, Dropped { start, end }, desk);
+        'compact: for _ in 0..2 {
+            if self.told.len() <= MAX_TOLD {
+                return;
+            }
+            if let Some((start, end)) = self.told.gap(0, u64::MAX) {
+                self.told.mark(start, end);
+                bridge.drop_groups(self.source, Dropped { start, end }, desk);
+            }
         }
     }
 

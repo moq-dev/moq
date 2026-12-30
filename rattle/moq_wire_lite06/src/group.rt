@@ -5,6 +5,47 @@ use moq_wire_lite::wire as shared;
 
 use crate::wire::{self, Version};
 
+/// The most bytes that a datagram has, with its header.
+pub use moq_wire_lite::wire::MAX_DATAGRAM;
+
+/// One single-frame group carried as a QUIC datagram on moq-lite-05 and -06:
+/// `subscribe (i) | sequence (i) | timestamp (i) | payload (b)`.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Datagram<'a> {
+    pub id: u64,
+    pub sequence: u64,
+    pub ts: u64,
+    pub payload: &'a [u8],
+}
+
+impl<'a> Datagram<'a> {
+    /// `None` if this version has no datagrams, or the body is malformed or over `MAX_DATAGRAM`.
+    pub fn read(bytes: &'a [u8], version: Version) -> Option<Datagram<'a>> {
+        if !version.has_datagrams() || bytes.len() > MAX_DATAGRAM {
+            return None;
+        }
+        let mut r = Decoder::new(bytes, wire::FORM);
+        let id = r.varint().ok()?;
+        let sequence = r.varint().ok()?;
+        let ts = r.varint().ok()?;
+        Some(Datagram { id, sequence, ts, payload: r.rest() })
+    }
+
+    /// `None` if this version has no datagrams, a field overflows QUIC varints, or the body exceeds `MAX_DATAGRAM`.
+    pub fn write(&self, version: Version) -> Option<Vec<u8>> {
+        if !version.has_datagrams() {
+            return None;
+        }
+        let mut w = wire::begin();
+        w.varint(self.id).ok()?;
+        w.varint(self.sequence).ok()?;
+        w.varint(self.ts).ok()?;
+        w.slice(self.payload);
+        let bytes = w.finish();
+        if bytes.len() > MAX_DATAGRAM { None } else { Some(bytes) }
+    }
+}
+
 /// The most bytes that the header has, apart from its size: three varints.
 const MAX_HEADER: usize = 27;
 

@@ -32,6 +32,11 @@ impl Version {
         self.number >= 5
     }
 
+    /// Single-frame groups can travel as QUIC datagrams (moq-lite-05 and -06).
+    pub fn has_datagrams(self) -> bool {
+        self.number >= 5
+    }
+
     /// A subscription can change, and says which of its groups don't come.
     pub fn has_update(self) -> bool {
         self.number >= 3

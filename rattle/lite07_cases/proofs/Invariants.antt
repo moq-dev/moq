@@ -1,13 +1,31 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.lite07_cases.crate.given use world-impl-Hosted-close-given, world-impl-Parts-close-given, world-serve_live_end_check-given, world-settle-given
+from Rattle.lite07_cases.crate.given use cast-impl-Cast-close-given, list-impl-Catalog-close-given, world-impl-Hosted-close-given, world-impl-Parts-close-given, world-serve_live_end_check-given, world-settle-given
 from RattleGenerated.Prelude use length, ⊤
+
+abbrev pub cast-impl-Cast-close {𝓁} : cast-impl-Cast-close-given {𝓁, _}
+cast-impl-Cast-close = record {
+  viewers = λ now. ⊤;
+  viewers-measure = λ now. length now.viewers;
+  asking = λ now. ⊤;
+  asking-measure = λ now. length now.asking;
+  holds = λ now. ⊤;
+  holds-measure = λ now. length now.holds;
+}
+
+abbrev pub list-impl-Catalog-close {𝓁} : list-impl-Catalog-close-given {𝓁, _}
+list-impl-Catalog-close = record {
+  listers = λ now. ⊤;
+  listers-measure = λ now. length now.listers;
+}
 
 abbrev pub world-impl-Hosted-close {𝓁} : world-impl-Hosted-close-given {𝓁, _}
 world-impl-Hosted-close = record {
   served = λ now. ⊤;
   served-measure = λ now. length now.served;
+  asking = λ now. ⊤;
+  asking-measure = λ now. length now.asking;
   sources = λ now. ⊤;
   sources-measure = λ now. length now.sources;
   settled = λ now. ⊤;
@@ -20,6 +38,8 @@ world-impl-Parts-close = record {
   tracks-measure = λ now. length now.tracks;
   casts = λ now. ⊤;
   casts-measure = λ now. length now.casts;
+  catalogs = λ now. ⊤;
+  catalogs-measure = λ now. length now.catalogs;
   woken = λ now. ⊤;
   woken-measure = λ now. length now.woken;
 }

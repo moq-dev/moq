@@ -157,7 +157,7 @@ pub fn put_datagrams_info(info: &DatagramsInfo, w: &mut Encoder) -> Result<(), E
 }
 
 /// The most bytes that a datagram has, with its header.
-pub const MAX_DATAGRAM: usize = 1200;
+pub use moq_wire_lite::wire::MAX_DATAGRAM;
 
 /// One datagram of the subscription `id`. Its time is all that names it.
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]

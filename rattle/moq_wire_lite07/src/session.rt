@@ -18,18 +18,20 @@ pub enum Bidi {
     Goaway,
     Track,
     Auth,
+    Tracks,
     Datagrams,
 }
 
 impl Bidi {
     /// `None` for a type that this version lacks, such as FETCH, and for those that this side doesn't serve: it reports no rates by
-    /// PROBE, and lists no tracks by TRACKS. Only that stream is reset then, with NOT_SUPPORTED.
+    /// PROBE. Only that stream is reset then, with NOT_SUPPORTED.
     pub fn new(kind: u64) -> Option<Bidi> {
         match kind {
             2 => Some(Bidi::Subscribe),
             5 => Some(Bidi::Goaway),
             6 => Some(Bidi::Track),
             7 => Some(Bidi::Auth),
+            8 => Some(Bidi::Tracks),
             9 => Some(Bidi::Datagrams),
             _ => None,
         }
@@ -41,6 +43,7 @@ impl Bidi {
             Bidi::Goaway => 5,
             Bidi::Track => 6,
             Bidi::Auth => 7,
+            Bidi::Tracks => 8,
             Bidi::Datagrams => 9,
         }
     }

@@ -4,7 +4,7 @@ use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder, Form};
 use moq_wire_lite::range::{Edge, Response};
 use moq_wire_lite06::wire::Version;
 use moq_wire_lite06::{announce as old_announce, group as old_group, hello, subscribe as old_subscribe, track as old_track};
-use moq_wire_lite07::{announce, group, session, subscribe, track, wire};
+use moq_wire_lite07::{announce, group, session, subscribe, track, tracks, wire};
 
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -19,9 +19,12 @@ pub enum Message {
     Answer,
     Track,
     TrackInfo,
+    Tracks,
+    TracksAnswer,
     Datagrams,
     DatagramsUpdate,
     DatagramsInfo,
+    Datagram,
     Fetch,
     Setup,
     Auth,
@@ -64,9 +67,17 @@ fn seven(message: Message, r: &mut Decoder<'_>, w: &mut Encoder) -> Result<(), F
         Message::Answer => subscribe::put_response(&ok(subscribe::read_response(r))?, w),
         Message::Track => ok(track::Track::read(r))?.put(w),
         Message::TrackInfo => track::put_info(&ok(track::read_info(r))?, w),
+        Message::Tracks => ok(tracks::Tracks::read(r))?.put(w),
+        Message::TracksAnswer => tracks::put_answer(&ok(tracks::read_answer(r))?, w),
         Message::Datagrams => ok(track::Datagrams::read(r))?.put(w),
         Message::DatagramsUpdate => track::put_priority(w, ok(track::read_priority(r))?),
         Message::DatagramsInfo => track::put_datagrams_info(&ok(track::read_datagrams_info(r))?, w),
+        Message::Datagram => {
+            let Some(dg) = track::Datagram::read(r.rest()) else { return Err(Failed::Read) };
+            let Some(bytes) = dg.write() else { return Err(Failed::Written) };
+            w.slice(&bytes);
+            Ok(())
+        }
         Message::Setup => ok(session::Setup::read(r))?.put(w),
         Message::Auth => session::put_auth(w, ok(session::read_auth(r))?.as_slice()),
         Message::Verdict => ok(session::Verdict::read(r))?.put(w),
@@ -126,8 +137,16 @@ fn older(version: Version, message: Message, r: &mut Decoder<'_>, w: &mut Encode
             Some(version) => hello::put_choice(w, version),
             None => return Err(Failed::Read),
         },
+        Message::Datagram => {
+            let Some(dg) = old_group::Datagram::read(r.rest(), version) else { return Err(Failed::Read) };
+            let Some(bytes) = dg.write(version) else { return Err(Failed::Written) };
+            w.slice(&bytes);
+            Ok(())
+        }
         Message::Auth
         | Message::Verdict
+        | Message::Tracks
+        | Message::TracksAnswer
         | Message::Datagrams
         | Message::DatagramsUpdate
         | Message::DatagramsInfo => return Err(Failed::Read),
@@ -172,6 +191,9 @@ pub fn run(bytes: &[u8]) -> Vec<u64> {
         14 => Message::Datagrams,
         15 => Message::DatagramsUpdate,
         16 => Message::DatagramsInfo,
+        17 => Message::Tracks,
+        18 => Message::TracksAnswer,
+        19 => Message::Datagram,
         other => Message::Offer { version: other as u64 % 16 },
     };
     if let Some((consumed, bytes)) = reencode(*version as u64, message, rest) {

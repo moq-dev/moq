@@ -1,0 +1,64 @@
+//! Leave to send something, which only a permit that is active gives.
+
+ghost { use Rattle.scope_view.specs as scopes };
+
+use route_node::{Permit, RouteNode};
+
+/// Says that a permit is active now.
+///
+/// All that writes gated content asks for one. It borrows the route table, so the table can't change while there is one: what is
+/// sent under it is sent under a scope that allows the path at that moment.
+#[derive(Clone, Copy, Drop)]
+pub struct Pass<'a> {
+    routes: &'a RouteNode,
+    permit: &'a Permit,
+    ghost active: { scopes.Active routes.now.permits permit.now.id },
+}
+
+impl<'a> Pass<'a> {
+    /// `None` if the permit was revoked, or its scope doesn't allow the path any more.
+    pub fn check(routes: &'a RouteNode, permit: &'a Permit) -> Option<Pass<'a>> {
+        if routes.is_active(permit) { Some(Pass { routes, permit }) } else { None }
+    }
+}
+
+/// A pending TRACK request of the peer, holding its subscribe [`Permit`].
+///
+/// It is linear, so every path either answers it after rechecking the permit or releases the permit explicitly.
+pub struct TrackReply {
+    stream: u64,
+    permit: Permit,
+}
+
+impl TrackReply {
+    pub fn new(stream: u64, permit: Permit) -> TrackReply {
+        TrackReply { stream, permit }
+    }
+
+    pub fn stream(&self) -> u64 {
+        self.stream
+    }
+
+    /// False once the permit was revoked.
+    pub fn is_active(&self, routes: &RouteNode) -> bool {
+        Pass::check(routes, &self.permit).is_some()
+    }
+
+    /// Proves the permit is active now, for writing the reply.
+    pub fn pass<'a>(&'a self, routes: &'a RouteNode) -> Option<Pass<'a>> {
+        Pass::check(routes, &self.permit)
+    }
+
+    /// Releases the permit and gives back the stream number.
+    pub fn end(self, routes: &mut RouteNode) -> u64 {
+        let TrackReply { stream, permit } = self;
+        routes.end_permit(permit);
+        stream
+    }
+
+    /// Unwraps the stream number and linear permit so a caller can transfer the permit (e.g. into a held datagram reader).
+    pub fn into_parts(self) -> (u64, Permit) {
+        let TrackReply { stream, permit } = self;
+        (stream, permit)
+    }
+}

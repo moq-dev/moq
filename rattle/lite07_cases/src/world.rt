@@ -23,18 +23,20 @@ use live_track::track::{Compression, Info};
 use moq_wire_lite::closes::Closes;
 use moq_wire_lite::feed::{self, Described, Feed, Heard, Over};
 use moq_wire_lite::fetch::{Call, Fetches};
-use moq_wire_lite::range::{Anchor, Edit, Range, Refused, Response, Retune};
+use moq_wire_lite::gate::{Pass, TrackReply};
+use moq_wire_lite::range::{Anchor, Edge, Edit, Range, Refused, Response, Retune};
 use moq_wire_lite::serve::{Did, Reset, Serving, Sink};
-use moq_wire_lite::session::{Declared, Event, Fault, Host, Refusal, TrackInfo, Wanted};
+use moq_wire_lite::session::{DatagramsInfo, Declared, Event, Fault, Host, Refusal, TrackInfo, Wanted};
 use moq_wire_lite::stream::Out;
-use route_node::{Access, Answer, BroadcastRef, Event as RouteEvent, Grants, PeerId, RouteNode, Rules, ScopeId, TrackRef};
+use route_node::{Access, Answer, BroadcastId, BroadcastRef, Event as RouteEvent, Grants, PeerId, Permit, RouteNode, Rules, ScopeId, TrackRef};
 use slab_store::store::StreamSlab;
-use track_bridge::{Action, Ask, Attached, Desk, Finish, Opening, TrackBridge, Via, Which};
+use track_bridge::{Action, Ask, Attached, Desk, Finish, Opening, Start, TrackBridge, Via, Which};
 use track_reader::past::Past;
 use track_reader::{TrackReader, Waiting, pump};
 use waiters::Owed;
 
-use crate::cast::{Cast, Source as Casting, Turn};
+use crate::cast::{Asking as CastAsking, Cast, Source as Casting, Turn};
+use crate::list::{Catalog, Source as ListSource, Step as ListStep};
 use crate::wire::{How, Wire};
 
 /// The most rounds that one step takes until all is quiet.
@@ -113,12 +115,15 @@ impl Core {
     }
 }
 
-/// A subscription of a peer.
+/// A subscription of a peer. Linear because it holds its subscribe [`Permit`].
 struct Served {
     conn: u64,
     request: u64,
     peer: PeerId,
     is_meta: bool,
+    is_legacy: bool,
+    priority: i8,
+    permit: Permit,
     serving: Serving,
     attached: Option<(Which, Ask)>,
 }
@@ -157,12 +162,11 @@ struct Source {
     refresh: Option<u64>,
 }
 
-/// Someone who asks what the track is.
-#[derive(Clone, Copy, Drop)]
+/// Someone who asks what the track is. Linear because it holds a [`TrackReply`] (with its [`Permit`]).
 struct Asking {
     conn: u64,
-    request: u64,
     peer: PeerId,
+    reply: TrackReply,
 }
 
 /// One track, or only the headers of its frames.
@@ -212,10 +216,14 @@ struct Link {
     /// Once it said who it is.
     peer: Option<PeerId>,
     grants: Grants,
+    /// Per-session scopes allocated on connect, revoked when the session leaves.
+    owned: Grants,
     /// What its tokens allow it, and what it allows this side.
     tokens: BTreeMap<u64, Granted>,
     granted: BTreeMap<u64, Granted>,
     uses: BTreeMap<u64, Use>,
+    /// Upstream TRACKS streams opened on this session, keyed by list id -> catalog number.
+    lists: BTreeMap<u64, u32>,
     /// Nothing of it is left but what goes out.
     is_gone: bool,
     /// What the peer said of the session, and where it sent this side as it went.
@@ -230,6 +238,7 @@ struct Parts {
     next_conn: u64,
     tracks: VecDeque<Hosted>,
     casts: VecDeque<Cast>,
+    catalogs: VecDeque<Catalog>,
     next_number: u32,
     next_waiter: u64,
     tokens: BTreeMap<Vec<u8>, Granted>,
@@ -315,6 +324,17 @@ fn described(info: &TrackInfo, is_meta: bool) -> Described {
     Described { info: Info { compression, ext: None }, timescale: info.timescale, max_age: info.max_age }
 }
 
+fn track_info_of(info: DatagramsInfo) -> TrackInfo {
+    TrackInfo {
+        priority: info.priority,
+        max_age: None,
+        timescale: info.timescale,
+        refresh_ratio: None,
+        refresh_interval: None,
+        compression: Compression::None,
+    }
+}
+
 impl Hosted {
     fn wanted(&self, node: Option<NodeName>) -> Wanted {
         Wanted {
@@ -326,17 +346,29 @@ impl Hosted {
         }
     }
 
+    fn find_asking(&self, conn: u64, stream: u64) -> Option<usize>
+        ensures { (it : ℕ) → result ≡ Some it → it < length self.now.asking }
+    {
+        'asking: for at in 0..self.asking.len() {
+            if self.asking[at].conn == conn && self.asking[at].reply.stream() == stream {
+                return Some(at);
+            }
+        }
+        None
+    }
+
     /// A subscriber is gone.
     fn unserve(&mut self, at: usize, core: &mut Core)
         requires { at < length self.old.readers.served }
     {
         let served = self.readers.served.remove(at);
-        let Served { conn: _, request: _, peer, is_meta: _, serving, attached } = served;
+        let Served { conn: _, request: _, peer, is_meta: _, is_legacy: _, priority: _, permit, serving, attached } = served;
         let (mut desk, routes) = core.lend(self.number);
         serving.close(&mut self.coalescer, &mut desk);
         if let Some((which, ask)) = attached {
             self.bridge.detach(which, Some(peer), ask, routes, &mut desk);
         }
+        routes.end_permit(permit);
     }
 
     fn unsource(&mut self, at: usize, core: &mut Core)
@@ -375,7 +407,7 @@ impl Hosted {
             calls: _,
             fetching: _,
             info: _,
-            asking: _,
+            mut asking,
             asked: _,
         } = self;
         let mut coalescer = coalescer;
@@ -383,10 +415,15 @@ impl Hosted {
         let mut sources = sources;
         let (mut desk, routes) = core.lend(number);
         'served: while let Some(it) = served.pop() {
-            let Served { conn: _, request: _, peer: _, is_meta: _, serving, attached: _ } = it;
+            let Served { conn: _, request: _, peer: _, is_meta: _, is_legacy: _, priority: _, permit, serving, attached: _ } = it;
             serving.close(&mut coalescer, &mut desk);
+            routes.end_permit(permit);
         }
         served.destroy_empty();
+        'asking: while let Some(it) = asking.pop() {
+            let _ = it.reply.end(routes);
+        }
+        asking.destroy_empty();
         'sources: while let Some(it) = sources.pop() {
             let Source { conn: _, sub: _, feed, refresh: _ } = it;
             feed.close(desk.slab);
@@ -441,6 +478,15 @@ fn cast_of(casts: &mut VecDeque<Cast>, number: u32) -> Option<&mut Cast> {
     None
 }
 
+fn catalog_of(catalogs: &mut VecDeque<Catalog>, number: u32) -> Option<&mut Catalog> {
+    'catalogs: for catalog in catalogs.iter_mut() {
+        if catalog.number == number {
+            return Some(catalog);
+        }
+    }
+    None
+}
+
 impl Host for Taking<'_> {
     fn now(&self) -> Instant {
         self.core.now
@@ -448,9 +494,31 @@ impl Host for Taking<'_> {
 
     fn datagram(&mut self, sub: u64, ts: u64, payload: &[u8]) {
         let Some(it) = self.uses.get(&sub).copied() else { return };
-        let Some(cast) = cast_of(self.casts, it.number) else { return };
-        let Core { slab, woken, now, .. } = &mut *self.core;
-        cast.publish(ts, payload, *now, slab, woken);
+        if let Some(cast) = cast_of(self.casts, it.number) {
+            let Core { slab, woken, now, .. } = &mut *self.core;
+            cast.publish(ts, payload, *now, slab, woken);
+            return;
+        }
+        if it.fetch.is_some() {
+            return;
+        }
+        let Some(hosted) = of(self.tracks, it.number) else { return };
+        let (broadcast, title, number, priority) =
+            (hosted.broadcast.clone(), hosted.title.clone(), hosted.number, hosted.info.map_or(0, |info| info.priority));
+        'casts: for cast in self.casts.iter_mut() {
+            if cast.broadcast == broadcast && cast.title == title && !cast.is_over && !cast.is_refused {
+                if cast.source.is_some() {
+                    return;
+                }
+                if cast.info.is_none() {
+                    cast.described(DatagramsInfo { priority, timescale: 0 });
+                }
+                cast.fed_by = Some(number);
+                let Core { slab, woken, now, .. } = &mut *self.core;
+                cast.publish(ts, payload, *now, slab, woken);
+                return;
+            }
+        }
     }
 
     fn may_say(&self, sub: u64) -> bool {
@@ -537,12 +605,20 @@ impl Host for Taking<'_> {
 }
 
 /// Takes one step with a subscription that is served.
-fn step<S: Sink>(served: &mut Served, bridge: &TrackBridge, closes: &Closes, coalescer: &mut Coalescer, desk: &mut Desk<'_>, sink: &mut S) -> Did {
-    let line = match served.attached {
+fn step<S: Sink>(
+    serving: &mut Serving,
+    attached: Option<(Which, Ask)>,
+    bridge: &TrackBridge,
+    closes: &Closes,
+    coalescer: &mut Coalescer,
+    desk: &mut Desk<'_>,
+    sink: &mut S,
+) -> Did {
+    let line = match attached {
         Some((which, _)) => bridge.line(which),
         None => None,
     };
-    served.serving.poll(line, closes, coalescer, desk, sink)
+    serving.poll(line, closes, coalescer, desk, sink)
 }
 
 fn edit<S: Sink>(
@@ -569,6 +645,7 @@ impl Parts {
             next_conn: 0,
             tracks: VecDeque::new(),
             casts: VecDeque::new(),
+            catalogs: VecDeque::new(),
             next_number: 0,
             next_waiter: 0,
             tokens: BTreeMap::new(),
@@ -578,8 +655,21 @@ impl Parts {
     }
 
     fn close(self) -> bool {
-        let Parts { core, whole: _, links: _, next_conn: _, tracks, casts, next_number: _, next_waiter: _, tokens: _, seed: _, me: _ } = self;
-        let (mut core, mut tracks, mut casts) = (core, tracks, casts);
+        let Parts {
+            core,
+            whole: _,
+            links: _,
+            next_conn: _,
+            tracks,
+            casts,
+            catalogs,
+            next_number: _,
+            next_waiter: _,
+            tokens: _,
+            seed: _,
+            me: _,
+        } = self;
+        let (mut core, mut tracks, mut casts, mut catalogs) = (core, tracks, casts, catalogs);
         'tracks: while let Some(hosted) = tracks.pop_front() {
             hosted.close(&mut core);
         }
@@ -588,13 +678,17 @@ impl Parts {
             cast.close(&mut core.routes, &mut core.slab, &mut core.woken);
         }
         casts.destroy_empty();
+        'catalogs: while let Some(catalog) = catalogs.pop_front() {
+            catalog.close(&mut core.routes);
+        }
+        catalogs.destroy_empty();
         let Core { mut slab, shard, routes, mut woken, now: _ } = core;
         'woken: while let Some(owed) = woken.pop() {
             owed.settle();
         }
         woken.destroy_empty();
         shard.close(&mut slab);
-        slab.in_use() == 0 && routes.usage().tickets == 0
+        slab.in_use() == 0 && routes.usage().tickets == 0 && routes.usage().permits == 0
     }
 
     fn act(&mut self, op: Op) -> Reply {
@@ -722,15 +816,18 @@ impl Parts {
         let seed = self.seed.wrapping_add(conn.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let Some(wire) = Wire::new(versions, self.me, how, seed) else { return Reply::Refused };
         let (Some(publish), Some(subscribe)) = (self.scope(Prefixes::new()), self.scope(Prefixes::new())) else { return Reply::Refused };
+        let owned = Grants { publish, subscribe };
         let link = Link {
             wire,
             is_routing: false,
             cost: how.cost,
             peer: None,
-            grants: Grants { publish, subscribe },
+            grants: owned,
+            owned,
             tokens: BTreeMap::new(),
             granted: BTreeMap::new(),
             uses: BTreeMap::new(),
+            lists: BTreeMap::new(),
             is_gone: false,
             declared: None,
             uri: None,
@@ -771,7 +868,15 @@ impl Parts {
             return;
         }
         'readers: for hosted in self.tracks.iter_mut() {
-            hosted.asking.retain(|it| it.conn != conn);
+            let mut at = 0;
+            'asking: for _ in 0..hosted.asking.len() {
+                let Some(it) = hosted.asking.get(at) else { break };
+                if it.conn != conn {
+                    at += 1;
+                    continue;
+                }
+                let _ = hosted.asking.remove(at).reply.end(&mut self.core.routes);
+            }
             let mut at = 0;
             'served: for _ in 0..hosted.readers.served.len() {
                 let Some(served) = hosted.readers.served.get(at) else { break };
@@ -783,11 +888,17 @@ impl Parts {
             }
         }
         'casts: for cast in self.casts.iter_mut() {
-            cast.leave(conn);
+            cast.leave(conn, &mut self.core.routes);
+        }
+        'catalogs: for catalog in self.catalogs.iter_mut() {
+            catalog.leave(conn, &mut self.core.routes);
         }
         if let Some(peer) = link.peer.take() {
             self.core.routes.disconnect(peer);
         }
+        self.core.routes.revoke_scope(link.owned.publish);
+        self.core.routes.revoke_scope(link.owned.subscribe);
+        link.lists.clear();
         let subs = keys(&link.uses);
         'subs: for sub in subs {
             self.lost(conn, sub, link, true);
@@ -809,11 +920,31 @@ impl Parts {
         if hosted.asked == Some((conn, sub)) {
             hosted.asked = None;
             if !is_closed {
-                'asking: for it in std::mem::take(&mut hosted.asking) {
+                let (broadcast, title, count) = (hosted.broadcast.clone(), hosted.title.clone(), hosted.asking.len());
+                'asking: for _ in 0..count {
+                    let Some(it) = of(&mut self.tracks, it.number).and_then(|hosted| hosted.asking.pop()) else { break };
+                    let is_legacy = if it.conn == conn {
+                        link.wire.has_legacy_datagrams()
+                    } else {
+                        self.links.get(&it.conn).is_some_and(|other| other.wire.has_legacy_datagrams())
+                    };
+                    if is_legacy && it.reply.is_active(&self.core.routes) {
+                        if let Err(it) = self.ask_cast(it, &broadcast, &title) {
+                            let stream = it.reply.end(&mut self.core.routes);
+                            if it.conn == conn {
+                                link.wire.refuse(stream, Refusal::Internal);
+                            } else if let Some(other) = self.links.get_mut(&it.conn) {
+                                other.wire.refuse(stream, Refusal::Internal);
+                            }
+                        }
+                        continue;
+                    }
+                    let why = if it.reply.is_active(&self.core.routes) { Refusal::NotFound } else { Refusal::Unauthorized };
+                    let stream = it.reply.end(&mut self.core.routes);
                     if it.conn == conn {
-                        link.wire.refuse(it.request, Refusal::NotFound);
-                    } else if let Some(link) = self.links.get_mut(&it.conn) {
-                        link.wire.refuse(it.request, Refusal::NotFound);
+                        link.wire.refuse(stream, why);
+                    } else if let Some(other) = self.links.get_mut(&it.conn) {
+                        other.wire.refuse(stream, why);
                     }
                 }
             }
@@ -832,6 +963,13 @@ impl Parts {
             hosted.bridge.closed(source, routes, None, &mut desk);
         } else {
             hosted.bridge.failed(source, routes, None, &mut desk);
+        }
+        if is_over {
+            'casts: for cast in self.casts.iter_mut() {
+                if cast.fed_by == Some(it.number) && cast.source.is_none() && !cast.is_over {
+                    cast.finish(&mut self.core.woken);
+                }
+            }
         }
     }
 
@@ -877,6 +1015,12 @@ impl Parts {
             }
             Event::Subscribe { stream, wanted, ranges } => self.serve(conn, link, stream, wanted, &ranges),
             Event::Edit { stream, remove, add, retune, is_wide } => {
+                let priority = retune.last().map(|r| r.priority).or_else(|| add.last().map(|r| r.priority));
+                if let Some(priority) = priority {
+                    'casts: for cast in self.casts.iter_mut() {
+                        cast.prioritize(conn, stream, priority);
+                    }
+                }
                 let edit = Edit { remove: &remove, retune: &retune, add: &add, is_wide };
                 match self.edit(conn, link, stream, edit) {
                     Ok(()) => {}
@@ -910,13 +1054,44 @@ impl Parts {
                 }
             }
             Event::Track { stream, wanted } => match self.find(link, wanted) {
-                Ok((number, peer)) => {
-                    if let Some(hosted) = of(&mut self.tracks, number) {
-                        hosted.asking.push(Asking { conn, request: stream, peer });
+                Ok((number, peer, broadcast)) => match self.admit(peer, broadcast) {
+                    Ok(permit) => {
+                        if let Some(hosted) = of(&mut self.tracks, number) {
+                            hosted.asking.push(Asking { conn, peer, reply: TrackReply::new(stream, permit) });
+                        } else {
+                            self.core.routes.end_permit(permit);
+                            link.wire.refuse(stream, Refusal::Internal);
+                        }
                     }
-                }
+                    Err(why) => link.wire.refuse(stream, why),
+                },
                 Err(why) => link.wire.refuse(stream, why),
             },
+            Event::Tracks { stream, path, identity, node: _ } => {
+                self.tracks_request(conn, link, stream, path, identity);
+            }
+            Event::Listed { list, change } => {
+                let Some(number) = link.lists.get(&list).copied() else { return };
+                let Some(catalog) = catalog_of(&mut self.catalogs, number) else { return };
+                if catalog.source == Some(ListSource { conn, list }) {
+                    catalog.heard(change);
+                }
+            }
+            Event::TracksEnded { list } => {
+                let Some(number) = link.lists.remove(&list) else { return };
+                let Some(catalog) = catalog_of(&mut self.catalogs, number) else { return };
+                if catalog.source == Some(ListSource { conn, list }) {
+                    catalog.ended();
+                }
+            }
+            Event::TracksLost { list } => {
+                let Some(number) = link.lists.remove(&list) else { return };
+                let Some(catalog) = catalog_of(&mut self.catalogs, number) else { return };
+                if catalog.source == Some(ListSource { conn, list }) {
+                    catalog.source = None;
+                    catalog.refused = Some(Refusal::NotFound);
+                }
+            }
             Event::Info { sub, info } => {
                 let Some(it) = link.uses.get(&sub).copied() else { return };
                 let Some(hosted) = of(&mut self.tracks, it.number) else { return };
@@ -1012,43 +1187,301 @@ impl Parts {
         Ok(((path, identity), peer))
     }
 
+    /// Issues a subscribe permit for `peer` on `broadcast`, or refuses as `Unauthorized`.
+    fn admit(&mut self, peer: PeerId, broadcast: BroadcastId) -> Result<Permit, Refusal> {
+        let scope = self.core.routes.scope_of(peer, Access::Subscribe).ok_or(Refusal::Unauthorized)?;
+        self.core.routes.permit(scope, broadcast).ok_or(Refusal::Unauthorized)
+    }
+
+    /// The peer wants to list the tracks of a broadcast on a Tracks Stream (0x8).
+    fn tracks_request(&mut self, conn: u64, link: &mut Link, stream: u64, path: Path, identity: Option<Identity>) {
+        let (broadcast, peer) = match self.broadcast(link, path, identity) {
+            Ok(found) => found,
+            Err(why) => {
+                link.wire.refuse(stream, why);
+                return;
+            }
+        };
+        let mut existing = None;
+        'catalogs: for at in 0..self.catalogs.len() {
+            let catalog = &self.catalogs[at];
+            if catalog.broadcast == broadcast && !catalog.is_over && catalog.refused.is_none() {
+                existing = Some((at, catalog.name.id()));
+                break;
+            }
+        }
+        if let Some((at, id)) = existing {
+            let permit = match self.admit(peer, id) {
+                Ok(permit) => permit,
+                Err(why) => {
+                    link.wire.refuse(stream, why);
+                    return;
+                }
+            };
+            let listing = match link.wire.accept_tracks(stream, permit) {
+                Ok(listing) => listing,
+                Err(permit) => {
+                    self.core.routes.end_permit(permit);
+                    link.wire.refuse(stream, Refusal::NotSupported);
+                    return;
+                }
+            };
+            let Some(catalog) = self.catalogs.get_mut(at) else {
+                listing.drop_gone(&mut self.core.routes);
+                link.wire.refuse(stream, Refusal::Internal);
+                return;
+            };
+            // A newer listing for the same broadcast on the same session replaces the older one.
+            if let Some(old_at) = catalog.find_conn(conn) {
+                if let Some(old) = catalog.remove(old_at) {
+                    if let Wire::Seven(peer_wire) = &mut link.wire {
+                        old.close(Some(Refusal::Cancelled), &mut self.core.routes, peer_wire);
+                    } else {
+                        old.drop_gone(&mut self.core.routes);
+                    }
+                }
+            }
+            catalog.add(conn, peer, listing);
+            return;
+        }
+        let Some(name) = self.core.routes.open(broadcast.0.clone(), broadcast.1.clone()) else {
+            link.wire.refuse(stream, Refusal::Internal);
+            return;
+        };
+        let permit = match self.admit(peer, name.id()) {
+            Ok(permit) => permit,
+            Err(why) => {
+                self.core.routes.release(name);
+                link.wire.refuse(stream, why);
+                return;
+            }
+        };
+        let listing = match link.wire.accept_tracks(stream, permit) {
+            Ok(listing) => listing,
+            Err(permit) => {
+                self.core.routes.end_permit(permit);
+                self.core.routes.release(name);
+                link.wire.refuse(stream, Refusal::NotSupported);
+                return;
+            }
+        };
+        let number = self.next_number;
+        self.next_number = number.wrapping_add(1);
+        let mut catalog = Catalog::new(number, broadcast, name);
+        catalog.add(conn, peer, listing);
+        self.catalogs.push_back(catalog);
+    }
+
     /// The peer wants a datagram track.
     fn show(&mut self, conn: u64, link: &Link, request: u64, wanted: Wanted, priority: i8) -> Result<(), Refusal> {
         let Wanted { path, identity, node: _, track, is_meta: _ } = wanted;
         let (broadcast, peer) = self.broadcast(link, path, identity)?;
-        'casts: for cast in self.casts.iter_mut() {
-            if cast.broadcast == broadcast && cast.title == track && !cast.is_over && !cast.is_refused {
-                cast.view(conn, request, peer, priority);
-                return Ok(());
+        self.attach_cast(conn, peer, request, broadcast, track, priority, false, false)
+    }
+
+    /// Adds a viewer to an existing active `Cast` for `(broadcast, track)` or opens a new one.
+    fn attach_cast(
+        &mut self,
+        conn: u64,
+        peer: PeerId,
+        request: u64,
+        broadcast: Broadcast,
+        track: String,
+        priority: i8,
+        is_legacy: bool,
+        is_shared: bool,
+    ) -> Result<(), Refusal> {
+        let mut existing = None;
+        'casts: for at in 0..self.casts.len() {
+            let cast = &self.casts[at];
+            if cast.broadcast == broadcast
+                && cast.title == track
+                && !cast.is_refused
+                && (!cast.is_over || (is_legacy && cast.has_hold_for(conn)))
+            {
+                existing = Some((at, cast.name.id()));
+                break;
+            }
+        }
+        if let Some((at, id)) = existing {
+            let permit = self.admit(peer, id)?;
+            match self.casts.get_mut(at) {
+                Some(cast) => {
+                    cast.view(conn, request, peer, priority, permit, is_legacy, is_shared);
+                    return Ok(());
+                }
+                None => {
+                    self.core.routes.end_permit(permit);
+                    return Err(Refusal::Internal);
+                }
             }
         }
         let Some(name) = self.core.routes.open(broadcast.0.clone(), broadcast.1.clone()) else {
             return Err(Refusal::Internal);
         };
+        let permit = match self.admit(peer, name.id()) {
+            Ok(permit) => permit,
+            Err(why) => {
+                self.core.routes.release(name);
+                return Err(why);
+            }
+        };
         let number = self.next_number;
         self.next_number = number.wrapping_add(1);
         match Cast::new(number, broadcast, track, name, &mut self.core.slab) {
             Ok(mut cast) => {
-                cast.view(conn, request, peer, priority);
+                cast.view(conn, request, peer, priority, permit, is_legacy, is_shared);
                 self.casts.push_back(cast);
                 Ok(())
             }
             Err(name) => {
+                self.core.routes.end_permit(permit);
                 self.core.routes.release(name);
                 Err(Refusal::Internal)
             }
         }
     }
 
-    /// The track that a request is about, and who asks.
-    fn find(&mut self, link: &Link, wanted: Wanted) -> Result<(u32, PeerId), Refusal> {
+    /// Moves a legacy moq-lite-05 or -06 TRACK request to the name's datagram `Cast`.
+    fn ask_cast(&mut self, asking: Asking, broadcast: &Broadcast, title: &str) -> Result<(), Asking> {
+        'casts: for cast in self.casts.iter_mut() {
+            if cast.broadcast == *broadcast && cast.title == title && !cast.is_refused {
+                let Asking { conn, peer, reply } = asking;
+                cast.ask(conn, peer, reply);
+                return Ok(());
+            }
+        }
+        let Some(name) = self.core.routes.open(broadcast.0.clone(), broadcast.1.clone()) else {
+            return Err(asking);
+        };
+        let number = self.next_number;
+        self.next_number = number.wrapping_add(1);
+        match Cast::new(number, broadcast.clone(), String::from(title), name, &mut self.core.slab) {
+            Ok(mut cast) => {
+                let Asking { conn, peer, reply } = asking;
+                cast.ask(conn, peer, reply);
+                self.casts.push_back(cast);
+                Ok(())
+            }
+            Err(name) => {
+                self.core.routes.release(name);
+                Err(asking)
+            }
+        }
+    }
+
+    /// Attaches a passive hold on the name's datagram `Cast` when a legacy TRACK is answered while still open.
+    fn hold_cast(
+        &mut self,
+        conn: u64,
+        stream: u64,
+        peer: PeerId,
+        permit: Permit,
+        broadcast: &Broadcast,
+        title: &str,
+        is_shared: bool,
+    ) -> Result<(), Permit> {
+        'casts: for cast in self.casts.iter_mut() {
+            if cast.broadcast == *broadcast && cast.title == title && !cast.is_over && !cast.is_refused {
+                let reader = cast.reader();
+                cast.hold(conn, stream, peer, permit, is_shared, reader);
+                return Ok(());
+            }
+        }
+        let Some(name) = self.core.routes.open(broadcast.0.clone(), broadcast.1.clone()) else {
+            return Err(permit);
+        };
+        let number = self.next_number;
+        self.next_number = number.wrapping_add(1);
+        match Cast::new(number, broadcast.clone(), String::from(title), name, &mut self.core.slab) {
+            Ok(mut cast) => {
+                let reader = cast.reader();
+                cast.hold(conn, stream, peer, permit, is_shared, reader);
+                self.casts.push_back(cast);
+                Ok(())
+            }
+            Err(name) => {
+                self.core.routes.release(name);
+                Err(permit)
+            }
+        }
+    }
+
+    /// Promotes a co-riding legacy viewer on `Cast` to primary once the name's stream track is absent, or attaches one.
+    fn promote_cast(
+        &mut self,
+        conn: u64,
+        peer: PeerId,
+        request: u64,
+        broadcast: Broadcast,
+        track: String,
+        priority: i8,
+    ) -> Result<(), Refusal> {
+        'casts: for cast in self.casts.iter_mut() {
+            if cast.broadcast == broadcast && cast.title == track && !cast.is_refused {
+                if let Some(at) = cast.find(conn, request) {
+                    cast.viewers[at].is_shared = false;
+                    cast.viewers[at].priority = priority;
+                    return Ok(());
+                }
+            }
+        }
+        self.attach_cast(conn, peer, request, broadcast, track, priority, true, false)
+    }
+
+    /// Removes any co-riding legacy viewer matching `(conn, request)` from `casts`.
+    fn detach_shared_cast(&mut self, conn: u64, request: u64) {
+        'casts: for cast in self.casts.iter_mut() {
+            if let Some(at) = cast.find(conn, request) {
+                if cast.viewers[at].is_shared {
+                    cast.remove(at, &mut self.core.routes);
+                }
+            }
+        }
+    }
+
+    /// Whether `conn` still has an unanswered TRACK request for `(broadcast, title)` on either `tracks` or `casts`.
+    fn has_pending_track(&self, conn: u64, broadcast: &Broadcast, title: &str) -> bool {
+        'tracks: for hosted in self.tracks.iter() {
+            if hosted.broadcast == *broadcast && hosted.title == title {
+                'asking: for it in hosted.asking.iter() {
+                    if it.conn == conn {
+                        return true;
+                    }
+                }
+            }
+        }
+        'casts: for cast in self.casts.iter() {
+            if cast.broadcast == *broadcast && cast.title == title {
+                'asking: for it in cast.asking.iter() {
+                    if it.conn == conn {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a `Hosted` track for `(broadcast, title)` still exists without metadata yet (absent stream track not yet proven).
+    fn is_track_pending(&self, broadcast: &Broadcast, title: &str) -> bool {
+        'tracks: for hosted in self.tracks.iter() {
+            if hosted.broadcast == *broadcast && hosted.title == title && !hosted.is_meta && hosted.info.is_none() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The track that a request is about, who asks, and the broadcast id for issuing its permit.
+    fn find(&mut self, link: &Link, wanted: Wanted) -> Result<(u32, PeerId, BroadcastId), Refusal> {
         let Wanted { path, identity, node: _, track, is_meta } = wanted;
         let (broadcast, peer) = self.broadcast(link, path, identity)?;
         // Only another peer of this version says how long frames are without sending them.
         let is_meta = is_meta && self.is_direct(&broadcast, peer);
         'tracks: for hosted in self.tracks.iter() {
             if hosted.broadcast == broadcast && hosted.title == track && hosted.is_meta == is_meta {
-                return Ok((hosted.number, peer));
+                return Ok((hosted.number, peer, hosted.name.id()));
             }
         }
         let Some(name) = self.core.routes.open(broadcast.0.clone(), broadcast.1.clone()) else {
@@ -1058,10 +1491,11 @@ impl Parts {
             self.core.routes.release(name);
             return Err(Refusal::Internal);
         };
+        let broadcast_id = name.id();
         let number = self.next_number;
         self.next_number = number.wrapping_add(1);
         self.core.shard.open(number, None);
-        let bridge = TrackBridge::new(name.id(), id.id());
+        let bridge = TrackBridge::new(broadcast_id, id.id());
         self.tracks.push_back(Hosted {
             number,
             broadcast,
@@ -1083,7 +1517,7 @@ impl Parts {
             asking: Vec::new(),
             asked: None,
         });
-        Ok((number, peer))
+        Ok((number, peer, broadcast_id))
     }
 
     /// Whether what `peer` asks for comes from a session that can bring only the headers of frames.
@@ -1111,32 +1545,69 @@ impl Parts {
 
     fn serve(&mut self, conn: u64, link: &mut Link, request: u64, wanted: Wanted, ranges: &[Range]) {
         let is_meta = wanted.is_meta;
-        let (number, peer) = match self.find(link, wanted) {
+        let is_legacy = link.wire.has_legacy_datagrams();
+        let is_fetch = link.wire.is_fetch(request);
+        let priority = ranges.first().map_or(0, |r| r.priority);
+        let (number, peer, broadcast_id) = match self.find(link, wanted) {
             Ok(found) => found,
             Err(why) => {
                 link.wire.refuse(request, why);
                 return;
             }
         };
-        let Some(hosted) = of(&mut self.tracks, number) else { return };
-        hosted.readers.served.push(Served { conn, request, peer, is_meta, serving: Serving::new(is_meta), attached: None });
+        let permit = match self.admit(peer, broadcast_id) {
+            Ok(permit) => permit,
+            Err(why) => {
+                link.wire.refuse(request, why);
+                return;
+            }
+        };
+        let Some(hosted) = of(&mut self.tracks, number) else {
+            self.core.routes.end_permit(permit);
+            link.wire.refuse(request, Refusal::Internal);
+            return;
+        };
+        let (broadcast, title) = (hosted.broadcast.clone(), hosted.title.clone());
+        hosted.readers.served.push(Served {
+            conn,
+            request,
+            peer,
+            is_meta,
+            is_legacy,
+            priority,
+            permit,
+            serving: Serving::new(is_meta),
+            attached: None,
+        });
         let edit = Edit { remove: &[], retune: &[], add: ranges, is_wide: false };
         if self.edit(conn, link, request, edit).is_err() {
             self.gone(conn, request);
             link.wire.refuse(request, Refusal::NotSupported);
+            return;
+        }
+        if is_legacy && !is_meta && !is_fetch {
+            let _ = self.attach_cast(conn, peer, request, broadcast, title, priority, true, true);
         }
     }
 
     fn edit(&mut self, conn: u64, link: &mut Link, request: u64, it: Edit<'_>) -> Result<(), Refused> {
         'tracks: for hosted in self.tracks.iter_mut() {
             let Some(at) = position(&hosted.readers.served, conn, request) else { continue };
-            let serving = &mut hosted.readers.served[at].serving;
-            let (mut desk, _) = self.core.lend(hosted.number);
+            let Core { slab, shard, routes, woken, now } = &mut self.core;
+            let mut desk = Desk { slab, shard, number: hosted.number, now: *now, woken };
+            let Served { serving, permit, priority, .. } = &mut hosted.readers.served[at];
+            if let Some(next) = it.retune.last().map(|r| r.priority).or_else(|| it.add.last().map(|r| r.priority)) {
+                *priority = next;
+            }
+            let Some(pass) = Pass::check(routes, permit) else {
+                serving.revoke();
+                return Ok(());
+            };
             let (waiter, coalescer) = (&mut self.next_waiter, &mut hosted.coalescer);
             return match &mut link.wire {
                 Wire::Hello { .. } => Ok(()),
-                Wire::Seven(peer) => edit(serving, it, waiter, coalescer, &mut desk, &mut peer.sink(request)),
-                Wire::Older(peer) => edit(serving, it, waiter, coalescer, &mut desk, &mut peer.sink(request)),
+                Wire::Seven(peer) => edit(serving, it, waiter, coalescer, &mut desk, &mut peer.sink(request, pass)),
+                Wire::Older(peer) => edit(serving, it, waiter, coalescer, &mut desk, &mut peer.sink(request, pass)),
             };
         }
         Ok(())
@@ -1147,10 +1618,26 @@ impl Parts {
             if let Some(at) = position(&hosted.readers.served, conn, request) {
                 hosted.unserve(at, &mut self.core);
             }
+            if let Some(at) = hosted.find_asking(conn, request) {
+                let _ = hosted.asking.remove(at).reply.end(&mut self.core.routes);
+            }
         }
         'casts: for cast in self.casts.iter_mut() {
             if let Some(at) = cast.find(conn, request) {
-                cast.remove(at);
+                cast.remove(at, &mut self.core.routes);
+            }
+            if let Some(at) = cast.find_asking(conn, request) {
+                let _ = cast.asking.remove(at).end(&mut self.core.routes);
+            }
+            if let Some(at) = cast.find_hold(conn, request) {
+                cast.remove_hold(at, &mut self.core.routes);
+            }
+        }
+        'catalogs: for catalog in self.catalogs.iter_mut() {
+            if let Some(at) = catalog.find(conn, request) {
+                if let Some(lister) = catalog.remove(at) {
+                    lister.drop_gone(&mut self.core.routes);
+                }
             }
         }
     }
@@ -1178,6 +1665,31 @@ impl Parts {
             self.links.insert(*conn, link);
         }
         self.route_events();
+        'catalogs: for _ in 0..self.catalogs.len() {
+            let Some(mut catalog) = self.catalogs.pop_front() else { break };
+            if self.list(&mut catalog) {
+                is_busy = true;
+            }
+            if catalog.listers.is_empty() {
+                self.unlist_catalog(&mut catalog);
+                catalog.close(&mut self.core.routes);
+            } else {
+                self.catalogs.push_back(catalog);
+            }
+        }
+        // Step datagram casts before stream tracks so queued legacy datagrams flush before a shared SUBSCRIBE_END + FIN.
+        'casts: for _ in 0..self.casts.len() {
+            let Some(mut cast) = self.casts.pop_front() else { break };
+            if self.cast(&mut cast) {
+                is_busy = true;
+            }
+            if cast.is_empty() {
+                self.uncast(&mut cast);
+                cast.close(&mut self.core.routes, &mut self.core.slab, &mut self.core.woken);
+            } else {
+                self.casts.push_back(cast);
+            }
+        }
         'tracks: for _ in 0..self.tracks.len() {
             let Some(mut hosted) = self.tracks.pop_front() else { break };
             if self.host(&mut hosted) {
@@ -1188,18 +1700,6 @@ impl Parts {
                 hosted.close(&mut self.core);
             } else {
                 self.tracks.push_back(hosted);
-            }
-        }
-        'casts: for _ in 0..self.casts.len() {
-            let Some(mut cast) = self.casts.pop_front() else { break };
-            if self.cast(&mut cast) {
-                is_busy = true;
-            }
-            if cast.viewers.is_empty() {
-                self.uncast(&mut cast);
-                cast.close(&mut self.core.routes, &mut self.core.slab, &mut self.core.woken);
-            } else {
-                self.casts.push_back(cast);
             }
         }
         self.route_events();
@@ -1217,6 +1717,141 @@ impl Parts {
             }
         }
         is_busy
+    }
+
+    /// Stops listening upstream for a broadcast's track listing.
+    fn unlist_catalog(&mut self, catalog: &mut Catalog) {
+        let Some(source) = catalog.source.take() else { return };
+        if let Some(link) = self.links.get_mut(&source.conn) {
+            link.lists.remove(&source.list);
+            link.wire.unlist(source.list);
+        }
+    }
+
+    /// Takes a step with one broadcast's TRACKS listing.
+    fn list(&mut self, catalog: &mut Catalog) -> bool {
+        let (mut is_busy, from) = self.vet_catalog(catalog);
+        if catalog.listers.is_empty() {
+            return is_busy;
+        }
+        if let Some((conn, node)) = from {
+            if self.follow_catalog(catalog, conn, node) {
+                is_busy = true;
+            }
+        }
+        let mut at = 0;
+        'listers: for _ in 0..catalog.listers.len() {
+            let Some(conn) = catalog.listers.get(at).map(|lister| lister.conn) else { break };
+            let mut closed: Option<Option<Refusal>> = None;
+            let mut present = false;
+            if let Some(Link { wire: Wire::Seven(peer), .. }) = self.links.get_mut(&conn) {
+                present = true;
+                'steps: for _ in 0..MAX_ROUNDS {
+                    match catalog.step(at, &self.core.routes, peer) {
+                        ListStep::Again => is_busy = true,
+                        ListStep::Wait => break 'steps,
+                        ListStep::Close(why) => {
+                            closed = Some(why);
+                            break 'steps;
+                        }
+                    }
+                }
+            }
+            if !present {
+                if let Some(lister) = catalog.remove(at) {
+                    lister.drop_gone(&mut self.core.routes);
+                }
+                is_busy = true;
+                continue;
+            }
+            if let Some(why) = closed {
+                if let Some(lister) = catalog.remove(at) {
+                    if let Some(Link { wire: Wire::Seven(peer), .. }) = self.links.get_mut(&conn) {
+                        lister.close(why, &mut self.core.routes, peer);
+                    } else {
+                        lister.drop_gone(&mut self.core.routes);
+                    }
+                }
+                is_busy = true;
+                continue;
+            }
+            at = at.saturating_add(1);
+        }
+        is_busy
+    }
+
+    /// Refuses revoked or unroutable listers and picks the upstream session for this catalog.
+    fn vet_catalog(&mut self, catalog: &mut Catalog) -> (bool, Option<(u64, Option<NodeName>)>) {
+        let mut is_busy = false;
+        let mut from = None;
+        let mut at = 0;
+        'listers: for _ in 0..catalog.listers.len() {
+            let Some(lister) = catalog.listers.get(at) else { break };
+            let (conn, peer, is_active) = (lister.conn, lister.peer, lister.listing.is_active(&self.core.routes));
+            let why = if !is_active {
+                Refusal::Unauthorized
+            } else {
+                match self.may_list(catalog, peer) {
+                    Ok(source) => {
+                        if from.is_none() {
+                            from = source;
+                        }
+                        if !from.is_some_and(|(from, _)| from == conn) {
+                            at = at.saturating_add(1);
+                            continue;
+                        }
+                        Refusal::Unroutable
+                    }
+                    Err(why) => why,
+                }
+            };
+            is_busy = true;
+            if let Some(lister) = catalog.remove(at) {
+                if let Some(Link { wire: Wire::Seven(peer), .. }) = self.links.get_mut(&conn) {
+                    lister.close(Some(why), &mut self.core.routes, peer);
+                } else {
+                    lister.drop_gone(&mut self.core.routes);
+                }
+            }
+        }
+        (is_busy, from)
+    }
+
+    fn may_list(&mut self, catalog: &Catalog, peer: PeerId) -> Result<Option<(u64, Option<NodeName>)>, Refusal> {
+        if !self.core.routes.allows(peer, Access::Subscribe, &catalog.broadcast.0) {
+            return Err(Refusal::Unauthorized);
+        }
+        if catalog.is_over {
+            return Ok(None);
+        }
+        if let Some(why) = catalog.refused {
+            return Err(why);
+        }
+        match self.core.routes.answer(catalog.name.id(), Some(peer)) {
+            Answer::Waiting => Ok(None),
+            Answer::Upstream(peer, node) => Ok(self.conn_of(peer).map(|conn| (conn, node))),
+            answer => Err(refusal(answer)),
+        }
+    }
+
+    /// Follows the catalog's current upstream route, reconciling on failover.
+    fn follow_catalog(&mut self, catalog: &mut Catalog, conn: u64, node: Option<NodeName>) -> bool {
+        if let Some(source) = catalog.source {
+            if source.conn == conn {
+                return false;
+            }
+            self.unlist_catalog(catalog);
+            catalog.switch_source();
+        }
+        let Some(link) = self.links.get_mut(&conn) else { return false };
+        match link.wire.tracks(&catalog.broadcast.0, Some(&catalog.broadcast.1), node) {
+            Some(list) => {
+                link.lists.insert(list, catalog.number);
+                catalog.source = Some(ListSource { conn, list });
+            }
+            None => catalog.refused = Some(Refusal::NotSupported),
+        }
+        true
     }
 
     fn route_events(&mut self) {
@@ -1255,8 +1890,29 @@ impl Parts {
     /// Takes a step with a datagram track: it comes from where the routes say now, and goes to all who may have it.
     fn cast(&mut self, cast: &mut Cast) -> bool {
         let (mut is_busy, from) = self.vet(cast);
-        if cast.viewers.is_empty() {
+        if cast.is_empty() {
             return is_busy;
+        }
+        if let Some(info) = cast.info {
+            let track_info = track_info_of(info);
+            'asking: for _ in 0..cast.asking.len() {
+                let Some(it) = cast.asking.pop() else { break };
+                let CastAsking { conn, peer, reply, reader } = it;
+                let (stream, permit) = reply.into_parts();
+                let mut hold = false;
+                if let Some(link) = self.links.get_mut(&conn) {
+                    let keep = link.wire.has_legacy_datagrams() && link.wire.is_track_open(stream);
+                    if link.wire.describe(stream, &track_info, &self.core.routes, &permit) {
+                        hold = keep;
+                    }
+                }
+                if hold {
+                    cast.hold(conn, stream, peer, permit, false, reader);
+                } else {
+                    self.core.routes.end_permit(permit);
+                }
+                is_busy = true;
+            }
         }
         if let Some((conn, node)) = from {
             if self.follow(cast, conn, node) {
@@ -1265,9 +1921,9 @@ impl Parts {
         }
         let mut at = 0;
         'sends: for _ in 0..cast.viewers.len() {
-            let Some((conn, request)) = cast.viewer(at) else { break };
-            if self.send(cast, at, conn, request, &mut is_busy) {
-                cast.remove(at);
+            let Some((conn, request, is_legacy, is_shared)) = cast.viewer(at) else { break };
+            if self.send(cast, at, conn, request, is_legacy, is_shared, &mut is_busy) {
+                cast.remove(at, &mut self.core.routes);
             } else {
                 at = at.saturating_add(1);
             }
@@ -1280,11 +1936,72 @@ impl Parts {
         let mut is_busy = false;
         let mut from = None;
         let mut at = 0;
+        'asking: for _ in 0..cast.asking.len() {
+            let Some(it) = cast.asking.get(at) else { break };
+            let (conn, peer, is_active) = (it.conn, it.peer, it.reply.is_active(&self.core.routes));
+            let why = if !is_active {
+                Refusal::Unauthorized
+            } else if cast.info.is_some() {
+                at = at.saturating_add(1);
+                continue;
+            } else {
+                match self.may_view(cast, peer) {
+                    Ok(source) => {
+                        if from.is_none() {
+                            from = source;
+                        }
+                        if !from.is_some_and(|(from, _)| from == conn) {
+                            at = at.saturating_add(1);
+                            continue;
+                        }
+                        Refusal::Unroutable
+                    }
+                    Err(why) => why,
+                }
+            };
+            is_busy = true;
+            let stream = cast.asking.remove(at).end(&mut self.core.routes);
+            if let Some(link) = self.links.get_mut(&conn) {
+                link.wire.refuse(stream, why);
+            }
+        }
+        let mut at = 0;
         'viewers: for _ in 0..cast.viewers.len() {
             let Some(viewer) = cast.viewers.get(at) else { break };
-            let (conn, request, peer) = (viewer.conn, viewer.request, viewer.peer);
-            let why = match self.may_view(cast, peer) {
-                Ok(source) => {
+            let (conn, request, peer, is_shared, is_active) =
+                (viewer.conn, viewer.request, viewer.peer, viewer.is_shared, self.core.routes.is_active(&viewer.permit));
+            let why = if !is_active {
+                Refusal::Unauthorized
+            } else {
+                match self.may_view(cast, peer) {
+                    Ok(source) => {
+                        if from.is_none() {
+                            from = source;
+                        }
+                        if !from.is_some_and(|(from, _)| from == conn) {
+                            at = at.saturating_add(1);
+                            continue;
+                        }
+                        // It would get its own back.
+                        Refusal::Unroutable
+                    }
+                    Err(why) => why,
+                }
+            };
+            is_busy = true;
+            cast.remove(at, &mut self.core.routes);
+            if !is_shared {
+                if let Some(link) = self.links.get_mut(&conn) {
+                    link.wire.refuse(request, why);
+                }
+            }
+        }
+        let mut at = 0;
+        'holds: for _ in 0..cast.holds.len() {
+            let Some(hold) = cast.holds.get(at) else { break };
+            let (conn, peer, is_active) = (hold.conn, hold.peer, self.core.routes.is_active(&hold.permit));
+            if is_active {
+                if let Ok(source) = self.may_view(cast, peer) {
                     if from.is_none() {
                         from = source;
                     }
@@ -1292,16 +2009,10 @@ impl Parts {
                         at = at.saturating_add(1);
                         continue;
                     }
-                    // It would get its own back.
-                    Refusal::Unroutable
                 }
-                Err(why) => why,
-            };
-            is_busy = true;
-            cast.remove(at);
-            if let Some(link) = self.links.get_mut(&conn) {
-                link.wire.refuse(request, why);
             }
+            is_busy = true;
+            cast.remove_hold(at, &mut self.core.routes);
         }
         (is_busy, from)
     }
@@ -1327,6 +2038,10 @@ impl Parts {
 
     /// Has this session bring the track, as much as anyone wants it.
     fn follow(&mut self, cast: &mut Cast, conn: u64, node: Option<NodeName>) -> bool {
+        if !cast.has_primary() && self.links.get(&conn).is_some_and(|link| link.wire.has_legacy_datagrams()) {
+            // A moq-lite-05 or -06 upstream already carries datagrams alongside the stream SUBSCRIBE in `Hosted`.
+            return false;
+        }
         let priority = cast.priority();
         if let Some(source) = cast.source {
             if source.conn == conn {
@@ -1352,6 +2067,7 @@ impl Parts {
             Some(sub) => {
                 link.uses.insert(sub, Use { number: cast.number, fetch: None });
                 cast.source = Some(Casting { conn, sub, priority });
+                cast.fed_by = None;
             }
             // Its version has none.
             None => cast.is_refused = true,
@@ -1359,20 +2075,58 @@ impl Parts {
         true
     }
 
-    /// Sends a viewer what there is. Whether it has all.
-    fn send(&mut self, cast: &mut Cast, at: usize, conn: u64, request: u64, is_busy: &mut bool) -> bool {
+    /// Sends a viewer what there is. Whether it has all (or its permit ended).
+    fn send(
+        &mut self,
+        cast: &mut Cast,
+        at: usize,
+        conn: u64,
+        request: u64,
+        is_legacy: bool,
+        is_shared: bool,
+        is_busy: &mut bool,
+    ) -> bool {
+        if is_legacy && self.has_pending_track(conn, &cast.broadcast, &cast.title) {
+            return false;
+        }
+        let track_pending = is_shared && self.is_track_pending(&cast.broadcast, &cast.title);
         let Some(link) = self.links.get_mut(&conn) else { return true };
         'turns: for _ in 0..MAX_ROUNDS {
             if !link.wire.may_datagram() {
                 return false;
             }
             match cast.turn(at, self.core.now, &self.core.slab) {
-                Turn::Describe(info) => link.wire.describe_datagrams(request, &info),
-                Turn::Send { ts, payload } => link.wire.datagram(request, ts, payload),
+                Turn::Describe(info) => {
+                    let Some(pass) = cast.pass(at, &self.core.routes) else {
+                        if !is_shared {
+                            link.wire.refuse(request, Refusal::Unauthorized);
+                        }
+                        *is_busy = true;
+                        return true;
+                    };
+                    link.wire.describe_datagrams(request, &info, pass);
+                }
+                Turn::Send { ts, payload } => {
+                    let Some(pass) = cast.pass(at, &self.core.routes) else {
+                        if !is_shared {
+                            link.wire.refuse(request, Refusal::Unauthorized);
+                        }
+                        *is_busy = true;
+                        return true;
+                    };
+                    link.wire.datagram(request, ts, payload, pass);
+                }
                 Turn::Skip => {}
                 Turn::Wait => return false,
                 Turn::End => {
-                    link.wire.finish(request);
+                    if is_shared {
+                        if track_pending {
+                            return false;
+                        }
+                        *is_busy = true;
+                        return true;
+                    }
+                    link.wire.finish_datagrams(request);
                     *is_busy = true;
                     return true;
                 }
@@ -1589,25 +2343,68 @@ impl Parts {
         Some((self.links.get_mut(&conn)?, sub))
     }
 
-    /// Answers whoever asks what the track is, or asks upstream.
+    /// Answers whoever asks what the track is, or asks upstream. Revoked requests are refused right away and rechecked inside
+    /// `answer_track`.
     fn describe(&mut self, hosted: &mut Hosted) -> bool {
-        let Some(first) = hosted.asking.first().copied() else { return false };
-        if let Some(info) = &hosted.info {
-            'asking: for it in std::mem::take(&mut hosted.asking) {
-                if let Some(link) = self.links.get_mut(&it.conn) {
-                    link.wire.describe(it.request, info);
+        let mut is_busy = false;
+        let mut at = 0;
+        'revoked: for _ in 0..hosted.asking.len() {
+            let Some(it) = hosted.asking.get(at) else { break };
+            if it.reply.is_active(&self.core.routes) {
+                at = at.saturating_add(1);
+                continue;
+            }
+            let it = hosted.asking.remove(at);
+            let stream = it.reply.end(&mut self.core.routes);
+            if let Some(link) = self.links.get_mut(&it.conn) {
+                link.wire.refuse(stream, Refusal::Unauthorized);
+            }
+            is_busy = true;
+        }
+        if hosted.asking.is_empty() {
+            if let Some((conn, sub)) = hosted.asked.take() {
+                if let Some(link) = self.links.get_mut(&conn) {
+                    link.uses.remove(&sub);
+                    link.wire.unsubscribe(sub);
+                }
+                is_busy = true;
+            }
+            return is_busy;
+        }
+        if let Some(info) = hosted.info {
+            let (broadcast, title) = (hosted.broadcast.clone(), hosted.title.clone());
+            'asking: for _ in 0..hosted.asking.len() {
+                let Some(it) = hosted.asking.pop() else { break };
+                let Asking { conn, peer, reply } = it;
+                let (stream, permit) = reply.into_parts();
+                let mut hold = false;
+                if let Some(link) = self.links.get_mut(&conn) {
+                    let keep = !hosted.is_meta && link.wire.has_legacy_datagrams() && link.wire.is_track_open(stream);
+                    if link.wire.describe(stream, &info, &self.core.routes, &permit) {
+                        hold = keep;
+                    }
+                }
+                if hold {
+                    if let Err(permit) = self.hold_cast(conn, stream, peer, permit, &broadcast, &title, true) {
+                        self.core.routes.end_permit(permit);
+                    }
+                } else {
+                    self.core.routes.end_permit(permit);
                 }
             }
             return true;
         }
         if hosted.asked.is_some() || !hosted.sources.is_empty() || !hosted.fetching.is_empty() {
             // The answer comes with that.
-            return false;
+            return is_busy;
         }
-        let answer = self.core.routes.answer(hosted.name.id(), Some(first.peer));
+        let Some((first_conn, first_peer)) = hosted.asking.first().map(|it| (it.conn, it.peer)) else {
+            return is_busy;
+        };
+        let answer = self.core.routes.answer(hosted.name.id(), Some(first_peer));
         let (conn, node) = match answer {
             Answer::Upstream(peer, node) => (self.conn_of(peer), node),
-            Answer::Waiting => return false,
+            Answer::Waiting => return is_busy,
             _ => (None, None),
         };
         if let Some(conn) = conn {
@@ -1618,9 +2415,10 @@ impl Parts {
                 return true;
             }
         }
-        hosted.asking.remove(0);
-        if let Some(link) = self.links.get_mut(&first.conn) {
-            link.wire.refuse(first.request, refusal(answer));
+        let first = hosted.asking.remove(0);
+        let stream = first.reply.end(&mut self.core.routes);
+        if let Some(link) = self.links.get_mut(&first_conn) {
+            link.wire.refuse(stream, refusal(answer));
         }
         true
     }
@@ -1628,16 +2426,26 @@ impl Parts {
     /// Takes a step with the subscription at `at`, and moves on to the next one.
     fn poll(&mut self, hosted: &mut Hosted, at: &mut usize) -> bool {
         let Some(served) = hosted.readers.served.get_mut(*at) else { return false };
-        let (conn, request) = (served.conn, served.request);
+        let (conn, request, peer, is_meta, is_legacy, priority) =
+            (served.conn, served.request, served.peer, served.is_meta, served.is_legacy, served.priority);
+        let is_active = self.core.routes.is_active(&served.permit);
         let Some(link) = self.links.get_mut(&conn) else {
             *at += 1;
             return false;
         };
+        if !is_active {
+            link.wire.refuse(request, Refusal::Unauthorized);
+            hosted.unserve(*at, &mut self.core);
+            if is_legacy {
+                self.detach_shared_cast(conn, request);
+            }
+            return true;
+        }
         let (mut desk, routes) = self.core.lend(hosted.number);
         // What it needs of the live track may have changed.
         let ask = served.serving.ask();
         let refused = match (served.attached, ask) {
-            (None, Some(ask)) => match hosted.bridge.attach(Some(served.peer), ask, None, routes, None, &mut desk) {
+            (None, Some(ask)) => match hosted.bridge.attach(Some(peer), ask, None, routes, None, &mut desk) {
                 Attached::To(which) => {
                     hosted.is_awake = true;
                     served.attached = Some((which, ask));
@@ -1657,7 +2465,9 @@ impl Parts {
         };
         if !link.wire.is_framed(request) {
             if let Some(info) = &hosted.info {
-                link.wire.frame_as(request, info, served.is_meta);
+                if let Some(pass) = Pass::check(&self.core.routes, &served.permit) {
+                    link.wire.frame_as(request, info, is_meta, pass);
+                }
             }
         }
         let did = match refused {
@@ -1667,11 +2477,23 @@ impl Parts {
                     *at += 1;
                     return false;
                 }
-                let coalescer = &mut hosted.coalescer;
-                match &mut link.wire {
-                    Wire::Hello { .. } => Did::Pending,
-                    Wire::Seven(peer) => step(served, &hosted.bridge, &hosted.closes, coalescer, &mut desk, &mut peer.sink(request)),
-                    Wire::Older(peer) => step(served, &hosted.bridge, &hosted.closes, coalescer, &mut desk, &mut peer.sink(request)),
+                let Core { slab, shard, routes, woken, now } = &mut self.core;
+                let mut desk = Desk { slab, shard, number: hosted.number, now: *now, woken };
+                let Served { serving, attached, permit, .. } = served;
+                match Pass::check(routes, permit) {
+                    None => Did::Failed,
+                    Some(pass) => {
+                        let coalescer = &mut hosted.coalescer;
+                        match &mut link.wire {
+                            Wire::Hello { .. } => Did::Pending,
+                            Wire::Seven(peer) => {
+                                step(serving, *attached, &hosted.bridge, &hosted.closes, coalescer, &mut desk, &mut peer.sink(request, pass))
+                            }
+                            Wire::Older(peer) => {
+                                step(serving, *attached, &hosted.bridge, &hosted.closes, coalescer, &mut desk, &mut peer.sink(request, pass))
+                            }
+                        }
+                    }
                 }
             }
         };
@@ -1687,11 +2509,28 @@ impl Parts {
             Did::Done => {
                 link.wire.finish(request);
                 hosted.unserve(*at, &mut self.core);
+                if is_legacy {
+                    self.detach_shared_cast(conn, request);
+                }
                 true
             }
             Did::Failed => {
-                link.wire.refuse(request, refused.unwrap_or(Refusal::Unroutable));
+                let still_active = hosted.readers.served.get(*at).is_some_and(|s| self.core.routes.is_active(&s.permit));
+                if is_legacy && !is_meta && refused.is_none() && still_active && hosted.info.is_none() {
+                    let (broadcast, title) = (hosted.broadcast.clone(), hosted.title.clone());
+                    if self.promote_cast(conn, peer, request, broadcast, title, priority).is_ok() {
+                        hosted.unserve(*at, &mut self.core);
+                        return true;
+                    }
+                }
+                let why = if still_active { refused.unwrap_or(Refusal::Unroutable) } else { Refusal::Unauthorized };
+                if let Some(link) = self.links.get_mut(&conn) {
+                    link.wire.refuse(request, why);
+                }
                 hosted.unserve(*at, &mut self.core);
+                if is_legacy {
+                    self.detach_shared_cast(conn, request);
+                }
                 true
             }
         }
@@ -2010,4 +2849,132 @@ pub fn serve_live_end_check(is_local: bool, is_closed: bool, is_late: bool, has_
     }
     routes.revoke_scope(scope);
     ok && slab.in_use() == 0
+}
+
+/// Checks that `moq_wire_lite::feed::Feed::mark` keeps its `told` ledger bounded at or below `MAX_TOLD` (1024) even when
+/// receiving thousands of disjoint Drops strictly below `live_key`, while preserving normal live delivery at and above `live_key`.
+pub fn feed_bounded_below_live_key_check() -> bool {
+    let now = Instant::from_nanos(1_000_000_000_000);
+    let Some(me) = NodeId::new(1) else { return false };
+    let mut routes = RouteNode::new(NodeName::new(me), true, now);
+    let Some(scope) = routes.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return false };
+    let Ok(path) = Path::new("cam") else {
+        routes.revoke_scope(scope);
+        return false;
+    };
+    let identity = minted(1);
+    let claim = Claim {
+        item: Attr { epoch: 0, above: 0 },
+        cost: 1,
+        priority: 0,
+        draining: false,
+        unavailable: false,
+        chain: Vec::new(),
+        marked: false,
+    };
+    let port = Port { cost: 1, priority: 0, upstream: false, local: false, view_local: false, reach: true, role: Role::Endpoint };
+    let Ok(peer) = routes.connect(port, Grants { publish: scope, subscribe: scope }) else {
+        routes.revoke_scope(scope);
+        return false;
+    };
+    let mut changes = Vec::new();
+    changes.push(((path.clone(), identity.clone()), Change::Live(claim)));
+    let mut msgs = Vec::new();
+    msgs.push(Msg::Edited);
+    msgs.push(Msg::Synced(Path::empty()));
+    msgs.push(Msg::Announce { changes });
+    let _ = routes.recv(peer, msgs);
+    let Some(broadcast) = routes.open(path, identity) else {
+        routes.disconnect(peer);
+        routes.revoke_scope(scope);
+        return false;
+    };
+    let Some(track) = routes.open_track(&broadcast, "video") else {
+        routes.release(broadcast);
+        routes.disconnect(peer);
+        routes.revoke_scope(scope);
+        return false;
+    };
+
+    let mut slab = StreamSlab::new(64, 4096);
+    let mut shard = Shard::new(1 << 16);
+    shard.open(0, None);
+    let mut woken = Vec::new();
+    let mut bridge = TrackBridge::new(broadcast.id(), track.id());
+    let mut closes = Closes::new();
+    let mut ok = false;
+
+    'run: {
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
+        let ask = Ask { priority: 0, max_delay: None };
+        let Attached::To(_) = bridge.attach(None, ask, None, &mut routes, None, &mut desk) else { break 'run };
+        let Some(Action::Subscribe { source, .. }) = bridge.action() else { break 'run };
+        let mut feed = Feed::new(source, Start::Latest, false);
+        feed.described(
+            Described { info: Info { compression: Compression::None, ext: None }, timescale: 0, max_age: None },
+            &mut bridge,
+            &mut routes,
+            None,
+            &mut desk,
+        );
+        let live_key: u64 = 100_000;
+        if feed.said(Response::Start { id: 0, start: Some(live_key), edge: Edge::Unknown }, &mut bridge, &mut routes, None, &mut desk)
+            != Heard::Fine
+        {
+            feed.close(desk.slab);
+            break 'run;
+        }
+        let mut bounded = true;
+        'drops: for i in 0..2_500u64 {
+            let start = i.saturating_mul(2);
+            let end = start.saturating_add(1);
+            if feed.said(Response::Drop { start, end }, &mut bridge, &mut routes, None, &mut desk) != Heard::Fine {
+                bounded = false;
+                break 'drops;
+            }
+            if feed.told_len() > 1024 {
+                bounded = false;
+                break 'drops;
+            }
+        }
+        // Live groups at and above `live_key` still open and finish cleanly after below-live compaction.
+        let mut live_ok = true;
+        if feed.open(live_key, 0, &mut bridge, &mut desk) != Heard::Fine {
+            live_ok = false;
+        }
+        if feed.begin(live_key, live_key, 2, None, &mut bridge, None, &mut desk) != Heard::Fine {
+            live_ok = false;
+        }
+        if feed.bytes(live_key, b"ok", &mut bridge, None, &mut desk) != Heard::Fine {
+            live_ok = false;
+        }
+        feed.done(live_key, Over::Whole { end_ts: live_key.saturating_add(1) }, &mut closes, &mut bridge, None, &mut desk);
+        let next_key = live_key.saturating_add(2);
+        if feed.open(next_key, 0, &mut bridge, &mut desk) != Heard::Fine {
+            live_ok = false;
+        }
+        if feed.begin(next_key, next_key, 2, None, &mut bridge, None, &mut desk) != Heard::Fine {
+            live_ok = false;
+        }
+        if feed.bytes(next_key, b"ok", &mut bridge, None, &mut desk) != Heard::Fine {
+            live_ok = false;
+        }
+        feed.done(next_key, Over::Whole { end_ts: next_key.saturating_add(1) }, &mut closes, &mut bridge, None, &mut desk);
+        ok = bounded && live_ok && feed.told_len() <= 1024;
+        feed.close(desk.slab);
+    }
+
+    {
+        let mut desk = Desk { slab: &mut slab, shard: &mut shard, number: 0, now, woken: &mut woken };
+        let mut actions = bridge.close(&mut routes, None, &mut desk);
+        actions.clear();
+    }
+    shard.close(&mut slab);
+    settle(&mut woken);
+    woken.destroy_empty();
+    routes.release_track(track);
+    routes.release(broadcast);
+    routes.disconnect(peer);
+    routes.revoke_scope(scope);
+    ok && slab.in_use() == 0 && routes.usage().tickets == 0 && routes.usage().permits == 0
 }

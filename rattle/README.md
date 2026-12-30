@@ -166,7 +166,11 @@ Of the adapters for `moq-lite-01` to `-07` it proves this, for any bytes and any
 - **No panic, no endless loop:** a session takes whatever its peer sends.
 - **Limits:** a subscription has at most 16 ranges at once, and a session keeps what came of at most 262,144 streams that its
   peer opened. No message is read that says it is longer than its limit, which is 64 KiB for all but the first announcements of
-  `moq-lite-01` and `-02`. At most 64 datagrams wait to go out, and each track remembers how at most 256 groups ended.
+  `moq-lite-01` and `-02`. At most 64 datagrams wait to go out, each track remembers how at most 256 groups ended, and a
+  `moq-lite-07` session holds at most 100,000 listed tracks across all `TRACKS` streams.
+- **Permits:** what a subscription, a `TRACK`, a `TRACKS` listing, or a datagram track writes goes through a function that takes
+  a `Pass` (or linear `TrackReply`/`Listing` holding a `Permit`), and there is one only while the route table has that permit
+  active.
 - **Edges:** a group has a known previous one only if the versions below 7 count it, or if `moq-lite-07` said that nothing is
   between them, by `GROUP_END` or by `SUBSCRIBE_SKIP`.
 
@@ -230,7 +234,7 @@ proof of this and of what the router reports.
 | That a track leaves an encoder that hangs, also for one that joins late, and only for one that has more. That a peer which refuses probes isn't asked again at once, and that a stall counts once, however many tracks of a broadcast it holds up | The same |
 | That each reader gets every group that it wants once and whole, or is told, for each start, end, order, and capacity, with one fetch upstream however many ask, and that a route can end in the middle of a group with no frame sent twice | `reads.rs`, `failover.rs` and, for a single relay at its limits, `edges.rs` in `rattle/bridge_cases/tests`, which join up to 4 relays into a network and compare what readers get with what the publisher made |
 | The same, whichever stream arrives first, whenever readers come and go or routes end, come back, or stall, and if streams are lost. Nobody waits for what never comes | `any_order_of_streams` in `failover.rs` there, with random schedules, and `model.rs` in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
-| That each version of `moq-lite` below 8 is what `rs/moq-net` speaks, both ways: live, back, bounded, changed and compressed tracks, frame sizes alone, datagrams of `moq-lite-07`, routes that fail over, tokens, and the answers to what isn't there | `interop.rs`, `older.rs` and `pinned.rs` in `rattle/lite07_cases/tests`, with up to 4 relays between endpoints of `rs/moq-net`, and `corpus.rs`, on the bytes in `rs/moq-net/fixtures/lite.json` |
+| That each version of `moq-lite` below 8 is what `rs/moq-net` speaks, both ways: live, back, bounded, changed and compressed tracks, frame sizes alone, `moq-lite-07` `TRACKS` listings, datagrams of `moq-lite-05` to `-07`, routes that fail over, tokens, and the answers to what isn't there | `interop.rs`, `older.rs` and `pinned.rs` in `rattle/lite07_cases/tests`, with up to 4 relays between endpoints of `rs/moq-net`, and `corpus.rs`, on the bytes in `rs/moq-net/fixtures/lite.json` |
 | That a peer which floods a session, or bends what it sends, harms only itself, and nothing of it stays | `hostile.rs` there, and the `a_bent_session` tests of the others |
 | `flate2`, and that a frame inflates to no more than it said | `a_compressed_track_is_inflated` in `older.rs` there |
 | That what one `moq-transport` session writes another reads, for each pair of drafts and through native relays, whichever stream arrives first, and that a reader gets what it would without `moq-transport` | `drafts.rs` in `rattle/ietf_cases/tests` |

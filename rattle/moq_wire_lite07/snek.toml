@@ -1,1 +1,1 @@
-deps = ["fetch_coalesce", "kixel_net", "kixel_route", "live_track", "moq_coding", "moq_wire_lite"]
+deps = ["fetch_coalesce", "kixel_net", "kixel_route", "live_track", "moq_coding", "moq_wire_lite", "route_node"]

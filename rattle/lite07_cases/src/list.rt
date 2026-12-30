@@ -1,0 +1,403 @@
+//! One broadcast's listed tracks: who brings them from upstream, and everyone who lists them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+
+use kixel_route::Broadcast;
+use moq_wire_lite::session::{Listed, Refusal, TrackKind, TracksAnswer};
+use moq_wire_lite07::peer::Peer;
+use moq_wire_lite07::tracks::{Listing, MAX_TRACKS};
+use route_node::{BroadcastRef, PeerId, RouteNode};
+
+/// A peer listing the tracks of a broadcast. Linear because it holds [`Listing`] (and its [`Permit`](route_node::Permit)).
+pub struct Lister {
+    pub conn: u64,
+    pub peer: PeerId,
+    pub listing: Listing,
+    sent: BTreeMap<(TrackKind, String), Listed>,
+    /// Keys in `sent` that ended with `Finish` instead of `Remove`.
+    finished: BTreeSet<(TrackKind, String)>,
+    /// Keys in `sent` that need to be removed (or replaced) before any new keys are added. Always a subset of `sent`.
+    pending_remove: BTreeSet<(TrackKind, String)>,
+    /// Keys in `Catalog::tracks` added behind or after `cursor` that are not yet in `sent`. Always a subset of `tracks`.
+    pending_add: BTreeSet<(TrackKind, String)>,
+    /// Cursor over `Catalog::tracks` for streaming the initial or post-failover inventory in `O(log N)` per step.
+    cursor: Option<(TrackKind, String)>,
+    /// Whether the `cursor` pass over `Catalog::tracks` has reached the end.
+    scan_done: bool,
+    is_synced: bool,
+}
+
+impl Lister {
+    pub fn new(conn: u64, peer: PeerId, listing: Listing) -> Lister {
+        Lister {
+            conn,
+            peer,
+            listing,
+            sent: BTreeMap::new(),
+            finished: BTreeSet::new(),
+            pending_remove: BTreeSet::new(),
+            pending_add: BTreeSet::new(),
+            cursor: None,
+            scan_done: false,
+            is_synced: false,
+        }
+    }
+
+    pub fn close(self, why: Option<Refusal>, routes: &mut RouteNode, peer: &mut Peer) {
+        let Lister {
+            conn: _,
+            peer: _,
+            listing,
+            sent: _,
+            finished: _,
+            pending_remove: _,
+            pending_add: _,
+            cursor: _,
+            scan_done: _,
+            is_synced: _,
+        } = self;
+        listing.close(why, routes, peer);
+    }
+
+    pub fn drop_gone(self, routes: &mut RouteNode) {
+        let Lister {
+            conn: _,
+            peer: _,
+            listing,
+            sent: _,
+            finished: _,
+            pending_remove: _,
+            pending_add: _,
+            cursor: _,
+            scan_done: _,
+            is_synced: _,
+        } = self;
+        listing.drop_gone(routes);
+    }
+}
+
+/// The upstream TRACKS stream that brings the listing.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Source {
+    pub conn: u64,
+    pub list: u64,
+}
+
+/// What one step with a lister did.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Step {
+    Again,
+    Wait,
+    Close(Option<Refusal>),
+}
+
+fn first_key(set: &BTreeSet<(TrackKind, String)>) -> Option<(TrackKind, String)> {
+    'first: for key in set.iter() {
+        return Some(key.clone());
+    }
+    None
+}
+
+fn next_after(
+    tracks: &BTreeMap<(TrackKind, String), Listed>,
+    cursor: &Option<(TrackKind, String)>,
+) -> Option<((TrackKind, String), Listed)> {
+    match cursor {
+        None => {
+            'first: for (key, info) in tracks.iter() {
+                return Some((key.clone(), *info));
+            }
+            None
+        }
+        Some(cur) => {
+            'next: for (key, info) in tracks.range((Bound::Excluded(cur), Bound::Unbounded)) {
+                return Some((key.clone(), *info));
+            }
+            None
+        }
+    }
+}
+
+/// Relays one broadcast's TRACKS listing across any number of downstream listers.
+pub struct Catalog {
+    pub number: u32,
+    pub broadcast: Broadcast,
+    pub name: BroadcastRef,
+    pub listers: Vec<Lister>,
+    pub source: Option<Source>,
+    tracks: BTreeMap<(TrackKind, String), Listed>,
+    /// Replacement upstream's staged inventory during route failover, bounded independently and swapped in on `Synced`.
+    reconciling: Option<BTreeMap<(TrackKind, String), Listed>>,
+    is_synced: bool,
+    pub is_over: bool,
+    pub refused: Option<Refusal>,
+}
+
+impl Catalog {
+    pub fn new(number: u32, broadcast: Broadcast, name: BroadcastRef) -> Catalog {
+        Catalog {
+            number,
+            broadcast,
+            name,
+            listers: Vec::new(),
+            source: None,
+            tracks: BTreeMap::new(),
+            reconciling: None,
+            is_synced: false,
+            is_over: false,
+            refused: None,
+        }
+    }
+
+    pub fn close(self, routes: &mut RouteNode) {
+        let Catalog {
+            number: _,
+            broadcast: _,
+            name,
+            mut listers,
+            source: _,
+            tracks: _,
+            reconciling: _,
+            is_synced: _,
+            is_over: _,
+            refused: _,
+        } = self;
+        'listers: while let Some(lister) = listers.pop() {
+            lister.drop_gone(routes);
+        }
+        listers.destroy_empty();
+        routes.release(name);
+    }
+
+    pub fn add(&mut self, conn: u64, peer: PeerId, listing: Listing) {
+        self.listers.push(Lister::new(conn, peer, listing));
+    }
+
+    pub fn find(&self, conn: u64, stream: u64) -> Option<usize>
+        ensures { (it : ℕ) → result ≡ Some it → it < length self.now.listers }
+    {
+        'listers: for at in 0..self.listers.len() {
+            if self.listers[at].conn == conn && self.listers[at].listing.stream() == stream {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// Finds an earlier listing of this broadcast on the same session, so a newer one can replace it.
+    pub fn find_conn(&self, conn: u64) -> Option<usize>
+        ensures { (it : ℕ) → result ≡ Some it → it < length self.now.listers }
+    {
+        'listers: for at in 0..self.listers.len() {
+            if self.listers[at].conn == conn {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    pub fn remove(&mut self, at: usize) -> Option<Lister> {
+        if at < self.listers.len() { Some(self.listers.remove(at)) } else { None }
+    }
+
+    /// Removes all listers belonging to `conn` and releases their permits; detaches source if on `conn`.
+    pub fn leave(&mut self, conn: u64, routes: &mut RouteNode) {
+        let mut at = 0;
+        'listers: for _ in 0..self.listers.len() {
+            let Some(lister) = self.listers.get(at) else { break };
+            if lister.conn != conn {
+                at += 1;
+                continue;
+            }
+            self.listers.remove(at).drop_gone(routes);
+        }
+        if self.source.is_some_and(|source| source.conn == conn) {
+            self.switch_source();
+        }
+    }
+
+    /// Upstream went away and another route may take over: keep listed names until the replacement upstream syncs.
+    pub fn switch_source(&mut self) {
+        self.source = None;
+        self.is_synced = false;
+        self.reconciling = Some(BTreeMap::new());
+    }
+
+    /// Applies one listing change received from upstream.
+    pub fn heard(&mut self, change: TracksAnswer) {
+        if let Some(next) = &mut self.reconciling {
+            match change {
+                TracksAnswer::Add { name, info } => {
+                    let key = (info.kind(), name);
+                    if next.contains_key(&key) || next.len() < MAX_TRACKS {
+                        next.insert(key, info);
+                    }
+                }
+                TracksAnswer::Remove { kind, name } | TracksAnswer::Finish { kind, name } => {
+                    next.remove(&(kind, name));
+                }
+                TracksAnswer::Incomplete => {
+                    self.is_synced = false;
+                }
+                TracksAnswer::Synced => {
+                    if let Some(next) = self.reconciling.take() {
+                        self.tracks = next;
+                        'listers: for lister in self.listers.iter_mut() {
+                            lister.finished.clear();
+                            lister.pending_remove.clear();
+                            lister.pending_add.clear();
+                            'sent: for (key, info) in lister.sent.iter() {
+                                match self.tracks.get(key) {
+                                    Some(current) if *current == *info => {}
+                                    _ => {
+                                        lister.pending_remove.insert(key.clone());
+                                    }
+                                }
+                            }
+                            lister.cursor = None;
+                            lister.scan_done = false;
+                        }
+                        self.is_synced = true;
+                    }
+                }
+            }
+            return;
+        }
+        match change {
+            TracksAnswer::Add { name, info } => {
+                let key = (info.kind(), name);
+                if self.tracks.contains_key(&key) || self.tracks.len() < MAX_TRACKS {
+                    self.tracks.insert(key.clone(), info);
+                    'listers: for lister in self.listers.iter_mut() {
+                        match lister.sent.get(&key) {
+                            Some(sent_info) => {
+                                if *sent_info != info {
+                                    lister.finished.remove(&key);
+                                    lister.pending_remove.insert(key.clone());
+                                    lister.pending_add.insert(key.clone());
+                                } else if lister.pending_remove.contains(&key) {
+                                    lister.pending_add.insert(key.clone());
+                                }
+                            }
+                            None => {
+                                lister.finished.remove(&key);
+                                if lister.scan_done || lister.cursor.as_ref().is_some_and(|cur| *cur >= key) {
+                                    lister.pending_add.insert(key.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TracksAnswer::Remove { kind, name } => {
+                let key = (kind, name);
+                self.tracks.remove(&key);
+                'listers: for lister in self.listers.iter_mut() {
+                    lister.pending_add.remove(&key);
+                    if lister.sent.contains_key(&key) {
+                        lister.pending_remove.insert(key.clone());
+                    }
+                }
+            }
+            TracksAnswer::Finish { kind, name } => {
+                let key = (kind, name);
+                self.tracks.remove(&key);
+                'listers: for lister in self.listers.iter_mut() {
+                    lister.pending_add.remove(&key);
+                    if lister.sent.contains_key(&key) {
+                        lister.finished.insert(key.clone());
+                        lister.pending_remove.insert(key.clone());
+                    }
+                }
+            }
+            TracksAnswer::Synced => {
+                self.is_synced = true;
+            }
+            TracksAnswer::Incomplete => {
+                self.is_synced = false;
+            }
+        }
+    }
+
+    pub fn ended(&mut self) {
+        self.source = None;
+        self.is_over = true;
+    }
+
+    /// Takes one `O(log N)` step for the lister at `at`.
+    pub fn step(&mut self, at: usize, routes: &RouteNode, peer: &mut Peer) -> Step {
+        let Some(lister) = self.listers.get_mut(at) else { return Step::Wait };
+        if !lister.listing.is_active(routes) {
+            return Step::Close(Some(Refusal::Unauthorized));
+        }
+        if !lister.listing.may_tell(peer) {
+            return Step::Wait;
+        }
+        if lister.is_synced && !self.is_synced {
+            lister.is_synced = false;
+            if !lister.listing.tell(routes, &TracksAnswer::Incomplete, peer) {
+                return Step::Close(Some(Refusal::Unauthorized));
+            }
+            return Step::Again;
+        }
+        if let Some(key) = first_key(&lister.pending_remove) {
+            lister.pending_remove.remove(&key);
+            let was_finished = lister.finished.remove(&key);
+            if lister.sent.remove(&key).is_some() {
+                let change = if was_finished {
+                    TracksAnswer::Finish { kind: key.0, name: key.1 }
+                } else {
+                    TracksAnswer::Remove { kind: key.0, name: key.1 }
+                };
+                if !lister.listing.tell(routes, &change, peer) {
+                    return Step::Close(Some(Refusal::Unauthorized));
+                }
+            }
+            return Step::Again;
+        }
+        if let Some(key) = first_key(&lister.pending_add) {
+            lister.pending_add.remove(&key);
+            if let Some(info) = self.tracks.get(&key).copied() {
+                if !lister.sent.contains_key(&key) && lister.sent.len() < MAX_TRACKS {
+                    let change = TracksAnswer::Add { name: key.1.clone(), info };
+                    lister.sent.insert(key, info);
+                    if !lister.listing.tell(routes, &change, peer) {
+                        return Step::Close(Some(Refusal::Unauthorized));
+                    }
+                }
+            }
+            return Step::Again;
+        }
+        if !lister.scan_done {
+            match next_after(&self.tracks, &lister.cursor) {
+                Some((key, info)) => {
+                    lister.cursor = Some(key.clone());
+                    if !lister.sent.contains_key(&key) && lister.sent.len() < MAX_TRACKS {
+                        let change = TracksAnswer::Add { name: key.1.clone(), info };
+                        lister.sent.insert(key, info);
+                        if !lister.listing.tell(routes, &change, peer) {
+                            return Step::Close(Some(Refusal::Unauthorized));
+                        }
+                    }
+                    return Step::Again;
+                }
+                None => {
+                    lister.scan_done = true;
+                    return Step::Again;
+                }
+            }
+        }
+        if !lister.is_synced && self.is_synced {
+            lister.is_synced = true;
+            if !lister.listing.tell(routes, &TracksAnswer::Synced, peer) {
+                return Step::Close(Some(Refusal::Unauthorized));
+            }
+            return Step::Again;
+        }
+        if self.is_over {
+            return Step::Close(None);
+        }
+        Step::Wait
+    }
+}
