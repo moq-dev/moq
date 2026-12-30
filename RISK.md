@@ -9,8 +9,7 @@ the paths whose every change is high.
 A merge to `main` publishes nothing: packages ship only when a release cut
 merges `main` into `release`, as [RELEASE.md](RELEASE.md) describes. A bad
 merge reaches users through the next cut, and until then costs the
-contributors and agents building on `main`. Moq.pro runs relays from
-releases, not from `main`.
+contributors and agents building on `main`.
 
 ## Tiers
 

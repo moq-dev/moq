@@ -85,7 +85,7 @@ tracks in-memory rounds. Budget egress for the bitrate each viewer receives.
 For multi-region fan-out and redundancy, [cluster relays](/bin/relay/cluster)
 behind DNS, anycast, or a load balancer. Probe [`/ready`](/bin/relay/http#public)
 to exclude draining relays. Use `/health` for liveness. For managed infrastructure,
-see [moq.pro](https://moq.pro).
+see [Kixel](https://kixel.ai).
 
 ## Verify
 

@@ -133,9 +133,8 @@ async fn partial_mesh_withdraw_then_republish() {
 	let _broadcasts = mesh.publish(100, 5).await;
 }
 
-/// A 34-relay partial mesh: moq.pro's production graph on 2026-09-30, where
-/// relays in neighboring PoPs peer and most reach a publisher's relay through
-/// others.
+/// A 34-relay partial mesh. Relays in neighboring PoPs peer, and most
+/// reach a publisher's relay through others.
 #[rustfmt::skip]
 pub(super) const PRODUCTION: &[(usize, usize)] = &[
 	(0, 20), (0, 22), (0, 29), (1, 3), (1, 12), (1, 14), (1, 21), (2, 20), (2, 26), (2, 32), (3, 8),

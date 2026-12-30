@@ -61,14 +61,14 @@ order, digits before letters), so finished version directories retire with
   cuts, publishes, and resets `version.json` `phase = "additive"` during
   [cycle-cut rollover](/quest/0.24/cycle-cut.md).
 - [0.24](/quest/0.24/README.md) (next cycle and low-priority work): benchmarks,
-  speculative optimizations, tooling, and features nobody waits on yet
-  (`moq.pro` `m4`-`m5`), plus the current cycle's ending cut
+  speculative optimizations, tooling, and features nobody waits on yet,
+  plus the current cycle's ending cut
   (`/quest/0.24/cycle-cut.md`), the recurring `audit-api.md`, post-publication proofs
   for artifacts the breaking cut will publish, and retirements waiting on them.
   Blocked on `0.23`.
 - [parked](/quest/parked/README.md) (outside-gated and speculative work): work
-  waiting on the outside world or speculative ideas with no named consumer
-  (`moq.pro` `m6`, `kixel.ai` `m3`), held behind the active cycle cut (each
+  waiting on the outside world or speculative ideas with no named consumer,
+  held behind the active cycle cut (each
   cycle cut PR creates its successor and repoints `parked`'s `## Required` to it
   before retiring the finished cut).
 

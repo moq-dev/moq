@@ -89,7 +89,7 @@ It isn't the right tool for everything:
 
 Need DRM or existing TV apps today? Use HLS. Need a 1:1 call and nothing more? WebRTC is already in the browser. The gateways let you move one piece at a time; see the [full comparison](https://doc.moq.dev/concept/use-case/compare).
 
-> **Standards & CDNs:** This repo implements [moq-lite](https://doc.moq.dev/concept/moq-lite) and [hang](https://doc.moq.dev/concept/hang) with compatibility for the IETF [moq-transport](https://doc.moq.dev/concept/standard) drafts. Self-host [`moq-relay`](rs/moq-relay) anywhere, use a managed CDN like [moq.pro](https://moq.pro) or [Cloudflare](https://moq.dev/blog/first-cdn), or mix both on the same broadcast.
+> **Standards & CDNs:** This repo implements [moq-lite](https://doc.moq.dev/concept/moq-lite) and [hang](https://doc.moq.dev/concept/hang) with compatibility for the IETF [moq-transport](https://doc.moq.dev/concept/standard) drafts. Self-host [`moq-relay`](rs/moq-relay) anywhere, use a managed CDN like [Kixel](https://kixel.ai) or [Cloudflare](https://moq.dev/blog/first-cdn), or mix both on the same broadcast.
 
 ## Measured Performance
 

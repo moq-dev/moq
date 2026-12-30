@@ -2490,7 +2490,7 @@ mod tests {
 		let dir = TempDir::new().unwrap();
 		let (ca, cert, key) = make_certs(&dir);
 		let (_, cert_a, key_a) = make_named_certs(&dir, "cdn", "cdn.moq.dev");
-		let (_, cert_b, key_b) = make_named_certs(&dir, "pro", "moq.pro");
+		let (_, cert_b, key_b) = make_named_certs(&dir, "managed", "managed.example");
 		for (certs, keys, roots) in [
 			(vec![cert.clone()], vec![key.clone()], vec![ca]),
 			(vec![cert], vec![key], vec![]),
@@ -2517,13 +2517,13 @@ mod tests {
 		struct Managed(Arc<rustls::sign::CertifiedKey>);
 		impl rustls::server::ResolvesServerCert for Managed {
 			fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
-				(hello.server_name() == Some("moq.pro")).then(|| self.0.clone())
+				(hello.server_name() == Some("managed.example")).then(|| self.0.clone())
 			}
 		}
 
 		let dir = TempDir::new().unwrap();
 		let (file_ca, cert, key) = make_certs(&dir);
-		let (managed_ca, managed_cert, managed_key) = make_named_certs(&dir, "pro", "moq.pro");
+		let (managed_ca, managed_cert, managed_key) = make_named_certs(&dir, "managed", "managed.example");
 		let leaf = |path: &PathBuf| CertificateDer::pem_file_iter(path).unwrap().next().unwrap().unwrap();
 		let chain = CertificateDer::pem_file_iter(&managed_cert)
 			.unwrap()
@@ -2561,12 +2561,12 @@ mod tests {
 			1,
 			"only the file has a fingerprint"
 		);
-		assert_eq!(served(config.clone(), "moq.pro").await, leaf(&managed_cert));
+		assert_eq!(served(config.clone(), "managed.example").await, leaf(&managed_cert));
 		assert_eq!(served(config, "localhost").await, leaf(&cert));
 
 		let (serve, config) = build_https_config(&Https::default(), &hooks).unwrap();
 		assert!(serve.certificates().fingerprints().is_empty());
-		assert_eq!(served(config, "moq.pro").await, leaf(&managed_cert));
+		assert_eq!(served(config, "managed.example").await, leaf(&managed_cert));
 	}
 
 	/// The TLS-ALPN-01 challenge completes on the resolver's certificate and closes,

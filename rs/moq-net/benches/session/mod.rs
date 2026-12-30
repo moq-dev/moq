@@ -55,7 +55,7 @@
 //! already announces, until every viewer session saw both, swept over those broadcasts and
 //! the viewers: a change's cost grows with the viewers it reaches, never with the claims held.
 //!
-//! `session_dash_*` models the moq.pro dash aggregator: one session following
+//! `session_dash_*` models a dashboard aggregator: one session following
 //! every node's per-project stats broadcast, each announced by a peer relay, at
 //! one small frame per track per tick. Throughput counts tracks, so a flat
 //! items/s across a sweep means the cost per track stays constant.
@@ -2148,7 +2148,7 @@ pub(crate) fn announce<B: Backend>(fixture: &mut Running<Announcing<B>>) {
 	});
 }
 
-/// The moq.pro dash aggregator's load: one session on relay 0 following every
+/// The dashboard aggregator's load: one session on relay 0 following every
 /// node's per-project stats broadcast. Every other relay is a node publishing
 /// `.stats/<project>/node/<node>` into its own origin, as `moq-relay`'s stats
 /// producer does, so relay 0 reaches each one over a peer session.

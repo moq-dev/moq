@@ -635,7 +635,7 @@ async fn a_narrower_next_hop_fails_over_to_a_wider_route() {
 /// withdrawal and four for a failure.
 const PUBLISHERS: [usize; 5] = [5, 13, 22, 26, 32];
 
-/// moq.pro's 34-relay mesh on lite-07 with no link latency: each relay in [`PUBLISHERS`]
+/// A 34-relay mesh on lite-07 with no link latency: each relay in [`PUBLISHERS`]
 /// publishes a broadcast, then withdraws it.
 ///
 /// Ports moq-dev/moq#4644's `live_withdraw_retracts_once`, which accepted updates before
@@ -699,7 +699,7 @@ async fn live_mesh_withdraw_retracts_once_without_latency() {
 	}
 }
 
-/// moq.pro's 34-relay mesh on lite-07 at its estimated latencies, a reader on every relay.
+/// A 34-relay mesh on lite-07 at its estimated latencies, a reader on every relay.
 /// For each publisher in [`PUBLISHERS`], every link of its relay closes but the slowest,
 /// while the broadcast stays live, and then the links come back.
 ///
