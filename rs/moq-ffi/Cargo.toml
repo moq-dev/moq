@@ -35,7 +35,7 @@ kio = { workspace = true, features = ["runtime"] }
 # Codecs only: the language wrappers do their own device I/O.
 moq-audio = { workspace = true }
 moq-json = { workspace = true }
-moq-mux = { workspace = true }
+moq-mux = { workspace = true, features = ["flv", "mkv", "mp4", "ts"] }
 moq-net = { workspace = true }
 moq-tokio = { workspace = true, features = ["http-cert"] }
 # The hardware codecs back on: the workspace turns moq-video's defaults off for

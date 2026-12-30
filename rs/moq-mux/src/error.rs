@@ -44,12 +44,18 @@ pub enum Error {
 	#[error("a locally published track can't reference another broadcast")]
 	ForeignBroadcast,
 
+	/// The format needs a Cargo feature this build of moq-mux leaves out.
+	#[error("moq-mux was built without its `{0}` feature")]
+	FeatureDisabled(&'static str),
+
 	/// Error reading, importing, or writing fragmented or regular MP4, or CMAF fragments.
 	#[error("cmaf: {0}")]
+	#[cfg(feature = "mp4")]
 	Cmaf(#[from] crate::container::isobmff::Error),
 
 	/// Error importing or exporting MPEG-TS.
 	#[error("ts: {0}")]
+	#[cfg(feature = "ts")]
 	Ts(crate::container::ts::Error),
 
 	/// A text rendition's cues couldn't be converted.
@@ -58,10 +64,12 @@ pub enum Error {
 
 	/// Error parsing or building MKV / WebM streams.
 	#[error("mkv: {0}")]
+	#[cfg(feature = "mkv")]
 	Mkv(#[from] crate::container::mkv::Error),
 
 	/// Error importing or exporting FLV.
 	#[error("flv: {0}")]
+	#[cfg(feature = "flv")]
 	Flv(#[from] crate::container::flv::Error),
 
 	/// Error decoding the MSF catalog.
@@ -294,6 +302,7 @@ impl From<crate::codec::aac::adts::Error> for Error {
 	}
 }
 
+#[cfg(feature = "ts")]
 impl From<crate::container::ts::Error> for Error {
 	/// A TS error wrapping one of these unwraps to it, so neither nests in the other.
 	fn from(err: crate::container::ts::Error) -> Self {

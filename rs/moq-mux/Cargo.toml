@@ -14,30 +14,44 @@ rust-version.workspace = true
 keywords = ["quic", "moq", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
+[package.metadata.docs.rs]
+features = ["flv", "mkv", "mp4", "ts", "xml"]
+
 [features]
-default = []
+default = ["flv", "mkv", "mp4", "ts", "xml"]
+# FLV and Enhanced RTMP tags: `container::flv`.
+flv = []
+# Matroska and WebM: `container::mkv`.
+mkv = ["dep:ebml-iterable", "dep:isolang", "dep:webm-iterable"]
+# Fragmented and regular MP4: `container::{fmp4, isobmff, mp4}`, and reading CMAF tracks. Takes `xml`
+# for the TTML in an `stpp` track.
+mp4 = ["dep:isolang", "xml"]
+# MPEG-TS: `container::ts`.
+ts = ["dep:crc", "dep:isolang", "dep:kodecs-mpegts"]
+# TTML text renditions in `container::text`.
+xml = ["dep:roxmltree"]
 # Exposes the media parsers' fuzz target bodies and seeds to the `fuzz/` harness through the
-# `fuzz` module. Off by default.
-_fuzz = []
+# `fuzz` module, which has a target for every container. Off by default.
+_fuzz = ["flv", "mkv", "mp4", "ts", "xml"]
 
 [dependencies]
 base64 = { workspace = true }
 bitstream-io = { workspace = true }
 bytes = { workspace = true }
-crc = "3"
-ebml-iterable = { workspace = true }
+crc = { version = "3", optional = true }
+ebml-iterable = { workspace = true, optional = true }
 hang = { workspace = true }
-isolang = { version = "2.4.0", default-features = false }
+isolang = { version = "2.4.0", default-features = false, optional = true }
 kio = { workspace = true, features = ["runtime"] }
 kodecs-h264 = { workspace = true }
 kodecs-h265 = { workspace = true }
-kodecs-mpegts = { workspace = true }
+kodecs-mpegts = { workspace = true, optional = true }
 memchr = "2"
 moq-json = { workspace = true }
 moq-msf = { workspace = true }
 moq-net = { workspace = true }
 mp4-atom = { workspace = true, features = ["bytes", "serde"] }
-roxmltree = "0.21.1"
+roxmltree = { version = "0.21.1", optional = true }
 rustc-hash = { workspace = true }
 scuffle-av1 = { version = "0.1.4" }
 serde = { workspace = true }
@@ -45,13 +59,15 @@ serde_json = { workspace = true }
 serde_with = { workspace = true, features = ["base64"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-webm-iterable = "0.7"
+webm-iterable = { version = "0.7", optional = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
 futures-util = { workspace = true, features = ["async-await"] }
 kio = { path = "../kio", features = ["sim"] }
 klaw = { workspace = true }
+# The tests, benches, and examples cover every container, whichever features the build picks.
+moq-mux = { path = ".", features = ["flv", "mkv", "mp4", "ts", "xml"] }
 # Evicts a finished group in a test, as the cache pool does, and leaves a track's live edge
 # unanswered, as an archive does before it lists its store.
 moq-net = { path = "../moq-net", features = ["_archive", "_test"] }

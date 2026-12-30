@@ -51,6 +51,7 @@ impl From<Error> for DecodeFailure {
 
 enum Format {
 	Vtt,
+	#[cfg(feature = "xml")]
 	Ttml,
 	/// The cue still showing, which the next frame or an endpoint ends.
 	Utf8(Option<Held>),
@@ -70,10 +71,11 @@ const MAX_SEGMENTS: usize = 1024;
 
 impl Decoder {
 	/// A decoder for a rendition in `format`, refusing a format with no text cues: anything but
-	/// `vtt`, `ttml`, `utf8`, and `transcript`.
+	/// `vtt`, `ttml` (with the `xml` feature), `utf8`, and `transcript`.
 	pub fn new(format: &TextFormat) -> Result<Self, Error> {
 		let format = match format {
 			TextFormat::Vtt => Format::Vtt,
+			#[cfg(feature = "xml")]
 			TextFormat::Ttml => Format::Ttml,
 			TextFormat::Utf8 => Format::Utf8(None),
 			TextFormat::Transcript => Format::Transcript(BTreeMap::new()),
@@ -100,10 +102,8 @@ impl Decoder {
 
 	/// Whether this build converts `format` to cues.
 	pub fn supports(format: &TextFormat) -> bool {
-		matches!(
-			format,
-			TextFormat::Vtt | TextFormat::Ttml | TextFormat::Utf8 | TextFormat::Transcript
-		)
+		matches!(format, TextFormat::Vtt | TextFormat::Utf8 | TextFormat::Transcript)
+			|| (cfg!(feature = "xml") && matches!(format, TextFormat::Ttml))
 	}
 
 	/// Decode one frame, returning the cues it makes final, in start order, timed in microseconds.
@@ -142,6 +142,7 @@ impl Decoder {
 					error => DecodeFailure::from(error),
 				})?
 			}
+			#[cfg(feature = "xml")]
 			Format::Ttml => ttml(&frame.payload, end)?,
 			Format::Utf8(held) => {
 				let text = std::str::from_utf8(&frame.payload).map_err(|_| DecodeFailure::from(Error::InvalidUtf8))?;
@@ -304,6 +305,7 @@ fn add(timestamp: Timestamp, duration: Timestamp) -> Result<Timestamp, Error> {
 
 /// The cues of a catalog TTML document, one per paragraph, ending at `end` when the document
 /// leaves a paragraph open.
+#[cfg(feature = "xml")]
 fn ttml(payload: &[u8], end: Option<Timestamp>) -> Result<Vec<Cue>, DecodeFailure> {
 	let nanos = |value: u128| -> Result<Timestamp, Error> {
 		Timestamp::from_micros(u64::try_from(value / 1000).map_err(|_| Error::Overflow)?).map_err(|_| Error::Overflow)

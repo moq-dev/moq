@@ -12,7 +12,7 @@ use webm_iterable::matroska_spec::{Master, MatroskaSpec};
 use super::Error;
 use super::ebml::{self, Event, Header, id};
 use super::hvcc::HvccFilter;
-use crate::container::fmp4::MAX_HELD_BYTES;
+use crate::container::MAX_HELD_BYTES;
 use crate::container::producer::Streamed;
 use crate::container::rotation::{Rotation, Shared};
 use crate::container::source::check_record;

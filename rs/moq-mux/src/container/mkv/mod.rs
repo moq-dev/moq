@@ -9,7 +9,7 @@ mod export;
 mod hvcc;
 mod import;
 
-use crate::container::fmp4::MAX_HELD_BYTES;
+use crate::container::MAX_HELD_BYTES;
 
 pub use export::*;
 pub use import::*;

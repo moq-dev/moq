@@ -1,4 +1,6 @@
-use crate::container::{Container, Frame, Kind, cts, fmp4, legacy, loc, raw};
+#[cfg(feature = "mp4")]
+use crate::container::fmp4;
+use crate::container::{Container, Frame, Kind, cts, legacy, loc, raw};
 
 /// Runtime-dispatched wire format for a track described by a hang catalog.
 ///
@@ -13,6 +15,7 @@ enum Format {
 	Legacy(Kind, Option<legacy::Audio>),
 	/// ISO-BMFF moof+mdat fragments, holding the track's `trak` box so per-frame writes and reads
 	/// have the timescale and track id available.
+	#[cfg(feature = "mp4")]
 	Cmaf(fmp4::Wire),
 	/// Low Overhead Container. One LOC frame per moq frame.
 	Loc(Kind, Option<legacy::Audio>),
@@ -22,6 +25,7 @@ enum Format {
 	/// the MoQ transport timestamp as its decode time.
 	Cts(Kind, Option<legacy::Audio>),
 	/// Raw TS packet runs, paced by in-band PCR.
+	#[cfg(feature = "ts")]
 	Mpeg2ts,
 }
 
@@ -32,6 +36,7 @@ impl Wire {
 	}
 
 	/// ISO-BMFF moof+mdat fragments for the track `wire` describes.
+	#[cfg(feature = "mp4")]
 	pub fn cmaf(wire: fmp4::Wire) -> Self {
 		Self(Format::Cmaf(wire))
 	}
@@ -52,19 +57,27 @@ impl Wire {
 		Self(Format::Cts(kind, None))
 	}
 
+	#[cfg(feature = "ts")]
 	pub(crate) fn mpeg2ts() -> Self {
 		Self(Format::Mpeg2ts)
 	}
 
 	pub(crate) fn is_mpeg2ts(&self) -> bool {
-		matches!(self.0, Format::Mpeg2ts)
+		match self.0 {
+			#[cfg(feature = "ts")]
+			Format::Mpeg2ts => true,
+			_ => false,
+		}
 	}
 
 	/// Configure a wire format for an explicitly named media role.
 	pub fn new(container: &hang::catalog::Container, kind: Kind) -> crate::Result<Self> {
 		match container {
 			hang::catalog::Container::Legacy => Ok(Self::legacy(kind)),
+			#[cfg(feature = "mp4")]
 			hang::catalog::Container::Cmaf { init, .. } => Ok(Self::cmaf(fmp4::Wire::from_init(init)?)),
+			#[cfg(not(feature = "mp4"))]
+			hang::catalog::Container::Cmaf { .. } => Err(crate::Error::FeatureDisabled("mp4")),
 			hang::catalog::Container::Loc => Ok(Self::loc(kind)),
 			hang::catalog::Container::Raw => Ok(Self::raw(kind)),
 			hang::catalog::Container::Cts => Ok(Self::cts(kind)),
@@ -79,7 +92,11 @@ impl Wire {
 			Format::Legacy(kind, _) => legacy::Wire(*kind).prefix(timestamp).map(Some),
 			Format::Loc(kind, _) => loc::Wire(*kind).prefix(timestamp).map(Some),
 			Format::Raw(kind, _) => Ok(Some(raw::Wire(*kind).prefix())),
-			Format::Cmaf(_) | Format::Cts(..) | Format::Mpeg2ts => Ok(None),
+			Format::Cts(..) => Ok(None),
+			#[cfg(feature = "mp4")]
+			Format::Cmaf(_) => Ok(None),
+			#[cfg(feature = "ts")]
+			Format::Mpeg2ts => Ok(None),
 		}
 	}
 }
@@ -95,10 +112,14 @@ impl TryFrom<&hang::catalog::AudioConfig> for Wire {
 	type Error = crate::Error;
 	fn try_from(config: &hang::catalog::AudioConfig) -> crate::Result<Self> {
 		let mut container = Self::new(&config.container, Kind::Audio)?;
-		if let Format::Legacy(_, audio) | Format::Loc(_, audio) | Format::Raw(_, audio) | Format::Cts(_, audio) =
-			&mut container.0
-		{
-			*audio = legacy::Audio::new(config);
+		match &mut container.0 {
+			Format::Legacy(_, audio) | Format::Loc(_, audio) | Format::Raw(_, audio) | Format::Cts(_, audio) => {
+				*audio = legacy::Audio::new(config);
+			}
+			#[cfg(feature = "mp4")]
+			Format::Cmaf(_) => {}
+			#[cfg(feature = "ts")]
+			Format::Mpeg2ts => {}
 		}
 		Ok(container)
 	}
@@ -121,8 +142,9 @@ pub(crate) fn supported_text(rendition: &str, container: &hang::catalog::Contain
 	supported(rendition, container)
 }
 
-/// Whether a rendition's frames can be parsed by this build, logging the ones dropped.
+/// Whether a rendition's container is one we recognize, logging the ones dropped.
 ///
+/// CMAF counts even without the `mp4` feature, so its reader refuses it instead of finding no media.
 /// The hang spec requires a consumer to ignore a rendition whose container `kind` it does not
 /// recognize, so filter on this instead of failing the entire broadcast.
 pub(crate) fn supported(rendition: &str, container: &hang::catalog::Container) -> bool {
@@ -146,10 +168,12 @@ impl Container for Wire {
 	fn end(&self, frame: &Frame) -> Option<moq_net::Timestamp> {
 		match &self.0 {
 			Format::Legacy(kind, _) => legacy::Wire(*kind).end(frame),
+			#[cfg(feature = "mp4")]
 			Format::Cmaf(cmaf) => cmaf.end(frame),
 			Format::Loc(kind, _) => loc::Wire(*kind).end(frame),
 			Format::Raw(kind, _) => raw::Wire(*kind).end(frame),
 			Format::Cts(kind, _) => cts::Wire(*kind).end(frame),
+			#[cfg(feature = "ts")]
 			Format::Mpeg2ts => None,
 		}
 	}
@@ -157,7 +181,9 @@ impl Container for Wire {
 	fn kind(&self) -> Kind {
 		match &self.0 {
 			Format::Legacy(kind, _) | Format::Loc(kind, _) | Format::Raw(kind, _) | Format::Cts(kind, _) => *kind,
+			#[cfg(feature = "mp4")]
 			Format::Cmaf(wire) => <fmp4::Wire as Container>::kind(wire),
+			#[cfg(feature = "ts")]
 			Format::Mpeg2ts => Kind::Data,
 		}
 	}
@@ -170,7 +196,7 @@ impl Container for Wire {
 	}
 
 	fn decode_order(&self) -> bool {
-		matches!(self.0, Format::Raw(..) | Format::Cts(..) | Format::Mpeg2ts)
+		matches!(self.0, Format::Raw(..) | Format::Cts(..)) || self.is_mpeg2ts()
 	}
 
 	fn check(&self, frame: &Frame) -> Result<(), Self::Error> {
@@ -188,10 +214,12 @@ impl Container for Wire {
 	) -> Result<(), Self::Error> {
 		match &self.0 {
 			Format::Legacy(kind, _) => legacy::Wire(*kind).finish_group(group, end),
+			#[cfg(feature = "mp4")]
 			Format::Cmaf(wire) => wire.finish_group(group, end).map_err(Into::into),
 			Format::Loc(kind, _) => loc::Wire(*kind).finish_group(group, end),
 			Format::Raw(kind, _) => raw::Wire(*kind).finish_group(group, end),
 			Format::Cts(kind, _) => cts::Wire(*kind).finish_group(group, end),
+			#[cfg(feature = "ts")]
 			Format::Mpeg2ts => Ok(()),
 		}
 	}
@@ -199,10 +227,12 @@ impl Container for Wire {
 	fn write(&self, group: &mut crate::container::Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error> {
 		match &self.0 {
 			Format::Legacy(kind, _) => legacy::Wire(*kind).write(group, frames),
+			#[cfg(feature = "mp4")]
 			Format::Cmaf(cmaf) => cmaf.write(group, frames).map_err(Into::into),
 			Format::Loc(kind, _) => loc::Wire(*kind).write(group, frames),
 			Format::Raw(kind, _) => raw::Wire(*kind).write(group, frames),
 			Format::Cts(kind, _) => cts::Wire(*kind).write(group, frames),
+			#[cfg(feature = "ts")]
 			Format::Mpeg2ts => raw::Wire(Kind::Data).write(group, frames),
 		}
 	}
@@ -210,10 +240,12 @@ impl Container for Wire {
 	fn decode(&self, frame: moq_net::frame::Frame) -> Result<Vec<Frame>, Self::Error> {
 		let (mut frames, audio) = match &self.0 {
 			Format::Legacy(kind, audio) => (legacy::Wire(*kind).decode(frame)?, audio),
+			#[cfg(feature = "mp4")]
 			Format::Cmaf(cmaf) => return Ok(cmaf.decode(frame)?),
 			Format::Loc(kind, audio) => (loc::Wire(*kind).decode(frame)?, audio),
 			Format::Raw(kind, audio) => (raw::Wire(*kind).decode(frame)?, audio),
 			Format::Cts(kind, audio) => (cts::Wire(*kind).decode(frame)?, audio),
+			#[cfg(feature = "ts")]
 			Format::Mpeg2ts => {
 				if frame.payload.is_empty() || !frame.payload.len().is_multiple_of(kodecs_mpegts::packet::PACKET_SIZE) {
 					return Err(crate::Error::from(crate::container::ts::Error::InvalidObject));

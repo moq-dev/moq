@@ -52,6 +52,7 @@ impl Rotation {
 		video.rotation.and_then(Self::from_degrees)
 	}
 
+	#[cfg(feature = "mp4")]
 	/// The rotation nearest to a `tkhd` matrix, whatever its scale, shear, or offsets, and whether
 	/// it also mirrors the picture.
 	///
@@ -68,6 +69,7 @@ impl Rotation {
 		(Self::from_degrees(degrees).unwrap_or(Self::None), mirrored)
 	}
 
+	#[cfg(feature = "mp4")]
 	/// Turn the track `tkhd` describes, unless its matrix already does.
 	pub fn write_matrix(self, tkhd: &mut mp4_atom::Tkhd) {
 		if Self::from_matrix(&tkhd.matrix).0 == self {
@@ -139,6 +141,7 @@ impl Shared {
 		catalog.import_rotation((rotation != Rotation::None).then(|| rotation.degrees()))
 	}
 
+	#[cfg(feature = "mp4")]
 	/// The rotation every video track of `traks` shares.
 	pub fn from_traks<'a>(traks: impl IntoIterator<Item = &'a mp4_atom::Trak>) -> Result<Self, super::isobmff::Error> {
 		let mut shared = Self::default();

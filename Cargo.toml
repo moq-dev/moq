@@ -159,7 +159,9 @@ moq-crypto = { version = "0.22.3", path = "rs/moq-crypto", default-features = fa
 moq-hls = { version = "0.22.12", path = "rs/moq-hls", default-features = false }
 moq-json = { version = "0.22.7", path = "rs/moq-json" }
 moq-msf = { version = "0.22.3", path = "rs/moq-msf" }
-moq-mux = { version = "0.22.12", path = "rs/moq-mux" }
+# default-features off so each crate names the containers it reads or writes. One that
+# reads CMAF tracks needs `mp4`, or it ignores them.
+moq-mux = { version = "0.22.12", path = "rs/moq-mux", default-features = false }
 moq-net = { version = "0.22.7", path = "rs/moq-net" }
 moq-relay = { version = "0.22.7", path = "rs/moq-relay", default-features = false }
 moq-rtmp = { version = "0.22.12", path = "rs/moq-rtmp" }

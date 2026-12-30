@@ -276,6 +276,13 @@ features *shards:
                     run env CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER="$(command -v clippy-driver)" bash sh/local.sh cargo check --locked --manifest-path "rs/$crate/Cargo.toml" --no-default-features --lib
                     run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --manifest-path "rs/$crate/Cargo.toml" --no-deps
                 done
+                # Each container feature alone, one with a neighbor, and the gateways that take only theirs.
+                for features in flv mkv mp4 ts xml flv,ts mkv,mp4 flv,mkv,ts; do
+                    run env CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER="$(command -v clippy-driver)" bash sh/local.sh cargo check --locked -p moq-mux --no-default-features --features "$features" --lib
+                done
+                for crate in moq-rtmp moq-rtsp moq-srt; do
+                    run env CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER="$(command -v clippy-driver)" bash sh/local.sh cargo check --locked -p "$crate" --lib
+                done
                 run just rs quic-features --all
                 run just rs crypto-features --all
                 run just rs net-fuzz

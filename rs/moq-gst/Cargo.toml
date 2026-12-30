@@ -26,7 +26,7 @@ gst = { package = "gstreamer", version = "0.25" }
 gst-audio = { package = "gstreamer-audio", version = "0.25" }
 hang = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
-moq-mux = { workspace = true }
+moq-mux = { workspace = true, features = ["mp4"] }
 moq-net = { workspace = true }
 moq-tokio = { workspace = true, features = ["env-filter", "http-cert"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync"] }

@@ -4,6 +4,18 @@ How to adopt new APIs and update for breaking changes, newest first.
 
 ## 0.22 -> 0.23
 
+### Container formats are Cargo features ([#15012](https://github.com/moq-dev/moq/pull/15012))
+
+`container::flv`, `mkv`, `ts`, and `fmp4`, `isobmff`, and `mp4` are behind the `flv`, `mkv`, `ts`, and `mp4` features, and TTML text renditions behind `xml`, which `mp4` enables. All are on by default, so only a dependency with `default-features = false` changes: name the formats you use.
+
+```toml
+moq-mux = { version = "0.23", default-features = false, features = ["flv"] }
+```
+
+Enable `mp4` to read CMAF tracks, as a player does. Without it `catalog::hang::Wire` refuses a CMAF rendition with `Error::FeatureDisabled("mp4")`. `import::Demuxer::new` refuses a disabled `ContainerFormat` the same way, and `Error::{Cmaf, Flv, Mkv, Ts}` exist only with their formats.
+
+FLV and MPEG-TS exports refuse CMAF renditions with or without `mp4`, so `moq-rtmp` enables only `flv` and `moq-srt` only `ts`.
+
 ### A refused timestamp is `Error::Moq(moq_net::Error::Timestamp(_))` ([#14799](https://github.com/moq-dev/moq/pull/14799))
 
 Match it where you matched `Error::Moq(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))` on a write, or on `json_snapshot` and `json_stream` over an untimed track. A read of a peer's bad frame keeps the old error.

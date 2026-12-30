@@ -28,4 +28,6 @@ The first catalog goes out as soon as the tracks are known, with the `framerate`
 cargo add moq-mux
 ```
 
+Each file or stream format is a Cargo feature, all on by default: `flv`, `mkv`, `mp4` (fMP4, MP4, and CMAF tracks), `ts`, and `xml` (TTML). To compile only one, run `cargo add moq-mux --no-default-features -F flv`. Keep `mp4` to read CMAF tracks, since a consumer without it refuses them.
+
 API: [docs.rs/moq-mux](https://docs.rs/moq-mux).

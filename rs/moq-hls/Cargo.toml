@@ -34,7 +34,7 @@ kio = { workspace = true, features = ["runtime"] }
 # Reads back the playlists the fuzz harness exports (gated by `_fuzz`).
 m3u8-rs = { version = "6", optional = true }
 moq-crypto = { workspace = true, features = ["provider"] }
-moq-mux = { workspace = true }
+moq-mux = { workspace = true, features = ["mp4"] }
 moq-net = { workspace = true }
 percent-encoding = { workspace = true }
 rand = { workspace = true }

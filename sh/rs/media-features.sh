@@ -192,5 +192,29 @@ for crate in moq-tokio kuic; do
     forbid_crate "$webrtc_client" "$crate" "moq-webrtc client"
 done
 
+# A gateway compiles only the containers it carries.
+rtmp=$(tree -p moq-rtmp)
+srt=$(tree -p moq-srt)
+rtsp=$(tree -p moq-rtsp)
+for crate in ebml-iterable webm-iterable roxmltree; do
+    forbid_crate "$rtmp" "$crate" "moq-rtmp"
+    forbid_crate "$srt" "$crate" "moq-srt"
+    forbid_crate "$rtsp" "$crate" "moq-rtsp"
+done
+for crate in crc isolang kodecs-mpegts; do
+    forbid_crate "$rtmp" "$crate" "moq-rtmp"
+    require_crate "$srt" "$crate" "moq-srt"
+    forbid_crate "$rtsp" "$crate" "moq-rtsp"
+done
+
+# A crate that reads CMAF tracks refuses them without `mp4`.
+for crate in libmoq moq-audio moq-cli moq-ffi moq-gst moq-hls moq-transcode moq-video moq-watch moq-webrtc; do
+    mux=$(tree -p "$crate" --no-default-features --format '{p} [{f}]' | grep '^moq-mux v' || true)
+    if ! grep -Eq '[[,]mp4[],]' <<<"$mux"; then
+        echo "media features: $crate must enable moq-mux/mp4" >&2
+        failed+=("$crate must enable moq-mux/mp4")
+    fi
+done
+
 finish
 echo "media features: dependency contracts ok"

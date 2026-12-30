@@ -14,6 +14,9 @@ containerized or raw-codec media in, produces a [hang](https://github.com/moq-de
 **Containers:** fMP4 / CMAF, regular MP4 (import and seek index), MKV / WebM, MPEG-TS, FLV, LOC, hang Legacy.
 **Codecs:** H.264, H.265, AV1, AAC, Opus.
 
+The `flv`, `mkv`, `mp4`, `ts`, and `xml` features gate the file and stream formats, all on by default. With
+`default-features = false`, keep `mp4` to read CMAF tracks.
+
 The crate splits along two axes:
 
 - `container::*` describes how media frames are packaged on the wire (and

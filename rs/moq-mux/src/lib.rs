@@ -7,6 +7,14 @@
 	)
 )]
 #![cfg_attr(not(test), warn(clippy::panic))]
+#![cfg_attr(
+	not(all(feature = "flv", feature = "mkv", feature = "mp4", feature = "ts", feature = "xml")),
+	allow(
+		dead_code,
+		unused_imports,
+		reason = "containers share helpers, so leaving some out strands a few; the default build still refuses any"
+	)
+)]
 
 //! Media muxers and demuxers for MoQ.
 //!
@@ -38,6 +46,20 @@
 //!   subscriber that arrives after the end still gets its tail.
 //! - [`Ingest`] is how a protocol gateway publishes what it ingests: max age,
 //!   allocator, and linger.
+//!
+//! # Features
+//!
+//! Each file or stream format is a Cargo feature, all on by default. To compile only the formats
+//! you use, set `default-features = false` and name them:
+//!
+//! - `flv`: `container::flv`.
+//! - `mkv`: `container::mkv`.
+//! - `mp4`: `container::{fmp4, isobmff, mp4}` and CMAF tracks, without which a consumer refuses a
+//!   CMAF rendition. Enables `xml`.
+//! - `ts`: `container::ts`.
+//! - `xml`: TTML text renditions.
+//!
+//! The codecs, the catalogs, and the other MoQ wire containers are always compiled.
 
 // The support `tests/` shares with the private tests names this crate as they do.
 #[cfg(test)]

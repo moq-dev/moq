@@ -30,7 +30,7 @@ kio = { workspace = true, features = ["runtime"] }
 # librtmp / ffmpeg. RTMP carries FLV, demuxed by moq-mux.
 kodecs-rtmp = { workspace = true }
 kuic-sock = { workspace = true }
-moq-mux = { workspace = true }
+moq-mux = { workspace = true, features = ["flv"] }
 moq-net = { workspace = true }
 rand = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std"] }

@@ -183,7 +183,7 @@ kodecs-h265 = { workspace = true }
 # libvpx bindings for the `vpx` feature. The library itself comes from the build
 # host; see the feature above.
 libvpx-native-sys = { version = "5.0.17", optional = true }
-moq-mux = { workspace = true }
+moq-mux = { workspace = true, features = ["mp4"] }
 moq-net = { workspace = true }
 # Vendored, statically linked software H.264 encoder (no system dependency),
 # faster than `kodecs-h264-encode`. Hardware encoders are preferred, but a build falls back when

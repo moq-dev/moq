@@ -43,7 +43,7 @@ kodecs-srt = { workspace = true }
 kongest = { workspace = true }
 kuic = { workspace = true, optional = true }
 kuic-sock = { workspace = true }
-moq-mux = { workspace = true }
+moq-mux = { workspace = true, features = ["ts"] }
 moq-net = { workspace = true }
 # The SRT share of a port demuxed beside QUIC, which `Server::feed` serves.
 moq-tokio = { workspace = true, optional = true }

@@ -117,6 +117,7 @@ pub struct ContainerInit<E: crate::catalog::hang::CatalogExt = ()> {
 	/// or `None` for a fresh one of its own.
 	pub timebase: Option<crate::catalog::Timebase<E>>,
 	/// Where an MPEG-TS import records its `mpegts` section, set by [`with_mpegts`](Self::with_mpegts).
+	#[cfg(feature = "ts")]
 	pub(crate) mpegts: Option<crate::container::ts::Access<E>>,
 }
 
@@ -127,6 +128,7 @@ impl<E: crate::catalog::hang::CatalogExt> ContainerInit<E> {
 			format,
 			data: data.into(),
 			timebase: None,
+			#[cfg(feature = "ts")]
 			mpegts: None,
 		}
 	}
@@ -139,6 +141,7 @@ impl<E: crate::catalog::hang::CatalogExt> ContainerInit<E> {
 
 	/// Record an MPEG-TS source's `mpegts` section (verbatim PIDs such as SCTE-35 cues) in the
 	/// catalog extension. Without it a TS import publishes only its media tracks.
+	#[cfg(feature = "ts")]
 	pub fn with_mpegts(mut self) -> Self
 	where
 		E: crate::container::ts::Catalog,
@@ -155,6 +158,7 @@ impl<E: crate::catalog::hang::CatalogExt> Clone for ContainerInit<E> {
 			format: self.format,
 			data: self.data.clone(),
 			timebase: self.timebase.clone(),
+			#[cfg(feature = "ts")]
 			mpegts: self.mpegts,
 		}
 	}

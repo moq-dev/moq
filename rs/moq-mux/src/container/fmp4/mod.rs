@@ -27,15 +27,7 @@ pub use parts::{Part, Parts};
 /// The error fragmented and regular MP4 share, which [`isobmff`](crate::container::isobmff) names.
 pub use crate::container::isobmff::{Error, Result};
 
-/// The largest text sample [`Import`] holds whole, and the largest video Block the
-/// [MKV import](crate::container::mkv::Import) does.
-///
-/// A text sample is rewritten only once its last byte arrives, so a larger one is refused before
-/// any of it is staged. It matches moq-net's 32 MiB frame bound,
-/// which the rewritten sample must fit.
-/// An MKV video Block is held when fields after it decide whether it is a keyframe.
-/// Other media samples stream into their frames and have no such bound.
-pub(crate) const MAX_HELD_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) use crate::container::MAX_HELD_BYTES;
 
 /// The largest metadata box body parsed on import or from received CMAF.
 ///

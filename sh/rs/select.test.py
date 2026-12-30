@@ -1437,8 +1437,9 @@ class FeatureTest(unittest.TestCase):
                 self.trace("net-tree", direct_dependencies=direct, expected_returncode=1)
 
     def test_media_keeps_dependency_contracts_and_vpx_tests(self):
-        boundary = self.trace("media-features")
-        exhaustive = self.trace("media-features", "--all")
+        mux = "moq-mux v1 [mp4,xml]"
+        boundary = self.trace("media-features", direct_dependencies=mux)
+        exhaustive = self.trace("media-features", "--all", direct_dependencies=mux)
         self.assertEqual(sum(call.startswith("check ") for call in boundary), 5)
         self.assertEqual(sum(call.startswith("check ") for call in exhaustive), 11)
         self.assertFalse(any(" --all-targets " in call for call in boundary))
@@ -1447,6 +1448,9 @@ class FeatureTest(unittest.TestCase):
             [call for call in boundary if not call.startswith("check ")],
             [call for call in exhaustive if not call.startswith("check ")],
         )
+
+    def test_media_requires_cmaf_in_the_players(self):
+        self.trace("media-features", direct_dependencies="moq-mux v1 [flv,ts]", expected_returncode=1)
 
 
 CARGO_STUB = r"""#!/usr/bin/env bash
@@ -1458,6 +1462,7 @@ if [[ $1 == tree ]]; then
  fi
  echo 'root v1'
  case "$*" in
+  *'-p moq-srt'*) printf 'crc v1\nisolang v1\nkodecs-mpegts v1\n' ;;
   *'--features openh264'*) printf 'openh264 v1\nopenh264-sys2 v1\n' ;;
   *'--features nvidia'*) echo 'kodecs-nvenc v1' ;;
   *'--features vpx'*) echo 'libvpx-native-sys v1' ;;

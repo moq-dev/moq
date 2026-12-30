@@ -103,7 +103,7 @@ moq-auth = { workspace = true, features = ["serve"] }
 moq-hls = { workspace = true, features = ["server"] }
 # Writes and reads the stats and feedback snapshots.
 moq-json = { workspace = true }
-moq-mux = { workspace = true }
+moq-mux = { workspace = true, features = ["flv", "mkv", "mp4", "ts"] }
 moq-net = { workspace = true }
 # Cluster, LAN mesh, and inbound `/.cluster` auth.
 moq-relay = { workspace = true, features = ["web"] }

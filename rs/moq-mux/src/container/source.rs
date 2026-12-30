@@ -457,6 +457,7 @@ impl ExportSource {
 	}
 
 	/// Read a whole-multiplex track as TS packet runs.
+	#[cfg(feature = "ts")]
 	pub(crate) fn for_mpeg2ts(
 		source: &crate::Source,
 		name: &str,

@@ -30,7 +30,7 @@ moq-auth = { workspace = true, optional = true, features = ["_test", "client", "
 moq-crypto = { workspace = true, optional = true, features = ["cpu", "provider", "tls", "watch"] }
 moq-hls = { workspace = true, optional = true, features = ["_bench", "default", "server"] }
 moq-json = { workspace = true, optional = true, features = ["default"] }
-moq-mux = { workspace = true, optional = true, features = ["_fuzz", "default"] }
+moq-mux = { workspace = true, optional = true, features = ["_fuzz", "default", "flv", "mkv", "mp4", "ts", "xml"] }
 moq-net = { workspace = true, optional = true, features = ["_archive", "_fuzz", "_kixel", "_loopback", "_model", "_relay", "_test", "_web", "default"] }
 moq-relay = { workspace = true, optional = true, features = ["_kixel", "_test", "default", "metrics", "toml", "uring", "web"] }
 moq-rtsp = { workspace = true, optional = true, features = ["_test"] }

@@ -30,7 +30,7 @@ kio = { workspace = true }
 # Codecs only: OBS and the other C consumers do their own device I/O.
 moq-audio = { workspace = true }
 moq-json = { workspace = true }
-moq-mux = { workspace = true }
+moq-mux = { workspace = true, features = ["flv", "mkv", "mp4", "ts"] }
 moq-net = { workspace = true }
 moq-tokio = { workspace = true, features = ["env-filter", "http-cert", "watch"] }
 # Select the NVIDIA, V4L2, and VAAPI hardware codecs explicitly because

@@ -465,6 +465,11 @@ fn video_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache)
 	let Some(container) = container_from_msf(track, init_cache)? else {
 		return Ok(None);
 	};
+	#[cfg(not(feature = "mp4"))]
+	if matches!(container, Container::Cmaf { .. }) {
+		// Its codec config sits in an init segment this build can't parse.
+		return Ok(None);
+	}
 
 	let codec_str = track
 		.codec
@@ -487,6 +492,7 @@ fn video_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache)
 
 	let mut config = VideoConfig::new(codec);
 	config.description = match &container {
+		#[cfg(feature = "mp4")]
 		Container::Cmaf { init } => cmaf_video_description(track, init, &config.codec)?,
 		_ => legacy_description(track, init_cache)?,
 	};
@@ -504,6 +510,11 @@ fn audio_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache)
 	let Some(container) = container_from_msf(track, init_cache)? else {
 		return Ok(None);
 	};
+	#[cfg(not(feature = "mp4"))]
+	if matches!(container, Container::Cmaf { .. }) {
+		// Its codec config sits in an init segment this build can't parse.
+		return Ok(None);
+	}
 
 	let codec_str = track
 		.codec
@@ -578,6 +589,7 @@ fn derive_audio_params(
 		moq_msf::Packaging::Loc | moq_msf::Packaging::Legacy | moq_msf::Packaging::Raw | moq_msf::Packaging::Cts => {
 			derive_from_codec_config(track, codec, init)
 		}
+		#[cfg(feature = "mp4")]
 		moq_msf::Packaging::Cmaf => derive_from_cmaf_moov(track, init),
 		_ => Err(Error::UnsupportedDerivationPackaging {
 			name: track.name.clone(),
@@ -629,6 +641,7 @@ fn derive_from_codec_config(track: &moq_msf::Track, codec: &AudioCodec, init: by
 	}
 }
 
+#[cfg(feature = "mp4")]
 fn cmaf_moov(track: &moq_msf::Track, init: &[u8]) -> Result<mp4_atom::Moov> {
 	crate::container::fmp4::metadata::check(init).map_err(|_| Error::MalformedInitSegment(track.name.clone()))?;
 	use mp4_atom::{Any, DecodeMaybe};
@@ -646,6 +659,7 @@ fn cmaf_moov(track: &moq_msf::Track, init: &[u8]) -> Result<mp4_atom::Moov> {
 	Ok(moov.ok_or_else(|| Error::MissingInitMoov(track.name.clone()))?)
 }
 
+#[cfg(feature = "mp4")]
 fn cmaf_video_description(track: &moq_msf::Track, init: &[u8], codec: &VideoCodec) -> Result<Option<bytes::Bytes>> {
 	use mp4_atom::{Atom, Codec};
 	let moov = cmaf_moov(track, init)?;
@@ -678,6 +692,7 @@ fn cmaf_video_description(track: &moq_msf::Track, init: &[u8], codec: &VideoCode
 	Err(crate::container::fmp4::Error::MissingCodec.into())
 }
 
+#[cfg(feature = "mp4")]
 fn derive_from_cmaf_moov(track: &moq_msf::Track, init: bytes::Bytes) -> Result<DerivedAudio> {
 	let moov = cmaf_moov(track, &init)?;
 

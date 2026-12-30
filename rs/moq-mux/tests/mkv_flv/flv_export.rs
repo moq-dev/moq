@@ -362,6 +362,47 @@ async fn export_picks_the_best_selected_rendition() {
 	assert_eq!(snap.audio.renditions.len(), 1, "audio is selected too");
 }
 
+/// A selected CMAF rendition fails the export, rather than leaving it waiting for media.
+#[tokio::test(start_paused = true)]
+async fn export_refuses_a_selected_cmaf_rendition() {
+	use ::hang::catalog::{Container, H264, VideoConfig};
+	use moq_mux::catalog::Stream;
+
+	let mut producer = moq_net::broadcast::Info::new().produce();
+	let consumer = producer.consume();
+	let mut catalog = moq_mux::catalog::Producer::new(&mut producer, moq_mux::catalog::Config::default()).unwrap();
+	let mut config = VideoConfig::new(H264 {
+		profile: 0x42,
+		constraints: 0xc0,
+		level: 0x1f,
+		in_band: false,
+	});
+	config.container = Container::Cmaf { init: Bytes::new() };
+	catalog
+		.modify(None)
+		.unwrap()
+		.video
+		.renditions
+		.insert("video".to_string(), config);
+
+	let source = crate::support::announced(&consumer).await;
+	let stream = source
+		.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap()
+		.select(moq_mux::select::Broadcast::default().video(moq_mux::select::Video::default()));
+	let refused = Export::new(source, stream).next().await;
+	assert!(
+		matches!(
+			refused,
+			Err(moq_mux::Error::Flv(
+				moq_mux::container::flv::Error::UnsupportedContainer { .. }
+			))
+		),
+		"{refused:?}"
+	);
+}
+
 /// A single-track export whose first snapshot lacks the best rendition switches to
 /// it when it appears before the header goes out.
 #[tokio::test(start_paused = true)]

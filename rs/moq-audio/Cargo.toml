@@ -87,7 +87,7 @@ kio = { workspace = true, features = ["runtime"] }
 # Safe-Rust port of libopus 1.6.1: no CMake toolchain and no C linker hackery,
 # which keeps cross-compiling simple.
 kodecs-opus = { workspace = true }
-moq-mux = { workspace = true }
+moq-mux = { workspace = true, features = ["mp4"] }
 moq-net = { workspace = true }
 # RNNoise noise suppression for the filter chain, a recurrent network trained
 # on recorded noise, behind sonora's statistical suppressor. Without the
@@ -198,6 +198,8 @@ klaw = { workspace = true }
 # An HLS-only viewer starting an on-demand capture. Path-only, so `cargo publish` strips it:
 # moq-hls publishes after moq-audio, and a versioned dev-dependency must already be on crates.io.
 moq-hls = { path = "../moq-hls", default-features = false }
+# Imports the TS and FLV fixtures.
+moq-mux = { path = "../moq-mux", features = ["flv", "ts"] }
 # Reads the jitter conformance corpus at doc/concept/audio-jitter/.
 serde = { workspace = true }
 serde_json = { workspace = true }

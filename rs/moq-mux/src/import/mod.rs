@@ -18,11 +18,13 @@
 //! `broadcast.unique_track(suffix, catalog.track_info())`, so the max age the catalog
 //! declares reaches the track.
 
+#[cfg(any(feature = "flv", feature = "mkv", feature = "mp4", feature = "ts"))]
 pub mod container;
 mod format;
 mod init;
 pub mod track;
 
+#[cfg(any(feature = "flv", feature = "mkv", feature = "mp4", feature = "ts"))]
 pub use container::Demuxer;
 pub use format::{AudioFormat, ContainerFormat, Format, Kind, StreamFormat, VideoFormat};
 pub use init::{AudioInit, ContainerInit, VideoInit};

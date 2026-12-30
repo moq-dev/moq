@@ -4225,6 +4225,7 @@ dependencies = [
  "memchr",
  "moq-json",
  "moq-msf",
+ "moq-mux",
  "moq-net",
  "mp4-atom",
  "objc2-av-foundation",

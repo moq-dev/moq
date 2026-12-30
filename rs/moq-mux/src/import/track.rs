@@ -32,6 +32,9 @@ fn track_info<E: CatalogExt>(
 ) -> Result<moq_net::track::Info> {
 	let info = reserved.track_info(priority);
 	match container {
+		#[cfg(not(feature = "mp4"))]
+		hang::catalog::Container::Cmaf { .. } => Err(crate::Error::FeatureDisabled("mp4")),
+		#[cfg(feature = "mp4")]
 		hang::catalog::Container::Cmaf { init, .. } => {
 			let wire = crate::container::fmp4::Wire::from_init(init)?;
 			Ok(info.with_timescale(wire.timescale()?))

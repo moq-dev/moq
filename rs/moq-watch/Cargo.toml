@@ -42,7 +42,7 @@ futures-util = { workspace = true }
 hang = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 moq-audio = { workspace = true }
-moq-mux = { workspace = true }
+moq-mux = { workspace = true, features = ["mp4"] }
 moq-net = { workspace = true }
 moq-video = { workspace = true }
 thiserror = { workspace = true }

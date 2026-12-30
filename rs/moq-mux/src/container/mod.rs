@@ -25,6 +25,7 @@ mod end_test;
 mod group;
 mod input;
 mod join;
+#[cfg(any(feature = "mkv", feature = "mp4", feature = "ts"))]
 mod lang;
 mod merge;
 mod name;
@@ -36,22 +37,29 @@ mod source;
 pub(crate) mod test_util;
 #[cfg(test)]
 mod ticks_test;
+#[cfg(feature = "xml")]
 mod ttml;
 mod writer;
 
 pub mod cts;
 pub mod export;
+#[cfg(feature = "flv")]
 pub mod flv;
+#[cfg(feature = "mp4")]
 pub mod fmp4;
+#[cfg(feature = "mp4")]
 pub mod isobmff;
 pub mod legacy;
 pub mod loc;
+#[cfg(feature = "mkv")]
 pub mod mkv;
+#[cfg(feature = "mp4")]
 pub mod mp4;
 pub mod raw;
 pub(crate) mod rotation;
 pub mod srt;
 pub mod text;
+#[cfg(feature = "ts")]
 pub mod ts;
 pub mod vtt;
 
@@ -68,11 +76,25 @@ pub use writer::Writer;
 const _: () = {
 	const fn assert_sync<T: Sync>() {}
 	assert_sync::<Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>>();
+	#[cfg(feature = "mp4")]
 	assert_sync::<fmp4::Import>();
+	#[cfg(feature = "mkv")]
 	assert_sync::<mkv::Import>();
+	#[cfg(feature = "flv")]
 	assert_sync::<flv::Import>();
+	#[cfg(feature = "ts")]
 	assert_sync::<ts::Import>();
 };
+
+/// The largest text sample the [fMP4 import](fmp4::Import) holds whole, and the largest video Block
+/// the [MKV import](mkv::Import) does.
+///
+/// A text sample is rewritten only once its last byte arrives, so a larger one is refused before
+/// any of it is staged. It matches moq-net's 32 MiB frame bound,
+/// which the rewritten sample must fit.
+/// An MKV video Block is held when fields after it decide whether it is a keyframe.
+/// Other media samples stream into their frames and have no such bound.
+pub(crate) const MAX_HELD_BYTES: usize = 32 * 1024 * 1024;
 
 /// The media role that determines how a container represents frame durations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

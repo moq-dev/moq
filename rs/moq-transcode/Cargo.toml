@@ -45,7 +45,7 @@ kio = { workspace = true }
 kodecs-h264 = { workspace = true }
 moq-audio = { workspace = true }
 moq-json = { workspace = true }
-moq-mux = { workspace = true }
+moq-mux = { workspace = true, features = ["mp4"] }
 moq-net = { workspace = true }
 moq-video = { workspace = true }
 thiserror = { workspace = true }
@@ -57,6 +57,8 @@ anyhow = { workspace = true }
 # `join_all`, so the ladder bench feeds every rung at once like the rung tasks do.
 futures-util = { workspace = true, features = ["async-await"] }
 kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
+# Exports and imports the TS a gateway carries.
+moq-mux = { path = "../moq-mux", features = ["ts"] }
 moq-tokio = { path = "../moq-tokio" }
 # The tests encode with OpenH264, the one encoder a GPU-less host has, so they
 # turn it on without making it a default of the library.
