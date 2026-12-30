@@ -138,7 +138,7 @@ impl Reply {
         let past = if is_locating {
             Past::locate(waiter, span, ask.priority)
         } else {
-            Past::serve(waiter, span, ask.priority)
+            Past::serve_ordered(waiter, span, ask.priority)
         };
         let work = Work {
             waiter,
@@ -298,9 +298,11 @@ impl Work {
                 Ok(Served::Again)
             }
             Step::Group(group) => self.group(pass, group, half, stock, out),
-            Step::Skipped { start, end } => self.missing(pass, start, end, false, half, out),
-            // Whether nobody can bring them or nobody would just now, this request won't.
-            Step::Dropped { start, end } => self.missing(pass, start, end, true, half, out),
+            Step::Stream { key, prev: _, first_frame: _ } => {
+                stock.coalescer.detach_pull(self.waiter, key, stock.desk.slab);
+                Ok(Served::Again)
+            }
+            Step::Drop { start, end, permanent } => self.missing(pass, start, end, !permanent, half, out),
             Step::Refused { start, end } => {
                 if !self.is_spanned {
                     // Nobody even said where the span is.
@@ -374,7 +376,7 @@ impl Work {
         out: &mut T,
     ) -> Result<Served, StreamError> {
         self.answer(pass, half, stock, out)?;
-        self.past.narrow(self.from.unwrap_or(self.to), self.to, stock.coalescer);
+        self.past.narrow(self.from.unwrap_or(self.to), self.to, stock.coalescer, stock.desk);
         Ok(Served::Again)
     }
 
@@ -423,7 +425,7 @@ impl Work {
             return Ok(Served::Again);
         };
         let span = Span { from: Start::Key(from), end: End::Before(self.to), order: self.span.order };
-        let before = std::mem::replace(&mut self.past, Past::serve(self.waiter, span, self.priority));
+        let before = std::mem::replace(&mut self.past, Past::serve_ordered(self.waiter, span, self.priority));
         before.close(stock.coalescer, stock.desk);
         self.span = span;
         self.is_exact = true;

@@ -119,7 +119,7 @@ impl Origin {
 
     fn start(&self, from: Start) -> Option<u64> {
         match from {
-            Start::Key(key) => Some(key),
+            Start::Key(key) | Start::Position { key, .. } => Some(key),
             Start::Time(t) => self.at(t),
             Start::LiveBack(back) => {
                 let latest = self.latest()?;
@@ -140,7 +140,7 @@ impl Origin {
         answers: &mut VecDeque<(u64, Answer)>,
     ) {
         let (Some(latest), Some(start)) = (self.latest(), self.start(span.from)) else {
-            answers.push_back((fetch, Answer::Resolved { start: None, end: None }));
+            answers.push_back((fetch, Answer::Resolved { start: None, end: None, largest: None }));
             answers.push_back((fetch, Answer::End));
             return;
         };
@@ -151,7 +151,7 @@ impl Origin {
             End::BeforeLatest => latest,
         };
         let end = end.max(start);
-        answers.push_back((fetch, Answer::Resolved { start: Some(start), end: Some(end) }));
+        answers.push_back((fetch, Answer::Resolved { start: Some(start), end: Some(end), largest: Some(latest) }));
         if !is_probe {
             // Each group with the hole below it, in the order that they were asked for.
             let mut keys = Vec::new();
@@ -187,7 +187,7 @@ impl Origin {
 
     fn hole(&self, fetch: u64, from: u64, to: u64, answers: &mut VecDeque<(u64, Answer)>) {
         if from < to {
-            answers.push_back((fetch, Answer::Skipped { from, to }));
+            answers.push_back((fetch, Answer::Drop { from, to, permanent: true }));
         }
     }
 
@@ -207,7 +207,7 @@ impl Origin {
         let state = made.end.unwrap_or(State::Incomplete(group_cache::group::Cut::Truncated));
         answers.push_back((fetch, match Group::new(key, self.prev(key), 0, state, frames, slab) {
             Some(group) => Answer::Group(group),
-            None => Answer::Gone { from: key, to: key.saturating_add(1) },
+            None => Answer::Drop { from: key, to: key.saturating_add(1), permanent: false },
         }));
     }
 }

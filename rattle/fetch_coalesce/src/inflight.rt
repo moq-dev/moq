@@ -1,0 +1,1060 @@
+//! Bounded in-flight buffer for pulled groups streaming frame-by-frame across readers sharing a lane.
+//!
+//! Backpressure comes first: while the buffer has room (`bytes < window`), all frames from `0` are retained so
+//! late joiners receive `0..k` and intact groups seal into [`GroupCache`](group_cache::cache::GroupCache) on finish.
+//! When full, frames already drained by every reader are freed first (letting a slow reader stream groups larger than
+//! `window` end-to-end without `Evicted`), and undrained front frames are shed ONLY as a last resort when a stalled
+//! reader lags a full window behind a caught-up reader on a shared lane.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use group_cache::group::{Cut, FRAME_BYTES, Frame, Group, PIECE_BYTES, Prev, State, release_all};
+use slab_store::store::StreamSlab;
+
+use crate::lanes::{Lane, MAX_LANES};
+use crate::owed::{self, Owed};
+
+/// The largest single frame payload allowed in an in-flight pulled group (32 MiB).
+pub const MAX_FRAME_BYTES: u64 = 32 * 1024 * 1024;
+/// The largest frame `ext` allowed (64 KiB, matching `live_track`).
+pub const MAX_FRAME_EXT: u64 = 64 * 1024;
+/// The most pieces of a payload after its first.
+const MAX_FRAME_PIECES: usize = 65_536;
+/// Upper bound on a single valid frame's billed cost (32 MiB + 64 KiB + piece/frame overhead).
+const MAX_FRAME_COST: u64 = FRAME_BYTES + MAX_FRAME_BYTES + MAX_FRAME_EXT + (MAX_FRAME_PIECES as u64) * PIECE_BYTES;
+
+/// Default per-group in-flight buffer window (32 MiB).
+pub const DEFAULT_WINDOW: u64 = 32 * 1024 * 1024;
+/// Maximum concurrent open in-flight pulled groups per lane.
+pub const MAX_PER_LANE: usize = 32;
+/// Maximum ended draining groups held by one reader before pausing new opens on its lanes.
+pub const MAX_DRAINING: usize = 32;
+/// Maximum concurrent in-flight pulled groups per track (open or draining).
+pub const MAX_INFLIGHT: usize = 64;
+
+/// Pull backpressure state for a fetch lane.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Pause {
+    /// Flow freely: accept new `GroupOpen`, `GroupFrame`, `GroupEnd`, and whole `Group` answers.
+    None,
+    /// Hold back new group opens (`MAX_STREAMS` backpressure): withhold new `GroupOpen` and whole `Group`,
+    /// while already-open groups on this fetch continue receiving `GroupFrame` and `GroupEnd`.
+    Opens,
+    /// Hold back all stream data on this fetch (`MAX_STREAM_DATA` + `MAX_STREAMS` backpressure) until resumed.
+    All,
+}
+
+/// Metadata for an in-flight pulled group a reader is attached to.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct StreamInfo {
+    pub fetch: Option<u64>,
+    pub key: u64,
+    pub prev: Prev,
+    pub first_frame: u64,
+}
+
+/// Outcome of opening or resuming an in-flight pulled group.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum OpenResult {
+    /// A brand-new in-flight group was opened and attached to current readers.
+    Opened,
+    /// An already-open in-flight group seamlessly resumed after upstream loss.
+    Resumed,
+    /// Deferred because `MAX_PER_LANE` or `MAX_INFLIGHT` (with no evictable draining group) was reached.
+    Capacity,
+    /// An already-open in-flight group had an unbridgeable frame gap on reopen and was finalized as `Truncated`.
+    Truncated,
+    /// Rejected (out of bounds, invalid predecessor, or already covered).
+    Rejected,
+}
+
+/// Outcome of appending a frame to an in-flight pulled group.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum FrameResult {
+    /// Frame accepted (or duplicate skipped during mid-group resumption).
+    Accepted,
+    /// Open group violated frame limits or ordering and was finalized as `Truncated`.
+    Truncated,
+    /// Ignored because no open group exists for this key on this fetch.
+    Ignored,
+}
+
+/// What reading the next frame of an in-flight pulled group yields.
+#[derive(Drop)]
+pub enum PullStep<'a> {
+    /// The next frame, in order.
+    Frame { index: u64, frame: &'a Frame },
+    /// All frames have been read and the group ended. The reader's cursor is detached.
+    End(State),
+    /// The group was retracted (`Permanent` drop) while in flight. The reader's cursor is detached.
+    Skipped,
+    /// The reader lagged past the buffer window on a shared lane (or the group is no longer tracked).
+    /// The reader's cursor is detached.
+    Evicted { first: Option<u64> },
+    /// Waiting for upstream to deliver more frames or `GroupEnd`.
+    Pending,
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+enum PullEnd {
+    Open,
+    Ended(State),
+    Skipped,
+}
+
+/// Validates that a frame obeys the 32 MiB single-frame payload ceiling, 64 KiB `ext` ceiling, and piece cap.
+pub fn frame_fits(frame: &Frame) -> bool {
+    if frame.rest.len() > MAX_FRAME_PIECES {
+        return false;
+    }
+    if let Some(ext) = &frame.ext {
+        if ext.len() as u64 > MAX_FRAME_EXT {
+            return false;
+        }
+    }
+    if let Some(inflated) = frame.inflated_size {
+        if inflated as u64 > MAX_FRAME_BYTES {
+            return false;
+        }
+    }
+    let mut total: u64 = match &frame.payload {
+        Some(piece) => piece.len() as u64,
+        None => 0,
+    };
+    'pieces: for piece in frame.rest.iter() {
+        total = total.saturating_add(piece.len() as u64);
+        if total > MAX_FRAME_BYTES {
+            return false;
+        }
+    }
+    total <= MAX_FRAME_BYTES
+}
+
+struct InFlightGroup {
+    origin: u64,
+    fetch: Option<u64>,
+    key: u64,
+    prev: Prev,
+    first_frame: u64,
+    frames: VecDeque<Frame>,
+    bytes: u64,
+    end: PullEnd,
+    cursors: BTreeMap<u64, (u64, bool)>,
+    upstream_at: u64,
+    reopening: bool,
+}
+
+impl InFlightGroup {
+    fn next_frame(&self) -> u64 {
+        self.first_frame.saturating_add(self.frames.len() as u64)
+    }
+
+    fn cursor_bounds(&self) -> Option<(u64, u64, usize)> {
+        let mut min_c = u64::MAX;
+        let mut max_c = 0;
+        let mut count = 0usize;
+        for (_, (at, _)) in self.cursors.iter() {
+            let at = *at;
+            if at < min_c {
+                min_c = at;
+            }
+            if at > max_c {
+                max_c = at;
+            }
+            count = count.saturating_add(1);
+        }
+        if count == 0 { None } else { Some((min_c, max_c, count)) }
+    }
+
+    /// Frees frames already drained by EVERY attached reader (or all frames when no reader is attached),
+    /// ONLY when `bytes >= threshold`.
+    fn reclaim_drained(&mut self, threshold: u64, slab: &mut StreamSlab) {
+        if self.bytes < threshold {
+            return;
+        }
+        let min_c = match self.cursor_bounds() {
+            Some((min_c, _, _)) => min_c,
+            None => self.next_frame(),
+        };
+        let steps = self.frames.len();
+        'drain: for _ in 0..steps {
+            if self.bytes < threshold || self.first_frame >= min_c {
+                break;
+            }
+            let Some(oldest) = self.frames.pop_front() else { break };
+            self.bytes = self.bytes.saturating_sub(oldest.cost());
+            self.first_frame = self.first_frame.saturating_add(1);
+            oldest.release(slab);
+        }
+    }
+
+    /// Last-resort front shedding on a shared lane when a stalled reader pins `first_frame` while another reader
+    /// is caught up (`max_c >= next_frame`) and blocked on the full buffer.
+    fn shed_stalled(&mut self, window: u64, slab: &mut StreamSlab) {
+        if self.bytes < window || self.end != PullEnd::Open {
+            return;
+        }
+        let Some((min_c, max_c, count)) = self.cursor_bounds() else { return };
+        if count <= 1 || min_c > self.first_frame || max_c < self.next_frame() {
+            return;
+        }
+        let steps = self.frames.len();
+        'shed: for _ in 0..steps {
+            if self.bytes < window || self.first_frame >= max_c {
+                break;
+            }
+            let Some(oldest) = self.frames.pop_front() else { break };
+            self.bytes = self.bytes.saturating_sub(oldest.cost());
+            self.first_frame = self.first_frame.saturating_add(1);
+            oldest.release(slab);
+        }
+    }
+
+    /// Safety cap if an upstream handler ignores pull backpressure (`bytes > window + MAX_FRAME_COST`).
+    fn enforce_hard_cap(&mut self, window: u64, slab: &mut StreamSlab) {
+        let hard = window.saturating_add(MAX_FRAME_COST);
+        if self.bytes <= hard {
+            return;
+        }
+        let steps = self.frames.len();
+        'cap: for _ in 0..steps {
+            if self.bytes <= window || self.frames.len() <= 1 {
+                break;
+            }
+            let Some(oldest) = self.frames.pop_front() else { break };
+            self.bytes = self.bytes.saturating_sub(oldest.cost());
+            self.first_frame = self.first_frame.saturating_add(1);
+            oldest.release(slab);
+        }
+    }
+
+    fn clear_frames(&mut self, slab: &mut StreamSlab) {
+        let steps = self.frames.len();
+        'clear: for _ in 0..steps {
+            let Some(frame) = self.frames.pop_front() else { break };
+            self.first_frame = self.first_frame.saturating_add(1);
+            frame.release(slab);
+        }
+        self.bytes = 0;
+    }
+
+    fn share_frames(&self, slab: &mut StreamSlab) -> Option<Vec<Frame>> {
+        let mut out = Vec::new();
+        for frame in self.frames.iter() {
+            let Some(copy) = frame.share(slab) else {
+                release_all(out, slab);
+                return None;
+            };
+            out.push(copy);
+        }
+        Some(out)
+    }
+
+    fn take_frames(&mut self) -> Vec<Frame> {
+        let mut out = Vec::new();
+        let steps = self.frames.len();
+        'take: for _ in 0..steps {
+            let Some(frame) = self.frames.pop_front() else { break };
+            out.push(frame);
+        }
+        self.bytes = 0;
+        out
+    }
+
+    fn release(self, slab: &mut StreamSlab) {
+        let InFlightGroup {
+            origin: _,
+            fetch: _,
+            key: _,
+            prev: _,
+            first_frame: _,
+            mut frames,
+            bytes: _,
+            end: _,
+            cursors: _,
+            upstream_at: _,
+            reopening: _,
+        } = self;
+        'release: while let Some(frame) = frames.pop_front() {
+            frame.release(slab);
+        }
+        frames.destroy_empty();
+    }
+}
+
+/// Whether `group` is an ended draining group that another active reader of its origin lane has already moved past.
+fn is_lane_evictable_ended(group: &InFlightGroup, waits: &[Owed]) -> bool {
+    if group.end == PullEnd::Open {
+        return false;
+    }
+    for waiter in owed::readers(waits, group.origin).iter() {
+        if !group.cursors.contains_key(waiter) {
+            return true;
+        }
+    }
+    false
+}
+
+/// All currently-arriving or draining pulled groups of one track.
+pub(crate) struct InFlight {
+    window: u64,
+    groups: Vec<InFlightGroup>,
+    told_paused: BTreeMap<u64, Pause>,
+    ghost few: { length groups ≤ types.inflight-MAX_INFLIGHT },
+}
+
+impl InFlight {
+    pub(crate) fn new(window: u64) -> InFlight {
+        InFlight { window: window.max(1), groups: Vec::new(), told_paused: BTreeMap::new() }
+    }
+
+    pub(crate) fn window(&self) -> u64 {
+        self.window
+    }
+
+    fn find_open(&self, fetch: u64, key: u64) -> Option<usize>
+        ensures { (at : ℕ) → result ≡ Some at → at < length self.now.groups }
+    {
+        'find: for at in 0..self.groups.len() {
+            let group = &self.groups[at];
+            if group.fetch == Some(fetch) && group.key == key && group.end == PullEnd::Open {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    fn find_for_reader(&self, waiter: u64, key: u64) -> Option<usize>
+        ensures { (at : ℕ) → result ≡ Some at → at < length self.now.groups }
+    {
+        'find: for at in 0..self.groups.len() {
+            let group = &self.groups[at];
+            if group.key == key && group.cursors.contains_key(&waiter) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    fn find_for_reader_on(&self, waiter: u64, fetch: u64, key: u64) -> Option<usize>
+        ensures { (at : ℕ) → result ≡ Some at → at < length self.now.groups }
+    {
+        'find: for at in 0..self.groups.len() {
+            let group = &self.groups[at];
+            if group.fetch == Some(fetch) && group.key == key && group.cursors.contains_key(&waiter) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    fn find_oldest_lane_evictable_ended(&self, waits: &[Owed]) -> Option<usize>
+        ensures { (at : ℕ) → result ≡ Some at → at < length self.now.groups }
+    {
+        'find: for at in 0..self.groups.len() {
+            if is_lane_evictable_ended(&self.groups[at], waits) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    fn find_oldest_dead_lane_ended(&self, fetch: u64, fetch_readers: &[u64], waits: &[Owed]) -> Option<usize>
+        ensures { (at : ℕ) → result ≡ Some at → at < length self.now.groups }
+    {
+        'find: for at in 0..self.groups.len() {
+            let group = &self.groups[at];
+            if group.end == PullEnd::Open || group.origin == fetch || !owed::readers(waits, group.origin).is_empty() {
+                continue;
+            }
+            if fetch_readers.is_empty() || fetch_readers.iter().any(|w| !group.cursors.contains_key(w)) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    fn lane_total_count(&self, origin: u64) -> usize {
+        let mut count = 0usize;
+        for group in self.groups.iter() {
+            if group.origin == origin {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    fn lane_held_count(&self, fetch: u64, waits: &[Owed]) -> usize {
+        let mut count = 0usize;
+        for group in self.groups.iter() {
+            if group.origin == fetch && (group.end == PullEnd::Open || !is_lane_evictable_ended(group, waits)) {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    /// Finds the oldest ended draining group of the highest-occupancy other lane that holds strictly more slots
+    /// than `fetch` would after opening (`other_count >= my_count + 2`) and does not pin every reader of `fetch`.
+    fn find_fair_share_evictable_ended(&self, fetch: u64, fetch_readers: &[u64]) -> Option<usize>
+        ensures { (at : ℕ) → result ≡ Some at → at < length self.now.groups }
+    {
+        let my_count = self.lane_total_count(fetch);
+        let min_other = my_count.saturating_add(2);
+        let mut best_origin: Option<u64> = None;
+        let mut best_count: usize = 0;
+        for group in self.groups.iter() {
+            if group.end == PullEnd::Open || group.origin == fetch {
+                continue;
+            }
+            if !fetch_readers.is_empty() && !fetch_readers.iter().any(|w| !group.cursors.contains_key(w)) {
+                continue;
+            }
+            let other_count = self.lane_total_count(group.origin);
+            if other_count >= min_other && other_count > best_count {
+                best_count = other_count;
+                best_origin = Some(group.origin);
+            }
+        }
+        let target = best_origin?;
+        'find: for at in 0..self.groups.len() {
+            let group = &self.groups[at];
+            if group.end != PullEnd::Open
+                && group.origin == target
+                && (fetch_readers.is_empty() || fetch_readers.iter().any(|w| !group.cursors.contains_key(w)))
+            {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// Selects an ended draining group to evict when `groups.len() >= MAX_INFLIGHT` for `fetch`:
+    /// 1. Same-lane lagging peer (another active reader of its origin lane already moved past it).
+    /// 2. Dead-lane leftover (origin lane has ended, not pinning every active reader of `fetch`).
+    /// 3. Highest-occupancy over-share other active lane when `fetch` has a healthy reader below draining limit.
+    fn evictable_ended_for(&self, fetch: u64, fetch_readers: &[u64], waits: &[Owed]) -> Option<usize>
+        ensures { (at : ℕ) → result ≡ Some at → at < length self.now.groups }
+    {
+        if let Some(at) = self.find_oldest_lane_evictable_ended(waits) {
+            return Some(at);
+        }
+        if let Some(at) = self.find_oldest_dead_lane_ended(fetch, fetch_readers, waits) {
+            return Some(at);
+        }
+        if fetch_readers.is_empty() || fetch_readers.iter().any(|w| !self.waiter_at_draining_limit(*w)) {
+            return self.find_fair_share_evictable_ended(fetch, fetch_readers);
+        }
+        None
+    }
+
+    fn waiter_at_draining_limit(&self, waiter: u64) -> bool {
+        let mut bytes: u64 = 0;
+        let mut count: usize = 0;
+        for group in self.groups.iter() {
+            if group.end != PullEnd::Open && group.cursors.contains_key(&waiter) {
+                bytes = bytes.saturating_add(group.bytes);
+                count = count.saturating_add(1);
+            }
+        }
+        count >= MAX_DRAINING || bytes >= self.window.saturating_mul(2)
+    }
+
+    /// Returns `(total_open, open_on_lane, distinct_open_lanes)`.
+    fn open_stats(&self, fetch: u64) -> (usize, usize, usize) {
+        let mut total_open: usize = 0;
+        let mut open_on_lane: usize = 0;
+        let mut open_lanes: Vec<u64> = Vec::new();
+        for group in self.groups.iter() {
+            if group.end == PullEnd::Open {
+                total_open = total_open.saturating_add(1);
+                if let Some(id) = group.fetch {
+                    if !open_lanes.contains(&id) {
+                        open_lanes.push(id);
+                    }
+                    if id == fetch {
+                        open_on_lane = open_on_lane.saturating_add(1);
+                    }
+                }
+            }
+        }
+        (total_open, open_on_lane, open_lanes.len())
+    }
+
+    /// Backpressure state for `fetch`:
+    /// - `Pause::All`: an open group on `fetch` reached `window` (withhold all stream data).
+    /// - `Pause::None`: while any open group on `fetch` is `reopening` after an upstream disconnect (so the new
+    ///   route can resume in-flight groups via `GroupOpen`; `open` still enforces capacity caps for new keys).
+    /// - `Pause::Opens`: `fetch` reached `MAX_PER_LANE` open groups, the open-group reserve for other lanes
+    ///   (`total_open + (MAX_LANES - open_lanes) >= MAX_INFLIGHT` while `open_on_lane > 0`), its fair per-lane
+    ///   share (`MAX_INFLIGHT / active_lanes`), every active reader's draining limit (`MAX_DRAINING` groups or
+    ///   `2 * window` bytes), or `MAX_INFLIGHT` with no evictable draining group.
+    /// - `Pause::None`: flow freely.
+    pub(crate) fn pause_state(&self, fetch: u64, waits: &[Owed]) -> Pause {
+        let mut has_reopening = false;
+        for group in self.groups.iter() {
+            if group.fetch == Some(fetch) && group.end == PullEnd::Open {
+                if group.bytes >= self.window {
+                    return Pause::All;
+                }
+                if group.reopening {
+                    has_reopening = true;
+                }
+            }
+        }
+        if has_reopening {
+            return Pause::None;
+        }
+        let (total_open, open_on_lane, open_lanes) = self.open_stats(fetch);
+        if open_on_lane >= MAX_PER_LANE {
+            return Pause::Opens;
+        }
+        let reserved = MAX_LANES.saturating_sub(open_lanes);
+        if open_on_lane > 0 && total_open.saturating_add(reserved) >= MAX_INFLIGHT {
+            return Pause::Opens;
+        }
+        let active_lanes = owed::active_lanes(waits, fetch).max(1).min(MAX_LANES);
+        let lane_share = (MAX_INFLIGHT / active_lanes).min(MAX_PER_LANE);
+        if self.lane_held_count(fetch, waits) >= lane_share {
+            return Pause::Opens;
+        }
+        let readers = owed::readers(waits, fetch);
+        if !readers.is_empty() && readers.iter().all(|w| self.waiter_at_draining_limit(*w)) {
+            return Pause::Opens;
+        }
+        if self.groups.len() >= MAX_INFLIGHT && self.evictable_ended_for(fetch, &readers, waits).is_none() {
+            return Pause::Opens;
+        }
+        Pause::None
+    }
+
+    /// Whether `waiter` currently has any attached in-flight or draining pulled group stream.
+    pub(crate) fn has_attached(&self, waiter: u64) -> bool {
+        for group in self.groups.iter() {
+            if group.cursors.contains_key(&waiter) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `key` on `fetch` is currently open and still holds frame 0 intact.
+    pub(crate) fn has_frame_zero(&self, fetch: u64, key: u64) -> bool {
+        match self.find_open(fetch, key) {
+            Some(at) => self.groups[at].first_frame == 0,
+            None => false,
+        }
+    }
+
+    /// Whether `key` on `fetch` is currently open and has already front-shed frames (`first_frame > 0`).
+    pub(crate) fn is_front_shed(&self, fetch: u64, key: u64) -> bool {
+        match self.find_open(fetch, key) {
+            Some(at) => self.groups[at].first_frame > 0,
+            None => false,
+        }
+    }
+
+    /// The next front-shed open group key strictly above `from` and below `to` on `fetch`, if any.
+    pub(crate) fn next_front_shed(&self, fetch: u64, from: u64, to: u64) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        for group in self.groups.iter() {
+            if group.fetch == Some(fetch) && group.end == PullEnd::Open && group.first_frame > 0 {
+                if from < group.key && group.key < to && best.is_none_or(|b| group.key < b) {
+                    best = Some(group.key);
+                }
+            }
+        }
+        best
+    }
+
+    /// The next frame index expected from upstream for an open in-flight group on `fetch`, for mid-group resumption.
+    pub(crate) fn next_frame_of(&self, fetch: u64, key: u64) -> Option<u64> {
+        let at = self.find_open(fetch, key)?;
+        Some(self.groups[at].next_frame())
+    }
+
+    /// Opens or resumes an in-flight pulled group on `fetch`, attaching all current `readers`.
+    pub(crate) fn open(
+        &mut self,
+        fetch: u64,
+        key: u64,
+        prev: Prev,
+        frame_start: u64,
+        readers: &[u64],
+        waits: &[Owed],
+        slab: &mut StreamSlab,
+    ) -> OpenResult {
+        if key == u64::MAX || !prev.suits(key) {
+            return OpenResult::Rejected;
+        }
+        if let Some(at) = self.find_open(fetch, key) {
+            let next = self.groups[at].next_frame();
+            if frame_start <= next {
+                // Seamless mid-group continuation after upstream session loss.
+                self.groups[at].upstream_at = frame_start;
+                self.groups[at].reopening = false;
+                return OpenResult::Resumed;
+            }
+            // Frame gap cannot be bridged seamlessly; finalize the partial copy as Truncated.
+            self.finish_at(at, PullEnd::Ended(State::Incomplete(Cut::Truncated)), slab);
+            return OpenResult::Truncated;
+        }
+        let (total_open, open_on_lane, open_lanes) = self.open_stats(fetch);
+        if open_on_lane >= MAX_PER_LANE {
+            return OpenResult::Capacity;
+        }
+        let reserved = MAX_LANES.saturating_sub(open_lanes);
+        if open_on_lane > 0 && total_open.saturating_add(reserved) >= MAX_INFLIGHT {
+            return OpenResult::Capacity;
+        }
+        if self.groups.len() >= MAX_INFLIGHT {
+            // Evict a same-lane lagging peer, a dead-lane leftover, or (when `fetch` has a healthy reader below
+            // draining limit) the oldest ended group of the highest-occupancy over-share lane.
+            let Some(ended_at) = self.evictable_ended_for(fetch, readers, waits) else {
+                return OpenResult::Capacity;
+            };
+            let evicted = self.groups.remove(ended_at);
+            evicted.release(slab);
+        }
+        let mut cursors = BTreeMap::new();
+        for waiter in readers.iter() {
+            if self.find_for_reader(*waiter, key).is_none() {
+                cursors.insert(*waiter, (frame_start, true));
+            }
+        }
+        self.groups.push(InFlightGroup {
+            origin: fetch,
+            fetch: Some(fetch),
+            key,
+            prev,
+            first_frame: frame_start,
+            frames: VecDeque::new(),
+            bytes: 0,
+            end: PullEnd::Open,
+            cursors,
+            upstream_at: frame_start,
+            reopening: false,
+        });
+        OpenResult::Opened
+    }
+
+    /// Attaches a late-joining reader to open intact (`first_frame == 0`) groups on `fetch` matching `[from, to)`,
+    /// skipping any key for which `waiter` already holds a cursor (e.g. an ended draining stream).
+    pub(crate) fn attach_late(&mut self, waiter: u64, fetch: u64, from: Option<u64>, to: u64) {
+        let mut held = BTreeSet::new();
+        for group in self.groups.iter() {
+            if group.cursors.contains_key(&waiter) {
+                held.insert(group.key);
+            }
+        }
+        'groups: for group in self.groups.iter_mut() {
+            if group.fetch == Some(fetch)
+                && group.end == PullEnd::Open
+                && group.first_frame == 0
+                && from.is_none_or(|low| group.key >= low)
+                && group.key < to
+                && !held.contains(&group.key)
+            {
+                group.cursors.insert(waiter, (0, false));
+                held.insert(group.key);
+            }
+        }
+    }
+
+    /// Returns newly late-attached in-flight groups for `waiter` (not yet announced) and marks them announced.
+    pub(crate) fn take_unannounced(&mut self, waiter: u64) -> Vec<StreamInfo> {
+        let mut out = Vec::new();
+        for group in self.groups.iter_mut() {
+            let entry = group.cursors.get(&waiter).copied();
+            if let Some((first_frame, false)) = entry {
+                group.cursors.insert(waiter, (first_frame, true));
+                out.push(StreamInfo { fetch: group.fetch, key: group.key, prev: group.prev, first_frame });
+            }
+        }
+        out
+    }
+
+    /// All in-flight groups (open or draining) to which `waiter` is currently attached.
+    pub(crate) fn attached(&self, waiter: u64) -> Vec<StreamInfo> {
+        let mut out = Vec::new();
+        for group in self.groups.iter() {
+            if let Some(&(first_frame, _)) = group.cursors.get(&waiter) {
+                out.push(StreamInfo { fetch: group.fetch, key: group.key, prev: group.prev, first_frame });
+            }
+        }
+        out
+    }
+
+    /// Appends the next frame of an open in-flight group on `fetch`.
+    /// Rejecting an oversized or out-of-order frame terminates the open group as `Incomplete(Truncated)`
+    /// so it can never seal as intact into `GroupCache`.
+    pub(crate) fn push_frame(&mut self, fetch: u64, key: u64, frame: Frame, slab: &mut StreamSlab) -> FrameResult {
+        let Some(at) = self.find_open(fetch, key) else {
+            frame.release(slab);
+            return FrameResult::Ignored;
+        };
+        if !frame_fits(&frame) {
+            frame.release(slab);
+            self.finish_at(at, PullEnd::Ended(State::Incomplete(Cut::Truncated)), slab);
+            return FrameResult::Truncated;
+        }
+        let next = self.groups[at].next_frame();
+        let upstream_at = self.groups[at].upstream_at;
+        if upstream_at < next {
+            // Duplicate frame received during mid-group route resumption.
+            frame.release(slab);
+            self.groups[at].upstream_at = upstream_at.saturating_add(1);
+            return FrameResult::Accepted;
+        }
+        if upstream_at > next || next == u64::MAX {
+            frame.release(slab);
+            self.finish_at(at, PullEnd::Ended(State::Incomplete(Cut::Truncated)), slab);
+            return FrameResult::Truncated;
+        }
+        let window = self.window;
+        self.groups[at].reclaim_drained(window, slab);
+        let cost = frame.cost();
+        self.groups[at].bytes = self.groups[at].bytes.saturating_add(cost);
+        self.groups[at].frames.push_back(frame);
+        self.groups[at].upstream_at = upstream_at.saturating_add(1);
+        self.groups[at].reclaim_drained(window, slab);
+        self.groups[at].enforce_hard_cap(window, slab);
+        FrameResult::Accepted
+    }
+
+    /// Feeds a whole-group answer (`Answer::Group`) into an already-open in-flight pulled group on `fetch`
+    /// (e.g. after mid-group failover onto a whole-group legacy/IETF route), appending remaining frames and finishing cleanly.
+    pub(crate) fn absorb_whole(&mut self, fetch: u64, group: &Group, slab: &mut StreamSlab) {
+        let Some(at) = self.find_open(fetch, group.key()) else {
+            return;
+        };
+        let window = self.window;
+        let mut ok = true;
+        {
+            let target = &mut self.groups[at];
+            let next = target.next_frame();
+            let mut idx: u64 = 0;
+            for frame in group.frames().iter() {
+                if idx >= next {
+                    if !frame_fits(frame) {
+                        ok = false;
+                        break;
+                    }
+                    let Some(copy) = frame.share(slab) else {
+                        ok = false;
+                        break;
+                    };
+                    target.reclaim_drained(window, slab);
+                    let cost = copy.cost();
+                    target.bytes = target.bytes.saturating_add(cost);
+                    target.frames.push_back(copy);
+                    target.upstream_at = idx.saturating_add(1);
+                    target.reclaim_drained(window, slab);
+                    target.enforce_hard_cap(window, slab);
+                }
+                idx = idx.saturating_add(1);
+            }
+        }
+        let end = if ok { PullEnd::Ended(group.state()) } else { PullEnd::Ended(State::Incomplete(Cut::Truncated)) };
+        self.finish_at(at, end, slab);
+    }
+
+    /// Finishes an open in-flight group on `fetch`, returning its sealed intact (`first_frame == 0`) copy for `GroupCache`
+    /// and its `(prev.floor(key), key.saturating_add(1))` covered range.
+    pub(crate) fn end_group(
+        &mut self,
+        fetch: u64,
+        key: u64,
+        state: State,
+        slab: &mut StreamSlab,
+    ) -> Option<(u64, u64, Option<Group>)> {
+        let at = self.find_open(fetch, key)?;
+        let prev = self.groups[at].prev;
+        let floor = prev.floor(key);
+        let to = key.saturating_add(1);
+        let is_intact = self.groups[at].first_frame == 0 && !self.groups[at].frames.is_empty();
+        if self.groups[at].cursors.is_empty() {
+            let mut group = self.groups.remove(at);
+            let sealed = if is_intact {
+                let frames = group.take_frames();
+                Group::new(key, prev, 0, state, frames, slab)
+            } else {
+                None
+            };
+            group.release(slab);
+            return Some((floor, to, sealed));
+        }
+        let sealed = if is_intact {
+            match self.groups[at].share_frames(slab) {
+                Some(frames) => Group::new(key, prev, 0, state, frames, slab),
+                None => None,
+            }
+        } else {
+            None
+        };
+        self.groups[at].fetch = None;
+        self.groups[at].end = PullEnd::Ended(state);
+        self.groups[at].reclaim_drained(0, slab);
+        Some((floor, to, sealed))
+    }
+
+    /// Handles a `Drop` over `[from, to)` on `fetch`: permanent retracts open in-flight groups;
+    /// retryable ends any group that was waiting to reopen after a disconnect.
+    pub(crate) fn drop_range(&mut self, fetch: u64, from: u64, to: u64, permanent: bool, slab: &mut StreamSlab) {
+        let mut at = 0;
+        let steps = self.groups.len();
+        'drop: for _ in 0..steps {
+            if at >= self.groups.len() {
+                break;
+            }
+            let hit = self.groups[at].fetch == Some(fetch)
+                && self.groups[at].end == PullEnd::Open
+                && from <= self.groups[at].key
+                && self.groups[at].key < to
+                && (permanent || self.groups[at].reopening);
+            if !hit {
+                at += 1;
+                continue;
+            }
+            let end = if permanent {
+                PullEnd::Skipped
+            } else {
+                PullEnd::Ended(State::Incomplete(Cut::Truncated))
+            };
+            if self.finish_at(at, end, slab) {
+                // Removed at `at`, keep index.
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    /// Marks all open in-flight groups of `fetch` as awaiting re-open after upstream session loss.
+    pub(crate) fn disconnected(&mut self, fetch: u64) {
+        self.told_paused.remove(&fetch);
+        for group in self.groups.iter_mut() {
+            if group.fetch == Some(fetch) && group.end == PullEnd::Open {
+                group.reopening = true;
+            }
+        }
+    }
+
+    /// Ends or cancels a fetch lane: any still-open groups become `Incomplete(Truncated)` for remaining cursors,
+    /// or are removed and released immediately if no reader is attached.
+    pub(crate) fn end_lane(&mut self, fetch: u64, slab: &mut StreamSlab) {
+        self.told_paused.remove(&fetch);
+        let mut at = 0;
+        let steps = self.groups.len();
+        'end: for _ in 0..steps {
+            if at >= self.groups.len() {
+                break;
+            }
+            if self.groups[at].fetch != Some(fetch) || self.groups[at].end != PullEnd::Open {
+                at += 1;
+                continue;
+            }
+            if self.finish_at(at, PullEnd::Ended(State::Incomplete(Cut::Truncated)), slab) {
+                // Removed.
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    /// Finalizes `self.groups[at]` with `end`, removing it immediately if no cursors remain. Returns `true` if removed.
+    fn finish_at(&mut self, at: usize, end: PullEnd, slab: &mut StreamSlab) -> bool
+        requires { at < length self.old.groups }
+    {
+        if end == PullEnd::Skipped {
+            self.groups[at].clear_frames(slab);
+        }
+        if self.groups[at].cursors.is_empty() {
+            let group = self.groups.remove(at);
+            group.release(slab);
+            return true;
+        }
+        self.groups[at].fetch = None;
+        self.groups[at].end = end;
+        self.groups[at].reclaim_drained(0, slab);
+        false
+    }
+
+    fn detach_at(&mut self, at: usize, waiter: u64, slab: &mut StreamSlab)
+        requires { at < length self.old.groups }
+    {
+        self.groups[at].cursors.remove(&waiter);
+        if self.groups[at].end != PullEnd::Open && self.groups[at].cursors.is_empty() {
+            let group = self.groups.remove(at);
+            group.release(slab);
+        }
+    }
+
+    /// Moves `from_waiter`'s cursor on `key` to `to_waiter` (e.g. when a range owning a shared flow closes
+    /// while another range still covers `key`).
+    pub(crate) fn rebind(&mut self, from_waiter: u64, to_waiter: u64, key: u64) -> bool {
+        if from_waiter == to_waiter {
+            return true;
+        }
+        let Some(at) = self.find_for_reader(from_waiter, key) else {
+            return false;
+        };
+        if self.find_for_reader(to_waiter, key).is_some() {
+            return false;
+        }
+        let Some(cursor) = self.groups[at].cursors.remove(&from_waiter) else {
+            return false;
+        };
+        self.groups[at].cursors.insert(to_waiter, cursor);
+        true
+    }
+
+    /// Detaches `waiter` from a single in-flight pulled group `key`.
+    pub(crate) fn detach(&mut self, waiter: u64, key: u64, slab: &mut StreamSlab) {
+        if let Some(at) = self.find_for_reader(waiter, key) {
+            self.detach_at(at, waiter, slab);
+        }
+    }
+
+    /// Detaches `waiter` from an open in-flight pulled group `key` specifically on `fetch`
+    /// (never touching an already-ended draining group or another lane's stream).
+    pub(crate) fn detach_on(&mut self, waiter: u64, fetch: u64, key: u64, slab: &mut StreamSlab) {
+        if let Some(at) = self.find_for_reader_on(waiter, fetch, key) {
+            self.detach_at(at, waiter, slab);
+        }
+    }
+
+    /// Detaches `waiter` from all in-flight pulled groups.
+    pub(crate) fn leave(&mut self, waiter: u64, slab: &mut StreamSlab) {
+        let mut at = 0;
+        let steps = self.groups.len();
+        'leave: for _ in 0..steps {
+            if at >= self.groups.len() {
+                break;
+            }
+            self.groups[at].cursors.remove(&waiter);
+            if self.groups[at].end != PullEnd::Open && self.groups[at].cursors.is_empty() {
+                let group = self.groups.remove(at);
+                group.release(slab);
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    /// Reads the next frame of in-flight pulled group `key` for `waiter`.
+    pub(crate) fn next_frame<'a>(&'a mut self, waiter: u64, key: u64, slab: &mut StreamSlab) -> PullStep<'a> {
+        let Some(at) = self.find_for_reader(waiter, key) else {
+            return PullStep::Evicted { first: None };
+        };
+        let threshold = if self.groups[at].end == PullEnd::Open { self.window } else { 0 };
+        self.groups[at].reclaim_drained(threshold, slab);
+        let (cursor, announced) = match self.groups[at].cursors.get(&waiter) {
+            Some(&(c, a)) => (c, a),
+            None => return PullStep::Evicted { first: None },
+        };
+        let first = self.groups[at].first_frame;
+        let next = self.groups[at].next_frame();
+        let end = self.groups[at].end;
+        if end == PullEnd::Skipped {
+            self.detach_at(at, waiter, slab);
+            return PullStep::Skipped;
+        }
+        if cursor < first {
+            self.detach_at(at, waiter, slab);
+            return PullStep::Evicted { first: Some(first) };
+        }
+        if cursor >= next {
+            match end {
+                PullEnd::Ended(state) => {
+                    self.detach_at(at, waiter, slab);
+                    return PullStep::End(state);
+                }
+                PullEnd::Open | PullEnd::Skipped => return PullStep::Pending,
+            }
+        }
+        let Ok(offset) = usize::try_from(cursor - first) else { return PullStep::Pending };
+        self.groups[at].cursors.insert(waiter, (cursor.saturating_add(1), announced));
+        match self.groups[at].frames.get(offset) {
+            Some(frame) => PullStep::Frame { index: cursor, frame },
+            None => PullStep::Pending,
+        }
+    }
+
+    /// Reclaims drained frames, performs last-resort shedding on shared lanes, and caps draining bytes ONLY for
+    /// ended groups that another active reader of their origin lane has moved past (never evicting lone slow readers,
+    /// which are slowed via `Pause::Opens` backpressure instead).
+    pub(crate) fn reclaim_all(&mut self, waits: &[Owed], slab: &mut StreamSlab) {
+        let window = self.window;
+        let mut at = 0;
+        let steps = self.groups.len();
+        let mut evictable_bytes: u64 = 0;
+        let mut evictable_count: usize = 0;
+        'reclaim: for _ in 0..steps {
+            if at >= self.groups.len() {
+                break;
+            }
+            if self.groups[at].end == PullEnd::Open {
+                self.groups[at].reclaim_drained(window, slab);
+                self.groups[at].shed_stalled(window, slab);
+                at += 1;
+            } else {
+                self.groups[at].reclaim_drained(0, slab);
+                if self.groups[at].cursors.is_empty() {
+                    let group = self.groups.remove(at);
+                    group.release(slab);
+                } else {
+                    if is_lane_evictable_ended(&self.groups[at], waits) {
+                        evictable_bytes = evictable_bytes.saturating_add(self.groups[at].bytes);
+                        evictable_count = evictable_count.saturating_add(1);
+                    }
+                    at += 1;
+                }
+            }
+        }
+        let max_draining = window.saturating_mul(2);
+        let evict_steps = evictable_count;
+        'evict: for _ in 0..evict_steps {
+            if evictable_bytes <= max_draining || evictable_count <= 1 {
+                break;
+            }
+            let Some(oldest) = self.find_oldest_lane_evictable_ended(waits) else { break };
+            let group = self.groups.remove(oldest);
+            evictable_bytes = evictable_bytes.saturating_sub(group.bytes);
+            evictable_count = evictable_count.saturating_sub(1);
+            group.release(slab);
+        }
+    }
+
+    /// Returns the next lane whose pause state changed since upstream was last told.
+    pub(crate) fn next_pause(&mut self, lanes: &[Lane], waits: &[Owed]) -> Option<(u64, Pause)> {
+        for lane in lanes.iter() {
+            if lane.told.is_none() || lane.is_probe {
+                continue;
+            }
+            let want = self.pause_state(lane.id, waits);
+            let told = self.told_paused.get(&lane.id).copied().unwrap_or(Pause::None);
+            if want != told {
+                if want == Pause::None {
+                    self.told_paused.remove(&lane.id);
+                } else {
+                    self.told_paused.insert(lane.id, want);
+                }
+                return Some((lane.id, want));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn clear_paused(&mut self, fetch: u64) {
+        self.told_paused.remove(&fetch);
+    }
+
+    /// Releases every slice held in any in-flight or draining group.
+    pub(crate) fn close(self, slab: &mut StreamSlab) {
+        let InFlight { window: _, mut groups, told_paused: _ } = self;
+        'close: while let Some(group) = groups.pop() {
+            group.release(slab);
+        }
+        groups.destroy_empty();
+    }
+}

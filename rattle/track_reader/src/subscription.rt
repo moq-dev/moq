@@ -12,6 +12,11 @@ pub enum Start {
     /// With the group that was live this long before the latest one, or with the first there is. No time at all is `Latest`, until
     /// [`TrackReader::update`](crate::TrackReader::update) allows for more.
     Live { max_delay: Option<Duration> },
+    /// With the first group at or above this key.
+    Key(u64),
+    /// With the first group at or above `group`, starting at `frame` of `group` (and frame 0 of later groups).
+    /// On an open-ended subscription (`End::None`), `group` is the live threshold for `max_delay`.
+    Position { group: u64, frame: u64 },
     /// With the group that has this timestamp, or else the next one.
     Time(u64),
     /// With the first group.
@@ -34,6 +39,11 @@ pub enum End {
 }
 
 impl End {
+    /// Whether this bound resolves immediately to the current live edge (exempt from `max_delay`).
+    pub fn is_snapshot(self) -> bool {
+        matches!(self, End::Latest | End::BeforeLatest)
+    }
+
     /// The first key that is not in it, as far as that is known without the live edge.
     pub(crate) fn cap(self) -> Option<u64>
         ensures { result ≡ specs.cap self }
@@ -70,7 +80,7 @@ pub struct Subscription {
     pub end: End,
     pub priority: i8,
     pub order: Order,
-    /// How long a live group is still wanted once a later one came. `None` is forever: then nothing is left out that `FETCH` can
-    /// still bring.
+    /// How long a live group at or above the live threshold is still wanted once a later one came.
+    /// `None` is forever. Never expires historical groups below the live threshold or snapshot-bounded pulls.
     pub max_delay: Option<Duration>,
 }

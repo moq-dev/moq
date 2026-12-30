@@ -1,6 +1,7 @@
 //! Steps out of bytes.
 
 use fetch_coalesce::coalesce::Action as Fetch;
+use fetch_coalesce::inflight::Pause;
 use fetch_coalesce::span::{End as Until, Order, Span, Start as From};
 use group_cache::group::{Cut, Prev, State};
 use track_bridge::{Finish, Took};
@@ -87,10 +88,12 @@ impl Script<'_> {
     }
 
     fn want(&mut self) -> Want {
-        let start = match self.below(6) {
+        let start = match self.below(8) {
             0 => Join::Latest,
             1 => Join::Oldest,
             2 => Join::Time(self.key()),
+            3 => Join::Key(self.key()),
+            4 => Join::Position { group: self.key(), frame: self.below(3) as u64 },
             _ => Join::Live { max_delay: self.delay() },
         };
         let end = match self.below(10) {
@@ -148,7 +151,7 @@ impl Script<'_> {
     }
 
     fn op(&mut self) -> Op {
-        match self.below(48) {
+        match self.below(54) {
             0 => Op::Advance(self.byte() as u64 * 16),
             1 => Op::Connect,
             2 => {
@@ -211,7 +214,12 @@ impl Script<'_> {
             31 => {
                 let source = self.source();
                 let start = self.key();
-                Op::Drop { source, start, end: self.key() }
+                let end = self.key();
+                if self.below(3) == 0 {
+                    Op::DropPermanent { source, start, end }
+                } else {
+                    Op::Drop { source, start, end }
+                }
             }
             32 => {
                 let source = self.source();
@@ -223,7 +231,8 @@ impl Script<'_> {
             37 => {
                 let fetch = self.fetch();
                 let start = self.maybe();
-                Op::Resolve { fetch, start, end: self.maybe() }
+                let end = self.maybe();
+                Op::Resolve { fetch, start, end, largest: self.maybe() }
             }
             38 | 39 => {
                 let fetch = self.fetch();
@@ -269,8 +278,28 @@ impl Script<'_> {
                 let sub = self.sub();
                 let peer = self.peer();
                 let span = self.span();
-                Op::ServeFetch { sub, peer, span, priority: self.priority() }
+                if self.below(3) == 0 {
+                    Op::ServeFetchOrdered { sub, peer, span, priority: self.priority() }
+                } else {
+                    Op::ServeFetch { sub, peer, span, priority: self.priority() }
+                }
             }
+            46 => {
+                let fetch = self.fetch();
+                let key = self.key();
+                Op::PullOpen { fetch, key, prev: self.prev(key), frame_start: self.below(2) as u64 }
+            }
+            47 => {
+                let fetch = self.fetch();
+                let key = self.key();
+                Op::PullFrame { fetch, key, index: self.below(4) as u64, len: self.below(8) as u32 * 8 }
+            }
+            48 => {
+                let fetch = self.fetch();
+                let key = self.key();
+                Op::PullEnd { fetch, key, state: self.state(key) }
+            }
+            49 => Op::PullDisconnected { fetch: self.fetch() },
             _ => Op::Next { sub: self.sub() },
         }
     }
@@ -340,6 +369,7 @@ impl Hash {
                 self.pair(1, key, frames);
                 self.state(state);
             }
+            Got::PullOpen { key, frame } => self.pair(13, key, frame),
             Got::Open { key, frame } => self.pair(2, key, frame),
             Got::Frame { key, index } => self.pair(3, key, index),
             Got::End { key, frames, state } => {
@@ -348,6 +378,7 @@ impl Hash {
             }
             Got::Lost { key } => self.pair(5, key, 0),
             Got::Skipped { key } => self.pair(6, key, 0),
+            Got::PermanentDrop { start, end } => self.pair(14, start, end),
             Got::Dropped { start, end } => self.pair(7, start, end),
             Got::Finished => self.word(8),
             Got::Failed => self.word(9),
@@ -387,16 +418,29 @@ impl Hash {
                 self.maybe(last_key);
             }
             Sent::Failed => self.word(8),
-            Sent::Resolved { start, end } => {
+            Sent::Resolved { start, end, largest } => {
                 self.word(9);
                 self.maybe(start);
                 self.maybe(end);
+                self.maybe(largest);
             }
             Sent::Group { key, prev, state, frames, len } => {
                 self.pair(10, key, frames);
                 self.prev(prev);
                 self.state(state);
                 self.word(len as u64);
+            }
+            Sent::PullOpen { key, prev, first } => {
+                self.pair(17, key, first);
+                self.prev(prev);
+            }
+            Sent::PullFrame { key, index, len } => {
+                self.pair(18, key, index);
+                self.word(len as u64);
+            }
+            Sent::PullEnd { key, state } => {
+                self.pair(19, key, 0);
+                self.state(state);
             }
             Sent::Gone { start, end } => self.pair(11, start, end),
             Sent::Skipped { start, end } => self.pair(16, start, end),
@@ -433,13 +477,15 @@ impl Hash {
     fn fetch(&mut self, it: Fetch) {
         match it {
             Fetch::Open { fetch, span, is_probe, priority } => {
-                let (kind, from) = match span.from {
-                    From::Key(key) => (0, key),
-                    From::Time(t) => (1, t),
-                    From::LiveBack(millis) => (2, millis),
+                let (kind, from, frame) = match span.from {
+                    From::Key(key) => (0, key, 0),
+                    From::Position { key, frame } => (3, key, frame),
+                    From::Time(t) => (1, t, 0),
+                    From::LiveBack(millis) => (2, millis, 0),
                 };
                 self.pair(1, fetch, kind);
                 self.word(from);
+                self.word(frame);
                 self.maybe(match span.end {
                     Until::Before(key) => Some(key),
                     Until::Latest | Until::BeforeLatest => None,
@@ -454,6 +500,14 @@ impl Hash {
                 self.signed(priority);
             }
             Fetch::Cancel { fetch } => self.pair(3, fetch, 0),
+            Fetch::Pause { fetch, pause } => {
+                self.pair(4, fetch, 0);
+                self.word(match pause {
+                    Pause::None => 0,
+                    Pause::Opens => 1,
+                    Pause::All => 2,
+                });
+            }
         }
     }
 
@@ -470,6 +524,18 @@ impl Hash {
             Reply::Done => self.word(1),
             Reply::Closed => self.word(2),
             Reply::Refused => self.word(3),
+            Reply::Was(it) => {
+                self.word(18);
+                self.flag(it);
+            }
+            Reply::Pause(pause) => {
+                self.word(19);
+                self.word(match pause {
+                    Pause::None => 0,
+                    Pause::Opens => 1,
+                    Pause::All => 2,
+                });
+            }
             Reply::Peer(peer) => self.pair(4, peer, 0),
             Reply::Got(it) => {
                 self.word(5);

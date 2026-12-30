@@ -36,7 +36,7 @@ pub struct Whole {
 #[derive(Clone, Drop, Debug, PartialEq, Eq)]
 pub enum Brought {
     Facts(Facts),
-    Resolved { start: Option<u64>, end: Option<u64> },
+    Resolved { start: Option<u64>, end: Option<u64>, largest: Option<u64> },
     Group(Whole),
     Skipped { from: u64, to: u64 },
     Gone { from: u64, to: u64 },

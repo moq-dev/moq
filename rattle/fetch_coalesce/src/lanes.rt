@@ -1,6 +1,6 @@
 //! The spans that are being fetched. No two overlap, so no group comes twice.
 
-use crate::span::{End, Start, Order, Span};
+use crate::span::{End, Order, Span, Start};
 
 /// The most fetches that a track has open at once. A request that needs another waits for one to end.
 pub const MAX_LANES: usize = 16;
@@ -9,6 +9,8 @@ pub const MAX_LANES: usize = 16;
 pub(crate) struct Lane {
     pub(crate) id: u64,
     pub(crate) from: Start,
+    /// The original `Start` asked upstream for this lane (preserved across `resolved` for `Start::Time` matching).
+    pub(crate) asked_from: Start,
     /// It will still bring the groups from here up to `end`. Before it is resolved it may also bring some below, and then
     /// nothing else is asked for that could be the same.
     pub(crate) at: u64,
@@ -16,7 +18,7 @@ pub(crate) struct Lane {
     /// What upstream is asked for in place of `end`, if that is `u64::MAX`.
     pub(crate) tail: End,
     pub(crate) order: Order,
-    /// It asks where its span starts, and for no groups.
+    /// It asks where its span starts, and for no groups (`Mode::Info`).
     pub(crate) is_probe: bool,
     /// Upstream said where it starts, or the request did by its key.
     pub(crate) is_resolved: bool,
@@ -25,6 +27,10 @@ pub(crate) struct Lane {
     /// Where it was to end when it was asked for, and where upstream then said that it does.
     pub(crate) asked: u64,
     pub(crate) said: Option<u64>,
+    /// The live edge (`Largest Key`) upstream reported in `SUBSCRIBE_OK`, when known.
+    pub(crate) largest: Option<u64>,
+    /// Upstream resolved an empty track (`end == None && largest == None`).
+    pub(crate) is_empty: bool,
     /// The priority that upstream knows, once it was asked.
     pub(crate) told: Option<i8>,
 }
@@ -71,7 +77,7 @@ impl Lane {
             _ if !self.is_resolved && self.from == from => true,
             (Start::LiveBack(back), Start::LiveBack(asked)) => asked <= back && !self.is_resolved,
             (Start::Time(_), Start::Time(t)) => self.holds(t),
-            (Start::Key(_), Start::Time(t)) => self.is_anchored && self.holds(t),
+            (Start::Key(_) | Start::Position { .. }, Start::Time(t)) => self.is_anchored && self.holds(t),
             _ => false,
         }
     }
@@ -83,13 +89,45 @@ impl Lane {
     }
 
     /// What upstream's answer says of the live edge.
+    /// Bounded non-probe lanes that reached their requested cap return `Beyond(end)` so later joiners never inherit
+    /// a stale `Largest Key`; unbounded, short, or probe lanes prefer explicit `Largest Key`.
     pub(crate) fn edge(self) -> Option<Edge> {
         let end = self.said?;
+        if !self.is_probe && self.asked < u64::MAX && end >= self.asked {
+            return Some(Edge::Beyond(end));
+        }
+        if let Some(largest) = self.largest {
+            return Some(Edge::Below(largest.saturating_add(1)));
+        }
+        if self.is_empty {
+            return Some(Edge::Below(0));
+        }
         Some(match self.tail {
-            _ if self.asked < u64::MAX => if end < self.asked { Edge::Below(end) } else { Edge::Beyond(end) },
+            _ if self.asked < u64::MAX => Edge::Below(end),
             End::BeforeLatest => Edge::From(end),
             _ => Edge::Below(end),
         })
+    }
+
+    /// Where a resolved fetch actually stopped if it did not cover its full requested key cap.
+    /// `None` when a bounded fetch reached its full requested cap (so it says nothing of sibling fetches).
+    pub(crate) fn reached(self) -> Option<u64> {
+        let end = self.said?;
+        if self.asked < u64::MAX && end >= self.asked { None } else { Some(end) }
+    }
+
+    /// If this resolved, anchored non-probe lane proves `self.at` is the exact start key for `Start::Time(t)`.
+    pub(crate) fn time_start(self, t: u64) -> Option<u64> {
+        if self.is_probe || !self.is_resolved || !self.is_anchored {
+            return None;
+        }
+        if self.at == t {
+            return Some(self.at);
+        }
+        match self.asked_from {
+            Start::Time(asked) if t <= asked && (self.at <= t || asked < self.at) => Some(self.at),
+            _ => None,
+        }
     }
 
     fn is_sought(self, seek: Seek) -> bool
@@ -109,7 +147,7 @@ impl Lane {
             // It may start below `at`.
             Seek::Near(_) if !self.is_resolved => true,
             Seek::Near(from) => self.at < self.end && match from {
-                Start::Key(key) | Start::Time(key) => self.at <= key,
+                Start::Key(key) | Start::Position { key, .. } | Start::Time(key) => self.at <= key,
                 Start::LiveBack(_) => true,
             },
         }
@@ -260,10 +298,11 @@ impl Table {
         }
         let id = self.ids;
         self.ids = id.checked_add(1)?;
-        let is_resolved = matches!(span.from, Start::Key(_));
+        let is_resolved = matches!(span.from, Start::Key(_) | Start::Position { .. });
         self.put(Lane {
             id,
             from: span.from,
+            asked_from: span.from,
             at,
             end,
             tail: span.end,
@@ -273,6 +312,8 @@ impl Table {
             is_anchored: false,
             asked: end,
             said: None,
+            largest: None,
+            is_empty: false,
             told: None,
         });
         Some(id)

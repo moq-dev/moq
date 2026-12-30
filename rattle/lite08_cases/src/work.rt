@@ -586,12 +586,10 @@ fn close_shop(shop: Shop, routes: &mut route_node::RouteNode, desk: &mut Desk<'_
     readers.destroy_empty();
     let mut answers = upstream.answers;
     'answers: while let Some((_, answer)) = answers.pop_front() {
-        if let fetch_coalesce::handler::Answer::Group(group) = answer {
-            group.release(desk.slab);
-        }
+        fetch_coalesce::handler::release_answer(answer, desk.slab);
     }
     answers.destroy_empty();
-    let mut settled = coalescer.close();
+    let mut settled = coalescer.close(desk.slab);
     'settled: while let Some(it) = settled.pop() {
         it.redeem();
     }

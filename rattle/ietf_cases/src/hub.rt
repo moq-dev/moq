@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use fetch_coalesce::coalesce::{Action as Fetch, Coalescer};
-use fetch_coalesce::handler::{Answer, FetchHandler};
+use fetch_coalesce::handler::{Answer, FetchHandler, release_answer};
+use fetch_coalesce::inflight::Pause;
 use fetch_coalesce::span::{End as Until, Span, Start as From};
 use group_cache::group::{Cut, Group, State};
 use group_cache::shard::Shard;
@@ -49,6 +50,8 @@ impl FetchHandler for Upstream {
     fn cancel(&mut self, fetch: u64) {
         self.told.push_back(Fetch::Cancel { fetch });
     }
+
+    fn pause(&mut self, _fetch: u64, _pause: Pause) {}
 
     fn next(&mut self, _slab: &mut StreamSlab) -> Option<(u64, Answer)> {
         self.answers.pop_front()
@@ -185,10 +188,7 @@ pub fn claim(cost: u64) -> Claim {
 }
 
 fn drop_answer(answer: Answer, slab: &mut StreamSlab) {
-    match answer {
-        Answer::Group(group) => group.release(slab),
-        Answer::Resolved { .. } | Answer::Skipped { .. } | Answer::Gone { .. } | Answer::End | Answer::Failed => {}
-    }
+    release_answer(answer, slab);
 }
 
 impl Home {
@@ -205,12 +205,12 @@ impl Home {
         let mut all = Vec::new();
         all.push(Brought::Facts(self.facts.clone()));
         let Some(latest) = self.latest() else {
-            all.push(Brought::Resolved { start: None, end: Some(0) });
+            all.push(Brought::Resolved { start: None, end: Some(0), largest: None });
             all.push(Brought::End);
             return all;
         };
         let from = match span.from {
-            From::Key(key) => key,
+            From::Key(key) | From::Position { key, .. } => key,
             From::Time(ts) => self.groups.range(..=ts).next_back().map_or(0, |it| *it.0),
             From::LiveBack(back) => self.groups.range(..=latest.saturating_sub(back)).next_back().map_or(0, |it| *it.0),
         };
@@ -221,7 +221,7 @@ impl Home {
         };
         let start = self.groups.range(from..).next().map_or(to, |it| *it.0);
         let start = if start < to { Some(start) } else { None };
-        all.push(Brought::Resolved { start, end: Some(to) });
+        all.push(Brought::Resolved { start, end: Some(to), largest: Some(latest) });
         if let (Some(start), false) = (start, is_probe) {
             let mut at = start;
             for (key, group) in self.groups.range(start..to) {
@@ -527,13 +527,13 @@ impl Hub {
     pub fn bring(&mut self, fetch: u64, brought: Brought) {
         let answer = match brought {
             Brought::Facts(facts) => return self.learned(fetch, &facts),
-            Brought::Resolved { start, end } => Answer::Resolved { start, end },
+            Brought::Resolved { start, end, largest } => Answer::Resolved { start, end, largest },
             Brought::Group(group) => match group.group(&mut self.slab) {
                 Some(group) => Answer::Group(group),
-                None => Answer::Gone { from: group.key, to: group.key.saturating_add(1) },
+                None => Answer::Drop { from: group.key, to: group.key.saturating_add(1), permanent: false },
             },
-            Brought::Skipped { from, to } => Answer::Skipped { from, to },
-            Brought::Gone { from, to } => Answer::Gone { from, to },
+            Brought::Skipped { from, to } => Answer::Drop { from, to, permanent: true },
+            Brought::Gone { from, to } => Answer::Drop { from, to, permanent: false },
             Brought::End => Answer::End,
             Brought::Failed => Answer::Failed,
         };
@@ -657,6 +657,7 @@ impl Hub {
                     return Some(Errand::UpdateFetch { number: number(at, fetch), priority });
                 }
                 Fetch::Cancel { fetch } => return Some(Errand::CancelFetch { number: number(at, fetch) }),
+                Fetch::Pause { .. } => {}
             }
         }
         None
@@ -715,7 +716,7 @@ impl Entry {
             drop_answer(answer, desk.slab);
         }
         answers.destroy_empty();
-        let mut settled = coalescer.close();
+        let mut settled = coalescer.close(desk.slab);
         'settled: while let Some(it) = settled.pop() {
             it.redeem();
         }

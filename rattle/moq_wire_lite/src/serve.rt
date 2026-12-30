@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use fetch_coalesce::coalesce::Coalescer;
+use fetch_coalesce::inflight::PullStep;
 use fetch_coalesce::span::{self, Order, Span};
 use group_cache::group::{Cut, Frame, Group, State};
 use kio::clock::Instant;
@@ -91,13 +92,16 @@ pub enum Did {
 /// Where the frames of a group come from.
 enum From {
     Held(Group),
+    Pulled { waiter: u64 },
     Live(Cursor),
 }
 
 impl From {
-    fn release(self, slab: &mut StreamSlab) {
-        if let From::Held(group) = self {
-            group.release(slab);
+    fn release(self, coalescer: &mut Coalescer, key: u64, slab: &mut StreamSlab) {
+        match self {
+            From::Held(group) => group.release(slab),
+            From::Pulled { waiter } => coalescer.detach_pull(waiter, key, slab),
+            From::Live(_) => {}
         }
     }
 }
@@ -159,9 +163,9 @@ fn held_len(frame: &Frame) -> u64 {
 }
 
 impl Flow {
-    fn release(self, slab: &mut StreamSlab) {
-        let Flow { key: _, first: _, priority: _, from, at: _, left, last_ts: _, stream: _, more: _, is_continued: _, after: _ } = self;
-        from.release(slab);
+    fn release(self, coalescer: &mut Coalescer, slab: &mut StreamSlab) {
+        let Flow { key, first: _, priority: _, from, at: _, left, last_ts: _, stream: _, more: _, is_continued: _, after: _ } = self;
+        from.release(coalescer, key, slab);
         let mut left = left;
         'left: while let Some(piece) = left.pop_front() {
             slab.release(piece);
@@ -176,6 +180,7 @@ impl Flow {
         stop: Option<u64>,
         max_delay: Option<Duration>,
         is_meta: bool,
+        coalescer: &mut Coalescer,
         desk: &mut Desk<'_>,
         sink: &mut S,
     ) -> Flowed {
@@ -240,7 +245,7 @@ impl Flow {
                         if self.is_continued {
                             self.is_continued = false;
                             let held = std::mem::replace(&mut self.from, From::Live(Cursor::new(self.key, self.at)));
-                            held.release(desk.slab);
+                            held.release(coalescer, self.key, desk.slab);
                             return Flowed::Again;
                         }
                         let is_closed = track.is_some_and(|track| {
@@ -249,6 +254,50 @@ impl Flow {
                         });
                         if is_through || is_closed { Flowed::Closed } else { Flowed::Short }
                     }
+                }
+            }
+            From::Pulled { waiter } => {
+                if is_through {
+                    coalescer.detach_pull(*waiter, self.key, desk.slab);
+                    return Flowed::Closed;
+                }
+                match coalescer.next_pull_frame(*waiter, self.key, desk.slab) {
+                    PullStep::Frame { index, frame } => {
+                        if index < self.at {
+                            return Flowed::Again;
+                        }
+                        sink.frame(stream, frame.ts, held_len(frame), frame.inflated_size);
+                        self.last_ts = frame.ts;
+                        self.at = index.saturating_add(1);
+                        if is_meta {
+                            return Flowed::Again;
+                        }
+                        let mut is_shared = true;
+                        if let Some(piece) = &frame.payload {
+                            is_shared = share(&mut self.left, piece, desk.slab);
+                        }
+                        'pieces: for piece in frame.rest.iter() {
+                            is_shared = is_shared && share(&mut self.left, piece, desk.slab);
+                        }
+                        if is_shared { Flowed::Again } else { Flowed::Lost(Reset::Cut) }
+                    }
+                    PullStep::Pending => Flowed::Blocked,
+                    PullStep::End(State::Complete { end_ts }) => {
+                        Flowed::Whole { end_ts: end_after(self.last_ts, end_ts) }
+                    }
+                    PullStep::End(State::Incomplete(Cut::Declared)) => {
+                        if sink.has_group_end() { Flowed::Closed } else { Flowed::Lost(Reset::Cut) }
+                    }
+                    PullStep::End(State::Incomplete(Cut::Truncated)) => {
+                        if track.is_some_and(|track| track.frames(self.key).is_some_and(|(first, _)| first <= self.at)) {
+                            let pulled = std::mem::replace(&mut self.from, From::Live(Cursor::new(self.key, self.at)));
+                            pulled.release(coalescer, self.key, desk.slab);
+                            return Flowed::Again;
+                        }
+                        Flowed::Short
+                    }
+                    PullStep::Skipped => Flowed::Lost(Reset::Skipped),
+                    PullStep::Evicted { .. } => Flowed::Lost(Reset::Cut),
                 }
             }
             From::Live(cursor) => {
@@ -309,6 +358,7 @@ enum Got {
     /// It is known where its past begins.
     Begun { start: u64 },
     Group(Group),
+    Pulled { key: u64, prev: id::Prev, first_frame: u64, waiter: u64 },
     Live { id: id::Id, frame: u64 },
     /// The publisher used none of these keys.
     Skipped { prev: Option<id::Prev>, start: u64, end: u64 },
@@ -470,7 +520,15 @@ impl Part {
     }
 
     /// The live edge is known, so all below it is the past's.
-    fn join(&mut self, latest: Option<u64>, line: &Line, coalescer: &mut Coalescer, desk: &mut Desk<'_>) {
+    fn join(
+        &mut self,
+        latest: Option<u64>,
+        line: &Line,
+        coalescer: &mut Coalescer,
+        desk: &mut Desk<'_>,
+        flows: &mut Vec<Flow>,
+        flow_waiter: Option<u64>,
+    ) {
         self.has_joined = true;
         let end = latest.unwrap_or(0).min(self.high);
         if let Anchor::None = self.range.start {
@@ -490,6 +548,7 @@ impl Part {
             (start, _) => start,
         };
         if self.low < end {
+            rescue_flows(flows, self.waiter, flow_waiter, coalescer);
             if let Some(before) = self.past.replace(look_back(&self.range, self.waiter, start, end)) {
                 before.close(coalescer, desk);
             }
@@ -510,18 +569,32 @@ impl Part {
     }
 
     /// What it has next, and whether that is from its past.
-    fn step(&mut self, line: Option<&Line>, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> (Got, bool) {
+    fn step(
+        &mut self,
+        line: Option<&Line>,
+        coalescer: &mut Coalescer,
+        desk: &mut Desk<'_>,
+        flows: &mut Vec<Flow>,
+        flow_waiter: Option<u64>,
+    ) -> (Got, bool) {
         let is_past_first = self.range.order == Order::Ascending && self.past.is_some();
         if !is_past_first {
-            match self.step_live(line, coalescer, desk) {
+            match self.step_live(line, coalescer, desk, flows, flow_waiter) {
                 Got::Idle => {}
                 got => return (got, false),
             }
         }
-        (self.step_past(line, coalescer, desk), true)
+        (self.step_past(line, coalescer, desk, flows, flow_waiter), true)
     }
 
-    fn step_live(&mut self, line: Option<&Line>, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Got {
+    fn step_live(
+        &mut self,
+        line: Option<&Line>,
+        coalescer: &mut Coalescer,
+        desk: &mut Desk<'_>,
+        flows: &mut Vec<Flow>,
+        flow_waiter: Option<u64>,
+    ) -> Got {
         let (Some(line), Some(live)) = (line, &mut self.live) else { return Got::Idle };
         match largest(line) {
             Edge::Unknown => {}
@@ -531,17 +604,18 @@ impl Part {
         let latest = line.live_key();
         let item = live.poll(line, coalescer, desk);
         if let (Some(latest), false) = (latest, self.has_joined) {
-            self.join(latest, line, coalescer, desk);
+            self.join(latest, line, coalescer, desk, flows, flow_waiter);
         }
         match item {
             Item::Group(group) => Got::Group(group),
-            Item::Live { id, frame } => Got::Live { id, frame },
-            Item::Skipped(id) => {
-                let key = id.key();
-                Got::Skipped { prev: Some(id.prev()), start: key, end: key.saturating_add(1) }
+            Item::Pulled { key, prev, frame } => {
+                Got::Pulled { key, prev: cached(prev), first_frame: frame, waiter: self.waiter.saturating_add(1) }
             }
-            Item::Dropped { start, end } => Got::Dropped { start, end },
+            Item::Live { id, frame } => Got::Live { id, frame },
+            Item::Drop { start, end, permanent: true, prev } => Got::Skipped { prev, start, end },
+            Item::Drop { start, end, permanent: false, prev: _ } => Got::Dropped { start, end },
             Item::End => {
+                rescue_flows(flows, self.waiter.saturating_add(1), flow_waiter, coalescer);
                 if let Some(live) = self.live.take() {
                     live.close(coalescer, desk);
                 }
@@ -553,7 +627,14 @@ impl Part {
         }
     }
 
-    fn step_past(&mut self, line: Option<&Line>, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Got {
+    fn step_past(
+        &mut self,
+        line: Option<&Line>,
+        coalescer: &mut Coalescer,
+        desk: &mut Desk<'_>,
+        flows: &mut Vec<Flow>,
+        flow_waiter: Option<u64>,
+    ) -> Got {
         let Some(past) = &mut self.past else { return Got::Idle };
         match past.poll(line.and_then(edge), coalescer, desk) {
             past::Step::Span { start, end } => {
@@ -563,12 +644,16 @@ impl Part {
                 if start < end || self.has_joined { Got::Begun { start } } else { Got::Again }
             }
             past::Step::Group(group) => Got::Group(group),
-            past::Step::Skipped { start, end } => Got::Skipped { prev: None, start, end },
-            past::Step::Dropped { start, end } => Got::Dropped { start, end },
+            past::Step::Stream { key, prev, first_frame } => {
+                Got::Pulled { key, prev: cached(prev), first_frame, waiter: self.waiter }
+            }
+            past::Step::Drop { start, end, permanent: true } => Got::Skipped { prev: None, start, end },
+            past::Step::Drop { start, end, permanent: false } => Got::Dropped { start, end },
             past::Step::Refused { start, end } => Got::Dropped { start, end },
             past::Step::Waiting => Got::Idle,
             past::Step::Again => Got::Again,
             past::Step::Done => {
+                rescue_flows(flows, self.waiter, flow_waiter, coalescer);
                 if let Some(past) = self.past.take() {
                     past.close(coalescer, desk);
                 }
@@ -576,6 +661,7 @@ impl Part {
                     match self.back {
                         Some(span::Start::Key(end)) if end >= self.high => {}
                         _ => {
+                            rescue_flows(flows, self.waiter.saturating_add(1), flow_waiter, coalescer);
                             if let Some(before) = self.live.replace(follow(&self.range, self.waiter, self.high)) {
                                 before.close(coalescer, desk);
                             }
@@ -717,6 +803,18 @@ fn is_old(track: &LiveTrack, end: u64, max_age: Duration, now: Instant) -> bool 
     track.key_from(end).and_then(|key| track.arrived_at(key)).is_some_and(|came| came.saturating_add(max_age) <= now)
 }
 
+/// Transfers any active `From::Pulled` flows owned by `leaving_waiter` onto `flow_waiter` before that reader closes.
+fn rescue_flows(flows: &mut Vec<Flow>, leaving_waiter: u64, flow_waiter: Option<u64>, coalescer: &mut Coalescer) {
+    let Some(shared) = flow_waiter else { return };
+    for flow in flows.iter_mut() {
+        if let From::Pulled { waiter } = &mut flow.from {
+            if *waiter == leaving_waiter && coalescer.rebind_pull(*waiter, shared, flow.key) {
+                *waiter = shared;
+            }
+        }
+    }
+}
+
 /// A subscription that is served. It has to be [closed](Serving::close).
 pub struct Serving {
     ranges: Ranges,
@@ -729,6 +827,8 @@ pub struct Serving {
     /// The subscriber edits no more.
     is_final: bool,
     is_revoked: bool,
+    /// Dedicated waiter ID that takes over pull cursors when their originating range closes while another range retains the flow.
+    flow_waiter: Option<u64>,
 }
 
 impl Serving {
@@ -743,6 +843,7 @@ impl Serving {
             end: None,
             is_final: false,
             is_revoked: false,
+            flow_waiter: None,
         }
     }
 
@@ -756,6 +857,10 @@ impl Serving {
         sink: &mut S,
     ) -> Result<(), Refused> {
         self.ranges.edit(&edit)?;
+        if self.flow_waiter.is_none() {
+            self.flow_waiter = Some(*waiter);
+            *waiter = waiter.saturating_add(1);
+        }
         let mut at = 0;
         'parts: for _ in 0..self.parts.len() {
             let Some(part) = self.parts.get_mut(at) else { break };
@@ -766,7 +871,12 @@ impl Serving {
                     }
                     at += 1;
                 }
-                None => self.parts.remove(at).close(coalescer, desk),
+                None => {
+                    let removed = self.parts.remove(at);
+                    rescue_flows(&mut self.flows, removed.waiter, self.flow_waiter, coalescer);
+                    rescue_flows(&mut self.flows, removed.waiter.saturating_add(1), self.flow_waiter, coalescer);
+                    removed.close(coalescer, desk);
+                }
             }
         }
         let first = self.ranges.next().saturating_sub(u64::try_from(edit.add.len()).unwrap_or(u64::MAX));
@@ -776,7 +886,7 @@ impl Serving {
                 *waiter = waiter.saturating_add(2);
             }
         }
-        self.retire(desk, sink);
+        self.retire(coalescer, desk, sink);
         let parts = &self.parts;
         'flows: for flow in self.flows.iter_mut() {
             let priority = priority(parts, flow.key).unwrap_or(flow.priority);
@@ -791,7 +901,7 @@ impl Serving {
     }
 
     /// Ends the groups on their way that no range wants any more, and lets none wait for a range that is gone.
-    fn retire<S: Sink>(&mut self, desk: &mut Desk<'_>, sink: &mut S) {
+    fn retire<S: Sink>(&mut self, coalescer: &mut Coalescer, desk: &mut Desk<'_>, sink: &mut S) {
         let mut at = 0;
         'flows: for _ in 0..self.flows.len() {
             let Some(flow) = self.flows.get_mut(at) else { break };
@@ -807,7 +917,7 @@ impl Serving {
             if let Some(stream) = flow.stream {
                 sink.reset(stream, Reset::Cut);
             }
-            flow.release(desk.slab);
+            flow.release(coalescer, desk.slab);
             sink.say(Response::Drop { start: key, end: key.saturating_add(1) });
         }
         self.free(sink);
@@ -889,11 +999,17 @@ impl Serving {
     }
 
     /// The subscriber wants no more of this stream.
-    pub fn stopped(&mut self, stream: u64, slab: &mut StreamSlab) {
+    pub fn stopped(&mut self, stream: u64, coalescer: &mut Coalescer, slab: &mut StreamSlab) {
         'flows: for at in 0..self.flows.len() {
             if self.flows[at].stream == Some(stream) {
                 let flow = self.flows.remove(at);
-                flow.release(slab);
+                let key = flow.key;
+                flow.release(coalescer, slab);
+                for part in self.parts.iter_mut() {
+                    if let Some(live) = &mut part.live {
+                        live.finish_live(key);
+                    }
+                }
                 return;
             }
         }
@@ -918,7 +1034,7 @@ impl Serving {
             let Some(flow) = self.flows.get_mut(at) else { break };
             let (_, stop) = window(&self.parts, flow.key);
             let max_delay = patience(&self.parts, flow.key);
-            match flow.step(track, stop, max_delay, self.is_meta, desk, sink) {
+            match flow.step(track, stop, max_delay, self.is_meta, coalescer, desk, sink) {
                 Flowed::Blocked => at += 1,
                 Flowed::Again => {
                     is_busy = true;
@@ -927,7 +1043,7 @@ impl Serving {
                 over => {
                     is_busy = true;
                     let flow = self.flows.remove(at);
-                    self.over(flow, over, max_delay, closes, desk, sink);
+                    self.over(flow, over, max_delay, closes, coalescer, desk, sink);
                 }
             }
         }
@@ -936,13 +1052,13 @@ impl Serving {
                 break;
             }
             let Some(part) = self.parts.get_mut(at) else { break };
-            let (got, is_past) = part.step(line, coalescer, desk);
+            let (got, is_past) = part.step(line, coalescer, desk, &mut self.flows, self.flow_waiter);
             match got {
                 Got::Idle => {}
                 Got::Failed => return Did::Failed,
                 got => {
                     is_busy = true;
-                    self.take(at, got, is_past, line, desk, sink);
+                    self.take(at, got, is_past, line, coalescer, desk, sink);
                 }
             }
         }
@@ -988,7 +1104,16 @@ impl Serving {
         self.name(start.max(from), key, Reset::Skipped, None, sink);
     }
 
-    fn over<S: Sink>(&mut self, flow: Flow, how: Flowed, max_age: Option<Duration>, closes: &Closes, desk: &mut Desk<'_>, sink: &mut S) {
+    fn over<S: Sink>(
+        &mut self,
+        flow: Flow,
+        how: Flowed,
+        max_age: Option<Duration>,
+        closes: &Closes,
+        coalescer: &mut Coalescer,
+        desk: &mut Desk<'_>,
+        sink: &mut S,
+    ) {
         let (key, after) = (flow.key, flow.after);
         let mut end = key.saturating_add(1);
         let how = match how {
@@ -1016,7 +1141,12 @@ impl Serving {
                 Flowed::Closed | Flowed::Short | Flowed::Again | Flowed::Blocked => sink.finish(stream, None),
             }
         }
-        flow.release(desk.slab);
+        flow.release(coalescer, desk.slab);
+        for part in self.parts.iter_mut() {
+            if let Some(live) = &mut part.live {
+                live.finish_live(key);
+            }
+        }
         if let Some(after) = after {
             self.name(end, after, Reset::Skipped, None, sink);
         }
@@ -1040,10 +1170,20 @@ impl Serving {
 
     // ---- What it gets
 
-    fn take<S: Sink>(&mut self, at: usize, got: Got, is_past: bool, line: Option<&Line>, desk: &mut Desk<'_>, sink: &mut S) {
+    fn take<S: Sink>(
+        &mut self,
+        at: usize,
+        got: Got,
+        is_past: bool,
+        line: Option<&Line>,
+        coalescer: &mut Coalescer,
+        desk: &mut Desk<'_>,
+        sink: &mut S,
+    ) {
         let found = match &got {
             Got::Begun { start } => Some(*start),
             Got::Group(group) => Some(group.key()),
+            Got::Pulled { key, .. } => Some(*key),
             Got::Live { id, .. } => Some(id.key()),
             Got::Skipped { start, .. } | Got::Dropped { start, .. } => Some(*start),
             Got::Again | Got::Idle | Got::Failed => None,
@@ -1067,8 +1207,16 @@ impl Serving {
             }
         }
         let Some(part) = self.parts.get(at) else {
-            if let Got::Group(group) = got {
-                group.release(desk.slab);
+            match got {
+                Got::Group(group) => group.release(desk.slab),
+                Got::Pulled { key, prev: _, first_frame: _, waiter } => coalescer.detach_pull(waiter, key, desk.slab),
+                Got::Begun { start: _ }
+                | Got::Live { id: _, frame: _ }
+                | Got::Skipped { prev: _, start: _, end: _ }
+                | Got::Dropped { start: _, end: _ }
+                | Got::Again
+                | Got::Idle
+                | Got::Failed => {}
             }
             return;
         };
@@ -1086,6 +1234,22 @@ impl Serving {
                         goes_on = Some(key);
                     }
                     self.flow(key, From::Held(group), if is_cut { Some(number) } else { None });
+                }
+            }
+            Got::Pulled { key, prev, first_frame, waiter } => {
+                if key < from || key >= high || self.told.has(key) {
+                    coalescer.detach_pull(waiter, key, desk.slab);
+                } else {
+                    self.pass(from, prev, key, sink);
+                    let (want_first, _) = window(&self.parts, key);
+                    if first_frame > want_first {
+                        coalescer.detach_pull(waiter, key, desk.slab);
+                        self.name(key, key.saturating_add(1), Reset::Cut, None, sink);
+                    } else if self.told.take(key) {
+                        self.flow(key, From::Pulled { waiter }, None);
+                    } else {
+                        coalescer.detach_pull(waiter, key, desk.slab);
+                    }
                 }
             }
             Got::Live { id, frame } => {
@@ -1225,15 +1389,18 @@ impl Serving {
 
     /// Lets go of all.
     pub fn close(self, coalescer: &mut Coalescer, desk: &mut Desk<'_>) {
-        let Serving { ranges: _, parts, flows, is_meta: _, told: _, end: _, is_final: _, is_revoked: _ } = self;
+        let Serving { ranges: _, parts, flows, is_meta: _, told: _, end: _, is_final: _, is_revoked: _, flow_waiter } = self;
         let (mut parts, mut flows) = (parts, flows);
         'parts: while let Some(part) = parts.pop() {
             part.close(coalescer, desk);
         }
         parts.destroy_empty();
         'flows: while let Some(flow) = flows.pop() {
-            flow.release(desk.slab);
+            flow.release(coalescer, desk.slab);
         }
         flows.destroy_empty();
+        if let Some(waiter) = flow_waiter {
+            coalescer.leave(waiter, desk.slab);
+        }
     }
 }

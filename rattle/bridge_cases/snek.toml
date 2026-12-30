@@ -23,6 +23,7 @@ exports = [
     "bridge_cases::world::impl-World::close",
     "bridge_cases::world::impl-World::new",
     "bridge_cases::world::impl-World::take",
+    "bridge_cases::world::impl-World::with_window",
 ]
 
 # What Rattle's interpreter runs, for the tests to compare.

@@ -140,7 +140,7 @@ fn a_short_answer_is_no_proof() {
 	for _ in 0..4 {
 		for (fetch, span) in fetches(&mut net) {
 			asked.push(span.from);
-			net.take(0, Op::Resolve { fetch, start: Some(0), end: Some(3) });
+			net.take(0, Op::Resolve { fetch, start: Some(0), end: Some(3), largest: None });
 			net.take(0, Op::Skipped { fetch, start: 0, end: 3 });
 			net.take(0, Op::FinishFetch { fetch, is_failed: false });
 		}
@@ -183,7 +183,7 @@ fn a_new_viewer_hears_that_the_latest_group_is_gone() {
 	// They share it.
 	assert_eq!(fetches(&mut net), []);
 	let fetch = asked[0].0;
-	net.take(0, Op::Resolve { fetch, start: Some(3), end: Some(4) });
+	net.take(0, Op::Resolve { fetch, start: Some(3), end: Some(4), largest: Some(3) });
 	let state = State::Incomplete(Cut::Truncated);
 	net.take(0, Op::Bring { fetch, key: 3, prev: Prev::Group(2), state, frames: 2, len: 40 });
 	net.take(0, Op::FinishFetch { fetch, is_failed: false });
@@ -244,24 +244,31 @@ fn a_long_past_is_served_from_its_end() {
 
 /// Answers what a relay asks for of a track that has this many groups by now, each with one frame. Those with an even key may be gone.
 fn answer(net: &mut Net, count: u64, has_even: bool) -> usize {
-	let asked = fetches(net);
-	for (fetch, span) in &asked {
-		let fetch = *fetch;
+	let mut asked = Vec::new();
+	while let Reply::Fetch(Some((it, _))) = net.take(0, Op::Fetch) {
+		if let Fetch::Open { fetch, span, is_probe, .. } = it {
+			asked.push((fetch, span, is_probe));
+		}
+	}
+	let largest = count.checked_sub(1);
+	for &(fetch, span, is_probe) in &asked {
 		let Start::Key(from) = span.from else { unreachable!() };
 		let to = if let End::Before(to) = span.end { to.min(count) } else { count };
-		net.take(0, Op::Resolve { fetch, start: Some(from), end: Some(to) });
-		let mut keys = Vec::from_iter(from..to);
-		if span.order == Order::Descending {
-			keys.reverse();
-		}
-		for key in keys {
-			if key % 2 == 0 && !has_even {
-				net.take(0, Op::Gone { fetch, start: key, end: key + 1 });
-				continue;
+		net.take(0, Op::Resolve { fetch, start: Some(from), end: Some(to), largest });
+		if !is_probe {
+			let mut keys = Vec::from_iter(from..to);
+			if span.order == Order::Descending {
+				keys.reverse();
 			}
-			let prev = key.checked_sub(1).map_or(Prev::First, Prev::Group);
-			let state = State::Complete { end_ts: None };
-			net.take(0, Op::Bring { fetch, key, prev, state, frames: 1, len: 40 });
+			for key in keys {
+				if key % 2 == 0 && !has_even {
+					net.take(0, Op::Gone { fetch, start: key, end: key + 1 });
+					continue;
+				}
+				let prev = key.checked_sub(1).map_or(Prev::First, Prev::Group);
+				let state = State::Complete { end_ts: None };
+				net.take(0, Op::Bring { fetch, key, prev, state, frames: 1, len: 40 });
+			}
 		}
 		net.take(0, Op::FinishFetch { fetch, is_failed: false });
 	}
@@ -288,11 +295,16 @@ fn fetched_from() -> (Net, u64) {
 }
 
 /// Has a peer fetch this, from a track that has so many groups by now, and answers each fetch of the relay's until it is done.
-fn ask(net: &mut Net, peer: u64, span: Span, count: u64, has_even: bool) -> Answered {
+fn ask(net: &mut Net, peer: u64, span: Span, count: u64, has_even: bool, is_ordered: bool) -> Answered {
 	let sub = 100;
-	net.take(0, Op::ServeFetch { sub, peer, span, priority: 0 });
+	let op = if is_ordered {
+		Op::ServeFetchOrdered { sub, peer, span, priority: 0 }
+	} else {
+		Op::ServeFetch { sub, peer, span, priority: 0 }
+	};
+	net.take(0, op);
 	let mut got = Answered::default();
-	for _ in 0..count {
+	for _ in 0..count + 4 {
 		loop {
 			match net.take(0, Op::Next { sub }) {
 				Reply::Sent(Sent::Group { key, .. }) => got.keys.push(key),
@@ -318,33 +330,41 @@ fn ask(net: &mut Net, peer: u64, span: Span, count: u64, has_even: bool) -> Answ
 /// at once, so a peer's fetch can't ask for all at first. It goes on all the same, even if nobody has what is missing.
 #[test]
 fn a_past_full_of_holes_is_served() {
-	for (order, has_even) in [
-		(Order::Ascending, true),
-		(Order::Descending, true),
-		(Order::Ascending, false),
-		(Order::Descending, false),
-	] {
-		let count = 40;
-		let (mut net, peer) = fetched_from();
-		for key in (1..count).step_by(2) {
-			let span = Span { from: Start::Key(key), end: End::Before(key + 1), order };
-			assert_eq!(ask(&mut net, peer, span, count, has_even).keys, [key]);
-		}
-		assert_eq!(net.cached(0).len() as u64, count / 2);
-		let mut keys = Vec::from_iter((0..count).filter(|key| has_even || key % 2 == 1));
-		if order == Order::Descending {
-			keys.reverse();
-		}
-		let span = Span { from: Start::Key(0), end: End::Before(1000), order };
-		let got = ask(&mut net, peer, span, count, has_even);
-		assert_eq!(got.keys, keys);
-		assert_eq!(got.end, Some(count));
-		if !has_even {
-			for key in (0..count).step_by(2) {
-				assert!(got.gone.iter().any(|it| it.0 <= key && key < it.1), "{key} of {:?}", got.gone);
+	for is_ordered in [true, false] {
+		for (order, has_even) in [
+			(Order::Ascending, true),
+			(Order::Descending, true),
+			(Order::Ascending, false),
+			(Order::Descending, false),
+		] {
+			let count = 40;
+			let (mut net, peer) = fetched_from();
+			for key in (1..count).step_by(2) {
+				let span = Span { from: Start::Key(key), end: End::Before(key + 1), order };
+				assert_eq!(ask(&mut net, peer, span, count, has_even, is_ordered).keys, [key]);
 			}
+			assert_eq!(net.cached(0).len() as u64, count / 2);
+			let mut keys = Vec::from_iter((0..count).filter(|key| has_even || key % 2 == 1));
+			if order == Order::Descending {
+				keys.reverse();
+			}
+			let span = Span { from: Start::Key(0), end: End::Before(1000), order };
+			let mut got = ask(&mut net, peer, span, count, has_even, is_ordered);
+			if is_ordered {
+				assert_eq!(got.keys, keys);
+			} else {
+				got.keys.sort();
+				keys.sort();
+				assert_eq!(got.keys, keys);
+			}
+			assert_eq!(got.end, Some(count));
+			if !has_even {
+				for key in (0..count).step_by(2) {
+					assert!(got.gone.iter().any(|it| it.0 <= key && key < it.1), "{key} of {:?}", got.gone);
+				}
+			}
+			net.close();
 		}
-		net.close();
 	}
 }
 
@@ -353,19 +373,33 @@ fn a_past_full_of_holes_is_served() {
 #[test]
 fn a_long_past_ends_where_the_track_does() {
 	let count = if cfg!(miri) { 12 } else { 300 };
-	for order in [Order::Ascending, Order::Descending] {
-		for end in [End::Before(1000), End::Latest] {
-			let (mut net, peer) = fetched_from();
-			let mut keys = Vec::from_iter(0..count);
-			if order == Order::Descending {
-				keys.reverse();
+	for is_ordered in [true, false] {
+		for order in [Order::Ascending, Order::Descending] {
+			for end in [End::Before(1000), End::Latest] {
+				let (mut net, peer) = fetched_from();
+				let mut keys = Vec::from_iter(0..count);
+				if order == Order::Descending {
+					keys.reverse();
+				}
+				let span = Span { from: Start::Key(0), end: End::Before(count), order };
+				let mut warm = ask(&mut net, peer, span, count, true, is_ordered);
+				if !is_ordered {
+					warm.keys.sort();
+					let mut sorted = keys.clone();
+					sorted.sort();
+					assert_eq!(warm.keys, sorted);
+				} else {
+					assert_eq!(warm.keys, keys);
+				}
+				assert_eq!(net.cached(0).len() as u64, count);
+				let mut got = ask(&mut net, peer, Span { end, ..span }, count, true, is_ordered);
+				if !is_ordered {
+					got.keys.sort();
+					keys.sort();
+				}
+				assert_eq!((got.keys, got.gone, got.end), (keys, vec![], Some(count)), "{end:?}");
+				net.close();
 			}
-			let span = Span { from: Start::Key(0), end: End::Before(count), order };
-			assert_eq!(ask(&mut net, peer, span, count, true).keys, keys);
-			assert_eq!(net.cached(0).len() as u64, count);
-			let got = ask(&mut net, peer, Span { end, ..span }, count, true);
-			assert_eq!((got.keys, got.gone, got.end), (keys, vec![], Some(count)), "{end:?}");
-			net.close();
 		}
 	}
 }
@@ -387,45 +421,60 @@ impl Upstream {
 		}
 	}
 
-	fn answer(&self, net: &mut Net, fetch: u64, span: Span) {
+	fn answer(&self, net: &mut Net, fetch: u64, span: Span, is_probe: bool) {
 		let Start::Key(from) = span.from else { unreachable!() };
 		let to = self.end(span.end);
-		net.take(0, Op::Resolve { fetch, start: Some(from), end: Some(to) });
-		let mut found = Vec::new();
-		for (at, (key, state)) in self.groups.iter().enumerate() {
-			if (from..to).contains(key) {
-				let prev = at.checked_sub(1).map_or(Prev::First, |at| Prev::Group(self.groups[at].0));
-				found.push(match self.gone.contains(key) {
-					true => Op::Gone { fetch, start: *key, end: key + 1 },
-					false => Op::Bring { fetch, key: *key, prev, state: *state, frames: 1, len: 40 },
-				});
+		let largest = self.groups.last().map(|it| it.0);
+		net.take(0, Op::Resolve { fetch, start: Some(from), end: Some(to), largest });
+		if !is_probe {
+			let mut found = Vec::new();
+			for (at, (key, state)) in self.groups.iter().enumerate() {
+				if (from..to).contains(key) {
+					let prev = at.checked_sub(1).map_or(Prev::First, |at| Prev::Group(self.groups[at].0));
+					found.push(match self.gone.contains(key) {
+						true => Op::Gone { fetch, start: *key, end: key + 1 },
+						false => Op::Bring { fetch, key: *key, prev, state: *state, frames: 1, len: 40 },
+					});
+				}
 			}
-		}
-		if span.order == Order::Descending {
-			found.reverse();
-		}
-		for op in found {
-			net.take(0, op);
+			if span.order == Order::Descending {
+				found.reverse();
+			}
+			for op in found {
+				net.take(0, op);
+			}
 		}
 		net.take(0, Op::FinishFetch { fetch, is_failed: false });
 	}
 }
 
 /// Serves all of these at once. Upstream answers in any order.
-fn ask_all(net: &mut Net, peer: u64, spans: &[Span], upstream: &Upstream, random: &mut impl FnMut(u64) -> u64) -> Vec<Answered> {
+fn ask_all(
+	net: &mut Net,
+	peer: u64,
+	spans: &[Span],
+	upstream: &Upstream,
+	is_ordered: bool,
+	random: &mut impl FnMut(u64) -> u64,
+) -> Vec<Answered> {
 	for (sub, span) in spans.iter().enumerate() {
-		net.take(0, Op::ServeFetch { sub: sub as u64, peer, span: *span, priority: 0 });
+		let op = if is_ordered {
+			Op::ServeFetchOrdered { sub: sub as u64, peer, span: *span, priority: 0 }
+		} else {
+			Op::ServeFetch { sub: sub as u64, peer, span: *span, priority: 0 }
+		};
+		net.take(0, op);
 	}
 	let mut got = Vec::from_iter(spans.iter().map(|_| Answered::default()));
 	let mut left = Vec::from_iter(0..spans.len());
 	let mut open = Vec::new();
 	// Taking what it asks for hands out the answers, too.
-	let asked = |net: &mut Net, open: &mut Vec<(u64, Span)>| {
+	let asked = |net: &mut Net, open: &mut Vec<(u64, Span, bool)>| {
 		while let Reply::Fetch(Some((it, _))) = net.take(0, Op::Fetch) {
 			match it {
-				Fetch::Open { fetch, span, .. } => open.push((fetch, span)),
+				Fetch::Open { fetch, span, is_probe, .. } => open.push((fetch, span, is_probe)),
 				Fetch::Cancel { fetch } => open.retain(|it| it.0 != fetch),
-				Fetch::Update { .. } => {}
+				Fetch::Update { .. } | Fetch::Pause { .. } => {}
 			}
 		}
 	};
@@ -454,19 +503,20 @@ fn ask_all(net: &mut Net, peer: u64, spans: &[Span], upstream: &Upstream, random
 			return got;
 		}
 		assert!(!open.is_empty(), "{left:?} wait for nothing");
-		let (fetch, span) = open.swap_remove(random(open.len() as u64) as usize);
-		upstream.answer(net, fetch, span);
+		let (fetch, span, is_probe) = open.swap_remove(random(open.len() as u64) as usize);
+		upstream.answer(net, fetch, span, is_probe);
 	}
 	panic!("{left:?} never end");
 }
 
 /// Whatever the cache has of a track that nobody reads live, and whatever upstream lost since, each fetch of a peer ends, where it
-/// should, with each group once and in order, or with word that it is gone.
+/// should, with each group once (and strictly in order for `ServeFetchOrdered`), or with word that it is gone.
 #[test]
 fn any_past_is_served() {
 	let seeds: u64 = std::env::var("SEEDS").map_or(if cfg!(miri) { 2 } else { 3000 }, |it| it.parse().unwrap());
 	let one = std::env::var("SEED").ok().map(|it| it.parse().unwrap());
 	for seed in one.map_or(0..seeds, |it| it..it + 1) {
+		let is_ordered = seed % 2 == 0;
 		let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
 		let mut random = move |below: u64| {
 			state ^= state << 13;
@@ -495,7 +545,7 @@ fn any_past_is_served() {
 			if random(4) < share {
 				let key = upstream.groups[at as usize].0;
 				let span = Span { from: Start::Key(key), end: End::Before(key + 1), order: order(&mut random) };
-				ask_all(&mut net, peer, &[span], &upstream, &mut random);
+				ask_all(&mut net, peer, &[span], &upstream, is_ordered, &mut random);
 			}
 		}
 		let lost = random(4);
@@ -514,10 +564,10 @@ fn any_past_is_served() {
 			},
 			order: order(&mut random),
 		}));
-		let what = || format!("SEED={seed} {spans:?} of {:?} without {:?}, cached {cached:?}", upstream.groups, upstream.gone);
-		let run = std::panic::AssertUnwindSafe(|| ask_all(&mut net, peer, &spans, &upstream, &mut random));
+		let what = || format!("SEED={seed} ordered={is_ordered} {spans:?} of {:?} without {:?}, cached {cached:?}", upstream.groups, upstream.gone);
+		let run = std::panic::AssertUnwindSafe(|| ask_all(&mut net, peer, &spans, &upstream, is_ordered, &mut random));
 		let Ok(got) = std::panic::catch_unwind(run) else { panic!("{}", what()) };
-		for (span, got) in spans.iter().zip(&got) {
+		for (span, mut got) in spans.iter().zip(got) {
 			let Start::Key(from) = span.from else { unreachable!() };
 			let to = upstream.end(span.end);
 			let mut wanted = Vec::from_iter(upstream.groups.iter().map(|it| it.0).filter(|key| (from..to).contains(key)));
@@ -530,7 +580,13 @@ fn any_past_is_served() {
 				assert!(got.keys.contains(key) || !is_held(*key), "{key} of {got:?}: {}", what());
 			}
 			wanted.retain(|key| got.keys.contains(key));
-			assert_eq!(got.keys, wanted, "{}", what());
+			if is_ordered {
+				assert_eq!(got.keys, wanted, "{}", what());
+			} else {
+				got.keys.sort();
+				wanted.sort();
+				assert_eq!(got.keys, wanted, "{}", what());
+			}
 		}
 		net.close();
 	}

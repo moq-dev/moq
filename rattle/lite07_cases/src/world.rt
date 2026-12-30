@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use fetch_coalesce::coalesce::Coalescer;
 use fetch_coalesce::handler::{Answer as FetchAnswer, FetchHandler};
+use fetch_coalesce::inflight::Pause;
 use fetch_coalesce::span::{Order, Span};
 use group_cache::group::{Cut, Frame as HeldFrame, Group as HeldGroup, Prev as HeldPrev, State};
 use group_cache::shard::Shard;
@@ -432,7 +433,7 @@ impl Hosted {
         let mut actions = bridge.close(routes, None, &mut desk);
         actions.clear();
         fetches.close(desk.slab);
-        let mut settled = coalescer.close();
+        let mut settled = coalescer.close(desk.slab);
         'settled: while let Some(it) = settled.pop() {
             it.redeem();
         }
@@ -1049,7 +1050,7 @@ impl Parts {
             Event::Stopped { stream, group } => {
                 'tracks: for hosted in self.tracks.iter_mut() {
                     if let Some(at) = position(&hosted.readers.served, conn, stream) {
-                        hosted.readers.served[at].serving.stopped(group, &mut self.core.slab);
+                        hosted.readers.served[at].serving.stopped(group, &mut hosted.coalescer, &mut self.core.slab);
                     }
                 }
             }
@@ -2636,6 +2637,8 @@ impl FetchHandler for StubFetch {
         self.pending = None;
     }
 
+    fn pause(&mut self, _fetch: u64, _pause: Pause) {}
+
     fn next(&mut self, slab: &mut StreamSlab) -> Option<(u64, FetchAnswer)> {
         let (fetch, step) = self.pending?;
         match step {
@@ -2834,7 +2837,7 @@ pub fn serve_live_end_check(is_local: bool, is_closed: bool, is_late: bool, has_
         let mut actions = bridge.close(&mut routes, None, &mut desk);
         actions.clear();
     }
-    let mut settled = coalescer.close();
+    let mut settled = coalescer.close(&mut slab);
     'settled: while let Some(it) = settled.pop() {
         it.redeem();
     }

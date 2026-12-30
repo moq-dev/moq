@@ -127,7 +127,7 @@ impl Net {
 	pub fn answer(&self, span: Span) -> Vec<u64> {
 		let last = self.publisher.groups.last().copied();
 		let from = match span.from {
-			Start::Key(key) => key,
+			Start::Key(key) | Start::Position { key, .. } => key,
 			Start::Time(t) => self.at(t),
 			Start::LiveBack(millis) => self.at(last.unwrap_or(0).saturating_sub(millis)),
 		};
@@ -324,6 +324,7 @@ impl Net {
 					self.break_rule("CanceledTwice");
 				}
 			}
+			Action::Pause { .. } => {}
 		}
 	}
 
@@ -360,6 +361,7 @@ impl Net {
 				fetch: id,
 				start: fetch.keys.front().copied(),
 				end: self.publisher.groups.last().map(|last| limit.min(last + 1)),
+				largest: self.publisher.groups.last().copied(),
 			}
 		} else if let Some(key) = fetch.next() {
 			*self.brought.entry(key).or_default() += 1;

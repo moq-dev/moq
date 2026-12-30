@@ -56,6 +56,7 @@ AtEnd reader = (boundary : ℕ) × (reader.boundary ≡ Some boundary)
 -- It hands over no group.
 abbrev pub IsQuiet : Item → Type 0
 IsQuiet (Item.Group _) = ⊥
+IsQuiet (Item.Pulled _ _ _) = ⊥
 IsQuiet (Item.Live _ _) = ⊥
 IsQuiet _ = ⊤
 

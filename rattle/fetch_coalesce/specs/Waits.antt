@@ -2,7 +2,8 @@
 
 from Rattle.fetch_coalesce.specs.Lanes use Among, Each, HasLane
 from Rattle.fetch_coalesce.types use
-    coalesce-Coalescer as Coalescer, lanes-Lane as Lane, span-End as End, owed-Owed as Owed, owed-Settled as Settled
+    coalesce-Coalescer as Coalescer, lanes-Lane as Lane, span-End as End, span-Start as Start,
+    owed-Owed as Owed, owed-Settled as Settled
 from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, length, ℕ, ℤ, ⊤, ◌+◌, ◌-◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌∷◌
 
 -- How many waits a waiter has, and how many of its waits ended.
@@ -17,6 +18,13 @@ ends waiter (it ∷ rest) = cond (eqb it.waiter waiter) 1 0 + ends waiter rest
 -- How often it will hear from what it asked.
 abbrev pub hears : ℕ → Coalescer → ℕ
 hears waiter it = waits waiter it.waits + ends waiter it.settled
+
+-- The explicit key a start names, if any.
+abbrev pub start_key : Start → Option ℕ
+start_key (Start.Key key) = Some key
+start_key (Start.Position key _) = Some key
+start_key (Start.Time _) = None
+start_key (Start.LiveBack _) = None
 
 -- No group that a span asks for has this key or a higher one.
 abbrev pub limit : End → ℕ

@@ -9,10 +9,30 @@ use kio::clock::Instant;
 pub enum Start {
     /// The first group at or above this key. `Oldest` is `Key(0)`.
     Key(u64),
+    /// The first group at or above `key`, starting at `frame` of `key` (and frame 0 of later groups).
+    Position { key: u64, frame: u64 },
     /// The group whose span holds this time, or else the next one.
     Time(u64),
     /// The group that was live so many milliseconds behind the live edge.
     LiveBack(u64),
+}
+
+impl Start {
+    /// The explicit key this start names, if any.
+    pub fn key(self) -> Option<u64> {
+        match self {
+            Start::Key(key) | Start::Position { key, .. } => Some(key),
+            Start::Time(_) | Start::LiveBack(_) => None,
+        }
+    }
+
+    /// The explicit frame offset on the starting group, if this is a [`Start::Position`].
+    pub fn frame_start(self) -> Option<u64> {
+        match self {
+            Start::Position { frame, .. } => Some(frame),
+            Start::Key(_) | Start::Time(_) | Start::LiveBack(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
@@ -58,6 +78,13 @@ pub struct Span {
     pub end: End,
     /// The groups are the same in any order, so this is only a wish: who shares another's fetch gets that one's.
     pub order: Order,
+}
+
+impl Span {
+    /// Optional frame start offset for mid-group resumption (`Start::Position { key, frame }`).
+    pub fn frame_start(self) -> Option<u64> {
+        self.from.frame_start()
+    }
 }
 
 /// What a live subscription says of the live edge.

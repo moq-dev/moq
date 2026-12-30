@@ -1,35 +1,39 @@
 //! Puts a reader's past and its live groups together.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use fetch_coalesce::Edge;
 use fetch_coalesce::coalesce::Coalescer;
-use fetch_coalesce::handler::Answer;
+use fetch_coalesce::handler::Delivered;
 use fetch_coalesce::owed::Outcome;
 use fetch_coalesce::span::{self, Live, Order, Span};
-use group_cache::group::{Cut, Group, State};
-use live_track::id::Id;
+use group_cache::group::{Cut, Group, Prev as CachedPrev, State};
+use live_track::id::{Id, Prev};
 use live_track::reader::{Next, Reader};
 use live_track::ring;
 use live_track::track::LiveTrack;
 use track_bridge::{Ask, Desk, Line, Status};
 
 use crate::past::{Past, Step};
-use crate::subscription::{Start, Subscription};
+use crate::subscription::{End, Start, Subscription};
 
 /// The most groups that one step passes over.
 const MAX_STEPS: usize = 64;
 
 /// What a reader gets.
 pub enum Item {
-    /// A group from before the reader joined, which it has to release. If it is incomplete, a `Live` of the same key may go on with it.
+    /// A whole group from cache or legacy fetch, which it has to release. If it is incomplete, a `Live` of the same key may go on with it.
     Group(Group),
+    /// An in-flight pulled group streaming frame-by-frame in `Coalescer`, starting at `frame`.
+    /// Read frames with `coalescer.next_pull_frame(waiter, key, slab)`.
+    Pulled { key: u64, prev: CachedPrev, frame: u64 },
     /// A group of the live track, to be read there from this frame on, with a [`Cursor`](live_track::reader::Cursor).
     Live { id: Id, frame: u64 },
-    /// The publisher took this group back, whether the reader had it or not.
-    Skipped(Id),
-    /// The reader won't get these groups, if there are any.
-    Dropped { start: u64, end: u64 },
+    /// No group will be delivered for `[start, end)`.
+    /// - `permanent == true`: proven empty or retracted by the publisher (replaces `Skipped`).
+    /// - `permanent == false`: dropped / expired / evicted / unavailable for this subscription only (replaces `Dropped`).
+    Drop { start: u64, end: u64, permanent: bool, prev: Option<Prev> },
     /// It had all of the range.
     End,
     /// It can't get the rest, and that rest may exist.
@@ -56,15 +60,19 @@ pub struct TrackReader {
     live: Option<Reader>,
     /// Where the live track begins for it: each group below is the past's, and every other is not.
     boundary: Option<u64>,
+    /// The live threshold for `max_delay`: `G` for an open-ended `Start::Position(G, k)` failover subscription,
+    /// otherwise the live edge resolved at join.
+    live_threshold: Option<u64>,
     /// The first key that it doesn't want.
     stop: Option<u64>,
-    /// Until it had all that there is, no delay leaves a group out.
-    is_catching_up: bool,
     is_live_over: bool,
     /// A live group that is only whole elsewhere, if at all.
     headless: Option<Id>,
-    /// Where to go on in a live group.
-    rest: Option<(Id, u64)>,
+    /// Where to go on in live groups after cut/truncated pulls.
+    rest: VecDeque<(Id, u64)>,
+    /// Historical open live groups strictly below `live_threshold` still being drained from `LiveTrack`,
+    /// which keep `ask().max_delay` exempt so `Line::open` never trims them while read.
+    historical_live: Vec<u64>,
     drops: u64,
     over: Option<Over>,
     ghost met: { specs.Meets boundary stop past.limit live },
@@ -83,6 +91,10 @@ fn begin(start: Start, lookback: Option<Duration>) -> Option<span::Start> {
             Some(back) => Some(span::Start::LiveBack(millis(back))),
             None => Some(span::Start::Key(0)),
         },
+        Start::Key(key) => Some(span::Start::Key(key)),
+        Start::Position { group, frame } => {
+            Some(if frame > 0 { span::Start::Position { key: group, frame } } else { span::Start::Key(group) })
+        }
         Start::Time(t) => Some(span::Start::Time(t)),
         Start::Oldest => Some(span::Start::Key(0)),
     }
@@ -117,19 +129,80 @@ impl TrackReader {
             past,
             live: None,
             boundary: None,
+            live_threshold: None,
             stop: None,
-            is_catching_up: matches!(want.start, Start::Time(_) | Start::Oldest),
             is_live_over: false,
             headless: None,
-            rest: None,
+            rest: VecDeque::new(),
+            historical_live: Vec::new(),
             drops: 0,
             over: None,
         }
     }
 
     /// What to have the track bridge know of it.
+    /// Snapshot-bounded pulls and readers currently draining historical live groups strictly below `live_threshold`
+    /// report `max_delay: None` so `Line::open` never trims historical groups out of `LiveTrack`.
     pub fn ask(&self) -> Ask {
-        Ask { priority: self.want.priority, max_delay: self.want.max_delay }
+        let max_delay = if self.want.end.is_snapshot() || !self.historical_live.is_empty() {
+            None
+        } else {
+            self.want.max_delay
+        };
+        Ask { priority: self.want.priority, max_delay }
+    }
+
+    /// Tells the reader that its caller finished or stopped reading a live cursor for `key`,
+    /// allowing `ask().max_delay` to resume normal live trimming once no historical live cursors remain.
+    pub fn finish_live(&mut self, key: u64)
+        ensures { self.new.past.ledger ≡ self.old.past.ledger }
+    {
+        'find: for at in 0..self.historical_live.len() {
+            if self.historical_live[at] == key {
+                self.historical_live.remove(at);
+                return;
+            }
+        }
+    }
+
+    fn push_rest(&mut self, id: Id, frame: u64)
+        ensures { self.new.past.ledger ≡ self.old.past.ledger }
+    {
+        if !self.rest.iter().any(|it| it.0.key() == id.key()) {
+            self.rest.push_back((id, frame));
+        }
+    }
+
+    /// Tells the reader that a pulled stream (`Item::Pulled`) ended with `Incomplete(Cut::Truncated)` at `next_frame`,
+    /// so it can seamlessly continue from `LiveTrack` if the group is still live there.
+    pub fn pull_truncated(&mut self, key: u64, prev: CachedPrev, next_frame: u64, line: &Line)
+        ensures { self.new.past.ledger ≡ self.old.past.ledger }
+    {
+        if self.headless.is_some_and(|id| id.key() == key) {
+            self.headless = None;
+        }
+        let Some(track) = line.track() else { return };
+        let Some((first, _)) = track.frames(key) else { return };
+        let live_prev = match prev {
+            CachedPrev::First => Prev::First,
+            CachedPrev::Group(before) => Prev::Group(before),
+            CachedPrev::Unknown => Prev::Unknown,
+        };
+        if next_frame >= first {
+            if let Some(id) = Id::new(key, live_prev) {
+                self.push_rest(id, next_frame);
+            }
+        }
+    }
+
+    /// The `max_delay` that applies when reading frames of `key`, or `None` if exempt
+    /// (historical groups strictly below the live threshold, or snapshot-bounded `End = Latest | BeforeLatest` pulls).
+    pub fn max_delay_for(&self, key: u64) -> Option<Duration> {
+        if self.want.end.is_snapshot() {
+            return None;
+        }
+        let threshold = self.live_threshold?;
+        if key < threshold { None } else { self.want.max_delay }
     }
 
     /// Wants it otherwise from now on. A longer `max_delay` has a `Live` reader look further back.
@@ -139,7 +212,7 @@ impl TrackReader {
         self.want = Subscription { priority, order, max_delay, ..self.want };
         self.past.update(priority, order, coalescer);
         if let Some(live) = &mut self.live {
-            live.max_delay = if self.is_catching_up { None } else { max_delay };
+            live.max_delay = if self.want.end.is_snapshot() { None } else { max_delay };
         }
         if matches!(self.want.start, Start::Live { .. }) && is_longer(max_delay, self.lookback) {
             self.lookback = max_delay;
@@ -149,10 +222,18 @@ impl TrackReader {
         }
     }
 
-    pub(crate) fn hear(&mut self, answer: &Answer, edge: Option<Edge>, desk: &mut Desk<'_>)
+    pub(crate) fn hear(
+        &mut self,
+        fetch: u64,
+        answer: &Delivered,
+        edge: Option<Edge>,
+        reached: Option<u64>,
+        coalescer: &mut Coalescer,
+        desk: &mut Desk<'_>,
+    )
         ensures grows { specs.Grows self.old.past.ledger self.new.past.ledger }
     {
-        self.past.hear(answer, edge, desk);
+        self.past.hear(fetch, answer, edge, reached, coalescer, desk);
     }
 
     pub(crate) fn told(&mut self, outcome: Outcome)
@@ -165,15 +246,18 @@ impl TrackReader {
     pub fn poll(&mut self, line: &Line, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Item
         ensures grows { specs.Grows self.old.past.ledger self.new.past.ledger }
         ensures whole { (group : _) → result ≡ types.reader-Item.Group group → specs.Fresh group.key self.old.past.ledger self.new.past.ledger }
+        ensures pulled { (key prev frame : _) → result ≡ types.reader-Item.Pulled key prev frame → specs.Fresh key self.old.past.ledger self.new.past.ledger }
         ensures end { result ≡ types.reader-Item.End → self.old.over ≡ None → specs.Through self.new.past × specs.AtEnd self.new }
     {
+        if self.over != Some(Over::Failed) {
+            if let Some((id, frame)) = self.rest.pop_front() {
+                return Item::Live { id, frame };
+            }
+        }
         match self.over {
             Some(Over::End) => return Item::End,
             Some(Over::Failed) => return Item::Failed,
             None => {}
-        }
-        if let Some((id, frame)) = self.rest.take() {
-            return Item::Live { id, frame };
         }
         self.join(line);
         let is_past_first = self.want.order == Order::Ascending || self.live.is_none() || self.past.has_aside();
@@ -184,8 +268,8 @@ impl TrackReader {
         }
         let is_waiting = match self.poll_past(line, coalescer, desk) {
             Ok(()) => false,
-            // Newer groups don't wait for an older one to come whole.
-            Err(Item::Pending) if !self.is_catching_up && self.past.is_through() => true,
+            // Never HoL-block live groups behind pending upstream historical pulls.
+            Err(Item::Pending) if self.live.is_some() => true,
             Err(item) => return item,
         };
         if is_past_first {
@@ -227,8 +311,18 @@ impl TrackReader {
             return;
         }
         let Some(latest) = line.live_key() else { return };
-        let boundary = latest.unwrap_or(0);
+        let live_edge = latest.unwrap_or(0);
+        let (boundary, threshold) = match (self.want.start, self.want.end) {
+            // Open-ended Position(G, k) failover: live threshold is G so reconnect backlog expires under Max Delay,
+            // while keeping boundary at live_edge.max(G) so cold relays backfill [Position(G, k), live_edge) and
+            // warm relays stream still-open group G directly from LiveTrack.
+            (Start::Position { group, .. }, End::None) => (live_edge.max(group), group),
+            // Key/Position strictly above the current live edge: no past needed, live starts at requested key.
+            (Start::Key(key) | Start::Position { group: key, .. }, _) if key > live_edge => (key, live_edge),
+            _ => (live_edge, live_edge),
+        };
         self.boundary = Some(boundary);
+        self.live_threshold = Some(threshold);
         self.stop = self.want.end.stop(latest);
         self.drops = line.drops();
         self.past.join(match self.stop {
@@ -236,7 +330,8 @@ impl TrackReader {
             None => boundary,
         });
         if self.stop.is_none_or(|stop| stop > boundary) {
-            self.live = Some(Reader::new(boundary, if self.is_catching_up { None } else { self.want.max_delay }));
+            let delay = if self.want.end.is_snapshot() { None } else { self.want.max_delay };
+            self.live = Some(Reader::new(boundary, delay));
         }
     }
 
@@ -258,16 +353,53 @@ impl TrackReader {
     fn poll_past(&mut self, line: &Line, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Result<(), Item>
         ensures grows { specs.Grows self.old.past.ledger self.new.past.ledger }
         ensures whole { (group : _) → result ≡ Err (types.reader-Item.Group group) → specs.Fresh group.key self.old.past.ledger self.new.past.ledger }
+        ensures pulled { (key prev frame : _) → result ≡ Err (types.reader-Item.Pulled key prev frame) → specs.Fresh key self.old.past.ledger self.new.past.ledger }
         ensures through { result ≡ Ok tt → specs.Through self.new.past }
         ensures end { result ≢ Err types.reader-Item.End }
     {
+        // Stream open live groups directly from `LiveTrack` when a bounded span covers a still-open group below `boundary`,
+        // rather than snapshotting or fetching it as `Incomplete`.
+        let open_from = match (self.past.from_key(), self.want.start) {
+            (Some(from), _) => Some(from),
+            (None, Start::Oldest) => Some(0),
+            (None, Start::Key(key) | Start::Position { group: key, .. } | Start::Time(key)) => Some(key),
+            _ => None,
+        };
+        if let (Some(from), Some(limit)) = (open_from, self.past.limit_key()) {
+            'live_open: for id in line.open_intact(from, limit) {
+                let key = id.key();
+                if self.past.ledger.has(key) {
+                    continue;
+                }
+                let start_frame = match self.want.start {
+                    Start::Position { group, frame } if group == key => frame,
+                    _ => 0,
+                };
+                self.pass(id);
+                if self.past.ledger.take(key) {
+                    if self.live_threshold.is_some_and(|threshold| key < threshold)
+                        && !self.historical_live.contains(&key)
+                    {
+                        self.historical_live.push(key);
+                    }
+                    return Err(Item::Live { id, frame: start_frame });
+                }
+            }
+        }
         let live = edge(line);
         match self.past.poll(live, coalescer, desk) {
             Step::Group(group) => {
                 self.go_on(line, &group);
                 Err(Item::Group(group))
             }
-            Step::Dropped { start, end } => Err(self.give_up(line, start, end)),
+            Step::Stream { key, prev, first_frame } => Err(Item::Pulled { key, prev, frame: first_frame }),
+            Step::Drop { start, end, permanent } => {
+                if permanent {
+                    Err(Item::Drop { start, end, permanent: true, prev: None })
+                } else {
+                    Err(self.give_up(line, start, end))
+                }
+            }
             Step::Refused { start, end } => {
                 // On a live track that is a gap like any other. But one that is over has no live groups to go on with, so a reader
                 // that skipped these would take the rest for all there is.
@@ -282,7 +414,7 @@ impl TrackReader {
                 }
                 Err(Item::Pending)
             }
-            Step::Again | Step::Span { .. } | Step::Skipped { .. } => Err(Item::Again),
+            Step::Again | Step::Span { .. } => Err(Item::Again),
             Step::Done => Ok(()),
         }
     }
@@ -291,20 +423,23 @@ impl TrackReader {
     fn give_up(&mut self, line: &Line, start: u64, end: u64) -> Item
         ensures same { self.new.past.ledger ≡ self.old.past.ledger }
         ensures none { (group : _) → result ≢ types.reader-Item.Group group }
+        ensures no_pulled { (key prev frame : _) → result ≢ types.reader-Item.Pulled key prev frame }
         ensures end { result ≢ types.reader-Item.End }
     {
-        let Some(id) = self.headless.take() else { return Item::Dropped { start, end } };
+        let Some(id) = self.headless.take() else {
+            return Item::Drop { start, end, permanent: false, prev: None };
+        };
         let key = id.key();
         if key < start || key >= end {
             self.headless = Some(id);
-            return Item::Dropped { start, end };
+            return Item::Drop { start, end, permanent: false, prev: None };
         }
         if line.track().and_then(|track| track.frames(key)).is_none_or(|(first, _)| first > 0) {
-            return Item::Dropped { start, end };
+            return Item::Drop { start, end, permanent: false, prev: None };
         }
         if start < key || end - key > 1 {
-            self.rest = Some((id, 0));
-            return Item::Dropped { start, end };
+            self.push_rest(id, 0);
+            return Item::Drop { start, end, permanent: false, prev: None };
         }
         Item::Live { id, frame: 0 }
     }
@@ -324,13 +459,13 @@ impl TrackReader {
         let Some((first, _)) = track.frames(key) else { return };
         let had = group.frames().len() as u64;
         let prev = match group.prev() {
-            group_cache::group::Prev::First => live_track::id::Prev::First,
-            group_cache::group::Prev::Group(key) => live_track::id::Prev::Group(key),
-            group_cache::group::Prev::Unknown => live_track::id::Prev::Unknown,
+            CachedPrev::First => Prev::First,
+            CachedPrev::Group(key) => Prev::Group(key),
+            CachedPrev::Unknown => Prev::Unknown,
         };
         if had >= first {
             if let Some(id) = Id::new(key, prev) {
-                self.rest = Some((id, had));
+                self.push_rest(id, had);
             }
         }
     }
@@ -343,6 +478,7 @@ impl TrackReader {
         ensures live { (id : _) (frame : ℕ) → result ≡ Some (types.reader-Item.Live id frame) → frame ≡ 0 → specs.Fresh id.key self.old.past.ledger self.new.past.ledger }
         ensures ends { (id : _) (frame : ℕ) → result ≡ Some (types.reader-Item.Live id frame) → (stop : ℕ) → self.old.stop ≡ Some stop → id.key < stop }
         ensures none { (group : _) → result ≢ Some (types.reader-Item.Group group) }
+        ensures no_pulled { (key prev frame : _) → result ≢ Some (types.reader-Item.Pulled key prev frame) }
         ensures span { (self.new.past.from ≡ self.old.past.from) × (self.new.past.limit ≡ self.old.past.limit) }
         ensures end { result ≢ Some types.reader-Item.End }
     {
@@ -350,11 +486,19 @@ impl TrackReader {
         let stop = self.stop.unwrap_or(u64::MAX);
         if let Some(dropped) = line.next_drop(&mut self.drops) {
             let start = dropped.start.max(boundary);
+            let end = dropped.end.min(stop);
+            if start >= end {
+                return Some(Item::Again);
+            }
+            if dropped.permanent {
+                self.past.ledger.mark(start, end);
+                return Some(Item::Drop { start, end, permanent: true, prev: None });
+            }
             if dropped.end == start.saturating_add(1) && line.track().and_then(|track| track.frames(start)).is_some_and(|(first, _)| first == 0) {
                 // It came from elsewhere since.
                 return Some(Item::Again);
             }
-            return Some(self.miss(start, dropped.end.min(stop), false));
+            return Some(self.miss(start, end, false));
         }
         let track = line.track()?;
         'steps: for _ in 0..MAX_STEPS {
@@ -363,19 +507,23 @@ impl TrackReader {
                 Next::Group(id) if id.key() >= stop => {
                     // None that it wants comes after the one before that. Any before that one may still be on its way.
                     let floor = match id.prev() {
-                        live_track::id::Prev::First => 0,
-                        live_track::id::Prev::Group(prev) => prev.saturating_add(1),
-                        live_track::id::Prev::Unknown => continue,
+                        Prev::First => 0,
+                        Prev::Group(prev) => prev.saturating_add(1),
+                        Prev::Unknown => continue,
                     };
                     self.past.ledger.mark(floor, stop);
                 }
                 Next::Group(id) => {
                     let key = id.key();
+                    let start_frame = match self.want.start {
+                        Start::Position { group, frame } if group == key => frame,
+                        _ => 0,
+                    };
                     match track.frames(key) {
-                        Some((0, _)) if !is_cut(track, key) => {
+                        Some((first, _)) if first <= start_frame && !is_cut(track, key) => {
                             self.pass(id);
                             if self.past.ledger.take(key) {
-                                return Some(Item::Live { id, frame: 0 });
+                                return Some(Item::Live { id, frame: start_frame });
                             }
                         }
                         Some(_) if !self.past.ledger.has(key) => {
@@ -391,7 +539,12 @@ impl TrackReader {
                     if id.key() < stop {
                         self.pass(id);
                         self.past.ledger.mark(id.key(), id.key() + 1);
-                        return Some(Item::Skipped(id));
+                        return Some(Item::Drop {
+                            start: id.key(),
+                            end: id.key().saturating_add(1),
+                            permanent: true,
+                            prev: Some(id.prev()),
+                        });
                     }
                 }
                 Next::Dropped { start, end } => return Some(self.miss(start, end.min(stop), true)),
@@ -402,10 +555,6 @@ impl TrackReader {
                 Next::Closed => return Some(self.finish(Over::Failed)),
                 Next::Pending => {
                     let low = live.low();
-                    if self.is_catching_up {
-                        self.is_catching_up = false;
-                        live.max_delay = self.want.max_delay;
-                    }
                     if !self.past.has_aside() {
                         // None of those comes any more, so there is no need to know each.
                         self.past.ledger.mark(boundary, low);
@@ -423,9 +572,9 @@ impl TrackReader {
         ensures span { (self.new.past.from ≡ self.old.past.from) × (self.new.past.limit ≡ self.old.past.limit) }
     {
         let floor = match id.prev() {
-            live_track::id::Prev::First => 0,
-            live_track::id::Prev::Group(prev) => prev.saturating_add(1),
-            live_track::id::Prev::Unknown => return,
+            Prev::First => 0,
+            Prev::Group(prev) => prev.saturating_add(1),
+            Prev::Unknown => return,
         };
         self.past.ledger.mark(floor, id.key());
     }
@@ -438,7 +587,7 @@ impl TrackReader {
         ensures end { result ≢ types.reader-Item.End }
     {
         let Some((from, _)) = self.past.ledger.gap(start, end) else { return Item::Again };
-        if self.is_catching_up || self.want.max_delay.is_none() {
+        if self.want.end.is_snapshot() || self.want.max_delay.is_none() {
             self.past.want(from, end);
             return Item::Again;
         }
@@ -446,7 +595,7 @@ impl TrackReader {
             self.past.ledger.mark(start, end);
         }
         // It may have had some of those, which stand.
-        Item::Dropped { start: from, end }
+        Item::Drop { start: from, end, permanent: false, prev: None }
     }
 
     /// Lets go of all.
@@ -457,11 +606,12 @@ impl TrackReader {
             past,
             live: _,
             boundary: _,
+            live_threshold: _,
             stop: _,
-            is_catching_up: _,
             is_live_over: _,
             headless: _,
             rest: _,
+            historical_live: _,
             drops: _,
             over: _,
         } = self;

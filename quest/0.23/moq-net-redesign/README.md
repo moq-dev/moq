@@ -69,8 +69,8 @@ Execution waves:
   11. Done: `rattle/scope_view`, `rattle/kixel_relay`, and `rattle/route_node` support `exclude_nested`, `exclude_nested_exact`, and prefix-scoped `exclude_hidden`, with `allows_routing` vs `allows_all` split and MIR proofs, tested through `route_cases`
 - **Wave 3b (Zero-HoLB unified `SUBSCRIBE`, streaming pull, & `lite07` finish, before cutover):**
   12. Done: [draft-lcurley-moq-lite](/drafts/draft-lcurley-moq-lite.md), [draft-lcurley-kixel](/drafts/draft-lcurley-kixel.md), [vectors/protocol/lite08.json](/vectors/protocol/lite08.json), and [AGENTS.md](/AGENTS.md) unify `moq-lite-08-wip` and `kixel-00-wip` onto streaming `SUBSCRIBE` without `FETCH`
-  13. [Stream in-progress and out-of-order pull groups in Rattle core](/quest/0.23/moq-net-redesign/streaming-pull-core.md) (`[M]`, parallel with 12 & 14b)
-  14. [Refactor moq_lite08 and kixel_moq to unified streaming SUBSCRIBE](/quest/0.23/moq-net-redesign/wire-lite08-unified-subscribe.md) (`[M]`, after 12 and 13)
+  13. Done: `rattle/fetch_coalesce`, `rattle/track_bridge`, and `rattle/track_reader` stream in-progress and out-of-order pull groups with backpressure, mid-group `Position(key, k)` failover, open live groups on bounded reads, `Max Delay` live-threshold/snapshot exemptions, ordered IETF `Past::serve_ordered`, and unified `Permanent`/`Retryable` drops, tested through `cache_cases` and `bridge_cases`
+  14. [Refactor moq_lite08 and kixel_moq to unified streaming SUBSCRIBE](/quest/0.23/moq-net-redesign/wire-lite08-unified-subscribe.md) (`[M]`)
   14b. Done: `rattle/moq_wire_lite{,06,07}` implement `moq-lite-07` `0x8` Tracks Stream, `moq-lite-05`/`-06` datagram groups, adapter-enforced `Pass`/`TrackReply` subscribe permits, bounded `Feed::told` below `live_key`, and `moq-lite-03`/`-04` pre-start Drop replay, tested through `lite07_cases` against shipping `rs/moq-net`
 - **Wave 4 (Host cutovers & legacy deletion):**
   15. [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) (`[L]`)

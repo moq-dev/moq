@@ -6,7 +6,7 @@ use slab_store::store::StreamSlab;
 
 use crate::clip::{self, Begin, Piece};
 use crate::coalesce::Coalescer;
-use crate::span::{self, End, Start, Live, Span};
+use crate::span::{self, End, Live, Span, Start};
 
 /// The most pieces of a span that one call looks at. A peer chooses the span, so it must not choose how long that takes. This is
 /// minutes of video with a group each second.
@@ -34,13 +34,17 @@ pub fn request(
 ) -> Option<u64>
     ensures keeps { specs.Keeps shard.old shard.new }
 {
-    coalescer.leave(waiter);
+    coalescer.leave(waiter, slab);
     let from = span::normalize(span.from, live, shard, track, now);
     let end = span.end.settle(live);
     let limit = end.limit();
     let span = Span { from, end, ..span };
+    let first_pos = match from {
+        Start::Position { key, frame } if frame > 0 => Some((key, frame)),
+        _ => None,
+    };
     let mut key = match from {
-        Start::Key(key) => key,
+        Start::Key(key) | Start::Position { key, .. } => key,
         Start::Time(t) => match clip::begin(shard, track, t, limit, now, slab) {
             Begin::At(key) => key,
             Begin::Nowhere => return None,
@@ -66,7 +70,11 @@ pub fn request(
         key = match clip::piece(shard, track, key, limit, true, now, slab) {
             Piece::Held { to } | Piece::Nothing { to } => to,
             Piece::Ask { to } => {
-                if !coalescer.ask(waiter, part(span, Start::Key(key), to, limit), priority) {
+                let ask_from = match first_pos {
+                    Some((pos_key, frame)) if pos_key == key => Start::Position { key, frame },
+                    _ => Start::Key(key),
+                };
+                if !coalescer.ask(waiter, part(span, ask_from, to, limit), priority) {
                     return None;
                 }
                 to

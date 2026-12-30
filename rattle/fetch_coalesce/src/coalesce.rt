@@ -1,27 +1,64 @@
 //! Shares the fetches of one track between all who ask for its groups.
 
+use std::collections::BTreeMap;
+
+use group_cache::group::{Frame, Group, Prev, State};
+use rangemap::set::RangeSet;
+use slab_store::store::StreamSlab;
+
+use crate::inflight::{DEFAULT_WINDOW, FrameResult, InFlight, OpenResult, Pause, PullStep, StreamInfo};
 use crate::lanes::{Edge, Lane, Seek, Table};
 use crate::owed::{self, Event, Outcome, Owed, Settled, Until};
-use crate::span::{End, Order, Start, Span};
+use crate::span::{End, Span, Start};
+
+/// Maximum disjoint covered intervals tracked per lane for out-of-order group completion.
+const MAX_COVERED: usize = 256;
+
+/// Delivered or dropped keys on a lane, without assuming arrival order.
+#[derive(Drop)]
+struct Covered {
+    done: RangeSet,
+    /// Set if the lane saw more than `MAX_COVERED` disjoint out-of-order ranges; prevents new joiners from
+    /// sharing potentially already-passed keys while existing readers keep receiving everything.
+    is_full: bool,
+}
+
+impl Covered {
+    fn new() -> Covered {
+        Covered { done: RangeSet::new(), is_full: false }
+    }
+}
 
 /// What to send upstream.
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// `FETCH`. A probe is one with a `Max Groups` of 0.
+    /// `SUBSCRIBE` (or legacy `FETCH`). A probe is `Mode::Info` (zero groups).
     Open { fetch: u64, span: Span, is_probe: bool, priority: i8 },
-    /// `FETCH_UPDATE`.
+    /// `SUBSCRIBE_UPDATE` / `FETCH_UPDATE`.
     Update { fetch: u64, priority: i8 },
+    /// Pull backpressure: pause or resume upstream stream credit for this fetch.
+    Pause { fetch: u64, pause: Pause },
     /// A reset, since nobody waits for it any more.
     Cancel { fetch: u64 },
 }
 
-/// It has to be [closed](Coalescer::close), since those who wait have to get to know.
+/// Outcome of finishing an in-flight pulled group on a fetch lane.
+pub enum EndResult {
+    /// No open in-flight group existed for `(fetch, key)` (e.g. out-of-bounds or deferred).
+    Ignored,
+    /// The open in-flight group finished, with an optional sealed intact copy for `GroupCache`.
+    Ended(Option<Group>),
+}
+
+/// It has to be [closed](Coalescer::close), since those who wait have to get to know and in-flight frames must be released.
 ///
 /// After any call, drain [`Self::next_action`] and then [`Self::settled`].
 pub struct Coalescer {
     table: Table,
     waits: Vec<Owed>,
     settled: Vec<Settled>,
+    covered: BTreeMap<u64, Covered>,
+    inflight: InFlight,
     ghost placed: { specs.Each (specs.IsPlaced table.lanes) waits },
 }
 
@@ -46,7 +83,24 @@ impl Coalescer {
     pub fn new() -> Coalescer
         ensures { (result.table.lanes ≡ []) × (result.waits ≡ []) × (result.settled ≡ []) }
     {
-        Coalescer { table: Table::new(), waits: Vec::new(), settled: Vec::new() }
+        Coalescer::with_window(DEFAULT_WINDOW)
+    }
+
+    /// Creates a coalescer with a custom per-group in-flight buffer window (default: 32 MiB).
+    pub fn with_window(window: u64) -> Coalescer
+        ensures { (result.table.lanes ≡ []) × (result.waits ≡ []) × (result.settled ≡ []) }
+    {
+        Coalescer {
+            table: Table::new(),
+            waits: Vec::new(),
+            settled: Vec::new(),
+            covered: BTreeMap::new(),
+            inflight: InFlight::new(window),
+        }
+    }
+
+    pub fn window(&self) -> u64 {
+        self.inflight.window()
     }
 
     /// Asks for `span` on behalf of `waiter`, beside what it asked for before. [`request`](crate::request::request) asks the
@@ -59,7 +113,7 @@ impl Coalescer {
     /// The fetches that it gets may bring groups from below its start too, which it skips.
     pub fn ask(&mut self, waiter: u64, span: Span, priority: i8) -> bool
         ensures heard {
-            1 ≤ specs.hears waiter self.new ⊎ ((key : ℕ) × (span.from ≡ types.span-Start.Key key) × (specs.limit span.end ≤ key))
+            1 ≤ specs.hears waiter self.new ⊎ ((key : ℕ) × (specs.start_key span.from ≡ Some key) × (specs.limit span.end ≤ key))
         }
     {
         let limit = span.end.limit();
@@ -72,7 +126,7 @@ impl Coalescer {
         true
     }
 
-    /// Asks only where `span` is, for a waiter that wants none of its groups. No upstream sends any for that.
+    /// Asks only where `span` is (`Mode::Info`), for a waiter that wants none of its groups. No upstream sends any for that.
     ///
     /// The waiter is one of the [`Self::readers`] of the fetch, for the answer that says so.
     pub fn probe(&mut self, waiter: u64, span: Span, priority: i8)
@@ -89,12 +143,13 @@ impl Coalescer {
         }
     }
 
-    /// The waiter has all it wants, or gave up.
-    pub fn leave(&mut self, waiter: u64)
+    /// The waiter has all it wants, or gave up. Releases any draining in-flight groups that only this waiter held.
+    pub fn leave(&mut self, waiter: u64, slab: &mut StreamSlab)
         ensures gone { specs.waits waiter self.new.waits ≡ 0 }
         ensures others { (other : ℕ) → other ≢ waiter → specs.waits other self.new.waits ≡ specs.waits other self.old.waits }
     {
         owed::withdraw(&mut self.waits, waiter);
+        self.inflight.leave(waiter, slab);
     }
 
     pub fn update(&mut self, waiter: u64, priority: i8)
@@ -134,8 +189,118 @@ impl Coalescer {
         self.table.find(fetch)?.edge()
     }
 
+    /// Where a resolved fetch actually stopped, or `None` if it covered its full requested cap.
+    pub fn reached_of(&self, fetch: u64) -> Option<u64> {
+        self.table.find(fetch)?.reached()
+    }
+
+    /// If `waiter` is sharing a resolved, anchored non-probe lane that proves `start` is the exact holder for
+    /// `Start::Time(t)`, returns `Some(start)`.
+    pub fn time_start(&self, waiter: u64, t: u64) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        for lane in owed::lanes(&self.waits, waiter) {
+            let Some(lane) = self.find(lane) else { continue };
+            if let Some(start) = lane.time_start(t) {
+                best = Some(match best {
+                    Some(before) => before.min(start),
+                    None => start,
+                });
+            }
+        }
+        best
+    }
+
+    /// If `fetch` is a resolved, anchored non-probe lane that proves `start` is the exact holder for `Start::Time(t)`.
+    pub fn time_start_of(&self, fetch: u64, t: u64) -> Option<u64> {
+        self.table.find(fetch)?.time_start(t)
+    }
+
+    /// Current pull backpressure state for `fetch`.
+    pub fn pause(&self, fetch: u64) -> Pause {
+        self.inflight.pause_state(fetch, &self.waits)
+    }
+
+    /// Whether `waiter` still has any attached in-flight or draining pulled group stream.
+    pub fn has_attached(&self, waiter: u64) -> bool {
+        self.inflight.has_attached(waiter)
+    }
+
+    /// In-flight pulled groups to which `waiter` is attached (including late-joined mid-group streams).
+    pub fn attached_streams(&self, waiter: u64) -> Vec<StreamInfo> {
+        self.inflight.attached(waiter)
+    }
+
+    /// Newly late-attached in-flight pulled groups for `waiter` that have not been announced yet.
+    pub fn take_new_streams(&mut self, waiter: u64) -> Vec<StreamInfo> {
+        self.inflight.take_unannounced(waiter)
+    }
+
+    /// Detaches `waiter` from a single in-flight pulled group (e.g. already in its ledger or out of span).
+    pub fn detach_pull(&mut self, waiter: u64, key: u64, slab: &mut StreamSlab) {
+        self.inflight.detach(waiter, key, slab);
+    }
+
+    /// Detaches `waiter` from an open in-flight pulled group `key` on `fetch` only
+    /// (never detaching an already-ended draining stream for the same key).
+    pub fn detach_pull_on(&mut self, waiter: u64, fetch: u64, key: u64, slab: &mut StreamSlab) {
+        self.inflight.detach_on(waiter, fetch, key, slab);
+    }
+
+    /// Reads the next frame of an in-flight pulled group for `waiter`.
+    pub fn next_pull_frame<'a>(&'a mut self, waiter: u64, key: u64, slab: &mut StreamSlab) -> PullStep<'a> {
+        self.inflight.next_frame(waiter, key, slab)
+    }
+
     fn find(&self, lane: Option<u64>) -> Option<Lane> {
         self.table.find(lane?)
+    }
+
+    fn is_key_unavailable(&self, lane: Lane, key: u64, want_frame: u64) -> bool {
+        if let Start::Position { key: pos_key, frame } = lane.from {
+            if pos_key == key && frame > want_frame && !self.inflight.has_frame_zero(lane.id, key) {
+                return true;
+            }
+        }
+        if self.inflight.is_front_shed(lane.id, key) {
+            return true;
+        }
+        match self.covered.get(&lane.id) {
+            Some(cov) => cov.is_full || cov.done.contains(key),
+            None => false,
+        }
+    }
+
+    fn has_passed_at_or_below(&self, fetch: u64, t: u64) -> bool {
+        if self.inflight.next_front_shed(fetch, 0, t.saturating_add(1)).is_some()
+            || self.inflight.is_front_shed(fetch, 0)
+        {
+            return true;
+        }
+        match self.covered.get(&fetch) {
+            Some(cov) => cov.is_full || cov.done.first().is_some_and(|r| r.start <= t),
+            None => false,
+        }
+    }
+
+    /// The end of the contiguous shareable run starting at `key` within `lane`, always strictly greater than `key`.
+    fn uncovered_end(&self, fetch: u64, key: u64, lane_end: u64) -> u64
+        requires { key < lane_end }
+        ensures { (key < result) × (result ≤ lane_end) }
+    {
+        let mut to = lane_end;
+        if let Some(cov) = self.covered.get(&fetch) {
+            if let Some(gap) = cov.done.gaps(&(key..lane_end)).next() {
+                if gap.start == key && gap.end > key {
+                    to = to.min(gap.end);
+                }
+            }
+        }
+        if let Some(shed) = self.inflight.next_front_shed(fetch, key, to) {
+            if shed > key {
+                to = to.min(shed);
+            }
+        }
+        to
     }
 
     fn wait(&mut self, waiter: u64, lane: u64, until: Until, priority: i8)
@@ -153,7 +318,9 @@ impl Coalescer {
         ensures there { (id : ℕ) → result ≡ Some id → specs.HasLane id self.new.table.lanes }
         ensures same { (self.new.waits ≡ self.old.waits) × (self.new.settled ≡ self.old.settled) }
     {
-        self.table.open(span, at, end, is_probe)
+        let id = self.table.open(span, at, end, is_probe)?;
+        self.covered.insert(id, Covered::new());
+        Some(id)
     }
 
     fn change(&mut self, new: Lane)
@@ -167,7 +334,16 @@ impl Coalescer {
 
     /// Waits for all that `lane` brings, and says up to where that goes. If it leaves the latest group out and `end` doesn't,
     /// it brings that too, or if it was sent already, the waiter first waits for where it ends.
-    fn share(&mut self, waiter: u64, lane: Lane, end: End, priority: i8) -> Option<u64>
+    fn share(
+        &mut self,
+        waiter: u64,
+        lane: Lane,
+        end: End,
+        until: Until,
+        attach_from: Option<u64>,
+        attach_to: u64,
+        priority: i8,
+    ) -> Option<u64>
         requires { specs.HasLane lane.id self.old.table.lanes }
         ensures more { 1 ≤ specs.hears waiter self.new }
         ensures to { (next : ℕ) → result ≡ Some next → next ≡ lane.end }
@@ -179,7 +355,10 @@ impl Coalescer {
             }
             self.change(Lane { tail: End::Latest, ..lane });
         }
-        self.wait(waiter, lane.id, Until::End, priority);
+        if until == Until::End || until == Until::Partial {
+            self.inflight.attach_late(waiter, lane.id, attach_from, attach_to);
+        }
+        self.wait(waiter, lane.id, until, priority);
         Some(lane.end)
     }
 
@@ -198,24 +377,37 @@ impl Coalescer {
     /// Finds or starts the fetch that has the first group, and says up to where that goes. `None` if it has to wait.
     fn begin(&mut self, waiter: u64, span: Span, limit: u64, priority: i8) -> Option<u64>
         ensures more {
-            1 ≤ specs.hears waiter self.new ⊎ ((key : ℕ) × (span.from ≡ types.span-Start.Key key) × (result ≡ Some key))
+            1 ≤ specs.hears waiter self.new ⊎ ((key : ℕ) × (specs.start_key span.from ≡ Some key) × (result ≡ Some key))
         }
     {
         let from = span.from;
         let low = match from {
-            Start::Key(key) => return Some(key),
+            Start::Key(key) | Start::Position { key, .. } => return Some(key),
             Start::Time(t) => t.min(limit),
             Start::LiveBack(_) => 0,
         };
         if let Some(lane) = self.table.first(Seek::Covering(from)) {
-            return self.share(waiter, lane, span.end, priority);
+            let blocked = match from {
+                Start::Time(t) => self.has_passed_at_or_below(lane.id, t),
+                _ => false,
+            };
+            if !blocked {
+                let is_partial = self.covered.get(&lane.id).is_some_and(|cov| cov.is_full || !cov.done.is_empty());
+                let until = if is_partial { Until::Partial } else { Until::End };
+                let end = self.share(waiter, lane, span.end, until, None, limit, priority)?;
+                if is_partial {
+                    // Some later key in the lane already passed; share what remains and re-ask after.
+                    return None;
+                }
+                return Some(end);
+            }
         }
         if let Start::LiveBack(back) = from {
             if let Some(lane) = self.table.first(Seek::Narrower(back)) {
                 // It wasn't sent yet, so it can as well ask for more.
-                let lane = Lane { from, ..lane };
+                let lane = Lane { from, asked_from: from, ..lane };
                 self.change(lane);
-                return self.share(waiter, lane, span.end, priority);
+                return self.share(waiter, lane, span.end, Until::End, None, limit, priority);
             }
         }
         if let Some(lane) = self.table.first(Seek::Probing(from, span.end)) {
@@ -251,7 +443,23 @@ impl Coalescer {
     {
         if let Some(lane) = self.table.first(Seek::Holding(key)) {
             if lane.is_resolved || matches!(lane.from, Start::Time(_)) {
-                return self.share(waiter, lane, span.end, priority);
+                let want_frame = match span.from {
+                    Start::Position { key: pos_key, frame } if pos_key == key => frame,
+                    _ => 0,
+                };
+                if self.is_key_unavailable(lane, key, want_frame) {
+                    self.wait(waiter, lane.id, Until::Turn, priority);
+                    return None;
+                }
+                let next = self.uncovered_end(lane.id, key, lane.end);
+                let is_partial = next < lane.end && next < limit;
+                let until = if is_partial { Until::Partial } else { Until::End };
+                self.share(waiter, lane, span.end, until, Some(key), next.min(limit), priority)?;
+                if is_partial {
+                    // Shares everything up to `next`; re-asks after this lane ends for already-passed keys.
+                    return None;
+                }
+                return Some(next);
             }
         }
         if let Some(lane) = self.table.first(Seek::Unresolved(key)) {
@@ -259,7 +467,13 @@ impl Coalescer {
             return None;
         }
         let end = self.table.gap_to(key, limit);
-        match self.open(Span { from: Start::Key(key), ..span }, key, end, false) {
+        let tile_from = match span.from {
+            Start::Position { key: start_key, frame } if start_key == key && frame > 0 => {
+                Start::Position { key, frame }
+            }
+            _ => Start::Key(key),
+        };
+        match self.open(Span { from: tile_from, ..span }, key, end, false) {
             Some(id) => {
                 self.wait(waiter, id, Until::End, priority);
                 Some(end)
@@ -273,14 +487,15 @@ impl Coalescer {
 
     // ---- What upstream has to know
 
-    /// The next thing to send, or `None` once upstream knows the highest priority of those who wait for each fetch.
-    pub fn next_action(&mut self) -> Option<Action>
+    /// The next thing to send, or `None` once upstream knows the highest priority and pause state of each fetch.
+    pub fn next_action(&mut self, slab: &mut StreamSlab) -> Option<Action>
         ensures told { result ≡ None → specs.Each (specs.IsTold self.new.waits) self.new.table.lanes }
     {
+        self.inflight.reclaim_all(&self.waits, slab);
         'idle: while let Some((lane, top)) = untold(self.table.lanes(), &self.waits) {
             let fetch = lane.id;
             let Some(priority) = top else {
-                self.end(fetch, false);
+                self.end(fetch, false, slab);
                 if lane.told.is_some() {
                     return Some(Action::Cancel { fetch });
                 }
@@ -292,6 +507,9 @@ impl Coalescer {
                 Some(_) => Action::Update { fetch, priority },
                 None => Action::Open { fetch, span: lane.span(), is_probe: lane.is_probe, priority },
             });
+        }
+        if let Some((fetch, pause)) = self.inflight.next_pause(self.table.lanes(), &self.waits) {
+            return Some(Action::Pause { fetch, pause });
         }
         None
     }
@@ -307,14 +525,15 @@ impl Coalescer {
 
     // ---- What upstream said
 
-    /// `FETCH_OK`: the span starts with the group at `start`, or has none, and ends at `end`.
-    pub fn resolved(&mut self, fetch: u64, start: Option<u64>, end: Option<u64>) {
+    /// `SUBSCRIBE_OK` / `FETCH_OK`: the span starts with `start`, has no key from `end` on, and `largest` is `Largest Key`.
+    pub fn resolved(&mut self, fetch: u64, start: Option<u64>, end: Option<u64>, largest: Option<u64>) {
         let Some(lane) = self.table.find(fetch) else { return };
+        let is_empty = end.is_none() && largest.is_none();
         let end = end.unwrap_or(0);
-        let lane = Lane { said: Some(end), ..lane };
+        let lane = Lane { said: Some(end), largest: largest.or(lane.largest), is_empty: lane.is_empty || is_empty, ..lane };
         let end = end.min(lane.end);
         let now = match lane.from {
-            Start::Key(_) => Lane { end: end.max(lane.at), is_resolved: true, ..lane },
+            Start::Key(_) | Start::Position { .. } => Lane { end: end.max(lane.at), is_resolved: true, ..lane },
             _ => match start {
                 Some(start) if !lane.is_probe => {
                     Lane { from: Start::Key(start), at: start, end: end.max(start), is_resolved: true, is_anchored: true, ..lane }
@@ -323,30 +542,153 @@ impl Coalescer {
             },
         };
         self.change(now);
+        if let Some(cov) = self.covered.get_mut(&fetch) {
+            if now.at > 0 {
+                cov.done.remove(&(0..now.at));
+            }
+            if now.end < u64::MAX {
+                cov.done.remove(&(now.end..u64::MAX));
+            }
+        }
         owed::settle(&mut self.waits, &mut self.settled, Event::Resolved { lane: fetch, start: start.unwrap_or(lane.end) });
     }
 
-    /// The fetch answered for each key from `from` up to `to`, by a whole group or by saying that there is none. While a group
-    /// still arrives it isn't, and who asks for it then gets it too.
-    ///
-    /// Groups come in order, so one answers for all before it too. What is missing may be said at any time.
-    pub fn passed(&mut self, fetch: u64, from: u64, to: u64, is_group: bool) {
+    /// The fetch answered for each key in `[from, to)`, by a finished group or a drop, without assuming arrival order.
+    /// Shrinks `lane.at` and `lane.end` only across contiguous covered edges.
+    pub fn passed(&mut self, fetch: u64, from: u64, to: u64) {
         let Some(lane) = self.table.find(fetch) else { return };
-        let (is_low, is_high) = match lane.order {
-            Order::Ascending if is_group => (true, false),
-            Order::Descending if is_group => (false, true),
-            _ => (from <= lane.at, to >= lane.end),
-        };
-        if is_low && to > lane.at {
-            // The group that holds a time from here on may be the one that passed.
-            self.change(Lane { at: to, is_anchored: false, ..lane });
-        } else if is_high {
-            self.change(Lane { end: lane.end.min(from), ..lane });
+        let from = from.max(lane.at);
+        let to = to.min(lane.end);
+        if from >= to {
+            return;
+        }
+        let mut at = lane.at;
+        let mut end = lane.end;
+        if let Some(cov) = self.covered.get_mut(&fetch) {
+            if cov.done.len() < MAX_COVERED {
+                cov.done.insert(&(from..to));
+            } else {
+                cov.is_full = true;
+                if from <= at && to > at {
+                    at = to.min(end);
+                }
+                if to >= end && from < end {
+                    end = from.max(at);
+                }
+            }
+            if at < end {
+                if let Some(range) = cov.done.get(at) {
+                    at = range.end.min(end);
+                }
+            }
+            if at < end {
+                if let Some(last) = end.checked_sub(1) {
+                    if let Some(range) = cov.done.get(last) {
+                        end = range.start.max(at);
+                    }
+                }
+            }
+            if at > lane.at {
+                cov.done.remove(&(0..at));
+            }
+            if end < lane.end {
+                cov.done.remove(&(end..u64::MAX));
+            }
+        }
+        if at > lane.at || end < lane.end {
+            let is_anchored = if at > lane.at { false } else { lane.is_anchored };
+            self.change(Lane { at, end, is_anchored, ..lane });
         }
     }
 
+    /// Feeds a whole-group answer (`Answer::Group`) into any open in-flight copy on `fetch` (for failover onto
+    /// a whole-group route) and records its covered key range.
+    pub fn passed_group(&mut self, fetch: u64, group: &Group, slab: &mut StreamSlab) {
+        self.inflight.absorb_whole(fetch, group, slab);
+        let key = group.key();
+        self.passed(fetch, group.prev().floor(key), key.saturating_add(1));
+    }
+
+    /// Opens (or seamlessly resumes) an in-flight pulled group on `fetch`.
+    pub fn group_open(&mut self, fetch: u64, key: u64, prev: Prev, frame_start: u64, slab: &mut StreamSlab) -> OpenResult {
+        let Some(lane) = self.table.find(fetch) else {
+            return OpenResult::Rejected;
+        };
+        if key >= lane.end
+            || ((lane.is_resolved || matches!(lane.from, Start::Key(_) | Start::Position { .. })) && key < lane.at)
+        {
+            return OpenResult::Rejected;
+        }
+        if let Some(cov) = self.covered.get(&fetch) {
+            if cov.done.contains(key) {
+                // Already delivered or dropped before a disconnect/resume.
+                return OpenResult::Rejected;
+            }
+        }
+        let readers = owed::readers(&self.waits, fetch);
+        let result = self.inflight.open(fetch, key, prev, frame_start, &readers, &self.waits, slab);
+        if result == OpenResult::Capacity || result == OpenResult::Truncated {
+            // Mark `key` unavailable on this lane so later joiners share only up to `key` (`Partial`) and re-ask it.
+            self.passed(fetch, key, key.saturating_add(1));
+        }
+        result
+    }
+
+    /// Appends the next frame of an in-flight pulled group on `fetch`.
+    pub fn group_frame(&mut self, fetch: u64, key: u64, frame: Frame, slab: &mut StreamSlab) -> FrameResult {
+        let result = self.inflight.push_frame(fetch, key, frame, slab);
+        if result == FrameResult::Truncated {
+            self.passed(fetch, key, key.saturating_add(1));
+        }
+        result
+    }
+
+    /// Transfers an active in-flight pull cursor on `key` from `from_waiter` to `to_waiter`.
+    pub fn rebind_pull(&mut self, from_waiter: u64, to_waiter: u64, key: u64) -> bool {
+        self.inflight.rebind(from_waiter, to_waiter, key)
+    }
+
+    /// Finishes an in-flight pulled group on `fetch`, updating lane coverage and sealing intact (`first_frame == 0`) groups.
+    pub fn group_end(&mut self, fetch: u64, key: u64, state: State, slab: &mut StreamSlab) -> EndResult {
+        let Some((floor, to, sealed)) = self.inflight.end_group(fetch, key, state, slab) else {
+            return EndResult::Ignored;
+        };
+        self.passed(fetch, floor, to);
+        EndResult::Ended(sealed)
+    }
+
+    /// Records a `Permanent` or `Retryable` drop over `[from, to)` on `fetch`.
+    pub fn drop_range(&mut self, fetch: u64, from: u64, to: u64, permanent: bool, slab: &mut StreamSlab) {
+        self.inflight.drop_range(fetch, from, to, permanent, slab);
+        self.passed(fetch, from, to);
+    }
+
+    /// The upstream session for `fetch` dropped mid-flight. Resets the lane to re-open on the next route,
+    /// resuming an in-flight group at `lane.at` from `Start::Position { key, frame }` without truncating it.
+    pub fn disconnected(&mut self, fetch: u64) {
+        let Some(lane) = self.table.find(fetch) else { return };
+        self.inflight.disconnected(fetch);
+        let from = if lane.is_resolved && !lane.is_probe {
+            match self.inflight.next_frame_of(fetch, lane.at) {
+                Some(frame) if frame > 0 => Start::Position { key: lane.at, frame },
+                _ => Start::Key(lane.at),
+            }
+        } else {
+            lane.from
+        };
+        self.change(Lane {
+            from,
+            told: None,
+            asked: lane.end,
+            said: None,
+            largest: None,
+            is_empty: false,
+            ..lane
+        });
+    }
+
     /// The fetch is over: all its groups came, or upstream couldn't answer.
-    pub fn end(&mut self, fetch: u64, is_failed: bool)
+    pub fn end(&mut self, fetch: u64, is_failed: bool, slab: &mut StreamSlab)
         ensures each {
             (waiter : ℕ) → specs.waits waiter self.new.waits + specs.ends waiter self.new.settled
             ≡ specs.waits waiter self.old.waits + specs.ends waiter self.old.settled
@@ -357,13 +699,16 @@ impl Coalescer {
         // First, so that each wait has a lane all the time.
         owed::settle(&mut self.waits, &mut self.settled, Event::Ended { lane: fetch, is_failed });
         self.table.take(fetch);
+        self.covered.remove(&fetch);
+        self.inflight.end_lane(fetch, slab);
     }
 
-    /// Every waiter that is left, to learn that nothing more comes. Upstream has to be told on its own.
-    pub fn close(self) -> Vec<Settled>
+    /// Every waiter that is left learns that nothing more comes, and all in-flight frames are released.
+    pub fn close(self, slab: &mut StreamSlab) -> Vec<Settled>
         ensures { (waiter : ℕ) → specs.ends waiter result ≡ specs.waits waiter self.waits + specs.ends waiter self.settled }
     {
-        let Coalescer { table: _, mut waits, mut settled } = self;
+        let Coalescer { table: _, mut waits, mut settled, covered: _, inflight } = self;
+        inflight.close(slab);
         owed::settle(&mut waits, &mut settled, Event::Closed);
         waits.destroy_empty();
         settled

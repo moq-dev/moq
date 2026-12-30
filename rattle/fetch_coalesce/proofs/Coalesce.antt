@@ -5,7 +5,8 @@ mod Coalesce ⦃this_target : ThisTarget⦄ where
 
 from Rattle.fetch_coalesce.crate.needs use
     coalesce-impl-Coalescer-change-invariant_of-self-goal, coalesce-impl-Coalescer-end-invariant_of-self-goal,
-    coalesce-impl-Coalescer-open-invariant_of-self-goal, coalesce-impl-Coalescer-park-invariant_of-self-2-goal,
+    coalesce-impl-Coalescer-open-invariant_of-self-goal, coalesce-impl-Coalescer-open-invariant_of-self-2-goal,
+    coalesce-impl-Coalescer-park-invariant_of-self-2-goal,
     coalesce-impl-Coalescer-park-returns-clause-more-goal,
     coalesce-impl-Coalescer-park-returns-then-is_empty-clause-more-goal,
     coalesce-impl-Coalescer-wait-invariant_of-self-goal,
@@ -38,7 +39,16 @@ coalesce-impl-Coalescer-open-invariant_of-self known =
     let old = known.args.self.old in
     record {
       placed =
-        all-moved old.table.lanes known.borrow-open.new.lanes known.open.ensures.length known.open.ensures.still old.waits
+        all-moved old.table.lanes known.borrow-open.new.lanes known.open-id.ensures.length known.open-id.ensures.still old.waits
+          known.ranges.self-invariant.placed;
+    }
+
+pub coalesce-impl-Coalescer-open-invariant_of-self-2 {𝓁} : coalesce-impl-Coalescer-open-invariant_of-self-2-goal {𝓁}
+coalesce-impl-Coalescer-open-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    record {
+      placed =
+        all-moved old.table.lanes known.borrow-open.new.lanes known.open-id.ensures.length known.open-id.ensures.still old.waits
           known.ranges.self-invariant.placed;
     }
 

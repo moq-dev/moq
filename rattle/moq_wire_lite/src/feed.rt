@@ -205,7 +205,7 @@ impl Feed {
             Response::Drop { start, end } | Response::Old { start, end, .. } => {
                 // How old they are doesn't matter here: it says only that this subscription doesn't bring them.
                 self.mark(start, end, bridge, desk);
-                bridge.drop_groups(self.source, Dropped { start, end }, desk);
+                bridge.drop_groups(self.source, Dropped { start, end, permanent: false }, desk);
                 self.finish(bridge, monitor, desk);
             }
             Response::Skip { start, end } => {
@@ -228,7 +228,7 @@ impl Feed {
             }
             if let Some((start, end)) = self.told.gap(0, u64::MAX) {
                 self.told.mark(start, end);
-                bridge.drop_groups(self.source, Dropped { start, end }, desk);
+                bridge.drop_groups(self.source, Dropped { start, end, permanent: false }, desk);
             }
         }
     }
@@ -300,7 +300,7 @@ impl Feed {
         self.latest = Some(self.latest.unwrap_or(0).max(key));
         if self.groups.len() >= MAX_STREAMS {
             // It has to come from elsewhere.
-            bridge.drop_groups(self.source, Dropped { start: key, end: key.saturating_add(1) }, desk);
+            bridge.drop_groups(self.source, Dropped { start: key, end: key.saturating_add(1), permanent: false }, desk);
             return Heard::Stop;
         }
         if bridge.open(self.source, id, first, desk) == Took::Stop {

@@ -103,11 +103,11 @@ impl Pull {
     fn message<E: Engine>(&mut self, rest: &mut &[u8], engine: &mut E) -> Result<bool, Fault> {
         let Some(answer) = read::<FetchAnswer<'_>>(rest)? else { return Ok(false) };
         match (answer, &self.facts) {
-            (FetchAnswer::Ok(FetchOk { info, start, end, track_end, largest: _ }), None) => {
+            (FetchAnswer::Ok(FetchOk { info, start, end, track_end, largest }), None) => {
                 let facts = Facts::of(&info);
                 self.facts = Some(facts.clone());
                 engine.learned(self.fetch, facts, track_end);
-                engine.answer(self.fetch, Answer::Resolved { start, end });
+                engine.answer(self.fetch, Answer::Resolved { start, end, largest });
             }
             (FetchAnswer::Group { key, prev, has_ext }, Some(facts)) => {
                 if key == u64::MAX || has_ext && self.timing {
@@ -117,9 +117,7 @@ impl Pull {
                 self.coming = Some(Coming { key, prev, intake, frames: Vec::new(), bytes: 0 });
             }
             (FetchAnswer::Missing { start, end, is_gone }, Some(_)) => {
-                let answer =
-                    if is_gone { Answer::Gone { from: start, to: end } } else { Answer::Skipped { from: start, to: end } };
-                engine.answer(self.fetch, answer);
+                engine.answer(self.fetch, Answer::Drop { from: start, to: end, permanent: !is_gone });
             }
             _ => return Err(Fault::Session(moq_coding::SessionError::ProtocolViolation)),
         }

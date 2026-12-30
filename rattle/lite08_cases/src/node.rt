@@ -533,6 +533,7 @@ impl Parts {
                     self.cancel(at);
                 }
             }
+            Told::Pause { .. } => {}
         }
         true
     }

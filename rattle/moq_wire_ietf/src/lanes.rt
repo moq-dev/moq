@@ -458,7 +458,7 @@ impl Pull {
                     if let (false, Some(source)) = (*has_begun, self.subs.get(&id).and_then(|sub| sub.source)) {
                         if at.group > *next {
                             // The peer lets go of old groups without a word.
-                            engine.drop_groups(source, Dropped { start: *next, end: at.group });
+                            engine.drop_groups(source, Dropped { start: *next, end: at.group, permanent: false });
                         }
                     }
                     *has_begun = true;
@@ -583,7 +583,7 @@ impl Pull {
         current.release(engine.slab());
         match Group::new(key, prev, 0, state, frames, engine.slab()) {
             Some(group) => engine.answer(number, Got::Group(group)),
-            None => engine.answer(number, Got::Gone { from: key, to: key.saturating_add(1) }),
+            None => engine.answer(number, Got::Drop { from: key, to: key.saturating_add(1), permanent: false }),
         }
     }
 
@@ -591,13 +591,10 @@ impl Pull {
     fn absent<E: Engine>(&mut self, id: u64, start: u64, end: u64, is_known: bool, engine: &mut E) {
         if let Some(sub) = self.subs.get(&id) {
             if let Some(source) = sub.source {
-                engine.drop_groups(source, Dropped { start, end });
+                engine.drop_groups(source, Dropped { start, end, permanent: is_known });
             }
         } else if let Some(fetch) = self.fetches.get(&id) {
-            engine.answer(
-                fetch.number,
-                if is_known { Got::Skipped { from: start, to: end } } else { Got::Gone { from: start, to: end } },
-            );
+            engine.answer(fetch.number, Got::Drop { from: start, to: end, permanent: is_known });
         }
     }
 
@@ -651,7 +648,7 @@ impl Pull {
                 let start = current.as_ref().map_or(next, |it| it.assembly.key.saturating_add(1));
                 let end = largest.group.saturating_add(1);
                 if start < end {
-                    engine.drop_groups(source, Dropped { start, end });
+                    engine.drop_groups(source, Dropped { start, end, permanent: false });
                 }
             }
             if is_newest && current.as_ref().map_or(false, |it| it.assembly.end_ts.is_none()) {
@@ -700,7 +697,7 @@ impl Pull {
             if current.is_open {
                 engine.end(source, key, Finish::Cut);
             } else if !current.is_cut {
-                engine.drop_groups(source, Dropped { start: key, end: key.saturating_add(1) });
+                engine.drop_groups(source, Dropped { start: key, end: key.saturating_add(1), permanent: false });
             }
             current.release(engine.slab());
             if !is_head {

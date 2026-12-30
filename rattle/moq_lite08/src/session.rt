@@ -1029,7 +1029,7 @@ impl<D: Dialect + Drop> Session<D> {
                 sub.ending = Some(TrackEnd { last_key, end_ts });
                 self.settle(id, engine);
             }
-            SubscribeAnswer::Drop { start, end } => engine.drop_groups(source, Dropped { start, end }),
+            SubscribeAnswer::Drop { start, end } => engine.drop_groups(source, Dropped { start, end, permanent: false }),
             SubscribeAnswer::Skip { key, prev } => match Id::new(key, live_prev(prev)) {
                 Some(id) => engine.skip(source, id),
                 None => return Err(Fault::Stream(StreamError::MalformedTrack)),
@@ -1152,7 +1152,7 @@ impl<D: Dialect + Drop> Session<D> {
             },
             mode: if timing { Mode::Timing } else { Mode::Payload },
             start: match span.from {
-                From::Key(key) => FetchStart::Key(key),
+                From::Key(key) | From::Position { key, .. } => FetchStart::Key(key),
                 From::Time(t) => FetchStart::Time(t),
                 From::LiveBack(back) => FetchStart::LiveBack(back),
             },

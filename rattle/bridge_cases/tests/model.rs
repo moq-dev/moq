@@ -254,3 +254,265 @@ fn routes_come_and_go() {
 	};
 	check(model, &[MOVING, LOST]);
 }
+
+/// Exhaustive `klaw` schedule over out-of-order streaming pulls, mid-group late joiners, and mid-group failover
+/// through `TrackReader` + `Coalescer` + `GroupCache`.
+#[test]
+fn streaming_pull_ooo_and_failover() {
+	use bridge_cases::{Action as Fetch, Got, Op, Prev, Reply, Start, State, Stop, World};
+	use net::ending;
+	use std::collections::{BTreeMap, BTreeSet};
+
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum PullEv {
+		JoinLate,
+		StepGroup(u64),
+		Poll(u64),
+		Disconnect,
+	}
+
+	struct PullModel;
+
+	struct PullSeen {
+		late_joined: bool,
+		disconnected: bool,
+		open_groups: Vec<u64>,
+		done_groups: Vec<u64>,
+	}
+
+	const KEYS: [u64; 3] = [5, 7, 8];
+	const FRAMES: u64 = 2;
+	const WHOLE: State = State::Complete { end_ts: None };
+
+	impl History for PullModel {
+		type Event = PullEv;
+		type Observation = PullSeen;
+
+		fn events(&self, _history: &[PullEv], seen: &PullSeen, out: &mut Vec<PullEv>) {
+			if !seen.late_joined {
+				out.push(PullEv::JoinLate);
+			}
+			for &k in &KEYS {
+				if !seen.done_groups.contains(&k) {
+					out.push(PullEv::StepGroup(k));
+				}
+			}
+			if !seen.open_groups.is_empty() {
+				out.push(PullEv::Poll(2));
+				if seen.late_joined {
+					out.push(PullEv::Poll(3));
+				}
+				if !seen.disconnected {
+					out.push(PullEv::Disconnect);
+				}
+			}
+		}
+
+		fn replay(&self, history: &[PullEv], cx: &mut ReplayCx) -> Result<PullSeen, Disabled> {
+			let mut world = World::with_window(1, 1 << 20, Some(5000), None, 65_536, 64, 256);
+			let Reply::Peer(p1) = world.take(Op::Connect) else { unreachable!() };
+			let Reply::Peer(p2) = world.take(Op::Connect) else { unreachable!() };
+			world.take(Op::Announce { peer: p1, node: 10, cost: 1 });
+			world.take(Op::Announce { peer: p2, node: 20, cost: 5 });
+			world.take(Op::Read { reader: 1, want: want(Join::Latest) });
+			let _ = world.take(Op::Action);
+			world.take(Op::Opened { source: 0, live_key: Some(9), max_age: None, has_ended: false });
+			while matches!(world.take(Op::Poll { reader: 1 }), Reply::Got(Got::Again)) {}
+
+			world.take(Op::Read { reader: 2, want: ending(Join::Key(5), Stop::BeforeKey(9)) });
+			while !matches!(world.take(Op::Poll { reader: 2 }), Reply::Got(Got::Pending)) {}
+			let mut active_fetch = match world.take(Op::Fetch) {
+				Reply::Fetch(Some((Fetch::Open { fetch, .. }, _))) => fetch,
+				other => panic!("expected fetch open: {other:?}"),
+			};
+			world.take(Op::Resolve { fetch: active_fetch, start: Some(5), end: Some(9), largest: Some(9) });
+			while !matches!(world.take(Op::Fetch), Reply::Fetch(None)) {}
+
+			let prev_of = |key: u64| match key {
+				5 => Prev::Group(4),
+				7 => Prev::Group(5),
+				8 => Prev::Group(7),
+				_ => Prev::Unknown,
+			};
+
+			let mut sent: BTreeMap<u64, u64> = BTreeMap::new();
+			let mut done: BTreeSet<u64> = BTreeSet::new();
+			let mut late_joined = false;
+			let mut disconnected = false;
+			let mut dup_open = false;
+			let mut got_frames: [BTreeMap<u64, u64>; 2] = [BTreeMap::new(), BTreeMap::new()];
+			let mut got_done: [BTreeSet<u64>; 2] = [BTreeSet::new(), BTreeSet::new()];
+			let mut finished = [false; 2];
+
+			let drain_reader = |world: &mut World,
+			                    reader: u64,
+			                    got_frames: &mut [BTreeMap<u64, u64>; 2],
+			                    got_done: &mut [BTreeSet<u64>; 2],
+			                    finished: &mut [bool; 2],
+			                    cx: &mut ReplayCx| {
+				let idx = (reader - 2) as usize;
+				for _ in 0..100 {
+					match world.take(Op::Poll { reader }) {
+						Reply::Got(Got::Pending) => break,
+						Reply::Got(Got::Again) => {}
+						Reply::Got(Got::Group { key, frames, state }) => {
+							cx.require(frames == FRAMES && state == WHOLE, "cached group complete");
+							cx.require(got_done[idx].insert(key), "group delivered once");
+							cx.require(got_frames[idx].insert(key, frames).is_none(), "whole group not after streamed prefix");
+						}
+						Reply::Got(Got::PullOpen { key, frame }) => {
+							cx.require(frame == 0, "pull starts at frame 0");
+							cx.require(got_frames[idx].insert(key, 0).is_none(), "pull opened once");
+						}
+						Reply::Got(Got::Frame { key, index }) => {
+							let next = got_frames[idx].entry(key).or_insert(0);
+							cx.require(index == *next, "contiguous pull frames");
+							*next += 1;
+						}
+						Reply::Got(Got::End { key, frames, state }) => {
+							cx.require(frames == FRAMES && state == WHOLE, "pull ended complete");
+							cx.require(got_done[idx].insert(key), "pull ended once");
+						}
+						Reply::Got(Got::Finished) => {
+							finished[idx] = true;
+							break;
+						}
+						_ => cx.require(false, "unexpected got"),
+					}
+				}
+			};
+
+			for &ev in history {
+				match ev {
+					PullEv::JoinLate => {
+						late_joined = true;
+						world.take(Op::Read { reader: 3, want: ending(Join::Key(5), Stop::BeforeKey(9)) });
+						drain_reader(&mut world, 3, &mut got_frames, &mut got_done, &mut finished, cx);
+						while let Reply::Fetch(Some((act, _))) = world.take(Op::Fetch) {
+							if matches!(act, Fetch::Open { .. }) {
+								dup_open = true;
+							}
+						}
+						cx.require(!dup_open, "no duplicate upstream fetch on late join");
+					}
+					PullEv::StepGroup(key) => {
+						if done.contains(&key) {
+							continue;
+						}
+						match sent.get(&key).copied() {
+							None => {
+								world.take(Op::PullOpen { fetch: active_fetch, key, prev: prev_of(key), frame_start: 0 });
+								world.take(Op::PullFrame { fetch: active_fetch, key, index: 0, len: 40 });
+								sent.insert(key, 1);
+							}
+							Some(n) if n < FRAMES => {
+								world.take(Op::PullFrame { fetch: active_fetch, key, index: n, len: 40 });
+								sent.insert(key, n + 1);
+							}
+							Some(_) => {
+								world.take(Op::PullEnd { fetch: active_fetch, key, state: WHOLE });
+								done.insert(key);
+							}
+						}
+						while let Reply::Fetch(Some((act, _))) = world.take(Op::Fetch) {
+							if matches!(act, Fetch::Open { .. }) {
+								dup_open = true;
+							}
+						}
+					}
+					PullEv::Poll(reader) => {
+						drain_reader(&mut world, reader, &mut got_frames, &mut got_done, &mut finished, cx);
+					}
+					PullEv::Disconnect => {
+						disconnected = true;
+						world.take(Op::Leave { peer: p1 });
+						world.take(Op::PullDisconnected { fetch: active_fetch });
+						let mut reopened = false;
+						while let Reply::Fetch(Some((act, _))) = world.take(Op::Fetch) {
+							if let Fetch::Open { fetch, span, .. } = act {
+								reopened = true;
+								active_fetch = fetch;
+								if let Some(&n) = sent.get(&5) {
+									if !done.contains(&5) && n > 0 {
+										cx.require(
+											span.from == Start::Position { key: 5, frame: n },
+											"resumes at exact Position(5, n)",
+										);
+									}
+								}
+								world.take(Op::Resolve { fetch, start: Some(5), end: Some(9), largest: Some(9) });
+								for (&k, &n) in &sent {
+									if !done.contains(&k) {
+										world.take(Op::PullOpen {
+											fetch,
+											key: k,
+											prev: prev_of(k),
+											frame_start: n,
+										});
+									}
+								}
+							}
+						}
+						if done.len() < KEYS.len() {
+							cx.require(reopened, "disconnect re-opens on alternate route");
+						}
+					}
+				}
+			}
+
+			let seen = PullSeen {
+				late_joined,
+				disconnected,
+				open_groups: sent.keys().copied().filter(|k| !done.contains(k)).collect(),
+				done_groups: done.iter().copied().collect(),
+			};
+
+			// Finish all remaining groups and verify every reader completes cleanly with zero leaks.
+			for &key in &KEYS {
+				if done.contains(&key) {
+					continue;
+				}
+				let start_n = match sent.get(&key).copied() {
+					None => {
+						world.take(Op::PullOpen { fetch: active_fetch, key, prev: prev_of(key), frame_start: 0 });
+						0
+					}
+					Some(n) => n,
+				};
+				for index in start_n..FRAMES {
+					world.take(Op::PullFrame { fetch: active_fetch, key, index, len: 40 });
+				}
+				world.take(Op::PullEnd { fetch: active_fetch, key, state: WHOLE });
+				done.insert(key);
+			}
+			world.take(Op::FinishFetch { fetch: active_fetch, is_failed: false });
+			while !matches!(world.take(Op::Fetch), Reply::Fetch(None)) {}
+
+			let readers: &[u64] = if late_joined { &[2, 3] } else { &[2] };
+			for &r in readers {
+				drain_reader(&mut world, r, &mut got_frames, &mut got_done, &mut finished, cx);
+				let idx = (r - 2) as usize;
+				for &key in &KEYS {
+					cx.require(
+						got_frames[idx].get(&key).copied() == Some(FRAMES) && got_done[idx].contains(&key),
+						"reader got every group and frame",
+					);
+				}
+				cx.require(finished[idx], "reader finished");
+			}
+			cx.require(!dup_open, "zero duplicate upstream opens");
+			cx.require(world.close(), "zero slab leaks");
+			Ok(seen)
+		}
+	}
+
+	let report = klaw::history(PullModel)
+		.up_to(5)
+		.cover("ooo complete ahead of 5 + late join", |_, s| {
+			s.late_joined && s.open_groups.contains(&5) && s.done_groups.contains(&8)
+		})
+		.cover("mid-group disconnect", |_, s| s.disconnected)
+		.check()
+		.unwrap_or_else(|e| panic!("{e}"));
+	eprintln!("streaming_pull_ooo_and_failover: {} histories", report.stats.distinct);
+}

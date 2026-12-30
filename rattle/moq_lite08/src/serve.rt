@@ -548,7 +548,7 @@ impl Live {
                 }
             }
         }
-        if let Some(Dropped { start, end }) = view.next_drop(&mut self.drops) {
+        if let Some(Dropped { start, end, permanent: _ }) = view.next_drop(&mut self.drops) {
             // Those before it began may be old ones, which aren't its.
             let start = start.max(self.from);
             if start < end {

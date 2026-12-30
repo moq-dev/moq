@@ -1,74 +1,161 @@
 //! Whoever answers a fetch, and how the answers get to those who wait.
 
-use group_cache::group::Group;
+use group_cache::group::{Cut, Frame, Group, Prev, State};
 use slab_store::store::StreamSlab;
 
-use crate::coalesce::{Action, Coalescer};
+use crate::coalesce::{Action, Coalescer, EndResult};
+use crate::inflight::{FrameResult, OpenResult, Pause};
 use crate::span::Span;
 
-/// What a handler says of a fetch, in the order in which `FETCH`'s answers come.
+/// What a handler says of a fetch.
 pub enum Answer {
-    /// `FETCH_OK`: the span starts with the group at `start`, or has none, and has no key from `end` on.
-    Resolved { start: Option<u64>, end: Option<u64> },
-    /// A group is there as a whole, or as much of it as the handler has. Its state says who knows that nothing is missing:
-    /// `Declared` is for a handler that is the original publisher, and any other says `Truncated`.
+    /// `SUBSCRIBE_OK` / `FETCH_OK`: the span starts with `start`, has no key from `end` on, and `largest` is `Largest Key`.
+    Resolved { start: Option<u64>, end: Option<u64>, largest: Option<u64> },
+    /// A whole group already assembled (e.g. legacy `moq-lite-01..07` or `moq-transport` adapters).
     Group(Group),
-    /// No group exists from one key up to the other, nor ever will.
-    Skipped { from: u64, to: u64 },
-    /// The handler can't serve what may be there. It holds for this fetch alone, so nothing remembers it.
-    Gone { from: u64, to: u64 },
+    /// A pulled group begins streaming, starting at `frame_start`.
+    GroupOpen { key: u64, prev: Prev, frame_start: u64 },
+    /// The next frame of an in-flight pulled group.
+    GroupFrame { key: u64, frame: Frame },
+    /// An in-flight pulled group finished.
+    GroupEnd { key: u64, state: State },
+    /// No group will be delivered for `[from, to)` on this fetch.
+    /// `permanent == true`: proven empty (cacheable in ledger & `GroupCache`).
+    /// `permanent == false`: dropped / evicted / unavailable for this fetch only (never cached as empty).
+    Drop { from: u64, to: u64, permanent: bool },
     /// That was all.
     End,
     /// It can't answer.
     Failed,
 }
 
+/// What [`step`] delivers to the cache and readers after `Coalescer` updates lane and in-flight state.
+pub enum Delivered {
+    Resolved { start: Option<u64>, end: Option<u64>, largest: Option<u64> },
+    Group(Group),
+    GroupOpen { key: u64, prev: Prev, frame_start: u64 },
+    /// An in-range `GroupOpen` was deferred at capacity (handler ignored `Pause::Opens`); readers re-ask `key` on end.
+    GroupDeferred { key: u64 },
+    GroupFrame { key: u64 },
+    GroupEnd { key: u64, state: State, sealed: Option<Group> },
+    Drop { from: u64, to: u64, permanent: bool },
+    End,
+    Failed,
+}
+
 /// An upstream session, an archive or a transcoder. It is pulled from: it does nothing until it is asked, and holds back its
-/// source while nobody takes its answers.
+/// source while paused or while nobody takes its answers.
 pub trait FetchHandler {
     fn open(&mut self, fetch: u64, span: Span, is_probe: bool, priority: i8);
 
     fn update(&mut self, fetch: u64, priority: i8);
 
+    /// Pull backpressure: `Pause::Opens` withholds new `GroupOpen`/`Group` while open groups continue;
+    /// `Pause::All` withholds all stream data for `fetch` until resumed.
+    fn pause(&mut self, fetch: u64, pause: Pause);
+
     /// Nobody waits any more. No answer to this fetch may follow.
     fn cancel(&mut self, fetch: u64);
 
-    /// The next answer to any fetch, or `None` if there is none yet, and then it has to wake its caller once there is.
+    /// The next answer to any unpaused fetch, or `None` if there is none yet.
     fn next(&mut self, slab: &mut StreamSlab) -> Option<(u64, Answer)>;
 }
 
 /// What a [`step`] did.
 pub enum Step {
-    /// It told the handler something. Take another.
+    /// It told the handler something (or absorbed a duplicate/ignored event). Take another.
     Told,
-    /// The handler answered. Give this to the cache, and to each of the [`Coalescer::readers`] of the fetch, even if the
-    /// cache has no room for it.
-    Got { fetch: u64, answer: Answer },
+    /// The handler answered. Give this to the cache, and to each of the [`Coalescer::readers`] of the fetch.
+    Got { fetch: u64, answer: Delivered },
     /// Nothing is left to do for now.
     Idle,
 }
 
+/// Releases any slab slices owned by an [`Answer`] that won't be handed to [`step`].
+pub fn release_answer(answer: Answer, slab: &mut StreamSlab) {
+    match answer {
+        Answer::Group(group) => group.release(slab),
+        Answer::GroupFrame { key: _, frame } => frame.release(slab),
+        Answer::Resolved { .. }
+        | Answer::GroupOpen { .. }
+        | Answer::GroupEnd { .. }
+        | Answer::Drop { .. }
+        | Answer::End
+        | Answer::Failed => {}
+    }
+}
+
+/// Releases any slab slices owned by a [`Delivered`] event.
+pub fn release_delivered(delivered: Delivered, slab: &mut StreamSlab) {
+    match delivered {
+        Delivered::Group(group) => group.release(slab),
+        Delivered::GroupEnd { key: _, state: _, sealed } => {
+            if let Some(group) = sealed {
+                group.release(slab);
+            }
+        }
+        Delivered::Resolved { start: _, end: _, largest: _ }
+        | Delivered::GroupOpen { key: _, prev: _, frame_start: _ }
+        | Delivered::GroupDeferred { key: _ }
+        | Delivered::GroupFrame { key: _ }
+        | Delivered::Drop { from: _, to: _, permanent: _ }
+        | Delivered::End
+        | Delivered::Failed => {}
+    }
+}
+
 /// Takes one step between a track's waiters and its handler. The caller decides how many to take in a row.
 pub fn step<H: FetchHandler>(coalescer: &mut Coalescer, handler: &mut H, slab: &mut StreamSlab) -> Step {
-    if let Some(action) = coalescer.next_action() {
+    if let Some(action) = coalescer.next_action(slab) {
         match action {
             Action::Open { fetch, span, is_probe, priority } => handler.open(fetch, span, is_probe, priority),
             Action::Update { fetch, priority } => handler.update(fetch, priority),
+            Action::Pause { fetch, pause } => handler.pause(fetch, pause),
             Action::Cancel { fetch } => handler.cancel(fetch),
         }
         return Step::Told;
     }
     let Some((fetch, answer)) = handler.next(slab) else { return Step::Idle };
-    match &answer {
-        Answer::Resolved { start, end } => coalescer.resolved(fetch, *start, *end),
-        Answer::Group(group) => {
-            let key = group.key();
-            coalescer.passed(fetch, group.prev().floor(key), key.saturating_add(1), true);
+    let delivered = match answer {
+        Answer::Resolved { start, end, largest } => {
+            coalescer.resolved(fetch, start, end, largest);
+            Delivered::Resolved { start, end, largest }
         }
-        Answer::Skipped { from, to } | Answer::Gone { from, to } => coalescer.passed(fetch, *from, *to, false),
-        // Those who wait for the end get to know from the coalescer.
-        Answer::End => coalescer.end(fetch, false),
-        Answer::Failed => coalescer.end(fetch, true),
-    }
-    Step::Got { fetch, answer }
+        Answer::Group(group) => {
+            coalescer.passed_group(fetch, &group, slab);
+            Delivered::Group(group)
+        }
+        Answer::GroupOpen { key, prev, frame_start } => match coalescer.group_open(fetch, key, prev, frame_start, slab) {
+            OpenResult::Opened => Delivered::GroupOpen { key, prev, frame_start },
+            OpenResult::Capacity => Delivered::GroupDeferred { key },
+            OpenResult::Truncated => {
+                Delivered::GroupEnd { key, state: State::Incomplete(Cut::Truncated), sealed: None }
+            }
+            OpenResult::Resumed | OpenResult::Rejected => return Step::Told,
+        },
+        Answer::GroupFrame { key, frame } => match coalescer.group_frame(fetch, key, frame, slab) {
+            FrameResult::Accepted => Delivered::GroupFrame { key },
+            FrameResult::Truncated => {
+                Delivered::GroupEnd { key, state: State::Incomplete(Cut::Truncated), sealed: None }
+            }
+            FrameResult::Ignored => return Step::Told,
+        },
+        Answer::GroupEnd { key, state } => match coalescer.group_end(fetch, key, state, slab) {
+            EndResult::Ended(sealed) => Delivered::GroupEnd { key, state, sealed },
+            EndResult::Ignored => return Step::Told,
+        },
+        Answer::Drop { from, to, permanent } => {
+            coalescer.drop_range(fetch, from, to, permanent, slab);
+            Delivered::Drop { from, to, permanent }
+        }
+        Answer::End => {
+            coalescer.end(fetch, false, slab);
+            Delivered::End
+        }
+        Answer::Failed => {
+            coalescer.end(fetch, true, slab);
+            Delivered::Failed
+        }
+    };
+    Step::Got { fetch, answer: delivered }
 }

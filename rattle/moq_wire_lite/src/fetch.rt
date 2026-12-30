@@ -7,7 +7,8 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use fetch_coalesce::handler::{Answer, FetchHandler};
+use fetch_coalesce::handler::{Answer, FetchHandler, release_answer};
+use fetch_coalesce::inflight::Pause;
 use fetch_coalesce::span::{self, Order, Span};
 use group_cache::group::{Cut, Frame, Group, Prev, State, release_all};
 use live_track::id;
@@ -66,8 +67,8 @@ struct Fetch {
 
 fn range(span: Span, priority: i8) -> Range {
     let start = match span.from {
-        span::Start::Key(0) => Anchor::None,
-        span::Start::Key(group) => Anchor::Position { group, frame: 0 },
+        span::Start::Key(0) | span::Start::Position { key: 0, .. } => Anchor::None,
+        span::Start::Key(group) | span::Start::Position { key: group, .. } => Anchor::Position { group, frame: 0 },
         span::Start::Time(t) => Anchor::Time(t),
         span::Start::LiveBack(millis) => Anchor::Live { is_latest: millis == 0, max_age: Some(Duration::from_millis(millis)) },
     };
@@ -285,8 +286,12 @@ impl Fetches {
                     it.range.end = Anchor::Position { group: limit, frame: 0 };
                     self.calls.push_back(Call::Bound { fetch, range: it.range });
                 }
+                let largest = match edge {
+                    Edge::Largest { group, .. } => Some(group),
+                    Edge::Unknown | Edge::Empty => None,
+                };
                 let start = if from < limit { Some(from) } else { None };
-                self.answers.push_back((fetch, Answer::Resolved { start, end: Some(limit) }));
+                self.answers.push_back((fetch, Answer::Resolved { start, end: Some(limit), largest }));
             }
             Response::End { group } => match it.span {
                 Some((from, to)) => {
@@ -303,17 +308,17 @@ impl Fetches {
                 None => {
                     // It ended before this began.
                     it.span = Some((group, group));
-                    self.answers.push_back((fetch, Answer::Resolved { start: None, end: Some(group) }));
+                    self.answers.push_back((fetch, Answer::Resolved { start: None, end: Some(group), largest: None }));
                 }
             },
             Response::Drop { start, end } | Response::Old { start, end, .. } => {
                 it.told.mark(start, end);
-                self.answers.push_back((fetch, Answer::Gone { from: start, to: end }));
+                self.answers.push_back((fetch, Answer::Drop { from: start, to: end, permanent: false }));
             }
             Response::Skip { start, end } => {
                 it.told.mark(start, end);
                 it.proven.skip(start, end);
-                self.answers.push_back((fetch, Answer::Skipped { from: start, to: end }));
+                self.answers.push_back((fetch, Answer::Drop { from: start, to: end, permanent: true }));
             }
         }
         if self.fetches[at].told.len() > MAX_TOLD {
@@ -404,7 +409,7 @@ impl Fetches {
         };
         if frames.is_empty() {
             frames.destroy_empty();
-            self.answers.push_back((fetch, Answer::Gone { from: key, to: key.saturating_add(1) }));
+            self.answers.push_back((fetch, Answer::Drop { from: key, to: key.saturating_add(1), permanent: false }));
         } else {
             it.held.push((key, state, frames));
         }
@@ -443,11 +448,11 @@ impl Fetches {
         // It had them, but not any more.
         if it.from < from {
             it.told.mark(it.from, from);
-            self.answers.push_back((fetch, Answer::Gone { from: it.from, to: from }));
+            self.answers.push_back((fetch, Answer::Drop { from: it.from, to: from, permanent: false }));
         }
         if let (Some(whole), true) = (it.whole, limit < asked) {
             it.whole = Some(limit);
-            self.answers.push_back((fetch, Answer::Gone { from: limit, to: whole }));
+            self.answers.push_back((fetch, Answer::Drop { from: limit, to: whole, permanent: false }));
         }
         it.span = Some((it.from, limit));
         self.fetches[at].trim(slab);
@@ -473,7 +478,7 @@ impl Fetches {
             };
             self.answers.push_back(match Group::new(key, prev, 0, state, frames, slab) {
                 Some(group) => (fetch, Answer::Group(group)),
-                None => (fetch, Answer::Gone { from: key, to: key.saturating_add(1) }),
+                None => (fetch, Answer::Drop { from: key, to: key.saturating_add(1), permanent: false }),
             });
         }
         if it.is_over() {
@@ -517,10 +522,7 @@ impl Fetches {
 }
 
 fn release(answer: Answer, slab: &mut StreamSlab) {
-    match answer {
-        Answer::Group(group) => group.release(slab),
-        Answer::Resolved { .. } | Answer::Skipped { .. } | Answer::Gone { .. } | Answer::End | Answer::Failed => {}
-    }
+    release_answer(answer, slab);
 }
 
 impl FetchHandler for Fetches {
@@ -560,6 +562,8 @@ impl FetchHandler for Fetches {
         self.gone.push(it);
         self.calls.push_back(Call::Reset { fetch });
     }
+
+    fn pause(&mut self, _fetch: u64, _pause: Pause) {}
 
     fn next(&mut self, slab: &mut StreamSlab) -> Option<(u64, Answer)> {
         if let Some(it) = self.gone.pop() {

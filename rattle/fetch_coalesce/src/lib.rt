@@ -1,8 +1,8 @@
 //! What a track's requests for past groups need of upstream: each group once, however many ask for it.
 //!
-//! [`request`](request::request) takes out what the cache answers. A [`Coalescer`] shares what is left between the fetches that are under way, and
-//! says what to send. A [`FetchHandler`](handler::FetchHandler) is whoever answers: an upstream session, an archive, or a
-//! transcoder.
+//! [`request`](request::request) takes out what the cache answers. A [`Coalescer`] shares what is left between the fetches that are under way,
+//! holds currently-arriving pulled groups in a bounded in-flight buffer for frame-by-frame fan-out, and says what to send.
+//! A [`FetchHandler`](handler::FetchHandler) is whoever answers: an upstream session, an archive, or a transcoder.
 //!
 //! It does no I/O and takes no lock. A track's owner calls it, and drains [`Coalescer::next_action`] and
 //! [`Coalescer::settled`] after each call.
@@ -13,10 +13,12 @@
 pub mod clip;
 pub mod coalesce;
 pub mod handler;
+pub mod inflight;
 mod lanes;
 pub mod owed;
 pub mod request;
 pub mod span;
 
 pub use coalesce::Coalescer;
+pub use inflight::{DEFAULT_WINDOW, FrameResult, MAX_FRAME_BYTES, MAX_FRAME_EXT, MAX_INFLIGHT, MAX_PER_LANE, PullStep, StreamInfo};
 pub use lanes::Edge;

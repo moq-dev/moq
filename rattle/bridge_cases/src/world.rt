@@ -6,7 +6,8 @@ use std::slot::{self as room, Slot};
 use std::time::Duration;
 
 use fetch_coalesce::coalesce::{Action as Fetch, Coalescer};
-use fetch_coalesce::handler::{Answer, FetchHandler};
+use fetch_coalesce::handler::{Answer, FetchHandler, release_answer};
+use fetch_coalesce::inflight::{Pause, PullStep};
 use fetch_coalesce::span::{End as Until, Order, Span};
 use group_cache::group::{self as held, Cut, Group, Prev, State};
 use group_cache::shard::Shard;
@@ -36,6 +37,8 @@ const TIMESCALE: u64 = 1000;
 pub enum Join {
     Latest,
     Live { max_delay: Option<u64> },
+    Key(u64),
+    Position { group: u64, frame: u64 },
     Time(u64),
     Oldest,
 }
@@ -107,17 +110,23 @@ pub enum Op {
     EndGroup { source: u64, key: u64, finish: Finish },
     Skip { source: u64, key: u64, prev: Prev },
     Drop { source: u64, start: u64, end: u64 },
+    DropPermanent { source: u64, start: u64, end: u64 },
     Finish { source: u64, last_key: Option<u64> },
     Closed { source: u64 },
     Failed { source: u64 },
 
     // The fetches upstream.
     Fetch,
-    Resolve { fetch: u64, start: Option<u64>, end: Option<u64> },
+    Resolve { fetch: u64, start: Option<u64>, end: Option<u64>, largest: Option<u64> },
     Bring { fetch: u64, key: u64, prev: Prev, state: State, frames: u64, len: u32 },
+    PullOpen { fetch: u64, key: u64, prev: Prev, frame_start: u64 },
+    PullFrame { fetch: u64, key: u64, index: u64, len: u32 },
+    PullEnd { fetch: u64, key: u64, state: State },
     Gone { fetch: u64, start: u64, end: u64 },
     Skipped { fetch: u64, start: u64, end: u64 },
+    PullDisconnected { fetch: u64 },
     FinishFetch { fetch: u64, is_failed: bool },
+    IsPullPaused { fetch: u64 },
 
     // The peers that are served.
     Serve { sub: u64, peer: u64, start: Option<(u64, u64)>, priority: i8, max_delay: Option<u64> },
@@ -125,6 +134,8 @@ pub enum Op {
     Unserve { sub: u64 },
     Next { sub: u64 },
     ServeFetch { sub: u64, peer: u64, span: Span, priority: i8 },
+    ServeFetchOrdered { sub: u64, peer: u64, span: Span, priority: i8 },
+    Locate { sub: u64, peer: u64, span: Span, priority: i8 },
     UpdateFetch { sub: u64, priority: i8 },
 
     /// The next reader, subscription, or fetch that has to be polled.
@@ -139,14 +150,17 @@ pub enum Op {
 pub enum Got {
     /// A whole group of the past.
     Group { key: u64, frames: u64, state: State },
+    /// An in-flight pulled group streaming frame-by-frame, from this frame on.
+    PullOpen { key: u64, frame: u64 },
     /// A live group, from this frame on.
     Open { key: u64, frame: u64 },
     Frame { key: u64, index: u64 },
-    /// The live group had this many frames.
+    /// The live or pulled group had this many frames.
     End { key: u64, frames: u64, state: State },
     /// It was too slow for the rest of the group, or that was taken back.
     Lost { key: u64 },
     Skipped { key: u64 },
+    PermanentDrop { start: u64, end: u64 },
     Dropped { start: u64, end: u64 },
     Finished,
     Failed,
@@ -168,8 +182,11 @@ pub enum Sent {
     Finish { last_key: Option<u64> },
     /// The subscription or the fetch was reset.
     Failed,
-    Resolved { start: Option<u64>, end: Option<u64> },
+    Resolved { start: Option<u64>, end: Option<u64>, largest: Option<u64> },
     Group { key: u64, prev: Prev, state: State, frames: u64, len: u32 },
+    PullOpen { key: u64, prev: Prev, first: u64 },
+    PullFrame { key: u64, index: u64, len: u32 },
+    PullEnd { key: u64, state: State },
     Skipped { start: u64, end: u64 },
     Gone { start: u64, end: u64 },
     Done,
@@ -192,6 +209,8 @@ pub enum Reply {
     Done,
     Closed,
     Refused,
+    Was(bool),
+    Pause(Pause),
     Peer(u64),
     Got(Got),
     Sent(Sent),
@@ -221,6 +240,10 @@ impl FetchHandler for Upstream {
 
     fn cancel(&mut self, fetch: u64) {
         self.told.push_back(Fetch::Cancel { fetch });
+    }
+
+    fn pause(&mut self, fetch: u64, pause: Pause) {
+        self.told.push_back(Fetch::Pause { fetch, pause });
     }
 
     fn next(&mut self, _slab: &mut StreamSlab) -> Option<(u64, Answer)> {
@@ -263,6 +286,14 @@ struct View {
     ask: Ask,
     seat: Option<Seat>,
     cursors: VecDeque<Cursor>,
+    pull_cursors: VecDeque<(u64, Prev, u64)>,
+}
+
+/// What a served fetch tracks beside its [`Past`].
+#[derive(Drop)]
+struct ServedFetch {
+    order: Order,
+    pull_cursors: VecDeque<(u64, u64)>,
 }
 
 /// A live subscription of a peer.
@@ -301,8 +332,8 @@ struct Parts {
     waiting: Numbered,
     views: BTreeMap<u64, View>,
     servers: BTreeMap<u64, Server>,
-    /// Which groups each fetch of a peer wants first.
-    served: BTreeMap<u64, Order>,
+    /// Which groups each fetch of a peer wants first, plus any active in-flight pull cursors.
+    served: BTreeMap<u64, ServedFetch>,
     woken: Vec<Owed>,
     ready: VecDeque<u64>,
     now: Instant,
@@ -325,6 +356,8 @@ fn subscription(want: Want) -> Subscription {
         start: match want.start {
             Join::Latest => First::Latest,
             Join::Live { max_delay } => First::Live { max_delay: max_delay.map(millis) },
+            Join::Key(key) => First::Key(key),
+            Join::Position { group, frame } => First::Position { group, frame },
             Join::Time(t) => First::Time(t),
             Join::Oldest => First::Oldest,
         },
@@ -447,6 +480,73 @@ fn check(slab: &StreamSlab, group: &Group) -> Result<u32, u64> {
     Ok(len)
 }
 
+/// Validates a single held frame against the deterministic bytes for `(key, index)`.
+fn check_held_frame(slab: &StreamSlab, frame: &held::Frame, key: u64, index: u64) -> Option<u32> {
+    let mut at: u64 = 0;
+    if let Some(piece) = &frame.payload {
+        let bytes = slab.get(piece)?;
+        for it in bytes {
+            if *it != byte(key, index, at) {
+                return None;
+            }
+            at = at.saturating_add(1);
+        }
+    }
+    'rest: for piece in frame.rest.iter() {
+        let bytes = slab.get(piece)?;
+        for it in bytes {
+            if *it != byte(key, index, at) {
+                return None;
+            }
+            at = at.saturating_add(1);
+        }
+    }
+    Some(u32::try_from(at).unwrap_or(u32::MAX))
+}
+
+/// Builds a single held frame of `len` bytes split across slab slices as needed.
+fn make_held_frame(slab: &mut StreamSlab, key: u64, index: u64, len: u32) -> Option<held::Frame> {
+    let mut frame = held::Frame {
+        ts: key.saturating_add(index),
+        payload: None,
+        rest: Vec::new(),
+        inflated_size: None,
+        ext: None,
+    };
+    let mut written: u64 = 0;
+    let total = len as u64;
+    let mut chunk: Vec<u8> = Vec::new();
+    let max_chunks = (len / 4096).saturating_add(1);
+    'chunks: for _ in 0..max_chunks {
+        if written >= total {
+            break;
+        }
+        let step = total.saturating_sub(written).min(4096);
+        chunk.clear();
+        'fill: for offset in 0..step {
+            chunk.push(byte(key, index, written.saturating_add(offset)));
+        }
+        let mut rest = chunk.as_slice();
+        'pieces: for _ in 0..=step {
+            if rest.is_empty() {
+                break;
+            }
+            let Some(piece) = slab.append(rest) else {
+                frame.release(slab);
+                return None;
+            };
+            rest = rest.split_at_checked(piece.len() as usize).map_or(&[], |it| it.1);
+            if frame.payload.is_none() {
+                frame.payload = Some(piece);
+            } else {
+                frame.rest.push(piece);
+            }
+        }
+        written = written.saturating_add(step);
+    }
+    Some(frame)
+}
+
 fn live(prev: Prev) -> id::Prev {
     match prev {
         Prev::First => id::Prev::First,
@@ -505,10 +605,7 @@ fn make(slab: &mut StreamSlab, key: u64, prev: Prev, state: State, frames: u64, 
 }
 
 fn drop_answer(answer: Answer, slab: &mut StreamSlab) {
-    match answer {
-        Answer::Group(group) => group.release(slab),
-        Answer::Resolved { .. } | Answer::Skipped { .. } | Answer::Gone { .. } | Answer::End | Answer::Failed => {}
-    }
+    release_answer(answer, slab);
 }
 
 /// What a peer is told first, and where its groups begin. `None` until that is known.
@@ -577,10 +674,13 @@ impl Server {
                 Step::Skipped => {}
             }
         }
-        if let Some(Dropped { start, end }) = line.next_drop(&mut self.drops) {
+        if let Some(Dropped { start, end, permanent }) = line.next_drop(&mut self.drops) {
             // Those before it began may be old ones, which aren't its.
             let start = start.max(self.from);
-            return if start < end { Sent::Drop { start, end } } else { Sent::Again };
+            if start < end {
+                return if permanent { Sent::Skipped { start, end } } else { Sent::Drop { start, end } };
+            }
+            return Sent::Again;
         }
         if let Some((id, first)) = self.parked {
             let key = id.key();
@@ -641,20 +741,58 @@ impl Server {
 }
 
 impl View {
-    /// The next frame of the live groups that it reads, oldest first.
-    fn next(&mut self, track: &LiveTrack, slab: &StreamSlab, now: Instant) -> Option<Got> {
+    /// The next frame of the live groups that it reads, oldest first, respecting per-key `max_delay` exemption.
+    fn next(&mut self, track: &LiveTrack, reader: &mut TrackReader, slab: &StreamSlab, now: Instant) -> Option<Got> {
         'cursors: for _ in 0..self.cursors.len() {
             let mut cursor = self.cursors.pop_front()?;
             let key = cursor.key();
-            match track.next_frame(&mut cursor, now, self.ask.max_delay) {
+            let max_delay = reader.max_delay_for(key);
+            match track.next_frame(&mut cursor, now, max_delay) {
                 Step::Frame { index, frame } => {
                     let is_right = read(slab, &frame.payload, key, index).is_some();
                     self.cursors.push_front(cursor);
                     return Some(if is_right { Got::Frame { key, index } } else { Got::Garbled { key, index } });
                 }
                 Step::Pending => self.cursors.push_back(cursor),
-                Step::End(end) => return Some(Got::End { key, frames: cursor.frame(), state: state(end) }),
-                Step::Skipped | Step::Evicted { .. } | Step::Stale => return Some(Got::Lost { key }),
+                Step::End(end) => {
+                    reader.finish_live(key);
+                    return Some(Got::End { key, frames: cursor.frame(), state: state(end) });
+                }
+                Step::Skipped | Step::Evicted { .. } | Step::Stale => {
+                    reader.finish_live(key);
+                    return Some(Got::Lost { key });
+                }
+            }
+        }
+        None
+    }
+
+    /// The next frame of any in-flight pulled group streaming through `Coalescer`.
+    fn next_pull(
+        &mut self,
+        waiter: u64,
+        reader: &mut TrackReader,
+        line: &Line,
+        coalescer: &mut Coalescer,
+        slab: &mut StreamSlab,
+    ) -> Option<Got> {
+        'pull: for _ in 0..self.pull_cursors.len() {
+            let (key, prev, expected) = self.pull_cursors.pop_front()?;
+            match coalescer.next_pull_frame(waiter, key, slab) {
+                PullStep::Frame { index, frame } => {
+                    let is_right = check_held_frame(slab, frame, key, index).is_some();
+                    self.pull_cursors.push_front((key, prev, index.saturating_add(1)));
+                    return Some(if is_right { Got::Frame { key, index } } else { Got::Garbled { key, index } });
+                }
+                PullStep::Pending => self.pull_cursors.push_back((key, prev, expected)),
+                PullStep::End(state) => {
+                    if state == State::Incomplete(Cut::Truncated) {
+                        reader.pull_truncated(key, prev, expected, line);
+                    }
+                    return Some(Got::End { key, frames: expected, state });
+                }
+                PullStep::Skipped => return Some(Got::Skipped { key }),
+                PullStep::Evicted { .. } => return Some(Got::Lost { key }),
             }
         }
         None
@@ -663,6 +801,18 @@ impl View {
 
 impl Parts {
     fn new(node: u64, capacity: u64, standby: Option<u64>, max_age: Option<u64>) -> Option<Parts> {
+        Parts::with_window(node, capacity, standby, max_age, fetch_coalesce::DEFAULT_WINDOW, 1 << 16, 256)
+    }
+
+    fn with_window(
+        node: u64,
+        capacity: u64,
+        standby: Option<u64>,
+        max_age: Option<u64>,
+        pull_window: u64,
+        slab_blocks: u32,
+        slab_block_bytes: u32,
+    ) -> Option<Parts> {
         let now = Instant::from_nanos(1_000_000_000_000);
         let me = NodeName::new(NodeId::new(node)?);
         let identity = "cam".parse().ok()?;
@@ -681,7 +831,7 @@ impl Parts {
         shard.open(0, max_age.map(millis));
         let bridge = TrackBridge::new(name.id(), track.id());
         Some(Parts {
-            slab: StreamSlab::new(256, 1 << 16),
+            slab: StreamSlab::new(slab_block_bytes, slab_blocks),
             shard,
             routes,
             monitor,
@@ -690,7 +840,7 @@ impl Parts {
             scope,
             route: None,
             bridge,
-            coalescer: Coalescer::new(),
+            coalescer: Coalescer::with_window(pull_window),
             upstream: Upstream { told: VecDeque::new(), answers: VecDeque::new() },
             waiting: Numbered { readers: Vec::new(), fetches: Vec::new() },
             views: BTreeMap::new(),
@@ -743,7 +893,7 @@ impl Parts {
             drop_answer(answer, &mut slab);
         }
         answers.destroy_empty();
-        let mut settled = coalescer.close();
+        let mut settled = coalescer.close(&mut slab);
         'settled: while let Some(it) = settled.pop() {
             it.redeem();
         }
@@ -910,7 +1060,10 @@ impl Parts {
                 let it = TrackReader::new(reader, subscription(want));
                 let ask = it.ask();
                 self.waiting.readers.push((reader, it));
-                self.views.insert(reader, View { ask, seat: None, cursors: VecDeque::new() });
+                self.views.insert(
+                    reader,
+                    View { ask, seat: None, cursors: VecDeque::new(), pull_cursors: VecDeque::new() },
+                );
                 self.bridge.attach(None, ask, None, &mut self.routes, self.monitor.as_mut(), &mut desk);
                 self.ready.push_back(reader);
                 Reply::Done
@@ -930,7 +1083,7 @@ impl Parts {
                 let Some(at) = at(&self.waiting.readers, reader) else { return Reply::Refused };
                 let (_, it) = self.waiting.readers.remove(at);
                 it.close(&mut self.coalescer, &mut desk);
-                if let Some(View { ask, seat, cursors: _ }) = self.views.remove(&reader) {
+                if let Some(View { ask, seat, cursors: _, pull_cursors: _ }) = self.views.remove(&reader) {
                     if let (Some(seat), Some(line)) = (seat, self.bridge.line_mut(Which::Primary)) {
                         line.waiters().leave(seat);
                     }
@@ -942,44 +1095,68 @@ impl Parts {
                 let (Some(it), Some(view)) = (self.waiting.reader(reader), self.views.get_mut(&reader)) else {
                     return Reply::Refused;
                 };
-                let Some(line) = self.bridge.line_mut(Which::Primary) else { return Reply::Refused };
-                let epoch = line.waiters().epoch();
-                if let Some(track) = line.track() {
-                    if let Some(got) = view.next(track, desk.slab, now) {
-                        return Reply::Got(got);
-                    }
-                }
-                let got = match it.poll(line, &mut self.coalescer, &mut desk) {
-                    Item::Group(group) => {
-                        let (key, frames, state) = (group.key(), group.frames().len() as u64, group.state());
-                        let checked = check(desk.slab, &group);
-                        group.release(desk.slab);
-                        match checked {
-                            Ok(_) => Got::Group { key, frames, state },
-                            Err(index) => Got::Garbled { key, index },
-                        }
-                    }
-                    Item::Live { id, frame } => {
-                        view.cursors.push_back(Cursor::new(id.key(), frame));
-                        Got::Open { key: id.key(), frame }
-                    }
-                    Item::Skipped(id) => Got::Skipped { key: id.key() },
-                    Item::Dropped { start, end } => Got::Dropped { start, end },
-                    // The groups that it reads may go on.
-                    Item::End => if view.cursors.is_empty() { Got::Finished } else { Got::Pending },
-                    Item::Failed => if view.cursors.is_empty() { Got::Failed } else { Got::Pending },
-                    Item::Pending => Got::Pending,
-                    Item::Again => Got::Again,
-                };
-                if got == Got::Pending {
-                    let seat = match view.seat.take() {
-                        Some(seat) => seat,
-                        None => line.waiters().sit(),
+                let got = {
+                    let Some(line) = self.bridge.line_mut(Which::Primary) else { return Reply::Refused };
+                    let epoch = line.waiters().epoch();
+                    let live_got = match line.track() {
+                        Some(track) => view.next(track, it, desk.slab, now),
+                        None => None,
                     };
-                    if !line.waiters().park(&seat, epoch, reader) {
-                        self.ready.push_back(reader);
+                    if let Some(got) = live_got {
+                        got
+                    } else if let Some(got) = view.next_pull(reader, it, line, &mut self.coalescer, desk.slab) {
+                        got
+                    } else {
+                        let got = match it.poll(line, &mut self.coalescer, &mut desk) {
+                            Item::Group(group) => {
+                                let (key, frames, state) = (group.key(), group.frames().len() as u64, group.state());
+                                let checked = check(desk.slab, &group);
+                                group.release(desk.slab);
+                                match checked {
+                                    Ok(_) => Got::Group { key, frames, state },
+                                    Err(index) => Got::Garbled { key, index },
+                                }
+                            }
+                            Item::Pulled { key, prev, frame } => {
+                                view.pull_cursors.push_back((key, prev, frame));
+                                Got::PullOpen { key, frame }
+                            }
+                            Item::Live { id, frame } => {
+                                view.cursors.push_back(Cursor::new(id.key(), frame));
+                                Got::Open { key: id.key(), frame }
+                            }
+                            Item::Drop { start, end, permanent: true, prev: _ } if end == start.saturating_add(1) => {
+                                Got::Skipped { key: start }
+                            }
+                            Item::Drop { start, end, permanent: true, prev: _ } => Got::PermanentDrop { start, end },
+                            Item::Drop { start, end, permanent: false, prev: _ } => Got::Dropped { start, end },
+                            // The groups that it reads may go on.
+                            Item::End => {
+                                if view.cursors.is_empty() && view.pull_cursors.is_empty() { Got::Finished } else { Got::Pending }
+                            }
+                            Item::Failed => {
+                                if view.cursors.is_empty() && view.pull_cursors.is_empty() { Got::Failed } else { Got::Pending }
+                            }
+                            Item::Pending => Got::Pending,
+                            Item::Again => Got::Again,
+                        };
+                        if got == Got::Pending {
+                            let seat = match view.seat.take() {
+                                Some(seat) => seat,
+                                None => line.waiters().sit(),
+                            };
+                            if !line.waiters().park(&seat, epoch, reader) {
+                                self.ready.push_back(reader);
+                            }
+                            view.seat = Some(seat);
+                        }
+                        got
                     }
-                    view.seat = Some(seat);
+                };
+                let new_ask = it.ask();
+                if new_ask != view.ask {
+                    self.bridge.update(Which::Primary, view.ask, new_ask);
+                    view.ask = new_ask;
                 }
                 Reply::Got(got)
             }
@@ -1011,7 +1188,11 @@ impl Parts {
                 Reply::Done
             }
             Op::Drop { source, start, end } => {
-                self.bridge.drop_groups(source, Dropped { start, end }, &mut desk);
+                self.bridge.drop_groups(source, Dropped { start, end, permanent: false }, &mut desk);
+                Reply::Done
+            }
+            Op::DropPermanent { source, start, end } => {
+                self.bridge.drop_groups(source, Dropped { start, end, permanent: true }, &mut desk);
                 Reply::Done
             }
             Op::Finish { source, last_key } => {
@@ -1048,8 +1229,8 @@ impl Parts {
                 let to = self.to();
                 Reply::Fetch(Some((fetch, to)))
             }
-            Op::Resolve { fetch, start, end } => {
-                self.upstream.answers.push_back((fetch, Answer::Resolved { start, end }));
+            Op::Resolve { fetch, start, end, largest } => {
+                self.upstream.answers.push_back((fetch, Answer::Resolved { start, end, largest }));
                 Reply::Done
             }
             Op::Bring { fetch, key, prev, state, frames, len } => {
@@ -1057,12 +1238,29 @@ impl Parts {
                 self.upstream.answers.push_back((fetch, Answer::Group(group)));
                 Reply::Done
             }
+            Op::PullOpen { fetch, key, prev, frame_start } => {
+                self.upstream.answers.push_back((fetch, Answer::GroupOpen { key, prev, frame_start }));
+                Reply::Done
+            }
+            Op::PullFrame { fetch, key, index, len } => {
+                let Some(frame) = make_held_frame(desk.slab, key, index, len) else { return Reply::Refused };
+                self.upstream.answers.push_back((fetch, Answer::GroupFrame { key, frame }));
+                Reply::Done
+            }
+            Op::PullEnd { fetch, key, state } => {
+                self.upstream.answers.push_back((fetch, Answer::GroupEnd { key, state }));
+                Reply::Done
+            }
             Op::Gone { fetch, start, end } => {
-                self.upstream.answers.push_back((fetch, Answer::Gone { from: start, to: end }));
+                self.upstream.answers.push_back((fetch, Answer::Drop { from: start, to: end, permanent: false }));
                 Reply::Done
             }
             Op::Skipped { fetch, start, end } => {
-                self.upstream.answers.push_back((fetch, Answer::Skipped { from: start, to: end }));
+                self.upstream.answers.push_back((fetch, Answer::Drop { from: start, to: end, permanent: true }));
+                Reply::Done
+            }
+            Op::PullDisconnected { fetch } => {
+                self.coalescer.disconnected(fetch);
                 Reply::Done
             }
             Op::FinishFetch { fetch, is_failed } => {
@@ -1070,6 +1268,7 @@ impl Parts {
                 self.upstream.answers.push_back((fetch, answer));
                 Reply::Done
             }
+            Op::IsPullPaused { fetch } => Reply::Pause(self.coalescer.pause(fetch)),
             Op::Serve { sub, peer, start, priority, max_delay } => {
                 if self.servers.contains_key(&sub) {
                     return Reply::Refused;
@@ -1129,7 +1328,8 @@ impl Parts {
             Op::Next { sub } => {
                 if let Some(past) = self.waiting.fetch(sub) {
                     let line = self.bridge.line(Which::Primary);
-                    return Reply::Sent(answer(past, line, &mut self.coalescer, &mut desk));
+                    let Some(state) = self.served.get_mut(&sub) else { return Reply::Refused };
+                    return Reply::Sent(answer(sub, state, past, line, &mut self.coalescer, &mut desk));
                 }
                 let Some(server) = self.servers.get_mut(&sub) else { return Reply::Refused };
                 let Some(line) = self.bridge.line_mut(server.which) else { return Reply::Refused };
@@ -1157,15 +1357,41 @@ impl Parts {
                     return Reply::Refused;
                 }
                 self.waiting.fetches.push((sub, Past::serve(sub, span, priority)));
-                self.served.insert(sub, span.order);
+                self.served.insert(sub, ServedFetch { order: span.order, pull_cursors: VecDeque::new() });
+                self.ready.push_back(sub);
+                Reply::Done
+            }
+            Op::ServeFetchOrdered { sub, peer, span, priority } => {
+                let id = self.name.id();
+                if self.routes.answer(id, None) != self.routes.answer(id, Some(PeerId(peer))) {
+                    return Reply::Refused;
+                }
+                if at(&self.waiting.fetches, sub).is_some() {
+                    return Reply::Refused;
+                }
+                self.waiting.fetches.push((sub, Past::serve_ordered(sub, span, priority)));
+                self.served.insert(sub, ServedFetch { order: span.order, pull_cursors: VecDeque::new() });
+                self.ready.push_back(sub);
+                Reply::Done
+            }
+            Op::Locate { sub, peer, span, priority } => {
+                let id = self.name.id();
+                if self.routes.answer(id, None) != self.routes.answer(id, Some(PeerId(peer))) {
+                    return Reply::Refused;
+                }
+                if at(&self.waiting.fetches, sub).is_some() {
+                    return Reply::Refused;
+                }
+                self.waiting.fetches.push((sub, Past::locate(sub, span, priority)));
+                self.served.insert(sub, ServedFetch { order: span.order, pull_cursors: VecDeque::new() });
                 self.ready.push_back(sub);
                 Reply::Done
             }
             Op::UpdateFetch { sub, priority } => {
-                let (Some(past), Some(order)) = (self.waiting.fetch(sub), self.served.get(&sub)) else {
+                let (Some(past), Some(served)) = (self.waiting.fetch(sub), self.served.get(&sub)) else {
                     return Reply::Refused;
                 };
-                past.update(priority, *order, &mut self.coalescer);
+                past.update(priority, served.order, &mut self.coalescer);
                 Reply::Done
             }
             Op::Ready => Reply::Ready(self.ready.pop_front()),
@@ -1181,13 +1407,38 @@ impl Parts {
 }
 
 /// The next thing to send for a fetch.
-fn answer(past: &mut Past, line: Option<&Line>, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Sent {
+fn answer(
+    sub: u64,
+    served: &mut ServedFetch,
+    past: &mut Past,
+    line: Option<&Line>,
+    coalescer: &mut Coalescer,
+    desk: &mut Desk<'_>,
+) -> Sent {
+    'pull: for _ in 0..served.pull_cursors.len() {
+        let Some((key, expected)) = served.pull_cursors.pop_front() else { break };
+        match coalescer.next_pull_frame(sub, key, desk.slab) {
+            PullStep::Frame { index, frame } => {
+                let sent = match check_held_frame(desk.slab, frame, key, index) {
+                    Some(len) => Sent::PullFrame { key, index, len },
+                    None => Sent::Garbled { key, index },
+                };
+                served.pull_cursors.push_front((key, index.saturating_add(1)));
+                return sent;
+            }
+            PullStep::Pending => served.pull_cursors.push_back((key, expected)),
+            PullStep::End(state) => return Sent::PullEnd { key, state },
+            PullStep::Skipped => return Sent::Skipped { start: key, end: key.saturating_add(1) },
+            PullStep::Evicted { .. } => return Sent::Gone { start: key, end: key.saturating_add(1) },
+        }
+    }
     let live = match line {
         Some(line) if line.status() == Status::Fine => track_reader::edge(line),
         _ => None,
     };
+    let largest = line.and_then(Line::live_key).flatten();
     match past.poll(live, coalescer, desk) {
-        Read::Span { start, end } => Sent::Resolved { start: Some(start), end: Some(end) },
+        Read::Span { start, end } => Sent::Resolved { start: Some(start), end: Some(end), largest },
         Read::Group(group) => {
             let (key, prev, state, frames) = (group.key(), group.prev(), group.state(), group.frames().len() as u64);
             let sent = match check(desk.slab, &group) {
@@ -1197,12 +1448,16 @@ fn answer(past: &mut Past, line: Option<&Line>, coalescer: &mut Coalescer, desk:
             group.release(desk.slab);
             sent
         }
-        Read::Skipped { start, end } => Sent::Skipped { start, end },
-        Read::Dropped { start, end } => Sent::Gone { start, end },
+        Read::Stream { key, prev, first_frame } => {
+            served.pull_cursors.push_back((key, first_frame));
+            Sent::PullOpen { key, prev, first: first_frame }
+        }
+        Read::Drop { start, end, permanent: true } => Sent::Skipped { start, end },
+        Read::Drop { start, end, permanent: false } => Sent::Gone { start, end },
         Read::Refused { start: _, end: _ } => Sent::Failed,
         Read::Waiting => Sent::Pending,
         Read::Again => Sent::Again,
-        Read::Done => Sent::Done,
+        Read::Done => if served.pull_cursors.is_empty() { Sent::Done } else { Sent::Pending },
     }
 }
 
@@ -1212,6 +1467,23 @@ impl World {
     pub fn new(node: u64, capacity: u64, standby: Option<u64>, max_age: Option<u64>) -> World {
         let [mut parts] = room::empty_array();
         let Some(made) = Parts::new(node, capacity, standby, max_age) else { return World { parts, is_open: false } };
+        parts.put(made);
+        World { parts, is_open: true }
+    }
+
+    pub fn with_window(
+        node: u64,
+        capacity: u64,
+        standby: Option<u64>,
+        max_age: Option<u64>,
+        pull_window: u64,
+        slab_blocks: u32,
+        slab_block_bytes: u32,
+    ) -> World {
+        let [mut parts] = room::empty_array();
+        let Some(made) = Parts::with_window(node, capacity, standby, max_age, pull_window, slab_blocks, slab_block_bytes) else {
+            return World { parts, is_open: false };
+        };
         parts.put(made);
         World { parts, is_open: true }
     }

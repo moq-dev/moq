@@ -1,5 +1,7 @@
 //! Who waits for which fetch.
 
+use std::collections::BTreeSet;
+
 /// What a waiter waits for.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub(crate) enum Until {
@@ -7,6 +9,8 @@ pub(crate) enum Until {
     Start,
     /// Where another's does, to ask again then.
     Turn,
+    /// Shares the rest of a lane that already passed some interior keys, then asks again on clean end.
+    Partial,
     /// All that the lane brings.
     End,
 }
@@ -87,7 +91,7 @@ impl Owed {
             Event::Resolved { lane, start } if self.lane == Some(lane) => match self.until {
                 Until::Start => Some(Outcome::Start(start)),
                 Until::Turn => Some(Outcome::Again),
-                Until::End => None,
+                Until::Partial | Until::End => None,
             },
             Event::Resolved { .. } => None,
             Event::Ended { lane, is_failed } => match self.lane {
@@ -97,7 +101,7 @@ impl Owed {
                 Some(_) => match self.until {
                     Until::Turn => Some(Outcome::Again),
                     _ if is_failed => Some(Outcome::Failed),
-                    Until::Start => Some(Outcome::Again),
+                    Until::Start | Until::Partial => Some(Outcome::Again),
                     Until::End => Some(Outcome::Answered),
                 },
             },
@@ -195,12 +199,30 @@ pub(crate) fn lanes(waits: &[Owed], waiter: u64) -> Vec<Option<u64>> {
 /// Who gets what a lane brings, each once.
 pub(crate) fn readers(waits: &[Owed], lane: u64) -> Vec<u64> {
     let mut readers = Vec::new();
+    let mut seen = BTreeSet::new();
     for owed in waits.iter() {
-        if owed.lane == Some(lane) && owed.until == Until::End {
+        if owed.lane == Some(lane)
+            && (owed.until == Until::End || owed.until == Until::Partial)
+            && seen.insert(owed.waiter)
+        {
             readers.push(owed.waiter);
         }
     }
     readers
+}
+
+/// Distinct lanes that currently have at least one active reader (`End` or `Partial`), plus `lane`.
+pub(crate) fn active_lanes(waits: &[Owed], lane: u64) -> usize {
+    let mut seen = Vec::new();
+    seen.push(lane);
+    for owed in waits.iter() {
+        if let Some(id) = owed.lane {
+            if (owed.until == Until::End || owed.until == Until::Partial) && !seen.contains(&id) {
+                seen.push(id);
+            }
+        }
+    }
+    seen.len()
 }
 
 /// Whether the newest wait is this one already.

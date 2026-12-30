@@ -166,7 +166,7 @@ fn begin(line: &Line, start: Start) -> Option<(Option<u64>, Option<Dropped>)> {
         return Some((Some(group), None));
     }
     let next = track.key_from(group.saturating_add(1)).unwrap_or(latest);
-    Some((Some(next), Some(Dropped { start: group, end: next })))
+    Some((Some(next), Some(Dropped { start: group, end: next, permanent: false })))
 }
 
 /// What a native server does next.
@@ -220,10 +220,10 @@ impl Server {
                 Step::Skipped => {}
             }
         }
-        if let Some(Dropped { start, end }) = line.next_drop(&mut self.drops) {
+        if let Some(Dropped { start, end, permanent }) = line.next_drop(&mut self.drops) {
             let start = start.max(self.from);
             if start < end {
-                return Told::Say(Say::Drop { number, dropped: Dropped { start, end } });
+                return Told::Say(Say::Drop { number, dropped: Dropped { start, end, permanent } });
             }
             return Told::Again;
         }
@@ -238,7 +238,7 @@ impl Server {
                 Some(_) if track.end_of(key).is_none() => {}
                 _ => {
                     self.parked = None;
-                    let dropped = Dropped { start: key, end: key.saturating_add(1) };
+                    let dropped = Dropped { start: key, end: key.saturating_add(1), permanent: false };
                     return Told::Say(Say::Drop { number, dropped });
                 }
             }
@@ -263,7 +263,9 @@ impl Server {
                 Told::Say(Say::Open { number, id, first })
             }
             Next::Skipped(id) => Told::Say(Say::Skip { number, id }),
-            Next::Dropped { start, end } => Told::Say(Say::Drop { number, dropped: Dropped { start, end } }),
+            Next::Dropped { start, end } => {
+                Told::Say(Say::Drop { number, dropped: Dropped { start, end, permanent: false } })
+            }
             Next::End(end) => {
                 if !self.cursors.is_empty() || self.parked.is_some() {
                     return Told::Pending;
@@ -1017,11 +1019,16 @@ impl Node {
                 self.forget(number, source);
                 self.hub.finish(source, end);
             }
-            Say::Fetch { number: id, path, identity, name, span, is_probe: _, priority } => {
+            Say::Fetch { number: id, path, identity, name, span, is_probe, priority } => {
                 let Some(entry) = self.hub.enter_as(&path, identity, &name) else { return };
                 let past = self.hub.count();
                 if let Some(it) = self.hub.entries.get_mut(entry) {
-                    it.waiting.fetches.push((past, Past::serve(past, span, priority)));
+                    let fetch = if is_probe {
+                        Past::locate(past, span, priority)
+                    } else {
+                        Past::serve_ordered(past, span, priority)
+                    };
+                    it.waiting.fetches.push((past, fetch));
                 }
                 self.job(number, id, entry, Task::NativeFetch { past });
             }
@@ -1150,12 +1157,14 @@ impl Node {
             };
             for _ in 0..1000 {
                 let Some(line) = it.bridge.line_mut(Which::Primary) else { break };
+                let Some(waiting) = at(&it.waiting.readers, *reader) else { break };
                 let mut has_more = false;
                 if let Some(track) = line.track() {
                     'cursors: for _ in 0..view.cursors.len() {
                         let Some(mut cursor) = view.cursors.pop_front() else { break };
                         let key = cursor.key();
-                        match track.next_frame(&mut cursor, desk.now, view.ask.max_delay) {
+                        let max_delay = it.waiting.readers.get(waiting).and_then(|(_, r)| r.max_delay_for(key));
+                        match track.next_frame(&mut cursor, desk.now, max_delay) {
                             Step::Frame { index, frame } => {
                                 got.push(Got::Frame { key, index, frame: Piece::of(frame, desk.slab) });
                                 view.cursors.push_back(cursor);
@@ -1167,10 +1176,9 @@ impl Node {
                         }
                     }
                 }
-                let Some(waiting) = at(&it.waiting.readers, *reader) else { break };
                 if !view.is_over {
-                    let Some((_, reader)) = it.waiting.readers.get_mut(waiting) else { break };
-                    match reader.poll(line, &mut it.coalescer, &mut desk) {
+                    let Some((_, track_reader)) = it.waiting.readers.get_mut(waiting) else { break };
+                    match track_reader.poll(line, &mut it.coalescer, &mut desk) {
                         Item::Group(group) => {
                             let Whole { key, prev, state, frames } = Whole::of(&group, desk.slab);
                             group.release(desk.slab);
@@ -1183,16 +1191,20 @@ impl Node {
                             got.push(Got::End { key, state });
                             has_more = true;
                         }
+                        Item::Pulled { key, prev: _, frame: _ } => {
+                            it.coalescer.detach_pull(*reader, key, desk.slab);
+                            has_more = true;
+                        }
                         Item::Live { id, frame } => {
                             got.push(Got::Open { key: id.key(), prev: cached(id.prev()), first: frame });
                             view.cursors.push_back(Cursor::new(id.key(), frame));
                             has_more = true;
                         }
-                        Item::Skipped(id) => {
-                            got.push(Got::Skipped { key: id.key() });
+                        Item::Drop { start, end, permanent: true, prev: _ } if end == start.saturating_add(1) => {
+                            got.push(Got::Skipped { key: start });
                             has_more = true;
                         }
-                        Item::Dropped { start, end } => {
+                        Item::Drop { start, end, permanent: _, prev: _ } => {
                             got.push(Got::Dropped { start, end });
                             has_more = true;
                         }
@@ -1456,23 +1468,32 @@ impl Node {
                     Some(line) if line.status() == Status::Fine => track_reader::edge(line),
                     _ => None,
                 };
+                let largest = it.bridge.line(Which::Primary).and_then(|line| line.live_key()).flatten();
                 let Some(at) = at(&it.waiting.fetches, *past) else { return Served::Over };
-                let Some((_, past)) = it.waiting.fetches.get_mut(at) else { return Served::Over };
-                let step = past.poll(live, &mut it.coalescer, &mut desk);
+                let Some((_, past_reader)) = it.waiting.fetches.get_mut(at) else { return Served::Over };
+                let step = past_reader.poll(live, &mut it.coalescer, &mut desk);
                 let brought = match step {
                     Read::Span { start, end } => {
                         if let Some(facts) = &it.facts {
                             peer.say(Say::Bring { number: id, brought: Brought::Facts(facts.clone()) });
                         }
-                        Brought::Resolved { start: if start < end { Some(start) } else { None }, end: Some(end) }
+                        Brought::Resolved {
+                            start: if start < end { Some(start) } else { None },
+                            end: Some(end),
+                            largest,
+                        }
                     }
                     Read::Group(group) => {
                         let whole = Whole::of(&group, desk.slab);
                         group.release(desk.slab);
                         Brought::Group(whole)
                     }
-                    Read::Skipped { start, end } => Brought::Skipped { from: start, to: end },
-                    Read::Dropped { start, end } => Brought::Gone { from: start, to: end },
+                    Read::Stream { key, prev: _, first_frame: _ } => {
+                        it.coalescer.detach_pull(*past, key, desk.slab);
+                        return Served::Again;
+                    }
+                    Read::Drop { start, end, permanent: true } => Brought::Skipped { from: start, to: end },
+                    Read::Drop { start, end, permanent: false } => Brought::Gone { from: start, to: end },
                     Read::Refused { start: _, end: _ } => {
                         peer.say(Say::Bring { number: id, brought: Brought::Failed });
                         return Served::Over;
@@ -1572,15 +1593,15 @@ impl Node {
             if let (Some(span), None) = (plan.span, bringing.past) {
                 bringing.past = Some(past_number);
                 let priority = asks(&bringing.params).priority;
-                it.waiting.fetches.push((past_number, Past::serve(past_number, span, priority)));
+                it.waiting.fetches.push((past_number, Past::serve_ordered(past_number, span, priority)));
                 return Served::Again;
             }
             let mut plan = plan;
             if let Some(past) = bringing.past {
                 let Some(at) = at(&it.waiting.fetches, past) else { return Served::Over };
-                let Some((_, past)) = it.waiting.fetches.get_mut(at) else { return Served::Over };
+                let Some((_, past_reader)) = it.waiting.fetches.get_mut(at) else { return Served::Over };
                 let live = if line.status() == Status::Fine { track_reader::edge(line) } else { None };
-                match past.poll(live, &mut it.coalescer, &mut desk) {
+                match past_reader.poll(live, &mut it.coalescer, &mut desk) {
                     Read::Span { start, end } => {
                         if start < end {
                             let span = Span { from: From::Key(start), end: Until::Before(end), order: Order::Ascending };
@@ -1598,8 +1619,11 @@ impl Node {
                         group.release(desk.slab);
                         return Served::Over;
                     }
-                    Read::Skipped { start: _, end: _ }
-                    | Read::Dropped { start: _, end: _ }
+                    Read::Stream { key, prev: _, first_frame: _ } => {
+                        it.coalescer.detach_pull(past, key, desk.slab);
+                        return Served::Over;
+                    }
+                    Read::Drop { start: _, end: _, permanent: _ }
                     | Read::Refused { start: _, end: _ }
                     | Read::Done => {
                         let reply = Reply::new(id, bringing.is_fill, &bringing.params, &Facts::default(), link.session.version());
@@ -1649,9 +1673,11 @@ impl Node {
             };
             match step {
                 Read::Group(group) => self.held.push((past, group)),
+                Read::Stream { key, prev: _, first_frame: _ } => {
+                    it.coalescer.detach_pull(past, key, desk.slab);
+                }
                 Read::Span { start: _, end: _ } | Read::Again => {}
-                Read::Skipped { start, end } => reply.absent(start, end, true),
-                Read::Dropped { start, end } => reply.absent(start, end, false),
+                Read::Drop { start, end, permanent } => reply.absent(start, end, permanent),
                 Read::Refused { start, end } => reply.absent(start, end, false),
                 Read::Waiting => return Served::Pending,
                 Read::Done => {

@@ -5,13 +5,15 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.fetch_coalesce.crate.given use
     clip-ask_to-given, coalesce-impl-Coalescer-ask-given, coalesce-impl-Coalescer-next_action-given, coalesce-untold-given,
+    inflight-impl-InFlight-close-given, inflight-impl-InFlight-drop_range-given, inflight-impl-InFlight-end_lane-given,
+    inflight-impl-InFlight-leave-given, inflight-impl-InFlight-reclaim_all-given, inflight-impl-InFlightGroup-release-given,
     lanes-find-given, lanes-first-given, lanes-gap_to-given, lanes-is_free-given,
     owed-is_waiting-given, owed-reprioritize-given, owed-settle-given, owed-top-given, owed-withdraw-given, request-request-given
+from Rattle.fetch_coalesce.types use inflight-MAX_INFLIGHT as MAX_INFLIGHT
 from Rattle.fetch_coalesce.specs.Lanes use Among, Each, HasLane, IsClear
 from Rattle.fetch_coalesce.specs.Waits use
-    AtMost, IsElsewhere, IsNotAt, IsPlaced, IsTold, IsWith, ends, hears, waits
-from Rattle.fetch_coalesce.types use coalesce-Coalescer as Coalescer, lanes-Lane as Lane, owed-Event as Event, owed-Owed as Owed,
-    span-Start as Start
+    AtMost, IsElsewhere, IsNotAt, IsPlaced, IsTold, IsWith, ends, hears, start_key, waits
+from Rattle.fetch_coalesce.types use coalesce-Coalescer as Coalescer, lanes-Lane as Lane, owed-Event as Event, owed-Owed as Owed
 from Rattle.group_cache.specs.Shards use Keeps
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], drop, length, ℕ, ℤ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌
@@ -114,7 +116,7 @@ coalesce-impl-Coalescer-ask = record {
   tiles = λ now.
     AllPlaced now.self.old
     × (1 ≤ hears now.waiter now.self.old
-      ⊎ ((key : ℕ) × (now.args.span.from ≡ Start.Key key) × (now.key ≡ key)));
+      ⊎ ((key : ℕ) × (start_key now.args.span.from ≡ Some key) × (now.key ≡ key)));
   tiles-measure = λ now. now.limit - now.key;
 }
 
@@ -133,4 +135,37 @@ abbrev pub request-request {𝓁} : request-request-given {𝓁, _}
 request-request = record {
   pieces = λ now. Keeps now.args.shard.old now.shard.old;
   pieces-measure = λ now. now.left;
+}
+
+abbrev pub inflight-impl-InFlightGroup-release {𝓁} : inflight-impl-InFlightGroup-release-given {𝓁, _}
+inflight-impl-InFlightGroup-release = record {
+  release = λ now. ⊤;
+  release-measure = λ now. length now.frames;
+}
+
+abbrev pub inflight-impl-InFlight-close {𝓁} : inflight-impl-InFlight-close-given {𝓁, _}
+inflight-impl-InFlight-close = record {
+  close = λ now. ⊤;
+  close-measure = λ now. length now.groups;
+}
+
+abbrev pub inflight-impl-InFlight-drop_range {𝓁} : inflight-impl-InFlight-drop_range-given {𝓁, _}
+inflight-impl-InFlight-drop_range = record {
+  drop = λ now. length now.self.old.groups ≤ MAX_INFLIGHT;
+}
+
+abbrev pub inflight-impl-InFlight-end_lane {𝓁} : inflight-impl-InFlight-end_lane-given {𝓁, _}
+inflight-impl-InFlight-end_lane = record {
+  end = λ now. length now.self.old.groups ≤ MAX_INFLIGHT;
+}
+
+abbrev pub inflight-impl-InFlight-leave {𝓁} : inflight-impl-InFlight-leave-given {𝓁, _}
+inflight-impl-InFlight-leave = record {
+  leave = λ now. length now.self.old.groups ≤ MAX_INFLIGHT;
+}
+
+abbrev pub inflight-impl-InFlight-reclaim_all {𝓁} : inflight-impl-InFlight-reclaim_all-given {𝓁, _}
+inflight-impl-InFlight-reclaim_all = record {
+  reclaim = λ now. length now.self.old.groups ≤ MAX_INFLIGHT;
+  evict = λ now. length now.self.old.groups ≤ MAX_INFLIGHT;
 }

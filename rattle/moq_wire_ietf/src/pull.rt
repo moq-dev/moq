@@ -162,6 +162,8 @@ pub(crate) struct Fetch {
     is_past: bool,
     /// The last group may go on after what comes of it.
     pub(crate) is_open: bool,
+    /// Largest group known from `TRACK_STATUS`, if any.
+    largest: Option<u64>,
     /// `None` until the peer takes it.
     pub(crate) facts: Option<Facts>,
 }
@@ -170,7 +172,7 @@ impl Fetch {
     /// Whether it names each group that it is about.
     fn is_keyed(&self) -> bool {
         match (self.span.from, self.span.end) {
-            (From::Key(_), End::Before(_)) => !self.is_probe,
+            (From::Key(_) | From::Position { .. }, End::Before(_)) => !self.is_probe,
             _ => false,
         }
     }
@@ -471,10 +473,11 @@ impl Pull {
             to: 0,
             is_past: false,
             is_open: false,
+            largest: None,
             facts: None,
         };
         let id = match (span.from, span.end) {
-            (From::Key(from), End::Before(to)) if !is_probe => {
+            (From::Key(from) | From::Position { key: from, .. }, End::Before(to)) if !is_probe => {
                 fetch.from = from;
                 fetch.to = to;
                 fetch.is_past = self.is_past(&fetch.track, to);
@@ -615,12 +618,13 @@ impl Pull {
             if fetch.is_keyed() {
                 return engine.answer(fetch.number, Got::Failed);
             }
-            engine.answer(fetch.number, Got::Resolved { start: None, end: None });
+            engine.answer(fetch.number, Got::Resolved { start: None, end: None, largest: None });
             return engine.answer(fetch.number, Got::End);
         };
+        fetch.largest = Some(largest.group);
         let edge = largest.group.saturating_add(1);
         let from = match fetch.span.from {
-            From::Key(key) => Some(key),
+            From::Key(key) | From::Position { key, .. } => Some(key),
             // Without a timescale a group's key is its time.
             From::Time(ts) if facts.timescale == 0 || ts >= largest.group => Some(ts.min(largest.group)),
             From::LiveBack(0) => Some(largest.group),
@@ -640,7 +644,7 @@ impl Pull {
             return engine.answer(fetch.number, Got::Failed);
         }
         if fetch.is_probe || from >= to {
-            engine.answer(fetch.number, Got::Resolved { start: Some(from), end: Some(to) });
+            engine.answer(fetch.number, Got::Resolved { start: Some(from), end: Some(to), largest: Some(largest.group) });
             return engine.answer(fetch.number, Got::End);
         }
         fetch.is_status = false;
@@ -667,7 +671,9 @@ impl Pull {
     ) -> bool {
         let (params, properties, end, alias, is_end) = match answer {
             Answer::Subscribed { alias, params, properties } => (params, properties, None, alias, false),
-            Answer::Fetched { is_end, end, largest: _, properties } => (Params::default(), properties, Some(end), 0, is_end),
+            Answer::Fetched { is_end, end, largest, properties } => {
+                (Params { largest, ..Params::default() }, properties, Some(end), 0, is_end)
+            }
             Answer::Ok { params, properties } => (params, properties, None, 0, false),
         };
         if self.joins.contains_key(&id) {
@@ -708,9 +714,10 @@ impl Pull {
                     fetch.is_open = largest.group < fetch.to && !fetch.is_past;
                 }
             }
+            let largest = params.largest.map(|it| it.group).or(fetch.largest);
             engine.learned(fetch.number, &facts);
             fetch.facts = Some(facts);
-            engine.answer(fetch.number, Got::Resolved { start: Some(fetch.from), end: Some(fetch.to) });
+            engine.answer(fetch.number, Got::Resolved { start: Some(fetch.from), end: Some(fetch.to), largest });
             self.retry();
             return true;
         }
@@ -999,7 +1006,7 @@ impl Pull {
             let start = sub.from().0;
             let end = largest.group.saturating_add(1);
             if start < end {
-                engine.drop_groups(source, Dropped { start, end });
+                engine.drop_groups(source, Dropped { start, end, permanent: false });
             }
         }
         self.retry();

@@ -1,16 +1,19 @@
 //! Reads the groups of a span that is over: those that the cache has, and the rest from upstream.
 //!
-//! It is for a reader's past, and as good for a peer's `FETCH`, which is one span and nothing live.
+//! It is for a reader's past, and as good for a peer's bounded pull or single-stream IETF `FETCH`.
+//! By default (`Past::new` and `Past::serve`), cached and in-flight pulled groups stream out of order as soon as ready;
+//! [`Past::serve_ordered`] preserves strict in-order delivery for single-stream IETF `FETCH` replies.
 
 use std::collections::VecDeque;
 
 use fetch_coalesce::Edge;
+use fetch_coalesce::StreamInfo;
 use fetch_coalesce::clip::{self, Begin, Piece};
 use fetch_coalesce::coalesce::Coalescer;
-use fetch_coalesce::handler::Answer;
+use fetch_coalesce::handler::Delivered;
 use fetch_coalesce::owed::Outcome;
 use fetch_coalesce::span::{self, End, Live, Order, Span, Start};
-use group_cache::group::{Cut, Group, State};
+use group_cache::group::{Cut, Group, Prev, State};
 use track_bridge::Desk;
 
 use crate::ledger::Ledger;
@@ -18,8 +21,11 @@ use crate::ledger::Ledger;
 /// The most pieces of a span that one step looks at, for a peer chooses how long the span is.
 const MAX_PIECES: usize = 256;
 
-/// The most groups that wait for the reader. One that is slower keeps those that it wants first, and asks for the others again.
+/// The most whole groups that wait for the reader. One that is slower keeps those that it wants first, and asks for the others again.
 const MAX_READY: usize = 32;
+
+/// The most streaming in-flight pulled groups queued to open for this reader.
+const MAX_STREAMING: usize = 64;
 
 /// The most parts that it holds an answer for. If upstream names more, it asks for those again.
 const MAX_LOST: usize = 256;
@@ -36,14 +42,17 @@ const MAX_ASIDE: usize = 32;
 
 /// What to do next.
 pub enum Step {
-    /// `FETCH_OK`, for a fetch that is served. It comes once, before anything else.
+    /// `SUBSCRIBE_OK` / `FETCH_OK`, for a served pull. It comes once, before anything else.
     Span { start: u64, end: u64 },
-    /// The next group. It has to be released.
+    /// A whole group (from cache, legacy whole-group fetch, or sealed in ordered mode). It has to be released.
     Group(Group),
-    /// No group exists there, nor ever will. Only a fetch that is served says so.
-    Skipped { start: u64, end: u64 },
-    /// Nobody can bring these groups, if there are any. That is final.
-    Dropped { start: u64, end: u64 },
+    /// An in-flight pulled group streaming frame-by-frame in `Coalescer`.
+    /// Read frames with `coalescer.next_pull_frame(waiter, key, slab)`.
+    Stream { key: u64, prev: Prev, first_frame: u64 },
+    /// No group will be delivered for `[start, end)`.
+    /// `permanent == true`: proven empty (cacheable; only emitted by served fetches).
+    /// `permanent == false`: dropped / evicted / unavailable for this subscription only (never cached as empty).
+    Drop { start: u64, end: u64, permanent: bool },
     /// Upstream refused these groups, so they may exist.
     Refused { start: u64, end: u64 },
     /// Upstream has yet to answer, or the live edge isn't known.
@@ -64,13 +73,15 @@ struct Asked {
     is_whole: bool,
     /// It asked before it knew where it stops, so this may go too far.
     is_early: bool,
+    /// It asked directly for `Start::Time(t)`, so a matching `Resolved.start` resolves its lower edge.
+    is_time: bool,
 }
 
 /// Why no group of a part comes.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 enum Reason {
-    Skipped,
-    Gone,
+    Permanent,
+    Retryable,
     Refused,
 }
 
@@ -102,13 +113,17 @@ pub struct Past {
     /// Where upstream said that an answer of its ends before what was asked for, and where it did so the last time.
     reached: Option<u64>,
     short: Option<u64>,
-    /// It is a fetch of a peer, which ends where the groups do for now. A reader's past ends where its live groups begin.
+    /// It is a served pull of a peer, which emits `Step::Span` and ends where its bound says.
     is_served: bool,
-    /// It only wants to know where its span is.
+    /// Strict in-order delivery (`is_next`), preserved for single-stream IETF `FETCH` replies.
+    is_ordered: bool,
+    /// It only wants to know where its span is (`Mode::Info`).
     is_locating: bool,
     is_said: bool,
     /// The first group that upstream named.
     begun: Option<u64>,
+    /// Resolved start key for a direct non-probe `Start::Time(t)` fetch, so large holder groups stream immediately.
+    time_start: Option<u64>,
     is_refused: bool,
     /// It asked before the live edge was known, or for where it starts.
     is_early: bool,
@@ -116,6 +131,8 @@ pub struct Past {
     /// The latest group so far that is no later than where it starts. It is the first one, unless another comes in between.
     first: Option<Group>,
     ready: VecDeque<Group>,
+    /// In-flight pulled groups queued to open for streaming via `Step::Stream`.
+    streaming: VecDeque<StreamInfo>,
     /// Groups that were cut, in what it is asking for. They may have been open when that was answered, maybe to someone else before
     /// it came, and be whole by now. So it asks for each once more, and `again` has those that it did that for.
     stale: Vec<u64>,
@@ -160,14 +177,17 @@ impl Past {
             reached: None,
             short: None,
             is_served: false,
+            is_ordered: false,
             is_locating: false,
             is_said: false,
             begun: None,
+            time_start: None,
             is_refused: false,
             is_early: false,
             is_probed: false,
             first: None,
             ready: VecDeque::new(),
+            streaming: VecDeque::new(),
             stale: Vec::new(),
             again: Vec::new(),
             spilled: None,
@@ -177,16 +197,34 @@ impl Past {
         }
     }
 
-    /// What a peer fetches. It answers with the groups that there are, and doesn't wait for more: once it is known
-    /// where these start and end, it says so with a [`Step::Span`].
+    /// What a peer pulls on uni-stream `GROUP` adapters (`moq-lite-08`, `moq-lite-07`): cached and in-flight groups
+    /// stream out of order as soon as ready, and `Step::Span` names where the span begins and ends.
     pub fn serve(waiter: u64, span: Span, priority: i8) -> Past {
-        Past { is_served: true, ..Past::new(waiter, span, priority) }
+        Past { is_served: true, is_ordered: false, ..Past::new(waiter, span, priority) }
     }
 
-    /// The same for one that wants no groups, only its [`Step::Span`]. That starts with the group which the span's start leads to, or
-    /// is empty if there is none. It has nothing to say after that.
+    /// Ordered delivery mode for single-stream IETF `FETCH` replies (and legacy single-stream `FETCH` adapters):
+    /// emits whole groups strictly in `span.order` (`is_next`).
+    pub fn serve_ordered(waiter: u64, span: Span, priority: i8) -> Past {
+        Past { is_served: true, is_ordered: true, ..Past::new(waiter, span, priority) }
+    }
+
+    /// Wire-internal `Mode::Info` span/metadata probe: wants no groups, only `Step::Span` followed by `Step::Done`.
     pub fn locate(waiter: u64, span: Span, priority: i8) -> Past {
         Past { is_locating: true, ..Past::serve(waiter, span, priority) }
+    }
+
+    /// This reader's number at the coalescer.
+    pub fn waiter(&self) -> u64 {
+        self.waiter
+    }
+
+    pub(crate) fn from_key(&self) -> Option<u64> {
+        self.from
+    }
+
+    pub(crate) fn limit_key(&self) -> Option<u64> {
+        self.limit
     }
 
     /// The live edge is known now, so it stops before this key.
@@ -198,10 +236,11 @@ impl Past {
 
     /// Asks upstream for no more, now that only the keys from `start` up to `end` are wanted. What it has of these still comes, and
     /// the others are [refused](Step::Refused).
-    pub fn narrow(&mut self, start: u64, end: u64, coalescer: &mut Coalescer)
+    pub fn narrow(&mut self, start: u64, end: u64, coalescer: &mut Coalescer, desk: &mut Desk<'_>)
         ensures { (self.new.ledger ≡ self.old.ledger) × (self.new.limit ≡ Some end) }
     {
-        coalescer.leave(self.waiter);
+        coalescer.leave(self.waiter, desk.slab);
+        self.streaming.clear();
         self.asked.clear();
         self.stale.clear();
         self.is_refused = false;
@@ -226,6 +265,7 @@ impl Past {
         self.start = start;
         self.from = None;
         self.begun = None;
+        self.time_start = None;
         self.is_probed = false;
     }
 
@@ -286,20 +326,23 @@ impl Past {
     // ---- What upstream says
 
     /// Takes an answer to a fetch that it shares. Whoever has the answer keeps it.
-    /// `edge` is what that says of the live edge.
-    pub fn hear(&mut self, answer: &Answer, edge: Option<Edge>, desk: &mut Desk<'_>)
+    /// `edge` is what that says of the live edge, and `reached` is where the fetch stopped if cut short.
+    pub fn hear(
+        &mut self,
+        fetch: u64,
+        answer: &Delivered,
+        edge: Option<Edge>,
+        reached: Option<u64>,
+        coalescer: &mut Coalescer,
+        desk: &mut Desk<'_>,
+    )
         ensures grows { specs.Grows self.old.ledger self.new.ledger }
         ensures settled { specs.Settled self.old.limit self.new.limit }
     {
         self.learn(edge);
         match answer {
-            Answer::Resolved { start, end } => {
+            Delivered::Resolved { start, end, largest: _ } => {
                 // One that goes as far as it was asked says nothing of what another one, which came to its end, left out.
-                let reached = match edge {
-                    Some(Edge::Beyond(_)) => None,
-                    Some(Edge::Below(end) | Edge::From(end)) => Some(end),
-                    None => Some(end.unwrap_or(0)),
-                };
                 self.reached = match (self.reached, reached) {
                     (Some(before), Some(reached)) => Some(before.min(reached)),
                     (before, None) => before,
@@ -314,20 +357,116 @@ impl Past {
                         None => start,
                     });
                 }
+                if let Start::Time(t) = self.start {
+                    if let Some(proven) = coalescer.time_start_of(fetch, t) {
+                        self.time_start = Some(match self.time_start {
+                            Some(before) => before.min(proven),
+                            None => proven,
+                        });
+                    }
+                }
             }
-            Answer::Group(group) => {
+            Delivered::Group(group) => {
                 self.note(group.prev().floor(group.key()), group.key());
                 self.keep(group, desk);
             }
-            Answer::Skipped { from, to } => if self.is_served {
-                self.lose(Lost { start: *from, end: *to, reason: Reason::Skipped });
-            } else {
-                self.note(*from, *to);
+            Delivered::GroupOpen { key, prev, frame_start } => {
+                self.accept_stream(
+                    StreamInfo { fetch: Some(fetch), key: *key, prev: *prev, first_frame: *frame_start },
+                    coalescer,
+                    desk,
+                );
+            }
+            Delivered::GroupDeferred { key } => {
+                if !self.is_locating && !self.is_out_of_range(*key) && !self.ledger.has(*key) {
+                    self.spill(*key);
+                }
+            }
+            Delivered::GroupFrame { key: _ } => {}
+            Delivered::GroupEnd { key, state: _, sealed } => match sealed {
+                Some(group) => {
+                    self.note(group.prev().floor(group.key()), group.key());
+                    let is_streaming = self.streaming.iter().any(|it| it.key == group.key());
+                    if !is_streaming {
+                        self.keep(group, desk);
+                    }
+                }
+                None => {
+                    let covered = self.asked.iter().any(|it| {
+                        if !it.is_whole || *key >= it.to {
+                            return false;
+                        }
+                        let low = match (it.from, it.is_time) {
+                            (Some(f), true) => self.time_start.map_or(f, |s| s.min(f)),
+                            (Some(f), false) => f,
+                            (None, _) => 0,
+                        };
+                        *key >= low
+                    });
+                    let known = self.is_locating
+                        || self.ledger.has(*key)
+                        || self.streaming.iter().any(|it| it.key == *key)
+                        || self.ready.iter().any(|it| it.key() == *key);
+                    if covered && !known && !self.is_out_of_range(*key) {
+                        self.lose(Lost { start: *key, end: key.saturating_add(1), reason: Reason::Retryable });
+                    }
+                }
             },
-            Answer::Gone { from, to } => self.lose(Lost { start: *from, end: *to, reason: Reason::Gone }),
+            Delivered::Drop { from, to, permanent } => {
+                if *permanent {
+                    if self.is_served {
+                        self.lose(Lost { start: *from, end: *to, reason: Reason::Permanent });
+                    } else {
+                        self.note(*from, *to);
+                    }
+                } else {
+                    self.lose(Lost { start: *from, end: *to, reason: Reason::Retryable });
+                }
+            }
             // The coalescer says so.
-            Answer::End | Answer::Failed => {}
+            Delivered::End | Delivered::Failed => {}
         }
+    }
+
+    fn is_out_of_range(&self, key: u64) -> bool {
+        let in_aside = self.aside.iter().any(|it| it.0 <= key && key < it.1);
+        !in_aside
+            && (self.from.is_some_and(|from| key < from)
+                || self.limit.is_some_and(|limit| key >= limit)
+                || matches!(self.end, End::Before(cap) if key >= cap))
+    }
+
+    /// Records or detaches an in-flight pulled group stream for this reader.
+    fn accept_stream(&mut self, info: StreamInfo, coalescer: &mut Coalescer, desk: &mut Desk<'_>)
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        self.note(info.prev.floor(info.key), info.key);
+        if self.streaming.iter().any(|it| it.key == info.key) {
+            return;
+        }
+        let waiter = self.waiter;
+        if self.is_ordered
+            || self.is_locating
+            || self.is_out_of_range(info.key)
+            || self.ledger.has(info.key)
+            || self.ready.iter().any(|it| it.key() == info.key)
+        {
+            match info.fetch {
+                Some(fetch) => coalescer.detach_pull_on(waiter, fetch, info.key, desk.slab),
+                None => coalescer.detach_pull(waiter, info.key, desk.slab),
+            }
+            return;
+        }
+        if self.streaming.len() >= MAX_STREAMING {
+            self.spill(info.key);
+            match info.fetch {
+                Some(fetch) => coalescer.detach_pull_on(waiter, fetch, info.key, desk.slab),
+                None => coalescer.detach_pull(waiter, info.key, desk.slab),
+            }
+            return;
+        }
+        self.streaming.push_back(info);
     }
 
     /// Nothing is there. That is worth little once there is too much of it.
@@ -393,7 +532,7 @@ impl Past {
         }
         match group.share(desk.slab) {
             Some(group) => self.file(group, desk),
-            None => self.lose(Lost { start: key, end: key.saturating_add(1), reason: Reason::Gone }),
+            None => self.lose(Lost { start: key, end: key.saturating_add(1), reason: Reason::Retryable }),
         }
     }
 
@@ -496,6 +635,7 @@ impl Past {
     pub fn poll(&mut self, live: Option<Live>, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Step
         ensures grows { specs.Grows self.old.ledger self.new.ledger }
         ensures fresh { (group : _) → result ≡ types.past-Step.Group group → specs.Fresh group.key self.old.ledger self.new.ledger }
+        ensures stream { (key prev first_frame : _) → result ≡ types.past-Step.Stream key prev first_frame → specs.Fresh key self.old.ledger self.new.ledger }
         ensures done { result ≡ types.past-Step.Done → specs.Through self.new }
         ensures settled { specs.Settled self.old.limit self.new.limit }
     {
@@ -512,12 +652,21 @@ impl Past {
             self.is_said = true;
             return Step::Span { start, end: end.max(start) };
         }
+        if self.is_locating && self.is_said {
+            if let (Some(from), Some(limit)) = (self.from, self.limit) {
+                self.ledger.mark(from, limit);
+                return Step::Done;
+            }
+        }
         if self.limit.is_some() {
             if let Some((start, end)) = self.empty.pop_front() {
-                return Step::Skipped { start, end };
+                return Step::Drop { start, end, permanent: true };
             }
         }
         if self.is_said || !self.is_served {
+            if let Some(StreamInfo { fetch: _, key, prev, first_frame }) = self.next_stream(coalescer, desk) {
+                return Step::Stream { key, prev, first_frame };
+            }
             if let Some(group) = self.next_ready(desk) {
                 return Step::Group(group);
             }
@@ -552,8 +701,6 @@ impl Past {
             self.spilled = None;
             self.is_probed = false;
             if self.is_served {
-                // Nothing is on its way that would tell where it stops, so it has to ask again. A reader's line does tell, and until
-                // then the same would only be refused again.
                 self.is_early = false;
             }
             if self.is_served && (is_refused || !is_probe) {
@@ -568,8 +715,8 @@ impl Past {
         if let Some(Lost { start, end, reason }) = self.next_lost() {
             self.ledger.mark(start, end);
             return match reason {
-                Reason::Skipped => Step::Skipped { start, end },
-                Reason::Gone => Step::Dropped { start, end },
+                Reason::Permanent => Step::Drop { start, end, permanent: true },
+                Reason::Retryable => Step::Drop { start, end, permanent: false },
                 Reason::Refused => Step::Refused { start, end },
             };
         }
@@ -625,6 +772,7 @@ impl Past {
         let was_back = matches!(self.start, Start::LiveBack(_));
         self.start = span::normalize(self.start, live, desk.shard, desk.number, desk.now);
         if was_back && matches!(self.start, Start::Time(_)) {
+            self.time_start = None;
             // Some that came already may be from before that.
             'sift: for _ in 0..self.ready.len() {
                 let Some(group) = self.ready.pop_front() else { break };
@@ -632,11 +780,11 @@ impl Past {
             }
         }
         let from = match self.start {
-            Start::Key(key) => Some(key),
-            Start::Time(t) => match self.limit {
+            Start::Key(key) | Start::Position { key, .. } => Some(key),
+            Start::Time(t) => self.time_start.or_else(|| match self.limit {
                 Some(limit) if t >= limit => self.latest(t, limit, live),
                 _ => self.holder(t),
-            },
+            }),
             Start::LiveBack(_) => match self.begun {
                 Some(begun) => Some(begun),
                 None => if self.is_probed { self.limit } else { None },
@@ -669,9 +817,14 @@ impl Past {
 
     /// The key to start at for a time, if what came says so.
     fn holder(&self, t: u64) -> Option<u64> {
-        let Some(group) = &self.first else { return if self.is_probed { Some(t) } else { None } };
-        let key = group.key();
-        if let State::Complete { end_ts: Some(end) } = group.state() {
+        let mut best = self.first.as_ref().map(|g| (g.key(), Some(g.state())));
+        for info in self.streaming.iter() {
+            if info.key <= t && best.is_none_or(|(key, _)| info.key > key) {
+                best = Some((info.key, None));
+            }
+        }
+        let Some((key, state)) = best else { return if self.is_probed { Some(t) } else { None } };
+        if let Some(State::Complete { end_ts: Some(end) }) = state {
             // Nothing exists from there up to its end.
             return Some(if end > t { key } else { end.max(key.saturating_add(1)) });
         }
@@ -679,9 +832,10 @@ impl Past {
         if self.is_probed || self.ledger.is_done(key.saturating_add(1), t.saturating_add(1)) { Some(key) } else { None }
     }
 
-    /// Whether this group may go now. Those of a fetch go in its order, and a reader takes them as they come.
+    /// Whether this group may go now. Single-stream ordered fetches go in order; streaming readers and uni-stream adapters
+    /// take groups out of order as soon as ready.
     fn is_next(&self, key: u64) -> bool {
-        if !self.is_served {
+        if !self.is_ordered {
             return true;
         }
         let (Some(from), Some(limit)) = (self.from, self.limit) else { return false };
@@ -689,6 +843,36 @@ impl Past {
             Order::Ascending => self.ledger.is_done(from, key),
             Order::Descending => self.ledger.is_done(key.saturating_add(1), limit),
         }
+    }
+
+    fn next_stream(&mut self, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Option<StreamInfo>
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
+        ensures fresh { (info : _) → result ≡ Some info → specs.Fresh info.key self.old.ledger self.new.ledger }
+        ensures settled { specs.Settled self.old.limit self.new.limit }
+    {
+        if self.limit.is_none() {
+            return None;
+        }
+        'streaming: for _ in 0..self.streaming.len() {
+            let info = self.streaming.pop_front()?;
+            if !self.is_next(info.key) {
+                self.streaming.push_back(info);
+                continue;
+            }
+            if self.wants(info.key) {
+                if self.ledger.take(info.key) {
+                    return Some(info);
+                }
+                coalescer.detach_pull(self.waiter, info.key, desk.slab);
+                continue;
+            }
+            if self.from.is_none() && matches!(self.start, Start::Time(t) if info.key <= t) {
+                self.streaming.push_back(info);
+                continue;
+            }
+            coalescer.detach_pull(self.waiter, info.key, desk.slab);
+        }
+        None
     }
 
     fn next_ready(&mut self, desk: &mut Desk<'_>) -> Option<Group>
@@ -750,6 +934,9 @@ impl Past {
         let reached = self.reached.take();
         let is_refused = std::mem::take(&mut self.is_refused);
         let spilled = self.spilled.take();
+        if spilled.is_some() && self.from.is_none() {
+            self.is_probed = false;
+        }
         if let Start::Time(t) = self.start {
             if self.stale.iter().any(|key| *key <= t) {
                 // That one may hold the time.
@@ -763,7 +950,8 @@ impl Past {
                 continue;
             }
             let from = match (it.from, self.begun) {
-                (Some(from), _) | (None, Some(from)) => from,
+                (Some(from), _) => if it.is_time { self.time_start.map_or(from, |s| s.min(from)) } else { from },
+                (None, Some(from)) => from,
                 (None, None) => continue,
             };
             // The live track brings those from there on.
@@ -778,7 +966,7 @@ impl Past {
                 Some(reached) if reached < it.to => {
                     if self.short == Some(reached) && it.to < u64::MAX {
                         // It said so twice, so the rest is out of reach. There may be some all the same.
-                        self.lost.push(Lost { start: reached.max(from), end: it.to.min(limit), reason: Reason::Gone });
+                        self.lost.push(Lost { start: reached.max(from), end: it.to.min(limit), reason: Reason::Retryable });
                         it.to
                     } else {
                         self.short = Some(reached);
@@ -812,7 +1000,13 @@ impl Past {
             (None, Some(group)) => from.max(group.key()),
             (None, None) => from,
         };
-        'held: for _ in 0..=self.ready.len().saturating_add(self.lost.len()).saturating_add(self.stale.len()) {
+        let steps = self
+            .ready
+            .len()
+            .saturating_add(self.streaming.len())
+            .saturating_add(self.lost.len())
+            .saturating_add(self.stale.len());
+        'held: for _ in 0..=steps {
             let Some((start, end)) = self.held(from, to) else { break };
             self.ledger.mark(from, start);
             from = end;
@@ -828,6 +1022,9 @@ impl Past {
         }
         for group in self.ready.iter() {
             found = nearer(found, group.key(), group.key().saturating_add(1), from, to);
+        }
+        for info in self.streaming.iter() {
+            found = nearer(found, info.key, info.key.saturating_add(1), from, to);
         }
         for it in self.lost.iter() {
             found = nearer(found, it.start, it.end, from, to);
@@ -890,9 +1087,15 @@ impl Past {
         ensures grows { specs.Grows self.old.ledger self.new.ledger }
         ensures done { result ≡ types.past-Step.Done → specs.Through self.new }
         ensures none { (group : _) → result ≢ types.past-Step.Group group }
+        ensures no_stream { (key prev first_frame : _) → result ≢ types.past-Step.Stream key prev first_frame }
         ensures settled { specs.Settled self.old.limit self.new.limit }
     {
         if self.limit.is_none() && self.is_early {
+            return Step::Waiting;
+        }
+        // Cold-relay backfill with a concrete key bound waits until the live edge is known (`min(cap, live_key)`),
+        // so upstream bounded SUBSCRIBE never stalls waiting for future groups past the live edge.
+        if !self.is_served && self.limit.is_none() && matches!(self.end, End::Before(_)) {
             return Step::Waiting;
         }
         self.plan.clear();
@@ -901,18 +1104,22 @@ impl Past {
             _ => u64::MAX,
         };
         let from = match (self.from, self.start) {
-            (Some(from), _) | (None, Start::Key(from)) => from,
+            (Some(from), _) | (None, Start::Key(from) | Start::Position { key: from, .. }) => from,
             (None, Start::Time(t)) => match clip::begin(desk.shard, desk.number, t, limit, desk.now, desk.slab) {
                 Begin::At(key) => key,
                 Begin::Nowhere => limit,
                 Begin::Ask { to } => {
                     let to = self.until(t, to);
-                    self.send(self.start, Some(t), to, coalescer);
-                    return Step::Waiting;
+                    self.send(self.start, Some(t), to, coalescer, desk);
+                    return if self.time_start.is_some() && (self.limit.is_some() || self.is_served) {
+                        Step::Again
+                    } else {
+                        Step::Waiting
+                    };
                 }
             },
             (None, Start::LiveBack(_)) => {
-                self.send(self.start, None, limit, coalescer);
+                self.send(self.start, None, limit, coalescer, desk);
                 return Step::Waiting;
             }
         };
@@ -925,8 +1132,8 @@ impl Past {
             // that goes first, however much there is to ask for before it.
             match (self.tail(from, limit, desk), self.end) {
                 (Some(tail), _) => {
-                    if !self.send(Start::Key(tail), Some(tail), limit, coalescer) {
-                        return self.after();
+                    if !self.send(Start::Key(tail), Some(tail), limit, coalescer, desk) {
+                        return self.after(coalescer);
                     }
                     limit = tail;
                 }
@@ -939,12 +1146,13 @@ impl Past {
             }
         }
         let mut left = MAX_PIECES;
-        if self.is_served && self.order == Order::Descending {
+        if self.order == Order::Descending {
             self.descend(from, limit, &mut left, coalescer, desk);
-            return self.after();
-        }
-        if !self.walk(from, limit, &mut left, coalescer, desk) {
-            return self.after();
+            if !self.asked.is_empty() || left == 0 {
+                return self.after(coalescer);
+            }
+        } else if !self.walk(from, limit, &mut left, coalescer, desk) {
+            return self.after(coalescer);
         }
         'aside: for _ in 0..self.aside.len() {
             let Some((start, end)) = self.aside.last().copied() else { break };
@@ -953,23 +1161,31 @@ impl Past {
             }
             self.aside.pop();
         }
-        self.after()
+        self.after(coalescer)
     }
 
-    fn after(&mut self) -> Step
+    fn after(&mut self, coalescer: &Coalescer) -> Step
         ensures same { self.new.ledger ≡ self.old.ledger }
         ensures none { (group : _) → result ≢ types.past-Step.Group group }
+        ensures no_stream { (key prev first_frame : _) → result ≢ types.past-Step.Stream key prev first_frame }
         ensures done { result ≡ types.past-Step.Done → specs.Through self.new }
         ensures settled { specs.Settled self.old.limit self.new.limit }
     {
         if self.is_served && !self.is_said && self.from.is_some() && self.limit.is_some() {
             return Step::Again;
         }
-        if self.limit.is_some() && (!self.empty.is_empty() || self.plan.iter().any(|key| self.is_next(*key))) {
+        if self.limit.is_some()
+            && (!self.empty.is_empty()
+                || self.streaming.iter().any(|info| self.is_next(info.key))
+                || self.plan.iter().any(|key| self.is_next(*key)))
+        {
             return Step::Again;
         }
         let (Some(from), Some(limit)) = (self.from, self.limit) else { return Step::Waiting };
         if self.aside.is_empty() && self.ledger.is_done(from, limit) {
+            if coalescer.has_attached(self.waiter) {
+                return Step::Waiting;
+            }
             return Step::Done;
         }
         if self.asked.is_empty() { Step::Again } else { Step::Waiting }
@@ -1042,7 +1258,13 @@ impl Past {
                 Piece::Ask { to } => {
                     self.pass(empty, start);
                     empty = None;
-                    if !self.send(Start::Key(start), Some(start), to, coalescer) {
+                    let ask_from = match self.start {
+                        Start::Position { key, frame } if key == start && frame > 0 => {
+                            Start::Position { key: start, frame }
+                        }
+                        _ => Start::Key(start),
+                    };
+                    if !self.send(ask_from, Some(start), to, coalescer, desk) {
                         return false;
                     }
                     to
@@ -1053,7 +1275,7 @@ impl Past {
         false
     }
 
-    /// The same from its end on, for a peer that wants the last group first and gets none before that.
+    /// The same from its end on, for an ordered peer that wants the last group first and gets none before that.
     fn descend(&mut self, from: u64, to: u64, left: &mut usize, coalescer: &mut Coalescer, desk: &mut Desk<'_>)
         ensures grows { specs.Grows self.old.ledger self.new.ledger }
         ensures settled { specs.Settled self.old.limit self.new.limit }
@@ -1096,7 +1318,13 @@ impl Past {
             asking = match (asked, asking) {
                 (Some(low), Some(high)) if low.1 == high.0 => Some((low.0, high.1)),
                 (Some(low), Some(high)) => {
-                    if !self.send(Start::Key(high.0), Some(high.0), high.1, coalescer) {
+                    let ask_from = match self.start {
+                        Start::Position { key, frame } if key == high.0 && frame > 0 => {
+                            Start::Position { key: high.0, frame }
+                        }
+                        _ => Start::Key(high.0),
+                    };
+                    if !self.send(ask_from, Some(high.0), high.1, coalescer, desk) {
                         return;
                     }
                     Some(low)
@@ -1107,7 +1335,11 @@ impl Past {
             to = start;
         }
         if let Some((start, end)) = asking {
-            self.send(Start::Key(start), Some(start), end, coalescer);
+            let ask_from = match self.start {
+                Start::Position { key, frame } if key == start && frame > 0 => Start::Position { key: start, frame },
+                _ => Start::Key(start),
+            };
+            self.send(ask_from, Some(start), end, coalescer, desk);
         }
     }
 
@@ -1123,8 +1355,8 @@ impl Past {
     }
 
     /// Asks for the groups from `from` on and before `to`. False if it has to ask again.
-    fn send(&mut self, from: Start, key: Option<u64>, to: u64, coalescer: &mut Coalescer) -> bool
-        ensures { self.new.ledger ≡ self.old.ledger }
+    fn send(&mut self, from: Start, key: Option<u64>, to: u64, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> bool
+        ensures grows { specs.Grows self.old.ledger self.new.ledger }
         ensures settled { specs.Settled self.old.limit self.new.limit }
     {
         let end = match self.end {
@@ -1141,17 +1373,35 @@ impl Past {
         if self.limit.is_none() && is_whole {
             self.is_early = true;
         }
-        self.asked.push(Asked { from: key, to, is_whole, is_early: self.limit.is_none() });
+        self.asked.push(Asked {
+            from: key,
+            to,
+            is_whole,
+            is_early: self.limit.is_none(),
+            is_time: matches!(from, Start::Time(_)),
+        });
         if self.is_served && self.limit.is_none() {
             // It may share one that was answered before.
             self.learn(coalescer.edge(self.waiter));
+        }
+        if let Start::Time(t) = self.start {
+            if let Some(proven) = coalescer.time_start(self.waiter, t) {
+                self.time_start = Some(match self.time_start {
+                    Some(before) => before.min(proven),
+                    None => proven,
+                });
+            }
+        }
+        // Pick up any newly late-attached in-flight pulled groups on shared lanes (or detach if ordered/locating/out-of-range).
+        'attached: for info in coalescer.take_new_streams(self.waiter) {
+            self.accept_stream(info, coalescer, desk);
         }
         is_whole
     }
 
     /// Lets go of all.
     pub fn close(self, coalescer: &mut Coalescer, desk: &mut Desk<'_>) {
-        coalescer.leave(self.waiter);
+        coalescer.leave(self.waiter, desk.slab);
         let Past {
             waiter: _,
             order: _,
@@ -1167,14 +1417,17 @@ impl Past {
             reached: _,
             short: _,
             is_served: _,
+            is_ordered: _,
             is_locating: _,
             is_said: _,
             begun: _,
+            time_start: _,
             is_refused: _,
             is_early: _,
             is_probed: _,
             first,
             mut ready,
+            streaming: _,
             stale: _,
             again: _,
             spilled: _,

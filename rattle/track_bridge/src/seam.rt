@@ -1,5 +1,7 @@
 //! What each of two sources does for the groups that are open, and which frames of theirs are new.
 
+use live_track::id::Prev;
+
 use crate::drops::{Dropped, Drops};
 
 /// Which of a line's sources.
@@ -25,6 +27,7 @@ pub(crate) enum Part {
 #[derive(Clone, Copy, Drop)]
 pub(crate) struct Open {
     pub(crate) key: u64,
+    pub(crate) prev: Prev,
     pub(crate) active: Part,
     pub(crate) next: Part,
     /// The highest frame index at which a source ended this group cleanly without claiming it whole.
@@ -153,7 +156,7 @@ impl Seam {
                 Side::Active => open.next,
                 Side::Next => open.active,
             };
-            self.opens[at] = Open { key: open.key, active: left, next: Part::No, closed_at: open.closed_at };
+            self.opens[at] = Open { key: open.key, prev: open.prev, active: left, next: Part::No, closed_at: open.closed_at };
         }
     }
 

@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use fetch_coalesce::coalesce::{Action as Told, Coalescer};
-use fetch_coalesce::handler::{Answer, FetchHandler};
+use fetch_coalesce::handler::{Answer, FetchHandler, release_answer};
+use fetch_coalesce::inflight::Pause;
 use fetch_coalesce::span::Span;
 use group_cache::shard::Shard;
 use kio::clock::Instant;
@@ -91,6 +92,8 @@ impl FetchHandler for Upstream {
     fn cancel(&mut self, fetch: u64) {
         self.told.push_back(Told::Cancel { fetch });
     }
+
+    fn pause(&mut self, _fetch: u64, _pause: Pause) {}
 
     fn next(&mut self, _slab: &mut StreamSlab) -> Option<(u64, Answer)> {
         self.answers.pop_front()
@@ -280,9 +283,7 @@ impl Hub {
         let Hub { slab, content, times, .. } = self;
         let shop = if timing { times } else { content };
         'answers: while let Some((_, answer)) = shop.upstream.answers.pop_front() {
-            if let Answer::Group(group) = answer {
-                group.release(slab);
-            }
+            release_answer(answer, slab);
         }
     }
 }

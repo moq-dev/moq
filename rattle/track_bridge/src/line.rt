@@ -3,10 +3,11 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use group_cache::group::Prev as CachedPrev;
 use group_cache::shard::Shard;
 use kio::clock::Instant;
 use live_track::frame::Frame;
-use live_track::id::Id;
+use live_track::id::{Id, Prev};
 use live_track::ring::{Cause, End, Refused, TrackEnd};
 use live_track::track::{Info, Limits, LiveTrack};
 use route_node::{BroadcastId, PeerId, RouteNode, Ticket};
@@ -272,6 +273,22 @@ impl Line {
 
     pub fn drops(&self) -> u64 {
         self.drops.start()
+    }
+
+    /// Open groups currently in the live track with `from <= key < to` that still hold frame 0.
+    pub fn open_intact(&self, from: u64, to: u64) -> Vec<Id> {
+        let mut out = Vec::new();
+        let Some(track) = &self.track else { return out };
+        for open in self.seam.opens.iter() {
+            if from <= open.key && open.key < to {
+                if track.frames(open.key).is_some_and(|(first, _)| first == 0) && track.end_of(open.key).is_none() {
+                    if let Some(id) = Id::new(open.key, open.prev) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        out
     }
 
     // ---- Where it comes from
@@ -572,7 +589,7 @@ impl Line {
         self.gaps.begin(live_key.unwrap_or(0));
         if let Some(key) = live_key {
             // It has no more of what is before.
-            self.seam.refuse(side, Dropped { start: 0, end: key });
+            self.seam.refuse(side, Dropped { start: 0, end: key, permanent: false });
         }
         self.tell();
         self.settle(desk);
@@ -608,15 +625,15 @@ impl Line {
             Ok(()) => {}
             Err(Refused::Late) => {
                 self.come(id, desk);
-                self.dropped(Dropped { start: key, end: key + 1 }, desk);
+                self.dropped(Dropped { start: key, end: key + 1, permanent: false }, desk);
                 return Took::Stop;
             }
             Err(_) => return Took::Stop,
         }
         let mine = Part::At(first);
         self.seam.add(match side {
-            Side::Active => Open { key, active: mine, next: other, closed_at: None },
-            Side::Next => Open { key, active: other, next: mine, closed_at: None },
+            Side::Active => Open { key, prev: id.prev(), active: mine, next: other, closed_at: None },
+            Side::Next => Open { key, prev: id.prev(), active: other, next: mine, closed_at: None },
         });
         if let (Some(max_delay), true) = (max_delay, self.seam.opens.len() == 1) {
             // Those before it are all over, so the cache was offered them.
@@ -740,7 +757,7 @@ impl Line {
         let key = id.key();
         desk.shard.skip(desk.number, key, handoff::prev(id.prev()), desk.slab);
         if !self.retract(id, desk) {
-            self.dropped(Dropped { start: key, end: key + 1 }, desk);
+            self.dropped(Dropped { start: key, end: key + 1, permanent: true }, desk);
         }
         self.come(id, desk);
         self.finish_now(desk);
@@ -775,9 +792,85 @@ impl Line {
         }
     }
 
-    /// The source won't send these groups. Another one may, and `FETCH` too, so this is only advice.
+    /// The source won't send these groups.
+    /// - `permanent == true`: proven empty / retracted (cached in `GroupCache` and retracts open incomplete groups).
+    /// - `permanent == false`: dropped / expired / unavailable for this subscription only (never cached as empty).
     pub(crate) fn drop_groups(&mut self, source: u64, dropped: Dropped, desk: &mut Desk<'_>) {
         let Some(side) = self.side(source) else { return };
+        if dropped.permanent && dropped.start < dropped.end {
+            // Retract any open or ended-incomplete live groups in `[start, end)`,
+            // while preserving retained complete groups (matching `LiveTrack::skip`).
+            let mut retract_keys = Vec::new();
+            let mut kept_complete = Vec::new();
+            for open in self.seam.opens.iter() {
+                if dropped.start <= open.key && open.key < dropped.end {
+                    retract_keys.push(open.key);
+                }
+            }
+            if let Some(track) = &self.track {
+                let mut cursor = dropped.start;
+                let max_scan = usize::try_from(self.limits.groups).unwrap_or(usize::MAX).saturating_add(1);
+                'scan: for _ in 0..max_scan {
+                    if cursor >= dropped.end {
+                        break;
+                    }
+                    let Some(key) = track.key_from(cursor) else { break };
+                    if key >= dropped.end {
+                        break;
+                    }
+                    if matches!(track.end_of(key), Some(End::Complete { .. })) {
+                        kept_complete.push(key);
+                    } else if !retract_keys.contains(&key) {
+                        retract_keys.push(key);
+                    }
+                    let Some(next) = key.checked_add(1) else { break };
+                    cursor = next;
+                }
+            }
+            for key in retract_keys {
+                let mut low = dropped.start;
+                for kept in kept_complete.iter() {
+                    if *kept < key {
+                        low = kept.saturating_add(1);
+                    }
+                }
+                let id_prev = match low.checked_sub(1) {
+                    Some(before) if before < key => Prev::Group(before),
+                    None if key > 0 => Prev::First,
+                    _ => Prev::Unknown,
+                };
+                if let Some(id) = Id::new(key, id_prev) {
+                    self.retract(id, desk);
+                }
+            }
+            let mut from = dropped.start;
+            for key in kept_complete {
+                if from < key {
+                    let sub = Dropped { start: from, end: key, permanent: true };
+                    let prev = match sub.start.checked_sub(1) {
+                        Some(before) => CachedPrev::Group(before),
+                        None => CachedPrev::First,
+                    };
+                    desk.shard.skip(desk.number, sub.end - 1, prev, desk.slab);
+                    self.seam.refuse(side, sub);
+                    self.dropped(sub, desk);
+                }
+                from = key.saturating_add(1);
+            }
+            if from < dropped.end {
+                let sub = Dropped { start: from, end: dropped.end, permanent: true };
+                let prev = match sub.start.checked_sub(1) {
+                    Some(before) => CachedPrev::Group(before),
+                    None => CachedPrev::First,
+                };
+                desk.shard.skip(desk.number, sub.end - 1, prev, desk.slab);
+                self.seam.refuse(side, sub);
+                self.dropped(sub, desk);
+            }
+            self.finish_now(desk);
+            self.settle(desk);
+            return;
+        }
         self.seam.refuse(side, dropped);
         if self.next.is_none() {
             self.dropped(dropped, desk);
@@ -791,7 +884,7 @@ impl Line {
         let more = self.gaps.fill(dropped.start, dropped.end);
         self.drops.push(dropped);
         if let Some((start, end)) = more {
-            self.drops.push(Dropped { start, end });
+            self.drops.push(Dropped { start, end, permanent: false });
         }
         self.waiters().wake(desk.woken);
     }
@@ -813,7 +906,7 @@ impl Line {
             self.live_key = Some(end.last_key);
             if let Some(key) = end.last_key {
                 // It never got to say more than that, and its groups are later ones.
-                self.dropped(Dropped { start: key, end: key.saturating_add(1) }, desk);
+                self.dropped(Dropped { start: key, end: key.saturating_add(1), permanent: false }, desk);
             }
         }
         self.finish_now(desk);
@@ -823,7 +916,7 @@ impl Line {
     fn finish_now(&mut self, desk: &mut Desk<'_>) {
         let Some(end) = self.ending else { return };
         if let Some((start, end)) = self.gaps.reach(end_of(end)) {
-            self.dropped(Dropped { start, end }, desk);
+            self.dropped(Dropped { start, end, permanent: false }, desk);
         }
         // A source that is done handed over all that it had, so what is missing of that never comes. Another may still have it.
         'sources: for source in [self.active, self.next] {
@@ -907,7 +1000,7 @@ impl Line {
     /// A group came, or was taken back.
     fn come(&mut self, id: Id, desk: &mut Desk<'_>) {
         if let Some((start, end)) = self.gaps.come(id) {
-            self.dropped(Dropped { start, end }, desk);
+            self.dropped(Dropped { start, end, permanent: false }, desk);
         }
     }
 
@@ -915,7 +1008,7 @@ impl Line {
     fn lose(&mut self, from: u64, to: u64, desk: &mut Desk<'_>) {
         'gaps: for _ in 0..=MAX_GAPS {
             let Some((start, end)) = self.gaps.between(from, to) else { return };
-            self.dropped(Dropped { start, end }, desk);
+            self.dropped(Dropped { start, end, permanent: false }, desk);
         }
     }
 
@@ -932,11 +1025,11 @@ impl Line {
         };
         let mut at = 0;
         'refused: for _ in 0..MAX_DROPS {
-            let Some(Dropped { start, end }) = self.seam.refused.next(&mut at) else { return };
+            let Some(Dropped { start, end, permanent }) = self.seam.refused.next(&mut at) else { return };
             self.lose(start, end.min(to), desk);
             let start = start.max(self.gaps.edge());
             if is_unsaid && start < end {
-                self.dropped(Dropped { start, end }, desk);
+                self.dropped(Dropped { start, end, permanent }, desk);
             }
         }
     }

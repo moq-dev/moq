@@ -309,7 +309,7 @@ impl Engine for Ear {
 
     fn answer(&mut self, fetch: u64, answer: Answer) {
         let note = match answer {
-            Answer::Resolved { start, end } => Note::Resolved { fetch, start, end },
+            Answer::Resolved { start, end, largest: _ } => Note::Resolved { fetch, start, end },
             Answer::Group(group) => {
                 let mut pieces = Vec::new();
                 for frame in group.frames().iter() {
@@ -319,8 +319,15 @@ impl Engine for Ear {
                 group.release(&mut self.slab);
                 note
             }
-            Answer::Skipped { from, to } => Note::Missing { fetch, start: from, end: to, is_gone: false },
-            Answer::Gone { from, to } => Note::Missing { fetch, start: from, end: to, is_gone: true },
+            Answer::GroupOpen { key: _, prev: _, frame_start: _ } => return,
+            Answer::GroupEnd { key: _, state: _ } => return,
+            Answer::GroupFrame { key: _, frame } => {
+                frame.release(&mut self.slab);
+                return;
+            }
+            Answer::Drop { from, to, permanent } => {
+                Note::Missing { fetch, start: from, end: to, is_gone: !permanent }
+            }
             Answer::End => Note::Fetched { fetch, is_failed: false },
             Answer::Failed => Note::Fetched { fetch, is_failed: true },
         };

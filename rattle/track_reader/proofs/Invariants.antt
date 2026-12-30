@@ -4,8 +4,9 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.track_reader.crate.given use
     past-impl-Past-ask-given, past-impl-Past-close-given, past-impl-Past-descend-given,
     past-impl-Past-fall_back-given, past-impl-Past-mark-given, past-impl-Past-next_held-given,
-    past-impl-Past-next_ready-given, past-impl-Past-resolve-given, past-impl-Past-settle-given, past-impl-Past-walk-given,
-    pump-pump-given, reader-impl-TrackReader-poll_live-given
+    past-impl-Past-next_ready-given, past-impl-Past-next_stream-given, past-impl-Past-resolve-given,
+    past-impl-Past-send-given, past-impl-Past-settle-given, past-impl-Past-walk-given,
+    pump-pump-given, reader-impl-TrackReader-poll_live-given, reader-impl-TrackReader-poll_past-given
 from Rattle.rangemap.contracts use set-Set-read-Hidden
 from Rattle.std.contracts use
     collections-btree_map-BTreeMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden
@@ -33,6 +34,18 @@ past-impl-Past-resolve = record { sift = λ now. (now.self.old.ledger ≡ now.ar
 
 abbrev pub past-impl-Past-next_ready {𝓁} : past-impl-Past-next_ready-given {𝓁, _}
 past-impl-Past-next_ready = record { ready = λ now. (now.self.old.ledger ≡ now.args.self.old.ledger) × Settled now.args.self.old.limit now.self.old.limit; }
+
+abbrev pub past-impl-Past-next_stream {𝓁} : past-impl-Past-next_stream-given {𝓁, _}
+past-impl-Past-next_stream = record { streaming = λ now. (now.self.old.ledger ≡ now.args.self.old.ledger) × Settled now.args.self.old.limit now.self.old.limit; }
+
+abbrev pub past-impl-Past-send {𝓁} : past-impl-Past-send-given {𝓁, _}
+past-impl-Past-send = record { attached = λ now. Grows now.args.self.old.ledger now.self.old.ledger × Settled now.args.self.old.limit now.self.old.limit; }
+
+abbrev pub reader-impl-TrackReader-poll_past {𝓁} : reader-impl-TrackReader-poll_past-given {𝓁, _}
+reader-impl-TrackReader-poll_past = record {
+  live_open = λ now. Grows now.args.self.old.past.ledger now.self.old.past.ledger
+    × Meets now.self.old.boundary now.self.old.stop now.self.old.past.limit now.self.old.live;
+}
 
 abbrev pub past-impl-Past-next_held {𝓁} : past-impl-Past-next_held-given {𝓁, _}
 past-impl-Past-next_held = record { plan = λ now. (now.self.old.ledger ≡ now.args.self.old.ledger) × Settled now.args.self.old.limit now.self.old.limit; }

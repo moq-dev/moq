@@ -4,7 +4,8 @@ use std::slot::{self as room, Slot};
 use std::time::Duration;
 
 use fetch_coalesce::coalesce::{Action, Coalescer};
-use fetch_coalesce::handler::{Answer, FetchHandler, Step, step};
+use fetch_coalesce::handler::{Answer, Delivered, FetchHandler, Step, release_answer, step};
+use fetch_coalesce::inflight::{Pause, PullStep};
 use fetch_coalesce::owed::Outcome;
 use fetch_coalesce::request::request;
 use fetch_coalesce::span::{End, Start, Live, Order, Span};
@@ -63,11 +64,33 @@ pub enum Op {
     /// Takes a step between the coalescer and upstream.
     Pump,
     // What upstream will say.
-    Resolve { fetch: u64, start: Option<u64>, end: Option<u64> },
+    Resolve { fetch: u64, start: Option<u64>, end: Option<u64>, largest: Option<u64> },
     Bring { fetch: u64, group: Made },
-    Skipped { fetch: u64, from: u64, to: u64 },
-    Gone { fetch: u64, from: u64, to: u64 },
+    /// Whole group whose frames use `pull_byte` payloads (matching `GroupFrame` / `check_pull_frame`).
+    BringPull { fetch: u64, group: Made, len: u32 },
+    GroupOpen { fetch: u64, key: u64, prev: Prev, frame_start: u64 },
+    GroupFrame { fetch: u64, key: u64, index: u64, len: u32 },
+    /// Frame with `inflated_size` exceeding `MAX_FRAME_BYTES` (32 MiB) to test oversized frame rejection.
+    GroupFrameOversized { fetch: u64, key: u64, index: u64 },
+    GroupEnd { fetch: u64, key: u64, state: State },
+    Drop { fetch: u64, from: u64, to: u64, permanent: bool },
+    Disconnected { fetch: u64 },
     Finish { fetch: u64, is_failed: bool },
+    // Reading in-flight streaming pull groups.
+    ReadPull { waiter: u64, key: u64 },
+    DetachPull { waiter: u64, key: u64 },
+    Attached { waiter: u64 },
+    IsPaused { fetch: u64 },
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum PullReply {
+    Frame { index: u64, len: u64 },
+    Garbled { index: u64 },
+    End(State),
+    Skipped,
+    Evicted { first: Option<u64> },
+    Pending,
 }
 
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
@@ -89,6 +112,8 @@ pub enum Reply {
     /// Upstream said something of this fetch. It is for so many `readers`, of which `waiters` has a bit for each, and `key` is
     /// that of a group.
     Got { fetch: u64, key: Option<u64>, readers: u64, waiters: u64, is_kept: bool },
+    Pull(PullReply),
+    Pause(Pause),
     Idle,
     Closed,
 }
@@ -109,6 +134,10 @@ impl FetchHandler for Upstream {
 
     fn cancel(&mut self, fetch: u64) {
         self.told = Some(Action::Cancel { fetch });
+    }
+
+    fn pause(&mut self, fetch: u64, pause: Pause) {
+        self.told = Some(Action::Pause { fetch, pause });
     }
 
     fn next(&mut self, _slab: &mut StreamSlab) -> Option<(u64, Answer)> {
@@ -166,16 +195,106 @@ fn read(slab: &StreamSlab, group: &Group) -> u64 {
     count
 }
 
+fn pull_byte(key: u64, index: u64, at: u64) -> u8 {
+    ((key.wrapping_mul(31) ^ index.wrapping_mul(7) ^ at) & 0xff) as u8
+}
+
+/// Builds a streaming pull frame of `len` bytes split across slab slices as needed.
+fn make_pull_frame(slab: &mut StreamSlab, key: u64, index: u64, len: u32) -> Option<Frame> {
+    let mut frame = Frame {
+        ts: key.saturating_add(index),
+        payload: None,
+        rest: Vec::new(),
+        inflated_size: None,
+        ext: None,
+    };
+    let mut written: u64 = 0;
+    let total = len as u64;
+    let mut chunk: Vec<u8> = Vec::new();
+    let max_chunks = (len / 4096).saturating_add(1);
+    'chunks: for _ in 0..max_chunks {
+        if written >= total {
+            break;
+        }
+        let step = total.saturating_sub(written).min(4096);
+        chunk.clear();
+        'fill: for offset in 0..step {
+            chunk.push(pull_byte(key, index, written.saturating_add(offset)));
+        }
+        let mut rest = chunk.as_slice();
+        'pieces: for _ in 0..=step {
+            if rest.is_empty() {
+                break;
+            }
+            let Some(piece) = slab.append(rest) else {
+                frame.release(slab);
+                return None;
+            };
+            let took = piece.len() as usize;
+            rest = rest.split_at_checked(took).map_or(&[], |it| it.1);
+            if frame.payload.is_none() {
+                frame.payload = Some(piece);
+            } else {
+                frame.rest.push(piece);
+            }
+        }
+        written = written.saturating_add(step);
+    }
+    Some(frame)
+}
+
+fn make_pull_group(slab: &mut StreamSlab, group: Made, len: u32) -> Option<Group> {
+    let mut frames = Vec::new();
+    for index in 0..group.frames {
+        match make_pull_frame(slab, group.key, index as u64, len) {
+            Some(frame) => frames.push(frame),
+            None => {
+                release_all(frames, slab);
+                return None;
+            }
+        }
+    }
+    Group::new(group.key, group.prev, group.first_frame, group.state, frames, slab)
+}
+
+/// Checks every byte of a streaming pull frame and returns its byte length, or `None` if garbled.
+fn check_pull_frame(slab: &StreamSlab, frame: &Frame, key: u64, index: u64) -> Option<u64> {
+    let mut at: u64 = 0;
+    if let Some(piece) = &frame.payload {
+        let bytes = slab.get(piece)?;
+        for it in bytes {
+            if *it != pull_byte(key, index, at) {
+                return None;
+            }
+            at = at.saturating_add(1);
+        }
+    }
+    'rest: for piece in frame.rest.iter() {
+        let bytes = slab.get(piece)?;
+        for it in bytes {
+            if *it != pull_byte(key, index, at) {
+                return None;
+            }
+            at = at.saturating_add(1);
+        }
+    }
+    Some(at)
+}
+
 fn millis(count: u64) -> Duration {
     Duration::from_millis(count)
 }
 
 impl Parts {
     fn new(shards: usize, capacity: u64) -> Parts {
+        Parts::with_window(shards, capacity, fetch_coalesce::DEFAULT_WINDOW, 1024, 4096)
+    }
+
+    fn with_window(shards: usize, capacity: u64, window: u64, slab_blocks: u32, slab_block_bytes: u32) -> Parts {
         Parts {
-            slab: StreamSlab::new(4096, 1024),
+            slab: StreamSlab::new(slab_block_bytes, slab_blocks),
             cache: GroupCache::new(shards, capacity),
-            coalescer: Coalescer::new(),
+            coalescer: Coalescer::with_window(window),
             upstream: Upstream { told: None, answers: Vec::new() },
             live: None,
             now: Instant::from_nanos(1_000_000_000_000),
@@ -189,7 +308,7 @@ impl Parts {
             drop_answer(answer, &mut slab);
         }
         answers.destroy_empty();
-        let mut settled = coalescer.close();
+        let mut settled = coalescer.close(&mut slab);
         'settled: while let Some(it) = settled.pop() {
             it.redeem();
         }
@@ -272,7 +391,7 @@ impl Parts {
                 Reply::At(more)
             }
             Op::Leave { waiter } => {
-                self.coalescer.leave(waiter);
+                self.coalescer.leave(waiter, &mut self.slab);
                 Reply::Done
             }
             Op::Update { waiter, priority } => {
@@ -285,16 +404,60 @@ impl Parts {
                 None => None,
             }),
             Op::Pump => self.pump(),
-            Op::Resolve { fetch, start, end } => self.say(fetch, Answer::Resolved { start, end }),
+            Op::Resolve { fetch, start, end, largest } => self.say(fetch, Answer::Resolved { start, end, largest }),
             Op::Bring { fetch, group } => match make(&mut self.slab, group) {
                 Some(group) => self.say(fetch, Answer::Group(group)),
                 None => Reply::Refused,
             },
-            Op::Skipped { fetch, from, to } => self.say(fetch, Answer::Skipped { from, to }),
-            Op::Gone { fetch, from, to } => self.say(fetch, Answer::Gone { from, to }),
+            Op::BringPull { fetch, group, len } => match make_pull_group(&mut self.slab, group, len) {
+                Some(group) => self.say(fetch, Answer::Group(group)),
+                None => Reply::Refused,
+            },
+            Op::GroupOpen { fetch, key, prev, frame_start } => {
+                self.say(fetch, Answer::GroupOpen { key, prev, frame_start })
+            }
+            Op::GroupFrame { fetch, key, index, len } => match make_pull_frame(&mut self.slab, key, index, len) {
+                Some(frame) => self.say(fetch, Answer::GroupFrame { key, frame }),
+                None => Reply::Refused,
+            },
+            Op::GroupFrameOversized { fetch, key, index } => match make_pull_frame(&mut self.slab, key, index, 16) {
+                Some(mut frame) => {
+                    frame.inflated_size = Some(33 * 1024 * 1024);
+                    self.say(fetch, Answer::GroupFrame { key, frame })
+                }
+                None => Reply::Refused,
+            },
+            Op::GroupEnd { fetch, key, state } => self.say(fetch, Answer::GroupEnd { key, state }),
+            Op::Drop { fetch, from, to, permanent } => self.say(fetch, Answer::Drop { from, to, permanent }),
+            Op::Disconnected { fetch } => {
+                self.coalescer.disconnected(fetch);
+                Reply::Done
+            }
             Op::Finish { fetch, is_failed } => {
                 self.say(fetch, if is_failed { Answer::Failed } else { Answer::End })
             }
+            Op::ReadPull { waiter, key } => {
+                let pull = match self.coalescer.next_pull_frame(waiter, key, &mut self.slab) {
+                    PullStep::Frame { index, frame } => match check_pull_frame(&self.slab, frame, key, index) {
+                        Some(len) => PullReply::Frame { index, len },
+                        None => PullReply::Garbled { index },
+                    },
+                    PullStep::End(state) => PullReply::End(state),
+                    PullStep::Skipped => PullReply::Skipped,
+                    PullStep::Evicted { first } => PullReply::Evicted { first },
+                    PullStep::Pending => PullReply::Pending,
+                };
+                Reply::Pull(pull)
+            }
+            Op::DetachPull { waiter, key } => {
+                self.coalescer.detach_pull(waiter, key, &mut self.slab);
+                Reply::Done
+            }
+            Op::Attached { waiter } => {
+                let streams = self.coalescer.attached_streams(waiter);
+                Reply::At(streams.first().map(|it| it.key))
+            }
+            Op::IsPaused { fetch } => Reply::Pause(self.coalescer.pause(fetch)),
         }
     }
 
@@ -304,48 +467,86 @@ impl Parts {
     }
 
     fn pump(&mut self) -> Reply {
-        match step(&mut self.coalescer, &mut self.upstream, &mut self.slab) {
-            Step::Told => match self.upstream.told {
-                Some(action) => Reply::Told(action),
-                None => Reply::Idle,
-            },
-            Step::Idle => Reply::Idle,
-            Step::Got { fetch, answer } => {
-                let mut waiters = 0;
-                let mut readers: u64 = 0;
-                for waiter in self.coalescer.readers(fetch) {
-                    readers = readers.saturating_add(1);
-                    if waiter < WAITERS {
-                        waiters |= 1u64 << (waiter % 64);
+        for _ in 0..64 {
+            self.upstream.told = None;
+            match step(&mut self.coalescer, &mut self.upstream, &mut self.slab) {
+                Step::Told => match self.upstream.told.take() {
+                    Some(action) => return Reply::Told(action),
+                    None => continue,
+                },
+                Step::Idle => return Reply::Idle,
+                Step::Got { fetch, answer } => {
+                    let mut waiters = 0;
+                    let mut readers: u64 = 0;
+                    for waiter in self.coalescer.readers(fetch) {
+                        readers = readers.saturating_add(1);
+                        if waiter < WAITERS {
+                            waiters |= 1u64 << (waiter % 64);
+                        }
                     }
+                    return match answer {
+                        Delivered::Group(group) => {
+                            let key = Some(group.key());
+                            let shard = self.cache.shard_mut(0);
+                            let is_kept = shard.insert(0, group, Arrival::Fetched, self.now, &mut self.slab);
+                            Reply::Got { fetch, key, readers, waiters, is_kept }
+                        }
+                        Delivered::GroupOpen { key, prev: _, frame_start: _ } => {
+                            Reply::Got { fetch, key: Some(key), readers, waiters, is_kept: false }
+                        }
+                        Delivered::GroupDeferred { key } => {
+                            Reply::Got { fetch, key: Some(key), readers, waiters, is_kept: false }
+                        }
+                        Delivered::GroupFrame { key } => {
+                            Reply::Got { fetch, key: Some(key), readers, waiters, is_kept: false }
+                        }
+                        Delivered::GroupEnd { key, state: _, sealed } => {
+                            let is_kept = match sealed {
+                                Some(group) => {
+                                    let shard = self.cache.shard_mut(0);
+                                    shard.insert(0, group, Arrival::Fetched, self.now, &mut self.slab)
+                                }
+                                None => false,
+                            };
+                            Reply::Got { fetch, key: Some(key), readers, waiters, is_kept }
+                        }
+                        Delivered::Drop { from, to, permanent } => {
+                            if permanent {
+                                if let Some(last) = to.checked_sub(1) {
+                                    let prev = match from.checked_sub(1) {
+                                        Some(before) => Prev::Group(before),
+                                        None => Prev::First,
+                                    };
+                                    self.cache.shard_mut(0).skip(0, last, prev, &mut self.slab);
+                                }
+                            }
+                            Reply::Got { fetch, key: None, readers, waiters, is_kept: permanent }
+                        }
+                        Delivered::Resolved { start: _, end: _, largest: _ }
+                        | Delivered::End
+                        | Delivered::Failed => Reply::Got { fetch, key: None, readers, waiters, is_kept: false },
+                    };
                 }
-                let group = match answer {
-                    Answer::Group(group) => group,
-                    other => {
-                        drop_answer(other, &mut self.slab);
-                        return Reply::Got { fetch, key: None, readers, waiters, is_kept: false };
-                    }
-                };
-                let key = Some(group.key());
-                let shard = self.cache.shard_mut(0);
-                let is_kept = shard.insert(0, group, Arrival::Fetched, self.now, &mut self.slab);
-                Reply::Got { fetch, key, readers, waiters, is_kept }
             }
         }
+        Reply::Idle
     }
 }
 
 fn drop_answer(answer: Answer, slab: &mut StreamSlab) {
-    match answer {
-        Answer::Group(group) => group.release(slab),
-        Answer::Resolved { .. } | Answer::Skipped { .. } | Answer::Gone { .. } | Answer::End | Answer::Failed => {}
-    }
+    release_answer(answer, slab);
 }
 
 impl World {
     pub fn new(shards: usize, capacity: u64) -> World {
         let [mut parts] = room::empty_array();
         parts.put(Parts::new(shards, capacity));
+        World { parts, is_open: true }
+    }
+
+    pub fn with_window(shards: usize, capacity: u64, window: u64, slab_blocks: u32, slab_block_bytes: u32) -> World {
+        let [mut parts] = room::empty_array();
+        parts.put(Parts::with_window(shards, capacity, window, slab_blocks, slab_block_bytes));
         World { parts, is_open: true }
     }
 

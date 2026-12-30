@@ -10,6 +10,7 @@ exports = [
     "cache_cases::world::impl-World::close",
     "cache_cases::world::impl-World::new",
     "cache_cases::world::impl-World::take",
+    "cache_cases::world::impl-World::with_window",
 ]
 
 # What Rattle's interpreter runs, for the tests to compare.

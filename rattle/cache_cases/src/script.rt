@@ -1,12 +1,13 @@
 //! Steps out of bytes.
 
 use fetch_coalesce::coalesce::Action;
+use fetch_coalesce::inflight::Pause;
 use fetch_coalesce::owed::Outcome;
 use fetch_coalesce::span::{End, Start, Live, Order, Span};
 use group_cache::group::{Cut, Prev, State};
 use group_cache::resolve::Lookup;
 
-use crate::world::{Made, Op, Reply, World};
+use crate::world::{Made, Op, PullReply, Reply, World};
 
 #[derive(Drop)]
 struct Script<'a> {
@@ -151,7 +152,7 @@ impl Script<'_> {
     }
 
     fn fetch_op(&mut self) -> Op {
-        match self.below(24) {
+        match self.below(28) {
             0 => {
                 let key = self.key();
                 Op::SetLive(if self.below(3) == 0 {
@@ -175,25 +176,50 @@ impl Script<'_> {
             14 | 15 => {
                 let fetch = self.below(6) as u64;
                 let start = self.maybe();
-                Op::Resolve { fetch, start, end: self.maybe() }
+                let end = self.maybe();
+                Op::Resolve { fetch, start, end, largest: self.maybe() }
             }
-            16..=18 => {
+            16 | 17 => {
                 let fetch = self.below(6) as u64;
                 Op::Bring { fetch, group: self.group() }
             }
+            18 => {
+                let fetch = self.below(6) as u64;
+                let key = self.key();
+                Op::GroupOpen { fetch, key, prev: self.prev(key), frame_start: self.below(3) as u64 }
+            }
             19 => {
                 let fetch = self.below(6) as u64;
-                let from = self.key();
-                Op::Skipped { fetch, from, to: self.key() }
+                let key = self.key();
+                Op::GroupFrame { fetch, key, index: self.below(4) as u64, len: (self.below(8) as u32) * 16 }
             }
             20 => {
                 let fetch = self.below(6) as u64;
-                let from = self.key();
-                Op::Gone { fetch, from, to: self.key() }
+                let key = self.key();
+                Op::GroupEnd { fetch, key, state: self.state(key) }
             }
             21 => {
                 let fetch = self.below(6) as u64;
-                Op::Finish { fetch, is_failed: self.below(3) == 0 }
+                let from = self.key();
+                let to = self.key();
+                Op::Drop { fetch, from, to, permanent: self.below(2) == 0 }
+            }
+            22 => {
+                let fetch = self.below(6) as u64;
+                if self.below(2) == 0 {
+                    Op::Disconnected { fetch }
+                } else {
+                    Op::Finish { fetch, is_failed: self.below(3) == 0 }
+                }
+            }
+            23 => {
+                let waiter = self.below(8) as u64;
+                let key = self.key();
+                if self.below(4) == 0 {
+                    Op::DetachPull { waiter, key }
+                } else {
+                    Op::ReadPull { waiter, key }
+                }
             }
             _ => self.cache_op(),
         }
@@ -237,13 +263,15 @@ impl Hash {
     }
 
     fn span(&mut self, it: Span) {
-        let (kind, from) = match it.from {
-            Start::Key(key) => (0, key),
-            Start::Time(t) => (1, t),
-            Start::LiveBack(millis) => (2, millis),
+        let (kind, from, frame) = match it.from {
+            Start::Key(key) => (0, key, 0),
+            Start::Position { key, frame } => (3, key, frame),
+            Start::Time(t) => (1, t, 0),
+            Start::LiveBack(millis) => (2, millis, 0),
         };
         self.word(kind);
         self.word(from);
+        self.word(frame);
         self.maybe(match it.end {
             End::Before(key) => Some(key),
             End::Latest | End::BeforeLatest => None,
@@ -269,6 +297,15 @@ impl Hash {
             Action::Cancel { fetch } => {
                 self.word(3);
                 self.word(fetch);
+            }
+            Action::Pause { fetch, pause } => {
+                self.word(4);
+                self.word(fetch);
+                self.word(match pause {
+                    Pause::None => 0,
+                    Pause::Opens => 1,
+                    Pause::All => 2,
+                });
             }
         }
     }
@@ -328,6 +365,40 @@ impl Hash {
                 self.maybe(key);
                 self.word(waiters);
                 self.word(if is_kept { 1 } else { 0 });
+            }
+            Reply::Pull(pull) => {
+                self.word(16);
+                match pull {
+                    PullReply::Frame { index, len } => {
+                        self.word(1);
+                        self.word(index);
+                        self.word(len);
+                    }
+                    PullReply::Garbled { index } => {
+                        self.word(2);
+                        self.word(index);
+                    }
+                    PullReply::End(State::Complete { end_ts }) => {
+                        self.word(3);
+                        self.maybe(end_ts);
+                    }
+                    PullReply::End(State::Incomplete(Cut::Declared)) => self.word(4),
+                    PullReply::End(State::Incomplete(Cut::Truncated)) => self.word(5),
+                    PullReply::Skipped => self.word(6),
+                    PullReply::Evicted { first } => {
+                        self.word(7);
+                        self.maybe(first);
+                    }
+                    PullReply::Pending => self.word(8),
+                }
+            }
+            Reply::Pause(pause) => {
+                self.word(17);
+                self.word(match pause {
+                    Pause::None => 0,
+                    Pause::Opens => 1,
+                    Pause::All => 2,
+                });
             }
             Reply::Idle => self.word(14),
             Reply::Closed => self.word(15),

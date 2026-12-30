@@ -1,16 +1,19 @@
-//! What upstream said that it won't send on this subscription. No cache has it, for it says nothing of whether the groups exist.
+//! What upstream said that it won't send on this subscription: either permanently empty/retracted, or retryably dropped.
 
 use std::collections::VecDeque;
 
 /// The most that wait for a reader. For one that is further behind, the oldest become one that has all between them too, which is
-/// as true: a drop says nothing of a group that comes all the same.
+/// as true: a retryable drop says nothing of a group that comes all the same.
 pub(crate) const MAX_DROPS: usize = 64;
 
-/// Groups that won't come on this subscription, if there are any from `start` to before `end`.
+/// Groups that won't come on this subscription, from `start` to before `end`.
+/// - `permanent == true`: proven empty or retracted by the publisher (cacheable in ledger & `GroupCache`).
+/// - `permanent == false`: dropped / expired / evicted / unavailable for this subscription only (never cached as empty).
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
 pub struct Dropped {
     pub start: u64,
     pub end: u64,
+    pub permanent: bool,
 }
 
 /// All of those, for any number of readers that each count for themselves.
@@ -33,7 +36,10 @@ impl Drops {
             return;
         }
         if let (Some(one), Some(other)) = (self.log.pop_front(), self.log.pop_front()) {
-            self.log.push_front(Dropped { start: one.start.min(other.start), end: one.end.max(other.end) });
+            // Only preserve `permanent` when both spans are permanent and touch/overlap (never invent empty gaps).
+            let touching = one.start <= other.end && other.start <= one.end;
+            let permanent = one.permanent && other.permanent && touching;
+            self.log.push_front(Dropped { start: one.start.min(other.start), end: one.end.max(other.end), permanent });
             self.base = self.base.saturating_add(1);
         }
         self.log.push_back(dropped);

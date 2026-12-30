@@ -240,3 +240,271 @@ fn failing_and_shrinking() {
 	};
 	check(model, 6, &[SPLIT]);
 }
+
+/// Exhaustive schedule check over out-of-order streaming arrivals, mid-group late joiners, frame drains,
+/// and mid-group upstream disconnects with `Position(key, k)` resumptions.
+#[test]
+fn streaming_ooo_and_failover() {
+	use cache_cases::{Action, Lookup, Prev, PullReply, Reply, State, World};
+	use std::collections::{BTreeMap, BTreeSet};
+
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum StreamEvent {
+		JoinLate,
+		StepGroup(u64),
+		Drain(u64),
+		Disconnect,
+	}
+
+	struct StreamModel;
+
+	struct StreamSeen {
+		late_joined: bool,
+		disconnected: bool,
+		open_groups: Vec<u64>,
+		completed: Vec<u64>,
+	}
+
+	const KEYS: [u64; 3] = [5, 7, 8];
+	const FRAMES: u64 = 2;
+	const WHOLE: State = State::Complete { end_ts: None };
+
+	impl History for StreamModel {
+		type Event = StreamEvent;
+		type Observation = StreamSeen;
+
+		fn events(&self, _history: &[StreamEvent], seen: &StreamSeen, out: &mut Vec<StreamEvent>) {
+			if !seen.late_joined {
+				out.push(StreamEvent::JoinLate);
+			}
+			for &key in &KEYS {
+				if !seen.completed.contains(&key) {
+					out.push(StreamEvent::StepGroup(key));
+				}
+			}
+			if !seen.open_groups.is_empty() {
+				out.push(StreamEvent::Drain(0));
+				if seen.late_joined {
+					out.push(StreamEvent::Drain(1));
+				}
+				if !seen.disconnected {
+					out.push(StreamEvent::Disconnect);
+				}
+			}
+		}
+
+		fn replay(&self, history: &[StreamEvent], cx: &mut ReplayCx) -> Result<StreamSeen, Disabled> {
+			let mut world = World::with_window(1, 1 << 20, 65_536, 32, 256);
+			world.take(Op::Open { track: 0, max_age: None });
+			world.take(Op::Request { waiter: 0, span: span(Start::Key(5), End::Before(9)), priority: 0 });
+			let mut active_fetch = match world.take(Op::Pump) {
+				Reply::Told(Action::Open { fetch, .. }) => fetch,
+				other => panic!("{other:?}"),
+			};
+			world.take(Op::Resolve { fetch: active_fetch, start: Some(5), end: Some(9), largest: Some(8) });
+			while !matches!(world.take(Op::Pump), Reply::Idle) {}
+
+			// Upstream progress per key: None = unopened, Some(n) = opened and n frames sent, completed in `done`.
+			let mut sent: BTreeMap<u64, u64> = BTreeMap::new();
+			let mut done: BTreeSet<u64> = BTreeSet::new();
+			let mut late_joined = false;
+			let mut disconnected = false;
+			let mut reader_frames: [BTreeMap<u64, u64>; 2] = [BTreeMap::new(), BTreeMap::new()];
+			let mut reader_done: [BTreeSet<u64>; 2] = [BTreeSet::new(), BTreeSet::new()];
+
+			let prev_of = |key: u64| match key {
+				5 => Prev::Group(4),
+				7 => Prev::Group(5),
+				8 => Prev::Group(7),
+				_ => Prev::Unknown,
+			};
+
+			let pump_all = |world: &mut World, dup: &mut bool| {
+				loop {
+					match world.take(Op::Pump) {
+						Reply::Idle => break,
+						Reply::Told(Action::Open { .. }) => {
+							// Expected initial open and disconnect reopens are handled explicitly; any other open is a bug.
+							*dup = true;
+						}
+						Reply::Got { .. } | Reply::Told(_) => {}
+						other => panic!("{other:?}"),
+					}
+				}
+			};
+
+			let mut dup_open = false;
+
+			let drain_one = |world: &mut World,
+			                 waiter: usize,
+			                 key: u64,
+			                 reader_frames: &mut [BTreeMap<u64, u64>; 2],
+			                 reader_done: &mut [BTreeSet<u64>; 2],
+			                 cx: &mut ReplayCx| {
+				match world.take(Op::ReadPull { waiter: waiter as u64, key }) {
+					Reply::Pull(PullReply::Frame { index, len }) => {
+						let next = reader_frames[waiter].entry(key).or_insert(0);
+						cx.require(index == *next && len == 32, "contiguous frames without duplicates");
+						*next += 1;
+					}
+					Reply::Pull(PullReply::End(state)) => {
+						cx.require(state == WHOLE, "complete end");
+						reader_done[waiter].insert(key);
+					}
+					Reply::Pull(PullReply::Pending) => {}
+					_ => cx.require(false, "unexpected pull reply"),
+				}
+			};
+
+			for &ev in history {
+				match ev {
+					StreamEvent::JoinLate => {
+						late_joined = true;
+						world.take(Op::Request { waiter: 1, span: span(Start::Key(5), End::Before(9)), priority: 0 });
+						for &k in &KEYS {
+							if world.take(Op::Key { track: 0, key: k }) == Reply::Found(Lookup::Hit(k)) {
+								reader_frames[1].insert(k, FRAMES);
+								reader_done[1].insert(k);
+							}
+						}
+						// Must NOT open a duplicate fetch while fetch 0 covers uncovered keys.
+						let before = active_fetch;
+						loop {
+							match world.take(Op::Pump) {
+								Reply::Idle => break,
+								Reply::Told(Action::Open { .. }) => dup_open = true,
+								_ => {}
+							}
+						}
+						cx.require(active_fetch == before && !dup_open, "no duplicate upstream fetch on late join");
+					}
+					StreamEvent::StepGroup(key) => {
+						if done.contains(&key) {
+							continue;
+						}
+						match sent.get(&key).copied() {
+							None => {
+								world.take(Op::GroupOpen { fetch: active_fetch, key, prev: prev_of(key), frame_start: 0 });
+								world.take(Op::GroupFrame { fetch: active_fetch, key, index: 0, len: 32 });
+								sent.insert(key, 1);
+							}
+							Some(n) if n < FRAMES => {
+								world.take(Op::GroupFrame { fetch: active_fetch, key, index: n, len: 32 });
+								sent.insert(key, n + 1);
+							}
+							Some(_) => {
+								world.take(Op::GroupEnd { fetch: active_fetch, key, state: WHOLE });
+								done.insert(key);
+							}
+						}
+						pump_all(&mut world, &mut dup_open);
+					}
+					StreamEvent::Drain(waiter) => {
+						for &key in &KEYS {
+							if sent.contains_key(&key) && !reader_done[waiter as usize].contains(&key) {
+								drain_one(&mut world, waiter as usize, key, &mut reader_frames, &mut reader_done, cx);
+							}
+						}
+					}
+					StreamEvent::Disconnect => {
+						disconnected = true;
+						world.take(Op::Disconnected { fetch: active_fetch });
+						// Pump emits re-open with Start::Position if group 5 is in-flight.
+						let mut reopened = false;
+						loop {
+							match world.take(Op::Pump) {
+								Reply::Idle => break,
+								Reply::Told(Action::Open { fetch, span, .. }) => {
+									reopened = true;
+									active_fetch = fetch;
+									if let Some(&n) = sent.get(&5) {
+										if !done.contains(&5) && n > 0 {
+											cx.require(
+												span.from == Start::Position { key: 5, frame: n },
+												"resumes in-flight group 5 at exact next frame",
+											);
+										}
+									}
+									world.take(Op::Resolve { fetch, start: Some(5), end: Some(9), largest: Some(8) });
+									// Re-open all still-unfinished groups on the new session at their resume frame.
+									for (&k, &n) in &sent {
+										if !done.contains(&k) {
+											world.take(Op::GroupOpen {
+												fetch,
+												key: k,
+												prev: prev_of(k),
+												frame_start: n,
+											});
+										}
+									}
+								}
+								Reply::Got { .. } | Reply::Told(_) => {}
+								other => panic!("{other:?}"),
+							}
+						}
+						if done.len() < KEYS.len() {
+							cx.require(reopened, "disconnect re-opens lane");
+						}
+					}
+				}
+			}
+
+			let seen = StreamSeen {
+				late_joined,
+				disconnected,
+				open_groups: sent.keys().copied().filter(|k| !done.contains(k)).collect(),
+				completed: done.iter().copied().collect(),
+			};
+
+			// Finish all remaining groups and verify both readers receive every frame intact with zero leaks.
+			for &key in &KEYS {
+				if done.contains(&key) {
+					continue;
+				}
+				let start_n = match sent.get(&key).copied() {
+					None => {
+						world.take(Op::GroupOpen { fetch: active_fetch, key, prev: prev_of(key), frame_start: 0 });
+						0
+					}
+					Some(n) => n,
+				};
+				for index in start_n..FRAMES {
+					world.take(Op::GroupFrame { fetch: active_fetch, key, index, len: 32 });
+				}
+				world.take(Op::GroupEnd { fetch: active_fetch, key, state: WHOLE });
+				done.insert(key);
+			}
+			world.take(Op::Finish { fetch: active_fetch, is_failed: false });
+			pump_all(&mut world, &mut dup_open);
+
+			let active_readers = if late_joined { 2 } else { 1 };
+			for w in 0..active_readers {
+				for &key in &KEYS {
+					for _ in 0..8 {
+						if reader_done[w].contains(&key) {
+							break;
+						}
+						drain_one(&mut world, w, key, &mut reader_frames, &mut reader_done, cx);
+					}
+					cx.require(
+						reader_frames[w].get(&key).copied() == Some(FRAMES) && reader_done[w].contains(&key),
+						"every reader gets every frame intact",
+					);
+				}
+			}
+			cx.require(!dup_open, "zero duplicate upstream requests");
+			cx.require(world.close(), "zero slab leaks");
+			Ok(seen)
+		}
+	}
+
+	let report = klaw::history(StreamModel)
+		.up_to(5)
+		.cover("late join while group 5 open and 8 done", |_, s| {
+			s.late_joined && s.open_groups.contains(&5) && s.completed.contains(&8)
+		})
+		.cover("disconnect mid-group", |_, s| s.disconnected)
+		.check()
+		.unwrap_or_else(|e| panic!("{e}"));
+	eprintln!("streaming_ooo_and_failover: {} histories", report.stats.distinct);
+}

@@ -87,6 +87,8 @@ Of the group cache it proves this, for any calls in any order:
 And of the coalescer:
 
 - **Fetches:** a track has at most 16 at once, and the spans that they claim never overlap.
+- **In-flight streaming:** arriving pulled groups are held in a bounded in-flight table (`MAX_INFLIGHT` per track), and Rattle's
+  linear frame types ensure every slab slice is released on detach, leave, cancel, drop, or close.
 - **Clipping:** a piece of a span is left out only if the cache holds it or nothing is there, for any track that agrees with
   the cache.
 - **Priority:** once there is nothing more to send, upstream knows the highest priority of those who wait for each fetch.
@@ -152,8 +154,9 @@ Of the track bridge and the track reader it proves this, for each call on its ow
 - **Routes:** a decision of the route node ends a line only if that has no source left. While the decision is pending, the line
   stays as it is.
 - **Delay:** upstream isn't asked to keep groups for longer than their publisher allows.
-- **Groups:** a reader gets a group from the cache or a fetch, or the start of a live one, only if it wasn't done with its
-  key, and then it is. No call has it forget a key, so it gets none twice. A live group is always below where the reader stops.
+- **Groups:** a reader gets a group from the cache or a fetch, an in-flight pulled stream, or the start of a live one, only
+  if it wasn't done with its key, and then it is. No call has it forget a key, so it gets none twice. A live group is always
+  below where the reader stops.
 - **The end:** a reader is told that it had all only once it is done with every key from where it starts up to where it stops,
   or up to where its live groups begin and the live track ended. The two parts meet at one key, which never changes once it is
   known.
@@ -226,13 +229,14 @@ proof of this and of what the router reports.
 | That the specs of the live rings say what we want of them | `model.rs` and `feed.rs` in `rattle/live_cases/tests`, against naive copies, and `tail.rs` there |
 | That a reader that looks, lets others run, and then waits always wakes | `rattle/live_cases/tests/wakes.rs`, in every order of 2 readers and up to 3 writes, of which the last ends the ring, by [klaw](https://github.com/kixel-ai/klaw) |
 | That the cache hits when it could, evicts what was used longest ago, ages groups, and answers `LiveBack` | `rattle/cache_cases/tests/cache.rs` |
-| What the coalescer asks of upstream, step by step | `rattle/cache_cases/tests/fetch.rs` |
-| That each viewer gets all that it asked for, and upstream sends no group twice while viewers share it | `rattle/cache_cases/tests/model.rs`, in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
+| What the coalescer asks of upstream, step by step, including out-of-order lane completion, mid-group late-join sharing, upstream backpressure vs shared-lane front shedding, mid-group `Position(key, k)` reconnect recovery, and permanent vs retryable drops | `rattle/cache_cases/tests/fetch.rs` |
+| That each viewer gets all that it asked for, and upstream sends no group twice while viewers share it (including out-of-order streaming pulls and mid-group reconnects) | `rattle/cache_cases/tests/model.rs`, in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
 | That whatever a peer is told of has a way or a ticket, be it a client or a relay that can be told of a lost way, that any other relay is refused at once instead, and that no change of an answer leaves a waiter behind | `rattle/route_cases/tests/random.rs`: `near_holds` lets a script play all neighbours of one relay, and asks for each broadcast on behalf of each peer after every step |
 | That relays which lose their ways fail over without a wait, a dead end or a circle, whichever of them can say so | `mesh_holds` there, with four relays and their links, and the `_fails_over` tests of `model.rs` in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
 | That a request goes only to who may serve its path, a narrowed scope takes back all that it allowed and a widened one nothing, a hostile client harms no other, what was lost isn't said to have ended, and relays reach all that any serves once they settle | `rattle/route_cases/tests/random.rs`, and `model.rs` in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
 | That a track leaves an encoder that hangs, also for one that joins late, and only for one that has more. That a peer which refuses probes isn't asked again at once, and that a stall counts once, however many tracks of a broadcast it holds up | The same |
-| That each reader gets every group that it wants once and whole, or is told, for each start, end, order, and capacity, with one fetch upstream however many ask, and that a route can end in the middle of a group with no frame sent twice | `reads.rs`, `failover.rs` and, for a single relay at its limits, `edges.rs` in `rattle/bridge_cases/tests`, which join up to 4 relays into a network and compare what readers get with what the publisher made |
+| That each reader gets every group that it wants once and whole, or is told, for each start, end, order, and capacity, with one fetch upstream however many ask, and that a route can end in the middle of a group with no frame sent twice | `reads.rs`, `failover.rs`, `streaming.rs`, and, for a single relay at its limits, `edges.rs` in `rattle/bridge_cases/tests`, which join up to 4 relays into a network and compare what readers get with what the publisher made |
+| That cached, live open, and in-flight pulled groups stream concurrently out of order (with ordered `Past::serve_ordered` preserved for single-stream IETF `FETCH`), that slow readers drain `> 32 MiB` pulled groups via backpressure while stalled shared-lane readers shed, that mid-group upstream loss resumes at `Position(key, k)`, that bounded reads stream open live groups and clamp cold-relay backfills via `Largest Key` / `Mode::Info`, that `Max Delay` exempts historical groups below the live threshold and snapshot pulls, and that `Permanent` vs `Retryable` drops preserve cache honesty | `rattle/bridge_cases/tests/streaming.rs`, `edges.rs`, and `model.rs` by [klaw](https://github.com/kixel-ai/klaw) |
 | The same, whichever stream arrives first, whenever readers come and go or routes end, come back, or stall, and if streams are lost. Nobody waits for what never comes | `any_order_of_streams` in `failover.rs` there, with random schedules, and `model.rs` in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
 | That each version of `moq-lite` below 8 is what `rs/moq-net` speaks, both ways: live, back, bounded, changed and compressed tracks, frame sizes alone, `moq-lite-07` `TRACKS` listings, datagrams of `moq-lite-05` to `-07`, routes that fail over, tokens, and the answers to what isn't there | `interop.rs`, `older.rs` and `pinned.rs` in `rattle/lite07_cases/tests`, with up to 4 relays between endpoints of `rs/moq-net`, and `corpus.rs`, on the bytes in `rs/moq-net/fixtures/lite.json` |
 | That a peer which floods a session, or bends what it sends, harms only itself, and nothing of it stays | `hostile.rs` there, and the `a_bent_session` tests of the others |

@@ -1,7 +1,7 @@
 //! Hands what a handler answers to the cache and to each reader that waits for it.
 
 use fetch_coalesce::coalesce::Coalescer;
-use fetch_coalesce::handler::{Answer, FetchHandler, Step, step};
+use fetch_coalesce::handler::{Delivered, FetchHandler, Step, step};
 use group_cache::group::Prev;
 use group_cache::shard::Arrival;
 use track_bridge::Desk;
@@ -32,15 +32,15 @@ pub fn pump<W: Waiting, H: FetchHandler>(
         Step::Idle => false,
         Step::Got { fetch, answer } => {
             // Once, however many wait for it.
-            let edge = match &answer {
-                Answer::Resolved { .. } => coalescer.edge_of(fetch),
-                _ => None,
+            let (edge, reached) = match &answer {
+                Delivered::Resolved { .. } => (coalescer.edge_of(fetch), coalescer.reached_of(fetch)),
+                _ => (None, None),
             };
             'readers: for waiter in coalescer.readers(fetch) {
                 if let Some(reader) = waiting.reader(waiter) {
-                    reader.hear(&answer, edge, desk);
+                    reader.hear(fetch, &answer, edge, reached, coalescer, desk);
                 } else if let Some(past) = waiting.fetch(waiter) {
-                    past.hear(&answer, edge, desk);
+                    past.hear(fetch, &answer, edge, reached, coalescer, desk);
                 }
                 polled.push(waiter);
             }
@@ -60,14 +60,19 @@ pub fn pump<W: Waiting, H: FetchHandler>(
     is_busy
 }
 
-/// Has the cache keep what is for good. That upstream can't serve something isn't.
-fn hold(answer: Answer, desk: &mut Desk<'_>) {
+/// Has the cache keep what is for good. Retryable drops and front-shed groups never pollute the cache.
+fn hold(answer: Delivered, desk: &mut Desk<'_>) {
     match answer {
-        Answer::Group(group) => {
+        Delivered::Group(group) => {
             desk.shard.insert(desk.number, group, Arrival::Fetched, desk.now, desk.slab);
         }
-        Answer::Skipped { from, to } => {
-            if from >= to {
+        Delivered::GroupEnd { key: _, state: _, sealed } => {
+            if let Some(group) = sealed {
+                desk.shard.insert(desk.number, group, Arrival::Fetched, desk.now, desk.slab);
+            }
+        }
+        Delivered::Drop { from, to, permanent } => {
+            if !permanent || from >= to {
                 return;
             }
             let prev = match from.checked_sub(1) {
@@ -76,6 +81,11 @@ fn hold(answer: Answer, desk: &mut Desk<'_>) {
             };
             desk.shard.skip(desk.number, to - 1, prev, desk.slab);
         }
-        Answer::Resolved { start: _, end: _ } | Answer::Gone { from: _, to: _ } | Answer::End | Answer::Failed => {}
+        Delivered::Resolved { start: _, end: _, largest: _ }
+        | Delivered::GroupOpen { key: _, prev: _, frame_start: _ }
+        | Delivered::GroupDeferred { key: _ }
+        | Delivered::GroupFrame { key: _ }
+        | Delivered::End
+        | Delivered::Failed => {}
     }
 }

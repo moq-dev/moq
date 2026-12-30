@@ -58,7 +58,7 @@ impl Truth {
 
 	fn resolve(&self, start: Start) -> Option<u64> {
 		let time = match start {
-			Start::Key(key) => return Some(key),
+			Start::Key(key) | Start::Position { key, .. } => return Some(key),
 			Start::Time(t) => t,
 			Start::LiveBack(back) => (self.latest()? + self.groups[&self.latest()?].frames.saturating_sub(1)).saturating_sub(back),
 		};
@@ -73,6 +73,7 @@ impl Truth {
 				Sent::Resolved {
 					start: None,
 					end: None,
+					largest: None,
 				},
 				Sent::Done,
 			];
@@ -85,6 +86,7 @@ impl Truth {
 		let mut out = vec![Sent::Resolved {
 			start: Some(start),
 			end: Some(end.max(start)),
+			largest: Some(latest),
 		}];
 		let mut parts = Vec::new();
 		let mut at = start;
@@ -330,7 +332,7 @@ struct Sub {
 }
 
 /// A fetch that a node has open.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Asked {
 	span: Span,
 	is_probe: bool,
@@ -338,6 +340,8 @@ struct Asked {
 	sub: Option<u64>,
 	/// Upstream said where it ends, and what comes next of it.
 	left: Option<(u64, u64)>,
+	/// Disjoint covered intervals inside `left`, so out-of-order completion advances `left` only across contiguous edges.
+	covered: Vec<(u64, u64)>,
 }
 
 /// One group, as a viewer got it.
@@ -376,6 +380,17 @@ impl Viewer {
 				assert_eq!(self.groups.insert(key, seen), None, "group {key} came twice");
 				self.order.push(key);
 			}
+			Got::PullOpen { key, frame } => {
+				let seen = Seen {
+					first: frame,
+					frames: frame,
+					state: None,
+					is_lost: false,
+					is_live: false,
+				};
+				assert_eq!(self.groups.insert(key, seen), None, "pulled group {key} came twice");
+				self.order.push(key);
+			}
 			Got::Open { key, frame } => {
 				if let Some(seen) = self.groups.get_mut(&key) {
 					// What a fetch had of it so far goes on live, exactly there.
@@ -407,6 +422,12 @@ impl Viewer {
 			Got::Lost { key } => self.groups.get_mut(&key).expect("no such group").is_lost = true,
 			Got::Skipped { key } => {
 				self.skipped.insert(key);
+			}
+			Got::PermanentDrop { start, end } => {
+				for key in start..end.min(start.saturating_add(1024)) {
+					self.skipped.insert(key);
+				}
+				self.dropped.push((start, end));
 			}
 			Got::Dropped { start, end } => self.dropped.push((start, end)),
 			Got::Finished | Got::Failed => self.over = Some(got),
@@ -1092,6 +1113,7 @@ impl Net {
 					priority,
 					sub: None,
 					left: None,
+					covered: Vec::new(),
 				};
 				self.asked.insert((node, fetch), asked);
 				self.fetch_from(node, fetch, to);
@@ -1109,6 +1131,7 @@ impl Net {
 				}
 				self.packets.retain(|it| it.stream() != (node, Stream::Fetch(fetch)));
 			}
+			Fetch::Pause { .. } => {}
 		}
 	}
 
@@ -1118,7 +1141,7 @@ impl Net {
 			is_probe,
 			priority,
 			..
-		} = self.asked[&(node, fetch)];
+		} = self.asked[&(node, fetch)].clone();
 		match to {
 			To::Peer(peer) => self.ask(node, peer, fetch, true, |sub| Body::Fetch { sub, span, priority }),
 			To::Here => {
@@ -1358,6 +1381,7 @@ impl Net {
 			},
 			Sent::End { key, finish } => Op::EndGroup { source, key, finish },
 			Sent::Skip { key, prev } => Op::Skip { source, key, prev },
+			Sent::Skipped { start, end } => Op::DropPermanent { source, start, end },
 			Sent::Drop { start, end } => Op::Drop { source, start, end },
 			Sent::Finish { last_key } => Op::Finish { source, last_key },
 			Sent::Failed => Op::Failed { source },
@@ -1370,23 +1394,55 @@ impl Net {
 		let Some(asked) = self.asked.get_mut(&(node, fetch)) else {
 			return;
 		};
-		let is_descending = asked.span.order == Order::Descending;
-		// Groups come in order, but what is missing may be said early, and then those before it are still to come.
-		let mut pass = |start: u64, end: u64, is_group: bool| {
-			if let Some(left) = &mut asked.left {
-				if is_descending && (is_group || end >= left.1) {
-					left.1 = left.1.min(start);
-				} else if !is_descending && (is_group || start <= left.0) {
-					left.0 = left.0.max(end);
+		// Groups may complete out of order on `ServeFetch`, so track covered ranges and advance `left` only across contiguous edges.
+		let mut pass = |start: u64, end: u64| {
+			if start >= end {
+				return;
+			}
+			let Some(left) = &mut asked.left else {
+				return;
+			};
+			let lo = start.max(left.0);
+			let hi = end.min(left.1);
+			if lo >= hi {
+				return;
+			}
+			asked.covered.push((lo, hi));
+			asked.covered.sort_unstable();
+			let mut merged: Vec<(u64, u64)> = Vec::with_capacity(asked.covered.len());
+			for (s, e) in asked.covered.drain(..) {
+				if let Some(last) = merged.last_mut() {
+					if s <= last.1 {
+						last.1 = last.1.max(e);
+						continue;
+					}
+				}
+				merged.push((s, e));
+			}
+			if let Some(&(s, e)) = merged.first() {
+				if s <= left.0 {
+					left.0 = left.0.max(e);
+					merged.remove(0);
 				}
 			}
+			if let Some(&(s, e)) = merged.last() {
+				if e >= left.1 {
+					left.1 = left.1.min(s);
+					merged.pop();
+				}
+			}
+			if left.0 >= left.1 {
+				left.0 = left.1;
+				merged.clear();
+			}
+			asked.covered = merged;
 		};
 		let op = match sent {
-			Sent::Resolved { start, end } => {
+			Sent::Resolved { start, end, largest } => {
 				if asked.left.is_none() {
 					asked.left = start.zip(end);
 				}
-				Op::Resolve { fetch, start, end }
+				Op::Resolve { fetch, start, end, largest }
 			}
 			Sent::Group {
 				key,
@@ -1395,7 +1451,7 @@ impl Net {
 				frames,
 				len,
 			} => {
-				pass(key, key + 1, true);
+				pass(key, key + 1);
 				// A session only says that it has no more.
 				let state = match state {
 					State::Incomplete(_) if link.is_some() => State::Incomplete(Cut::Truncated),
@@ -1410,12 +1466,27 @@ impl Net {
 					len,
 				}
 			}
+			Sent::PullOpen { key, prev, first } => Op::PullOpen {
+				fetch,
+				key,
+				prev,
+				frame_start: first,
+			},
+			Sent::PullFrame { key, index, len } => Op::PullFrame { fetch, key, index, len },
+			Sent::PullEnd { key, state } => {
+				pass(key, key + 1);
+				let state = match state {
+					State::Incomplete(_) if link.is_some() => State::Incomplete(Cut::Truncated),
+					_ => state,
+				};
+				Op::PullEnd { fetch, key, state }
+			}
 			Sent::Skipped { start, end } => {
-				pass(start, end, false);
+				pass(start, end);
 				Op::Skipped { fetch, start, end }
 			}
 			Sent::Gone { start, end } => {
-				pass(start, end, false);
+				pass(start, end);
 				Op::Gone { fetch, start, end }
 			}
 			Sent::Done | Sent::Failed => {
