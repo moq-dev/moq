@@ -18,14 +18,16 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   listing options, `RouteMeta`, and route-drop closes broadcast),
   `routes-start-hidden` (compile-time visible), `group-finish-end`,
   `track-finish-unification`, `timestamp-explicit-epochs`, `kixel-net/*`
-  (`js-kixel-net`, `js-kixel-push`, `lite-08-and-defaults` with `AUTH_GRANT`,
-  `drop-moq-cluster`), `moq-publish`, `feedback-publish`,
+  (`js-kixel-net`, `js-moq-over-kixel`, `js-kixel-push`,
+  `attr-and-node-cleanup`, `timing-only-metadata`, `lite-08-and-defaults`,
+  `drop-moq-cluster`), `moq-publish`, `moq-publish-ietf`, `feedback-publish`,
   `remove-wire-min-age`, `relay-kixel-embedder-api`
   (`Cluster::kixel()`), `auth-signing-verifying-keys`,
   `tokio-connection-monitor-live`, `moq-tokio-log-init-handle`,
   `cli-relay-flag-cleanup`,
   `cli-unified-metrics-schema`, `relay-session-failure-and-drain-metrics`,
-  `retire-private-cross-crate-features`, `narrow-rust-crate-roots`.
+  `retire-private-cross-crate-features`, `narrow-rust-crate-roots`,
+  `narrow-moq-net-crate-root`.
 - **Wave 2 (JS Ecosystem, Media, Gateways, & FFI)**: [playback state](https://github.com/moq-dev/moq/pull/14798), [playback quality](https://github.com/moq-dev/moq/pull/14814), [playback speed](https://github.com/moq-dev/moq/pull/14842), `watch-sync-broadcasts`,
   `js-watch-bounded-auto-delay`, `publish-microphone-source`,
   `json-window-rejoin` (all three JSON consumers +

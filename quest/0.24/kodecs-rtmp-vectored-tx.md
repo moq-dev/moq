@@ -12,7 +12,7 @@ Decided 2026-12-24 (triage, `/quest-import` of [moq-dev/moq#13808](https://githu
 
 Guidance:
 
-1. **Dependency bump**: bump `kodecs-rtmp` from `0.6.0` (`Cargo.toml:131`) to the published release carrying vectored `Io` TX, regenerating `Cargo.lock` and `rs/Cargo.nix`. Upstream `moq-dev/kodecs` (`quest/m2/kodecs-rtmp-throughput.md`) settles the final `Io` TX shape, and `kodecs-rtmp-api-spike` is a second breaking change; take both in one bump if they ship together.
+1. **Dependency bump**: bump `kodecs-rtmp` from `0.6.0` (`Cargo.toml:131`) to the published release (`0.8.1`+, carrying [moq-dev/kodecs#732](https://github.com/moq-dev/kodecs/pull/732)'s vectored `Io` TX; upstream `quest/m2/kodecs-rtmp-throughput.md` is retired), regenerating `Cargo.lock` and `rs/Cargo.nix`.
 2. **Forward vectored writes on RTMP transports**:
    - Forward `poll_write_vectored` and `is_write_vectored` on both the `Plain` (`TcpStream`) and `Tls` (`tokio-rustls` 0.26.6 `TlsStream`, which implements `poll_write_vectored` and returns `is_write_vectored() == true`) arms of `Conn` (`rs/moq-rtmp/src/server.rs:232`) and `demux::Stream` (`rs/moq-relay/src/listener/demux.rs:186`), as well as `rs/moq-relay/src/web/rtmp.rs:42` and `rs/moq-relay/src/listener.rs:200` (matching `Receive` in `rs/moq-rtmp/src/receive.rs:101`).
 3. **Wire TX (`rs/moq-rtmp/src/wire.rs:60-76`)**:
@@ -24,10 +24,6 @@ Guidance:
    - Add or extend tests in `rs/moq-rtmp/src/wire/test.rs` and `rs/moq-rtmp/src/server/test/published.rs` covering partial writes and mid-write cancellation across multi-slice chunk boundaries, verifying identical wire bytes and no lost or repeated bytes.
 
 Public API: none (`kodecs-rtmp` stays internal to `moq-rtmp`). Wire: none.
-
-## Waiting
-
-- moq-dev/kodecs: a published `kodecs-rtmp` release after `0.6.0` ships vectored `Io` TX (upstream `quest/m2/kodecs-rtmp-throughput.md`). Check: `quest/m2/kodecs-rtmp-throughput.md` is gone from `moq-dev/kodecs`'s `main` and crates.io lists the release.
 
 ## Closes
 

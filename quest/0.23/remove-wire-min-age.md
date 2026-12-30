@@ -44,13 +44,16 @@ Public API: breaking replacement of `Delay` with `Delivery { max_delay, order }`
 
 ## Required
 
-- [Add moq-lite-08-wip and enable kixel-00-wip by default in moq-relay](/quest/0.23/kixel-net/lite-08-and-defaults.md) - introduces the `moq-lite-08-wip` wire version where `Min Age` is removed from `Anchor::Live`
+- [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - lands single-range `Subscription` and `Start::Live { max_delay }` in `rs/moq-net`
+- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - lands single-range `Subscription` and `maxDelay` in `@moq/net` before migrating `js/hang` alongside Rust media crates
 
 ## Closes
 
 - [#10792](https://github.com/moq-dev/moq/issues/10792)
 
 ## Related
+
+- [Enable kixel-00-wip by default in moq-relay and run mixed-cluster acceptance](/quest/0.23/kixel-net/lite-08-and-defaults.md) - flips `[kixel]` default on independently (no longer owns `moq-lite-08-wip` `Max Delay` wire framing)
 
 - [Subscribe and play a media track in one step](/quest/0.23/mux-consumer-subscribe.md) - extends `Delivery` and removes `Playout`
 - [Fix live-join Delay defaults and superseded join-group startup buffering](https://github.com/moq-dev/moq/pull/13477) - `0.22.0` consumer-side fix deprecating `Delay::min` and closing [#13269](https://github.com/moq-dev/moq/issues/13269)

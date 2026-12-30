@@ -11,7 +11,7 @@ Non-goals:
 
 ## Plan
 
-Verify against `rs/kixel-net/src/link/{mod.rs,driver.rs,service.rs,auth.rs,dispatch.rs,plane.rs,heard.rs,answer.rs,rooted.rs,error.rs}` and `drafts/draft-lcurley-kixel.md` on `main` when starting this quest. Note that `0.23`'s [lite-08-and-defaults.md](/quest/0.23/kixel-net/lite-08-and-defaults.md) covers `kixel-00-wip` framing refinements and whether `kixel_net::link` keeps one `route::Node` per service or consolidates into a service-keyed `Node`; match whatever `rs/kixel-net` settled on `main`.
+Verify against `rs/kixel-net/src/link/{mod.rs,driver.rs,service.rs,auth.rs,dispatch.rs,plane.rs,heard.rs,answer.rs,rooted.rs,error.rs}` and `drafts/draft-lcurley-kixel.md` on `main` when starting this quest. Note that `0.23`'s [attr-and-node-cleanup.md](/quest/0.23/kixel-net/attr-and-node-cleanup.md) settles whether `kixel_net::link` keeps one `route::Node` per service or consolidates into a service-keyed `Node`, and [lite-08-and-defaults.md](/quest/0.23/kixel-net/lite-08-and-defaults.md) promotes `kixel-00-wip` to default; match whatever `rs/kixel-net` settled on `main`.
 
 - **Modular sans-IO crate split (`<= ~1,000` LOC each):**
   - **`SETUP` handshake & early-stream gating (`dispatch.rs`, `driver.rs`):**
@@ -46,7 +46,8 @@ Public API: none. Wire: none.
 ## Related
 
 - [Port kixel-00-wip link control and Service::MoqPush (PUBLISH) to native Rattle](https://github.com/moq-dev/moq/issues/14679) - parent tracking issue (closed by this epic's `README.md`)
-- [Add moq-lite-08-wip and enable kixel-00-wip by default](/quest/0.23/kixel-net/lite-08-and-defaults.md) - `0.23` `kixel-00-wip` framing and `route::Node` context to verify on `main`
+- [Mark kixel_net::route::node::Attr non_exhaustive and settle link route::Node layout](/quest/0.23/kixel-net/attr-and-node-cleanup.md) - `0.23` `route::Node` layout context to verify on `main`
+- [Enable kixel-00-wip by default in moq-relay and run mixed-cluster acceptance](/quest/0.23/kixel-net/lite-08-and-defaults.md) - `0.23` `kixel-00-wip` default promotion context to verify on `main`
 - [Implement sans-IO Service::MoqPush publisher and listener state machines in Rattle](/quest/0.24/rattle-kixel-push/moq-push-session.md) - attaches `Service::MoqPush` (`0x30..=0x3f`) onto this sans-IO link driver
 
 ## Hosts

@@ -11,7 +11,7 @@ Non-goals:
 
 ## Plan
 
-Depends only on the foundation crates (`rattle/{kio,paths,kixel_net}`) established by [moq-auth-rattle](/quest/0.24/moq-auth-rattle/README.md).
+Built directly on the `rattle/{kio,paths,kixel_net}` foundation crates and `snek-v0.2.0` already on `main` (runs in parallel with [moq-auth-rattle](/quest/0.24/moq-auth-rattle/README.md)).
 
 - **Modular codec crate layout (`<= ~1,000` LOC each):**
   - Build `rattle/kixel_link_wire` (splitting `rattle/kixel_metadata` and/or `rattle/kixel_route_wire` if a single crate approaches ~1,000 LOC) on top of `rattle/{kio,paths,kixel_net}`, keeping zero dependency on `rattle/moq_*` crates.
@@ -35,7 +35,7 @@ Public API: none. Wire: none.
 ## Related
 
 - [Port kixel-00-wip link control and Service::MoqPush (PUBLISH) to native Rattle](https://github.com/moq-dev/moq/issues/14679) - parent tracking issue (closed by this epic's `README.md`)
-- [Graduate moq_auth from rattle2 as native Rattle](/quest/0.24/moq-auth-rattle/README.md) - prerequisite providing `rattle/{kio,paths,kixel_net}` (inherited from this epic's `README.md`)
+- [Graduate moq_auth from rattle2 as native Rattle](/quest/0.24/moq-auth-rattle/README.md) - parallel work using the same `rattle/{kio,paths,kixel_net}` foundations
 - [Implement sans-IO kixel-00-wip link control driver in Rattle](/quest/0.24/rattle-kixel-push/kixel-link-driver.md) - builds the link driver on top of these codecs
 - [Implement Service::MoqPush wire codecs and bounded Counted group accounting in Rattle](/quest/0.24/rattle-kixel-push/moq-push-wire.md) - reuses `Metadata` and varint/target helpers from this quest
 

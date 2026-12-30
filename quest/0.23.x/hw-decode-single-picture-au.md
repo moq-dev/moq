@@ -14,9 +14,9 @@ Non-goals: changing `moq-video` public APIs or wire formats, duplicating upstrea
 - `Nvdec::collect` in `rs/moq-video/src/decode/backend/nvdec.rs` queues every picture returned by `kodecs-nvenc`'s `decoder.receive()`.
 - Both `Vaapi` and `Nvdec` inherit the default `Backend::lost` (`0`, in `rs/moq-video/src/decode/backend/mod.rs`) and do not count dropped extra pictures.
 
-Steps once the upstream `kodecs` releases publish:
+Steps (upstream wait cleared 2026-12-28: [moq-dev/kodecs#633](https://github.com/moq-dev/kodecs/issues/633) closed `completed` in `#681` with `kodecs-vaapi 0.8.1` and `kodecs-nvenc 0.7.0` carrying `#621` + `redundant_pic_cnt > 0` skipping, and `kodecs-vaapi 0.10.1` / `kodecs-nvenc 0.8.0` are also published with the async ring API):
 
-1. **Bump `kodecs` crates**: bump `kodecs-vaapi` (from `0.7.1`) and `kodecs-nvenc` (from `0.6.0`) in `Cargo.toml` / `Cargo.lock` (and regenerate `rs/Cargo.nix` if needed) to the published releases containing the per-call decode bounds and `redundant_pic_cnt` skipping.
+1. **Bump `kodecs` crates**: bump `kodecs-vaapi` (from `0.7.1`, using `0.8.1` to avoid coupling the breaking async-ring migration in `0.10.1`, or `0.10.1` if [kodecs-async-ring/vaapi.md](/quest/0.24/kodecs-async-ring/vaapi.md) already landed) and `kodecs-nvenc` (from `0.6.0`, using `0.7.0` or `0.8.0` if [kodecs-async-ring/nvenc.md](/quest/0.24/kodecs-async-ring/nvenc.md) already landed) in `Cargo.toml` / `Cargo.lock` (and regenerate `rs/Cargo.nix` if needed).
 2. **Share single-picture-per-AU tracking in `Submitted`**:
    - Move the `emitted` key tracking from `rs/moq-video/src/decode/backend/kodecs_h264.rs` into shared `Submitted` (`rs/moq-video/src/decode/backend/submitted.rs`), bounded alongside `REMEMBERED` (`64`), clearing a key on reuse in `Submitted::remember` and clearing the queue in `Submitted::clear`.
    - Apply it across `kodecs_h264`, `vaapi` (both CPU readback in `Vaapi::convert` and DMA-BUF output in `Vaapi::exported`, dropping extra `ExportedFrame`s before adopting them so their surfaces return to the pool), and `nvdec` (`Nvdec::collect`), including late extras emitted on later `decode` calls or during `flush`.
@@ -32,10 +32,6 @@ Public API: none. Wire: none.
 ## Hosts
 
 - linux - VA-API and NVDEC backends are Linux-only and hardware validation requires an NVIDIA GPU (`just rs nvidia`) and a VA-API GPU (`just rs gpu`)
-
-## Waiting
-
-- moq-dev/kodecs: skip `redundant_pic_cnt > 0` slices in `kodecs-vaapi` and publish `kodecs-vaapi` and `kodecs-nvenc` releases on crates.io carrying that fix and [moq-dev/kodecs#621](https://github.com/moq-dev/kodecs/pull/621) (already merged on `main`), tracked in [moq-dev/kodecs#633](https://github.com/moq-dev/kodecs/issues/633). Check `#633` closed and crates.io for the published releases.
 
 ## Closes
 

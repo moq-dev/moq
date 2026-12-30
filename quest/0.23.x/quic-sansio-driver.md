@@ -10,7 +10,7 @@ Non-goals: breaking `moq-tokio` or `moq-uring` public APIs (consumed by `moq.pro
 
 Decided 2026-10-28 (maintainer, from [kixel-ai/rust2#215](https://github.com/kixel-ai/rust2/pull/215)):
 
-- **Pull, like `moq-net`'s `Driver`s**: the caller feeds received datagrams with source addresses, polls with its `kio::Waiter` on wakes, after datagrams, and at the returned deadline, and drains outgoing datagrams (extending cleanly to caller-owned TX pool buffers / GSO batches for [quic-engine](/quest/0.24/relay-fast-path/quic-engine.md)).
+- **Pull, like `moq-net`'s `Driver`s**: the caller feeds received datagrams with source addresses, polls with its `kio::Waiter` on wakes, after datagrams, and at the returned deadline, and drains outgoing datagrams (extending cleanly to caller-owned TX pool buffers / GSO batches for [uring-zero-copy-tx](/quest/0.24/relay-fast-path/uring-zero-copy-tx.md)).
 
 Decided 2026-11-07 (maintainer, `/quest-plan` API shape audit): ✅ this driver is the one shared core, not a third copy: `moq-tokio`'s `quic::driver` and `moq-uring`'s `quic` become thin I/O loops around it so endpoint, connection table, and timer logic exist once (rejected: a third driver mirroring the other two).
 
@@ -42,4 +42,4 @@ Public API: additive in `rs/kuic` (feature-gated driver, WebTransport, and `kixe
 ## Related
 
 - [Pre-encoded wire group buffers and concrete unboxed relay egress](/quest/0.24/relay-fast-path/unboxed-egress.md) - consumes the concrete `kuic` transport core for unboxed relay egress
-- [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/0.24/relay-fast-path/quic-engine.md) - pairs with caller-owned TX buffers on the unified driver
+- [Zero-copy RX, cached send headers, and caller-owned TX buffers in moq-uring](/quest/0.24/relay-fast-path/uring-zero-copy-tx.md) - pairs with caller-owned TX buffers on the unified driver

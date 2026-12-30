@@ -30,4 +30,5 @@ Decided 2026-12-22 (maintainer, 0.22 release audit): `#12845` is reverted to `0.
 
 ## Related
 
-- [Keep cold transcode rungs off the GPU](/quest/0.24/transcode-cold-rungs.md) - idle resource release
+- [Cold transcode rungs serve bounded Start::Time subscriptions under a Sessions budget](/quest/0.24/transcode-cold-bounded-window.md) - cold-rung `Start::Time` window readiness under session budgets
+- [Pace moq-transcode cold-start decode from compressed source groups](/quest/0.24/transcode-compressed-cold-backlog.md) - cold-start compressed backlog pacing and device memory release

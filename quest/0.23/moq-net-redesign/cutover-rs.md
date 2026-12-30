@@ -73,7 +73,7 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 
 - [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - JS counterpart following this Rust cutover
 - [Add moq-lite-08-wip and enable kixel-00-wip by default in moq-relay](/quest/0.23/kixel-net/lite-08-and-defaults.md) - flips `[kixel]` default on and deletes `#13406` `KNOWN` after cutover
-- [Narrow public crate roots in moq-relay, moq-tokio, moq-net, and moq-auth](/quest/0.23/narrow-rust-crate-roots.md) - explicit curated crate root exports
+- [Narrow public crate roots in moq-net and moq-wire](/quest/0.23/narrow-moq-net-crate-root.md) - explicit curated crate root exports for `moq-net` and `moq-wire*`
 - [Retire private features that cross crate boundaries](/quest/0.23/retire-private-cross-crate-features.md) - `_archive` already eliminated here by public `FetchHandler`
 
 ## Hosts

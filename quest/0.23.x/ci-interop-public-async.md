@@ -32,4 +32,4 @@ On `main`, `wire-compat` already runs in its own hosted job (consuming the `wire
 
 ## Related
 
-- [Verify the first public-async runs of the moved x86 Linux CI jobs](/quest/0.23.x/ci-public-async-runners.md) - sibling `public-async` runner rollout and alert/guard pattern
+- [Verify the first public-async runs of the moved x86 Linux CI jobs](/quest/0.22.0/ci-public-async-runners.md) - sibling `public-async` runner rollout and alert/guard pattern

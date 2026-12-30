@@ -43,7 +43,7 @@ Public API: none (spike). Wire: none.
 ## Related
 
 - [Redesign moq-net and moq-lite-08 in native Rattle for 0.23](/quest/0.23/moq-net-redesign/README.md) - introduces `Prev` predecessor links and `GroupCache` that eliminate `pending_gap`/`recovered_skip`
-- [Add moq-lite-08-wip and enable kixel-00-wip by default](/quest/0.23/kixel-net/lite-08-and-defaults.md) - introduces timing-only subscriptions for lazy HLS renditions
+- [Remove metadata frame sizes and serve timing-only metadata from moq-transcode](/quest/0.23/kixel-net/timing-only-metadata.md) - introduces timing-only metadata for lazy HLS renditions
 - [Start a lazy HLS encoder only when a player fetches media](/quest/0.23.x/hls-lazy-demand.md) - stays independent; evaluated for simplification if this spike keeps
 - [Redesign HLS shared catalog history and decoupled TS recording export](/quest/0.23.x/hls-history-and-ts-recording.md) - stays independent; catalog-history coalescing overlaps this index
 - [HLS recorder queue](/quest/0.24/hls-recorder-queue.md) - potentially obsolete if the embedded push-recorder cursor is retired

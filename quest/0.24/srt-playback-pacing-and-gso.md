@@ -17,7 +17,7 @@ Guidance:
 
 1. **Profile current `kodecs-srt` and check upstream sender pacing first**:
    - Reproduce the steady-state playback CPU profile on current `kodecs-srt` using both `rs/moq-srt/benches/srt_gateway.rs` and the real-UDP multi-player probe from [moq-dev/moq#13033](https://github.com/moq-dev/moq/issues/13033#issuecomment-7941317287) to confirm no other avoidable user-space wakeups, copies, or timer churn dominate alongside the per-packet send path.
-   - Upstream sender pacing is tracked in [moq-dev/kodecs#448](https://github.com/moq-dev/kodecs/issues/448) (which explains why `kodecs-srt` drips a burst out one packet per wakeup and 1 ms apart for the first 100 ms). Once that fix publishes, bump `kodecs-srt` so pushing a multi-packet 25 ms slot can drain together into GSO transmits.
+   - Upstream sender pacing ([moq-dev/kodecs#448](https://github.com/moq-dev/kodecs/issues/448)) was fixed in [moq-dev/kodecs#592](https://github.com/moq-dev/kodecs/pull/592) and published in `kodecs-srt` (`0.8.3`+ on crates.io). Bump `kodecs-srt` so pushing a multi-packet 25 ms slot can drain together into GSO transmits.
 2. **Coarsen send pacing without altering timestamps**:
    - `Egress::push` (`rs/moq-srt/src/server.rs:173-204`) already stamps each semantic payload with its `moq_mux::Pacer` origin time, and SRT's receiver TSBPD releases on `timestamp + latency`. Hand each 25 ms TS slot over together to `moq-srt` (for example via an additive slot-batching mode on `ts::Export`/`ts::Release` or coalescing in `moq-srt`'s TS subscriber so non-SRT callers keeping smooth byte pacing remain unchanged).
    - Cap the burst size per send batch so high-bitrate streams split large 25 ms slots into bounded chunks rather than overflowing shallow queues (at 2.6 Mbps a slot is ~6 packets; holding at most one 25 ms slot adds <=25 ms latency).
@@ -36,10 +36,6 @@ Guidance:
    - Add socket tests covering (a) `max_gso_segments() == 1` sending unconcatenated datagrams, (b) Linux loopback multi-packet SRT ingest verifying `Packet::parse` never sees coalesced GRO datagrams as one packet, and (c) standalone SRT sockets preserving IP fragmentation (verifying `may_fragment` / a 1,280-byte MTU path does not fail with `EMSGSIZE`).
 
 Public API: additive `kuic_sock::udp::UdpSocketState` option/constructor for SRT sockets keeping IP fragmentation allowed (and optional GRO opt-out), plus an optional additive slot-batching mode on `ts::Export`/`ts::Release` if exposed publicly. Wire: none.
-
-## Waiting
-
-- moq-dev/kodecs: [moq-dev/kodecs#448](https://github.com/moq-dev/kodecs/issues/448) is fixed and published in a `kodecs-srt` release so bursts can drain together into GSO sends (`moq-dev/moq#13042` already merged). Check: that issue is closed and crates.io lists the release.
 
 ## Closes
 

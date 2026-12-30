@@ -17,7 +17,7 @@ Steps:
    - Adopt it for `moq_rtmp::{Push, Export}::delay` too (`Option<Duration>` until then, `None` for auto), so RTMP and container exporters present a single consistent model.
 2. **Clean up `container::ts` public surface (`rs/moq-mux/src/container/ts/`)**:
    - Remove duplicate public paths `ts::passthrough`, `ts::programs`, and `ts::republish` where canonical paths already exist (one path per type).
-   - Remove `impl From<mpeg2ts::Error>` (now obsolete after `kodecs-mpegts` adoption) and any deprecated `decode` items.
+   - Remove `impl From<mpeg2ts::Error>` (now obsolete after `kodecs-mpegts` adoption), drop the leftover `mpeg2ts` dependency from `rs/moq-mux/Cargo.toml` (regenerating `Cargo.lock` and `rs/Cargo.nix`), and remove any deprecated `decode` items.
    - Audit `ts::Pacer` (or container pacer types) and demote internal-only pacing helpers to `pub(crate)` if no external embedder needs them.
 3. **Update callers and verify**:
    - Update `rs/moq-cli`, `rs/moq-srt`, `rs/moq-rtmp`, and `rs/moq-mux` tests.
@@ -27,8 +27,9 @@ Public API: breaking in `moq-mux` (unified container exporter `Delay` enum, remo
 
 ## Required
 
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - replaces `mpeg2ts` before deleting `From<mpeg2ts::Error>` and cleaning up `container::ts`
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - replaces `mpeg2ts` before deleting `From<mpeg2ts::Error>`, dropping `mpeg2ts` from `rs/moq-mux/Cargo.toml`, and cleaning up `container::ts`
 
 ## Related
 
 - [Feature-gate moq-mux container families](/quest/0.23/mux-container-features.md) - sibling `0.23` `moq-mux` packaging cleanup
+- [Remove deprecated public APIs](/quest/0.23/remove-deprecated-apis.md) - repo-wide `0.23` deprecation sweep (leaves `From<mpeg2ts::Error>` and `mpeg2ts` removal here so it runs without waiting on `kodecs-mpegts`)

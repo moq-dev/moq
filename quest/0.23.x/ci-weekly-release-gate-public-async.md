@@ -28,4 +28,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Verify the first public-async runs of the moved x86 Linux CI jobs](/quest/0.23.x/ci-public-async-runners.md) - tracks the other workflows routed to `public-async` runners
+- [Verify the first public-async runs of the moved x86 Linux CI jobs](/quest/0.22.0/ci-public-async-runners.md) - tracks the other workflows routed to `public-async` runners

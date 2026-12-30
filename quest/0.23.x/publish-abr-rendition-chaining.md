@@ -94,7 +94,8 @@ Public API: additive `Video.Rung`, `Video.Encoder.rung()`, optional `EncoderProp
 
 ## Required
 
-- [Add moq-lite-08-wip](/quest/0.23/kixel-net/lite-08-and-defaults.md) - the wire version that carries the Padding Stream
+- [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - ships `moq-lite-08-wip` in Rust for the Padding Stream
+- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - ships `moq-lite-08-wip` in `@moq/net` for the Padding Stream
 
 ## Closes
 
@@ -102,4 +103,5 @@ Public API: additive `Video.Rung`, `Video.Encoder.rung()`, optional `EncoderProp
 
 ## Related
 
+- [Enable kixel-00-wip by default in moq-relay and run mixed-cluster acceptance](/quest/0.23/kixel-net/lite-08-and-defaults.md) - promotes `[kixel]` default on independently
 - [Adapt publisher encoder bitrate from LISTEN/PUBLISH feedback](/quest/0.23.x/feedback-bitrate-adaptation.md) - sole-viewer feedback bitrate adaptation (orthogonal to multi-viewer simulcast rung chaining)

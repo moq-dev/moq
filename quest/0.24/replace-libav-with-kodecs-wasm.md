@@ -14,7 +14,7 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime 10x perf): ✅ file `kodec
 
 - `@moq/libav` Nix package (`/nix/store/*-moq-libav-0.22.0/`): **2,084,709 B (2.02 MiB)** (`libav-6.10.9.0-opus-aac-af.wasm.wasm` `1,769,215 B` + `.wasm.mjs` `287,085 B` + `.mjs` `28,409 B`), compiled from FFmpeg 9.0 with `avformat`, `format-ogg`, `format-webm`, `avfilter`, `swresample`, `audio-filters`, and `emfiberthreads` (`js/libav/package.nix:30-42`).
 - `js/common/vite-plugin-libav.ts:25-30` emits `.wasm` + `.wasm.mjs` into **both** `@moq/watch/dist/assets/` and `@moq/publish/dist/assets/` (2x duplication), and `voice-moq-js/page.js` carries an additional `128,476 B` of JS polyfill glue (`@kixelated/libavjs-webcodecs-polyfill` `93,902 B` + `@moq/libav` `34,574 B`).
-- `moq-dev/kodecs` already ships `kodecs-opus 0.3.0` (`#![forbid(unsafe_code)]`, pure safe Rust Opus encoder + decoder, only dependency `thiserror = "2"`, verified against RFC 8251 vectors).
+- `moq-dev/kodecs` ships both `kodecs-opus` (`0.4.0`+, pure safe Rust Opus encoder + decoder) and `kodecs-aac` (`0.1.1`+, closed [moq-dev/kodecs#556](https://github.com/moq-dev/kodecs/issues/556) in `#763`/`#776`/`#777` with `wasm32-unknown-unknown` + `+simd128` AAC-LC / HE-AAC v1 / HE-AAC v2 support covering `mp4a.40.2`, `mp4a.40.02`, `mp4a.67`, `mp4a.40.5`, `mp4a.40.05`, and `mp4a.40.29`).
 - Existing fallback coverage (`js/browser/src/libav.ts:61-66` and `js/browser/src/libav.test.ts:72`) routes every codec `Catalog.Aac.objectType` recognizes, including AAC-LC (`mp4a.40.2`, `mp4a.67`), HE-AAC (`mp4a.40.5`, SBR), and HE-AACv2 (`mp4a.40.29`, PS).
 
 ### Approach
@@ -25,10 +25,6 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime 10x perf): ✅ file `kodec
 4. **Verify**: Test Opus encode/decode and AAC-LC / HE-AAC (`mp4a.40.5`) / HE-AACv2 (`mp4a.40.29`) / `mp4a.67` decode fallback in headless Chromium/Firefox (forcing fallback with native WebCodecs disabled, keeping `js/browser/src/libav.test.ts` codec assertions green), record before/after `.wasm` + JS brotli sizes, and run `just check`.
 
 Public API: breaking in `0.24` (retires published `@moq/libav` package and replaces it with the single pure-Rust audio WASM fallback package; requires `MIGRATE.md`, docs, and release-metadata updates). Wire: none.
-
-## Waiting
-
-- moq-dev/kodecs: [moq-dev/kodecs#556](https://github.com/moq-dev/kodecs/issues/556) (`kodecs-aac`: pure-Rust `wasm32`-compatible AAC-LC + HE-AAC SBR + HE-AACv2 PS decoder) lands and is consumable alongside `kodecs-opus`.
 
 ## Related
 

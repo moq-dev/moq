@@ -35,4 +35,4 @@ Public API / wire: none.
 
 ## Related
 
-- [Scope quest.toml [land.generated] to standalone_locks failures](/quest/0.23.x/ci-scope-land-generated-units.md) - sibling CI quest from [#14355](https://github.com/moq-dev/moq/issues/14355)
+- [Scope quest.toml [land.generated] to standalone_locks failures](/quest/0.22.0/ci-scope-land-generated-units.md) - sibling CI quest from [#14355](https://github.com/moq-dev/moq/issues/14355)

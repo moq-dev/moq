@@ -32,9 +32,10 @@ Public API: none (re-exported `str0m` types are internal to `moq-webrtc`). Wire:
 
 ## Required
 
-- [Shard moq-webrtc UDP demux and share MoQ/codec framing across WHEP viewers](/quest/0.24/webrtc-sharded-udp-and-shared-framing.md) - establishes the shared per-rendition WHEP hub that this quest hoists RTP packetization and the shared NACK payload ring into
+- [Share MoQ subscription and codec framing across WHEP viewers](/quest/0.24/webrtc-shared-framing-hub.md) - establishes the shared per-rendition WHEP hub that this quest hoists RTP packetization and the shared NACK payload ring into
 
 ## Related
 
+- [Shard moq-webrtc UDP demux with ufrag-routed workers and recvmmsg/sendmmsg](/quest/0.24/webrtc-sharded-udp.md) - parallel `server/mux.rs` UDP demux sharding quest (no ordering dependency on this quest)
 - [#13701](https://github.com/moq-dev/moq/issues/13701) - post-0.26 `str0m` workarounds retired when upgrading upstream `str0m`
 - [#12753](https://github.com/moq-dev/moq/issues/12753) - WebRTC fan-out benchmark coverage

@@ -11,7 +11,7 @@ Non-goals:
 
 ## Plan
 
-Runs in parallel with [kixel-link-driver.md](/quest/0.24/rattle-kixel-push/kixel-link-driver.md) as soon as [kixel-link-wire.md](/quest/0.24/rattle-kixel-push/kixel-link-wire.md) lands. Re-verify the preserved `Service::MoqPush` codecs in `rs/moq-wire-lite` (moved from `rs/moq-net/src/lite/` by [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md)), `rs/moq-net/src/link/push/account.rs`, and `drafts/draft-lcurley-kixel.md` on `main` when starting (including any `Version::Kixel` Group Stream timing-only metadata changes from [lite-08-and-defaults.md](/quest/0.23/kixel-net/lite-08-and-defaults.md)).
+Runs in parallel with [kixel-link-driver.md](/quest/0.24/rattle-kixel-push/kixel-link-driver.md) as soon as [kixel-link-wire.md](/quest/0.24/rattle-kixel-push/kixel-link-wire.md) lands. Re-verify the preserved `Service::MoqPush` codecs in `rs/moq-wire-lite` (moved from `rs/moq-net/src/lite/` by [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md)), `rs/moq-net/src/link/push/account.rs`, and `drafts/draft-lcurley-kixel.md` on `main` when starting (including any `Version::Kixel` Group Stream timing-only metadata changes from [timing-only-metadata.md](/quest/0.23/kixel-net/timing-only-metadata.md)).
 
 - **`Service::MoqPush` wire codecs (`rattle/moq_push_wire`, matching `rs/moq-net/src/lite/push.rs` and `drafts/draft-lcurley-kixel.md` `#push-messages`):**
   - Stream type constants: `GROUP = 0x30` (unidirectional Publish Group stream carrying `Publish ID`, `Group Start`, and `Frame Start`, matching `lite::Group` under `Version::Kixel`) and `PUBLISH = 0x32` (bidirectional Publish stream).
@@ -45,7 +45,7 @@ Public API: none. Wire: none.
 
 - [Port kixel-00-wip link control and Service::MoqPush (PUBLISH) to native Rattle](https://github.com/moq-dev/moq/issues/14679) - parent tracking issue (closed by this epic's `README.md`)
 - [Implement sans-IO Service::MoqPush publisher and listener state machines in Rattle](/quest/0.24/rattle-kixel-push/moq-push-session.md) - builds publisher and listener state machines on top of these codecs and `Counted` proofs
-- [Add moq-lite-08-wip and enable kixel-00-wip by default](/quest/0.23/kixel-net/lite-08-and-defaults.md) - `0.23` `Version::Kixel` metadata framing context to verify on `main`
+- [Remove metadata frame sizes and serve timing-only metadata from moq-transcode](/quest/0.23/kixel-net/timing-only-metadata.md) - `0.23` `Version::Kixel` timing-only metadata framing context to verify on `main`
 
 ## Hosts
 

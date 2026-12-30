@@ -14,6 +14,8 @@ Decided 2026-12-24 (advisor): ✅ `ts.yml`'s `coverage` job moves in this quest,
 
 Decided 2026-12-24 (maintainer): ✅ fold `TS validation` (`.github/workflows/ts.yml`, job `ts`, lines 22-24) into this quest alongside `coverage` (lines 335-337), and keep the Android emulator (`.github/workflows/android.yml:81`, job `emulator`) on GitHub-hosted runners (rejected: moving the Android emulator to `public-async`, which would require `/dev/kvm` verification and porting off hosted `rustup`/`cargo install`).
 
+Promoted from `0.23.x` to `0.22.0` (2026-12-28, maintainer): ✅ move this pure-CI velocity quest to `0.22.0` now that its scheduled date arrived so moved x86 CI jobs are verified and `ts.yml` leaves hosted runners during `0.23` (rejected: holding behind `0.23.0`).
+
 For each routed job, read its first scheduled run on `main` since the PR landed (`gh run view <id> --json jobs`, then the job's `runner_name` through `gh api`).
 
 1. A job still queued means the `public-async` runner group's allowlist lacks its workflow file (kixel-ai/dotfiles `nixos/modules/ci-public-workflows.nix`).

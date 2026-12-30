@@ -23,15 +23,12 @@ Steps:
 
 Public API: `moq-relay` `Cluster::kixel()` embedder API (stream tunnels, datagram flows, pushed tracks; supersedes `_kixel`-gated `Cluster::tunnels()` ahead of graduation). Wire: none.
 
-## Required
-
-- [Add moq-lite-08-wip and enable kixel-00-wip by default in moq-relay](/quest/0.23/kixel-net/lite-08-and-defaults.md) - settles default `kixel-00-wip` links in `moq-relay`
-
 ## Closes
 
 - [#14639](https://github.com/moq-dev/moq/issues/14639)
 
 ## Related
 
+- [Enable kixel-00-wip by default in moq-relay](/quest/0.23/kixel-net/lite-08-and-defaults.md) - flips `[kixel]` default on in `moq-relay` (independent: `Cluster::tunnels()`, `datagram::Switch`, and `push::Switch` already live behind `_kixel` on `main`)
 - [Retire private features that cross crate boundaries](/quest/0.23/retire-private-cross-crate-features.md) - graduates `_kixel` after `Cluster::kixel()` replaces `Cluster::tunnels()`
 - [Add moq auth serve push/listen flags and --mtls-link guard](/quest/0.23.x/auth-serve-push-listen.md) - additive CLI auth flags split to `0.23.x`

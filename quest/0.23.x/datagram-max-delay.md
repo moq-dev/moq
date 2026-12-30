@@ -24,7 +24,8 @@ Public API: additive `max_delay()` / `set_max_delay(Option<Duration>)` on `moq_n
 
 ## Required
 
-- [Add moq-lite-08-wip and enable kixel-00-wip by default in moq-relay](/quest/0.23/kixel-net/lite-08-and-defaults.md) - introduces the `moq-lite-08-wip` wire version and Kixel link data-plane framing where `DATAGRAMS` and `DATAGRAMS_UPDATE` carry `Max Delay`
+- [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - lands `moq-lite-08-wip` / `kixel-00-wip` `DATAGRAMS` `Max Delay` and `rattle/live_datagrams` in Rust
+- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - lands redesigned `@moq/net` datagram surface for Rust/JS parity
 - [Per-stream and per-datagram deadlines](/quest/0.23.x/quic-deadline.md) - brings back `DatagramTerms`, `DatagramSend::deadline` and `send_datagram_by`, which this quest feeds from `DATAGRAMS` `Max Delay`; [#13507](https://github.com/moq-dev/moq/pull/13507) added them and was reverted, and the `publisher.rs` lines cited above are from before the revert
 
 ## Closes

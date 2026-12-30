@@ -19,12 +19,12 @@ Decided 2026-12-27 (maintainer, [#14679](https://github.com/moq-dev/moq/issues/1
 Standing rules across all child quests:
 - **Modular single-owner crates:** Keep new and modified sans-IO Rattle crates small (`<= ~1,000` LOC where practical), single-owner (`&mut self` + events), `#![never_panics]`, and `#![total]`, bounding every peer-controlled map, queue, and buffer by spent credit or an explicit documented limit well above real use.
 - **Layering discipline:** Preserve the `0.23` layering boundary (`rs/kixel-net` owns `kixel-00-wip` link control, `Metadata`, and `route::Node`; `rs/moq-net` depends on `kixel-net` and owns `Service::MoqPush` with zero pull `Origin` / `ANNOUNCE` / `SUBSCRIBE` coupling). Never introduce a dependency from `rattle/kixel_*` crates onto `rattle/moq_*` crates.
-- **Match `main` at implementation time:** `kixel-00-wip` is an unpublished `-wip` wire protocol whose `0.23` quests ([lite-08-and-defaults.md](/quest/0.23/kixel-net/lite-08-and-defaults.md), [js-kixel-push.md](/quest/0.23/kixel-net/js-kixel-push.md), and [moq-publish.md](/quest/0.23/moq-publish.md)) may adjust timing-only metadata framing on `Version::Kixel` Group Streams or `kixel_net::route::Node` / `Attr` structure before `0.24` executes. Each child verifies `rs/kixel-net`, `rs/moq-net`, and `drafts/draft-lcurley-kixel.md` on `main` when starting.
+- **Match `main` at implementation time:** `kixel-00-wip` is an unpublished `-wip` wire protocol whose `0.23` quests ([timing-only-metadata.md](/quest/0.23/kixel-net/timing-only-metadata.md), [attr-and-node-cleanup.md](/quest/0.23/kixel-net/attr-and-node-cleanup.md), [lite-08-and-defaults.md](/quest/0.23/kixel-net/lite-08-and-defaults.md), [js-kixel-push.md](/quest/0.23/kixel-net/js-kixel-push.md), and [moq-publish.md](/quest/0.23/moq-publish.md)) may adjust timing-only metadata framing on `Version::Kixel` Group Streams or `kixel_net::route::Node` / `Attr` structure before `0.24` executes. Each child verifies `rs/kixel-net`, `rs/moq-net`, and `drafts/draft-lcurley-kixel.md` on `main` when starting.
 - **Trust boundary:** Rattle proves 64-bit MIR (`core`/`alloc`) only. `mir2rs`, any web/Wasm backend (`snek js`), `rustc`, `klaw` model checks, ASan/Miri, and bidirectional `rs/kixel-net` + `rs/moq-net` interop remain tested only. Every child updates its crate's proven-vs-tested documentation accordingly.
 - **Proving and MIR uploads:** Run `snek prove --check` on Linux (`x86_64` or `aarch64`) with bwrap-free standalone `snek`, upload updated MIR objects to `https://mir.moq.dev` via `snek upload` (`SNEK_R2_*` from `bws`), and verify `snek upload --check` and `just ci`.
 
-Execution structure ([`rattle/`](/rattle/README.md) has `kixel_{route,relay,node}` and `live_track`):
-- **Link codecs (gated on `moq-auth-rattle` via this epic):**
+Execution structure ([`rattle/`](/rattle/README.md) already has `snek-v0.2.0`, `kio`, `paths`, `kixel_net`, `kixel_{route,relay,node}`, and `live_track` on `main`, so this epic no longer waits on [moq-auth-rattle](/quest/0.24/moq-auth-rattle/README.md)):
+- **Link codecs:**
   1. [Implement kixel-00-wip link control and Metadata codecs in Rattle](/quest/0.24/rattle-kixel-push/kixel-link-wire.md) (`[M]`)
 - **Parallel link driver and push wire codecs:**
   2. [Implement sans-IO kixel-00-wip link control driver in Rattle](/quest/0.24/rattle-kixel-push/kixel-link-driver.md) (`[M]`, requires `kixel-link-wire.md`)
@@ -40,19 +40,18 @@ Execution structure ([`rattle/`](/rattle/README.md) has `kixel_{route,relay,node
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Graduate moq_auth from rattle2 as native Rattle](/quest/0.24/moq-auth-rattle/README.md) - establishes the standalone `snek` toolchain, foundation crates (`kio`, `paths`, `kixel_net`), and native Rattle workflow in `moq-dev/moq` ([#13783](https://github.com/moq-dev/moq/issues/13783))
-
 ## Closes
 
 - [#14679](https://github.com/moq-dev/moq/issues/14679)
 
 ## Related
 
+- [Graduate moq_auth from rattle2 as native Rattle](/quest/0.24/moq-auth-rattle/README.md) - sibling `0.24` Rattle graduation epic (standalone `snek-v0.2.0` and foundation crates `rattle/{kio,paths,kixel_net}` are already on `main`, so `rattle-kixel-push` runs in parallel)
 - [Split mesh routing into kixel-net with MoQ as its multicast service](/quest/0.23/kixel-net/README.md) - `0.23` `kixel-00-wip` link and `@kixel/net` stabilization track
-- [Add moq-lite-08-wip and enable kixel-00-wip by default](/quest/0.23/kixel-net/lite-08-and-defaults.md) - `0.23` `kixel-00-wip` timing-only metadata framing and `route::Node` / `Attr` evolution
-- [Add N:1 anycast MoQ PUBLISH to moq-lite-08-wip and IETF moq-transport](/quest/0.23/moq-publish.md) - `0.23` N:1 anycast push specification and cross-wire semantics
+- [Enable kixel-00-wip by default in moq-relay and run mixed-cluster acceptance](/quest/0.23/kixel-net/lite-08-and-defaults.md) - `0.23` `kixel-00-wip` default promotion
+- [Remove metadata frame sizes and serve timing-only metadata from moq-transcode](/quest/0.23/kixel-net/timing-only-metadata.md) - `0.23` `kixel-00-wip` timing-only metadata framing
+- [Mark kixel_net::route::node::Attr non_exhaustive and settle link route::Node layout](/quest/0.23/kixel-net/attr-and-node-cleanup.md) - `0.23` `route::Node` / `Attr` layout context
+- [Add N:1 anycast MoQ PUBLISH to moq-lite-08-wip and unified Rust/JS session APIs](/quest/0.23/moq-publish.md) - `0.23` N:1 anycast push specification and cross-wire semantics
 - [Port kixel-00-wip link control and Service::MoqPush (PUBLISH) to native Rattle](https://github.com/kixel-ai/rattle2/issues/594) - retired upstream `rattle2` issue moved to [#14679](https://github.com/moq-dev/moq/issues/14679)
 - [moq-dev/metrics companion issue](https://github.com/moq-dev/moq/issues/14674) - downstream Rattle-first telemetry consumer motivating `Service::MoqPush`
 

@@ -35,10 +35,6 @@ Steps:
 
 Public API: breaking runtime requirement (WasmGC + ESM top-level await); check TypeScript exports via `just api-diff js` (mark PR title `!` and update `js/auth/MIGRATE.md`). Wire: none.
 
-## Waiting
-
-- kixel-ai/rattle2: `snek-v0.2.0` ships the WasmGC `snek js` backend emitting caller-ready `moq_auth` web/TS output (`index.wasm`, `index.json`, `index.mjs`, `shared.mjs`, `index.d.ts`, `index.d.mts`). Check that the pinned `snek` release (`snek-v0.2.0` or later) compiles `rattle/moq_auth` via `snek js`.
-
 ## Required
 
 - [Graduate rs/moq-auth authorization core to native Rattle](/quest/0.24/moq-auth-rattle/rs-cutover.md) - moves `rattle/moq_auth` into `moq` and reconciles it with all `0.23` Rust auth changes

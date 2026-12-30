@@ -14,7 +14,7 @@ Baseline: VA-API decode already recycles GPU surfaces once a dropped `ExportedFr
 
 Guidance:
 
-1. **Dependency bump**: bump `kodecs-vaapi` from `0.7.1` (`Cargo.toml:141`) to the published release carrying the settled async submit/receive ring API, regenerating `Cargo.lock` and `rs/Cargo.nix`. Upstream `moq-dev/kodecs` (`quest/m2/hw-async-pipeline/vaapi.md`) currently overlaps with `kodecs-vaapi-picture-spike` reshaping VA-API decode; wait for the reconciled, published release rather than targeting an unpublished branch.
+1. **Dependency bump**: bump `kodecs-vaapi` from `0.7.1` (`Cargo.toml:141`) to the published release (`0.10.1`+, carrying [moq-dev/kodecs#636](https://github.com/moq-dev/kodecs/pull/636)'s async submit/receive ring API; upstream `quest/m2/hw-async-pipeline/vaapi.md` is retired), regenerating `Cargo.lock` and `rs/Cargo.nix`.
 2. **Encode backend (`rs/moq-video/src/encode/backend/vaapi.rs`)**:
    - Replace `encode_dmabuf` / `encode_nv12` with the async submit/receive ring API at queue depth 1, submitting and receiving each frame's packet **within the same `encode()` call** so nothing is buffered across calls (`flush()` stays a no-op, matching `vaapi.rs:208, 222`, `Applied` reporting, and `Backend::rehearsal` at `rs/moq-video/src/encode/backend/mod.rs:149`).
    - Keep DMA-BUF producer leases alive until the frame's output is received (never dropping a lease before the GPU finishes reading the imported surface), preserve `self.refused` CPU fallback, dynamic `set_bitrate`, and forced IDR cuts.
@@ -30,10 +30,6 @@ Public API: none (`kodecs-vaapi` stays internal to `moq-video`; queue depth stay
 ## Hosts
 
 - linux - VA-API backend is Linux-only (`#[cfg(all(target_os = "linux", feature = "vaapi"))]`) and hardware verification needs a VA-API GPU (such as AMD Radeon or Intel iHD on `desktop`)
-
-## Waiting
-
-- moq-dev/kodecs: a published `kodecs-vaapi` release after `0.7.1` ships the settled async submit/receive ring API (upstream `quest/m2/hw-async-pipeline/vaapi.md`, reconciled with `kodecs-vaapi-picture-spike`). Check: `quest/m2/hw-async-pipeline/vaapi.md` is gone from `moq-dev/kodecs`'s `main` and crates.io lists the release.
 
 ## Related
 

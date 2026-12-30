@@ -94,7 +94,8 @@ Public API: breaking in `0.23` (`moq-net`, `moq-wire`, `@moq/net`, and workspace
 
 ## Related
 
-- [Add moq-lite-08-wip and enable kixel-00-wip by default in moq-relay](/quest/0.23/kixel-net/lite-08-and-defaults.md) - flips `[kixel]` default on, migrates `moq-transcode` timing, and deletes `#13406` `KNOWN` after cutover
+- [Enable kixel-00-wip by default in moq-relay and run mixed-cluster acceptance](/quest/0.23/kixel-net/lite-08-and-defaults.md) - flips `[kixel]` default on and deletes `#13406` `KNOWN` after cutover
+- [Remove metadata frame sizes and serve timing-only metadata from moq-transcode](/quest/0.23/kixel-net/timing-only-metadata.md) - migrates `moq-transcode` timing-only metadata after cutover
 - [Dynamic origin scoping and broadcast ownership](/quest/0.23/origin-scope/README.md) - public `origin::Scope` / `origin::View` / `moq-relay` auth migration backed by `rattle/route_node`
 - [Port kixel-00-wip link control and Service::MoqPush to native Rattle](/quest/0.24/rattle-kixel-push/README.md) - `0.24` Rattle `kixel` link driver and `Service::MoqPush` building on these graduated crates
 - [Relay data-plane 10x to 100x fast path](/quest/0.24/relay-fast-path/README.md) - follow-up unboxed egress and slab-pooled `kuic` building on `LiveTrack` SPMC fanout

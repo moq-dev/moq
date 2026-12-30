@@ -12,19 +12,15 @@ Decided 2026-12-24 (maintainer, `/quest-plan` clean-room architecture): ✅ extr
 
 Updated 2026-12-24 (maintainer, `/quest-import` of [moq-dev/moq#13816](https://github.com/moq-dev/moq/issues/13816)): ✅ run the adoption evaluation first from the upstream `moq-dev/kodecs` draft PR ([moq-dev/kodecs#550](https://github.com/moq-dev/kodecs/issues/550)) against this checkout using an uncommitted `[patch.crates-io]` override (never committed), and start adoption here only after a keep verdict and crates.io publication (rejected: updating only `parsers`/`flv`/`mkv` without `mp4`; leaving evaluation post-publication).
 
-### Evaluation gate & adoption
+### Adoption & verification (`kodecs-flv 0.1.0` published 2026-12-28)
 
-1. **Pre-publish evaluation checklist (run from the upstream `moq-dev/kodecs` draft PR)**: wire this checkout against the draft PR via an uncommitted `[patch.crates-io]` override (never committed; `moq-dev/kodecs` `AGENTS.md` forbids committing `[patch.crates-io]` overrides) and compare before/after `moq-mux` + `moq-rtmp` LoC, incremental build times, FLV/RTMP integration tests, and `containers`/`export` benches to record a keep/drop verdict before merging and publishing upstream. Note upstream ordering: `kodecs-flv` requires `kodecs-parsers` ([moq-dev/kodecs#543](https://github.com/moq-dev/kodecs/issues/543)) first, and H.265 parser support waits on [moq-dev/kodecs#539](https://github.com/moq-dev/kodecs/issues/539).
-2. **Post-publish sync audit**: once upstream records a keep verdict and publishes on crates.io, audit any `moq-mux/src/container/flv` fixes landed here after `kodecs-flv`'s extraction point and ensure they are ported upstream first so no fix is dropped.
-3. **Adoption & cleanup in `moq`**: add published `kodecs-flv` to workspace `Cargo.toml`, `rs/moq-mux/Cargo.toml`, and `rs/moq-rtmp/Cargo.toml` where shared (regenerating `Cargo.lock` and `rs/Cargo.nix`), rewire `container/flv` onto it (keeping `kodecs-flv` strictly internal behind `moq-mux`-owned error/config types), delete the extracted pure-FLV framing code and pure-FLV unit tests that moved to `kodecs`, and confirm FLV/RTMP integration tests and `containers`/`export` benches stay green.
+The maintainer recorded **Keep** after the [downstream FLV evaluation](https://github.com/moq-dev/kodecs/pull/688). [Version 0.1.0 shipped](https://github.com/moq-dev/kodecs/pull/776) with raw sequence-header bytes, independent of the cancelled parser extraction.
+
+1. **Sync audit**: audit any `rs/moq-mux/src/container/flv` fixes landed here after `kodecs-flv`'s extraction point and ensure they are ported upstream first so no fix is dropped.
+2. **Adoption & cleanup in `moq`**: add published `kodecs-flv` (`0.1.0`+) to workspace `Cargo.toml`, `rs/moq-mux/Cargo.toml`, and `rs/moq-rtmp/Cargo.toml` where shared (regenerating `Cargo.lock` and `rs/Cargo.nix`), rewire `container/flv` onto it (keeping `kodecs-flv` strictly internal behind `moq-mux`-owned error/config types), delete the extracted pure-FLV framing code and pure-FLV unit tests that moved to `kodecs`, and compare before/after `moq-mux` + `moq-rtmp` LoC, incremental build times, FLV/RTMP integration tests, and `containers`/`export` benches.
 
 Public API: none (`kodecs-flv` stays internal to `moq-mux` and `moq-rtmp`). Wire: none.
 
-## Waiting
-
-- moq-dev/kodecs: [kodecs-flv extraction](https://github.com/moq-dev/kodecs/issues/542) (after [kodecs-parsers](https://github.com/moq-dev/kodecs/issues/543), with H.265 gated on [moq-dev/kodecs#539](https://github.com/moq-dev/kodecs/issues/539)) passes its upstream draft-PR evaluation against this checkout using an uncommitted `[patch.crates-io]` override ([moq-dev/kodecs#550](https://github.com/moq-dev/kodecs/issues/550)) with a keep verdict and publishes `kodecs-flv` on crates.io
-
 ## Related
 
-- [Adopt extracted codec bitstream and caption parsers from kodecs](/quest/0.24/kodecs-parsers.md) - upstream `kodecs-parsers` lands before `kodecs-flv`
 - [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - precedent sans-IO container adoption pattern

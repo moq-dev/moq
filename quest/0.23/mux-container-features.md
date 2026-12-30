@@ -47,6 +47,5 @@ Public API: breaking (moves `moq_mux::container::{flv,fmp4,isobmff,mp4,mkv,ts}` 
 ## Related
 
 - [Adopt kodecs-flv in moq-mux](/quest/0.24/kodecs-flv.md) - future `kodecs` extraction for FLV
-- [Adopt kodecs-mkv in moq-mux](/quest/0.24/kodecs-mkv.md) - future `kodecs` extraction for MKV
 - [Adopt kodecs-mp4 in moq-mux](/quest/0.24/kodecs-mp4.md) - future `kodecs` extraction for MP4/fMP4
 - [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - `0.22.x` `kodecs` extraction for MPEG-TS (lands before `0.23`)

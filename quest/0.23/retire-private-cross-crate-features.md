@@ -38,10 +38,13 @@ Public API: adds the promoted items above; removes the listed features (breaking
 
 ## Required
 
-- [Require an explicit group end on finish](/quest/0.23/group-finish-end.md) - gives the promoted bounded fills a supported way to close a cut copy
-- [Enable kixel-00-wip by default in moq-relay](/quest/0.23/kixel-net/lite-08-and-defaults.md) - settles the wire the `_kixel` features gate
+- [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - deletes `moq-net/_archive` via public `FetchHandler` and settles `moq-net/_relay`
+- [Enable kixel-00-wip by default in moq-relay and run mixed-cluster acceptance](/quest/0.23/kixel-net/lite-08-and-defaults.md) - settles the wire the `_kixel` features gate
+- [Mark kixel_net::route::node::Attr non_exhaustive and settle link route::Node layout](/quest/0.23/kixel-net/attr-and-node-cleanup.md) - settles `kixel_net::route::node::Attr` and `kixel_net::link` `route::Node` API signatures before `_kixel` promotes to semver public API
+- [Remove metadata frame sizes and serve timing-only metadata from moq-transcode](/quest/0.23/kixel-net/timing-only-metadata.md) - settles timing-only `GroupMetadata` framing before `_kixel` promotes to semver public API
 - [Rename Cluster::tunnels() to Cluster::kixel() and expose cohesive relay Kixel embedder API](/quest/0.23/relay-kixel-embedder-api.md) - renames `Cluster::tunnels()` to `Cluster::kixel()` before `_kixel` promotes into semver public API
 
 ## Related
 
+- [Require an explicit group end on finish](/quest/0.23/group-finish-end.md) - sibling `0.23` group termination cleanup (no longer required now that `cutover-rs.md` replaces `moq-net/_archive` bounded fills with `FetchHandler`)
 - [Close WebTransport sessions without rescanning every stream](/quest/0.24/kuic-quiesce.md) - reworks what `_quiesce` gates

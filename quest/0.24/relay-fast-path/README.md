@@ -28,8 +28,12 @@ Execution order:
 
 1. Lock-free SPMC fanout and single-writer failover moved into `0.23` in [moq-net-redesign](/quest/0.23/moq-net-redesign/README.md) ([`live_track` and `track_bridge`](/rattle/README.md)), deleting `resume::Reader` and replacing the former `spmc-fanout.md` spike.
 2. [Unboxed egress](/quest/0.24/relay-fast-path/unboxed-egress.md) lands pre-encoded wire group buffers, concrete `UringQuic`/`TokioQuic`/`qmux` egress (building on [the unified sans-IO transport core in `kuic`](/quest/0.23.x/quic-sansio-driver.md)), and one-shot complete-group push.
-3. [Slab-pooled zero-copy kuic](/quest/0.24/relay-fast-path/quic-engine.md) collapses the QUIC, crypto, and `io_uring` driver layer (independent of steps 1 and 2).
-4. Once all children merge, this epic's closing PR runs the full end-to-end paired comparison (`just bench-profile instructions` + `just bench-runtime` + `just bench-relay` across `chat`, `fanout`, `video`, and `video-heavy` at 1, 4, and 16 workers), retires any remaining superseded quests in [0.24/perf](/quest/0.24/perf/README.md), and records whether userspace crossed the <10k instr/frame threshold that unlocks AF_XDP QUIC.
+3. Four parallel transport/crypto/driver quests (independent of steps 1 and 2, split from the former `[XL]` `quic-engine.md`) collapse the QUIC, crypto, and socket layer:
+   - [Concrete 1-RTT AEAD cipher enum in kuic](/quest/0.24/relay-fast-path/kuic-concrete-cipher.md) (`[M]`)
+   - [Slab-pooled QUIC streams and O(1) scheduler in kuic](/quest/0.24/relay-fast-path/kuic-slab-streams.md) (`[M]`)
+   - [Zero-copy RX, cached send headers, and caller-owned TX buffers in moq-uring](/quest/0.24/relay-fast-path/uring-zero-copy-tx.md) (`[M]`)
+   - [Evaluate moq-tokio ingress contention and batched read_datagrams](/quest/0.24/relay-fast-path/tokio-ingress-contention.md) (`[S]`)
+4. Once all children merge, run the paired end-to-end comparison (`just bench-profile instructions`, `just bench-runtime` and `just bench-relay` across `chat`, `fanout`, `video` and `video-heavy` at 1, 4 and 16 workers). Record whether userspace crossed the <10k instr/frame threshold for AF_XDP QUIC. Separately rerun the uncapped bulk GSO video workload from step 3 on a single relay core. Verify transport saturation and report delivered throughput against the 15 to 40+ Gbps per core target. Retire any superseded quests in [0.24/perf](/quest/0.24/perf/README.md).
 
 ## Related
 

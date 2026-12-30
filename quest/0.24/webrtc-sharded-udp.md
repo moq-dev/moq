@@ -1,0 +1,33 @@
+# [M] Shard moq-webrtc UDP demux with ufrag-routed workers and batched I/O
+
+## Goal
+
+Eliminate single-task UDP lock serialization and per-datagram heap copies in `rs/moq-webrtc/src/server/mux.rs` by replacing its single `demux`/`follow` task, global `Arc<Mutex<Registry>>`, and per-packet `data.to_vec()` with ufrag-routed sharded UDP workers (cross-worker handoff for unknown-address STUN/ICE switches, per-worker 4-tuple fast-path cache for established SRTP/RTP, and batched `recvmmsg`/`sendmmsg` over pooled `Bytes`), keeping multi-candidate ICE joins and NAT rebinds working cleanly.
+
+Non-goals: hoisting MoQ/codec framing across WHEP viewers (split into parallel [webrtc-shared-framing-hub.md](/quest/0.24/webrtc-shared-framing-hub.md)), replacing `str0m` or sharing RTP packetization / NACK history ([webrtc-kodecs-shared-rtp-nack.md](/quest/0.24/webrtc-kodecs-shared-rtp-nack.md)), or changing WHIP ingest semantics or WebRTC public HTTP/SDP APIs.
+
+## Plan
+
+Decided 2026-12-25 (maintainer, `/quest-plan` runtime 10x perf): ✅ split unblocked `moq-webrtc` server/fanout fixes from the `str0m` NACK ring upgrade so they land without waiting on upstream.
+
+Split 2026-12-28 (`/quest-plan` parallelism audit) out of `[L]` `webrtc-sharded-udp-and-shared-framing.md`: UDP demux sharding (`server/mux.rs`, `ice/agent.rs`) and per-rendition egress framing sharing (`egress.rs`) touch disjoint modules and have zero dependency on each other, so splitting lets both run in parallel while [webrtc-kodecs-shared-rtp-nack.md](/quest/0.24/webrtc-kodecs-shared-rtp-nack.md) requires only the shared framing hub.
+
+### Traced baseline
+
+- `rs/moq-webrtc/src/server/mux.rs:726-795`: All inbound UDP packets across every WebRTC session funnel through one `demux`/`follow` task locking one global `Arc<Mutex<Registry>>` and heap-allocating `data.to_vec()` per datagram (`mux.rs:733, 738`).
+- `rs/moq-webrtc/src/server/mux.rs` (`Registry::by_ufrag`, `Session.addrs`): New WHIP/WHEP sessions are registered by ICE ufrag before any peer address is known, and a live session may hold multiple candidate 4-tuples or rebind NAT addresses, so naive `SO_REUSEPORT` 4-tuple hashing to isolated worker-local tables cannot locate new or migrated peers.
+
+### Approach
+
+1. Encode the owning worker index in each server-generated ICE ufrag (mirroring QUIC CID routing in `kuic-sock`), so any worker receiving a STUN binding request for an unknown 4-tuple parses the ufrag and forwards it straight to the owning worker without a global mutex.
+2. Maintain a lock-free or per-worker 4-tuple fast-path table (updated when ICE learns or migrates a peer's `Session.addrs`, with cross-worker forwarding if kernel `SO_REUSEPORT` hashes a migrated 4-tuple onto a different worker) so steady-state SRTP/RTP packets route with zero global lock contention.
+3. Read inbound bursts via `recvmmsg` into pooled slab `Bytes` buffers (eliminating per-datagram `data.to_vec()`) and flush outbound bursts via `sendmmsg` (falling back cleanly on platforms/simulators without `SO_REUSEPORT` or `recvmmsg`).
+4. **Measure & verify**: Sweep WHEP/WHIP fanout over broadcasts x viewers (reusing `rs/moq-webrtc/benches/webrtc_gateway.rs` and [moq-dev/moq#12753](https://github.com/moq-dev/moq/issues/12753)) including multi-candidate ICE joins and NAT rebind tests, reporting CPU and RAM per delivered frame across clean and bufferbloated paths, plus `just check`.
+
+Public API: none. Wire: none.
+
+## Related
+
+- [Share MoQ subscription and codec framing across WHEP viewers in moq-webrtc](/quest/0.24/webrtc-shared-framing-hub.md) - parallel `egress.rs` WHEP framing hub quest
+- [Switch moq-webrtc to shared RTP payload NACK ring via upstream str0m](/quest/0.24/webrtc-kodecs-shared-rtp-nack.md) - downstream shared NACK ring work
+- [#12753](https://github.com/moq-dev/moq/issues/12753) - adds WebRTC fan-out benchmark sweeps

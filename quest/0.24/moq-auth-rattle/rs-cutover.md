@@ -33,10 +33,6 @@ Steps:
 
 Public API: potentially breaking in `rs/moq-auth` (`0.23`, allowed per [#13783](https://github.com/moq-dev/moq/issues/13783); mark PR title `!` and document migration in `rs/moq-auth/MIGRATE.md` if public API changes). Wire: none.
 
-## Waiting
-
-- kixel-ai/rattle2: publish `snek-v0.2.0` (containing bwrap-free staged-tempdir proving + `aarch64-linux` proving + pre-compiled `aarch64-linux` stdlib on `https://mir.moq.dev`; `r2-bucket-cutover.md` and `crates-io-materialize.md` have already landed on `kixel-ai/rattle2` `main` and `snek-v0.1.0` is currently latest). Check that `snek-v0.2.0` is published on `kixel-ai/rattle2`.
-
 ## Related
 
 - [Completed `0.23` moq-auth key split](https://github.com/moq-dev/moq/pull/14759) - settles the `SigningKey` / `VerifyingKey` / `VerifyingSet` API and `Event::End` detail shape before cutover

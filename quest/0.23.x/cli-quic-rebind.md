@@ -10,6 +10,10 @@ Non-goals: detecting a NAT mapping change upstream of the host (the local socket
 
 Decided 2026-12-28 (maintainer, `/quest-plan` bench gaps to `0.23.x`): ✅ add an automatic, event-driven `NETLINK_ROUTE` address watcher in `moq-cli` on Linux (default-on for QUIC `--connect` clients using existing `linux-raw-sys` `netlink` + `tokio::io::unix::AsyncFd`, zero polling and zero new flags) (rejected: placing the OS network watcher inside `moq-tokio` with new public API; adding a signal-only `SIGHUP` trigger requiring an external supervisor/harness).
 
+Decided 2026-12-28 (maintainer, `/quest-plan` audit):
+- ✅ Move an explicit `--connect-bind <ip>` to another same-family address on the same interface once `<ip>` is removed, and document that behavior on `--connect-bind` (rejected: leaving explicit binds alone so pinned clients cannot migrate).
+- ✅ Add a read-only `Monitor::remote_address` beside `observed_address` in `moq-tokio` so the wildcard `--connect-bind` path checks the routed source toward the live connection's actual remote address and ignores unrelated interface churn (rejected: rebinding on any address or route change).
+
 ### Code context
 
 - `rs/moq-cli/src/main.rs:737-783` (`spawn_moq`) builds the `--connect` `moq_tokio::Client` (from `moq.client.bind`, `Option<SocketAddr>`) and retains it in `Attached.client`.
@@ -35,16 +39,7 @@ Decided 2026-12-28 (maintainer, `/quest-plan` bench gaps to `0.23.x`): ✅ add a
    - Linux network-namespace integration test publishing/playing over QUIC through `moq` CLI while rotating the client interface's IP (`ip addr add` / `ip addr del`), verifying the session migrates without redial and media continues across the address change.
    - Run `just check`.
 
-Public API: none beyond the accessor under Waiting (CLI behavior improvement, zero new flags). Wire: none.
-
-## Waiting
-
-- Maintainer: `connect::Config::bind` promises an explicit address binds as given. May the watcher move an explicit `--connect-bind <ip>` to another address on the same interface once that IP is removed?
-  - Yes, and document it on `--connect-bind` (Recommended) - the session is already dead on a removed address, and address rotation keeps working for pinned binds
-  - No, leave explicit binds alone - never sends from an address the user did not configure, but pinned clients do not migrate
-- Maintainer: the wildcard path needs the live QUIC connection's remote address, which `moq-tokio` does not expose to dialers. How should `moq-cli` get it?
-  - Add a read-only `Monitor::remote_address` beside `observed_address` (Recommended) - additive, and correct after a connection race or redirect
-  - Rebind on any address or route change - no public API, but unrelated interface churn migrates healthy sessions
+Public API: additive read-only `Monitor::remote_address` in `moq-tokio` beside `observed_address` (CLI behavior improvement, zero new flags; document explicit `--connect-bind` rotation on `--connect-bind`). Wire: none.
 
 ## Hosts
 

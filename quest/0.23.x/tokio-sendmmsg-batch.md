@@ -19,7 +19,7 @@ Decided 2026-12-28 (maintainer, `/quest-plan` bench gaps to `0.23.x`): ✅ pull 
 
 ### Guidance
 
-- Design the long-term batched send API on `kuic_sock::udp::UdpSocketState` (e.g. `try_send_many(&self, socket: UdpSockRef<'_>, transmits: &[Transmit<'_>]) -> io::Result<usize>` on Linux/Android, or the cleanest shape that fits `quic-sansio-driver`'s drain loop and [quic-engine](/quest/0.24/relay-fast-path/quic-engine.md)'s later caller-owned TX buffers):
+- Design the long-term batched send API on `kuic_sock::udp::UdpSocketState` (e.g. `try_send_many(&self, socket: UdpSockRef<'_>, transmits: &[Transmit<'_>]) -> io::Result<usize>` on Linux/Android, or the cleanest shape that fits `quic-sansio-driver`'s drain loop and [uring-zero-copy-tx](/quest/0.24/relay-fast-path/uring-zero-copy-tx.md)'s later caller-owned TX buffers):
   - One `sendmmsg` of up to `BATCH_SIZE` (e.g. 32) transmits, running each through `prepare_msg` so every transmit keeps its own destination, GSO `segment_size`, ECN, and `src_ip`.
   - Zero per-call heap allocations.
   - Return the count sent; since `sendmmsg` returns an error only when 0 transmits were sent, errors map cleanly to `transmits[0]`, and `EIO`/`EINVAL` falls back through `send` so the GSO halt and `sendmsg_einval` fallback stay intact.

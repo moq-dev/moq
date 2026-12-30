@@ -22,7 +22,7 @@ Decided 2026-12-24 (maintainer): ✅ build it in 0.23, and list parts before the
 
 Decided 2026-12-24 (maintainer, on [#13606](https://github.com/moq-dev/moq/pull/13606)): ✅ a transcoded rendition's timing may repeat its source's frame times, so it lists low-latency parts before anything is encoded (rejected: whole segments until someone plays it).
 
-- **Timing:** a rung's timing repeats its source's group starts, frame times and ends (see [lite-08](/quest/0.23/kixel-net/lite-08-and-defaults.md)). They say how far the source has got, which closes each [window](https://github.com/moq-dev/moq/pull/14725) at once, for audio, B-frames, frame rate caps and encoders that drop frames alike.
+- **Timing:** a rung's timing repeats its source's group starts, frame times and ends (see [timing-only metadata](/quest/0.23/kixel-net/timing-only-metadata.md)). They say how far the source has got, which closes each [window](https://github.com/moq-dev/moq/pull/14725) at once, for audio, B-frames, frame rate caps and encoders that drop frames alike.
 - **Skipped groups:** an audio encoder skips a source group too short to fill a packet, and its sound goes into the next group. Cut a group the rung declares skipped as empty, instead of failing the segment as today.
 - **Held responses:** answer a listed part once it is encoded. After three target durations, the bound a blocking reload already has, answer 503. The spec wants listed media available at once; this breaks that on purpose. In the same test as the part windows, hls.js and the iPhone both started cleanly behind a 6 second encoder start, and behind 12 seconds hls.js timed out once and recovered.
 - **Refusals:** if a listed part's group is aborted, answer 503 while no part of that group has gone out, since a later fetch can encode it whole. Once one has, answer the rest with an empty body: a second encode's frames don't follow the first's. A listed window the encoder left without a frame gets an empty body too. Both players recover from one.
@@ -43,7 +43,7 @@ Public API: none beyond the part windows. Wire: none beyond lite-08.
 
 ## Required
 
-- [Add moq-lite-08-wip](/quest/0.23/kixel-net/lite-08-and-defaults.md) - timing-only metadata and the transcoder that serves it
+- [Remove metadata frame sizes and serve timing-only metadata from moq-transcode](/quest/0.23/kixel-net/timing-only-metadata.md) - timing-only metadata and the transcoder that serves it
 
 ## Closes
 
