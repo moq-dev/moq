@@ -29,7 +29,3 @@ On `main`, `wire-compat` already runs in its own hosted job (consuming the `wire
 ## Closes
 
 - [#13883](https://github.com/moq-dev/moq/issues/13883)
-
-## Related
-
-- [Verify the first public-async runs of the moved x86 Linux CI jobs](/quest/0.22.0/ci-public-async-runners.md) - sibling `public-async` runner rollout and alert/guard pattern

@@ -36,7 +36,7 @@ for (const event of ["pull_request", "pull_request_target", "push", "schedule", 
 }
 
 test("cron workflows only alert on scheduled failures, or a job left queued on public-async", async () => {
-	const routed = ["Nightly", "Nightly signal", "Video", "Weekly release"];
+	const routed = ["Nightly", "Nightly signal", "TS", "Video", "Weekly release"];
 	for await (const file of new Bun.Glob(".github/workflows/*.yml").scan()) {
 		const config = Bun.YAML.parse(await Bun.file(file).text());
 		if (!config.on?.schedule) continue;

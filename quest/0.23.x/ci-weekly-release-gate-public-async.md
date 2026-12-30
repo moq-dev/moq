@@ -25,7 +25,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#14063](https://github.com/moq-dev/moq/issues/14063)
-
-## Related
-
-- [Verify the first public-async runs of the moved x86 Linux CI jobs](/quest/0.22.0/ci-public-async-runners.md) - tracks the other workflows routed to `public-async` runners

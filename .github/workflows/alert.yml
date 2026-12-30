@@ -82,7 +82,7 @@ jobs:
       github.event.workflow_run.conclusion == 'timed_out' ||
       (github.event.workflow_run.conclusion == 'cancelled' &&
       github.event.workflow_run.event == 'schedule' &&
-      contains(fromJSON('["Nightly", "Nightly signal", "Video", "Weekly release"]'), github.event.workflow_run.name)) ||
+      contains(fromJSON('["Nightly", "Nightly signal", "TS", "Video", "Weekly release"]'), github.event.workflow_run.name)) ||
       (github.event.workflow_run.conclusion == 'cancelled' &&
       (github.event.workflow_run.name != 'Release Swift Lib' || github.event.workflow_run.event != 'workflow_dispatch') &&
       contains(fromJSON('["apt-repo", "Release FFI", "Release Go", "Release Swift Lib", "Release Kotlin FFI", "Release Kotlin lib", "release-brew", "rpm-repo"]'), github.event.workflow_run.name))) &&

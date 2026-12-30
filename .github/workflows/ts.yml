@@ -23,9 +23,8 @@ permissions:
 jobs:
   ts:
     name: TS validation
-    # Hosted until the `public-async` runner group's allowlist admits this file
-    # (https://github.com/moq-dev/moq/issues/13589).
-    runs-on: ubuntu-latest
+    # No step takes a login shell: on the self-hosted runners it resets PATH, dropping mbx.
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-latest' }}
     permissions:
       contents: read
       id-token: write
@@ -62,14 +61,12 @@ jobs:
         run: nix develop .#rs --command just test ts
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       - name: TS fragmented PES headers
         if: ${{ !cancelled() }}
         run: nix develop .#rs --command just test ts --fragment-pes
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # KLV the importer carries as whole PES: each PES comes back byte-equal outside its PTS
       # and DTS, at its source placement. The DVB AC-3 beside it passes the T-STD model.
@@ -78,7 +75,6 @@ jobs:
         run: nix develop .#rs --command just test ts --klv --strict
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # MPEG-2 video the importer carries as whole PES: FFmpeg decodes the capture to the
       # source's pictures, and the video passes the T-STD model.
@@ -87,7 +83,6 @@ jobs:
         run: nix develop .#rs --command just test ts --mpeg2
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # A KLV stream joins the program mid-stream and leaves it: the export announces each
       # layout at the next PMT version, and carries the stream only while a PMT lists it.
@@ -96,28 +91,24 @@ jobs:
         run: nix develop .#rs --command just test ts --revision --strict
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       - name: TS audio-only SCTE-35
         if: ${{ !cancelled() }}
         run: nix develop .#rs --command just test ts --clockless audio-scte35
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       - name: TS sections-only clock
         if: ${{ !cancelled() }}
         run: nix develop .#rs --command just test ts --clockless sections
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       - name: TS whole-PES-only clock
         if: ${{ !cancelled() }}
         run: nix develop .#rs --command just test ts --clockless pes
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # `import/export ts --passthrough`: from its first packet the capture is the source's
       # packets in place, and every compliance check grades it as it grades that interval of
@@ -128,7 +119,6 @@ jobs:
         run: nix develop .#rs --command just test ts-passthrough-capture
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # The same over a whole MPTS: two programs on their own PCR PIDs, whose recovery points
       # rarely line up.
@@ -137,7 +127,6 @@ jobs:
         run: nix develop .#rs --command just test ts --passthrough --mpts
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # The same multiplex split into a broadcast per program, and one program exported late, on
       # simulated time: it must carry that program alone, start within 3 s on the group its join
@@ -147,7 +136,6 @@ jobs:
         run: nix develop .#rs --command just test ts --sim --mpts --program 2 --join 5
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # Passthrough over an unflagged encoder switch: halfway through, every PID moves onto a clock
       # 16,844.5 s back (then ahead), breaking its continuity counter once, with nothing in the
@@ -157,14 +145,12 @@ jobs:
         run: nix develop .#rs --command just test ts --passthrough --splice
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       - name: TS passthrough of an encoder switch forward
         if: ${{ !cancelled() }}
         run: nix develop .#rs --command just test ts --passthrough --splice forward
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # The import killed 10 s into a live UDP feed and restarted 0.5 s later, a new instance,
       # under a running `export ts --passthrough --stitch`: one gap, no longer than the
@@ -174,7 +160,6 @@ jobs:
         run: nix develop .#rs --command just test ts --passthrough --restart 10
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # The same round-trip at 2 Mb/s, where every keyframe outgrows a 25 ms PCR slot,
       # so the export has to spread it over the slots before its DTS and still keep
@@ -184,7 +169,6 @@ jobs:
         run: nix develop .#rs --command just test ts --bitrate 2000000
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # 1080p video filling a broadcast-sized 9 Mbit CPB, at the default delay: the
       # source sends pictures most of a second ahead of their decode time, and the
@@ -194,7 +178,6 @@ jobs:
         run: nix develop .#rs --command just test ts --hrd
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # 1080p video with no HRD at its level's 24 Mb/s leak, so the export has to admit
       # the leak's whole rate of payload to keep up (moq-dev/moq#5362).
@@ -203,7 +186,6 @@ jobs:
         run: nix develop .#rs --command just test ts --leak
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # The same video beside two audio PIDs in a multiplex the source fills with no nulls,
       # at the source's own rate: the export has no room to spend more packets than the
@@ -213,7 +195,6 @@ jobs:
         run: nix develop .#rs --command just test ts --full
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # The same video beside four audio PIDs in a multiplex faster than its Rx: each slot
       # has to interleave the video with the rest, or its transport buffer overflows.
@@ -222,7 +203,6 @@ jobs:
         run: nix develop .#rs --command just test ts --headroom
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # The same round-trip over an open-GOP clip: recovery-group orphans are trimmed,
       # continuous leading pictures stay in decode order, and all shape checks gate.
@@ -231,7 +211,6 @@ jobs:
         run: nix develop .#rs --command just test ts --open-gop --strict
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # Builds the sparse-EPG and pending-version fixtures and round-trips
       # them, asserting the schedule survives and pending sections are dropped.
@@ -240,7 +219,6 @@ jobs:
         run: nix develop .#rs --command just test ts-eit
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # The T-STD model must pass a broadcast capture and fail the same capture
       # delivered too slowly, too early, or in a burst.
@@ -249,7 +227,6 @@ jobs:
         run: nix develop .#rs --command just test ts-tstd
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
 
       # The pair needs enough overlap to grade the slower table cadences.
       - name: TS table alignment
@@ -323,9 +300,7 @@ jobs:
   # wrap, and real libsrt on both sides of moq-srt.
   coverage:
     name: TS codecs, captures and SRT
-    # Hosted until the allowlist admits this file, as above
-    # (quest/0.22.0/ci-public-async-runners.md).
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-latest' }}
     permissions:
       contents: read
       id-token: write
