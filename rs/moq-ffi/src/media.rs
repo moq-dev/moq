@@ -152,6 +152,15 @@ pub struct MoqCatalog {
 /// A video rendition and the configuration needed to decode it.
 #[derive(Clone, uniffi::Record)]
 pub struct MoqVideo {
+	/// Inclusive presentation start in `timescale` units.
+	#[uniffi(default = None)]
+	pub start: Option<u64>,
+	/// Exclusive presentation end in `timescale` units.
+	#[uniffi(default = None)]
+	pub end: Option<u64>,
+	/// Presentation units per second, defaulting to 1000.
+	#[uniffi(default = 1000)]
+	pub timescale: u32,
 	/// Human-readable rendition name for track pickers.
 	#[uniffi(default = None)]
 	pub label: Option<String>,
@@ -192,6 +201,15 @@ pub struct MoqVideo {
 /// An audio rendition and the configuration needed to decode it.
 #[derive(Clone, uniffi::Record)]
 pub struct MoqAudio {
+	/// Inclusive presentation start in `timescale` units.
+	#[uniffi(default = None)]
+	pub start: Option<u64>,
+	/// Exclusive presentation end in `timescale` units.
+	#[uniffi(default = None)]
+	pub end: Option<u64>,
+	/// Presentation units per second, defaulting to 1000.
+	#[uniffi(default = 1000)]
+	pub timescale: u32,
 	/// Human-readable rendition name for track pickers.
 	#[uniffi(default = None)]
 	pub label: Option<String>,
@@ -713,7 +731,10 @@ pub(crate) fn convert_catalog(
 			Some((
 				name,
 				MoqVideo {
-					label: config.label,
+					start: config.start,
+					end: config.end,
+					timescale: config.timescale,
+					label: config.label.clone(),
 					broadcast: config.broadcast.as_ref().map(|path| path.as_str().to_string()),
 					track: config.track,
 					codec: config.codec.to_string(),
@@ -744,7 +765,10 @@ pub(crate) fn convert_catalog(
 			Some((
 				name,
 				MoqAudio {
-					label: config.label,
+					start: config.start,
+					end: config.end,
+					timescale: config.timescale,
+					label: config.label.clone(),
 					broadcast: config.broadcast.as_ref().map(|path| path.as_str().to_string()),
 					track: config.track,
 					codec: config.codec.to_string(),
@@ -1939,6 +1963,9 @@ mod read_tests {
 				rendition: MoqRendition::Audio {
 					id: "encoded".into(),
 					config: MoqAudio {
+						start: None,
+						end: None,
+						timescale: 1000,
 						label: None,
 						broadcast: None,
 						track: None,

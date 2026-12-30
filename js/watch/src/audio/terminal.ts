@@ -53,6 +53,8 @@ export class Terminal {
 	// Whether media has started on this timeline.
 	#started = false;
 	#end?: number;
+	// Where the catalog closes the rendition, which no codec epoch moves.
+	#window = Number.POSITIVE_INFINITY;
 	// The group that carried `#end`. It bounds only the terminal packets that follow it there.
 	#endGroup?: bigint;
 	#epoch?: number;
@@ -81,6 +83,11 @@ export class Terminal {
 	/** The exclusive source endpoint most recently received. */
 	get end(): number | undefined {
 		return this.#end;
+	}
+
+	/** Close the rendition at a catalog end, in microseconds. It outlives every codec epoch and `clear`. */
+	close(end: number): void {
+		this.#window = Math.min(this.#window, end);
 	}
 
 	/**
@@ -241,7 +248,7 @@ export class Terminal {
 		this.#waive();
 		const start = timestamp.asMicros() - this.delay;
 		const first = Math.max(start, this.#epoch ?? start, this.#first ?? start);
-		if (this.#end !== undefined && first >= this.#end) return false;
+		if (first >= this.#limit) return false;
 		// Only a known packet end can prove the whole packet is priming.
 		return duration === undefined || start + duration.asMicros() > first;
 	}
@@ -268,17 +275,19 @@ export class Terminal {
 			frames -= trim;
 			timestamp = timestamp + Math.round((trim * 1_000_000) / sample.sampleRate);
 		}
-		if (this.#end !== undefined) {
-			if (this.#end <= timestamp) {
-				frames = 0;
-			} else {
-				const duration = this.#end - timestamp;
-				const terminalFrames = Math.round((duration * sample.sampleRate) / 1_000_000);
-				frames = Math.min(frames, terminalFrames);
-			}
+		if (this.#limit <= timestamp) {
+			frames = 0;
+		} else if (Number.isFinite(this.#limit)) {
+			const terminalFrames = Math.round(((this.#limit - timestamp) * sample.sampleRate) / 1_000_000);
+			frames = Math.min(frames, terminalFrames);
 		}
 
 		return { timestamp, frameOffset, frames };
+	}
+
+	// Where output stops: at the source's endpoint or the catalog's, whichever is first.
+	get #limit(): number {
+		return Math.min(this.#end ?? Number.POSITIVE_INFINITY, this.#window);
 	}
 
 	// Drop a warmup the first frame turns out not to owe.

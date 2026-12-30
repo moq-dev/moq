@@ -1413,6 +1413,49 @@ describe("Decoder across a rendition's absence", () => {
 		}
 	});
 
+	// The speaker runs ahead of the clock, so a cut in audio already written must be silence at once.
+	it("runs dry into silence at a catalog end inside written audio", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			playback.restore({ end: (frameTimestamp - 40_000) / 1000 });
+			await yieldNow();
+			drain(ring);
+			await yieldNow();
+			expect(ring.ring?.silent).toBe(true);
+			expect(ring.ring?.underruns).toBe(0);
+			expect(playback.stalled()).toBe(false);
+		} finally {
+			playback.close();
+		}
+	});
+
+	// A barge-in can interrupt a turn before its first output, while the turn before it still plays.
+	it("cuts a replacement at the catalog end declared before its first output", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			drain(ring);
+
+			const loc = { container: { kind: "loc" } };
+			playback.restore(loc);
+			await waitFor(playback.track, (value) => value === "audio");
+			deferAudioOutput = true;
+			const opened = frameTimestamp + 20_000;
+			await playback.play(12);
+			playback.restore({ ...loc, end: (opened + 40_000) / 1000 });
+			await yieldNow();
+			for (const emit of pendingAudio.splice(0)) emit();
+			await yieldNow();
+			// Two of the twelve frames come before the end.
+			expect(drain(ring)).toBe((48_000 * 40) / 1000);
+		} finally {
+			playback.close();
+		}
+	});
+
 	// A replacement joining during a mute reads the end, then the next utterance retires it, both
 	// before its first output, so the takeover has no end left to keep.
 	it("drops the end a replacement's next utterance retired before its first output", async () => {

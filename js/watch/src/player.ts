@@ -29,6 +29,7 @@ import type { Timeline } from "./timeline.ts";
 import * as Video from "./video/index.ts";
 import { Skimmer } from "./video/skim.ts";
 import { holdViewer } from "./viewer.ts";
+import { Tracker } from "./window.ts";
 
 /** Where a player reads from, whichever source it was given. */
 export type PlayerInput = {
@@ -266,6 +267,8 @@ export class Player {
 	// Whether media being played reached its end and none of it is left, unlike a tail that is only paused
 	// by hiding or muting.
 	#ended = new Signal(false);
+	// Where playback is among the renditions' presentation windows.
+	#windows = new Tracker();
 	#rewind: Rewind;
 	#signals: Effect;
 
@@ -359,11 +362,13 @@ export class Player {
 		const videoSource = new Video.Source({
 			broadcast: playing,
 			target: this.#videoTarget,
+			playhead: this.#windows.playhead,
 			rate: this.#videoRate,
 		});
 		const audioSource = new Audio.Source({
 			broadcast: playing,
 			target: controls.audio.target,
+			playhead: this.#windows.playhead,
 		});
 		this.#signals.cleanup(() => {
 			videoSource.close();
@@ -372,6 +377,13 @@ export class Player {
 
 		this.text = new Text.Source({ broadcast: playing, target: controls.text.target });
 		this.#signals.cleanup(() => this.text.close());
+		this.#signals.run((effect) => {
+			const active = effect.get(effect.get(playing).out.active);
+			this.#windows.run(effect, this.sync, active?.identity ?? active?.closed, [
+				effect.get(videoSource.out.available),
+				effect.get(audioSource.out.available),
+			]);
+		});
 
 		this.#signals.run((effect) => {
 			const parked = effect.get(mode) === "dvr" && effect.get(paused);

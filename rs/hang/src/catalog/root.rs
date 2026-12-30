@@ -404,6 +404,9 @@ impl<E> Catalog<E> {
 		for config in self.audio.renditions.values() {
 			config.check()?;
 		}
+		for config in self.text.renditions.values() {
+			config.check()?;
+		}
 		for config in self.thumbnail.renditions.values() {
 			config.check()?;
 		}

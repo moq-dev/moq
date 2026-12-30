@@ -18,7 +18,7 @@ import { type Text, TextSchema } from "./text.ts";
 import { type Thumbnail, ThumbnailSchema } from "./thumbnail.ts";
 import { type Timeline, TimelineSchema } from "./timeline.ts";
 import { track } from "./track.ts";
-import { UnsupportedVersion, VERSION, VersionSchema } from "./version.ts";
+import { ENTRY_VERSION, UnsupportedVersion, VERSION, VersionSchema } from "./version.ts";
 import { FramerateSchema, type Video, VideoSchema } from "./video.ts";
 
 export { UnsupportedVersion, VERSION } from "./version.ts";
@@ -99,7 +99,7 @@ const BaseSchema = z
  * The root `version` is the oldest moq-hang draft that reads the catalog correctly, absent while
  * that is 3, and parsing throws {@link UnsupportedVersion} when it is above {@link VERSION}. Each
  * entry (rendition, data track, include) carries its own `version` the same way, and parsing skips
- * an entry whose `version` is above {@link VERSION}; {@link skipped} reports it. A publisher writes
+ * an entry whose `version` is above the section's supported version; {@link skipped} reports it. A publisher writes
  * the entry versions with {@link encode}.
  */
 export const RootSchema: z.ZodMiniType<Root> = BaseSchema;
@@ -278,20 +278,29 @@ export function skipped(root: Root): Skipped | undefined {
  * The oldest moq-hang draft that reads an entry correctly given its ID, or undefined while that is
  * 3. Only a field an older reader would misread raises it; one it would merely ignore does not.
  */
-function entryVersion(id: string, entry: { track?: string }): number | undefined {
+function entryVersion(id: string, entry: { track?: string; start?: number; end?: number }): number | undefined {
+	if (entry.start !== undefined || entry.end !== undefined) return ENTRY_VERSION;
 	// moq-hang-04: a reader that ignores `track` subscribes to the ID, a different track.
-	if (track(entry, id) !== id) return 4;
-	return undefined;
+	return trackEntryVersion(id, entry);
+}
+
+function trackEntryVersion(id: string, entry: { track?: string }): number | undefined {
+	return track(entry, id) !== id ? 4 : undefined;
 }
 
 /** Rewrite a map's entries with their computed `version` first, dropping any they carried. */
 function versioned<T extends object>(
 	entries: Record<string, T>,
 	version: (id: string, entry: T) => number | undefined,
+	media = false,
 ): Record<string, T> {
 	return Object.fromEntries(
 		Object.entries(entries).map(([id, entry]) => {
 			const { version: _, ...rest } = entry as T & { version?: unknown };
+			if (media) {
+				const timescale = (rest as { timescale?: unknown }).timescale;
+				if (timescale === undefined || timescale === 1000) delete (rest as Record<string, unknown>).timescale;
+			}
 			const computed = version(id, entry);
 			return [id, computed === undefined ? rest : { version: computed, ...rest }];
 		}),
@@ -428,7 +437,7 @@ export function encode(root: Root): Root {
 	delete value.version;
 	if (value.sync && value.sync.clock === undefined && value.sync.interval === undefined) delete value.sync;
 	if (value.video) {
-		const renditions = versioned(unwrapped(value.video.renditions), entryVersion);
+		const renditions = versioned(unwrapped(value.video.renditions), entryVersion, true);
 		for (const config of Object.values(renditions)) {
 			FramerateSchema.parse(config.framerate);
 			if (config.framerate === 0) delete config.framerate;
@@ -436,21 +445,21 @@ export function encode(root: Root): Root {
 		value.video = { ...value.video, renditions };
 	}
 	if (value.audio)
-		value.audio = { ...value.audio, renditions: versioned(unwrapped(value.audio.renditions), entryVersion) };
+		value.audio = { ...value.audio, renditions: versioned(unwrapped(value.audio.renditions), entryVersion, true) };
 	if (value.text)
-		value.text = { ...value.text, renditions: versioned(unwrapped(value.text.renditions), entryVersion) };
+		value.text = { ...value.text, renditions: versioned(unwrapped(value.text.renditions), entryVersion, true) };
 	if (value.thumbnail) {
 		const renditions = versioned(value.thumbnail.renditions, (id, entry) => {
 			// A hand-built u53 can be zero or wider than a pixel dimension.
 			countSchema.parse(entry.width);
 			countSchema.parse(entry.height);
-			return entryVersion(id, entry);
+			return trackEntryVersion(id, entry);
 		});
 		if (Object.keys(renditions).length) value.thumbnail = { ...value.thumbnail, renditions };
 		else delete value.thumbnail;
 	}
-	if (value.json) value.json = { ...value.json, tracks: versioned(value.json.tracks, entryVersion) };
-	if (value.binary) value.binary = { ...value.binary, tracks: versioned(value.binary.tracks, entryVersion) };
+	if (value.json) value.json = { ...value.json, tracks: versioned(value.json.tracks, trackEntryVersion) };
+	if (value.binary) value.binary = { ...value.binary, tracks: versioned(value.binary.tracks, trackEntryVersion) };
 	if (value.include) value.include = versioned(value.include, () => undefined);
 	// Check what the reader sees after recomputing versions. Returning the parsed copy
 	// would wrap unknown kinds again and strip extension fields.

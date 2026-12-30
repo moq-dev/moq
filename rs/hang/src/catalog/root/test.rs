@@ -471,6 +471,16 @@ fn fields_out_of_range_are_refused() {
 	audio(4, 48_000).check_renditions().unwrap();
 	edited(|_| ()).check_renditions().unwrap();
 	let infinite: Expected = |err| matches!(err, Error::NotFinite("framerate"));
+	let text = |start, end, timescale| {
+		let mut config = crate::catalog::TextConfig::new(crate::catalog::TextFormat::Utf8);
+		(config.start, config.end, config.timescale) = (start, end, timescale);
+		let mut catalog: Catalog = Catalog::default();
+		catalog.text.renditions.insert("text".to_string(), config);
+		catalog
+	};
+	text(Some(1), Some(2), 1_000).check_renditions().unwrap();
+	assert!(text(Some(2), Some(1), 1_000).check_renditions().is_err());
+	assert!(text(None, None, 0).check_renditions().is_err());
 	let cases: [(Catalog, Expected); 6] = [
 		(audio(6, 48_000), |err| {
 			matches!(err, Error::InvalidAmbisonicChannels(6))
@@ -677,6 +687,52 @@ fn the_version_is_written_only_when_needed() {
 	);
 }
 
+#[test]
+fn rendition_windows_validate_round_trip_and_rank_at_a_playhead() {
+	let mut catalog = Catalog::<()>::default();
+	let mut old = h264();
+	old.end = Some(1_000);
+	let mut next = h264();
+	next.start = Some(48_000);
+	next.timescale = 48_000;
+	catalog.video.renditions.insert("old".into(), old.clone());
+	catalog.video.renditions.insert("next".into(), next.clone());
+
+	let json = catalog.to_json().unwrap();
+	assert!(json.contains(r#""old":{"version":5,"#), "{json}");
+	assert!(json.contains(r#""next":{"version":5,"#), "{json}");
+	assert!(!json.contains(r#""timescale":1000"#));
+	assert!(json.contains(r#""timescale":48000"#));
+	assert_eq!(Catalog::<()>::from_str(&json).unwrap(), catalog);
+
+	let at_end = moq_net::Timestamp::from_scale(1_000, 1_000).unwrap();
+	assert_eq!(
+		catalog
+			.video
+			.ranked_at(at_end)
+			.map(|(name, _)| name.as_str())
+			.collect::<Vec<_>>(),
+		vec!["next"]
+	);
+	let before_end = moq_net::Timestamp::from_scale(999, 1_000).unwrap();
+	assert_eq!(
+		catalog
+			.video
+			.ranked_at(before_end)
+			.map(|(name, _)| name.as_str())
+			.collect::<Vec<_>>(),
+		vec!["old"]
+	);
+
+	for json in [
+		r#"{"video":{"renditions":{"bad":{"codec":"avc1.64001f","timescale":0}}}}"#,
+		r#"{"video":{"renditions":{"bad":{"codec":"avc1.64001f","timescale":null}}}}"#,
+		r#"{"video":{"renditions":{"bad":{"codec":"avc1.64001f","start":2,"end":1}}}}"#,
+	] {
+		assert!(Catalog::<()>::from_str(json).is_err(), "{json}");
+	}
+}
+
 /// An entry a newer draft defines is skipped and reported, even one this reader would call
 /// malformed, while the rest of the catalog plays.
 #[test]
@@ -684,13 +740,14 @@ fn a_newer_entry_is_skipped() {
 	let json = r#"{
 		"video": {"renditions": {
 			"compat": {"codec": "avc1.64001f"},
-			"next": {"version": 5, "codec": 42}
+			"next": {"version": 6, "codec": 42}
 		}},
 		"audio": {"renditions": {"next": {"version": 6}}},
-		"text": {"renditions": {"next": {"version": 5}}},
-		"json": {"tracks": {"next": {"version": 5}}},
-		"binary": {"tracks": {"next": {"version": 5, "mode": []}}},
-		"include": {"next": {"version": 5, "broadcast": 7}}
+		"text": {"renditions": {"next": {"version": 6}}},
+		"thumbnail": {"renditions": {"old": {"version": 5, "mime": "image/jpeg", "width": 1, "height": 1}, "next": {"version": 6}}},
+		"json": {"tracks": {"next": {"version": 6}}},
+		"binary": {"tracks": {"next": {"version": 6, "mode": []}}},
+		"include": {"next": {"version": 6, "broadcast": 7}}
 	}"#;
 
 	let check = |catalog: Catalog| {
@@ -699,12 +756,16 @@ fn a_newer_entry_is_skipped() {
 		assert!(catalog.json.is_empty() && catalog.binary.is_empty());
 
 		let next = |version| BTreeMap::from([("next".to_string(), version)]);
-		assert_eq!(catalog.skipped.video, next(5));
+		assert_eq!(catalog.skipped.video, next(6));
 		assert_eq!(catalog.skipped.audio, next(6));
-		assert_eq!(catalog.skipped.text, next(5));
-		assert_eq!(catalog.skipped.json, next(5));
-		assert_eq!(catalog.skipped.binary, next(5));
-		assert_eq!(catalog.skipped.include, next(5));
+		assert_eq!(catalog.skipped.text, next(6));
+		assert_eq!(
+			catalog.skipped.thumbnail,
+			BTreeMap::from([("old".to_string(), 5), ("next".to_string(), 6)])
+		);
+		assert_eq!(catalog.skipped.json, next(6));
+		assert_eq!(catalog.skipped.binary, next(6));
+		assert_eq!(catalog.skipped.include, next(6));
 		assert_eq!(catalog.skipped.version(), Some(6));
 
 		// Never written, so a republish lists only what this reader read.

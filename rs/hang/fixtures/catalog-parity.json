@@ -7,12 +7,12 @@
 					"full": { "mime": "image/png", "width": 1920, "height": 1080 },
 					"small": { "mime": "image/jpeg", "width": 160, "height": 90 },
 					"other": { "mime": "image/example", "width": 1, "height": 1 },
-					"next": { "version": 5 }
+					"next": { "version": 6 }
 				}
 			}
 		},
 		"thumbnail": ["full", "other", "small"],
-		"skipped": { "thumbnail": { "next": 5 } }
+		"skipped": { "thumbnail": { "next": 6 } }
 	},
 	{
 		"name": "thumbnail without a MIME type",
@@ -5952,7 +5952,7 @@
 						"codec": "avc1.64001f"
 					},
 					"next": {
-						"version": 5,
+						"version": 6,
 						"codec": 42
 					}
 				}
@@ -5967,28 +5967,28 @@
 			"text": {
 				"renditions": {
 					"next": {
-						"version": 5
+						"version": 6
 					}
 				}
 			},
 			"json": {
 				"tracks": {
 					"next": {
-						"version": 5
+						"version": 6
 					}
 				}
 			},
 			"binary": {
 				"tracks": {
 					"next": {
-						"version": 5,
+						"version": 6,
 						"mode": []
 					}
 				}
 			},
 			"include": {
 				"next": {
-					"version": 5,
+					"version": 6,
 					"broadcast": 7
 				}
 			}
@@ -5996,22 +5996,22 @@
 		"video": ["compat"],
 		"skipped": {
 			"video": {
-				"next": 5
+				"next": 6
 			},
 			"audio": {
 				"next": 6
 			},
 			"text": {
-				"next": 5
+				"next": 6
 			},
 			"json": {
-				"next": 5
+				"next": 6
 			},
 			"binary": {
-				"next": 5
+				"next": 6
 			},
 			"include": {
-				"next": 5
+				"next": 6
 			}
 		}
 	},

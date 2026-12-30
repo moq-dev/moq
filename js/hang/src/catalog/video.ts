@@ -6,6 +6,8 @@ import { type Hex, hexSchema } from "./hex.ts";
 import { type U8, type U53, u8Schema, u53Schema } from "./integers.ts";
 import { type RelativeBroadcast, RelativeBroadcastSchema } from "./path.ts";
 import { codecNumber, countSchema, renditions } from "./section.ts";
+import { ENTRY_VERSION } from "./version.ts";
+import { contains, type WindowTimestamp } from "./window.ts";
 
 // av01.<profile>.<level><tier>.<bitDepth>, optionally followed by every one of .<monochrome>
 // .<chromaSubsampling><chromaSamplePosition>.<colorPrimaries>.<transfer>.<matrix>.<fullRange>.
@@ -225,59 +227,69 @@ export type Projection =
 export const FramerateSchema = z.optional(z.number().check(z.gte(0)));
 
 /** Schema for a single video rendition's decoder config. Mirrors WebCodecs VideoDecoderConfig. */
-export const VideoConfigSchema: z.ZodMiniType<VideoConfig> = z.object({
-	broadcast: z.optional(RelativeBroadcastSchema),
-	track: z.optional(z.string()),
+export const VideoConfigSchema: z.ZodMiniType<VideoConfig> = z
+	.object({
+		broadcast: z.optional(RelativeBroadcastSchema),
+		track: z.optional(z.string()),
+		start: z.optional(u53Schema),
+		end: z.optional(u53Schema),
+		timescale: z.optional(countSchema),
 
-	label: z.optional(z.string()),
+		label: z.optional(z.string()),
 
-	codec: z.string().check(z.refine(codecValid, "malformed codec string")),
+		codec: z.string().check(z.refine(codecValid, "malformed codec string")),
 
-	container: ContainerSchema,
+		container: ContainerSchema,
 
-	description: z.optional(hexSchema),
+		description: z.optional(hexSchema),
 
-	codedWidth: z.optional(countSchema),
-	codedHeight: z.optional(countSchema),
+		codedWidth: z.optional(countSchema),
+		codedHeight: z.optional(countSchema),
 
-	displayAspectWidth: z.optional(countSchema),
-	displayAspectHeight: z.optional(countSchema),
+		displayAspectWidth: z.optional(countSchema),
+		displayAspectHeight: z.optional(countSchema),
 
-	color: z.optional(ColorSchema),
+		color: z.optional(ColorSchema),
 
-	projection: z.optional(ProjectionSchema),
+		projection: z.optional(ProjectionSchema),
 
-	stereo: z.optional(z.string()),
+		stereo: z.optional(z.string()),
 
-	interlaced: z.optional(z.boolean()),
+		interlaced: z.optional(z.boolean()),
 
-	framerate: FramerateSchema,
+		framerate: FramerateSchema,
 
-	reorder: z.optional(u8Schema),
+		reorder: z.optional(u8Schema),
 
-	// TODO: Support up to Number.MAX_SAFE_INTEGER
-	bitrate: z.optional(u53Schema),
+		// TODO: Support up to Number.MAX_SAFE_INTEGER
+		bitrate: z.optional(u53Schema),
 
-	enabled: z.optional(z.boolean()),
+		enabled: z.optional(z.boolean()),
 
-	preference: z.optional(z.int32()),
+		preference: z.optional(z.int32()),
 
-	optimizeForLatency: z.optional(z.boolean()),
+		optimizeForLatency: z.optional(z.boolean()),
 
-	jitter: z.optional(
-		z.pipe(
-			u53Schema,
-			z.transform((value) => (value === 0 ? undefined : value)),
+		jitter: z.optional(
+			z.pipe(
+				u53Schema,
+				z.transform((value) => (value === 0 ? undefined : value)),
+			),
 		),
-	),
 
-	delay: z.optional(
-		z.pipe(
-			u53Schema,
-			z.transform((value) => (value === 0 ? undefined : value)),
+		delay: z.optional(
+			z.pipe(
+				u53Schema,
+				z.transform((value) => (value === 0 ? undefined : value)),
+			),
 		),
-	),
-} satisfies Shape<VideoConfig>);
+	} satisfies Shape<VideoConfig>)
+	.check(
+		z.refine(
+			(c) => c.end === undefined || c.start === undefined || c.end >= c.start,
+			"rendition end precedes start",
+		),
+	);
 
 /**
  * The size in pixels to render the video at.
@@ -296,7 +308,7 @@ export const DisplaySchema = z.object({
  * Renditions mirror WebCodecs VideoDecoderConfig (https://w3c.github.io/webcodecs/#video-decoder-config).
  */
 export const VideoSchema: z.ZodMiniType<Video> = z.object({
-	renditions: renditions(VideoConfigSchema),
+	renditions: renditions(VideoConfigSchema, "rendition", ENTRY_VERSION),
 
 	display: z.optional(DisplaySchema),
 
@@ -349,6 +361,12 @@ export type VideoConfig = {
 	 * catalog). Absent means the ID is the track name. Resolve it with `track`.
 	 */
 	track?: string | undefined;
+	/** Inclusive presentation start in `timescale` units. */
+	start?: U53 | undefined;
+	/** Exclusive presentation end in `timescale` units. */
+	end?: U53 | undefined;
+	/** Presentation units per second, defaulting to 1000 (milliseconds). */
+	timescale?: U53 | undefined;
 	/** Human-readable rendition name for track pickers. */
 	label?: string | undefined;
 	/** The WebCodecs codec string, as the [codec registry](https://w3c.github.io/webcodecs/codec_registry.html) defines it. */
@@ -471,6 +489,11 @@ export function orientation(section: Video, config: VideoConfig): "landscape" | 
 /** Rank video best first: enabled, then highest preference, largest picture, highest bitrate, and name. */
 export function ranked(renditions: Record<string, VideoConfig>): [string, VideoConfig][] {
 	return Object.entries(renditions).sort(compareRanked);
+}
+
+/** Rank only renditions whose presentation window covers `playhead`. */
+export function rankedAt(renditions: Record<string, VideoConfig>, playhead: WindowTimestamp): [string, VideoConfig][] {
+	return ranked(renditions).filter(([, config]) => contains(config, playhead));
 }
 
 /**

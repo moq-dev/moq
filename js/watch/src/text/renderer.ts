@@ -32,6 +32,12 @@ const MAX_CUE = Duration.millis(30_000);
  */
 export const MAX_RETAINED = 1024;
 
+// A playhead before every cue, which shows none.
+const NEVER = -1;
+
+// A CEA-608 screen showing nothing.
+const BLANK: Cea608.Caption = { rows: [] };
+
 // How far a VTT payload's own timing may sit from its frame timestamp before we call it a bug.
 // Generous: this is catching a wrong clock, not measuring drift.
 const SKEW_TOLERANCE = Duration.millis(1_000);
@@ -467,8 +473,10 @@ export class Renderer {
 				adoptCaptionStyles?.();
 				const now = this.sync.now();
 				if (now !== undefined) {
-					if (renderer) renderer.currentTime = now.asSecs();
-					transcript?.render(now.asSecs());
+					// Cues keep their own times, so one crossing the window's bound shows only inside it.
+					if (renderer) renderer.currentTime = this.#shows(now) ? now.asSecs() : NEVER;
+					if (this.#ended(now)) transcript?.clear();
+					else transcript?.render(now.asSecs());
 
 					if (pruneCues(store, now.asSecs() - PRUNE_BEHIND.asSecs())) commit();
 				}
@@ -514,10 +522,13 @@ export class Renderer {
 								}
 								let changed = false;
 								for (const sample of samples) {
+									if (this.#ended(sample.timestamp)) continue;
 									if (!transcript) {
 										if (await this.#ingest(config.format, sample, store)) changed = true;
 										continue;
 									}
+									// Words spoken before the window opens are not its own.
+									if (!this.#shows(sample.timestamp)) continue;
 									try {
 										transcript.ingest(
 											group.start,
@@ -564,7 +575,7 @@ export class Renderer {
 		const tick = () => {
 			const at = this.sync.now();
 			if (at !== undefined) {
-				const caption = feed.timeline.at(at.asSecs());
+				const caption = this.#shows(at) ? feed.timeline.at(at.asSecs()) : BLANK;
 				if (caption !== shown) Grid.fill(grid, caption);
 				shown = caption;
 			}
@@ -600,12 +611,25 @@ export class Renderer {
 					} else {
 						feed.end(this.sync.now()?.asSecs() ?? 0);
 						// Even while the clock is unanchored (paused or reset), when `tick` paints nothing.
-						shown = { rows: [] };
+						shown = BLANK;
 						Grid.fill(grid, shown);
 					}
 				}
 			}
 		});
+	}
+
+	// Whether the selected rendition's presentation window covers `at`. Its end can tighten at any time.
+	#shows(at: Duration): boolean {
+		const config = this.source.out.config.peek();
+		return !config || Catalog.contains(config, { value: at.asMicros(), timescale: 1_000_000 });
+	}
+
+	// Whether the selected rendition's presentation window closed by `at`.
+	#ended(at: Duration): boolean {
+		const config = this.source.out.config.peek();
+		const end = Catalog.micros(config?.end, config?.timescale);
+		return end !== undefined && at.asMicros() >= end;
 	}
 
 	// Parse one cue payload into the cue/region store, returning whether the store changed. The

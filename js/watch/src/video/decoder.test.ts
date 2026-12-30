@@ -1345,6 +1345,61 @@ describe("Decoder failure recovery", () => {
 		}
 	});
 
+	it("tightens an end over queued and parked pictures without losing a reference", async () => {
+		const clock = manualAt(1000);
+		const feeds = new Feeds();
+		const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds, initial: Duration.millis(400) });
+		try {
+			// Four parked pictures leave the rest queued, the last two B-frames behind their reference.
+			for (const [i, at] of [0, 40, 80, 120, 240, 160, 200].entries())
+				feeds.push(0, sample(1n, at * 1000, i === 0));
+			await yieldNow();
+			expect(playback.submitted).toEqual([0, 40_000, 80_000, 120_000]);
+			const tighten = (end: number) =>
+				playback.catalog.update((root) => ({
+					video: { renditions: { video: config({ ...root.video?.renditions.video, end }) } },
+				}));
+			tighten(220);
+			const shown: number[] = [];
+			const watch = async (ticks: number) => {
+				for (let i = 0; i < ticks; i++) {
+					await clock.advance(10);
+					const at = playback.decoder.out.timestamp.peek()?.asMillis();
+					if (at !== undefined && shown.at(-1) !== at) shown.push(at);
+				}
+			};
+			// The first picture's exit makes room for the reference, past the end but still decoded.
+			await watch(21);
+			expect(playback.submitted).toContain(240_000);
+			// A second cut lands on pictures already waiting for the clock.
+			tighten(100);
+			await watch(60);
+			expect(shown).toEqual([0, 40, 80]);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("ends at a declared end, not at a picture read past it", async () => {
+		const clock = manualAt(1000);
+		const feeds = new Feeds();
+		const playback = await guardedPlayback("legacy", [], [], false, 0, {
+			feeds,
+			initial: Duration.millis(1000),
+			fields: { end: Catalog.u53(100) },
+		});
+		try {
+			for (const [i, at] of [0, 40, 80, 900].entries()) feeds.push(0, sample(1n, at * 1000, i === 0));
+			await yieldNow();
+			// The clock is a second behind the newest picture, so the end is due 200 ms in.
+			for (let i = 0; i < 30; i++) await clock.advance(10);
+			expect(playback.decoder.out.timestamp.peek()?.asMillis()).toBe(80);
+			expect(playback.decoder.out.ended.peek()).toBe(true);
+		} finally {
+			playback.close();
+		}
+	});
+
 	it("falls back to another rendition when the restart fails too", async () => {
 		using _clock = manualAt(1000);
 		const { playback, feeds, errors, close } = await playing({ backup: true });

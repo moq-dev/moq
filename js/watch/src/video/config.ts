@@ -1,10 +1,13 @@
-import type * as Catalog from "@moq/hang/catalog";
+import * as Catalog from "@moq/hang/catalog";
+import { DEFAULT_TIMESCALE } from "@moq/hang/catalog";
 
 /** The catalog fields that determine the demuxer and WebCodecs decoder instance. */
 export type DecoderConfig = Pick<
 	Catalog.VideoConfig,
 	"codec" | "container" | "description" | "displayAspectWidth" | "displayAspectHeight"
 > & {
+	start?: Catalog.VideoConfig["start"];
+	timescale?: Catalog.VideoConfig["timescale"];
 	optimizeForLatency: boolean;
 	interlaced: boolean;
 };
@@ -29,6 +32,12 @@ export function playbackIdentity(config: Catalog.VideoConfig): PlaybackIdentity 
 			displayAspectHeight: config.displayAspectHeight,
 			optimizeForLatency: config.optimizeForLatency ?? true,
 			interlaced: config.interlaced ?? false,
+			...(config.start === undefined
+				? {}
+				: {
+						start: config.start,
+						timescale: config.timescale ?? Catalog.u53(DEFAULT_TIMESCALE),
+					}),
 		},
 	};
 }

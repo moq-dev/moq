@@ -23,6 +23,7 @@ use crate::playback::{Half, Join, Kind, Playback, Running, Switch, Track};
 use crate::select::{Bandwidth, Candidate as VideoCandidate, arrange, turned_away};
 use crate::timeline::Playhead;
 use crate::video::{Decoder, Video, VideoQueue};
+use crate::window::{self, Windowed};
 
 /// How much longer than the speaker holds to wait for it to drain. A device that
 /// never opens reports its queue as full forever, and a truncated tail beats
@@ -220,6 +221,8 @@ impl<O: Output> Media<O> {
 		// reaches back by the playout delay, or further with lookahead, which that rendition
 		// already played.
 		let mut resume: Option<(Track, Duration)> = None;
+		// How far each half played the windows that closed, which can run ahead of the clock.
+		let (mut video_reached, mut audio_reached) = (None, None);
 		let mut controls = self.inputs.read().controls;
 		video.set_enabled(controls.video());
 		audio.set_enabled(controls.audio());
@@ -323,14 +326,16 @@ impl<O: Output> Media<O> {
 							Kind::Video => video.is_current(task),
 							Kind::Audio => audio.is_current(task),
 						};
-						let (finished, tail, error) = match result {
-							Ok((finished, tail)) => (finished, tail, None),
-							Err(err) if current => (false, None, Some(err)),
+						// Whether it reached its window's end, once it finished rather than being stopped.
+						let (window, tail, error) = match result {
+							Ok((window, tail)) => (window, tail, None),
+							Err(err) if current => (None, None, Some(err)),
 							Err(err) => {
 								tracing::debug!(err = format!("{err:#}"), "replaced rendition failed");
-								(false, None, None)
+								(None, None, None)
 							}
 						};
+						let finished = window.is_some();
 						if current {
 							if kind == Kind::Audio {
 								// The old arrivals stop anchoring the reference even if
@@ -348,6 +353,14 @@ impl<O: Output> Media<O> {
 								tails.spawn(drain(tail));
 							}
 						}
+						// A windowed rendition leaves the snapshot's others to play: its siblings when it
+						// finished early, else the next window.
+						let ends = finished
+							.then(|| match kind {
+								Kind::Video => video.running().filter(|_| current)?.data.control.end(),
+								Kind::Audio => audio.running().filter(|_| current)?.data.control.end(),
+							})
+							.flatten();
 						match kind {
 							Kind::Video => video_outcome.ended(&mut playback, &mut video, task, finished, error, |data| {
 								("video", &data.demand.name)
@@ -355,6 +368,23 @@ impl<O: Output> Media<O> {
 							Kind::Audio => audio_outcome.ended(&mut playback, &mut audio, task, finished, error, |data| {
 								("audio", &data.demand.name)
 							}),
+						}
+						if ends.is_some() {
+							let closed = ends.filter(|_| window == Some(true));
+							match kind {
+								Kind::Video => {
+									video_reached = video_reached.max(closed);
+									if !video.busy() {
+										video.repick();
+									}
+								}
+								Kind::Audio => {
+									audio_reached = audio_reached.max(closed);
+									if !audio.busy() {
+										audio.repick();
+									}
+								}
+							}
 						}
 					}
 					() = kio::wait(|waiter| tails.poll_next(waiter)), if !tails.is_empty() => {
@@ -379,6 +409,14 @@ impl<O: Output> Media<O> {
 							Some(ready) => {
 								spawned += 1;
 								let task = spawned;
+								let control = crate::video::Control::new(ready.end);
+								// The end may have tightened while it opened.
+								control.set_end(
+									playback
+										.latest()
+										.and_then(|snapshot| snapshot.video.renditions.get(&ready.name))
+										.and_then(Windowed::closes),
+								);
 								let decoder_name = ready.decoder.name().to_string();
 								tracing::info!(track = ready.name, decoder = decoder_name, "playing video rendition");
 								let demand = Demand { name: ready.name, delay: kio::Producer::new(None) };
@@ -392,6 +430,8 @@ impl<O: Output> Media<O> {
 									min_delay: self.config.min_delay(),
 									max_held: crate::buffer::MAX_HELD,
 									delay: stopped.clone(),
+									start: ready.start,
+									control: control.clone(),
 								};
 								demand.hold(&self.config, ready.delay);
 								// A snapshot that arrived while it opened kept the opening but may have raised its delay.
@@ -406,15 +446,15 @@ impl<O: Output> Media<O> {
 									// for that task to let go of the video clock.
 									let clock = tokio::select! {
 										clock = Lease::acquire(&clock) => clock,
-										() = stopped.closed() => return (Kind::Video, task, Ok((false, None))),
+										() = stopped.closed() => return (Kind::Video, task, Ok((None, None))),
 									};
 									let result = until_stopped(play, stopped).await;
 									// Its hold on the video clock went with `resume`.
 									drop(clock);
-									(Kind::Video, task, result.map(|(finished, _)| (finished, None)))
+									(Kind::Video, task, result.map(|closed| (closed, None)))
 								});
 								// Stops the rendition it replaces, which played until now.
-								let showing = Showing { demand, decoder: decoder_name, shape: ready.shape };
+								let showing = Showing { demand, decoder: decoder_name, shape: ready.shape, control };
 								playback.started(&mut video, Running { task, track: ready.reference, data: showing });
 								video_outcome = Outcome { outranked, ..Default::default() };
 								steered = None;
@@ -517,22 +557,38 @@ impl<O: Output> Media<O> {
 									video: self.video.clone(),
 									output: self.output.clone(),
 									stretch: self.config.stretch,
+									start: ready.start,
 									resume: resume
 										.take()
 										.filter(|(track, _)| track.same_broadcast(&ready.reference))
-										.map(|(_, at)| at),
+										.map(|(track, at)| {
+											// An end tightened since cut what that rendition had already written.
+											let end = playback.latest().and_then(|snapshot| {
+												let mut renditions = snapshot.audio.renditions.iter();
+												renditions
+													.find(|(name, config)| Track::of(&source, *config, name) == track)
+													.and_then(|(_, config)| config.closes())
+											});
+											end.map_or(at, |end| at.min(end))
+										}),
 								};
 								demand.hold(&self.config, ready.delay);
 								// A snapshot that arrived while it opened kept the opening but may have raised its delay.
 								demand.hold(&self.config, playback.latest().and_then(|snapshot| snapshot.audio.renditions.get(&demand.name)).and_then(|config| config.delay));
 								let playing = player.open(ready.consumer)?;
 								let control = playing.control();
+								control.set_end(
+									playback
+										.latest()
+										.and_then(|snapshot| snapshot.audio.renditions.get(&demand.name))
+										.and_then(Windowed::closes),
+								);
 								// The tail carries its own track, which the half may no longer hold
 								// as running by the time it is collected.
 								let track = ready.reference.clone();
 								tasks.spawn(async move {
 									let result = until_stopped(playing.run(), stopped).await;
-									(Kind::Audio, task, result.map(|(finished, tail)| (finished, tail.map(|tail| (tail, track)))))
+									(Kind::Audio, task, result.map(|tail| (tail.as_ref().map(|tail| tail.closed), tail.map(|tail| (tail, track)))))
 								});
 								let listening = Listening { demand, decoder: decoder_name, control };
 								playback.started(&mut audio, Running { task, track: ready.reference, data: listening });
@@ -629,10 +685,22 @@ impl<O: Output> Media<O> {
 								}) {
 									playback.stop(&mut video);
 								}
+								if let Some(running) = video.running()
+									&& let Some(config) = snapshot.video.renditions.get(&running.data.demand.name)
+								{
+									running.data.control.set_end(config.closes());
+									self.video.lock().wake();
+									self.output.send(Event::Wake);
+								}
 								if audio.running().is_some_and(|running| {
 									snapshot.audio.renditions.get(&running.data.demand.name).is_some_and(|config| !config.enabled)
 								}) {
 									playback.stop(&mut audio);
+								}
+								if let Some(running) = audio.running()
+									&& let Some(config) = snapshot.audio.renditions.get(&running.data.demand.name)
+								{
+									running.data.control.set_end(config.closes());
 								}
 								// An opening that would try a disabled rendition is picked again, even
 								// while the half waits for a stopped rendition to end.
@@ -767,7 +835,7 @@ impl<O: Output> Media<O> {
 					let arranged = match claiming_video {
 						true => arrange(
 							&snapshot.video,
-							available(&snapshot.video, &source, &playback),
+							available(&snapshot.video, &source, &playback, self.position(), video_reached),
 							self.inputs.read().viewport,
 							false,
 							None,
@@ -786,7 +854,7 @@ impl<O: Output> Media<O> {
 				let previous = budget;
 				budget = bandwidth.budget(audio_rate);
 				if budget != previous && video.enabled() {
-					let available = available(&snapshot.video, &source, &playback);
+					let available = available(&snapshot.video, &source, &playback, self.position(), video_reached);
 					let running = video.running().map(|running| running.track.clone());
 					let best = arrange(
 						&snapshot.video,
@@ -864,7 +932,7 @@ impl<O: Output> Media<O> {
 					video.give_up();
 				} else {
 					playback.read(&mut video, turning || upgrading);
-					let available = available(&snapshot.video, &source, &playback);
+					let available = available(&snapshot.video, &source, &playback, self.position(), video_reached);
 					let playing = video.running().map(|running| &running.track);
 					let mut candidates = arrange(&snapshot.video, available, orientation, turning, budget, playing);
 					if playing.is_none() {
@@ -908,6 +976,7 @@ impl<O: Output> Media<O> {
 					// A finished track has only its newest group left, which already played.
 					.filter(|(_, _, reference)| playback.available(reference))
 					.collect();
+				window::select(&mut candidates, self.position(), audio_reached);
 				if audio.running().is_none() {
 					audio_outcome.restrict(&mut candidates);
 				}
@@ -937,17 +1006,25 @@ impl<O: Output> Media<O> {
 		}
 	}
 
+	/// Where the clock both halves share is, which keeps counting through the silence between turns.
+	fn position(&self) -> Option<Duration> {
+		self.presentation.consume().position(kio::clock::now())
+	}
+
 	/// Open the first of `arranged` that resolves, subscribes, decodes, and answers.
 	async fn open_video(
 		&self,
 		source: &moq_mux::Source,
 		video: hang::catalog::Video,
-		arranged: Vec<VideoCandidate>,
+		mut arranged: Vec<VideoCandidate>,
 		previous: Option<(Track, kio::Lock<Target>)>,
 		join: Join,
 	) -> Opened<VideoReady<O::Decoder>> {
 		let video = &video;
 		let previous = previous.as_ref();
+		if self.position().is_none() {
+			window::join(source, &mut arranged).await;
+		}
 		open_first(
 			source,
 			"video",
@@ -1020,6 +1097,8 @@ impl<O: Output> Media<O> {
 					name,
 					reference,
 					delay: config.delay,
+					start: config.start.map(|_| config.opens()),
+					end: config.closes(),
 					first,
 					track,
 					decoder,
@@ -1033,9 +1112,12 @@ impl<O: Output> Media<O> {
 	async fn open_audio(
 		&self,
 		source: &moq_mux::Source,
-		candidates: Vec<AudioCandidate>,
+		mut candidates: Vec<AudioCandidate>,
 		join: Join,
 	) -> Opened<AudioReady> {
+		if self.position().is_none() {
+			window::join(source, &mut candidates).await;
+		}
 		open_first(
 			source,
 			"audio",
@@ -1084,6 +1166,7 @@ impl<O: Output> Media<O> {
 					name,
 					reference,
 					delay: config.delay,
+					start: config.start.map(|_| config.opens()),
 					consumer,
 				})
 			},
@@ -1463,6 +1546,8 @@ struct VideoReady<D> {
 	reference: Track,
 	/// The catalog `delay` it asks for.
 	delay: Option<Duration>,
+	start: Option<Duration>,
+	end: Option<Duration>,
 	/// What the track answered with, which the rendition plays first.
 	first: moq_mux::container::Read,
 	track: moq_mux::container::Consumer<catalog::hang::Wire>,
@@ -1475,6 +1560,7 @@ struct AudioReady {
 	reference: Track,
 	/// The catalog `delay` it asks for.
 	delay: Option<Duration>,
+	start: Option<Duration>,
 	consumer: moq_audio::decode::Consumer,
 }
 
@@ -1487,16 +1573,16 @@ fn unplayable(idle: bool, rejected: &[String]) -> anyhow::Result<()> {
 	Ok(())
 }
 
-/// Drive `play` until it ends or `stopped` fires, reporting whether it ended on its
-/// own. Decided by whichever branch won, not by who holds the stop handle: a
+/// Drive `play` until it ends or `stopped` fires, returning what it left if it ended on
+/// its own. Decided by whichever branch won, not by who holds the stop handle: a
 /// rendition can be disabled after its track ended but before the end is joined.
 async fn until_stopped<T>(
 	play: impl Future<Output = anyhow::Result<T>>,
 	stopped: kio::Consumer<Option<Duration>>,
-) -> anyhow::Result<(bool, Option<T>)> {
+) -> anyhow::Result<Option<T>> {
 	tokio::select! {
-		result = play => result.map(|left| (true, Some(left))),
-		() = stopped.closed() => Ok((false, None)),
+		result = play => result.map(Some),
+		() = stopped.closed() => Ok(None),
 	}
 }
 
@@ -1541,16 +1627,26 @@ struct Showing {
 	/// The backend decoding it.
 	decoder: String,
 	shape: Option<Orientation>,
+	control: crate::video::Control,
 }
 
 /// The enabled video renditions in rank order, with their tracks. A finished track has only
-/// its newest group left, which already played.
-fn available(video: &hang::catalog::Video, source: &moq_mux::Source, playback: &Playback) -> Vec<VideoCandidate> {
-	video
+/// its newest group left, which already played. Only those of the window playing at `position`
+/// count, past what `reached` already closed.
+fn available(
+	video: &hang::catalog::Video,
+	source: &moq_mux::Source,
+	playback: &Playback,
+	position: Option<Duration>,
+	reached: Option<Duration>,
+) -> Vec<VideoCandidate> {
+	let mut candidates = video
 		.enabled()
 		.map(|(name, config)| (name.clone(), config.clone(), Track::of(source, config, name)))
 		.filter(|(_, _, reference)| playback.available(reference))
-		.collect()
+		.collect();
+	window::select(&mut candidates, position, reached);
+	candidates
 }
 
 /// Claim the bitrate of the rendition playing or, while picking, the best available candidate.
@@ -1656,6 +1752,8 @@ struct AudioPlayback<O: Output> {
 	stretch: Duration,
 	/// The rendition's feedback counters, when feedback is solicited.
 	report: Option<Arc<moq_mux::report::Received>>,
+	/// The rendition's inclusive presentation start.
+	start: Option<Duration>,
 	/// Where the media of the rendition this one replaces ended, so a join reaching back past
 	/// it resumes there rather than replay what that rendition already played.
 	resume: Option<Duration>,
@@ -1667,6 +1765,7 @@ impl<O: Output> AudioPlayback<O> {
 		let mut config = moq_audio::playout::Config::default();
 		config.latency = self.latency;
 		config.stretch = self.stretch;
+		config.start = self.start;
 		config.resume = self.resume;
 		config.report = self.report;
 		let playout = moq_audio::playout::Playout::new(consumer, self.presentation.clone(), self.speaker, config)?;

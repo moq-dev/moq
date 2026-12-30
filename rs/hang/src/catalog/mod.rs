@@ -52,6 +52,50 @@ pub use video::*;
 /// The newest moq-hang draft this crate reads. A catalog whose root `version` is higher is refused,
 /// and an entry whose `version` is higher is skipped.
 pub(crate) const VERSION: u64 = 4;
+/// The newest entry shape this crate reads. Entry windows use moq-hang-05 while the root remains
+/// at version 4 because no root field changed shape.
+pub(crate) const ENTRY_VERSION: u64 = 5;
+
+/// The default media-clock timescale for rendition presentation windows, in milliseconds.
+pub(crate) const RENDITION_TIMESCALE: u32 = 1_000;
+
+pub(crate) fn rendition_timescale() -> u32 {
+	RENDITION_TIMESCALE
+}
+
+pub(crate) fn rendition_timescale_skip(value: &u32) -> bool {
+	*value == RENDITION_TIMESCALE
+}
+
+/// Validate the shared presentation window carried by an audio, video, or text rendition.
+pub(crate) fn check_rendition_window(start: Option<u64>, end: Option<u64>, timescale: u32) -> crate::Result<()> {
+	if timescale == 0 {
+		return Err(crate::Error::InvalidTimescale(0));
+	}
+	if let (Some(start), Some(end)) = (start, end)
+		&& end < start
+	{
+		return Err(crate::Error::InvalidRenditionWindow { start, end });
+	}
+	Ok(())
+}
+
+/// Test a rendition's half-open presentation window without converting through a lossy common
+/// clock. An untimed target has no playhead boundary, so every rendition remains eligible.
+pub(crate) fn rendition_window_contains(
+	start: Option<u64>,
+	end: Option<u64>,
+	timescale: u32,
+	timestamp: moq_net::Timestamp,
+) -> bool {
+	let Some(target_scale) = timestamp.scale() else {
+		return true;
+	};
+	let target_scale = u128::from(target_scale.as_u64());
+	let value = u128::from(timestamp.value()) * u128::from(timescale);
+	start.is_none_or(|start| value >= u128::from(start) * target_scale)
+		&& end.is_none_or(|end| value < u128::from(end) * target_scale)
+}
 
 /// Serde default for a rendition's `enabled` field.
 pub(crate) fn enabled_default() -> bool {
@@ -156,6 +200,12 @@ pub(crate) fn take(object: &mut serde_json::Map<String, serde_json::Value>, key:
 /// An entry of a catalog map keyed by ID (a rendition, data track, or include), checked as it
 /// decodes and versioned as it encodes.
 pub(crate) trait Entry: serde::de::DeserializeOwned + serde::Serialize {
+	/// The newest entry version this type can read. Most catalog entries still use the root
+	/// version, while media renditions gained presentation windows in moq-hang-05.
+	fn max_version() -> u64 {
+		VERSION
+	}
+
 	/// Refuse a field out of the range its type allows.
 	fn check(&self) -> crate::Result<()> {
 		Ok(())
@@ -180,7 +230,7 @@ pub(crate) trait Entry: serde::de::DeserializeOwned + serde::Serialize {
 /// catalog if any other entry is malformed.
 ///
 /// An entry's `version` is read before the rest of it, since a newer draft may have reshaped the
-/// entry; one above [`VERSION`] is skipped, and [`Catalog::skipped`](crate::catalog::Catalog::skipped)
+/// entry; one above the entry type's supported version is skipped, and [`Catalog::skipped`](crate::catalog::Catalog::skipped)
 /// reports it. Every other entry must be an object whose fields are in range; the error names the
 /// entry. An unknown container or extension field is not malformed, so it never refuses the catalog.
 pub(crate) fn deserialize_entries<'de, D, T>(deserializer: D) -> Result<std::collections::BTreeMap<String, T>, D::Error>
@@ -194,7 +244,7 @@ where
 	let decode = |mut value: serde_json::Value| -> crate::Result<Option<T>> {
 		// Taken out rather than left to the entry: written versions are computed, never carried.
 		if let Some(version) = value.as_object_mut().and_then(|entry| take(entry, "version"))
-			&& serde_json::from_value::<u64>(version)? > VERSION
+			&& serde_json::from_value::<u64>(version)? > T::max_version()
 		{
 			return Ok(None);
 		}

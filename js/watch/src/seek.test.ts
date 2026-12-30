@@ -510,6 +510,28 @@ test("captions follow seeks and sessions on the playhead", async () => {
 	);
 });
 
+test("captions show only inside their rendition's presentation window", async () => {
+	const window = { start: GOP + GOP / 2, end: 2 * GOP + GOP / 2 };
+	await play(
+		(recording) => {
+			recording.session(0, 0);
+			recording.write(0, 4 * GOP);
+		},
+		async ({ clock, device }) => {
+			shown.length = 0;
+			await watch(clock, device, 3 * GOP + GOP / 2);
+			const texts = (from: number, to: number) =>
+				new Set(shown.filter(({ at }) => at >= from && at < to).flatMap(({ text }) => text));
+			expect(texts(-GOP, window.start)).toEqual(new Set());
+			// The caption already up when the window opens shows from there.
+			expect(texts(window.start, 2 * GOP)).toEqual(new Set(["0:1"]));
+			expect(texts(2 * GOP, window.end)).toEqual(new Set(["0:2"]));
+			expect(texts(window.end, 4 * GOP)).toEqual(new Set());
+		},
+		{ stable: true, captions: window },
+	);
+});
+
 test("the catalog read stays a window ahead of the playhead, even paused", async () => {
 	using subscribe = spyOn(Track.Consumer.prototype, "subscribe");
 	// How far the newest catalog subscription asks, in ms.

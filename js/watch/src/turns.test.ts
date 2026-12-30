@@ -1,0 +1,290 @@
+// A player crossing presentation windows end to end: turns of speech, barge-ins, splices, and replays.
+
+import { expect, test } from "bun:test";
+import { Duration } from "@moq/clock";
+import * as Catalog from "@moq/hang/catalog";
+import { Legacy } from "@moq/hang/container";
+import { Snapshot } from "@moq/json";
+import { Identity, Origin, Time } from "@moq/net";
+import { fixture } from "../../net/src/fixture.test-util.ts";
+import { defined } from "./defined.test-util.ts";
+import { browser, DECODE, mediaOf, PACKET, QUANTUM_MS, RATE } from "./playback.test-util.ts";
+import { Player } from "./player.ts";
+import { FRAME, frames, GOP, NAME, watch } from "./recording.test-util.ts";
+
+const DELAY = 100;
+// Speech synthesized faster than real time is held rather than skipped.
+const LOOKAHEAD = 25_000;
+
+type Window = { start?: number; end?: number };
+
+/** Publishes turns, each its own track, whose windows the catalog declares. */
+function speaker(origin: Origin.Producer) {
+	const route = origin.route(NAME, { identity: { id: Identity.parse("speaker"), epoch: 0n } });
+	const { broadcast } = route;
+	const catalog = new Snapshot.Producer<Catalog.Root>({
+		track: defined(broadcast.createTrack(Catalog.TRACK, { timescale: Time.Timescale.MILLI, maxAge: null })),
+		deltas: false,
+	});
+	const media = (name: string) =>
+		defined(broadcast.createTrack(name, { timescale: Time.Timescale.MICRO, maxAge: null }));
+	const closers: (() => void)[] = [];
+	let revision = 0;
+
+	return {
+		/** Open an audio track, written a 200 ms group at a time. */
+		audio(name: string) {
+			const track = new Legacy.Producer(media(name), new Legacy.Format("audio"));
+			closers.push(() => track.close());
+			let opened = 0;
+			return {
+				write(from: number, to: number) {
+					for (let pts = from; pts < to; pts += PACKET)
+						track.encode(new Uint8Array([0xf8]), Duration.millis(pts), !opened++ || pts % 200 === 0);
+				},
+				finish: () => track.finish(),
+				/** End the track without finishing it, as a dropped publisher does. */
+				drop: () => track.close(),
+			};
+		},
+		/** Open a video track whose pictures carry `tag`. */
+		video(name: string, tag: number, height: number) {
+			const track = new Legacy.Producer(media(name), new Legacy.Format("video"));
+			closers.push(() => track.close());
+			return {
+				write(from: number, to: number) {
+					for (let pts = from; pts < to; pts += FRAME) {
+						const key = pts === from || pts % GOP === 0;
+						track.encode(new Uint8Array([height / 10, tag, Number(key)]), Duration.millis(pts), key);
+					}
+				},
+			};
+		},
+		/** Publish the renditions and their windows, in effect from `at` ms. */
+		declare(
+			sections: { audio?: Record<string, Window>; video?: Record<string, Window & { height: number }> },
+			at = revision + 1,
+		) {
+			revision = at;
+			catalog.update(
+				{
+					audio: sections.audio && {
+						renditions: Object.fromEntries(
+							Object.entries(sections.audio).map(([name, window]) => [
+								name,
+								Catalog.AudioConfigSchema.parse({
+									codec: "opus",
+									container: { kind: "legacy" },
+									sampleRate: RATE,
+									numberOfChannels: 1,
+									...window,
+								}),
+							]),
+						),
+					},
+					video: sections.video && {
+						renditions: Object.fromEntries(
+							Object.entries(sections.video).map(([name, { height, ...window }]) => [
+								name,
+								Catalog.VideoConfigSchema.parse({
+									codec: "avc1.640028",
+									container: { kind: "legacy" },
+									codedHeight: height,
+									codedWidth: (height * 16) / 9,
+									framerate: 1000 / FRAME,
+									...window,
+								}),
+							]),
+						),
+					},
+				},
+				Time.Timestamp.fromMillis(at),
+			);
+		},
+		close() {
+			route.close();
+			for (const close of closers) close();
+			catalog.close();
+		},
+	};
+}
+
+function listen(options: { mode?: "dvr"; muted?: boolean; lookahead?: number } = {}) {
+	const { scope, clock } = fixture();
+	clock.jump(Duration.secs(1));
+	const device = scope.use(browser(undefined));
+	const origin = new Origin.Producer();
+	scope.defer(() => origin.close());
+	const publisher = speaker(origin);
+	scope.defer(() => publisher.close());
+	const join = () => {
+		const player = new Player({
+			origin,
+			name: NAME,
+			mode: options.mode,
+			delay: Duration.millis(DELAY),
+			lookahead: Duration.millis(options.lookahead ?? 0),
+			video: { canvas: device.canvas, visible: "always", backend: "2d" },
+			audio: { muted: !!options.muted },
+		});
+		scope.defer(() => player.close());
+		return player;
+	};
+	/**
+	 * Let `duration` ms pass, collecting the media time of each packet heard, in order. A `live` turn
+	 * is written in real time meanwhile, from its `from` ms.
+	 */
+	let last: number | undefined;
+	const hear = async (duration: number, live?: { turn: { write(from: number, to: number): void }; from: number }) => {
+		const heard: number[] = [];
+		let written = 0;
+		for (let i = 0; i * QUANTUM_MS < duration; i++) {
+			for (; live && written <= i * QUANTUM_MS; written += PACKET)
+				live.turn.write(live.from + written, live.from + written + PACKET);
+			let previous = 0;
+			for (const sample of device.quantum() ?? []) {
+				// A packet holds one level, where a fade ramps between samples.
+				const steady = sample !== 0 && sample === previous;
+				previous = sample;
+				if (!steady) continue;
+				const at = mediaOf(sample);
+				if (last !== at) heard.push(at);
+				last = at;
+			}
+			device.refresh();
+			await clock.advance(Duration.millis(QUANTUM_MS));
+		}
+		return heard;
+	};
+	return { clock, device, publisher, join, hear };
+}
+
+const packets = (from: number, to: number) => Array.from({ length: (to - from) / PACKET }, (_, i) => from + i * PACKET);
+
+test("the next turn plays whole after a silence, and never replays", async () => {
+	const { publisher, join, hear } = listen();
+	publisher.declare({ audio: { first: { start: 0 } } });
+	const first = publisher.audio("first");
+	join();
+	const opening = await hear(600, { turn: first, from: 0 });
+	first.finish();
+	publisher.declare({ audio: { first: { start: 0, end: 600 } } });
+	expect([...opening, ...(await hear(1_400))]).toEqual(packets(0, 600));
+
+	// Its first frame lands a whole delay before the clock reaches its start.
+	publisher.declare({ audio: { first: { start: 0, end: 600 }, second: { start: 2_000 } } });
+	const second = publisher.audio("second");
+	const next = await hear(600, { turn: second, from: 2_000 });
+	second.finish();
+	publisher.declare({ audio: { first: { start: 0, end: 600 }, second: { start: 2_000, end: 2_600 } } });
+	expect([...next, ...(await hear(400))]).toEqual(packets(2_000, 2_600));
+
+	// Evicting the older turn leaves only one that already played.
+	publisher.declare({ audio: { second: { start: 2_000, end: 2_600 } } });
+	expect(await hear(500)).toEqual([]);
+});
+
+test("a barge-in cuts speech queued far ahead, and the reply follows", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { first: { start: 0 } } });
+	publisher.audio("first").write(0, 20_000);
+	join();
+	const heard = await hear(1_000);
+	expect(heard.at(-1)).toBeGreaterThan(700);
+
+	// The interrupted track stays open, its queued speech written.
+	publisher.declare({ audio: { first: { start: 0, end: 1_200 }, second: { start: 1_600 } } });
+	publisher.audio("second").write(1_600, 2_000);
+	expect([...heard, ...(await hear(1_500))]).toEqual([...packets(0, 1_200), ...packets(1_600, 2_000)]);
+});
+
+test("a barge-in at a point already heard cuts at once", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { first: { start: 0 } } });
+	publisher.audio("first").write(0, 20_000);
+	join();
+	const heard = await hear(1_000);
+	publisher.declare({ audio: { first: { start: 0, end: 500 } } });
+	const after = await hear(1_000);
+	expect(after.length).toBeLessThan(3);
+	for (const at of after) expect(at).toBeLessThanOrEqual((heard.at(-1) ?? 0) + 2 * PACKET);
+});
+
+test("a coalesced catalog skips the turns that came and went", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { a1: { start: 0 } } });
+	publisher.audio("a1").write(0, 5_000);
+	join();
+	const heard = await hear(1_000);
+	const [a2, a3, a4] = ["a2", "a3", "a4"].map((name) => publisher.audio(name));
+	a2.write(600, 900);
+	a3.write(700, 900);
+	a4.write(1_400, 1_800);
+	publisher.declare({
+		audio: {
+			a1: { start: 0, end: 1_200 },
+			a2: { start: 600, end: 700 },
+			a3: { start: 700, end: 800 },
+			a4: { start: 1_400 },
+		},
+	});
+	expect([...heard, ...(await hear(1_500))]).toEqual([...packets(0, 1_200), ...packets(1_400, 1_800)]);
+});
+
+test("a track dropped without an end plays out what it sent", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { first: { start: 0 } } });
+	const first = publisher.audio("first");
+	first.write(0, 2_000);
+	join();
+	const heard = await hear(500);
+	first.drop();
+	expect([...heard, ...(await hear(2_000))]).toEqual(packets(0, 2_000));
+});
+
+test("a viewer joining before a scheduled splice hears the turn on air", async () => {
+	const { publisher, join, hear } = listen({ lookahead: LOOKAHEAD });
+	publisher.declare({ audio: { now: { end: 60_000 }, next: { start: 60_000 } } });
+	publisher.audio("now").write(0, 2_000);
+	publisher.audio("next");
+	join();
+	expect((await hear(1_000)).length).toBeGreaterThan(30);
+});
+
+test("a format-change splice shows every picture once", async () => {
+	const { clock, device, publisher, join } = listen({ lookahead: LOOKAHEAD, muted: true });
+	publisher.declare({ video: { old: { height: 1080 } } });
+	publisher.video("old", 1, 1080).write(0, 1_600);
+	join();
+	const before = await watch(clock, device, 500);
+	// Both sides overrun the splice.
+	publisher.declare({ video: { old: { height: 1080, end: 1_200 }, new: { height: 720, start: 1_200 } } });
+	publisher.video("new", 2, 720).write(1_000, 2_400);
+	const after = await watch(clock, device, 1_700);
+	// The picture on screen across the two is seen by both.
+	const pictures = [...before.pictures.slice(0, -1), ...after.pictures];
+	expect(pictures.map(({ timestamp }) => timestamp)).toEqual(frames(0, pictures.length * FRAME));
+	expect(pictures.length * FRAME).toBeGreaterThan(1_800);
+	for (const { timestamp, publisher } of pictures) expect(publisher).toBe(timestamp < 1_200 ? 1 : 2);
+});
+
+test("seeking into a retained turn plays it to its end, then the next", async () => {
+	const { clock, publisher, join, hear } = listen({ mode: "dvr" });
+	const [a1, a2, a3] = ["a1", "a2", "a3"].map((name) => publisher.audio(name));
+	publisher.declare(
+		{ audio: { a1: { start: 0, end: 1_000 }, a2: { start: 1_000, end: 2_000 }, a3: { start: 2_000 } } },
+		0,
+	);
+	a1.write(0, 1_400);
+	a2.write(1_000, 2_400);
+	a3.write(2_000, 6_000);
+	for (const turn of [a1, a2, a3]) turn.finish();
+	const player = join();
+	await clock.advance(Duration.millis(DECODE));
+	player.seek(Duration.millis(4_000));
+	await clock.advance(Duration.millis(DECODE));
+	expect((await hear(500))[0]).toBe(4_000);
+	player.seek(Duration.millis(400));
+	await clock.advance(Duration.millis(DECODE));
+	expect(await hear(2_000)).toEqual(packets(400, 2_400));
+});

@@ -1326,3 +1326,116 @@ async fn a_mix_sounds_each_packet_when_it_is_due() {
 	let bridged = heard[due.len()..].last().map_or(0, |last| last - due[due.len() - 1]);
 	assert!(bridged <= 48 * 40, "the last packet played {bridged} frames");
 }
+
+/// A catalog window ends its rendition once the clock passes its end, though its track stays open
+/// and silent, and trims what the track carries outside it.
+#[tokio::test(start_paused = true)]
+async fn a_window_closes_while_its_track_stays_open() {
+	for declared_late in [false, true] {
+		let delay = Duration::from_millis(100);
+		let (broadcast, mut producer) = published();
+		let consumer = consume(&broadcast, fixed(delay)).await;
+		let recorder = Recorder::default();
+		let config = Config {
+			latency: delay,
+			start: Some(Duration::from_millis(30)),
+			..Default::default()
+		};
+		let playback = Playout::new(consumer, sync::Producer::new(delay), recorder.clone(), config).unwrap();
+		let control = playback.control();
+		let end = Some(Duration::from_millis(110));
+		if !declared_late {
+			control.set_end(end);
+		}
+		let start = Instant::now();
+		let playing = tokio::spawn(playback.run());
+		for index in 0..5 {
+			producer.write(packet(index, 0.5)).unwrap();
+		}
+		kio::clock::sleep(Duration::from_millis(20)).await;
+		control.set_end(end);
+		let tail = kio::clock::timeout(Duration::from_secs(1), playing)
+			.await
+			.expect("the window closed but its playout still runs")
+			.unwrap()
+			.unwrap();
+		assert!(start.elapsed() < Duration::from_millis(250));
+		assert_eq!(tail.end, Some(Duration::from_millis(100)));
+		tail.sink.finish().await;
+		let heard: Duration = recorder
+			.played()
+			.iter()
+			.filter(|part| part.sample == 0.5)
+			.map(|part| part.to - part.from)
+			.sum();
+		assert_eq!(heard, Duration::from_millis(70), "media before the window played");
+		drop(producer);
+	}
+}
+
+/// A barge-in into speech written far ahead ends playback there, though the backlog is full of what
+/// follows it.
+#[tokio::test(start_paused = true)]
+async fn a_barge_in_ends_a_full_backlog() {
+	// By then the sink accepted 400 ms, which still plays, and the next packet waits for room.
+	for (end, heard) in [(350, 400), (410, 410)] {
+		let latency = Duration::from_millis(100);
+		let lookahead = Duration::from_millis(200);
+		let (broadcast, mut producer) = published();
+		for index in 0..150 {
+			producer.write(packet(index, 0.5)).unwrap();
+		}
+		let mut options = fixed(latency);
+		options.delay.max = None;
+		let consumer = consume(&broadcast, options).await;
+		let recorder = Recorder::default();
+		let config = Config {
+			latency,
+			lookahead,
+			..Default::default()
+		};
+		let clock = sync::Producer::new(latency).with_lookahead(lookahead);
+		let playback = Playout::new(consumer, clock, recorder.clone(), config).unwrap();
+		let control = playback.control();
+		let playing = tokio::spawn(playback.run());
+		kio::clock::sleep(Duration::from_millis(300)).await;
+		control.set_end(Some(Duration::from_millis(end)));
+		let tail = kio::clock::timeout(Duration::from_millis(500), playing)
+			.await
+			.expect("the barge-in left playback running")
+			.unwrap()
+			.unwrap();
+		assert!(tail.closed);
+		tail.sink.finish().await;
+		let played = recorder.played();
+		let sounded = played.iter().filter(|part| part.sample == 0.5);
+		assert_eq!(
+			sounded.map(|part| part.to - part.from).sum::<Duration>(),
+			Duration::from_millis(heard)
+		);
+	}
+}
+
+/// A track that ends before its window does leaves the rest of the window to a sibling.
+#[tokio::test(start_paused = true)]
+async fn only_playing_to_the_end_closes_a_window() {
+	for (end, closed) in [(100, true), (500, false)] {
+		let delay = Duration::from_millis(100);
+		let (broadcast, mut producer) = published();
+		let consumer = consume(&broadcast, fixed(delay)).await;
+		let playback = Playout::new(
+			consumer,
+			sync::Producer::new(delay),
+			Recorder::default(),
+			Config::default(),
+		);
+		let playback = playback.unwrap();
+		playback.control().set_end(Some(Duration::from_millis(end)));
+		let playing = tokio::spawn(playback.run());
+		for index in 0..5 {
+			producer.write(packet(index, 0.5)).unwrap();
+		}
+		let _finished = producer.finish().unwrap();
+		assert_eq!(playing.await.unwrap().unwrap().closed, closed, "end {end}");
+	}
+}

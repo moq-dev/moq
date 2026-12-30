@@ -132,6 +132,8 @@ Both the root catalog and every map entry (rendition, data track, or include) MA
 In moq-hang-04, no root field requires a root `version`, and only a `track` differing from its entry ID ({{field-track}}) requires an entry `version` of `4`.
 Publishers MAY keep a rendition ID while moving its `track` to a new name when a decoder identity changes. Readers MUST support entry `version` 4 before using publishers that do so.
 
+In moq-hang-05, a rendition carrying `start` or `end` requires entry `version` `5`. A moq-hang-04 consumer skips such an entry rather than playing media with the wrong presentation bounds. Publishers that need moq-hang-04 fallback publish an unwindowed rendition alongside it. `timescale` defaults to `1000` units per second and is omitted at that value.
+
 ## Binary Fields {#binary}
 Decoder configuration fields carrying raw bytes (notably WebCodecs `description`) are encoded as hex strings ({{!RFC4648, Section 8}}) with no `0x` prefix or separators.
 Publishers SHOULD emit lowercase hex; consumers MUST accept either case.
@@ -147,6 +149,8 @@ A track name always refers to the same content. The following fields determine a
 
 Publishers MUST NOT change these fields for an existing track name, and MUST NOT reuse a removed track name with a different identity; identity changes require a new track name (optionally keeping the rendition ID via `track`) or a new broadcast Identity {{moql}}.
 Consumers MAY configure a decoder, demuxer, or cue parser once per track from the catalog.
+
+For audio, video, and text renditions, a declared `start` and `timescale` are part of the track identity and MUST NOT change. `end` is live state and MAY be tightened in place.
 
 All other rendition fields (`codedWidth`, `codedHeight`, `bitrate`, `framerate`, `enabled`, `autoselect`, `preference`, `color`, `projection`, `stereo`, `layout`, `jitter`, `delay`) and video `display`/`rotation`/`flip` are live state and MAY update in place within their own rules (picture size changes require a keyframe and no out-of-band parameter sets in `description`, within the declared `codec` profile/level).
 
@@ -182,8 +186,13 @@ type CommonExtensions = {
   "jitter": number | undefined,
   "delay": number | undefined,
   "enabled": boolean | undefined,
+  "start": number | undefined,
+  "end": number | undefined,
+  "timescale": number | undefined,
 }
 ~~~
+
+`start` is an inclusive presentation timestamp and `end` is an exclusive presentation timestamp, both in the rendition's `timescale` units. `timescale` is an integer in `1..=2^32-1`, while `start` and `end` are JSON-safe non-negative integers. A consumer MUST refuse `timescale` equal to zero, `null` values, or an `end` less than `start`. A rendition's `start` and `timescale` are fixed for its track identity. `end` is live state and MAY be tightened in place. Consumers trim media before `start`, discard media at or after `end`, and stop reading past `end`.
 
 ### broadcast {#field-broadcast}
 Overrides the broadcast publishing the track (defaulting to the catalog's own broadcast).
@@ -659,6 +668,11 @@ This document has no IANA actions.
 
 # Appendix A: Changelog
 {:numbered="false"}
+
+## moq-hang-05
+{:numbered="false"}
+
+- Added optional audio, video, and text rendition presentation windows with inclusive `start`, exclusive `end`, and `timescale` fields. Windowed renditions use entry version 5 and consumers trim media to the declared window.
 
 ## moq-hang-04
 {:numbered="false"}

@@ -58,6 +58,7 @@ mod playback;
 mod player;
 mod select;
 mod timeline;
+mod window;
 
 pub mod audio;
 pub mod video;

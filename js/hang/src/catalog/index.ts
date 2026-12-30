@@ -17,7 +17,7 @@ export * as Aac from "./aac.ts";
 export * as Opus from "./opus.ts";
 
 /** Audio quality ordering. */
-export const Audio = { ranked: audio.ranked };
+export const Audio = { ranked: audio.ranked, rankedAt: audio.rankedAt };
 /** The catalog audio section. @reexport */
 export type Audio = audio.Audio;
 /**
@@ -26,6 +26,7 @@ export type Audio = audio.Audio;
  */
 export const Video = {
 	ranked: video.ranked,
+	rankedAt: video.rankedAt,
 	orientation: video.orientation,
 	expectedBitrate: video.expectedBitrate,
 	typicalBitrate: video.typicalBitrate,
@@ -64,3 +65,4 @@ export * from "./timeline.ts";
 export * from "./track.ts";
 export type { Color, Projection, VideoConfig } from "./video.ts";
 export { ColorSchema, ProjectionSchema, VideoConfigSchema, VideoSchema } from "./video.ts";
+export * from "./window.ts";

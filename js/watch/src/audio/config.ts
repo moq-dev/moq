@@ -1,5 +1,6 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
+import { DEFAULT_TIMESCALE } from "@moq/hang/catalog";
 import type * as Container from "@moq/hang/container";
 
 const OPUS_RATE = 48_000;
@@ -13,7 +14,10 @@ const MP3_MPEG1_MIN_SAMPLE_RATE = 32000;
 export type DecoderConfig = Pick<
 	Catalog.AudioConfig,
 	"codec" | "container" | "description" | "sampleRate" | "numberOfChannels" | "warmup"
->;
+> & {
+	start?: Catalog.AudioConfig["start"];
+	timescale?: Catalog.AudioConfig["timescale"];
+};
 
 /** The routing and decoder state whose changes require a replacement subscription. */
 export type PlaybackIdentity = {
@@ -31,6 +35,12 @@ export function decoderConfig(config: Catalog.AudioConfig): DecoderConfig {
 		sampleRate: config.sampleRate,
 		numberOfChannels: config.numberOfChannels,
 		warmup: config.warmup,
+		...(config.start === undefined
+			? {}
+			: {
+					start: config.start,
+					timescale: config.timescale ?? Catalog.u53(DEFAULT_TIMESCALE),
+				}),
 	};
 }
 

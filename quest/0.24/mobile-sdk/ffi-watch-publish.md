@@ -32,4 +32,4 @@ Public API: additive `watch` and `publish` modules in `moq-ffi` and active wrapp
 ## Related
 
 - [Expose zero-copy GPU surfaces and moq-audio AEC/bus in moq-ffi](/quest/parked/ffi-surfaces-and-aec.md) - parked mobile GPU surfaces and AEC handles
-- [Hang rendition start/end windows for barge-in, splicing, and DVR](/quest/0.23/hang-rendition-window.md) - updates `moq-watch` rendition selection and draining for windowed renditions
+- [Finished-track catalog windows](/quest/0.23/catalog-finished-tracks.md) - updates `moq-watch` rendition selection and draining for windowed renditions

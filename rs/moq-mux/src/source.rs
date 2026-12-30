@@ -402,8 +402,16 @@ impl Source {
 		&self,
 		catalog: &mut crate::catalog::hang::Catalog<E>,
 	) {
-		catalog.video.renditions.retain(|_, config| config.enabled);
-		catalog.audio.renditions.retain(|_, config| config.enabled);
+		// These exporters have no presentation-window representation. Omitting a bounded
+		// rendition avoids silently serving a different timeline.
+		catalog
+			.video
+			.renditions
+			.retain(|_, config| config.enabled && config.start.is_none() && config.end.is_none());
+		catalog
+			.audio
+			.renditions
+			.retain(|_, config| config.enabled && config.start.is_none() && config.end.is_none());
 		self.retain_valid_references("video", &mut catalog.video.renditions);
 		self.retain_valid_references("audio", &mut catalog.audio.renditions);
 		self.retain_valid_references("text", &mut catalog.text.renditions);

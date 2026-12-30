@@ -101,7 +101,7 @@ async fn a_short_auto_target_keeps_a_burst_decodable() {
 }
 
 /// A burst through a codec that needs two inputs for its first picture.
-pub(crate) async fn poster_burst(delay: Duration) -> (Media<Recorder>, tokio::task::JoinHandle<anyhow::Result<()>>) {
+pub(crate) async fn poster_burst(delay: Duration) -> (Media<Recorder>, tokio::task::JoinHandle<anyhow::Result<bool>>) {
 	let media = media(delay);
 	let start = Instant::now();
 	let track = track([frame(0, true), frame(40, false), frame(80, false)], delay).await;
@@ -486,6 +486,20 @@ async fn a_declared_end_plays_every_picture_before_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_presentation_window_filters_reordered_pictures() {
+	let delay = Duration::from_millis(200);
+	let media = media(delay);
+	let track = track([0, 33, 66, 99, 132].map(|ms| frame(ms, ms == 0)), delay).await;
+	let mut playing = video(&media, delay);
+	playing.start = Some(Duration::from_millis(33));
+	playing.control = Control::new(Some(Duration::from_millis(100)));
+	let task = tokio::spawn(playing.run(track, Buffered::new(2)));
+	let shown = stamps(&present(&media, 1_000, |_| ()).await);
+	task.await.unwrap().unwrap();
+	assert_eq!(shown, [33, 66, 99], "only pictures inside the half-open window play");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_closed_track_queues_its_tail_without_waiting_for_it() {
 	let delay = Duration::from_millis(200);
 	let media = media(delay);
@@ -753,4 +767,80 @@ async fn a_hole_ends_once_the_clock_reaches_the_group_past_it() {
 		.map(|&(timestamp, at)| (timestamp, at.duration_since(start).as_millis()))
 		.collect();
 	assert_eq!(after, [(600, 900), (700, 1_000), (800, 1_100)], "shown: {shown:?}");
+}
+
+/// Play a window ending at `end` on a track that stays open, returning what it showed. The task
+/// must end by itself, `tighten` arriving once playback runs.
+async fn closing(groups: &[&[u64]], depth: usize, end: Option<u64>, tighten: Option<u64>) -> Vec<u64> {
+	let delay = Duration::from_millis(200);
+	let media = media(delay);
+	let broadcast = broadcast();
+	let (source, reader) = video_track(&broadcast, Kind::Video, behind(Duration::from_secs(10))).await;
+	for group in groups {
+		write_group(&source, group, false);
+	}
+	let mut playing = video(&media, delay);
+	let control = Control::new(end.map(Duration::from_millis));
+	playing.control = control.clone();
+	let task = tokio::spawn(playing.run(reader, Buffered::new(depth)));
+	let shown = present(&media, 600, |at| {
+		if at == 50 {
+			control.set_end(tighten.map(Duration::from_millis));
+		}
+	})
+	.await;
+	assert!(task.is_finished(), "the window closed but its task still runs");
+	task.await.unwrap().unwrap();
+	drop(source);
+	stamps(&shown)
+}
+
+/// Pictures already decoded and queued for the window leave it once the end tightens over them.
+#[tokio::test(start_paused = true)]
+async fn a_tightened_end_takes_queued_pictures_off_the_screen() {
+	assert_eq!(closing(&[&[0, 33, 66, 99, 132, 165]], 0, None, Some(66)).await, [0, 33]);
+	let delay = Duration::from_millis(200);
+	let media = media(delay);
+	let broadcast = broadcast();
+	let (source, reader) = video_track(&broadcast, Kind::Video, behind(delay)).await;
+	write_group(&source, &[0, 33, 66], false);
+	let playing = video(&media, delay);
+	let control = playing.control.clone();
+	let task = tokio::spawn(playing.run(reader, Buffered::new(0)));
+	// The window never presents, so the decoded pictures stay queued.
+	for _ in 0..190 {
+		tokio::task::yield_now().await;
+		tokio::time::advance(Duration::from_millis(1)).await;
+	}
+	assert_eq!(media.video.read().pictures.len(), 3);
+	control.set_end(Some(Duration::from_millis(40)));
+	media.video.lock().wake();
+	tokio::task::yield_now().await;
+	let queued: Vec<_> = media
+		.video
+		.read()
+		.pictures
+		.iter()
+		.map(|picture| picture.timestamp().as_millis().unwrap())
+		.collect();
+	assert_eq!(queued, [0, 33]);
+	task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_closes_while_its_track_stays_open() {
+	// The track went quiet before its end.
+	assert_eq!(closing(&[&[0, 33, 66]], 0, Some(100), None).await, [0, 33, 66]);
+	// The picture past the end arrives before the B-frames that reference it.
+	assert_eq!(
+		closing(&[&[0, 132, 33, 66, 99]], 2, Some(120), None).await,
+		[0, 33, 66, 99]
+	);
+	// An open GOP's leading pictures present before the keyframe the window ends at.
+	assert_eq!(
+		closing(&[&[0, 33], &[132, 66, 99], &[165, 198]], 2, Some(132), None).await,
+		[0, 33, 66, 99]
+	);
+	// The end lands once playback is under way.
+	assert_eq!(closing(&[&[0, 132, 33, 66, 99]], 2, None, Some(99)).await, [0, 33, 66]);
 }

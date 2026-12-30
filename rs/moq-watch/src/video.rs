@@ -3,7 +3,7 @@
 mod decode;
 mod frames;
 
-pub(crate) use decode::{Decoder, Picture, PictureKind, Run, Video};
+pub(crate) use decode::{Control, Decoder, Picture, PictureKind, Run, Video};
 
 /// The decoder waits on both queue space and changes to the presentation schedule.
 #[derive(Default)]

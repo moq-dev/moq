@@ -3,7 +3,8 @@ import type { Shape } from "../shape.ts";
 import { type Container, ContainerSchema } from "./container.ts";
 import { type U53, u53Schema } from "./integers.ts";
 import { type RelativeBroadcast, RelativeBroadcastSchema } from "./path.ts";
-import { renditions } from "./section.ts";
+import { countSchema, renditions } from "./section.ts";
+import { ENTRY_VERSION } from "./version.ts";
 
 /**
  * The cue serialization format of a text track, mirroring the Rust `TextFormat`.
@@ -33,40 +34,50 @@ export const TextRoleSchema: z.ZodMiniType<TextRole, TextRole> = z.string();
  * Unlike audio and video there is no WebCodecs decoder for text: the consumer parses each cue's
  * payload directly (per {@link TextFormatSchema}) and renders it as an overlay.
  */
-export const TextConfigSchema: z.ZodMiniType<TextConfig> = z.object({
-	broadcast: z.optional(RelativeBroadcastSchema),
-	track: z.optional(z.string()),
+export const TextConfigSchema: z.ZodMiniType<TextConfig> = z
+	.object({
+		broadcast: z.optional(RelativeBroadcastSchema),
+		track: z.optional(z.string()),
+		start: z.optional(u53Schema),
+		end: z.optional(u53Schema),
+		timescale: z.optional(countSchema),
 
-	format: TextFormatSchema,
+		format: TextFormatSchema,
 
-	role: z._default(TextRoleSchema, "subtitle"),
+		role: z._default(TextRoleSchema, "subtitle"),
 
-	lang: z.optional(z.string()),
+		lang: z.optional(z.string()),
 
-	label: z.optional(z.string()),
+		label: z.optional(z.string()),
 
-	channel: z.optional(z.string()),
+		channel: z.optional(z.string()),
 
-	container: ContainerSchema,
+		container: ContainerSchema,
 
-	jitter: z.optional(
-		z.pipe(
-			u53Schema,
-			z.transform((value) => (value === 0 ? undefined : value)),
+		jitter: z.optional(
+			z.pipe(
+				u53Schema,
+				z.transform((value) => (value === 0 ? undefined : value)),
+			),
 		),
-	),
 
-	delay: z.optional(
-		z.pipe(
-			u53Schema,
-			z.transform((value) => (value === 0 ? undefined : value)),
+		delay: z.optional(
+			z.pipe(
+				u53Schema,
+				z.transform((value) => (value === 0 ? undefined : value)),
+			),
 		),
-	),
-} satisfies Shape<TextConfig>);
+	} satisfies Shape<TextConfig>)
+	.check(
+		z.refine(
+			(c) => c.end === undefined || c.start === undefined || c.end >= c.start,
+			"rendition end precedes start",
+		),
+	);
 
 /** Schema for the catalog text section: a map of rendition ID to rendition config. */
 export const TextSchema: z.ZodMiniType<Text> = z.object({
-	renditions: renditions(TextConfigSchema),
+	renditions: renditions(TextConfigSchema, "rendition", ENTRY_VERSION),
 } satisfies Shape<Text>);
 
 /** The catalog text section: renditions keyed by rendition ID. */
@@ -90,6 +101,12 @@ export type TextConfig = {
 	 * catalog). Absent means the ID is the track name. Resolve it with `track`.
 	 */
 	track?: string | undefined;
+	/** Inclusive presentation start in `timescale` units. */
+	start?: U53 | undefined;
+	/** Exclusive presentation end in `timescale` units. */
+	end?: U53 | undefined;
+	/** Presentation units per second, defaulting to 1000 (milliseconds). */
+	timescale?: U53 | undefined;
 	/** The cue serialization format: "vtt" | "ttml" | "utf8" | "transcript" | "cea608" | (unknown). */
 	format: string;
 	/** The accessibility role, defaulting to "subtitle". */

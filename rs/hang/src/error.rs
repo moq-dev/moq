@@ -56,6 +56,15 @@ pub enum Error {
 	#[error("invalid timescale: {0}")]
 	InvalidTimescale(u64),
 
+	/// A rendition's exclusive presentation end precedes its inclusive start.
+	#[error("rendition end {end} precedes start {start}")]
+	InvalidRenditionWindow {
+		/// Inclusive window start.
+		start: u64,
+		/// Exclusive window end.
+		end: u64,
+	},
+
 	/// A catalog wall-clock value is outside the JSON-safe integer range.
 	#[error("invalid wall clock: {0}")]
 	InvalidWall(u64),

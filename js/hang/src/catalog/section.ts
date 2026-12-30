@@ -10,7 +10,7 @@ export const SKIPPED = new WeakMap<object, Record<string, number>>();
  * reader and refusing the catalog if any other entry is malformed.
  *
  * An entry's `version` is read before the rest of it, since a newer draft may have reshaped the
- * entry; one above {@link VERSION} is skipped and recorded in {@link SKIPPED}. Every other entry
+ * entry; one above `maxVersion` is skipped and recorded in {@link SKIPPED}. Every other entry
  * must parse with `schema`; the issue names the entry. An unknown container or extension field is
  * not malformed, so it never refuses the catalog. Mirrors the Rust `deserialize_entries`.
  *
@@ -19,7 +19,7 @@ export const SKIPPED = new WeakMap<object, Record<string, number>>();
  *
  * @internal
  */
-export function renditions<T extends z.ZodMiniType>(schema: T, kind = "rendition") {
+export function renditions<T extends z.ZodMiniType>(schema: T, kind = "rendition", maxVersion = VERSION) {
 	return z.pipe(
 		// Not `z.record`, which would drop an ID like `__proto__` that JSON.parse keeps as its own.
 		z.custom<Record<string, unknown>>(
@@ -42,7 +42,7 @@ export function renditions<T extends z.ZodMiniType>(schema: T, kind = "rendition
 						});
 						continue;
 					}
-					if (checked.data > VERSION) {
+					if (checked.data > maxVersion) {
 						skipped.push([id, checked.data]);
 						continue;
 					}

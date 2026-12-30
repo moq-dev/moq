@@ -5,6 +5,7 @@ import type { BroadcastReader } from "../broadcast.ts";
 import type { Key } from "../feedback.ts";
 import { SupportProbe } from "../support-probe.ts";
 import type { Origin } from "../sync.ts";
+import { Openings, type Playhead, select, UNPLACED, windowed } from "../window.ts";
 import { decoderConfigKey, type PlaybackIdentity, playbackIdentity } from "./config.ts";
 import { choose, enabledRenditions, MARGIN, pinned, price, steers } from "./selection.ts";
 import { accepted } from "./supported.ts";
@@ -94,6 +95,9 @@ export type Target = {
 export type SourceInput = {
 	/** The broadcast to read video from. */
 	broadcast: Getter<BroadcastReader | undefined>;
+
+	/** @internal Where playback is, for choosing among rendition presentation windows. */
+	playhead: Getter<Playhead>;
 	/** The desired rendition, or automatic selection when unset. */
 	target: Getter<Target | undefined>;
 
@@ -201,11 +205,15 @@ export class Source {
 	/** Counts retries, set with the selection each one led to. @internal */
 	readonly attempt: Getter<number> = this.#attempt;
 
+	// Which presentation windows carry media, for a join before the clock is placed.
+	#openings = new Openings();
+
 	#signals = new Effect();
 
 	constructor(props?: SourceProps) {
 		this.in = {
 			broadcast: getter(props?.broadcast),
+			playhead: getter(props?.playhead ?? UNPLACED),
 			target: getter(props?.target),
 			rate: getter(props?.rate),
 		};
@@ -219,6 +227,7 @@ export class Source {
 		this.#signals.run(this.#runCatalog.bind(this));
 		this.#signals.run(this.#runSupported.bind(this));
 		this.#signals.run(this.#runSelected.bind(this));
+		this.#signals.run(this.#runOpenings.bind(this));
 		this.#signals.run(this.#runCeiling.bind(this));
 	}
 
@@ -266,13 +275,16 @@ export class Source {
 
 	#runSelected(effect: Effect): void {
 		const available = enabledRenditions(effect.get(this.#out.available));
+		const placed = windowed(available);
+		const playhead = placed ? effect.get(this.in.playhead) : UNPLACED;
 		const { broadcast, origin, snapshot } = effect.get(this.#probe.tag);
 		const target = effect.get(this.in.target);
+		const showing = select(available, playhead, effect.get(this.#openings.begun));
 		// A pinned rendition is the viewer's choice, so it stays selected even after it failed.
-		const skipped = pinned(available, target) ? new Set<string>() : this.#skip(effect, available);
-		const working = Object.fromEntries(Object.entries(available).filter(([id]) => !skipped.has(id)));
+		const skipped = pinned(showing, target) ? new Set<string>() : this.#skip(effect, showing);
+		const working = Object.fromEntries(Object.entries(showing).filter(([id]) => !skipped.has(id)));
 		const failed = skipped.size > 0 && Object.keys(working).length === 0;
-		const candidates = failed ? available : working;
+		const candidates = failed ? showing : working;
 		this.#skipped = skipped;
 		this.#candidates.set(candidates);
 		this.#failed.set(failed);
@@ -281,7 +293,7 @@ export class Source {
 		if (steers(available, target)) this.#rate = effect.get(this.in.rate) ?? this.#rate;
 		const observed = this.#observing(effect, available);
 		// With nothing left to try, stay on the rendition whose failure shows.
-		const held = failed && this.#track !== undefined && Object.hasOwn(available, this.#track);
+		const held = failed && this.#track !== undefined && Object.hasOwn(showing, this.#track);
 		const selected = held
 			? this.#track
 			: choose(effect.get(this.#out.catalog), candidates, target, this.#rate, observed, this.#track);
@@ -290,12 +302,28 @@ export class Source {
 		effect.set(this.#from, broadcast);
 		effect.set(this.#origin, origin);
 		effect.set(this.#snapshot, snapshot);
-		if (!selected) return;
+		if (!selected) {
+			// A support probe can briefly have no available rendition while it replaces its result.
+			// Keep the running unwindowed selection through that transient state, but clear a genuine
+			// playhead miss so a retained ended rendition cannot keep playing.
+			if (placed) {
+				effect.set(this.#out.track, undefined);
+				effect.set(this.#out.config, undefined);
+				effect.set(this.#playback, undefined);
+			}
+			return;
+		}
 
 		effect.set(this.#out.track, selected);
-		const config = available[selected];
+		const config = showing[selected];
 		effect.set(this.#out.config, config);
 		effect.set(this.#playback, playbackIdentity({ ...config, codec: this.#probe.codec(selected) }));
+	}
+
+	#runOpenings(effect: Effect): void {
+		const available = enabledRenditions(effect.get(this.#out.available));
+		const playhead = windowed(available) ? effect.get(this.in.playhead) : UNPLACED;
+		this.#openings.run(effect, effect.get(this.in.broadcast), Catalog.Video.ranked(available), playhead);
 	}
 
 	#runCeiling(effect: Effect): void {

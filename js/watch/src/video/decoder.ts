@@ -950,6 +950,9 @@ class Rendition {
 	readonly evicted = new Signal(false);
 	// Whether frames wait on a codec holding all it may, with no picture ready.
 	readonly saturated = new Signal(false);
+	// Catalog-declared exclusive presentation end, in microseconds.
+	#windowEnd?: number;
+	#windowFinished = false;
 
 	// The newest consumer reading this track, whose estimate a replacement continues. The predecessor
 	// is only held until the first one opens.
@@ -962,6 +965,8 @@ class Rendition {
 	// startup, the one showing at the start. `#cover` is one whose known duration covers it (in microseconds).
 	#start?: Duration;
 	#cover?: number;
+	// The catalog-declared presentation start. A picture before it never shows, even across it.
+	#opens?: Duration;
 	// Whether the codec was handed a picture that shows from the start, while it primes.
 	#eligible = false;
 	// Without a covering duration, the latest picture out of the codec before the start, with the
@@ -1013,6 +1018,16 @@ class Rendition {
 
 		const playhead = props.playhead;
 		this.#signals.run((effect) => this.#spawn(effect, () => this.#run(effect, playhead)));
+		this.#signals.run((effect) => {
+			const config = effect.get(this.catalog)?.video?.renditions?.[this.track];
+			const end = config?.end === undefined ? undefined : Catalog.micros(config.end, config.timescale);
+			if (end === undefined || (this.#windowEnd !== undefined && end >= this.#windowEnd)) return;
+			this.#windowEnd = end;
+			this.#windowFinished = false;
+			// Queued frames past the end stay: pictures shown before it may still reference them.
+			this.#clipBuffered(Duration.micros(end));
+			this.#wakeDecode();
+		});
 	}
 
 	// Count into this rendition's feedback and the decoder's running totals.
@@ -1084,7 +1099,11 @@ class Rendition {
 		this.#place.set(undefined);
 		const props = { broadcast: this.broadcast, track: this.name, priority: this.#priority };
 		const history = dvr ? await subscribeDvr(effect, this.sync, props) : undefined;
-		this.#start = seek !== undefined || dvr ? playhead : undefined;
+		const config = this.catalog.peek()?.video?.renditions?.[this.track];
+		const opens = Catalog.micros(config?.start, config?.timescale);
+		this.#opens = opens === undefined ? undefined : Duration.micros(opens);
+		const from = seek !== undefined || dvr ? playhead : undefined;
+		this.#start = this.#opens?.max(playhead ?? Duration.ZERO) ?? from;
 		// A startup window holding only pictures before the start probes on rather than waiting on a
 		// clock that this track's first picture must start. It primes until a picture that shows comes
 		// out of the codec.
@@ -1106,11 +1125,22 @@ class Rendition {
 
 		// Keep output tied to this codec lifetime even if the effect opens another run.
 		const signal = effect.abort;
+		// Whether a decoded picture is past the declared end. The first one finishes the rendition.
+		const closed = (timestamp: Duration): boolean => {
+			if (this.#windowEnd === undefined || timestamp.asMicros() < this.#windowEnd) return false;
+			if (!this.#windowFinished) {
+				this.#windowFinished = true;
+				this.#queue.push({ kind: "finish", latest: undefined });
+				this.consumer?.close();
+			}
+			return true;
+		};
 		// Show a decoded picture once the clock reaches it.
 		const present = async (frame: VideoFrame, generation: number) => {
 			this.#parked++;
 			try {
 				const timestamp = Duration.micros(frame.timestamp);
+				if (closed(timestamp)) return;
 				if (this.first.peek() === undefined) this.first.set(timestamp);
 				if (this.#refill?.priming) {
 					this.#refill.priming = false;
@@ -1130,6 +1160,8 @@ class Rendition {
 				// The wait checks the clock's epoch, but a break can still land between its resolution
 				// and this continuation, clearing the state #late reads below.
 				if (this.#generation !== generation) return;
+				// The end may have tightened while the picture waited.
+				if (closed(timestamp)) return;
 
 				if (this.#late(timestamp)) {
 					// Late frame, don't render it.
@@ -1182,7 +1214,7 @@ class Rendition {
 						timestamp.lt(this.#start) &&
 						frame.timestamp !== this.#cover
 					) {
-						if (this.#refill && !this.#late(timestamp)) this.#hold(frame);
+						if (this.#refill && !this.#late(timestamp) && !this.#opens?.gt(timestamp)) this.#hold(frame);
 						else frame.close();
 						this.#wakeDecode();
 						return;
@@ -1504,7 +1536,9 @@ class Rendition {
 		}
 		this.#showLast?.();
 		this.finish.set("read");
-		const last = this.#submitted;
+		// Nothing shows past a declared end, though the codec may have read on to it.
+		const last =
+			this.#windowEnd === undefined ? this.#submitted : this.#submitted?.min(Duration.micros(this.#windowEnd));
 		if (last !== undefined) await this.clock.wait(last, effect.abort);
 		if (!effect.abort.aborted) this.finish.set("played");
 	}
@@ -1673,6 +1707,7 @@ class Rendition {
 		}
 		const { timestamp, duration } = frame;
 		if (timestamp.ge(start)) this.#eligible = true;
+		else if (this.#opens?.gt(timestamp)) return;
 		else if (duration) {
 			// A known duration settles whether it covers the start; it never waits on the next picture.
 			if (timestamp.add(duration).gt(start)) {

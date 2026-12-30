@@ -68,6 +68,16 @@ impl Audio {
 		self.ranked().filter(|(_, config)| config.enabled)
 	}
 
+	/// Iterate enabled renditions whose presentation window covers `timestamp`, best first.
+	pub fn enabled_at(&self, timestamp: moq_net::Timestamp) -> impl Iterator<Item = (&String, &AudioConfig)> {
+		self.ranked_at(timestamp).filter(|(_, config)| config.enabled)
+	}
+
+	/// Iterate renditions whose presentation window covers `timestamp`, best first.
+	pub fn ranked_at(&self, timestamp: moq_net::Timestamp) -> impl Iterator<Item = (&String, &AudioConfig)> {
+		self.ranked().filter(move |(_, config)| config.contains(timestamp))
+	}
+
 	/// Iterate renditions eligible for automatic selection in quality order.
 	///
 	/// Renditions with `autoselect: false` remain available for explicit selection,
@@ -135,6 +145,24 @@ pub struct AudioConfig {
 	#[serde(default)]
 	#[serde_as(as = "crate::catalog::NotNull")]
 	pub track: Option<String>,
+
+	/// Inclusive presentation start in [`timescale`](Self::timescale) units.
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull<crate::snapshot::Number>")]
+	pub start: Option<u64>,
+
+	/// Exclusive presentation end in [`timescale`](Self::timescale) units.
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull<crate::snapshot::Number>")]
+	pub end: Option<u64>,
+
+	/// Units per second for the rendition's presentation window. Defaults to milliseconds.
+	#[serde(
+		default = "crate::catalog::rendition_timescale",
+		skip_serializing_if = "crate::catalog::rendition_timescale_skip",
+		deserialize_with = "crate::catalog::deserialize_timescale_or_default"
+	)]
+	pub timescale: u32,
 
 	/// Human-readable rendition name for track pickers.
 	#[serde(default)]
@@ -247,6 +275,10 @@ pub struct AudioConfig {
 }
 
 impl AudioConfig {
+	/// Whether `timestamp` lies in this rendition's half-open presentation window.
+	pub fn contains(&self, timestamp: moq_net::Timestamp) -> bool {
+		crate::catalog::rendition_window_contains(self.start, self.end, self.timescale, timestamp)
+	}
 	/// Construct a config with the required fields set and every optional
 	/// field cleared. `container` defaults to [`Container::default`]. Fields
 	/// are `pub`, so callers set whatever they need by assignment afterwards.
@@ -257,6 +289,9 @@ impl AudioConfig {
 		Self {
 			broadcast: None,
 			track: None,
+			start: None,
+			end: None,
+			timescale: crate::catalog::RENDITION_TIMESCALE,
 			label: None,
 			lang: None,
 			codec: codec.into(),
@@ -277,13 +312,15 @@ impl AudioConfig {
 
 	/// Whether `other` keeps this config's track identity: the fields a consumer cannot change
 	/// without reinitializing its decoder or demuxer (`codec`, `description`, `container`,
-	/// `sample_rate`, and `channel_count`).
+	/// `sample_rate`, `channel_count`, `start`, and `timescale`).
 	///
 	/// A track name always means the same content, so a publisher that changes any of them
 	/// publishes under a new name; every other field may update in place. See the draft's
 	/// [Track Identity](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-moq-hang.md#identity).
 	pub fn same_identity(&self, other: &Self) -> bool {
-		self.codec == other.codec
+		self.start == other.start
+			&& self.timescale == other.timescale
+			&& self.codec == other.codec
 			&& self.description == other.description
 			&& self.container == other.container
 			&& self.sample_rate == other.sample_rate
@@ -292,7 +329,12 @@ impl AudioConfig {
 }
 
 impl crate::catalog::Entry for AudioConfig {
+	fn max_version() -> u64 {
+		crate::catalog::ENTRY_VERSION
+	}
+
 	fn check(&self) -> crate::Result<()> {
+		crate::catalog::check_rendition_window(self.start, self.end, self.timescale)?;
 		if self.sample_rate == 0 {
 			return Err(crate::Error::Zero("sampleRate"));
 		}
@@ -316,7 +358,10 @@ impl crate::catalog::Entry for AudioConfig {
 	}
 
 	fn version(&self, id: &str) -> Option<u64> {
+		let windowed = self.start.is_some() || self.end.is_some();
 		crate::catalog::renamed_version(self, id)
+			.map(|version| if windowed { version.max(5) } else { version })
+			.or(windowed.then_some(5))
 	}
 }
 

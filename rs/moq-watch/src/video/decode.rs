@@ -122,6 +122,57 @@ pub(crate) struct Video<O> {
 	pub max_held: usize,
 	/// The rendition's catalog `delay`, added to the measured target.
 	pub delay: kio::Consumer<Option<Duration>>,
+	/// The rendition's inclusive presentation start.
+	pub start: Option<Duration>,
+	/// The rendition's exclusive presentation end, which may tighten while it plays.
+	pub control: Control,
+}
+
+/// Live presentation end for a native video rendition.
+#[derive(Clone)]
+pub(crate) struct Control(kio::Shared<Option<Duration>>);
+
+impl Control {
+	pub(crate) fn new(end: Option<Duration>) -> Self {
+		Self(kio::Shared::new(end))
+	}
+
+	pub(crate) fn set_end(&self, end: Option<Duration>) {
+		let Some(end) = end else {
+			return;
+		};
+		let mut current = self.0.lock();
+		if current.is_some_and(|current| end >= current) {
+			return;
+		}
+		*current = Some(end);
+	}
+
+	pub(crate) fn end(&self) -> Option<Duration> {
+		*self.0.read()
+	}
+
+	pub(crate) async fn end_changed(&self, seen: Option<Duration>) -> Option<Duration> {
+		*self
+			.0
+			.wait(|end| if **end != seen { Poll::Ready(()) } else { Poll::Pending })
+			.await
+	}
+}
+
+/// Resolves once the clock passes `end`, after which nothing before it can still show.
+async fn window_closed(clock: &moq_mux::sync::Consumer, end: Option<Duration>) {
+	let Some(end) = end.and_then(|end| moq_net::Timestamp::try_from(end).ok()) else {
+		return std::future::pending().await;
+	};
+	loop {
+		let schedule = clock.schedule();
+		let due = schedule.due(end);
+		tokio::select! {
+			() = kio::clock::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => return,
+			_ = clock.changed(schedule) => {}
+		}
+	}
 }
 
 /// The production sink and the deterministic decoders used by tests.
@@ -221,19 +272,20 @@ impl<O: Output> Video<O> {
 
 	/// Play `track` through `decoder`.
 	#[cfg(test)]
-	pub async fn run<D: Decoder>(self, track: Track, decoder: D) -> anyhow::Result<()> {
+	pub async fn run<D: Decoder>(self, track: Track, decoder: D) -> anyhow::Result<bool> {
 		let target = Target::new(Mode::Fixed(self.min_delay), None);
 		self.resume(None, track, decoder, kio::Lock::new(target)).await
 	}
 
-	/// Play `track` through `decoder`, starting with `first`, already read from it.
+	/// Play `track` through `decoder`, starting with `first`, already read from it. Reports whether
+	/// playback stopped at the end [`Control`] declares, rather than with the track.
 	pub fn resume<D: Decoder>(
 		self,
 		first: Option<Read>,
 		track: Track,
 		decoder: D,
 		estimate: kio::Lock<Target>,
-	) -> impl Future<Output = anyhow::Result<()>> {
+	) -> impl Future<Output = anyhow::Result<bool>> {
 		// Take over the target before the outgoing rendition stops, even
 		// though its decoder must release the picture queue before we run.
 		let role = self.presentation.track(moq_mux::container::Kind::Video);
@@ -266,7 +318,7 @@ impl<O: Output> Video<O> {
 		estimate: kio::Lock<Target>,
 		role: moq_mux::sync::Track,
 		mut encoder: Option<Duration>,
-	) -> anyhow::Result<()> {
+	) -> anyhow::Result<bool> {
 		struct Screen<'a, O: Output>(&'a O);
 		impl<O: Output> Drop for Screen<'_, O> {
 			fn drop(&mut self) {
@@ -278,6 +330,7 @@ impl<O: Output> Video<O> {
 			Screen(&self.output)
 		});
 		let run = Run::default();
+		let control = self.control.clone();
 		let closed = std::sync::atomic::AtomicBool::new(false);
 		// One segment per encoder between declared ends, oldest first.
 		let buffers = kio::Shared::new(VecDeque::from([Segment::default()]));
@@ -296,6 +349,7 @@ impl<O: Output> Video<O> {
 			let schedule = self.presentation.consume();
 			let mut shared = schedule.delay();
 			let mut held = Duration::ZERO;
+			let mut declared_end = control.end();
 			let follow = |track: &mut Track, held: &mut Duration, shared: Duration| {
 				let next = self.held(shared);
 				if next != *held {
@@ -307,6 +361,17 @@ impl<O: Output> Video<O> {
 			// The group of a declared end no later group has followed yet. The media
 			// buffered before the end still plays out.
 			let mut end = None;
+			// The first group opening at or past the window's end. Its leading pictures may still
+			// present before the end, but no later group's do.
+			let mut beyond = None;
+			// Whether reading stopped at the window's end.
+			let mut window = false;
+			// The latest picture read, and the shortest step between two that were each the latest.
+			let mut last: Option<Duration> = None;
+			let mut step: Option<Duration> = None;
+			// Whether the track finished with its last picture lasting to the window's end, which the
+			// clock has yet to pass.
+			let mut finished = false;
 
 			loop {
 				// Stop reading while media queued behind the front segment arrived more
@@ -330,7 +395,8 @@ impl<O: Output> Video<O> {
 							.any(|segment| segment.span() > retention(held).max(DELAY_MAX))
 						|| buffers.iter().map(|segment| segment.held()).sum::<usize>() > self.max_held
 				};
-				while full(&buffers.read(), held) {
+				let mut over = false;
+				while !over && full(&buffers.read(), held) {
 					tokio::select! {
 						_ = buffers.wait(|queue| if full(queue, held) { Poll::Pending } else { Poll::Ready(()) }) => {}
 						Ok(next) = delay_changed(&self.delay, encoder) => {
@@ -341,13 +407,21 @@ impl<O: Output> Video<O> {
 							shared = delay;
 							follow(&mut track, &mut held, shared);
 						}
+						_end = control.end_changed(declared_end) => {
+							declared_end = control.end();
+							continue;
+						}
+						() = window_closed(&schedule, declared_end) => over = true,
 					}
 				}
-				let read = if let Some(read) = first.take() {
+				let read = if over {
+					window = true;
+					None
+				} else if let Some(read) = first.take() {
 					Some(read)
 				} else {
 					let read = tokio::select! {
-						read = track.read() => read?,
+						read = track.read(), if !finished => read?,
 						Ok(next) = delay_changed(&self.delay, encoder) => {
 							encoder = next;
 							target(encoder);
@@ -357,6 +431,14 @@ impl<O: Output> Video<O> {
 							shared = delay;
 							follow(&mut track, &mut held, shared);
 							continue;
+						}
+						_end = control.end_changed(declared_end) => {
+							declared_end = control.end();
+							continue;
+						}
+						() = window_closed(&schedule, declared_end) => {
+							window = true;
+							None
 						}
 					};
 					if let Some(item) = &read
@@ -377,8 +459,39 @@ impl<O: Output> Video<O> {
 					}
 					read
 				};
-				let pictures_restart =
-					(self.frames.read().pictures.iter()).any(|picture| picture.restart() && picture.run == run);
+				// A finished track that filled its window leaves it at the end, as an open one does. Only
+				// one that finished sooner leaves the rest to another rendition.
+				if read.is_none()
+					&& !window && let Some((last, end)) = last.zip(declared_end)
+					&& last.saturating_add(step.unwrap_or_default().max(DECODE_AHEAD)) >= end
+				{
+					finished = true;
+					buffers.lock().back_mut().unwrap().ended = true;
+					self.frames.lock().wake();
+					continue;
+				}
+				if let Some(Read::Frame { frame, .. }) = &read
+					&& let Ok(at) = Duration::try_from(frame.timestamp)
+					&& last.is_none_or(|last| at > last)
+				{
+					let since = last.map(|last| at - last);
+					step = step.into_iter().chain(since).min();
+					last = Some(at);
+				}
+				let read = read.filter(|read| {
+					if let (Read::Frame { group, frame, .. }, Some(end)) = (read, declared_end)
+						&& frame.keyframe && Duration::try_from(frame.timestamp).is_ok_and(|at| at >= end)
+					{
+						window = *beyond.get_or_insert(*group) < *group;
+					}
+					!window
+				});
+				let pictures_restart = self
+					.frames
+					.read()
+					.pictures
+					.iter()
+					.any(|picture| picture.restart() && picture.run == run);
 				let mut buffers = buffers.lock();
 				let before = buffers.front().unwrap().generation;
 				let ended = match read {
@@ -440,6 +553,11 @@ impl<O: Output> Video<O> {
 					Some(_) => false,
 					None => {
 						closed.store(true, std::sync::atomic::Ordering::Relaxed);
+						if let Some(end) = declared_end {
+							for segment in buffers.iter_mut() {
+								segment.truncate(end);
+							}
+						}
 						buffers.back_mut().unwrap().ended = true;
 						true
 					}
@@ -459,7 +577,7 @@ impl<O: Output> Video<O> {
 					break;
 				}
 			}
-			Ok::<_, anyhow::Error>(())
+			Ok::<_, anyhow::Error>(window)
 		};
 		let decode = async {
 			let mut between_segments = false;
@@ -507,13 +625,18 @@ impl<O: Output> Video<O> {
 					let mut frames = self.frames.lock();
 					seen = frames.wake;
 					let queue = &mut frames.pictures;
+					// An end tightened since they were decoded takes them off the screen's queue too.
+					if let Some(end) = control.end() {
+						let outside = |at| Duration::try_from(at).is_ok_and(|at| at >= end);
+						pending.retain(|frame: &moq_video::Frame| !outside(frame.timestamp));
+						queue.retain(|picture| picture.run != run || !outside(picture.timestamp()));
+					}
 					let presentation = &self.presentation.consume().video();
 					let now = Instant::now();
 					let mut placed = false;
 					while !pending.is_empty() && vacancy(queue, presentation).is_none_or(|at| at <= now) {
 						if queue.len() >= MAX_FRAMES {
 							let skipped = queue.pop_front();
-							// The restart passes to the next picture of its own run, not to another's.
 							if let Some(skipped) = skipped.as_ref().filter(|skipped| skipped.restart()) {
 								match queue.iter_mut().find(|picture| picture.run == skipped.run) {
 									Some(next) => next.mark_restart(),
@@ -662,15 +785,19 @@ impl<O: Output> Video<O> {
 					// A codec returns display order, so a picture held before one it
 					// returned was dropped rather than delayed.
 					held.retain(|held| held.0 > frame.timestamp);
-					if !below(frame.timestamp) {
+					let at = Duration::try_from(frame.timestamp).ok();
+					let end = self.control.end();
+					let in_window = at.is_none_or(|at| self.start.is_none_or(|start| at >= start))
+						&& at.is_none_or(|at| end.is_none_or(|end| at < end));
+					if in_window && !below(frame.timestamp) {
 						pending.push_back(frame);
 					}
 				}
 			}
 			Ok::<_, anyhow::Error>(())
 		};
-		tokio::try_join!(receive, decode)?;
-		Ok(())
+		let (window, ()) = tokio::try_join!(receive, decode)?;
+		Ok(window)
 	}
 }
 

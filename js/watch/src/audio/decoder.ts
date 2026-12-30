@@ -168,6 +168,8 @@ type Attempt = {
 	active: Signal<boolean>;
 	// Whether a declared end is waiting to hand over. See #yield.
 	yielding?: boolean;
+	// Catalog-declared exclusive end in microseconds. This is live state and may tighten in place.
+	end?: number;
 	identity: string;
 	order: Moq.Track.Order;
 	// The DVR origin it reads from, so a seek replaces it.
@@ -413,6 +415,7 @@ export class Decoder {
 		this.#signals.run(this.#runWorklet.bind(this));
 		this.#signals.run(this.#runEnabled.bind(this));
 		this.#signals.run(this.#runLatency.bind(this));
+		this.#signals.run(this.#runWindow.bind(this));
 		this.#signals.cleanup(() => this.#active?.effect.close());
 		this.#signals.run(this.#runDecoder.bind(this));
 		this.#signals.run(this.#runStalls.bind(this));
@@ -422,6 +425,36 @@ export class Decoder {
 				!effect.get(this.#pending) && !effect.get(this.source.pending) && effect.get(this.#finish) === "played",
 			),
 		);
+	}
+
+	// A catalog end is mutable state on every rendition being read, one still warming up included. Cut
+	// decoded and ring data in place so tightening it never recreates the decoder or clears a
+	// successor's samples.
+	#runWindow(effect: Effect): void {
+		// Activation sets the phase, so a promoted attempt's end is armed below.
+		effect.get(this.#phase);
+		const pending = effect.get(this.#pending);
+		const ring = effect.get(this.#ring);
+		const catalog = effect.get(this.source.out.catalog);
+		const active = this.#active;
+		if (pending) tighten(pending, catalog);
+		if (!active) return;
+		const tightened = tighten(active, catalog);
+		const end = active.end;
+		if (end === undefined || !ring) return;
+		if (tightened) {
+			const written = this.#decodeBuffered.peek().at(-1)?.end.asMicros() ?? 0;
+			ring.truncate(end);
+			this.#truncateDecodeBuffered(Duration.micros(end));
+			// Nothing more is written once the end is, so the ring runs dry into silence there.
+			if (written >= end) this.#declare(end, ring);
+		}
+		// Otherwise the clock closes it, since a declared end stops the ring from following the clock.
+		effect.spawn(async () => {
+			if ((await this.#track.wait(Duration.micros(end), effect.abort)) && !effect.abort.aborted) {
+				this.#declare(end, ring);
+			}
+		});
 	}
 
 	/**
@@ -967,6 +1000,12 @@ export class Decoder {
 		const preSkip = config.codec === "opus" && header ? Catalog.Opus.preSkip(header) : 0;
 		// A history read starts a warmup early, and plays from its playhead.
 		terminal.clear(preSkip, warmup(config).asMicros(), attempt.playhead);
+		if (config.start !== undefined) {
+			const start = Catalog.micros(config.start, config.timescale);
+			if (start !== undefined)
+				terminal.clear(preSkip, warmup(config).asMicros(), Math.max(attempt.playhead ?? 0, start));
+		}
+		tighten(attempt, this.source.out.catalog.peek());
 		const description = decoderDescription(config.codec, header);
 		// Where the PCM written so far ends, in microseconds.
 		let written: number | undefined;
@@ -1028,6 +1067,12 @@ export class Decoder {
 				continue;
 			}
 			const { frame } = next;
+			if (attempt.end !== undefined && frame.timestamp.asMicros() >= attempt.end) {
+				if (!(await play(order.flush()))) return;
+				this.#declare(attempt.end);
+				await this.#onFinish(attempt, decoder, () => written);
+				break;
+			}
 			attempt.reached = next.group;
 
 			// Classify ingress before decoder backpressure changes the delivery clock.
@@ -1356,7 +1401,7 @@ export class Decoder {
 		// decoding just because there was no decoded frame to cut over on.
 		if (!attempt.active.peek()) this.#takeover(attempt, Duration.ZERO);
 		this.#finish.set("read");
-		const end = written();
+		const end = attempt.end === undefined ? written() : Math.min(written() ?? attempt.end, attempt.end);
 		this.#declare(end ?? 0);
 		if (end !== undefined) await this.#track.wait(Duration.micros(end), effect.abort);
 		if (effect.abort.aborted) return;
@@ -1585,6 +1630,17 @@ export class Decoder {
 		this.#signals.close();
 		this.#out.jitter.set(undefined);
 	}
+}
+
+// Tighten an attempt's end to its catalog entry's, reporting whether it moved. An end only moves
+// earlier, and one that was declared stays when the entry leaves the catalog.
+function tighten(attempt: Attempt, catalog: Catalog.Audio | undefined): boolean {
+	const config = catalog?.renditions[attempt.key.id];
+	const end = Catalog.micros(config?.end, config?.timescale);
+	if (end === undefined || (attempt.end !== undefined && end >= attempt.end)) return false;
+	attempt.end = end;
+	attempt.terminal.close(end);
+	return true;
 }
 
 // Fold a pending replacement's arrival into its trail.

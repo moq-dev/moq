@@ -383,17 +383,50 @@ test("an entry version is needed only for misread fields", () => {
 	expect(JSON.stringify(encode(carried))).not.toContain("version");
 });
 
+test("windowed renditions write entry version 5 and omit the default timescale", () => {
+	const parsed = RootSchema.parse({
+		video: { renditions: { hd: { ...avc, start: 100, end: 200 } } },
+		audio: { renditions: { en: { ...opus, start: 100, timescale: 48_000 } } },
+		text: { renditions: { captions: { format: "utf8", container: { kind: "legacy" }, end: 200 } } },
+	});
+	const written = encode(parsed) as Root & {
+		video: { renditions: Record<string, { version?: number; timescale?: number }> };
+	};
+	expect(written.version).toBeUndefined();
+	expect(written.video.renditions.hd?.version).toBe(5);
+	expect(written.video.renditions.hd?.timescale).toBeUndefined();
+	const audio = written.audio?.renditions.en as { version?: number; timescale?: number } | undefined;
+	const text = written.text?.renditions.captions as { version?: number } | undefined;
+	expect(audio?.version).toBe(5);
+	expect(audio?.timescale).toBe(48_000);
+	expect(text?.version).toBe(5);
+
+	for (const bad of [
+		{ ...avc, timescale: 0 },
+		{ ...avc, timescale: null },
+		{ ...avc, timescale: 4_294_967_296 },
+		{ ...avc, start: 201, end: 200 },
+	]) {
+		expect(() => RootSchema.parse({ video: { renditions: { bad } } })).toThrow();
+	}
+});
+
 // An entry a newer draft defines is skipped and reported, even one this reader would call
 // malformed, while the rest of the catalog plays.
 test("a newer entry is skipped", () => {
 	const catalog = {
-		video: { renditions: { compat: avc, next: { version: 5, codec: 42 } } },
+		video: { renditions: { compat: avc, next: { version: 6, codec: 42 } } },
 		audio: { renditions: { next: { version: 6 } } },
-		text: { renditions: { next: { version: 5 } } },
-		thumbnail: { renditions: { next: { version: 5 } } },
-		json: { tracks: { next: { version: 5 } } },
-		binary: { tracks: { next: { version: 5, mode: [] } } },
-		include: { next: { version: 5, broadcast: 7 } },
+		text: { renditions: { next: { version: 6 } } },
+		thumbnail: {
+			renditions: {
+				old: { version: 5, mime: "image/jpeg", width: 1, height: 1 },
+				next: { version: 6 },
+			},
+		},
+		json: { tracks: { next: { version: 6 } } },
+		binary: { tracks: { next: { version: 6, mode: [] } } },
+		include: { next: { version: 6, broadcast: 7 } },
 	};
 	const parsed = RootSchema.parse(catalog);
 	expect(Object.keys(parsed.video?.renditions ?? {})).toEqual(["compat"]);
@@ -401,13 +434,13 @@ test("a newer entry is skipped", () => {
 	expect(parsed.include).toEqual({});
 	expect(skipped(parsed)).toEqual({
 		version: 6,
-		video: { next: 5 },
+		video: { next: 6 },
 		audio: { next: 6 },
-		text: { next: 5 },
-		thumbnail: { next: 5 },
-		json: { next: 5 },
-		binary: { next: 5 },
-		include: { next: 5 },
+		text: { next: 6 },
+		thumbnail: { old: 5, next: 6 },
+		json: { next: 6 },
+		binary: { next: 6 },
+		include: { next: 6 },
 	});
 
 	// Never written, so a republish lists only what this reader read.

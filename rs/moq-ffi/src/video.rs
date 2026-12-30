@@ -1536,6 +1536,9 @@ fn video_config(catalog_video: crate::media::MoqVideo) -> Result<hang::catalog::
 	}
 
 	let mut config = hang::catalog::VideoConfig::new(codec);
+	config.start = catalog_video.start;
+	config.end = catalog_video.end;
+	config.timescale = catalog_video.timescale;
 	config.label = catalog_video.label;
 	config.track = catalog_video.track;
 	config.description = catalog_video.description.map(Into::into);
@@ -1680,6 +1683,9 @@ mod decode_tests {
 
 	fn catalog_video(codec: &str) -> MoqVideo {
 		MoqVideo {
+			start: None,
+			end: None,
+			timescale: 1000,
 			preference: 0,
 			label: None,
 			broadcast: None,

@@ -3,10 +3,10 @@
 ## Goal
 
 When a publisher cleanly finishes a track, its catalog entry stays listed with
-the rendition window [hang rendition windows](/quest/0.23/hang-rendition-window.md)
-defines: `start` at its first frame's presentation time and `end` at its last
-frame's exclusive presentation end. This covers every track kind, video, audio,
-text, and data tracks, across Rust (`rs/hang`, and `rs/moq-mux`'s catalog
+the rendition presentation window: `start` at its first frame's presentation
+time and `end` at its last frame's exclusive presentation end, with
+`timescale` defaulting to milliseconds. This covers every track kind, video,
+audio, text, and data tracks, across Rust (`rs/hang`, and `rs/moq-mux`'s catalog
 lifecycle and importers), JS (`js/hang`), and the hang draft
 (`drafts/draft-lcurley-moq-hang.md`).
 
@@ -28,9 +28,9 @@ Boundaries:
 - A finished entry carries entry `version: 5`, as the required quest rules for
   any window, so a hang-04 reader skips it; that compatibility cost and its
   fallback (an unwindowed rendition alongside) are the required quest's.
-- Retained finished entries leave the catalog under the broadcast-level
-  retention cutoff that hang rendition windows defines, so the catalog stays
-  bounded however many tracks a broadcast finishes.
+- Retained finished entries leave the catalog under this quest's broadcast-level
+  retention cutoff, so the catalog stays bounded however many tracks a broadcast
+  finishes.
 
 ## Plan
 
@@ -41,11 +41,21 @@ across Rust, JS, and the hang draft (rejected for that PR: holding the last
 caption a fixed time past its start; a single-frame flash on the first tick
 past it).
 
-This builds on [hang rendition windows](/quest/0.23/hang-rendition-window.md),
-which owns the field shape (`start`, `end`, `timescale`), entry `version: 5`,
-the retention cutoff, and playhead-aware selection. It sits in `0.23`
-beside it, since `RELEASE.md` counts any change to the hang catalog JSON as a
-wire change.
+The presentation-window fields (`start`, `end`, and `timescale`) and entry
+`version: 5` compatibility rule are part of the same Hang catalog change. This
+quest owns the finished-track lifecycle and the broadcast-level retention
+cutoff. It sits in `0.23` because `RELEASE.md` counts any change to the Hang
+catalog JSON as a wire change.
+
+### Retention ownership
+
+`moq-lite` `Max Age` cannot expire a single-turn retired track without a
+successor group on that track. Publishers therefore apply a broadcast-level
+history cutoff here, using both a duration from current media or wall time and a
+maximum count `N` of retained ended renditions. The oldest ended renditions are
+evicted first, together with their catalog entries and underlying media tracks.
+This policy is independent of the Hang window fields and keeps publisher
+catalogs and track caches bounded.
 
 Schema (`drafts/draft-lcurley-moq-hang.md`, `rs/hang`, `js/hang`):
 
@@ -96,10 +106,6 @@ Tests:
   trailing clear, and check the player draws it until the track's end.
 - `moq-mux` lifecycle tests: a clean finish sets the window and keeps the entry,
   a reset removes it, and a data track entry gets the same window.
-
-## Required
-
-- [Hang rendition windows](/quest/0.23/hang-rendition-window.md) - defines `start`, `end`, `timescale`, and the retention cutoff this sets on a clean finish
 
 ## Related
 

@@ -116,6 +116,18 @@ test("a gap reapplies Opus pre-skip in the resumed epoch", () => {
 	expect(resumed).toEqual({ timestamp: 1_000_000, frameOffset: 312, frames: 648 });
 });
 
+test("a catalog end outlives the endpoints and epochs before it", () => {
+	const terminal = new Terminal();
+	terminal.close(5_010_000);
+	terminal.clear();
+	update(terminal, frame(0n, 0));
+	update(terminal, end(1n, 20_000));
+	update(terminal, frame(2n, 5_000_000));
+	expect(terminal.end).toBeUndefined();
+	expect(terminal.span({ timestamp: 5_000_000, sampleRate: 48_000, numberOfFrames: 960 }).frames).toBe(480);
+	expect(terminal.playable(Duration.micros(5_020_000), undefined)).toBe(false);
+});
+
 test("an endpoint does not trim media resumed in a later group", () => {
 	const terminal = new Terminal();
 	update(terminal, frame(0n, 0));

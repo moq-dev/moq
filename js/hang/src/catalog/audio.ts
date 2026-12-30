@@ -6,6 +6,8 @@ import { type Hex, hexSchema } from "./hex.ts";
 import { type U53, u53Schema } from "./integers.ts";
 import { type RelativeBroadcast, RelativeBroadcastSchema } from "./path.ts";
 import { codecNumber, countSchema, renditions } from "./section.ts";
+import { ENTRY_VERSION } from "./version.ts";
+import { contains, type WindowTimestamp } from "./window.ts";
 
 /**
  * Whether `codec` parses: an AAC string names its object type, while any other string is carried
@@ -19,6 +21,9 @@ function codecValid(codec: string): boolean {
 const AudioConfigFields: z.ZodMiniType<AudioConfig> = z.object({
 	broadcast: z.optional(RelativeBroadcastSchema),
 	track: z.optional(z.string()),
+	start: z.optional(u53Schema),
+	end: z.optional(u53Schema),
+	timescale: z.optional(countSchema),
 
 	label: z.optional(z.string()),
 
@@ -67,6 +72,7 @@ const AudioConfigFields: z.ZodMiniType<AudioConfig> = z.object({
  * Mirrors WebCodecs AudioDecoderConfig (https://w3c.github.io/webcodecs/#audio-decoder-config).
  */
 export const AudioConfigSchema: z.ZodMiniType<AudioConfig> = AudioConfigFields.check(
+	z.refine((c) => c.end === undefined || c.start === undefined || c.end >= c.start, "rendition end precedes start"),
 	z.refine((c) => c.codec !== "pcm" || c.description === undefined, "PCM must omit description"),
 	z.refine(
 		(c) => c.codec !== "pcm" || c.bitrate === undefined || c.bitrate === c.sampleRate * c.numberOfChannels * 32,
@@ -85,7 +91,7 @@ function isAmbisonic(channels: number): boolean {
 
 /** Schema for the catalog audio section: a map of rendition ID to rendition config. */
 export const AudioSchema: z.ZodMiniType<Audio> = z.object({
-	renditions: renditions(AudioConfigSchema),
+	renditions: renditions(AudioConfigSchema, "rendition", ENTRY_VERSION),
 } satisfies Shape<Audio>);
 
 /** The catalog audio section. */
@@ -110,6 +116,12 @@ export type AudioConfig = {
 	 * catalog). Absent means the ID is the track name. Resolve it with `track`.
 	 */
 	track?: string | undefined;
+	/** Inclusive presentation start in `timescale` units. */
+	start?: U53 | undefined;
+	/** Exclusive presentation end in `timescale` units. */
+	end?: U53 | undefined;
+	/** Presentation units per second, defaulting to 1000 (milliseconds). */
+	timescale?: U53 | undefined;
 	/** Human-readable rendition name for track pickers. */
 	label?: string | undefined;
 	/** The BCP-47 language tag (e.g. "en", "es-419"), if known. */
@@ -186,4 +198,9 @@ export function ranked(renditions: Record<string, AudioConfig>): [string, AudioC
 			compareNumber(left[1].numberOfChannels, right[1].numberOfChannels) ||
 			compareName(left[0], right[0]),
 	);
+}
+
+/** Rank only renditions whose presentation window covers `playhead`. */
+export function rankedAt(renditions: Record<string, AudioConfig>, playhead: WindowTimestamp): [string, AudioConfig][] {
+	return ranked(renditions).filter(([, config]) => contains(config, playhead));
 }

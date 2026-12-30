@@ -242,6 +242,11 @@ export class TranscriptOverlay {
 		}
 	}
 
+	/** Remove every queued revision, such as when the selected rendition reaches its catalog end. */
+	clear(): void {
+		for (const key of [...this.#segments.keys()]) this.#remove(key);
+	}
+
 	#draw(caption: Caption, timeline: Timeline, t: number): void {
 		const view = timeline.view(t);
 		const shown = caption.view;

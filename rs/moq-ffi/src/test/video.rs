@@ -1208,6 +1208,9 @@ async fn video_subscribe_configuration_boundary() {
 		("unknown", None, false),
 	] {
 		let config = MoqVideo {
+			start: None,
+			end: None,
+			timescale: 1000,
 			codec: codec.into(),
 			description,
 			enabled: true,

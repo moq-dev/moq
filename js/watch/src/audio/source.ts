@@ -1,9 +1,10 @@
 import { Duration } from "@moq/clock";
-import type * as Catalog from "@moq/hang/catalog";
+import * as Catalog from "@moq/hang/catalog";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { BroadcastReader } from "../broadcast.ts";
 import { SupportProbe } from "../support-probe.ts";
 import type { Origin } from "../sync.ts";
+import { Openings, type Playhead, select, UNPLACED, windowed } from "../window.ts";
 import { decoderConfigKey } from "./config.ts";
 import { choose } from "./selection.ts";
 import { accepted } from "./supported.ts";
@@ -21,6 +22,9 @@ export type Target = {
 export type SourceInput = {
 	/** The broadcast to read audio from. */
 	broadcast: Getter<BroadcastReader | undefined>;
+
+	/** @internal Where playback is, for choosing among rendition presentation windows. */
+	playhead: Getter<Playhead>;
 
 	/** The desired audio rendition or language. */
 	target: Getter<Target | undefined>;
@@ -88,17 +92,22 @@ export class Source {
 	/** The sequence of the catalog snapshot the selection came from, set with it. @internal */
 	readonly snapshot: Getter<number | undefined> = this.#snapshot;
 
+	// Which presentation windows carry media, for a join before the clock is placed.
+	#openings = new Openings();
+
 	#signals = new Effect();
 
 	constructor(props?: SourceProps) {
 		this.in = {
 			broadcast: getter(props?.broadcast),
+			playhead: getter(props?.playhead ?? UNPLACED),
 			target: getter(props?.target),
 		};
 
 		this.#signals.run(this.#runCatalog.bind(this));
 		this.#signals.run(this.#runSupported.bind(this));
 		this.#signals.run(this.#runSelected.bind(this));
+		this.#signals.run(this.#runOpenings.bind(this));
 	}
 
 	#runCatalog(effect: Effect): void {
@@ -133,18 +142,42 @@ export class Source {
 		const target = effect.get(this.in.target);
 
 		const available = effect.get(this.#out.available);
+		const placed = windowed(available);
+		const playhead = placed ? effect.get(this.in.playhead) : UNPLACED;
 		const { broadcast, origin, snapshot } = effect.get(this.#probe.tag);
-		const track = choose(available, target, globalThis.navigator?.languages ?? []);
+		const showing = select(available, playhead, effect.get(this.#openings.begun));
+		const track = choose(showing, target, globalThis.navigator?.languages ?? []);
 		// Even an empty selection belongs to its catalog, so a seek to it moves on.
 		effect.set(this.#from, broadcast);
 		effect.set(this.#origin, origin);
 		effect.set(this.#snapshot, snapshot);
-		if (track === undefined) return;
+		if (track === undefined) {
+			// A support probe can briefly have no available rendition while it replaces its result.
+			// Keep the running unwindowed selection through that transient state, but clear a genuine
+			// playhead miss so a retained ended rendition cannot keep playing.
+			if (placed) {
+				effect.set(this.#out.track, undefined);
+				effect.set(this.#out.config, undefined);
+				effect.set(this.#out.jitter, undefined);
+			}
+			return;
+		}
 
 		const config = available[track];
 		effect.set(this.#out.track, track);
 		effect.set(this.#out.config, config);
 		effect.set(this.#out.jitter, config.jitter !== undefined ? Duration.millis(config.jitter) : undefined);
+	}
+
+	#runOpenings(effect: Effect): void {
+		const available = effect.get(this.#out.available);
+		const playhead = windowed(available) ? effect.get(this.in.playhead) : UNPLACED;
+		this.#openings.run(
+			effect,
+			effect.get(this.in.broadcast),
+			Catalog.Audio.ranked(available).filter(([, config]) => config.enabled !== false),
+			playhead,
+		);
 	}
 
 	/** Stop and release everything this holds. */

@@ -416,6 +416,8 @@ pub(crate) fn video(media: &crate::media::Media<Recorder>, max_delay: Duration) 
 		min_delay: max_delay,
 		max_held: crate::buffer::MAX_HELD,
 		delay: kio::Producer::new(None).consume(),
+		start: None,
+		control: crate::video::Control::new(None),
 	}
 }
 

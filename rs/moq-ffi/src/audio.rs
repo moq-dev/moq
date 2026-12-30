@@ -825,6 +825,9 @@ fn audio_config(catalog_audio: crate::media::MoqAudio) -> Result<hang::catalog::
 	}
 
 	let mut config = hang::catalog::AudioConfig::new(codec, catalog_audio.sample_rate, catalog_audio.channel_count);
+	config.start = catalog_audio.start;
+	config.end = catalog_audio.end;
+	config.timescale = catalog_audio.timescale;
 	config.label = catalog_audio.label;
 	config.track = catalog_audio.track;
 	config.bitrate = catalog_audio.bitrate;
@@ -925,6 +928,9 @@ mod tests {
 
 	fn catalog_audio(codec: &str) -> MoqAudio {
 		MoqAudio {
+			start: None,
+			end: None,
+			timescale: 1000,
 			label: None,
 			broadcast: None,
 			track: None,

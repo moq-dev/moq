@@ -139,6 +139,23 @@ impl Buffer {
 		before - self.frames.len()
 	}
 
+	/// Drop the frames after the last one presenting before `end`. One at or past it that an
+	/// earlier picture follows stays, since that picture may reference it.
+	pub fn truncate(&mut self, end: Duration) {
+		while let Some(frame) = self.frames.back() {
+			let timestamp = frame.timestamp;
+			if Duration::try_from(timestamp).is_ok_and(|at| at < end) {
+				break;
+			}
+			self.bytes -= frame.payload.len();
+			self.keyframes -= usize::from(frame.keyframe);
+			self.frames.pop_back();
+			if self.oldest.back() == Some(&timestamp) {
+				self.oldest.pop_back();
+			}
+		}
+	}
+
 	/// Append a frame, tracking its bytes and the earliest presentation time.
 	fn index(&mut self, frame: Frame) {
 		while self.oldest.back().is_some_and(|at| *at > frame.timestamp) {

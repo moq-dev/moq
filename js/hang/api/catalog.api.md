@@ -14,6 +14,7 @@ import { output } from "zod/mini";
 
 export const Audio: {
 	ranked: (renditions: Record<string, AudioConfig>) => [string, AudioConfig][];
+	rankedAt: (renditions: Record<string, AudioConfig>, playhead: WindowTimestamp) => [string, AudioConfig][];
 };
 
 export type Audio = {
@@ -29,6 +30,7 @@ export type AudioConfig = {
 	delay?: U53 | undefined;
 	description?: Hex | undefined;
 	enabled?: boolean | undefined;
+	end?: U53 | undefined;
 	jitter?: U53 | undefined;
 	label?: string | undefined;
 	lang?: string | undefined;
@@ -36,6 +38,8 @@ export type AudioConfig = {
 	numberOfChannels: U53;
 	preference?: number | undefined;
 	sampleRate: U53;
+	start?: U53 | undefined;
+	timescale?: U53 | undefined;
 	track?: string | undefined;
 	warmup?: U53 | undefined;
 };
@@ -129,6 +133,8 @@ export type Container = {
 export const ContainerSchema: ZodMiniType<Container>;
 
 export const DEFAULT_FORMAT: Format;
+
+export const DEFAULT_TIMESCALE: 1000;
 
 export class DuplicateRendition extends Error {
 	constructor(id: string);
@@ -280,11 +286,14 @@ export type TextConfig = {
 	channel?: string | undefined;
 	container: Container;
 	delay?: U53 | undefined;
+	end?: U53 | undefined;
 	format: string;
 	jitter?: U53 | undefined;
 	label?: string | undefined;
 	lang?: string | undefined;
 	role: TextRole;
+	start?: U53 | undefined;
+	timescale?: U53 | undefined;
 	track?: string | undefined;
 };
 
@@ -392,6 +401,7 @@ export const Video: {
 	expectedBitrate: (config: VideoConfig) => number | undefined;
 	orientation: (section: Video, config: VideoConfig) => "landscape" | "portrait" | undefined;
 	ranked: (renditions: Record<string, VideoConfig>) => [string, VideoConfig][];
+	rankedAt: (renditions: Record<string, VideoConfig>, playhead: WindowTimestamp) => [string, VideoConfig][];
 	typicalBitrate: (pixels: number, framerate: number, codec: string) => number;
 };
 
@@ -418,6 +428,7 @@ export type VideoConfig = {
 	displayAspectHeight?: U53 | undefined;
 	displayAspectWidth?: U53 | undefined;
 	enabled?: boolean | undefined;
+	end?: U53 | undefined;
 	framerate?: number | undefined;
 	interlaced?: boolean | undefined;
 	jitter?: U53 | undefined;
@@ -426,7 +437,9 @@ export type VideoConfig = {
 	preference?: number | undefined;
 	projection?: Projection | undefined;
 	reorder?: U8 | undefined;
+	start?: U53 | undefined;
 	stereo?: string | undefined;
+	timescale?: U53 | undefined;
 	track?: string | undefined;
 };
 
@@ -438,17 +451,30 @@ export type WatchConfig = {
 	delay?: Duration;
 };
 
+export type WindowTimestamp = {
+	timescale: number;
+	value: number;
+};
+
 export function checkRenditions(root: Root): Root;
 
 export function checkResolvable(root: Root, base: Path.Valid): Root;
 
 export function containerSupported(container: Container): boolean;
 
+export function contains(config: {
+	end?: U53;
+	start?: U53;
+	timescale?: number;
+}, timestamp: WindowTimestamp): boolean;
+
 export function detectFormat(name: string): Format | undefined;
 
 export function encode(root: Root): Root;
 
 export function extend<S extends $ZodLooseShape>(sections: S): ZodMiniType<Root & output<ZodMiniObject<S>>>;
+
+export function micros(value: U53 | undefined, timescale?: number): number | undefined;
 
 export function modeSupported(mode: Mode): mode is KnownMode;
 

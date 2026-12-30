@@ -27,8 +27,8 @@ export type RecordOptions = {
 	audioGroup?: number;
 	/** The audio rendition's catalog warmup, in ms. */
 	warmup?: number;
-	/** Publish a utf8 caption per second, reading `<session>:<second>`. */
-	captions?: boolean;
+	/** Publish a utf8 caption per second, reading `<session>:<second>`, within a presentation window if given. */
+	captions?: boolean | { start?: number; end?: number };
 	/** Code every other picture after a keyframe as a B-frame, fed after the one following it. */
 	bframes?: boolean;
 	/** The bytes of each picture, a few unless set. */
@@ -109,6 +109,7 @@ export function record(origin: Origin.Producer, options: RecordOptions = {}) {
 									...cc.track,
 									format: "utf8",
 									container: { kind: "legacy" },
+									...(options.captions === true ? {} : options.captions),
 								}),
 							},
 						}

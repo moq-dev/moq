@@ -307,6 +307,9 @@ fn rendition(id: &str, container: MoqContainer) -> MoqRendition {
 	MoqRendition::Video {
 		id: id.into(),
 		config: MoqVideo {
+			start: None,
+			end: None,
+			timescale: 1000,
 			preference: 0,
 			label: None,
 			broadcast: None,
@@ -339,6 +342,9 @@ fn sibling_audio(reference: &str) -> crate::media::MoqAudio {
 	use crate::media::{MoqAudio, MoqContainer};
 
 	MoqAudio {
+		start: None,
+		end: None,
+		timescale: 1000,
 		label: None,
 		broadcast: Some(reference.to_string()),
 		track: None,

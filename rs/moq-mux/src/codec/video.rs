@@ -459,15 +459,32 @@ impl Catalog {
 	/// less or none keeps it, and one declaring more fails: frames reordered that deep would
 	/// break the bound consumers already clock the track by. A minted track declares its own.
 	pub(crate) fn publish(&mut self, track: &mut Track, mut config: hang::catalog::VideoConfig) -> crate::Result<()> {
+		// The bitstream resolver rebuilds this config on every sequence header, without the
+		// presentation window only the catalog carries. A window is part of a track's identity, so
+		// fill it in before comparing, and keep it only for the track that declared it.
+		if let Ok(published) = track.config()
+			&& config.start.is_none()
+			&& config.end.is_none()
+			&& (published.start.is_some() || published.end.is_some())
+		{
+			let mut windowed = config.clone();
+			windowed.start = published.start;
+			windowed.end = published.end;
+			windowed.timescale = published.timescale;
+			if published.same_identity(&windowed) {
+				config = windowed;
+			}
+		}
 		self.resolved = Some(config.clone());
 		self.hdr.apply(&mut config.color);
 		self.hint.apply(&mut config);
 		config.enabled = self.enabled;
-		// A new decoder identity mints a new track, whose bound starts over.
+		// A new decoder identity mints a new track, whose bound starts over. The published config
+		// decides, since a window may have been declared on it since the last publish.
 		let declared = self
 			.last
 			.as_ref()
-			.filter(|last| last.same_identity(&config))
+			.filter(|_| track.config().is_ok_and(|published| published.same_identity(&config)))
 			.and_then(|last| last.reorder);
 		if let Some(declared) = declared {
 			match config.reorder {
@@ -680,5 +697,55 @@ mod tests {
 		assert_eq!(track.name(), "video");
 		assert_eq!(track.demand().name(), "video/2");
 		let _finished = track.finish().unwrap();
+	}
+
+	/// A sequence header re-resolves the config without the window the catalog declares, which must
+	/// neither erase it nor read as another track.
+	#[test]
+	fn a_republish_keeps_the_presentation_window() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
+		let raw = broadcast
+			.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let wire = crate::catalog::hang::Wire::legacy(crate::container::Kind::Video);
+		let mut config = hang::catalog::VideoConfig::new("avc1.42c01e".parse::<hang::catalog::VideoCodec>().unwrap());
+		config.reorder = Some(1);
+		let mut windowed = config.clone();
+		windowed.start = Some(90_000);
+		windowed.end = Some(180_000);
+		windowed.timescale = 90_000;
+		let mut track = catalog.video(raw, wire, Some(windowed.clone())).unwrap();
+		let mut publishing = Catalog::new(VideoHint::default());
+		publishing.publish(&mut track, config.clone()).unwrap();
+		track
+			.write(Frame {
+				timestamp: moq_net::Timestamp::from_secs(1).unwrap(),
+				decode: None,
+				payload: bytes::Bytes::from_static(b"frame"),
+				keyframe: true,
+				duration: None,
+			})
+			.unwrap();
+
+		config.coded_width = Some(640);
+		config.reorder = None;
+		publishing.publish(&mut track, config.clone()).unwrap();
+		assert_eq!(track.demand().name(), "video", "the window minted another track");
+		let published = catalog.snapshot().video.renditions["video"].clone();
+		assert_eq!(published.coded_width, Some(640));
+		assert_eq!(published.reorder, Some(1), "the declared bound is fixed for the track");
+		assert_eq!(
+			(published.start, published.end, published.timescale),
+			(windowed.start, windowed.end, windowed.timescale)
+		);
+
+		// Another decoder is another track, whose window its publisher has yet to declare.
+		config.description = Some(bytes::Bytes::from_static(b"second"));
+		publishing.publish(&mut track, config).unwrap();
+		assert_eq!(track.demand().name(), "video/1");
+		let published = catalog.snapshot().video.renditions["video"].clone();
+		assert_eq!((published.start, published.end), (None, None));
 	}
 }

@@ -6,6 +6,9 @@ import * as z from "zod/mini";
  */
 export const VERSION = 4;
 
+/** The newest rendition entry shape this package reads. */
+export const ENTRY_VERSION = 5;
+
 /** A catalog needs a newer moq-hang draft than this reader implements. */
 export class UnsupportedVersion extends Error {
 	/** The catalog version that was read. */

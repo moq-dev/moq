@@ -61,6 +61,14 @@ function tracks(
 		{ played: playing.audio, renditions: catalog.audio?.renditions, target: playing.audioTarget },
 	].flatMap(({ played, renditions, target }) => {
 		const entries = Object.entries(renditions ?? {});
+		const current = entries.filter(([, config]) => config.end === undefined);
+		const newestStart = Math.max(
+			...entries.map(([, config]) => Catalog.micros(config.start, config.timescale) ?? 0),
+		);
+		const liveEntries =
+			current.length > 0
+				? current
+				: entries.filter(([, config]) => (Catalog.micros(config.start, config.timescale) ?? 0) === newestStart);
 		const named =
 			target?.name === undefined
 				? undefined
@@ -70,12 +78,13 @@ function tracks(
 				? undefined
 				: entries.find(
 						([name]) =>
-							name === chooseAudio(renditions ?? {}, target, globalThis.navigator?.languages ?? []),
+							name ===
+							chooseAudio(Object.fromEntries(liveEntries), target, globalThis.navigator?.languages ?? []),
 					);
 		const first =
 			named ??
 			byTarget ??
-			entries.find(
+			liveEntries.find(
 				([, config]) => config.enabled !== false && !("autoselect" in config && config.autoselect === false),
 			);
 		return first ? [{ played, id: first[0], config: first[1] }] : [];

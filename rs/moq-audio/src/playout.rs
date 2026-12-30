@@ -81,6 +81,10 @@ const SILENCE: usize = 960;
 /// about once a second, as the hang draft asks of a producer.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How far short of a catalog end the media reaching it may land: both are commonly stamped in
+/// milliseconds.
+const ROUNDING: Duration = Duration::from_millis(1);
+
 /// How far past the shared delay the subscription observes
 /// media, so every frame late enough to move the target is measured.
 const REACH: Duration = Duration::from_secs(2);
@@ -104,6 +108,8 @@ pub struct Config {
 	/// How far future media may arrive ahead of playback without advancing the clock.
 	/// Defaults to zero. A larger lookahead on the clock takes precedence.
 	pub lookahead: Duration,
+	/// Where the track's presentation starts: media before it only primes the decoder.
+	pub start: Option<Duration>,
 	/// Where the media of the track this one replaces ended, so a join reaching
 	/// back past it resumes there rather than replay what that track already played.
 	pub resume: Option<Duration>,
@@ -118,6 +124,7 @@ impl Default for Config {
 			latency: MIN_LATENCY,
 			stretch: DEFAULT_STRETCH,
 			lookahead: Duration::ZERO,
+			start: None,
 			resume: None,
 			report: None,
 		}
@@ -132,6 +139,8 @@ pub struct Control(kio::Shared<Controls>);
 #[derive(Default)]
 struct Controls {
 	delay: Option<Duration>,
+	/// The live presentation end, when a catalog has tightened this rendition.
+	end: Option<Duration>,
 	retired: bool,
 }
 
@@ -150,6 +159,25 @@ impl Control {
 		if !self.0.read().retired {
 			self.0.lock().retired = true;
 		}
+	}
+
+	/// Tighten the rendition's exclusive presentation end while it runs. What the sink already
+	/// accepted still plays.
+	pub fn set_end(&self, end: Option<Duration>) {
+		let current = self.0.read().end;
+		let tighten = match (current, end) {
+			(None, Some(_)) => true,
+			(Some(current), Some(end)) => end < current,
+			_ => false,
+		};
+		if tighten {
+			self.0.lock().end = end;
+		}
+	}
+
+	/// The currently declared exclusive presentation end, if any.
+	pub fn end(&self) -> Option<Duration> {
+		self.0.read().end
 	}
 
 	fn delay(&self) -> Option<Duration> {
@@ -172,6 +200,14 @@ impl Control {
 		}));
 		Poll::Ready(())
 	}
+
+	fn poll_end(&self, waiter: &kio::Waiter, seen: Option<Duration>) -> Poll<Option<Duration>> {
+		let state = ready!(self.0.poll(waiter, |state| match state.end != seen {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		}));
+		Poll::Ready(state.end)
+	}
 }
 
 /// What a played-out track leaves: its sink, still holding a delay of audio, and
@@ -185,6 +221,9 @@ pub struct Tail<S> {
 	/// Where the media written ends, or the [`Config::resume`] point inherited
 	/// when nothing was written. A replacement on the same timeline resumes here.
 	pub end: Option<Duration>,
+	/// Whether playback reached the end declared through [`Control::set_end`], rather than the
+	/// track ending or [`Control::retire`] stopping it before then.
+	pub closed: bool,
 	_track: Option<sync::Track>,
 }
 
@@ -251,6 +290,7 @@ impl<O: Output> Playout<O> {
 			latency,
 			stretch,
 			lookahead,
+			start: opens,
 			resume,
 			report,
 		} = config;
@@ -472,8 +512,12 @@ impl<O: Output> Playout<O> {
 		// This is the receiver backlog, separate from the sink's startup cushion.
 		// Even a short lookahead must stop reads once that window is full.
 		let queue_limit = if lookahead.is_zero() { cap } else { lookahead.min(cap) };
+		// Whether playback stopped at the window's end rather than with the track.
+		let closed = std::sync::atomic::AtomicBool::new(false);
+		let close = || closed.store(true, std::sync::atomic::Ordering::Relaxed);
 		let receive = async {
 			let mut stated = control.delay();
+			let mut endpoint = control.end();
 			let mut resume = resume;
 			// Media went missing since the last frame, so the next one does not continue it.
 			let mut lost = None;
@@ -536,11 +580,21 @@ impl<O: Output> Playout<O> {
 					}
 					continue;
 				}
+				// A window that closed owes nothing more, whether or not its track goes quiet.
+				let clock = presentation.consume();
+				let placed = clock.schedule();
+				let closes = endpoint
+					.and_then(|end| moq_net::Timestamp::try_from(end).ok())
+					.and_then(|end| placed.due(end));
 				let wake = {
 					let mut read = std::pin::pin!(consumer.read());
+					let mut passed = std::pin::pin!(kio::clock::sleep_until(closes.unwrap_or_else(Instant::now)));
 					kio::wait(|waiter| {
 						if control.poll_retired(waiter).is_ready() {
 							return Poll::Ready(Wake::Retired);
+						}
+						if let Poll::Ready(end) = control.poll_end(waiter, endpoint) {
+							return Poll::Ready(Wake::End(end));
 						}
 						if let Poll::Ready(delay) = control.poll_delay(waiter, stated) {
 							return Poll::Ready(Wake::Delay(delay));
@@ -551,13 +605,31 @@ impl<O: Output> Playout<O> {
 						if report.is_some() && folding.poll_tick(&mut waiter.context()).is_ready() {
 							return Poll::Ready(Wake::Fold);
 						}
-						waiter.poll_future(read.as_mut()).map(Wake::Read)
+						// What already arrived still plays, however far it trails the clock.
+						if let Poll::Ready(read) = waiter.poll_future(read.as_mut()) {
+							return Poll::Ready(Wake::Read(read));
+						}
+						if endpoint.is_some() && clock.poll_changed(waiter, placed).is_ready() {
+							return Poll::Ready(Wake::Moved);
+						}
+						match closes {
+							Some(_) => waiter.poll_future(passed.as_mut()).map(|()| Wake::Closed),
+							None => Poll::Pending,
+						}
 					})
 					.await
 				};
 				let read = match wake {
 					Wake::Read(read) => read,
 					Wake::Retired => Ok(None),
+					Wake::Closed => {
+						close();
+						Ok(None)
+					}
+					Wake::End(end) => {
+						endpoint = end;
+						continue;
+					}
 					Wake::Delay(delay) => {
 						stated = delay;
 						retarget(delay);
@@ -571,6 +643,25 @@ impl<O: Output> Playout<O> {
 				};
 				consumer.fold();
 				let read = read?;
+				let read = match (read, control.end()) {
+					(Some(Read::Frame(frame)), Some(end)) => {
+						let frame = clipped(frame, end, sample_rate, stride)?;
+						if frame.is_none() {
+							close();
+						}
+						frame.map(Read::Frame)
+					}
+					(read, _) => read,
+				};
+				let read = match (read, opens) {
+					(Some(Read::Frame(frame)), Some(at)) => {
+						match resumed(frame, at, Duration::MAX, sample_rate, stride)? {
+							Some(frame) => Some(Read::Frame(frame)),
+							None => continue,
+						}
+					}
+					(read, _) => read,
+				};
 				// The reach-back's ends and losses before the switch belong to media the retired
 				// rendition already played, so they go with its frames.
 				let read = match (read, resume) {
@@ -659,7 +750,7 @@ impl<O: Output> Playout<O> {
 			// Where the media written so far ends, on the consumer's timeline and mapped.
 			let mut wrote: Option<(moq_net::Timestamp, Duration)> = None;
 			let mut folding = kio::clock::interval(REPORT_INTERVAL);
-			loop {
+			'play: loop {
 				let Received {
 					item, delay, queued, ..
 				} = loop {
@@ -696,6 +787,13 @@ impl<O: Output> Playout<O> {
 						}
 					}
 				};
+				if let Some(Item::Frame(frame, _)) = &item
+					&& let Some(end) = control.end()
+					&& Duration::try_from(frame.timestamp)? >= end
+				{
+					close();
+					break;
+				}
 				// A replacement sink must open with the current cushion, not the
 				// old floor and a target update after its initial silence was fixed.
 				stream.latency = lead(delay, peak.peak());
@@ -800,7 +898,7 @@ impl<O: Output> Playout<O> {
 					role.set_silent();
 				}
 				let end = start + Duration::from_secs_f64(length as f64 / sample_rate as f64);
-				let ends = moq_net::Timestamp::try_from(end).ok();
+				let mut ends = moq_net::Timestamp::try_from(end).ok();
 				let output = audible(delay, device).saturating_sub(delay);
 				stated = control.delay();
 				publish(delay, output, stated);
@@ -813,7 +911,25 @@ impl<O: Output> Playout<O> {
 				// speaker may run dry meanwhile, so its underruns fold on the report interval.
 				let room = sink.room();
 				let mut held_back = false;
+				let mut frame = frame;
+				let mut finishes = timing.end;
 				loop {
+					// The end may tighten while the frame waits, and cut it short or altogether.
+					let window = control.end();
+					if let Some(window) = window {
+						let whole = frame.data.len();
+						let Some(kept) = clipped(frame, window, sample_rate, stride)? else {
+							close();
+							break 'play;
+						};
+						frame = kept;
+						let cut = (whole - frame.data.len()) / stride;
+						if cut > 0 {
+							finishes =
+								finishes.saturating_sub(Duration::from_secs_f64(cut as f64 / sample_rate as f64));
+							ends = moq_net::Timestamp::try_from(window).ok();
+						}
+					}
 					let seen = schedule.schedule();
 					let starts = presentation
 						.due(frame.timestamp)
@@ -840,6 +956,9 @@ impl<O: Output> Playout<O> {
 						if moved || waiter.poll_future(sleep.as_mut()).is_ready() {
 							return Poll::Ready(Woke::Due);
 						}
+						if control.poll_end(waiter, window).is_ready() {
+							return Poll::Ready(Woke::Due);
+						}
 						if let Poll::Ready(delay) = control.poll_delay(waiter, stated) {
 							return Poll::Ready(Woke::Delay(delay));
 						}
@@ -858,6 +977,7 @@ impl<O: Output> Playout<O> {
 						Woke::Fold => sink.fold(),
 					}
 				}
+				let length = frame.data.len() / stride;
 				// A fresh sink plays its first write behind an opening cushion sized before
 				// the delay was known, and a held frame behind only what was already
 				// written, so the rest of the lead goes in as silence ahead of the frame,
@@ -914,7 +1034,7 @@ impl<O: Output> Playout<O> {
 					quiet -= frames as u64;
 				}
 				let accepted = sink.write(&frame.data)?;
-				anchor(&mut sink, timing.end)?;
+				anchor(&mut sink, finishes)?;
 				sink.fold();
 				let trimmed = length.saturating_sub(accepted) as u64;
 				if trimmed > 0 {
@@ -953,16 +1073,17 @@ impl<O: Output> Playout<O> {
 						_ => role.set_silent(),
 					}
 				}
-				wrote = ends.map(|end| (end, timing.end));
+				wrote = ends.map(|end| (end, finishes));
 				steer(peak.peak(), wrote);
-				observing.wrote(timing.end, sink.buffered(), Instant::now());
+				observing.wrote(finishes, sink.buffered(), Instant::now());
 			}
 
 			let end = wrote.map(|(end, _)| Duration::try_from(end)).transpose()?;
 			Ok::<_, Error>((sink.into_inner(), end, matches!(phase, Phase::Playing)))
 		};
 
-		// Run both until both finish, or either fails.
+		// Run both until playback finishes, which outlasts the receiver unless the window closes on what
+		// the receiver already queued, or until either fails.
 		let (mut unpassed, mut tail) = (None, None);
 		{
 			let mut receive = std::pin::pin!(receive);
@@ -978,7 +1099,7 @@ impl<O: Output> Playout<O> {
 				{
 					tail = Some(result?);
 				}
-				match unpassed.is_some() && tail.is_some() {
+				match tail.is_some() {
 					true => Poll::Ready(Ok::<_, Error>(())),
 					false => Poll::Pending,
 				}
@@ -1003,9 +1124,15 @@ impl<O: Output> Playout<O> {
 		};
 		drop(role);
 		// A replacement that wrote nothing hands on the switch point it inherited.
+		let end = end.or(unpassed.unwrap_or(resume));
+		let wrote_all = control
+			.end()
+			.zip(end)
+			.is_some_and(|(closes, end)| end.saturating_add(ROUNDING) >= closes);
 		Ok(Tail {
 			sink,
-			end: end.or(unpassed.flatten()),
+			end,
+			closed: closed.into_inner() || wrote_all,
 			_track: hold,
 		})
 	}
@@ -1015,9 +1142,31 @@ impl<O: Output> Playout<O> {
 enum Wake {
 	Read(Result<Option<Read>, Error>),
 	Retired,
+	/// The clock passed the window's end.
+	Closed,
+	End(Option<Duration>),
 	Delay(Option<Duration>),
 	Moved,
 	Fold,
+}
+
+/// Keep the portion of a decoded frame before a live presentation end.
+fn clipped(
+	mut frame: crate::Frame,
+	end: Duration,
+	sample_rate: u32,
+	stride: usize,
+) -> Result<Option<crate::Frame>, Error> {
+	let start = Duration::try_from(frame.timestamp)?;
+	if start >= end {
+		return Ok(None);
+	}
+	let frames = frame.data.len() / stride;
+	let keep = ((end - start).as_secs_f64() * sample_rate as f64).floor() as usize;
+	if keep < frames {
+		frame.data = frame.data.slice(..keep * stride);
+	}
+	Ok(Some(frame))
 }
 
 /// What woke the player waiting for a read.

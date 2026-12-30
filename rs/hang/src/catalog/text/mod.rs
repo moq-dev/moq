@@ -36,8 +36,19 @@ pub struct Text {
 }
 
 impl crate::catalog::Entry for TextConfig {
+	fn max_version() -> u64 {
+		crate::catalog::ENTRY_VERSION
+	}
+
 	fn version(&self, id: &str) -> Option<u64> {
+		let windowed = self.start.is_some() || self.end.is_some();
 		crate::catalog::renamed_version(self, id)
+			.map(|version| if windowed { version.max(5) } else { version })
+			.or(windowed.then_some(5))
+	}
+
+	fn check(&self) -> crate::Result<()> {
+		crate::catalog::check_rendition_window(self.start, self.end, self.timescale)
 	}
 }
 
@@ -96,6 +107,24 @@ pub struct TextConfig {
 	#[serde(default)]
 	#[serde_as(as = "crate::catalog::NotNull")]
 	pub track: Option<String>,
+
+	/// Inclusive cue start in [`timescale`](Self::timescale) units.
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull<crate::snapshot::Number>")]
+	pub start: Option<u64>,
+
+	/// Exclusive cue end in [`timescale`](Self::timescale) units.
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull<crate::snapshot::Number>")]
+	pub end: Option<u64>,
+
+	/// Units per second for the rendition's presentation window. Defaults to milliseconds.
+	#[serde(
+		default = "crate::catalog::rendition_timescale",
+		skip_serializing_if = "crate::catalog::rendition_timescale_skip",
+		deserialize_with = "crate::catalog::deserialize_timescale_or_default"
+	)]
+	pub timescale: u32,
 
 	/// The serialization format of each cue payload.
 	#[serde_as(as = "DisplayFromStr")]
@@ -161,6 +190,10 @@ pub struct TextConfig {
 }
 
 impl TextConfig {
+	/// Whether `timestamp` lies in this rendition's half-open presentation window.
+	pub fn contains(&self, timestamp: moq_net::Timestamp) -> bool {
+		crate::catalog::rendition_window_contains(self.start, self.end, self.timescale, timestamp)
+	}
 	/// Construct a config with the required format set and every optional field cleared. `role`
 	/// defaults to [`TextRole::Subtitle`] and `container` to [`Container::default`]. Fields are
 	/// `pub`, so callers set whatever they need by assignment afterwards.
@@ -171,6 +204,9 @@ impl TextConfig {
 		Self {
 			broadcast: None,
 			track: None,
+			start: None,
+			end: None,
+			timescale: crate::catalog::RENDITION_TIMESCALE,
 			format,
 			role: TextRole::default(),
 			lang: None,
@@ -182,14 +218,18 @@ impl TextConfig {
 		}
 	}
 
-	/// Whether both configs use the same cue format, container, and caption channel.
+	/// Whether both configs use the same cue format, container, caption channel, and window identity.
 	///
 	/// A publisher that changes any of them needs a new track name so subscribers can still parse
 	/// retained cues using the original configuration: raw `cea608` pairs carry no channel of their
 	/// own. See the draft's
 	/// [Track Identity](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-moq-hang.md#identity).
 	pub fn same_identity(&self, other: &Self) -> bool {
-		self.format == other.format && self.container == other.container && self.channel == other.channel
+		self.start == other.start
+			&& self.timescale == other.timescale
+			&& self.format == other.format
+			&& self.container == other.container
+			&& self.channel == other.channel
 	}
 }
 

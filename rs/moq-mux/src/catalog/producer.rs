@@ -2248,7 +2248,15 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 
 	// MSF has no disabled flag, so listing a disabled rendition would make it selectable.
 	// Map order rather than `enabled()`'s ranking, so a later duplicate identity still wins below.
-	let video = || catalog.video.renditions.iter().filter(|(_, config)| config.enabled);
+	// MSF has no rendition presentation-window fields. Omit windowed Hang renditions instead of
+	// exporting them with different playout semantics.
+	let video = || {
+		catalog
+			.video
+			.renditions
+			.iter()
+			.filter(|(_, config)| config.enabled && config.start.is_none() && config.end.is_none())
+	};
 	let has_multiple_video = video().nth(1).is_some();
 	for (name, config) in video() {
 		let packaging = packaging_of(&config.container);
@@ -2288,7 +2296,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		.audio
 		.renditions
 		.iter()
-		.filter(|(_, config)| config.enabled && config.autoselect)
+		.filter(|(_, config)| config.enabled && config.autoselect && config.start.is_none() && config.end.is_none())
 	{
 		let packaging = packaging_of(&config.container);
 
@@ -2322,6 +2330,9 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 	}
 
 	for (name, config) in &catalog.text.renditions {
+		if config.start.is_some() || config.end.is_some() {
+			continue;
+		}
 		let packaging = packaging_of(&config.container);
 		let Some((wire, namespace)) = reference(name, config) else {
 			continue;

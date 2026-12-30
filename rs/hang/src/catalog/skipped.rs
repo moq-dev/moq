@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::de::{DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
-use crate::catalog::VERSION;
+use crate::catalog::{ENTRY_VERSION, VERSION};
 
 /// The catalog entries a reader skipped because a newer moq-hang draft defines them.
 ///
@@ -162,7 +162,7 @@ impl MapSeed for RootSeed {
 		while let Some(key) = map.next_key::<String>()? {
 			let skipped = &mut probe.skipped;
 			let repeated = &mut probe.repeated;
-			let (section, entries) = match key.as_str() {
+			let (section, entries, max_version) = match key.as_str() {
 				"version" => {
 					if probe.version.is_some() {
 						return Err(A::Error::duplicate_field("version"));
@@ -170,21 +170,21 @@ impl MapSeed for RootSeed {
 					probe.version = Some(map.next_value()?);
 					continue;
 				}
-				"video" => (&mut skipped.video, Some("renditions")),
-				"audio" => (&mut skipped.audio, Some("renditions")),
-				"text" => (&mut skipped.text, Some("renditions")),
-				"thumbnail" => (&mut skipped.thumbnail, Some("renditions")),
-				"json" => (&mut skipped.json, Some("tracks")),
-				"binary" => (&mut skipped.binary, Some("tracks")),
-				"include" => (&mut skipped.include, None),
+				"video" => (&mut skipped.video, Some("renditions"), ENTRY_VERSION),
+				"audio" => (&mut skipped.audio, Some("renditions"), ENTRY_VERSION),
+				"text" => (&mut skipped.text, Some("renditions"), ENTRY_VERSION),
+				"thumbnail" => (&mut skipped.thumbnail, Some("renditions"), VERSION),
+				"json" => (&mut skipped.json, Some("tracks"), VERSION),
+				"binary" => (&mut skipped.binary, Some("tracks"), VERSION),
+				"include" => (&mut skipped.include, None, VERSION),
 				_ => {
 					map.next_value::<IgnoredAny>()?;
 					continue;
 				}
 			};
 			*section = match entries {
-				Some(key) => map.next_value_seed(Lenient(SectionSeed(key, repeated)))?,
-				None => map.next_value_seed(Lenient(EntriesSeed(repeated)))?,
+				Some(key) => map.next_value_seed(Lenient(SectionSeed(key, repeated, max_version)))?,
+				None => map.next_value_seed(Lenient(EntriesSeed(repeated, max_version)))?,
 			};
 		}
 		Ok(probe)
@@ -192,17 +192,17 @@ impl MapSeed for RootSeed {
 }
 
 /// A section holding its entries under one key (`renditions`, `tracks`).
-struct SectionSeed<'a>(&'static str, &'a mut bool);
+struct SectionSeed<'a>(&'static str, &'a mut bool, u64);
 
 impl MapSeed for SectionSeed<'_> {
 	type Value = BTreeMap<String, u64>;
 
 	fn visit<'de, A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-		let Self(entries, repeated) = self;
+		let Self(entries, repeated, max_version) = self;
 		let mut skipped = BTreeMap::new();
 		while let Some(key) = map.next_key::<String>()? {
 			if key == entries {
-				skipped = map.next_value_seed(Lenient(EntriesSeed(&mut *repeated)))?;
+				skipped = map.next_value_seed(Lenient(EntriesSeed(&mut *repeated, max_version)))?;
 			} else {
 				map.next_value::<IgnoredAny>()?;
 			}
@@ -212,16 +212,17 @@ impl MapSeed for SectionSeed<'_> {
 }
 
 /// A map of entries keyed by ID, yielding the ones newer than this reader.
-struct EntriesSeed<'a>(&'a mut bool);
+struct EntriesSeed<'a>(&'a mut bool, u64);
 
 impl MapSeed for EntriesSeed<'_> {
 	type Value = BTreeMap<String, u64>;
 
 	fn visit<'de, A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
 		let mut skipped = BTreeMap::new();
+		let Self(repeated, max_version) = self;
 		while let Some(id) = map.next_key::<String>()? {
-			if let Some(version) = map.next_value_seed(Lenient(EntrySeed(&mut *self.0)))?
-				&& version > VERSION
+			if let Some(version) = map.next_value_seed(Lenient(EntrySeed(&mut *repeated)))?
+				&& version > max_version
 			{
 				skipped.insert(id, version);
 			}
