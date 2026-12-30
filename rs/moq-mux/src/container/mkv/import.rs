@@ -233,6 +233,30 @@ impl Media {
 		}
 	}
 
+	/// What the track presented so far.
+	fn reach(&self) -> crate::catalog::Reach {
+		match self {
+			Self::Video(track) => track.reach(),
+			Self::Audio(track) => track.reach(),
+		}
+	}
+
+	/// Declare where the media written so far ends.
+	fn ends(&mut self, end: Timestamp) {
+		match self {
+			Self::Video(track) => track.ends(end),
+			Self::Audio(track) => track.ends(end),
+		}
+	}
+
+	/// Finish until the end of all that `source` presented, unless the track knows its own.
+	fn until(&mut self, source: &crate::catalog::Reach) {
+		match self {
+			Self::Video(track) => track.until(source),
+			Self::Audio(track) => track.until(source),
+		}
+	}
+
 	fn end(&mut self) -> crate::Result<()> {
 		match self {
 			Self::Video(track) => track.end(),
@@ -347,6 +371,8 @@ struct Frames {
 	step: u64,
 	keyframe: bool,
 	duration: Option<Timestamp>,
+	/// How long an unlaced video frame lasts, which its track's timing doesn't read.
+	lasts: Option<Timestamp>,
 	/// Every frame's size, in order.
 	sizes: Vec<u64>,
 	/// The next frame to open.
@@ -959,6 +985,15 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				.or(track.default_duration),
 			(false, TrackKind::Video) => None,
 		};
+		// The catalog still learns how long an unlaced video frame lasts.
+		let lasts = match duration {
+			Some(_) => None,
+			None => (block_duration
+				.map(std::time::Duration::from_nanos)
+				.or(track.default_duration))
+			.map(|lasts| Timestamp::from_nanos(lasts.as_nanos() as u64))
+			.transpose()?,
+		};
 		// Validate the last timestamp before publishing any part of this block.
 		let step = duration.map(|duration| duration.as_nanos()).unwrap_or_default();
 		let duration = duration
@@ -974,6 +1009,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			step: step as u64,
 			keyframe: if grouped { !self.referenced } else { block.keyframe },
 			duration,
+			lasts,
 			sizes,
 			index: 0,
 			open: None,
@@ -1028,7 +1064,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					let size = usize::try_from(size)
 						.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge))?;
 					frames.index += 1;
-					let frame = track.track.open(
+					let mut frame = track.track.open(
 						crate::container::Frame {
 							timestamp,
 							decode: None,
@@ -1038,6 +1074,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						},
 						size,
 					)?;
+					frame.lasts = frames.lasts;
 					if keyframe && let Some(record) = &mut track.record {
 						// A keyframe a failed block cut short starts over.
 						record.keyframe = Some(crate::codec::video::InBand::new(&record.config)?);
@@ -1185,14 +1222,28 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 		}
 		self.initial_reservation = None;
+		let batch = self.catalog.batch();
+		let mut source = crate::catalog::Reach::default();
 		for track in self.tracks.values_mut() {
+			// A BlockDuration read after its block says where the audio ends, unless a join took it.
+			if let Some(reach) = track.join.reach() {
+				match self.timebase.shift(reach) {
+					Ok(reach) => track.track.ends(reach),
+					Err(err) => result = result.and(Err(err)),
+				}
+			}
+			source.merge(&track.track.reach());
+		}
+		for track in self.tracks.values_mut() {
+			track.track.until(&source);
 			// End every track even on refusal, keeping the first error. A track whose finish fails
 			// is given up, so none is left taking frames.
 			if let Some(captioned) = &mut track.captions {
-				captioned.captions.end();
+				captioned.captions.end(track.track.reach().span().end);
 			}
 			result = result.and(track.track.end());
 		}
+		drop(batch);
 		match &result {
 			// A refusal keeps refusing input with its own cause.
 			Ok(()) if matches!(self.input, crate::container::Input::Refused(_)) => {}

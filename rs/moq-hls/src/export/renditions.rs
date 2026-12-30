@@ -21,7 +21,7 @@ use moq_mux::catalog::hang::Catalog;
 use super::driver::{Owner, Spawner};
 use super::master;
 use super::rendition::text::Shared as TextShared;
-use super::rendition::{Kind, Rendition};
+use super::rendition::{Kind, Metadata, Rendition};
 
 /// The `(kind, name)` identity of a rendition. Video and audio are separate axes, so a video
 /// and an audio rendition may share a name without colliding.
@@ -1065,6 +1065,8 @@ impl Producer {
 			None => current.waiting.clear(),
 		}
 
+		let mut live = catalog.clone();
+		live.retain_current();
 		let mut added = Vec::new();
 		let mut started = Vec::new();
 		let video = catalog.video.renditions.iter().filter(|_| interval.is_some());
@@ -1082,12 +1084,15 @@ impl Producer {
 				// Survived the stale pass, so it decodes the same: keep its window, its cached
 				// init segment and its media sequence, and just take the new bitrate, framerate,
 				// and `enabled` flag.
-				rendition.refresh(video.into());
+				rendition.refresh(Metadata::from(video).current(live.video.renditions.contains_key(name)));
 				continue;
 			}
 			let interval = interval.expect("filtered above");
 			match Rendition::video(name.clone(), video, source, interval, clock, self.fanout()) {
-				Ok(rendition) => added.push(rendition.after(handoffs.get(&key))),
+				Ok(rendition) => {
+					rendition.refresh(Metadata::from(video).current(live.video.renditions.contains_key(name)));
+					added.push(rendition.after(handoffs.get(&key)));
+				}
 				Err(err) => tracing::warn!(rendition = name, %err, "ignoring unservable video rendition"),
 			}
 		}
@@ -1102,7 +1107,7 @@ impl Producer {
 			let key = (Kind::Audio, name.clone());
 			if let Some(rendition) = current.renditions.get(&key) {
 				let was_autoselect = rendition.autoselect();
-				rendition.refresh(audio.into());
+				rendition.refresh(Metadata::from(audio).current(live.audio.renditions.contains_key(name)));
 				if !was_autoselect && rendition.autoselect() && self.fanout.watching() && !self.fanout.lazy {
 					started.push(rendition.clone());
 				}
@@ -1110,7 +1115,10 @@ impl Producer {
 			}
 			let interval = interval.expect("filtered above");
 			match Rendition::audio(name.clone(), audio, source, interval, clock, self.fanout()) {
-				Ok(rendition) => added.push(rendition.after(handoffs.get(&key))),
+				Ok(rendition) => {
+					rendition.refresh(Metadata::from(audio).current(live.audio.renditions.contains_key(name)));
+					added.push(rendition.after(handoffs.get(&key)));
+				}
 				Err(err) => tracing::warn!(rendition = name, %err, "ignoring unservable audio rendition"),
 			}
 		}
@@ -1125,13 +1133,16 @@ impl Producer {
 			}
 			let key = (Kind::Text, name.clone());
 			if let Some(rendition) = current.renditions.get(&key) {
-				rendition.refresh(text.into());
+				rendition.refresh(Metadata::from(text).current(live.text.renditions.contains_key(name)));
 				rendition.refresh_text(text);
 				continue;
 			}
 			let interval = interval.expect("filtered above");
 			match Rendition::text(name.clone(), text, source, interval, clock, self.fanout()) {
-				Ok(rendition) => added.push(rendition.after(handoffs.get(&key))),
+				Ok(rendition) => {
+					rendition.refresh(Metadata::from(text).current(live.text.renditions.contains_key(name)));
+					added.push(rendition.after(handoffs.get(&key)));
+				}
 				Err(err) => tracing::warn!(rendition = name, %err, "ignoring unservable text rendition"),
 			}
 		}

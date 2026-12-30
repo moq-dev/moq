@@ -67,6 +67,14 @@ impl Text {
 		self.renditions.remove(name)
 	}
 
+	/// Drop each rendition that declares an `end` when an enabled one without an end is listed.
+	///
+	/// For a reader of live media, which takes a finished rendition only when nothing live is left to
+	/// read. A player that seeks picks by [window](TextConfig::contains) instead.
+	pub fn retain_current(&mut self) {
+		crate::catalog::retain_current(&mut self.renditions, |config| config.end.is_some(), |_| true);
+	}
+
 	/// True when there are no renditions, so the section can be omitted from the catalog.
 	pub fn is_empty(&self) -> bool {
 		self.renditions.is_empty()
@@ -225,8 +233,7 @@ impl TextConfig {
 	/// own. See the draft's
 	/// [Track Identity](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-moq-hang.md#identity).
 	pub fn same_identity(&self, other: &Self) -> bool {
-		self.start == other.start
-			&& self.timescale == other.timescale
+		crate::catalog::same_rendition_window((self.start, self.end, self.timescale), (other.start, other.timescale))
 			&& self.format == other.format
 			&& self.container == other.container
 			&& self.channel == other.channel
@@ -247,6 +254,30 @@ mod test {
 		cc3.channel = Some("CC3".into());
 		assert!(cc1.same_identity(&cc1.clone()));
 		assert!(!cc1.same_identity(&cc3));
+	}
+
+	/// A finishing track may declare the start it left open, but never move a declared one.
+	#[test]
+	fn a_declared_window_start_is_identity() {
+		let open = TextConfig::new(TextFormat::Vtt);
+		let mut finished = open.clone();
+		(finished.start, finished.end, finished.timescale) = (Some(90), Some(180), 90);
+		assert!(open.same_identity(&finished));
+		assert!(!finished.same_identity(&open));
+
+		let mut moved = finished.clone();
+		moved.end = Some(120);
+		assert!(finished.same_identity(&moved));
+		moved.start = Some(91);
+		assert!(!finished.same_identity(&moved));
+		let mut rescaled = finished.clone();
+		rescaled.timescale = 1_000;
+		assert!(!finished.same_identity(&rescaled));
+
+		// An `end` alone already fixes the units it is read in.
+		let mut ended = open.clone();
+		ended.end = Some(2_000);
+		assert!(!ended.same_identity(&finished));
 	}
 
 	#[test]

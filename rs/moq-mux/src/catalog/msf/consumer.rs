@@ -1016,7 +1016,7 @@ mod test {
 		explicit.codec = Some("eventtimeline".into());
 		for source in [codecless, explicit] {
 			let catalog = from_msf(&moq_msf::Catalog::new(vec![source]), &moq_net::Path::empty()).unwrap();
-			let msf = crate::catalog::to_msf(&catalog, &moq_net::Path::empty());
+			let msf = crate::catalog::to_msf(&catalog, &moq_net::Path::empty(), &|_, _| true);
 			let [track] = msf.tracks.as_slice() else {
 				panic!("one track: {msf:?}");
 			};

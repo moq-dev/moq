@@ -323,15 +323,28 @@ impl Media {
 		}
 	}
 
-	fn end(&mut self) -> Result<()> {
+	/// What the track presented so far.
+	fn reach(&self) -> crate::catalog::Reach {
+		match self {
+			Self::Video(track, _) => track.reach(),
+			Self::Audio(track) => track.reach(),
+		}
+	}
+
+	/// End the track, after all that the `file` presented.
+	fn end(&mut self, file: &crate::catalog::Reach) -> Result<()> {
 		match self {
 			Self::Video(track, captions) => {
+				track.until(file);
 				if let Some(source) = captions {
-					source.captions.end();
+					source.captions.end(track.reach().span().end);
 				}
 				track.end()
 			}
-			Self::Audio(track) => track.end(),
+			Self::Audio(track) => {
+				track.until(file);
+				track.end()
+			}
 		}
 	}
 }
@@ -752,9 +765,15 @@ impl<E: CatalogExt> Import<E> {
 
 	fn finish_tracks(mut self) -> Result<Finished<E>> {
 		self.initial_reservation = None;
-		for track in self.file.tracks.iter_mut().flatten() {
-			track.media.end()?;
+		let batch = self.catalog.batch();
+		let mut file = crate::catalog::Reach::default();
+		for track in self.file.tracks.iter().flatten() {
+			file.merge(&track.media.reach());
 		}
+		for track in self.file.tracks.iter_mut().flatten() {
+			track.media.end(&file)?;
+		}
+		drop(batch);
 		let tracks = self
 			.file
 			.tracks

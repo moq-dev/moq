@@ -174,8 +174,8 @@ impl MapSeed for RootSeed {
 				"audio" => (&mut skipped.audio, Some("renditions"), ENTRY_VERSION),
 				"text" => (&mut skipped.text, Some("renditions"), ENTRY_VERSION),
 				"thumbnail" => (&mut skipped.thumbnail, Some("renditions"), VERSION),
-				"json" => (&mut skipped.json, Some("tracks"), VERSION),
-				"binary" => (&mut skipped.binary, Some("tracks"), VERSION),
+				"json" => (&mut skipped.json, Some("tracks"), ENTRY_VERSION),
+				"binary" => (&mut skipped.binary, Some("tracks"), ENTRY_VERSION),
 				"include" => (&mut skipped.include, None, VERSION),
 				_ => {
 					map.next_value::<IgnoredAny>()?;

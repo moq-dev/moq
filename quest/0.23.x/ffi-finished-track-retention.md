@@ -2,7 +2,7 @@
 
 ## Goal
 
-Stop `rs/moq-ffi` (`Owner::keep` in `rs/moq-ffi/src/producer.rs:316`) and `rs/libmoq` (`Children::keep` in `rs/libmoq/src/publish.rs:195`) from accumulating finished catalog-tracked producers unboundedly until the broadcast closes, aligning binding producer lifetime with `moq_mux`'s catalog history retention cutoff (max age or 64 tracks, introduced in [catalog-finished-tracks.md](/quest/0.23/catalog-finished-tracks.md)).
+Stop `rs/moq-ffi` (`Owner::keep` in `rs/moq-ffi/src/producer.rs:316`) and `rs/libmoq` (`Children::keep` in `rs/libmoq/src/publish.rs:195`) from accumulating finished catalog-tracked producers unboundedly until the broadcast closes, aligning binding producer lifetime with `moq_mux`'s catalog history retention cutoff (max age or 64 tracks, introduced in catalog-finished-tracks.md).
 
 Non-goals: exposing `end` on JSON data-track `finish` (tracked separately in [ffi-finished-track-catalog-end.md](/quest/0.23.x/ffi-finished-track-catalog-end.md)), or dropping raw / unknown-end tracks that the catalog does not retain.
 
@@ -31,5 +31,4 @@ Public API: behavioral lifetime change on finished producers in `moq-ffi` and `l
 
 ## Related
 
-- [A finished track stays in the hang catalog with its start and end](/quest/0.23/catalog-finished-tracks.md) - introduces catalog history retention cutoff (`max_age` or 64 tracks)
 - [Pass optional end timestamp when finishing data tracks in moq-ffi and libmoq](/quest/0.23.x/ffi-finished-track-catalog-end.md) - companion additive `finish(end)` quest for JSON data tracks

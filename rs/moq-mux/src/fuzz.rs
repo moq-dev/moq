@@ -439,7 +439,7 @@ pub fn seeds() -> Vec<Seed> {
 	for (cmaf, catalog) in [(false, imported(false)), (true, imported(true))] {
 		let hang = catalog.to_json().expect("a published catalog serializes");
 		add(0, &[hang.as_bytes()]);
-		let msf = crate::catalog::to_msf(&catalog, &moq_net::Path::empty());
+		let msf = crate::catalog::to_msf(&catalog, &moq_net::Path::empty(), &|_, _| true);
 		let msf = msf.to_json().expect("a published catalog serializes");
 		add(1, &[msf.as_bytes()]);
 		if cmaf {

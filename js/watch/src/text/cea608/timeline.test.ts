@@ -77,7 +77,7 @@ describe("Timeline", () => {
 		timeline.push(10, caption("A"));
 		timeline.push(12, caption("B"));
 		// The finish arrived when the other media had only reached 11.
-		timeline.finish(11);
+		timeline.finish(11, true);
 		expect(timeline.at(11.5)).toEqual(caption("A"));
 		expect(timeline.at(12)).toEqual(caption("B"));
 		expect(timeline.at(12.1)).toEqual({ rows: [] });
@@ -86,8 +86,23 @@ describe("Timeline", () => {
 	it("keeps the last caption up until the playhead passes a later finish", () => {
 		const timeline = new Timeline();
 		timeline.push(10, caption("A"));
-		timeline.finish(20);
+		timeline.finish(20, true);
 		expect(timeline.at(20)).toEqual(caption("A"));
 		expect(timeline.at(20.1)).toEqual({ rows: [] });
+	});
+
+	it("holds a final caption with no clear until the declared end", () => {
+		const timeline = new Timeline();
+		timeline.push(7, caption("FIRST"));
+		timeline.clear(10);
+		timeline.push(12, caption("LAST"));
+		// The finish arrived ahead of the catalog's end, when the other media had only reached 11.
+		timeline.finish(11, true);
+		timeline.finish(15);
+		expect(timeline.at(11.9)).toEqual({ rows: [] });
+		expect(timeline.at(12)).toEqual(caption("LAST"));
+		expect(timeline.at(14.9)).toEqual(caption("LAST"));
+		expect(timeline.at(15)).toEqual({ rows: [] });
+		expect(timeline.at(60)).toEqual({ rows: [] });
 	});
 });

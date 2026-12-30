@@ -1436,6 +1436,9 @@ pub(crate) fn play_selection(
 	catalog: &moq_mux::catalog::hang::Catalog,
 	capabilities: &Capabilities,
 ) -> std::result::Result<select::Broadcast, String> {
+	// The export leaves out what a live rendition replaced, so the client needn't play it.
+	let mut catalog = catalog.clone();
+	catalog.retain_current();
 	let video_playable = |config: &VideoConfig| plays_video(capabilities, config.codec.kind());
 	let video_refused = if capabilities.multitrack {
 		catalog

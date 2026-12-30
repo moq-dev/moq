@@ -245,3 +245,14 @@ fn transcript_segments_finalize_in_any_order() {
 	let refused = decoder.decode(&frame(3000, &revision(u64::MAX, false)));
 	assert!(matches!(refused, Err(Error::TooManySegments)));
 }
+
+/// A cue shows only within its rendition's window, wherever its frame lies.
+#[test]
+fn cues_are_cut_to_the_window() {
+	let mut config = TextConfig::new(TextFormat::Vtt);
+	(config.start, config.end) = (Some(12_000), Some(14_000));
+	let vtt =
+		"WEBVTT\n\n00:10.000 --> 00:15.000\nover\n\n00:13.000 --> 00:15.000\nlate\n\n00:14.000 --> 00:15.000\nafter\n";
+	let cues = Decoder::of(&config).unwrap().decode(&frame(10_000, vtt)).unwrap();
+	assert_eq!(texts(&cues), [(12_000, 14_000, "over"), (13_000, 14_000, "late")]);
+}

@@ -880,7 +880,9 @@ impl Pump {
 
 	/// Follow the latest catalog.
 	fn repick(&mut self) {
-		let candidates = candidates(&self.source, &self.catalog.borrow_and_update(), &self.formats);
+		let mut catalog = self.catalog.borrow_and_update().clone();
+		catalog.retain_current();
+		let candidates = candidates(&self.source, &catalog, &self.formats);
 		self.ladder.update(&self.source, candidates);
 		self.steer();
 	}

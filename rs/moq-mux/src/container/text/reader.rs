@@ -260,6 +260,7 @@ impl<S: Stream> Reader<S> {
 				&& track.pick.config.same_identity(&pick.config)
 				&& track.source.reads(&self.source, &pick.name, &pick.config);
 			if kept {
+				track.decoder.reclip(&pick.config);
 				track.pick = pick;
 				return Ok(());
 			}
@@ -293,7 +294,7 @@ impl<S: Stream> Reader<S> {
 		};
 		self.failed = None;
 		self.track = Some(Track {
-			decoder: Decoder::new(&pick.config.format)?,
+			decoder: Decoder::of(&pick.config)?,
 			pick,
 			source,
 			resumed: self.playhead,

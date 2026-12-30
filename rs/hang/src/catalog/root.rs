@@ -429,6 +429,14 @@ impl<E> Catalog<E> {
 		Ok(())
 	}
 
+	/// Drop the finished video, audio, and text renditions a live one of their kind replaced; see
+	/// [`Video::retain_current`](super::Video::retain_current).
+	pub fn retain_current(&mut self) {
+		self.video.retain_current();
+		self.audio.retain_current();
+		self.text.retain_current();
+	}
+
 	/// Copy every section into a catalog with no application extension.
 	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	pub fn without_ext(&self) -> Catalog<()> {

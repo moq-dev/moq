@@ -410,7 +410,7 @@ fn msf_names_a_parent_omits_self_and_refuses_longer_suffixes() {
 fn msf_omits_media_report_discovery() {
 	let fixture = include_str!("../../../../hang/fixtures/catalog-stats-echo.json");
 	let catalog = hang::Catalog::<()>::from_str(fixture).unwrap();
-	let msf = serde_json::to_value(to_msf::<()>(&catalog, &moq_net::Path::empty())).unwrap();
+	let msf = serde_json::to_value(to_msf::<()>(&catalog, &moq_net::Path::empty(), &|_, _| true)).unwrap();
 	assert_eq!((msf.get("stats"), msf.get("echo")), (None, None));
 	assert!(!msf["tracks"].as_array().unwrap().is_empty());
 }
@@ -1813,4 +1813,51 @@ async fn an_unset_host_clock_publishes_without_a_wall() {
 		catalog.timebase().place(pts, wall),
 		Err(crate::Error::UnmappableTimestamp(_))
 	));
+}
+
+/// MSF can't say where a track stops being played, so one cut short of what it wrote, or still
+/// written, isn't listed.
+#[test]
+fn msf_lists_a_window_only_once_it_covers_the_track() {
+	let _clock = crate::clock::mock();
+	let (broadcast, catalog) = producer();
+	let names = || {
+		(msf_wire(&catalog).tracks.into_iter())
+			.map(|track| track.name)
+			.collect::<Vec<_>>()
+	};
+	let track = |name: &str, end: Option<u64>| {
+		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+		let mut config = opus();
+		config.end = end;
+		let mut track = (catalog.reserve())
+			.audio(
+				broadcast.create_track(name, info).unwrap(),
+				Wire::legacy(Kind::Audio),
+				config,
+			)
+			.unwrap();
+		track
+			.write(Frame {
+				timestamp: ms(0),
+				duration: Some(ms(20)),
+				decode: None,
+				payload: Bytes::from_static(b"frame"),
+				keyframe: true,
+			})
+			.unwrap();
+		track
+	};
+	let whole = track("whole", None);
+	assert_eq!(names(), ["whole"]);
+	drop(whole.finish().unwrap());
+	assert_eq!(names(), ["whole"]);
+	let cut = track("cut", Some(10));
+	assert_eq!(names(), ["whole"]);
+	drop(cut.finish().unwrap());
+	assert_eq!(names(), ["whole"]);
+	let covered = track("covered", Some(20));
+	assert_eq!(names(), ["whole"]);
+	drop(covered.finish().unwrap());
+	assert_eq!(names(), ["covered", "whole"]);
 }

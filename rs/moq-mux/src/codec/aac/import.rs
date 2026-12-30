@@ -70,6 +70,11 @@ impl Import {
 		self.track.finish_in_place()
 	}
 
+	/// What the track presented so far; see [`container::Producer`](crate::container::Producer).
+	pub(crate) fn reach(&self) -> crate::catalog::Reach {
+		self.track.reach()
+	}
+
 	/// Close the current group at `end`, or without declaring an end when none is known, so the
 	/// producer doesn't extrapolate one from the gap before the last frame.
 	pub(crate) fn close(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {

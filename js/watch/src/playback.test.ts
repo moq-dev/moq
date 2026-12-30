@@ -57,40 +57,40 @@ function publish(
 		track: defined(broadcast.createTrack(Catalog.TRACK)),
 		deltas: false,
 	});
-	catalog.update(
-		{
-			...(echo ? { echo: { path: Path.normalizeRelative(echo) } } : {}),
-			video: {
-				renditions: Object.fromEntries(
-					LADDER.map(({ name, height, bitrate, framerate }) => [
-						name,
-						Catalog.VideoConfigSchema.parse({
-							codec: "avc1.640028",
-							container: { kind: "legacy" },
-							codedHeight: height,
-							codedWidth: (height * 16) / 9,
-							bitrate,
-							framerate,
-							jitter: name === "hd" ? FRAME : 2 * FRAME,
-						}),
-					]),
-				),
-			},
-			audio: {
-				renditions: {
-					mic: Catalog.AudioConfigSchema.parse({
-						codec: "opus",
+	const root = (window: { start?: number; end?: number } = {}): Catalog.Root => ({
+		...(echo ? { echo: { path: Path.normalizeRelative(echo) } } : {}),
+		video: {
+			renditions: Object.fromEntries(
+				LADDER.map(({ name, height, bitrate, framerate }) => [
+					name,
+					Catalog.VideoConfigSchema.parse({
+						codec: "avc1.640028",
 						container: { kind: "legacy" },
-						sampleRate: RATE,
-						numberOfChannels: 1,
-						bitrate: AUDIO,
-						warmup,
+						codedHeight: height,
+						codedWidth: (height * 16) / 9,
+						bitrate,
+						framerate,
+						jitter: name === "hd" ? FRAME : 2 * FRAME,
+						...window,
 					}),
-				},
+				]),
+			),
+		},
+		audio: {
+			renditions: {
+				mic: Catalog.AudioConfigSchema.parse({
+					codec: "opus",
+					container: { kind: "legacy" },
+					sampleRate: RATE,
+					numberOfChannels: 1,
+					bitrate: AUDIO,
+					warmup,
+					...window,
+				}),
 			},
 		},
-		Time.Timestamp.unscaled(0n),
-	);
+	});
+	catalog.update(root(), Time.Timestamp.unscaled(0n));
 	return {
 		pruneAudio(before: Duration) {
 			const requests = mic.requests();
@@ -101,7 +101,9 @@ function publish(
 			audio.discontinuity(at);
 			for (const { track } of pictures) track.discontinuity(at);
 		},
-		finish() {
+		// With a `window`, the finished renditions stay listed with it.
+		finish(window?: { start: number; end: number }) {
+			if (window) catalog.update(root(window), Time.Timestamp.unscaled(1n));
 			audio.finish();
 			for (const { track } of pictures) track.finish();
 			catalog.finish();
@@ -189,7 +191,7 @@ test("a view-only token withholds Echo without redialing or dropping video", asy
 	expect(client.closed.peek()).toBeUndefined();
 });
 
-for (const kind of ["sealed", "growing", "local"]) {
+for (const kind of ["sealed", "growing", "local", "windowed"]) {
 	const sealed = kind !== "growing";
 	test(`DVR plays a ${kind} recording from its retained opening through a switch`, async () => {
 		const { scope, clock, during, advance } = fixture();
@@ -222,7 +224,7 @@ for (const kind of ["sealed", "growing", "local"]) {
 		write(first, end - GOP);
 		if (sealed) {
 			write(end - GOP, end);
-			recording.finish();
+			recording.finish(kind === "windowed" ? { start: first, end } : undefined);
 		}
 
 		const target = new Signal<Video.Target | undefined>({ name: "hd" });
@@ -290,6 +292,49 @@ for (const kind of ["sealed", "growing", "local"]) {
 		expect(player.broadcast.out.status.peek()).toBe("offline");
 	});
 }
+
+test("a live broadcast that finishes with its windows plays through and holds its last picture", async () => {
+	const { scope, clock, advance } = fixture();
+	clock.jump(Duration.secs(1));
+	const origin = new Origin.Producer();
+	scope.defer(() => origin.close());
+	const publication = publish(origin, 1);
+	scope.defer(() => publication.close());
+	const device = scope.use(browser(undefined));
+	const player = new Player({
+		origin,
+		name: NAME,
+		catalogFormat: "hang",
+		delay: Duration.millis(4 * FRAME),
+		video: { canvas: device.canvas, visible: "always", backend: "2d", target: { name: "hd" } },
+	});
+	scope.defer(() => player.close());
+	const end = 2 * GOP;
+	const pictures: number[] = [];
+	const watch = async (until: number) => {
+		for (let at = now(); now().since(at).asMillis() < until; ) {
+			const picture = device.refresh();
+			if (picture && pictures.at(-1) !== picture.timestamp) pictures.push(picture.timestamp);
+			await advance(Duration.millis(QUANTUM_MS));
+			device.quantum();
+		}
+	};
+	for (let pts = GOP; pts < end; pts += PACKET) {
+		publication.write(pts, true, pts % FRAME === 0);
+		await watch(PACKET);
+	}
+	const playback = player.video.source.playback.peek();
+	publication.finish({ start: GOP, end });
+	await watch(QUANTUM_MS);
+	// The catalog closing the windows restarts nothing.
+	expect(player.video.source.playback.peek()).toEqual(playback);
+	await watch(GOP);
+	expect(pictures).toEqual(Array.from({ length: GOP / FRAME }, (_, i) => (GOP + i * FRAME) * 1000));
+	expect(player.video.out.frame.peek()?.timestamp).toBe((end - FRAME) * 1000);
+	expect(player.video.out.ended.peek()).toBe(true);
+	expect(player.audio.out.ended.peek()).toBe(true);
+	expect(player.broadcast.out.status.peek()).toBe("offline");
+});
 
 test.each(["marker", "warmup"])("DVR starts across a sparse opening with %s", async (opening) => {
 	const { scope, clock, advance } = fixture();

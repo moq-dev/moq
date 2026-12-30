@@ -33,8 +33,19 @@ pub struct Binary {
 }
 
 impl crate::catalog::Entry for BinaryConfig {
+	fn max_version() -> u64 {
+		crate::catalog::ENTRY_VERSION
+	}
+
 	fn version(&self, id: &str) -> Option<u64> {
-		crate::catalog::renamed_version(self, id)
+		match self.start.is_some() || self.end.is_some() {
+			true => Some(crate::catalog::ENTRY_VERSION),
+			false => crate::catalog::renamed_version(self, id),
+		}
+	}
+
+	fn check(&self) -> crate::Result<()> {
+		crate::catalog::check_rendition_window(self.start, self.end, self.timescale)
 	}
 
 	fn claims_version(&self) -> bool {
@@ -105,6 +116,25 @@ pub struct BinaryConfig {
 	#[serde_as(as = "crate::catalog::NotNull")]
 	pub mime: Option<String>,
 
+	/// Inclusive presentation start of the track's payloads, in [`timescale`](Self::timescale) units.
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull<crate::snapshot::Number>")]
+	pub start: Option<u64>,
+
+	/// Exclusive presentation end of the track's payloads, in [`timescale`](Self::timescale) units:
+	/// what the application declared when it finished the track, since a payload has no duration.
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull<crate::snapshot::Number>")]
+	pub end: Option<u64>,
+
+	/// Units per second for the track's presentation window. Defaults to milliseconds.
+	#[serde(
+		default = "crate::catalog::rendition_timescale",
+		skip_serializing_if = "crate::catalog::rendition_timescale_skip",
+		deserialize_with = "crate::catalog::deserialize_timescale_or_default"
+	)]
+	pub timescale: u32,
+
 	/// The maximum bitrate of the track in bits per second, if known, at most 2^53 - 1.
 	#[serde(default)]
 	#[serde_as(as = "crate::catalog::NotNull<crate::snapshot::Number>")]
@@ -144,6 +174,9 @@ impl BinaryConfig {
 			track: None,
 			mode,
 			mime: None,
+			start: None,
+			end: None,
+			timescale: crate::catalog::rendition_timescale(),
 			bitrate: None,
 			jitter: None,
 			delay: None,

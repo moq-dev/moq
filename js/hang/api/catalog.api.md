@@ -57,9 +57,12 @@ export type BinaryConfig = {
 	bitrate?: U53 | undefined;
 	broadcast?: RelativeBroadcast | undefined;
 	delay?: U53 | undefined;
+	end?: U53 | undefined;
 	jitter?: U53 | undefined;
 	mime?: string | undefined;
 	mode: Mode;
+	start?: U53 | undefined;
+	timescale?: U53 | undefined;
 	track?: string | undefined;
 };
 
@@ -178,9 +181,12 @@ export type JsonConfig = {
 	bitrate?: U53 | undefined;
 	broadcast?: RelativeBroadcast | undefined;
 	delay?: U53 | undefined;
+	end?: U53 | undefined;
 	jitter?: U53 | undefined;
 	mode: Mode;
 	schema?: string | undefined;
+	start?: U53 | undefined;
+	timescale?: U53 | undefined;
 	track?: string | undefined;
 };
 

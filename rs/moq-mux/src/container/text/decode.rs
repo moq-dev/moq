@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use hang::catalog::TextFormat;
+use hang::catalog::{TextConfig, TextFormat};
 use moq_net::Timestamp;
 
 use super::transcript::Revision;
@@ -22,6 +22,8 @@ pub struct Decoder {
 	format: Format,
 	/// The latest frame timestamp decoded.
 	latest: Option<Timestamp>,
+	/// The rendition's window, which cues never show outside of.
+	clip: crate::catalog::Clip,
 }
 
 enum DecodeFailure {
@@ -77,7 +79,23 @@ impl Decoder {
 			TextFormat::Transcript => Format::Transcript(BTreeMap::new()),
 			other => return Err(Error::UnsupportedFormat(other.to_string())),
 		};
-		Ok(Self { format, latest: None })
+		Ok(Self {
+			format,
+			latest: None,
+			clip: Default::default(),
+		})
+	}
+
+	/// A decoder for the rendition `config` describes, showing cues only within its window.
+	pub(crate) fn of(config: &TextConfig) -> Result<Self, Error> {
+		let mut decoder = Self::new(&config.format)?;
+		decoder.reclip(config);
+		Ok(decoder)
+	}
+
+	/// Take the window `config` declares now, keeping the cues still being decided.
+	pub(crate) fn reclip(&mut self, config: &TextConfig) {
+		self.clip = crate::catalog::Clip::of(config);
 	}
 
 	/// Whether this build converts `format` to cues.
@@ -174,6 +192,8 @@ impl Decoder {
 		};
 		// Every cue time is in microseconds by now, so the values compare as times.
 		cues.sort_by_key(|cue| cue.start.value());
+		let clip = self.clip;
+		cues.retain_mut(|cue| clip.intersect(&mut cue.start, &mut cue.end));
 		Ok(cues)
 	}
 
@@ -210,7 +230,8 @@ impl Decoder {
 					self.latest
 						.map_or(until, |latest| crate::container::later(latest, until)),
 				);
-				Some(Cue::new(held.start, until, held.text))
+				let mut cue = Cue::new(held.start, until, held.text);
+				(self.clip.intersect(&mut cue.start, &mut cue.end)).then_some(cue)
 			}
 			_ => None,
 		}

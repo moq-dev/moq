@@ -3,13 +3,13 @@ use std::time::Duration;
 
 use super::Producer;
 use super::hang::{Catalog, CatalogExt};
-use super::{Change, Estimate};
+use super::{Change, Estimate, Span, Window};
 use hang::catalog::Reference;
 
 /// A catalog config that can be published as a named rendition.
 ///
 /// Implement it on your own config type to get the full catalog lifecycle: reservation gating and
-/// removal on drop. [`VideoConfig`](hang::catalog::VideoConfig)
+/// removal on drop, unless the track [finished](Self::window). [`VideoConfig`](hang::catalog::VideoConfig)
 /// and [`AudioConfig`](hang::catalog::AudioConfig) implement it for every extension; a custom
 /// config implements it for the one [`CatalogExt`] that holds it. Publish a media track under it
 /// with [`Reserved::track`], or a data track with [`Producer::json_stream`] and the like when it
@@ -18,7 +18,7 @@ use hang::catalog::Reference;
 /// ```
 /// # use std::collections::BTreeMap;
 /// # use hang::catalog::{JsonConfig, Mode};
-/// # use moq_mux::catalog::{Estimate, Published, RenditionConfig};
+/// # use moq_mux::catalog::{Estimate, Published, RenditionConfig, Window};
 /// # use moq_mux::catalog::hang::Catalog;
 /// # use serde::{Deserialize, Serialize};
 /// #[derive(Serialize, Deserialize, Clone, Default)]
@@ -63,6 +63,21 @@ use hang::catalog::Reference;
 ///         self.config.bitrate = estimate.bitrate;
 ///         self.config.jitter = estimate.jitter;
 ///         self.config.delay = estimate.delay;
+///     }
+///
+///     // Keeps the entry listed once the track finishes.
+///     fn window(&self) -> Option<Window> {
+///         Some(
+///             Window::default()
+///                 .with_start(self.config.start)
+///                 .with_end(self.config.end)
+///                 .with_timescale(self.config.timescale),
+///         )
+///     }
+///     fn set_window(&mut self, window: Window) {
+///         self.config.start = window.start;
+///         self.config.end = window.end;
+///         self.config.timescale = window.timescale;
 ///     }
 /// }
 ///
@@ -125,6 +140,19 @@ pub trait RenditionConfig<E: CatalogExt>: Published {
 
 	/// Replace the config's [`Estimate`] fields. Defaults to discarding them.
 	fn set_estimate(&mut self, _estimate: Estimate) {}
+
+	/// The presentation [`Window`] the config declares, or `None` for a config that carries none.
+	/// Defaults to `None`.
+	///
+	/// With one, the entry of a track that finishes cleanly stays listed under the catalog's
+	/// [history cutoff](super::Config::with_max_age) once its end is known, with the bounds the config
+	/// left open filled in. Without one, the entry leaves with the track.
+	fn window(&self) -> Option<Window> {
+		None
+	}
+
+	/// Replace the config's [`Window`]. Defaults to discarding it.
+	fn set_window(&mut self, _window: Window) {}
 }
 
 /// A config type a catalog rendition publishes: the half of [`RenditionConfig`] that doesn't name
@@ -176,6 +204,18 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::JsonConfig {
 		self.bitrate = estimate.bitrate;
 		self.delay = estimate.delay;
 	}
+
+	fn window(&self) -> Option<super::Window> {
+		Some(
+			super::Window::default()
+				.with_start(self.start)
+				.with_end(self.end)
+				.with_timescale(self.timescale),
+		)
+	}
+	fn set_window(&mut self, window: super::Window) {
+		(self.start, self.end, self.timescale) = (window.start, window.end, window.timescale);
+	}
 }
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::BinaryConfig {
@@ -199,6 +239,18 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::BinaryConfig {
 		self.jitter = estimate.jitter;
 		self.bitrate = estimate.bitrate;
 		self.delay = estimate.delay;
+	}
+
+	fn window(&self) -> Option<super::Window> {
+		Some(
+			super::Window::default()
+				.with_start(self.start)
+				.with_end(self.end)
+				.with_timescale(self.timescale),
+		)
+	}
+	fn set_window(&mut self, window: super::Window) {
+		(self.start, self.end, self.timescale) = (window.start, window.end, window.timescale);
 	}
 }
 
@@ -363,6 +415,18 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::VideoConfig {
 		self.delay = estimate.delay;
 		self.framerate = estimate.framerate;
 	}
+
+	fn window(&self) -> Option<super::Window> {
+		Some(
+			super::Window::default()
+				.with_start(self.start)
+				.with_end(self.end)
+				.with_timescale(self.timescale),
+		)
+	}
+	fn set_window(&mut self, window: super::Window) {
+		(self.start, self.end, self.timescale) = (window.start, window.end, window.timescale);
+	}
 }
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::AudioConfig {
@@ -396,6 +460,18 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::AudioConfig {
 		}
 		self.delay = estimate.delay;
 	}
+
+	fn window(&self) -> Option<super::Window> {
+		Some(
+			super::Window::default()
+				.with_start(self.start)
+				.with_end(self.end)
+				.with_timescale(self.timescale),
+		)
+	}
+	fn set_window(&mut self, window: super::Window) {
+		(self.start, self.end, self.timescale) = (window.start, window.end, window.timescale);
+	}
 }
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::TextConfig {
@@ -420,6 +496,18 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::TextConfig {
 	fn set_estimate(&mut self, estimate: Estimate) {
 		self.jitter = estimate.jitter;
 		self.delay = estimate.delay;
+	}
+
+	fn window(&self) -> Option<super::Window> {
+		Some(
+			super::Window::default()
+				.with_start(self.start)
+				.with_end(self.end)
+				.with_timescale(self.timescale),
+		)
+	}
+	fn set_window(&mut self, window: super::Window) {
+		(self.start, self.end, self.timescale) = (window.start, window.end, window.timescale);
 	}
 }
 
@@ -650,7 +738,8 @@ impl<E: CatalogExt> Drop for Reserved<E> {
 	}
 }
 
-/// A reserved rendition of config type `C`, retired from the catalog on drop.
+/// A reserved rendition of config type `C`, retired from the catalog on drop unless it
+/// [finished](Self::finish).
 ///
 /// Made via [`Reserved::init`] (or [`video`](Reserved::video) / [`audio`](Reserved::audio)). Fill
 /// it in with [`set`](Self::set) and refine it in place with [`update`](Self::update). Until it's
@@ -684,6 +773,8 @@ pub(crate) struct Rendition<E: CatalogExt, C: RenditionConfig<E>> {
 	change: Option<Change>,
 	/// The physical track name, once a config declares one or a reconfigure moves it.
 	track: Option<String>,
+	/// The catalog took over the entry and its name when the track finished.
+	retained: bool,
 	_config: PhantomData<fn() -> C>,
 }
 
@@ -822,6 +913,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 			measured: Estimate::default(),
 			change: None,
 			track: None,
+			retained: false,
 			_config: PhantomData,
 		})
 	}
@@ -890,6 +982,41 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 			self.change = Some(Change::Past(at));
 		}
 		Ok(())
+	}
+
+	/// Hand the entry of the finished `track` to the catalog, which keeps it listed with the window
+	/// `span` fills in, and its name reserved, until its [history cutoff](super::Config::with_max_age).
+	///
+	/// Without a known or declared end there is no window to list, so the entry leaves with this
+	/// handle, as it does for a config that has none.
+	pub(crate) fn finish(&mut self, span: Span, track: &moq_net::track::Producer) -> crate::Result<()> {
+		if !self.present || self.retained {
+			return Ok(());
+		}
+		// A closed catalog lists nothing further, and a direct edit may have removed the entry.
+		let Ok(mut guard) = self.catalog.edit_at(self.change) else {
+			return Ok(());
+		};
+		let Some(mut config) = guard.config::<C>(&self.name) else {
+			return Ok(());
+		};
+		let Some(window) = config.window().and_then(|window| window.close(span)) else {
+			return Ok(());
+		};
+		config.set_window(window);
+		guard.write(&self.name, config, None)?;
+		guard.retain::<C>(&self.name, track.clone(), window, span);
+		self.retained = true;
+		if self.wait == Wait::Measuring {
+			guard.measured();
+			self.wait = Wait::Off;
+		}
+		Ok(())
+	}
+
+	/// Drop the finished renditions the catalog no longer keeps now that media reached `edge`.
+	pub(crate) fn expire(&self, edge: Option<moq_net::Timestamp>) {
+		self.catalog.expire(edge);
 	}
 
 	/// Hold the initial publish for a newly listed track's measurement, if it has a rate left to
@@ -1099,6 +1226,9 @@ impl<E: CatalogExt, C: RenditionConfig<E>> std::fmt::Debug for Rendition<E, C> {
 
 impl<E: CatalogExt, C: RenditionConfig<E>> Drop for Rendition<E, C> {
 	fn drop(&mut self) {
+		if self.retained {
+			return;
+		}
 		// The entry and the name it holds are released together under one lock. Removing mutates the
 		// catalog, so the guard publishes it (immediately if live, else it accumulates until the gate
 		// opens). A closed catalog has nothing left to release from.
@@ -1300,7 +1430,7 @@ mod tests {
 
 		let json = catalog.snapshot().to_json().unwrap();
 		assert!(!json.contains("delay"), "{json}");
-		let rendered = super::super::producer::to_msf(&catalog.snapshot(), &moq_net::Path::default());
+		let rendered = super::super::producer::to_msf(&catalog.snapshot(), &moq_net::Path::default(), &|_, _| true);
 		assert!(rendered.tracks.iter().all(|track| track.delay.is_none()));
 	}
 

@@ -233,6 +233,9 @@ pub struct Producer<C: Container, R = ()> {
 	/// Frames at or before this are history caught up behind the live edge; see [`Self::history`].
 	history: Option<moq_net::Timestamp>,
 
+	/// What the track presented so far, which its catalog entry declares once it finishes.
+	reach: crate::catalog::Reach,
+
 	/// Peak-hold claim on the connection allocator, when one was supplied.
 	/// Named `bandwidth` so it is not confused with the catalog-gate [`Reserved`].
 	bandwidth: Option<crate::catalog::Claim>,
@@ -256,7 +259,12 @@ pub(crate) struct Streamed {
 	presentation: moq_net::Timestamp,
 	/// The decode timestamp written.
 	timestamp: moq_net::Timestamp,
+	/// The presentation timestamp written.
+	presented: moq_net::Timestamp,
 	duration: Option<moq_net::Timestamp>,
+	/// How long the frame lasts, when only the catalog should learn it: a `duration` would also bound
+	/// the group's measured end.
+	pub lasts: Option<moq_net::Timestamp>,
 	keyframe: bool,
 	size: usize,
 }
@@ -350,7 +358,9 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 				source,
 				presentation,
 				timestamp: source,
+				presented: presentation,
 				duration,
+				lasts: None,
 				keyframe,
 				size,
 			});
@@ -394,7 +404,9 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 			source,
 			presentation,
 			timestamp,
+			presented: frame.timestamp,
 			duration,
+			lasts: None,
 			keyframe,
 			size,
 		})
@@ -423,6 +435,7 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 		self.phase = Phase::Open(open);
 		// Only once the frame is in, so a refused one leaves the group's order as it was.
 		self.present(frame.presentation, frame.source);
+		self.reach.frame(frame.presented, frame.duration.or(frame.lasts));
 		self.written(
 			frame.source,
 			frame.presentation,
@@ -456,6 +469,8 @@ trait Rendition<R>: Send + Sync {
 	fn replace_on_drop(&mut self, config: R) -> crate::Result<()>;
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()>;
 	fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()>;
+	fn finish(&mut self, span: crate::catalog::Span, track: &moq_net::track::Producer) -> crate::Result<()>;
+	fn expire(&self, edge: Option<moq_net::Timestamp>);
 	fn measuring(&self) -> bool;
 	fn measure(&mut self, measurement: crate::catalog::tracks::Measurement);
 	fn fresh_track(&self, info: moq_net::track::Info) -> moq_net::track::Producer;
@@ -521,6 +536,14 @@ where
 		self.raise_jitter(jitter)
 	}
 
+	fn finish(&mut self, span: crate::catalog::Span, track: &moq_net::track::Producer) -> crate::Result<()> {
+		self.finish(span, track)
+	}
+
+	fn expire(&self, edge: Option<moq_net::Timestamp>) {
+		self.expire(edge)
+	}
+
 	fn measuring(&self) -> bool {
 		self.measuring()
 	}
@@ -560,6 +583,7 @@ impl<C: Container, R> Producer<C, R> {
 				.as_deref()
 				.map_or_else(crate::catalog::Estimator::new, Rendition::estimator),
 			history: None,
+			reach: Default::default(),
 			bandwidth: None,
 			rendition,
 			sent: None,
@@ -607,6 +631,9 @@ where
 			}
 		}
 		self.measure(ended);
+		if let Some(rendition) = &self.rendition {
+			rendition.expire(self.newest);
+		}
 	}
 
 	/// Report every estimate, and how much media they cover, into an initial catalog waiting for them.
@@ -1039,7 +1066,7 @@ where
 		// Buffer or write the frame.
 		if self.buffering.duration.is_zero() {
 			let (duration, bytes) = (frame.duration, frame.payload.len());
-			let keyframe = frame.keyframe;
+			let (presented, keyframe) = (frame.timestamp, frame.keyframe);
 			if let Err(err) = self
 				.container
 				.write(&mut Writer::new(&self.inner, &mut open.created), &[frame])
@@ -1056,12 +1083,14 @@ where
 			// group, a timestamp that won't convert) leaves the producer usable, and the estimate's
 			// extrema never fall, so counting one would inflate the catalog for good.
 			self.written(source, presentation, timestamp, duration, bytes, keyframe);
+			self.reach.frame(presented, duration);
 			self.marker = None;
 		} else {
 			// Buffered frames count toward the rates on the way in instead. The flush that eventually
 			// writes them takes the track down with it when it fails, so there is nothing to unwind.
 			// Their place in the write order waits for that flush, which is when the transport has them.
 			let (duration, bytes) = (frame.duration, frame.payload.len());
+			self.reach.frame(frame.timestamp, duration);
 			open.buffer.push(frame);
 			self.marker = None;
 			let full = open.buffered_span() >= self.buffering.duration;
@@ -1305,7 +1334,11 @@ where
 	/// the source timestamp of a keyframe [`write`](Self::write) moved past an earlier group's end
 	/// is the source's: the group ends at the moved keyframe instead.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
-		self.close_at(end, false).map(|_| ())
+		self.close_at(end, false)?;
+		if let Some(end) = end {
+			self.reach.end(end);
+		}
+		Ok(())
 	}
 
 	/// [`cut`](Self::cut) at `end`, where a keyframe opens the `next` group straight after, which
@@ -1317,6 +1350,11 @@ where
 		// has no cadence to last for, so its estimate stays out of the bitrate.
 		let measured = end.or(sample_end.filter(|_| self.container.kind() != Kind::Data));
 		self.close(measured, bound, sample_end, None, next)
+	}
+
+	/// [`cut`](Self::cut) at `end`, which says nothing of where the track ends.
+	pub(crate) fn cut_group(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
+		self.close_at(end, false).map(|_| ())
 	}
 
 	/// Close the current group without declaring where it ends, for a source that can't tell where
@@ -1693,6 +1731,11 @@ where
 	/// Finish the track, flushing any buffered frames and closing any open group, and return
 	/// the [`Finished`] track.
 	///
+	/// Its catalog entry stays listed with the span the frames cover, under the catalog's
+	/// [history cutoff](crate::catalog::Config::with_max_age), when the end is known: declared on the
+	/// config, by the last frame's duration, or by a last [`cut`](Self::cut). Otherwise it leaves with
+	/// the returned track.
+	///
 	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(mut self) -> crate::Result<Finished<C, R>> {
 		self.finish_in_place()?;
@@ -1713,7 +1756,25 @@ where
 		self.report(true);
 		// A finished track may be kept around, but its media stops holding the other tracks back.
 		self.estimator.discontinuity();
+		if let Some(rendition) = &mut self.rendition {
+			rendition.finish(self.reach.span(), &self.inner)?;
+		}
 		Ok(())
+	}
+
+	/// What the track presented so far, whose end is known only once its source declares one.
+	pub(crate) fn reach(&self) -> crate::catalog::Reach {
+		self.reach
+	}
+
+	/// Declare where the media written so far ends, for a source whose frames don't say.
+	pub(crate) fn ends(&mut self, end: moq_net::Timestamp) {
+		self.reach.end(end);
+	}
+
+	/// Finish until the end of all that `source` presented, unless the track knows its own.
+	pub(crate) fn until(&mut self, source: &crate::catalog::Reach) {
+		self.reach.until(source);
 	}
 
 	/// [`finish`](Self::finish) the track unless it already ended, for an owner about to drop it.
@@ -1756,7 +1817,8 @@ where
 /// can still be read, but not written to.
 ///
 /// Dropping it releases the track like dropping a [`Producer`]: it leaves its broadcast's listing,
-/// and a catalog rendition it owns leaves the catalog.
+/// and a catalog rendition it owns leaves the catalog. One [listed](Producer::finish) with its end
+/// belongs to the catalog instead, which keeps both.
 ///
 /// ```compile_fail,E0599
 /// # fn cannot_write(track: moq_mux::container::Finished<moq_mux::catalog::hang::Wire>) {

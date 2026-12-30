@@ -34,6 +34,9 @@ pub(crate) mod interval;
 #[cfg(test)]
 mod limits_test;
 mod producer;
+mod retained;
+#[cfg(test)]
+mod retained_test;
 pub(crate) mod schedule;
 mod select;
 mod stream;
@@ -42,6 +45,7 @@ pub(crate) mod tracks;
 mod wait;
 #[cfg(test)]
 mod wait_test;
+mod window;
 
 pub(crate) use claim::Claim;
 pub use consumer::Consumer;
@@ -63,3 +67,5 @@ pub(crate) use timebase::Offset;
 pub use timebase::Timebase;
 pub(crate) use tracks::{AudioTrack, Rendition, VideoTrack};
 pub use tracks::{Published, RenditionConfig, Reserved, VideoHint};
+pub use window::Window;
+pub(crate) use window::{Clip, Reach, Span, unwindowed};

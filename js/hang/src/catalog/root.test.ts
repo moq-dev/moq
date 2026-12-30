@@ -383,6 +383,22 @@ test("an entry version is needed only for misread fields", () => {
 	expect(JSON.stringify(encode(carried))).not.toContain("version");
 });
 
+test("windowed data tracks write entry version 5 and omit the default timescale", () => {
+	const parsed = RootSchema.parse({
+		json: { tracks: { chat: { mode: "stream", start: 100, end: 200, timescale: 1000 } } },
+		binary: { tracks: { state: { mode: "snapshot", end: 48_000, timescale: 48_000 }, open: { mode: "stream" } } },
+	});
+	const written = encode(parsed);
+	expect(written.json?.tracks.chat as unknown).toEqual({ version: 5, mode: "stream", start: 100, end: 200 });
+	expect(written.binary?.tracks.state as unknown).toEqual({
+		version: 5,
+		mode: "snapshot",
+		end: 48_000,
+		timescale: 48_000,
+	});
+	expect(written.binary?.tracks.open as unknown).toEqual({ mode: "stream" });
+});
+
 test("windowed renditions write entry version 5 and omit the default timescale", () => {
 	const parsed = RootSchema.parse({
 		video: { renditions: { hd: { ...avc, start: 100, end: 200 } } },

@@ -2296,8 +2296,14 @@ async fn caption_tracks(passthrough: bool) -> std::collections::BTreeMap<String,
 		.next()
 		.expect("a video rendition")
 		.clone();
+	let end = snapshot.video.renditions[&video].end;
+	assert!(end.is_some(), "the video's sample durations say where it ends");
 	let mut tracks = std::collections::BTreeMap::new();
 	for (name, config) in &snapshot.text.renditions {
+		assert_eq!(
+			config.end, end,
+			"captions carry no duration, so they last as long as the video"
+		);
 		assert_eq!(config.format, hang::catalog::TextFormat::Cea608);
 		assert_eq!(config.role, hang::catalog::TextRole::Caption);
 		let track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();

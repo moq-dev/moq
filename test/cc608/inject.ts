@@ -23,7 +23,7 @@
  * `12.5`) and `|` starting a new row; `#` starts a comment. Without `--script` the built-in
  * {@link SCRIPT} is used. A caption is pop-on: RCL, a PAC per row and the text are loaded into
  * non-displayed memory in the frames before `<start>`, EOC shows it at `<start>`, and EDM erases it
- * at `<end>`. A caption whose text starts with `>` is one roll-up row instead: RU2, CR and a PAC
+ * at `<end>`, or nothing does when `<end>` is `-`, which only the last caption takes. A caption whose text starts with `>` is one roll-up row instead: RU2, CR and a PAC
  * for row 15 then its text, written straight to the screen and finishing at `<start>`, so the CR
  * scrolls the row above it up. A roll-up row whose `<end>` is the next roll-up row's `<start>`
  * stays on screen as that one rolls up beneath it; otherwise EDM erases the screen at `<end>`.
@@ -67,8 +67,8 @@ const REDEFINED = "'*\\^_`{}~";
 interface Caption {
 	/** Display start, in milliseconds. */
 	startMs: bigint;
-	/** Display end, in milliseconds. */
-	endMs: bigint;
+	/** Display end, in milliseconds, or undefined when nothing erases it. */
+	endMs: bigint | undefined;
 	rows: string[];
 	/** Whether this is a roll-up row rather than a pop-on caption. */
 	rollUp: boolean;
@@ -141,16 +141,19 @@ function parseScript(script: string): Caption[] {
 		const [startText, endText, text] = splitFields(line);
 		const startMs = parseTime(startText, where);
 		if (endText === undefined) throw new Error(`${where}: missing end time`);
-		const endMs = parseTime(endText, where);
+		const endMs = endText === "-" ? undefined : parseTime(endText, where);
 		if (text === undefined) throw new Error(`${where}: missing text`);
 		const rollUp = text.startsWith(">");
 		const rows = (rollUp ? text.slice(1) : text).split("|").map((row) => row.trim());
 		if (rollUp && rows.length !== 1) throw new Error(`${where}: a roll-up caption is one row`);
 
-		if (startMs >= endMs) throw new Error(`${where}: start must be before end`);
+		if (endMs !== undefined && startMs >= endMs) throw new Error(`${where}: start must be before end`);
 		const prev = captions.at(-1);
 		const rolledOn = prev?.rollUp === true && rollUp && prev.endMs === startMs;
-		if (prev !== undefined && prev.endMs >= startMs && !rolledOn) {
+		if (prev !== undefined && prev.endMs === undefined) {
+			throw new Error(`${where}: only the last caption goes without an end`);
+		}
+		if (prev?.endMs !== undefined && prev.endMs >= startMs && !rolledOn) {
 			throw new Error(`${where}: captions must be in order and not overlap`);
 		}
 		if (prev !== undefined) prev.rolledOn = rolledOn;
@@ -244,14 +247,14 @@ function schedule(captions: Caption[], rate: FrameRate, frames: number): Pair[] 
 	captions.forEach((caption, i) => {
 		const what = `caption ${i + 1}`;
 		const start = rate.frame(caption.startMs);
-		const end = rate.frame(caption.endMs);
+		const end = caption.endMs === undefined ? undefined : rate.frame(caption.endMs);
 		if (caption.rollUp) {
 			const write = rollUp(caption);
 			const begin = start - write.length + 1;
 			if (begin < 0)
 				throw new Error(`${what} needs ${write.length} frames before frame ${start}; start it later`);
 			for (const [offset, pair] of write.entries()) place(begin + offset, pair, what);
-			if (!caption.rolledOn) {
+			if (!caption.rolledOn && end !== undefined) {
 				place(end, EDM, what);
 				place(end + 1, EDM, what);
 			}
@@ -264,7 +267,8 @@ function schedule(captions: Caption[], rate: FrameRate, frames: number): Pair[] 
 			load.push(code, code, ...characters(text));
 		});
 
-		if (end < start + 2) throw new Error(`${what} is shorter than the two frames its EOC takes`);
+		if (end !== undefined && end < start + 2)
+			throw new Error(`${what} is shorter than the two frames its EOC takes`);
 		const begin = start - load.length;
 		if (begin < 0) {
 			throw new Error(`${what} needs ${load.length} frames to load before frame ${start}; start it later`);
@@ -272,6 +276,7 @@ function schedule(captions: Caption[], rate: FrameRate, frames: number): Pair[] 
 		for (const [offset, pair] of load.entries()) place(begin + offset, pair, what);
 		place(start, EOC, what);
 		place(start + 1, EOC, what);
+		if (end === undefined) return;
 		place(end, EDM, what);
 		place(end + 1, EDM, what);
 	});
@@ -541,6 +546,7 @@ function srt(captions: Caption[], rate: FrameRate): string {
 			// A roll-up row shows from its CR, until the next row's CR scrolls it up.
 			const next = captions[i + 1];
 			const first = caption.rollUp ? scrolled(caption, rate) : rate.frame(caption.startMs);
+			if (caption.endMs === undefined) throw new Error("--srt needs an end for every caption");
 			const last = caption.rolledOn && next ? scrolled(next, rate) : rate.frame(caption.endMs);
 			const start = rate.timeNs(BigInt(first));
 			const end = rate.timeNs(BigInt(last));

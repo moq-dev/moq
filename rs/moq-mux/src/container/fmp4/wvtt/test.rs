@@ -100,7 +100,7 @@ fn held_cues_are_bounded() {
 	assert!(splitter.bytes <= MAX_CUE_BYTES);
 	assert!(splitter.next(1).unwrap().is_some());
 	assert!(splitter.push(5, 6, cue("small")), "refused only past the bound");
-	let mut writer = Writer::new(&TextFormat::Vtt).unwrap();
+	let mut writer = Writer::new(&TextConfig::new(TextFormat::Vtt)).unwrap();
 	writer.splitter = splitter;
 	assert!(
 		writer
@@ -111,7 +111,7 @@ fn held_cues_are_bounded() {
 
 #[test]
 fn a_cue_with_an_unparsable_timestamp_is_refused_on_entry() {
-	let mut writer = Writer::new(&TextFormat::Vtt).unwrap();
+	let mut writer = Writer::new(&TextConfig::new(TextFormat::Vtt)).unwrap();
 	let end = Timestamp::from_millis(1000).unwrap();
 	assert!(writer.push(Cue::new(Timestamp::ZERO, end, "I <3 you")).is_ok());
 	assert!(!writer.holds(), "nothing reaches a sample");
@@ -178,4 +178,22 @@ fn successive_overlaps_cannot_repeat_one_cue_forever() {
 		assert_eq!(sample.cues.len(), 2);
 	}
 	assert!(splitter.drain().unwrap().is_none());
+}
+
+/// A later rendition continuing the track shows its cues within its own window.
+#[test]
+fn a_new_window_replaces_the_last() {
+	let mut config = TextConfig::new(TextFormat::Vtt);
+	config.end = Some(14_000);
+	let mut writer = Writer::new(&config).unwrap();
+	let frame = Frame::new(
+		Timestamp::from_millis(20_000).unwrap(),
+		bytes::Bytes::from_static(b"WEBVTT\n\n00:20.000 --> 00:21.000\nlater\n"),
+	);
+	writer.decode(&frame).unwrap();
+	assert!(!writer.holds());
+	config.end = Some(30_000);
+	writer.reformat(&config).unwrap();
+	writer.decode(&frame).unwrap();
+	assert!(writer.holds());
 }

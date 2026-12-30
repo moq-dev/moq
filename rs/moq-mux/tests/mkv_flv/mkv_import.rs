@@ -984,7 +984,8 @@ async fn unlaced_block_duration_does_not_use_track_default() {
 	importer.decode(&data).unwrap();
 	let _finished = importer.finish().unwrap();
 	let snapshot = catalog.snapshot();
-	let name = snapshot.video.renditions.keys().next().unwrap();
+	let (name, config) = snapshot.video.renditions.iter().next().unwrap();
+	assert_eq!((config.start, config.end), (Some(0), Some(80)));
 	let mut track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut last = None;
 	while let Some(mut group) = track.recv_group().await.unwrap() {

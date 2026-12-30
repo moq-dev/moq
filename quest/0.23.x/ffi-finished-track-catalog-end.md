@@ -2,13 +2,13 @@
 
 ## Goal
 
-Expose an additive way for JSON data-track producers in `rs/moq-ffi` (`rs/moq-ffi/src/json.rs`), `rs/libmoq` (`rs/libmoq/src/publish.rs`), and all active language wrappers (`py/`, `cpp/`, `c/`) to pass an optional `end` timestamp to `moq_mux::json::{Snapshot,Stream}::finish(end)` (landed by [catalog-finished-tracks.md](/quest/0.23/catalog-finished-tracks.md)) so finished data tracks stay listed in the catalog with their `start` and `end` instead of vanishing immediately.
+Expose an additive way for JSON data-track producers in `rs/moq-ffi` (`rs/moq-ffi/src/json.rs`), `rs/libmoq` (`rs/libmoq/src/publish.rs`), and all active language wrappers (`py/`, `cpp/`, `c/`) to pass an optional `end` timestamp to `moq_mux::json::{Snapshot,Stream}::finish(end)` (landed by catalog-finished-tracks.md) so finished data tracks stay listed in the catalog with their `start` and `end` instead of vanishing immediately.
 
 Non-goals: breaking existing `finish()` signatures in `0.23.x` (`version.json` `phase = "additive"`, `just api-diff --deny` passes), or changing parked finished-producer retention lifetime (tracked separately in [ffi-finished-track-retention.md](/quest/0.23.x/ffi-finished-track-retention.md)).
 
 ## Plan
 
-Decided 2026-12-30 (maintainer, `/quest-plan` 24h repository audit of [#15018](https://github.com/moq-dev/moq/issues/15018)): ✅ triage `#15018` as a `[S]` additive quest in `0.23.x` following [catalog-finished-tracks.md](/quest/0.23/catalog-finished-tracks.md).
+Decided 2026-12-30 (maintainer, `/quest-plan` 24h repository audit of [#15018](https://github.com/moq-dev/moq/issues/15018)): ✅ triage `#15018` as a `[S]` additive quest in `0.23.x` following catalog-finished-tracks.md.
 
 Steps:
 
@@ -29,5 +29,4 @@ Public API: additive across `moq-ffi`, `libmoq`, `py/`, `cpp/`, and `c/`. Wire: 
 
 ## Related
 
-- [A finished track stays in the hang catalog with its start and end](/quest/0.23/catalog-finished-tracks.md) - introduces `moq_mux::json::{Snapshot,Stream}::finish(end)` in `0.23`
 - [Let finished tracks follow the catalog history cutoff in moq-ffi and libmoq](/quest/0.23.x/ffi-finished-track-retention.md) - companion binding retention-cutoff quest

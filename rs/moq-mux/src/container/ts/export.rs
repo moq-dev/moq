@@ -3398,6 +3398,15 @@ where
 			..
 		} = &mut self.program;
 		disabled.update(&catalog, |name| tracks.contains_key(name), |name| names.intern(name));
+		// A PMT carries a stream only while the section lists it, so a finished rendition it dropped
+		// goes with its entry.
+		if !mpegts.is_empty() {
+			let carried = |name: &str, config: &dyn hang::catalog::Reference, start: Option<u64>, end: Option<u64>| {
+				start.is_none() || end.is_none() || mpegts.tracks.contains_key(config.track(name))
+			};
+			(catalog.video.renditions).retain(|name, config| carried(name, config, config.start, config.end));
+			(catalog.audio.renditions).retain(|name, config| carried(name, config, config.start, config.end));
+		}
 		self.program.source.retain_selectable(&mut catalog);
 		let excluded = select::retain(&self.program.filters, &mut catalog, &mut mpegts);
 		if !self.program.filters.is_empty() {

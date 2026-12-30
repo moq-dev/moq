@@ -2495,23 +2495,6 @@ mod timebase_tests {
 					.unwrap();
 				readers.push(moq_mux::container::Consumer::new(track, container));
 			}
-			chunks.finish().unwrap();
-			audio_chunks.finish().unwrap();
-			let mut times = HashMap::new();
-			for mut media in readers {
-				while let Some(read) = media.read().await.unwrap() {
-					if let moq_mux::container::Read::Frame { frame, .. } = read {
-						times.insert(frame.payload[0], frame.timestamp.as_micros().unwrap());
-					}
-				}
-			}
-			assert_eq!(times[&1], first);
-			assert_eq!(
-				times[&2],
-				first + if shared { 2_000_000 } else { 5_000_000 },
-				"shared={shared}"
-			);
-
 			// The catalog the second write published is on the same timeline as the media.
 			let mut catalogs = consumer
 				.track(hang::catalog::Catalog::DEFAULT_NAME)
@@ -2527,6 +2510,23 @@ mod timebase_tests {
 			let second = first + 5_000_000;
 			assert!(
 				(second..=second + 1_000).contains(&stamp.as_micros().unwrap()),
+				"shared={shared}"
+			);
+
+			chunks.finish().unwrap();
+			audio_chunks.finish().unwrap();
+			let mut times = HashMap::new();
+			for mut media in readers {
+				while let Some(read) = media.read().await.unwrap() {
+					if let moq_mux::container::Read::Frame { frame, .. } = read {
+						times.insert(frame.payload[0], frame.timestamp.as_micros().unwrap());
+					}
+				}
+			}
+			assert_eq!(times[&1], first);
+			assert_eq!(
+				times[&2],
+				first + if shared { 2_000_000 } else { 5_000_000 },
 				"shared={shared}"
 			);
 		}

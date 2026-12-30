@@ -167,6 +167,16 @@ impl Import {
 		}
 	}
 
+	/// What the track presented so far; see [`container::Producer`](crate::container::Producer).
+	pub(crate) fn reach(&self) -> crate::catalog::Reach {
+		self.track.reach()
+	}
+
+	/// Finish until the end of all that `source` presented, unless the track knows its own.
+	pub(crate) fn until(&mut self, source: &crate::catalog::Reach) {
+		self.track.until(source);
+	}
+
 	/// End the track unless it already ended, dropping a record no keyframe followed, for an owner
 	/// replacing this importer with a successor.
 	pub(crate) fn end(&mut self) -> crate::Result<()> {

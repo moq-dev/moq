@@ -5,7 +5,7 @@ import type { BroadcastReader } from "../broadcast.ts";
 import type { Key } from "../feedback.ts";
 import { SupportProbe } from "../support-probe.ts";
 import type { Origin } from "../sync.ts";
-import { Openings, type Playhead, select, UNPLACED, windowed } from "../window.ts";
+import { keep, Openings, type Playhead, type Selected, UNPLACED, windowed } from "../window.ts";
 import { decoderConfigKey, type PlaybackIdentity, playbackIdentity } from "./config.ts";
 import { choose, enabledRenditions, MARGIN, pinned, price, steers } from "./selection.ts";
 import { accepted } from "./supported.ts";
@@ -205,6 +205,9 @@ export class Source {
 	/** Counts retries, set with the selection each one led to. @internal */
 	readonly attempt: Getter<number> = this.#attempt;
 
+	// What selection last chose, which it keeps past the last window's end.
+	#last: Selected | undefined;
+
 	// Which presentation windows carry media, for a join before the clock is placed.
 	#openings = new Openings();
 
@@ -279,7 +282,8 @@ export class Source {
 		const playhead = placed ? effect.get(this.in.playhead) : UNPLACED;
 		const { broadcast, origin, snapshot } = effect.get(this.#probe.tag);
 		const target = effect.get(this.in.target);
-		const showing = select(available, playhead, effect.get(this.#openings.begun));
+		const timeline = [broadcast, origin?.id];
+		const showing = keep(available, playhead, effect.get(this.#openings.begun), this.#last, timeline);
 		// A pinned rendition is the viewer's choice, so it stays selected even after it failed.
 		const skipped = pinned(showing, target) ? new Set<string>() : this.#skip(effect, showing);
 		const working = Object.fromEntries(Object.entries(showing).filter(([id]) => !skipped.has(id)));
@@ -314,6 +318,7 @@ export class Source {
 			return;
 		}
 
+		this.#last = { id: selected, timeline };
 		effect.set(this.#out.track, selected);
 		const config = showing[selected];
 		effect.set(this.#out.config, config);

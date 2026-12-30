@@ -57,6 +57,10 @@ test("metadata and routing changes do not change the decoder config", async () =
 	root.close();
 });
 
+test("a track that finishes keeps its playback identity", () => {
+	expect(playbackIdentity(config({ start: 0, end: 90_000, timescale: 90_000 }))).toEqual(playbackIdentity(config()));
+});
+
 test("routing and decoder inputs change the playback identity", () => {
 	const base = playbackIdentity(config());
 

@@ -169,29 +169,44 @@ impl VideoStream {
 	fn end(&mut self) -> crate::Result<()> {
 		match self {
 			Self::H264 { import, captions, .. } => {
-				captions.captions.end();
+				captions.captions.end(import.reach().span().end);
 				import.end()
 			}
 			Self::H265 { import, captions, .. } => {
-				captions.captions.end();
+				captions.captions.end(import.reach().span().end);
 				import.end()
 			}
 			Self::Plain(plain) => plain.track.end(),
 		}
 	}
 
-	/// End the track as the input ends, publishing a record no keyframe followed as it stands.
-	fn finish(&mut self) -> crate::Result<()> {
+	/// What the track presented so far, whose tags carry no duration.
+	fn reach(&self) -> crate::catalog::Reach {
+		match self {
+			Self::H264 { import, .. } => import.reach(),
+			Self::H265 { import, .. } => import.reach(),
+			Self::Plain(plain) => plain.track.reach(),
+		}
+	}
+
+	/// End the track as the input ends, after all that `source` presented, publishing a record no
+	/// keyframe followed as it stands.
+	fn finish(&mut self, source: &crate::catalog::Reach) -> crate::Result<()> {
 		match self {
 			Self::H264 { import, captions, .. } => {
-				captions.captions.end();
+				import.until(source);
+				captions.captions.end(import.reach().span().end);
 				import.finish_in_place()
 			}
 			Self::H265 { import, captions, .. } => {
-				captions.captions.end();
+				import.until(source);
+				captions.captions.end(import.reach().span().end);
 				import.finish_in_place()
 			}
-			Self::Plain(plain) => plain.track.end(),
+			Self::Plain(plain) => {
+				plain.track.until(source);
+				plain.track.end()
+			}
 		}
 	}
 }
@@ -997,14 +1012,24 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// No frame follows to anchor the clock, so publish the declared track set now, with a track
 		// whose record no keyframe followed as the record stands.
 		self.initial_reservation = None;
+		let _batch = self.catalog.batch();
 		let mut result = Ok(());
-		for stream in self.video.values_mut() {
-			result = result.and(stream.finish());
-		}
+		let mut source = crate::catalog::Reach::default();
 		for stream in self.audio.values_mut() {
 			// No tag follows, so the open group ends where its audio does, which the producer would
 			// otherwise estimate from the spacing of its last frames.
-			result = result.and(stream.close(None)).and(stream.track.end());
+			result = result.and(stream.close(None));
+			source.merge(&stream.track.reach());
+		}
+		for stream in self.video.values() {
+			source.merge(&stream.reach());
+		}
+		for stream in self.video.values_mut() {
+			result = result.and(stream.finish(&source));
+		}
+		for stream in self.audio.values_mut() {
+			stream.track.until(&source);
+			result = result.and(stream.track.end());
 		}
 		match &result {
 			// A refusal keeps refusing input with its own cause.

@@ -1,4 +1,5 @@
 use moq_net::frame::Frame;
+use std::any::TypeId;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
@@ -8,6 +9,7 @@ use base64::Engine;
 use hang::catalog::Reference;
 
 use super::hang::{Catalog, CatalogExt, Extra};
+use super::retained::{Ended, Retained};
 
 /// Reports whether the extension lists a track of its own.
 type ExtTracks<E> = Box<dyn Fn(&mut E) -> bool + Send + Sync>;
@@ -33,7 +35,10 @@ struct State<E: CatalogExt> {
 	/// and `audio["v"]` are different renditions and neither says anything about the other. The
 	/// value is whether the rendition's config is listed, since a lazily-configured one holds its
 	/// name long before it has an entry.
-	owned: BTreeMap<(std::any::TypeId, String), bool>,
+	owned: BTreeMap<(TypeId, String), bool>,
+
+	/// The finished renditions still listed, whose names stay in `owned` until they are evicted.
+	retained: Retained<E>,
 
 	/// Reports whether the extension lists a track of its own, registered by an importer that
 	/// records tracks there (see [`Producer::count_ext_tracks`]).
@@ -123,7 +128,7 @@ impl<E: CatalogExt> State<E> {
 		self.catalog.check_renditions()?;
 		let hang = check_len(&self.catalog)?;
 		let base = &self.outputs.open()?.msf_track.broadcast().path;
-		let (msf, _) = self.msf.serialize(&self.catalog, base)?;
+		let (msf, _) = self.msf.serialize(&self.catalog, &self.retained, base)?;
 		self.bytes = Some(hang.max(msf.len()));
 		Ok(())
 	}
@@ -135,6 +140,19 @@ impl<E: CatalogExt> State<E> {
 		if self.bytes.is_none() {
 			check_len(&self.catalog)?;
 		}
+		Ok(())
+	}
+
+	/// Take `name` in `C`'s section, whose names and entries may number up to `limit`.
+	fn acquire<C: super::RenditionConfig<E>>(&mut self, name: &str, limit: Option<usize>) -> crate::Result<()> {
+		let key = owner_key::<C>(name);
+		if C::get_mut(&mut self.catalog, name).is_some() || self.owned.contains_key(&key) {
+			return Err(hang::Error::Duplicate(name.to_string()).into());
+		}
+		if limit.is_some_and(|limit| self.renditions() >= limit) {
+			return Err(hang::Error::TooManyRenditions(MAX_RENDITIONS).into());
+		}
+		self.owned.insert(key, false);
 		Ok(())
 	}
 
@@ -205,7 +223,7 @@ impl<E: CatalogExt> State<E> {
 		};
 		let emitted = self.acceptable().and_then(|()| {
 			let tracks = self.outputs.open_mut()?;
-			tracks.emit(&self.catalog, &mut self.msf, &self.clock, at)
+			tracks.emit(&self.catalog, &self.retained, &mut self.msf, &self.clock, at)
 		});
 		match emitted {
 			Ok(()) => {
@@ -248,7 +266,6 @@ impl<E: CatalogExt> State<E> {
 	/// sections the base fields can't see, and an importer that lists tracks in the extension
 	/// reports them through [`ext_tracks`](Self::ext_tracks).
 	fn lists_track(&mut self) -> bool {
-		use std::any::TypeId;
 		// Video and audio carry `enabled`, which only the base check reads.
 		let base = [
 			TypeId::of::<hang::catalog::VideoConfig>(),
@@ -287,8 +304,13 @@ impl Msf {
 	///
 	/// Nothing is recorded until [`commit`](Self::commit): a publish that fails before the MSF
 	/// group finishes must leave a retry to write the same catalog again.
-	fn render<E: CatalogExt>(&self, catalog: &Catalog<E>, base: &moq_net::Path) -> crate::Result<Option<Rendered>> {
-		let (json, declared) = self.serialize(catalog, base)?;
+	fn render<E: CatalogExt>(
+		&self,
+		catalog: &Catalog<E>,
+		retained: &Retained<E>,
+		base: &moq_net::Path,
+	) -> crate::Result<Option<Rendered>> {
+		let (json, declared) = self.serialize(catalog, retained, base)?;
 		if self.last.as_ref() == Some(&json) {
 			return Ok(None);
 		}
@@ -300,9 +322,10 @@ impl Msf {
 	fn serialize<E: CatalogExt>(
 		&self,
 		catalog: &Catalog<E>,
+		retained: &Retained<E>,
 		base: &moq_net::Path,
 	) -> crate::Result<(String, Declarations)> {
-		let mut msf = to_msf(catalog, base);
+		let mut msf = to_msf(catalog, base, &|ty, name| retained.is_whole(ty, name));
 		msf.tracks.extend(self.mpeg2ts.iter().cloned());
 		// Rebuilt from the listed tracks, so a removed track's declaration goes with it.
 		let mut declared = HashMap::with_capacity(msf.tracks.len());
@@ -455,8 +478,7 @@ impl<E: CatalogExt> std::task::Wake for Expire<E> {
 }
 
 /// The sections whose entries are renditions, rather than data tracks or an application's own.
-fn media_sections() -> [std::any::TypeId; 4] {
-	use std::any::TypeId;
+fn media_sections() -> [TypeId; 4] {
 	[
 		TypeId::of::<hang::catalog::VideoConfig>(),
 		TypeId::of::<hang::catalog::AudioConfig>(),
@@ -467,12 +489,12 @@ fn media_sections() -> [std::any::TypeId; 4] {
 
 /// Whether `C`'s section is a [media](media_sections) one.
 fn is_media<C: 'static>() -> bool {
-	media_sections().contains(&std::any::TypeId::of::<C>())
+	media_sections().contains(&TypeId::of::<C>())
 }
 
 /// The key a rendition name is held under: its section (the config type) plus the name.
-fn owner_key<C: 'static>(name: &str) -> (std::any::TypeId, String) {
-	(std::any::TypeId::of::<C>(), name.to_string())
+fn owner_key<C: 'static>(name: &str) -> (TypeId, String) {
+	(TypeId::of::<C>(), name.to_string())
 }
 
 /// The initial-publish gate, tracking the [`Reserved`](super::Reserved) handles still outstanding.
@@ -621,6 +643,7 @@ impl<E: CatalogExt> Tracks<E> {
 	fn emit(
 		&mut self,
 		catalog: &Catalog<E>,
+		retained: &Retained<E>,
 		msf: &mut Msf,
 		clock: &crate::Clock,
 		at: Option<moq_net::Timestamp>,
@@ -642,7 +665,7 @@ impl<E: CatalogExt> Tracks<E> {
 		};
 		// Rendered before either track is written, so a catalog MSF can't carry fails with the hang
 		// track still on the previous one.
-		let rendered = msf.render(catalog, &self.msf_track.broadcast().path)?;
+		let rendered = msf.render(catalog, retained, &self.msf_track.broadcast().path)?;
 		// One snapshot per group while deltas are disabled.
 		#[cfg(test)]
 		let before = self.hang_track.largest();
@@ -696,6 +719,9 @@ pub struct Producer<E: CatalogExt = ()> {
 	/// Whether a failure dropped the catalog tracks: one nobody read then ends cleanly, so a reader
 	/// opened afterwards learns of the failure here instead.
 	failed: Arc<std::sync::atomic::AtomicBool>,
+	/// How many finished renditions are still listed, so media with none to expire never takes the
+	/// lock.
+	ended: Arc<std::sync::atomic::AtomicUsize>,
 
 	/// Keeps the broadcast open while the catalog is, so a publisher may hand its own handle to a
 	/// media producer and drop it. Declared after `current`, so the last clone drops the catalog
@@ -767,6 +793,7 @@ impl<E: CatalogExt> Clone for Producer<E> {
 			current: self.current.clone(),
 			reader: self.reader.clone(),
 			failed: self.failed.clone(),
+			ended: self.ended.clone(),
 			max_age: self.max_age,
 			bandwidth: self.bandwidth.clone(),
 			order: self.order.clone(),
@@ -857,6 +884,12 @@ impl<E: CatalogExt> Config<E> {
 	/// Applies to the media tracks the catalog mints and to the catalog tracks themselves, so a
 	/// reader playing behind the live edge still receives each catalog update it holds until its
 	/// timestamp.
+	///
+	/// It also bounds the history of finished tracks: one that finishes cleanly with a known end stays
+	/// listed with its `start` and `end`, and served, until live media passes that end by this much or
+	/// it finished this long ago. Checked as media is written and tracks come and go, so an idle
+	/// catalog keeps what it lists. A catalog holds at most 64 of them whatever their age, evicting the
+	/// oldest first. A name is reserved until its entry is evicted.
 	pub fn with_max_age(mut self, max_age: impl Into<Option<std::time::Duration>>) -> Self {
 		self.max_age = max_age.into();
 		self
@@ -947,6 +980,8 @@ impl<E: CatalogExt> Producer<E> {
 		let failed = Arc::<std::sync::atomic::AtomicBool>::default();
 
 		let intervals = super::interval::Intervals::default();
+		let retained = Retained::new(config.max_age);
+		let ended = retained.count();
 		let current = Arc::new_cyclic(|current| {
 			// A wait withholds the initial snapshot as a reservation does, with none outstanding.
 			let gate = match config.estimate_wait {
@@ -966,6 +1001,7 @@ impl<E: CatalogExt> Producer<E> {
 			Mutex::new(State {
 				catalog,
 				owned: BTreeMap::new(),
+				retained,
 				ext_tracks: None,
 				gate,
 				outputs: Outputs::Open(Tracks {
@@ -995,6 +1031,7 @@ impl<E: CatalogExt> Producer<E> {
 			current,
 			reader,
 			failed,
+			ended,
 			max_age: config.max_age,
 			bandwidth: config.bandwidth,
 			order: Default::default(),
@@ -1119,6 +1156,7 @@ impl<E: CatalogExt> Producer<E> {
 		Ok(Guard {
 			state,
 			hold: None,
+			evicted: Vec::new(),
 			updated: false,
 			stamp: Stamp::Unstamped,
 			undo: Undo::Internal,
@@ -1388,17 +1426,30 @@ impl<E: CatalogExt> Producer<E> {
 	/// Errors too if the catalog would list more renditions than readers accept once every name is
 	/// published. A `successor` takes over a rendition already counted.
 	pub(super) fn acquire<C: super::RenditionConfig<E>>(&self, name: &str, successor: bool) -> crate::Result<()> {
-		let mut state = take(&self.current);
-		let key = owner_key::<C>(name);
-		if C::get_mut(&mut state.catalog, name).is_some() || state.owned.contains_key(&key) {
-			return Err(hang::Error::Duplicate(name.to_string()).into());
+		let limit = is_media::<C>().then_some(MAX_RENDITIONS + usize::from(successor));
+		// Finished renditions make way for a new one. A closed catalog publishes no eviction.
+		if let Ok(mut guard) = self.clone().edit_aside() {
+			guard.expire(None);
+			while limit.is_some_and(|limit| guard.state.renditions() >= limit)
+				&& let Some(ended) = guard.state.retained.oldest(Some(&media_sections()))
+			{
+				guard.evict(ended);
+			}
+			return guard.state.acquire::<C>(name, limit);
 		}
-		let limit = MAX_RENDITIONS + usize::from(successor);
-		if is_media::<C>() && state.renditions() >= limit {
-			return Err(hang::Error::TooManyRenditions(MAX_RENDITIONS).into());
+		take(&self.current).acquire::<C>(name, limit)
+	}
+
+	/// Evict the finished renditions past the [history cutoff](Config::with_max_age) now that media
+	/// reached `edge`.
+	pub(crate) fn expire(&self, edge: Option<moq_net::Timestamp>) {
+		if self.ended.load(std::sync::atomic::Ordering::Acquire) == 0 {
+			return;
 		}
-		state.owned.insert(key, false);
-		Ok(())
+		// A closed catalog publishes no eviction.
+		if let Ok(mut guard) = self.clone().edit_aside() {
+			guard.expire(edge);
+		}
 	}
 
 	/// How many media tracks have joined so far.
@@ -1500,9 +1551,9 @@ impl<E: CatalogExt> Producer<E> {
 		container.writable()?;
 		// Only video and audio promise the interval: a sparse role (text) groups only as often as it
 		// has something to say.
-		let role = std::any::TypeId::of::<R>();
-		let member = (role == std::any::TypeId::of::<hang::catalog::VideoConfig>()
-			|| role == std::any::TypeId::of::<hang::catalog::AudioConfig>())
+		let role = TypeId::of::<R>();
+		let member = (role == TypeId::of::<hang::catalog::VideoConfig>()
+			|| role == TypeId::of::<hang::catalog::AudioConfig>())
 		.then(|| self.join(interval));
 		let sent = self.counters(rendition.name());
 		let mut producer = crate::container::Producer::with_rendition(track, container, rendition)
@@ -1751,6 +1802,9 @@ pub struct Guard<'a, E: CatalogExt = ()> {
 	/// catalog through a clone, which would deadlock on the held lock. Opened only to publish,
 	/// so the caller's own edit wakes whatever it signals.
 	hold: Option<kio::Hold>,
+	/// The tracks of evicted renditions, dropped once `state` unlocks: ending one may run a handler
+	/// that reaches the catalog.
+	evicted: Vec<moq_net::track::Producer>,
 	updated: bool,
 	stamp: Stamp,
 	/// What an unwinding panic restores.
@@ -1968,7 +2022,7 @@ impl<E: CatalogExt> Guard<'_, E> {
 		config.clone().insert(&mut alone, name);
 		super::tracks::check_identity(&state.catalog, &alone, name)?;
 		let base = &state.outputs.open()?.msf_track.broadcast().path;
-		let added = check_len(&alone)?.max(json_len(&to_msf(&alone, base))?);
+		let added = check_len(&alone)?.max(json_len(&to_msf(&alone, base, &|_, _| true))?);
 
 		let previous = C::get_mut(&mut state.catalog, name).cloned();
 		let replaced = replaces.and_then(|name| C::get_mut(&mut state.catalog, name).cloned());
@@ -1981,8 +2035,9 @@ impl<E: CatalogExt> Guard<'_, E> {
 		// catalog measured.
 		state.bytes = state.bytes.map(|bytes| bytes + added);
 		if state.bytes.is_none_or(|bytes| bytes > MAX_BYTES)
-			&& let Err(err) = state.check()
+			&& let Err(err) = self.fit()
 		{
+			let state = &mut *self.state;
 			state.bytes = None;
 			C::remove(&mut state.catalog, name);
 			if let Some(previous) = previous {
@@ -1995,6 +2050,63 @@ impl<E: CatalogExt> Guard<'_, E> {
 		}
 		self.updated = true;
 		Ok(replaced)
+	}
+
+	/// [`check`](State::check) the catalog, evicting finished renditions while it isn't accepted.
+	fn fit(&mut self) -> crate::Result<()> {
+		let state = &mut *self.state;
+		let Err(err) = state.check() else { return Ok(()) };
+		// Keep the history when even dropping all of it wouldn't make room.
+		let listed = state.catalog.clone();
+		state.retained.strip(&mut state.catalog);
+		let fits = state.check();
+		state.catalog = listed;
+		fits.map_err(|_| err)?;
+		while self.state.check().is_err()
+			&& let Some(ended) = self.state.retained.oldest(None)
+		{
+			self.evict(ended);
+		}
+		Ok(())
+	}
+
+	/// Keep the finished rendition `name` listed, along with its `track`, which presented `span` and
+	/// closed `window`.
+	pub(super) fn retain<C: super::RenditionConfig<E>>(
+		&mut self,
+		name: &str,
+		track: moq_net::track::Producer,
+		window: super::Window,
+		span: super::Span,
+	) {
+		self.state.retained.push(Ended {
+			key: owner_key::<C>(name),
+			remove: C::remove,
+			track,
+			whole: window.holds(span),
+			end: window.closes().and_then(crate::container::time),
+			at: kio::clock::now(),
+		});
+		self.expire(span.end);
+	}
+
+	/// Evict the finished renditions past the [history cutoff](Config::with_max_age) now that media
+	/// reached `edge`.
+	fn expire(&mut self, edge: Option<moq_net::Timestamp>) {
+		let edge = edge.and_then(crate::container::time);
+		while let Some(ended) = self.state.retained.expired(edge) {
+			self.evict(ended);
+		}
+	}
+
+	/// Drop a finished rendition's entry, name, and track.
+	fn evict(&mut self, ended: Ended<E>) {
+		// The name first, as in `release`.
+		self.state.owned.remove(&ended.key);
+		(ended.remove)(&mut self.state.catalog, &ended.key.1);
+		self.state.bytes = None;
+		self.updated = true;
+		self.evicted.push(ended.track);
 	}
 
 	/// Publish a mutated catalog once, clearing the flag so it isn't published again.
@@ -2211,10 +2323,30 @@ fn packaging_of(container: &hang::catalog::Container) -> moq_msf::Packaging {
 
 /// Convert a catalog to its MSF equivalent: the media sections become MSF tracks and the
 /// extension rides the MSF root under the same member names it uses in the hang catalog.
-pub(crate) fn to_msf<E: CatalogExt>(catalog: &Catalog<E>, base: &moq_net::Path) -> moq_msf::Catalog<E> {
-	let mut msf = to_msf_media(&catalog.without_ext(), base);
+///
+/// MSF has no windows, so a rendition that declares one is listed only once it finished and `whole`
+/// says nothing it presented is left out, by config type and name.
+pub(crate) fn to_msf<E: CatalogExt>(
+	catalog: &Catalog<E>,
+	base: &moq_net::Path,
+	whole: &dyn Fn(TypeId, &str) -> bool,
+) -> moq_msf::Catalog<E> {
+	let mut catalog_media = catalog.without_ext();
+	strip_clipped(&mut catalog_media.video.renditions, whole);
+	strip_clipped(&mut catalog_media.audio.renditions, whole);
+	strip_clipped(&mut catalog_media.text.renditions, whole);
+	let mut msf = to_msf_media(&catalog_media, base);
 	msf.ext = catalog.ext.clone();
 	msf
+}
+
+/// Drop the renditions with a window that aren't `whole`.
+fn strip_clipped<C: super::RenditionConfig<()>>(
+	renditions: &mut std::collections::BTreeMap<String, C>,
+	whole: &dyn Fn(TypeId, &str) -> bool,
+) {
+	let windowed = |config: &C| (config.window()).is_some_and(|window| window.start.is_some() || window.end.is_some());
+	renditions.retain(|name, config| !windowed(config) || whole(TypeId::of::<C>(), name));
 }
 
 /// Convert the base media sections of a hang catalog into MSF tracks.
@@ -2248,15 +2380,8 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 
 	// MSF has no disabled flag, so listing a disabled rendition would make it selectable.
 	// Map order rather than `enabled()`'s ranking, so a later duplicate identity still wins below.
-	// MSF has no rendition presentation-window fields. Omit windowed Hang renditions instead of
-	// exporting them with different playout semantics.
-	let video = || {
-		catalog
-			.video
-			.renditions
-			.iter()
-			.filter(|(_, config)| config.enabled && config.start.is_none() && config.end.is_none())
-	};
+	let unwindowed = super::unwindowed(catalog.video.renditions.values().filter(|config| config.enabled));
+	let video = || (catalog.video.renditions.iter()).filter(|(_, config)| config.enabled && unwindowed.lists(*config));
 	let has_multiple_video = video().nth(1).is_some();
 	for (name, config) in video() {
 		let packaging = packaging_of(&config.container);
@@ -2292,11 +2417,10 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		tracks.push(track);
 	}
 
-	for (name, config) in catalog
-		.audio
-		.renditions
-		.iter()
-		.filter(|(_, config)| config.enabled && config.autoselect && config.start.is_none() && config.end.is_none())
+	let selectable = |config: &hang::catalog::AudioConfig| config.enabled && config.autoselect;
+	let unwindowed = super::unwindowed(catalog.audio.renditions.values().filter(|config| selectable(config)));
+	for (name, config) in
+		(catalog.audio.renditions.iter()).filter(|(_, config)| selectable(config) && unwindowed.lists(*config))
 	{
 		let packaging = packaging_of(&config.container);
 
@@ -2329,10 +2453,8 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		tracks.push(track);
 	}
 
-	for (name, config) in &catalog.text.renditions {
-		if config.start.is_some() || config.end.is_some() {
-			continue;
-		}
+	let unwindowed = super::unwindowed(catalog.text.renditions.values());
+	for (name, config) in (catalog.text.renditions.iter()).filter(|(_, config)| unwindowed.lists(*config)) {
 		let packaging = packaging_of(&config.container);
 		let Some((wire, namespace)) = reference(name, config) else {
 			continue;

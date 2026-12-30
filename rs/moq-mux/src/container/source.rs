@@ -303,6 +303,11 @@ pub(crate) struct ExportSource {
 	/// Counts the payload of its frames the export emits, once subscribed under a
 	/// [billed](crate::Source::bill) source.
 	bill: moq_net::stats::Bill,
+	/// The media outside the rendition's window, which never goes out. The output has no way to say
+	/// so, and a track may run past where its publisher cut it short.
+	clip: crate::catalog::Clip,
+	/// Whether a video keyframe reached the window's end: no picture before it needs one after.
+	clipped: bool,
 }
 
 impl Splice {
@@ -386,6 +391,11 @@ impl ExportSource {
 		export.video_codec = Some(config.codec.clone());
 		export.video_dimensions = catalog_dimensions(config);
 		export.resolve_record_dimensions()?;
+		// Pictures from before the start are still decoded for those after it.
+		export.clip = crate::catalog::Clip {
+			start: None,
+			..crate::catalog::Clip::of(config)
+		};
 		Ok(Some(export))
 	}
 
@@ -406,6 +416,7 @@ impl ExportSource {
 
 		let mut export = Self::new(source, name, target, media, delay);
 		export.description = config.description.as_ref().filter(|b| !b.is_empty()).cloned();
+		export.clip = crate::catalog::Clip::of(config);
 		Ok(Some(export))
 	}
 
@@ -422,6 +433,7 @@ impl ExportSource {
 		let Some(target) = Target::of(source, name, config) else {
 			return Ok(None);
 		};
+		// The decoder cuts the cues to the window: a frame says only where its cues arrive.
 		Ok(Some(Self::new(source, name, target, media, delay)))
 	}
 
@@ -496,6 +508,8 @@ impl ExportSource {
 			history: delay.max.is_none(),
 			overlapped: false,
 			bill: Default::default(),
+			clip: Default::default(),
+			clipped: false,
 		}
 	}
 
@@ -901,11 +915,22 @@ impl ExportSource {
 			let event = ready!(self.poll_track(waiter))?;
 			match &event {
 				Some(Event::Frame { frame, .. }) => {
+					// Pictures inside the window may reference one past its end, so video stops at a keyframe.
+					self.clipped |= frame.keyframe && self.video_codec.is_some() && self.clip.passes(frame.timestamp);
+					let passes = self.video_codec.is_none() && self.clip.passes(frame.timestamp);
+					if self.clipped || passes || self.clip.precedes(frame.timestamp) {
+						continue;
+					}
 					if !self.spliced(frame)? {
 						continue;
 					}
 					let at = Duration::try_from(frame.timestamp)?;
 					self.latest = Some(self.latest.map_or(at, |latest| latest.max(at)));
+				}
+				Some(Event::FrameEnd { end, .. })
+					if self.clipped || self.video_codec.is_none() && self.clip.cuts(*end) =>
+				{
+					continue;
 				}
 				// The boundaries of frames the splice dropped.
 				Some(_) if self.splice.is_some() => continue,
@@ -2131,6 +2156,68 @@ mod tests {
 			consumer: Consumer::new(subscribed, HangWire::legacy(crate::container::Kind::Audio)),
 		}));
 		export
+	}
+
+	/// A track may run past the window its publisher cut it to, which the output can't express.
+	#[tokio::test(start_paused = true)]
+	async fn media_outside_the_window_never_goes_out() {
+		use crate::container::Container as _;
+		use crate::container::test_util::raw_frame;
+
+		let (track, mut export) = audio_export().await;
+		let mut config = audio(None);
+		(config.start, config.end) = (Some(20), Some(60));
+		export.clip = crate::catalog::Clip::of(&config);
+		let wire = HangWire::legacy(crate::container::Kind::Audio);
+		for at in (0..100_000).step_by(20_000) {
+			let mut group = Lazy::creating(&track, &track.requests());
+			wire.write(&mut group.writer(), &[raw_frame(at, b"audio", true)])
+				.unwrap();
+			group.finish_at(at + 20_000).unwrap();
+		}
+		let _track = track.finish().unwrap();
+		let waiter = kio::Waiter::noop();
+		let mut read = Vec::new();
+		while let Poll::Ready(Ok(Some(frame))) = export.poll_read(&waiter) {
+			read.push(frame.timestamp.as_micros().unwrap());
+		}
+		assert_eq!(read, [20_000, 40_000]);
+	}
+
+	/// B-frames inside the window need the later picture they reference, so the group it cuts plays out.
+	#[tokio::test(start_paused = true)]
+	async fn video_stops_at_the_keyframe_past_its_window() {
+		use crate::container::Container as _;
+		use crate::container::test_util::raw_frame;
+
+		let (track, mut export) = audio_export().await;
+		export.video_codec = Some(VideoCodec::Unknown("test".into()));
+		export.clip.end = Some(moq_net::Timestamp::from_millis(100).unwrap());
+		let wire = HangWire::legacy(crate::container::Kind::Video);
+		let SourceState::Active(active) = &mut export.state else {
+			unreachable!("the reader is active")
+		};
+		active.consumer = Consumer::new(
+			track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
+			HangWire::legacy(crate::container::Kind::Video),
+		);
+		let groups = [&[0, 120_000, 40_000, 80_000][..], &[160_000, 200_000]];
+		for (group, end) in groups.into_iter().zip([160_000, 240_000]) {
+			let mut writer = Lazy::creating(&track, &track.requests());
+			for (index, at) in group.iter().enumerate() {
+				wire.write(&mut writer.writer(), &[raw_frame(*at, b"video", index == 0)])
+					.unwrap();
+			}
+			writer.finish_at(end).unwrap();
+		}
+		let _track = track.finish().unwrap();
+		let waiter = kio::Waiter::noop();
+		let mut read = Vec::new();
+		while let Poll::Ready(frame) = export.poll_read(&waiter) {
+			let Some(frame) = frame.unwrap() else { break };
+			read.push(frame.timestamp.as_micros().unwrap());
+		}
+		assert_eq!(read, [0, 120_000, 40_000, 80_000]);
 	}
 
 	/// A gap that loses the rest of a group already begun is a cut; whole groups missing after

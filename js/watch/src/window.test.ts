@@ -7,7 +7,7 @@ import { Effect, Signal } from "@moq/signals";
 import { defined } from "./defined.test-util.ts";
 import { Sync } from "./sync.ts";
 import { waitFor } from "./wait-for.test-util.ts";
-import { Openings, type Playhead, select, Tracker } from "./window.ts";
+import { keep, Openings, type Playhead, select, Tracker } from "./window.ts";
 
 let clock: Manual;
 let installed: Installed;
@@ -57,6 +57,20 @@ test("a turn already played stays over while the clock is released", () => {
 	expect(ids({ played: ms(1_000) }, [0, 2_000])).toEqual(["second", "low"]);
 	// Released inside a turn, playback may return to it.
 	expect(ids({ played: ms(500) }, [], { first: turns.first })).toEqual(["first"]);
+});
+
+test("the last rendition stays once every window closed behind it, until a seek", () => {
+	const { first, second, third } = turns;
+	const last = { id: "second", timeline: ["live", 1] };
+	const kept = (playhead: Playhead, renditions: Record<string, object>, timeline: unknown[] = ["live", 1]) =>
+		Object.keys(keep(renditions, playhead, new Set(), last, timeline));
+	expect(kept({ now: ms(3_000) }, { first, second })).toEqual(["second"]);
+	expect(kept({ played: ms(3_000) }, { first, second })).toEqual(["second"]);
+	// The next turn takes over.
+	expect(kept({ now: ms(3_000) }, { first, second, third })).toEqual(["third"]);
+	// Evicted from the catalog, or left behind by a seek.
+	expect(kept({ now: ms(3_000) }, { first })).toEqual([]);
+	expect(kept({ now: ms(3_000) }, { first, second }, ["live", 2])).toEqual([]);
 });
 
 test("renditions without windows are never filtered", () => {

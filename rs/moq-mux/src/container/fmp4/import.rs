@@ -130,6 +130,22 @@ impl<E: crate::catalog::hang::CatalogExt> Rendition<E> {
 		}
 	}
 
+	/// Keep the finished `track` listed with what it presented.
+	fn finish(&mut self, span: crate::catalog::Span, track: &moq_net::track::Producer) -> crate::Result<()> {
+		match self {
+			Self::Video(rendition) => rendition.finish(span, track),
+			Self::Audio(rendition) => rendition.finish(span, track),
+		}
+	}
+
+	/// Drop the finished renditions the catalog no longer keeps now that media reached `edge`.
+	fn expire(&self, edge: Option<Timestamp>) {
+		match self {
+			Self::Video(rendition) => rendition.expire(edge),
+			Self::Audio(rendition) => rendition.expire(edge),
+		}
+	}
+
 	/// Take what the track measured toward an initial catalog waiting for it.
 	fn measure(&mut self, estimator: &Estimator, ended: bool) {
 		match self {
@@ -212,6 +228,9 @@ struct Passthrough<E: crate::catalog::hang::CatalogExt> {
 	/// [`container::Producer`](crate::container::Producer).
 	claim: crate::catalog::Claim,
 
+	/// What the fragments written presented, which the catalog entry declares once the track finishes.
+	reach: crate::catalog::Reach,
+
 	/// The samples and sample bytes the catalog reports this track has written.
 	sent: std::sync::Arc<crate::stats::Sent>,
 }
@@ -267,6 +286,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			member.report(self.estimator.interval());
 		}
 		self.rendition.measure(&self.estimator, false);
+		self.rendition.expire(self.plan.newest);
 	}
 
 	/// Stop appending to this group and wait to see where its successor starts.
@@ -343,7 +363,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		self.rendition.measure(&self.estimator, true);
 		// The importer may be kept around, but its media stops holding the other tracks back.
 		self.estimator.discontinuity();
-		Ok(())
+		self.rendition.finish(self.reach.span(), &self.track)
 	}
 
 	/// Give up the track's open group after a failure; the track drops unfinished with the importer.
@@ -434,11 +454,16 @@ impl Run {
 		Ok((!span.is_zero()).then_some(span))
 	}
 
+	/// Whether the final sample says how long it lasts, which makes `end` more than an estimate.
+	fn exact(&self) -> bool {
+		self.samples.last().is_some_and(|sample| sample.duration.is_some())
+	}
+
 	/// After both trims, use the same durations for the written trun and the content end.
 	fn normalize(&mut self, scale: moq_net::Timescale, cadence: Option<Timestamp>) -> Result<Option<Timestamp>> {
 		// The resolver requires every duration before the final sample, so the source reach
 		// is exact when that sample has a duration too.
-		let exact = self.samples.last().is_some_and(|sample| sample.duration.is_some());
+		let exact = self.exact();
 		if !self.dropped {
 			return Ok(exact.then_some(self.end));
 		}
@@ -897,6 +922,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		};
 
 		Ok(Passthrough {
+			reach: Default::default(),
 			sent: self.catalog.counters(track.name()),
 			rendition,
 			track,
@@ -1883,6 +1909,11 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			.samples
 			.iter()
 			.map(|sample| pending.placement.offset.apply(sample.timestamp));
+		self.reach.frame(timestamp, None);
+		self.reach.frame(pending.placement.offset.apply(run.latest)?, None);
+		if run.exact() {
+			self.reach.end(end);
+		}
 		self.estimator
 			.batch(timestamp, pending.size, frames.collect::<Result<Vec<_>>>()?);
 		let bytes = run.samples.iter().map(|sample| sample.range.len()).sum();
@@ -2030,6 +2061,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		self.buffer = BytesMut::new();
 		self.body = None;
 		self.deferred = Deferred::default();
+		let batch = self.catalog.batch();
 		let mut result = Ok(());
 		let mut failed = Vec::new();
 		self.text.retain(|_, track| match track.finish() {
@@ -2045,13 +2077,20 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		});
 		// No frame follows to anchor the clock, so publish the declared track set now.
 		self.initial_reservation = None;
+		let mut source = crate::catalog::Reach::default();
+		for track in self.tracks.values() {
+			source.merge(&media!(&track.output, producer => producer.reach(), passthrough => passthrough.reach));
+		}
 		for track in self.tracks.values_mut() {
+			media!(&mut track.output, producer => producer.until(&source), passthrough => passthrough.reach.until(&source));
 			if let Some(captioned) = &mut track.captions {
-				captioned.captions.end();
+				let reach = media!(&track.output, producer => producer.reach(), passthrough => passthrough.reach);
+				captioned.captions.end(reach.span().end);
 			}
 			result =
 				result.and(media!(&mut track.output, producer => producer.end(), passthrough => passthrough.end()));
 		}
+		drop(batch);
 		result?;
 		Ok(Finished { _import: self, failed })
 	}

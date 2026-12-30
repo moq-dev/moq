@@ -602,12 +602,18 @@ export class Renderer {
 				}
 			} finally {
 				if (!effect.abort.aborted) {
-					// The publisher finished the track where the other media had reached when the finish
-					// arrived, which can be behind the captions queued ahead of it (the text track has the
-					// highest priority), so those still show. A subscription that ended or failed takes the
-					// caption down at once.
+					// The catalog says where the finished track ends, but may say so after the finish arrives.
+					// Until then it ends where the other media had reached, which can be behind the captions
+					// queued ahead of it (the text track has the highest priority), so those still show. A
+					// subscription that ended or failed takes the caption down at once.
 					if (finished) {
-						feed.finish(this.sync.out.timestamp.peek()?.asSecs() ?? 0);
+						const reached = this.sync.out.timestamp.peek()?.asSecs() ?? 0;
+						effect.run((inner) => {
+							const config = inner.get(this.source.out.config);
+							const end = Catalog.micros(config?.end, config?.timescale);
+							if (end === undefined) feed.finish(reached, true);
+							else feed.finish(Duration.micros(end).asSecs());
+						});
 					} else {
 						feed.end(this.sync.now()?.asSecs() ?? 0);
 						// Even while the clock is unanchored (paused or reset), when `tick` paints nothing.

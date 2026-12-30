@@ -257,7 +257,7 @@ fn dropping_import_retires_catalog_renditions() {
 
 /// A source that re-initializes (an HLS rendition switching `EXT-X-MAP`) replaces its importer on
 /// the same catalog each time. Every dropped generation retires its HLS records along with its
-/// renditions, finished or not, so the catalog holds only the live generation's state.
+/// renditions, except that one finished with a known end stays listed as bounded history.
 #[test]
 fn repeated_reinit_keeps_flat_state() {
 	let _clock = crate::support::mock();
@@ -265,21 +265,24 @@ fn repeated_reinit_keeps_flat_state() {
 	for passthrough in [false, true] {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		for generation in 0..50 {
+		for generation in 0..100 {
 			let label = format!("passthrough={passthrough} generation={generation}");
 			let mut fmp4 =
 				moq_mux::container::fmp4::Import::new(broadcast.clone(), catalog.reserve()).with_cmaf(passthrough);
 			fmp4.decode(&bytes::BytesMut::from(data)).unwrap();
-			let snapshot = catalog.snapshot();
-			assert_eq!(snapshot.video.renditions.len(), 1, "{label}");
-			assert_eq!(snapshot.audio.renditions.len(), 1, "{label}");
+			let (video, audio) = crate::support::media::live_names(&catalog.snapshot());
+			assert_eq!((video.len(), audio.len()), (1, 1), "{label}");
 			match generation % 2 == 1 {
 				true => drop(fmp4.finish().unwrap()),
 				false => drop(fmp4),
 			}
 			let snapshot = catalog.snapshot();
-			assert!(snapshot.video.renditions.is_empty(), "{label}");
-			assert!(snapshot.audio.renditions.is_empty(), "{label}");
+			let (video, audio) = crate::support::media::live_names(&snapshot);
+			assert!(video.is_empty() && audio.is_empty(), "{label}");
+			assert!(
+				snapshot.video.renditions.len() + snapshot.audio.renditions.len() <= 64,
+				"{label}"
+			);
 		}
 	}
 }

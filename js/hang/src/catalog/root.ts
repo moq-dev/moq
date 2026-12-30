@@ -292,12 +292,12 @@ function trackEntryVersion(id: string, entry: { track?: string }): number | unde
 function versioned<T extends object>(
 	entries: Record<string, T>,
 	version: (id: string, entry: T) => number | undefined,
-	media = false,
+	windowed = false,
 ): Record<string, T> {
 	return Object.fromEntries(
 		Object.entries(entries).map(([id, entry]) => {
 			const { version: _, ...rest } = entry as T & { version?: unknown };
-			if (media) {
+			if (windowed) {
 				const timescale = (rest as { timescale?: unknown }).timescale;
 				if (timescale === undefined || timescale === 1000) delete (rest as Record<string, unknown>).timescale;
 			}
@@ -458,8 +458,8 @@ export function encode(root: Root): Root {
 		if (Object.keys(renditions).length) value.thumbnail = { ...value.thumbnail, renditions };
 		else delete value.thumbnail;
 	}
-	if (value.json) value.json = { ...value.json, tracks: versioned(value.json.tracks, trackEntryVersion) };
-	if (value.binary) value.binary = { ...value.binary, tracks: versioned(value.binary.tracks, trackEntryVersion) };
+	if (value.json) value.json = { ...value.json, tracks: versioned(value.json.tracks, entryVersion, true) };
+	if (value.binary) value.binary = { ...value.binary, tracks: versioned(value.binary.tracks, entryVersion, true) };
 	if (value.include) value.include = versioned(value.include, () => undefined);
 	// Check what the reader sees after recomputing versions. Returning the parsed copy
 	// would wrap unknown kinds again and strip extension fields.

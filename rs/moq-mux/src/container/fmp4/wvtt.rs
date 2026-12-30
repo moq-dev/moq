@@ -80,20 +80,21 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-	pub fn new(format: &TextFormat) -> crate::Result<Self> {
+	pub fn new(config: &TextConfig) -> crate::Result<Self> {
 		Ok(Self {
-			format: format.clone(),
-			decoder: Decoder::new(format)?,
+			format: config.format.clone(),
+			decoder: Decoder::of(config)?,
 			splitter: Splitter::default(),
 		})
 	}
 
-	/// Decode the rendition's frames as `format` from now on. Both write the same sample entry.
-	pub fn reformat(&mut self, format: &TextFormat) -> crate::Result<()> {
-		if *format != self.format {
-			self.decoder = Decoder::new(format)?;
-			self.format = format.clone();
+	/// Decode the rendition's frames as `config` says from now on. Both write the same sample entry.
+	pub fn reformat(&mut self, config: &TextConfig) -> crate::Result<()> {
+		if config.format != self.format {
+			self.decoder = Decoder::of(config)?;
+			self.format = config.format.clone();
 		}
+		self.decoder.reclip(config);
 		Ok(())
 	}
 

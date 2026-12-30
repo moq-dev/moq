@@ -6565,5 +6565,163 @@
 		"name": "binary delay 2^53 - 1",
 		"catalog": { "binary": { "tracks": { "probe": { "mode": "snapshot", "delay": 9007199254740991 } } } },
 		"binary": ["probe"]
+	},
+	{
+		"name": "json window at entry version 5",
+		"catalog": {
+			"json": {
+				"tracks": {
+					"probe": { "version": 5, "mode": "snapshot", "start": 100, "end": 200, "timescale": 48000 }
+				}
+			}
+		},
+		"json": ["probe"]
+	},
+	{
+		"name": "json empty window",
+		"catalog": {
+			"json": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "start": 200, "end": 200 } } }
+		},
+		"json": ["probe"]
+	},
+	{
+		"name": "json end without start",
+		"catalog": { "json": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "end": 9007199254740991 } } } },
+		"json": ["probe"]
+	},
+	{
+		"name": "json end precedes start",
+		"catalog": {
+			"json": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "start": 201, "end": 200 } } }
+		},
+		"refused": true
+	},
+	{
+		"name": "json null end",
+		"catalog": { "json": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "end": null } } } },
+		"refused": true
+	},
+	{
+		"name": "json null start",
+		"catalog": { "json": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "start": null } } } },
+		"refused": true
+	},
+	{
+		"name": "json negative start",
+		"catalog": { "json": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "start": -1 } } } },
+		"refused": true
+	},
+	{
+		"name": "json end beyond 2^53",
+		"catalog": { "json": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "end": 9007199254740992 } } } },
+		"refused": true
+	},
+	{
+		"name": "json timescale zero",
+		"catalog": { "json": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "timescale": 0 } } } },
+		"refused": true
+	},
+	{
+		"name": "json null timescale",
+		"catalog": { "json": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "timescale": null } } } },
+		"refused": true
+	},
+	{
+		"name": "json timescale 2^32",
+		"catalog": { "json": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "timescale": 4294967296 } } } },
+		"refused": true
+	},
+	{
+		"name": "json timescale 2^32 - 1",
+		"catalog": { "json": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "timescale": 4294967295 } } } },
+		"json": ["probe"]
+	},
+	{
+		"name": "json newer than windows",
+		"catalog": { "json": { "tracks": { "probe": { "version": 6, "mode": [] } } } },
+		"skipped": { "json": { "probe": 6 } }
+	},
+	{
+		"name": "binary window at entry version 5",
+		"catalog": {
+			"binary": {
+				"tracks": {
+					"probe": { "version": 5, "mode": "snapshot", "start": 100, "end": 200, "timescale": 48000 }
+				}
+			}
+		},
+		"binary": ["probe"]
+	},
+	{
+		"name": "binary empty window",
+		"catalog": {
+			"binary": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "start": 200, "end": 200 } } }
+		},
+		"binary": ["probe"]
+	},
+	{
+		"name": "binary end without start",
+		"catalog": {
+			"binary": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "end": 9007199254740991 } } }
+		},
+		"binary": ["probe"]
+	},
+	{
+		"name": "binary end precedes start",
+		"catalog": {
+			"binary": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "start": 201, "end": 200 } } }
+		},
+		"refused": true
+	},
+	{
+		"name": "binary null end",
+		"catalog": { "binary": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "end": null } } } },
+		"refused": true
+	},
+	{
+		"name": "binary null start",
+		"catalog": { "binary": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "start": null } } } },
+		"refused": true
+	},
+	{
+		"name": "binary negative start",
+		"catalog": { "binary": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "start": -1 } } } },
+		"refused": true
+	},
+	{
+		"name": "binary end beyond 2^53",
+		"catalog": {
+			"binary": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "end": 9007199254740992 } } }
+		},
+		"refused": true
+	},
+	{
+		"name": "binary timescale zero",
+		"catalog": { "binary": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "timescale": 0 } } } },
+		"refused": true
+	},
+	{
+		"name": "binary null timescale",
+		"catalog": { "binary": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "timescale": null } } } },
+		"refused": true
+	},
+	{
+		"name": "binary timescale 2^32",
+		"catalog": {
+			"binary": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "timescale": 4294967296 } } }
+		},
+		"refused": true
+	},
+	{
+		"name": "binary timescale 2^32 - 1",
+		"catalog": {
+			"binary": { "tracks": { "probe": { "version": 5, "mode": "snapshot", "timescale": 4294967295 } } }
+		},
+		"binary": ["probe"]
+	},
+	{
+		"name": "binary newer than windows",
+		"catalog": { "binary": { "tracks": { "probe": { "version": 6, "mode": [] } } } },
+		"skipped": { "binary": { "probe": 6 } }
 	}
 ]

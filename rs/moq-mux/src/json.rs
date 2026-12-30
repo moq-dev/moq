@@ -32,7 +32,8 @@
 //! ```
 //!
 //! The catalog entry is written when the producer is created and removed when it drops, so a track
-//! is never advertised without a publisher behind it.
+//! is never advertised without a publisher behind it. One finished with an `end` stays listed, and
+//! served, for a while longer.
 //!
 //! Every write takes a timestamp on the broadcast [`Clock`](crate::Clock), the epoch every track
 //! in the broadcast shares, so the track must have a timescale. A value is written at that
@@ -162,7 +163,8 @@ fn prepare(track: &moq_net::track::Producer, config: &mut impl AsMut<JsonConfig>
 	Ok(())
 }
 
-/// Publishes a latest-value JSON track, advertised in the catalog for as long as this handle lives.
+/// Publishes a latest-value JSON track, advertised in the catalog until this handle drops or its
+/// history expires after a [`finish`](Self::finish).
 ///
 /// Every [`update`](Self::update) supersedes the last, so a consumer reads only the newest value.
 /// For a log where every record survives, use [`Stream`].
@@ -170,6 +172,8 @@ pub struct Snapshot<T> {
 	// Dropped before the track, so a handler asked for the track again finds the name free.
 	listing: Listing,
 	inner: moq_json::snapshot::Producer<T>,
+	/// The first write's timestamp.
+	start: Option<moq_net::Timestamp>,
 }
 
 impl<T: Serialize> Snapshot<T> {
@@ -183,7 +187,11 @@ impl<T: Serialize> Snapshot<T> {
 		let json = moq_json::snapshot::Config::default().with_deltas(deltas);
 		let inner = moq_json::snapshot::Producer::new(track, json);
 		let listing = Listing::new(rendition, config)?;
-		Ok(Self { inner, listing })
+		Ok(Self {
+			inner,
+			listing,
+			start: None,
+		})
 	}
 
 	/// The track name, which is also the catalog key.
@@ -213,22 +221,26 @@ impl<T: Serialize> Snapshot<T> {
 	/// An unchanged value writes nothing.
 	pub fn update(&mut self, value: &T, timestamp: moq_net::Timestamp) -> crate::Result<()> {
 		self.inner.update(value, timestamp)?;
+		self.start.get_or_insert(timestamp);
+		self.listing.expire(timestamp);
 		Ok(())
 	}
 
-	/// Finish the track and retire its catalog entry.
+	/// Finish the track, whose payloads present until `end` on the broadcast clock.
 	///
-	/// Consumes the handle, so a write after finishing cannot be expressed. Leaving the entry
-	/// advertising a closed track would only mislead a consumer that subscribed afterwards, so
-	/// dropping the handle without finishing retires the entry too.
-	pub fn finish(self) -> crate::Result<()> {
-		// Retired along with the entry, as promised.
-		drop(self.inner.finish()?);
-		Ok(())
+	/// The catalog entry stays listed with that end and the first write's timestamp as its start,
+	/// under the catalog's [history cutoff](crate::catalog::Config::with_max_age). A payload has no
+	/// duration, so only the caller knows the end: with `None` the entry leaves the catalog, as it
+	/// does when the handle drops without finishing. Consumes the handle, so a write after finishing
+	/// cannot be expressed.
+	pub fn finish(self, end: impl Into<Option<moq_net::Timestamp>>) -> crate::Result<()> {
+		let track = self.inner.finish()?.into_track();
+		self.listing.finish(self.start, end.into(), &track)
 	}
 }
 
-/// Publishes an append-log JSON track, advertised in the catalog for as long as this handle lives.
+/// Publishes an append-log JSON track, advertised in the catalog until this handle drops or its
+/// history expires after a [`finish`](Self::finish).
 ///
 /// Every [`append`](Self::append) is preserved and delivered in order. For a latest-value document,
 /// use [`Snapshot`].
@@ -241,6 +253,8 @@ pub struct Stream<T> {
 
 	inner: moq_json::stream::Producer<T>,
 	name: String,
+	/// The first record's timestamp.
+	start: Option<moq_net::Timestamp>,
 }
 
 impl<T: Serialize> Stream<T> {
@@ -256,6 +270,7 @@ impl<T: Serialize> Stream<T> {
 			inner,
 			name: listing.name().to_string(),
 			listing: Some(listing),
+			start: None,
 		})
 	}
 
@@ -285,7 +300,13 @@ impl<T: Serialize> Stream<T> {
 	/// [`moq_json::Error::DuplicateKey`] leaves both intact, since nothing was written.
 	pub fn append(&mut self, value: &T, timestamp: moq_net::Timestamp) -> crate::Result<()> {
 		match self.inner.append(value, timestamp) {
-			Ok(_) => Ok(()),
+			Ok(_) => {
+				self.start.get_or_insert(timestamp);
+				if let Some(listing) = &self.listing {
+					listing.expire(timestamp);
+				}
+				Ok(())
+			}
 			// Refused before anything was written, so the log and its entry carry on.
 			Err(
 				err @ (moq_json::Error::Net(
@@ -304,15 +325,19 @@ impl<T: Serialize> Stream<T> {
 		}
 	}
 
-	/// Finish the track and retire its catalog entry.
+	/// Finish the track, whose payloads present until `end` on the broadcast clock.
 	///
-	/// Consumes the handle, so a write after finishing cannot be expressed. Leaving the entry
-	/// advertising a closed track would only mislead a consumer that subscribed afterwards, so
-	/// dropping the handle without finishing retires the entry too.
-	pub fn finish(self) -> crate::Result<()> {
-		// Retired along with the entry, as promised.
-		drop(self.inner.finish()?);
-		Ok(())
+	/// The catalog entry stays listed with that end and the first write's timestamp as its start,
+	/// under the catalog's [history cutoff](crate::catalog::Config::with_max_age). A payload has no
+	/// duration, so only the caller knows the end: with `None` the entry leaves the catalog, as it
+	/// does when the handle drops without finishing. Consumes the handle, so a write after finishing
+	/// cannot be expressed.
+	pub fn finish(self, end: impl Into<Option<moq_net::Timestamp>>) -> crate::Result<()> {
+		let track = self.inner.finish()?.into_track();
+		match self.listing {
+			Some(listing) => listing.finish(self.start, end.into(), &track),
+			None => Ok(()),
+		}
 	}
 }
 
@@ -630,7 +655,7 @@ mod test {
 		for value in &expected {
 			chat.append(value, catalog.clock().now()).unwrap();
 		}
-		chat.finish().unwrap();
+		chat.finish(None).unwrap();
 
 		assert_eq!(consumer.mode(), &Mode::Stream);
 		assert_eq!(drain(consumer), expected);
@@ -649,7 +674,7 @@ mod test {
 		let consumer = read(track, &entry).unwrap();
 		status.update(&json!({ "live": false }), catalog.clock().now()).unwrap();
 		status.update(&json!({ "live": true }), catalog.clock().now()).unwrap();
-		status.finish().unwrap();
+		status.finish(None).unwrap();
 
 		// The reader only sees the newest value, which is the point of snapshot mode.
 		assert_eq!(consumer.mode(), &Mode::Snapshot);
@@ -723,8 +748,8 @@ mod test {
 			full.update(&value, at).unwrap();
 			delta.update(&value, at).unwrap();
 		}
-		full.finish().unwrap();
-		delta.finish().unwrap();
+		full.finish(None).unwrap();
+		delta.finish(None).unwrap();
 
 		// The default subscription budget keeps only the latest group. Without deltas the second value rolled a new group, so that group holds one
 		// frame. With deltas the second value joins the same group.
@@ -832,7 +857,7 @@ mod test {
 			.unwrap();
 		assert!(catalog.snapshot().json.tracks.contains_key("chat"));
 
-		chat.finish().unwrap();
+		chat.finish(None).unwrap();
 		assert!(!catalog.snapshot().json.tracks.contains_key("chat"));
 	}
 
@@ -940,7 +965,7 @@ mod test {
 		let snapshot = catalog.snapshot();
 		let entry = crate::catalog::Entry::new("chat", snapshot.json.tracks.get("chat").expect("missing entry"));
 		let mut consumer = entry.subscribe::<Value>(&source).await.unwrap();
-		chat.finish().unwrap();
+		chat.finish(None).unwrap();
 
 		assert!(matches!(
 			consumer.poll_latest(&kio::Waiter::noop()),
@@ -1013,7 +1038,7 @@ mod test {
 		assert!(catalog.snapshot().json.tracks.contains_key("chat"));
 
 		chat.append(&json!({ "n": 1 }), catalog.clock().now()).unwrap();
-		chat.finish().unwrap();
+		chat.finish(None).unwrap();
 		assert_eq!(drain(consumer), vec![json!({ "n": 1 })]);
 	}
 
@@ -1043,7 +1068,7 @@ mod test {
 		assert!(catalog.snapshot().json.tracks.contains_key("chat"));
 
 		chat.append(&Record(&[("n", 3)]), catalog.clock().now()).unwrap();
-		chat.finish().unwrap();
+		chat.finish(None).unwrap();
 		assert_eq!(drain(consumer), vec![json!({ "n": 0 }), json!({ "n": 3 })]);
 	}
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Publish the CEA-608 fixture with `moq import fmp4` (unwrapped, then CMAF passthrough), check both
 # catalogs list the extracted cea608 CC1 track, and check moq-watch selecting it draws the fixture's
-# captions at their times, reading the hang catalog and then the MSF one.
+# captions at their times, reading the hang catalog and then the MSF one. Then publish a clip that ends
+# with its last caption still up, and check the player draws it until the track's declared end.
 set -euo pipefail
 
 if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
@@ -50,6 +51,30 @@ fetch_catalog() {
     echo "no $1 group listing a cea608 track from $BROADCAST" >&2
     return 1
 }
+# A clip played once whose last caption nothing erases, so only the finished track's end takes it down.
+ffmpeg -hide_banner -v warning -y -f lavfi -i testsrc2=size=320x180:rate=30 -t 30 -an \
+    -c:v libx264 -bf 0 -g 30 -keyint_min 30 -sc_threshold 0 -bsf:v h264_mp4toannexb -f h264 "$HARNESS_RUN/tail-base.h264"
+printf '%s\n' '2 5 that that nation might live.' '20 - It is altogether fitting' >"$HARNESS_RUN/tail.txt"
+bun test/cc608/inject.ts "$HARNESS_RUN/tail-base.h264" "$HARNESS_RUN/tail.h264" --script "$HARNESS_RUN/tail.txt"
+ffmpeg -hide_banner -v warning -y -i "$HARNESS_RUN/tail.h264" -c copy \
+    -bsf:v 'setts=pts=N/(30*TB):dts=N/(30*TB),filter_units=remove_types=7|8' -tag:v avc1 "$HARNESS_RUN/tail.mp4"
+# shellcheck disable=SC2329 # invoked by harness_spawn
+publish_tail() {
+    ffmpeg -hide_banner -loglevel error -re -i "$HARNESS_RUN/tail.mp4" -c copy \
+        -f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 - |
+        "$HARNESS_RUN/bin/moq" --connect "$URL" --connect-version moq-lite-07 --broadcast "$BROADCAST" import fmp4
+}
+BROADCAST="cc608-tail.hang"
+harness_spawn publisher-tail "$HARNESS_RUN/publisher-tail.log" publish_tail
+TAIL_PUBLISHER=$HARNESS_PID
+# Beside the looping checks, since each takes as long as its clip.
+(
+    fetch_catalog catalog.json "$HARNESS_RUN/catalog-tail.json"
+    cd test/interop/clients/js
+    bun cc608.ts --url "$URL" --broadcast "$BROADCAST" --tail --hang "$HARNESS_RUN/catalog-tail.json"
+) &
+TAIL=$!
+
 for mode in unwrapped passthrough; do
     # A broadcast per mode, so the second never reads what the first left on the relay.
     BROADCAST="cc608-$mode.hang"
@@ -66,3 +91,5 @@ for mode in unwrapped passthrough; do
     done
     harness_reap "$PUBLISHER"
 done
+wait "$TAIL"
+harness_reap "$TAIL_PUBLISHER"

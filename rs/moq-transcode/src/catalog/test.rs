@@ -569,6 +569,18 @@ async fn follow_keeps_a_valid_source() {
 	assert_eq!(follows(&video).await, "tall");
 }
 
+/// A finished source stays listed, but the ladder moves to the live rendition that replaced it.
+#[tokio::test]
+async fn follow_source_leaves_a_finished_one() {
+	let mut video = renditions([("a", source(1920, 1080, None))]);
+	video.renditions.get_mut("a").unwrap().end = Some(1_000);
+	let mut decoders = Decoders::assume(&[Codec::H264]);
+	assert_eq!(follow_source(&video, "a", &mut decoders).await.unwrap().0, "a");
+	video.renditions.insert("b".to_string(), source(640, 360, None));
+	assert_eq!(follow_source(&video, "a", &mut decoders).await.unwrap().0, "b");
+	assert_eq!(choose_source(&video, &mut decoders).await.unwrap().0, "b");
+}
+
 /// Probing opens a real decoder, so each codec is opened once per transcoder
 /// rather than once per catalog edit.
 #[tokio::test]

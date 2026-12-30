@@ -402,16 +402,13 @@ impl Source {
 		&self,
 		catalog: &mut crate::catalog::hang::Catalog<E>,
 	) {
-		// These exporters have no presentation-window representation. Omitting a bounded
-		// rendition avoids silently serving a different timeline.
-		catalog
-			.video
-			.renditions
-			.retain(|_, config| config.enabled && config.start.is_none() && config.end.is_none());
-		catalog
-			.audio
-			.renditions
-			.retain(|_, config| config.enabled && config.start.is_none() && config.end.is_none());
+		// These exporters have no presentation-window representation.
+		let unwindowed = crate::catalog::unwindowed(catalog.video.renditions.values().filter(|config| config.enabled));
+		(catalog.video.renditions).retain(|_, config| config.enabled && unwindowed.lists(config));
+		let unwindowed = crate::catalog::unwindowed(catalog.audio.renditions.values().filter(|config| config.enabled));
+		(catalog.audio.renditions).retain(|_, config| config.enabled && unwindowed.lists(config));
+		let unwindowed = crate::catalog::unwindowed(catalog.text.renditions.values());
+		(catalog.text.renditions).retain(|_, config| unwindowed.lists(config));
 		self.retain_valid_references("video", &mut catalog.video.renditions);
 		self.retain_valid_references("audio", &mut catalog.audio.renditions);
 		self.retain_valid_references("text", &mut catalog.text.renditions);

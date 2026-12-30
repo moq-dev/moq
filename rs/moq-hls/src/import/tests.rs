@@ -975,11 +975,7 @@ async fn map_change_replaces_importer_and_catalog_generation() {
 	let (mut import, catalog, _) = import(files.url("media.m3u8"), false);
 	import.init().await.unwrap();
 
-	let snapshot = catalog.snapshot();
-	assert_eq!(
-		(snapshot.video.renditions.len(), snapshot.audio.renditions.len()),
-		(1, 1)
-	);
+	assert_eq!(tracks(&catalog).0.len(), 2, "one video and one audio");
 	let generation = import.video[0].generation.as_ref().unwrap();
 	assert_eq!(generation.map.url, files.url("other.mp4"));
 }
@@ -1021,13 +1017,25 @@ fn group_stamps(subscriber: &mut moq_net::track::Ordered) -> (Vec<u64>, Option<m
 	(out, None)
 }
 
-/// The one track a catalog lists.
+/// The one track that plays: the only live one, or the only one listed.
 fn only_track(catalog: &CatalogProducer) -> String {
+	let (live, listed) = tracks(catalog);
+	let names = if live.is_empty() { listed } else { live };
+	let [name] = &names[..] else { panic!("{names:?}") };
+	name.clone()
+}
+
+/// The names of the video and audio renditions that have not finished, and of every one.
+fn tracks(catalog: &CatalogProducer) -> (Vec<String>, Vec<String>) {
 	let snapshot = catalog.snapshot();
-	let mut names = (snapshot.video.renditions.keys()).chain(snapshot.audio.renditions.keys());
-	let name = names.next().unwrap().clone();
-	assert_eq!(names.next(), None);
-	name
+	let video = (snapshot.video.renditions.iter()).map(|(name, config)| (name.clone(), config.end));
+	let audio = (snapshot.audio.renditions.iter()).map(|(name, config)| (name.clone(), config.end));
+	let all: Vec<_> = video.chain(audio).collect();
+	let live = all.iter().filter(|(_, end)| end.is_none());
+	(
+		live.map(|(name, _)| name.clone()).collect(),
+		all.iter().map(|(name, _)| name.clone()).collect(),
+	)
 }
 
 /// A one-track fMP4 muxer for synthesized VP8 video or Opus audio.
@@ -1259,7 +1267,7 @@ async fn a_contiguous_map_change_fails_only_a_held_cue() {
 		fed.load(&after).await.unwrap();
 		let snapshot = fed.catalog.snapshot();
 		assert!(snapshot.text.renditions.is_empty());
-		assert_eq!(snapshot.audio.renditions.len(), 1);
+		assert_eq!(tracks(&fed.catalog).0.len(), 1);
 		let (groups, error) = group_stamps(&mut text);
 		assert!(groups.is_empty());
 		assert!(error.is_some(), "the held cue fails its track");

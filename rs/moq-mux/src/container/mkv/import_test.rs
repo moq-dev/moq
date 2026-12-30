@@ -237,6 +237,40 @@ fn test_flac_catalog() {
 	assert_eq!(&desc[..4], b"fLaC");
 }
 
+/// A BlockDuration arrives after its Block's frame went out, so it still ends a track whose last
+/// group never filled.
+#[test]
+fn a_trailing_block_duration_ends_the_track() {
+	let _clock = crate::clock::mock();
+	let end = |after: Vec<MatroskaSpec>| {
+		let data = MkvBuilder::new()
+			.header("webm")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![track_entry_audio_flac(1, 48000, 2)])
+			.cluster(0, || {
+				vec![
+					block_group(1, 0, b"flac-frame-0", vec![], vec![MatroskaSpec::BlockDuration(20)]),
+					block_group(1, 20, b"flac-frame-1", vec![], after.clone()),
+				]
+			})
+			.segment_end()
+			.build();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut import = super::Import::new(broadcast, catalog.reserve());
+		import.decode(&data).unwrap();
+		drop(import.finish().unwrap());
+		let audio = catalog.snapshot().audio.renditions;
+		audio
+			.into_values()
+			.next()
+			.map(|config| config.end.unwrap() - config.start.unwrap())
+	};
+	assert_eq!(end(vec![MatroskaSpec::BlockDuration(25)]), Some(45));
+	assert_eq!(end(vec![]), None, "nothing says where it ends");
+}
+
 /// The catalog is first published at the first block, carrying the clock that block anchors,
 /// rather than at the Tracks element on a provisional clock a copy-once reader would keep.
 #[tokio::test(start_paused = true)]

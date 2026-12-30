@@ -100,7 +100,7 @@ Guidance:
   - On barge-in, set `end` on the outgoing audio rendition to that
     playhead-equivalent media time (using `start`/`end`/`timescale` and entry
     `version: 5` from
-    [finished-track catalog windows](/quest/0.23/catalog-finished-tracks.md))
+    [finished-track catalog windows](https://github.com/moq-dev/moq/pull/15011))
     and finish its track cleanly (`producer.finish()`), letting `end` perform
     the media cut while keeping the retired track sealed for DVR/late readers.
     Publish the successor `<name>-<n>` with `start` at or above that media time
@@ -133,7 +133,3 @@ Guidance:
 Public API: a new `moq-agent` workspace crate (`rs/moq-agent`). Wire: defines
 the v1 MoQ-native agent catalog extension and track conventions (later
 documented in `drafts/draft-lcurley-moq-agent.md` once `js/agent` interops).
-
-## Required
-
-- [Finished-track catalog windows](/quest/0.23/catalog-finished-tracks.md) - adds `moq-hang-05` `start`/`end`/`timescale` rendition windows for barge-in

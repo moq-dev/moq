@@ -174,12 +174,20 @@ impl Ladder {
 		if config.audio.is_empty() {
 			return Ok(false);
 		}
+		// A finished rendition would hold the ladder on a track with nothing left to read.
+		let mut current = audio.clone();
+		current.retain_current();
 		let mut groups = BTreeMap::new();
-		for (id, entry) in audio.ranked().filter(|(_, entry)| entry.broadcast.is_none()) {
+		for (id, entry) in current.ranked().filter(|(_, entry)| entry.broadcast.is_none()) {
 			groups
 				.entry((&entry.lang, &entry.label, entry.autoselect))
 				.or_insert_with(Vec::new)
 				.push((id, entry));
+		}
+		// Once every rendition finished, keep draining the one a rung reads rather than one it replaced.
+		for candidates in groups.values_mut() {
+			let read = |id: &String| self.rungs.keys().any(|(current, _)| current == id);
+			candidates.sort_by_key(|(id, entry)| !(entry.end.is_some() && read(id)));
 		}
 		let ready = !groups.is_empty();
 		let mut inputs = HashMap::new();

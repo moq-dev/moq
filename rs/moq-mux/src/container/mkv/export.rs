@@ -945,8 +945,10 @@ impl<S: Stream> Export<S> {
 					&& let Some(source) = ExportSource::for_text(&self.source, name, config, self.delay)?
 				{
 					track.source = source.continuing(&track.source);
-					track.decoder = Decoder::new(&config.format)?;
+					track.decoder = Decoder::of(config)?;
 					track.ended = false;
+				} else {
+					track.decoder.reclip(config);
 				}
 			}
 			// Which track reads each rendition.
@@ -1052,6 +1054,7 @@ impl<S: Stream> Export<S> {
 				&& track.config.same_identity(config)
 				&& track.source.reads(&self.source, name, config)
 			{
+				track.decoder.reclip(config);
 				track.config = config.clone();
 				track.number = next_track_number;
 				self.subtitles.insert(name.clone(), track);
@@ -1067,7 +1070,7 @@ impl<S: Stream> Export<S> {
 					number: next_track_number,
 					source,
 					config: config.clone(),
-					decoder: Decoder::new(&config.format)?,
+					decoder: Decoder::of(config)?,
 					queue: Queue::default(),
 					ended: false,
 				},

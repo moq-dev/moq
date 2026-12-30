@@ -1513,7 +1513,7 @@ impl Publish {
 		let id = json;
 		let json = self.json_snapshot.remove(id).ok_or(Error::TrackNotFound)?;
 		json.data.children.forget(Child::JsonSnapshot(id));
-		json.data.producer.finish()?;
+		json.data.producer.finish(None)?;
 		Ok(())
 	}
 
@@ -1545,7 +1545,7 @@ impl Publish {
 	pub fn json_stream_finish(&mut self, stream: Id) -> Result<(), Error> {
 		let producer = self.json_stream.remove(stream).ok_or(Error::TrackNotFound)?;
 		producer.children.forget(Child::JsonStream(stream));
-		producer.producer.finish()?;
+		producer.producer.finish(None)?;
 		Ok(())
 	}
 

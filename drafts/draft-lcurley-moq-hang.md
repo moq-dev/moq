@@ -132,7 +132,7 @@ Both the root catalog and every map entry (rendition, data track, or include) MA
 In moq-hang-04, no root field requires a root `version`, and only a `track` differing from its entry ID ({{field-track}}) requires an entry `version` of `4`.
 Publishers MAY keep a rendition ID while moving its `track` to a new name when a decoder identity changes. Readers MUST support entry `version` 4 before using publishers that do so.
 
-In moq-hang-05, a rendition carrying `start` or `end` requires entry `version` `5`. A moq-hang-04 consumer skips such an entry rather than playing media with the wrong presentation bounds. Publishers that need moq-hang-04 fallback publish an unwindowed rendition alongside it. `timescale` defaults to `1000` units per second and is omitted at that value.
+In moq-hang-05, a rendition or data track carrying `start` or `end` requires entry `version` `5`. A moq-hang-04 consumer skips such an entry rather than playing media with the wrong presentation bounds. Publishers that need moq-hang-04 fallback publish an unwindowed rendition alongside it. `timescale` defaults to `1000` units per second and is omitted at that value.
 
 ## Binary Fields {#binary}
 Decoder configuration fields carrying raw bytes (notably WebCodecs `description`) are encoded as hex strings ({{!RFC4648, Section 8}}) with no `0x` prefix or separators.
@@ -150,7 +150,7 @@ A track name always refers to the same content. The following fields determine a
 Publishers MUST NOT change these fields for an existing track name, and MUST NOT reuse a removed track name with a different identity; identity changes require a new track name (optionally keeping the rendition ID via `track`) or a new broadcast Identity {{moql}}.
 Consumers MAY configure a decoder, demuxer, or cue parser once per track from the catalog.
 
-For audio, video, and text renditions, a declared `start` and `timescale` are part of the track identity and MUST NOT change. `end` is live state and MAY be tightened in place.
+For audio, video, and text renditions and data tracks, a declared `start` and `timescale` are part of the track identity and MUST NOT change. A publisher MAY declare an undeclared `start` once, as when the track finishes ({{finished}}). `end` is live state and MAY be tightened in place.
 
 All other rendition fields (`codedWidth`, `codedHeight`, `bitrate`, `framerate`, `enabled`, `autoselect`, `preference`, `color`, `projection`, `stereo`, `layout`, `jitter`, `delay`) and video `display`/`rotation`/`flip` are live state and MAY update in place within their own rules (picture size changes require a keyframe and no out-of-band parameter sets in `description`, within the declared `codec` profile/level).
 
@@ -158,10 +158,10 @@ All other rendition fields (`codedWidth`, `codedHeight`, `bitrate`, `framerate`,
 A consumer MUST refuse a catalog if any `renditions`, `tracks`, or `include` value is not an object, or if any entry it does not skip for its `version` ({{catalog-version}}) is not an object or has a defined field with the wrong type or out of range (unknown fields never make an entry malformed).
 
 Integer ranges:
-- `codedWidth`, `codedHeight`, `displayAspectWidth`, `displayAspectHeight`, thumbnail `width` and `height`, `sampleRate`, `numberOfChannels`, `sync.clock.timescale`: `1..=2^32-1`.
+- `codedWidth`, `codedHeight`, `displayAspectWidth`, `displayAspectHeight`, thumbnail `width` and `height`, `sampleRate`, `numberOfChannels`, `timescale`, `sync.clock.timescale`: `1..=2^32-1`.
 - `display.width`, `display.height`: `0..=2^32-1`.
 - `sync.interval`: `1..=2^53-1`.
-- `bitrate`, `jitter`, `warmup`, `delay`, `sync.clock.wall`: `0..=2^53-1`.
+- `start`, `end`, `bitrate`, `jitter`, `warmup`, `delay`, `sync.clock.wall`: `0..=2^53-1`.
 - `color.primaries`, `color.transfer`, `color.matrix`: `0..=255`; `color.contentLight.maxCll`, `maxFall`: `0..=65535`.
 
 A `codec` starting with a known prefix below MUST match its parameter syntax (unsigned decimal/hex digits) or the rendition is malformed; any other string is an unrecognized codec, not malformed:
@@ -192,7 +192,15 @@ type CommonExtensions = {
 }
 ~~~
 
-`start` is an inclusive presentation timestamp and `end` is an exclusive presentation timestamp, both in the rendition's `timescale` units. `timescale` is an integer in `1..=2^32-1`, while `start` and `end` are JSON-safe non-negative integers. A consumer MUST refuse `timescale` equal to zero, `null` values, or an `end` less than `start`. A rendition's `start` and `timescale` are fixed for its track identity. `end` is live state and MAY be tightened in place. Consumers trim media before `start`, discard media at or after `end`, and stop reading past `end`.
+`start` is an inclusive presentation timestamp and `end` is an exclusive presentation timestamp, both in the rendition's `timescale` units. `timescale` is an integer in `1..=2^32-1`, while `start` and `end` are JSON-safe non-negative integers. A consumer MUST refuse `timescale` equal to zero, `null` values, or an `end` less than `start`. A declared `start` and `timescale` are fixed for the track identity ({{identity}}). `end` is live state and MAY be tightened in place. Consumers trim media before `start`, discard media at or after `end`, and stop reading past `end`.
+
+### Finished Tracks {#finished}
+When a track finishes cleanly and its end is known, a publisher SHOULD keep its entry listed and declare the bounds it left open: `start` as the first frame's presentation timestamp and `end` as the last frame's exclusive presentation end.
+A publisher that does not know the end MUST NOT guess one.
+A track that is reset or fails is removed from the catalog.
+
+Publishers MUST bound the finished tracks they retain, by both age and count, evicting the oldest first together with their tracks.
+A consumer presents a finished track's last frame until `end` unless a later frame or cue replaces it.
 
 ### broadcast {#field-broadcast}
 Overrides the broadcast publishing the track (defaulting to the catalog's own broadcast).
@@ -442,6 +450,7 @@ type JsonSchema = {
   "broadcast": string | undefined,
   "track": string | undefined,
   "bitrate": number | undefined, "jitter": number | undefined, "delay": number | undefined,
+  "start": number | undefined, "end": number | undefined, "timescale": number | undefined,
 }
 
 type BinarySchema = {
@@ -451,6 +460,7 @@ type BinarySchema = {
   "broadcast": string | undefined,
   "track": string | undefined,
   "bitrate": number | undefined, "jitter": number | undefined, "delay": number | undefined,
+  "start": number | undefined, "end": number | undefined, "timescale": number | undefined,
 }
 ~~~
 
@@ -467,7 +477,8 @@ Required (no default); consumers MUST ignore unrecognized values.
   - A consumer reads groups in arrival order, MUST NOT skip to a newer group, MUST watch concurrently for a second group without waiting for the first to end, and MUST fail the read once buffered frames from the first group run out if a second group exists or if an evicted prefix makes the log incomplete.
 
 ### Shared and Estimate Fields {#data-shared}
-`broadcast`, `track`, `bitrate`, `jitter`, and `delay` follow {{common}} (with payloads in place of frames).
+`broadcast`, `track`, `bitrate`, `jitter`, `delay`, `start`, `end`, and `timescale` follow {{common}} (with payloads in place of frames).
+A payload has no duration, so a finished track's `end` ({{finished}}) is what its application declares.
 Payload timestamps use capture time on the broadcast clock when known, else write time (never an unrelated clock); `delay` MUST only be reported from capture-timed payloads, and suppressed no-op `snapshot` updates are not measured.
 
 ## Sync {#sync}
@@ -673,6 +684,8 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Added optional audio, video, and text rendition presentation windows with inclusive `start`, exclusive `end`, and `timescale` fields. Windowed renditions use entry version 5 and consumers trim media to the declared window.
+- Added `start`, `end`, and `timescale` to `json` and `binary` data tracks, under entry version 5.
+- A cleanly finished track stays listed with its `start` and `end` within a bounded history, and a publisher MAY declare an undeclared `start` once.
 
 ## moq-hang-04
 {:numbered="false"}

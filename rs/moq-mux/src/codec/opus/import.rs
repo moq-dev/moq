@@ -62,6 +62,11 @@ impl Import {
 		self.track.finish_in_place()
 	}
 
+	/// What the track presented so far; see [`container::Producer`](crate::container::Producer).
+	pub(crate) fn reach(&self) -> crate::catalog::Reach {
+		self.track.reach()
+	}
+
 	/// Advertise at least `jitter`.
 	pub(crate) fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()> {
 		self.track.raise_jitter(jitter)

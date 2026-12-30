@@ -3,7 +3,8 @@ import type { Shape } from "../shape.ts";
 import { type U53, u53Schema } from "./integers.ts";
 import { type Mode, ModeSchema } from "./mode.ts";
 import { type RelativeBroadcast, RelativeBroadcastSchema } from "./path.ts";
-import { renditions } from "./section.ts";
+import { countSchema, renditions } from "./section.ts";
+import { ENTRY_VERSION } from "./version.ts";
 
 /**
  * Schema for a single binary track: application data published as opaque payloads.
@@ -15,30 +16,38 @@ import { renditions } from "./section.ts";
  * A *loose* object: fields this build doesn't recognize pass through untouched, so an entry using
  * a future mode round-trips rather than losing the fields that describe it.
  */
-export const BinaryConfigSchema: z.ZodMiniType<BinaryConfig> = z.looseObject({
-	broadcast: z.optional(RelativeBroadcastSchema),
-	track: z.optional(z.string()),
+export const BinaryConfigSchema: z.ZodMiniType<BinaryConfig> = z
+	.looseObject({
+		broadcast: z.optional(RelativeBroadcastSchema),
+		track: z.optional(z.string()),
 
-	mode: ModeSchema,
+		mode: ModeSchema,
 
-	mime: z.optional(z.string()),
+		mime: z.optional(z.string()),
 
-	bitrate: z.optional(u53Schema),
+		start: z.optional(u53Schema),
+		end: z.optional(u53Schema),
+		timescale: z.optional(countSchema),
 
-	jitter: z.optional(
-		z.pipe(
-			u53Schema,
-			z.transform((value) => (value === 0 ? undefined : value)),
+		bitrate: z.optional(u53Schema),
+
+		jitter: z.optional(
+			z.pipe(
+				u53Schema,
+				z.transform((value) => (value === 0 ? undefined : value)),
+			),
 		),
-	),
 
-	delay: z.optional(
-		z.pipe(
-			u53Schema,
-			z.transform((value) => (value === 0 ? undefined : value)),
+		delay: z.optional(
+			z.pipe(
+				u53Schema,
+				z.transform((value) => (value === 0 ? undefined : value)),
+			),
 		),
-	),
-} satisfies Shape<BinaryConfig>);
+	} satisfies Shape<BinaryConfig>)
+	.check(
+		z.refine((c) => c.end === undefined || c.start === undefined || c.end >= c.start, "track end precedes start"),
+	);
 
 /**
  * Schema for the catalog `binary` section: a map of ID to config, where the ID is the track name unless the entry sets `track`.
@@ -47,7 +56,7 @@ export const BinaryConfigSchema: z.ZodMiniType<BinaryConfig> = z.looseObject({
  * the track to subscribe to with `track(config, id)`.
  */
 export const BinarySchema: z.ZodMiniType<Binary> = z.object({
-	tracks: renditions(BinaryConfigSchema),
+	tracks: renditions(BinaryConfigSchema, "track", ENTRY_VERSION),
 } satisfies Shape<Binary>);
 
 /** The catalog binary section: data tracks keyed by ID. */
@@ -76,6 +85,15 @@ export type BinaryConfig = {
 	 * a consumer that doesn't recognize it can still read the track.
 	 */
 	mime?: string | undefined;
+	/** Inclusive presentation start of the track's payloads, in `timescale` units. */
+	start?: U53 | undefined;
+	/**
+	 * Exclusive presentation end of the track's payloads, in `timescale` units: what the application
+	 * declared when it finished the track, since a payload has no duration.
+	 */
+	end?: U53 | undefined;
+	/** Presentation units per second, defaulting to 1000 (milliseconds). */
+	timescale?: U53 | undefined;
 	/** The maximum bitrate of the track in bits per second, if known. */
 	bitrate?: U53 | undefined;
 	/**

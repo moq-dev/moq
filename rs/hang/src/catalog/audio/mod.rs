@@ -68,6 +68,18 @@ impl Audio {
 		self.ranked().filter(|(_, config)| config.enabled)
 	}
 
+	/// Drop each rendition that declares an `end` when an enabled one without an end is listed.
+	///
+	/// For a reader of live media, which takes a finished rendition only when nothing live is left to
+	/// read. A player that seeks picks by [window](AudioConfig::contains) instead.
+	pub fn retain_current(&mut self) {
+		crate::catalog::retain_current(
+			&mut self.renditions,
+			|config| config.end.is_some(),
+			|config| config.enabled,
+		);
+	}
+
 	/// Iterate enabled renditions whose presentation window covers `timestamp`, best first.
 	pub fn enabled_at(&self, timestamp: moq_net::Timestamp) -> impl Iterator<Item = (&String, &AudioConfig)> {
 		self.ranked_at(timestamp).filter(|(_, config)| config.enabled)
@@ -312,14 +324,14 @@ impl AudioConfig {
 
 	/// Whether `other` keeps this config's track identity: the fields a consumer cannot change
 	/// without reinitializing its decoder or demuxer (`codec`, `description`, `container`,
-	/// `sample_rate`, `channel_count`, `start`, and `timescale`).
+	/// `sample_rate`, `channel_count`, and the window once declared: `start` and
+	/// `timescale`).
 	///
 	/// A track name always means the same content, so a publisher that changes any of them
 	/// publishes under a new name; every other field may update in place. See the draft's
 	/// [Track Identity](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-moq-hang.md#identity).
 	pub fn same_identity(&self, other: &Self) -> bool {
-		self.start == other.start
-			&& self.timescale == other.timescale
+		crate::catalog::same_rendition_window((self.start, self.end, self.timescale), (other.start, other.timescale))
 			&& self.codec == other.codec
 			&& self.description == other.description
 			&& self.container == other.container

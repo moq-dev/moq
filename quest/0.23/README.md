@@ -31,7 +31,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `js-watch-bounded-auto-delay`, `publish-microphone-source`,
   `json-window-rejoin` (all three JSON consumers +
   `Delay`/schema/`Timed`), `json-window-checkpoint-event`,
-  `catalog-finished-tracks` + `audio-config-selection`,
+  [finished tracks in the catalog](https://github.com/moq-dev/moq/pull/15011) + `audio-config-selection`,
   [HLS parts as fixed time windows](https://github.com/moq-dev/moq/pull/14725),
   `hls-server-no-tokio-spawn`, `mux-container-features`,
   `mux-exporter-delay-and-ts-cleanup`, `mux-consumer-subscribe`,

@@ -104,6 +104,34 @@ async fn stalled_fetch_releases_audio_permit() {
 	assert_eq!(limit.available_permits(), 1);
 }
 
+/// A finished original outranks its live replacement, but has nothing left to read.
+#[test]
+fn a_ladder_leaves_a_finished_source() {
+	let source = broadcast::Info::new().produce();
+	let mut audio = Audio::default();
+	let mut old = AudioConfig::new(AudioCodec::Pcm, 48_000, 2);
+	audio.insert("old", old.clone()).unwrap();
+	let config = Config {
+		audio: vec![AudioRung::new(encode::Codec::Opus)],
+		..Default::default()
+	};
+	let mut ladder = Ladder::default();
+	let mut follow = |audio: &Audio| {
+		ladder.follow(&source.consume(), audio, &config).unwrap();
+		ladder.rungs.keys().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+	};
+	assert_eq!(follow(&audio), ["old"]);
+	old.end = Some(1_000);
+	audio.renditions.insert("old".into(), old);
+	assert_eq!(follow(&audio), ["old"], "nothing replaced it");
+	let mut new = AudioConfig::new(AudioCodec::Pcm, 48_000, 1);
+	audio.insert("new", new.clone()).unwrap();
+	assert_eq!(follow(&audio), ["new"]);
+	new.end = Some(2_000);
+	audio.renditions.insert("new".into(), new);
+	assert_eq!(follow(&audio), ["new"], "both finished");
+}
+
 fn audio_rung(broadcast: broadcast::Consumer, history: History, retire: Retire) -> rung::Rung<Target> {
 	let input = Arc::new(Input::new(&broadcast, "pcm", &AudioConfig::new(AudioCodec::Pcm, 48_000, 1)).unwrap());
 	rung::Rung {

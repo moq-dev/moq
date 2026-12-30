@@ -110,8 +110,9 @@ impl Owners {
 /// How a source stops publishing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Leave {
-	/// Its input ended: the last source to leave ends each track.
-	End,
+	/// Its input ended, its video presenting until here when known: the last source to leave ends
+	/// each track there, since a caption carries no duration.
+	End(Option<moq_net::Timestamp>),
 	/// It was dropped: the last source to leave drops each track unfinished, as an importer drops
 	/// its other tracks.
 	Drop,
@@ -329,7 +330,8 @@ impl Captions {
 		let mut elected = self.owners.lock();
 		for channel in elected.channels.iter_mut().flatten() {
 			if channel.written_by(self.id) && !channel.track.needs_keyframe() {
-				channel.track.cut(end)?;
+				// The caption outlasts its group, so the keyframe is no end of the track.
+				channel.track.cut_group(end)?;
 			}
 		}
 		Ok(())
@@ -429,7 +431,10 @@ impl Captions {
 					}
 					result
 				}
-				(_, Leave::End, true) => {
+				(_, Leave::End(end), true) => {
+					if let Some(end) = end {
+						channel.track.ends(end);
+					}
 					let result = channel.track.end();
 					channel.state = Writer::Ended;
 					result
@@ -483,11 +488,12 @@ impl Captions {
 	}
 
 	/// Write everything held and stop publishing. Another rendition carrying a channel takes it
-	/// over; the last to end ends the tracks, which stay servable until every source is dropped.
-	pub fn end(&mut self) {
+	/// over; the last to end ends the tracks at `end`, its video's when known, and they stay servable
+	/// until every source is dropped.
+	pub fn end(&mut self, end: Option<moq_net::Timestamp>) {
 		let result = self.flush();
 		self.check(result);
-		self.leave(Leave::End);
+		self.leave(Leave::End(end));
 	}
 }
 
@@ -645,7 +651,7 @@ mod tests {
 
 		// The other rendition carries the channel on, through the same track.
 		low.push(at(66), Some(at(66)), true, au(&[[0x94, 0x2f]]));
-		low.end();
+		low.end(None);
 		let snapshot = catalog.snapshot();
 		assert_eq!(snapshot.text.renditions.len(), 1);
 		assert_eq!(snapshot.text.renditions.keys().next().unwrap(), &first);
@@ -658,6 +664,27 @@ mod tests {
 				(66_000, vec![0x94, 0x2f])
 			]
 		);
+	}
+
+	/// A keyframe after the last caption closes its group, but only the source knows how long the
+	/// caption stays up.
+	#[tokio::test(start_paused = true)]
+	async fn a_keyframe_is_no_end_of_the_track() {
+		for end in [None, Some(30_000)] {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+			let _reserved = catalog.reserve();
+			let mut captions = Captions::new(catalog.clone(), Codec::H264);
+			captions.push(at(12_000), Some(at(12_000)), true, au(&[[0x94, 0x20]]));
+			captions.push(at(13_000), Some(at(13_000)), true, Access::default());
+			captions.end(end.map(at));
+			// Its tracks leave with the source, unless the catalog kept them.
+			drop(captions);
+			let listed: Vec<_> = (catalog.snapshot().text.renditions.values())
+				.map(|config| config.end)
+				.collect();
+			assert_eq!(listed, end.map(Some).into_iter().collect::<Vec<_>>());
+		}
 	}
 
 	/// A pause in the captions longer than a group reads as no gap: each caption group opens at the
@@ -693,7 +720,7 @@ mod tests {
 				},
 			);
 		}
-		captions.end();
+		captions.end(None);
 
 		let snapshot = catalog.snapshot();
 		let name = snapshot.text.renditions.keys().next().unwrap();
@@ -732,7 +759,7 @@ mod tests {
 			assert!(!second.owns(0), "dropped {dropped}");
 			match dropped {
 				true => drop(first),
-				false => first.end(),
+				false => first.end(None),
 			}
 			second.push(at(33), Some(at(33)), false, au(&[[0xc8, 0x49]]));
 			second.flush().unwrap();
@@ -792,7 +819,7 @@ mod tests {
 				written.push(pts);
 			}
 		}
-		captions.end();
+		captions.end(None);
 		let snapshot = catalog.snapshot();
 		let tracks = read_cea608(&consumer, &snapshot.text).await;
 		let got: Vec<u64> = tracks["CC1"].iter().map(|(at, _)| *at / 1000).collect();
@@ -820,7 +847,7 @@ mod tests {
 		second.push(at(100), None, true, au(&[[0x94, 0x20]]));
 		drop(first);
 		second.push(at(200), None, true, au(&[[0x94, 0x2f]]));
-		second.end();
+		second.end(None);
 
 		let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
 		let track = consumer
@@ -914,7 +941,7 @@ mod tests {
 			}
 			captions.push(at(80), None, false, next);
 			captions.push(at(40), None, false, au(&[[0xc3, 0xc4]]));
-			captions.end();
+			captions.end(None);
 			let tracks = relative(read_cea608(&consumer, &catalog.snapshot().text).await);
 			assert_eq!(
 				tracks["CC1"].iter().map(|(at, _)| *at).collect::<Vec<_>>(),
@@ -970,7 +997,7 @@ mod tests {
 					want.push(pts);
 				}
 			}
-			captions.end();
+			captions.end(None);
 			want.sort();
 			let tracks = relative(read_cea608(&consumer, &catalog.snapshot().text).await);
 			let got: Vec<u64> = tracks["CC1"].iter().map(|(at, _)| *at / 1000).collect();
@@ -994,7 +1021,7 @@ mod tests {
 		// Reordered past the starting depth of 2: 0 and 40 ms are written by now.
 		captions.push(at(20), None, true, au(&[[0xc7, 0xc8]]));
 		captions.push(at(160), None, true, au(&[[0xc9, 0xca]]));
-		captions.end();
+		captions.end(None);
 		let snapshot = catalog.snapshot();
 		let tracks = relative(read_cea608(&consumer, &snapshot.text).await);
 		let got: Vec<u64> = tracks["CC1"].iter().map(|(at, _)| *at / 1000).collect();

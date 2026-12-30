@@ -98,7 +98,7 @@ describe("cea608 feed", () => {
 		feed.frame(11.9, pairs(0x14, 0x2d));
 		feed.frame(12, text("LAST"));
 		// The text track's finish arrived when the other media had only reached 11 s.
-		feed.finish(11);
+		feed.finish(11, true);
 		expect(lines(feed, 11.5)).toEqual(["FIRST"]);
 		expect(lines(feed, 12)).toEqual(["FIRST", "LAST"]);
 		expect(lines(feed, 12.1)).toEqual([]);

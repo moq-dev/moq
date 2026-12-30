@@ -1116,9 +1116,29 @@ pub(crate) fn runs(samples: impl IntoIterator<Item = (u8, u64, u64)>) -> Vec<(u8
 	runs
 }
 
+/// The names of the video and audio renditions that have not finished.
+pub(crate) fn live_names(catalog: &moq_mux::catalog::hang::Catalog) -> (Vec<String>, Vec<String>) {
+	let video = (catalog.video.renditions.iter()).filter(|(_, config)| config.end.is_none());
+	let audio = (catalog.audio.renditions.iter()).filter(|(_, config)| config.end.is_none());
+	(
+		video.map(|(name, _)| name.clone()).collect(),
+		audio.map(|(name, _)| name.clone()).collect(),
+	)
+}
+
 /// When each catalog snapshot `broadcast` published takes effect, in milliseconds, and how many
 /// renditions it lists.
 pub(crate) async fn snapshots(broadcast: &moq_net::broadcast::Consumer) -> Vec<(u64, usize)> {
+	counted(broadcast, |_| true).await
+}
+
+/// [`snapshots`], counting only the renditions that have not finished.
+pub(crate) async fn live_snapshots(broadcast: &moq_net::broadcast::Consumer) -> Vec<(u64, usize)> {
+	counted(broadcast, |end| end.is_none()).await
+}
+
+/// [`snapshots`], counting the renditions whose declared `end` `lists` accepts.
+async fn counted(broadcast: &moq_net::broadcast::Consumer, lists: fn(Option<u64>) -> bool) -> Vec<(u64, usize)> {
 	use moq_mux::catalog::Stream;
 	let mut catalog = moq_mux::catalog::Consumer::<()>::history(broadcast, moq_mux::catalog::CatalogFormat::Hang)
 		.await
@@ -1126,7 +1146,9 @@ pub(crate) async fn snapshots(broadcast: &moq_net::broadcast::Consumer) -> Vec<(
 	let mut snapshots = Vec::new();
 	while let std::task::Poll::Ready(next) = catalog.poll_next(&kio::Waiter::noop()) {
 		let Some(next) = next.unwrap() else { break };
-		let listed = next.value.video.renditions.len() + next.value.audio.renditions.len();
+		let video = next.value.video.renditions.values().map(|config| config.end);
+		let audio = next.value.audio.renditions.values().map(|config| config.end);
+		let listed = video.chain(audio).filter(|end| lists(*end)).count();
 		snapshots.push((next.at.as_millis().unwrap() as u64, listed));
 	}
 	snapshots

@@ -131,6 +131,14 @@ impl<T> Finished<T> {
 	pub fn demand(&self) -> moq_net::track::Demand {
 		crate::state::lock(&self.inner).state.demand()
 	}
+
+	/// The finished track, which takes no more writes and stays readable while it is held.
+	pub fn into_track(self) -> moq_net::track::Producer {
+		crate::state::lock(&self.inner)
+			.state
+			.finished()
+			.expect("only a clean finish makes this handle")
+	}
 }
 
 #[cfg(test)]

@@ -1007,8 +1007,9 @@ pub extern "C" fn moq_encode_video_bitrate(producer: u32, bitrate: u64) -> i32 {
 /// Flush any frames the codec is still holding and finalize the video track.
 ///
 /// The handle is released, so nothing can be published to it afterwards.
-/// The broadcast keeps the finished track, catalog rendition included, until it closes, so a
-/// late subscriber can still drain it.
+/// The broadcast keeps the finished track until it closes, so a late subscriber can still drain it.
+/// Its catalog rendition stays listed too, with the span it covers when its end is known, until
+/// live media passes that end by the broadcast's max age.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_encode_video_finish(producer: u32) -> i32 {
 	ffi::enter(move || {

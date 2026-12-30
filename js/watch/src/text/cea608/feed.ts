@@ -39,13 +39,13 @@ export class Feed {
 	}
 
 	/**
-	 * The publisher finished the track: show the captions already queued, then nothing once the
-	 * playhead passes both `time` and the last of them.
+	 * The publisher finished the track at `end`, or at an `estimate` of it: show the captions already
+	 * queued, as {@link Timeline.finish} does.
 	 */
-	finish(time: number): void {
+	finish(end: number, estimate = false): void {
 		this.decoder.reset();
 		this.#broken = false;
-		this.timeline.finish(time);
+		this.timeline.finish(end, estimate);
 	}
 
 	/** The subscription ended or failed: show nothing from `time` on, keeping the captions due before it. */

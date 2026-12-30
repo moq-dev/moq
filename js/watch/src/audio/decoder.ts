@@ -999,13 +999,12 @@ export class Decoder {
 		const { format, description: header } = resolved;
 		const preSkip = config.codec === "opus" && header ? Catalog.Opus.preSkip(header) : 0;
 		// A history read starts a warmup early, and plays from its playhead.
-		terminal.clear(preSkip, warmup(config).asMicros(), attempt.playhead);
-		if (config.start !== undefined) {
-			const start = Catalog.micros(config.start, config.timescale);
-			if (start !== undefined)
-				terminal.clear(preSkip, warmup(config).asMicros(), Math.max(attempt.playhead ?? 0, start));
-		}
-		tighten(attempt, this.source.out.catalog.peek());
+		const catalog = this.source.out.catalog.peek();
+		const rendition = catalog?.renditions[key.id];
+		const start = Catalog.micros(rendition?.start, rendition?.timescale);
+		const from = start === undefined ? attempt.playhead : Math.max(attempt.playhead ?? 0, start);
+		terminal.clear(preSkip, warmup(config).asMicros(), from);
+		tighten(attempt, catalog);
 		const description = decoderDescription(config.codec, header);
 		// Where the PCM written so far ends, in microseconds.
 		let written: number | undefined;

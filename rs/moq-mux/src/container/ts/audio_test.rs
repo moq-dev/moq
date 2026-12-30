@@ -86,7 +86,7 @@ fn ac3_frame(fill: u8) -> Vec<u8> {
 }
 
 /// A PID or language must be visible from the first snapshot through the last one
-/// offering the rendition, even when the PMT withdraws the stream.
+/// offering the live rendition, even when the PMT withdraws the stream.
 #[kio::test]
 async fn first_catalog_identifies_lazy_audio() {
 	for (kind, frame) in [
@@ -126,11 +126,10 @@ async fn first_catalog_identifies_lazy_audio() {
 		let mut retired = false;
 		while let std::task::Poll::Ready(next) = reader.poll_next(&kio::Waiter::noop()) {
 			let snapshot = next.unwrap().unwrap().value;
-			if snapshot.audio.renditions.contains_key(name) {
-				assert_eq!(snapshot.ext.mpegts.tracks.get(name), Some(entry));
-			} else {
-				retired = true;
-			}
+			let finished = snapshot.audio.renditions[name].end.is_some();
+			let carried = snapshot.ext.mpegts.tracks.get(name);
+			assert_eq!(carried, (!finished).then_some(entry), "{kind:#04x}");
+			retired |= finished;
 		}
 		assert!(retired);
 	}
@@ -759,14 +758,15 @@ async fn pmt_changes_are_stamped_at_their_media_time() {
 	}
 	let Imported { consumer, .. } = &import_chunks(&[&mux.out[..first], &mux.out[first..second], &mux.out[second..]]);
 
-	let snapshots = crate::container::test_util::snapshots(consumer).await;
+	let snapshots = crate::container::test_util::live_snapshots(consumer).await;
 	let listed: Vec<_> = (snapshots.chunk_by(|a, b| a.1 == b.1)).map(|same| same[0]).collect();
-	let [(_, 1), (added, 2), (removed, 1)] = listed[..] else {
+	// The last snapshot is too far past the first for the catalog track to still hold it.
+	let [(added, 2), (finished, 1), (_, 0)] = listed[..] else {
 		panic!("{snapshots:?}");
 	};
 	assert_eq!(added, 61_000, "{snapshots:?}");
 	// The last frame of its last PES, a packet or two past its PTS.
-	assert!((90_000..90_100).contains(&removed), "{snapshots:?}");
+	assert!((90_000..90_100).contains(&finished), "{snapshots:?}");
 }
 
 /// Audio a PMT adds is listed from its first frame, a little behind the program as it is, however late

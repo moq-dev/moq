@@ -73,6 +73,14 @@ impl<T: OpenTrack> Lifecycle<T> {
 		}
 	}
 
+	/// The track, once finished cleanly.
+	pub(crate) fn finished(&self) -> Option<moq_net::track::Producer> {
+		match self {
+			Self::Finished(track) => Some(track.clone()),
+			Self::Open(_) | Self::Aborted { .. } => None,
+		}
+	}
+
 	/// Stop publishing with `err`, releasing the track and giving up any open group.
 	///
 	/// The first abort cause wins. Call under a [`kio::hold`] opened before the producer's lock,

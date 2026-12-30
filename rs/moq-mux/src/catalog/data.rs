@@ -1,5 +1,5 @@
 use super::hang::CatalogExt;
-use super::{Rendition, RenditionConfig};
+use super::{Rendition, RenditionConfig, Span};
 
 /// The config a data producer ([`Producer::json_stream`](super::Producer::json_stream) and the
 /// like) publishes as its catalog entry.
@@ -11,7 +11,7 @@ use super::{Rendition, RenditionConfig};
 /// example.
 ///
 /// The producer sets the embedded config's `mode` and owns the entry: it is written when the
-/// producer is created and removed when it drops.
+/// producer is created and removed when it drops, unless it finished with an end.
 pub trait IntoRendition<E: CatalogExt, D> {
 	/// The catalog entry, embedding `D`.
 	type Config: RenditionConfig<E> + AsMut<D>;
@@ -45,11 +45,21 @@ pub(crate) struct Listing {
 /// The parts of a [`Rendition`] a [`Listing`] uses, without its config type.
 trait Owned: Send + Sync {
 	fn name(&self) -> &str;
+	fn finish(&mut self, span: Span, track: &moq_net::track::Producer) -> crate::Result<()>;
+	fn expire(&self, edge: moq_net::Timestamp);
 }
 
 impl<E: CatalogExt, C: RenditionConfig<E>> Owned for Rendition<E, C> {
 	fn name(&self) -> &str {
 		Rendition::name(self)
+	}
+
+	fn finish(&mut self, span: Span, track: &moq_net::track::Producer) -> crate::Result<()> {
+		Rendition::finish(self, span, track)
+	}
+
+	fn expire(&self, edge: moq_net::Timestamp) {
+		Rendition::expire(self, Some(edge));
 	}
 }
 
@@ -68,5 +78,21 @@ impl Listing {
 	/// The track name, which is also the catalog key.
 	pub(crate) fn name(&self) -> &str {
 		self.rendition.name()
+	}
+
+	/// Drop the finished renditions the catalog no longer keeps now that data reached `edge`.
+	pub(crate) fn expire(&self, edge: moq_net::Timestamp) {
+		self.rendition.expire(edge);
+	}
+
+	/// Hand the finished `track`'s entry to the catalog with the span its application declared, or
+	/// retire it when `end` is unknown.
+	pub(crate) fn finish(
+		mut self,
+		start: Option<moq_net::Timestamp>,
+		end: Option<moq_net::Timestamp>,
+		track: &moq_net::track::Producer,
+	) -> crate::Result<()> {
+		self.rendition.finish(Span { start, end }, track)
 	}
 }

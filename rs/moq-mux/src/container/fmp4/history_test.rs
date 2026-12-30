@@ -378,9 +378,9 @@ async fn a_max_delay_applies_updates_on_arrival() {
 	assert_eq!(marks, [W], "only the newest catalog is read");
 }
 
-/// Importing a file faster than it plays removes its tracks at their own media times.
+/// Importing a file faster than it plays closes its tracks' windows at their own media times.
 #[tokio::test(start_paused = true)]
-async fn an_imported_track_is_removed_at_its_media_time() {
+async fn an_imported_track_finishes_at_its_media_time() {
 	let mut recording = Recording::new();
 	let mut video = recording.video("v");
 	recording.at(0, |catalog| {
@@ -403,7 +403,16 @@ async fn an_imported_track_is_removed_at_its_media_time() {
 		}
 		drop(import.finish().unwrap());
 		let snapshots = crate::container::test_util::snapshots(&consumer).await;
-		assert_eq!(snapshots.last(), Some(&(59_901, 0)), "{passthrough}: {snapshots:?}");
+		assert_eq!(snapshots.last(), Some(&(59_901, 1)), "{passthrough}: {snapshots:?}");
+		// The recording kept its last 30 s, from a keyframe.
+		let snapshot = catalog.snapshot();
+		let config = snapshot.video.renditions.values().next().unwrap();
+		let micros = |at: Option<u64>| at.map(|at| at * 1_000_000 / u64::from(config.timescale));
+		assert_eq!(
+			(micros(config.start), micros(config.end)),
+			(Some(29_000_000), Some(60_000_000)),
+			"{passthrough}"
+		);
 	}
 }
 

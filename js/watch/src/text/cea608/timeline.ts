@@ -21,8 +21,8 @@ const EMPTY: Caption = { rows: [] };
 export class Timeline {
 	// Sorted by time. Of the entries due at the last `at`, those replaced before `HISTORY` are dropped.
 	#entries: { time: number; caption: Caption }[] = [];
-	// Where the track finished, if it has.
-	#finish: number | undefined;
+	// Where the track finished, if it has, and whether that is its declared end.
+	#finish: { time: number; declared: boolean } | undefined;
 
 	/** Show `caption` from `time`, in seconds on the media clock, until a later entry. */
 	push(time: number, caption: Caption): void {
@@ -47,14 +47,15 @@ export class Timeline {
 	}
 
 	/**
-	 * No caption follows: show nothing once the playhead passes both `time` and the last queued
-	 * caption, so captions queued ahead of `time` still show and the last one still comes down.
+	 * No caption follows, and the track's `end`, in seconds on the media clock, is where the last one
+	 * comes down. The last call wins.
 	 *
-	 * A final caption with no clear after it, due past `time`, is not drawn: the track gives it no
-	 * duration, so it ends where it starts.
+	 * An `estimate` stands in for an end the track has not declared: captions queued ahead of it still
+	 * show, but a final one with no clear after it, due past `end`, has no known duration and is not
+	 * drawn.
 	 */
-	finish(time: number): void {
-		this.#finish = time;
+	finish(end: number, estimate = false): void {
+		this.#finish = { time: end, declared: !estimate };
 	}
 
 	/**
@@ -68,7 +69,9 @@ export class Timeline {
 		entries.splice(0, stale);
 
 		const last = entries.at(-1);
-		if (this.#finish !== undefined && now > Math.max(this.#finish, last?.time ?? 0)) return EMPTY;
+		const finish = this.#finish;
+		if (finish?.declared && now >= finish.time) return EMPTY;
+		if (finish && now > Math.max(finish.time, last?.time ?? 0)) return EMPTY;
 		let due = 0;
 		while (due < entries.length && entries[due].time <= now) due++;
 		return due === 0 ? EMPTY : entries[due - 1].caption;

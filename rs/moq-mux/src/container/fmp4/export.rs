@@ -842,7 +842,7 @@ impl Fmp4Track {
 			late,
 			is_video: config.is_video(),
 			text: match &config {
-				Rendition::Text(config) => Some(super::wvtt::Writer::new(&config.format)?),
+				Rendition::Text(config) => Some(super::wvtt::Writer::new(config)?),
 				_ => None,
 			},
 			opus: matches!(&config, Rendition::Audio(config) if matches!(config.codec, AudioCodec::Opus)),
@@ -1084,7 +1084,7 @@ impl Fmp4Track {
 			}
 		}
 		if let (Some(text), Rendition::Text(entry)) = (&mut self.text, &config) {
-			text.reformat(&entry.format)?;
+			text.reformat(entry)?;
 		}
 		self.default_frame = config.default_frame();
 		self.config = config;

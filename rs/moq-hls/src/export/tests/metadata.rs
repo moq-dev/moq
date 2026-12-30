@@ -254,3 +254,32 @@ async fn only_a_skip_with_a_declared_end_stops_the_pending_group() {
 		assert_eq!(probes(&rendition), 0);
 	}
 }
+
+/// A finish only declares the window, so the rendition goes on. A live one replacing it takes its
+/// place in the master, while its own playlist stays up.
+#[tokio::test(start_paused = true)]
+async fn a_finished_rendition_keeps_its_playlist_until_replaced() {
+	let mut groups = Groups::with(&["old"], &["audio"]);
+	let source = Groups::source(&groups.broadcast);
+	let old = groups.renditions.get(Kind::Video, "old").unwrap();
+	let audio = groups.renditions.get(Kind::Audio, "audio").unwrap();
+	let window = (Some(0), Some(90_000), 90_000);
+	let config = groups.catalog.video.renditions.get_mut("old").unwrap();
+	(config.start, config.end, config.timescale) = window;
+	let config = groups.catalog.audio.renditions.get_mut("audio").unwrap();
+	(config.start, config.end, config.timescale) = window;
+	groups.renditions.sync(&source, &groups.catalog);
+	assert!(Arc::ptr_eq(&old, &groups.renditions.get(Kind::Video, "old").unwrap()));
+	assert!(Arc::ptr_eq(
+		&audio,
+		&groups.renditions.get(Kind::Audio, "audio").unwrap()
+	));
+	assert!(old.is_enabled());
+
+	groups.catalog.video.renditions.insert("new".into(), video_config());
+	groups.renditions.sync(&source, &groups.catalog);
+	assert!(Arc::ptr_eq(&old, &groups.renditions.get(Kind::Video, "old").unwrap()));
+	assert!(!old.is_enabled(), "a live rendition replaced it");
+	assert!(groups.renditions.get(Kind::Video, "new").unwrap().is_enabled());
+	assert!(audio.is_enabled(), "no live audio replaced it");
+}

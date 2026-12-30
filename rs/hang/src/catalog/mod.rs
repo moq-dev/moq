@@ -80,6 +80,30 @@ pub(crate) fn check_rendition_window(start: Option<u64>, end: Option<u64>, times
 	Ok(())
 }
 
+/// Drop the renditions that declare an `end` once an enabled one of their kind is still `open`.
+pub(crate) fn retain_current<C>(
+	renditions: &mut std::collections::BTreeMap<String, C>,
+	ended: impl Fn(&C) -> bool,
+	enabled: impl Fn(&C) -> bool,
+) {
+	if renditions.values().any(|config| enabled(config) && !ended(config)) {
+		renditions.retain(|_, config| !ended(config));
+	}
+}
+
+/// Whether an entry whose window was `previous` (`start`, `end`, `timescale`) may carry `next` on the
+/// same track: a declared `start` and `timescale` are fixed, while an undeclared one may still be
+/// declared, as when the track finishes.
+pub(crate) fn same_rendition_window(
+	(start, end, timescale): (Option<u64>, Option<u64>, u32),
+	(next, next_timescale): (Option<u64>, u32),
+) -> bool {
+	match start {
+		Some(start) => next == Some(start) && timescale == next_timescale,
+		None => end.is_none() || timescale == next_timescale,
+	}
+}
+
 /// Test a rendition's half-open presentation window without converting through a lossy common
 /// clock. An untimed target has no playhead boundary, so every rendition remains eligible.
 pub(crate) fn rendition_window_contains(

@@ -71,6 +71,9 @@ fn normalize_video(config: &VideoConfig) -> VideoConfig {
 	config.preference = 0;
 	// A publisher may edit it in place. Nothing muxed reads it.
 	config.framerate = None;
+	// A finish declares the window of the same media.
+	(config.start, config.end) = (None, None);
+	config.timescale = 1_000;
 	config
 }
 
@@ -83,6 +86,9 @@ fn normalize_text(config: &TextConfig) -> TextConfig {
 	config.lang = None;
 	config.role = Default::default();
 	config.channel = None;
+	// A finish declares the window of the same media.
+	(config.start, config.end) = (None, None);
+	config.timescale = 1_000;
 	config
 }
 
@@ -103,6 +109,9 @@ fn normalize_audio(config: &AudioConfig) -> AudioConfig {
 	config.enabled = true;
 	config.autoselect = true;
 	config.preference = 0;
+	// A finish declares the window of the same media.
+	(config.start, config.end) = (None, None);
+	config.timescale = 1_000;
 	config
 }
 
@@ -161,6 +170,15 @@ pub(in crate::export) struct Metadata {
 	label: Option<String>,
 	autoselect: bool,
 	caption: bool,
+}
+
+impl Metadata {
+	/// Leave the rendition out of the master unless it is `current`: a finished one a live rendition
+	/// replaced still serves its playlist, but a new viewer would run out of it.
+	pub(in crate::export) fn current(mut self, current: bool) -> Self {
+		self.enabled &= current;
+		self
+	}
 }
 
 impl From<&AudioConfig> for Metadata {

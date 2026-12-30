@@ -149,6 +149,9 @@ fn flattened() {
 		broadcast,
 		track,
 		mode: _,
+		start,
+		end,
+		timescale,
 		schema,
 		bitrate,
 		jitter,
@@ -157,6 +160,7 @@ fn flattened() {
 	} = &json.tracks["all"];
 	assert!(broadcast.is_some() && track.is_some() && schema.is_some());
 	assert!(bitrate.is_some() && jitter.is_some() && delay.is_some());
+	assert_eq!((*start, *end, *timescale), (Some(100), Some(200), 48_000));
 	assert!(extra.is_empty(), "unread json members: {extra:?}");
 	assert_eq!(keys(&json.tracks["all"]), fields["jsonConfig"]);
 
@@ -164,6 +168,9 @@ fn flattened() {
 		broadcast,
 		track,
 		mode: _,
+		start,
+		end,
+		timescale,
 		mime,
 		bitrate,
 		jitter,
@@ -172,6 +179,7 @@ fn flattened() {
 	} = &binary.tracks["all"];
 	assert!(broadcast.is_some() && track.is_some() && mime.is_some());
 	assert!(bitrate.is_some() && jitter.is_some() && delay.is_some());
+	assert_eq!((*start, *end, *timescale), (Some(100), Some(200), 48_000));
 	assert!(extra.is_empty(), "unread binary members: {extra:?}");
 	assert_eq!(keys(&binary.tracks["all"]), fields["binaryConfig"]);
 }

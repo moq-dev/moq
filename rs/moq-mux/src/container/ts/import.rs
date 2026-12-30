@@ -1852,7 +1852,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	fn finish_stream(&mut self, pid: Pid) -> Result<u64> {
 		match self.streams.get_mut(&pid) {
-			Some(stream) => stream.finish(),
+			Some(stream) => {
+				let units = stream.drain()?;
+				// The rest of the program plays on, so only the track itself can say where it ends.
+				stream.finish(&Default::default())?;
+				Ok(units)
+			}
 			None => Ok(0),
 		}
 	}
@@ -1918,8 +1923,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		self.settle_placement()?;
 		self.initial_reservation = None;
+		let _batch = self.catalog.batch();
+		let mut source = crate::catalog::Reach::default();
 		for stream in self.streams.values_mut() {
-			stream.finish_partial()?;
+			stream.drain_partial()?;
+			source.merge(&stream.reach());
+		}
+		for stream in self.streams.values_mut() {
+			stream.finish(&source)?;
 		}
 		for section in self.sections.values_mut() {
 			section.held.clear();
@@ -1960,9 +1971,17 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// EOF can configure the last decoder too. Publish its PID with its rendition.
 		let _record = self.reserve();
 		self.initial_reservation = None;
-		for pid in self.streams.keys().copied().collect::<Vec<_>>() {
-			let units = self.finish_stream(pid)?;
+		let _batch = self.catalog.batch();
+		let mut source = crate::catalog::Reach::default();
+		for (&pid, stream) in &mut self.streams {
+			let units = stream.drain()?;
 			self.liveness.delivered(pid, units, self.elapsed);
+			source.merge(&stream.reach());
+		}
+		for pid in self.streams.keys().copied().collect::<Vec<_>>() {
+			if let Some(stream) = self.streams.get_mut(&pid) {
+				stream.finish(&source)?;
+			}
 			self.record_media_track(pid)?;
 		}
 		for section in self.sections.values_mut() {
@@ -2793,8 +2812,9 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 		}
 	}
 
-	/// Finish the track, returning the access units a drained tail published.
-	fn finish(&mut self) -> Result<u64> {
+	/// Publish what waits for input that isn't coming, returning the access units that published, and
+	/// finish every track but video's, which [`finish`](Self::finish) ends.
+	fn drain(&mut self) -> Result<u64> {
 		match self {
 			// Only the self-describing audio holds a frame back for a successor to confirm.
 			Stream::Aac(stream) => return stream.finish(),
@@ -2810,8 +2830,6 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 				let published = video::avc(split, import, captions, assembly, true)?;
 				*split = Default::default();
 				assembly.finish();
-				captions.end();
-				import.finish_in_place()?;
 				return Ok(published);
 			}
 			Stream::H265 {
@@ -2823,8 +2841,6 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 				let published = video::hevc(split, import, captions, assembly, true)?;
 				*split = Default::default();
 				assembly.finish();
-				captions.end();
-				import.finish_in_place()?;
 				return Ok(published);
 			}
 			Stream::Opus(stream) => stream.finish()?,
@@ -2834,32 +2850,18 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 		Ok(0)
 	}
 
-	/// Finish the track at the last complete unit, discarding any unclosed tail.
-	fn finish_partial(&mut self) -> Result<()> {
+	/// [`drain`](Self::drain) at the last complete unit, discarding any unclosed tail.
+	fn drain_partial(&mut self) -> Result<()> {
 		match self {
 			Stream::Aac(stream) => stream.finish_partial()?,
 			Stream::Legacy(stream) => stream.finish_partial()?,
-			Stream::H264 {
-				split,
-				assembly,
-				import,
-				captions,
-			} => {
+			Stream::H264 { split, assembly, .. } => {
 				*split = Default::default();
 				assembly.finish();
-				captions.end();
-				import.finish_in_place()?;
 			}
-			Stream::H265 {
-				split,
-				assembly,
-				import,
-				captions,
-			} => {
+			Stream::H265 { split, assembly, .. } => {
 				*split = Default::default();
 				assembly.finish();
-				captions.end();
-				import.finish_in_place()?;
 			}
 			Stream::Opus(stream) => stream.finish()?,
 			Stream::PesPacket(stream) => {
@@ -2867,6 +2869,37 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 				stream.finish()?;
 			}
 			Stream::Clock | Stream::Ignored => {}
+		}
+		Ok(())
+	}
+
+	/// What a video track presented so far, or an audio one once drained.
+	fn reach(&self) -> crate::catalog::Reach {
+		match self {
+			Stream::H264 { import, .. } => import.reach(),
+			Stream::H265 { import, .. } => import.reach(),
+			Stream::Aac(stream) => stream.import.as_ref().map(FramedImport::reach).unwrap_or_default(),
+			Stream::Legacy(stream) => stream.import.as_ref().map(FramedImport::reach).unwrap_or_default(),
+			Stream::Opus(stream) => stream.reach(),
+			Stream::PesPacket(_) | Stream::Clock | Stream::Ignored => Default::default(),
+		}
+	}
+
+	/// Finish a [drained](Self::drain) video track after all that `source` presented, since a PES
+	/// carries no duration.
+	fn finish(&mut self, source: &crate::catalog::Reach) -> Result<()> {
+		match self {
+			Stream::H264 { import, captions, .. } => {
+				import.until(source);
+				captions.end(import.reach().span().end);
+				import.finish_in_place()?;
+			}
+			Stream::H265 { import, captions, .. } => {
+				import.until(source);
+				captions.end(import.reach().span().end);
+				import.finish_in_place()?;
+			}
+			_ => {}
 		}
 		Ok(())
 	}
@@ -3352,6 +3385,7 @@ trait FramedImport: Sized {
 	fn decode(&mut self, payload: &[u8], pts: Option<Timestamp>) -> crate::Result<()>;
 	fn finish(self) -> crate::Result<()>;
 	fn finish_in_place(&mut self) -> crate::Result<()>;
+	fn reach(&self) -> crate::catalog::Reach;
 }
 
 impl FramedImport for aac::Import {
@@ -3373,6 +3407,9 @@ impl FramedImport for aac::Import {
 	fn finish_in_place(&mut self) -> crate::Result<()> {
 		aac::Import::finish_in_place(self)
 	}
+	fn reach(&self) -> crate::catalog::Reach {
+		aac::Import::reach(self)
+	}
 }
 
 impl FramedImport for legacy::Import {
@@ -3393,6 +3430,9 @@ impl FramedImport for legacy::Import {
 	}
 	fn finish_in_place(&mut self) -> crate::Result<()> {
 		legacy::Import::finish_in_place(self)
+	}
+	fn reach(&self) -> crate::catalog::Reach {
+		legacy::Import::reach(self)
 	}
 }
 
@@ -4233,6 +4273,14 @@ impl<E: CatalogExt> OpusStream<E> {
 			OpusPhase::Ended => {}
 		}
 		Ok(())
+	}
+
+	/// What the track presented so far.
+	fn reach(&self) -> crate::catalog::Reach {
+		match &self.phase {
+			OpusPhase::Live(import) => import.reach(),
+			OpusPhase::Pending { .. } | OpusPhase::Ended => Default::default(),
+		}
 	}
 }
 
@@ -5301,19 +5349,23 @@ pub(super) mod test {
 		p
 	}
 
+	/// The one audio rendition that has not finished.
+	fn live_audio<E>(catalog: &crate::catalog::hang::Catalog<E>) -> (&String, &hang::catalog::AudioConfig) {
+		let mut live = (catalog.audio.renditions.iter()).filter(|(_, config)| config.end.is_none());
+		let found = live.next().expect("a live audio rendition");
+		assert!(live.next().is_none(), "more than one live audio rendition");
+		found
+	}
+
 	/// Read every retained frame of the single audio rendition in `catalog`.
 	async fn read_audio_frames<E: crate::catalog::hang::CatalogExt>(
 		consumer: &moq_net::broadcast::Consumer,
 		catalog: &crate::catalog::Producer<E>,
 	) -> Vec<crate::container::Frame> {
-		let name = catalog
-			.snapshot()
-			.audio
-			.renditions
-			.keys()
-			.next()
-			.expect("an audio track")
-			.clone();
+		// The last one to end: a retired track stays listed ahead of its successor.
+		let (name, _) = (catalog.snapshot().audio.renditions.into_iter())
+			.max_by_key(|(_, config)| config.end.unwrap_or(u64::MAX))
+			.expect("an audio track");
 		let track = consumer
 			.track(&name)
 			.unwrap()
@@ -5748,8 +5800,11 @@ pub(super) mod test {
 			.unwrap();
 
 		let snapshot = catalog.snapshot();
-		assert_eq!(snapshot.audio.renditions.len(), 1, "the mono track is retired");
-		let (name, config) = snapshot.audio.renditions.iter().next().unwrap();
+		assert!(
+			snapshot.audio.renditions[&first].end.is_some(),
+			"the mono track is retired"
+		);
+		let (name, config) = live_audio(&snapshot);
 		assert_ne!(name, &first, "the stereo frames publish under a new name");
 		assert_eq!(config.channel_count, 2);
 		let _finished = import.finish().unwrap();
@@ -5807,8 +5862,11 @@ pub(super) mod test {
 		mux.out.extend(audio_pes_packet(AAC_PID, cc, 270_000, &frame(44_100)));
 		import.decode_at(&mux.out, None).unwrap();
 		let snapshot = catalog.snapshot();
-		assert_eq!(snapshot.audio.renditions.len(), 1, "the 48 kHz track is retired");
-		let (name, config) = snapshot.audio.renditions.iter().next().unwrap();
+		assert!(
+			snapshot.audio.renditions[&first].end.is_some(),
+			"the 48 kHz track is retired"
+		);
+		let (name, config) = live_audio(&snapshot);
 		assert_ne!(name, &first, "the 44.1 kHz frames publish under a new name");
 		assert_eq!(config.sample_rate, 44_100);
 		let recorded: Vec<_> = snapshot.ext.mpegts.tracks.keys().cloned().collect();
@@ -5824,10 +5882,7 @@ pub(super) mod test {
 		let cc = mux.cc(AAC_PID);
 		mux.out.extend(audio_pes_packet(AAC_PID, cc, 360_000, &frame(32_000)));
 		import.decode_at(&mux.out, None).unwrap();
-		assert_eq!(
-			catalog.snapshot().audio.renditions.values().next().unwrap().sample_rate,
-			44_100
-		);
+		assert_eq!(live_audio(&catalog.snapshot()).1.sample_rate, 44_100);
 		let _finished = import.finish().unwrap();
 		assert!(
 			catalog
@@ -6453,8 +6508,11 @@ pub(super) mod test {
 		import.decode_at(&mux.out, None).unwrap();
 
 		let snapshot = catalog.snapshot();
-		assert_eq!(snapshot.audio.renditions.len(), 1, "the quad track is retired");
-		let (name, config) = snapshot.audio.renditions.iter().next().unwrap();
+		assert!(
+			snapshot.audio.renditions[&first].end.is_some(),
+			"the quad track is retired"
+		);
+		let (name, config) = live_audio(&snapshot);
 		assert_ne!(name, &first, "the side layout publishes under a new name");
 		assert_eq!(config.description.as_deref(), Some(side.as_slice()));
 		let _finished = import.finish().unwrap();
@@ -10725,8 +10783,8 @@ pub(super) mod test {
 	}
 
 	/// A PMT that changes a decoded stream's ES descriptors, here an audio language retag (which
-	/// also changes its BCP-47 `lang`), finishes its track: its rendition and `mpegts` entry leave
-	/// the catalog, and the next PES opens a rendition under a new name whose entry records the
+	/// also changes its BCP-47 `lang`), finishes its track: its `mpegts` entry leaves the
+	/// catalog, its rendition stays with its window, and the next PES opens a rendition under a new name whose entry records the
 	/// revised descriptors.
 	#[test]
 	fn a_relabelled_decoded_stream_reopens_under_a_new_name() {
@@ -10778,10 +10836,7 @@ pub(super) mod test {
 
 		import.handle_pmt(&pmt(b"fre\0"), None).unwrap();
 		let between = catalog.snapshot();
-		assert!(
-			between.audio.renditions.is_empty(),
-			"the old rendition left the catalog"
-		);
+		assert!(between.audio.renditions[&old].end.is_some(), "the old rendition ended");
 		assert!(between.ext.mpegts.tracks.is_empty(), "the old entry left the catalog");
 
 		import
@@ -10791,13 +10846,7 @@ pub(super) mod test {
 			.decode_at(&mp2_pes(AUDIO_PID, 3, 360_000, [0xCC, 0xDD]), None)
 			.unwrap();
 		let after = catalog.snapshot();
-		let new = after
-			.audio
-			.renditions
-			.keys()
-			.next()
-			.expect("the relabelled rendition")
-			.clone();
+		let new = live_audio(&after).0.clone();
 		assert_ne!(new, old);
 		assert_eq!(language(&after, &new).as_ref(), b"fre\0");
 		assert_eq!(after.audio.renditions[&new].lang.as_deref(), Some("fr"));

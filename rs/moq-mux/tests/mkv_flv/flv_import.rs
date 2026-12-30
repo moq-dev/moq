@@ -262,10 +262,10 @@ async fn legacy_mp3_channel_change_starts_a_new_track() {
 	write_tag(&mut out, crate::support::flv::TAG_AUDIO, 52, &frame(0xC4));
 	importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap();
 	let snap = catalog.snapshot();
-	assert_eq!(snap.audio.renditions.len(), 1, "the stereo track is retired");
-	let (name, a) = snap.audio.renditions.iter().next().unwrap();
-	assert_ne!(name, &first, "the mono frames publish under a new name");
-	assert_eq!(a.channel_count, 1);
+	let (_, live) = crate::support::media::live_names(&snap);
+	assert_eq!(live.len(), 1, "the stereo track is retired");
+	assert_ne!(live[0], first, "the mono frames publish under a new name");
+	assert_eq!(snap.audio.renditions[&live[0]].channel_count, 1);
 	let _finished = importer.finish().unwrap();
 }
 
@@ -511,11 +511,13 @@ async fn config_churn_keeps_flat_state() {
 		importer.decode(&round(n)).unwrap();
 	}
 	let snap = catalog.snapshot();
-	assert_eq!(snap.video.renditions.len(), 1);
-	assert_eq!(snap.audio.renditions.len(), 1);
+	let (video, audio) = crate::support::media::live_names(&snap);
+	assert_eq!((video.len(), audio.len()), (1, 1));
+	let listed = snap.video.renditions.len() + snap.audio.renditions.len();
+	assert!(listed <= 2 + 64, "{listed} renditions listed");
 
 	let live = consumer
-		.track(snap.video.renditions.keys().next().unwrap())
+		.track(&video[0])
 		.unwrap()
 		.subscribe(crate::support::media::live(Duration::from_secs(1)))
 		.await
@@ -1421,9 +1423,9 @@ async fn a_codec_change_is_stamped_at_its_media_time() {
 	let _finished = importer.finish().unwrap();
 	catalog.finish().unwrap();
 
-	let snapshots = crate::support::media::snapshots(&consumer).await;
+	let snapshots = crate::support::media::live_snapshots(&consumer).await;
 	let changes: Vec<_> = snapshots.iter().filter(|(at, _)| *at > 1_000).collect();
-	assert_eq!(changes, [&(9_901, 0), &(10_000, 1), &(20_000, 2)], "{snapshots:?}");
+	assert_eq!(changes[..3], [&(9_901, 0), &(10_000, 1), &(20_000, 2)], "{snapshots:?}");
 	let mut exported = crate::support::media::exported(&consumer).await;
 	exported.sort();
 	assert_eq!(exported, [1, 100, 100]);
@@ -1458,7 +1460,7 @@ async fn a_zero_stamped_mid_stream_sequence_header_does_not_refuse_import() {
 	write_tag(&mut data, crate::support::flv::TAG_AUDIO, 0, &next);
 	write_tag(&mut data, crate::support::flv::TAG_AUDIO, 5_001_000, &frame);
 	importer.decode(&data).unwrap();
+	assert_eq!(crate::support::media::live_names(&catalog.snapshot()).1.len(), 1);
 	let _finished = importer.finish().unwrap();
 	catalog.finish().unwrap();
-	assert_eq!(catalog.snapshot().audio.renditions.len(), 1);
 }

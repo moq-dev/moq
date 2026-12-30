@@ -642,6 +642,7 @@ fn the_version_is_written_only_when_needed() {
 			("video", "/video/renditions"),
 			("audio", "/audio/renditions"),
 			("json", "/json/tracks"),
+			("binary", "/binary/tracks"),
 			("include", "/include"),
 		] {
 			for (id, entry) in value.pointer(map).and_then(|v| v.as_object()).into_iter().flatten() {
@@ -685,6 +686,23 @@ fn the_version_is_written_only_when_needed() {
 		versions(&catalog),
 		BTreeMap::from([("video.hd".into(), 4), ("json.chat".into(), 4)])
 	);
+
+	// A window takes the version that defines it, for a data track as for a rendition.
+	catalog.json.tracks.get_mut("chat").unwrap().end = Some(2_000);
+	let mut blob = crate::catalog::BinaryConfig::new(Mode::Stream);
+	blob.start = Some(1_000);
+	catalog.binary.insert("blob", blob).unwrap();
+	assert_eq!(
+		versions(&catalog),
+		BTreeMap::from([
+			("video.hd".into(), 4),
+			("json.chat".into(), 5),
+			("binary.blob".into(), 5)
+		])
+	);
+	let json = catalog.to_json().unwrap();
+	assert!(!json.contains("timescale"), "{json}");
+	assert_eq!(Catalog::<()>::from_str(&json).unwrap(), catalog);
 }
 
 #[test]

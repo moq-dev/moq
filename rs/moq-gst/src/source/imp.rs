@@ -1103,6 +1103,7 @@ fn reconcile(
 ) {
 	// Read what the players select: every enabled rendition in a container this build knows.
 	let mut playable = catalog.clone();
+	playable.retain_current();
 	moq_mux::select::Broadcast::default()
 		.video(Default::default())
 		.audio(moq_mux::select::Audio::default().include_opt_in(true))

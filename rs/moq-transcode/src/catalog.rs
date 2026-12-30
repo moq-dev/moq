@@ -303,12 +303,15 @@ impl Decoders {
 /// [`Error::NoSource`] means wait for a later snapshot. Any other error means
 /// nothing on offer can be decoded here, and is why the best one refused.
 pub(crate) async fn choose_source(video: &Video, decoders: &mut Decoders) -> Result<(String, VideoConfig), Error> {
+	// A finished rendition has nothing left to read, so any live one comes first.
+	let mut video = video.clone();
+	video.retain_current();
 	// Best first. A rendition without dimensions ranks after every one with them:
 	// it can't be chosen yet, but it can still keep the transcoder waiting.
 	// A disabled rendition ranks last, so it is the source only when nothing enabled is,
 	// and the rungs inherit `enabled: false` rather than the ladder vanishing.
 	let mut refused = None;
-	for (name, config, codec) in candidates(video) {
+	for (name, config, codec) in candidates(&video) {
 		match decoders.probe(codec, config).await {
 			true if dimensions(config).is_some() => return Ok((name.clone(), config.clone())),
 			// A publisher can advertise its codec before it knows its picture: a capture
@@ -360,6 +363,8 @@ pub(crate) async fn follow_source(
 	current: &str,
 	decoders: &mut Decoders,
 ) -> Result<(String, VideoConfig), Error> {
+	let mut video = video.clone();
+	video.retain_current();
 	let mut kept = None;
 	if let Some(config) = video.renditions.get(current)
 		&& config.broadcast.is_none()
@@ -376,7 +381,7 @@ pub(crate) async fn follow_source(
 
 	// A disabled source gives way only to an enabled one. An enabled source is never
 	// swapped for a better one, even its own predecessor re-enabled, to avoid churning the ladder.
-	match (kept, choose_source(video, decoders).await) {
+	match (kept, choose_source(&video, decoders).await) {
 		(Some(config), Ok((_, chosen))) if !chosen.enabled => Ok((current.to_string(), config.clone())),
 		(Some(config), Err(_)) => Ok((current.to_string(), config.clone())),
 		(_, chosen) => chosen,

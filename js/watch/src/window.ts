@@ -68,6 +68,27 @@ export function select<T extends Windowed>(
 	return Object.fromEntries(open.length > 0 ? open : covering);
 }
 
+/** The rendition last selected, and the timeline it was selected on. */
+export type Selected = { id: string; timeline: readonly unknown[] };
+
+/**
+ * {@link select}, but the rendition that `last` played on this `timeline` stays once every window closed
+ * behind the playhead: its decoder already stopped at its end, and still holds its last picture and
+ * paces what else plays out. A seek past every window selects nothing.
+ */
+export function keep<T extends Windowed>(
+	renditions: Record<string, T>,
+	playhead: Playhead,
+	begun: ReadonlySet<number>,
+	last: Selected | undefined,
+	timeline: readonly unknown[],
+): Record<string, T> {
+	const showing = select(renditions, playhead, begun);
+	if (!last || !Object.hasOwn(renditions, last.id) || Object.keys(showing).length > 0) return showing;
+	if (last.timeline.some((value, index) => value !== timeline[index])) return showing;
+	return { [last.id]: renditions[last.id] };
+}
+
 /** Learns which openings carry media still being written, so a join lands on the live turn rather than a scheduled one. */
 export class Openings {
 	readonly #begun = new Signal<ReadonlySet<number>>(new Set());

@@ -5,7 +5,7 @@
  * while the matching pictures play.
  *
  * `--catalog msf` has the player read the MSF catalog, which carries no `channel`, instead of the
- * hang one. `--page` points the same check at a page that already holds the player.
+ * hang one. `--tail` checks the clip that ends with its last caption up instead. `--page` points the same check at a page that already holds the player.
  *
  * @module
  */
@@ -22,6 +22,7 @@ const { values } = parseArgs({
 		hang: { type: "string" },
 		msf: { type: "string" },
 		catalog: { type: "string", default: "hang" },
+		tail: { type: "boolean", default: false },
 		// The version the player speaks. Only lite-07 and moq-transport carry the starts the publisher
 		// skipped through each caption pause.
 		version: { type: "string", default: "moq-lite-07" },
@@ -41,6 +42,8 @@ const CUES = [
 	{ start: 22, end: 25, text: "Now we are engaged" },
 	{ start: 25, end: 28, text: "Now we are engaged|in a great civil war," },
 ];
+// The last caption of the `--tail` clip, which nothing erases before the clip ends.
+const TAIL = { start: 20, end: 30, text: "It is altogether fitting" };
 // The grid follows the painted frame, so a sample taken this close to a cue edge may see either side.
 const EDGE = 0.5;
 
@@ -87,6 +90,22 @@ function checkSamples(samples: Sample[]): void {
 	}
 }
 
+// The final caption must be on screen, word for word, from its start until the clip ends, then gone.
+function checkTail(samples: Sample[]): void {
+	const during = samples.filter((s) => s.at >= TAIL.start + EDGE && s.at <= TAIL.end - EDGE);
+	check(
+		during.some((s) => s.at >= TAIL.end - 2 * EDGE),
+		"final caption sampled to its end",
+		() => `last painted frame at ${samples.at(-1)?.at} s`,
+	);
+	check(
+		during.every((s) => s.text === TAIL.text),
+		"final caption held",
+		() => `want "${TAIL.text}", saw "${[...new Set(during.map((s) => s.text))].join(" / ")}"`,
+	);
+	check(samples.at(-1)?.text === "", "final caption gone after the end", () => `saw "${samples.at(-1)?.text}"`);
+}
+
 const names = values.hang ? checkCatalogs(values.hang, values.msf) : undefined;
 const msfRender = values.catalog === "msf";
 const track = msfRender ? names?.msf : names?.hang;
@@ -121,33 +140,41 @@ try {
 
 	// One full loop, from the first loop start the player sees. A pop-on caption is loaded before it
 	// shows, so a player that joins partway through one has nothing to draw until the next.
-	const samples: Sample[] = await page.evaluate(async (loop) => {
-		const watch = document.querySelector("moq-watch") as MoqWatch;
-		const grid = () => [...watch.querySelectorAll("div")].find((el) => el.style.gridTemplateRows !== "");
-		const out: { at: number; text: string }[] = [];
-		const deadline = performance.now() + 3 * loop * 1000;
-		let previous: number | undefined;
-		let end: number | undefined;
-		while (performance.now() < (end ?? deadline)) {
-			await new Promise(requestAnimationFrame);
-			const timestamp = watch.renderer.out.timestamp.peek();
-			if (!timestamp) continue;
-			const at = (timestamp.asMillis() / 1000) % loop;
-			if (end === undefined && previous !== undefined && at < previous) end = performance.now() + loop * 1000;
-			previous = at;
-			if (end === undefined) continue;
-			const rows = [...(grid()?.children ?? [])].map((row) => (row.textContent ?? "").trim());
-			out.push({ at, text: rows.filter(Boolean).join("|") });
-		}
-		return out;
-	}, LOOP);
-	checkSamples(samples);
+	const samples: Sample[] = await page.evaluate(
+		async ({ loop, tail }) => {
+			const watch = document.querySelector("moq-watch") as MoqWatch;
+			const grid = () => [...watch.querySelectorAll("div")].find((el) => el.style.gridTemplateRows !== "");
+			const out: { at: number; text: string }[] = [];
+			const deadline = performance.now() + 3 * loop * 1000;
+			let previous: number | undefined;
+			let end: number | undefined;
+			while (performance.now() < (end ?? deadline)) {
+				await new Promise(requestAnimationFrame);
+				const timestamp = watch.renderer.out.timestamp.peek();
+				if (!timestamp) continue;
+				const at = (timestamp.asMillis() / 1000) % loop;
+				if (end === undefined && previous !== undefined && at < previous) end = performance.now() + loop * 1000;
+				previous = at;
+				// The clip plays once: sample from the start, and past its last frame.
+				if (tail && end === undefined && at > tail - 0.5) end = performance.now() + 3000;
+				if (end === undefined && !tail) continue;
+				const rows = [...(grid()?.children ?? [])].map((row) => (row.textContent ?? "").trim());
+				out.push({ at, text: rows.filter(Boolean).join("|") });
+			}
+			return out;
+		},
+		{ loop: LOOP, tail: values.tail ? TAIL.end : undefined },
+	);
+	if (values.tail) checkTail(samples);
+	else checkSamples(samples);
 	// A pause in the captions is a run of starts the publisher skipped, not a loss.
 	const gaps = errors.warnings.filter((warning) => warning.startsWith("skipping missing groups"));
 	check(gaps.length === 0, "no caption pause read as a gap", () => gaps.join("\n"));
 	throwPageErrors(errors);
 	console.log(
-		`cc608: cea608 CC1 track in the ${values.catalog} catalog and ${CUES.length} cues drawn on time over ${samples.length} frames`,
+		values.tail
+			? `cc608: the final caption drawn until its track's end over ${samples.length} frames`
+			: `cc608: cea608 CC1 track in the ${values.catalog} catalog and ${CUES.length} cues drawn on time over ${samples.length} frames`,
 	);
 	failed = false;
 } finally {
