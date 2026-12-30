@@ -19,7 +19,8 @@ Public API: `@moq/net` Kixel service registration APIs in `js/net`. Wire: JS `Se
 
 ## Required
 
-- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - establishes the redesigned `@moq/net` Kixel service attachment seam so wiring is not built on deleted legacy `js/net`
+- [Cut @moq/net (js/net) over to Rattle wasm32 or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - establishes the redesigned `@moq/net` Kixel service attachment seam so wiring is not built on deleted legacy `js/net`
+- [Publish @kixel/net to npm](/quest/0.23/kixel-net/publish-js-kixel-net.md) - publishes `@kixel/net` to npm so `@moq/net` can depend on it cleanly
 
 ## Related
 
