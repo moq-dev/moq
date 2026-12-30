@@ -1356,6 +1356,12 @@ impl Window {
 		&self.groups
 	}
 
+	/// The groups already placed, or an empty settled cover. Before the first placement, an
+	/// unsettled window has no range against which wire-history gaps can be judged.
+	pub fn placed_cover(&self) -> Option<&Cover> {
+		(self.is_settled() || !self.held().is_empty()).then_some(self.held())
+	}
+
 	/// The groups in range, `None` while a live join waits on a first group and every group is.
 	pub fn groups(&self) -> Option<&Cover> {
 		(!self.is_pending()).then_some(&self.groups)

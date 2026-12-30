@@ -966,7 +966,7 @@ impl Subscriber {
 			.is_settled()
 			.then(|| guard.window.groups().map(std::borrow::Cow::Borrowed))
 			.flatten();
-		let placed = guard.window.held();
+		let placed = guard.window.placed_cover();
 		let standing = super::super::record::Standing {
 			from,
 			handed,
@@ -979,7 +979,7 @@ impl Subscriber {
 		if record.crowded() {
 			let mut gaps = record.gaps();
 			guard.look_up_gaps(&mut gaps);
-			record.judge_gaps(gaps, reports, Some(placed));
+			record.judge_gaps(gaps, reports, placed);
 		}
 		// A copy's own record may hold gaps another route's groups fill in this one.
 		let exceeded = |copy: &Copy| matches!(&copy.sub, Sub::Ready(sub) if sub.exceeded().is_some());
@@ -1137,10 +1137,10 @@ impl Subscriber {
 	/// Judge the gaps against the current placed ranges before a publisher edits them.
 	pub(in super::super) fn judge_current_gaps(&mut self, record: &mut super::super::record::Record, reports: bool) {
 		let guard = self.reader();
-		let placed = guard.window.held();
+		let placed = guard.window.placed_cover();
 		let mut gaps = record.gaps();
 		guard.look_up_gaps(&mut gaps);
-		record.judge_gaps(gaps, reports, Some(placed));
+		record.judge_gaps(gaps, reports, placed);
 	}
 }
 

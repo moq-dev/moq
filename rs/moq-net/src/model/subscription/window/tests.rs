@@ -289,6 +289,27 @@ fn covered(window: &Window, keys: impl IntoIterator<Item = u64>) -> Vec<u64> {
 	keys.into_iter().filter(|key| window.contains(*key)).collect()
 }
 
+/// A placed range remains the wire-history boundary while another live range waits for its
+/// first placement. A wholly unplaced window has no boundary yet.
+#[test]
+fn placed_cover_keeps_partial_placement_bound() {
+	let mut keys = Keys::new([10, 20]);
+	keys.awaits_latest = true;
+	let partial = Window::keyed_placed(
+		[(0, Range::ALL), (1, live(Duration::ZERO, None))],
+		|key| (key == 0).then_some(10),
+		false,
+		Some(20),
+		&keys,
+	);
+	assert!(!partial.is_settled());
+	assert!(partial.placed_cover().is_some_and(|cover| cover.contains(10)));
+
+	let unplaced = Window::new(&[live(Duration::ZERO, None)], None, &keys);
+	assert!(unplaced.held().is_empty());
+	assert!(unplaced.placed_cover().is_none());
+}
+
 /// Disjoint ranges filter to exactly their groups; the gap between them is out.
 #[test]
 fn ranges_cover_only_their_groups() {

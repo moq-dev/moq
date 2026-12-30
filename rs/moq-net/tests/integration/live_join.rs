@@ -13,6 +13,9 @@ use crate::support::harness::{MockConnectOptions, MockPair, connect_mock, peer, 
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Keep each fresh mesh probe below the track front's idle linger, as production does.
+const MESH_PROBE_PERIOD: Duration = Duration::from_secs(25);
+
 fn origin(hop: u64) -> origin::Producer {
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
 	config.pool = cache::Pool::unbounded();
@@ -163,6 +166,10 @@ fn joining(max: Option<Duration>) -> track::Subscription {
 		.ordered(track::Order::Ascending)
 }
 
+fn latest() -> track::Subscription {
+	joining(Some(Duration::ZERO))
+}
+
 /// The first group `reader` reads in key order.
 async fn first(reader: &mut track::Ordered) -> u64 {
 	reader.next_group().await.unwrap().expect("a group").start
@@ -195,6 +202,118 @@ async fn a_join_past_what_a_relay_copy_holds_reads_as_the_origin_does() {
 	})
 	.await
 	.expect("both joins read their start");
+}
+
+/// A long-running sparse track keeps mesh live joins usable while a peer repeatedly probes below
+/// the front's idle linger. This is the two-relay production failure shape from #15031.
+#[kio::test]
+async fn a_sparse_mesh_live_join_survives_repeated_probes_past_5126_groups() {
+	let version: Version = "moq-lite-07".parse().unwrap();
+	let ingest = origin(1);
+	let relay = origin(2);
+	let _first_hop = peer(version, &ingest, &relay).await;
+	let viewer = origin(3);
+	let _second_hop = peer(version, &relay, &viewer).await;
+	let route = ingest.route("live", origin::RouteOptions::hidden()).unwrap();
+	let info = track::Info::default()
+		.with_timescale(moq_net::Timescale::MICRO)
+		.with_max_age(None);
+	let source = route.broadcast().create_track("video", info).unwrap();
+	route.announce().unwrap();
+
+	let local = ingest
+		.consume()
+		.follow("live", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	let mut local = local
+		.track("video")
+		.unwrap()
+		.subscribe(latest())
+		.await
+		.unwrap()
+		.ordered();
+	let _local_reader = kio::clock::sim::spawn(async move {
+		while let Some(mut group) = local.next_group().await.unwrap() {
+			while group.read_frame().await.unwrap().is_some() {}
+		}
+	});
+
+	let mut newest = 0;
+	for index in 0..6_000u64 {
+		newest = index * 1_000_000;
+		let at = Timestamp::new(newest, moq_net::Timescale::MICRO).unwrap();
+		source
+			.append_group(moq_net::frame::Frame::new(at, &b"x"[..]))
+			.unwrap()
+			.finish_at(newest + 1)
+			.unwrap();
+		kio::clock::sleep(MESH_PROBE_PERIOD / 25).await;
+		if index % 25 == 24 {
+			let remote = viewer
+				.consume()
+				.follow("live", None)
+				.unwrap()
+				.available()
+				.await
+				.unwrap()
+				.unwrap();
+			let mut probe = remote
+				.track("video")
+				.unwrap()
+				.subscribe(latest())
+				.await
+				.unwrap()
+				.ordered();
+			let Some(mut group) = probe.next_group().await.unwrap() else {
+				panic!("mesh probe ended at group {index}");
+			};
+			while group.read_frame().await.unwrap().is_some() {}
+		}
+	}
+
+	let remote = viewer
+		.consume()
+		.follow("live", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	let mut mesh = remote
+		.track("video")
+		.unwrap()
+		.subscribe(latest())
+		.await
+		.unwrap()
+		.ordered();
+	let mesh = mesh.next_group().await.unwrap().expect("mesh probe remains live").start;
+	let remote = ingest
+		.consume()
+		.follow("live", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	let mut direct = remote
+		.track("video")
+		.unwrap()
+		.subscribe(latest())
+		.await
+		.unwrap()
+		.ordered();
+	let direct = direct
+		.next_group()
+		.await
+		.unwrap()
+		.expect("direct probe remains live")
+		.start;
+	assert_eq!(mesh, direct, "mesh and direct probes agree after 6,000 groups");
+	assert_eq!(direct, newest, "both probes reach the live edge");
 }
 
 /// An oldest reader, a range with no start, and a live reader joining at the latest group on

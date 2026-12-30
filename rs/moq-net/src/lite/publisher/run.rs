@@ -105,6 +105,9 @@ pub(super) struct Unstarted {
 	/// for from where it is placed, whatever its max: delivery names the groups the max expired
 	/// as old.
 	joins: bool,
+	/// It is the latest-only live join, whose max is zero and whose first group must be placed
+	/// before any historical skips are reported.
+	latest: bool,
 	/// It starts with a live join already placed, which starts there wherever delivery does:
 	/// delivery names the groups from there that expired as old, and those skipped as skipped.
 	joined: bool,
@@ -118,12 +121,17 @@ pub(super) struct Unstarted {
 }
 
 impl Unstarted {
+	pub(super) fn is_unplaced_latest(self) -> bool {
+		self.joins && self.latest
+	}
+
 	/// `range`, a live join already `placed` or not, asked with no end when `open`.
 	pub(super) fn new(range: &crate::track::Range, placed: bool, open: bool) -> Self {
 		use crate::track::Start;
 		let live = matches!(range.start, Start::Live { .. });
 		Self {
 			joins: live && !placed,
+			latest: range.is_latest(),
 			joined: live && placed,
 			live: (live && !placed) || open,
 			oldest: range.start == Start::Oldest,
@@ -1391,9 +1399,17 @@ impl TrackRun {
 		if self.place_frames() {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
-		let forwarded = self.poll_forward_drop(true, writer, waiter)?;
+		// A fresh live join has no placed window yet. Let the arrival read place it before
+		// folding historical skips into the wire record, or an old sparse history can exhaust
+		// the record's gap budget before the join's live contract narrows the scan.
+		let defer_history = self.answer.has_unplaced_latest() && self.track.placements() == self.placements;
+		let forwarded = match defer_history {
+			true => false,
+			false => self.poll_forward_drop(true, writer, waiter)?,
+		};
 		// Here too, as a group waiting for stream credit holds back the read that reports it.
 		if let Some(err) = self.track.exceeded() {
+			tracing::warn!(subscribe = self.ctx.id, track = %self.ctx.track_name, "subscription record exceeded its gap limit");
 			return Poll::Ready(Err(err));
 		}
 		if self.skip_spanned(writer, waiter)? {

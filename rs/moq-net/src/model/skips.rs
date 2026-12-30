@@ -26,6 +26,10 @@ use crate::ledger;
 const RUN_OVERHEAD: u64 =
 	2 * (size_of::<Range<u64>>() + size_of::<(u64, (u64, u64))>() + size_of::<(u64, u64)>()) as u64;
 
+/// Keep the same bounded final-run history as a received track copy. A front can outlive every
+/// one of its parked readers, so cache pressure alone cannot bound these logical-track skips.
+const MAX_RUNS: usize = super::track::MAX_FINAL_RUNS;
+
 /// The skips any route copy of one logical track declared. Shared by the front and every reader.
 #[derive(Default)]
 pub(super) struct Skips(Mutex<State>);
@@ -93,6 +97,7 @@ impl Skips {
 			};
 		}
 		state.pay(floor);
+		state.trim();
 		let mut changed = state.changed.take();
 		drop(state);
 		changed.wake();
@@ -167,6 +172,11 @@ impl Skips {
 	pub(super) fn billed(&self) -> u64 {
 		self.lock().bill.as_ref().map_or(0, |(bill, _)| bill.size())
 	}
+
+	#[cfg(test)]
+	pub(super) fn runs(&self) -> usize {
+		self.lock().runs.len()
+	}
 }
 
 impl State {
@@ -205,6 +215,22 @@ impl State {
 				bill.sub(RUN_OVERHEAD);
 			}
 			self.debt = self.debt.saturating_sub(RUN_OVERHEAD);
+		}
+	}
+
+	/// Keep the newest final skip runs when a front has learned more than its bounded history.
+	/// Unlike pool debt, this limit applies even when the pool has ample capacity.
+	fn trim(&mut self) {
+		while self.count > MAX_RUNS as u64 {
+			let Some(run) = self.runs.iter().next().cloned() else {
+				break;
+			};
+			self.runs.remove(run.clone());
+			self.changes.remove(run.start);
+			self.count -= 1;
+			if let Some((bill, _)) = &self.bill {
+				bill.sub(RUN_OVERHEAD);
+			}
 		}
 	}
 }

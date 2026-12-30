@@ -73,6 +73,21 @@ fn sparse_skips_stay_within_the_pool() {
 	assert_eq!(skips.hole_end(2 * 9_999), Some(2 * 9_999 + 1), "the newest is kept");
 }
 
+/// Repeated park/learn cycles stay bounded even when the cache has ample capacity, and every
+/// retained run has exactly one corresponding cache charge.
+#[test]
+fn repeated_harvests_keep_skip_runs_bounded_without_pool_pressure() {
+	let capacity = 4 * (super::MAX_RUNS as u64) * RUN_OVERHEAD;
+	let (skips, pool) = bound(capacity);
+	for key in 0..10_000u64 {
+		skips.learn(&runs([2 * key..2 * key + 1]));
+	}
+	assert!(skips.runs() <= super::MAX_RUNS);
+	assert_eq!(skips.billed(), skips.runs() as u64 * RUN_OVERHEAD);
+	assert_eq!(pool.used(), skips.billed());
+	assert_eq!(skips.hole_end(0), None, "the oldest run was shed");
+}
+
 /// A pool at capacity, a relay's normal state, sheds older runs for a harvest's debt but
 /// keeps the runs that harvest just learned until the next one.
 #[test]

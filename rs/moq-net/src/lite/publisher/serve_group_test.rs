@@ -5724,6 +5724,68 @@ async fn lite07_a_join_at_the_first_group_names_the_skip_below_it() {
 	assert_eq!(holes(&mut writer, &log).await, [("skip", 0..5)]);
 }
 
+/// A fresh live join places its latest group before the publisher's old sparse skips enter the
+/// wire record. This keeps history accounting under the live join's placement contract.
+#[kio::test]
+async fn lite07_an_unplaced_live_join_defers_historical_skips() {
+	let mut track = track_producer("test");
+	track.skip_groups(1..2);
+	write_group(&mut track, 2, 2);
+	let live = lite::Range {
+		start: Some(lite::Anchor::live(Some(Duration::ZERO))),
+		..lite::Range::OPEN
+	};
+	let (mut run, mut writer, _) = lite07_run_ranges(&track, &[live]);
+	let waiter = kio::Waiter::noop();
+	for _ in 0..20 {
+		let _ = run.poll_step(&mut writer, &waiter);
+		if run.answer.resolved().is_none() {
+			assert!(!run.track.record().told(1), "the historical skip waits for placement");
+		}
+		if run.answer.resolved().is_some() {
+			break;
+		}
+	}
+	assert!(run.answer.resolved().is_some(), "the live join was placed first");
+}
+
+#[kio::test]
+async fn lite07_route_skip_accumulation_unplaced_probe() {
+	let mut routed = track::Routed::new("test", track::Info::timed());
+	routed.copy.received();
+	routed.copy.anchored();
+	for key in 0..5_000u64 {
+		write_group(&mut routed.copy, 2 * key, 2 * key);
+		routed.copy.skip_groups(2 * key + 1..2 * key + 2);
+		routed.switch(&routed.copy);
+	}
+	let live = lite::Range {
+		start: Some(lite::Anchor::live(Some(Duration::ZERO))),
+		..lite::Range::OPEN
+	};
+	let bounds = Bounds::new(&[live], None);
+	let requested_ranges = bounds.ranges.clone();
+	let subscriber = routed
+		.logical
+		.consume()
+		.subscribe_now(track::Subscription::default().with_ranges(requested_ranges.iter().copied()));
+	let (base, mut writer, _) = lite_run(Version::Lite07, SinkSession::new(Log::default()), subscriber);
+	let mut run = TrackRun::new(base.ctx, base.track, bounds, 0, (base.steer_tx, base.steerings));
+	asked(&mut run, &requested_ranges);
+	run.track.record_mut().limit_gaps(0);
+	let waiter = kio::Waiter::noop();
+	for step in 0..300 {
+		match run.poll_step(&mut writer, &waiter) {
+			Poll::Ready(Err(err)) => panic!("step {step}: {err}"),
+			Poll::Ready(Ok(_)) | Poll::Pending => {}
+		}
+		if run.answer.resolved().is_some() {
+			return;
+		}
+	}
+	panic!("live join did not place")
+}
+
 /// A relay learns its upstream's skip below the track's first group on the subscribe stream,
 /// which can land after the group's own stream: a join already placed at that group still
 /// names the skip once it arrives, as a live join from a viewer does.

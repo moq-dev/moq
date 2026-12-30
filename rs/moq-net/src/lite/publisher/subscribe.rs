@@ -1754,6 +1754,15 @@ impl Answer {
 		}
 	}
 
+	/// Whether a latest-only live range still needs its first placement. Historical drops must
+	/// wait until this join is placed, because they are outside the join's live-join contract before then.
+	pub(super) fn has_unplaced_latest(&self) -> bool {
+		match self {
+			Self::Ranges(ranges) => ranges.waiting.values().copied().any(Unstarted::is_unplaced_latest),
+			_ => false,
+		}
+	}
+
 	/// The resolved start, if any.
 	#[cfg(any(test, feature = "_fuzz"))]
 	pub(super) fn resolved(&self) -> Option<u64> {

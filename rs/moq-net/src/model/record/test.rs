@@ -414,8 +414,20 @@ fn moved_ranges_keep_wire_history_and_bound_open_gaps() {
 	assert!(record.delivered.contains(10));
 	assert!(record.told(10));
 	let gaps = record.gaps();
-	record.judge_gaps(gaps, false, None);
+	let settled_empty = Cover::default();
+	record.judge_gaps(gaps, false, Some(&settled_empty));
 	assert!(record.exceeded().is_some(), "open gaps must trip the record bound");
+}
+
+/// An unsettled live window has no range cover yet. Its historical held gaps are not outside a
+/// settled empty range and must not exhaust the wire record before the join is placed.
+#[test]
+fn wire_history_does_not_count_gaps_before_window_placement() {
+	let mut record = Record::default();
+	record.retain_wire_history();
+	record.limit_gaps(0);
+	record.judge_gaps(vec![(1..2, Gap::Held)], false, None);
+	assert!(record.exceeded().is_none(), "unplaced gaps are deferred");
 }
 
 #[test]
