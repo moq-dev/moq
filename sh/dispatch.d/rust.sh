@@ -2,6 +2,12 @@
 # The Rust workspace, and the repository checks over its manifests and sources.
 # Sourced by sh/dispatch.sh, which documents the registrations and runners.
 
+# Standalone manifests can live outside the Rust workspace selection. It takes seconds and runs
+# before every other lane, so a stale lock is the one failure a CHECK_FAIL_FAST run reports: no
+# other lane's `--locked` build can fail on it first and cancel this one, which would keep
+# `quest land` from regenerating the lock (see check_standalone_locks).
+module standalone_locks '((^|/)Cargo\.(toml|lock)|^sh/rs/standalone-locks\.py)$' tools='cargo python3' alone
+
 # sh/rs/select.sh widens to the whole workspace for inputs every crate shares.
 # moq-cli builds the Rust interop clients as examples from outside its
 # crate; sh/rs/select.test.py fails when a target's directory is missing.
@@ -37,8 +43,8 @@ module rs_send_depth "${scope[rs]%)}|flake\.(nix|lock)$)" \
 # scope.py selects the published surfaces, including non-Rust ones. Never
 # memoize this verdict: a new release can move the baseline under the same diff.
 module api_diff '' tools='bun cargo jq python3' compiles=check lane=rust parallel=api_diff strict
-# Standalone manifests can live outside the Rust workspace selection.
-module standalone_locks '((^|/)Cargo\.(toml|lock)|^sh/rs/standalone-locks\.py)$' tools='cargo python3' fix
+# Fixed after rs, whose Hakari and sort passes edit the manifests the locks follow.
+fixes+=(standalone_locks)
 # deny.toml alone can only move its bans and licenses, which `rs lint` checks on
 # every Rust diff, so it checks those rather than running the Rust build.
 module deny '^deny\.toml$' \
@@ -100,7 +106,19 @@ check_api_diff() {
     fi
     CARGO_TARGET_DIR="$PWD/target/api-diff-build" run bash sh/local.sh just api-diff --deny --changed="$CHANGED_BASE"
 }
-check_standalone_locks() { run just rs standalone-locks --check; }
+# The queue runs no `quest test`, so print the line it would for a failed task: `quest land`
+# reads it to regenerate the locks (quest.toml's on_failure_units). Other modules print none,
+# since a named unit whose output lacks its prefix hides a transient failure from the queue's retry.
+check_standalone_locks() {
+    local status=0
+    if cached; then
+        task --only standalone_locks
+        return
+    fi
+    run just rs standalone-locks --check || status=$?
+    ((status == 0)) || ! github || say "quest: standalone_locks failed"
+    return "$status"
+}
 fix_standalone_locks() { run just rs standalone-locks; }
 check_deny() { run just rs bans; }
 check_cargo_patch() { run uv run --no-project --python '>=3.11' python sh/cargo-patch.py; }

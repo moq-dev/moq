@@ -420,6 +420,56 @@ class QueryTests(unittest.TestCase):
         self.assertNotIn("go check", calls)
         self.assertFalse(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
 
+    def queue_run(self, just):
+        """A failing merge-queue run of a root manifest change, with these `just` stubs."""
+        self.stub_ci(just)
+        self.change("Cargo.toml")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+            cwd=self.repo,
+            env=dict(self.env, GITHUB_ACTIONS="true", CHECK_JOBS="6", CHECK_PARALLEL_RUST="1", CHECK_FAIL_FAST="1"),
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        # The lines `quest land` reads failed units from.
+        units = [line for line in result.stdout.splitlines() if line.startswith("quest: ")]
+        return result, units, (self.root / "calls").read_text().splitlines()
+
+    def test_a_stale_standalone_lock_is_the_one_unit_the_queue_reports(self):
+        # Every other lane would fail too, as a `--locked` build does on the same stale lock.
+        result, units, calls = self.queue_run("exit 5\n")
+        self.assertEqual(result.returncode, 5, result.stderr)
+        self.assertEqual(units, ["quest: standalone_locks failed"])
+        self.assertIn("::error::ci: check standalone_locks failed", result.stdout)
+        self.assertEqual(calls, ["rs standalone-locks --check"])
+
+    def test_another_failure_reports_no_unit_to_regenerate(self):
+        result, units, calls = self.queue_run('case "$*" in "rs standalone-locks"*) ;; *) exit 5 ;; esac\n')
+        self.assertEqual(units, [], result.stdout)
+        self.assertEqual(calls[0], "rs standalone-locks --check")
+
+    def test_fix_relocks_after_the_rust_fixes_edit_manifests(self):
+        self.stub_ci()
+        self.change("Cargo.toml")
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "fix", "origin/main"],
+            cwd=self.repo,
+            env=self.env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.root / "calls").read_text().splitlines()
+        rust = next(i for i, call in enumerate(calls) if call.startswith("rs fix-changed "))
+        self.assertLess(rust, calls.index("rs standalone-locks"))
+
+    def test_a_manifest_edit_runs_quest_check(self):
+        with (self.repo / "quest.toml").open("a") as manifest:
+            manifest.write("# edited\n")
+        self.assertIn("pinned quest check", self.run_ci())
+
     def test_a_slow_non_blocking_reader_delays_the_output_instead_of_failing_it(self):
         # The pipe starts full, and stays full while the run starts its lanes and
         # after that while it prints a log larger than the 1 MiB a pipe can grow

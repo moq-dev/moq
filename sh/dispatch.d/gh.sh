@@ -19,7 +19,7 @@ module bench '^bench/' \
     tools='cargo' compiles=check flake=swole
 # Quest documents form one graph, so any change validates the whole tree,
 # as does a bump of the flake-pinned validator.
-module quest '^(quest/|flake\.lock$|sh/quest\.sh$)' \
+module quest '^(quest/|quest\.toml$|flake\.lock$|sh/quest\.sh$)' \
     tools='quest' flake=quest
 module moq_sh '^infra/moq-sh/' \
     tools='dash'

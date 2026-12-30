@@ -46,6 +46,16 @@ paths = [
     "rs/moq-relay/verify/Cargo.lock",
 ]
 command = ["nix", "run", ".#land-generated"]
+# A failed build regenerates only when this is the one unit it reports, as
+# check_standalone_locks in sh/dispatch.d/rust.sh prints it. A conflict always does.
+on_failure_units = ["standalone_locks"]
+
+# The lockfiles outside the root workspace, against their manifests and the crates they path to.
+[tests.standalone_locks]
+tier = "pr"
+paths = ["**/Cargo.toml", "**/Cargo.lock"]
+inputs = ["sh/rs/standalone-locks.py", "rs/justfile", "rust-toolchain.toml", ".cargo/"]
+run = "just rs standalone-locks --check"
 
 # The JS packages' type checks, builds, API reports, and dist checks, cached per package.
 [tests.js-check]

@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # Each dispatch module that runs as quest.toml tasks, and those tasks, by the file registering it.
 # sh/gh/tooling-tests.py runs this test for a changed script it names, so name each in full.
 DOMAINS = {
+    "sh/dispatch.d/rust.sh": {"standalone_locks": ["standalone_locks"]},
     "sh/dispatch.d/js.sh": {
         "js": ["js-check", "js-test", "js-static"],
         "js_static": ["js-static"],
@@ -142,6 +143,10 @@ class QuestTasksTest(unittest.TestCase):
         generated = tomllib.loads((ROOT / "quest.toml").read_text())["land"]["generated"]["paths"]
         locks = [path for path in self.files if path.endswith("/Cargo.lock")]
         self.assertCountEqual(generated, locks)
+
+    def test_only_stale_locks_regenerate_after_a_failed_build(self):
+        generated = tomllib.loads((ROOT / "quest.toml").read_text())["land"]["generated"]
+        self.assertEqual(generated["on_failure_units"], ["standalone_locks"])
 
     def test_every_task_has_a_module(self):
         self.assertEqual(set(self.tests), set(self.tooling) | {task for tasks in MODULES.values() for task in tasks})
