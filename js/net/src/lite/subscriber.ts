@@ -3730,8 +3730,8 @@ export class Subscriber {
 				entry.legacyBounded = bounded;
 				// An update gets no fresh SUBSCRIBE_START, so the floor follows the requested start in
 				// both directions: one that moves back keeps the floor asked, not the stale START.
-				if (span.start !== before.start) {
-					const start = null;
+				if (span.start !== before.start || boundedChanged) {
+					const start = span.start !== before.start ? null : entry.start;
 					hooks.startTrack(entry.track, {
 						start,
 						requested: span.start,
@@ -3746,10 +3746,6 @@ export class Subscriber {
 					// below the START: a reader's join may too, while fills still wait on the re-offer.
 					entry.restated = true;
 					hooks.restateTrack(entry.track);
-				} else if (boundedChanged) {
-					// Preserve the current START and other feed metadata when only the finite
-					// classification changed.
-					hooks.startTrack(entry.track, { bounded });
 				}
 			}
 			// Round-trip the other Subscribe parameters so the publisher doesn't

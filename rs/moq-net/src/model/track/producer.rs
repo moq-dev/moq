@@ -1336,7 +1336,11 @@ impl Producer {
 			let newest = state.data.newest_produced;
 			let upstream = &mut state.data.upstream;
 			upstream.unplaced = unplaced;
-			if fed.is_bounded() && !has_live_join && !upstream.moq_transport {
+			if fed.is_bounded()
+				&& !has_live_join
+				&& !upstream.moq_transport
+				&& matches!(upstream.edge, EdgeSource::FirstGroup { .. })
+			{
 				upstream.bounded_feed_seen = true;
 				upstream.bounded_feed_latest = newest;
 				upstream.bounded_feed_end = fed.bounded_end();

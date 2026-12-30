@@ -1321,6 +1321,7 @@ let reportedKey: (producer: Producer) => bigint | undefined;
 // assigned in its static block.
 let newestProduced: (producer: Producer) => bigint | undefined;
 // Whether another live reader's finite range stops before `key`; assigned in its static block.
+let hasBoundedSink: (producer: Producer, current: TrackState, key: bigint) => boolean;
 // Whether a received pre-lite-07 copy still has a bounded feed; assigned in its static block.
 let boundedFeedSeen: (producer: Producer) => boolean;
 // Whether a received pre-lite-07 copy still needs its bounded feed widened; assigned in its static block.
@@ -3110,7 +3111,10 @@ export class Producer {
 			producer.#settle();
 			// What sat here unfed may be long past at the publisher, whatever this feed brings.
 			producer.#markUnfedLapsed();
-			producer.#wire.served = { ...producer.#wire.served, ...served };
+			producer.#wire.served =
+				Object.keys(served).length === 1 && served.bounded !== undefined
+					? { ...producer.#wire.served, ...served }
+					: served;
 			if (producer.#wire.starts.fillsFromStart === true && served.bounded !== undefined) {
 				if (served.bounded) {
 					producer.#legacyFeed = "bounded";
@@ -3122,8 +3126,13 @@ export class Producer {
 			} else if (served.feed !== undefined && served.feed.length > 0) {
 				const open = served.feed.find((run) => run.end === UNBOUNDED);
 				if (open !== undefined) {
-					producer.#legacyFeed = "open";
-					producer.#boundedLatest = undefined;
+					if (
+						producer.#legacyFeed !== "bounded" ||
+						(producer.#boundedLatest !== undefined && open.start <= producer.#boundedLatest)
+					) {
+						producer.#legacyFeed = "open";
+						producer.#boundedLatest = undefined;
+					}
 				} else {
 					producer.#legacyFeed = "bounded";
 					producer.#boundedLatest = producer.#newestProduced;
@@ -3272,11 +3281,21 @@ export class Producer {
 				: undefined;
 		newestProduced = (producer) => producer.#newestProduced;
 		boundedFeedSeen = (producer) => producer.#legacyFeed === "bounded";
-		legacyBounded = (producer, _current, _key) => {
+		hasBoundedSink = (producer, current, key) =>
+			[...producer.#sinks].some(
+				(sink) =>
+					sink !== current &&
+					sink.closed.peek() === undefined &&
+					(rangesEnd(sink.update.peek()?.ranges ?? []) ?? UNBOUNDED) <= key,
+			);
+		legacyBounded = (producer, current, key) => {
 			if (!receivedCopy(producer) || producer.#wire?.starts.fillsFromStart !== true) return false;
 			if (producer.#legacyFeed === "bounded") return true;
 			if (producer.#legacyFeed === "open") return false;
-			return false;
+			if (!hasBoundedSink(producer, current, key)) return false;
+			producer.#legacyFeed = "bounded";
+			producer.#boundedLatest = producer.#newestProduced;
+			return true;
 		};
 		ietfCopy = (producer) => producer.#state.info.peek()?.ietf !== undefined;
 		ownPublisher = (producer) => !producer.#copy;
@@ -4761,8 +4780,7 @@ export class Producer {
 			this.#newestProduced = max(this.#newestProduced ?? group.start, group.start);
 			if (this.#legacyFeed === "bounded") {
 				if (this.#boundedLatest === undefined) this.#boundedLatest = group.start;
-				else if (!this.#feedsFrom(group.start)) this.#boundedLatest = max(this.#boundedLatest, group.start);
-				else if (this.#state.end.peek() === undefined && group.start > this.#boundedLatest) {
+				else if (this.#feedsFrom(group.start) && group.start > this.#boundedLatest) {
 					this.#legacyFeed = "open";
 					this.#boundedLatest = undefined;
 				}
@@ -7583,9 +7601,7 @@ export class Subscriber {
 	// Whether this reader still waits for a newer group after a retained bounded legacy feed.
 	#awaitsBounded(): boolean {
 		const producer = this.#state.producer;
-		if (!this.#awaitedBounded || producer === undefined || !boundedFeedSeen(producer)) return false;
-		const final = this.#finalKey();
-		return final === undefined || this.#held(final - 1n) === undefined;
+		return this.#awaitedBounded && !this.#complete() && producer !== undefined && boundedFeedSeen(producer);
 	}
 
 	// Resolve this reader's ranges again, as when they are replaced.
@@ -7811,7 +7827,6 @@ export class Subscriber {
 		if (this.#refusal || this.#resume) return this.#refusal;
 		if (this.#awaitedBounded && !this.#awaitsBounded()) this.#findEdge();
 		if (this.#window.settled) {
-			this.#awaitedBounded = false;
 			// The final group an open range parked on may be known by now.
 			this.#ask();
 			return undefined;
@@ -7819,20 +7834,19 @@ export class Subscriber {
 		if ((this.#window.pending || this.#window.reaching) && this.#awaitsBounded()) {
 			return undefined;
 		}
+		if (
+			(this.#window.pending || this.#window.reaching) &&
+			this.#awaitedBounded &&
+			this.#state.end.peek() !== undefined &&
+			!this.#complete()
+		)
+			return undefined;
 		// The live feed had no group when the ranges resolved, so the newest one then was the first.
-		let latest: bigint | undefined;
-		if (this.#window.pending || this.#window.reaching) {
-			const final = this.#awaitedBounded && this.#state.end.peek() !== undefined ? this.#finalKey() : undefined;
-			if (final !== undefined) {
-				const last = final - 1n;
-				if (this.#held(last) === undefined) return undefined;
-				latest = last;
-			} else {
-				latest = this.#edge ?? this.#state.first;
-			}
-		} else {
-			latest = (this.#awaitsAnswer && !this.#session ? this.#answeredLatest() : undefined) ?? this.#latestGroup();
-		}
+		const latest = this.#window.pending
+			? this.#awaitsBounded()
+				? this.#latestGroup()
+				: (this.#edge ?? this.#state.first)
+			: ((this.#awaitsAnswer && !this.#session ? this.#answeredLatest() : undefined) ?? this.#latestGroup());
 		// Settling may add a lookup. Only the lookup can place its start.
 		const reaching = this.#window.reaching;
 		let moved = this.#window.settle(latest, this.#holdings());
