@@ -598,11 +598,11 @@ impl Record {
 		let mut open = 0;
 		for (gap, is) in gaps {
 			let outside = self.wire_history
-				&& !ranges.is_some_and(|ranges| {
-					gap.end > gap.start
+				&& ranges.is_some_and(|ranges| {
+					!(gap.end > gap.start
 						&& ranges
 							.first(gap.start, gap.end - 1)
-							.is_some_and(|run| *run.start() <= gap.start && *run.end() >= gap.end - 1)
+							.is_some_and(|run| *run.start() <= gap.start && *run.end() >= gap.end - 1))
 				});
 			match is {
 				Gap::Open => open += 1,

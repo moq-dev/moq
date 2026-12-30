@@ -373,6 +373,23 @@ fn wire_history_counts_held_gaps_outside_ranges() {
 }
 
 #[test]
+fn wire_history_does_not_charge_given_or_held_gaps_while_unsettled() {
+	let mut record = Record::default();
+	record.retain_wire_history();
+	record.limit_gaps(0);
+	record.judge_gaps(vec![(11..20, Gap::Held), (21..30, Gap::Given)], false, None);
+	assert!(
+		record.exceeded().is_none(),
+		"unsettled ranges must not treat known held/given gaps as outside"
+	);
+	record.judge_gaps(vec![(31..40, Gap::Open)], false, None);
+	assert!(
+		record.exceeded().is_some(),
+		"genuinely open gaps are still bounded while unsettled"
+	);
+}
+
+#[test]
 fn moved_ranges_keep_wire_history_and_bound_open_gaps() {
 	let (_pool, track) = roomy();
 	let mut record = Record::default();
