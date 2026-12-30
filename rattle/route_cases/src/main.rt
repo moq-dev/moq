@@ -7,6 +7,7 @@
 #![total]
 #![never_panics]
 
+mod exclusions;
 mod health;
 mod mesh;
 mod near;
@@ -59,9 +60,32 @@ pub fn health_faults(bytes: &[u8]) -> u64 {
     health::run(bytes, false).0 | health::run(bytes, true).0 | health::share(bytes)
 }
 
+/// Deterministic unit checks for nested, nested-exact, and prefix-scoped hidden exclusions.
+pub fn exclusion_checks() -> u64 {
+    exclusions::checks()
+}
+
+/// What didn't hold of scripted nested/hidden exclusions, relay links, and dynamic scopes: a bit each.
+pub fn exclusion_faults(bytes: &[u8]) -> u64 {
+    exclusions::run(bytes)
+}
+
 /// Only a program has a verdict, and so MIR.
 #[partial]
 fn main() -> u8 {
     let bytes = [6, 13, 3, 1, 2, 0];
-    if route_faults(&bytes) | near_faults(&bytes) | mesh_faults(&bytes) | own_faults(&bytes) | health_faults(&bytes) == 0 && route_cases(&bytes) != health_cases(&bytes) { 0 } else { 1 }
+    if route_faults(&bytes)
+        | near_faults(&bytes)
+        | mesh_faults(&bytes)
+        | own_faults(&bytes)
+        | health_faults(&bytes)
+        | exclusion_checks()
+        | exclusion_faults(&bytes)
+        == 0
+        && route_cases(&bytes) != health_cases(&bytes)
+    {
+        0
+    } else {
+        1
+    }
 }

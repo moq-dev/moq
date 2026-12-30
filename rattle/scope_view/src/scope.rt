@@ -4,9 +4,13 @@
 //! narrowed, widened again within those, and revoked. A revoked scope is forgotten, and its number is never given out again,
 //! so nothing brings it back.
 
+ghost { use Rattle.kixel_net.specs.Prefix as prefix_specs };
+ghost { use Rattle.paths.specs as paths };
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
+use kixel_net::path::{MAX_BYTES, MAX_PARTS, Parts, parts};
 use kixel_net::{Path, Prefix, Prefixes};
 
 /// The most scopes one lies within, itself included: well above the root, mount, session, and selection that a relay
@@ -30,6 +34,12 @@ pub struct Rules {
     pub exact: BTreeSet<Path>,
     /// Prefixes below `root` that it never allows.
     pub excluded: Prefixes,
+    /// Prefixes below `root` beneath which it allows no hidden segment (one starting with `.`).
+    pub hidden_excluded: Prefixes,
+    /// Whole-segment sequences it never allows anywhere in an absolute path.
+    pub nested: Vec<Path>,
+    /// Whole-segment suffixes it never allows at the end of an absolute path.
+    pub nested_exact: Vec<Path>,
     /// Whether it allows paths with a segment below `root` that starts with `.`.
     pub hidden: bool,
 }
@@ -37,7 +47,17 @@ pub struct Rules {
 impl Rules {
     /// Everything below `root` that `prefixes` cover.
     pub fn new(root: Path, prefixes: Prefixes) -> Rules {
-        Rules { at: Path::empty(), root, prefixes, exact: BTreeSet::new(), excluded: Prefixes::new(), hidden: true }
+        Rules {
+            at: Path::empty(),
+            root,
+            prefixes,
+            exact: BTreeSet::new(),
+            excluded: Prefixes::new(),
+            hidden_excluded: Prefixes::new(),
+            nested: Vec::new(),
+            nested_exact: Vec::new(),
+            hidden: true,
+        }
     }
 }
 
@@ -49,6 +69,9 @@ pub struct Layer {
     prefixes: Prefixes,
     exact: BTreeSet<Path>,
     excluded: Prefixes,
+    hidden_excluded: Vec<String>,
+    nested: Vec<Path>,
+    nested_exact: Vec<Path>,
     hidden: bool,
 }
 
@@ -57,12 +80,247 @@ impl Layer {
     pub fn allows(&self, path: &Path) -> bool
         ensures { result ≡ true → specs.AllowedBy self.now path.now }
     {
-        let Some(below) = path.strip_prefix(&self.base) else { return false };
-        if !path.has_prefix(&self.base) || (!self.hidden && below.is_hidden()) {
+        if !path.has_prefix(&self.base) {
+            return false;
+        }
+        if !self.hidden && hides_one(self.base.as_str(), path.as_str()) {
+            return false;
+        }
+        if hides_any(&self.hidden_excluded, path.as_str()) {
+            return false;
+        }
+        if occurs_any(&self.nested, path.as_str()) {
+            return false;
+        }
+        if ends_any(&self.nested_exact, path.as_str()) {
             return false;
         }
         !self.excluded.matches(path.as_str()) && (self.prefixes.matches(path.as_str()) || self.exact.contains(path))
     }
+
+    /// Whether this layer allows every path except possibly `nested_exact` suffixes.
+    fn is_routing(&self) -> bool
+        ensures { result ≡ true → specs.RoutingLayer self.now }
+    {
+        self.base.is_empty()
+            && self.excluded.is_empty()
+            && self.hidden
+            && self.hidden_excluded.is_empty()
+            && self.nested.is_empty()
+            && self.prefixes.matches("")
+    }
+
+    /// Whether this layer allows every path there is.
+    fn is_whole(&self) -> bool
+        ensures { result ≡ true → specs.WholeLayer self.now }
+    {
+        self.is_routing() && self.nested_exact.is_empty()
+    }
+}
+
+/// The next segment that isn't empty.
+fn next_named<'a>(parts: &mut Parts<'a>) -> Option<&'a str>
+    ensures finite { paths.left parts.old.rest < paths.endless → paths.left parts.new.rest < paths.endless }
+    ensures next {
+        paths.names_left parts.old.rest
+        ≡ elim result [ Some part ↦ part.now ∷ paths.names_left parts.new.rest | None ↦ [] ]
+    }
+    ensures shrinks {
+        (part : _) → result ≡ Some part → paths.left parts.new.rest < paths.left parts.old.rest
+    }
+{
+    'parts: while let Some(part) = parts.next() {
+        if !part.is_empty() {
+            return Some(part);
+        }
+    }
+    None
+}
+
+/// Whether `segment` begins with `.`.
+fn starts_with_dot(segment: &str) -> bool
+    ensures { result ≡ specs.is_dot segment.now }
+{
+    match segment.as_bytes().first() {
+        Some(&byte) => byte == b'.',
+        None => false,
+    }
+}
+
+/// Whether any remaining segment starts with `.`.
+fn has_hidden_parts(mut rest: Parts<'_>) -> bool
+    requires finite { paths.left rest.rest < paths.endless }
+    ensures { result ≡ specs.has_hidden (paths.names_left rest.rest) }
+{
+    'rest: while let Some(part) = next_named(&mut rest) {
+        if starts_with_dot(part) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `path` lies beneath `head` and has a hidden segment strictly below `head`.
+fn hides_one(head: &str, path: &str) -> bool
+    ensures { result ≡ specs.hides_one (paths.names head.now) (paths.names path.now) }
+{
+    let mut path = parts(path);
+    let mut head = parts(head);
+    'head: while let Some(want) = next_named(&mut head) {
+        match next_named(&mut path) {
+            Some(got) if got == want => {}
+            _ => return false,
+        }
+    }
+    has_hidden_parts(path)
+}
+
+/// Whether any prefix in `heads` hides `path`.
+fn hides_any(heads: &[String], path: &str) -> bool
+    ensures { result ≡ specs.hides_any heads.now (paths.names path.now) }
+{
+    'heads: for head in heads.iter() {
+        if hides_one(head.as_str(), path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether any prefix in `heads` hides `path`.
+fn hides_prefixes(heads: &Prefixes, path: &str) -> bool {
+    for head in heads.as_slice() {
+        if hides_one(head.as_str(), path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the remaining segments of `path` start with the remaining segments of `prefix`.
+fn starts_with_parts(mut path: Parts<'_>, mut prefix: Parts<'_>) -> bool
+    requires finite_path { paths.left path.rest < paths.endless }
+    requires finite_prefix { paths.left prefix.rest < paths.endless }
+    ensures { result ≡ prefix_specs.starts_with (paths.names_left path.rest) (paths.names_left prefix.rest) }
+{
+    'prefix: while let Some(want) = next_named(&mut prefix) {
+        match next_named(&mut path) {
+            Some(got) if got == want => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether the remaining segments of `a` and `b` are equal.
+fn equals_parts(mut a: Parts<'_>, mut b: Parts<'_>) -> bool
+    requires finite_a { paths.left a.rest < paths.endless }
+    requires finite_b { paths.left b.rest < paths.endless }
+    ensures { result ≡ specs.same_segs (paths.names_left a.rest) (paths.names_left b.rest) }
+{
+    'parts: while let Some(want) = next_named(&mut b) {
+        match next_named(&mut a) {
+            Some(got) if got == want => {}
+            _ => return false,
+        }
+    }
+    next_named(&mut a).is_none()
+}
+
+/// Whether the segments of `name` occur contiguously anywhere in `path`.
+fn occurs_one(name: &Path, path: &str) -> bool
+    ensures { result ≡ specs.occurs_segs (paths.names name.now.text) (paths.names path.now) }
+{
+    let mut tail = parts(path);
+    if starts_with_parts(tail.clone(), parts(name.as_str())) {
+        return true;
+    }
+    'tail: while next_named(&mut tail).is_some() {
+        if starts_with_parts(tail.clone(), parts(name.as_str())) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether any name in `names` occurs contiguously anywhere in `path`.
+fn occurs_any(names: &[Path], path: &str) -> bool
+    ensures { result ≡ specs.occurs_any names.now (paths.names path.now) }
+{
+    'names: for name in names.iter() {
+        if occurs_one(name, path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the last segments of `path` are `name`.
+fn ends_one(name: &Path, path: &str) -> bool
+    ensures { result ≡ specs.ends_segs (paths.names name.now.text) (paths.names path.now) }
+{
+    let mut tail = parts(path);
+    if equals_parts(tail.clone(), parts(name.as_str())) {
+        return true;
+    }
+    'tail: while next_named(&mut tail).is_some() {
+        if equals_parts(tail.clone(), parts(name.as_str())) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `path` ends in any name in `names`.
+fn ends_any(names: &[Path], path: &str) -> bool
+    ensures { result ≡ specs.ends_any names.now (paths.names path.now) }
+{
+    'names: for name in names.iter() {
+        if ends_one(name, path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// How many segments `path` has.
+fn depth_of(path: &str) -> usize {
+    let mut depth: usize = 0;
+    for _ in parts(path) {
+        depth = depth.saturating_add(1);
+    }
+    depth
+}
+
+/// `prefixes`, each placed below `base` as text. One that would exceed the path bounds covers no valid path, so it is
+/// left out. Unlike [`rooted`], this keeps prefixes beneath a `base` containing `*` or escaped slashes.
+fn rooted_texts(prefixes: &Prefixes, base: &Path) -> Vec<String> {
+    let mut all = Vec::new();
+    let base_depth = base.depth();
+    for prefix in prefixes.as_slice() {
+        let rel = prefix.as_str();
+        if base.is_empty() {
+            all.push(rel.to_string());
+            continue;
+        }
+        if rel.is_empty() {
+            all.push(base.as_str().to_string());
+            continue;
+        }
+        if base_depth.saturating_add(depth_of(rel)) > MAX_PARTS {
+            continue;
+        }
+        let len = base.len().saturating_add(1).saturating_add(rel.len());
+        if len > MAX_BYTES {
+            continue;
+        }
+        let mut text = String::with_capacity(len);
+        text.push_str(base.as_str());
+        text.push('/');
+        text.push_str(rel);
+        all.push(text);
+    }
+    all
 }
 
 /// `prefixes`, each below `base`. One that would be too long covers no path, so it is left out.
@@ -142,7 +400,7 @@ impl Scopes {
             → specs.chain_of self.new.live id.field-0 ≡ specs.chain_of self.old.live over.field-0 ++ [ id.field-0 ]
         }
     {
-        let Rules { at, root, prefixes, exact, excluded, hidden } = rules;
+        let Rules { at, root, prefixes, exact, excluded, hidden_excluded, nested, nested_exact, hidden } = rules;
         let mut chain = Vec::new();
         let mut base = root;
         let mut at = at;
@@ -162,7 +420,7 @@ impl Scopes {
                 base = start.clone();
             }
         }
-        if !hidden && skip.is_hidden() {
+        if (!hidden && skip.is_hidden()) || hides_prefixes(&hidden_excluded, skip.as_str()) {
             return None;
         }
         let mut whole = BTreeSet::new();
@@ -175,8 +433,9 @@ impl Scopes {
         }
         let prefixes = rooted(&prefixes.rebase(skip.as_str()), &base);
         let excluded = rooted(&excluded.rebase(skip.as_str()), &base);
+        let hidden_excluded = rooted_texts(&hidden_excluded.rebase(skip.as_str()), &base);
         let mount = Mount { base: base.clone(), at };
-        let layer = Layer { base, prefixes, exact: whole, excluded, hidden };
+        let layer = Layer { base, prefixes, exact: whole, excluded, hidden_excluded, nested, nested_exact, hidden };
         let id = self.next;
         self.next = id.checked_add(1)?;
         chain.push(id);
@@ -240,13 +499,29 @@ impl Scopes {
     }
 
     /// Whether `scope` allows every path there is.
-    pub fn allows_all(&self, scope: ScopeId) -> bool {
+    pub fn allows_all(&self, scope: ScopeId) -> bool
+        ensures { result ≡ true → specs.AllowsAll self.now.live scope.field-0 }
+    {
         let Some(scope) = self.live.get(&scope.0) else { return false };
-        for id in scope.chain.iter() {
+        'chain: for id in scope.chain.iter() {
             let Some(above) = self.live.get(id) else { return false };
-            let layer = &above.layer;
-            let is_whole = layer.base.is_empty() && layer.excluded.is_empty() && layer.hidden;
-            if !is_whole || !layer.prefixes.matches("") {
+            if !above.layer.is_whole() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `scope` permits a routing link: like [`Scopes::allows_all`], except ignoring `nested_exact` suffix
+    /// exclusions (such as `.stats/node/<me>`), which the router still enforces locally via [`Scopes::view`] while
+    /// exchanging routes across the link.
+    pub fn allows_routing(&self, scope: ScopeId) -> bool
+        ensures { result ≡ true → specs.AllowsRouting self.now.live scope.field-0 }
+    {
+        let Some(scope) = self.live.get(&scope.0) else { return false };
+        'chain: for id in scope.chain.iter() {
+            let Some(above) = self.live.get(id) else { return false };
+            if !above.layer.is_routing() {
                 return false;
             }
         }
@@ -325,8 +600,10 @@ pub struct ScopeView {
 
 impl ScopeView {
     /// Whether it allows `path`, as the node names it.
-    pub fn allows(&self, path: &Path) -> bool {
-        for layer in self.layers.iter() {
+    pub fn allows(&self, path: &Path) -> bool
+        ensures { result ≡ true → specs.ViewAllows self.now path.now }
+    {
+        'layers: for layer in self.layers.iter() {
             if !layer.allows(path) {
                 return false;
             }

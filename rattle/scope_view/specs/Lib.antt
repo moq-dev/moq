@@ -3,17 +3,20 @@
 pub mod Allows
 pub mod Maps
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
-from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.core.specs.Traits.Cmp use list_eq, nat_cmp
 from Rattle.kixel_net.specs.Path use text_cmp, within
-from Rattle.kixel_net.specs.Prefix use grants
+from Rattle.kixel_net.specs.Prefix use Segments, beneath, grants, same, starts_with
 from Rattle.kixel_net.types use path-Path as Path
 from Rattle.paths.specs use names
-from Rattle.scope_view.types use permits-Held, permits-Permits, scope-Layer, scope-Scope, scope-Scopes
+from Rattle.scope_view.types use permits-Held, permits-Permits, scope-Layer, scope-Scope, scope-ScopeView, scope-Scopes
 from Rattle.std.specs.Collections.BTree use BTreeMap, Each, entries, has, lookup
 from RattleGenerated.Prelude use None, Option, Some
-from std.Bool use false, true
-from std.List use List, []
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
 from std.Logic use ◌⊎◌
+from std.Option use none, some
 from std.Path use ◌≡◌
 
 abbrev pub live_at : BTreeMap ℕ scope-Scope → ℕ → Option scope-Scope
@@ -37,13 +40,78 @@ Unused scopes id = scopes.next ≤ id
 abbrev pub Gone : scope-Scopes → ℕ → Type 0
 Gone scopes id = (id < scopes.next) × (live_at scopes.live id ≡ None)
 
--- What a layer asks of a path that it allows. It may refuse one all the same, as a hidden one.
+-- ---- Segment matchers
+
+-- Whether a segment starts with `.` (ASCII 46).
+abbrev pub is_dot : List ℕ → Bool
+is_dot [] = false
+is_dot (b ∷ _) = eqb b 46
+
+-- Whether any segment starts with `.`.
+unfoldable pub has_hidden : Segments → Bool
+has_hidden [] = false
+has_hidden (seg ∷ rest) = is_dot seg || has_hidden rest
+
+-- Whether `path` lies beneath `head` and has a hidden segment strictly below `head`.
+unfoldable pub hides_one : Segments → Segments → Bool
+hides_one head path = elim (beneath path head) [ none ↦ false | some below ↦ has_hidden below ]
+
+-- Whether any prefix in `heads` hides `path`.
+unfoldable pub hides_any : List (List ℕ) → Segments → Bool
+hides_any [] _ = false
+hides_any (head ∷ rest) path = hides_one (names head) path || hides_any rest path
+
+-- Whether two segment lists are equal.
+abbrev pub same_segs : Segments → Segments → Bool
+same_segs = list_eq same
+
+-- Whether `needle` occurs as contiguous segments anywhere in `path`.
+unfoldable pub occurs_segs : Segments → Segments → Bool
+occurs_segs needle [] = starts_with [] needle
+occurs_segs needle (seg ∷ rest) = starts_with (seg ∷ rest) needle || occurs_segs needle rest
+
+-- Whether any name in `names` occurs in `path`.
+unfoldable pub occurs_any : List Path → Segments → Bool
+occurs_any [] _ = false
+occurs_any (name ∷ rest) path = occurs_segs (names name.text) path || occurs_any rest path
+
+-- Whether `path` ends with `needle` as contiguous whole segments.
+unfoldable pub ends_segs : Segments → Segments → Bool
+ends_segs needle [] = same_segs [] needle
+ends_segs needle (seg ∷ rest) = same_segs (seg ∷ rest) needle || ends_segs needle rest
+
+-- Whether `path` ends with any name in `names`.
+unfoldable pub ends_any : List Path → Segments → Bool
+ends_any [] _ = false
+ends_any (name ∷ rest) path = ends_segs (names name.text) path || ends_any rest path
+
+-- ---- Layer and scope predicates
+
+-- What a layer asks of a path that it allows.
 abbrev pub AllowedBy : scope-Layer → Path → Type 0
 AllowedBy layer path =
     (within layer.base.text path.text ≡ true)
+    × (layer.hidden ≡ false → hides_one (names layer.base.text) (names path.text) ≡ false)
+    × (hides_any layer.hidden_excluded (names path.text) ≡ false)
+    × (occurs_any layer.nested (names path.text) ≡ false)
+    × (ends_any layer.nested_exact (names path.text) ≡ false)
     × (grants layer.excluded.members (names path.text) ≡ false)
     × ((grants layer.prefixes.members (names path.text) ≡ true)
       ⊎ (has (λ (it : Path). text_cmp path.text it.text) layer.exact ≡ true))
+
+-- A layer that permits a routing link (everything allowed except possibly `nested_exact` suffixes).
+abbrev pub RoutingLayer : scope-Layer → Type 0
+RoutingLayer layer =
+    (eqb (length layer.base.text) 0 ≡ true)
+    × (eqb (length layer.excluded.members) 0 ≡ true)
+    × (layer.hidden ≡ true)
+    × (eqb (length layer.hidden_excluded) 0 ≡ true)
+    × (eqb (length layer.nested) 0 ≡ true)
+    × (grants layer.prefixes.members (names []) ≡ true)
+
+-- A layer that allows every path there is.
+abbrev pub WholeLayer : scope-Layer → Type 0
+WholeLayer layer = RoutingLayer layer × (eqb (length layer.nested_exact) 0 ≡ true)
 
 -- Its number is a scope's that wasn't revoked, whose layer allows the path.
 abbrev pub Stands : BTreeMap ℕ scope-Scope → Path → ℕ → Type 0
@@ -53,6 +121,23 @@ Stands live path id = elim (live_at live id) [ None ↦ ⊥ | Some scope ↦ All
 abbrev pub Allows : BTreeMap ℕ scope-Scope → ℕ → Path → Type 0
 Allows live id path =
     elim (live_at live id) [ None ↦ ⊥ | Some scope ↦ Each (Stands live path) scope.chain ]
+
+abbrev pub WholeStands : BTreeMap ℕ scope-Scope → ℕ → Type 0
+WholeStands live id = elim (live_at live id) [ None ↦ ⊥ | Some scope ↦ WholeLayer scope.layer ]
+
+abbrev pub AllowsAll : BTreeMap ℕ scope-Scope → ℕ → Type 0
+AllowsAll live id =
+    elim (live_at live id) [ None ↦ ⊥ | Some scope ↦ Each (WholeStands live) scope.chain ]
+
+abbrev pub RoutingStands : BTreeMap ℕ scope-Scope → ℕ → Type 0
+RoutingStands live id = elim (live_at live id) [ None ↦ ⊥ | Some scope ↦ RoutingLayer scope.layer ]
+
+abbrev pub AllowsRouting : BTreeMap ℕ scope-Scope → ℕ → Type 0
+AllowsRouting live id =
+    elim (live_at live id) [ None ↦ ⊥ | Some scope ↦ Each (RoutingStands live) scope.chain ]
+
+abbrev pub ViewAllows : scope-ScopeView → Path → Type 0
+ViewAllows view path = Each (λ (layer : scope-Layer). AllowedBy layer path) view.layers
 
 abbrev pub Active : permits-Permits → ℕ → Type 0
 Active permits id =

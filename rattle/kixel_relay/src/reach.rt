@@ -16,6 +16,7 @@ use kixel_route::offer::order;
 use kixel_route::{Best, Broadcast, Change, Claim, Error, Key, Metric, Msg, Next, NodeName, Offer, Order, Queued, Reach};
 use scope_view::ScopeView;
 
+use crate::peer::{GoneLimit, Source};
 use crate::router::Router;
 
 /// Whether one next hop, or the best of several, takes a request: the better first.
@@ -95,7 +96,7 @@ impl Router {
 
     /// Whether whoever gives a claim serves all that is below it too, as far as this node knows.
     pub(crate) fn serves_alike(&self) -> bool {
-        self.limits.is_empty() && self.partial.is_empty() && self.refused.is_empty()
+        self.limits.is_empty() && self.partial.is_empty() && self.refused.is_empty() && self.limited_gone.is_empty()
     }
 
     /// Whether `peer`, which gave `claim`, may serve the part of it at `path`.
@@ -112,6 +113,94 @@ impl Router {
             Some(limit) => limit.allows(path),
             None => true,
         }
+    }
+
+    /// Whether some giver or route to `origin` may serve `path` under `broadcast`.
+    pub(crate) fn serves_origin(&self, origin: NodeName, broadcast: &Broadcast, path: &Path) -> bool {
+        if self.limits.is_empty() && self.partial.is_empty() {
+            return true;
+        }
+        if self.is_self(origin) {
+            if let Some(givers) = self.givers.get(broadcast) {
+                for (peer, given) in givers {
+                    if given.marked == origin.marked && self.serves(*peer, broadcast, path) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if let Some(offers) = self.routes.heard().get(&origin) {
+            for via in offers.keys() {
+                if self.serves(*via, broadcast, path) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether some lost claimant of `claim` waiting out its debounce was allowed to serve `path`.
+    pub(crate) fn gone_serves(&self, claim: &Broadcast, path: &Path) -> bool {
+        if !self.limited_gone.contains(claim) {
+            return true;
+        }
+        let Some(claims) = self.gone.get(&claim.0) else { return true };
+        let Some(gone) = claims.get(&claim.1) else { return true };
+        for item in gone {
+            if item.allows(path) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The scope limits on the peers that served `origin`'s `broadcast`, or empty if any peer was unrestricted.
+    pub(crate) fn limits_of(
+        &self,
+        origin: NodeName,
+        broadcast: &Broadcast,
+        last_via: Option<Key>,
+        source: Option<Source>,
+    ) -> Vec<GoneLimit> {
+        if self.limits.is_empty() && self.partial.is_empty() && self.retracted.is_empty() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        if self.is_self(origin) {
+            let Some(source) = source else { return found };
+            let peer = match self.limits.get(&source.peer) {
+                Some(limit) => Some(limit.clone()),
+                None => None,
+            };
+            let key = (source.peer, broadcast.clone());
+            let claim = match self.partial.get(&key) {
+                Some(limit) => Some(limit.clone()),
+                None => match self.retracted.get(&key) {
+                    Some(limit) => Some(limit.clone()),
+                    None => None,
+                },
+            };
+            if peer.is_some() || claim.is_some() {
+                found.push(GoneLimit { peer, claim });
+            }
+            return found;
+        }
+        if let Some(via) = last_via {
+            if let Some(limit) = self.limits.get(&via) {
+                found.push(GoneLimit { peer: Some(limit.clone()), claim: None });
+            }
+            return found;
+        }
+        if let Some(offers) = self.routes.heard().get(&origin) {
+            for via in offers.keys() {
+                match self.limits.get(via) {
+                    Some(limit) => found.push(GoneLimit { peer: Some(limit.clone()), claim: None }),
+                    None => return Vec::new(),
+                }
+            }
+        }
+        found
     }
 
     /// Whether a request at `path` from `asker` that follows `origin`'s `claim` may take `next`, and how good a way that is.
@@ -142,7 +231,7 @@ impl Router {
 
     /// [`Router::lead`] by `route`, one usable to `origin`.
     pub(crate) fn lead_by(&self, origin: NodeName, route: &Best, claim: &Broadcast, path: &Path, asker: Option<Key>) -> Lead {
-        if self.is_behind(asker, route.via) {
+        if self.is_behind(asker, route.via) || !self.serves(route.via, claim, path) {
             return Lead::Barred;
         }
         if let Some(asker) = asker {
@@ -337,12 +426,15 @@ impl Router {
         for (filing, at) in self.covering_tier(broadcast) {
             let claim = (filing, identity.clone());
             let claims = self.claims_of(&claim);
-            if claims.is_empty() {
+            if claims.is_empty() && self.gone_serves(&claim, path) {
                 // Lost, and shown until its debounce ends.
                 none = Standing::Shut;
             }
             for (origin, held) in claims {
-                if !self.follows(asker, origin, &claim) || precedence(held.item) != at {
+                if !self.follows(asker, origin, &claim)
+                    || precedence(held.item) != at
+                    || !self.serves_origin(origin, &claim, path)
+                {
                     continue;
                 }
                 let mut route: Option<&Offer> = None;
@@ -397,7 +489,17 @@ impl Router {
     /// `peer` may serve only what `limit` allows of what it gives, or all of it without one.
     pub fn limit(&mut self, peer: Key, limit: Option<ScopeView>) {
         let Some(state) = self.peers.get(&peer) else { return };
-        for broadcast in state.broadcasts() {
+        let mut dirty = state.broadcasts();
+        if state.routing().is_some() {
+            for origin in state.offers.iter() {
+                if let Some(known) = self.known.get(origin) {
+                    for broadcast in known.items.keys() {
+                        dirty.push(broadcast.clone());
+                    }
+                }
+            }
+        }
+        for broadcast in dirty {
             self.dirty.insert(broadcast);
         }
         match limit {
@@ -629,6 +731,13 @@ impl Router {
         if let Some(offers) = self.routes.heard().get(&origin) {
             for heard in offers.values() {
                 for broadcast in heard.reach.keys() {
+                    found.push(broadcast.clone());
+                }
+            }
+        }
+        if !self.limits.is_empty() {
+            if let Some(known) = self.known.get(&origin) {
+                for broadcast in known.items.keys() {
                     found.push(broadcast.clone());
                 }
             }

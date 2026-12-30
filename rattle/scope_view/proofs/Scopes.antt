@@ -5,15 +5,16 @@ mod Scopes ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
-from Rattle.core.specs.Traits.Cmp use Equal, nat_cmp
+from Rattle.core.specs.Traits.Clone use AreClones, Equal
+from Rattle.core.specs.Traits.Cmp use Equal as CmpEqual, nat_cmp
 use Rattle.scope_view.crate.needs as needs
 from Rattle.scope_view.specs use chain_of
 from Rattle.scope_view.specs.Maps use Below, below-kept, below-more, below-put, found-put, out-kept, out-put
 from Rattle.scope_view.types use scope-Scope as Scope
-from Rattle.std.specs.Collections.BTree use Alters, BTreeMap, Lends, entries, lookup, seen
+from Rattle.std.specs.Collections.BTree use Alters, BTreeMap, IsEntryClone, Lends, entries, lookup, seen
 from RattleGenerated.Prelude use None, Option, Some, inl, inr, ◌≢◌
 from RattleOwnership.References use MutValue
-from std.List use [], ◌++◌, ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 mod _ (old new : BTreeMap ℕ Scope) (at : ℕ) (value : Option Scope) (is : Alters nat_cmp old new (nat_cmp at) None value) where
@@ -34,6 +35,22 @@ mod _ (old new : BTreeMap ℕ Scope) (at : ℕ) where
       → lookup (nat_cmp key) (entries old) ≡ None → lookup (nat_cmp key) (entries new) ≡ None
   lent-out None lends key out = ap (lookup (nat_cmp key)) lends.1 ∙ out
   lent-out (Some value) lends key out = kept-out old new at (Some value.new) lends.1 key out
+
+below-cloned : {V : Type 0} {R : V → V → Type 0} {next : ℕ} (old new : List (ℕ × V))
+    → AreClones (IsEntryClone Equal R) old new → Below next old → Below next new
+below-cloned [] [] _ _ = tt
+below-cloned (a ∷ old) (b ∷ new) ((key_eq, _), rest) (lt, each) =
+    (subst⁻¹ (λ k. k < _) key_eq lt, below-cloned old new rest each)
+below-cloned [] (_ ∷ _) bad _ = absurd bad
+below-cloned (_ ∷ _) [] bad _ = absurd bad
+
+pub scope-Scopes-impl-Clone-clone-invariant_of-result {𝓁} : needs.scope-Scopes-impl-Clone-clone-invariant_of-result-goal {𝓁}
+scope-Scopes-impl-Clone-clone-invariant_of-result known =
+    record {
+      numbered = subst⁻¹ (λ next. Below next (entries known.clone-2.result)) known.clone.ensures.value
+        (below-cloned (entries known.args.self.now.live) (entries known.clone-2.result)
+          known.clone-2.ensures.value.0 known.ranges.self-invariant.numbered);
+    }
 
 pub scope-impl-Scopes-set-invariant_of-self-2 {𝓁} : needs.scope-impl-Scopes-set-invariant_of-self-2-goal {𝓁}
 scope-impl-Scopes-set-invariant_of-self-2 known = record {
@@ -80,7 +97,7 @@ pub scope-impl-Scopes-derive-returns-2-clause-gone {𝓁} : needs.scope-impl-Sco
 scope-impl-Scopes-derive-returns-2-clause-gone known id was =
     let next : known.in_ok-next.field-0 ≡ known.args.self.old.next + 1 =
       grind (known.checked_add-next.ensures.value, known.in_ok-next.is) in
-    let other : nat_cmp id known.args.self.old.next ≢ Equal = λ is. grind only (is, was.0) in
+    let other : nat_cmp id known.args.self.old.next ≢ CmpEqual = λ is. grind only (is, was.0) in
     subst⁻¹ (λ (it : _). (id < it.next) × (lookup (nat_cmp id) (entries it.live) ≡ None)) known.end-self
       (grind only (next, was.0),
        ap (lookup (nat_cmp id)) known.insert-3.ensures.value.1.1

@@ -76,3 +76,8 @@ fn mesh_holds() {
 fn own_holds() {
 	hold("own_faults", 20000, 40, 2, route_cases::own_faults);
 }
+
+#[test]
+fn exclusions_hold() {
+	hold("exclusion_faults", 5000, 32, 2, route_cases::exclusion_faults);
+}

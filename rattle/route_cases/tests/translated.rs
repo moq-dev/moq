@@ -26,3 +26,13 @@ fn near_faults() {
 fn own_faults() {
 	cases::agree("own_faults", route_cases::own_faults);
 }
+
+#[test]
+fn exclusion_checks() {
+	assert_eq!(route_cases::exclusion_checks(), 0);
+}
+
+#[test]
+fn exclusion_faults() {
+	cases::agree("exclusion_faults", route_cases::exclusion_faults);
+}

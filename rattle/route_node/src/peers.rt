@@ -168,7 +168,7 @@ impl RouteNode {
     pub fn connect(&mut self, mut port: Port, grants: Grants) -> Result<PeerId, Error> {
         let routing = port.routing();
         let scopes = self.permits.scopes();
-        if routing.is_some() && !(scopes.allows_all(grants.publish) && scopes.allows_all(grants.subscribe)) {
+        if routing.is_some() && !(scopes.allows_routing(grants.publish) && scopes.allows_all(grants.subscribe)) {
             return Err(Error::Role);
         }
         let Some(publishes) = scopes.mount(grants.publish) else { return Err(Error::Role) };
@@ -401,7 +401,7 @@ impl RouteNode {
         let Grants { publish, subscribe } = peer.grants;
         self.waits.wake_asker(id);
         if peer.routing.is_some() {
-            if !(scopes.allows_all(publish) && scopes.allows_all(subscribe)) {
+            if !(scopes.allows_routing(publish) && scopes.allows_all(subscribe)) {
                 self.events.push_back(Event::Close(PeerId(id)));
                 self.disconnect(PeerId(id));
             }

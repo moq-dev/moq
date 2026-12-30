@@ -229,7 +229,7 @@ impl Router {
             }
         }
         for (broadcast, claim) in lost {
-            self.drop_claim(broadcast, origin, claim, None);
+            self.drop_claim(broadcast, origin, claim, None, None);
         }
         for broadcast in claimed {
             self.claim(&broadcast, origin);
@@ -332,12 +332,14 @@ impl Router {
         claimant: NodeName,
         claim: Claim,
         source: Option<Source>,
+        last_via: Option<Key>,
     ) {
         // It keeps the mark of the route it came on, which no neighbour it is shown to knows of.
         let routed = !self.is_self(claimant) && self.marks.contains(&claimant);
         let marked = claim.marked || routed;
+        let limits = self.limits_of(claimant, &broadcast, last_via, source);
         // A claimant that lost it twice before anyone was shown so lost the latest.
-        let gone = Gone { claimant, claim: claim.stranded(marked), source };
+        let gone = Gone { claimant, claim: claim.stranded(marked), source, limits };
         self.dropped.entry(broadcast).or_default().insert(claimant, gone);
     }
 
@@ -525,9 +527,12 @@ impl Router {
     }
 
     pub(crate) fn ungive(&mut self, broadcast: &Broadcast, peer: Key) {
-        if !self.partial.is_empty() && self.partial.remove(&(peer, broadcast.clone())).is_some() {
-            // What lies below that it didn't serve may be another's now.
-            self.has_relented = true;
+        if !self.partial.is_empty() {
+            if let Some(limit) = self.partial.remove(&(peer, broadcast.clone())) {
+                // What lies below that it didn't serve may be another's now.
+                self.has_relented = true;
+                self.retracted.insert((peer, broadcast.clone()), limit);
+            }
         }
         let mut is_last = false;
         if let Some(givers) = self.givers.get_mut(broadcast) {
@@ -737,7 +742,7 @@ impl Router {
                     }
                     if let Some(was) = was {
                         let source = self.sources.remove(&change.0);
-                        self.drop_claim(change.0.clone(), id, was, source);
+                        self.drop_claim(change.0.clone(), id, was, source, None);
                     }
                 }
             }

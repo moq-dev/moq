@@ -363,3 +363,28 @@ fn a_stalled_track_moves() {
 		faults: route_cases::health_faults,
 	});
 }
+
+/// Nested exclusions, relay-link `exclude_nested_exact`, prefix-scoped `exclude_hidden`, and dynamic scope
+/// narrowing/revocation hold across every short history.
+#[test]
+fn exclusions_and_relay_links_hold() {
+	let steps = &[
+		Step("B publishes `room/.stats/node/a`", &[0, 1]),
+		Step("B publishes covering `room`", &[0, 0]),
+		Step("B publishes `room/.stats/node/b`", &[0, 2]),
+		Step("B ends `room/.stats/node/a`", &[1, 1]),
+		Step("A publishes `room/.stats/node/a` under whole", &[2, 7]),
+		Step("A publishes covering `robot/d` under root", &[2, 16]),
+		Step("mint permit for `robot/d/cam` under leaf", &[4, 20]),
+		Step("mint permit for `other/.socket` under leaf", &[4, 23]),
+		Step("narrow mid to `robot/d`", &[5, 9]),
+		Step("widen mid to all", &[5, 1]),
+		Step("narrow relay parent to `room`", &[5, 7]),
+		Step("revoke mid", &[6, 1]),
+	];
+	check(Model {
+		setup: &[],
+		steps,
+		faults: route_cases::exclusion_faults,
+	});
+}

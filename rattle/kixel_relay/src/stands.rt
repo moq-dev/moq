@@ -268,9 +268,11 @@ impl Router {
         }
         let is_known = was.is_some();
         if let Some(Some(was)) = was {
-            // Told nowhere, as where every prefix below lies nearer another filing: what has yet to be told of it is told as
-            // it stands now.
-            return Arc::strong_count(&was) > 1;
+            // Told nowhere: either every prefix below lies nearer another filing, or a peer limit hid this filing there.
+            // Fall through when the filing changed or went so a covering filing above can take over.
+            if Arc::strong_count(&was) > 1 {
+                return true;
+            }
         }
         if is_claim {
             return true;
@@ -379,8 +381,8 @@ impl Router {
             own.push(path.clone());
             let tier = self.tier(path, identity, own);
             let mut claim = self.stand(peer, path, identity, &tier)?.claim;
-            // A request there may follow a newer run of a broader claim instead.
-            if claim.item.above > 0 {
+            // A request there may follow a newer run of a broader claim instead, or a limited giver may not serve it.
+            if claim.item.above > 0 || !self.serves_alike() {
                 claim.unavailable = self.is_shut(peer, path, identity)? || claim.unavailable;
             }
             return Some(Told::Filed(claim));
@@ -410,8 +412,8 @@ impl Router {
         };
         let stand = stand?;
         let by = below_by(path, &stand.from);
-        // The claim may be served at the filing, and not all that is below it.
-        let is_alike = nearest == *path || self.serves_alike();
+        // The claim may be served at the filing, and not all that is below it (or barred at the filing by a peer limit).
+        let is_alike = self.serves_alike();
         let shut = if is_alike { false } else { self.is_shut(peer, path, identity)? };
         Some(Told::Presented { stand, by, shut })
     }
@@ -450,12 +452,12 @@ impl Router {
         let state = self.peers.get(&peer)?;
         // It resolves among the claims `peer` may be told, so a better-ranked copy from elsewhere, or one that crossed a
         // marked link toward an upstream, hides nothing.
-        if let Some(closest) = self.resolve(identity, tier, Some(peer), None) {
+        if let Some(closest) = self.resolve(identity, tier, Some(peer), None, path) {
             if self.is_from(peer, self.source_of(closest.key.3, closest.from, identity)) {
                 return None;
             }
         }
-        let (origin, from, source, claim) = match self.resolve(identity, tier, Some(peer), Some(path)) {
+        let (origin, from, source, claim) = match self.resolve(identity, tier, Some(peer), Some(path), path) {
             Some(taken) => {
                 let origin = taken.key.3;
                 let mut claim = taken.claim.clone();

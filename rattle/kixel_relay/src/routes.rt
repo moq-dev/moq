@@ -35,7 +35,7 @@ impl Router {
                     return Err(Error::Unrouted);
                 }
                 self.unhear(origin, from);
-                self.unheard(origin);
+                self.unheard(origin, from);
             }
         }
         self.forget();
@@ -130,7 +130,7 @@ impl Router {
     /// No neighbour offers `origin` any more: its claims go, and so does every route this node sent to it, at once. A
     /// copy of its claims learned later may be older than the one this node passed on, so it travels only on a route that
     /// starts afresh.
-    pub(crate) fn unheard(&mut self, origin: NodeName) {
+    pub(crate) fn unheard(&mut self, origin: NodeName, via: Key) {
         if !self.routes.forget(origin) {
             return;
         }
@@ -140,7 +140,7 @@ impl Router {
                 self.copies.release(&broadcast, &claim, Holder::Origin(origin));
                 self.unhold(&broadcast, Holder::Origin(origin), None);
                 self.dirty.insert(broadcast.clone());
-                self.drop_claim(broadcast, origin, claim, None);
+                self.drop_claim(broadcast, origin, claim, None, Some(via));
             }
         }
         // Its claims kept their mark as they went; nothing else reads it.

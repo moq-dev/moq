@@ -131,10 +131,14 @@ pub struct Router {
     pub(crate) since: BTreeMap<Broadcast, Instant>,
     /// What each waiting claim showed, in the order neighbours are told it.
     pub(crate) gone: BTreeMap<Path, BTreeMap<Identity, Vec<Gone>>>,
+    /// Waiting claims whose lost claimants were all scope-limited.
+    pub(crate) limited_gone: BTreeSet<Broadcast>,
     /// The claims lost in this input, with their claimants, until `refresh` keeps what a waiting claim showed.
     pub(crate) dropped: BTreeMap<Broadcast, BTreeMap<NodeName, Gone>>,
+    /// Per-claim limits removed by `ungive` in this input, kept until `refresh` so lost claims retain them.
+    pub(crate) retracted: BTreeMap<(Key, Broadcast), ScopeView>,
     pub(crate) deadlines: BTreeSet<(Instant, Broadcast)>,
-    /// What an endpoint or scoped neighbour may serve of what it gives, where that isn't all of it.
+    /// What a neighbour may serve of what it gives, where that isn't all of it.
     pub(crate) limits: BTreeMap<Key, ScopeView>,
     /// The same for single claims.
     pub(crate) partial: BTreeMap<(Key, Broadcast), ScopeView>,
@@ -209,7 +213,9 @@ impl Router {
             waiting: BTreeMap::new(),
             since: BTreeMap::new(),
             gone: BTreeMap::new(),
+            limited_gone: BTreeSet::new(),
             dropped: BTreeMap::new(),
+            retracted: BTreeMap::new(),
             deadlines: BTreeSet::new(),
             limits: BTreeMap::new(),
             partial: BTreeMap::new(),

@@ -114,6 +114,7 @@ impl Router {
             self.ended.remove(broadcast);
         }
         self.dropped.clear();
+        self.retracted.clear();
         if let Some(log) = &mut self.log {
             for broadcast in dirty {
                 log.broadcasts.insert(broadcast);
@@ -138,7 +139,7 @@ impl Router {
             }
         }
         if let Some((_, unreachable)) = first {
-            let closest: Option<Attr> = match self.closest_of(broadcast, None, None, Some(&broadcast.0)) {
+            let closest: Option<Attr> = match self.closest_of(broadcast, None, None, Some(&broadcast.0), &broadcast.0) {
                 Some((_, claim)) => Some(claim.item),
                 None => None,
             };
@@ -210,6 +211,17 @@ impl Router {
             Some(first) => first.claim.item,
             None => return item,
         };
+        let mut all_limited = !kept.is_empty();
+        for gone in kept.iter() {
+            if gone.limits.is_empty() {
+                all_limited = false;
+            }
+        }
+        if all_limited {
+            self.limited_gone.insert(broadcast.clone());
+        } else {
+            self.limited_gone.remove(broadcast);
+        }
         self.gone.entry(broadcast.0.clone()).or_default().insert(broadcast.1.clone(), kept);
         shown
     }
@@ -222,6 +234,7 @@ impl Router {
     }
 
     fn ungone(&mut self, broadcast: &Broadcast) {
+        self.limited_gone.remove(broadcast);
         let Some(gone) = self.gone.get_mut(&broadcast.0) else { return };
         gone.remove(&broadcast.1);
         if gone.is_empty() {

@@ -4,8 +4,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.route_cases.crate.given use
-    health-release_tracks-given, mesh-close_all-given, world-cancel_all-given, world-close_all-given, world-end_all-given, world-release_all-given
+    exclusions-end_all-given, health-release_tracks-given, mesh-close_all-given, world-cancel_all-given, world-close_all-given, world-end_all-given, world-release_all-given
 from native.List use length
+
+abbrev pub exclusions-end_all {𝓁} : exclusions-end_all-given {𝓁, _}
+exclusions-end_all = record { permits = λ _. Unit {0}; permits-measure = λ now. length now.permits; }
 
 abbrev pub world-close_all {𝓁} : world-close_all-given {𝓁, _}
 world-close_all = record { relays = λ _. Unit {0}; relays-measure = λ now. length now.relays; }

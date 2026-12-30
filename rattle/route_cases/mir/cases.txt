@@ -70,3 +70,7 @@ own_faults 0002 0 miri
 own_faults 00070180 0 miri
 own_faults 000000800400 0 miri
 own_faults 0681000007000500040005020400 0
+exclusion_faults  0 miri
+exclusion_faults 00010000 0 miri
+exclusion_faults 0414041705090501 0 miri
+exclusion_faults 00010002020705070601 0

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use kixel_net::{Identity, Path};
 use kixel_route::{Broadcast, Claim, Edit, Id, Key, NodeName, Offer, Port, Rank, Reach, Rev};
+use scope_view::ScopeView;
 
 use crate::backlog::Backlog;
 use crate::stands::Told;
@@ -50,14 +51,55 @@ pub struct Peer {
     pub owed: BTreeMap<Broadcast, Claim>,
 }
 
+/// The scope limits that restricted one peer from serving parts of a lost claim.
+#[derive(Clone, Drop)]
+pub struct GoneLimit {
+    pub peer: Option<ScopeView>,
+    pub claim: Option<ScopeView>,
+}
+
+impl GoneLimit {
+    /// Whether the peer was allowed to serve `path`.
+    pub fn allows(&self, path: &Path) -> bool {
+        if let Some(peer) = &self.peer {
+            if !peer.allows(path) {
+                return false;
+            }
+        }
+        if let Some(claim) = &self.claim {
+            if !claim.allows(path) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// The claim a lost broadcast showed, kept while it waits out the debounce so a neighbour that asks meanwhile is told it
 /// as one that asked before is.
-#[derive(Clone, Drop, PartialEq, Eq)]
+#[derive(Clone, Drop)]
 pub struct Gone {
     pub claimant: NodeName,
     pub claim: Claim,
     /// The neighbour that gave this node's own claim, which is never told it back.
     pub source: Option<Source>,
+    /// What the peers that served this claim were allowed to serve, if every one was limited.
+    pub limits: Vec<GoneLimit>,
+}
+
+impl Gone {
+    /// Whether some peer that served this claim before it was lost was allowed to serve `path`.
+    pub fn allows(&self, path: &Path) -> bool {
+        if self.limits.is_empty() {
+            return true;
+        }
+        for limit in self.limits.iter() {
+            if limit.allows(path) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// The neighbour behind one of this node's own claims.

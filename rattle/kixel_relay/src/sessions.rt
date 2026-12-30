@@ -272,7 +272,7 @@ impl Router {
         }
         self.forget();
         for origin in offers {
-            self.unheard(origin);
+            self.unheard(origin, peer);
         }
         self.reselect_all(touched);
     }
