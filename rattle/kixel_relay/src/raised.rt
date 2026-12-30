@@ -181,7 +181,7 @@ impl Router {
 
     /// The filings below `broadcast`'s path that it may outrank or be outranked by there, for a request that would then go
     /// elsewhere: those of a claim that stands for one at or above that path.
-    pub(crate) fn presented_below(&mut self, broadcast: &Broadcast) -> Vec<Broadcast> {
+    pub(crate) fn filings_below(&self, broadcast: &Broadcast) -> Vec<Broadcast> {
         let mut below = Vec::new();
         if self.raised.is_empty() {
             return below;
@@ -193,6 +193,13 @@ impl Router {
                 below.push((at, identity.clone()));
             }
         }
+        below
+    }
+
+    /// [`Router::filings_below`], once the reader shows what changed, which brings `raised` in line for each of them. Any
+    /// earlier, a filing would no longer be found when its turn comes.
+    pub(crate) fn presented_below(&mut self, broadcast: &Broadcast) -> Vec<Broadcast> {
+        let below = self.filings_below(broadcast);
         for broadcast in below.iter() {
             self.raise(broadcast);
         }

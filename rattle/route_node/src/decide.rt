@@ -180,6 +180,16 @@ impl RouteNode {
         }
     }
 
+    /// What `peer` is to be told of the way that a request of its own for `broadcast` has from here, if it holds an available
+    /// claim of that.
+    pub fn reach(&mut self, peer: PeerId, broadcast: &Broadcast) -> Reach {
+        match self.node.standing(Some(peer.0), broadcast) {
+            Standing::Open { reach, .. } => reach,
+            Standing::Soon => Reach::Open,
+            Standing::Shut | Standing::Barred => Reach::Shut,
+        }
+    }
+
     /// The router sends a request for `broadcast` to `next`, along the claim of `origin` filed at the path beside it: do so,
     /// or by the best other way while that one is avoided.
     fn detour(

@@ -9,7 +9,7 @@ Non-goals: proving Rust or Rattle MIR code in TLA+ (MIR proofs live in [route-no
 ## Plan
 
 Decided 2026-12-29 (maintainer, `/quest-plan` 24h PR audit):
-- ✅ Keep `#14893`'s `CLAIM_REACH` protocol, fix its immediate Nightly bug in [fix-kixel-reach-anycast-and-miri.md](/quest/0/fix-kixel-reach-anycast-and-miri.md), and add a dedicated CI-wired TLA+ model check here so the 3-state `OPEN`/`DETOUR`/`SHUT` state machine has exhaustive small-mesh formal verification matching `rs/kixel-net/verify/warm/WarmSettle.tla` (rejected: reverting `#14893`; skipping TLA+ verification).
+- ✅ Keep `#14893`'s `CLAIM_REACH` protocol, fix its immediate Nightly bug in [#14973](https://github.com/moq-dev/moq/pull/14973), and add a dedicated CI-wired TLA+ model check here so the 3-state `OPEN`/`DETOUR`/`SHUT` state machine has exhaustive small-mesh formal verification matching `rs/kixel-net/verify/warm/WarmSettle.tla` (rejected: reverting `#14893`; skipping TLA+ verification).
 
 ### Why this matters
 
@@ -35,6 +35,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix kixel-net CLAIM_REACH Open/Detour mismatch and route_cases Miri mark](/quest/0/fix-kixel-reach-anycast-and-miri.md) - immediate Nightly bug fix for `#14893`
+- [#14973](https://github.com/moq-dev/moq/pull/14973) - immediate Nightly bug fix for `#14893`
 - [Prove route_node advertise == forward and waiter-wakeup completeness in Rattle MIR](/quest/0.24/route-node-proofs.md) - `0.24` cross-crate MIR proofs
 - [#14893](https://github.com/moq-dev/moq/pull/14893) - PR that introduced `CLAIM_REACH`

@@ -27,6 +27,9 @@ const MISTOLD: u64 = 16;
 /// request of it has a way and no timer runs.
 const UNTOLD: u64 = 32;
 
+/// What a neighbour was last told of the way to a claim that it holds isn't how it stands.
+const MISLED: u64 = 64;
+
 /// The node that all of this is about. Its neighbours are 2 to 4, and the nodes behind them 5 and 6.
 const ME: u64 = 1;
 /// How many bytes a step takes.
@@ -510,6 +513,16 @@ impl Near {
             }
             if !side.reach {
                 continue;
+            }
+            for held in side.held.values() {
+                if held.is_ended {
+                    continue;
+                }
+                for (broadcast, (is_unavailable, reach)) in held.claims.iter() {
+                    if !*is_unavailable && self.node.reach(side.peer, broadcast) != *reach {
+                        faults |= MISLED;
+                    }
+                }
             }
             for (name, about) in self.names.iter().zip(0..4) {
                 let broadcast: Broadcast = (path(about), self.identity.clone());

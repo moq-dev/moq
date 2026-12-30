@@ -65,6 +65,10 @@ impl Router {
         let was = self.routes.learn(origin, from, &changes, floor)?;
         for change in changes.iter() {
             self.unsure.insert(change.0.clone());
+            // So may a request at a filing below that follows it instead, even if this node's view of `origin` stays as it is.
+            for below in self.filings_below(&change.0) {
+                self.unsure.insert(below);
+            }
             if is_unreached {
                 self.dirty.insert(change.0.clone());
             }

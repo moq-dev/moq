@@ -3025,6 +3025,12 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		heard.floor = floor;
 		let named = changes.iter().map(|(broadcast, _)| broadcast.clone());
 		self.unsure.extend(named.clone());
+		// So may a request at a filing below that follows one of them instead, even if this
+		// node's view of `origin` stays as it is.
+		for broadcast in named.clone() {
+			let below = self.filings_below(&broadcast);
+			self.unsure.extend(below);
+		}
 		if unreached {
 			self.dirty.extend(named);
 		}

@@ -186,16 +186,22 @@ impl<N: Key, I: Ord + Clone + std::fmt::Debug, A: Item> Router<N, I, A> {
 	/// The filings below `broadcast`'s path that it may outrank or be outranked by there, for a
 	/// request that would then go elsewhere: those of a claim that stands for one at or above
 	/// that path.
-	pub(super) fn presented_below(&mut self, broadcast: &Broadcast<I>) -> Vec<Broadcast<I>> {
+	pub(super) fn filings_below(&self, broadcast: &Broadcast<I>) -> Vec<Broadcast<I>> {
 		if self.raised.is_empty() {
 			return Vec::new();
 		}
 		let (path, identity) = broadcast;
 		let below = self.raised.below(broadcast, &self.stems(broadcast));
-		let below: Vec<_> = (below.into_iter())
+		(below.into_iter())
 			.filter(|at| at != path && self.is_raised(identity, at, path))
 			.map(|at| (at, identity.clone()))
-			.collect();
+			.collect()
+	}
+
+	/// [`Self::filings_below`], once the reader shows what changed, which brings `raised` in line
+	/// for each of them. Any earlier, a filing would no longer be found when its turn comes.
+	pub(super) fn presented_below(&mut self, broadcast: &Broadcast<I>) -> Vec<Broadcast<I>> {
+		let below = self.filings_below(broadcast);
 		for broadcast in &below {
 			self.raise(broadcast);
 		}

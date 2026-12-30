@@ -118,3 +118,66 @@ fn refusals_along_many_routes_cost_a_joining_neighbour_one_look_each() {
 		assert!(pair[1] <= 5 * pair[0] / 2, "faster than linear: {costs:?}");
 	}
 }
+
+/// A neighbour's copy that only catches up changes nothing that this node knows, yet opens
+/// another way for requests that follow it: also for one at a filing below, which the claim
+/// outranks there.
+#[test]
+fn a_copy_that_catches_up_changes_the_way_of_a_filing_below() {
+	let mut router = runs();
+	for peer in [2, 3] {
+		open(&mut router, peer, Role::Routing(node(peer as u64)));
+	}
+	open(&mut router, 4, Role::Scoped(vec![p(ROOT)]));
+	router
+		.recv(4, announce(vec![at("room/hd", filed(&[9], 2, 1))]))
+		.unwrap();
+	// The offered route leads back to 2, and the other one through 3, which has yet to hear of
+	// the claim.
+	let newer = || claims(10, vec![at("room", filed(&[10], 3, 0))], 1);
+	router.recv(2, route(10, 2, 1)).unwrap();
+	router.recv(2, newer()).unwrap();
+	router.recv(3, route(10, 3, 5)).unwrap();
+	router.drain();
+
+	router.recv(3, newer()).unwrap();
+	let ways: Vec<_> = (router.drain().into_iter())
+		.filter_map(|(to, msg)| match msg {
+			Msg::Reach {
+				origin,
+				broadcast,
+				reach,
+			} if to == 2 => Some((origin, broadcast, reach)),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(ways, [(node(1), (p("room/hd"), 7), Reach::Detour)]);
+}
+
+/// A claim that ends takes along what was said of its way, so an older one below that stood
+/// behind it has a way again, and a client there is told so.
+#[test]
+fn a_shut_claim_that_ends_opens_the_filing_below_for_a_client() {
+	let mut router = runs();
+	open(&mut router, 3, Role::Routing(node(3)));
+	router.connect(4, port(Role::Endpoint)).unwrap();
+	router.edit(4, asks(&[ROOT])).unwrap();
+	router.recv(3, route(10, 3, 1)).unwrap();
+	let filings = vec![at("room", filed(&[10], 2, 0)), at("room/hd", filed(&[10], 1, 1))];
+	router.recv(3, claims(10, filings, 1)).unwrap();
+	router.drain();
+
+	let below = |router: &mut Runs| {
+		let last = (told(&router.drain(), 4).into_iter()).rfind(|((path, _), _)| *path == p("room/hd"));
+		last.map(|(_, change)| matches!(change, Change::Live(claim) if !claim.unavailable))
+	};
+	let shut = Msg::Reach {
+		origin: node(10),
+		broadcast: (p("room"), 7),
+		reach: Reach::Shut,
+	};
+	router.recv(3, shut).unwrap();
+	assert_eq!(below(&mut router), Some(false), "the newer claim has no way");
+	router.recv(3, claims(10, vec![at("room", Change::Ended)], 2)).unwrap();
+	assert_eq!(below(&mut router), Some(true), "it ended");
+}
