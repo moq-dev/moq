@@ -746,8 +746,9 @@ impl FindLast {
 					// Groups arrive in any order: the newest one given is the range's last once
 					// the keys past it are proven never produced, which the read ending settles.
 					let ended = loop {
-						// A bounded reader cannot observe a later group outside its range.
-						if best.is_some() && track.source_ended() {
+						// A bounded source cannot advance a FETCH whose end is within the range it
+						// accounted for. A wider FETCH keeps reading other cached or routed groups.
+						if best.is_some() && track.source_ended_through(range.end.group) {
 							break false;
 						}
 						if let Some(past) = past {

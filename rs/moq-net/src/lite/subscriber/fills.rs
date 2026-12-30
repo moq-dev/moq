@@ -973,6 +973,7 @@ impl Recovery {
 			ranges,
 			max_age: None,
 			reopened: false,
+			has_live_join: false,
 		};
 		let mut establish = serve.register(request, &serving.consume(), Some(copy));
 		establish.fin = one_shot;

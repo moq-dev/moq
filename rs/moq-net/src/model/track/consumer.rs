@@ -1478,6 +1478,22 @@ impl Consumer {
 		self.with_backend(|state| dispatch!(state?, |channel| channel.read().final_key()))
 	}
 
+	/// Whether the current upstream feed ended after accounting for `group`.
+	pub(crate) fn source_ended_through(&self, group: u64) -> bool {
+		if let Some(serving) = self.serving() {
+			return serving.source_ended_through(group);
+		}
+		self.with_backend(|state| match state {
+			Some(Backend::Cached(copy)) => copy.read().source_ended_through(group),
+			Some(Backend::Routed(front)) => front
+				.read()
+				.data
+				.serving()
+				.is_some_and(|copy| copy.source_ended_through(group)),
+			None => false,
+		})
+	}
+
 	/// The frame-precise point a replacement route should resume from: one past the
 	/// last frame this copy produced. `None` if it produced nothing.
 	///
@@ -1491,18 +1507,6 @@ impl Consumer {
 	/// settled and so ended its readers cleanly.
 	pub(in super::super) fn aborted(&self) -> Option<Error> {
 		self.with_backend(|state| dispatch!(state?, |channel| channel.read().outcome.aborted().cloned()))
-	}
-
-	/// Whether the current upstream feed has ended and settled its declared range.
-	pub(crate) fn source_ended(&self) -> bool {
-		if let Some(serving) = self.serving() {
-			return serving.source_ended();
-		}
-		self.with_backend(|state| match state {
-			Some(Backend::Cached(copy)) => copy.read().source_ended(),
-			Some(Backend::Routed(front)) => front.read().data.serving().is_some_and(|copy| copy.source_ended()),
-			None => false,
-		})
 	}
 
 	/// Poll for the track closing: no producer is left to write it, so nothing more

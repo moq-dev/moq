@@ -163,6 +163,9 @@ pub(super) struct SubStream {
 	pub(super) live: lite::LiveRanges,
 	/// The demand the ranges ask for, `None` when they ask only for fills.
 	pub(super) demand: Option<Subscription>,
+	/// Whether the original demand contained a live join, even when a pre-lite-07 wire
+	/// collapsed it into an absolute span beside history.
+	pub(super) has_live_join: bool,
 	/// The Range IDs of the fills' ranges; the rest are the demand's, which alone set where
 	/// the live feed is. Held by ID, since a fill may ask for exactly what a demand range does,
 	/// and until SUBSCRIBE_START even once retired, since it answers every range the
@@ -700,9 +703,12 @@ impl SubStream {
 	/// Whether the demand feed contains a live join, including one capped at a finite group. Such
 	/// a feed follows the live edge to its declared end and is not bounded history.
 	pub(super) fn has_live_join(&self) -> bool {
-		self.live
-			.iter()
-			.any(|(id, range)| self.feeds(id) && range.max().is_some())
+		self.demand.as_ref().is_some_and(|demand| {
+			demand
+				.ranges
+				.iter()
+				.any(|range| matches!(range.start, track::Start::Live { .. }))
+		})
 	}
 
 	/// Readers switch routes independently. A reader draining the old route places its
@@ -1103,9 +1109,14 @@ impl TrackServe {
 					Sub::None => 0,
 				};
 				let reopened = request.as_ref().is_some_and(|request| request.reopened);
-				let (demand, demand_ranges, max_age) = match request {
-					Some(request) => (Some(request.subscription), request.ranges, request.max_age),
-					None => (None, Vec::new(), None),
+				let (demand, demand_ranges, max_age, has_live_join) = match request {
+					Some(request) => (
+						Some(request.subscription),
+						request.ranges,
+						request.max_age,
+						request.has_live_join,
+					),
+					None => (None, Vec::new(), None, false),
 				};
 				let asks = demand.as_ref().map_or(&[][..], |demand| &demand.asks[..]);
 				let count = demand_ranges.len() + asks.len() + fills.groups.iter().count();
@@ -1139,7 +1150,7 @@ impl TrackServe {
 				let fill_ranges: Vec<_> = range_fills.ask.wire(&groups).collect();
 				let probes = budget.fit_after(demand_ranges.iter().chain(&fill_ranges), probes);
 				(
-					demand.map(|demand| (demand, demand_ranges, probes, max_age, reopened)),
+					demand.map(|demand| (demand, demand_ranges, probes, max_age, reopened, has_live_join)),
 					groups,
 				)
 			}
@@ -1150,8 +1161,9 @@ impl TrackServe {
 						ranges,
 						max_age,
 						reopened,
+						has_live_join,
 					} = request;
-					(subscription, ranges, Vec::new(), max_age, reopened)
+					(subscription, ranges, Vec::new(), max_age, reopened, has_live_join)
 				}),
 				Default::default(),
 			),
@@ -1163,7 +1175,7 @@ impl TrackServe {
 		// What goes on the wire: the demand's ranges, then the fills', each at its own priority
 		// and order, under the demand's other parameters. The demand alone sets the floor.
 		let request = match request {
-			Some((demand, demand_ranges, probes, max_age, reopened)) => {
+			Some((demand, demand_ranges, probes, max_age, reopened, has_live_join)) => {
 				let mut ranges = demand_ranges.clone();
 				ranges.extend(probes.iter().copied());
 				ranges.extend(fills.wire(&groups));
@@ -1175,6 +1187,7 @@ impl TrackServe {
 					probes: probes.len(),
 					max_age,
 					reopened,
+					has_live_join,
 				})
 			}
 			None if fills.is_empty() => None,
@@ -1186,6 +1199,7 @@ impl TrackServe {
 				ranges: fills.wire(&groups).collect(),
 				max_age: None,
 				reopened: false,
+				has_live_join: false,
 			}),
 		};
 
@@ -1207,6 +1221,7 @@ impl TrackServe {
 							ranges,
 							max_age,
 							reopened: _,
+							has_live_join,
 						} = wire;
 						// Downstream preferences changed: forward them upstream as a
 						// SUBSCRIBE_UPDATE (Lite03+ only; older peers can't carry one).
@@ -1254,6 +1269,7 @@ impl TrackServe {
 						}
 						active.fill_groups = groups;
 						active.demand = demand;
+						active.has_live_join = has_live_join;
 						active.start = subscription.start();
 						active.fed_dirty = true;
 						if supports_update {
@@ -1368,6 +1384,7 @@ impl TrackServe {
 		// certainly empty is the very first position, which is what `Position::default()`
 		// stands in for.
 		let subscription = pref.filter(|sub| sub.end().is_none_or(|end| end > sub.start().unwrap_or_default()))?;
+		let has_live_join = subscription.feed;
 		// Read before the span narrows: a span from a start is history, which drops the max of
 		// every live join it covers.
 		let max_age = subscription.max_age();
@@ -1401,6 +1418,7 @@ impl TrackServe {
 			ranges,
 			max_age,
 			reopened: newest.is_some(),
+			has_live_join,
 		})
 	}
 
@@ -1441,6 +1459,7 @@ impl TrackServe {
 			ranges,
 			max_age,
 			reopened,
+			has_live_join,
 		} = wire;
 		// One asking only for fills is no live feed, so it leaves the floor alone.
 		if demand.is_some() {
@@ -1455,6 +1474,7 @@ impl TrackServe {
 			ranges,
 			max_age,
 			reopened,
+			has_live_join,
 		};
 		let mut establish = self.register(
 			request,
@@ -1467,6 +1487,7 @@ impl TrackServe {
 		);
 		establish.demand = demand;
 		establish.demand_ranges = demand_ranges;
+		establish.has_live_join = has_live_join;
 		establish.probes = probes;
 		establish.fill_groups = fills.clone();
 		establish.asked = producer.drops_revision();
@@ -1519,6 +1540,7 @@ impl TrackServe {
 			ranges,
 			max_age,
 			reopened,
+			has_live_join,
 		} = request;
 		let id = self.subscriber.next_id.fetch_add(1, atomic::Ordering::Relaxed);
 
@@ -1573,6 +1595,7 @@ impl TrackServe {
 			ranges,
 			max_age,
 			reopened,
+			has_live_join,
 			continues,
 			tail,
 			parked: false,
@@ -1649,6 +1672,7 @@ pub(super) struct Wire {
 	pub(super) max_age: Option<Duration>,
 	/// See [`Request::reopened`].
 	pub(super) reopened: bool,
+	pub(super) has_live_join: bool,
 }
 
 /// A demand as a SUBSCRIBE carries it.
@@ -1662,6 +1686,7 @@ pub(super) struct Request {
 	/// Whether it asks for every group from the newest an idle copy cached alone, as its
 	/// readers fill what the copy lacks below.
 	pub(super) reopened: bool,
+	pub(super) has_live_join: bool,
 }
 
 /// Opens the upstream SUBSCRIBE control stream: send the request, then (pre
@@ -1698,6 +1723,8 @@ pub(super) struct Establish {
 	max_age: Option<Duration>,
 	/// See [`Request::reopened`].
 	reopened: bool,
+	/// Whether the original demand had a live join before a legacy wire collapsed its ranges.
+	has_live_join: bool,
 	/// Lite-07: the subscription it takes over from.
 	continues: Option<lite::Continues>,
 	pub(super) tail: kio::Producer<Tail>,
@@ -1808,6 +1835,7 @@ impl Establish {
 			stale_cap: cap_of(&live),
 			start: self.subscription.start(),
 			demand: self.demand.clone(),
+			has_live_join: self.has_live_join,
 			// The ranges take Range IDs in order: the demand's, its probes, then the fills'.
 			probe_ids: (demand as u64..probes as u64).collect(),
 			fill_ids: (probes as u64..self.ranges.len() as u64).collect(),

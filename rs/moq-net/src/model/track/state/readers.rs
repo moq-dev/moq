@@ -33,15 +33,19 @@ impl TrackState {
 	/// group. A finite feed is evidence only while it is the current feed, so a later open feed clears
 	/// the condition and lets the next produced group settle the join.
 	pub(in crate::model::track) fn awaits_legacy_latest(&self) -> bool {
-		self.bounded_legacy_feed() && !self.is_complete()
+		if !self.bounded_legacy_feed() {
+			return false;
+		}
+		match self.final_key().and_then(|end| end.checked_sub(1)) {
+			Some(last) => !self.shows(last),
+			None => !self.outcome.is_final(),
+		}
 	}
 
 	/// Whether this copy saw a finite pre-lite-07 feed after its first group. A cursor that waited
 	/// on this condition keeps the marker so completion resolves it from the final live edge.
 	pub(in crate::model::track) fn bounded_legacy_feed(&self) -> bool {
-		matches!(self.data.upstream.edge, EdgeSource::FirstGroup { .. })
-			&& self.data.upstream.bounded_feed_seen
-			&& self.data.upstream.bounded_feed_latest.is_some()
+		self.data.upstream.bounded_feed_seen && self.data.upstream.bounded_feed_latest.is_some()
 	}
 
 	/// Whether this copy's source said where the live feed is; see [`Subscriber::knows_edge`].
@@ -476,6 +480,15 @@ impl TrackState {
 	/// Whether the feed settled a range of a track that ended.
 	pub(in crate::model::track) fn source_ended(&self) -> bool {
 		self.data.upstream.settled.is_some_and(|settled| settled.ended)
+	}
+
+	/// Whether the ended source accounted for every key through `group`, so a fetch ending there
+	/// cannot observe a later group from that source.
+	pub(in crate::model::track) fn source_ended_through(&self, group: u64) -> bool {
+		self.data
+			.upstream
+			.settled
+			.is_some_and(|settled| settled.ended && settled.end > group)
 	}
 
 	/// Whether the track ended and its feed accounted for every group `window` reads from `floor`

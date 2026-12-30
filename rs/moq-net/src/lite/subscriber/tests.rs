@@ -127,6 +127,7 @@ async fn feed_sub(tail: &kio::Producer<Tail>) -> Sub {
 		requested: None,
 		requested_cap: None,
 		reopened: false,
+		has_live_join: false,
 		live: lite::LiveRanges::new(Version::Lite04, &[lite::Range::OPEN]),
 		demand: Some(Subscription::default()),
 		fill_ids: Default::default(),
@@ -601,6 +602,7 @@ async fn a_lowered_floor_restarts_a_held_fetch_gap() {
 			requested: Some(floor),
 			requested_cap: None,
 			reopened: false,
+			has_live_join: false,
 			live: lite::LiveRanges::new(Version::Lite04, &[lite::Range::span(Some(floor), 0, None, None)]),
 			demand: Some(Subscription::default()),
 			fill_ids: Default::default(),
@@ -1155,6 +1157,7 @@ async fn the_owed_floor_follows_the_demand() {
 		requested: Some(2),
 		requested_cap: None,
 		reopened: false,
+		has_live_join: false,
 		live: lite::LiveRanges::new(VERSION, &[lite::Range::span(Some(2), 0, None, None)]),
 		demand: Some(Subscription::default()),
 		fill_ids: Default::default(),
@@ -1283,6 +1286,7 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 		requested: Some(4),
 		requested_cap: None,
 		reopened: false,
+		has_live_join: false,
 		live: lite::LiveRanges::new(Version::Lite07, &[demand]),
 		demand: Some(Subscription::default()),
 		fill_ids: Default::default(),
@@ -1362,6 +1366,7 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 		requested: Some(4),
 		requested_cap: None,
 		reopened: false,
+		has_live_join: false,
 		live: lite::LiveRanges::new(Version::Lite07, &[first]),
 		demand: Some(Subscription::default()),
 		fill_ids: Default::default(),
@@ -3067,6 +3072,7 @@ async fn serving_over(
 		requested: None,
 		requested_cap: None,
 		reopened: false,
+		has_live_join: false,
 		live: lite::LiveRanges::new(version, &[lite::Range::OPEN]),
 		demand: Some(Subscription::default()),
 		fill_ids: Default::default(),
@@ -5938,6 +5944,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 		requested: None,
 		requested_cap: None,
 		reopened: false,
+		has_live_join: false,
 		live: lite::LiveRanges::new(version, &[lite::Range::OPEN]),
 		demand: Some(Subscription::default()),
 		fill_ids: Default::default(),
@@ -6820,6 +6827,7 @@ async fn a_narrower_limit_resets_a_subscribe_still_opening() {
 		ranges: vec![lite::Range::OPEN],
 		max_age: None,
 		reopened: false,
+		has_live_join: false,
 	};
 	let establish = serve.prepare_establish(&mut serving.serving, wire, &Default::default());
 	serving.mode = ServeMode::Establish(Box::new(establish));
@@ -6955,6 +6963,7 @@ async fn identical_demand_after_setup_cancellation_is_not_already_served() {
 		ranges: vec![lite::Range::OPEN],
 		max_age: None,
 		reopened: false,
+		has_live_join: false,
 	};
 	let reader = serving.serving.subscribe(None);
 	serving.serving.seen_subscription(Some(Subscription::default()));
@@ -7006,6 +7015,7 @@ async fn a_requester_owns_setup_until_attachment_or_cancellation() {
 			ranges: vec![lite::Range::OPEN],
 			max_age: None,
 			reopened: false,
+			has_live_join: false,
 		};
 		let establish = serve.prepare_establish(&mut serving.serving, wire, &Default::default());
 		serving.mode = ServeMode::Establish(Box::new(establish));
