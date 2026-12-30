@@ -2039,6 +2039,9 @@ export class Producer {
 	// A pre-lite-07 edge's feed state. A bounded feed keeps live joins waiting until an open feed
 	// delivers its first group, or until the copy completes.
 	#legacyFeed: "unknown" | "bounded" | "open" = "unknown";
+	// The newest live-feed group observed while the feed was bounded. A later group from the
+	// widened feed establishes the live edge without allowing an older cached or fetched group to do so.
+	#boundedLatest?: bigint;
 	// Where the upstream publisher started each of a lite-07 copy's live wire ranges, by the time
 	// it asked from. Mirrors the Rust `TrackState::time_starts`.
 	#timeStarts = new Map<bigint, TimeStart>();
@@ -3119,17 +3122,21 @@ export class Producer {
 			if (producer.#wire.starts.fillsFromStart === true && served.bounded !== undefined) {
 				if (served.bounded) {
 					producer.#legacyFeed = "bounded";
+					producer.#boundedLatest = producer.#newestProduced;
 				} else if (producer.#legacyFeed !== "bounded") {
 					producer.#legacyFeed = "open";
+					producer.#boundedLatest = undefined;
 				}
 			} else if (served.feed !== undefined && served.feed.length > 0) {
 				const open = served.feed.find((run) => run.end === UNBOUNDED);
 				if (open !== undefined) {
 					if (producer.#legacyFeed !== "bounded") {
 						producer.#legacyFeed = "open";
+						producer.#boundedLatest = undefined;
 					}
 				} else {
 					producer.#legacyFeed = "bounded";
+					producer.#boundedLatest = producer.#newestProduced;
 				}
 			}
 			producer.#owe();
@@ -4761,6 +4768,13 @@ export class Producer {
 		this.#fills.arrived(group.start);
 		if (!fetched) {
 			this.#newestProduced = max(this.#newestProduced ?? group.start, group.start);
+			if (this.#legacyFeed === "bounded") {
+				if (this.#boundedLatest === undefined) this.#boundedLatest = group.start;
+				else if (this.#feedsFrom(group.start) && group.start > this.#boundedLatest) {
+					this.#legacyFeed = "open";
+					this.#boundedLatest = undefined;
+				}
+			}
 		}
 		this.#advance(group.start, !fetched);
 		if (!fetched) {
