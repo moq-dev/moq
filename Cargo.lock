@@ -4666,6 +4666,7 @@ dependencies = [
  "pipewire",
  "png",
  "pollster",
+ "scuffle-av1",
  "swole",
  "sync_wrapper",
  "tempfile",

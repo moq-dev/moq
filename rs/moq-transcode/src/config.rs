@@ -207,13 +207,14 @@ impl Config {
 	}
 
 	/// The encoder for `rung`: its size, frame rate (30 fps when the source advertises none),
-	/// bitrate and codec, on the configured implementation, device and quantizers, scaling
+	/// bitrate, codec and declared colour, on the configured implementation, device and quantizers, scaling
 	/// frames into the configured output on that same device.
 	pub(crate) fn encoder(&self, rung: &crate::catalog::Resolved) -> moq_video::encode::Config {
 		let framerate = rung.framerate.unwrap_or(moq_video::FrameRate::new(30, 1).unwrap());
 		let mut encoder = moq_video::encode::Config::new(rung.size.width, rung.size.height, framerate);
 		encoder.bitrate = Some(rung.bitrate);
 		encoder.codec = rung.codec;
+		encoder.color = rung.color;
 		encoder.backend = self.encoder.backend.clone();
 		encoder.device = self.encoder.device.clone();
 		encoder.qp = self.encoder.qp;

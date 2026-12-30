@@ -138,8 +138,8 @@ impl MoqVideoCodec {
 		})
 	}
 
-	/// AV1, published as an `av01` track. VA-API on Linux only. AV1 cannot crop, so a size
-	/// off the hardware's block alignment is refused.
+	/// AV1, published as an `av01` track. Linux only: VA-API, or V4L2 on a Jetson Orin. AV1 cannot
+	/// crop, so a size off the hardware's block alignment is refused.
 	#[uniffi::constructor]
 	pub fn av1() -> Arc<Self> {
 		Arc::new(Self {

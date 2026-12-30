@@ -30,7 +30,7 @@ pub enum VideoCodec {
 	H264,
 	/// H.265 / HEVC (hardware-only).
 	H265,
-	/// AV1 (VA-API on Linux only).
+	/// AV1 (Linux only: VA-API, or V4L2 on a Jetson Orin).
 	Av1,
 }
 

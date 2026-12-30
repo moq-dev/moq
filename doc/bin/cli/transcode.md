@@ -26,7 +26,7 @@ moq ... transcode --no-video-rungs --audio-rung codec=opus,bitrate=32000,layout=
 **Video rungs** (`--rung size:bitrate`, or `size=,bitrate=` with optional `codec=` and `fps=`):
 
 - `size` is the short side, preserving portrait or landscape. Rungs never upscale.
-- `codec` is `h264` (the default), `h265` or `av1`. A rung the host can't encode is left out. AV1 encoding, here and in `import capture --codec av1`, needs a Linux VA-API GPU that supports it.
+- `codec` is `h264` (the default), `h265` or `av1`. A rung the host can't encode is left out. AV1 encoding, here and in `import capture --codec av1`, needs Linux, with a VA-API GPU that supports it or a Jetson Orin (`v4l2`).
 - `--codec-fallback` keeps rungs in a codec other than the source's at any size up to the source's and any bitrate, ranked below the source. Without it, a rung must undercut the source's bitrate when that is known, and a rung at the source's own size is offered only if it does or if it deinterlaces.
 - `fps` caps the frame rate by dividing it evenly (60 to 30, 50 to 25). The rung is left out while the source catalog declares no frame rate. Over MPEG-TS, H.264 and H.265 declare one only with their fixed-rate flag set (`hrd=1` in x265), and interlaced H.264 never does. RTMP can also declare one in its metadata.
 

@@ -1,4 +1,4 @@
-//! An NVIDIA Jetson's H.264 and H.265 encoder, through `libnvv4l2`.
+//! An NVIDIA Jetson's H.264, H.265 and AV1 encoder, through `libnvv4l2`.
 //!
 //! The library names its queues and buffers the way V4L2 does, so what a coded buffer means is
 //! shared with the kernel's encoder, and what drives them is here. It differs in that:
@@ -14,21 +14,23 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
 
+use bytes::{Bytes, BytesMut};
 use kio::clock::Instant;
 use kodecs_v4l::FourCC;
 use kodecs_v4l::m2m::Request;
 use moq_net::Timestamp;
+use scuffle_av1::{ObuHeader, ObuType};
 
 use super::{
-	Applied, Backend, Codec, Config, Encoded, FrameDrops, NAME, Pending, Phase, Qp, access_unit, coded_size, color,
-	failed, h264_level, key, keyframe_unit,
+	Applied, Backend, Codec, Config, Encoded, FrameDrops, NAME, Pending, Phase, Qp, coded_size, color, failed,
+	h264_level, key, keyframe_unit,
 };
 use crate::device::v4l2::H264;
 use crate::device::v4l2::jetson::{
-	CONTROL_BASE, Dequeue, Device, Dir, ENCODER, Format, H265, NM12, Nvmm, Queue, nvmm, semi_planar, write_nvmm,
+	AV1, CONTROL_BASE, Dequeue, Device, Dir, ENCODER, Format, H265, NM12, Nvmm, Queue, nvmm, semi_planar, write_nvmm,
 };
 use crate::encode::encoder::Backend as Choice;
-use crate::{Error, Frame, FrameRate, I420, Size, Surface};
+use crate::{Color, Error, Frame, FrameRate, I420, Size, Surface};
 
 /// The standard controls `libnvv4l2` takes, as `v4l2-controls.h` numbers them, with the menu
 /// entry each is set to.
@@ -59,6 +61,8 @@ const IDR_INTERVAL: u32 = CONTROL_BASE + 514;
 const INSERT_SPS_PPS_AT_IDR: u32 = CONTROL_BASE + 535;
 const INSERT_VUI: u32 = CONTROL_BASE + 546;
 const EXTENDED_COLORFORMAT: u32 = CONTROL_BASE + 548;
+/// Whether AV1 coded buffers carry IVF headers.
+const AV1_HEADERS_WITH_FRAME: u32 = CONTROL_BASE + 569;
 
 /// Encode one picture on the engine.
 fn try_engine(node: &'static Path) -> Result<(), Error> {
@@ -101,6 +105,9 @@ pub(super) struct Jetson {
 	size: Size,
 	/// Frames the encoder has taken and not yet answered with an access unit.
 	pending: Pending,
+	/// The sequence header for an AV1 keyframe the driver emits without one.
+	sequence: Option<Bytes>,
+	color: Color,
 	/// Access units dequeued and not yet received.
 	ready: VecDeque<Encoded>,
 	phase: Phase,
@@ -118,22 +125,14 @@ impl Jetson {
 	pub(super) fn open(node: &'static Path, config: &Config) -> Result<Box<dyn Backend>, Error> {
 		let size = config.size();
 		size.validate("V4L2 encode of")?;
-		let codec: &'static [FourCC] = match config.codec {
-			Codec::H264 => &[H264],
-			Codec::H265 => &[H265],
-			Codec::Av1 => {
-				return Err(Error::UnsupportedCodec(format!(
-					"{NAME} encodes H.264 and H.265 only on an NVIDIA Jetson"
-				)));
-			}
-		};
-		let device = Device::open(node, &[NM12], codec)?;
+		let codec = codec_format(config.codec);
+		let device = Device::open(node, &[NM12], &[codec])?;
 		// A caller that named this backend gets it, and any fault at the first frame.
 		if !matches!(config.backend, Choice::Named(_)) {
 			ENCODER.check(|| try_engine(node))?;
 		}
 
-		let (raw, coded) = negotiate(&device, config, codec[0])?;
+		let (raw, coded) = negotiate(&device, config, codec)?;
 		let qp = configure(&device, config)?;
 
 		tracing::info!(
@@ -157,6 +156,8 @@ impl Jetson {
 				codec: config.codec,
 				..Pending::default()
 			},
+			sequence: None,
+			color: config.resolved_color(),
 			ready: VecDeque::new(),
 			phase: Phase::Stopped,
 			frame_drops: config.frame_drops,
@@ -199,6 +200,7 @@ impl Jetson {
 		// stream the encoder starts over.
 		self.pending.forget();
 		self.pending.header = None;
+		self.sequence = None;
 		self.phase = Phase::Stopped;
 		Ok(())
 	}
@@ -239,7 +241,12 @@ impl Jetson {
 		self.reclaim()?;
 
 		while let Dequeue::Buffer(buffer) = self.coded.dequeue(&self.device)? {
-			let payload = access_unit(self.coded.payload(&buffer));
+			let coded = self.coded.payload(&buffer);
+			let payload = match self.pending.codec {
+				// OBU lengths include trailing zeroes. Only Annex B allows stripping them.
+				Codec::Av1 => Bytes::copy_from_slice(coded),
+				_ => super::access_unit(coded),
+			};
 			// Back to the encoder before anything can fail: a coded buffer left out of the pool is
 			// one it never gets to write again.
 			self.coded.queue(&self.device, buffer.index, &[], Duration::ZERO)?;
@@ -253,6 +260,12 @@ impl Jetson {
 					"V4L2 encoder flagged an access unit bad"
 				);
 				self.pending.dropped(buffer.timestamp);
+			} else if self.pending.codec == Codec::Av1 {
+				if let Some((payload, keyframe)) = av1_unit(&mut self.sequence, payload, self.color)?
+					&& let Some(timestamp) = self.pending.take_timestamp(buffer.timestamp)
+				{
+					self.ready.push_back(Encoded::new(timestamp, payload, keyframe));
+				}
 			} else if !payload.is_empty()
 				&& let Some((payload, timestamp)) = self.pending.matched(buffer.timestamp, payload)
 			{
@@ -406,6 +419,69 @@ impl Backend for Jetson {
 	}
 }
 
+/// One AV1 temporal unit. A sequence header can arrive alone, or only at the first keyframe.
+/// Keep just that OBU so a subscriber can join at every keyframe, after any temporal delimiter.
+fn av1_unit(sequence: &mut Option<Bytes>, payload: Bytes, color: Color) -> Result<Option<(Bytes, bool)>, Error> {
+	let invalid = || Error::codec(anyhow::anyhow!("invalid AV1 OBU from the Jetson encoder"));
+	let mut rest = &payload[..];
+	let mut delimiter = 0;
+	let mut inline = false;
+	let mut keyframe = None;
+	while !rest.is_empty() {
+		let start = payload.len() - rest.len();
+		let header = ObuHeader::parse(&mut rest).map_err(|_| invalid())?;
+		let size = header
+			.size
+			.and_then(|size| usize::try_from(size).ok())
+			.ok_or_else(invalid)?;
+		let (body, tail) = rest.split_at_checked(size).ok_or_else(invalid)?;
+		rest = tail;
+		let end = payload.len() - rest.len();
+		match header.obu_type {
+			ObuType::TemporalDelimiter => delimiter = end,
+			ObuType::SequenceHeader => {
+				let obu = &payload[start..end];
+				if sequence.as_deref() != Some(obu) {
+					let config = moq_mux::codec::av1::config(obu).map_err(|err| Error::codec(err.into()))?;
+					let declared = Color::from_catalog(&config);
+					if declared != Some(color) {
+						tracing::warn!(
+							encoder = NAME,
+							?color,
+							?declared,
+							"Jetson AV1 sequence colour differs from the input"
+						);
+					}
+					*sequence = Some(Bytes::copy_from_slice(obu));
+				}
+				inline = true;
+			}
+			ObuType::Frame | ObuType::FrameHeader => {
+				// AV1 5.9.2, normal video: show_existing_frame (1), frame_type (2),
+				// show_frame (1). Only a shown KEY_FRAME starts a group.
+				let first = body.first().ok_or_else(invalid)?;
+				let show_existing = first & 0x80 != 0;
+				let frame_type = (first >> 5) & 3;
+				let show_frame = first & 0x10 != 0;
+				keyframe.get_or_insert(!show_existing && frame_type == 0 && show_frame);
+			}
+			_ => {}
+		}
+	}
+	let Some(keyframe) = keyframe else { return Ok(None) };
+	if keyframe && !inline {
+		let seq = sequence
+			.as_ref()
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("AV1 keyframe without a sequence header")))?;
+		let mut joined = BytesMut::with_capacity(payload.len() + seq.len());
+		joined.extend_from_slice(&payload[..delimiter]);
+		joined.extend_from_slice(seq);
+		joined.extend_from_slice(&payload[delimiter..]);
+		return Ok(Some((joined.freeze(), true)));
+	}
+	Ok(Some((payload, keyframe)))
+}
+
 /// Set the formats, raw frames' and access units', and declare the frame rate. The coded format
 /// goes first: the raw one follows from it.
 fn negotiate(device: &Device, config: &Config, codec: FourCC) -> Result<(Format, Format), Error> {
@@ -447,14 +523,28 @@ fn negotiate(device: &Device, config: &Config, codec: FourCC) -> Result<(Format,
 	Ok((raw, coded))
 }
 
+/// Required codec-specific controls, after both formats and before allocating buffers.
+fn codec_controls(config: &Config, mut set: impl FnMut(u32, i32) -> Result<(), Error>) -> Result<(), Error> {
+	match config.codec {
+		Codec::H264 => {
+			set(H264_PROFILE, H264_PROFILE_CONSTRAINED_BASELINE)?;
+			set(H264_LEVEL, h264_level(config)? as i32)
+		}
+		Codec::H265 => Ok(()),
+		// The range control fills in a VUI, which AV1 has none of, and players expand unlabelled
+		// samples as limited range.
+		Codec::Av1 if config.resolved_color().range == crate::color::Range::Full => Err(Error::Unsupported(format!(
+			"{NAME} cannot signal full-range AV1 on an NVIDIA Jetson"
+		))),
+		// V4L2_CID_MPEG_VIDEOENC_AV1_HEADERS_WITH_FRAME controls IVF, not sequence OBUs.
+		Codec::Av1 => set(AV1_HEADERS_WITH_FRAME, 0),
+	}
+}
+
 /// Set the codec controls: profile, level, rate, keyframes, parameter sets and colour. Returns
 /// what came of the quantizer bounds.
 fn configure(device: &Device, config: &Config) -> Result<String, Error> {
-	// H.265 keeps the encoder's own profile and level.
-	if config.codec == Codec::H264 {
-		device.set_control(H264_PROFILE, H264_PROFILE_CONSTRAINED_BASELINE)?;
-		device.set_control(H264_LEVEL, h264_level(config)? as i32)?;
-	}
+	codec_controls(config, |id, value| device.set_control(id, value))?;
 	let interval = config.keyframe_interval().min(i32::MAX as u32) as i32;
 	device.set_control(GOP_SIZE, interval)?;
 	set_bitrate(device, config.resolved_bitrate().as_bps())?;
@@ -469,7 +559,13 @@ fn configure(device: &Device, config: &Config) -> Result<String, Error> {
 			));
 		}
 	}
-	let qp = set_qp(device, config.qp);
+	let qp = set_qp(device, config.codec, config.qp);
+	// NVIDIA's 01_video_encode sets both intervals for AV1 too. SPS/PPS and VUI
+	// controls apply only to the two Annex B codecs.
+	device.set_control(IDR_INTERVAL, interval)?;
+	if config.codec == Codec::Av1 {
+		return Ok(qp);
+	}
 	device.try_control(HEADER_MODE, HEADER_MODE_JOINED_WITH_1ST_FRAME);
 
 	// Every spelling of "repeat the parameter sets", since a subscriber joining at any keyframe
@@ -483,10 +579,6 @@ fn configure(device: &Device, config: &Config) -> Result<String, Error> {
 			"the Jetson's encoder repeats no parameter sets; subscribers can only join at the first keyframe"
 		);
 	}
-	// The GOP's keyframes are non-IDR I pictures unless the encoder is told how often an IDR falls,
-	// and only an IDR starts a group a subscriber can join.
-	device.set_control(IDR_INTERVAL, interval)?;
-
 	// Without a VUI the stream names no colour at all, and a decoder guesses one from the size.
 	// It is filled from the colorimetry of the raw format, except the range, which has a control
 	// of its own.
@@ -503,25 +595,39 @@ fn configure(device: &Device, config: &Config) -> Result<String, Error> {
 
 /// Ask for the quantizer bounds `qp` sets, naming the outcome for [`Applied`]: empty when it sets
 /// neither. A Jetson takes both in one control and reads neither back, so they stay unconfirmed.
-fn set_qp(device: &Device, qp: Qp) -> String {
+fn set_qp(device: &Device, codec: Codec, qp: Qp) -> String {
 	if qp == Qp::default() {
 		return String::new();
 	}
-	let outcome = match device.set_qp_range(qp.min, qp.max) {
+	let (scale, min, max) = match codec {
+		Codec::Av1 => ("qindex", qp.min.map(Qp::av1_index), qp.max.map(Qp::av1_index)),
+		_ => ("QP", qp.min, qp.max),
+	};
+	let outcome = match device.set_qp_range(min, max) {
 		Ok(()) => "unconfirmed",
 		Err(err) => {
 			tracing::warn!(encoder = NAME, %err, "the Jetson's encoder refused the quantizer bounds");
 			"refused"
 		}
 	};
-	[("floor", qp.min), ("ceiling", qp.max)]
+	[("floor", min), ("ceiling", max)]
 		.into_iter()
-		.filter_map(|(name, value)| Some(format!(", QP {name} {} {outcome}", value?)))
+		.filter_map(|(name, value)| Some(format!(", {scale} {name} {} {outcome}", value?)))
 		.collect()
 }
 
 fn set_bitrate(device: &Device, bitrate: u64) -> Result<(), Error> {
 	device.set_control(BITRATE, bitrate.min(i32::MAX as u64) as i32)
+}
+
+/// The coded format offered by the Jetson encoder. Asking for AV1 makes a Xavier fail at
+/// capability negotiation because its encoder does not advertise `AV1`.
+fn codec_format(codec: Codec) -> FourCC {
+	match codec {
+		Codec::H264 => H264,
+		Codec::H265 => H265,
+		Codec::Av1 => AV1,
+	}
 }
 
 #[cfg(test)]

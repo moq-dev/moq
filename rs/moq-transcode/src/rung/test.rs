@@ -52,6 +52,7 @@ fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sende
 		framerate: None,
 		cadence: crate::catalog::Cadence::All,
 		fallback: false,
+		color: None,
 	};
 	let active = crate::active::Producer::default();
 	let rung = Rung {
@@ -1252,6 +1253,7 @@ async fn write_banks_the_frames_that_reached_the_group() {
 		framerate: Some(moq_video::FrameRate::new(30, 1).unwrap()),
 		cadence: crate::catalog::Cadence::All,
 		fallback: false,
+		color: None,
 	};
 
 	let active = crate::active::Producer::default();

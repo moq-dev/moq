@@ -361,19 +361,10 @@ fn excluded(config: &Config, limits: Limits) -> Option<Minimum> {
 /// radeonsi.
 const DEFAULT_MIN_QINDEX: u8 = 32;
 
-/// The AV1 quantizer index (`base_q_idx`) for each H.264 QP: the 8-bit AC
-/// quantizer step (AV1 spec 7.12.2, in eighths) nearest H.264's
-/// `2^((QP - 4) / 6)`, so a [`Qp`] bound means the same coarseness in every codec
-/// and both scales end at the same step. Never 0, which AV1 codes losslessly.
-const QINDEX: [u8; Qp::LIMIT as usize + 1] = [
-	1, 1, 1, 1, 1, 2, 3, 4, 6, 7, 9, 11, 13, 16, 18, 22, 25, 29, 33, 38, 44, 50, 57, 65, 74, 84, 95, 101, 108, 116,
-	123, 130, 137, 143, 150, 156, 163, 169, 176, 182, 188, 194, 201, 207, 213, 219, 225, 231, 237, 243, 249, 255,
-];
-
 /// The AV1 quantizer indices `qp` bounds, a ceiling pulling the default floor
 /// down to it as [`Qp::resolve`] does.
 fn qindices(qp: Qp) -> (u8, u8) {
-	let index = |qp: u8| QINDEX[usize::from(qp.min(Qp::LIMIT))];
+	let index = Qp::av1_index;
 	let max = qp.max.map_or(u8::MAX, index);
 	(qp.min.map_or(DEFAULT_MIN_QINDEX, index).min(max), max)
 }

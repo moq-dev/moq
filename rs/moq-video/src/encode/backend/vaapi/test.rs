@@ -13,7 +13,7 @@ fn qp_bounds_map_onto_av1_indices() {
 	] {
 		assert_eq!(qindices(qp), expected, "{qp:?}");
 	}
-	assert!(QINDEX.is_sorted() && QINDEX[0] > 0);
+	assert!((0..=Qp::LIMIT).map(Qp::av1_index).is_sorted() && Qp::av1_index(0) > 0);
 }
 
 /// Each side rounds down to the driver's multiple, never to an odd size, and a picture smaller

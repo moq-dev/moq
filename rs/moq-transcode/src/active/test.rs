@@ -12,6 +12,7 @@ fn resolved(name: &str, height: u32) -> Resolved {
 		framerate: Some(moq_video::FrameRate::new(30, 1).unwrap()),
 		cadence: crate::catalog::Cadence::All,
 		fallback: false,
+		color: None,
 	}
 }
 

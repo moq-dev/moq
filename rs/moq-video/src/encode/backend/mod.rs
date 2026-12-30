@@ -423,7 +423,7 @@ const HARDWARE: &[Candidate] = &[
 	#[cfg(all(target_os = "linux", feature = "v4l2"))]
 	Candidate {
 		name: v4l2::NAME,
-		codecs: &[Codec::H264, Codec::H265],
+		codecs: &[Codec::H264, Codec::H265, Codec::Av1],
 		open: v4l2::open,
 		below: unknown_minimum,
 		cuts: v4l2::always_cuts,
@@ -1327,7 +1327,7 @@ mod tests {
 	#[cfg(all(target_os = "linux", feature = "v4l2"))]
 	#[test]
 	fn v4l2_keeps_cuts_where_no_node_encodes() {
-		for codec in [Codec::H264, Codec::H265] {
+		for codec in [Codec::H264, Codec::H265, Codec::Av1] {
 			let named = Config {
 				codec,
 				backend: Choice::Named(v4l2::NAME.to_owned()),

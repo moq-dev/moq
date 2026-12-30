@@ -35,7 +35,7 @@ pub enum Codec {
 	H265,
 	/// AV1 Main profile, low-overhead OBUs with a sequence header on every
 	/// keyframe, published as av01 with no description. Hardware-only
-	/// (VA-API on Linux).
+	/// (Linux VA-API or V4L2 on a Jetson Orin with NVENC).
 	///
 	/// AV1 cannot crop, so an encoder that codes whole blocks refuses a size
 	/// that is not a multiple of them.
@@ -285,7 +285,7 @@ impl Applied {
 ///   bounds as `qindex`.
 /// - V4L2: `V4L2_CID_MPEG_VIDEO_H264_MIN_QP` and `MAX_QP`, read back from the
 ///   driver, which may clamp them to its range. A Jetson takes them through its
-///   own `QP_RANGE` control, for H.265 too, which cannot be read back.
+///   own `QP_RANGE` control for all codecs, which cannot be read back.
 /// - MediaCodec: `video-qp-min` and `video-qp-max`, which Android 12 (API 31)
 ///   added and a codec may ignore. The codec's floor cannot be read before it
 ///   starts, so a ceiling alone also asks for a floor of 0.
@@ -316,6 +316,20 @@ pub struct Qp {
 impl Qp {
 	/// The coarsest quantizer H.264 and H.265 define.
 	pub(crate) const LIMIT: u8 = 51;
+
+	/// The AV1 quantizer index (`base_q_idx`) for each H.264 QP: the 8-bit AC
+	/// quantizer step (AV1 spec 7.12.2, in eighths) nearest H.264's
+	/// `2^((QP - 4) / 6)`, so a [`Qp`] bound means the same coarseness in every codec
+	/// and both scales end at the same step. Never 0, which AV1 codes losslessly.
+	#[cfg(all(target_os = "linux", any(feature = "v4l2", feature = "vaapi")))]
+	pub(super) fn av1_index(qp: u8) -> u8 {
+		const QINDEX: [u8; Qp::LIMIT as usize + 1] = [
+			1, 1, 1, 1, 1, 2, 3, 4, 6, 7, 9, 11, 13, 16, 18, 22, 25, 29, 33, 38, 44, 50, 57, 65, 74, 84, 95, 101, 108,
+			116, 123, 130, 137, 143, 150, 156, 163, 169, 176, 182, 188, 194, 201, 207, 213, 219, 225, 231, 237, 243,
+			249, 255,
+		];
+		QINDEX[usize::from(qp.min(Self::LIMIT))]
+	}
 
 	/// Sets [`Self::min`], returning `self` for chaining.
 	pub fn with_min(mut self, min: impl Into<Option<u8>>) -> Self {

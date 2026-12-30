@@ -136,7 +136,7 @@ vaapi = ["dep:ash", "dep:kodecs-vaapi"]
 # automatic backend selection falls through to the next
 # encoder or decoder; `Backend::Software` sidesteps it on a board whose driver
 # misbehaves.
-v4l2 = ["dep:kodecs-v4l", "dep:libloading"]
+v4l2 = ["dep:kodecs-v4l", "dep:libloading", "dep:scuffle-av1"]
 # GPU rendering of decoded frames (the `render` module): a wgpu pipeline that
 # converts a frame to RGBA and hands back a texture the caller presents, and the
 # export that hands a drawn texture to an encoder. wgpu loads Vulkan / Metal / D3D
@@ -370,6 +370,8 @@ linux-raw-sys = { workspace = true }
 # `pipewire` feature.
 # Links libpipewire-0.3 via pkg-config at build time; bindgen needs libclang.
 pipewire = { version = "0.10", optional = true }
+# Parses the AV1 OBUs emitted by a Jetson's encoder to find pictures and keyframes.
+scuffle-av1 = { version = "0.1.4", optional = true }
 # X11 display/window enumeration and capture. Pure Rust and used when no
 # Wayland session is active, so Linux screen capture still works without a
 # portal and callers can select a stable monitor or window id.

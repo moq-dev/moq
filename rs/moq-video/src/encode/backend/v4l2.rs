@@ -821,6 +821,16 @@ impl Pending {
 			self.carry(payload);
 			return None;
 		}
+		let timestamp = self.take_timestamp(key)?;
+		let payload = match self.header.take() {
+			Some(header) => join(&header, &payload),
+			None => payload,
+		};
+		Some((payload, timestamp))
+	}
+
+	/// Take the timestamp of a buffer known to contain a picture, in either framing.
+	fn take_timestamp(&mut self, key: Duration) -> Option<Timestamp> {
 		let Some(at) = self.frames.iter().position(|(frame, _)| *frame == key) else {
 			// A picture that answers no frame has no timestamp to be published
 			// under, and putting it in front of a later access unit would corrupt
@@ -840,11 +850,7 @@ impl Pending {
 		// does not go back: nothing will answer them now.
 		let (_, timestamp) = self.frames[at];
 		self.frames.drain(..=at);
-		let payload = match self.header.take() {
-			Some(header) => join(&header, &payload),
-			None => payload,
-		};
-		Some((payload, timestamp))
+		Some(timestamp)
 	}
 
 	/// Hold a coded buffer that holds no picture, to go in front of the next one

@@ -195,7 +195,7 @@ impl Device {
 
 		for (dir, wanted) in [(Dir::Output, input), (Dir::Capture, output)] {
 			let offered = device.formats(dir);
-			if !wanted.iter().any(|code| offered.contains(code)) {
+			if !Self::supports(&offered, wanted) {
 				return Err(Error::codec(anyhow::anyhow!(
 					"{}: offers {} where {} is needed",
 					path.display(),
@@ -205,6 +205,10 @@ impl Device {
 			}
 		}
 		Ok(device)
+	}
+
+	pub(crate) fn supports(offered: &[FourCC], wanted: &[FourCC]) -> bool {
+		wanted.iter().any(|code| offered.contains(code))
 	}
 
 	/// The node path, for logs.

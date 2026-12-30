@@ -32,8 +32,130 @@ fn a_jetson_round_trips_each_codec() {
 	if !present() {
 		return;
 	}
-	for codec in [Codec::H264, Codec::H265] {
+	for codec in codecs() {
 		jetson_round_trip(codec);
+	}
+}
+
+/// Xavier has both engines but no AV1. Only the advertised CAPTURE formats decide whether
+/// to exercise AV1, so failure to configure or encode it on Orin fails the test.
+fn codecs() -> Vec<Codec> {
+	let node = ENCODER.node(None).unwrap();
+	let device = Device::open(node, &[NM12], &[H264]).expect("query the encoder");
+	let mut codecs = vec![Codec::H264, Codec::H265];
+	if device.formats(Dir::Capture).contains(&AV1) {
+		codecs.push(Codec::Av1);
+	} else {
+		let config = Config {
+			codec: Codec::Av1,
+			backend: Choice::Named(NAME.into()),
+			..config(320, 240, 30)
+		};
+		assert!(open(&config).is_err());
+	}
+	codecs
+}
+
+#[test]
+fn av1_requires_the_jetson_encoder_to_advertise_av10() {
+	let wanted = [codec_format(Codec::Av1)];
+	assert_eq!(wanted, [FourCC::new(b"AV10")]);
+	assert!(!Device::supports(&[H264, H265], &wanted));
+	assert!(Device::supports(&[H264, H265, AV1], &wanted));
+	let config = Config {
+		codec: Codec::Av1,
+		..config(320, 240, 30)
+	};
+	assert!(super::super::V4l2::open(&config).is_err());
+}
+
+#[test]
+fn av1_requires_raw_obus_and_no_h264_profile() {
+	let config = Config {
+		codec: Codec::Av1,
+		..config(320, 240, 30)
+	};
+	let mut controls = Vec::new();
+	codec_controls(&config, |id, value| {
+		controls.push((id, value));
+		Ok(())
+	})
+	.unwrap();
+	assert_eq!(controls, [(CONTROL_BASE + 569, 0)]);
+	assert!(codec_controls(&config, |_, _| Err(Error::Unsupported("no IVF control".into()))).is_err());
+}
+
+/// Nothing marks a Jetson's AV1 full range, so it is refused rather than published as limited.
+#[test]
+fn av1_refuses_a_range_it_cannot_signal() {
+	let full = |codec| Config {
+		codec,
+		color: Some(Color::BT709.with_range(crate::color::Range::Full)),
+		..config(320, 240, 30)
+	};
+	assert!(matches!(
+		codec_controls(&full(Codec::Av1), |_, _| Ok(())),
+		Err(Error::Unsupported(_))
+	));
+	codec_controls(&full(Codec::H265), |_, _| Ok(())).unwrap();
+}
+
+/// The same libaom stream the decoder conformance test uses, stripped of the IVF wrapper.
+/// A keyframe without its sequence header must still be joinable after a cut.
+#[test]
+fn av1_preserves_obus_and_repeats_the_sequence_at_a_cut() {
+	let mut stream = &include_bytes!("../../../../decode/test_data/av1_160x144_pattern_5f.ivf")[32..];
+	let mut sequence = None;
+	for key in [true, false, false, false, true] {
+		let len = u32::from_le_bytes(stream[..4].try_into().unwrap()) as usize;
+		let (unit, tail) = stream[12..].split_at(len);
+		stream = tail;
+		let (encoded, keyframe) = av1_unit(&mut sequence, Bytes::copy_from_slice(unit), Color::BT601)
+			.unwrap()
+			.unwrap();
+		assert_eq!(keyframe, key);
+		assert_eq!(&encoded[..], unit);
+		if key {
+			moq_mux::codec::av1::config(&encoded).unwrap();
+			let seq = sequence.clone().unwrap();
+			let bare = [&unit[..2], &unit[2 + seq.len()..]].concat();
+			let mut held = None;
+			assert!(av1_unit(&mut held, seq, Color::BT601).unwrap().is_none());
+			assert_eq!(
+				av1_unit(&mut held, bare.into(), Color::BT601).unwrap().unwrap(),
+				(encoded, true)
+			);
+		}
+	}
+	assert!(stream.is_empty());
+}
+
+#[test]
+fn av1_reads_frame_headers_without_scanning_the_tile_bytes() {
+	// Frame header with extension, INTER_FRAME, followed by a tile with a false start code.
+	let delta = Bytes::from_static(&[0x1e, 0, 1, 0x30, 0x22, 5, 0, 0, 1, 0x65, 0]);
+	assert_eq!(
+		av1_unit(&mut None, delta.clone(), Color::BT601).unwrap(),
+		Some((delta, false))
+	);
+	let existing = Bytes::from_static(&[0x32, 1, 0x80]);
+	assert_eq!(
+		av1_unit(&mut None, existing.clone(), Color::BT601).unwrap(),
+		Some((existing, false))
+	);
+	for invalid in [&[0x32, 1, 0x10][..], &[0x32, 2, 0x30], &[0x32, 0], b"DKIF"] {
+		assert!(av1_unit(&mut None, Bytes::copy_from_slice(invalid), Color::BT601).is_err());
+	}
+}
+
+/// A retained sequence header does not turn a reference to an old picture into a keyframe.
+#[test]
+fn only_a_shown_key_frame_starts_an_av1_group() {
+	let mut sequence = Some(Bytes::from_static(&[0x0a, 1, 0]));
+	for first in 0..=u8::MAX {
+		let unit = Bytes::from(vec![0x32, 1, first]);
+		let (_, key) = av1_unit(&mut sequence, unit, Color::BT601).unwrap().unwrap();
+		assert_eq!(key, (0x10..=0x1f).contains(&first), "{first:#x}");
 	}
 }
 
@@ -167,7 +289,7 @@ fn auto_chooses_the_jetson_encoder() {
 	if !present() {
 		return;
 	}
-	for codec in [Codec::H264, Codec::H265] {
+	for codec in codecs() {
 		let config = Config {
 			codec,
 			backend: Choice::Auto,
@@ -221,30 +343,30 @@ fn jetson_round_trip(codec: Codec) {
 
 	assert_eq!(units.len() as u64, FRAMES, "{codec:?}: access units went missing");
 	assert!(units[0].keyframe, "{codec:?}: the stream does not open on a keyframe");
-	let parameters = |annexb: &[u8]| {
-		annexb.windows(4).any(|bytes| match (codec, bytes) {
-			(Codec::H265, [0, 0, 1, header]) => (header >> 1) & 0x3f == 33,
-			(_, [0, 0, 1, header]) => header & 0x1f == 7,
-			_ => false,
-		})
-	};
-	assert!(
-		parameters(&units[0].payload),
-		"{codec:?}: the first keyframe carries no SPS"
-	);
-	// The transfer curves of BT.601 and BT.709 are one curve under two code points.
-	let declared = match codec {
-		Codec::H264 => moq_mux::codec::h264::config(&units[0].payload),
-		Codec::H265 => moq_mux::codec::h265::config(&units[0].payload),
-		Codec::Av1 => unreachable!("V4L2 encodes no AV1"),
-	};
-	let color = declared.expect("parameter sets").color;
-	let color = color.unwrap_or_else(|| panic!("{codec:?}: the SPS describes no colour"));
-	assert_eq!(
-		(color.primaries, color.matrix),
-		(Some(6), Some(6)),
-		"{codec:?}: {color:?}"
-	);
+	if codec == Codec::Av1 {
+		for index in [0, CUT as usize] {
+			let config = moq_mux::codec::av1::config(&units[index].payload).expect("AV1 sequence header");
+			assert_eq!(Color::from_catalog(&config), Some(Color::infer(size)));
+			let hang::catalog::VideoCodec::AV1(av1) = config.codec else {
+				panic!("expected AV1")
+			};
+			assert_eq!((av1.profile, av1.bit_depth), (0, 8));
+		}
+	} else {
+		// The transfer curves of BT.601 and BT.709 are one curve under two code points.
+		let declared = match codec {
+			Codec::H264 => moq_mux::codec::h264::config(&units[0].payload),
+			Codec::H265 => moq_mux::codec::h265::config(&units[0].payload),
+			Codec::Av1 => unreachable!(),
+		};
+		let color = declared.expect("parameter sets").color;
+		let color = color.unwrap_or_else(|| panic!("{codec:?}: the SPS describes no colour"));
+		assert_eq!(
+			(color.primaries, color.matrix),
+			(Some(6), Some(6)),
+			"{codec:?}: {color:?}"
+		);
+	}
 	assert!(encoder.can_cut(), "{codec:?}: the encoder takes no keyframe request");
 	assert!(units[CUT as usize].keyframe, "{codec:?}: the cut did not key");
 	for (index, unit) in units.iter().enumerate() {
@@ -255,7 +377,10 @@ fn jetson_round_trip(codec: Codec) {
 		);
 		assert_eq!(
 			unit.keyframe,
-			keyframe_unit(codec, &unit.payload),
+			match codec {
+				Codec::Av1 => moq_mux::codec::av1::config(&unit.payload).is_ok(),
+				_ => keyframe_unit(codec, &unit.payload),
+			},
 			"{codec:?}: unit {index}"
 		);
 	}
@@ -267,7 +392,7 @@ fn jetson_round_trip(codec: Codec) {
 	let target = match codec {
 		Codec::H264 => DecodeCodec::H264,
 		Codec::H265 => DecodeCodec::H265,
-		Codec::Av1 => unreachable!("V4L2 encodes no AV1"),
+		Codec::Av1 => DecodeCodec::Av1,
 	};
 	let mut decoder = decode::open(&target.into(), &decode_config).expect("open the decoder");
 	let mut pictures = Vec::new();

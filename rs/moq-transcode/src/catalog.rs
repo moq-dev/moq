@@ -30,6 +30,9 @@ pub(crate) struct Resolved {
 	pub cadence: Cadence,
 	/// Whether the rung serves players that can't decode the source: see [`fallback`].
 	pub fallback: bool,
+	/// The space the source declares its pictures in, or a guess from its size. An encoder can
+	/// refuse one, so the probe opens in it as serving does.
+	pub color: Option<moq_video::Color>,
 }
 
 /// Which source pictures a rung encodes.
@@ -59,6 +62,7 @@ impl Resolved {
 			&& self.framerate == other.framerate
 			&& self.cadence == other.cadence
 			&& self.fallback == other.fallback
+			&& self.color == other.color
 	}
 }
 
@@ -499,6 +503,7 @@ pub(crate) fn resolve_configured<'a>(
 		.map(moq_video::FrameRate::from_f64)
 		.transpose()?;
 	let source_codec = encoded_as(source);
+	let color = moq_video::Color::from_catalog(source);
 
 	let mut resolved = Vec::new();
 	for rung in ladder.rungs() {
@@ -542,6 +547,7 @@ pub(crate) fn resolve_configured<'a>(
 				framerate,
 				cadence,
 				fallback,
+				color,
 			}),
 		));
 	}

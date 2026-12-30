@@ -121,10 +121,11 @@ config.ladder = moq_transcode::Ladder::new([compat, low])?;
 config.codec_fallback = true;
 ```
 
-An AV1 rung needs a VA-API GPU that encodes AV1. Since AV1 cannot crop, the rung is
-scaled to the nearest size below that the GPU codes: 852x480 becomes 848x480 on AMD
-RDNA4 and 832x480 on RDNA3. The catalog carries the coded size. A host whose encoder
-refuses a rung leaves that rung out and serves the rest.
+An AV1 rung needs a VA-API GPU that encodes AV1, or a Jetson Orin through `v4l2`.
+Since AV1 cannot crop, a VA-API rung is scaled to the nearest size below that the GPU
+codes: 852x480 becomes 848x480 on AMD RDNA4 and 832x480 on RDNA3. The catalog carries
+the coded size. A host whose encoder refuses a rung, such as a Jetson asked for AV1 from
+a source declared full range, leaves that rung out and serves the rest.
 
 Set `Config::codec_fallback` to make every rung in a codec other than the source's a fallback
 for players that can't decode the source. Fallbacks skip the bitrate rules, so an H.264

@@ -109,6 +109,7 @@ fn resolved(short_side: u32) -> Resolved {
 		framerate: Some(fps(30)),
 		cadence: Cadence::All,
 		fallback: false,
+		color: None,
 	}
 }
 
@@ -310,6 +311,24 @@ async fn rung_entry_describes_the_rung() {
 	assert_eq!(entry.framerate, Some(30.0));
 	// Inherited from the source: latency is a property of the stream, not the ladder.
 	assert_eq!(entry.optimize_for_latency, Some(true));
+}
+
+/// The probe opens in the colour the source declares, as serving does, so an encoder that refuses
+/// it leaves the rung out. A source that changes colour probes again.
+#[tokio::test]
+async fn a_rung_probes_in_the_source_colour() {
+	let ladder = self::ladder([rung(360, 600_000)]);
+	let limited = source(1280, 720, Some(2_500_000));
+	let mut full = limited.clone();
+	let mut color = hang::catalog::Color::default();
+	color.range = Some(hang::catalog::ColorRange::Full);
+	full.color = Some(color);
+
+	let resolved = resolve(&ladder, &full);
+	assert!(!resolved[0].same_shape(&resolve(&ladder, &limited)[0]));
+	let entry = rung_entry(&resolved[0], &full, &software(&[])).await.unwrap();
+	let probed = entry.color.expect("the probe signalled no colour");
+	assert_eq!(probed.range, Some(hang::catalog::ColorRange::Full));
 }
 
 /// A name is handed out once and never again: a retired rung's replacement

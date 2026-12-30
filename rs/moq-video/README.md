@@ -201,7 +201,7 @@ choice (`Auto` / `Hardware` / `Software` / a named backend).
 |---|---|---|---|---|---|
 | H.264 | OpenH264 (feature `openh264`), kodecs-h264 (feature `kodecs-h264-encode`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
 | H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`, NVIDIA Jetson), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
-| AV1 | none | none | none | VAAPI (feature `vaapi`) | none |
+| AV1 | none | none | none | VAAPI (feature `vaapi`), V4L2 (feature `v4l2`, NVIDIA Jetson Orin with NVENC) | none |
 
 Every backend emits Annex-B with in-band parameter sets (SPS/PPS, plus VPS for
 H.265), or AV1 OBUs with a sequence header on every keyframe, so the matching
@@ -213,11 +213,12 @@ minimum of 384x128. `Auto` moves on to the next encoder, and when none is left
 VA-API's minimum comes back in `Error::BelowMinimum`.
 
 AV1 needs a GPU that encodes it (Intel Arc or Meteor Lake and later, AMD RDNA3
-and later) and fails with `Error::NoEncoder` elsewhere. AV1 cannot crop, so the
-size must be a multiple of the driver's alignment: under Mesa, 8x2 on RDNA4 and
-64x16 on RDNA3. With `Config::resize` set, as capture and `moq-transcode` do, the
-encoder scales to the nearest size below that fits (1920x1072 for 1080p on RDNA3);
-otherwise it refuses. One tile limits it to 4096x2304.
+and later, Jetson Orin NX or AGX Orin) and fails with `Error::NoEncoder` elsewhere. AV1
+cannot crop, so the size must be a multiple of the driver's alignment: under
+Mesa, 8x2 on RDNA4 and 64x16 on RDNA3. On VA-API with `Config::resize` set, as capture and
+`moq-transcode` do, the encoder scales to the nearest size below that fits
+(1920x1072 for 1080p on RDNA3); otherwise it refuses. One tile limits it to
+4096x2304. A Jetson refuses full-range input for AV1, which it cannot label.
 
 `encode::Encoder::encode` takes a raw `Frame` (a timestamp plus a `Surface`
 holding the pixels) and returns `encode::Encoded`s: one whole access unit each,
