@@ -249,14 +249,6 @@ impl Config {
 
 	/// Build the [`Client`] this config describes, binding the QUIC socket up front.
 	pub fn init(self) -> crate::Result<Client> {
-		// Refuse here, where every client is built, so a caller that skipped its own check
-		// can't reach a dial that quietly ignored half of what it was given.
-		let mut deprecated = self.connect.deprecated();
-		deprecated.extend(self.quic.deprecated());
-		if !deprecated.is_empty() {
-			return Err(Error::Deprecated(deprecated));
-		}
-
 		let mut trust = self.resolve_tls()?;
 		trust.provider = self.checked_provider(&trust)?;
 		let Config {
@@ -274,7 +266,6 @@ impl Config {
 
 		quic.validate()?;
 		config.websocket.validate()?;
-		config.backoff.warn_zero();
 		// A zero bar would count every session as healthy and reset the timeout forever under
 		// a peer that drops each one on sight.
 		if healthy.is_some_and(|healthy| healthy.is_zero()) {
@@ -453,12 +444,6 @@ pub(crate) type Prober = dyn Fn(crate::connect::Addr) -> std::pin::Pin<Box<dyn F
 	+ Sync;
 
 impl Client {
-	/// Build a client from its config, binding the QUIC socket up front.
-	#[deprecated(note = "use `client::Config::init`")]
-	pub fn new(config: Config) -> crate::Result<Self> {
-		config.init()
-	}
-
 	/// Publish the given origin to every session this client opens.
 	pub fn with_publisher(mut self, publish: impl moq_net::Consume<moq_net::origin::Consumer>) -> Self {
 		self.moq = self.moq.with_publisher(publish);
@@ -1653,65 +1638,6 @@ mod tests {
 		assert_eq!(config.tls.insecure, Some(false));
 	}
 
-	/// A released spelling parses into a hidden field and is never read as a
-	/// setting: the canonical field stays unset, and the config reports the
-	/// migration instead. Honoring it silently is what this replaced, since a
-	/// warning leaves the process running on trust settings it dropped.
-	#[test]
-	fn deprecated_tls_flags_are_reported_not_applied() {
-		let config = Cli::config_from(["test", "--tls-disable-verify=true", "--tls-fingerprint", "abcd1234"]);
-		assert_eq!(config.tls.insecure, None);
-		assert!(config.tls.fingerprint.is_empty());
-
-		let reported = config.deprecated().to_string();
-		assert!(
-			reported.contains("--tls-disable-verify -> --connect-tls-insecure"),
-			"{reported}"
-		);
-		assert!(
-			reported.contains("--tls-fingerprint -> --connect-tls-fingerprint"),
-			"{reported}"
-		);
-	}
-
-	/// The message has to name the environment variable too. A deployment
-	/// configured through the environment never typed the flag, so a line naming
-	/// only the flag reads as unrelated to why it stopped booting.
-	#[test]
-	fn the_migration_names_both_spellings() {
-		let config = Cli::config_from(["test", "--client-connect", "https://relay.example.com/anon"]);
-		let reported = config.deprecated().to_string();
-		assert!(
-			reported.contains("--client-connect / MOQ_CLIENT_CONNECT -> --connect / MOQ_CONNECT"),
-			"{reported}"
-		);
-	}
-
-	/// A removed CLI policy points embedders at the per-clone API.
-	#[test]
-	fn removed_reconnect_names_the_native_policy() {
-		let config = Cli::config_from(["test", "--client-reconnect=false"]);
-		let reported = config.deprecated().to_string();
-		assert!(reported.contains("Client::with_reconnect(bool)"), "{reported}");
-		assert!(reported.contains("native API only"), "{reported}");
-	}
-
-	/// Building a client is the backstop: a caller that skipped its own check must
-	/// not reach a dial that ignored half of what it was given.
-	#[test]
-	fn building_a_client_refuses_a_released_spelling() {
-		let config = Cli::config_from(["test", "--client-connect", "https://relay.example.com/anon"]);
-		let Err(err) = crate::client::Config {
-			connect: config,
-			..Default::default()
-		}
-		.init() else {
-			panic!("building a client must refuse a released spelling");
-		};
-		assert!(matches!(err, Error::Deprecated(_)), "{err}");
-		assert!(err.to_string().contains("--connect / MOQ_CONNECT"), "{err}");
-	}
-
 	/// Tokens repeat, keep their order, and are refused when empty.
 	#[test]
 	fn test_connect_tokens() {
@@ -1779,19 +1705,6 @@ tls.insecure = true
 		for name in moq_net::Version::ALL.iter().map(|version| version.as_str()) {
 			assert!(help.contains(name), "missing {name} from --connect-version help");
 		}
-	}
-
-	/// A removed TOML policy still parses so it can name the per-clone native API.
-	#[test]
-	fn test_toml_reconnect_is_reported_as_native_policy() {
-		let config: crate::connect::Config = toml::from_str("reconnect = false").unwrap();
-
-		let reported = config.deprecated().to_string();
-		assert!(
-			reported.contains("reconnect -> Client::with_reconnect(bool)"),
-			"{reported}"
-		);
-		assert!(reported.contains("native API only"), "{reported}");
 	}
 
 	/// An explicit canonical bind remains distinguishable from an omitted bind.

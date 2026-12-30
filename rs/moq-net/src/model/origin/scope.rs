@@ -491,7 +491,7 @@ impl RouteEntry {
 // bounds the table's depth, and what the origin holds can always be encoded again.
 pub(super) fn publish_path(path: &Path) -> Result<(), Error> {
 	nameable(path)?;
-	if crate::path::wire_depth(path) > Path::MAX_PARTS {
+	if path.parts().count() > Path::MAX_PARTS {
 		return Err(BoundsExceeded.into());
 	}
 	if path.as_str().chars().any(char::is_control) {
@@ -513,7 +513,6 @@ pub(crate) fn validate_direct_path(path: &Path) -> Result<(), Error> {
 #[derive(Clone)]
 pub(crate) struct DirectParams {
 	pub pool: cache::Pool,
-	pub cache_duration: Option<Duration>,
 	pub frames: crate::model::frame::Budget,
 	pub edges: crate::model::cache::Edges,
 	pub stats: stats::Session,
@@ -521,12 +520,10 @@ pub(crate) struct DirectParams {
 
 impl DirectParams {
 	/// Create a standalone source broadcast with this session's cache, budget, and stats.
-	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(crate) fn create_source(&self, path: &Path) -> broadcast::Producer {
 		let ingress = self.stats.ingress(path);
 		broadcast::Info {
 			pool: self.pool.clone(),
-			cache_duration: self.cache_duration,
 			path: path.clone(),
 			identity: None,
 			frames: self.frames.clone(),
@@ -539,10 +536,15 @@ impl DirectParams {
 
 // A `*` stays out of every path while a prefix refuses one (so a pattern written where a
 // prefix belongs fails loudly): a broadcast no listing can root at, and that pre-0.22
-// subscribers read as a wildcard, is refused before it is published or watched.
+// subscribers read as a wildcard, is refused before it is published or watched. So is a path
+// 0.22 relays refuse (see `path::sendable`), since the origin's paths reach every session.
 pub(super) fn nameable(path: &Path) -> Result<(), Error> {
 	if path.as_str().contains('*') {
 		return Err(Error::Path(path::Error::Wildcard));
+	}
+	// TEMPORARY MIGRATION (see `path::sendable`).
+	if !path::sendable(path) {
+		return Err(BoundsExceeded.into());
 	}
 	Ok(())
 }
@@ -555,8 +557,6 @@ pub(crate) fn filed(scope: &Prefixes, requested: &Path, publishes: impl Fn(&Path
 	if scope.matches(requested.as_str()) {
 		return vec![(requested.clone(), 0)];
 	}
-	// Count segments, not every `/` as the wire limit does: an escaped `/` must not push the
-	// claim's own prefix (`RouteEntry::claimed`) above the requested one.
 	let segments = requested.parts().count();
 	// The members beneath the requested path sort right after it, so the rest are never read.
 	let beneath = |member: &crate::Prefix| {
@@ -567,10 +567,8 @@ pub(crate) fn filed(scope: &Prefixes, requested: &Path, publishes: impl Fn(&Path
 	let at = members.partition_point(|member| kixel_net::path::parts(member.as_str()).lt(requested.parts()));
 	(members[at..].iter().take_while(|member| beneath(member)))
 		// A prefix too long for a path holds nothing a request could name.
-		.filter_map(|prefix| Path::new(prefix.as_str()).ok())
-		.filter(|prefix| {
-			prefix.has_prefix(requested) && crate::path::wire_depth(prefix) <= Path::MAX_PARTS && publishes(prefix)
-		})
+		.filter_map(path::member)
+		.filter(|prefix| prefix.has_prefix(requested) && prefix.parts().count() <= Path::MAX_PARTS && publishes(prefix))
 		.map(|prefix| {
 			let below = u8::try_from(prefix.parts().count() - segments).expect("a path has at most 32 segments");
 			(prefix, below)
@@ -1199,7 +1197,7 @@ impl Exact {
 			return Some(own.into_iter().collect());
 		}
 		let beneath = Self::beneath(exact, requested.as_str())
-			.filter(|path| covers(path) && crate::path::wire_depth(path) <= Path::MAX_PARTS && publishes(path))
+			.filter(|path| covers(path) && path.parts().count() <= Path::MAX_PARTS && publishes(path))
 			.map(|path| {
 				let below = u8::try_from(path.parts().count() - segments).expect("a path has at most 32 segments");
 				(path.clone(), below)
@@ -1311,7 +1309,7 @@ impl Mount {
 		if self.exact && !rest.is_empty() {
 			return None;
 		}
-		crate::path::reroot(&self.target, &rest)
+		path::reroot(&self.target, &rest).filter(path::sendable)
 	}
 
 	/// Where the origin-side absolute `path` shows on the handle, when it is at or
@@ -1322,7 +1320,7 @@ impl Mount {
 		if self.exact && !rest.is_empty() {
 			return None;
 		}
-		crate::path::reroot(&self.at, &rest)
+		path::reroot(&self.at, &rest).filter(path::sendable)
 	}
 
 	/// Whether the origin-side absolute `path` has a handle-side name within the
@@ -1332,7 +1330,8 @@ impl Mount {
 			if self.exact {
 				return rest.is_empty();
 			}
-			crate::path::wire_depth(&self.at) + crate::path::wire_depth(&rest) <= Path::MAX_PARTS
+			// Both halves are sendable, so only their depth can pass a limit (see `path::sendable`).
+			path::wire_depth(&self.at) + path::wire_depth(&rest) <= Path::MAX_PARTS
 				&& self.at.len() + usize::from(!self.at.is_empty() && !rest.is_empty()) + rest.len() <= Path::MAX_BYTES
 		})
 	}
@@ -1528,9 +1527,11 @@ pub(super) fn scope_exact(
 	for path in paths {
 		nameable(path)?;
 		let path = root.join(path).map_err(|_| BoundsExceeded)?;
-		if crate::path::wire_depth(&path) > Path::MAX_PARTS {
+		if path.parts().count() > Path::MAX_PARTS {
 			return Err(BoundsExceeded.into());
 		}
+		// Each half may be nameable where the two together are not.
+		nameable(&path)?;
 		absolute.push(path);
 	}
 	let scope = (scope.narrow_exact(&absolute)?).ok_or(Error::Stream(crate::StreamError::Unauthorized))?;
@@ -1538,12 +1539,9 @@ pub(super) fn scope_exact(
 }
 
 /// Where a cursor listing `allowed` hangs: each member as a path. A member too long for a
-/// path covers none and asks for nothing.
+/// path, or one no session can ask about, covers none and asks for nothing.
 pub(super) fn heads(allowed: &Prefixes) -> Vec<Path> {
-	allowed
-		.iter()
-		.filter_map(|prefix| Path::new(prefix.as_str()).ok())
-		.collect()
+	allowed.iter().filter_map(path::member).collect()
 }
 
 /// Which routes beneath a hidden segment an announce cursor reports.

@@ -922,51 +922,39 @@ fn a_short_group_waits_for_a_staged_replacement() {
 
 /// A group cut at a Position End while its parked track restages still goes stale: a newer
 /// group on the copy being read supersedes it under the reader's budget, rather than the
-/// reader waiting on the stage. A cache ceiling under that budget names the verdict, since
-/// upstream may still hold the group.
+/// reader waiting on the stage.
 #[test]
-#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 fn a_cut_group_goes_stale_while_its_track_restages() {
-	for (ceiling, named) in [(None, 1000), (Some(500), 500)] {
-		let routes = Producer::new();
-		let front = logical(&routes);
-		let broadcast = broadcast::Info {
-			cache_duration: ceiling.map(Duration::from_millis),
-			..Default::default()
-		};
-		let a = track::Producer::new(Arc::new(broadcast), "video", crate::track::Info::timed());
-		routes.serve(a.consume());
-		let mut sub = subscribe(&front, Duration::from_secs(1));
-		let mut cut = a.create_empty(group::Info { start: 0 }).unwrap();
-		cut.put_at(0, "a");
-		let mut reading = recv(&mut sub);
-		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+	let routes = Producer::new();
+	let front = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&front, Duration::from_secs(1));
+	let mut cut = a.create_empty(group::Info { start: 0 }).unwrap();
+	cut.put_at(0, "a");
+	let mut reading = recv(&mut sub);
+	assert_eq!(read(&mut reading), Some(b"a".to_vec()));
 
-		routes.park();
-		let _staged = routes.stage(copy().consume());
-		cut.handle().bound_back();
-		cut.finish().unwrap();
-		assert!(
-			reading.read_frame().now_or_never().is_none(),
-			"waits for the staged copy"
-		);
+	routes.park();
+	let _staged = routes.stage(copy().consume());
+	cut.handle().bound_back();
+	cut.finish().unwrap();
+	assert!(
+		reading.read_frame().now_or_never().is_none(),
+		"waits for the staged copy"
+	);
 
-		// The group ends where the next starts, a full budget behind the newest.
-		for key in [1000, 3000] {
-			let mut newer = a.create_empty(group::Info { start: key }).unwrap();
-			newer.put_at(key, "b");
-			newer.finish().unwrap();
-		}
-		assert!(matches!(
-			reading.read_frame().now_or_never(),
-			Some(Err(Error::Stream(StreamError::Old)))
-		));
-		assert_eq!(
-			reading.expired_under(),
-			Some(Duration::from_millis(named)),
-			"a stale drop, ceiling {ceiling:?}"
-		);
+	// The group ends where the next starts, a full budget behind the newest.
+	for key in [1000, 3000] {
+		let mut newer = a.create_empty(group::Info { start: key }).unwrap();
+		newer.put_at(key, "b");
+		newer.finish().unwrap();
 	}
+	assert!(matches!(
+		reading.read_frame().now_or_never(),
+		Some(Err(Error::Stream(StreamError::Old)))
+	));
+	assert_eq!(reading.expired_under(), Some(Duration::from_secs(1)), "a stale drop");
 }
 
 /// A copy whose end settled aborts cleanly for its readers, but its session ending still
@@ -4733,19 +4721,11 @@ fn a_front_withdraws_a_buffered_old_gap_on_widening() {
 /// max age bound, below a reader's wider budget: the copy asks upstream no wider, so the
 /// verdict answers that reader too.
 #[test]
-#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 fn a_front_reports_an_old_verdict_its_copys_bound_decided() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
-	let broadcast = broadcast::Info {
-		cache_duration: Some(Duration::from_secs(2)),
-		..Default::default()
-	};
-	let info = crate::track::Info {
-		max_age: Some(HOUR),
-		..crate::track::Info::timed()
-	};
-	let a = track::Producer::new(Arc::new(broadcast), "video", info);
+	let info = crate::track::Info::timed().with_max_age(Duration::from_secs(2));
+	let a = track::Producer::new(Arc::new(broadcast::Info::default()), "video", info);
 	a.received();
 	routes.serve(a.consume());
 	write(&a, 0);

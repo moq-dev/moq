@@ -114,7 +114,7 @@ pub enum ParseErrorKind {
 	UnknownArgument,
 	/// A command or stage was missing.
 	MissingSubcommand,
-	/// An argument value or deprecated spelling was invalid.
+	/// An argument value was invalid.
 	ValueValidation,
 	/// Help was requested.
 	DisplayHelp,
@@ -268,9 +268,7 @@ impl Invocation {
 			.map_err(|err| parse_error(Cli::spec(), Cli::command(), &first, err))?;
 		let given = MoqSide::given(&first);
 
-		let mut deprecated = cli.moq.deprecated();
-		deprecated.extend(cli.command.deprecated());
-		let mut stages = vec![cli.command.current()];
+		let mut stages = vec![cli.command];
 		for chunk in chunks {
 			// A trailing or doubled `--` leaves an empty chunk, which Usage would report as a
 			// bare missing-subcommand usage dump. Name what's actually wrong instead.
@@ -285,19 +283,7 @@ impl Invocation {
 			let command = Stage::parse_from(&chunk)
 				.map_err(|err| parse_error(Stage::spec(), Stage::command(), &chunk, err))?
 				.command;
-			deprecated.extend(command.deprecated());
-			stages.push(command.current());
-		}
-
-		// Before anything reads the config: a released spelling parses into a hidden
-		// field that nothing honors, so continuing would run on settings the command
-		// line never asked for. Every stage is in by now, since a stage can carry a
-		// config of its own. A Usage error, since that is what this is.
-		if !deprecated.is_empty() {
-			return Err(ParseError::new(
-				ParseErrorKind::ValueValidation,
-				format!("error: {deprecated}\n"),
-			));
+			stages.push(command);
 		}
 
 		for stage in &mut stages {
@@ -571,9 +557,7 @@ fn parse_error(
 /// without a MoQ side. Every verb that does need one calls
 /// [`validate`](Self::validate).
 ///
-/// The three transport sections are read as plain fields. [`Invocation`] refuses a
-/// released spelling while parsing, so a field left unset here means the command
-/// line really did leave it unset.
+/// The three transport sections are read as plain fields.
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct MoqSide {
@@ -585,10 +569,6 @@ pub struct MoqSide {
 	/// named broadcast.
 	#[usage(long, help_heading = "Connect")]
 	pub broadcast: Option<String>,
-
-	/// The released spelling of [`Self::broadcast`].
-	#[usage(long = "name", hide = true)]
-	name: Option<String>,
 
 	/// The peer to dial (`--connect`, `--connect-token`).
 	#[usage(flatten, help_heading = "Connect")]
@@ -627,19 +607,6 @@ pub struct MoqSide {
 }
 
 impl MoqSide {
-	/// Every released spelling this invocation used, across all three sections.
-	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = self.target.deprecated();
-		found.extend(self.client.deprecated());
-		found.extend(self.quic.deprecated());
-		found.extend(self.server.deprecated());
-		found.extend(self.cluster.deprecated());
-		if self.name.is_some() {
-			found.flag("--name", None, "--broadcast");
-		}
-		found
-	}
-
 	/// The cluster this process publishes and subscribes on, with the driver that
 	/// must run for as long as it serves. Built once; the origin is its origin, whose
 	/// Hop ID is random per run.
@@ -791,12 +758,6 @@ pub enum Command {
 	Import(Import),
 	/// Route media OUT OF MoQ to one sink.
 	Export(Export),
-	/// Older name for `import`.
-	#[usage(hide = true)]
-	Publish(Import),
-	/// Older name for `export`.
-	#[usage(hide = true)]
-	Subscribe(Export),
 	/// Follow the broadcasts announced on a relay as they start and end.
 	Announced(crate::announced::Args),
 	/// Write one group of a track to stdout.
@@ -819,42 +780,6 @@ pub enum Command {
 }
 
 impl Command {
-	/// Every released spelling this stage's own args were parsed from.
-	///
-	/// The globals are only half the command line: a stage can flatten a
-	/// `moq-tokio` config of its own, and `export hls` does. Its TLS section is the
-	/// sharp case, because the listener decides whether to serve TLS at all from the
-	/// canonical `cert`/`key`/`generate` fields, so a released `--tls-cert` would leave it
-	/// serving plaintext rather than reaching the builder that refuses.
-	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		match self {
-			Self::Import(import) => import.deprecated(),
-			Self::Publish(import) => {
-				let mut found = import.deprecated();
-				found.flag("publish", None, "import");
-				found
-			}
-			Self::Export(export) => export.deprecated(),
-			Self::Subscribe(export) => {
-				let mut found = export.deprecated();
-				found.flag("subscribe", None, "export");
-				found
-			}
-			Self::Auth(auth) => auth.deprecated(),
-			_ => moq_tokio::cli::Deprecated::default(),
-		}
-	}
-
-	/// Rewrite a released verb to the current one. The migration is recorded by
-	/// [`Self::deprecated`] before this runs.
-	fn current(self) -> Self {
-		match self {
-			Self::Publish(import) => Self::Import(import),
-			Self::Subscribe(export) => Self::Export(export),
-			other => other,
-		}
-	}
-
 	/// Collect the metrics files this stage writes, and the media files and directories it reads or writes.
 	fn files<'a>(&'a self, metrics: &mut Vec<&'a Path>, media: &mut Vec<&'a Path>) {
 		match self {
@@ -890,8 +815,8 @@ impl Command {
 	/// The verb as typed, for error messages.
 	pub fn name(&self) -> &'static str {
 		match self {
-			Self::Import(_) | Self::Publish(_) => "import",
-			Self::Export(_) | Self::Subscribe(_) => "export",
+			Self::Import(_) => "import",
+			Self::Export(_) => "export",
 			Self::Announced(_) => "announced",
 			Self::Fetch(_) => "fetch",
 			Self::Repair(_) => "repair",
@@ -907,10 +832,7 @@ impl Command {
 
 	/// Whether this verb can share a process (and an Origin) with other stages.
 	pub fn is_stageable(&self) -> bool {
-		matches!(
-			self,
-			Self::Import(_) | Self::Export(_) | Self::Publish(_) | Self::Subscribe(_)
-		)
+		matches!(self, Self::Import(_) | Self::Export(_))
 	}
 
 	/// The broadcast this stage names, falling back to the process-wide `--broadcast`.
@@ -920,8 +842,8 @@ impl Command {
 	/// itself.
 	pub fn broadcast(&self, moq: &MoqSide) -> String {
 		let stage = match self {
-			Self::Import(import) | Self::Publish(import) => import.broadcast.as_deref(),
-			Self::Export(export) | Self::Subscribe(export) => export.broadcast.as_deref(),
+			Self::Import(import) => import.broadcast.as_deref(),
+			Self::Export(export) => export.broadcast.as_deref(),
 			_ => None,
 		};
 
@@ -941,10 +863,6 @@ pub struct Import {
 	/// keep naming it before the verb.
 	#[usage(long)]
 	pub broadcast: Option<String>,
-
-	/// The released spelling of [`Self::broadcast`].
-	#[usage(long = "name", hide = true)]
-	name: Option<String>,
 
 	/// How long a superseded group of the published media and catalog tracks stays fresh, e.g.
 	/// "30s" or "5s". Defaults to 30s.
@@ -969,10 +887,6 @@ pub struct Import {
 	#[usage(long)]
 	pub linger: Option<moq_tokio::cli::Duration>,
 
-	/// The released spelling of [`Self::max_age`].
-	#[usage(long = "latency-max", hide = true)]
-	latency_max: Option<moq_tokio::cli::Duration>,
-
 	/// Name a media report track in the catalog's `stats` section and fill it with what each
 	/// track has written, about once a second while subscribed. Available on media imports that build a catalog.
 	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
@@ -993,26 +907,6 @@ pub struct Import {
 	/// The single source feeding the Origin.
 	#[usage(subcommand)]
 	pub source: ImportSource,
-}
-
-impl Import {
-	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = moq_tokio::cli::Deprecated::default();
-		if self.name.is_some() {
-			found.flag("--name", None, "--broadcast");
-		}
-		if self.latency_max.is_some() {
-			found.flag("--latency-max", None, "--max-age");
-		}
-		if let ImportSource::Rtc(_) = &self.source {
-			found.flag("import rtc", None, "import webrtc");
-		}
-		#[cfg(feature = "capture")]
-		if let ImportSource::Capture(capture) = &self.source {
-			found.extend(capture.deprecated());
-		}
-		found
-	}
 }
 
 /// The single source feeding the Origin on an import. The container formats read
@@ -1040,9 +934,6 @@ pub enum ImportSource {
 	Rtsp(crate::rtsp::ImportArgs),
 	/// WebRTC: WHEP client pulling a remote (`--connect`) or WHIP server accepting publishes (`--listen`).
 	Webrtc(crate::webrtc::Args),
-	/// Older name for `webrtc`.
-	#[usage(hide = true)]
-	Rtc(crate::webrtc::Args),
 	/// Replay a recording from an object store, serving its groups on demand.
 	Archive(crate::archive::ImportArgs),
 	/// Capture a local source (camera, display, window, app, microphone) and
@@ -1129,8 +1020,7 @@ impl ImportSource {
 			| Self::Hls(_)
 			| Self::Rtmp(_)
 			| Self::Srt(_)
-			| Self::Webrtc(_)
-			| Self::Rtc(_) => None,
+			| Self::Webrtc(_) => None,
 		}
 	}
 }
@@ -1277,10 +1167,6 @@ pub struct Export {
 	#[usage(long)]
 	pub broadcast: Option<String>,
 
-	/// The released spelling of [`Self::broadcast`].
-	#[usage(long = "name", hide = true)]
-	name: Option<String>,
-
 	/// Catalog format to read for track discovery (default: detect from the broadcast suffix).
 	#[usage(long = "catalog-format", value_enum)]
 	pub catalog_format: Option<CatalogFormatArg>,
@@ -1305,30 +1191,6 @@ pub struct Export {
 	/// The single sink draining the Origin.
 	#[usage(subcommand)]
 	pub sink: ExportSink,
-}
-
-impl Export {
-	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = moq_tokio::cli::Deprecated::default();
-		if self.name.is_some() {
-			found.flag("--name", None, "--broadcast");
-		}
-		match &self.sink {
-			ExportSink::Fmp4(args) => found.extend(args.container.deprecated()),
-			ExportSink::Mp4(args) => found.extend(args.fragmented.container.deprecated()),
-			ExportSink::Mkv(args) => found.extend(args.container.deprecated()),
-			ExportSink::Ts(args) => found.extend(args.deprecated()),
-			ExportSink::Flv(args) => found.extend(args.deprecated()),
-			ExportSink::H264(args) | ExportSink::H265(args) | ExportSink::Vtt(args) | ExportSink::Subrip(args) => {
-				found.extend(args.deprecated())
-			}
-			ExportSink::Rtmp(rtmp) => found.extend(rtmp.deprecated()),
-			ExportSink::Hls(hls) => found.extend(hls.deprecated()),
-			ExportSink::Rtc(_) => found.flag("export rtc", None, "export webrtc"),
-			_ => {}
-		}
-		found
-	}
 }
 
 /// The single sink draining the Origin on an export. The container formats write
@@ -1361,9 +1223,6 @@ pub enum ExportSink {
 	Srt(crate::srt::ExportArgs),
 	/// WebRTC: WHIP client pushing to a remote (`--connect`) or WHEP server serving plays (`--listen`).
 	Webrtc(crate::webrtc::Args),
-	/// Older name for `webrtc`.
-	#[usage(hide = true)]
-	Rtc(crate::webrtc::Args),
 	/// Record every broadcast announced under `--broadcast` into an object store.
 	Archive(crate::archive::ExportArgs),
 	/// Write the broadcast's media reports (`import --report`) to stdout as JSON lines.
@@ -1392,7 +1251,7 @@ impl ExportSink {
 			Self::Hls(_) => "hls",
 			Self::Rtmp(_) => "rtmp",
 			Self::Srt(_) => "srt",
-			Self::Webrtc(_) | Self::Rtc(_) => "webrtc",
+			Self::Webrtc(_) => "webrtc",
 			Self::Archive(_) => "archive",
 			Self::Report => "report",
 			Self::Health => "health",
@@ -1495,27 +1354,6 @@ pub struct Container {
 	/// group still held, writing each track up to where the catalog stopped listing it.
 	#[usage(long)]
 	pub max_delay: Option<moq_tokio::cli::Duration>,
-
-	/// The released spelling of [`Self::max_delay`].
-	#[usage(long = "max-age", hide = true)]
-	max_age: Option<moq_tokio::cli::Duration>,
-
-	/// The released spelling of [`Self::max_delay`], before `--max-age`.
-	#[usage(long = "latency-max", hide = true)]
-	latency_max: Option<moq_tokio::cli::Duration>,
-}
-
-impl Container {
-	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = moq_tokio::cli::Deprecated::default();
-		if self.max_age.is_some() {
-			found.flag("--max-age", None, "--max-delay");
-		}
-		if self.latency_max.is_some() {
-			found.flag("--latency-max", None, "--max-delay");
-		}
-		found
-	}
 }
 
 /// A stdout container with a fixed release delay.
@@ -1532,27 +1370,6 @@ pub struct Buffered {
 	/// group still held.
 	#[usage(long)]
 	pub delay: Option<moq_tokio::cli::Duration>,
-	/// An older spelling of the staleness setting.
-	#[usage(long = "max-age", hide = true)]
-	max_age: Option<moq_tokio::cli::Duration>,
-	/// An older spelling of the staleness setting.
-	#[usage(long = "latency-max", hide = true)]
-	latency_max: Option<moq_tokio::cli::Duration>,
-}
-
-impl Buffered {
-	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = moq_tokio::cli::Deprecated::default();
-		for (present, flag) in [
-			(self.max_age.is_some(), "--max-age"),
-			(self.latency_max.is_some(), "--latency-max"),
-		] {
-			if present {
-				found.flag(flag, None, "--delay");
-			}
-		}
-		found
-	}
 }
 
 /// A buffered Matroska output with an optional cluster cap.
@@ -1647,35 +1464,6 @@ pub struct Transport {
 	/// set the same `--ssrc`.
 	#[usage(long, requires = "--rtp")]
 	pub ssrc: Option<u32>,
-
-	/// The released spelling of [`Self::follow`].
-	#[usage(long = "linger", hide = true)]
-	linger: Option<moq_tokio::cli::Duration>,
-
-	/// The released spelling of [`Self::delay`].
-	#[usage(long = "max-age", hide = true)]
-	max_age: Option<moq_tokio::cli::Duration>,
-
-	/// The released spelling of [`Self::delay`], before `--max-age`.
-	#[usage(long = "latency-max", hide = true)]
-	latency_max: Option<moq_tokio::cli::Duration>,
-}
-
-impl Transport {
-	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		const BEHIND: &str = "it also sets how far behind the source the output runs";
-		let mut found = moq_tokio::cli::Deprecated::default();
-		if self.max_age.is_some() {
-			found.changed("--max-age", None, "--delay", BEHIND);
-		}
-		if self.latency_max.is_some() {
-			found.changed("--latency-max", None, "--delay", BEHIND);
-		}
-		if self.linger.is_some() {
-			found.flag("--linger", None, "--follow");
-		}
-		found
-	}
 }
 
 /// A regular MP4 recording.

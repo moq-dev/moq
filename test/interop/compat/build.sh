@@ -12,11 +12,11 @@ DEST=$(CDPATH='' cd -- "$DEST" && pwd)
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 # shellcheck source-path=SCRIPTDIR source=../../lib/harness.sh
 source test/lib/harness.sh
-cargo build --locked -p moq-cli -p moq-relay -p moq-interop --bin moq --bin moq-relay --bin interop-boundary
+cargo build --locked -p moq-cli -p moq-relay --bin moq --bin moq-relay
 TARGET=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
 # harness_stage places files under HARNESS_RUN.
 HARNESS_RUN="$DEST"
-for binary in moq moq-relay interop-boundary; do
+for binary in moq moq-relay; do
     # A leftover may be a hard link to this very file, or to a kept run's copy.
     rm -f "$DEST/$binary"
     harness_stage "$binary" "$TARGET/debug/$binary"

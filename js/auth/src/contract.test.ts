@@ -220,7 +220,7 @@ test("a grant round trips and is validated", () => {
 	expect(GrantSchema.parse({ publish: [""], publisher: "opaque id / 1" }).publisher).toBe("opaque id / 1");
 });
 
-test("grant roots and both sides of a mount follow Path.from", () => {
+test("grant roots and both sides of a mount are paths a session can publish at", () => {
 	const deep = Array(Path.MAX_PARTS).fill("a\\/b").join("/");
 	const long = "é".repeat(2048);
 	const grants = (path: string) => [{ root: path }, { mounts: { [path]: "target" } }, { mounts: { at: path } }];
@@ -230,8 +230,15 @@ test("grant roots and both sides of a mount follow Path.from", () => {
 			expect(GrantSchema.parse({ subscribe: [""], ...fields })).toEqual({ subscribe: [""], ...fields });
 		}
 	}
-	for (const path of ["/a", "a/", "a//b", "a\\b", "a\\", "a\\/", "a\\//b", "\ud800", `${deep}/b`, `${long}b`]) {
+	for (const path of ["/a", "a/", "a//b", "a\\b", "a\\", "\ud800", `${deep}/b`, `${long}b`]) {
 		expect(() => Path.from(path)).toThrow();
+		for (const fields of grants(path)) {
+			expect(GrantSchema.safeParse({ subscribe: [""], ...fields }).success).toBe(false);
+		}
+	}
+	// TEMPORARY MIGRATION (see `Path.signable`): valid paths, but none a session publishes until 0.24.
+	for (const path of ["a\\/", "a\\//b"]) {
+		expect(path).toBe(Path.from(path));
 		for (const fields of grants(path)) {
 			expect(GrantSchema.safeParse({ subscribe: [""], ...fields }).success).toBe(false);
 		}

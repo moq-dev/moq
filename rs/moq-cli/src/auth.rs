@@ -18,19 +18,6 @@ pub struct Args {
 }
 
 impl Args {
-	/// The released spellings in use, each paired with what replaced it.
-	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = moq_tokio::cli::Deprecated::default();
-		if let Command::Sign {
-			legacy_unbounded: Some(_),
-			..
-		} = &self.command
-		{
-			found.flag("--unbounded", None, "--ttl");
-		}
-		found
-	}
-
 	/// Whether this subcommand runs a multi-threaded HTTP server (`auth serve`) rather than
 	/// a single-request client call (`sessions` / `revalidate`).
 	pub fn needs_multi_thread(&self) -> bool {
@@ -126,7 +113,6 @@ impl Args {
 				ttl,
 				issued,
 				id,
-				legacy_unbounded: _,
 			} => {
 				let key = read_key(&key)?;
 				let expires = match expires {
@@ -311,10 +297,6 @@ enum Command {
 		/// The token ID, written as its `jti`, such as one you record to revoke it. None unless given.
 		#[usage(long)]
 		id: Option<String>,
-
-		/// The released flag that wrote no `exp`.
-		#[usage(name = "unbounded", long = "unbounded", hide = true, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
-		legacy_unbounded: Option<bool>,
 	},
 
 	/// Answer a relay's auth requests with keys, public rules, an mTLS grant, tiers, and session limits.
@@ -623,30 +605,6 @@ struct SessionLimits {
 	#[usage(name = "limits-remote", long = "limits-remote", setting = "limits.remote")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	remote: Option<usize>,
-
-	/// The released spelling of [`Self::token`].
-	#[usage(name = "limit-token", long = "limit-token", hide = true)]
-	#[serde(skip)]
-	legacy_token: Option<usize>,
-
-	/// The released spelling of [`Self::remote`].
-	#[usage(name = "limit-remote", long = "limit-remote", hide = true)]
-	#[serde(skip)]
-	legacy_remote: Option<usize>,
-}
-
-impl SessionLimits {
-	/// The released spellings in use, each paired with what replaced it.
-	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = moq_tokio::cli::Deprecated::default();
-		if self.legacy_token.is_some() {
-			found.flag("--limit-token", None, "--limits-token");
-		}
-		if self.legacy_remote.is_some() {
-			found.flag("--limit-remote", None, "--limits-remote");
-		}
-		found
-	}
 }
 
 /// Every setting `moq auth serve` merges from its file, declared for the merge's registry.
@@ -724,8 +682,6 @@ struct LimitSettings {
 impl Serve {
 	/// These flags over the settings in [`file`](Self::file), read from disk now.
 	fn merged(&self, cli: &usage_rs::config::CliLayer, env: &usage_rs::config::EnvLayer) -> anyhow::Result<Self> {
-		let deprecated = self.limits.deprecated();
-		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		let value = self
 			.file
 			.as_ref()
@@ -1153,12 +1109,6 @@ mod tests {
 	}
 
 	#[test]
-	fn sign_refuses_the_released_unbounded_flag() {
-		let err = parse(&["moq", "auth", "sign", "--key", "k.jwk", "--unbounded"]).unwrap_err();
-		assert!(err.to_string().contains("--unbounded -> --ttl"), "{err}");
-	}
-
-	#[test]
 	fn verification_key_sources_conflict_in_the_parser() {
 		let flags = ["--key", "--key-dir", "--key-set"];
 		for first in flags {
@@ -1174,21 +1124,6 @@ mod tests {
 					"{err}"
 				);
 			}
-		}
-	}
-
-	/// The released `--limit-*` spellings name their `--limits-*` replacement instead of
-	/// starting a server without the limits.
-	#[test]
-	fn released_limit_flags_name_their_replacement() {
-		for (old, new) in [
-			("--limit-token", "--limits-token"),
-			("--limit-remote", "--limits-remote"),
-		] {
-			let Err(err) = merged(&["moq", "auth", "serve", old, "3"]) else {
-				panic!("{old} must not start a server");
-			};
-			assert!(err.to_string().contains(&format!("{old} -> {new}")), "{err}");
 		}
 	}
 

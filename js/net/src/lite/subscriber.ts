@@ -432,8 +432,7 @@ export class Minted {
 // can pass them, which the draft makes a violation.
 function joinAnnounced(prefix: Path.Valid, suffix: Path.Valid): Path.Valid {
 	const path = (prefix === "" ? suffix : suffix === "" ? prefix : `${prefix}/${suffix}`) as Path.Valid;
-	// The wire's own count, which bounds every `/` and so the segments `Path.join` checks too.
-	const error = Path.check(path);
+	const error = Path.limits(path);
 	if (error) throw new ProtocolViolation(error);
 	return path;
 }
@@ -941,7 +940,7 @@ export class Subscriber {
 
 				// Each suffix fits the wire limits alone, but the interest prefix can push the
 				// joined path past them, which the draft makes a violation too.
-				const error = Path.check(path);
+				const error = Path.limits(path);
 				if (error) throw new ProtocolViolation(error);
 
 				// One current advertisement per path per stream, decided before anything below

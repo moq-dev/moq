@@ -217,14 +217,6 @@ pub struct CaptureArgs {
 	#[usage(long, value_enum, default = "demand")]
 	pub audio: Mode,
 
-	/// The released spelling of `--video off`.
-	#[usage(long = "no-video", hide = true, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
-	no_video: Option<bool>,
-
-	/// The released spelling of `--audio off`.
-	#[usage(long = "no-audio", hide = true, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
-	no_audio: Option<bool>,
-
 	/// Shared encoder options.
 	#[usage(flatten)]
 	pub encode: EncodeArgs,
@@ -1668,17 +1660,6 @@ fn feed(
 
 #[cfg(feature = "capture")]
 impl CaptureArgs {
-	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = moq_tokio::cli::Deprecated::default();
-		if self.no_video.is_some() {
-			found.flag("--no-video", None, "--video off");
-		}
-		if self.no_audio.is_some() {
-			found.flag("--no-audio", None, "--audio off");
-		}
-		found
-	}
-
 	/// Refuse disabled sources and an invocation with nothing to capture before publishing.
 	pub(crate) fn validate(&self) -> anyhow::Result<()> {
 		anyhow::ensure!(

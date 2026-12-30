@@ -540,7 +540,9 @@ async fn msf_publishes_only_a_change_it_carries() {
 	edit(&mut catalog, |c| c.video.display = Some(display)).unwrap();
 	assert_eq!((sent(&catalog), msf_sent(&catalog)), (Some(1), Some(0)));
 
-	video.supply_bitrate(2_000_000).unwrap();
+	let mut config = video.config().unwrap();
+	config.bitrate = Some(2_000_000);
+	video.replace(config).unwrap();
 	assert_eq!(wire(&catalog).video.renditions["v"].bitrate, Some(2_000_000));
 	assert_eq!(msf_sent(&catalog), Some(0));
 	let track = &msf_wire(&catalog).tracks[0];

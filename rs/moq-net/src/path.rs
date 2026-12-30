@@ -51,20 +51,35 @@ impl From<Error> for DecodeError {
 	}
 }
 
-/// How deep `path` counts against [`Path::MAX_PARTS`] on the wire.
-///
-/// TEMPORARY MIGRATION, delete at the next version cut (and count [`Path::parts`] instead):
-/// the previous release splits at every `/`, escaped or not, and its decoder refuses a
-/// path past 32 parts by that count by ending the whole announce stream. So until it is
-/// gone, the limit counts every `/`, which is never fewer than the segments.
+/// How deep `path` counts against [`Path::MAX_PARTS`] to a 0.22 relay, which splits at every `/`:
+/// never fewer than its segments. TEMPORARY MIGRATION (see [`sendable`]).
 pub(crate) fn wire_depth(path: &Path) -> usize {
 	path.as_str().split_terminator('/').count()
+}
+
+/// Whether every deployed relay decodes `path` as itself, so it may be published and sent.
+///
+/// TEMPORARY MIGRATION, delete with its callers' checks at the 0.24 version cut: 0.22 splits at
+/// every `/`, escaped or not. It refuses a path with an escaped `/` at the end or beside a
+/// separator, or past [`Path::MAX_PARTS`] by that count, by ending the whole announce stream,
+/// which takes every other broadcast on it down too. So this release decodes such a path but
+/// never publishes, forwards, or asks for one.
+pub(crate) fn sendable(path: &Path) -> bool {
+	let text = path.as_str();
+	// Without an escape both releases split alike, and `Path::new` already held it to the limits.
+	!text.contains('\\') || (!text.ends_with('/') && !text.contains("//") && wire_depth(path) <= Path::MAX_PARTS)
+}
+
+/// The path a grant's `prefix` names, or `None` when no session can ask about it: one too long
+/// for a path, or not [`sendable`].
+pub(crate) fn member(prefix: &Prefix) -> Option<Path> {
+	Path::new(prefix.as_str()).ok().filter(sendable)
 }
 
 /// `rest` rooted at `base`, or `None` when no path this node can hold is that long or deep:
 /// each may fit alone where the two together do not.
 pub(crate) fn reroot(base: &Path, rest: &Path) -> Option<Path> {
-	(base.join(rest).ok()).filter(|path| wire_depth(path) <= Path::MAX_PARTS)
+	(base.join(rest).ok()).filter(|path| path.parts().count() <= Path::MAX_PARTS)
 }
 
 impl From<Error> for crate::Error {
@@ -80,8 +95,7 @@ impl<'a, V> Decode<'a, V> for Path {
 	fn decode(r: &mut Decoder<'a>, _: V) -> Result<Self, DecodeError> {
 		// Borrowed from the wire bytes, so the path's own copy is the only one.
 		let path = Path::new(r.str()?)?;
-		// TEMPORARY MIGRATION (see `wire_depth`): an escaped `/` counts here too.
-		if wire_depth(&path) > Path::MAX_PARTS {
+		if path.parts().count() > Path::MAX_PARTS {
 			return Err(DecodeError::BoundsExceeded);
 		}
 		Ok(path)
@@ -90,8 +104,8 @@ impl<'a, V> Decode<'a, V> for Path {
 
 impl<V> Encode<V> for Path {
 	fn encode(&self, w: &mut Encoder<'_>, _: V) -> Result<(), EncodeError> {
-		// TEMPORARY MIGRATION (see `wire_depth`): an escaped `/` counts here too.
-		if wire_depth(self) > Path::MAX_PARTS {
+		// TEMPORARY MIGRATION (see `sendable`).
+		if self.parts().count() > Path::MAX_PARTS || !sendable(self) {
 			return Err(EncodeError::BoundsExceeded);
 		}
 		w.string(self.as_str())

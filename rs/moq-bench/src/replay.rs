@@ -83,16 +83,15 @@ struct Standalone {
 	args: Args,
 }
 
+/// The command line `replay` parses, whose variables are the ones it reads.
+pub(crate) fn spec() -> &'static usage_rs::spec::Spec<'static> {
+	Standalone::spec()
+}
+
 /// Parse the arguments after `replay`.
 pub fn parse(argv: &[&std::ffi::OsStr]) -> anyhow::Result<Args> {
 	match Standalone::parse_from(argv) {
-		Ok(standalone) => {
-			// Released spellings land on hidden fields nothing honors, so refuse them naming the replacement.
-			let mut deprecated = standalone.args.client.deprecated();
-			deprecated.extend(standalone.args.quic.deprecated());
-			anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
-			Ok(standalone.args)
-		}
+		Ok(standalone) => Ok(standalone.args),
 		Err(err) => {
 			let answer = moq_tokio::cli::answer(Standalone::spec(), Standalone::command(), argv, err);
 			if answer.is_question() {

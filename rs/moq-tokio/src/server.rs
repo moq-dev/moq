@@ -436,26 +436,11 @@ pub struct Server {
 }
 
 impl Server {
-	/// Build a server from its config, binding the QUIC socket up front.
-	#[deprecated(note = "use `server::Config::init`")]
-	pub fn new(config: Config) -> crate::Result<Self> {
-		config.init()
-	}
-
 	/// [`Config::init`], for a caller that opens only some of the config's listeners.
 	pub(crate) fn build(mut config: Config, parts: Parts) -> crate::Result<Self> {
-		// Refuse here rather than in `init`, so a caller that skipped its own check
-		// can't reach a listener that quietly ignored half of what it was given.
-		let mut deprecated = config.listen.deprecated();
-		deprecated.extend(config.routing.deprecated());
-		deprecated.extend(config.quic.deprecated());
-		if !deprecated.is_empty() {
-			return Err(Error::Deprecated(deprecated));
-		}
-
 		// Resolve here rather than in `init`, so a caller that builds the config by hand
-		// gets the released spellings folded in too. A TCP bind with an unset TLS flag
-		// follows the configured server identity, while an explicit false remains plaintext.
+		// gets it too. A TCP bind with an unset TLS flag follows the configured server
+		// identity, while an explicit false remains plaintext.
 		let has_tls_identity = config.tls.is_some()
 			|| !config.listen.tls.cert.is_empty()
 			|| !config.listen.tls.key.is_empty()
@@ -1946,30 +1931,6 @@ impl Request {
 		&self.incoming.link
 	}
 
-	/// The peer's socket address, when the transport has one.
-	#[deprecated(note = "use `link().remote`")]
-	pub fn remote_addr(&self) -> Option<net::SocketAddr> {
-		self.link().remote
-	}
-
-	/// The address the session arrived on, when the transport has one.
-	#[deprecated(note = "use `link().local`")]
-	pub fn local_addr(&self) -> Option<net::SocketAddr> {
-		self.link().local
-	}
-
-	/// The SNI the client presented, when the transport carried TLS.
-	#[deprecated(note = "use `link().server_name`")]
-	pub fn server_name(&self) -> Option<&str> {
-		self.link().server_name.as_deref()
-	}
-
-	/// The negotiated application protocol.
-	#[deprecated(note = "use `link().alpn`")]
-	pub fn alpn(&self) -> Option<&str> {
-		self.link().alpn.as_deref()
-	}
-
 	/// The single direction the client advertised in its SETUP, or `None` for a
 	/// bidirectional session (it omitted the role, or the version carries none).
 	/// Available on every transport. Use it to reject a token that lacks the scope for
@@ -3334,10 +3295,9 @@ mod tests {
 	}
 
 	#[test]
-	fn bind_string_or_listen_alias() {
+	fn bind_parses_addresses_and_hosts() {
 		let bind: crate::listen::Config = toml::from_str(r#"bind = "[::]:443""#).unwrap();
 		assert_eq!(bind.bind.as_ref().map(ToString::to_string).as_deref(), Some("[::]:443"));
-		assert!(bind.deprecated().is_empty());
 
 		let bind: crate::listen::Config = toml::from_str(r#"bind = "fly-global-services:443""#).unwrap();
 		assert_eq!(
@@ -3345,15 +3305,8 @@ mod tests {
 			Some(crate::listen::Bind::Host("fly-global-services".to_string(), 443))
 		);
 
-		// The released key still parses so the process can name `bind`, but it
-		// configures nothing.
-		let alias: crate::listen::Config = toml::from_str(r#"listen = "0.0.0.0:4443""#).unwrap();
-		assert_eq!(alias.bind, None);
-		assert!(
-			alias.deprecated().to_string().contains("listen -> bind"),
-			"{}",
-			alias.deprecated()
-		);
+		// The pre-0.22 key is refused rather than ignored.
+		assert!(toml::from_str::<crate::listen::Config>(r#"listen = "0.0.0.0:4443""#).is_err());
 	}
 
 	#[cfg(unix)]

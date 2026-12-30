@@ -2112,19 +2112,14 @@ impl TrackRun {
 	/// The message naming `groups` given up as `hole` (see [`lite::SubscribeResponse::given_up`]).
 	/// An `OLD` drop with no verdict of its own names the narrowest `Max Age` its live ranges
 	/// ask, and asked as each held drop was given up (see [`Ranges::held_narrowest`]), so only a reader no
-	/// wider settles on it. With no finite `Max Age` among them, even a judged one is a drop,
-	/// unless this hop's own cache ceiling judges its readers.
+	/// wider settles on it. With no finite `Max Age` among them, even a judged one is a drop.
 	fn hole(&mut self, groups: std::ops::Range<u64>, hole: &Hole) -> lite::SubscribeResponse {
 		let asked = if matches!(hole, Hole::Old { .. }) {
 			let held = match &self.answer {
 				Answer::Ranges(ranges) => ranges.held_narrowest,
 				_ => Duration::MAX,
 			};
-			let live = crate::track::max_of(self.track.subscription().narrowest().min(held));
-			match hole.stale_budget() {
-				Some(_) => live.or_else(|| self.track.ceiling()),
-				None => live,
-			}
+			crate::track::max_of(self.track.subscription().narrowest().min(held))
 		} else {
 			None
 		};

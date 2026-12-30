@@ -20,17 +20,18 @@ fn a_missing_group_uses_the_subscription_grace() {
 }
 
 #[test]
-fn max_delay_clamped_to_cache() {
-	let producer = track_producer_capped("test", Info::timed(), Duration::from_secs(2));
+fn max_delay_is_asked_as_subscribed() {
+	let producer = track_producer("test", Info::timed().with_max_age(Duration::from_secs(2)));
 
-	// A max delay budget beyond the cache is capped in the aggregate; a group can't be
-	// waited for longer than the cache keeps it. The subscriber's own preference
-	// is stored verbatim, so what it asked for stays readable.
+	// The publisher applies its own max age, so the aggregate asks what the subscriber did.
 	let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_secs(10)));
 	assert_eq!(subscriber.subscription().max_age(), Some(Duration::from_secs(10)));
-	assert_eq!(producer.subscription().unwrap().max_age(), Some(Duration::from_secs(2)));
+	assert_eq!(
+		producer.subscription().unwrap().max_age(),
+		Some(Duration::from_secs(10))
+	);
 
-	// A budget within the cache is left alone, and ZERO (skip immediately) stays ZERO.
+	// ZERO (skip immediately) stays ZERO.
 	subscriber
 		.update(Subscription::default().with_max(Duration::from_millis(500)))
 		.unwrap();
@@ -43,23 +44,6 @@ fn max_delay_clamped_to_cache() {
 		.update(Subscription::default().with_max(Duration::ZERO))
 		.unwrap();
 	assert_eq!(producer.subscription().unwrap().max_age(), Some(Duration::ZERO));
-}
-
-#[test]
-fn max_delay_clamped_via_every_update_path() {
-	let producer = track_producer_capped("test", Info::timed(), Duration::from_secs(2));
-	let over = Subscription::default().with_max(Duration::from_secs(10));
-
-	// The clamp lives in the aggregation, so it applies no matter which entry point
-	// wrote the raw preference. Previously only `Subscriber::update` clamped.
-	let mut subscriber = producer.subscribe(over.clone());
-	assert_eq!(producer.subscription().unwrap().max_age(), Some(Duration::from_secs(2)));
-
-	subscriber.control().update(over.clone()).unwrap();
-	assert_eq!(producer.subscription().unwrap().max_age(), Some(Duration::from_secs(2)));
-
-	subscriber.update(over).unwrap();
-	assert_eq!(producer.subscription().unwrap().max_age(), Some(Duration::from_secs(2)));
 }
 
 #[test]
@@ -1090,16 +1074,12 @@ async fn a_budget_is_measured_from_the_readers_position() {
 
 /// A history reader's group stale past the publisher's max age is named by the reader's
 /// budget, not the bound it was judged under, so its drop says the publisher's max age and
-/// no wider reader asks for it again. One a local cache ceiling below that max age decided is
-/// named by the ceiling, since upstream may still hold it.
+/// no wider reader asks for it again.
 #[kio::test]
 async fn a_group_stale_past_the_max_age_is_named_by_the_readers_budget() {
 	let short = Duration::from_millis(500);
-	let published = track_producer("test", Info::timed().with_max_age(short));
-	let capped = track_producer_capped("test", Info::timed().with_max_age(Duration::from_secs(60)), short);
-	for (mut producer, named) in [(published, Duration::MAX), (capped, short)] {
-		assert_eq!(stalled_under(&mut producer).await, Some(named));
-	}
+	let mut producer = track_producer("test", Info::timed().with_max_age(short));
+	assert_eq!(stalled_under(&mut producer).await, Some(Duration::MAX));
 }
 
 /// What a history reader's group, left open, is judged stale under once two seconds of groups
@@ -1732,7 +1712,6 @@ fn an_evicted_live_edge_convicts_nothing() {
 	let drift = Drift {
 		asked: Budget::uniform(Duration::ZERO),
 		budget: Budget::uniform(Duration::ZERO),
-		naming: None,
 		bound: None,
 		edge: state.drift_edge(&Servable::ALL),
 		judged: Some(Servable::ALL),

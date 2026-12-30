@@ -4,7 +4,6 @@
 import { AudioConfig } from "@moq/hang/catalog";
 import { Duration } from "@moq/clock";
 import { Format as Format_1 } from "@moq/hang/container";
-import { Group } from "@moq/net";
 import { Track } from "@moq/net";
 import { VideoConfig } from "@moq/hang/catalog";
 
@@ -16,7 +15,6 @@ export namespace Legacy {
 		constructor(config: AudioConfig | VideoConfig | "audio" | "data" | "video");
 		decode(frame: Uint8Array): Frame[];
 		end(frame: Frame): Duration | undefined;
-		finishGroup(group: Group.Producer, end?: Duration): void;
 		readonly kind: "audio" | "data" | "video";
 	}
 	export { Frame };

@@ -22,7 +22,7 @@ pub struct TestRelay {
 /// The [`Config`] [`test_relay`] starts: ephemeral loopback ports, a generated
 /// certificate, public access to every path, and an unbounded cache.
 ///
-/// Adjust it, such as `stats.enabled = true`, then pass it to [`TestRelay::start`].
+/// Adjust it, such as `stats.mode = Some(stats::Mode::Full)`, then pass it to [`TestRelay::start`].
 pub fn test_config() -> Config {
 	let mut config = Config::default();
 	config.drain_timeout = Some(std::time::Duration::ZERO.into());

@@ -1154,7 +1154,8 @@ pub(crate) fn explicit_publish(stage: &Command, moq: &MoqSide) -> Option<anyhow:
 			None => name.as_str(),
 		};
 		// Keep this derivation in step with `program_broadcast` in moq-mux's TS importer.
-		let stem = stem.strip_suffix('/').unwrap_or(stem).to_string();
+		let separator = moq_net::path::parts(stem).next_back() == Some("");
+		let stem = stem.strip_suffix('/').filter(|_| separator).unwrap_or(stem).to_string();
 		Some(Ok(ExplicitPublish::Programs { name: path, stem }))
 	} else {
 		Some(Ok(ExplicitPublish::Broadcast(path)))
@@ -1322,7 +1323,7 @@ fn spawn_import(
 	finishing: &mut Finishing,
 ) -> anyhow::Result<Option<Publish>> {
 	let metrics_path = import.metrics.clone();
-	if let ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) = &import.source
+	if let ImportSource::Webrtc(webrtc) = &import.source
 		&& webrtc.connect.is_some()
 	{
 		reject_listener_cors(&webrtc.cors, "import webrtc")?;
@@ -1419,7 +1420,7 @@ fn spawn_import(
 					rtsp::connect_import(target(name), rtsp.connect),
 				));
 			}
-			ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) => {
+			ImportSource::Webrtc(webrtc) => {
 				if let Some(addr) = webrtc.listen {
 					let name = require_broadcast(name, "import webrtc --listen")?;
 					gateways.spawn(with_metrics(
@@ -1549,7 +1550,7 @@ fn spawn_export(
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 	finishing: &mut Finishing,
 ) -> anyhow::Result<()> {
-	if let ExportSink::Webrtc(webrtc) | ExportSink::Rtc(webrtc) = &export.sink
+	if let ExportSink::Webrtc(webrtc) = &export.sink
 		&& webrtc.connect.is_some()
 	{
 		reject_listener_cors(&webrtc.cors, "export webrtc")?;
@@ -1632,7 +1633,7 @@ fn spawn_export(
 					));
 				}
 			}
-			ExportSink::Webrtc(webrtc) | ExportSink::Rtc(webrtc) => {
+			ExportSink::Webrtc(webrtc) => {
 				if let Some(addr) = webrtc.listen {
 					let name = require_broadcast(name, "export webrtc --listen")?;
 					tasks.spawn(with_metrics(

@@ -137,12 +137,6 @@ pub struct Cache {
 	/// Also what owns the headroom governor; see the type docs.
 	pub pool: cache::Pool,
 
-	/// Explicitly configured idle window, before applying the default.
-	#[deprecated(
-		note = "The relay no longer caps track max_age. There is no replacement ceiling. Use pool.expiry() for idle reclamation."
-	)]
-	pub duration: Option<Duration>,
-
 	/// The headroom governor, not yet running.
 	pub(crate) governor: Option<futures_util::future::BoxFuture<'static, ()>>,
 }
@@ -157,10 +151,6 @@ impl Config {
 	/// sampling memory behind.
 	///
 	/// Refuses a zero `headroom`: "none" is what turns the governor off.
-	#[expect(
-		deprecated,
-		reason = "Keep the explicitly configured duration available to embedders"
-	)]
 	pub fn init(&self) -> anyhow::Result<Cache> {
 		let headroom = match self.headroom {
 			Some(headroom) => headroom,
@@ -168,7 +158,7 @@ impl Config {
 		};
 		let headroom = headroom.resolve_nonzero("cache.headroom")?;
 		let capacity = self.capacity.map(|capacity| capacity.resolve()).transpose()?.flatten();
-		let duration = self.duration.map(Into::into);
+		let duration: Option<Duration> = self.duration.map(Into::into);
 		let pins = match self.pins {
 			Some(pins) => pins,
 			None => DEFAULT_PINS.parse().expect("the default pin budget parses"),
@@ -208,7 +198,6 @@ impl Config {
 
 		Ok(Cache {
 			pool,
-			duration,
 			governor: governed,
 		})
 	}
@@ -217,11 +206,9 @@ impl Config {
 impl Cache {
 	/// A pool with no byte budget, reclaiming groups only after the standard idle window,
 	/// for an embedder or test that bounds memory some other way
-	#[expect(deprecated, reason = "the deprecated field still has to be set")]
 	pub fn unbounded() -> Self {
 		Self {
 			pool: cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY)),
-			duration: None,
 			governor: None,
 		}
 	}

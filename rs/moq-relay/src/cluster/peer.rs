@@ -477,7 +477,7 @@ pub(super) fn strip_jwt(url: &mut Url) {
 /// The modern form is a full URL, e.g. `https://host/?jwt=TOKEN`, which is used
 /// verbatim. A bare host or `host:port` is wrapped in `https://.../` for
 /// `--cluster-api-url` lists; user-supplied `--cluster-connect` entries
-/// refuse that form through [`Config::deprecated`].
+/// refuse that form through [`Config::check_dials`].
 pub(super) fn peer_url(peer: &str) -> anyhow::Result<Url> {
 	// A full URL has a scheme separator; a bare host or `host:port` does not
 	// (and `Url::parse` would otherwise mis-read `host:port` as scheme `host`).
@@ -502,11 +502,4 @@ pub(super) fn normalize_peer(url: &mut Url) -> anyhow::Result<()> {
 		"the /.cluster path is reserved for LAN discovery"
 	);
 	Ok(())
-}
-
-/// Whether a peer string uses the released bare-host / `host:port` form rather
-/// than a full URL. Used so [`Config::deprecated`] can refuse
-/// `--cluster-connect` entries that still use it.
-pub(super) fn is_legacy_peer(peer: &str) -> bool {
-	!peer.contains("://")
 }

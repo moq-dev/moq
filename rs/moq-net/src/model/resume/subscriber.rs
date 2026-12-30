@@ -726,12 +726,6 @@ impl Subscriber {
 		serving.and_then(|serving| serving.max_age_bound())
 	}
 
-	/// The local cache ceiling the serving copy judges by; see [`track::Subscriber::ceiling`].
-	pub(in super::super) fn ceiling(&self) -> Option<std::time::Duration> {
-		let serving = self.reader().copies.last().map(|copy| copy.track.clone());
-		serving.and_then(|serving| serving.ceiling())
-	}
-
 	/// The parts of `run` the serving copy still holds as a received stale run; see
 	/// [`track::Subscriber::stale_held`].
 	pub(in super::super) fn stale_held(&self, run: std::ops::Range<u64>) -> RangeSet<u64> {

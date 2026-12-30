@@ -67,7 +67,8 @@ fn check_fields(namespace: &Path) -> Result<(), EncodeError> {
 	// Each segment is one field, and the fields drop the path's separators and escapes, so
 	// `Path::MAX_BYTES` already bounds their bytes. Construction bounds a path's segments too,
 	// so this re-checks them where they reach the wire.
-	if namespace.parts().count() > Path::MAX_PARTS {
+	// TEMPORARY MIGRATION: the second check, see `path::sendable`.
+	if namespace.parts().count() > Path::MAX_PARTS || !crate::path::sendable(namespace) {
 		return Err(BoundsExceeded.into());
 	}
 	Ok(())
@@ -94,8 +95,7 @@ const _: () = assert!(Path::MAX_BYTES <= MAX_BYTES);
 /// Decode a namespace tuple, along with the sum of its field lengths.
 ///
 /// Every limit here closes the session as a PROTOCOL_VIOLATION (draft-22 section 8.7):
-/// more than 32 fields, an empty field, a field ending in `/` or holding `//` (until the previous
-/// release is gone, see `Path::new`), or more than 4096 bytes.
+/// more than 32 fields, an empty field, or more than 4096 bytes.
 /// So does a namespace too long as a [`Path`], which the draft allows but no path can hold.
 fn decode_fields(r: &mut Decoder<'_>) -> Result<(Path, usize), DecodeError> {
 	let count = r.varint()?;

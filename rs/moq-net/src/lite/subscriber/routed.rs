@@ -1109,6 +1109,11 @@ impl Routed {
 				wire.origin = Some(origin);
 				route.claims.insert(pending.id);
 			}
+			// TEMPORARY MIGRATION (see `path::sendable`): the node tells every other neighbour
+			// what it holds, and a 0.22 one would end its session on this.
+			if !crate::path::sendable(&broadcast.0) {
+				continue;
+			}
 			changes.push((broadcast, pending.change));
 		}
 		let floor = revision;
@@ -1333,7 +1338,7 @@ fn filing(
 				return Vec::new();
 			};
 			(scope.beneath(&prefix))
-				.filter_map(|p| Path::new(p.as_str()).ok())
+				.filter_map(crate::path::member)
 				.filter_map(|p| root.join(&p).ok())
 				.filter(|p| origin.publishable(p))
 				.collect()
@@ -1384,9 +1389,9 @@ fn overlapping(set: &BTreeSet<Path>, region: &Path) -> bool {
 	!set.is_empty() && (route::within_any(region, set) || route::within_set(set, region).next().is_some())
 }
 
-/// Grant members too long for a path cannot be requested.
+/// Grant members no session can ask about (see [`crate::path::member`]) are never requested.
 fn paths<'a>(members: impl Iterator<Item = &'a crate::Prefix>) -> BTreeSet<Path> {
-	members.filter_map(|p| Path::new(p.as_str()).ok()).collect()
+	members.filter_map(crate::path::member).collect()
 }
 
 #[cfg(test)]

@@ -70,13 +70,6 @@ export class Format implements ContainerFormat {
 		if (typeof config !== "string" && "sampleRate" in config) this.#duration = packetDuration(config);
 	}
 
-	/** @deprecated No container trailer is needed. Close the group with `group.finishAt(end)` in track ticks. */
-	// fallow-ignore-next-line unused-class-member
-	finishGroup(group: Moq.Group.Producer, end?: Duration) {
-		void group;
-		void end;
-	}
-
 	/** Return the video-frame or audio-source endpoint for an empty codec payload. */
 	end(frame: Frame): Duration | undefined {
 		return this.kind !== "data" && frame.payload.byteLength === 0 ? frame.timestamp : undefined;

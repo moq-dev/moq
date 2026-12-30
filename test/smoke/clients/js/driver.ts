@@ -119,11 +119,10 @@ try {
 			while (Date.now() < deadline) {
 				frames = await page.evaluate(() => {
 					const w = document.querySelector("moq-watch") as unknown as {
-						video?: { out?: { stats?: { peek(): { frames?: number; frameCount?: number } | undefined } } };
+						video?: { out?: { stats?: { peek(): { frames?: number } | undefined } } };
 					} | null;
 					const stats = w?.video?.out?.stats?.peek();
-					// TODO(0.22): drop `frameCount` once the published @moq/watch names it `frames`.
-					return stats?.frames ?? stats?.frameCount ?? 0;
+					return stats?.frames ?? 0;
 				});
 				if (frames > 0) break;
 				await new Promise((r) => setTimeout(r, 250));

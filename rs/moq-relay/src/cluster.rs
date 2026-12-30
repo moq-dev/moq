@@ -267,8 +267,7 @@ impl Cluster {
 			#[cfg(feature = "_test")]
 			sim,
 		} = options;
-		let deprecated = config.deprecated();
-		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
+		config.check_dials()?;
 		// Reject a repeated static identity with conflicting policy up front,
 		// matching the `--cluster-api-url` validation, instead of silently
 		// keeping the first entry when dials spawn.
@@ -279,7 +278,6 @@ impl Cluster {
 		let cluster_tier = crate::configured_tier(config.tier.clone()).context("invalid --cluster-tier")?;
 		peer.quic.validate()?;
 		config.lan.validate()?;
-		config.check_dials()?;
 		let stats_paths = stats.check(&config)?;
 		let mut work = kio::Tasks::new();
 		let mut origin_config = origin::Config::default();

@@ -1086,23 +1086,6 @@ impl Server {
 			None => router,
 		}
 	}
-
-	/// Serve on a TCP listener until the task is dropped.
-	#[deprecated(
-		note = "never closes a stalled connection; serve `router()` on a listener that does, such as `moq_relay::listener::Server`"
-	)]
-	pub async fn serve(&self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
-		axum::serve(listener, self.router()).await
-	}
-
-	/// Serve on a unix listener until the task is dropped.
-	#[cfg(unix)]
-	#[deprecated(
-		note = "never closes a stalled connection; serve `router()` on a listener that does, such as `moq_relay::listener::Server`"
-	)]
-	pub async fn serve_unix(&self, listener: tokio::net::UnixListener) -> std::io::Result<()> {
-		axum::serve(listener, self.router()).await
-	}
 }
 
 /// Pass only a request whose HTTP Basic password is `secret`; the user name is ignored.

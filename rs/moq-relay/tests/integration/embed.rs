@@ -438,7 +438,7 @@ async fn srt_feed(quic: SocketAddr, srt: &Srt, webrtc: &WebRtc) {
 #[derive(usage_rs::Cli, Clone, Debug, Default, serde::Deserialize)]
 #[serde(default)]
 #[usage(name = "embedded-relay", unknown_flags = "error", args_override_self = false)]
-#[usage(settings)]
+#[usage(settings, unknown_env(prefix = "MOQ_"))]
 struct EmbeddedConfig {
 	#[usage(flatten)]
 	#[serde(flatten)]
@@ -450,11 +450,10 @@ struct EmbeddedConfig {
 
 /// A flattened relay merges its settings without resetting the embedder's flags.
 #[test]
-#[expect(deprecated, reason = "tests cover the legacy stats.enabled compatibility input")]
 fn embedded_cli_merges_only_relay_settings() {
 	let dir = tempfile::tempdir().unwrap();
 	let path = dir.path().join("relay.toml");
-	std::fs::write(&path, "[cluster]\nmax_hops = 7\n[stats]\nenabled = false\n").unwrap();
+	std::fs::write(&path, "[cluster]\nmax_hops = 7\n[stats]\nmode = \"off\"\n").unwrap();
 	let (mut parsed, cli) = EmbeddedConfig::parse_from_with_settings(&[
 		path.as_os_str(),
 		std::ffi::OsStr::new("--worker-name"),
@@ -467,16 +466,13 @@ fn embedded_cli_merges_only_relay_settings() {
 	assert_eq!(parsed.worker_name.as_deref(), Some("recorder"));
 	assert_eq!(parsed.relay.cluster.max_hops, Some(9));
 	assert_eq!(parsed.relay.source("cluster.max_hops"), Some("--cluster-max-hops"));
-	assert_eq!(parsed.relay.stats.enabled, Some(false));
-	assert!(parsed.relay.source("stats.enabled").unwrap().contains("enabled"));
+	assert_eq!(parsed.relay.stats.mode, Some(moq_relay::stats::Mode::Off));
+	assert!(parsed.relay.source("stats.mode").unwrap().contains("mode"));
 	// The explicit file value means the same as the runtime default, but can be told from it.
 	let (mut defaults, cli) = EmbeddedConfig::parse_from_with_settings(&[]).unwrap();
 	defaults.relay.merge(&cli).unwrap();
-	assert_eq!(defaults.relay.stats.enabled, None);
-	assert_ne!(
-		defaults.relay.source("stats.enabled"),
-		parsed.relay.source("stats.enabled")
-	);
+	assert_eq!(defaults.relay.stats.mode, None);
+	assert_ne!(defaults.relay.source("stats.mode"), parsed.relay.source("stats.mode"));
 }
 
 /// A composed CLI refuses obsolete file keys before constructing a relay or initializing logging.
@@ -486,9 +482,8 @@ fn embedded_loader_refuses_obsolete_file_settings() {
 	let path = dir.path().join("relay.toml");
 	std::fs::write(&path, "[server]\nbind = \"127.0.0.1:0\"\n").unwrap();
 	let (mut parsed, cli) = EmbeddedConfig::parse_from_with_settings(&[path.as_os_str()]).unwrap();
-	let error = parsed.relay.merge(&cli).unwrap_err();
-	assert!(error.to_string().contains("[server]"), "{error}");
-	assert!(error.to_string().contains("[listen]"), "{error}");
+	let error = format!("{:#}", parsed.relay.merge(&cli).unwrap_err());
+	assert!(error.contains("unknown field `server`"), "{error}");
 }
 
 #[tokio::test]

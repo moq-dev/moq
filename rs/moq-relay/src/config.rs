@@ -20,6 +20,10 @@ use crate::{internal, web};
 /// a private `Cli` that adds those program-level parts; [`spec`] exposes the
 /// resulting command line.
 ///
+/// Usage refuses an unknown environment variable only at the program level, so an embedder's own
+/// `Cli` needs `#[usage(unknown_env(prefix = "MOQ_"))]`, or a misspelled or removed `MOQ_*`
+/// setting is ignored.
+///
 /// Plain data: what no flag or file can say goes on the [`Builder`](crate::Builder) from
 /// [`Relay::builder`](crate::Relay::builder).
 #[derive(usage_rs::Args, Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -32,26 +36,10 @@ pub struct Config {
 	#[serde(default)]
 	pub connect: moq_tokio::connect::Config,
 
-	/// The released `[client]` table, kept so [`Config::resolve`] can name `[connect]`.
-	#[serde(default, skip_serializing)]
-	#[usage(skip)]
-	pub(crate) client: Option<moq_tokio::connect::Peer>,
-
-	/// The released `--connect` and `--connect-token`, which the relay never dialed:
-	/// parsed only so [`Config::resolve`] can name `[cluster]` instead.
-	#[usage(flatten)]
-	#[serde(skip)]
-	pub(crate) target: Target,
-
 	/// The QUIC/TLS configuration for the server.
 	#[usage(flatten, help_heading = "Listen")]
 	#[serde(default)]
 	pub listen: crate::listen::Config,
-
-	/// The released `[server]` table, kept so [`Config::resolve`] can name `[listen]`.
-	#[serde(default, skip_serializing)]
-	#[usage(skip)]
-	pub(crate) server: Option<crate::listen::Config>,
 
 	/// Authentication configuration.
 	#[usage(flatten, help_heading = "Auth")]
@@ -183,21 +171,6 @@ struct Cli {
 	/// Use alone to GET an HTTP(S) URL (default path /health). Exit 0 on 2xx, 1 otherwise.
 	#[usage(long = "healthcheck", value_name = "URL")]
 	healthcheck: Option<String>,
-}
-
-/// The released dial-target flags a relay never read, kept hidden to name their replacement.
-#[derive(usage_rs::Args, Clone, Debug, Default, PartialEq)]
-#[usage(unknown_flags = "error", args_override_self = false)]
-pub(crate) struct Target {
-	#[usage(name = "connect", long = "connect", env = "MOQ_CONNECT", hide = true)]
-	url: Option<String>,
-	#[usage(
-		name = "connect-token",
-		long = "connect-token",
-		env = "MOQ_CONNECT_TOKEN",
-		hide = true
-	)]
-	tokens: Option<String>,
 }
 
 /// The `moq-relay` binary's own command-line spec: every flag and environment
@@ -356,7 +329,7 @@ impl Config {
 		}
 	}
 
-	/// Load this relay's optional file, merge explicit CLI and environment values, and refuse obsolete settings.
+	/// Load this relay's optional file, merge explicit CLI and environment values.
 	///
 	/// Call once after the embedding CLI's `parse_from_with_settings`; only this relay
 	/// fragment is replaced, so the root's CLI-only fields retain their parsed values.
@@ -388,14 +361,12 @@ impl Config {
 		self.merge_into(cli, &usage_rs::config::EnvLayer::from_process(), file)
 	}
 
-	/// Record CLI and environment provenance and refuse obsolete settings.
+	/// Record CLI and environment provenance.
 	/// Without a file, the parser has already populated every value.
 	#[cfg(not(feature = "toml"))]
 	pub fn merge(&mut self, cli: &usage_rs::config::CliLayer) -> anyhow::Result<()> {
 		use usage_rs::config::{EnvLayer, Layers, resolve};
 
-		let deprecated = self.deprecated();
-		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		let env = EnvLayer::from_process();
 		let resolved =
 			resolve(crate::settings(), Layers::new().then(cli).then(&env)).map_err(|err| anyhow::anyhow!("{err}"))?;
@@ -414,7 +385,6 @@ impl Config {
 		env: &usage_rs::config::EnvLayer,
 		file: Option<moq_tokio::cli::FileSource<'_>>,
 	) -> anyhow::Result<()> {
-		let mut deprecated = self.deprecated();
 		// It has no TOML form, so the merge below would fail on it without saying what to do.
 		anyhow::ensure!(
 			!matches!(
@@ -431,8 +401,6 @@ impl Config {
 		}
 		.apply(self.clone())
 		.map_err(|err| anyhow::anyhow!("{err}"))?;
-		deprecated.extend(merged.deprecated());
-		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		*self = merged;
 		self.origins = resolved;
 		Ok(())
@@ -446,65 +414,11 @@ impl Config {
 }
 
 impl Config {
-	/// The released spellings in use across every section, each paired with what
-	/// replaced it.
-	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut deprecated = self.quic.deprecated();
-		deprecated.extend(self.listen.deprecated());
-		deprecated.extend(self.connect.deprecated());
-		deprecated.extend(self.cluster.deprecated());
-		if let Some(server) = &self.server {
-			deprecated.toml("[server]", "[listen]", None);
-			deprecated.extend(server.deprecated());
-		}
-		if let Some(client) = &self.client {
-			deprecated.toml("[client]", "[connect]", None);
-			deprecated.extend(client.config.deprecated());
-			// `[connect]` has no target: a released peer URL or token belongs in `[cluster]`.
-			if client.target.url.is_some() || !client.target.deprecated().is_empty() {
-				deprecated.toml(
-					"[client] url",
-					"cluster.connect",
-					Some("the relay dials only its cluster peers"),
-				);
-			}
-			if !client.target.tokens.is_empty() {
-				deprecated.toml(
-					"[client] tokens",
-					"a `token` on a cluster.connect peer",
-					Some("cluster.token takes a token file path"),
-				);
-			}
-		}
-		if self.target.url.is_some() {
-			deprecated.changed(
-				"--connect",
-				Some("MOQ_CONNECT"),
-				"--cluster-connect / MOQ_CLUSTER_CONNECT",
-				"the relay dials only its cluster peers",
-			);
-		}
-		if self.target.tokens.is_some() {
-			deprecated.changed(
-				"--connect-token",
-				Some("MOQ_CONNECT_TOKEN"),
-				"a `token` on a cluster.connect peer",
-				"or a token file path in --cluster-token / MOQ_CLUSTER_TOKEN",
-			);
-		}
-		deprecated
-	}
-
 	/// Check every setting against the others, then apply the relay's own defaults.
 	///
 	/// The one place settings that span sections are checked, so none is accepted
-	/// here and then ignored or refused later. Released spellings are refused
-	/// first because they configure nothing: a relay that booted anyway would be
-	/// serving on defaults, with the deployment's own `--server-bind` and TLS
-	/// material silently absent.
+	/// here and then ignored or refused later.
 	pub(crate) fn resolve(mut self, hooks: Hooks) -> anyhow::Result<Resolved> {
-		let deprecated = self.deprecated();
-		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		// First, since the sockets settle `runtime.workers`, which the checks below read.
 		hooks
 			.sockets
@@ -808,5 +722,4 @@ impl Resolved {
 }
 
 #[cfg(test)]
-#[expect(deprecated, reason = "tests cover the legacy stats.enabled compatibility input")]
 mod tests;

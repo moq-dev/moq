@@ -121,12 +121,7 @@ fn an_encoded_separator_stays_in_its_broadcast_segment() {
 		("/project%2Fprivate/master.m3u8", r"project\/private"),
 		("/a%5Cb/master.m3u8", r"a\\b"),
 	] {
-		// Until the previous release is gone, a trailing escaped `/` is refused as a path,
-		// which reaches `project/private` no more than a whole segment does.
-		let Some(route) = Route::parse(url) else {
-			assert!(moq_net::Path::new(broadcast).is_err(), "{url}");
-			continue;
-		};
+		let route = Route::parse(url).unwrap_or_else(|| panic!("refused {url}"));
 		assert_eq!(route.broadcast.as_str(), broadcast, "{url}");
 		assert!(
 			!route

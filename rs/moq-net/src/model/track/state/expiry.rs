@@ -938,7 +938,7 @@ impl TrackState {
 		run: ops::Range<u64>,
 		hole: &Hole,
 	) -> (ops::Range<u64>, Hole) {
-		named_settled(asked, self.max_age_bound(), self.stale_naming_bound(), run, hole)
+		named_settled(asked, self.max_age_bound(), run, hole)
 	}
 
 	/// The lowest key a reader asking `budget` judges. A finite subscription cannot admit a

@@ -1,7 +1,5 @@
 //! How clients keep reaching one server whose address is shared.
 
-use crate::cli::Deprecated;
-
 /// How each client's packets keep reaching this server when others share its address, as
 /// behind anycast or a load balancer (`--listen-preferred-*`, `--listen-lb-*`).
 ///
@@ -44,126 +42,9 @@ pub struct Routing {
 	#[usage(flatten)]
 	#[serde(default)]
 	pub lb: LoadBalancer,
-
-	/// The released spellings and their env vars, kept parsing but hidden. Never read as
-	/// settings: [`Routing::deprecated`] names what replaced each one.
-	#[usage(flatten)]
-	#[serde(skip)]
-	pub(crate) legacy: Legacy,
-}
-
-/// The released `--server-*` flags from before the accept side was named `listen`, and
-/// the `--listen-quic-lb-*` ones from before they joined their `[listen.lb]` table.
-///
-/// Separate args rather than Usage aliases, since they carry their original env vars.
-#[derive(Clone, Debug, Default, PartialEq, usage_rs::Args)]
-#[usage(unknown_flags = "error", args_override_self = false)]
-pub(crate) struct Legacy {
-	#[usage(
-		name = "server-preferred-v4",
-		long = "server-preferred-v4",
-		env = "MOQ_SERVER_PREFERRED_V4",
-		hide = true
-	)]
-	preferred_v4: Option<std::net::SocketAddrV4>,
-
-	#[usage(
-		name = "server-preferred-v6",
-		long = "server-preferred-v6",
-		env = "MOQ_SERVER_PREFERRED_V6",
-		hide = true
-	)]
-	preferred_v6: Option<std::net::SocketAddrV6>,
-
-	#[usage(
-		name = "server-quic-lb-id",
-		long = "server-quic-lb-id",
-		env = "MOQ_SERVER_QUIC_LB_ID",
-		hide = true
-	)]
-	lb_id: Option<crate::quic::ServerId>,
-
-	#[usage(
-		name = "server-quic-lb-nonce",
-		long = "server-quic-lb-nonce",
-		env = "MOQ_SERVER_QUIC_LB_NONCE",
-		hide = true
-	)]
-	lb_nonce: Option<usize>,
-
-	#[usage(
-		name = "listen-quic-lb-id",
-		long = "listen-quic-lb-id",
-		env = "MOQ_LISTEN_QUIC_LB_ID",
-		hide = true
-	)]
-	quic_lb_id: Option<crate::quic::ServerId>,
-
-	#[usage(
-		name = "listen-quic-lb-nonce",
-		long = "listen-quic-lb-nonce",
-		env = "MOQ_LISTEN_QUIC_LB_NONCE",
-		hide = true
-	)]
-	quic_lb_nonce: Option<usize>,
-}
-
-impl Legacy {
-	/// The released spellings in use, each paired with what replaced it.
-	fn deprecated(&self) -> Deprecated {
-		let mut found = Deprecated::default();
-		if self.preferred_v4.is_some() {
-			found.flag(
-				"--server-preferred-v4",
-				Some("MOQ_SERVER_PREFERRED_V4"),
-				"--listen-preferred-v4 / MOQ_LISTEN_PREFERRED_V4",
-			);
-		}
-		if self.preferred_v6.is_some() {
-			found.flag(
-				"--server-preferred-v6",
-				Some("MOQ_SERVER_PREFERRED_V6"),
-				"--listen-preferred-v6 / MOQ_LISTEN_PREFERRED_V6",
-			);
-		}
-		if self.lb_id.is_some() {
-			found.flag(
-				"--server-quic-lb-id",
-				Some("MOQ_SERVER_QUIC_LB_ID"),
-				"--listen-lb-id / MOQ_LISTEN_LB_ID",
-			);
-		}
-		if self.lb_nonce.is_some() {
-			found.flag(
-				"--server-quic-lb-nonce",
-				Some("MOQ_SERVER_QUIC_LB_NONCE"),
-				"--listen-lb-nonce / MOQ_LISTEN_LB_NONCE",
-			);
-		}
-		if self.quic_lb_id.is_some() {
-			found.flag(
-				"--listen-quic-lb-id",
-				Some("MOQ_LISTEN_QUIC_LB_ID"),
-				"--listen-lb-id / MOQ_LISTEN_LB_ID",
-			);
-		}
-		if self.quic_lb_nonce.is_some() {
-			found.flag(
-				"--listen-quic-lb-nonce",
-				Some("MOQ_LISTEN_QUIC_LB_NONCE"),
-				"--listen-lb-nonce / MOQ_LISTEN_LB_NONCE",
-			);
-		}
-		found
-	}
 }
 
 impl Routing {
-	/// Every released spelling this group was parsed from, each paired with what replaced it.
-	pub fn deprecated(&self) -> Deprecated {
-		self.legacy.deprecated()
-	}
-
 	/// Refuse a setting whose companions are missing.
 	pub fn validate(&self) -> crate::Result<()> {
 		if self.lb.nonce.is_some() && self.lb.id.is_none() {

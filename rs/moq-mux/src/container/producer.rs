@@ -467,7 +467,6 @@ trait Rendition<R>: Send + Sync {
 	fn current(&self) -> crate::Result<Option<R>>;
 	fn replace(&mut self, config: R) -> crate::Result<()>;
 	fn replace_on_drop(&mut self, config: R) -> crate::Result<()>;
-	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()>;
 	fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()>;
 	fn finish(&mut self, span: crate::catalog::Span, track: &moq_net::track::Producer) -> crate::Result<()>;
 	fn expire(&self, edge: Option<moq_net::Timestamp>);
@@ -526,10 +525,6 @@ where
 
 	fn replace_on_drop(&mut self, config: R) -> crate::Result<()> {
 		self.replace_on_drop(config)
-	}
-
-	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()> {
-		self.supply_bitrate(bitrate)
 	}
 
 	fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()> {
@@ -686,16 +681,6 @@ where
 	/// [`Self::reconfigure`] to rotate to a fresh track in that case.
 	pub fn set(&mut self, config: R) -> crate::Result<()> {
 		self.rendition.as_mut().ok_or(crate::Error::NotPublished)?.set(config)
-	}
-
-	/// Advertise `bitrate` as the rendition's maximum, such as an encoder's retuned target. Every
-	/// other published field stays as it is.
-	#[deprecated(note = "set `bitrate` through `modify()` and commit the guard")]
-	pub fn set_bitrate(&mut self, bitrate: u64) -> crate::Result<()> {
-		self.rendition
-			.as_mut()
-			.ok_or(crate::Error::NotPublished)?
-			.supply_bitrate(bitrate)
 	}
 
 	/// Modify the published catalog config.

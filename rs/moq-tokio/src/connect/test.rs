@@ -12,24 +12,6 @@ fn auth_statuses_are_terminal() {
 	assert_eq!(ConnectError::from_status_u16(403), Some(ConnectError::Forbidden));
 }
 
-/// Released TOML keys still parse so the process can name the replacements, but
-/// they configure nothing.
-#[test]
-fn released_toml_keys_are_reported_not_applied() {
-	let dial: Peer = toml::from_str(
-		r#"
-connect = "https://relay.example/anon"
-failover_delay = "1s"
-"#,
-	)
-	.expect("parse");
-	assert!(dial.target.url.is_none());
-	assert_eq!(dial.config.resolve().race, DEFAULT_RACE);
-	let reported = dial.deprecated().to_string();
-	assert!(reported.contains("connect -> url"), "{reported}");
-	assert!(reported.contains("failover_delay -> race"), "{reported}");
-}
-
 #[test]
 fn non_auth_statuses_are_not_terminal() {
 	for status in [400, 404, 500] {

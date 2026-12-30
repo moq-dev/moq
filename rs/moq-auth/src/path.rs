@@ -24,16 +24,16 @@ pub(crate) fn validate(root: &str) -> crate::Result<()> {
 	Ok(())
 }
 
-/// Refuse a root `moq_net::Path::new` would, so a token or key scope is never minted for a
-/// root no session can dial.
+/// Refuse a root no `moq_net` session can publish or request at, so a token or key scope is
+/// never minted for one.
 pub(crate) fn signable(root: &str) -> crate::Result<()> {
 	validate(root)?;
-	// TEMPORARY MIGRATION, delete with `moq_net::Path`'s at the next version cut: the previous
-	// release splits at every `/`, escaped or not, so `moq_net::Path` refuses a `//` or a
-	// trailing `/` even when a `\` escapes it.
+	// TEMPORARY MIGRATION, delete with `sendable` in `moq_net::path` at the 0.24 version cut: 0.22
+	// splits at every `/`, escaped or not, so a session refuses to send a `//` or a trailing `/`
+	// even when a `\` escapes it.
 	if root.ends_with('/') || root.contains("//") {
 		return Err(crate::Error::InvalidRoot(format!(
-			"{root:?} contains a `//` or a trailing `/`, which the previous release re-spells"
+			"{root:?} contains a `//` or a trailing `/`, which 0.22 refuses"
 		)));
 	}
 	Ok(())

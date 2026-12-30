@@ -5037,9 +5037,8 @@ test("an empty group's declared span bounds its neighbors", () => {
 	track.close();
 });
 
-// TEMPORARY MIGRATION, delete in 0.23: only a received copy's group may share the next start with its
-// last frame, whichever lands first. Mirrors the Rust `only_a_received_group_shares_the_next_start`.
-test("only a received group's frame shares the next group's start", () => {
+// Mirrors the Rust `overlapping_calls_are_refused`.
+test("no group's frame reaches the next group's start", () => {
 	const at = (ms: number) => ({ timestamp: Timestamp.fromMillis(ms), payload: enc.encode("x") });
 	for (const received of [true, false]) {
 		const make = () => {
@@ -5054,18 +5053,15 @@ test("only a received group's frame shares the next group's start", () => {
 			};
 			return { track, open };
 		};
-		const check = (write: () => unknown) =>
-			received ? expect(write).not.toThrow() : expect(write).toThrow(TimestampMismatch);
 
 		const inOrder = make();
 		inOrder.open(10).writeFrame(at(20));
-		check(() => inOrder.open(20));
+		expect(() => inOrder.open(20)).toThrow(TimestampMismatch);
 
 		const overtaken = make();
 		const lower = overtaken.open(10);
 		overtaken.open(20);
-		check(() => lower.writeFrame(at(20)));
-		expect(() => lower.writeFrame(at(21))).toThrow(TimestampMismatch);
+		expect(() => lower.writeFrame(at(20))).toThrow(TimestampMismatch);
 		expect(() => lower.finishAt(21n)).toThrow(TimestampMismatch);
 
 		// Never a start inside a span, nor below a frame.

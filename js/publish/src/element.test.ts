@@ -331,27 +331,6 @@ test("disabling a lent connection suspends the element", async () => {
 	}
 });
 
-// Ignoring the replaced attribute would publish the camera an `invisible` page meant to hide.
-test("the replaced invisible attribute suspends the element", async () => {
-	const el = new MoqPublish();
-	try {
-		el.connectedCallback();
-		await settle();
-		expect(() => el.attributeChangedCallback("invisible", null, "")).toThrow('visible="never"');
-		await settle();
-		expect(el.connection.enabled.peek()).toBe(false);
-		el.attributeChangedCallback("invisible", "", null);
-		await settle();
-		expect(el.connection.enabled.peek()).toBe(true);
-		expect(() => {
-			Reflect.set(el, "invisible", true);
-		}).toThrow("visible");
-		expect(el.visible).toBe("never");
-	} finally {
-		el.close();
-	}
-});
-
 function installMicrophoneCapture() {
 	const original = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
 	const stop = mock(() => {});

@@ -77,10 +77,6 @@ pub struct Producer {
 	// mint their remote broadcasts with it). Unbounded by default.
 	pub(super) pool: cache::Pool,
 
-	// Max age ceiling inherited by broadcasts created under this origin (see
-	// [`Config::cache_duration`]). No ceiling by default.
-	pub(super) cache_duration: Option<Duration>,
-
 	// Ingress stats context. Broadcasts created through this producer are attributed
 	// to it (writes counted on the subscriber/ingress side). Empty (no-op) unless a
 	// session tagged this handle via [`Self::with_stats`].
@@ -140,7 +136,6 @@ impl Producer {
 	///
 	/// Poll the driver with caller-supplied time for the origin to make progress.
 	/// `moq_tokio::origin::spawn` wraps this for tokio callers.
-	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub fn new(config: Config) -> (Self, Driver) {
 		let (tasks, set) = TaskSet::new();
 		let scope = OriginScope::default();
@@ -154,7 +149,6 @@ impl Producer {
 			root: Path::default(),
 			shared: shared.clone(),
 			pool: config.pool,
-			cache_duration: config.cache_duration,
 			stats: stats::Session::default(),
 			link: Link::Local,
 			landing: Landing::default(),
@@ -310,14 +304,12 @@ impl Producer {
 
 	/// This origin's construction config, less its Node ID: an origin built from it is a
 	/// new node.
-	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub fn config(&self) -> Config {
 		let shared = self.shared.lock();
 		Config {
 			node: None,
 			max_hops: self.max_hops,
 			pool: self.pool.clone(),
-			cache_duration: self.cache_duration,
 			proxy: self.proxy,
 			update_hold: shared.update_hold,
 			standby: shared.standby,
@@ -329,7 +321,6 @@ impl Producer {
 	pub(crate) fn direct_params(&self) -> DirectParams {
 		DirectParams {
 			pool: self.pool.clone(),
-			cache_duration: self.cache_duration,
 			frames: self.frames.clone(),
 			// As `create_source` does, so a peer's or upstream's broadcast is cached as one.
 			edges: self.edges.clone().with_link(self.link),
@@ -381,7 +372,6 @@ impl Producer {
 			shared: kio::Shared::new(SendCell::new(OriginState::new(DEFAULT_UPDATE_HOLD, false))),
 			// Direct session reads still cache groups, even with discovery disabled.
 			pool: Config::default().pool,
-			cache_duration: None,
 			stats: stats::Session::default(),
 			link: Link::Local,
 			landing: Landing::default(),
@@ -443,7 +433,6 @@ impl Producer {
 
 	/// An exact route at the absolute `full` path, answering `request` on its first
 	/// announce when it is a job's.
-	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(super) fn exact(
 		&self,
 		full: Path,
@@ -478,7 +467,6 @@ impl Producer {
 		};
 		let info = broadcast::Info {
 			pool: self.pool.clone(),
-			cache_duration: self.cache_duration,
 			path: full,
 			identity: None,
 			frames: self.frames.clone(),
@@ -532,7 +520,6 @@ impl Producer {
 	/// a prefix route's requests with one of these; the requester already holds
 	/// the request's result channel, so the table never needs to resolve it.
 	/// The source takes new tracks only while `validity` holds.
-	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(crate) fn create_source(
 		&self,
 		path: Path,
@@ -543,7 +530,6 @@ impl Producer {
 		let ingress = self.stats.ingress(&full);
 		broadcast::Info {
 			pool: self.pool.clone(),
-			cache_duration: self.cache_duration,
 			path: full,
 			identity: None,
 			frames: self.frames.clone(),
@@ -602,9 +588,7 @@ impl Producer {
 		let listener = Listener {
 			id,
 			root: self.root.clone(),
-			heads: (self.allowed().iter())
-				.filter_map(|prefix| Path::new(prefix.as_str()).ok())
-				.collect(),
+			heads: (self.allowed().iter()).filter_map(path::member).collect(),
 			allowed: self.scope.allowed.clone(),
 			link: self.link,
 			landing: self.landing.clone(),
@@ -761,7 +745,6 @@ impl Producer {
 			root,
 			shared: self.shared.clone(),
 			pool: self.pool.clone(),
-			cache_duration: self.cache_duration,
 			stats: self.stats.clone(),
 			link: self.link,
 			landing: self.landing.clone(),
@@ -906,10 +889,14 @@ impl Producer {
 	) -> Result<Producer, Error> {
 		let at = self.root.join(&path::convert(at)?)?;
 		let target = self.root.join(&path::convert(target)?)?;
-		if crate::path::wire_depth(&at) > Path::MAX_PARTS || crate::path::wire_depth(&target) > Path::MAX_PARTS {
+		if at.parts().count() > Path::MAX_PARTS || target.parts().count() > Path::MAX_PARTS {
 			return Err(BoundsExceeded.into());
 		}
 		nameable(&at)?;
+		// TEMPORARY MIGRATION (see `path::sendable`).
+		if !path::sendable(&target) {
+			return Err(BoundsExceeded.into());
+		}
 		let overlaps = |a: &Path, b: &Path| a.has_prefix(b) || b.has_prefix(a);
 		// What the mount reads must all be reachable: the target itself for an exact mount, and
 		// otherwise its whole subtree, so no excluded subtree at, above, or beneath it, and no

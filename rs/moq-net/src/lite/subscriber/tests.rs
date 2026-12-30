@@ -3972,16 +3972,15 @@ fn encode_responses(version: Version, responses: impl IntoIterator<Item = lite::
 }
 
 #[kio::test]
-#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 async fn a_one_shot_fill_records_old_under_the_smaller_max_age() {
 	let version = Version::Lite07;
 	let ceiling = Duration::from_secs(2);
-	let info = track::Info::default().with_max_age(None);
 	for (bound, age, start) in [
 		(Some(ceiling), Duration::from_secs(1), Some(4)),
 		(Some(ceiling), Duration::from_secs(3), Some(5)),
 		(None, Duration::from_secs(1), None),
 	] {
+		let info = track::Info::default().with_max_age(bound);
 		let responses = encode_responses(
 			version,
 			[
@@ -3998,14 +3997,7 @@ async fn a_one_shot_fill_records_old_under_the_smaller_max_age() {
 		);
 		let session = crate::lite::test_transport::ScriptedSession::eof(responses);
 		let serve = serve_over(session, version);
-		let copy = track::Producer::new(
-			Arc::new(crate::broadcast::Info {
-				cache_duration: bound,
-				..Default::default()
-			}),
-			"video",
-			info.clone(),
-		);
+		let copy = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info.clone());
 		copy.received();
 		copy.anchored();
 		copy.set_fed(track::Fed::none());
@@ -9425,6 +9417,33 @@ async fn a_claim_resolved_too_deep_is_refused() {
 	cursor.assert_next_wait();
 	let refused = refusals(&registry);
 	assert_eq!((refused.path, refused.total()), (1, 1), "{refused:?}");
+}
+
+/// TEMPORARY MIGRATION, delete at the 0.24 version cut (see `path::sendable`): a peer that sends a
+/// path 0.22 refuses loses that broadcast alone, on every version.
+#[kio::test]
+async fn an_announce_0_22_refuses_is_declined_alone() {
+	for version in [Version::Lite04, Version::Lite05, Version::Lite06, Version::Lite07] {
+		let mut script = Vec::new();
+		if version != Version::Lite04 {
+			script = announce_script(version, &[&announce_ok(version, 0)]);
+		}
+		// This release never encodes one, so the peer's `!!` stands in for the `\/`.
+		let mut start = announce_script(version, &[&announce_start(version, "a!!")]);
+		let at = start.windows(3).position(|text| text == b"a!!").unwrap();
+		start[at..at + 3].copy_from_slice(br"a\/");
+		script.extend(start);
+		script.extend(announce_script(version, &[&announce_start(version, "c")]));
+
+		let session = crate::lite::test_transport::ScriptedSession::new(script);
+		let log = session.log.clone();
+		let (mut prefix, consumer) = root_prefix(version, session);
+		let mut cursor = consumer.routes();
+		assert!(prefix.poll(&kio::Waiter::noop()).is_pending(), "{version:?}");
+		assert!(log.closes().is_empty(), "{version:?}: {:?}", log.closes());
+		cursor.assert_next_active("c");
+		cursor.assert_next_wait();
+	}
 }
 
 /// A peer that declared no Node ID and sends a route closes the session, counted under

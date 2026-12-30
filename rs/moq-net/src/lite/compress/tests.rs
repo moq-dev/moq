@@ -172,8 +172,7 @@ fn keeps_whole_parts_across_an_escape() {
 	let suffix = decoder.start(Some(wire)).unwrap().unwrap();
 	assert_eq!(suffix.as_str(), r"room/c\\/e");
 
-	// A keep of 2 on `room/a\/b/cam-1` is the whole `a\/b` part, never `room/a\`; the
-	// previous release would read it as 3 parts.
+	// A keep of 2 on `room/a\/b/cam-1` is the whole `a\/b` part, never `room/a\`.
 	let suffix = decoder.start(Some(path(4, 2, "x"))).unwrap().unwrap();
 	assert_eq!(suffix.as_str(), r"room/a\/b/x");
 	// And one more than it has is refused.

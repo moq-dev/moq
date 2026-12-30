@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
-import { Path as NetPath } from "@moq/net";
+import { Path as NetPath, Origin } from "@moq/net";
 import { Path as PublicPath } from "./index.ts";
 import * as InternalPath from "./path.ts";
 
-// The signer and `@moq/net`'s `Path.from` agree on every root spelled with `a`, `/`, and `\`
-// up to seven characters, so a token is never minted for a root a session cannot dial, nor
-// refused for one it can.
-test("signable matches Path.from", () => {
+// The signer and `@moq/net`'s origin agree on every root spelled with `a`, `/`, and `\` up to
+// seven characters, so a token is never minted for a root nothing can be published at, nor
+// refused for one it can. Reading one takes whatever `Path.from` does.
+test("signable matches what an origin publishes", () => {
 	let roots = [""];
 	const all = [""];
 	for (let length = 1; length <= 7; length++) {
@@ -22,9 +22,13 @@ test("signable matches Path.from", () => {
 			return false;
 		}
 	};
+	const origin = new Origin.Producer();
 	for (const root of all) {
-		expect([root, accepts(() => InternalPath.signable(root))]).toEqual([root, accepts(() => NetPath.from(root))]);
+		const publishes = accepts(() => origin.claim(NetPath.from(root)).close());
+		expect([root, accepts(() => InternalPath.signable(root))]).toEqual([root, publishes]);
+		expect([root, accepts(() => InternalPath.validate(root))]).toEqual([root, accepts(() => NetPath.from(root))]);
 	}
+	origin.close();
 });
 
 test("the public path namespace exposes only normalize", async () => {

@@ -602,122 +602,40 @@ fn verbs_refuse_flags_they_never_read() {
 	}
 }
 
-/// A spelling an earlier release took stops the run, naming what replaced it, wherever it sits
-/// and however current the rest of the line is. Carrying on would run on settings nobody wrote.
+/// A retired spelling is refused, wherever it sits and however current the rest of the line is.
+/// Carrying on would run on settings nobody wrote.
 #[test]
-fn released_spellings_name_their_replacement() {
-	for (line, new) in [
-		(
-			"--client-connect http://relay export ts",
-			"--client-connect / MOQ_CLIENT_CONNECT -> --connect / MOQ_CONNECT",
-		),
-		(
-			"--client-connect-timeout 9s export ts",
-			"--client-connect-timeout / MOQ_CLIENT_CONNECT_TIMEOUT -> --connect-timeout / MOQ_CONNECT_TIMEOUT",
-		),
-		(
-			"--client-tls-fingerprint abcd1234 export ts",
-			"--client-tls-fingerprint / MOQ_CLIENT_TLS_FINGERPRINT -> --connect-tls-fingerprint / MOQ_CONNECT_TLS_FINGERPRINT",
-		),
-		(
-			"--connect http://relay --client-quic-gso=false export ts",
-			"--client-quic-gso / MOQ_CLIENT_QUIC_GSO -> --quic-gso / MOQ_QUIC_GSO",
-		),
-		(
-			"--server-bind [::]:4443 export ts",
-			"--server-bind / MOQ_SERVER_BIND -> --listen / MOQ_LISTEN",
-		),
-		(
-			"--server-tcp-bind 127.0.0.1:4444 export ts",
-			"--server-tcp-bind / MOQ_SERVER_TCP_BIND -> --listen-tcp-bind / MOQ_LISTEN_TCP_BIND",
-		),
-		("--name room import ts", "--name -> --broadcast"),
-		("publish ts", "publish -> import"),
-		("subscribe ts", "subscribe -> export"),
-		("import rtc --listen 127.0.0.1:8443", "import rtc -> import webrtc"),
-		("export rtc --listen 127.0.0.1:8443", "export rtc -> export webrtc"),
-		("import --latency-max 5s ts", "--latency-max -> --max-age"),
-		("export mkv --latency-max 1s", "--latency-max -> --delay"),
-		("export mkv --max-age 1s", "--max-age -> --delay"),
-		("export flv --latency-max 1s", "--latency-max -> --delay"),
-		("export flv --max-age 1s", "--max-age -> --delay"),
-		("export ts --latency-max 1s", "--latency-max -> --delay"),
-		("export ts --max-age 1s", "--max-age -> --delay"),
-		("export ts --linger 10s", "--linger -> --follow"),
-		(
-			"export rtmp --connect rtmp://host/live/key --max-age 1s",
-			"--max-age -> --delay",
-		),
-		("export fmp4 --max-age 1s", "--max-age -> --max-delay"),
-		("export h264 --max-age 1s", "--max-age -> --max-delay"),
-		("export h265 --max-age 1s", "--max-age -> --max-delay"),
-		("export hls --tls-cert cert.pem", "--hls-tls-cert"),
-		("export hls --server-tls-root ca.pem", "--hls-tls-root"),
-		("export hls --listen 127.0.0.1:8080", "--hls-listen"),
-		("export hls --listen-tls-cert cert.pem", "--hls-tls-cert"),
-		("export hls --listen-tls-key key.pem", "--hls-tls-key"),
-		("export hls --listen-tls-generate localhost", "--hls-tls-generate"),
-		("export hls --listen-tls-root ca.pem", "--hls-tls-root"),
+fn retired_spellings_are_refused() {
+	for line in [
+		"--client-connect http://relay export ts",
+		"--connect http://relay --client-quic-gso=false export ts",
+		"--server-bind [::]:4443 export ts",
+		"--backoff-initial 2s import ts",
+		"--goaway-redirect ignore import ts",
+		"--name room import ts",
+		"publish ts",
+		"subscribe ts",
+		"import rtc --listen 127.0.0.1:8443",
+		"export rtc --listen 127.0.0.1:8443",
+		"import --latency-max 5s ts",
+		"export mkv --latency-max 1s",
+		"export flv --max-age 1s",
+		"export ts --max-age 1s",
+		"export ts --linger 10s",
+		"export rtmp --connect rtmp://host/live/key --max-age 1s",
+		"export fmp4 --max-age 1s",
+		"export h264 --max-age 1s",
+		"export hls --tls-cert cert.pem",
+		"export hls --server-tls-root ca.pem",
+		"export hls --listen 127.0.0.1:8080",
+		"export hls --listen-tls-cert cert.pem",
 		#[cfg(feature = "capture")]
-		("import capture --no-video", "--no-video -> --video off"),
+		"import capture --no-video",
 		#[cfg(feature = "capture")]
-		("import capture --no-video=false", "--no-video -> --video off"),
-		#[cfg(feature = "capture")]
-		("import capture --no-audio", "--no-audio -> --audio off"),
-		#[cfg(feature = "capture")]
-		("import capture --no-audio=false", "--no-audio -> --audio off"),
+		"import capture --no-audio",
 	] {
-		let err = parse(line).err().unwrap_or_else(|| panic!("`{line}` parsed"));
-		assert_eq!(err.kind(), ParseErrorKind::ValueValidation, "{line}: {err}");
-		assert!(err.to_string().contains(new), "{line}: {err}");
+		assert!(parse(line).is_err(), "`{line}` parsed");
 	}
-	for (name, value) in CONNECT_SETTINGS {
-		parse(&format!("--connect-{name} {value} import ts")).unwrap();
-		let old = format!("--{name}");
-		let err = parse(&format!("{old} {value} import ts")).err().unwrap().to_string();
-		assert!(
-			err.contains(&old) && err.contains(&format!("--connect-{name}")),
-			"{err}"
-		);
-	}
-}
-
-/// The dial settings released without their `connect` prefix, as flags and as variables.
-const CONNECT_SETTINGS: [(&str, &str); 6] = [
-	("backoff-initial", "2s"),
-	("backoff-multiplier", "3"),
-	("backoff-max", "2s"),
-	("backoff-timeout", "2s"),
-	("goaway-redirect", "ignore"),
-	("goaway-handover", "2s"),
-];
-
-macro_rules! released_environment {
-	($($test:ident: $setting:literal,)*) => {
-		$(
-			#[test]
-			fn $test() {
-				let (name, value) = CONNECT_SETTINGS[$setting];
-				let name = name.replace('-', "_").to_uppercase();
-				let old = format!("MOQ_{name}");
-				if !test_env::Env::default().set(&old, value).isolate() {
-					return;
-				}
-				let err = parse("import ts").err().expect("released environment must not be ignored").to_string();
-				assert!(err.contains(&old) && err.contains(&format!("MOQ_CONNECT_{name}")), "{err}");
-			}
-		)*
-	};
-}
-
-// One test each: a variable is set in a child process running that test alone.
-released_environment! {
-	released_backoff_initial_env: 0,
-	released_backoff_multiplier_env: 1,
-	released_backoff_max_env: 2,
-	released_backoff_timeout_env: 3,
-	released_goaway_redirect_env: 4,
-	released_goaway_handover_env: 5,
 }
 
 /// A value that fails to parse never reaches `RedactedUrl`, so the parse diagnostic must hide
@@ -1305,7 +1223,7 @@ fn boolean_flags_share_one_form() {
 	}
 }
 
-/// Help and version are answered with their page, in any stage and under a released verb.
+/// Help and version are answered with their page, in any stage.
 ///
 /// The stage grammar parses each chunk itself rather than through the generated `parse()`, so
 /// it has to render them: Usage leaves those variants empty for the caller to take first.
@@ -1316,7 +1234,6 @@ fn help_and_version_render_their_page() {
 		("-h", ParseErrorKind::DisplayHelp),
 		("--version", ParseErrorKind::DisplayVersion),
 		("-V", ParseErrorKind::DisplayVersion),
-		("publish --help", ParseErrorKind::DisplayHelp),
 		("import fmp4 --help", ParseErrorKind::DisplayHelp),
 		("import hls --help", ParseErrorKind::DisplayHelp),
 		("export rtmp --help", ParseErrorKind::DisplayHelp),
@@ -1356,8 +1273,7 @@ fn help_has_no_doc_links() {
 
 	let mut seen = Vec::new();
 	walk(Cli::spec().root, "", &mut seen);
-	// The walk reaches the hidden older names, at both levels.
-	for line in ["publish", "subscribe", "import rtc", "export rtc"] {
+	for line in ["import", "export hls"] {
 		assert!(seen.iter().any(|seen| seen == line), "{line} is missing from {seen:?}");
 	}
 }

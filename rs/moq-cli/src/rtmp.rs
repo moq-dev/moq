@@ -46,27 +46,6 @@ pub struct ExportArgs {
 	/// its catalog declares, so a source sent in bursts, such as HLS segments, goes out whole.
 	#[usage(long)]
 	pub delay: Option<moq_tokio::cli::Duration>,
-
-	/// The released spelling of `--delay`.
-	#[usage(long = "max-age", hide = true)]
-	max_age: Option<moq_tokio::cli::Duration>,
-
-	/// The released spelling of `--delay`, before `--max-age`.
-	#[usage(long = "latency-max", hide = true)]
-	latency_max: Option<moq_tokio::cli::Duration>,
-}
-
-impl ExportArgs {
-	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = moq_tokio::cli::Deprecated::default();
-		if self.max_age.is_some() {
-			found.flag("--max-age", None, "--delay");
-		}
-		if self.latency_max.is_some() {
-			found.flag("--latency-max", None, "--delay");
-		}
-		found
-	}
 }
 
 /// Accept incoming RTMP publishes into the Origin as `target.name`; reject plays (import).

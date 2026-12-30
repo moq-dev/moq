@@ -110,18 +110,6 @@ pub trait RenditionConfig<E: CatalogExt>: Published {
 	}
 	/// Preserve the physical track name while updating this rendition's config.
 	fn set_track(&mut self, _track: String) {}
-	/// Formerly whether writes updated this config's estimate fields. Writes no longer do, so this is
-	/// never read, and an override returning `true` changes nothing.
-	///
-	/// To migrate, delete the override and declare the estimates (`bitrate`, `jitter`, `delay`) on
-	/// the config, through [`container::Producer::set`](crate::container::Producer::set) or
-	/// [`modify`](crate::container::Producer::modify); the catalog publishes them as declared.
-	/// [`container::Producer::estimate`](crate::container::Producer::estimate) still reports what
-	/// the writes measure.
-	#[deprecated(note = "never read: declare `bitrate`/`jitter`/`delay` on the config instead")]
-	fn detects() -> bool {
-		false
-	}
 
 	/// Insert or replace this config under `name`.
 	fn insert(self, catalog: &mut Catalog<E>, name: &str);
@@ -1147,15 +1135,6 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 		self.stage(config)?.commit()
 	}
 
-	/// Advertise `bitrate`, leaving every other field as published.
-	pub(crate) fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()> {
-		let mut config = self.config()?;
-		let mut estimate = config.estimate();
-		estimate.bitrate = Some(bitrate);
-		config.set_estimate(estimate);
-		self.replace(config)
-	}
-
 	/// Write `config` into the catalog and publish it as a dropped catalog [`Guard`](super::Guard)
 	/// does: a failed publish drops the catalog tracks rather than returning. Errors only when
 	/// `config` is refused before it reaches the catalog.
@@ -1677,11 +1656,6 @@ mod tests {
 
 		impl super::Published for Telemetry {}
 		impl RenditionConfig<TelemetryExt> for Telemetry {
-			// A legacy override still compiles and changes nothing: writes keep the declared
-			// estimates ([`writes_keep_a_custom_tracks_declared_estimates`]).
-			fn detects() -> bool {
-				true
-			}
 			fn insert(self, catalog: &mut Catalog<TelemetryExt>, name: &str) {
 				catalog.ext.telemetry.insert(name.to_string(), self);
 			}

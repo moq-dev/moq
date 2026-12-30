@@ -26,7 +26,8 @@ export function invalid(path: string): string | undefined {
 	// Pairs of `\` are escaped backslashes, so any `\` left must escape a `/`.
 	if (/\\(?!\/)/.test(path.replaceAll("\\\\", ""))) return "a path with a `\\` that escapes nothing";
 	if (path === "") return undefined;
-	if (path.startsWith("/") || path.endsWith("/") || path.includes("//")) return "a path with an empty segment";
+	// An escaped `/` is content, so only a bare one can leave a segment empty.
+	if (/^\/|\/\/|\/$/.test(path.replace(/\\./g, "x"))) return "a path with an empty segment";
 	if (parts(path).length > MAX_PARTS) return `a path past ${MAX_PARTS} segments`;
 	return undefined;
 }

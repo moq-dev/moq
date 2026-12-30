@@ -2446,9 +2446,7 @@ impl Cursor {
 
 	fn drift(&self, state: &TrackState, servable: &Servable, budget: Budget) -> Drift {
 		let bound = state.max_age_bound();
-		let naming_bound = state.stale_naming_bound();
 		Drift {
-			naming: (bound != naming_bound).then(|| budget.clone().clamped(naming_bound)),
 			budget: budget.clone().clamped(bound),
 			asked: budget,
 			bound,
@@ -2523,15 +2521,9 @@ impl Cursor {
 					// first frame wakes the read, even below the oldest cached group.
 					state.cache.wakes().watch_held(owed.start, waiter);
 					if let Some(kind) = state.poll_stale(owed.start, &drift.edge.servable, budget, None, waiter) {
-						let named = drift.named_for(owed.start, kind);
-						if let Some(naming) = &drift.naming {
-							for (run, _) in naming.runs(owed.clone()) {
-								staged
-									.borrow_mut()
-									.push((run.clone(), drift.named_for(run.start, kind)));
-							}
-						} else {
-							staged.borrow_mut().push((owed, named));
+						for (run, _) in drift.asked.runs(owed) {
+							let named = drift.named_for(run.start, kind);
+							staged.borrow_mut().push((run, named));
 						}
 						return None;
 					}
@@ -2960,7 +2952,7 @@ impl Cursor {
 				break;
 			}
 			// Named by what the reader asked, as a write-off is, whatever the publisher's bound.
-			let asked = state.stale_name(terms.budget.max_in(delivered.floor()..until));
+			let asked = terms.budget.max_in(delivered.floor()..until);
 			delivered.keep_folded(until, terms.missable, terms.named, asked);
 			Self::keep_outdated(state, delivered, until, budget);
 			delivered.fold_below(until, terms.ranges);
@@ -3703,7 +3695,7 @@ impl Cursor {
 		let Some(misses) = self.misses.as_ref() else {
 			return false;
 		};
-		if self.key_order || self.filter.fetch || drift.named(key) == Duration::MAX {
+		if self.key_order || self.filter.fetch || drift.asked.at(key) == Duration::MAX {
 			return false;
 		}
 		let state = self.state.read();

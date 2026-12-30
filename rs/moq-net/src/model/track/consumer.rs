@@ -694,8 +694,7 @@ impl Consumer {
 
 	/// Poll for group `key` falling a full `budget`, clamped to this track's max age,
 	/// behind its live edge, as a reader would judge it, whether the track holds it or not;
-	/// see `TrackState::drifted`, resolving to the budget the verdict is named by (see
-	/// `TrackState::stale_name`). Parks in this track's expiry index, so only a change that
+	/// see `TrackState::drifted`, resolving to `budget`, which names the verdict. Parks in this track's expiry index, so only a change that
 	/// can make the group stale, or land it here, wakes it. Pending for good once the track closes.
 	///
 	/// Judged against every group below the reader's exclusive local `cap`.
@@ -725,7 +724,7 @@ impl Consumer {
 			let clamped = clamp_max_delay(budget, state.max_age_bound());
 			state.cache.wakes().watch_held(key, waiter);
 			match state.poll_drifted(key, &servable, clamped, None, waiter) {
-				true => Poll::Ready(state.stale_name(budget)),
+				true => Poll::Ready(budget),
 				false => Poll::Pending,
 			}
 		})
@@ -1381,14 +1380,6 @@ impl Consumer {
 			return serving.max(routes.skips().skipped_below(key));
 		}
 		self.with_state(|state| state.map_or(0, |state| state.read().skipped_below(key)))
-	}
-
-	/// The local cache ceiling this track judges by; see [`Subscriber::ceiling`].
-	pub(crate) fn ceiling(&self) -> Option<Duration> {
-		if let Some(serving) = self.serving() {
-			return serving.ceiling();
-		}
-		self.with_backend(|state| dispatch!(state?, |channel| channel.read().stale_naming_bound()))
 	}
 
 	/// The freshness bound this track holds every reader to, `None` when unlimited.

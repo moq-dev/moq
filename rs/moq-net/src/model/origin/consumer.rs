@@ -54,7 +54,6 @@ pub struct Consumer {
 	// The cache policy remote fronts inherit, mirroring what
 	// `route` gives a local front.
 	pool: cache::Pool,
-	cache_duration: Option<Duration>,
 
 	// Non-owning submission handle to the origin's [`Driver`], for the front
 	// watcher a routed `request` spawns. Non-owning so a lingering
@@ -320,7 +319,6 @@ impl Consumer {
 			proxy: producer.proxy,
 			link: producer.link,
 			pool: producer.pool.clone(),
-			cache_duration: producer.cache_duration,
 			tasks: producer.tasks.downgrade(),
 			timers: producer.timers.clone(),
 		}
@@ -417,7 +415,6 @@ impl Consumer {
 			proxy: false,
 			link: Link::Local,
 			pool: self.pool.clone(),
-			cache_duration: self.cache_duration,
 			tasks: self.tasks.clone(),
 			timers: self.timers.clone(),
 		};
@@ -894,7 +891,7 @@ impl Consumer {
 		let root = self.root.join(&path)?;
 		nameable(&root)?;
 		// The join is bounded in bytes only, and the interest it registers must encode.
-		if crate::path::wire_depth(&root) > Path::MAX_PARTS {
+		if root.parts().count() > Path::MAX_PARTS {
 			return Err(BoundsExceeded.into());
 		}
 		if !self.scope.permits(&root) {
@@ -1126,7 +1123,6 @@ impl Consumer {
 		self.lookup_inner(path, identity, true)
 	}
 
-	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(super) fn lookup_inner(&self, path: Path, identity: Option<&Identity>, serving: bool) -> kio::Pending<Lookup> {
 		// The path as this handle names it, absolute: what its scope authorizes and
 		// what its egress is counted under, so a read through a mount bills where
@@ -1261,7 +1257,6 @@ impl Consumer {
 		// as long as one serves.
 		let broadcast = broadcast::Producer::front(broadcast::Info {
 			pool: self.pool.clone(),
-			cache_duration: self.cache_duration,
 			path: absolute.clone(),
 			identity: None,
 			// A front reads its routes' copies, so it writes no frames of its own.

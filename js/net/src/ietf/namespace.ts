@@ -42,10 +42,9 @@ export async function encodeTrack(w: Writer, namespace: Path.Valid, name: string
 }
 
 function fields(namespace: Path.Valid): string[] {
-	// The fields drop the path's separators and escapes, so a path within Path.MAX_BYTES fits.
-	if (tooLong(namespace)) throw new Error(`namespace exceeds ${Path.MAX_BYTES} bytes`);
+	// The fields drop the path's separators and escapes, so a path within the path limits fits.
+	Path.encode(namespace);
 	const parts = toTuple(namespace);
-	if (parts.length > Path.MAX_PARTS) throw new Error(`namespace exceeds ${Path.MAX_PARTS} parts`);
 	return parts;
 }
 

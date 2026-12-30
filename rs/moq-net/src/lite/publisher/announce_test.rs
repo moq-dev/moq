@@ -97,6 +97,42 @@ fn a_lite07_prefix_past_the_root_announces_nothing() {
 	);
 }
 
+/// TEMPORARY MIGRATION, delete at the 0.24 version cut (see `path::sendable`): a prefix this
+/// release never sends is answered with nothing, and the rest of the request still is.
+#[test]
+fn a_lite07_prefix_0_22_refuses_announces_nothing_alone() {
+	let path = |path: &str| crate::Path::new(path).unwrap();
+	let origin = Hop::new(1).unwrap().produce();
+	let _room = origin.announce("room", origin::RouteInfo::new()).unwrap();
+	let _ok = origin.announce("ok", origin::RouteInfo::new()).unwrap();
+	let mut answer = super::routed::Answer::alone(origin.consume());
+	let log = Log::default();
+	let mut wire = Wire {
+		writes: log.writes.clone(),
+		cursor: 0,
+		version: Version::Lite07,
+	};
+	let mut writer = Writer::new(
+		crate::transport::boxed::SendStream::new(SinkSend::new(log)),
+		Version::Lite07,
+	);
+	let prefixes = vec![(path(r"room/a\/"), true), (path("ok"), true)];
+	answer.request(false, Vec::new(), prefixes).unwrap();
+	answer.drain(&mut writer).unwrap();
+	assert!(writer.poll_flush(&kio::Waiter::noop()).is_ready());
+	let sent = wire.take_announces();
+	let starts = sent.iter().filter(|msg| {
+		!matches!(
+			msg,
+			lite::AnnounceBroadcast::Ok | lite::AnnounceBroadcast::Synced { .. }
+		)
+	});
+	assert_eq!(starts.count(), 1, "{sent:?}");
+	for prefix in [0, 1] {
+		assert!(sent.contains(&lite::AnnounceBroadcast::Synced { prefix }), "{sent:?}");
+	}
+}
+
 /// A lite-07 peer sends one edit at a time, names only prefixes its edits leave in
 /// effect, and asks for no prefix at or below another: each is a protocol violation.
 #[test]

@@ -10,9 +10,7 @@
  * A `\` escapes the `\` or `/` after it, which is how a moq-transport namespace field holding
  * either one is spelled, and any other `\` is refused. An escaped `/` never splits a segment:
  * `a\/b` is one segment, and a prefix never ends inside it.
- * {@link parts} is the one walk every segment reading goes through. Until the previous release
- * is gone, an escaped `/` still counts against {@link MAX_PARTS}, and one beside a bare `/` or at
- * the end is refused, since that release splits at every `/`.
+ * {@link parts} is the one walk every segment reading goes through.
  * The empty path is the root, which prefixes every path; a prefix needs no trailing slash.
  * A path names a point in the origin's tree from its root. The same type names an exact
  * broadcast and the prefix a route or announcement covers, so a broadcast's own path is
@@ -140,10 +138,6 @@ function spelling(path: string): string | undefined {
 	if (/\\(?!\/)/.test(path.replaceAll("\\\\", ""))) {
 		return "path contains a `\\` that escapes neither `\\` nor `/`";
 	}
-	// TEMPORARY MIGRATION, delete at the next version cut: the previous release splits at every
-	// `/`, escaped or not, and trims and collapses the empty segments that leaves, so it would
-	// re-spell `a\//b` as `a\/b`, another broadcast's path. Refuse what it would re-spell.
-	if (path.endsWith("/") || path.includes("//")) return "path contains an empty segment";
 	// An escaped `/` is content, so only a bare one can leave a segment empty.
 	if (split(path).includes("")) return "path contains an empty segment";
 	return undefined;
@@ -172,22 +166,23 @@ export function head(path: Valid, n: number): Valid | undefined {
  */
 export function decode(raw: string): Valid {
 	// The limits first, so a hostile path is refused before its spelling is split.
-	encode(raw as Valid);
+	const error = limits(raw as Valid);
+	if (error) throw new Error(error);
 	return from(raw);
 }
 
 /** Like {@link decode}, but `undefined` for an invalid path rather than a throw. @internal */
 export function tryDecode(raw: string): Valid | undefined {
 	const path = raw as Valid;
-	if (check(path) !== undefined) return undefined;
+	if (limits(path) !== undefined) return undefined;
 	return spelling(raw) === undefined ? path : undefined;
 }
 
 /**
  * Validate a path before writing it to the wire, enforcing {@link MAX_PARTS} and a 4096 byte limit.
  *
- * Throws when the path is too deep or too long; use at wire encode sites so we never
- * emit a path the remote side is required to reject.
+ * Throws when the path is too deep or too long, or one 0.22 refuses (see {@link check}); use at
+ * wire encode sites so we never emit a path the remote side rejects.
  *
  * @internal
  */
@@ -197,15 +192,35 @@ export function encode(path: Valid): Valid {
 	return path;
 }
 
-/** Why `path` breaks the wire limits, or undefined when it fits. @internal */
+/**
+ * Why `path` may not be published or sent, or undefined when it may: it breaks the {@link limits},
+ * or a deployed 0.22 relay would refuse it.
+ *
+ * TEMPORARY MIGRATION, delete all but the limits at the 0.24 version cut: 0.22 splits at every
+ * `/`, escaped or not. It refuses a path with an escaped `/` at the end or beside a separator, or
+ * past {@link MAX_PARTS} by that count, by ending the whole announce stream, which takes every
+ * other broadcast on it down too. So this release decodes such a path but never publishes or
+ * sends one. Mirrors rs/moq-net's `path::sendable`.
+ *
+ * @internal
+ */
 export function check(path: Valid): string | undefined {
-	// TEMPORARY MIGRATION, delete at the next version cut and count `parts` instead: the previous
-	// release splits at every `/`, escaped or not, and ends the whole announce stream on a path
-	// past 32 parts by that count, so until it is gone the limit counts every `/`.
+	const error = limits(path);
+	if (error !== undefined || !path.includes("\\")) return error;
+	if (path.endsWith("/") || path.includes("//")) return "path contains an escaped `/` that 0.22 relays refuse";
+	// Within the byte limit by now, so splitting costs a bounded amount.
+	return path.split("/").length > MAX_PARTS ? `path exceeds ${MAX_PARTS} parts to 0.22 relays` : undefined;
+}
+
+/** Why `path` breaks the wire limits, or undefined when it fits. @internal */
+export function limits(path: Valid): string | undefined {
 	// Count separators with an early exit instead of splitting, so a hostile path never allocates per part.
 	let count = path === "" ? 0 : 1;
 	for (let i = path.indexOf("/"); i !== -1; i = path.indexOf("/", i + 1)) {
-		if (++count > MAX_PARTS) return `path exceeds ${MAX_PARTS} parts`;
+		// An odd run of `\` before it escapes it.
+		let run = i;
+		while (run > 0 && path[run - 1] === "\\") run--;
+		if ((i - run) % 2 === 0 && ++count > MAX_PARTS) return `path exceeds ${MAX_PARTS} parts`;
 	}
 	return longer(path);
 }

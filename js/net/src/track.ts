@@ -1290,6 +1290,12 @@ interface Span {
 	end: bigint;
 }
 
+// The lowest start the group after `span` may take: past its latest frame and at or past its end.
+// Mirrors the Rust `Span::next`.
+function floorAfter(span: Span): bigint {
+	return max(span.latest + 1n, span.end);
+}
+
 // Only an untyped legacy drop leaves the reason for a lost delivery unknown.
 function legacyDrop(hole: Hole | undefined, producer?: Producer): boolean {
 	return (
@@ -4446,7 +4452,7 @@ export class Producer {
 		const bounds = this.#bounds;
 		const index = lowerBound(bounds, key);
 		const below = bounds[index - 1];
-		const floor = below && this.#floorAfter(below);
+		const floor = below && floorAfter(below);
 		const ceiling = bounds[bounds[index]?.start === key ? index + 1 : index]?.first;
 		const evicted = this.#evicted;
 		// The evicted group itself, fetched again, starts where it did: only its neighbors bound it.
@@ -4454,19 +4460,8 @@ export class Producer {
 		if (key < evicted.start) {
 			return { floor, ceiling: ceiling === undefined ? evicted.first : min(ceiling, evicted.first), late: true };
 		}
-		const next = this.#floorAfter(evicted);
+		const next = floorAfter(evicted);
 		return { floor: floor === undefined ? next : max(floor, next), ceiling, late: false };
-	}
-
-	// The lowest start the group after `span` may take: past its latest frame and at or past its end.
-	//
-	// TEMPORARY MIGRATION, delete in 0.23 with the one in `spanGroup`'s `reach`: `moq-cli`
-	// 0.22.0-0.22.4 closed each video group with an empty frame at the next group's start, so on a
-	// received copy a group may start at the latest frame below it, whichever arrives first. Starts
-	// still strictly increase. Mirrors the Rust `Rule::Received`.
-	#floorAfter(span: Span): bigint {
-		const past = this.#copy && span.latest > span.first ? span.latest : span.latest + 1n;
-		return max(past, span.end);
 	}
 
 	// Throw {@link TimestampMismatch} for frame 0 of group `key` at `start` inside the span below,
@@ -4681,8 +4676,7 @@ export class Producer {
 			},
 			reach: (at) => {
 				const ceiling = this.#neighbors(key).ceiling;
-				// TEMPORARY MIGRATION, delete the received copy's `>` in 0.23; see `#floorAfter`.
-				if (ceiling !== undefined && (this.#copy ? at > ceiling : at >= ceiling)) throw new TimestampMismatch();
+				if (ceiling !== undefined && at >= ceiling) throw new TimestampMismatch();
 				return () => {
 					const span = this.#spanOf(key);
 					if (span) span.latest = max(span.latest, at);

@@ -538,7 +538,9 @@ impl Answer {
 		let mut added = Vec::new();
 		let mut next = self.next_prefix;
 		for (relative, hidden) in add {
-			let path = self.origin.root().join(&relative).ok();
+			// TEMPORARY MIGRATION (see `path::sendable`): a claim above a prefix this release
+			// never sends would be told at it, so such a prefix reads nothing.
+			let path = (self.origin.root().join(&relative).ok()).filter(crate::path::sendable);
 			let reads = (path.as_ref())
 				.map(|path| self.narrow(&self.regions, path))
 				.unwrap_or_default();
@@ -593,7 +595,7 @@ impl Answer {
 
 	/// Project only changed members. One too long to name under the root has no read.
 	fn regions(root: &Path, delta: &crate::auth::Delta) -> (BTreeSet<Path>, BTreeSet<Path>) {
-		let absolute = |p: &crate::Prefix| root.join(&Path::new(p.as_str()).ok()?).ok();
+		let absolute = |p: &crate::Prefix| root.join(&crate::path::member(p)?).ok();
 		let gone = delta.gone.iter().filter_map(absolute).collect();
 		let came = delta.came.iter().filter_map(absolute).collect();
 		(gone, came)

@@ -3048,12 +3048,8 @@ impl Misses {
 	/// Keep the expiry budget for reopening the miss and the reader's budget for naming it.
 	fn give_up_stale(&mut self, groups: ops::Range<u64>, budget: Duration, drift: &Drift, given_up: &mut GivenUp) {
 		self.hold_verdict(groups.clone(), Some(Stale::own(budget)));
-		if let Some(naming) = &drift.naming {
-			for (run, named) in naming.runs(groups) {
-				given_up.push((run, Hole::missed(Some(named))));
-			}
-		} else {
-			given_up.push((groups, Hole::missed(Some(budget))));
+		for (run, named) in drift.asked.runs(groups) {
+			given_up.push((run, Hole::missed(Some(named))));
 		}
 	}
 

@@ -62,81 +62,35 @@ fn a_finished_group_is_owed_to_nobody() {
 }
 
 #[test]
-fn optional_age_keeps_publisher_metadata_and_local_policy_separate() {
+fn the_publisher_max_age_bounds_readers() {
 	assert_eq!(Info::default().max_age, Some(Duration::ZERO));
 	assert_eq!(Info::timed().max_age, None);
 	for age in [None, Some(Duration::ZERO), Some(Duration::from_secs(30))] {
-		let producer = track_producer_capped("optional", Info::timed().with_max_age(age), Duration::from_secs(1));
+		let producer = track_producer("optional", Info::timed().with_max_age(age));
 		assert_eq!(producer.info.max_age, age);
 		assert_eq!(producer.subscribe(None).info().max_age, age);
-		assert_eq!(
-			producer.state.read().max_age_bound(),
-			Some(age.unwrap_or(Duration::MAX).min(Duration::from_secs(1)))
-		);
+		assert_eq!(producer.state.read().max_age_bound(), age);
 	}
 }
 
 #[test]
-fn origin_cache_duration_clamps_max_age() {
-	// A publisher asking to keep groups for a minute is capped to the origin's 1s
-	// ceiling; a publisher already below the ceiling is left alone (it's a min).
-	let capped = track_producer_capped(
-		"test",
-		Info::timed().with_max_age(Duration::from_secs(60)),
-		Duration::from_secs(1),
-	);
-	assert_eq!(capped.state.read().max_age_bound(), Some(Duration::from_secs(1)));
-	assert_eq!(capped.subscribe(None).info().max_age, Some(Duration::from_secs(60)));
+fn max_delay_aggregate_takes_the_widest_subscriber() {
+	let producer = track_producer("test", Info::timed());
 
-	let under = track_producer_capped(
-		"test",
-		Info::timed().with_max_age(Duration::from_millis(500)),
-		Duration::from_secs(1),
-	);
-	assert_eq!(under.state.read().max_age_bound(), Some(Duration::from_millis(500)));
-}
-
-/// The origin ceiling clamps the media-timestamp budget only; wall-clock
-/// reclamation belongs to the pool's LRU window, not the ceiling.
-#[test]
-fn origin_cache_duration_does_not_wall_evict() {
-	let producer = track_producer_capped(
-		"test",
-		Info::timed().with_max_age(Duration::from_secs(60)),
-		Duration::from_secs(1),
-	);
-	producer.append_next().unwrap().finish().unwrap(); // seq 0
-
-	// Far past the ceiling in wall time, but inside the pool's LRU window.
-	elapse(&producer, Duration::from_secs(2));
-	producer.append_next().unwrap().finish().unwrap(); // seq 1
-
-	let state = producer.state.read();
-	assert_eq!(live_groups(&state), 2);
-}
-
-#[test]
-fn max_delay_aggregate_clamps_across_subscribers() {
-	let producer = track_producer_capped("test", Info::timed(), Duration::from_secs(2));
-
-	// The aggregate takes the max, then clamps once. Equivalent to clamping each
-	// subscriber first, since `min` distributes over `max`.
 	let _a = producer.subscribe(Subscription::default().with_max(Duration::from_millis(500)));
 	let _b = producer.subscribe(Subscription::default().with_max(Duration::from_secs(10)));
 
-	assert_eq!(producer.subscription().unwrap().max_age(), Some(Duration::from_secs(2)));
+	assert_eq!(
+		producer.subscription().unwrap().max_age(),
+		Some(Duration::from_secs(10))
+	);
 }
 
 /// The publisher enforces its own max age, so the demand asked of it is the subscribers'
 /// own, and a request asks for the same before and after its info lands.
 #[kio::test]
-#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 async fn the_aggregate_is_not_clamped_to_the_publisher_max_age() {
-	let broadcast = broadcast::Info {
-		cache_duration: Some(Duration::from_secs(30)),
-		..Default::default()
-	}
-	.produce();
+	let broadcast = broadcast::Info::default().produce();
 	let mut dynamic = broadcast.requests();
 	let consumer = broadcast.consume();
 	let mut waiting = std::pin::pin!(
@@ -147,9 +101,8 @@ async fn the_aggregate_is_not_clamped_to_the_publisher_max_age() {
 	);
 	assert!(futures_util::poll!(waiting.as_mut()).is_pending());
 	let request = dynamic.requested_track().await.unwrap();
-	// Capped by the local ceiling alone.
 	let before = request.subscription().unwrap().max_age();
-	assert_eq!(before, Some(Duration::from_secs(30)));
+	assert_eq!(before, Some(Duration::from_secs(60)));
 
 	let producer = request.accept(Info::timed().with_max_age(Duration::from_secs(2)));
 	assert_eq!(producer.subscription().unwrap().max_age(), before);
@@ -158,27 +111,6 @@ async fn the_aggregate_is_not_clamped_to_the_publisher_max_age() {
 	// even for a subscriber that defers to the max age alone.
 	assert_eq!(producer.tail_grace(Duration::from_secs(60)), Duration::from_secs(2));
 	assert_eq!(producer.tail_grace(Duration::MAX), Duration::from_secs(2));
-	waiting.await.unwrap();
-}
-
-/// A ceiling that doesn't lower an unbounded demand leaves it unbounded: a huge one
-/// (`Some(Duration::MAX)`) must not reach the wire as a value no version can carry.
-#[kio::test]
-#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
-async fn a_huge_ceiling_keeps_an_unbounded_demand_unbounded() {
-	let broadcast = broadcast::Info {
-		cache_duration: Some(Duration::MAX),
-		..Default::default()
-	}
-	.produce();
-	let mut dynamic = broadcast.requests();
-	let consumer = broadcast.consume();
-	let unbounded = Subscription::default().with_max(None);
-	let mut waiting = std::pin::pin!(consumer.track("test").unwrap().subscribe(unbounded));
-	assert!(futures_util::poll!(waiting.as_mut()).is_pending());
-	let request = dynamic.requested_track().await.unwrap();
-	assert_eq!(request.subscription().unwrap().max_age(), None);
-	let _ = request.accept(Info::timed());
 	waiting.await.unwrap();
 }
 

@@ -69,11 +69,11 @@ pub const MAX_BYTES: usize = 4096;
 struct Scan {
     /// The byte before is a `\` that escapes the next one.
     escaping: bool,
-    /// The byte before is a `/`, or there is none.
+    /// The byte before is a `/` that no `\` escapes, or there is none.
     after_slash: bool,
     /// A `\` was before something else than `\` or `/`.
     bad_escape: bool,
-    /// Two `/` were next to each other, or one was first.
+    /// Two such `/` had nothing between them, or one was first.
     empty: bool,
     /// How many `/` separated segments.
     separators: usize,
@@ -89,7 +89,7 @@ fn scan(text: &str) -> Scan
         let backslash = byte == b'\\';
         at = Scan {
             escaping: backslash && !at.escaping,
-            after_slash: slash,
+            after_slash: slash && !at.escaping,
             bad_escape: at.bad_escape || (at.escaping && !slash && !backslash),
             empty: at.empty || (slash && at.after_slash),
             separators: if slash && !at.escaping { at.separators + 1 } else { at.separators },
@@ -113,8 +113,6 @@ fn validate(text: &str) -> Result<Scan, Error>
     if found.bad_escape || found.escaping {
         return Err(Error::InvalidEscape);
     }
-    // TEMPORARY MIGRATION, as in kixel-net: this also refuses an escaped `/` at the end or beside another, since the
-    // previous release splits at every `/`.
     if found.empty || found.after_slash {
         return Err(Error::EmptySegment);
     }

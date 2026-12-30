@@ -180,7 +180,6 @@ impl Producer {
 			timeline: Timeline::Empty,
 			origin: Origin::Unchecked,
 			keyed: false,
-			rule: track::Rule::Strict,
 			outcome: Outcome::Open,
 			handoff: Mutex::new(Weak::new()),
 			wrote: false,
@@ -237,15 +236,6 @@ impl Producer {
 			state.keyed = true;
 		}
 		self
-	}
-
-	/// Check this group's span as one a session receives, before its first frame.
-	///
-	/// TEMPORARY MIGRATION, delete in 0.23; see [`track::Rule::Received`].
-	pub(crate) fn mark_received(&self) {
-		if let Ok(mut state) = modify(&self.handle.state) {
-			state.rule = track::Rule::Received;
-		}
 	}
 
 	/// Attach an ingress payload meter, counting this as one group once its first frame is

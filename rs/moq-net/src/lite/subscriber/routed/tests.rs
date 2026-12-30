@@ -5,8 +5,8 @@ use crate::{
 	auth::Permit,
 	route::{
 		NodeName,
-		node::{Attr, Msg},
-		relay::{Claim, Hop, Offer},
+		node::{self, Attr, Msg},
+		relay::{self, Claim, Hop, Offer},
 	},
 };
 
@@ -446,7 +446,7 @@ async fn a_claim_is_counted_at_each_place_it_is_filed() {
 async fn a_claim_is_not_filed_too_deep_beneath_the_root() {
 	let (mut subscriber, _consumer) = subscriber();
 	subscriber.origin = subscriber.origin.scope("t", &crate::Prefixes::all()).unwrap();
-	let deep = [r"d\/d"; Path::MAX_PARTS / 2].join("/");
+	let deep = ["d"; Path::MAX_PARTS].join("/");
 	let mut routed = asking(&subscriber, &limited_to(&[&deep, "a", "b"]));
 	routed.receive(start("")).unwrap();
 	pump(&mut routed);
@@ -1140,6 +1140,80 @@ async fn an_unpublishable_claim_is_refused_alone() {
 		routed.receive(Wire::End { id: 1, lost: false }).unwrap();
 		pump(&mut routed);
 		assert_eq!(served(&routed), ["live/a", "live/c"]);
+	}
+}
+
+/// A second routing neighbour of `subscriber`'s node, asking for the whole tree.
+fn neighbour(subscriber: &Subscriber) -> node::Stream {
+	let port = relay::Port {
+		cost: 1,
+		priority: 0,
+		upstream: false,
+		local: false,
+		view_local: false,
+		reach: false,
+		role: relay::Role::Routing(NodeName::new(crate::NodeId::new(99).unwrap())),
+	};
+	let stream = subscriber.origin.route_node().connect(u64::MAX, port).unwrap();
+	let whole = relay::Edit {
+		remove: Vec::new(),
+		add: vec![Path::empty()],
+	};
+	stream.recv(Msg::Ask(whole)).unwrap();
+	stream
+}
+
+/// The paths of the claims, live or not, that the node told `stream` of since the last call.
+fn told(stream: &node::Stream) -> Vec<String> {
+	stream.flush();
+	let mut told = Vec::new();
+	while let Some(msg) = stream.try_wire() {
+		if let Msg::Claims { changes, .. } = msg {
+			told.extend(changes.into_iter().map(|((path, _), _)| path.to_string()));
+		}
+	}
+	told
+}
+
+/// TEMPORARY MIGRATION, delete at the 0.24 version cut (see `path::sendable`): nor does a claim at
+/// a path 0.22 refuses, whose relays would end their whole announce stream on it.
+#[kio::test]
+async fn a_claim_0_22_refuses_is_refused_alone() {
+	let deep: &'static str = [r"a\/b"; Path::MAX_PARTS].join("/").leak();
+	for refused in [r"live/a\/", r"live/a\//b", deep] {
+		let (mut subscriber, _consumer) = forwarding();
+		let registry = counted(&mut subscriber);
+		let mut routed = asking(&subscriber, &Permit::default());
+		for msg in [start("live/a"), start(refused), start("live/c")] {
+			routed.receive(msg).unwrap();
+		}
+		pump(&mut routed);
+		assert_eq!(served(&routed), ["live/a", "live/c"]);
+		let counts = routes(&registry).refused;
+		assert_eq!((counts.scope, counts.total()), (1, 1), "{counts:?}");
+		routed.receive(Wire::End { id: 1, lost: false }).unwrap();
+		pump(&mut routed);
+		assert_eq!(served(&routed), ["live/a", "live/c"]);
+
+		let (subscriber, _consumer) = forwarding();
+		let mut routed = routing(&subscriber);
+		let other = neighbour(&subscriber);
+		routed.receive(route(PEER)).unwrap();
+		routed.receive(start(refused)).unwrap();
+		routed.receive(start("live/c")).unwrap();
+		routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
+		pump(&mut routed);
+		assert_eq!(served(&routed), ["live/c"]);
+		// Nor does the node hold it, so no other neighbour is told of it, now or as it changes.
+		assert_eq!(told(&other), ["live/c"]);
+		routed.receive(Wire::Change { id: 0, claim: claim(0) }).unwrap();
+		routed.receive(Wire::Floor { id: 0, revision: 2 }).unwrap();
+		pump(&mut routed);
+		routed.receive(Wire::End { id: 0, lost: false }).unwrap();
+		routed.receive(Wire::Floor { id: 0, revision: 3 }).unwrap();
+		pump(&mut routed);
+		assert!(told(&other).is_empty());
+		assert_eq!(served(&routed), ["live/c"]);
 	}
 }
 

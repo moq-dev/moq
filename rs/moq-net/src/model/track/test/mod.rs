@@ -277,20 +277,6 @@ fn track_producer_pooled(name: impl Into<Arc<str>>, pool: cache::Pool) -> Produc
 	)
 }
 
-/// Mint a track under an origin whose max age ceiling is `cap`, so the
-/// local delivery budget is capped without rewriting the publisher's max age.
-#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
-fn track_producer_capped(name: impl Into<Arc<str>>, info: Info, cap: Duration) -> Producer {
-	Producer::new(
-		Arc::new(broadcast::Info {
-			cache_duration: Some(cap),
-			..Default::default()
-		}),
-		name,
-		info,
-	)
-}
-
 /// Append a finished group presenting at `millis`, so the track carries a media
 /// timeline for the drift budget to measure against.
 fn append_at(producer: &mut Producer, millis: u64) -> u64 {

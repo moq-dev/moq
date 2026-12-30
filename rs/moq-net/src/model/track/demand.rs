@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::super::subscription::{max_of, widest};
-use super::{Backend, Position, Range, RoutedState, Start, Subscription, TrackState, clamp_combined};
+use super::{Backend, Position, Range, RoutedState, Start, Subscription, TrackState};
 use crate::model::subscription::Policy;
 
 mod ranges;
@@ -231,8 +231,8 @@ pub(super) enum Requested {
 /// What a watcher last saw of the demand; see [`Subscriptions::poll_changed`].
 #[derive(Clone, Debug, Default)]
 pub(super) struct SeenDemand {
-	/// The revision, and the bound it was clamped to. `None` to compare it afresh.
-	pub(super) revision: Option<(u64, Option<Duration>)>,
+	/// The revision, `None` to compare it afresh.
+	pub(super) revision: Option<u64>,
 	retractions: u64,
 }
 
@@ -435,17 +435,16 @@ impl Subscriptions {
 
 	pub(super) fn poll_changed(
 		&mut self,
-		bound: Option<Duration>,
 		prev: &mut Option<Subscription>,
 		seen: &mut SeenDemand,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<Subscription>> {
-		if seen.revision == Some((self.revision, bound)) {
+		if seen.revision == Some(self.revision) {
 			waiter.register(&mut self.waiters);
 			return Poll::Pending;
 		}
-		let next = clamp_combined(self.combined(), bound);
-		seen.revision = Some((self.revision, bound));
+		let next = self.combined();
+		seen.revision = Some(self.revision);
 		let retracted = std::mem::replace(&mut seen.retractions, self.retractions) != self.retractions;
 		if next != *prev || (retracted && next.is_some()) {
 			*prev = next.clone();

@@ -50,9 +50,6 @@ const OBSERVED = [
 	"name",
 	"muted",
 	"visible",
-	// Replaced by `visible="never"`, observed only to refuse it: ignoring it would publish video.
-	// TODO: delete after 0.22.
-	"invisible",
 	"source",
 	"preview",
 	"backend",
@@ -560,9 +557,6 @@ export default class MoqPublish extends HTMLElement {
 			else if (name === "announce") this.announce = parseAnnounce(newValue);
 			else if (name === "muted") this.muted = parseBoolean(name, newValue);
 			else if (name === "visible") this.visible = parseVisible(newValue);
-			else if (name === "invisible" && newValue !== null)
-				throw new Error('moq-publish: `invisible` was replaced by `visible="never"`');
-			else if (name === "invisible") this.#accept("invisible");
 			else if (name === "preview") this.preview = parsePreview(newValue);
 			else if (name === "backend") this.backend = parseBackend(newValue);
 			else if (name === "stats") this.stats = parseBoolean(name, newValue);
@@ -805,13 +799,6 @@ export default class MoqPublish extends HTMLElement {
 	set visible(value: Visible) {
 		this.controls.video.visible.set(parseVisible(value));
 		this.#accept("visible");
-	}
-
-	/** @internal Replaced by {@link visible}; throws so a plain-JS caller can't publish video by mistake. TODO: delete after 0.22. */
-	set invisible(value: unknown) {
-		// Fail closed: hide the video the caller asked to hide before reporting the rename.
-		if (value) this.visible = "never";
-		throw new Error('moq-publish: `invisible` was replaced by `visible = "never"`');
 	}
 
 	/** What a muted or hidden track does with its capture, mirrored by the `idle` attribute. */

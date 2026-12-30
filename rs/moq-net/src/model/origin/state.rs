@@ -278,7 +278,7 @@ impl OriginState {
 		landing: &Landing,
 	) -> Snapshot {
 		// A prefix past the depth limit can carry no route, so nothing waits on it.
-		if crate::path::wire_depth(&prefix) > Path::MAX_PARTS || self.closed {
+		if prefix.parts().count() > Path::MAX_PARTS || self.closed {
 			return Snapshot::landed();
 		}
 		landing.add();

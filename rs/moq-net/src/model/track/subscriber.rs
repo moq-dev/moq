@@ -2128,15 +2128,6 @@ impl Subscriber {
 		}
 	}
 
-	/// The local cache ceiling, when it rather than the publisher's max age is what bounds this
-	/// reader: a verdict under it is this hop's own, since upstream may still hold the group.
-	pub(crate) fn ceiling(&self) -> Option<Duration> {
-		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().stale_naming_bound(),
-			Inner::Resume(resume, _) => resume.ceiling(),
-		}
-	}
-
 	/// When the latest group the track's cache holds at `keys` landed here, `None` when it
 	/// holds none: a group evicted since leaves no trace.
 	pub(super) fn landed(&self, keys: ops::Range<u64>) -> Option<crate::clock::Instant> {
@@ -3442,21 +3433,17 @@ impl Request {
 	/// The delivery preferences aggregated across everyone waiting on this request,
 	/// or `None` if nobody is waiting. Useful for sizing the track before accepting.
 	pub fn subscription(&self) -> Option<Subscription> {
-		let state = self.state.read();
-		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
-		drop(state);
-		snapshot_subscription(&subs, bound)
+		let subs = self.state.read().subscriptions.clone();
+		subs.lock().combined()
 	}
 
 	/// The aggregate [`subscription`](Self::subscription) once it changes, or `None` once
 	/// nobody is waiting.
 	#[kio::wrapper]
 	pub fn poll_subscription_changed(&mut self, waiter: &kio::Waiter) -> Poll<Option<Subscription>> {
-		let state = self.state.read();
-		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
-		drop(state);
-
-		poll_combined_changed(&subs, bound, &mut self.prev_subscription, &mut self.seen_demand, waiter)
+		let subs = self.state.read().subscriptions.clone();
+		subs.lock()
+			.poll_changed(&mut self.prev_subscription, &mut self.seen_demand, waiter)
 	}
 
 	pub(in super::super) fn weak(&self) -> TrackWeak {

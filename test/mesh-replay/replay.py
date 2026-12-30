@@ -819,7 +819,7 @@ listen = "127.0.0.1:{self.internal}"
 url = "http://127.0.0.1:{run.auth_port}/"
 
 [stats]
-enabled = true
+mode = "full"
 node = "{self.name}"
 
 [cluster]

@@ -169,7 +169,7 @@ export function presented(
 	const out = new Map<Path.Valid, Advertised>();
 	// Hashed on the absolute path requested, as a request for it resolves. A prefix that is
 	// valid alone but too deep under the root can name no broadcast, so nothing lands on it.
-	// The wire also counts escaped `/`s while the previous release lives, which a request checks.
+	// Nor on one a 0.22 relay refuses (see `Path.check`), which no request may name.
 	const at = Path.tryJoin(root, prefix);
 	if (at === undefined || Path.check(at) !== undefined) return out;
 	// Every claim covering the prefix, as a request through the prefix resolves: the most specific

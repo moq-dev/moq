@@ -18,7 +18,7 @@ start = record { escaping = false; after_slash = true; bad_escape = false; empty
 abbrev pub step : Scan → ℕ → Scan
 step at byte = record {
   escaping = eqb byte 92 && not at.escaping;
-  after_slash = eqb byte 47;
+  after_slash = eqb byte 47 && not at.escaping;
   bad_escape = at.bad_escape || (at.escaping && (not (eqb byte 47) && not (eqb byte 92)));
   empty = at.empty || (eqb byte 47 && at.after_slash);
   separators = cond (eqb byte 47 && not at.escaping) (at.separators + 1) at.separators;
@@ -28,7 +28,7 @@ unfoldable pub scan : Scan → List ℕ → Scan
 scan at [] = at
 scan at (byte ∷ rest) = scan (step at byte) rest
 
--- Each `\` escapes a `\` or a `/`, and no `/` is first, last or beside another.
+-- Each `\` escapes a `\` or a `/`, and no `/` that none escapes is first, last or right after another.
 abbrev pub IsClean : Scan → Type 0
 IsClean at =
     (at.bad_escape ≡ false) × (at.escaping ≡ false) × (at.empty ≡ false) × (at.after_slash ≡ false)

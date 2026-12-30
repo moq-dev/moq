@@ -81,4 +81,3 @@ Public API (breaking): removes deprecated `0.22` `.echo` APIs and renames `echo`
 ## Related
 
 - [Adapt publisher encoder bitrate from LISTEN/PUBLISH feedback](/quest/0.23.x/feedback-bitrate-adaptation.md) - re-introduces sole-viewer encoder bitrate adaptation on top of this quest
-- [Remove deprecated public APIs](/quest/0.23/remove-deprecated-apis.md) - `0.23` deprecated-API sweep (this quest removes the `0.22` `.echo` deprecations together with their replacement)

@@ -49,11 +49,7 @@ impl Writer<'_> {
 			.as_ref()
 			.ok_or(Error::Stream(StreamError::NotFound))?
 			.rescale(timestamp)?;
-		state
-			.cache
-			.spans()
-			.neighbors(timestamp.value(), Rule::Strict)
-			.admit(timestamp)?;
+		state.cache.spans().neighbors(timestamp.value()).admit(timestamp)?;
 		Ok(timestamp)
 	}
 
@@ -733,7 +729,7 @@ impl Producer {
 			let tick = |key| Timestamp::tick(key, self.info.timescale);
 			let lowest = (state.next_key())
 				.max(state.data.production.appended.unwrap_or(0))
-				.max(state.cache.spans().neighbors(u64::MAX, Rule::Strict).lowest());
+				.max(state.cache.spans().neighbors(u64::MAX).lowest());
 			Error::from(TimestampError::Start {
 				start: tick(start),
 				newest: state.data.max_key.map(tick),
@@ -757,7 +753,7 @@ impl Producer {
 		}
 		// Inside a neighbor's span, refused before the append records anything; frame 0 checks
 		// it again as it lands.
-		let overlaps = |first| (state.cache.spans().neighbors(start, Rule::Strict).admit(first)).is_err();
+		let overlaps = |first| (state.cache.spans().neighbors(start).admit(first)).is_err();
 		if let Some(first) = first.filter(|&first| overlaps(first)) {
 			// Only payload frames feed the ingress meter.
 			if !state.meta {
@@ -1746,15 +1742,12 @@ impl Producer {
 	/// when there are no live subscribers. Unlike [`Self::subscription`], this
 	/// doesn't wait for a change or advance the change cursor.
 	///
-	/// Each live join's `max` in the aggregate is the subscribers' own, capped only by
-	/// the local cache ceiling ([`broadcast::Info::cache_duration`]). The publisher
+	/// Each live join's `max` in the aggregate is the subscribers' own. The publisher
 	/// enforces its own [`Info::max_age`], which each reader's lateness budget also
 	/// applies, so the demand asked upstream is the same before and after the info lands.
 	pub fn subscription(&self) -> Option<Subscription> {
-		let state = self.state.read();
-		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
-		drop(state);
-		snapshot_subscription(&subs, bound)
+		let subs = self.state.read().subscriptions.clone();
+		subs.lock().combined()
 	}
 
 	/// The aggregate delivery policy across live subscribers without materializing their ranges.
@@ -1776,12 +1769,11 @@ impl Producer {
 			return Poll::Ready(Err(abort.unwrap_or(Error::Dropped)));
 		}
 
-		// Read the bound before locking `subs`, so the aggregation never nests the two locks.
-		let state = self.state.read();
-		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
-		drop(state);
-
-		poll_combined_changed(&subs, bound, &mut self.prev_subscription, &mut self.seen_demand, waiter).map(Ok)
+		// Cloned out first, so the aggregation never nests the two locks.
+		let subs = self.state.read().subscriptions.clone();
+		subs.lock()
+			.poll_changed(&mut self.prev_subscription, &mut self.seen_demand, waiter)
+			.map(Ok)
 	}
 
 	/// Count `seen` as the aggregate already acted on, so
@@ -2579,64 +2571,26 @@ impl Alive {
 	}
 }
 
-/// Poll the counted aggregate without registering on individual readers.
-pub(super) fn poll_combined_changed(
-	subs: &SubscriptionsLock,
-	bound: Option<Duration>,
-	prev: &mut Option<Subscription>,
-	seen: &mut SeenDemand,
-	waiter: &kio::Waiter,
-) -> Poll<Option<Subscription>> {
-	subs.lock().poll_changed(bound, prev, seen, waiter)
-}
-
 /// Arm `waiter` for the next change to the counted aggregate, reading none of it.
 pub(super) fn watch_combined<B>(state: &kio::Producer<SendCell<State<B>>>, waiter: &kio::Waiter) {
 	let subs = state.read().subscriptions.clone();
 	subs.lock().watch(waiter);
 }
 
-/// Read the counted aggregate without walking the audience.
-pub(super) fn snapshot_subscription(subs: &SubscriptionsLock, bound: Option<Duration>) -> Option<Subscription> {
-	clamp_combined(subs.lock().combined(), bound)
-}
-
 /// Clamp a drift budget to a max age: nobody can wait for a late group longer than it
 /// stays fresh.
 ///
 /// The single clamp point. Subscribers hold their preferences verbatim, so what they asked
-/// for stays readable, and it is applied here on both sides of the aggregate: to the
-/// combined request the publisher sees ([`clamp_combined`]), with the local cache ceiling
-/// ([`TrackState::demand_bound`]), and to one subscriber's own budget when it decides a
-/// group is stale ([`TrackState::is_stale`]), with the publisher's window too
-/// ([`TrackState::max_age_bound`]). The publisher applies its own window to the request,
-/// and `min` distributes over the `max` that combines the subscribers, so a group is stale
-/// under the request exactly when it is stale for one of them. `bound` is `None` when
-/// nothing imposes a window.
+/// for stays readable, and one's own budget is clamped here when it decides a group is stale
+/// ([`TrackState::is_stale`]). The aggregate the publisher sees is not: the publisher applies
+/// its own window to the request, and `min` distributes over the `max` that combines the
+/// subscribers, so a group is stale under the request exactly when it is stale for one of
+/// them. `bound` is `None` when nothing imposes a window.
 pub(super) fn clamp_max_delay(mut max_delay: Duration, bound: Option<Duration>) -> Duration {
 	if let Some(bound) = bound {
 		max_delay = max_delay.min(bound);
 	}
 	max_delay
-}
-
-/// Clamp each live join's `max` in the aggregate to `bound`; see [`clamp_max_delay`]. A
-/// bound that doesn't lower a budget leaves it as is, so an unbounded one stays `None` on the
-/// wire rather than becoming a huge value no version can carry. History ranges carry no
-/// budget: what the publisher keeps bounds them.
-pub(super) fn clamp_combined(combined: Option<Subscription>, bound: Option<Duration>) -> Option<Subscription> {
-	let mut combined = combined?;
-	let Some(bound) = bound else {
-		return Some(combined);
-	};
-	for range in &mut combined.ranges {
-		if let Start::Live { max, .. } = &mut range.start
-			&& subscription::budget(*max) > bound
-		{
-			*max = Some(bound);
-		}
-	}
-	Some(combined)
 }
 
 /// A front's logical track served from one route's copy, for benches.
@@ -2823,11 +2777,8 @@ pub(in super::super) struct TrackWeak {
 }
 
 impl Observer {
-	fn subscriptions(&self) -> (SubscriptionsLock, Option<Duration>) {
-		dispatch!(self, |channel| {
-			let state = channel.read();
-			(state.subscriptions.clone(), state.demand_bound())
-		})
+	fn subscriptions(&self) -> SubscriptionsLock {
+		dispatch!(self, |channel| channel.read().subscriptions.clone())
 	}
 }
 
@@ -3024,36 +2975,30 @@ impl TrackWeak {
 
 	/// [`Self::subscription`] without its ranges, costing none of them.
 	pub(in super::super) fn terms(&self) -> Option<(Subscription, usize)> {
-		let (subs, bound) = self.state.subscriptions();
+		let subs = self.state.subscriptions();
 		let subs = subs.lock();
-		Some((clamp_combined(subs.terms(), bound)?, subs.len()))
+		Some((subs.terms()?, subs.len()))
 	}
 
 	/// The widest staleness budget the readers' subscriptions ask (see
-	/// [`subscription::budget`]), a limited one bounded by the publisher's max age, without
-	/// building their ranges, or `None` without a subscription. `waiter` wakes once they change.
+	/// [`subscription::budget`]), without building their ranges, or `None` without a subscription. `waiter` wakes once they change.
 	pub(in super::super) fn poll_budget(&self, waiter: &kio::Waiter) -> Option<Duration> {
-		let (subs, bound) = self.state.subscriptions();
+		let subs = self.state.subscriptions();
 		let mut subs = subs.lock();
 		subs.watch(waiter);
-		// A history range or an unlimited live one asks no limit, which the bound would mistake
-		// for one as wide as the cache.
-		(subs.len() != 0).then(|| match subs.max_delay() {
-			Duration::MAX => Duration::MAX,
-			widest => clamp_max_delay(widest, bound),
-		})
+		(subs.len() != 0).then(|| subs.max_delay())
 	}
 
 	/// Arm `waiter` for the next change to any reader's demand.
 	pub(in super::super) fn watch_subscription(&self, waiter: &kio::Waiter) {
-		self.state.subscriptions().0.lock().watch_readers(waiter);
+		self.state.subscriptions().lock().watch_readers(waiter);
 	}
 
 	/// The readers' aggregate demand and contribution count, or `None` without one.
 	pub(in super::super) fn subscription(&self) -> Option<(Subscription, usize)> {
-		let (subs, bound) = self.state.subscriptions();
+		let subs = self.state.subscriptions();
 		let subs = subs.lock();
-		Some((clamp_combined(subs.combined(), bound)?, subs.len()))
+		Some((subs.combined()?, subs.len()))
 	}
 
 	/// End the track with `err` unless a reader holds it, atomically with lookups: a

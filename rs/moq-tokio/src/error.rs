@@ -147,11 +147,6 @@ pub enum Error {
 	#[error("the healthy backoff bar must be non-zero")]
 	BackoffHealthy,
 
-	/// The config was parsed from released spellings that no longer work. The
-	/// payload is the migration to print.
-	#[error("{0}")]
-	Deprecated(crate::cli::Deprecated),
-
 	/// The idle timeout is zero, or longer than QUIC's millisecond varint can carry.
 	#[error("quic.idle_timeout must be from 1ms to under 2^62 milliseconds, or \"none\" for no limit")]
 	IdleTimeoutRange,

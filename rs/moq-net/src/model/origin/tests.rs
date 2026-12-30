@@ -792,15 +792,12 @@ async fn mount_bounds_the_named_path() {
 	announced.expect_next_active("a/b/x").await;
 	announced.assert_next_wait();
 
-	// Nor does the mount name it for a session's own listing, however its depth is counted.
-	let escaped = format!("t/{}", vec![r"d\/d"; Path::MAX_PARTS / 2 - 1].join("/"));
+	// Nor does the mount name it for a session's own listing.
 	let [mounted] = &project.mounted(&Path::from_static("p1"))[..] else {
 		panic!("one mount");
 	};
 	assert!(mounted.name(&Path::from_static("t/x")).is_some());
-	for path in [deep, escaped] {
-		assert_eq!(mounted.name(&Path::new(&path).unwrap()), None, "{path}");
-	}
+	assert_eq!(mounted.name(&Path::new(&deep).unwrap()), None, "{deep}");
 
 	let over = vec!["d"; Path::MAX_PARTS + 1].join("/");
 	assert!(matches!(
@@ -2461,6 +2458,41 @@ async fn follow_only_waits_for_initial_unpinned_sync() {
 	assert_eq!(
 		synced.available().await.unwrap().unwrap().info().identity,
 		Some(next.identity())
+	);
+}
+
+/// TEMPORARY MIGRATION, delete at the 0.24 version cut (see `path::sendable`): a 0.22 relay ends
+/// its whole announce stream on one of these, so none is published, mounted, or asked for.
+#[kio::test]
+async fn a_path_0_22_refuses_is_never_published_or_asked_for() {
+	let producer = Config::new(NonZeroU64::new(1).unwrap()).produce();
+	let consumer = producer.consume();
+	let deep = [r"a\/b"; Path::MAX_PARTS].join("/");
+	let interests = producer.interests();
+	for text in [r"room/a\/", r"room/a\//b", &deep] {
+		let path = Path::new(text).unwrap();
+		let bounds = |err: Option<Error>| assert!(matches!(err, Some(Error::BoundsExceeded(_))), "{text}: {err:?}");
+		bounds(producer.route(&path, RouteOptions::hidden()).err());
+		bounds(producer.claim(&path, RouteOptions::hidden()).err());
+		bounds(producer.mount(&path, "target").err());
+		bounds(producer.mount("at", &path).err());
+		bounds(consumer.follow(&path, None).err());
+		bounds(consumer.scope_exact("", std::slice::from_ref(&path)).err());
+		assert!(!producer.publishable(&path));
+
+		// A listing at one, as for a peer's request, or a grant of one, asks nothing of a peer.
+		let mut listed = consumer.scope(&path, &Prefixes::all()).unwrap().routes();
+		listed.assert_next_wait();
+		let grant: Prefixes = [text, "ok"].iter().map(|text| text.parse().unwrap()).collect();
+		let _granted = consumer.scope("", &grant).unwrap().announced();
+	}
+	let mut asked = Vec::new();
+	while let Poll::Ready(Some(change)) = interests.poll_next(&kio::Waiter::noop()) {
+		asked.push(change.prefix);
+	}
+	assert!(
+		!asked.is_empty() && asked.iter().all(|prefix| prefix.as_str() == "ok"),
+		"{asked:?}"
 	);
 }
 
@@ -11530,12 +11562,16 @@ fn scope_exact_only_narrows() {
 		producer.consume().scope_exact("x", &[deep]),
 		Err(Error::BoundsExceeded(_))
 	));
-	// Within the segment limit, but past it on the wire, where an escaped `/` counts as one more.
-	let mut parts = vec!["d"; Path::MAX_PARTS - 1];
+	// An escaped `/` adds no segment, though 0.22 counts it (see `path::sendable`).
+	let mut parts = vec!["d"; Path::MAX_PARTS - 2];
 	parts.push(r"a\/b");
 	let escaped = Path::new(parts.join("/").as_str()).unwrap();
+	assert!(producer.consume().scope_exact("", &[escaped]).is_ok());
+	// Two halves 0.22 decodes alone can join into a path it refuses.
+	let half = Path::new([r"a\/b"; 10].join("/").as_str()).unwrap();
+	assert!((producer.consume().scope_exact("", std::slice::from_ref(&half))).is_ok());
 	assert!(matches!(
-		producer.consume().scope_exact("", &[escaped]),
+		producer.consume().scope_exact(&half, std::slice::from_ref(&half)),
 		Err(Error::BoundsExceeded(_))
 	));
 	assert!(matches!(

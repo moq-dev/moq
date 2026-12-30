@@ -12,7 +12,7 @@ use super::{
 	api,
 	key::PeerKey,
 	listen,
-	peer::{Peer, PeerScope, is_legacy_peer, normalize_peer, peer_url},
+	peer::{Peer, PeerScope, normalize_peer, peer_url},
 };
 
 /// Configuration for relay clustering.
@@ -74,29 +74,6 @@ pub struct Config {
 	/// Dynamic peer-list source and its independent server trust.
 	#[usage(flatten)]
 	pub api: api::Config,
-
-	#[usage(long = "cluster-connect-api", env = "MOQ_CLUSTER_CONNECT_API", hide = true)]
-	#[serde(skip)]
-	pub(crate) legacy_api: Option<String>,
-	#[usage(
-		long = "cluster-connect-api-tls-root",
-		env = "MOQ_CLUSTER_CONNECT_API_TLS_ROOT",
-		hide = true
-	)]
-	#[serde(skip)]
-	pub(crate) legacy_api_root: Vec<PathBuf>,
-	#[usage(skip)]
-	#[serde(rename = "connect_api", skip_serializing)]
-	pub(crate) removed_api: Option<serde::de::IgnoredAny>,
-	#[usage(skip)]
-	#[serde(rename = "connect_api_tls_root", skip_serializing)]
-	pub(crate) removed_api_root: Option<serde::de::IgnoredAny>,
-	#[usage(long = "cluster-id", env = "MOQ_CLUSTER_ID", hide = true)]
-	#[serde(skip)]
-	pub(crate) removed_id: Option<String>,
-	#[usage(skip)]
-	#[serde(rename = "id", skip_serializing)]
-	pub(crate) removed_id_toml: Option<serde::de::IgnoredAny>,
 
 	/// This relay's own externally-reachable URL (identity). Sent to
 	/// `--cluster-api-url` as a `?node=` query param so the endpoint can return
@@ -192,8 +169,14 @@ impl Config {
 			|| self.api.url.is_some()
 	}
 
-	/// Refuse a setting that only a dialed peer or API reads, set with none to read it.
+	/// Refuse a peer without a full URL, and a setting that only a dialed peer or API reads, set
+	/// with none to read it.
 	pub(crate) fn check_dials(&self) -> anyhow::Result<()> {
+		// `peer_url` would dial it over https, which only an API's list may leave unsaid.
+		anyhow::ensure!(
+			self.connect.iter().all(|peer| peer.url().contains("://")),
+			"--cluster-connect needs a full URL like https://host/?jwt=TOKEN, not a bare host or host:port"
+		);
 		anyhow::ensure!(
 			self.api.root.is_empty()
 				|| self
@@ -208,48 +191,6 @@ impl Config {
 			"--cluster-token requires a peer to dial: --cluster-connect naming another relay, or --cluster-api-url (LAN peers never receive it)"
 		);
 		Ok(())
-	}
-
-	/// Released spellings this config was parsed from, each paired with what replaced it.
-	pub fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = moq_tokio::cli::Deprecated::default();
-		if self.legacy_api.is_some() {
-			found.flag(
-				"--cluster-connect-api",
-				Some("MOQ_CLUSTER_CONNECT_API"),
-				"--cluster-api-url",
-			);
-		}
-		if !self.legacy_api_root.is_empty() {
-			found.flag(
-				"--cluster-connect-api-tls-root",
-				Some("MOQ_CLUSTER_CONNECT_API_TLS_ROOT"),
-				"--cluster-api-root",
-			);
-		}
-		if self.removed_api.is_some() {
-			found.toml("[cluster] connect_api", "[cluster.api] url", None);
-		}
-		if self.removed_api_root.is_some() {
-			found.toml("[cluster] connect_api_tls_root", "[cluster.api] root", None);
-		}
-		const ID: &str = "the Hop ID is random on every start and nothing pins it";
-		if self.removed_id.is_some() {
-			found.removed("--cluster-id", Some("MOQ_CLUSTER_ID"), ID);
-		}
-		if self.removed_id_toml.is_some() {
-			found.toml("[cluster] id", "removed", Some(ID));
-		}
-
-		if self.connect.iter().any(|peer| is_legacy_peer(peer.url())) {
-			found.changed(
-				"--cluster-connect",
-				Some("MOQ_CLUSTER_CONNECT"),
-				"a full URL like https://host/?jwt=TOKEN",
-				"a bare host or host:port is no longer accepted",
-			);
-		}
-		found
 	}
 }
 

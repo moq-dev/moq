@@ -52,10 +52,6 @@ pub struct ExportArgs {
 	#[usage(long = "hls-listen", value_name = "ADDR")]
 	pub listen: Option<SocketAddr>,
 
-	/// The released `--listen`, refused by name: the MoQ side's `--listen` is another listener.
-	#[usage(name = "hls-legacy-listen", long = "listen", hide = true)]
-	legacy_listen: Option<String>,
-
 	/// Record the broadcast's playlists and segments into this directory, which must be empty
 	/// or absent. Fails if the recording ends abruptly or misses a segment.
 	#[usage(long, value_name = "DIR", value_hint = usage_rs::ValueHint::DirPath)]
@@ -97,102 +93,16 @@ pub struct Tls {
 	/// Trust these PEM roots for optional HLS client certificates.
 	#[usage(long = "hls-tls-root", env = "MOQ_HLS_TLS_ROOT", delimiter = ',', value_hint = usage_rs::ValueHint::FilePath)]
 	pub root: Vec<PathBuf>,
-
-	// Every released spelling of each listener TLS setting. `MOQ_LISTEN_TLS_*` stay
-	// out: they configure the MoQ listener now.
-	#[usage(
-		name = "hls-legacy-cert",
-		long = "tls-cert",
-		aliases("server-tls-cert", "listen-tls-cert"),
-		env = "MOQ_SERVER_TLS_CERT",
-		hide = true
-	)]
-	legacy_cert: Vec<PathBuf>,
-
-	#[usage(
-		name = "hls-legacy-key",
-		long = "tls-key",
-		aliases("server-tls-key", "listen-tls-key"),
-		env = "MOQ_SERVER_TLS_KEY",
-		hide = true
-	)]
-	legacy_key: Vec<PathBuf>,
-
-	#[usage(
-		name = "hls-legacy-generate",
-		long = "tls-generate",
-		aliases("server-tls-generate", "listen-tls-generate"),
-		env = "MOQ_SERVER_TLS_GENERATE",
-		delimiter = ',',
-		hide = true
-	)]
-	legacy_generate: Vec<String>,
-
-	#[usage(
-		name = "hls-legacy-root",
-		long = "server-tls-root",
-		alias = "listen-tls-root",
-		env = "MOQ_SERVER_TLS_ROOT",
-		delimiter = ',',
-		hide = true
-	)]
-	legacy_root: Vec<PathBuf>,
-}
-
-impl ExportArgs {
-	/// The released spellings in use, each paired with what replaced it.
-	pub(super) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = self.tls.deprecated();
-		if self.legacy_listen.is_some() {
-			found.flag("--listen", None, "--hls-listen");
-		}
-		found
-	}
 }
 
 impl Tls {
-	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = moq_tokio::cli::Deprecated::default();
-		if !self.legacy_cert.is_empty() {
-			found.flag(
-				"--listen-tls-cert, --tls-cert, --server-tls-cert",
-				Some("MOQ_SERVER_TLS_CERT"),
-				"--hls-tls-cert / MOQ_HLS_TLS_CERT",
-			);
-		}
-		if !self.legacy_key.is_empty() {
-			found.flag(
-				"--listen-tls-key, --tls-key, --server-tls-key",
-				Some("MOQ_SERVER_TLS_KEY"),
-				"--hls-tls-key / MOQ_HLS_TLS_KEY",
-			);
-		}
-		if !self.legacy_generate.is_empty() {
-			found.flag(
-				"--listen-tls-generate, --tls-generate, --server-tls-generate",
-				Some("MOQ_SERVER_TLS_GENERATE"),
-				"--hls-tls-generate / MOQ_HLS_TLS_GENERATE",
-			);
-		}
-		if !self.legacy_root.is_empty() {
-			found.flag(
-				"--listen-tls-root, --server-tls-root",
-				Some("MOQ_SERVER_TLS_ROOT"),
-				"--hls-tls-root / MOQ_HLS_TLS_ROOT",
-			);
-		}
-		found
-	}
-
-	fn into_config(self) -> anyhow::Result<moq_tokio::tls::cli::Listen> {
-		let deprecated = self.deprecated();
-		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
+	fn into_config(self) -> moq_tokio::tls::cli::Listen {
 		let mut config = moq_tokio::tls::cli::Listen::default();
 		config.cert = self.cert;
 		config.key = self.key;
 		config.generate = self.generate;
 		config.root = self.root;
-		Ok(config)
+		config
 	}
 }
 
@@ -312,7 +222,7 @@ pub async fn export(
 	// ends at what its identity listed once another takes the broadcast over.
 	let server = server(&origin, &path, config, args.low_latency.unwrap_or_default())?;
 
-	let tls = args.tls.into_config()?;
+	let tls = args.tls.into_config();
 	let listen = match (args.listen, &args.output) {
 		(None, Some(_)) => None,
 		(listen, _) => Some(listen.unwrap_or(LISTEN)),
@@ -522,7 +432,6 @@ pub(crate) mod test {
 		let args = ExportArgs {
 			listen: None,
 			output: Some(dir.path().join("recording")),
-			legacy_listen: None,
 			tls: Tls::default(),
 			window: std::time::Duration::from_secs(16).into(),
 			low_latency: Some(false),
@@ -590,7 +499,6 @@ pub(crate) mod test {
 		let args = ExportArgs {
 			listen: None,
 			output: Some(dir.path().join("recording")),
-			legacy_listen: None,
 			tls: Tls::default(),
 			window: std::time::Duration::from_secs(16).into(),
 			low_latency: Some(false),

@@ -148,36 +148,6 @@ pub struct Backoff {
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub timeout: Option<crate::cli::Bound>,
-	#[usage(
-		name = "backoff-initial",
-		long = "backoff-initial",
-		env = "MOQ_BACKOFF_INITIAL",
-		hide = true
-	)]
-	#[serde(skip)]
-	legacy_initial: Option<crate::cli::Duration>,
-
-	#[usage(
-		name = "backoff-multiplier",
-		long = "backoff-multiplier",
-		env = "MOQ_BACKOFF_MULTIPLIER",
-		hide = true
-	)]
-	#[serde(skip)]
-	legacy_multiplier: Option<u32>,
-
-	#[usage(name = "backoff-max", long = "backoff-max", env = "MOQ_BACKOFF_MAX", hide = true)]
-	#[serde(skip)]
-	legacy_max: Option<crate::cli::Duration>,
-
-	#[usage(
-		name = "backoff-timeout",
-		long = "backoff-timeout",
-		env = "MOQ_BACKOFF_TIMEOUT",
-		hide = true
-	)]
-	#[serde(skip)]
-	legacy_timeout: Option<crate::cli::Duration>,
 }
 
 impl Default for Backoff {
@@ -187,10 +157,6 @@ impl Default for Backoff {
 			multiplier: moq_net::reconnect::Backoff::default().multiplier,
 			max: None,
 			timeout: None,
-			legacy_initial: None,
-			legacy_multiplier: None,
-			legacy_max: None,
-			legacy_timeout: None,
 		}
 	}
 }
@@ -225,50 +191,6 @@ impl Backoff {
 			}
 		}
 		backoff
-	}
-
-	/// Warn about each bound whose zero meant "none" in an earlier release.
-	pub(crate) fn warn_zero(&self) {
-		// TODO(next release): delete, with `cli::bound::warn_zero`.
-		let zero: Vec<_> = [("max", self.max), ("timeout", self.timeout)]
-			.into_iter()
-			.filter(|(_, set)| set.and_then(Into::into).is_some_and(|set: Duration| set.is_zero()))
-			.map(|(name, _)| format!("connect.backoff.{name}"))
-			.collect();
-		crate::cli::bound::warn_zero(&zero);
-	}
-
-	pub(crate) fn deprecated(&self) -> crate::cli::Deprecated {
-		let mut found = crate::cli::Deprecated::default();
-		if self.legacy_initial.is_some() {
-			found.flag(
-				"--backoff-initial",
-				Some("MOQ_BACKOFF_INITIAL"),
-				"--connect-backoff-initial / MOQ_CONNECT_BACKOFF_INITIAL",
-			);
-		}
-		if self.legacy_multiplier.is_some() {
-			found.flag(
-				"--backoff-multiplier",
-				Some("MOQ_BACKOFF_MULTIPLIER"),
-				"--connect-backoff-multiplier / MOQ_CONNECT_BACKOFF_MULTIPLIER",
-			);
-		}
-		if self.legacy_max.is_some() {
-			found.flag(
-				"--backoff-max",
-				Some("MOQ_BACKOFF_MAX"),
-				"--connect-backoff-max / MOQ_CONNECT_BACKOFF_MAX",
-			);
-		}
-		if self.legacy_timeout.is_some() {
-			found.flag(
-				"--backoff-timeout",
-				Some("MOQ_BACKOFF_TIMEOUT"),
-				"--connect-backoff-timeout / MOQ_CONNECT_BACKOFF_TIMEOUT",
-			);
-		}
-		found
 	}
 }
 
@@ -333,24 +255,6 @@ pub struct Handover {
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub handover: Option<crate::cli::Duration>,
-	#[usage(
-		name = "goaway-redirect",
-		long = "goaway-redirect",
-		env = "MOQ_GOAWAY_REDIRECT",
-		value_enum,
-		hide = true
-	)]
-	#[serde(skip)]
-	legacy_redirect: Option<Redirect>,
-
-	#[usage(
-		name = "goaway-handover",
-		long = "goaway-handover",
-		env = "MOQ_GOAWAY_HANDOVER",
-		hide = true
-	)]
-	#[serde(skip)]
-	legacy_handover: Option<crate::cli::Duration>,
 }
 
 impl Default for Handover {
@@ -358,32 +262,11 @@ impl Default for Handover {
 		Self {
 			redirect: Redirect::SameHost,
 			handover: None,
-			legacy_redirect: None,
-			legacy_handover: None,
 		}
 	}
 }
 
 impl Handover {
-	pub(crate) fn deprecated(&self) -> crate::cli::Deprecated {
-		let mut found = crate::cli::Deprecated::default();
-		if self.legacy_redirect.is_some() {
-			found.flag(
-				"--goaway-redirect",
-				Some("MOQ_GOAWAY_REDIRECT"),
-				"--connect-goaway-redirect / MOQ_CONNECT_GOAWAY_REDIRECT",
-			);
-		}
-		if self.legacy_handover.is_some() {
-			found.flag(
-				"--goaway-handover",
-				Some("MOQ_GOAWAY_HANDOVER"),
-				"--connect-goaway-handover / MOQ_CONNECT_GOAWAY_HANDOVER",
-			);
-		}
-		found
-	}
-
 	/// The policy these knobs configure, with each unset one at its default.
 	pub(crate) fn resolve(&self) -> moq_net::reconnect::Handover {
 		let mut goaway = moq_net::reconnect::Handover::default();

@@ -54,7 +54,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http};
 use url::Url;
 
-use crate::cli::Duration as CliDuration;
 use crate::transport::LINKS;
 /// Errors specific to the WebSocket fallback backend.
 #[derive(Debug, thiserror::Error)]
@@ -392,40 +391,6 @@ pub struct Config {
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub delay: Option<crate::cli::Duration>,
-
-	/// The released `MOQ_CLIENT_WEBSOCKET_*` env vars, named by [`Config::deprecated`].
-	#[usage(flatten)]
-	#[serde(skip)]
-	pub(crate) legacy: Legacy,
-}
-
-/// The released spellings for this section, which moved to `--connect-websocket-*`
-/// and `MOQ_CONNECT_WEBSOCKET_*` with the rest of the dial side.
-///
-/// Separate args rather than Usage aliases, since an alias renames the flag but
-/// leaves its env var behind.
-#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args)]
-#[usage(unknown_flags = "error", args_override_self = false)]
-pub(crate) struct Legacy {
-	#[usage(
-		name = "websocket-enabled",
-		long = "websocket-enabled",
-		env = "MOQ_CLIENT_WEBSOCKET_ENABLED",
-		hide = true,
-		value_name = "BOOL",
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-	)]
-	enabled: Option<bool>,
-
-	#[usage(
-		name = "websocket-delay",
-		long = "websocket-delay",
-		env = "MOQ_CLIENT_WEBSOCKET_DELAY",
-		hide = true
-	)]
-	delay: Option<CliDuration>,
 }
 
 /// The QUIC head start when `--connect-websocket-delay` is unset.
@@ -440,27 +405,6 @@ impl Config {
 			));
 		}
 		Ok(())
-	}
-
-	/// The released spellings in use, each paired with what replaced it. Reached
-	/// through [`crate::connect::Config::deprecated`].
-	pub(crate) fn deprecated(&self) -> crate::cli::Deprecated {
-		let mut found = crate::cli::Deprecated::default();
-		if self.legacy.enabled.is_some() {
-			found.flag(
-				"--websocket-enabled",
-				Some("MOQ_CLIENT_WEBSOCKET_ENABLED"),
-				"--connect-websocket-enabled / MOQ_CONNECT_WEBSOCKET_ENABLED",
-			);
-		}
-		if self.legacy.delay.is_some() {
-			found.flag(
-				"--websocket-delay",
-				Some("MOQ_CLIENT_WEBSOCKET_DELAY"),
-				"--connect-websocket-delay / MOQ_CONNECT_WEBSOCKET_DELAY",
-			);
-		}
-		found
 	}
 
 	/// The fallback knobs with defaults applied, ready to run the race with.
@@ -1591,54 +1535,6 @@ mod tests {
 			supported_subprotocols(LINKS),
 			["qmux-02.kixel-00-wip", "qmux-01.kixel-00-wip"]
 		);
-	}
-}
-
-#[cfg(test)]
-mod legacy_tests {
-	use super::*;
-	#[derive(usage_rs::Cli)]
-	#[usage(unknown_flags = "error", args_override_self = false)]
-	#[usage(settings)]
-	struct Cli {
-		#[usage(flatten)]
-		websocket: Config,
-	}
-
-	fn parse(args: &[&str]) -> Config {
-		let argv = args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>();
-		Cli::parse_from(&argv).unwrap().websocket
-	}
-
-	/// The released env vars have hidden flags of their own, so they are recognized
-	/// and reported rather than silently ignored.
-	#[test]
-	fn released_spellings_are_reported_not_applied() {
-		let config = parse(&["--websocket-enabled=false", "--websocket-delay", "1s"]);
-		let resolved = config.resolve();
-		assert!(resolved.enabled, "the released spelling must not turn it off");
-		assert_eq!(resolved.delay, DEFAULT_DELAY);
-
-		let reported = config.deprecated().to_string();
-		assert!(
-			reported.contains("--websocket-enabled / MOQ_CLIENT_WEBSOCKET_ENABLED -> --connect-websocket-enabled"),
-			"{reported}"
-		);
-		assert!(reported.contains("--websocket-delay"), "{reported}");
-	}
-
-	#[test]
-	fn canonical_spellings_apply() {
-		let config = parse(&["--connect-websocket-enabled=false", "--connect-websocket-delay", "2s"]);
-		assert!(config.deprecated().is_empty());
-		assert!(config.validate().is_err());
-		let resolved = config.resolve();
-		assert!(!resolved.enabled);
-		assert_eq!(resolved.delay, time::Duration::from_secs(2));
-
-		// Neither given: the parser resolves to the typed defaults.
-		let config = parse(&[]);
-		assert_eq!(config.resolve().delay, DEFAULT_DELAY);
 	}
 }
 

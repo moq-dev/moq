@@ -136,7 +136,7 @@ impl Handle {
 			}
 			.into());
 		}
-		let neighbors = spans.neighbors(self.start, state.rule);
+		let neighbors = spans.neighbors(self.start);
 		neighbors.end(Timestamp::tick(end, scale))?;
 		if state.next_index == 0 && state.range_end != Some(0) && state.wire().is_none_or(|wire| wire.first_object) {
 			return neighbors.admit(Timestamp::tick(self.start, scale));

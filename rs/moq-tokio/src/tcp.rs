@@ -63,44 +63,6 @@ pub struct Config {
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub tls: Option<bool>,
-
-	/// The released `--server-tcp-bind` spelling and its env var, folded in by
-	/// [`Config::resolved`].
-	#[usage(flatten)]
-	#[serde(skip)]
-	pub(crate) legacy: Legacy,
-}
-
-/// The `--server-tcp-*` flag from before the accept side was named `listen`.
-///
-/// A separate arg rather than a Usage alias, since an alias renames the flag but
-/// leaves its env var behind.
-#[derive(usage_rs::Args, Clone, PartialEq, Debug, Default)]
-#[usage(unknown_flags = "error", args_override_self = false)]
-pub(crate) struct Legacy {
-	#[usage(
-		long = "server-tcp-bind",
-		name = "server-tcp-bind",
-		env = "MOQ_SERVER_TCP_BIND",
-		hide = true
-	)]
-	bind: Option<net::SocketAddr>,
-}
-
-impl Config {
-	/// The released spelling, if in use, paired with what replaced it. Reached
-	/// through [`crate::listen::Config::deprecated`].
-	pub(crate) fn deprecated(&self) -> crate::cli::Deprecated {
-		let mut found = crate::cli::Deprecated::default();
-		if self.legacy.bind.is_some() {
-			found.flag(
-				"--server-tcp-bind",
-				Some("MOQ_SERVER_TCP_BIND"),
-				"--listen-tcp-bind / MOQ_LISTEN_TCP_BIND",
-			);
-		}
-		found
-	}
 }
 
 /// Errors specific to the qmux TCP transport.
@@ -889,44 +851,5 @@ mod tests {
 		)
 		.await;
 		assert!(matches!(res, Err(Error::NoAddresses)));
-	}
-}
-
-#[cfg(test)]
-mod legacy_tests {
-	use super::*;
-	#[derive(usage_rs::Cli)]
-	#[usage(unknown_flags = "error", args_override_self = false)]
-	#[usage(settings)]
-	struct Cli {
-		#[usage(flatten)]
-		tcp: Config,
-	}
-
-	/// The released `--server-tcp-bind` is recognized and reported, never bound.
-	#[test]
-	fn released_spelling_is_reported_not_applied() {
-		let config = Cli::parse_from(&[
-			std::ffi::OsStr::new("--server-tcp-bind"),
-			std::ffi::OsStr::new("127.0.0.1:4443"),
-		])
-		.unwrap()
-		.tcp;
-		assert_eq!(config.bind, None);
-
-		let reported = config.deprecated().to_string();
-		assert!(
-			reported.contains("--server-tcp-bind / MOQ_SERVER_TCP_BIND -> --listen-tcp-bind / MOQ_LISTEN_TCP_BIND"),
-			"{reported}"
-		);
-
-		let config = Cli::parse_from(&[
-			std::ffi::OsStr::new("--listen-tcp-bind"),
-			std::ffi::OsStr::new("127.0.0.1:1"),
-		])
-		.unwrap()
-		.tcp;
-		assert!(config.deprecated().is_empty());
-		assert_eq!(config.bind, Some("127.0.0.1:1".parse().unwrap()));
 	}
 }

@@ -23,18 +23,18 @@ export function validate(root: string): void {
 }
 
 /**
- * Throw on a root `@moq/net`'s `Path.from` refuses, so a token or key scope is never minted for
- * a root no session can dial.
+ * Throw on a root no `@moq/net` session can publish or request at, so a token or key scope is
+ * never minted for one.
  * @internal
  */
 export function signable(root: string): void {
 	validate(root);
-	// TEMPORARY MIGRATION, delete with `@moq/net`'s at the next version cut: the previous release
-	// splits at every `/`, escaped or not, so `Path.from` refuses a `//` or a trailing `/` even
-	// when a `\` escapes it.
+	// TEMPORARY MIGRATION, delete with `Path.check`'s in `@moq/net` at the 0.24 version cut: 0.22
+	// splits at every `/`, escaped or not, so a session refuses to send a `//` or a trailing `/`
+	// even when a `\` escapes it.
 	if (root.endsWith("/") || root.includes("//")) {
 		throw new Error(
-			`invalid root ${JSON.stringify(root)} contains a \`//\` or a trailing \`/\`, which the previous release re-spells`,
+			`invalid root ${JSON.stringify(root)} contains a \`//\` or a trailing \`/\`, which 0.22 refuses`,
 		);
 	}
 }

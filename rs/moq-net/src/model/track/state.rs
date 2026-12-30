@@ -71,40 +71,10 @@ impl<B> State<B> {
 }
 
 impl<B> State<B> {
-	/// The local freshness bound, or `None` when unknown or unlimited: the publisher's max
-	/// age under the local ceiling, how long a reader may wait for a late group, without
-	/// changing the publisher's metadata.
-	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
+	/// How long a reader may wait for a late group: the publisher's max age, or `None` when
+	/// unknown or unlimited.
 	pub(super) fn max_age_bound(&self) -> Option<Duration> {
-		let published = self.info.as_ref()?.max_age;
-		match published {
-			Some(age) => Some(self.broadcast.cache_duration.map_or(age, |ceiling| age.min(ceiling))),
-			None => self.demand_bound(),
-		}
-	}
-
-	/// What a group judged stale under `budget`, clamped to [`Self::max_age_bound`], is named
-	/// by: `budget`, unless the local cache ceiling decided the verdict, which names the ceiling,
-	/// since upstream may still hold the group. A verdict the publisher's own max age decided
-	/// names `budget`, so a reader wider than that max age settles on it rather than ask again.
-	pub(super) fn stale_name(&self, budget: Duration) -> Duration {
-		clamp_max_delay(budget, self.stale_naming_bound())
-	}
-
-	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
-	pub(super) fn stale_naming_bound(&self) -> Option<Duration> {
-		let published = self.info.as_ref()?.max_age;
-		self.broadcast
-			.cache_duration
-			.filter(|&ceiling| published.is_none_or(|age| ceiling < age))
-	}
-
-	/// The bound on the aggregate subscription: the local cache ceiling alone, or `None`
-	/// when unlimited. It needs no info, so a track asks upstream for the same demand
-	/// before and after its info lands, and the publisher enforces its own max age.
-	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
-	pub(super) fn demand_bound(&self) -> Option<Duration> {
-		self.broadcast.cache_duration
+		self.info.as_ref()?.max_age
 	}
 }
 

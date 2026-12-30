@@ -1,10 +1,7 @@
 //! The released command line, frozen.
 //!
 //! Every flag and environment variable a published `moq-relay` accepted, checked
-//! against the parser this build actually has. A renamed spelling must keep
-//! *parsing* even though it no longer configures anything: that is what lets the
-//! relay name its replacement and stop, instead of the parser reporting an unexpected
-//! argument or, worse, the value being read from the environment and ignored.
+//! against the parser this build actually has, until a breaking release drops it.
 //!
 //! Environment variables are the half a flag alias silently misses: an alias
 //! renames the flag but leaves the variable behind, so a renamed arg keeps parsing
@@ -22,95 +19,26 @@ const RELEASED: &[(&str, Option<&str>)] = &[
 	("auth-public", Some("MOQ_AUTH_PUBLIC")),
 	("auth-public-publish", Some("MOQ_AUTH_PUBLIC_PUBLISH")),
 	("auth-public-subscribe", Some("MOQ_AUTH_PUBLIC_SUBSCRIBE")),
-	("backoff-initial", Some("MOQ_BACKOFF_INITIAL")),
-	("backoff-max", Some("MOQ_BACKOFF_MAX")),
-	("backoff-multiplier", Some("MOQ_BACKOFF_MULTIPLIER")),
-	("backoff-timeout", Some("MOQ_BACKOFF_TIMEOUT")),
 	("cache-capacity", Some("MOQ_CACHE_CAPACITY")),
 	("cache-duration", Some("MOQ_CACHE_DURATION")),
 	("cache-headroom", Some("MOQ_CACHE_HEADROOM")),
-	("client-bind", Some("MOQ_CLIENT_BIND")),
-	("client-connect", Some("MOQ_CLIENT_CONNECT")),
-	("client-connect-timeout", Some("MOQ_CLIENT_CONNECT_TIMEOUT")),
-	("client-failover-delay", Some("MOQ_CLIENT_FAILOVER_DELAY")),
-	("client-max-streams", Some("MOQ_CLIENT_QUIC_MAX_STREAMS")),
-	(
-		"client-quic-congestion-control",
-		Some("MOQ_CLIENT_QUIC_CONGESTION_CONTROL"),
-	),
-	("client-quic-gso", Some("MOQ_CLIENT_QUIC_GSO")),
-	("client-quic-idle-timeout", Some("MOQ_CLIENT_QUIC_IDLE_TIMEOUT")),
-	("client-quic-keep-alive", Some("MOQ_CLIENT_QUIC_KEEP_ALIVE")),
-	("client-quic-max-streams", Some("MOQ_CLIENT_QUIC_MAX_STREAMS")),
-	("client-quic-mtu-discovery", Some("MOQ_CLIENT_QUIC_MTU_DISCOVERY")),
-	("client-quic-qlog", Some("MOQ_CLIENT_QUIC_QLOG")),
-	("client-tls-cert", Some("MOQ_CLIENT_TLS_CERT")),
-	("client-tls-disable-verify", Some("MOQ_CLIENT_TLS_DISABLE_VERIFY")),
-	("client-tls-fingerprint", Some("MOQ_CLIENT_TLS_FINGERPRINT")),
-	("client-tls-host-name", Some("MOQ_CLIENT_TLS_HOST_NAME")),
-	("client-tls-key", Some("MOQ_CLIENT_TLS_KEY")),
-	("client-tls-root", Some("MOQ_CLIENT_TLS_ROOT")),
-	("client-tls-system-roots", Some("MOQ_CLIENT_TLS_SYSTEM_ROOTS")),
-	("client-version", Some("MOQ_CLIENT_VERSION")),
 	("cluster-connect", Some("MOQ_CLUSTER_CONNECT")),
-	("cluster-connect-api", Some("MOQ_CLUSTER_CONNECT_API")),
-	("cluster-connect-api-tls-root", Some("MOQ_CLUSTER_CONNECT_API_TLS_ROOT")),
 	("cluster-node", Some("MOQ_CLUSTER_NODE")),
 	("cluster-tier", Some("MOQ_CLUSTER_TIER")),
 	("cluster-token", Some("MOQ_CLUSTER_TOKEN")),
 	("internal-listen", Some("MOQ_INTERNAL_LISTEN")),
-	("listen", Some("MOQ_SERVER_BIND")),
-	("listen-quic-lb-id", Some("MOQ_LISTEN_QUIC_LB_ID")),
-	("listen-quic-lb-nonce", Some("MOQ_LISTEN_QUIC_LB_NONCE")),
+	("listen", Some("MOQ_LISTEN")),
 	("log-level", Some("MOQ_LOG_LEVEL")),
-	("quic-keep-alive", Some("MOQ_QUIC_KEEP_ALIVE")),
-	("server-bind", Some("MOQ_SERVER_BIND")),
-	("server-max-streams", Some("MOQ_SERVER_QUIC_MAX_STREAMS")),
-	("server-preferred-v4", Some("MOQ_SERVER_PREFERRED_V4")),
-	("server-preferred-v6", Some("MOQ_SERVER_PREFERRED_V6")),
-	(
-		"server-quic-congestion-control",
-		Some("MOQ_SERVER_QUIC_CONGESTION_CONTROL"),
-	),
-	("server-quic-gso", Some("MOQ_SERVER_QUIC_GSO")),
-	("server-quic-idle-timeout", Some("MOQ_SERVER_QUIC_IDLE_TIMEOUT")),
-	("server-quic-keep-alive", Some("MOQ_SERVER_QUIC_KEEP_ALIVE")),
-	("server-quic-lb-id", Some("MOQ_SERVER_QUIC_LB_ID")),
-	("server-quic-lb-nonce", Some("MOQ_SERVER_QUIC_LB_NONCE")),
-	("server-quic-max-streams", Some("MOQ_SERVER_QUIC_MAX_STREAMS")),
-	("server-quic-mtu-discovery", Some("MOQ_SERVER_QUIC_MTU_DISCOVERY")),
-	("server-quic-qlog", Some("MOQ_SERVER_QUIC_QLOG")),
-	("server-tcp-bind", Some("MOQ_SERVER_TCP_BIND")),
-	("server-tls-root", Some("MOQ_SERVER_TLS_ROOT")),
-	#[cfg(unix)]
-	("server-unix-allow-gid", Some("MOQ_SERVER_UNIX_ALLOW_GID")),
-	#[cfg(unix)]
-	("server-unix-allow-pid", Some("MOQ_SERVER_UNIX_ALLOW_PID")),
-	#[cfg(unix)]
-	("server-unix-allow-uid", Some("MOQ_SERVER_UNIX_ALLOW_UID")),
-	#[cfg(unix)]
-	("server-unix-bind", Some("MOQ_SERVER_UNIX_BIND")),
-	("server-version", Some("MOQ_SERVER_VERSION")),
 	("stats-depth", Some("MOQ_STATS_DEPTH")),
-	("stats-enabled", Some("MOQ_STATS_ENABLED")),
 	("stats-interval", Some("MOQ_STATS_INTERVAL")),
 	("stats-node", Some("MOQ_STATS_NODE")),
 	("stats-prefix", Some("MOQ_STATS_PREFIX")),
-	("tls-cert", Some("MOQ_SERVER_TLS_CERT")),
-	("tls-disable-verify", None),
-	("tls-fingerprint", None),
-	("tls-generate", Some("MOQ_SERVER_TLS_GENERATE")),
-	("tls-key", Some("MOQ_SERVER_TLS_KEY")),
-	("tls-root", None),
-	("tls-system-roots", None),
 	("web-http-listen", Some("MOQ_WEB_HTTP_LISTEN")),
 	("web-https-cert", Some("MOQ_WEB_HTTPS_CERT")),
 	("web-https-key", Some("MOQ_WEB_HTTPS_KEY")),
 	("web-https-listen", Some("MOQ_WEB_HTTPS_LISTEN")),
 	("web-https-root", Some("MOQ_WEB_HTTPS_ROOT")),
 	("web-ws", Some("MOQ_WEB_WS")),
-	("websocket-delay", Some("MOQ_CLIENT_WEBSOCKET_DELAY")),
-	("websocket-enabled", Some("MOQ_CLIENT_WEBSOCKET_ENABLED")),
 ];
 
 /// Every flag name the parser accepts today, including aliases and hidden args.
@@ -160,7 +88,7 @@ fn released_flags_still_parse() {
 
 	assert!(
 		missing.is_empty(),
-		"released flags no longer parse: {missing:?}\nKeep the old spelling as a hidden arg, so the process can name what replaced it rather than leaving Usage to report an unexpected argument."
+		"released flags no longer parse: {missing:?}\nKeep a renamed spelling working until a breaking release drops it."
 	);
 }
 
@@ -177,6 +105,6 @@ fn released_env_vars_are_still_read() {
 
 	assert!(
 		missing.is_empty(),
-		"released env vars are silently ignored: {missing:?}\nA flag alias carries the flag name only; give the old variable a hidden arg of its own so it reaches the deprecation check."
+		"released env vars are silently ignored: {missing:?}\nA flag alias carries the flag name only; keep the old variable as a fallback."
 	);
 }

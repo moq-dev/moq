@@ -26,7 +26,7 @@ pub enum Mode {
 
 /// Configuration for the relay's stats collection.
 ///
-/// Set `mode = "full"` or `enabled = true` to attach a [`moq_stats::Producer`] to every session
+/// Set `mode = "full"` to attach a [`moq_stats::Producer`] to every session
 /// the relay accepts (and every cluster dial). For every root a session is scoped to and
 /// every prefix its grant lets it read, called a level, the producer publishes a
 /// `<level>/<prefix>/node/<node>` broadcast (or `<level>/<prefix>/node` when [`Self::node`]
@@ -50,28 +50,14 @@ pub enum Mode {
 #[non_exhaustive]
 pub struct Config {
 	/// Select off, aggregate (internal /metrics only), or full (also publish stats).
-	/// Defaults to full when stats-enabled is true, else aggregate when internal-listen
-	/// is set, so /metrics counts traffic, and off otherwise. Only mode=off opts out.
+	/// Defaults to aggregate when internal-listen is set, so /metrics counts traffic, and
+	/// off otherwise. Only mode=off opts out.
 	/// [`Relay::load`](crate::Relay::load) applies this default; an embedder pairing
 	/// [`Cluster::new`](crate::cluster::Cluster::new) with its own internal listener
 	/// sets the mode itself.
 	#[usage(long = "stats-mode", env = "MOQ_STATS_MODE", setting = "stats.mode", value_enum)]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub mode: Option<Mode>,
-
-	/// Enable full publishing. Conflicts with explicit off or aggregate mode.
-	#[deprecated(note = "use stats.mode = Mode::Full instead")]
-	#[usage(
-		long = "stats-enabled",
-		env = "MOQ_STATS_ENABLED",
-		setting = "stats.enabled",
-		value_name = "BOOL",
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-	)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub enabled: Option<bool>,
 
 	/// Stats broadcast prefix, beneath each level and excluded from media totals at any depth in
 	/// both collection modes. Defaults to `.stats`. Future stats categories (e.g. host-level node stats)
@@ -160,15 +146,10 @@ pub(crate) struct Hooks {
 	pub observer: Option<moq_stats::produce::Observer>,
 }
 
-#[expect(
-	deprecated,
-	reason = "the legacy stats.enabled field remains as a compatibility input"
-)]
 impl Default for Config {
 	fn default() -> Self {
 		Self {
 			mode: None,
-			enabled: None,
 			prefix: ".stats".into(),
 			interval: None,
 			node: None,
@@ -180,24 +161,16 @@ impl Default for Config {
 	}
 }
 
-#[expect(
-	deprecated,
-	reason = "the legacy stats.enabled field remains as a compatibility input"
-)]
 impl Config {
-	fn enabled(&self) -> bool {
-		self.enabled.unwrap_or_default()
-	}
-
 	fn mode(&self) -> Mode {
-		self.mode.unwrap_or(if self.enabled() { Mode::Full } else { Mode::Off })
+		self.mode.unwrap_or(Mode::Off)
 	}
 
 	/// Collect aggregate totals when an internal listener will serve `/metrics` and
-	/// neither `mode` nor `enabled` chose otherwise, so its counters are not all zero.
+	/// `mode` is unset, so its counters are not all zero.
 	#[cfg(all(feature = "web", feature = "metrics"))]
 	pub(crate) fn default_mode(&mut self, internal: bool) {
-		if internal && self.mode.is_none() && !self.enabled() {
+		if internal && self.mode.is_none() {
 			self.mode = Some(Mode::Aggregate);
 		}
 	}
@@ -222,10 +195,6 @@ impl Config {
 			self.prefix()?;
 		}
 		if self.mode() != Mode::Full {
-			anyhow::ensure!(
-				!self.enabled(),
-				"--stats-enabled conflicts with --stats-mode=off or aggregate"
-			);
 			return Ok(None);
 		}
 		// A malformed node was set, so it gets its own error rather than the missing-flag one.

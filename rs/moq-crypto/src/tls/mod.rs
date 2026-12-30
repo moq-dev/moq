@@ -145,11 +145,6 @@ pub enum Error {
 	#[error("must provide at least one certificate/key pair or generate entry")]
 	NoCertSource,
 
-	/// [`Serve::resolver`] was given a policy with another certificate source.
-	#[deprecated(note = "set `Listen::resolver` instead, which layers over the other certificate sources")]
-	#[error("a certificate resolver cannot be combined with cert, key, generate, or identity")]
-	ConflictingResolver,
-
 	/// A certificate file and key file were paired but the key isn't the certificate's.
 	#[error("private key {} doesn't match certificate {}", key.display(), cert.display())]
 	KeyMismatch {
@@ -187,11 +182,6 @@ pub enum Error {
 	/// the listener trusts, or it held more candidates than tracing allows.
 	#[error("the certificate chain could not be traced: {0}")]
 	Lineage(String),
-
-	/// The section was parsed from released spellings that no longer work. The
-	/// payload is the migration to print.
-	#[error("{0}")]
-	Deprecated(crate::cli::Deprecated),
 }
 
 impl From<rcgen::Error> for Error {
@@ -1155,28 +1145,6 @@ impl Serve {
 	/// Whether this served policy asks clients for a certificate during its TLS handshake.
 	pub fn has_client_auth(&self) -> bool {
 		self.0.verifier.is_some()
-	}
-
-	/// Serves this resolver's current certificate with the listen policy's client
-	/// authentication.
-	///
-	/// Certificate sources in `policy` are refused with
-	/// [`Error::ConflictingResolver`]. Client roots keep their usual verification and
-	/// reload behavior. External certificates have no reported fingerprints.
-	#[deprecated(
-		note = "set `Listen::resolver` and call `Listen::load`, which keeps other certificate sources as a fallback"
-	)]
-	pub fn resolver(resolver: Arc<dyn rustls::server::ResolvesServerCert>, policy: &Listen) -> Result<Self> {
-		let in_memory = policy.identity.is_some();
-		if !policy.cert.is_empty() || !policy.key.is_empty() || !policy.generate.is_empty() || in_memory {
-			#[expect(deprecated, reason = "the deprecated constructor keeps its released error")]
-			return Err(Error::ConflictingResolver);
-		}
-		Listen {
-			resolver: Some(resolver),
-			..policy.clone()
-		}
-		.load()
 	}
 
 	/// The current certificate fingerprints, from the resolver every listener uses.

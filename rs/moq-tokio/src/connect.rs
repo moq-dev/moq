@@ -176,127 +176,6 @@ fn default_bind() -> net::SocketAddr {
 	"[::]:0".parse().unwrap()
 }
 
-/// The `--client-*` flags from before the dial side was named `connect`.
-///
-/// Still parsed, and still carrying their original env vars, so a process can name
-/// the replacement and stop. Nothing reads the values: see [`Config::deprecated`].
-#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args)]
-#[usage(unknown_flags = "error", args_override_self = false)]
-pub(crate) struct Legacy {
-	#[usage(
-		name = "client-connect",
-		long = "client-connect",
-		env = "MOQ_CLIENT_CONNECT",
-		hide = true
-	)]
-	url: Option<Url>,
-
-	#[usage(name = "client-bind", long = "client-bind", env = "MOQ_CLIENT_BIND", hide = true)]
-	bind: Option<net::SocketAddr>,
-
-	#[usage(
-		name = "client-connect-timeout",
-		long = "client-connect-timeout",
-		env = "MOQ_CLIENT_CONNECT_TIMEOUT",
-		hide = true
-	)]
-	timeout: Option<crate::cli::Duration>,
-
-	#[usage(
-		name = "client-failover-delay",
-		long = "client-failover-delay",
-		env = "MOQ_CLIENT_FAILOVER_DELAY",
-		hide = true
-	)]
-	race: Option<crate::cli::Duration>,
-
-	#[usage(
-		name = "client-resolution-delay",
-		long = "client-resolution-delay",
-		env = "MOQ_CLIENT_RESOLUTION_DELAY",
-		hide = true
-	)]
-	resolution_delay: Option<crate::cli::Duration>,
-
-	#[usage(
-		name = "client-reconnect",
-		long = "client-reconnect",
-		env = "MOQ_CLIENT_RECONNECT",
-		value_name = "BOOL",
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-		hide = true,
-	)]
-	reconnect: Option<bool>,
-
-	#[usage(
-		name = "client-version",
-		long = "client-version",
-		env = "MOQ_CLIENT_VERSION",
-		hide = true
-	)]
-	version: Vec<moq_net::Version>,
-}
-
-impl Legacy {
-	/// The released spellings in use, each paired with what replaced it.
-	fn deprecated(&self) -> crate::cli::Deprecated {
-		let mut found = crate::cli::Deprecated::default();
-		if self.url.is_some() {
-			found.flag(
-				"--client-connect",
-				Some("MOQ_CLIENT_CONNECT"),
-				"--connect / MOQ_CONNECT",
-			);
-		}
-		if self.bind.is_some() {
-			found.flag(
-				"--client-bind",
-				Some("MOQ_CLIENT_BIND"),
-				"--connect-bind / MOQ_CONNECT_BIND",
-			);
-		}
-		if self.timeout.is_some() {
-			found.flag(
-				"--client-connect-timeout",
-				Some("MOQ_CLIENT_CONNECT_TIMEOUT"),
-				"--connect-timeout / MOQ_CONNECT_TIMEOUT",
-			);
-		}
-		if self.race.is_some() {
-			found.flag(
-				"--client-failover-delay",
-				Some("MOQ_CLIENT_FAILOVER_DELAY"),
-				"--connect-race / MOQ_CONNECT_RACE",
-			);
-		}
-		if self.resolution_delay.is_some() {
-			found.flag(
-				"--client-resolution-delay",
-				Some("MOQ_CLIENT_RESOLUTION_DELAY"),
-				"--connect-resolution-delay / MOQ_CONNECT_RESOLUTION_DELAY",
-			);
-		}
-		if self.reconnect.is_some() {
-			found.changed(
-				"--client-reconnect",
-				Some("MOQ_CLIENT_RECONNECT"),
-				"Client::with_reconnect(bool)",
-				"native API only; CLI clients always reconnect",
-			);
-		}
-		if !self.version.is_empty() {
-			found.flag(
-				"--client-version",
-				Some("MOQ_CLIENT_VERSION"),
-				"--connect-version / MOQ_CONNECT_VERSION",
-			);
-		}
-		found
-	}
-}
-
 impl From<Addr> for Addrs {
 	fn from(addr: Addr) -> Self {
 		Self::new(addr)
@@ -431,11 +310,6 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub race: Option<crate::cli::Duration>,
 
-	/// The released `failover_delay` key, kept so [`deprecated`](Self::deprecated) can name [`race`](Self::race).
-	#[serde(default, skip_serializing)]
-	#[usage(skip)]
-	pub(crate) failover_delay: Option<crate::cli::Duration>,
-
 	/// Delay before dialing an IPv4 address while the full DNS answer is outstanding.
 	///
 	/// A dial runs the usual all-families lookup alongside an IPv4-only one that
@@ -509,14 +383,6 @@ pub struct Config {
 	#[serde(default)]
 	pub tls: crate::tls::cli::Connect,
 
-	/// The released reconnect key, parsed only to explain its removal.
-	///
-	/// Native callers set [`crate::Client::with_reconnect`] on each client clone.
-	/// TOML-only: the `--client-reconnect` flag lives on [`Legacy`] with the rest.
-	#[serde(default, skip_serializing)]
-	#[usage(skip)]
-	pub(crate) reconnect: Option<bool>,
-
 	/// Retry pacing for [`crate::Client::connect`] (`--connect-backoff-*`).
 	#[usage(flatten)]
 	#[serde(default)]
@@ -532,53 +398,9 @@ pub struct Config {
 	#[usage(flatten)]
 	#[serde(default)]
 	pub websocket: crate::websocket::Config,
-
-	/// The released `--client-*` spellings and their env vars, kept parsing but
-	/// hidden. Never read as settings: [`Config::deprecated`] names what replaced
-	/// each one so a process can say so and stop.
-	#[usage(flatten)]
-	#[serde(skip)]
-	pub(crate) legacy: Legacy,
-
-	/// The released `[client.quic]` table, which is now the shared top-level
-	/// `[quic]`. See [`crate::listen::Config::quic`].
-	///
-	/// Parsed only so [`deprecated`](Self::deprecated) can name the replacement.
-	#[usage(skip)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) quic: Option<crate::quic::Config>,
 }
 
 impl Config {
-	/// Every released spelling this config was parsed from, across this section and
-	/// the TLS and WebSocket ones it owns, each paired with what replaced it.
-	///
-	/// A binary checks this before anything else and exits when it isn't empty. The
-	/// old spellings are parsed so the process can name their replacement, not so it
-	/// can honor them: [`crate::client::Config::init`] rejects them too, so a config that
-	/// skipped the check can't reach a dial that quietly ignored half of it.
-	pub fn deprecated(&self) -> crate::cli::Deprecated {
-		let mut found = self.legacy.deprecated();
-		found.extend(self.backoff.deprecated());
-		found.extend(self.goaway.deprecated());
-		if self.failover_delay.is_some() {
-			found.toml("failover_delay", "race", None);
-		}
-		if self.reconnect.is_some() {
-			found.toml(
-				"reconnect",
-				"Client::with_reconnect(bool)",
-				Some("native API only; CLI clients always reconnect"),
-			);
-		}
-		if self.quic.is_some() {
-			found.toml("[client.quic]", "[quic]", Some("now applies to both directions"));
-		}
-		found.extend(self.tls.deprecated());
-		found.extend(self.websocket.deprecated());
-		found
-	}
-
 	/// Build the [`crate::Client`] this config describes.
 	pub fn init(self, quic: crate::quic::Config) -> crate::Result<crate::Client> {
 		crate::client::Config {
@@ -674,12 +496,6 @@ pub struct Target {
 		setting = "connect.tokens"
 	)]
 	pub tokens: Vec<moq_net::auth::Token>,
-
-	/// The released `connect` key, kept so [`deprecated`](Self::deprecated) can name [`url`](Self::url).
-	#[serde_as(as = "Option<serde_with::DisplayFromStr>")]
-	#[serde(default, skip_serializing)]
-	#[usage(skip)]
-	pub(crate) connect: Option<Url>,
 }
 
 /// Show only the endpoint and redacted tokens when binaries trace their parsed config.
@@ -689,19 +505,7 @@ impl std::fmt::Debug for Target {
 		f.debug_struct("Target")
 			.field("url", &endpoint(&self.url))
 			.field("tokens", &self.tokens)
-			.field("connect", &endpoint(&self.connect))
 			.finish()
-	}
-}
-
-impl Target {
-	/// Every released spelling this target was parsed from, each paired with what replaced it.
-	pub fn deprecated(&self) -> crate::cli::Deprecated {
-		let mut found = crate::cli::Deprecated::default();
-		if self.connect.is_some() {
-			found.toml("connect", "url", None);
-		}
-		found
 	}
 }
 
@@ -753,20 +557,9 @@ impl TryFrom<PeerFile> for Peer {
 }
 
 impl Peer {
-	/// Every released spelling this section was parsed from, each paired with what replaced it.
-	pub fn deprecated(&self) -> crate::cli::Deprecated {
-		let mut found = self.target.deprecated();
-		found.extend(self.config.deprecated());
-		found
-	}
-
 	/// Build a [`crate::Client`] from the template whose connections start presenting the
 	/// target's tokens. Pass [`Target::url`] to [`Client::connect`](crate::Client::connect).
 	pub fn init(self, quic: crate::quic::Config) -> crate::Result<crate::Client> {
-		let deprecated = self.target.deprecated();
-		if !deprecated.is_empty() {
-			return Err(crate::Error::Deprecated(deprecated));
-		}
 		let client = self.config.init(quic)?;
 		Ok(client.with_credentials(self.target.tokens))
 	}

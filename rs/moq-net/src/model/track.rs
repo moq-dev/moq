@@ -1062,7 +1062,7 @@ pub(crate) struct State<B> {
 	// before acceptance, so the two are deliberately separate.
 	publication: Publication,
 	// The broadcast this track belongs to. Supplies the cache pool its groups charge
-	// into and the local `cache_duration` ceiling.
+	// into.
 	broadcast: Arc<broadcast::Info>,
 
 	// This track's account against the shared cache pool, shared with every group it
@@ -1160,16 +1160,14 @@ pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
 #[cfg(any(feature = "_fuzz", test))]
 pub(crate) use producer::Routed;
-use producer::{
-	Alive, Writer, clamp_combined, clamp_max_delay, poll_combined_changed, snapshot_subscription, watch_combined,
-};
+use producer::{Alive, Writer, clamp_max_delay, watch_combined};
 pub use producer::{Demand, Finished, Producer, Requests};
 pub(super) use producer::{DemandState, TrackWeak};
 #[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use producer::{EdgesBench, JoinBench, RankedBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
 use slot::{Lent, Slot, Stamp, StampFrom, reached};
-pub(super) use spans::{Rule, Spans};
+pub(super) use spans::Spans;
 pub use subscriber::{Control, Refreshing, Request, Subscriber};
 use subscriber::{Inner, Logical, Reported, Ticket, skips};
 pub(super) use subscriber::{Reserved, SkipsSeen, Taking, Unread};

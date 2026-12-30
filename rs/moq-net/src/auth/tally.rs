@@ -77,7 +77,7 @@ impl Members {
 	}
 
 	pub(crate) fn paths(&self) -> impl Iterator<Item = crate::Path> + '_ {
-		self.0.keys().filter_map(|p| crate::Path::new(p.as_str()).ok())
+		self.0.keys().filter_map(crate::path::member)
 	}
 
 	/// Initial intersection before a reader starts applying edits.

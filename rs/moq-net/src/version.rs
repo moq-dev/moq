@@ -269,18 +269,6 @@ impl Versions {
 		(!versions.is_empty()).then_some(Versions(versions))
 	}
 
-	/// Return only versions present in both self and other, or `None` if the intersection is empty.
-	#[deprecated(note = "iterate the set and keep what the other contains")]
-	pub fn filter(&self, other: &Versions) -> Option<Versions> {
-		self.supporting(|version| other.contains(version))
-	}
-
-	/// Check if a specific version is in this set.
-	#[deprecated(note = "use `contains`")]
-	pub fn select(&self, version: Version) -> Option<Version> {
-		self.0.contains(&version).then_some(version)
-	}
-
 	/// Returns `true` if the set includes this version.
 	pub fn contains(&self, version: &Version) -> bool {
 		self.0.contains(version)

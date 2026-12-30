@@ -225,34 +225,25 @@ impl Config {
 		Ok(config)
 	}
 
-	/// Refuse every `MOQ_*` variable the load generator does not read.
+	/// Refuse every `MOQ_*` variable the load generator, or `replay`, does not read.
 	///
 	/// By hand rather than with `#[usage(unknown_env)]`, which would refuse it for `host`
 	/// too: the sampler reads no environment, and runs beside a relay whose own `MOQ_*`
 	/// settings would otherwise be refused as unknown.
 	fn refuse_unknown_env(&self) -> anyhow::Result<()> {
-		if self.command.is_some() {
-			return Ok(());
-		}
+		let spec = match self.command {
+			None => Self::spec(),
+			Some(Command::Replay(_)) => crate::replay::spec(),
+			Some(Command::Host(_)) => return Ok(()),
+		};
 		let env: Vec<_> = std::env::vars_os().map(|(name, _)| name).collect();
-		let unknown = usage_rs::argv::env::unknown(Self::spec().root, "MOQ_", &[], env.iter().map(|n| n.as_os_str()));
+		let unknown = usage_rs::argv::env::unknown(spec.root, "MOQ_", &[], env.iter().map(|n| n.as_os_str()));
 		anyhow::ensure!(
 			unknown.is_empty(),
 			"unknown environment variables under 'MOQ_': {}",
 			unknown.join(", ")
 		);
 		Ok(())
-	}
-
-	/// The released spellings in use, each paired with what replaced it.
-	///
-	/// Refused in `parse_and_merge`, before anything reads the config: those
-	/// spellings land on hidden fields that nothing honors, so continuing would dial
-	/// with settings the command line never asked for.
-	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut deprecated = self.client.deprecated();
-		deprecated.extend(self.quic.deprecated());
-		deprecated
 	}
 
 	/// Merge CLI, environment, then TOML, then declared defaults.
@@ -317,10 +308,6 @@ impl Config {
 				path: std::path::Path::new(path),
 				value,
 			});
-		// The released CLI spellings live on hidden fields that a file merge's TOML
-		// round-trip drops, so they are collected from the parse and reported with
-		// the file's own released keys in one message.
-		let mut deprecated = config.deprecated();
 		let (mut config, resolved) = moq_tokio::cli::Merge {
 			registry: Self::SETTINGS_REGISTRY,
 			cli: &cli_layer,
@@ -329,8 +316,6 @@ impl Config {
 		}
 		.apply(config)
 		.map_err(|err| anyhow::anyhow!("{err}"))?;
-		deprecated.extend(config.deprecated());
-		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		config.origins = resolved;
 		// `Stats::report` feeds this into `kio::clock::interval`, which panics on a
 		// zero period. Reject it up front with a clear message.
@@ -589,20 +574,6 @@ url = "https://example.com"
 		assert!(err.to_string().contains("report"), "unexpected error: {err}");
 	}
 
-	/// `main` reads `client.target.url` as a plain field, which a released
-	/// `--client-connect` never reaches. Refuse the run and name `--connect`, rather
-	/// than fail the `--connect is required` check the operator thinks they passed.
-	#[test]
-	fn the_released_connect_spelling_is_refused() {
-		let err = Config::parse_and_merge(["moq-bench", "--client-connect", "https://relay.example.com"])
-			.expect_err("must refuse")
-			.to_string();
-		assert!(
-			err.contains("--client-connect / MOQ_CLIENT_CONNECT -> --connect / MOQ_CONNECT"),
-			"{err}"
-		);
-	}
-
 	#[test]
 	fn a_default_run_publishes_without_expecting_delivery() {
 		let config = Config::parse_and_merge(["moq-bench"]).unwrap();
@@ -688,15 +659,21 @@ url = "https://example.com"
 		assert!(config.command.is_none());
 	}
 
-	/// An unknown `MOQ_*` variable is refused for the generator, but not for `host`.
+	/// An unknown `MOQ_*` variable is refused for the generator and `replay`, but not for `host`.
 	#[test]
 	fn unknown_env_refused_except_for_host() {
-		if !test_env::Env::default().set("MOQ_BENCH_TYPO", "1").isolate() {
+		let env = test_env::Env::default()
+			.set("MOQ_CLIENT_TLS_ROOT", "ca.pem")
+			.set("MOQ_CONNECT", "https://relay.example.com");
+		if !env.isolate() {
 			return;
 		}
-		let config = Config::parse_and_merge(["moq-bench"]).unwrap();
-		let error = config.refuse_unknown_env().unwrap_err().to_string();
-		assert!(error.contains("MOQ_BENCH_TYPO"), "{error}");
+		for argv in [&["moq-bench"][..], &["moq-bench", "replay"][..]] {
+			let config = Config::parse_and_merge(argv.iter().copied()).unwrap();
+			let error = config.refuse_unknown_env().unwrap_err().to_string();
+			assert!(error.contains("MOQ_CLIENT_TLS_ROOT"), "{argv:?}: {error}");
+			assert!(!error.contains("MOQ_CONNECT"), "{argv:?}: {error}");
+		}
 
 		let host = Config::parse_and_merge(["moq-bench", "host", "--pid", "1"]).unwrap();
 		host.refuse_unknown_env().unwrap();

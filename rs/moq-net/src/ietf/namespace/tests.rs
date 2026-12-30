@@ -104,7 +104,7 @@ fn literal_backslash_round_trips() {
 	assert_eq!(encode_path(&decoded), tuple);
 }
 
-/// Every valid path, `\` and `/` included, encodes to a tuple that decodes back to it, so
+/// Every valid path a session sends, `\` and `/` included, encodes to a tuple that decodes back to it, so
 /// a path crossing the IETF boundary keeps its one spelling.
 #[test]
 fn every_path_round_trips() {
@@ -115,7 +115,10 @@ fn every_path_round_trips() {
 			.flat_map(|text| ['a', '/', '\\'].map(|c| format!("{text}{c}")))
 			.collect();
 		for text in &texts {
-			if let Ok(path) = Path::new(text) {
+			// What 0.22 refuses is never sent (see `path::sendable`).
+			if let Ok(path) = Path::new(text)
+				&& crate::path::sendable(&path)
+			{
 				assert_eq!(decode_ns(&encode_path(&path)), path, "{text:?}");
 			}
 		}
@@ -125,7 +128,15 @@ fn every_path_round_trips() {
 #[test]
 fn slashes_at_field_boundaries() {
 	// A `/` anywhere in a field escapes to content of one segment, never an empty one.
-	for fields in [&["/foo", "/bar"][..], &["/foo", "b/ar", "/baz"]] {
+	for fields in [
+		&["/foo", "/bar"][..],
+		&["/foo", "b/ar", "/baz"],
+		&["/foo", "bar/", "/baz/"],
+		&["foo/", "bar"],
+		&["/"],
+		&["a//"],
+		&["//", "/"],
+	] {
 		let tuple = encode_tuple(fields);
 		let decoded = decode_ns(&tuple);
 		assert_eq!(decoded.parts().count(), fields.len(), "{fields:?}");
@@ -136,29 +147,15 @@ fn slashes_at_field_boundaries() {
 				.collect::<Vec<_>>(),
 			fields,
 		);
-		assert_eq!(encode_path(&decoded), tuple, "{fields:?}");
+		// What 0.22 refuses is never sent (see `path::sendable`).
+		if crate::path::sendable(&decoded) {
+			assert_eq!(encode_path(&decoded), tuple, "{fields:?}");
+		}
 	}
 	assert_eq!(decode_ns(&encode_tuple(&["/a/b", "c"])).as_str(), r"\/a\/b/c");
-
-	// TEMPORARY MIGRATION, delete at the next version cut and move these up: a field ending
-	// in `/`, or holding `//`, spells a bare `/` beside an escaped one, which the previous
-	// release would trim or collapse into another path, so it is refused until it is gone.
-	for fields in [
-		&["/foo", "bar/", "/baz/"][..],
-		&["foo/", "bar"],
-		&["/"],
-		&["a//"],
-		&["//", "/"],
-	] {
-		let tuple = encode_tuple(fields);
-		let err = decode_namespace(&mut Decoder::new(&tuple, FORM)).unwrap_err();
-		assert!(matches!(err, DecodeError::InvalidValue), "{fields:?}: {err:?}");
-	}
 }
 
-/// A namespace of 32 fields stays 32 segments however many of them hold a `/`. Until the
-/// previous release is gone, `Path::depth` still counts each escaped `/`, so an origin
-/// refuses to publish this one and no lite peer is ever sent it.
+/// A namespace of 32 fields stays 32 segments however many of them hold a `/`.
 #[test]
 fn escaped_separators_never_add_fields() {
 	let fields: Vec<String> = (0..Path::MAX_PARTS).map(|i| format!("{i}/{i}")).collect();
@@ -166,7 +163,24 @@ fn escaped_separators_never_add_fields() {
 	let tuple = encode_tuple(&fields);
 	let decoded = decode_ns(&tuple);
 	assert_eq!(decoded.parts().count(), Path::MAX_PARTS);
-	assert_eq!(encode_path(&decoded), tuple);
+}
+
+/// TEMPORARY MIGRATION, delete at the 0.24 version cut (see `path::sendable`): a namespace 0.22
+/// refuses decodes, and is refused before anything is written.
+#[test]
+fn a_namespace_0_22_refuses_is_never_sent() {
+	for fields in [&["a/"][..], &["a/", "b"], &["/"], &["a/b"; Path::MAX_PARTS]] {
+		let path = decode_ns(&encode_tuple(fields));
+		assert_eq!(path.parts().count(), fields.len());
+		let mut bytes = Vec::new();
+		let sent = encode_namespace(&mut Encoder::new(&mut bytes, FORM), &path);
+		assert!(matches!(sent, Err(EncodeError::BoundsExceeded)), "{path:?}: {sent:?}");
+		let sent = encode_track(&mut Encoder::new(&mut bytes, FORM), &path, "video");
+		assert!(matches!(sent, Err(EncodeError::BoundsExceeded)), "{path:?}: {sent:?}");
+		assert!(bytes.is_empty(), "refuse before writing");
+	}
+	let path = decode_ns(&encode_tuple(&["a/b", "/c"]));
+	assert_eq!(decode_ns(&encode_path(&path)), path);
 }
 
 /// Draft-22 section 8.7: every field holds a byte, and a namespace or a whole Full Track
@@ -211,7 +225,7 @@ fn path_bound_covers_namespace_fields() {
 #[test]
 fn full_track_name_is_bounded_on_encode() {
 	// 4095 path bytes holding 2048 field bytes.
-	let namespace = Path::new(&format!("{}a", r"\/".repeat(Path::MAX_BYTES / 2 - 1))).unwrap();
+	let namespace = Path::new(&format!("{}a", r"\\".repeat(Path::MAX_BYTES / 2 - 1))).unwrap();
 	for (len, ok) in [(2048, true), (2049, false)] {
 		let name = "x".repeat(len);
 		let mut bytes = Vec::new();

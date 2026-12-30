@@ -3454,7 +3454,7 @@ test("a prefix too deep under the root presents nothing", () => {
 	expect(presented(deep, new Map(), () => true, { root: Path.from("src") }).size).toBe(0);
 });
 
-// The wire still counts an escaped `/` while the previous release lives, so a prefix that fits
+// The wire still counts an escaped `/` while 0.22 does, so a prefix that fits
 // the parts under the root but not the wire count presents nothing under a covering claim either.
 test("a prefix too deep on the wire under the root presents nothing", async () => {
 	const origin = new Producer();
@@ -4029,6 +4029,41 @@ test("published names refuse control characters", () => {
 	}
 });
 
+// TEMPORARY MIGRATION, delete at the 0.24 version cut (see `Path.check`): a 0.22 relay ends its
+// whole announce stream on one of these, so none is published here, passed on, or asked for.
+test("a path 0.22 refuses is skipped alone, and never published or asked for", async () => {
+	const origin = new Producer();
+	try {
+		const deep = Array(Path.MAX_PARTS).fill("a\\/b").join("/");
+		const interests: string[] = [];
+		const unlisten = wireOf(origin).interests((prefix) => interests.push(prefix));
+		for (const raw of ["room/a\\/", "room/a\\//b", deep]) {
+			const path = Path.from(raw);
+			expect(() => origin.route(path, { hidden: true })).toThrow();
+			expect(() => origin.claim(path)).toThrow();
+			// So a peer's announcement of one is skipped before `receive`, not thrown from it.
+			expect(wireOf(origin).accepts(path)).toBe(false);
+			expect(() => wireOf(origin).receive(path, WireRoute.default)).toThrow();
+			expect(() => origin.consume().announced(path)).toThrow();
+			expect(() => wireOf(origin.consume()).demand(path)).toThrow();
+			origin
+				.scope(Path.empty(), new Path.Prefixes([Path.Prefix.parse(raw), Path.Prefix.parse("ok")]))
+				.consume()
+				.announced()
+				.close();
+		}
+		await settle();
+		expect(new Set(interests)).toEqual(new Set(["ok"]));
+		unlisten();
+		// One joined past the limit under a root is refused as the whole path it is.
+		const scoped = origin.scope(Path.from("room"), Path.Prefixes.all());
+		expect(wireOf(scoped).accepts(Path.from("a\\/"))).toBe(false);
+		expect(wireOf(scoped).accepts(Path.from("a\\/b"))).toBe(true);
+	} finally {
+		origin.close();
+	}
+});
+
 // A handler answers a request by publishing at its path, which would throw for these.
 test("a peer's request for an unpublishable path never reaches a claim", async () => {
 	const origin = new Producer();
@@ -4140,7 +4175,7 @@ test("a peer's route that overflows once rooted is skipped, not thrown", () => {
 		expect(wireOf(scoped).accepts(deep)).toBe(false);
 		const fits = Path.from(Array.from({ length: Path.MAX_PARTS - 1 }, (_, i) => `${i}`).join("/"));
 		expect(wireOf(scoped).accepts(fits)).toBe(true);
-		// One escaped `/` fits the parts alone, but the wire counts it while the previous release lives.
+		// One escaped `/` fits the parts alone, but 0.22 counts it (see `Path.check`).
 		const escaped = Path.from(["a\\/b", ...Array.from({ length: Path.MAX_PARTS - 2 }, (_, i) => `${i}`)].join("/"));
 		expect(wireOf(scoped).accepts(escaped)).toBe(false);
 		expect(() => wireOf(scoped).receive(escaped, WireRoute.default)).toThrow();
@@ -4170,14 +4205,14 @@ test("a `*` is refused everywhere a path is named", async () => {
 		expect(() => origin.scope(Path.from("a".repeat(Path.MAX_BYTES - 1)), Path.Prefixes.parse(["b"]))).toThrow(
 			"bytes",
 		);
-		// A grant ending in an escaped `/`, which a peer's decoder refuses, is left out of the listing's
+		// A grant ending in an escaped `/`, which a 0.22 peer's decoder refuses, is left out of the listing's
 		// watch rather than asked about, while its siblings are watched.
 		const interests: string[] = [];
 		const unlisten = wireOf(origin).interests((prefix) => interests.push(prefix));
 		const escaped = origin.scope(Path.empty(), Path.Prefixes.parse(["ok", "bad\\/"]));
 		escaped.consume().announced().close();
 		await new Promise<void>((resolve) => setImmediate(resolve));
-		expect(interests.filter((prefix) => Path.tryDecode(prefix) === undefined)).toEqual([]);
+		expect(interests.filter((prefix) => Path.check(prefix as Path.Valid) !== undefined)).toEqual([]);
 		expect(interests).toContain("ok");
 		unlisten();
 		// A peer's request for one never reaches a claim covering it.
@@ -4908,11 +4943,11 @@ test("a refusal at a nested exact path ends its request", async () => {
 	}
 });
 
-// As in Rust, where `scope_exact` returns `BoundsExceeded`: the wire counts an escaped `/` too.
+// As in Rust, where `scope_exact` returns `BoundsExceeded`: 0.22 counts an escaped `/` too.
 test("an exact scope refuses a path past the wire limits", () => {
 	const origin = new Producer();
 	const deep = (count: number) => Path.from(new Array(count).fill("a").join("/"));
-	const escaped = `${new Array(16).fill("a\\/b").join("/")}/c` as Path.Valid;
+	const escaped = Path.from(`${new Array(16).fill("a\\/b").join("/")}/c`);
 	origin.scopeExact(Path.empty(), [deep(32)]);
 	for (const path of [`${deep(32)}/a` as Path.Valid, escaped]) {
 		expect(() => origin.scopeExact(Path.empty(), [path])).toThrow("exceeds 32 parts");

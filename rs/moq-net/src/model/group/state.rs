@@ -247,9 +247,6 @@ pub(in crate::model) struct GroupState {
 	// writer stamps frame 0 itself (see [`Producer::keyed`]).
 	pub(super) keyed: bool,
 
-	// How its span is checked against its neighbors' (see [`Producer::mark_received`]).
-	pub(super) rule: track::Rule,
-
 	// How the group ended, if it did. The finished count outlives an abort that frees the
 	// cache. Mirrored into `Alive::fall` by the one abort path, `Handle::commit_abort`:
 	// anything else ending it would leave track scans reading a group as live.
@@ -1654,13 +1651,13 @@ impl GroupState {
 		}
 		let origin = match (first && admit, self.origin) {
 			(true, _) => {
-				let neighbors = spans.neighbors(key, self.rule);
+				let neighbors = spans.neighbors(key);
 				let origin = neighbors.admit(timestamp)?;
 				neighbors.frame(latest)?;
 				origin
 			}
 			(false, Origin::Unchecked) => Origin::Unchecked,
-			(false, origin) => spans.frame(key, latest, self.rule).map(|()| origin)?,
+			(false, origin) => spans.frame(key, latest).map(|()| origin)?,
 		};
 		Ok(Checked {
 			origin,

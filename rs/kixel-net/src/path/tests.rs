@@ -42,15 +42,11 @@ fn test_refuses_invalid_escapes() {
 #[test]
 fn test_an_escaped_separator_is_content() {
 	// An escaped `/` neither ends nor empties a segment, wherever it sits.
-	for s in [r"\/a", r"\/\/a", r"a/\/b"] {
+	for s in [
+		r"\/a", r"\/\/a", r"a/\/b", r"\/", r"a\/", r"a\//b", r"\/\/", r"a/\/", r"\//a",
+	] {
 		assert_eq!(p(s).as_str(), s, "refused {s:?}");
 		assert!(p(s).parts().all(|part| !part.is_empty()), "{s:?}");
-	}
-	// TEMPORARY MIGRATION, delete at the next version cut and move these up: the previous
-	// release would trim or collapse the bare `/` an escaped one leaves at an end or
-	// doubled, re-spelling the path, so they are refused until it is gone.
-	for s in [r"\/", r"a\/", r"a\//b", r"\/\/", r"a/\/", r"\//a"] {
-		assert_eq!(Path::new(s), Err(Error::EmptySegment), "accepted {s:?}");
 	}
 	// A bare one beside it still does.
 	for s in [r"a\///b", r"/\/", r"\//", r"a\\/", r"\\//a"] {

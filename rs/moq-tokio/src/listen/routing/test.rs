@@ -24,42 +24,6 @@ fn debug_redacts_an_inline_key() {
 	assert!(!format!("{forward:?}").contains(&key));
 }
 
-/// Every released spelling keeps parsing, so the process can name its replacement rather than
-/// leave Usage reporting an unexpected argument. None of them configure anything.
-#[test]
-fn released_spellings_are_reported_not_applied() {
-	let routing = routing_from([
-		"--server-preferred-v4",
-		"192.0.2.1:443",
-		"--server-preferred-v6",
-		"[2001:db8::1]:443",
-		"--server-quic-lb-id",
-		"ab",
-		"--server-quic-lb-nonce",
-		"8",
-		"--listen-quic-lb-id",
-		"cd",
-		"--listen-quic-lb-nonce",
-		"9",
-	]);
-	assert_eq!(routing.preferred_v4, None);
-	assert_eq!(routing.preferred_v6, None);
-	assert!(routing.lb.id.is_none());
-	assert!(routing.lb.nonce.is_none());
-
-	let reported = routing.deprecated().to_string();
-	for line in [
-		"--server-preferred-v4 / MOQ_SERVER_PREFERRED_V4 -> --listen-preferred-v4 / MOQ_LISTEN_PREFERRED_V4",
-		"--server-preferred-v6 / MOQ_SERVER_PREFERRED_V6 -> --listen-preferred-v6 / MOQ_LISTEN_PREFERRED_V6",
-		"--server-quic-lb-id / MOQ_SERVER_QUIC_LB_ID -> --listen-lb-id / MOQ_LISTEN_LB_ID",
-		"--server-quic-lb-nonce / MOQ_SERVER_QUIC_LB_NONCE -> --listen-lb-nonce / MOQ_LISTEN_LB_NONCE",
-		"--listen-quic-lb-id / MOQ_LISTEN_QUIC_LB_ID -> --listen-lb-id / MOQ_LISTEN_LB_ID",
-		"--listen-quic-lb-nonce / MOQ_LISTEN_QUIC_LB_NONCE -> --listen-lb-nonce / MOQ_LISTEN_LB_NONCE",
-	] {
-		assert!(reported.contains(line), "missing {line:?} from {reported}");
-	}
-}
-
 /// A stream-only server refuses each setting rather than ignoring it, and accepts them once
 /// QUIC lives elsewhere.
 #[tokio::test]

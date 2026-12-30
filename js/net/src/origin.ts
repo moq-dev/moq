@@ -237,7 +237,8 @@ class Scope {
 		const listed = this.allowed.intersect(rooted).toArray();
 		return new Path.Prefixes(
 			listed.filter(
-				(member) => Path.tryDecode(member.text) !== undefined && this.reaches(member.text as Path.Valid),
+				(member) =>
+					Path.check(member.text as Path.Valid) === undefined && this.reaches(member.text as Path.Valid),
 			),
 		);
 	}
@@ -247,7 +248,7 @@ class Scope {
 		if (!this.allowed) return [Path.empty()];
 		return [...this.allowed.rebase(this.root)]
 			.map((prefix) => prefix.text as Path.Valid)
-			.filter((head) => Path.tryDecode(head) !== undefined);
+			.filter((head) => Path.check(head) === undefined);
 	}
 
 	#headsCache?: Path.Valid[];
@@ -2360,7 +2361,7 @@ export class Producer implements Table {
 			accepts: (prefix) => {
 				const path = Path.tryJoin(this.#scope.root, prefix);
 				if (path === undefined || Path.unpublishable(path) !== undefined) return false;
-				// The wire still counts escaped `/`s, which `receive` checks when it encodes the path.
+				// Nor is one a 0.22 relay refuses filed, since it could never be passed on.
 				return Path.check(path) === undefined && this.#scope.overlaps(path);
 			},
 			attach: (discovery) => this.#attach(discovery),

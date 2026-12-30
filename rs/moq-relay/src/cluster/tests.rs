@@ -8,13 +8,12 @@ use super::*;
 use super::{
 	dial::{ClientClose, DialCommands, DialMap, DialSource, DialersPhase, PeerTarget, lan_addresses},
 	mesh::Mesh,
-	peer::{PeerScope, is_legacy_peer, peer_url},
+	peer::{PeerScope, peer_url},
 	remote::Redial,
 	sources::{connect_api_url, lan_discovery},
 	start::Work,
 	token::{ClusterToken, ClusterTokens, Credential},
 };
-use crate::Config as RelayConfig;
 
 #[tokio::test]
 async fn scoped_sessions_drain_by_grant() {
@@ -1494,9 +1493,6 @@ async fn constructed_origin_keeps_cache_and_handles() {
 
 	let origin = cluster.origin.clone();
 	assert_eq!(origin.config().pool.expiry(), Some(duration));
-	#[expect(deprecated, reason = "The relay must leave the legacy freshness ceiling unset")]
-	let ceiling = origin.config().cache_duration;
-	assert_eq!(ceiling, None);
 
 	let broadcast = origin
 		.route("cam", moq_net::origin::RouteOptions::default())
@@ -1549,26 +1545,24 @@ async fn constructed_origin_keeps_cache_and_handles() {
 	.unwrap();
 }
 
-/// A bare `--cluster-connect` host still parses so the process can name what
-/// replaced it, but it configures nothing and must stop a run.
+/// A bare `--cluster-connect` host stops a run, naming the form to write, rather than be dialed
+/// over a guessed scheme.
 #[test]
-fn released_cluster_spellings_are_reported_not_applied() {
-	let config = Config {
-		connect: vec![Peer::new("root.example.com:4443")],
-		..Default::default()
-	};
-	let reported = config.deprecated().to_string();
-	assert!(
-		reported.contains("a full URL like https://host/?jwt=TOKEN"),
-		"{reported}"
-	);
-	assert!(new_cluster(config).is_err());
-	for (peer, legacy) in [
+fn a_bare_peer_host_is_refused() {
+	for (peer, refused) in [
 		("cdn.example.com", true),
 		("localhost:4443", true),
 		("https://cdn.example.com/?jwt=abc", false),
 	] {
-		assert_eq!(is_legacy_peer(peer), legacy, "{peer}");
+		let config = Config {
+			connect: vec![Peer::new(peer)],
+			..Default::default()
+		};
+		match config.check_dials() {
+			Err(err) if refused => assert!(err.to_string().contains("https://host/?jwt=TOKEN"), "{err}"),
+			result => assert_eq!(result.is_err(), refused, "{peer}"),
+		}
+		assert!(!refused || new_cluster(config).is_err(), "{peer}");
 	}
 }
 
@@ -1744,31 +1738,6 @@ fn lan_credential_is_the_path_segment_after_the_marker() {
 	assert!(Cluster::is_lan_path("/.cluster/abc"));
 	assert!(!Cluster::is_lan_path("/.clusterish/abc"));
 	assert!(!Cluster::is_lan_path("/room"));
-}
-
-/// A removed cluster ID still parses, from the flag, the variable, or the file, so
-/// the process can say why it stops instead of refusing an unknown setting.
-#[test]
-fn a_removed_cluster_id_is_reported() {
-	let flagged = Config {
-		removed_id: Some("7".into()),
-		..Default::default()
-	};
-	let reported = flagged.deprecated().to_string();
-	assert!(
-		reported.contains("--cluster-id / MOQ_CLUSTER_ID -> removed"),
-		"{reported}"
-	);
-	assert!(new_cluster(flagged).is_err());
-
-	let dir = tempfile::tempdir().unwrap();
-	let path = dir.path().join("cluster-id.toml");
-	std::fs::write(&path, "[cluster]\nid = 7\n").unwrap();
-	let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-	let Err(err) = RelayConfig::parse(args) else {
-		panic!("a removed cluster ID loaded");
-	};
-	assert!(format!("{err:#}").contains("[cluster] id -> removed"), "{err:#}");
 }
 
 #[tokio::test]

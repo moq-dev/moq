@@ -668,7 +668,7 @@ fn a_received_copy_waits_for_an_open_group_to_reach_a_time() {
 	assert_eq!(start(&producer, 1950), Some(1900), "past its End");
 }
 
-/// A time start an answer places at once, whatever bounds the copy's cache: a time start is
+/// A time start an answer places at once, whatever max age bounds the copy: a time start is
 /// history, which no budget judges. An answer past the time starts it there: the time lies in
 /// a pause past a whole group, or no group at or before it was left.
 #[test]
@@ -680,10 +680,7 @@ fn an_answered_time_start_places_whatever_the_budget() {
 			.map(|resolved| (resolved.start, resolved.floored))
 	};
 	for bound in [None, Some(Duration::from_millis(100))] {
-		let producer = match bound {
-			Some(bound) => track_producer_capped("test", Info::timed(), bound),
-			None => track_producer("test", Info::timed()),
-		};
+		let producer = track_producer("test", Info::timed().with_max_age(bound));
 		producer.received();
 		producer.anchored();
 		write_group(&producer, 2000);

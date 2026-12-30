@@ -837,29 +837,6 @@ fn fallback_levels(lines: &[&str], expected: &[&str]) -> std::result::Result<(),
 	}
 }
 
-/// The deprecated constructor still serves a resolver alone and refuses any other
-/// certificate source.
-#[tokio::test]
-#[expect(deprecated, reason = "covers the deprecated constructor")]
-async fn deprecated_serve_resolver_refuses_other_sources() {
-	let identity = Identity::generate(["localhost"]).unwrap();
-	let resolver: Arc<dyn rustls::server::ResolvesServerCert> = Arc::new(rustls::sign::SingleCertAndKey::from(
-		identity.pair.sign(&crypto::provider()).unwrap(),
-	));
-	let mixed = Listen {
-		generate: vec!["localhost".into()],
-		..Default::default()
-	};
-	assert!(matches!(
-		Serve::resolver(resolver.clone(), &mixed),
-		Err(Error::ConflictingResolver)
-	));
-	let serve = Serve::resolver(resolver, &Listen::default()).unwrap();
-	assert!(serve.certificates().fingerprints().is_empty());
-	let client = Arc::new(insecure().build().unwrap());
-	handshake_kinds(client, serve.config(Vec::new()).unwrap()).unwrap();
-}
-
 /// A resolver answers the names it manages, and the loaded certificates answer
 /// the rest by SNI; fingerprints cover only the loaded ones.
 #[tokio::test]
@@ -1611,82 +1588,6 @@ fn a_root_bundle_is_loaded_whole() {
 	let name = ServerName::try_from("localhost").unwrap();
 	let verified = verifier.verify_server_cert(&signer.server.0, &[], &name, &[], UnixTime::now());
 	assert!(verified.is_ok());
-}
-
-/// Each released spelling still parses so the process can name its replacement, and configures
-/// nothing.
-#[test]
-fn released_spellings_are_reported_not_applied() {
-	let cli = parse(&[
-		"--client-tls-root=/tmp/ca.pem",
-		"--client-tls-cert=/tmp/client.pem",
-		"--client-tls-key=/tmp/client.key",
-		"--client-tls-host-name=relay.example.com",
-		"--client-tls-disable-verify=true",
-		"--tls-cert=/tmp/server.pem",
-		"--tls-key=/tmp/server.key",
-		"--server-tls-generate=localhost",
-	]);
-	let connect = &cli.connect;
-	assert!(connect.root.is_empty());
-	assert_eq!((&connect.cert, &connect.key), (&None, &None));
-	assert_eq!((&connect.host_name, connect.insecure), (&None, None));
-	let listen = &cli.listen;
-	assert!(listen.cert.is_empty() && listen.key.is_empty() && listen.generate.is_empty());
-
-	let toml: cli::Connect = toml::from_str("disable_verify = true").expect("parse");
-	assert_eq!(toml.insecure, None);
-
-	for (reported, lines) in [
-		(
-			connect.deprecated().to_string(),
-			&[
-				"--client-tls-root / MOQ_CLIENT_TLS_ROOT -> --connect-tls-root / MOQ_CONNECT_TLS_ROOT",
-				"--client-tls-cert / MOQ_CLIENT_TLS_CERT -> --connect-tls-cert / MOQ_CONNECT_TLS_CERT",
-				"--client-tls-key / MOQ_CLIENT_TLS_KEY -> --connect-tls-key / MOQ_CONNECT_TLS_KEY",
-				"--client-tls-host-name / MOQ_CLIENT_TLS_HOST_NAME -> --connect-tls-host-name / MOQ_CONNECT_TLS_HOST_NAME",
-				"--client-tls-disable-verify / MOQ_CLIENT_TLS_DISABLE_VERIFY -> --connect-tls-insecure / MOQ_CONNECT_TLS_INSECURE",
-			][..],
-		),
-		(
-			listen.deprecated().to_string(),
-			&[
-				"--tls-cert / MOQ_SERVER_TLS_CERT -> --listen-tls-cert / MOQ_LISTEN_TLS_CERT",
-				"--tls-key / MOQ_SERVER_TLS_KEY -> --listen-tls-key / MOQ_LISTEN_TLS_KEY",
-				"--tls-generate / MOQ_SERVER_TLS_GENERATE -> --listen-tls-generate / MOQ_LISTEN_TLS_GENERATE",
-			],
-		),
-		(toml.deprecated().to_string(), &["disable_verify -> insecure"]),
-	] {
-		for line in lines {
-			assert!(reported.contains(line), "missing {line:?} from {reported}");
-		}
-	}
-}
-
-/// Converting refuses a released spelling too, not just the configs that own this section:
-/// moq-cli's `export hls`, like any consumer, flattens these types into its own parser.
-/// An unrefused `--client-tls-root` would fall back to the system store, widening the trust it
-/// was written to narrow, and a dropped `--server-tls-root` leaves the listener accepting
-/// unauthenticated peers. A canonical root beside a released one excuses nothing.
-#[test]
-fn conversion_refuses_a_released_spelling() {
-	let replaced = |result: Option<Error>, by: &str| {
-		let err = result.expect("a released spelling is refused");
-		assert!(matches!(err, Error::Deprecated(_)), "{err}");
-		assert!(err.to_string().contains(by), "{err}");
-	};
-	let released = "--client-tls-root=/tmp/old.pem";
-	let canonical = "--connect-tls-root=/tmp/new.pem";
-	for args in [&[released][..], &[canonical, released]] {
-		let tls = parse(args).connect;
-		assert_eq!(tls.root.len(), args.len() - 1);
-		replaced(Connect::try_from(tls).err(), "--connect-tls-root");
-	}
-	Connect::try_from(parse(&[canonical]).connect).unwrap();
-
-	let tls = parse(&["--server-tls-root=/tmp/ca.pem"]).listen;
-	replaced(Listen::try_from(tls).err(), "--listen-tls-root");
 }
 
 /// The flat settings are data: a TOML round trip compares equal, and a changed value does not.

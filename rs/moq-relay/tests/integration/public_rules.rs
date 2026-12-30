@@ -298,7 +298,7 @@ async fn an_issued_root_with_an_escaped_separator_is_dialable() {
 	let (port, relay) = spawn_relay(config).await;
 
 	let all = || ["".parse::<moq_auth::Prefix>().unwrap()];
-	let refused = moq_auth::Claims::default().with_root(r"cam\//1").with_publish(all());
+	let refused = moq_auth::Claims::default().with_root(r"cam\1").with_publish(all());
 	assert!(key.sign(&refused).is_err(), "issued a root moq_net::Path::new refuses");
 
 	let claims = moq_auth::Claims::default()

@@ -630,15 +630,6 @@ impl Track {
 		moved
 	}
 
-	/// Ask playback to trail the reference by `target` with no presentation latency.
-	#[deprecated(note = "use set_delay(Delay { network, extra })")]
-	pub fn set_target(&self, target: Duration) -> bool {
-		self.set_delay(Delay {
-			network: target,
-			extra: Duration::ZERO,
-		})
-	}
-
 	/// Wait until playback trails the reference by something other than `seen`, returning the new delay.
 	#[kio::wrapper]
 	pub fn poll_delay_changed(&self, waiter: &kio::Waiter, seen: Duration) -> Poll<Duration> {

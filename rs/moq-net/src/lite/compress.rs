@@ -52,9 +52,7 @@ fn resolve(base: Option<&Path>, path: PathRef) -> Result<Option<Path>, Error> {
 	};
 	let keep = usize::try_from(path.keep).map_err(|_| Error::ProtocolViolation)?;
 	let suffix = base.head_join(keep, &path.rest).ok_or(Error::ProtocolViolation)?;
-	Ok(suffix
-		.ok()
-		.filter(|suffix| crate::path::wire_depth(suffix) <= Path::MAX_PARTS))
+	Ok(suffix.ok().filter(|suffix| suffix.parts().count() <= Path::MAX_PARTS))
 }
 
 /// Resolves the bases on a received announce stream. Only used on versions with

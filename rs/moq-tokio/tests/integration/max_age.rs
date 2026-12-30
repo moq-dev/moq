@@ -6,10 +6,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 const TIMEOUT: Duration = Duration::from_secs(15);
 const AGES: [Option<Duration>; 3] = [None, Some(Duration::ZERO), Some(Duration::from_secs(30))];
 
-#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 async fn relay(version: moq_net::Version, javascript: Option<bool>) -> anyhow::Result<()> {
 	let mut cache = moq_net::origin::Config::default();
-	cache.cache_duration = Some(Duration::from_secs(1));
 	// A relay carries what it learned on to its other peers (moq-lite-07).
 	cache.proxy = true;
 	let relay = moq_tokio::origin::spawn_config(cache);

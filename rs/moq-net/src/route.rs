@@ -48,7 +48,7 @@ impl Moved {
 	/// a member common to both reduced sets is disjoint from every difference.
 	pub(crate) fn scopes(root: &crate::Path, delta: &crate::auth::Delta) -> Vec<Self> {
 		let absolute = |prefix: &crate::Prefix| {
-			let path = crate::Path::new(prefix.as_str()).ok()?;
+			let path = crate::path::member(prefix)?;
 			root.join(&path).ok()
 		};
 		let moved = |prefix: &crate::Prefix, other: &std::collections::BTreeSet<crate::Prefix>| {
@@ -58,7 +58,9 @@ impl Moved {
 				None => {
 					let mut at = root.clone();
 					for part in kixel_net::path::parts(prefix.as_str()) {
-						match crate::Path::new(part).ok().and_then(|part| at.join(&part).ok()) {
+						match (crate::Path::new(part).ok())
+							.and_then(|part| at.join(&part).ok().filter(crate::path::sendable))
+						{
 							Some(deeper) => at = deeper,
 							None => break,
 						}

@@ -31,7 +31,7 @@ No child quest touches these files (verify whether any were already deleted by l
 - `rs/moq-net/src/{model,lite,ietf}/**`: **18 `error-branch.allow` `debt:` files / 102 hits** (plus `rs/moq-net/src/ietf/publisher/subscribe.rs`, 9 `wire:` hits noting `GoingAway` debt) - deleted/replaced by [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md). (`rs/moq-net/src/coding/{decode,reader}.rs`, 2 files / 4 hits, stays in scope in case `cutover-rs.md` retains or moves it to `rs/moq-wire`.)
 - `rs/kixel-net/src/link/{driver,mod,stream,transport}.rs`: **4 `error-branch.allow` `debt:` files / 19 hits** - replaced by [rattle-kixel-push](/quest/0.24/rattle-kixel-push/README.md) and its follow-up binding cutover.
 - `rs/moq-auth/src/error.rs`: **1 `error-branch.allow` `debt:` file / 8 hits** - replaced by [rs-cutover.md](/quest/0.24/moq-auth-rattle/rs-cutover.md) (`rs/moq-auth/src/client.rs` and `rs/moq-auth/src/key.rs` stay hand-written and in scope).
-- `rs/libmoq/src/*`: **6 `error-branch.allow` `debt:` files / 17 hits** + **13 `tokio-sync.allow` files / 42 hits** - retiring per [c-retire.md](/quest/parked/c-retire.md) and [remove-deprecated-apis.md](/quest/0.23/remove-deprecated-apis.md).
+- `rs/libmoq/src/*`: **6 `error-branch.allow` `debt:` files / 17 hits** + **13 `tokio-sync.allow` files / 42 hits** - retiring per [c-retire.md](/quest/parked/c-retire.md) and [remove-deprecated-apis.md](/quest/0.24/remove-deprecated-apis.md).
 
 ### Standing rules across all children
 
@@ -61,5 +61,5 @@ Public API: additive capability predicate(s) on `moq_net::Version` (`pub fn Vers
 - [Port kixel-00-wip link control and Service::MoqPush to native Rattle](/quest/0.24/rattle-kixel-push/README.md) - replaces `rs/kixel-net/src/link/{driver,mod,stream,transport}.rs`
 - [Graduate rs/moq-auth authorization core to native Rattle](/quest/0.24/moq-auth-rattle/rs-cutover.md) - replaces `rs/moq-auth/src/error.rs` while keeping `client.rs` and `key.rs` hand-written
 - [Retire the hand-written libmoq crate](/quest/parked/c-retire.md) - retires `rs/libmoq/src/*` (`error-branch.allow` and `tokio-sync.allow`)
-- [Remove deprecated public APIs](/quest/0.23/remove-deprecated-apis.md) - documents `rs/libmoq` freeze/retirement exclusion
+- [Remove deprecated public APIs](/quest/0.24/remove-deprecated-apis.md) - documents `rs/libmoq` freeze/retirement exclusion
 - [Turn recurring Rust AGENTS.md prose rules into sh/rs/scan.py ratchets](https://github.com/moq-dev/moq/pull/15030) - added the four counted Rust allowlists

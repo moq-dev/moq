@@ -87,7 +87,6 @@ ws = false
 https = { cert = ["a.pem", "b.pem"], key = ["a.key", "b.key"] }
 [stats]
 mode = "full"
-enabled = false
 prefix = ".custom"
 [cache]
 duration = "30s"
@@ -150,20 +149,13 @@ fn settings_merge_by_precedence() {
 		&'static [&'static str],
 		&'static str,
 	);
-	const OVERRIDES: [Row; 8] = [
+	const OVERRIDES: [Row; 7] = [
 		(
 			"stats.mode",
 			["MOQ_STATS_MODE", "aggregate"],
 			"'aggregate'",
 			&["--stats-mode=off"],
 			"'off'",
-		),
-		(
-			"stats.enabled",
-			["MOQ_STATS_ENABLED", "true"],
-			"true",
-			&["--stats-enabled=false"],
-			"false",
 		),
 		(
 			"cluster.max_hops",
@@ -276,62 +268,33 @@ fn the_empty_public_prefix_covers_everything() {
 const MALFORMED_URL: &str = r"https://user:fixture-pass@example:bad/?jwt=fixture\x";
 
 /// What the relay refuses to start on, as a file, its arguments, and what the refusal names. A
-/// released spelling configures nothing, so a relay that booted anyway would serve on defaults,
-/// its bind and certificate silently absent.
+/// relay that booted past a spelling it no longer knows would serve on defaults, its bind and
+/// certificate silently absent.
 const REFUSED: &[(&str, &[&str], &[&str])] = &[
-	// Renames, even set to the old default.
+	// Spellings from before 0.22.
+	("", &["--cluster-connect-api=peers.json"], &["--cluster-connect-api"]),
+	("[cluster]\nconnect_api = 'peers.json'", &[], &["connect_api"]),
+	("[cluster]\nid = 7", &[], &["unknown field `id`"]),
+	("", &["--server-bind=[::]:4443"], &["--server-bind"]),
+	("", &["--tls-cert=cert.pem"], &["--tls-cert"]),
+	("", &["--client-tls-root=ca.pem"], &["--client-tls-root"]),
+	("", &["--stats-enabled"], &["--stats-enabled"]),
+	("[stats]\nenabled = true", &[], &["unknown field `enabled`"]),
+	("[server]\nbind = '[::]:443'", &[], &["unknown field `server`"]),
 	(
-		"",
-		&["--cluster-connect-api=peers.json"],
-		&["--cluster-connect-api", "--cluster-api-url"],
-	),
-	(
-		"",
-		&["--cluster-connect-api-tls-root=api.pem"],
-		&["--cluster-connect-api-tls-root", "--cluster-api-root"],
-	),
-	("[cluster]\nconnect_api = 'peers.json'", &[], &["[cluster.api] url"]),
-	("[cluster]\nconnect_api_tls_root = []", &[], &["[cluster.api] root"]),
-	(
-		"",
-		&[
-			"--server-bind=[::]:4443",
-			"--server-tls-cert=cert.pem",
-			"--server-tls-key=cert.key",
-		],
-		&[
-			"--server-bind / MOQ_SERVER_BIND -> --listen / MOQ_LISTEN",
-			"--tls-cert / MOQ_SERVER_TLS_CERT -> --listen-tls-cert / MOQ_LISTEN_TLS_CERT",
-			"--tls-key / MOQ_SERVER_TLS_KEY -> --listen-tls-key / MOQ_LISTEN_TLS_KEY",
-		],
-	),
-	(
-		"[server]\nlisten = '[::]:443'\n[server.quic]\nmax_streams = 4096\n[client.quic]\nmax_streams = 64",
+		"[client]\nurl = 'https://peer.example/'",
 		&[],
-		&[
-			"[server] -> [listen]",
-			"listen -> bind",
-			"[server.quic] -> [quic]",
-			"[client.quic] -> [quic]",
-			"both directions",
-		],
+		&["unknown field `client`"],
 	),
-	// A flag and a table are refused together, so an operator fixes both at once.
-	(
-		"[server.quic]\nmax_streams = 4096",
-		&["--server-bind=[::]:4443"],
-		&[
-			"--server-bind / MOQ_SERVER_BIND -> --listen / MOQ_LISTEN",
-			"[server.quic] -> [quic]",
-		],
-	),
+	("[listen]\nlisten = '[::]:443'", &[], &["unknown field `listen`"]),
+	("[listen.quic]\nmax_streams = 4096", &[], &["unknown field `quic`"]),
+	("[connect.tls]\ndisable_verify = true", &[], &["disable_verify"]),
+	("[quic]\nkeep_alive = '2s'", &[], &["keep_alive"]),
 	// `[connect]` is only the dial template: its target belongs in `[cluster]`.
-	("", &["--connect=https://peer.example/"], &["--cluster-connect"]),
-	("", &["--connect-token=secret"], &["--cluster-token"]),
+	("", &["--connect=https://peer.example/"], &["--connect"]),
+	("", &["--connect-token=secret"], &["--connect-token"]),
 	("[connect]\nurl = 'https://peer.example/'", &[], &["unknown field"]),
 	("[connect]\ntokens = ['secret']", &[], &["unknown field"]),
-	("[client]\nconnect = 'https://peer.example/'", &[], &["cluster.connect"]),
-	("[client]\nurl = 'https://peer.example/'", &[], &["cluster.connect"]),
 	// A 0.14 `[auth]` key is unknown like any other, never a tailored refusal.
 	("[auth]\nkey = 'x'", &[], &["key"]),
 	("[auth]\nkey_dir = 'x'", &[], &["key_dir"]),
@@ -386,8 +349,7 @@ fn unusable_settings_are_refused() {
 		for needle in *needles {
 			assert!(err.contains(needle), "{row}: missing {needle:?} from {err}");
 		}
-		// A released peer URL points at `[cluster]`, not at a `[connect]` key that is refused.
-		assert!(!err.contains("fixture") && !err.contains("-> url"), "{row}: {err}");
+		assert!(!err.contains("fixture"), "{row}: {err}");
 		if args.is_empty() {
 			let read = toml::from_str::<Config>(toml).map_err(anyhow::Error::from);
 			assert!(read.and_then(settle).is_err(), "{row} resolved");
@@ -470,7 +432,7 @@ peers = "peers.toml"
 #[test]
 fn boolean_variables_take_only_true_or_false() {
 	if !clean()
-		.set("MOQ_STATS_ENABLED", "false")
+		.set("MOQ_CLUSTER_STANDBY", "false")
 		.set("MOQ_WEB_WS", "0")
 		.isolate()
 	{
@@ -480,7 +442,7 @@ fn boolean_variables_take_only_true_or_false() {
 	assert!(format!("{err:?}").contains("--web-ws"), "{err:?}");
 	// A flag outranks its variable, so only the other one is read.
 	let config = load("", &["--web-ws"]).unwrap();
-	assert_eq!((config.web.ws, config.stats.enabled), (Some(true), Some(false)));
+	assert_eq!((config.web.ws, config.cluster.standby), (Some(true), Some(false)));
 }
 
 /// Every boolean flag is `--flag[=BOOL]`: bare means true, only an attached value overrides
@@ -535,47 +497,35 @@ fn boolean_flags_share_one_form() {
 	assert!(load("", &[]).unwrap().web.resolved_ws());
 }
 
-/// Released variables are refused together, even set to the old default, naming their replacements.
-#[test]
-fn released_variables_name_their_replacement() {
-	let env = clean()
-		.set("MOQ_CLUSTER_CONNECT_API", "peers.json")
-		.set("MOQ_CLUSTER_CONNECT_API_TLS_ROOT", "api.pem")
-		.set("MOQ_LISTEN_QUIC_LB_NONCE", "8");
-	if !env.isolate() {
-		return;
-	}
-	let err = Config::parse(["moq-relay", "--listen-quic-lb-id", "ab"])
-		.unwrap_err()
-		.to_string();
-	for needle in [
-		"MOQ_CLUSTER_CONNECT_API",
-		"--cluster-api-url",
-		"MOQ_CLUSTER_CONNECT_API_TLS_ROOT",
-		"--cluster-api-root",
-		"--listen-quic-lb-id / MOQ_LISTEN_QUIC_LB_ID -> --listen-lb-id / MOQ_LISTEN_LB_ID",
-		"--listen-quic-lb-nonce / MOQ_LISTEN_QUIC_LB_NONCE -> --listen-lb-nonce / MOQ_LISTEN_LB_NONCE",
-	] {
-		assert!(err.contains(needle), "missing {needle:?} from {err}");
-	}
-}
-
 /// A `MOQ_*` variable the relay does not read is refused, naming it, so a left-over 0.14
-/// `MOQ_AUTH_KEY` never boots a relay with its tokens ignored. A declared one beside it is not.
+/// `MOQ_AUTH_KEY` never boots a relay with its tokens ignored, nor a pre-0.22 `MOQ_SERVER_*` or
+/// `MOQ_CLIENT_*` one with its listener, certificates, or trust ignored. A declared one is not.
 #[test]
 fn unknown_variables_are_refused() {
 	let env = clean()
 		.set("MOQ_LISTEN_TLS_CRET", "cert.pem")
 		.set("MOQ_AUTH_KEY", "root.jwk")
+		.set("MOQ_SERVER_BIND", "[::]:4443")
+		.set("MOQ_SERVER_TLS_ROOT", "ca.pem")
+		.set("MOQ_CLIENT_TLS_ROOT", "ca.pem")
+		.set("MOQ_CONNECT", "https://peer.example/")
+		.set("MOQ_STATS_ENABLED", "true")
 		.set("MOQ_CLUSTER_MAX_HOPS", "3");
 	if !env.isolate() {
 		return;
 	}
 	let err = Config::parse(["moq-relay"]).unwrap_err().to_string();
-	assert!(
-		err.contains("MOQ_LISTEN_TLS_CRET") && err.contains("MOQ_AUTH_KEY"),
-		"{err}"
-	);
+	for name in [
+		"MOQ_LISTEN_TLS_CRET",
+		"MOQ_AUTH_KEY",
+		"MOQ_SERVER_BIND",
+		"MOQ_SERVER_TLS_ROOT",
+		"MOQ_CLIENT_TLS_ROOT",
+		"MOQ_CONNECT",
+		"MOQ_STATS_ENABLED",
+	] {
+		assert!(err.contains(name), "missing {name} from {err}");
+	}
 	assert!(!err.contains("MOQ_CLUSTER_MAX_HOPS"), "{err}");
 }
 
@@ -707,10 +657,6 @@ fn cross_section_settings_are_refused() {
 		"runtime.io_uring",
 	);
 
-	for mode in ["off", "aggregate"] {
-		refuse(&format!("[stats]\nenabled = true\nmode = '{mode}'"), "--stats-enabled");
-	}
-	resolve("[stats]\nmode = 'full'\nenabled = true");
 	// Any way of joining a cluster makes the stats node required.
 	for cluster in [
 		"[cluster]\nnode = \"https://a.example\"\n",
@@ -719,24 +665,20 @@ fn cross_section_settings_are_refused() {
 	] {
 		resolve(&format!("[stats]\nmode = 'aggregate'\n{cluster}"));
 		refuse(&format!("[stats]\nmode = 'full'\n{cluster}"), "--stats-node");
-		refuse(&format!("[stats]\nenabled = true\n{cluster}"), "--stats-node");
-		resolve(&format!("[stats]\nenabled = true\nnode = \"a\"\n{cluster}"));
+		resolve(&format!("[stats]\nmode = 'full'\nnode = \"a\"\n{cluster}"));
 		refuse(
-			&format!("[stats]\nenabled = true\nnode = \"\"\n{cluster}"),
+			&format!("[stats]\nmode = 'full'\nnode = \"\"\n{cluster}"),
 			"--stats-node",
 		);
 		// A malformed node was set, so the error names it rather than the missing flag.
 		refuse(
-			&format!("[stats]\nenabled = true\nnode = \"a//b\"\n{cluster}"),
+			&format!("[stats]\nmode = 'full'\nnode = \"a//b\"\n{cluster}"),
 			"invalid stats.node",
 		);
 		resolve(cluster);
 	}
-	resolve("[stats]\nenabled = true\n");
-	refuse(
-		"[stats]\nenabled = true\nprefix = \".stats*\"\n",
-		"invalid stats.prefix",
-	);
+	resolve("[stats]\nmode = 'full'\n");
+	refuse("[stats]\nmode = 'full'\nprefix = \".stats*\"\n", "invalid stats.prefix");
 	for mode in ["off", "aggregate", "full"] {
 		refuse(
 			&format!("[stats]\nmode = \"{mode}\"\nmax_tiers = 0\n"),
@@ -791,7 +733,7 @@ fn cross_section_settings_are_refused() {
 
 	// Embedders build a cluster without resolving, so it refuses the same.
 	let cluster: cluster::Config = toml::from_str("node = \"https://a.example\"\n").expect("parse");
-	let stats: crate::stats::Config = toml::from_str("enabled = true\n").expect("parse");
+	let stats: crate::stats::Config = toml::from_str("mode = 'full'\n").expect("parse");
 	let err = cluster::Cluster::new(cluster::Options::new(cluster).with_stats(stats))
 		.err()
 		.expect("an unnamed clustered stats node must be refused")
@@ -1007,10 +949,10 @@ async fn cli_stats_build_without_an_interval() {
 
 	let args = [
 		std::ffi::OsString::from("moq-relay"),
-		std::ffi::OsString::from("--stats-enabled"),
+		std::ffi::OsString::from("--stats-mode=full"),
 	];
 	let config = Config::parse(args).expect("config load");
-	assert_eq!(config.stats.enabled, Some(true));
+	assert_eq!(config.stats.mode, Some(crate::stats::Mode::Full));
 	let _ = cluster::Cluster::new(cluster::Options::default().with_stats(config.stats)).expect("stats build");
 }
 

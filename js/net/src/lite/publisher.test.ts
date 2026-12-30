@@ -7008,33 +7008,6 @@ test("a lite-07 prefix wider than the grant is answered region by region", async
 	}
 });
 
-// A granted prefix no path can name, its escaped slashes passing the wire depth, holds no region:
-// a claim above it is not presented there, which the wire could not carry, and the session stays up.
-test("a lite-07 granted prefix no path can name presents nothing", async () => {
-	const origin = new OriginProducer();
-	const unnamed = `a/x${"\\/x".repeat(31)}`;
-	const grant = new Signal<Grant | undefined>({
-		publish: Path.Prefixes.parse([unnamed, "c"]),
-		subscribe: new Path.Prefixes(),
-	});
-	const broadcasts = ["a", "c/y"].map((path) => publish(origin, Path.from(path)));
-	const { next, ok, close } = routedAnswer(origin, grant);
-	try {
-		await ok();
-		const msgs: AnnounceBroadcast[] = [];
-		for (;;) {
-			const msg = await next();
-			msgs.push(msg);
-			if (msg.status === "synced") break;
-		}
-		expect(msgs.flatMap((msg) => (msg.status === "start" ? [msg.suffix] : []))).toEqual([Path.from("c/y")]);
-	} finally {
-		for (const broadcast of broadcasts) broadcast.close();
-		close();
-		origin.close();
-	}
-});
-
 // A claim above the grant is shown at the granted prefix, whichever prefix above it the peer
 // asks for, and one outside the grant stays hidden.
 test("a lite-07 claim above the grant is shown at the granted prefix", async () => {

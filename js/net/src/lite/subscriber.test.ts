@@ -733,30 +733,6 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	subscriber.close();
 });
 
-test("a lite-07 grant gaining a prefix no path can name keeps every reader synced", async () => {
-	const v = Version.DRAFT_07;
-	const subscribe = (...paths: string[]): Grant => ({
-		publish: new Path.Prefixes(),
-		subscribe: Path.Prefixes.parse(paths),
-	});
-	const grant = new Signal<Grant | undefined>(subscribe("a"));
-	const { subscriber, send, ok, settle } = announceHarness(v, 1n, grant);
-	const everything = subscriber.wireRoutes();
-	await settle();
-	await ok();
-	await send((w) => encodeAnnounceBroadcast(w, { status: "synced", prefix: 0n }, v));
-	await settle();
-	expect(everything.synced.peek()).toBe(true);
-
-	// Its escaped slashes count against the wire depth, so this covers nothing the peer could answer.
-	grant.set(subscribe("a", `b${"\\/x".repeat(32)}`));
-	await settle();
-	expect(everything.synced.peek()).toBe(true);
-
-	everything.close();
-	subscriber.close();
-});
-
 // Readers too many to ask for one by one are asked for at the root. A grant change that shows more
 // within it, though within no reader's prefix, still sends an edit: a reader arriving there before
 // its answer waits for it, since the peer may already have sent what the change shows.
@@ -6522,6 +6498,22 @@ test("a lite-07 claim at a path too deep to hold is refused alone", async () => 
 	subscriber.close();
 });
 
+// TEMPORARY MIGRATION, delete at the 0.24 version cut (see `Path.check`): a peer past 0.23 may send
+// these, so the stream carries on, though the origin files none of them.
+test("a lite-07 claim at a path 0.22 refuses keeps the stream up", async () => {
+	const { subscriber, announced } = await routedStream();
+	const i = Identity.parse("i");
+	const paths = ["a\\/", "a\\//b", Array(Path.MAX_PARTS).fill("a\\/b").join("/"), "room"].map((raw) =>
+		Path.from(raw),
+	);
+	for (const suffix of paths) {
+		await subscriber.announce({ status: "start", suffix, identity: i, claim: claimOf() });
+		expect(await announced.next()).toMatchObject({ prefix: suffix, kind: "start" });
+	}
+	announced.close();
+	subscriber.close();
+});
+
 // Each closes the session: a violation on the peer's Announce Stream is the peer breaking it.
 test.each([
 	[
@@ -6686,86 +6678,6 @@ test("an old OK cannot release a region revoked and granted again", async () => 
 		expect(all.synced.peek()).toBe(true);
 	} finally {
 		all.close();
-		subscriber.close();
-	}
-});
-
-// TEMPORARY MIGRATION, delete in 0.23: `moq-cli` 0.22.0-0.22.4 closed each video group with an empty
-// frame at the next group's start, then ended the group there. Both groups arrive whole, whichever
-// lands first: a successor overtaking the marker reset live groups 46 frames in. A frame past that
-// start still fails its group. Mirrors the Rust `a_relay_forwards_a_released_end_marker`.
-test.each([
-	["after the marker", false, 0n],
-	["before the marker", true, 0n],
-	["before a frame past its start", true, 1n],
-])("a lite-07 group whose successor lands %s", async (_, overtakes, past) => {
-	const version = Version.DRAFT_07;
-	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, version, toHop(1n));
-	const track = subscriber
-		.consume(Path.from("room"))
-		.track("video")
-		.subscribe({ ranges: [{}] });
-	const timestamps = async (group: Awaited<ReturnType<typeof track.recvGroup>>) => {
-		const out: number[] = [];
-		for (let frame = await group?.readFrame(); frame; frame = await group?.readFrame())
-			out.push(frame.timestamp.value);
-		return out;
-	};
-	const delta = (ticks: bigint, payload: Uint8Array) =>
-		Writer.collect(version, async (w) => {
-			await w.u53(payload.byteLength + 1);
-			await w.u62(ticks);
-			await w.write(payload);
-		});
-	try {
-		await opened(0);
-		await answerTrackInfo(streams[0], version, 1000);
-		await (await opened(1)).reading;
-
-		const lower = handStream(version);
-		lower.write(await liteFrame(new Uint8Array([1])));
-		for (let i = 1; i < 46; i++) lower.write(await delta(1n, new Uint8Array([1])));
-		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 1000n }), lower.reader);
-		const first = await track.recvGroup();
-		// The marker, an empty legacy frame, then the End at its own time.
-		const close = async () => {
-			const marker = await delta(1n + past, new Uint8Array([0]));
-			const end = await Writer.collect(version, async (w) => {
-				await w.u53(0);
-				await w.u62(0n);
-			});
-			// All in one turn: a frame past the start fails the group, which closes the stream.
-			lower.write(marker);
-			lower.write(end);
-			lower.finish();
-			await running;
-		};
-		const succeed = async () => {
-			const higher = handStream(version);
-			higher.write(await liteFrame(new Uint8Array([2])));
-			higher.finish();
-			await subscriber.runGroup(new Group({ subscribe: 0n, key: 1046n }), higher.reader);
-		};
-		if (overtakes) {
-			await succeed();
-			await close();
-		} else {
-			await close();
-			await succeed();
-		}
-
-		const second = await track.recvGroup();
-		expect(second?.start).toBe(1046n);
-		expect(await timestamps(second)).toEqual([1046]);
-		if (past > 0n) {
-			expect(await first?.closed).toBeInstanceOf(TimestampMismatch);
-		} else {
-			expect(await timestamps(first)).toEqual(Array.from({ length: 47 }, (_, i) => 1000 + i));
-			expect(first?.end).toBe(1046n);
-		}
-	} finally {
-		track.close();
 		subscriber.close();
 	}
 });

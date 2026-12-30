@@ -47,14 +47,35 @@ fn the_wire_carries_a_path_up_to_its_limits() {
 	assert_eq!(decoded.broadcast.as_str(), longest);
 }
 
-/// An escaped separator splits no part, but counts against the wire's depth (see [`wire_depth`]).
+/// An escaped separator splits no part, so it counts nothing against the wire's depth.
 #[test]
-fn encoding_refuses_a_path_its_escapes_make_too_deep() {
+fn an_escape_never_makes_a_path_too_deep() {
 	let parts: Vec<_> = (0..Path::MAX_PARTS).map(|i| format!(r"{i}\/{i}")).collect();
 	let escaped = Path::new(&parts.join("/")).unwrap();
 	assert_eq!(escaped.parts().count(), Path::MAX_PARTS);
-	assert!(matches!(
-		escaped.encode_bytes(Version::Lite07),
-		Err(EncodeError::BoundsExceeded)
-	));
+	assert_eq!(decode_text(escaped.as_str()).unwrap(), escaped);
+}
+
+/// TEMPORARY MIGRATION, delete with [`sendable`] at the 0.24 version cut.
+#[test]
+fn a_path_0_22_refuses_decodes_but_is_never_sent() {
+	let deep = [r"a\/b"; Path::MAX_PARTS].join("/");
+	for text in [r"\/", r"a\/", r"a\//b", r"\/\/", r"a/\/", r"\//a", &deep] {
+		let path = decode_text(text).unwrap();
+		assert_eq!(path.as_str(), text);
+		assert!(!sendable(&path), "{text}");
+		assert!(member(&text.parse().unwrap()).is_none(), "{text}");
+		let sent = path.encode_bytes(Version::Lite07);
+		assert!(matches!(sent, Err(EncodeError::BoundsExceeded)), "{text}: {sent:?}");
+	}
+
+	// An escape 0.22 reads as this release does is sent, up to its count of 32.
+	let most = format!(r"{}a\/b", r"a\/b/".repeat(15));
+	for text in ["", "a", r"\/a", r"\/\/a", r"a/\/b", r"a\\/b", &most] {
+		let path = Path::new(text).unwrap();
+		let wire = path.encode_bytes(Version::Lite07).unwrap();
+		assert_eq!(Path::decode_slice(&wire, Version::Lite07).unwrap().0, path);
+	}
+	let past = reroot(&Path::new(&most).unwrap(), &Path::from_static("c")).unwrap();
+	assert!(!sendable(&past));
 }

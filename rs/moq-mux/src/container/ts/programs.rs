@@ -861,7 +861,9 @@ fn program_broadcast(name: &str, program: u16) -> String {
 		None => (name, ""),
 	};
 	// A final segment that is only the extension (`room/.hang`) leaves the stem's separator behind.
-	match stem.strip_suffix('/').unwrap_or(stem) {
+	// An escaped `/` is content, which stays.
+	let separator = moq_net::path::parts(stem).next_back() == Some("");
+	match stem.strip_suffix('/').filter(|_| separator).unwrap_or(stem) {
 		"" => format!("{program}{extension}"),
 		stem => format!("{stem}/{program}{extension}"),
 	}
@@ -1870,6 +1872,8 @@ mod test {
 		assert_eq!(program_broadcast("", 1), "1");
 		assert_eq!(program_broadcast(".hang", 2), "2.hang");
 		assert_eq!(program_broadcast("room/.msf", 2), "room/2.msf");
+		assert_eq!(program_broadcast(r"event\/", 2), r"event\//2");
+		assert_eq!(program_broadcast(r"room\\/.hang", 2), r"room\\/2.hang");
 	}
 
 	/// The first whole PAT in a buffer, as the parser reads it.

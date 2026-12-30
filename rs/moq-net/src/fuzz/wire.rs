@@ -38,11 +38,14 @@ fn ietf_paths(data: &[u8], version: ietf::Version) {
 	if let Ok(path) = ietf::namespace::decode_namespace(&mut Decoder::new(data, form)) {
 		assert_strict(&path);
 		let mut encoded = Vec::new();
-		ietf::namespace::encode_namespace(&mut Encoder::new(&mut encoded, form), &path)
-			.expect("could not encode a decoded namespace");
-		let echo = ietf::namespace::decode_namespace(&mut Decoder::new(&encoded, form))
-			.expect("could not decode our own namespace");
-		assert_eq!(echo, path, "namespace did not survive a round trip");
+		let sent = ietf::namespace::encode_namespace(&mut Encoder::new(&mut encoded, form), &path);
+		// TEMPORARY MIGRATION (see `path::sendable`): what 0.22 refuses decodes but is never sent.
+		assert_eq!(sent.is_ok(), crate::path::sendable(&path), "{path:?} was sent wrongly");
+		if sent.is_ok() {
+			let echo = ietf::namespace::decode_namespace(&mut Decoder::new(&encoded, form))
+				.expect("could not decode our own namespace");
+			assert_eq!(echo, path, "namespace did not survive a round trip");
+		}
 	}
 	if let Ok((path, _)) = ietf::namespace::decode_track(&mut Decoder::new(data, form)) {
 		assert_strict(&path);
@@ -160,12 +163,7 @@ pub fn path(data: &[u8]) -> bool {
 			Err(crate::path::Error::TooLong)
 		} else if escaped_segments(s).iter().any(|segment| !paired(segment)) {
 			Err(crate::path::Error::InvalidEscape)
-		} else if escaped_segments(s).iter().any(String::is_empty)
-			// TEMPORARY MIGRATION, delete at the next version cut: the previous release splits at
-			// every `/`, escaped or not, so a `/` doubled or at the end is refused even after a `\`.
-			|| s.ends_with('/')
-			|| s.contains("//")
-		{
+		} else if !s.is_empty() && escaped_segments(s).iter().any(String::is_empty) {
 			Err(crate::path::Error::EmptySegment)
 		} else if escaped_segments(s).len() > Path::MAX_PARTS && !s.is_empty() {
 			Err(crate::path::Error::TooDeep)

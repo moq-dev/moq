@@ -128,12 +128,6 @@ fn validate(s: &str) -> Result<(), Error> {
 			_ => return Err(Error::InvalidEscape),
 		}
 	}
-	// TEMPORARY MIGRATION, delete at the next version cut: the previous release splits at every
-	// `/`, escaped or not, and trims and collapses the empty segments that leaves, so it would
-	// re-spell `a\//b` as `a\/b`, another broadcast's path. Refuse what it would re-spell.
-	if s.ends_with('/') || s.contains("//") {
-		return Err(Error::EmptySegment);
-	}
 	// An escaped `/` is content, so only a bare one can leave a segment empty.
 	match parts(s).any(str::is_empty) {
 		true => Err(Error::EmptySegment),
@@ -151,8 +145,6 @@ fn validate(s: &str) -> Result<(), Error> {
 /// A `\` escapes the `\` or `/` after it, which is how a moq-transport namespace field holding
 /// either one is spelled, and any other `\` is refused. An escaped `/` never splits a segment:
 /// `a\/b` is one segment, a prefix never ends inside it, and a pattern's `*` matches all of it.
-/// Until the previous release is gone, an escaped `/` still counts against [`Path::MAX_PARTS`],
-/// and one beside a bare `/` or at the end is refused, since that release splits at every `/`.
 /// A path is at most [`Path::MAX_BYTES`] long. The empty path has no segments; it is the
 /// origin's root and prefixes every other path. The same type names an exact broadcast
 /// and the prefix a route or announcement covers, so a broadcast's own path is the prefix

@@ -758,11 +758,13 @@ fn a_recheck_resolves_a_dropped_root_to_the_dialed_path() {
 	);
 }
 
-/// The signer and `Path::new` agree on every root spelled with `a`, `/`, and `\` up to
-/// seven bytes, so a token is never issued for a root the relay refuses, nor refused for
-/// one it accepts.
+/// The signer and the origin agree on every root spelled with `a`, `/`, and `\` up to
+/// seven bytes, so a token is never issued for a root nothing can be published at, nor
+/// refused for one it can.
 #[test]
-fn a_signer_issues_exactly_the_roots_a_path_accepts() {
+fn a_signer_issues_exactly_the_roots_an_origin_publishes() {
+	let config = moq_net::origin::Config::new(std::num::NonZeroU64::new(1).unwrap());
+	let (origin, _driver) = moq_net::origin::Producer::new(config);
 	let key = moq_auth::SigningKey::generate(moq_auth::Algorithm::HS256, None).unwrap();
 	let mut frontier = vec![String::new()];
 	let mut roots = frontier.clone();
@@ -778,6 +780,9 @@ fn a_signer_issues_exactly_the_roots_a_path_accepts() {
 		let claims = moq_auth::Claims::default()
 			.with_root(&root)
 			.with_publish([moq_auth::Prefix::all()]);
-		assert_eq!(key.sign(&claims).is_ok(), Path::new(&root).is_ok(), "{root:?}");
+		let publishes = origin
+			.claim(root.as_str(), moq_net::origin::RouteOptions::hidden())
+			.is_ok();
+		assert_eq!(key.sign(&claims).is_ok(), publishes, "{root:?}");
 	}
 }

@@ -7,7 +7,7 @@ const path = fc.array(segment, { maxLength: 4 }).map((segments) => segments.join
 const paths = fc.array(path, { maxLength: 5 });
 
 test("paths have one spelling", () => {
-	for (const good of ["", "a", "a/b", "a\\/b/c", "\\\\", ".x/*", "é"]) {
+	for (const good of ["", "a", "a/b", "a\\/b/c", "\\\\", ".x/*", "é", "a\\/", "\\/", "a\\//b"]) {
 		expect(invalid(good)).toBeUndefined();
 		expect(parts(good).join("/")).toBe(good);
 	}

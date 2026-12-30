@@ -59,7 +59,6 @@ mod mesh_sweep;
 mod mesh_withdraw;
 mod model;
 mod nested_claim;
-mod open_group_past_ceiling;
 mod ordered_frames;
 mod path_routes;
 mod protocol_state;

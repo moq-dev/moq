@@ -11,29 +11,6 @@ use std::ops::Bound;
 
 use crate::{Error, Result, Timestamp, TimestampError, group};
 
-/// How strictly a group's frames are kept off its neighbors'.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::model) enum Rule {
-	/// A local producer: a lower group's frames all come before a higher one's start.
-	#[default]
-	Strict,
-	/// TEMPORARY MIGRATION, delete in 0.23 with [`crate::recv::Group::new`]'s mark: a session
-	/// receiving the group. `moq-cli` 0.22.0-0.22.4 closed each video group with an empty frame
-	/// at the next group's start, so a received group's later frames may reach the start above,
-	/// and a received group may start at the latest frame below, whichever arrives first.
-	Received,
-}
-
-impl Rule {
-	/// Whether a frame after frame 0 at `timestamp` runs into the group starting at `ceiling`.
-	fn overlaps(self, timestamp: u64, ceiling: u64) -> bool {
-		match self {
-			Self::Strict => timestamp >= ceiling,
-			Self::Received => timestamp > ceiling,
-		}
-	}
-}
-
 /// Where a checked group starts, its latest frame, and the end it finished at (its start until
 /// then).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,14 +30,10 @@ impl Span {
 		}
 	}
 
-	/// The lowest start the group after it may take under its `rule`: past its latest frame and at
-	/// or past its end. Starts strictly increase whoever writes them.
-	fn next(&self, rule: Rule) -> u64 {
-		let past = match rule {
-			Rule::Received if self.latest > self.start => self.latest,
-			_ => self.latest.saturating_add(1),
-		};
-		past.max(self.end)
+	/// The lowest start the group after it may take: past its latest frame and at or past its
+	/// end.
+	fn next(&self) -> u64 {
+		self.latest.saturating_add(1).max(self.end)
 	}
 }
 
@@ -89,20 +62,20 @@ impl Spans {
 		self.sequenced = true;
 	}
 
-	/// Where group `key`, checked by `rule`, must start and the starts above it its frames and
+	/// Where group `key` must start and the starts above it its frames and
 	/// end stay below: the nearest checked spans cached on either side, since groups land out of
 	/// key order, and the eviction watermark. A group at or below the watermark is late: its floor may be
 	/// gone, so the watermark caps it instead.
-	pub(in crate::model) fn neighbors(&self, key: u64, rule: Rule) -> Neighbors {
+	pub(in crate::model) fn neighbors(&self, key: u64) -> Neighbors {
 		let (below, above) = match self.bounds.last_key_value() {
 			// Past every span, as an append is: one walk down the spine.
-			Some((&last, span)) if last < key => (Some((span.start, span.next(rule))), None),
+			Some((&last, span)) if last < key => (Some((span.start, span.next())), None),
 			None => (None, None),
 			Some(_) => (
 				self.bounds
 					.range(..key)
 					.next_back()
-					.map(|(_, span)| (span.start, span.next(rule))),
+					.map(|(_, span)| (span.start, span.next())),
 				self.bounds
 					.range((Bound::Excluded(key), Bound::Unbounded))
 					.next()
@@ -117,17 +90,15 @@ impl Spans {
 				ceiling: above,
 				late: true,
 				proven,
-				rule,
 			},
 			Some((evicted, span)) if key < evicted => Neighbors {
 				floor: below,
 				ceiling: Some(above.map_or(span.start, |above| above.min(span.start))),
 				late: true,
 				proven,
-				rule,
 			},
 			Some((_, span)) => {
-				let evicted = (span.start, span.next(rule));
+				let evicted = (span.start, span.next());
 				Neighbors {
 					floor: Some(match below {
 						Some(below) if below.1 >= evicted.1 => below,
@@ -136,7 +107,6 @@ impl Spans {
 					ceiling: above,
 					late: false,
 					proven,
-					rule,
 				}
 			}
 			None => Neighbors {
@@ -144,7 +114,6 @@ impl Spans {
 				ceiling: above,
 				late: false,
 				proven,
-				rule,
 			},
 		}
 	}
@@ -160,7 +129,7 @@ impl Spans {
 	/// [`Self::reach`] does: one walk of the spans, since every frame after the first pays
 	/// for it. Raised before the write commits, so a write that fails after its check still
 	/// holds the span past it, which only refuses a neighbor's start inside it.
-	pub(in crate::model) fn frame(&mut self, key: u64, timestamp: Timestamp, rule: Rule) -> Result<()> {
+	pub(in crate::model) fn frame(&mut self, key: u64, timestamp: Timestamp) -> Result<()> {
 		let (own, above) = match self.bounds.last_key_value() {
 			// The live edge, the usual writer, has no span above it: one walk down the spine.
 			Some((&last, _)) if last == key => (self.bounds.last_entry().map(|edge| edge.into_mut()), None),
@@ -180,7 +149,7 @@ impl Spans {
 			_ => (own, above),
 		};
 		if let Some(ceiling) = ceiling
-			&& rule.overlaps(timestamp.value(), ceiling)
+			&& timestamp.value() >= ceiling
 		{
 			return Err(next(timestamp, ceiling));
 		}
@@ -245,8 +214,6 @@ pub(in crate::model) struct Neighbors {
 	late: bool,
 	/// The start the group's key proves on its own, `None` where keys are sequence numbers.
 	proven: Option<u64>,
-	/// How the group is checked.
-	rule: Rule,
 }
 
 impl Neighbors {
@@ -280,7 +247,7 @@ impl Neighbors {
 	/// [`Error::Timestamp`]: a lower group's frames come before a higher one's.
 	pub(in crate::model) fn frame(&self, timestamp: Timestamp) -> Result<()> {
 		match self.ceiling {
-			Some(ceiling) if self.rule.overlaps(timestamp.value(), ceiling) => Err(next(timestamp, ceiling)),
+			Some(ceiling) if timestamp.value() >= ceiling => Err(next(timestamp, ceiling)),
 			_ => Ok(()),
 		}
 	}
@@ -313,9 +280,9 @@ fn next(timestamp: Timestamp, ceiling: u64) -> Error {
 fn replaying_a_head_keeps_the_furthest_frame_of_another_copy() {
 	let mut spans = Spans::default();
 	spans.bind(10, 10);
-	spans.frame(10, Timestamp::unscaled(40), Rule::Strict).unwrap();
+	spans.frame(10, Timestamp::unscaled(40)).unwrap();
 	spans.bind(10, 10);
-	let admit = |start| spans.neighbors(start, Rule::Strict).admit(Timestamp::unscaled(start));
+	let admit = |start| spans.neighbors(start).admit(Timestamp::unscaled(start));
 	assert!(admit(20).is_err());
 	assert!(admit(41).is_ok());
 }

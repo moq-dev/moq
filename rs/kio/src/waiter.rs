@@ -562,12 +562,6 @@ impl Park {
 		result
 	}
 
-	/// Hold a waiter until the park is dropped or the waiter is replaced.
-	#[deprecated(note = "use Park::poll")]
-	pub fn hold(&mut self, cx: &Context<'_>) -> &Waiter {
-		self.prepare(cx)
-	}
-
 	fn prepare(&mut self, cx: &Context<'_>) -> &Waiter {
 		let reuse = self
 			.0

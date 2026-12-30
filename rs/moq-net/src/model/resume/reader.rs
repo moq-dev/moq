@@ -2618,8 +2618,7 @@ impl Reader {
 		let (open, err) = match err.stale_budget() {
 			Some(_) => {
 				let asked = self.asked_budget();
-				let ceiling = self.copies.last().and_then(|copy| copy.track.ceiling());
-				track::named_settled(&asked, self.max_age_bound, ceiling, open, &err)
+				track::named_settled(&asked, self.max_age_bound, open, &err)
 			}
 			None => (open, err),
 		};

@@ -98,17 +98,6 @@ pub struct Config {
 	/// one policy.
 	pub pool: cache::Pool,
 
-	/// Local ceiling on each track's max age under this origin.
-	/// This caps how long a superseded group stays fresh here, and the delivery budget,
-	/// without changing the publisher's [`max_age`](track::Info::max_age) metadata. Wall-clock
-	/// reclamation of idle content is separate: [`Self::pool`]'s
-	/// [`expiry`](cache::Pool::expiry) window. `None` (the default) imposes no ceiling,
-	/// leaving each track's own window in force.
-	#[deprecated(
-		note = "Still caps track max_age until removal. Leave unset so publishers and subscribers determine freshness."
-	)]
-	pub cache_duration: Option<Duration>,
-
 	/// Whether a moq-lite-07 session on this origin carries its peer's traffic to other
 	/// origins: off (the default), a peer is sent only the routes to this node's own
 	/// claims; on, the routes it learned from other peers too.
@@ -236,14 +225,12 @@ pub(super) use lite06_churn::{DEFAULT_UPDATE_HOLD, RETRACT_QUARANTINE};
 
 impl Default for Config {
 	/// A node minted per origin, with no byte target and the default idle expiry.
-	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	fn default() -> Self {
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
 		Self {
 			node: None,
 			max_hops: MAX_HOP_LIMIT,
 			pool,
-			cache_duration: None,
 			proxy: false,
 			update_hold: DEFAULT_UPDATE_HOLD,
 			standby: false,

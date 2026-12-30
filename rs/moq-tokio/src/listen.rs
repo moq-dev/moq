@@ -107,11 +107,6 @@ pub struct Config {
 	#[usage(name = "listen", long = "listen", env = "MOQ_LISTEN", setting = "listen.bind")]
 	pub bind: Option<Bind>,
 
-	/// The released `listen` key, kept so [`deprecated`](Self::deprecated) can name [`bind`](Self::bind).
-	#[serde(default, skip_serializing)]
-	#[usage(skip)]
-	pub(crate) listen: Option<String>,
-
 	/// QMux TCP listener (`--listen-tcp-bind`). When unset, TLS follows a configured
 	/// server identity. Set `listen.tcp.tls = false` for plaintext explicitly.
 	#[usage(flatten)]
@@ -189,23 +184,6 @@ pub struct Config {
 	#[usage(flatten)]
 	#[serde(default)]
 	pub reset: Reset,
-
-	/// The released `--server-*` spellings and their env vars, kept parsing but hidden.
-	/// Never read as settings: [`Config::deprecated`] names what replaced each one so a
-	/// process can say so and stop.
-	#[usage(flatten)]
-	#[serde(skip)]
-	pub(crate) legacy: Legacy,
-
-	/// The released `[server.quic]` table, which is now the shared top-level
-	/// `[quic]`.
-	///
-	/// Parsed only so [`deprecated`](Self::deprecated) can name the replacement;
-	/// `deny_unknown_fields` would otherwise refuse the file with nothing to
-	/// migrate to.
-	#[usage(skip)]
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) quic: Option<crate::quic::Config>,
 }
 
 /// QUIC stateless reset settings (`[listen.reset]`, `--listen-reset-*`).
@@ -264,67 +242,7 @@ pub struct Resolved {
 	pub reset_secret: Option<std::path::PathBuf>,
 }
 
-/// The released `--server-*` flags from before the accept side was named `listen`.
-///
-/// They carry their original env vars, which is why these are separate args rather
-/// than Usage aliases: an alias renames the flag but not the variable, and a relay
-/// deployed through the environment is the common case.
-#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args)]
-#[usage(unknown_flags = "error", args_override_self = false)]
-pub(crate) struct Legacy {
-	#[usage(name = "server-bind", long = "server-bind", env = "MOQ_SERVER_BIND", hide = true)]
-	bind: Option<String>,
-
-	#[usage(
-		name = "server-version",
-		long = "server-version",
-		env = "MOQ_SERVER_VERSION",
-		hide = true
-	)]
-	version: Vec<moq_net::Version>,
-}
-
-impl Legacy {
-	/// The released spellings in use, each paired with what replaced it.
-	fn deprecated(&self) -> crate::cli::Deprecated {
-		let mut found = crate::cli::Deprecated::default();
-		if self.bind.is_some() {
-			found.flag("--server-bind", Some("MOQ_SERVER_BIND"), "--listen / MOQ_LISTEN");
-		}
-		if !self.version.is_empty() {
-			found.flag(
-				"--server-version",
-				Some("MOQ_SERVER_VERSION"),
-				"--listen-version / MOQ_LISTEN_VERSION",
-			);
-		}
-		found
-	}
-}
-
 impl Config {
-	/// Every released spelling this config was parsed from, across this section and
-	/// the TLS, TCP, and Unix ones it owns, each paired with what replaced it.
-	///
-	/// A binary checks this before anything else and exits when it isn't empty. The
-	/// old spellings are parsed so the process can name their replacement, not so it
-	/// can honor them: [`crate::server::Config::init`] rejects them too, so a config that
-	/// skipped the check can't reach a listener that quietly ignored half of it.
-	pub fn deprecated(&self) -> crate::cli::Deprecated {
-		let mut found = self.legacy.deprecated();
-		if self.listen.is_some() {
-			found.toml("listen", "bind", None);
-		}
-		if self.quic.is_some() {
-			found.toml("[server.quic]", "[quic]", Some("now applies to both directions"));
-		}
-		found.extend(self.tls.deprecated());
-		found.extend(self.tcp.deprecated());
-		#[cfg(unix)]
-		found.extend(self.unix.deprecated());
-		found
-	}
-
 	pub(crate) fn validate(&self) -> crate::Result<()> {
 		self.resolved_timeout()?;
 		if self.tcp.tls == Some(true) && self.tcp.bind.is_none() {
@@ -383,15 +301,11 @@ impl Config {
 
 	/// The QUIC listener settings, for a runtime outside this crate to map.
 	///
-	/// Refuses released spellings and invalid combinations, as [`crate::server::Config::init`]
+	/// Refuses invalid combinations, as [`crate::server::Config::init`]
 	/// does. Destructures every field, so a new one fails to compile here until it is
 	/// either carried into [`Resolved`] or named as something a QUIC listener never
 	/// reads.
 	pub fn resolve(&self) -> crate::Result<Resolved> {
-		let deprecated = self.deprecated();
-		if !deprecated.is_empty() {
-			return Err(crate::Error::Deprecated(deprecated));
-		}
 		self.validate()?;
 
 		let Self {
@@ -405,10 +319,6 @@ impl Config {
 			tcp: _,
 			#[cfg(unix)]
 				unix: _,
-			// Refused above as deprecated.
-			listen: _,
-			legacy: _,
-			quic: _,
 		} = self;
 
 		Ok(Resolved {
@@ -485,67 +395,6 @@ mod tests {
 			.map(std::ffi::OsString::as_os_str)
 			.collect::<Vec<_>>();
 		Cli::parse_from(&args).unwrap().config
-	}
-
-	/// Every released `--server-*` spelling keeps parsing,
-	/// so the process can name its replacement rather than leave Usage reporting an
-	/// unexpected argument. None of them configure anything.
-	#[test]
-	fn released_server_spellings_are_reported_not_applied() {
-		let config = config_from([
-			"test",
-			"--server-bind",
-			"[::]:4443",
-			"--server-version",
-			"moq-lite-03",
-			"--server-tls-cert",
-			"/tmp/cert.pem",
-			"--server-tls-root",
-			"/tmp/ca.pem",
-		]);
-		assert_eq!(config.bind, None);
-		assert!(config.version.is_empty());
-		assert!(config.tls.cert.is_empty());
-		assert!(config.tls.root.is_empty());
-
-		let reported = config.deprecated().to_string();
-		for line in [
-			"--server-bind / MOQ_SERVER_BIND -> --listen / MOQ_LISTEN",
-			"--server-version / MOQ_SERVER_VERSION -> --listen-version / MOQ_LISTEN_VERSION",
-			"--tls-cert / MOQ_SERVER_TLS_CERT -> --listen-tls-cert / MOQ_LISTEN_TLS_CERT",
-			"--server-tls-root / MOQ_SERVER_TLS_ROOT -> --listen-tls-root / MOQ_LISTEN_TLS_ROOT",
-		] {
-			assert!(reported.contains(line), "missing {line:?} from {reported}");
-		}
-	}
-
-	/// A `--listen` next to the spelling it replaced is still refused: honoring one
-	/// half of a command line and refusing the other is how a deployment ends up
-	/// running on settings nobody wrote.
-	#[test]
-	fn a_canonical_spelling_does_not_excuse_a_released_one() {
-		let config = config_from(["test", "--listen", "[::]:443", "--server-bind", "[::]:4443"]);
-		assert_eq!(
-			config.bind.as_ref().map(ToString::to_string).as_deref(),
-			Some("[::]:443")
-		);
-		assert!(config.deprecated().to_string().contains("--server-bind"));
-
-		let config = config_from(["test", "--listen", "[::]:443"]);
-		assert!(config.deprecated().is_empty());
-	}
-
-	/// The released TOML key still parses so the process can name `bind`, but it
-	/// configures nothing.
-	#[test]
-	fn released_listen_key_is_reported_not_applied() {
-		let config: Config = toml::from_str(r#"listen = "[::]:443""#).expect("parse");
-		assert_eq!(config.bind, None);
-		assert!(
-			config.deprecated().to_string().contains("listen -> bind"),
-			"{}",
-			config.deprecated()
-		);
 	}
 
 	#[test]

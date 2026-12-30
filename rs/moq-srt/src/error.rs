@@ -27,19 +27,9 @@ pub enum Error {
 	#[error("an SRT passphrase is 10 to 79 bytes, not {0}")]
 	InvalidPassphrase(usize),
 
-	/// The requested AES key size is not supported by this endpoint yet.
-	#[deprecated(note = "listeners enforce every key size, so this is never returned, removed in 0.23")]
-	#[error("SRT AES key size {0:?} is not supported")]
-	UnsupportedKeySize(crate::KeySize),
-
 	/// Encryption must be selected before the handshake, not while serving it.
 	#[error("SRT encryption must be configured during the handshake")]
 	EncryptionOnServe,
-
-	/// The caller encrypts, but was accepted without a passphrase, so it was refused.
-	#[deprecated(note = "a handshake refusal is `Error::Refused(Refused::Encrypted)`")]
-	#[error("the SRT caller encrypts, but no passphrase was given")]
-	Encrypted,
 
 	/// The SRT handshake refused the caller, before any media flowed.
 	#[error("SRT handshake refused: {0}")]

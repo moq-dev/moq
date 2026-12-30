@@ -13,8 +13,9 @@ test("a direct broadcast refuses a path no publisher can use", () => {
 		["pool/./b", "navigation segment"],
 		["pool/../b", "navigation segment"],
 		["pool/a\nb", "control character"],
-		// One segment, but the wire still counts an escaped `/` against its depth.
+		// TEMPORARY MIGRATION (see `Path.check`): none a 0.22 relay refuses is asked for.
 		[`${"a\\/".repeat(32)}a`, "exceeds 32 parts"],
+		["pool/a\\/", "0.22 relays refuse"],
 	] as const) {
 		expect(() => direct.consume(Path.from(path), open)).toThrow(reason);
 	}

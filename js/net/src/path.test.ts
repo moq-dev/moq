@@ -41,14 +41,9 @@ test("from refuses a lone surrogate, which UTF-8 would write as U+FFFD", () => {
 
 test("an escaped slash is content, never a separator", () => {
 	// It neither ends nor empties a segment, wherever it sits.
-	for (const raw of ["\\/a", "\\/\\/a", "a/\\/b"]) {
+	for (const raw of ["\\/a", "\\/\\/a", "a/\\/b", "\\/", "a\\/", "a\\//b", "\\/\\/", "a/\\/", "\\//a"]) {
 		expect(Path.from(raw)).toBe(raw as Path.Valid);
 		expect(Path.parts(Path.from(raw)).includes("")).toBe(false);
-	}
-	// TEMPORARY MIGRATION, delete at the next version cut and move these up: the previous
-	// release would trim or collapse the bare `/` an escaped one leaves at an end or doubled.
-	for (const raw of ["\\/", "a\\/", "a\\//b", "\\/\\/", "a/\\/", "\\//a"]) {
-		expect(() => Path.from(raw)).toThrow("empty segment");
 	}
 	// A bare one beside it still does.
 	for (const raw of ["a\\///b", "/\\/", "\\//", "a\\\\/", "\\\\//a"]) {
@@ -64,11 +59,28 @@ test("an escaped slash is content, never a separator", () => {
 	expect(Path.head(path, 2)).toBe(Path.from("room/a\\/b"));
 	expect(Path.head(path, 4)).toBeUndefined();
 
-	// TEMPORARY MIGRATION, delete at the next version cut and expect 32 segments to decode: the
-	// previous release counts every `/`, so an escaped one still counts against the limit.
+	// Nor does it count against the limit.
 	const deep = Array.from({ length: Path.MAX_PARTS }, (_, i) => `${i}\\/${i}`).join("/");
 	expect(Path.parts(Path.from(deep))).toHaveLength(Path.MAX_PARTS);
-	expect(() => Path.decode(deep)).toThrow("parts");
+	expect(Path.decode(deep)).toBe(deep as Path.Valid);
+	expect(() => Path.decode(`${deep}/a`)).toThrow("parts");
+});
+
+// TEMPORARY MIGRATION, delete at the 0.24 version cut (see `Path.check`).
+test("a path 0.22 refuses decodes but is never sent", () => {
+	const deep = Array.from({ length: Path.MAX_PARTS }, (_, i) => `${i}\\/${i}`).join("/");
+	for (const raw of ["\\/", "a\\/", "a\\//b", "\\/\\/", "a/\\/", "\\//a", deep]) {
+		expect(Path.decode(raw)).toBe(raw as Path.Valid);
+		expect(Path.tryDecode(raw)).toBe(raw as Path.Valid);
+		expect(Path.check(raw as Path.Valid)).toBeDefined();
+		expect(() => Path.encode(raw as Path.Valid)).toThrow();
+	}
+	// An escape 0.22 reads as this release does is sent, up to its count of 32.
+	const most = `${"a\\/b/".repeat(15)}a\\/b`;
+	for (const raw of ["", "a", "\\/a", "\\/\\/a", "a/\\/b", "a\\\\/b", most]) {
+		expect(Path.encode(Path.from(raw))).toBe(raw as Path.Valid);
+	}
+	expect(() => Path.encode(Path.from(`${most}/c`))).toThrow("0.22");
 });
 
 test("resolve walks whole escaped segments", () => {

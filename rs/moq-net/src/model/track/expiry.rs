@@ -23,8 +23,6 @@ pub(super) struct Drift {
 	pub(super) asked: Budget,
 	/// [`Self::asked`], clamped to [`Self::bound`]: how long a superseded group stays fresh.
 	pub(super) budget: Budget,
-	/// The budget to name when a publisher limit clamps what the reader can deliver.
-	pub(super) naming: Option<Budget>,
 	/// The track's max age bound, which no widening passes: a verdict at it is final.
 	pub(super) bound: Option<Duration>,
 	pub(super) edge: Edge,
@@ -71,25 +69,22 @@ pub(super) fn settled(
 /// The first part of `run`, which `hole` settles for a reader asking `asked`, that goes by one
 /// name, with that name. A stale verdict past the track's max age `bound` settles a reader wider
 /// than the budget it was judged under, perhaps another reader's, so it is named by what this one
-/// asked, up to the local cache `ceiling` when that is the bound: see [`Drift::named_for`] and
-/// [`TrackState::stale_name`], which name one judged here. Any other keeps its name, since nothing
-/// proves the group gone for a wider reader.
+/// asked: see [`Drift::named_for`], which names one judged here. Any other keeps its name, since
+/// nothing proves the group gone for a wider reader.
 pub(in super::super) fn named_settled(
 	asked: &Budget,
 	bound: Option<Duration>,
-	ceiling: Option<Duration>,
 	run: ops::Range<u64>,
 	hole: &Hole,
 ) -> (ops::Range<u64>, Hole) {
 	let Some(judged) = (hole.stale_budget()).filter(|judged| bound.is_some_and(|bound| *judged >= bound)) else {
 		return (run, hole.clone());
 	};
-	let name = |budget| judged.max(clamp_max_delay(budget, ceiling));
 	let (budget, mut cut) = asked.stretch(run.start);
-	let named = name(budget);
+	let named = judged.max(budget);
 	while let Some(at) = cut.filter(|at| *at < run.end) {
 		let (budget, next) = asked.stretch(at);
-		if name(budget) != named {
+		if judged.max(budget) != named {
 			return (run.start..at, hole.clone().named(named));
 		}
 		cut = next;
@@ -124,14 +119,10 @@ impl Drift {
 		judged.iter().flat_map(|run| self.budget.runs(run.clone())).collect()
 	}
 
-	pub(super) fn named(&self, key: u64) -> Duration {
-		self.naming.as_ref().unwrap_or(&self.budget).at(key)
-	}
-
 	/// The budget to name for group `key`, given up for `stale`: one past the track's max age
 	/// names at least that bound, so the verdict settles every reader, however wide.
 	pub(super) fn named_for(&self, key: u64, stale: Stale) -> Duration {
-		let named = self.named(key);
+		let named = self.asked.at(key);
 		match (stale, self.bound) {
 			(Stale::MaxAge, Some(bound)) => named.max(bound),
 			_ => named,
@@ -226,7 +217,7 @@ impl Reading {
 			let judged = clamp_max_delay(budget, state.max_age_bound());
 			state
 				.poll_drifted(key, servable, judged, Some(superseded), waiter)
-				.then(|| state.stale_name(budget))
+				.then_some(budget)
 		};
 		match &self.source {
 			Some(copy) => judge(&copy.read()),

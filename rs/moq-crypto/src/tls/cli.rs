@@ -130,11 +130,6 @@ pub struct Connect {
 	)]
 	pub insecure: Option<bool>,
 
-	/// The released `disable_verify` key, kept so [`deprecated`](Self::deprecated) can name [`insecure`](Self::insecure).
-	#[serde(default, skip_serializing)]
-	#[usage(skip)]
-	pub(super) disable_verify: Option<bool>,
-
 	/// Override the TLS SNI and certificate verification hostname for outbound connections.
 	///
 	/// When unset, the connect URL's host is used (default behavior). Useful when dialing a
@@ -147,117 +142,6 @@ pub struct Connect {
 		setting = "connect.tls.host_name"
 	)]
 	pub host_name: Option<String>,
-
-	/// Released `--tls-*` spellings, never read as settings. Private and hidden so
-	/// they stay off the public surface; not a TOML field (config files use the
-	/// canonical names).
-	#[usage(flatten)]
-	#[serde(skip)]
-	pub(super) deprecated: ConnectDeprecated,
-}
-
-/// Holds the released spellings this section replaced: the bare `--tls-*` flags and
-/// the `--client-tls-*` pair of flag and env var.
-///
-/// Flattened into [`Connect`] so they keep parsing, which is what lets
-/// [`Connect::deprecated`] name their replacement instead of Usage reporting an
-/// unexpected argument. Each carries its original env var, since a Usage alias renames
-/// the flag but not the variable, and a deployment that configures a relay through
-/// the environment would otherwise slip past the check entirely. Not TOML fields:
-/// config files use the canonical names.
-#[derive(Clone, Default, Debug, PartialEq, usage_rs::Args)]
-#[usage(unknown_flags = "error", args_override_self = false)]
-pub(super) struct ConnectDeprecated {
-	#[usage(long = "tls-root", hide = true)]
-	root: Vec<PathBuf>,
-
-	#[usage(
-		long = "tls-system-roots",
-		hide = true,
-		value_name = "BOOL",
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-	)]
-	system_roots: Option<bool>,
-
-	#[usage(long = "tls-fingerprint", hide = true)]
-	fingerprint: Vec<String>,
-
-	#[usage(
-		long = "tls-disable-verify",
-		hide = true,
-		value_name = "BOOL",
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-	)]
-	insecure: Option<bool>,
-
-	#[usage(
-		name = "client-tls-root",
-		long = "client-tls-root",
-		env = "MOQ_CLIENT_TLS_ROOT",
-		hide = true
-	)]
-	client_root: Vec<PathBuf>,
-
-	#[usage(
-		name = "client-tls-system-roots",
-		long = "client-tls-system-roots",
-		env = "MOQ_CLIENT_TLS_SYSTEM_ROOTS",
-		hide = true,
-		value_name = "BOOL",
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-	)]
-	client_system_roots: Option<bool>,
-
-	#[usage(
-		name = "client-tls-fingerprint",
-		long = "client-tls-fingerprint",
-		env = "MOQ_CLIENT_TLS_FINGERPRINT",
-		hide = true
-	)]
-	client_fingerprint: Vec<String>,
-
-	#[usage(
-		name = "client-tls-cert",
-		long = "client-tls-cert",
-		env = "MOQ_CLIENT_TLS_CERT",
-		hide = true
-	)]
-	client_cert: Option<PathBuf>,
-
-	#[usage(
-		name = "client-tls-key",
-		long = "client-tls-key",
-		env = "MOQ_CLIENT_TLS_KEY",
-		hide = true
-	)]
-	client_key: Option<PathBuf>,
-
-	#[usage(
-		name = "client-tls-disable-verify",
-		long = "client-tls-disable-verify",
-		alias = "client-tls-insecure",
-		env = "MOQ_CLIENT_TLS_DISABLE_VERIFY",
-		hide = true,
-		value_name = "BOOL",
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-	)]
-	client_insecure: Option<bool>,
-
-	#[usage(
-		name = "client-tls-host-name",
-		long = "client-tls-host-name",
-		env = "MOQ_CLIENT_TLS_HOST_NAME",
-		hide = true
-	)]
-	client_host_name: Option<String>,
 }
 
 impl Connect {
@@ -265,98 +149,6 @@ impl Connect {
 	/// refuse a second policy instead of silently ignoring it.
 	pub fn configured(&self) -> bool {
 		*self != Self::default()
-	}
-
-	/// The released spellings in use, each paired with what replaced it.
-	///
-	/// Two generations of them: the bare `--tls-*` flags, which split by role, and
-	/// the `--client-tls-*` pair that replaced those before `connect` did.
-	///
-	/// Public because this type is flattened into parsers of its own, not only
-	/// through MoQ's `connect::Config`. Such a caller should report this and stop
-	/// while it still can; converting to [`tls::Connect`](super::Connect) refuses either way,
-	/// since a released `--client-tls-root` silently falling back to the system store is a
-	/// downgrade of exactly the setting that was meant to restrict trust.
-	pub fn deprecated(&self) -> crate::cli::Deprecated {
-		let old = &self.deprecated;
-		let mut found = crate::cli::Deprecated::default();
-		if self.disable_verify.is_some() {
-			found.toml("disable_verify", "insecure", None);
-		}
-
-		for (used, flag, env, new) in [
-			(
-				!old.root.is_empty(),
-				"--tls-root",
-				None,
-				"--connect-tls-root / MOQ_CONNECT_TLS_ROOT",
-			),
-			(
-				old.system_roots.is_some(),
-				"--tls-system-roots",
-				None,
-				"--connect-tls-system-roots / MOQ_CONNECT_TLS_SYSTEM_ROOTS",
-			),
-			(
-				!old.fingerprint.is_empty(),
-				"--tls-fingerprint",
-				None,
-				"--connect-tls-fingerprint / MOQ_CONNECT_TLS_FINGERPRINT",
-			),
-			(
-				old.insecure.is_some(),
-				"--tls-disable-verify",
-				None,
-				"--connect-tls-insecure / MOQ_CONNECT_TLS_INSECURE",
-			),
-			(
-				!old.client_root.is_empty(),
-				"--client-tls-root",
-				Some("MOQ_CLIENT_TLS_ROOT"),
-				"--connect-tls-root / MOQ_CONNECT_TLS_ROOT",
-			),
-			(
-				old.client_system_roots.is_some(),
-				"--client-tls-system-roots",
-				Some("MOQ_CLIENT_TLS_SYSTEM_ROOTS"),
-				"--connect-tls-system-roots / MOQ_CONNECT_TLS_SYSTEM_ROOTS",
-			),
-			(
-				!old.client_fingerprint.is_empty(),
-				"--client-tls-fingerprint",
-				Some("MOQ_CLIENT_TLS_FINGERPRINT"),
-				"--connect-tls-fingerprint / MOQ_CONNECT_TLS_FINGERPRINT",
-			),
-			(
-				old.client_cert.is_some(),
-				"--client-tls-cert",
-				Some("MOQ_CLIENT_TLS_CERT"),
-				"--connect-tls-cert / MOQ_CONNECT_TLS_CERT",
-			),
-			(
-				old.client_key.is_some(),
-				"--client-tls-key",
-				Some("MOQ_CLIENT_TLS_KEY"),
-				"--connect-tls-key / MOQ_CONNECT_TLS_KEY",
-			),
-			(
-				old.client_insecure.is_some(),
-				"--client-tls-disable-verify",
-				Some("MOQ_CLIENT_TLS_DISABLE_VERIFY"),
-				"--connect-tls-insecure / MOQ_CONNECT_TLS_INSECURE",
-			),
-			(
-				old.client_host_name.is_some(),
-				"--client-tls-host-name",
-				Some("MOQ_CLIENT_TLS_HOST_NAME"),
-				"--connect-tls-host-name / MOQ_CONNECT_TLS_HOST_NAME",
-			),
-		] {
-			if used {
-				found.flag(flag, env, new);
-			}
-		}
-		found
 	}
 
 	/// Who these settings trust.
@@ -418,10 +210,9 @@ impl Connect {
 impl TryFrom<Connect> for super::Connect {
 	type Error = Error;
 
-	/// Refuses a released spelling, a combination that would leave one setting unused, and a
-	/// malformed fingerprint. Files are read by [`build`](super::Connect::build).
+	/// Refuses a combination that would leave one setting unused, and a malformed fingerprint.
+	/// Files are read by [`build`](super::Connect::build).
 	fn try_from(flags: Connect) -> Result<Self> {
-		refuse(flags.deprecated())?;
 		Ok(Self {
 			trust: flags.trust()?,
 			identity: flags.identity()?,
@@ -503,58 +294,6 @@ pub struct Listen {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub root: Vec<PathBuf>,
-
-	/// The released `--server-tls-*` spellings and env vars, never read as settings.
-	#[usage(flatten)]
-	#[serde(skip)]
-	pub(super) deprecated: ListenDeprecated,
-}
-
-/// The released served-identity spellings, kept parsing but hidden.
-///
-/// The flags themselves mostly survived this rename (`--tls-cert` is still
-/// `--tls-cert`); what they carry here is their original env var, which a Usage
-/// alias cannot. A relay configured through the environment would otherwise come
-/// up with no certificate at all.
-#[derive(Clone, Default, Debug, PartialEq, usage_rs::Args)]
-#[usage(unknown_flags = "error", args_override_self = false)]
-pub(super) struct ListenDeprecated {
-	#[usage(
-		name = "server-tls-cert",
-		long = "tls-cert",
-		alias = "server-tls-cert",
-		env = "MOQ_SERVER_TLS_CERT",
-		hide = true
-	)]
-	cert: Vec<PathBuf>,
-
-	#[usage(
-		name = "server-tls-key",
-		long = "tls-key",
-		alias = "server-tls-key",
-		env = "MOQ_SERVER_TLS_KEY",
-		hide = true
-	)]
-	key: Vec<PathBuf>,
-
-	#[usage(
-		name = "server-tls-generate",
-		long = "tls-generate",
-		alias = "server-tls-generate",
-		delimiter = ',',
-		env = "MOQ_SERVER_TLS_GENERATE",
-		hide = true
-	)]
-	generate: Vec<String>,
-
-	#[usage(
-		name = "server-tls-root",
-		long = "server-tls-root",
-		delimiter = ',',
-		env = "MOQ_SERVER_TLS_ROOT",
-		hide = true
-	)]
-	root: Vec<PathBuf>,
 }
 
 impl Listen {
@@ -563,57 +302,13 @@ impl Listen {
 	pub fn configured(&self) -> bool {
 		*self != Self::default()
 	}
-
-	/// The released spellings in use, each paired with what replaced it.
-	///
-	/// Public for the same reason as [`Connect::deprecated`]: this type is flattened
-	/// into custom listener parsers, not only through MoQ's `listen::Config`. Converting to
-	/// [`tls::Listen`](super::Listen) refuses anyway, since a dropped `--server-tls-root` would
-	/// take the mTLS client CAs with it and leave the listener accepting unauthenticated peers.
-	pub fn deprecated(&self) -> crate::cli::Deprecated {
-		let old = &self.deprecated;
-		let mut found = crate::cli::Deprecated::default();
-
-		for (used, flag, env, new) in [
-			(
-				!old.cert.is_empty(),
-				"--tls-cert",
-				Some("MOQ_SERVER_TLS_CERT"),
-				"--listen-tls-cert / MOQ_LISTEN_TLS_CERT",
-			),
-			(
-				!old.key.is_empty(),
-				"--tls-key",
-				Some("MOQ_SERVER_TLS_KEY"),
-				"--listen-tls-key / MOQ_LISTEN_TLS_KEY",
-			),
-			(
-				!old.generate.is_empty(),
-				"--tls-generate",
-				Some("MOQ_SERVER_TLS_GENERATE"),
-				"--listen-tls-generate / MOQ_LISTEN_TLS_GENERATE",
-			),
-			(
-				!old.root.is_empty(),
-				"--server-tls-root",
-				Some("MOQ_SERVER_TLS_ROOT"),
-				"--listen-tls-root / MOQ_LISTEN_TLS_ROOT",
-			),
-		] {
-			if used {
-				found.flag(flag, env, new);
-			}
-		}
-		found
-	}
 }
 
 impl TryFrom<Listen> for super::Listen {
 	type Error = Error;
 
-	/// Refuses a released spelling. Files are read by [`load`](super::Listen::load).
+	/// Files are read by [`load`](super::Listen::load).
 	fn try_from(flags: Listen) -> Result<Self> {
-		refuse(flags.deprecated())?;
 		Ok(Self {
 			cert: flags.cert,
 			key: flags.key,
@@ -627,13 +322,5 @@ impl TryFrom<Listen> for super::Listen {
 			},
 			..Default::default()
 		})
-	}
-}
-
-/// Refuse a section parsed from released spellings, naming what replaced each.
-fn refuse(deprecated: crate::cli::Deprecated) -> Result<()> {
-	match deprecated.is_empty() {
-		true => Ok(()),
-		false => Err(Error::Deprecated(deprecated)),
 	}
 }

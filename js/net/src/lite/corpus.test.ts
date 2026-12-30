@@ -329,6 +329,7 @@ async function paths(bytes: Uint8Array) {
 	} catch {
 		resolved = null;
 	}
+	const sent = Path.check(target) === undefined;
 	return {
 		target,
 		base,
@@ -341,11 +342,8 @@ async function paths(bytes: Uint8Array) {
 			relative: Path.relative(target, base) ?? null,
 			resolved,
 			checked: Path.tryResolve(target, rel) ?? null,
-			lite:
-				Path.check(target) !== undefined
-					? null
-					: hex(await Writer.collect(Version.DRAFT_05, (w) => w.string(Path.encode(target)))),
-			namespace: hex(await Writer.collect(Ietf.DRAFT_22, (w) => Namespace.encode(w, target))),
+			lite: sent ? hex(await Writer.collect(Version.DRAFT_05, (w) => w.string(Path.encode(target)))) : null,
+			namespace: sent ? hex(await Writer.collect(Ietf.DRAFT_22, (w) => Namespace.encode(w, target))) : null,
 		},
 	};
 }
