@@ -850,16 +850,6 @@ impl Fed {
 	fn is_bounded(&self) -> bool {
 		matches!(self, Self::Groups(groups) if !groups.is_empty() && groups.iter().all(|run| run.end != u64::MAX))
 	}
-
-	/// The exclusive end of a finite feed, if all of its runs are finite.
-	fn bounded_end(&self) -> Option<u64> {
-		match self {
-			Self::Groups(groups) if !groups.is_empty() && groups.iter().all(|run| run.end != u64::MAX) => {
-				groups.iter().map(|run| run.end).max()
-			}
-			_ => None,
-		}
-	}
 }
 
 /// Whether a track is a copy received from a remote publisher, and what its readers' range

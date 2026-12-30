@@ -311,20 +311,6 @@ impl TrackState {
 			if let Feed::Live { first, .. } = &mut self.data.upstream.feed {
 				first.get_or_insert(key);
 			}
-			if self.data.upstream.bounded_feed_seen {
-				let observed = self.data.upstream.bounded_feed_latest;
-				let bounded_end = self.data.upstream.bounded_feed_end;
-				if bounded_end.is_some_and(|end| key < end) {
-					self.data.upstream.bounded_feed_latest = Some(observed.map_or(key, |latest| latest.max(key)));
-				} else if self.declared().is_none()
-					&& self.data.upstream.fed.feeds_from(key)
-					&& observed.is_some_and(|latest| key > latest)
-				{
-					self.data.upstream.bounded_feed_seen = false;
-					self.data.upstream.bounded_feed_latest = None;
-					self.data.upstream.bounded_feed_end = None;
-				}
-			}
 			if self.data.newest_produced.is_some_and(|newest| key <= newest) {
 				self.cache.group_loosened(key);
 				self.cache.record_change(key);

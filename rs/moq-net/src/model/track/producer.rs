@@ -1333,7 +1333,6 @@ impl Producer {
 				// What sat here unfed may be long past at the publisher, whatever this feed brings.
 				state.mark_unfed_lapsed();
 			}
-			let newest = state.data.newest_produced;
 			let upstream = &mut state.data.upstream;
 			upstream.unplaced = unplaced;
 			if fed.is_bounded()
@@ -1342,8 +1341,6 @@ impl Producer {
 				&& matches!(upstream.edge, EdgeSource::FirstGroup { .. })
 			{
 				upstream.bounded_feed_seen = true;
-				upstream.bounded_feed_latest = newest;
-				upstream.bounded_feed_end = fed.bounded_end();
 			}
 			if refed {
 				upstream.fed = fed;
@@ -1504,6 +1501,14 @@ impl Producer {
 	pub(crate) fn request_start(&mut self, key: Option<u64>) -> Result<()> {
 		self.modify()?.set_start(FeedStart::Pending(key));
 		Ok(())
+	}
+
+	/// A fresh pre-lite-07 live subscription has answered the edge. Its START is the
+	/// first group at the live edge, so a marker left by a bounded history feed no
+	/// longer delays latest readers.
+	pub(crate) fn clear_legacy_bounded(&self) {
+		let Ok(mut state) = self.modify() else { return };
+		state.data.upstream.bounded_feed_seen = false;
 	}
 
 	/// The cached groups' keys in the order they arrived, which no reader's Group Order changes.

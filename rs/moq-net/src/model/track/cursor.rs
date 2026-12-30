@@ -4158,21 +4158,6 @@ impl Cursor {
 			let polled = self.poll(waiter, |state| {
 				began.set(Some(state.data.cached));
 				let next = state.poll_next_in_range(floor, end, window);
-				// A fill may have answered an older group while the live feed already has a newer
-				// one. Hold the newer group until the older answer can be handed out or explicitly
-				// given up. Stale filled entries that are no longer owed do not block the walk.
-				let blocked = match (
-					&next,
-					self.misses
-						.as_deref()
-						.and_then(|misses| misses.filled_from(floor).find(|key| misses.is_unheld(state, *key))),
-				) {
-					(Poll::Ready(Ok(Some(group))), Some(key)) => key < group.start,
-					_ => false,
-				};
-				if blocked {
-					return Poll::Pending;
-				}
 				// One the cache let go of goes out in its turn, to board a flight once read.
 				let owed = floor..end.unwrap_or(u64::MAX);
 				let unheld = (self.misses.as_deref())

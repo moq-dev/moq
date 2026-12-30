@@ -1566,6 +1566,8 @@ interface Hooks {
 			restated?: boolean;
 			/** Whether a pre-lite-07 SUBSCRIBE span is finite. */
 			bounded?: boolean;
+			/** Whether a fresh pre-lite-07 SUBSCRIBE carries a live join. */
+			live?: boolean;
 			feed?: readonly Run[];
 			unplaced?: readonly Run[];
 		},

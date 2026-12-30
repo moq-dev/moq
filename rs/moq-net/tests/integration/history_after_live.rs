@@ -367,6 +367,38 @@ async fn a_latest_reader_beside_a_nonempty_bounded_one_gets_only_the_latest_grou
 	}
 }
 
+/// A legacy relay must reopen its bounded feed when two readers share one consumer, so a
+/// LATEST join gets the fresh SUBSCRIBE_START edge rather than the retained bounded group.
+#[kio::test]
+async fn a_shared_legacy_consumer_reopens_for_latest() {
+	let chain = Chain::new(&["moq-lite-06"], 4, false, None).await;
+	let consumer = chain.origins[1].consume();
+	let remote = consumer
+		.follow("live", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	let prefix = Subscription::default().with_ranges([keys(0..=FIRST + STEP)]);
+	let mut bounded = remote
+		.track("video")
+		.unwrap()
+		.subscribe(prefix)
+		.await
+		.unwrap()
+		.ordered();
+	assert_eq!(drain(&mut bounded).await, whole(2, 0));
+	let mut latest = remote
+		.track("video")
+		.unwrap()
+		.subscribe(latest())
+		.await
+		.unwrap()
+		.ordered();
+	assert_eq!(drain(&mut latest).await, whole(4, 3));
+}
+
 #[kio::test]
 async fn a_latest_reader_beside_a_nonempty_bounded_one_gets_a_group_before_an_open_track_ends() {
 	let hops = ["moq-lite-06"];

@@ -278,6 +278,8 @@ interface SubscribeEntry {
 	restated?: boolean;
 	// Whether the current pre-lite-07 SUBSCRIBE span has a finite end.
 	legacyBounded: boolean;
+	// Whether a fresh pre-lite-07 SUBSCRIBE carries a live join, whose START names the edge.
+	legacyLive: boolean;
 	// The first group the publisher serves, once SUBSCRIBE_START says: null when it starts no
 	// range. And the track's exclusive end, once SUBSCRIBE_END declares it.
 	start?: bigint | null;
@@ -1813,7 +1815,6 @@ export class Subscriber {
 				}
 			}
 			this.#endVerdicts(entry);
-			hooks.releaseTrack(producer);
 		} catch (err) {
 			const e = await sessionCause(this.#quic, err);
 			this.#endVerdicts(entry);
@@ -1829,6 +1830,7 @@ export class Subscriber {
 			if (entry.datagrams) await this.#endDatagrams(id, entry, producer);
 
 			this.#subscribes.delete(id);
+			hooks.releaseTrack(producer);
 		}
 	}
 
@@ -2144,7 +2146,7 @@ export class Subscriber {
 		if (resolvesStart(this.version) && !hasRanges(this.version))
 			hooks.startTrack(producer, {
 				requested: msg.startGroup,
-				bounded: msg.endGroup !== undefined && !asked.ranges.some(isLive),
+				...(msg.endGroup !== undefined && { bounded: !asked.ranges.some(isLive) }),
 			});
 		// Lite-07 names every start, so the copy and its tail wait for the wire rather than a grace.
 		if (hasSkip(this.version)) hooks.proveTrack(producer);
@@ -2176,6 +2178,7 @@ export class Subscriber {
 			feedEnded: hasTrackStream(this.version) ? new Once<"ended">() : undefined,
 			requested: msg.startGroup,
 			legacyBounded: msg.endGroup !== undefined && !asked.ranges.some(isLive),
+			legacyLive: asked.ranges.some(isLive),
 			floor: msg.startGroup,
 			asked: [...asked.ranges],
 			askedPlaced: asked.placed,
@@ -2844,6 +2847,7 @@ export class Subscriber {
 					: (maxAge ?? Number.POSITIVE_INFINITY),
 			feedEnded: "time" in asked ? new Once<"ended">() : undefined,
 			legacyBounded: msg.endGroup !== undefined && !ranges.some(isLive),
+			legacyLive: ranges.some(isLive),
 			fillIds: new Set(),
 			probeIds: new Set(),
 			askedAt: new Map(),
@@ -3249,6 +3253,7 @@ export class Subscriber {
 						requested: entry.requested,
 						limited,
 						bounded: entry.legacyBounded,
+						live: entry.legacyLive,
 						restated: entry.restated,
 					});
 					if (limited && start !== undefined)
@@ -3738,11 +3743,7 @@ export class Subscriber {
 						bounded,
 					});
 				}
-				if (
-					resolvesStart(this.version) &&
-					span.start === undefined &&
-					(span.end !== before.end || maxAge(ranges) !== maxAge(last.ranges))
-				) {
+				if (resolvesStart(this.version) && span.start === undefined && maxAge(ranges) !== maxAge(last.ranges)) {
 					// A join with no start is placed afresh within the new max age or end, which may reach
 					// below the START: a reader's join may too, while fills still wait on the re-offer.
 					entry.restated = true;

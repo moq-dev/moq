@@ -1444,6 +1444,36 @@ impl ServeLoop {
 		if self.handing {
 			return Ok(());
 		}
+		// A pre-lite-07 bounded feed cannot prove the live edge when a LATEST reader
+		// joins. Once the bounded reader has drained, replace that stream with a fresh
+		// live-only SUBSCRIBE. Its START is the edge witness the legacy wire lacks in an
+		// update. Keeping the old stream while it still owes groups preserves its tail.
+		if !serve.subscriber.version.has_ranges()
+			&& let Some(pref) = &pref
+			&& pref.ranges.iter().any(track::Range::is_live)
+			&& let Sub::Active(active) = &self.sub
+			&& active.demand.is_some()
+			&& !active.has_live_join()
+			&& active.requested_cap.is_some()
+			&& !self.drains()
+		{
+			let live = pref
+				.clone()
+				.with_ranges(pref.ranges.iter().copied().filter(track::Range::is_live));
+			let Sub::Active(mut active) = std::mem::replace(&mut self.sub, Sub::None) else {
+				unreachable!()
+			};
+			serve.subscriber.handovers.leave(active.id);
+			let entry = serve.subscriber.subscribes.lock().remove(&active.id);
+			drop(entry);
+			if active.stream.is_ready() {
+				let _ = active.stream.finish();
+			} else {
+				active.stream.abort_writer(&Error::Stream(crate::StreamError::Cancel));
+				active.stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
+			}
+			return self.begin(serve, Some(live));
+		}
 		match serve.begin_subscription(
 			&mut self.serving,
 			&mut self.sub,
@@ -1705,6 +1735,9 @@ impl ServeLoop {
 					None => start,
 				};
 				active.started = Some(served);
+				if active.has_live_join() {
+					self.serving.clear_legacy_bounded();
+				}
 				// Only a live fill's or probe's Range ID matters from here.
 				let live = &active.live;
 				active.fill_ids.retain(|id| live.get(*id).is_some());

@@ -99,10 +99,6 @@ pub(super) struct Upstream {
 	/// delivers a group newer than the one held when the bounded feed was observed, or until the
 	/// copy completes.
 	pub(super) bounded_feed_seen: bool,
-	/// The newest group held when the bounded feed was observed.
-	pub(super) bounded_feed_latest: Option<u64>,
-	/// The exclusive end of the bounded feed, retained while its in-flight groups arrive.
-	pub(super) bounded_feed_end: Option<u64>,
 	/// Whether readers start a time at the group starting there, held or not: the wire's
 	/// publisher starts one at the first group at or after it, and a copy holding part of the
 	/// track cannot tell which earlier group contains the time.
