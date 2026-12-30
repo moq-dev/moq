@@ -1,143 +1,362 @@
-//! What comes of a fetch of ours.
+//! Unified outgoing `0x2 SUBSCRIBE` tracking for live subscriptions, bounded client subscriptions, `Mode::Info` probes,
+//! and coalesced streaming upstream pulls.
+//!
+//! Both live subscriptions and bounded pulls deliver groups over incoming unidirectional `0x0 GROUP` streams, feeding arriving
+//! frames directly into `LiveTrack` or `Coalescer`'s streaming pull buffer with backpressure (`Pause::Opens` / `Pause::All`)
+//! and subscriber-side span accounting over `[start_floor, Resolved End)`.
+
+use std::collections::BTreeSet;
 
 use fetch_coalesce::handler::Answer;
-use group_cache::group::{Cut, Frame, Group, Prev as Before, State};
-use live_track::ring;
-use moq_coding::StreamError;
-use moq_lite08_wire::Prev;
-use moq_lite08_wire::fetch::{FetchAnswer, FetchOk};
-use slab_store::store::StreamSlab;
+use fetch_coalesce::inflight::Pause;
+use group_cache::group::{Cut, Prev as HeldPrev, State};
+use live_track::ring::TrackEnd;
+use moq_coding::{SessionError, StreamError};
+use moq_lite08_wire::subscribe::{End, Start, SubscribeAnswer, SubscribeOk};
+use moq_lite08_wire::{Mode, Prev};
+use rangemap::set::RangeSet;
+use track_bridge::{Dropped, Finish, Took};
 
 use crate::engine::Engine;
 use crate::facts::Facts;
 use crate::intake::{Got, Intake, Whole};
-use crate::session::{Fault, read};
+use crate::session::Fault;
 
-/// The group that is on its way. Nobody gets it before it is there, for only then is it known what it lacks.
-#[derive(Drop)]
-struct Coming {
-    key: u64,
-    prev: Prev,
-    intake: Intake,
-    frames: Vec<Whole>,
-    bytes: u64,
+/// Maximum disjoint accounted ranges tracked on a single bounded subscription.
+const MAX_ACCOUNTED: usize = 16_384;
+
+/// Where an outgoing subscription's events are routed.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// Direct subscription (`Session::subscribe`), feeding `TrackBridge` / `Timing` / direct subscriber.
+    Sub(u64),
+    /// Coalesced bounded pull or `Mode::Info` probe (`Session::pull`), feeding `Coalescer`.
+    Pull(u64),
 }
 
-#[derive(Drop)]
-pub(crate) struct Pull {
-    fetch: u64,
-    timing: bool,
-    /// `None` until it is answered.
-    facts: Option<Facts>,
-    coming: Option<Coming>,
+/// What `SUBSCRIBE_OK.end` must match for the requested `End`.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub(crate) enum ExpectedEnd {
+    /// Requested `End::None`: `Resolved End` must be `None`.
+    None,
+    /// Requested `End::Latest` or `End::BeforeLatest`: `Resolved End` is `None` (empty) or `Some(edge)`.
+    Snapshot,
+    /// Requested `End::Key`, `End::BeforeKey`, or `End::Time`: `Resolved End` must equal `Some(bound)`.
+    Exact(u64),
 }
 
-fn held_prev(prev: Prev) -> Before {
+impl ExpectedEnd {
+    pub(crate) fn of(end: End) -> ExpectedEnd {
+        match end {
+            End::None => ExpectedEnd::None,
+            End::Latest | End::BeforeLatest => ExpectedEnd::Snapshot,
+            End::Key(at) | End::Time(at) => ExpectedEnd::Exact(at.saturating_add(1)),
+            End::BeforeKey(at) => ExpectedEnd::Exact(at),
+        }
+    }
+
+    pub(crate) fn matches(self, got: Option<u64>) -> bool {
+        match (self, got) {
+            (ExpectedEnd::None, None) => true,
+            (ExpectedEnd::None, Some(_)) => false,
+            (ExpectedEnd::Snapshot, _) => true,
+            (ExpectedEnd::Exact(want), Some(got)) => want == got,
+            (ExpectedEnd::Exact(_), None) => false,
+        }
+    }
+
+    pub(crate) fn is_bounded(self) -> bool {
+        !matches!(self, ExpectedEnd::None)
+    }
+}
+
+/// The requested `Start` floor used for subscriber-side span accounting when `Resolved Start` is absent.
+pub(crate) fn requested_floor(start: Start) -> u64 {
+    match start {
+        Start::Oldest | Start::Latest | Start::LiveBack(_) => 0,
+        Start::Key(k) | Start::Position { group: k, .. } | Start::Time(k) => k,
+    }
+}
+
+pub(crate) fn held_prev(prev: Prev) -> HeldPrev {
     match prev {
-        Prev::First => Before::First,
-        Prev::Group(key) => Before::Group(key),
-        Prev::Unknown => Before::Unknown,
+        Prev::First => HeldPrev::First,
+        Prev::Group(key) => HeldPrev::Group(key),
+        Prev::Unknown => HeldPrev::Unknown,
     }
 }
 
-impl Pull {
-    pub(crate) fn new(fetch: u64, timing: bool) -> Pull {
-        Pull { fetch, timing, facts: None, coming: None }
+pub(crate) fn prev_floor(prev: Prev, key: u64) -> u64 {
+    match prev {
+        Prev::First => 0,
+        Prev::Group(before) if before < key => before.saturating_add(1),
+        _ => key,
+    }
+}
+
+/// One outgoing `0x2 SUBSCRIBE` (live, bounded, `Mode::Info`, or coalesced upstream pull).
+#[derive(Drop)]
+pub(crate) struct Tracked {
+    pub(crate) target: Target,
+    pub(crate) stream: u64,
+    pub(crate) mode: Mode,
+    pub(crate) expected_end: ExpectedEnd,
+    pub(crate) requested_floor: u64,
+    /// `None` until `SUBSCRIBE_OK` arrives.
+    pub(crate) facts: Option<Facts>,
+    pub(crate) start_floor: u64,
+    pub(crate) resolved_end: Option<u64>,
+    /// Keys accounted for in `[start_floor, resolved_end)` for bounded `Payload` / `Timing` subscriptions.
+    pub(crate) accounted: RangeSet,
+    /// Incoming uni `0x0 GROUP` streams currently open or early for this subscription.
+    pub(crate) lanes: BTreeSet<u64>,
+    /// Uni `0x0 GROUP` streams paused awaiting `SUBSCRIBE_OK` or `Pause` release.
+    pub(crate) paused: BTreeSet<u64>,
+    pub(crate) pause: Pause,
+    pub(crate) control_ended: bool,
+    pub(crate) ending: Option<TrackEnd>,
+}
+
+/// One incoming uni `0x0 GROUP` stream feeding a `Tracked` subscription or pull.
+#[derive(Drop)]
+pub(crate) struct Lane {
+    pub(crate) id: u64,
+    pub(crate) target: Target,
+    pub(crate) key: u64,
+    pub(crate) prev: Prev,
+    pub(crate) intake: Intake,
+}
+
+impl Tracked {
+    pub(crate) fn new(target: Target, stream: u64, mode: Mode, start: Start, end: End) -> Tracked {
+        Tracked {
+            target,
+            stream,
+            mode,
+            expected_end: ExpectedEnd::of(end),
+            requested_floor: requested_floor(start),
+            facts: None,
+            start_floor: 0,
+            resolved_end: None,
+            accounted: RangeSet::new(),
+            lanes: BTreeSet::new(),
+            paused: BTreeSet::new(),
+            pause: Pause::None,
+            control_ended: false,
+            ending: None,
+        }
     }
 
-    /// Whether a message comes next, and not a part of a group.
-    pub(crate) fn is_between(&self) -> bool {
-        self.coming.is_none()
+    pub(crate) fn is_bounded(&self) -> bool {
+        self.expected_end.is_bounded()
     }
 
-    /// Reads the next message or frame. False if that has yet to come whole.
-    pub(crate) fn step<E: Engine>(&mut self, rest: &mut &[u8], limit: u64, engine: &mut E) -> Result<bool, Fault> {
-        let Some(coming) = &mut self.coming else { return self.message(rest, engine) };
-        let got = match coming.intake.next(rest, engine.slab()) {
-            Ok(Some(got)) => got,
-            Ok(None) => return Ok(false),
-            Err(error) => return Err(Fault::Stream(error)),
-        };
-        let end = match got {
-            Got::Frame(frame) => {
-                coming.bytes = coming.bytes.saturating_add(frame.cost());
-                coming.frames.push(frame);
-                None
+    /// Marks `[from, to)` accounted for bounded `Payload`/`Timing` span completion. Allows any range that touches or
+    /// overlaps an existing range (merging/shrinking the set) and returns false only if inserting would exceed `MAX_ACCOUNTED`.
+    pub(crate) fn mark(&mut self, from: u64, to: u64) -> bool {
+        if !self.is_bounded() || self.mode.is_info() || from >= to {
+            return true;
+        }
+        if self.accounted.len() >= MAX_ACCOUNTED {
+            let probe = from.saturating_sub(1)..to.saturating_add(1);
+            if !self.accounted.overlaps(&probe) {
+                return false;
             }
-            Got::Time(delta) => {
-                let frame = Whole::time(coming.key.saturating_add(delta));
-                coming.bytes = coming.bytes.saturating_add(frame.cost());
-                coming.frames.push(frame);
-                None
-            }
-            Got::Last(end) => Some(end),
-        };
-        if coming.bytes > limit {
-            return Err(Fault::Stream(StreamError::GroupTooLarge));
         }
-        if let Some(end) = end {
-            self.whole(end, engine)?;
-        }
-        Ok(true)
+        self.accounted.insert(&(from..to));
+        true
     }
 
-    fn whole<E: Engine>(&mut self, end: ring::End, engine: &mut E) -> Result<(), Fault> {
-        let Some(Coming { key, prev, intake: _, frames: came, bytes: _ }) = self.coming.take() else { return Ok(()) };
-        let state = match end {
-            ring::End::Complete { end_ts } => State::Complete { end_ts },
-            ring::End::Incomplete(_) => State::Incomplete(Cut::Truncated),
-        };
-        let mut frames = Vec::new();
-        for frame in came {
-            frames.push(frame.held());
+    /// Whether every key in `[start_floor, resolved_end)` is accounted for (vacuously true for `Mode::Info` and empty spans).
+    pub(crate) fn is_span_settled(&self) -> bool {
+        if self.mode.is_info() {
+            return true;
         }
-        match Group::new(key, held_prev(prev), 0, state, frames, engine.slab()) {
-            Some(group) => {
-                engine.answer(self.fetch, Answer::Group(group));
-                Ok(())
-            }
-            None => Err(Fault::Stream(StreamError::MalformedTrack)),
+        if !self.is_bounded() {
+            return self.ending.is_some();
         }
+        let Some(end) = self.resolved_end else { return true };
+        if self.start_floor >= end {
+            return true;
+        }
+        self.accounted.gaps(&(self.start_floor..end)).next().is_none()
     }
 
-    fn message<E: Engine>(&mut self, rest: &mut &[u8], engine: &mut E) -> Result<bool, Fault> {
-        let Some(answer) = read::<FetchAnswer<'_>>(rest)? else { return Ok(false) };
-        match (answer, &self.facts) {
-            (FetchAnswer::Ok(FetchOk { info, start, end, track_end, largest }), None) => {
+    /// Whether this subscription has completely finished and can be retired.
+    pub(crate) fn is_complete(&self) -> bool {
+        if self.facts.is_none() || !self.lanes.is_empty() {
+            return false;
+        }
+        if self.mode.is_info() {
+            return self.control_ended || self.ending.is_some();
+        }
+        if !self.is_bounded() {
+            return self.ending.is_some();
+        }
+        (self.control_ended || self.ending.is_some()) && self.is_span_settled()
+    }
+
+    /// Processes a `SubscribeAnswer` on the control stream.
+    /// Returns `Some((start, end))` when a `Permanent` drop must retract any in-progress uni `GROUP` streams in `[start, end)`.
+    pub(crate) fn answer<E: Engine>(
+        &mut self,
+        answer: SubscribeAnswer<'_>,
+        engine: &mut E,
+    ) -> Result<Option<(u64, u64)>, Fault> {
+        if self.facts.is_some() == matches!(answer, SubscribeAnswer::Ok(_)) {
+            return Err(Fault::Session(SessionError::ProtocolViolation));
+        }
+        match answer {
+            SubscribeAnswer::Ok(SubscribeOk { info, start, end, track_end, largest }) => {
+                if !self.expected_end.matches(end) {
+                    return Err(Fault::Session(SessionError::ProtocolViolation));
+                }
                 let facts = Facts::of(&info);
                 self.facts = Some(facts.clone());
-                engine.learned(self.fetch, facts, track_end);
-                engine.answer(self.fetch, Answer::Resolved { start, end, largest });
+                self.start_floor = start.unwrap_or(self.requested_floor);
+                self.resolved_end = end;
+                match self.target {
+                    Target::Sub(source) => engine.opened(source, facts, start, end, track_end, largest),
+                    Target::Pull(fetch) => {
+                        engine.learned(fetch, facts, track_end, largest);
+                        engine.answer(fetch, Answer::Resolved { start, end, largest });
+                    }
+                }
+                Ok(None)
             }
-            (FetchAnswer::Group { key, prev, has_ext }, Some(facts)) => {
-                if key == u64::MAX || has_ext && self.timing {
+            SubscribeAnswer::End { last_key, end_ts } => {
+                let tail = last_key.map_or(0, |k| k.saturating_add(1));
+                if !self.mark(tail, u64::MAX) {
                     return Err(Fault::Stream(StreamError::MalformedTrack));
                 }
-                let intake = Intake::new(key, facts.shape(self.timing, has_ext), 0, true);
-                self.coming = Some(Coming { key, prev, intake, frames: Vec::new(), bytes: 0 });
+                let end = TrackEnd { last_key, end_ts };
+                self.ending = Some(end);
+                if let Target::Pull(fetch) = self.target {
+                    engine.learned_end(fetch, end);
+                }
+                Ok(None)
             }
-            (FetchAnswer::Missing { start, end, is_gone }, Some(_)) => {
-                engine.answer(self.fetch, Answer::Drop { from: start, to: end, permanent: !is_gone });
+            SubscribeAnswer::Drop { start, end, reason } => {
+                if !self.mark(start, end) {
+                    return Err(Fault::Stream(StreamError::MalformedTrack));
+                }
+                let permanent = reason.is_permanent();
+                match self.target {
+                    Target::Sub(source) => engine.drop_groups(source, Dropped { start, end, permanent }),
+                    Target::Pull(fetch) => engine.answer(fetch, Answer::Drop { from: start, to: end, permanent }),
+                }
+                Ok(if permanent { Some((start, end)) } else { None })
             }
-            _ => return Err(Fault::Session(moq_coding::SessionError::ProtocolViolation)),
         }
-        Ok(true)
     }
 
-    /// Nothing more comes. `is_finished` says that the peer had nothing more to say.
-    pub(crate) fn close<E: Engine>(self, is_finished: bool, engine: &mut E) {
-        let is_whole = is_finished && self.facts.is_some() && self.coming.is_none();
-        let fetch = self.fetch;
-        self.release(engine.slab());
-        engine.answer(fetch, if is_whole { Answer::End } else { Answer::Failed });
+    /// Delivers final completion to the engine.
+    pub(crate) fn finish<E: Engine>(self, engine: &mut E) {
+        match self.target {
+            Target::Sub(source) => engine.finish(source, self.ending),
+            Target::Pull(fetch) => engine.answer(fetch, Answer::End),
+        }
     }
 
-    /// Gives back what came of a group.
-    pub(crate) fn release(self, slab: &mut StreamSlab) {
-        if let Some(Coming { key: _, prev: _, intake, frames, bytes: _ }) = self.coming {
-            intake.release(slab);
-            for frame in frames {
-                frame.release(slab);
+    /// Delivers stream failure/reset to the engine.
+    pub(crate) fn fail<E: Engine>(self, error: StreamError, engine: &mut E) {
+        match self.target {
+            Target::Sub(source) => engine.failed(source, error),
+            Target::Pull(fetch) => engine.pull_failed(fetch, error),
+        }
+    }
+
+    /// Delivers session close to the engine (without truncating open groups).
+    pub(crate) fn closed<E: Engine>(self, engine: &mut E) {
+        match self.target {
+            Target::Sub(source) => engine.closed(source),
+            Target::Pull(fetch) => engine.pull_closed(fetch),
+        }
+    }
+}
+
+/// What reading one item from an incoming uni `0x0 GROUP` stream produced.
+pub(crate) enum LaneStep {
+    Again,
+    More,
+    /// Stop reading this stream (duplicate/unwanted).
+    Stop,
+    /// Group ended completely (`GROUP_END` or `GROUP_END_AT`), proving `[prev_floor, top)` accounted.
+    Ended { top: u64 },
+}
+
+impl Lane {
+    pub(crate) fn step<E: Engine>(&mut self, rest: &mut &[u8], engine: &mut E) -> Result<LaneStep, Fault> {
+        let got = match self.intake.next(rest, engine.slab()) {
+            Ok(Some(got)) => got,
+            Ok(None) => return Ok(LaneStep::More),
+            Err(error) => return Err(Fault::Stream(error)),
+        };
+        match got {
+            Got::Frame(frame) => match self.target {
+                Target::Sub(source) => match frame.live(engine.slab()) {
+                    Some(frame) => {
+                        if engine.frame(source, self.key, frame) == Took::Stop {
+                            return Ok(LaneStep::Stop);
+                        }
+                    }
+                    None => return Err(Fault::Stream(StreamError::TooFarBehind)),
+                },
+                Target::Pull(fetch) => {
+                    engine.answer(fetch, Answer::GroupFrame { key: self.key, frame: frame.held() });
+                }
+            },
+            Got::Time(delta) => match self.target {
+                Target::Sub(source) => {
+                    if engine.time(source, self.key, delta) == Took::Stop {
+                        return Ok(LaneStep::Stop);
+                    }
+                }
+                Target::Pull(fetch) => {
+                    let frame = Whole::time(self.key.saturating_add(delta)).held();
+                    engine.answer(fetch, Answer::GroupFrame { key: self.key, frame });
+                }
+            },
+            Got::Last(end) => {
+                let end_ts = match end {
+                    live_track::ring::End::Complete { end_ts } => end_ts,
+                    live_track::ring::End::Incomplete(_) => None,
+                };
+                match self.target {
+                    Target::Sub(source) => engine.end(source, self.key, Finish::Whole { end_ts }),
+                    Target::Pull(fetch) => {
+                        let state = match end {
+                            live_track::ring::End::Complete { end_ts } => State::Complete { end_ts },
+                            live_track::ring::End::Incomplete(_) => State::Incomplete(Cut::Truncated),
+                        };
+                        engine.answer(fetch, Answer::GroupEnd { key: self.key, state });
+                    }
+                }
+                let top = end_ts.unwrap_or(self.key.saturating_add(1)).max(self.key.saturating_add(1));
+                return Ok(LaneStep::Ended { top });
+            }
+        }
+        Ok(LaneStep::Again)
+    }
+
+    /// Ends a lane whose stream closed with bare FIN or reset (without `GROUP_END`).
+    pub(crate) fn part<E: Engine>(self, error: Option<&StreamError>, is_tracked: bool, engine: &mut E) {
+        let is_clean = error.is_none() && self.intake.is_clean_end();
+        let is_skip = error == Some(&StreamError::Skip);
+        self.intake.release(engine.slab());
+        if !is_tracked {
+            return;
+        }
+        match self.target {
+            Target::Sub(source) => {
+                engine.end(source, self.key, if is_clean { Finish::Closed } else { Finish::Cut });
+            }
+            Target::Pull(fetch) => {
+                if is_skip {
+                    engine.answer(fetch, Answer::Drop { from: self.key, to: self.key.saturating_add(1), permanent: true });
+                } else {
+                    engine.answer(fetch, Answer::GroupEnd { key: self.key, state: State::Incomplete(Cut::Truncated) });
+                }
             }
         }
     }

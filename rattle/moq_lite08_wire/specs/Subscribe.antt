@@ -1,45 +1,101 @@
 -- The bytes of SUBSCRIBE, and of its answers.
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌<◌
 from Rattle.moq_coding.specs use Fits, Form, IsText, OptionFits, flag, from_option, optional, prefixed, varint
 from Rattle.moq_lite08_wire.specs.Fields use
-    IsPrev, IsScale, IsSigned, IsSpan, IsTarget, is_ascending, is_timing, prev, signed, span, target
+    IsScale, IsSigned, IsSpan, IsTarget, is_ascending, mode_kind, signed, span, target
 from Rattle.moq_lite08_wire.specs.Info use IsTrackInfo, track_info
 from Rattle.moq_lite08_wire.types use
-    Latest, Position, subscribe-Start as Start, subscribe-Subscribe as Subscribe, subscribe-SubscribeAnswer as SubscribeAnswer,
-    subscribe-SubscribeOk as SubscribeOk, subscribe-SubscribeUpdate as SubscribeUpdate
-from std.Bool use Bool, false, true
+    subscribe-End as End, subscribe-Reason as Reason, subscribe-Start as Start, subscribe-Subscribe as Subscribe,
+    subscribe-SubscribeAnswer as SubscribeAnswer, subscribe-SubscribeOk as SubscribeOk,
+    subscribe-SubscribeUpdate as SubscribeUpdate
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 
-abbrev pub is_position : Start → Bool
-is_position Latest = false
-is_position (Position _ _) = true
+abbrev pub start_kind : Start → ℕ
+start_kind Start.Oldest = 0
+start_kind (Start.Key _) = 1
+start_kind (Start.Time _) = 2
+start_kind (Start.LiveBack _) = 3
+start_kind Start.Latest = 4
+start_kind (Start.Position _ _) = 5
 
-abbrev pub start_group : Start → Option ℕ
-start_group Latest = none
-start_group (Position group _) = some group
+abbrev pub start_at : Start → Option ℕ
+start_at Start.Oldest = none
+start_at (Start.Key at) = some at
+start_at (Start.Time at) = some at
+start_at (Start.LiveBack at) = some at
+start_at Start.Latest = none
+start_at (Start.Position group _) = some group
 
 abbrev pub start_frame : Start → Option ℕ
-start_frame Latest = none
-start_frame (Position _ frame) = some frame
+start_frame Start.Oldest = none
+start_frame (Start.Key _) = none
+start_frame (Start.Time _) = none
+start_frame (Start.LiveBack _) = none
+start_frame Start.Latest = none
+start_frame (Start.Position _ frame) = some frame
 
 abbrev pub start : Form → Start → List ℕ
-start form it = flag (is_position it) ∷ (optional form (start_group it) ++ optional form (start_frame it))
+start form it = start_kind it ∷ (optional form (start_at it) ++ optional form (start_frame it))
 
 abbrev pub IsStart : Form → Start → Type 0
-IsStart form it = OptionFits form (start_group it) × OptionFits form (start_frame it)
+IsStart form it = OptionFits form (start_at it) × OptionFits form (start_frame it)
+
+abbrev pub end_kind : End → ℕ
+end_kind End.None = 0
+end_kind End.Latest = 1
+end_kind End.BeforeLatest = 2
+end_kind (End.Key _) = 3
+end_kind (End.BeforeKey _) = 4
+end_kind (End.Time _) = 5
+
+abbrev pub end_at : End → Option ℕ
+end_at End.None = none
+end_at End.Latest = none
+end_at End.BeforeLatest = none
+end_at (End.Key at) = some at
+end_at (End.BeforeKey at) = some at
+end_at (End.Time at) = some at
+
+abbrev pub IsEndBound : End → Type 0
+IsEndBound End.None = Unit {0}
+IsEndBound End.Latest = Unit {0}
+IsEndBound End.BeforeLatest = Unit {0}
+IsEndBound (End.Key at) = at < 0xfffffffffffffffe
+IsEndBound (End.BeforeKey at) = at < 0xffffffffffffffff
+IsEndBound (End.Time at) = at < 0xfffffffffffffffe
+
+abbrev pub end : Form → End → List ℕ
+end form it = end_kind it ∷ optional form (end_at it)
+
+abbrev pub IsEnd : Form → End → Type 0
+IsEnd form it = IsEndBound it × OptionFits form (end_at it)
+
+abbrev pub reason_kind : Reason → ℕ
+reason_kind Reason.Permanent = 0
+reason_kind Reason.Retryable = 1
+
+abbrev pub subscribe_head : Form → Subscribe → List ℕ
+subscribe_head form it = varint form it.id ++ (target form it.target ++ prefixed form it.track.now)
+
+abbrev pub HasSubscribeHead : Form → Subscribe → Type 0
+HasSubscribeHead form it = Fits form it.id × IsTarget form it.target × IsText form it.track.now
+
+abbrev pub subscribe_bounds : Form → Subscribe → List ℕ
+subscribe_bounds form it = start form it.start ++ (end form it.end ++ varint form (from_option it.max_delay))
+
+abbrev pub HasSubscribeBounds : Form → Subscribe → Type 0
+HasSubscribeBounds form it = IsStart form it.start × IsEnd form it.end × Fits form (from_option it.max_delay)
 
 abbrev pub subscribe : Subscribe → Form → List ℕ
 subscribe it form =
-    varint form it.id ++ (target form it.target ++ (prefixed form it.track.now
-      ++ (signed it.priority ∷ (flag (is_ascending it.order) ∷ (start form it.start
-      ++ (varint form (from_option it.max_delay) ++ (flag (is_timing it.mode) ∷ [])))))))
+    subscribe_head form it
+      ++ (signed it.priority ∷ (flag (is_ascending it.order) ∷ (mode_kind it.mode ∷ subscribe_bounds form it)))
 
 abbrev pub IsSubscribe : Subscribe → Form → Type 0
 IsSubscribe it form =
-    Fits form it.id × IsTarget form it.target × IsText form it.track.now × IsSigned it.priority
-    × IsStart form it.start × Fits form (from_option it.max_delay)
+    HasSubscribeHead form it × IsSigned it.priority × HasSubscribeBounds form it
 
 abbrev pub subscribe_update : SubscribeUpdate → Form → List ℕ
 subscribe_update it form =
@@ -52,32 +108,30 @@ IsSubscribeUpdate it form =
 
 abbrev pub subscribe_ok : Form → SubscribeOk → List ℕ
 subscribe_ok form it =
-    track_info form it.info ++ (varint form (from_option it.live_key) ++ varint form (from_option it.track_end))
+    track_info form it.info ++ (varint form (from_option it.start) ++ (varint form (from_option it.end)
+      ++ (varint form (from_option it.track_end) ++ varint form (from_option it.largest))))
 
 abbrev pub IsSubscribeOk : Form → SubscribeOk → Type 0
 IsSubscribeOk form it =
-    IsTrackInfo form it.info × Fits form (from_option it.live_key) × Fits form (from_option it.track_end)
+    IsTrackInfo form it.info × Fits form (from_option it.start) × Fits form (from_option it.end)
+    × Fits form (from_option it.track_end) × Fits form (from_option it.largest)
 
 abbrev pub subscribe_kind : SubscribeAnswer → ℕ
 subscribe_kind (SubscribeAnswer.Ok _) = 0
 subscribe_kind (SubscribeAnswer.End _ _) = 1
-subscribe_kind (SubscribeAnswer.Drop _ _) = 2
-subscribe_kind (SubscribeAnswer.Skip _ _) = 3
+subscribe_kind (SubscribeAnswer.Drop _ _ _) = 2
 
 abbrev pub subscribe_answer : SubscribeAnswer → Form → List ℕ
 subscribe_answer (SubscribeAnswer.Ok it) form = subscribe_ok form it
-subscribe_answer (SubscribeAnswer.End last end) form = varint form (from_option last) ++ varint form (from_option end)
-subscribe_answer (SubscribeAnswer.Drop from until) form = span form from until
-subscribe_answer (SubscribeAnswer.Skip key before) form = varint form key ++ prev form before
+subscribe_answer (SubscribeAnswer.End last end_ts) form = varint form (from_option last) ++ varint form (from_option end_ts)
+subscribe_answer (SubscribeAnswer.Drop from until reason) form = span form from until ++ (reason_kind reason ∷ [])
 
 abbrev pub IsSubscribeAnswer : SubscribeAnswer → Form → Type 0
 IsSubscribeAnswer (SubscribeAnswer.Ok it) form = IsSubscribeOk form it
-IsSubscribeAnswer (SubscribeAnswer.End last end) form = Fits form (from_option last) × Fits form (from_option end)
-IsSubscribeAnswer (SubscribeAnswer.Drop from until) form = IsSpan form from until
-IsSubscribeAnswer (SubscribeAnswer.Skip key before) form = Fits form key × IsPrev form key before
+IsSubscribeAnswer (SubscribeAnswer.End last end_ts) form = Fits form (from_option last) × Fits form (from_option end_ts)
+IsSubscribeAnswer (SubscribeAnswer.Drop from until _) form = IsSpan form from until
 
 abbrev pub KeepsSubscribeAnswer : SubscribeAnswer → Type 0
 KeepsSubscribeAnswer (SubscribeAnswer.Ok it) = IsScale it.info.scale
 KeepsSubscribeAnswer (SubscribeAnswer.End _ _) = Unit {0}
-KeepsSubscribeAnswer (SubscribeAnswer.Drop _ _) = Unit {0}
-KeepsSubscribeAnswer (SubscribeAnswer.Skip _ _) = Unit {0}
+KeepsSubscribeAnswer (SubscribeAnswer.Drop _ _ _) = Unit {0}

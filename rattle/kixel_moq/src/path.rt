@@ -1,4 +1,4 @@
-//! `SUBSCRIBE_PATH`, `FETCH_PATH` and `DATAGRAMS_PATH`.
+//! `SUBSCRIBE_PATH` and `DATAGRAMS_PATH`.
 
 ghost { use Rattle.moq_coding.specs as coding };
 
@@ -15,7 +15,7 @@ pub(crate) const DATAGRAM_RELAYS: u64 = 0x1;
 /// Where a path is said.
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
 pub enum On {
-    /// A Subscribe or a Fetch Stream.
+    /// A Subscribe Stream.
     Groups,
     Datagrams,
 }

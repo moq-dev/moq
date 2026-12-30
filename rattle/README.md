@@ -187,13 +187,16 @@ Of `moq-lite-08` it proves this. No bytes of a peer make a session panic or loop
 
 - **Messages:** whatever a message's `encode` writes, its `decode` reads back as the same message, and leaves what comes
   after it. That holds for each but `SETUP`, whose parameters may come in any order, and for the path of a mesh. A group's
-  `Prev` is below its key, a frame's size is in bounds, and a path that is read names at most 32 relays, each once.
-- **Permits:** what a subscription, a fetch, or a listener of datagrams is sent goes through a function that takes a `Pass`, and
-  there is one only while the route table has the permit active. So nothing of a track is written in a step after its scope
-  went, also in the middle of a group.
-- **Streams:** a `Half`, the sending side of a stream, can't be dropped, so a path that neither ends nor resets one doesn't
-  compile. Neither can a permit or a request that waits. A slice of a frame can be, and then its slab is never freed, so it
-  is only tested that each is released.
+  `Prev` is below its key, a frame's size is in bounds, concrete `SUBSCRIBE` `End` bounds stay representable (`< 2^64 - 1`
+  exclusive), `SUBSCRIBE_DROP` rejects `End <= Start` and unknown reasons, and a path that is read names at most 32 relays,
+  each once.
+- **Permits:** what a unified `SUBSCRIBE` (live, cached, historical, timing, or `Mode::Info`) or a listener of datagrams is
+  sent goes through a function that takes a `Pass`, and there is one only while the route table has the permit active. So
+  nothing of a track is written in a step after its scope went, also in the middle of a group.
+- **Streams & credit:** a `Half`, the sending side of a stream, can't be dropped, so a path that neither ends nor resets one
+  doesn't compile. Neither can a permit or a request that waits. Unidirectional stream credit tracks control headroom, live
+  headroom, and priority preemption (`TOO_FAR_BEHIND`), keeping open Group Streams per subscription bounded (`<= 256`). A
+  slice of a frame can be dropped, and then its slab is never freed, so it is only tested that each is released.
 
 It is only tested that a session does what the draft says: which bytes close it, in what order it answers, and that what it tells
 the parts of a node adds up to a track. The session holds no bytes of a stream that it can't read yet. They stay with the
@@ -246,9 +249,9 @@ proof of this and of what the router reports.
 | That a peer which sends nonsense harms only its own session, that requests, tokens, and namespaces are answered as the drafts say, and that a list of a peer's tracks has all of them or fails | `peer.rs` there, where a test writes each byte that the peer sends |
 | That the codecs agree with `rs/moq-net` | `vectors.rs` there, with the bytes of its tests and of `vectors/protocol/ietf.json` |
 | That a request waits for one of the origin's own routes only if that would serve it once announced, and that such a route keeps the number of its broadcast | `own_holds` in `random.rs` and `own_routes_keep_to_their_scopes` in `model.rs` there, against a naive copy |
-| Which bytes of a peer close a `moq-lite-08` session and which end one stream, that an answer which is cut short counts as malformed, and that `SETUP` reads back as it was | `rattle/lite08_cases/tests/violations.rs`, and the scripts of `wire_cases` |
-| That a client gets its grant, claims, live group and a fetch with the first packets that come back, that a group's exts and compressed bytes and a datagram's ext cross three hops as they are, that timing needs no payload, that a loop of three relays ends, that a group goes on over another relay, and that a narrowed scope stops it at once. That a relay finds out where a fetch starts without moving a group, and hands on which groups are missing, updates, and refusals | `rattle/lite08_cases/tests/flows.rs`, with up to 4 relays |
-| The same, in whatever order streams arrive while clients come and go and routes and grants end. A group that was open when a connection broke may lack its rest if a newer one was open too, and then the client is told | `any_order_and_any_pieces` there, in pieces down to a byte, and `model.rs` in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
+| Which bytes of a peer close a `moq-lite-08` session and which end one stream (including rejecting deleted `0x3`/`0x23 FETCH` with `NOT_SUPPORTED`, deleted `SUBSCRIBE_SKIP`, invalid `End` bounds, mismatched `SUBSCRIBE_OK` `Resolved End`, invalid `SUBSCRIBE_DROP`, and bare `FIN` on open-ended non-`Info` subscriptions), that an answer which is cut short counts as malformed, and that `SETUP` reads back as it was | `rattle/lite08_cases/tests/violations.rs`, and the scripts of `wire_cases` |
+| That a client gets its grant, claims, live group and a bounded unified `SUBSCRIBE` with the first packets that come back, that cached groups arrive immediately while missing groups pull upstream, that partial pulled groups stream frame 0 immediately while later groups complete out of order, that mid-group upstream loss resumes at `Position(key, k)` without truncation or duplicates, that `Max Delay` exempts historical backfill below `Live Key` while expiring live/reconnect backlog and uni stream credit protects live groups and `GOAWAY`, that pull backpressure drains slow readers without eviction, that bounded `End = Latest` streams open live groups and delayed uni stream acceptance settles via subscriber-side span accounting, that future `End = Time(T)` waits live and empty tracks answer `SUBSCRIBE_OK` immediately, that `Mode::Info` sends zero `GROUP` streams, that `SUBSCRIBE_DROP(Permanent)` retracts open streams with `SKIP` (`0x3A`) and caches empty while preserving contradicting complete copies and `Retryable` never caches, that opaque `ext` and compressed bytes cross three `kixel-00` hops unchanged, that timing needs no payload, that a 3-relay `SUBSCRIBE_PATH` loop ends (`#13406`), that `Position(G, k)` fails over on `GOAWAY`, and that a narrowed `ScopeView` stops mid-group at once | `rattle/lite08_cases/tests/flows.rs`, with up to 4 relays |
+| The same, in whatever order streams arrive while clients come and go, groups retract, uni stream credit tightens, clocks advance, and routes and grants end. A group that was open when a connection broke may lack its rest if a newer one was open too, and then the client is told | `any_order_and_any_pieces` there, in pieces down to a byte, and `model.rs` in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
 
 ## Tests
 

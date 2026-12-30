@@ -96,30 +96,57 @@ impl Order {
     }
 }
 
-/// Whether a request is for the payload, or only for how far the track got.
+/// Whether a request is for the payload, only how far the track got, or metadata and span resolution alone.
 #[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
 pub enum Mode {
     Payload,
     Timing,
+    Info,
 }
 
 impl Mode {
-    pub fn is_timing(self) -> bool
-        ensures { result ≡ specs.is_timing self }
+    pub fn is_timing(self) -> bool {
+        matches!(self, Mode::Timing)
+    }
+
+    pub fn is_info(self) -> bool {
+        matches!(self, Mode::Info)
+    }
+
+    fn kind(self) -> u8
+        ensures { result ≡ specs.mode_kind self }
     {
         match self {
-            Mode::Payload => false,
-            Mode::Timing => true,
+            Mode::Payload => 0,
+            Mode::Timing => 1,
+            Mode::Info => 2,
         }
+    }
+
+    fn of(kind: u8) -> Option<Mode>
+        ensures inverse { (it : _) → kind ≡ specs.mode_kind it → result ≡ Some it }
+    {
+        match kind {
+            0 => Some(Mode::Payload),
+            1 => Some(Mode::Timing),
+            2 => Some(Mode::Info),
+            _ => None,
+        }
+    }
+
+    pub fn write(self, w: &mut Encoder)
+        ensures wrote { coding.Wrote w [ specs.mode_kind self ] }
+    {
+        w.u8(self.kind());
     }
 
     pub fn read(r: &mut Decoder<'_>) -> Result<Mode, DecodeError>
         ensures kept { coding.Kept r }
         ensures inverse {
-            (it : _) (rest : List ℕ) → r.old.buf.now ≡ coding.flag (specs.is_timing it) ∷ rest → coding.Gives r result it rest
+            (it : _) (rest : List ℕ) → r.old.buf.now ≡ specs.mode_kind it ∷ rest → coding.Gives r result it rest
         }
     {
-        Ok(if r.bool()? { Mode::Timing } else { Mode::Payload })
+        Mode::of(r.u8()?).ok_or(DecodeError::InvalidValue)
     }
 }
 

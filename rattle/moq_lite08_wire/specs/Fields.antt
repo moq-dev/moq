@@ -4,7 +4,7 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.moq_coding.specs use Fits, Form, IsText, OptionFits, flag, optional, prefixed, varint
 from Rattle.moq_coding.types use time-Timescale as Timescale
 from Rattle.moq_lite08_wire.types use
-    Ascending, Descending, First, Group, Payload, Timing, Unknown, fields-Mode as Mode, fields-Order as Order,
+    Ascending, Descending, First, Group, Info, Payload, Timing, Unknown, fields-Mode as Mode, fields-Order as Order,
     fields-Prev as Prev, fields-Target as Target
 from RattleIntegers.Integer use ℤ, negsuc, pos
 from RattleOwnership.References use RefValue
@@ -51,9 +51,10 @@ abbrev pub is_ascending : Order → Bool
 is_ascending Descending = false
 is_ascending Ascending = true
 
-abbrev pub is_timing : Mode → Bool
-is_timing Payload = false
-is_timing Timing = true
+abbrev pub mode_kind : Mode → ℕ
+mode_kind Payload = 0
+mode_kind Timing = 1
+mode_kind Info = 2
 
 -- ---- Keys
 

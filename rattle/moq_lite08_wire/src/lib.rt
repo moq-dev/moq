@@ -19,7 +19,6 @@ pub mod info;
 pub mod message;
 pub mod setup;
 pub mod subscribe;
-pub mod fetch;
 pub mod tracks;
 
 use moq_coding::coding::Form;
@@ -34,7 +33,6 @@ pub const FORM: Form = Form::LeadingOnes;
 /// What a stream is for, by the number that starts it. A Kixel link adds [`KIXEL`] to those that it carries.
 pub mod stream {
     pub const SUBSCRIBE: u64 = 0x2;
-    pub const FETCH: u64 = 0x3;
     pub const PROBE: u64 = 0x4;
     pub const AUTH: u64 = 0x7;
     pub const TRACKS: u64 = 0x8;

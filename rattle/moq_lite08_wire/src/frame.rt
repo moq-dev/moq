@@ -1,4 +1,4 @@
-//! GROUP, and the frames of a group, on a stream of its own or on a Fetch Stream.
+//! GROUP, and the frames of a group on its unidirectional Group Stream.
 
 ghost { use Rattle.moq_coding.specs as coding };
 
@@ -74,15 +74,13 @@ pub struct Head<'a> {
     pub ext: Option<&'a [u8]>,
 }
 
-/// How a group ended.
+/// How a complete group ended on a Group Stream. An incomplete group ends with a bare FIN or a reset.
 #[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
 pub enum End {
     /// It says no more than that it has all its frames.
     Implicit,
     /// It has them all, and its last one ends so much later than it starts.
     At(u64),
-    /// It lacks some, which only a Fetch Stream says: a Group Stream just ends.
-    Incomplete,
 }
 
 /// What comes next on a stream of frames.
@@ -130,48 +128,7 @@ impl<'a> Head<'a> {
 }
 
 impl End {
-    /// The number that a Fetch Stream has for it.
-    fn kind(self) -> u8
-        ensures { result ≡ specs.ending_kind self }
-    {
-        match self {
-            End::Incomplete => 0,
-            End::Implicit => 1,
-            End::At(_) => 2,
-        }
-    }
-
-    fn delta(self) -> Option<u64>
-        ensures { result ≡ specs.ending_delta self }
-    {
-        match self {
-            End::Incomplete | End::Implicit => None,
-            End::At(delta) => Some(delta),
-        }
-    }
-
-    fn of(kind: u8, delta: Option<u64>) -> Option<End>
-        ensures inverse { (it : _) → kind ≡ specs.ending_kind it → delta ≡ specs.ending_delta it → result ≡ Some it }
-    {
-        match (kind, delta) {
-            (0, None) => Some(End::Incomplete),
-            (1, None) => Some(End::Implicit),
-            (2, Some(delta)) => Some(End::At(delta)),
-            _ => None,
-        }
-    }
-
-    /// Writes the end of a group that was `fetched`.
-    pub fn write_fetched(self, w: &mut Encoder) -> Result<(), EncodeError>
-        ensures wrote { coding.Encoded w result (specs.fetched_end w.old.form self) }
-        ensures carries { result ≡ Ok tt → specs.IsFetchedEnd w.old.form self }
-    {
-        w.varint(0)?;
-        w.u8(self.kind());
-        w.varint_if(self.delta())
-    }
-
-    /// Writes the end of a group on a stream of its own, where one that is incomplete has none: writing that fails.
+    /// Writes `GROUP_END` or `GROUP_END_AT`.
     pub fn write(self, w: &mut Encoder) -> Result<(), EncodeError>
         ensures wrote { coding.Encoded w result (specs.group_end w.old.form self) }
         ensures carries { result ≡ Ok tt → specs.IsGroupEnd w.old.form self }
@@ -182,14 +139,13 @@ impl End {
                 w.varint(1)?;
                 w.varint(delta)
             }
-            End::Incomplete => Err(EncodeError::InvalidState),
         }
     }
 }
 
 /// Reads up to the payload of the next frame, or the end. [`DecodeError::Short`] says that more bytes have to come first, at
 /// most as many as an `ext` has beside a few varints.
-pub fn read_item<'a>(shape: Shape, is_first: bool, fetched: bool, r: &mut Decoder<'a>) -> Result<Item<'a>, DecodeError>
+pub fn read_item<'a>(shape: Shape, is_first: bool, r: &mut Decoder<'a>) -> Result<Item<'a>, DecodeError>
     ensures kept { coding.Kept r }
     ensures small { (head : _) → result ≡ Ok (types.Frame head) → specs.HasShape shape is_first head }
     ensures frame {
@@ -197,17 +153,13 @@ pub fn read_item<'a>(shape: Shape, is_first: bool, fetched: bool, r: &mut Decode
         → coding.Gives r result (types.Frame it) rest
     }
     ensures end {
-        (it : _) (rest : List ℕ) → fetched ≡ false → r.old.buf.now ≡ specs.group_end r.old.form it ++ rest
+        (it : _) (rest : List ℕ) → r.old.buf.now ≡ specs.group_end r.old.form it ++ rest
         → specs.IsGroupEnd r.old.form it → coding.Gives r result (types.Last it) rest
-    }
-    ensures fetched_end {
-        (it : _) (rest : List ℕ) → fetched ≡ true → r.old.buf.now ≡ specs.fetched_end r.old.form it ++ rest
-        → specs.IsFetchedEnd r.old.form it → coding.Gives r result (types.Last it) rest
     }
 {
     let tag = r.varint()?;
     if tag < 2 {
-        return Ok(Item::Last(if fetched { read_fetched_end(tag, r)? } else { read_group_end(tag, r)? }));
+        return Ok(Item::Last(read_group_end(tag, r)?));
     }
     let delta = r.varint_if(shape.timed && !is_first)?;
     let inflated = r.varint_if(shape.deflate && !shape.timing)?;
@@ -225,21 +177,4 @@ fn read_group_end(tag: u64, r: &mut Decoder<'_>) -> Result<End, DecodeError>
     }
 {
     if tag == 0 { Ok(End::Implicit) } else { Ok(End::At(r.varint()?)) }
-}
-
-/// Only its first number is 0: what a FIN says elsewhere has to be spelled out here.
-fn read_fetched_end(tag: u64, r: &mut Decoder<'_>) -> Result<End, DecodeError>
-    ensures kept { coding.Kept r }
-    ensures inverse {
-        (it : _) (rest : List ℕ) → tag ≡ 0
-        → r.old.buf.now ≡ specs.ending_kind it ∷ (coding.optional r.old.form (specs.ending_delta it) ++ rest)
-        → coding.OptionFits r.old.form (specs.ending_delta it) → coding.Gives r result it rest
-    }
-{
-    if tag != 0 {
-        return Err(DecodeError::InvalidValue);
-    }
-    let kind = r.u8()?;
-    let delta = r.varint_if(kind == 2)?;
-    End::of(kind, delta).ok_or(DecodeError::InvalidValue)
 }

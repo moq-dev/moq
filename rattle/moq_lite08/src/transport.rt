@@ -1,6 +1,9 @@
 //! What carries a session: QUIC, or WebTransport, or whatever has streams.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use moq_coding::{SessionError, StreamError};
+use moq_lite08_wire::stream;
 
 /// Which stream goes first. The greatest one does.
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -108,15 +111,138 @@ pub(crate) fn close<T: Transport>(error: &SessionError, out: &mut T) {
     out.close(error.to_code());
 }
 
-/// Numbers the streams that this side opens.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+struct Slot {
+    rank: Rank,
+    is_live: bool,
+    is_finished: bool,
+    owner: u64,
+}
+
+/// Whether candidate `(rank, is_live)` strictly outranks `(other_rank, other_live)` for credit allocation and preemption:
+/// compare subscriber priority first, then publisher priority, then liveness as tie-break. Live protection against
+/// equal-or-higher-priority historical backfill is enforced separately by `live_reserve`.
+fn outranks(is_live: bool, rank: Rank, other_live: bool, other_rank: Rank) -> bool {
+    if rank.subscriber != other_rank.subscriber {
+        return rank.subscriber > other_rank.subscriber;
+    }
+    if rank.publisher != other_rank.publisher {
+        return rank.publisher > other_rank.publisher;
+    }
+    is_live && !other_live
+}
+
+/// Headroom reserved for live Group Streams out of `data_budget`, so historical backfill cannot starve live delivery.
+fn live_reserve(data_budget: usize) -> usize {
+    if data_budget >= 2 {
+        let share = data_budget.saturating_add(1) / 3;
+        if share > 0 { share } else { 1 }
+    } else {
+        0
+    }
+}
+
+/// Numbers the streams that this side opens, and allocates unidirectional stream credit across subscriptions by priority
+/// while reserving headroom for control streams (`Setup`, `Announce`, `Goaway`) and live Group Streams.
 #[derive(Drop)]
 pub struct Streams {
     next: u64,
+    /// Peer's concurrent unidirectional stream credit limit, or `None` when unbounded.
+    uni_limit: Option<usize>,
+    need_setup: bool,
+    need_announce: bool,
+    need_goaway: bool,
+    /// Currently open outgoing unidirectional control streams.
+    controls: BTreeSet<u64>,
+    /// Currently open (or finished-but-unacked) outgoing unidirectional data streams.
+    data: BTreeMap<u64, Slot>,
+    /// Subscriptions waiting for unidirectional data stream credit, keyed by `(Subscribe ID, is_live)` -> `rank`.
+    waiting: BTreeMap<(u64, bool), Rank>,
 }
 
 impl Streams {
-    pub(crate) fn new() -> Streams {
-        Streams { next: 0 }
+    pub(crate) fn new(has_own_control: bool, uni_limit: Option<usize>) -> Streams {
+        Streams {
+            next: 0,
+            uni_limit,
+            need_setup: has_own_control,
+            need_announce: has_own_control,
+            need_goaway: true,
+            controls: BTreeSet::new(),
+            data: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+        }
+    }
+
+    /// Updates the peer's concurrent outgoing unidirectional stream credit limit (`None` = unlimited).
+    pub fn set_uni_limit(&mut self, limit: Option<usize>) {
+        self.uni_limit = limit;
+    }
+
+    pub fn uni_limit(&self) -> Option<usize> {
+        self.uni_limit
+    }
+
+    /// Number of currently open/unacked outgoing unidirectional data streams.
+    pub fn open_data_count(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Number of currently open/unacked outgoing unidirectional control streams.
+    pub fn open_control_count(&self) -> usize {
+        self.controls.len()
+    }
+
+    fn control_headroom(&self) -> usize {
+        (self.need_setup as usize)
+            .saturating_add(self.need_announce as usize)
+            .saturating_add(self.need_goaway as usize)
+    }
+
+    fn data_budget(&self) -> Option<usize> {
+        let limit = self.uni_limit?;
+        let reserved = self.controls.len().saturating_add(self.control_headroom());
+        Some(limit.saturating_sub(reserved))
+    }
+
+    fn non_live_count(&self) -> usize {
+        let mut count = 0usize;
+        for slot in self.data.values() {
+            if !slot.is_live {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    fn live_count(&self) -> usize {
+        self.data.len().saturating_sub(self.non_live_count())
+    }
+
+    /// Whether a candidate of tier `is_live` can open a new data stream right now without violating `live_reserve`.
+    fn can_open_now(&self, is_live: bool, budget: usize) -> bool {
+        if self.data.len() >= budget {
+            return false;
+        }
+        if is_live {
+            true
+        } else {
+            self.non_live_count() < budget.saturating_sub(live_reserve(budget))
+        }
+    }
+
+    /// Only compare against waiters that are themselves eligible to take a free slot right now, so a blocked
+    /// higher-priority historical waiter never freezes live groups out of `live_reserve`.
+    fn has_higher_waiter(&self, owner: u64, rank: Rank, is_live: bool, budget: usize) -> bool {
+        for (&(other, other_live), &other_rank) in self.waiting.iter() {
+            if (other != owner || other_live != is_live)
+                && self.can_open_now(other_live, budget)
+                && outranks(other_live, other_rank, is_live, rank)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn open<T: Transport>(&mut self, what: Open, out: &mut T) -> Half {
@@ -125,5 +251,122 @@ impl Streams {
         self.next = stream.wrapping_add(2);
         out.open(stream, what);
         Half::new(stream)
+    }
+
+    /// Opens a unidirectional control stream (`Setup`, `Announce`, or `Goaway`), drawing from reserved control headroom.
+    pub(crate) fn open_control<T: Transport>(&mut self, kind: u64, out: &mut T) -> Half {
+        match kind {
+            stream::SETUP => self.need_setup = false,
+            stream::ANNOUNCE => self.need_announce = false,
+            stream::GOAWAY => self.need_goaway = false,
+            _ => {}
+        }
+        let half = self.open(Open::Control, out);
+        self.controls.insert(half.stream());
+        half
+    }
+
+    /// Attempts to open a unidirectional Group Stream for subscription `owner`, enforcing priority-aware credit allocation,
+    /// control headroom, and live headroom. Returns `None` when credit is unavailable or a higher-priority waiter has precedence.
+    pub(crate) fn try_open_data<T: Transport>(
+        &mut self,
+        owner: u64,
+        rank: Rank,
+        is_live: bool,
+        out: &mut T,
+    ) -> Option<Half> {
+        self.waiting.remove(&(owner, is_live));
+        if let Some(budget) = self.data_budget() {
+            if !self.can_open_now(is_live, budget) || self.has_higher_waiter(owner, rank, is_live, budget) {
+                self.waiting.insert((owner, is_live), rank);
+                return None;
+            }
+        }
+        let half = self.open(Open::Data(rank), out);
+        self.data.insert(half.stream(), Slot { rank, is_live, is_finished: false, owner });
+        Some(half)
+    }
+
+    /// Updates the priority rank of an open data stream.
+    pub(crate) fn re_rank(&mut self, stream: u64, rank: Rank) {
+        if let Some(slot) = self.data.get_mut(&stream) {
+            slot.rank = rank;
+        }
+    }
+
+    /// Marks an outgoing data stream as finished (FIN written, awaiting transport ack) so preemption skips it.
+    pub(crate) fn mark_finished(&mut self, stream: u64) {
+        if let Some(slot) = self.data.get_mut(&stream) {
+            slot.is_finished = true;
+        }
+    }
+
+    /// Releases a unidirectional control or data stream once acknowledged, reset, or stopped.
+    pub fn release(&mut self, stream: u64) {
+        self.controls.remove(&stream);
+        self.data.remove(&stream);
+    }
+
+    /// Removes pending credit wait for one tier (`is_live`) of subscription `owner`.
+    pub(crate) fn clear_wait_tier(&mut self, owner: u64, is_live: bool) {
+        self.waiting.remove(&(owner, is_live));
+    }
+
+    /// Removes any pending credit waits (live and historical) recorded for subscription `owner`.
+    pub(crate) fn clear_wait(&mut self, owner: u64) {
+        self.waiting.remove(&(owner, false));
+        self.waiting.remove(&(owner, true));
+    }
+
+    /// If a blocked waiting subscription strictly outranks an active (unfinished) open data stream that it is allowed to
+    /// preempt without violating `live_reserve`, returns the lowest-ranked legal victim to reset with `TOO_FAR_BEHIND`.
+    pub fn next_preempt(&self) -> Option<u64> {
+        let budget = self.data_budget()?;
+        if self.data.is_empty() || self.waiting.is_empty() {
+            return None;
+        }
+        let reserve = live_reserve(budget);
+        let non_live_cap = budget.saturating_sub(reserve);
+        let non_live = self.non_live_count();
+        let live = self.live_count();
+
+        // Find the highest-priority blocked waiter that actually has at least one legal preemption victim.
+        let mut best_waiter: Option<(Rank, bool)> = None;
+        let mut best_victim: Option<(u64, Slot)> = None;
+        for (&(_, want_live), &want_rank) in self.waiting.iter() {
+            if self.can_open_now(want_live, budget) {
+                continue;
+            }
+            if let Some((b_rank, b_live)) = best_waiter {
+                if !outranks(want_live, want_rank, b_live, b_rank) {
+                    continue;
+                }
+            }
+            let mut victim: Option<(u64, Slot)> = None;
+            for (&stream, &slot) in self.data.iter() {
+                if slot.is_finished || !outranks(want_live, want_rank, slot.is_live, slot.rank) {
+                    continue;
+                }
+                // A historical waiter can never preempt a live stream inside `live_reserve` or when non-live is at cap.
+                if !want_live && slot.is_live && (live <= reserve || non_live >= non_live_cap) {
+                    continue;
+                }
+                let is_lower = match victim {
+                    None => true,
+                    Some((_, v_slot)) => {
+                        (slot.rank.subscriber, slot.rank.publisher, slot.is_live, slot.rank.group)
+                            < (v_slot.rank.subscriber, v_slot.rank.publisher, v_slot.is_live, v_slot.rank.group)
+                    }
+                };
+                if is_lower {
+                    victim = Some((stream, slot));
+                }
+            }
+            if victim.is_some() {
+                best_waiter = Some((want_rank, want_live));
+                best_victim = victim;
+            }
+        }
+        best_victim.map(|(stream, _)| stream)
     }
 }

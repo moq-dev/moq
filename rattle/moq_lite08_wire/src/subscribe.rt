@@ -1,37 +1,75 @@
-//! SUBSCRIBE: a track from now on, live.
+//! SUBSCRIBE: a single span of a track's groups (live, cached, historical, or metadata alone).
 
 ghost { use Rattle.moq_coding.specs as coding };
 
 use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
 
-use crate::fields::{read_prev, read_signed, read_span, read_target, write_prev, write_signed, write_span, write_target};
-use crate::{Message, Mode, Order, Prev, Target, TrackInfo};
+use crate::fields::{read_signed, read_span, read_target, write_signed, write_span, write_target};
+use crate::{Message, Mode, Order, Target, TrackInfo};
 
 /// Where a subscription starts.
 #[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
 pub enum Start {
-    /// With the latest group, or the first to be there.
+    /// With the lowest group the publisher can serve.
+    Oldest,
+    /// With the first group at or above this key.
+    Key(u64),
+    /// With the group whose span holds this timestamp, or else the next one.
+    Time(u64),
+    /// With the group that was live this many milliseconds behind the live edge.
+    LiveBack(u64),
+    /// With the publisher's latest group, or the first one to exist.
     Latest,
-    /// With this frame of this group, and goes on with every later group.
+    /// With this frame of this group, and every later group.
     Position { group: u64, frame: u64 },
 }
 
+/// Where a subscription ends.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum End {
+    /// Open-ended; follows the track until it ends.
+    None,
+    /// With the latest group at the time of the answer.
+    Latest,
+    /// With the group before the latest at the time of the answer.
+    BeforeLatest,
+    /// With the last group at or below this key (exclusive bound `End + 1`, so `End < 2^64 - 2`).
+    Key(u64),
+    /// With the last group below this key (exclusive bound `End`, so `End < 2^64 - 1`).
+    BeforeKey(u64),
+    /// With the last group with a key at or below this timestamp (exclusive bound `End + 1`, so `End < 2^64 - 2`).
+    Time(u64),
+}
+
+/// Why a publisher will not deliver `[start, end)` on a subscription.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum Reason {
+    /// No group exists in `[start, end)` nor ever will (proven empty or retracted).
+    Permanent,
+    /// The publisher will not deliver `[start, end)` on this subscription (dropped/evicted/expired/unavailable).
+    Retryable,
+}
+
 impl Start {
-    fn is_position(self) -> bool
-        ensures { result ≡ specs.is_position self }
+    fn kind(self) -> u8
+        ensures { result ≡ specs.start_kind self }
     {
         match self {
-            Start::Latest => false,
-            Start::Position { .. } => true,
+            Start::Oldest => 0,
+            Start::Key(_) => 1,
+            Start::Time(_) => 2,
+            Start::LiveBack(_) => 3,
+            Start::Latest => 4,
+            Start::Position { .. } => 5,
         }
     }
 
-    fn group(self) -> Option<u64>
-        ensures { result ≡ specs.start_group self }
+    fn at(self) -> Option<u64>
+        ensures { result ≡ specs.start_at self }
     {
         match self {
-            Start::Latest => None,
-            Start::Position { group, .. } => Some(group),
+            Start::Oldest | Start::Latest => None,
+            Start::Key(at) | Start::Time(at) | Start::LiveBack(at) | Start::Position { group: at, .. } => Some(at),
         }
     }
 
@@ -39,17 +77,25 @@ impl Start {
         ensures { result ≡ specs.start_frame self }
     {
         match self {
-            Start::Latest => None,
             Start::Position { frame, .. } => Some(frame),
+            _ => None,
         }
     }
 
-    fn of(group: Option<u64>, frame: Option<u64>) -> Start
-        ensures inverse { (it : _) → group ≡ specs.start_group it → frame ≡ specs.start_frame it → result ≡ it }
+    fn of(kind: u8, at: Option<u64>, frame: Option<u64>) -> Option<Start>
+        ensures inverse {
+            (it : _) → kind ≡ specs.start_kind it → at ≡ specs.start_at it → frame ≡ specs.start_frame it
+            → result ≡ Some it
+        }
     {
-        match (group, frame) {
-            (Some(group), Some(frame)) => Start::Position { group, frame },
-            _ => Start::Latest,
+        match (kind, at, frame) {
+            (0, None, None) => Some(Start::Oldest),
+            (1, Some(at), None) => Some(Start::Key(at)),
+            (2, Some(at), None) => Some(Start::Time(at)),
+            (3, Some(at), None) => Some(Start::LiveBack(at)),
+            (4, None, None) => Some(Start::Latest),
+            (5, Some(group), Some(frame)) => Some(Start::Position { group, frame }),
+            _ => None,
         }
     }
 
@@ -57,8 +103,8 @@ impl Start {
         ensures wrote { coding.Encoded w result (specs.start w.old.form self) }
         ensures carries { result ≡ Ok tt → specs.IsStart w.old.form self }
     {
-        w.bool(self.is_position());
-        w.varint_if(self.group())?;
+        w.u8(self.kind());
+        w.varint_if(self.at())?;
         w.varint_if(self.frame())
     }
 
@@ -69,10 +115,148 @@ impl Start {
             → coding.Gives r result it rest
         }
     {
-        let is_position = r.bool()?;
-        let group = r.varint_if(is_position)?;
-        let frame = r.varint_if(is_position)?;
-        Ok(Start::of(group, frame))
+        let kind = r.u8()?;
+        if kind > 5 {
+            return Err(DecodeError::InvalidValue);
+        }
+        let has_at = kind == 1 || kind == 2 || kind == 3 || kind == 5;
+        let at = r.varint_if(has_at)?;
+        let frame = r.varint_if(kind == 5)?;
+        Start::of(kind, at, frame).ok_or(DecodeError::InvalidValue)
+    }
+}
+
+/// Whether `End` has an exclusive bound representable in `opt(i)` (`<= 2^64 - 2`).
+fn is_valid_end(end: End) -> bool
+    ensures { result ≡ true ↔ specs.IsEndBound end }
+{
+    match end {
+        End::None | End::Latest | End::BeforeLatest => true,
+        End::Key(at) | End::Time(at) => at < u64::MAX - 1,
+        End::BeforeKey(at) => at < u64::MAX,
+    }
+}
+
+impl End {
+    pub fn is_bounded(self) -> bool {
+        !matches!(self, End::None)
+    }
+
+    pub fn is_snapshot(self) -> bool {
+        matches!(self, End::Latest | End::BeforeLatest)
+    }
+
+    /// Concrete exclusive bound for `Key`, `BeforeKey`, and `Time`.
+    pub fn exclusive_bound(self) -> Option<u64> {
+        match self {
+            End::Key(at) | End::Time(at) => Some(at.saturating_add(1)),
+            End::BeforeKey(at) => Some(at),
+            End::None | End::Latest | End::BeforeLatest => None,
+        }
+    }
+
+    fn kind(self) -> u8
+        ensures { result ≡ specs.end_kind self }
+    {
+        match self {
+            End::None => 0,
+            End::Latest => 1,
+            End::BeforeLatest => 2,
+            End::Key(_) => 3,
+            End::BeforeKey(_) => 4,
+            End::Time(_) => 5,
+        }
+    }
+
+    fn at(self) -> Option<u64>
+        ensures { result ≡ specs.end_at self }
+    {
+        match self {
+            End::None | End::Latest | End::BeforeLatest => None,
+            End::Key(at) | End::BeforeKey(at) | End::Time(at) => Some(at),
+        }
+    }
+
+    fn of(kind: u8, at: Option<u64>) -> Option<End>
+        ensures inverse {
+            (it : _) → kind ≡ specs.end_kind it → at ≡ specs.end_at it → specs.IsEndBound it → result ≡ Some it
+        }
+    {
+        match (kind, at) {
+            (0, None) => Some(End::None),
+            (1, None) => Some(End::Latest),
+            (2, None) => Some(End::BeforeLatest),
+            (3, Some(at)) if at < u64::MAX - 1 => Some(End::Key(at)),
+            (4, Some(at)) if at < u64::MAX => Some(End::BeforeKey(at)),
+            (5, Some(at)) if at < u64::MAX - 1 => Some(End::Time(at)),
+            _ => None,
+        }
+    }
+
+    fn write(self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures wrote { coding.Encoded w result (specs.end w.old.form self) }
+        ensures carries { result ≡ Ok tt → specs.IsEnd w.old.form self }
+    {
+        if !is_valid_end(self) {
+            return Err(EncodeError::InvalidState);
+        }
+        w.u8(self.kind());
+        w.varint_if(self.at())
+    }
+
+    fn read(r: &mut Decoder<'_>) -> Result<End, DecodeError>
+        ensures kept { coding.Kept r }
+        ensures inverse {
+            (it : _) (rest : List ℕ) → r.old.buf.now ≡ specs.end r.old.form it ++ rest → specs.IsEnd r.old.form it
+            → coding.Gives r result it rest
+        }
+    {
+        let kind = r.u8()?;
+        if kind > 5 {
+            return Err(DecodeError::InvalidValue);
+        }
+        let at = r.varint_if(kind >= 3)?;
+        End::of(kind, at).ok_or(DecodeError::InvalidValue)
+    }
+}
+
+impl Reason {
+    pub fn is_permanent(self) -> bool {
+        matches!(self, Reason::Permanent)
+    }
+
+    fn kind(self) -> u8
+        ensures { result ≡ specs.reason_kind self }
+    {
+        match self {
+            Reason::Permanent => 0,
+            Reason::Retryable => 1,
+        }
+    }
+
+    fn of(kind: u8) -> Option<Reason>
+        ensures inverse { (it : _) → kind ≡ specs.reason_kind it → result ≡ Some it }
+    {
+        match kind {
+            0 => Some(Reason::Permanent),
+            1 => Some(Reason::Retryable),
+            _ => None,
+        }
+    }
+
+    fn write(self, w: &mut Encoder)
+        ensures wrote { coding.Wrote w [ specs.reason_kind self ] }
+    {
+        w.u8(self.kind());
+    }
+
+    fn read(r: &mut Decoder<'_>) -> Result<Reason, DecodeError>
+        ensures kept { coding.Kept r }
+        ensures inverse {
+            (it : _) (rest : List ℕ) → r.old.buf.now ≡ specs.reason_kind it ∷ rest → coding.Gives r result it rest
+        }
+    {
+        Reason::of(r.u8()?).ok_or(DecodeError::InvalidValue)
     }
 }
 
@@ -85,10 +269,31 @@ pub struct Subscribe<'a> {
     pub track: &'a str,
     pub priority: i8,
     pub order: Order,
-    pub start: Start,
-    /// How many milliseconds a group may be late, or `None` without a limit.
-    pub max_delay: Option<u64>,
     pub mode: Mode,
+    pub start: Start,
+    pub end: End,
+    /// How many milliseconds a live group at or above the live threshold may be late, or `None` without a limit.
+    pub max_delay: Option<u64>,
+}
+
+impl Subscribe<'_> {
+    fn write_head(&self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures wrote { coding.Encoded w result (specs.subscribe_head w.old.form self.now) }
+        ensures carries { result ≡ Ok tt → specs.HasSubscribeHead w.old.form self.now }
+    {
+        w.varint(self.id)?;
+        write_target(w, &self.target)?;
+        w.string(self.track)
+    }
+
+    fn write_bounds(&self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures wrote { coding.Encoded w result (specs.subscribe_bounds w.old.form self.now) }
+        ensures carries { result ≡ Ok tt → specs.HasSubscribeBounds w.old.form self.now }
+    {
+        self.start.write(w)?;
+        self.end.write(w)?;
+        w.varint_opt(self.max_delay)
+    }
 }
 
 impl<'a> Message<'a> for Subscribe<'a> {
@@ -100,15 +305,11 @@ impl<'a> Message<'a> for Subscribe<'a> {
     fn kind(&self) -> Option<u64> { None }
 
     fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
-        w.varint(self.id)?;
-        write_target(w, &self.target)?;
-        w.string(self.track)?;
+        self.write_head(w)?;
         write_signed(w, self.priority);
         w.bool(self.order.is_ascending());
-        self.start.write(w)?;
-        w.varint_opt(self.max_delay)?;
-        w.bool(self.mode.is_timing());
-        Ok(())
+        self.mode.write(w);
+        self.write_bounds(w)
     }
 
     fn read(_kind: Option<u64>, r: &mut Decoder<'a>) -> Result<Subscribe<'a>, DecodeError> {
@@ -117,10 +318,11 @@ impl<'a> Message<'a> for Subscribe<'a> {
         let track = r.str()?;
         let priority = read_signed(r)?;
         let order = Order::read(r)?;
-        let start = Start::read(r)?;
-        let max_delay = r.varint_opt()?;
         let mode = Mode::read(r)?;
-        Ok(Subscribe { id, target, track, priority, order, start, max_delay, mode })
+        let start = Start::read(r)?;
+        let end = End::read(r)?;
+        let max_delay = r.varint_opt()?;
+        Ok(Subscribe { id, target, track, priority, order, mode, start, end, max_delay })
     }
 }
 
@@ -158,14 +360,18 @@ impl<'a> Message<'a> for SubscribeUpdate {
     }
 }
 
-/// SUBSCRIBE_OK: what the track is, and where the subscription starts.
+/// SUBSCRIBE_OK: what the track is, where the span begins and stops, and the live edge.
 #[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
 pub struct SubscribeOk<'a> {
     pub info: TrackInfo<'a>,
-    /// The lowest key that it delivers, or `None` if the track has no group yet.
-    pub live_key: Option<u64>,
+    /// Where the subscription starts, or `None` if no existing group satisfies `Start`.
+    pub start: Option<u64>,
+    /// Where a bounded subscription stops, exclusive, or `None` for open-ended or empty snapshot.
+    pub end: Option<u64>,
     /// One more than the last key of a track that ended, or 0 if it had none.
     pub track_end: Option<u64>,
+    /// The key of the track's latest group at the time of the answer, if known.
+    pub largest: Option<u64>,
 }
 
 /// What the publisher answers on a Subscribe Stream.
@@ -174,16 +380,13 @@ pub enum SubscribeAnswer<'a> {
     Ok(SubscribeOk<'a>),
     /// The track ended with this group, which has this end if it said one.
     End { last_key: Option<u64>, end_ts: Option<u64> },
-    /// The groups in this span won't come here, if there are any.
-    Drop { start: u64, end: u64 },
-    /// There never will be a group at this key.
-    Skip { key: u64, prev: Prev },
+    /// No group in `[start, end)` will be delivered on this subscription.
+    Drop { start: u64, end: u64, reason: Reason },
 }
 
 const OK: u64 = 0x0;
 const END: u64 = 0x1;
 const DROP: u64 = 0x2;
-const SKIP: u64 = 0x3;
 
 impl<'a> SubscribeOk<'a> {
     fn write(&self, w: &mut Encoder) -> Result<(), EncodeError>
@@ -191,8 +394,10 @@ impl<'a> SubscribeOk<'a> {
         ensures carries { specs.IsScale self.now.info.scale → result ≡ Ok tt → specs.IsSubscribeOk w.old.form self.now }
     {
         self.info.write(w)?;
-        w.varint_opt(self.live_key)?;
-        w.varint_opt(self.track_end)
+        w.varint_opt(self.start)?;
+        w.varint_opt(self.end)?;
+        w.varint_opt(self.track_end)?;
+        w.varint_opt(self.largest)
     }
 
     fn read(r: &mut Decoder<'a>) -> Result<SubscribeOk<'a>, DecodeError>
@@ -202,9 +407,11 @@ impl<'a> SubscribeOk<'a> {
         }
     {
         let info = TrackInfo::read(r)?;
-        let live_key = r.varint_opt()?;
+        let start = r.varint_opt()?;
+        let end = r.varint_opt()?;
         let track_end = r.varint_opt()?;
-        Ok(SubscribeOk { info, live_key, track_end })
+        let largest = r.varint_opt()?;
+        Ok(SubscribeOk { info, start, end, track_end, largest })
     }
 }
 
@@ -220,7 +427,6 @@ impl<'a> Message<'a> for SubscribeAnswer<'a> {
             SubscribeAnswer::Ok(_) => OK,
             SubscribeAnswer::End { .. } => END,
             SubscribeAnswer::Drop { .. } => DROP,
-            SubscribeAnswer::Skip { .. } => SKIP,
         })
     }
 
@@ -231,10 +437,10 @@ impl<'a> Message<'a> for SubscribeAnswer<'a> {
                 w.varint_opt(*last_key)?;
                 w.varint_opt(*end_ts)
             }
-            SubscribeAnswer::Drop { start, end } => write_span(w, *start, *end),
-            SubscribeAnswer::Skip { key, prev } => {
-                w.varint(*key)?;
-                write_prev(w, *key, *prev)
+            SubscribeAnswer::Drop { start, end, reason } => {
+                write_span(w, *start, *end)?;
+                reason.write(w);
+                Ok(())
             }
         }
     }
@@ -248,11 +454,7 @@ impl<'a> Message<'a> for SubscribeAnswer<'a> {
             }
             Some(DROP) => {
                 let (start, end) = read_span(r)?;
-                Ok(SubscribeAnswer::Drop { start, end })
-            }
-            Some(SKIP) => {
-                let key = r.varint()?;
-                Ok(SubscribeAnswer::Skip { key, prev: read_prev(r, key)? })
+                Ok(SubscribeAnswer::Drop { start, end, reason: Reason::read(r)? })
             }
             _ => Err(DecodeError::InvalidValue),
         }

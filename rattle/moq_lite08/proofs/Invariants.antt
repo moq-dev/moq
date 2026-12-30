@@ -3,11 +3,13 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.moq_lite08.crate.given use
     table-impl-Table-V-into_all-given,
-    reply-impl-Reply-close-given,
     session-impl-Session-D-end-given,
-    serve-impl-Live-cut-given,
+    serve-impl-Sending-release_data-given,
+    serve-impl-Work-cut-given,
     serve-impl-Serve-stopped-given,
-    serve-impl-Live-next-given
+    serve-impl-Serve-preempt-given,
+    serve-impl-Work-next-given,
+    serve-impl-Work-step_past-given
 from Rattle.rangemap.contracts use set-Set-read-Hidden
 from Rattle.std.contracts use
     collections-btree_map-BTreeMap-read-Hidden, collections-btree_set-BTreeSet-read-Hidden,
@@ -20,7 +22,45 @@ abbrev pub table-impl-Table-V-into_all {𝓁} :
     → (g : _) → table-impl-Table-V-into_all-given {𝓁, _} g
 table-impl-Table-V-into_all _ = record { values = λ now. ⊤; values-measure = λ now. length now.values; }
 
-abbrev pub reply-impl-Reply-close {𝓁} :
+abbrev pub session-impl-Session-D-end {𝓁} :
+    ⦃string-read : string-String-read-Hidden {𝓁}⦄
+    ⦃map-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    ⦃set-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    ⦃deque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃arc-read : shared-ArcStr-read-Hidden {𝓁}⦄
+    ⦃rset-read : set-Set-read-Hidden {𝓁}⦄
+    → (g : _) → session-impl-Session-D-end-given {𝓁, _} g
+session-impl-Session-D-end _ = record { loop-id = λ now. ⊤; loop-id-2 = λ now. ⊤; loop-key = λ now. ⊤; left = λ now. ⊤; left-measure = λ now. length now.left; }
+
+abbrev pub serve-impl-Sending-release_data {𝓁} :
+    serve-impl-Sending-release_data-given {𝓁, _}
+serve-impl-Sending-release_data = record { left = λ now. ⊤; left-measure = λ now. length now.left; }
+
+abbrev pub serve-impl-Work-cut {𝓁} :
+    ⦃map-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    ⦃set-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    ⦃deque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃rset-read : set-Set-read-Hidden {𝓁}⦄
+    → (g : _) → serve-impl-Work-cut-given {𝓁, _} g
+serve-impl-Work-cut _ = record { sending = λ now. ⊤; sending-measure = λ now. length now.self.sending; }
+
+abbrev pub serve-impl-Serve-stopped {𝓁} :
+    ⦃map-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    ⦃set-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    ⦃deque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃rset-read : set-Set-read-Hidden {𝓁}⦄
+    → (g : _) → serve-impl-Serve-stopped-given {𝓁, _} g
+serve-impl-Serve-stopped _ = record { sending = λ now. length now.self.old.work.sending ≤ 256; }
+
+abbrev pub serve-impl-Serve-preempt {𝓁} :
+    ⦃map-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    ⦃set-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+    ⦃deque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃rset-read : set-Set-read-Hidden {𝓁}⦄
+    → (g : _) → serve-impl-Serve-preempt-given {𝓁, _} g
+serve-impl-Serve-preempt _ = record { sending = λ now. length now.self.old.work.sending ≤ 256; }
+
+abbrev pub serve-impl-Work-next {𝓁} :
     ⦃string-read : string-String-read-Hidden {𝓁}⦄
     ⦃map-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
     ⦃set-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
@@ -28,35 +68,16 @@ abbrev pub reply-impl-Reply-close {𝓁} :
     ⦃arc-read : shared-ArcStr-read-Hidden {𝓁}⦄
     ⦃rset-read : set-Set-read-Hidden {𝓁}⦄
     ⦃owed-read : Owed-read-Hidden {𝓁}⦄
-    → (g : _) → reply-impl-Reply-close-given {𝓁, _} g
-reply-impl-Reply-close _ = record { held = λ now. ⊤; held-measure = λ now. length now.held; }
+    → (g : _) → serve-impl-Work-next-given {𝓁, _} g
+serve-impl-Work-next _ = record { sending = λ now. length now.self.old.sending ≤ 256; }
 
-abbrev pub session-impl-Session-D-end {𝓁} :
+abbrev pub serve-impl-Work-step_past {𝓁} :
     ⦃string-read : string-String-read-Hidden {𝓁}⦄
     ⦃map-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
     ⦃set-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
     ⦃deque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
     ⦃arc-read : shared-ArcStr-read-Hidden {𝓁}⦄
-    → (g : _) → session-impl-Session-D-end-given {𝓁, _} g
-session-impl-Session-D-end _ = record { loop-sub = λ now. ⊤; loop-key = λ now. ⊤; left = λ now. ⊤; left-measure = λ now. length now.left; }
-
-abbrev pub serve-impl-Live-cut {𝓁} :
-    ⦃set-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
-    ⦃deque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
-    → (g : _) → serve-impl-Live-cut-given {𝓁, _} g
-serve-impl-Live-cut _ = record { sending = λ now. ⊤; sending-measure = λ now. length now.self.sending; }
-
-abbrev pub serve-impl-Serve-stopped {𝓁} :
-    ⦃set-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
-    ⦃deque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
-    → (g : _) → serve-impl-Serve-stopped-given {𝓁, _} g
-serve-impl-Serve-stopped _ = record { sending = λ now. length now.self.old.live.sending ≤ 256; }
-
-abbrev pub serve-impl-Live-next {𝓁} :
-    ⦃string-read : string-String-read-Hidden {𝓁}⦄
-    ⦃map-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
-    ⦃set-read : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
-    ⦃deque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
-    ⦃arc-read : shared-ArcStr-read-Hidden {𝓁}⦄
-    → (g : _) → serve-impl-Live-next-given {𝓁, _} g
-serve-impl-Live-next _ = record { sending = λ now. length now.self.old.sending ≤ 256; }
+    ⦃rset-read : set-Set-read-Hidden {𝓁}⦄
+    ⦃owed-read : Owed-read-Hidden {𝓁}⦄
+    → (g : _) → serve-impl-Work-step_past-given {𝓁, _} g
+serve-impl-Work-step_past _ = record { intact = λ now. length now.self.old.sending ≤ 256; }

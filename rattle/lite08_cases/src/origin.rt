@@ -61,7 +61,8 @@ fn held(piece: &Piece, timing: bool, slab: &mut StreamSlab) -> Held {
 pub(crate) fn finish(state: State) -> Finish {
     match state {
         State::Complete { end_ts } => Finish::Whole { end_ts },
-        State::Incomplete(_) => Finish::Cut,
+        State::Incomplete(group_cache::group::Cut::Declared) => Finish::Closed,
+        State::Incomplete(group_cache::group::Cut::Truncated) => Finish::Cut,
     }
 }
 
@@ -85,6 +86,13 @@ impl Origin {
 
     pub(crate) fn skip(&mut self, key: u64) {
         self.skipped.insert(key);
+        let is_complete = match self.groups.get(&key) {
+            Some(made) => matches!(made.end, Some(State::Complete { .. })),
+            None => false,
+        };
+        if !is_complete {
+            self.groups.remove(&key);
+        }
     }
 
     /// The key that was used before this one.
@@ -129,7 +137,7 @@ impl Origin {
         }
     }
 
-    /// Answers a fetch, all at once.
+    /// Answers a pull from this origin.
     pub(crate) fn fetch(
         &self,
         fetch: u64,
@@ -153,7 +161,6 @@ impl Origin {
         let end = end.max(start);
         answers.push_back((fetch, Answer::Resolved { start: Some(start), end: Some(end), largest: Some(latest) }));
         if !is_probe {
-            // Each group with the hole below it, in the order that they were asked for.
             let mut keys = Vec::new();
             for key in self.groups.keys() {
                 if start <= *key && *key < end {
@@ -165,7 +172,6 @@ impl Origin {
                 self.hole(fetch, keys.first().copied().map(|key| key.saturating_add(1)).unwrap_or(start), end, answers);
             }
             for key in keys.iter() {
-                // One that was skipped has a key, so the next group says nothing of that.
                 let below = match self.groups.range(..*key).next_back() {
                     Some((before, _)) => before.saturating_add(1).max(start),
                     None => start,
@@ -173,7 +179,11 @@ impl Origin {
                 if span.order == Order::Ascending {
                     self.hole(fetch, below, *key, answers);
                 }
-                self.group(fetch, *key, timing, slab, answers);
+                let first_frame = match span.from {
+                    Start::Position { key: pos_key, frame } if pos_key == *key => frame,
+                    _ => 0,
+                };
+                self.group(fetch, *key, first_frame, timing, slab, answers);
                 if span.order == Order::Descending {
                     self.hole(fetch, below, *key, answers);
                 }
@@ -195,16 +205,29 @@ impl Origin {
         &self,
         fetch: u64,
         key: u64,
+        first_frame: u64,
         timing: bool,
         slab: &mut StreamSlab,
         answers: &mut VecDeque<(u64, Answer)>,
     ) {
         let Some(made) = self.groups.get(&key) else { return };
+        let state = made.end.unwrap_or(State::Incomplete(group_cache::group::Cut::Truncated));
+        if first_frame > 0 {
+            answers.push_back((fetch, Answer::GroupOpen { key, prev: self.prev(key), frame_start: first_frame }));
+            let mut at: u64 = 0;
+            for piece in made.pieces.iter() {
+                if at >= first_frame {
+                    answers.push_back((fetch, Answer::GroupFrame { key, frame: held(piece, timing, slab) }));
+                }
+                at = at.saturating_add(1);
+            }
+            answers.push_back((fetch, Answer::GroupEnd { key, state }));
+            return;
+        }
         let mut frames = Vec::new();
         for piece in made.pieces.iter() {
             frames.push(held(piece, timing, slab));
         }
-        let state = made.end.unwrap_or(State::Incomplete(group_cache::group::Cut::Truncated));
         answers.push_back((fetch, match Group::new(key, self.prev(key), 0, state, frames, slab) {
             Some(group) => Answer::Group(group),
             None => Answer::Drop { from: key, to: key.saturating_add(1), permanent: false },

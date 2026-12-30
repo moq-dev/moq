@@ -7,8 +7,6 @@ pub mod Info
 pub from Info use *
 pub mod Subscribe
 pub from Subscribe use *
-pub mod Fetch
-pub from Fetch use *
 pub mod Tracks
 pub from Tracks use *
 pub mod Lists

@@ -1,7 +1,8 @@
-//! What all sessions of a node share: its routes, and one track with its bridge, its cache, its fetches, its timing and its
-//! datagrams.
+//! What all sessions of a node share: its routes, and one track with its bridge, its cache, its coalesced pulls, its timing
+//! and its datagrams.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
 use fetch_coalesce::coalesce::{Action as Told, Coalescer};
 use fetch_coalesce::handler::{Answer, FetchHandler, release_answer};
@@ -13,21 +14,20 @@ use kixel_route::{Broadcast, Msg};
 use live_datagrams::LiveDatagrams;
 use live_track::frame::Frame;
 use live_track::id::Id;
-use live_track::ring::{Cause, End, TrackEnd};
+use live_track::ring::{Cause, End as RingEnd, TrackEnd};
 use live_track::timing::Timing;
 use moq_coding::StreamError;
-use moq_lite08::{Cast, Engine, Facts, Half, Listing, Reply, Serve, Wanted};
+use moq_lite08::{Cast, Engine, Facts, Half, Listing, Serve, Wanted};
 use moq_lite08_wire::auth::Auth;
 use moq_lite08_wire::control::Probe;
 use moq_lite08_wire::datagram::{Datagram, Datagrams, DatagramsUpdate, limit};
-use moq_lite08_wire::fetch::Fetch;
 use moq_lite08_wire::info::DatagramsInfo;
 use moq_lite08_wire::setup::Setup;
-use moq_lite08_wire::subscribe::{Start, Subscribe, SubscribeUpdate};
+use moq_lite08_wire::subscribe::{End, Start, Subscribe, SubscribeUpdate};
 use moq_lite08_wire::tracks::TracksAnswer;
-use route_node::{Access, BroadcastRef, PeerId, Permit, RelayPath, RouteId, RouteNode, TrackRef};
+use route_node::{Access, Answer as Way, BroadcastRef, PeerId, Permit, RelayPath, RouteId, RouteNode, TrackRef};
 use slab_store::store::StreamSlab;
-use track_bridge::{Ask, Attached, Desk, Dropped, Drops, Finish, Took, TrackBridge, Which};
+use track_bridge::{Ask, Attached, Desk, Dropped, Drops, Finish, Status, Took, TrackBridge, Which};
 use track_reader::past::Past;
 use track_reader::{TrackReader, Waiting};
 use waiters::Owed;
@@ -44,20 +44,14 @@ pub(crate) const TRACK: &str = "video";
 /// A stream of one session.
 pub(crate) type At = (u64, u64);
 
-/// A subscription of a peer. Without a line, it wants the track's timing.
+/// A unified subscription of a peer (live, bounded, historical, timing, or `Mode::Info`).
 pub(crate) struct Server {
     pub(crate) at: At,
+    pub(crate) waiter: u64,
     pub(crate) serve: Serve,
     pub(crate) which: Option<Which>,
     pub(crate) ask: Ask,
-    pub(crate) said: Option<RelayPath>,
-}
-
-/// A fetch of a peer.
-pub(crate) struct Reader {
-    pub(crate) at: At,
-    pub(crate) waiter: u64,
-    pub(crate) reply: Reply,
+    pub(crate) requested_max_delay: Option<Duration>,
     pub(crate) said: Option<RelayPath>,
 }
 
@@ -93,18 +87,20 @@ impl FetchHandler for Upstream {
         self.told.push_back(Told::Cancel { fetch });
     }
 
-    fn pause(&mut self, _fetch: u64, _pause: Pause) {}
+    fn pause(&mut self, fetch: u64, pause: Pause) {
+        self.told.push_back(Told::Pause { fetch, pause });
+    }
 
     fn next(&mut self, _slab: &mut StreamSlab) -> Option<(u64, Answer)> {
         self.answers.pop_front()
     }
 }
 
-pub(crate) struct Readers {
-    pub(crate) all: Vec<Reader>,
+pub(crate) struct Servers {
+    pub(crate) all: Vec<Server>,
 }
 
-impl Waiting for Readers {
+impl Waiting for Servers {
     fn reader(&mut self, _waiter: u64) -> Option<&mut TrackReader> {
         None
     }
@@ -112,21 +108,21 @@ impl Waiting for Readers {
     fn fetch(&mut self, waiter: u64) -> Option<&mut Past> {
         for at in 0..self.all.len() {
             if self.all.get(at)?.waiter == waiter {
-                return Some(self.all.get_mut(at)?.reply.past());
+                return self.all.get_mut(at)?.serve.past();
             }
         }
         None
     }
 }
 
-/// The past of the track, or of its timing, which are two things.
+/// All subscriptions and coalesced upstream pulls for payload (`number = 0`) or timing (`number = 1`).
 pub(crate) struct Shop {
     /// Its number in the cache.
     pub(crate) number: u32,
     pub(crate) coalescer: Coalescer,
     pub(crate) upstream: Upstream,
-    pub(crate) readers: Readers,
-    /// The streams of its fetches.
+    pub(crate) servers: Servers,
+    /// The streams of its coalesced upstream pulls.
     pub(crate) fetches: BTreeMap<u64, At>,
 }
 
@@ -136,7 +132,7 @@ impl Shop {
             number,
             coalescer: Coalescer::new(),
             upstream: Upstream { told: VecDeque::new(), answers: VecDeque::new() },
-            readers: Readers { all: Vec::new() },
+            servers: Servers { all: Vec::new() },
             fetches: BTreeMap::new(),
         }
     }
@@ -179,8 +175,9 @@ pub(crate) struct Hub {
     /// Upstream refused them or gave them up, which whoever listens has to know.
     pub(crate) is_deaf: bool,
     pub(crate) facts: Option<Facts>,
+    pub(crate) ended: Option<TrackEnd>,
     pub(crate) track_end: Option<u64>,
-    pub(crate) servers: Vec<Server>,
+    pub(crate) largest: Option<Option<u64>>,
     pub(crate) listeners: Vec<Listener>,
     pub(crate) lists: Vec<Lister>,
     /// What peers changed of their subscriptions, for the streams of those.
@@ -266,16 +263,21 @@ impl Hub {
         self.refused.push((self.at.link, half, error));
     }
 
-    /// Whether a fetch of this peer would come back to it, or to another session of the same node.
+    /// Whether a pull of this peer would come back to it, or to another session of the same node.
     fn is_circular(&mut self) -> bool {
         let id = self.name.id();
         self.routes.answer(id, None) != self.routes.answer(id, Some(self.at.peer))
     }
 
-    fn know(&mut self, facts: &Facts, track_end: Option<u64>) {
+    fn know(&mut self, facts: &Facts, track_end: Option<u64>, largest: Option<u64>, is_live: bool) {
         self.facts = Some(facts.clone());
         if track_end.is_some() {
             self.track_end = track_end;
+        }
+        if largest.is_some() {
+            self.largest = Some(largest);
+        } else if self.largest.is_none() && (is_live || track_end == Some(0)) {
+            self.largest = Some(None);
         }
     }
 
@@ -286,10 +288,88 @@ impl Hub {
             release_answer(answer, slab);
         }
     }
+
+    /// Decides whether an incoming `SUBSCRIBE` attaches to a live `Line`/`Timing` source immediately.
+    fn wants_live_source(&mut self, ask: &Subscribe<'_>) -> bool {
+        if ask.mode.is_info() {
+            return false;
+        }
+        if ask.end == End::None {
+            return true;
+        }
+        let is_local = matches!(self.routes.answer(self.name.id(), None), Way::Local(_));
+        let line = if ask.mode.is_timing() {
+            None
+        } else {
+            self.bridge.line(Which::Primary).filter(|l| l.status() == Status::Fine && l.live_key().is_some())
+        };
+        let (has_active, live_edge, is_edge_open) = if ask.mode.is_timing() {
+            let active = is_local || self.pace.as_ref().is_some_and(|p| !p.is_failed && p.live_key.is_some());
+            let edge = if is_local {
+                self.origin.latest()
+            } else {
+                self.pace.as_ref().and_then(|p| p.live_key).flatten()
+            };
+            let open = edge.is_some_and(|k| {
+                is_local && self.origin.groups.get(&k).is_some_and(|m| m.end.is_none())
+            });
+            (active, edge, open)
+        } else {
+            let active = is_local || line.is_some();
+            let edge = if is_local {
+                self.origin.latest()
+            } else {
+                line.and_then(|l| l.live_key()).flatten()
+            };
+            let open = edge.is_some_and(|k| {
+                if is_local {
+                    self.origin.groups.get(&k).is_some_and(|m| m.end.is_none())
+                } else {
+                    line.and_then(|l| l.track()).is_some_and(|t| t.end_of(k).is_none())
+                }
+            });
+            (active, edge, open)
+        };
+        match ask.end {
+            End::None => true,
+            End::Time(_) => self.track_end.is_none(),
+            End::Latest | End::BeforeLatest => has_active && self.track_end.is_none(),
+            End::Key(_) | End::BeforeKey(_) => {
+                if self.track_end.is_some() || !has_active {
+                    return false;
+                }
+                let Some(stop) = ask.end.exclusive_bound() else { return false };
+                let start_floor = match ask.start {
+                    Start::Key(k) | Start::Position { group: k, .. } | Start::Time(k) => k,
+                    _ => 0,
+                };
+                let has_open_in_range = if is_local {
+                    let mut found = false;
+                    for (k, made) in self.origin.groups.iter() {
+                        let k = *k;
+                        if k >= start_floor && k < stop && made.end.is_none() {
+                            found = true;
+                            break;
+                        }
+                    }
+                    found
+                } else if ask.mode.is_timing() {
+                    false
+                } else {
+                    line.is_some_and(|l| !l.open_intact(start_floor, stop).is_empty())
+                };
+                has_open_in_range
+                    || match live_edge {
+                        None => true,
+                        Some(edge) => stop > edge.saturating_add(1) || (stop > edge && is_edge_open),
+                    }
+            }
+        }
+    }
 }
 
-fn millis(count: Option<u64>) -> Option<std::time::Duration> {
-    count.map(std::time::Duration::from_millis)
+pub(crate) fn millis(count: Option<u64>) -> Option<Duration> {
+    count.map(Duration::from_millis)
 }
 
 impl Engine for Hub {
@@ -306,15 +386,46 @@ impl Engine for Hub {
             self.routes.end_permit(permit);
             return self.refuse(half, StreamError::NotFound);
         }
+        let has_live = self.wants_live_source(&ask);
+        if !has_live && self.is_circular() {
+            self.routes.end_permit(permit);
+            return self.refuse(half, StreamError::Unroutable);
+        }
         let at = (self.at.link, half.stream());
-        let start = match ask.start {
-            Start::Latest => None,
-            Start::Position { group, frame } => Some((group, frame)),
-        };
-        let mut wants = Ask { priority: ask.priority, max_delay: millis(ask.max_delay) };
-        let which = if ask.mode.is_timing() {
+        let requested_max_delay = millis(ask.max_delay);
+        let bridge_delay = if ask.end.is_snapshot() || !matches!(ask.start, Start::Latest | Start::Position { .. }) {
             None
         } else {
+            requested_max_delay
+        };
+        let mut wants = Ask { priority: ask.priority, max_delay: bridge_delay };
+        let which = if !has_live || ask.mode.is_timing() {
+            None
+        } else {
+            let start = match ask.start {
+                Start::Position { group, frame } => Some((group, frame)),
+                _ => {
+                    let is_local = matches!(self.routes.answer(self.name.id(), None), Way::Local(_));
+                    if is_local {
+                        let start_floor = match ask.start {
+                            Start::Key(k) | Start::Time(k) => k,
+                            _ => 0,
+                        };
+                        let stop = ask.end.exclusive_bound().unwrap_or(u64::MAX);
+                        let mut earliest_open = None;
+                        for (k, made) in self.origin.groups.iter() {
+                            let k = *k;
+                            if k >= start_floor && k < stop && made.end.is_none() {
+                                earliest_open = Some(k);
+                                break;
+                            }
+                        }
+                        earliest_open.map(|k| (k, 0))
+                    } else {
+                        None
+                    }
+                }
+            };
             let peer = Some(self.at.peer);
             match bridge!(self, attach(peer, wants, start, &mut self.routes, None)) {
                 Attached::To(which) => Some(which),
@@ -325,52 +436,40 @@ impl Engine for Hub {
             }
         };
         wants.priority = ask.priority;
-        let serve = Serve::new(half, &ask, permit, self.at.base, self.at.says_paths);
-        self.servers.push(Server { at, serve, which, ask: wants, said: None });
+        let waiter = self.waiters;
+        self.waiters = waiter.wrapping_add(1);
+        let serve = Serve::new(half, &ask, permit, self.at.base, self.at.says_paths, waiter, has_live);
+        self.shop(ask.mode.is_timing()).servers.all.push(Server {
+            at,
+            waiter,
+            serve,
+            which,
+            ask: wants,
+            requested_max_delay,
+            said: None,
+        });
     }
 
     fn subscribe_update(&mut self, stream: u64, update: SubscribeUpdate) {
         let at = (self.at.link, stream);
-        for server in self.servers.iter_mut() {
-            if server.at == at {
-                let ask = Ask { priority: update.priority, max_delay: millis(update.max_delay) };
-                if let Some(which) = server.which {
-                    self.bridge.update(which, server.ask, ask);
+        let new_delay = millis(update.max_delay);
+        for timing in [false, true] {
+            let Hub { bridge, content, times, .. } = self;
+            let shop = if timing { times } else { content };
+            for server in shop.servers.all.iter_mut() {
+                if server.at == at {
+                    server.requested_max_delay = new_delay;
+                    let eff_delay = if server.serve.is_draining_history() { None } else { new_delay };
+                    let ask = Ask { priority: update.priority, max_delay: eff_delay };
+                    if let Some(which) = server.which {
+                        bridge.update(which, server.ask, ask);
+                    }
+                    server.ask = ask;
                 }
-                server.ask = ask;
             }
         }
         self.wanted = self.wanted.max(update.refresh);
         self.updates.push((at, update));
-    }
-
-    fn fetch(&mut self, half: Half, broadcast: Wanted, ask: Fetch<'_>) {
-        if ask.track != TRACK {
-            return self.refuse(half, StreamError::NotFound);
-        }
-        if self.is_circular() {
-            return self.refuse(half, StreamError::Unroutable);
-        }
-        let permit = match self.admit(&broadcast, Access::Subscribe) {
-            Ok(permit) => permit,
-            Err(error) => return self.refuse(half, error),
-        };
-        let at = (self.at.link, half.stream());
-        let waiter = self.waiters;
-        self.waiters = waiter.wrapping_add(1);
-        let reply = Reply::new(half, &ask, permit, waiter, self.at.says_paths);
-        self.shop(ask.mode.is_timing()).readers.all.push(Reader { at, waiter, reply, said: None });
-    }
-
-    fn fetch_update(&mut self, stream: u64, priority: i8) {
-        let at = (self.at.link, stream);
-        for shop in [&mut self.content, &mut self.times] {
-            for reader in shop.readers.all.iter_mut() {
-                if reader.at == at {
-                    reader.reply.update(priority, &mut shop.coalescer);
-                }
-            }
-        }
     }
 
     fn datagrams(&mut self, half: Half, broadcast: Wanted, ask: Datagrams<'_>) {
@@ -409,8 +508,17 @@ impl Engine for Hub {
         self.stopped.push((self.at.link, stream));
     }
 
-    fn opened(&mut self, source: u64, facts: Facts, live_key: Option<u64>, track_end: Option<u64>) {
-        self.know(&facts, track_end);
+    fn opened(
+        &mut self,
+        source: u64,
+        facts: Facts,
+        start: Option<u64>,
+        _end: Option<u64>,
+        track_end: Option<u64>,
+        largest: Option<u64>,
+    ) {
+        self.know(&facts, track_end, largest, true);
+        let live_key = start.or(largest);
         if source == TIMING {
             if let Some(pace) = &mut self.pace {
                 pace.live_key = Some(live_key);
@@ -451,21 +559,12 @@ impl Engine for Hub {
             return bridge!(self, end(source, key, finish));
         }
         let end = match finish {
-            Finish::Whole { end_ts } => End::Complete { end_ts },
-            Finish::Closed => End::Incomplete(Cause::Closed),
-            Finish::Cut => End::Incomplete(Cause::Truncated),
+            Finish::Whole { end_ts } => RingEnd::Complete { end_ts },
+            Finish::Closed => RingEnd::Incomplete(Cause::Closed),
+            Finish::Cut => RingEnd::Incomplete(Cause::Truncated),
         };
         if let Some(pace) = &mut self.pace {
             let _ = pace.track.end(key, end, &mut self.woken).is_ok();
-        }
-    }
-
-    fn skip(&mut self, source: u64, id: Id) {
-        if source != TIMING {
-            return bridge!(self, skip(source, id));
-        }
-        if let Some(pace) = &mut self.pace {
-            let _ = pace.track.skip(id, self.now, &mut self.woken).is_ok();
         }
     }
 
@@ -474,11 +573,28 @@ impl Engine for Hub {
             return bridge!(self, drop_groups(source, dropped));
         }
         if let Some(pace) = &mut self.pace {
+            if dropped.permanent && dropped.start < dropped.end {
+                let mut cursor = dropped.start;
+                for _ in 0..64 {
+                    if cursor >= dropped.end {
+                        break;
+                    }
+                    if let Some(id) = Id::new(cursor, live_track::id::Prev::Unknown) {
+                        let _ = pace.track.skip(id, self.now, &mut self.woken).is_ok();
+                    }
+                    let Some(next) = cursor.checked_add(1) else { break };
+                    cursor = next;
+                }
+            }
             pace.drops.push(dropped);
         }
     }
 
-    fn finish(&mut self, source: u64, end: TrackEnd) {
+    fn finish(&mut self, source: u64, end: Option<TrackEnd>) {
+        let Some(end) = end else {
+            return self.closed(source);
+        };
+        self.ended = Some(end);
         self.track_end = Some(match end.last_key {
             Some(key) => key.saturating_add(1),
             None => 0,
@@ -503,7 +619,6 @@ impl Engine for Hub {
     }
 
     fn failed(&mut self, source: u64, error: StreamError) {
-        // The route table alone tells one that has no way from the others.
         if error == StreamError::Unroutable {
             self.routes.refused(self.at.peer, self.name.id());
         }
@@ -550,13 +665,20 @@ impl Engine for Hub {
         }
         match (&mut self.air, error) {
             (Some(air), None) => air.track.finish(&mut self.woken),
-            // Whoever wants them asks again, which finds another way if there is one.
             _ => self.is_deaf = true,
         }
     }
 
-    fn learned(&mut self, _fetch: u64, facts: Facts, track_end: Option<u64>) {
-        self.know(&facts, track_end);
+    fn learned(&mut self, _fetch: u64, facts: Facts, track_end: Option<u64>, largest: Option<u64>) {
+        self.know(&facts, track_end, largest, false);
+    }
+
+    fn learned_end(&mut self, _fetch: u64, end: TrackEnd) {
+        self.ended = Some(end);
+        self.track_end = Some(match end.last_key {
+            Some(key) => key.saturating_add(1),
+            None => 0,
+        });
     }
 
     fn answer(&mut self, fetch: u64, answer: Answer) {
@@ -564,6 +686,32 @@ impl Engine for Hub {
         let shop = self.shop(fetch % 2 == 1);
         let at = if is_over { shop.fetches.remove(&(fetch / 2)) } else { None };
         shop.upstream.answers.push_back((fetch / 2, answer));
+        if let Some(at) = at {
+            self.paths.remove(&at);
+        }
+    }
+
+    fn pull_closed(&mut self, fetch: u64) {
+        let shop = self.shop(fetch % 2 == 1);
+        let at = shop.fetches.remove(&(fetch / 2));
+        shop.coalescer.disconnected(fetch / 2);
+        if let Some(at) = at {
+            self.paths.remove(&at);
+        }
+    }
+
+    fn pull_failed(&mut self, fetch: u64, error: StreamError) {
+        if error == StreamError::Unroutable {
+            self.routes.refused(self.at.peer, self.name.id());
+        }
+        let has_alt = matches!(self.routes.answer(self.name.id(), None), Way::Upstream(_, _) | Way::Local(_));
+        let shop = self.shop(fetch % 2 == 1);
+        let at = shop.fetches.remove(&(fetch / 2));
+        if error == StreamError::GoingAway || (error == StreamError::Unroutable && has_alt) {
+            shop.coalescer.disconnected(fetch / 2);
+        } else {
+            shop.upstream.answers.push_back((fetch / 2, Answer::Failed));
+        }
         if let Some(at) = at {
             self.paths.remove(&at);
         }

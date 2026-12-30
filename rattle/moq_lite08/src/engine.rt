@@ -6,10 +6,9 @@ use live_track::frame::Frame;
 use live_track::id::Id;
 use live_track::ring::TrackEnd;
 use moq_coding::StreamError;
-use moq_lite08_wire::control::Probe;
 use moq_lite08_wire::auth::Auth;
+use moq_lite08_wire::control::Probe;
 use moq_lite08_wire::datagram::{Datagram, Datagrams, DatagramsUpdate};
-use moq_lite08_wire::fetch::Fetch;
 use moq_lite08_wire::info::DatagramsInfo;
 use moq_lite08_wire::setup::Setup;
 use moq_lite08_wire::subscribe::{Subscribe, SubscribeUpdate};
@@ -22,7 +21,7 @@ use crate::claims::Wanted;
 use crate::facts::Facts;
 use crate::transport::Half;
 
-/// The rest of the node, which numbers each source, fetch and listing itself. What a peer asks for goes by the number of its
+/// The rest of the node, which numbers each source, pull, and listing itself. What a peer asks for goes by the number of its
 /// stream.
 ///
 /// A call only takes note: it can't call the session, which is in the middle of something.
@@ -31,15 +30,10 @@ pub trait Engine {
 
     // ---- What the peer asks for. The engine ends each `half`, which the answer goes on.
 
-    /// To be answered with a [`Serve`](crate::Serve).
+    /// To be answered with a [`Serve`](crate::Serve). Covers live, cached, historical, and `Mode::Info` subscriptions.
     fn subscribe(&mut self, half: Half, broadcast: Wanted, ask: Subscribe<'_>);
 
     fn subscribe_update(&mut self, stream: u64, update: SubscribeUpdate);
-
-    /// To be answered with a [`Reply`](crate::Reply).
-    fn fetch(&mut self, half: Half, broadcast: Wanted, ask: Fetch<'_>);
-
-    fn fetch_update(&mut self, stream: u64, priority: i8);
 
     /// To be answered with a [`Cast`](crate::Cast).
     fn datagrams(&mut self, half: Half, broadcast: Wanted, ask: Datagrams<'_>);
@@ -52,10 +46,18 @@ pub trait Engine {
     /// The peer has no use any more for what goes to it on this stream, whether that is an answer or a group.
     fn stopped(&mut self, stream: u64);
 
-    // ---- What comes of a subscription. Each does what the call of `TrackBridge` with the same name does.
+    // ---- What comes of a direct subscription (`Session::subscribe`).
 
-    /// `track_end` is one more than the last group's key, or 0, if the track ended.
-    fn opened(&mut self, source: u64, facts: Facts, live_key: Option<u64>, track_end: Option<u64>);
+    /// `SUBSCRIBE_OK`: resolved span bounds, track end, and live edge.
+    fn opened(
+        &mut self,
+        source: u64,
+        facts: Facts,
+        start: Option<u64>,
+        end: Option<u64>,
+        track_end: Option<u64>,
+        largest: Option<u64>,
+    );
 
     fn open(&mut self, source: u64, id: Id, first: u64) -> Took;
 
@@ -66,11 +68,12 @@ pub trait Engine {
 
     fn end(&mut self, source: u64, key: u64, finish: Finish);
 
-    fn skip(&mut self, source: u64, id: Id);
-
+    /// `SUBSCRIBE_DROP` (`Permanent` or `Retryable`).
     fn drop_groups(&mut self, source: u64, dropped: Dropped);
 
-    fn finish(&mut self, source: u64, end: TrackEnd);
+    /// Subscription completed cleanly: `Some(end)` when `SUBSCRIBE_END` arrived (track ended), or `None` when a bounded or
+    /// `Mode::Info` subscription finished with bare `FIN` while the track may still be live.
+    fn finish(&mut self, source: u64, end: Option<TrackEnd>);
 
     /// The session is gone. The source may go on over another.
     fn closed(&mut self, source: u64);
@@ -87,13 +90,23 @@ pub trait Engine {
     /// No more come. Without an error, the track ended.
     fn datagrams_over(&mut self, source: u64, error: Option<StreamError>);
 
-    // ---- What comes of a fetch
+    // ---- What comes of a coalesced upstream pull (`Session::pull`)
 
-    /// What the track says of itself, for whoever has only fetched it.
-    fn learned(&mut self, fetch: u64, facts: Facts, track_end: Option<u64>);
+    /// What the track says of itself, for whoever has only pulled it.
+    fn learned(&mut self, fetch: u64, facts: Facts, track_end: Option<u64>, largest: Option<u64>);
+
+    /// The track ended while pulling (`SUBSCRIBE_END`).
+    fn learned_end(&mut self, fetch: u64, end: TrackEnd);
 
     /// What `FetchHandler::next` gives next. An `Answer::End` or `Answer::Failed` is the last one.
     fn answer(&mut self, fetch: u64, answer: Answer);
+
+    /// The upstream session for this pull closed mid-flight, so in-flight groups can resume on another route via
+    /// `Coalescer::disconnected` (`Position(key, k)`).
+    fn pull_closed(&mut self, fetch: u64);
+
+    /// The upstream peer reset or refused this pull on an open session.
+    fn pull_failed(&mut self, fetch: u64, error: StreamError);
 
     // ---- What comes of a listing
 

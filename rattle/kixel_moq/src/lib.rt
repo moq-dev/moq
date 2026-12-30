@@ -56,7 +56,7 @@ impl Dialect for Mesh {
 
     fn path_kind(&self, kind: u64) -> Option<u64> {
         match kind {
-            stream::SUBSCRIBE | stream::FETCH => Some(path::RELAYS),
+            stream::SUBSCRIBE => Some(path::RELAYS),
             stream::DATAGRAMS => Some(path::DATAGRAM_RELAYS),
             _ => None,
         }

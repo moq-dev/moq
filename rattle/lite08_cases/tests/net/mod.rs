@@ -6,7 +6,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use lite08_cases::{Cut, Did, Do, Finish, In, Msg, Node, Note, Op, Out, Piece, Prev, Reply, Side, State, Tap, Track, Verdict};
+use lite08_cases::{
+	Cut, Did, Do, End, Finish, In, Mode, Msg, Node, Note, Op, Order, Out, Piece, Prev, Reply, Side, Start, State, Tap,
+	Track, Verdict,
+};
 
 /// How long the frames of [`Net::frames`] are, which is longer than any message here.
 const LEN: usize = 40;
@@ -15,6 +18,8 @@ pub const CANCELLED: u32 = 0x1;
 pub const PROTOCOL_VIOLATION: u32 = 0x3;
 pub const NOT_SUPPORTED: u32 = 0x30;
 pub const UNROUTABLE: u32 = 0x36;
+pub const TOO_FAR_BEHIND: u32 = 0x5;
+pub const SKIP: u32 = 0x3a;
 pub const UNAUTHORIZED: u32 = 0x3b;
 
 /// What the publisher made: each group's frames, and its end.
@@ -53,6 +58,8 @@ pub struct Link {
 	pub is_alive: bool,
 	/// Nothing arrives at this end for now.
 	pub is_held: [bool; 2],
+	/// Streams whose items are held at this end (for selective congestion / delayed-accept schedules).
+	pub held_streams: [std::collections::BTreeSet<u64>; 2],
 	/// With what code each end closed the session.
 	pub closed: [Option<u32>; 2],
 	/// The second end may have nothing for now.
@@ -75,7 +82,15 @@ pub struct Net {
 
 impl Net {
 	pub fn new() -> Net {
-		Net { ends: Vec::new(), links: Vec::new(), truth: Truth::new(), chunk: usize::MAX, are_routes_held: false, bytes: Vec::new(), log: Vec::new() }
+		Net {
+			ends: Vec::new(),
+			links: Vec::new(),
+			truth: Truth::new(),
+			chunk: usize::MAX,
+			are_routes_held: false,
+			bytes: Vec::new(),
+			log: Vec::new(),
+		}
 	}
 
 	/// A relay of this name. A tap that has a part in a mesh has one too.
@@ -132,6 +147,7 @@ impl Net {
 			pipes: Default::default(),
 			is_alive: true,
 			is_held: [false; 2],
+			held_streams: Default::default(),
 			closed: [None; 2],
 			is_revoked: false,
 		});
@@ -223,6 +239,12 @@ impl Net {
 		self.op(0, Op::End { key, state: DONE });
 	}
 
+	pub fn finish_group_at(&mut self, key: u64, end_ts: u64) {
+		let state = State::Complete { end_ts: Some(end_ts) };
+		self.truth.get_mut(&key).unwrap().1 = Some(state);
+		self.op(0, Op::End { key, state });
+	}
+
 	pub fn whole(&mut self, key: u64, frames: u64) {
 		self.group(key);
 		self.frames(key, frames);
@@ -254,7 +276,6 @@ impl Net {
 			for out in outs {
 				let link = &mut self.links[at];
 				if side == 0 && link.is_revoked {
-					// Its grant and what is announced to it still go out.
 					let is_content = match &out {
 						Out::Write { bytes, .. } => bytes.len() >= LEN,
 						Out::Datagram(_) => true,
@@ -274,7 +295,6 @@ impl Net {
 					}
 					Out::End { stream, code: None } => put(Some(stream), Item::Fin),
 					Out::End { stream, code: Some(code) } => {
-						// What wasn't delivered is lost.
 						let queue = to.entry(Some(stream ^ 1)).or_default();
 						queue.retain(|it| matches!(it, Item::Open(_)));
 						queue.push_back(Item::Reset(code));
@@ -303,6 +323,17 @@ impl Net {
 		is_any
 	}
 
+	/// Lists queued unidirectional streams currently waiting in `link`'s pipe to `side`.
+	pub fn pending_uni_streams(&self, at: usize, side: usize) -> Vec<u64> {
+		let mut streams = Vec::new();
+		for (stream, queue) in &self.links[at].pipes[side].queues {
+			if let (Some(stream), Some(Item::Open(false))) = (*stream, queue.front()) {
+				streams.push(stream);
+			}
+		}
+		streams
+	}
+
 	/// Which streams have something for someone.
 	pub fn ready(&self) -> Vec<(usize, usize, Option<u64>)> {
 		let mut ready = Vec::new();
@@ -312,6 +343,11 @@ impl Net {
 					continue;
 				}
 				for (stream, queue) in &link.pipes[side].queues {
+					if let Some(id) = stream {
+						if link.held_streams[side].contains(id) {
+							continue;
+						}
+					}
 					let is_held = self.are_routes_held && matches!(queue.front(), Some(Item::Msg(_)));
 					if !queue.is_empty() && !is_held {
 						ready.push((at, side, *stream));
@@ -358,7 +394,6 @@ impl Net {
 		let item = link.pipes[side].queues.get_mut(&stream).and_then(VecDeque::pop_front).expect("nothing to deliver");
 		let what = match (item, stream) {
 			(Item::Msg(msg), _) => {
-				// A tap knows without a mesh what there is.
 				if let Peer::Node(_) = self.ends[end] {
 					self.op(end, Op::Route { link: name, msg });
 				}
@@ -424,7 +459,6 @@ impl Net {
 		counts.retain(|it| it.1 > 0);
 		for (stream, count) in counts {
 			for _ in 0..count {
-				// A reset takes what was before it.
 				if self.links[at].pipes[side].queues.get(&stream).is_some_and(|it| !it.is_empty()) {
 					self.deliver((at, side, stream));
 				}
@@ -464,7 +498,8 @@ impl Net {
 		}
 	}
 
-	/// What a tap has of a subscription, by group. It checks each frame, and that none came twice or out of turn.
+	/// What a tap has of a subscription (live or bounded), by group. Checks each frame against `self.truth` and that none came
+	/// twice or out of turn.
 	pub fn live(&self, tap: usize, source: u64) -> BTreeMap<u64, Seen> {
 		let mut groups: BTreeMap<u64, Seen> = BTreeMap::new();
 		for note in self.notes(tap) {
@@ -494,35 +529,65 @@ impl Net {
 		groups
 	}
 
+	/// Order in which groups completed (`Note::End`) for `source`.
+	pub fn completion_order(&self, tap: usize, source: u64) -> Vec<u64> {
+		self.notes(tap)
+			.iter()
+			.filter_map(|it| match it {
+				Note::End { source: s, key, .. } if *s == source => Some(*key),
+				_ => None,
+			})
+			.collect()
+	}
+
 	/// Whether a tap was told that this group doesn't come.
 	pub fn is_dropped(&self, tap: usize, id: u64, key: u64) -> bool {
 		self.notes(tap).iter().any(|it| match it {
-			Note::Drop { source, start, end } => *source == id && (*start..*end).contains(&key),
+			Note::Drop { source, start, end, .. } => *source == id && (*start..*end).contains(&key),
 			_ => false,
 		})
 	}
 
-	/// The groups that came of a fetch, each compared with what was made. `None` until it is over.
-	pub fn fetched(&self, tap: usize, fetch: u64) -> Option<Vec<u64>> {
-		let mut keys = Vec::new();
-		for note in self.notes(tap) {
-			match note {
-				Note::Group { fetch: it, key, pieces, state, .. } if *it == fetch => {
-					let (made, end) = &self.truth[key];
-					assert!(made.iter().zip(pieces).all(|(made, it)| is_same(made, it)) && pieces.len() <= made.len(), "group {key}");
-					if let State::Complete { .. } = state {
-						assert_eq!((pieces.len(), Some(*state)), (made.len(), *end), "group {key}");
-					}
-					keys.push(*key);
-				}
-				Note::Fetched { fetch: it, is_failed } if *it == fetch => {
-					assert!(!is_failed, "fetch {fetch} failed");
-					return Some(keys);
-				}
-				_ => {}
+	/// All `SUBSCRIBE_DROP` spans received for `id`: `(start, end, permanent)`.
+	pub fn drops(&self, tap: usize, id: u64) -> Vec<(u64, u64, bool)> {
+		let mut all: Vec<_> = self
+			.notes(tap)
+			.iter()
+			.filter_map(|it| match it {
+				Note::Drop { source, start, end, permanent } if *source == id => Some((*start, *end, *permanent)),
+				_ => None,
+			})
+			.collect();
+		all.sort();
+		all
+	}
+
+	/// Metadata from `SUBSCRIBE_OK`: `(start, end, track_end, largest)`.
+	pub fn opened(&self, tap: usize, id: u64) -> Option<(Option<u64>, Option<u64>, Option<u64>, Option<u64>)> {
+		self.notes(tap).iter().find_map(|it| match it {
+			Note::Opened { source, start, end, track_end, largest, .. } if *source == id => {
+				Some((*start, *end, *track_end, *largest))
 			}
-		}
-		None
+			_ => None,
+		})
+	}
+
+	/// Whether `source` finished cleanly (`Note::Finish`), returning `(is_track_end, last_key, end_ts)`.
+	pub fn finished(&self, tap: usize, id: u64) -> Option<(bool, Option<u64>, Option<u64>)> {
+		self.notes(tap).iter().find_map(|it| match it {
+			Note::Finish { source, is_track_end, last_key, end_ts } if *source == id => {
+				Some((*is_track_end, *last_key, *end_ts))
+			}
+			_ => None,
+		})
+	}
+
+	/// For a bounded subscription, returns the keys of all groups received once `Note::Finish` arrived.
+	/// Verifies every group against `self.truth` via `self.live`.
+	pub fn pulled(&self, tap: usize, source: u64) -> Option<Vec<u64>> {
+		self.finished(tap, source)?;
+		let live = self.live(tap, source);
+		Some(live.into_keys().collect())
 	}
 
 	/// Why a subscription, or one to datagrams, was reset.
@@ -579,20 +644,36 @@ pub fn piece(key: u64, index: u64, len: usize) -> Piece {
 	Piece { ts: key + index, bytes, inflated: None, ext: None }
 }
 
+pub fn subscribe_full(
+	source: u64,
+	start: Start,
+	end: End,
+	mode: Mode,
+	order: Order,
+	priority: i8,
+	max_delay: Option<u64>,
+) -> Do {
+	Do::Subscribe { source, path: "cam".into(), track: "video".into(), start, end, mode, order, priority, max_delay }
+}
+
 pub fn subscribe(source: u64) -> Do {
-	from(source, None)
+	subscribe_full(source, Start::Latest, End::None, Mode::Payload, Order::Ascending, 0, None)
 }
 
 pub fn from(source: u64, start: Option<(u64, u64)>) -> Do {
-	Do::Subscribe {
-		source,
-		path: "cam".into(),
-		track: "video".into(),
-		start,
-		priority: 0,
-		max_delay: None,
-		timing: false,
-	}
+	let start = match start {
+		Some((group, frame)) => Start::Position { group, frame },
+		None => Start::Latest,
+	};
+	subscribe_full(source, start, End::None, Mode::Payload, Order::Ascending, 0, None)
+}
+
+pub fn pull(source: u64, start: Start, end: End) -> Do {
+	subscribe_full(source, start, end, Mode::Payload, Order::Ascending, 0, None)
+}
+
+pub fn info_probe(source: u64, start: Start, end: End, order: Order) -> Do {
+	subscribe_full(source, start, end, Mode::Info, order, 0, None)
 }
 
 pub fn before(key: u64) -> Prev {

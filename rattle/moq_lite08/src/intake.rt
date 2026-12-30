@@ -1,4 +1,4 @@
-//! Makes frames out of the bytes of a stream.
+//! Makes frames out of the bytes of a Group Stream.
 
 use group_cache::group as held;
 use live_track::frame::{Frame, Payload};
@@ -46,18 +46,6 @@ impl Whole {
         Whole { ts, pieces: Vec::new(), inflated_size: None, ext: None }
     }
 
-    /// What it takes here.
-    pub(crate) fn cost(&self) -> u64 {
-        let mut cost = held::FRAME_BYTES;
-        for piece in self.pieces.iter() {
-            cost = cost.saturating_add(held::PIECE_BYTES).saturating_add(piece.len() as u64);
-        }
-        match &self.ext {
-            Some(ext) => cost.saturating_add(ext.len() as u64),
-            None => cost,
-        }
-    }
-
     pub(crate) fn release(self, slab: &mut StreamSlab) {
         release(self.pieces, self.ext, slab);
     }
@@ -81,7 +69,7 @@ impl Whole {
         Some(frame)
     }
 
-    /// For the cache.
+    /// For the cache or streaming pull buffer.
     pub(crate) fn held(self) -> held::Frame {
         let Whole { ts, pieces, inflated_size, ext } = self;
         let mut frame = held::Frame { ts, payload: None, rest: Vec::new(), inflated_size, ext };
@@ -101,16 +89,15 @@ pub(crate) enum Got {
     Frame(Whole),
     /// The next frame is this much later than the group's key, and that is all that was asked for.
     Time(u64),
-    /// It has all of its frames, or on a Fetch Stream maybe not.
+    /// It has all of its frames (`GROUP_END` or `GROUP_END_AT`).
     Last(ring::End),
 }
 
-/// Reads the frames of one group.
+/// Reads the frames of one Group Stream.
 #[derive(Drop)]
 pub(crate) struct Intake {
     key: u64,
     shape: Shape,
-    is_fetched: bool,
     /// The index of the next frame.
     next: u64,
     has_any: bool,
@@ -120,8 +107,8 @@ pub(crate) struct Intake {
 }
 
 impl Intake {
-    pub(crate) fn new(key: u64, shape: Shape, first: u64, is_fetched: bool) -> Intake {
-        Intake { key, shape, is_fetched, next: first, has_any: false, ts: key, partial: None }
+    pub(crate) fn new(key: u64, shape: Shape, first: u64) -> Intake {
+        Intake { key, shape, next: first, has_any: false, ts: key, partial: None }
     }
 
     /// The next thing in `bytes`, whose front it takes off. `None` once it needs more, and then what is left has to come again with
@@ -129,7 +116,7 @@ impl Intake {
     pub(crate) fn next(&mut self, bytes: &mut &[u8], slab: &mut StreamSlab) -> Result<Option<Got>, StreamError> {
         if self.partial.is_none() {
             let mut r = Decoder::new(*bytes, FORM);
-            let item = match read_item(self.shape, self.next == 0, self.is_fetched, &mut r) {
+            let item = match read_item(self.shape, self.next == 0, &mut r) {
                 Ok(item) => item,
                 Err(DecodeError::Short) => return Ok(None),
                 Err(DecodeError::TooMany) => return Err(StreamError::FrameTooLarge),
@@ -174,7 +161,6 @@ impl Intake {
         }
         Ok(Got::Last(match end {
             End::Implicit => ring::End::Complete { end_ts: None },
-            End::Incomplete => ring::End::Incomplete(ring::Cause::Truncated),
             End::At(delta) => match self.ts.checked_add(delta) {
                 Some(end) => ring::End::Complete { end_ts: Some(end) },
                 None => return Err(StreamError::MalformedTrack),

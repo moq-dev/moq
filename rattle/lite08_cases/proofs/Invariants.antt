@@ -8,6 +8,7 @@ from Rattle.lite08_cases.crate.given use
     node-impl-Parts-cut-given,
     node-impl-Parts-refuse-given,
     node-impl-Parts-step-given,
+    tap-impl-Ear-reset-given,
     tap-impl-Ear-say-given,
     tap-impl-Parts-close-given,
     work-close_shop-given,
@@ -32,6 +33,12 @@ tap-impl-Ear-say = record {
   halves-measure = λ now. length now.halves;
 }
 
+abbrev pub tap-impl-Ear-reset {𝓁} : tap-impl-Ear-reset-given {𝓁, _}
+tap-impl-Ear-reset = record {
+  halves = λ now. ⊤;
+  halves-measure = λ now. length now.halves;
+}
+
 abbrev pub tap-impl-Parts-close {𝓁} : tap-impl-Parts-close-given {𝓁, _}
 tap-impl-Parts-close = record {
   halves = λ now. ⊤;
@@ -46,8 +53,6 @@ work-impl-Hub-2-hush = record {
 
 abbrev pub work-impl-Hub-2-close {𝓁} : work-impl-Hub-2-close-given {𝓁, _}
 work-impl-Hub-2-close = record {
-  servers = λ now. ⊤;
-  servers-measure = λ now. length now.servers;
   listeners = λ now. ⊤;
   listeners-measure = λ now. length now.listeners;
   lists = λ now. ⊤;
@@ -64,15 +69,14 @@ node-impl-Parts-refuse = record {
   refused-measure = λ now. length now.self.hub.refused;
   stopped = λ now. ⊤;
   loop-server = λ now. ⊤;
+  loop-server-2 = λ now. ⊤;
 }
 
 abbrev pub work-impl-Hub-2-leave {𝓁} : work-impl-Hub-2-leave-given {𝓁, _}
 work-impl-Hub-2-leave = record {
+  loop-timing = λ now. ⊤;
   servers = λ now. ⊤;
   servers-measure = λ now. length now.servers;
-  loop-timing = λ now. ⊤;
-  readers = λ now. ⊤;
-  readers-measure = λ now. length now.readers;
   listeners = λ now. ⊤;
   listeners-measure = λ now. length now.listeners;
   lists = λ now. ⊤;
@@ -81,8 +85,8 @@ work-impl-Hub-2-leave = record {
 
 abbrev pub work-close_shop {𝓁} : work-close_shop-given {𝓁, _}
 work-close_shop = record {
-  readers = λ now. ⊤;
-  readers-measure = λ now. length now.readers;
+  servers = λ now. ⊤;
+  servers-measure = λ now. length now.all;
   answers = λ now. ⊤;
   answers-measure = λ now. length now.answers;
   settled = λ now. ⊤;
@@ -124,5 +128,8 @@ node-impl-Parts-cut = record {
 
 abbrev pub node-impl-Parts-act {𝓁} : node-impl-Parts-act-given {𝓁, _}
 node-impl-Parts-act = record {
-  loop-server = λ now. ⊤;
+  sc = λ now. ⊤;
+  sc-measure = λ now. length now.settled;
+  st = λ now. ⊤;
+  st-measure = λ now. length now.settled_t;
 }

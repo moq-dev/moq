@@ -1,43 +1,72 @@
-//! What a peer gets of a live track: the groups of its subscription.
+//! Unified streaming subscription server: drives live `LiveTrack` / `Timing`, cached `GroupCache`, in-flight streaming
+//! pulls in `Coalescer`, and wire-internal `Mode::Info` probes through one state machine opening one uni `0x0 GROUP` stream
+//! per group out of order.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::time::Duration;
 
+use fetch_coalesce::coalesce::Coalescer;
+use fetch_coalesce::inflight::PullStep;
+use fetch_coalesce::span::{self, Live as LiveEdge, Order as Way, Span};
+use group_cache::group::{Cut, Frame as HeldFrame, Group, Prev as HeldPrev, State};
 use kio::clock::Instant;
 use live_track::frame::Frame;
 use live_track::id::{self, Id};
-use live_track::reader::{Cursor, Next, Reader};
-use live_track::ring::{Cause, End, TrackEnd};
+use live_track::reader::{Cursor, Next, Reader as LiveReader};
+use live_track::ring::{Cause, End as RingEnd, TrackEnd};
 use live_track::timing::{self, Timing};
 use live_track::track::{self, LiveTrack};
 use moq_coding::StreamError;
 use moq_coding::coding::Encoder;
 use moq_lite08_wire::frame::{self, Head};
-use moq_lite08_wire::subscribe::{Start, Subscribe, SubscribeAnswer, SubscribeOk, SubscribeUpdate};
-use moq_lite08_wire::{FORM, Message, Order, Prev, encode, stream};
+use moq_lite08_wire::subscribe::{End, Reason, Start, Subscribe, SubscribeAnswer, SubscribeOk, SubscribeUpdate};
+use moq_lite08_wire::{FORM, Message, Mode, Order, Prev, encode, stream};
 use route_node::{Permit, RouteNode};
 use slab_store::store::{SliceRef, StreamSlab};
-use track_bridge::{Dropped, Drops, Line, Status};
+use track_bridge::{Desk, Dropped, Drops, Line, Status};
+use track_reader::ledger::Ledger;
+use track_reader::past::{Past, Step as PastStep};
 
 use crate::facts::{Facts, millis};
 use crate::gate::Pass;
+use crate::pull::{prev_floor, requested_floor};
 use crate::session::varint;
-use crate::transport::{Half, Open, Rank, Streams, Transport};
+use crate::transport::{Half, Rank, Streams, Transport};
 
-/// The most groups that are on their way to one subscriber at a time. One that is slower than that misses some.
+/// The most groups that are on their way to one subscriber at a time.
 const MAX_SENDING: usize = 256;
+
+/// Slots reserved out of `MAX_SENDING` for live groups on a single subscription when live delivery is active.
+const LIVE_SENDING_RESERVE: usize = 64;
+
+/// Hard cap on queued per-group drops (`DROP_PAUSE + 2 * MAX_SENDING = 640 < MAX_DROPS`).
+const MAX_DROPS: usize = 1024;
+
+/// Pause discovery in `step_past` / `step_live` when this many drops await delivery on the Subscribe Stream.
+const DROP_PAUSE: usize = 128;
+
+/// Maximum per-subscription permanent-retraction deduplication keys retained at once.
+const MAX_RETRACTED: usize = 1024;
+
+/// Maximum disjoint ranges held in `ledger` on an open-ended subscription while past backfill is still running.
+const MAX_LEDGER: usize = 4096;
+
+/// Default grace window for out-of-order in-flight groups below a bounded `resolved_end` when a group past `resolved_end`
+/// arrives with `Prev` leaving lower keys unproven (overridden by `Max Delay` when configured).
+const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// What became of a step.
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
 pub enum Served {
     /// It got on, and there may be more to do.
     Again,
-    /// There is nothing to send, or the transport is full.
+    /// There is nothing to send, or the transport/credit is full.
     Pending,
     /// All is said. [Close](Serve::close) it.
     Over,
 }
 
-/// Where the groups come from.
+/// Where live groups come from.
 #[derive(Clone, Copy, Drop)]
 pub enum Source<'a> {
     Line(&'a Line),
@@ -45,65 +74,73 @@ pub enum Source<'a> {
     Timing { track: &'a Timing, live_key: Option<Option<u64>>, drops: &'a Drops, is_failed: bool },
 }
 
-/// What there is of a track.
-#[derive(Clone, Copy, Drop)]
-pub struct View<'a> {
-    /// `None` until someone said it.
+/// Everything a unified [`Serve`] reads from: live track, cache, and streaming pull coalescer.
+#[derive(Drop)]
+pub struct Stock<'a, 'b> {
+    /// `None` until someone said what the track is.
     pub facts: Option<&'a Facts>,
-    pub source: Source<'a>,
+    /// Live track source when attached to a live `Line` or `Timing` track.
+    pub source: Option<Source<'a>>,
+    /// Exact track ending if known.
+    pub ended: Option<TrackEnd>,
     /// One more than the last group's key, or 0, once the track ended.
     pub track_end: Option<u64>,
+    /// Latest group key known from a live subscription or upstream answer.
+    pub largest: Option<Option<u64>>,
+    /// Live edge clock for normalizing `LiveBack`.
+    pub live: Option<LiveEdge>,
+    pub coalescer: &'a mut Coalescer,
+    pub desk: &'a mut Desk<'b>,
 }
 
-/// What a group has next.
+/// What a live group has next.
 #[derive(Drop)]
 enum Got<'a> {
     Frame { ts: u64, frame: Option<&'a Frame> },
-    End(End),
+    End(RingEnd),
     Skipped,
     Gone(StreamError),
     Pending,
 }
 
-impl<'a> View<'a> {
+impl<'a> Source<'a> {
     fn live_key(&self) -> Option<Option<u64>> {
-        match self.source {
+        match self {
             Source::Line(line) => line.live_key(),
-            Source::Timing { live_key, .. } => live_key,
+            Source::Timing { live_key, .. } => *live_key,
         }
     }
 
     fn track(&self) -> Option<&'a LiveTrack> {
-        match self.source {
+        match self {
             Source::Line(line) => line.track(),
             Source::Timing { .. } => None,
         }
     }
 
     fn is_failed(&self) -> bool {
-        match self.source {
+        match self {
             Source::Line(line) => line.status() == Status::Failed,
-            Source::Timing { is_failed, .. } => is_failed,
+            Source::Timing { is_failed, .. } => *is_failed,
         }
     }
 
-    /// Where its drops begin for a new subscriber.
     fn drops(&self) -> u64 {
-        match self.source {
+        match self {
             Source::Line(line) => line.drops(),
             Source::Timing { drops, .. } => drops.start(),
         }
     }
 
     fn next_drop(&self, at: &mut u64) -> Option<Dropped> {
-        match self.source {
+        match self {
             Source::Line(line) => line.next_drop(at),
             Source::Timing { drops, .. } => drops.next(at),
         }
     }
 
-    fn next_group(&self, reader: &mut Reader, now: Instant) -> Next {
-        match self.source {
+    fn next_group(&self, reader: &mut LiveReader, now: Instant) -> Next {
+        match self {
             Source::Line(line) => match line.track() {
                 Some(track) => track.next_group(reader, now),
                 None => Next::Pending,
@@ -112,10 +149,9 @@ impl<'a> View<'a> {
         }
     }
 
-    fn next_frame(&self, key: u64, index: u64, now: Instant, max_delay: Option<u64>) -> Got<'a> {
+    fn next_frame(&self, key: u64, index: u64, now: Instant, max_delay: Option<Duration>) -> Got<'a> {
         let mut cursor = Cursor::new(key, index);
-        let max_delay = millis(max_delay);
-        match self.source {
+        match self {
             Source::Line(line) => {
                 let Some(track) = line.track() else { return Got::Pending };
                 match track.next_frame(&mut cursor, now, max_delay) {
@@ -137,6 +173,20 @@ impl<'a> View<'a> {
             },
         }
     }
+
+    fn open_intact(&self, from: u64, to: u64) -> Vec<Id> {
+        match self {
+            Source::Line(line) => line.open_intact(from, to),
+            Source::Timing { .. } => Vec::new(),
+        }
+    }
+
+    fn ended(&self) -> Option<TrackEnd> {
+        match self {
+            Source::Line(line) => line.track().and_then(|t| t.ended()),
+            Source::Timing { .. } => None,
+        }
+    }
 }
 
 pub(crate) fn wire_prev(prev: id::Prev) -> Prev {
@@ -144,6 +194,43 @@ pub(crate) fn wire_prev(prev: id::Prev) -> Prev {
         id::Prev::First => Prev::First,
         id::Prev::Group(key) => Prev::Group(key),
         id::Prev::Unknown => Prev::Unknown,
+    }
+}
+
+fn held_wire_prev(prev: HeldPrev) -> Prev {
+    match prev {
+        HeldPrev::First => Prev::First,
+        HeldPrev::Group(key) => Prev::Group(key),
+        HeldPrev::Unknown => Prev::Unknown,
+    }
+}
+
+fn way(order: Order) -> Way {
+    match order {
+        Order::Ascending => Way::Ascending,
+        Order::Descending => Way::Descending,
+    }
+}
+
+fn past_start(start: Start) -> span::Start {
+    match start {
+        Start::Oldest => span::Start::Time(0),
+        Start::Key(k) => span::Start::Key(k),
+        Start::Time(t) => span::Start::Time(t),
+        Start::LiveBack(ms) => span::Start::LiveBack(ms),
+        Start::Latest => span::Start::LiveBack(0),
+        Start::Position { group, frame } => {
+            if frame > 0 { span::Start::Position { key: group, frame } } else { span::Start::Key(group) }
+        }
+    }
+}
+
+fn past_end(end: End) -> span::End {
+    match end {
+        End::None | End::Latest => span::End::Latest,
+        End::BeforeLatest => span::End::BeforeLatest,
+        End::Key(k) | End::Time(k) => span::End::Before(k.saturating_add(1)),
+        End::BeforeKey(k) => span::End::Before(k),
     }
 }
 
@@ -197,7 +284,6 @@ impl At {
         let is_first = self.next == 0;
         let Some(delta) = ts.checked_sub(self.ts) else { return false };
         if ext.is_some() && !shape.has_ext && !shape.timing {
-            // It was said that none has one.
             return false;
         }
         let head = Head {
@@ -207,7 +293,6 @@ impl At {
                 Some(size) if shape.deflate && !shape.timing => Some(size as u64),
                 _ => None,
             },
-            // Each frame of a group has one or none does.
             ext: if shape.has_ext { Some(ext.unwrap_or(&[])) } else { None },
         };
         let mut w = Encoder::new(Vec::new(), FORM);
@@ -240,38 +325,32 @@ impl At {
         self.piece = Some(self.piece.unwrap_or(0).saturating_add(1));
     }
 
-    /// Writes the end of a group, unless a FIN says it. False if a peer would refuse it.
+    /// Writes `GROUP_END` or `GROUP_END_AT`, or nothing when a bare FIN says incomplete. False if a peer would refuse it.
     pub(crate) fn end<T: Transport>(
         &self,
         _pass: &Pass<'_>,
         end: Option<Option<u64>>,
-        is_fetched: bool,
         half: &Half,
         out: &mut T,
     ) -> bool {
-        let end = match end {
-            None => frame::End::Incomplete,
-            Some(None) => frame::End::Implicit,
-            Some(Some(ts)) => match ts.checked_sub(self.ts) {
+        let Some(end_ts) = end else { return true };
+        let wire = match end_ts {
+            None => frame::End::Implicit,
+            Some(ts) => match ts.checked_sub(self.ts) {
                 Some(delta) => frame::End::At(delta),
                 None => return false,
             },
         };
         let mut w = Encoder::new(Vec::new(), FORM);
-        let is_written = match (is_fetched, end) {
-            (true, _) => end.write_fetched(&mut w).is_ok(),
-            (false, frame::End::Incomplete) => return true,
-            (false, _) => end.write(&mut w).is_ok(),
-        };
-        if is_written {
-            half.write(&w.finish(), out);
+        if wire.write(&mut w).is_err() {
+            return false;
         }
-        is_written
+        half.write(&w.finish(), out);
+        true
     }
 }
 
-/// Whether a group's stream says that its frames have an `ext`, given that of the first one. Those of a track with an `ext` may
-/// have one later on, and an empty one stands for none.
+/// Whether a group's stream says that its frames have an `ext`, given that of the first one.
 pub(crate) fn has_ext(first: Option<&SliceRef>, facts: Option<&Facts>) -> bool {
     first.is_some() || facts.is_some_and(|it| it.ext.is_some())
 }
@@ -284,193 +363,728 @@ pub(crate) fn ext_of<'a>(ext: Option<&SliceRef>, slab: &'a StreamSlab) -> Option
     }
 }
 
-/// A group on its way.
+fn held_len(frame: &HeldFrame) -> u64 {
+    let mut len = match &frame.payload {
+        Some(piece) => piece.len() as u64,
+        None => 0,
+    };
+    'pieces: for piece in frame.rest.iter() {
+        len = len.saturating_add(piece.len() as u64);
+    }
+    len
+}
+
+fn share_frame(left: &mut VecDeque<SliceRef>, frame: &HeldFrame, slab: &mut StreamSlab) -> bool {
+    if let Some(piece) = &frame.payload {
+        let Some(copy) = slab.slice(piece, 0, piece.len()) else { return false };
+        left.push_back(copy);
+    }
+    'pieces: for piece in frame.rest.iter() {
+        let Some(copy) = slab.slice(piece, 0, piece.len()) else { return false };
+        left.push_back(copy);
+    }
+    true
+}
+
+/// Where the frames of a group stream come from.
+enum Feed {
+    Live,
+    Held(Group),
+    Pulled { waiter: u64 },
+}
+
+impl Feed {
+    fn release(self, key: u64, coalescer: &mut Coalescer, slab: &mut StreamSlab) {
+        match self {
+            Feed::Live => {}
+            Feed::Held(group) => group.release(slab),
+            Feed::Pulled { waiter } => coalescer.detach_pull(waiter, key, slab),
+        }
+    }
+}
+
+/// A group ready to open a uni `0x0 GROUP` stream once credit allows.
+struct Ready {
+    key: u64,
+    prev: Prev,
+    first: u64,
+    is_live: bool,
+    is_historical_live: bool,
+    feed: Feed,
+}
+
+impl Ready {
+    fn release(self, coalescer: &mut Coalescer, slab: &mut StreamSlab) {
+        let Ready { key, prev: _, first: _, is_live: _, is_historical_live: _, feed } = self;
+        feed.release(key, coalescer, slab);
+    }
+}
+
+/// A group currently streaming on its own unidirectional `0x0 GROUP` stream.
 struct Sending {
     half: Half,
     key: u64,
     at: At,
-    /// What comes before the frames, which waits for the first one: that says for all whether they have an `ext`.
     group: frame::Group,
     is_said: bool,
+    is_live: bool,
+    is_historical_live: bool,
+    feed: Feed,
+    left: VecDeque<SliceRef>,
 }
 
 /// What a stream does next.
 enum Going {
     On,
     Wait,
-    Over,
-    /// It ends so, and the peer may never read whose it was.
+    /// Finished cleanly (with `GROUP_END`, `GROUP_END_AT(end_ts)`, or bare FIN).
+    Over { end_ts: Option<u64> },
+    /// Reset with this error; peer may never have read its `GROUP` message.
     Lost(StreamError),
 }
 
-/// A subscription of the peer. Its owner reads the line for it, and [steps](Serve::next) it once the line woke it or the transport
-/// has room again.
-///
-/// It is linear, for it has the streams and the permit. Only [`Serve::close`] uses it up, which ends each stream that is left.
-pub struct Serve {
-    permit: Permit,
-    live: Live,
+impl Sending {
+    fn release_data(self, coalescer: &mut Coalescer, slab: &mut StreamSlab) -> (Half, u64, Prev, bool) {
+        let Sending { half, key, at: _, group, is_said: _, is_live: _, is_historical_live, feed, mut left } = self;
+        let prev = group.prev;
+        feed.release(key, coalescer, slab);
+        'left: while let Some(piece) = left.pop_front() {
+            slab.release(piece);
+        }
+        left.destroy_empty();
+        (half, key, prev, is_historical_live)
+    }
+
+    fn next<T: Transport>(
+        &mut self,
+        pass: &Pass<'_>,
+        source: Option<&Source<'_>>,
+        facts: &Facts,
+        max_delay: Option<Duration>,
+        timing: bool,
+        coalescer: &mut Coalescer,
+        slab: &mut StreamSlab,
+        now: Instant,
+        out: &mut T,
+    ) -> Going {
+        // Check Max Delay expiration and live retraction BEFORE flow control or buffered payload pieces,
+        // because stream resets (`OLD` / `SKIP`) do not consume send credit.
+        if let (Some(delay), Some(src)) = (max_delay, source) {
+            if is_expired(self.key, delay, src, now) {
+                return Going::Lost(StreamError::Old);
+            }
+        }
+        if matches!(self.feed, Feed::Live) && (self.half.is_full(out) || !self.left.is_empty()) {
+            if let Some(src) = source {
+                if matches!(src.next_frame(self.key, self.at.next, now, max_delay), Got::Skipped) {
+                    return Going::Lost(StreamError::Skip);
+                }
+            }
+        }
+        if self.half.is_full(out) {
+            return Going::Wait;
+        }
+        if let Some(piece) = self.left.pop_front() {
+            if let Some(bytes) = slab.get(&piece) {
+                self.half.write(bytes, out);
+            }
+            slab.release(piece);
+            return Going::On;
+        }
+        match &mut self.feed {
+            Feed::Live => {
+                let Some(src) = source else { return Going::Lost(StreamError::Unroutable) };
+                if !self.is_said {
+                    self.group.has_ext = match src.next_frame(self.key, self.at.next, now, max_delay) {
+                        Got::Frame { ts: _, frame: Some(frame) } => !timing && has_ext(frame.ext.as_ref(), Some(facts)),
+                        Got::Frame { ts: _, frame: None } | Got::End(_) => false,
+                        Got::Skipped => return Going::Lost(StreamError::Skip),
+                        Got::Gone(error) => return Going::Lost(error),
+                        Got::Pending => return Going::Wait,
+                    };
+                    self.is_said = true;
+                    if !say(&self.half, &self.group, out) {
+                        return Going::Lost(StreamError::Internal);
+                    }
+                    return Going::On;
+                }
+                match src.next_frame(self.key, self.at.next, now, max_delay) {
+                    Got::Frame { ts, frame } => {
+                        let Some(piece) = self.at.piece else {
+                            let shape = facts.shape(timing, self.group.has_ext);
+                            let (len, inflated, ext) = match frame {
+                                Some(frame) => {
+                                    (frame.payload.len() as u64, frame.inflated_size, ext_of(frame.ext.as_ref(), slab))
+                                }
+                                None => (0, None, None),
+                            };
+                            if !self.at.head(pass, shape, ts, len, inflated, ext, &self.half, out) {
+                                return Going::Lost(StreamError::MalformedTrack);
+                            }
+                            return Going::On;
+                        };
+                        let piece = match frame {
+                            Some(frame) if !timing => frame.payload.piece(piece),
+                            _ => None,
+                        };
+                        self.at.piece(pass, piece, &self.half, slab, out);
+                        Going::On
+                    }
+                    Got::End(end) => {
+                        let (wire_end, explicit) = match end {
+                            RingEnd::Complete { end_ts } => (Some(end_ts), end_ts),
+                            RingEnd::Incomplete(Cause::Declared | Cause::Closed) if self.at.next > 0 => (None, None),
+                            RingEnd::Incomplete(_) => return Going::Lost(StreamError::Cancel),
+                        };
+                        if self.at.end(pass, wire_end, &self.half, out) {
+                            Going::Over { end_ts: explicit }
+                        } else {
+                            Going::Lost(StreamError::TimestampMismatch)
+                        }
+                    }
+                    Got::Skipped => Going::Lost(StreamError::Skip),
+                    Got::Gone(error) => Going::Lost(error),
+                    Got::Pending => Going::Wait,
+                }
+            }
+            Feed::Held(group) => {
+                let first_index = usize::try_from(self.at.next).unwrap_or(usize::MAX);
+                if !self.is_said {
+                    if first_index > group.frames().len() {
+                        return Going::Lost(StreamError::Cancel);
+                    }
+                    self.group.has_ext = match group.frames().get(first_index) {
+                        Some(frame) => !timing && has_ext(frame.ext.as_ref(), Some(facts)),
+                        None => false,
+                    };
+                    self.is_said = true;
+                    if !say(&self.half, &self.group, out) {
+                        return Going::Lost(StreamError::Internal);
+                    }
+                    return Going::On;
+                }
+                let Some(frame) = group.frames().get(first_index) else {
+                    match group.state() {
+                        State::Complete { end_ts } => {
+                            return if self.at.end(pass, Some(end_ts), &self.half, out) {
+                                Going::Over { end_ts }
+                            } else {
+                                Going::Lost(StreamError::TimestampMismatch)
+                            };
+                        }
+                        State::Incomplete(Cut::Truncated) => {
+                            if let Some(src) = source {
+                                if src.track().and_then(|t| t.frames(self.key)).is_some_and(|(first, _)| first <= self.at.next) {
+                                    let held = std::mem::replace(&mut self.feed, Feed::Live);
+                                    held.release(self.key, coalescer, slab);
+                                    return Going::On;
+                                }
+                            }
+                            return if self.at.next > 0 {
+                                Going::Over { end_ts: None }
+                            } else {
+                                Going::Lost(StreamError::Cancel)
+                            };
+                        }
+                        State::Incomplete(Cut::Declared) => {
+                            return if self.at.next > 0 {
+                                Going::Over { end_ts: None }
+                            } else {
+                                Going::Lost(StreamError::Cancel)
+                            };
+                        }
+                    }
+                };
+                let Some(piece) = self.at.piece else {
+                    let shape = facts.shape(timing, self.group.has_ext);
+                    let ext = ext_of(frame.ext.as_ref(), slab);
+                    if !self.at.head(pass, shape, frame.ts, held_len(frame), frame.inflated_size, ext, &self.half, out) {
+                        return Going::Lost(StreamError::MalformedTrack);
+                    }
+                    return Going::On;
+                };
+                let piece = match piece.checked_sub(1) {
+                    _ if timing => None,
+                    None => frame.payload.as_ref(),
+                    Some(rest) => frame.rest.get(rest),
+                };
+                self.at.piece(pass, piece, &self.half, slab, out);
+                Going::On
+            }
+            Feed::Pulled { waiter } => {
+                let waiter = *waiter;
+                match coalescer.next_pull_frame(waiter, self.key, slab) {
+                    PullStep::Pending => Going::Wait,
+                    PullStep::Frame { index, frame } => {
+                        if index < self.at.next {
+                            return Going::On;
+                        }
+                        if !self.is_said {
+                            self.group.first = index;
+                            self.group.has_ext = !timing && has_ext(frame.ext.as_ref(), Some(facts));
+                            self.is_said = true;
+                            if !say(&self.half, &self.group, out) {
+                                return Going::Lost(StreamError::Internal);
+                            }
+                        }
+                        let shape = facts.shape(timing, self.group.has_ext);
+                        let ext = ext_of(frame.ext.as_ref(), slab);
+                        let len = held_len(frame);
+                        let ts = frame.ts;
+                        let inflated = frame.inflated_size;
+                        if !self.at.head(pass, shape, ts, len, inflated, ext, &self.half, out) {
+                            return Going::Lost(StreamError::MalformedTrack);
+                        }
+                        self.at.piece = None;
+                        self.at.next = index.saturating_add(1);
+                        if !timing && !share_frame(&mut self.left, frame, slab) {
+                            return Going::Lost(StreamError::Evicted);
+                        }
+                        Going::On
+                    }
+                    PullStep::End(state) => {
+                        if !self.is_said {
+                            if self.group.first == 0 {
+                                return Going::Lost(StreamError::Cancel);
+                            }
+                            self.group.has_ext = false;
+                            self.is_said = true;
+                            if !say(&self.half, &self.group, out) {
+                                return Going::Lost(StreamError::Internal);
+                            }
+                        }
+                        match state {
+                            State::Complete { end_ts } => {
+                                if self.at.end(pass, Some(end_ts), &self.half, out) {
+                                    Going::Over { end_ts }
+                                } else {
+                                    Going::Lost(StreamError::TimestampMismatch)
+                                }
+                            }
+                            State::Incomplete(Cut::Truncated) => {
+                                if let Some(src) = source {
+                                    if src.track().and_then(|t| t.frames(self.key)).is_some_and(|(first, _)| first <= self.at.next) {
+                                        let pulled = std::mem::replace(&mut self.feed, Feed::Live);
+                                        pulled.release(self.key, coalescer, slab);
+                                        return Going::On;
+                                    }
+                                }
+                                if self.at.next > 0 {
+                                    Going::Over { end_ts: None }
+                                } else {
+                                    Going::Lost(StreamError::Cancel)
+                                }
+                            }
+                            State::Incomplete(Cut::Declared) => {
+                                if self.at.next > 0 {
+                                    Going::Over { end_ts: None }
+                                } else {
+                                    Going::Lost(StreamError::Cancel)
+                                }
+                            }
+                        }
+                    }
+                    PullStep::Skipped => Going::Lost(StreamError::Skip),
+                    PullStep::Evicted { .. } => Going::Lost(StreamError::Evicted),
+                }
+            }
+        }
+    }
 }
 
-struct Live {
-    /// `None` once it ended.
+/// Whether `key` has outlived `delay` since a later group arrived at this hop. The latest group never expires.
+fn is_expired(key: u64, delay: Duration, source: &Source<'_>, now: Instant) -> bool {
+    match source {
+        Source::Line(line) => {
+            let Some(track) = line.track() else { return false };
+            if let Some(at) = track.stale_at(key, delay) {
+                return now >= at;
+            }
+            if track.frames(key).is_some() {
+                // Present in track and `stale_at` is `None`: this is the latest group.
+                return false;
+            }
+            // Key is below the live ring; check when the earliest group strictly above it arrived.
+            let Some(later) = key.checked_add(1).and_then(|next| track.key_from(next)) else { return false };
+            match track.arrived_at(later) {
+                Some(arrived) => now.saturating_duration_since(arrived) >= delay,
+                None => false,
+            }
+        }
+        Source::Timing { track, .. } => match track.stale_at(key, delay) {
+            Some(at) => now >= at,
+            None => false,
+        },
+    }
+}
+
+/// A unified subscription of a peer (live, cached, historical, timing, or `Mode::Info`).
+///
+/// Linear because it holds the control stream, open Group Streams, the `ScopeView` permit, and any cached `Group` / `Past`.
+/// Only [`Serve::close`] consumes it.
+pub struct Serve {
+    permit: Permit,
+    work: Work,
+}
+
+struct Work {
     half: Option<Half>,
     id: u64,
     base: u8,
-    start: Option<(u64, u64)>,
+    waiter: u64,
+    start: Start,
+    end: End,
+    mode: Mode,
     priority: i8,
     order: Order,
     max_delay: Option<u64>,
-    timing: bool,
-    /// A message that goes ahead of the next one, and whether it has to be there for the answer.
     ahead: Option<Vec<u8>>,
     waits: bool,
-    reader: Option<Reader>,
-    /// The first key that it is sent.
-    from: u64,
+    has_live: bool,
+    is_initialized: bool,
+    is_answered: bool,
+    past: Option<Past>,
+    past_done: bool,
+    live: Option<LiveReader>,
+    live_done: bool,
+    boundary: Option<u64>,
+    /// Live threshold for `Max Delay`: `G` for open-ended `Start::Position(G, k)`, `live_edge` for other non-snapshot
+    /// subscriptions, or `None` when snapshot-bounded (completely exempt from `Max Delay`).
+    live_threshold: Option<u64>,
+    resolved_start: Option<u64>,
+    resolved_end: Option<u64>,
+    start_floor: u64,
     drops: u64,
-    /// The group that it was asked to go on with, until this node has all that is before that frame. Only then its stream opens:
-    /// whoever asked lets go of its other source at that.
-    parked: Option<(Id, u64)>,
-    /// What it passed over at its start.
-    passed: Option<(u64, u64)>,
+    /// Keys already claimed for delivery or proven permanently empty (never marked for `Retryable` drops).
+    ledger: Ledger,
+    /// Keys accounted for on the wire (cleanly finished groups + `Permanent` and `Retryable` drops), for bounded completion.
+    settled: Ledger,
+    /// Bounded set of single-key permanent retractions already emitted, pruned below `LiveReader::low()`.
+    retracted: BTreeSet<u64>,
+    /// Live `Position` group waiting for `first` frame to arrive in `LiveTrack`.
+    parked_live: Option<(Id, u64)>,
+    /// At most one live group waiting for unidirectional stream credit.
+    pending_live: Option<Ready>,
+    /// At most one historical/past group waiting for unidirectional stream credit.
+    pending_past: Option<Ready>,
     sending: VecDeque<Sending>,
-    /// Streams that were finished, and that the peer may not have yet.
+    /// Finished uni Group Streams awaiting transport acknowledgement before closing the Subscribe Stream.
     unread: BTreeSet<u64>,
+    /// Pending `SUBSCRIBE_DROP` messages to send on the Subscribe Stream.
+    pending_drops: VecDeque<(u64, u64, Reason)>,
+    /// Proven-empty ranges whose unsettled gaps drain one-by-one as `SUBSCRIBE_DROP(Permanent)`.
+    tail_proven: VecDeque<(u64, u64)>,
+    /// Unproven range past `stop` (e.g. `Prev::Unknown`) whose remaining gaps drain as `SUBSCRIBE_DROP(Retryable)`.
+    tail_unproven: Option<(u64, u64)>,
+    /// Historical open live groups strictly below `live_threshold` still draining from `LiveTrack`.
+    historical_live: Vec<u64>,
+    track_ended: Option<TrackEnd>,
+    /// Set when a cold concrete-bounded subscription needs a live attachment from this boundary.
+    upgrade_live: Option<u64>,
+    /// Set by `attach_live` until we verify whether the newly attached live line starts above `boundary` and needs a gap pull.
+    live_gap_pending: bool,
+    /// When the first group at or past bounded `resolved_end` arrived while earlier keys remained unproven.
+    stop_passed_at: Option<Instant>,
+    /// Lowest key `<= resolved_end` above which every key up to `resolved_end` is proven empty by a group's `Prev`.
+    stop_proven_floor: Option<u64>,
     ghost few: { length sending ≤ types.serve-MAX_SENDING },
 }
 
-/// What a peer is told first, and what was passed over. `None` until that is known.
-fn begin(view: &View<'_>, start: Option<(u64, u64)>) -> Option<(Option<u64>, Option<(u64, u64)>)> {
-    let latest = view.live_key()?;
-    let Some((group, frame)) = start else { return Some((latest, None)) };
-    if let Some((first, _)) = view.track().and_then(|track| track.frames(group)) {
-        if first <= frame {
-            return Some((Some(group), None));
-        }
-    }
-    let Some(latest) = latest else { return Some((None, None)) };
-    if group >= latest {
-        // It is still on its way here, or this node is behind the one that asks.
-        return Some((Some(group), None));
-    }
-    let next = view.track().and_then(|track| track.key_from(group.saturating_add(1))).unwrap_or(latest);
-    Some((Some(next), Some((group, next))))
-}
-
 impl Serve {
-    /// Answers a SUBSCRIBE that came on `half`. The `permit` is for its path. With `waits`, it says nothing before
-    /// [`Serve::ahead`] is called.
-    pub fn new(half: Half, ask: &Subscribe<'_>, permit: Permit, base: u8, waits: bool) -> Serve {
-        let live = Live {
+    /// Answers a `SUBSCRIBE` that came on `half`.
+    ///
+    /// - `has_live`: true when attached to a live `Line` or `Timing` source; false for pure cache / pull / `Mode::Info` probes.
+    /// - `waits`: true when a dialect message (`SUBSCRIBE_PATH`) must precede `SUBSCRIBE_OK`.
+    pub fn new(
+        half: Half,
+        ask: &Subscribe<'_>,
+        permit: Permit,
+        base: u8,
+        waits: bool,
+        waiter: u64,
+        has_live: bool,
+    ) -> Serve {
+        let past = if !has_live {
+            let span = Span { from: past_start(ask.start), end: past_end(ask.end), order: way(ask.order) };
+            Some(if ask.mode.is_info() {
+                Past::locate(waiter, span, ask.priority)
+            } else {
+                Past::serve(waiter, span, ask.priority)
+            })
+        } else {
+            None
+        };
+        let work = Work {
             half: Some(half),
             id: ask.id,
             base,
-            start: match ask.start {
-                Start::Latest => None,
-                Start::Position { group, frame } => Some((group, frame)),
-            },
+            waiter,
+            start: ask.start,
+            end: ask.end,
+            mode: ask.mode,
             priority: ask.priority,
             order: ask.order,
             max_delay: ask.max_delay,
-            timing: ask.mode.is_timing(),
             ahead: None,
             waits,
-            reader: None,
-            from: 0,
+            has_live,
+            is_initialized: !has_live,
+            is_answered: false,
+            past,
+            past_done: false,
+            live: None,
+            live_done: !has_live,
+            boundary: None,
+            live_threshold: None,
+            resolved_start: None,
+            resolved_end: ask.end.exclusive_bound(),
+            start_floor: requested_floor(ask.start),
             drops: 0,
-            parked: None,
-            passed: None,
+            ledger: Ledger::new(),
+            settled: Ledger::new(),
+            retracted: BTreeSet::new(),
+            parked_live: None,
+            pending_live: None,
+            pending_past: None,
             sending: VecDeque::new(),
             unread: BTreeSet::new(),
+            pending_drops: VecDeque::new(),
+            tail_proven: VecDeque::new(),
+            tail_unproven: None,
+            historical_live: Vec::new(),
+            track_ended: None,
+            upgrade_live: None,
+            live_gap_pending: false,
+            stop_passed_at: None,
+            stop_proven_floor: None,
         };
-        Serve { permit, live }
+        Serve { permit, work }
     }
 
-    /// A message of another protocol goes ahead of whatever comes next.
+    /// Exposes the internal [`Past`] for `track_reader::pump` delivery.
+    pub fn past(&mut self) -> Option<&mut Past> {
+        self.work.past.as_mut()
+    }
+
+    pub fn priority(&self) -> i8 {
+        self.work.priority
+    }
+
+    /// Whether this subscription is attached to a live `Line` or `Timing` source (including live snapshots).
+    pub fn has_live(&self) -> bool {
+        self.work.has_live
+    }
+
+    pub fn is_live_tier(&self) -> bool {
+        self.work.has_live && !self.work.end.is_snapshot() && !self.work.mode.is_info()
+    }
+
+    /// Whether this subscription is currently draining a historical open live group strictly below `live_threshold`,
+    /// requiring `max_delay = None` on `TrackBridge` so `Line::open` does not trim it.
+    pub fn is_draining_history(&self) -> bool {
+        !self.work.historical_live.is_empty() || self.work.end.is_snapshot()
+    }
+
+    /// Returns `Some(boundary)` when a cold concrete-bounded subscription discovered that `resolved_end` lies in the
+    /// future past the track's current `largest` key and now needs a live `Line`/`Timing` attachment.
+    pub fn wants_live(&self) -> Option<u64> {
+        self.work.upgrade_live
+    }
+
+    /// Upgrades this subscription with a live `LiveReader` from `boundary` once attached to `TrackBridge`/`Timing`.
+    pub fn attach_live(&mut self, boundary: u64) {
+        self.work.upgrade_live = None;
+        self.work.has_live = true;
+        self.work.boundary = Some(boundary);
+        self.work.live_threshold = Some(boundary);
+        self.work.live = Some(LiveReader::new(boundary, None));
+        self.work.live_done = false;
+        self.work.live_gap_pending = true;
+        self.work.recheck_live_done();
+    }
+
+    /// A message of another protocol (`SUBSCRIBE_PATH`) goes ahead of whatever comes next.
     pub fn ahead(&mut self, message: Vec<u8>) {
-        self.live.ahead = Some(message);
-        self.live.waits = false;
+        self.work.ahead = Some(message);
+        self.work.waits = false;
     }
 
-    pub fn update<T: Transport>(&mut self, update: &SubscribeUpdate, facts: Option<&Facts>, out: &mut T) {
-        let live = &mut self.live;
-        live.priority = update.priority;
-        live.order = update.order;
-        live.max_delay = update.max_delay;
-        if let Some(reader) = &mut live.reader {
-            reader.max_delay = millis(update.max_delay);
+    pub fn update<T: Transport>(
+        &mut self,
+        update: &SubscribeUpdate,
+        facts: Option<&Facts>,
+        coalescer: &mut Coalescer,
+        streams: &mut Streams,
+        out: &mut T,
+    ) {
+        let work = &mut self.work;
+        work.priority = update.priority;
+        work.order = update.order;
+        work.max_delay = update.max_delay;
+        if let Some(past) = &mut work.past {
+            past.update(update.priority, way(update.order), coalescer);
         }
         let Some(facts) = facts else { return };
-        for sending in live.sending.iter() {
-            out.rank(sending.half.stream(), rank(update.priority, facts.priority, update.order, sending.key));
+        for sending in work.sending.iter() {
+            let r = rank(update.priority, facts.priority, update.order, sending.key);
+            out.rank(sending.half.stream(), r);
+            streams.re_rank(sending.half.stream(), r);
         }
     }
 
-    /// The peer has no use for one of its streams. False if it has none of this number.
-    pub fn stopped<T: Transport>(&mut self, stream: u64, out: &mut T) -> bool {
-        if self.live.unread.remove(&stream) {
+    /// The peer has no use for one of its streams. False if this subscription has no stream of this number.
+    pub fn stopped<T: Transport>(
+        &mut self,
+        stream: u64,
+        coalescer: &mut Coalescer,
+        slab: &mut StreamSlab,
+        streams: &mut Streams,
+        out: &mut T,
+    ) -> bool {
+        if self.work.unread.remove(&stream) {
+            streams.release(stream);
             return true;
         }
-        'sending: for _ in 0..self.live.sending.len() {
-            let Some(sending) = self.live.sending.pop_front() else { break };
+        'sending: for _ in 0..self.work.sending.len() {
+            let Some(sending) = self.work.sending.pop_front() else { break };
             if sending.half.stream() == stream {
-                sending.half.reset(&StreamError::Cancel, out);
+                let (half, key, prev, is_hist) = sending.release_data(coalescer, slab);
+                half.reset(&StreamError::Cancel, out);
+                streams.release(stream);
+                if is_hist {
+                    self.work.finish_historical(key);
+                }
+                self.work.mark_settled(prev_floor(prev, key), key.saturating_add(1));
+                self.work.recheck_live_done();
                 return true;
             }
-            self.live.sending.push_back(sending);
+            self.work.sending.push_back(sending);
         }
         false
     }
 
-    /// The peer has all of a stream that was finished. Until it does, it isn't told that the track ended, for then it knows which
-    /// groups are missing.
-    pub fn acked(&mut self, stream: u64) {
-        self.live.unread.remove(&stream);
+    /// Preempts one open Group Stream with `TOO_FAR_BEHIND` to free unidirectional stream credit for a higher-priority
+    /// subscription, and queues `SUBSCRIBE_DROP` (including `Permanent` for any known `Prev` gap, plus `Retryable` for `key`).
+    /// Returns true if this subscription owned `stream`.
+    pub fn preempt<T: Transport>(
+        &mut self,
+        stream: u64,
+        coalescer: &mut Coalescer,
+        slab: &mut StreamSlab,
+        streams: &mut Streams,
+        out: &mut T,
+    ) -> bool {
+        'sending: for _ in 0..self.work.sending.len() {
+            let Some(sending) = self.work.sending.pop_front() else { break };
+            if sending.half.stream() == stream {
+                let (half, key, prev, is_hist) = sending.release_data(coalescer, slab);
+                half.reset(&StreamError::TooFarBehind, out);
+                streams.release(stream);
+                if is_hist {
+                    self.work.finish_historical(key);
+                }
+                let live_low = self.work.live.as_ref().map(|r| r.low());
+                self.work.drop_group(prev, key, Reason::Retryable, live_low);
+                return true;
+            }
+            self.work.sending.push_back(sending);
+        }
+        false
     }
 
-    /// The next thing that the peer gets.
-    ///
-    /// Each step first makes sure that the permit is active. Once it isn't, all streams end at once with `Unauthorized`.
+    /// The peer acknowledged a finished Group Stream.
+    pub fn acked(&mut self, stream: u64, streams: &mut Streams) {
+        if self.work.unread.remove(&stream) {
+            streams.release(stream);
+        }
+    }
+
+    /// Advances this subscription one step. Checks the active `ScopeView` permit before any outgoing write.
     pub fn next<T: Transport>(
         &mut self,
         routes: &RouteNode,
-        view: &View<'_>,
-        slab: &StreamSlab,
-        now: Instant,
+        stock: &mut Stock<'_, '_>,
         streams: &mut Streams,
         out: &mut T,
     ) -> Served {
         let Some(pass) = Pass::check(routes, &self.permit) else {
-            self.live.cut(&StreamError::Unauthorized, out);
+            self.work.cut(&StreamError::Unauthorized, stock.coalescer, stock.desk.slab, Some(streams), out);
             return Served::Over;
         };
-        self.live.next(&pass, view, slab, now, streams, out)
+        self.work.next(&pass, stock, streams, out)
     }
 
-    /// Ends what is left of it, so.
-    pub fn close<T: Transport>(self, error: &StreamError, routes: &mut RouteNode, out: &mut T) {
-        let Serve { permit, mut live } = self;
-        live.cut(error, out);
-        let Live {
+    /// Ends everything remaining and releases every linear resource. Pass `None` for `streams` if the `Session` has already ended.
+    pub fn close<T: Transport>(
+        self,
+        error: &StreamError,
+        routes: &mut RouteNode,
+        coalescer: &mut Coalescer,
+        desk: &mut Desk<'_>,
+        mut streams: Option<&mut Streams>,
+        out: &mut T,
+    ) {
+        let Serve { permit, mut work } = self;
+        work.cut(error, coalescer, desk.slab, streams.as_deref_mut(), out);
+        let Work {
             half,
-            id: _,
+            id,
             base: _,
+            waiter: _,
             start: _,
+            end: _,
+            mode: _,
             priority: _,
             order: _,
             max_delay: _,
-            timing: _,
             ahead: _,
             waits: _,
-            reader: _,
-            from: _,
+            has_live: _,
+            is_initialized: _,
+            is_answered: _,
+            past,
+            past_done: _,
+            live: _,
+            live_done: _,
+            boundary: _,
+            live_threshold: _,
+            resolved_start: _,
+            resolved_end: _,
+            start_floor: _,
             drops: _,
-            parked: _,
-            passed: _,
+            ledger: _,
+            settled: _,
+            retracted: _,
+            parked_live: _,
+            pending_live,
+            pending_past,
             sending,
-            unread: _,
-        } = live;
+            unread,
+            pending_drops: _,
+            tail_proven: _,
+            tail_unproven: _,
+            historical_live: _,
+            track_ended: _,
+            upgrade_live: _,
+            live_gap_pending: _,
+            stop_passed_at: _,
+            stop_proven_floor: _,
+        } = work;
+        if let Some(streams) = streams {
+            streams.clear_wait(id);
+            for stream in unread {
+                streams.release(stream);
+            }
+        }
+        if let Some(ready) = pending_live {
+            ready.release(coalescer, desk.slab);
+        }
+        if let Some(ready) = pending_past {
+            ready.release(coalescer, desk.slab);
+        }
+        if let Some(past) = past {
+            past.close(coalescer, desk);
+        }
         if let Some(half) = half {
             half.reset(error, out);
         }
@@ -479,24 +1093,292 @@ impl Serve {
     }
 }
 
-impl Live {
-    fn cut<T: Transport>(&mut self, error: &StreamError, out: &mut T)
+impl Work {
+    fn cut<T: Transport>(
+        &mut self,
+        error: &StreamError,
+        coalescer: &mut Coalescer,
+        slab: &mut StreamSlab,
+        mut streams: Option<&mut Streams>,
+        out: &mut T,
+    )
         ensures { (self.new.half ≡ None) × (self.new.sending ≡ []) }
     {
+        if let Some(streams) = streams.as_deref_mut() {
+            streams.clear_wait(self.id);
+        }
         'sending: while let Some(sending) = self.sending.pop_front() {
-            sending.half.reset(error, out);
+            let stream = sending.half.stream();
+            let (half, _, _, _) = sending.release_data(coalescer, slab);
+            half.reset(error, out);
+            if let Some(streams) = streams.as_deref_mut() {
+                streams.release(stream);
+            }
+        }
+        self.historical_live.clear();
+        self.parked_live = None;
+        self.tail_proven.clear();
+        self.tail_unproven = None;
+        self.live_gap_pending = false;
+        self.stop_passed_at = None;
+        self.stop_proven_floor = None;
+        if let Some(ready) = self.pending_live.take() {
+            ready.release(coalescer, slab);
+        }
+        if let Some(ready) = self.pending_past.take() {
+            ready.release(coalescer, slab);
         }
         if let Some(half) = self.half.take() {
             half.reset(error, out);
         }
     }
 
+    fn set_past(&mut self, past: Past, coalescer: &mut Coalescer, desk: &mut Desk<'_>) {
+        if let Some(old) = self.past.replace(past) {
+            old.close(coalescer, desk);
+        }
+    }
+
+    fn finish_historical(&mut self, key: u64) {
+        'find: for at in 0..self.historical_live.len() {
+            if self.historical_live[at] == key {
+                self.historical_live.remove(at);
+                return;
+            }
+        }
+    }
+
+    fn max_delay_for(&self, key: u64) -> Option<Duration> {
+        if self.end.is_snapshot() {
+            return None;
+        }
+        let threshold = self.live_threshold?;
+        if key < threshold { None } else { millis(self.max_delay) }
+    }
+
+    fn past_sending_cap(&self) -> usize
+        ensures { result ≤ types.serve-MAX_SENDING }
+    {
+        if self.has_live && !self.live_done {
+            MAX_SENDING.saturating_sub(LIVE_SENDING_RESERVE)
+        } else {
+            MAX_SENDING
+        }
+    }
+
+    fn finish_past(&mut self) {
+        self.past_done = true;
+        // Once past backfill finishes on an open-ended subscription, `LiveReader` handles deduplication monotonically,
+        // so drop all historical ledger state to keep steady-state per-subscriber memory strictly O(1).
+        if self.resolved_end.is_none() {
+            self.ledger = Ledger::new();
+        }
+        self.recheck_live_done();
+    }
+
+    fn mark_ledger(&mut self, from: u64, to: u64, live_low: Option<u64>) {
+        if from >= to || (self.resolved_end.is_none() && self.past_done) {
+            return;
+        }
+        if self.resolved_end.is_none() && self.ledger.len() >= MAX_LEDGER {
+            if let Some(low) = live_low {
+                let floor = self.boundary.unwrap_or(low).min(low);
+                if floor < low {
+                    self.ledger.mark(floor, low);
+                }
+            }
+            if self.ledger.len() >= MAX_LEDGER {
+                return;
+            }
+        }
+        self.ledger.mark(from, to);
+    }
+
+    fn take_ledger(&mut self, key: u64, live_low: Option<u64>) -> bool {
+        if self.resolved_end.is_none() && self.past_done {
+            return true;
+        }
+        if self.resolved_end.is_none() && self.ledger.len() >= MAX_LEDGER {
+            if let Some(low) = live_low {
+                let floor = self.boundary.unwrap_or(low).min(low);
+                if floor < low {
+                    self.ledger.mark(floor, low);
+                }
+            }
+            if self.ledger.len() >= MAX_LEDGER {
+                return !self.ledger.has(key);
+            }
+        }
+        self.ledger.take(key)
+    }
+
+    fn mark_settled(&mut self, from: u64, to: u64) {
+        if self.resolved_end.is_some() && from < to {
+            self.settled.mark(from, to);
+        }
+    }
+
+    fn recheck_live_done(&mut self) {
+        let (Some(boundary), Some(stop)) = (self.boundary, self.resolved_end) else { return };
+        if self.settled.is_done(boundary, stop) {
+            self.live_done = true;
+            return;
+        }
+        if self.stop_passed_at.is_some() {
+            let proven_floor = self.stop_proven_floor.unwrap_or(stop);
+            if self.ledger.is_done(boundary, proven_floor) || self.settled.is_done(boundary, proven_floor) {
+                self.live_done = true;
+            }
+        }
+    }
+
+    /// Deduplicates single-key permanent retractions while keeping per-subscription memory bounded by `MAX_RETRACTED`.
+    fn mark_retracted(&mut self, key: u64, live_low: Option<u64>) -> bool {
+        if let Some(low) = live_low {
+            if self.retracted.first().is_some_and(|&first| first < low) {
+                self.retracted.pop_first();
+            }
+        }
+        if self.retracted.contains(&key) {
+            return false;
+        }
+        if self.retracted.len() >= MAX_RETRACTED {
+            self.retracted.pop_first();
+        }
+        self.retracted.insert(key)
+    }
+
+    /// Queues a `SUBSCRIBE_DROP`, coalescing adjacent/overlapping same-reason ranges. Returns false only if full.
+    fn queue_drop(&mut self, start: u64, end: u64, reason: Reason) -> bool {
+        let (s, e) = self.clip_span(start, end);
+        if s >= e {
+            return true;
+        }
+        if let Some(last) = self.pending_drops.back_mut() {
+            if last.2 == reason && last.0 <= e && s <= last.1 {
+                last.0 = last.0.min(s);
+                last.1 = last.1.max(e);
+                return true;
+            }
+        }
+        if self.pending_drops.len() < MAX_DROPS {
+            self.pending_drops.push_back((s, e, reason));
+            return true;
+        }
+        false
+    }
+
+    fn add_tail_proven(&mut self, start: u64, end: u64) {
+        let (s, e) = self.clip_span(start, end);
+        if s >= e {
+            return;
+        }
+        if let Some(last) = self.tail_proven.back_mut() {
+            if last.0 <= e && s <= last.1 {
+                last.0 = last.0.min(s);
+                last.1 = last.1.max(e);
+                return;
+            }
+        }
+        self.tail_proven.push_back((s, e));
+    }
+
+    fn add_tail_unproven(&mut self, start: u64, end: u64) {
+        let (s, e) = self.clip_span(start, end);
+        if s >= e {
+            return;
+        }
+        self.tail_unproven = Some(match self.tail_unproven {
+            Some((a, b)) => (a.min(s), b.max(e)),
+            None => (s, e),
+        });
+    }
+
+    /// Drops one group that will not be delivered cleanly, naming both any proven empty `Prev` gap (`Permanent`) and
+    /// `[key, key + 1)` (`reason`), marking `ledger` only for `Permanent` and `settled` only once queued.
+    fn drop_group(&mut self, prev: Prev, key: u64, reason: Reason, live_low: Option<u64>) {
+        let fresh = !reason.is_permanent() || self.mark_retracted(key, live_low);
+        let floor = prev_floor(prev, key);
+        if floor < key {
+            let (s, e) = self.clip_span(floor, key);
+            if s < e {
+                if self.resolved_end.is_some() {
+                    if let Some((gs, ge)) = self.settled.gap(s, e) {
+                        if ge == e && self.queue_drop(gs, ge, Reason::Permanent) {
+                            self.mark_ledger(gs, ge, live_low);
+                            self.settled.mark(gs, ge);
+                        } else {
+                            self.add_tail_proven(gs, e);
+                        }
+                    }
+                } else if fresh && self.queue_drop(s, e, Reason::Permanent) {
+                    self.mark_ledger(s, e, live_low);
+                }
+            }
+        }
+        if fresh {
+            let (s, e) = self.clip_span(key, key.saturating_add(1));
+            if s < e && self.queue_drop(s, e, reason) {
+                self.mark_settled(s, e);
+                if reason.is_permanent() {
+                    self.mark_ledger(s, e, live_low);
+                }
+            }
+        }
+        self.recheck_live_done();
+    }
+
+    /// Live track reached a group at or past bounded `stop`: record proven tail emptiness and start grace tracking for any
+    /// unproven keys below `stop`, finishing live immediately only once all lower keys are already accounted for.
+    fn pass_stop(&mut self, prev: id::Prev, boundary: u64, stop: u64, now: Instant) {
+        let floor = match prev {
+            id::Prev::First => Some(0),
+            id::Prev::Group(before) => Some(before.saturating_add(1)),
+            id::Prev::Unknown => None,
+        };
+        if let Some(floor) = floor {
+            let proven_from = floor.max(boundary);
+            if proven_from < stop {
+                self.add_tail_proven(proven_from, stop);
+            }
+            let cap = floor.min(stop);
+            self.stop_proven_floor = Some(match self.stop_proven_floor {
+                Some(prev_cap) => prev_cap.min(cap),
+                None => cap,
+            });
+        }
+        if self.stop_passed_at.is_none() {
+            self.stop_passed_at = Some(now);
+        }
+        self.recheck_live_done();
+    }
+
+    fn tell<T: Transport>(
+        &mut self,
+        _pass: &Pass<'_>,
+        msg: &SubscribeAnswer<'_>,
+        coalescer: &mut Coalescer,
+        slab: &mut StreamSlab,
+        streams: &mut Streams,
+        out: &mut T,
+    ) -> Served
+        ensures { (self.new.half ≡ self.old.half) ⊎ (self.new.half ≡ None) }
+    {
+        let is_said = match &self.half {
+            Some(half) => say(half, msg, out),
+            None => false,
+        };
+        if !is_said {
+            self.cut(&StreamError::Internal, coalescer, slab, Some(streams), out);
+            return Served::Over;
+        }
+        Served::Again
+    }
+
     fn next<T: Transport>(
         &mut self,
         pass: &Pass<'_>,
-        view: &View<'_>,
-        slab: &StreamSlab,
-        now: Instant,
+        stock: &mut Stock<'_, '_>,
         streams: &mut Streams,
         out: &mut T,
     ) -> Served {
@@ -508,124 +1390,905 @@ impl Live {
             half.write(&message, out);
             return Served::Again;
         }
-        let Some(facts) = view.facts else {
-            if view.is_failed() {
-                self.cut(&StreamError::Unroutable, out);
+        if !self.is_initialized {
+            return self.init(pass, stock, streams, out);
+        }
+        if let Some((start, end, reason)) = self.pending_drops.pop_front() {
+            if self.is_answered {
+                return self.tell(pass, &SubscribeAnswer::Drop { start, end, reason }, stock.coalescer, stock.desk.slab, streams, out);
+            }
+            self.pending_drops.push_front((start, end, reason));
+        }
+        let mut is_busy = false;
+        if let Some(facts) = stock.facts {
+            // Try to open any waiting live group first, then any waiting historical/past group.
+            if let Some(ready) = self.pending_live.take() {
+                if self.try_open(ready, facts, stock.coalescer, stock.desk.slab, streams, out) {
+                    is_busy = true;
+                }
+            } else {
+                streams.clear_wait_tier(self.id, true);
+            }
+            if let Some(ready) = self.pending_past.take() {
+                if self.try_open(ready, facts, stock.coalescer, stock.desk.slab, streams, out) {
+                    is_busy = true;
+                }
+            } else {
+                streams.clear_wait_tier(self.id, false);
+            }
+            // Step all currently open uni Group Streams.
+            let source = stock.source;
+            let now = stock.desk.now;
+            let timing = self.mode.is_timing();
+            'sending: for _ in 0..self.sending.len() {
+                let Some(mut sending) = self.sending.pop_front() else { break };
+                let delay = if sending.is_historical_live { None } else { self.max_delay_for(sending.key) };
+                match sending.next(pass, source.as_ref(), facts, delay, timing, stock.coalescer, stock.desk.slab, now, out) {
+                    Going::On => {
+                        is_busy = true;
+                        self.sending.push_back(sending);
+                    }
+                    Going::Wait => self.sending.push_back(sending),
+                    Going::Over { end_ts } => {
+                        let stream = sending.half.stream();
+                        let (half, key, prev, is_hist) = sending.release_data(stock.coalescer, stock.desk.slab);
+                        if is_hist {
+                            self.finish_historical(key);
+                        }
+                        self.mark_settled(prev_floor(prev, key), key.saturating_add(1));
+                        if let Some(end_ts) = end_ts {
+                            let live_low = self.live.as_ref().map(|r| r.low());
+                            self.mark_ledger(key.saturating_add(1), end_ts, live_low);
+                            self.mark_settled(key.saturating_add(1), end_ts);
+                        }
+                        self.recheck_live_done();
+                        self.unread.insert(stream);
+                        streams.mark_finished(stream);
+                        half.finish(out);
+                        return Served::Again;
+                    }
+                    Going::Lost(error) => {
+                        let stream = sending.half.stream();
+                        let (half, key, prev, is_hist) = sending.release_data(stock.coalescer, stock.desk.slab);
+                        if is_hist {
+                            self.finish_historical(key);
+                        }
+                        half.reset(&error, out);
+                        streams.release(stream);
+                        let reason = if error == StreamError::Skip { Reason::Permanent } else { Reason::Retryable };
+                        let live_low = self.live.as_ref().map(|r| r.low());
+                        self.drop_group(prev, key, reason, live_low);
+                        return Served::Again;
+                    }
+                }
+            }
+        }
+        // Poll Live BEFORE Past once `SUBSCRIBE_OK` is sent, so live groups claim freed slots ahead of historical backfill.
+        if self.is_answered && (!self.live_done || self.parked_live.is_some()) {
+            match self.step_live(pass, stock, streams, out) {
+                Served::Again => return Served::Again,
+                Served::Over => return Served::Over,
+                Served::Pending => {}
+            }
+        }
+        // Poll Past (cache + coalesced streaming pulls, or `Mode::Info` locate).
+        if !self.past_done {
+            match self.step_past(pass, stock, streams, out) {
+                Served::Again => return Served::Again,
+                Served::Over => return Served::Over,
+                Served::Pending => {}
+            }
+        }
+        // Drain proven-empty and unproven tail ranges one gap at a time once past is done and all groups finished sending.
+        if self.is_answered
+            && self.past_done
+            && self.sending.is_empty()
+            && self.pending_live.is_none()
+            && self.pending_past.is_none()
+            && self.parked_live.is_none()
+        {
+            if let Some((from, to)) = self.tail_proven.pop_front() {
+                if let Some((gs, ge)) = self.settled.gap(from, to) {
+                    if ge < to {
+                        self.tail_proven.push_front((ge, to));
+                    }
+                    let live_low = self.live.as_ref().map(|r| r.low());
+                    self.mark_ledger(gs, ge, live_low);
+                    self.mark_settled(gs, ge);
+                    self.recheck_live_done();
+                    return self.tell(
+                        pass,
+                        &SubscribeAnswer::Drop { start: gs, end: ge, reason: Reason::Permanent },
+                        stock.coalescer,
+                        stock.desk.slab,
+                        streams,
+                        out,
+                    );
+                }
+                return Served::Again;
+            }
+            if let Some((from, to)) = self.tail_unproven.take() {
+                if let Some((gs, ge)) = self.settled.gap(from, to) {
+                    if ge < to {
+                        self.tail_unproven = Some((ge, to));
+                    }
+                    self.mark_settled(gs, ge);
+                    self.recheck_live_done();
+                    return self.tell(
+                        pass,
+                        &SubscribeAnswer::Drop { start: gs, end: ge, reason: Reason::Retryable },
+                        stock.coalescer,
+                        stock.desk.slab,
+                        streams,
+                        out,
+                    );
+                }
+                return Served::Again;
+            }
+        }
+        // Check completion once both past and live are done and all streams are acked.
+        if self.is_answered
+            && self.past_done
+            && self.live_done
+            && self.pending_drops.is_empty()
+            && self.tail_proven.is_empty()
+            && self.tail_unproven.is_none()
+            && self.pending_live.is_none()
+            && self.pending_past.is_none()
+            && self.parked_live.is_none()
+            && self.sending.is_empty()
+            && self.unread.is_empty()
+        {
+            return self.complete(pass, stock, streams, out);
+        }
+        if is_busy { Served::Again } else { Served::Pending }
+    }
+
+    fn init<T: Transport>(
+        &mut self,
+        pass: &Pass<'_>,
+        stock: &mut Stock<'_, '_>,
+        streams: &mut Streams,
+        out: &mut T,
+    ) -> Served {
+        let Some(source) = stock.source else {
+            self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
+            return Served::Over;
+        };
+        let Some(facts) = stock.facts else {
+            if source.is_failed() {
+                self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
                 return Served::Over;
             }
             return Served::Pending;
         };
-        if self.reader.is_none() {
-            return self.answer(pass, view, facts, out);
-        }
-        if let Some((start, end)) = self.passed.take() {
-            return self.tell(pass, &SubscribeAnswer::Drop { start, end }, out);
-        }
-        let mut is_busy = false;
-        'sending: for _ in 0..self.sending.len() {
-            let Some(mut sending) = self.sending.pop_front() else { break };
-            match sending.next(pass, view, facts, self.max_delay, self.timing, slab, now, out) {
-                Going::On => {
-                    is_busy = true;
-                    self.sending.push_back(sending);
-                }
-                Going::Wait => self.sending.push_back(sending),
-                Going::Over => {
-                    let Sending { half, key: _, at: _, group: _, is_said: _ } = sending;
-                    self.unread.insert(half.stream());
-                    half.finish(out);
-                    return Served::Again;
-                }
-                Going::Lost(error) => {
-                    let Sending { half, key, at: _, group: _, is_said: _ } = sending;
-                    let is_skip = error == StreamError::Skip;
-                    half.reset(&error, out);
-                    // That may lose the GROUP too. A skip follows by itself.
-                    if is_skip {
-                        return Served::Again;
-                    }
-                    return self.tell(pass, &SubscribeAnswer::Drop { start: key, end: key.saturating_add(1) }, out);
-                }
+        let Some(latest) = source.live_key() else {
+            if source.is_failed() {
+                self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
+                return Served::Over;
             }
-        }
-        if let Some(Dropped { start, end, permanent: _ }) = view.next_drop(&mut self.drops) {
-            // Those before it began may be old ones, which aren't its.
-            let start = start.max(self.from);
-            if start < end {
-                return self.tell(pass, &SubscribeAnswer::Drop { start, end }, out);
+            return Served::Pending;
+        };
+        self.is_initialized = true;
+        self.drops = source.drops();
+        let resolved_end = match self.end {
+            End::None => None,
+            End::Latest => latest.map(|l| l.saturating_add(1)),
+            End::BeforeLatest => latest,
+            End::Key(k) | End::Time(k) => Some(k.saturating_add(1)),
+            End::BeforeKey(k) => Some(k),
+        };
+        self.resolved_end = resolved_end;
+
+        // `Mode::Info`: zero GROUP streams; answer immediately unless we need Past::locate for Oldest/Time/LiveBack.
+        if self.mode.is_info() {
+            self.live_done = true;
+            let direct = latest.is_none() || matches!(self.start, Start::Latest | Start::Key(_) | Start::Position { .. });
+            if direct {
+                let start = match (latest, self.start) {
+                    (None, _) => None,
+                    (Some(l), Start::Latest) => Some(l),
+                    (Some(l), Start::Key(k) | Start::Position { group: k, .. }) if k < u64::MAX && k <= l => Some(k),
+                    _ => None,
+                };
+                self.resolved_start = start;
+                self.past_done = true;
+                self.is_answered = true;
+                let ok = SubscribeOk { info: facts.info(), start, end: resolved_end, track_end: stock.track_end, largest: latest };
+                return self.tell(pass, &SubscribeAnswer::Ok(ok), stock.coalescer, stock.desk.slab, streams, out);
             }
+            let span = Span { from: past_start(self.start), end: past_end(self.end), order: way(self.order) };
+            self.set_past(Past::locate(self.waiter, span, self.priority), stock.coalescer, stock.desk);
+            self.past_done = false;
             return Served::Again;
         }
-        if let Some((id, first)) = self.parked {
-            let track = view.track();
-            match track.and_then(|track| track.frames(id.key())) {
-                Some((_, next)) if next >= first => {
-                    self.parked = None;
-                    return self.open(id, first, facts, streams, out);
-                }
-                Some(_) if track.is_some_and(|track| track.end_of(id.key()).is_none()) => {}
-                _ => {
-                    self.parked = None;
-                    let (start, end) = (id.key(), id.key().saturating_add(1));
-                    return self.tell(pass, &SubscribeAnswer::Drop { start, end }, out);
+
+        // Empty live track: always send SUBSCRIBE_OK immediately.
+        let Some(live_edge) = latest else {
+            self.resolved_start = None;
+            self.start_floor = requested_floor(self.start);
+            self.past_done = true;
+            self.live_threshold = if self.end.is_snapshot() { None } else { Some(0) };
+            let from = match self.start {
+                Start::Key(k) | Start::Position { group: k, .. } => k,
+                _ => 0,
+            };
+            self.boundary = Some(from);
+            let is_empty = self.end.is_snapshot() || resolved_end.is_some_and(|stop| stop == 0 || from >= stop);
+            if is_empty {
+                self.live_done = true;
+            } else {
+                self.live = Some(LiveReader::new(from, None));
+                self.live_done = false;
+            }
+            self.is_answered = true;
+            let ok = SubscribeOk { info: facts.info(), start: None, end: resolved_end, track_end: stock.track_end, largest: None };
+            return self.tell(pass, &SubscribeAnswer::Ok(ok), stock.coalescer, stock.desk.slab, streams, out);
+        };
+
+        // Non-empty live track.
+        let mut boundary = match (self.start, self.end) {
+            (Start::Position { group, .. }, End::None) => live_edge.max(group),
+            (Start::Key(k) | Start::Position { group: k, .. }, _) if k > live_edge => k,
+            _ => live_edge,
+        };
+        // If `Position(G, f)` is already held intact in LiveTrack from `<= f`, serve directly from LiveTrack.
+        if let Start::Position { group, frame } = self.start {
+            if group < live_edge {
+                if source.track().and_then(|t| t.frames(group)).is_some_and(|(first, _)| first <= frame) {
+                    boundary = group;
                 }
             }
         }
-        let next = self.next_group(pass, view, facts, now, streams, out);
-        if next == Served::Pending && is_busy { Served::Again } else { next }
+        let threshold = match (self.start, self.end) {
+            (_, end) if end.is_snapshot() => None,
+            (Start::Position { group, .. }, End::None) => Some(group),
+            _ => Some(live_edge),
+        };
+        self.boundary = Some(boundary);
+        self.live_threshold = threshold;
+
+        let past_limit = match resolved_end {
+            Some(stop) => stop.min(boundary),
+            None => boundary,
+        };
+        let needs_live = resolved_end.is_none_or(|stop| stop > boundary)
+            && !matches!((self.start, resolved_end), (Start::Latest, Some(stop)) if live_edge >= stop);
+        if needs_live {
+            self.live = Some(LiveReader::new(boundary, None));
+            self.live_done = false;
+        } else {
+            self.live_done = true;
+        }
+
+        match self.start {
+            Start::Latest => {
+                self.resolved_start = Some(live_edge);
+                self.start_floor = live_edge;
+                self.past_done = true;
+                self.is_answered = true;
+                let ok = SubscribeOk {
+                    info: facts.info(),
+                    start: Some(live_edge),
+                    end: resolved_end,
+                    track_end: stock.track_end,
+                    largest: Some(live_edge),
+                };
+                self.tell(pass, &SubscribeAnswer::Ok(ok), stock.coalescer, stock.desk.slab, streams, out)
+            }
+            Start::Key(k) | Start::Position { group: k, .. } => {
+                let start = if k == u64::MAX || k > live_edge { None } else { Some(k) };
+                self.resolved_start = start;
+                self.start_floor = k;
+                if resolved_end.is_some_and(|stop| k >= stop) {
+                    self.past_done = true;
+                    self.live = None;
+                    self.live_done = true;
+                } else if k < past_limit {
+                    let from = past_start(self.start);
+                    let mut p = Past::serve(
+                        self.waiter,
+                        Span { from, end: span::End::Before(past_limit), order: way(self.order) },
+                        self.priority,
+                    );
+                    p.join(past_limit);
+                    self.set_past(p, stock.coalescer, stock.desk);
+                    self.past_done = false;
+                } else {
+                    self.past_done = true;
+                }
+                self.is_answered = true;
+                let ok = SubscribeOk {
+                    info: facts.info(),
+                    start,
+                    end: resolved_end,
+                    track_end: stock.track_end,
+                    largest: Some(live_edge),
+                };
+                self.tell(pass, &SubscribeAnswer::Ok(ok), stock.coalescer, stock.desk.slab, streams, out)
+            }
+            Start::Oldest | Start::Time(_) | Start::LiveBack(_) => {
+                let normalized = span::normalize(
+                    past_start(self.start),
+                    stock.live,
+                    stock.desk.shard,
+                    stock.desk.number,
+                    stock.desk.now,
+                );
+                let skip_past = match normalized {
+                    span::Start::Key(k) if k >= past_limit => Some(k),
+                    _ if past_limit == 0 && live_edge == 0 => Some(0),
+                    _ => None,
+                };
+                if let Some(k) = skip_past {
+                    self.resolved_start = Some(k);
+                    self.start_floor = k;
+                    self.past_done = true;
+                    self.is_answered = true;
+                    let ok = SubscribeOk {
+                        info: facts.info(),
+                        start: Some(k),
+                        end: resolved_end,
+                        track_end: stock.track_end,
+                        largest: Some(live_edge),
+                    };
+                    return self.tell(pass, &SubscribeAnswer::Ok(ok), stock.coalescer, stock.desk.slab, streams, out);
+                }
+                if past_limit == 0 {
+                    let span = Span { from: normalized, end: span::End::Latest, order: way(self.order) };
+                    self.set_past(Past::locate(self.waiter, span, self.priority), stock.coalescer, stock.desk);
+                } else {
+                    let mut p = Past::serve(
+                        self.waiter,
+                        Span { from: normalized, end: span::End::Before(past_limit), order: way(self.order) },
+                        self.priority,
+                    );
+                    p.join(past_limit);
+                    self.set_past(p, stock.coalescer, stock.desk);
+                }
+                self.past_done = false;
+                Served::Again
+            }
+        }
     }
 
-    fn next_group<T: Transport>(
+    fn step_past<T: Transport>(
         &mut self,
         pass: &Pass<'_>,
-        view: &View<'_>,
-        facts: &Facts,
-        now: Instant,
+        stock: &mut Stock<'_, '_>,
         streams: &mut Streams,
         out: &mut T,
     ) -> Served {
-        if self.sending.len().saturating_add(self.unread.len()) >= MAX_SENDING {
+        if self.pending_drops.len() >= DROP_PAUSE || self.sending.len().saturating_add(self.unread.len()) >= MAX_SENDING {
             return Served::Pending;
         }
-        let Some(reader) = &mut self.reader else { return Served::Pending };
-        match view.next_group(reader, now) {
-            Next::Group(id) => {
-                let from = match self.start {
-                    Some((group, frame)) if group == id.key() => frame,
+        let in_flight = self.sending.len().saturating_add(self.unread.len());
+        let past_cap = self.past_sending_cap();
+        let live_low = self.live.as_ref().map(|r| r.low());
+        // Stream open live groups below `boundary` directly from `LiveTrack` rather than snapshotting/fetching.
+        if self.is_answered {
+            if let (Some(source), Some(facts), Some(boundary)) = (stock.source, stock.facts, self.boundary) {
+                let limit = match self.resolved_end {
+                    Some(stop) => stop.min(boundary),
+                    None => boundary,
+                };
+                if self.start_floor < limit {
+                    'intact: for id in source.open_intact(self.start_floor, limit) {
+                        let key = id.key();
+                        if self.ledger.has(key) || self.historical_live.contains(&key) {
+                            continue;
+                        }
+                        let is_hist = self.live_threshold.is_some_and(|t| key < t);
+                        let is_live = !is_hist;
+                        if (is_live && self.pending_live.is_some())
+                            || (!is_live && (self.pending_past.is_some() || in_flight >= past_cap))
+                        {
+                            continue;
+                        }
+                        self.pass_prev(id, live_low);
+                        if !self.take_ledger(key, live_low) {
+                            continue;
+                        }
+                        if let Some(delay) = self.max_delay_for(key) {
+                            if is_expired(key, delay, &source, stock.desk.now) {
+                                self.drop_group(wire_prev(id.prev()), key, Reason::Retryable, live_low);
+                                return Served::Again;
+                            }
+                        }
+                        let first = match self.start {
+                            Start::Position { group, frame } if group == key => frame,
+                            _ => 0,
+                        };
+                        if is_hist && !self.historical_live.contains(&key) {
+                            self.historical_live.push(key);
+                        }
+                        let ready = Ready {
+                            key,
+                            prev: wire_prev(id.prev()),
+                            first,
+                            is_live,
+                            is_historical_live: is_hist,
+                            feed: Feed::Live,
+                        };
+                        self.try_open(ready, facts, stock.coalescer, stock.desk.slab, streams, out);
+                        return Served::Again;
+                    }
+                }
+            }
+        }
+        if self.pending_past.is_some() || in_flight >= past_cap {
+            return Served::Pending;
+        }
+        let Some(past) = &mut self.past else {
+            self.finish_past();
+            return Served::Again;
+        };
+        let step = past.poll(stock.live, stock.coalescer, stock.desk);
+        match step {
+            PastStep::Waiting => Served::Pending,
+            PastStep::Again => Served::Again,
+            PastStep::Span { start, end } => {
+                if self.is_answered {
+                    return Served::Again;
+                }
+                let Some(facts) = stock.facts else {
+                    self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
+                    return Served::Over;
+                };
+                let largest = if self.has_live {
+                    stock.source.and_then(|s| s.live_key()).flatten().or_else(|| stock.largest.flatten())
+                } else {
+                    match (stock.largest, self.end) {
+                        (Some(l), _) => l,
+                        (None, End::Latest) if end > 0 => Some(end.saturating_sub(1)),
+                        (None, End::BeforeLatest) => {
+                            if end == 0 && stock.coalescer.edge(self.waiter) == Some(fetch_coalesce::Edge::Below(0)) {
+                                None
+                            } else {
+                                Some(end)
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                let is_empty_track = largest.is_none()
+                    && (stock.track_end == Some(0)
+                        || stock.coalescer.edge(self.waiter) == Some(fetch_coalesce::Edge::Below(0))
+                        || (stock.largest == Some(None) && start >= end));
+                let resolved_end = if self.has_live {
+                    self.resolved_end
+                } else {
+                    match self.end {
+                        End::None => None,
+                        End::Key(k) | End::Time(k) => Some(k.saturating_add(1)),
+                        End::BeforeKey(k) => Some(k),
+                        End::Latest => if is_empty_track { None } else { Some(largest.map_or(end, |l| l.saturating_add(1))) },
+                        End::BeforeLatest => if is_empty_track { None } else { Some(largest.unwrap_or(end)) },
+                    }
+                };
+                let resolved_start = if is_empty_track {
+                    None
+                } else if matches!(self.start, Start::Key(_) | Start::Position { .. }) {
+                    if start == u64::MAX || largest.is_some_and(|l| start > l) { None } else { Some(start) }
+                } else if self.has_live {
+                    Some(start)
+                } else if start < end
+                    || largest.is_some_and(|l| start <= l)
+                    || stock.desk.shard.group(stock.desk.number, start).is_some()
+                {
+                    Some(start)
+                } else {
+                    None
+                };
+                self.resolved_start = resolved_start;
+                self.resolved_end = resolved_end;
+                self.start_floor = resolved_start.unwrap_or(requested_floor(self.start));
+                self.is_answered = true;
+                if self.mode.is_info() {
+                    self.finish_past();
+                    self.live_done = true;
+                } else if !self.has_live && stock.track_end.is_none() {
+                    if let Some(stop) = resolved_end {
+                        if is_empty_track || end < stop {
+                            let from = if is_empty_track { self.start_floor } else { self.start_floor.max(end) };
+                            if from < stop {
+                                self.upgrade_live = Some(from);
+                                self.live_done = false;
+                            }
+                        } else if resolved_start.is_none() && start >= end && self.start_floor < stop {
+                            if self.queue_drop(self.start_floor, stop, Reason::Permanent) {
+                                self.mark_ledger(self.start_floor, stop, live_low);
+                                self.mark_settled(self.start_floor, stop);
+                            }
+                        }
+                    }
+                }
+                let ok = SubscribeOk {
+                    info: facts.info(),
+                    start: resolved_start,
+                    end: resolved_end,
+                    track_end: stock.track_end,
+                    largest,
+                };
+                self.tell(pass, &SubscribeAnswer::Ok(ok), stock.coalescer, stock.desk.slab, streams, out)
+            }
+            PastStep::Group(group) => {
+                let key = group.key();
+                if self.mode.is_info() || !self.is_in_span(key) || !self.take_ledger(key, live_low) {
+                    group.release(stock.desk.slab);
+                    return Served::Again;
+                }
+                let prev = held_wire_prev(group.prev());
+                self.mark_ledger(group.prev().floor(key), key, live_low);
+                if let (Some(delay), Some(source)) = (self.max_delay_for(key), stock.source) {
+                    if is_expired(key, delay, &source, stock.desk.now) {
+                        group.release(stock.desk.slab);
+                        self.drop_group(prev, key, Reason::Retryable, live_low);
+                        return Served::Again;
+                    }
+                }
+                let Some(facts) = stock.facts else {
+                    group.release(stock.desk.slab);
+                    self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
+                    return Served::Over;
+                };
+                let first = match self.start {
+                    Start::Position { group: g, frame } if g == key => frame,
                     _ => 0,
                 };
-                let (first, next) = match view.track().and_then(|track| track.frames(id.key())) {
+                let ready = Ready {
+                    key,
+                    prev,
+                    first,
+                    is_live: false,
+                    is_historical_live: false,
+                    feed: Feed::Held(group),
+                };
+                self.try_open(ready, facts, stock.coalescer, stock.desk.slab, streams, out);
+                Served::Again
+            }
+            PastStep::Stream { key, prev, first_frame } => {
+                if self.mode.is_info() || !self.is_in_span(key) || !self.take_ledger(key, live_low) {
+                    stock.coalescer.detach_pull(self.waiter, key, stock.desk.slab);
+                    return Served::Again;
+                }
+                let wire = held_wire_prev(prev);
+                self.mark_ledger(prev.floor(key), key, live_low);
+                if let (Some(delay), Some(source)) = (self.max_delay_for(key), stock.source) {
+                    if is_expired(key, delay, &source, stock.desk.now) {
+                        stock.coalescer.detach_pull(self.waiter, key, stock.desk.slab);
+                        self.drop_group(wire, key, Reason::Retryable, live_low);
+                        return Served::Again;
+                    }
+                }
+                let Some(facts) = stock.facts else {
+                    stock.coalescer.detach_pull(self.waiter, key, stock.desk.slab);
+                    self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
+                    return Served::Over;
+                };
+                let first = match self.start {
+                    Start::Position { group: g, frame } if g == key => frame.max(first_frame),
+                    _ => first_frame,
+                };
+                let ready = Ready {
+                    key,
+                    prev: wire,
+                    first,
+                    is_live: false,
+                    is_historical_live: false,
+                    feed: Feed::Pulled { waiter: self.waiter },
+                };
+                self.try_open(ready, facts, stock.coalescer, stock.desk.slab, streams, out);
+                Served::Again
+            }
+            PastStep::Drop { start, end, permanent } => {
+                let (s, e) = self.clip_span(start, end);
+                if s < e {
+                    if permanent {
+                        self.mark_ledger(s, e, live_low);
+                    }
+                    self.mark_settled(s, e);
+                    self.recheck_live_done();
+                    let reason = if permanent { Reason::Permanent } else { Reason::Retryable };
+                    return self.tell(
+                        pass,
+                        &SubscribeAnswer::Drop { start: s, end: e, reason },
+                        stock.coalescer,
+                        stock.desk.slab,
+                        streams,
+                        out,
+                    );
+                }
+                Served::Again
+            }
+            PastStep::Refused { start, end } => {
+                if !self.is_answered {
+                    self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
+                    return Served::Over;
+                }
+                let (s, e) = self.clip_span(start, end);
+                if s < e {
+                    self.mark_settled(s, e);
+                    self.recheck_live_done();
+                    return self.tell(
+                        pass,
+                        &SubscribeAnswer::Drop { start: s, end: e, reason: Reason::Retryable },
+                        stock.coalescer,
+                        stock.desk.slab,
+                        streams,
+                        out,
+                    );
+                }
+                Served::Again
+            }
+            PastStep::Done => {
+                self.finish_past();
+                Served::Again
+            }
+        }
+    }
+
+    fn step_live<T: Transport>(
+        &mut self,
+        pass: &Pass<'_>,
+        stock: &mut Stock<'_, '_>,
+        streams: &mut Streams,
+        out: &mut T,
+    ) -> Served {
+        if self.pending_drops.len() >= DROP_PAUSE {
+            return Served::Pending;
+        }
+        let (Some(source), Some(facts)) = (stock.source, stock.facts) else {
+            self.live_done = true;
+            return Served::Again;
+        };
+        let boundary = self.boundary.unwrap_or(0);
+        let stop = self.resolved_end.unwrap_or(u64::MAX);
+
+        // After upgrading from a cold pull to a live line, wait for the original pull to finish and pull `[boundary, live_edge)`
+        // if the attached live line starts above `boundary`.
+        if self.live_gap_pending {
+            if !self.past_done {
+                return Served::Pending;
+            }
+            let Some(live_edge_opt) = source.live_key() else {
+                if source.is_failed() {
+                    self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
+                    return Served::Over;
+                }
+                return Served::Pending;
+            };
+            self.live_gap_pending = false;
+            if let Some(live_edge) = live_edge_opt {
+                let has_boundary = source.track().and_then(|t| t.frames(boundary)).is_some();
+                if live_edge > boundary && !has_boundary {
+                    let gap_end = self.resolved_end.map_or(live_edge, |stop| stop.min(live_edge));
+                    if boundary < gap_end {
+                        let mut p = Past::serve(
+                            self.waiter,
+                            Span { from: span::Start::Key(boundary), end: span::End::Before(gap_end), order: way(self.order) },
+                            self.priority,
+                        );
+                        p.join(gap_end);
+                        self.set_past(p, stock.coalescer, stock.desk);
+                        self.past_done = false;
+                        self.boundary = Some(gap_end);
+                        self.live = Some(LiveReader::new(gap_end, None));
+                        if self.resolved_end.is_some_and(|stop| gap_end >= stop) {
+                            self.live_done = true;
+                        }
+                        return Served::Again;
+                    }
+                }
+            }
+        }
+
+        if let Some((id, first)) = self.parked_live {
+            let key = id.key();
+            let live_low = self.live.as_ref().map(|r| r.low());
+            if let Some(delay) = self.max_delay_for(key) {
+                if is_expired(key, delay, &source, stock.desk.now) {
+                    self.parked_live = None;
+                    self.drop_group(wire_prev(id.prev()), key, Reason::Retryable, live_low);
+                    return Served::Again;
+                }
+            }
+            let track = source.track();
+            match track.and_then(|t| t.frames(key)) {
+                Some((_, next)) if next >= first => {
+                    if self.pending_live.is_none() && self.sending.len().saturating_add(self.unread.len()) < MAX_SENDING {
+                        self.parked_live = None;
+                        let ready = Ready {
+                            key,
+                            prev: wire_prev(id.prev()),
+                            first,
+                            is_live: true,
+                            is_historical_live: false,
+                            feed: Feed::Live,
+                        };
+                        self.try_open(ready, facts, stock.coalescer, stock.desk.slab, streams, out);
+                        return Served::Again;
+                    }
+                }
+                Some(_) if track.is_some_and(|t| t.end_of(key).is_none()) => {
+                    // Still awaiting frame `first`; fall through to `next_group` so later groups stream with zero HoLB.
+                }
+                _ => {
+                    self.parked_live = None;
+                    self.drop_group(wire_prev(id.prev()), key, Reason::Retryable, live_low);
+                    return Served::Again;
+                }
+            }
+        }
+
+        if self.live_done {
+            if source.is_failed()
+                && self.sending.is_empty()
+                && self.pending_live.is_none()
+                && self.pending_past.is_none()
+            {
+                self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
+                return Served::Over;
+            }
+            return Served::Pending;
+        }
+
+        if self.pending_live.is_some() || self.sending.len().saturating_add(self.unread.len()) >= MAX_SENDING {
+            return Served::Pending;
+        }
+
+        let Some(reader) = &mut self.live else {
+            self.live_done = true;
+            return Served::Again;
+        };
+        let next = source.next_group(reader, stock.desk.now);
+        let live_low = Some(reader.low());
+        match next {
+            Next::Group(id) if id.key() >= stop => {
+                self.pass_stop(id.prev(), boundary, stop, stock.desk.now);
+                Served::Again
+            }
+            Next::Group(id) => {
+                let key = id.key();
+                self.pass_prev(id, live_low);
+                if !self.take_ledger(key, live_low) {
+                    return Served::Again;
+                }
+                if let Some(delay) = self.max_delay_for(key) {
+                    if is_expired(key, delay, &source, stock.desk.now) {
+                        self.drop_group(wire_prev(id.prev()), key, Reason::Retryable, live_low);
+                        return Served::Again;
+                    }
+                }
+                self.recheck_live_done();
+                let from = match self.start {
+                    Start::Position { group, frame } if group == key => frame,
+                    _ => 0,
+                };
+                let (first, next) = match source.track().and_then(|track| track.frames(key)) {
                     Some((first, next)) => (first.max(from), next),
                     None => (from, from),
                 };
                 if next < first {
-                    self.parked = Some((id, first));
+                    self.parked_live = Some((id, first));
                     return Served::Again;
                 }
-                self.open(id, first, facts, streams, out)
+                let ready = Ready {
+                    key,
+                    prev: wire_prev(id.prev()),
+                    first,
+                    is_live: true,
+                    is_historical_live: false,
+                    feed: Feed::Live,
+                };
+                self.try_open(ready, facts, stock.coalescer, stock.desk.slab, streams, out);
+                Served::Again
             }
             Next::Skipped(id) => {
-                self.tell(pass, &SubscribeAnswer::Skip { key: id.key(), prev: wire_prev(id.prev()) }, out)
+                let key = id.key();
+                if key >= stop {
+                    self.pass_stop(id.prev(), boundary, stop, stock.desk.now);
+                    return Served::Again;
+                }
+                self.pass_prev(id, live_low);
+                self.drop_group(wire_prev(id.prev()), key, Reason::Permanent, live_low);
+                Served::Again
             }
-            Next::Dropped { start, end } => self.tell(pass, &SubscribeAnswer::Drop { start, end }, out),
-            Next::End(TrackEnd { last_key, end_ts }) => {
-                if !self.sending.is_empty() || !self.unread.is_empty() || self.parked.is_some() {
-                    return Served::Pending;
+            Next::Dropped { start, end } => {
+                let s = start.max(boundary);
+                let e = end.min(stop);
+                if s < e {
+                    self.mark_settled(s, e);
+                    self.recheck_live_done();
+                    return self.tell(
+                        pass,
+                        &SubscribeAnswer::Drop { start: s, end: e, reason: Reason::Retryable },
+                        stock.coalescer,
+                        stock.desk.slab,
+                        streams,
+                        out,
+                    );
                 }
-                let end_ts = if last_key.is_some() { end_ts } else { None };
-                self.tell(pass, &SubscribeAnswer::End { last_key, end_ts }, out);
-                if let Some(half) = self.half.take() {
-                    half.finish(out);
+                Served::Again
+            }
+            Next::End(end) => {
+                if let Some(Dropped { start, end: drop_end, permanent }) = source.next_drop(&mut self.drops) {
+                    let s = start.max(boundary);
+                    let e = drop_end.min(stop);
+                    if s < e {
+                        if permanent {
+                            if s.saturating_add(1) == e && !self.mark_retracted(s, live_low) {
+                                return Served::Again;
+                            }
+                            self.mark_ledger(s, e, live_low);
+                        }
+                        self.mark_settled(s, e);
+                        let reason = if permanent { Reason::Permanent } else { Reason::Retryable };
+                        return self.tell(
+                            pass,
+                            &SubscribeAnswer::Drop { start: s, end: e, reason },
+                            stock.coalescer,
+                            stock.desk.slab,
+                            streams,
+                            out,
+                        );
+                    }
+                    return Served::Again;
                 }
-                Served::Over
+                self.track_ended = Some(end);
+                self.live_done = true;
+                Served::Again
             }
             Next::Closed => {
-                self.cut(&StreamError::Unroutable, out);
+                self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
                 Served::Over
             }
             Next::Pending => {
-                if view.is_failed() && self.sending.is_empty() {
-                    self.cut(&StreamError::Unroutable, out);
+                // Poll source drops ONLY after `next_group` drains held groups, so merged Retryable spans never beat held groups.
+                if let Some(Dropped { start, end, permanent }) = source.next_drop(&mut self.drops) {
+                    let s = start.max(boundary);
+                    let e = end.min(stop);
+                    if s < e {
+                        if permanent {
+                            if s.saturating_add(1) == e && !self.mark_retracted(s, live_low) {
+                                return Served::Again;
+                            }
+                            self.mark_ledger(s, e, live_low);
+                        }
+                        self.mark_settled(s, e);
+                        self.recheck_live_done();
+                        let reason = if permanent { Reason::Permanent } else { Reason::Retryable };
+                        return self.tell(
+                            pass,
+                            &SubscribeAnswer::Drop { start: s, end: e, reason },
+                            stock.coalescer,
+                            stock.desk.slab,
+                            streams,
+                            out,
+                        );
+                    }
+                    return Served::Again;
+                }
+                // If a group past `stop` arrived earlier and left unproven lower keys, wait until the grace period elapses
+                // (or `LiveTrack`'s ring moves past `stop`) before settling remaining gaps as `Retryable`.
+                if let Some(passed_at) = self.stop_passed_at {
+                    let grace = self.max_delay_for(stop.saturating_sub(1)).unwrap_or(STOP_GRACE);
+                    let past_ring = live_low.is_some_and(|low| low >= stop);
+                    if past_ring || stock.desk.now.saturating_duration_since(passed_at) >= grace {
+                        let proven_floor = self.stop_proven_floor.unwrap_or(stop);
+                        if boundary < proven_floor {
+                            self.add_tail_unproven(boundary, proven_floor);
+                        }
+                        self.live_done = true;
+                        return Served::Again;
+                    }
+                }
+                if source.is_failed()
+                    && self.sending.is_empty()
+                    && self.pending_live.is_none()
+                    && self.pending_past.is_none()
+                {
+                    self.cut(&StreamError::Unroutable, stock.coalescer, stock.desk.slab, Some(streams), out);
                     return Served::Over;
                 }
                 Served::Pending
@@ -633,125 +2296,121 @@ impl Live {
         }
     }
 
-    /// Writes a message on the stream of the request.
-    fn tell<T: Transport>(&mut self, _pass: &Pass<'_>, msg: &SubscribeAnswer<'_>, out: &mut T) -> Served
-        ensures { (self.new.half ≡ self.old.half) ⊎ (self.new.half ≡ None) }
-    {
-        let is_said = match &self.half {
-            Some(half) => say(half, msg, out),
-            None => false,
-        };
-        if !is_said {
-            self.cut(&StreamError::Internal, out);
-            return Served::Over;
-        }
-        Served::Again
-    }
-
-    fn answer<T: Transport>(&mut self, pass: &Pass<'_>, view: &View<'_>, facts: &Facts, out: &mut T) -> Served {
-        let Some((live_key, passed)) = begin(view, self.start) else {
-            if view.is_failed() {
-                self.cut(&StreamError::Unroutable, out);
-                return Served::Over;
-            }
-            return Served::Pending;
-        };
-        self.from = live_key.unwrap_or(0);
-        self.reader = Some(Reader::new(self.from, millis(self.max_delay)));
-        self.passed = passed;
-        self.drops = view.drops();
-        let ok = SubscribeOk { info: facts.info(), live_key, track_end: view.track_end };
-        self.tell(pass, &SubscribeAnswer::Ok(ok), out)
-    }
-
-    /// Opens the stream of a group.
-    fn open<T: Transport>(
+    fn complete<T: Transport>(
         &mut self,
-        id: Id,
-        first: u64,
-        facts: &Facts,
+        pass: &Pass<'_>,
+        stock: &mut Stock<'_, '_>,
         streams: &mut Streams,
         out: &mut T,
     ) -> Served {
-        if self.sending.len().saturating_add(self.unread.len()) >= MAX_SENDING {
-            self.parked = Some((id, first));
-            return Served::Pending;
-        }
-        let key = id.key();
-        let half = streams.open(Open::Data(rank(self.priority, facts.priority, self.order, key)), out);
-        half.write(&varint(stream::GROUP.saturating_add(self.base as u64)), out);
-        let group = frame::Group { id: self.id, key, prev: wire_prev(id.prev()), first, has_ext: false };
-        self.sending.push_back(Sending { half, key, at: At::new(key, first), group, is_said: false });
-        Served::Again
-    }
-}
-
-impl Sending {
-    /// Goes on with the group.
-    fn next<T: Transport>(
-        &mut self,
-        pass: &Pass<'_>,
-        view: &View<'_>,
-        facts: &Facts,
-        max_delay: Option<u64>,
-        timing: bool,
-        slab: &StreamSlab,
-        now: Instant,
-        out: &mut T,
-    ) -> Going {
-        if self.half.is_full(out) {
-            return Going::Wait;
-        }
-        if !self.is_said {
-            self.group.has_ext = match view.next_frame(self.key, self.at.next, now, max_delay) {
-                Got::Frame { ts: _, frame: Some(frame) } => !timing && has_ext(frame.ext.as_ref(), Some(facts)),
-                Got::Frame { ts: _, frame: None } | Got::End(_) => false,
-                Got::Skipped => return Going::Lost(StreamError::Skip),
-                Got::Gone(error) => return Going::Lost(error),
-                Got::Pending => return Going::Wait,
-            };
-            self.is_said = true;
-            if !say(&self.half, &self.group, out) {
-                return Going::Lost(StreamError::Internal);
-            }
-            return Going::On;
-        }
-        match view.next_frame(self.key, self.at.next, now, max_delay) {
-            Got::Frame { ts, frame } => {
-                let Some(piece) = self.at.piece else {
-                    let shape = facts.shape(timing, self.group.has_ext);
-                    let (len, inflated, ext) = match frame {
-                        Some(frame) => (frame.payload.len() as u64, frame.inflated_size, ext_of(frame.ext.as_ref(), slab)),
-                        None => (0, None, None),
-                    };
-                    if !self.at.head(pass, shape, ts, len, inflated, ext, &self.half, out) {
-                        return Going::Lost(StreamError::MalformedTrack);
-                    }
-                    return Going::On;
+        let ended = self
+            .track_ended
+            .or(stock.ended)
+            .or_else(|| stock.source.and_then(|s| s.ended()))
+            .or_else(|| stock.track_end.map(|te| TrackEnd { last_key: te.checked_sub(1), end_ts: None }));
+        if let Some(stop) = self.resolved_end {
+            if !self.mode.is_info() {
+                let check_end = match ended {
+                    Some(TrackEnd { last_key, .. }) => stop.min(last_key.map_or(0, |k| k.saturating_add(1))),
+                    None => stop,
                 };
-                let piece = match frame {
-                    Some(frame) if !timing => frame.payload.piece(piece),
-                    _ => None,
-                };
-                self.at.piece(pass, piece, &self.half, slab, out);
-                Going::On
-            }
-            Got::End(end) => {
-                let end = match end {
-                    End::Complete { end_ts } => Some(end_ts),
-                    // A stream has at least a first frame before a FIN.
-                    End::Incomplete(Cause::Declared | Cause::Closed) if self.at.next > 0 => None,
-                    End::Incomplete(_) => return Going::Lost(StreamError::Cancel),
-                };
-                if self.at.end(pass, end, false, &self.half, out) {
-                    Going::Over
-                } else {
-                    Going::Lost(StreamError::TimestampMismatch)
+                if let Some((gs, ge)) = self.settled.gap(self.start_floor, check_end) {
+                    self.mark_settled(gs, ge);
+                    return self.tell(
+                        pass,
+                        &SubscribeAnswer::Drop { start: gs, end: ge, reason: Reason::Retryable },
+                        stock.coalescer,
+                        stock.desk.slab,
+                        streams,
+                        out,
+                    );
                 }
             }
-            Got::Skipped => Going::Lost(StreamError::Skip),
-            Got::Gone(error) => Going::Lost(error),
-            Got::Pending => Going::Wait,
         }
+        if let Some(TrackEnd { last_key, end_ts }) = ended {
+            let end_ts = if last_key.is_some() { end_ts } else { None };
+            if self.tell(pass, &SubscribeAnswer::End { last_key, end_ts }, stock.coalescer, stock.desk.slab, streams, out)
+                == Served::Over
+            {
+                return Served::Over;
+            }
+        } else if !self.end.is_bounded() && !self.mode.is_info() {
+            // Open-ended non-Info subscription must never close with bare FIN before SUBSCRIBE_END.
+            return Served::Pending;
+        }
+        streams.clear_wait(self.id);
+        if let Some(half) = self.half.take() {
+            half.finish(out);
+        }
+        Served::Over
+    }
+
+    fn pass_prev(&mut self, id: Id, live_low: Option<u64>) {
+        let floor = match id.prev() {
+            id::Prev::First => 0,
+            id::Prev::Group(before) => before.saturating_add(1),
+            id::Prev::Unknown => return,
+        };
+        self.mark_ledger(floor, id.key(), live_low);
+    }
+
+    fn is_in_span(&self, key: u64) -> bool {
+        key >= self.start_floor && self.resolved_end.is_none_or(|stop| key < stop)
+    }
+
+    fn clip_span(&self, start: u64, end: u64) -> (u64, u64) {
+        let s = start.max(self.start_floor);
+        let e = match self.resolved_end {
+            Some(stop) => end.min(stop),
+            None => end,
+        };
+        (s, e)
+    }
+
+    fn park_ready(&mut self, ready: Ready, coalescer: &mut Coalescer, slab: &mut StreamSlab) {
+        if ready.is_live {
+            if let Some(old) = self.pending_live.replace(ready) {
+                old.release(coalescer, slab);
+            }
+        } else if let Some(old) = self.pending_past.replace(ready) {
+            old.release(coalescer, slab);
+        }
+    }
+
+    /// Attempts to open a uni `0x0 GROUP` stream via `streams.try_open_data`; parks in `pending_live` or `pending_past` if out of credit.
+    fn try_open<T: Transport>(
+        &mut self,
+        ready: Ready,
+        facts: &Facts,
+        coalescer: &mut Coalescer,
+        slab: &mut StreamSlab,
+        streams: &mut Streams,
+        out: &mut T,
+    ) -> bool {
+        let cap = if ready.is_live { MAX_SENDING } else { self.past_sending_cap() };
+        if self.sending.len().saturating_add(self.unread.len()) >= cap {
+            self.park_ready(ready, coalescer, slab);
+            return false;
+        }
+        let r = rank(self.priority, facts.priority, self.order, ready.key);
+        let Some(half) = streams.try_open_data(self.id, r, ready.is_live, out) else {
+            self.park_ready(ready, coalescer, slab);
+            return false;
+        };
+        let Ready { key, prev, first, is_live, is_historical_live, feed } = ready;
+        half.write(&varint(stream::GROUP.saturating_add(self.base as u64)), out);
+        let group = frame::Group { id: self.id, key, prev, first, has_ext: false };
+        self.sending.push_back(Sending {
+            half,
+            key,
+            at: At::new(key, first),
+            group,
+            is_said: false,
+            is_live,
+            is_historical_live,
+            feed,
+            left: VecDeque::new(),
+        });
+        true
     }
 }

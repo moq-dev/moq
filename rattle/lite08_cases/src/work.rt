@@ -10,15 +10,15 @@ use live_datagrams::LiveDatagrams;
 use live_track::id::Id;
 use live_track::ring::TrackEnd;
 use moq_coding::{StreamError, Timescale};
-use moq_lite08::{Engine, Facts, Served, Source, Stock, View};
+use moq_lite08::{Engine, Facts, Served, Source, Stock, Streams};
 use moq_lite08_wire::info::Refresh;
 use moq_lite08_wire::tracks::{Listed, TracksAnswer};
-use route_node::{Event, PeerId, RelayPath, Rules};
-use track_bridge::{Desk, Finish, Start, Status, Took, Which};
+use route_node::{Answer as Way, Event, RelayPath, Rules};
+use track_bridge::{Ask, Attached, Desk, Dropped, Start, Status, Took, Which};
 use track_reader::pump;
 
-use crate::hub::{Air, At, DATAGRAMS, Hub, Listener, Lister, Pace, Reader, Server, Shop, TIMING, TRACK, bridge};
-use crate::node::{Track, Link, Reply, find};
+use crate::hub::{Air, At, DATAGRAMS, Hub, Listener, Lister, Pace, Server, Shop, TIMING, TRACK, bridge};
+use crate::node::{Link, Reply, Track, find};
 use crate::origin::{Made, finish, frame, live};
 use crate::tap::Piece;
 use crate::wire::{Any, Wire, on};
@@ -151,8 +151,9 @@ impl Hub {
             Start::Position { group, frame } => (group, frame),
         };
         self.feeds.insert(source, from);
-        let live_key = self.origin.latest().map(|_| from);
-        self.opened(source, facts, live_key, self.track_end);
+        let latest = self.origin.latest();
+        let live_key = latest.map(|_| from);
+        self.opened(source, facts, live_key, None, self.track_end, latest);
         let mut keys = Vec::new();
         for key in self.origin.groups.keys() {
             if *key >= from {
@@ -179,13 +180,14 @@ impl Hub {
             }
         }
         if let Some(last_key) = self.origin.end {
-            self.finish(source, TrackEnd { last_key, end_ts: None });
+            self.finish(source, Some(TrackEnd { last_key, end_ts: None }));
         }
     }
 
     pub(crate) fn group(&mut self, key: u64) {
         let prev = self.origin.prev(key);
         self.origin.groups.insert(key, Made { pieces: Vec::new(), end: None });
+        self.largest = Some(self.origin.latest());
         for source in self.fed(key) {
             if let Some(id) = Id::new(key, live(prev)) {
                 self.open(source, id, 0);
@@ -214,19 +216,21 @@ impl Hub {
     pub(crate) fn skip_group(&mut self, key: u64) {
         let prev = self.origin.prev(key);
         self.origin.skip(key);
+        self.shard.skip(0, key, prev, &mut self.slab);
+        let dropped = Dropped { start: key, end: key.saturating_add(1), permanent: true };
         for source in self.fed(key) {
-            if let Some(id) = Id::new(key, live(prev)) {
-                self.skip(source, id);
-            }
+            self.drop_groups(source, dropped);
         }
     }
 
     pub(crate) fn finish_track(&mut self) {
         let last_key = self.origin.latest();
         self.origin.end = Some(last_key);
+        let end = TrackEnd { last_key, end_ts: None };
+        self.ended = Some(end);
         self.track_end = Some(last_key.map(|key| key.saturating_add(1)).unwrap_or(0));
         for source in self.fed(u64::MAX) {
-            self.finish(source, TrackEnd { last_key, end_ts: None });
+            self.finish(source, Some(end));
         }
         if let Some(air) = &mut self.air {
             air.track.finish(&mut self.woken);
@@ -253,31 +257,35 @@ impl Hub {
         is_busy
     }
 
-    /// Ends what a peer asked for on one stream, or all of it.
-    pub(crate) fn leave(&mut self, stream: Option<u64>, link: u64, wire: &mut Wire) {
-        let is_its = |at: At| at.0 == link && (stream.is_none() || stream == Some(at.1));
-        let error = StreamError::Cancel;
-        let mut servers = std::mem::take(&mut self.servers);
-        'servers: while let Some(server) = servers.pop() {
-            if is_its(server.at) {
-                self.drop_server(server, &error, wire);
-            } else {
-                self.servers.push(server);
+    /// Delivers a transport stream acknowledgement to all servers on `link`.
+    pub(crate) fn acked(&mut self, link: u64, stream: u64, streams: &mut Streams) {
+        for server in self.content.servers.all.iter_mut() {
+            if server.at.0 == link {
+                server.serve.acked(stream, streams);
             }
         }
-        servers.destroy_empty();
-        self.servers.reverse();
+        for server in self.times.servers.all.iter_mut() {
+            if server.at.0 == link {
+                server.serve.acked(stream, streams);
+            }
+        }
+    }
+
+    /// Ends what a peer asked for on one stream, or all of it.
+    pub(crate) fn leave(&mut self, stream: Option<u64>, link: u64, mut streams: Option<&mut Streams>, wire: &mut Wire) {
+        let is_its = |at: At| at.0 == link && (stream.is_none() || stream == Some(at.1));
+        let error = StreamError::Cancel;
         for timing in [false, true] {
-            let mut readers = std::mem::take(&mut self.shop(timing).readers.all);
-            'readers: while let Some(reader) = readers.pop() {
-                if is_its(reader.at) {
-                    self.drop_reader(reader, timing, &error, wire);
+            let mut servers = std::mem::take(&mut self.shop(timing).servers.all);
+            'servers: while let Some(server) = servers.pop() {
+                if is_its(server.at) {
+                    self.drop_server(server, timing, &error, streams.as_deref_mut(), wire);
                 } else {
-                    self.shop(timing).readers.all.push(reader);
+                    self.shop(timing).servers.all.push(server);
                 }
             }
-            readers.destroy_empty();
-            self.shop(timing).readers.all.reverse();
+            servers.destroy_empty();
+            self.shop(timing).servers.all.reverse();
         }
         let mut listeners = std::mem::take(&mut self.listeners);
         'listeners: while let Some(listener) = listeners.pop() {
@@ -300,37 +308,39 @@ impl Hub {
     }
 
     /// The live track goes another way, on which this peer can't read it.
-    pub(crate) fn evict(&mut self, link: u64, wire: &mut Wire) {
-        let mut servers = std::mem::take(&mut self.servers);
+    pub(crate) fn evict(&mut self, link: u64, streams: &mut Streams, wire: &mut Wire) {
+        let mut servers = std::mem::take(&mut self.content.servers.all);
         'servers: while let Some(server) = servers.pop() {
             if server.at.0 == link && server.which.is_some() {
-                self.drop_server(server, &StreamError::Unroutable, wire);
+                self.drop_server(server, false, &StreamError::Unroutable, Some(streams), wire);
             } else {
-                self.servers.push(server);
+                self.content.servers.all.push(server);
             }
         }
         servers.destroy_empty();
-        self.servers.reverse();
+        self.content.servers.all.reverse();
     }
 
-    fn drop_server(&mut self, server: Server, error: &StreamError, wire: &mut Wire) {
-        let Server { at: _, serve, which, ask, said: _ } = server;
+    fn drop_server(
+        &mut self,
+        server: Server,
+        timing: bool,
+        error: &StreamError,
+        streams: Option<&mut Streams>,
+        wire: &mut Wire,
+    ) {
+        let Server { at: _, waiter: _, serve, which, ask, requested_max_delay: _, said: _ } = server;
         if let Some(which) = which {
             let peer = Some(self.at.peer);
             bridge!(self, detach(which, peer, ask, &mut self.routes));
         }
-        serve.close(error, &mut self.routes, wire);
-    }
-
-    fn drop_reader(&mut self, reader: Reader, timing: bool, error: &StreamError, wire: &mut Wire) {
-        let Reader { at: _, waiter: _, reply, said: _ } = reader;
         let Hub { slab, shard, content, times, woken, now, routes, .. } = self;
         let shop = if timing { times } else { content };
         let mut desk = Desk { slab, shard, number: shop.number, now: *now, woken };
-        reply.close(error, routes, &mut shop.coalescer, &mut desk, wire);
+        serve.close(error, routes, &mut shop.coalescer, &mut desk, streams, wire);
     }
 
-    /// Hands on what the fetches brought. False if that was nothing.
+    /// Hands on what coalesced streaming pulls brought. False if that was nothing.
     pub(crate) fn pump(&mut self, timing: bool) -> bool {
         let Hub { slab, shard, content, times, woken, now, .. } = self;
         let shop = if timing { times } else { content };
@@ -338,44 +348,197 @@ impl Hub {
         let mut polled = Vec::new();
         let mut is_busy = false;
         for _ in 0..1000 {
-            let Shop { coalescer, upstream, readers, .. } = shop;
-            if !pump(readers, coalescer, upstream, &mut polled, &mut desk) {
+            let Shop { coalescer, upstream, servers, .. } = shop;
+            if !pump(servers, coalescer, upstream, &mut polled, &mut desk) {
                 break;
             }
             is_busy = true;
         }
-        // Each reader is polled again anyway.
         is_busy | !polled.is_empty()
     }
 
-    pub(crate) fn serve(&mut self, links: &mut [Link], me: NodeId) -> bool {
+    /// Steps all unified subscriptions (`Serve`), prioritizing live tier and higher subscriber priority for uni stream
+    /// credit allocation and preempting lower-priority open Group Streams when `Streams` signals preemption.
+    pub(crate) fn serve(&mut self, links: &mut [Link], me: NodeId, timing: bool) -> bool {
         let mut is_busy = false;
+        // First apply any uni stream preemptions queued by `Streams` on any link across both shops.
+        for at in 0..links.len() {
+            let Some(link) = links.get_mut(at) else { break };
+            for _ in 0..64 {
+                let Some(stream) = on!(&mut link.session, it => it.streams.next_preempt()) else { break };
+                let mut preempted = false;
+                let Hub { slab, content, times, .. } = self;
+                for shop in [content, times] {
+                    for server in shop.servers.all.iter_mut() {
+                        if server.at.0 == link.number {
+                            let done = on!(
+                                &mut link.session,
+                                it => server.serve.preempt(stream, &mut shop.coalescer, slab, &mut it.streams, &mut link.wire)
+                            );
+                            if done {
+                                preempted = true;
+                                break;
+                            }
+                        }
+                    }
+                    if preempted {
+                        break;
+                    }
+                }
+                if !preempted {
+                    break;
+                }
+                is_busy = true;
+            }
+        }
+
+        // Upgrade cold concrete-bounded subscriptions that discovered their bound lies past `largest`.
+        let mut upgrade_failed = Vec::new();
+        {
+            let count = self.shop(timing).servers.all.len();
+            for idx in 0..count {
+                let wants = match self.shop(timing).servers.all.get(idx) {
+                    Some(server) => server.serve.wants_live().map(|b| (server.at, server.ask, b)),
+                    None => None,
+                };
+                let Some((at, ask, boundary)) = wants else { continue };
+                is_busy = true;
+                if timing {
+                    if let Some(server) = self.times.servers.all.get_mut(idx) {
+                        server.serve.attach_live(boundary);
+                    }
+                } else {
+                    let peer = find(links, at.0).map(|i| links[i].peer);
+                    match bridge!(self, attach(peer, ask, Some((boundary, 0)), &mut self.routes, None)) {
+                        Attached::To(which) => {
+                            if let Some(server) = self.content.servers.all.get_mut(idx) {
+                                server.which = Some(which);
+                                server.serve.attach_live(boundary);
+                            }
+                        }
+                        Attached::Refused(_) => upgrade_failed.push(at),
+                    }
+                }
+            }
+        }
+        if !upgrade_failed.is_empty() {
+            for (link_num, stream) in upgrade_failed {
+                if let Some(at) = find(links, link_num) {
+                    if let Some(link) = links.get_mut(at) {
+                        self.at.peer = link.peer;
+                        on!(&mut link.session, it => self.leave(Some(stream), link.number, Some(&mut it.streams), &mut link.wire));
+                    }
+                }
+            }
+        }
+
+        // Sync `TrackBridge` `max_delay` with `is_draining_history()` so historical open live groups aren't trimmed.
+        if !timing {
+            let Hub { bridge, content, .. } = self;
+            for server in content.servers.all.iter_mut() {
+                if let Some(which) = server.which {
+                    let eff_delay = if server.serve.is_draining_history() { None } else { server.requested_max_delay };
+                    if server.ask.max_delay != eff_delay {
+                        let next_ask = Ask { priority: server.ask.priority, max_delay: eff_delay };
+                        bridge.update(which, server.ask, next_ask);
+                        server.ask = next_ask;
+                        is_busy = true;
+                    }
+                }
+            }
+        }
+
+        // Build priority order: live tier first, then highest subscriber priority first.
+        let order = priority_order(&self.shop(timing).servers.all);
+        let is_local = matches!(self.routes.answer(self.name.id(), None), Way::Local(_));
         let mut done = Vec::new();
-        for server in self.servers.iter_mut() {
+        let Hub {
+            slab,
+            shard,
+            routes,
+            bridge,
+            origin,
+            feeds,
+            content,
+            times,
+            pace,
+            facts,
+            ended,
+            track_end,
+            largest: hub_largest,
+            sources,
+            paths,
+            woken,
+            now,
+            ..
+        } = self;
+        let Shop { number, coalescer, servers, fetches, .. } = if timing { times } else { content };
+        let mut largest = *hub_largest;
+        let mut live = None;
+        if is_local {
+            largest = Some(origin.latest());
+        }
+        if let (false, Some(line)) = (timing, bridge.line(Which::Primary)) {
+            if line.status() == Status::Fine {
+                largest = line.live_key().or(largest);
+                live = track_reader::edge(line);
+            }
+        }
+
+        for idx in order {
+            let Some(server) = servers.all.get_mut(idx) else { continue };
             let Some(at) = find(links, server.at.0) else { continue };
             let Some(link) = links.get_mut(at) else { continue };
             if let Some(mesh) = &link.mesh {
-                let path = way_of(&self.paths, &self.sources, &self.feeds, server.which, me);
+                let path = if server.which.is_some() || (timing && server.serve.has_live()) {
+                    way_of(paths, sources, feeds, server.which, me)
+                } else {
+                    let mut found = None;
+                    for (fetch, fetch_at) in fetches.iter() {
+                        if coalescer.readers(*fetch).contains(&server.waiter) {
+                            found = Some(way(paths, *fetch_at, me));
+                        }
+                    }
+                    found
+                };
                 if let Some(path) = news(&mut server.said, path, me) {
                     if let Some(message) = mesh.message(On::Groups, &path) {
                         server.serve.ahead(message);
                     }
                 }
             }
-            let source = match (server.which, &self.pace) {
-                (Some(which), _) => match self.bridge.line(which) {
-                    Some(line) => Source::Line(line),
-                    None => continue,
-                },
-                (None, Some(Pace { track, live_key, drops, is_failed, .. })) => {
-                    Source::Timing { track, live_key: *live_key, drops, is_failed: *is_failed }
+            let source = if timing {
+                if server.serve.has_live() {
+                    match pace {
+                        Some(Pace { track, live_key, drops, is_failed, .. }) => {
+                            Some(Source::Timing { track, live_key: *live_key, drops, is_failed: *is_failed })
+                        }
+                        None => continue,
+                    }
+                } else {
+                    None
                 }
-                (None, None) => continue,
+            } else {
+                match server.which {
+                    Some(which) => match bridge.line(which) {
+                        Some(line) => Some(Source::Line(line)),
+                        None => continue,
+                    },
+                    None => None,
+                }
             };
-            let view = View { facts: self.facts.as_ref(), source, track_end: self.track_end };
-            let served = on!(&mut link.session, it => server.serve.next(
-                &self.routes, &view, &self.slab, self.now, &mut it.streams, &mut link.wire
-            ));
+            let mut desk = Desk { slab: &mut *slab, shard: &mut *shard, number: *number, now: *now, woken: &mut *woken };
+            let mut stock = Stock {
+                facts: facts.as_ref(),
+                source,
+                ended: *ended,
+                track_end: *track_end,
+                largest,
+                live,
+                coalescer: &mut *coalescer,
+                desk: &mut desk,
+            };
+            let served = on!(&mut link.session, it => server.serve.next(routes, &mut stock, &mut it.streams, &mut link.wire));
             match served {
                 Served::Again => is_busy = true,
                 Served::Pending => {}
@@ -392,59 +555,11 @@ impl Hub {
             if let Some(at) = find(links, link) {
                 if let Some(link) = links.get_mut(at) {
                     self.at.peer = link.peer;
-                    self.leave(Some(stream), link.number, &mut link.wire);
+                    on!(&mut link.session, it => self.leave(Some(stream), link.number, Some(&mut it.streams), &mut link.wire));
                 }
             }
         }
         is_busy
-    }
-
-    pub(crate) fn reply(&mut self, links: &mut [Link], me: NodeId, timing: bool) -> bool {
-        let mut is_busy = false;
-        let mut done = Vec::new();
-        let Hub { slab, shard, content, times, woken, now, routes, facts, track_end, bridge, paths, .. } = self;
-        let Shop { number, coalescer, readers, fetches, .. } = if timing { times } else { content };
-        let mut largest = None;
-        let mut live = None;
-        if let (false, Some(line)) = (timing, bridge.line(Which::Primary)) {
-            if line.status() == Status::Fine {
-                largest = line.live_key();
-                live = track_reader::edge(line);
-            }
-        }
-        for reader in readers.all.iter_mut() {
-            let Some(at) = find(links, reader.at.0) else { continue };
-            let Some(link) = links.get_mut(at) else { continue };
-            if let Some(mesh) = &link.mesh {
-                // Each waits for a fetch of its own, or for none if the cache has it all.
-                let mut path = None;
-                for (fetch, at) in fetches.iter() {
-                    if coalescer.readers(*fetch).contains(&reader.waiter) {
-                        path = Some(way(paths, *at, me));
-                    }
-                }
-                if let Some(path) = news(&mut reader.said, path, me) {
-                    if let Some(message) = mesh.message(On::Groups, &path) {
-                        reader.reply.ahead(message);
-                    }
-                }
-            }
-            let mut desk = Desk { slab: &mut *slab, shard: &mut *shard, number: *number, now: *now, woken: &mut *woken };
-            let mut stock = Stock {
-                facts: facts.as_ref(),
-                track_end: *track_end,
-                largest,
-                live,
-                coalescer: &mut *coalescer,
-                desk: &mut desk,
-            };
-            match reader.reply.next(routes, &mut stock, &mut link.wire) {
-                Served::Again => is_busy = true,
-                Served::Pending => {}
-                Served::Over => done.push(reader.at),
-            }
-        }
-        self.done(done, links) || is_busy
     }
 
     /// Nobody brings the datagrams any more, which ends all that listen.
@@ -534,7 +649,6 @@ impl Hub {
             bridge,
             content,
             times,
-            mut servers,
             mut listeners,
             mut lists,
             mut refused,
@@ -544,10 +658,6 @@ impl Hub {
         } = self;
         let mut wire = Wire::new();
         let error = StreamError::Cancel;
-        'servers: while let Some(server) = servers.pop() {
-            server.serve.close(&error, &mut routes, &mut wire);
-        }
-        servers.destroy_empty();
         'listeners: while let Some(listener) = listeners.pop() {
             listener.cast.close(&error, &mut routes, &mut wire);
         }
@@ -576,14 +686,38 @@ impl Hub {
     }
 }
 
-fn close_shop(shop: Shop, routes: &mut route_node::RouteNode, desk: &mut Desk<'_>, wire: &mut Wire) {
-    let Shop { number, mut coalescer, upstream, readers, fetches: _ } = shop;
-    desk.number = number;
-    let mut readers = readers.all;
-    'readers: while let Some(reader) = readers.pop() {
-        reader.reply.close(&StreamError::Cancel, routes, &mut coalescer, desk, wire);
+/// Orders server indices by subscriber priority first, with live-tier subscriptions breaking ties.
+fn priority_order(servers: &[Server]) -> Vec<usize> {
+    let mut order = Vec::new();
+    for idx in 0..servers.len() {
+        order.push(idx);
     }
-    readers.destroy_empty();
+    let len = order.len();
+    for i in 0..len {
+        let mut best = i;
+        for j in i.saturating_add(1)..len {
+            let (Some(&bi), Some(&bj)) = (order.get(best), order.get(j)) else { break };
+            let (Some(sb), Some(sj)) = (servers.get(bi), servers.get(bj)) else { break };
+            let better = (sj.serve.priority(), sj.serve.is_live_tier()) > (sb.serve.priority(), sb.serve.is_live_tier());
+            if better {
+                best = j;
+            }
+        }
+        if i < order.len() && best < order.len() {
+            order.swap(i, best);
+        }
+    }
+    order
+}
+
+fn close_shop(shop: Shop, routes: &mut route_node::RouteNode, desk: &mut Desk<'_>, wire: &mut Wire) {
+    let Shop { number, mut coalescer, upstream, servers, fetches: _ } = shop;
+    desk.number = number;
+    let mut all = servers.all;
+    'servers: while let Some(server) = all.pop() {
+        server.serve.close(&StreamError::Cancel, routes, &mut coalescer, desk, None, wire);
+    }
+    all.destroy_empty();
     let mut answers = upstream.answers;
     'answers: while let Some((_, answer)) = answers.pop_front() {
         fetch_coalesce::handler::release_answer(answer, desk.slab);

@@ -1,6 +1,6 @@
 //! What a session says to its transport, for a test to carry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kixel_moq::Mesh;
 use kixel_net::NodeId;
@@ -38,16 +38,53 @@ pub enum In {
 pub(crate) struct Wire {
     outs: Vec<Out>,
     queued: BTreeMap<u64, usize>,
+    blocked: BTreeSet<u64>,
+    next_mock: u64,
 }
 
 impl Wire {
     pub(crate) fn new() -> Wire {
-        Wire { outs: Vec::new(), queued: BTreeMap::new() }
+        Wire { outs: Vec::new(), queued: BTreeMap::new(), blocked: BTreeSet::new(), next_mock: 1_000_000 }
+    }
+
+    pub(crate) fn push_uni(&mut self, bytes: &[u8], is_last: bool) -> u64 {
+        let stream = self.next_mock;
+        self.next_mock = stream.saturating_add(2);
+        let rank = Rank { subscriber: 0, publisher: 0, group: 0 };
+        self.outs.push(Out::Open { stream, is_bidi: false, rank: Some(rank) });
+        if !bytes.is_empty() {
+            self.outs.push(Out::Write { stream, bytes: bytes.to_vec() });
+        }
+        if is_last {
+            self.outs.push(Out::End { stream, code: None });
+        }
+        stream
+    }
+
+    pub(crate) fn write_raw(&mut self, stream: u64, bytes: &[u8], is_last: bool) {
+        if !bytes.is_empty() {
+            self.outs.push(Out::Write { stream, bytes: bytes.to_vec() });
+        }
+        if is_last {
+            self.outs.push(Out::End { stream, code: None });
+        }
+    }
+
+    pub(crate) fn reset_raw(&mut self, stream: u64, code: u32) {
+        self.outs.push(Out::End { stream, code: Some(code) });
     }
 
     pub(crate) fn take(&mut self) -> Vec<Out> {
         self.queued.clear();
         std::mem::take(&mut self.outs)
+    }
+
+    pub(crate) fn block(&mut self, stream: u64, is_blocked: bool) {
+        if is_blocked {
+            self.blocked.insert(stream);
+        } else {
+            self.blocked.remove(&stream);
+        }
     }
 
     pub(crate) fn resume(&mut self, stream: u64) {
@@ -76,6 +113,9 @@ impl Transport for Wire {
     }
 
     fn is_full(&self, stream: u64) -> bool {
+        if self.blocked.contains(&stream) {
+            return true;
+        }
         match self.queued.get(&stream) {
             Some(queued) => *queued >= ROOM,
             None => false,
@@ -87,6 +127,7 @@ impl Transport for Wire {
             Ending::Finish => None,
             Ending::Reset(code) => Some(code),
         };
+        self.blocked.remove(&stream);
         self.outs.push(Out::End { stream, code });
     }
 
@@ -138,7 +179,7 @@ pub(crate) fn mesh(side: Side) -> Option<Mesh> {
 
 impl Any {
     pub(crate) fn new(side: Side) -> Any {
-        let limits = Limits { claims: 64, tokens: 2, group: 1 << 20 };
+        let limits = Limits { claims: 64, tokens: 2, uni_streams: None };
         match mesh(side) {
             Some(mesh) => Any::Mesh(Session::new(mesh, Sender::Server, limits)),
             None => {
@@ -182,5 +223,12 @@ impl Any {
 
     pub(crate) fn end<E: Engine>(self, engine: &mut E, out: &mut Wire) {
         on!(self, it => it.end(engine, out));
+    }
+
+    pub(crate) fn streams_mut(&mut self) -> &mut moq_lite08::Streams {
+        match self {
+            Any::Edge(it) => &mut it.streams,
+            Any::Mesh(it) => &mut it.streams,
+        }
     }
 }

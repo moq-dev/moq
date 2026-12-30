@@ -40,28 +40,10 @@ IsHead form shape is_first it =
 
 -- ---- Ends
 
-abbrev pub ending_kind : End → ℕ
-ending_kind End.Incomplete = 0
-ending_kind End.Implicit = 1
-ending_kind (End.At _) = 2
-
-abbrev pub ending_delta : End → Option ℕ
-ending_delta End.Incomplete = none
-ending_delta End.Implicit = none
-ending_delta (End.At delta) = some delta
-
-abbrev pub fetched_end : Form → End → List ℕ
-fetched_end form it = varint form 0 ++ (ending_kind it ∷ optional form (ending_delta it))
-
-abbrev pub IsFetchedEnd : Form → End → Type 0
-IsFetchedEnd form it = Fits form 0 × OptionFits form (ending_delta it)
-
 abbrev pub group_end : Form → End → List ℕ
 group_end form End.Implicit = varint form 0
 group_end form (End.At delta) = varint form 1 ++ varint form delta
-group_end form End.Incomplete = []
 
 abbrev pub IsGroupEnd : Form → End → Type 0
 IsGroupEnd form End.Implicit = Fits form 0
 IsGroupEnd form (End.At delta) = Fits form 1 × Fits form delta
-IsGroupEnd form End.Incomplete = ⊥

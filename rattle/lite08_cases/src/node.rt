@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::slot::{self as room, Slot};
 
-use fetch_coalesce::coalesce::Action as Told;
+use fetch_coalesce::coalesce::{Action as Told, Coalescer};
 use fetch_coalesce::handler::Answer;
 use group_cache::group::State;
 use group_cache::shard::Shard;
@@ -15,6 +15,8 @@ use live_track::timing::{Limits, Timing};
 use moq_coding::SessionError;
 use moq_lite08::{Dialect, Engine};
 use moq_lite08_wire::setup::Setup;
+use moq_lite08_wire::subscribe::{End, Start as WireStart};
+use moq_lite08_wire::{Mode, Order};
 use route_node::{Answer as Way, Grants, PeerId, RouteNode, Rules, ScopeId};
 use slab_store::store::StreamSlab;
 use track_bridge::{Action, Ask, Desk, Drops, Start, TrackBridge, Via, Which};
@@ -51,6 +53,12 @@ pub enum Op {
     Claim { link: u64, node: u64, cost: u64 },
     /// The peer has all of a stream.
     Acked { link: u64, stream: u64 },
+    /// Updates the peer's concurrent outgoing unidirectional stream credit limit on this link.
+    SetUniLimit { link: u64, limit: Option<usize> },
+    /// Simulates transport stream flow-control congestion (`is_full`) on one outgoing stream.
+    BlockStream { link: u64, stream: u64, blocked: bool },
+    /// Configures the per-group in-flight pull buffer window (must be called before pulls start).
+    SetPullWindow(u64),
     /// The connection is gone.
     Cut { link: u64 },
     /// This side asks the peer to go elsewhere.
@@ -143,6 +151,13 @@ fn claim(cost: u64) -> Claim {
     }
 }
 
+fn wire_start(start: Start) -> WireStart {
+    match start {
+        Start::Latest => WireStart::Latest,
+        Start::Position { group, frame } => WireStart::Position { group, frame },
+    }
+}
+
 impl Parts {
     fn new(node: u64, capacity: u64, is_relay: bool) -> Option<Parts> {
         let now = Instant::from_nanos(1_000_000_000_000);
@@ -176,8 +191,9 @@ impl Parts {
             heard: None,
             is_deaf: false,
             facts: None,
+            ended: None,
             track_end: None,
-            servers: Vec::new(),
+            largest: None,
             listeners: Vec::new(),
             lists: Vec::new(),
             updates: Vec::new(),
@@ -215,7 +231,6 @@ impl Parts {
             return Reply::Refused;
         }
         let mesh = mesh(side);
-        // Nobody may do anything until it is decided.
         let Some(scope) = self.hub.routes.derive(None, Rules::new(Path::empty(), Prefixes::new())) else {
             return Reply::Refused;
         };
@@ -261,10 +276,10 @@ impl Parts {
         let Some(at) = find(&self.links, number) else { return Reply::Refused };
         self.speak(at);
         let link = self.links.remove(at);
-        let Link { number: _, session, mut wire, peer, scope, mesh: _, is_routed: _ } = link;
-        self.hub.leave(None, number, &mut wire);
+        let Link { number: _, mut session, mut wire, peer, scope, mesh: _, is_routed: _ } = link;
+        on!(&mut session, it => self.hub.leave(None, number, Some(&mut it.streams), &mut wire));
         session.end(&mut self.hub, &mut wire);
-        self.hub.leave(None, number, &mut wire);
+        self.hub.leave(None, number, None, &mut wire);
         self.hub.routes.disconnect(peer);
         self.hub.routes.revoke_scope(scope);
         let mut paths = Vec::new();
@@ -324,11 +339,37 @@ impl Parts {
                 self.hub.heard(Msg::Announce { changes });
             }
             Op::Acked { link, stream } => {
-                for server in self.hub.servers.iter_mut() {
-                    if server.at.0 == link {
-                        server.serve.acked(stream);
-                    }
+                let Some(at) = find(&self.links, link) else { return Reply::Done };
+                let link_obj = &mut self.links[at];
+                on!(&mut link_obj.session, it => it.acked(stream));
+                let streams = link_obj.session.streams_mut();
+                self.hub.acked(link, stream, streams);
+            }
+            Op::SetUniLimit { link, limit } => {
+                let Some(at) = find(&self.links, link) else { return Reply::Refused };
+                let link = &mut self.links[at];
+                on!(&mut link.session, it => it.set_uni_limit(limit));
+            }
+            Op::BlockStream { link, stream, blocked } => {
+                let Some(at) = find(&self.links, link) else { return Reply::Refused };
+                self.links[at].wire.block(stream, blocked);
+            }
+            Op::SetPullWindow(window) => {
+                if !self.hub.content.fetches.is_empty() || !self.hub.times.fetches.is_empty() {
+                    return Reply::Refused;
                 }
+                let old_c = std::mem::replace(&mut self.hub.content.coalescer, Coalescer::with_window(window));
+                let mut settled = old_c.close(&mut self.hub.slab);
+                'sc: while let Some(it) = settled.pop() {
+                    it.redeem();
+                }
+                settled.destroy_empty();
+                let old_t = std::mem::replace(&mut self.hub.times.coalescer, Coalescer::with_window(window));
+                let mut settled_t = old_t.close(&mut self.hub.slab);
+                'st: while let Some(it) = settled_t.pop() {
+                    it.redeem();
+                }
+                settled_t.destroy_empty();
             }
             Op::Cut { link } => return self.cut(link),
             Op::Leave { link } => {
@@ -361,11 +402,13 @@ impl Parts {
                 return Reply::Cached(self.hub.shard.group(0, key).map(|group| group.state()));
             }
             Op::Usage => {
+                let servers = self.hub.content.servers.all.len().saturating_add(self.hub.times.servers.all.len());
+                let fetches = self.hub.content.fetches.len().saturating_add(self.hub.times.fetches.len());
                 return Reply::Usage {
                     slabs: self.hub.slab.in_use() as u64,
                     cached: self.hub.shard.used(),
-                    servers: self.hub.servers.len() as u64,
-                    fetches: self.hub.content.readers.all.len().saturating_add(self.hub.times.readers.all.len()) as u64,
+                    servers: servers as u64,
+                    fetches: fetches as u64,
                     paths: self.hub.paths.len() as u64,
                     asked: self.hub.asked,
                 };
@@ -406,7 +449,7 @@ impl Parts {
         is_busy |= self.listen();
         is_busy |= self.renew();
         let Parts { links, hub, me, .. } = self;
-        is_busy | hub.serve(links, *me) | hub.reply(links, *me, false) | hub.reply(links, *me, true) | hub.cast(links, *me)
+        is_busy | hub.serve(links, *me, false) | hub.serve(links, *me, true) | hub.cast(links, *me)
             | hub.list(links) | hub.pump(false) | hub.pump(true) | hub.is_asking()
     }
 
@@ -422,13 +465,19 @@ impl Parts {
         'stopped: for (number, stream) in std::mem::take(&mut self.hub.stopped) {
             is_busy = true;
             let Some(at) = find(&self.links, number) else { continue };
-            let wire = &mut self.links[at].wire;
-            for server in self.hub.servers.iter_mut() {
+            let link = &mut self.links[at];
+            let streams = link.session.streams_mut();
+            for server in self.hub.content.servers.all.iter_mut() {
                 if server.at.0 == number {
-                    server.serve.stopped(stream, wire);
+                    server.serve.stopped(stream, &mut self.hub.content.coalescer, &mut self.hub.slab, streams, &mut link.wire);
                 }
             }
-            self.hub.leave(Some(stream), number, wire);
+            for server in self.hub.times.servers.all.iter_mut() {
+                if server.at.0 == number {
+                    server.serve.stopped(stream, &mut self.hub.times.coalescer, &mut self.hub.slab, streams, &mut link.wire);
+                }
+            }
+            self.hub.leave(Some(stream), number, Some(streams), &mut link.wire);
         }
         is_busy
     }
@@ -443,7 +492,9 @@ impl Parts {
                 if let Some(at) = by_peer(&self.links, peer) {
                     let link = &mut self.links[at];
                     let broadcast = &self.hub.broadcast;
-                    stream = on!(&mut link.session, it => it.subscribe(source, broadcast, TRACK, start, ask, false, &mut link.wire));
+                    stream = on!(&mut link.session, it => it.subscribe(
+                        source, broadcast, TRACK, wire_start(start), End::None, Mode::Payload, Order::Ascending, ask, &mut link.wire
+                    ));
                     if let Some(stream) = stream {
                         self.hub.sources.insert(source, (link.number, stream));
                         self.hub.asks.insert(source, ask);
@@ -458,7 +509,7 @@ impl Parts {
                 if let Some((number, stream)) = self.hub.sources.get(&source).copied() {
                     if let Some(at) = find(&self.links, number) {
                         let link = &mut self.links[at];
-                        on!(&mut link.session, it => it.update(stream, ask, None, &mut link.wire));
+                        on!(&mut link.session, it => it.update(stream, Order::Ascending, ask, None, &mut link.wire));
                     }
                 }
             }
@@ -472,7 +523,7 @@ impl Parts {
             Action::Detach { peer } => {
                 if let Some(at) = by_peer(&self.links, peer) {
                     let link = &mut self.links[at];
-                    self.hub.evict(link.number, &mut link.wire);
+                    on!(&mut link.session, it => self.hub.evict(link.number, &mut it.streams, &mut link.wire));
                 }
             }
         }
@@ -487,7 +538,7 @@ impl Parts {
         self.hub.paths.remove(&(number, stream));
     }
 
-    /// Asks for what the cache doesn't have.
+    /// Asks for what the cache doesn't have, over unified streaming `0x2 SUBSCRIBE` pulls.
     fn fetch(&mut self, timing: bool) -> bool {
         self.hub.pump(timing);
         let Some(told) = self.hub.shop(timing).upstream.told.pop_front() else { return false };
@@ -508,7 +559,7 @@ impl Parts {
                     let link = &mut self.links[at];
                     let number = fetch.wrapping_mul(2).wrapping_add(timing as u64);
                     let broadcast = &self.hub.broadcast;
-                    stream = on!(&mut link.session, it => it.fetch(
+                    stream = on!(&mut link.session, it => it.pull(
                         number, broadcast, TRACK, span, is_probe, priority, timing, &mut link.wire
                     ));
                     if let Some(stream) = stream {
@@ -524,7 +575,17 @@ impl Parts {
                 if let Some((number, stream)) = self.hub.shop(timing).fetches.get(&fetch).copied() {
                     if let Some(at) = find(&self.links, number) {
                         let link = &mut self.links[at];
-                        on!(&mut link.session, it => it.update_fetch(stream, priority, &mut link.wire));
+                        let ask = Ask { priority, max_delay: None };
+                        on!(&mut link.session, it => it.update(stream, Order::Ascending, ask, None, &mut link.wire));
+                    }
+                }
+            }
+            Told::Pause { fetch, pause } => {
+                if let Some((number, stream)) = self.hub.shop(timing).fetches.get(&fetch).copied() {
+                    if let Some(at) = find(&self.links, number) {
+                        let link = &mut self.links[at];
+                        on!(&mut link.session, it => it.pause(stream, pause));
+                        link.session.resume(&mut link.wire);
                     }
                 }
             }
@@ -533,16 +594,15 @@ impl Parts {
                     self.cancel(at);
                 }
             }
-            Told::Pause { .. } => {}
         }
         true
     }
 
-    /// Asks for the track's timing once someone wants that, from whoever has the track.
+    /// Asks for the track's timing once someone wants live timing, from whoever has the track.
     fn pace(&mut self) -> bool {
         let mut is_wanted = false;
-        for server in self.hub.servers.iter() {
-            is_wanted |= server.which.is_none();
+        for server in self.hub.times.servers.all.iter() {
+            is_wanted |= server.serve.has_live() || server.serve.wants_live().is_some();
         }
         if !is_wanted || self.hub.pace.is_some() {
             return false;
@@ -564,7 +624,7 @@ impl Parts {
                     let ask = Ask { priority: 0, max_delay: None };
                     let broadcast = &self.hub.broadcast;
                     let stream = on!(&mut link.session, it => it.subscribe(
-                        TIMING, broadcast, TRACK, Start::Latest, ask, true, &mut link.wire
+                        TIMING, broadcast, TRACK, WireStart::Latest, End::None, Mode::Timing, Order::Ascending, ask, &mut link.wire
                     ));
                     if let Some(stream) = stream {
                         pace.is_failed = false;
@@ -585,10 +645,16 @@ impl Parts {
         let is_busy = !updates.is_empty();
         for (at, update) in updates {
             let Some(it) = find(&self.links, at.0) else { continue };
-            let wire = &mut self.links[it].wire;
-            for server in self.hub.servers.iter_mut() {
+            let link = &mut self.links[it];
+            let streams = link.session.streams_mut();
+            for server in self.hub.content.servers.all.iter_mut() {
                 if server.at == at {
-                    server.serve.update(&update, self.hub.facts.as_ref(), wire);
+                    server.serve.update(&update, self.hub.facts.as_ref(), &mut self.hub.content.coalescer, streams, &mut link.wire);
+                }
+            }
+            for server in self.hub.times.servers.all.iter_mut() {
+                if server.at == at {
+                    server.serve.update(&update, self.hub.facts.as_ref(), &mut self.hub.times.coalescer, streams, &mut link.wire);
                 }
             }
         }
@@ -601,13 +667,12 @@ impl Parts {
             Some(line) => line.live_key().unwrap_or(None),
             None => None,
         };
-        // One that isn't above the latest group is there already.
         if let (Some((source, (number, stream))), true) =
             (source_of(&self.hub.sources, Some(Which::Primary)), latest < Some(key))
         {
             if let (Some(at), Some(ask)) = (find(&self.links, number), self.hub.asks.get(&source)) {
                 let link = &mut self.links[at];
-                on!(&mut link.session, it => it.update(stream, *ask, Some(key), &mut link.wire));
+                on!(&mut link.session, it => it.update(stream, Order::Ascending, *ask, Some(key), &mut link.wire));
             }
         }
         true

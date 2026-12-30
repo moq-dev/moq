@@ -1,32 +1,37 @@
-//! Every order in which clients come and go, groups grow, and routes and grants end, while what was sent is on its way.
-//!
-//! After each history the publisher ends the track, and all that is on its way arrives. Then each client that may still see the
-//! track must have had every group from its first one on, once and whole, and has to know that the track is over. Only where a
-//! connection broke may an older group than the newest one lack its rest, for the relay that takes over may have come too late to
-//! have it, and then the client is told so. At last each node must have given back all that it held.
+//! Exhaustive `klaw` multi-hop schedules for unified streaming `SUBSCRIBE`: every order in which clients come and go,
+//! groups grow or retract, routes fail over (`GOAWAY` / connection cut), grants revoke, uni stream credit tightens, and
+//! streams arrive out of order (including delayed uni `GROUP` acceptance after bounded control `FIN`).
 #![cfg(not(miri))]
 
 mod net;
 
 use klaw::{Disabled, History, ReplayCx};
-use lite08_cases::{Do, End, Finish, Note, Op, Order, Span, Start};
+use lite08_cases::{End, Finish, Mode, Note, Op, Order, Start};
 use net::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
-	/// A client connects, and asks before anything came back.
+	/// A client connects and sends an open-ended live SUBSCRIBE before anything comes back.
 	Join,
-	/// The same, for a fetch of all that there is.
-	Fetch,
+	/// A client sends a bounded SUBSCRIBE [1, Latest] (streaming past + open live group).
+	Bounded,
+	/// A client sends a Mode::Info probe (zero GROUP streams).
+	Probe,
+	/// A client sends a low-priority historical backfill with tight Max Delay.
+	Backfill,
 	Frame,
 	/// The open group ends, and the next one begins.
 	Group,
-	/// Of the streams that have something on its way, the next thing of the first one arrives, or of the last one.
+	/// Retract the currently open group (`SUBSCRIBE_DROP(Permanent)` + `SKIP 0x3A`).
+	Retract,
+	/// Advance clocks by 600ms (past 500ms Max Delay).
+	Tick,
+	/// Of the streams that have something on its way, deliver the first or last ready stream.
 	First,
 	Last,
 	/// All that is on its way arrives.
 	Run,
-	/// The relay asks the last one to go elsewhere.
+	/// The relay asks the last one to go elsewhere (`GOAWAY`).
 	Goaway(usize),
 	Cut(usize),
 	/// The first client loses its grant, and all that it was reading.
@@ -35,44 +40,55 @@ enum Event {
 	Hangup,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+	Live,
+	Bounded,
+	Probe,
+	Backfill,
+}
+
 struct Model {
 	is_diamond: bool,
-	/// Whether a client is there already.
 	is_warm: bool,
-	/// What can happen, once each.
+	uni_limit: Option<usize>,
 	more: Vec<Event>,
 }
 
 struct Seen {
 	on_its_way: usize,
 	clients: usize,
-	/// How many sessions the last relay has the track from.
 	sources: usize,
 	is_cut_open: bool,
+	retracted: bool,
 }
 
 struct Client {
 	tap: usize,
-	/// Whether it still gets what it asked for.
 	is_served: bool,
-	is_fetch: bool,
+	kind: Kind,
 }
 
 const LAST: usize = 3;
-/// The connections of the last relay.
+/// The connections of the last relay in a diamond.
 const BY: [usize; 2] = [2, 3];
 
-fn join(net: &mut Net, is_fetch: bool) -> Client {
+fn join(net: &mut Net, kind: Kind, uni_limit: Option<usize>) -> Client {
 	let tap = net.client(LAST);
 	net.allow(tap, true);
-	let what = if is_fetch {
-		let span = Span { from: Start::Key(1), end: End::Latest, order: Order::Ascending };
-		Do::Fetch { fetch: 7, path: "cam".into(), track: "video".into(), span, is_probe: false, timing: false }
-	} else {
-		subscribe(7)
+	if let Some(limit) = uni_limit {
+		let link = net.link_of(tap);
+		let name = net.links[link].names[0];
+		net.op(LAST, Op::SetUniLimit { link: name, limit: Some(limit) });
+	}
+	let what = match kind {
+		Kind::Live => subscribe_full(7, Start::Latest, End::None, Mode::Payload, Order::Ascending, 10, None),
+		Kind::Bounded => pull(7, Start::Key(1), End::Latest),
+		Kind::Probe => info_probe(7, Start::Key(1), End::Latest, Order::Ascending),
+		Kind::Backfill => subscribe_full(7, Start::Time(0), End::None, Mode::Payload, Order::Ascending, -10, Some(500)),
 	};
 	net.ask(tap, what);
-	Client { tap, is_served: true, is_fetch }
+	Client { tap, is_served: true, kind }
 }
 
 impl History for Model {
@@ -103,27 +119,45 @@ impl History for Model {
 		let mut net = if self.is_diamond { diamond(plain()) } else { chain(plain(), LAST) };
 		let mut clients = Vec::new();
 		net.whole(1, 1);
-		let mut key = 3;
+		let mut key = 3u64;
+		let mut retracted = std::collections::BTreeSet::new();
 		net.group(key);
 		if self.is_warm {
-			clients.push(join(&mut net, false));
+			clients.push(join(&mut net, Kind::Live, self.uni_limit));
 			net.run();
 		}
-		// The newest group when a connection broke.
 		let mut cut_at = None;
 		for event in history {
 			match *event {
-				Event::Join => clients.push(join(&mut net, false)),
-				Event::Fetch => clients.push(join(&mut net, true)),
-				Event::Frame => net.frames(key, 1),
-				Event::Group => {
-					if net.truth[&key].0.is_empty() {
-						// No group is empty.
+				Event::Join => clients.push(join(&mut net, Kind::Live, self.uni_limit)),
+				Event::Bounded => clients.push(join(&mut net, Kind::Bounded, self.uni_limit)),
+				Event::Probe => clients.push(join(&mut net, Kind::Probe, self.uni_limit)),
+				Event::Backfill => clients.push(join(&mut net, Kind::Backfill, self.uni_limit)),
+				Event::Frame => {
+					if !retracted.contains(&key) {
 						net.frames(key, 1);
 					}
-					net.finish_group(key);
+				}
+				Event::Group => {
+					if !retracted.contains(&key) {
+						if net.truth[&key].0.is_empty() {
+							net.frames(key, 1);
+						}
+						net.finish_group(key);
+					}
 					key += 2;
 					net.group(key);
+				}
+				Event::Retract => {
+					if net.truth.get(&key).is_some_and(|(_, end)| end.is_none()) {
+						retracted.insert(key);
+						net.op(0, Op::Skip { key });
+					}
+				}
+				Event::Tick => {
+					for node in 0..=LAST {
+						net.op(node, Op::Advance(600));
+					}
 				}
 				Event::First => net.deliver(net.ready()[0]),
 				Event::Last => net.deliver(*net.ready().last().unwrap()),
@@ -144,45 +178,84 @@ impl History for Model {
 			}
 		}
 		let sources = BY.iter().filter(|it| net.links.get(**it).is_some_and(|it| it.is_alive)).count();
-		let seen = Seen { on_its_way: net.ready().len(), clients: clients.len(), sources, is_cut_open: cut_at.is_some() };
+		let seen = Seen {
+			on_its_way: net.ready().len(),
+			clients: clients.len(),
+			sources,
+			is_cut_open: cut_at.is_some(),
+			retracted: !retracted.is_empty(),
+		};
 
-		if net.truth[&key].0.is_empty() {
-			net.frames(key, 1);
+		if !retracted.contains(&key) {
+			if net.truth[&key].0.is_empty() {
+				net.frames(key, 1);
+			}
+			net.finish_group(key);
 		}
-		net.finish_group(key);
 		net.op(0, Op::Finish);
 		net.run();
-		for Client { tap, is_served, is_fetch } in clients {
-			// This also compares what came with what was made.
+		let last_key = net.truth.iter().rev().find(|(k, _)| !retracted.contains(*k)).map(|(k, _)| *k);
+
+		for Client { tap, is_served, kind } in clients {
 			let live = net.live(tap, 7);
 			if !is_served {
 				continue;
 			}
-			if is_fetch {
-				let is_there = net.fetched(tap, 7).is_some_and(|it| it.contains(&1));
-				cx.require(is_there, "a fetch brings the group that was over before");
-				continue;
-			}
-			let from = live.keys().next().copied().unwrap_or(0);
-			let is_whole = !live.is_empty()
-				&& net.truth.range(from..).all(|(key, _)| {
-					let may_lack = cut_at.is_some_and(|newest| *key < newest);
-					match live.get(key) {
-						Some(it) if it.first == 0 => match it.end {
-							Some(Finish::Whole { .. }) => true,
-							Some(Finish::Cut) => may_lack,
-							Some(Finish::Closed) | None => false,
-						},
-						Some(_) => false,
-						None => may_lack && net.is_dropped(tap, 7, *key),
+			match kind {
+				Kind::Probe => {
+					cx.require(live.is_empty(), "Mode::Info must deliver zero GROUP streams");
+					cx.require(net.opened(tap, 7).is_some(), "Mode::Info must receive SUBSCRIBE_OK");
+					cx.require(net.finished(tap, 7).is_some(), "Mode::Info must finish cleanly");
+				}
+				Kind::Bounded => {
+					let is_there = net.pulled(tap, 7).is_some_and(|it| it.contains(&1));
+					cx.require(is_there, "a bounded SUBSCRIBE brings group 1 and finishes cleanly");
+				}
+				Kind::Backfill => {
+					// Historical group 1 (< live_edge 3) MUST never expire under Max Delay; track must end cleanly.
+					cx.require(
+						live.get(&1).and_then(|s| s.end) == Some(Finish::Whole { end_ts: None }),
+						"historical group 1 must not expire under Max Delay",
+					);
+					let is_over = net.notes(tap).iter().any(|it| {
+						matches!(it, Note::Finish { source: 7, is_track_end: true, last_key: got, .. } if *got == last_key)
+					});
+					cx.require(is_over, "backfill subscriber hears that the track ended");
+				}
+				Kind::Live => {
+					let joined_at = net.opened(tap, 7).and_then(|(s, _, _, _)| s).unwrap_or(0);
+					let from = live.keys().next().copied().unwrap_or(joined_at);
+					let all_retracted =
+						live.is_empty() && !retracted.is_empty() && net.truth.range(from..).all(|(k, _)| retracted.contains(k));
+					let is_whole = (!live.is_empty() || all_retracted)
+						&& net.truth.range(from..).all(|(k, _)| {
+							if retracted.contains(k) {
+								return net.is_dropped(tap, 7, *k) || live.get(k).is_some();
+							}
+							let may_lack = cut_at.is_some_and(|newest| *k < newest);
+							match live.get(k) {
+								Some(it) if it.first == 0 => match it.end {
+									Some(Finish::Whole { .. }) => true,
+									Some(Finish::Cut) => may_lack,
+									Some(Finish::Closed) | None => false,
+								},
+								Some(_) => false,
+								None => may_lack && net.is_dropped(tap, 7, *k),
+							}
+						});
+					let is_over = net.notes(tap).iter().any(|it| {
+						matches!(it, Note::Finish { source: 7, is_track_end: true, last_key: got, .. } if *got == last_key)
+					});
+					if !is_whole || !is_over {
+						eprintln!(
+							"{history:?}: {tap} has {live:?}, over: {is_over}, ended: {:?}, retracted: {retracted:?}",
+							net.ended(tap, 7)
+						);
 					}
-				});
-			let is_over = net.notes(tap).iter().any(|it| matches!(it, Note::Finish { source: 7, last_key, .. } if *last_key == Some(key)));
-			if !is_whole || !is_over {
-				eprintln!("{history:?}: {tap} has {live:?}, over: {is_over}, ended: {:?}", net.ended(tap, 7));
+					cx.require(is_whole, "a client gets every group once and whole, or hears what it lacks");
+					cx.require(is_over, "a client hears that the track is over");
+				}
 			}
-			cx.require(is_whole, "a client gets every group once and whole, or hears what it lacks");
-			cx.require(is_over, "a client hears that the track is over");
 		}
 		net.close();
 		Ok(seen)
@@ -190,7 +263,6 @@ impl History for Model {
 }
 
 fn check(model: Model, goals: &[(&'static str, fn(&Seen) -> bool)]) {
-	// A debug build is much slower.
 	let depth = if cfg!(debug_assertions) { 4 } else { 7 };
 	let mut search = klaw::history(model).up_to(depth).parallel();
 	for &(name, goal) in goals {
@@ -202,21 +274,27 @@ fn check(model: Model, goals: &[(&'static str, fn(&Seen) -> bool)]) {
 	}
 }
 
-/// Clients ask in their first flight through three hops, none of which has the track yet.
+/// Clients ask in their first flight through three hops, none of which has the track yet (live, bounded, Mode::Info, revoke).
 #[test]
 fn cold_joins() {
-	let model = Model { is_diamond: false, is_warm: false, more: vec![Event::Join, Event::Fetch, Event::Revoke] };
+	let model = Model {
+		is_diamond: false,
+		is_warm: false,
+		uni_limit: None,
+		more: vec![Event::Join, Event::Bounded, Event::Probe, Event::Revoke],
+	};
 	check(model, &[("two clients", |seen| seen.clients == 2)]);
 }
 
-/// Each relay before the last one asks it to leave, or is gone, in any part of a group.
+/// Each relay before the last one asks it to leave (GOAWAY), or is gone (Cut), in any part of a live or pulled group.
 #[test]
 fn a_route_ends() {
 	for link in BY {
 		let model = Model {
 			is_diamond: true,
 			is_warm: true,
-			more: vec![Event::Goaway(link), Event::Cut(link), Event::Join],
+			uni_limit: None,
+			more: vec![Event::Goaway(link), Event::Cut(link), Event::Join, Event::Bounded],
 		};
 		check(model, &[("one route is gone", |seen| seen.sources == 1 && seen.is_cut_open)]);
 	}
@@ -228,7 +306,32 @@ fn a_client_ends() {
 	let model = Model {
 		is_diamond: true,
 		is_warm: true,
+		uni_limit: None,
 		more: vec![Event::Revoke, Event::Hangup, Event::Join, Event::Goaway(BY[0])],
 	};
 	check(model, &[("another client", |seen| seen.clients == 2)]);
+}
+
+/// Retracting open groups (`SUBSCRIBE_DROP(Permanent)` + `SKIP 0x3A`) interleaved with bounded reads and out-of-order stream delivery.
+#[test]
+fn open_retraction_and_bounded_accounting() {
+	let model = Model {
+		is_diamond: false,
+		is_warm: true,
+		uni_limit: None,
+		more: vec![Event::Retract, Event::Bounded, Event::Probe],
+	};
+	check(model, &[("retracted with client", |seen| seen.retracted && seen.clients >= 2)]);
+}
+
+/// Tight uni stream credit + Max Delay clock ticks with concurrent high-priority live and low-priority historical backfill.
+#[test]
+fn credit_and_max_delay() {
+	let model = Model {
+		is_diamond: false,
+		is_warm: true,
+		uni_limit: Some(5),
+		more: vec![Event::Backfill, Event::Tick, Event::Join],
+	};
+	check(model, &[("concurrent live and backfill", |seen| seen.clients >= 2)]);
 }

@@ -5,14 +5,13 @@ use moq_lite08_wire::announce::Announce;
 use moq_lite08_wire::auth::Auth;
 use moq_lite08_wire::control::{Goaway, Probe};
 use moq_lite08_wire::datagram::{Datagram, Datagrams, DatagramsAnswer, DatagramsUpdate};
-use moq_lite08_wire::fetch::{Fetch, FetchAnswer, FetchUpdate};
 use moq_lite08_wire::frame::Group;
 use moq_lite08_wire::setup::Setup;
 use moq_lite08_wire::subscribe::{Subscribe, SubscribeAnswer, SubscribeUpdate};
 use moq_lite08_wire::tracks::{Tracks, TracksAnswer};
 use moq_lite08_wire::{FORM, Message, decode, encode};
 
-use crate::node::{Track, Node, Op, Reply};
+use crate::node::{Node, Op, Reply, Track};
 use crate::tap::Piece;
 use crate::wire::{In, Out, Side};
 
@@ -43,7 +42,6 @@ fn again<'a, M: Message<'a> + Drop>(bytes: &'a [u8]) -> u64 {
     if encode(&msg, &mut w).is_err() {
         return 5;
     }
-    // A varint may be longer than it has to be, so what is written is read once more.
     let written = w.finish();
     if Some(written.as_slice()) == bytes.get(..taken) { 3 } else { mix_all(4, &written) }
 }
@@ -53,9 +51,6 @@ pub(crate) fn wire(bytes: &[u8]) -> u64 {
     hash = mix(hash, again::<Subscribe<'_>>(bytes));
     hash = mix(hash, again::<SubscribeUpdate>(bytes));
     hash = mix(hash, again::<SubscribeAnswer<'_>>(bytes));
-    hash = mix(hash, again::<Fetch<'_>>(bytes));
-    hash = mix(hash, again::<FetchUpdate>(bytes));
-    hash = mix(hash, again::<FetchAnswer<'_>>(bytes));
     hash = mix(hash, again::<Datagrams<'_>>(bytes));
     hash = mix(hash, again::<DatagramsUpdate>(bytes));
     hash = mix(hash, again::<DatagramsAnswer<'_>>(bytes));
@@ -81,7 +76,6 @@ fn setup(bytes: &[u8]) -> u64 {
     let mut r = Decoder::new(&written, FORM);
     match Setup::decode(&mut r) {
         Ok(again) if again == setup => mix_all(3, &written),
-        // Whoever compares the answers looks for this one.
         _ => 0,
     }
 }
@@ -125,8 +119,8 @@ fn message(script: &mut Script<'_>) -> (bool, Vec<u8>) {
     let kind = script.below(10);
     let mut bytes = Vec::new();
     bytes.push(kind);
-    let is_bidi = matches!(kind, 2 | 3 | 4 | 7 | 8 | 9) && script.below(8) > 0;
-    if matches!(kind, 3 | 7) && script.below(2) == 0 {
+    let is_bidi = matches!(kind, 2 | 4 | 7 | 8 | 9) && script.below(8) > 0;
+    if kind == 7 && script.below(2) == 0 {
         bytes.push(script.below(7));
     }
     let mut body = Vec::new();
@@ -134,7 +128,6 @@ fn message(script: &mut Script<'_>) -> (bool, Vec<u8>) {
         body.push(script.below(4));
     }
     if is_bidi && kind != 7 && kind != 4 {
-        // Mostly the broadcast and the track that there are.
         body.extend_from_slice(b"\x03cam\x03one\x00");
         if kind != 8 {
             body.extend_from_slice(b"\x05video");
@@ -232,6 +225,5 @@ pub(crate) fn session(bytes: &[u8]) -> u64 {
         let (outs, msgs) = node.out(2);
         hash = mix_outs(mix(hash, msgs.len() as u64), outs);
     }
-    // 0 says that something leaked.
     if node.close() { hash.max(1) } else { 0 }
 }

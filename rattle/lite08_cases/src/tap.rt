@@ -4,8 +4,7 @@ use std::slot::{self as room, Slot};
 use std::time::Duration;
 
 use fetch_coalesce::handler::Answer;
-use fetch_coalesce::span::Span;
-use group_cache::group::{Frame as Held, Prev, State};
+use group_cache::group::Prev;
 use kixel_net::Path;
 use kixel_route::{Attr, Broadcast, Change, Claim, Edit, Msg};
 use live_track::frame::{Frame, Payload};
@@ -16,14 +15,14 @@ use moq_lite08::{Engine, Facts, Half, Wanted};
 use moq_lite08_wire::auth::Auth;
 use moq_lite08_wire::control::Probe;
 use moq_lite08_wire::datagram::{Datagram, Datagrams, DatagramsUpdate};
-use moq_lite08_wire::fetch::Fetch;
 use moq_lite08_wire::info::DatagramsInfo;
 use moq_lite08_wire::setup::{ProbeLevel, Setup};
-use moq_lite08_wire::subscribe::{Subscribe, SubscribeUpdate};
+use moq_lite08_wire::subscribe::{End, Start, Subscribe, SubscribeUpdate};
 use moq_lite08_wire::tracks::{Kind, TracksAnswer};
+use moq_lite08_wire::{Mode, Order};
 use route_node::RelayPath;
 use slab_store::store::{SliceRef, StreamSlab};
-use track_bridge::{Ask, Dropped, Finish, Start, Took};
+use track_bridge::{Ask, Dropped, Finish, Took};
 
 use crate::wire::{Any, In, Out, Side, Wire, on};
 
@@ -77,24 +76,25 @@ pub struct Piece {
 pub enum Note {
     Asked { stream: u64 },
     Stopped { stream: u64 },
-    Opened { source: u64, facts: Facts, live_key: Option<u64>, track_end: Option<u64> },
+    Opened {
+        source: u64,
+        facts: Facts,
+        start: Option<u64>,
+        end: Option<u64>,
+        track_end: Option<u64>,
+        largest: Option<u64>,
+    },
     Open { source: u64, key: u64, prev: Prev, first: u64 },
     Frame { source: u64, key: u64, piece: Piece },
     Time { source: u64, key: u64, delta: u64 },
     End { source: u64, key: u64, finish: Finish },
-    Skip { source: u64, key: u64, prev: Prev },
-    Drop { source: u64, start: u64, end: u64 },
-    Finish { source: u64, last_key: Option<u64>, end_ts: Option<u64> },
+    Drop { source: u64, start: u64, end: u64, permanent: bool },
+    Finish { source: u64, is_track_end: bool, last_key: Option<u64>, end_ts: Option<u64> },
     Closed { source: u64 },
     Failed { source: u64, code: u32 },
     DatagramsOpened { source: u64, ext: Option<Vec<u8>> },
     Datagram { source: u64, piece: Piece },
     DatagramsOver { source: u64, code: Option<u32> },
-    Learned { fetch: u64, facts: Facts, track_end: Option<u64> },
-    Resolved { fetch: u64, start: Option<u64>, end: Option<u64> },
-    Group { fetch: u64, key: u64, prev: Prev, state: State, pieces: Vec<Piece> },
-    Missing { fetch: u64, start: u64, end: u64, is_gone: bool },
-    Fetched { fetch: u64, is_failed: bool },
     /// A track, or what became of one.
     Listed { list: u64, name: String, is_datagrams: bool, is_there: bool },
     Synced { list: u64, is_complete: bool },
@@ -118,6 +118,10 @@ pub enum Do {
     Decide { verdict: Verdict, is_decided: bool },
     /// Answers a request with these very bytes, whatever they are, and maybe with no more.
     Say { stream: u64, bytes: Vec<u8>, is_last: bool },
+    /// Opens an outgoing uni data stream with these bytes (e.g. a mock upstream `0x0 GROUP` stream).
+    Push { bytes: Vec<u8>, is_last: bool },
+    /// Resets a held outgoing stream with `code`.
+    Reset { stream: u64, code: u32 },
     /// Answers a credential of the peer.
     Answer { stream: u64, verdict: Verdict },
     Present { token: Vec<u8> },
@@ -129,19 +133,22 @@ pub enum Do {
         source: u64,
         path: String,
         track: String,
-        start: Option<(u64, u64)>,
+        start: Start,
+        end: End,
+        mode: Mode,
+        order: Order,
         priority: i8,
         max_delay: Option<u64>,
-        timing: bool,
     },
-    Update { stream: u64, priority: i8, max_delay: Option<u64>, refresh: Option<u64> },
+    Update { stream: u64, priority: i8, order: Order, max_delay: Option<u64>, refresh: Option<u64> },
     Listen { source: u64, path: String, track: String, max_delay: Option<u64> },
-    Fetch { fetch: u64, path: String, track: String, span: Span, is_probe: bool, timing: bool },
     Tracks { list: u64, path: String },
     Cancel { stream: u64 },
     Goaway { uri: String },
     Measure { bitrate: u64 },
     Report { stream: u64, bitrate: u64 },
+    /// Makes this tap's `Engine::open` return `Took::Stop` for this group key (testing declined bounded groups).
+    DeclineGroup(Option<u64>),
 }
 
 /// The stream of a request, how many bytes were taken, or 1 for something that was done.
@@ -161,6 +168,8 @@ struct Ear {
     halves: Vec<Half>,
     /// The regions that the peer asked for, which have to be answered.
     asked: Vec<Edit>,
+    /// Optional group key to decline with `Took::Stop` in `Engine::open`.
+    decline_key: Option<u64>,
 }
 
 pub(crate) fn copy(slab: &StreamSlab, piece: Option<&SliceRef>) -> Option<Vec<u8>> {
@@ -174,14 +183,6 @@ fn gather(slab: &StreamSlab, payload: &Payload) -> Vec<u8> {
         bytes.extend_from_slice(slab.get(piece).unwrap_or(&[]));
     }
     bytes
-}
-
-fn piece_of(slab: &StreamSlab, frame: &Held) -> Piece {
-    let mut bytes = copy(slab, frame.payload.as_ref()).unwrap_or(Vec::new());
-    for piece in frame.rest.iter() {
-        bytes.extend_from_slice(slab.get(piece).unwrap_or(&[]));
-    }
-    Piece { ts: frame.ts, bytes, inflated: frame.inflated_size, ext: copy(slab, frame.ext.as_ref()) }
 }
 
 pub(crate) fn cached(prev: id::Prev) -> Prev {
@@ -219,13 +220,6 @@ impl Engine for Ear {
 
     fn subscribe_update(&mut self, _stream: u64, _update: SubscribeUpdate) {}
 
-    fn fetch(&mut self, half: Half, _broadcast: Wanted, _ask: Fetch<'_>) {
-        self.notes.push(Note::Asked { stream: half.stream() });
-        self.halves.push(half);
-    }
-
-    fn fetch_update(&mut self, _stream: u64, _priority: i8) {}
-
     fn datagrams(&mut self, half: Half, _broadcast: Wanted, _ask: Datagrams<'_>) {
         self.notes.push(Note::Asked { stream: half.stream() });
         self.halves.push(half);
@@ -242,12 +236,23 @@ impl Engine for Ear {
         self.notes.push(Note::Stopped { stream });
     }
 
-    fn opened(&mut self, source: u64, facts: Facts, live_key: Option<u64>, track_end: Option<u64>) {
-        self.notes.push(Note::Opened { source, facts, live_key, track_end });
+    fn opened(
+        &mut self,
+        source: u64,
+        facts: Facts,
+        start: Option<u64>,
+        end: Option<u64>,
+        track_end: Option<u64>,
+        largest: Option<u64>,
+    ) {
+        self.notes.push(Note::Opened { source, facts, start, end, track_end, largest });
     }
 
     fn open(&mut self, source: u64, id: Id, first: u64) -> Took {
         self.notes.push(Note::Open { source, key: id.key(), prev: cached(id.prev()), first });
+        if self.decline_key == Some(id.key()) {
+            return Took::Stop;
+        }
         Took::Kept
     }
 
@@ -269,16 +274,19 @@ impl Engine for Ear {
         self.notes.push(Note::End { source, key, finish });
     }
 
-    fn skip(&mut self, source: u64, id: Id) {
-        self.notes.push(Note::Skip { source, key: id.key(), prev: cached(id.prev()) });
-    }
-
     fn drop_groups(&mut self, source: u64, dropped: Dropped) {
-        self.notes.push(Note::Drop { source, start: dropped.start, end: dropped.end });
+        self.notes.push(Note::Drop { source, start: dropped.start, end: dropped.end, permanent: dropped.permanent });
     }
 
-    fn finish(&mut self, source: u64, end: TrackEnd) {
-        self.notes.push(Note::Finish { source, last_key: end.last_key, end_ts: end.end_ts });
+    fn finish(&mut self, source: u64, end: Option<TrackEnd>) {
+        match end {
+            Some(TrackEnd { last_key, end_ts }) => {
+                self.notes.push(Note::Finish { source, is_track_end: true, last_key, end_ts });
+            }
+            None => {
+                self.notes.push(Note::Finish { source, is_track_end: false, last_key: None, end_ts: None });
+            }
+        }
     }
 
     fn closed(&mut self, source: u64) {
@@ -303,36 +311,17 @@ impl Engine for Ear {
         self.notes.push(Note::DatagramsOver { source, code: code(error) });
     }
 
-    fn learned(&mut self, fetch: u64, facts: Facts, track_end: Option<u64>) {
-        self.notes.push(Note::Learned { fetch, facts, track_end });
+    fn learned(&mut self, _fetch: u64, _facts: Facts, _track_end: Option<u64>, _largest: Option<u64>) {}
+
+    fn learned_end(&mut self, _fetch: u64, _end: TrackEnd) {}
+
+    fn answer(&mut self, _fetch: u64, answer: Answer) {
+        fetch_coalesce::handler::release_answer(answer, &mut self.slab);
     }
 
-    fn answer(&mut self, fetch: u64, answer: Answer) {
-        let note = match answer {
-            Answer::Resolved { start, end, largest: _ } => Note::Resolved { fetch, start, end },
-            Answer::Group(group) => {
-                let mut pieces = Vec::new();
-                for frame in group.frames().iter() {
-                    pieces.push(piece_of(&self.slab, frame));
-                }
-                let note = Note::Group { fetch, key: group.key(), prev: group.prev(), state: group.state(), pieces };
-                group.release(&mut self.slab);
-                note
-            }
-            Answer::GroupOpen { key: _, prev: _, frame_start: _ } => return,
-            Answer::GroupEnd { key: _, state: _ } => return,
-            Answer::GroupFrame { key: _, frame } => {
-                frame.release(&mut self.slab);
-                return;
-            }
-            Answer::Drop { from, to, permanent } => {
-                Note::Missing { fetch, start: from, end: to, is_gone: !permanent }
-            }
-            Answer::End => Note::Fetched { fetch, is_failed: false },
-            Answer::Failed => Note::Fetched { fetch, is_failed: true },
-        };
-        self.notes.push(note);
-    }
+    fn pull_closed(&mut self, _fetch: u64) {}
+
+    fn pull_failed(&mut self, _fetch: u64, _error: StreamError) {}
 
     fn listed(&mut self, list: u64, change: TracksAnswer<'_>) {
         self.notes.push(match change {
@@ -418,6 +407,23 @@ impl Ear {
         halves.destroy_empty();
         is_said
     }
+
+    /// Resets a held stream with `code`.
+    fn reset(&mut self, stream: u64, code: u32, wire: &mut Wire) -> bool {
+        let mut halves = std::mem::take(&mut self.halves);
+        let mut is_said = false;
+        let error = StreamError::from_code(code);
+        'halves: while let Some(half) = halves.pop() {
+            if half.stream() == stream {
+                is_said = true;
+                half.reset(&error, wire);
+                continue;
+            }
+            self.halves.push(half);
+        }
+        halves.destroy_empty();
+        is_said
+    }
 }
 
 struct Parts {
@@ -483,7 +489,27 @@ impl Parts {
                 session.resume(wire);
                 is_said
             }
-            Do::Say { stream, bytes, is_last } => ear.say(stream, &bytes, is_last, wire),
+            Do::Say { stream, bytes, is_last } => {
+                if ear.say(stream, &bytes, is_last, wire) {
+                    true
+                } else if stream >= 1_000_000 {
+                    wire.write_raw(stream, &bytes, is_last);
+                    true
+                } else {
+                    false
+                }
+            }
+            Do::Push { bytes, is_last } => return Did::Done(wire.push_uni(&bytes, is_last)),
+            Do::Reset { stream, code } => {
+                if ear.reset(stream, code, wire) {
+                    true
+                } else if stream >= 1_000_000 {
+                    wire.reset_raw(stream, code);
+                    true
+                } else {
+                    false
+                }
+            }
             Do::Answer { stream, verdict } => verdict.say(session, Some(stream), true, wire),
             Do::Present { token } => return done(on!(session, it => it.present(&token, wire))),
             Do::Watch { remove, add } => {
@@ -506,27 +532,19 @@ impl Parts {
             Do::Unclaim { path, identity, is_lost } => {
                 return self.change(&path, &identity, if is_lost { Change::Lost } else { Change::Ended });
             }
-            Do::Subscribe { source, path, track, start, priority, max_delay, timing } => {
+            Do::Subscribe { source, path, track, start, end, mode, order, priority, max_delay } => {
                 let Some(broadcast) = named(&path, IDENTITY) else { return Did::Refused };
-                let start = match start {
-                    Some((group, frame)) => Start::Position { group, frame },
-                    None => Start::Latest,
-                };
                 let ask = Ask { priority, max_delay: max_delay.map(Duration::from_millis) };
-                return done(on!(session, it => it.subscribe(source, &broadcast, &track, start, ask, timing, wire)));
+                return done(on!(session, it => it.subscribe(source, &broadcast, &track, start, end, mode, order, ask, wire)));
             }
-            Do::Update { stream, priority, max_delay, refresh } => {
+            Do::Update { stream, priority, order, max_delay, refresh } => {
                 let ask = Ask { priority, max_delay: max_delay.map(Duration::from_millis) };
-                on!(session, it => it.update(stream, ask, refresh, wire));
+                on!(session, it => it.update(stream, order, ask, refresh, wire));
                 true
             }
             Do::Listen { source, path, track, max_delay } => {
                 let Some(broadcast) = named(&path, IDENTITY) else { return Did::Refused };
                 return done(on!(session, it => it.listen(source, &broadcast, &track, 0, max_delay, wire)));
-            }
-            Do::Fetch { fetch, path, track, span, is_probe, timing } => {
-                let Some(broadcast) = named(&path, IDENTITY) else { return Did::Refused };
-                return done(on!(session, it => it.fetch(fetch, &broadcast, &track, span, is_probe, 0, timing, wire)));
             }
             Do::Tracks { list, path } => {
                 let Some(broadcast) = named(&path, IDENTITY) else { return Did::Refused };
@@ -539,6 +557,10 @@ impl Parts {
             Do::Goaway { uri } => on!(session, it => it.leave(&uri, None, wire)),
             Do::Measure { bitrate } => return done(on!(session, it => it.measure(Probe { bitrate, rtt: 0 }, wire))),
             Do::Report { stream, bitrate } => on!(session, it => it.report(stream, &Probe { bitrate, rtt: 0 }, wire)),
+            Do::DeclineGroup(key) => {
+                ear.decline_key = key;
+                true
+            }
         };
         if is_done { Did::Done(1) } else { Did::Refused }
     }
@@ -546,7 +568,7 @@ impl Parts {
     fn close(self) -> bool {
         let Parts { session, mut wire, mut ear } = self;
         session.end(&mut ear, &mut wire);
-        let Ear { slab, notes: _, mut halves, asked: _ } = ear;
+        let Ear { slab, notes: _, mut halves, asked: _, decline_key: _ } = ear;
         'halves: while let Some(half) = halves.pop() {
             half.reset(&StreamError::Cancel, &mut wire);
         }
@@ -559,7 +581,7 @@ impl Tap {
     pub fn new(side: Side) -> Tap {
         let [mut parts] = room::empty_array();
         let slab = StreamSlab::new(256, 1 << 16);
-        let ear = Ear { slab, notes: Vec::new(), halves: Vec::new(), asked: Vec::new() };
+        let ear = Ear { slab, notes: Vec::new(), halves: Vec::new(), asked: Vec::new(), decline_key: None };
         parts.put(Parts { session: Any::new(side), wire: Wire::new(), ear });
         Tap { parts, is_open: true }
     }
