@@ -365,6 +365,8 @@ class QueryTests(unittest.TestCase):
         releases = "; ".join(f'echo >"{released}"' for _, _, released in blocked.values())
         self.stub_ci(f'case "$*" in\n{stub}    "biome"*) {reads}; {releases}; exit 3 ;;\nesac\n')
         self.change("rs/moq-ffi/src/lib.rs")
+        self.change("go/wrapper/moq.go")
+        self.change("kt/moq/build.gradle.kts")
         self.change("js/net/src/index.ts")
         self.change("sh/example.sh")
         result = subprocess.run(
@@ -401,6 +403,8 @@ class QueryTests(unittest.TestCase):
         reads = "; ".join(f'read -r <"{started}"' for _, started, _ in blocked.values())
         self.stub_ci(f'case "$*" in\n{stub}    "biome"*) {reads}; exit 3 ;;\nesac\n')
         self.change("rs/moq-ffi/src/lib.rs")
+        self.change("go/wrapper/moq.go")
+        self.change("kt/moq/build.gradle.kts")
         self.change("js/net/src/index.ts")
         self.change("sh/example.sh")
         result = subprocess.run(
@@ -476,6 +480,7 @@ class QueryTests(unittest.TestCase):
         # to, since GNU cat enlarges the pipe it writes to.
         self.stub_ci('case "$*" in "cpp check") printf "%03000000d\\nlast line\\n" 0 ;; "go check") exit 3 ;; esac\n')
         self.change("rs/moq-ffi/src/lib.rs")
+        self.change("go/wrapper/moq.go")
         reader, writer = os.pipe()
         self.addCleanup(os.close, reader)
         os.set_blocking(writer, False)
@@ -1009,6 +1014,7 @@ esac
         watched = {
             "biome": "biome",
             "bans": "rs bans",
+            "c": "c check",
             "cpp": "cpp check",
             "cross": "rs cross-lint-changed",
             "depth": "rs send-depth-changed",
@@ -1026,7 +1032,7 @@ esac
         }
         for path, expected in (
             (".cargo/config", "cross depth flake rust snippets tooling"),
-            (".cargo/config.toml", "cpp cross depth flake go kt rust snippets swift tooling"),
+            (".cargo/config.toml", "c cpp cross depth flake go kt rust snippets swift tooling"),
             (".config/hakari.toml", "cross depth rust tooling"),
             (".github/workflows/queue.yml", "biome"),
             (".release-plz.toml", "tooling"),
@@ -1040,6 +1046,7 @@ esac
             ("demo/justfile", "tooling"),
             ("deny.toml", "bans"),
             ("doc/lib/rs/index.md", "snippets"),
+            ("doc/lib/samples.sh", "cpp cross depth go kt py rust swift"),
             ("doc/lib/snippets/rust.txt", "snippets"),
             ("flake.lock", "biome cross depth flake swift tooling"),
             ("flake.nix", "biome cross depth flake tooling"),
@@ -1049,6 +1056,7 @@ esac
             ("js/justfile", "tooling"),
             ("js/net/src/index.ts", "biome"),
             ("js/watch/src/video/decoder.ts", "biome"),
+            ("kt/moq/build.gradle.kts", "kt"),
             ("new/workspace/Cargo.toml", "locks"),
             ("nix/overlay.nix", "flake tooling"),
             ("nix/runner/hog.py", "flake tooling"),
@@ -1061,14 +1069,17 @@ esac
             ("rs/dep/Cargo.toml", "cross depth flake locks rust tooling"),
             ("rs/dep/src/lib.rs", "cross depth rust"),
             ("rs/kio/macros/README.md", "cross depth rust snippets"),
-            ("rs/libmoq/native-libs/linux.txt", "cpp cross depth flake rust tooling"),
+            ("rs/libmoq/native-libs/linux.txt", "c cpp cross depth flake rust tooling"),
+            # Only the active wrappers; the frozen go, kt, and swift wait for Nightly.
+            ("rs/moq-ffi/src/lib.rs", "c cpp cross depth py rust"),
             ("rs/moq-gst/smoke.sh", "cross depth rust tooling"),
             ("rs/moq-net/README.md", "cross depth rust snippets"),
             ("rs/moq-net/src/session.rs", "cross depth rust"),
-            ("rs/uniffi-bindgen/Cargo.toml", "cross depth flake kt locks py rust swift tooling"),
+            ("rs/uniffi-bindgen/Cargo.toml", "cross depth flake locks py rust tooling"),
             ("rust-toolchain.toml", "cross depth flake rust snippets"),
             ("sh/rs/select.sh", "cross depth rust tooling"),
             ("snek.toml", "rattle"),
+            ("swift/Sources/Moq/Moq.swift", "swift"),
             ("test/interop/clients/cpp/client", "cpp"),
             ("test/interop/clients/go/client", "go"),
             ("test/interop/clients/python/client", "py"),

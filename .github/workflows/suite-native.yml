@@ -27,6 +27,14 @@ jobs:
           - name: libmoq C fixtures
             recipe: rs c-tests
             shell: .#rs
+          # The frozen wrappers, which a PR changing only rs/moq-ffi does not check
+          # (see sh/dispatch.d/ffi.sh). platform.yml checks Swift on macOS.
+          - name: Go bindings
+            recipe: go check
+            shell: .#ffi
+          - name: Kotlin bindings
+            recipe: kt check
+            shell: .#ffi
 
     steps:
       - name: Checkout
