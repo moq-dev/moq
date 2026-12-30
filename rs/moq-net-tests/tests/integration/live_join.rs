@@ -8,7 +8,7 @@ use kio::clock::{now, sleep, sleep_until, timeout};
 use moq_mux::Source;
 use moq_mux::catalog::{self, CatalogFormat, hang::Wire};
 use moq_mux::codec::h264;
-use moq_mux::container::{Delay, Frame, Kind, Playout, Read, flv, fmp4, mkv};
+use moq_mux::container::{Delay, Frame, Kind, Playout, Read, export, flv, fmp4, mkv};
 use moq_net::{Version, broadcast, origin, track};
 
 use crate::support::harness::{MockConnectOptions, MockPair, connect_mock, spawn};
@@ -129,6 +129,7 @@ async fn watch(
 ) -> Vec<u64> {
 	let catalog: catalog::Consumer = source.catalog(CatalogFormat::Hang).await.unwrap();
 	let delay = Delay::default().with_max(max);
+	let behind = max.map_or(export::Delay::Unbounded, export::Delay::Fixed);
 	let mut out = Vec::new();
 	let deadline = now().saturating_add(Duration::from_secs(seconds));
 	macro_rules! read {
@@ -140,10 +141,10 @@ async fn watch(
 		}};
 	}
 	match format {
-		Format::Fmp4 => read!(fmp4::Export::new(source, catalog).with_delay(delay)),
+		Format::Fmp4 => read!(fmp4::Export::new(source, catalog).with_delay(behind)),
 		Format::H264 => read!(h264::Export::new(source, catalog).with_delay(delay)),
-		Format::Mkv => read!(mkv::Export::new(source, catalog).with_delay(delay)),
-		Format::Flv => read!(flv::Export::new(source, catalog).with_delay(delay)),
+		Format::Mkv => read!(mkv::Export::new(source, catalog).with_delay(behind)),
+		Format::Flv => read!(flv::Export::new(source, catalog).with_delay(behind)),
 		Format::Player | Format::Patient => {
 			let min = match format {
 				Format::Patient => Some(Duration::from_millis(200)),

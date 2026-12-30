@@ -91,8 +91,10 @@ async fn an_unselected_track_reselected_mid_group_never_decodes_after_it_present
 	select(&mut catalog, 0x100);
 	let source = crate::source::resolved(&origin, "live").await;
 	let stream = source.catalog::<tscat::Ext>(Default::default()).await.unwrap();
-	let mut export =
-		Export::new(source, stream, Duration::from_millis(500)).with_tracks([super::super::TrackFilter::Pid(0x100)]);
+	let mut export = Export::new(source, stream)
+		.with_delay(crate::container::export::Delay::Fixed(Duration::from_millis(500)))
+		.unwrap()
+		.with_tracks([super::super::TrackFilter::Pid(0x100)]);
 	let pts = [0, 40, 80, 120, 160, 200, 320, 240, 280, 360, 400, 440, 480, 520, 560];
 	let mut out = Vec::new();
 	for (index, &at) in pts.iter().enumerate() {

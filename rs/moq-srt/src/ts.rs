@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use moq_mux::container::{Frame, ts};
+use moq_mux::container::{Frame, export::Delay, ts};
 use moq_net::origin;
 
 use crate::Result;
@@ -101,14 +101,14 @@ pub(crate) struct Ended(#[expect(dead_code, reason = "held so finished tracks st
 
 enum EndedKind {
 	Passthrough {
-		_finished: Box<ts::passthrough::Finished>,
+		_finished: Box<ts::PassthroughFinished>,
 		_mux: Box<Multiplex>,
 	},
 	One {
-		_finished: Box<ts::republish::Finished>,
+		_finished: Box<ts::RepublishFinished>,
 	},
 	All {
-		_finished: Box<ts::programs::Finished>,
+		_finished: Box<ts::ProgramsFinished>,
 	},
 }
 
@@ -365,7 +365,7 @@ impl Subscriber {
 			Self::Passthrough(options.follow(release)?)
 		} else {
 			let catalog = source.catalog::<ts::Ext>(format).await?;
-			let export = ts::Export::new(source, catalog, options.latency.max(MIN_DELAY));
+			let export = ts::Export::new(source, catalog).with_delay(Delay::Fixed(options.latency.max(MIN_DELAY)))?;
 			let export = match options.max_mux_rate {
 				Some(rate) => export.with_max_mux_rate(rate),
 				None => export,

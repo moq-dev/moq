@@ -471,12 +471,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 	}
 
-	/// [`decode_at`](Self::decode_at) with no send time.
-	#[deprecated(note = "use `decode_at(data, None)`")]
-	pub fn decode(&mut self, data: &[u8]) -> Result<()> {
-		self.decode_at(data, None)
-	}
-
 	/// No input follows: read what a step still being judged held, returning a restart it
 	/// reaches, as [`decode_or_restart`](Self::decode_or_restart) does.
 	pub(super) fn settle(&mut self) -> Result<Option<super::Restart>> {

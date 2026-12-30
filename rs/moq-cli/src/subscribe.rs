@@ -6,7 +6,7 @@ use anyhow::Context;
 use bytes::Bytes;
 use hang::catalog::{AudioCodecKind, VideoCodecKind};
 use moq_mux::catalog::{self, CatalogFormat, Stream};
-use moq_mux::container::{Delay, ts};
+use moq_mux::container::{self, export::Delay, ts};
 use moq_mux::select;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -727,7 +727,7 @@ impl Subscribe {
 			} => {
 				let stream = self.stream(&args).await?;
 				let mut export = moq_mux::container::fmp4::Export::new(self.source, stream)
-					.with_delay(Delay::default().with_max(max_delay))
+					.with_delay(bounded(max_delay))
 					.with_fragment_duration(fragment_duration);
 				write_chunks(stdout, |waiter| export.poll_next(waiter)).await
 			}
@@ -742,7 +742,7 @@ impl Subscribe {
 					() = finish.cancelled() => return Ok(()),
 				};
 				let mp4 = moq_mux::container::mp4::Export::new(self.source, stream)
-					.with_delay(Delay::default().with_max(max_delay))
+					.with_delay(bounded(max_delay))
 					.with_fragment_duration(fragment_duration);
 				Self::run_mp4(mp4, output, finish).await
 			}
@@ -752,18 +752,18 @@ impl Subscribe {
 			} => {
 				let stream = self.stream(&args).await?;
 				let mut export = moq_mux::container::mkv::Export::new(self.source, stream)
-					.with_delay(buffered(delay))
+					.with_delay(bounded(delay))
 					.with_fragment_duration(fragment_duration);
 				write_chunks(stdout, |waiter| export.poll_next(waiter)).await
 			}
 			ExportMode::Flv { delay } => {
 				let stream = self.stream(&args).await?;
-				let mut export = moq_mux::container::flv::Export::new(self.source, stream).with_delay(buffered(delay));
+				let mut export = moq_mux::container::flv::Export::new(self.source, stream).with_delay(bounded(delay));
 				write_chunks(stdout, |waiter| export.poll_next(waiter)).await
 			}
 			ExportMode::AnnexB { ref codec, max_delay } => {
 				let stream = self.stream(&args).await?;
-				let delay = Delay::default().with_max(max_delay);
+				let delay = container::Delay::default().with_max(max_delay);
 				match codec {
 					AnnexBCodec::H264 => {
 						let mut export = moq_mux::codec::h264::Export::new(self.source, stream).with_delay(delay);
@@ -777,7 +777,7 @@ impl Subscribe {
 			}
 			ExportMode::Text { format, max_delay } => {
 				let stream = self.stream(&args).await?;
-				let delay = Delay::default().with_max(max_delay);
+				let delay = container::Delay::default().with_max(max_delay);
 				match format {
 					TextFormat::Vtt => {
 						let mut export = moq_mux::container::vtt::Export::new(self.source, stream).with_delay(delay);
@@ -883,10 +883,9 @@ impl Subscribe {
 		// (SCTE-35, teletext, KLV, ...) are re-emitted verbatim on their PIDs.
 		let catalog = self.source.catalog::<ts::Ext>(self.catalog).await?;
 		self.probe = None;
-		let mut ts = ts::Export::new(self.source, catalog, delay.unwrap_or_default()).with_tracks(tracks);
-		if delay.is_none() {
-			ts = ts.with_auto_delay();
-		}
+		let mut ts = ts::Export::new(self.source, catalog)
+			.with_delay(delay.map_or(Delay::Auto, Delay::Fixed))?
+			.with_tracks(tracks);
 		if let Some(rate) = mux_rate {
 			ts = ts.with_mux_rate(rate).context("invalid --mux-rate")?;
 		}
@@ -1115,15 +1114,9 @@ mod tests {
 	}
 }
 
-/// The delay of an `mkv` or `flv` export: `--delay` behind live, or from the start unpaced without it.
-fn buffered(delay: Option<Duration>) -> Delay {
-	delay.map_or(Delay::default().with_max(None), released)
-}
-
-/// The delay of an export that holds frames for `delay`, then releases them.
-#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
-fn released(delay: Duration) -> Delay {
-	Delay::default().with_min(delay).with_max(delay)
+/// The delay of an export that reads from the start unpaced without one.
+fn bounded(delay: Option<Duration>) -> Delay {
+	delay.map_or(Delay::Unbounded, Delay::Fixed)
 }
 
 #[cfg(test)]

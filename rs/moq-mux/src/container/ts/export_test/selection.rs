@@ -111,7 +111,9 @@ async fn selection_only_requests_matches_and_si_at_the_relay() {
 	let _link = Link::new(&publisher, &relay).await;
 	let source = crate::source::resolved(&relay, "live").await;
 	let stream = source.catalog::<tscat::Ext>(Default::default()).await.unwrap();
-	let mut export = Export::new(source, stream, Duration::from_secs(1))
+	let mut export = Export::new(source, stream)
+		.with_delay(crate::container::export::Delay::Fixed(Duration::from_secs(1)))
+		.unwrap()
 		.with_replay()
 		.with_tracks([
 			TrackFilter::Language {

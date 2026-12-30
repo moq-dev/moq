@@ -1,7 +1,7 @@
 //! Helpers shared by the `passthrough` tests here and the private ones in `src/container/ts/passthrough_test.rs`.
 
 use bytes::Bytes;
-use moq_mux::container::ts::passthrough::Passthrough;
+use moq_mux::container::ts::Passthrough;
 use moq_mux::container::ts::{Ext, PassthroughTrack};
 use std::time::Duration;
 

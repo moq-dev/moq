@@ -3,8 +3,6 @@
 //! Round-trip tests: ingest a synthetic WebM via the importer, re-export via the
 //! exporter, and assert that the re-exported bytes parse back into the same catalog
 //! shape.
-#![expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
-
 use crate::support::media::{LateVideo, Live, Moving, SPS, marked_frame, raw_frame, video_frame};
 use crate::support::mkv_export::*;
 use ::hang::catalog::{AudioCodec, VideoCodec};
@@ -421,7 +419,7 @@ async fn importer_and_ffmpeg_read_unknown_size_clusters() {
 			.await
 			.unwrap();
 		let mut exporter = moq_mux::container::mkv::Export::new(crate::support::announced(&consumer).await, stream)
-			.with_delay(moq_mux::container::Delay::default().with_max(RECORDING_MAX_DELAY))
+			.with_delay(moq_mux::container::export::Delay::Unbounded)
 			.with_fragment_duration(cap);
 		let mkv = drain_now(&mut exporter).await.unwrap();
 
@@ -555,7 +553,9 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 		live.track.write(video_frame(0, true)).unwrap();
 		audio.write(raw_frame(0, b"old", true)).unwrap();
 		let mut exporter = moq_mux::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(moq_mux::container::Delay::default().with_max(std::time::Duration::from_secs(5)));
+			.with_delay(moq_mux::container::export::Delay::Fixed(
+				std::time::Duration::from_secs(5),
+			));
 		let mut out = drain_now(&mut exporter).await.unwrap();
 
 		let mut replacement = None;
@@ -842,11 +842,9 @@ async fn configured_delay_holds_live_frames() {
 	config.description = Some(Bytes::from_static(&[0x12, 0x10]));
 	let mut live = Live::audio(config);
 	let mut export = moq_mux::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(
-			moq_mux::container::Delay::default()
-				.with_min(std::time::Duration::from_millis(100))
-				.with_max(std::time::Duration::from_millis(100)),
-		)
+		.with_delay(moq_mux::container::export::Delay::Fixed(
+			std::time::Duration::from_millis(100),
+		))
 		.with_fragment_duration(Some(std::time::Duration::ZERO));
 	assert!(export.next().await.unwrap().is_some(), "container header");
 	live.track.write(raw_frame(0, &[0xde, 0xad], true)).unwrap();
@@ -868,7 +866,7 @@ async fn delay_drops_late_frames_and_drains_the_final_frame() {
 	let mut live = Live::audio(config);
 	let delay = std::time::Duration::from_millis(100);
 	let mut export = moq_mux::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay))
+		.with_delay(moq_mux::container::export::Delay::Fixed(delay))
 		.with_fragment_duration(std::time::Duration::ZERO);
 	export.next().await.unwrap().unwrap();
 	let start = kio::clock::now();
@@ -905,11 +903,9 @@ async fn decode_order_is_independent_of_cross_track_arrival_order() {
 			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 		});
 		let mut export = moq_mux::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(
-				moq_mux::container::Delay::default()
-					.with_min(std::time::Duration::from_millis(100))
-					.with_max(std::time::Duration::from_millis(100)),
-			)
+			.with_delay(moq_mux::container::export::Delay::Fixed(
+				std::time::Duration::from_millis(100),
+			))
 			.with_fragment_duration(std::time::Duration::ZERO);
 		export.next().await.unwrap().unwrap();
 		live.track.write(raw_frame(0, b"initial-a", true)).unwrap();
@@ -998,11 +994,7 @@ async fn live_reordered_video_keeps_every_frame() {
 	let frame = 40_000;
 	let mut live = Live::avc3();
 	let mut export = moq_mux::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(
-			moq_mux::container::Delay::default()
-				.with_min(Duration::from_millis(500))
-				.with_max(Duration::from_millis(500)),
-		)
+		.with_delay(moq_mux::container::export::Delay::Fixed(Duration::from_millis(500)))
 		.with_fragment_duration(Duration::ZERO);
 	// A B-pyramid in decode order, a group of nine 40 ms frames at a time.
 	let pyramid = [0, 4, 2, 1, 3, 8, 6, 5, 7];
@@ -1062,7 +1054,7 @@ async fn paced_untimed_video(start: u64) {
 	}
 	let delay = Duration::from_millis(100);
 	let mut export = moq_mux::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay))
+		.with_delay(moq_mux::container::export::Delay::Fixed(delay))
 		.with_fragment_duration(Duration::ZERO);
 	let pyramid = [0, 4, 2, 1, 3, 8, 6, 5, 7];
 	let order: Vec<u64> = (0..10u64)
@@ -1122,7 +1114,7 @@ async fn untimed_video_read_at_the_acquisition_deadline_keeps_every_frame() {
 		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	});
 	let mut export = moq_mux::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay))
+		.with_delay(moq_mux::container::export::Delay::Fixed(delay))
 		.with_fragment_duration(Duration::ZERO);
 	// The header declares both tracks from the catalog alone.
 	export.next().await.unwrap().unwrap();
@@ -1188,7 +1180,7 @@ async fn untimed_video_held_for_reordering_goes_out_through_silence() {
 	}
 	let delay = Duration::from_millis(100);
 	let mut export = moq_mux::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay))
+		.with_delay(moq_mux::container::export::Delay::Fixed(delay))
 		.with_fragment_duration(Duration::ZERO);
 	live.track.write(video_frame(1_000_000, true)).unwrap();
 	// The header, declared once the keyframe carries the codec config.
@@ -1224,7 +1216,7 @@ async fn untimed_video_held_for_reordering_settles_when_catalog_adds_timing() {
 	}
 	let delay = Duration::from_millis(100);
 	let mut export = moq_mux::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay))
+		.with_delay(moq_mux::container::export::Delay::Fixed(delay))
 		.with_fragment_duration(Duration::ZERO);
 	live.track.write(video_frame(1_000_000, true)).unwrap();
 	// Emit the header, then poll once so the keyframe enters the picture-counting clock.
@@ -1333,9 +1325,7 @@ async fn from_the_start_audio_waits_for_late_video() {
 #[tokio::test(start_paused = true)]
 async fn a_zero_delay_waits_for_no_other_track() {
 	let late = LateVideo::new().await;
-	let delay = moq_mux::container::Delay::default()
-		.with_min(Duration::ZERO)
-		.with_max(Duration::ZERO);
+	let delay = moq_mux::container::export::Delay::Fixed(Duration::ZERO);
 	let mut export = Export::new(late.source(), late.catalog_stream().await).with_delay(delay);
 	let seen = late_video(&mut export, &late, &[]).await;
 	assert!(!seen[0].is_empty(), "the audio went out alone");

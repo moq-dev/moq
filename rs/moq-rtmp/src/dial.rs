@@ -31,6 +31,7 @@ use kodecs_rtmp::client as rtmp;
 use kodecs_rtmp::server;
 use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::catalog::{CatalogFormat, Stream as CatalogStream};
+use moq_mux::container::export::Delay;
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_net::origin;
 use rand::RngExt;
@@ -110,12 +111,10 @@ pub struct Push<'a> {
 	/// rendition's catalog `broadcast` field references through its origin.
 	pub source: moq_mux::Source,
 	/// How far behind the source each frame is released, and how late a stalled group may fall
-	/// before it is skipped. `None`, the default, sizes it from the source: 500 ms past the
-	/// largest `delay + jitter` its catalog declares, so one that arrives in bursts, such as HLS
-	/// segments, goes out whole. Too short a delay for the source fails with
-	/// [`EmptyTrack`](moq_mux::Error::EmptyTrack); zero releases available frames immediately
-	/// without deadline drops.
-	pub delay: Option<Duration>,
+	/// before it is skipped. Defaults to [`Delay::Auto`], sized from the source's catalog. Too short
+	/// a delay for the source fails with [`EmptyTrack`](moq_mux::Error::EmptyTrack); zero releases
+	/// available frames immediately without deadline drops.
+	pub delay: Delay,
 }
 
 impl<'a> Push<'a> {
@@ -124,7 +123,7 @@ impl<'a> Push<'a> {
 		Self {
 			stream_key,
 			source,
-			delay: None,
+			delay: Delay::Auto,
 		}
 	}
 }
@@ -376,7 +375,7 @@ impl<S: Stream> Client<S> {
 		};
 		// As in Play::accept, restart from the current snapshot and filter all later updates.
 		let catalog = source.catalog::<()>(CatalogFormat::default()).await?.select(select);
-		let mut export = crate::delayed(FlvExport::new(source, catalog), delay);
+		let mut export = FlvExport::new(source, catalog).with_delay(delay);
 		let mut tags = flv::TagReader::new();
 
 		loop {

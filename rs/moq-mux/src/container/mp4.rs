@@ -269,8 +269,8 @@ impl<S: Stream> Export<S> {
 		Ok(self)
 	}
 
-	/// Set how far behind the live edge each per-track source plays; see [`fmp4::Export::with_delay`].
-	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
+	/// Set how far behind the live edge each track starts and may fall; see [`fmp4::Export::with_delay`].
+	pub fn with_delay(mut self, delay: crate::container::export::Delay) -> Self {
 		self.fmp4 = self.fmp4.with_delay(delay);
 		self
 	}
@@ -1533,7 +1533,7 @@ mod tests {
 
 	async fn export(live: &Live) -> super::Export<crate::catalog::Consumer> {
 		super::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(crate::container::Delay::default().with_max(MAX_DELAY))
+			.with_delay(crate::container::export::Delay::Fixed(MAX_DELAY))
 	}
 
 	/// A text rendition is recorded as a WebVTT track, which the final moov indexes and places
@@ -2177,7 +2177,7 @@ mod tests {
 		let mut export = super::Export::new(source, stream)
 			.with_window(Timestamp::from_millis(100).unwrap()..Timestamp::from_millis(300).unwrap())
 			.unwrap()
-			.with_delay(crate::container::Delay::default().with_max(MAX_DELAY));
+			.with_delay(crate::container::export::Delay::Fixed(MAX_DELAY));
 		let mut file = Vec::new();
 		record(&mut export, &mut file).await;
 		finish(export, &mut file);

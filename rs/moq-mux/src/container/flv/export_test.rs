@@ -2,8 +2,6 @@
 //!
 //! Round-trip: ingest a synthetic FLV via the importer, re-export via the
 //! exporter, and assert the bytes parse back into the same catalog shape.
-#![expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
-
 pub(crate) use crate::test_support::flv_export::*;
 use std::time::Duration;
 
@@ -177,11 +175,7 @@ async fn export_emits_sequence_headers_and_frames() {
 
 	let exporter = open_export(crate::source::announced(&consumer).await)
 		.await
-		.with_delay(
-			crate::container::Delay::default()
-				.with_min(RECORDING_MAX_DELAY)
-				.with_max(RECORDING_MAX_DELAY),
-		)
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY))
 		.with_replay();
 	let exported = drain_export(exporter, importer).await;
 
@@ -558,9 +552,7 @@ async fn export_groups(config: hang::catalog::VideoConfig, groups: &[&[u64]]) ->
 	}
 	let _finished = video.finish().unwrap();
 	catalog.finish().unwrap();
-	let delay = crate::container::Delay::default()
-		.with_min(RECORDING_MAX_DELAY)
-		.with_max(RECORDING_MAX_DELAY);
+	let delay = crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY);
 	let exporter = open_export(crate::source::announced(&consumer).await).await;
 	let mut exporter = exporter.with_delay(delay).with_replay();
 	let mut exported = Vec::new();
@@ -703,11 +695,7 @@ async fn export_declared(reorder: u8, groups: &[&[u64]], open: bool) -> anyhow::
 
 	let mut exporter = open_export(crate::source::announced(&consumer).await)
 		.await
-		.with_delay(
-			crate::container::Delay::default()
-				.with_min(RECORDING_MAX_DELAY)
-				.with_max(RECORDING_MAX_DELAY),
-		)
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY))
 		.with_replay();
 	let mut exported = Vec::new();
 	if let Some(Err(err)) = drain_until_idle(&mut exporter, &mut exported).await {
@@ -833,11 +821,7 @@ async fn a_reorder_declared_after_the_header_raises_the_shift() {
 
 	let mut exporter = open_export(crate::source::announced(&consumer).await)
 		.await
-		.with_delay(
-			crate::container::Delay::default()
-				.with_min(RECORDING_MAX_DELAY)
-				.with_max(RECORDING_MAX_DELAY),
-		)
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY))
 		.with_replay();
 	let mut exported = exporter.next().await.unwrap().expect("the header").to_vec();
 
@@ -991,11 +975,7 @@ async fn a_track_leaving_the_catalog_is_read_to_its_end() {
 
 	let mut exporter = open_export(crate::source::announced(&consumer).await)
 		.await
-		.with_delay(
-			crate::container::Delay::default()
-				.with_min(RECORDING_MAX_DELAY)
-				.with_max(RECORDING_MAX_DELAY),
-		)
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY))
 		.with_replay();
 	let mut exported = Vec::new();
 	// Consume the header and the two initial frames without advancing past
@@ -1081,7 +1061,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 
 		let mut exporter = open_export(crate::source::announced(&consumer).await)
 			.await
-			.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY))
+			.with_delay(crate::container::export::Delay::Unbounded)
 			.with_replay();
 		let mut exported = Vec::new();
 		assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none());
@@ -1131,6 +1111,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 /// that ran beside the old one is no successor, even listed later and still playing.
 #[tokio::test(start_paused = true)]
 async fn a_finished_rendition_continues_on_its_successor() {
+	use crate::container::export::Delay;
 	use hang::catalog::{AAC, AudioConfig, Container, H264, H265, VideoCodec, VideoConfig};
 	use moq_net::Timestamp;
 
@@ -1171,11 +1152,13 @@ async fn a_finished_rendition_continues_on_its_successor() {
 	};
 
 	for next in [Next::Avc, Next::Hevc, Next::Nothing] {
-		for (listed_first, max) in [false, true]
-			.into_iter()
-			.flat_map(|listed_first| [(listed_first, RECORDING_MAX_DELAY), (listed_first, Duration::ZERO)])
-		{
-			let case = format!("{next:?}, listed first: {listed_first}, max delay {max:?}");
+		for (listed_first, delay) in [false, true].into_iter().flat_map(|listed_first| {
+			[
+				(listed_first, Delay::Unbounded),
+				(listed_first, Delay::Fixed(Duration::ZERO)),
+			]
+		}) {
+			let case = format!("{next:?}, listed first: {listed_first}, {delay:?}");
 			let mut producer = moq_net::broadcast::Info::new().produce();
 			let consumer = producer.consume();
 			let mut catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
@@ -1212,7 +1195,7 @@ async fn a_finished_rendition_continues_on_its_successor() {
 
 			let mut exporter = open_export(crate::source::announced(&consumer).await)
 				.await
-				.with_delay(crate::container::Delay::default().with_max(max))
+				.with_delay(delay)
 				.with_replay();
 			let mut exported = Vec::new();
 			assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none(), "{case}");
@@ -1334,7 +1317,7 @@ async fn a_rendition_on_trial_leaves_the_export_alone() {
 
 		let mut exporter = open_export(moving.source().await)
 			.await
-			.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY))
+			.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY))
 			.with_replay();
 		let mut exported = Vec::new();
 		assert!(
@@ -1461,7 +1444,7 @@ async fn replace_declaring(old: &[u64], frames: &[u64]) -> Vec<(u32, i64)> {
 
 	let mut exporter = open_export(crate::source::announced(&consumer).await)
 		.await
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY))
+		.with_delay(crate::container::export::Delay::Unbounded)
 		.with_replay();
 	let mut exported = Vec::new();
 	assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none());
@@ -1538,7 +1521,7 @@ async fn a_continued_track_wakes_the_export() {
 
 	let mut exporter = open_export(crate::source::announced(&consumer).await)
 		.await
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY))
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY))
 		.with_replay();
 	let mut exported = Vec::new();
 	assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none());
@@ -1682,7 +1665,7 @@ async fn a_backlog_stays_in_the_source_until_due() {
 		config.description = Some(Bytes::from_static(&[0x12, 0x10]));
 		let mut live = Live::audio(config);
 		let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay));
+			.with_delay(crate::container::export::Delay::Fixed(delay));
 		export.next().await.unwrap().unwrap();
 		live.track.write(raw_frame(0, b"first", true)).unwrap();
 		export.next().await.unwrap().unwrap();
@@ -1719,7 +1702,7 @@ async fn a_retained_group_trims_to_the_delay() {
 	}
 	let delay = std::time::Duration::from_millis(100);
 	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay));
+		.with_delay(crate::container::export::Delay::Fixed(delay));
 	export.next().await.unwrap().unwrap();
 	export.next().await.unwrap().unwrap();
 	// What is left spans no more than the delay: five 20 ms frames.
@@ -1733,11 +1716,9 @@ async fn waiting_frames_are_charged_their_config_records() {
 	use crate::container::record_test::{LARGE_SPS, changing_records};
 	for reorder in [Some(0), None] {
 		let live = changing_records(reorder);
-		let mut export = open_export(live.source().await).await.with_delay(
-			crate::container::Delay::default()
-				.with_min(Duration::from_secs(1))
-				.with_max(Duration::from_secs(1)),
-		);
+		let mut export = open_export(live.source().await)
+			.await
+			.with_delay(crate::container::export::Delay::Fixed(Duration::from_secs(1)));
 		let mut most = 0;
 		while let std::task::Poll::Ready(chunk) = export.poll_next(&kio::Waiter::noop()) {
 			chunk.unwrap().unwrap();

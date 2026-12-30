@@ -11,6 +11,10 @@ use crate::catalog::hang::{Catalog, CatalogExt};
 /// this is well past any real cadence: HLS segments run 2 to 10 seconds.
 const MAX_DECLARED: Duration = Duration::from_secs(60);
 
+/// How far behind the source an export at [`Delay::Auto`](super::export::Delay::Auto) runs past what
+/// the catalog declares, for network variation and uneven polling. MPEG-TS has a margin of its own.
+pub(crate) const MARGIN: Duration = Duration::from_millis(500);
+
 /// The delay an export needs for renditions declaring `(delay, jitter)`: `margin` past the largest
 /// sum, which the hang draft has a consumer playing them together buffer.
 pub(crate) fn delay(

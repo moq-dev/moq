@@ -65,8 +65,6 @@
 
 #![warn(missing_docs)]
 
-use std::time::Duration;
-
 mod cache;
 mod dial;
 mod error;
@@ -79,18 +77,6 @@ mod server;
 #[cfg(test)]
 mod test;
 mod wire;
-
-/// Have `export` hold each frame for `delay` before releasing it, or as long as its source needs.
-#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
-fn delayed<S: moq_mux::catalog::Stream>(
-	export: moq_mux::container::flv::Export<S>,
-	delay: Option<Duration>,
-) -> moq_mux::container::flv::Export<S> {
-	match delay {
-		Some(delay) => export.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay)),
-		None => export.with_auto_delay(),
-	}
-}
 
 pub use cache::HeaderCache;
 pub use dial::{Client, Connect, Forward, Message, MessageKind, Pull, Push};

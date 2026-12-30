@@ -750,7 +750,9 @@ async fn try_stalled_export(
 				.await
 				.unwrap();
 			export = Some(tokio::spawn(async move {
-				let export = Export::new(source, catalog, delay);
+				let export = Export::new(source, catalog)
+					.with_delay(crate::container::export::Delay::Fixed(delay))
+					.unwrap();
 				let mut export = match rate {
 					Rate::Recorded | Rate::Measured => export,
 					Rate::Given(rate) => export.with_mux_rate(rate).unwrap(),
@@ -977,7 +979,9 @@ async fn a_late_rate_waits_for_fresh_audio_spare() {
 		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
 		.await
 		.unwrap();
-	let mut measured = Export::new(source, stream, Duration::from_millis(500));
+	let mut measured = Export::new(source, stream)
+		.with_delay(crate::container::export::Delay::Fixed(Duration::from_millis(500)))
+		.unwrap();
 	assert!(poll_frames(&mut measured).is_empty());
 	let start = kio::clock::now();
 	let mut out = Vec::new();
@@ -1063,7 +1067,9 @@ async fn late_rate_with_spare(rate: u64, delay: Duration, spare: Duration, tdt: 
 		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
 		.await
 		.unwrap();
-	let mut export = Export::new(source, stream, delay);
+	let mut export = Export::new(source, stream)
+		.with_delay(crate::container::export::Delay::Fixed(delay))
+		.unwrap();
 
 	let start = kio::clock::now();
 	let late = delay - spare;
@@ -1173,7 +1179,9 @@ async fn an_absent_rate_keeps_unpadded_latency_until_the_rate_arrives() {
 			.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
 			.await
 			.unwrap();
-		Export::new(source.clone(), stream, Duration::from_millis(500))
+		Export::new(source.clone(), stream)
+			.with_delay(crate::container::export::Delay::Fixed(Duration::from_millis(500)))
+			.unwrap()
 	};
 	let mut measured = open().await;
 	assert!(poll_frames(&mut measured).is_empty());

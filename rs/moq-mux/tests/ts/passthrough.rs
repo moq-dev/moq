@@ -1,4 +1,4 @@
-//! Tests for [`Passthrough`](moq_mux::container::ts::passthrough::Passthrough).
+//! Tests for [`Passthrough`](moq_mux::container::ts::Passthrough).
 //!
 //! The Kyrion captures are a hardware encoder's broadcast output: a dedicated PCR PID (33) beside
 //! the PMT (32) and video (256), so they exercise clock discovery on real bytes. Everything the
@@ -7,7 +7,7 @@
 
 use crate::support::ts_fixture::{ACCESS, Flags, MS, Mux, WRAP, paced, program};
 use crate::support::ts_passthrough::*;
-use moq_mux::container::ts::passthrough::Passthrough;
+use moq_mux::container::ts::Passthrough;
 use std::time::Duration;
 
 const KYRION: &[u8] = include_bytes!("../../src/container/ts/test_data/kyrion_mpeg2av_ac3.ts");

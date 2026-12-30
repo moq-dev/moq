@@ -2,8 +2,6 @@
 //!
 //! Round-trip: ingest a synthetic FLV via the importer, re-export via the
 //! exporter, and assert the bytes parse back into the same catalog shape.
-#![expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
-
 use crate::support::flv_export::*;
 use crate::support::media::{LateVideo, Moving, marked_frame, raw_frame};
 use bytes::Bytes;
@@ -827,7 +825,7 @@ async fn live_untimed_reordering(start: u64) {
 	let delay = Duration::from_millis(100);
 	let mut export = open_export(live.source().await)
 		.await
-		.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay));
+		.with_delay(moq_mux::container::export::Delay::Fixed(delay));
 	let mut out = Vec::new();
 	let order: Vec<u64> = (0..10u64)
 		.flat_map(|group| [0, 4, 2, 1, 3, 8, 6, 5, 7].map(|at| group * 9 + at))
@@ -878,9 +876,7 @@ async fn configured_delay_holds_live_frames() {
 	config.description = Some(Bytes::from_static(&[0x12, 0x10]));
 	let mut live = Live::audio(config);
 	let mut export = moq_mux::container::flv::Export::new(live.source().await, live.catalog_stream().await).with_delay(
-		moq_mux::container::Delay::default()
-			.with_min(std::time::Duration::from_millis(100))
-			.with_max(std::time::Duration::from_millis(100)),
+		moq_mux::container::export::Delay::Fixed(std::time::Duration::from_millis(100)),
 	);
 	assert!(export.next().await.unwrap().is_some(), "container header");
 	live.track.write(raw_frame(0, &[0xde, 0xad], true)).unwrap();
@@ -902,7 +898,7 @@ async fn delay_drops_late_frames_and_drains_the_final_frame() {
 	let mut live = Live::audio(config);
 	let delay = std::time::Duration::from_millis(100);
 	let mut export = moq_mux::container::flv::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay));
+		.with_delay(moq_mux::container::export::Delay::Fixed(delay));
 	export.next().await.unwrap().unwrap();
 	let start = kio::clock::now();
 	live.track.write(raw_frame(0, b"first", true)).unwrap();
@@ -938,11 +934,9 @@ async fn decode_order_is_independent_of_cross_track_arrival_order() {
 			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 		});
 		let mut export = moq_mux::container::flv::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(
-				moq_mux::container::Delay::default()
-					.with_min(std::time::Duration::from_millis(100))
-					.with_max(std::time::Duration::from_millis(100)),
-			)
+			.with_delay(moq_mux::container::export::Delay::Fixed(
+				std::time::Duration::from_millis(100),
+			))
 			.with_multitrack(true);
 		export.next().await.unwrap().unwrap();
 		live.track.write(raw_frame(0, b"initial-a", true)).unwrap();
@@ -988,7 +982,7 @@ async fn a_joiner_counts_only_the_payload_it_is_sent() {
 	let delay = Duration::from_millis(500);
 	let mut export = open_export(metered.source().await)
 		.await
-		.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay));
+		.with_delay(moq_mux::container::export::Delay::Fixed(delay));
 	let mut out = export.next().await.unwrap().unwrap().to_vec();
 	// Only the catalog counts by the header: the frames it read wait to go out.
 	let catalog = metered.billed();
@@ -1029,7 +1023,7 @@ async fn a_gated_backlog_is_judged_on_when_each_frame_landed() {
 	let mut live = Live::audio(config);
 	let delay = Duration::from_millis(100);
 	let mut export = moq_mux::container::flv::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay));
+		.with_delay(moq_mux::container::export::Delay::Fixed(delay));
 	export.next().await.unwrap().unwrap();
 	live.track.write(raw_frame(0, b"first", true)).unwrap();
 	export.next().await.unwrap().unwrap();
@@ -1087,9 +1081,7 @@ async fn from_the_start_audio_waits_for_late_video() {
 #[tokio::test(start_paused = true)]
 async fn a_zero_delay_waits_for_no_other_track() {
 	let late = LateVideo::new().await;
-	let delay = moq_mux::container::Delay::default()
-		.with_min(Duration::ZERO)
-		.with_max(Duration::ZERO);
+	let delay = moq_mux::container::export::Delay::Fixed(Duration::ZERO);
 	let mut export = Export::new(late.source(), late.catalog_stream().await).with_delay(delay);
 	let seen = late_video(&mut export, &late, &[]).await;
 	assert!(!seen[0].is_empty(), "the audio went out alone");

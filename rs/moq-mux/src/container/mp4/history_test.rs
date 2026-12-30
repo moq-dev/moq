@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::Export;
 use super::tests::{atoms, moov, samples};
-use crate::container::Delay;
+use crate::container::export::Delay;
 use crate::container::test_util::{Moving, Recording, SPS, Track};
 
 const V: u8 = 0xa1;
@@ -14,8 +14,7 @@ const A: u8 = 0xc1;
 /// Record `recording` whole, returning the finished file's tracks by id: each one's handler and its
 /// samples' marks, as `(mark, count)` runs.
 async fn record(recording: &Recording) -> Vec<(String, Vec<(u8, usize)>)> {
-	let mut export =
-		Export::new(recording.source().await, recording.history().await).with_delay(Delay::default().with_max(None));
+	let mut export = Export::new(recording.source().await, recording.history().await).with_delay(Delay::Unbounded);
 	let mut file = Vec::new();
 	loop {
 		let next = kio::clock::timeout(Duration::from_millis(1), export.next()).await;

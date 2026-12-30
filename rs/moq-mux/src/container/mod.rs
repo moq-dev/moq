@@ -40,6 +40,7 @@ mod ttml;
 mod writer;
 
 pub mod cts;
+pub mod export;
 pub mod flv;
 pub mod fmp4;
 pub mod isobmff;

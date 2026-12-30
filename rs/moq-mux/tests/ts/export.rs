@@ -732,11 +732,14 @@ async fn a_stitched_replacement_of_an_output_that_declined_its_rate_stays_unpadd
 			.catalog::<tscat::Ext>(moq_mux::catalog::CatalogFormat::Hang)
 			.await
 			.unwrap();
-		let mut follower =
-			moq_mux::container::ts::Follower::new(Export::new(source, stream, Duration::from_millis(500)))
-				.unwrap()
-				.with_stitch(true)
-				.with_follow(Duration::from_secs(10));
+		let mut follower = moq_mux::container::ts::Follower::new(
+			Export::new(source, stream)
+				.with_delay(moq_mux::container::export::Delay::Fixed(Duration::from_millis(500)))
+				.unwrap(),
+		)
+		.unwrap()
+		.with_stitch(true)
+		.with_follow(Duration::from_secs(10));
 		let start = kio::clock::now();
 		let mut out = Vec::new();
 		let mut switched = 0;
@@ -1264,10 +1267,14 @@ async fn a_stitched_replacement_pads_only_to_the_rate_it_records() {
 		.catalog::<tscat::Ext>(moq_mux::catalog::CatalogFormat::Hang)
 		.await
 		.unwrap();
-	let mut follower = moq_mux::container::ts::Follower::new(Export::new(source, stream, Duration::from_millis(500)))
-		.unwrap()
-		.with_stitch(true)
-		.with_follow(Duration::from_secs(10));
+	let mut follower = moq_mux::container::ts::Follower::new(
+		Export::new(source, stream)
+			.with_delay(moq_mux::container::export::Delay::Fixed(Duration::from_millis(500)))
+			.unwrap(),
+	)
+	.unwrap()
+	.with_stitch(true)
+	.with_follow(Duration::from_secs(10));
 	let start = kio::clock::now();
 	// Bytes out before the switch, before the replacement's rate, well past it, and after the next.
 	let mut out = [const { Vec::new() }; 4];
@@ -1485,7 +1492,9 @@ async fn a_rewind_keeps_an_output_waiting_for_spare_unpadded() {
 			.catalog::<tscat::Ext>(moq_mux::catalog::CatalogFormat::Hang)
 			.await
 			.unwrap();
-		let mut export = Export::new(source, stream, Duration::from_millis(100));
+		let mut export = Export::new(source, stream)
+			.with_delay(moq_mux::container::export::Delay::Fixed(Duration::from_millis(100)))
+			.unwrap();
 		let start = kio::clock::now();
 		let (mut before, mut after) = (Vec::new(), Vec::new());
 		for ms in (0..4_000).step_by(5) {
@@ -1523,7 +1532,9 @@ async fn a_stitched_replacement_too_fast_for_the_delay_waits_for_spare() {
 			.catalog::<tscat::Ext>(moq_mux::catalog::CatalogFormat::Hang)
 			.await
 			.unwrap();
-		let export = Export::new(source, stream, Duration::from_millis(100));
+		let export = Export::new(source, stream)
+			.with_delay(moq_mux::container::export::Delay::Fixed(Duration::from_millis(100)))
+			.unwrap();
 		let mut follower = moq_mux::container::ts::Follower::new(export)
 			.unwrap()
 			.with_stitch(true)
@@ -1575,8 +1586,7 @@ async fn selection_rejects_no_initial_match_even_with_si() {
 	}
 	let source = crate::support::resolved(&origin, "live").await;
 	let stream = source.catalog::<tscat::Ext>(Default::default()).await.unwrap();
-	let mut export =
-		Export::new(source, stream, Duration::ZERO).with_tracks([moq_mux::container::ts::TrackFilter::Pid(501)]);
+	let mut export = Export::new(source, stream).with_tracks([moq_mux::container::ts::TrackFilter::Pid(501)]);
 	let err = export.next().await.unwrap_err();
 	assert!(err.to_string().contains("no elementary stream"), "{err}");
 }

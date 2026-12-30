@@ -2,7 +2,7 @@
 //! connection on a mocked clock.
 
 use super::*;
-use moq_mux::container::{Frame, fmp4};
+use moq_mux::container::{Frame, export::Delay, fmp4};
 
 /// Frames a second.
 const RATE: u64 = 10;
@@ -41,7 +41,7 @@ fn fragment(muxer: &fmp4::Muxer, number: u64) -> bytes::Bytes {
 /// Import `count` fMP4 fragments, each handed over as its last frame ends, and export them `delay`
 /// behind as they come. Returns how the export ended, the marks the peer received, and how long it
 /// took.
-async fn run(direction: Direction, count: u64, delay: Option<Duration>) -> (Result<()>, Vec<u8>, Duration) {
+async fn run(direction: Direction, count: u64, delay: Delay) -> (Result<()>, Vec<u8>, Duration) {
 	let origin = moq_tokio::origin::spawn();
 	let route = origin.route(cam0(), Default::default()).unwrap();
 	let mut broadcast = route.broadcast().clone();
@@ -126,7 +126,7 @@ async fn run(direction: Direction, count: u64, delay: Option<Duration>) -> (Resu
 #[tokio::test(start_paused = true)]
 async fn a_bursty_source_exports_whole_by_default() {
 	for direction in DIRECTIONS {
-		let (result, marks, _) = run(direction, 6, None).await;
+		let (result, marks, _) = run(direction, 6, Delay::Auto).await;
 		result.unwrap();
 		let expected: Vec<_> = (0..6 * SECONDS * RATE).map(mark).collect();
 		assert_eq!(marks, expected, "{direction:?}");
@@ -139,7 +139,7 @@ async fn a_bursty_source_exports_whole_by_default() {
 async fn a_delay_shorter_than_the_burst_fails() {
 	let delay = Duration::from_millis(500);
 	for direction in DIRECTIONS {
-		let (result, marks, took) = run(direction, 12, Some(delay)).await;
+		let (result, marks, took) = run(direction, 12, Delay::Fixed(delay)).await;
 		match result {
 			Err(crate::Error::Mux(moq_mux::Error::EmptyTrack { delay: reported, .. })) => {
 				assert_eq!(reported, delay, "{direction:?}")

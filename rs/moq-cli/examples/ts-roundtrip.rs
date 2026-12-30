@@ -15,6 +15,7 @@ use anyhow::{Context, ensure};
 use bytes::Bytes;
 use kio::clock::{Instant, sim};
 use moq_mux::catalog::{CatalogFormat, Config, Producer};
+use moq_mux::container::export::Delay;
 use moq_mux::container::ts::{self, Export, Ext, Follower, Passthrough, Programs, Release, Republish};
 use moq_net::origin;
 use moq_relay::{auth, cluster, shutdown};
@@ -453,10 +454,8 @@ async fn export(rig: &Rig, cli: &Cli, start: Instant, capture: &mut Capture) -> 
 		("passthrough", release.export().stats())
 	} else {
 		let catalog = source.catalog::<Ext>(CatalogFormat::Hang).await?;
-		let mut export = Export::new(source, catalog, cli.delay.map_or(Duration::ZERO, Into::into));
-		if cli.delay.is_none() {
-			export = export.with_auto_delay();
-		}
+		let mut export = Export::new(source, catalog)
+			.with_delay(cli.delay.map_or(Delay::Auto, |delay| Delay::Fixed(delay.into())))?;
 		if let Some(rate) = cli.mux_rate {
 			export = export.with_mux_rate(rate)?;
 		}

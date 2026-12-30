@@ -37,7 +37,6 @@ moq-json = { workspace = true }
 moq-msf = { workspace = true }
 moq-net = { workspace = true }
 mp4-atom = { workspace = true, features = ["bytes", "serde"] }
-mpeg2ts = "0.6.0"
 roxmltree = "0.21.1"
 rustc-hash = { workspace = true }
 scuffle-av1 = { version = "0.1.4" }

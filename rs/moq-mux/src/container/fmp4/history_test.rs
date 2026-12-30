@@ -7,7 +7,7 @@ use bytes::Bytes;
 use mp4_atom::DecodeMaybe;
 
 use super::{Error, Export};
-use crate::container::Delay;
+use crate::container::export::Delay;
 use crate::container::test_util::{Moving, Recording, SPS, Track, runs};
 
 /// The runs of samples each track holds, by track id: see [`runs`].
@@ -87,7 +87,7 @@ impl Written {
 
 /// Export `recording` from the start.
 async fn export(recording: &Recording) -> Export<crate::catalog::Consumer> {
-	Export::new(recording.source().await, recording.history().await).with_delay(Delay::default().with_max(None))
+	Export::new(recording.source().await, recording.history().await).with_delay(Delay::Unbounded)
 }
 
 fn finish<const N: usize>(tracks: [Track; N]) -> [impl Sized; N] {
@@ -372,7 +372,7 @@ async fn a_max_delay_applies_updates_on_arrival() {
 
 	let mut export = export(&recording)
 		.await
-		.with_delay(Delay::default().with_max(Duration::from_secs(30)));
+		.with_delay(Delay::Fixed(Duration::from_secs(30)));
 	let written = Written::read(&mut export).await;
 	let marks: Vec<u8> = (written.tracks().values().flatten()).map(|(mark, ..)| *mark).collect();
 	assert_eq!(marks, [W], "only the newest catalog is read");

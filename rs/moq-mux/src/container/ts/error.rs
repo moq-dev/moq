@@ -122,13 +122,6 @@ pub(super) fn engine(err: kodecs_mpegts::Error) -> Error {
 	}
 }
 
-// Remove this shipped conversion and the dependency in 0.23.
-impl From<mpeg2ts::Error> for Error {
-	fn from(err: mpeg2ts::Error) -> Self {
-		Self::Malformed(crate::error::message(err))
-	}
-}
-
 /// Every error a TS function's `?` meets on its way to [`Error::Mux`].
 macro_rules! mux_errors {
 	($($ty:ty),* $(,)?) => {

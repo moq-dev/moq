@@ -1,4 +1,3 @@
-use crate::container::Delay;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::task::{Poll, ready};
 use std::time::Duration;
@@ -11,8 +10,10 @@ use crate::Result;
 use crate::catalog::schedule::{Schedule, Update};
 use crate::catalog::{MAX_RENDITIONS, Stream};
 use crate::container::Frame;
+use crate::container::auto::MARGIN;
 use crate::container::consumer::Event;
 use crate::container::declared::{self, DeclaredClock};
+use crate::container::export::Delay;
 use crate::container::fmp4::Error;
 use crate::container::name::{self, Names};
 use crate::container::rotation::Rotation;
@@ -78,7 +79,7 @@ const INIT_SHARE: usize = crate::container::consumer::DEFAULT_MAX_BUFFER;
 /// fixing the track set. A silent or unannounced rendition does not set the caption
 /// origin. If it later starts earlier, captions already trimmed cannot be recovered.
 ///
-/// Without a max delay ([`with_delay`](Self::with_delay)) the export writes a recording: each track
+/// With [`Delay::Unbounded`] ([`with_delay`](Self::with_delay)) the export writes a recording: each track
 /// for as long as the catalog listed it, given a catalog stream that replays its history, such as
 /// [`Source::catalog_history`](crate::Source::catalog_history). A catalog update applies once the
 /// tracks it changes reach its timestamp, audio cutting there and video at the first keyframe from
@@ -102,7 +103,10 @@ pub struct Export<S: Stream> {
 	source: crate::Source,
 	catalog: Schedule<S, Listing>,
 	scan: Scan,
-	delay: Delay,
+	/// How each track is read; see [`Self::with_delay`].
+	delay: crate::container::Delay,
+	/// The catalog sizes [`Self::delay`] until the init segment goes out.
+	auto: bool,
 	fragment_duration: Option<Duration>,
 
 	names: Names,
@@ -478,11 +482,25 @@ enum Rendition {
 }
 
 impl Rendition {
-	fn subscribe(&self, source: &crate::Source, name: &str, delay: Delay) -> Result<Option<ExportSource>> {
+	fn subscribe(
+		&self,
+		source: &crate::Source,
+		name: &str,
+		delay: crate::container::Delay,
+	) -> Result<Option<ExportSource>> {
 		match self {
 			Rendition::Video(config, _) => ExportSource::for_fmp4_video(source, name, config, delay),
 			Rendition::Audio(config) => ExportSource::for_audio(source, name, config, delay),
 			Rendition::Text(config) => ExportSource::for_text(source, name, config, delay),
+		}
+	}
+
+	/// The `(delay, jitter)` the catalog declares.
+	fn declared(&self) -> (Option<Duration>, Option<Duration>) {
+		match self {
+			Rendition::Video(config, _) => (config.delay, config.jitter),
+			Rendition::Audio(config) => (config.delay, config.jitter),
+			Rendition::Text(config) => (config.delay, config.jitter),
 		}
 	}
 
@@ -1331,7 +1349,8 @@ impl<S: Stream> Export<S> {
 			source,
 			catalog: Schedule::new(catalog),
 			scan: Scan::Catalog,
-			delay: Delay::default(),
+			delay: crate::container::Delay::default(),
+			auto: false,
 			fragment_duration: None,
 			names: Names::default(),
 			media_start: None,
@@ -1355,16 +1374,35 @@ impl<S: Stream> Export<S> {
 		}
 	}
 
-	/// Set how far behind the live edge each per-track source plays: [`Delay::min`] is where it
-	/// starts, and [`Delay::max`] how late a group may fall before it is skipped.
+	/// Set how far behind the live edge each track starts, and how late a group may fall before it
+	/// is skipped. Defaults to [`Delay::Fixed`] zero, which starts at the live edge and skips
+	/// aggressively.
 	///
-	/// See [`Consumer`](crate::container::Consumer) for the per-track start and skip behavior.
-	/// Defaults to a zero max with min unset, which starts at the live edge and skips
-	/// aggressively. An unset min starts as far back as the max reaches, so a nonzero max
-	/// alone starts up to that far behind the live edge; set the min too to start nearer.
+	/// Nothing is held for the delay: a fragment goes out once it is complete. See
+	/// [`Consumer`](crate::container::Consumer) for the per-track start and skip behavior.
+	/// [`Delay::Unbounded`] writes a recording, as the type docs describe.
 	pub fn with_delay(mut self, delay: Delay) -> Self {
-		self.delay = delay;
+		self.auto = delay == Delay::Auto;
+		self.delay = crate::container::Delay::default().with_max(delay.bound(MARGIN));
 		self
+	}
+
+	/// Size [`Delay::Auto`] from the `renditions` the catalog lists, until the init segment goes out.
+	fn size<'a>(&mut self, renditions: impl IntoIterator<Item = &'a Rendition>) {
+		if !self.auto || self.init.written() {
+			return;
+		}
+		let max = crate::container::auto::delay(MARGIN, renditions.into_iter().map(Rendition::declared));
+		if self.delay.max == Some(max) {
+			return;
+		}
+		tracing::info!(delay = ?max, "sized the fMP4 export delay from the catalog");
+		self.delay = crate::container::Delay::default().with_max(max);
+		for track in self.tracks.values_mut() {
+			if let Some(subscription) = track.subscription_mut() {
+				subscription.source.set_delay(self.delay);
+			}
+		}
 	}
 
 	/// Cap the fragment (moof+mdat) duration.
@@ -2035,6 +2073,7 @@ impl<S: Stream> Export<S> {
 			continues,
 			..
 		} = value;
+		self.size(renditions.iter().map(|(_, config)| config));
 		let listed: HashSet<Name> = renditions.iter().map(|(name, _)| name.clone()).collect();
 		if self.failed.as_ref().is_some_and(|(name, _)| !listed.contains(name)) {
 			self.failed = None;

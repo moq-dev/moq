@@ -587,7 +587,7 @@ mod av1_path {
 }
 
 mod ts {
-	use moq_mux::container::ts::passthrough::Finished;
+	use moq_mux::container::ts::PassthroughFinished;
 	use moq_mux::container::ts::{Ext, Passthrough};
 
 	use swole::bench;
@@ -626,7 +626,7 @@ mod ts {
 	}
 
 	type Importer = (Target<Ext>, Passthrough);
-	type Imported = (Target<Ext>, Finished);
+	type Imported = (Target<Ext>, PassthroughFinished);
 
 	fn importer(_: &Case) -> Importer {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -666,7 +666,7 @@ mod ts {
 
 mod mkv {
 	use moq_mux::catalog::{CatalogFormat, Consumer};
-	use moq_mux::container::{Delay, mkv};
+	use moq_mux::container::{export::Delay, mkv};
 	use webm_iterable::WebmIterator;
 	use webm_iterable::matroska_spec::{Block, MatroskaSpec, SimpleBlock};
 
@@ -724,7 +724,7 @@ mod mkv {
 			let resolved = origin.consume().request("bench", None).await.unwrap();
 			let source = moq_mux::Source::new(origin.consume(), resolved);
 			let stream = source.catalog::<()>(CatalogFormat::Hang).await.unwrap();
-			let mut export = mkv::Export::new(source, stream).with_delay(Delay::default().with_max(RECORDING));
+			let mut export = mkv::Export::new(source, stream).with_delay(Delay::Fixed(RECORDING));
 			if let Cluster::Frame = cluster {
 				export = export.with_fragment_duration(Duration::ZERO);
 			}

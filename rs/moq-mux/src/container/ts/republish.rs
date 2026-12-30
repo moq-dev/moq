@@ -96,7 +96,7 @@ impl Identity {
 	/// The `last` identity announces if its drain released the first catalog, and fails when the
 	/// input declared no track. One a step ended is withdrawn as it drops, so it does neither: a
 	/// source can step before its first catalog goes out, such as within the mux rate's window.
-	fn finish(mut self, last: bool) -> Result<Finished> {
+	fn finish(mut self, last: bool) -> Result<RepublishFinished> {
 		let import = self.import.finish()?;
 		// The drain at end of input can release the first catalog. Without one the input declared
 		// no track, and announcing would only advertise an empty broadcast.
@@ -108,7 +108,7 @@ impl Identity {
 			false => Ok(()),
 		};
 		declared.and_then(|()| Ok(self.catalog.finish()?))?;
-		Ok(Finished {
+		Ok(RepublishFinished {
 			import,
 			_catalog: self.catalog,
 			route: self.route,
@@ -117,10 +117,10 @@ impl Identity {
 
 	/// Finish already-decoded media and the catalog without announcing a hidden broadcast or
 	/// failing when no track was declared yet.
-	fn finish_partial(mut self) -> Result<Finished> {
+	fn finish_partial(mut self) -> Result<RepublishFinished> {
 		let import = self.import.finish_partial()?;
 		self.catalog.finish()?;
-		Ok(Finished {
+		Ok(RepublishFinished {
 			import,
 			_catalog: self.catalog,
 			route: self.route,
@@ -210,12 +210,6 @@ impl Republish {
 		self.feed(data, sent)
 	}
 
-	/// [`decode_at`](Self::decode_at) with no send time.
-	#[deprecated(note = "use `decode_at(data, None)`")]
-	pub fn decode(&mut self, data: &[u8]) -> Result<Option<Republished>> {
-		self.decode_at(data, None)
-	}
-
 	/// Demux `data`, sent at `sent`, into the current identity, or republish at the step it
 	/// reaches.
 	fn feed(&mut self, data: &[u8], sent: Option<kio::clock::Wall>) -> Result<Option<Republished>> {
@@ -258,13 +252,13 @@ impl Republish {
 	}
 
 	/// Finish the current identity's media tracks, then its catalog while it still lists them,
-	/// and return the [`Finished`] broadcast.
+	/// and return the [`RepublishFinished`] broadcast.
 	///
 	/// Input still held after a [`Republished`], or while a step was judged, is read first,
 	/// republishing again at any step in it. Fails when the input ended before the identity
 	/// declared a track, so nothing was announced. A finish that fails drops every track
 	/// unfinished.
-	pub fn finish(mut self) -> Result<Finished> {
+	pub fn finish(mut self) -> Result<RepublishFinished> {
 		loop {
 			let next = match self.decode_at(&[], None) {
 				Ok(None) => self.settle(),
@@ -286,7 +280,7 @@ impl Republish {
 	/// Unlike [`finish`](Self::finish), this discards unfinished PES packets, unclosed video
 	/// access units, and input held after a source step, and succeeds without announcing if the
 	/// current identity has not declared a track yet.
-	pub fn finish_partial(mut self) -> Result<Finished> {
+	pub fn finish_partial(mut self) -> Result<RepublishFinished> {
 		self.held.clear();
 		self.identity.finish_partial()
 	}
@@ -311,13 +305,13 @@ pub(super) fn listed(pending: &mut Option<moq_net::track::Consumer>, route: &moq
 /// A [`Republish`] [finished](Republish::finish): every track of its last identity has ended,
 /// and they stay servable while it is held.
 #[must_use = "dropping it releases the tracks and withdraws the broadcast"]
-pub struct Finished {
+pub struct RepublishFinished {
 	import: super::Finished<Ext>,
 	_catalog: catalog::Producer<Ext>,
 	route: moq_net::origin::Route,
 }
 
-impl Finished {
+impl RepublishFinished {
 	/// The finished broadcast, such as for a [`Linger`](crate::Linger).
 	pub fn broadcast(&self) -> &moq_net::broadcast::Producer {
 		self.route.broadcast()

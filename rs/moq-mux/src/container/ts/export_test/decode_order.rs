@@ -1218,7 +1218,9 @@ async fn a_rate_recorded_at_a_delay_shorter_than_the_hrd_leaves_the_output_unpad
 			.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
 			.await
 			.unwrap();
-		let mut export = Export::new(source, stream, delay);
+		let mut export = Export::new(source, stream)
+			.with_delay(crate::container::export::Delay::Fixed(delay))
+			.unwrap();
 		let start = kio::clock::now();
 		let mut out = Vec::new();
 		for ms in (0..8_000).step_by(20) {

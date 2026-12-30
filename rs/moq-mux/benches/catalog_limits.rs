@@ -165,7 +165,7 @@ mod frames {
 	fn ts_opened(case: Case) -> Opened<Ts> {
 		let mut published = finished(case);
 		let stream = published.stream.take().unwrap();
-		let export = Ts::new(published.source.clone(), stream, std::time::Duration::ZERO);
+		let export = Ts::new(published.source.clone(), stream);
 		Opened { export, published }
 	}
 

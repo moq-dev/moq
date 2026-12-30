@@ -1,11 +1,9 @@
 //! Exporting an imported playlist, whose segments each arrive whole, on a mocked clock.
-#![expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use moq_mux::catalog::{CatalogFormat, Consumer};
-use moq_mux::container::{Delay, Frame, flv, fmp4, mkv, ts};
+use moq_mux::container::{Frame, export::Delay, flv, fmp4, mkv, ts};
 
 /// Frames a second.
 const RATE: u64 = 10;
@@ -113,36 +111,24 @@ fn publish(dir: &Path, muxer: &fmp4::Muxer, number: u64, shape: Shape) {
 }
 
 /// Export `source` to its end, `delay` behind it or sized from its catalog.
-async fn export(format: Format, source: moq_mux::Source, delay: Option<Duration>) -> moq_mux::Result<Vec<u8>> {
+async fn export(format: Format, source: moq_mux::Source, delay: Delay) -> moq_mux::Result<Vec<u8>> {
 	let catalog: Consumer = source.catalog(CatalogFormat::Hang).await?;
-	let fixed = |delay| Delay::default().with_min(delay).with_max(delay);
 	let mut out = Vec::new();
 	match format {
 		Format::Ts => {
-			let mut export = ts::Export::new(source, catalog, delay.unwrap_or_default());
-			if delay.is_none() {
-				export = export.with_auto_delay();
-			}
+			let mut export = ts::Export::new(source, catalog).with_delay(delay)?;
 			while let Some(frame) = export.next().await? {
 				out.extend_from_slice(&frame.payload);
 			}
 		}
 		Format::Flv => {
-			let export = flv::Export::new(source, catalog);
-			let mut export = match delay {
-				Some(delay) => export.with_delay(fixed(delay)),
-				None => export.with_auto_delay(),
-			};
+			let mut export = flv::Export::new(source, catalog).with_delay(delay);
 			while let Some(chunk) = export.next().await? {
 				out.extend_from_slice(&chunk);
 			}
 		}
 		Format::Mkv => {
-			let export = mkv::Export::new(source, catalog);
-			let mut export = match delay {
-				Some(delay) => export.with_delay(fixed(delay)),
-				None => export.with_auto_delay(),
-			};
+			let mut export = mkv::Export::new(source, catalog).with_delay(delay);
 			while let Some(chunk) = export.next().await? {
 				out.extend_from_slice(&chunk);
 			}
@@ -153,7 +139,7 @@ async fn export(format: Format, source: moq_mux::Source, delay: Option<Duration>
 
 /// Import a live playlist of `shape`, exporting it as it comes. Returns the slices the
 /// export wrote and the jitter the catalog declared.
-async fn run(format: Format, shape: Shape, delay: Option<Duration>) -> (moq_mux::Result<Vec<u8>>, Option<Duration>) {
+async fn run(format: Format, shape: Shape, delay: Delay) -> (moq_mux::Result<Vec<u8>>, Option<Duration>) {
 	let dir = tempfile::tempdir().unwrap();
 	let path: PathBuf = dir.path().into();
 	let muxer = fmp4::Muxer::video(&config()).unwrap();
@@ -212,7 +198,7 @@ async fn run(format: Format, shape: Shape, delay: Option<Duration>) -> (moq_mux:
 async fn an_auto_delay_carries_every_segment() {
 	for format in FORMATS {
 		for shape in SHAPES {
-			let (out, jitter) = run(format, shape, None).await;
+			let (out, jitter) = run(format, shape, Delay::Auto).await;
 			let out = out.unwrap();
 			assert!(jitter.unwrap() >= Duration::from_secs(2 * shape.target), "{jitter:?}");
 			let frames = SEGMENTS * shape.frames;
@@ -232,7 +218,7 @@ async fn an_auto_delay_carries_every_segment() {
 async fn a_delay_shorter_than_every_segment_fails() {
 	for format in FORMATS {
 		for shape in SHAPES {
-			let (out, _) = run(format, shape, Some(Duration::from_millis(500))).await;
+			let (out, _) = run(format, shape, Delay::Fixed(Duration::from_millis(500))).await;
 			assert!(
 				matches!(out, Err(moq_mux::Error::EmptyTrack { .. })),
 				"{format:?}, {shape:?}: {out:?}"

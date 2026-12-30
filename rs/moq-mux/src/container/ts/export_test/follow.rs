@@ -60,7 +60,10 @@ async fn custom_selected_catalog_drives_export_and_follow() {
 		.select(crate::select::Broadcast::default().audio(crate::select::Audio::default().name("keep")));
 		let source = crate::source::resolved(&origin, "live").await;
 		let mut current = match export.take() {
-			None => Export::new(source, stream, RECORDING_MAX_AGE).with_replay(),
+			None => Export::new(source, stream)
+				.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_AGE))
+				.unwrap()
+				.with_replay(),
 			Some(previous) => previous.follow(source.broadcast(), stream).unwrap(),
 		};
 		let (frames, end) = drain_to_end(&mut current).await;
@@ -112,7 +115,7 @@ async fn a_follower_keeps_msf_after_catalog_eof() {
 	drop(track.clone().finish().unwrap());
 	let source = crate::source::resolved(&origin, "live").await;
 	let stream = source.catalog::<()>(CatalogFormat::Msf).await.unwrap();
-	let mut export = Export::new(source, stream, std::time::Duration::ZERO);
+	let mut export = Export::new(source, stream);
 	assert!(export.next().await.unwrap().is_none());
 	assert_eq!(export.catalog_format(), CatalogFormat::Msf);
 	// The routed subscription is released when the origin driver observes the local drop.

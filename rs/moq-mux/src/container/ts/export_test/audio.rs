@@ -158,7 +158,7 @@ async fn zero_delay_96khz_aac_single_frame_groups_keep_every_frame() {
 		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
 		.await
 		.unwrap();
-	let mut exporter = Export::new(source, stream, Duration::ZERO);
+	let mut exporter = Export::new(source, stream);
 	assert!(poll_frames(&mut exporter).is_empty());
 	let start = kio::clock::now();
 	let mut out = Vec::new();
@@ -1232,7 +1232,7 @@ async fn a_zero_delay_aac_floor_rises_before_a_loud_frame_read_beside_silence() 
 		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
 		.await
 		.unwrap();
-	let mut export = Export::new(source, stream, Duration::ZERO);
+	let mut export = Export::new(source, stream);
 	let start = kio::clock::now();
 	let mut out = Vec::new();
 	// A silent frame and a loud one arrive together, then loud frames on time.
@@ -1327,7 +1327,7 @@ async fn a_zero_delay_aac_floor_fits_96_khz_frames_past_the_declared_bitrate() {
 		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
 		.await
 		.unwrap();
-	let mut export = Export::new(source, stream, Duration::ZERO);
+	let mut export = Export::new(source, stream);
 	let start = kio::clock::now();
 	let mut out = Vec::new();
 	const FRAMES: u64 = 200;

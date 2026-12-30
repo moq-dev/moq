@@ -79,7 +79,7 @@ async fn a_slow_viewer_skips_whole_groups() {
 	let consumer = origin.consume();
 	let serve = async {
 		let mut export = Export::new(&consumer, cam0());
-		export.delay = Some(DELAY);
+		export.delay = moq_mux::container::export::Delay::Fixed(DELAY);
 		play_request(server).await.accept(export).await
 	};
 	let mut next = Duration::ZERO;

@@ -1161,8 +1161,8 @@ pub(crate) async fn exported(broadcast: &moq_net::broadcast::Consumer) -> Vec<us
 		.catalog_history::<()>(moq_mux::catalog::CatalogFormat::Hang)
 		.await
 		.unwrap();
-	let mut export = moq_mux::container::fmp4::Export::new(source, catalog)
-		.with_delay(moq_mux::container::Delay::default().with_max(None));
+	let mut export =
+		moq_mux::container::fmp4::Export::new(source, catalog).with_delay(moq_mux::container::export::Delay::Unbounded);
 	let mut tracks = std::collections::BTreeMap::new();
 	while let Ok(next) = kio::clock::timeout(std::time::Duration::from_millis(1), export.next_chunk()).await {
 		let Some(chunk) = next.unwrap() else { break };

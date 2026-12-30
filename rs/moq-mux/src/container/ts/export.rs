@@ -11,7 +11,7 @@
 //! Video is carried as Annex-B, audio as ADTS AAC.
 //!
 //! Every frame is muxed a fixed delay after its release time, its decode time less its
-//! send-ahead ([`Export::new`]), so tracks interleave in one order whatever the
+//! send-ahead ([`Export::with_delay`]), so tracks interleave in one order whatever the
 //! arrival skew between them, and the output keeps the source's pace.
 //!
 //! Video flows through `ExportSource`, which normalizes every H.264/H.265
@@ -52,6 +52,7 @@ use crate::codec::{aac, annexb, opus};
 use crate::container::consumer::Event;
 use crate::container::declared::{DeclaredClock, Floor};
 use crate::container::decode::{Bound, DecodeClock, MAX_REORDER, MAX_REORDER_SPAN, Settle};
+use crate::container::export::Delay;
 use crate::container::name::{Name, Names};
 use crate::container::{ExportSource, Frame};
 use crate::jitter::{self, Arrival, Push};
@@ -67,7 +68,7 @@ use super::budget::{Budget, Charge, Held as Reserved};
 mod select;
 pub use select::{TrackFilter, TrackKind};
 
-/// How far behind the source an [auto delay](Export::with_auto_delay) runs past what the catalog
+/// How far behind the source an export at [`Delay::Auto`] runs past what the catalog
 /// declares, for the send-ahead that comes out of the delay, network variation and uneven polling.
 const MARGIN: Duration = Duration::from_secs(1);
 /// PID of the single program's PMT.
@@ -2364,7 +2365,29 @@ where
 	/// The stream remains owned until the export is dropped or follows another broadcast;
 	/// concrete catalog consumers release their subscription and decoder when they end.
 	///
-	/// Mux each frame `delay` after its release time, like an SRT receiver's TSBPD: its
+	/// Sends each frame by its decode time until [`with_delay`](Self::with_delay) sets a delay.
+	pub fn new(source: crate::Source, catalog: S) -> Self {
+		let program = Program::new(source, catalog, Duration::ZERO);
+		Self {
+			program,
+			auto: false,
+			anchored: false,
+			jitter: jitter::Buffer::new(Duration::ZERO),
+			held: None,
+			pending: None,
+			next_program: 1,
+			active_program: 0,
+			follow_until: None,
+			follow_timer: None,
+			caught_up: None,
+			refused: 0,
+			spread: None,
+		}
+	}
+
+	/// Set how far behind the source the export runs. Defaults to [`Delay::Fixed`] zero.
+	///
+	/// Each frame is muxed the delay after its release time, like an SRT receiver's TSBPD: its
 	/// decode time less its send-ahead.
 	///
 	/// The send-ahead comes out of the same budget. A frame may go out up to the delay
@@ -2405,39 +2428,18 @@ where
 	/// With a multiplex rate, a frame that cannot arrive by its decode time fails the export,
 	/// as does video whose HRD declares a buffer delay past the delay.
 	///
-	/// A zero `delay` sends each frame by its decode time, holding frames only behind video that
+	/// A zero delay sends each frame by its decode time, holding frames only behind video that
 	/// declares no timing while its decode clock holds its pictures for reordering.
-	pub fn new(source: crate::Source, catalog: S, delay: Duration) -> Self {
-		let program = Program::new(source, catalog, delay);
-		Self {
-			program,
-			auto: false,
-			anchored: false,
-			jitter: jitter::Buffer::new(delay),
-			held: None,
-			pending: None,
-			next_program: 1,
-			active_program: 0,
-			follow_until: None,
-			follow_timer: None,
-			caught_up: None,
-			refused: 0,
-			spread: None,
-		}
-	}
-
-	/// Size the delay from the source instead of the one passed to [`new`](Self::new): 1 s past the
-	/// largest `delay + jitter` the catalog declares among the renditions muxed, counting at most a
-	/// minute of it.
 	///
-	/// A source that hands over its media in bursts, such as HLS segments, declares their span as
-	/// `jitter`, which a shorter fixed delay would drop as late. The delay follows the catalog until
-	/// the program tables are built and stays fixed from there, across a
-	/// [followed](Self::follow) broadcast too.
-	pub fn with_auto_delay(mut self) -> Self {
-		self.auto = true;
-		self.resize(MARGIN);
-		self
+	/// [`Delay::Auto`] stays fixed across a [followed](Self::follow) broadcast too. Fails with
+	/// [`Error::Unsupported`] on [`Delay::Unbounded`], which has no time to play out at.
+	pub fn with_delay(mut self, delay: Delay) -> crate::Result<Self> {
+		let Some(bound) = delay.bound(MARGIN) else {
+			bail_unsupported!("an MPEG-TS export plays out in real time, so its delay must be bounded");
+		};
+		self.auto = delay == Delay::Auto;
+		self.resize(bound);
+		Ok(self)
 	}
 
 	/// Run `delay` behind the source, before any frame reached the jitter buffer.
@@ -2448,7 +2450,7 @@ where
 		}
 	}
 
-	/// Size an [auto delay](Self::with_auto_delay) from what `catalog` declares, or take the one
+	/// Size [`Delay::Auto`] from what `catalog` declares, or take the one
 	/// another program already fixed.
 	fn size(&mut self, catalog: &Catalog<S::Ext>) {
 		if !self.auto || self.program.psi.is_some() {
@@ -2522,7 +2524,7 @@ where
 
 	/// Get the next muxed frame.
 	///
-	/// With a [delay](Self::new), each PCR slot is spread across its interval, seven
+	/// With a [delay](Self::with_delay), each PCR slot is spread across its interval, seven
 	/// packets at a time. Write each [`Frame`]'s `payload` on arrival. Its timestamp is
 	/// its first packet's media time, zero for one before the media's zero (pace on
 	/// [`Self::clock`], which keeps counting through those), and `keyframe` marks the

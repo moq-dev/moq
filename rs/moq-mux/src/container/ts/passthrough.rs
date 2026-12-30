@@ -166,16 +166,16 @@ struct Written {
 /// Dropping it releases the track and removes it from the catalog's `mpegts` section.
 ///
 /// ```compile_fail,E0599
-/// # fn cannot_decode(mut passthrough: moq_mux::container::ts::passthrough::Finished) {
+/// # fn cannot_decode(mut passthrough: moq_mux::container::ts::PassthroughFinished) {
 /// passthrough.decode(b"").unwrap();
 /// # }
 /// ```
 #[must_use = "dropping it releases the track and its catalog section"]
-pub struct Finished<E: super::Catalog = super::Ext> {
+pub struct PassthroughFinished<E: super::Catalog = super::Ext> {
 	passthrough: Passthrough<E>,
 }
 
-impl<E: super::Catalog> Finished<E> {
+impl<E: super::Catalog> PassthroughFinished<E> {
 	/// The name of the track carrying the packets.
 	pub fn track(&self) -> &str {
 		self.passthrough.track()
@@ -369,25 +369,25 @@ impl<E: super::Catalog> Passthrough<E> {
 	}
 
 	/// Publish what is left at the end of the input, close the track, and return the
-	/// [`Finished`] passthrough.
+	/// [`PassthroughFinished`] passthrough.
 	///
 	/// No later PCR will arrive, so the objects since the last one are timed at the rate of the
-	/// interval before it. The catalog keeps listing the track until the [`Finished`] passthrough
+	/// interval before it. The catalog keeps listing the track until the [`PassthroughFinished`] passthrough
 	/// drops.
 	///
 	/// A finish that fails drops the track instead, so it can't be retried.
-	pub fn finish(mut self) -> crate::Result<Finished<E>> {
+	pub fn finish(mut self) -> crate::Result<PassthroughFinished<E>> {
 		self.end()?;
-		Ok(Finished { passthrough: self })
+		Ok(PassthroughFinished { passthrough: self })
 	}
 
 	/// Finish at the last complete 188-byte packet while cooperatively stopping an import.
 	///
 	/// Unlike [`finish`](Self::finish), this skips short-stream packet-size probing if the input
 	/// stopped before framing settled.
-	pub fn finish_partial(mut self) -> crate::Result<Finished<E>> {
+	pub fn finish_partial(mut self) -> crate::Result<PassthroughFinished<E>> {
 		self.end_partial()?;
-		Ok(Finished { passthrough: self })
+		Ok(PassthroughFinished { passthrough: self })
 	}
 
 	/// Publish the rest of the input and finish the track, stopping at the first failure.

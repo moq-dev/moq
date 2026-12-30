@@ -1,6 +1,6 @@
 use super::*;
 use moq_mux::container::ts::Export;
-use std::{task::Poll, time::Duration};
+use std::task::Poll;
 
 type Snapshot = moq_json::Timed<moq_mux::catalog::hang::Catalog>;
 
@@ -39,7 +39,7 @@ async fn replace(order: Order) {
 	send.try_send(first.clone()).unwrap();
 	let (origin, _driver) = moq_net::origin::Producer::new(Default::default());
 	let input = moq_mux::Source::pinned(origin.consume(), run.output.clone());
-	let mut export = Export::new(input, Catalog(recv), Duration::ZERO);
+	let mut export = Export::new(input, Catalog(recv));
 	let group = media_group(&source._track, Open::Append, frames(0, 12));
 	assert!(export.next().await.unwrap().unwrap().keyframe);
 	let mut retired = subscribe(&run.output, "video/120p").await;

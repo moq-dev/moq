@@ -338,7 +338,7 @@ async fn next_chunk_reports_segment_metadata() {
 	// Sub-GOP cap so GOP 0 splits into two parts (the trailing part non-independent).
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
 		.with_fragment_duration(std::time::Duration::from_millis(20))
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 
 	// First emit is the init segment, which carries no segmenting metadata to assert on.
 	chunk_now(&mut exporter)
@@ -467,7 +467,7 @@ async fn vp8_durations(
 	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	if let Some(cap) = cap {
 		exporter = exporter.with_fragment_duration(cap);
 	}
@@ -555,7 +555,7 @@ async fn one_packet_audio_group_is_timed_by_the_catalog() {
 		.unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	chunk_now(&mut exporter)
 		.await
 		.init()
@@ -728,7 +728,7 @@ async fn export_av(group: u64) -> (Vec<(u32, usize)>, (u32, u32)) {
 	let _finished = audio.finish().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let ids = track_ids(&init);
 
@@ -795,7 +795,7 @@ async fn video_that_ends_first_writes_its_tail_in_order() {
 	}
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let (video_id, audio_id) = track_ids(&init);
 
@@ -881,7 +881,7 @@ async fn aac_bitrate_churn_keeps_the_track() {
 	let name = live.track.name().to_string();
 	live.track.write(raw_frame(0, &[0x01, 0x02, 0x03, 0x04], true)).unwrap();
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	chunk_now(&mut exporter).await.init().expect("init");
 
 	live.catalog
@@ -912,7 +912,7 @@ async fn a_new_parameter_set_stays_in_band() {
 	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let mp4_atom::Codec::Avc3(avc3) = video_codec(&init) else {
 		panic!("expected an avc3 sample entry");
@@ -966,7 +966,7 @@ async fn split_parameter_sets_case(
 	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	chunk_now(&mut exporter).await.init().expect("init");
 	let samples: Vec<(Bytes, bool)> = drain_now(&mut exporter)
 		.await
@@ -1049,7 +1049,7 @@ async fn a_track_that_never_describes_itself_fails() {
 		wait_for_sps(&mut live);
 		live.track.write(raw_frame(0, IDR_ONLY, true)).unwrap();
 		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+			.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 
 		// Live audio, one second at a time, up to the wait.
 		let mut held = 0;
@@ -1155,7 +1155,7 @@ async fn check_cmaf_timing(interior: u64, tail: u64, end_ms: u64) {
 		.await
 		.expect("catalog consumer");
 	let mut exporter = crate::container::fmp4::Export::new(crate::source::announced(&consumer).await, catalog_stream)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let fragments = drain_now(&mut exporter).await;
 
@@ -1203,7 +1203,7 @@ async fn a_bare_keyframe_is_prefixed_with_cached_parameter_sets() {
 	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	chunk_now(&mut exporter).await.init().expect("init");
 
 	let fragments = drain_now(&mut exporter).await;
@@ -1285,7 +1285,7 @@ async fn avc3_with_a_record_exports_as_avc3() {
 	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let mp4_atom::Codec::Avc3(avc3) = video_codec(&init) else {
 		panic!("expected an avc3 sample entry");
@@ -1308,7 +1308,7 @@ async fn export_reordered_clip(cap: Option<std::time::Duration>) -> (Bytes, Vec<
 		.await
 		.expect("catalog consumer");
 	let mut exporter = crate::container::fmp4::Export::new(crate::source::announced(&consumer).await, catalog_stream)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY))
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY))
 		.with_fragment_duration(cap);
 	let mut init = None;
 	let mut fragments = Vec::new();
@@ -1448,33 +1448,35 @@ async fn reordered_video_cut_inside_a_gop_keeps_decode_times_increasing() {
 	}
 }
 
-/// A recorder may fall a long way behind without losing anything, yet starts at the live edge:
-/// [`Delay::min`](crate::container::Delay::min) places the start and
-/// [`Delay::max`](crate::container::Delay::max) only bounds the skips. Leaving the min unstated
-/// starts as far back as the max reaches.
+/// An auto delay is half a second past what the catalog declares, which is how far back it starts.
 #[tokio::test(start_paused = true)]
-#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
-async fn the_start_follows_the_min_delay_apart_from_the_skip_budget() {
-	for (min, expected) in [(Some(std::time::Duration::ZERO), 3), (None, 30)] {
+async fn an_auto_delay_follows_the_catalog() {
+	use crate::container::export::Delay;
+	use std::time::Duration;
+
+	async fn samples(jitter: Option<Duration>, delay: Delay) -> usize {
 		let mut live = Live::avc3();
-		for i in 0..30u64 {
-			live.track.write(video_frame(i * 33_000, i % 3 == 0)).unwrap();
+		let name = live.track.name().to_string();
+		(live.catalog.modify(None).unwrap().video.renditions)
+			.get_mut(&name)
+			.unwrap()
+			.jitter = jitter;
+		for i in 0..100u64 {
+			live.track.write(video_frame(i * 100_000, i % 10 == 0)).unwrap();
 		}
 		live.track.end().unwrap();
-
-		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(
-				crate::container::Delay::default()
-					.with_min(min)
-					.with_max(RECORDING_MAX_DELAY),
-			);
-		chunk_now(&mut exporter).await.init().expect("init");
-		assert!(exporter.stats().tracks.is_empty(), "the init writes no samples");
-		let fragments = drain_now(&mut exporter).await;
-		let samples: usize = samples_per_track(&fragments).values().sum();
-		assert_eq!(samples, expected, "min {min:?}");
-		assert_stats_match(&exporter, &fragments);
+		let mut export = super::Export::new(live.source().await, live.catalog_stream().await).with_delay(delay);
+		chunk_now(&mut export).await.init().expect("init");
+		samples_per_track(&drain_now(&mut export).await).values().sum()
 	}
+
+	let margin = Duration::from_millis(500);
+	let jitter = Duration::from_secs(4);
+	let near = samples(None, Delay::Auto).await;
+	let far = samples(Some(jitter), Delay::Auto).await;
+	assert_eq!(near, samples(None, Delay::Fixed(margin)).await);
+	assert_eq!(far, samples(Some(jitter), Delay::Fixed(margin + jitter)).await);
+	assert!(near < far && far < 100, "{near} then {far}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1498,7 +1500,7 @@ async fn check_departure(before: &[u64], after: &[u64], expected: &[u64]) {
 		live.track.write(video_frame(ms * 1000, i == 0)).unwrap();
 	}
 	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut export).await.init().unwrap();
 	let mut fragments = drain_now(&mut export).await;
 	let config = live
@@ -1556,7 +1558,9 @@ async fn declared_slots_survive_a_stall_and_an_exact_repeat() {
 	live.track.finish_in_place().unwrap();
 	live.catalog.finish().unwrap();
 	let mut export = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(std::time::Duration::from_secs(1)))
+		.with_delay(crate::container::export::Delay::Fixed(std::time::Duration::from_secs(
+			1,
+		)))
 		.with_fragment_duration(std::time::Duration::ZERO);
 	chunk_now(&mut export).await.init().unwrap();
 	let fragments = drain_now(&mut export).await;
@@ -1633,7 +1637,9 @@ async fn declared_gop_tails_do_not_accumulate_drift() {
 		live.track.finish_in_place().unwrap();
 		live.catalog.finish().unwrap();
 		let mut export = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(crate::container::Delay::default().with_max(std::time::Duration::from_secs(2)))
+			.with_delay(crate::container::export::Delay::Fixed(std::time::Duration::from_secs(
+				2,
+			)))
 			.with_fragment_duration(std::time::Duration::ZERO);
 		chunk_now(&mut export).await.init().unwrap();
 		let fragments = drain_now(&mut export).await;
@@ -1724,7 +1730,7 @@ async fn check_group_start(mut live: Live, frame: impl Fn(u64, bool) -> crate::c
 	}
 	live.track.end().unwrap();
 	let mut export = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut export).await.init().unwrap();
 	let fragments = drain_now(&mut export).await;
 	assert_eq!(fragments.len(), 3);
@@ -1961,7 +1967,7 @@ async fn pasp_fills_an_init_without_one() {
 async fn a_moved_rendition_may_change_its_display_aspect() {
 	use crate::container::test_util::{Moving, marked_frame, marks};
 
-	let delay = crate::container::Delay::default().with_max(RECORDING_MAX_DELAY);
+	let delay = crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY);
 	// The import takes an avc1 picture's size from its SPS, so the catalog declares that one.
 	let sps = crate::codec::h264::Sps::parse(SPS).unwrap();
 	let mut moving = Moving::new();
@@ -2030,7 +2036,7 @@ async fn a_moved_rendition_may_change_its_display_aspect() {
 #[tokio::test(start_paused = true)]
 async fn live_join_starts_whole_in_either_arrival_order() {
 	use crate::catalog::hang::Wire;
-	use crate::container::{Container as _, Delay, Kind};
+	use crate::container::{Container as _, Kind, export::Delay};
 	use std::time::Duration;
 
 	for older_first in [true, false] {
@@ -2045,7 +2051,7 @@ async fn live_join_starts_whole_in_either_arrival_order() {
 		};
 		let first = open(if older_first { 0 } else { 2_000_000 });
 		let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(Delay::default().with_max(Duration::from_millis(500)));
+			.with_delay(Delay::Fixed(Duration::from_millis(500)));
 		let init = chunk_now(&mut export).await.init().expect("init");
 		assert!(export.poll_next_chunk(&kio::Waiter::noop()).is_pending());
 
@@ -2073,8 +2079,9 @@ async fn live_join_keeps_a_complete_first_group() {
 	let live = Live::avc3();
 	write_endless(&live, &[video_frame(0, true), video_frame(33_000, false)]);
 	write_endless(&live, &[video_frame(2_000_000, true)]);
-	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(std::time::Duration::from_secs(5)));
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await).with_delay(
+		crate::container::export::Delay::Fixed(std::time::Duration::from_secs(5)),
+	);
 	let init = chunk_now(&mut export).await.init().expect("init");
 	let fragments = drain_now(&mut export).await;
 	assert_eq!(presentation_times(&init, &fragments)[&1], [0, 33_000, 2_000_000]);
@@ -2084,7 +2091,7 @@ async fn live_join_keeps_a_complete_first_group() {
 #[tokio::test(start_paused = true)]
 async fn live_join_skips_only_one_expiring_group() {
 	use crate::catalog::hang::Wire;
-	use crate::container::{Container as _, Delay, Kind};
+	use crate::container::{Container as _, Kind, export::Delay};
 	use std::time::Duration;
 
 	let live = Live::avc3();
@@ -2098,7 +2105,7 @@ async fn live_join_skips_only_one_expiring_group() {
 	};
 	let _first = open(0);
 	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(Delay::default().with_max(Duration::from_millis(500)));
+		.with_delay(Delay::Fixed(Duration::from_millis(500)));
 	let init = chunk_now(&mut export).await.init().expect("init");
 	let waiter = kio::Waiter::noop();
 	assert!(export.poll_next_chunk(&waiter).is_pending());
@@ -2264,7 +2271,7 @@ async fn text_renditions_are_written_as_wvtt() {
 	let _finished = text.finish().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let trak = handler_trak(&init, b"text");
 	assert_eq!(trak.mdia.mdhd.timescale, 1000);
@@ -2315,7 +2322,7 @@ async fn sparse_text_holds_back_nothing() {
 	let mut live = Live::avc3();
 	let mut text = add_text(&mut live, hang::catalog::TextFormat::Transcript);
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	live.track.write(video_frame(0, true)).unwrap();
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let id = handler_trak(&init, b"text").tkhd.track_id;
@@ -2368,7 +2375,7 @@ async fn a_text_rendition_named_like_a_media_one_keeps_its_track() {
 	let _finished = text.finish().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let text = handler_trak(&init, b"text").tkhd.track_id;
 	let video = handler_trak(&init, b"vide").tkhd.track_id;
@@ -2386,7 +2393,7 @@ async fn a_malformed_text_frame_fails_only_its_track() {
 	live.track.write(video_frame(0, true)).unwrap();
 	live.track.write(video_frame(1_000_000, true)).unwrap();
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let fragments = drain_now(&mut exporter).await;
 	let video = handler_trak(&init, b"vide").tkhd.track_id;
@@ -2409,7 +2416,7 @@ async fn a_truncated_text_frame_fails_only_its_track() {
 	live.track.write(video_frame(0, true)).unwrap();
 	live.track.write(video_frame(1_000_000, true)).unwrap();
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let fragments = drain_now(&mut exporter).await;
 	let video = handler_trak(&init, b"vide").tkhd.track_id;
@@ -2432,7 +2439,7 @@ async fn a_caption_failing_after_the_video_ends_keeps_the_last_fragment() {
 	}
 	live.track.finish_in_place().unwrap();
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let mut fragments = drain_now(&mut exporter).await;
 
@@ -2455,7 +2462,7 @@ async fn a_caption_failing_after_the_video_ends_keeps_its_held_cue() {
 	}
 	live.track.finish_in_place().unwrap();
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let mut fragments = drain_now(&mut exporter).await;
 
@@ -2494,7 +2501,7 @@ async fn a_cmaf_text_rendition_is_ignored() {
 	live.track.write(video_frame(0, true)).unwrap();
 	live.track.write(video_frame(1_000_000, true)).unwrap();
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let fragments = drain_now(&mut exporter).await;
 	let video = handler_trak(&init, b"vide").tkhd.track_id;
@@ -2524,7 +2531,7 @@ async fn held_text_emits_at_the_marker_without_a_successor() {
 	let mut live = Live::avc3();
 	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().unwrap();
 	let id = handler_trak(&init, b"text").tkhd.track_id;
 	text.write(text_frame(1000, b"held")).unwrap();
@@ -2543,7 +2550,7 @@ async fn a_cut_keeps_only_the_declared_extent_of_held_text() {
 	let mut live = Live::avc3();
 	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().unwrap();
 	let id = handler_trak(&init, b"text").tkhd.track_id;
 	text.write(text_frame(1000, b"held")).unwrap();
@@ -2569,7 +2576,7 @@ async fn repeated_text_is_bounded_without_losing_video() {
 	text.write(text_frame(0, document.as_bytes())).unwrap();
 	let _finished = text.finish().unwrap();
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().unwrap();
 	let id = handler_trak(&init, b"text").tkhd.track_id;
 	let fragments = drain_now(&mut exporter).await;
@@ -2582,7 +2589,10 @@ async fn repeated_text_is_bounded_without_losing_video() {
 
 #[tokio::test(start_paused = true)]
 async fn stale_captions_do_not_prepend_a_blank_movie() {
-	for max in [Some(std::time::Duration::ZERO), None] {
+	for delay in [
+		crate::container::export::Delay::Fixed(std::time::Duration::ZERO),
+		crate::container::export::Delay::Unbounded,
+	] {
 		let mut live = Live::avc3();
 		let mut text = add_text(&mut live, hang::catalog::TextFormat::Vtt);
 		text.write(text_frame(
@@ -2592,14 +2602,14 @@ async fn stale_captions_do_not_prepend_a_blank_movie() {
 		.unwrap();
 		let _finished = text.finish().unwrap();
 		live.track.write(video_frame(600_000_000, true)).unwrap();
-		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(crate::container::Delay::default().with_max(max));
+		let mut exporter =
+			crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await).with_delay(delay);
 		let init = chunk_now(&mut exporter).await.init().unwrap();
 		let id = handler_trak(&init, b"text").tkhd.track_id;
 		assert_eq!(
 			track_samples(&drain_now(&mut exporter).await, id),
 			[(600_000, 1000, vttc("still"))],
-			"max={max:?}"
+			"{delay:?}"
 		);
 	}
 }
@@ -2608,7 +2618,7 @@ async fn stale_captions_do_not_prepend_a_blank_movie() {
 #[tokio::test(start_paused = true)]
 async fn captions_ignore_a_live_join_prefix_discarded_on_a_later_poll() {
 	use crate::catalog::hang::Wire;
-	use crate::container::{Container as _, Delay, Kind};
+	use crate::container::{Container as _, Kind, export::Delay};
 
 	let (mut live, audio) = live_av();
 	let mut text = add_text(&mut live, hang::catalog::TextFormat::Vtt);
@@ -2636,7 +2646,7 @@ async fn captions_ignore_a_live_join_prefix_discarded_on_a_later_poll() {
 	let mut first = Lazy::creating(track, &requests);
 	wire.write(&mut first.writer(), &[video_frame(0, true)]).unwrap();
 	let mut exporter = super::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(Delay::default().with_max(std::time::Duration::from_millis(500)));
+		.with_delay(Delay::Fixed(std::time::Duration::from_millis(500)));
 	let init = chunk_now(&mut exporter).await.init().unwrap();
 	let id = handler_trak(&init, b"text").tkhd.track_id;
 	assert!(drain_now(&mut exporter).await.is_empty());
@@ -2818,7 +2828,7 @@ async fn captions_start_at_the_first_media_even_when_video_is_in_flight() {
 		}
 		let _audio = audio.finish().unwrap();
 		let mut exporter = super::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(crate::container::Delay::default().with_max(None));
+			.with_delay(crate::container::export::Delay::Unbounded);
 		let init = chunk_now(&mut exporter).await.init().unwrap();
 		let id = handler_trak(&init, b"text").tkhd.track_id;
 		let fragments = drain_now(&mut exporter).await;
@@ -2887,10 +2897,13 @@ async fn an_invalid_final_caption_does_not_discard_video_or_the_previous_sample(
 
 #[tokio::test(start_paused = true)]
 async fn an_empty_caption_listing_leaves_room_for_the_camera() {
-	for max in [Some(std::time::Duration::ZERO), None] {
+	for delay in [
+		crate::container::export::Delay::Fixed(std::time::Duration::ZERO),
+		crate::container::export::Delay::Unbounded,
+	] {
 		let mut live = Live::text(hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8));
-		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(crate::container::Delay::default().with_max(max));
+		let mut exporter =
+			crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await).with_delay(delay);
 		assert!(exporter.poll_next_chunk(&kio::Waiter::noop()).is_pending());
 		tokio::time::advance(std::time::Duration::from_secs(31)).await;
 		assert!(exporter.poll_next_chunk(&kio::Waiter::noop()).is_pending());
@@ -2922,7 +2935,7 @@ async fn an_oversized_cue_at_removal_does_not_stop_video() {
 	let mut live = Live::avc3();
 	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut exporter).await.init().unwrap();
 	text.write(text_frame(1000, &vec![b'x'; super::MAX_HELD_BYTES / super::MAX_TRACKS]))
 		.unwrap();
@@ -2948,7 +2961,7 @@ async fn a_language_split_finishes_the_held_caption_on_the_old_track() {
 		catalog.text.renditions.insert("cc".into(), config);
 	});
 	let mut exporter = super::Export::new(recording.source().await, recording.history().await)
-		.with_delay(crate::container::Delay::default().with_max(None))
+		.with_delay(crate::container::export::Delay::Unbounded)
 		.with_late_tracks();
 	let init = chunk_now(&mut exporter).await.init().unwrap();
 	let english = handler_trak(&init, b"text").tkhd.track_id;
@@ -2981,7 +2994,7 @@ async fn a_live_caption_relabel_keeps_the_video_and_caption_track() {
 		let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
 		live.track.write(video_frame(0, true)).unwrap();
 		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
-			.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+			.with_delay(crate::container::export::Delay::Fixed(RECORDING_MAX_DELAY));
 		if late {
 			exporter = exporter.with_late_tracks();
 		}

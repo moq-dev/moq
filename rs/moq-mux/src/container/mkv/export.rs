@@ -11,8 +11,10 @@ use webm_iterable::{WebmWriter, WriteOptions};
 use crate::Result;
 use crate::catalog::Stream;
 use crate::container::Frame;
+use crate::container::auto::MARGIN;
 use crate::container::consumer::Event;
 use crate::container::decode::{Bound, DecodeClock, MAX_REORDER_SPAN, Settle};
+use crate::container::export::Delay;
 use crate::container::merge;
 use crate::container::mkv::Error;
 use crate::container::name::{Name, Names};
@@ -22,10 +24,6 @@ use crate::container::{ExportSource, NINETY_KHZ, ticks};
 
 /// Matroska TimestampScale: 1 ms (in nanoseconds).
 const TIMESTAMP_SCALE_NS: u64 = 1_000_000;
-
-/// How far behind the source an [auto delay](Export::with_auto_delay) runs past what the catalog
-/// declares, for network variation and uneven polling.
-const MARGIN: Duration = Duration::from_millis(500);
 
 /// Subscribe to a moq broadcast and produce a single Matroska / WebM byte stream.
 ///
@@ -447,41 +445,27 @@ impl<S: Stream> Export<S> {
 		}
 	}
 
-	/// Set how far behind the live edge the export plays.
+	/// Set how far behind the source the export runs, and how late a stalled group may fall before
+	/// it is skipped. Defaults to [`Delay::Fixed`] zero.
 	///
-	/// [`Delay::min`](crate::container::Delay::min) releases each frame that long after its decode
-	/// time, dropping frames that arrive later. A source
-	/// whose clock runs further off ours than the output's may follow fails the export once it has
-	/// used half of it. A feed more than 0.1 % off real time, as an importer starved of CPU or a
-	/// path narrower than the media drained oldest first, is no clock: the export re-anchors a
-	/// delay behind it once per timeline, and fails if it falls that far behind again once a new
-	/// upstream group arrived, or once a track's frames have missed every deadline for ten
-	/// minutes. [`Delay::max`](crate::container::Delay::max) is how far back each per-track source
-	/// starts, and how late its group may fall before it is skipped. Zero for both (the default) releases each frame as soon as it is
-	/// read and drops none as late, but a stalled group is still skipped once a newer one is ready.
+	/// Each frame is released that long after its decode time, and one that arrives later is
+	/// dropped. A source whose clock runs further off ours than the output's may follow fails the
+	/// export once it has used half of the delay. A feed more than 0.1 % off real time, as an importer
+	/// starved of CPU or a path narrower than the media drained oldest first, is no clock: the export
+	/// re-anchors a delay behind it once per timeline, and fails if it falls that far behind again
+	/// once a new upstream group arrived, or once a track's frames have missed every deadline for ten
+	/// minutes. A zero delay releases each frame as soon as it is read and drops none as late, but a
+	/// stalled group is still skipped once a newer one is ready.
 	///
-	/// With neither, as `Delay::default().with_max(None)`, the export starts at the oldest group
-	/// held, skips nothing for staleness, and writes the media as fast as it arrives, merging the
-	/// tracks by decode time: a frame waits while another track still has earlier media on its way,
-	/// including subtitles already on their way, unless a track fills the buffer first.
-	/// An idle subtitle at the live edge never waits for a future cue to release media.
-	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
-		self.auto = false;
-		self.jitter = merge::buffer(&self.jitter, delay);
-		self.delay = crate::container::Delay::default().with_max(delay.max);
-		self
-	}
-
-	/// Size the delay from the source instead of fixing it: 500 ms past the largest `delay + jitter`
-	/// the catalog declares among the renditions muxed, counting at most a minute of it.
-	///
-	/// A source that hands over its media in bursts, such as HLS segments, declares their span as
-	/// `jitter`, which a shorter fixed delay would drop as late. The delay follows the catalog until
-	/// the header goes out and stays fixed from there. The last of this and
-	/// [`with_delay`](Self::with_delay) wins.
-	pub fn with_auto_delay(mut self) -> Self {
-		self.auto = true;
-		self.resize(MARGIN);
+	/// [`Delay::Unbounded`] merges the tracks by decode time: a frame waits while another track still
+	/// has earlier media on its way, including subtitles already on their way, unless a track
+	/// fills the buffer first. An idle subtitle at the live edge never waits for a future cue to
+	/// release media.
+	pub fn with_delay(mut self, delay: Delay) -> Self {
+		let bound = delay.bound(MARGIN);
+		self.auto = delay == Delay::Auto;
+		self.jitter = merge::buffer(&self.jitter, bound);
+		self.delay = crate::container::Delay::default().with_max(bound);
 		self
 	}
 

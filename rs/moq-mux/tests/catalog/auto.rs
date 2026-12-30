@@ -1,10 +1,8 @@
 //! Exports of sources that hand over whole GOPs at once, on a mocked clock.
-#![expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
-
 use crate::support::media::{Live, Moving, SPS, marks, origin, video_frame};
 use bytes::BytesMut;
 use moq_mux::catalog::{CatalogFormat, Consumer};
-use moq_mux::container::{Delay, Frame, flv, fmp4, mkv, ts};
+use moq_mux::container::{Frame, export::Delay, flv, fmp4, mkv, ts};
 use std::time::Duration;
 
 /// Frames a second.
@@ -20,36 +18,24 @@ enum Format {
 const FORMATS: [Format; 3] = [Format::Ts, Format::Flv, Format::Mkv];
 
 /// Export `source` to its end, `delay` behind it or sized from its catalog.
-async fn export(format: Format, source: moq_mux::Source, delay: Option<Duration>) -> moq_mux::Result<Vec<u8>> {
+async fn export(format: Format, source: moq_mux::Source, delay: Delay) -> moq_mux::Result<Vec<u8>> {
 	let catalog: Consumer = source.catalog(CatalogFormat::Hang).await?;
-	let fixed = |delay| Delay::default().with_min(delay).with_max(delay);
 	let mut out = Vec::new();
 	match format {
 		Format::Ts => {
-			let mut export = ts::Export::new(source, catalog, delay.unwrap_or_default());
-			if delay.is_none() {
-				export = export.with_auto_delay();
-			}
+			let mut export = ts::Export::new(source, catalog).with_delay(delay)?;
 			while let Some(frame) = export.next().await? {
 				out.extend_from_slice(&frame.payload);
 			}
 		}
 		Format::Flv => {
-			let export = flv::Export::new(source, catalog);
-			let mut export = match delay {
-				Some(delay) => export.with_delay(fixed(delay)),
-				None => export.with_auto_delay(),
-			};
+			let mut export = flv::Export::new(source, catalog).with_delay(delay);
 			while let Some(chunk) = export.next().await? {
 				out.extend_from_slice(&chunk);
 			}
 		}
 		Format::Mkv => {
-			let export = mkv::Export::new(source, catalog);
-			let mut export = match delay {
-				Some(delay) => export.with_delay(fixed(delay)),
-				None => export.with_auto_delay(),
-			};
+			let mut export = mkv::Export::new(source, catalog).with_delay(delay);
 			while let Some(chunk) = export.next().await? {
 				out.extend_from_slice(&chunk);
 			}
@@ -84,12 +70,7 @@ fn gop(number: u64, seconds: u64) -> Vec<Frame> {
 
 /// Import `count` GOPs of `seconds` as fMP4, each one fragment handed over as its last frame ends,
 /// and export them as they come. Returns the slices written, and how long the export ran.
-async fn fragments(
-	format: Format,
-	seconds: u64,
-	count: u64,
-	delay: Option<Duration>,
-) -> (moq_mux::Result<Vec<u8>>, Duration) {
+async fn fragments(format: Format, seconds: u64, count: u64, delay: Delay) -> (moq_mux::Result<Vec<u8>>, Duration) {
 	let origin = origin();
 	let route = origin.route("live", Default::default()).unwrap();
 	let mut broadcast = route.broadcast().clone();
@@ -127,7 +108,7 @@ async fn fragments(
 async fn an_auto_delay_carries_every_frame_of_a_gop_per_fragment() {
 	for format in FORMATS {
 		for seconds in [2, 4] {
-			let (out, _) = fragments(format, seconds, 6, None).await;
+			let (out, _) = fragments(format, seconds, 6, Delay::Auto).await;
 			let expected: Vec<_> = (0..6 * seconds * RATE).map(mark).collect();
 			assert_eq!(out.unwrap(), expected, "{format:?}, {seconds} s fragments");
 		}
@@ -140,7 +121,7 @@ async fn a_delay_shorter_than_every_fragment_fails() {
 	for format in FORMATS {
 		for seconds in [2, 4] {
 			let delay = Duration::from_millis(500);
-			let (out, took) = fragments(format, seconds, 60, Some(delay)).await;
+			let (out, took) = fragments(format, seconds, 60, Delay::Fixed(delay)).await;
 			match out {
 				Err(moq_mux::Error::EmptyTrack { delay: reported, .. }) => assert_eq!(reported, delay),
 				other => panic!("{format:?}, {seconds} s fragments: {other:?}"),
@@ -154,7 +135,7 @@ async fn a_delay_shorter_than_every_fragment_fails() {
 #[tokio::test(start_paused = true)]
 async fn a_source_that_ends_with_nothing_written_fails() {
 	for format in FORMATS {
-		let (out, _) = fragments(format, 2, 1, Some(Duration::from_millis(500))).await;
+		let (out, _) = fragments(format, 2, 1, Delay::Fixed(Duration::from_millis(500))).await;
 		assert!(
 			matches!(out, Err(moq_mux::Error::EmptyTrack { .. })),
 			"{format:?}: {out:?}"
@@ -168,7 +149,7 @@ async fn one_late_group_is_not_a_failure() {
 	for format in FORMATS {
 		let mut live = Live::avc3();
 		let source = live.source().await;
-		let export = tokio::spawn(export(format, source, Some(Duration::from_millis(500))));
+		let export = tokio::spawn(export(format, source, Delay::Fixed(Duration::from_millis(500))));
 		// The first group in one burst, the rest as they are captured.
 		for index in 0..60 {
 			if index >= 20 {
@@ -194,7 +175,17 @@ async fn an_empty_source_is_not_a_failure() {
 		let source = live.source().await;
 		let _track = live.track.finish().unwrap();
 		live.catalog.finish().unwrap();
-		let out = kio::clock::timeout(Duration::from_secs(60), export(format, source, None)).await;
+		let out = kio::clock::timeout(Duration::from_secs(60), export(format, source, Delay::Auto)).await;
 		assert!(out.unwrap().is_ok(), "{format:?}");
 	}
+}
+
+/// MPEG-TS has a time to send every packet at, so it refuses to run without a bound at setup.
+#[tokio::test(start_paused = true)]
+async fn mpeg_ts_refuses_an_unbounded_delay() {
+	let live = Live::avc3();
+	let err = export(Format::Ts, live.source().await, Delay::Unbounded)
+		.await
+		.unwrap_err();
+	assert!(matches!(err, moq_mux::Error::Ts(ts::Error::Unsupported(_))), "{err:?}");
 }

@@ -18,7 +18,9 @@ pub(crate) async fn open_export(
 	delay: Duration,
 ) -> moq_mux::Result<Export<moq_mux::catalog::Consumer>> {
 	let catalog = source.catalog::<()>(Default::default()).await?;
-	Ok(Export::new(source, catalog, delay))
+	Ok(Export::new(source, catalog)
+		.with_delay(moq_mux::container::export::Delay::Fixed(delay))
+		.unwrap())
 }
 
 /// Open an export with the MPEG-TS catalog extension and explicit encoding.
@@ -28,7 +30,9 @@ pub(crate) async fn open_ts(
 	delay: Duration,
 ) -> moq_mux::Result<Export<moq_mux::catalog::Consumer<tscat::Ext>>> {
 	let catalog = source.catalog::<tscat::Ext>(format).await?;
-	Ok(Export::new(source, catalog, delay))
+	Ok(Export::new(source, catalog)
+		.with_delay(moq_mux::container::export::Delay::Fixed(delay))
+		.unwrap())
 }
 
 /// A millisecond track: the frames written here carry timestamps.
@@ -654,7 +658,9 @@ impl Joined {
 			read: head,
 			import,
 			catalog,
-			export: Export::new(source, stream, Duration::from_millis(500)),
+			export: Export::new(source, stream)
+				.with_delay(moq_mux::container::export::Delay::Fixed(Duration::from_millis(500)))
+				.unwrap(),
 			_broadcast: consumer,
 			started: kio::clock::now(),
 			out: BytesMut::new(),

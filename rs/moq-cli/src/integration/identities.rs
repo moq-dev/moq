@@ -376,7 +376,7 @@ async fn a_nested_end_under_its_source_is_clean_on_lite07() {
 		let nested = moq_mux::Source::new(viewer.clone(), viewer.request(NESTED, None).await.unwrap());
 		let read = nested.catalog::<()>(Default::default()).await.unwrap();
 		let mut watched = nested.catalog::<()>(Default::default()).await.unwrap();
-		let export = moq_mux::container::ts::Export::new(nested, read, Duration::ZERO);
+		let export = moq_mux::container::ts::Export::new(nested, read);
 		let follow = Duration::from_millis(100);
 		let mut follower = moq_mux::container::ts::Follower::new(export)
 			.unwrap()

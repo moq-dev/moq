@@ -61,11 +61,11 @@ impl Export {
 		match container {
 			ContainerFormat::Flv => Self::Flv(Box::new(crate::container::flv::Export::new(source, catalog))),
 			ContainerFormat::Mkv => Self::Mkv(Box::new(crate::container::mkv::Export::new(source, catalog))),
-			ContainerFormat::Ts => Self::Ts(Box::new(crate::container::ts::Export::new(
-				source,
-				catalog,
-				Duration::from_secs(10),
-			))),
+			ContainerFormat::Ts => Self::Ts(Box::new(
+				crate::container::ts::Export::new(source, catalog)
+					.with_delay(crate::container::export::Delay::Fixed(Duration::from_secs(10)))
+					.unwrap(),
+			)),
 			ContainerFormat::Fmp4 => Self::Fmp4(Box::new(crate::container::fmp4::Export::new(source, catalog))),
 			ContainerFormat::Mp4 => Self::Mp4(Box::new(crate::container::mp4::Export::new(source, catalog))),
 		}

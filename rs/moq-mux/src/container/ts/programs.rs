@@ -289,12 +289,6 @@ impl Programs {
 		result
 	}
 
-	/// [`decode_at`](Self::decode_at) with no send time.
-	#[deprecated(note = "use `decode_at(data, None)`")]
-	pub fn decode(&mut self, data: &[u8]) -> Result<()> {
-		self.decode_at(data, None)
-	}
-
 	fn decode_with(&mut self, demux: &mut Demux, data: &[u8], sent: Option<kio::clock::Wall>) -> Result<()> {
 		for program in &mut self.programs {
 			program.batch = Some(program.import.batch());
@@ -759,19 +753,19 @@ impl Programs {
 	}
 
 	/// Finish each program's tracks, then its catalog while it still lists them, and return the
-	/// [`Finished`] programs.
+	/// [`ProgramsFinished`] programs.
 	///
-	/// The finished tracks stay servable while the [`Finished`] programs are held, so hand them and
-	/// their [`broadcasts`](Finished::broadcasts) to a [`Linger`](crate::Linger) to keep them up for
+	/// The finished tracks stay servable while the [`ProgramsFinished`] programs are held, so hand them and
+	/// their [`broadcasts`](ProgramsFinished::broadcasts) to a [`Linger`](crate::Linger) to keep them up for
 	/// late subscribers. Fails when the input ended before its PAT listed a program or any program
 	/// declared a track. A finish that fails drops every program's tracks unfinished, so it can't
 	/// be retried.
-	pub fn finish(mut self) -> Result<Finished> {
+	pub fn finish(mut self) -> Result<ProgramsFinished> {
 		if let Err(err) = self.end() {
 			self.fail(err.clone().into());
 			return Err(err);
 		}
-		Ok(Finished { programs: self })
+		Ok(ProgramsFinished { programs: self })
 	}
 
 	/// Finish each running program at the last complete media while cooperatively stopping an
@@ -780,12 +774,12 @@ impl Programs {
 	/// Unlike [`finish`](Self::finish), this discards unfinished PES packets and unclosed video
 	/// access units, leaves unannounced programs hidden, and succeeds if the input stopped before
 	/// its PAT or before any program declared a track.
-	pub fn finish_partial(mut self) -> Result<Finished> {
+	pub fn finish_partial(mut self) -> Result<ProgramsFinished> {
 		if let Err(err) = self.end_partial() {
 			self.fail(err.clone().into());
 			return Err(err);
 		}
-		Ok(Finished { programs: self })
+		Ok(ProgramsFinished { programs: self })
 	}
 
 	/// Finish every program, stopping at the first failure.
@@ -839,16 +833,16 @@ impl Programs {
 /// Dropping it releases every program's tracks, which leave their broadcasts' listings.
 ///
 /// ```compile_fail,E0599
-/// # fn cannot_decode(mut programs: moq_mux::container::ts::programs::Finished) {
+/// # fn cannot_decode(mut programs: moq_mux::container::ts::ProgramsFinished) {
 /// programs.decode_at(b"", None).unwrap();
 /// # }
 /// ```
 #[must_use = "dropping it releases every program's tracks"]
-pub struct Finished {
+pub struct ProgramsFinished {
 	programs: Programs,
 }
 
-impl Finished {
+impl ProgramsFinished {
 	/// Each running program's broadcast; a retired one has already closed.
 	pub fn broadcasts(&self) -> Vec<moq_net::broadcast::Producer> {
 		self.programs.broadcasts()

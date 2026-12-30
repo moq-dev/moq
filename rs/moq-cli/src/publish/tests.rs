@@ -237,7 +237,9 @@ async fn open_export(
 	delay: Duration,
 ) -> moq_mux::Result<Export<moq_mux::catalog::Consumer<tscat::Ext>>> {
 	let catalog = source.catalog::<tscat::Ext>(format).await?;
-	Ok(Export::new(source, catalog, delay))
+	Ok(Export::new(source, catalog)
+		.with_delay(moq_mux::container::export::Delay::Fixed(delay))
+		.unwrap())
 }
 
 /// Drain an exporter, concatenating every frame's payload until output stops. The

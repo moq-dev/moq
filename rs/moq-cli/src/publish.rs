@@ -430,9 +430,9 @@ enum FinishedDecoder {
 	H264(Box<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>),
 	Fmp4(Box<fmp4::Finished>),
 	Mp4(Box<mp4::Finished>),
-	Ts(Box<ts::republish::Finished>),
-	TsPrograms(Box<ts::programs::Finished>),
-	TsPassthrough(Box<ts::passthrough::Finished>),
+	Ts(Box<ts::RepublishFinished>),
+	TsPrograms(Box<ts::ProgramsFinished>),
+	TsPassthrough(Box<ts::PassthroughFinished>),
 	Flv(Box<flv::Finished>),
 }
 

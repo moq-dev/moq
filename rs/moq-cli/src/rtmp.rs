@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context;
+use moq_mux::container::export::Delay;
 use moq_rtmp::{Client, Connect, Export, Import, Pull, Push, Request, Server};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -137,7 +138,7 @@ pub async fn listen_export(
 				let name = name.clone();
 				tokio::spawn(async move {
 					let mut export = Export::new(&origin, name.clone());
-					export.delay = delay;
+					export.delay = delay.map_or(Delay::Auto, Delay::Fixed);
 					if let Err(err) = play.accept(export).await {
 						tracing::warn!(%name, %err, "RTMP play ended with error");
 					}
@@ -197,7 +198,7 @@ pub async fn connect_export(
 
 	let client = Client::connect(connect).await?;
 	let mut push = Push::new(&key, source);
-	push.delay = delay;
+	push.delay = delay.map_or(Delay::Auto, Delay::Fixed);
 	Ok(client.publish(push).await?)
 }
 

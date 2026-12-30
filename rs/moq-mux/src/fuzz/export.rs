@@ -13,7 +13,7 @@ use bytes::Bytes;
 use moq_net::frame::Frame;
 
 use crate::catalog::{CatalogFormat, Consumer as Catalog, Subscribing};
-use crate::container::{Delay, flv, fmp4, mkv};
+use crate::container::{export::Delay, flv, fmp4, mkv};
 
 /// The exporters, picked by the low two bits of the leading byte.
 enum Export {
@@ -28,8 +28,8 @@ impl Export {
 	/// them, as a recording does, rather than skipping a superseded group at once.
 	fn new(selector: u8, source: crate::Source, catalog: Catalog) -> Self {
 		let delay = match selector & 4 {
-			0 => Delay::default(),
-			_ => Delay::default().with_max(Duration::from_secs(30)),
+			0 => Delay::Fixed(Duration::ZERO),
+			_ => Delay::Unbounded,
 		};
 		match selector & 3 {
 			0 => Self::Fmp4(Box::new(fmp4::Export::new(source, catalog).with_delay(delay))),

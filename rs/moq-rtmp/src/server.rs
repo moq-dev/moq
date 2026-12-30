@@ -40,6 +40,7 @@ use kodecs_rtmp::amf0::Amf0Value;
 use kodecs_rtmp::server as rtmp;
 use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::catalog::{CatalogFormat, Stream as CatalogStream};
+use moq_mux::container::export::Delay;
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_mux::select;
 use moq_net::origin;
@@ -1240,7 +1241,9 @@ impl<S: Stream> Play<S> {
 			.await
 			.map_err(|e| crate::Error::Session(format!("init FLV export: {e}")))?
 			.select(select);
-		let mut export = crate::delayed(FlvExport::new(source, stream), delay).with_multitrack(capabilities.multitrack);
+		let mut export = FlvExport::new(source, stream)
+			.with_delay(delay)
+			.with_multitrack(capabilities.multitrack);
 
 		// Resolve the catalog and codec headers before Play.Start, too. Otherwise a
 		// broadcast that never produces a playable FLV header looks successful to the
@@ -1409,12 +1412,10 @@ pub struct Export<'a> {
 	/// The broadcast to serve, relative to the consumer's root.
 	pub broadcast: moq_net::Path,
 	/// How far behind the source each frame is released, and how late a stalled group may fall
-	/// before it is skipped. `None`, the default, sizes it from the source: 500 ms past the
-	/// largest `delay + jitter` its catalog declares, so one that arrives in bursts, such as HLS
-	/// segments, goes out whole. Too short a delay for the source fails with
-	/// [`EmptyTrack`](moq_mux::Error::EmptyTrack); zero releases available frames immediately
-	/// without deadline drops.
-	pub delay: Option<Duration>,
+	/// before it is skipped. Defaults to [`Delay::Auto`], sized from the source's catalog. Too short
+	/// a delay for the source fails with [`EmptyTrack`](moq_mux::Error::EmptyTrack); zero releases
+	/// available frames immediately without deadline drops.
+	pub delay: Delay,
 }
 
 impl<'a> Export<'a> {
@@ -1423,7 +1424,7 @@ impl<'a> Export<'a> {
 		Self {
 			subscriber,
 			broadcast: broadcast.into(),
-			delay: None,
+			delay: Delay::Auto,
 		}
 	}
 }

@@ -119,6 +119,6 @@ pub(crate) async fn drain_ready(export: &mut Exporter) -> Vec<u8> {
 	out
 }
 
-pub(crate) fn from_start() -> moq_mux::container::Delay {
-	moq_mux::container::Delay::default().with_max(None)
+pub(crate) fn from_start() -> moq_mux::container::export::Delay {
+	moq_mux::container::export::Delay::Unbounded
 }

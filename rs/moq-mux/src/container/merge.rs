@@ -8,14 +8,12 @@ use kio::clock::{Instant, Sleep};
 use super::decode::MAX_REORDER_SPAN;
 use crate::jitter::Buffer;
 
-/// `jitter` for an export at `delay`: one merging its tracks when it reads from the start unpaced,
-/// else one releasing frames the min delay after they decode.
-#[expect(deprecated, reason = "the release delay until `Delivery` replaces `Delay` in 0.23.0")]
-pub(crate) fn buffer<K: Ord + Clone, T>(jitter: &Buffer<K, T>, delay: super::Delay) -> Buffer<K, T> {
-	let resized = jitter.resized(delay.min.unwrap_or_default());
-	match delay.min.is_none() && delay.max.is_none() {
-		true => resized.merging(),
-		false => resized,
+/// `jitter` for an export at `delay`: one releasing frames that long after they decode, or one
+/// merging its tracks when it reads from the start unpaced.
+pub(crate) fn buffer<K: Ord + Clone, T>(jitter: &Buffer<K, T>, delay: Option<Duration>) -> Buffer<K, T> {
+	match delay {
+		Some(delay) => jitter.resized(delay),
+		None => jitter.resized(Duration::ZERO).merging(),
 	}
 }
 

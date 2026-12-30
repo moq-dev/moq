@@ -6,7 +6,7 @@ use mp4_atom::{Decode, Encode, Matrix, Tkhd};
 
 use super::*;
 use crate::container::test_util::{Live, raw_frame, video_frame};
-use crate::container::{Delay, flv, fmp4, isobmff, mkv, mp4, ts};
+use crate::container::{export::Delay, flv, fmp4, isobmff, mkv, mp4, ts};
 
 const ONE: i32 = 1 << 16;
 
@@ -131,7 +131,7 @@ macro_rules! drain {
 async fn export(format: Format, consumer: &moq_net::broadcast::Consumer) -> Vec<u8> {
 	let source = crate::source::announced(consumer).await;
 	let catalog = source.catalog::<()>(Default::default()).await.unwrap();
-	let delay = Delay::default().with_max(Duration::from_secs(30));
+	let delay = Delay::Fixed(Duration::from_secs(30));
 	match format {
 		Format::Mp4 => {
 			let mut export = mp4::Export::new(source, catalog).with_delay(delay);
@@ -513,7 +513,7 @@ async fn a_rotation_before_the_header_is_written() {
 		let mut other = live.add_track(".vp8", |catalog, name| vp8(catalog, name, None));
 		let source = live.source().await;
 		let catalog = live.catalog_stream().await;
-		let delay = Delay::default().with_max(Duration::from_secs(30));
+		let delay = Delay::Fixed(Duration::from_secs(30));
 		macro_rules! run {
 			($export:expr) => {{
 				let mut export = $export;
@@ -611,7 +611,7 @@ async fn containers_without_a_rotation_warn() {
 	};
 	let mut live = Live::avc3();
 	let mut flv = flv::Export::new(live.source().await, live.catalog_stream().await);
-	let mut ts = ts::Export::new(live.source().await, live.catalog_stream().await, Duration::ZERO);
+	let mut ts = ts::Export::new(live.source().await, live.catalog_stream().await);
 	for (rotation, warnings) in [
 		(Some(0.0), 0),
 		(Some(90.0), 2),

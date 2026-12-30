@@ -311,7 +311,7 @@ async fn reads_cmaf_container_declared_by_catalog() {
 	// the second `next()` would then block forever waiting for a group that was
 	// skipped.
 	let mut export = moq_mux::container::fmp4::Export::new(source, catalog)
-		.with_delay(moq_mux::container::Delay::default().with_max(Duration::from_secs(30)));
+		.with_delay(moq_mux::container::export::Delay::Fixed(Duration::from_secs(30)));
 	let init = export.next().await.unwrap().expect("CMAF init");
 	let fragment = export.next().await.unwrap().expect("CMAF fragment");
 

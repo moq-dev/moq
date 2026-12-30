@@ -61,7 +61,7 @@ async fn a_cancelled_replacement_after_the_follow_can_follow_again() {
 		let source = crate::source::resolved(&origin, "live").await;
 		let stream = source.catalog::<()>(format).await.unwrap();
 		let follow = Duration::from_secs(10);
-		let mut follower = super::super::Follower::new(Export::new(source, stream, std::time::Duration::ZERO))
+		let mut follower = super::super::Follower::new(Export::new(source, stream))
 			.unwrap()
 			.with_stitch(true)
 			.with_follow(follow);

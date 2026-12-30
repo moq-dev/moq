@@ -29,7 +29,7 @@ const TOLERANCE: Duration = Duration::from_millis(1);
 
 /// A capture imported whole, with what keeps its broadcast up.
 struct Imported {
-	_passthrough: crate::container::ts::passthrough::Finished,
+	_passthrough: crate::container::ts::PassthroughFinished,
 	_catalog: crate::catalog::Producer<Ext>,
 	_broadcast: moq_net::broadcast::Producer,
 	consumer: moq_net::broadcast::Consumer,
