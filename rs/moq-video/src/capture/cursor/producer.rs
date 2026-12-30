@@ -6,7 +6,7 @@ use std::sync::Arc;
 use moq_net::Timestamp;
 
 use super::{Consumer, Hotspot, Pointer, Position, Report, Shape, State};
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 use crate::Error;
 use crate::Size;
 use crate::convert::Rgba;
@@ -115,7 +115,7 @@ pub(crate) fn unpremultiply(pixels: &mut [u8]) {
 }
 
 /// Resample straight-alpha RGBA to the size the frame under it was scaled by.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn scale(pixels: Vec<u8>, from: Size, to: Size) -> Result<Vec<u8>, Error> {
 	use fast_image_resize::images::{Image, ImageRef};
 	use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};

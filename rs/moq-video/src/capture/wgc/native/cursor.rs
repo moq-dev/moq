@@ -18,8 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 	SystemParametersInfoW,
 };
 
+use super::super::super::win32::monitor;
 use super::super::icon;
-use super::{DpiContext, display_index, error, hidden, monitors, window_handle};
+use super::{DpiContext, error, hidden, window_handle};
 use crate::capture::Source;
 use crate::capture::cursor::{Area, Hotspot, Pointer, Shape, scale};
 use crate::{Error, Size};
@@ -123,14 +124,7 @@ enum Target {
 impl Target {
 	fn find(source: &Source) -> Result<Self, Error> {
 		match source {
-			Source::Display(selection) => {
-				let index = display_index(selection.id.as_deref())?;
-				let monitor = monitors()?
-					.into_iter()
-					.nth(index)
-					.ok_or_else(|| Error::SourceUnavailable(format!("no display at index {index}")))?;
-				Ok(Self::Monitor(monitor.handle))
-			}
+			Source::Display(selection) => Ok(Self::Monitor(monitor(selection.id.as_deref())?)),
 			Source::Window(selector) => Ok(Self::Window(HWND(window_handle(selector)? as *mut c_void))),
 			_ => Err(Error::Unsupported("WGC captures one display or window".into())),
 		}

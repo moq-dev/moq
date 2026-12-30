@@ -110,7 +110,14 @@ impl FrameRate {
 	}
 
 	/// The time between frames, rounded up so a capture slot never opens before a full interval has passed.
-	#[cfg(any(feature = "kodecs-h264-encode", repeating_screen, all(capture, test)))]
+	#[cfg(any(
+		feature = "kodecs-h264-encode",
+		repeating_screen,
+		apple_camera,
+		linux_camera,
+		windows_camera,
+		all(capture, test)
+	))]
 	pub(crate) fn interval(self) -> Duration {
 		Duration::from_nanos((1_000_000_000 * u64::from(self.denominator)).div_ceil(u64::from(self.numerator)))
 	}

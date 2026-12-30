@@ -138,11 +138,11 @@ pub struct CaptureArgs {
 	#[usage(long, group = "video-source")]
 	pub camera: Option<Option<String>>,
 
-	/// Capture a whole display, by the id `moq devices` reports. Bare
-	/// `--display` captures the main display, or on Wayland opens the system
-	/// portal picker (requires the `pipewire` feature), which a source picked
-	/// earlier skips until its grant in `$XDG_STATE_HOME/moq/portal/` is
-	/// deleted. Wayland accepts only the XWayland `x11:` ids it lists.
+	/// Capture a whole display, by the id `moq devices` reports on macOS,
+	/// Windows, or X11. Bare `--display` captures the main display, or on
+	/// Wayland opens the system portal picker (requires the `pipewire`
+	/// feature), which a source picked earlier skips until its grant in
+	/// `$XDG_STATE_HOME/moq/portal/` is deleted.
 	#[usage(long, group = "video-source", alias = "screen")]
 	pub display: Option<Option<String>>,
 
@@ -154,8 +154,9 @@ pub struct CaptureArgs {
 	#[usage(long, group = "video-source")]
 	pub window: Option<Option<String>>,
 
-	/// Capture every window of an application, by the bundle id `moq devices`
-	/// reports. Windows opened later are included. macOS only.
+	/// Capture every window of an application, by the app id `moq devices`
+	/// reports (a bundle id, or the executable's path for an unbundled app).
+	/// Windows opened later are included. macOS only.
 	#[usage(long, group = "video-source")]
 	pub app: Option<String>,
 
@@ -167,11 +168,12 @@ pub struct CaptureArgs {
 	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
 	pub no_thumbnail: Option<bool>,
 
-	/// Requested capture width. The source snaps to its nearest supported mode.
+	/// Preferred capture width in pixels. Cameras keep the nearest supported
+	/// mode without stretching the picture to the requested size.
 	#[usage(long)]
 	pub width: Option<u32>,
 
-	/// Requested capture height.
+	/// Preferred capture height in pixels, subject to the same limits as --width.
 	#[usage(long)]
 	pub height: Option<u32>,
 

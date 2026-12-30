@@ -11,7 +11,7 @@ use x11rb::protocol::xproto::{ConnectionExt as _, MapState, Window};
 use x11rb::rust_connection::RustConnection;
 
 use super::{connect, monitors, source};
-use crate::capture::cursor::{Hotspot, Pointer, Position, Shape, unpremultiply};
+use crate::capture::cursor::{Hotspot, Pointer, Position, Shape, scale, unpremultiply};
 use crate::{Error, Size};
 
 use std::sync::Arc;
@@ -27,7 +27,8 @@ pub(super) struct Region {
 	pub window: Window,
 	pub x: i16,
 	pub y: i16,
-	pub size: Size,
+	pub native: Size,
+	pub output: Size,
 }
 
 /// Subscribe to shape changes and return a function that samples the pointer.
@@ -99,7 +100,7 @@ impl Follower {
 				.map_err(source)?
 				.reply()
 				.map_err(source)?;
-			self.shape = shape(&image);
+			self.shape = shape(&image, self.region.native, self.region.output)?;
 			self.changed = false;
 		}
 		Ok(self.shape.clone().map(|shape| Pointer { shape, position }))
@@ -119,16 +120,24 @@ impl Follower {
 		if !pointer.same_screen || attributes.map_state != MapState::VIEWABLE {
 			return Ok(None);
 		}
-		Ok(Position::within(
+		let Some(position) = Position::within(
 			i64::from(pointer.win_x) - i64::from(self.region.x),
 			i64::from(pointer.win_y) - i64::from(self.region.y),
-			self.region.size,
-		))
+			self.region.native,
+		) else {
+			return Ok(None);
+		};
+		Ok(Some(Position {
+			x: (u64::from(position.x) * u64::from(self.region.output.width) / u64::from(self.region.native.width))
+				as u32,
+			y: (u64::from(position.y) * u64::from(self.region.output.height) / u64::from(self.region.native.height))
+				as u32,
+		}))
 	}
 }
 
 /// XFixes packs premultiplied ARGB into native-endian words.
-fn shape(image: &GetCursorImageReply) -> Option<Arc<Shape>> {
+fn shape(image: &GetCursorImageReply, native: Size, output: Size) -> Result<Option<Arc<Shape>>, Error> {
 	let mut pixels: Vec<u8> = image
 		.cursor_image
 		.iter()
@@ -138,14 +147,25 @@ fn shape(image: &GetCursorImageReply) -> Option<Arc<Shape>> {
 		})
 		.collect();
 	unpremultiply(&mut pixels);
-	Shape::visible(
-		Size::new(image.width.into(), image.height.into()),
+	let source = Size::new(image.width.into(), image.height.into());
+	let shown = Size::new(
+		((u64::from(source.width) * u64::from(output.width) + u64::from(native.width) / 2) / u64::from(native.width))
+			.max(1) as u32,
+		((u64::from(source.height) * u64::from(output.height) + u64::from(native.height) / 2)
+			/ u64::from(native.height))
+		.max(1) as u32,
+	);
+	let pixels = scale(pixels, source, shown)?;
+	Ok(Shape::visible(
+		shown,
 		pixels,
 		Hotspot {
-			x: image.xhot.into(),
-			y: image.yhot.into(),
+			x: ((i64::from(image.xhot) * i64::from(output.width) + i64::from(native.width) / 2)
+				/ i64::from(native.width)) as i32,
+			y: ((i64::from(image.yhot) * i64::from(output.height) + i64::from(native.height) / 2)
+				/ i64::from(native.height)) as i32,
 		},
-	)
+	))
 }
 
 #[cfg(test)]

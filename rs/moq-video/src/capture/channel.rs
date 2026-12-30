@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use crate::Error;
 use crate::frame::{Frame, Surface};
+use crate::{Error, Size};
 use moq_net::Timestamp;
 
 /// The longest a still screen goes without a frame. A player shows a stall after
@@ -26,6 +26,34 @@ use moq_net::Timestamp;
 /// frame to open its group. An unchanged picture encodes as a skip frame of a
 /// few dozen bytes, so this costs next to nothing.
 const REPEAT: Duration = Duration::from_millis(250);
+
+/// Lets frames through at most once per interval while tolerating ordinary
+/// delivery jitter. The next slot advances from the previous deadline, so
+/// frames arriving slightly early do not halve the requested rate.
+struct Pace {
+	interval: Duration,
+	next: Option<Instant>,
+}
+
+impl Pace {
+	#[cfg(any(apple_camera, linux_camera, windows_camera, test))]
+	fn new(framerate: crate::FrameRate) -> Self {
+		Self {
+			interval: framerate.interval(),
+			next: None,
+		}
+	}
+
+	/// Whether a frame arriving at `now` may use the next slot.
+	fn take(&mut self, now: Instant) -> bool {
+		let slot = self.next.unwrap_or(now);
+		if now.saturating_add(self.interval / 8) < slot {
+			return false;
+		}
+		self.next = Some(next_slot(slot, now, self.interval));
+		true
+	}
+}
 
 /// How long a live camera or screen can take to deliver its first frame.
 #[cfg(any(apple_capture, all(target_os = "linux", feature = "pipewire"), test))]
@@ -52,6 +80,51 @@ pub(super) struct FrameChannel {
 	interval: Option<Duration>,
 }
 
+struct Preview {
+	width: Option<u32>,
+	height: Option<u32>,
+	pace: Option<Pace>,
+	resize: crate::resize::Config,
+}
+
+impl Preview {
+	fn prepare(&mut self, mut frame: Frame) -> Result<Option<Frame>, Error> {
+		let now = Instant::now();
+		if let Some(pace) = &mut self.pace
+			&& !pace.take(now)
+		{
+			return Ok(None);
+		}
+		if self.width.is_some() || self.height.is_some() {
+			let target = preview_size(frame.size(), self.width, self.height);
+			if frame.size() != target {
+				frame = frame.resize(target, &self.resize)?;
+			}
+		}
+		Ok(Some(frame))
+	}
+}
+
+/// Fit a camera frame inside the requested dimensions, preserving its aspect
+/// ratio and never enlarging it. Camera surfaces and encoder sizes are even.
+pub(super) fn preview_size(source: Size, width: Option<u32>, height: Option<u32>) -> Size {
+	let even = |value: u64| (value.min(u64::from(u32::MAX)) as u32 & !1).max(2);
+	let bound = Size::new(
+		even(u64::from(width.unwrap_or(source.width)).min(u64::from(source.width))),
+		even(u64::from(height.unwrap_or(source.height)).min(u64::from(source.height))),
+	);
+	let source_width = u64::from(source.width.max(1));
+	let source_height = u64::from(source.height.max(1));
+	if u64::from(bound.width) * source_height <= u64::from(bound.height) * source_width {
+		Size::new(bound.width, even(u64::from(bound.width) * source_height / source_width))
+	} else {
+		Size::new(
+			even(u64::from(bound.height) * source_width / source_height),
+			bound.height,
+		)
+	}
+}
+
 /// The last frame [`recv`](FrameChannel::recv) returned, kept to repeat.
 struct Held {
 	/// `None` once [forgotten](FrameChannel::forget).
@@ -67,6 +140,7 @@ struct Pending {
 }
 
 struct State {
+	preview: Option<Preview>,
 	frame: Option<Pending>,
 	/// The last timestamp delivered, including repeats.
 	last: Option<Timestamp>,
@@ -123,6 +197,7 @@ impl FrameChannel {
 	fn build(interval: Option<Duration>) -> Arc<Self> {
 		Arc::new(Self {
 			state: Mutex::new(State {
+				preview: None,
 				frame: None,
 				last: None,
 				held: None,
@@ -136,6 +211,22 @@ impl FrameChannel {
 			epoch: Instant::now(),
 			interval,
 		})
+	}
+
+	#[cfg(any(apple_camera, linux_camera, windows_camera, test))]
+	pub(super) fn preview(&self, config: &super::Config) {
+		if !config.preview && config.framerate.is_none() {
+			return;
+		}
+		self.state.lock().unwrap().preview = Some(Preview {
+			width: config.preview.then_some(config.width).flatten(),
+			height: config.preview.then_some(config.height).flatten(),
+			pace: config.framerate.map(Pace::new),
+			resize: crate::resize::Config {
+				output: config.output,
+				..Default::default()
+			},
+		});
 	}
 
 	/// Publish the latest frame, replacing one the consumer has not reached. Safe
@@ -203,7 +294,7 @@ impl FrameChannel {
 			mapped: timestamp,
 			..anchor
 		});
-		self.queue(&mut state, Frame::new(timestamp, surface));
+		self.publish_locked(&mut state, Frame::new(timestamp, surface));
 		drop(state);
 		self.notify.notify_one();
 	}
@@ -214,9 +305,28 @@ impl FrameChannel {
 		if state.closed {
 			return;
 		}
-		self.queue(&mut state, frame);
+		self.publish_locked(&mut state, frame);
 		drop(state);
 		self.notify.notify_one();
+	}
+
+	/// Transform a camera frame before it enters the latest-frame slot, so a
+	/// slow preview never retains an oversized picture.
+	fn publish_locked(&self, state: &mut State, frame: Frame) {
+		let frame = match &mut state.preview {
+			Some(preview) => match preview.prepare(frame) {
+				Ok(Some(frame)) => frame,
+				Ok(None) => return,
+				Err(error) => {
+					state.frame = None;
+					state.error = Some(error);
+					state.closed = true;
+					return;
+				}
+			},
+			None => frame,
+		};
+		self.queue(state, frame);
 	}
 
 	fn queue(&self, state: &mut State, frame: Frame) {

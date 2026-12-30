@@ -26,9 +26,7 @@ fn capture_features_keep_the_same_api() {
 		unsupported(capture::open(&config));
 	}
 	if !cfg!(feature = "capture-screen") {
-		unsupported(capture::displays());
-		unsupported(capture::windows());
-		unsupported(capture::apps());
+		unsupported(capture::desktop());
 		for source in [
 			capture::Source::Display(Default::default()),
 			capture::Source::Window("window".into()),

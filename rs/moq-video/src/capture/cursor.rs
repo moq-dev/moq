@@ -20,7 +20,7 @@ mod producer;
 pub(super) use producer::Area;
 #[cfg(any(desktop_screen, test))]
 pub(super) use producer::Producer;
-#[cfg(windows_screen)]
+#[cfg(any(linux_screen, windows_screen))]
 pub(super) use producer::scale;
 #[cfg(any(linux_screen, macos_screen))]
 pub(super) use producer::unpremultiply;

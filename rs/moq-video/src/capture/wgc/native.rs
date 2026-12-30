@@ -14,37 +14,27 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
 use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
-use windows::Win32::Devices::Display::{
-	DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-	DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-	DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
-	GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
-};
-use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, HWND, LPARAM, RECT};
+
+#[cfg(test)]
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{E_ACCESSDENIED, HWND};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+#[cfg(test)]
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{
-	EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromWindow,
-};
 use windows::Win32::System::Com::CoIncrementMTAUsage;
-use windows::Win32::System::Threading::{
-	OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::HiDpi::{
 	DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-	EnumWindows, GWL_EXSTYLE, GetShellWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
-	GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
-};
-use windows::core::{IInspectable, Interface, PWSTR, factory, h};
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
+use windows::core::{IInspectable, Interface, factory, h};
 
 use super::super::settle::{Settle, Settled};
-use super::super::{Config, Cursor, Display, FrameChannel, Source, Stream, Window};
-use super::{Event, Pace, Signal, Startup, display_index, window_handle};
+use super::super::win32;
+use super::super::{Config, Cursor, FrameChannel, Source, Stream};
+use super::{Event, Pace, Signal, Startup, window_handle};
 use crate::frame::{Surface, d3d11};
 use crate::{Error, FrameRate, Size};
 
@@ -109,10 +99,8 @@ fn scaled(config: &Config, native: Size) -> Option<Size> {
 	if config.width.is_none() && config.height.is_none() {
 		return None;
 	}
-	Some(Size::new(
-		config.width.map_or(native.width, |width| width.max(2)),
-		config.height.map_or(native.height, |height| height.max(2)),
-	))
+	let target = super::super::channel::preview_size(native, config.width, config.height);
+	(target != native).then_some(target)
 }
 
 struct Guard {
@@ -229,14 +217,9 @@ impl Capture {
 			factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(|e| error("WGC item factory", e))?;
 		let (item, window): (GraphicsCaptureItem, _) = match &config.source {
 			Source::Display(selector) => {
-				let index = display_index(selector.id.as_deref())?;
-				let monitors = monitors()?;
-				let monitor = monitors
-					.get(index)
-					.ok_or_else(|| Error::SourceUnavailable(format!("no display at index {index}")))?;
+				let monitor = win32::monitor(selector.id.as_deref())?;
 				(
-					unsafe { interop.CreateForMonitor(monitor.handle) }
-						.map_err(|e| error("create WGC monitor item", e))?,
+					unsafe { interop.CreateForMonitor(monitor) }.map_err(|e| error("create WGC monitor item", e))?,
 					None,
 				)
 			}
@@ -471,227 +454,6 @@ struct Captured(Direct3D11CaptureFrame);
 impl Drop for Captured {
 	fn drop(&mut self) {
 		let _ = self.0.Close();
-	}
-}
-
-struct Monitor {
-	handle: HMONITOR,
-	info: MONITORINFOEXW,
-}
-
-fn monitors() -> Result<Vec<Monitor>, Error> {
-	let mut handles = Vec::new();
-	unsafe {
-		EnumDisplayMonitors(
-			None,
-			None,
-			Some(collect_monitor),
-			LPARAM((&mut handles as *mut Vec<HMONITOR>) as isize),
-		)
-	}
-	.ok()
-	.map_err(|e| error("enumerate monitors", e))?;
-	let mut result = Vec::new();
-	for handle in handles {
-		let mut info = MONITORINFOEXW::default();
-		info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-		unsafe { GetMonitorInfoW(handle, &mut info.monitorInfo) }
-			.ok()
-			.map_err(|e| error("get monitor info", e))?;
-		result.push(Monitor { handle, info });
-	}
-	// MONITORINFOF_PRIMARY = 1. Keep the default display first on hybrid systems.
-	result.sort_by_key(|monitor| monitor.info.monitorInfo.dwFlags & 1 == 0);
-	Ok(result)
-}
-
-unsafe extern "system" fn collect_monitor(
-	monitor: HMONITOR,
-	_: HDC,
-	_: *mut RECT,
-	data: LPARAM,
-) -> windows::core::BOOL {
-	unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) }.push(monitor);
-	true.into()
-}
-
-fn wide(value: &[u16]) -> String {
-	String::from_utf16_lossy(&value[..value.iter().position(|v| *v == 0).unwrap_or(value.len())])
-}
-
-/// Join GDI sources to physical targets by active path, independent of the
-/// order EnumDisplayMonitors returns them. Remote sessions can lack a topology.
-fn display_names() -> windows::core::Result<Vec<(String, String)>> {
-	let (mut paths, mut modes) = (0, 0);
-	// SAFETY: both counts are writable and size the two arrays passed below.
-	unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) }.ok()?;
-	let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
-	let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
-	// SAFETY: counts match the allocated arrays. A changed topology can fail the
-	// call, in which case enumeration still has its numbered display labels.
-	unsafe {
-		QueryDisplayConfig(
-			QDC_ONLY_ACTIVE_PATHS,
-			&mut paths,
-			path_info.as_mut_ptr(),
-			&mut modes,
-			mode_info.as_mut_ptr(),
-			None,
-		)
-	}
-	.ok()?;
-	let mut names = Vec::new();
-	for path in path_info.into_iter().take(paths as usize) {
-		let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-			header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-				r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-				size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-				adapterId: path.sourceInfo.adapterId,
-				id: path.sourceInfo.id,
-			},
-			..Default::default()
-		};
-		let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
-			header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-				r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-				size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
-				adapterId: path.targetInfo.adapterId,
-				id: path.targetInfo.id,
-			},
-			..Default::default()
-		};
-		// SAFETY: each repr(C) packet begins with its matching header and size.
-		unsafe {
-			if DisplayConfigGetDeviceInfo(&raw mut source.header) != 0
-				|| DisplayConfigGetDeviceInfo(&raw mut target.header) != 0
-			{
-				continue;
-			}
-		}
-		let name = wide(&target.monitorFriendlyDeviceName);
-		if !name.trim().is_empty() {
-			names.push((wide(&source.viewGdiDeviceName), name));
-		}
-	}
-	Ok(names)
-}
-
-pub(in crate::capture) fn displays() -> Result<Vec<Display>, Error> {
-	let _dpi = DpiContext::enter()?;
-	let names = display_names().unwrap_or_default();
-	Ok(monitors()?
-		.into_iter()
-		.enumerate()
-		.map(|(index, monitor)| {
-			let rect = monitor.info.monitorInfo.rcMonitor;
-			let device = wide(&monitor.info.szDevice);
-			Display {
-				id: format!("display:{index}"),
-				name: names
-					.iter()
-					.find(|(id, _)| *id == device)
-					.map(|(_, name)| name.clone())
-					.unwrap_or_else(|| format!("Display {}", index + 1)),
-				width: (rect.right - rect.left).max(0) as u32,
-				height: (rect.bottom - rect.top).max(0) as u32,
-			}
-		})
-		.collect())
-}
-
-pub(in crate::capture) fn windows() -> Result<Vec<Window>, Error> {
-	let _dpi = DpiContext::enter()?;
-	let mut handles = Vec::new();
-	unsafe { EnumWindows(Some(collect_window), LPARAM((&mut handles as *mut Vec<HWND>) as isize)) }
-		.map_err(|e| error("enumerate windows", e))?;
-	let mut result = Vec::new();
-	for handle in handles {
-		let mut cloaked = 0u32;
-		let mut rect = RECT::default();
-		unsafe {
-			if DwmGetWindowAttribute(
-				handle,
-				DWMWA_CLOAKED,
-				(&mut cloaked as *mut u32).cast(),
-				std::mem::size_of_val(&cloaked) as u32,
-			)
-			.is_err() || cloaked != 0
-				|| DwmGetWindowAttribute(
-					handle,
-					DWMWA_EXTENDED_FRAME_BOUNDS,
-					(&mut rect as *mut RECT).cast(),
-					std::mem::size_of_val(&rect) as u32,
-				)
-				.is_err()
-			{
-				continue;
-			}
-		}
-		let width = (rect.right - rect.left).max(0) as u32;
-		let height = (rect.bottom - rect.top).max(0) as u32;
-		let length = unsafe { GetWindowTextLengthW(handle) };
-		if width < 2 || height < 2 || length <= 0 {
-			continue;
-		}
-		let mut title = vec![0u16; length as usize + 1];
-		let copied = unsafe { GetWindowTextW(handle, &mut title) }.max(0) as usize;
-		if copied == 0 {
-			continue;
-		}
-		result.push(Window {
-			id: format!("window:{}", handle.0 as usize),
-			title: String::from_utf16_lossy(&title[..copied]),
-			app: app_name(handle),
-			width,
-			height,
-		});
-	}
-	Ok(result)
-}
-
-unsafe extern "system" fn collect_window(handle: HWND, data: LPARAM) -> windows::core::BOOL {
-	// SAFETY: EnumWindows supplied this HWND. A vanished window fails visibility.
-	if !hidden(handle)
-		&& !shell_or_tool(handle)
-		&& unsafe { !MonitorFromWindow(handle, MONITOR_DEFAULTTONULL).0.is_null() }
-	{
-		// SAFETY: EnumWindows passes the exclusive vector pointer from windows().
-		unsafe { &mut *(data.0 as *mut Vec<HWND>) }.push(handle);
-	}
-	true.into()
-}
-
-fn shell_or_tool(handle: HWND) -> bool {
-	// SAFETY: both queries accept a top-level HWND and retain no references.
-	unsafe { handle == GetShellWindow() || GetWindowLongW(handle, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 }
-}
-
-fn app_name(handle: HWND) -> String {
-	let mut id = 0;
-	unsafe { GetWindowThreadProcessId(handle, Some(&mut id)) };
-	let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) }) else {
-		return String::new();
-	};
-	let process = Process(process);
-	let mut path = vec![0u16; 32_768];
-	let mut length = path.len() as u32;
-	if unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length) }
-		.is_err()
-	{
-		return String::new();
-	}
-	let path = String::from_utf16_lossy(&path[..length as usize]);
-	std::path::Path::new(&path)
-		.file_stem()
-		.and_then(|name| name.to_str())
-		.unwrap_or_default()
-		.to_string()
-}
-
-struct Process(HANDLE);
-impl Drop for Process {
-	fn drop(&mut self) {
-		let _ = unsafe { CloseHandle(self.0) };
 	}
 }
 
@@ -1265,7 +1027,7 @@ mod tests {
 	#[tokio::test]
 	#[ignore = "requires an interactive Windows desktop; captures each enumerated monitor"]
 	async fn wgc_displays_reopen_with_cursor_on_and_off() {
-		let displays = displays().expect("enumerate monitors");
+		let displays = win32::desktop().expect("enumerate desktop").displays;
 		assert!(!displays.is_empty(), "requires at least one attached monitor");
 		for display in displays {
 			capture_and_release(display.source()).await;

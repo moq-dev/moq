@@ -77,9 +77,10 @@ filter = "package(moq-uring) | (package(/^moq-(relay|srt|webrtc)$/) & test(/(^|[
 test-group = "io-uring"
 
 # The vivid tests share one capture node, and a second process configuring its
-# queue while another streams gets EBUSY.
+# queue while another streams gets EBUSY. The camera watch's test reloads the
+# module under them.
 [[profile.default.overrides]]
-filter = "package(moq-video) & test(/^capture::v4l2::tests::vivid::/)"
+filter = "package(moq-video) & (test(/^capture::v4l2::tests::vivid::/) | test(/^capture::cameras_linux::vivid::/))"
 test-group = "v4l2"
 
 # GeForce's driver has a system-wide limit of eight NVENC sessions. Account
@@ -130,6 +131,7 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 [test-groups]
 io-uring = { max-threads = 4 }
 v4l2 = { max-threads = 1 }
+screen-capture = { max-threads = 1 }
 nvenc = { max-threads = 8 }
 
 # Nightly's ignored benchmark tests (`just gh nightly rust-test|rust-test-apps`) keep each test's
@@ -175,3 +177,10 @@ failure-output = "immediate-final"
 [profile.sweep]
 slow-timeout = { period = "60s", terminate-after = 60 }
 retries = 0
+
+# Test processes asking ScreenCaptureKit for shareable content at once all fail,
+# one with a TCC refusal and the rest with their completion handler dropped
+# uncalled. Run them one at a time.
+[[profile.default.overrides]]
+filter = "package(moq-video) & test(/^capture::appkit::tests::mac_/)"
+test-group = "screen-capture"

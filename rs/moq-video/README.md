@@ -34,7 +34,7 @@ Per-platform, picked at compile time:
   again to resume. A camera
   reports the turn that shows it upright as the phone rotates (iOS 17 and
   later), which `encode::publish_capture` writes to the catalog's `rotation`.
-  A requested size picks the nearest camera session preset; the screen keeps
+  A requested size picks the nearest camera session preset. The screen keeps
   its own size. The app's Info.plist needs `NSCameraUsageDescription` to open
   a camera. The whole device's screen, through a broadcast upload extension,
   is not covered.
@@ -56,19 +56,57 @@ Per-platform, picked at compile time:
   access is available (build 20348+) and granted.
 
 `capture::cameras()` lists AVFoundation, V4L2, or Media Foundation cameras with
-identifiers accepted by `capture::Source::Camera`. With the `pipewire` feature,
+identifiers accepted by `capture::Source::Camera`, and each camera's
+`CameraKind` (built in, external, phone, or virtual) where the
+system says. With the `pipewire` feature,
 a Linux webcam that PipeWire fronts lists as `pipewire:<node name>` rather than
 `/dev/videoN`, because PipeWire lets several clients share it, and the default
-camera is PipeWire's when it lists one, else `/dev/video0`. `capture::displays()` does
-the same for macOS, Windows, and X11 displays. `capture::windows()` lists macOS,
-Windows, and X11 windows. Wayland display selection stays in the desktop portal
-picker, which does not expose a stable display identifier; ask it with
-`capture::Source::Portal`.
+camera is PipeWire's when it lists one, else `/dev/video0`.
 
-Windows `display:N` selectors are enumeration indices, not persistent monitor
-identities. Switching from Desktop Duplication to WGC can change which monitor
-a saved selector names. Run `moq devices` again and reselect the intended display
-after upgrading.
+`capture::desktop()` lists what a picker shows in one call on macOS, Windows,
+and X11: the displays, the windows, and the apps that own them. Each app has an
+identity that survives a restart (the bundle identifier on macOS, the
+application user model id or executable path on Windows, the `WM_CLASS` class
+on X11) and a name, and `capture::icon(app, size)` fetches its icon as RGBA
+pixels. Each window carries a placement per display it shows on, in that
+display's pixels. Display ids name a display for as long as it stays connected,
+and across reconnects where the system can tell it apart: its display UUID on
+macOS, its graphics adapter's device path and connector (target id) on Windows,
+which hold while the monitor sleeps and across reboots, and
+`x11:<RandR monitor name>` on X11.
+
+`capture::Watch::desktop` and `capture::Watch::cameras` follow those lists,
+waking with the whole list on each change and keeping each item's id while it
+stays listed. Windows and X11 hear of every change from the system; on macOS,
+`WindowEvents::Accessibility` does too when the process holds that permission,
+and `WindowEvents::Relist` lists once a second instead.
+
+On a Wayland session, `capture::desktop()`, `capture::icon`, and
+`capture::Watch::desktop` return `Error::Unsupported`, even with XWayland
+running: the desktop portal picker owns displays and windows there and exposes
+no stable identifier, so ask it with `capture::Source::Portal`. Cameras list and
+watch as they do elsewhere.
+
+### Pictures
+
+For a picker, set `Config::width` and `Config::height` to the thumbnail bounds,
+`Config::framerate` to one frame per second, and `Config::output` to `Output::Cpu`.
+Display and window captures fit inside those bounds at their original aspect
+ratio and never enlarge a source.
+
+For a camera, also set `Config::preview = true`. The stream fits each frame
+inside the bounds at its original aspect ratio, rounding down to even pixels.
+It never enlarges a frame. You can specify just one dimension. The frame rate
+limits delivery even when PipeWire shares a faster camera with another client.
+By default, cameras deliver the mode chosen by the backend.
+
+We measured the following CPU use in-process for one display at one frame per second.
+
+| Desktop | Display | Picture | CPU |
+|---|---|---|---|
+| macOS (ScreenCaptureKit scales it) | 1920x1080 | 320x180 | 0.05% of a core |
+| Windows (debug build) | 2560x1440 | 320x180 | 0.57% of a core |
+| X11 (server's copy not counted; release build) | 1920x1080 | 320x180 | 1.1% of a core |
 
 Embedded applications can consume raw capture without creating a MoQ
 broadcast:

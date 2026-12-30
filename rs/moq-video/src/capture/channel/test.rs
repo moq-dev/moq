@@ -1,4 +1,5 @@
 use super::*;
+use crate::capture::{Config, Source, Stream};
 use crate::frame::I420;
 
 /// A throwaway frame tagged via its width, so a test can identify which frame
@@ -19,6 +20,146 @@ async fn recv_returns_frames_in_order() {
 	assert_eq!(chan.recv().await.unwrap().unwrap().surface.width(), 1);
 	chan.push(frame(2));
 	assert_eq!(chan.recv().await.unwrap().unwrap().surface.width(), 2);
+}
+
+#[tokio::test]
+async fn camera_preview_resizes_before_queueing() {
+	let chan = FrameChannel::new();
+	let config = Config {
+		source: Source::Camera(None),
+		width: Some(4),
+		height: Some(2),
+		preview: true,
+		output: crate::Output::Cpu,
+		..Default::default()
+	};
+	chan.preview(&config);
+	chan.push(Surface::I420(I420 {
+		width: 8,
+		height: 4,
+		data: vec![0x80; 8 * 4 * 3 / 2],
+		color: None,
+	}));
+	let frame = chan.recv().await.unwrap().unwrap();
+	assert_eq!((frame.surface.width(), frame.surface.height()), (4, 2));
+}
+
+#[test]
+fn camera_pacer_keeps_jittered_frames_and_restarts_after_a_pause() {
+	let mut pace = Pace::new(crate::FrameRate::integer(30));
+	let at = |ms| Instant::ZERO.saturating_add(Duration::from_millis(ms));
+	for ms in [1000, 1033, 1068, 1099, 1134, 1166, 1200, 5000] {
+		assert!(pace.take(at(ms)), "{ms}");
+	}
+	assert!(!pace.take(at(5001)));
+	assert!(pace.take(at(5033)));
+}
+
+#[test]
+fn a_paced_camera_keeps_an_asked_rate_through_jitter() {
+	let mut pace = Pace::new(crate::FrameRate::integer(1));
+	let taken: Vec<_> = (0..285u64)
+		.map(|frame| frame * 1000 / 30)
+		.filter(|&millis| pace.take(Instant::ZERO.saturating_add(Duration::from_millis(millis))))
+		.collect();
+	assert_eq!(taken.len(), 10, "{taken:?}");
+	assert!(taken.windows(2).all(|pair| pair[1] - pair[0] >= 875), "{taken:?}");
+}
+
+#[kio::test]
+async fn an_ordinary_camera_keeps_its_mode_and_cadence() {
+	let chan = FrameChannel::new();
+	chan.preview(&Config {
+		width: Some(4),
+		height: Some(2),
+		framerate: Some(crate::FrameRate::integer(1)),
+		..Default::default()
+	});
+	for seconds in 0..2 {
+		if seconds != 0 {
+			kio::clock::sleep_until(chan.epoch.saturating_add(Duration::from_secs(seconds))).await;
+		}
+		chan.push(frame(8));
+		assert_eq!(chan.recv().await.unwrap().unwrap().size(), Size::new(8, 2));
+	}
+}
+
+#[kio::test]
+async fn preview_reports_the_resized_frames_color_and_negotiated_rate() {
+	let config = Config {
+		preview: true,
+		width: Some(640),
+		height: Some(360),
+		framerate: Some(crate::FrameRate::integer(60)),
+		output: crate::Output::Cpu,
+		..Default::default()
+	};
+	let chan = FrameChannel::new();
+	chan.preview(&config);
+	let rate = crate::FrameRate::integer(30);
+	let mut stream = Stream::new(chan.clone(), 1280, 720, Some(rate), String::new(), None, Box::new(()));
+	stream.camera_output(&config);
+	assert_eq!((stream.width(), stream.height()), (640, 360));
+	assert_eq!(stream.framerate(), Some(rate));
+	assert_eq!(stream.color(), Some(crate::Color::BT709));
+	chan.push(Surface::I420(I420 {
+		width: 1280,
+		height: 720,
+		data: vec![0x80; 1280 * 720 * 3 / 2],
+		color: None,
+	}));
+	let frame = stream.read().await.unwrap().unwrap();
+	assert_eq!(frame.size(), Size::new(640, 360));
+	assert_eq!(frame.surface.color(), stream.color());
+}
+
+#[test]
+fn cameras_cap_only_known_rates() {
+	let slow = Some(crate::FrameRate::new(30_000, 1001).unwrap());
+	let fast = Some(crate::FrameRate::integer(30));
+	for preview in [false, true] {
+		for (native, requested, expected) in [
+			(slow, fast, slow),
+			(fast, slow, slow),
+			(None, fast, None),
+			(slow, None, slow),
+		] {
+			let mut stream = Stream::new(FrameChannel::new(), 640, 480, native, String::new(), None, Box::new(()));
+			stream.camera_output(&Config {
+				preview,
+				framerate: requested,
+				..Default::default()
+			});
+			assert_eq!(stream.framerate(), expected);
+		}
+	}
+}
+
+#[test]
+fn camera_preview_fits_aspect_without_upscaling() {
+	for (source, width, height, expected) in [
+		(Size::new(1920, 1080), Some(320), Some(320), Size::new(320, 180)),
+		(Size::new(640, 480), Some(1920), Some(1080), Size::new(640, 480)),
+		(Size::new(1920, 1080), Some(320), None, Size::new(320, 180)),
+		(Size::new(1920, 1080), None, Some(320), Size::new(568, 320)),
+	] {
+		assert_eq!(preview_size(source, width, height), expected);
+	}
+}
+
+#[kio::test]
+async fn camera_pacing_drops_frames_before_the_next_slot() {
+	let chan = FrameChannel::new();
+	let config = Config {
+		source: Source::Camera(None),
+		framerate: Some(crate::FrameRate::integer(1)),
+		..Default::default()
+	};
+	chan.preview(&config);
+	chan.push(frame(1));
+	assert_eq!(chan.recv().await.unwrap().unwrap().surface.width(), 1);
+	chan.push(frame(2));
+	assert!(quiet(&chan, std::time::Duration::from_millis(10)).await);
 }
 
 #[tokio::test]

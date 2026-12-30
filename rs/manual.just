@@ -11,9 +11,18 @@ tla spec *args:
     python3 sh/tlc.py rs/{{ spec }} {{ args }}
 
 # Stream V4L2 capture from the kernel's vivid virtual camera (`sudo modprobe vivid`
-# first); without one the tests skip, or fail under CI_STRICT.
+# first), and reload the module under a camera watch (passwordless sudo);
+# without one the tests skip, or fail under CI_STRICT.
 v4l2:
-    just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::v4l2::tests::vivid::/)'
+    just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::v4l2::tests::vivid::/) | test(/^capture::cameras_linux::vivid::/)'
+
+# List, picture, and watch windows on a private Xvfb server with no window manager.
+x11-list:
+    xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs test -p moq-video --no-default-features --features capture --lib --run-ignored only -E 'test(/^capture::x11::tests::xvfb::/) - test(xvfb_picture_cost)'
+
+# Measure what one display picture costs on the current X11 display.
+x11-picture-cost:
+    just rs test --release -p moq-video --no-default-features --features capture --lib --run-ignored only --no-capture -E 'test(xvfb_picture_cost)'
 
 # Run the Windows.Graphics.Capture matrix on an interactive Windows desktop with a
 # GPU and a Media Foundation H.264 encoder. It opens, resizes, minimizes, and
@@ -54,6 +63,7 @@ x11-bench-ci:
         git rev-parse HEAD
         rustc --version
         xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs x11-bench
+        xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" just rs x11-picture-cost
         just rs x11-rgb-bench
     } 2>&1 | tee "$log"
 

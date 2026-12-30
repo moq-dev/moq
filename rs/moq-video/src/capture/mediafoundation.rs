@@ -42,9 +42,7 @@ use super::{Config, Stream};
 use crate::Error;
 use crate::frame::d3d11::Texture;
 use crate::frame::{I420, Surface};
-use crate::mf::{
-	ComGuard, Locked, allocated_string, create_attributes, create_d3d_device, mf_err, pack_2x32, unpack_2x32,
-};
+use crate::mf::{ComGuard, Locked, allocated_string, create_attributes, create_d3d_device, mf_err, unpack_2x32};
 
 /// List Media Foundation capture devices by their stable symbolic links.
 pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
@@ -52,6 +50,7 @@ pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
 	Ok(enumerate_sources()?
 		.into_iter()
 		.map(|source| super::Camera {
+			kind: super::win32::camera_kind(&source.id),
 			id: source.id,
 			name: source.name,
 		})
@@ -61,13 +60,23 @@ pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
 /// Open a Media Foundation camera and stream its frames over a pump thread.
 pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream, Error> {
 	let config = config.clone();
+	let native = if config.preview {
+		Config {
+			width: None,
+			height: None,
+			..config.clone()
+		}
+	} else {
+		config.clone()
+	};
 	// The device opens on the pump thread, so the selector has to be owned.
 	let device = device.map(str::to_string);
 	let chan = FrameChannel::new();
+	chan.preview(&config);
 	let (geo, guard) = pump::spawn(
 		chan.clone(),
 		move || {
-			let camera = Camera::open(&config, device.as_deref())?;
+			let camera = Camera::open(&native, device.as_deref())?;
 			let geometry = Geometry {
 				width: camera.width,
 				height: camera.height,
@@ -121,7 +130,10 @@ fn select_native(reader: &IMFSourceReader, config: &Config) -> Result<(), Error>
 		));
 	}
 	let request = mode::Request {
-		size: crate::Size::new(mode::DEFAULT_WIDTH, mode::DEFAULT_HEIGHT),
+		size: crate::Size::new(
+			config.width.unwrap_or(mode::DEFAULT_WIDTH),
+			config.height.unwrap_or(mode::DEFAULT_HEIGHT),
+		),
 		// USB cameras may advertise low-rate uncompressed modes before
 		// MJPEG at the same size. Prefer 30 fps without forcing resampling.
 		framerate: Some(config.framerate.unwrap_or(crate::FrameRate::integer(30))),
@@ -195,9 +207,7 @@ impl Camera {
 				.map_err(|e| mf_err("create source reader", e))?
 		};
 
-		if config.width.is_none() && config.height.is_none() {
-			select_native(&reader, config)?;
-		}
+		select_native(&reader, config)?;
 
 		// Ask for NV12 at the requested geometry; the reader substitutes the
 		// nearest mode it can produce.
@@ -207,14 +217,6 @@ impl Camera {
 				.map_err(|e| mf_err("set major type", e))?;
 			want.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
 				.map_err(|e| mf_err("set subtype", e))?;
-			if let (Some(w), Some(h)) = (config.width, config.height) {
-				want.SetUINT64(&MF_MT_FRAME_SIZE, pack_2x32(w, h))
-					.map_err(|e| mf_err("set frame size", e))?;
-			}
-			if let Some(fps) = config.framerate {
-				want.SetUINT64(&MF_MT_FRAME_RATE, pack_2x32(fps.numerator(), fps.denominator()))
-					.map_err(|e| mf_err("set frame rate", e))?;
-			}
 			reader
 				.SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &want)
 				.map_err(|e| mf_err("set NV12 output type", e))?;

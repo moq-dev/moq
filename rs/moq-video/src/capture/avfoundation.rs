@@ -45,9 +45,13 @@ use objc2_foundation::{
 	NSDictionary, NSError, NSNotification, NSNotificationCenter, NSNumber, NSObject, NSObjectProtocol, NSString,
 };
 
+#[cfg(target_os = "macos")]
+use super::Watch;
 use super::channel::FIRST_FRAME_TIMEOUT;
 use super::surface::surface_frame;
-use super::{Camera, Config, FrameChannel, Rotation, Stream};
+#[cfg(target_os = "macos")]
+use super::watch::Publisher;
+use super::{Camera, CameraKind, Config, FrameChannel, Rotation, Stream};
 use crate::Error;
 
 /// How long to wait for the user to answer the camera-permission prompt the
@@ -72,8 +76,50 @@ pub(super) fn cameras() -> Result<Vec<Camera>, Error> {
 		.map(|device| Camera {
 			id: unsafe { device.uniqueID() }.to_string(),
 			name: unsafe { device.localizedName() }.to_string(),
+			kind: kind(&device),
 		})
 		.collect())
+}
+
+/// What kind of camera `device` is, from the device type and how it is attached.
+fn kind(device: &AVCaptureDevice) -> Option<CameraKind> {
+	let device_type = unsafe { device.deviceType() }.to_string();
+	#[cfg(target_os = "ios")]
+	{
+		if device_type.contains("BuiltIn") {
+			Some(CameraKind::Phone)
+		} else if device_type == "AVCaptureDeviceTypeExternal" {
+			Some(CameraKind::External)
+		} else {
+			None
+		}
+	}
+	#[cfg(target_os = "macos")]
+	{
+		if PHONE_TYPES.contains(&device_type.as_str()) {
+			return Some(CameraKind::Phone);
+		}
+		transport(unsafe { device.transportType() })
+	}
+}
+
+#[cfg(target_os = "macos")]
+const PHONE_TYPES: [&str; 2] = [
+	"AVCaptureDeviceTypeContinuityCamera",
+	"AVCaptureDeviceTypeDeskViewCamera",
+];
+
+#[cfg(target_os = "macos")]
+fn transport(code: i32) -> Option<CameraKind> {
+	match &code.to_be_bytes() {
+		b"bltn" => Some(CameraKind::BuiltIn),
+		b"virt" => Some(CameraKind::Virtual),
+		b"ccwd" | b"ccwl" => Some(CameraKind::Phone),
+		b"usb " | b"thun" | b"pci " | b"1394" | b"blue" | b"hdmi" | b"dprt" | b"airp" | b"eavb" => {
+			Some(CameraKind::External)
+		}
+		_ => None,
+	}
 }
 
 /// Every camera on this Mac.
@@ -127,6 +173,39 @@ fn devices() -> Result<Vec<Retained<AVCaptureDevice>>, Error> {
 #[cfg(target_os = "ios")]
 const EXTERNAL: &str = "AVCaptureDeviceTypeExternal";
 
+/// Follow the cameras through AVFoundation's connect and disconnect notifications.
+#[cfg(target_os = "macos")]
+pub(super) async fn watch() -> Result<Watch<Vec<Camera>>, Error> {
+	super::runloop::main_run_loop("following cameras").await?;
+	let publisher = Arc::new(Publisher::new());
+	let listing = Arc::new(Mutex::new(()));
+	let relist = {
+		let publisher = publisher.clone();
+		move || {
+			let _listing = listing.lock().unwrap();
+			match cameras() {
+				Ok(cameras) => {
+					publisher.publish(cameras);
+				}
+				Err(error) => publisher.fail(error),
+			}
+		}
+	};
+	let center = NSNotificationCenter::defaultCenter();
+	let mut observers = super::runloop::Observers::default();
+	let names = unsafe {
+		[
+			objc2_av_foundation::AVCaptureDeviceWasConnectedNotification,
+			AVCaptureDeviceWasDisconnectedNotification,
+		]
+	};
+	for name in names {
+		observers.observe(&center, name, relist.clone());
+	}
+	relist();
+	Watch::new(&publisher, Box::new(observers)).started().await
+}
+
 /// Open the default (or requested) camera and stream its frames.
 pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream, Error> {
 	ensure_camera_access().await?;
@@ -143,17 +222,12 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 				.ok_or_else(|| Error::SourceUnavailable("no default camera".to_string()))?,
 		};
 
-		// Honoring these means picking an `activeFormat` and locking a frame
-		// duration, which this backend doesn't do yet. Say so rather than letting the
-		// camera quietly come up at its default mode. iOS takes the nearest session
-		// preset for a size instead (see `preset`).
-		#[cfg(target_os = "macos")]
-		if config.width.is_some() || config.height.is_some() || config.framerate.is_some() {
-			tracing::warn!("width/height/framerate are ignored for camera capture on macOS; using the device default");
-		}
+		// iOS takes the nearest session preset for a size (see `preset`); macOS
+		// keeps the camera's own. The channel fits a preview to each frame, since
+		// adding the device to a session can still change its size.
 		#[cfg(target_os = "ios")]
-		if config.framerate.is_some() {
-			tracing::warn!("framerate is ignored for camera capture on iOS; using the device default");
+		if config.framerate.is_some() && !config.preview {
+			tracing::warn!("iOS uses the default camera mode; the requested frame rate caps delivery after capture");
 		}
 		let device_id = unsafe { device.uniqueID() }.to_string();
 
@@ -161,6 +235,7 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 			.map_err(|e| Error::codec(anyhow::anyhow!("camera input: {e:?}")))?;
 
 		let chan = FrameChannel::new();
+		chan.preview(config);
 		let delegate = Delegate::new(chan.clone(), device_id.clone());
 		let dispatch = DispatchQueue::new("dev.moq.video.capture", None);
 
@@ -184,7 +259,17 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 
 		let configuration = SessionConfiguration::new(&session);
 		#[cfg(target_os = "ios")]
-		if let Some(preset) = preset(&device, &session, config) {
+		let native_config = if config.preview {
+			Config {
+				width: None,
+				height: None,
+				..config.clone()
+			}
+		} else {
+			config.clone()
+		};
+		#[cfg(target_os = "ios")]
+		if let Some(preset) = preset(&device, &session, &native_config) {
 			unsafe { session.setSessionPreset(preset) };
 		}
 		unsafe {
@@ -435,13 +520,12 @@ impl RotationObserver {
 	}
 }
 
-/// The `videoSettings` that make the output deliver NV12. Without a pixel
-/// format AVFoundation passes the device's native one through.
+/// The `videoSettings` that make the output deliver NV12 at the camera's own
+/// size. Without a pixel format AVFoundation passes the device's native one through.
 fn nv12_settings() -> Retained<NSDictionary<NSString, AnyObject>> {
-	let key: &NSString = unsafe { kCVPixelBufferPixelFormatTypeKey }.as_ref();
+	let format_key: &NSString = unsafe { kCVPixelBufferPixelFormatTypeKey }.as_ref();
 	let format = NSNumber::new_u32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-	let format: &AnyObject = &format;
-	NSDictionary::from_slices(&[key], &[format])
+	NSDictionary::from_slices(&[format_key], &[&*format as &AnyObject])
 }
 
 fn video_media() -> Result<&'static AVMediaType, Error> {
@@ -812,12 +896,15 @@ mod tests {
 	/// CI has no camera, and `videoSettings` reads back nil until a device is
 	/// connected, so check the settings `open` hands the output.
 	#[test]
-	fn the_output_requests_nv12() {
+	fn the_output_requests_nv12_at_the_native_size() {
 		let settings = nv12_settings();
-		let key: &NSString = unsafe { kCVPixelBufferPixelFormatTypeKey }.as_ref();
-		let format = settings.objectForKey(key).expect("pixel format requested");
-		let format = format.downcast::<NSNumber>().expect("pixel format is a number");
-		assert_eq!(format.as_u32(), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+		let format: &NSString = unsafe { kCVPixelBufferPixelFormatTypeKey }.as_ref();
+		let format = settings.objectForKey(format).expect("a pixel format");
+		assert_eq!(
+			format.downcast::<NSNumber>().expect("a number").as_u32(),
+			kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+		);
+		assert_eq!(settings.count(), 1);
 	}
 
 	/// Teardown must never call `stopRunning` while configuration is open. This

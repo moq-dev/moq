@@ -53,12 +53,17 @@ pub(super) struct Geometry {
 /// Stops and joins the pump thread on drop, releasing the device.
 pub(super) struct PumpGuard {
 	stop: Arc<AtomicBool>,
+	thread: std::thread::Thread,
 	handle: Option<JoinHandle<()>>,
 }
 
 impl Drop for PumpGuard {
 	fn drop(&mut self) {
 		self.stop.store(true, Ordering::SeqCst);
+		// Wake a read that is waiting for its next frame. The stop flag is checked
+		// by the pump immediately after the read returns, before it can capture
+		// another frame.
+		self.thread.unpark();
 		if let Some(handle) = self.handle.take() {
 			let _ = handle.join();
 		}
@@ -123,6 +128,7 @@ where
 	// detaching a thread that holds the device open with the camera LED lit.
 	let guard = PumpGuard {
 		stop,
+		thread: handle.thread().clone(),
 		handle: Some(handle),
 	};
 

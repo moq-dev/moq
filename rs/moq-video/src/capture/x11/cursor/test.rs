@@ -232,7 +232,14 @@ async fn x11_cursor_follows_the_pointer_over_a_window() {
 
 /// Named, since the main display is refused where the tests' desktop is Wayland.
 fn display() -> Source {
-	Source::Display(DisplaySelection::new("x11:0"))
+	let (connection, screen) = connect().expect("a dedicated X server");
+	let root = connection.setup().roots[screen].root;
+	let monitor = monitors(&connection, root)
+		.expect("a display")
+		.into_iter()
+		.next()
+		.expect("a display");
+	Source::Display(DisplaySelection::new(monitor.id()))
 }
 
 /// Drawing the reported shape at the reported position over the bare frame
@@ -284,6 +291,15 @@ async fn x11_cursor_opens_on_a_fresh_server() {
 	assert!(stream.cursor().is_some());
 }
 
+/// XFixes reports no pixels until a client sets a cursor.
+#[test]
+fn an_empty_cursor_is_hidden_at_any_scale() {
+	let image = GetCursorImageReply::default();
+	let native = Size::new(1280, 720);
+	assert!(shape(&image, native, native).unwrap().is_none());
+	assert!(shape(&image, native, Size::new(320, 180)).unwrap().is_none());
+}
+
 #[test]
 fn premultiplied_argb_words_become_straight_rgba() {
 	let image = GetCursorImageReply {
@@ -294,7 +310,8 @@ fn premultiplied_argb_words_become_straight_rgba() {
 		cursor_image: vec![0x8080_4000, 0, 0xff01_0203],
 		..Default::default()
 	};
-	let shape = shape(&image).unwrap();
+	let size = Size::new(image.width.into(), image.height.into());
+	let shape = shape(&image, size, size).unwrap().unwrap();
 	assert_eq!(shape.image().data(), [255, 128, 0, 128, 0, 0, 0, 0, 1, 2, 3, 255]);
 	assert_eq!(shape.hotspot(), Hotspot { x: 2, y: 0 });
 }

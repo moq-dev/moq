@@ -150,6 +150,9 @@ async fn start(config: &Config, capture: Capture, session: Option<SessionGuard>)
 		Kind::Screen => FrameChannel::repeating(framerate.interval()),
 		Kind::Camera => FrameChannel::new(),
 	};
+	if kind == Kind::Camera {
+		chan.preview(config);
+	}
 	let (follower, cursor) = match &capture.target {
 		Target::Node(_, carried) if config.cursor == Cursor::Separate => {
 			Some(cursor::Follower::new(chan.now(), carried.clone()))
