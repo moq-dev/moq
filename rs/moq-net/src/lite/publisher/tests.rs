@@ -2459,7 +2459,7 @@ async fn a_blocked_tier_refuses_a_request_naming_no_node() {
 	};
 	routing.recv(route).unwrap();
 	let newer = relay::Claim {
-		item: crate::route::node::Attr { epoch: 2, above: 0 },
+		item: crate::route::node::Attr::new(2),
 		cost: 0,
 		priority: i8::MAX,
 		draining: false,
@@ -2586,7 +2586,7 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 		};
 		stream.recv(route).unwrap();
 		let claim = relay::Claim {
-			item: crate::route::node::Attr { epoch: 0, above: 0 },
+			item: crate::route::node::Attr::new(0),
 			cost: 0,
 			priority: i8::MAX,
 			draining: false,

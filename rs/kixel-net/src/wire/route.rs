@@ -252,7 +252,7 @@ fn decode_claim(body: &mut Decoder<'_>) -> Result<Claim, DecodeError> {
 		return Err(DecodeError::Invalid("a chain of more than 31 relays"));
 	}
 	Ok(Claim {
-		item: Attr { epoch, above },
+		item: Attr::new(epoch).with_above(above),
 		cost,
 		priority,
 		draining: flags & DRAINING != 0,

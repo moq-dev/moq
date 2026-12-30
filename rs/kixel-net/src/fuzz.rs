@@ -433,7 +433,7 @@ fn cast(path: Path) -> Broadcast {
 
 fn attrs(cost: u64) -> Claim {
 	Claim {
-		item: Attr { epoch: 0, above: 0 },
+		item: Attr::new(0),
 		cost,
 		priority: 0,
 		draining: false,

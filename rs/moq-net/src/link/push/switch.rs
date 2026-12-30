@@ -274,7 +274,7 @@ impl Switch {
 			btree_map::Entry::Vacant(entry) => _ = entry.insert(queue.clone()),
 		}
 		let live = Change::Live(kixel_net::route::node::Claim {
-			item: Attr { epoch: 0, above: 0 },
+			item: Attr::new(0),
 			cost: 0,
 			priority: i8::MAX,
 			draining: false,

@@ -64,12 +64,26 @@ impl Filing {
 /// What a claim's publisher says of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(Hash))]
+#[non_exhaustive]
 pub struct Attr {
 	/// Publisher run epoch; higher epochs supersede lower ones.
 	pub epoch: u64,
 	/// How many segments the claim's own prefix lacks of the path it is announced at: 0
 	/// for a claim exactly there (see [`Item::lowered`]).
 	pub above: u64,
+}
+
+impl Attr {
+	/// A claim of the publisher run `epoch`, announced exactly where it is made.
+	pub fn new(epoch: u64) -> Self {
+		Self { epoch, above: 0 }
+	}
+
+	/// Announce it `above` segments beneath its own prefix.
+	pub fn with_above(mut self, above: u64) -> Self {
+		self.above = above;
+		self
+	}
 }
 
 impl Item for Attr {

@@ -40,7 +40,6 @@ Public API: adds the promoted items above; removes the listed features (breaking
 
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - deletes `moq-net/_archive` via public `FetchHandler` and settles `moq-net/_relay`
 - [Enable kixel-00-wip by default in moq-relay and run mixed-cluster acceptance](/quest/0.23/kixel-net/lite-08-and-defaults.md) - settles the wire the `_kixel` features gate
-- [Mark kixel_net::route::node::Attr non_exhaustive and settle link route::Node layout](/quest/0.23/kixel-net/attr-and-node-cleanup.md) - settles `kixel_net::route::node::Attr` and `kixel_net::link` `route::Node` API signatures before `_kixel` promotes to semver public API
 - [Remove metadata frame sizes and serve timing-only metadata from moq-transcode](/quest/0.23/kixel-net/timing-only-metadata.md) - settles timing-only `GroupMetadata` framing before `_kixel` promotes to semver public API
 
 ## Related

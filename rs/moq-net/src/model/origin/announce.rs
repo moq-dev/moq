@@ -968,11 +968,8 @@ impl OwnClaims {
 		// Only a route published here has crossed no node.
 		let learned = !route.hops.is_empty();
 		let claim = Claim {
-			item: Attr {
-				epoch: route.epoch,
-				// Filed at a grant prefix beneath the prefix it claims, it is shown no higher.
-				above: route.lane.above.into(),
-			},
+			// Filed at a grant prefix beneath the prefix it claims, it is shown no higher.
+			item: Attr::new(route.epoch).with_above(route.lane.above.into()),
 			cost: route.cost.value(),
 			// A publisher's own claim carries the highest priority; a learned one the lowest
 			// of a link on its way here, which the ranked cursor delivers.

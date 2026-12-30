@@ -1827,7 +1827,7 @@ fn a_claim_told_before_the_origin_holds_it_is_judged_once_it_does() {
 	let reader = origin.consume().scope_exact("", &[path("room/a/b")]).unwrap();
 	let (mut answer, mut writer, mut peer) = running(reader);
 	let claim = crate::route::node::Claim {
-		item: crate::route::node::Attr { epoch: 0, above: 1 },
+		item: crate::route::node::Attr::new(0).with_above(1),
 		cost: 0,
 		priority: 0,
 		draining: false,

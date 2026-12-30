@@ -264,7 +264,7 @@ fn decode_claim(r: &mut Decoder<'_>, epoch: u64) -> Result<Claim, DecodeError> {
 		chain.push(crate::NodeId::new(r.varint()?).ok_or(DecodeError::InvalidValue)?);
 	}
 	Ok(Claim {
-		item: Attr { epoch, above },
+		item: Attr::new(epoch).with_above(above),
 		cost,
 		priority,
 		draining: flags & DRAINING != 0,

@@ -105,7 +105,7 @@ fn check(sim: &RelaySim, relays: usize, nodes: usize) {
 /// prefix nor a previous epoch can fill in, even for a request naming its relay.
 #[test]
 fn a_lost_winner_blocks_fallback_until_offline() {
-	for winner in [Attr { epoch: 1, above: 0 }, Attr { epoch: 3, above: 1 }] {
+	for winner in [Attr::new(1), Attr::new(3).with_above(1)] {
 		let mut sim = RelaySim::new(4, relay::debounce(HOP));
 		sim.link(0, 1, 1, Tie::Peer);
 		for publisher in [2, 3] {
@@ -113,7 +113,7 @@ fn a_lost_winner_blocks_fallback_until_offline() {
 			sim.publish(publisher, 1);
 			sim.link(publisher, publisher - 2, 1, Tie::Peer);
 		}
-		sim.announce(2, "pid", Some(Attr { epoch: 2, above: 0 }));
+		sim.announce(2, "pid", Some(Attr::new(2)));
 		sim.announce(3, "pid/show", Some(winner));
 		quiesce(&mut sim);
 		let request = (p("pid/show/hd"), 1);
@@ -182,7 +182,7 @@ fn replay(seed: u64) {
 		quiesce(sim);
 		check(sim, relays, nodes);
 	};
-	let exact = |epoch| Some(Attr { epoch, above: 0 });
+	let exact = |epoch| Some(Attr::new(epoch));
 	sim.announce(broad, "pid", exact(9));
 	sim.announce(left, "pid/show", exact(1));
 	sim.announce(right, "pid/show", exact(1));
@@ -191,7 +191,7 @@ fn replay(seed: u64) {
 
 	// A copy of pid/show clamped to hd competes only under hd. An exact claim
 	// there wins even over a newer run of the broader prefix.
-	sim.announce(clamped, "pid/show/hd", Some(Attr { epoch: 2, above: 1 }));
+	sim.announce(clamped, "pid/show/hd", Some(Attr::new(2).with_above(1)));
 	settle(&mut sim, &mut schedule);
 	sim.announce(left, "pid/show/hd", exact(1));
 	sim.announce(right, "pid/show", exact(3));

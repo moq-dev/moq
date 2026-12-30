@@ -4,7 +4,7 @@
 
 `rs/moq-relay` flips its `[kixel]` config default to enabled (cluster peer dials offering `kixel-00-wip` first with `moq-lite-07` fallback; edge listeners accepting `kixel-00-wip`, `moq-lite-08-wip`, `moq-lite-07`, and `moq-transport` on the same port), `rs/moq-net` bridges `moq-lite-08-wip` edge sessions into `kixel_net::route::Node` while retaining the `moq-lite-07` routing bridge permanently, `#13406`'s `KNOWN` and `Tables::ringed` carve-outs are deleted under default config, and mixed `0.22 <-> 0.23` cluster acceptance passes across Rust and JS.
 
-Non-goals: removing frame sizes from metadata APIs and serving timing-only metadata from `moq-transcode` (split into [timing-only-metadata.md](/quest/0.23/kixel-net/timing-only-metadata.md)), marking `kixel_net::route::node::Attr` `#[non_exhaustive]` / consolidating `kixel_net::link` `route::Node`s (split into [attr-and-node-cleanup.md](/quest/0.23/kixel-net/attr-and-node-cleanup.md)), or deleting first-party `moq-cluster` ([drop-moq-cluster.md](/quest/0.23/kixel-net/drop-moq-cluster.md)).
+Non-goals: removing frame sizes from metadata APIs and serving timing-only metadata from `moq-transcode` (split into [timing-only-metadata.md](/quest/0.23/kixel-net/timing-only-metadata.md)), or deleting first-party `moq-cluster` ([drop-moq-cluster.md](/quest/0.23/kixel-net/drop-moq-cluster.md)).
 
 ## Plan
 
@@ -20,7 +20,7 @@ Decided 2026-12-21 (maintainer, `/quest-plan` for [#12656](https://github.com/mo
 Decided 2026-12-28 (maintainer, `moq-net` Rattle redesign):
 - ✅ The `drafts/draft-lcurley-moq-lite.md` / `drafts/draft-lcurley-kixel.md` `moq-lite-08-wip` wire specification (including routing-stripped edge `Announce`, 1-RTT `AUTH_GRANT`, timing-only `Mode::Timing`, unified streaming `SUBSCRIBE` without `FETCH` per the 2026-12-29 unification, and `(key, prev)`) plus the `rs/moq-net` and `js/net` protocol cutovers now land first in [moq-net-redesign](/quest/0.23/moq-net-redesign/README.md).
 
-Split 2026-12-28 (`/quest-plan` parallelism audit): split the JS-Kixel-independent metadata frame-size removal + `moq-transcode` timing-only metadata work into [timing-only-metadata.md](/quest/0.23/kixel-net/timing-only-metadata.md) (closing `#13046`) and `rs/kixel-net` `Attr`/`Node` cleanup into [attr-and-node-cleanup.md](/quest/0.23/kixel-net/attr-and-node-cleanup.md), keeping this quest focused on the `[kixel]` default flip, `#13406`, and mixed-cluster acceptance.
+Split 2026-12-28 (`/quest-plan` parallelism audit): split the JS-Kixel-independent metadata frame-size removal + `moq-transcode` timing-only metadata work into [timing-only-metadata.md](/quest/0.23/kixel-net/timing-only-metadata.md) (closing `#13046`), keeping this quest focused on the `[kixel]` default flip, `#13406`, and mixed-cluster acceptance.
 
 Steps:
 - Verify `drafts/draft-lcurley-moq-lite.md`, `rs/moq-net`, and `js/net` already carry the redesigned `moq-lite-08-wip` (routing stripped, 1-RTT `AUTH_GRANT`, timing-only `Mode::Timing`) and permanent `moq-lite-07` routing bridge from [moq-net-redesign](/quest/0.23/moq-net-redesign/README.md), and finish any remaining `startup_rtts.rs` 1-RTT discovery or `AUTH_OK` -> `AUTH_GRANT` quest/doc cleanup.
@@ -44,4 +44,3 @@ Public API: `moq-relay` `[kixel]` default flipped to enabled (`kixel-00-wip` fir
 ## Related
 
 - [Remove metadata frame sizes and serve timing-only metadata from moq-transcode](/quest/0.23/kixel-net/timing-only-metadata.md) - sibling `0.23` metadata and time-based standby quest split out to run in parallel with JS Kixel
-- [Mark kixel_net::route::node::Attr non_exhaustive and settle link route::Node layout](/quest/0.23/kixel-net/attr-and-node-cleanup.md) - sibling `0.23` `kixel-net` breaking cleanup split out to run ahead of Wave 4

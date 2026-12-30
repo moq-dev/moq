@@ -318,7 +318,7 @@ fn route_leaf() -> crate::route::relay::Port {
 /// A claim at `epoch`, `cost` from its publisher.
 fn route_claim(epoch: u64, cost: u64) -> crate::route::node::Claim {
 	crate::route::relay::Claim {
-		item: crate::route::node::Attr { epoch, above: 0 },
+		item: crate::route::node::Attr::new(epoch),
 		cost,
 		priority: i8::MAX,
 		draining: false,

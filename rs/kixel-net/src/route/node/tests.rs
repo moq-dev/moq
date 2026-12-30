@@ -59,7 +59,7 @@ fn live(epoch: u64) -> Change {
 
 fn claim(edit: impl FnOnce(&mut Claim)) -> Change {
 	let mut claim = Claim {
-		item: Attr { epoch: 0, above: 0 },
+		item: Attr::new(0),
 		cost: 0,
 		priority: i8::MAX,
 		draining: false,
@@ -250,7 +250,7 @@ fn a_local_view_is_told_only_what_entered_here() {
 /// then newest serves it: the other is unserved once the first serves.
 #[test]
 fn only_the_closest_newest_copy_is_served() {
-	let attr = |epoch, above| claim(|claim| claim.item = Attr { epoch, above });
+	let attr = |epoch, above| claim(|claim| claim.item = Attr::new(epoch).with_above(above));
 	for (worse, better) in [(attr(1, 0), attr(2, 0)), (attr(0, 1), attr(0, 0))] {
 		let (node, _clock) = node();
 		let room = cast("room");

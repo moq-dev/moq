@@ -23,7 +23,7 @@ pub enum Announced {
 /// A lite-07 claim whose chain names the relays `chain`.
 fn announce_claim(chain: &[u64]) -> crate::route::node::Claim {
 	crate::route::relay::Claim {
-		item: crate::route::node::Attr { epoch: 0, above: 0 },
+		item: crate::route::node::Attr::new(0),
 		cost: 0,
 		priority: i8::MAX,
 		draining: false,

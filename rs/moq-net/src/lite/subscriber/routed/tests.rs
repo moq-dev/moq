@@ -60,7 +60,7 @@ fn draining(node: NodeName) -> Wire {
 
 fn claim(above: u64) -> Claim<Attr> {
 	Claim {
-		item: Attr { epoch: 0, above },
+		item: Attr::new(0).with_above(above),
 		cost: 0,
 		priority: i8::MAX,
 		draining: false,
@@ -1742,10 +1742,7 @@ async fn overlapping_claims_are_held_as_a_fresh_look_would() {
 					}
 					// Of a cost of its own, so the node shows which of two claims tying otherwise it holds.
 					let claim = Claim {
-						item: Attr {
-							epoch: next(2) as u64,
-							above: next(path.parts().count() + 1) as u64,
-						},
+						item: Attr::new(next(2) as u64).with_above(next(path.parts().count() + 1) as u64),
 						cost: next(4) as u64,
 						..claim(0)
 					};

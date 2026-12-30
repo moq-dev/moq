@@ -8936,7 +8936,7 @@ fn announce_ok(version: Version, active: u64) -> impl Fn(&mut crate::coding::Enc
 /// A lite-07 claim `above` segments broader than the path it is shown at.
 fn claim(above: u64) -> crate::route::node::Claim {
 	crate::route::relay::Claim {
-		item: crate::route::node::Attr { epoch: 0, above },
+		item: crate::route::node::Attr::new(0).with_above(above),
 		cost: 0,
 		priority: i8::MAX,
 		draining: false,

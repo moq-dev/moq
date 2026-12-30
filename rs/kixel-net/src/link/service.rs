@@ -103,7 +103,8 @@ impl Service {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Attach {
-	/// The service's router, which every link running it shares.
+	/// The service's router, which every link running it shares, and no other service: it tells
+	/// claims apart by path and Identity alone.
 	///
 	/// The link feeds it but never fires its timers: whoever owns it does
 	/// ([`Node::poll_deadline`], [`Node::timeout`]).

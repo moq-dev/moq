@@ -102,7 +102,7 @@ fn claim(at: &str) -> Route {
 
 fn attrs() -> Claim {
 	Claim {
-		item: Attr { epoch: 0, above: 0 },
+		item: Attr::new(0),
 		cost: 0,
 		priority: 0,
 		draining: false,

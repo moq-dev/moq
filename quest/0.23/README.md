@@ -19,7 +19,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `routes-start-hidden` (compile-time visible), `group-finish-end`,
   `track-finish-unification`, `timestamp-explicit-epochs`, `kixel-net/*`
   (`js-moq-over-kixel`, `js-kixel-push`,
-  `attr-and-node-cleanup`, `timing-only-metadata`, `lite-08-and-defaults`,
+  `timing-only-metadata`, `lite-08-and-defaults`,
   `drop-moq-cluster`), `moq-publish`, `moq-publish-ietf`, `feedback-publish`,
   `remove-wire-min-age`, `auth-signing-verifying-keys`,
   `tokio-connection-monitor-live`, `moq-tokio-log-init-handle`,

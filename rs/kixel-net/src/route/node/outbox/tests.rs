@@ -51,7 +51,7 @@ fn cast(path: &str) -> Broadcast {
 
 fn live(epoch: u64, unavailable: bool) -> Change {
 	Change::Live(Claim {
-		item: Attr { epoch, above: 0 },
+		item: Attr::new(epoch),
 		cost: 0,
 		priority: 0,
 		draining: false,

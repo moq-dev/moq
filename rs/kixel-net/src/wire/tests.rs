@@ -49,7 +49,7 @@ fn path(path: &str) -> Path {
 
 fn claim() -> Claim {
 	Claim {
-		item: Attr { epoch: 5, above: 1 },
+		item: Attr::new(5).with_above(1),
 		cost: 7,
 		priority: -1,
 		draining: true,

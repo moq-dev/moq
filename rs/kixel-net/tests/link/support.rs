@@ -215,7 +215,7 @@ pub fn cast(at: &str) -> Broadcast {
 /// Claim `at` on `node`.
 pub fn claim(node: &Node, at: &str) {
 	let claim = Claim {
-		item: Attr { epoch: 0, above: 0 },
+		item: Attr::new(0),
 		cost: 0,
 		priority: i8::MAX,
 		draining: false,

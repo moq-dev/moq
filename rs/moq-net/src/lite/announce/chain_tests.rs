@@ -13,7 +13,7 @@ fn a_claim_chain_refuses_a_zero_relay() {
 fn a_claim_chain_at_the_hop_limit_is_refused() {
 	let form = Version::Lite07.into();
 	let claim = |relays: u64| Claim {
-		item: route::node::Attr { epoch: 0, above: 0 },
+		item: route::node::Attr::new(0),
 		cost: 0,
 		priority: i8::MAX,
 		draining: false,
@@ -50,7 +50,7 @@ fn a_claim_cost_saturates_at_the_ceiling() {
 		(u64::MAX, route::MAX_COST),
 	] {
 		let claim = Claim {
-			item: route::node::Attr { epoch: 0, above: 0 },
+			item: route::node::Attr::new(0),
 			cost: sent,
 			priority: i8::MAX,
 			draining: false,

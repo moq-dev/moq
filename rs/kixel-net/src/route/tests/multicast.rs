@@ -436,7 +436,7 @@ impl RelaySim {
 	}
 
 	pub fn claim(&mut self, node: Node, claim: &str, live: bool) {
-		self.announce(node, claim, live.then_some(Attr { epoch: 0, above: 0 }));
+		self.announce(node, claim, live.then_some(Attr::new(0)));
 	}
 
 	/// Start or update a claim, or end it with `None`. Reopening a session replays its latest attributes.
