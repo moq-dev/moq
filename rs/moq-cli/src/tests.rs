@@ -522,14 +522,14 @@ async fn a_stream_bind_failure_starts_no_dial() {
 async fn a_tcp_listener_starts_once_it_has_auth() {
 	let mut tasks = JoinSet::new();
 	let (moq, cluster, net) = moq_side(&["--listen-tcp-bind", "127.0.0.1:0"]);
-	let Err(err) = spawn_server(&mut tasks, &moq, &cluster, &net, PUBLISHES, None).await else {
+	let Err(err) = spawn_server(&mut tasks, &moq, &cluster, &net, PUBLISHES, None, Accepted::default()).await else {
 		panic!("a listener without auth must not start");
 	};
 	assert!(err.to_string().contains("nobody can authenticate"), "{err:#}");
 	assert!(tasks.is_empty(), "nothing should be spawned without auth");
 
 	let (moq, cluster, net) = moq_side(&["--listen-tcp-bind", "127.0.0.1:0", "--auth-public", ""]);
-	if let Err(err) = spawn_server(&mut tasks, &moq, &cluster, &net, PUBLISHES, None).await {
+	if let Err(err) = spawn_server(&mut tasks, &moq, &cluster, &net, PUBLISHES, None, Accepted::default()).await {
 		panic!("start TCP-only server: {err:#}");
 	}
 	// The paused clock moves only once every task parks, so the server has settled into

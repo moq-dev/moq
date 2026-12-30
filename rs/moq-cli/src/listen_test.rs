@@ -29,9 +29,10 @@ struct Listening {
 	consumer: moq_net::origin::Consumer,
 	/// What the client publishes.
 	publisher: moq_net::origin::Producer,
+	accepted: Accepted,
 	_shutdown: Shutdown,
 	_broadcast: moq_net::origin::Route,
-	_track: moq_net::track::Producer,
+	track: moq_net::track::Producer,
 }
 
 impl Listening {
@@ -75,6 +76,7 @@ impl Listening {
 		let (auth, admissions) = moq_relay::auth::Auth::embedded("test-cli");
 		let (trigger, observer) = moq_relay::shutdown::Observer::new(TIMEOUT);
 		let served = cluster.origin.clone();
+		let accepted = Accepted::default();
 		let serving = Serving {
 			cluster,
 			auth,
@@ -83,6 +85,7 @@ impl Listening {
 			lan: false,
 			public_quic: false,
 			inbound: None,
+			accepted: accepted.clone(),
 		};
 		let mut tasks = JoinSet::new();
 		spawn_serve(&mut tasks, listener, serving);
@@ -108,9 +111,10 @@ impl Listening {
 			connection,
 			consumer,
 			publisher,
+			accepted,
 			_shutdown: Shutdown { trigger, observer },
 			_broadcast: broadcast,
-			_track: track,
+			track,
 		}
 	}
 }
@@ -189,6 +193,51 @@ async fn a_late_admission_within_the_deadline_or_without_one_serves() {
 		connection.close().await.unwrap();
 		listening.tasks.shutdown().await;
 	}
+}
+
+/// Once the stages end, a client still gets the tail its session had queued, and the finish that
+/// tells it the track ended rather than the publisher dying.
+#[tokio::test]
+async fn a_client_gets_the_finished_tail_before_the_listener_leaves() {
+	kio::clock::host_time(); // real sockets
+	let mut listening = Listening::new("10s").await;
+	let (_connection, _lease) = listening.admit(grant((&[], &[""]))).await;
+	let read = |group: Option<moq_net::group::Consumer>| async {
+		let frame = group.expect("a group").read_frame().await.unwrap().expect("a frame");
+		frame.payload
+	};
+	let mut track = kio::clock::timeout(TIMEOUT, async {
+		let mut broadcast = listening.consumer.follow("probe", None).unwrap();
+		let broadcast = broadcast.available().await.unwrap().unwrap();
+		let track = broadcast.track("status").unwrap().subscribe(None).await.unwrap();
+		track.ordered()
+	})
+	.await
+	.unwrap();
+	assert_eq!(&read(track.next_group().await.unwrap()).await[..], b"admitted");
+
+	// More than the socket and the client's window hold, so most of it is still queued.
+	let tail = bytes::Bytes::from(vec![7; 8 << 20]);
+	let timestamp = moq_net::Timestamp::from_millis(1).unwrap();
+	let group = listening
+		.track
+		.append_group(Frame::new(timestamp, tail.clone()))
+		.unwrap();
+	group.finish().unwrap();
+	let _finished = listening.track.finish().unwrap();
+
+	let leave = async {
+		listening.accepted.close().await;
+		listening.tasks.shutdown().await;
+	};
+	let received = async {
+		let payload = read(track.next_group().await.unwrap()).await;
+		assert!(payload == tail, "the tail arrived damaged");
+		assert!(track.next_group().await.unwrap().is_none(), "the track goes on");
+	};
+	kio::clock::timeout(TIMEOUT, async { tokio::join!(leave, received) })
+		.await
+		.expect("the listener never left");
 }
 
 fn prefixes(paths: &[&str]) -> moq_net::Prefixes {

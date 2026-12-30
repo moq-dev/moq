@@ -58,6 +58,7 @@ use anyhow::Context;
 use moq_relay::shutdown::Signals;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 #[cfg(all(feature = "jemalloc", unix))]
 #[global_allocator]
@@ -138,6 +139,7 @@ async fn spawn_server(
 	net: &Net,
 	directions: Directions,
 	inbound: Option<inbound::Inbound>,
+	accepted: Accepted,
 ) -> anyhow::Result<(moq_relay::cluster::Started, Option<Shutdown>)> {
 	if !moq.serves() {
 		let started = boxed(|| cluster.clone().start())
@@ -186,6 +188,7 @@ async fn spawn_server(
 		lan: moq.lan(),
 		public_quic: moq.server.bind.is_some(),
 		inbound,
+		accepted,
 	};
 	// Keep the MoQ address first in the log. Port zero asks each transport for
 	// a free port independently, since a free UDP port may be busy on TCP.
@@ -246,6 +249,24 @@ struct Serving {
 	public_quic: bool,
 	/// The sessions the local publishers follow, when they follow this listener's.
 	inbound: Option<inbound::Inbound>,
+	accepted: Accepted,
+}
+
+/// The clients' sessions a listener accepted, closed together once the stages end.
+#[derive(Clone, Default)]
+struct Accepted {
+	leaving: CancellationToken,
+	sessions: TaskTracker,
+}
+
+impl Accepted {
+	/// Close every session once it has delivered what it queued, such as the finished tracks,
+	/// which each close bounds. Clients still connecting are dropped, so none can hold this up.
+	async fn close(&self) {
+		self.leaving.cancel();
+		self.sessions.close();
+		self.sessions.wait().await;
+	}
 }
 
 /// Admit one ordinary client through its lease and serve it until it closes.
@@ -319,15 +340,26 @@ impl Serving {
 		if let Some(inbound) = inbound {
 			request = request.with_allocator(inbound.allocator());
 		}
+		let _accepted = self.accepted.sessions.token();
 		let serving = self.shutdown.serve();
-		let session = self
-			.shutdown
-			.until_deadline(request.ok())
-			.await
-			.ok_or_else(|| anyhow::anyhow!("the SETUP reply was still pending at the drain deadline"))??;
+		let session = tokio::select! {
+			biased;
+			// Nothing was served yet, so there is no tail to deliver.
+			() = self.accepted.leaving.cancelled() => return Ok(()),
+			session = self.shutdown.until_deadline(request.ok()) => session
+				.ok_or_else(|| anyhow::anyhow!("the SETUP reply was still pending at the drain deadline"))??,
+		};
 
 		let _joined = inbound.map(|inbound| inbound.join(session.clone()));
-		moq_relay::supervise(session, lease, serving, None).await
+		let leaving = session.clone();
+		tokio::select! {
+			biased;
+			closed = async {
+				self.accepted.leaving.cancelled().await;
+				leaving.close().await
+			} => closed.context("closed before delivering everything"),
+			ended = moq_relay::supervise(session, lease, serving, None) => ended,
+		}
 	}
 }
 
@@ -756,7 +788,9 @@ async fn spawn_moq(
 
 	// Only a listener that publishes has encoders to follow its viewers.
 	let mut inbound = (moq.serves() && directions.publish).then(inbound::Inbound::default);
-	let (started, shutdown) = boxed(|| spawn_server(tasks, moq, &cluster, net, directions, inbound.clone())).await?;
+	let accepted = Accepted::default();
+	let (started, shutdown) =
+		boxed(|| spawn_server(tasks, moq, &cluster, net, directions, inbound.clone(), accepted.clone())).await?;
 	// Even standalone: it is what reports a panic in a critical task.
 	tasks.spawn(boxed(|| started.run()));
 
@@ -796,6 +830,7 @@ async fn spawn_moq(
 		origin,
 		client,
 		connection,
+		accepted,
 		shutdown,
 	})
 }
@@ -810,6 +845,8 @@ struct Attached {
 	client: Option<moq_tokio::Client>,
 	/// The relay connection, when `--connect` dialed one.
 	connection: Option<moq_tokio::Connecting>,
+	/// The listener's sessions, none without one.
+	accepted: Accepted,
 	shutdown: Option<Shutdown>,
 }
 
@@ -844,6 +881,7 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 		origin,
 		client,
 		connection,
+		accepted,
 		..
 	} = spawn_moq(&moq, &net, cluster.clone(), directions, &mut tasks).await?;
 	moq::notify_ready();
@@ -862,7 +900,7 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 		viewers: connection.as_ref().map(moq_tokio::Connecting::viewers),
 	};
 	let result = play::run(origin.consume(), name, args, echo, playing).await;
-	detach(connection, client, &cluster).await;
+	detach(connection, client, &accepted, &cluster).await;
 	result
 }
 
@@ -885,6 +923,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 	// anything bound a port or dialed out.
 	let mut client = None;
 	let mut connection = None;
+	let mut accepted = Accepted::default();
 	let mut transport_task = None;
 	let local = tokio::task::LocalSet::new();
 	let result = boxed(|| async {
@@ -894,10 +933,12 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 			origin,
 			client: dialer,
 			connection: attached,
+			accepted: sessions,
 			shutdown,
 		} = boxed(|| spawn_moq(&moq, &net, cluster.clone(), Directions::of(&stages), &mut tasks)).await?;
 		client = dialer;
 		connection = attached;
+		accepted = sessions;
 		finishing
 			.lifecycle
 			.set_monitor(connection.as_ref().map(moq_tokio::Connecting::monitor));
@@ -980,7 +1021,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 		let _ = task.await;
 	}
 	finishing.detach.cancel();
-	boxed(|| stop(detach(connection, client, &cluster), &mut tasks, local)).await;
+	boxed(|| stop(detach(connection, client, &accepted, &cluster), &mut tasks, local)).await;
 	result
 }
 
@@ -1183,20 +1224,23 @@ fn check_publish_grant(grant: &moq_net::auth::Grant, publishes: &[ExplicitPublis
 
 /// Close everything [`spawn_moq`] attached. The process exits next, so the relay
 /// and cluster peers only hear we left if the closes go out now. The connection
-/// first delivers what it queued, such as the finished tracks at stdin EOF, since
-/// the client's close discards it.
+/// and the accepted sessions first deliver what they queued, such as the finished
+/// tracks at stdin EOF, since the client's close and the listener's end discard it.
 async fn detach(
 	connection: Option<moq_tokio::Connecting>,
 	client: Option<moq_tokio::Client>,
+	accepted: &Accepted,
 	cluster: &moq_relay::cluster::Cluster,
 ) {
-	// Stops a first dial still running, for every clone, so the endpoint's close never cuts
-	// off a session it establishes.
-	if let Some(connecting) = connection
-		&& let Err(err) = connecting.close().await
-	{
-		tracing::warn!(%err, "closed before delivering everything");
-	}
+	tokio::join!(accepted.close(), async {
+		// Stops a first dial still running, for every clone, so the endpoint's close never cuts
+		// off a session it establishes.
+		if let Some(connecting) = connection
+			&& let Err(err) = connecting.close().await
+		{
+			tracing::warn!(%err, "closed before delivering everything");
+		}
+	});
 	if let Some(client) = client {
 		client.close().await;
 	}
