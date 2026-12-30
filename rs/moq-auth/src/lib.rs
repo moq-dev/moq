@@ -62,17 +62,19 @@ pub mod tier;
 #[cfg(feature = "client")]
 pub mod client;
 
-pub use access::*;
-pub use algorithm::*;
-pub use claims::*;
+// Enumerated rather than globbed, so the root surface is a deliberate list and a
+// new `pub` item in these modules doesn't silently join it.
+pub use access::Access;
+pub use algorithm::Algorithm;
+pub use claims::{Claims, Permissions, Scope};
 #[cfg(feature = "client")]
 pub use client::{Client, TraceContext};
-pub use error::*;
-pub use grant::*;
-pub use key::*;
-pub use key_id::*;
+pub use error::{Error, KeyError, Result};
+pub use grant::{Grant, Link, Publish};
+pub use key::{EllipticCurve, Jwk, KeyMaterial, KeyOperation, RsaPrivateKey, RsaPublicKey, SigningKey, VerifyingKey};
+pub use key_id::{KeyId, KeyIdError};
 pub use moq_net::{InvalidPrefix, Prefix, Prefixes};
-pub use rate::*;
-pub use request::*;
-pub use set::*;
-pub use token_id::*;
+pub use rate::{InvalidRate, Rate};
+pub use request::{Bytes, Event, Peer, Request, Role, Token, Transport};
+pub use set::VerifyingSet;
+pub use token_id::{TokenId, TokenIdError};

@@ -9,7 +9,11 @@ use std::thread;
 
 use moq_auth::{Grant, Prefixes, Request, Transport, lease};
 use moq_net::{Path, origin, transport::memory};
-use moq_relay::{Config, Relay, activity, auth::Lease, session::Registry};
+use moq_relay::{
+	Config, Relay,
+	auth::Lease,
+	session::{Registry, activity},
+};
 use swole::bench;
 
 const MATCHING: usize = 100;

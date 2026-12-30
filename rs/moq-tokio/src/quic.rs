@@ -941,7 +941,7 @@ impl Default for Resolved {
 ///
 /// Non-exhaustive because it gains a field for every knob [`Config`] gains, so build it
 /// from [`Config::resolve`] or [`Resolved::default`] rather than a struct literal.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Resolved {
 	/// Max concurrent streams (bidi and uni).

@@ -52,4 +52,3 @@ Public API: strictly additive in `0.23.x` (`moq-net` duplicate-`jwt`/NUL query h
 ## Related
 
 - [Redesign URL redaction and cross-language JWT renewal in 0.23](/quest/0.23.x/url-redaction-and-auth-renew.md) - shares zero-alloc URL redaction and honors `#14585` omission of `extract_jwt`
-- [Narrow public crate roots in moq-relay, moq-tokio, moq-net, and moq-auth](/quest/0.23/narrow-rust-crate-roots.md) - explicit curated crate root exports in `moq-tokio` and `moq-net`

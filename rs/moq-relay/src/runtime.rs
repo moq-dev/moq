@@ -140,7 +140,7 @@ impl<'de> Deserialize<'de> for Workers {
 impl Config {
 	/// The worker group this asks for, or `None` to keep QUIC on the shared
 	/// runtime.
-	pub fn workers(&self) -> Option<moq_tokio::worker::Config> {
+	pub(crate) fn workers(&self) -> Option<moq_tokio::worker::Config> {
 		let mut config = match self.workers {
 			Workers::Shared => return None,
 			Workers::Auto => moq_tokio::worker::Config::auto(),
@@ -151,7 +151,7 @@ impl Config {
 	}
 
 	/// Whether the workers should run on io_uring instead of tokio.
-	pub fn io_uring(&self) -> bool {
+	pub(crate) fn io_uring(&self) -> bool {
 		self.io_uring.unwrap_or_default()
 	}
 }

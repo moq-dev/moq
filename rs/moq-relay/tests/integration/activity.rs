@@ -5,7 +5,7 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use moq_auth::{Grant, Prefixes, Role, lease};
 use moq_net::{Path, origin, track};
-use moq_relay::{Config, Relay, activity, auth::Admissions};
+use moq_relay::{Config, Relay, auth::Admissions, session::activity};
 
 use crate::{client, timed};
 

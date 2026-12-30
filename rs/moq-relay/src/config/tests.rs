@@ -1144,6 +1144,8 @@ fn debug_redacts_secrets() {
 		"--cluster-connect=https://peer.example/?jwt=SECRET1",
 		"--cluster-api-url=https://user:SECRET2@api.example/peers?jwt=SECRET3",
 		"--auth-url=https://auth:SECRET4@auth.example/",
+		// A key pasted where its file belongs.
+		"--cluster-lan-secret=SECRET5",
 	])
 	.unwrap();
 	let debug = format!("{config:?}");

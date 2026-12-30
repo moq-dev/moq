@@ -51,7 +51,7 @@ impl TryFrom<File> for Config {
 
 impl Config {
 	/// Every released spelling this section was parsed from, each paired with what replaced it.
-	pub fn deprecated(&self) -> moq_tokio::cli::Deprecated {
+	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
 		let mut found = self.config.deprecated();
 		found.extend(self.routing.deprecated());
 		found

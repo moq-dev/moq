@@ -75,7 +75,7 @@ impl Socket {
 }
 
 /// How many QUIC workers to run, and whether to pin them.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Config {
 	/// How many workers to run, each with a thread and a socket of its own.

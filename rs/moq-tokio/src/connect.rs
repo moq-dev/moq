@@ -620,7 +620,7 @@ impl Config {
 ///
 /// Non-exhaustive because it gains a field for every knob [`Config`] gains, so build
 /// it from [`Config::resolve`] rather than a struct literal.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Resolved {
 	/// The requested local address, before accounting for an IPv4-only host.

@@ -323,11 +323,12 @@ pub struct LanConfig {
 }
 
 impl std::fmt::Debug for LanConfig {
-	/// Redact an inline key: [`crate::Config::load`] traces the whole resolved config.
+	/// Hide the secret's path, which an inline key may stand in for:
+	/// [`crate::Config::load`] traces the whole resolved config.
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("LanConfig")
 			.field("enabled", &self.enabled)
-			.field("secret", &self.secret.as_deref().map(moq_tokio::secret::Redacted))
+			.field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
 			.field("app", &self.app)
 			.field("priority", &self.priority)
 			.finish()

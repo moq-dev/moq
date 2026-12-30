@@ -564,7 +564,7 @@ impl Client {
 	}
 
 	/// Whether each endpoint binds on a simulated host rather than a UDP socket.
-	pub fn is_simulated(&self) -> bool {
+	pub(crate) fn is_simulated(&self) -> bool {
 		match &self.endpoints.lock().unwrap().bind.socket {
 			Socket::Udp(_) => false,
 			#[cfg(feature = "_test")]

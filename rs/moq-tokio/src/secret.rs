@@ -76,7 +76,7 @@ fn is_key(path: &Path) -> bool {
 /// A secret file's path for `Debug`, which prints a key given where its file belongs
 /// as `[redacted]`. `moq-relay` traces the whole resolved config, so a
 /// derived `Debug` over the path would write the key into the log.
-pub struct Redacted<'a>(pub &'a Path);
+pub(crate) struct Redacted<'a>(pub(crate) &'a Path);
 
 impl fmt::Debug for Redacted<'_> {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

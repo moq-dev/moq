@@ -89,16 +89,19 @@ fn configured_tier(label: Option<String>) -> Result<moq_net::stats::Tier, moq_ne
 	}
 }
 
+// Enumerated rather than globbed, so the root surface is a deliberate list and a
+// new `pub` item in these modules doesn't silently join it.
 pub use builder::Builder;
-pub use config::*;
-pub use connection::*;
+pub use config::{Config, Parsed, spec};
+pub use connection::{Connection, supervise};
 #[cfg(feature = "_test")]
 pub use incoming::Accepted;
-pub use relay::*;
-pub use session::activity;
+pub use relay::{Ready, Relay};
 pub use size::Size;
 #[cfg(feature = "_test")]
-pub use test_support::*;
+pub use test_support::{TestRelay, test_config, test_relay};
+#[cfg(all(feature = "_test", feature = "_kixel"))]
+pub use test_support::{accepted, links};
 
 /// The relay settings registry for composing a binary's CLI and TOML merge.
 pub fn settings() -> usage_rs::config::Registry {

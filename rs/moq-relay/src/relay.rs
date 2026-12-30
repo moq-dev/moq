@@ -695,8 +695,8 @@ impl Relay {
 
 	/// Observe established connections and routes without subscribing or sampling.
 	/// Take this before [`Self::run`]. Each clone has its own change cursor.
-	pub fn activity(&self) -> crate::activity::Handle {
-		crate::activity::Handle::new(&self.sessions, &self.cluster.shared.inspection)
+	pub fn activity(&self) -> crate::session::activity::Handle {
+		crate::session::activity::Handle::new(&self.sessions, &self.cluster.shared.inspection)
 	}
 
 	/// Report embedder-owned listeners at the relay's `/metrics` endpoint.
