@@ -2,9 +2,9 @@
 
 ## Goal
 
-Deliver a measured keep/drop verdict on collapsing `moq-relay`'s three public QUIC listener runtime modes (shared-runtime `moq_tokio::Listener` QUIC, thread-per-core Tokio `moq_tokio::worker::Workers`, and Linux `io_uring` `crate::uring::Workers`) into one uniform thread-per-core QUIC worker shell (`1..N` workers, evaluating retirement of `workers = "shared"` in favor of `workers = 1`) parameterized only by a thin socket-I/O backend over `kuic`'s unified sans-IO driver, while accounting honestly for the shared-runtime `Send` path still needed by stream (`tcp`/`unix`), WebSocket, and `cluster.listen` sessions.
+Deliver a measured keep/drop verdict on collapsing `moq-relay`'s three public QUIC listener runtime modes (shared-runtime `moq_tokio::Listener` QUIC, thread-per-core Tokio `moq_tokio::worker::Workers`, and Linux `io_uring` `crate::uring::Workers`) into one uniform thread-per-core QUIC worker shell (`1..N` workers, evaluating retirement of `workers = "shared"` in favor of `workers = 1`) parameterized only by a thin socket-I/O backend over `kuic`'s unified sans-IO driver, while accounting honestly for the shared-runtime `Send` path still needed by stream (`tcp`/`unix`), WebSocket, and `cluster.listen` sessions. On a clear **keep** verdict, land the non-breaking internal `SocketLoop` / unified worker-shell cutover directly in this PR.
 
-Non-goals: modifying or retiring HTTP `/announced`, `/fetch`, or Axum routes in `rs/moq-relay/src/web.rs` (kept separate); changing `moq-relay` or `moq-tokio` published public APIs or config schema in this spike (`version.json` `phase = "additive"`); changing wire protocols; landing before a measured verdict.
+Non-goals: modifying or retiring HTTP `/announced`, `/fetch`, or Axum routes in `rs/moq-relay/src/web.rs` (kept separate); breaking `moq-relay` or `moq-tokio` published public APIs or config schema in `0.23.x` (`version.json` `phase = "additive"`); changing wire protocols.
 
 ## Plan
 
@@ -12,6 +12,9 @@ Decided 2026-12-28 (maintainer, `/quest-plan` rewrite spike audit):
 
 - ✅ Plan as a time-boxed keep/drop evaluation spike in `0.23.x` gated on `quic-sansio-driver.md` (rejected: full cutover epic now; holding in `0.24`).
 - ✅ Focus strictly on collapsing the 3 QUIC/accept runtime modes onto `1..N` thread-per-core workers (explicitly evaluating retirement of `workers = "shared"` in favor of `workers = 1`), leaving `web.rs` HTTP routes separate (rejected: bundling `/announced` and `/fetch` retirement into this spike; keeping `workers = "shared"` off the table).
+
+Decided 2026-12-29 (maintainer, `/quest-plan` vision/agents audit):
+- ✅ On a clear keep verdict with zero public API/config break, land the unified internal worker-shell cutover directly in this PR (deleting the duplicated `uring.rs` / `tokio` accept-shell logic) and file a `0.24` breaking follow-up issue only for retiring `workers = "shared"` (rejected: forbidding prototype merges and forcing a throwaway verdict-only PR).
 
 ### Problem baseline (verified on `main`)
 
@@ -34,8 +37,10 @@ Even after [quic-sansio-driver.md](/quest/0.23.x/quic-sansio-driver.md) consolid
    - Verify whether unifying the public QUIC listener onto one `!Send` worker shell simplifies [unboxed-egress.md](/quest/0.24/relay-fast-path/unboxed-egress.md) for QUIC egress while keeping `Boxable` fallback on the retained `Send` stream/WebSocket path.
 3. **If the prerequisite spike is dropped:**
    - If [quic-sansio-driver.md](/quest/0.23.x/quic-sansio-driver.md) ends in a drop verdict (or lands without a unified sans-IO `kuic` endpoint and WebTransport core), do **not** implement a `SocketLoop` over a nonexistent core or rebuild the rejected driver design. Retire or replan this spike in that verdict PR.
-4. **Keep/drop verdict and closeout:**
-   - Record a clear **keep** or **drop** verdict (including explicit recommendation on retiring `workers = "shared"` in `0.24` across all audited cases above) in the PR body. Do not merge breaking config/API changes in this quest: land only the verdict (deleting this quest) and, on a **keep** verdict, file follow-up GitHub issue(s) for the `0.24` cutover and `workers = "shared"` retirement.
+4. **Keep/drop verdict and direct land:**
+   - Record a clear **keep** or **drop** verdict (including explicit recommendation on retiring `workers = "shared"` in `0.24` across all audited cases above) in the PR body.
+   - **On a keep verdict:** land the non-breaking internal unified `!Send` QUIC worker shell (`SocketLoop`) directly in this PR (deleting duplicated `uring.rs` / `worker/group.rs` handshake/accept plumbing while keeping `workers = "shared"` config compatibility in `0.23.x`), and file a `0.24` breaking follow-up issue only for retiring `workers = "shared"`.
+   - **On a drop verdict:** land only the measured verdict (deleting this quest) with no prototype code left behind.
 
 Public API: none (spike). Wire: none.
 

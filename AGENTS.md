@@ -7,32 +7,31 @@ Start with [doc/setup/repository.md](doc/setup/repository.md), check [VISION.md]
 # Required
 
 - A reused broadcast, track, group, or frame identity keeps its published content, immutable metadata, and final end identical. Unfinished streams append only under new group or frame keys. New content gets a new identity. A violating publisher harms only its broadcast. Spend no cycles detecting or healing it. Only guarantee it never panics, costs unbounded work, or affects other broadcasts.
-- A cache serves declared `max_age` hits and reuses held content. It never invents content, skips, or ends, and resolves `Time`, `Oldest`, or `Live` locally only at a proven boundary: a finished group's `GROUP_END` span, `SUBSCRIBE_DROP(Permanent)`, or upstream `SUBSCRIBE_OK`. Otherwise ask upstream and wait.
+- A cache serves declared `max_age` hits and reuses held content. It never invents content, skips, or ends, and resolves `Time`, `Oldest`, or `Live` locally only at a proven boundary (a `Prev` link, a finished group's `GROUP_END` span, `SUBSCRIBE_DROP(Permanent)`, or upstream `SUBSCRIBE_OK`). Otherwise ask upstream and wait.
 - Treat errors as opaque failures. Never branch on error variants for protocol or recovery control flow. Edge HTTP or FFI status mapping is fine.
 - Bound peer-controlled holding and looping by spent credit or a documented limit well above real use.
-- Learn broadcast-live and peer-status changes through MoQ tracks, announcements, or session-auth verdicts. Ask before polling or adding a timer loop; add what MoQ lacks.
+- Learn broadcast-live and peer-status changes through MoQ tracks, announcements, or session-auth verdicts, never polling or timer loops; add what MoQ lacks.
 - `moq-lite` and `moq-net` outrank `moq-transport` and other IETF drafts. Ignore requirements that add cost without clear benefit, and add no public API for IETF-only features.
 - Impair networks with bufferbloat, not random loss. Sweep both axes in fan-out benchmarks.
 
-# Public API
+# Verification & Pruning
 
-- In `version.json`'s `additive` phase, introduce API changes compatibly and deprecate superseded names where both can coexist. Remove them in `breaking`, where in-place replacements belong.
+- Prove nontrivial state machines, codecs, and bounds with code-level checks (Rattle MIR, `klaw`, Verus, Kani, Agda, deterministic `kio` sim, or metamorphic oracles) plus negative controls that fail without the invariant. Prefer turning recurring rules into mechanical lints (`sh/rs/scan.py`, `sh/rs/arch.py`, Biome) over adding prose.
+- Prefer bold rewrites and clean deletions over bolting shims onto weak foundations. Put new shared protocol, routing, auth, codec, or playout cores in single-source Rattle (`rattle/AGENTS.md`) instead of hand-mirroring Rust and TypeScript, and delete superseded code, tests, and shims in the cutover.
+
+# Public API & Releases
+
+- PRs target `main`; `release` is what ships (`RELEASE.md`). In `version.json`'s `additive` phase, keep published APIs compatible (`just api-diff --deny --changed=BASE`) and deprecate superseded names; in `breaking`, replace in place and delete deprecations and shims.
 - Nest related API, config, and output fields. Mirror names across Rust, JS, and bindings. Code outside `moq-net` may report protocol versions but never branch on them.
 - Prefer a module in an existing package. A path segment beginning with `.` hides it from announce discovery and grants that exclude hidden paths.
-
-# Development
-
-- PRs target `main`. In `additive`, `just api-diff --deny --changed=BASE` rejects published API breaks; `breaking` permits them. `release` is what ships (`RELEASE.md`).
 - Never break or drop published wire versions. Unpublished `-wip` versions may change, and the newest and previous relay releases must interoperate during rollouts. Mark temporary non-wire migration shims for deletion at the next bump.
+
+# Development & Cross-Package Sync
+
 - Prefer `kodecs-*` crates in `moq-dev/kodecs` for media protocols.
-- When writing or migrating Rattle crates (`rattle/`), file GitHub issues for improvements you want in the Rattle language, compiler, stdlib, or prover on `kixel-ai/rattle`, and for `snek`, translation (`mir2rs`, `mir2llvm`, `snek js`), FFI, or packaging improvements on `kixel-ai/snek` (include the `moq-dev/moq` crate/PR, concrete use-case, and any workaround).
-- `just check` and `just fix` cover the branch diff. Use the root flake's default dev shell, skipping nested `nix develop --command` when `$QUEST_DEV_SHELL` is this checkout's root and `flake.*`/`rust-toolchain.toml` are unchanged since the shell started; enter any other shell a command calls for.
-
-# Cross-Package Sync
-
-- `moq-ffi` powers every SDK except Rust and JS. Active wrappers are Python (`py/`), C++ (`cpp/`), and generated C (`c/`); Go (`go/`), Swift (`swift/`), and Kotlin (`kt/`) are bug-fix and compile-compat only. A binding feature updates every active wrapper.
-- In `/py`, `moq-ffi/` (`import moq_ffi`) is generated UniFFI re-exports and `moq-rs/` (`import moq`) is the ergonomic wrapper. Each layer above `moq-net` is a `moq.json` submodule with its own `__all__`, mirroring Rust. See `rs/moq-ffi/AGENTS.md` and `quest context uniffi`.
-- Rust/JS counterparts (`moq-net`/`js/net`, `hang`/`js/hang`, `moq-auth`/`js/auth`) and drafts change together. Wire, `moq-ffi`, or gateway changes run `just test interop --all` (`interop` alone is Rust-only).
+- `just check` and `just fix` cover the branch diff inside the root Nix dev shell (skip nested `nix develop --command` when `$QUEST_DEV_SHELL` is this checkout's root and `flake.*`/`rust-toolchain.toml` are unchanged; enter any other shell a command calls for).
+- `moq-ffi` powers non-Rust/JS SDKs (`rs/moq-ffi/AGENTS.md`). Active wrappers are Python (`py/`), C++ (`cpp/`), and generated C (`c/`); Go (`go/`), Swift (`swift/`), and Kotlin (`kt/`) are bug-fix and compile-compat only. A binding feature updates every active wrapper.
+- Shared protocol packages (`moq-net`/`js/net`, `hang`/`js/hang`, `moq-auth`/`js/auth`, `moq-json`/`js/json`) and `drafts/` stay in sync, via single-source Rattle where graduated or paired edits where still hand-written. Wire, `moq-ffi`, or gateway changes run `just test interop --all` (`interop` alone is Rust-only).
 
 # Upstreams & Downstreams
 

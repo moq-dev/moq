@@ -16,6 +16,8 @@ Decided 2026-11-07 (maintainer, `/quest-plan` API shape audit): ✅ this driver 
 
 Decided 2026-12-24 (maintainer, `/quest-plan` clean-room architecture): ✅ expand this quest to own the unified sans-IO QUIC endpoint driver + HTTP/3 WebTransport + QMux engine directly inside **`rs/kuic`** (feature-gated `webtransport` / `qmux` modules), superseding `quest/0.24/qmux-consolidation/handles.md` (deleted), and run it as a **spike** whose post-implementation evaluation decides keep vs. drop (rejected: creating a separate `rs/moq-transport` crate; keeping HTTP/3 WebTransport duplicated across `moq-tokio` and `moq-uring`; keeping `qmux-consolidation/handles.md` as a separate async handle refactor).
 
+Decided 2026-12-29 (maintainer, `/quest-plan` vision/agents audit): ✅ reaffirm direct landing on a clear keep verdict (land the unified `kuic` driver and delete the duplicated `moq-tokio`/`moq-uring` driver stacks in this PR rather than discarding the prototype).
+
 ### Spike scope & evaluation
 
 1. **Unified core in `rs/kuic`**:

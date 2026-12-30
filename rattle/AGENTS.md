@@ -1,0 +1,7 @@
+Single-source proven Rattle crates emitting Rust (`mir2rs`), WasmGC/JS (`snek js`), and future FFI (`snek ffi`). See `rattle/README.md` for the crate graph and proof inventory.
+
+- Keep crates small, single-owner (`&mut self` + events), `#![never_panics]`, and `#![total]`. Preserve acyclic layering: `kixel_*` never depends on `moq_*` (except `kixel_moq`, which carries MoQ over a mesh and knows nothing of its routes); core crates have zero wire-version or `moq-transport` knowledge.
+- Encode cleanup, wakeup, and permit obligations as non-droppable linear types (`Half`, `Ticket`, `Permit`, `Owed`) so forgotten paths fail to compile.
+- Document the proven-vs-tested trust boundary explicitly: Rattle proves 64-bit MIR (`core`/`alloc`) and crate `specs/`, while `mir2rs`, `snek js`, `rustc`, `klaw`, ASan/Miri, and wire interop are tested.
+- Keep `ported.txt` hashes synced while legacy Rust ports still exist. After edits, run `snek prove --write` and `snek upload` (`SNEK_R2_*` from `bws`) for affected packaged crates, and verify `snek prove --check`, `snek upload --check`, `just rattle`, and `just rattle-rust` (plus `just rattle-rust miri` when touching unsafe or harness cases).
+- File GitHub issues for language, compiler, stdlib, or prover improvements on `kixel-ai/rattle`, and for `snek`, translation (`mir2rs`, `mir2llvm`, `snek js`), FFI, or packaging improvements on `kixel-ai/snek` (include the `moq-dev/moq` crate/PR, concrete use-case, and any workaround).

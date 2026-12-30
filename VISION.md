@@ -10,14 +10,15 @@ Calls, broadcasts, telemetry, AI turns, and state are one problem: named streams
 - **HLS & DASH**: Sub-second to buffered playback, DVR, and VOD (`moq-archive`) without playlist polling or segment walls; every viewer sets its latency.
 - **RTMP, SRT & RTSP**: Contribution is distribution flipped. Pull ingest means idle cameras, transcoders, and AI tracks cost zero until watched.
 - **HTTP & WebSockets (live)**: Live subscriptions, `ANNOUNCE`/`SYNCED` discovery, JSON tracks, and routed streams/datagrams replace `GET` polling, long-polling, SSE, and WebSockets.
-- **Gateways are bridges**: `moq-{webrtc,hls,rtmp,srt,rtsp}` migrate one hop at a time, then delete legacy stacks.
+- **Gateways are temporary bridges**: `moq-{webrtc,hls,rtmp,srt,rtsp}` migrate one hop at a time, then delete legacy stacks; never let legacy protocol sprawl outgrow MoQ.
 
 ## Bold Bets
 
-- **Own packets to pixels**: Real-time QUIC (`kuic`, `kongest` KBR, RFC 10069 multipath, unified QUIC/WebTransport/QMux), verified crypto (`rind`), pure-Rust codecs (`kodecs`), zero-copy GPU, and tiny WASM audio, with no C/FFmpeg tax.
-- **`moq-lite` + `kixel-net` over IETF committees**: Lead with `moq-lite` (timestamps, identities, multi-CDN failover); keep `moq-transport` for interop. Beneath it, `kixel-net` (`kixel-00`) unifies 1:N pull, warm pulls, N:1 push (`LISTEN`/`PUBLISH`), and 1:1 streams/datagrams on a pluggable mesh.
-- **Hardware-floor relays (10x-100x faster)**: Push `moq-relay` to ~2k-3.5k instr/frame via lock-free SPMC fan-out, unboxed zero-copy egress, `io_uring`, and AF_XDP.
-- **Proven, single-source stack**: Verify invariants (`klaw`, Verus, Kani, `kio` sim) so agents move fast safely. Graduate protocol, auth, and bindings first, and eventually the entire stack, into proven Rattle emitting Rust, TS, and FFI instead of hand-maintained ports and wrappers.
+- **Own packets to pixels (zero C/FFmpeg tax)**: Real-time QUIC (`kuic`, `kongest` KBR, RFC 10069 multipath, unified QUIC/WebTransport/QMux), verified crypto (`rind`), pure-Rust/proven codecs (`kodecs`), zero-copy GPU capture/encode/render, and tiny pure-Rust WASM audio, deleting `@moq/libav`, FFmpeg, and C toolchains.
+- **`moq-lite` + `kixel-net` over IETF committees**: Lead with `moq-lite` (unified streaming subscriptions, timestamp keys + `Prev` predecessor proofs, identities, single-writer failover); isolate `moq-transport` as a thin edge adapter. Beneath it, `kixel-net` (`kixel-00`) unifies 1:N pull, warm pulls, N:1 push (`LISTEN`/`PUBLISH`), and 1:1 streams/datagrams on a pluggable mesh.
+- **Hardware-floor relays & playback (10x-100x faster)**: Push `moq-relay` to ~2k-3.5k instr/frame via one thread-per-core worker shell, lock-free SPMC fan-out, unboxed zero-copy egress, `io_uring`, and AF_XDP; push browser and native playback to hardware-floor glass-to-glass latency.
+- **One proven Rattle stack, zero hand-maintained mirrors**: Write protocol, routing, auth, codec, playout, and state-machine cores once in `#![never_panics]` `#![total]` Rattle emitting Rust, WasmGC/JS, and FFI (`snek ffi`), deleting hand-maintained multi-language ports and wrappers.
+- **Prove everything, shrink blast radius, ship at max velocity**: Formal proofs (Rattle MIR, `klaw`, Verus, Kani, Agda), deterministic `kio` simulation, metamorphic oracles, fuzzers, and diff-scoped merge gates replace slow ceremony and prose rules; staged rollouts and instant rollback make mistakes cheap so autonomous agents ship and rewrite fearlessly.
 - **Win unfair-advantage workloads**: Beat WebRTC and LL-HLS on voice/multimodal AI, interactive worlds, robotics, viewer-side composition, and broadcast TV, proven by open bufferbloat benchmarks.
 
 ## Anti-Goals
@@ -30,4 +31,4 @@ Calls, broadcasts, telemetry, AI turns, and state are one problem: named streams
 - **No mutable sync or wildcards**: Immutable by identity only: no CRDTs, cache invalidation, or wildcard grants.
 - **No N:M push flooding**: Push is N:1 anycast; fan-out pairs N:1 push with 1:N pull.
 - **No DRM or legacy-TV baggage**: Keep DRM on an existing HLS stack; legacy players use `moq export hls`.
-- **No C/FFmpeg bloat or dead weight**: Skip heavy C toolchains and Electron; delete features, wrappers, and tests that don't earn their keep.
+- **No C/FFmpeg bloat, hand-maintained mirrors, or dead weight**: Skip heavy C toolchains and Electron; delete legacy engines, frozen wrappers, temporary shims, and tests that don't earn their keep rather than bolting onto weak foundations.

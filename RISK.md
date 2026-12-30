@@ -18,8 +18,8 @@ relies on: an API break or a wire change, as
 [Releases](RELEASE.md#releases) defines them. That covers the public Rust,
 JS, and bindings API, a frozen wire version, the hang catalog JSON, a
 stored or exported container format, and CLI flags, config keys, and
-environment variables. A change to an unpublished `-wip` wire version
-counts, since the next cut publishes it. Also high:
+environment variables. An unpublished `-wip` wire version changes freely on
+`main` (Medium); the release cut that freezes and publishes it is High. Also high:
 
 - A change to what a token grants or how a relay checks it (`rs/moq-auth`,
   `js/auth`, and the relay's use of them).
@@ -30,8 +30,9 @@ counts, since the next cut publishes it. Also high:
   artifact, such as `packaging/` and the `package` and `publish` scripts
   under `sh/`.
 
-Medium is a change to shipped code that keeps its API and wire format,
-such as a fix or an additive API, which the next cut publishes as a patch.
+Medium is a change to shipped code that keeps its API and frozen wire format,
+such as a fix, an additive API, or an edit to an unpublished `-wip` wire
+version on `main`.
 Also a change to what the merge gate selects (`sh/dispatch.sh`,
 `sh/dispatch.d/`, `sh/quest.sh`), since a selection that misses a package lets a break
 reach `main`, and a change to agent instructions that keeps what agents may

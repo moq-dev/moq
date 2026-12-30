@@ -2,9 +2,9 @@
 
 ## Goal
 
-Deliver a measured Rust-only keep/drop verdict on graduating `kixel-ai/snek`'s existing proven 4-crate `rattle/moq_json{,_doc,_patch,_window}` (plus `json/` wrapper and `parity/json` vectors) into `rs/moq-json`, specifically benchmarking flat-block delta copy cost against post-`#14186` `rs/moq-json`'s incremental `O(|delta|)` sizing and auditing post-pin semantic and error-path gaps before committing to a cutover or closing `#14982` No-Go.
+Deliver a measured Rust-only keep/drop verdict on graduating `kixel-ai/snek`'s existing proven 4-crate `rattle/moq_json{,_doc,_patch,_window}` (plus `json/` wrapper and `parity/json` vectors) into `rs/moq-json`, specifically benchmarking flat-block delta copy cost against post-`#14186` `rs/moq-json`'s incremental `O(|delta|)` sizing and auditing post-pin semantic and error-path gaps before committing to a cutover or closing `#14982` No-Go. On a clear **keep** verdict, cut `rs/moq-json` internals over directly without breaking public APIs.
 
-Non-goals: cutting shipped `rs/moq-json` or `js/json` over in this spike; evaluating `js/json` via `mir2llvm -> wasm32` (decoupled as a deferred follow-up; `snek js` replaced the earlier WasmGC path); tackling `hang` catalog or container wire framing here; changing published Rust or JS public APIs or JSON-track wire formats (`version.json` `phase = "additive"`).
+Non-goals: cutting shipped `js/json` over; evaluating `js/json` via `mir2llvm -> wasm32` (decoupled as a deferred follow-up; `snek js` replaced the earlier WasmGC path); tackling `hang` catalog or container wire framing here; changing published Rust or JS public APIs or JSON-track wire formats (`version.json` `phase = "additive"`).
 
 ## Plan
 
@@ -15,6 +15,10 @@ Decided 2026-12-28 (maintainer, `/quest-plan` rewrite spike audit):
 Updated 2026-12-29 (maintainer, `/quest-import` of [#14982](https://github.com/moq-dev/moq/issues/14982)):
 
 - ✅ Fold `#14982` into this `[M]` spike evaluating `kixel-ai/snek`'s existing 4 proven crates (`rattle/moq_json{,_doc,_patch,_window}`, `json/`, `parity/json`) instead of writing a clean-room prototype from scratch, scoped to a Rust-only keep/drop verdict decoupled from `js/json` (rejected: closing `#14982` No-Go immediately without side-by-side post-`#14186` measurements; skipping the spike for a direct `[L]` cutover epic).
+
+Decided 2026-12-29 (maintainer, `/quest-plan` vision/agents audit):
+
+- ✅ When the evaluation meets its proof, parity, and throughput bar with zero public API break, land the internal cutover and delete the superseded hand-written code directly in this PR rather than discarding working code and filing a duplicate cutover issue (rejected: forbidding prototype merges and forcing a throwaway verdict-only PR).
 
 ### Verified baseline and two catches driving the evaluation
 
@@ -43,12 +47,12 @@ Updated 2026-12-29 (maintainer, `/quest-import` of [#14982](https://github.com/m
    - Quantify the concrete work and proof surface required to close all post-`b4a2b70402` drift (`#14751`, `#14763`, `#13868`, `#13733`, `#13691`, `#13683`, `serde_path_to_error`, and `max_size` vs `max_block`) without introducing any new distinct-keys-per-object limit that silently narrows accepted inputs.
    - Inventory unique `parity/json` regression vectors worth migrating into `rs/moq-json`, estimate net Rust LOC deleted, and state the proven-vs-tested trust boundary (64-bit MIR proven; `mir2rs`, `rustc`, and serde/host adapters tested).
 3. **Keep/drop verdict and closeout ownership rule:**
-   - Do **not** merge prototype edits into shipped `rs/moq-json`.
    - Record a clear Rust-only **keep** or **drop (No-Go)** verdict with measured benchmark tables in the PR body.
-   - On a **drop (No-Go)** verdict: delete this quest and close `#14982` No-Go so `kixel-ai/snek` can retire `rattle/moq_json*`, `generated/moq_json`, `json/`, and `parity/json` (`quest/m14/retire-wave1/retire-moq-json.md`).
-   - On a **keep** verdict: delete this quest, create split `[M]` snapshot and `[M]` window cutover quests, move `## Closes` for `#14982` onto the cutover quest (do **not** close `#14982` from the spike PR), and file a separate follow-up issue for `js/json` (`mir2llvm -> wasm32`).
+   - On a **drop (No-Go)** verdict: land no prototype code, delete this quest, and close `#14982` No-Go so `kixel-ai/snek` can retire `rattle/moq_json*`, `generated/moq_json`, `json/`, and `parity/json` (`quest/m14/retire-wave1/retire-moq-json.md`).
+   - On a **keep** verdict: land the `rs/moq-json` cutover directly in this PR, keeping public APIs and wire formats unchanged and deleting the superseded hand-written modules, then delete this quest and close `#14982`. If the snapshot and window cutovers do not both fit in one reviewable PR, land what fits, create `[M]` quests for the rest, and move `## Closes` for `#14982` onto the last one instead of closing it here.
+   - On a **keep** verdict, also file a separate follow-up issue for `js/json` (`mir2llvm -> wasm32`).
 
-Public API: none (spike). Wire: none.
+Public API: none. Wire: none.
 
 ## Closes
 

@@ -2,9 +2,9 @@
 
 ## Goal
 
-Deliver a measured keep/drop verdict on collapsing `rs/moq-hls`'s dual live-watcher and VOD-scanner export engines into one pure sans-IO `PlaylistIndex` built on `moq-lite-08`'s explicit group predecessor links (`Prev::{First, Group(prev_key), Unknown}`), timing-only subscriptions, and fixed time-window LL-HLS parts, while evaluating whether dropping the embedded push-recorder cursor (`renditions::Consumer` / `segments::Consumer`) from live HTTP window state materially simplifies the crate.
+Deliver a measured keep/drop verdict on collapsing `rs/moq-hls`'s dual live-watcher and VOD-scanner export engines into one pure sans-IO `PlaylistIndex` built on `moq-lite-08`'s explicit group predecessor links (`Prev::{First, Group(prev_key), Unknown}`), timing-only subscriptions, and fixed time-window LL-HLS parts, while evaluating whether dropping the embedded push-recorder cursor (`renditions::Consumer` / `segments::Consumer`) from live HTTP window state materially simplifies the crate, and on a clear **keep** verdict land the non-breaking internal `PlaylistIndex` cutover directly in `rs/moq-hls`.
 
-Non-goals: cutting `rs/moq-hls` over or deleting shipped HLS APIs in this spike; blocking or modifying existing `0.23.x` HLS quests (`hls-lazy-demand.md`, `hls-history-and-ts-recording.md`); changing HLS wire/playlist formats or breaking public `moq-hls` APIs (`version.json` `phase = "additive"`).
+Non-goals: breaking public `moq-hls` APIs or deleting published recorder APIs in `0.23.x` (`version.json` `phase = "additive"`); blocking or modifying existing `0.23.x` HLS quests (`hls-lazy-demand.md`, `hls-history-and-ts-recording.md`); changing HLS wire/playlist formats.
 
 ## Plan
 
@@ -12,6 +12,9 @@ Decided 2026-12-28 (maintainer, `/quest-plan` rewrite spike audit):
 
 - ✅ Plan as a time-boxed keep/drop evaluation spike in `0.23.x` (rejected: committing directly to a full `moq-hls` rewrite epic; holding in `0.24`).
 - ✅ Keep existing `0.23.x` HLS quests (`hls-lazy-demand.md` and `hls-history-and-ts-recording.md`) independent (`## Related` only) while letting the spike evaluate dropping the embedded push-recorder cursor from live HTTP window state (rejected: gating `hls-lazy-demand.md` on this spike; requiring the spike to preserve the embedded push-recorder cursor).
+
+Decided 2026-12-29 (maintainer, `/quest-plan` vision/agents audit):
+- ✅ On a clear keep verdict with zero public API break, land the unified internal `PlaylistIndex` cutover and delete the superseded dual live/VOD export engine directly in this PR, filing follow-up issues only for breaking `0.24` recorder-cursor retirement (rejected: forbidding prototype merges and forcing a throwaway verdict-only PR).
 
 ### Problem baseline (verified on `main`)
 
@@ -34,9 +37,10 @@ Recent friction includes `#14478`'s revert (rescan creep, `Step::Since` livelock
 2. **Verification and `klaw` invariants:**
    - Replay the existing live, part-window, continuity/grace, and VOD test scenarios from `rs/moq-hls/src/export/tests.rs` (generations, resets, publisher replacement), `rs/moq-hls/src/export/tests/`, `rs/moq-hls/src/export/archive_tests.rs`, `rs/moq-hls/src/export/archive_tests/vod.rs`, `rs/moq-hls/src/export/archive_tests/history.rs`, and `rs/moq-hls/src/server/routes/tests/` (continuity, delta updates, and grace period) against the unified index prototype.
    - Extend the existing `klaw` window model in `rs/moq-hls/src/export/segments/model.rs` (rather than starting a duplicate model) to verify cross-edge segment-number determinism, grace-period retention, discontinuity monotonicity across catalog switches/restarts, and zero `Step::Since` livelock under rapid catalog updates.
-3. **Keep/drop verdict and closeout:**
+3. **Keep/drop verdict and direct land:**
    - Report net LOC reduction across `rs/moq-hls/src/export/`, which queued HLS quests (`hls-lazy-demand`, `hls-history-and-ts-recording`, `0.24/hls-*`) simplify or become obsolete on a keep verdict, the exact migration path for `moq export hls --output` (`doc/bin/hls.md`) if the embedded cursor is retired, and playlist-render CPU/allocation cost.
-   - Record a clear **keep** or **drop** verdict in the PR body. Do not merge prototype edits into shipped `moq-hls` in this quest: land only the verdict (deleting this quest) and, on a **keep** verdict, file follow-up GitHub issue(s) for the cutover and recorder decoupling.
+   - **On a keep verdict:** land the non-breaking internal `PlaylistIndex` cutover in `rs/moq-hls` (deleting the superseded dual live/VOD indexing internals) directly in this PR, and file a `0.24` breaking follow-up issue only if retiring the public embedded push-recorder cursor pays off.
+   - **On a drop verdict:** land only the measured verdict (deleting this quest) with no prototype code left behind.
 
 Public API: none (spike). Wire: none.
 

@@ -2,15 +2,18 @@
 
 ## Goal
 
-Deliver a measured keep/drop verdict on replacing the repository's divergent hand-written playout, AV-sync, and jitter timing engines (`js/hang`, `js/watch`, `rs/moq-mux`, `rs/moq-audio`, and `rs/moq-watch`) with a single proven sans-IO Rattle state machine (`rattle/playout_clock`) compiled to both Rust (`mir2rs`) and JavaScript (`snek js` WasmGC). The spike proves `#![never_panics]` plus core outage-recovery and monotonic rendition-handoff invariants in 64-bit MIR, verifies parity against the conformance corpora under `doc/concept/audio-jitter/**/*.json` (excluding host-side DSP corpora: comfort noise synthesis and PCM splice audio output) in both Rust and JS, wires a prototype behind one host (`js/watch/src/sync.ts` or `rs/moq-watch`), and reports before/after LOC, bundle size, and runtime cost before committing to any cutover.
+Deliver a measured keep/drop verdict on replacing the repository's divergent hand-written playout, AV-sync, and jitter timing engines (`js/hang`, `js/watch`, `rs/moq-mux`, `rs/moq-audio`, and `rs/moq-watch`) with a single proven sans-IO Rattle state machine (`rattle/playout_clock`) compiled to both Rust (`mir2rs`) and JavaScript (`snek js` WasmGC), and on a clear **keep** verdict land `rattle/playout_clock` wired behind at least one shipped host (`js/watch/src/sync.ts` or `rs/moq-watch`, plus any other hosts that fit cleanly without breaking public APIs) directly in this PR.
 
-Non-goals: cutting shipped `@moq/watch`, `rs/moq-watch`, `rs/moq-audio`, or `rs/moq-mux` over in this spike; changing published Rust or JS public APIs (`version.json` `phase = "additive"`); moving audio mixing or WebCodecs decode into Rattle; changing wire or catalog formats.
+Non-goals: changing published Rust or JS public APIs (`version.json` `phase = "additive"`); moving audio mixing or WebCodecs decode into Rattle; changing wire or catalog formats.
 
 ## Plan
 
 Decided 2026-12-28 (maintainer, `/quest-plan` rewrite spike audit):
 
 - ✅ Plan as a time-boxed keep/drop evaluation spike in `0.23.x` rather than committing straight to a full multi-crate cutover epic (rejected: full cutover epic now; holding all rewrite spikes in `0.24`; pulling into `0.23` ahead of `0.23.0`).
+
+Decided 2026-12-29 (maintainer, `/quest-plan` vision/agents audit):
+- ✅ On a clear keep verdict with zero public API break, land `rattle/playout_clock` and its first wired host cutover directly in this PR rather than discarding working code and filing a duplicate issue (rejected: forbidding prototype merges and forcing a throwaway verdict-only PR).
 
 ### Problem baseline (verified on `main`)
 
@@ -39,9 +42,10 @@ Recent regressions keep repeating across these copies (`#14866` audio outage max
    - **If `cutover-js.md` took the pure-TS contingency** (so no `snek js` WasmGC packaging pipeline exists in `rattle/` yet): do not build WasmGC packaging from scratch inside this spike; either park the JS half behind `snek js` availability or record a Rust-only verdict and file the JS evaluation as a follow-up.
    - Prototype wiring the generated core behind one host (`js/watch/src/sync.ts` or `rs/moq-watch`) on the spike branch (never merging breaking API changes) to evaluate ergonomics, FFI/WasmGC call overhead per frame, and how cleanly `PlaybackMode` collapses existing reactive signals/config knobs.
    - Evaluate whether `moq-mux/src/jitter.rs`'s export clock shares anything useful with this core or should remain a tiny separate recording/export pacer.
-3. **Keep/drop verdict and closeout:**
+3. **Keep/drop verdict and direct land:**
    - Report before/after LOC estimate across `js/hang`, `js/watch`, `rs/moq-watch`, `rs/moq-audio`, and `rs/moq-mux`; gzipped WasmGC delta for `@moq/watch` (when `snek js` is available); per-frame CPU overhead; and proof coverage/runtime.
-   - Record a clear **keep** or **drop** verdict in the PR body. Do not merge prototype edits into shipped crates in this quest: land only the verdict (deleting this quest) and, on a **keep** verdict, file follow-up GitHub issue(s) for the Rust/JS cutovers and `SPEC.md` retirement.
+   - **On a keep verdict:** land `rattle/playout_clock` and the verified non-breaking host cutover(s) directly in this PR (deleting the superseded internal sync/estimator logic on each cut-over host), filing follow-up issues only for any remaining hosts or `SPEC.md` retirement left out to keep PR size bounded.
+   - **On a drop verdict:** land only the measured verdict (deleting this quest) with no prototype code left behind.
 
 Public API: none (spike). Wire: none.
 
