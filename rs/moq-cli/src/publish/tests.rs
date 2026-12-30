@@ -1613,8 +1613,11 @@ async fn a_clock_step_republishes_under_a_new_identity() {
 /// old program drains through the cut.
 #[tokio::test(start_paused = true)]
 async fn a_stitched_republish_joins_the_first_group() {
-	use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
-	use mpeg2ts::ts::TsPacketReader;
+	use kodecs_mpegts::{
+		Pid,
+		packet::{Payload, payload},
+		psi::PesStart,
+	};
 	use std::task::Poll;
 
 	const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");
@@ -1690,13 +1693,30 @@ async fn a_stitched_republish_joins_the_first_group() {
 	}
 	assert_eq!(follower.export().discontinuity(), 1, "one program switch");
 	let pictures = |bytes: &[u8]| {
-		let mut reader = PesPacketReader::new(TsPacketReader::new(std::io::Cursor::new(bytes)));
-		let mut pictures = Vec::new();
-		while let Some(pes) = reader.read_pes_packet().unwrap() {
-			if !pes.header.stream_id.is_video() {
+		let mut units = Vec::<(u64, BytesMut)>::new();
+		let mut video = None;
+		let (packets, tail) = bytes.as_chunks::<188>();
+		assert!(tail.is_empty());
+		for packet in packets {
+			assert_eq!(packet[0], 0x47);
+			let Payload::Bytes(data) = payload(packet) else {
 				continue;
+			};
+			let pid = Pid::of(packet);
+			if packet[1] & 0x40 != 0 {
+				if data.starts_with(&[0, 0, 1]) {
+					let start = PesStart::parse(data).unwrap();
+					if (0xe0..=0xef).contains(&start.stream_id) {
+						video = Some(pid);
+						units.push((start.pts.unwrap(), BytesMut::from(start.data)));
+					}
+				}
+			} else if video == Some(pid) {
+				units.last_mut().unwrap().1.extend_from_slice(data);
 			}
-			let mut payload = BytesMut::from(pes.data.as_slice());
+		}
+		let mut pictures = Vec::new();
+		for (pts, mut payload) in units {
 			let mut nals = moq_mux::codec::annexb::NalIterator::new(&mut payload);
 			// HEVC slices only: the export may repeat parameter sets at a keyframe.
 			let mut slices = Vec::new();
@@ -1710,7 +1730,7 @@ async fn a_stitched_republish_joins_the_first_group() {
 					slices.push(nal);
 				}
 			}
-			pictures.push((pes.header.pts.unwrap().as_u64(), keyframe, slices));
+			pictures.push((pts, keyframe, slices));
 		}
 		pictures
 	};
@@ -1773,26 +1793,11 @@ async fn an_import_with_no_track_fails_unannounced() {
 /// A PAT listing two programs, then one MP2 PES of each: program 1 on PID `0x61` at 1 s
 /// with fill bytes `0xAA`/`0xBB`, program 2 on PID `0x71` an hour later with `0xCC`/`0xDD`.
 pub(crate) fn two_programs() -> Vec<u8> {
-	use mpeg2ts::es::StreamType;
-	use mpeg2ts::ts::payload::{Pat, Pmt};
-	use mpeg2ts::ts::{
-		ContinuityCounter, EsInfo, Pid, ProgramAssociation, TransportScramblingControl, TsHeader, TsPacket,
-		TsPacketWriter, TsPayload, VersionNumber, WriteTsPacket,
-	};
-
-	let write = |out: &mut Vec<u8>, pid: u16, payload: TsPayload| {
-		let packet = TsPacket {
-			header: TsHeader {
-				transport_error_indicator: false,
-				transport_priority: false,
-				pid: Pid::new(pid).unwrap(),
-				transport_scrambling_control: TransportScramblingControl::NotScrambled,
-				continuity_counter: ContinuityCounter::default(),
-			},
-			adaptation_field: None,
-			payload: Some(payload),
-		};
-		TsPacketWriter::new(out).write_ts_packet(&packet).unwrap();
+	use kodecs_mpegts::{
+		Pid,
+		packet::StreamType,
+		psi::{self, Association, Es, Pat, Pmt},
+		write::section_packets,
 	};
 	let programs = [
 		(1, 0x100, 0x61, 90_000, [0xAA, 0xBB]),
@@ -1802,29 +1807,30 @@ pub(crate) fn two_programs() -> Vec<u8> {
 	let mut out = Vec::new();
 	let pat = Pat {
 		transport_stream_id: 1,
-		version_number: VersionNumber::default(),
-		table: programs
+		programs: programs
 			.iter()
-			.map(|&(program_num, pmt_pid, ..)| ProgramAssociation {
-				program_num,
-				program_map_pid: Pid::new(pmt_pid).unwrap(),
+			.map(|&(program_number, pmt_pid, ..)| Association {
+				program_number,
+				pmt_pid: Pid::new(pmt_pid).unwrap(),
 			})
 			.collect(),
 	};
-	write(&mut out, Pid::PAT, TsPayload::Pat(pat));
-	for &(program_num, pmt_pid, es_pid, ..) in &programs {
+	let pat = psi::encode_pat(&pat, Default::default()).unwrap();
+	section_packets(&mut out, Pid::PAT, &pat, false).unwrap();
+	for &(program_number, pmt_pid, es_pid, ..) in &programs {
+		let pid = Pid::new(es_pid).unwrap();
 		let pmt = Pmt {
-			program_num,
-			pcr_pid: Some(Pid::new(es_pid).unwrap()),
-			version_number: VersionNumber::default(),
+			program_number,
+			pcr_pid: Some(pid),
 			program_info: Vec::new(),
-			es_info: vec![EsInfo {
-				stream_type: StreamType::Mpeg1Audio,
-				elementary_pid: Pid::new(es_pid).unwrap(),
+			streams: vec![Es {
+				stream_type: StreamType::Mpeg1Audio as u8,
+				pid,
 				descriptors: Vec::new(),
 			}],
 		};
-		write(&mut out, pmt_pid, TsPayload::Pmt(pmt));
+		let pmt = psi::encode_pmt(&pmt, Default::default()).unwrap();
+		section_packets(&mut out, Pid::new(pmt_pid).unwrap(), &pmt, false).unwrap();
 	}
 	for &(_, _, es_pid, pts, fills) in &programs {
 		out.extend(mp2_pes_packet(es_pid, pts, fills));
@@ -1841,25 +1847,9 @@ fn mp2_pes_packet(pid: u16, pts: u64, fills: [u8; 2]) -> Vec<u8> {
 		frame.resize(72, fill);
 		payload.extend(frame);
 	}
-	let mut pes = vec![0x00, 0x00, 0x01, 0xc0];
-	let len = 3 + 5 + payload.len();
-	pes.extend([(len >> 8) as u8, len as u8, 0x80, 0x80, 0x05]);
-	pes.extend([
-		0x21 | (((pts >> 30) & 0x07) << 1) as u8,
-		(pts >> 22) as u8,
-		0x01 | (((pts >> 15) & 0x7f) << 1) as u8,
-		(pts >> 7) as u8,
-		0x01 | ((pts & 0x7f) << 1) as u8,
-	]);
-	pes.extend(payload);
-
-	let stuffing = 184 - 1 - pes.len();
-	let mut packet = vec![0x47, 0x40 | (pid >> 8) as u8, pid as u8, 0x30, stuffing as u8];
-	if stuffing > 0 {
-		packet.push(0x00);
-		packet.resize(5 + stuffing, 0xff);
-	}
-	packet.extend(pes);
+	let mut packet = Vec::new();
+	let unit = kodecs_mpegts::write::PesUnit::audio(kodecs_mpegts::Pid::new(pid).unwrap(), pts);
+	kodecs_mpegts::write::pes_packets(&mut packet, &unit, &payload, false).unwrap();
 	assert_eq!(packet.len(), 188);
 	packet
 }

@@ -47,37 +47,7 @@ pub(super) const SI_PIDS: &[u16] = &[
 	0x0014, // TDT and TOT (time and local-time offset)
 ];
 
-/// The DVB maximum repetition interval for a known `table_id` (ETSI TS 101 211).
-///
-/// Export treats the interval as an upper bound and repeats at half of it, not at
-/// the source's observed cadence, which is a property of that multiplexer's bitrate
-/// shaping and means nothing downstream. `None` for a table we don't recognize;
-/// export then falls back to its PSI cadence, so an unknown table degrades to a safe
-/// (fast) rate rather than being dropped. Keyed by `table_id` rather than PID because that is the granularity the
-/// spec defines: the EIT PID alone carries tables wanting 2s and 30s.
-pub(super) fn si_interval(table_id: u8) -> Option<Duration> {
-	match table_id {
-		// NIT actual/other.
-		0x40..=0x41 => Some(Duration::from_secs(10)),
-		// SDT actual.
-		0x42 => Some(Duration::from_secs(2)),
-		// SDT other.
-		0x46 => Some(Duration::from_secs(10)),
-		// BAT.
-		0x4A => Some(Duration::from_secs(10)),
-		// EIT now/next actual.
-		0x4E => Some(Duration::from_secs(2)),
-		// EIT now/next other.
-		0x4F => Some(Duration::from_secs(10)),
-		// EIT schedule actual.
-		0x50..=0x5F => Some(Duration::from_secs(10)),
-		// EIT schedule other.
-		0x60..=0x6F => Some(Duration::from_secs(30)),
-		// TDT and TOT.
-		0x70 | 0x73 => Some(Duration::from_secs(30)),
-		_ => None,
-	}
-}
+pub(super) use kodecs_mpegts::si::si_interval;
 
 /// The `mpegts` catalog section.
 ///
@@ -574,6 +544,21 @@ pub struct Descriptor {
 	/// The descriptor body, base64-encoded in the catalog.
 	#[serde_as(as = "Base64")]
 	pub data: Bytes,
+}
+
+impl Descriptor {
+	pub(super) fn from_ts(d: &kodecs_mpegts::descriptor::Descriptor) -> Self {
+		Self {
+			tag: d.tag,
+			data: d.data.clone(),
+		}
+	}
+	pub(super) fn to_ts(&self) -> kodecs_mpegts::descriptor::Descriptor {
+		kodecs_mpegts::descriptor::Descriptor {
+			tag: self.tag,
+			data: self.data.clone(),
+		}
+	}
 }
 
 /// The application catalog extension carrying the `mpegts` section. Empty by

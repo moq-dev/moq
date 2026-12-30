@@ -209,14 +209,14 @@ async fn a_late_clock_revision_remains_visible_between_exports() {
 			.unwrap()
 			.timestamp
 	};
-	// This fixture sends each PES in the PCR slice before its decode boundary.
-	// Pin both decisions to the media grid, including the late leg's next slot.
+	// A revision takes over in the slot after its media time. Pin both decisions to the media
+	// grid, including the late leg's next slot.
 	assert_eq!(
-		Duration::try_from(at(&b)).unwrap() + PCR_INTERVAL,
+		Duration::try_from(at(&b)).unwrap() - PCR_INTERVAL,
 		Duration::from_secs(4)
 	);
 	assert_eq!(
-		Duration::try_from(at(&a)).unwrap() + PCR_INTERVAL,
+		Duration::try_from(at(&a)).unwrap() - PCR_INTERVAL,
 		Duration::from_secs(5)
 	);
 	super::super::fixture::assert_same_packets(&a, &b, Timestamp::from_millis(5_250).unwrap());

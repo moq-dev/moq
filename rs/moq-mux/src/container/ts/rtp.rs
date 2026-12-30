@@ -43,11 +43,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kio::clock::{Instant, Wall};
-use mpeg2ts::ts::TsPacket;
 
 use super::error::unsupported;
-use super::import::{adaptation_valid, discontinuity_indicator, pcr};
 use super::mux_rate::PCR_WRAP;
+use kodecs_mpegts::packet::{adaptation_valid, discontinuity_indicator, pcr};
 
 /// TS packets a datagram carries: the most a 1500-byte MTU takes (SMPTE ST 2022-2).
 pub const PACKETS: usize = 7;
@@ -78,7 +77,7 @@ const HEADER: usize = 12;
 
 const PCR_HZ: u128 = 27_000_000;
 
-const PACKET_BITS: u64 = TsPacket::SIZE as u64 * 8;
+const PACKET_BITS: u64 = kodecs_mpegts::packet::PACKET_SIZE as u64 * 8;
 
 /// One packet's time on the PCR, in ticks, scaled by the rate in bits per second, so that every
 /// comparison of a PCR with a packet count is exact.
@@ -101,7 +100,7 @@ pub struct Packetizer {
 	/// Packets pushed so far: the offset of the next one.
 	pushed: u64,
 	/// Packets neither sent nor withheld, oldest first, each with when it was released.
-	pending: VecDeque<([u8; TsPacket::SIZE], Instant)>,
+	pending: VecDeque<([u8; kodecs_mpegts::packet::PACKET_SIZE], Instant)>,
 	state: State,
 	ready: VecDeque<Datagram>,
 	withheld: u64,
@@ -241,7 +240,7 @@ impl Packetizer {
 	/// Fails if the PCRs show that the multiplex does not run at the rate given, or sit so near a
 	/// packet boundary or half a wrap that two legs could number them apart.
 	pub fn push(&mut self, packets: &[u8], pcr_pid: u16, released: Instant, wall: Wall) -> crate::Result<()> {
-		let (packets, rest) = packets.as_chunks::<{ TsPacket::SIZE }>();
+		let (packets, rest) = packets.as_chunks::<{ kodecs_mpegts::packet::PACKET_SIZE }>();
 		if !rest.is_empty() || packets.iter().any(|packet| packet[0] != 0x47) {
 			return Err(crate::Error::from(super::Error::InvalidObject));
 		}
@@ -501,7 +500,7 @@ impl Packetizer {
 				self.steps_back += 1;
 			}
 			self.next = Some(index + PACKETS as i128);
-			let mut payload = Vec::with_capacity(HEADER + PACKETS * TsPacket::SIZE);
+			let mut payload = Vec::with_capacity(HEADER + PACKETS * kodecs_mpegts::packet::PACKET_SIZE);
 			payload.extend_from_slice(&[VERSION, PAYLOAD_TYPE]);
 			payload.extend_from_slice(&sequence(index as u128).to_be_bytes());
 			payload.extend_from_slice(&timestamp(index as u128, self.rate).to_be_bytes());
@@ -543,11 +542,11 @@ pub fn ssrc(path: &str) -> u32 {
 	})
 }
 
-fn packet_pid(packet: &[u8; TsPacket::SIZE]) -> u16 {
+fn packet_pid(packet: &[u8; kodecs_mpegts::packet::PACKET_SIZE]) -> u16 {
 	u16::from_be_bytes([packet[1] & 0x1f, packet[2]])
 }
 
 /// Whether the packet's `transport_error_indicator` is set.
-fn transport_error(packet: &[u8; TsPacket::SIZE]) -> bool {
+fn transport_error(packet: &[u8; kodecs_mpegts::packet::PACKET_SIZE]) -> bool {
 	packet[1] & 0x80 != 0
 }

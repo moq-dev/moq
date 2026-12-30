@@ -47,7 +47,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
 
 Strictly additive work sits in [0.23.x](/quest/0.23.x/README.md) (held until
 `0.23.0` publishes and resets `phase = "additive"`), while `0.22.0` active bug
-fixes and `0.22.x/kodecs-mpegts.md` remain ahead in `comparePaths`.
+fixes remain ahead in `comparePaths`.
 
 ## Plan
 
@@ -55,7 +55,7 @@ Opened 2026-12-28 (maintainer, `0.23` audit & roadmap plan):
 
 - ✅ Flipped `version.json` to `"phase": "breaking"` and unparked `quest/0.23/`
   (dropping draft `#14335` patch cut, keeping `0/`, active `0.22.0` bugs + open
-  PR quests, and `0.22.x/kodecs-mpegts.md` + `v4l2-jetson-libnvv4l2.md` ahead in
+  PR quests, and `0.22.x/v4l2-jetson-libnvv4l2.md` ahead in
   `comparePaths`, and moving non-critical `0.22.*` and strictly additive `0.23`
   quests into [0.23.x](/quest/0.23.x/README.md)).
 - ✅ Promoted `moq-auth-rattle` back into

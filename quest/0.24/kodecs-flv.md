@@ -20,7 +20,3 @@ The maintainer recorded **Keep** after the [downstream FLV evaluation](https://g
 2. **Adoption & cleanup in `moq`**: add published `kodecs-flv` (`0.1.0`+) to workspace `Cargo.toml`, `rs/moq-mux/Cargo.toml`, and `rs/moq-rtmp/Cargo.toml` where shared (regenerating `Cargo.lock` and `rs/Cargo.nix`), rewire `container/flv` onto it (keeping `kodecs-flv` strictly internal behind `moq-mux`-owned error/config types), delete the extracted pure-FLV framing code and pure-FLV unit tests that moved to `kodecs`, and compare before/after `moq-mux` + `moq-rtmp` LoC, incremental build times, FLV/RTMP integration tests, and `containers`/`export` benches.
 
 Public API: none (`kodecs-flv` stays internal to `moq-mux` and `moq-rtmp`). Wire: none.
-
-## Related
-
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - precedent sans-IO container adoption pattern

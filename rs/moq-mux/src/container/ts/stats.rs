@@ -126,6 +126,50 @@ impl Snapshot {
 	pub fn is_empty(&self) -> bool {
 		self.streams.is_empty() && self.crc_error == 0 && self.health() == [0; 9]
 	}
+
+	/// The stream-wide TR 101 290 counters in the order of the checks, less `crc_error`, which
+	/// predates them and is reported on its own.
+	pub(super) fn health(&self) -> [u64; 9] {
+		[
+			self.ts_sync_loss,
+			self.sync_byte_error,
+			self.pat_error,
+			self.continuity_count_error,
+			self.pmt_error,
+			self.transport_error,
+			self.pcr_repetition_error,
+			self.pcr_discontinuity_indicator_error,
+			self.pts_error,
+		]
+	}
+
+	/// Report the TR 101 290 `errors` of the multiplex, each PID's share in its row if it has one.
+	/// PMTs and program clocks count only on the PIDs `ours` picks.
+	pub(super) fn grade(
+		&mut self,
+		errors: &kodecs_mpegts::health::Errors,
+		ours: impl Fn(&kodecs_mpegts::packet::Pid) -> bool,
+	) {
+		let totals = errors.totals();
+		self.ts_sync_loss = totals.ts_sync_loss;
+		self.sync_byte_error = totals.sync_byte_error;
+		self.pat_error = totals.pat_error;
+		self.continuity_count_error = totals.continuity_count_error;
+		self.transport_error = totals.transport_error;
+		self.pts_error = totals.pts_error;
+		for (pid, counts) in errors.pids() {
+			if ours(pid) {
+				self.pmt_error += counts.pmt_error;
+				self.pcr_repetition_error += counts.pcr_repetition_error;
+				self.pcr_discontinuity_indicator_error += counts.pcr_discontinuity_indicator_error;
+			}
+			if let Some(row) = self.streams.get_mut(&pid.as_u16()) {
+				row.continuity_count_error = counts.continuity_count_error;
+				row.transport_error = counts.transport_error;
+				row.pts_error = counts.pts_error;
+			}
+		}
+	}
 }
 
 /// What one elementary stream delivered, lost, or could not verify. See [`Snapshot`].
@@ -222,9 +266,21 @@ impl Stream {
 		self.unconfirmed += current.unconfirmed;
 	}
 
+	/// Fold the packets `dropped` on a PID no table claimed into its `row`, counted in
+	/// [`refused`](Self::refused). A PID no table has `claimed` now names no track; one claimed again
+	/// keeps its count in its route's row.
+	pub(super) fn refuse_unclaimed(row: &mut Option<Self>, dropped: u64, claimed: bool) {
+		let row = row.get_or_insert_with(|| Self::new("", Class::Data));
+		row.refused += dropped;
+		if !claimed {
+			row.track.clear();
+			row.class = Class::Data;
+		}
+	}
+
 	/// Set each delivery, damage and frame-sync count to `f` of it and `other`'s, keeping this
-	/// row's track, class and quiet. The TR 101 290 shares are left alone: they are written
-	/// from the merged checks.
+	/// row's track, class and quiet. The TR 101 290 shares are left alone:
+	/// [`Snapshot::grade`] writes them.
 	pub(super) fn combine(&mut self, other: &Self, f: impl Fn(u64, u64) -> u64) {
 		for (ours, theirs) in [
 			(&mut self.units, other.units),

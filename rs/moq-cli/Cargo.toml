@@ -154,6 +154,8 @@ ctor = "1.0.14"
 futures-util = { workspace = true, features = ["async-await"] }
 # Drifts and suspends the host clock under the test pattern's pacing.
 kio = { path = "../kio", features = ["sim"] }
+# Build and inspect MPEG-TS captures in the import/export tests.
+kodecs-mpegts = { workspace = true }
 # Publishes an MSF-only catalog for `export hls --catalog-format msf`.
 moq-msf = { path = "../moq-msf" }
 # `test_relay` stands up a real relay for the `fetch` and `announced` tests to read through.
@@ -168,8 +170,6 @@ moq-srt = { path = "../moq-srt", features = ["_sim"] }
 moq-watch = { path = "../moq-watch", default-features = false, features = ["_test"] }
 # Reads back the boxes of an exported MP4.
 mp4-atom = { workspace = true }
-# Writes the PAT and PMTs, CRCs included, of the two-program input `import ts --program all` splits.
-mpeg2ts = "0.6.0"
 # Generate a file-backed identity for the HTTPS and WebSocket listener tests.
 pem = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }

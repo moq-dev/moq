@@ -3236,12 +3236,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "859026f70aa8d3369150e37c94243346ab51654e41f7831440c918ce2b9d0752"
 
 [[package]]
+name = "kodecs-h264"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c54f8085595e48f9f061e1726c21991e29d71e741419231e1c02d9b6162b69f0"
+
+[[package]]
 name = "kodecs-h265"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c05d3d7e81e0185c64d8432d06e5353c455d0ee36b5340881a92f7833e5c5d0a"
 dependencies = [
- "kodecs-h264",
+ "kodecs-h264 0.6.2",
+]
+
+[[package]]
+name = "kodecs-h265"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed0831b529d2a359e01e9c7205a1f77c216103ba82548a53034004059818288b"
+
+[[package]]
+name = "kodecs-mpegts"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d42d131839258ae9fdfece2195e0c8e9d840905cbe53c2a1e2bd957575c7473"
+dependencies = [
+ "bytes",
+ "kodecs-h264 0.8.1",
+ "kodecs-h265 0.5.0",
+ "memchr",
+ "rustc-hash 2.1.5",
+ "tracing",
 ]
 
 [[package]]
@@ -3317,8 +3343,8 @@ checksum = "261bbb629f30ba5083d345c677d9c9edee4ae9e77dd0b017092d5c885e539f52"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
- "kodecs-h264",
- "kodecs-h265",
+ "kodecs-h264 0.6.2",
+ "kodecs-h265 0.4.4",
  "libloading 0.9.1",
  "thiserror 2.0.24",
  "tracing",
@@ -3942,6 +3968,7 @@ dependencies = [
  "hang",
  "humantime",
  "kio",
+ "kodecs-mpegts",
  "libc",
  "moq-archive",
  "moq-audio",
@@ -3962,7 +3989,6 @@ dependencies = [
  "moq-watch",
  "moq-webrtc",
  "mp4-atom",
- "mpeg2ts",
  "object_store",
  "pem",
  "percent-encoding",
@@ -4192,8 +4218,9 @@ dependencies = [
  "isolang",
  "kio",
  "klaw",
- "kodecs-h264",
- "kodecs-h265",
+ "kodecs-h264 0.6.2",
+ "kodecs-h265 0.4.4",
+ "kodecs-mpegts",
  "libc",
  "memchr",
  "moq-json",
@@ -4215,6 +4242,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "tracing-test",
  "webm-iterable",
  "workspace-hack",
@@ -4526,7 +4554,7 @@ dependencies = [
  "futures-util",
  "hang",
  "kio",
- "kodecs-h264",
+ "kodecs-h264 0.6.2",
  "moq-audio",
  "moq-json",
  "moq-mux",
@@ -4607,8 +4635,8 @@ dependencies = [
  "jpeg-encoder",
  "kio",
  "klaw",
- "kodecs-h264",
- "kodecs-h265",
+ "kodecs-h264 0.6.2",
+ "kodecs-h265 0.4.4",
  "kodecs-nvenc",
  "kodecs-v4l",
  "kodecs-vaapi",
@@ -9618,7 +9646,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "indexmap 2.15.0",
- "kodecs-h264",
+ "kodecs-h264 0.6.2",
  "libc",
  "linux-raw-sys 0.12.1",
  "log",

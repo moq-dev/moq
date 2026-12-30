@@ -5,11 +5,12 @@ use std::fmt;
 use std::io::Cursor;
 
 use bytes::Bytes;
-use mpeg2ts::{
-	pes::{PesPacketReader, ReadPesPacket},
-	ts::TsPacketReader,
-};
 use swole::bench;
+use ts_reader::{PesPacketReader, TsPacketReader};
+
+#[path = "../tests/support/ts_reader.rs"]
+#[expect(dead_code, reason = "the bench reads only the access units")]
+mod ts_reader;
 
 fn input(size: usize, payload: usize) -> Vec<u8> {
 	let fixture = include_bytes!("../src/container/ts/test_data/poc-avc.ts");

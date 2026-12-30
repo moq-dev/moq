@@ -51,8 +51,8 @@ order, digits before letters), so finished version directories retire with
   breaks including `moq-lite-08-wip`, `kixel-00-wip` default promotion +
   `@kixel/net` JS, and MoQ `LISTEN`/`PUBLISH`), plus `remove-deprecated-apis.md`.
   Opened on 2026-12-28 with `version.json` `phase = "breaking"` (leaving
-  `0.22.0` and `0.22.x` open ahead of it in `comparePaths` for active bugs,
-  open PRs, and `0.22.x/kodecs-mpegts.md` until `0.23.0` publishes).
+  `0.22.0` and `0.22.x` open ahead of it in `comparePaths` for active bugs and
+  open PRs until `0.23.0` publishes).
 - [0.23.x](/quest/0.23.x/README.md) (queued `0.23.x` additive features, scale,
   and hardening): strictly semver-additive features, platform support,
   unpublished `-wip` extensions, and hardening planned for `0.23.x` so `0.23`

@@ -4,7 +4,7 @@
 
 Give every `moq-mux` container exporter (`flv`, `mkv`, `fmp4`, `ts`) one shared, typed `Delay` configuration enum (replacing the divergent `with_auto_delay` / `Option<Duration>` / `Duration` conventions across containers), remove duplicate `ts::{passthrough, programs, republish}` re-export paths and deprecated `decode` / `From<mpeg2ts::Error>` impls after `kodecs-mpegts` adoption, and audit/remove any unnecessary `Pacer` public surface.
 
-Non-goals: changing wire container bytes, adopting `kodecs-mpegts` itself (done by `/quest/0.22.x/kodecs-mpegts.md`), or feature-gating container families (done by `/quest/0.23/mux-container-features.md`).
+Non-goals: changing wire container bytes, adopting `kodecs-mpegts` itself (done by [#14686](https://github.com/moq-dev/moq/pull/14686)), or feature-gating container families (done by `/quest/0.23/mux-container-features.md`).
 
 ## Plan
 
@@ -24,10 +24,6 @@ Steps:
    - Mark the PR title with `!`, document migration under `## Impact`, and run `just check` and `just api-diff`.
 
 Public API: breaking in `moq-mux` (unified container exporter `Delay` enum, removal of duplicate `ts::{passthrough, programs, republish}` paths, deprecated `decode`, `From<mpeg2ts::Error>`, and internal-only `Pacer` visibility). Wire: none.
-
-## Required
-
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - replaces `mpeg2ts` before deleting `From<mpeg2ts::Error>`, dropping `mpeg2ts` from `rs/moq-mux/Cargo.toml`, and cleaning up `container::ts`
 
 ## Related
 

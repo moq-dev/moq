@@ -31,6 +31,7 @@ isolang = { version = "2.4.0", default-features = false }
 kio = { workspace = true, features = ["runtime"] }
 kodecs-h264 = { workspace = true }
 kodecs-h265 = { workspace = true }
+kodecs-mpegts = { workspace = true }
 memchr = "2"
 moq-json = { workspace = true }
 moq-msf = { workspace = true }
@@ -59,10 +60,11 @@ pollster = { workspace = true }
 proptest = { workspace = true }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["macros", "test-util"] }
+tracing-subscriber = { workspace = true }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
-# The ts_schedule and media_paths benches pin glibc's heap.
+# The media_paths bench pins glibc's heap.
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dev-dependencies]
 libc = { workspace = true }
 
@@ -92,10 +94,6 @@ harness = false
 
 [[bench]]
 name = "catalog_limits"
-harness = false
-
-[[bench]]
-name = "ts_schedule"
 harness = false
 
 [[bench]]

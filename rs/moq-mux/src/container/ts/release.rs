@@ -7,6 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use kio::clock::{Instant, Sleep};
 
+use super::error::engine;
 use super::error::unsupported;
 use super::export;
 use super::release_clock::{Clock, Timed};
@@ -473,7 +474,7 @@ impl Release {
 			}
 			self.fill(waiter)?;
 			if let Feed::Switching { resume_clock, .. } = self.feed
-				&& self.clock.is_empty()
+				&& self.clock.inner.is_empty()
 				&& self.pending.as_ref().is_none_or(|pending| pending.first.is_some())
 			{
 				self.switch_clock(resume_clock)?;
@@ -551,7 +552,7 @@ impl Release {
 		// What another identity still acquiring takes over from is no end.
 		let ended = self.pending.is_none()
 			&& match &self.track {
-				Some(_) => matches!(self.feed, Feed::Ended | Feed::Left(_)) && self.clock.is_empty(),
+				Some(_) => matches!(self.feed, Feed::Ended | Feed::Left(_)) && self.clock.inner.is_empty(),
 				None => self.catalog.is_none(),
 			};
 		if !(ended && self.jitter.is_empty()) {
@@ -694,10 +695,10 @@ impl Release {
 			let mut ready = self.clock.next(self.delay.is_zero())?;
 			if ready.is_none() && !matches!(self.feed, Feed::Reading) {
 				let clean = matches!(self.feed, Feed::Ended | Feed::Switching { clean: true, .. });
-				if !clean && self.clock.discard_unclocked() {
+				if !clean && self.clock.inner.discard_unclocked() {
 					self.gaps += 1;
 				}
-				self.clock.finish()?;
+				self.clock.inner.finish().map_err(engine)?;
 				ready = self.clock.next(self.delay.is_zero())?;
 			}
 			if let Some(Timed {
@@ -753,7 +754,7 @@ impl Release {
 					self.skipped = skipped;
 					self.clock.push(frame, arrived, after_loss, track.source.take_heard())?;
 				}
-				Poll::Ready(Ok(Some(Event::Cut { .. }))) => self.clock.loss()?,
+				Poll::Ready(Ok(Some(Event::Cut { .. }))) => self.clock.inner.loss().map_err(engine)?,
 				Poll::Ready(Ok(Some(Event::GroupEnd | Event::FrameEnd { .. }))) => {}
 				Poll::Ready(Ok(None)) => self.feed = Feed::Ended,
 				Poll::Ready(Err(err)) => self.leave(err)?,
@@ -768,21 +769,30 @@ impl Release {
 	}
 
 	fn extrapolate(&mut self, waiter: &kio::Waiter) -> crate::Result<bool> {
-		let Some((timestamp, item)) = self.clock.estimate()? else {
+		let Some((timestamp, item)) = self.clock.inner.estimate().map_err(engine)? else {
 			self.estimate_timer = None;
 			return Ok(false);
 		};
 		let mut deadline = self
 			.jitter
-			.projected(&(), self.restarts + item.restart, timestamp.try_into()?)
-			.unwrap_or_else(|| item.read.saturating_add(self.delay));
-		if !self.clock.has_rate() {
-			deadline = deadline.max(item.arrived.max(self.subscribed).saturating_add(self.delay));
+			.projected(
+				&(),
+				self.restarts + item.restart,
+				moq_net::Timestamp::from_micros(timestamp.as_micros() as u64)?.try_into()?,
+			)
+			.unwrap_or_else(|| self.clock.to_kio(item.read).saturating_add(self.delay));
+		if !self.clock.inner.has_rate() {
+			deadline = deadline.max(
+				self.clock
+					.to_kio(item.arrived)
+					.max(self.subscribed)
+					.saturating_add(self.delay),
+			);
 		}
 		if poll_deadline(&mut self.estimate_timer, deadline, waiter).is_pending() {
 			return Ok(false);
 		}
-		self.clock.extrapolate(timestamp);
+		self.clock.inner.extrapolate().map_err(engine)?;
 		Ok(true)
 	}
 
@@ -884,11 +894,11 @@ impl Release {
 		self.skipped = 0;
 		self.estimate_timer = None;
 		if resume_clock {
-			self.clock.loss()?;
+			self.clock.inner.loss().map_err(engine)?;
 		} else {
 			self.lost = true;
-			self.restarts += self.clock.restarts + 1;
-			self.clock = Clock::default();
+			self.restarts += self.clock.inner.restarts() + 1;
+			self.clock = self.clock.renewed();
 		}
 		self.feed = Feed::Reading;
 		if let Some(pending) = self.pending.take() {

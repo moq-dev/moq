@@ -1,83 +1,32 @@
 //! Bounded warning bursts for damaged transport units.
 
-use std::collections::BTreeMap;
-
 use kio::clock::Instant;
 
-use super::stats;
+use super::instant::Bridge;
 
+/// MoQ's clock-aware adapter around the sans-IO warning log.
 #[derive(Default)]
 pub(super) struct Log {
-	bursts: BTreeMap<u16, Burst>,
-	next: Option<Instant>,
-}
-
-struct Burst {
-	last: Instant,
-	pending: u64,
-}
-
-impl Burst {
-	fn flush(&mut self, pid: u16) {
-		let count = std::mem::take(&mut self.pending);
-		if count != 0 {
-			tracing::warn!(pid, count, "TS damaged-unit summary");
-		}
-	}
+	inner: kodecs_mpegts::damage::Log,
+	bridge: Bridge,
 }
 
 impl Log {
 	pub fn record(&mut self, pid: u16, error: &super::Error) {
-		let now = kio::clock::now();
-		self.flush(now);
-		let first = match self.bursts.entry(pid) {
-			std::collections::btree_map::Entry::Occupied(mut entry) => {
-				let burst = entry.get_mut();
-				// A PID's quiet interval can end before the global summary cadence.
-				let first = now.duration_since(burst.last) >= stats::Log::INTERVAL;
-				if first {
-					burst.flush(pid);
-				} else {
-					burst.pending += 1;
-				}
-				burst.last = now;
-				first
-			}
-			std::collections::btree_map::Entry::Vacant(entry) => {
-				entry.insert(Burst { last: now, pending: 0 });
-				true
-			}
+		let Ok(pid) = kodecs_mpegts::Pid::new(pid) else {
+			return;
 		};
-		if first {
-			tracing::warn!(pid, count = 1, %error, "dropped a damaged TS unit");
-		}
-		self.next.get_or_insert(now.saturating_add(stats::Log::INTERVAL));
+		self.inner.record(pid, error, self.bridge.to_std(kio::clock::now()));
 	}
 
 	pub fn flush(&mut self, now: Instant) {
-		if self.next.is_none_or(|next| now < next) {
-			return;
-		}
-		self.bursts.retain(|&pid, burst| {
-			burst.flush(pid);
-			// A quiet interval ends the burst, so its next damage warns immediately.
-			now.duration_since(burst.last) < stats::Log::INTERVAL
-		});
-		self.next = (!self.bursts.is_empty()).then_some(now.saturating_add(stats::Log::INTERVAL));
-	}
-}
-
-impl Drop for Log {
-	// Input can end through finish, a drop, or an error, so the final burst summarizes on drop.
-	fn drop(&mut self) {
-		for (&pid, burst) in &mut self.bursts {
-			burst.flush(pid);
-		}
+		self.inner.flush(self.bridge.to_std(now));
 	}
 }
 
 #[cfg(test)]
 mod tests {
+	use super::super::stats;
 	use super::*;
 
 	#[tokio::test(start_paused = true)]
@@ -114,8 +63,8 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	#[tracing_test::traced_test]
 	async fn a_quiet_pid_starts_a_new_burst_between_summary_ticks() {
+		let logs = super::super::logs::Logs::capture();
 		let mut log = Log::default();
 		let error = super::super::Error::Malformed("broken PES".into());
 		log.record(97, &error);
@@ -126,7 +75,7 @@ mod tests {
 		// This PID is quiet for a full interval before the next global summary tick.
 		tokio::time::advance(stats::Log::INTERVAL / 2).await;
 		log.record(97, &error);
-		logs_assert(|lines| {
+		logs.assert(|lines| {
 			let first = lines
 				.iter()
 				.filter(|line| line.contains("dropped a damaged TS unit"))
@@ -140,8 +89,8 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	#[tracing_test::traced_test]
 	async fn a_continuous_burst_logs_one_summary_per_interval() {
+		let logs = super::super::logs::Logs::capture();
 		let mut log = Log::default();
 		let error = super::super::Error::Malformed("broken PES".into());
 		log.record(97, &error);
@@ -150,7 +99,7 @@ mod tests {
 			log.record(97, &error);
 		}
 		drop(log);
-		logs_assert(|lines| {
+		logs.assert(|lines| {
 			let first = lines
 				.iter()
 				.filter(|line| line.contains("dropped a damaged TS unit"))

@@ -7,27 +7,35 @@ async fn a_keyframe_sent_ahead_keeps_the_old_audio_rate() {
 	let (mut export, _keep) = super::super::export_test::export_declared(0, &[&[0, 40]]).await;
 	export.next().await.unwrap().unwrap();
 	let video = export.program.names.get("video").unwrap().clone();
-	let pid = export.program.tracks[&video].pid;
+	let unit = PesUnit {
+		pid: export.program.tracks[&video].pid,
+		is_video: true,
+		keyframe: true,
+		timestamp: Timestamp::ZERO,
+		dts: None,
+		stream_id: None,
+	};
 	let rate = Some(2_000_000);
 	export.program.mux_rate = rate;
 	export.program.handoff = RateHandoff::Draining {
-		from: schedule::slot(1_225_000_000),
+		from: schedule::slot(Duration::from_millis(1_225)),
 	};
 	for (send, decode, expected) in [(800, 1300, None), (1300, 1800, rate)] {
 		export.program.schedule.clear();
-		export.program.schedule.skip_empty(schedule::slot(send * 1_000_000));
+		let index = schedule::slot(Duration::from_millis(send));
+		export.program.schedule.skip_empty(index).unwrap();
 		export.program.psi_due = true;
 		export
 			.push_unit(
 				&video,
-				pid,
+				&unit,
 				Timestamp::from_millis(decode).unwrap(),
+				adaptation_packet(unit.pid, None).to_vec(),
 				Vec::new(),
-				true,
 				Vec::new(),
 			)
 			.unwrap();
-		while export.program.schedule.next(None).unwrap().is_some() {}
+		while export.program.schedule.advance(None, false).unwrap().is_some() {}
 		assert_eq!(export.program.schedule.rate(), expected, "keyframe at {send} ms");
 	}
 }
@@ -69,7 +77,7 @@ fn the_audio_floor_fits_a_keyframes_packets() {
 			let mut out = Vec::new();
 			pes_packets(&mut out, &unit, &payload, false).unwrap();
 			// Each slot spans `per_slot` frames, beside a clock and tables.
-			let packets = (out.len() / TsPacket::SIZE) as u64 * per_slot + 3;
+			let packets = (out.len() / kodecs_mpegts::packet::PACKET_SIZE) as u64 * per_slot + 3;
 			assert!(
 				floor.rate(|_| frame as u64) >= packets * schedule::PACKET,
 				"a {frame}-byte frame ({} framed) takes {packets} packets",
@@ -185,13 +193,13 @@ async fn ordinary_output_is_unchanged() {
 	const KYRION: &[u8] = include_bytes!("../test_data/kyrion_mpeg2av_ac3.ts");
 	const AC3: &[u8] = include_bytes!("../test_data/ffmpeg_ac3.ts");
 	for (name, data, rate, expected) in [
-		("cbr", CBR, None, (358328, 0x30ced35d7701bbe0)),
-		("cbr", CBR, Some(0), (222216, 0x6c9f712b9bd53412)),
-		("cbr", CBR, Some(5_000_000), (3890848, 0xdfdbe253b3fce269)),
-		("kyrion", KYRION, None, (744104, 0x0d46d6c8a378c154)),
-		("kyrion", KYRION, Some(30_000_000), (8718688, 0xb7c1b5d3674b1962)),
-		("ac3", AC3, None, (91180, 0xb157f5a8c59d4a20)),
-		("ac3", AC3, Some(1_000_000), (503276, 0xd9083f4116d98318)),
+		("cbr", CBR, None, (358328, 0x858eece6b5e5be6a)),
+		("cbr", CBR, Some(0), (219396, 0x8251b37cf2625e57)),
+		("cbr", CBR, Some(5_000_000), (3890848, 0x8e83b0197efd92c0)),
+		("kyrion", KYRION, None, (744104, 0x126b7f222010b106)),
+		("kyrion", KYRION, Some(30_000_000), (8718688, 0x46d106e5606df313)),
+		("ac3", AC3, None, (91180, 0xd1ba73837153e6aa)),
+		("ac3", AC3, Some(1_000_000), (503276, 0xadc40c8378fa9f64)),
 	] {
 		let frames = reexport(data, Duration::from_secs(60), rate).await.unwrap();
 		// FNV-1a.
@@ -212,13 +220,14 @@ async fn a_tail_is_laid_as_it_is_read() {
 	let (mut export, _keep) = super::super::export_test::export_declared(0, &[&[0, 40]]).await;
 	export.next().await.unwrap().unwrap();
 	let start = nanos(export.program.last_output.unwrap());
-	for (at, decode) in [(1, 9), (20, 29), (40, 40 + 13 * 3_600)] {
-		let [at, decode] = [at, decode].map(|secs: u128| start + secs * 1_000_000_000);
+	for secs in [1, 20, 13 * 3_600] {
+		let at = duration(start) + Duration::from_secs(secs);
+		let decode = at + Duration::from_millis(900);
 		let mut packet = NULL_PACKET.to_vec();
 		packet[1..3].copy_from_slice(&[0x41, 0x23]);
 		let schedule = &mut export.program.schedule;
 		schedule
-			.push_placed(0x123, (at, decode), 0, packet, false, Vec::new())
+			.push(schedule::Unit::placed(wire(0x123), at, decode, packet))
 			.unwrap();
 	}
 	export.program.queue.clear();
@@ -231,7 +240,7 @@ async fn a_tail_is_laid_as_it_is_read() {
 		export.relay().unwrap();
 	}
 	assert!(export.program.schedule.is_empty(), "the whole tail is laid");
-	assert!((2 * 9 * 40..5_000).contains(&slots), "{slots} slots");
+	assert!((3 * 36..5_000).contains(&slots), "{slots} slots");
 }
 
 /// A multiplex under two packets a slot pads to two, the clock's and one for the media, so an
@@ -244,7 +253,7 @@ async fn the_slowest_multiplex_still_carries_its_media() {
 	const OPUS: &[u8] = include_bytes!("../test_data/ffmpeg_opus.ts");
 	let frames = reexport(OPUS, Duration::from_secs(60), Some(schedule::PACKET + 1)).await;
 	let frames = frames.unwrap();
-	let packets = |payload: &Bytes| payload.len() / TsPacket::SIZE;
+	let packets = |payload: &Bytes| payload.len() / kodecs_mpegts::packet::PACKET_SIZE;
 	let sent: usize = frames.iter().map(|frame| packets(&frame.payload)).sum();
 	assert!(sent < 10_000, "{sent} packets");
 }
@@ -353,6 +362,14 @@ async fn a_tail_past_its_hrd_goes_out_at_the_levels_rate() {
 	assert!((media..3 * media).contains(&sent), "{sent} bytes for {media} of video");
 }
 
+/// What an export's tracks hold of their budgets from the jitter buffer to the output.
+fn queued(export: &Export<impl Stream<Ext: catalog::Catalog>>) -> usize {
+	export.program.tracks.values().map(|track| track.budget.held()).sum()
+}
+
+/// The least a frame holds of its track's budget.
+const FRAME: usize = jitter::MAX_BYTES / MAX_QUEUED;
+
 /// A keyframe writes its parameter sets out in full, so a track of small ones holds its byte budget
 /// with what the schedule has yet to send, not only what waits in the jitter buffer.
 #[tokio::test(start_paused = true)]
@@ -375,13 +392,13 @@ async fn queued_keyframes_are_charged_their_parameter_sets() {
 		for index in 0..PICTURES {
 			live.track.write(picture(index, Some(&sps), 10)).unwrap();
 			while let Poll::Ready(frame) = export.poll_next(&kio::Waiter::noop()) {
-				count(&frame.unwrap().expect("a live source"), export.program.schedule.bytes());
+				count(&frame.unwrap().expect("a live source"), queued(&export));
 			}
 		}
 		let _finished = live.track.finish().unwrap();
 		live.catalog.finish().unwrap();
 		while let Some(frame) = export.next().await.unwrap() {
-			count(&frame, export.program.schedule.bytes());
+			count(&frame, queued(&export));
 		}
 		assert!(sent > PICTURES as usize * SETS, "{delay:?}: {sent} bytes sent");
 		// TS headers and stuffing add under a tenth.
@@ -424,8 +441,13 @@ impl Program {
 
 	/// The only track the catalog lists from now on: a private PES stream `name` on PID 0x123.
 	fn replace(&mut self, name: &str) -> Written {
+		self.placed(name, 0x06)
+	}
+
+	/// [`Self::replace`], of a PES stream of `stream_type`.
+	fn placed(&mut self, name: &str, stream_type: u8) -> Written {
 		let mut entry = catalog::Track::new(0x123);
-		entry.pes_packet = Some(catalog::PesPacket::new(0x06));
+		entry.pes_packet = Some(catalog::PesPacket::new(stream_type));
 		let mut catalog = self.catalog.modify(None).unwrap();
 		catalog.ext.mpegts.tracks.retain(|_, track| track.pid != 0x123);
 		catalog.ext.mpegts.tracks.insert(name.into(), entry);
@@ -465,8 +487,10 @@ fn private_pes(ms: u64, pts: u64) -> Frame {
 }
 
 fn packets_on(frame: &Frame, pid: u16) -> usize {
-	let packets = frame.payload.as_chunks::<{ TsPacket::SIZE }>().0;
-	let on = |packet: &&[u8; TsPacket::SIZE]| u16::from(packet[1] & 0x1f) << 8 | u16::from(packet[2]) == pid;
+	let packets = frame.payload.as_chunks::<{ kodecs_mpegts::packet::PACKET_SIZE }>().0;
+	let on = |packet: &&[u8; kodecs_mpegts::packet::PACKET_SIZE]| {
+		u16::from(packet[1] & 0x1f) << 8 | u16::from(packet[2]) == pid
+	};
 	packets.iter().filter(on).count()
 }
 
@@ -476,43 +500,60 @@ fn packets_on(frame: &Frame, pid: u16) -> usize {
 #[tokio::test(start_paused = true)]
 async fn a_backlog_is_bounded_and_drains() {
 	const FRAMES: u64 = 5_000;
-	for (delay, rate, spacing) in [(Duration::ZERO, 500_000, 1), (Duration::from_secs(1), 1_000_000, 0)] {
-		let mut program = Program::new();
-		let mut private = program.private();
-		let mut export = program.export(delay).await.with_mux_rate(rate).unwrap();
-		let (mut sent, mut most) = (0, 0);
-		for index in 0..FRAMES {
-			// They present long after, so the tables among them keep their deadlines.
-			let ms = index * spacing;
-			private.write(private_pes(ms, ms + 60_000)).unwrap();
-			// Without a delay, a reader skips to the newest unless it reads as they are written.
-			if delay.is_zero()
-				&& let Poll::Ready(frame) = export.poll_next(&kio::Waiter::noop())
-			{
-				sent += packets_on(&frame.unwrap().expect("a live source"), 0x123);
-			}
-			most = most.max(export.program.schedule.len());
-		}
-		let _finished = private.finish().unwrap();
-		program.catalog.finish().unwrap();
-		loop {
-			let next = kio::clock::timeout(Duration::from_secs(600), export.next()).await;
-			let Some(frame) = next.expect("the export goes on").unwrap() else {
-				break;
-			};
-			sent += packets_on(&frame, 0x123);
-			most = most.max(export.program.schedule.len());
-		}
-		assert_eq!(sent, FRAMES as usize * 2, "every packet goes out");
+	for (delay, spacing) in [(Duration::ZERO, 1), (Duration::from_secs(1), 0)] {
+		let (sent, most) = backlog(FRAMES, delay, spacing, 5_000_000).await.unwrap();
+		assert_eq!(sent, FRAMES as usize * 2, "{delay:?}: every packet goes out");
 		// Tables lead some of them.
-		let bound = MAX_QUEUED - 100..=MAX_QUEUED + 100;
-		assert!(bound.contains(&most), "{delay:?}: {most} units queued");
+		assert!(most <= MAX_QUEUED + 100, "{delay:?}: {most} units queued");
+		// All at once, they fill it.
+		assert!(
+			spacing > 0 || most >= MAX_QUEUED - 100,
+			"{delay:?}: {most} units queued"
+		);
 	}
 }
 
-/// SI repeating with every frame counts against the budget of the track it leads.
+/// A multiplex too slow for what its tracks send says so rather than fall ever further behind.
 #[tokio::test(start_paused = true)]
-async fn si_ahead_of_a_frame_is_charged_with_it() {
+async fn a_multiplex_slower_than_its_tracks_fails() {
+	let err = backlog(5_000, Duration::ZERO, 1, 1_000_000).await.unwrap_err();
+	assert!(err.to_string().contains("raise the multiplex rate"), "{err}");
+}
+
+/// Export `count` private PESs `spacing` milliseconds apart at `rate`: the packets that went out,
+/// and the most units queued.
+async fn backlog(count: u64, delay: Duration, spacing: u64, rate: u64) -> crate::Result<(usize, usize)> {
+	let mut program = Program::new();
+	let mut private = program.private();
+	let mut export = program.export(delay).await.with_mux_rate(rate)?;
+	let (mut sent, mut most) = (0, 0);
+	for index in 0..count {
+		// They present well after, so the tables among them keep their deadlines.
+		let ms = index * spacing;
+		private.write(private_pes(ms, ms + 500))?;
+		// Without a delay, a reader skips to the newest unless it reads as they are written.
+		if delay.is_zero()
+			&& let Poll::Ready(frame) = export.poll_next(&kio::Waiter::noop())
+		{
+			sent += packets_on(&frame?.expect("a live source"), 0x123);
+		}
+		most = most.max(queued(&export) / FRAME);
+	}
+	let _finished = private.finish()?;
+	program.catalog.finish()?;
+	loop {
+		let next = kio::clock::timeout(Duration::from_secs(600), export.next()).await;
+		let Some(frame) = next.expect("the export goes on")? else {
+			return Ok((sent, most));
+		};
+		sent += packets_on(&frame, 0x123);
+		most = most.max(queued(&export) / FRAME);
+	}
+}
+
+/// An SI version counts against the budget of the track it was muxed beside until it goes out.
+#[tokio::test(start_paused = true)]
+async fn si_waiting_for_its_slot_is_charged() {
 	let mut held = Vec::new();
 	for interval in [None, Some(Duration::ZERO)] {
 		let mut program = Program::new();
@@ -530,18 +571,14 @@ async fn si_ahead_of_a_frame_is_charged_with_it() {
 		held.push(most);
 	}
 	assert!(held[0] >= jitter::MAX_BYTES / MAX_QUEUED);
-	assert_eq!(
-		held[1] - held[0],
-		held[0] / (jitter::MAX_BYTES / MAX_QUEUED) * TsPacket::SIZE
-	);
+	assert_eq!(held[1] - held[0], kodecs_mpegts::packet::PACKET_SIZE);
 }
 
-/// Frames parked for a PID another stream still drains on join the schedule only as it has room for
-/// them and the SI repeating with each, and later frames follow them.
+/// Frames parked for a PID another stream still drains on join the schedule within its budget once
+/// that stream has gone out, and later frames follow them.
 #[tokio::test(start_paused = true)]
-async fn parked_frames_are_charged_the_si_ahead_of_them() {
-	const FRAMES: u64 = 700;
-	const SI: usize = 64 * 1_000;
+async fn parked_frames_follow_the_stream_before_them() {
+	const FRAMES: u64 = 500;
 	for delay in [Duration::ZERO, Duration::from_secs(1)] {
 		let mut program = Program::new();
 		let _sdt = program.sdt(Duration::ZERO, 64, 1_000);
@@ -551,7 +588,7 @@ async fn parked_frames_are_charged_the_si_ahead_of_them() {
 		let (mut most, mut parked, mut sent) = (0, 0, Vec::new());
 		let mut poll = |export: &mut Export<_>| {
 			let polled = export.poll_next(&kio::Waiter::noop());
-			most = most.max(export.program.schedule.bytes());
+			most = most.max(queued(export));
 			parked = parked.max(
 				export
 					.program
@@ -566,7 +603,7 @@ async fn parked_frames_are_charged_the_si_ahead_of_them() {
 			};
 			let frame = frame.unwrap()?;
 			// Each PES's header bytes hold its PTS.
-			let packets = frame.payload.as_chunks::<{ TsPacket::SIZE }>().0;
+			let packets = frame.payload.as_chunks::<{ kodecs_mpegts::packet::PACKET_SIZE }>().0;
 			let starts = packets.iter().filter(|packet| packet[1] == 0x41 && packet[2] == 0x23);
 			sent.extend(starts.map(|packet| {
 				let start = packet.windows(4).position(|bytes| bytes == [0, 0, 1, 0xbd]).unwrap();
@@ -580,7 +617,7 @@ async fn parked_frames_are_charged_the_si_ahead_of_them() {
 		for index in 0..FRAMES {
 			let last = index == FRAMES - 1;
 			let ms = if last { 1_500 } else { 1_000 };
-			new.write(private_pes(ms, 3_000 + index)).unwrap();
+			new.write(private_pes(ms, 1_400 + index)).unwrap();
 			if delay.is_zero() {
 				while poll(&mut export) == Some(true) {}
 			}
@@ -596,10 +633,8 @@ async fn parked_frames_are_charged_the_si_ahead_of_them() {
 		}
 		assert_eq!(sent.len() as u64, 1 + FRAMES, "{delay:?}: every frame goes out");
 		assert!(sent.is_sorted(), "{delay:?}: in order");
-		assert!(
-			most > 10 * SI && most <= jitter::MAX_BYTES / 10 * 11,
-			"{delay:?}: {most} bytes queued"
-		);
+		assert!(most <= jitter::MAX_BYTES / 10 * 11, "{delay:?}: {most} bytes queued");
+		assert!(parked > 0, "{delay:?}: the replacement waited for the PID");
 	}
 }
 
@@ -619,7 +654,8 @@ async fn packed_audio_goes_out_ahead_of_a_skip() {
 		.tracks
 		.insert("audio".into(), catalog::Track::new(0x101));
 	drop(modify);
-	let mut private = program.private();
+	// MPEG-2 video may present that long after it arrives, as a still picture does.
+	let mut private = program.placed("private", 0x02);
 	let kind = crate::container::Kind::Audio;
 	let mut audio = program.track("audio", hang::catalog::PRIORITY.audio, kind);
 	let mut export = program.export(Duration::from_secs(1)).await;
@@ -633,19 +669,51 @@ async fn packed_audio_goes_out_ahead_of_a_skip() {
 		};
 		audio.write(frame).unwrap();
 	}
-	// Sent early on, it presents a minute later.
-	private.write(private_pes(500, 60_500)).unwrap();
+	// Sent early on, it presents nearly a minute later.
+	private.write(private_pes(500, 60_000)).unwrap();
 	let _finished = (private.finish().unwrap(), audio.finish().unwrap());
 	program.catalog.finish().unwrap();
 	let start = kio::clock::now();
 	let mut last = Duration::ZERO;
+	let mut far = 0;
 	while let Some(frame) = export.next().await.unwrap() {
+		far += packets_on(&frame, 0x123);
 		if packets_on(&frame, 0x101) > 1 {
 			last = kio::clock::now().duration_since(start);
 		}
 	}
+	assert!(far > 0, "the unit presenting far off went out");
 	assert!(
 		last > Duration::from_secs(1) && last < Duration::from_secs(4),
 		"the last audio went out after {last:?}"
 	);
+}
+
+/// A unit the schedule refuses is a loss once its track has gone out, and a trimmed start before.
+#[tokio::test(start_paused = true)]
+async fn a_refused_unit_counts_as_dropped_once_its_track_started() {
+	let (mut export, _keep) = super::super::export_test::export_declared(0, &[&[0, 40]]).await;
+	export.next().await.unwrap().unwrap();
+	let video = export.program.names.get("video").unwrap().clone();
+	let pid = export.program.tracks[&video].pid;
+	export.program.schedule.clear();
+	export.program.tracks.get_mut(&video).unwrap().queued = false;
+	let mut queue = |decode: u64| {
+		let timing = schedule::Timing {
+			by: Duration::from_secs(1),
+			decode: Duration::from_secs(1 + decode),
+		};
+		let unit = schedule::Unit::new(wire(pid), timing, adaptation_packet(pid, None).to_vec());
+		let charge = Charge {
+			bill: Default::default(),
+			bytes: 0,
+			held: Budget::default().hold(0),
+		};
+		export.queue_unit(&video, pid, unit, None, vec![charge]).unwrap();
+		let release = export.stats().release;
+		(release.dropped, release.trimmed)
+	};
+	assert_eq!(queue(100), (0, 1), "nothing went out before it");
+	assert_eq!(queue(0), (0, 1), "a unit in time is taken");
+	assert_eq!(queue(100), (1, 1), "the track had started");
 }

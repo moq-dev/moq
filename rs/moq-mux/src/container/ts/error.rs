@@ -95,17 +95,34 @@ impl From<crate::Error> for Error {
 	}
 }
 
-impl From<super::schedule::Error> for Error {
-	fn from(err: super::schedule::Error) -> Self {
-		match err {
-			super::schedule::Error::Unset => Self::Malformed(err.to_string()),
-			err => Self::Unsupported(err.to_string()),
+/// Every error of the schedule is about what the multiplex or a receiver has room for.
+pub(super) fn unscheduled(err: kodecs_mpegts::schedule::Error) -> Error {
+	Error::Unsupported(err.to_string())
+}
+
+/// Translate diagnostics privately. The engine's types never appear in the public API.
+pub(super) fn engine(err: kodecs_mpegts::Error) -> Error {
+	use kodecs_mpegts::{Error as E, LimitKind, VideoTimingKind};
+	match err {
+		E::Malformed(message) => Error::Malformed(message),
+		E::MultiplePrograms { programs } => Error::MultiplePrograms { programs },
+		E::MissingProgram { program, programs } => Error::MissingProgram { program, programs },
+		E::InvalidObject => Error::InvalidObject,
+		E::PacketSize(size) => Error::PacketSize(size),
+		E::MissingClock { when } => Error::Unsupported(format!(
+			"{when} without a PAT and PMT naming the MPEG-TS PCR PID, and the catalog declares no `pcrPid`; import with `--pcr-pid` to declare it"
+		)),
+		E::VideoTiming {
+			kind: VideoTimingKind::UnsupportedMultilayer,
+			..
 		}
+		| E::Limit(LimitKind::ReleaseClockBuffer) => Error::Unsupported(err.to_string()),
+		E::VideoTiming { .. } | E::MissingTimestampAnchor | E::Limit(_) => Error::Malformed(err.to_string()),
+		err => Error::Unsupported(err.to_string()),
 	}
 }
 
-// Flattened to its message so `mpeg2ts` stays out of this crate's public API. The export meets it
-// only on a value out of a field's range.
+// Remove this shipped conversion and the dependency in 0.23.
 impl From<mpeg2ts::Error> for Error {
 	fn from(err: mpeg2ts::Error) -> Self {
 		Self::Malformed(crate::error::message(err))

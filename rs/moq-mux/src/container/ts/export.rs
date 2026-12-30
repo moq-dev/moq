@@ -26,22 +26,24 @@ use std::sync::Arc;
 use std::task::{Poll, ready};
 use std::time::Duration;
 
+use super::error::engine;
 use bytes::Bytes;
 use hang::catalog::{AudioCodec, AudioConfig, Container, VideoCodec, VideoConfig};
-use mpeg2ts::es::StreamId;
-use mpeg2ts::es::StreamType;
-use mpeg2ts::time::Timestamp as TsTimestamp;
-use mpeg2ts::ts::payload::{Bytes as TsBytes, Pat, Pes, Section};
-use mpeg2ts::ts::{
-	AdaptationField, ContinuityCounter, Pid, ProgramAssociation, TransportScramblingControl, TsHeader, TsPacket,
-	TsPacketWriter, TsPayload, VersionNumber, WriteTsPacket,
+use kodecs_mpegts::packet::StreamType;
+use kodecs_mpegts::packet::VersionNumber;
+use kodecs_mpegts::si::is_complete_section;
+pub(super) use kodecs_mpegts::write::NULL_PACKET;
+use kodecs_mpegts::{
+	Pid, clock,
+	write::{self, PesPacket, unwrap_pts},
 };
-
 use moq_net::Timestamp;
 use rustc_hash::FxHashMap;
 
 use super::catalog::Catalog as _;
-use super::error::{Context, Error, Result, bail_unsupported, ensure, ensure_supported, malformed, unsupported};
+use super::error::{
+	Context, Error, Result, bail_unsupported, ensure, ensure_supported, malformed, unscheduled, unsupported,
+};
 use crate::catalog::Stream;
 use crate::catalog::hang::Catalog;
 use crate::codec::annexb::InBandCodec;
@@ -58,7 +60,9 @@ use super::adts;
 use super::catalog;
 use super::psi;
 use super::release::{Spread, poll_deadline};
-use super::schedule::{self, Buffer, Pace, Schedule};
+use kodecs_mpegts::schedule::{self, Buffer, Pace, Schedule};
+
+use super::budget::{Budget, Charge, Held as Reserved};
 
 mod select;
 pub use select::{TrackFilter, TrackKind};
@@ -67,7 +71,7 @@ pub use select::{TrackFilter, TrackKind};
 /// declares, for the send-ahead that comes out of the delay, network variation and uneven polling.
 const MARGIN: Duration = Duration::from_secs(1);
 /// PID of the single program's PMT.
-const PMT_PID: u16 = 0x1000;
+pub(super) const PMT_PID: u16 = 0x1000;
 /// First elementary-stream PID; each track gets the next one.
 const FIRST_ES_PID: u16 = 0x1001;
 /// Re-emit PAT/PMT at least this often (wall-clock of the media) for tune-in.
@@ -88,16 +92,9 @@ const _: () = assert!(schedule::LEAD.as_nanos() * 90_000 / 1_000_000_000 >= MAX_
 /// The earliest DTS the schedule carries, in signed 90 kHz ticks: the longest reorder span before
 /// the timeline's zero, where a declared group's leading frames may decode.
 const EARLIEST_DTS: Floor = Floor::At(-(MAX_REORDER as i128));
-/// A null packet: PID 0x1FFF, payload only, all stuffing. Its continuity counter
-/// is don't-care (ISO 13818-1), so one template serves every one.
-pub(super) const NULL_PACKET: [u8; TsPacket::SIZE] = {
-	let mut packet = [0xff; TsPacket::SIZE];
-	packet[0] = 0x47;
-	packet[1] = 0x1f;
-	packet[2] = 0xff;
-	packet[3] = 0x10;
-	packet
-};
+/// The longest a receiver holds most data before decoding it (H.222.0 2.4.2.7), so a longer
+/// [`schedule::Unit`] is refused.
+const HOLD: Duration = Duration::from_secs(1);
 /// Upper bound on an accepted multiplex rate, in bits per second: far above any
 /// broadcast contribution multiplex, while bounding one slot's null allocation
 /// to a few megabytes.
@@ -226,6 +223,56 @@ impl AudioFloor {
 	}
 }
 
+/// Each elementary stream's access units and silence, by PID, on the PCR the export writes.
+#[derive(Default)]
+struct Liveness {
+	streams: clock::Liveness,
+	/// The last PCR written, forgotten at a break so no interval spans one.
+	pcr: Option<u64>,
+	/// PCR ticks written since the first, if one was.
+	elapsed: Option<u64>,
+}
+
+impl Liveness {
+	/// Every forward step counts, including the jump across a media gap longer than the backfill
+	/// covers: the clock breaks only where [`Self::discontinuity`] says so.
+	fn pcr(&mut self, pcr: u64) {
+		let step = self.pcr.replace(pcr).map_or(0, |last| clock::step(last, pcr));
+		*self.elapsed.get_or_insert(0) += step;
+	}
+
+	fn discontinuity(&mut self) {
+		self.pcr = None;
+	}
+
+	/// Where a silence is counted from: the clock's start, before its first PCR.
+	fn now(&self) -> Option<u64> {
+		Some(self.elapsed.unwrap_or(0))
+	}
+
+	fn register(&mut self, pid: u16) {
+		if let Ok(pid) = Pid::new(pid) {
+			self.streams.register(pid, self.now());
+		}
+	}
+
+	fn retire(&mut self, pid: u16) {
+		if let Ok(pid) = Pid::new(pid) {
+			self.streams.retire(pid);
+		}
+	}
+
+	fn delivered(&mut self, pid: u16, units: u64) {
+		if let Ok(pid) = Pid::new(pid) {
+			self.streams.delivered(pid, units, self.now());
+		}
+	}
+
+	fn stream(&self, pid: u16) -> (u64, Option<Duration>) {
+		Pid::new(pid).map_or((0, None), |pid| self.streams.stream(pid, self.elapsed))
+	}
+}
+
 /// Subscribe to a broadcast and produce an MPEG-TS byte stream.
 ///
 /// Use [`poll_next`](Self::poll_next) to pull runs of TS packets paced on the PCR grid. The
@@ -260,6 +307,8 @@ where
 	caught_up: Option<kio::clock::Instant>,
 	/// The current slot, whose bytes may leave across several reads.
 	spread: Option<(Spread, Tally)>,
+	/// Frames of units the schedule refused after their track's first was queued.
+	refused: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -313,17 +362,18 @@ where
 
 	names: Names,
 	tracks: HashMap<Name, Track>,
-	/// SI muxed with frames still packed, which rides ahead of the next unit queued, so it
-	/// goes out in the order it was written.
-	tables: Vec<u8>,
-	/// What [`Self::tables`] hold of their tracks' budgets.
-	tables_held: Vec<schedule::Charge>,
+	/// What each SI version handed to the schedule holds of the budget of the track muxed with it,
+	/// until the slot it takes over in is laid.
+	si_held: Vec<(u128, Reserved)>,
 	/// The program tables are due ahead of the next unit queued.
 	psi_due: bool,
 	/// The program tables changed, so the next frame muxed is a tune-in point that leads with them.
 	revised: bool,
 	/// The next continuity counter per PID, numbered as packets go out.
-	counters: FxHashMap<u16, u8>,
+	counters: FxHashMap<Pid, u8>,
+	/// The counters of the program this one took over from. SI counts on from them, as its
+	/// sections went out whole, where a stream flags a break ([`Export::breaks`]).
+	continued: FxHashMap<Pid, u8>,
 	/// PMT program-level descriptors captured on import, re-emitted in the PMT.
 	program_descriptors: Vec<catalog::Descriptor>,
 	/// Transport/service identity captured on import, used to rebuild a consistent
@@ -347,7 +397,7 @@ where
 
 	/// Program tables, built once the track layout is known and revised as it changes.
 	psi: Option<Psi>,
-	/// Media timestamp of the last PAT/PMT emission ([`due`]).
+	/// Media timestamp where the AAC program config elements last repeated ([`due`]).
 	last_psi: Option<Timestamp>,
 	/// Program generation being muxed; source counters are local to each rendition.
 	epoch: u64,
@@ -355,7 +405,7 @@ where
 	emitted_epoch: u64,
 	pcr_discontinuity: bool,
 	/// Lays the muxed packets onto the PCR grid.
-	schedule: Schedule,
+	schedule: Schedule<Charge>,
 	/// Read each track from the oldest group the delay still reaches, rather than the live
 	/// edge: a test exporting a broadcast it wrote whole.
 	replay: bool,
@@ -405,7 +455,7 @@ where
 	/// The first track retired with nothing written of what it read, which fails the export's end.
 	empty: Option<Name>,
 	/// Each elementary stream's access units and silence on the PCR returned ([`Export::stats`]).
-	liveness: super::import::Liveness,
+	liveness: Liveness,
 	/// Warns while the video is rotated.
 	rotation: crate::container::rotation::Unsupported,
 }
@@ -456,11 +506,11 @@ struct Tally {
 	/// The frame's PCR in 27 MHz ticks.
 	pcr: u64,
 	/// The PID of each access unit whose packets begin in the frame.
-	units: Vec<u16>,
-	/// The last program tables to finish in the frame.
-	tables: Option<Laid>,
+	units: Vec<Pid>,
+	/// The program tables the frame puts in force.
+	tables: Option<Arc<schedule::Psi>>,
 	/// Charges ordered by how many packets need to go out to complete their unit.
-	charges: schedule::Completions,
+	charges: schedule::Completions<Charge>,
 }
 
 /// A video frame waiting on a decode clock, with the codec config it was read under.
@@ -521,7 +571,7 @@ struct Queued {
 	/// Counts its payload once the unit carrying it goes out.
 	bill: moq_net::stats::Bill,
 	/// What it holds of [`Track::budget`] once the jitter buffer let it go.
-	held: schedule::Held,
+	held: Reserved,
 }
 
 /// The PES an audio frame may share ([`Track::pack_start`]): the place of its first frame on
@@ -616,6 +666,8 @@ struct Track {
 	/// The last frame's decode time, its jitter buffer key ([`Self::release_key`]) and the PES
 	/// it may share.
 	released: Option<(Timestamp, Timestamp, Option<PesStart>)>,
+	/// Whether the schedule took a unit of it.
+	queued: bool,
 	/// The earliest next video DTS, inherited from the previous PID holder
 	/// until this track queues its first video frame.
 	decode_floor: Floor,
@@ -623,11 +675,11 @@ struct Track {
 	largest: usize,
 	/// What its frames hold from the jitter buffer until the output carrying them has gone out,
 	/// charged as they were there: payload and parameter sets, which a keyframe writes out in full.
-	/// Each counts for a [`MAX_QUEUED`]th at least, and the SI muxed ahead of it on its own.
-	budget: schedule::Budget,
+	/// Each counts for a [`MAX_QUEUED`]th at least, and the SI muxed with it on its own.
+	budget: Budget,
 	/// What its [`Self::parked`] frames hold, apart from [`Self::budget`], which they join as they
 	/// join the schedule.
-	waiting: schedule::Budget,
+	waiting: Budget,
 	/// How long the last frame muxed lasts, if it may share a PES ([`Self::samples`]).
 	cadence: Option<Duration>,
 	/// How far its program's schedule runs ahead of the media's timeline ([`Schedule::origin`]).
@@ -695,10 +747,11 @@ impl Track {
 			padded: false,
 			pack: None,
 			released: None,
+			queued: false,
 			decode_floor: EARLIEST_DTS,
 			largest: 0,
-			budget: schedule::Budget::default(),
-			waiting: schedule::Budget::default(),
+			budget: Budget::default(),
+			waiting: Budget::default(),
 			cadence: None,
 			origin,
 		}
@@ -1065,13 +1118,13 @@ impl Track {
 		}
 		let frame = self.cadence.filter(|frame| !frame.is_zero())?;
 		let buffer = self.buffer()?;
-		let slots = schedule::ahead(Some(&buffer), schedule::slot(delay.as_nanos())) + 1;
+		let slots = schedule::ahead(Some(&buffer), schedule::slot(delay)) + 1;
 		let room = buffer
 			.size?
 			.checked_sub(PES_PREFIX_LEN + PES_OPTIONAL_LEN)?
 			.min(usize::from(u16::MAX) - PES_OPTIONAL_LEN);
 		let fit = (room / self.largest).max(1) as u128;
-		let spans = ((delay / 2).as_nanos() / frame.as_nanos() + 1).min(fit);
+		let spans = (self.pack_span(delay).as_nanos() / frame.as_nanos() + 1).min(fit);
 		// Whole PESs of earlier frames may still sit in B as this one starts to arrive.
 		let span = (slots + 1) * PCR_INTERVAL.as_nanos();
 		let held = span.div_ceil(frame.as_nanos()) + spans;
@@ -1083,13 +1136,23 @@ impl Track {
 		// within it ([`Self::pack_start`]), so the last before B's multiple may be shorter.
 		let pes = |frames: u128| {
 			let bytes = frames as usize * self.largest + PES_PREFIX_LEN + PES_OPTIONAL_LEN + FLAGS_FIELD_LEN + pcrs;
-			(bytes.div_ceil(schedule::PAYLOAD) as u128, frames * frame.as_nanos())
+			(bytes.div_ceil(schedule::PAYLOAD), duration(frames * frame.as_nanos()))
 		};
 		let cycle = (0..fit)
 			.step_by(spans as usize)
 			.map(|at| pes(spans.min(fit - at)))
 			.collect();
-		Some(schedule::Demand { slots, cycle })
+		Some(schedule::Demand {
+			pid: wire(self.pid),
+			slots,
+			cycle,
+		})
+	}
+
+	/// How far past its first frame's decode time a PES packed under `delay` may run: half the
+	/// delay, and no longer than a receiver may hold its last frame.
+	fn pack_span(&self, delay: Duration) -> Duration {
+		(delay / 2).min(HOLD.saturating_sub(self.drain()))
 	}
 
 	/// The PSI repetition slot a PES of the track keeps to, if any. AAC with a program config
@@ -1114,7 +1177,7 @@ impl Track {
 		let place = place(timestamp, samples, rate);
 		let frame = 1_000_000_000 * u128::from(samples) / u128::from(rate);
 		let behind = place % self.fit(len, frame).1;
-		let spans = (delay / 2).as_nanos() / frame.max(1) + 1;
+		let spans = self.pack_span(delay).as_nanos() / frame.max(1) + 1;
 		Some((place - behind % spans, self.psi_slot(timestamp)))
 	}
 
@@ -1135,7 +1198,7 @@ impl Track {
 		if delay.is_zero() || self.kind.placed() {
 			return Duration::ZERO;
 		}
-		let slots = schedule::ahead(self.buffer().as_ref(), schedule::slot(delay.as_nanos()));
+		let slots = schedule::ahead(self.buffer().as_ref(), schedule::slot(delay));
 		PCR_INTERVAL * u32::try_from(slots).unwrap_or(u32::MAX)
 	}
 
@@ -1486,7 +1549,8 @@ impl Timing {
 		let start = decode.min(last.unwrap_or(decode)).saturating_sub(ahead);
 		// Its PES header and stuffing are left out, so this never overstates what it sends.
 		let packets = bytes.div_ceil(schedule::PAYLOAD).max(1) as u128;
-		let passed = packets * TsPacket::SIZE as u128 * 8 * 1_000_000_000 / u128::from(level.rx(hrd.bit_rate).max(1));
+		let passed = packets * kodecs_mpegts::packet::PACKET_SIZE as u128 * 8 * 1_000_000_000
+			/ u128::from(level.rx(hrd.bit_rate).max(1));
 		self.load.free = self.load.free.max(start) + passed;
 		if self.load.free > decode && !std::mem::replace(&mut self.load.over, true) {
 			tracing::debug!(bit_rate = hrd.bit_rate, "the HRD's rate cannot drain the video");
@@ -1516,16 +1580,15 @@ impl Timing {
 			Some(hrd) => (hrd.bit_rate, hrd.cpb_size),
 			None => (level.bit_rate, level.cpb),
 		};
-		Some(Buffer {
-			rate: level.rx(bit_rate),
-			leak: Some(level.leak),
-			size: Some(usize::try_from(cpb / 8).unwrap_or(usize::MAX)),
-			transport: 512,
-			reach: match hrd {
-				Some(hrd) => fill(hrd.cpb_size, hrd.bit_rate),
-				None => fill(level.cpb, level.leak),
-			},
-		})
+		let reach = match hrd {
+			Some(hrd) => fill(hrd.cpb_size, hrd.bit_rate),
+			None => fill(level.cpb, level.leak),
+		};
+		Some(
+			Buffer::new(level.rx(bit_rate))
+				.with_leak(level.leak)
+				.with_decoder(usize::try_from(cpb / 8).unwrap_or(usize::MAX), reach),
+		)
 	}
 
 	/// How long the CPB of the HRD a padded output keeps to takes to fill at its rate: how far
@@ -1591,10 +1654,10 @@ impl Kind {
 			// Half-rate MPEG-2 BC audio (< 32 kHz) re-announces as 0x04; the full rates are
 			// MPEG-1 (0x03). The catalog sample rate came from the frame header, so the mapping
 			// is faithful.
-			Kind::Mp2 { sample_rate } if *sample_rate < 32000 => StreamType::Mpeg2HalvedSampleRateAudio as u8,
+			Kind::Mp2 { sample_rate } if *sample_rate < 32000 => StreamType::Mpeg2Audio as u8,
 			Kind::Mp2 { .. } => StreamType::Mpeg1Audio as u8,
-			Kind::Ac3 => StreamType::DolbyDigitalUpToSixChannelAudio as u8,
-			Kind::Eac3 => StreamType::DolbyDigitalPlusUpTo16ChannelAudioForAtsc as u8,
+			Kind::Ac3 => StreamType::Ac3 as u8,
+			Kind::Eac3 => StreamType::Eac3 as u8,
 			Kind::Verbatim { stream_type, .. } | Kind::PesPacket { stream_type } => *stream_type,
 		}
 	}
@@ -1649,9 +1712,9 @@ impl Kind {
 }
 
 /// The program tables: the PAT, fixed for the program's life but for its network entry and the
-/// PID it names for the PMT, and the PMT, which lists the streams on the air. The schedule lays
-/// them as they stand when each copy begins to go out ([`Schedule::set_psi`]), so a change is one
-/// update of this state, and a revision overtaken before any copy of it began takes no version.
+/// PID it names for the PMT, and the PMT, which lists the streams on the air. Each change goes to
+/// the schedule as a version of its own ahead of the next unit ([`Schedule::lead`]), which the
+/// schedule repeats once it has gone out.
 struct Psi {
 	/// The source's `transport_stream_id`, so the rebuilt PAT stays consistent with the carried SI.
 	transport_stream_id: u16,
@@ -1660,25 +1723,20 @@ struct Psi {
 	/// PID the PMT rides on: the source's original (preserved from the service
 	/// record) or the synthesized [`PMT_PID`] for a media-only source.
 	pmt_pid: u16,
-	/// The PID the catalog moved the PMT to, which it takes once no copy of the tables is on its
-	/// way ([`Export::follow_pmt`]).
+	/// The PID the catalog moved the PMT to, which it takes once no stream is on it
+	/// ([`Export::follow_pmt`]).
 	moving: Option<u16>,
 	/// The PIDs the PMT rode before, which no stream takes: a receiver may still read them as
 	/// the PMT's.
 	left: Vec<u16>,
-	/// The PMT the last tables handed to the schedule listed: the streams the next copy adds.
-	led: Option<psi::Pmt>,
-	/// The tables last set on the schedule, and the PIDs they flag a break on.
-	stated: Option<(Laid, Vec<u16>)>,
-	/// The tables of the last copy to begin going out, whose version the next change follows.
-	laid: Option<Laid>,
-	/// The tables of each copy begun and not yet finished, oldest first.
-	sending: VecDeque<Laid>,
-	/// The last tables returned.
-	out: Option<Laid>,
+	/// The versions handed to the schedule, oldest first, from the last one returned if any was
+	/// ([`Self::out`]). The next change follows the newest.
+	versions: VecDeque<(Arc<schedule::Psi>, Laid)>,
+	/// The first of [`Self::versions`] has been returned.
+	out: bool,
 }
 
-/// Program tables as a copy of them goes out: the PMT and the PAT, each at its version.
+/// One version of the program tables: the PMT and the PAT, each at a version of its own.
 #[derive(Clone)]
 struct Laid {
 	version: VersionNumber,
@@ -1703,16 +1761,34 @@ impl Psi {
 			.filter(|&pcr| self.pmt.streams.iter().all(|es| es.pid.as_u16() != pcr))
 	}
 
+	/// The newest tables handed to the schedule.
+	fn led(&self) -> Option<&(Arc<schedule::Psi>, Laid)> {
+		self.versions.back()
+	}
+
+	/// The last tables returned.
+	fn returned(&self) -> Option<&Laid> {
+		self.versions.front().filter(|_| self.out).map(|(_, laid)| laid)
+	}
+
+	/// The output put `tables` in force.
+	fn returns(&mut self, tables: &Arc<schedule::Psi>) {
+		if let Some(at) = self.versions.iter().position(|(psi, _)| Arc::ptr_eq(psi, tables)) {
+			self.versions.drain(..at);
+			self.out = true;
+		}
+	}
+
 	/// The tables as they stand, listing the network entry when `network`. Each table that
-	/// differs from the last laid goes out at the version after that one's own, `first` (the PMT's
+	/// differs from the last led goes out at the version after that one's own, `first` (the PMT's
 	/// and the PAT's) before any has: the PAT changes only with its network entry or PMT PID.
 	fn current(&self, network: bool, first: (VersionNumber, VersionNumber)) -> Result<Laid> {
 		let next = |mut version: VersionNumber| {
 			version.increment();
 			version
 		};
-		let (version, pat_version, pat) = match &self.laid {
-			Some(laid) => {
+		let (version, pat_version, pat) = match self.led() {
+			Some((_, laid)) => {
 				let version = match laid.pmt == self.pmt {
 					true => laid.version,
 					false => next(laid.version),
@@ -1759,19 +1835,22 @@ fn encode_pat(
 	network: bool,
 	version: VersionNumber,
 ) -> Result<Bytes> {
-	let network = network.then(|| ProgramAssociation {
-		program_num: 0,
-		program_map_pid: Pid::new(NIT_PID).expect("a valid PID"),
+	let network = network.then(|| kodecs_mpegts::psi::Association {
+		program_number: 0,
+		pmt_pid: Pid::new(NIT_PID).expect("a valid PID"),
 	});
-	let program = ProgramAssociation {
-		program_num: program_number,
-		program_map_pid: Pid::new(pmt_pid)?,
+	let program = kodecs_mpegts::psi::Association {
+		program_number,
+		pmt_pid: Pid::new(pmt_pid).map_err(engine)?,
 	};
-	psi::encode_pat(&Pat {
-		transport_stream_id,
-		version_number: version,
-		table: network.into_iter().chain([program]).collect(),
-	})
+	kodecs_mpegts::psi::encode_pat(
+		&kodecs_mpegts::psi::Pat {
+			transport_stream_id,
+			programs: network.into_iter().chain([program]).collect(),
+		},
+		version,
+	)
+	.map_err(engine)
 }
 
 /// Per-frame PES descriptor (everything but the payload bytes).
@@ -1801,7 +1880,7 @@ struct Pack {
 	/// Each frame's decode nanoseconds and bytes, which leave the decoder buffer as it decodes.
 	frames: Vec<(u128, usize)>,
 	/// What each frame's payload counts once the PES goes out.
-	charges: Vec<schedule::Charge>,
+	charges: Vec<Charge>,
 	/// The frames' samples so far, and their sample rate.
 	samples: u64,
 	rate: u32,
@@ -1910,8 +1989,7 @@ impl SiTrack {
 		}
 	}
 
-	/// How often an ordinary table repeats, on the media timeline and on the schedule's grid. A
-	/// declared interval is its limit, and a copy goes out within its period, so a period of half
+	/// How often the schedule repeats an ordinary table. A declared interval is its limit, and a copy goes out within its period, so a period of half
 	/// of it keeps two copies inside the limit.
 	fn cadence(interval: Option<Duration>) -> Duration {
 		interval.map_or(PSI_INTERVAL, |limit| limit / 2)
@@ -2091,9 +2169,8 @@ impl SiTrack {
 		);
 	}
 
-	/// Take a due snapshot, keeping revisions and repeats on their respective cadence. Ordinary
-	/// tables repeat on the media timeline as PAT and PMT do, which the schedule's grid fills in
-	/// between on the wire ([`Self::cadence`]); clock values never repeat unchanged.
+	/// Take a due revision. The schedule repeats it from there, but for a clock value, which is
+	/// never sent twice. One with no sections withdraws what the schedule repeats.
 	fn emit(&mut self, timestamp: Timestamp) -> Option<Vec<Bytes>> {
 		self.advance(timestamp);
 		let interval = self.interval.unwrap_or(PSI_INTERVAL);
@@ -2104,8 +2181,8 @@ impl SiTrack {
 			} else {
 				si_due(timestamp, self.last_emit, floor)
 			};
-		let repeat = !self.clock && due(timestamp, self.last_emit, Self::cadence(self.interval));
-		if self.active.is_empty() || !(revision || repeat) {
+		let nothing = self.active.is_empty() && (self.clock || self.last_emit.is_none());
+		if nothing || !revision {
 			return None;
 		}
 		self.dirty = false;
@@ -2123,14 +2200,6 @@ impl<S: Stream> Program<S>
 where
 	S::Ext: catalog::Catalog,
 {
-	/// The SI waiting for the next unit queued, which holds its budget from here on.
-	fn take_tables(&mut self) -> Vec<u8> {
-		for held in self.tables_held.drain(..) {
-			self.schedule.bill(held);
-		}
-		std::mem::take(&mut self.tables)
-	}
-
 	/// Whether no frame may join the schedule until some of it goes out: a track holds its whole
 	/// budget there.
 	fn full(&self) -> bool {
@@ -2157,8 +2226,8 @@ where
 		let (Some(rate), Some(psi)) = (self.mux_rate, &self.psi) else {
 			return false;
 		};
-		// The schedule counts only the SI its grid repeats ([`Export::mux`]).
-		if (self.si.values()).any(|si| si.clock || SiTrack::cadence(si.interval).is_zero()) {
+		// The schedule counts only the SI it repeats, and a clock table's versions go out once.
+		if self.si.values().any(|si| si.clock) {
 			return false;
 		}
 		let clock = psi.pcr_pid();
@@ -2173,7 +2242,7 @@ where
 	/// How long a video track's HRD needs its pictures sent ahead, if that is past the delay.
 	fn short_of(&self, track: &Track) -> Option<Duration> {
 		let needs = track.timing.buffer_delay()?;
-		(schedule::slot(needs.as_nanos()) > schedule::slot(self.delay.as_nanos())).then_some(needs)
+		(schedule::slot(needs) > schedule::slot(self.delay)).then_some(needs)
 	}
 
 	/// Leave an output already going out unpadded so when a rate arrives that its video cannot
@@ -2215,7 +2284,10 @@ where
 		}
 		self.delay = delay;
 		self.schedule = Schedule::new(delay);
-		self.schedule.set_rate(self.led_rate);
+		// Before the tables, the rate they are to lead with is the one last set.
+		self.schedule
+			.set_rate(self.led_rate)
+			.expect("the last schedule took the rate");
 		self.tracks.clear();
 		self.si.clear();
 	}
@@ -2238,8 +2310,7 @@ where
 			version: VersionNumber::default(),
 			pat_version: VersionNumber::default(),
 			flagged: None,
-			tables: Vec::new(),
-			tables_held: Vec::new(),
+			si_held: Vec::new(),
 			psi_due: false,
 			revised: false,
 			delay,
@@ -2247,6 +2318,7 @@ where
 			names: Names::default(),
 			tracks: HashMap::new(),
 			counters: FxHashMap::default(),
+			continued: FxHashMap::default(),
 			program_descriptors: Vec::new(),
 			program: None,
 			si: BTreeMap::new(),
@@ -2349,6 +2421,7 @@ where
 			follow_until: None,
 			follow_timer: None,
 			caught_up: None,
+			refused: 0,
 			spread: None,
 		}
 	}
@@ -2423,7 +2496,7 @@ where
 		let rate = (rate != 0).then_some(rate.max(MIN_MUX_RATE));
 		self.program.mux_rate = rate;
 		self.program.lead_rate(rate);
-		self.program.schedule.set_rate(rate);
+		self.program.schedule.set_rate(rate).map_err(unscheduled)?;
 		Ok(self)
 	}
 
@@ -2551,7 +2624,7 @@ where
 		// PAT/PMT), then lay out every grid slot whose time has come ([`Self::lay_due`]).
 		// A shed makes room in each source's jitter window, so read them again.
 		if self.program.queue.is_empty() {
-			self.skip_clock_hole();
+			self.skip_clock_hole()?;
 			if self.shed()
 				&& let Err(err) = self.fill(waiter)
 			{
@@ -2644,7 +2717,7 @@ where
 					// later frame decodes no earlier, so it can be due no earlier than this, less the
 					// longest drain of any track.
 					let drain = self.max_drain();
-					let known = schedule::slot(decode.saturating_sub(drain.as_nanos()));
+					let known = schedule::slot(duration(decode).saturating_sub(drain));
 					self.lay(Some(known))?;
 				}
 			}
@@ -2684,10 +2757,10 @@ where
 		if self.program.schedule.is_empty() {
 			self.flush_packs(|_, _| true)?;
 		} else if !self.clock_running()
-			&& let Some(index) = self.program.schedule.skip()
+			&& let Some((index, _)) = self.program.schedule.upcoming(false)
 		{
 			// Nor would a clock skipping to a unit due after it.
-			let lead = schedule::slot(self.budget().as_nanos());
+			let lead = schedule::slot(self.budget());
 			self.flush_packs(|_, due| due <= index + lead)?;
 		}
 		self.lay_due(waiter)?;
@@ -2831,9 +2904,9 @@ where
 				self.program.liveness.discontinuity();
 				self.program.emitted_epoch = self.program.epoch;
 			}
-			self.program.liveness.written_pcr(tally.pcr);
+			self.program.liveness.pcr(tally.pcr);
 		}
-		let sent = spread.sent() / TsPacket::SIZE;
+		let sent = spread.sent() / kodecs_mpegts::packet::PACKET_SIZE;
 		while tally.charges.front().is_some_and(|(through, _)| *through <= sent) {
 			let (_, charges) = tally.charges.pop_front().expect("a completed unit");
 			for charge in charges {
@@ -2853,10 +2926,10 @@ where
 		if let Some(tables) = tally.tables
 			&& let Some(psi) = &mut self.program.psi
 		{
-			psi.out = Some(tables);
+			psi.returns(&tables);
 		}
 		for pid in tally.units {
-			self.program.liveness.delivered(pid, 1);
+			self.program.liveness.delivered(pid.as_u16(), 1);
 		}
 		Poll::Ready(Ok(Some(run)))
 	}
@@ -2891,9 +2964,7 @@ where
 		}
 		let mut out = Vec::new();
 		for (pid, sections) in pending {
-			for section in &sections {
-				self.write_section(&mut out, pid, section)?;
-			}
+			self.write_si(&mut out, pid, &sections)?;
 		}
 		self.number(&mut out);
 		Ok(Some(Frame {
@@ -3153,7 +3224,7 @@ where
 			.program
 			.psi
 			.as_ref()
-			.and_then(|psi| psi.out.as_ref())
+			.and_then(Psi::returned)
 			.map(|laid| (laid.version, laid.pat_version));
 		(next.version, next.pat_version) = out.unwrap_or((self.program.version, self.program.pat_version));
 		next.epoch = self.program.epoch;
@@ -3166,6 +3237,8 @@ where
 			next.epoch += 1;
 			next.flagged = Some(HashSet::new());
 			next.pcr_discontinuity = true;
+			next.continued = std::mem::take(&mut self.program.continued);
+			next.continued.extend(self.program.counters.drain());
 		}
 		// Tables were prepared under the incoming layout, but no packet has left it yet.
 		next.psi = None;
@@ -3259,9 +3332,9 @@ where
 		self.program.mux_rate = Some(rate);
 		let led = self.program.led_rate.map(|led| led.max(rate));
 		if self.program.lead_rate(led) {
-			self.hold_audio_buffers();
+			self.hold_audio_buffers()?;
 		}
-		self.program.schedule.raise_rate(rate);
+		self.program.schedule.raise_rate(rate).map_err(unscheduled)?;
 		self.advance_audio_lead(false)
 	}
 
@@ -3388,7 +3461,10 @@ where
 		}
 		if self.program.psi.is_none() && !self.program.joins_unpadded {
 			self.program.lead_rate(self.program.mux_rate);
-			self.program.schedule.set_rate(self.program.mux_rate);
+			self.program
+				.schedule
+				.set_rate(self.program.mux_rate)
+				.map_err(unscheduled)?;
 		}
 
 		// Reconcile the SI subscriptions with the catalog's map. Entries may appear
@@ -3396,10 +3472,10 @@ where
 		// PIDs outside the program, so unlike the elementary tracks below they are
 		// not part of the latched layout.
 		let schedule = &mut self.program.schedule;
-		self.program.si.retain(|key, _| {
-			let kept = mpegts.si.get(&key.0).is_some_and(|t| t.contains_key(&key.1));
+		self.program.si.retain(|&(pid, table_id), _| {
+			let kept = mpegts.si.get(&pid).is_some_and(|t| t.contains_key(&table_id));
 			if !kept {
-				schedule.forget_si(*key);
+				schedule.forget_si((wire(pid), table_id));
 			}
 			kept
 		});
@@ -3426,19 +3502,21 @@ where
 						}
 						replacement.last_emit = existing.last_emit;
 						replacement.position = existing.position;
-						if existing.interval != entry.interval {
+						if existing.interval != entry.interval && !existing.clock {
 							self.program
 								.schedule
-								.retime_si((*pid, *table_id), SiTrack::cadence(entry.interval));
+								.retime_si((wire(*pid), *table_id), SiTrack::cadence(entry.interval));
 						}
 						*existing = replacement;
 					}
 					Some(existing) => {
 						if existing.interval != entry.interval {
 							existing.interval = entry.interval;
-							self.program
-								.schedule
-								.retime_si((*pid, *table_id), SiTrack::cadence(entry.interval));
+							if !existing.clock {
+								self.program
+									.schedule
+									.retime_si((wire(*pid), *table_id), SiTrack::cadence(entry.interval));
+							}
 						}
 						// Inline sections arrive with the catalog itself, so a revised
 						// table shows up here rather than on a track.
@@ -3710,7 +3788,7 @@ where
 				.saturating_sub(PCR_INTERVAL)
 		});
 		let program = &mut self.program;
-		let window = schedule::slot(program.delay.as_nanos());
+		let window = schedule::slot(program.delay);
 		let (retry, stalled_windows, warned) = match program.handoff {
 			RateHandoff::WaitingForSpare {
 				next_epoch,
@@ -3736,7 +3814,14 @@ where
 				continue;
 			};
 			let wanted = audio_reach(buffer, program.mux_rate, program.delay);
-			let slots = |reach| schedule::ahead(Some(&Buffer { reach, ..*buffer }), window);
+			let slots = {
+				let model = *buffer;
+				move |reach| {
+					let mut buffer = model;
+					buffer.reach = reach;
+					schedule::ahead(Some(&buffer), window)
+				}
+			};
 			if starting {
 				let unpadded = audio_reach(buffer, program.led_rate, program.delay);
 				waiting |= slots(wanted) > slots(unpadded);
@@ -3822,7 +3907,7 @@ where
 			}
 		} else if let Some(decode) = newest {
 			RateHandoff::Draining {
-				from: schedule::slot(decode) + 1,
+				from: schedule::slot(duration(decode)) + 1,
 			}
 		} else {
 			program.revised |= program.led_rate != program.mux_rate;
@@ -3979,6 +4064,7 @@ where
 			..Default::default()
 		};
 		stats.release.trimmed += self.program.trimmed;
+		stats.release.dropped += self.refused;
 		stats.release.gaps = self
 			.program
 			.tracks
@@ -4082,10 +4168,15 @@ where
 		}
 		let finished =
 			!self.program.tracks.is_empty() && self.program.tracks.values().all(|track| track.read != Read::Live);
-		let slot = self
-			.slot_due()
-			.filter(|_| clock_only || self.program.schedule.queued() || self.packing() || finished)
-			.map(|(_, at)| at);
+		let slot =
+			self.slot_due()
+				.filter(|_| {
+					clock_only
+						|| self.program.schedule.queued()
+						|| !self.program.si_held.is_empty()
+						|| self.packing() || finished
+				})
+				.map(|(_, at)| at);
 		self.jitter.next_deadline().into_iter().chain(slot).min()
 	}
 
@@ -4432,7 +4523,7 @@ where
 		// its missing tail must be visible to the receiver even on a non-clock PID.
 		for pid in self.program.schedule.interrupted().collect::<HashSet<_>>() {
 			if let Some(next) = self.program.counters.get_mut(&pid) {
-				*next = (*next + 1) & ContinuityCounter::MAX;
+				*next = (*next + 1) & 0x0f;
 			}
 		}
 		self.program.schedule.clear();
@@ -4458,12 +4549,12 @@ where
 		}
 		self.program.video_start = None;
 		self.program.pcr_discontinuity = true;
-		self.program.tables.clear();
-		self.program.tables_held.clear();
+		self.program.si_held.clear();
 		if let Some(psi) = &mut self.program.psi {
-			psi.sending.clear();
-			psi.laid = psi.out.clone();
-			psi.led = psi.out.as_ref().map(|laid| laid.pmt.clone());
+			// The cleared schedule repeats none until they lead a unit again.
+			self.program.revised = true;
+			// What never went out takes no version.
+			psi.versions.truncate(usize::from(psi.out));
 		}
 		for track in self.program.tracks.values_mut() {
 			track.pack = None;
@@ -4519,7 +4610,7 @@ where
 	fn owes_break(&self, pid: u16) -> bool {
 		let pcr = self.program.psi.as_ref().and_then(Psi::pcr_pid);
 		self.program.flagged.as_ref().is_some_and(|flagged| {
-			Some(pid) != pcr && !self.program.counters.contains_key(&pid) && !flagged.contains(&pid)
+			Some(pid) != pcr && !self.program.counters.contains_key(&wire(pid)) && !flagged.contains(&pid)
 		})
 	}
 
@@ -4583,9 +4674,8 @@ where
 		self.follow_pmt()
 	}
 
-	/// Move the PMT to the PID the catalog moved it to once no copy of the tables is on its way,
-	/// so each copy goes out whole on the PID its PAT names, and no stream is left on the PID,
-	/// and lead the next frame with them. Every copy not yet begun takes the move.
+	/// Move the PMT to the PID the catalog moved it to once no stream is left on the PID, and lead
+	/// the next frame with tables naming it. A copy already queued goes out whole on the old one.
 	fn follow_pmt(&mut self) -> Result<()> {
 		let Some(psi) = self.program.psi.as_mut() else {
 			return Ok(());
@@ -4593,7 +4683,7 @@ where
 		let Some(pid) = psi.moving else {
 			return Ok(());
 		};
-		if !psi.sending.is_empty()
+		if self.program.schedule.holds(wire(pid))
 			|| self
 				.program
 				.tracks
@@ -4607,10 +4697,8 @@ where
 		psi.left.retain(|&left| left != pid);
 		psi.left.push(old);
 		tracing::debug!(from = old, to = pid, "moving the PMT");
-		self.program.schedule.set_tables(pid);
-		self.program.schedule.forget(old);
 		self.program.revised = true;
-		self.restate()
+		Ok(())
 	}
 
 	/// Build the PAT/PMT once every track's PID and codec is known.
@@ -4633,8 +4721,7 @@ where
 			.map(|s| s.transport_stream_id)
 			.unwrap_or(1);
 
-		self.program.schedule.set_tables(pmt_pid);
-		self.program.schedule.set_clock(pcr_pid);
+		self.program.schedule.set_clock(wire(pcr_pid));
 		// A reader of the first tables has no program clock yet. Tables that take over from
 		// an earlier program's flag a break in the clock it already reads instead.
 		if !self.program.pcr_discontinuity {
@@ -4649,11 +4736,8 @@ where
 			pmt_pid,
 			moving: None,
 			left: Vec::new(),
-			led: None,
-			stated: None,
-			laid: None,
-			sending: VecDeque::new(),
-			out: None,
+			versions: VecDeque::new(),
+			out: false,
 		});
 		self.program.psi_due = true;
 		Ok(())
@@ -4716,8 +4800,8 @@ where
 				};
 				Ok(super::psi::Es {
 					stream_type,
-					pid: Pid::new(t.pid)?,
-					descriptors,
+					pid: Pid::new(t.pid).map_err(engine)?,
+					descriptors: descriptors.iter().map(catalog::Descriptor::to_ts).collect(),
 				})
 			})
 			.collect::<Result<Vec<_>>>()?;
@@ -4749,8 +4833,8 @@ where
 		};
 		Ok(super::psi::Pmt {
 			program_number,
-			pcr_pid: Some(Pid::new(pcr_pid)?),
-			program_info,
+			pcr_pid: Some(Pid::new(pcr_pid).map_err(engine)?),
+			program_info: program_info.iter().map(catalog::Descriptor::to_ts).collect(),
 			streams,
 		})
 	}
@@ -4781,11 +4865,11 @@ where
 			let empty = !self.program.filters.is_empty() && pmt.streams.is_empty() && !psi.pmt.streams.is_empty();
 			psi.pmt = pmt;
 			self.program.revised = true;
-			self.restate()?;
 			// No next elementary stream can lead this revision. Send it at the next
 			// clock slot, behind any copy already in flight.
 			if empty {
-				self.program.schedule.clock_only()?;
+				let (tables, _) = self.version()?;
+				self.program.schedule.clock_only(tables).map_err(unscheduled)?;
 			}
 		}
 		Ok(())
@@ -4841,7 +4925,7 @@ where
 					&& track.parked.is_empty()
 					&& !self.jitter.holds(&track.key)
 					&& self.held.as_ref().is_none_or(|held| held.track != track.key)
-					&& !(track.listed && self.program.schedule.holds(track.pid))
+					&& !(track.listed && self.program.schedule.holds(wire(track.pid)))
 			})
 			.map(|(name, _)| name.clone())
 			.collect();
@@ -4855,7 +4939,7 @@ where
 			self.jitter.forget(&TrackKey::new(self.program.id, &name));
 			if std::mem::take(&mut track.listed) {
 				self.program.liveness.retire(track.pid);
-				self.program.schedule.forget(track.pid);
+				self.program.schedule.forget(wire(track.pid));
 				changed = true;
 			}
 			// Keep a failed catalog entry so a snapshot naming the same source does not
@@ -4925,7 +5009,7 @@ where
 	}
 
 	/// Hold each listed audio track's PID to the buffer the rate the tables lead with gives it.
-	fn hold_audio_buffers(&mut self) {
+	fn hold_audio_buffers(&mut self) -> Result<()> {
 		let buffers: Vec<_> = self
 			.program
 			.tracks
@@ -4935,12 +5019,16 @@ where
 			.filter_map(|track| Some((track.pid, self.scheduled(track)?)))
 			.collect();
 		for (pid, buffer) in buffers {
-			self.program.schedule.set_buffer(pid, buffer);
+			self.program
+				.schedule
+				.set_buffer(wire(pid), buffer)
+				.map_err(unscheduled)?;
 		}
+		Ok(())
 	}
 
 	/// Hand the program tables to the schedule ahead of the next unit if they are due.
-	fn lead_tables(&mut self, by: u128, buffer: Option<Buffer>) -> Result<()> {
+	fn lead_tables(&mut self, by: Duration, buffer: Option<Buffer>) -> Result<()> {
 		if !std::mem::take(&mut self.program.psi_due) {
 			return Ok(());
 		}
@@ -4955,61 +5043,56 @@ where
 			}
 		};
 		if self.program.lead_rate(rate) {
-			self.hold_audio_buffers();
+			self.hold_audio_buffers()?;
 		}
-		// A rewind may have dropped the copy a move waited for.
 		self.follow_pmt()?;
-		self.restate()?;
-		let psi = self.program.psi.as_mut().context("PSI not built")?;
-		let added: Vec<u16> = psi
-			.pmt
-			.streams
-			.iter()
-			.filter(|es| psi.led.as_ref().is_none_or(|pmt| !pmt.streams.contains(es)))
-			.map(|es| es.pid.as_u16())
-			.collect();
-		psi.led = Some(psi.pmt.clone());
-		self.program.schedule.lead(super::schedule::Tables { rate, added });
+		let (tables, added) = self.version()?;
+		let mut tables = schedule::Tables::new(tables, rate);
+		tables.added = added;
+		self.program.schedule.lead(tables);
 		Ok(())
 	}
 
-	/// Set the program tables as they stand on the schedule, which every copy of them still to
-	/// begin lays. A NIT acquired or lost after the tables went out revises the PAT's network
-	/// entry, at the PAT's next version. The first copy after a switch to another
-	/// identity flags the break on each table PID that owes one ([`Self::breaks`]).
-	fn restate(&mut self) -> Result<()> {
+	/// The program tables as they stand, for the schedule, and the PIDs they list that the version
+	/// before them did not. They are that version again when nothing changed. A NIT acquired or lost
+	/// after the tables went out revises the PAT's network entry, at the PAT's next version. The
+	/// first copy after a switch to another identity flags the break on each table PID that owes
+	/// one ([`Self::breaks`]).
+	fn version(&mut self) -> Result<(Arc<schedule::Psi>, Vec<Pid>)> {
 		let network = self.carries_nit();
 		let psi = self.program.psi.as_ref().context("PSI not built")?;
-		let tables = psi.current(network, (self.program.version, self.program.pat_version))?;
+		if let Some((tables, laid)) = psi.led()
+			&& (&laid.pmt, laid.pmt_pid, laid.network) == (&psi.pmt, psi.pmt_pid, network)
+		{
+			return Ok((tables.clone(), Vec::new()));
+		}
+		let laid = psi.current(network, (self.program.version, self.program.pat_version))?;
+		let added = (psi.pmt.streams.iter())
+			.filter(|es| psi.led().is_none_or(|(_, laid)| !laid.pmt.streams.contains(es)))
+			.map(|es| es.pid)
+			.collect();
 		let pmt_pid = psi.pmt_pid;
 		let clock = psi.pcr_pid().context("PMT without a clock")?;
-		let section = super::psi::encode_pmt(&tables.pmt, tables.version)?;
-		let breaks: Vec<u16> = [Pid::PAT, pmt_pid]
-			.into_iter()
-			.filter(|&pid| self.owes_break(pid))
-			.collect();
-		let encode = |flag: &dyn Fn(u16) -> bool| -> Result<Vec<u8>> {
+		let section = super::psi::encode_pmt(&laid.pmt, laid.version).map_err(engine)?;
+		let encode = |pat: bool, pmt: bool| -> Result<Vec<u8>> {
 			let mut packets = Vec::new();
-			section_packets(&mut packets, Pid::PAT, &tables.pat, flag(Pid::PAT))?;
-			section_packets(&mut packets, pmt_pid, &section, flag(pmt_pid))?;
+			section_packets(&mut packets, Pid::PAT.as_u16(), &laid.pat, pat)?;
+			section_packets(&mut packets, pmt_pid, &section, pmt)?;
 			Ok(packets)
 		};
-		let packets = encode(&|_| false)?;
-		let flagged = match breaks.is_empty() {
-			true => None,
-			false => Some(encode(&|pid| breaks.contains(&pid))?),
-		};
-		self.program.schedule.set_psi(super::schedule::Psi {
-			packets,
-			flagged,
-			clock,
-		});
-		self.program.psi.as_mut().expect("checked above").stated = Some((tables, breaks));
-		Ok(())
+		let mut tables = schedule::Psi::new(encode(false, false)?, wire(clock)).map_err(unscheduled)?;
+		let (pat, pmt) = (self.breaks(Pid::PAT.as_u16()), self.breaks(pmt_pid));
+		if pat || pmt {
+			tables = tables.with_break(encode(pat, pmt)?).map_err(unscheduled)?;
+		}
+		let tables = Arc::new(tables);
+		let psi = self.program.psi.as_mut().expect("checked above");
+		psi.versions.push_back((tables.clone(), laid));
+		Ok((tables, added))
 	}
 
-	/// Packetize one media frame and queue it on the [`Schedule`], re-emitting PAT/PMT
-	/// before video keyframes (and periodically) so receivers can tune in mid-stream.
+	/// Packetize one media frame and queue it on the [`Schedule`], leading video keyframes with
+	/// the PAT and PMT, which the schedule repeats in between, so receivers can tune in mid-stream.
 	fn mux(&mut self, name: &Name, queued: Queued) -> Result<()> {
 		let Queued {
 			frame,
@@ -5022,7 +5105,7 @@ where
 			..
 		} = queued;
 		self.program.last_pts = Some(frame.timestamp);
-		let charge = schedule::Charge {
+		let charge = Charge {
 			bill,
 			bytes: frame.payload.len() as u64,
 			held,
@@ -5033,26 +5116,30 @@ where
 		if is_video {
 			self.program.video_pts = Some(frame.timestamp);
 		}
-		// Refresh PSI at keyframes, MPEG-1/2 video's carried whole among them, or after the
-		// interval lapses, and lead with a revision.
+		// Lead keyframes with the tables, MPEG-1/2 video's carried whole among them, and any
+		// revision, a rate the tables have yet to carry included.
 		let tune_in = frame.keyframe && kind.class() == super::stats::Class::Video;
-		let cadence = tune_in || due(frame.timestamp, self.program.last_psi, PSI_INTERVAL);
+		self.program.revised |= (self.program.psi.as_ref().and_then(Psi::led))
+			.is_some_and(|(_, laid)| laid.network != self.carries_nit())
+			|| (matches!(self.program.handoff, RateHandoff::Settled) && self.program.led_rate != self.program.mux_rate);
 		// A keyframe may lead its tables well before its decode time.
 		if !self.program.psi_due
 			&& let RateHandoff::Draining { from } = self.program.handoff
 		{
 			let by = if kind.placed() {
-				scheduled_nanos(frame.timestamp, self.program.schedule.origin())
+				duration(scheduled_nanos(frame.timestamp, self.program.schedule.origin()))
 			} else {
-				nanos(decode).saturating_sub(track.drain().as_nanos())
+				duration(nanos(decode)).saturating_sub(track.drain())
 			};
 			self.program.revised |= self.program.schedule.tables_slot(by, track.buffer().as_ref()) >= from;
 		}
-		let psi = std::mem::take(&mut self.program.revised) || cadence;
-		if psi {
+		let psi = std::mem::take(&mut self.program.revised) || tune_in;
+		let repeat = tune_in || due(frame.timestamp, self.program.last_psi, PSI_INTERVAL);
+		if psi || repeat {
 			// A receiver tunes in at the tables, so each AAC PID's next frame repeats its program
-			// config element. Its older frames go on ahead of the tables, so that frame starts a
-			// PES rather than following raw blocks that lack the element.
+			// config element, as one does every [`PSI_INTERVAL`]. Its older frames go on ahead of
+			// the tables, so that frame starts a PES rather than following raw blocks that lack
+			// the element.
 			self.flush_packs(
 				|track, _| matches!(&track.kind, Kind::Aac { config, .. } if config.program_config.is_some()),
 			)?;
@@ -5072,63 +5159,16 @@ where
 		let pce = matches!(kind, Kind::Aac { repeat: true, .. });
 		let es_payload = es_payload(&kind, record.as_deref(), &frame, pce)?;
 
-		let mut out = Vec::with_capacity(TsPacket::SIZE);
-
-		if cadence {
+		if repeat {
 			served(&mut self.program.last_psi, frame.timestamp);
 		}
 
-		// Clock revisions wait for their stamped position on the revision grid, independent
-		// of arrival or join time. Ordinary SI keeps its revision floor and absolute repeat
-		// cadence. Clock values never repeat unchanged: that would re-assert an old time.
-		let pending: Vec<(schedule::SiKey, Option<Duration>, Vec<Bytes>)> = self
-			.program
-			.si
-			.iter_mut()
-			.filter_map(|(key, si)| si.emit(frame.timestamp).map(|sections| (*key, si.interval, sections)))
-			.collect();
-		for (key, interval, sections) in pending {
-			let pid = key.0;
-			self.program.schedule.set_buffer(pid, Buffer::SYSTEM);
-			let mut packets = Vec::new();
-			for section in &sections {
-				if self.write_section(&mut out, pid, section)? {
-					section_packets(&mut packets, pid, section, false)?;
-				}
-			}
-			// A zero interval rides every frame, which no grid period between them adds to.
-			let period = SiTrack::cadence(interval);
-			if self.program.si[&key].clock || period.is_zero() {
-				self.program.schedule.forget_si(key);
-			} else {
-				self.program
-					.schedule
-					.set_si(key, super::schedule::Si { packets, period });
-			}
-		}
-		// The SI holds the budget of the track it leads for as long as it is queued, which may be
-		// apart from the frame, and counts as none of its payload.
-		let mut si = None;
-		if !out.is_empty() {
-			let track = self.program.tracks.get(name).context("missing track")?;
-			si = Some(schedule::Charge {
-				bill: Default::default(),
-				bytes: 0,
-				held: track.budget.hold(out.len()),
-			});
-		}
-		// A reader drops SI it cannot place on the program clock, so while the opening's PCR
-		// interval may still be ahead of the unit this frame goes in, the schedule holds the SI
-		// for it rather than the media it would lead.
-		if self.program.schedule.clocking() {
-			self.program.schedule.push_clocked(std::mem::take(&mut out), si.take());
-		}
+		self.revise_si(name, frame.timestamp)?;
 
 		// The tables lead the unit that carries this frame, behind whatever went before it.
 		if kind.placed() {
 			self.program.psi_due |= psi;
-			self.program.tables_held.extend(si);
-			return self.place(name, (&frame, charge), out);
+			return self.place(name, &frame, charge);
 		}
 		match es_payload {
 			None => unreachable!("only a placed track carries no elementary payload"),
@@ -5147,35 +5187,64 @@ where
 				track.cadence =
 					samples.map(|(samples, rate)| Duration::from_nanos(1_000_000_000 * samples / u64::from(rate)));
 				if let Some((samples, rate)) = samples.filter(|_| !self.program.delay.is_zero()) {
-					return self.pack(
-						name,
-						unit,
-						decode,
-						(psi, out, si),
-						(es_payload, charge),
-						(samples, rate, pes),
-					);
+					return self.pack(name, unit, decode, psi, (es_payload, charge), (samples, rate, pes));
 				}
 				self.flush(name)?;
-				self.program.tables_held.extend(si);
 				self.program.psi_due |= psi;
+				let mut out = Vec::with_capacity(kodecs_mpegts::packet::PACKET_SIZE);
 				self.write_pes(&mut out, &unit, &es_payload)?;
+				self.push_unit(name, &unit, decode, out, vec![charge], Vec::new())
 			}
 		}
-		self.program.schedule.bill(charge);
-		self.push_unit(name, pid, decode, out, keyframe, Vec::new())
 	}
 
-	/// Queue a whole PES or section unchanged on `name`'s PID behind `tables`, its
-	/// first byte going out at the frame's timestamp, the source's placement, and no earlier.
+	/// Hand the schedule each SI revision due at a frame of `name`'s presented at `timestamp`,
+	/// which takes over there. Clock revisions wait for their stamped position on the revision
+	/// grid, independent of arrival or join time. Ordinary SI keeps its revision floor.
+	fn revise_si(&mut self, name: &Name, timestamp: Timestamp) -> Result<()> {
+		let at = duration(scheduled_nanos(timestamp, self.program.schedule.origin()));
+		let schedule = &self.program.schedule;
+		let pending: Vec<_> = (self.program.si.iter_mut())
+			// A stream the catalog dropped may still drain on the PID.
+			.filter(|((pid, _), _)| !schedule.holds(wire(*pid)))
+			.filter_map(|(&key, si)| {
+				let sections = si.emit(timestamp)?;
+				Some((key, (!si.clock).then(|| SiTrack::cadence(si.interval)), sections))
+			})
+			.collect();
+		for ((pid, table_id), period, sections) in pending {
+			let key = (wire(pid), table_id);
+			let mut packets = Vec::new();
+			self.write_si(&mut packets, pid, &sections)?;
+			if packets.is_empty() {
+				self.program.schedule.forget_si(key);
+				continue;
+			}
+			// It holds the budget of the track it was muxed with until its slot comes, and counts
+			// as none of its payload.
+			let track = self.program.tracks.get(name).context("missing track")?;
+			let held = track.budget.hold(packets.len());
+			self.program.si_held.push((schedule::slot(at) + 1, held));
+			let si = match period {
+				Some(period) => schedule::Si::new(packets, period),
+				None => schedule::Si::once(packets),
+			};
+			self.program.schedule.set_si(key, si, at).map_err(unscheduled)?;
+		}
+		Ok(())
+	}
+
+	/// Queue a whole PES or section unchanged on `name`'s PID, its first byte going out at the frame's timestamp, the source's placement, and no earlier.
 	///
 	/// A PID the T-STD models holds the PES's bytes in its decoder buffer until they decode,
 	/// timed by the PTS in its header. For DVB Dolby audio that times only the first access
 	/// unit that begins in it, so each one after counts on from there and leaves at its own time.
 	/// The bytes ahead of the first end a frame an earlier PES began; they leave with it,
 	/// which only overstates what the buffer holds. A PES without a PTS holds nothing there.
+	/// A source may place one further ahead of its PTS than a receiver may hold it. It goes out
+	/// as placed all the same, and the model lets its bytes go after [`HOLD`] instead.
 	/// The frame's `charge` counts once the unit goes out, unless it was dropped as malformed.
-	fn place(&mut self, name: &Name, (frame, charge): (&Frame, schedule::Charge), tables: Vec<u8>) -> Result<()> {
+	fn place(&mut self, name: &Name, frame: &Frame, charge: Charge) -> Result<()> {
 		let track = self.program.tracks.get(name).context("missing track")?;
 		let pes = match track.kind {
 			Kind::PesPacket { stream_type } => Some(
@@ -5208,42 +5277,42 @@ where
 			_ => Vec::new(),
 		};
 		let buffer = track.buffer();
-		let mut out = self.program.take_tables();
-		out.extend_from_slice(&tables);
+		let mut out = Vec::new();
 		let prefix = match pes {
 			Some(_) => {
 				self.write_pes_packet(&mut out, pid, &frame.payload)?;
-				self.program.schedule.bill(charge);
 				0
 			}
-			None => {
-				if self.write_section(&mut out, pid, &frame.payload)? {
-					self.program.schedule.bill(charge);
-				}
-				1
-			}
+			None if self.write_section(&mut out, pid, &frame.payload)? => 1,
+			None => return Ok(()),
 		};
 		if let Some(buffer) = buffer {
-			self.program.schedule.set_buffer(pid, buffer);
+			self.program
+				.schedule
+				.set_buffer(wire(pid), buffer)
+				.map_err(unscheduled)?;
 		}
-		self.lead_tables(place, buffer)?;
-		self.program.schedule.push_placed(
-			pid,
-			(place, decode.unwrap_or(place)),
-			prefix,
-			out,
-			frame.keyframe,
-			frames,
-		)?;
-		Ok(())
+		self.lead_tables(duration(place), buffer)?;
+		let decode = decode.unwrap_or(place);
+		let unit = |latest: u128, out: Vec<u8>| {
+			let frames = frames.iter().map(|&(decode, bytes)| (decode.min(latest), bytes));
+			schedule::Unit::placed(wire(pid), duration(place), duration(decode.min(latest)), out)
+				.with_prefix(prefix)
+				.with_keyframe(frame.keyframe)
+				.with_frames(leaving(frames.collect()))
+		};
+		let held = place.saturating_add(HOLD.as_nanos());
+		let last = frames.last().map_or(decode, |&(decode, _)| decode);
+		let early = (last > held).then(|| unit(held, out.clone()));
+		let unit = unit(u128::MAX, out);
+		self.queue_unit(name, pid, unit, early, vec![charge])
 	}
 
 	/// Mux an audio frame into `name`'s PES, sending the PES on first if the frame cannot join
-	/// it, and leave the program tables due (`psi`) and the SI muxed ahead of it to ride the
-	/// next unit queued. A PES carries
+	/// it, and leave the program tables due (`psi`) to ride the next unit queued. A PES carries
 	/// frames while they run on from its PTS without a gap and fit the PID's decoder buffer
 	/// whole with its header, so it arrives by its first frame's decode time as one frame
-	/// would, and they span at most half the delay: its frames leave the jitter buffer with
+	/// would, and they span at most half the delay ([`Track::pack_span`]): its frames leave the jitter buffer with
 	/// its first ([`Track::release_key`]), so each keeps at least that much of the delay to
 	/// arrive in.
 	///
@@ -5256,12 +5325,12 @@ where
 		name: &Name,
 		unit: PesUnit,
 		decode: Timestamp,
-		(psi, tables, si): (bool, Vec<u8>, Option<schedule::Charge>),
-		(payload, charge): (Vec<u8>, schedule::Charge),
+		psi: bool,
+		(payload, charge): (Vec<u8>, Charge),
 		(samples, rate, start): (u64, u32, Option<PesStart>),
 	) -> Result<()> {
-		let budget = self.budget().as_nanos();
 		let track = self.program.tracks.get(name).context("missing track")?;
+		let span = track.pack_span(self.program.delay).as_nanos();
 		let frame = 1_000_000_000 * u128::from(samples) / u128::from(rate);
 		let (size, fit) = track.fit(payload.len(), frame);
 		let place = place(unit.timestamp, samples, rate);
@@ -5271,15 +5340,13 @@ where
 				pack.start == start
 					&& pack.rate == rate
 					&& pack.payload.len() + payload.len() <= size
-					&& nanos(decode).saturating_sub(nanos(pack.decode)) <= budget
+					&& nanos(decode).saturating_sub(nanos(pack.decode)) <= span
 					&& pack.end().abs_diff(nanos(unit.timestamp) / 1_000) <= 12
 			});
 		if !joins {
 			self.flush(name)?;
 		}
 		self.program.psi_due |= psi;
-		self.program.tables.extend_from_slice(&tables);
-		self.program.tables_held.extend(si);
 		let track = self.program.tracks.get_mut(name).context("missing track")?;
 		let pack = track.pack.get_or_insert(Pack {
 			unit,
@@ -5317,10 +5384,7 @@ where
 		} = pack;
 		let mut out = Vec::new();
 		self.write_pes(&mut out, &unit, &payload)?;
-		for charge in charges {
-			self.program.schedule.bill(charge);
-		}
-		self.push_unit(name, unit.pid, decode, out, unit.keyframe, frames)
+		self.push_unit(name, &unit, decode, out, charges, frames)
 	}
 
 	/// Send on, in decode order, the packed frames of each track for which `done` holds, given
@@ -5332,7 +5396,7 @@ where
 			.iter()
 			.filter_map(|(name, track)| {
 				let pack = track.pack.as_ref()?;
-				let by = nanos(pack.decode).saturating_sub(track.drain().as_nanos());
+				let by = duration(nanos(pack.decode)).saturating_sub(track.drain());
 				done(track, schedule::slot(by)).then(|| (pack.decode, name.clone()))
 			})
 			.collect();
@@ -5343,26 +5407,18 @@ where
 		Ok(())
 	}
 
-	/// Queue one unit of `name`'s packets on `pid`, decoding at `decode`, on the [`Schedule`],
-	/// behind the tables still waiting: with `frames`, each packed frame's decode nanoseconds
-	/// and bytes.
+	/// Queue one unit of `name`'s packets on `pid`, decoding at `decode`, on the [`Schedule`]:
+	/// with what each of its frames `charges` once it goes out, and with `frames`, each packed
+	/// frame's decode nanoseconds and bytes.
 	fn push_unit(
 		&mut self,
 		name: &Name,
-		pid: u16,
+		&PesUnit { pid, keyframe, .. }: &PesUnit,
 		decode: Timestamp,
 		out: Vec<u8>,
-		keyframe: bool,
+		charges: Vec<Charge>,
 		frames: Vec<(u128, usize)>,
 	) -> Result<()> {
-		let mut tables = self.program.take_tables();
-		let out = match tables.is_empty() {
-			true => out,
-			false => {
-				tables.extend_from_slice(&out);
-				tables
-			}
-		};
 		// A picture may declare its HRD only after the rate arrived.
 		if self.program.decline_rate() {
 			self.advance_audio_lead(true)?;
@@ -5373,30 +5429,78 @@ where
 		if self.program.mux_rate.is_some()
 			&& let Some(needs) = self.program.short_of(track)
 		{
-			let slots = schedule::slot(needs.as_nanos());
+			let slots = schedule::slot(needs);
 			bail_unsupported!(
 				"MPEG-TS video on PID {pid} declares a {needs:.3?} decoder buffer delay (its HRD's CPB over its bit rate), past what a {:?} delay sends it ahead; raise the delay to {:?}",
 				self.program.delay,
 				PCR_INTERVAL * u32::try_from(slots).unwrap_or(u32::MAX),
 			);
 		}
-		let by = nanos(decode).saturating_sub(track.drain().as_nanos());
+		let decode = duration(nanos(decode));
+		let by = decode.saturating_sub(track.drain());
 		self.lead_tables(by, track.buffer())?;
 		let track = self.program.tracks.get(name).context("missing track")?;
 		if let Some(buffer) = self.scheduled(track) {
-			self.program.schedule.set_buffer(pid, buffer);
+			self.program
+				.schedule
+				.set_buffer(wire(pid), buffer)
+				.map_err(unscheduled)?;
 		}
-		self.program.schedule.push_frames(
-			pid,
-			super::schedule::Timing {
-				by,
-				decode: nanos(decode),
+		let unit = schedule::Unit::new(wire(pid), schedule::Timing { by, decode }, out)
+			.with_keyframe(keyframe)
+			.with_frames(leaving(frames));
+		self.queue_unit(name, pid, unit, None, charges)
+	}
+
+	/// Queue `unit` on the [`Schedule`], or `early` when a receiver may not hold `unit` until it
+	/// decodes. Drop it if its own timing would still hold up its PID or a receiver's buffers for
+	/// too long, as only `name`'s publisher declared it.
+	fn queue_unit(
+		&mut self,
+		name: &Name,
+		pid: u16,
+		unit: schedule::Unit,
+		early: Option<schedule::Unit>,
+		charges: Vec<Charge>,
+	) -> Result<()> {
+		let frames = charges.len() as u64;
+		let schedule = &mut self.program.schedule;
+		let mut push = |unit, charges: Vec<Charge>| {
+			for charge in charges {
+				schedule.complete(charge);
+			}
+			schedule.push(unit)
+		};
+		let pushed = match early {
+			// A refused unit takes its charges with it.
+			Some(early) => match push(unit, charges.clone()) {
+				Err(schedule::Error::Hold { .. }) => push(early, charges),
+				pushed => pushed,
 			},
-			out,
-			keyframe,
-			frames,
-		)?;
-		Ok(())
+			None => push(unit, charges),
+		};
+		match pushed {
+			Err(err @ (schedule::Error::Hold { .. } | schedule::Error::Blocked(_))) => {
+				tracing::warn!(track = %name, %err, "dropped a unit a receiver could not hold");
+				let started = self.program.tracks.get(name).is_some_and(|track| track.queued);
+				match started {
+					true => self.refused += frames,
+					false => self.program.trimmed += frames,
+				}
+				// The break it may have flagged goes with it.
+				if let Some(flagged) = &mut self.program.flagged {
+					flagged.remove(&pid);
+				}
+				Ok(())
+			}
+			pushed => {
+				pushed.map_err(unscheduled)?;
+				if let Some(track) = self.program.tracks.get_mut(name) {
+					track.queued = true;
+				}
+				Ok(())
+			}
+		}
 	}
 
 	/// The longest any track's receiver takes to pass one of its packets on.
@@ -5425,7 +5529,7 @@ where
 			return self.slot_at(index);
 		};
 		let nominal = index * PCR_INTERVAL.as_nanos();
-		let exact = pace.opens(index) + pace.hold(index);
+		let exact = (pace.opens(index) + pace.hold(index)).as_nanos();
 		let key = self.slot_key(index + 1) + exact - nominal;
 		self.jitter.at(
 			self.program.generation,
@@ -5499,19 +5603,19 @@ where
 	/// Rejoin an empty clock grid after its input or reader stopped advancing it. A padded
 	/// output within [`Self::budget`] sends the overdue slots late instead, as it does with
 	/// media queued: a skip steps the PCR away from its byte position, flagged or not.
-	fn skip_clock_hole(&mut self) {
+	fn skip_clock_hole(&mut self) -> Result<()> {
 		if !self.program.schedule.is_empty() || self.packing() || self.program.schedule.ended() || self.held.is_some() {
-			return;
+			return Ok(());
 		}
 		let Some((known, due)) = self.slot_due() else {
-			return;
+			return Ok(());
 		};
 		// Use the longest wall-clock slot so the new start is already due even
 		// if the source's clock runs slow.
 		let span = PCR_INTERVAL.mul_f64(1.0 + jitter::MAX_DRIFT).as_nanos();
 		let now = kio::clock::now();
 		if self.program.led_rate.is_some() && now.saturating_duration_since(due) <= self.budget() {
-			return;
+			return Ok(());
 		}
 		// The packet schedule can be empty while media still waits in the jitter buffer.
 		let until = self
@@ -5521,11 +5625,15 @@ where
 			.map_or(now, |media| now.min(media));
 		let skipped = until.saturating_duration_since(due).as_nanos() / span;
 		if skipped > 0 {
-			self.program.schedule.skip_empty(known - 1 + skipped);
+			self.program
+				.schedule
+				.skip_empty(known - 1 + skipped)
+				.map_err(unscheduled)?;
 			// The program clock still maps to the same wall time. Only the PCR
 			// on the wire needs to declare the skipped bytes.
 			self.program.pcr_discontinuity = true;
 		}
+		Ok(())
 	}
 
 	/// Shed what a padded output fell more than [`Self::budget`] behind on, as when its sink
@@ -5643,7 +5751,7 @@ where
 
 	/// Lay slots before `known` while the output has room for them. Returns whether none is left.
 	fn lay_slots(&mut self, known: Option<u128>, continuous: bool) -> Result<bool> {
-		let lead = schedule::slot(self.budget().as_nanos());
+		let lead = schedule::slot(self.budget());
 		loop {
 			// A PES of packed frames goes out half the delay before its first is due, so it
 			// has that long to reach the decoder.
@@ -5655,15 +5763,14 @@ where
 			if self.program.queue.len() >= LAID {
 				return Ok(self.program.schedule.settled(known, continuous).is_none());
 			}
-			let Some(mut slot) = self.program.schedule.advance(known, continuous)? else {
+			let Some(mut slot) = self.program.schedule.advance(known, continuous).map_err(unscheduled)? else {
 				return Ok(true);
 			};
-			let clock = adaptation_packet(
+			let clock = write::adaptation_packet(
 				slot.clock.context("a slot without a clock PID")?,
 				Some(self.program.schedule.on_wire(slot.pcr)),
 			);
-			let pmt_pid = self.pmt_pid();
-			let (mut payload, charges) = slot.layout(&clock, pmt_pid, &NULL_PACKET);
+			let (mut payload, charges) = slot.layout(&clock, &NULL_PACKET);
 			// The slot opens with its PCR, in the clock packet or the clock PID's packet that
 			// carries it, whose adaptation field flags the break.
 			let discontinuity = std::mem::take(&mut self.program.pcr_discontinuity);
@@ -5678,34 +5785,17 @@ where
 				payload: Bytes::from(payload),
 				keyframe: slot.keyframe,
 			};
-			let psi = self.program.psi.as_mut().expect("checked above");
-			// Each copy begun laid the tables as they stood, and the first spent the breaks they flag.
-			let mut spent = Vec::new();
-			if slot.begun > 0 {
-				let (tables, breaks) = psi.stated.clone().context("program tables laid but never set")?;
-				psi.sending.extend(std::iter::repeat_n(tables.clone(), slot.begun));
-				psi.laid = Some(tables);
-				spent = breaks;
-			}
-			let tables = (0..slot.tables).filter_map(|_| psi.sending.pop_front()).last();
+			self.program.si_held.retain(|&(from, _)| from > slot.index);
 			// Skipped slots retain the source timeline, so silence statistics include the jump.
 			let tally = Tally {
 				index: slot.index,
 				pace: slot.pace,
 				pcr: slot.pcr,
 				units: slot.units,
-				tables,
+				tables: slot.tables,
 				charges,
 			};
 			self.program.queue.push_back((frame, tally));
-			if !spent.is_empty() {
-				if let Some(flagged) = &mut self.program.flagged {
-					flagged.extend(spent);
-				}
-				self.restate()?;
-			}
-			// The copies a move waited for may have finished.
-			self.follow_pmt()?;
 		}
 	}
 
@@ -5713,20 +5803,8 @@ where
 	/// payload (a clock packet) repeats the counter before it (ISO 13818-1 2.4.3.3); before
 	/// anything has gone out on its PID, any value starts a valid run.
 	fn number(&mut self, packets: &mut [u8]) {
-		for packet in packets.as_chunks_mut::<{ TsPacket::SIZE }>().0 {
-			let pid = u16::from(packet[1] & 0x1f) << 8 | u16::from(packet[2]);
-			if pid == 0x1FFF {
-				continue;
-			}
-			let next = self.program.counters.entry(pid).or_default();
-			let cc = match packet[3] & 0x10 != 0 {
-				true => std::mem::replace(next, (*next + 1) & ContinuityCounter::MAX),
-				false => next.wrapping_sub(1) & ContinuityCounter::MAX,
-			};
-			packet[3] = (packet[3] & 0xf0) | cc;
-		}
+		write::number(packets.as_chunks_mut().0, &mut self.program.counters);
 	}
-
 	/// Packetize a PES payload into 188-byte TS packets.
 	fn write_pes(&mut self, out: &mut Vec<u8>, unit: &PesUnit, payload: &[u8]) -> Result<()> {
 		let flag = self.breaks(unit.pid);
@@ -5739,15 +5817,24 @@ where
 		whole_pes_packets(out, pid, pes, flag)
 	}
 
-	/// Packetize a complete PSI or private section verbatim ([`section_packets`]), returning
+	/// Packetize the SI `sections` on `pid`, which counts on from any other program's there.
+	fn write_si(&mut self, out: &mut Vec<u8>, pid: u16, sections: &[Bytes]) -> Result<()> {
+		let pid = wire(pid);
+		if let Some(counter) = self.program.continued.remove(&pid) {
+			self.program.counters.entry(pid).or_insert(counter);
+		}
+		for section in sections {
+			if whole_section(pid.as_u16(), section) {
+				section_packets(out, pid.as_u16(), section, false)?;
+			}
+		}
+		Ok(())
+	}
+
+	/// Packetize a complete private section verbatim ([`section_packets`]), returning
 	/// whether it did rather than drop the section as malformed.
 	fn write_section(&mut self, out: &mut Vec<u8>, pid: u16, section: &[u8]) -> Result<bool> {
-		// The verbatim track is public; a non-importer producer could publish a frame
-		// that isn't a complete section. Drop it (with a warning) rather than emit a
-		// malformed section a downstream demuxer would choke on. One bad section must
-		// not abort a live export, so this skips instead of erroring.
-		if !is_complete_section(section) {
-			tracing::warn!(pid, len = section.len(), "dropping malformed private section on export");
+		if !whole_section(pid, section) {
 			return Ok(false);
 		}
 		let flag = self.breaks(pid);
@@ -5756,172 +5843,56 @@ where
 	}
 }
 
+/// Whether `section` is complete. A verbatim or SI track is public, so a non-importer producer could
+/// publish a frame that isn't. Drop it (with a warning) rather than emit a malformed section a
+/// downstream demuxer would choke on or abort a live export.
+fn whole_section(pid: u16, section: &[u8]) -> bool {
+	let whole = is_complete_section(section);
+	if !whole {
+		tracing::warn!(pid, len = section.len(), "dropping malformed private section on export");
+	}
+	whole
+}
+
+/// A catalog PID, which [`catalog::Mpegts::validate_catalog`] checked or the export picked.
+fn wire(pid: u16) -> Pid {
+	Pid::new(pid).expect("validated PID")
+}
+
+/// `nanos` on the schedule's timeline.
+fn duration(nanos: u128) -> Duration {
+	Duration::from_nanos_u128(nanos)
+}
+
+/// The packed `frames` as the schedule takes them, from each one's decode nanoseconds and bytes.
+fn leaving(frames: Vec<(u128, usize)>) -> Vec<schedule::Frame> {
+	let frame = |(decode, bytes)| schedule::Frame {
+		decode: duration(decode),
+		bytes,
+	};
+	frames.into_iter().map(frame).collect()
+}
+
 /// Packetize a PES payload into 188-byte TS packets, flagging a break in the first when `flag`.
 fn pes_packets(out: &mut Vec<u8>, unit: &PesUnit, payload: &[u8], flag: bool) -> Result<()> {
-	let pts = to_ts_timestamp(unit.timestamp)?;
-	// A reordered video frame carries DTS alongside PTS; else PTS-only. The decode clock
-	// is continuous ticks, so wrap into the 33-bit wire field here, like the PTS.
-	let dts = unit
-		.dts
-		.map(|t| TsTimestamp::new(t & TS_TIMESTAMP_MASK).map_err(|err| malformed!("{err}")))
-		.transpose()?;
-	let stream_id = match unit.stream_id {
-		Some(id) => StreamId::new(id),
-		None if unit.is_video => StreamId::new(StreamId::VIDEO_MIN),
-		None => StreamId::new(StreamId::AUDIO_MIN),
-	};
-	let header = mpeg2ts::pes::PesHeader {
-		stream_id,
-		priority: false,
-		data_alignment_indicator: true,
-		copyright: false,
-		original_or_copy: false,
-		pts: Some(pts),
-		dts,
-		escr: None,
-	};
-
-	// The optional PES header grows by 5 bytes when it also carries a DTS.
-	let optional_len = PES_OPTIONAL_LEN + if dts.is_some() { PES_DTS_LEN } else { 0 };
-
-	// `pes_packet_len` counts the optional header plus the payload (not the
-	// 6-byte fixed prefix). Only video may use an unbounded length (0).
-	let pes_packet_len = if unit.is_video {
-		0
+	let pid = Pid::new(unit.pid).map_err(engine)?;
+	let pts = to_ticks(unit.timestamp)?;
+	let mut pes = if unit.is_video {
+		write::PesUnit::video(pid, pts)
 	} else {
-		u16::try_from(optional_len + payload.len())
-			.map_err(|_| malformed!("non-video PES exceeds the 65535-byte PES_packet_length"))?
+		write::PesUnit::audio(pid, pts)
 	};
-
-	let mut offset = 0;
-	let mut first = true;
-	loop {
-		let flag = first && flag;
-		let adaptation = ((first && unit.keyframe) || flag).then(|| AdaptationField {
-			random_access_indicator: first && unit.keyframe,
-			..flags(flag)
-		});
-
-		let header_len = if first { 6 + optional_len } else { 0 };
-		let af_len = adaptation.as_ref().map(adaptation_size).unwrap_or(0);
-		let avail = TsBytes::MAX_SIZE - header_len - af_len;
-		let take = avail.min(payload.len() - offset);
-		let chunk = &payload[offset..offset + take];
-
-		let ts_payload = if first {
-			TsPayload::PesStart(Pes {
-				header: header.clone(),
-				pes_packet_len,
-				data: TsBytes::new(chunk).map_err(|err| malformed!("{err}"))?,
-			})
-		} else {
-			TsPayload::PesContinuation(TsBytes::new(chunk).map_err(|err| malformed!("{err}"))?)
-		};
-
-		write_packet(out, unit.pid, adaptation, ts_payload)?;
-
-		offset += take;
-		first = false;
-		if offset >= payload.len() {
-			break;
-		}
-	}
-	Ok(())
+	pes.dts = unit.dts;
+	pes.stream_id = unit.stream_id;
+	pes.keyframe = unit.keyframe;
+	write::pes_packets(out, &pes, payload, flag).map_err(engine)
 }
 
-/// Packetize `pes`, a whole PES packet, into TS packets on `pid` without touching a byte of
-/// it, flagging a break in the first packet when `flag` and stuffing the last packet's
-/// adaptation field. The `mpeg2ts` writer would rebuild the PES header instead, so the packets
-/// are laid out by hand.
 fn whole_pes_packets(out: &mut Vec<u8>, pid: u16, pes: &[u8], flag: bool) -> Result<()> {
-	ensure!(pid < 0x1FFF, "PID out of range: {pid}");
-	let mut offset = 0;
-	while offset < pes.len() {
-		let start = offset == 0;
-		let flag = start && flag;
-		// The adaptation field: its length byte, then a flags byte for the break.
-		let field = if flag { 2 } else { 0 };
-		let take = (TsBytes::MAX_SIZE - field).min(pes.len() - offset);
-		let field = TsBytes::MAX_SIZE - take;
-		out.extend_from_slice(&[0x47, u8::from(start) << 6 | (pid >> 8) as u8, pid as u8]);
-		match field {
-			0 => out.push(0x10),
-			_ => {
-				out.push(0x30);
-				out.push((field - 1) as u8);
-				if field > 1 {
-					out.push(if flag { 0x80 } else { 0 });
-					out.resize(out.len() + field - 2, 0xff);
-				}
-			}
-		}
-		out.extend_from_slice(&pes[offset..offset + take]);
-		offset += take;
-	}
-	Ok(())
+	write::whole_pes_packets(out, Pid::new(pid).map_err(engine)?, pes, flag).map_err(engine)
 }
-
-/// Packetize a complete PSI or private section verbatim, flagging a break in the first packet
-/// when `flag`. The first packet carries the pointer_field plus the section start as a
-/// `Section` payload (sets the unit-start bit so the receiver finds the pointer_field);
-/// continuations are `Raw`. The section bytes are opaque, so this round-trips byte-for-byte.
 fn section_packets(out: &mut Vec<u8>, pid: u16, section: &[u8], flag: bool) -> Result<()> {
-	let mut offset = 0;
-	let mut first = true;
-	loop {
-		let flag = (first && flag).then(|| flags(true));
-		let payload = if first {
-			// pointer_field (1 byte, written by `Section`) eats one payload byte, and a flag
-			// for the break its adaptation field.
-			let room = TsBytes::MAX_SIZE - 1 - flag.as_ref().map_or(0, adaptation_size);
-			let take = room.min(section.len());
-			let chunk = &section[..take];
-			offset = take;
-			TsPayload::Section(Section {
-				pointer_field: 0,
-				data: TsBytes::new(chunk).map_err(|err| malformed!("{err}"))?,
-			})
-		} else {
-			let take = TsBytes::MAX_SIZE.min(section.len() - offset);
-			let chunk = &section[offset..offset + take];
-			offset += take;
-			TsPayload::Raw(TsBytes::new(chunk).map_err(|err| malformed!("{err}"))?)
-		};
-
-		write_packet(out, pid, flag, payload)?;
-		first = false;
-		if offset >= section.len() {
-			break;
-		}
-	}
-	Ok(())
-}
-
-/// Serialize one TS packet into `out`. Its continuity counter is numbered when it goes
-/// out ([`Export::number`]), since the schedule decides that order.
-fn write_packet(
-	out: &mut Vec<u8>,
-	pid: u16,
-	adaptation_field: Option<AdaptationField>,
-	payload: TsPayload,
-) -> Result<()> {
-	let continuity_counter = ContinuityCounter::default();
-
-	let packet = TsPacket {
-		header: TsHeader {
-			transport_error_indicator: false,
-			transport_priority: false,
-			pid: Pid::new(pid)?,
-			transport_scrambling_control: TransportScramblingControl::NotScrambled,
-			continuity_counter,
-		},
-		adaptation_field,
-		payload: Some(payload),
-	};
-
-	let mut writer = TsPacketWriter::new(out);
-	writer.write_ts_packet(&packet).map_err(|err| malformed!("{err}"))?;
-	Ok(())
+	write::section_packets(out, Pid::new(pid).map_err(engine)?, section, flag).map_err(engine)
 }
 
 impl<E: catalog::Catalog> Export<crate::catalog::Consumer<E>> {
@@ -5930,127 +5901,22 @@ impl<E: catalog::Catalog> Export<crate::catalog::Consumer<E>> {
 	}
 }
 
-/// One adaptation-field-only TS packet carrying the 27 MHz `pcr`, if any, laid out by hand:
-/// the `mpeg2ts` serializer writes the six reserved bits between PCR base and extension as
-/// zeros where ISO 13818-1 requires ones, and strict analyzers flag that.
-///
-/// There is no payload, so the field's stuffing fills the packet; its continuity counter is
-/// left zero for the caller to number ([`Export::number`]).
-pub(super) fn adaptation_packet(pid: u16, pcr: Option<u64>) -> [u8; TsPacket::SIZE] {
-	debug_assert!(pid <= 0x1fff);
-	let mut packet = [0xff; TsPacket::SIZE];
-	// adaptation_field_control = adaptation field only, no scrambling; the field's length
-	// covers the rest of the packet, and it sets no flag but PCR_flag.
-	packet[..6].copy_from_slice(&[0x47, (pid >> 8) as u8, pid as u8, 0x20, 183, 0]);
-	if let Some(pcr) = pcr {
-		packet[5] = 0x10;
-		packet[6..12].copy_from_slice(&super::schedule::pcr_field(pcr));
-	}
-	packet
+pub(super) fn adaptation_packet(pid: u16, pcr: Option<u64>) -> [u8; kodecs_mpegts::packet::PACKET_SIZE] {
+	write::adaptation_packet(Pid::new(pid).expect("validated PID"), pcr)
 }
 
 /// PES header bytes ahead of the optional region: start code, stream id and packet length.
 const PES_PREFIX_LEN: usize = 6;
 /// Optional PES header region carrying PTS only: 2 flag bytes + 1 length byte + 5 PTS bytes.
 const PES_OPTIONAL_LEN: usize = 3 + 5;
-/// Extra bytes when the optional region also carries a DTS (5 DTS bytes).
-const PES_DTS_LEN: usize = 5;
 /// An adaptation field carrying flags alone, as a PES's first packet does when it starts a group
 /// or a break: its length byte and flags byte.
 const FLAGS_FIELD_LEN: usize = 2;
 /// The most a PCR adds to a packet it rides: an adaptation field of its own.
 const PCR_FIELD_LEN: usize = 8;
 
-/// What the mux reads of a frame holding one whole PES packet ([`Kind::PesPacket`]).
-struct PesPacket {
-	/// Its PTS in 90 kHz ticks, as the 33-bit field carries it.
-	pts: Option<u64>,
-	/// Its DTS, likewise, where it differs from the PTS.
-	dts: Option<u64>,
-	/// Where its payload begins, past the header.
-	payload: usize,
-}
-
-impl PesPacket {
-	/// Read `bytes` as exactly one well-formed PES packet of a stream of `stream_type`:
-	/// the start code, a `PES_packet_length` that matches, and a complete optional header
-	/// where the `stream_id` has one (ISO 13818-1 2.4.3.6). Only video may leave the
-	/// length zero, unbounded, as 2.4.3.7 permits.
-	fn parse(bytes: &[u8], stream_type: u8) -> Result<Self> {
-		// The importer refuses with this same check, so a PES it published never fails here.
-		let pes = psi::PesStart::parse(bytes)?;
-		// The clock fields it refuses ride through unchanged.
-		pes.whole(stream_type)?;
-		if let Some(len) = pes.data_len {
-			ensure!(
-				len == pes.data.len(),
-				"PES_packet_length declares {len} payload bytes where the frame holds {}",
-				pes.data.len()
-			);
-		}
-		Ok(Self {
-			pts: pes.pts,
-			dts: pes.dts,
-			payload: pes.header.len(),
-		})
-	}
-}
-
-/// A 33-bit PTS read off a placed PES, on the media timeline in 90 kHz ticks: the value
-/// nearest its placement `at` that the wrapped field allows, since a PES decodes close to
-/// where it is placed.
-fn unwrap_pts(pts: u64, at: u64) -> u128 {
-	const WRAP: i128 = 1 << 33;
-	let base = i128::from(at);
-	let ahead = (i128::from(pts) - base).rem_euclid(WRAP);
-	let ticks = base + if ahead >= WRAP / 2 { ahead - WRAP } else { ahead };
-	ticks.max(0) as u128
-}
-
-/// Lead from transport placement to the earliest explicit SCTE-35 splice time.
-/// Encrypted, cancelled and immediate commands don't establish a later deadline.
 fn splice_lead(section: &[u8], place: Timestamp) -> Option<Duration> {
-	fn specified(time: &[u8]) -> Option<u64> {
-		let (&flags, pts) = time.split_first()?;
-		if flags & 0x80 == 0 {
-			return None;
-		}
-		Some((u64::from(flags & 1) << 32) | u64::from(u32::from_be_bytes(pts.get(..4)?.try_into().ok()?)))
-	}
-
-	if !is_complete_section(section) || section.first() != Some(&0xfc) || *section.get(4)? & 0x80 != 0 {
-		return None;
-	}
-	let adjustment =
-		(u64::from(section[4] & 1) << 32) | u64::from(u32::from_be_bytes(section.get(5..9)?.try_into().ok()?));
-	let len = (usize::from(*section.get(11)? & 0x0f) << 8) | usize::from(*section.get(12)?);
-	let command = section.get(14..14 + len)?;
-	let at = to_ticks(place).ok()?;
-	let unwrap = |pts| unwrap_pts((pts + adjustment) & TS_TIMESTAMP_MASK, at);
-	let ticks = match *section.get(13)? {
-		0x06 => unwrap(specified(command)?), // time_signal
-		0x05 => {
-			// splice_insert: event id, cancel indicator, then splice flags.
-			if *command.get(4)? & 0x80 != 0 || *command.get(5)? & 0x10 != 0 {
-				return None;
-			}
-			if command[5] & 0x40 != 0 {
-				unwrap(specified(command.get(6..)?)?)
-			} else {
-				let (&count, mut components) = command.get(6..)?.split_first()?;
-				let mut earliest = None;
-				for _ in 0..count {
-					let ticks = unwrap(specified(components.get(1..)?)?);
-					earliest = Some(earliest.map_or(ticks, |first: u128| first.min(ticks)));
-					components = components.get(6..)?;
-				}
-				earliest?
-			}
-		}
-		_ => return None,
-	};
-	let lead = ticks.checked_sub(u128::from(at))?;
-	Some(Duration::from_nanos(u64::try_from(lead * 1_000_000_000 / 90_000).ok()?))
+	write::splice_lead(section, to_ticks(place).ok()?)
 }
 
 /// When each Dolby access unit that begins in a PES's `payload` leaves the decoder buffer and
@@ -6156,7 +6022,7 @@ fn slot(timestamp: Timestamp, interval: Duration) -> u128 {
 
 /// A grid slot's boundary on the schedule's timeline, as [`Export::clock`] reports it.
 fn slot_clock(index: u128, pace: Option<Pace>) -> Result<Timestamp> {
-	stamp(pace.map_or_else(|| index * PCR_INTERVAL.as_nanos(), |pace| pace.opens(index)))
+	stamp(pace.map_or_else(|| index * PCR_INTERVAL.as_nanos(), |pace| pace.opens(index).as_nanos()))
 }
 
 /// A nanosecond position on the media timeline as a microsecond [`Timestamp`], the
@@ -6168,26 +6034,6 @@ fn stamp(nanos: u128) -> Result<Timestamp> {
 	Ok(Timestamp::from_micros(micros)?)
 }
 
-/// An adaptation field carrying nothing but `discontinuity_indicator`.
-fn flags(discontinuity: bool) -> AdaptationField {
-	AdaptationField {
-		discontinuity_indicator: discontinuity,
-		random_access_indicator: false,
-		es_priority_indicator: false,
-		pcr: None,
-		opcr: None,
-		splice_countdown: None,
-		transport_private_data: Vec::new(),
-		extension: None,
-	}
-}
-
-/// External byte size of an adaptation field (manual mirror of the crate's
-/// private `external_size`); only PCR is ever set.
-fn adaptation_size(af: &AdaptationField) -> usize {
-	FLAGS_FIELD_LEN + if af.pcr.is_some() { 6 } else { 0 }
-}
-
 /// Where an audio frame of `samples` at `rate` presented at `timestamp` sits on the media
 /// timeline, counted in frames. Rounded, since a frame need not last whole nanoseconds:
 /// AAC's 1,024 samples at 48 kHz.
@@ -6196,12 +6042,9 @@ fn place(timestamp: Timestamp, samples: u64, rate: u32) -> u128 {
 	(nanos(timestamp) * u128::from(rate) + frame / 2) / frame
 }
 
-/// The 33-bit wire timestamp field (90 kHz). DTS and PTS both wrap into it.
-const TS_TIMESTAMP_MASK: u64 = (1 << 33) - 1;
-
 /// Continuous (unwrapped) 90 kHz tick count for a media timestamp. The decode clock runs in
 /// this domain so it never wraps mid-stream (the source timestamps are already unwrapped);
-/// [`to_ts_timestamp`] masks to the 33-bit wire field only at emission.
+/// the packet writer masks to the 33-bit wire field only at emission.
 ///
 /// Converted straight from the timestamp's own scale, so a 90 kHz source keeps its ticks and a
 /// 29.97 fps or 48 kHz one rounds once rather than through whole nanoseconds and microseconds.
@@ -6229,11 +6072,6 @@ fn scheduled_nanos(timestamp: Timestamp, origin: Duration) -> u128 {
 /// for one that can't reach here rather than a panic.
 fn nanos(timestamp: Timestamp) -> u128 {
 	timestamp.as_nanos().unwrap_or_default()
-}
-
-fn to_ts_timestamp(timestamp: Timestamp) -> Result<TsTimestamp> {
-	// Continuous 90 kHz ticks, wrapped into the 33-bit field.
-	TsTimestamp::new(to_ticks(timestamp)? & TS_TIMESTAMP_MASK).map_err(|err| malformed!("{err}"))
 }
 
 fn video_kind(config: &VideoConfig, name: &str) -> Result<Kind> {
@@ -6486,13 +6324,7 @@ fn audio_buffer(config: &AudioConfig, kind: &Kind) -> Buffer {
 		Kind::Eac3 => (2_000_000, 12_896),
 		_ => (2_000_000, 3_584),
 	};
-	Buffer {
-		rate,
-		leak: None,
-		size: Some(size),
-		transport: 512,
-		reach: fill(size as u64 * 8, rate),
-	}
+	Buffer::new(rate).with_decoder(size, fill(size as u64 * 8, rate))
 }
 
 /// How far ahead of its decode time audio B holds a unit in a multiplex padded to `mux_rate`: as
@@ -6523,13 +6355,8 @@ const EAC3_DESCRIPTOR: u8 = 0x7a;
 
 /// Dolby audio's buffers as DVB private data: ETSI TS 101 154 V2.9.1 4.1.6.11 recommends 5,696 bytes
 /// for both codecs, smaller than ATSC's E-AC-3 buffer.
-const DVB_DOLBY_BUFFER: Buffer = Buffer {
-	rate: 2_000_000,
-	leak: None,
-	size: Some(5_696),
-	transport: 512,
-	reach: Duration::from_nanos(5_696 * 8 * 1_000_000_000 / 2_000_000),
-};
+const DVB_DOLBY_BUFFER: Buffer =
+	Buffer::new(2_000_000).with_decoder(5_696, Duration::from_nanos(5_696 * 8 * 1_000_000_000 / 2_000_000));
 
 /// Whether `descriptors` name Dolby audio as DVB private data rather than under the ATSC stream
 /// types.
@@ -6551,13 +6378,7 @@ fn verbatim_buffer(kind: &Kind, descriptors: &[catalog::Descriptor]) -> Option<B
 	};
 	descriptors.iter().find_map(|descriptor| match descriptor.tag {
 		AC3_DESCRIPTOR | EAC3_DESCRIPTOR => Some(DVB_DOLBY_BUFFER),
-		TELETEXT_DESCRIPTOR => Some(Buffer {
-			rate: 6_750_000,
-			leak: None,
-			size: None,
-			transport: 480,
-			reach: Duration::ZERO,
-		}),
+		TELETEXT_DESCRIPTOR => Some(Buffer::new(6_750_000).with_transport(480)),
 		_ => None,
 	})
 }
@@ -6678,7 +6499,7 @@ fn es_payload(kind: &Kind, record: Option<&Record>, frame: &Frame, pce: bool) ->
 /// video: Opus, AC-3 and E-AC-3 are private-data PES, carried under private_stream_1 (ATSC A/52
 /// Annex A, ETSI TS 102 366 Annex B, and ffmpeg for Opus).
 fn stream_id(kind: &Kind) -> Option<u8> {
-	matches!(kind, Kind::Opus { .. } | Kind::Ac3 | Kind::Eac3).then_some(StreamId::PRIVATE_STREAM_1)
+	matches!(kind, Kind::Opus { .. } | Kind::Ac3 | Kind::Eac3).then_some(0xbd)
 }
 
 /// What an avcC/hvcC tells the muxer about the frames read under it.
@@ -6784,22 +6605,15 @@ fn audio_kind(config: &AudioConfig, name: &str) -> Result<Kind> {
 /// `channel_config_code` is already a plain code ([`opus_channel_code`]): 1 is mono,
 /// 2 is stereo, and 3..=8 is the Vorbis family 1 mapping for that many channels.
 fn opus_descriptors(channel_config_code: u8) -> Vec<catalog::Descriptor> {
-	vec![
-		registration(b"Opus"),
-		catalog::Descriptor {
-			tag: 0x7f,
-			// extension_descriptor_tag 0x80, then the plain channel_config_code.
-			data: Bytes::copy_from_slice(&[0x80, channel_config_code]),
-		},
-	]
+	kodecs_mpegts::descriptor::opus_descriptors(channel_config_code)
+		.iter()
+		.map(catalog::Descriptor::from_ts)
+		.collect()
 }
 
 /// A registration descriptor (tag 0x05) naming the format identifier.
 fn registration(format: &'static [u8; 4]) -> catalog::Descriptor {
-	catalog::Descriptor {
-		tag: 0x05,
-		data: Bytes::from_static(format),
-	}
+	catalog::Descriptor::from_ts(&kodecs_mpegts::descriptor::registration(format))
 }
 
 /// Plain `channel_config_code` for an Opus track the extension descriptor can name.
@@ -6854,23 +6668,7 @@ fn opus_channel_code(config: &AudioConfig, name: &str) -> Result<u8> {
 /// PES access unit. Emits the 11-bit `0x3FF` sync (no trim, no control extension), then
 /// the `0xFF`-run `au_size`, then the packet.
 fn opus_es_payload(packet: &[u8]) -> Vec<u8> {
-	let mut out = Vec::with_capacity(packet.len() + 4);
-	// Sync 0x3FF over 11 bits: all of byte 0 (0x7F) plus the top 3 bits of byte 1. The
-	// low 5 bits of byte 1 are the start-trim/end-trim/control-extension flags, all clear.
-	out.push(0x7f);
-	out.push(0xe0);
-	// au_size: a run of 0xFF bytes summing toward the size, then a final byte < 0xFF. A
-	// size that is an exact multiple of 255 still emits a terminating 0x00 byte.
-	let mut n = packet.len();
-	loop {
-		out.push(n.min(255) as u8);
-		if n < 255 {
-			break;
-		}
-		n -= 255;
-	}
-	out.extend_from_slice(packet);
-	out
+	kodecs_mpegts::descriptor::opus_es_payload(packet)
 }
 
 /// The PMT descriptors recorded for `name` in the `mpegts` section, if any.
@@ -6884,10 +6682,6 @@ fn track_descriptors<E>(mpegts: &catalog::Mpegts, catalog: &hang::Catalog<E>, na
 /// One section-framed verbatim frame must be exactly one section: at least the
 /// 3-byte header and a total length matching the declared section_length.
 /// Structural only (no table semantics); the bytes are still carried verbatim.
-fn is_complete_section(section: &[u8]) -> bool {
-	section.len() >= 3 && section.len() == 3 + ((((section[1] & 0x0f) as usize) << 8) | section[2] as usize)
-}
-
 fn ensure_raw(container: &Container, kind: &str, name: &str) -> Result<()> {
 	match container {
 		// TS carries raw codec payloads, like Legacy, LOC, Raw, and CTS formats.
@@ -6984,7 +6778,7 @@ mod tests {
 	/// own version until its network entry or PMT PID changes.
 	#[test]
 	fn a_revision_takes_the_version_after_the_last_laid() {
-		use mpeg2ts::ts::{Pid, VersionNumber};
+		use kodecs_mpegts::{Pid, packet::VersionNumber};
 
 		let pmt = |pids: &[u16]| super::psi::Pmt {
 			program_number: 1,
@@ -7005,18 +6799,21 @@ mod tests {
 			pmt_pid: 0x20,
 			moving: None,
 			left: Vec::new(),
-			led: None,
-			stated: None,
-			laid: None,
-			sending: Default::default(),
-			out: None,
+			versions: Default::default(),
+			out: false,
 		};
 		let version = |version| VersionNumber::from_u8(version).unwrap();
 		let first = (version(3), version(7));
 		let versions = |laid: &Laid| (laid.version.as_u8(), laid.pat_version.as_u8());
 		let laid = psi.current(false, first).unwrap();
 		assert_eq!(versions(&laid), (3, 7));
-		psi.laid = Some(laid.clone());
+		let led = |laid: &Laid| {
+			let mut packets = Vec::new();
+			super::section_packets(&mut packets, 0, &laid.pat, false).unwrap();
+			let tables = super::schedule::Psi::new(packets, super::wire(0x100)).unwrap();
+			(std::sync::Arc::new(tables), laid.clone())
+		};
+		psi.versions.push_back(led(&laid));
 
 		psi.pmt = pmt(&[0x100, 0x101]);
 		let revised = psi.current(false, first).unwrap();
@@ -7032,16 +6829,21 @@ mod tests {
 
 		// A moved PMT re-encodes the PAT at its own next version, naming the new PID: after 31
 		// PMT revisions, the PMT's next is the PAT's last.
-		psi.laid = Some(Laid {
+		psi.versions.push_back(led(&Laid {
 			version: version(31),
 			pat_version: version(0),
 			..laid
-		});
+		}));
 		psi.pmt_pid = 0x30;
 		let moved = psi.current(false, first).unwrap();
 		assert_eq!(versions(&moved), (31, 1));
-		let Some(super::psi::PatUpdate::Changed(pat)) = super::psi::PatAssembler::default().push([&moved.pat[..]])
-		else {
+		let mut out = Vec::new();
+		super::section_packets(&mut out, 0, &moved.pat, false).unwrap();
+		let Some(super::psi::PatUpdate::Changed(pat)) = kodecs_mpegts::packet::PatReader::default().push(
+			out.as_slice().try_into().unwrap(),
+			kodecs_mpegts::health::Continuation::Contiguous,
+			&mut 0,
+		) else {
 			panic!("the PAT is one section");
 		};
 		assert_eq!(pat.programs[0].pmt_pid.as_u16(), 0x30);
@@ -7070,7 +6872,7 @@ mod tests {
 			crate::container::Delay::default().with_max(Duration::from_secs(2)),
 		)
 		.unwrap();
-		let mut track = super::Track::new(source, Kind::Video(mpeg2ts::es::StreamType::H264), ORIGIN);
+		let mut track = super::Track::new(source, Kind::Video(kodecs_mpegts::packet::StreamType::H264), ORIGIN);
 		track.timing.reorder = reorder;
 		let arrived = kio::clock::now();
 		for (leg, frames) in legs.iter().enumerate() {
@@ -7216,7 +7018,7 @@ mod tests {
 			let source = crate::source::announced(&broadcast.consume()).await;
 			let mut tracks = Vec::new();
 			for (pid, name, kind) in [
-				(1, "video", Kind::Video(mpeg2ts::es::StreamType::H264)),
+				(1, "video", Kind::Video(kodecs_mpegts::packet::StreamType::H264)),
 				(2, "audio", Kind::Mp2 { sample_rate: 48_000 }),
 			] {
 				let source = super::ExportSource::for_stream(
@@ -7330,7 +7132,7 @@ mod tests {
 			crate::container::Delay::default().with_max(Duration::from_secs(2)),
 		)
 		.unwrap();
-		let mut track = super::Track::new(source, Kind::Video(mpeg2ts::es::StreamType::H264), ORIGIN);
+		let mut track = super::Track::new(source, Kind::Video(kodecs_mpegts::packet::StreamType::H264), ORIGIN);
 		let name = super::Names::default().intern("video");
 		track.key = super::TrackKey::new(0, &name);
 		track.timing.reorder = Some(2);
@@ -7488,13 +7290,7 @@ mod tests {
 		};
 		assert_eq!(
 			verbatim_buffer(&kind, &[descriptor(0x56)]),
-			Some(Buffer {
-				rate: 6_750_000,
-				leak: None,
-				size: None,
-				transport: 480,
-				reach: Duration::ZERO,
-			})
+			Some(Buffer::new(6_750_000).with_transport(480))
 		);
 		assert_eq!(verbatim_buffer(&kind, &[descriptor(0x0a)]), None);
 	}
@@ -8006,31 +7802,35 @@ mod tests {
 		for section in [false, true] {
 			let mut packets = Vec::new();
 			if section {
-				super::section_packets(&mut packets, 0x120, &[0; 1200], false).unwrap();
+				let mut section = [0; 1200];
+				section[1..3].copy_from_slice(&1197u16.to_be_bytes());
+				super::section_packets(&mut packets, 0x120, &section, false).unwrap();
 			} else {
 				super::whole_pes_packets(&mut packets, 0x120, &[0; 1200], false).unwrap();
 			}
 			let schedule = &mut export.program.schedule;
-			schedule.set_clock(0x100);
-			schedule.set_rate(Some(3 * super::schedule::PACKET));
+			schedule.set_clock(super::wire(0x100));
+			schedule.set_rate(Some(3 * super::schedule::PACKET)).unwrap();
 			schedule.set_ended(true);
 			schedule
-				.push(
-					0x120,
-					super::schedule::Timing { by: 0, decode: 0 },
+				.push(super::schedule::Unit::new(
+					super::wire(0x120),
+					super::schedule::Timing {
+						by: Duration::ZERO,
+						decode: Duration::ZERO,
+					},
 					packets.clone(),
-					false,
-				)
+				))
 				.unwrap();
-			let mut first = schedule.next(None).unwrap().unwrap().packets;
+			let mut first = schedule.advance(None, false).unwrap().unwrap().packets;
 			assert!(!first.is_empty() && first.len() < packets.len());
 			export.number(&mut first);
 			let last = first.as_chunks::<188>().0.last().unwrap()[3] & 0xf;
-			export.program.counters.insert(0x121, 7);
+			export.program.counters.insert(super::Pid::new(0x121).unwrap(), 7);
 			export.rewind();
 			export.number(&mut packets);
 			assert_eq!(packets[3] & 0xf, (last + 2) & 0xf);
-			assert_eq!(export.program.counters[&0x121], 7);
+			assert_eq!(export.program.counters[&super::Pid::new(0x121).unwrap()], 7);
 		}
 	}
 
@@ -8077,7 +7877,7 @@ mod tests {
 						record: None,
 						pes: None,
 						bill: Default::default(),
-						held: super::schedule::Budget::default().hold(0),
+						held: super::Budget::default().hold(0),
 					},
 				},
 			)

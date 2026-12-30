@@ -392,11 +392,14 @@ type CodecImported = (
 	moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
 );
 
+#[path = "../tests/support/ts_reader.rs"]
+#[expect(dead_code, reason = "the bench reads only the access units")]
+mod ts_reader;
+
 mod h265_path {
 	use moq_mux::codec::h265::{Import, Split};
-	use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
-	use mpeg2ts::ts::TsPacketReader;
 
+	use super::ts_reader::{PesPacketReader, TsPacketReader};
 	use swole::bench;
 
 	use super::*;
@@ -841,7 +844,7 @@ mod mkv {
 	}
 }
 
-/// Pin glibc's heap, as the `ts_schedule` bench does: these calls free megabytes, near where glibc
+/// Pin glibc's heap: these calls free megabytes, near where glibc
 /// trims the heap's top, so whether each call faults its pages in again otherwise follows the
 /// process's heap history rather than the path.
 fn hold_heap() {

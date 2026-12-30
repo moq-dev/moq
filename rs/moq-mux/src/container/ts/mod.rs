@@ -26,12 +26,11 @@
 
 use crate::codec::aac::adts;
 mod damage;
-mod demux;
 mod error;
 mod export;
 mod follower;
-mod health;
 mod import;
+mod instant;
 mod mux_rate;
 pub mod passthrough;
 pub mod programs;
@@ -40,15 +39,14 @@ mod release;
 mod release_clock;
 pub mod republish;
 pub mod rtp;
-mod schedule;
 mod seam;
 mod si;
 mod step;
-mod unclaimed;
 
 // The `mpegts` catalog section (per-track PID + descriptors plus verbatim carriage
 // of undecoded elementary streams) and the `Catalog` capability, re-exported flat so
 // they read as `ts::Catalog`, `ts::Mpegts`, ... instead of stuttering under `catalog`.
+mod budget;
 mod catalog;
 pub(crate) use catalog::Access;
 
@@ -77,7 +75,11 @@ mod export_timing_test;
 #[cfg(test)]
 mod fixture;
 #[cfg(test)]
+mod health_test;
+#[cfg(test)]
 mod import_test;
+#[cfg(test)]
+mod logs;
 #[cfg(test)]
 mod oracle;
 #[cfg(test)]

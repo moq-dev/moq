@@ -20,7 +20,3 @@ The [first evaluation](https://github.com/moq-dev/kodecs/pull/765) rejected the 
 2. **Adoption & cleanup in `moq`**: add published `kodecs-mp4` (`0.1.0`+) to workspace `Cargo.toml` and `rs/moq-mux/Cargo.toml` (regenerating `Cargo.lock` and `rs/Cargo.nix`), rewire `container/{fmp4,mp4,isobmff}` onto it (keeping `kodecs-mp4` strictly internal behind `moq-mux`-owned error/config types), delete the extracted pure-ISOBMFF code and pure-MP4 unit tests that moved to `kodecs`, and confirm `moq-mux` / `moq-hls` / `moq-cli` integration suites and `containers`/`export` benches stay green.
 
 Public API: none (`kodecs-mp4` stays internal to `moq-mux`). Wire: none.
-
-## Related
-
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - precedent sans-IO container adoption pattern

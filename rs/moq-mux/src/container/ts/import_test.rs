@@ -7,11 +7,11 @@ pub(crate) use crate::test_support::ts_import::*;
 
 use bytes::BytesMut;
 
-use super::import::pcr;
+use kodecs_mpegts::packet::pcr;
 
 #[test]
-#[tracing_test::traced_test]
 fn throttles_psi_warnings_once_per_input_even_with_shared_pmts() {
+	let logs = super::logs::Logs::capture();
 	use super::import::test::{MP2, corrupt, pat_section, pmt_section, psi_packets};
 	use kio::clock::{Deadlines, Instant, Manual};
 	let clock = Deadlines::with_wall(Instant::ZERO, Manual::WALL_START);
@@ -52,19 +52,23 @@ fn throttles_psi_warnings_once_per_input_even_with_shared_pmts() {
 	assert_eq!(import.stats().crc_error, 40);
 	assert_eq!(programs.stats().crc_error, 40);
 
-	logs_assert(|lines| {
+	logs.assert(|lines| {
 		let warnings: Vec<_> = lines
 			.iter()
 			.filter(|line| line.contains("dropped a PSI section"))
 			.collect();
 		assert_eq!(warnings.len(), 8);
-		for (pid, recovered) in [(0, "errors=10 suppressed=8"), (256, "errors=28 suppressed=26")] {
+		// One warning counts every section its packet dropped.
+		for (pid, first, recovered) in [
+			(0, "errors=1 suppressed=0", "errors=10 suppressed=8"),
+			(256, "errors=3 suppressed=0", "errors=30 suppressed=26"),
+		] {
 			let counts: Vec<_> = warnings
 				.iter()
 				.filter(|line| line.contains(&format!("pid={pid} ")))
 				.collect();
 			assert_eq!(counts.len(), 4);
-			assert!(counts[..2].iter().all(|line| line.contains("errors=1 suppressed=0")));
+			assert!(counts[..2].iter().all(|line| line.contains(first)));
 			assert!(counts[2..].iter().all(|line| line.contains(recovered)));
 		}
 		Ok(())

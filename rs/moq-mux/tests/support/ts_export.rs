@@ -2,14 +2,13 @@
 
 use super::PCR_INTERVAL;
 use super::ts_fixture::length_prefixed;
+use super::ts_reader::{StreamType, TsPacketReader, TsPayload};
 use ::hang::catalog::{AAC, AudioConfig, Container, H264, VideoConfig};
 use bytes::{Bytes, BytesMut};
 use moq_mux::catalog::hang::Wire as HangWire;
 use moq_mux::container::ts::Export;
 use moq_mux::container::{Frame, Producer, ts as tscat};
 use moq_net::Timestamp;
-use mpeg2ts::es::StreamType;
-use mpeg2ts::ts::{ReadTsPacket, TsPacketReader, TsPayload};
 use std::io::Cursor;
 use std::time::Duration;
 

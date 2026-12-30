@@ -4,7 +4,7 @@
 //! is normalized to length-prefixed NALU by
 //! `ExportSource` and rewritten to Annex-B by the muxer (re-injecting the
 //! parameter sets on keyframes). These build a synthetic broadcast, export to
-//! TS, and re-parse with the `mpeg2ts` reader.
+//! TS, and re-parse with [`ts_reader`](crate::test_support::ts_reader).
 
 pub(crate) use crate::test_support::ts_export::*;
 use std::io::{Cursor, Write};
@@ -14,11 +14,9 @@ use crate::container::test_util::Lazy;
 
 use super::fixture::{clock_field, length_prefixed, pes_bare, pes_with};
 
+use crate::test_support::ts_reader::{PesPacketReader, StreamId, StreamType, TsPacketReader, TsPayload};
 use bytes::{Bytes, BytesMut};
 use hang::catalog::{AAC, AudioCodec, AudioConfig, Container, H264, VideoConfig};
-use mpeg2ts::es::StreamType;
-use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
-use mpeg2ts::ts::{ReadTsPacket, TsPacketReader, TsPayload};
 
 use crate::catalog::hang::Wire as HangWire;
 use crate::codec::h264::fixtures::{SPS_IPB, SPS_PYRAMID};
@@ -517,8 +515,7 @@ fn video_timing(frames: &[Frame], range: impl std::ops::RangeBounds<Timestamp>) 
 	let mut out = Vec::new();
 	while let Some(packet) = reader.read_ts_packet().unwrap() {
 		if let Some(TsPayload::PesStart(pes)) = packet.payload
-			&& (mpeg2ts::es::StreamId::VIDEO_MIN..=mpeg2ts::es::StreamId::VIDEO_MAX)
-				.contains(&pes.header.stream_id.as_u8())
+			&& pes.header.stream_id.is_video()
 		{
 			let pts = pes.header.pts.expect("video PES carried no PTS").as_u64();
 			if range.contains(&Timestamp::from_micros(pts * 1_000 / 90).unwrap()) {
@@ -576,33 +573,30 @@ fn assert_skip_discontinuity(frames: &[Frame], count: usize) {
 		pmts(frames).iter().all(|(version, _)| *version == 0),
 		"the PMT keeps its version"
 	);
-	let mut health = super::health::Health::default();
-	let mut continuity = super::health::Multiplex::default();
 	let ts: Vec<u8> = frames.iter().flat_map(|f| f.payload.iter().copied()).collect();
-	let mut reader = TsPacketReader::new(Cursor::new(&ts));
-	while let Some(packet) = reader.read_ts_packet().unwrap() {
-		if let Some(TsPayload::Pmt(pmt)) = packet.payload {
-			health.pcr_pid(pmt.pcr_pid.map(|pid| pid.as_u16()));
-			break;
-		}
-	}
-	let start = kio::clock::Instant::now();
-	let mut count = 0;
 	for packet in ts.as_chunks::<188>().0 {
 		if packet[3] & 0x20 != 0 && packet[4] > 0 && packet[5] & 0x80 != 0 {
 			assert_ne!(packet[5] & 0x10, 0, "a clock jump flags only a PCR packet");
 		}
-		let continuation = continuity.packet(packet);
-		// Feed the PCR samples as a uniform synthetic stream to grade their values.
-		// VBR packet density cannot supply a constant byte rate for health extrapolation.
-		if super::import::pcr(packet).is_some() {
-			count += 1;
-			health.packet(packet, continuation, super::health::At { count, arrival: start });
-		}
 	}
-
+	// Grade the first tables and then the PCR packets alone, as a uniform stream: VBR packet
+	// density cannot supply the constant byte rate the health clock extrapolates by.
+	let mut described = false;
+	let clock: Vec<u8> = (ts.as_chunks::<188>().0.iter())
+		.filter(|packet| {
+			let pid = kodecs_mpegts::Pid::of(packet);
+			let table = !described && (pid == kodecs_mpegts::Pid::PAT || pid.as_u16() == super::export::PMT_PID);
+			described |= pid.as_u16() == super::export::PMT_PID;
+			table || kodecs_mpegts::packet::pcr(packet).is_some()
+		})
+		.flatten()
+		.copied()
+		.collect();
+	let mut demux = kodecs_mpegts::demux::Demux::default();
+	demux.push(&clock, super::instant::Bridge::default().arrival(None));
+	while demux.next().is_some() {}
 	let mut stats = stats::Snapshot::default();
-	health.errors().report(&mut stats);
+	stats.grade(&demux.errors(), |_| true);
 	assert_eq!(stats.pcr_discontinuity_indicator_error, 0, "no unflagged PCR jump");
 	assert_eq!(stats.pcr_repetition_error, 0, "no unflagged gap after the flagged PCR");
 }
@@ -663,7 +657,7 @@ fn pats(frames: &[Frame]) -> Vec<(u8, u16)> {
 	let mut out = Vec::new();
 	while let Some(packet) = reader.read_ts_packet().unwrap() {
 		if let Some(TsPayload::Pat(pat)) = packet.payload {
-			out.push((pat.version_number.as_u8(), pat.table[0].program_map_pid.as_u16()));
+			out.push((pat.version_number, pat.table[0].program_map_pid.as_u16()));
 		}
 	}
 	out
@@ -677,7 +671,7 @@ fn pmts(frames: &[Frame]) -> Vec<(u8, Vec<StreamType>)> {
 	while let Some(packet) = reader.read_ts_packet().unwrap() {
 		if let Some(TsPayload::Pmt(pmt)) = packet.payload {
 			let types = pmt.es_info.iter().map(|es| es.stream_type).collect();
-			out.push((pmt.version_number.as_u8(), types));
+			out.push((pmt.version_number, types));
 		}
 	}
 	out

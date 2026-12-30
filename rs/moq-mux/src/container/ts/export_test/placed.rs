@@ -209,6 +209,41 @@ async fn placed_pes_goes_out_byte_for_byte() {
 	assert_eq!(bytes, packets.iter().collect::<Vec<_>>());
 }
 
+/// A PES placed further ahead of its PTS than a receiver may hold it, by a little or by hours,
+/// goes out as it was, and holds up none after it.
+#[tokio::test(start_paused = true)]
+async fn placed_pes_far_ahead_of_its_pts_goes_out() {
+	let early = |pts: u64| pes_with(0xbd, 0x84, 0x80, &clock_field(0b0010, pts), 0, b"early");
+	let pes = [
+		(1_000, early(90 * 1_100)),
+		(1_200, early(90 * 3_700)),
+		(1_400, early(90 * 3_600_000)),
+		(1_600, early(90 * 1_700)),
+	];
+	let out = placed_out(&export_placed(Placed::new(pes.to_vec())).await.unwrap());
+	let bytes: Vec<_> = out.iter().map(|pes| &pes.bytes).collect();
+	assert_eq!(bytes, pes.iter().map(|(_, pes)| pes).collect::<Vec<_>>());
+}
+
+/// An MPEG-2 picture may wait up to a minute, as a still does, so the clock runs on until the
+/// last one decodes.
+#[tokio::test(start_paused = true)]
+async fn a_placed_still_picture_keeps_its_decode_time() {
+	let mut still = Placed::new(vec![(
+		1_000,
+		pes_with(0xe0, 0x84, 0x80, &clock_field(0b0010, 90 * 3_000), 0, b"still"),
+	)]);
+	still.entry.pes_packet = Some(tscat::PesPacket::new(0x02));
+	let slices = export_placed(still).await.unwrap();
+	assert_eq!(placed_out(&slices).len(), 1);
+	let end = slice_pcr(slices.last().unwrap());
+	let decode = Duration::from_secs(3);
+	assert!(
+		end + 2 * PCR_INTERVAL.as_nanos() >= decode.as_nanos(),
+		"the clock ends at {end} ns"
+	);
+}
+
 /// The PCR, in nanoseconds, that opens a slice: in its first packet's adaptation field.
 fn slice_pcr(frame: &Frame) -> u128 {
 	let packet = &frame.payload[..188];
@@ -398,7 +433,7 @@ async fn placed_sections_keep_their_source_positions() {
 	let mut clocks = Vec::new();
 	let mut starts = Vec::new();
 	for (k, packet) in data.as_chunks::<188>().0.iter().enumerate() {
-		if let Some(pcr) = super::super::import::pcr(packet) {
+		if let Some(pcr) = kodecs_mpegts::packet::pcr(packet) {
 			clocks.push(((k * 188 + 10) as u64, pcr));
 		}
 		let pid = u16::from(packet[1] & 0x1f) << 8 | u16::from(packet[2]);

@@ -3,25 +3,21 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bytes::{Bytes, BytesMut};
-use mpeg2ts::ts::{Pid, TsPacket};
+use kodecs_mpegts::Pid;
+use kodecs_mpegts::clock::{PCR_HZ, PCR_OFFSET, Sample, TICKS_PER_MICRO, locate, splice, step};
+use kodecs_mpegts::health::{Continuation, Multiplex};
+use kodecs_mpegts::packet::{
+	Framer, PACKET_SIZE, PatReader, SectionReassembler, adaptation_valid, discontinuity_indicator, pcr,
+	random_access_indicator,
+};
 
-use super::import::{Framer, PatReader, SectionReassembler, adaptation_valid, discontinuity_indicator, pcr};
-use super::mux_rate::{Meter, PCR_WRAP};
+use super::error::engine;
+use super::mux_rate::Meter;
 use super::psi::{self, Pmt};
-
-/// The PCR clock, in Hz.
-pub(super) const PCR_HZ: u64 = 27_000_000;
 
 /// The longest a group runs without a random access point before a PCR starts the next, in
 /// PCR ticks: one second.
 const FALLBACK_TICKS: u64 = PCR_HZ;
-
-/// PCR ticks in a microsecond, the unit of an object's timestamp.
-pub(super) const TICKS_PER_MICRO: u64 = PCR_HZ / 1_000_000;
-
-/// The longest step forward taken as elapsed time, in PCR ticks: the media-aware import's
-/// [`LEAP`](super::step::LEAP).
-const LEAP_TICKS: u64 = super::step::LEAP.as_micros() as u64 * TICKS_PER_MICRO;
 
 /// The most bytes a group holds before its next object starts another, so a source with sparse
 /// random access points still gives a joiner a group it can take whole.
@@ -30,19 +26,6 @@ pub(super) const GROUP_BYTES_MAX: u64 = 16 * 1024 * 1024;
 /// The most objects a group holds before its next object starts another, which a source stamping
 /// PCRs far more often than the 40 ms norm could otherwise grow without a boundary.
 pub(super) const GROUP_OBJECTS_MAX: usize = 4096;
-
-/// The bytes a PCR sits into its packet: four of header, the adaptation field's length and flags,
-/// and the five bytes the 33-bit base ends in.
-pub(super) const PCR_OFFSET: u64 = 10;
-
-/// The packet sizes a sync byte can recur at: 188, BDAV's 192, and 204 with Reed-Solomon parity.
-const PACKET_SIZES: [usize; 3] = [TsPacket::SIZE, 192, 204];
-
-/// The sync bytes in a row, at one stride, that settle the packet size: payload rarely fakes that.
-const SYNC_RUN: usize = 4;
-
-/// The bytes from a candidate first sync byte to the last one a run of the widest stride needs.
-const SYNC_WINDOW: usize = 204 * (SYNC_RUN - 1) + 1;
 
 /// Publishes a transport stream verbatim, as one track of whole 188-byte packets.
 ///
@@ -121,6 +104,8 @@ pub struct Passthrough<E: super::Catalog = super::Ext> {
 	/// Bytes of whole packets seen so far: the position every PCR and object is placed at.
 	offset: u64,
 
+	/// The continuity of every PID, which the table readers judge their packets by.
+	continuity: Multiplex,
 	pat: PatReader,
 	/// The programs the PAT lists, in PAT order, without the network PID.
 	programs: Vec<psi::Association>,
@@ -249,14 +234,6 @@ struct Timebase {
 	samples: VecDeque<Sample>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Sample {
-	/// Where the PCR's byte sits in the input.
-	pub(super) at: u64,
-	/// The unwrapped PCR, in 27 MHz ticks.
-	pub(super) ticks: u64,
-}
-
 /// An object being filled.
 struct Open {
 	/// Where the object's first byte sits in the input.
@@ -330,6 +307,7 @@ impl<E: super::Catalog> Passthrough<E> {
 			framer: Framer::default(),
 			sized: false,
 			offset: 0,
+			continuity: Multiplex::default(),
 			pat: PatReader::default(),
 			programs: Vec::new(),
 			pmt_sections: HashMap::new(),
@@ -385,7 +363,7 @@ impl<E: super::Catalog> Passthrough<E> {
 	pub fn decode(&mut self, data: &[u8]) -> crate::Result<()> {
 		self.scratch.extend_from_slice(data);
 		if !self.sized {
-			self.probe_packet_size(false)?;
+			self.sized = Framer::probe(&mut self.scratch, false).map_err(engine)?;
 		}
 		self.packets()
 	}
@@ -415,7 +393,7 @@ impl<E: super::Catalog> Passthrough<E> {
 	/// Publish the rest of the input and finish the track, stopping at the first failure.
 	fn end(&mut self) -> crate::Result<()> {
 		if !self.sized {
-			self.probe_packet_size(true)?;
+			self.sized = Framer::probe(&mut self.scratch, true).map_err(engine)?;
 			self.packets()?;
 		}
 		self.close_object();
@@ -444,7 +422,7 @@ impl<E: super::Catalog> Passthrough<E> {
 		let mut off = 0;
 		let mut result = Ok(());
 		while let Some(at) = self.framer.next(&self.scratch, &mut off) {
-			let pkt: [u8; TsPacket::SIZE] = self.scratch[at..at + TsPacket::SIZE].try_into().unwrap();
+			let pkt: [u8; PACKET_SIZE] = self.scratch[at..at + PACKET_SIZE].try_into().unwrap();
 			result = self.packet(&pkt);
 			if result.is_err() {
 				break;
@@ -456,63 +434,17 @@ impl<E: super::Catalog> Passthrough<E> {
 		result
 	}
 
-	/// Settle the packet size before the 188-byte framer can lock onto a false grid, refusing a
-	/// 192- or 204-byte source, and drop the bytes before the first sync byte of the grid.
-	///
-	/// Each offset is tried, in order, once the bytes a run of every stride needs from it have
-	/// arrived, so where the grid is found does not depend on how the input was chunked. At the
-	/// end of the input a shorter run of at least two settles the offsets left, so a stream too
-	/// short for a full run still publishes, while a lone `0x47` in trailing junk does not.
-	fn probe_packet_size(&mut self, eof: bool) -> crate::Result<()> {
-		let scratch = &self.scratch;
-		let syncs = |k: usize, size: usize, run: usize| (0..run).all(|i| scratch.get(k + i * size) == Some(&0x47));
-		let checkable = (scratch.len() + 1).saturating_sub(SYNC_WINDOW);
-
-		let mut found = (0..checkable).find_map(|k| {
-			PACKET_SIZES
-				.iter()
-				.find(|&&size| syncs(k, size, SYNC_RUN))
-				.map(|&size| (k, size))
-		});
-		if found.is_none() && eof {
-			// Every sync byte at the stride that still fits in what is left.
-			let fits = |k: usize, size: usize| (scratch.len() - k).div_ceil(size);
-			found = (checkable..scratch.len())
-				.filter(|&k| scratch.len() - k >= TsPacket::SIZE)
-				.find_map(|k| {
-					PACKET_SIZES
-						.iter()
-						.find(|&&size| fits(k, size) >= 2 && syncs(k, size, fits(k, size)))
-						.map(|&size| (k, size))
-				});
-		}
-
-		match found {
-			Some((k, TsPacket::SIZE)) => {
-				self.scratch.drain(..k);
-				self.sized = true;
-			}
-			Some((_, size)) => return Err(crate::Error::from(crate::container::ts::Error::PacketSize(size))),
-			// No grid starts at any offset tried: leading junk.
-			None => {
-				self.scratch.drain(..checkable);
-			}
-		}
-		Ok(())
-	}
-
-	fn packet(&mut self, pkt: &[u8; TsPacket::SIZE]) -> crate::Result<()> {
+	fn packet(&mut self, pkt: &[u8; PACKET_SIZE]) -> crate::Result<()> {
 		let at = self.offset;
-		self.offset += TsPacket::SIZE as u64;
-		let pid = u16::from_be_bytes([pkt[1] & 0x1f, pkt[2]]);
-
+		self.offset += PACKET_SIZE as u64;
+		let pid = Pid::of(pkt);
+		let continuation = self.continuity.packet(pkt);
 		if pid == Pid::PAT {
-			self.pat_packet(pkt)?;
-		} else if let Ok(pmt_pid) = Pid::new(pid)
-			&& self.pmt_sections.contains_key(&pmt_pid)
-		{
-			self.pmt_packet(pmt_pid, pkt)?;
+			self.pat_packet(pkt, continuation)?;
+		} else if self.pmt_sections.contains_key(&pid) {
+			self.pmt_packet(pid, pkt, continuation)?;
 		}
+		let pid = pid.as_u16();
 
 		// A packet the demodulator flagged corrupt, or whose adaptation field overruns it, is
 		// carried like any other, but nothing is read from it.
@@ -590,7 +522,7 @@ impl<E: super::Catalog> Passthrough<E> {
 			if let Groups::Waiting(since) = &mut self.groups {
 				*since = self.mapped.then_some(raw);
 			}
-			if self.mux_rate.pcr(raw, self.offset / TsPacket::SIZE as u64) {
+			if self.mux_rate.pcr(raw, self.offset / PACKET_SIZE as u64) {
 				self.record()?;
 			}
 			return Ok(None);
@@ -598,7 +530,7 @@ impl<E: super::Catalog> Passthrough<E> {
 
 		// A retransmitted break (the same flagged PCR again) declares nothing new.
 		let flagged = flagged && !(timebase.samples.len() == 1 && timebase.raw == raw);
-		let step = (raw + PCR_WRAP - timebase.raw) % PCR_WRAP;
+		let step = step(timebase.raw, raw);
 		let last = timebase.samples.back().expect("a timebase has a sample").ticks;
 
 		if splice(step, flagged) {
@@ -607,7 +539,7 @@ impl<E: super::Catalog> Passthrough<E> {
 			// timed by that rate too.
 			let ticks = locate(at, &timebase.samples);
 			self.drain_queue()?;
-			let ticks = ticks.max(self.written);
+			let ticks = ticks.unwrap_or_default().max(self.written);
 			// The object before was closed and the queue drained, so both start empty.
 			self.timing = Clock::Seen {
 				timebase: Timebase {
@@ -618,7 +550,7 @@ impl<E: super::Catalog> Passthrough<E> {
 				queue: VecDeque::new(),
 			};
 			self.mux_rate.discontinuity();
-			if self.mux_rate.pcr(raw, self.offset / TsPacket::SIZE as u64) {
+			if self.mux_rate.pcr(raw, self.offset / PACKET_SIZE as u64) {
 				self.record()?;
 			}
 			// The jump is not elapsed time, so the wait for the first group starts over.
@@ -635,7 +567,7 @@ impl<E: super::Catalog> Passthrough<E> {
 			timebase.samples.pop_front();
 		}
 		self.drain_queue()?;
-		if self.mux_rate.pcr(raw, self.offset / TsPacket::SIZE as u64) {
+		if self.mux_rate.pcr(raw, self.offset / PACKET_SIZE as u64) {
 			self.record()?;
 		}
 
@@ -678,7 +610,8 @@ impl<E: super::Catalog> Passthrough<E> {
 			let Some(object) = queue.pop_front() else {
 				return Ok(());
 			};
-			let ticks = locate(object.at, &timebase.samples);
+			// Two PCRs never share a byte, so a timebase with a sample always places one.
+			let ticks = locate(object.at, &timebase.samples).unwrap_or(self.written);
 			self.write(object, ticks)?;
 		}
 	}
@@ -778,7 +711,7 @@ impl<E: super::Catalog> Passthrough<E> {
 				}
 				.into(),
 			);
-			track.mpeg2ts_packet_size = Some(TsPacket::SIZE as u16);
+			track.mpeg2ts_packet_size = Some(PACKET_SIZE as u16);
 			track.mpeg2ts_program_number = written.program_number;
 			track.mpeg2ts_pcr_pid = written.track.pcr_pid;
 			track.mpeg2ts_random_access = written.track.random_access.then_some(true);
@@ -798,10 +731,10 @@ impl<E: super::Catalog> Passthrough<E> {
 		Ok(())
 	}
 
-	fn pat_packet(&mut self, pkt: &[u8; TsPacket::SIZE]) -> crate::Result<()> {
+	fn pat_packet(&mut self, pkt: &[u8; PACKET_SIZE], continuation: Continuation) -> crate::Result<()> {
 		// A section with a bad CRC is dropped: the passthrough reports no table health.
 		// The programs already follow a repeated table.
-		let Some(psi::PatUpdate::Changed(pat)) = self.pat.push(pkt, kio::clock::Instant::now()) else {
+		let Some(psi::PatUpdate::Changed(pat)) = self.pat.push(pkt, continuation, &mut 0) else {
 			return Ok(());
 		};
 		let programs: Vec<_> = pat
@@ -823,9 +756,12 @@ impl<E: super::Catalog> Passthrough<E> {
 		self.remap()
 	}
 
-	fn pmt_packet(&mut self, pid: Pid, pkt: &[u8; TsPacket::SIZE]) -> crate::Result<()> {
+	fn pmt_packet(&mut self, pid: Pid, pkt: &[u8; PACKET_SIZE], continuation: Continuation) -> crate::Result<()> {
 		let mut sections = Vec::new();
-		self.pmt_sections.entry(pid).or_default().push(pkt, &mut sections);
+		self.pmt_sections
+			.entry(pid)
+			.or_default()
+			.push(pkt, continuation, &mut sections);
 		let mut changed = false;
 		for section in sections {
 			if section.first() != Some(&psi::PMT_TABLE_ID) || !psi::crc_ok(&section) {
@@ -913,41 +849,6 @@ impl<E: super::Catalog> Passthrough<E> {
 	}
 }
 
-/// Whether a packet's adaptation field sets `random_access_indicator`.
-fn random_access_indicator(pkt: &[u8; TsPacket::SIZE]) -> bool {
-	pkt[3] & 0x20 != 0 && pkt[4] > 0 && pkt[5] & 0x40 != 0
-}
-
-/// The PCR time of the byte at `at`, from the PCRs of its timebase.
-///
-/// Interpolated between the two PCRs either side of it; extrapolated at the rate of the nearest
-/// interval when it lies before the timebase's first PCR or after its last. With a single PCR
-/// there is no rate, and the byte takes that PCR's time.
-pub(super) fn locate(at: u64, samples: &VecDeque<Sample>) -> u64 {
-	let (first, last) = (samples[0], samples[samples.len() - 1]);
-	let (a, b) = match samples.iter().zip(samples.iter().skip(1)).find(|(_, b)| at < b.at) {
-		Some((a, b)) => (*a, *b),
-		None if samples.len() >= 2 => (samples[samples.len() - 2], last),
-		None => return last.ticks,
-	};
-	let span = u128::from(b.at - a.at);
-	let ticks = u128::from(b.ticks - a.ticks);
-	if at >= a.at {
-		a.ticks + (u128::from(at - a.at) * ticks / span) as u64
-	} else {
-		debug_assert_eq!(a.at, first.at);
-		a.ticks
-			.saturating_sub((u128::from(a.at - at) * ticks).div_ceil(span) as u64)
-	}
-}
-
-/// A PCR step that belongs to another clock instead of extending this one: any a
-/// `discontinuity_indicator` declares, and any back or too far forward to be elapsed time. A
-/// step back wraps to more than half the period, far past [`LEAP_TICKS`].
-pub(super) fn splice(step: u64, flagged: bool) -> bool {
-	flagged || step > LEAP_TICKS
-}
-
 #[cfg(test)]
 mod test {
 	use super::super::fixture::{ACCESS, Flags, MS, Mux, paced, program};
@@ -966,13 +867,13 @@ mod test {
 	/// payload bytes, sees all it pins; the buffer it was filled in is kept for the next.
 	#[test]
 	fn an_object_pins_only_its_own_bytes() {
-		let mut filling = BytesMut::with_capacity(TsPacket::SIZE * 8);
-		filling.extend_from_slice(&[0x47; TsPacket::SIZE]);
+		let mut filling = BytesMut::with_capacity(PACKET_SIZE * 8);
+		filling.extend_from_slice(&[0x47; PACKET_SIZE]);
 		let object = Open { at: 0, start: None }.close(&mut filling);
 		let payload = object.payload.try_into_mut().expect("the only reference");
-		assert_eq!(payload.capacity(), TsPacket::SIZE);
+		assert_eq!(payload.capacity(), PACKET_SIZE);
 		assert!(filling.is_empty());
-		assert_eq!(filling.capacity(), TsPacket::SIZE * 8);
+		assert_eq!(filling.capacity(), PACKET_SIZE * 8);
 	}
 
 	/// A random access point in every packet with no PCR between them queues an object per
@@ -1006,18 +907,18 @@ mod test {
 	fn a_lone_sync_byte_at_the_end_is_not_a_grid() {
 		let (mut passthrough, _catalog) = open();
 		let mut junk = vec![0; 300];
-		junk[300 - TsPacket::SIZE] = 0x47;
+		junk[300 - PACKET_SIZE] = 0x47;
 		passthrough.decode(&junk).unwrap();
-		passthrough.probe_packet_size(true).unwrap();
+		passthrough.sized = Framer::probe(&mut passthrough.scratch, true).unwrap();
 		assert!(!passthrough.sized);
 
 		// Two in a row settle it.
 		let (mut passthrough, _catalog) = open();
-		let mut short = vec![0; 2 * TsPacket::SIZE + 5];
+		let mut short = vec![0; 2 * PACKET_SIZE + 5];
 		short[5] = 0x47;
-		short[5 + TsPacket::SIZE] = 0x47;
+		short[5 + PACKET_SIZE] = 0x47;
 		passthrough.decode(&short).unwrap();
-		passthrough.probe_packet_size(true).unwrap();
+		passthrough.sized = Framer::probe(&mut passthrough.scratch, true).unwrap();
 		assert!(passthrough.sized);
 	}
 

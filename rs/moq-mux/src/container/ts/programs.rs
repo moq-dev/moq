@@ -2,14 +2,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use mpeg2ts::ts::Pid;
+use kodecs_mpegts::Pid;
+use kodecs_mpegts::demux::{Demux, Packet, Unclaimed};
+use kodecs_mpegts::si::SI_PIDS;
 
-use super::demux::{Demux, Packet};
 use super::error::{Error, Result, ensure_supported};
-use super::health::{Checks, Health, PmtPacket};
-use super::import::{CrcErrors, SectionReassembler};
-use super::unclaimed::Unclaimed;
-use super::{Ext, Import, catalog::SI_PIDS, health, psi, stats};
+use super::instant::Bridge;
+use super::{Ext, Import, psi, stats};
 use crate::catalog;
 
 /// Imports every program the PAT lists, each as its own broadcast on `origin`, with its own
@@ -39,33 +38,26 @@ use crate::catalog;
 /// PAT lists has its PMT or is late, since until then a PID may be a program's still to come.
 ///
 /// Each PID is counted once, so a PID several programs read has one continuous set of
-/// counters while they start and retire. The PMT sections are reassembled here, once per PMT
-/// PID, so a bad CRC counts once however many programs read the PID. Every other count of a PID
-/// is taken from one program at a time for each way it is read: its row and PTS
-/// cadence from a program carrying it, or else one reading it, its PCR checks from one taking
-/// its clock there, and its PMT interval from one reading its PMT there. When that program stops
-/// reading it so, the earliest running one that does takes over the intervals it was timing,
-/// and counts on from the total it leaves.
+/// counters while they start and retire. The input is framed, its PMT sections reassembled and its
+/// TR 101 290 checks timed once, however many programs read it. Only a PID's row is taken from one
+/// program at a time: one carrying it, or else one reading it. When that program stops
+/// reading it, the earliest running one that does counts on from the total it leaves.
 pub struct Programs {
 	origin: moq_net::origin::Producer,
 	name: moq_net::Path,
 	config: catalog::Config,
 	demux: Demux,
+	/// Places the parser's arrivals on its own clock.
+	bridge: Bridge,
 	/// The latest whole PAT, from the first that lists a program, which seeds every program.
 	pat: Option<psi::Pat>,
 	/// The programs the latest PAT lists and no PMT has started yet, by the PMT PID it names
 	/// for them.
-	waiting: HashMap<u16, HashMap<u16, Wait>>,
-	/// `PMT_error_2` on the PMT PIDs only waiting programs read.
-	pmt_errors: health::Errors,
-	/// Each PMT PID the latest PAT lists.
-	pmts: HashMap<u16, PmtPid>,
-	/// Whether each PID, by index, is one of [`Self::pmts`], read without hashing every packet.
-	pmt_pids: Vec<bool>,
-	/// PMT sections dropped for a bad CRC, counted once across all programs.
-	crc_errors: CrcErrors,
-	/// Each PID's counts, but for its PMT sections' CRC, by the way it is read.
-	tallies: BTreeMap<(u16, Checks), Tally>,
+	waiting: HashMap<Pid, HashMap<u16, Wait>>,
+	/// Whether the latest PAT names each PID, by index, for a PMT.
+	pmts: Vec<bool>,
+	/// Each PID's row, by the program counting it.
+	tallies: BTreeMap<Pid, Tally>,
 	/// Empty until a PMT starts a program, and again once a PAT retires every one.
 	programs: Vec<Program>,
 	/// The programs reading each PID they claim, indexed by PID, in program order. The PAT and
@@ -77,17 +69,11 @@ pub struct Programs {
 	announced: bool,
 	/// Times the programs waiting for their PMT.
 	clock: Clock,
-	/// The [`Clock`] reading past which a waiting program is late or a PMT PID it waits on is
-	/// overdue, while one waits. A PMT only moves it later, so one may leave it early: passing
-	/// it then times the waits again and finds nothing due.
+	/// The [`Clock`] reading past which a waiting program is late, while one not late yet waits.
 	deadline: Option<u64>,
 	/// How many waiting programs are not late yet: while one is, a PID no program claims may
 	/// be its. Counted as each one's PMT arrives, so that costs no pass over every program.
 	joining: usize,
-	/// Where the input can next expire a program's health check, so a program that reads no
-	/// packet is advanced without a scan of every program per packet. Kept early when a routed
-	/// packet moves its check later.
-	due: health::Due,
 	/// The packets on PIDs no program reads.
 	unclaimed: Unclaimed,
 }
@@ -99,46 +85,7 @@ pub struct Programs {
 const PROGRAM_LIMIT: usize = (1021 - 9) / 4;
 
 /// `PMT_error_2`: a PMT recurs at least every 0.5 s of program clock.
-const PMT_LIMIT: u64 = super::passthrough::PCR_HZ / 2;
-
-/// Whether a running program reads its PMT on `pid`, so its health times `PMT_error_2` there.
-fn timed(tallies: &BTreeMap<(u16, Checks), Tally>, pid: u16) -> bool {
-	tallies
-		.get(&(pid, Checks::Table))
-		.is_some_and(|tally| tally.owner.is_some())
-}
-
-/// A PMT PID the latest PAT lists.
-struct PmtPid {
-	/// Its PMT sections, reassembled once for every program.
-	sections: SectionReassembler,
-	/// The [`Clock`] reading from which its next `PMT_error_2` is timed: that of the packet
-	/// starting its last PMT section, or of the PAT that named it, moved on 0.5 s for each
-	/// interval already past. Kept whichever programs read the PID, so a waiting program times
-	/// it on from where a running one left it.
-	section: u64,
-}
-
-impl PmtPid {
-	fn new(now: u64) -> Self {
-		Self {
-			sections: SectionReassembler::default(),
-			section: now,
-		}
-	}
-
-	/// Move [`Self::section`] past each 0.5 s interval without a PMT section through `now`,
-	/// returning how many it passed.
-	fn overdue(&mut self, now: u64) -> u64 {
-		let silent = now.saturating_sub(self.section);
-		if silent <= PMT_LIMIT {
-			return 0;
-		}
-		let count = (silent - 1) / PMT_LIMIT;
-		self.section += count * PMT_LIMIT;
-		count
-	}
-}
+const PMT_LIMIT: u64 = kodecs_mpegts::clock::PCR_HZ / 2;
 
 /// How long a listed program has waited for its PMT, on the [`Clock`].
 #[derive(Clone, Copy)]
@@ -193,9 +140,7 @@ struct Program {
 	/// a relay would ask for tracks it cannot serve yet.
 	pending: Option<moq_net::track::Consumer>,
 	/// The PIDs this program is listed under in [`Programs::readers`], sorted.
-	claims: Vec<u16>,
-	/// The ways it reads each PID, sorted, but for the PAT and the SI PIDs every program reads.
-	reads: Vec<(u16, Checks)>,
+	claims: Vec<Pid>,
 	/// Whether the current [`Programs::decode_at`] call routed it a packet.
 	touched: bool,
 	/// Catalog edits staged for the current [`Programs::decode_at`] call.
@@ -209,83 +154,48 @@ impl Program {
 	}
 }
 
-/// What one program counted on one PID in one way: for [`Checks::Stream`] its row too.
-#[derive(Clone, Default)]
-struct Count {
-	row: Option<stats::Stream>,
-	errors: health::Errors,
+/// What one program counted on one PID: its [row](stats::Stream), if it has one.
+type Count = Option<stats::Stream>;
+
+/// What `count` gained since `from`, an earlier reading of the same program.
+fn since(mut count: Count, from: &Count) -> Count {
+	if let (Some(row), Some(from)) = (&mut count, from) {
+		row.combine(from, u64::saturating_sub);
+	}
+	count
 }
 
-impl Count {
-	/// `pid`'s `checks` as `import` stands. It costs that PID, not the program: a packet may
-	/// move a count, so reading a whole program here would cost its size per packet.
-	fn read(import: &Import<Ext>, (pid, checks): (u16, Checks)) -> Self {
-		Self {
-			row: (checks == Checks::Stream).then(|| import.row(pid)).flatten(),
-			errors: import.errors().only(pid, checks),
-		}
+/// `count` with what `earlier` counted added, keeping its own track, class and quiet.
+fn after(mut count: Count, earlier: &Count) -> Count {
+	match (&mut count, earlier) {
+		(Some(row), Some(earlier)) => row.combine(earlier, u64::saturating_add),
+		(None, Some(earlier)) => count = Some(earlier.clone()),
+		_ => {}
 	}
-
-	/// What these counts gained since `from`, an earlier reading of the same program.
-	fn since(mut self, from: &Self) -> Self {
-		if let (Some(row), Some(from)) = (&mut self.row, &from.row) {
-			row.combine(from, u64::saturating_sub);
-		}
-		self.errors.combine(&from.errors, u64::saturating_sub);
-		self
-	}
-
-	/// Add what `earlier` counted, keeping this row's track, class and quiet.
-	fn after(mut self, earlier: &Self) -> Self {
-		match (&mut self.row, &earlier.row) {
-			(Some(row), Some(earlier)) => row.combine(earlier, u64::saturating_add),
-			(None, Some(earlier)) => self.row = Some(earlier.clone()),
-			_ => {}
-		}
-		self.errors.combine(&earlier.errors, u64::saturating_add);
-		self
-	}
+	count
 }
 
-/// A program's counts and timers just before it follows the PMTs a packet completes, which may
-/// move its counts to another program.
-struct Before {
-	rows: BTreeMap<u16, stats::Stream>,
-	health: Health,
-}
+/// A program's rows just before it follows the PMTs a packet completes, which may move its
+/// counts to another program.
+struct Before(BTreeMap<Pid, stats::Stream>);
 
 impl Before {
 	/// Only on the PIDs `program` claims and those `pmts` list, the ones a count may move on, so
 	/// it costs no more than the PMTs that listed them.
 	fn of(program: &Program, pmts: &[psi::Pmt]) -> Self {
-		let listed = pmts.iter().flat_map(|pmt| {
-			(pmt.streams.iter().map(|es| es.pid))
-				.chain(pmt.pcr_pid)
-				.map(|pid| pid.as_u16())
-		});
-		let mut pids: Vec<u16> = program.claims.iter().copied().chain(listed).collect();
+		let listed = (pmts.iter()).flat_map(|pmt| pmt.streams.iter().map(|es| es.pid).chain(pmt.pcr_pid));
+		let mut pids: Vec<Pid> = program.claims.iter().copied().chain(listed).collect();
 		pids.sort_unstable();
 		pids.dedup();
-		Self {
-			rows: (pids.iter())
-				.filter_map(|&pid| Some((pid, program.import.row(pid)?)))
+		Self(
+			(pids.into_iter())
+				.filter_map(|pid| Some((pid, program.import.pid_row(pid)?)))
 				.collect(),
-			health: program.import.timing().on(&pids),
-		}
-	}
-
-	/// `pid`'s `checks` as they stood.
-	fn count(&self, (pid, checks): (u16, Checks)) -> Count {
-		Count {
-			row: (checks == Checks::Stream)
-				.then(|| self.rows.get(&pid).cloned())
-				.flatten(),
-			errors: self.health.errors().only(pid, checks),
-		}
+		)
 	}
 }
 
-/// One PID's counts in one way for the multiplex.
+/// One PID's counts for the multiplex.
 #[derive(Default)]
 struct Tally {
 	/// What the programs that counted it before the current one counted.
@@ -298,7 +208,7 @@ impl Tally {
 	/// The counts, given the owner's reading now.
 	fn total(&self, now: Option<Count>) -> Count {
 		match (&self.owner, now) {
-			(Some((_, from)), Some(now)) => now.since(from).after(&self.kept),
+			(Some((_, from)), Some(now)) => after(since(now, from), &self.kept),
 			_ => self.kept.clone(),
 		}
 	}
@@ -308,62 +218,38 @@ impl Tally {
 		self.kept = self.total(Some(ended));
 		self.owner = None;
 		// Nothing is expected on a PID no program counts, so it is not quiet.
-		if let Some(row) = &mut self.kept.row {
+		if let Some(row) = &mut self.kept {
 			row.quiet = None;
 		}
 	}
 }
 
 /// Whether every program reads `pid`: the PAT, and the SI PIDs.
-fn everyone(pid: u16) -> bool {
+fn everyone(pid: Pid) -> bool {
 	pid == Pid::PAT || SI_PIDS.contains(&pid)
 }
 
-/// The ways `import` reads the PIDs it `claims`, sorted.
-fn reads(import: &Import<Ext>, claims: &[u16]) -> Vec<(u16, Checks)> {
-	let mut reads: Vec<_> = (claims.iter().map(|&pid| (pid, Checks::Stream)))
-		.chain(import.pcr_pid().map(|pid| (pid, Checks::Clock)))
-		.chain(import.pmt_pid().map(|pid| (pid, Checks::Table)))
-		.collect();
-	reads.sort_unstable();
-	reads
+/// `pid` as an index into a table of the 13-bit PIDs.
+fn index(pid: Pid) -> usize {
+	usize::from(pid.as_u16())
 }
 
-/// The `reads` of sorted `ours` not in sorted `theirs`.
-fn difference(ours: &[(u16, Checks)], theirs: &[(u16, Checks)]) -> Vec<(u16, Checks)> {
-	(ours.iter())
-		.filter(|read| theirs.binary_search(read).is_err())
-		.copied()
-		.collect()
-}
-
-/// Which running program counts `pid` in the way `checks`, given the one that does now: one
-/// carrying an elementary stream there counts its row before one only reading the PID, and
-/// otherwise the current one carries on while it reads the PID so, then the earliest that does.
-fn counter(
-	programs: &[Program],
-	readers: &[Vec<usize>],
-	(pid, checks): (u16, Checks),
-	current: Option<usize>,
-) -> Option<usize> {
-	let everyone = everyone(pid);
-	let reads = |index: usize| everyone || programs[index].reads.binary_search(&(pid, checks)).is_ok();
-	let candidates = || -> Box<dyn Iterator<Item = usize> + '_> {
-		match everyone {
-			true => Box::new(0..programs.len()),
-			false => Box::new(readers[usize::from(pid)].iter().copied()),
-		}
-	};
-	let current = current.filter(|&index| reads(index));
-	if checks == Checks::Stream && !everyone {
-		let carries = |index: usize| programs[index].import.carries(pid);
-		if !current.is_some_and(carries)
-			&& let Some(carrier) = candidates().find(|&index| carries(index))
-		{
-			return Some(carrier);
-		}
+/// Which running program counts `pid`, given the one that does now: one carrying an elementary
+/// stream there before one only reading the PID, and otherwise the current one carries on while
+/// it reads the PID, then the earliest that does.
+fn counter(programs: &[Program], readers: &[Vec<usize>], pid: Pid, current: Option<usize>) -> Option<usize> {
+	if everyone(pid) {
+		return current.or((!programs.is_empty()).then_some(0));
 	}
-	current.or_else(|| candidates().find(|&index| reads(index)))
+	let readers = &readers[index(pid)];
+	let current = current.filter(|current| readers.contains(current));
+	let carries = |index: usize| programs[index].import.carries(pid);
+	if !current.is_some_and(carries)
+		&& let Some(carrier) = readers.iter().copied().find(|&index| carries(index))
+	{
+		return Some(carrier);
+	}
+	current.or_else(|| readers.first().copied())
 }
 
 impl Programs {
@@ -374,12 +260,10 @@ impl Programs {
 			name: name.into(),
 			config,
 			demux: Demux::new(true),
+			bridge: Bridge::default(),
 			pat: None,
 			waiting: HashMap::new(),
-			pmt_errors: health::Errors::default(),
-			pmts: HashMap::new(),
-			pmt_pids: vec![false; 1 << 13],
-			crc_errors: CrcErrors::default(),
+			pmts: vec![false; 1 << 13],
 			tallies: BTreeMap::new(),
 			programs: Vec::new(),
 			readers: vec![Vec::new(); 1 << 13],
@@ -388,7 +272,6 @@ impl Programs {
 			clock: Clock::default(),
 			deadline: None,
 			joining: 0,
-			due: health::Due::default(),
 			unclaimed: Unclaimed::default(),
 		}
 	}
@@ -416,21 +299,8 @@ impl Programs {
 		for program in &mut self.programs {
 			program.batch = Some(program.import.batch());
 		}
-		demux.push(data, sent);
-		let mut read = None;
+		demux.push(data, self.bridge.arrival(sent));
 		while let Some(packet) = demux.next() {
-			let at = health::At {
-				count: packet.count,
-				arrival: packet.arrival,
-			};
-			read = Some(at.arrival);
-			if self.due.count.is_some_and(|due| at.count >= due) {
-				self.due = health::Due::default();
-				for program in &mut self.programs {
-					program.import.timing_mut().advance(at);
-					self.due = self.due.min(program.import.timing().due());
-				}
-			}
 			if let Some(update) = &packet.pat {
 				// A PAT repeats several times a second, mostly unchanged.
 				if let psi::PatUpdate::Changed(pat) = update
@@ -439,52 +309,54 @@ impl Programs {
 					demux.refuse_pat();
 					return Err(err);
 				}
-			} else if self.pmt_pids[usize::from(packet.pid)] {
+			}
+			if !packet.pmts.is_empty() {
 				self.describe(&packet)?;
 			}
 			// Every program reads the PAT, and the SI sections the parser reassembled.
-			let everyone = packet.pid == Pid::PAT || (SI_PIDS.contains(&packet.pid) && !packet.sections.is_empty());
-			if !everyone && self.readers[usize::from(packet.pid)].is_empty() {
+			let pid = packet.pid;
+			let everyone = pid == Pid::PAT || (SI_PIDS.contains(&pid) && !packet.sections.is_empty());
+			if !everyone && self.readers[index(pid)].is_empty() {
 				self.unclaimed(&packet);
 			}
-			let readers = (!everyone).then(|| self.readers[usize::from(packet.pid)].as_slice());
+			let readers = (!everyone).then(|| self.readers[index(pid)].as_slice());
 			let mut changed = Vec::new();
+			let mut timed = false;
 			for at in 0..readers.map_or(self.programs.len(), <[usize]>::len) {
 				let index = readers.map_or(at, |readers| readers[at]);
 				let program = &mut self.programs[index];
 				if !std::mem::replace(&mut program.touched, true) {
 					self.touched.push(index);
 				}
-				let pmts = match program.import.read(&packet) {
-					Ok(pmts) => pmts,
-					Err(err) => {
-						if packet.pat.is_some() {
-							demux.refuse_pat();
-						}
-						return Err(err);
+				if let Err(err) = program.import.read(&packet) {
+					if packet.pat.is_some() {
+						demux.refuse_pat();
 					}
-				};
+					return Err(err);
+				}
 				// A PMT moves counts between programs as it stood before the PMT, so a tail its
-				// end flushes or a refusal on the way to a PID counts once, and an interval the
-				// PMT stops timing carries on.
-				let before = (pmts.iter())
+				// end flushes or a refusal on the way to a PID counts once.
+				let before = (packet.pmts.iter())
 					.any(|pmt| pmt.program_number == program.number)
-					.then(|| Before::of(program, &pmts));
+					.then(|| Before::of(program, packet.pmts));
 				let import = &mut program.import;
-				import.describe(pmts, &packet)?;
-				self.due = self.due.min(import.timing().due());
+				import.describe(&packet)?;
+				timed |= import.timed().is_some();
 				self.clock.offer(index, import);
 				if import.claims_changed() {
 					changed.push((index, before));
 				}
 			}
 			drop(packet);
+			if timed {
+				demux.pts(pid);
+			}
 			// Only a PAT or PMT moves claims or restarts a route.
 			for (index, before) in changed {
 				for pid in self.programs[index].import.restarts() {
 					// Another program still reading the PID judges its partial bytes against
 					// this chain, so only the PID's sole reader restarts it.
-					if self.readers[usize::from(pid)].iter().all(|&reader| reader == index) {
+					if self.readers[self::index(pid)].iter().all(|&reader| reader == index) {
 						demux.restart(pid);
 					}
 				}
@@ -497,16 +369,6 @@ impl Programs {
 			}
 		}
 		demux.drain();
-		// Every packet this chunk completed is read: grade the input through its arrival.
-		if let Some(arrival) = read
-			&& self.due.arrival.is_some_and(|due| arrival >= due)
-		{
-			self.due = health::Due::default();
-			for program in &mut self.programs {
-				program.import.timing_mut().settle(arrival);
-				self.due = self.due.min(program.import.timing().due());
-			}
-		}
 		// Only a program that read something has anything to flush or announce, so a call
 		// costs what it carried rather than one pass over every program.
 		let touched = std::mem::take(&mut self.touched);
@@ -550,7 +412,7 @@ impl Programs {
 		for entry in &pat.programs {
 			// An importer takes a program's first entry, so a repeated number waits there alone.
 			if entry.program_number != 0 {
-				listed.entry(entry.program_number).or_insert(entry.pmt_pid.as_u16());
+				listed.entry(entry.program_number).or_insert(entry.pmt_pid);
 			}
 		}
 		ensure_supported!(
@@ -560,13 +422,6 @@ impl Programs {
 		);
 		if self.pat.is_none() && listed.is_empty() {
 			return Ok(());
-		}
-		// A running program's health counted the intervals its PMT PID has already gone
-		// without a PMT, so a program left waiting on the PID once it retires counts on from
-		// there.
-		let ticks = self.clock.ticks;
-		for pmt in self.pmts.values_mut() {
-			pmt.overdue(ticks);
 		}
 		self.retire(&listed)?;
 		let mut moved = Vec::new();
@@ -582,7 +437,7 @@ impl Programs {
 			!waiting.is_empty()
 		});
 		// A PMT on a new PID is due 0.5 s from the PAT that names it.
-		let now = Wait::Since(ticks);
+		let now = Wait::Since(self.clock.ticks);
 		for (number, pid) in moved {
 			self.waiting.entry(pid).or_default().insert(number, now);
 		}
@@ -597,19 +452,13 @@ impl Programs {
 				continue;
 			}
 			if self.pat.is_some() {
-				tracing::info!(program = number, pmt_pid = pid, "TS program joined the PAT");
+				tracing::info!(program = number, pmt_pid = pid.as_u16(), "TS program joined the PAT");
 			}
 			self.waiting.entry(pid).or_default().insert(number, now);
 		}
-		// A PMT PID the PAT now names starts reassembling at its next section.
-		let named: HashSet<u16> = listed.values().copied().collect();
-		for &pid in self.pmts.keys() {
-			self.pmt_pids[usize::from(pid)] = false;
-		}
-		self.pmts.retain(|pid, _| named.contains(pid));
-		for pid in named {
-			self.pmts.entry(pid).or_insert_with(|| PmtPid::new(ticks));
-			self.pmt_pids[usize::from(pid)] = true;
+		self.pmts.fill(false);
+		for &pid in listed.values() {
+			self.pmts[index(pid)] = true;
 		}
 		self.pat = Some(pat.clone());
 		self.time_waits();
@@ -621,22 +470,16 @@ impl Programs {
 	fn time_waits(&mut self) {
 		self.joining = 0;
 		self.deadline = None;
-		for (pid, waiting) in &self.waiting {
-			let overdue = self.pmts.get(pid).map(|pmt| pmt.section + PMT_LIMIT);
-			for wait in waiting.values() {
-				if let Wait::Since(since) = wait {
-					self.joining += 1;
-					let late = since + PMT_LIMIT;
-					self.deadline = Some(self.deadline.map_or(late, |deadline| deadline.min(late)));
-				}
+		for wait in self.waiting.values().flat_map(HashMap::values) {
+			if let Wait::Since(since) = wait {
+				self.joining += 1;
+				let late = since + PMT_LIMIT;
+				self.deadline = Some(self.deadline.map_or(late, |deadline| deadline.min(late)));
 			}
-			self.deadline = self.deadline.into_iter().chain(overdue).min();
 		}
 	}
 
-	/// Mark each program waiting more than 0.5 s of program clock for its PMT late, and count
-	/// `PMT_error_2` for each 0.5 s a PMT PID only waiting programs read carries no PMT section.
-	/// A running program reading its PMT on the PID counts it instead.
+	/// Mark each program waiting more than 0.5 s of program clock for its PMT late.
 	fn expire(&mut self) {
 		let now = self.clock.ticks;
 		for (&pid, waiting) in &mut self.waiting {
@@ -644,15 +487,11 @@ impl Programs {
 				if matches!(*wait, Wait::Since(since) if now > since + PMT_LIMIT) {
 					tracing::warn!(
 						program = number,
-						pmt_pid = pid,
+						pmt_pid = pid.as_u16(),
 						"TS program the PAT lists sent no PMT within 0.5 s of program clock (PMT_error_2); the others carry on"
 					);
 					*wait = Wait::Late;
 				}
-			}
-			let count = self.pmts.get_mut(&pid).map_or(0, |pmt| pmt.overdue(now));
-			if count > 0 && !timed(&self.tallies, pid) {
-				self.pmt_errors.pmt_error(pid, count);
 			}
 		}
 		self.time_waits();
@@ -667,17 +506,16 @@ impl Programs {
 	/// The programs and the PIDs they read are rebuilt once, so a PAT costs what the programs
 	/// claim however many it drops. Fails when a program cannot finish, as an import does at
 	/// the end of its input.
-	fn retire(&mut self, listed: &HashMap<u16, u16>) -> Result<()> {
+	fn retire(&mut self, listed: &HashMap<u16, Pid>) -> Result<()> {
 		let leaving = |program: &Program| !listed.contains_key(&program.number);
 		if !self.programs.iter().any(leaving) {
 			return Ok(());
 		}
 		// What each leaver had counted of each stream before its finish.
-		let before: HashMap<(u16, Checks), Count> = (self.tallies.iter())
-			.filter(|((_, checks), _)| *checks == Checks::Stream)
-			.filter_map(|(&read, tally)| {
+		let before: HashMap<Pid, Count> = (self.tallies.iter())
+			.filter_map(|(&pid, tally)| {
 				let program = &self.programs[tally.owner.as_ref()?.0];
-				leaving(program).then(|| (read, Count::read(&program.import, read)))
+				leaving(program).then(|| (pid, program.import.pid_row(pid)))
 			})
 			.collect();
 		// A refusal leaves every program listed, so dropping the importer after it ends them all
@@ -708,7 +546,7 @@ impl Programs {
 			.collect();
 		for program in &self.programs {
 			for &pid in &program.claims {
-				self.readers[usize::from(pid)].clear();
+				self.readers[index(pid)].clear();
 			}
 		}
 		let mut gone = HashMap::new();
@@ -720,9 +558,9 @@ impl Programs {
 				}
 			}
 		}
-		for (index, program) in self.programs.iter().enumerate() {
+		for (at, program) in self.programs.iter().enumerate() {
 			for &pid in &program.claims {
-				self.readers[usize::from(pid)].push(index);
+				self.readers[index(pid)].push(at);
 			}
 		}
 		self.touched.retain_mut(|index| match moved[*index] {
@@ -740,7 +578,7 @@ impl Programs {
 		// Each count a leaver kept passes to the next program reading the PID so. One a running
 		// program carrying the PID takes ends at the leaver's count before its finish: that
 		// program holds the tail the finish flushed, and counts it when it delivers it.
-		for (&read, tally) in &mut self.tallies {
+		for (&pid, tally) in &mut self.tallies {
 			let Some((owner, _)) = &mut tally.owner else {
 				continue;
 			};
@@ -749,19 +587,13 @@ impl Programs {
 				continue;
 			}
 			let program = &gone[owner];
-			let next = counter(&self.programs, &self.readers, read, None);
-			let holds_tail =
-				read.1 == Checks::Stream && next.is_some_and(|next| self.programs[next].import.carries(read.0));
-			let ended = match holds_tail {
-				true => before[&read].clone(),
-				false => Count::read(&program.import, read),
-			};
-			tally.release(ended);
-			if let Some(next) = next {
-				let to = &mut self.programs[next].import;
-				to.take_over(read.0, program.import.timing());
-				tally.owner = Some((next, Count::read(to, read)));
-			}
+			let next = counter(&self.programs, &self.readers, pid, None);
+			let holds_tail = next.is_some_and(|next| self.programs[next].import.carries(pid));
+			tally.release(match holds_tail {
+				true => before[&pid].clone(),
+				false => program.import.pid_row(pid),
+			});
+			tally.owner = next.map(|next| (next, self.programs[next].import.pid_row(pid)));
 		}
 		for program in gone.values() {
 			program.route.broadcast().close();
@@ -773,7 +605,7 @@ impl Programs {
 	/// PMT may still claim it.
 	fn unclaimed(&mut self, packet: &Packet) {
 		// A packet flagged corrupt may carry another PID's number.
-		if packet.pkt[1] & 0x80 != 0 || Unclaimed::fixed(packet.pid, true) || self.pmt_pids[usize::from(packet.pid)] {
+		if packet.pkt[1] & 0x80 != 0 || Unclaimed::fixed(packet.pid, true) || self.pmts[index(packet.pid)] {
 			return;
 		}
 		// A program still waiting for its PMT may claim it, until it is late.
@@ -782,50 +614,19 @@ impl Programs {
 		}
 	}
 
-	/// Reassemble a packet on a PMT PID, count the PMT sections it completes with a bad CRC, and
-	/// start each waiting program whose PMT it completes with a stream listed.
+	/// Start each waiting program whose PMT `packet` completed with a stream listed.
 	///
-	/// A started program reads this packet itself, from the reassembler as it stood before it,
-	/// so its own PMT path applies the PMT and starts its clock from the PCR already seen. Of
-	/// several revisions in the packet, the last decides.
+	/// A started program reads this packet itself, so its own PMT path applies the PMT and starts
+	/// its clock from the PCR already seen. Of several revisions in the packet, the last decides.
 	fn describe(&mut self, packet: &Packet) -> Result<()> {
-		let Some(pmt) = self.pmts.get_mut(&packet.pid) else {
+		let Some(waiting) = self.waiting.get_mut(&packet.pid) else {
 			return Ok(());
 		};
-		let mut waiting = self.waiting.get_mut(&packet.pid);
-		// Timed as a running program's health times its PMT PID, before any CRC check.
-		match PmtPacket::of(packet.pkt, packet.continuation) {
-			PmtPacket::Section => pmt.section = self.clock.ticks,
-			PmtPacket::Scrambled if waiting.is_some() && !timed(&self.tallies, packet.pid) => {
-				self.pmt_errors.pmt_error(packet.pid, 1);
-			}
-			PmtPacket::Scrambled | PmtPacket::Other => {}
+		let mut latest: Vec<&psi::Pmt> = Vec::new();
+		for pmt in (packet.pmts.iter()).filter(|pmt| waiting.contains_key(&pmt.program_number)) {
+			latest.retain(|seen| seen.program_number != pmt.program_number);
+			latest.push(pmt);
 		}
-		let sections = &mut pmt.sections;
-		let before = waiting.is_some().then(|| sections.clone());
-		let mut completed = Vec::new();
-		sections.push(packet.pkt, &mut completed);
-		let mut latest: Vec<psi::Pmt> = Vec::new();
-		for section in completed {
-			// Other tables may share the PID.
-			if section.first() != Some(&psi::PMT_TABLE_ID) {
-				continue;
-			}
-			if !psi::crc_ok(&section) {
-				self.crc_errors.record(packet.pid, packet.arrival);
-				continue;
-			}
-			if let Some(waiting) = &waiting
-				&& let Some(pmt) = psi::Pmt::parse(&section)
-				&& waiting.contains_key(&pmt.program_number)
-			{
-				latest.retain(|seen| seen.program_number != pmt.program_number);
-				latest.push(pmt);
-			}
-		}
-		let (Some(waiting), Some(before)) = (waiting.as_mut(), before) else {
-			return Ok(());
-		};
 		// A program no longer waiting only moves the deadline later, so it stays as it is.
 		let mut joined = 0;
 		for pmt in latest.iter().filter(|pmt| pmt.streams.is_empty()) {
@@ -842,14 +643,13 @@ impl Programs {
 		}
 		self.joining -= joined;
 		for pmt in latest {
-			self.start(pmt.program_number, packet.pid, before.clone())?;
+			self.start(pmt.program_number)?;
 		}
 		Ok(())
 	}
 
-	/// Create the broadcast of program `number`, its importer seeded with the PAT and carrying
-	/// on the PMT `sections` began on `pmt_pid`.
-	fn start(&mut self, number: u16, pmt_pid: u16, sections: SectionReassembler) -> Result<()> {
+	/// Create the broadcast of program `number`, its importer seeded with the PAT.
+	fn start(&mut self, number: u16) -> Result<()> {
 		let pat = self.pat.as_ref().expect("a program waits on its PAT");
 		let name = program_broadcast(self.name.as_str(), number);
 		// Each program is its own publisher identity for this run, minted by its route, so a
@@ -862,10 +662,7 @@ impl Programs {
 			.clone()
 			.with_catalog(catalog::hang::Catalog::<Ext>::default());
 		let catalog = catalog::Producer::new(&mut route.broadcast().clone(), config)?;
-		let pmt_pid = Pid::new(pmt_pid).expect("a packet's PID fits 13 bits");
-		let mut import = Import::new(route.broadcast().clone(), catalog.reserve())
-			.with_program(number)
-			.with_pmt(pmt_pid, sections);
+		let mut import = Import::new(route.broadcast().clone(), catalog.reserve()).with_program(number);
 		let batch = import.batch();
 		import.handle_pat(pat)?;
 		let listed = route.broadcast().consume().track(hang::Catalog::DEFAULT_NAME)?;
@@ -876,83 +673,62 @@ impl Programs {
 			catalog,
 			pending: Some(listed),
 			claims: Vec::new(),
-			reads: Vec::new(),
 			touched: false,
 			batch: Some(batch),
 		});
 		let index = self.programs.len() - 1;
 		self.reclaim(index, None);
 		for pid in std::iter::once(Pid::PAT).chain(SI_PIDS.iter().copied()) {
-			self.settle((pid, Checks::Stream), index, None);
+			self.settle(pid, index, None);
 		}
 		Ok(())
 	}
 
-	/// Move program `index` in [`Self::readers`] to the PIDs it claims now, and settle who
-	/// counts each PID in each way it reads it now or did, given its counts `before` it followed
-	/// the PMTs that moved them, if any did.
-	fn reclaim(&mut self, index: usize, before: Option<&Before>) {
-		// A handover may bring an older interval into another program's health checks.
-		self.due = health::Due::NOW;
-		let program = &mut self.programs[index];
+	/// Move program `at` in [`Self::readers`] to the PIDs it claims now, and settle who counts each
+	/// PID it reads now or did, given its rows `before` it followed the PMTs that moved them, if
+	/// any did.
+	fn reclaim(&mut self, at: usize, before: Option<&Before>) {
+		let program = &mut self.programs[at];
 		let claims = program.import.claims();
+		let mut settled = claims.clone();
 		for &pid in program.claims.iter().filter(|pid| claims.binary_search(pid).is_err()) {
-			self.readers[usize::from(pid)].retain(|&reader| reader != index);
+			self.readers[index(pid)].retain(|&reader| reader != at);
+			settled.push(pid);
 		}
 		for &pid in claims.iter().filter(|pid| program.claims.binary_search(pid).is_err()) {
-			let readers = &mut self.readers[usize::from(pid)];
-			let at = readers.partition_point(|&reader| reader < index);
-			readers.insert(at, index);
+			let readers = &mut self.readers[index(pid)];
+			let position = readers.partition_point(|&reader| reader < at);
+			readers.insert(position, at);
 		}
-		let reads = reads(&program.import, &claims);
 		program.claims = claims;
-		let mut settled = difference(&program.reads, &reads);
-		settled.extend_from_slice(&reads);
-		program.reads = reads;
-		for read in settled {
-			self.settle(read, index, before);
+		for pid in settled {
+			self.settle(pid, at, before);
 		}
 	}
 
-	/// Move `read`'s count to the program [`counter`] picks, if not the one counting it now. The
+	/// Move `pid`'s count to the program [`counter`] picks, if not the one counting it now. The
 	/// next counts on from its reading now, and the last counts up to its reading now, but for
-	/// program `index`, which followed the PMTs that moved the count: its reading `before` them
+	/// program `at`, which followed the PMTs that moved the count: its reading `before` them
 	/// stands where it starts counting, so what following them counted on the way to the PID
 	/// counts, and where it stops in favour of a program carrying the PID, which holds the tail
 	/// its route's end flushed.
-	fn settle(&mut self, read: (u16, Checks), index: usize, before: Option<&Before>) {
-		let tally = self.tallies.entry(read).or_default();
+	fn settle(&mut self, pid: Pid, at: usize, before: Option<&Before>) {
+		let tally = self.tallies.entry(pid).or_default();
 		let current = tally.owner.as_ref().map(|&(owner, _)| owner);
-		let next = counter(&self.programs, &self.readers, read, current);
+		let next = counter(&self.programs, &self.readers, pid, current);
 		if next == current {
 			return;
 		}
 		let programs = &self.programs;
-		let reading = |at: usize, earlier: bool| match before.filter(|_| earlier && at == index) {
-			Some(before) => before.count(read),
-			None => Count::read(&programs[at].import, read),
+		let reading = |index: usize, earlier: bool| match before.filter(|_| earlier && index == at) {
+			Some(before) => before.0.get(&pid).cloned(),
+			None => programs[index].import.pid_row(pid),
 		};
 		if let Some(current) = current {
-			let holds_tail = read.1 == Checks::Stream && next.is_some_and(|next| programs[next].import.carries(read.0));
+			let holds_tail = next.is_some_and(|next| programs[next].import.carries(pid));
 			tally.release(reading(current, holds_tail));
 		}
-		let Some(next) = next else {
-			return;
-		};
-		tally.owner = Some((next, reading(next, true)));
-		let Some(current) = current else {
-			return;
-		};
-		match before.filter(|_| current == index) {
-			Some(before) => (self.programs[next].import).take_over(read.0, &before.health),
-			None => {
-				let [from, to] = self
-					.programs
-					.get_disjoint_mut([current, next])
-					.expect("a count moves to another program");
-				to.import.take_over(read.0, from.import.timing());
-			}
-		}
+		tally.owner = next.map(|next| (next, reading(next, true)));
 	}
 
 	/// Every program's counters in one map, each PID counted once.
@@ -963,27 +739,22 @@ impl Programs {
 	/// no total goes back when a program leaves or returns. So are the packets on PIDs no
 	/// program reads, in the row of the program that reads the PID whenever one does.
 	pub fn stats(&self) -> stats::Snapshot {
-		let mut errors = self.demux.errors().clone();
-		let mut stats = stats::Snapshot::default();
-		for (&read, tally) in &self.tallies {
-			let now = (tally.owner.as_ref()).map(|&(index, _)| Count::read(&self.programs[index].import, read));
-			let count = tally.total(now);
-			if let Some(row) = count.row {
-				stats.streams.insert(read.0, row);
-			}
-			errors.combine(&count.errors, u64::saturating_add);
+		let mut stats = stats::Snapshot {
+			crc_error: self.demux.crc_errors().values().sum(),
+			..Default::default()
+		};
+		for (&pid, tally) in &self.tallies {
+			let now = (tally.owner.as_ref()).map(|&(index, _)| self.programs[index].import.pid_row(pid));
+			let row = tally.total(now);
+			stats.streams.extend(row.map(|row| (pid.as_u16(), row)));
 		}
-		for pid in self.unclaimed.pids() {
-			let claimed = Unclaimed::fixed(pid, true)
-				|| self.pmt_pids[usize::from(pid)]
-				|| !self.readers[usize::from(pid)].is_empty();
-			let mut row = stats.streams.remove(&pid);
-			self.unclaimed.report(pid, &mut row, claimed);
-			stats.streams.extend(row.map(|row| (pid, row)));
+		for (&pid, &dropped) in self.unclaimed.dropped() {
+			let claimed = Unclaimed::fixed(pid, true) || self.pmts[index(pid)] || !self.readers[index(pid)].is_empty();
+			let mut row = stats.streams.remove(&pid.as_u16());
+			stats::Stream::refuse_unclaimed(&mut row, dropped, claimed);
+			stats.streams.extend(row.map(|row| (pid.as_u16(), row)));
 		}
-		errors.combine(&self.pmt_errors, u64::saturating_add);
-		stats.crc_error = self.crc_errors.total.saturating_add(self.demux.pat_crc_error());
-		errors.report(&mut stats);
+		stats.grade(&self.demux.errors(), |_| true);
 		stats
 	}
 
@@ -1643,13 +1414,15 @@ mod test {
 		mux.packet(0x1fff, Flags::default());
 		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(programs.stats().pts_error, 0, "exactly 700 ms is on time");
-		tokio::time::advance(std::time::Duration::from_millis(1)).await;
+		// The one health clock may lose up to a PCR interval as it changes PIDs. A timer the
+		// handover restarted would not run out before 900 ms.
+		tokio::time::advance(std::time::Duration::from_millis(50)).await;
 		mux.packet(0x1fff, Flags::default());
 		programs.decode_at(&std::mem::take(&mut mux.out), None).unwrap();
 		assert_eq!(
 			programs.stats().pts_error,
 			1,
-			"701 ms since the PTS, across the handover"
+			"750 ms since the PTS, across the handover"
 		);
 	}
 
@@ -2108,7 +1881,7 @@ mod test {
 	/// The first whole PAT in a buffer, as the parser reads it.
 	fn pat_programs(data: &[u8]) -> Option<Vec<u16>> {
 		let mut demux = Demux::new(false);
-		demux.push(data, None);
+		demux.push(data, Bridge::default().arrival(None));
 		while let Some(packet) = demux.next() {
 			if let Some(psi::PatUpdate::Changed(pat)) = packet.pat {
 				return Some(pat.programs.iter().map(|entry| entry.program_number).collect());

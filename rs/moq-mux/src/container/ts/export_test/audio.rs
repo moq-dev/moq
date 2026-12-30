@@ -261,7 +261,7 @@ async fn dvb_ac3_roundtrips_as_private_data() {
 		}
 	};
 	assert_eq!(pmt.es_info.len(), 1);
-	assert_eq!(pmt.es_info[0].stream_type, StreamType::Mpeg2PacketizedData);
+	assert_eq!(pmt.es_info[0].stream_type, StreamType::PrivateData);
 	assert!(pmt.es_info[0].descriptors.iter().any(|d| d.tag == 0x6a));
 
 	let (consumer, catalog, _import) = import(&ts);
@@ -376,7 +376,7 @@ async fn ac3_roundtrip_byte_exact() {
 	while let Some(packet) = reader.read_ts_packet().unwrap() {
 		if let Some(TsPayload::Pmt(pmt)) = packet.payload {
 			assert_eq!(pmt.es_info.len(), 1);
-			assert_eq!(pmt.es_info[0].stream_type, StreamType::DolbyDigitalUpToSixChannelAudio);
+			assert_eq!(pmt.es_info[0].stream_type, StreamType::Ac3);
 			assert!(
 				pmt.es_info[0]
 					.descriptors
@@ -742,9 +742,7 @@ async fn aac_program_config_follows_a_revision() {
 	while let Some(packet) = reader.read_ts_packet().unwrap() {
 		let pid = packet.header.pid.as_u16();
 		match packet.payload {
-			Some(TsPayload::Pmt(pmt))
-				if version.replace(pmt.version_number.as_u8()) != Some(pmt.version_number.as_u8()) =>
-			{
+			Some(TsPayload::Pmt(pmt)) if version.replace(pmt.version_number) != Some(pmt.version_number) => {
 				tuned.clear()
 			}
 			Some(TsPayload::PesStart(pes)) => {
@@ -844,10 +842,7 @@ async fn eac3_roundtrip_byte_exact() {
 	while let Some(packet) = reader.read_ts_packet().unwrap() {
 		if let Some(TsPayload::Pmt(pmt)) = packet.payload {
 			assert_eq!(pmt.es_info.len(), 1);
-			assert_eq!(
-				pmt.es_info[0].stream_type,
-				StreamType::DolbyDigitalPlusUpTo16ChannelAudioForAtsc
-			);
+			assert_eq!(pmt.es_info[0].stream_type, StreamType::Eac3);
 			assert!(
 				pmt.es_info[0]
 					.descriptors
@@ -933,7 +928,7 @@ async fn kyrion_ac3_mp2_roundtrip_byte_exact() {
 			let ac3 = pmt
 				.es_info
 				.iter()
-				.find(|e| e.stream_type == StreamType::DolbyDigitalUpToSixChannelAudio)
+				.find(|e| e.stream_type == StreamType::Ac3)
 				.expect("AC-3 ES re-announced as 0x81");
 			assert!(
 				ac3.descriptors
@@ -1012,7 +1007,7 @@ async fn opus_export_import_roundtrip() {
 	let mut pes = PesPacketReader::new(TsPacketReader::new(Cursor::new(ts.as_ref())));
 	let mut pts = Vec::new();
 	while let Some(packet) = pes.read_pes_packet().unwrap() {
-		assert_eq!(packet.header.stream_id.as_u8(), mpeg2ts::es::StreamId::PRIVATE_STREAM_1);
+		assert_eq!(packet.header.stream_id, StreamId::PRIVATE_STREAM_1);
 		pts.push(packet.header.pts.expect("PES carried no PTS").as_u64());
 	}
 	assert_eq!(pts, (0..4).map(|i| i * 20 * 90).collect::<Vec<u64>>());

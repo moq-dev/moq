@@ -16,11 +16,11 @@ use std::time::Duration;
 
 use crate::container::test_util::Lazy;
 
+use crate::test_support::ts_reader::{TsPacketReader, TsPayload};
 use bytes::Bytes;
 use hang::catalog::{AAC, AudioConfig, Container, H264, VideoConfig};
 use kio::clock::Instant;
 use moq_net::Timestamp;
-use mpeg2ts::ts::{ReadTsPacket, TsPacketReader, TsPayload};
 
 use crate::catalog::hang::Wire as HangWire;
 use crate::container::ts::Export;

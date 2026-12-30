@@ -285,7 +285,7 @@ async fn a_reimport_keeps_the_first_si() {
 			.iter()
 			.enumerate()
 			.skip(pmt)
-			.filter(|(_, packet)| super::super::import::pcr(packet).is_some())
+			.filter(|(_, packet)| kodecs_mpegts::packet::pcr(packet).is_some())
 			.nth(1)
 			.expect("two PCRs after the PMT")
 			.0;
@@ -424,7 +424,7 @@ async fn a_reimport_keeps_the_first_si_across_a_gap() {
 		let first = packets.iter().position(|packet| pid(packet) == 0x0011).expect("SI");
 		let pcrs: Vec<u64> = packets[pmt..first]
 			.iter()
-			.filter_map(super::super::import::pcr)
+			.filter_map(kodecs_mpegts::packet::pcr)
 			.collect();
 		let [.., before, last] = pcrs[..] else {
 			panic!("{rate:?}: {} PCRs between the PMT and the first SI", pcrs.len());
@@ -524,14 +524,14 @@ async fn si_pids_are_re_emitted_on_their_own_interval() {
 		);
 	}
 
-	// One keyframe per second across 12s, so the PSI fires on every one of the 13.
+	// Tables repeat only beside media, so a picture every 100ms across 12s.
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 	let mut idr = vec![0x65u8];
 	idr.extend(std::iter::repeat_n(0xAB, 300));
-	for sec in 0..=12u64 {
+	for index in 0..=120u64 {
 		producer
 			.write(Frame {
-				timestamp: Timestamp::from_micros(sec * 1_000_000).unwrap(),
+				timestamp: Timestamp::from_millis(index * 100).unwrap(),
 				decode: None,
 				duration: None,
 				payload: length_prefixed(&[&idr]),
@@ -562,17 +562,12 @@ async fn si_pids_are_re_emitted_on_their_own_interval() {
 			.count()
 	};
 
-	// Control: the PSI rides every output frame here (each is a keyframe, and they are
-	// further apart than PSI_INTERVAL either way), and the grid repeats it in each 100ms
-	// period with no copy of its own while the next is queued to go out. The SI PIDs must not
-	// follow it.
-	assert_eq!(
-		count(0x0000),
-		14,
-		"PAT once in each frame's slot, which the grid's repeat waiting for it shares, and in the period the opening holds the first frame into"
-	);
-	// SDT every second from 0 to 12s, half its 2s limit.
-	assert_eq!(count(0x0011), 13, "SDT re-emitted at half its 2s interval");
+	// Control: the PSI rides every output frame here, each a keyframe, which stands for the
+	// grid's repeat in its 100ms period. The SI PIDs must not follow it.
+	assert_eq!(count(0x0000), 121, "PAT once a frame");
+	// SDT every second from 0 while pictures are left to send, the last a second ahead of its
+	// time: half its 2s limit.
+	assert_eq!(count(0x0011), 11, "SDT re-emitted at half its 2s interval");
 	// NIT at 0, 5 and 10s.
 	assert_eq!(count(0x0010), 3, "NIT re-emitted at half its 10s interval");
 }
@@ -624,14 +619,14 @@ async fn inline_si_form_is_re_emitted() {
 		))
 		.unwrap();
 
-	// One keyframe per second across 12s, as in the snapshot-track test above.
+	// A picture every 100ms across 12s, as in the snapshot-track test above.
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 	let mut idr = vec![0x65u8];
 	idr.extend(std::iter::repeat_n(0xAB, 300));
-	for sec in 0..=12u64 {
+	for index in 0..=120u64 {
 		producer
 			.write(Frame {
-				timestamp: Timestamp::from_micros(sec * 1_000_000).unwrap(),
+				timestamp: Timestamp::from_millis(index * 100).unwrap(),
 				decode: None,
 				duration: None,
 				payload: length_prefixed(&[&idr]),
@@ -661,13 +656,9 @@ async fn inline_si_form_is_re_emitted() {
 			.filter(|p| ((((p[1] & 0x1f) as u16) << 8) | p[2] as u16) == pid)
 			.count()
 	};
-	assert_eq!(
-		count(0x0000),
-		14,
-		"PAT once in each frame's slot, which the grid's repeat waiting for it shares, and in the period the opening holds the first frame into"
-	);
-	// SDT every second from 0 to 12s, byte-for-byte the inline section.
-	assert_eq!(count(0x0011), 13, "inline SDT re-emitted at half its 2s interval");
+	assert_eq!(count(0x0000), 121, "PAT once a frame");
+	// SDT every second while pictures are left to send, byte-for-byte the inline section.
+	assert_eq!(count(0x0011), 11, "inline SDT re-emitted at half its 2s interval");
 	let packet = ts
 		.as_chunks::<188>()
 		.0
@@ -1431,7 +1422,7 @@ async fn si_cadence_rig((pid, table_id): (u16, u8), interval: Duration, info: mo
 }
 
 impl SiCadenceRig {
-	async fn media_frames(&mut self, millis: u64) -> Vec<Frame> {
+	fn write(&mut self, millis: u64) {
 		// Reordered pictures stay in one group; a newer group going backwards is a rewind.
 		let mut nal = vec![if self.started { 0x41u8 } else { 0x65u8 }];
 		nal.extend(std::iter::repeat_n(0xAB, 64));
@@ -1445,7 +1436,10 @@ impl SiCadenceRig {
 			})
 			.unwrap();
 		self.started = true;
+	}
 
+	async fn media_frames(&mut self, millis: u64) -> Vec<Frame> {
+		self.write(millis);
 		let frames = drain_frames(&mut self.exporter).await;
 		for frame in &frames {
 			assert_packet_aligned(&frame.payload);
@@ -1453,9 +1447,23 @@ impl SiCadenceRig {
 		frames
 	}
 
-	async fn media(&mut self, millis: u64, pid: u16) -> usize {
-		count_pid(&self.media_frames(millis).await, pid)
+	/// Mux a picture at each of `millis`, returning what [`emissions`] finds on `pid`.
+	async fn play(&mut self, millis: impl IntoIterator<Item = u64>, pid: u16) -> Vec<(u64, Bytes)> {
+		let mut out = Vec::new();
+		for millis in millis {
+			out.extend(emissions(&self.media_frames(millis).await, pid));
+		}
+		out
 	}
+}
+
+/// Each section on `pid`, with the milliseconds of the slot it went out in.
+fn emissions(frames: &[Frame], pid: u16) -> Vec<(u64, Bytes)> {
+	let sections = |frame: &Frame| {
+		let at = frame.timestamp.as_millis().unwrap() as u64;
+		(ts_sections(&frame.payload, pid).into_iter()).map(move |section| (at, section))
+	};
+	frames.iter().flat_map(sections).collect()
 }
 
 #[tokio::test(start_paused = true)]
@@ -1473,42 +1481,52 @@ async fn automatic_media_pid_skips_si() {
 
 /// An unchanged snapshot repeats on the absolute media-time grid, like the PSI, so
 /// exporters that started at different moments repeat it at the same instants. A
-/// revision still goes out on its floor between grid slots.
+/// revision still goes out between grid slots.
 #[tokio::test(start_paused = true)]
 async fn si_repeats_ride_the_media_grid() {
-	let sdt_v1 = make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 8]);
-	let sdt_v2 = make_long_section(0x42, 1, 1, 0, 0, &[0xbb; 8]);
+	let v1 = Bytes::from(make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 8]));
+	let v2 = Bytes::from(make_long_section(0x42, 1, 1, 0, 0, &[0xbb; 8]));
 	// A 4s limit, so the repeats go out every 2s.
 	let mut rig = si_cadence_rig((0x0011, 0x42), Duration::from_secs(4), timed()).await;
 
 	// The lead emission lands wherever this exporter joined.
-	write_si(&mut rig.si_track, Bytes::from(sdt_v1));
-	assert_eq!(rig.media(1_500, 0x0011).await, 0, "the first frame stays buffered");
+	write_si(&mut rig.si_track, v1.clone());
+	let mut out = rig.play((1_500..3_700).step_by(100), 0x0011).await;
+	write_si(&mut rig.si_track, v2.clone());
+	out.extend(rig.play((3_700..7_500).step_by(100), 0x0011).await);
 	assert_eq!(
-		rig.media(1_900, 0x0011).await,
-		1,
-		"the next frame lets the lead emission out"
+		out,
+		[
+			(1_525, v1.clone()),
+			(3_000, v1),
+			(3_725, v2.clone()),
+			(5_000, v2.clone()),
+			(7_000, v2)
+		],
+		"the lead, the revision, and a copy every 2s of the grid"
 	);
-	// The 2s boundary is 0.5s after the lead: the grid, not a floor from the join.
-	assert_eq!(rig.media(2_000, 0x0011).await, 1, "the repeat rides the 2s frame");
-	assert_eq!(rig.media(2_500, 0x0011).await, 0, "and only that one");
+}
 
-	// A revision lands mid-slot: it waits only for the 1s revision floor.
-	write_si(&mut rig.si_track, Bytes::from(sdt_v2));
-	assert_eq!(rig.media(2_900, 0x0011).await, 0, "within the floor of the repeat");
-	assert_eq!(
-		rig.media(3_000, 0x0011).await,
-		1,
-		"the revision rides the frame where its floor lapses"
-	);
-	assert_eq!(rig.media(3_500, 0x0011).await, 0, "and only that one");
+/// An empty snapshot withdraws the table, which then stops repeating, until one with sections
+/// brings it back.
+#[tokio::test(start_paused = true)]
+async fn an_empty_si_snapshot_stops_the_repeats() {
+	let sdt = Bytes::from(make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 8]));
+	for interval in [Duration::ZERO, Duration::from_secs(2)] {
+		let mut rig = si_cadence_rig((0x0011, 0x42), interval, timed()).await;
+		write_si(&mut rig.si_track, sdt.clone());
+		let before = rig.play((0..3_000).step_by(100), 0x0011).await;
+		assert!(before.len() > 1, "control: it repeats at {interval:?}");
 
-	// Repeats stay on the grid after it.
-	assert_eq!(rig.media(4_000, 0x0011).await, 1, "the 4s repeat");
-	assert_eq!(rig.media(5_000, 0x0011).await, 0, "nothing until the next grid slot");
-	assert_eq!(rig.media(5_900, 0x0011).await, 0, "nothing between grid slots");
-	assert_eq!(rig.media(6_000, 0x0011).await, 1, "the 6s repeat");
-	assert_eq!(rig.media(6_100, 0x0011).await, 0, "and only that one");
+		write_si(&mut rig.si_track, Bytes::new());
+		// The withdrawal is due within the revision floor.
+		rig.play((3_000..5_000).step_by(100), 0x0011).await;
+		assert_eq!(rig.play((5_000..9_000).step_by(100), 0x0011).await, [], "{interval:?}");
+
+		write_si(&mut rig.si_track, sdt.clone());
+		let after = rig.play((9_000..12_000).step_by(100), 0x0011).await;
+		assert!(!after.is_empty(), "it came back at {interval:?}");
+	}
 }
 
 /// A clock table (TDT/TOT) never repeats an unchanged snapshot: a repeat re-asserts
@@ -1516,25 +1534,14 @@ async fn si_repeats_ride_the_media_grid() {
 /// revision, so it still goes out promptly.
 #[tokio::test(start_paused = true)]
 async fn si_clock_tables_do_not_repeat_unchanged() {
-	let tick = |mjd: u8| make_short_section(0x70, &[0xc0, mjd, 0x12, 0x34, 0x56]);
+	let tick = |mjd: u8| Bytes::from(make_short_section(0x70, &[0xc0, mjd, 0x12, 0x34, 0x56]));
 	let mut rig = si_cadence_rig((0x0014, 0x70), Duration::from_secs(2), timed()).await;
 
-	write_si(&mut rig.si_track, Bytes::from(tick(1)));
-	assert_eq!(rig.media(0, 0x0014).await, 0, "the first frame stays buffered");
-	assert_eq!(
-		rig.media(1_000, 0x0014).await,
-		1,
-		"the next frame lets the lead emission out"
-	);
-	let mut repeats = 0;
-	for millis in (2_000..=9_000).step_by(1_000) {
-		repeats += rig.media(millis, 0x0014).await;
-	}
-	assert_eq!(repeats, 0, "an unchanged time is never re-sent");
-
-	write_si(&mut rig.si_track, Bytes::from(tick(2)));
-	assert_eq!(rig.media(10_000, 0x0014).await, 1, "the new time rides the next frame");
-	assert_eq!(rig.media(11_000, 0x0014).await, 0, "and only that one");
+	write_si(&mut rig.si_track, tick(1));
+	let mut out = rig.play((0..10_000).step_by(500), 0x0014).await;
+	write_si(&mut rig.si_track, tick(2));
+	out.extend(rig.play((10_000..=12_000).step_by(500), 0x0014).await);
+	assert_eq!(out, [(25, tick(1)), (10_025, tick(2))], "each time once");
 }
 
 /// Several complete snapshots can arrive before the media they describe. Reading one
@@ -1543,16 +1550,15 @@ async fn si_clock_tables_do_not_repeat_unchanged() {
 #[tokio::test(start_paused = true)]
 async fn clock_revisions_wait_for_their_stamped_grid_slots() {
 	for table_id in [0x70, 0x73] {
-		let section = |value| make_short_section(table_id, &[value; 5]);
+		let section = |value| Bytes::from(make_short_section(table_id, &[value; 5]));
 		let mut rig = si_cadence_rig((0x0014, table_id), Duration::from_secs(30), timed()).await;
-		write_si(&mut rig.si_track, Bytes::from(section(0)));
-		rig.media(0, 0x0014).await;
-		assert_eq!(rig.media(1_000, 0x0014).await, 1);
+		write_si(&mut rig.si_track, section(0));
+		assert_eq!(rig.play([0, 1_000], 0x0014).await, [(25, section(0))]);
 		for (millis, value) in [(2_501, 1), (3_500, 2)] {
 			rig.si_track
 				.write_frame(moq_net::frame::Frame::new(
 					Timestamp::from_millis(millis).unwrap(),
-					Bytes::from(section(value)),
+					section(value),
 				))
 				.unwrap();
 			assert!(
@@ -1560,35 +1566,24 @@ async fn clock_revisions_wait_for_their_stamped_grid_slots() {
 				"SI alone cannot advance media"
 			);
 		}
-		for millis in [1_500, 2_500, 2_999] {
-			assert_eq!(rig.media(millis, 0x0014).await, 0, "future revision at {millis}");
-		}
-		for (millis, value) in [(3_000, 1), (4_000, 2)] {
-			let mut frames = rig.media_frames(millis).await;
-			// A 1ms media step need not close a 25ms PCR slice. Collect that slice
-			// independently of which read returns it. SI rides the media PES, whose
-			// delivery precedes its decode time.
-			frames.extend(rig.media_frames(millis + 40).await);
-			assert_eq!(count_pid(&frames, 0x0014), 1, "revision at {millis}");
-			assert!(
-				frames
-					.iter()
-					.any(|frame| frame.payload.windows(section(value).len()).any(|w| w == section(value)))
-			);
-		}
-		assert_eq!(rig.media(5_000, 0x0014).await, 0, "unchanged clocks never repeat");
+		assert_eq!(
+			rig.play([1_500, 2_500, 2_999, 3_000, 3_500, 4_000, 4_500, 5_000], 0x0014)
+				.await,
+			[(3_025, section(1)), (4_025, section(2))],
+			"neither early, nor again"
+		);
 		// End of stream cannot move a future clock value ahead of its media position,
 		// or repeat the value already emitted at 4s.
 		rig.si_track
 			.write_frame(moq_net::frame::Frame::new(
 				Timestamp::from_millis(6_500).unwrap(),
-				Bytes::from(section(3)),
+				section(3),
 			))
 			.unwrap();
 		let _finished = rig.producer.finish().unwrap();
 		let _si_track = rig.si_track.finish().unwrap();
 		rig.catalog.finish().unwrap();
-		assert_eq!(count_pid(&drain_frames(&mut rig.exporter).await, 0x0014), 0);
+		assert_eq!(emissions(&drain_frames(&mut rig.exporter).await, 0x0014), []);
 	}
 }
 
@@ -1663,10 +1658,10 @@ async fn queued_clock_revisions_follow_the_exporters_freshness_budgets() {
 			(None, Duration::ZERO, 0),
 			(None, Duration::from_millis(500), 0),
 			(None, Duration::from_secs(6), 0),
-			(Some(Duration::from_secs(6)), Duration::from_secs(6), 0),
-			(Some(Duration::from_millis(500)), Duration::from_secs(6), 1),
+			(Some(Duration::from_secs(10)), Duration::from_secs(6), 0),
+			(Some(Duration::from_millis(500)), Duration::from_secs(6), 2),
 		] {
-			let section = |value| make_short_section(table_id, &[value; 5]);
+			let section = |value| Bytes::from(make_short_section(table_id, &[value; 5]));
 			let mut rig = si_cadence_rig(
 				(0x0014, table_id),
 				Duration::from_secs(30),
@@ -1699,45 +1694,34 @@ async fn queued_clock_revisions_follow_the_exporters_freshness_budgets() {
 			.await
 			.unwrap()
 			.with_replay();
-			let (mut initial, mut initial_b) = tokio::join!(rig.media_frames(0), drain_frames(&mut joining));
-			let (a, b) = tokio::join!(rig.media_frames(1_000), drain_frames(&mut joining));
-			initial.extend(a);
-			initial_b.extend(b);
-			assert_eq!(count_pid(&initial, 0x0014), 1, "the running export acquired SI");
-			assert_eq!(count_pid(&initial_b, 0x0014), 1, "the joining export acquired SI");
-
-			for (millis, value) in [(2_501, 1), (3_500, 2), (4_501, 3)] {
-				rig.si_track
-					.write_frame(moq_net::frame::Frame::new(
-						Timestamp::from_millis(millis).unwrap(),
-						section(value),
-					))
-					.unwrap();
-			}
 			let (mut a, mut b) = (Vec::new(), Vec::new());
-			for millis in (1_040..=5_520).step_by(40) {
-				let (next_a, next_b) = tokio::join!(rig.media_frames(millis), drain_frames(&mut joining));
-				a.extend(next_a);
-				b.extend(next_b);
+			let start = kio::clock::now();
+			for millis in (0..=6_000 + delay.as_millis() as u64).step_by(40) {
+				kio::clock::sleep_until(start.saturating_add(Duration::from_millis(millis))).await;
+				if millis == 1_040 {
+					for (millis, value) in [(2_501, 1), (3_500, 2), (4_501, 3)] {
+						rig.si_track
+							.write_frame(moq_net::frame::Frame::new(
+								Timestamp::from_millis(millis).unwrap(),
+								section(value),
+							))
+							.unwrap();
+					}
+				}
+				if millis <= 6_000 {
+					rig.write(millis);
+				}
+				for _ in 0..20 {
+					tokio::task::yield_now().await;
+					a.extend(poll_frames(&mut rig.exporter));
+					b.extend(poll_frames(&mut joining));
+				}
 			}
 			for (leg, frames) in [("running", a), ("joining", b)] {
-				let emitted: Vec<_> = frames
-					.iter()
-					.flat_map(|frame| {
-						// SI leads the PES it describes. Video's send-ahead can put that PES
-						// on an earlier PCR slice, so check its media slot from the wire's PTS.
-						let pts = video_pes_timing(&frame.payload).first().map(|(pts, _)| *pts);
-						ts_sections(&frame.payload, 0x0014)
-							.into_iter()
-							.map(move |section| (pts.expect("SI must lead a media PES"), section))
-					})
-					.collect();
-				let mut expected = vec![
-					(3 * 90_000, Bytes::from(section(1))),
-					(4 * 90_000, Bytes::from(section(2))),
-					(5 * 90_000, Bytes::from(section(3))),
-				];
+				let emitted = emissions(&frames, 0x0014);
+				let mut expected = vec![(3_025, section(1)), (4_025, section(2)), (5_025, section(3))];
 				expected.drain(..omitted);
+				expected.insert(0, (25, section(0)));
 				assert_eq!(
 					emitted, expected,
 					"{leg}, table={table_id:#x}, delay={delay:?}, max_age={max_age:?}"
@@ -1749,66 +1733,55 @@ async fn queued_clock_revisions_follow_the_exporters_freshness_budgets() {
 
 /// A reordered (B-frame) timestamp below the emission anchor earns no credit:
 /// `si_due` saturates elapsed time, so a revision arriving there is deferred, the
-/// anchor never moves backwards, and neither revisions nor repeats can fire early
-/// off the reorder span.
+/// anchor never moves backwards, and no revision can fire early off the reorder span.
 #[tokio::test(start_paused = true)]
 async fn si_reordered_frames_earn_no_emission_credit() {
-	let section = |version: u8| make_long_section(0x42, 1, version, 0, 0, &[version; 8]);
-	let mut rig = si_cadence_rig((0x0011, 0x42), Duration::from_secs(10), timed()).await;
+	let section = |version: u8| Bytes::from(make_long_section(0x42, 1, version, 0, 0, &[version; 8]));
+	let mut rig = si_cadence_rig((0x0011, 0x42), Duration::from_secs(30), timed()).await;
 
-	write_si(&mut rig.si_track, Bytes::from(section(0)));
-	assert_eq!(rig.media(1_000, 0x0011).await, 0, "the first frame stays buffered");
-
-	write_si(&mut rig.si_track, Bytes::from(section(1)));
-	assert_eq!(
-		rig.media(2_500, 0x0011).await,
-		2,
-		"the lead emission and the revision riding the 2.5s frame"
-	);
+	write_si(&mut rig.si_track, section(0));
+	let mut out = rig.play([1_000], 0x0011).await;
+	write_si(&mut rig.si_track, section(1));
+	out.extend(rig.play([2_500], 0x0011).await);
 
 	// The next revision arrives on a frame stepping back behind the 2.5s anchor,
-	// like a B-frame emitted in decode order: no elapsed time, no emission.
-	write_si(&mut rig.si_track, Bytes::from(section(2)));
-	assert_eq!(rig.media(2_400, 0x0011).await, 0, "a reordered frame earns no credit");
-
-	// The floor measures from the 2.5s anchor: not due at 3.4s, due at 3.5s. Since the reorder,
-	// each frame waits for one read past its reorder span before its DTS is known, so count
-	// across the reads that let each frame out.
-	let early = rig.media(3_400, 0x0011).await + rig.media(3_500, 0x0011).await + rig.media(3_600, 0x0011).await;
-	assert_eq!(early, 0, "not due within the floor");
-	let floor = rig.media(3_700, 0x0011).await + rig.media(3_800, 0x0011).await;
-	assert_eq!(floor, 1, "the deferred revision rides the frame at the floor");
-	let later = rig.media(3_900, 0x0011).await + rig.media(4_000, 0x0011).await;
-	assert_eq!(later, 0, "and only that one");
+	// like a B-frame emitted in decode order: no elapsed time, no emission until the floor
+	// measured from the anchor lapses at 3.5s.
+	write_si(&mut rig.si_track, section(2));
+	out.extend(
+		rig.play([2_400, 3_400, 3_500, 3_600, 3_700, 3_800, 3_900], 0x0011)
+			.await,
+	);
+	assert_eq!(
+		out,
+		[(1_025, section(0)), (2_525, section(1)), (3_525, section(2))],
+		"each revision at its own floor"
+	);
 	assert_eq!(rig.exporter.discontinuity(), 0, "B-frame reordering is not a rewind");
 }
 
-/// The emission anchor never moves backwards, even where a zero-interval entry
-/// emits on a reordered (B-frame) timestamp below it: a catalog update can raise
-/// the interval afterwards, and a regressed anchor would then sit in an earlier
-/// grid slot and repeat early. (Non-zero intervals cannot regress the anchor on
-/// their own, since only a timestamp past it is due; the zero-to-nonzero
-/// transition is the one reachable path.)
+/// The emission anchor never moves backwards, even where a zero-interval entry emits a
+/// revision on a reordered (B-frame) timestamp below it: a catalog update can raise the
+/// interval afterwards, and a regressed anchor would then credit the reorder span and let the
+/// next revision out early.
 #[tokio::test(start_paused = true)]
 async fn si_anchor_survives_a_zero_interval_reorder() {
-	let section = |version: u8| make_long_section(0x42, 1, version, 0, 0, &[version; 8]);
-	// Zero interval: the table rides every frame, whatever its timestamp.
+	let section = |version: u8| Bytes::from(make_long_section(0x42, 1, version, 0, 0, &[version; 8]));
+	// Zero interval: each revision goes out at the next frame, whatever its timestamp.
 	let mut rig = si_cadence_rig((0x0011, 0x42), Duration::ZERO, timed()).await;
+	let mut out = Vec::new();
+	for (version, millis) in [(0, 1_000), (1, 3_000), (2, 2_900)] {
+		write_si(&mut rig.si_track, section(version));
+		out.extend(rig.play([millis], 0x0011).await);
+	}
+	// The reordered frame waits for reads past its reorder span, which let it out.
+	out.extend(rig.play((3_100..3_700).step_by(100), 0x0011).await);
+	let first = |out: &[(u64, Bytes)], version| {
+		let found = out.iter().find(|(_, sent)| *sent == section(version));
+		found.map(|&(at, _)| at)
+	};
+	assert!(first(&out, 2).is_some(), "the reordered frame carried its revision");
 
-	write_si(&mut rig.si_track, Bytes::from(section(0)));
-	assert_eq!(rig.media(1_000, 0x0011).await, 0, "the first frame stays buffered");
-	assert_eq!(
-		rig.media(3_000, 0x0011).await,
-		2,
-		"the 1s emission, and the anchor advancing to 3s"
-	);
-	// A reordered frame steps back behind the anchor, into the previous 1s slot;
-	// zero interval still emits. It waits for a read past its reorder span, which lets it out.
-	assert_eq!(rig.media(2_900, 0x0011).await, 0, "the reordered frame waits");
-	let reordered = rig.media(3_100, 0x0011).await;
-
-	// The catalog raises the interval to 2s, a 1s repeat. The grid slot must be the 3s
-	// anchor's, not the reordered 2.9s emission's.
 	rig.catalog
 		.modify(None)
 		.unwrap()
@@ -1819,16 +1792,10 @@ async fn si_anchor_survives_a_zero_interval_reorder() {
 		.unwrap()
 		.get_mut(&0x42)
 		.unwrap()
-		.interval = Some(Duration::from_secs(2));
-	// The decode clock catches up on the reorder over the next frames, so count the
-	// emissions across them rather than per frame.
-	let held = reordered + rig.media(3_400, 0x0011).await + rig.media(3_900, 0x0011).await;
-	assert_eq!(held, 1, "only the reordered emission, still in the anchor's slot");
-	let due = rig.media(4_000, 0x0011).await
-		+ rig.media(4_100, 0x0011).await
-		+ rig.media(4_200, 0x0011).await
-		+ rig.media(4_300, 0x0011).await;
-	assert_eq!(due, 1, "the 4s table, once");
+		.interval = Some(Duration::from_secs(30));
+	write_si(&mut rig.si_track, section(3));
+	let late = rig.play((3_700..4_900).step_by(100), 0x0011).await;
+	assert_eq!(first(&late, 3), Some(4_025), "1s from the anchor, not from the reorder");
 	assert_eq!(rig.exporter.discontinuity(), 0, "B-frame reordering is not a rewind");
 }
 
@@ -1840,34 +1807,29 @@ async fn si_anchor_survives_a_zero_interval_reorder() {
 async fn si_rapid_revisions_are_rate_bounded() {
 	for (pid, table_id) in [(0x0011, 0x42), (0x0014, 0x70), (0x0014, 0x73)] {
 		let section = |version: u8| {
-			if table_id == 0x42 {
+			Bytes::from(if table_id == 0x42 {
 				make_long_section(table_id, 1, version, 0, 0, &[version; 8])
 			} else {
 				make_short_section(table_id, &[version; 5])
-			}
+			})
 		};
 		let mut rig = si_cadence_rig((pid, table_id), Duration::from_secs(30), timed()).await;
 
-		let mut emitted = 0;
-		for i in 0..13u8 {
-			write_si(&mut rig.si_track, Bytes::from(section(i)));
-			let frames = rig.media_frames(u64::from(i) * 250).await;
-			let count = count_pid(&frames, pid);
-			emitted += count;
-			if i == 4 {
-				// The 1s floor lapses here, and the emission carries the newest revision.
-				assert_eq!(count, 1, "the 1s emission");
-				let needle = section(4);
-				assert!(
-					frames
-						.iter()
-						.any(|f| f.payload.windows(needle.len()).any(|w| w == needle)),
-					"the floored emission carries the newest revision"
-				);
-			}
+		let mut out = Vec::new();
+		for i in 0..14u8 {
+			write_si(&mut rig.si_track, section(i));
+			out.extend(rig.play([u64::from(i) * 250], pid).await);
 		}
-		emitted += rig.media(3_250, pid).await;
-		assert_eq!(emitted, 4, "lead plus one per second, not one per revision");
+		assert_eq!(
+			out,
+			[
+				(25, section(0)),
+				(1_025, section(4)),
+				(2_025, section(8)),
+				(3_025, section(12))
+			],
+			"the newest once per second, not one per revision"
+		);
 	}
 }
 

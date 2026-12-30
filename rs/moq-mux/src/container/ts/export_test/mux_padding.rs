@@ -587,7 +587,7 @@ async fn an_ffmpeg_audio_source_exports_at_its_recorded_rate() {
 		("opus", include_bytes!("../test_data/ffmpeg_opus.ts")),
 	] {
 		let recorded = Clocked::of(data).rate();
-		let padded = recorded + crate::container::ts::schedule::PACKET;
+		let padded = recorded + kodecs_mpegts::schedule::PACKET;
 		for rate in [Rate::Recorded, Rate::Measured, Rate::Given(padded)] {
 			let (ts, dropped) = paced_export(data, rate, Duration::from_secs(1)).await;
 			assert_packet_aligned(&ts);
@@ -609,7 +609,7 @@ async fn an_ffmpeg_audio_source_exports_at_its_recorded_rate() {
 	for delay in [Duration::ZERO, Duration::from_millis(25)] {
 		let (ts, _dropped) = paced_export(data, Rate::Recorded, delay).await;
 		assert!(
-			Clocked::of(&ts).rate() > Clocked::of(data).rate() + crate::container::ts::schedule::PACKET,
+			Clocked::of(&ts).rate() > Clocked::of(data).rate() + kodecs_mpegts::schedule::PACKET,
 			"{delay:?}"
 		);
 	}
@@ -632,7 +632,7 @@ async fn an_ffmpeg_audio_source_keeps_its_audio_when_the_rate_arrives() {
 		for delay in (200..=500).step_by(25).chain([2000, 3000]).map(Duration::from_millis) {
 			// A 186 ms PES leaves less than one transport slot at 200 ms.
 			let rates: &[_] = if delay == Duration::from_millis(200) {
-				&[Rate::Recorded, Rate::Given(recorded + super::super::schedule::PACKET)]
+				&[Rate::Recorded, Rate::Given(recorded + kodecs_mpegts::schedule::PACKET)]
 			} else {
 				&[Rate::Measured]
 			};
@@ -908,7 +908,7 @@ async fn unpadded_mp2_keeps_within_its_decoder_buffer() {
 /// A backlog arriving in its last slot loses that frame, not the whole export.
 #[tokio::test(start_paused = true)]
 async fn audio_too_late_to_fit_does_not_stop_a_padded_export() {
-	for rate in [4 * super::super::schedule::PACKET, 242_000] {
+	for rate in [4 * kodecs_mpegts::schedule::PACKET, 242_000] {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
@@ -994,7 +994,7 @@ async fn a_late_rate_waits_for_fresh_audio_spare() {
 				"{:?}",
 				measured.stats().release.margin
 			);
-			catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(3 * super::super::schedule::PACKET);
+			catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(3 * kodecs_mpegts::schedule::PACKET);
 		}
 		audio
 			.write(Frame {
@@ -1183,7 +1183,7 @@ async fn an_absent_rate_keeps_unpadded_latency_until_the_rate_arrives() {
 	for ms in (0..4000).step_by(20) {
 		kio::clock::sleep_until(start.saturating_add(Duration::from_millis(ms))).await;
 		if ms == 2000 {
-			catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(4 * super::super::schedule::PACKET);
+			catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(4 * kodecs_mpegts::schedule::PACKET);
 		}
 		write_aac(&mut audio, ms);
 		let actual = poll_frames(&mut measured);

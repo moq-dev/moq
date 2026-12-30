@@ -1,8 +1,8 @@
 //! Tests for [`Sent`](super::seam::Sent).
 
 use super::fixture::{ACCESS, Flags, MS, Mux};
-use super::import::pcr;
 use super::seam::{Sent, Source};
+use kodecs_mpegts::packet::pcr;
 
 fn source(number: u64, identity: Option<&moq_net::Identity>) -> Source {
 	Source {

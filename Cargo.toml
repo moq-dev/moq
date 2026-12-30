@@ -122,6 +122,8 @@ klaw = "0.7.0"
 kodecs-h264 = { version = "0.6.2", default-features = false }
 # H.265 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h265 = "0.4.4"
+# Sans-IO MPEG transport-stream parsing, packetization, scheduling, and clock recovery.
+kodecs-mpegts = "0.5.1"
 # NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
 # the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
 kodecs-nvenc = "0.6.0"

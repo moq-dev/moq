@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use kio::clock::Instant;
 
+use kodecs_mpegts::{Pid, packet, packet::Payload, psi::PesStart, write};
 use moq_mux::container::ts;
-use mpeg2ts::ts::{ReadTsPacket, TsPacketReader, TsPayload};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::task::JoinHandle;
@@ -625,16 +625,17 @@ async fn the_same_identity_within_the_follow_continues() {
 
 /// The latest PES timestamp, so replayed content cannot masquerade as a continuation.
 fn latest_pts(ts: &[u8]) -> u64 {
-	let mut reader = TsPacketReader::new(Cursor::new(ts));
-	let mut latest = None;
-	while let Some(packet) = reader.read_ts_packet().unwrap() {
-		if let Some(TsPayload::PesStart(pes)) = packet.payload
-			&& let Some(pts) = pes.header.pts
-		{
-			latest = Some(latest.map_or(pts.as_u64(), |old: u64| old.max(pts.as_u64())));
-		}
-	}
-	latest.expect("the capture carries PES timestamps")
+	packets(ts)
+		.filter_map(|packet| {
+			let Payload::Bytes(data) = packet::payload(packet) else {
+				return None;
+			};
+			(packet[1] & 0x40 != 0 && data.starts_with(&[0, 0, 1]))
+				.then(|| PesStart::parse(data).unwrap().pts)
+				.flatten()
+		})
+		.max()
+		.expect("the capture carries PES timestamps")
 }
 
 /// A standby joining a live partner's path before its catalog names a servable track is never
@@ -828,34 +829,45 @@ async fn replaced_fmp4(end: impl AsyncFnOnce(Child, ChildStdin)) {
 /// Repeat the capture with continuous transport counters and source clocks. Both importers
 /// receive these same bytes, including when one joins after the other has already started.
 fn redundant_source() -> Vec<u8> {
-	use mpeg2ts::time::{ClockReference, Timestamp};
-	use mpeg2ts::ts::{ContinuityCounter, TsPacketWriter, WriteTsPacket};
-	let mut counters = std::collections::HashMap::<u16, u8>::new();
-	let mut writer = TsPacketWriter::new(Vec::new());
+	let mut counters = std::collections::HashMap::new();
 	let period = LONG.len() as u64 * 8 * 90_000 / 400_000;
-	for repeat in 0..12 {
-		let offset = repeat * period;
-		let mut reader = TsPacketReader::new(Cursor::new(LONG));
-		while let Some(mut packet) = reader.read_ts_packet().unwrap() {
-			let counter = counters.entry(packet.header.pid.as_u16()).or_default();
-			if packet.payload.is_some() {
-				*counter = (*counter + 1) % 16;
+	let mut out = LONG.repeat(12);
+	let (clips, tail) = out.as_chunks_mut::<{ LONG.len() }>();
+	assert!(tail.is_empty());
+	for (repeat, clip) in clips.iter_mut().enumerate() {
+		let offset = repeat as u64 * period;
+		let (packets, tail) = clip.as_chunks_mut::<188>();
+		assert!(tail.is_empty());
+		write::number(packets, &mut counters);
+		for packet in packets {
+			assert_eq!(adaptation_flags(packet).unwrap_or(0) & 0x08, 0, "fixture has no OPCR");
+			if let Some(pcr) = packet::pcr(packet) {
+				let shifted = write::adaptation_packet(Pid::of(packet), Some(pcr + offset * 300));
+				packet[6..12].copy_from_slice(&shifted[6..12]);
 			}
-			packet.header.continuity_counter = ContinuityCounter::from_u8(*counter).unwrap();
-			if let Some(adaptation) = &mut packet.adaptation_field {
-				for clock in [&mut adaptation.pcr, &mut adaptation.opcr].into_iter().flatten() {
-					*clock = ClockReference::new(clock.as_u64() + offset * 300).unwrap();
-				}
+			if packet[1] & 0x40 != 0
+				&& let Payload::Bytes(data) = packet::payload(packet)
+				&& data.starts_with(&[0, 0, 1])
+			{
+				let start = packet.len() - data.len();
+				write::rebase(&mut packet[start..], offset.into());
 			}
-			if let Some(TsPayload::PesStart(pes)) = &mut packet.payload {
-				for timestamp in [&mut pes.header.pts, &mut pes.header.dts].into_iter().flatten() {
-					*timestamp = Timestamp::new(timestamp.as_u64() + offset).unwrap();
-				}
-			}
-			writer.write_ts_packet(&packet).unwrap();
 		}
 	}
-	writer.into_stream()
+	out
+}
+
+#[test]
+fn redundant_clips_keep_the_clock_running() {
+	let source = redundant_source();
+	let (clips, tail) = source.as_chunks::<{ LONG.len() }>();
+	assert!(tail.is_empty());
+	let first = clips.first().unwrap();
+	let second = clips.get(1).unwrap();
+	let period = LONG.len() as u64 * 8 * 90_000 / 400_000;
+	assert_eq!(latest_pts(second) - latest_pts(first), period);
+	let first_pcr = |clip: &[u8]| packets(clip).find_map(packet::pcr).unwrap();
+	assert_eq!(first_pcr(second) - first_pcr(first), period * 300);
 }
 
 /// Feed one live source to every importer added to the channel; disconnected ones drop out.

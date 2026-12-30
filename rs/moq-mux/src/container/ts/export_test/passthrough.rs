@@ -83,10 +83,7 @@ async fn export_scte35_roundtrip() {
 	let mut saw_cuei = false;
 	while let Some(packet) = reader.read_ts_packet().unwrap() {
 		if let Some(TsPayload::Pmt(pmt)) = packet.payload {
-			saw_scte_es = pmt
-				.es_info
-				.iter()
-				.any(|e| e.stream_type == StreamType::Dts8ChannelLosslessAudio);
+			saw_scte_es = pmt.es_info.iter().any(|e| e.stream_type == StreamType::Scte35);
 			saw_cuei = pmt
 				.program_info
 				.iter()
@@ -472,7 +469,7 @@ async fn programs_without_video_roundtrip_opaque_tracks() {
 					if !audio {
 						assert_eq!(packet[3] & 0x30, 0x20);
 					}
-					if let Some(ticks) = super::super::import::pcr(packet) {
+					if let Some(ticks) = kodecs_mpegts::packet::pcr(packet) {
 						clocks.push(ticks);
 					}
 				}
@@ -521,7 +518,7 @@ async fn programs_without_video_roundtrip_opaque_tracks() {
 				.iter()
 				.enumerate()
 				.filter_map(|(index, packet)| {
-					super::super::import::pcr(packet).map(|ticks| (index as u64 * 188 + 10, ticks))
+					kodecs_mpegts::packet::pcr(packet).map(|ticks| (index as u64 * 188 + 10, ticks))
 				})
 				.collect();
 			let mut count = 0;

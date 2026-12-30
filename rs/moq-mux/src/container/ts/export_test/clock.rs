@@ -602,7 +602,7 @@ async fn a_skipped_group_flags_the_clock() {
 			assert_skip_discontinuity(&out, flags);
 			let ts: Vec<u8> = out.iter().flat_map(|f| f.payload.iter().copied()).collect();
 			let max_interval = rate.map_or(PCR_INTERVAL.as_micros(), |rate| {
-				let packets = u128::from(rate.div_ceil(super::super::schedule::PACKET));
+				let packets = u128::from(rate.div_ceil(kodecs_mpegts::schedule::PACKET));
 				(packets * 188 * 8 * 1_000_000).div_ceil(u128::from(rate))
 			});
 			for pair in out.windows(2) {

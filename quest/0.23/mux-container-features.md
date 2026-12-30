@@ -4,7 +4,7 @@
 
 Put `moq-mux`'s byte-stream container families (`flv`, `mp4`, `mkv`, `ts`, `xml`) behind Cargo features in `0.23` (`phase = "breaking"`) so single-format consumers such as `moq-rtmp` (and downstream `moq-dev/obs`'s `moq-ingest`) can compile `moq-mux` with only the formats they use (`default-features = false, features = ["flv"]`) and avoid pulling `ebml-iterable`/`webm-iterable` (including `syn 1`), `mpeg2ts`/`crc`, and `roxmltree`, while keeping CMAF playback enabled on all native player/decoder crates.
 
-Non-goals: changing wire formats; removing core MoQ wire containers (`legacy`, `loc`, `raw`, `cts`); rewriting always-compiled codec decoder-configuration record parsers (`avcC`/`hvcC`/`av1C`/`vpcC` in `codec/{h264,h265,av1,vp8,vp9}` and `catalog::msf`) off `mp4-atom` (keep `mp4-atom` unconditional until codec-record parsing leaves it in `0.24`); or duplicating upstream container extraction into `moq-dev/kodecs` (tracked by `/quest/0.22.x/kodecs-mpegts.md` and `/quest/0.24/kodecs-*.md`).
+Non-goals: changing wire formats; removing core MoQ wire containers (`legacy`, `loc`, `raw`, `cts`); rewriting always-compiled codec decoder-configuration record parsers (`avcC`/`hvcC`/`av1C`/`vpcC` in `codec/{h264,h265,av1,vp8,vp9}` and `catalog::msf`) off `mp4-atom` (keep `mp4-atom` unconditional until codec-record parsing leaves it in `0.24`); or duplicating upstream container extraction into `moq-dev/kodecs` (tracked by [#14686](https://github.com/moq-dev/moq/pull/14686) and `/quest/0.24/kodecs-*.md`).
 
 ## Plan
 
@@ -36,10 +36,6 @@ Steps:
 
 Public API: breaking (moves `moq_mux::container::{flv,fmp4,isobmff,mp4,mkv,ts}` and XML/TTML helpers behind optional Cargo features in `0.23`). Wire: none.
 
-## Required
-
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - lands `kodecs-mpegts` before gating `moq-mux`'s `ts` container feature
-
 ## Closes
 
 - [#14035](https://github.com/moq-dev/moq/issues/14035)
@@ -48,4 +44,3 @@ Public API: breaking (moves `moq_mux::container::{flv,fmp4,isobmff,mp4,mkv,ts}` 
 
 - [Adopt kodecs-flv in moq-mux](/quest/0.24/kodecs-flv.md) - future `kodecs` extraction for FLV
 - [Adopt kodecs-mp4 in moq-mux](/quest/0.24/kodecs-mp4.md) - future `kodecs` extraction for MP4/fMP4
-- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - `0.22.x` `kodecs` extraction for MPEG-TS (lands before `0.23`)

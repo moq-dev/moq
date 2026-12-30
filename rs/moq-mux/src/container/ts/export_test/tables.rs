@@ -12,10 +12,10 @@ async fn reordered_video_keeps_the_table_cadence() {
 	assert_eq!(discontinuities, 0, "a reorder is not a rewind");
 	assert_eq!(
 		count_pid(&out, 0x0000),
-		56,
-		"PAT once per slot and period, not per reorder"
+		48,
+		"PAT once per 100ms period, not per reorder"
 	);
-	assert_eq!(count_pid(&out, 0x0011), 5, "SDT once per 1s slot, not per reorder");
+	assert_eq!(count_pid(&out, 0x0011), 4, "SDT once per 1s period, not per reorder");
 	// The SPS declares no reorder depth, so the first B-frame grows the reorder delay. It is
 	// read a delay ahead of the first PCR, so the clock starts on the grown delay and never
 	// steps back.

@@ -215,7 +215,7 @@ impl Container for Wire {
 			Format::Raw(kind, audio) => (raw::Wire(*kind).decode(frame)?, audio),
 			Format::Cts(kind, audio) => (cts::Wire(*kind).decode(frame)?, audio),
 			Format::Mpeg2ts => {
-				if frame.payload.is_empty() || !frame.payload.len().is_multiple_of(mpeg2ts::ts::TsPacket::SIZE) {
+				if frame.payload.is_empty() || !frame.payload.len().is_multiple_of(kodecs_mpegts::packet::PACKET_SIZE) {
 					return Err(crate::Error::from(crate::container::ts::Error::InvalidObject));
 				}
 				// An untimed track uses the ordered reader without timestamp-based skips.

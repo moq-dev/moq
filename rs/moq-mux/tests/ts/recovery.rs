@@ -25,13 +25,12 @@
 //! The raw lane's equivalents are in `src/container/ts/release_test.rs`.
 
 use crate::support::ts_export::{assert_on_time, count_discontinuity, open_ts};
+use crate::support::ts_reader::{PesPacketReader, TsPacketReader};
 use kio::clock::Instant;
 use moq_mux::catalog::hang::Catalog;
 use moq_mux::container::Frame;
 use moq_mux::container::ts::stats::Class;
 use moq_mux::container::ts::{Ext, stats};
-use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
-use mpeg2ts::ts::TsPacketReader;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;

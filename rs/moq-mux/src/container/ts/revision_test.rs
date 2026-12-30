@@ -274,7 +274,7 @@ fn tables_at(frames: &[Frame], pmt_pid: u16) -> Vec<(usize, Table)> {
 		let whole = std::mem::take(&mut section);
 		let section = &whole[..len];
 		let pmt = super::psi::Pmt::parse(section).expect("a whole PMT");
-		let bytes = |descriptors: &[super::catalog::Descriptor]| {
+		let bytes = |descriptors: &[kodecs_mpegts::descriptor::Descriptor]| {
 			descriptors
 				.iter()
 				.flat_map(|d| [vec![d.tag, d.data.len() as u8], d.data.to_vec()].concat())
@@ -1533,10 +1533,10 @@ async fn a_pmt_moved_while_its_tables_go_out_moves_behind_them() {
 	}
 }
 
-/// A PAT that moves the PMT before any table has gone out takes every copy queued with it:
-/// the PAT names the new PID at the version the first had, and nothing goes out on the old.
+/// A PMT moved before any table has gone out: every PMT packet rides the PID the PAT before it
+/// names, whether or not the tables on the old PID still go out, and the export ends on the new.
 #[tokio::test(start_paused = true)]
-async fn a_pmt_moved_before_its_tables_go_out_moves_every_copy() {
+async fn a_pmt_moved_before_its_tables_go_out_moves_behind_them() {
 	const MOVED_PMT_PID: u16 = 0x30;
 	let span = Span {
 		streams: &[(AUDIO, AUDIO_PID, &[])],
@@ -1548,12 +1548,18 @@ async fn a_pmt_moved_before_its_tables_go_out_moves_every_copy() {
 		Feed::Buffered { rate: 150_400 },
 	)
 	.await;
-	assert_eq!(pats(&frames), [(0, MOVED_PMT_PID)]);
+	assert_eq!(pats(&frames), [(0, PMT_PID), (1, MOVED_PMT_PID)]);
 	assert_eq!(
 		layouts(&tables(&frames, MOVED_PMT_PID)),
 		[(0, vec![(AUDIO, AUDIO_PID)])]
 	);
-	assert!(packets(&frames).all(|packet| pid(packet) != PMT_PID));
+	let mut named = None;
+	for packet in packets(&frames) {
+		named = pat(packet).map(|(_, pid)| pid).or(named);
+		if [PMT_PID, MOVED_PMT_PID].contains(&pid(packet)) {
+			assert_eq!(Some(pid(packet)), named, "a PMT packet off the PID its PAT names");
+		}
+	}
 }
 
 /// An SCTE-35 `splice_null` section.
@@ -1660,12 +1666,10 @@ async fn a_cue_just_past_its_placement_still_goes_out_before_the_splice() {
 	);
 }
 
-/// Tables go out with the frame they were muxed with, and a placed frame waits for its
-/// placement, so a revision muxed after another can go out first. The copies still queued
-/// then carry the later table, under the version the earlier one took: the wire still
-/// steps by one.
+/// Two streams starting together each revise the tables, the first behind a cue that waits for its
+/// placement. The revisions still go out in order: where both are due at once, the later alone.
 #[tokio::test(start_paused = true)]
-async fn a_revision_out_before_the_one_it_follows_takes_its_version() {
+async fn revisions_due_together_go_out_in_order() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(
@@ -1725,7 +1729,8 @@ async fn a_revision_out_before_the_one_it_follows_takes_its_version() {
 
 	let tables = tables(&frames, OWN_PMT_PID);
 	for pair in tables.windows(2) {
-		assert_eq!(pair[1].version, (pair[0].version + 1) % 32, "{tables:?}");
+		let ahead = (pair[1].version + 32 - pair[0].version) % 32;
+		assert!((1..=2).contains(&ahead), "{tables:?}");
 	}
 	let pids: Vec<u16> = tables.last().unwrap().streams.iter().map(|es| es.1).collect();
 	assert_eq!(pids, [AUDIO_PID, DATA_PID, OTHER_AUDIO_PID], "{tables:?}");
@@ -2183,7 +2188,8 @@ async fn a_rate_removed_while_a_slower_one_waits_unpads_without_the_wait() {
 
 /// A rate that changes mid-stream counts on from the last byte the old one laid, so every PCR
 /// stays the time of its first byte across the change: what each interval between two carries
-/// takes exactly as long at the rate it went out at, the old or the new. Both rates leave a
+/// takes exactly as long at the rate it went out at, the old or the new. A PCR is the time of its
+/// tenth byte, so the interval across the change has all but the last ten at the old. Both rates leave a
 /// fraction of a packet a slot, so the new one counted from the start of the timeline would
 /// put the first PCR at it up to a packet off.
 #[tokio::test(start_paused = true)]
@@ -2210,21 +2216,26 @@ async fn a_rate_change_keeps_each_pcr_on_its_byte() {
 				)
 			})
 			.collect();
-		let mut rates = Vec::new();
+		let mut phases = Vec::new();
 		for pair in pcrs.windows(2) {
 			let ((from, before), (to, after)) = (pair[0], pair[1]);
 			let bits = (to - from) as u128 * 188 * 8;
 			// The clock backs off through the 33-bit wrap at the start.
 			let ticks = (after + WRAP - before) % WRAP;
-			let rate = [OLD, new]
-				.map(|rate| rate + super::schedule::PACKET)
-				.into_iter()
-				.find(|&rate| ticks.abs_diff(bits * 27_000_000 / u128::from(rate)) <= 2);
-			let rate = rate.unwrap_or_else(|| panic!("{new} b/s: {ticks} ticks for {bits} bits at packet {from}"));
-			rates.push(rate);
+			let [old, new] = [OLD, new].map(|rate| u128::from(rate + kodecs_mpegts::schedule::PACKET));
+			// Up to the tenth byte of the first packet at the new rate.
+			let across = (bits - 80) * 27_000_000 / old + 80 * 27_000_000 / new;
+			let phase = [bits * 27_000_000 / old, across, bits * 27_000_000 / new]
+				.iter()
+				.position(|&expected| ticks.abs_diff(expected) <= 2);
+			phases.push(phase.unwrap_or_else(|| panic!("{new} b/s: {ticks} ticks for {bits} bits at packet {from}")));
 		}
-		rates.dedup();
-		assert_eq!(rates.len(), 2, "{new} b/s: one change of rate, {rates:?}");
+		assert!(phases.is_sorted(), "{new} b/s: {phases:?}");
+		let across = phases.iter().filter(|&&phase| phase == 1).count();
+		assert!(
+			across <= 1 && phases.contains(&0) && phases.contains(&2),
+			"{new} b/s: {phases:?}"
+		);
 	}
 }
 

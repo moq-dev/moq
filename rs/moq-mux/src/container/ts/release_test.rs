@@ -364,8 +364,8 @@ fn assert_seams(markers: &[(usize, Bytes)], runs: &[&[Object]]) -> Vec<Vec<u16>>
 				let first = next.clone().next().expect("a marked PID is in the replacement");
 				let counter = (first[3] & 0x0f).wrapping_sub(first[3] >> 4 & 1) & 0x0f;
 				assert_eq!(marker[3] & 0x0f, counter, "{pid:#x}'s counter");
-				let pcr = next.find_map(super::import::pcr);
-				assert_eq!(super::import::pcr(marker), pcr, "{pid:#x}'s PCR");
+				let pcr = next.find_map(kodecs_mpegts::packet::pcr);
+				assert_eq!(kodecs_mpegts::packet::pcr(marker), pcr, "{pid:#x}'s PCR");
 				pid
 			})
 			.collect();
@@ -375,7 +375,7 @@ fn assert_seams(markers: &[(usize, Bytes)], runs: &[&[Object]]) -> Vec<Vec<u16>>
 			"each PID marked once: {seam:x?}"
 		);
 		let first = &markers.as_chunks::<188>().0[0];
-		assert!(super::import::pcr(first).is_some(), "the clock is marked first");
+		assert!(kodecs_mpegts::packet::pcr(first).is_some(), "the clock is marked first");
 		marked.push(seam);
 	}
 	marked
@@ -1607,19 +1607,12 @@ async fn stitch(legs: &[&[Object]], delay: Duration) -> Vec<(Instant, Frame, u64
 
 /// What `moq-mux`'s TS meter counts over `data`, a multiplex clocked on PID 0x1ff.
 fn meter(data: &[u8]) -> super::stats::Snapshot {
-	let mut continuity = super::health::Multiplex::default();
-	let mut health = super::health::Health::default();
-	health.pcr_pid(Some(0x1ff));
-	let arrival = Instant::now();
-	for (count, packet) in data.as_chunks::<188>().0.iter().enumerate() {
-		let continuation = continuity.packet(packet);
-		let count = count as u64;
-		health.packet(packet, continuation, super::health::At { count, arrival });
-	}
-	let mut errors = continuity.errors().clone();
-	errors.max(health.errors());
+	let mut demux = kodecs_mpegts::demux::Demux::default();
+	let arrival = super::instant::Bridge::default().arrival(None);
+	demux.push(data, arrival);
+	while demux.next().is_some() {}
 	let mut stats = super::stats::Snapshot::default();
-	errors.report(&mut stats);
+	stats.grade(&demux.errors(), |_| true);
 	stats
 }
 
@@ -1802,7 +1795,8 @@ async fn a_stitch_declares_every_programs_clock() {
 	let marked = assert_seams(&markers, &[&head, tail]).remove(0);
 	assert_eq!(marked[0], 0x100);
 	assert!(marked.contains(&0x200), "{marked:x?}");
-	let clocks = (markers[0].1.as_chunks::<188>().0.iter()).filter(|marker| super::import::pcr(marker).is_some());
+	let clocks =
+		(markers[0].1.as_chunks::<188>().0.iter()).filter(|marker| kodecs_mpegts::packet::pcr(marker).is_some());
 	assert_eq!(clocks.map(packet_pid).collect::<Vec<_>>(), [0x100, 0x200]);
 }
 
@@ -1893,7 +1887,7 @@ async fn each_run_names_the_pcr_pid_it_was_read_under() {
 			break;
 		};
 		for packet in run.payload.as_chunks::<188>().0 {
-			if super::import::pcr(packet).is_some() {
+			if kodecs_mpegts::packet::pcr(packet).is_some() {
 				let pid = u16::from_be_bytes([packet[1] & 0x1f, packet[2]]);
 				assert_eq!(release.pcr_pid(), Some(pid), "a run's PCR on {pid:#x}");
 				clocks.push(pid);

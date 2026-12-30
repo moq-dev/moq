@@ -4,7 +4,7 @@
 //! is normalized to length-prefixed NALU by
 //! `ExportSource` and rewritten to Annex-B by the muxer (re-injecting the
 //! parameter sets on keyframes). These build a synthetic broadcast, export to
-//! TS, and re-parse with the `mpeg2ts` reader.
+//! TS, and re-parse with the test reader in `support/ts_reader.rs`.
 
 use crate::support::PCR_INTERVAL;
 use crate::support::ts_export::*;

@@ -46,8 +46,11 @@ use moq_net::Timestamp;
 use super::catalog;
 use super::error::{Result, bail};
 use super::mux_rate::{MAX_INTERVAL, PCR_WRAP};
-use super::passthrough::{GROUP_BYTES_MAX, PCR_HZ};
-use super::psi::{self, CRC};
+use super::passthrough::GROUP_BYTES_MAX;
+use super::psi;
+#[cfg(test)]
+use super::psi::CRC;
+use kodecs_mpegts::clock::PCR_HZ;
 
 /// Track properties for an SI table track, given `max_age`: the max age its catalog mints
 /// media with ([`Config::with_max_age`](crate::catalog::Config::with_max_age)), `None` for
@@ -137,110 +140,8 @@ impl Debounce {
 	}
 }
 
-/// A sub-table's identity within its `(PID, table_id)` entry: what a revised
-/// generation replaces.
-///
-/// Generic section syntax carries `table_id_extension`; for two documented table
-/// families that alone is ambiguous, so the spec-fixed scope bytes join the key
-/// (see [`scope`]). A section with no long-form header has no extension, version,
-/// or numbering, so its table is a single latest-value slot: each arrival replaces
-/// the last. That is exactly right for the short-form tables DVB defines (TDT/TOT
-/// are clocks; ST is stuffing receivers discard), and it is what lets a time table
-/// be proxied at all (#2914): content-keyed identity would mint a fresh key per
-/// tick. A hypothetical multi-section *static* short-form table would collapse to
-/// its most recent section and alternate; the debounce bounds that at one small
-/// group per second, which is the acceptable cost of not parsing tables.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum Identity {
-	/// A long-form sub-table: `table_id_extension` plus any table-specific scope.
-	Sub { ext: u16, scope: u32 },
-	/// A short-form or runt section: one slot for the whole table, latest wins.
-	Table,
-}
-
-/// Compute a section's sub-table identity.
-pub(super) fn identity(section: &[u8]) -> Identity {
-	if !long_form(section) {
-		return Identity::Table;
-	}
-	let ext = u16::from_be_bytes([section[3], section[4]]);
-	Identity::Sub {
-		ext,
-		scope: scope(section),
-	}
-}
-
-/// The table-specific bytes that extend the generic identity, for the two table
-/// families whose `table_id_extension` alone is ambiguous (#2842).
-///
-/// These are fixed offsets of published ETSI EN 300 468 layouts, gated on
-/// `table_id`; reading them narrows *identity*, not what export claims to
-/// understand (the sections stay opaque bytes).
-fn scope(section: &[u8]) -> u32 {
-	match section[0] {
-		// SDT other: the extension is a transport_stream_id, unique only within a
-		// network; original_network_id at bytes 8..10 disambiguates.
-		0x46 if section.len() >= 10 => u32::from(u16::from_be_bytes([section[8], section[9]])),
-		// EIT: the extension is a service_id, unique only within a transport stream;
-		// transport_stream_id at 8..10 and original_network_id at 10..12 disambiguate.
-		0x4E..=0x6F if section.len() >= 12 => u32::from_be_bytes([section[8], section[9], section[10], section[11]]),
-		_ => 0,
-	}
-}
-
-/// Whether the section has a complete long-form header (syntax indicator set and
-/// the 8 header bytes present).
-fn long_form(section: &[u8]) -> bool {
-	section.len() >= 8 && section[1] & 0x80 != 0
-}
-
-/// Split a frame payload back into its individual sections (they are
-/// self-delimiting via `section_length`). Stops at the first malformed or
-/// truncated header.
-pub(super) fn split_sections(payload: &Bytes) -> Vec<Bytes> {
-	let mut out = Vec::new();
-	let mut off = 0;
-	while payload.len() >= off + 3 {
-		let len = 3 + ((((payload[off + 1] & 0x0f) as usize) << 8) | payload[off + 2] as usize);
-		if payload.len() < off + len {
-			break;
-		}
-		out.push(payload.slice(off..off + len));
-		off += len;
-	}
-	out
-}
-
-/// Rebuild an SDT sub-table as one section listing only `service`, wherever its
-/// entry sat among `sections`. The header (transport_stream_id, version_number,
-/// original_network_id) is kept, the numbering reset to section 0 of 0, and the
-/// length and CRC recomputed. `None` when no section lists the service.
-fn sdt_service<'a>(sections: impl IntoIterator<Item = &'a Bytes>, service: u16) -> Option<Vec<u8>> {
-	for section in sections {
-		// The service loop runs from the 11-byte header to the CRC.
-		let end = section.len().saturating_sub(4);
-		let mut off = 11;
-		while off + 5 <= end {
-			let len = 5 + ((usize::from(section[off + 3] & 0x0f) << 8) | usize::from(section[off + 4]));
-			if off + len > end {
-				break;
-			}
-			if u16::from_be_bytes([section[off], section[off + 1]]) == service {
-				let mut out = section[..11].to_vec();
-				out.extend_from_slice(&section[off..off + len]);
-				let section_length = out.len() - 3 + 4;
-				out[1] = (out[1] & 0xf0) | (section_length >> 8) as u8;
-				out[2] = section_length as u8;
-				out[6] = 0;
-				out[7] = 0;
-				out.extend_from_slice(&CRC.checksum(&out).to_be_bytes());
-				return Some(out);
-			}
-			off += len;
-		}
-	}
-	None
-}
+pub(super) use kodecs_mpegts::si::{Identity, identity, split_sections};
+use kodecs_mpegts::si::{long_form, sdt_service};
 
 /// One committed generation of a sub-table: the sections currently in force.
 ///

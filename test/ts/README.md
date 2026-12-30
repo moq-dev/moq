@@ -678,11 +678,11 @@ stopped input adds no time, by timer or at EOF. PCR accuracy is not certified.
 
 | Coverage | Automated evidence (`just rs test -p moq-mux`) |
 | --- | --- |
-| Measured multiplex, PCR absent or frozen while tables/PES continue or stop | [`health::test::a_measured_multiplex_times_a_stalled_pcr_by_its_packets`](../../rs/moq-mux/src/container/ts/health.rs) |
-| Unmeasured input, the same on arrival | [`health::test::a_stalled_pcr_does_not_freeze_timing_checks`](../../rs/moq-mux/src/container/ts/health.rs) |
-| Clean feed delivered in delayed batches, measured or not | [`health::test::batched_delivery_of_a_clean_feed_counts_nothing`](../../rs/moq-mux/src/container/ts/health.rs) |
-| Fully stopped input, judged by what resumes it or ended at EOF | [`health::test::a_stopped_input_is_judged_by_what_resumes_it`](../../rs/moq-mux/src/container/ts/health.rs) |
-| Input held behind a suspected clock step keeps its arrival | [`health::test::held_input_is_graded_at_its_own_arrival`](../../rs/moq-mux/src/container/ts/health.rs) |
+| Measured multiplex, PCR absent or frozen while tables/PES continue or stop | [`health::test::a_measured_multiplex_times_a_stalled_pcr_by_its_packets`](../../rs/moq-mux/src/container/ts/health_test.rs) |
+| Unmeasured input, the same on arrival | [`health::test::a_stalled_pcr_does_not_freeze_timing_checks`](../../rs/moq-mux/src/container/ts/health_test.rs) |
+| Clean feed delivered in delayed batches, measured or not | [`health::test::batched_delivery_of_a_clean_feed_counts_nothing`](../../rs/moq-mux/src/container/ts/health_test.rs) |
+| Fully stopped input, judged by what resumes it or ended at EOF | [`health::test::a_stopped_input_is_judged_by_what_resumes_it`](../../rs/moq-mux/src/container/ts/health_test.rs) |
+| Input held behind a suspected clock step keeps its arrival | [`health::test::held_input_is_graded_at_its_own_arrival`](../../rs/moq-mux/src/container/ts/health_test.rs) |
 | Shared PES PID, stalled owner or shared PCR PID; each input fault counted once | [`programs::test::a_stalled_owner_cannot_hide_a_shared_pids_outage`](../../rs/moq-mux/src/container/ts/programs.rs) |
 
 These paused-time tests run in the Rust PR gate. `ts_stalled` in the

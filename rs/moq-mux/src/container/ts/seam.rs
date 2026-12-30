@@ -6,10 +6,9 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use mpeg2ts::ts::TsPacket;
 
 use super::export;
-use super::import::{adaptation_valid, pcr};
+use kodecs_mpegts::packet::{adaptation_valid, pcr};
 
 const NULL_PID: u16 = 0x1fff;
 
@@ -114,16 +113,16 @@ impl Pids {
 }
 
 /// The packets of `run` not flagged with a transport error, of which no header is to be trusted.
-fn intact(run: &[u8]) -> impl Iterator<Item = &[u8; TsPacket::SIZE]> {
-	let (packets, _) = run.as_chunks::<{ TsPacket::SIZE }>();
+fn intact(run: &[u8]) -> impl Iterator<Item = &[u8; kodecs_mpegts::packet::PACKET_SIZE]> {
+	let (packets, _) = run.as_chunks::<{ kodecs_mpegts::packet::PACKET_SIZE }>();
 	packets.iter().filter(|packet| packet[1] & 0x80 == 0)
 }
 
 /// The PCR a receiver reads from `packet`.
-fn clock(packet: &[u8; TsPacket::SIZE]) -> Option<u64> {
+fn clock(packet: &[u8; kodecs_mpegts::packet::PACKET_SIZE]) -> Option<u64> {
 	pcr(packet).filter(|_| adaptation_valid(packet))
 }
 
-fn packet_pid(packet: &[u8; TsPacket::SIZE]) -> u16 {
+fn packet_pid(packet: &[u8; kodecs_mpegts::packet::PACKET_SIZE]) -> u16 {
 	u16::from_be_bytes([packet[1] & 0x1f, packet[2]])
 }

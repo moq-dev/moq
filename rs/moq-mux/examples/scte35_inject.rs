@@ -11,16 +11,14 @@
 //! `<set>` picks the cue set (one per fixture family, see [`SETS`]).
 
 use std::collections::HashSet;
-use std::io::Cursor;
 
 use anyhow::Context;
 use base64::Engine;
-use mpeg2ts::es::StreamType;
-use mpeg2ts::ts::payload::Pmt;
-use mpeg2ts::ts::{
-	ContinuityCounter, Descriptor, EsInfo, Pid, ReadTsPacket, TransportScramblingControl, TsHeader, TsPacket,
-	TsPacketReader, TsPacketWriter, TsPayload, VersionNumber, WriteTsPacket,
-};
+use kodecs_mpegts::descriptor::Descriptor;
+use kodecs_mpegts::health::Continuation;
+use kodecs_mpegts::packet::{PatReader, Pid, SectionReassembler, StreamType, VersionNumber};
+use kodecs_mpegts::psi::{self, Es, PatUpdate, Pmt};
+use kodecs_mpegts::write;
 
 // First PID we try for the injected SCTE-35 stream. We walk upward from here to dodge any
 // PID the input program already uses.
@@ -83,74 +81,50 @@ fn main() -> anyhow::Result<()> {
 		.1;
 
 	// Learn the PMT PID and the original program tables.
-	let mut pmt_pid = None;
+	let packets = input.as_chunks::<188>().0;
+	let mut pat = PatReader::default();
+	let mut program = None;
+	let mut sections = SectionReassembler::default();
 	let mut orig = None;
-	let mut reader = TsPacketReader::new(Cursor::new(&input));
-	while let Some(pkt) = reader.read_ts_packet().context("reading TS packet")? {
-		match pkt.payload {
-			Some(TsPayload::Pat(pat)) => pmt_pid = pat.table.first().map(|p| p.program_map_pid),
-			Some(TsPayload::Pmt(pmt)) => {
-				// Fall back to the carrying PID if the PAT hasn't been seen yet (PAT-late streams).
-				pmt_pid.get_or_insert(pkt.header.pid);
-				orig = Some(pmt);
+	for packet in packets {
+		if Pid::of(packet) == Pid::PAT {
+			if let Some(PatUpdate::Changed(pat)) = pat.push(packet, Continuation::Contiguous, &mut 0) {
+				program = pat.programs.into_iter().find(|program| program.program_number != 0);
 			}
-			_ => {}
-		}
-		if pmt_pid.is_some() && orig.is_some() {
-			break;
+		} else if program.is_some_and(|program| program.pmt_pid == Pid::of(packet)) {
+			let mut whole = Vec::new();
+			sections.push(packet, Continuation::Contiguous, &mut whole);
+			orig = whole.iter().find_map(|section| Pmt::parse(section));
+			if orig.is_some() {
+				break;
+			}
 		}
 	}
-	let pmt_pid = pmt_pid.context("input has no PAT/PMT PID")?;
-	let orig = orig.context("input has no PMT")?;
+	let pmt_pid = program.context("input has no PAT listing a program")?.pmt_pid;
+	let mut pmt = orig.context("input has no PMT")?;
 
 	// Augmented PMT: keep every original ES (so the reader keeps routing video/audio) and
 	// add the SCTE-35 PID plus the program-level CUEI registration descriptor.
-	let program_num = orig.program_num;
-	let pcr_pid = orig.pcr_pid;
-	let mut es_info = orig.es_info;
-	let mut program_info = orig.program_info;
-
 	// Pick a SCTE-35 PID that doesn't collide with an ES (or the PMT) the input already uses.
-	let used: HashSet<u16> = es_info
-		.iter()
-		.map(|e| e.elementary_pid.as_u16())
-		.chain(std::iter::once(pmt_pid.as_u16()))
-		.collect();
-	let scte_pid = (SCTE_PID_START..Pid::NULL)
+	let used: HashSet<Pid> = (pmt.streams.iter().map(|es| es.pid)).chain([pmt_pid]).collect();
+	let scte_pid = (SCTE_PID_START..Pid::NULL.as_u16())
+		.filter_map(|pid| Pid::new(pid).ok())
 		.find(|pid| !used.contains(pid))
 		.context("no free PID for SCTE-35")?;
 
-	es_info.push(EsInfo {
-		stream_type: StreamType::Dts8ChannelLosslessAudio,
-		elementary_pid: Pid::new(scte_pid).context("SCTE-35 PID")?,
+	pmt.streams.push(Es {
+		stream_type: StreamType::Scte35 as u8,
+		pid: scte_pid,
 		descriptors: vec![],
 	});
-	program_info.push(Descriptor {
+	pmt.program_info.push(Descriptor {
 		tag: 0x05,
-		data: b"CUEI".to_vec(),
+		data: bytes::Bytes::from_static(b"CUEI"),
 	});
-	let pmt = Pmt {
-		program_num,
-		pcr_pid,
-		version_number: VersionNumber::default(),
-		program_info,
-		es_info,
-	};
+	let section = psi::encode_pmt(&pmt, VersionNumber::default()).context("encoding augmented PMT")?;
 	let mut aug_pmt = Vec::new();
-	let packet = TsPacket {
-		header: TsHeader {
-			transport_error_indicator: false,
-			transport_priority: false,
-			pid: pmt_pid,
-			transport_scrambling_control: TransportScramblingControl::NotScrambled,
-			continuity_counter: ContinuityCounter::default(),
-		},
-		adaptation_field: None,
-		payload: Some(TsPayload::Pmt(pmt)),
-	};
-	TsPacketWriter::new(&mut aug_pmt)
-		.write_ts_packet(&packet)
-		.context("writing augmented PMT")?;
+	write::section_packets(&mut aug_pmt, pmt_pid, &section, false).context("writing augmented PMT")?;
+	anyhow::ensure!(aug_pmt.len() == 188, "augmented PMT too large for a single TS packet");
 
 	// Decode the cue sections and wrap each in a TS packet.
 	let cues: Vec<Vec<u8>> = cues_b64
@@ -172,10 +146,9 @@ fn main() -> anyhow::Result<()> {
 		"input TS length {} is not a multiple of 188",
 		input.len()
 	);
-	let packets = input.as_chunks::<188>().0;
 	let pmt_idx = packets
 		.iter()
-		.position(|p| pid_of(p) == pmt_pid.as_u16())
+		.position(|p| Pid::of(p) == pmt_pid)
 		.context("input has no PMT packet")?;
 	let span = packets.len() - pmt_idx;
 	let mut cue_at: Vec<usize> = [5, 25, 50, 70, 85]
@@ -197,7 +170,7 @@ fn main() -> anyhow::Result<()> {
 	let first = &packets[pmt_idx];
 	let mut out = Vec::new();
 	for (i, p) in packets.iter().enumerate() {
-		if i > pmt_idx && pid_of(p) == pmt_pid.as_u16() {
+		if i > pmt_idx && Pid::of(p) == pmt_pid {
 			// Only a repeat of the first PMT has its augmented form: a revised PMT, another
 			// program's section, or a PMT spanning packets would each need its own.
 			anyhow::ensure!(
@@ -219,22 +192,21 @@ fn main() -> anyhow::Result<()> {
 	}
 	std::fs::write(out_path, &out).context("writing output TS")?;
 	eprintln!(
-		"wrote {out_path}: {} packets, {} cues from set '{set}' (pmt_pid={pmt_pid:?}, scte_pid={scte_pid:#06x})",
+		"wrote {out_path}: {} packets, {} cues from set '{set}' (pmt_pid={:#06x}, scte_pid={:#06x})",
 		out.len() / 188,
-		cues.len()
+		cues.len(),
+		pmt_pid.as_u16(),
+		scte_pid.as_u16()
 	);
 	Ok(())
 }
 
-fn pid_of(pkt: &[u8]) -> u16 {
-	(((pkt[1] & 0x1f) as u16) << 8) | pkt[2] as u16
-}
-
-fn cue_packet(cc: u8, scte_pid: u16, section: &[u8]) -> anyhow::Result<Vec<u8>> {
+fn cue_packet(cc: u8, scte_pid: Pid, section: &[u8]) -> anyhow::Result<Vec<u8>> {
+	let [high, low] = scte_pid.as_u16().to_be_bytes();
 	let mut p = vec![
 		0x47,
-		0x40 | ((scte_pid >> 8) as u8 & 0x1f),
-		(scte_pid & 0xff) as u8,
+		0x40 | high,
+		low,
 		0x10 | (cc & 0x0f),
 		0x00, // pointer_field
 	];

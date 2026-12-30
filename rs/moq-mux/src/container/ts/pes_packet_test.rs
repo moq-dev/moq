@@ -762,11 +762,7 @@ fn tiny_whole_pes_held_for_a_timestamp_are_bounded_by_count() {
 		.import
 		.decode_at(&feed.bytes(), None)
 		.expect_err("the flood is refused");
-	assert!(
-		err.to_string()
-			.contains(&format!("TS staging exceeds {units} buffered units")),
-		"{err:#}"
-	);
+	assert!(err.to_string().contains("too many staged units"), "{err:#}");
 }
 
 /// A PES whose header spans packets is placed from its start code, not from where the header

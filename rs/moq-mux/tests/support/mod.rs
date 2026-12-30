@@ -27,6 +27,7 @@ pub(crate) mod ts_fixture;
 pub(crate) mod ts_import;
 pub(crate) mod ts_passthrough;
 pub(crate) mod ts_pat;
+pub(crate) mod ts_reader;
 pub(crate) mod wait;
 
 use bytes::Bytes;
