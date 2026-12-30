@@ -3737,7 +3737,8 @@ export class Subscriber {
 						requested: span.start,
 						bounded,
 					});
-				} else if (
+				}
+				if (
 					resolvesStart(this.version) &&
 					span.start === undefined &&
 					(span.end !== before.end || maxAge(ranges) !== maxAge(last.ranges))

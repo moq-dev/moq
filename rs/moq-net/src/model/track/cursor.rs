@@ -1624,13 +1624,6 @@ impl Cursor {
 			// the first to arrive, or the newest once it went live, however many have arrived
 			// or left since.
 			None if self.filter.window.is_pending() && state.awaits_legacy_latest() => false,
-			None if (self.filter.window.is_pending() || self.filter.window.is_reaching())
-				&& self.filter.awaits_bounded
-				&& state.declared().is_some()
-				&& !state.is_complete() =>
-			{
-				false
-			}
 			None if self.filter.window.is_pending() => self.filter.window.settle(
 				if self.filter.awaits_bounded {
 					state.latest_live()

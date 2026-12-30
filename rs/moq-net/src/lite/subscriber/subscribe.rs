@@ -703,12 +703,7 @@ impl SubStream {
 	/// Whether the demand feed contains a live join, including one capped at a finite group. Such
 	/// a feed follows the live edge to its declared end and is not bounded history.
 	pub(super) fn has_live_join(&self) -> bool {
-		self.demand.as_ref().is_some_and(|demand| {
-			demand
-				.ranges
-				.iter()
-				.any(|range| matches!(range.start, track::Start::Live { .. }))
-		})
+		self.has_live_join
 	}
 
 	/// Readers switch routes independently. A reader draining the old route places its
@@ -1384,7 +1379,10 @@ impl TrackServe {
 		// certainly empty is the very first position, which is what `Position::default()`
 		// stands in for.
 		let subscription = pref.filter(|sub| sub.end().is_none_or(|end| end > sub.start().unwrap_or_default()))?;
-		let has_live_join = subscription.feed;
+		let has_live_join = subscription
+			.ranges
+			.iter()
+			.any(|range| matches!(range.start, track::Start::Live { .. }));
 		// Read before the span narrows: a span from a start is history, which drops the max of
 		// every live join it covers.
 		let max_age = subscription.max_age();

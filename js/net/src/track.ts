@@ -1320,8 +1320,6 @@ let reportedKey: (producer: Producer) => bigint | undefined;
 // The newest group this producer received from its live feed, excluding fetched history;
 // assigned in its static block.
 let newestProduced: (producer: Producer) => bigint | undefined;
-// Whether another live reader's finite range stops before `key`; assigned in its static block.
-let hasBoundedSink: (producer: Producer, current: TrackState, key: bigint) => boolean;
 // Whether a received pre-lite-07 copy still has a bounded feed; assigned in its static block.
 let boundedFeedSeen: (producer: Producer) => boolean;
 // Whether a received pre-lite-07 copy still needs its bounded feed widened; assigned in its static block.
@@ -3281,21 +3279,11 @@ export class Producer {
 				: undefined;
 		newestProduced = (producer) => producer.#newestProduced;
 		boundedFeedSeen = (producer) => producer.#legacyFeed === "bounded";
-		hasBoundedSink = (producer, current, key) =>
-			[...producer.#sinks].some(
-				(sink) =>
-					sink !== current &&
-					sink.closed.peek() === undefined &&
-					(rangesEnd(sink.update.peek()?.ranges ?? []) ?? UNBOUNDED) <= key,
-			);
 		legacyBounded = (producer, current, key) => {
 			if (!receivedCopy(producer) || producer.#wire?.starts.fillsFromStart !== true) return false;
 			if (producer.#legacyFeed === "bounded") return true;
 			if (producer.#legacyFeed === "open") return false;
-			if (!hasBoundedSink(producer, current, key)) return false;
-			producer.#legacyFeed = "bounded";
-			producer.#boundedLatest = producer.#newestProduced;
-			return true;
+			return false;
 		};
 		ietfCopy = (producer) => producer.#state.info.peek()?.ietf !== undefined;
 		ownPublisher = (producer) => !producer.#copy;
@@ -7834,13 +7822,6 @@ export class Subscriber {
 		if ((this.#window.pending || this.#window.reaching) && this.#awaitsBounded()) {
 			return undefined;
 		}
-		if (
-			(this.#window.pending || this.#window.reaching) &&
-			this.#awaitedBounded &&
-			this.#state.end.peek() !== undefined &&
-			!this.#complete()
-		)
-			return undefined;
 		// The live feed had no group when the ranges resolved, so the newest one then was the first.
 		const latest = this.#window.pending
 			? this.#awaitsBounded()
