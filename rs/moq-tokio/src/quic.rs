@@ -418,9 +418,9 @@ pub const DEFAULT_QMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Config {
-	/// Maximum number of concurrent QUIC streams per connection (both bidi and uni).
-	/// Defaults to 10,000; zero is refused. MoQ opens a stream per group, so busy
-	/// endpoints want this high.
+	/// Maximum number of concurrent QUIC streams each side may open, per direction.
+	/// Defaults to 10,000; zero is refused. Lowering it to limit the peer also limits the
+	/// streams this side opens. MoQ opens a stream per group, so busy endpoints want this high.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	#[usage(
 		name = "quic-max-streams",
