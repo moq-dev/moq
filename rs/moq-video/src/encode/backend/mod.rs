@@ -327,6 +327,16 @@ struct Candidate {
 	vulkan: bool,
 }
 
+impl Candidate {
+	/// Whether [`Backend::Named`](super::Backend) asking for `name` means this one.
+	fn is(&self, name: &str) -> bool {
+		// A test's probe is named along with the scope it belongs to.
+		#[cfg(test)]
+		let name = probe::kind(name);
+		self.name == name
+	}
+}
+
 /// The [`Candidate::below`] of a backend that cannot read its driver's minimum:
 /// `kodecs-nvenc` names NVENC's only in its refusal, VideoToolbox reports none for a
 /// compression session, and Vulkan Video pads a small picture up to it.
@@ -597,7 +607,7 @@ fn attempts(codec: Codec, kind: &Choice) -> Vec<Attempt<'static>> {
 			.iter()
 			.map(Attempt::hardware)
 			.chain(SOFTWARE.iter().chain(NAMED_ONLY.iter()).map(Attempt::software))
-			.filter(|a| supports(a.candidate) && a.candidate.name == name)
+			.filter(|a| supports(a.candidate) && a.candidate.is(name))
 			.collect(),
 	}
 }
@@ -1093,7 +1103,7 @@ mod tests {
 	use super::*;
 
 	/// A backend that opens and encodes nothing. Stands in for a real candidate so
-	/// a selection test doesn't disturb [`probe`]'s process-wide log. Confirms
+	/// a selection test needs no [`probe::Scope`]. Confirms
 	/// whatever [`Config::frame_drops`] asked for.
 	struct Stub(FrameDrops);
 
@@ -1305,21 +1315,58 @@ mod tests {
 	/// candidate's promise holds for the encoder it opens.
 	#[test]
 	fn always_cuts_needs_every_candidate_to_promise() {
-		let named = |name: &str| Choice::Named(name.to_owned());
+		let probe = probe::Scope::new();
 		let any = Device::Auto;
-		assert!(always_cuts(Codec::H264, &named(probe::NAME), &any));
-		assert!(!always_cuts(Codec::H264, &named(probe::NO_CUT), &any));
+		assert!(always_cuts(Codec::H264, &probe.backend(probe::NAME), &any));
+		assert!(!always_cuts(Codec::H264, &probe.backend(probe::NO_CUT), &any));
 		assert!(
-			!always_cuts(Codec::H264, &named("nonexistent"), &any),
+			!always_cuts(Codec::H264, &Choice::Named("nonexistent".to_owned()), &any),
 			"nothing to open"
 		);
 
-		let _probe = probe::exclusive();
 		for candidate in NAMED_ONLY {
-			let backend = (candidate.open)(&config()).unwrap();
+			let config = Config {
+				backend: probe.backend(candidate.name),
+				..config()
+			};
+			let backend = (candidate.open)(&config).unwrap();
 			let promised = (candidate.cuts)(Codec::H264, &any);
 			assert_eq!(backend.can_cut(), promised, "{}", candidate.name);
 		}
+	}
+
+	/// Tests share a process under `cargo test`, so no probe opens outside a live scope, and
+	/// neither the faults nor the log of one scope reach another.
+	#[test]
+	fn a_probe_opens_only_in_its_own_scope() {
+		let on = |backend: Choice| open(&Config { backend, ..config() });
+		for candidate in NAMED_ONLY {
+			let unscoped = Choice::Named(candidate.name.to_owned());
+			assert!(on(unscoped).is_err(), "{} opened unscoped", candidate.name);
+			let ended = probe::Scope::new().backend(candidate.name);
+			assert!(on(ended).is_err(), "{} opened in an ended scope", candidate.name);
+		}
+
+		let (failing, other) = (probe::Scope::new(), probe::Scope::new());
+		failing.fail_opens(1);
+		drop(on(other.backend(probe::NAME)).unwrap());
+		assert!(failing.take().is_empty());
+		assert!(on(failing.backend(probe::NAME)).is_err());
+		let events: Vec<_> = other.take().into_iter().map(|(event, _)| event).collect();
+		assert_eq!(events, ["open", "drop"]);
+	}
+
+	/// A codec left running would record into a test that has already read its log.
+	#[test]
+	#[should_panic(expected = "a codec outlived its probe scope")]
+	fn a_codec_cannot_outlive_its_probe_scope() {
+		let probe = probe::Scope::new();
+		let _codec = open(&Config {
+			backend: probe.backend(probe::NAME),
+			..config()
+		})
+		.unwrap();
+		drop(probe);
 	}
 
 	/// The V4L2 backend being compiled in costs a selection its cuts only where the host has a

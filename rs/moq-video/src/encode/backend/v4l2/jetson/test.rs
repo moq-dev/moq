@@ -165,15 +165,15 @@ fn only_a_shown_key_frame_starts_an_av1_group() {
 fn only_an_encoder_that_codes_the_picture_answers() {
 	use super::super::super::{open, probe};
 
-	let _exclusive = probe::exclusive();
+	let probe = probe::Scope::new();
 	let config = Config {
-		backend: Choice::Named(probe::NAME.to_owned()),
+		backend: probe.backend(probe::NAME),
 		..config(320, 240, 30)
 	};
 	let mut encoder = open(&config).expect("open the probe");
 	answers(encoder.as_mut(), config.size()).expect("the probe answers");
 
-	probe::lose_tail();
+	probe.lose_tail();
 	let mut encoder = open(&config).expect("open the probe again");
 	assert!(answers(encoder.as_mut(), config.size()).is_err());
 }

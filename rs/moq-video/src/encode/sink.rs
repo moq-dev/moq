@@ -319,8 +319,8 @@ mod tests {
 	use std::sync::{Arc, Mutex};
 	use std::thread::ThreadId;
 
+	use super::super::Codec;
 	use super::super::backend::probe;
-	use super::super::{Backend, Codec};
 	use super::*;
 	use crate::{I420, Surface};
 
@@ -335,10 +335,10 @@ mod tests {
 		)
 	}
 
-	fn probe_config() -> Config {
+	fn probe_config(probe: &probe::Scope) -> Config {
 		let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
 		config.codec = Codec::H264;
-		config.backend = Backend::Named(probe::NAME.into());
+		config.backend = probe.backend(probe::NAME);
 		config
 	}
 
@@ -347,16 +347,17 @@ mod tests {
 	/// sees it on rather than whichever it was busy with.
 	#[test]
 	fn a_cut_lands_on_the_next_frame() {
-		let _probe = probe::exclusive();
+		let probe = probe::Scope::new();
 
-		let mut sink = pollster::block_on(Sink::open(&probe_config())).unwrap();
+		let mut sink = pollster::block_on(Sink::open(&probe_config(&probe))).unwrap();
 		pollster::block_on(sink.encode(gray(0))).unwrap();
 		pollster::block_on(sink.cut()).unwrap();
 		pollster::block_on(sink.encode(gray(1))).unwrap();
 		pollster::block_on(sink.encode(gray(2))).unwrap();
 		drop(sink);
 
-		let events: Vec<_> = probe::take()
+		let events: Vec<_> = probe
+			.take()
 			.into_iter()
 			.map(|(event, _)| event)
 			.filter(|event| matches!(*event, "encode" | "cut"))
@@ -369,10 +370,10 @@ mod tests {
 	/// on, not a poisoned session.
 	#[test]
 	fn a_backend_that_cannot_cut_refuses_through_the_sink() {
-		let _probe = probe::exclusive();
+		let probe = probe::Scope::new();
 
-		let mut config = probe_config();
-		config.backend = Backend::Named(probe::NO_CUT.into());
+		let mut config = probe_config(&probe);
+		config.backend = probe.backend(probe::NO_CUT);
 		let mut sink = pollster::block_on(Sink::open(&config)).unwrap();
 		assert_eq!(sink.name(), probe::NO_CUT);
 		assert!(!sink.applied().cut, "the report says it cannot cut");
@@ -385,7 +386,7 @@ mod tests {
 
 		pollster::block_on(sink.encode(gray(0))).unwrap();
 		drop(sink);
-		let log = probe::take();
+		let log = probe.take();
 		assert!(
 			!log.iter().any(|(event, _)| *event == "cut"),
 			"a refused cut still reached the codec: {log:?}"
@@ -399,14 +400,14 @@ mod tests {
 	/// the publisher could ever tell, and only by decoding its own output.
 	#[test]
 	fn a_cancelled_call_poisons_the_sink() {
-		let _probe = probe::exclusive();
+		let probe = probe::Scope::new();
 
-		let mut sink = pollster::block_on(Sink::open(&probe_config())).unwrap();
+		let mut sink = pollster::block_on(Sink::open(&probe_config(&probe))).unwrap();
 
 		// Cancel an encode the moment it starts waiting, the shape a `select!` or a
 		// timeout produces. Holding the codec inside the call is what makes the
 		// cancel land mid-flight rather than race the encode thread for it.
-		let gate = probe::hold();
+		let gate = probe.hold();
 		pollster::block_on(async {
 			let mut encode = Box::pin(sink.encode(gray(0)));
 			assert!(
@@ -424,7 +425,7 @@ mod tests {
 		assert!(pollster::block_on(sink.flush()).is_err());
 
 		drop(sink);
-		let log = probe::take();
+		let log = probe.take();
 		assert!(
 			log.iter().any(|(event, _)| *event == "encode"),
 			"the cancelled request should still have reached the codec: {log:?}"
@@ -443,10 +444,10 @@ mod tests {
 	/// machine none of CI has.
 	#[test]
 	fn the_codec_stays_on_one_thread_however_it_is_driven() {
-		let _probe = probe::exclusive();
+		let probe = probe::Scope::new();
 
 		let sink = Arc::new(Mutex::new(Some(
-			pollster::block_on(Sink::open(&probe_config())).unwrap(),
+			pollster::block_on(Sink::open(&probe_config(&probe))).unwrap(),
 		)));
 
 		// Drive it the way an FFI handle gets driven: a fresh caller thread every
@@ -501,7 +502,7 @@ mod tests {
 		// the drain has to. Dropping the sink instead would lose it silently.
 		assert_eq!(tail, vec![2 * 33_333], "the drain lost the codec's tail");
 
-		let log = probe::take();
+		let log = probe.take();
 		for what in ["open", "encode", "set_bitrate", "flush", "drop"] {
 			assert!(log.iter().any(|(event, _)| *event == what), "no {what} in {log:?}");
 		}

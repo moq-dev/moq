@@ -1048,6 +1048,7 @@ mod tests;
 #[cfg(all(test, target_os = "linux"))]
 mod external_tests {
 	use super::*;
+	use crate::encode::backend::probe;
 	use crate::frame::vulkan::{Device, Format, Handles, Image, Memory};
 	use std::os::unix::net::UnixStream;
 
@@ -1076,9 +1077,10 @@ mod external_tests {
 
 	#[test]
 	fn refuses_external_frame_on_an_encoder_without_that_device() {
+		let probe = probe::Scope::new();
 		let config = {
 			let mut config = Config::new(320, 240, FrameRate::new(30, 1).unwrap());
-			config.backend = Backend::Named("probe".into());
+			config.backend = probe.backend(probe::NAME);
 			config
 		};
 		let mut encoder = Encoder::new(&config).unwrap();

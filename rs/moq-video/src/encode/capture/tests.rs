@@ -168,6 +168,7 @@ fn a_capture_before_pts_zero_maps_to_zero() {
 /// timestamp may land up to `SAMPLING` early, never late.
 #[cfg(feature = "openh264")]
 mod clock {
+	use crate::encode::backend::probe;
 	use kio::clock::Wall;
 	use std::time::Duration;
 
@@ -600,16 +601,11 @@ mod clock {
 	/// A frame that only the drain at a source end returns can still move the rendition to a
 	/// new track, and capture follows it there rather than watching the ended one.
 	#[tokio::test]
-	#[expect(
-		clippy::await_holding_lock,
-		reason = "the guard only keeps other tests off the process-wide probe, and this runtime has one thread, so holding it across an await blocks nothing"
-	)]
 	async fn a_drained_frame_that_moves_the_track_is_followed() {
-		// A failed drain another test asks for would otherwise land on this test's flush.
-		let _probe = crate::encode::backend::probe::exclusive();
+		let probe = probe::Scope::new();
 		tokio::task::LocalSet::new()
 			.run_until(async {
-				let kind = encoder::Backend::Named(crate::encode::backend::probe::PIPELINED.into());
+				let kind = probe.backend(probe::PIPELINED);
 				let fixture = Fixture::start_on(Duration::from_secs(1), Manual::WALL_START, kind).await;
 				let mut track = fixture.subscribe().await;
 				let camera = fixture.camera();
@@ -910,9 +906,10 @@ mod publish {
 	/// the track info is fixed before the capture learns which one it got.
 	#[tokio::test(start_paused = true)]
 	async fn a_backend_that_may_refuse_cuts_advertises_no_refresh() {
+		let probe = probe::Scope::new();
 		for (kind, refresh) in [
 			(encoder::Backend::Software, Some(REFRESH)),
-			(encoder::Backend::Named(probe::NO_CUT.into()), None),
+			(probe.backend(probe::NO_CUT), None),
 		] {
 			let (broadcast, catalog) = publication();
 			let options = Capture {
@@ -1328,6 +1325,7 @@ mod publish {
 	/// Feed `camera` a frame at a time and drive `run` until the bitrates the probe encoder
 	/// accepted satisfy `done`, returning them. The producer follows its grant between frames.
 	async fn settle(
+		probe: &probe::Scope,
 		mut run: std::pin::Pin<&mut impl std::future::Future<Output = Result<(), Error>>>,
 		camera: &Synthetic,
 		micros: &mut u64,
@@ -1335,7 +1333,7 @@ mod publish {
 	) -> Vec<u64> {
 		let mut accepted = Vec::new();
 		loop {
-			accepted.extend(probe::bitrates());
+			accepted.extend(probe.bitrates());
 			if done(&accepted) {
 				return accepted;
 			}
@@ -1351,14 +1349,10 @@ mod publish {
 	/// A watched capture follows its grant. Once nobody watches, it returns to its ceiling
 	/// and ignores the grant, and the next viewer's grant applies afresh.
 	#[tokio::test(start_paused = true)]
-	#[expect(
-		clippy::await_holding_lock,
-		reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-	)]
 	async fn an_unwatched_capture_rests_at_its_ceiling() {
 		use moq_net::bandwidth::Rate;
 
-		let _probe = probe::exclusive();
+		let probe = probe::Scope::new();
 		let ceiling = Rate::from_mbps(4);
 		let estimate = moq_net::bandwidth::Producer::new();
 		estimate.set(Some(Rate::from_mbps(1))).unwrap();
@@ -1378,7 +1372,7 @@ mod publish {
 		let options = Capture {
 			encode: CaptureOptions {
 				config: CaptureConfig {
-					backend: encoder::Backend::Named(probe::NAME.into()),
+					backend: probe.backend(probe::NAME),
 					bitrate: Some(ceiling),
 					..Default::default()
 				},
@@ -1403,11 +1397,11 @@ mod publish {
 		let mut micros = 0;
 
 		let viewer = watched.subscribe(None);
-		let followed = settle(run.as_mut(), &camera, &mut micros, |set| !set.is_empty()).await;
+		let followed = settle(&probe, run.as_mut(), &camera, &mut micros, |set| !set.is_empty()).await;
 		assert!(followed.iter().all(|&bps| bps < ceiling.as_bps()), "{followed:?}");
 
 		drop(viewer);
-		let rested = settle(run.as_mut(), &camera, &mut micros, |set| {
+		let rested = settle(&probe, run.as_mut(), &camera, &mut micros, |set| {
 			set.contains(&ceiling.as_bps())
 		})
 		.await;
@@ -1424,10 +1418,10 @@ mod publish {
 				() = kio::clock::sleep(Duration::from_secs(20)) => {}
 			}
 		}
-		assert_eq!(probe::bitrates(), Vec::<u64>::new());
+		assert_eq!(probe.bitrates(), Vec::<u64>::new());
 
 		let _viewer = watched.subscribe(None);
-		let resumed = settle(run.as_mut(), &camera, &mut micros, |set| !set.is_empty()).await;
+		let resumed = settle(&probe, run.as_mut(), &camera, &mut micros, |set| !set.is_empty()).await;
 		assert!(resumed.iter().all(|&bps| bps <= 500_000), "{resumed:?}");
 	}
 
@@ -1540,6 +1534,7 @@ mod publish {
 	/// holds each frame back by one, so a frame reaches its track once the next is written.
 	/// Every frame opens a group starting at its pts.
 	async fn pipelined(
+		probe: &probe::Scope,
 		on_demand: bool,
 	) -> (
 		moq_net::broadcast::Consumer,
@@ -1552,7 +1547,7 @@ mod publish {
 		let mut options = Capture {
 			encode: CaptureOptions {
 				config: CaptureConfig {
-					backend: encoder::Backend::Named(probe::PIPELINED.into()),
+					backend: probe.backend(probe::PIPELINED),
 					..Default::default()
 				},
 				..Default::default()
@@ -1592,19 +1587,19 @@ mod publish {
 	#[tokio::test(start_paused = true)]
 	#[expect(
 		clippy::await_holding_lock,
-		reason = "the guards only stall the process-wide probe, and this runtime has one thread, so holding them across an await blocks nothing"
+		reason = "the guard only stalls this test's probe, and this runtime has one thread, so holding it across an await blocks nothing"
 	)]
 	async fn a_slow_rendition_holds_back_only_itself() {
-		let _probe = probe::exclusive();
+		let probe = probe::Scope::new();
 		local(async {
-			let (consumer, camera, run, captured) = pipelined(false).await;
+			let (consumer, camera, run, captured) = pipelined(&probe, false).await;
 			let mut track = consumer.track(&captured).unwrap();
 			push(&camera, &run, 0).await;
 			camera.push_native(surface(), us(2_000_000));
 			let first = track.largest().await.expect("the track is live").group;
 
 			// The scaled rendition's viewer opens its encoder on the next frame, which stalls.
-			let opening = probe::hold_opens();
+			let opening = probe.hold_opens();
 			let mut viewer = watch(&consumer, "video/sd").await;
 			push(&camera, &run, 4_000_000).await;
 			// The captured rendition still takes the frame after it, publishing the one before.
@@ -1627,14 +1622,10 @@ mod publish {
 	/// frame the encoder held: the captured rendition keeps encoding, and the next viewer
 	/// opens a fresh encoder.
 	#[tokio::test(start_paused = true)]
-	#[expect(
-		clippy::await_holding_lock,
-		reason = "the guard only keeps other tests off the process-wide probe, and this runtime has one thread, so holding it across an await blocks nothing"
-	)]
 	async fn a_failed_drain_costs_only_its_rendition() {
-		let _probe = probe::exclusive();
+		let probe = probe::Scope::new();
 		local(async {
-			let (consumer, camera, run, captured) = pipelined(false).await;
+			let (consumer, camera, run, captured) = pipelined(&probe, false).await;
 			let mut track = consumer.track(&captured).unwrap();
 			push(&camera, &run, 0).await;
 			camera.push_native(surface(), us(2_000_000));
@@ -1651,7 +1642,7 @@ mod publish {
 			assert_eq!(start, first + 4_000_000);
 
 			// Its viewer gone, the scaled rendition drains on the next frame, losing the one it holds.
-			probe::lose_tail();
+			probe.lose_tail();
 			drop(viewer);
 			push(&camera, &run, 8_000_000).await;
 			// The captured encoder holds one frame too, so its 6 s output proves it accepted 8 s.
@@ -1670,14 +1661,14 @@ mod publish {
 			// encoder before pushing the frame after, which it would otherwise take instead,
 			// leaving the encoder nothing to publish its first frame with. Finishing after this
 			// viewer subscribed, it opens on 10 s, then watched, rather than on 12 s.
-			let opens = probe::pipelined_opens();
+			let opens = probe.pipelined_opens();
 			let mut viewer = watch(&consumer, "video/sd").await;
 			push(&camera, &run, 12_000_000).await;
 			// Likewise, wait until the captured encoder has accepted 12 s before the next read.
 			reached(&mut track, first + 10_000_000).await;
 			until(|| {
 				assert!(!run.is_finished(), "the capture ended");
-				probe::pipelined_opens() > opens
+				probe.pipelined_opens() > opens
 			})
 			.await;
 			camera.push_native(surface(), us(14_000_000));
@@ -1752,14 +1743,10 @@ mod publish {
 	/// it takes only what is left, and climbs back to its ceiling once the link recovers.
 	/// Disabling it needs a probed connection, which `rate`'s and the producer's tests cover.
 	#[tokio::test(start_paused = true)]
-	#[expect(
-		clippy::await_holding_lock,
-		reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-	)]
 	async fn the_scaled_rendition_is_funded_first() {
 		use moq_net::bandwidth::Rate;
 
-		let _probe = probe::exclusive();
+		let probe = probe::Scope::new();
 		let estimate = moq_net::bandwidth::Producer::new();
 		estimate.set(Some(Rate::from_mbps(4))).unwrap();
 		let bandwidth = moq_net::bandwidth::Allocator::new(estimate.consume());
@@ -1768,7 +1755,7 @@ mod publish {
 		let options = Capture {
 			encode: CaptureOptions {
 				config: CaptureConfig {
-					backend: encoder::Backend::Named(probe::NAME.into()),
+					backend: probe.backend(probe::NAME),
 					..Default::default()
 				},
 				bandwidth: bandwidth.clone(),
@@ -1814,7 +1801,7 @@ mod publish {
 		let mut until_accepted = async |want: u64| {
 			// A minute of frames is far past anything the grant's ramp needs.
 			for _ in 0..600 {
-				accepted.extend(probe::bitrates());
+				accepted.extend(probe.bitrates());
 				if accepted.last() == Some(&want) {
 					return std::mem::take(&mut accepted);
 				}
@@ -1828,7 +1815,7 @@ mod publish {
 						res = &mut run => panic!("the capture ended: {res:?}"),
 						() = tokio::task::yield_now() => {}
 					}
-					encodes += probe::take().iter().filter(|(event, _)| *event == "encode").count();
+					encodes += probe.take().iter().filter(|(event, _)| *event == "encode").count();
 				}
 			}
 			panic!("the encoders never settled at {want}: {accepted:?}");
@@ -1847,12 +1834,8 @@ mod publish {
 
 	/// A backend that cannot cut still captures, leaving every group to its cadence.
 	#[tokio::test(start_paused = true)]
-	#[expect(
-		clippy::await_holding_lock,
-		reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-	)]
 	async fn a_backend_that_cannot_cut_still_captures() {
-		let _probe = probe::exclusive();
+		let probe = probe::Scope::new();
 
 		let (broadcast, catalog) = publication();
 		let track = broadcast
@@ -1867,7 +1850,7 @@ mod publish {
 		let options = Capture {
 			encode: CaptureOptions {
 				config: CaptureConfig {
-					backend: encoder::Backend::Named(probe::NO_CUT.into()),
+					backend: probe.backend(probe::NO_CUT),
 					..Default::default()
 				},
 				..Default::default()
@@ -1892,20 +1875,15 @@ mod publish {
 		camera.push_native(surface(), us(0));
 		tokio::select! {
 			res = &mut run => panic!("the capture ended: {res:?}"),
-			() = until(|| probe::take().iter().any(|(event, _)| *event == "encode")) => {}
+			() = until(|| probe.take().iter().any(|(event, _)| *event == "encode")) => {}
 		}
 	}
 
 	/// A camera that ends drains the encoder into the track before dropping it, so the
 	/// frame a pipelining backend still holds is published rather than lost.
 	#[tokio::test(start_paused = true)]
-	#[expect(
-		clippy::await_holding_lock,
-		reason = "the guard only keeps other tests off the process-wide probe, and this runtime has one thread, so holding it across an await blocks nothing"
-	)]
 	async fn a_source_end_publishes_the_frames_the_encoder_holds() {
-		// A failed drain another test asks for would otherwise land on this test's flush.
-		let _probe = probe::exclusive();
+		let probe = probe::Scope::new();
 		let (broadcast, catalog) = publication();
 		let track = broadcast
 			.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
@@ -1930,7 +1908,7 @@ mod publish {
 		let options = Capture {
 			encode: CaptureOptions {
 				config: CaptureConfig {
-					backend: encoder::Backend::Named(probe::PIPELINED.into()),
+					backend: probe.backend(probe::PIPELINED),
 					..Default::default()
 				},
 				..Default::default()

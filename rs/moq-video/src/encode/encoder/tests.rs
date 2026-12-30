@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use super::*;
 
+use crate::encode::backend::probe;
 use crate::{I420, Surface};
 
 #[test]
@@ -22,10 +23,10 @@ fn codec_names_round_trip() {
 /// The rate an encoder writes for its decoder's buffer is not the target it was asked for.
 #[test]
 fn a_probe_declares_the_configured_bitrate() {
-	let _probe = crate::encode::backend::probe::exclusive();
+	let probe = probe::Scope::new();
 	let mut config = Config::new(64, 64, crate::FrameRate::new(25, 1).unwrap());
 	config.codec = Codec::H264;
-	config.backend = Backend::Named(crate::encode::backend::probe::NAME.into());
+	config.backend = probe.backend(probe::NAME);
 	config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(5_000_000));
 	let sink = pollster::block_on(super::super::Sink::open(&config)).unwrap();
 	// x264's `nal-hrd=cbr:bitrate=9000`.

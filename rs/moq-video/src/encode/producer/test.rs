@@ -26,6 +26,7 @@ fn rendition() -> hang::catalog::VideoConfig {
 
 /// A producer on the probe backend, publishing `name` with no encoder open yet.
 fn probed(
+	probe: &probe::Scope,
 	broadcast: &moq_net::broadcast::Producer,
 	catalog: &moq_mux::catalog::Producer,
 	name: &str,
@@ -36,7 +37,7 @@ fn probed(
 	let track = broadcast
 		.create_track(name, catalog.track_info(hang::catalog::PRIORITY.video))
 		.unwrap();
-	let config = config(encoder::Backend::Named(probe::NAME.into()), ceiling);
+	let config = config(probe.backend(probe::NAME), ceiling);
 	Producer::with_track(track, catalog, config, rendition(), bandwidth, lower).unwrap()
 }
 
@@ -58,20 +59,16 @@ fn enabled(catalog: &moq_mux::catalog::Producer, name: &str) -> bool {
 	catalog.snapshot().video.renditions[name].enabled
 }
 
-fn events(name: &str) -> usize {
-	probe::take().iter().filter(|(event, _)| *event == name).count()
+fn events(probe: &probe::Scope, name: &str) -> usize {
+	probe.take().iter().filter(|(event, _)| *event == name).count()
 }
 
 /// A watched producer retunes to a falling grant between frames, and climbs back to its
 /// ceiling after congestion clears although the grant never changes again, retrying a step
 /// the encoder refused rather than waiting for the next change.
 #[tokio::test(start_paused = true)]
-#[expect(
-	clippy::await_holding_lock,
-	reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-)]
 async fn follows_a_falling_and_recovering_grant() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let ceiling = Rate::from_mbps(4);
 	let estimate = moq_net::bandwidth::Producer::new();
 	estimate.set(Some(ceiling)).unwrap();
@@ -79,7 +76,7 @@ async fn follows_a_falling_and_recovering_grant() {
 
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let mut producer = probed(&broadcast, &catalog, "video", ceiling, bandwidth, None);
+	let mut producer = probed(&probe, &broadcast, &catalog, "video", ceiling, bandwidth, None);
 	let _viewer = broadcast
 		.consume()
 		.track("video")
@@ -97,7 +94,7 @@ async fn follows_a_falling_and_recovering_grant() {
 		tokio::time::advance(Duration::from_millis(33)).await;
 		producer.write(frame(&mut micros)).await.unwrap();
 	}
-	let fallen = probe::bitrates();
+	let fallen = probe.bitrates();
 	assert!(!fallen.is_empty(), "the encoder never followed the grant down");
 	assert!(fallen.iter().all(|&bps| bps <= 1_000_000), "{fallen:?}");
 	assert!(producer.bitrate().unwrap() <= Rate::from_mbps(1));
@@ -105,15 +102,15 @@ async fn follows_a_falling_and_recovering_grant() {
 	// The last grant change: the link recovers a second later.
 	tokio::time::advance(Duration::from_secs(1)).await;
 	estimate.set(Some(ceiling)).unwrap();
-	probe::refuse_once(ceiling.as_bps());
-	let _ = probe::take();
+	probe.refuse_once(ceiling.as_bps());
+	let _ = probe.take();
 
 	// A minute of frames is far past anything the ramp still needs.
 	for _ in 0..600 {
 		tokio::time::advance(Duration::from_millis(100)).await;
 		producer.write(frame(&mut micros)).await.unwrap();
 	}
-	let recovered = probe::bitrates();
+	let recovered = probe.bitrates();
 	assert_eq!(
 		recovered.last(),
 		Some(&ceiling.as_bps()),
@@ -121,7 +118,7 @@ async fn follows_a_falling_and_recovering_grant() {
 	);
 	assert_eq!(producer.bitrate(), Some(ceiling));
 	assert!(
-		events("set_bitrate") > recovered.len(),
+		events(&probe, "set_bitrate") > recovered.len(),
 		"the refused step was never retried: {recovered:?}"
 	);
 
@@ -131,16 +128,13 @@ async fn follows_a_falling_and_recovering_grant() {
 /// A rung the grant cannot fund stops encoding, drops what is written, and advertises itself
 /// disabled; resumed, it opens a fresh encoder and advertises itself again.
 #[tokio::test(start_paused = true)]
-#[expect(
-	clippy::await_holding_lock,
-	reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-)]
 async fn disables_and_reenables_its_rendition() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let unlimited = moq_net::bandwidth::Allocator::unlimited();
 	let low = probed(
+		&probe,
 		&broadcast,
 		&catalog,
 		"low",
@@ -149,33 +143,41 @@ async fn disables_and_reenables_its_rendition() {
 		None,
 	);
 	let ceiling = Rate::from_mbps(2);
-	let mut high = probed(&broadcast, &catalog, "high", ceiling, unlimited, Some(low.rung()));
+	let mut high = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"high",
+		ceiling,
+		unlimited,
+		Some(low.rung()),
+	);
 	let _viewer = watch(&broadcast, "high").await;
 	let mut micros = 0;
 
 	high.write(frame(&mut micros)).await.unwrap();
 	assert!(enabled(&catalog, "high"));
-	let _ = probe::take();
+	let _ = probe.take();
 
 	high.apply(rate::Target::Disabled).await.unwrap();
 	assert!(!enabled(&catalog, "high"));
 	assert_eq!(high.bitrate(), None);
-	let disabled = probe::take();
+	let disabled = probe.take();
 	assert!(disabled.iter().any(|(event, _)| *event == "flush"), "{disabled:?}");
 	assert!(disabled.iter().any(|(event, _)| *event == "drop"), "{disabled:?}");
 
 	high.write(frame(&mut micros)).await.unwrap();
-	assert_eq!(events("encode"), 0, "a disabled rung encodes nothing");
+	assert_eq!(events(&probe, "encode"), 0, "a disabled rung encodes nothing");
 
 	let resumed = Rate::from_mbps(1);
 	high.apply(rate::Target::Enabled(resumed)).await.unwrap();
 	assert!(enabled(&catalog, "high"));
 	assert_eq!(high.bitrate(), Some(resumed));
-	assert_eq!(probe::bitrates(), [resumed.as_bps()]);
-	assert_eq!(events("open"), 1);
+	assert_eq!(probe.bitrates(), [resumed.as_bps()]);
+	assert_eq!(events(&probe, "open"), 1);
 
 	high.write(frame(&mut micros)).await.unwrap();
-	assert_eq!(events("encode"), 1);
+	assert_eq!(events(&probe, "encode"), 1);
 
 	let _high = high.finish().await.unwrap();
 	let _low = low.finish().await.unwrap();
@@ -184,16 +186,13 @@ async fn disables_and_reenables_its_rendition() {
 /// A rung whose resumed encoder refuses the funded rate stays disabled rather than open at a
 /// ceiling the grant cannot fund, and from then on resumes only at its full ceiling.
 #[tokio::test(start_paused = true)]
-#[expect(
-	clippy::await_holding_lock,
-	reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-)]
 async fn a_refused_resume_waits_for_the_ceiling() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let unlimited = moq_net::bandwidth::Allocator::unlimited();
 	let low = probed(
+		&probe,
 		&broadcast,
 		&catalog,
 		"low",
@@ -202,30 +201,42 @@ async fn a_refused_resume_waits_for_the_ceiling() {
 		None,
 	);
 	let ceiling = Rate::from_mbps(2);
-	let mut high = probed(&broadcast, &catalog, "high", ceiling, unlimited, Some(low.rung()));
+	let mut high = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"high",
+		ceiling,
+		unlimited,
+		Some(low.rung()),
+	);
 	let _viewer = watch(&broadcast, "high").await;
 	let mut micros = 0;
 
 	high.write(frame(&mut micros)).await.unwrap();
 	high.apply(rate::Target::Disabled).await.unwrap();
-	let _ = probe::take();
+	let _ = probe.take();
 
 	let funded = Rate::from_mbps(1);
-	probe::refuse_once(funded.as_bps());
+	probe.refuse_once(funded.as_bps());
 	high.apply(rate::Target::Enabled(funded)).await.unwrap();
 	assert!(!enabled(&catalog, "high"), "a refused resume stays disabled");
 	assert_eq!(high.bitrate(), None);
 
 	// A grant that would now retune fine still funds less than the ceiling.
-	let _ = probe::take();
+	let _ = probe.take();
 	high.apply(rate::Target::Enabled(funded)).await.unwrap();
 	assert!(!enabled(&catalog, "high"));
-	assert_eq!(events("open"), 0, "a partial grant no longer reopens the encoder");
+	assert_eq!(
+		events(&probe, "open"),
+		0,
+		"a partial grant no longer reopens the encoder"
+	);
 
 	high.apply(rate::Target::Enabled(ceiling)).await.unwrap();
 	assert!(enabled(&catalog, "high"));
 	assert_eq!(high.bitrate(), Some(ceiling));
-	let resumed = probe::take();
+	let resumed = probe.take();
 	assert!(resumed.iter().all(|(event, _)| *event != "set_bitrate"), "{resumed:?}");
 
 	let _high = high.finish().await.unwrap();
@@ -236,12 +247,8 @@ async fn a_refused_resume_waits_for_the_ceiling() {
 /// again, dropping what is written and opening no encoder, so a viewer can switch back; the next
 /// frame written then opens its encoder.
 #[tokio::test(start_paused = true)]
-#[expect(
-	clippy::await_holding_lock,
-	reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-)]
 async fn an_unwatched_rung_re_enables_once_funded() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let estimate = moq_net::bandwidth::Producer::new();
 	estimate.set(Some(Rate::from_mbps(4))).unwrap();
 	let bandwidth = moq_net::bandwidth::Allocator::new(estimate.consume());
@@ -249,6 +256,7 @@ async fn an_unwatched_rung_re_enables_once_funded() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let low = probed(
+		&probe,
 		&broadcast,
 		&catalog,
 		"low",
@@ -257,7 +265,15 @@ async fn an_unwatched_rung_re_enables_once_funded() {
 		None,
 	);
 	let ceiling = Rate::from_mbps(2);
-	let mut high = probed(&broadcast, &catalog, "high", ceiling, bandwidth, Some(low.rung()));
+	let mut high = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"high",
+		ceiling,
+		bandwidth,
+		Some(low.rung()),
+	);
 	let viewer = watch(&broadcast, "high").await;
 	let mut micros = 0;
 	high.write(frame(&mut micros)).await.unwrap();
@@ -266,18 +282,22 @@ async fn an_unwatched_rung_re_enables_once_funded() {
 	high.apply(rate::Target::Disabled).await.unwrap();
 	high.defer_resume();
 	assert!(!enabled(&catalog, "high"));
-	let _ = probe::take();
+	let _ = probe.take();
 
 	// Nobody watches it now, and the link has recovered: following the grant re-enables it.
 	drop(viewer);
 	tokio::time::advance(Duration::from_secs(1)).await;
 	high.write(frame(&mut micros)).await.unwrap();
 	assert!(enabled(&catalog, "high"));
-	assert_eq!(events("open"), 0, "an encoder opened for a rendition nobody watches");
+	assert_eq!(
+		events(&probe, "open"),
+		0,
+		"an encoder opened for a rendition nobody watches"
+	);
 
 	let _viewer = watch(&broadcast, "high").await;
 	high.write(frame(&mut micros)).await.unwrap();
-	assert_eq!(events("open"), 1);
+	assert_eq!(events(&probe, "open"), 1);
 	assert!(high.bitrate().is_some());
 
 	let _high = high.finish().await.unwrap();
@@ -287,16 +307,13 @@ async fn an_unwatched_rung_re_enables_once_funded() {
 /// A rung whose lower rendition ended has nothing to fall back to, so an encoder reopened at a
 /// rate it refuses keeps the ceiling rather than disabling the last rendition.
 #[tokio::test(start_paused = true)]
-#[expect(
-	clippy::await_holding_lock,
-	reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-)]
 async fn a_rung_without_a_lower_rendition_keeps_encoding() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let unlimited = moq_net::bandwidth::Allocator::unlimited();
 	let low = probed(
+		&probe,
 		&broadcast,
 		&catalog,
 		"low",
@@ -305,7 +322,15 @@ async fn a_rung_without_a_lower_rendition_keeps_encoding() {
 		None,
 	);
 	let ceiling = Rate::from_mbps(2);
-	let mut high = probed(&broadcast, &catalog, "high", ceiling, unlimited, Some(low.rung()));
+	let mut high = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"high",
+		ceiling,
+		unlimited,
+		Some(low.rung()),
+	);
 	let _viewer = watch(&broadcast, "high").await;
 	let mut micros = 0;
 	high.write(frame(&mut micros)).await.unwrap();
@@ -314,7 +339,7 @@ async fn a_rung_without_a_lower_rendition_keeps_encoding() {
 	high.discontinuity().await.unwrap();
 
 	let _low = low.finish().await.unwrap();
-	probe::refuse_once(funded.as_bps());
+	probe.refuse_once(funded.as_bps());
 	high.write(frame(&mut micros)).await.unwrap();
 	assert!(enabled(&catalog, "high"));
 	assert_eq!(high.bitrate(), Some(ceiling));
@@ -326,12 +351,8 @@ async fn a_rung_without_a_lower_rendition_keeps_encoding() {
 /// again rather than send at its ceiling, and from then on resumes only once its slice covers
 /// the ceiling.
 #[tokio::test(start_paused = true)]
-#[expect(
-	clippy::await_holding_lock,
-	reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-)]
 async fn a_refused_lazy_resume_stays_under_the_grant() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let ceiling = Rate::from_mbps(2);
 	let funded = Rate::from_kbps(1_200);
 	let estimate = moq_net::bandwidth::Producer::new();
@@ -341,6 +362,7 @@ async fn a_refused_lazy_resume_stays_under_the_grant() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let low = probed(
+		&probe,
 		&broadcast,
 		&catalog,
 		"low",
@@ -348,7 +370,15 @@ async fn a_refused_lazy_resume_stays_under_the_grant() {
 		moq_net::bandwidth::Allocator::unlimited(),
 		None,
 	);
-	let mut high = probed(&broadcast, &catalog, "high", ceiling, bandwidth, Some(low.rung()));
+	let mut high = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"high",
+		ceiling,
+		bandwidth,
+		Some(low.rung()),
+	);
 	let viewer = watch(&broadcast, "high").await;
 	let mut micros = 0;
 	high.write(frame(&mut micros)).await.unwrap();
@@ -363,7 +393,7 @@ async fn a_refused_lazy_resume_stays_under_the_grant() {
 	assert!(enabled(&catalog, "high"));
 	assert_eq!(high.bitrate(), Some(funded));
 	let viewer = watch(&broadcast, "high").await;
-	probe::refuse_once(funded.as_bps());
+	probe.refuse_once(funded.as_bps());
 	high.write(frame(&mut micros)).await.unwrap();
 	assert!(
 		!enabled(&catalog, "high"),
@@ -392,12 +422,8 @@ async fn a_refused_lazy_resume_stays_under_the_grant() {
 /// part of the ceiling, and at once when the slice covers it, including after `set_bitrate`
 /// lowers the ceiling to what the slice already funds.
 #[tokio::test(start_paused = true)]
-#[expect(
-	clippy::await_holding_lock,
-	reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-)]
 async fn a_deferred_resume_follows_the_grant_to_the_ceiling() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let estimate = moq_net::bandwidth::Producer::new();
 	estimate.set(Some(Rate::from_kbps(1_500))).unwrap();
 	let bandwidth = moq_net::bandwidth::Allocator::new(estimate.consume());
@@ -405,6 +431,7 @@ async fn a_deferred_resume_follows_the_grant_to_the_ceiling() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let low = probed(
+		&probe,
 		&broadcast,
 		&catalog,
 		"low",
@@ -413,7 +440,15 @@ async fn a_deferred_resume_follows_the_grant_to_the_ceiling() {
 		None,
 	);
 	let ceiling = Rate::from_mbps(2);
-	let mut high = probed(&broadcast, &catalog, "high", ceiling, bandwidth, Some(low.rung()));
+	let mut high = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"high",
+		ceiling,
+		bandwidth,
+		Some(low.rung()),
+	);
 	let _viewer = broadcast
 		.consume()
 		.track("high")
@@ -426,10 +461,10 @@ async fn a_deferred_resume_follows_the_grant_to_the_ceiling() {
 	high.write(frame(&mut micros)).await.unwrap();
 	high.apply(rate::Target::Disabled).await.unwrap();
 	let funded = Rate::from_mbps(1);
-	probe::refuse_once(funded.as_bps());
+	probe.refuse_once(funded.as_bps());
 	high.apply(rate::Target::Enabled(funded)).await.unwrap();
 	assert_eq!(high.bitrate(), None);
-	let _ = probe::take();
+	let _ = probe.take();
 
 	// The slice funds part of the ceiling: the grant offers resumes, and none opens.
 	for _ in 0..30 {
@@ -437,7 +472,7 @@ async fn a_deferred_resume_follows_the_grant_to_the_ceiling() {
 		high.write(frame(&mut micros)).await.unwrap();
 	}
 	assert!(!enabled(&catalog, "high"));
-	assert_eq!(events("open"), 0);
+	assert_eq!(events(&probe, "open"), 0);
 
 	// A ceiling the slice covers resumes it on the next frame, at that ceiling.
 	let lowered = Rate::from_mbps(1);
@@ -445,7 +480,7 @@ async fn a_deferred_resume_follows_the_grant_to_the_ceiling() {
 	high.write(frame(&mut micros)).await.unwrap();
 	assert!(enabled(&catalog, "high"));
 	assert_eq!(high.bitrate(), Some(lowered));
-	let resumed = probe::take();
+	let resumed = probe.take();
 	assert!(resumed.iter().any(|(event, _)| *event == "open"), "{resumed:?}");
 	assert!(resumed.iter().all(|(event, _)| *event != "set_bitrate"), "{resumed:?}");
 
@@ -456,12 +491,8 @@ async fn a_deferred_resume_follows_the_grant_to_the_ceiling() {
 /// A resume at the ceiling whose encoder fails to open is tried again a grant's retry step
 /// later, not on every frame.
 #[tokio::test(start_paused = true)]
-#[expect(
-	clippy::await_holding_lock,
-	reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-)]
 async fn a_failed_resume_waits_a_retry_step() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let estimate = moq_net::bandwidth::Producer::new();
 	estimate.set(Some(Rate::from_mbps(10))).unwrap();
 	let bandwidth = moq_net::bandwidth::Allocator::new(estimate.consume());
@@ -469,6 +500,7 @@ async fn a_failed_resume_waits_a_retry_step() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let low = probed(
+		&probe,
 		&broadcast,
 		&catalog,
 		"low",
@@ -477,7 +509,15 @@ async fn a_failed_resume_waits_a_retry_step() {
 		None,
 	);
 	let ceiling = Rate::from_mbps(2);
-	let mut high = probed(&broadcast, &catalog, "high", ceiling, bandwidth, Some(low.rung()));
+	let mut high = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"high",
+		ceiling,
+		bandwidth,
+		Some(low.rung()),
+	);
 	let _viewer = broadcast
 		.consume()
 		.track("high")
@@ -490,23 +530,23 @@ async fn a_failed_resume_waits_a_retry_step() {
 	// Disabled, and resuming only at its ceiling, which the slice covers.
 	high.write(frame(&mut micros)).await.unwrap();
 	high.apply(rate::Target::Disabled).await.unwrap();
-	probe::refuse_once(Rate::from_mbps(1).as_bps());
+	probe.refuse_once(Rate::from_mbps(1).as_bps());
 	high.apply(rate::Target::Enabled(Rate::from_mbps(1))).await.unwrap();
-	let _ = probe::take();
+	let _ = probe.take();
 
 	// An encoder that keeps failing to open, written to well inside one retry step: the
 	// ceiling resume and the grant's own resume each try once, not once per frame.
-	probe::fail_opens(u32::MAX);
+	probe.fail_opens(u32::MAX);
 	for _ in 0..8 {
 		high.write(frame(&mut micros)).await.unwrap();
 		tokio::time::advance(moq_mux::rate::RETRY / 10).await;
 	}
-	let opens = events("open");
+	let opens = events(&probe, "open");
 	assert!((1..=2).contains(&opens), "{opens} opens in one retry step");
 	assert!(!enabled(&catalog, "high"));
 
 	// Once the encoder opens again, the next retry resumes the rung at its ceiling.
-	probe::fail_opens(0);
+	probe.fail_opens(0);
 	tokio::time::advance(moq_mux::rate::RETRY).await;
 	high.write(frame(&mut micros)).await.unwrap();
 	assert!(enabled(&catalog, "high"));
@@ -520,12 +560,21 @@ async fn a_failed_resume_waits_a_retry_step() {
 /// track exists.
 #[tokio::test(start_paused = true)]
 async fn a_rung_at_or_below_its_lower_rendition_is_refused() {
+	let probe = probe::Scope::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let unlimited = moq_net::bandwidth::Allocator::unlimited();
-	let lower = probed(&broadcast, &catalog, "lower", Rate::from_mbps(2), unlimited, None);
+	let lower = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"lower",
+		Rate::from_mbps(2),
+		unlimited,
+		None,
+	);
 
-	let mut options = Options::new(config(encoder::Backend::Named(probe::NAME.into()), Rate::from_mbps(2)));
+	let mut options = Options::new(config(probe.backend(probe::NAME), Rate::from_mbps(2)));
 	options.lower = Some(lower.rung());
 	assert!(Producer::new(&broadcast, catalog.clone(), options).await.is_err());
 	assert_eq!(catalog.snapshot().video.renditions.len(), 1);
@@ -536,10 +585,19 @@ async fn a_rung_at_or_below_its_lower_rendition_is_refused() {
 #[tokio::test(start_paused = true)]
 #[cfg(feature = "openh264")]
 async fn a_rung_takes_the_priority_below_its_lower_rendition() {
+	let probe = probe::Scope::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let unlimited = moq_net::bandwidth::Allocator::unlimited();
-	let lower = probed(&broadcast, &catalog, "lower", Rate::from_kbps(500), unlimited, None);
+	let lower = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"lower",
+		Rate::from_kbps(500),
+		unlimited,
+		None,
+	);
 
 	let mut options = Options::new(config(encoder::Backend::Software, Rate::from_mbps(1)));
 	options.lower = Some(lower.rung());
@@ -617,10 +675,12 @@ async fn a_requested_producer_refuses_a_renewal_it_would_change() {
 /// unfinished, so a subscriber already waiting on it isn't left waiting.
 #[tokio::test(start_paused = true)]
 async fn a_refused_rendition_drops_its_track() {
+	let probe = probe::Scope::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let unlimited = moq_net::bandwidth::Allocator::unlimited();
 	let _claim = probed(
+		&probe,
 		&broadcast,
 		&catalog,
 		"video",
@@ -634,7 +694,7 @@ async fn a_refused_rendition_drops_its_track() {
 		.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
 		.unwrap();
 	let mut reader = other.consume().track("video").unwrap().subscribe(None).await.unwrap();
-	let config = config(encoder::Backend::Named(probe::NAME.into()), Rate::from_mbps(1));
+	let config = config(probe.backend(probe::NAME), Rate::from_mbps(1));
 	assert!(Producer::with_track(track, &catalog, config, rendition(), unlimited, None).is_err());
 	assert!(matches!(reader.recv_group().await, Err(moq_net::Error::Dropped)));
 }
@@ -643,12 +703,13 @@ async fn a_refused_rendition_drops_its_track() {
 /// rejects the request, ending the subscriber waiting on it.
 #[tokio::test(start_paused = true)]
 async fn a_requested_producer_refuses_another_name() {
+	let probe = probe::Scope::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let mut requests = broadcast.requests();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let pending = broadcast.consume().track("video").unwrap().subscribe(None);
 	let request = requests.requested_track().await.unwrap();
-	let mut options = Options::new(config(encoder::Backend::Named(probe::NAME.into()), Rate::from_mbps(1)));
+	let mut options = Options::new(config(probe.backend(probe::NAME), Rate::from_mbps(1)));
 	options.track = Some("other".into());
 	assert!(Producer::requested(request, catalog, options).await.is_err());
 	assert!(matches!(
@@ -793,15 +854,11 @@ async fn a_failed_disable_leaves_the_catalog_and_encoder_agreeing() {
 /// the subscriber before the caller sees the error and drops the producer.
 #[cfg(feature = "openh264")]
 #[tokio::test(start_paused = true)]
-#[expect(
-	clippy::await_holding_lock,
-	reason = "serialize the process-wide probe on this single-threaded runtime"
-)]
 async fn a_failed_input_wait_publishes_the_previous_frame() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let backend = encoder::Backend::Named(probe::PIPELINED.into());
+	let backend = probe.backend(probe::PIPELINED);
 	let mut options = Options::new(config(backend, Rate::from_mbps(1)));
 	options.track = Some("video".into());
 	let mut producer = Producer::new(&broadcast, catalog, options).await.unwrap();
@@ -811,7 +868,7 @@ async fn a_failed_input_wait_publishes_the_previous_frame() {
 	producer.write(frame(&mut micros)).await.unwrap();
 	let waiter = kio::Waiter::noop();
 	assert!(consumer.poll_recv_group(&waiter).is_pending());
-	probe::fail_input();
+	probe.fail_input();
 	assert!(producer.write(frame(&mut micros)).await.is_err());
 	let std::task::Poll::Ready(Ok(Some(mut group))) = consumer.poll_recv_group(&waiter) else {
 		panic!("the drained group should already be published");
@@ -825,16 +882,20 @@ async fn a_failed_input_wait_publishes_the_previous_frame() {
 /// A lost tail must reach the subscriber as a dropped track: finishing the track anyway would
 /// report a truncated stream as a complete one, and only the publisher would ever know.
 #[tokio::test(start_paused = true)]
-#[expect(
-	clippy::await_holding_lock,
-	reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-)]
 async fn a_lost_tail_drops_the_track() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let unlimited = moq_net::bandwidth::Allocator::unlimited();
-	let mut producer = probed(&broadcast, &catalog, "video", Rate::from_mbps(1), unlimited, None);
+	let mut producer = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"video",
+		Rate::from_mbps(1),
+		unlimited,
+		None,
+	);
 	let mut track = broadcast
 		.consume()
 		.track("video")
@@ -846,7 +907,7 @@ async fn a_lost_tail_drops_the_track() {
 
 	// The probe holds this frame back, so only the flush can publish it.
 	producer.write(frame(&mut micros)).await.unwrap();
-	probe::lose_tail();
+	probe.lose_tail();
 	assert!(producer.finish().await.is_err());
 
 	let Err(err) = track.recv_group().await else {
@@ -858,12 +919,8 @@ async fn a_lost_tail_drops_the_track() {
 /// `set_bitrate` lowers the ceiling while the grant is climbing back toward the old one:
 /// nothing retunes past the new ceiling, and the encoder recovers to it.
 #[tokio::test(start_paused = true)]
-#[expect(
-	clippy::await_holding_lock,
-	reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-)]
 async fn a_lowered_ceiling_caps_a_recovering_grant() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let old = Rate::from_mbps(4);
 	let lowered = Rate::from_mbps(2);
 	let estimate = moq_net::bandwidth::Producer::new();
@@ -872,7 +929,7 @@ async fn a_lowered_ceiling_caps_a_recovering_grant() {
 
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let mut producer = probed(&broadcast, &catalog, "video", old, bandwidth, None);
+	let mut producer = probed(&probe, &broadcast, &catalog, "video", old, bandwidth, None);
 	let _viewer = broadcast
 		.consume()
 		.track("video")
@@ -893,12 +950,12 @@ async fn a_lowered_ceiling_caps_a_recovering_grant() {
 	}
 
 	producer.set_bitrate(lowered).await.unwrap();
-	let _ = probe::bitrates();
+	let _ = probe.bitrates();
 	for _ in 0..600 {
 		tokio::time::advance(Duration::from_millis(100)).await;
 		producer.write(frame(&mut micros)).await.unwrap();
 	}
-	let applied = probe::bitrates();
+	let applied = probe.bitrates();
 	assert!(applied.iter().all(|&bps| bps <= lowered.as_bps()), "{applied:?}");
 	assert_eq!(producer.bitrate(), Some(lowered));
 	assert_eq!(producer.reservation().rate(), Some(lowered));
@@ -907,12 +964,8 @@ async fn a_lowered_ceiling_caps_a_recovering_grant() {
 /// A manual retune to the unchanged ceiling hands the encoder back to the grant rather than
 /// leaving it at the ceiling the grant cannot fund.
 #[tokio::test(start_paused = true)]
-#[expect(
-	clippy::await_holding_lock,
-	reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
-)]
 async fn a_manual_retune_returns_to_the_grant() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let ceiling = Rate::from_mbps(4);
 	let estimate = moq_net::bandwidth::Producer::new();
 	estimate.set(Some(Rate::from_mbps(1))).unwrap();
@@ -920,7 +973,7 @@ async fn a_manual_retune_returns_to_the_grant() {
 
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let mut producer = probed(&broadcast, &catalog, "video", ceiling, bandwidth, None);
+	let mut producer = probed(&probe, &broadcast, &catalog, "video", ceiling, bandwidth, None);
 	let _viewer = broadcast
 		.consume()
 		.track("video")
@@ -947,12 +1000,12 @@ async fn a_manual_retune_returns_to_the_grant() {
 }
 
 #[tokio::test(start_paused = true)]
-#[expect(clippy::await_holding_lock, reason = "serialize the process-wide probe log")]
 async fn unwatched_writes_never_open_an_encoder() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let mut producer = probed(
+		&probe,
 		&broadcast,
 		&catalog,
 		"video",
@@ -962,7 +1015,7 @@ async fn unwatched_writes_never_open_an_encoder() {
 	);
 	let mut micros = 0;
 	producer.write(frame(&mut micros)).await.unwrap();
-	assert!(probe::take().is_empty());
+	assert!(probe.take().is_empty());
 	assert!(enabled(&catalog, "video"));
 }
 
@@ -1006,13 +1059,13 @@ async fn unwatched_encoder_reopens_on_a_funded_keyframe() {
 
 /// A rung nobody watches takes writes without opening an encoder.
 #[tokio::test(start_paused = true)]
-#[expect(clippy::await_holding_lock, reason = "serialize the process-wide probe log")]
 async fn unwatched_rung_writes_never_open_an_encoder() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let unlimited = moq_net::bandwidth::Allocator::unlimited();
 	let low = probed(
+		&probe,
 		&broadcast,
 		&catalog,
 		"low",
@@ -1021,6 +1074,7 @@ async fn unwatched_rung_writes_never_open_an_encoder() {
 		None,
 	);
 	let mut high = probed(
+		&probe,
 		&broadcast,
 		&catalog,
 		"high",
@@ -1030,16 +1084,15 @@ async fn unwatched_rung_writes_never_open_an_encoder() {
 	);
 	let mut micros = 0;
 	high.write(frame(&mut micros)).await.unwrap();
-	assert!(probe::take().is_empty());
+	assert!(probe.take().is_empty());
 	assert!(enabled(&catalog, "high"));
 }
 
 /// A retained rung encodes with nobody watching while its grant funds it, stops once a probed
 /// grant falls below its band, and reopens at a funded rate once the grant recovers.
 #[tokio::test(start_paused = true)]
-#[expect(clippy::await_holding_lock, reason = "serialize the process-wide probe log")]
 async fn an_unwatched_retained_rung_encodes_only_while_funded() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let ceiling = Rate::from_mbps(2);
 	let estimate = moq_net::bandwidth::Producer::new();
 	estimate.set(Some(Rate::from_mbps(4))).unwrap();
@@ -1049,6 +1102,7 @@ async fn an_unwatched_retained_rung_encodes_only_while_funded() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let low = probed(
+		&probe,
 		&broadcast,
 		&catalog,
 		"low",
@@ -1056,14 +1110,22 @@ async fn an_unwatched_retained_rung_encodes_only_while_funded() {
 		moq_net::bandwidth::Allocator::unlimited(),
 		None,
 	);
-	let mut high = probed(&broadcast, &catalog, "high", ceiling, bandwidth, Some(low.rung()));
+	let mut high = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"high",
+		ceiling,
+		bandwidth,
+		Some(low.rung()),
+	);
 	high.retain = true;
 	let mut micros = 0;
 
 	for _ in 0..3 {
 		high.write(frame(&mut micros)).await.unwrap();
 	}
-	let funded: Vec<_> = probe::take().into_iter().map(|(event, _)| event).collect();
+	let funded: Vec<_> = probe.take().into_iter().map(|(event, _)| event).collect();
 	assert_eq!(funded.iter().filter(|event| **event == "open").count(), 1, "{funded:?}");
 	assert_eq!(
 		funded.iter().filter(|event| **event == "encode").count(),
@@ -1078,7 +1140,7 @@ async fn an_unwatched_retained_rung_encodes_only_while_funded() {
 	high.write(frame(&mut micros)).await.unwrap();
 	assert_eq!(high.bitrate(), Some(partial));
 	assert!(enabled(&catalog, "high"));
-	let _ = probe::take();
+	let _ = probe.take();
 
 	estimate.set(Some(Rate::from_kbps(600))).unwrap();
 	for _ in 0..3 {
@@ -1086,7 +1148,7 @@ async fn an_unwatched_retained_rung_encodes_only_while_funded() {
 	}
 	assert!(!enabled(&catalog, "high"));
 	assert_eq!(high.bitrate(), None);
-	let unfunded: Vec<_> = probe::take().into_iter().map(|(event, _)| event).collect();
+	let unfunded: Vec<_> = probe.take().into_iter().map(|(event, _)| event).collect();
 	assert_eq!(unfunded, ["flush", "drop"]);
 
 	estimate.set(Some(partial)).unwrap();
@@ -1096,7 +1158,7 @@ async fn an_unwatched_retained_rung_encodes_only_while_funded() {
 	}
 	assert!(enabled(&catalog, "high"));
 	assert!(high.bitrate().unwrap() <= partial);
-	let resumed: Vec<_> = probe::take().into_iter().map(|(event, _)| event).collect();
+	let resumed: Vec<_> = probe.take().into_iter().map(|(event, _)| event).collect();
 	assert_eq!(
 		resumed.iter().filter(|event| **event == "open").count(),
 		1,
@@ -1110,6 +1172,7 @@ async fn an_unwatched_retained_rung_encodes_only_while_funded() {
 #[cfg(feature = "openh264")]
 #[tokio::test(start_paused = true)]
 async fn a_retained_rung_breaks_only_when_disabled() {
+	let probe = probe::Scope::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let estimate = moq_net::bandwidth::Producer::new();
@@ -1117,7 +1180,15 @@ async fn a_retained_rung_breaks_only_when_disabled() {
 	let bandwidth = moq_net::bandwidth::Allocator::new(estimate.consume());
 	let _probing = moq_net::fuzz::ProbeTarget::new(&bandwidth);
 	let unlimited = moq_net::bandwidth::Allocator::unlimited();
-	let low = probed(&broadcast, &catalog, "low", Rate::from_kbps(500), unlimited, None);
+	let low = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"low",
+		Rate::from_kbps(500),
+		unlimited,
+		None,
+	);
 	let mut options = Options::new(config(encoder::Backend::Software, Rate::from_mbps(2)));
 	options.track = Some("video".into());
 	options.lower = Some(low.rung());
@@ -1152,9 +1223,8 @@ async fn a_retained_rung_breaks_only_when_disabled() {
 /// A rung whose last viewer left drains and closes its encoder, then follows the grant down to
 /// disabled and back up without opening one, and reopens for the next viewer at a funded rate.
 #[tokio::test(start_paused = true)]
-#[expect(clippy::await_holding_lock, reason = "serialize the process-wide probe log")]
 async fn an_unwatched_rung_follows_the_grant_without_an_encoder() {
-	let _probe = probe::exclusive();
+	let probe = probe::Scope::new();
 	let ceiling = Rate::from_mbps(2);
 	let estimate = moq_net::bandwidth::Producer::new();
 	estimate.set(Some(Rate::from_mbps(4))).unwrap();
@@ -1162,6 +1232,7 @@ async fn an_unwatched_rung_follows_the_grant_without_an_encoder() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let low = probed(
+		&probe,
 		&broadcast,
 		&catalog,
 		"low",
@@ -1169,15 +1240,23 @@ async fn an_unwatched_rung_follows_the_grant_without_an_encoder() {
 		moq_net::bandwidth::Allocator::unlimited(),
 		None,
 	);
-	let mut high = probed(&broadcast, &catalog, "high", ceiling, bandwidth, Some(low.rung()));
+	let mut high = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"high",
+		ceiling,
+		bandwidth,
+		Some(low.rung()),
+	);
 	let mut micros = 0;
 	let viewer = watch(&broadcast, "high").await;
 	high.write(frame(&mut micros)).await.unwrap();
-	assert_eq!(events("open"), 1);
+	assert_eq!(events(&probe, "open"), 1);
 
 	drop(viewer);
 	high.write(frame(&mut micros)).await.unwrap();
-	let left: Vec<_> = probe::take().into_iter().map(|(event, _)| event).collect();
+	let left: Vec<_> = probe.take().into_iter().map(|(event, _)| event).collect();
 	assert_eq!(left, ["flush", "drop"]);
 	assert!(enabled(&catalog, "high"));
 
@@ -1192,17 +1271,17 @@ async fn an_unwatched_rung_follows_the_grant_without_an_encoder() {
 		high.write(frame(&mut micros)).await.unwrap();
 	}
 	assert!(enabled(&catalog, "high"));
-	assert!(probe::take().is_empty(), "an encoder ran for a rung nobody watches");
+	assert!(probe.take().is_empty(), "an encoder ran for a rung nobody watches");
 
 	let _viewer = watch(&broadcast, "high").await;
-	let _ = probe::bitrates();
+	let _ = probe.bitrates();
 	high.write(frame(&mut micros)).await.unwrap();
-	let events: Vec<_> = probe::take().into_iter().map(|(event, _)| event).collect();
+	let events: Vec<_> = probe.take().into_iter().map(|(event, _)| event).collect();
 	assert_eq!(events.first(), Some(&"open"), "{events:?}");
 	assert_eq!(events.last(), Some(&"encode"), "{events:?}");
 	assert!(high.bitrate().unwrap() <= funded);
 	assert_eq!(
-		probe::bitrates().last(),
+		probe.bitrates().last(),
 		high.bitrate().map(|rate| rate.as_bps()).as_ref()
 	);
 }
@@ -1212,10 +1291,19 @@ async fn an_unwatched_rung_follows_the_grant_without_an_encoder() {
 #[cfg(feature = "openh264")]
 #[tokio::test(start_paused = true)]
 async fn an_unwatched_rung_marks_the_break_once() {
+	let probe = probe::Scope::new();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let unlimited = moq_net::bandwidth::Allocator::unlimited();
-	let low = probed(&broadcast, &catalog, "low", Rate::from_kbps(500), unlimited, None);
+	let low = probed(
+		&probe,
+		&broadcast,
+		&catalog,
+		"low",
+		Rate::from_kbps(500),
+		unlimited,
+		None,
+	);
 	let mut options = Options::new(config(encoder::Backend::Software, Rate::from_mbps(1)));
 	options.track = Some("video".into());
 	options.lower = Some(low.rung());
