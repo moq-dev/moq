@@ -87,6 +87,7 @@ import {
 } from "./src/contract";
 import { type GapReport, gaps, type Silence } from "./src/gaps";
 import * as Pattern from "./src/pattern";
+import { qualityStepError } from "./src/quality";
 import { resumeSkew } from "./src/resume";
 
 /** Cases beyond the mandatory capability probe, publisher readiness, and cold start. */
@@ -817,25 +818,21 @@ function assertMedia(samples: Sample[], label: string): void {
 		() =>
 			`${label}: ${aligned.length}/${skews.length} samples within ${MAX_SKEW_STEPS * Pattern.STEP_MS}ms, median skew ${median.toFixed(0)}ms`,
 	);
-	const qualitySkews = samples
+	const qualityErrors = samples
 		.filter(
 			(sample) =>
 				sample.quality.avSkewMs !== undefined && sample.frameId !== undefined && sample.toneStep !== undefined,
 		)
-		.map((sample) => ({
-			quality: sample.quality.avSkewMs as number,
-			output:
-				Pattern.stepSkew(sample.toneStep as number, Pattern.expectedStep(sample.frameId as number)) *
-				Pattern.STEP_MS,
-		}));
-	check(qualitySkews.length >= 2, "quality A/V skew", () => `${label}: too few quality A/V skew samples`);
-	const qualityAligned = qualitySkews.filter(
-		({ quality, output }) => Math.abs(quality + output) <= MAX_SKEW_STEPS * Pattern.STEP_MS,
-	);
+		.map((sample) =>
+			qualityStepError(sample.frameId as number, sample.toneStep as number, sample.quality.avSkewMs as number),
+		);
+	check(qualityErrors.length >= 2, "quality A/V skew", () => `${label}: too few quality A/V skew samples`);
+	const qualityAligned = qualityErrors.filter((error) => Math.abs(error) <= MAX_SKEW_STEPS);
 	check(
-		qualityAligned.length >= qualitySkews.length * AGREEMENT,
+		qualityAligned.length >= qualityErrors.length * AGREEMENT,
 		"quality A/V skew",
-		() => `${label}: ${qualityAligned.length}/${qualitySkews.length} canonical A/V skew samples agreed with output`,
+		() =>
+			`${label}: ${qualityAligned.length}/${qualityErrors.length} canonical A/V skew samples agreed with output`,
 	);
 
 	const margin = percentile(
