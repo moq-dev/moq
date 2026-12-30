@@ -4,7 +4,7 @@
 
 Expose an additive way for JSON data-track producers in `rs/moq-ffi` (`rs/moq-ffi/src/json.rs`), `rs/libmoq` (`rs/libmoq/src/publish.rs`), and all active language wrappers (`py/`, `cpp/`, `c/`) to pass an optional `end` timestamp to `moq_mux::json::{Snapshot,Stream}::finish(end)` (landed by catalog-finished-tracks.md) so finished data tracks stay listed in the catalog with their `start` and `end` instead of vanishing immediately.
 
-Non-goals: breaking existing `finish()` signatures in `0.23.x` (`version.json` `phase = "additive"`, `just api-diff --deny` passes), or changing parked finished-producer retention lifetime (tracked separately in [ffi-finished-track-retention.md](/quest/0.23.x/ffi-finished-track-retention.md)).
+Non-goals: breaking existing `finish()` signatures in `0.23.x` (`version.json` `phase = "additive"`, `just api-diff --deny` passes), or changing parked finished-producer retention lifetime (tracked separately in [ffi-finished-track-retention.md](/quest/0.23/ffi-finished-track-retention.md)).
 
 ## Plan
 
@@ -29,4 +29,4 @@ Public API: additive across `moq-ffi`, `libmoq`, `py/`, `cpp/`, and `c/`. Wire: 
 
 ## Related
 
-- [Let finished tracks follow the catalog history cutoff in moq-ffi and libmoq](/quest/0.23.x/ffi-finished-track-retention.md) - companion binding retention-cutoff quest
+- [Let finished tracks follow the catalog history cutoff in moq-ffi and libmoq](/quest/0.23/ffi-finished-track-retention.md) - companion binding retention-cutoff quest

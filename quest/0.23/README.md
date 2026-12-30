@@ -41,6 +41,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `capture-list`,
   `ffi-catalog-standard-sections`,
   `ffi-refused-error`,
+  `ffi-finished-track-retention`,
   [video encoder settings in the bindings](https://github.com/moq-dev/moq/pull/14813),
   `ffi-video-estimate-and-c-implementation-tokens`, `route-health-standby-bindings`.
 
