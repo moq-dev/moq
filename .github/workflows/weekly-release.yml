@@ -80,7 +80,9 @@ jobs:
           echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
       - name: Check every package
         # exec, so a cancel reaches the dispatcher (see queue-build.yml).
-        run: exec nix develop --command just gate
+        # Not the formal proofs, which outgrow a hosted runner beside the builds: Nightly and Weekly
+        # run each on its own.
+        run: exec nix develop --command just gate -proofs
 
   # Keeps an issue open while Gate fails, since Alert reports only the whole run.
   gate-issue:

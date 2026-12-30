@@ -29,7 +29,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Run diff-scoped Verus, Kani, and Agda formal proofs in just ci](/quest/0.22.0/ci-diff-scoped-formal-proofs.md) - sibling formal-proof merge gates
 - [#14973](https://github.com/moq-dev/moq/pull/14973) - `#14926` Rattle Miri regression that motivated gating Miri in `just ci`
 
 ## Hosts

@@ -34,6 +34,13 @@ DOMAINS = {
     "sh/dispatch.d/nix.sh": {"nix": ["nix"]},
     "sh/dispatch.d/lint.sh": {"toml": ["toml"], "justfile": ["justfile"], "shell": ["shell"]},
 }
+# sh/dispatch.d/proofs.sh builds its patterns, one module and task per proof, from each crate's closure.
+PROOFS = [
+    tuple(proof) for proof in re.findall(r"^proof (\w+) ([\w-]+)", (ROOT / "sh/dispatch.d/proofs.sh").read_text(), re.M)
+]
+DOMAINS["sh/dispatch.d/proofs.sh"] = {"agda": ["agda"]} | {
+    name: [name] for name in (f"{kind}_{crate.replace('-', '_')}" for kind, crate in PROOFS)
+}
 MODULES = {module: tasks for modules in DOMAINS.values() for module, tasks in modules.items()}
 
 
@@ -51,6 +58,14 @@ def scopes():
     found = {}
     for path, modules in DOMAINS.items():
         text = (ROOT / path).read_text()
+        if path == "sh/dispatch.d/proofs.sh":
+            script = 'module() { printf "%s\\t%s\\n" "$1" "$2"; }; source "$1"'
+            listed = subprocess.run(["bash", "-euc", script, "_", path], cwd=ROOT, check=True, capture_output=True)
+            for line in listed.stdout.decode().splitlines():
+                name, scope = line.split("\t")
+                found[name] = [scope]
+            assert found.keys() >= modules.keys(), path
+            continue
         for name in modules:
             if name == "rattle":
                 match = re.search(r"^rattle_scope='([^']*)'", text, re.M)
@@ -108,8 +123,12 @@ class QuestTasksTest(unittest.TestCase):
             path
             for path in self.files
             if any(re.search(s, path) for s in scope)
-            # flake.nix and flake.lock reach every task through the dev shell's derivation.
-            and path not in ("flake.nix", "flake.lock")
+            # flake.nix and flake.lock reach every task through the dev shell's derivation, but a proof
+            # runs in a flake output of its own, which that derivation does not cover.
+            and (
+                path not in ("flake.nix", "flake.lock")
+                or not DOMAINS["sh/dispatch.d/proofs.sh"].keys().isdisjoint(tasks)
+            )
             and not any(skip(task, path) or self.covers(task, path) for task in tasks)
         ]
 
@@ -198,6 +217,88 @@ class QuestTasksTest(unittest.TestCase):
                     manifest = Path(packages[name]["manifest_path"]).resolve().relative_to(ROOT)
                     crate = manifest.parent.as_posix() + "/Cargo.toml"
                     self.assertTrue(self.covers(task, crate), f"{task} omits {crate}")
+
+    def test_proofs_follow_their_cargo_closure(self):
+        def metadata(manifest):
+            command = [
+                "cargo",
+                "metadata",
+                "--locked",
+                "--no-deps",
+                "--format-version",
+                "1",
+                "--manifest-path",
+                manifest,
+            ]
+            result = subprocess.run(command, cwd=ROOT, check=True, capture_output=True, text=True)
+            return json.loads(result.stdout)["packages"]
+
+        workspace = {str(Path(package["manifest_path"]).parent): package for package in metadata("Cargo.toml")}
+        selected = scopes()
+        for kind, crate in PROOFS:
+            name = f"{kind}_{crate.replace('-', '_')}"
+            root = workspace[str(ROOT / "rs" / crate)]
+            if kind == "verus":
+                # The verify package builds the crate's sources against dependencies of its own.
+                (manifest,) = (
+                    path for path in self.files if re.fullmatch(rf"rs/{crate}/verify[^/]*/Cargo\.toml", path)
+                )
+                (root,) = metadata(manifest)
+            closure = {str(ROOT / "rs" / crate)}
+            pending = [root]
+            while pending:
+                for dependency in pending.pop()["dependencies"]:
+                    path = dependency.get("path")
+                    if path and dependency["kind"] != "dev" and path not in closure:
+                        closure.add(path)
+                        pending.append(workspace[path])
+            directories = {Path(path).relative_to(ROOT).as_posix() for path in closure}
+            with self.subTest(proof=name):
+                # Exact both ways: a missing crate lets a break land, an extra one proves for nothing.
+                chosen = {
+                    path.removesuffix("/Cargo.toml")
+                    for path in self.files
+                    if re.fullmatch(r"rs/.*/Cargo\.toml", path)
+                    and "/verify" not in path
+                    and any(re.search(scope, path) for scope in selected[name])
+                }
+                self.assertEqual(chosen, directories)
+                shared = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", "rs/manual.just"]
+                shared += ["flake.nix", "flake.lock", f"nix/{kind}.nix"]
+                sources = [f"{directory}/{file}" for directory in directories for file in ("src/lib.rs", "build.rs")]
+                for path in shared + sources:
+                    self.assertTrue(any(re.search(scope, path) for scope in selected[name]), path)
+                    self.assertTrue(self.covers(name, path), path)
+
+    def test_every_proof_recipe_has_a_module(self):
+        manual = (ROOT / "rs/manual.just").read_text()
+        for kind, recipe in (("kani", "kani"), ("verus", "verify")):
+            with self.subTest(kind=kind):
+                crates = re.search(rf'^{recipe} crate="":\n(?:    .*\n)*?    crates=\((.*)\)', manual, re.M)
+                self.assertIsNotNone(crates)
+                self.assertCountEqual(crates.group(1).split(), [crate for each, crate in PROOFS if each == kind])
+                for crate in crates.group(1).split():
+                    task = self.tests[f"{kind}_{crate.replace('-', '_')}"]
+                    self.assertEqual(
+                        task["run"], f"bash sh/local.sh nix develop .#{kind} --command just rs {recipe} {crate}"
+                    )
+        matrix = re.search(r"^ +crate: \[(.*)\]", (ROOT / ".github/workflows/suite-kani.yml").read_text(), re.M)
+        self.assertCountEqual(matrix.group(1).split(", "), [crate for kind, crate in PROOFS if kind == "kani"])
+        # A crate with a harness or a verify package of its own is registered.
+        verified = {
+            path.split("/")[1] for path in self.files if re.fullmatch(r"rs/[^/]+/verify[^/]*/Cargo\.toml", path)
+        }
+        self.assertEqual(verified, {crate for kind, crate in PROOFS if kind == "verus"})
+        harnesses = subprocess.run(
+            ["git", "grep", "-lF", "#[kani::proof]", "--", "rs/*.rs"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        self.assertEqual(
+            {path.split("/")[1] for path in harnesses}, {crate for kind, crate in PROOFS if kind == "kani"}
+        )
 
 
 if __name__ == "__main__":

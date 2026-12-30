@@ -26,4 +26,6 @@ jobs:
       - name: Prove
         env:
           CRATE: ${{ matrix.crate }}
+          # One harness at a time: some take most of a hosted runner's memory alone.
+          QUEST_WORKERS: 1
         run: nix develop .#kani --command just rs kani "$CRATE"

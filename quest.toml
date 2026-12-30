@@ -357,6 +357,189 @@ bash sh/local.sh just rattle
 bash sh/local.sh just rattle-rust
 """
 
+# The formal proofs, one task per crate (sh/dispatch.d/proofs.sh): the crate, the workspace crates its
+# build reads, and the pins. Each proof runs in its own flake shell, so unlike the other tasks'
+# it names flake.nix and flake.lock itself: the dev shell's derivation misses a change to those.
+[tests.kani_kuic]
+tier = "pr"
+os = ["linux"]
+paths = [
+    "rs/kuic/",
+    "rs/kio/",
+    "rs/kongest/",
+    "rs/moq-crypto/",
+    "rs/manual.just",
+    "sh/workers.sh",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "flake.nix",
+    "flake.lock",
+    "nix/kani.nix",
+]
+run = "bash sh/local.sh nix develop .#kani --command just rs kani kuic"
+
+[tests.kani_kixel_net]
+tier = "pr"
+os = ["linux"]
+paths = [
+    "rs/kixel-net/",
+    "rs/kio/",
+    "rs/manual.just",
+    "sh/workers.sh",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "flake.nix",
+    "flake.lock",
+    "nix/kani.nix",
+]
+run = "bash sh/local.sh nix develop .#kani --command just rs kani kixel-net"
+
+[tests.kani_moq_net]
+tier = "pr"
+os = ["linux"]
+paths = [
+    "rs/moq-net/",
+    "rs/kio/",
+    "rs/kixel-net/",
+    "rs/manual.just",
+    "sh/workers.sh",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "flake.nix",
+    "flake.lock",
+    "nix/kani.nix",
+]
+run = "bash sh/local.sh nix develop .#kani --command just rs kani moq-net"
+
+[tests.kani_kuic_sock]
+tier = "pr"
+os = ["linux"]
+paths = [
+    "rs/kuic-sock/",
+    "rs/kio/",
+    "rs/manual.just",
+    "sh/workers.sh",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "flake.nix",
+    "flake.lock",
+    "nix/kani.nix",
+]
+run = "bash sh/local.sh nix develop .#kani --command just rs kani kuic-sock"
+
+[tests.kani_moq_uring]
+tier = "pr"
+os = ["linux"]
+paths = [
+    "rs/moq-uring/",
+    "rs/kio/",
+    "rs/kixel-net/",
+    "rs/kongest/",
+    "rs/kuic/",
+    "rs/kuic-sock/",
+    "rs/moq-crypto/",
+    "rs/moq-net/",
+    "rs/manual.just",
+    "sh/workers.sh",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "flake.nix",
+    "flake.lock",
+    "nix/kani.nix",
+]
+run = "bash sh/local.sh nix develop .#kani --command just rs kani moq-uring"
+
+[tests.kani_kongest]
+tier = "pr"
+os = ["linux"]
+paths = [
+    "rs/kongest/",
+    "rs/kio/",
+    "rs/manual.just",
+    "sh/workers.sh",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "flake.nix",
+    "flake.lock",
+    "nix/kani.nix",
+]
+run = "bash sh/local.sh nix develop .#kani --command just rs kani kongest"
+
+[tests.kani_moq_auth]
+tier = "pr"
+os = ["linux"]
+paths = [
+    "rs/moq-auth/",
+    "rs/kio/",
+    "rs/kixel-net/",
+    "rs/moq-crypto/",
+    "rs/moq-net/",
+    "rs/manual.just",
+    "sh/workers.sh",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "flake.nix",
+    "flake.lock",
+    "nix/kani.nix",
+]
+run = "bash sh/local.sh nix develop .#kani --command just rs kani moq-auth"
+
+[tests.verus_moq_net]
+tier = "pr"
+os = ["linux"]
+paths = [
+    "rs/moq-net/",
+    "rs/kio/",
+    "rs/kixel-net/",
+    "rs/manual.just",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "flake.nix",
+    "flake.lock",
+    "nix/verus.nix",
+]
+run = "bash sh/local.sh nix develop .#verus --command just rs verify moq-net"
+
+[tests.verus_kio]
+tier = "pr"
+os = ["linux"]
+paths = ["rs/kio/", "rs/manual.just", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", "flake.nix", "flake.lock", "nix/verus.nix"]
+run = "bash sh/local.sh nix develop .#verus --command just rs verify kio"
+
+[tests.verus_kongest]
+tier = "pr"
+os = ["linux"]
+paths = ["rs/kongest/", "rs/manual.just", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", "flake.nix", "flake.lock", "nix/verus.nix"]
+run = "bash sh/local.sh nix develop .#verus --command just rs verify kongest"
+
+[tests.verus_moq_relay]
+tier = "pr"
+os = ["linux"]
+paths = ["rs/moq-relay/", "rs/manual.just", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", "flake.nix", "flake.lock", "nix/verus.nix"]
+run = "bash sh/local.sh nix develop .#verus --command just rs verify moq-relay"
+
+[tests.agda]
+tier = "pr"
+os = ["linux"]
+paths = ["rs/kixel-net/verify/route-algebra/", "rs/kixel-net/src/route/", "test/justfile", "flake.nix", "flake.lock", "nix/route-proof.nix"]
+run = "bash sh/local.sh just test route-proof"
+
 [tests.dead_code]
 tier = "pr"
 paths = [

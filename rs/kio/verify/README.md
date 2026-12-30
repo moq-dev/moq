@@ -1,7 +1,8 @@
 # Verifying kio
 
-Nightly runs `just rs verify`. On Linux, run it locally with
-`nix develop .#verus --command just rs verify`. This standalone package builds
+`just ci` and the merge queue run `just rs verify kio` when a diff reaches these
+sources, and Nightly runs every crate's. On Linux, run it locally with
+`nix develop .#verus --command just rs verify kio`. This standalone package builds
 kio's sources with `vstd` and enables the proof with `verus_keep_ghost`.
 Ordinary builds of kio and its dependents need no Verus dependencies.
 

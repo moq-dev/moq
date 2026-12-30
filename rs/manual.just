@@ -89,24 +89,28 @@ tsan suite="all":
 # `Decoder` primitives, the lite size prefix and timestamp deltas, and the `varint` fuzz
 # body, each for every input up to its stated bound. Run it in `nix develop .#kani` (Linux
 # only), which pins Kani for Weekly too (nix/kani.nix); a proof that stops finishing in
-# minutes is narrowed, never given a longer timeout. Pass a crate to prove only it (Weekly
-# runs one matrix job per crate); a new crate registers here and in suite-kani.yml. It calls
+# minutes is narrowed, never given a longer timeout. Pass a crate to prove only it (`just ci`
+# picks the ones a diff reaches, and Weekly runs one matrix job per crate); a new crate registers
+# here, in sh/dispatch.d/proofs.sh, in quest.toml, and in suite-kani.yml. Harnesses run
+# QUEST_WORKERS at a time, which needs Kani's terse output. It calls
 # `cargo-kani` because `cargo kani` prefers a rustup install in ~/.cargo/bin over the shell's.
 [positional-arguments]
 kani crate="":
     #!/usr/bin/env bash
     set -euo pipefail
     crates=(kongest kuic kuic-sock moq-uring moq-auth moq-net kixel-net)
-    target="${CARGO_TARGET_DIR:-target}/kani"
+    # shellcheck source=/dev/null
+    source sh/workers.sh
+    args=(--target-dir "${CARGO_TARGET_DIR:-target}/kani" --jobs "$(moq_workers)" --output-format terse)
     prove() {
         case "$1" in
-            kongest) cargo-kani -p kongest --target-dir "$target" ;;
-            kuic) cargo-kani -p kuic --target-dir "$target" ;;
-            kuic-sock) cargo-kani -p kuic-sock --target-dir "$target" ;;
-            moq-uring) cargo-kani -p moq-uring --lib --no-default-features --target-dir "$target" ;;
-            moq-auth) kani rs/moq-auth/verify/path.rs ;;
-            moq-net) cargo-kani -p moq-net --features _fuzz --target-dir "$target" ;;
-            kixel-net) cargo-kani -p kixel-net --target-dir "$target" ;;
+            kongest) cargo-kani -p kongest "${args[@]}" ;;
+            kuic) cargo-kani -p kuic "${args[@]}" ;;
+            kuic-sock) cargo-kani -p kuic-sock "${args[@]}" ;;
+            moq-uring) cargo-kani -p moq-uring --lib --no-default-features "${args[@]}" ;;
+            moq-auth) kani rs/moq-auth/verify/path.rs "${args[@]}" ;;
+            moq-net) cargo-kani -p moq-net --features _fuzz "${args[@]}" ;;
+            kixel-net) cargo-kani -p kixel-net "${args[@]}" ;;
             *) echo "unknown Kani crate '$1'; expected one of: ${crates[*]}" >&2; exit 2 ;;
         esac
     }
@@ -118,12 +122,28 @@ kani crate="":
 
 # Prove kio channel, kongest pacer, moq-net frame and timestamp, and relay cache budget invariants. Needs
 # Verus: run it in `nix develop .#verus` (Linux only). Each verify package builds its crate's
-# sources with `vstd`, which the crate itself never depends on.
-verify:
-    cargo verus verify --locked --manifest-path rs/kio/verify/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
-    cargo verus verify --locked --manifest-path rs/kongest/verify/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
-    cargo verus verify --locked --manifest-path rs/moq-net/verify-verus/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
-    cargo verus verify --locked --manifest-path rs/moq-relay/verify/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
+# sources with `vstd`, which the crate itself never depends on. Pass a crate to prove only it, as
+# `just ci` does for the ones a diff reaches; a new crate registers here, in
+# sh/dispatch.d/proofs.sh, and in quest.toml.
+[positional-arguments]
+verify crate="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    crates=(kio kongest moq-net moq-relay)
+    prove() {
+        local package
+        case "$1" in
+            kio | kongest | moq-relay) package=verify ;;
+            moq-net) package=verify-verus ;;
+            *) echo "unknown Verus crate '$1'; expected one of: ${crates[*]}" >&2; exit 2 ;;
+        esac
+        cargo verus verify --locked --manifest-path "rs/$1/$package/Cargo.toml" --target-dir "${CARGO_TARGET_DIR:-target}/verus"
+    }
+    if [ -n "${1:-}" ]; then
+        prove "$1"
+    else
+        for crate in "${crates[@]}"; do prove "$crate"; done
+    fi
 
 # Run the kuic simulation's random workloads and multipath schedules from a fresh seed, each datagram checked against QUIC's rules, printing the settings that replay it, then the bandwidth probe's acceptance suite, the receive-timestamps comparison, and the realtime controllers' comparison.
 quic-sim:

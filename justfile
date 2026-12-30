@@ -118,7 +118,7 @@ ci $BASE="":
     CI_STRICT=1 NEXTEST_PROFILE=ci sh/dispatch.sh ci "$BASE"
 
 # Run the queue's Linux gate over every package: `just gate [MODULE|-MODULE]...`
-# runs only the named modules, or skips each `-` one (see CHECK_MODULES).
+# runs only the named modules, or skips each `-` one (see CHECK_MODULES); `proofs` names every formal proof.
 gate *modules:
     CHECK_MODULES={{ quote(modules) }} just ci --all
 

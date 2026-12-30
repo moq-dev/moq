@@ -766,12 +766,12 @@
             import ./nix/runner/checks.nix { inherit pkgs; }
           );
 
-          # Nightly `just test route-proof` type-checks the route rule's convergence
+          # `just ci` and Nightly's `just test route-proof` type-checks the route rule's convergence
           # proof. Its own Agda pin, so neither the dev shell nor `nix flake check`
           # fetches it.
           route-proof = import ./nix/route-proof.nix { inherit system; };
 
-          # Nightly `just rs verify` uses Verus's own toolchain pin (nix/verus.nix)
+          # `just ci` and Nightly's `just rs verify` uses Verus's own toolchain pin (nix/verus.nix)
           # so neither the dev shell nor `nix flake check` fetches it.
           # Linux only, as Verus's release is.
           verus = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
@@ -787,8 +787,8 @@
             }
           );
 
-          # `just rs kani` proves the registered harnesses with Kani, in Nightly and
-          # locally. Its own toolchain pin (nix/kani.nix), so neither the dev shell
+          # `just rs kani` proves the registered harnesses with Kani, in `just ci`
+          # and Weekly. Its own toolchain pin (nix/kani.nix), so neither the dev shell
           # nor `nix flake check` fetches it; Linux only, as for Verus.
           kani = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
             pkgs.mkShell {

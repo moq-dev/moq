@@ -58,6 +58,12 @@ if args[:1] == ["test"]:
             sys.exit(status)
 """
 
+# Every formal proof sh/dispatch.d/proofs.sh registers; sh/quest-tasks.test.py holds them to the recipes.
+PROOFS = {"agda"} | {
+    f"{kind}_{crate.replace('-', '_')}"
+    for kind, crate in re.findall(r"^proof (\w+) ([\w-]+)", (ROOT / "sh/dispatch.d/proofs.sh").read_text(), re.M)
+}
+
 
 class QueryTests(unittest.TestCase):
     def setUp(self):
@@ -1125,17 +1131,115 @@ esac
                 self.assertEqual("rattle" in self.run_ci(), selected)
                 self.git("checkout", "--", path)
 
+    def proofs(self, **env):
+        """The proof modules `just ci` ran over the working tree's diff, and its result."""
+        times = self.root / "times"
+        times.unlink(missing_ok=True)
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+            cwd=self.repo,
+            env=dict(self.env, CHECK_TIMES=str(times), **env),
+            text=True,
+            capture_output=True,
+        )
+        return {line.split()[3] for line in times.read_text().splitlines()[:-1]} & PROOFS, result
+
+    def test_a_diff_selects_the_proofs_whose_sources_it_reaches(self):
+        kani = {name for name in PROOFS if name.startswith("kani_")}
+        verus = {name for name in PROOFS if name.startswith("verus_")}
+        kio = kani | {"verus_kio", "verus_moq_net"}
+        net = {"kani_moq_net", "kani_moq_uring", "kani_moq_auth", "verus_moq_net"}
+        self.stub_ci()
+        for path, expected in (
+            (".cargo/config.toml", kani | verus),
+            ("Cargo.lock", kani | verus),
+            ("Cargo.toml", kani | verus),
+            ("doc/concept/index.md", set()),
+            ("flake.lock", PROOFS),
+            ("flake.nix", PROOFS),
+            ("js/net/src/index.ts", set()),
+            ("nix/kani.nix", kani),
+            ("nix/overlay.nix", set()),
+            ("nix/route-proof.nix", {"agda"}),
+            ("nix/verus.nix", verus),
+            ("rs/hang/src/lib.rs", set()),
+            ("rs/kio/CHANGELOG.md", set()),
+            ("rs/kio/macros/src/lib.rs", kio),
+            ("rs/kio/src/lib.rs", kio),
+            ("rs/kio/verify/Cargo.lock", {"verus_kio"}),
+            ("rs/kixel-net/src/path/mod.rs", net | {"kani_kixel_net"}),
+            ("rs/kixel-net/src/route/relay.rs", net | {"kani_kixel_net", "agda"}),
+            ("rs/kixel-net/verify/route-algebra/Route.agda", {"kani_kixel_net", "agda"}),
+            ("rs/kongest/src/lib.rs", {"kani_kongest", "kani_kuic", "kani_moq_uring", "verus_kongest"}),
+            ("rs/kuic-sock/src/lib.rs", {"kani_kuic_sock", "kani_moq_uring"}),
+            ("rs/kuic/src/lib.rs", {"kani_kuic", "kani_moq_uring"}),
+            ("rs/manual.just", kani | verus),
+            ("rs/moq-auth/verify/path.rs", {"kani_moq_auth"}),
+            ("rs/moq-net/src/lib.rs", net),
+            ("rs/moq-net/verify-verus/Cargo.toml", {"kani_moq_net", "verus_moq_net"}),
+            ("rs/moq-relay/src/cache/budget.rs", {"verus_moq_relay"}),
+            ("rs/moq-uring/build.rs", {"kani_moq_uring"}),
+            ("rust-toolchain.toml", kani | verus),
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                ran, result = self.proofs()
+                (self.repo / path).unlink()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(ran, expected)
+
+    def test_a_failed_proof_fails_ci_and_check_leaves_proofs_out(self):
+        self.stub_ci('[[ "$*" != "test route-proof" ]] || exit 4\n')
+        nix = self.bin / "nix"
+        nix.write_text(nix.read_text() + '[[ "$*" != *" just rs "* ]] || exit 4\n')
+        self.change("rs/kixel-net/verify/route-algebra/Route.agda")
+        self.change("rs/moq-relay/verify/Cargo.toml")
+        # Through the cached tasks in the dev shell, and directly in the merge queue.
+        for env in ({}, {"GITHUB_ACTIONS": "true"}):
+            with self.subTest(env=env):
+                ran, result = self.proofs(**env)
+                self.assertEqual(result.returncode, 4, result.stderr)
+                self.assertEqual(ran, {"kani_kixel_net", "verus_moq_relay", "agda"})
+                for name in ran:
+                    self.assertRegex(result.stderr + result.stdout, rf"check {name} failed")
+        calls = (self.root / "calls").read_text()
+        self.assertIn("nix develop .#kani --command just rs kani kixel-net\n", calls)
+        self.assertIn("nix develop .#verus --command just rs verify moq-relay\n", calls)
+        # The proof shells exist only on Linux, so another host skips them rather than failing.
+        ran, result = self.proofs(OSTYPE="darwin24")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("skipping agda; its proof shell is Linux only", result.stdout + result.stderr)
+        # The hosted release gate leaves them out by one name.
+        ran, result = self.proofs(CHECK_MODULES="-proofs")
+        self.assertEqual((ran, result.returncode), (set(), 0), result.stderr)
+        ran, _ = self.proofs(CHECK_MODULES="proofs")
+        self.assertEqual(ran, {"kani_kixel_net", "verus_moq_relay", "agda"})
+        # `just fix` has no proofs to name, which must not widen to every fixer.
+        result = subprocess.run(
+            ["bash", "sh/dispatch.sh", "fix", "origin/main"],
+            cwd=self.repo,
+            env=dict(self.env, CHECK_MODULES="proofs"),
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        # `just check` leaves them to `just ci`.
+        self.env.pop("CI_STRICT")
+        ran, result = self.proofs()
+        self.assertEqual((ran, result.returncode), (set(), 0), result.stderr)
+
     def test_a_domain_file_selects_only_the_modules_it_registers(self):
         # The modules whose scope is a diff's own paths, beyond those every diff runs or sh/ selects.
         every = {"api_diff", "gh", "shell", "large_files", "text", "tooling"}
         files = sorted((ROOT / "sh/dispatch.d").glob("*.sh"))
         self.assertEqual(
             {file.name for file in files},
-            {"rust.sh", "ffi.sh", "js.sh", "rattle.sh", "nix.sh", "gh.sh", "docs.sh", "lint.sh"},
+            {"rust.sh", "proofs.sh", "ffi.sh", "js.sh", "rattle.sh", "nix.sh", "gh.sh", "docs.sh", "lint.sh"},
         )
         for file in files:
             with self.subTest(file=file.name):
                 registered = set(re.findall(r"^module (\w+)", file.read_text(), re.M))
+                registered |= PROOFS if file.name == "proofs.sh" else set()
                 self.assertTrue(registered)
                 path = f"sh/dispatch.d/{file.name}"
                 self.change(path)
@@ -1174,6 +1278,8 @@ esac
                     bumped["nodes"][names[node]]["locked"]["rev"] = "0" * 40
                 (self.repo / "flake.lock").write_text(json.dumps(bumped))
                 calls = self.run_ci()
+                # The proof shells build from nixpkgs, which no module narrows to.
+                self.assertEqual(self.proofs()[0], PROOFS if "nixpkgs" in nodes else set())
                 (self.repo / "flake.lock").write_text(json.dumps(lock))
                 rs_cross = any(call.startswith("rs cross-lint-changed ") for call in calls)
                 js = any(call.startswith("js ") or " --only js-" in call for call in calls)

@@ -1,6 +1,7 @@
 # Verus proofs in moq-net
 
-Nightly runs `just rs verify`. Locally use `nix develop .#verus --command just rs verify`
+`just ci` and the merge queue run `just rs verify moq-net` when a diff reaches these sources, and
+Nightly runs every crate's. Locally use `nix develop .#verus --command just rs verify moq-net`
 (or insert `quest gate` before `just` on a shared host)
 on Linux. This standalone package builds the production sources.
 Only the verifier resolves `vstd`.

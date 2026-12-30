@@ -179,7 +179,7 @@ module() {
 # Each domain file registers its modules and defines their runners (see step). A
 # change to one selects just the modules it registers, so what is not here
 # never widens a run to everything.
-for domain in rust js ffi rattle nix gh docs lint; do
+for domain in rust proofs js ffi rattle nix gh docs lint; do
     # shellcheck source=/dev/null
     source "$domains/$domain.sh"
 done
@@ -195,11 +195,18 @@ modules=("${checks[@]}")
 declare -A only=() skip=()
 for word in ${CHECK_MODULES:-}; do
     name=${word#-}
-    if [[ " ${modules[*]} " != *" $name "* ]]; then
+    names=("$name")
+    # `proofs` names every formal proof, all of sh/dispatch.d/proofs.sh.
+    if [[ "$name" == proofs ]]; then
+        names=()
+        for each in "${modules[@]}"; do
+            [[ "${origin[$each]}" != sh/dispatch.d/proofs.sh ]] || names+=("$each")
+        done
+    fi
+    if ((${#names[@]} == 0)) || [[ "$name" != proofs && " ${modules[*]} " != *" $name "* ]]; then
         echo "error: CHECK_MODULES names '$name', which $action does not run; pick from: ${modules[*]}" >&2
         exit 2
     fi
-    names=("$name")
     # js_test is js's test phase in a lane of its own, and js_doc owns the
     # static/doc-only paths, so naming or excluding js covers all three.
     if [[ "$name" == js ]]; then
