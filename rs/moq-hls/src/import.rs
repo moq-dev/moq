@@ -111,20 +111,82 @@ struct StepOutcome {
 	ok: usize,
 	/// A rendition failure from this step, if any.
 	///
-	/// [`OnError::Warn`] keeps the other renditions going after one fails, so a step can report
+	/// [`OnFailure::Warn`] keeps the other renditions going after one fails, so a step can report
 	/// `Ok` having imported nothing at all. The loop needs to tell that apart from a quiet playlist
 	/// with no new segments, or it treats a permanently broken source as steady progress.
 	///
 	/// When several renditions fail, this is the one whose failure another pass could still clear,
 	/// so a single permanently-dead variant doesn't end an import the others could still serve.
-	failed: Option<Error>,
+	failed: Option<Failure>,
 	/// Every rendition's playlist carries `EXT-X-ENDLIST` and its last segment is imported.
 	ended: bool,
 }
 
+/// What a failure means for the import, decided where it happens so the loop never reads the error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+	/// Refused input or media, which ends the whole import: no later pass accepts it, and no
+	/// sibling rendition covers for it.
+	Fatal,
+	/// The origin's final answer for one resource. Another rendition can still carry the import,
+	/// but no later pass changes it.
+	Settled,
+	/// Another pass may clear it, within the backoff budget.
+	Retry,
+}
+
+/// An import error with what it means for the import.
+///
+/// Any plain error converts through `?` and may be retried unless the origin's status settles it.
+/// Only [`Failure::fatal`] ends the import for every rendition, so code that can refuse input
+/// returns this type, never the bare error.
+#[derive(Debug)]
+struct Failure {
+	error: Error,
+	outcome: Outcome,
+}
+
+type Attempt<T> = std::result::Result<T, Failure>;
+
+impl Failure {
+	fn fatal(error: Error) -> Self {
+		Self {
+			error,
+			outcome: Outcome::Fatal,
+		}
+	}
+
+	/// Media the importer refused, which it would refuse on every later pass too.
+	fn decode(rendition: &str, source: moq_mux::Error) -> Self {
+		Self::fatal(Error::Decode {
+			rendition: rendition.to_string(),
+			source,
+		})
+	}
+
+	fn into_error(self) -> Error {
+		self.error
+	}
+}
+
+impl<E: Into<Error>> From<E> for Failure {
+	/// A response that arrived is the server's answer, and only a narrow set of statuses invites
+	/// another attempt: request timeout, rate limit, and the gateway/overload statuses. Every other
+	/// status, `404` and `403` included, is settled. A failure with no answer at all is left to the
+	/// backoff budget.
+	fn from(error: E) -> Self {
+		let error = error.into();
+		let outcome = match error.status() {
+			None | Some(408 | 429 | 502 | 503 | 504) => Outcome::Retry,
+			Some(_) => Outcome::Settled,
+		};
+		Self { error, outcome }
+	}
+}
+
 /// What a step does when a rendition fails.
 #[derive(Clone, Copy)]
-enum OnError {
+enum OnFailure {
 	/// Fail the whole step. Used at startup, where a rendition that can't be imported
 	/// means a broken import, and reporting it beats signalling readiness for nothing.
 	Fail,
@@ -255,7 +317,7 @@ impl Fetcher {
 	}
 
 	/// Fetch a playlist, with the URL its relative URIs resolve against: where any redirects ended.
-	async fn playlist(&self, url: Url) -> Result<(Bytes, Url)> {
+	async fn playlist(&self, url: Url) -> Attempt<(Bytes, Url)> {
 		let body = self.open(&Resource { url, range: None }).await?;
 		let served = body.url.clone();
 		Ok((body.hold(MAX_PLAYLIST_BYTES).await?, served))
@@ -263,17 +325,17 @@ impl Fetcher {
 
 	/// Open `resource` for reading a chunk at a time, refusing it if an HTTP origin answered
 	/// with anything but its content.
-	async fn open(&self, resource: &Resource) -> Result<Body> {
+	async fn open(&self, resource: &Resource) -> Attempt<Body> {
 		let url = &resource.url;
 		if !same_origin(&self.entry, url) {
-			return Err(Error::ResourceRefused);
+			return Err(Failure::fatal(Error::ResourceRefused));
 		}
 		// Same origin, so a file URL exactly when the entry is one.
 		let Some(client) = &self.client else {
 			let path = url.to_file_path().map_err(|_| Error::InvalidFileUrl)?;
 			#[cfg(any(test, feature = "_fuzz"))]
 			if !fuzz::readable(&path) {
-				return Err(Error::ResourceRefused);
+				return Err(Failure::fatal(Error::ResourceRefused));
 			}
 			let mut file = tokio::fs::File::open(&path).await?;
 			let source = match resource.range {
@@ -290,7 +352,7 @@ impl Fetcher {
 			.await
 			.map_err(crate::Error::http)?;
 		if response.status().is_redirection() {
-			return Err(Error::ResourceRefused);
+			return Err(Failure::fatal(Error::ResourceRefused));
 		}
 		let response = response.error_for_status().map_err(crate::Error::http)?;
 		if let Some(range) = resource.range {
@@ -300,7 +362,8 @@ impl Fetcher {
 				return Err(Error::ByteRangeIgnored {
 					url: redact(url),
 					status: response.status().as_u16(),
-				});
+				}
+				.into());
 			}
 			Self::validate_content_range(url, range, response.headers())?;
 		}
@@ -535,7 +598,7 @@ impl TrackState {
 
 	/// Fetch this track's current media playlist and consume any fresh segments,
 	/// recording the playlist's target duration if not already known.
-	async fn ingest(&mut self, fetcher: &Fetcher, target_duration: &mut Option<u64>) -> Result<usize> {
+	async fn ingest(&mut self, fetcher: &Fetcher, target_duration: &mut Option<u64>) -> Attempt<usize> {
 		// Reloads request the listed URL, so a redirect that moves is followed anew each time.
 		let (body, base) = fetcher.playlist(self.playlist.clone()).await?;
 		let playlist = Media::parse(&body)?;
@@ -551,10 +614,10 @@ impl TrackState {
 		if self.ended
 			&& let Some(generation) = self.generation.take()
 		{
-			let finished = generation.importer.finish().map_err(|source| Error::Decode {
-				rendition: self.label.clone(),
-				source,
-			})?;
+			let finished = generation
+				.importer
+				.finish()
+				.map_err(|source| Failure::decode(&self.label, source))?;
 			self.failed.extend_from_slice(finished.failed());
 			self.finished = Some(finished);
 		}
@@ -563,7 +626,7 @@ impl TrackState {
 
 	/// Where in `playlist`'s segments this track resumes, re-anchoring (and warning) if the
 	/// upstream window moved out from under us.
-	fn anchor(&mut self, playlist: &Media<'_>) -> Result<usize> {
+	fn anchor(&mut self, playlist: &Media<'_>) -> Attempt<usize> {
 		let playlist_seq = playlist.media_sequence;
 		let last_playlist_seq = sequence_end(playlist)?;
 
@@ -606,11 +669,11 @@ impl TrackState {
 	/// burst it out faster than real time, withholding the catalog until the last segment
 	/// downloads. One that ended after it was followed live, even while this track had no position
 	/// in it (it was empty, or the rendition was evicted), is the live stream ending.
-	fn join(&mut self, playlist: &Media<'_>) -> Result<usize> {
+	fn join(&mut self, playlist: &Media<'_>) -> Attempt<usize> {
 		if !playlist.end_list {
 			self.followed = true;
 		} else if !self.followed {
-			return Err(Error::PlaylistEnded);
+			return Err(Failure::fatal(Error::PlaylistEnded));
 		}
 		Ok(playlist.count.saturating_sub(ANCHOR_SEGMENTS))
 	}
@@ -623,7 +686,7 @@ impl TrackState {
 	}
 
 	/// Import `playlist`'s fresh segments, resolving its relative URIs against `base`.
-	async fn consume_segments(&mut self, fetcher: &Fetcher, playlist: &Media<'_>, base: &Url) -> Result<usize> {
+	async fn consume_segments(&mut self, fetcher: &Fetcher, playlist: &Media<'_>, base: &Url) -> Attempt<usize> {
 		let playlist_seq = playlist.media_sequence;
 		let total_segments = playlist.count;
 
@@ -713,7 +776,7 @@ impl TrackState {
 		jitter: Duration,
 		sequence: u64,
 		discontinuity_sequence: u64,
-	) -> Result<()> {
+	) -> Attempt<()> {
 		let url = resolve_uri(base, map.uri)?;
 		let resource = resolve_map(url, map.byte_range)?;
 
@@ -752,10 +815,10 @@ impl TrackState {
 				previous.importer.rejoin()?;
 			}
 			// A truncated segment is a decode failure, which ends the import rather than retrying.
-			let finished = previous.importer.finish().map_err(|source| Error::Decode {
-				rendition: self.label.clone(),
-				source,
-			})?;
+			let finished = previous
+				.importer
+				.finish()
+				.map_err(|source| Failure::decode(&self.label, source))?;
 			for track in finished.failed() {
 				warn!(label = %self.label, %track, "HLS init segment generation failed a track");
 			}
@@ -795,9 +858,9 @@ impl TrackState {
 		base: &Url,
 		sequence: u64,
 		discontinuity_sequence: u64,
-	) -> Result<()> {
+	) -> Attempt<()> {
 		if segment.uri.is_empty() {
-			return Err(Error::EmptySegmentUri);
+			return Err(Error::EmptySegmentUri.into());
 		}
 
 		let url = resolve_uri(base, segment.uri)?;
@@ -840,17 +903,14 @@ impl TrackState {
 			let chunk = match body.chunk().await {
 				Ok(Some(chunk)) => chunk,
 				Ok(None) => break Ok(()),
-				Err(err) => break Err(err),
+				Err(err) => break Err(err.into()),
 			};
 			evict = true;
 			if let Err(source) = importer.decode(&chunk) {
 				// Media the importer refuses, such as a timestamp reset, is refused on every later
 				// pass too, so it ends the import rather than being retried.
 				evict = false;
-				break Err(Error::Decode {
-					rendition: self.label.clone(),
-					source,
-				});
+				break Err(Failure::decode(&self.label, source));
 			}
 		};
 		if let Err(err) = streamed {
@@ -930,7 +990,11 @@ impl Import {
 	/// then warning forever. [`run`](Self::run) does the same work on its first iteration,
 	/// so calling this first is optional.
 	pub async fn init(&mut self) -> Result<()> {
-		let wrote = self.step(OnError::Fail).await?.wrote_segments;
+		let wrote = self
+			.step(OnFailure::Fail)
+			.await
+			.map_err(Failure::into_error)?
+			.wrote_segments;
 		if wrote == 0 {
 			warn!("HLS playlist had no new segments during init step");
 		} else {
@@ -972,7 +1036,7 @@ impl Import {
 			// with nothing new this pass writes no segments, and reading that as a failure would end
 			// a multi-rendition import over one dead variant the others were covering for.
 			let began = kio::clock::now();
-			let stepped = match self.step(OnError::Warn).await {
+			let stepped = match self.step(OnFailure::Warn).await {
 				Ok(StepOutcome {
 					ok: 0,
 					failed: Some(err),
@@ -988,15 +1052,16 @@ impl Import {
 					deadline = kio::clock::now().saturating_add(STEP_RETRY_BUDGET);
 					outcome
 				}
-				Err(err @ Error::ResourceRefused) => return Err(err),
-				// A settled answer, such as a 404 playlist, is not going to become a 200 on the next
-				// pass. Everything else rides the backoff budget.
-				Err(err) if err.settled() => {
-					return Err(err);
-				}
-				// Media the importer refused, which no later pass can import.
-				Err(err @ Error::Decode { .. }) => return Err(err),
-				Err(err) => {
+				// Neither refused media nor a settled answer, such as a 404 playlist, is going to
+				// change on the next pass. Everything else rides the backoff budget.
+				Err(Failure {
+					error,
+					outcome: Outcome::Fatal | Outcome::Settled,
+				}) => return Err(error),
+				Err(Failure {
+					error: err,
+					outcome: Outcome::Retry,
+				}) => {
 					let now = kio::clock::now();
 					if now >= deadline {
 						return Err(err);
@@ -1062,8 +1127,8 @@ impl Import {
 	/// and returns how many segments were written along with the target
 	/// duration to guide scheduling of the next step.
 	///
-	/// `on_error` decides what a failing rendition costs: the whole step, or a log line.
-	async fn step(&mut self, on_error: OnError) -> Result<StepOutcome> {
+	/// `on_failure` decides what a failing rendition costs: the whole step, or a log line.
+	async fn step(&mut self, on_failure: OnFailure) -> Attempt<StepOutcome> {
 		self.ensure_tracks().await?;
 
 		// Hold the catalog across the pass. A rendition reserves only once its init
@@ -1093,33 +1158,29 @@ impl Import {
 					wrote_segments += count;
 					ok += 1;
 				}
-				// Admission is settled by the caller's input policy, not rendition health.
-				Err(err @ Error::ResourceRefused) => return Err(err),
-				Err(err) => match on_error {
-					OnError::Fail => return Err(err),
-					// A playlist that ended before this rendition saw it live is refused input, not a
-					// dead variant the others can cover for: importing the rest would publish a
-					// broadcast silently missing it.
-					OnError::Warn if matches!(err, Error::PlaylistEnded) => return Err(err),
-					// A decode failure ends the import: no sibling covers for it, and evicting the
-					// rendition would rejoin it as fresh tracks, accepting the bad media after all.
-					OnError::Warn if matches!(err, Error::Decode { .. }) => return Err(err),
+				// Refused input or media is settled by policy, not rendition health. No sibling covers
+				// for a rendition that ended before it was seen live, or whose media the importer
+				// refused: importing the rest would publish a broadcast silently missing it, and
+				// evicting it would rejoin it as fresh tracks, accepting the bad media after all.
+				Err(failure) if failure.outcome == Outcome::Fatal => return Err(failure),
+				Err(failure) => match on_failure {
+					OnFailure::Fail => return Err(failure),
 					// Keep the other renditions going: one bad variant or segment shouldn't
 					// drop the rest or abort the whole step.
-					OnError::Warn => {
+					OnFailure::Warn => {
 						track.failures += 1;
 						if track.failures >= MAX_RENDITION_FAILURES && track.generation.is_some() {
-							warn!(label = %track.label, %err, failures = track.failures, "rendition import keeps failing, dropping it until it recovers");
+							warn!(label = %track.label, err = %failure.error, failures = track.failures, "rendition import keeps failing, dropping it until it recovers");
 							track.evict();
 						} else {
-							warn!(label = %track.label, %err, "rendition import step failed, will retry");
+							warn!(label = %track.label, err = %failure.error, "rendition import step failed, will retry");
 						}
 						// Prefer a failure another pass could still clear, so a single
 						// permanently-dead variant doesn't end an import the others could still
 						// serve. Keeping whichever error came last instead would make the outcome
 						// depend on rendition order.
-						if !err.settled() || failed.is_none() {
-							failed = Some(err);
+						if failure.outcome == Outcome::Retry || failed.is_none() {
+							failed = Some(failure);
 						}
 					}
 				},
@@ -1140,7 +1201,7 @@ impl Import {
 		TrackState::new(label.into(), playlist, select, self.sink.clone())
 	}
 
-	async fn ensure_tracks(&mut self) -> Result<()> {
+	async fn ensure_tracks(&mut self) -> Attempt<()> {
 		// Tracks already discovered.
 		if !self.video.is_empty() {
 			return Ok(());

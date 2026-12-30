@@ -167,7 +167,11 @@ fn track_state() -> TrackState {
 impl Fetcher {
 	/// Read `resource` whole, with no bound.
 	async fn fetch(&self, resource: &Resource) -> Result<Bytes> {
-		self.open(resource).await?.hold(usize::MAX).await
+		self.open(resource)
+			.await
+			.map_err(Failure::into_error)?
+			.hold(usize::MAX)
+			.await
 	}
 }
 
@@ -248,7 +252,13 @@ async fn cross_origin_references_are_refused() {
 		let url = resolve_uri(entry, reference).unwrap();
 		let fetcher = fetcher(entry);
 		assert!(
-			matches!(fetcher.playlist(url.clone()).await, Err(Error::ResourceRefused)),
+			matches!(
+				fetcher.playlist(url.clone()).await,
+				Err(Failure {
+					error: Error::ResourceRefused,
+					outcome: Outcome::Fatal
+				})
+			),
 			"{reference} from {entry}"
 		);
 		assert!(matches!(
@@ -290,7 +300,10 @@ async fn redirect_hops_stay_on_the_playlist_origin() {
 	);
 	assert!(matches!(
 		fetcher(&entry).playlist(entry.clone()).await,
-		Err(Error::ResourceRefused)
+		Err(Failure {
+			error: Error::ResourceRefused,
+			outcome: Outcome::Fatal
+		})
 	));
 	server.await.unwrap();
 	assert_eq!(other.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
@@ -397,7 +410,7 @@ async fn unsupported_resources_are_refused() {
 			Fetcher::new(&Config::new(url.clone())),
 			Err(Error::ResourceRefused)
 		));
-		let error = fetcher(&entry).playlist(url).await.unwrap_err();
+		let error = fetcher(&entry).playlist(url).await.unwrap_err().into_error();
 		assert!(matches!(error, Error::ResourceRefused));
 		assert!(!format!("{error} {error:?}").contains("secret"));
 	}
@@ -524,7 +537,13 @@ fn a_track_anchors_by_its_position_in_the_window() {
 		track.followed = followed;
 		match (track.anchor(&window(first, len, ended)), index) {
 			(Ok(anchor), Some(index)) => assert_eq!(anchor, index, "{name}"),
-			(Err(Error::PlaylistEnded), None) => {}
+			(
+				Err(Failure {
+					error: Error::PlaylistEnded,
+					outcome: Outcome::Fatal,
+				}),
+				None,
+			) => {}
 			(other, _) => panic!("{name}: {other:?}"),
 		}
 		assert_eq!(track.followed, index.is_some(), "{name}");
@@ -541,7 +560,7 @@ fn a_track_anchors_by_its_position_in_the_window() {
 
 	// A window running past the last sequence is refused before anything is anchored.
 	let mut track = track_state();
-	let err = track.anchor(&window(u64::MAX, 1, false)).unwrap_err();
+	let err = track.anchor(&window(u64::MAX, 1, false)).unwrap_err().into_error();
 	assert!(matches!(
 		err,
 		Error::SequenceOverflow {
@@ -560,7 +579,13 @@ async fn variantless_master_is_not_treated_as_media() {
 		"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"en\",URI=\"audio.m3u8\"\n",
 	);
 	let (mut import, ..) = import(files.url("master.m3u8"), false);
-	assert!(matches!(import.ensure_tracks().await, Err(Error::NoVariants)));
+	assert!(matches!(
+		import.ensure_tracks().await,
+		Err(Failure {
+			error: Error::NoVariants,
+			outcome: Outcome::Retry
+		})
+	));
 }
 
 /// An offset-less range follows the one before it, in the same resource only.
@@ -798,7 +823,7 @@ async fn a_rendition_that_ends_beside_a_live_one_finishes_at_once() {
 
 	files.write("low.m3u8", recording(4, true).1);
 	files.write("high.m3u8", recording(4, false).1);
-	let outcome = import.step(OnError::Fail).await.unwrap();
+	let outcome = import.step(OnFailure::Fail).await.unwrap();
 	assert!(!outcome.ended, "the live rendition keeps the import going");
 	files.remove("low.m3u8");
 	for _ in 0..=MAX_RENDITION_FAILURES {
@@ -807,7 +832,7 @@ async fn a_rendition_that_ends_beside_a_live_one_finishes_at_once() {
 		};
 		assert!(low.ended && low.generation.is_none() && low.finished.is_some());
 		assert!(!high.ended && high.generation.is_some() && high.finished.is_none());
-		import.step(OnError::Fail).await.unwrap();
+		import.step(OnFailure::Fail).await.unwrap();
 	}
 	let _finished = import.finish().unwrap();
 }
@@ -856,7 +881,7 @@ async fn a_persistently_failing_rendition_is_evicted() {
 			import.video[0].generation.is_some(),
 			"a transient failure keeps the rendition"
 		);
-		import.step(OnError::Warn).await.unwrap();
+		import.step(OnFailure::Warn).await.unwrap();
 	}
 	assert!(import.video[0].generation.is_none(), "the dead rendition is retired");
 }
@@ -918,8 +943,14 @@ async fn a_segment_cut_short_retires_its_generation() {
 	files.remove("1.m4s");
 	let both = format!("{first}#EXTINF:1,\n1.m4s\n");
 	files.write("media.m3u8", &both);
-	let step = import.step(OnError::Warn).await.unwrap();
-	assert!(matches!(step.failed, Some(Error::Io(_))));
+	let step = import.step(OnFailure::Warn).await.unwrap();
+	assert!(matches!(
+		step.failed,
+		Some(Failure {
+			error: Error::Io(_),
+			..
+		})
+	));
 	assert!(
 		import.video[0].generation.is_some(),
 		"nothing was read, so the importer is intact"
@@ -930,15 +961,21 @@ async fn a_segment_cut_short_retires_its_generation() {
 	files.write("1.m4s", &segment);
 	let cut = format!("{first}#EXTINF:1,\n#EXT-X-BYTERANGE:{}@0\n1.m4s\n", segment.len() + 1);
 	files.write("media.m3u8", cut);
-	let step = import.step(OnError::Warn).await.unwrap();
-	assert!(matches!(step.failed, Some(Error::ByteRangeLengthMismatch { .. })));
+	let step = import.step(OnFailure::Warn).await.unwrap();
+	assert!(matches!(
+		step.failed,
+		Some(Failure {
+			error: Error::ByteRangeLengthMismatch { .. },
+			..
+		})
+	));
 	assert!(
 		import.video[0].generation.is_none(),
 		"a half-read segment retires the importer"
 	);
 
 	files.write("media.m3u8", &both);
-	let step = import.step(OnError::Warn).await.unwrap();
+	let step = import.step(OnFailure::Warn).await.unwrap();
 	assert!(step.failed.is_none());
 	assert!(import.video[0].generation.is_some());
 	drop(import.finish().unwrap());
@@ -952,7 +989,7 @@ async fn oversized_playlist_and_init_are_refused() {
 	files.write("media.mp4", vec![0; MAX_INIT_BYTES + 1]);
 	files.write("media.m3u8", listing("media.mp4", "#EXTINF:1,\nmedia.mp4\n"));
 	let url = files.url("big.m3u8");
-	let playlist = fetcher(&url).playlist(url).await.unwrap_err();
+	let playlist = fetcher(&url).playlist(url).await.unwrap_err().into_error();
 	let init = import(files.url("media.m3u8"), false).0.init().await.unwrap_err();
 	for (err, bound) in [(playlist, MAX_PLAYLIST_BYTES), (init, MAX_INIT_BYTES)] {
 		assert!(
@@ -1089,7 +1126,10 @@ impl Fed {
 	async fn load(&mut self, playlist: &str) -> Result<usize> {
 		let playlist = Media::parse(playlist.as_bytes()).unwrap();
 		let base = self.track.playlist.clone();
-		self.track.consume_segments(&self.fetcher, &playlist, &base).await
+		self.track
+			.consume_segments(&self.fetcher, &playlist, &base)
+			.await
+			.map_err(Failure::into_error)
 	}
 }
 
@@ -1305,7 +1345,7 @@ async fn only_a_declared_gap_is_skipped() {
 		// The next one lists the media after it.
 		for (playlist, wrote, next) in [(&gap, None, 2), (&after, Some(1), 3)] {
 			routes.set("/media.m3u8", &**playlist);
-			let step = import.step(OnError::Warn).await.unwrap();
+			let step = import.step(OnFailure::Warn).await.unwrap();
 			assert!(step.failed.is_none(), "cmaf={cmaf}: {:?}", step.failed);
 			assert!(wrote.is_none_or(|wrote| step.wrote_segments == wrote), "cmaf={cmaf}");
 			assert_eq!(import.video[0].next_sequence, Some(next), "cmaf={cmaf}");
@@ -1319,7 +1359,7 @@ async fn only_a_declared_gap_is_skipped() {
 		);
 
 		routes.set("/media.m3u8", format!("{after}#EXTINF:2,\n3.m4s\n"));
-		let step = import.step(OnError::Warn).await.unwrap();
+		let step = import.step(OnFailure::Warn).await.unwrap();
 		assert!(step.failed.is_some(), "a 404 for a listed segment is a failure");
 		assert_eq!(import.video[0].next_sequence, Some(3), "the missing segment is retried");
 		drop(import.finish().unwrap());

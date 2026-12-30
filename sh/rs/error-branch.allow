@@ -1,0 +1,196 @@
+# Patterns on error variants left in library code. Errors are opaque failures: protocol and
+# recovery control flow never branches on one. A reason starts with its kind:
+# - `edge:` maps errors to an HTTP status, an FFI code, or another type's error, and may stay.
+# - `wire:` maps errors to or from the protocol's own codes, and may stay.
+# - `api:` reads the result of a foreign API, such as a full channel, and may stay.
+# - `test:` asserts on an error in a proof or fuzz target the scan can't tell is one, and may stay.
+# - `debt:` branches on the error. It predates this list: return a typed outcome, never add one.
+# Each row is `<file> <count> <why it stays>`, which sh/rs/scan.py holds to its count (error-branch).
+# Remove one and lower its count. `python3 sh/rs/scan.py --write` rewrites the counts, keeping reasons.
+rs/kio/src/clock/sim.rs 1 api: std's `VarError::NotPresent`, an unset variable
+rs/kio/src/clock/sim/schedule.rs 2 api: std's `VarError::NotPresent`, an unset variable
+rs/kio/src/queue.rs 2 api: hands back the item kio's own `PushError` refused
+rs/kixel-net/src/datagram/switch.rs 1 api: kio's `PushError::Full` hands back the refused item
+rs/kixel-net/src/fuzz/tunnels.rs 2 test: fuzz oracle
+rs/kixel-net/src/link/driver.rs 3 debt: the link's end picks its reason by the error that ended it
+rs/kixel-net/src/link/error.rs 11 wire: maps errors to close codes and transport kinds
+rs/kixel-net/src/link/mod.rs 1 debt: a clean close is told from a failure by its code
+rs/kixel-net/src/link/stream.rs 2 debt: `DecodeError::Short` drives reading more bytes
+rs/kixel-net/src/link/transport.rs 13 debt: `ended` picks a side by the error, beside mapping errors to close codes
+rs/kixel-net/src/route/mod.rs 10 wire: maps errors to close codes and transport kinds
+rs/kixel-net/src/stream/mod.rs 5 wire: maps errors to close codes and transport kinds
+rs/kixel-net/src/stream/switch.rs 1 api: kio's `PushError::Full` hands back the refused item
+rs/kixel-net/src/transport/memory.rs 3 wire: maps errors to close codes and transport kinds
+rs/kuic/src/connection/close.rs 10 debt: the connection's close state follows the error that ended it
+rs/kuic/src/connection/datagram.rs 3 edge: maps errors to `io::ErrorKind`
+rs/kuic/src/connection/streams/recv.rs 6 edge: maps errors to `io::ErrorKind`
+rs/kuic/src/connection/streams/send.rs 4 debt: `poll_acked` reads a closed stream as a lost connection, beside mapping errors to `io::ErrorKind`
+rs/kuic/src/endpoint.rs 2 debt: an undecodable packet or refused accept picks its answer by the error
+rs/kuic/src/fuzz/connection.rs 3 test: fuzz oracle
+rs/kuic/src/transport_parameters.rs 2 wire: maps errors to close codes and transport kinds
+rs/libmoq/src/auth.rs 3 debt: a cancelled or closed watch ends the callback loop cleanly
+rs/libmoq/src/consume.rs 2 debt: a dropped track reads as no demand, beside mapping errors for the C API
+rs/libmoq/src/error.rs 106 edge: maps errors to the C API's codes and kinds
+rs/libmoq/src/ffi.rs 2 debt: a closed session ends its driver cleanly, and a panic is reported once
+rs/libmoq/src/join.rs 1 debt: a closed broadcast reads as nothing left to update
+rs/libmoq/src/origin.rs 4 debt: `run_follow` ends by the error that stopped it
+rs/libmoq/src/publish.rs 5 debt: a dropped track reads as no demand, beside mapping errors for the C API
+rs/libmoq/src/session.rs 7 edge: maps errors to the C API's codes and kinds
+rs/moq-archive/src/error.rs 1 edge: maps the object store's errors to ours
+rs/moq-archive/src/producer/track.rs 2 api: an object already gone or already written is success for an idempotent store
+rs/moq-archive/src/store.rs 2 api: an object already gone or already written is success for an idempotent store
+rs/moq-audio/src/capture/channel.rs 2 api: a full or closed channel
+rs/moq-audio/src/decode/backend/mod.rs 1 debt: backend selection moves on when one does not support the config
+rs/moq-audio/src/decode/backend/oxideav.rs 2 api: the decoder's need for more input
+rs/moq-audio/src/decode/conformance.rs 2 test: conformance suite
+rs/moq-audio/src/decode/consumer.rs 1 edge: maps a backend's or library's error to ours
+rs/moq-audio/src/encode/capture.rs 1 debt: an invalid capture instant is clamped by its variant
+rs/moq-audio/src/error.rs 1 edge: maps a backend's or library's error to ours
+rs/moq-audio/src/opus.rs 3 edge: maps a backend's or library's error to ours
+rs/moq-audio/src/playback/driver.rs 2 api: a full or closed channel
+rs/moq-audio/src/playback/mixer.rs 4 api: a full or closed channel
+rs/moq-audio/src/playback/observe.rs 2 api: a full or closed channel
+rs/moq-audio/src/playback/sink.rs 2 api: a full or closed channel
+rs/moq-audio/src/resample.rs 2 edge: maps a backend's or library's error to ours
+rs/moq-auth/src/client.rs 2 debt: a refusal ends the grant loop by its variant
+rs/moq-auth/src/error.rs 8 debt: `is_final_grant` classifies errors for the retry loop
+rs/moq-auth/src/guard.rs 10 edge: maps errors to refusal reasons and HTTP statuses
+rs/moq-auth/src/key.rs 2 debt: a missing public key falls back to the key itself
+rs/moq-auth/src/serve.rs 7 edge: maps errors to refusal reasons and HTTP statuses
+rs/moq-crypto/src/tls/mod.rs 3 api: webpki's resource-limit errors, which must not read as a bad certificate
+rs/moq-ffi/src/auth.rs 2 debt: a cancelled or closed watch ends the callback loop cleanly
+rs/moq-ffi/src/consumer.rs 7 edge: maps errors to the bindings' errors
+rs/moq-ffi/src/datagram.rs 1 debt: a closed broadcast reads as the end of its requests
+rs/moq-ffi/src/demand.rs 1 edge: maps errors to the bindings' errors
+rs/moq-ffi/src/error.rs 92 edge: maps errors to the bindings' errors
+rs/moq-ffi/src/ffi.rs 3 debt: a closed session ends its driver cleanly, and a panic is reported once
+rs/moq-ffi/src/join.rs 1 debt: a closed broadcast reads as nothing left to update
+rs/moq-ffi/src/media.rs 3 edge: maps errors to the bindings' errors
+rs/moq-ffi/src/producer.rs 1 debt: a closed broadcast reads as the end of its requests
+rs/moq-ffi/src/server.rs 1 api: a full or closed channel
+rs/moq-ffi/src/session.rs 6 edge: maps errors to the bindings' errors
+rs/moq-gst/src/sink/pad.rs 2 debt: a missing keyframe or timestamp rewind is skipped by its variant
+rs/moq-gst/src/source/imp.rs 3 debt: a closed session or unnegotiated pad ends the source by its variant
+rs/moq-hls/src/error.rs 12 debt: `is_range_refused` also ends a recorded-segment lookup, beside the predicates behind the server's 400 and 403
+rs/moq-hls/src/export/include.rs 3 debt: a denied broadcast or track is told from other failures to refuse its listings
+rs/moq-hls/src/export/rendition/media.rs 6 debt: a denied broadcast or track is told from other failures to refuse its listings
+rs/moq-hls/src/export/rendition/read.rs 8 debt: `is_cache_miss` and `is_gone_publisher` classify errors for the reader
+rs/moq-hls/src/server/mod.rs 2 debt: an unroutable broadcast resolves as offline
+rs/moq-json/src/stream/producer.rs 4 debt: a refused append is told from a dead track by its variant
+rs/moq-mux/src/catalog/hang/consumer.rs 2 edge: maps a backend's or library's error to ours
+rs/moq-mux/src/codec/h264/mod.rs 1 edge: maps a backend's or library's error to ours
+rs/moq-mux/src/container/flv/import.rs 1 debt: media before the first keyframe is skipped by its variant
+rs/moq-mux/src/container/loc/frame.rs 2 edge: maps a backend's or library's error to ours
+rs/moq-mux/src/container/text/decode.rs 3 edge: maps a backend's or library's error to ours
+rs/moq-mux/src/container/text/mod.rs 2 edge: maps a backend's or library's error to ours
+rs/moq-mux/src/container/ts/error.rs 1 edge: maps a backend's or library's error to ours
+rs/moq-mux/src/container/ts/export.rs 3 debt: the mux schedule's hold and blocked answers arrive as errors
+rs/moq-mux/src/container/ts/follower.rs 5 debt: a closed or denied track is told from other failures
+rs/moq-mux/src/container/ts/import.rs 2 debt: media before the first keyframe is skipped by its variant
+rs/moq-mux/src/container/ttml.rs 2 edge: maps a backend's or library's error to ours
+rs/moq-mux/src/container/vtt.rs 4 edge: maps a backend's or library's error to ours
+rs/moq-mux/src/error.rs 4 edge: maps a backend's or library's error to ours
+rs/moq-mux/src/json.rs 5 debt: a refused append is told from a dead track by its variant
+rs/moq-mux/src/source.rs 4 debt: a closed or denied track is told from other failures
+rs/moq-net/src/auth.rs 5 debt: `NotSupported` falls back to a session without the auth stream
+rs/moq-net/src/auth/tokens.rs 4 debt: `NotSupported` falls back to a session without the auth stream
+rs/moq-net/src/coding/decode.rs 3 debt: `DecodeError::Short` drives reading more bytes
+rs/moq-net/src/coding/reader.rs 1 debt: `DecodeError::Short` drives reading more bytes
+rs/moq-net/src/coding/varint.rs 1 test: Kani proof
+rs/moq-net/src/error.rs 134 wire: maps errors to and from protocol codes, beside `debt:` predicates (`retry`, `closing`, `transient`)
+rs/moq-net/src/fuzz/mod.rs 1 test: fuzz oracle
+rs/moq-net/src/fuzz/request.rs 2 test: fuzz oracle
+rs/moq-net/src/goaway.rs 3 edge: maps a backend's or library's error to ours
+rs/moq-net/src/ietf/error.rs 50 wire: maps errors to close codes and transport kinds
+rs/moq-net/src/ietf/publisher.rs 4 debt: the session's control flow follows the error's variant
+rs/moq-net/src/ietf/publisher/advertise.rs 1 debt: the session's control flow follows the error's variant
+rs/moq-net/src/ietf/publisher/subscribe.rs 9 wire: picks the message that answers a failed request, beside `debt:` branches on `GoingAway`
+rs/moq-net/src/ietf/session.rs 20 debt: the session's control flow follows the error's variant
+rs/moq-net/src/ietf/subscriber/alias_fetch.rs 7 debt: the session's control flow follows the error's variant
+rs/moq-net/src/ietf/subscriber/announce.rs 7 debt: the session's control flow follows the error's variant
+rs/moq-net/src/ietf/subscriber/ingest.rs 18 debt: the session's control flow follows the error's variant
+rs/moq-net/src/ietf/subscriber/plan.rs 1 debt: the session's control flow follows the error's variant
+rs/moq-net/src/ietf/subscriber/tracks.rs 1 debt: the session's control flow follows the error's variant
+rs/moq-net/src/ietf/token.rs 3 wire: maps a refused token to its code and reason
+rs/moq-net/src/link/push/switch.rs 2 api: kio's `PushError::Full` hands back the refused item
+rs/moq-net/src/lite/error.rs 1 wire: maps errors to close codes and transport kinds
+rs/moq-net/src/lite/message.rs 2 test: Kani proof
+rs/moq-net/src/lite/publisher/control.rs 1 debt: the session's control flow follows the error's variant
+rs/moq-net/src/lite/publisher/serve_group.rs 3 debt: a failed group's hole follows its stream error
+rs/moq-net/src/lite/session.rs 11 debt: the session's control flow follows the error's variant
+rs/moq-net/src/lite/subscriber/ingest.rs 3 debt: the session's control flow follows the error's variant
+rs/moq-net/src/lite/subscriber/state.rs 1 debt: the session's control flow follows the error's variant
+rs/moq-net/src/model/group/consumer.rs 5 debt: resume and replacement follow the error that ended a group or track
+rs/moq-net/src/model/group/handle.rs 11 debt: resume and replacement follow the error that ended a group or track
+rs/moq-net/src/model/origin/request.rs 2 debt: resume and replacement follow the error that ended a group or track
+rs/moq-net/src/model/resume/recover.rs 5 debt: resume and replacement follow the error that ended a group or track
+rs/moq-net/src/model/track.rs 2 edge: turns a refused lookup into the typed `Refusal` its callers read
+rs/moq-net/src/model/track/flight.rs 1 debt: resume and replacement follow the error that ended a group or track
+rs/moq-net/src/path.rs 9 edge: maps a backend's or library's error to ours
+rs/moq-net/src/server.rs 1 api: a transport without a receive-window setter is left at its default
+rs/moq-net/src/session.rs 1 wire: picks the close code and reason a session ends with
+rs/moq-net/src/stats/outcomes.rs 9 edge: labels errors for stats
+rs/moq-relay/src/auth.rs 15 debt: a failed check keeps or drops the grant by its variant, beside mapping refusals to codes
+rs/moq-relay/src/auth/refresh.rs 3 debt: a failed check keeps or drops the grant by its variant, beside mapping refusals to codes
+rs/moq-relay/src/config.rs 2 api: usage's help and argument answers, which arrive as errors
+rs/moq-relay/src/connection/session.rs 2 edge: words the logged reason a session closed
+rs/moq-relay/src/incoming.rs 1 edge: maps a backend's or library's error to ours
+rs/moq-relay/src/refusals.rs 7 edge: maps errors to refusal reasons and HTTP statuses
+rs/moq-relay/src/uring.rs 1 debt: a closed session ends its worker cleanly
+rs/moq-relay/src/web.rs 23 edge: maps errors to HTTP statuses
+rs/moq-rtsp/src/error.rs 7 debt: a predicate classifies errors for the retry loop
+rs/moq-srt/src/srt.rs 1 debt: a refused handshake is answered by its variant
+rs/moq-srt/src/ts.rs 1 debt: a closed or unroutable broadcast is told from other failures
+rs/moq-srt/src/ts/join.rs 8 debt: a closed or unroutable broadcast is told from other failures
+rs/moq-tokio/src/cli.rs 5 api: usage's help and argument answers, which arrive as errors
+rs/moq-tokio/src/connect.rs 2 debt: a predicate classifies errors for the retry loop
+rs/moq-tokio/src/connection.rs 5 debt: a session's clean close is reported to its token as a different end
+rs/moq-tokio/src/error.rs 32 debt: a predicate classifies errors for the retry loop
+rs/moq-tokio/src/failover.rs 4 debt: flattens nested failover errors by their variant
+rs/moq-tokio/src/quic.rs 9 edge: maps a backend's or library's error to ours
+rs/moq-tokio/src/quic/backend.rs 13 debt: a predicate classifies errors for the retry loop
+rs/moq-tokio/src/quic/driver/connection.rs 3 edge: maps a backend's or library's error to ours
+rs/moq-tokio/src/quic/driver/datagram.rs 3 edge: maps errors to `io::ErrorKind`
+rs/moq-tokio/src/quic/driver/recv.rs 13 edge: maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
+rs/moq-tokio/src/quic/driver/send.rs 4 edge: maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
+rs/moq-tokio/src/quic/web/error.rs 22 wire: maps errors to close codes and transport kinds
+rs/moq-tokio/src/quic/web/recv.rs 13 edge: maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
+rs/moq-tokio/src/quic/web/send.rs 9 edge: maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
+rs/moq-tokio/src/tcp.rs 2 debt: a predicate classifies errors for the retry loop
+rs/moq-tokio/src/websocket.rs 9 debt: a predicate classifies errors for the retry loop
+rs/moq-tokio/src/worker/group.rs 5 edge: maps a backend's or library's error to ours
+rs/moq-transcode/src/feed.rs 2 api: a full or closed channel
+rs/moq-transcode/src/pipeline.rs 1 debt: a missing source or group is told from other failures
+rs/moq-transcode/src/rung.rs 4 debt: a missing source or group is told from other failures
+rs/moq-uring/src/quic/driver/connection.rs 3 edge: maps a backend's or library's error to ours
+rs/moq-uring/src/quic/driver/datagram.rs 3 edge: maps errors to `io::ErrorKind`
+rs/moq-uring/src/quic/driver/mod.rs 6 edge: maps a backend's or library's error to ours
+rs/moq-uring/src/quic/driver/recv.rs 17 edge: maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
+rs/moq-uring/src/quic/driver/send.rs 6 edge: maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
+rs/moq-uring/src/quic/mod.rs 6 wire: maps errors to close codes and transport kinds
+rs/moq-uring/src/quic/web.rs 2 api: web-transport-proto's `UnexpectedEnd`, a need for more bytes
+rs/moq-uring/src/quic/web/error.rs 13 wire: maps errors to close codes and transport kinds
+rs/moq-uring/src/quic/web/recv.rs 13 edge: maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
+rs/moq-uring/src/quic/web/send.rs 8 edge: maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
+rs/moq-video/src/capture/appkit.rs 6 api: a macOS framework's status code or std's receive timeout
+rs/moq-video/src/capture/avfoundation.rs 2 api: a macOS framework's status code or std's receive timeout
+rs/moq-video/src/capture/screencapture.rs 3 api: a macOS framework's status code or std's receive timeout
+rs/moq-video/src/decode/backend/mod.rs 2 debt: backend selection moves on when one does not support the config
+rs/moq-video/src/decode/backend/nvdec.rs 2 edge: maps a backend's or library's error to ours
+rs/moq-video/src/decode/backend/vaapi.rs 3 debt: a refused hardware frame falls back by its variant
+rs/moq-video/src/decode/consumer.rs 1 edge: maps a backend's or library's error to ours
+rs/moq-video/src/encode/backend/nvenc.rs 2 api: NVENC's device-lost error, which marks the shared GPU context lost
+rs/moq-video/src/encode/backend/vaapi.rs 1 debt: a refused hardware frame falls back by its variant
+rs/moq-video/src/encode/capture.rs 2 edge: picks a log level by how the track ended
+rs/moq-video/src/error.rs 1 edge: maps a backend's or library's error to ours
+rs/moq-video/src/frame.rs 2 debt: a refused hardware frame falls back by its variant
+rs/moq-video/src/frame/vaapi.rs 1 debt: a refused hardware frame falls back by its variant
+rs/moq-video/src/frame/vulkan.rs 2 api: a full or closed channel
+rs/moq-webrtc/src/ice/agent.rs 1 debt: a DTLS failure before ICE connects reads as a timeout
+rs/moq-webrtc/src/ice/wire.rs 1 api: a full or closed channel
+rs/moq-webrtc/src/server/whep.rs 9 edge: maps errors to HTTP statuses
+rs/moq-webrtc/src/server/whip.rs 7 edge: maps errors to HTTP statuses
+rs/moq-webrtc/src/session.rs 8 debt: a session's end is worded or ignored by its variant
+rs/qmux/src/error.rs 17 wire: maps errors to close codes and transport kinds
+rs/qmux/src/session.rs 16 edge: maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
+rs/qmux/src/transport/websocket.rs 2 api: tungstenite's oversized-message error

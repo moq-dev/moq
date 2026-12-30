@@ -116,7 +116,7 @@ pub(crate) fn playlist(data: &[u8]) -> bool {
 
 	// The playlists move on, as a live source's do between refreshes.
 	files.iter().filter(|file| file.second).for_each(write);
-	let stepped = RUNTIME.block_on(import.step(OnError::Warn));
+	let stepped = RUNTIME.block_on(import.step(OnFailure::Warn));
 	listed(&import, &catalog);
 	if let Ok(StepOutcome { ended: true, .. }) = stepped {
 		let _finished = import.finish().expect("an ended import finishes");

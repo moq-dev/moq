@@ -1,0 +1,240 @@
+"""Unit tests for sh/rs/scan.py: what each ratchet counts, and that every one is enforced."""
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "sh/rs/scan.py"
+sys.path.insert(0, str(SCRIPT.parent))
+
+import scan  # noqa: E402
+from spawn import code, strip_inline_tests  # noqa: E402
+
+
+def body(text: str) -> str:
+    return f"fn f() {{ {text} }}\n"
+
+
+def versions(raw: str) -> int:
+    text = strip_inline_tests(code(raw))
+    return scan.version_branches(text, raw, scan.Branches(text))
+
+
+def errors(raw: str) -> int:
+    text = strip_inline_tests(code(raw))
+    return scan.error_branches(text, scan.Branches(text))
+
+
+class CountTest(unittest.TestCase):
+    def check(self, count, cases: dict[str, int]):
+        for text, expected in cases.items():
+            with self.subTest(text):
+                self.assertEqual(count(text), expected)
+
+    def test_version_branches(self):
+        self.check(
+            versions,
+            {
+                body("if v == moq_net::Version::Lite07 {}"): 1,
+                body("if moq_net::Version::Lite07 != v {}"): 1,
+                body("if v == Some(&qmux::Version::QMux01) {}"): 1,
+                body("matches!(v, moq_net::Version::Lite06 | moq_net::Version::Lite07)"): 2,
+                body("match v { moq_net::ietf::Draft::V18 => a(), _ => b() }"): 1,
+                "use moq_net::Version;\n" + body("if let Version::Lite07 = v {}"): 1,
+                "use moq_net::Version as Wire;\n" + body("if v == Wire::Lite07 {}"): 1,
+                "use moq_net::{self as net, Session};\n" + body("if v == net::Version::Lite07 {}"): 1,
+                body('if name == "moq-lite-07" {}'): 1,
+                body('if "moq-transport-18" != name {}'): 1,
+                body('match name { "moq-lite-06" | "moq-lite-07" => a(), _ => b() }'): 2,
+                body('matches!(name, Some("moq-lite-07"))'): 1,
+                body('if alpn == b"moq-lite-07" {}'): 1,
+                body('if br"moq-lite-07" == alpn {}'): 1,
+                body('if alpn.starts_with("moq-lite-") || alpn.starts_with(b"moq-transport-") {}'): 2,
+                body("if v.is_lite() {}"): 1,
+                body("versions.iter().any(moq_net::Version::is_lite)"): 1,
+                # Reporting, passing, listing, and asking for a capability.
+                body('tracing::info!(version = "moq-lite-07", %v);'): 0,
+                body('println!("{}", moq_net::Version::Lite07);'): 0,
+                body("connect(moq_net::Version::Lite07)"): 0,
+                body("let versions = [qmux::Version::QMux02];"): 0,
+                body('match kind { Kind::Lite => "moq-lite-07", _ => "moq-transport-18" }'): 0,
+                body("match kind { Kind::Lite => moq_net::Version::Lite07 }"): 0,
+                body("if v.has_request_path() {}"): 0,
+                # Another protocol's version.
+                "use http::Version;\n" + body("if v == Version::HTTP_2 {}"): 0,
+                body("match v { crate::Version::V1 => a() }"): 0,
+                # Comments, other strings, and tests.
+                body('// if v == moq_net::Version::Lite07 or name == "moq-lite-07"\n'): 0,
+                body('if name == "moq-lite" {}'): 0,
+                "#[cfg(test)]\nmod tests { " + body('if name == "moq-lite-07" {}') + "}": 0,
+            },
+        )
+
+    def test_error_branches(self):
+        own = "impl Error {{ fn f(&self) -> bool {{ {} }} }}\n"
+        self.check(
+            errors,
+            {
+                body("match e { Error::Closed => a(), Error::Reset(_) | Error::Gone { .. } => b(), _ => c() }"): 3,
+                body("match e { A => { x() } Error::Closed => {} }"): 1,
+                body("match e { A => match f { Error::Again => 1, _ => 2 }, Error::Bad => 3 }"): 2,
+                body("matches!(e, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)))"): 2,
+                body("if let Err(crate::Error::Closed) = r {}"): 1,
+                body("while let Err(Error::Again) = r() {}"): 1,
+                body("let Err(Error::Closed) = r else { return };"): 1,
+                body("if e == StreamError::Cancel {}"): 1,
+                body("if SessionError::Code(3) != e {}"): 1,
+                own.format("matches!(self, Self::Closed)"): 1,
+                "impl From<Error> for StreamError { fn from(e: Error) { match e { Error::Again => Self::Bad } } }": 1,
+                "impl<T> PushError<T> { fn f(self) -> T { match self { Self::Full(t) => t } } }": 1,
+                # Building, returning, and passing errors.
+                body("return Err(Error::Closed);"): 0,
+                body("let e = Error::Closed;"): 0,
+                body("match state { State::Closed => Err(Error::Closed), _ if fail(Error::Gone) => a() }"): 0,
+                body("r.map_err(Error::Io)?; x.ok_or(Error::Closed)?;"): 0,
+                body("if let Err(e) = r { return Err(e); }"): 0,
+                body("let r = Error::from(e) == f;"): 0,
+                own.format("let e = Self::Closed; true"): 0,
+                # `Self` in another type's impl, a constant, and printing.
+                "impl State { fn f(&self) -> bool { matches!(self, Self::Closed) } }": 0,
+                body("match id { RequestError::ID => a() }"): 0,
+                "impl fmt::Display for Error { fn fmt(&self) { match self { Self::Again => w(), Error::Bad => 0 }}}": 0,
+                # Comments, strings, and tests.
+                body('match s { "Error::Closed" => a() /* Error::Closed => */ }'): 0,
+                "#[cfg(test)]\nmod tests { " + body("matches!(e, Error::Closed)") + "}": 0,
+            },
+        )
+
+    def test_tokio_sync(self):
+        self.check(
+            lambda raw: scan.tokio_sync(code(raw)),
+            {
+                "use tokio::sync::mpsc;\n" + body("mpsc::channel(1)"): 1,
+                "use tokio::{sync::{mpsc, watch}, time};\n": 2,
+                "use tokio::sync;\n": 1,
+                body("tokio::sync::oneshot::channel(); ::tokio::sync::Notify::new()"): 2,
+                body("tokio::select! { _ = a => {} }"): 1,
+                "use tokio::select;\n" + body("select! { _ = a => {} }"): 1,
+                body("futures::select! { _ = a => {} }"): 1,
+                "use std::sync::mpsc;\nuse tokio::time;\n": 0,
+                "use crate::tokio_sync::mpsc;\n" + body("select(a, b)"): 0,
+                body('// tokio::sync::mpsc and select!\nlog("tokio::sync select!")'): 0,
+            },
+        )
+
+    def test_size_budgets(self):
+        self.check(
+            lambda raw: scan.size_budgets(code(raw)),
+            {
+                body("assert!(size_of::<T>() <= 64);"): 1,
+                body("assert!(std::mem::size_of::<Foo<u8>>() == 0x40, );"): 1,
+                body("assert!(a && size_of::<T>() < 128 * 1024 && b);"): 1,
+                body("assert!(size_of::<T>() as u64 <= 64u64)"): 1,
+                body("assert!(64 >= mem::size_of::<T>());"): 1,
+                body("assert!(size_of_val(&x) == 8);"): 1,
+                body("assert_eq!(size_of::<T>(), 24);"): 1,
+                body("debug_assert_eq!(size_of::<T>(), 24); const_assert_eq!(size_of::<T>(), 24);"): 2,
+                body('assert_eq!(24, size_of::<T>(), "why");'): 1,
+                "const _: () = assert!(size_of::<T>() == 16);\n": 1,
+                body("let size = std::mem::size_of::<T>(); assert!(size <= 56);"): 1,
+                body("{ let n = size_of::<T>(); f(n); } assert!(n == 4);"): 0,
+                body("let n = size_of::<T>(); assert!(x.n == 4);"): 0,
+                body("assert!(size_of::<T>() == 0);"): 0,
+                body("assert_eq!(size_of::<T>(), 0);"): 0,
+                body("assert!(size_of::<A>() == size_of::<B>());"): 0,
+                body("assert_eq!(size_of::<A>(), size_of::<B>());"): 0,
+                body("assert!(size_of::<T>() <= 2 * size_of::<usize>());"): 0,
+                body("assert!(size_of::<T>() <= MAX);"): 0,
+                body("assert!(align_of::<T>() == 8);"): 0,
+                body("assert!(len * size_of::<T>() <= 800);"): 0,
+                body("assert!(data.len() / size_of::<f32>() < 960);"): 0,
+                body("// size_of::<T>() == 8\n"): 0,
+            },
+        )
+
+
+# One hit for every ratchet, in library code.
+HITS = {
+    "spawn": "tokio::spawn(work());",
+    "interval": "kio::clock::interval(PERIOD);",
+    "version-branch": "if v.is_lite() {}",
+    "error-branch": "matches!(e, Error::Closed);",
+    "tokio-sync": "tokio::sync::Notify::new();",
+    "size-of": "assert!(size_of::<T>() <= 64);",
+}
+
+
+class ScanTest(unittest.TestCase):
+    def setUp(self):
+        temporary = ROOT / ".tmp"
+        temporary.mkdir(exist_ok=True)
+        self.dir = tempfile.TemporaryDirectory(dir=temporary)
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name)
+        for name in HITS:
+            self.write(f"sh/rs/{name}.allow", "")
+        self.library("lib", "pub fn f() {}\n")
+
+    def write(self, path: str, text: str):
+        (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / path).write_text(text)
+
+    def library(self, name: str, text: str):
+        self.write(f"rs/{name}/Cargo.toml", "")
+        self.write(f"rs/{name}/src/lib.rs", text)
+
+    def run_script(self, *args):
+        return subprocess.run(
+            [sys.executable, SCRIPT, "--root", self.root, *args], capture_output=True, text=True, check=False
+        )
+
+    def listed(self, name: str) -> list[str]:
+        self.assertEqual(self.run_script("--write").returncode, 0)
+        lines = (self.root / f"sh/rs/{name}.allow").read_text().splitlines()
+        return [line for line in lines if not line.startswith("#")]
+
+    def test_repo_passes(self):
+        result = subprocess.run([sys.executable, SCRIPT], cwd=ROOT, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_every_ratchet_is_enforced(self):
+        self.assertEqual(set(HITS), set(scan.RATCHETS))
+        self.assertEqual(self.run_script().returncode, 0)
+        for name, hit in HITS.items():
+            with self.subTest(name):
+                self.library("lib", body(hit))
+                noun = scan.RATCHETS[name].noun
+                for listed, error in {
+                    "": f"1 {noun}, 0 allowed",
+                    "rs/lib/src/lib.rs 1": "listed without a reason",
+                    "rs/lib/src/lib.rs 2 why": f"1 {noun}, 2 listed: lower its count",
+                    "rs/lib/src/lib.rs 1 why": None,
+                }.items():
+                    self.write(f"sh/rs/{name}.allow", listed + "\n")
+                    result = self.run_script()
+                    self.assertEqual(result.returncode, 1 if error else 0, result.stderr)
+                    self.assertIn(error or "", result.stderr)
+                self.assertEqual(self.listed(name), ["rs/lib/src/lib.rs 1 why"])
+                self.write(f"sh/rs/{name}.allow", "")
+
+    def test_scopes(self):
+        hits = body(" ".join(HITS.values()))
+        self.library("moq-net", hits)
+        self.library("moq-wire-lite", hits)
+        self.library("qmux", hits)
+        self.write("rs/lib/src/main.rs", hits)
+        self.write("rs/lib/src/tests.rs", hits)
+        self.write("rs/lib/target/debug/out.rs", hits)
+        protocol = [f"rs/{name}/src/lib.rs 1" for name in ("moq-net", "moq-wire-lite", "qmux")]
+        self.assertEqual(self.listed("version-branch"), [])
+        self.assertEqual(self.listed("error-branch"), protocol)
+        self.assertEqual(self.listed("tokio-sync"), protocol)
+        # Struct sizes are asserted in tests too.
+        self.assertEqual(self.listed("size-of"), ["rs/lib/src/main.rs 1", "rs/lib/src/tests.rs 1", *protocol])
+
+
+if __name__ == "__main__":
+    unittest.main()

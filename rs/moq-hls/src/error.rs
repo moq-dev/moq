@@ -207,9 +207,9 @@ pub enum Error {
 impl Error {
 	/// The HTTP status the origin answered with, if it answered with one at all.
 	///
-	/// The import loop consults it: a `503` on a playlist fetch is worth another pass, a `404` is
-	/// the origin's settled answer. Nothing else here is classified; a failure with no status falls
-	/// through to the backoff budget.
+	/// Import reads it where a fetch fails: a `503` on a playlist fetch is worth another pass, a
+	/// `404` is the origin's settled answer, and a failure with no status falls through to the
+	/// backoff budget.
 	pub fn status(&self) -> Option<u16> {
 		let Self::Http(err) = self else { return None };
 		err.downcast_ref::<reqwest::Error>()?
@@ -230,21 +230,6 @@ impl Error {
 	/// Whether no playlist can serve the range asked for, which a server answers with `400`.
 	pub fn is_range_refused(&self) -> bool {
 		matches!(self, Self::RangeTooLong | Self::UntimedTrack { .. })
-	}
-
-	/// Whether this is the source's settled answer, which another import pass cannot change.
-	///
-	/// A response that arrived is the server's answer, and only a narrow set of statuses invites
-	/// another attempt: request timeout, rate limit, and the gateway/overload statuses. Every other
-	/// status, `404` and `403` included, is settled, as is a playlist that had already ended when
-	/// the import joined it. A failure with no answer at all is left to the backoff budget.
-	pub(crate) fn settled(&self) -> bool {
-		match self {
-			Self::PlaylistEnded => true,
-			_ => self
-				.status()
-				.is_some_and(|status| !matches!(status, 408 | 429 | 502 | 503 | 504)),
-		}
 	}
 }
 

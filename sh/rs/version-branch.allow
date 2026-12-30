@@ -1,0 +1,7 @@
+# Protocol version branches left in library code outside moq-net, moq-wire*, and qmux.
+# Other crates may report a version, never branch on it: ask moq-net for the capability.
+# Each row is `<file> <count> <why it stays>`, which sh/rs/scan.py holds to its count (version-branch).
+# Remove one and lower its count. `python3 sh/rs/scan.py --write` rewrites the counts, keeping reasons.
+rs/moq-relay/src/cluster/beside.rs 1 predates this list: offers only moq-lite to the relay beside this one; ask moq-net for the capability it needs
+rs/moq-relay/src/websocket.rs 1 predates this list: only moq-lite runs over qmux-00, which has no Record layer; ask moq-net whether a version needs records
+rs/moq-tokio/src/websocket.rs 1 predates this list: only moq-lite runs over qmux-00, which has no Record layer; ask moq-net whether a version needs records

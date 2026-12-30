@@ -1,0 +1,117 @@
+# `tokio::sync` paths and `select!` left in library code, which waits and shares state through `kio`.
+# Every row predates this list unless its reason says otherwise.
+# Each row is `<file> <count> <why it stays>`, which sh/rs/scan.py holds to its count (tokio-sync).
+# Remove one and lower its count. `python3 sh/rs/scan.py --write` rewrites the counts, keeping reasons.
+rs/libmoq/src/api.rs 1 predates this list: `select!`
+rs/libmoq/src/audio.rs 2 predates this list: `oneshot`, `select!`
+rs/libmoq/src/auth.rs 2 predates this list: `oneshot`, `select!`
+rs/libmoq/src/bandwidth.rs 3 predates this list: `oneshot`, `select!`
+rs/libmoq/src/consume.rs 10 predates this list: `oneshot`, `select!`
+rs/libmoq/src/ffi.rs 1 predates this list: `select!`
+rs/libmoq/src/join.rs 2 predates this list: `select!`
+rs/libmoq/src/origin.rs 5 predates this list: `oneshot`, `select!`
+rs/libmoq/src/publish.rs 9 predates this list: `oneshot`, `watch`, `select!`
+rs/libmoq/src/server.rs 2 predates this list: `oneshot`, `select!`
+rs/libmoq/src/session.rs 2 predates this list: `select!`
+rs/libmoq/src/task.rs 1 predates this list: `oneshot`
+rs/libmoq/src/video.rs 2 predates this list: `oneshot`, `select!`
+rs/moq-audio/src/capture.rs 2 predates this list: `select!`
+rs/moq-audio/src/capture/buffer.rs 1 predates this list: `mpsc`
+rs/moq-audio/src/capture/channel.rs 1 predates this list: `mpsc`
+rs/moq-audio/src/capture/permission.rs 1 predates this list: `oneshot`
+rs/moq-audio/src/capture/pipewire.rs 1 predates this list: `oneshot`
+rs/moq-audio/src/capture/screencapture.rs 1 predates this list: `oneshot`
+rs/moq-audio/src/capture/wasapi.rs 1 predates this list: `oneshot`
+rs/moq-audio/src/encode/capture.rs 2 predates this list: `select!`
+rs/moq-audio/src/playback.rs 2 predates this list: `oneshot`
+rs/moq-audio/src/playback/driver.rs 4 predates this list: `oneshot`
+rs/moq-audio/src/playback/sink.rs 3 predates this list: `oneshot`
+rs/moq-auth/src/client.rs 1 predates this list: `select!`
+rs/moq-auth/src/guard.rs 2 predates this list: `select!`
+rs/moq-ffi/src/ffi.rs 15 predates this list: `oneshot`, `Mutex`, `watch`, `OwnedMappedMutexGuard`, `OwnedMutexGuard`, `select!`
+rs/moq-ffi/src/join.rs 1 predates this list: `select!`
+rs/moq-ffi/src/server.rs 30 predates this list: `oneshot`, `Mutex`, `mpsc`, `select!`
+rs/moq-ffi/src/video.rs 5 predates this list: `oneshot`, `select!`
+rs/moq-gst/src/sink/request_pad.rs 1 predates this list: `select!`
+rs/moq-gst/src/sink/session.rs 5 predates this list: `Notify`, `select!`
+rs/moq-gst/src/source/imp.rs 15 predates this list: `oneshot`, `watch`, `Notify`, `select!`
+rs/moq-relay/src/auth.rs 3 predates this list: `Notify`, `oneshot`, `select!`
+rs/moq-relay/src/auth/refresh.rs 3 predates this list: `select!`
+rs/moq-relay/src/cache.rs 2 predates this list: `select!`
+rs/moq-relay/src/cluster.rs 2 predates this list: `select!`
+rs/moq-relay/src/cluster/beside.rs 3 predates this list: `oneshot`, `select!`
+rs/moq-relay/src/cluster/config.rs 1 predates this list: `oneshot`
+rs/moq-relay/src/cluster/dial.rs 7 predates this list: `watch`, `select!`
+rs/moq-relay/src/cluster/link.rs 1 predates this list: `select!`
+rs/moq-relay/src/cluster/mesh.rs 1 predates this list: `watch`
+rs/moq-relay/src/cluster/remote.rs 4 predates this list: `select!`
+rs/moq-relay/src/cluster/start.rs 1 predates this list: `select!`
+rs/moq-relay/src/cluster/token.rs 6 predates this list: `watch`, `select!`
+rs/moq-relay/src/connection.rs 4 predates this list: `select!`
+rs/moq-relay/src/handoff.rs 5 predates this list: `oneshot`, `watch`, `select!`
+rs/moq-relay/src/kixel.rs 2 predates this list: `oneshot`, `select!`
+rs/moq-relay/src/listener.rs 1 predates this list: `select!`
+rs/moq-relay/src/listener/idle.rs 1 predates this list: `Notify`
+rs/moq-relay/src/relay.rs 15 predates this list: `watch`, `oneshot`, `select!`
+rs/moq-relay/src/session.rs 1 predates this list: `Notify`
+rs/moq-relay/src/shutdown.rs 13 predates this list: `watch`, `select!`
+rs/moq-relay/src/supervise.rs 1 predates this list: `select!`
+rs/moq-relay/src/uring.rs 4 predates this list: `mpsc`
+rs/moq-relay/src/web.rs 5 predates this list: `mpsc`, `select!`
+rs/moq-relay/src/web/rtmp.rs 1 predates this list: `mpsc`
+rs/moq-rtmp/src/dial.rs 6 predates this list: `select!`
+rs/moq-rtmp/src/server.rs 13 predates this list: `select!`
+rs/moq-rtsp/src/fake.rs 1 predates this list: `Mutex`
+rs/moq-shaper/src/ingress.rs 2 predates this list: `oneshot`, `watch`
+rs/moq-shaper/src/lib.rs 7 predates this list: `mpsc`, `watch`, `select!`
+rs/moq-srt/src/dial.rs 1 predates this list: `select!`
+rs/moq-srt/src/rate/egress.rs 1 predates this list: `select!`
+rs/moq-srt/src/server.rs 6 predates this list: `watch`, `mpsc`, `select!`
+rs/moq-srt/src/srt.rs 6 predates this list: `mpsc`, `oneshot`, `watch`, `select!`
+rs/moq-srt/src/ts/join.rs 1 predates this list: `select!`
+rs/moq-tokio/src/client.rs 1 predates this list: `select!`
+rs/moq-tokio/src/connection.rs 2 predates this list: `select!`
+rs/moq-tokio/src/failover.rs 1 predates this list: `select!`
+rs/moq-tokio/src/quic/backend.rs 2 predates this list: `OwnedSemaphorePermit`, `Semaphore`
+rs/moq-tokio/src/quic/driver/connection.rs 1 predates this list: `mpsc`
+rs/moq-tokio/src/quic/driver/endpoint.rs 1 predates this list: `mpsc`
+rs/moq-tokio/src/resolve.rs 1 predates this list: `select!`
+rs/moq-tokio/src/runtime/quic.rs 1 predates this list: `oneshot`
+rs/moq-tokio/src/server.rs 9 predates this list: `mpsc`, `select!`
+rs/moq-tokio/src/watch.rs 1 predates this list: `mpsc`
+rs/moq-tokio/src/worker/group.rs 11 predates this list: `Notify`, `mpsc`, `oneshot`, `select!`
+rs/moq-transcode/src/audio.rs 2 predates this list: `watch`, `select!`
+rs/moq-transcode/src/audio/codec.rs 2 predates this list: `broadcast`, `OwnedSemaphorePermit`
+rs/moq-transcode/src/config.rs 2 predates this list: `OwnedSemaphorePermit`, `Semaphore`
+rs/moq-transcode/src/feed.rs 1 predates this list: `broadcast`
+rs/moq-transcode/src/feed/h264.rs 1 predates this list: `broadcast`
+rs/moq-transcode/src/lib.rs 1 predates this list: `select!`
+rs/moq-transcode/src/pipeline.rs 2 predates this list: `watch`
+rs/moq-transcode/src/rung.rs 29 predates this list: `Semaphore`, `watch`, `OwnedSemaphorePermit`, `select!`
+rs/moq-transcode/src/thumbnail.rs 1 predates this list: `select!`
+rs/moq-transcode/src/warm.rs 1 predates this list: `watch`
+rs/moq-video/src/capture/avfoundation.rs 1 predates this list: `oneshot`
+rs/moq-video/src/capture/channel.rs 1 predates this list: `Notify`
+rs/moq-video/src/capture/cursor/sampler.rs 1 predates this list: `oneshot`
+rs/moq-video/src/capture/mod.rs 1 predates this list: `oneshot`
+rs/moq-video/src/capture/pipewire.rs 4 predates this list: `oneshot`
+rs/moq-video/src/capture/pump.rs 1 predates this list: `oneshot`
+rs/moq-video/src/capture/replaykit.rs 2 predates this list: `oneshot`
+rs/moq-video/src/capture/screencapture.rs 2 predates this list: `oneshot`
+rs/moq-video/src/decode/sink.rs 2 predates this list: `mpsc`, `oneshot`
+rs/moq-video/src/encode/capture.rs 5 predates this list: `select!`
+rs/moq-video/src/encode/sink.rs 2 predates this list: `mpsc`, `oneshot`
+rs/moq-video/src/frame/vulkan.rs 5 predates this list: `oneshot`
+rs/moq-video/src/frame/vulkan_test.rs 2 predates this list: `oneshot`
+rs/moq-video/src/worker.rs 2 predates this list: `mpsc`, `oneshot`
+rs/moq-watch/src/media.rs 6 predates this list: `select!`
+rs/moq-watch/src/video/decode.rs 4 predates this list: `select!`
+rs/moq-webrtc/src/client/whep.rs 2 predates this list: `select!`
+rs/moq-webrtc/src/egress.rs 5 predates this list: `mpsc`, `watch`, `select!`
+rs/moq-webrtc/src/ice/agent.rs 1 predates this list: `select!`
+rs/moq-webrtc/src/ice/wire.rs 3 predates this list: `mpsc`, `oneshot`, `select!`
+rs/moq-webrtc/src/rate/egress.rs 2 predates this list: `select!`
+rs/moq-webrtc/src/server/mod.rs 2 predates this list: `oneshot`, `select!`
+rs/moq-webrtc/src/server/mux.rs 2 predates this list: `mpsc`, `oneshot`
+rs/moq-webrtc/src/session.rs 3 predates this list: `select!`
+rs/moq-webrtc/src/task.rs 3 predates this list: `oneshot`, `select!`

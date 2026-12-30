@@ -8,7 +8,7 @@ Start with [doc/setup/repository.md](doc/setup/repository.md), check [VISION.md]
 
 - A reused broadcast, track, group, or frame identity keeps its published content, immutable metadata, and final end identical. Unfinished streams append only under new group or frame keys. New content gets a new identity. A violating publisher harms only its broadcast. Spend no cycles detecting or healing it. Only guarantee it never panics, costs unbounded work, or affects other broadcasts.
 - A cache serves declared `max_age` hits and reuses held content. It never invents content, skips, or ends, and resolves `Time`, `Oldest`, or `Live` locally only at a proven boundary (a `Prev` link, a finished group's `GROUP_END` span, `SUBSCRIBE_DROP(Permanent)`, or upstream `SUBSCRIBE_OK`). Otherwise ask upstream and wait.
-- Treat errors as opaque failures. Never branch on error variants for protocol or recovery control flow. Edge HTTP or FFI status mapping is fine.
+- In Rust binaries and other languages, treat errors as opaque failures. Never branch on error variants for protocol or recovery control flow. Edge HTTP or FFI status mapping is fine.
 - Bound peer-controlled holding and looping by spent credit or a documented limit well above real use.
 - Learn broadcast-live and peer-status changes through MoQ tracks, announcements, or session-auth verdicts, never polling or timer loops; add what MoQ lacks.
 - `moq-lite` and `moq-net` outrank `moq-transport` and other IETF drafts. Ignore requirements that add cost without clear benefit, and add no public API for IETF-only features.
@@ -22,7 +22,7 @@ Start with [doc/setup/repository.md](doc/setup/repository.md), check [VISION.md]
 # Public API & Releases
 
 - PRs target `main`; `release` is what ships (`RELEASE.md`). In `version.json`'s `additive` phase, keep published APIs compatible (`just api-diff --deny --changed=BASE`) and deprecate superseded names; in `breaking`, replace in place and delete deprecations and shims.
-- Nest related API, config, and output fields. Mirror names across Rust, JS, and bindings. Code outside `moq-net` may report protocol versions but never branch on them.
+- Nest related API, config, and output fields. Mirror names across Rust, JS, and bindings. Rust binaries and non-JS bindings may report protocol versions but never branch on them.
 - Prefer a module in an existing package. A path segment beginning with `.` hides it from announce discovery and grants that exclude hidden paths.
 - Never break or drop published wire versions. Unpublished `-wip` versions may change, and the newest and previous relay releases must interoperate during rollouts. Mark temporary non-wire migration shims for deletion at the next bump.
 

@@ -1,0 +1,8 @@
+# Struct sizes compared with a number, tests included. A budget on our own type breaks unrelated
+# changes, so only a layout someone else defines may be added.
+# Each row is `<file> <count> <why it stays>`, which sh/rs/scan.py holds to its count (size-of).
+# Remove one and lower its count. `python3 sh/rs/scan.py --write` rewrites the counts, keeping reasons.
+rs/kio/src/waiter/test.rs 1 bounds the waiter list every kio channel embeds, on 64-bit targets; predates this list
+rs/kuic-sock/src/udp/fuzz.rs 1 libc's `cmsghdr`, a foreign layout
+rs/moq-video/src/device/v4l2/jetson/nvbuf.rs 10 NVIDIA's `nvbufsurface.h` structs, a foreign ABI
+rs/moq-video/src/device/v4l2/jetson/sys.rs 4 the kernel's V4L2 structs, a foreign ABI
