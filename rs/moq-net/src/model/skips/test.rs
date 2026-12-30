@@ -73,6 +73,25 @@ fn sparse_skips_stay_within_the_pool() {
 	assert_eq!(skips.hole_end(2 * 9_999), Some(2 * 9_999 + 1), "the newest is kept");
 }
 
+/// Even without cache-pool pressure, retained skip runs stay capped at [`MAX_RUNS`], shedding the
+/// oldest runs first and keeping billing in step.
+#[test]
+fn sparse_skips_stay_bounded_without_pool_pressure() {
+	let (skips, pool) = bound(None);
+	let total = MAX_RUNS + 200;
+	for key in 0..total {
+		skips.learn(&runs([2 * key..2 * key + 1]));
+	}
+	assert_eq!(skips.billed(), MAX_RUNS * RUN_OVERHEAD);
+	assert_eq!(pool.used(), MAX_RUNS * RUN_OVERHEAD);
+	assert_eq!(skips.hole_end(0), None, "oldest run shed past MAX_RUNS");
+	assert_eq!(
+		skips.hole_end(2 * (total - 1)),
+		Some(2 * (total - 1) + 1),
+		"newest run retained"
+	);
+}
+
 /// A pool at capacity, a relay's normal state, sheds older runs for a harvest's debt but
 /// keeps the runs that harvest just learned until the next one.
 #[test]

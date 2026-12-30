@@ -1096,7 +1096,7 @@ impl Subscriber {
 					.is_settled()
 					.then(|| window.groups().map(std::borrow::Cow::Borrowed))
 					.flatten();
-				let placed = window.held();
+				let placed = window.is_settled().then(|| window.held());
 				let reader = Standing {
 					from,
 					handed,
@@ -1116,7 +1116,7 @@ impl Subscriber {
 				if cursor.record.crowded() {
 					let mut gaps = cursor.record.gaps();
 					cursor.look_up_gaps(&mut gaps);
-					cursor.record.judge_gaps(gaps, cursor.drops.is_some(), Some(placed));
+					cursor.record.judge_gaps(gaps, cursor.drops.is_some(), placed);
 				}
 			}
 			Inner::Resume(resume, logical) => {
@@ -1134,10 +1134,10 @@ impl Subscriber {
 	pub(crate) fn judge_current_gaps(&mut self, reports: bool) {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
-				let placed = cursor.filter.window.held();
+				let placed = cursor.filter.window.is_settled().then(|| cursor.filter.window.held());
 				let mut gaps = cursor.record.gaps();
 				cursor.look_up_gaps(&mut gaps);
-				cursor.record.judge_gaps(gaps, reports, Some(placed));
+				cursor.record.judge_gaps(gaps, reports, placed);
 			}
 			Inner::Resume(resume, logical) => {
 				resume.judge_current_gaps(&mut logical.record, reports);

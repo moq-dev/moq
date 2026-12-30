@@ -26,6 +26,10 @@ use crate::ledger;
 const RUN_OVERHEAD: u64 =
 	2 * (size_of::<Range<u64>>() + size_of::<(u64, (u64, u64))>() + size_of::<(u64, u64)>()) as u64;
 
+/// Hard ceiling on retained skip runs per logical track, matching `TrackState`'s final-drop
+/// bound so an under-capacity cache pool never grows `Skips` without bound.
+const MAX_RUNS: u64 = 1024;
+
 /// The skips any route copy of one logical track declared. Shared by the front and every reader.
 #[derive(Default)]
 pub(super) struct Skips(Mutex<State>);
@@ -93,6 +97,7 @@ impl Skips {
 			};
 		}
 		state.pay(floor);
+		state.trim();
 		let mut changed = state.changed.take();
 		drop(state);
 		changed.wake();
@@ -195,6 +200,29 @@ impl State {
 		let shed: Vec<Range<u64>> = (self.runs.iter())
 			.filter(|run| !fresh.contains(&run.start))
 			.take(self.debt.div_ceil(RUN_OVERHEAD).try_into().unwrap_or(usize::MAX))
+			.cloned()
+			.collect();
+		for run in shed {
+			self.runs.remove(run.clone());
+			self.changes.remove(run.start);
+			self.count -= 1;
+			if let Some((bill, _)) = &self.bill {
+				bill.sub(RUN_OVERHEAD);
+			}
+			self.debt = self.debt.saturating_sub(RUN_OVERHEAD);
+		}
+	}
+
+	/// Shed the lowest runs past [`MAX_RUNS`], keeping the newest skips and billing in step.
+	fn trim(&mut self) {
+		let excess = self.count.saturating_sub(MAX_RUNS);
+		if excess == 0 {
+			return;
+		}
+		let shed: Vec<Range<u64>> = self
+			.runs
+			.iter()
+			.take(excess.try_into().unwrap_or(usize::MAX))
 			.cloned()
 			.collect();
 		for run in shed {

@@ -981,7 +981,7 @@ impl Subscriber {
 			.is_settled()
 			.then(|| guard.window.groups().map(std::borrow::Cow::Borrowed))
 			.flatten();
-		let placed = guard.window.held();
+		let placed = guard.window.is_settled().then(|| guard.window.held());
 		// Nothing beside the logical record is given up, so whether it reports matters not.
 		let standing = super::super::record::Standing {
 			from,
@@ -995,7 +995,7 @@ impl Subscriber {
 		if record.crowded() {
 			let mut gaps = record.gaps();
 			guard.look_up_gaps(&mut gaps);
-			record.judge_gaps(gaps, reports, Some(placed));
+			record.judge_gaps(gaps, reports, placed);
 		}
 		// A copy's own record may hold gaps another route's groups fill in this one.
 		let exceeded = |copy: &Copy| matches!(&copy.sub, Sub::Ready(sub) if sub.exceeded().is_some());
@@ -1158,10 +1158,10 @@ impl Subscriber {
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "used by async publisher runs"))]
 	pub(in super::super) fn judge_current_gaps(&mut self, record: &mut super::super::record::Record, reports: bool) {
 		let guard = self.reader();
-		let placed = guard.window.held();
+		let placed = guard.window.is_settled().then(|| guard.window.held());
 		let mut gaps = record.gaps();
 		guard.look_up_gaps(&mut gaps);
-		record.judge_gaps(gaps, reports, Some(placed));
+		record.judge_gaps(gaps, reports, placed);
 	}
 }
 

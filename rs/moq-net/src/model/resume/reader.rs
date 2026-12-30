@@ -947,6 +947,10 @@ impl Reader {
 		waiter: &kio::Waiter,
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
 		self.window();
+		// A live join with no placed ranges yet does not want historical skips below its start.
+		if self.window.is_pending() && self.window.held().is_empty() {
+			return Poll::Pending;
+		}
 		let (start, end) = self.groups;
 		let span = start..end.unwrap_or(u64::MAX).max(start);
 		let groups = self.window.groups();
