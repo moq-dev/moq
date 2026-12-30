@@ -66,6 +66,8 @@ declare const track: import("@moq/net").Track.Producer;
 declare const track: import("@moq/net").Track.Producer;
 @@ js/json/README.md#3
 declare const track: import("@moq/net").Track.Producer;
+@@ js/kixel-net/README.md#1
+declare const token: string, request: Uint8Array;
 @@ js/msf/README.md#1
 declare const track: import("@moq/net").Track.Ordered;
 @@ js/qmux/README.md#2

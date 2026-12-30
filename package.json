@@ -41,6 +41,7 @@
 		"doc/.vitepress/api",
 		"js/common",
 		"js/net",
+		"js/kixel-net",
 		"js/qmux",
 		"js/clock",
 		"js/auth",

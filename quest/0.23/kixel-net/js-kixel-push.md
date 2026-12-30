@@ -22,7 +22,6 @@ Public API: push and listen on the kixel link in JS. Wire: none.
 
 ## Required
 
-- [Implement @kixel/net edge link and Service::Stream over kixel-00-wip in JS](/quest/0.23/kixel-net/js-kixel-net.md) - the browser client this adds a service to
 - [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - establishes the redesigned `@moq/net` Track and Group APIs that browser push builds on
 
 ## Related

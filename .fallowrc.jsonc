@@ -10,7 +10,7 @@
 		"js/common/*.ts",
 		"bench/browser/*.ts",
 		"bench/browser/page/*.ts",
-		"test/{datagram-tracks,max-age,stream-limits}/client.ts",
+		"test/{datagram-tracks,kixel-net,max-age,stream-limits}/client.ts",
 		"test/{drain/drain,receive-credit/sender,relay-fill/relay,stream-credit/driver,worklet/matrix}.ts",
 		"test/video/*.browser.ts",
 		"test/audio-properties.ts",

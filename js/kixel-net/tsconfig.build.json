@@ -1,0 +1,5 @@
+{
+	// Build-only variant of tsconfig.json that keeps tests out of dist/.
+	"extends": "./tsconfig.json",
+	"exclude": ["src/**/*.test.ts", "src/**/*.test-util.ts"]
+}

@@ -17,7 +17,3 @@ Steps:
 - Add Rust<->JS interop tests exercising `Service::Datagram` dial/accept through `moq-relay`, negative auth tests proving `publish`/`subscribe`-only grants are refused, and live grant narrowing closure. Run `just check`, `just drafts check`, and `just test interop --all`.
 
 Public API: `@kixel/net` `Service::Datagram` APIs. Wire: JS implementation of `Service::Datagram` framing on `kixel-00-wip`.
-
-## Required
-
-- [Implement @kixel/net and @moq/net over kixel-00-wip in JS](/quest/0.23/kixel-net/js-kixel-net.md) - provides `@kixel/net` for JS `datagram` parity

@@ -18,7 +18,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   listing options, `RouteMeta`, and route-drop closes broadcast),
   `routes-start-hidden` (compile-time visible), `group-finish-end`,
   `track-finish-unification`, `timestamp-explicit-epochs`, `kixel-net/*`
-  (`js-kixel-net`, `js-moq-over-kixel`, `js-kixel-push`,
+  (`js-moq-over-kixel`, `js-kixel-push`,
   `attr-and-node-cleanup`, `timing-only-metadata`, `lite-08-and-defaults`,
   `drop-moq-cluster`), `moq-publish`, `moq-publish-ietf`, `feedback-publish`,
   `remove-wire-min-age`, `relay-kixel-embedder-api`

@@ -23,24 +23,31 @@ use url::Url;
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Fail rather than hang.
-async fn within<T>(future: impl Future<Output = T>) -> T {
+pub(crate) async fn within<T>(future: impl Future<Output = T>) -> T {
 	kio::clock::timeout(TIMEOUT, future).await.expect("timed out")
 }
 
 /// Each admission, by the path it asked for.
 type Admitted = Arc<Mutex<Vec<(moq_auth::Request, lease::Producer)>>>;
 
-struct Running {
+pub(crate) struct Running {
 	urls: Vec<(Transport, Url)>,
-	admitted: Admitted,
-	trigger: moq_relay::shutdown::Trigger,
-	task: tokio::task::JoinHandle<()>,
-	_dir: tempfile::TempDir,
+	pub(crate) admitted: Admitted,
+	pub(crate) trigger: moq_relay::shutdown::Trigger,
+	pub(crate) task: tokio::task::JoinHandle<()>,
+	/// Holds the certificate, as `cert.pem`.
+	pub(crate) dir: tempfile::TempDir,
+}
+
+impl Running {
+	pub(crate) fn url(&self, transport: Transport) -> &Url {
+		&self.urls.iter().find(|(at, _)| *at == transport).unwrap().1
+	}
 }
 
 /// A relay on every transport, whose auth server grants everything and calls each connection by
-/// its path.
-async fn spawn(set: impl FnOnce(&mut Config)) -> Running {
+/// its path, though it refuses `/denied`.
+pub(crate) async fn spawn(set: impl FnOnce(&mut Config)) -> Running {
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().unwrap();
 	let (cert, key) = crate::certificate(dir.path());
@@ -71,6 +78,10 @@ async fn spawn(set: impl FnOnce(&mut Config)) -> Running {
 	let mut admissions = relay.admissions().expect("embedded auth");
 	tokio::spawn(async move {
 		while let Some(admission) = admissions.next().await {
+			if admission.request.path == "/denied" {
+				admission.refuse(moq_relay::auth::Error::Refused(moq_auth::Refusal::default()));
+				continue;
+			}
 			let all = moq_auth::Prefixes::all();
 			let mut grant = moq_auth::Grant::new(all.clone(), all.clone());
 			(grant.dial, grant.accept) = (all.clone(), all.clone());
@@ -91,7 +102,7 @@ async fn spawn(set: impl FnOnce(&mut Config)) -> Running {
 		admitted,
 		trigger,
 		task,
-		_dir: dir,
+		dir,
 	}
 }
 
@@ -99,9 +110,9 @@ async fn spawn(set: impl FnOnce(&mut Config)) -> Running {
 pub(crate) struct End {
 	link: moq_tokio::link::Link,
 	pub(crate) switch: Switch,
-	port: Port,
+	pub(crate) port: Port,
 	flows: datagram::Switch,
-	flow_port: datagram::Port,
+	pub(crate) flow_port: datagram::Port,
 	pushes: push::Switch,
 	pusher: push::Port,
 	/// What the relay says it runs.
@@ -109,7 +120,7 @@ pub(crate) struct End {
 }
 
 impl End {
-	async fn new(url: &Url, path: &str) -> Self {
+	pub(crate) async fn new(url: &Url, path: &str) -> Self {
 		let mut url = url.clone();
 		url.set_path(path);
 		Self::link(&crate::client(), url).await
@@ -154,7 +165,7 @@ impl End {
 		}
 	}
 
-	fn accept(&self, prefix: &str) -> Acceptor {
+	pub(crate) fn accept(&self, prefix: &str) -> Acceptor {
 		self.switch.accept(Claim::new(Path::new(prefix).unwrap())).unwrap()
 	}
 }
@@ -379,12 +390,7 @@ async fn tunnels_and_pushes_cross_io_uring_workers() {
 async fn links_outrank_moq(set: impl FnOnce(&mut Config)) {
 	use moq_tokio::quic::{driver, web};
 	let relay = spawn(set).await;
-	let url = &relay
-		.urls
-		.iter()
-		.find(|(at, _)| *at == Transport::WebTransport)
-		.unwrap()
-		.1;
+	let url = relay.url(Transport::WebTransport);
 	let mut tls = crate::insecure_tls();
 	tls.alpn_protocols = vec![b"h3".to_vec()];
 	let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

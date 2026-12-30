@@ -1,0 +1,42 @@
+{
+	"name": "@kixel/net",
+	"type": "module",
+	"version": "0.0.0",
+	"description": "The Kixel link in the browser: byte-stream tunnels and other services dialed by path, over one WebTransport or WebSocket connection.",
+	"keywords": [
+		"kixel",
+		"moq",
+		"webtransport",
+		"tunnel",
+		"networking"
+	],
+	"homepage": "https://doc.moq.dev/draft/kixel",
+	"bugs": "https://github.com/moq-dev/moq/issues",
+	"license": "(MIT OR Apache-2.0)",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/moq-dev/moq.git",
+		"directory": "js/kixel-net"
+	},
+	"engines": {
+		"node": ">=22.0.0"
+	},
+	"sideEffects": false,
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"scripts": {
+		"build": "rm -rf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",
+		"check": "bun check --no-script",
+		"test": "bun test --only-failures"
+	},
+	"dependencies": {
+		"@moq/clock": "workspace:^",
+		"@moq/qmux": "workspace:^",
+		"@moq/signals": "workspace:*"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.5.0",
+		"typescript": "7.1.2"
+	}
+}

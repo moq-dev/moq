@@ -49,6 +49,7 @@ mod goaway_cluster;
 mod handoff;
 mod hidden_cluster;
 mod implementation;
+mod js_links;
 mod lan_mesh;
 mod logs;
 mod memory;
