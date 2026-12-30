@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -115,6 +116,15 @@ class SelectTest(unittest.TestCase):
                 "os.write(fd, (' '.join(args) + '\\n').encode())\n"
             )
             just.chmod(0o755)
+            if action == "minimal":
+                # It runs Cargo itself, one crate at a time; `cargo metadata` stays real.
+                cargo = scratch / "cargo"
+                cargo.write_text(
+                    '#!/bin/sh\n[ "$1" = check ] || { PATH=${PATH#*:}; exec cargo "$@"; }\n'
+                    'echo "$CARGO_BUILD_WARNINGS $*" >>"$SELECT_CALLS"\n'
+                    'case "$*" in *"${FAIL_CRATE:-none}"*) exit 1 ;; esac\n'
+                )
+                cargo.chmod(0o755)
             if lock_seeds is not None:
                 # Stands in for the lockfile diff, which reads this checkout's own history.
                 python = scratch / "python3"
@@ -303,6 +313,42 @@ class SelectTest(unittest.TestCase):
         for action in ("lint", "test"):
             calls = self.selected("rs/moq-net/src/lib.rs", action=action, strict=True)
             self.assertFalse(any(call.startswith("rs send-depth") for call in calls), calls)
+
+    def test_gate_checks_each_library_alone_without_default_features(self):
+        def checked(path):
+            calls = self.selected(path, action="minimal", strict=True)
+            # Alone, since Cargo unifies the features of the packages one command selects, and the
+            # library again without its tests, whose dev-dependencies can turn features on.
+            shape = r"^deny check --locked --package \S+ --no-default-features (--lib|--all-targets)$"
+            for call in calls:
+                self.assertRegex(call, shape)
+            names = [name for call in calls if call.endswith(" --lib") for name in tested(call)]
+            self.assertEqual(
+                names, [name for call in calls if call.endswith(" --all-targets") for name in tested(call)]
+            )
+            self.assertEqual(len(names) * 2, len(calls), calls)
+            return set(names)
+
+        self.assertEqual(checked("rs/moq-webrtc/src/lib.rs") & {"moq-webrtc", "moq-hls"}, {"moq-webrtc"})
+        everything = checked("rs/justfile")
+        # Those Nightly's Features checks alone, and the ones a default feature gates.
+        shard = re.search(r"for crate in (.*); do", (ROOT / "rs/justfile").read_text()).group(1).split()
+        self.assertIn("moq-hls", shard)
+        self.assertLessEqual({*shard, "qmux", "moq-rtmp", "moq-tokio", "moq-webrtc"}, everything)
+        # A binary, and a crate without features.
+        self.assertFalse({"moq-cli", "workspace-hack", "workspace-features"} & everything)
+        self.assertLess(checked("rs/moq-mux/src/lib.rs"), everything)
+        self.assertIn("moq-hls", checked("rs/moq-mux/src/lib.rs"))
+        # A test target reaches no dependent.
+        self.assertEqual(checked("rs/moq-net/tests/send.rs"), {"moq-net"})
+
+    def test_minimal_check_reports_every_crate_that_fails(self):
+        with (
+            mock.patch.dict(os.environ, FAIL_CRATE="moq-hls"),
+            self.assertRaises(subprocess.CalledProcessError) as error,
+        ):
+            self.selected("rs/moq-hls/src/lib.rs", action="minimal", strict=True)
+        self.assertIn("--no-default-features: moq-hls (--lib) moq-hls (--all-targets)\n", error.exception.stderr)
 
     def test_send_depth_refuses_a_crate_it_does_not_prove(self):
         result = subprocess.run(

@@ -72,7 +72,15 @@ class QueryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"
         (self.repo / "sh").mkdir(parents=True)
-        for script in ("dispatch.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py", "workers.sh"):
+        for script in (
+            "dispatch.sh",
+            "local.sh",
+            "quest.sh",
+            "ls-files.sh",
+            "flake-inputs.py",
+            "workers.sh",
+            "rattle-rust.sh",
+        ):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         shutil.copytree(ROOT / "sh/dispatch.d", self.repo / "sh/dispatch.d")
         (self.repo / "sh/api-diff").mkdir()
@@ -295,9 +303,12 @@ class QueryTests(unittest.TestCase):
             path.unlink(missing_ok=True)
             path.write_text("#!/bin/sh\nexit 0\n")
             path.chmod(0o755)
-        # Dispatch reads the flake.lock diff itself, so that script stays real.
+        # Dispatch reads the flake.lock diff itself, so that script stays real, as does the one
+        # sh/rattle-rust.sh picks its harnesses with, on stdin.
         python = self.bin / "python3"
-        python.write_text(f'#!/bin/sh\n[ "$1" != sh/flake-inputs.py ] || exec {shutil.which("python3")} "$@"\n')
+        python.write_text(
+            f'#!/bin/sh\ncase "$1" in sh/flake-inputs.py | -) exec {shutil.which("python3")} "$@" ;; esac\n'
+        )
         path = self.bin / "just"
         path.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >>"$CALLS"\n' + just)
         path.chmod(0o755)
@@ -593,7 +604,12 @@ class QueryTests(unittest.TestCase):
             } & rust_all
 
         rust_local = {"rs lint-changed", "rs test-changed", "rs lint-targets-changed"}
-        rust_all = rust_local | {"rs doc-changed", "rs cross-lint-changed", "rs send-depth-changed"}
+        rust_all = rust_local | {
+            "rs doc-changed",
+            "rs cross-lint-changed",
+            "rs send-depth-changed",
+            "rs minimal-changed",
+        }
         self.change("rs/dep/src/lib.rs")
         # Local `just check` skips strict-only modules; each phase that passed
         # is remembered, and a failure never is.
@@ -668,7 +684,7 @@ class QueryTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = (self.root / "calls").read_text().splitlines()
-        strict = ("rs cross-lint-changed ", "rs send-depth-changed ", "api-diff ")
+        strict = ("rs cross-lint-changed ", "rs send-depth-changed ", "rs minimal-changed ", "api-diff ")
         self.assertFalse(any(call.startswith(strict) for call in calls), calls)
         # Explicitly naming rs_cross in CHECK_MODULES runs it even without CI_STRICT.
         (self.root / "calls").unlink()
@@ -992,7 +1008,7 @@ esac
                 self.env["CHECK_MODULES"] = filter
                 calls = self.run_ci("--all")
                 # These modules run recipes of rs/justfile too.
-                others = ("standalone-locks", "cross-lint-changed", "send-depth-changed", "bans")
+                others = ("standalone-locks", "cross-lint-changed", "send-depth-changed", "minimal-changed", "bans")
                 rs = [
                     call
                     for call in calls
@@ -1030,7 +1046,8 @@ esac
             "kt": "kt check",
             "locks": "rs standalone-locks --check",
             "py": "py check",
-            "rattle": "rattle",
+            "miri": "rattle-rust miri",
+            "rattle": "pinned quest test --only rattle ",
             "rust": "rs test-changed",
             "snippets": "python3 doc/lib/snippets/check.py rust",
             "swift": "swift check",
@@ -1054,8 +1071,8 @@ esac
             ("doc/lib/rs/index.md", "snippets"),
             ("doc/lib/samples.sh", "cpp cross depth go kt py rust swift"),
             ("doc/lib/snippets/rust.txt", "snippets"),
-            ("flake.lock", "biome cross depth flake swift tooling"),
-            ("flake.nix", "biome cross depth flake tooling"),
+            ("flake.lock", "biome cross depth flake miri swift tooling"),
+            ("flake.nix", "biome cross depth flake miri tooling"),
             ("go/wrapper/VERSION", "go tooling"),
             ("infra/example.nix", "flake"),
             ("js/common/no-double-cast.allow", "biome"),
@@ -1084,7 +1101,7 @@ esac
             ("rs/uniffi-bindgen/Cargo.toml", "cross depth flake locks py rust tooling"),
             ("rust-toolchain.toml", "cross depth flake rust snippets"),
             ("sh/rs/select.sh", "cross depth rust tooling"),
-            ("snek.toml", "rattle"),
+            ("snek.toml", "miri rattle"),
             ("swift/Sources/Moq/Moq.swift", "swift"),
             ("test/interop/clients/cpp/client", "cpp"),
             ("test/interop/clients/go/client", "go"),
@@ -1112,6 +1129,49 @@ esac
                 self.assertEqual(selected, set(expected.split()))
                 # The workflow lints gate every diff.
                 self.assertIn("gh check", calls)
+
+    def test_miri_runs_the_harnesses_a_diff_reaches(self):
+        for crate, deps in (("low", []), ("mid", ["low"]), ("alone", []), ("parity", ["mid"]), ("live_cases", ["low"])):
+            manifest = self.repo / f"rattle/{crate}/snek.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(f"deps = {json.dumps(deps)}\n")
+        for crate in ("cache", "route", "bridge", "ietf", "lite07", "lite08"):
+            manifest = self.repo / f"rattle/{crate}_cases/snek.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text("deps = []\n")
+        self.commit_base("snek.toml", "rattle/README.md")
+        # moq_sh always has a call to record.
+        self.change("infra/moq-sh/install.sh")
+        self.env["CHECK_MODULES"] = "rattle_miri moq_sh"
+        everything = ["parity", "live_cases"]
+        everything += [f"{crate}_cases" for crate in ("cache", "route", "bridge", "ietf", "lite07", "lite08")]
+        for path, crates, harnesses in (
+            ("rattle/low/src/lib.rt", "low", ["parity", "live_cases"]),
+            ("rattle/mid/src/lib.rt", "mid", ["parity"]),
+            ("rattle/lite08_cases/tests/flows.rs", "lite08_cases", ["lite08_cases"]),
+            ("rattle/alone/src/lib.rt", "alone", []),
+            ("rattle/README.md", None, []),
+            ("snek.toml", "", everything),
+            ("sh/rattle-rust.sh", "", everything),
+            ("flake.nix", "", everything),
+        ):
+            with self.subTest(path=path):
+                existed = (self.repo / path).exists()
+                before = (self.repo / path).read_bytes() if existed else b""
+                (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+                (self.repo / path).write_bytes(before + b"\n# edited\n")
+                # Locally each harness is a task, which quest runs or finds cached; the queue runs the recipe.
+                local = [call for call in self.run_ci() if "quest test" in call]
+                self.env["GITHUB_ACTIONS"] = "true"
+                queue = [call for call in self.run_ci() if call.startswith("rattle-rust")]
+                del self.env["GITHUB_ACTIONS"]
+                if existed:
+                    (self.repo / path).write_bytes(before)
+                else:
+                    (self.repo / path).unlink()
+                tasks = [word for call in local for word in call.split() if word.startswith("rattle_miri_")]
+                self.assertEqual(tasks, [f"rattle_miri_{harness}" for harness in harnesses])
+                self.assertEqual(queue, [] if crates is None else [f"rattle-rust miri {crates}".rstrip()])
 
     def test_an_edit_to_ported_rust_selects_the_crate_that_pins_it(self):
         pins = self.repo / "rattle/kio/ported.txt"

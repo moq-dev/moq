@@ -357,6 +357,193 @@ bash sh/local.sh just rattle
 bash sh/local.sh just rattle-rust
 """
 
+# Each Miri harness alone, over the crates its snek.toml reaches, so a cached pass covers exactly what ran.
+# sh/dispatch.d/rattle.sh names the ones a diff reaches, and sh/quest-tasks.test.py holds `paths` to those crates.
+# The flake pins the nightly, which the dev shell's derivation leaves out.
+[tests.rattle_miri_parity]
+tier = "pr"
+paths = [
+    "snek.toml",
+    "rattle/kio/",
+    "rattle/kixel_net/",
+    "rattle/kixel_node/",
+    "rattle/kixel_relay/",
+    "rattle/kixel_route/",
+    "rattle/moq_coding/",
+    "rattle/parity/",
+    "rattle/paths/",
+    "rattle/rangemap/",
+    "rattle/scope_view/",
+    "rattle/slab_store/",
+]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+run = "bash sh/local.sh just rattle-rust miri parity"
+
+[tests.rattle_miri_live_cases]
+tier = "pr"
+paths = ["snek.toml", "rattle/kio/", "rattle/live_cases/", "rattle/live_datagrams/", "rattle/live_track/", "rattle/slab_store/", "rattle/waiters/"]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+run = "bash sh/local.sh just rattle-rust miri live_cases"
+
+[tests.rattle_miri_cache_cases]
+tier = "pr"
+paths = ["snek.toml", "rattle/cache_cases/", "rattle/fetch_coalesce/", "rattle/group_cache/", "rattle/kio/", "rattle/rangemap/", "rattle/slab_store/"]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+run = "bash sh/local.sh just rattle-rust miri cache_cases"
+
+[tests.rattle_miri_route_cases]
+tier = "pr"
+paths = [
+    "snek.toml",
+    "rattle/health_monitor/",
+    "rattle/kio/",
+    "rattle/kixel_net/",
+    "rattle/kixel_node/",
+    "rattle/kixel_relay/",
+    "rattle/kixel_route/",
+    "rattle/paths/",
+    "rattle/route_cases/",
+    "rattle/route_node/",
+    "rattle/scope_view/",
+]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+run = "bash sh/local.sh just rattle-rust miri route_cases"
+
+[tests.rattle_miri_bridge_cases]
+tier = "pr"
+paths = [
+    "snek.toml",
+    "rattle/bridge_cases/",
+    "rattle/fetch_coalesce/",
+    "rattle/group_cache/",
+    "rattle/health_monitor/",
+    "rattle/kio/",
+    "rattle/kixel_net/",
+    "rattle/kixel_node/",
+    "rattle/kixel_relay/",
+    "rattle/kixel_route/",
+    "rattle/live_track/",
+    "rattle/paths/",
+    "rattle/rangemap/",
+    "rattle/route_node/",
+    "rattle/scope_view/",
+    "rattle/slab_store/",
+    "rattle/track_bridge/",
+    "rattle/track_reader/",
+    "rattle/waiters/",
+]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+run = "bash sh/local.sh just rattle-rust miri bridge_cases"
+
+[tests.rattle_miri_ietf_cases]
+tier = "pr"
+paths = [
+    "snek.toml",
+    "rattle/fetch_coalesce/",
+    "rattle/group_cache/",
+    "rattle/health_monitor/",
+    "rattle/ietf_cases/",
+    "rattle/kio/",
+    "rattle/kixel_net/",
+    "rattle/kixel_node/",
+    "rattle/kixel_relay/",
+    "rattle/kixel_route/",
+    "rattle/live_datagrams/",
+    "rattle/live_track/",
+    "rattle/moq_coding/",
+    "rattle/moq_wire_ietf/",
+    "rattle/moq_wire_ietf_data/",
+    "rattle/moq_wire_ietf_names/",
+    "rattle/moq_wire_ietf_session/",
+    "rattle/moq_wire_ietf_wire/",
+    "rattle/paths/",
+    "rattle/rangemap/",
+    "rattle/route_node/",
+    "rattle/scope_view/",
+    "rattle/slab_store/",
+    "rattle/track_bridge/",
+    "rattle/track_reader/",
+    "rattle/waiters/",
+]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nightly.sh", "vectors/protocol/"]
+run = "bash sh/local.sh just rattle-rust miri ietf_cases"
+
+[tests.rattle_miri_lite07_cases]
+tier = "pr"
+paths = [
+    "snek.toml",
+    "rattle/fetch_coalesce/",
+    "rattle/group_cache/",
+    "rattle/health_monitor/",
+    "rattle/kio/",
+    "rattle/kixel_net/",
+    "rattle/kixel_node/",
+    "rattle/kixel_relay/",
+    "rattle/kixel_route/",
+    "rattle/lite07_cases/",
+    "rattle/live_datagrams/",
+    "rattle/live_track/",
+    "rattle/moq_coding/",
+    "rattle/moq_wire_lite/",
+    "rattle/moq_wire_lite06/",
+    "rattle/moq_wire_lite07/",
+    "rattle/paths/",
+    "rattle/rangemap/",
+    "rattle/route_node/",
+    "rattle/scope_view/",
+    "rattle/slab_store/",
+    "rattle/track_bridge/",
+    "rattle/track_reader/",
+    "rattle/waiters/",
+]
+inputs = [
+    "flake.nix",
+    "flake.lock",
+    ".cargo/",
+    "sh/rattle-rust.sh",
+    "sh/rs/nightly.sh",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rs/kio/",
+    "rs/kixel-net/",
+    "rs/kongest/",
+    "rs/moq-crypto/",
+    "rs/moq-net/",
+    "rs/workspace-hack/",
+]
+run = "bash sh/local.sh just rattle-rust miri lite07_cases"
+
+[tests.rattle_miri_lite08_cases]
+tier = "pr"
+paths = [
+    "snek.toml",
+    "rattle/fetch_coalesce/",
+    "rattle/group_cache/",
+    "rattle/health_monitor/",
+    "rattle/kio/",
+    "rattle/kixel_moq/",
+    "rattle/kixel_net/",
+    "rattle/kixel_node/",
+    "rattle/kixel_relay/",
+    "rattle/kixel_route/",
+    "rattle/lite08_cases/",
+    "rattle/live_datagrams/",
+    "rattle/live_track/",
+    "rattle/moq_coding/",
+    "rattle/moq_lite08/",
+    "rattle/moq_lite08_wire/",
+    "rattle/paths/",
+    "rattle/rangemap/",
+    "rattle/route_node/",
+    "rattle/scope_view/",
+    "rattle/slab_store/",
+    "rattle/track_bridge/",
+    "rattle/track_reader/",
+    "rattle/waiters/",
+]
+inputs = ["flake.nix", "flake.lock", ".cargo/", "sh/rattle-rust.sh", "sh/rs/nightly.sh"]
+run = "bash sh/local.sh just rattle-rust miri lite08_cases"
+
 # The formal proofs, one task per crate (sh/dispatch.d/proofs.sh): the crate, the workspace crates its
 # build reads, and the pins. Each proof runs in its own flake shell, so unlike the other tasks'
 # it names flake.nix and flake.lock itself: the dev shell's derivation misses a change to those.

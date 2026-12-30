@@ -21,6 +21,9 @@ module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(
 # Separate target directories keep Cargo's lock out of the test lane.
 module rs_doc "${scope[rs]}" tools='cargo jq python3' compiles=check lane=rust parallel=rs_doc strict memo
 module rs_lint_targets "${scope[rs]}" tools='cargo jq python3' compiles=check lane=rust parallel=rs_lint_targets memo
+# Each selected library crate alone with `--no-default-features`, its tests included, which a workspace build hides by
+# unifying features. Strict, as each crate rebuilds its dependencies in a shape of its own.
+module rs_minimal "${scope[rs]}" tools='cargo jq python3' compiles=check lane=rust parallel=rs_minimal strict memo
 # Compile the Rust guide and README fences against the local crates, sharing Cargo's target.
 # A crate change can break a fence too, but selecting every rs/ diff cost the
 # queue a minute each; Weekly release's `just gate` catches that drift.
@@ -82,6 +85,7 @@ check_rs_target() {
 }
 check_rs_doc() { check_rs_target doc; }
 check_rs_lint_targets() { check_rs_target lint-targets; }
+check_rs_minimal() { check_rs_target minimal; }
 test_rs() { run just rs test-changed "$rs_list"; }
 fix_rs() { run just rs fix-changed "$rs_list"; }
 check_rs_snippets() { run bash sh/local.sh python3 doc/lib/snippets/check.py rust; }

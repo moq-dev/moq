@@ -2,9 +2,10 @@
 # Run `just rs check|check-test|lint|fix|test` on the crates a diff touches,
 # plus their dependents. `platform` is the Windows and macOS compile on those
 # hosts, `cross` lints for both from any host, and `send-depth` proves the
-# selected crates that sh/rs/send-depth.sh covers.
+# selected crates that sh/rs/send-depth.sh covers. `minimal` checks each library
+# crate alone without its default features.
 #
-# Usage: sh/rs/select.sh check|check-test|lint|lint-targets|doc|fix|test|sweep|platform|cross|send-depth|nvidia LISTFILE|--all
+# Usage: sh/rs/select.sh check|check-test|lint|lint-targets|doc|fix|test|sweep|platform|cross|send-depth|minimal|nvidia LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
 # workspace, as is a change to anything every crate is built or tested by, such
@@ -15,7 +16,7 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=../jq.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
-usage="usage: sh/rs/select.sh check|check-test|lint|lint-targets|doc|fix|test|sweep|platform|cross|send-depth|nvidia LISTFILE|--all"
+usage="usage: sh/rs/select.sh check|check-test|lint|lint-targets|doc|fix|test|sweep|platform|cross|send-depth|minimal|nvidia LISTFILE|--all"
 action=${1:?$usage}
 list=${2:?$usage}
 
@@ -469,6 +470,32 @@ case "$action" in
             exit 0
         fi
         just rs send-depth "${crates[@]}"
+        ;;
+    minimal)
+        # One command per crate, since Cargo unifies the features of the packages one command selects. Every library that
+        # declares features builds all its targets this way today. A crate whose tests need its default features gates them
+        # with `required-features` or `#[cfg(feature)]`, as moq-hls's do. The library also builds alone, since
+        # dev-dependencies can turn its features back on, as moq-mux's on itself does.
+        libraries=$(jq --binary -r --arg names "$names" --arg all "$packages" '
+            ($names | split(" ") | map(select(. != ""))) as $want
+            | .packages[]
+            | select(.name != "workspace-features" and (.features | length) > 0)
+            | select($all == "ALL" or (.name as $n | $want | index($n) != null))
+            | select(any(.targets[].kind[]; . == "lib" or . == "rlib" or . == "cdylib" or . == "staticlib"))
+            | "\(.name) \(.id)"' <<<"$metadata")
+        failed=()
+        while read -r name id; do
+            [[ -n "$name" ]] || continue
+            echo "rs: checking $name --no-default-features"
+            for targets in --lib --all-targets; do
+                CARGO_BUILD_WARNINGS=deny cargo check --locked --package "$id" --no-default-features "$targets" </dev/null ||
+                    failed+=("$name ($targets)")
+            done
+        done <<<"$libraries"
+        if ((${#failed[@]})); then
+            echo "error: these crates do not build with --no-default-features: ${failed[*]}" >&2
+            exit 1
+        fi
         ;;
     platform | cross)
         # The cross lint covers only the selected crates that name a platform,

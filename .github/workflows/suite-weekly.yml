@@ -626,6 +626,14 @@ jobs:
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Hand the corpus to fuzz-corpora
+        if: ${{ !cancelled() && steps.minimize.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: fuzz/corpus/${{ matrix.target }}
+          retention-days: 1
+          if-no-files-found: error
       - name: Preserve failure inputs
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -633,3 +641,38 @@ jobs:
           name: fuzz-${{ matrix.target }}
           path: fuzz/artifacts/
           if-no-files-found: ignore
+
+  # Every target's corpus in one cache, since Nightly's fuzz smoke runs many targets on a runner. A target that
+  # failed keeps the corpus it had.
+  fuzz-corpora:
+    name: Fuzz corpora
+    needs: fuzz
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Restore corpora
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpora-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpora-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Download this run's corpora
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: fuzz-corpus-*
+          path: fresh
+      - name: Replace each target's corpus
+        run: |
+          mkdir -p fuzz/corpus
+          for corpus in fresh/fuzz-corpus-*; do
+            target=${corpus#fresh/fuzz-corpus-}
+            rm -rf "fuzz/corpus/$target"
+            mv "$corpus" "fuzz/corpus/$target"
+          done
+      - name: Save corpora
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpora-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}

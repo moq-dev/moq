@@ -28,7 +28,20 @@ DOMAINS = {
         "dead_code": ["dead_code"],
     },
     "sh/dispatch.d/ffi.sh": {"go": ["go"], "c": ["c"], "cpp": ["cpp"], "py": ["py"], "kt": ["kt"]},
-    "sh/dispatch.d/rattle.sh": {"rattle": ["rattle"]},
+    "sh/dispatch.d/rattle.sh": {
+        "rattle": ["rattle"],
+        # Dispatch names the tasks a diff reaches; test_each_miri_task_reads_its_harness holds them.
+        "rattle_miri": [
+            "rattle_miri_parity",
+            "rattle_miri_live_cases",
+            "rattle_miri_cache_cases",
+            "rattle_miri_route_cases",
+            "rattle_miri_bridge_cases",
+            "rattle_miri_ietf_cases",
+            "rattle_miri_lite07_cases",
+            "rattle_miri_lite08_cases",
+        ],
+    },
     "sh/dispatch.d/gh.sh": {"tooling": []},
     "sh/dispatch.d/docs.sh": {"markdown": ["markdown"]},
     "sh/dispatch.d/nix.sh": {"nix": ["nix"]},
@@ -67,6 +80,8 @@ def scopes():
             assert found.keys() >= modules.keys(), path
             continue
         for name in modules:
+            if name == "rattle_miri":
+                continue
             if name == "rattle":
                 match = re.search(r"^rattle_scope='([^']*)'", text, re.M)
                 assert match, name
@@ -141,6 +156,30 @@ class QuestTasksTest(unittest.TestCase):
             with self.subTest(module=module):
                 tasks = self.tooling if module == "tooling" else MODULES[module]
                 self.assertEqual(self.uncovered(tasks, scope), [])
+
+    def test_each_miri_task_reads_its_harness(self):
+        # Exactly the crates whose change dispatch runs it for, so no cached pass covers a harness that did not run.
+        def harnesses(*crates):
+            command = ["bash", "sh/rattle-rust.sh", "miri", "--list", *crates]
+            return subprocess.run(command, cwd=ROOT, check=True, capture_output=True, text=True).stdout.split()
+
+        tasks = MODULES["rattle_miri"]
+        self.assertCountEqual([f"rattle_miri_{harness}" for harness in harnesses()], tasks)
+        crates = sorted(path.parent.name for path in (ROOT / "rattle").glob("*/snek.toml"))
+        reached = {crate: {f"rattle_miri_{harness}" for harness in harnesses(crate)} for crate in crates}
+        self.assertEqual(reached["kio"], set(tasks))
+        self.assertEqual(reached["lite08_cases"], {"rattle_miri_lite08_cases"})
+        for crate in crates:
+            with self.subTest(crate=crate):
+                source = f"rattle/{crate}/snek.toml"
+                self.assertEqual({task for task in tasks if self.covers(task, source)}, reached[crate])
+        for task in tasks:
+            with self.subTest(task=task):
+                harness = task.removeprefix("rattle_miri_")
+                self.assertEqual(self.tests[task]["run"], f"bash sh/local.sh just rattle-rust miri {harness}")
+                # What selects every harness. The dev shell's derivation leaves out the nightly the flake pins.
+                inputs = self.tests[task]["paths"] + self.tests[task]["inputs"]
+                self.assertLessEqual({"snek.toml", "sh/rattle-rust.sh", "flake.nix", "flake.lock"}, set(inputs))
 
     def test_tooling_matches_queue(self):
         # The queue runs every test sh/gh/tooling-tests.py finds; together the grouped tasks run the same.

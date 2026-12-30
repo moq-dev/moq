@@ -48,6 +48,59 @@ jobs:
     with:
       tier: nightly
 
+  # A minute of every fuzz target, so a parser or wire regression surfaces within a day. Weekly fuzzes each for 5 to 15
+  # minutes, and is the only writer of the corpora this starts from. A shard's targets come from the shims themselves,
+  # so a new one joins without an entry here.
+  fuzz-smoke:
+    name: Fuzz smoke (${{ matrix.shard }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nix
+      - name: Restore Weekly's corpora
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpora-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpora-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Fuzz
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+        # Consecutive targets, as each crate's seeds take a build of their own. Every target runs even when one
+        # fails. The low per-input timeout is Weekly's.
+        run: |
+          failed=()
+          index=0
+          shims=(fuzz/fuzz_targets/*/*.rs)
+          for shim in "${shims[@]}"; do
+            ((index++ * SHARDS / ${#shims[@]} == SHARD)) || continue
+            target=$(basename "$shim" .rs)
+            echo "::group::$target"
+            nix develop .#rs --command just rs fuzz "$target" -- -max_total_time=60 -timeout=10 || failed+=("$target")
+            echo "::endgroup::"
+          done
+          if ((${#failed[@]})); then
+            echo "::error::fuzz targets failed: ${failed[*]}"
+            exit 1
+          fi
+      - name: Preserve failure inputs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-smoke-${{ matrix.shard }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
   route-proof:
     name: Route proof (Agda)
     runs-on: ubuntu-24.04-arm

@@ -73,6 +73,10 @@ doc-changed $LIST:
 lint-targets-changed $LIST:
     sh/rs/select.sh lint-targets "$LIST"
 
+# Check each library crate a changed-file list reaches alone, without its default features.
+minimal-changed $LIST:
+    sh/rs/select.sh minimal "$LIST"
+
 # Like `check-test`, but only the crates in a changed-file list plus their dependents.
 check-test-changed $LIST:
     sh/rs/select.sh check-test "$LIST"

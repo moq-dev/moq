@@ -75,4 +75,6 @@ export PATH="$sysroot/bin:$PATH"
 # Fail here before an overflow becomes a hard error on stable.
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-D recursion_depth_exceeding_limit"
 
-cargo fuzz "$action" --fuzz-dir fuzz "$target" "${corpora[@]}" "$@"
+# cargo-fuzz's one codegen unit takes rustc 11 GB for moq-net alone, which ends a 16 GB hosted runner; 16 take 7 GB and a
+# third of the time.
+cargo fuzz "$action" --fuzz-dir fuzz --codegen-units 16 "$target" "${corpora[@]}" "$@"
