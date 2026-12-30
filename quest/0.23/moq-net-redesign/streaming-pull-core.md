@@ -8,7 +8,7 @@ Non-goals: refactoring `rattle/moq_lite08*` or `rattle/kixel_moq` wire framing o
 
 ## Plan
 
-Runs in parallel with [spec-lite08-unified-subscribe.md](/quest/0.23/moq-net-redesign/spec-lite08-unified-subscribe.md) (ahead of [wire-lite08-unified-subscribe.md](/quest/0.23/moq-net-redesign/wire-lite08-unified-subscribe.md)).
+Runs ahead of [wire-lite08-unified-subscribe.md](/quest/0.23/moq-net-redesign/wire-lite08-unified-subscribe.md).
 
 Decided 2026-12-29 (maintainer, `/quest-plan`):
 - ✅ Eliminate both inter-group and intra-group HoLB in Rattle core pulls: deliver cached and out-of-order upstream groups immediately without blocking on missing/slower keys, and stream frames of in-progress pulled groups immediately to all readers sharing a lane before the upstream group completes (rejected: keeping group-granular buffering in `fetch_coalesce` / `group_cache`).
@@ -57,7 +57,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Unify moq-lite-08 and kixel-00 onto streaming SUBSCRIBE without FETCH](/quest/0.23/moq-net-redesign/spec-lite08-unified-subscribe.md) - normative wire specification running in parallel
 - [Refactor moq_lite08 and kixel_moq to unified streaming SUBSCRIBE](/quest/0.23/moq-net-redesign/wire-lite08-unified-subscribe.md) - wires unified `SUBSCRIBE` and uni `GROUP` streaming onto this core
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - ships these crates in `rs/moq-net`
 

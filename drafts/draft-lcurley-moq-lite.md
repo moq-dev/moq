@@ -47,7 +47,7 @@ informative:
 
 moq-lite is a real-time 1-to-N live content delivery protocol over QUIC, WebTransport, and QMux.
 It splits data into Broadcasts, Tracks, Groups, and Frames so relays can fan out, cache, prioritize, and drop stale content without head-of-line blocking or inspecting application payloads.
-Version 08 splits live delivery (`SUBSCRIBE`) from bounded reads of the past (`FETCH`), links each Group to the one before it so a cache can prove what it holds, and leaves relay routing to other protocols.
+Version 08 unifies live, cached, historical, and metadata reads onto single-range `SUBSCRIBE` delivering every Group on its own unidirectional stream, links each Group to the one before it so a cache can prove what it holds, and leaves relay routing to other protocols.
 
 --- note_Note_to_Readers
 
@@ -62,7 +62,7 @@ Submit an [issue](https://github.com/moq-dev/moq/issues) or [PR](https://github.
 
 # Introduction
 moq-lite is a streamlined companion to MoQ Transport {{moqt}} built for live media and real-time applications.
-Rather than multiplexing control messages over shared streams with request IDs, moq-lite maps each transaction (subscription, fetch, track listing, auth grant, bandwidth probe) onto its own bidirectional QUIC stream, uses one ordered unidirectional stream per peer for discovery, and serves each live Group on its own unidirectional stream.
+Rather than multiplexing control messages over shared streams with request IDs, moq-lite maps each transaction (subscription, track listing, auth grant, bandwidth probe) onto its own bidirectional QUIC stream, uses one ordered unidirectional stream per peer for discovery, and serves each Group on its own unidirectional stream.
 
 The protocol is payload-agnostic: relays cache, fan out, prioritize, and expire content without knowing codecs, containers, or encryption keys.
 It is spoken between a client and a relay, or directly between two endpoints.
@@ -101,10 +101,7 @@ A Track is identified by a unique UTF-8 name within a Broadcast.
 A Track is either a **Track of Groups** or a **datagram Track** ({{datagrams}}), fixed for its lifetime.
 The two kinds occupy separate namespaces, so a datagram Track and a Track of Groups may share a name.
 
-A subscriber reads a Track of Groups in two ways:
-
-- [SUBSCRIBE](#subscribe-stream) follows the live edge forward, each Group on a stream of its own.
-- [FETCH](#fetch-stream) reads a bounded span of what already exists, in order on one stream.
+A subscriber reads a Track of Groups with [SUBSCRIBE](#subscribe-stream), naming a single span of live, cached, or historical Groups, each delivered on its own unidirectional stream, or requesting metadata alone.
 
 ## Group {#group}
 A Group is an append-only sequence of Frames addressed by its **Group Key**, which is its frame 0's timestamp in the Track's `Timescale`, or a counter from `0` when `Timescale = 0`.
@@ -124,7 +121,7 @@ Prev {
 
 - `0x0` **First**: no Group exists below this one.
 - `0x1` **Unknown**: the sender does not know what lies below, if anything.
-- `0x2` **Group**: `Prev Key` is the highest Key the publisher used below this one, for a Group or for one it later [skipped](#subscribe-skip). No Group exists between the two.
+- `0x2` **Group**: `Prev Key` is the highest Key the publisher used below this one, for a Group or for one it later [skipped](#subscribe-drop). No Group exists between the two.
 
 `Prev Key` MUST be less than the Group Key; a message that breaks this, or any other `Prev Type`, is a `PROTOCOL_VIOLATION`.
 The original publisher knows its predecessor and SHOULD NOT send `Unknown`.
@@ -193,7 +190,8 @@ Bindings 3 and 4 negotiate them with a nonzero `max_datagram_frame_size`, on `qm
 There, a datagram written to the underlying connection is delivered reliably and in order, so loss comes only from endpoints dropping queued datagrams, such as under backpressure.
 Authentication of the underlying connection is out of scope.
 
-An endpoint SHOULD give its peer credit for at least 3 concurrent bidirectional streams (`Auth`, `Subscribe`, `Fetch`) and 3 unidirectional streams (`Setup`, `Announce`, `Goaway`) alongside Group Streams.
+An endpoint SHOULD give its peer credit for at least 2 concurrent bidirectional streams (`Auth`, `Subscribe`) and 3 unidirectional streams (`Setup`, `Announce`, `Goaway`) alongside Group Streams.
+A publisher MUST allocate unidirectional stream credit across Group Streams by subscription priority ({{prioritization}}) while reserving headroom for live Groups and control streams (`Setup`, `Announce`, `Goaway`), so historical backfill cannot starve live delivery or control traffic.
 
 ## Stream Termination
 To avoid half-open bidirectional streams, when either endpoint closes its send side (`FIN`), the peer MUST also close its send side, except where a stream's own rules let the other direction go on.
@@ -235,12 +233,12 @@ Unrecognized codes MUST be treated as unspecified errors (never inferred as auth
 | `0x32` | `GROUP_TOO_LARGE` | Group exceeded what the resetting endpoint can keep. |
 | `0x33` | `NOT_FOUND` | Requested group, track, or broadcast absent. |
 | `0x34` | `OLD` | Group outlived `Max Delay` ({{expiration}}). |
-| `0x35` | `EVICTED` | Current group evicted under memory pressure (re-fetchable). |
+| `0x35` | `EVICTED` | Current group evicted under memory pressure (retryable). |
 | `0x36` | `UNROUTABLE` | No route to broadcast, or upstream serving session ended. |
 | `0x37` | `WRONG_SIZE` | Frame payload length disagreed with declared size. |
 | `0x38` | `FRAME_TOO_LARGE` | Frame exceeded receiver payload limit. |
 | `0x39` | `TIMESTAMP_MISMATCH` | A frame or `GROUP_END_AT` timestamp out of order with its Group's other frames or a neighboring Group's. Terminal: a retry carries the same timestamps. |
-| `0x3A` | `SKIP` | Group Stream reset for a Group the publisher retracted: no Group will ever exist at this Key ({{subscribe-skip}}). |
+| `0x3A` | `SKIP` | Group Stream reset for a Group the publisher retracted: no Group will ever exist at this Key ({{subscribe-drop}}). |
 | `0x3B` | `UNAUTHORIZED` | Request outside active authorization scope (session stays up). |
 
 Use `SESSION_CLOSED` when tearing down streams for a closing session, and `UNROUTABLE` when tearing down downstream streams because an upstream session ended.
@@ -255,38 +253,28 @@ Bidirectional and unidirectional types are numbered apart.
 | ID | Stream | Creator |
 |---:|:-------|:--------|
 | `0x2` | Subscribe | Subscriber |
-| `0x3` | Fetch | Subscriber |
 | `0x4` | Probe | Subscriber |
 | `0x7` | Auth | Either |
 | `0x8` | Tracks | Subscriber |
 | `0x9` | Datagrams | Subscriber |
 
 ### Subscribe {#subscribe-stream}
-A subscription delivers a Track from its live edge forward.
-It never reaches back: Groups from before it are read with [FETCH](#fetch-stream).
+A subscription reads a single span of a Track's Groups (live, cached, historical, or metadata alone), with every delivered Group carried on its own unidirectional [Group Stream](#group-stream).
 
-Subscriber sends `SUBSCRIBE`, then any number of `SUBSCRIBE_UPDATE`s.
-Publisher answers with one `SUBSCRIBE_OK` ahead of anything else on the stream, which it sends as soon as it knows the Track and its live edge, without waiting for a Group to exist.
+Subscriber sends `SUBSCRIBE`, then any number of `SUBSCRIBE_UPDATE`s (for both open-ended and bounded subscriptions; `Start` and `End` stay immutable).
+Subscriber FIN stops further updates without stopping delivery (a subscriber MAY FIN immediately behind `SUBSCRIBE`).
+To cancel, the subscriber resets the stream or sends `STOP_SENDING`, which also ends the subscription's Group Streams.
+
+Publisher answers with one `SUBSCRIBE_OK` ahead of anything else on the stream, sent immediately as soon as it knows the Track and resolves the span, without waiting for a Group to exist (even on an empty live Track for open-ended or future-bounded subscriptions).
+It ignores any `SUBSCRIBE_UPDATE` arriving after its own FIN.
 A refusal (missing track, ended broadcast, unserved claim) MUST promptly reset the stream with a typed code instead ({{resolution}}).
 
-- **Delivery**: the publisher opens one [Group Stream](#group-stream) for each Group from `SUBSCRIBE_OK.Live Key` up. A `Position` Start asks for the first of them from a later frame on ({{migration}}).
-- **Missing Groups**: when the subscriber may never read the `GROUP` of one of those Groups, the publisher names it in [SUBSCRIBE_DROP](#subscribe-drop), or in [SUBSCRIBE_SKIP](#subscribe-skip) if the original publisher retracted it. It SHOULD do so as soon as it gives the Group up.
-- **End of Track**: once the Track has ended and each Group Stream of the subscription is acknowledged or reset, the publisher sends `SUBSCRIBE_END` and an immediate FIN. Nothing follows it, so by then every missing Group is named.
-- **Subscriber FIN**: a FIN stops further updates without stopping delivery. To cancel, the subscriber resets the stream, which also ends the subscription's Group Streams.
-
-### Fetch {#fetch-stream}
-A fetch reads a bounded span of a Track's existing Groups, and keeps no state once answered.
-
-Subscriber sends `FETCH`.
-It MAY FIN right behind it, or keep its side open to send any number of `FETCH_UPDATE`s and FIN once it has no more; a FIN never cancels, a reset or `STOP_SENDING` does.
-Publisher answers on the same stream with one `FETCH_OK`, then any number of `FETCH_GROUP` and `FETCH_MISSING`, and a FIN.
-It ignores a `FETCH_UPDATE` that arrives after that FIN.
-A refusal resets the stream as for `SUBSCRIBE`.
-
-- **Span**: `FETCH_OK` says which span of Keys the answer covers, `[Resolved Start, Resolved End)`. The publisher sends the Groups in it in the requested `Order`, each at most once.
-- **Accounting**: every Key in the span is that of a `FETCH_GROUP`, or is proven empty by what the answer carries ({{caching}}), or is named in `FETCH_MISSING`.
-- **No waiting for content**: a fetch never waits for a Group or frame that is yet to be produced. A Group that is still open is answered with its frames so far, and `Incomplete`; a subscriber that wants the rest as it is written follows with a `Position` Start.
-- **Metadata only**: a `Max Groups` of 0 asks for `FETCH_OK` alone: the Track's properties, and where the span lies.
+- **Delivery**: the publisher opens one [Group Stream](#group-stream) per Group in the span, out of order as soon as each Group is available, streaming frames as they arrive without waiting for the Group or any neighbor to finish. Open Groups inside a bounded span (`End != None`) stream live until `GROUP_END`, `GROUP_END_AT`, bare `FIN`, or reset. A `Position` Start asks for the first Group from a later frame on ({{migration}}). Concurrency is bounded by transport flow control, not protocol-imposed ordering.
+- **Metadata only (`Mode = Info`)**: the publisher sends `SUBSCRIBE_OK`, opens zero Group Streams, and closes immediately with `SUBSCRIBE_END` + `FIN` if the Track has ended or bare `FIN` if it may still be live.
+- **Missing Groups**: when a Key or span in the subscription will not be delivered on a Group Stream, or when the subscriber may never read its `GROUP` message, the publisher names it in [SUBSCRIBE_DROP](#subscribe-drop) (`Reason = Permanent` when proven empty or retracted, `Reason = Retryable` when dropped, evicted, expired, or unavailable on this subscription). It SHOULD do so as soon as it gives the Group up.
+- **End of Track (`SUBSCRIBE_END` + `FIN`)**: once the Track itself has ended and every Group Stream of the subscription is acknowledged or reset, the publisher sends `SUBSCRIBE_END` and an immediate `FIN`. Nothing follows it, so by then every missing Group in the span has been named.
+- **Bounded / `Info` completion (bare `FIN`)**: after `SUBSCRIBE_OK` on a bounded (`End != None`) or `Mode = Info` subscription, once every Key in the span has settled and every Group Stream of the subscription is acknowledged or reset, a bare `FIN` (without `SUBSCRIBE_END`) means the requested span (or `Info` probe) is complete while the Track may still be live. Bare `FIN` on an open-ended non-`Info` subscription before `SUBSCRIBE_END` is a `PROTOCOL_VIOLATION`.
+- **Subscriber span accounting**: `Mode = Info` completes immediately on control termination with zero Group Streams. For bounded `Payload` or `Timing` subscriptions, because a transport may acknowledge a Group Stream before the subscriber's application reads its header, a subscriber MUST NOT treat a bounded control `FIN` as complete until every Key in `[start_floor, Resolved End)` is accounted for by received Group Streams (including their `Prev` links and explicit ends), `SUBSCRIBE_DROP` spans, and any `SUBSCRIBE_END` (which proves all Keys above `Last Key`, or all Keys if absent, empty). Here `start_floor` is `Resolved Start` when present, or the requested `Start` floor when `Resolved Start` is absent (`0` for `Oldest`, `Latest`, or `LiveBack`; `Start` for `Key`, `Position`, or `Time`). When the span is empty (`Resolved End` absent or `start_floor >= Resolved End`), zero Group Streams are opened and control termination completes it immediately. Publishers prove empty gaps inside the span with `Prev` links or `SUBSCRIBE_DROP` (`Reason = Permanent`).
 
 ### Tracks {#tracks-stream}
 Subscriber sends `TRACKS` to discover a Broadcast's publisher-produced Tracks (not on-demand tracks; listing never creates tracks).
@@ -346,17 +334,18 @@ The recipient ranks everything it learned on the session as draining, and closes
 The sender MAY close the session with `GOAWAY_TIMEOUT` once `Timeout` passes.
 
 ### Group {#group-stream}
-Opened by a publisher for each live Group of a subscription: `GROUP`, its frames, and `GROUP_END` or `GROUP_END_AT` + `FIN` if [complete](#group-end).
+Opened by a publisher for each Group (live, cached, or historical) of a subscription: `GROUP`, its frames, and `GROUP_END` or `GROUP_END_AT` + `FIN` if [complete](#group-end).
 A `FIN` alone says the Group is incomplete: the publisher gave up the rest of it.
+Publishers SHOULD open Group Streams out of order as soon as each Group is available and forward frames as they arrive without waiting for the Group or any neighbor to finish.
 
 A stream from `Frame Start = 0` carries at least frame 0 before its end; a stream from a later `Frame Start` MAY end the Group immediately.
 A publisher MUST NOT open two Group Streams for the same Group on one subscription.
 Bytes after `GROUP_END` or `GROUP_END_AT` are a malformed Track.
 
 When resetting a Group Stream after sending `GROUP`, a publisher SHOULD use `RESET_STREAM_AT` {{reliable-reset}} with `Reliable Size` covering the `GROUP` message whenever the peer negotiated it over QUIC or QMux.
-Any other reset may lose that message, including every reset over WebTransport, where browsers may discard unread data even if `RESET_STREAM_AT` was negotiated, so the publisher MUST also name the Group on the Subscribe Stream.
+Any other reset may lose that message, including every reset over WebTransport, where browsers may discard unread data even if `RESET_STREAM_AT` was negotiated, so the publisher MUST also name the Group in [SUBSCRIBE_DROP](#subscribe-drop) on the Subscribe Stream.
 
-A publisher out of peer stream credit MAY reset its lowest-priority Group Stream with `TOO_FAR_BEHIND` (subscribers wanting the remainder fetch the Group).
+A publisher out of peer stream credit MAY reset its lowest-priority Group Stream with `TOO_FAR_BEHIND` (subscribers wanting the remainder open a new bounded `SUBSCRIBE`, or resume from `Position`).
 Both peers MAY reset or stop a Group Stream at any time without affecting the session; a publisher does not name a Group the subscriber stopped.
 
 ## Datagrams {#datagrams}
@@ -421,7 +410,7 @@ A second live `ANNOUNCE_START` for an already-live `(path, Identity, Minted)` on
 - **Loops**: an endpoint MUST NOT send a claim back over the session it learned it from. Claims carry nothing that would reveal a longer one, so relays SHOULD exchange claims over moq-lite only where their topology has no cycle, and otherwise use a protocol that routes, such as {{kixel}}.
 
 ## Resolution {#resolution}
-Requests (`SUBSCRIBE`, `FETCH`, `TRACKS`, and `DATAGRAMS`) resolve against the claims covering the requested path that match the requested `Identity` ({{target}}):
+Requests (`SUBSCRIBE`, `TRACKS`, and `DATAGRAMS`) resolve against the claims covering the requested path that match the requested `Identity` ({{target}}):
 
 1. **Longest covering prefix**: a claim's effective prefix is its shown path less `Above` ({{announce-start}}). Only the longest prefix tier is consulted; claims over the same prefix form one tier, wherever each is shown.
 2. **Terminal refusals**: refusals never fall through to shorter prefixes and are never retried on sibling claims. Advertisers signal capacity by withdrawing or repricing claims.
@@ -440,7 +429,7 @@ Relays MUST NOT announce a path merely because they resolved it; producers SHOUL
 # Delivery
 
 ## Prioritization {#prioritization}
-Publishers SHOULD schedule Group Streams, fetches, and datagrams by priority (within QUIC implementation limits).
+Publishers SHOULD schedule Group Streams and datagrams by priority (within QUIC implementation limits), allocating unidirectional stream credit by subscription priority with reserved headroom for live Groups and control streams ({{transports}}).
 
 - **Priority**: the subscriber's `Priority` (signed, default `0`, changed at any time by an update) takes precedence over `Publisher Priority` (unsigned, midpoint `128`, immutable, used for ties and relay upstream fan-in). Higher is more urgent for both.
 - **Order**: among a Track's Groups at one priority, `Descending` (`0x0`) sends the newest first, shedding backlog under congestion, and `Ascending` (`0x1`) the oldest first, draining it. It affects transmission order only.
@@ -450,32 +439,36 @@ Subscribers MUST tolerate Groups that arrive out of order.
 
 ## Expiration {#expiration}
 A live Group expires once `Max Delay` has passed since a later Group first arrived at this hop, or `Publisher Max Age` if that is shorter.
-The latest Group never expires, and a fetch never expires a Group for `Max Delay`.
+The latest Group never expires.
 
-When a Group expires, the publisher resets its [Group Stream](#group-stream) with `OLD`, or names the Group in `SUBSCRIBE_DROP` if it never opened one.
+`Max Delay` applies only to live Groups at or above the subscription's live threshold on open-ended (`End = None`) or future-waiting (`End = Key`, `BeforeKey`, or `Time`) subscriptions; it MUST NOT expire historical Groups strictly below that threshold or any Group on a snapshot-bounded (`End = Latest` or `BeforeLatest`) subscription.
+That live threshold is:
+
+- `Group Key` (`G`) for an open-ended `Start = Position(G, Frame Start)` failover subscription, so stale reconnect backlog from `G` onward still expires under `Max Delay`.
+- The live edge resolved at subscription join (`Largest Key`, or the first Group to arrive if the Track had none) for all other Starts (`Oldest`, `Key`, `Time`, `LiveBack`, `Latest`, and bounded `Position`).
+
+When a Group expires, the publisher resets its [Group Stream](#group-stream) with `OLD`, or names the Group in [SUBSCRIBE_DROP](#subscribe-drop) (`Reason = Retryable`) if the subscriber may never read its `GROUP` message.
 A subscriber that already read the complete Group keeps it unaffected: the reset arrives too late to cut it.
 
 A relay asks upstream for the largest `Max Delay` of its subscribers, and applies each one's own to it.
 
-`Publisher Max Age` also bounds how long a Group stays in a cache after a later one arrived or it was fetched; a publisher MAY evict sooner under memory pressure.
+`Publisher Max Age` also bounds how long a Group stays in a cache after a later one arrived or it was read; a publisher MAY evict sooner under memory pressure.
 A value of `0 ms` caches only the latest Group.
 
 ## Joining Behind the Live Edge {#live-join}
-A subscriber that wants up to `D` milliseconds of the past ahead of the live edge sends two requests at once: `SUBSCRIBE` with a `Latest` Start, and `FETCH` from `LiveBack(D)` to `BeforeLatest`.
-
-The two resolve apart, so a Group may start in between.
-Once both are answered, a gap between the fetch's `Resolved End` (Key `0` when absent) and the subscription's `Live Key` is read with one more `FETCH`, from the first and up to `BeforeKey` of the second, as far as it lies within `D`.
-
-A subscription that later wants more of the past sends another `FETCH`; it never changes where the subscription started.
+A subscriber that wants up to `D` milliseconds of the past and then the live edge sends one `SUBSCRIBE` with `Start = LiveBack(D)` and `End = None`.
+Historical Groups strictly below the live edge stream concurrently with live Groups without expiring under `Max Delay` ({{expiration}}).
+A subscriber that later wants earlier history opens a separate bounded `SUBSCRIBE`; a subscription's `Start` and `End` stay immutable.
 
 ## Moving a Subscription {#migration}
 A subscriber MAY move a subscription to another session or claim that carries the same `(Identity, Minted)` pair (including at a higher `Epoch`), as when its session drains.
 It MUST NOT join content of different pairs.
 
-It names the first frame it lacks with a `Position` Start, so that nothing it holds is sent again: `(Group Key, Frame Start)` for a Group it holds part of, or frame `0` of the next.
+For a live or bounded span, it names the first frame it lacks with a `Position` Start, so that nothing it holds is sent again: `(Group Key, Frame Start)` for a Group it holds part of, or frame `0` of the next.
+If an open-ended subscription is still backfilling historical Groups below its live edge, the subscriber resumes the live portion with an open-ended `Position` Start at the first live frame it lacks (so historical gaps are neither resent nor expired under `Max Delay`, {{expiration}}), and reads any remaining historical gaps or partial historical Groups with separate bounded `SUBSCRIBE`s.
 
 - A publisher that has yet to receive that frame accepts and waits: the subscriber may be ahead of it.
-- A publisher that cannot serve the Group from that frame starts with the first later one it can, and names what it passed over in `SUBSCRIBE_DROP`.
+- A publisher that cannot serve the Group from that frame starts with the first later one it can, and names what it passed over in [SUBSCRIBE_DROP](#subscribe-drop) (`Reason = Retryable`, or `Permanent` if proven empty).
 - A relay that holds nothing of the Group asks its own upstream for the same Position. The copy this gives it lacks the start of the Group, so it never answers a request for the start.
 
 The subscriber MAY hold on to its first subscription until the second catches up, and ignores frames it already has.
@@ -495,7 +488,7 @@ It MUST NOT invent a Group, a skip, or an end; whatever it cannot prove it asks 
 It proves things from what it received:
 
 - A **complete** Group, held from frame 0 through its end.
-- An **empty Key**: a skip proves it of the Key or span it names. The `Prev` of a Group or skip proves it of every Key strictly between `Prev Key` and its own, or for `First` of every Key below its own; it says nothing of whether `Prev Key` itself is empty. An explicit end proves it of every other Key in its Group's span.
+- An **empty Key**: a `SUBSCRIBE_DROP` with `Reason = Permanent` proves it of every Key in `[Start Key, End Key)`. The `Prev` of a Group proves it of every Key strictly between `Prev Key` and its own, or for `First` of every Key below its own; it says nothing of whether `Prev Key` itself is empty. An explicit end proves it of every other Key in its Group's span.
 - The **end of the Track**, from `SUBSCRIBE_END` or `Track End`: every Key above the last Group is empty.
 
 Two Groups are **linked** when every Key between them is proven empty, and a Group is **first** when every Key below it is.
@@ -511,7 +504,7 @@ From these, a cache answers a request locally by the first row that applies, and
 | `Time(t)` | complete Group `A` with Key `<= t`, the last of an ended Track | `A` if its end is implicit, else no Group |
 | `Time(t)` | the lowest Group held is first, with Key `> t` | that Group |
 
-The same proofs settle the rest of a fetch's span: a cache serves the complete Groups and empty Keys in it, and asks upstream for the others.
+The same proofs settle the rest of a subscription's span: a cache streams held Groups and proven empty spans immediately on their own Group Streams or via `SUBSCRIBE_DROP` (`Reason = Permanent`) while asking upstream in parallel for the rest, forwarding frames of pulled Groups as they arrive without waiting for a Group or any missing neighbor to finish.
 
 `LiveBack(D)` on a timed Track becomes a `Time` once a live subscription tells the cache the newest timestamp.
 On a scale-less one it is answered only from Groups that arrived live, linked down to one that a later Group replaced more than `D` ago, or to the first.
@@ -519,7 +512,7 @@ On a scale-less one it is answered only from Groups that arrived live, linked do
 An incomplete Group proves no end.
 A cache keeps the frames it has of one, but asks upstream for the Group, and serves its own copy only when nothing upstream can answer.
 Only the original publisher itself knows that a Group stays incomplete.
-`SUBSCRIBE_DROP`, and `FETCH_MISSING` with Reason `Gone`, speak for one request alone and MUST NOT be cached.
+A `SUBSCRIBE_DROP` with `Reason = Retryable` speaks for one subscription alone and MUST NOT be cached as empty.
 
 
 # Wire Format
@@ -535,13 +528,13 @@ Only the original publisher itself knows that a Group stays incomplete.
 ## Message Length {#message-length}
 Most messages begin with `Message Length (i)` giving the payload bytes that follow (excluding the length varint itself).
 It MUST be `Message Length <= 65,535` bytes (receivers MAY reject longer messages from the length prefix alone; `SETUP` MUST close with `PROTOCOL_VIOLATION` if longer).
-A `Type (i)` precedes it in every message on Announce and Auth Streams, and in the publisher's answers on Subscribe, Fetch, Tracks, and Datagrams Streams.
-The subscriber's messages on those four have none, as their order tells them apart: the first is the request (`SUBSCRIBE`, `FETCH`, `TRACKS`, or `DATAGRAMS`), and each later one its update (`SUBSCRIBE_UPDATE`, `FETCH_UPDATE`, or `DATAGRAMS_UPDATE`).
+A `Type (i)` precedes it in every message on Announce and Auth Streams, and in the publisher's answers on Subscribe, Tracks, and Datagrams Streams.
+The subscriber's messages on those three have none, as their order tells them apart: the first is the request (`SUBSCRIBE`, `TRACKS`, or `DATAGRAMS`), and each later one its update (`SUBSCRIBE_UPDATE` or `DATAGRAMS_UPDATE`).
 [Frames](#frames) have neither.
 
 Decode errors (field/length mismatch, forbidden values, unknown types or flags) on Setup, Announce, Goaway, or any bidirectional stream MUST close the session with `PROTOCOL_VIOLATION`.
 Truncated streams terminate only that stream (except Setup, Announce, Goaway, and Auth).
-Malformed `GROUP` messages and frames reset only their Group Stream, except as {{prev}} says, and frames that are malformed on a Fetch Stream reset only that.
+Malformed `GROUP` messages and frames reset only their Group Stream, except as {{prev}} says.
 
 ## STREAM_TYPE {#stream_type}
 ~~~
@@ -668,7 +661,7 @@ ANNOUNCE_END Message {
   Lost (8),               ; 0 = publisher withdrew, 1 = path/grant lost
 }
 ~~~
-Retraction does not disturb in-flight subscriptions or prevent fetches of stored content.
+Retraction does not disturb in-flight subscriptions or prevent bounded subscriptions to stored content.
 
 ### ANNOUNCE_UPDATE {#announce-update}
 ~~~
@@ -691,7 +684,7 @@ Non-empty `Identity` pins that stream (`UNROUTABLE` if absent).
 These fields mean the same wherever they appear, and any value not listed is a `PROTOCOL_VIOLATION`:
 
 - `Priority (i8)` and `Order (8)`: see {{prioritization}}. `Order` is `0x0` = Descending or `0x1` = Ascending.
-- `Mode (8)`: `0x0` = Payload, `0x1` = [Timing](#timing).
+- `Mode (8)`: `0x0` = Payload, `0x1` = [Timing](#timing), `0x2` = Info (metadata and span resolution only; zero Group Streams).
 - `Prev`: see {{prev}}.
 
 A span of Keys, as `Start Key` and `End Key`, excludes `End Key`; one with `End Key <= Start Key` is a `PROTOCOL_VIOLATION`.
@@ -712,7 +705,7 @@ Track Info {
 ~~~
 
 - **Publisher Max Age**: see {{expiration}}.
-- **Refresh / Refresh Interval**: when omitting both, the Track never refreshes. A `Latest` Start requests a new Group if the newest Group's bytes after frame 0 exceed `Refresh * frame_0_bytes` (or always if `Refresh` is absent); an explicit `SUBSCRIBE_UPDATE.Refresh` requests regardless of ratio when `Refresh Interval` is set (else like a `Latest` Start). Requests wait until `Refresh Interval` has elapsed on the local monotonic clock since the newest Group arrived/started, coalesce until a newer Group arrives, never stall delivery of the newest cached Group, and propagate upstream via `SUBSCRIBE_UPDATE.Refresh`.
+- **Refresh / Refresh Interval**: when omitting both, the Track never refreshes. An open-ended (`End = None`) non-`Info` subscription with a `Latest` or `LiveBack` Start requests a new Group if the newest Group's bytes after frame 0 exceed `Refresh * frame_0_bytes` (or always if `Refresh` is absent); an explicit `SUBSCRIBE_UPDATE.Refresh` requests regardless of ratio when `Refresh Interval` is set (else like a `Latest` or `LiveBack` Start). Requests wait until `Refresh Interval` has elapsed on the local monotonic clock since the newest Group arrived/started, coalesce until a newer Group arrives, never stall delivery of the newest cached Group, and propagate upstream via `SUBSCRIBE_UPDATE.Refresh`.
 - **Deflate**: the frames of each Group form one DEFLATE stream {{moqflate}}, and each carries its `Inflated Size` ({{frames}}).
 - **Ext**: see {{ext}}.
 
@@ -727,16 +720,39 @@ SUBSCRIBE Message {
   Track Name (s),
   Priority (i8),
   Order (8),
-  Start Type (8),         ; 0x0 = Latest, 0x1 = Position
-  [Group Key (i)],        ; present iff Position
-  [Frame Start (i)],      ; present iff Position
+  Mode (8),               ; 0x0 = Payload, 0x1 = Timing, 0x2 = Info
+  Start Kind (8),
+  [Start (i)],            ; present iff Start Kind is 0x1, 0x2, 0x3, or 0x5
+  [Frame Start (i)],      ; present iff Start Kind == 0x5
+  End Kind (8),
+  [End (i)],              ; present iff End Kind >= 0x3
   Max Delay opt(i),       ; ms, absent = unlimited
-  Mode (8),
 }
 ~~~
 
-- `0x0` **Latest**: starts at the publisher's latest Group, or at the first one to exist.
-- `0x1` **Position**: starts at frame `Frame Start` of the Group at exactly `Group Key`, and goes on with every later Group ({{migration}}).
+| Start Kind | Name | The span starts at |
+|-----:|:------------|:----------|
+| `0x0` | Oldest | the lowest Group the publisher can serve |
+| `0x1` | Key | the first Group at or above `Start` |
+| `0x2` | Time | the Group whose [span](#group-end) holds `Start`, or else the next one |
+| `0x3` | LiveBack | the Group that was live `Start` milliseconds behind the live edge |
+| `0x4` | Latest | the publisher's latest Group, or the first one to exist |
+| `0x5` | Position | frame `Frame Start` of the Group at `Start` (`Group Key`), then every later Group ({{migration}}) |
+
+| End Kind | Name | The span ends with |
+|-----:|:------------|:----------|
+| `0x0` | None | open-ended; follows the Track until it ends |
+| `0x1` | Latest | the latest Group at the time of the answer |
+| `0x2` | BeforeLatest | the Group before the latest at the time of the answer |
+| `0x3` | Key | the last Group at or below `End` |
+| `0x4` | BeforeKey | the last Group below `End` |
+| `0x5` | Time | the last Group with a Key at or below `End` |
+
+`LiveBack` counts back from the newest frame timestamp of the latest Group, rounding up to whole `Timescale` ticks, and then is a `Time`.
+On a scale-less Track it starts at the oldest Group that a later one replaced no longer than that ago, by arrival at the publisher that resolves it, or at the latest Group.
+
+`End = Key` and `End = Time` specify the exclusive bound `End + 1`; `End = BeforeKey` specifies `End`.
+An `End` whose exclusive bound exceeds the maximum value representable in `opt(i)` (`2^64 - 2`) MUST close the session with `PROTOCOL_VIOLATION` (`End >= 2^64 - 2` for `Key` or `Time`, or `End == 2^64 - 1` for `BeforeKey`).
 
 ### SUBSCRIBE_UPDATE {#subscribe-update}
 ~~~
@@ -748,7 +764,7 @@ SUBSCRIBE_UPDATE Message {
   Refresh opt(i),         ; a Group Key
 }
 ~~~
-Restates every field, replacing the last.
+Applies to both open-ended and bounded subscriptions (`Start` and `End` stay immutable) and restates every field, replacing the last.
 A wider `Max Delay` brings back no Group that already expired.
 
 `Refresh` asks for a Group at or above the Key it names: one above the publisher's latest Group is a refresh request ({{track-info}}), and one that is not has been met.
@@ -759,16 +775,23 @@ SUBSCRIBE_OK Message {
   Type (i) = 0x0,
   Message Length (i),
   Track Info (..),
-  Live Key opt(i),
+  Resolved Start opt(i),
+  Resolved End opt(i),
   Track End opt(i),
+  Largest Key opt(i),
 }
 ~~~
 
-- `Live Key` is the lowest Key this subscription delivers: that of the Track's latest Group at the time of the answer for `Latest`, and that of the Group asked for, or of a later one the publisher can deliver, for `Position`. It is absent when the Track has no Group yet, and the subscription then delivers every one.
+- `Resolved Start` is where the subscription starts: absent when the Track has no Group yet or no existing Group satisfies `Start`; otherwise `Start` for `Key`, `Group Key` (or the first later Group the publisher can deliver) for `Position` (both absent at the reserved Key `2^64 - 1`), the latest Group's Key at the time of the answer for `Latest`, and the Key of the Group `Start Kind` leads to for `Oldest`, `Time`, and `LiveBack`.
+- `Resolved End` is where a bounded subscription stops, exclusive: absent for `End = None`; `End + 1` for `Key` and `Time`, and `End` for `BeforeKey` (concrete and unclamped, waiting live when above `Largest Key` or on an empty Track); `Largest Key + 1` for `Latest` and `Largest Key` for `BeforeLatest`, resolving immediately against the current live edge (and absent with `Resolved Start` absent when the Track has no Group yet, yielding an empty span closed by bare `FIN` or `SUBSCRIBE_END` + `FIN`). A present `Resolved End` on `End = None`, or a missing or mismatched `Resolved End` on `Key`, `BeforeKey`, or `Time`, is a `PROTOCOL_VIOLATION`.
 - `Track End` is present once the Track has ended: one more than the Key of its last Group, or `0` if it had none.
+- `Largest Key` is the Key of the Track's latest Group at the time of the answer, absent when the Track has none or when a relay answering from cache does not know it.
 
-A relay takes both from what a live subscription it already has to the Track tells it now, and asks upstream when that does not settle them; it never takes them from a cache.
-It resolves `Live Key` anew for each subscription: the one an earlier upstream subscription was answered with says where that one started, not where the live edge is.
+On an empty open-ended (`End = None`) or future-bounded (`End = Key`, `BeforeKey`, or `Time`) live Track, the publisher still sends `SUBSCRIBE_OK` immediately (`Resolved Start` and `Largest Key` absent, concrete `Resolved End` if bounded) and delivers future Groups as they arrive.
+On `Mode = Info`, the publisher sends `SUBSCRIBE_OK`, opens zero Group Streams, and closes immediately with `SUBSCRIBE_END` + `FIN` (if the Track ended) or bare `FIN` (if it may still be live).
+
+A relay takes `Largest Key` only from upstream or a live subscription to the Track, and resolves `Resolved Start`, `Resolved End`, and `Largest Key` anew for each subscription (never reusing an earlier upstream subscription's `Resolved Start` as the current live edge).
+It MAY answer a bounded request from its cache without `Largest Key` (and without a `Track End` it does not know of) only when neither `Start` nor `End` names a live-edge anchor (`LiveBack`, `Latest`, or `BeforeLatest`) and the cache can prove the boundaries ({{caching}}).
 A subscriber MAY receive a Group Stream before `SUBSCRIBE_OK`, and holds it until then.
 
 ### SUBSCRIBE_END {#subscribe-end}
@@ -780,8 +803,8 @@ SUBSCRIBE_END Message {
   End Ts opt(i),          ; that Group's End, absent unless explicit
 }
 ~~~
-The Track has ended.
-A Group with a Key above `Last Key` makes the Track malformed, without closing the session.
+The Track itself has ended; followed immediately by a `FIN` on the Subscribe Stream ({{subscribe-stream}}).
+A Group with a Key above `Last Key` (or any Group when `Last Key` is absent) makes the Track malformed, without closing the session.
 
 ### SUBSCRIBE_DROP {#subscribe-drop}
 ~~~
@@ -789,140 +812,13 @@ SUBSCRIBE_DROP Message {
   Type (i) = 0x2,
   Message Length (i),
   Start Key (i),
-  End Key (i),            ; exclusive
-}
-~~~
-The subscription will not deliver the Groups in this span, if any: they expired, were evicted, or never reached the publisher.
-A Group Stream the subscriber already read or is reading stands.
-
-It says nothing about whether those Groups exist, so a subscriber that still wants one fetches it.
-A relay passes one on to its own subscribers only for Groups it cannot deliver by other means.
-
-### SUBSCRIBE_SKIP {#subscribe-skip}
-~~~
-SUBSCRIBE_SKIP Message {
-  Type (i) = 0x3,
-  Message Length (i),
-  Key (i),
-  Prev (..),              ; as in a Group at Key
-}
-~~~
-The original publisher retracted the Group at `Key`, and will never create one there.
-Only that publisher originates a skip; relays forward and cache it.
-
-A publisher that retracts a Group sends this on each subscription the Group belongs to, and resets the Group's open streams with `SKIP`.
-A receiver ends its readers of that Group with `SKIP` and frees any copy that is not complete.
-A complete copy contradicts the skip, and is kept.
-
-### FETCH {#fetch}
-~~~
-FETCH Message {
-  Message Length (i),
-  Broadcast Path (s),
-  Identity (b),
-  Minted (8),
-  Track Name (s),
-  Priority (i8),
-  Order (8),
-  Mode (8),
-  Start Kind (8),
-  [Start (i)],            ; absent iff Start Kind == 0x0
-  End Kind (8),
-  [End (i)],              ; absent iff End Kind <= 0x1
-  Max Groups opt(i),      ; absent = unlimited
+  End Key (i),            ; exclusive (End Key <= Start Key -> PROTOCOL_VIOLATION)
+  Reason (8),             ; 0x0 = Permanent, 0x1 = Retryable
 }
 ~~~
 
-| Start Kind | Name | The span starts at |
-|-----:|:------------|:----------|
-| `0x0` | Oldest | the lowest Group the publisher can serve |
-| `0x1` | Key | the first Group at or above this Key |
-| `0x2` | Time | the Group whose [span](#group-end) holds this timestamp, or else the next one |
-| `0x3` | LiveBack | the Group that was live this many milliseconds behind the live edge |
-
-| End Kind | Name | The span ends with |
-|-----:|:------------|:----------|
-| `0x0` | Latest | the latest Group |
-| `0x1` | BeforeLatest | the one before the latest |
-| `0x2` | Key | the last Group at or below this Key |
-| `0x3` | BeforeKey | the last Group below this Key |
-| `0x4` | Time | the last Group with a Key at or below this timestamp |
-
-`LiveBack` counts back from the newest frame timestamp of the latest Group, rounding up to whole `Timescale` ticks, and then is a `Time`.
-On a scale-less Track it starts at the oldest Group that a later one replaced no longer than that ago, by arrival at the publisher that resolves it, or at the latest Group.
-
-`Max Groups` limits the span to that many Groups, counted in the requested `Order`.
-A value of `0` (wire `1`) sends none of them, and leaves the span as it would be without a limit.
-
-### FETCH_UPDATE {#fetch-update}
-~~~
-FETCH_UPDATE Message {
-  Message Length (i),
-  Priority (i8),
-}
-~~~
-
-### FETCH_OK {#fetch-ok}
-~~~
-FETCH_OK Message {
-  Type (i) = 0x2,
-  Message Length (i),
-  Track Info (..),
-  Resolved Start opt(i),
-  Resolved End opt(i),
-  Track End opt(i),
-  Largest Key opt(i),
-}
-~~~
-
-- `Resolved Start` is where the span starts: the Key itself for `Key`, and otherwise the Key of the Group that `Start Kind` leads to, absent when there is none.
-- `Resolved End` is where the span stops, exclusive: one more than the value given for `Key` and `Time`, that value for `BeforeKey`, one more than the latest Group's Key for `Latest`, and that Key for `BeforeLatest`, but never above `Largest Key + 1` where that is present. It is absent when the Track has no Group.
-- `Track End` is as in `SUBSCRIBE_OK`.
-- `Largest Key` is the Key of the Track's latest Group. It is absent when the Track has none, or when the publisher does not know it.
-
-When a `Max Groups` above 0 cuts the span short, `Resolved End` is one more than the Key of the last Group it lets through in `Ascending` order, and `Resolved Start` is that Group's Key in `Descending` order.
-
-The span is empty when `Resolved Start` is absent, or not below `Resolved End`.
-A relay takes `Largest Key` only from upstream or a live subscription to the Track.
-It MAY answer from its cache without one, and without a `Track End` it does not know of, unless the request names `LiveBack`, `Latest`, or `BeforeLatest`, which it cannot resolve without knowing the live edge.
-
-### FETCH_GROUP {#fetch-group}
-~~~
-FETCH_GROUP Message {
-  Type (i) = 0x0,
-  Message Length (i),
-  Group Key (i),
-  Prev (..),
-  Flags (8),              ; 0x1 = Has Frame Ext
-}
-~~~
-The Group's [frames](#frames) follow it, from frame 0, and then:
-
-~~~
-FETCH_GROUP_END {
-  Tag (i) = 0x0,          ; where a frame would start
-  End Tag (8),            ; 0x0 = Incomplete, 0x1 = CompleteImplicit, 0x2 = CompleteAt
-  [End Delta (i)],        ; present iff CompleteAt, as in GROUP_END_AT
-}
-~~~
-`Message Length` covers neither.
-The end is spelled out here because a FIN cannot mark an incomplete Group on a stream it shares, so a `Tag` of `0x1` is malformed.
-
-A publisher that lacks the start of a Group names it in `FETCH_MISSING`.
-
-### FETCH_MISSING {#fetch-missing}
-~~~
-FETCH_MISSING Message {
-  Type (i) = 0x1,
-  Message Length (i),
-  Start Key (i),
-  End Key (i),            ; exclusive
-  Reason (8),             ; 0x0 = Skipped, 0x1 = Gone
-}
-~~~
-
-- **Skipped**: no Group exists in the span, nor ever will.
-- **Gone**: the publisher cannot serve what the span may hold, or does not know. This is final for the request alone.
+- `0x0` **Permanent**: no Group exists in `[Start Key, End Key)` nor ever will (whether never published, proven empty, or retracted by the original publisher). Only the original publisher originates a retraction or empty-span proof; relays forward and cache `Permanent` spans to prove boundaries ({{caching}}). A publisher retracting an in-delivery Group resets its open Group Streams with `SKIP` (`0x3A`) and sends `SUBSCRIBE_DROP` (`Reason = Permanent`) covering that Key on each subscription the Group belongs to. A receiver ends its in-progress readers of Keys in `[Start Key, End Key)` with `SKIP` and frees any held incomplete copy for them; a complete copy contradicts the permanent drop and is kept.
+- `0x1` **Retryable**: the publisher will not deliver `[Start Key, End Key)` on this subscription (for example due to expiration, eviction, `TOO_FAR_BEHIND`, or current unavailability). It says nothing about whether Groups exist in the span and MUST NOT be cached as empty. A Group Stream the subscriber already read or is reading stands; a subscriber that still wants those Groups opens a new subscription for them, and a relay passes a `Retryable` drop on to its own subscribers only for Groups it cannot deliver by other means.
 
 ### TRACKS, TRACKS_ADD, TRACKS_REMOVE, TRACKS_FINISH {#tracks}
 ~~~
@@ -1095,12 +991,11 @@ GROUP Message {
 ~~~
 `Frame Start` is the index of the first frame on the stream.
 It is above `0` when a `Position` Start asked for that, or when the publisher no longer holds the frames before it ({{frame}}).
-A subscriber that needs those and lacks them, such as one that joins a compressed Track, fetches the Group, or waits for the next.
+A subscriber that needs those and lacks them, such as one that joins a compressed Track, opens a bounded `SUBSCRIBE` for the Group from frame `0`, or waits for the next.
 `Has Frame Ext` is never set in `Timing` mode.
 
 ### Frames {#frames}
 A Group Stream carries any number of frames after `GROUP`, then an end or a FIN.
-So does a Fetch Stream after each `FETCH_GROUP`, with an end of its own.
 
 ~~~
 FRAME {
@@ -1155,15 +1050,14 @@ This document has no IANA actions.
 - Removed relay routing: `ROUTE`, `ROUTE_END`, `DEAD`, `DRAIN`, `ANNOUNCE_FLOOR`, the `Node ID` and `Cost` parameters, `Node` on requests, and `Marked` and `Chain` on claims.
 - Removed `Path Base`, `Path Keep`, and `More` from announcements: a path is always whole, and an edit is one message of at most 1,024 prefixes.
 - Named Groups by `Group Key` (formerly `Group Start`) and added `Prev`, which links each to its predecessor.
-- Split the multi-Range `SUBSCRIBE` into a live, forward-only `SUBSCRIBE` with a `Latest` or `Position` Start, and `FETCH` (`0x3`) for bounded reads of the past. This removes Ranges, Anchors, `SUBSCRIBE_START`, `SUBSCRIBE_OLD`, and the Handover parameter.
+- Collapsed multi-Range `SUBSCRIBE` onto a single immutable span (`Start Kind` and `End Kind`) answered by `SUBSCRIBE_OK`, delivering every live, cached, or historical Group on its own unidirectional Group Stream without `FETCH`. This removes Ranges, Anchors, `SUBSCRIBE_START`, `SUBSCRIBE_OLD`, and the Handover parameter.
 - A claim that an edit dropped, and that ends before it is sent again, SHOULD be started and ended.
-- Added `FETCH_UPDATE`, to change the priority of a fetch in progress.
-- Removed the Track Stream (`0x6`): `SUBSCRIBE_OK` and `FETCH_OK` carry the Track Info, and a `FETCH` with `Max Groups` of 0 asks for it alone.
-- `SUBSCRIBE_END` is the last message of a subscription and is followed by a FIN; it names the last Group and its explicit end.
-- `SUBSCRIBE_SKIP` names one Key and its `Prev`.
-- Renamed the subscriber's `Max Age` to `Max Delay`, removed `Min Age`, and judged expiration by arrival alone.
+- Removed the Track Stream (`0x6`): `SUBSCRIBE_OK` carries the Track Info, and `Mode = Info` (`0x2`) requests metadata and span resolution alone with zero Group Streams.
+- `SUBSCRIBE_END` + `FIN` ends a subscription when the Track ends (naming the last Group and its explicit end); bare `FIN` after `SUBSCRIBE_OK` ends a bounded or `Info` subscription while the Track may still be live.
+- Unified `SUBSCRIBE_SKIP` and `SUBSCRIBE_DROP` into `SUBSCRIBE_DROP` carrying a 1-byte `Reason` (`Permanent` or `Retryable`).
+- Renamed the subscriber's `Max Age` to `Max Delay`, removed `Min Age`, judged expiration by arrival alone, and scoped `Max Delay` to live Groups at or above the subscription's live threshold.
 - Renamed `Subscriber Priority` to `Priority` and made it signed, `Group Order` to `Order`, and `Wanted Start` to `Refresh`.
-- Replaced `Meta` with `Mode`: a `Timing` request gets timestamps without frame sizes, which MAY differ from the payload's.
+- Replaced `Meta` with `Mode` (`Payload`, `Timing`, `Info`): a `Timing` request gets timestamps without frame sizes, which MAY differ from the payload's.
 - Replaced `Compression` with a `Deflate` flag in the Track Info.
 - Added an opaque `Ext` to Tracks of both kinds (with `Flags` in `Track Info` and `Datagrams Info`), frames, and datagrams (datagram type `0x1`).
 - Split `GROUP_END` into an implicit end and `GROUP_END_AT`, and moved payload lengths up by one to make room.
@@ -1277,10 +1171,10 @@ This document has no IANA actions.
 Key structural differences from {{moqt}} (draft-23):
 
 - **Streams vs Request IDs**: each transaction uses its own bidirectional stream rather than multiplexing request IDs over a shared control stream.
-- **Pull-only tracks**: no unsolicited `PUBLISH` (tracks are discovered via `TRACKS` or an application catalog and fetched/subscribed on demand).
+- **Pull-only tracks**: no unsolicited `PUBLISH` (tracks are discovered via `TRACKS` or an application catalog and subscribed to on demand).
 - **Non-blocking setup**: each peer sends `SETUP` on a unidirectional stream without blocking initial requests.
 - **Group addressing & framing**: Groups are addressed by start timestamp and linked by `Prev` rather than numbered by sequential Group IDs; no subgroups or Object ID gaps, and object properties are an opaque `Ext`.
-- **Live and past apart**: `SUBSCRIBE` only follows the live edge, from the latest Group or a frame the subscriber lacks. `FETCH` addresses the past by Key, by time, or back from the live edge.
+- **Unified streaming `SUBSCRIBE`**: live, cached, historical, and metadata reads all use single-range `SUBSCRIBE` and deliver every Group on its own unidirectional stream, eliminating single-stream `FETCH` head-of-line blocking.
 - **Built-in auth**: UTF-8 `/`-delimited paths and in-band prefix-grant Auth Streams are native rather than separate extensions.
 
 

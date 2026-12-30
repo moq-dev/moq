@@ -2,7 +2,6 @@
 	"alpn": "moq-lite-08-wip",
 	"bidi": {
 		"Subscribe": 2,
-		"Fetch": 3,
 		"Probe": 4,
 		"Auth": 7,
 		"Tracks": 8,

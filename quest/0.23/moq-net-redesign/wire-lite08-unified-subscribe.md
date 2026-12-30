@@ -8,7 +8,7 @@ Non-goals: modifying `rattle/moq_wire_ietf*` or `rattle/moq_wire_lite{,06,07}` w
 
 ## Plan
 
-Runs after [spec-lite08-unified-subscribe.md](/quest/0.23/moq-net-redesign/spec-lite08-unified-subscribe.md) and [streaming-pull-core.md](/quest/0.23/moq-net-redesign/streaming-pull-core.md), and gates [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md).
+Runs after [streaming-pull-core.md](/quest/0.23/moq-net-redesign/streaming-pull-core.md) (building on the unified `moq-lite-08-wip` / `kixel-00-wip` drafts), and gates [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md).
 
 - **Wire codecs (`rattle/moq_lite08_wire`):**
   - Delete `src/fetch.rt` and all `0x3 FETCH` / `FETCH_UPDATE` / `FETCH_OK` / `FETCH_GROUP` / `FETCH_GROUP_END` / `FETCH_MISSING` codecs and stream IDs; delete `SUBSCRIBE_SKIP` (`0x3`).
@@ -48,7 +48,6 @@ Public API: none. Wire: implements updated unpublished `moq-lite-08-wip` and `ki
 
 ## Required
 
-- [Unify moq-lite-08 and kixel-00 onto streaming SUBSCRIBE without FETCH](/quest/0.23/moq-net-redesign/spec-lite08-unified-subscribe.md) - normative wire layout for unified `SUBSCRIBE`, `Mode::Info`, and `SUBSCRIBE_DROP`
 - [Stream in-progress and out-of-order pull groups in Rattle core](/quest/0.23/moq-net-redesign/streaming-pull-core.md) - core out-of-order lane accounting and frame-by-frame pull group streaming
 
 ## Related

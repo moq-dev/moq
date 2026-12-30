@@ -7,7 +7,7 @@ Start with [doc/setup/repository.md](doc/setup/repository.md), check [VISION.md]
 # Required
 
 - A reused broadcast, track, group, or frame identity keeps its published content, immutable metadata, and final end identical. Unfinished streams append only under new group or frame keys. New content gets a new identity. A violating publisher harms only its broadcast. Spend no cycles detecting or healing it. Only guarantee it never panics, costs unbounded work, or affects other broadcasts.
-- A cache serves declared `max_age` hits and reuses held content. It never invents content, skips, or ends, and resolves `Time`, `Oldest`, or `Live` locally only at a proven boundary: a finished group's `GROUP_END` span, `SUBSCRIBE_SKIP`, or upstream `SUBSCRIBE_START`. Otherwise ask upstream and wait.
+- A cache serves declared `max_age` hits and reuses held content. It never invents content, skips, or ends, and resolves `Time`, `Oldest`, or `Live` locally only at a proven boundary: a finished group's `GROUP_END` span, `SUBSCRIBE_DROP(Permanent)`, or upstream `SUBSCRIBE_OK`. Otherwise ask upstream and wait.
 - Treat errors as opaque failures. Never branch on error variants for protocol or recovery control flow. Edge HTTP or FFI status mapping is fine.
 - Bound peer-controlled holding and looping by spent credit or a documented limit well above real use.
 - Learn broadcast-live and peer-status changes through MoQ tracks, announcements, or session-auth verdicts. Ask before polling or adding a timer loop; add what MoQ lacks.

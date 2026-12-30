@@ -430,7 +430,6 @@ The MoQ service carries the Tracks of {{moql}} from node to node, each of which 
 |:-------|:----------|:---------------|:-----------|
 | `0x20` | Group     | unidirectional | publisher  |
 | `0x22` | Subscribe | bidirectional  | subscriber |
-| `0x23` | Fetch     | bidirectional  | subscriber |
 | `0x28` | Tracks    | bidirectional  | subscriber |
 | `0x29` | Datagrams | bidirectional  | subscriber |
 
@@ -449,9 +448,9 @@ A relay MAY move what it reads to another claim with the same `(Identity, Minted
 Relays that fail over at once can each pick the next, and then feed each other a Track none of them has a source for.
 To end such a loop, whatever its length, each relay tells the next which relays a Track comes through.
 
-Between two endpoints that each sent a `Node ID`, whether or not they exchange routes, the publisher sends a path on every stream that asks for content ({{moq-messages}}): `SUBSCRIBE_PATH` on a Subscribe Stream, `FETCH_PATH` on a Fetch Stream, and `DATAGRAMS_PATH` on a Datagrams Stream.
+Between two endpoints that each sent a `Node ID`, whether or not they exchange routes, the publisher sends a path on every stream that asks for content ({{moq-messages}}): `SUBSCRIBE_PATH` on a Subscribe Stream (covering live, bounded, and metadata subscriptions) and `DATAGRAMS_PATH` on a Datagrams Stream.
 
-- It sends one as soon as it accepts the request, before any other answer and without waiting for content, and another whenever the path changes. On a Fetch Stream it does so between messages, never within a Group.
+- It sends one as soon as it accepts the request, before any other answer and without waiting for content, and another whenever the path changes.
 - The path lists the relays in the order content crosses them, the sender last.
   It is the sender alone for a Track of its own, content from its cache, what it reads from a peer that sends no path, and one whose path it has yet to hear.
 - It is the path of the route the sender selected, even while an older copy still drains, and that of the draining copy only when no route is left.
@@ -931,12 +930,6 @@ SUBSCRIBE_PATH Message {
   Relay Path (..),
 }
 
-FETCH_PATH Message {
-  Type (i) = 0x6,
-  Message Length (i),
-  Relay Path (..),
-}
-
 DATAGRAMS_PATH Message {
   Type (i) = 0x1,
   Message Length (i),
@@ -949,7 +942,7 @@ Relay Path {
 }
 ~~~
 Each joins the answers of its stream, whose types are those of {{moql}}.
-The first comes ahead of `SUBSCRIBE_OK`, `FETCH_OK`, or `DATAGRAMS_INFO`, and any number may follow.
+The first comes ahead of `SUBSCRIBE_OK` or `DATAGRAMS_INFO`, and any number may follow.
 
 ### MoQ Transport Properties {#moqt-messages}
 ~~~
@@ -1010,6 +1003,7 @@ This document has no IANA actions.
 - Specified relay routing, Node IDs, and ranking here, which `moq-lite-08` no longer does.
 - Added `CLAIM_REACH`, by which a node tells a neighbour that a claim has no way through it, and the `Reach` parameter that offers it.
 - Spelled out the framing of Publish Group Streams and the checks on their end, which are unchanged.
+- Removed Fetch (`0x23`) and `FETCH_PATH` from the MoQ service; `0x22` Subscribe and `SUBSCRIBE_PATH` cover live, cached, historical, and metadata reads.
 
 
 # Acknowledgments

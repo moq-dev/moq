@@ -68,7 +68,7 @@ Execution waves:
   10. Done: `rattle/moq_wire_ietf` subgroup FIN honors `header.has_end` / `EndOfGroup` without masking resets, carrying `Cause::Closed` / `Finish::Closed` through `live_track`, `track_bridge`, `track_reader`, `moq_wire_lite{,06,07}`, `moq_lite08`, and `moq_wire_ietf`
   11. Done: `rattle/scope_view`, `rattle/kixel_relay`, and `rattle/route_node` support `exclude_nested`, `exclude_nested_exact`, and prefix-scoped `exclude_hidden`, with `allows_routing` vs `allows_all` split and MIR proofs, tested through `route_cases`
 - **Wave 3b (Zero-HoLB unified `SUBSCRIBE` & streaming pull revision, before cutover):**
-  12. [Unify moq-lite-08 and kixel-00 onto streaming SUBSCRIBE without FETCH](/quest/0.23/moq-net-redesign/spec-lite08-unified-subscribe.md) (`[S]`, parallel with 13)
+  12. Done: [draft-lcurley-moq-lite](/drafts/draft-lcurley-moq-lite.md), [draft-lcurley-kixel](/drafts/draft-lcurley-kixel.md), [vectors/protocol/lite08.json](/vectors/protocol/lite08.json), and [AGENTS.md](/AGENTS.md) unify `moq-lite-08-wip` and `kixel-00-wip` onto streaming `SUBSCRIBE` without `FETCH`
   13. [Stream in-progress and out-of-order pull groups in Rattle core](/quest/0.23/moq-net-redesign/streaming-pull-core.md) (`[M]`, parallel with 12)
   14. [Refactor moq_lite08 and kixel_moq to unified streaming SUBSCRIBE](/quest/0.23/moq-net-redesign/wire-lite08-unified-subscribe.md) (`[M]`, after 12 and 13)
 - **Wave 4 (Host cutovers & legacy deletion):**
