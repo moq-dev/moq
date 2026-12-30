@@ -781,7 +781,7 @@ impl Cluster {
 		let scope = &target.scope;
 		let beside = [&scope.dial, &scope.accept, &scope.push, &scope.listen];
 		anyhow::ensure!(
-			self.shared.tunnels.is_some() || beside.iter().all(|named| named.is_none()),
+			self.shared.kixel.is_some() || beside.iter().all(|named| named.is_none()),
 			"cluster peer names `dial`, `accept`, `push`, or `listen`, which needs --kixel"
 		);
 		self.scoped(target)
@@ -801,7 +801,7 @@ impl Cluster {
 	) -> anyhow::Result<(Option<origin::Producer>, Option<origin::Consumer>)> {
 		// Tunnels are routed by the node and the priority the link takes from its handles, so with
 		// them on, one that exchanges nothing has handles that reach nothing.
-		let nothing = || match &self.shared.tunnels {
+		let nothing = || match &self.shared.kixel {
 			Some(_) => {
 				let origin = self.mounted(granted).context("cluster peer mounts refused")?;
 				Ok(Some(origin.scope(&granted.root, &moq_net::Prefixes::all())?.empty()))

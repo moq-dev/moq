@@ -616,7 +616,7 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 
 	let mut old = Relay::load(config(on_old)).await.unwrap().with_signals(false);
 	admit(&mut old, None);
-	let old_tunnels = old.cluster().tunnels().cloned();
+	let old_tunnels = old.cluster().kixel().map(|kixel| kixel.tunnels());
 	let addr = old.quic_addr().unwrap();
 	let old_id = old.cluster().id();
 	let old_stats = old.cluster().stats.clone();
@@ -643,7 +643,7 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	let peer = Relay::builder(config_peer).with_connect_healthy(Duration::from_millis(1));
 	let mut peer = peer.load().await.unwrap().with_signals(false);
 	admit(&mut peer, None);
-	let peer_tunnels = peer.cluster().tunnels().cloned();
+	let peer_tunnels = peer.cluster().kixel().map(|kixel| kixel.tunnels());
 	let peer_origin = peer.cluster().origin.clone();
 	let peer_trigger = peer.shutdown_trigger().clone();
 	let peer_running = tokio::spawn(peer.run());
@@ -739,12 +739,12 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 		let outward = Tunnel::open(async |dial| client.switch.dial(&dial).await, &accepts).await;
 		assert_eq!(outward.metadata.get("path"), Some("/client"));
 		let accepts = client.switch.accept(claim("svc/client")).unwrap();
-		let inward = Tunnel::open(async |dial| peer.dial(dial).await, &accepts).await;
+		let inward = Tunnel::open(async |dial| peer.dial(dial, None).await, &accepts).await;
 		assert_eq!(inward.metadata.get("service"), Some("peer"));
 		tokio::join!(outward.finishes(), inward.finishes());
 
 		let accepts = old.accept(claim("svc/old")).unwrap();
-		held = Some(Tunnel::open(async |dial| peer.dial(dial).await, &accepts).await);
+		held = Some(Tunnel::open(async |dial| peer.dial(dial, None).await, &accepts).await);
 	}
 	assert_eq!(active(&old_stats), clients, "a client left the old relay");
 	assert!(!old_running.is_finished(), "the old relay exited under its clients");

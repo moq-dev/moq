@@ -58,8 +58,8 @@ impl Cluster {
 		// A link carries tunnels, flows, and pushes too, where both generations run them. Else whatever moq-lite
 		// both speak; an opt-in draft is never offered.
 		let granted = PeerScope::default().granted(moq_auth::Link::Peer)?;
-		let tunnels = self.shared.tunnels.as_ref();
-		let carried = tunnels.map(|tunnels| tunnels.carried(&granted));
+		let kixel = self.shared.kixel.as_ref();
+		let carried = kixel.map(|kixel| kixel.carried(&granted));
 		let versions: Vec<moq_net::Version> = moq_net::Versions::default()
 			.iter()
 			.filter(|version| version.is_lite())

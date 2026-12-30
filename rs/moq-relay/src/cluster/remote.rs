@@ -218,7 +218,7 @@ impl Cluster {
 						};
 						tokio::select! {
 							biased;
-							() = peer.moved(&target), if self.shared.tunnels.is_none() => {}
+							() = peer.moved(&target), if self.shared.kixel.is_none() => {}
 							() = session => return,
 						}
 						tracing::info!(peer = %target.key, "dialing cluster peer anew");
@@ -236,7 +236,7 @@ impl Cluster {
 		mut credential: Credential,
 		dial: &crate::nodes::Dial,
 	) -> anyhow::Result<()> {
-		let tunnels = self.shared.tunnels.is_some();
+		let tunnels = self.shared.kixel.is_some();
 		let granted = target.granted()?;
 		if !tunnels && granted.publish.path.is_empty() && granted.subscribe.path.is_empty() {
 			tracing::warn!(peer = %target.key, "cluster peer carries only tunnels or pushes, which need --kixel; skipping it");
@@ -309,7 +309,7 @@ impl Cluster {
 		dial: &crate::nodes::Dial,
 		connected: &mut bool,
 	) -> anyhow::Result<()> {
-		let tunnels = self.shared.tunnels.is_some();
+		let tunnels = self.shared.kixel.is_some();
 		let mut target = target.clone();
 		let link = self.dialed(&target.granted()?);
 		// One node for every session this attempt dials, so a replacement is the same peer
@@ -483,8 +483,8 @@ impl Cluster {
 		if let Some(cost) = target.cost {
 			client = client.with_cost(cost);
 		}
-		if let Some(tunnels) = &self.shared.tunnels {
-			client = client.with_link(tunnels.dialed(&granted));
+		if let Some(kixel) = &self.shared.kixel {
+			client = client.with_link(kixel.dialed(&granted));
 		}
 		// The GOAWAY lifecycle lives in the reconnect loop: on an upstream GOAWAY it
 		// dials the replacement while the old session keeps serving, so the old

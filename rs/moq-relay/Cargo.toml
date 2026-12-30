@@ -52,7 +52,7 @@ web = [
     "dep:tower-service",
 ]
 # The library side of `[kixel]`: the `kixel` module, `Config::kixel`, `cluster::Options::kixel`,
-# `Cluster::tunnels`, and the fixtures that take links. They run the unpublished `kixel-00-wip`
+# `Cluster::kixel`, and the fixtures that take links. They run the unpublished `kixel-00-wip`
 # wire, so they are exempt from semver: any release may change or remove them. The binary has its
 # flags without it. Off by default and left out of docs.rs.
 _kixel = []

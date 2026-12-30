@@ -17,7 +17,7 @@ Prefer removing: check first whether the caller can use an existing public API. 
 | Feature | Enabled in normal builds by | Start from |
 |---|---|---|
 | `kixel-net/_wire` | `moq-net` | Promote the `identity::wire` constructors and `Node::poll_presented`; replace `Few` with a local type if `moq-net` can |
-| `kixel-net/_kixel`, `moq-net/_kixel`, `moq-tokio/_kixel`, `moq-relay/_kixel` | `moq-net`, `moq-tokio`, `moq-relay` | Promote once `kixel-00-wip` becomes the relay default and [relay-kixel-embedder-api](/quest/0.23/relay-kixel-embedder-api.md) renames `Cluster::tunnels()` -> `Cluster::kixel()` |
+| `kixel-net/_kixel`, `moq-net/_kixel`, `moq-tokio/_kixel`, `moq-relay/_kixel` | `moq-net`, `moq-tokio`, `moq-relay` | Promote once `kixel-00-wip` becomes the relay default (`Cluster::kixel()` already replaced `Cluster::tunnels()`) |
 | `moq-net/_archive` | `moq-archive` | Eliminated by public `FetchHandler` in [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md); confirm no `_archive` feature or hook remains |
 | `moq-net/_relay` | `moq-tokio/_relay` | Promote session observation (`observe`, `streams`, `sample`), `origin::Inspection`, and `stats::Changes` as one shape. [origin-scope](/quest/0.23/origin-scope/session.md) deletes `Session::scope` |
 | `with_ietf` in `moq-net/_relay` and the `ietf` fields in `moq-tokio/_relay` | `moq-relay` | Never promote: `AGENTS.md` bars public API for IETF-only features. Derive the offer from what only a relay already declares, or delete it |
@@ -42,7 +42,6 @@ Public API: adds the promoted items above; removes the listed features (breaking
 - [Enable kixel-00-wip by default in moq-relay and run mixed-cluster acceptance](/quest/0.23/kixel-net/lite-08-and-defaults.md) - settles the wire the `_kixel` features gate
 - [Mark kixel_net::route::node::Attr non_exhaustive and settle link route::Node layout](/quest/0.23/kixel-net/attr-and-node-cleanup.md) - settles `kixel_net::route::node::Attr` and `kixel_net::link` `route::Node` API signatures before `_kixel` promotes to semver public API
 - [Remove metadata frame sizes and serve timing-only metadata from moq-transcode](/quest/0.23/kixel-net/timing-only-metadata.md) - settles timing-only `GroupMetadata` framing before `_kixel` promotes to semver public API
-- [Rename Cluster::tunnels() to Cluster::kixel() and expose cohesive relay Kixel embedder API](/quest/0.23/relay-kixel-embedder-api.md) - renames `Cluster::tunnels()` to `Cluster::kixel()` before `_kixel` promotes into semver public API
 
 ## Related
 

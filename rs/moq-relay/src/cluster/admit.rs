@@ -32,7 +32,7 @@ pub(crate) struct Scoped {
 	/// link, [`Options::client`]'s otherwise.
 	pub(crate) limits: moq_net::session::Limits,
 	/// What carries its tunnels, where it shares a link with them.
-	pub(crate) tunnels: Option<crate::kixel::Tunnels>,
+	pub(crate) kixel: Option<crate::kixel::Kixel>,
 }
 
 impl Admitted {
@@ -237,7 +237,7 @@ impl Cluster {
 			// origin refused the grant's mounts. Such a session that is no link is refused once its
 			// lease is prepared.
 			None => {
-				let beside = token.tunnels() || (token.pushes() && self.shared.tunnels.is_some());
+				let beside = token.tunnels() || (token.pushes() && self.shared.kixel.is_some());
 				publisher.is_some() || subscriber.is_some() || (beside && self.mounted(token).is_some())
 			}
 		};
@@ -291,7 +291,7 @@ impl Cluster {
 			publisher,
 			subscriber,
 			stats,
-			tunnels: self.shared.tunnels.clone(),
+			kixel: self.shared.kixel.clone(),
 		})
 	}
 
@@ -360,7 +360,7 @@ impl Cluster {
 	/// or pushed tracks.
 	pub(crate) fn lan_peer_grant(&self) -> moq_auth::Grant {
 		let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
-		if self.shared.tunnels.is_some() && self.shared.config.lan.secret.is_some() {
+		if self.shared.kixel.is_some() && self.shared.config.lan.secret.is_some() {
 			grant.dial = moq_net::Prefixes::all();
 			grant.accept = moq_net::Prefixes::all();
 			grant.push = moq_net::Prefixes::all();

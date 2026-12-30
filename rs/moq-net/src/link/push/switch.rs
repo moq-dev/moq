@@ -10,7 +10,7 @@ use kixel_net::{
 	link::{self, Service, Work, Working},
 	route::{
 		Node,
-		node::{Attr, Change, Filing, Leg},
+		node::{Attr, Change, Filing, Leg, Toward},
 	},
 	stream::Role,
 };
@@ -313,8 +313,9 @@ impl Switch {
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Publish, Error>> {
 		check(track)?;
+		let toward = ready!(self.poll_toward(None, offer, waiter));
 		let mut offer = offer.clone();
-		let Some(way) = ready!(self.poll_route(None, &mut offer, waiter)) else {
+		let Some(way) = toward.and_then(|toward| self.way(None, &mut offer, toward)) else {
 			return Poll::Ready(Err(Error::Refused(RefuseCode::UNROUTABLE)));
 		};
 		if let Way::Link(exit) = &way {
@@ -327,13 +328,21 @@ impl Switch {
 	/// Where `offer` goes, that the link of `tag` sent or this end did, pinning it to the claim it
 	/// follows so every hop after agrees. `None` when nothing reaches one.
 	pub(super) fn poll_route(&self, tag: Option<u64>, offer: &mut Offer, waiter: &kio::Waiter) -> Poll<Option<Way>> {
-		let way = self
+		let toward = ready!(self.poll_toward(tag, offer, waiter));
+		Poll::Ready(toward.and_then(|toward| self.way(tag, offer, toward)))
+	}
+
+	/// The claim `offer` goes to, that the link of `tag` sent or this end did.
+	fn poll_toward(&self, tag: Option<u64>, offer: &Offer, waiter: &kio::Waiter) -> Poll<Option<Toward>> {
+		let ends = self
 			.node
 			.poll_route(tag, &offer.path, offer.node, offer.listener.as_ref(), waiter);
 		// All tie, and the first is always the same, so a path keeps its listener.
-		let Some(toward) = ready!(way).into_iter().next() else {
-			return Poll::Ready(None);
-		};
+		ends.map(|ends| ends.into_iter().next())
+	}
+
+	/// The way there, pinning `offer` to it.
+	fn way(&self, tag: Option<u64>, offer: &mut Offer, toward: Toward) -> Option<Way> {
 		let table = self.table();
 		let way = match toward.leg {
 			Leg::Here => {
@@ -358,7 +367,7 @@ impl Switch {
 			Leg::Onward { node, .. } => Some(node),
 			Leg::Here | Leg::End { .. } => None,
 		};
-		Poll::Ready(way)
+		way
 	}
 }
 

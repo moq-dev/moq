@@ -144,8 +144,8 @@ pub(crate) struct Shared {
 	/// Where the relay's own stats publisher writes, when enabled.
 	stats_paths: Option<StatsPaths>,
 
-	/// The tunnels it carries, when enabled.
-	tunnels: Option<crate::kixel::Tunnels>,
+	/// What it carries over kixel links, when enabled.
+	kixel: Option<crate::kixel::Kixel>,
 }
 
 /// Where a relay's stats live beneath each level on its origin.
@@ -203,24 +203,24 @@ impl Cluster {
 		self.shared.nodes.observer()
 	}
 
-	/// The tunnels this relay carries, to dial and accept some of its own, or `None` unless
-	/// [`Options::kixel`] enables them.
+	/// The tunnels, flows, and pushed tracks this relay carries, to open and take some of its own,
+	/// or `None` unless [`Options::kixel`] enables them.
 	#[cfg(feature = "_kixel")]
-	pub fn tunnels(&self) -> Option<&crate::kixel::Tunnels> {
-		self.shared.tunnels.as_ref()
+	pub fn kixel(&self) -> Option<&crate::kixel::Kixel> {
+		self.shared.kixel.as_ref()
 	}
 
 	/// Whether a listener takes links.
 	#[cfg(feature = "web")]
 	pub(crate) fn takes_links(&self) -> bool {
-		self.shared.tunnels.is_some()
+		self.shared.kixel.is_some()
 	}
 
 	/// How a listener whose clients may send `window` bytes takes links, if it does.
 	#[cfg(feature = "web")]
 	pub(crate) fn links(&self, window: u64) -> Option<moq_tokio::link::Config> {
-		let tunnels = self.shared.tunnels.as_ref()?;
-		Some(tunnels.listen(window, self.shared.peer_quic.receive_window))
+		let kixel = self.shared.kixel.as_ref()?;
+		Some(kixel.listen(window, self.shared.peer_quic.receive_window))
 	}
 
 	/// The origin ID used by this relay on the wire.
@@ -345,15 +345,15 @@ impl Cluster {
 				publishing.await;
 			}));
 		}
-		let tunnels = match crate::kixel::Tunnels::new(
+		let kixel = match crate::kixel::Kixel::new(
 			&kixel,
 			origin.node(),
 			shutdown.clients().drain_timeout,
 			implementation.as_deref(),
 		)? {
-			Some((tunnels, routing)) => {
+			Some((kixel, routing)) => {
 				work.push(Child::new("tunnel routing", routing));
-				Some(tunnels)
+				Some(kixel)
 			}
 			None => None,
 		};
@@ -391,7 +391,7 @@ impl Cluster {
 				critical: Default::default(),
 				stats_paths,
 				stats_producer,
-				tunnels,
+				kixel,
 			}),
 		};
 		for target in statics.values() {

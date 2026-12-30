@@ -87,10 +87,10 @@ fn a_link_drains_for_as_long_as_the_relay() {
 		..Default::default()
 	};
 	let grace = Duration::from_secs(3);
-	let (tunnels, _routing) = Tunnels::new(&config, NodeId::new(1).unwrap(), grace, None)
+	let (kixel, _routing) = Kixel::new(&config, NodeId::new(1).unwrap(), grace, None)
 		.unwrap()
 		.unwrap();
-	for limits in [tunnels.resolved.client, tunnels.resolved.peer] {
+	for limits in [kixel.resolved.client, kixel.resolved.peer] {
 		assert_eq!(limits.tunnels.drain_timeout, grace);
 	}
 }
@@ -117,7 +117,7 @@ fn a_link_is_confined_as_its_grant_says() {
 		..Default::default()
 	};
 	let node = NodeId::new(1).unwrap();
-	let (tunnels, _routing) = Tunnels::new(&config, node, Duration::ZERO, None).unwrap().unwrap();
+	let (kixel, _routing) = Kixel::new(&config, node, Duration::ZERO, None).unwrap().unwrap();
 	for (link, local, upstream) in [
 		(Some(moq_auth::Link::Peer), false, false),
 		(Some(moq_auth::Link::Upstream), false, true),
@@ -128,7 +128,7 @@ fn a_link_is_confined_as_its_grant_says() {
 			grant.dial = moq_net::Prefixes::all();
 			grant.link = link;
 			let lease = auth::Lease::new(path, moq_auth::lease::Consumer::fixed(grant)).unwrap();
-			let carried = tunnels.admitted(&lease);
+			let carried = kixel.admitted(&lease);
 			for attach in [carried.tunnels.attach, carried.datagrams.attach, carried.push.attach] {
 				let got = (attach.root.as_str(), attach.local, attach.upstream);
 				assert_eq!(got, (root, local, upstream), "{link:?} at {path}");
@@ -162,5 +162,5 @@ fn a_dial_says_all_a_grant_may() {
 	);
 
 	assert!(lease(full(4097)).is_err());
-	assert!(stream::Metadata::new(full(4097)).is_err());
+	assert!(Metadata::new(full(4097)).is_err());
 }

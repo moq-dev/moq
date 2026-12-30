@@ -34,6 +34,7 @@ use crate::{
 	shutdown,
 };
 
+mod embed;
 mod push;
 
 /// Long enough that only a hang reaches it, in simulated time.
@@ -876,8 +877,9 @@ fn a_lan_neighbour_carries_tunnels_only_by_a_secret() {
 			neighbour.link.peer().await.unwrap();
 			let accepts = relay
 				.cluster
-				.tunnels()
+				.kixel()
 				.unwrap()
+				.tunnels()
 				.accept(Claim::new(path("svc")))
 				.unwrap();
 			settle().await;
@@ -907,19 +909,19 @@ fn a_lan_neighbour_carries_tunnels_only_by_a_secret() {
 			let target = tokio::sync::watch::Sender::new(target);
 			let _live = dialer.live("live");
 			dialer.dial(&target);
-			let accepts = (dialer.cluster.tunnels().unwrap())
+			let accepts = (dialer.cluster.kixel().unwrap().tunnels())
 				.accept(Claim::new(path("lan")))
 				.unwrap();
 			settle().await;
 			assert!(relay.cost("live").is_some(), "no MoQ from who dials");
-			let tunnels = relay.cluster.tunnels().unwrap();
+			let tunnels = relay.cluster.kixel().unwrap().tunnels();
 			match secret {
 				None => {
-					let refused = tunnels.dial(dial("lan")).await.map(drop);
+					let refused = tunnels.dial(dial("lan"), None).await.map(drop);
 					assert_eq!(refused, Err(Error::Refused(RefuseCode::UNROUTABLE)));
 				}
 				Some(_) => {
-					let dialed = tunnels.dial(dial("lan")).await.unwrap();
+					let dialed = tunnels.dial(dial("lan"), None).await.unwrap();
 					Tunnel::over(dialed, &accepts).await;
 				}
 			}
@@ -943,13 +945,19 @@ fn a_relay_dials_and_accepts_for_itself() {
 		b.authority.grant("alice", named(grant(&["ops"], &["svc"]), "alice"));
 		let alice = net.client(&b, "alice").await;
 		let svc = alice.accept("svc");
-		let ops = a.cluster.tunnels().unwrap().accept(Claim::new(path("ops"))).unwrap();
+		let ops = a
+			.cluster
+			.kixel()
+			.unwrap()
+			.tunnels()
+			.accept(Claim::new(path("ops")))
+			.unwrap();
 		settle().await;
 
-		let tunnels = a.cluster.tunnels().unwrap();
-		let dialed = tunnels.dial(dial("svc")).await.unwrap();
+		let tunnels = a.cluster.kixel().unwrap().tunnels();
+		let dialed = tunnels.dial(dial("svc"), None).await.unwrap();
 		assert_eq!(Tunnel::over(dialed, &svc).await.said, who("relay a"));
-		let dialed = tunnels.dial(dial("svc").with_metadata(who("a job"))).await.unwrap();
+		let dialed = tunnels.dial(dial("svc"), Some(who("a job"))).await.unwrap();
 		assert_eq!(Tunnel::over(dialed, &svc).await.said, who("a job"));
 		assert_eq!(Tunnel::open(&alice, "ops", &ops).await.said, who("alice"));
 	});
@@ -1097,7 +1105,14 @@ fn a_replaced_link_never_loses_its_claims() {
 		let mut dials = Vec::new();
 		for _ in 0..40 {
 			kio::clock::sleep(Duration::from_millis(5)).await;
-			let mut dialed = a.cluster.tunnels().unwrap().dial(dial("svc")).await.expect("no way on");
+			let mut dialed = a
+				.cluster
+				.kixel()
+				.unwrap()
+				.tunnels()
+				.dial(dial("svc"), None)
+				.await
+				.expect("no way on");
 			dials.push(sim::spawn(async move { dialed.answer.accepted().await.map(drop) }));
 		}
 		for dialed in dials {
@@ -1285,7 +1300,7 @@ fn a_slow_reader_outlasts_the_link_it_reads_from() {
 			let mut elsewhere = linked(grant(&[""], &[""]));
 			elsewhere.root = Some("org".to_owned());
 			b.authority.grant("third", elsewhere);
-			let tunnels = b.cluster.tunnels().unwrap();
+			let tunnels = b.cluster.kixel().unwrap().tunnels();
 			let accepts = tunnels.accept(Claim::new(path("svc"))).unwrap();
 			let a = net.relay(vec![]).await;
 			a.authority.grant("alice", grant(&[""], &[]));

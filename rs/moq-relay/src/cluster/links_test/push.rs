@@ -18,7 +18,7 @@ fn pushes(push: &[&str], listen: &[&str]) -> moq_auth::Grant {
 }
 
 /// A client's end of a link that pushes and listens.
-struct Pusher {
+pub(super) struct Pusher {
 	link: moq_tokio::link::Link,
 	switch: push::Switch,
 	port: push::Port,
@@ -26,7 +26,7 @@ struct Pusher {
 }
 
 impl Net {
-	async fn pusher(&mut self, relay: &Relay, token: &str) -> Pusher {
+	pub(super) async fn pusher(&mut self, relay: &Relay, token: &str) -> Pusher {
 		self.pusher_as(relay, token, Role::Client).await
 	}
 
@@ -68,17 +68,17 @@ impl Net {
 }
 
 impl Pusher {
-	fn listen(&self, prefix: &str) -> Listener {
+	pub(super) fn listen(&self, prefix: &str) -> Listener {
 		self.switch.listen(push::Claim::new(path(prefix))).unwrap()
 	}
 
-	fn push(&self, at: &str, track: &track::Producer) -> Publish {
+	pub(super) fn push(&self, at: &str, track: &track::Producer) -> Publish {
 		let offer = Offer::new(path(at), track.name());
 		self.port.publish(offer, track).unwrap()
 	}
 
 	/// Why a push to `at` fails.
-	async fn refused(&self, at: &str) -> push::RefuseCode {
+	pub(super) async fn refused(&self, at: &str) -> push::RefuseCode {
 		match self.push(at, &source("t", 0)).closed().await {
 			Err(push::Error::Refused(code)) => code,
 			other => panic!("{at}: {other:?}"),
@@ -86,7 +86,7 @@ impl Pusher {
 	}
 }
 
-fn source(name: &str, priority: i8) -> track::Producer {
+pub(super) fn source(name: &str, priority: i8) -> track::Producer {
 	let info = track::Info::default()
 		.with_timescale(moq_net::Timescale::MILLI)
 		.with_priority(priority)

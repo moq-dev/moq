@@ -19,10 +19,10 @@ use anyhow::Context;
 use kixel_net::{
 	NodeId, datagram,
 	link::{self, Attach, Service},
-	stream::{self, Acceptor, Claim, Dial, Dialed, Error, Role, Switch},
+	stream::{self, Metadata, Role, Switch},
 	transport::poll::Boxable,
 };
-use moq_net::link::push;
+use moq_net::{Path, cache, link::push, track};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -50,8 +50,8 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub enabled: Option<bool>,
 
-	/// What this relay says of itself on the tunnels it dials for itself, as an auth server's
-	/// `metadata` does of a client on theirs. At most 64 entries and 4,096 bytes of keys and
+	/// What this relay says of itself on the tunnels and flows it dials and the tracks it pushes for
+	/// itself, as an auth server's `metadata` does of a client on theirs. At most 64 entries and 4,096 bytes of keys and
 	/// values, with no empty key and no control characters. Set it in the config file.
 	#[usage(skip)]
 	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -290,7 +290,7 @@ impl Config {
 		Ok(Resolved {
 			client: self.client.resolve()?,
 			peer: self.peer.resolve()?,
-			metadata: stream::Metadata::new(self.metadata.clone()).context("invalid [kixel.metadata]")?,
+			metadata: Metadata::new(self.metadata.clone()).context("invalid [kixel.metadata]")?,
 		})
 	}
 
@@ -307,7 +307,7 @@ impl Config {
 struct Resolved {
 	client: Limits,
 	peer: Limits,
-	metadata: stream::Metadata,
+	metadata: Metadata,
 }
 
 impl Resolved {
@@ -320,29 +320,39 @@ impl Resolved {
 	}
 }
 
-/// Every tunnel and flow a relay carries, the tunnels it dials and accepts itself, and the tracks
-/// pushed through it.
+/// Everything a relay carries over its kixel links, to open and take some of its own.
 ///
-/// From [`Cluster::tunnels`](crate::cluster::Cluster::tunnels). Clones share it.
+/// From [`Cluster::kixel`](crate::cluster::Cluster::kixel). Each of the three goes by claims of its
+/// own: what is accepted among the [tunnels](Self::tunnels) serves no [flow](Self::flows), and
+/// takes no [push](Self::push). Clones share it.
+///
+/// What the relay opens or claims for itself is held to no grant, and its paths are absolute. A
+/// client still reaches a claim here only where its own grant lets it.
+///
+/// Each open takes the metadata that says who it is from. `None` says what the relay is
+/// [configured](Config::metadata) to say of itself, and `Some` says that instead, where an empty set
+/// is someone unknown.
 #[derive(Clone)]
-pub struct Tunnels {
-	switch: Switch,
+pub struct Kixel {
+	tunnels: Switch,
 	flows: datagram::Switch,
 	pushes: push::Switch,
 	resolved: Arc<Resolved>,
 	/// What this relay names itself on the links it accepts. `None` names its core alone.
 	implementation: Option<Arc<str>>,
-	/// Keeps routing up until the last clone drops.
-	_alive: Arc<oneshot::Sender<Infallible>>,
+	alive: Alive,
 }
 
-impl std::fmt::Debug for Tunnels {
+/// Keeps routing up until the last clone drops.
+type Alive = Arc<oneshot::Sender<Infallible>>;
+
+impl std::fmt::Debug for Kixel {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("Tunnels").finish_non_exhaustive()
+		f.debug_struct("Kixel").finish_non_exhaustive()
 	}
 }
 
-impl Tunnels {
+impl Kixel {
 	/// Carry tunnels, flows, and pushed tracks as `node`, with what keeps their routes current until
 	/// every clone drops, or `None` while `config` has them off. A link its peer closes cleanly has `drain_timeout` to
 	/// deliver what arrived. The links it accepts name `implementation`, or its core alone.
@@ -360,17 +370,17 @@ impl Tunnels {
 		resolved.client.tunnels.drain_timeout = drain_timeout;
 		resolved.peer.tunnels.drain_timeout = drain_timeout;
 		let now = kio::clock::now();
-		let (switch, timers) = Switch::new(Some(node), now);
+		let (tunnels, timers) = Switch::new(Some(node), now);
 		let (flows, flow_timers) = datagram::Switch::new(Some(node), now);
 		let (pushes, push_timers) = push::Switch::new(Some(node), now);
 		let (alive, gone) = oneshot::channel();
-		let tunnels = Self {
-			switch,
+		let kixel = Self {
+			tunnels,
 			flows,
 			pushes,
 			resolved: Arc::new(resolved),
 			implementation: implementation.map(Arc::from),
-			_alive: Arc::new(alive),
+			alive: Arc::new(alive),
 		};
 		let routing = async move {
 			tokio::select! {
@@ -380,23 +390,34 @@ impl Tunnels {
 				never = push_timers.run() => match never {},
 			}
 		};
-		Ok(Some((tunnels, routing)))
+		Ok(Some((kixel, routing)))
 	}
 
-	/// Accept the tunnels dialed at or below a prefix, from this relay's clients and its peers'.
-	pub fn accept(&self, claim: Claim) -> Result<Acceptor, Error> {
-		self.switch.accept(claim)
-	}
-
-	/// Dial for the relay itself, which says its [configured metadata](Config::metadata) of who
-	/// dials unless `dial` says otherwise.
-	///
-	/// Returns once a way to the path is known. The path is absolute.
-	pub async fn dial(&self, mut dial: Dial) -> Result<Dialed, Error> {
-		if dial.metadata.is_empty() {
-			dial.metadata = self.resolved.metadata.clone();
+	/// The 1:1 byte streams it carries.
+	pub fn tunnels(&self) -> Tunnels {
+		Tunnels {
+			switch: self.tunnels.clone(),
+			metadata: self.resolved.metadata.clone(),
+			_alive: self.alive.clone(),
 		}
-		self.switch.dial(&dial).await
+	}
+
+	/// The 1:1 datagram flows it carries.
+	pub fn flows(&self) -> Flows {
+		Flows {
+			switch: self.flows.clone(),
+			metadata: self.resolved.metadata.clone(),
+			_alive: self.alive.clone(),
+		}
+	}
+
+	/// The tracks pushed through it.
+	pub fn push(&self) -> Push {
+		Push {
+			switch: self.pushes.clone(),
+			metadata: self.resolved.metadata.clone(),
+			_alive: self.alive.clone(),
+		}
 	}
 
 	/// How the link of an admitted peer carries tunnels, flows, and pushes: the lease's word is taken
@@ -467,14 +488,146 @@ impl Tunnels {
 		let tunnels = stream::Config::new(roles.tunnels.clone()).with_limits(limits.tunnels);
 		let flows = datagram::Config::new(roles.tunnels).with_limits(limits.flows);
 		Carried {
-			tunnels: moq_tokio::link::Tunnels::new(self.switch.clone(), tunnels)
-				.with_attach(attach(self.switch.node())),
+			tunnels: moq_tokio::link::Tunnels::new(self.tunnels.clone(), tunnels)
+				.with_attach(attach(self.tunnels.node())),
 			datagrams: moq_tokio::link::Datagrams::new(self.flows.clone(), flows)
 				.with_attach(attach(self.flows.node())),
 			push: moq_tokio::link::Push::new(self.pushes.clone(), roles.push, limits.push)
 				.with_attach(attach(self.pushes.node())),
 		}
 	}
+}
+
+/// The byte streams a relay carries, to accept and dial some of its own. Clones share them.
+#[derive(Clone)]
+pub struct Tunnels {
+	switch: Switch,
+	metadata: Metadata,
+	_alive: Alive,
+}
+
+impl std::fmt::Debug for Tunnels {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Tunnels").finish_non_exhaustive()
+	}
+}
+
+impl Tunnels {
+	/// Accept the tunnels dialed at or below a prefix, from this relay's clients and its peers'.
+	/// A prefix already accepted under the same Identity is refused.
+	pub fn accept(&self, claim: stream::Claim) -> Result<stream::Acceptor, stream::Error> {
+		self.switch.accept(claim)
+	}
+
+	/// Dial for the relay itself, saying `metadata` of who dials, or [its own](Config::metadata).
+	///
+	/// Returns once a way to the path is known. [`Dial::metadata`](stream::Dial::metadata) must be
+	/// empty, as `metadata` is said in its place.
+	pub async fn dial(
+		&self,
+		mut dial: stream::Dial,
+		metadata: Option<Metadata>,
+	) -> Result<stream::Dialed, stream::Error> {
+		say(&mut dial.metadata, metadata, &self.metadata).map_err(stream::Error::Invalid)?;
+		self.switch.dial(&dial).await
+	}
+}
+
+/// The datagram flows a relay carries, to accept and dial some of its own. Clones share them.
+#[derive(Clone)]
+pub struct Flows {
+	switch: datagram::Switch,
+	metadata: Metadata,
+	_alive: Alive,
+}
+
+impl std::fmt::Debug for Flows {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Flows").finish_non_exhaustive()
+	}
+}
+
+impl Flows {
+	/// Accept the flows dialed at or below a prefix, from this relay's clients and its peers'.
+	/// A prefix already accepted under the same Identity is refused.
+	pub fn accept(&self, claim: stream::Claim) -> Result<datagram::Acceptor, stream::Error> {
+		self.switch.accept(claim)
+	}
+
+	/// Dial for the relay itself, saying `metadata` of who dials, or [its own](Config::metadata).
+	///
+	/// Returns once a way to the path is known. [`Dial::metadata`](stream::Dial::metadata) must be
+	/// empty, as `metadata` is said in its place.
+	pub async fn dial(
+		&self,
+		mut dial: stream::Dial,
+		metadata: Option<Metadata>,
+	) -> Result<datagram::Dialing, stream::Error> {
+		say(&mut dial.metadata, metadata, &self.metadata).map_err(stream::Error::Invalid)?;
+		self.switch.dial(&dial).await
+	}
+}
+
+/// The tracks pushed through a relay, to take and push some of its own. Clones share them.
+#[derive(Clone)]
+pub struct Push {
+	switch: push::Switch,
+	metadata: Metadata,
+	_alive: Alive,
+}
+
+impl std::fmt::Debug for Push {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Push").finish_non_exhaustive()
+	}
+}
+
+impl Push {
+	/// Take the tracks pushed at or below a prefix, from this relay's clients and its peers'.
+	/// A prefix already listened at under the same Identity is refused.
+	pub fn listen(&self, claim: push::Claim) -> Result<push::Listener, push::Error> {
+		self.switch.listen(claim)
+	}
+
+	/// Whether someone reachable listens at `path`, once that differs from `was`. Start from
+	/// `false`.
+	pub async fn listening(&self, path: &Path, was: bool) -> bool {
+		self.switch.listening(path, was).await
+	}
+
+	/// Push `track` for the relay itself, saying `metadata` of who publishes, or
+	/// [its own](Config::metadata).
+	///
+	/// Returns once a way to the path is known, and is refused when nobody [listens](Self::listening)
+	/// there. [`Offer::metadata`](push::Offer::metadata) must be empty, as `metadata` is said in its
+	/// place.
+	pub async fn publish(
+		&self,
+		mut offer: push::Offer,
+		track: &track::Producer,
+		metadata: Option<Metadata>,
+	) -> Result<push::Publish, push::Error> {
+		say(&mut offer.metadata, metadata, &self.metadata).map_err(push::Error::Invalid)?;
+		self.switch.publish(&offer, track).await
+	}
+
+	/// What holds the tracks on their way, whose groups the relay gives up on time.
+	///
+	/// Make the broadcast of a track [published](Self::publish) here with it, or with another pool
+	/// something [polls](cache::Pool::poll).
+	pub fn pool(&self) -> &cache::Pool {
+		self.switch.pool()
+	}
+}
+
+/// Have an open say `metadata` in `slot`, or `default` where it is `None`. A slot already filled is
+/// refused rather than lost.
+fn say(slot: &mut Metadata, metadata: Option<Metadata>, default: &Metadata) -> Result<(), &'static str> {
+	if !slot.is_empty() {
+		return Err("metadata in the request, which is said beside it");
+	}
+	*slot = metadata.unwrap_or_else(|| default.clone());
+	Ok(())
 }
 
 /// Who says who a link's traffic is from: each right names a client by a credential of its own.
@@ -542,9 +695,9 @@ impl<S: Boxable> Driver<S> {
 }
 
 /// What the auth server says of a client, in a grant's metadata, as a link carries it.
-fn said(entries: Arc<BTreeMap<String, String>>) -> Option<stream::Metadata> {
+fn said(entries: Arc<BTreeMap<String, String>>) -> Option<Metadata> {
 	// A valid grant's metadata is held to the same limits.
-	stream::Metadata::new(entries.iter().map(|(key, value)| (key.as_str(), value.as_str())))
+	Metadata::new(entries.iter().map(|(key, value)| (key.as_str(), value.as_str())))
 		.inspect_err(|err| tracing::warn!(%err, "refused a client whose grant's metadata cannot go on"))
 		.ok()
 }
@@ -570,10 +723,10 @@ impl Terms {
 			subscriber,
 			stats,
 			limits,
-			tunnels,
+			kixel,
 			..
 		} = admitted;
-		let tunnels = tunnels.context("a link where this relay takes none")?;
+		let kixel = kixel.context("a link where this relay takes none")?;
 		// A relay publishes what its client reads and subscribes to what it publishes.
 		let mut moq = moq_net::link::Service::new().with_stats(stats).with_limits(limits);
 		if let Some(subscriber) = subscriber {
@@ -582,10 +735,10 @@ impl Terms {
 		if let Some(publisher) = publisher {
 			moq = moq.with_subscriber(publisher);
 		}
-		if let Some(implementation) = &tunnels.implementation {
+		if let Some(implementation) = &kixel.implementation {
 			moq = moq.with_implementation(&**implementation);
 		}
-		let carried = tunnels.admitted(&lease);
+		let carried = kixel.admitted(&lease);
 		Ok((Self { moq, carried }, lease))
 	}
 

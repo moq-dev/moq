@@ -21,8 +21,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   (`js-moq-over-kixel`, `js-kixel-push`,
   `attr-and-node-cleanup`, `timing-only-metadata`, `lite-08-and-defaults`,
   `drop-moq-cluster`), `moq-publish`, `moq-publish-ietf`, `feedback-publish`,
-  `remove-wire-min-age`, `relay-kixel-embedder-api`
-  (`Cluster::kixel()`), `auth-signing-verifying-keys`,
+  `remove-wire-min-age`, `auth-signing-verifying-keys`,
   `tokio-connection-monitor-live`, `moq-tokio-log-init-handle`,
   `cli-relay-flag-cleanup`,
   `cli-unified-metrics-schema`, `relay-session-failure-and-drain-metrics`,

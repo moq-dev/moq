@@ -4,13 +4,13 @@
 
 Expose cohesive `moq auth serve` push/listen authorization flags (`--public-push`, `--public-listen`, `--mtls-push`, `--mtls-listen`, plus `[public]`/`[mtls]` `push`/`listen` TOML settings) in `0.23.x` once `kixel-00-wip` is default in `0.23.0`, enforcing per-certificate rules for push/listen-only `--mtls-link` grants (preserving fail-closed `revoked = true` precedence) and documenting the `Role::Mesh` trust boundary clearly.
 
-Non-goals: changing `moq-relay`'s Kixel embedder API (owned by [relay-kixel-embedder-api](/quest/0.23/relay-kixel-embedder-api.md) in `0.23.0`) or letting server-wide `--mtls-push`/`--mtls-listen` satisfy `--mtls-link`.
+Non-goals: changing `moq-relay`'s Kixel embedder API (`Cluster::kixel()`, done in `0.23.0`) or letting server-wide `--mtls-push`/`--mtls-listen` satisfy `--mtls-link`.
 
 ## Plan
 
 Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ revert `#14431` from `0.22`, fold `auth-serve-mtls-link-push-guard.md` (`#14435`), and require per-certificate rules for push/listen-only `--mtls-link` grants rather than letting server-wide `--mtls-push`/`--mtls-listen` satisfy `--mtls-link` (rejected: allowing server-wide `--mtls-push`/`--mtls-listen` to satisfy `--mtls-link`, which would turn every CA-verified cert into a trusted `Role::Mesh` peer able to assert publisher `Metadata`).
 
-Decided 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ split this additive `moq auth serve` CLI/TOML half into `0.23.x` while keeping `moq-relay`'s `Cluster::kixel()` rename/embedder API in `0.23.0` ([relay-kixel-embedder-api](/quest/0.23/relay-kixel-embedder-api.md)) ahead of `_kixel` promotion.
+Decided 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ split this additive `moq auth serve` CLI/TOML half into `0.23.x` while keeping `moq-relay`'s `Cluster::kixel()` rename/embedder API in `0.23.0` ahead of `_kixel` promotion.
 
 Design constraints learned from `#14431` and `#14435`:
 
@@ -32,7 +32,3 @@ Public API: additive `moq auth serve` CLI/TOML flags (`--public-push`, `--public
 ## Closes
 
 - [#14435](https://github.com/moq-dev/moq/issues/14435)
-
-## Related
-
-- [Design moq-relay Kixel embedder API](/quest/0.23/relay-kixel-embedder-api.md) - `0.23.0` `Cluster::kixel()` embedder API

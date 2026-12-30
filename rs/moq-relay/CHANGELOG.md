@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `Relay::builder` takes listening sockets the embedder bound, in place of binding the configured addresses: `with_quic_socket`, `with_quic_worker_sockets` (Linux, one per tokio or `io_uring` worker), `with_cluster_socket`, `with_tcp_socket`, `with_unix_socket`, `with_http_socket`, `with_https_socket`, and `with_internal_socket`.
+- `Cluster::kixel` lets an embedding application open and take datagram flows (`flows()`) and pushed tracks (`push()`) beside byte-stream tunnels (`tunnels()`). Each open takes an `Option<Metadata>`: `None` says the relay's configured metadata, and an empty set says nobody known. Behind the private `_kixel` feature.
+- `auth::Metadata::pushed` gives the metadata of a pushed track, as `dialed` does of a tunnel.
+
+### Removed
+
+- `Cluster::tunnels`, behind the private `_kixel` feature. Use `Cluster::kixel` and its `tunnels()`, whose `dial` takes the metadata as an argument.
 
 ## [0.22.7](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.6...moq-relay-v0.22.7) - 2026-12-26
 

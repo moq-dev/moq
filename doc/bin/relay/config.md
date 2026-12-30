@@ -180,7 +180,7 @@ Experimental connections over the draft `kixel-00-wip` protocol, each carrying a
 ```toml
 [kixel]
 enabled = true                       # --kixel. Prefer these connections to every MoQ version, on each MoQ listener and to cluster peers.
-metadata = { service = "ops" }       # What this relay says of itself on tunnels it dials for itself. File only.
+metadata = { service = "ops" }       # What this relay says of itself on tunnels and flows it dials and tracks it pushes for itself. File only.
 
 [kixel.client]
 tunnels = 128                        # Most tunnels each client connection may have open at once of those it dialed, and as many it accepted. One more is refused.

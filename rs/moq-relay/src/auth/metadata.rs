@@ -45,7 +45,7 @@ impl Metadata {
 	}
 
 	/// As [`dialed`](Self::dialed), for a track pushed now to `path`, by the credentials' `push`.
-	pub(crate) fn pushed(&self, path: &str) -> Option<Arc<BTreeMap<String, String>>> {
+	pub fn pushed(&self, path: &str) -> Option<Arc<BTreeMap<String, String>>> {
 		self.last(|held| held.push.matches(path))
 	}
 

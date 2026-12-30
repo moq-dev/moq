@@ -48,10 +48,16 @@ type Tunnel = [(SendStream, RecvStream); 2];
 /// Dial from one relay to the other, once the claim there gets here.
 async fn tunnel(from: &Cluster, to: &Cluster, path: &str) -> Tunnel {
 	let path = Path::new(path).unwrap();
-	let accepts = to.tunnels().unwrap().accept(Claim::new(path.clone())).unwrap();
+	let accepts = to.kixel().unwrap().tunnels().accept(Claim::new(path.clone())).unwrap();
 	let dial = async {
 		loop {
-			match from.tunnels().unwrap().dial(Dial::new(path.clone())).await {
+			match from
+				.kixel()
+				.unwrap()
+				.tunnels()
+				.dial(Dial::new(path.clone()), None)
+				.await
+			{
 				Ok(dialed) => return dialed,
 				Err(Error::Refused(RefuseCode::UNROUTABLE)) => kio::clock::sleep(Duration::from_millis(1)).await,
 				Err(err) => panic!("dial failed: {err}"),
