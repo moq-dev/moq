@@ -10,7 +10,7 @@ Restore the Chromium AAC 44.1 kHz step row to the enforced audio-quality budget,
 - Compare its arrivals, replay trace, shaper counters, and player logs with the last passing baseline to determine whether the `recover_ms_max` and `av_lag_ms_p95` breach is caused by playback, jitter buffering, or the test host.
 - Repair the playback defect with regression coverage when the cause is in the repository. If the behavior is intentional, collect the seven Weekly measurements required by `test/audio-quality/budgets.json` before changing a ceiling.
 
-The local captures from the congestion-budgets work show the step row over budget twice, while all congestion rows pass. The first kept capture is `.tmp/harness/audio-quality-sAHMS32D` with `av_lag_ms_p95 39.9 > 37` and `recover_ms_max 4503.1 > 1100`. The post-fix capture is `.tmp/harness/audio-quality-WSnWkcHJ` with `recover_ms_max 3252.9 > 1100`.
+The arm Weekly run dispatched for the congestion-budgets branch is run 52919732488. The local captures from the congestion-budgets work show the step row over budget twice, while all congestion rows pass. The first kept capture is `.tmp/harness/audio-quality-sAHMS32D` with `av_lag_ms_p95 39.9 > 37` and `recover_ms_max 4503.1 > 1100`. The post-fix capture is `.tmp/harness/audio-quality-WSnWkcHJ` with `recover_ms_max 3252.9 > 1100`.
 
 ## Scheduled
 
@@ -18,4 +18,4 @@ The local captures from the congestion-budgets work show the step row over budge
 
 ## Related
 
-- [Repair audio-quality congestion budget regressions](/quest/0.22.0/audio-quality-congestion-budgets.md) - fixes the native congestion skip accounting and closes #15058.
+- [#15058](https://github.com/moq-dev/moq/issues/15058) - the congestion budget issue whose native skip accounting is fixed by the preceding work.
