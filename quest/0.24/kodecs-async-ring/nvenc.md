@@ -14,7 +14,7 @@ Baseline: `Nvenc.target` (`rs/moq-video/src/encode/backend/nvenc.rs:135, 254-268
 
 Guidance:
 
-1. **Dependency bump**: bump `kodecs-nvenc` from `0.6.0` (`Cargo.toml:127`) to the published release (`0.8.0`+, carrying [moq-dev/kodecs#639](https://github.com/moq-dev/kodecs/pull/639)'s async submit/receive ring API; upstream `quest/m2/hw-async-pipeline/nvenc.md` is retired), regenerating `Cargo.lock` and `rs/Cargo.nix`.
+1. **Dependency bump**: bump `kodecs-nvenc` from `0.6.0` (`Cargo.toml:127`) to the published release (`0.8.0`+, carrying [moq-dev/kodecs#639](https://github.com/moq-dev/kodecs/pull/639)'s async submit/receive ring API; upstream `quest/m2/hw-async-pipeline/nvenc.md` is retired), regenerating `Cargo.lock`.
 2. **Encode backend (`rs/moq-video/src/encode/backend/nvenc.rs`)**:
    - Replace `self.encoder.encode(target.buffer(), force)` (`nvenc.rs:265`) with the async submit/receive ring API at queue depth 1, submitting and receiving each frame's packet **within the same `encode()` call** so nothing is buffered across calls (`flush()` stays a no-op, matching `nvenc.rs:285` and `Backend::rehearsal` at `rs/moq-video/src/encode/backend/mod.rs:149`).
    - Preserve single-session `self.target` (`cuda::Target`) reuse, GPU-resident `Surface::Vulkan` / `Surface::Cuda` input handling, and the safety invariant that a target whose encode fails is dropped rather than reused while NVENC may still read it; reuse a caller-provided output bitstream buffer if the settled `receive` API accepts `&mut Vec<u8>` without an extra copy into `Bytes`.

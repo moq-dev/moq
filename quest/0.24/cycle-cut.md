@@ -57,17 +57,21 @@ before executing it.
   eviction in `kuic`). `main` already dropped the `cfg(any())` `moq-net` guard
   in `rs/kuic/Cargo.toml` and its `sh/rs/select.sh` case, so keep both deleted
   through that merge. Move `qmux` to `0.9.0` (its public types now name
-  `kixel-net`, not `moq-net`) and `kixel-net` to `0.2.0` in the same PR.
+  `kixel-net`, not `moq-net`), `kixel-net` to `0.2.0`, and `@moq/qmux` to
+  `0.5.0` (dropped `WebSocketStreamLike` and DOM-only types + raised `node >= 22`)
+  in the same PR; confirm `kio` / `kio-macros` are already at `0.8.0` (bumped
+  from `0.7.x` on `main`).
 - Advance the shared minor with `just version <v>.0` and verify with
   `just version`. `just version` skips every package off the shared minor (`version.json`
   `exemptions` and `groups`): check each against its registry by hand, move a
   broken group together with `just version --group <group> <minor>`, bump any
   changed exempt package past its newest published version, and raise each
   workspace requirement to match. If `rs/libmoq` still exists, exempt it first so
-  it stays on [0.22, its final line](/quest/parked/c-retire.md), and pin its
-  baseline to 0.22 in `sh/api-diff/ffi_baseline.py`, since `just api-diff
-  --since-minor` fails when a minor has no `libmoq` release.
-  Regenerate `rs/Cargo.nix` with `just rs cargo-nix`.
+  it stays on [0.22, its final line](/quest/parked/c-retire.md), pin its
+  baseline to 0.22 in `sh/api-diff/ffi_baseline.py` (since `just api-diff
+  --since-minor` fails when a minor has no `libmoq` release), and move any
+  `## 0.22 -> 0.23` heading in `rs/libmoq/MIGRATE.md` under its `0.22.x` patch
+  section.
 - List every package the cut publishes that its registry does not have yet.
   Claim each new crate and add its trusted publisher before the cut, as
   [Releases](/RELEASE.md#releases) describes. Claim each new npm package with a
@@ -78,7 +82,13 @@ before executing it.
   has validated.
 - Re-check each changed package's `MIGRATE.md` `<prev> -> <v>` section on the
   candidate, including breaks from the `release`-to-`main` merge and the
-  version bump, and compile-check the new-side examples.
+  version bump, and compile-check the new-side examples. For `0.23`, explicitly
+  verify the `MIGRATE.md` coverage of every exempt/grouped crate (`kio` `0.7 -> 0.8`,
+  `kuic`, `kuic-sock`, `kongest`, `kixel-net`, `qmux`, `@moq/qmux` removing the
+  stale `WebSocketStreamLike` note), `rs/moq-crypto`, `rs/moq-uring`,
+  `rs/moq-stats` (`#15047`), all JS packages (`hang`, `room`, `json`, `qmux`,
+  `msf`, `signals`, `clock`, `watch`, `publish`, `net`, and contradictory
+  `js/auth`), and active FFI wrappers (`c/moq`, `cpp/moq`, `py/moq-rs` `#14784`).
 - Confirm [release-perf.md](/.github/release-perf.md) and the latest
   `vendor-sync/` results still hold on the
   candidate, alongside the readiness checks in [Releases](/RELEASE.md#releases)

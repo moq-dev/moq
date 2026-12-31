@@ -18,7 +18,7 @@ The [RTSP evaluation](https://github.com/moq-dev/kodecs/pull/753) recorded **Kee
    - Replace `retina` with published `kodecs-rtsp` (`0.1.0`+) in root `Cargo.toml` and `rs/moq-rtsp/Cargo.toml`, keeping `kodecs-rtsp` strictly internal behind `moq-rtsp`'s `Client`, `Config`, `End`, `Finished`, and `Error` types.
    - Rewire `rs/moq-rtsp/src/client.rs`, `error.rs`, and `fuzz.rs` onto `kodecs-rtsp` (and wire `audio/opus` into `moq-mux` if [Ingest Opus audio from RTSP cameras in moq-rtsp](/quest/0.24/rtsp-opus-ingest.md) has not already landed, closing `#10200` if superseded), verifying full RTSP lifecycle, H.264/H.265 Annex-B access units, AAC and Opus depacketization, RTCP SR wall-clock placement, and credential/SDP redaction.
    - Remove retina-specific redaction workarounds (`rs/moq-rtsp/src/error.rs:58-97` and `rs/moq-tokio/src/log.rs:321` `hides_camera_urls` if nothing else in the workspace logs under `retina::client`).
-   - Regenerate `Cargo.lock`, `rs/workspace-hack/Cargo.toml`, and `rs/Cargo.nix`, confirm `cargo tree -p moq-rtsp -e normal` drops `retina`, `jiff`, `rand 0.8`, `socket2 0.5`, `base64 0.22`, and `digest 0.10`, and run `just api-diff`, `rtsp_ingest` benchmark, and `just ci`.
+   - Regenerate `Cargo.lock` and `rs/workspace-hack/Cargo.toml`, confirm `cargo tree -p moq-rtsp -e normal` drops `retina`, `jiff`, `rand 0.8`, `socket2 0.5`, `base64 0.22`, and `digest 0.10`, and run `just api-diff`, `rtsp_ingest` benchmark, and `just ci`.
 
 Public API: none (`kodecs-rtsp` stays internal to `moq-rtsp`). Wire: none.
 

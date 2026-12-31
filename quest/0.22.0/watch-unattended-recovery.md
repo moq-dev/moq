@@ -8,7 +8,9 @@ Non-goals: adding an `isTerminal` error classifier on `@moq/net` `Connection` (v
 
 ## Plan
 
-Decided 2026-12-30 (maintainer, `/quest-import` triage of `#15021`): ✅ plan trimmed `[S]` in `quest/0.23.x/watch-unattended-recovery.md` covering only the three verified internal recovery gaps below plus promoting [reconnect-retry-from-startup.md](/quest/0.23.x/reconnect-retry-from-startup.md) from `0.24` to `0.23.x`; drop `@moq/net` `isTerminal`, `Watch.Player`-level DOM canvas replacement, and `Watch.Player` internal retry timers (rejected: keeping startup retry in `0.24`; adding the full requested public recovery API and error classifier, which conflicts with `AGENTS.md`'s opaque-error rule and `#14880`'s caller-driven `Player.retry()`).
+Decided 2026-12-30 (maintainer, `/quest-import` triage of `#15021`): ✅ plan trimmed `[S]` covering only the three verified internal recovery gaps below plus promoting [reconnect-retry-from-startup.md](/quest/0.23.x/reconnect-retry-from-startup.md) from `0.24` to `0.23.x`; drop `@moq/net` `isTerminal`, `Watch.Player`-level DOM canvas replacement, and `Watch.Player` internal retry timers (rejected: keeping startup retry in `0.24`; adding the full requested public recovery API and error classifier, which conflicts with `AGENTS.md`'s opaque-error rule and `#14880`'s caller-driven `Player.retry()`).
+
+Decided 2026-12-31 (maintainer, `/quest-plan` `0.23` audit): ✅ promote from `0.23.x` to `0.22.0` ahead of `0.23.0` so the permanent video `#restarted` latch, missing audio codec restart, and unbounded `<moq-watch>` `<canvas>` DOM replacement loop are fixed before cutting `0.23.0` (rejected: leaving in `0.23.x` behind the `0.23.0` cut).
 
 ### Already shipped on `main` (do not duplicate)
 

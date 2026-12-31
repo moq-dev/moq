@@ -28,7 +28,7 @@ Prefer removing: check first whether the caller can use an existing public API. 
 | `moq-uring/_probe` | `moq-relay/jemalloc` | Not in the maintainer's list, but the same problem: expose the task count without it |
 
 - Add a check over `cargo metadata` that fails when a published crate's normal or build dependency, or one of its non-`_` features, enables another workspace crate's `_` feature. Exempt only a named list of test-only features (today `moq-stats/bench` and `moq-ffi/testing`).
-- Remove the features from `Cargo.toml`, `rs/Cargo.nix`, `sh/rs/select.sh`, `sh/api-diff/`, and the docs that call them private (`doc/bin/relay/cluster.md`, the `kixel-net` README and crate docs).
+- Remove the features from `Cargo.toml`, `sh/rs/select.sh`, `sh/api-diff/`, and the docs that call them private (`doc/bin/relay/cluster.md`, the `kixel-net` README and crate docs).
 - List every promoted item with its signature in the PR's Impact, since each becomes a semver promise.
 
 Verify: `just check`, `just rs features`, `just api-diff`, and the new check failing on a reintroduced feature.

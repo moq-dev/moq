@@ -14,7 +14,7 @@ Baseline: VA-API decode already recycles GPU surfaces once a dropped `ExportedFr
 
 Guidance:
 
-1. **Dependency bump**: bump `kodecs-vaapi` from `0.7.1` (`Cargo.toml:141`) to the published release (`0.10.1`+, carrying [moq-dev/kodecs#636](https://github.com/moq-dev/kodecs/pull/636)'s async submit/receive ring API; upstream `quest/m2/hw-async-pipeline/vaapi.md` is retired), regenerating `Cargo.lock` and `rs/Cargo.nix`.
+1. **Dependency bump**: bump `kodecs-vaapi` from `0.7.1` (`Cargo.toml:141`) to the published release (`0.10.1`+, carrying [moq-dev/kodecs#636](https://github.com/moq-dev/kodecs/pull/636)'s async submit/receive ring API; upstream `quest/m2/hw-async-pipeline/vaapi.md` is retired), regenerating `Cargo.lock`.
 2. **Encode backend (`rs/moq-video/src/encode/backend/vaapi.rs`)**:
    - Replace `encode_dmabuf` / `encode_nv12` with the async submit/receive ring API at queue depth 1, submitting and receiving each frame's packet **within the same `encode()` call** so nothing is buffered across calls (`flush()` stays a no-op, matching `vaapi.rs:208, 222`, `Applied` reporting, and `Backend::rehearsal` at `rs/moq-video/src/encode/backend/mod.rs:149`).
    - Keep DMA-BUF producer leases alive until the frame's output is received (never dropping a lease before the GPU finishes reading the imported surface), preserve `self.refused` CPU fallback, dynamic `set_bitrate`, and forced IDR cuts.
