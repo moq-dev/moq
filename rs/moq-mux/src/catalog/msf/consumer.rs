@@ -23,6 +23,8 @@ pub struct Consumer<E: CatalogExt = ()> {
 	group: Option<moq_net::group::Consumer>,
 	/// Whether the reader holds each update until its timestamp, so it reads every one in order.
 	holds: bool,
+	/// Whether malformed or aborted snapshots are skipped with a warning rather than failing the reader.
+	skip_invalid: bool,
 	/// The newest group handed out or given up on.
 	passed: Option<u64>,
 	/// The newest group the track reported, cached since each report comes once.
@@ -38,20 +40,26 @@ impl<E: CatalogExt> Consumer<E> {
 	///
 	/// The track is expected to carry MSF catalog payloads (track name [`moq_msf::DEFAULT_NAME`]).
 	pub fn new(track: moq_net::track::Subscriber) -> Self {
-		Self::read(track, false)
+		Self::read(track, false, false)
 	}
 
 	/// Read every update `track` holds, oldest first, then each new one. Subscribe it with
-	/// [`history_subscription`].
-	pub(crate) fn history(track: moq_net::track::Subscriber) -> Self {
-		Self::read(track, true)
+	/// [`history_subscription`]. A scale-less catalog track has no media timeline, so its updates
+	/// apply on arrival and only the newest is read.
+	pub(crate) fn history(mut track: moq_net::track::Subscriber) -> Self {
+		if track.info().timescale.is_none() {
+			let _ = track.update(latest_subscription());
+			return Self::read(track, false, true);
+		}
+		Self::read(track, true, true)
 	}
 
-	fn read(track: moq_net::track::Subscriber, holds: bool) -> Self {
+	fn read(track: moq_net::track::Subscriber, holds: bool, skip_invalid: bool) -> Self {
 		Self {
 			track: track.ordered(),
 			group: None,
 			holds,
+			skip_invalid,
 			passed: None,
 			largest: None,
 			ended: false,
@@ -64,24 +72,46 @@ impl<E: CatalogExt> Consumer<E> {
 		&self.mpeg2ts
 	}
 
+	/// The next group, noting it and every gap below it as passed.
+	fn poll_next_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_net::group::Consumer>>> {
+		loop {
+			match ready!(self.track.poll_next_item(waiter)?) {
+				Some(moq_net::track::Item::Group(group)) => {
+					self.passed = self.passed.max(Some(group.start));
+					return Poll::Ready(Ok(Some(group)));
+				}
+				Some(moq_net::track::Item::Gap { range, .. }) => {
+					self.passed = self.passed.max(range.end.checked_sub(1));
+				}
+				// An item this version does not know is not a group to read.
+				Some(_) => {}
+				None => return Poll::Ready(Ok(None)),
+			}
+		}
+	}
+
 	/// Get the next catalog update, converted to a [`Catalog<E>`](crate::catalog::hang::Catalog),
 	/// and the timestamp of the frame carrying it, or `None` once the track ends with no further
 	/// updates.
 	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
-		if self.holds {
-			return self.poll_next_held(waiter);
+		if self.skip_invalid {
+			return self.poll_next_history(waiter);
 		}
 		// Drain pending groups, keeping only the newest. Remember whether the track is done
 		// so we can distinguish "more groups may arrive" from "no more groups, ever".
+		let mut track_error = None;
 		let track_finished = loop {
-			// Only the newest catalog matters, so a group given up on changes nothing.
-			match self.track.poll_next_group(waiter)? {
-				Poll::Ready(Some(group)) => {
-					self.passed = self.passed.max(Some(group.start));
-					self.group = Some(group);
+			match self.poll_next_group(waiter) {
+				Poll::Ready(Ok(Some(group))) => self.group = Some(group),
+				Poll::Ready(Ok(None)) => break true,
+				Poll::Ready(Err(err)) => {
+					if self.group.is_none() {
+						return Poll::Ready(Err(err));
+					}
+					track_error = Some(err);
+					break false;
 				}
-				Poll::Ready(None) => break true,
 				Poll::Pending => break false,
 			}
 		};
@@ -97,6 +127,9 @@ impl<E: CatalogExt> Consumer<E> {
 			}
 		}
 
+		if let Some(err) = track_error {
+			return Poll::Ready(Err(err));
+		}
 		if track_finished {
 			Poll::Ready(Ok(None))
 		} else {
@@ -104,23 +137,29 @@ impl<E: CatalogExt> Consumer<E> {
 		}
 	}
 
-	/// The next group's update. One that fails or isn't an MSF catalog is passed over with a
-	/// warning, leaving the update before it in force.
-	fn poll_next_held(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
+	/// The next group's update, or the newest one's when `!self.holds`. One that fails or isn't an
+	/// MSF catalog is passed over with a warning, leaving the update before it in force.
+	fn poll_next_history(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		loop {
-			let Some(group) = &mut self.group else {
-				match ready!(self.track.poll_next_item(waiter)?) {
-					Some(moq_net::track::Item::Group(group)) => {
-						self.passed = self.passed.max(Some(group.start));
-						self.group = Some(group);
+			if !self.holds {
+				loop {
+					match self.poll_next_group(waiter) {
+						Poll::Ready(Ok(Some(group))) => self.group = Some(group),
+						Poll::Ready(Ok(None)) | Poll::Pending => break,
+						Poll::Ready(Err(err)) => {
+							if self.group.is_none() {
+								return Poll::Ready(Err(err));
+							}
+							break;
+						}
 					}
-					Some(moq_net::track::Item::Gap { range, .. }) => {
-						self.passed = self.passed.max(range.end.checked_sub(1));
-					}
-					// An item this version does not know is not a group to read.
-					Some(_) => {}
-					None => return Poll::Ready(Ok(None)),
 				}
+			}
+			let Some(group) = &mut self.group else {
+				let Some(group) = ready!(self.poll_next_group(waiter)?) else {
+					return Poll::Ready(Ok(None));
+				};
+				self.group = Some(group);
 				continue;
 			};
 			let start = group.start;
@@ -174,6 +213,13 @@ pub(crate) fn history_subscription() -> moq_net::track::Subscription {
 	let range = moq_net::track::Range::ALL
 		.with_order(moq_net::track::Order::Ascending)
 		.with_priority(hang::catalog::PRIORITY.catalog);
+	moq_net::track::Subscription::default().with_ranges([range])
+}
+
+/// Subscribes to the newest catalog snapshot, applying each on arrival.
+fn latest_subscription() -> moq_net::track::Subscription {
+	let range =
+		moq_net::track::Range::from(moq_net::track::Start::LATEST).with_priority(hang::catalog::PRIORITY.catalog);
 	moq_net::track::Subscription::default().with_ranges([range])
 }
 

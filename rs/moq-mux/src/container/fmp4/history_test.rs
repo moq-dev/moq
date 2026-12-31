@@ -1176,3 +1176,109 @@ async fn a_caption_switch_clips_the_old_cue_and_declares_each_language() {
 		);
 	}
 }
+
+/// An unbounded fMP4 export reading a pre-lite-07 (scale-less) catalog track over the wire must
+/// not stall media fragments when sparse catalog updates leave unproven gaps between keys.
+#[tokio::test(start_paused = true)]
+async fn scaleless_sparse_catalog_updates_do_not_stall_unbounded_export() {
+	for wire in ["moq-lite-02", "moq-lite-05"] {
+		let version: moq_net::Version = wire.parse().unwrap();
+		let origin = crate::test_support::produce_origin();
+		let route = origin.route("live", Default::default()).unwrap();
+		let broadcast = route.broadcast().clone();
+		let catalog_track = broadcast
+			.create_track(
+				hang::Catalog::DEFAULT_NAME,
+				moq_net::track::Info::default().with_max_age(Duration::from_secs(30)),
+			)
+			.unwrap();
+		let catalog_requests = catalog_track.requests();
+		let video_track = broadcast
+			.create_track("v", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let audio_track = broadcast
+			.create_track("a", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut video = Track::new(
+			video_track,
+			crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
+		);
+		let mut audio = Track::new(
+			audio_track,
+			crate::catalog::hang::Wire::legacy(crate::container::Kind::Audio),
+		);
+
+		let publish_catalog = |key: u64, with_audio: bool, bitrate: Option<u64>| {
+			let mut catalog = hang::Catalog::<()>::default();
+			let mut v = Recording::video_config("v", SPS);
+			v.bitrate = bitrate;
+			catalog.video.renditions.insert("v".into(), v);
+			if with_audio {
+				let mut a = Recording::audio_config("a");
+				a.bitrate = bitrate;
+				catalog.audio.renditions.insert("a".into(), a);
+			}
+			catalog_requests
+				.create_group(moq_net::frame::Frame::new(
+					moq_net::Timestamp::unscaled(key),
+					catalog.to_json().unwrap(),
+				))
+				.unwrap()
+				.finish()
+				.unwrap();
+		};
+		publish_catalog(0, false, None);
+		publish_catalog(1, true, None);
+
+		let viewer = crate::test_support::produce_origin();
+		let mut transport = moq_net::transport::memory::Config::default();
+		transport.protocol = Some(version.alpn().to_string());
+		let (near, far) = moq_net::transport::memory::pair(transport);
+		let client = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_subscriber(viewer.clone());
+		let server = moq_net::Server::new()
+			.with_versions(version.into())
+			.with_publisher(origin.consume());
+		route.announce().unwrap();
+		let now = kio::clock::now();
+		let (_client, _server) = tokio::join!(
+			async {
+				let (session, driver) = client.connect(now, near).await.unwrap();
+				tokio::spawn(moq_net::clock::run(driver));
+				session
+			},
+			async {
+				let (session, driver) = server.accept(now, far).await.unwrap();
+				tokio::spawn(moq_net::clock::run(driver));
+				session
+			}
+		);
+
+		let source = crate::test_support::resolved(&viewer, "live").await;
+		let catalog = source
+			.catalog_history::<()>(crate::catalog::CatalogFormat::Hang)
+			.await
+			.unwrap();
+		let mut export = Export::new(source, catalog).with_delay(Delay::Unbounded);
+
+		Recording::film(&mut video, 0..1_000, V);
+		Recording::speak(&mut audio, 0..100, A);
+		video.cut(Some(Recording::ms(1_000))).unwrap();
+		audio.cut(Some(Recording::ms(100))).unwrap();
+
+		// Sparse bitrate updates land right as GOP 0 finishes, opening an unproven gap 2..750.
+		publish_catalog(750, true, Some(100_000));
+		publish_catalog(751, true, Some(128_000));
+
+		// With paused time, Written::read only advances by 1ms, so waiting on Ledger::GRACE (1s)
+		// or max_age (30s) stalls the export and fails this assertion.
+		let written = Written::read(&mut export).await;
+		assert_eq!(written.declared().len(), 2, "{wire}: both video and audio declared");
+		assert_eq!(
+			written.tracks(),
+			Tracks::from([(1, vec![(V, 0, 1_000)]), (2, vec![(A, 0, 100)])]),
+			"{wire}: sparse scale-less catalog updates must not stall audio behind video"
+		);
+	}
+}

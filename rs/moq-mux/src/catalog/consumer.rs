@@ -63,7 +63,9 @@ impl<E: CatalogExt> Consumer<E> {
 	/// Subscribe to the catalog track advertised by `format` from its oldest snapshot, yielding
 	/// every one in order rather than only the newest.
 	///
-	/// For an export without a max delay, which applies each snapshot as its media reaches it.
+	/// For an export without a max delay, which applies each snapshot as its media reaches it. A
+	/// scale-less catalog track (`Info::timescale == None`) carries no media timeline, so it applies
+	/// snapshots on arrival and reads only the newest one.
 	pub async fn history(
 		broadcast: &moq_net::broadcast::Consumer,
 		format: CatalogFormat,

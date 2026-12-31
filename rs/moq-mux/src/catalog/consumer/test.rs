@@ -143,3 +143,97 @@ async fn history_catches_up_past_a_newest_snapshot_it_cannot_read() {
 		}
 	}
 }
+
+/// Newest-only readers drain a finished snapshot before surfacing a track abort for both catalog
+/// encodings. The second assertion is the negative control for the drain order.
+#[tokio::test(start_paused = true)]
+async fn newest_only_yields_held_snapshot_before_track_abort() {
+	for format in [CatalogFormat::Hang, CatalogFormat::Msf] {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track(format.track(), hang::Catalog::default_track_info())
+			.unwrap();
+		let mut consumer = Consumer::<()>::new(&broadcast.consume(), format).await.unwrap();
+		let payload = match format {
+			CatalogFormat::Hang => hang::Catalog::<()>::default().to_json().unwrap(),
+			CatalogFormat::Msf => r#"{"version":1,"tracks":[]}"#.to_string(),
+		};
+		track
+			.append_group(moq_net::frame::Frame::new(at(1), payload))
+			.unwrap()
+			.finish()
+			.unwrap();
+		drop(track);
+
+		assert_eq!(consumer.next().await.unwrap().unwrap().at, at(1), "{format:?}");
+		assert!(
+			matches!(consumer.next().await, Err(crate::Error::Moq(moq_net::Error::Dropped))),
+			"{format:?}"
+		);
+	}
+}
+
+/// On a scale-less catalog track, `history` skips unproven gaps between sparse group keys without
+/// waiting for `max_age` or `Ledger::GRACE`, and catches up immediately for both catalog formats.
+#[tokio::test(start_paused = true)]
+async fn scaleless_history_skips_unproven_gaps_for_both_formats() {
+	let info = moq_net::track::Info::default().with_max_age(std::time::Duration::from_secs(30));
+	for format in [CatalogFormat::Hang, CatalogFormat::Msf] {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast.create_track(format.track(), info.clone()).unwrap();
+		let requests = track.requests();
+		let payload = |name: &str| match format {
+			CatalogFormat::Hang => {
+				let mut catalog = hang::Catalog::<()>::default();
+				let config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+				catalog.audio.renditions.insert(name.to_string(), config);
+				catalog.to_json().unwrap()
+			}
+			CatalogFormat::Msf => format!(
+				r#"{{"version":1,"tracks":[{{"name":"{name}","packaging":"loc","role":"audio","codec":"opus","samplerate":48000,"channelConfig":"2","isLive":true}}]}}"#
+			),
+		};
+		let write = |key, name| {
+			requests
+				.create_group(moq_net::frame::Frame::new(
+					moq_net::Timestamp::unscaled(key),
+					payload(name),
+				))
+				.unwrap()
+				.finish()
+				.unwrap();
+		};
+		write(0, "a");
+		write(1, "b");
+
+		let mut consumer = Consumer::<()>::history(&broadcast.consume(), format).await.unwrap();
+		let first = match consumer.poll_next(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(Some(update))) => update,
+			other => panic!("{format:?}: expected immediate snapshot, got {other:?}"),
+		};
+		assert_eq!(first.at, moq_net::Timestamp::unscaled(1), "{format:?}");
+		assert!(first.value.audio.renditions.contains_key("b"), "{format:?}");
+		assert!(caught_up(&mut consumer), "{format:?}: caught up at 1");
+
+		// Sparse updates open an unproven gap 2..750 while `requests` is held.
+		write(750, "c");
+		write(751, "d");
+		assert!(!caught_up(&mut consumer), "{format:?}: 751 is unread");
+		let next = match consumer.poll_next(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(Some(update))) => update,
+			other => panic!("{format:?}: sparse update stalled, got {other:?}"),
+		};
+		assert_eq!(next.at, moq_net::Timestamp::unscaled(751), "{format:?}");
+		assert!(next.value.audio.renditions.contains_key("d"), "{format:?}");
+		assert!(caught_up(&mut consumer), "{format:?}: caught up at 751");
+
+		// A malformed newest snapshot across another unproven gap still counts as passed.
+		requests
+			.create_group(moq_net::frame::Frame::new(moq_net::Timestamp::unscaled(1750), "{"))
+			.unwrap()
+			.finish()
+			.unwrap();
+		assert!(consumer.poll_next(&kio::Waiter::noop()).is_pending(), "{format:?}");
+		assert!(caught_up(&mut consumer), "{format:?}: caught up past malformed 1750");
+	}
+}

@@ -60,6 +60,23 @@ impl Edge {
 	}
 }
 
+/// Subscribes to the newest catalog snapshot, applying each on arrival.
+fn latest_subscription() -> moq_net::track::Subscription {
+	let range =
+		moq_net::track::Range::from(moq_net::track::Start::LATEST).with_priority(crate::catalog::PRIORITY.catalog);
+	moq_net::track::Subscription::default().with_ranges([range])
+}
+
+/// Adapt a resolved catalog subscription: a scale-less catalog track carries no media timeline, so
+/// snapshots apply on arrival and older keys or unproven gaps are never held.
+fn resolve(mut subscriber: moq_net::track::Subscriber, holds: &mut bool) -> moq_net::track::Ordered {
+	if *holds && subscriber.info().timescale.is_none() {
+		*holds = false;
+		let _ = subscriber.update(latest_subscription());
+	}
+	subscriber.ordered()
+}
+
 /// The consumer's own subscription, resolved by the first read.
 enum Track {
 	Subscribing(moq_net::track::Subscribing),
@@ -69,9 +86,14 @@ enum Track {
 
 impl Track {
 	/// The resolved subscription, waiting for it first.
-	fn poll_ordered(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<&mut moq_net::track::Ordered>> {
+	fn poll_ordered(
+		&mut self,
+		holds: &mut bool,
+		waiter: &kio::Waiter,
+	) -> Poll<moq_net::Result<&mut moq_net::track::Ordered>> {
 		if let Self::Subscribing(pending) = self {
-			*self = Self::Ordered(Box::new(ready!(pending.poll_ok(waiter))?.ordered()));
+			let subscriber = ready!(pending.poll_ok(waiter))?;
+			*self = Self::Ordered(Box::new(resolve(subscriber, holds)));
 		}
 		let Self::Ordered(track) = self else {
 			unreachable!("resolved above")
@@ -83,10 +105,11 @@ impl Track {
 	fn poll_next_group(
 		&mut self,
 		edge: &mut Edge,
+		holds: &mut bool,
 		waiter: &kio::Waiter,
 	) -> Poll<moq_net::Result<Option<moq_net::group::Consumer>>> {
 		use moq_net::track::Item;
-		let track = ready!(self.poll_ordered(waiter))?;
+		let track = ready!(self.poll_ordered(holds, waiter))?;
 		loop {
 			match ready!(track.poll_next_item(waiter))? {
 				Some(Item::Group(group)) => {
@@ -110,6 +133,8 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// until its media reaches the update's timestamp passes its playout delay instead, and reads
 	/// every update in order that it may still need: it starts at the updates within `delay` of the
 	/// live edge, and every one that lands from then on is read.
+	/// A scale-less catalog track (`Info::timescale == None`) carries no media timeline, so it always
+	/// applies on arrival and reads only the newest snapshot.
 	pub fn new(track: moq_net::track::Consumer, delay: std::time::Duration) -> Self {
 		let start = moq_net::track::Start::Live {
 			min: None,
@@ -121,13 +146,15 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// Read every update a catalog track holds, oldest first, then each new one.
 	///
 	/// For a reader of recorded media, which applies each update once its media reaches the update's
-	/// timestamp. [`Self::poll_caught_up`] tells the updates already published from later ones.
+	/// timestamp. A scale-less catalog track has no media timeline, so its updates apply on arrival
+	/// and only the newest is read. [`Self::poll_caught_up`] tells the updates already published from
+	/// later ones.
 	pub fn history(track: moq_net::track::Consumer) -> Self {
 		let range = moq_net::track::Range::ALL.with_order(moq_net::track::Order::Ascending);
 		Self::subscribe(track, range, true)
 	}
 
-	fn subscribe(track: moq_net::track::Consumer, range: moq_net::track::Range, holds: bool) -> Self {
+	fn subscribe(track: moq_net::track::Consumer, range: moq_net::track::Range, mut holds: bool) -> Self {
 		let base = track.broadcast().path.clone();
 		let range = range.with_priority(crate::catalog::PRIORITY.catalog);
 		let subscription = moq_net::track::Subscription::default().with_ranges([range]);
@@ -137,7 +164,7 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 		if let Track::Subscribing(pending) = &mut track
 			&& let Poll::Ready(Ok(subscriber)) = pending.poll_ok(&kio::Waiter::noop())
 		{
-			track = Track::Ordered(Box::new(subscriber.ordered()));
+			track = Track::Ordered(Box::new(resolve(subscriber, &mut holds)));
 		}
 		Self {
 			track,
@@ -155,7 +182,9 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// same subscription the reads use.
 	#[kio::wrapper]
 	pub fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<Result<moq_net::track::Info>> {
-		Poll::Ready(Ok(ready!(self.track.poll_ordered(waiter))?.info().clone()))
+		Poll::Ready(Ok(ready!(self.track.poll_ordered(&mut self.holds, waiter))?
+			.info()
+			.clone()))
 	}
 
 	/// Get the next catalog update and its timestamp, or `None` when the track ends.
@@ -193,7 +222,7 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	#[kio::wrapper]
 	pub fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		// The failed subscription ends the reader, as its next read says.
-		let Ok(track) = ready!(self.track.poll_ordered(waiter)) else {
+		let Ok(track) = ready!(self.track.poll_ordered(&mut self.holds, waiter)) else {
 			return Poll::Ready(());
 		};
 		ready!(self.edge.poll(track, waiter));
@@ -213,12 +242,21 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 		loop {
 			if !self.holds {
 				// Jump to the newest group; a newer one supersedes the rest.
-				while let Poll::Ready(Some(group)) = self.track.poll_next_group(&mut self.edge, waiter)? {
-					self.group = Some(group);
+				loop {
+					match self.track.poll_next_group(&mut self.edge, &mut self.holds, waiter) {
+						Poll::Ready(Ok(Some(group))) => self.group = Some(group),
+						Poll::Ready(Ok(None)) | Poll::Pending => break,
+						Poll::Ready(Err(err)) => {
+							if self.group.is_none() {
+								return Poll::Ready(Err(err.into()));
+							}
+							break;
+						}
+					}
 				}
 			}
 			let Some(group) = &mut self.group else {
-				let Some(group) = ready!(self.track.poll_next_group(&mut self.edge, waiter)?) else {
+				let Some(group) = ready!(self.track.poll_next_group(&mut self.edge, &mut self.holds, waiter)?) else {
 					return Poll::Ready(Ok(None));
 				};
 				self.group = Some(group);

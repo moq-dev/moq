@@ -152,6 +152,35 @@ async fn a_dropped_track_fails_the_consumer() {
 	));
 }
 
+/// A newest-only reader drains a finished snapshot before surfacing an abort discovered while
+/// looking for a newer group. The second assertion is the negative control for the drain order.
+#[tokio::test]
+async fn newest_only_yields_held_snapshot_before_track_abort() {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
+		.unwrap();
+	let mut consumer = Consumer::<()>::new(
+		broadcast.consume().track(Catalog::DEFAULT_NAME).unwrap(),
+		std::time::Duration::ZERO,
+	);
+	track
+		.append_group(frame(0, r#"{"sync":{"interval":1000}}"#))
+		.unwrap()
+		.finish()
+		.unwrap();
+	drop(track);
+
+	assert_eq!(
+		consumer.next().await.unwrap().unwrap().value.sync.interval,
+		Some(std::time::Duration::from_secs(1))
+	);
+	assert!(matches!(
+		consumer.next().await,
+		Err(crate::Error::Moq(moq_net::Error::Dropped))
+	));
+}
+
 #[tokio::test]
 async fn a_newer_version_is_a_typed_refusal() {
 	let broadcast = moq_net::broadcast::Info::new().produce();
@@ -264,4 +293,63 @@ async fn history_reads_every_snapshot_and_catches_up() {
 	drop(track.finish().unwrap());
 	assert!(consumer.next().await.unwrap().is_none());
 	assert!(caught_up(&mut consumer), "the track ended");
+}
+
+/// A scale-less catalog track has no media timeline, so both `history` and a non-zero delay apply
+/// snapshots on arrival and never stall on unproven gaps between sparse group keys.
+#[tokio::test(start_paused = true)]
+async fn scaleless_history_skips_unproven_gaps_and_catches_up() {
+	let unscaled = |key, ms: u64| {
+		Frame::new(
+			moq_net::Timestamp::unscaled(key),
+			format!(r#"{{"sync":{{"interval":{ms}}}}}"#),
+		)
+	};
+	let info = moq_net::track::Info::default().with_max_age(std::time::Duration::from_secs(30));
+
+	for lazy in [false, true] {
+		for delay in [None, Some(std::time::Duration::from_secs(5))] {
+			let broadcast = moq_net::broadcast::Info::new().produce();
+			let pending = lazy.then(|| broadcast.reserve_track(Catalog::DEFAULT_NAME).unwrap());
+			let track = (!lazy).then(|| broadcast.create_track(Catalog::DEFAULT_NAME, info.clone()).unwrap());
+
+			let handle = broadcast.consume().track(Catalog::DEFAULT_NAME).unwrap();
+			let mut consumer = match delay {
+				None => Consumer::<()>::history(handle),
+				Some(delay) => Consumer::<()>::new(handle, delay),
+			};
+			let track = match pending {
+				Some(request) => request.accept(info.clone()),
+				None => track.unwrap(),
+			};
+			let requests = track.requests();
+
+			requests.create_group(unscaled(0, 1_000)).unwrap().finish().unwrap();
+			requests.create_group(unscaled(1, 2_000)).unwrap().finish().unwrap();
+
+			let caught_up = |consumer: &mut Consumer| consumer.poll_caught_up(&kio::Waiter::noop()).is_ready();
+			let first = match consumer.poll_next(&kio::Waiter::noop()) {
+				Poll::Ready(Ok(Some(update))) => update,
+				other => panic!("lazy={lazy} delay={delay:?}: expected immediate snapshot, got {other:?}"),
+			};
+			assert_eq!(first.at, moq_net::Timestamp::unscaled(1));
+			assert_eq!(first.value.sync.interval, Some(std::time::Duration::from_secs(2)));
+			assert!(caught_up(&mut consumer), "lazy={lazy} delay={delay:?}: caught up at 1");
+
+			// Sparse updates leave an unproven gap 2..750 while `requests` is held.
+			requests.create_group(unscaled(750, 3_000)).unwrap().finish().unwrap();
+			requests.create_group(unscaled(751, 4_000)).unwrap().finish().unwrap();
+			assert!(!caught_up(&mut consumer), "lazy={lazy} delay={delay:?}: 751 is unread");
+			let next = match consumer.poll_next(&kio::Waiter::noop()) {
+				Poll::Ready(Ok(Some(update))) => update,
+				other => panic!("lazy={lazy} delay={delay:?}: sparse update stalled, got {other:?}"),
+			};
+			assert_eq!(next.at, moq_net::Timestamp::unscaled(751));
+			assert_eq!(next.value.sync.interval, Some(std::time::Duration::from_secs(4)));
+			assert!(
+				caught_up(&mut consumer),
+				"lazy={lazy} delay={delay:?}: caught up at 751"
+			);
+		}
+	}
 }

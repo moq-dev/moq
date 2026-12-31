@@ -318,7 +318,8 @@ impl Source {
 	/// Subscribe to this broadcast's catalog from its oldest snapshot, yielding every one in order.
 	///
 	/// Hand it to an export without a max delay, which writes each track for as long as the catalog
-	/// listed it. Otherwise as [`Self::catalog`].
+	/// listed it. A scale-less catalog track (`Info::timescale == None`) carries no media timeline,
+	/// so it applies snapshots on arrival and reads only the newest one. Otherwise as [`Self::catalog`].
 	pub async fn catalog_history<E: crate::catalog::hang::CatalogExt>(
 		&self,
 		format: crate::catalog::CatalogFormat,

@@ -2122,6 +2122,8 @@ impl MoqMediaCatalogConsumer {
 	/// reader that holds each update until its media reaches the update's timestamp passes its
 	/// playout delay instead, and reads in order every update it may still need: it starts at the
 	/// updates within `delay` of the live edge, and reads every one that lands from then on.
+	/// A scale-less catalog track (`Info::timescale == None`) carries no media timeline, so it always
+	/// applies on arrival and reads only the newest snapshot.
 	///
 	/// Resolves once the publisher confirms the catalog track, so a refused or missing catalog
 	/// fails here rather than on the first `next()`.

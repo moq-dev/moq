@@ -7,6 +7,7 @@ use std::process::Stdio;
 
 use kixel_net::{
 	Path,
+	link::ResetCode,
 	stream::{Dial, Dialed, Error, RefuseCode},
 	transport::poll::{RecvStream as _, SendStream as _},
 };
@@ -124,7 +125,9 @@ async fn run(mode: &str) {
 	let mut flow = rust.flow_port.dial(Dial::new(Path::new("js/flow").unwrap())).unwrap();
 	assert!(within(flow.accepted()).await.is_err());
 
-	let _held = within(dial(&rust, "js/held")).await.1.unwrap();
+	// Keep `Dialed` alive so dropping its send half does not race a 0x0 reset against the grant cut.
+	let (_held_dial, held) = within(dial(&rust, "js/held")).await;
+	let mut held = held.unwrap();
 	client.expect("narrow").await;
 	{
 		let admitted = relay.admitted.lock().unwrap();
@@ -135,6 +138,10 @@ async fn run(mode: &str) {
 		grant.metadata.insert("path".to_owned(), "/js".to_owned());
 		lease.update(grant);
 	}
+	assert_eq!(
+		within(held.read_chunk(usize::MAX)).await,
+		Err(Error::Reset(ResetCode::UNAUTHORIZED)),
+	);
 
 	client.expect("drain").await;
 	relay.trigger.start();
