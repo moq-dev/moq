@@ -14,7 +14,9 @@ on:
     - cron: "0 12 * * 0"
 
 concurrency:
-  group: weekly-${{ github.ref }}
+  # Keep manual dispatches from cancelling a scheduled fan-out while still
+  # replacing a superseded run of the same event type.
+  group: weekly-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

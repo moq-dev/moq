@@ -45,12 +45,16 @@ try {
 					const config = { shape, prefixes, readers, spacing, sampleHeap: false };
 					const result = await run({ ...config, sampleHeap: true });
 					const samples: number[] = [];
-					for (let i = 0; i < 5; i++) {
+					for (let attempts = 0; samples.length < 5 && attempts < 10; attempts++) {
 						const start = await cpu();
 						await run(config);
-						samples.push((await cpu()) - start);
+						const sample = (await cpu()) - start;
+						if (sample >= 0) samples.push(sample);
 					}
 					if (errors.length) throw new AggregateError(errors, "session failed");
+					if (samples.length < 5) throw new Error("Chromium TaskDuration counter reset too often");
+					// Chromium's TaskDuration counter can reset between reads. Discard
+					// regressed samples instead of recording a false CPU measurement.
 					const median = samples.sort((a, b) => a - b)[2];
 					console.log(
 						[

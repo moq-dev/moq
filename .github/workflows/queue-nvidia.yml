@@ -9,6 +9,30 @@ name: NVIDIA
 on:
   push:
     branches: [main]
+    # This admits every shared selector input and external fixture reachable
+    # from moq-video/moq-transcode. The in-job selector still skips non-NVIDIA
+    # Rust changes after the path filter admits them.
+    paths:
+      - "rs/**"
+      - "rattle/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - ".config/**"
+      - "clippy.toml"
+      - ".rustfmt.toml"
+      - "sh/local.sh"
+      - "sh/local.ts"
+      - "sh/rs/**"
+      - "flake.nix"
+      - "flake.lock"
+      - "nix/**"
+      - "vectors/**"
+      - "test/**"
+      - "doc/concept/audio-jitter/**"
+      - ".github/actions/rust-cache/**"
+      - ".github/workflows/queue*.yml"
   workflow_call:
     inputs:
       affected:

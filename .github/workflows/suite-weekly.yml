@@ -24,7 +24,7 @@ jobs:
   nightly:
     name: Nightly (${{ matrix.name }})
     runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.timeout || 60 }}
     permissions:
       contents: read
       id-token: write
@@ -56,6 +56,8 @@ jobs:
             artifact-path: target/bench/nightly/rust-bench
             benchmark: true
             pairable: true
+            timeout: 90
+            workload-timeout: 85
           - name: moq-net session benchmarks
             recipe: gh nightly rust-session
             shell: .#rs
@@ -63,6 +65,8 @@ jobs:
             artifact-path: target/bench/nightly/rust-session
             benchmark: true
             pairable: true
+            timeout: 90
+            workload-timeout: 85
           - name: moq-net track benchmarks
             recipe: gh nightly rust-track
             shell: .#rs
@@ -77,6 +81,8 @@ jobs:
             artifact-path: target/bench/nightly/rust-shared
             benchmark: true
             pairable: true
+            timeout: 90
+            workload-timeout: 85
           - name: Relay session benchmarks
             recipe: gh nightly rust-relay
             shell: .#rs
@@ -84,6 +90,8 @@ jobs:
             artifact-path: target/bench/nightly/rust-relay
             benchmark: true
             pairable: true
+            timeout: 90
+            workload-timeout: 85
           # Not pairable: its 1,000 and 10,000-client fleets would not fit the hour twice.
           - name: Relay reconnect burst benchmarks
             recipe: gh nightly rust-relay-burst
@@ -163,6 +171,8 @@ jobs:
             uncached: true
             artifact: rust-coverage
             artifact-path: target/coverage/workspace
+            timeout: 120
+            workload-timeout: 115
           - name: JS coverage
             recipe: js coverage
             shell: .#js
@@ -212,7 +222,7 @@ jobs:
       # failure-based triage sees it, instead of cancelling it, and later steps still run.
       - name: Run workload
         id: workload
-        timeout-minutes: 55
+        timeout-minutes: ${{ matrix.workload-timeout || 55 }}
         run: nix develop ${{ matrix.shell }} --command just ${{ matrix.recipe }}
         env:
           NEXTEST_PROFILE: default
@@ -557,7 +567,7 @@ jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.timeout || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -567,26 +577,37 @@ jobs:
         include:
           - target: session_lite
             seconds: 900
+            timeout: 90
           - target: session_ietf
             seconds: 900
+            timeout: 90
           - target: qmux
             seconds: 900
+            timeout: 90
           - target: rtmp_publish
             seconds: 900
+            timeout: 90
           - target: rtp
             seconds: 900
+            timeout: 90
           - target: srt
             seconds: 900
+            timeout: 90
           - target: rtsp
             seconds: 900
+            timeout: 90
           - target: rtsp_describe
             seconds: 900
+            timeout: 90
           - target: kixel_link
             seconds: 900
+            timeout: 90
           - target: kixel_claims
             seconds: 900
+            timeout: 90
           - target: kixel_tunnels
             seconds: 900
+            timeout: 90
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

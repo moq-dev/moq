@@ -6,6 +6,7 @@ zizmor --offline --quiet .github
 sh/gh/alert.sh check-coverage
 bun test ./sh/gh/alert.test.ts
 bun test ./sh/gh/workflow-security.test.ts
+bun test ./sh/gh/queue-nvidia-paths.test.ts
 bun sh/gh/check-runs.ts
 python3 sh/gh/test-inventory.py
 python3 sh/rs/select.test.py SelectTest.test_dispatch_scope_covers_rust_reads

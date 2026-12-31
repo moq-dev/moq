@@ -2820,7 +2820,7 @@ impl Misses {
 	/// `lapsed`, `filled`, `refused`, and `given_up`; the first three make up `wanted`, and
 	/// `skipped` and `stale` are disjoint parts of `given_up`. A join holds every asked key,
 	/// and otherwise only filled ones not taken yet.
-	#[cfg(debug_assertions)]
+	#[cfg(any(test, debug_assertions))]
 	fn assert_agreement(&self) {
 		let filled: RangeSet<u64> = self.filled.iter().map(|&key| key..key + 1).collect();
 		let stale: RangeSet<u64> = self.stale.iter().map(|(run, _)| run.clone()).collect();

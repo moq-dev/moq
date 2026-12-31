@@ -1217,6 +1217,7 @@ mod tests {
 
 	/// A long run polls a task far past the limit, a little at each instant.
 	#[test]
+	#[cfg_attr(miri, ignore = "the million-step livelock probe exceeds Miri's practical runtime")]
 	fn polls_as_time_passes_are_no_livelock() {
 		run(async {
 			for _ in 0..=INSTANT_LIMIT {
