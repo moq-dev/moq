@@ -1,128 +1,157 @@
 use super::*;
-use proptest::prelude::*;
-use std::collections::{HashMap, HashSet};
+use crate::Path;
 
-fn path(path: &str) -> Path {
-	Path::new(path).unwrap()
-}
-
-/// Count `at`, creating its row if need be, as the registry does.
-fn count(rows: &mut Rows, held: &mut HashSet<Path>, at: &Path, max: usize) -> Path {
-	if held.contains(at) {
-		return at.clone();
-	}
-	let row = rows.place(at, max);
-	if held.insert(row.clone()) {
-		rows.insert(&row);
-	}
-	row
+fn path(value: &str) -> Path {
+	Path::new(value).unwrap()
 }
 
 #[test]
-fn a_full_prefix_counts_new_children_itself() {
-	let (mut rows, mut held) = Default::default();
-	let mut at = |name: &str| count(&mut rows, &mut held, &path(name), 2).to_string();
-	assert_eq!(at("a/1/deep"), "a/1/deep");
-	assert_eq!(at("a/2"), "a/2");
-	assert_eq!(at("a/3/deep"), "a");
-	assert_eq!(
-		at("a/1/deeper"),
-		"a/1/deeper",
-		"a child already counted has room of its own"
-	);
-	assert_eq!(at("b/1"), "b/1");
-	assert_eq!(at("c"), "", "the root has two children too");
-	assert_eq!(at("a/2"), "a/2", "a row outlives its prefix filling up");
+fn bucket_depth_isolates_inner_floods() {
+	let mut rows = Rows::default();
+	let depth = 2;
+	let admitted = |rows: &mut Rows, name: &str| {
+		let row = rows.place(&path(name), 2, depth, 2, 100);
+		if !rows.prefixes.contains_key(&row) {
+			rows.insert(&row, depth);
+		}
+		row
+	};
+	for i in 0..20 {
+		let row = admitted(&mut rows, &format!("cdn/a/{i}/x"));
+		assert!(row.as_str().starts_with("cdn/a"));
+	}
+	let sibling = admitted(&mut rows, "cdn/b/live");
+	assert_eq!(Rows::bucket_key(&sibling, depth), path("cdn/b"));
+	assert_eq!(rows.bucket_count(), 2);
 }
 
 #[test]
-fn a_level_is_never_rolled_up_past() {
-	let (mut rows, mut held) = Default::default();
-	for name in ["a", "b"] {
-		count(&mut rows, &mut held, &path(name), 2);
+fn distinct_bucket_cap_rolls_to_root() {
+	let mut rows = Rows::default();
+	for i in 0..4 {
+		let row = rows.place(&path(&format!("cdn/p{i}/x")), 8, 2, 2, 100);
+		if !rows.prefixes.contains_key(&row) {
+			rows.insert(&row, 2);
+		}
 	}
-	assert_eq!(rows.place(&path("c/room/1"), 2), path(""));
-	rows.hold(&path("c/room"));
-	rows.hold(&path("c/room"));
-	assert_eq!(rows.place(&path("c/room/1"), 2), path("c/room/1"));
-	assert_eq!(rows.place(&path("c/room"), 0), path("c/room"));
-	assert_eq!(rows.place(&path("c/room/1"), 0), path("c/room"));
-	assert_eq!(rows.place(&path("c/other"), 2), path(""), "beside the level");
-	rows.release(&path("c/room"));
-	assert_eq!(rows.levels().collect::<Vec<_>>(), [&path("c/room")]);
-	rows.release(&path("c/room"));
-	assert_eq!(rows.levels().count(), 0);
+	assert_eq!(rows.bucket_count(), 2);
+	assert_eq!(rows.place(&path("cdn/p3/x"), 8, 2, 2, 100), Path::empty());
+	assert!(rows.overflow() > 0);
 }
 
-/// Children multiply with depth, so a level is held to a total whatever the shape of its paths.
 #[test]
-fn a_level_holds_a_bounded_total() {
-	let (mut rows, mut held) = Default::default();
-	for index in 0..1 << 12 {
-		let name: Vec<_> = (0..12)
-			.map(|bit| if index >> bit & 1 == 0 { "0" } else { "1" })
-			.collect();
-		count(&mut rows, &mut held, &path(&name.join("/")), 2);
+fn global_row_cap_tracks_overflow() {
+	let mut rows = Rows::default();
+	for i in 0..4 {
+		let row = rows.place(&path(&format!("r/{i}")), 1, 1, 8, 2);
+		if !rows.prefixes.contains_key(&row) {
+			rows.insert(&row, 1);
+		}
 	}
-	assert!(held.len() <= 2 * (Path::MAX_PARTS + 1) + 1, "{} rows", held.len());
+	assert!(rows.overflow() > 0);
+	assert!(rows.rows <= 2);
 }
 
-proptest! {
-	/// However rows and levels come and go, the counts match a scan of the rows, a path's row is
-	/// always at or above it and at or beneath the deepest level covering it, and no prefix gains
-	/// a child once full unless a level lies beneath it.
+#[test]
+fn global_row_cap_keeps_new_buckets_in_the_built_in_overflow_row() {
+	let mut rows = Rows::default();
+	let first = rows.place(&path("cdn/a/live"), 8, 2, 8, 1);
+	assert_eq!(first, path("cdn/a/live"));
+	rows.insert(&first, 2);
+
+	let second = rows.place(&path("cdn/b/live"), 8, 2, 8, 1);
+	assert_eq!(second, Path::empty());
+	assert!(rows.contains(&second));
+	rows.insert(&second, 2);
+	assert_eq!(rows.rows, 1);
+}
+
+#[test]
+fn negative_control_short_prefix_cannot_bypass_bucket_cap() {
+	let mut rows = Rows::default();
+	let first = rows.place(&path("r1/a/live"), 8, 2, 1, 100);
+	rows.insert(&first, 2);
+	assert_eq!(Rows::bucket_key(&first, 2), path("r1/a"));
+
+	let short = rows.place(&path("r1"), 8, 2, 1, 100);
+	assert_eq!(short, Path::empty());
+	assert!(rows.overflow() > 0);
+}
+
+#[test]
+fn zero_entry_budget_uses_the_root_without_allocating_a_bucket_row() {
+	let mut rows = Rows::default();
+	let admitted = rows.place(&path("cdn/a/live"), 0, 2, 8, 100);
+	assert_eq!(admitted, Path::empty());
+	rows.insert(&admitted, 2);
+	assert_eq!(rows.rows, 0);
+	assert_eq!(rows.bucket_count(), 0);
+}
+
+#[test]
+fn shared_rows_release_only_after_the_last_owner() {
+	let mut rows = Rows::default();
+	let row = path("tenant/customer");
+	rows.insert(&row, 1);
+	rows.insert(&row, 1);
+	assert_eq!(rows.rows, 1);
+	rows.remove(&row, 1);
+	assert!(rows.contains(&row));
+	assert_eq!(rows.bucket_count(), 1);
+	rows.remove(&row, 1);
+	assert!(!rows.contains(&row));
+	assert_eq!(rows.rows, 0);
+	assert_eq!(rows.bucket_count(), 0);
+}
+
+proptest::proptest! {
+	#![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
 	#[test]
-	fn placement_matches_a_scan(steps in prop::collection::vec((0u8..8, "[ab]?(/[a-d]){1,4}"), 1..80)) {
-		const MAX: usize = 2;
+	fn bounded_admission_preserves_global_and_bucket_caps(
+		paths in proptest::collection::vec((0u8..8, 0u8..8, 0u8..8), 1..80),
+	) {
+		let max_rows = 12;
+		let max_buckets = 3;
+		let max_entries = 2;
+		let depth = 2;
 		let mut rows = Rows::default();
-		let mut held: HashSet<Path> = HashSet::new();
-		let mut levels: Vec<Path> = Vec::new();
-		for (step, name) in steps {
-			let at = path(name.trim_start_matches('/'));
-			match step {
-				0 => {
-					rows.hold(&at);
-					levels.push(at);
-				}
-				1 if !levels.is_empty() => rows.release(&levels.swap_remove(0)),
-				2 | 3 => if let Some(row) = held.iter().min().cloned() {
-					held.remove(&row);
-					rows.remove(&row);
-				},
-				_ => {
-					let children = |held: &HashSet<Path>, prefix: &Path| {
-						let depth = prefix.parts().count();
-						(held.iter().filter(|row| row.has_prefix(prefix)).filter_map(|row| row.head(depth + 1)))
-							.collect::<HashSet<_>>()
-							.len()
-					};
-					let before = held.clone();
-					let row = count(&mut rows, &mut held, &at, MAX);
-					prop_assert!(at.has_prefix(&row));
-					let floor = levels.iter().filter(|level| at.has_prefix(level)).map(|level| level.parts().count()).max();
-					prop_assert!(row.parts().count() >= floor.unwrap_or(0));
-					for depth in floor.unwrap_or(0)..row.parts().count() {
-						let prefix = row.head(depth).unwrap();
-						let (had, has) = (children(&before, &prefix), children(&held, &prefix));
-						prop_assert!(has == had || has <= MAX, "{prefix} grew to {has}");
-					}
+		for (tenant, process, leaf) in paths {
+			let name = path(&format!("cdn/{tenant}/{process}/{leaf}"));
+			let admitted = rows.place(&name, max_entries, depth, max_buckets, max_rows);
+			if !rows.contains(&admitted) {
+				rows.insert(&admitted, depth);
+			}
+			proptest::prop_assert!(rows.rows <= max_rows);
+			proptest::prop_assert!(rows.bucket_count() <= max_buckets);
+			let per_bucket = max_entries * (Path::MAX_PARTS + 1 - depth);
+			for (bucket, count) in &rows.buckets {
+				if !bucket.is_empty() {
+					proptest::prop_assert!(*count <= per_bucket);
 				}
 			}
-			let mut expected: HashMap<Path, (usize, HashSet<Path>)> = HashMap::new();
-			for row in &held {
-				for depth in 0..=row.parts().count() {
-					let beneath = expected.entry(row.head(depth).unwrap()).or_default();
-					beneath.0 += 1;
-					beneath.1.extend(row.head(depth + 1));
-				}
+		}
+	}
+
+	#[test]
+	fn admission_and_release_match_the_live_row_set(
+		ops in proptest::collection::vec((0u8..8, 0u8..8, 0u8..8, proptest::prelude::any::<bool>()), 1..80),
+	) {
+		let max_rows = 12;
+		let max_buckets = 3;
+		let max_entries = 2;
+		let depth = 2;
+		let mut rows = Rows::default();
+		for (tenant, process, leaf, release) in ops {
+			let name = path(&format!("cdn/{tenant}/{process}/{leaf}"));
+			let admitted = rows.place(&name, max_entries, depth, max_buckets, max_rows);
+			rows.insert(&admitted, depth);
+			if release {
+				rows.remove(&admitted, depth);
 			}
-			let counted: HashMap<_, _> = (rows.prefixes.iter())
-				.map(|(prefix, beneath)| (prefix.clone(), (beneath.rows, beneath.children)))
-				.collect();
-			let expected: HashMap<_, _> = (expected.into_iter())
-				.map(|(prefix, (rows, children))| (prefix, (rows, children.len())))
-				.collect();
-			prop_assert_eq!(counted, expected);
+			proptest::prop_assert_eq!(rows.rows, rows.paths.len());
+			proptest::prop_assert!(rows.rows <= max_rows);
+			proptest::prop_assert!(rows.bucket_count() <= max_buckets);
 		}
 	}
 }

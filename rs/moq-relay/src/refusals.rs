@@ -17,10 +17,6 @@ pub(crate) fn dialed(request: &moq_auth::Request) -> &str {
 	}
 }
 
-pub(crate) fn endpoint(request: &moq_auth::Request) -> moq_net::stats::Endpoint {
-	moq_net::stats::Endpoint::new(dialed(request), request.transport.as_str())
-}
-
 impl From<&auth::Error> for RefusalKind {
 	// Exhaustive on purpose: a new `auth::Error` variant must pick its reason here.
 	fn from(err: &auth::Error) -> Self {
@@ -63,10 +59,10 @@ impl Refusals {
 			Self::default()
 		}
 	}
-	pub(crate) fn record(&self, reason: RefusalKind, request: &moq_auth::Request) {
+	pub(crate) fn record(&self, reason: RefusalKind, _request: &moq_auth::Request) {
 		self.registry
 			.tier(Tier::default())
-			.refuse(moq_net::stats::Refusal::new(Path::empty(), reason).with_endpoint(endpoint(request)));
+			.refuse(moq_net::stats::Refusal::new(Path::empty(), reason));
 	}
 	pub(crate) fn record_auth(&self, err: &auth::Error, request: &moq_auth::Request) {
 		// The decider's root, or a refused grant's own label, names the stats entry.
@@ -84,7 +80,7 @@ impl Refusals {
 			.unwrap_or_default();
 		self.registry
 			.refusal_tier(tier)
-			.refuse(moq_net::stats::Refusal::new(label, err.into()).with_endpoint(endpoint(request)));
+			.refuse(moq_net::stats::Refusal::new(label, err.into()));
 	}
 	#[cfg(all(feature = "web", feature = "metrics"))]
 	pub(crate) fn snapshot(&self) -> moq_net::stats::Refusals {

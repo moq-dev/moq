@@ -4,7 +4,7 @@
 
 Delete `nested`, `nested_exact`, and the `allows_routing` vs `allows_all` split from `rattle/scope_view`, `rattle/route_node`, and `rattle/route_cases` (along with their MIR specs and proofs), keeping prefix-scoped `exclude_hidden`. Those nested-exclusion rules existed solely for `moq-relay`'s per-level `.stats` broadcasts, which are retired in `0.23` ([#15045](https://github.com/moq-dev/moq/pull/15045)), so removing them before [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md) avoids carrying dead exclusion plumbing into the Rattle cutover.
 
-Non-goals: modifying `rs/moq-net` or `rs/moq-relay` (handled in [#15045](https://github.com/moq-dev/moq/pull/15045) and [stats-single-node-simplification.md](/quest/0.23/stats-single-node-simplification.md)), or removing prefix-scoped `exclude_hidden` (still used by `grant.publish.exclude_hidden`).
+Non-goals: modifying `rs/moq-net` or `rs/moq-relay` (handled in [#15045](https://github.com/moq-dev/moq/pull/15045) and [#15047](https://github.com/moq-dev/moq/pull/15047)), or removing prefix-scoped `exclude_hidden` (still used by `grant.publish.exclude_hidden`).
 
 ## Plan
 
@@ -28,10 +28,6 @@ Public API: none (internal `rattle/` crates ahead of `cutover-rs.md`). Wire: non
 ## Role
 
 - advice - Rattle MIR spec/proof cleanup aligned with [moq-net-redesign](/quest/0.23/moq-net-redesign/README.md)
-
-## Required
-
-- [Simplify moq-net::stats, moq-stats, and @moq/stats to single node-wide views](/quest/0.23/stats-single-node-simplification.md) - removes `origin::Producer::{exclude_nested, exclude_nested_exact}` so Rattle never drops `nested`/`nested_exact` ahead of a remaining Rust caller
 
 ## Related
 

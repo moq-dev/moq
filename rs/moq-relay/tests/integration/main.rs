@@ -90,7 +90,15 @@ kio::clock::sim::replayable!();
 
 /// A registry shared by the relay and one external stats publisher.
 fn stats_registry() -> moq_net::stats::Registry {
-	moq_net::stats::Registry::new(moq_net::stats::Config::new().with_exclude(".stats".parse().unwrap()))
+	stats_registry_with_depth(0)
+}
+
+fn stats_registry_with_depth(depth: usize) -> moq_net::stats::Registry {
+	moq_net::stats::Registry::new(
+		moq_net::stats::Config::new()
+			.with_exclude(".stats".parse().unwrap())
+			.with_bucket_depth(depth),
+	)
 }
 
 /// Run an embedder's publisher alongside its relay. The guard keeps the origin
@@ -98,13 +106,11 @@ fn stats_registry() -> moq_net::stats::Registry {
 fn run_with_stats(
 	relay: moq_relay::Relay,
 	node: &str,
-	depth: usize,
 	interval: std::time::Duration,
 ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
 	let cluster = relay.cluster();
 	let config = moq_stats::produce::Config::new(cluster.origin.clone(), cluster.stats.clone())
 		.with_node(moq_net::Path::new(node).unwrap())
-		.with_depth(depth)
 		.with_interval(interval);
 	let (producer, publisher) = moq_stats::Producer::new(config).unwrap();
 	let left = relay.accepted_left();

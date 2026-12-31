@@ -171,8 +171,6 @@ const tiers = <T extends z.ZodMiniType>(entry: T) => z.record(z.string(), entry)
 
 /** A frame off the totals track, keyed by tier label. */
 export const TotalsFrameSchema = tiers(TotalsSchema);
-/** A frame off a presence track, keyed by tier label. */
-export const PresenceFrameSchema = tiers(PresenceSchema);
 /** A frame off a prefix track, keyed by tier label. */
 export const PrefixFrameSchema = tiers(PrefixSchema);
 /** A frame off a bucket track: the run's epoch and each tier's counters. */
@@ -214,54 +212,7 @@ export type Prefix = z.infer<typeof PrefixSchema>;
 export type Bucket = z.infer<typeof BucketSchema>;
 /** A frame off the totals track. */
 export type TotalsFrame = z.infer<typeof TotalsFrameSchema>;
-/** A frame off a presence track. */
-export type PresenceFrame = z.infer<typeof PresenceFrameSchema>;
 /** A frame off a prefix track. */
 export type PrefixFrame = z.infer<typeof PrefixFrameSchema>;
 /** A frame off a bucket track. */
 export type BucketFrame = z.infer<typeof BucketFrameSchema>;
-
-const endpoint = z.nullable(z.object({ path: z.string(), transport: z.string() }));
-
-/** A refusal, abnormal end, or the interval's overflow by kind. Times are Unix milliseconds. */
-export const OutcomeSchema = z.discriminatedUnion("type", [
-	z.object({
-		type: z.literal("refused"),
-		at: count,
-		endpoint,
-		// Unknown reasons read as `refused`, so a newer relay can add one.
-		reason: z.pipe(
-			z.string(),
-			z.catch(
-				z.enum(["refused", "unavailable", "request", "forbidden", "membership", "expired", "limit"]),
-				"refused",
-			),
-		),
-	}),
-	z.object({
-		type: z.literal("failed"),
-		at: count,
-		endpoint,
-		duration_ms: count,
-		// Unknown reasons read as `application`, so a newer relay can add one.
-		reason: z.pipe(
-			z.string(),
-			z.catch(
-				z.enum([
-					"idle_timeout",
-					"transport",
-					"application",
-					"expired",
-					"protocol_violation",
-					"unauthorized",
-					"too_many_requests",
-				]),
-				"application",
-			),
-		),
-	}),
-	z.object({ type: z.literal("summary"), at: count, refused: RefusalsSchema, failed: FailuresSchema }),
-]);
-
-/** A record on a label's outcomes track. */
-export type Outcome = z.infer<typeof OutcomeSchema>;

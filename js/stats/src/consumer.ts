@@ -1,22 +1,16 @@
-import { Duration } from "@moq/clock";
 import * as Json from "@moq/json";
-import type { Group, Track } from "@moq/net";
 import { type Broadcast, Path } from "@moq/net";
 import { race } from "@moq/signals";
 import type * as z from "zod/mini";
 import {
 	type BucketFrame,
 	BucketFrameSchema,
-	type Outcome,
-	OutcomeSchema,
 	type PrefixFrame,
 	PrefixFrameSchema,
-	type PresenceFrame,
-	PresenceFrameSchema,
 	type TotalsFrame,
 	TotalsFrameSchema,
 } from "./frame.ts";
-import { outcomesTrack, parseBucketTrack, prefixTrack, presenceTrack, totalsTrack } from "./track.ts";
+import { parseBucketTrack, prefixTrack, totalsTrack } from "./track.ts";
 
 // The readers' constructors are private; these let `Consumer` build them.
 let makeReader: <T>(broadcast: Broadcast.Consumer, name: string, schema: z.ZodMiniType<T>) => Reader<T>;
@@ -24,7 +18,7 @@ let makeBucketReader: (broadcast: Broadcast.Consumer, bucket: string) => BucketR
 
 /**
  * Reads one node's stats broadcast (a `<prefix>/node/<node>` announce), yielding typed frames per
- * track. A presence or prefix track is produced only while subscribed.
+ * track. A prefix track is produced only while subscribed.
  */
 export class Consumer {
 	#broadcast: Broadcast.Consumer;
@@ -39,16 +33,6 @@ export class Consumer {
 		return makeReader(this.#broadcast, totalsTrack(), TotalsFrameSchema);
 	}
 
-	/** Subscribe to the presence track for stats label `label`. */
-	presence(label: string): Reader<PresenceFrame> {
-		return makeReader(this.#broadcast, presenceTrack(label), PresenceFrameSchema);
-	}
-
-	/** Follow a label's live session outcomes on the node broadcast. */
-	outcomes(label: string): OutcomeReader {
-		return new OutcomeReader(this.#broadcast.track(outcomesTrack(label)));
-	}
-
 	/** Subscribe to the prefix track for broadcast prefix `path`. */
 	prefix(path: string): Reader<PrefixFrame> {
 		return makeReader(this.#broadcast, prefixTrack(path), PrefixFrameSchema);
@@ -56,7 +40,7 @@ export class Consumer {
 
 	/**
 	 * Read bucket `bucket`, following live counter runs. Throws for a bucket
-	 * that is not a path's one spelling, which no track could ever match, like {@link presence}.
+	 * that is not a path's one spelling, which no track could ever match, like an invalid path.
 	 */
 	bucket(bucket: string): BucketReader {
 		return makeBucketReader(this.#broadcast, Path.from(bucket));
@@ -193,67 +177,5 @@ export class BucketReader {
 		if (this.#state.kind === "reading") this.#state.reader.close();
 		this.#tracks.close();
 		this.#state = { kind: "closed" };
-	}
-}
-
-/** Reads every stream record in order across the node's publish intervals, from the latest group on. */
-export class OutcomeReader {
-	#track: Track.Ordered;
-	// Whether the track named the latest group, which it asks for every group from. Until then it asks
-	// for the latest alone.
-	#joined = false;
-	#group?: Group.Consumer;
-	#decoder = new Json.Stream.Decoder<Outcome>({ schema: OutcomeSchema });
-	#reading: Promise<unknown> = Promise.resolve();
-	#closed = false;
-
-	constructor(track: Track.Consumer) {
-		this.#track = track
-			.subscribe({
-				ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } }, order: "ascending" }],
-			})
-			.ordered();
-	}
-
-	/** Read the next record, or undefined when closed. An unknown record rejects only its own read. */
-	next(): Promise<Outcome | undefined> {
-		const read = this.#reading.then(() => this.#read());
-		this.#reading = read.catch(() => this.close());
-		return read.then((payload) => (payload === undefined ? undefined : this.#decoder.decode(payload)));
-	}
-
-	async #read(): Promise<Uint8Array | undefined> {
-		if (!this.#joined) {
-			// Every group from here on, where a live join would skip each one superseded before it is
-			// read, or reach back to those published before the join.
-			const latest = await this.#track.largest();
-			if (this.#closed) return undefined;
-			if (latest) this.#track.update({ ranges: [{ start: latest.group, order: "ascending" }] });
-			this.#joined = true;
-		}
-		while (!this.#closed) {
-			if (!this.#group) {
-				const group = await this.#track.nextGroup();
-				if (this.#closed || !group) {
-					group?.close();
-					return undefined;
-				}
-				this.#group = group;
-			}
-			const frame = await this.#group.readFrame();
-			if (this.#closed) return undefined;
-			if (frame) return frame.payload;
-			this.#group.close();
-			this.#group = undefined;
-		}
-		return undefined;
-	}
-
-	/** Release the group and subscription, including an outstanding read. */
-	close(): void {
-		if (this.#closed) return;
-		this.#closed = true;
-		this.#group?.close();
-		this.#track.close();
 	}
 }

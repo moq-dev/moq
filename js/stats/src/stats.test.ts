@@ -8,13 +8,10 @@ import {
 	bucketTrack,
 	Consumer,
 	Nodes,
-	OutcomeSchema,
-	outcomesTrack,
 	PresenceSchema,
 	parseBucketTrack,
 	parseNodePath,
 	prefixTrack,
-	presenceTrack,
 	TrafficSchema,
 	UsageSchema,
 } from "./index.ts";
@@ -94,18 +91,16 @@ test("a bucket follows the listing to each new run", async () => {
 	origin.close();
 });
 
-test("totals, presence, and prefix tracks decode with defaults", async () => {
+test("totals and prefix tracks decode with defaults", async () => {
 	onTestFinished(new Manual().install().close);
 	const origin = new Origin.Producer();
 	const broadcast = origin.route(Path.from(".stats/node")).broadcast;
 	const consumer = new Consumer(broadcast.consume());
 
 	publish(broadcast, "totals.json").update({ "": { sessions: { sessions_started: 2 } } }, key());
-	publish(broadcast, presenceTrack("acme")).update({ gold: {} }, key());
 	publish(broadcast, prefixTrack("acme/live")).update({ "": { self: { publisher: { bytes: 3 } } } }, key());
 
 	expect((await consumer.totals().next())?.[""]?.sessions.sessions_started).toBe(2);
-	expect((await consumer.presence("acme").next())?.gold?.sessions_failed.transport).toBe(0);
 	const prefix = (await consumer.prefix("acme/live").next())?.[""];
 	expect(prefix?.self.publisher.bytes).toBe(3);
 	expect(prefix?.children).toEqual({});
@@ -228,81 +223,6 @@ test("a bucket reader refuses a bucket no track name could carry", () => {
 	const consumer = new Consumer(origin.route(Path.from(".stats/node/a")).broadcast.consume());
 	for (const bucket of ["/acme", "acme/", "acme//live"]) expect(() => consumer.bucket(bucket)).toThrow();
 	consumer.bucket("acme/live").close();
-	origin.close();
-});
-
-// Mirrors the Rust `outcomes_start_at_the_latest_group_and_skip_none_after`.
-test("outcomes start at the latest group and skip none after", async () => {
-	onTestFinished(new Manual().install().close);
-	const origin = new Origin.Producer();
-	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
-	const track = defined(
-		broadcast.createTrack("acme/outcomes.json", { timescale: Time.Timescale.MILLI, maxAge: null }),
-	);
-	const publish = (at: number) => {
-		const payload = new Json.Stream.Encoder().encode({ type: "refused", at, reason: "forbidden", endpoint: null });
-		track.appendGroup({ timestamp: Time.Timestamp.fromMillis(at), payload }).finish();
-	};
-	for (const retained of [0, 1000, 2000]) publish(retained);
-	const reader = new Consumer(broadcast.consume()).outcomes("acme");
-	expect(await reader.next()).toMatchObject({ at: 2000 });
-	const later = [3000, 4000, 5000, 60_000];
-	for (const at of later) publish(at);
-	for (const at of later) expect(await reader.next()).toMatchObject({ at });
-	const pending = reader.next();
-	reader.close();
-	expect(await pending).toBeUndefined();
-
-	// Closed before the track names a group.
-	const empty = new Consumer(broadcast.consume()).outcomes("empty");
-	defined(broadcast.createTrack("empty/outcomes.json"));
-	const waiting = empty.next();
-	empty.close();
-	expect(await waiting).toBeUndefined();
-	origin.close();
-});
-
-test("outcomes preserve distinct records across groups", async () => {
-	onTestFinished(new Manual().install().close);
-	const origin = new Origin.Producer();
-	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
-	expect(outcomesTrack("")).toBe("outcomes.json");
-	const track = defined(broadcast.createTrack("team/outcomes.json"));
-	const reader = new Consumer(broadcast.consume()).outcomes("team");
-	const encoder = new Json.Stream.Encoder();
-	const events: unknown[] = await Bun.file(new URL("../../../rs/moq-stats/outcomes.json", import.meta.url)).json();
-	for (const [reason, read] of [
-		["limit", "limit"],
-		["future", "refused"],
-	]) {
-		const record = { type: "refused", at: 0, endpoint: null, reason };
-		track.appendGroup({ timestamp: key(), payload: encoder.encode(record) }).finish();
-		expect(await reader.next()).toEqual({ ...record, reason: read } as never);
-	}
-	for (const [reason, read] of [
-		["protocol_violation", "protocol_violation"],
-		["unauthorized", "unauthorized"],
-		["too_many_requests", "too_many_requests"],
-		["future", "application"],
-	]) {
-		const record = { type: "failed", at: 0, endpoint: null, duration_ms: 1, reason };
-		track.appendGroup({ timestamp: key(), payload: encoder.encode(record) }).finish();
-		expect(await reader.next()).toEqual({ ...record, reason: read } as never);
-	}
-	for (const event of events) {
-		const group = track.appendGroup({ timestamp: key(), payload: encoder.encode(event) });
-		group.finish();
-		expect(event).toEqual(await reader.next());
-	}
-	expect(OutcomeSchema.safeParse({ type: "failed", at: 0, reason: "transport", endpoint: null }).success).toBe(false);
-	const reasonless = { type: "failed", at: 0, endpoint: null, duration_ms: 1 };
-	expect(OutcomeSchema.safeParse(reasonless).success).toBe(false);
-	// A relay from before a kind existed omits its counter.
-	const failed = { idle_timeout: 1, transport: 0, application: 2, expired: 0 };
-	expect(OutcomeSchema.parse({ type: "summary", at: 0, refused: {}, failed })).toMatchObject({
-		failed: { ...failed, protocol_violation: 0, unauthorized: 0, too_many_requests: 0 },
-	});
-	reader.close();
 	origin.close();
 });
 

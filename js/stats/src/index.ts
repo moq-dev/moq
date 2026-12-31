@@ -10,16 +10,14 @@
  * @module
  */
 
-export { BucketReader, type BucketUpdate, Consumer, OutcomeReader, Reader } from "./consumer.ts";
+export { BucketReader, type BucketUpdate, Consumer, Reader } from "./consumer.ts";
 export * from "./frame.ts";
 export { type NodeEvent, Nodes } from "./node.ts";
 export {
 	bucketTrack,
-	outcomesTrack,
 	PREFIX,
 	parseBucketTrack,
 	parseNodePath,
 	prefixTrack,
-	presenceTrack,
 	totalsTrack,
 } from "./track.ts";

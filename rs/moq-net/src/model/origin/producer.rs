@@ -811,31 +811,6 @@ impl Producer {
 		Ok(producer)
 	}
 
-	/// A clone that publishes and serves no path `name` occurs in, however deep: with `.stats`,
-	/// neither `.stats/node` nor `room/.stats/node`. `name` is matched against whole segments of
-	/// the absolute path, this root included. Neither a route at such a path nor a claim covering
-	/// it serves it. Reads and [`allowed`](Self::allowed) are unchanged.
-	pub fn exclude_nested(&self, name: impl TryInto<Path, Error: Into<Error>>) -> Result<Self, Error> {
-		let name = path::convert(name)?;
-		let mut producer = self.clone();
-		Arc::make_mut(&mut producer.scope.withheld).nested.push(name);
-		Ok(producer)
-	}
-
-	/// As [`exclude_nested`](Self::exclude_nested), but only for a path ending in `name`: with
-	/// `.stats/node/a`, not `room/.stats/node/a` but still `room/.stats/node/a/1` and
-	/// `room/.stats/node/b`.
-	///
-	/// For names only this node publishes, such as its own stats. Unlike every other exclusion, a
-	/// session with another relay still exchanges routes through the result, so a claim the peer
-	/// makes to such a name is never served here but may be passed on to other relays.
-	pub fn exclude_nested_exact(&self, name: impl TryInto<Path, Error: Into<Error>>) -> Result<Self, Error> {
-		let name = path::convert(name)?;
-		let mut producer = self.clone();
-		Arc::make_mut(&mut producer.scope.withheld).nested_exact.push(name);
-		Ok(producer)
-	}
-
 	/// Returns a producer that reads the subtree at `at` from `target` instead.
 	///
 	/// Both are relative to this producer's root. A consumer derived from the

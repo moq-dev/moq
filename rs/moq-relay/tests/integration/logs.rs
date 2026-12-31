@@ -44,12 +44,23 @@ impl Logs {
 		self.text.lock().unwrap().clone()
 	}
 
-	/// Wait until the output contains `needle`.
+	/// Wait until a line of the output contains `needle`.
 	pub async fn wait_for(&self, needle: &str) {
+		self.wait_for_line(&[needle]).await;
+	}
+
+	/// Wait until one line of the output contains every one of `needles`.
+	pub async fn wait_for_line(&self, needles: &[&str]) {
 		loop {
 			// Created before the check, so a write in between still wakes it.
 			let written = self.written.notified();
-			if self.text.lock().unwrap().contains(needle) {
+			let logged = self
+				.text
+				.lock()
+				.unwrap()
+				.lines()
+				.any(|line| needles.iter().all(|needle| line.contains(needle)));
+			if logged {
 				return;
 			}
 			written.await;

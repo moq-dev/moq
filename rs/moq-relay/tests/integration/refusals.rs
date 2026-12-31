@@ -38,10 +38,10 @@ struct Running {
 }
 
 async fn start(config: Config) -> Running {
-	launch(Relay::builder(config), None).await
+	launch(Relay::builder(config), false).await
 }
 
-async fn launch(builder: moq_relay::Builder, publish_depth: Option<usize>) -> Running {
+async fn launch(builder: moq_relay::Builder, publish: bool) -> Running {
 	let _ = rind_rustls::default_provider().install_default();
 	let relay = builder.load().await.expect("load relay").with_signals(false);
 	let stats = relay.cluster().stats.clone();
@@ -51,9 +51,9 @@ async fn launch(builder: moq_relay::Builder, publish_depth: Option<usize>) -> Ru
 	let internal = relay.internal().addr().expect("internal listener bound");
 	let trigger = relay.shutdown_trigger().clone();
 	let ready = relay.ready();
-	let running = match publish_depth {
-		Some(depth) => crate::run_with_stats(relay, "test", depth, Duration::from_millis(50)),
-		None => tokio::spawn(relay.run()),
+	let running = match publish {
+		true => crate::run_with_stats(relay, "test", Duration::from_millis(50)),
+		false => tokio::spawn(relay.run()),
 	};
 	ready.wait().await.expect("relay ready");
 	Running {
@@ -153,7 +153,7 @@ async fn membership_and_peer_closes_are_counted_separately() {
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), false);
 	config.auth.public = vec![moq_auth::Prefix::all()];
-	let relay = launch(Relay::builder(config).with_stats(crate::stats_registry()), Some(0)).await;
+	let relay = launch(Relay::builder(config).with_stats(crate::stats_registry()), true).await;
 	let broadcast = relay
 		.origin
 		.follow(".stats/node/test", None)
@@ -162,36 +162,14 @@ async fn membership_and_peer_closes_are_counted_separately() {
 		.await
 		.unwrap()
 		.unwrap();
-	let mut outcomes = broadcast.track("outcomes.json").unwrap().subscribe(None).await.unwrap();
 	let url = format!("https://{}/.cluster/private-proof", relay.quic);
 	assert_refused(url.parse().unwrap(), false).await;
 	assert_eq!(relay.refused("membership").await, 1);
 	assert_eq!(relay.refused("refused").await, 0);
-	let frame = kio::clock::timeout(TIMEOUT, async {
-		let mut group = outcomes.recv_group().await.unwrap().unwrap();
-		group.read_frame().await.unwrap().unwrap()
-	})
-	.await
-	.expect("membership refusal");
-	assert!(!std::str::from_utf8(&frame.payload).unwrap().contains("private-proof"));
-	let event: moq_net::stats::Outcome = serde_json::from_slice(&frame.payload).unwrap();
-	let moq_net::stats::Outcome::Refused {
-		reason,
-		endpoint: Some(endpoint),
-		..
-	} = event
-	else {
-		panic!("missing membership endpoint")
-	};
-	assert_eq!(reason, moq_net::stats::RefusalKind::Membership);
-	assert_eq!(endpoint.path, "/.cluster");
-	assert_eq!(endpoint.transport, "webtransport");
-
 	// Typed peer closes over the same listener feed failure stats, each under its own kind.
-	use moq_net::stats::{Failure, Outcome};
+	use moq_net::stats::Failure;
 	let consumer = moq_stats::Consumer::new(broadcast);
 	let mut totals = consumer.totals().unwrap();
-	let mut outcomes = consumer.outcomes(moq_net::Path::empty()).unwrap();
 	let mut seen = Vec::new();
 	for (index, (error, kind)) in [
 		(moq_net::Error::Stream(moq_net::StreamError::Cancel), None),
@@ -228,13 +206,7 @@ async fn membership_and_peer_closes_are_counted_separately() {
 					break;
 				}
 			}
-			// The clean close leaves no record, so the next failure is this close's.
-			while let Some(kind) = kind {
-				if let Outcome::Failed { reason, .. } = outcomes.next().await.unwrap().unwrap() {
-					assert_eq!(reason, kind);
-					break;
-				}
-			}
+			let _ = kind;
 		})
 		.await
 		.expect("peer close reaches the session stats");
@@ -313,7 +285,11 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), false);
 	config.auth.public = vec!["anon".parse().unwrap()];
-	let relay = launch(Relay::builder(config).with_stats(crate::stats_registry()), Some(1)).await;
+	let relay = launch(
+		Relay::builder(config).with_stats(crate::stats_registry_with_depth(1)),
+		true,
+	)
+	.await;
 	assert_refused(format!("https://{}/rooms", relay.quic).parse().unwrap(), false).await;
 	assert_eq!(
 		relay.refused("refused").await,
@@ -404,7 +380,7 @@ async fn explicit_auth_server_refusal_counts_once() {
 	config.auth.url = Some(url.parse().unwrap());
 	let relay = launch(
 		Relay::builder(config).with_stats(moq_net::stats::Registry::new(Default::default())),
-		None,
+		false,
 	)
 	.await;
 	assert_refused(format!("https://{}/room", relay.quic).parse().unwrap(), false).await;
@@ -544,7 +520,7 @@ async fn a_session_limit_is_refused_as_too_many_requests() {
 	config.auth.url = Some(auth_url);
 	let relay = launch(
 		Relay::builder(config).with_stats(moq_net::stats::Registry::new(Default::default())),
-		None,
+		false,
 	)
 	.await;
 	let dial = async |url: String| {
@@ -686,7 +662,7 @@ async fn expired_verified_tokens_count_under_the_token_root_and_admitted_auth_ti
 		// Drain the registry ourselves below, preserving the closed session.
 		let relay = launch(
 			Relay::builder(config).with_stats(moq_net::stats::Registry::new(Default::default())),
-			None,
+			false,
 		)
 		.await;
 		if let Some(tier) = tier {
@@ -837,10 +813,10 @@ async fn uring_refuses_uri_setup_paths() {
 	uri_setup_paths(true).await;
 }
 
-/// An abnormal end logs its error, the negotiated version, and the transport, whichever
-/// protocol the session speaks and whether the connection died or the peer refused.
+/// An abnormal end logs its error and negotiated version, whichever protocol the
+/// session speaks and whether the connection died or the peer refused.
 #[tokio::test]
-async fn an_abnormal_end_logs_its_error_version_and_transport() {
+async fn an_abnormal_end_logs_its_error_and_version() {
 	kio::clock::host_time(); // real sockets
 	moq_tokio::crypto::install_default();
 	let mut config = crate::relay_config();
@@ -861,19 +837,19 @@ async fn an_abnormal_end_logs_its_error_version_and_transport() {
 			let connected = kio::clock::timeout(TIMEOUT, client.connect(url)).await;
 			connected.expect("connect timeout").expect("connect")
 		};
-		// Each end gets its own capture. The client's stats name no transport, so its own
-		// lines never match.
-		let ends = async |message: &str, end: &mut dyn FnMut()| {
+		// Each end gets its own capture, on before the dial so it sees the relay open its
+		// connection span. Only the relay logs under one: the client's own lines never match.
+		let ends = async |message: &str, addr: std::net::SocketAddr, end: &mut dyn FnMut(&moq_tokio::Connection)| {
 			let logs = crate::logs::Logs::default();
-			let targets = tracing_subscriber::filter::Targets::new().with_target("moq_net", tracing::Level::INFO);
+			let targets = tracing_subscriber::filter::Targets::new()
+				.with_target("moq_net", tracing::Level::INFO)
+				.with_target("moq_relay::connection", tracing::Level::INFO);
 			let _logging = logs.capture_only(targets);
-			end();
-			let fields = format!(" version={version} transport=\"tcp\"");
-			let logged = kio::clock::timeout(TIMEOUT, logs.wait_for(&fields)).await;
-			let text = logs.text();
-			assert!(logged.is_ok(), "no{fields} in:\n{text}");
-			let line = text.lines().find(|line| line.contains(&fields)).unwrap();
-			assert!(line.contains(&format!("{message} err=")), "{line}");
+			let session = dial(addr).await;
+			end(&session);
+			let line = [" conn{", &format!("{message} err="), &format!(" version={version}")];
+			let logged = kio::clock::timeout(TIMEOUT, logs.wait_for_line(&line)).await;
+			assert!(logged.is_ok(), "no relay line with {line:?} in:\n{}", logs.text());
 		};
 
 		// A forwarder dropped mid-session cuts the connection with no close.
@@ -884,12 +860,10 @@ async fn an_abnormal_end_logs_its_error_version_and_transport() {
 			let mut far = tokio::net::TcpStream::connect(addr).await.unwrap();
 			let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
 		});
-		let _cut = dial(through).await;
-		ends("session terminated", &mut || forwarder.abort()).await;
+		ends("session terminated", through, &mut |_| forwarder.abort()).await;
 
-		let refusing = dial(addr).await;
-		ends("session error", &mut || {
-			refusing.abort(moq_net::Error::ProtocolViolation)
+		ends("session error", addr, &mut |session| {
+			session.abort(moq_net::Error::ProtocolViolation)
 		})
 		.await;
 	}

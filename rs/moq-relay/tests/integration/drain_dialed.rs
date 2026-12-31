@@ -83,7 +83,7 @@ impl Node {
 		let http = relay.web_addrs().http.expect("bound HTTP");
 		let web = relay.web().routes().merge(embedded(&cluster));
 		// Only the initial and final frames fall within the test.
-		let running = crate::run_with_stats(relay.with_web(web), name, 0, Duration::from_secs(3600));
+		let running = crate::run_with_stats(relay.with_web(web), name, Duration::from_secs(3600));
 		ready.wait().await.expect("relay ready");
 		Self {
 			port,

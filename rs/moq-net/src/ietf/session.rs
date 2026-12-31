@@ -482,7 +482,6 @@ impl Launch {
 				tasks: task_set,
 				session,
 				version,
-				stats,
 			},
 			ended: None,
 			auth,
@@ -580,9 +579,8 @@ struct Race {
 	subscriber: Subscriber,
 	tasks: TaskSet,
 	session: Transport,
-	/// The negotiated version and the stats context naming the transport, for the closing log.
+	/// The negotiated version for the closing log.
 	version: Version,
-	stats: crate::stats::Session,
 }
 
 impl Race {
@@ -655,20 +653,14 @@ fn poll_failed<T>(half: &mut Option<T>, poll: impl FnOnce(&mut T) -> Poll<Result
 /// Dropping them first would reset the control stream ahead of the close, and a strict peer
 /// closes over that reset with its own PROTOCOL_VIOLATION before it reads our code.
 fn close(race: &mut Race, res: &Result<(), Error>) {
-	let Race {
-		session,
-		version,
-		stats,
-		..
-	} = race;
-	let transport = stats.transport();
+	let Race { session, version, .. } = race;
 	match res {
 		Err(err @ (Error::Transport(_) | Error::IdleTimeout)) => {
-			tracing::info!(%err, %version, transport, "session terminated");
+			tracing::info!(%err, %version, "session terminated");
 			session.abort(err, super::error::to_session_code(&SessionError::Internal), "");
 		}
 		Err(err) => {
-			tracing::warn!(%err, %version, transport, "session error");
+			tracing::warn!(%err, %version, "session error");
 			session.abort(
 				err,
 				super::error::to_session_code(&SessionError::from(err)),

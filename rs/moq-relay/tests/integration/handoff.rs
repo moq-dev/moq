@@ -598,7 +598,7 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	let old_stats = old.cluster().stats.clone();
 	let old_drain = old.shutdown().clone();
 	let ready = old.ready();
-	let old_running = crate::run_with_stats(old, "test/old", 0, NEVER);
+	let old_running = crate::run_with_stats(old, "test/old", NEVER);
 	ready.wait().await.unwrap();
 
 	// Another node of the cluster, which dials this one.
@@ -654,7 +654,7 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	let new_origin = new.cluster().origin.clone();
 	let new_trigger = new.shutdown_trigger().clone();
 	let ready = new.ready();
-	let new_running = crate::run_with_stats(new, "test/new", 0, NEVER);
+	let new_running = crate::run_with_stats(new, "test/new", NEVER);
 	ready.wait().await.unwrap();
 	drained(&publisher).await;
 	drained(&subscriber).await;

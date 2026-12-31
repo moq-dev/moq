@@ -131,13 +131,13 @@ mod stats {
 	}
 
 	fn requests(Case(roots, tiers): Case) -> Requests {
-		let registry = stats::Registry::new(stats::Config::new());
+		let registry = stats::Registry::new(stats::Config::new().with_max_entries_per_prefix(roots));
 		let mut contexts = Vec::new();
 		for tier in 0..tiers {
 			let handle = registry.tier(stats::Tier::new(moq_net::Path::new(&format!("tier{tier}")).unwrap()));
 			for root in 0..roots {
 				let path = moq_net::Path::new(&format!("room/{root}")).unwrap();
-				contexts.push(handle.request(stats::SessionInfo::new(path.clone()).with_root(path)));
+				contexts.push(handle.request(stats::SessionInfo::new(path.clone())));
 			}
 		}
 		let handle = registry.tier(stats::Tier::new(
@@ -156,9 +156,7 @@ mod stats {
 	fn request(input: &Requests) {
 		let path = moq_net::Path::new(&input.root).unwrap();
 		drop(std::hint::black_box(
-			input
-				.handle
-				.request(stats::SessionInfo::new(path.clone()).with_root(path)),
+			input.handle.request(stats::SessionInfo::new(path.clone())),
 		));
 	}
 
@@ -431,7 +429,7 @@ mod stats {
 			sessions,
 			connections,
 		} = walk;
-		let registry = stats::Registry::new(stats::Config::new());
+		let registry = stats::Registry::new(stats::Config::new().with_max_entries_per_prefix(labels));
 		let handle = registry.tier(stats::Tier::default());
 		let contexts: Vec<_> = (0..labels)
 			.flat_map(|label| {

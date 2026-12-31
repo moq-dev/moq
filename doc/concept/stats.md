@@ -115,14 +115,12 @@ The publisher requires a nonempty prefix excluded from metering to prevent feedb
 
 ### Bucket tracks
 
-Counters are split by **tier** (from the auth grant or `--cluster-tier`) and grouped into buckets by the first `moq_stats::produce::Config::depth` path segments:
+Counters are split by **tier** (from the auth grant or `--cluster-tier`) and grouped into buckets by the first `moq_net::stats::Config::bucket_depth` path segments. The shared registry also bounds active buckets with `max_buckets` and all rows with `max_rows`. Choose a depth no deeper than auth-fixed leading segments, such as `1` for `<tenant>/...`.
 
 | Track | Contents |
 | --- | --- |
 | `totals.json` | Cumulative totals for the whole node per tier. |
 | `[<bucket>/]bucket.<epoch>.json` | Per-path traffic and per-label session presence within one bucket; discovered via `TRACKS` (`moq-lite-07`). |
-| `[<label>/]presence.json` | On-demand session presence for one stats label. |
-| `[<label>/]outcomes.json` | On-demand session outcomes for one stats label. Only on the whole node's broadcast. |
 | `[<path>/]prefix.json` | On-demand traffic rollup for a broadcast prefix and its children. |
 
 `moq_net::stats::Config::max_entries_per_prefix` limits how many paths the registry counts separately directly beneath a prefix (default 256). Additional paths roll up to the parent while totals remain exact.
@@ -174,4 +172,4 @@ Each label or tier reports session, wire, and routing counters:
 | `announces_peak` / `subscriptions_peak` / `tracks_peak` | Highest simultaneous counts held by any single session (compare with `[limits.*]`). |
 | `routes` | Cluster routing counters: `changed`, `rewritten`, `sent`/`received` (`dead`, `drain`), `refused` (`path`, `scope`, `looped`), and `closed` (`stalled`, `malformed`, `role`, `unasked`, `other`). |
 
-Counter tracks (`totals.json`, `bucket.<epoch>.json`, `presence.json`, `prefix.json`) are compressed JSON snapshots (full frame 0 + RFC 7396 merge-patch deltas), whereas `outcomes.json` is an append stream (`moq_json::stream`, one outcome per frame, one group per nonempty interval). Counters are cumulative per node identity: subtract two snapshots to compute rates, and treat a new identity, a new bucket `<epoch>`, or a decreasing counter as a reset. The on-demand presence and prefix tracks count only while someone subscribes, so never subtract across two subscriptions. See [`moq-stats`](https://docs.rs/moq-stats) for the full JSON schemas.
+Counter tracks (`totals.json`, `bucket.<epoch>.json`, `prefix.json`) are compressed JSON snapshots (full frame 0 + RFC 7396 merge-patch deltas). Counters are cumulative per node identity: subtract two snapshots to compute rates, and treat a new identity, a new bucket `<epoch>`, or a decreasing counter as a reset. The on-demand prefix tracks count only while someone subscribes, so never subtract across two subscriptions. See [`moq-stats`](https://docs.rs/moq-stats) for the full JSON schemas.

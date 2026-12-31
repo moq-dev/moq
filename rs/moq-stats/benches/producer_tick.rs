@@ -6,9 +6,6 @@
 //! them, so the snapshot grows with the table; setup checks that it still fits
 //! the frame cap and that a changed tick writes a frame.
 //!
-//! `stats_presence` sweeps the same tick over connected labels and the
-//! presence tracks held for them.
-//!
 //! `stats_prefix` sweeps it over held paths, path depth, and held prefix
 //! tracks: each row walks its ancestors once a prefix is held, so the cost
 //! grows with rows times depth, plus each held track's encode.
@@ -16,11 +13,6 @@
 //! `stats_buckets` sweeps a depth-1 producer over held paths and the buckets
 //! they spread across, each bucket one track: the rows cost the same however
 //! they split, so a slope in buckets is per-track overhead.
-//!
-//! `stats_roots` sweeps the views of the roots sessions are scoped to over held paths
-//! and the roots they spread across, one session per root: each row is copied
-//! into the one view above it, so a slope in roots is per-broadcast overhead.
-//! Every view is read there; `stats_roots_unread` is the same with no reader.
 //!
 //! Run with `cargo bench -p moq-stats --features bench --bench producer_tick`.
 
@@ -55,18 +47,19 @@ struct Relay {
 }
 
 impl Relay {
-	/// `depth` is each path's segment count, at least 2. With `buckets`, the
-	/// paths spread over that many first segments and the driver publishes each
-	/// as its own bucket track; without, every path shares one.
+	/// `depth` is each path's segment count, at least 2. With `buckets`, paths spread over that many leading segments and the driver
+	/// publishes each as its own bucket track. Without, every path shares one.
 	fn build(paths: usize, tiers: usize, changed_percent: usize, depth: usize, buckets: Option<usize>) -> Self {
 		let registry = stats::Registry::new(
 			stats::Config::new()
 				.with_exclude(".stats".parse().expect("a prefix"))
 				// The sweep is over held rows, which the default cap would roll up.
-				.with_max_entries_per_prefix(usize::MAX),
+				.with_max_entries_per_prefix(usize::MAX)
+				.with_bucket_depth(if buckets.is_some() { 1 } else { 0 })
+				.with_max_buckets(buckets.unwrap_or(256)),
 		);
 		let (origin, origin_driver) = origin::Producer::new(origin::Config::default());
-		let nested = "/s".repeat(depth - 2);
+		let nested = "/s".repeat(depth.saturating_sub(2));
 		let path_names: Vec<String> = (0..paths)
 			.map(|index| match buckets {
 				Some(buckets) => format!("g{:04}/{index:06}{nested}", index % buckets),
@@ -83,12 +76,15 @@ impl Relay {
 			.collect();
 		let mut cursors = Vec::with_capacity(tiers);
 		let mut sessions = Vec::with_capacity(tiers);
+		// A session label takes a bucket like a path does, so it shares a generated one rather
+		// than overflowing the last.
+		let label = moq_net::Path::from_static(if buckets.is_some() { "g0000/session" } else { "root" });
 		let tier_labels: Vec<_> = (0..tiers)
 			.map(|tier| {
 				let tier = stats::Tier::new(moq_net::Path::new(&format!("t{tier}")).unwrap());
 				let session = registry
 					.tier(tier.clone())
-					.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("root")));
+					.session(moq_net::stats::SessionInfo::new(label.clone()));
 				let mut cursor = origin.consume().with_stats(session.clone()).routes();
 				while cursor.next().now_or_never().flatten().is_some() {}
 				cursors.push(cursor);
@@ -101,8 +97,7 @@ impl Relay {
 		registry.report(&mut report, moq_net::clock::Instant::now());
 		assert_eq!(report.traffic.len(), paths * tiers, "one held entry per path and tier");
 
-		let depth = if buckets.is_some() { 1 } else { 0 };
-		let driver = Driver::new(registry.clone(), origin.clone(), depth);
+		let driver = Driver::new(registry.clone(), origin.clone());
 		Self {
 			registry,
 			tiers: tier_labels,
@@ -115,18 +110,6 @@ impl Relay {
 			_cursors: cursors,
 			_sessions: sessions,
 			_held: Vec::new(),
-		}
-	}
-
-	/// Scope one session to each of the first `roots` buckets, so each root's view is published.
-	fn root(&mut self, roots: usize) {
-		for index in 0..roots {
-			let root = moq_net::Path::new(&format!("g{index:04}")).unwrap();
-			let session = self
-				.registry
-				.tier(self.tiers[0].clone())
-				.session(stats::SessionInfo::new(root.clone()).with_root(root));
-			self._sessions.push(session);
 		}
 	}
 
@@ -214,100 +197,6 @@ fn tick_relay(case: Tick) -> Relay {
 
 #[bench(args = ticks(), setup = tick_relay, before = Relay::touch, items = |case: Tick| case.paths * case.tiers)]
 fn stats_tick(relay: &mut Relay) -> FrameBytes {
-	relay.driver.tick()
-}
-
-/// Connected labels, one session each.
-const LABELS: [usize; 2] = [100, 10_000];
-
-/// Labels whose presence track a reader holds.
-const HELD: [usize; 3] = [0, 100, 1_000];
-
-/// A relay with sessions under many labels, some of them held.
-struct Presence {
-	driver: Driver,
-	_registry: stats::Registry,
-	_origin: origin::Producer,
-	_origin_driver: origin::Driver,
-	_sessions: Vec<stats::Session>,
-	_wire: Vec<stats::Wire>,
-	_held: Vec<moq_net::track::Subscriber>,
-}
-
-impl Presence {
-	fn build(labels: usize, held: usize) -> Self {
-		let registry = stats::Registry::new(stats::Config::new());
-		let (origin, origin_driver) = origin::Producer::new(origin::Config::default());
-		let names: Vec<String> = (0..labels).map(|index| format!("room/{index:05}")).collect();
-		let sessions: Vec<_> = names
-			.iter()
-			.map(|label| {
-				registry
-					.tier(stats::Tier::default())
-					.session(moq_net::stats::SessionInfo::new(
-						moq_net::Path::new(label.as_str()).unwrap(),
-					))
-			})
-			.collect();
-		// One set of wire counters per connection, independently of held presence tracks.
-		let wire = sessions
-			.iter()
-			.map(|session| session.wire(moq_net::transport::Wire::new()))
-			.collect();
-		let mut driver = Driver::new(registry.clone(), origin.clone(), 0);
-		driver.tick();
-		let held = names
-			.iter()
-			.take(held)
-			.map(|label| driver.hold_presence(label))
-			.collect();
-		Self {
-			driver,
-			_registry: registry,
-			_origin: origin,
-			_origin_driver: origin_driver,
-			_sessions: sessions,
-			_wire: wire,
-			_held: held,
-		}
-	}
-}
-
-/// Connected and held labels, named `<labels>l_<held>h`.
-#[derive(Clone, Copy)]
-struct PresenceCase {
-	labels: usize,
-	held: usize,
-}
-
-impl fmt::Display for PresenceCase {
-	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		write!(f, "{}l_{}h", self.labels, self.held)
-	}
-}
-
-fn presence_cases() -> Vec<PresenceCase> {
-	LABELS
-		.into_iter()
-		.flat_map(|labels| {
-			HELD.into_iter()
-				.filter(move |&held| held <= labels)
-				.map(move |held| PresenceCase { labels, held })
-		})
-		.collect()
-}
-
-fn presence(case: PresenceCase) -> Presence {
-	let mut relay = Presence::build(case.labels, case.held);
-	relay.driver.tick();
-	relay
-}
-
-/// What holding presence tracks costs a tick, swept over connected labels and
-/// held labels: each session row looks its label up once, and each held track
-/// is summed and encoded once.
-#[bench(args = presence_cases(), setup = presence, items = |case: PresenceCase| case.labels)]
-fn stats_presence(relay: &mut Presence) -> FrameBytes {
 	relay.driver.tick()
 }
 
@@ -405,36 +294,6 @@ fn stats_buckets(relay: &mut Relay) -> FrameBytes {
 	relay.driver.tick()
 }
 
-/// Roots the paths spread across, one session scoped to each.
-const ROOTS: [usize; 3] = [1, 100, 1_000];
-
-fn roots_unread(case: Spread) -> Relay {
-	let mut relay = Relay::build(case.paths, 1, 10, 2, Some(case.across));
-	relay.root(case.across);
-	// Warm up once, paying for each view's creation.
-	relay.driver.tick();
-	relay
-}
-
-fn roots(case: Spread) -> Relay {
-	let mut relay = roots_unread(case);
-	relay._held = relay.driver.hold_views();
-	relay
-}
-
-/// What announcing each root's view costs a tick while nobody reads one, with a tenth of the
-/// paths moving.
-#[bench(args = spread(ROOTS, 'r'), setup = roots_unread, before = Relay::touch, items = |case: Spread| case.paths)]
-fn stats_roots_unread(relay: &mut Relay) -> FrameBytes {
-	relay.driver.tick()
-}
-
-/// What publishing each root's view to a reader costs a tick, with a tenth of the paths moving.
-#[bench(args = spread(ROOTS, 'r'), setup = roots, before = Relay::touch, items = |case: Spread| case.paths)]
-fn stats_roots(relay: &mut Relay) -> FrameBytes {
-	relay.driver.tick()
-}
-
 fn main() {
 	swole::main();
 }
@@ -490,7 +349,6 @@ fn fanouts() -> Vec<Fanout> {
 struct Media {
 	registry: stats::Registry,
 	publisher: Option<Driver>,
-	_whole: stats::Level,
 	_origin: origin::Driver,
 	workers: Vec<Vec<moq_net::fuzz::Meter>>,
 }
@@ -513,14 +371,12 @@ fn media(case: Fanout) -> Media {
 			));
 		}
 	}
-	let whole = registry.level(moq_net::Path::empty());
 	let publisher = matches!(case.mode, Mode::Full).then(|| {
-		let mut publisher = Driver::new(registry.clone(), origin, 0);
+		let mut publisher = Driver::new(registry.clone(), origin);
 		publisher.tick();
 		publisher
 	});
 	Media {
-		_whole: whole,
 		registry,
 		publisher,
 		_origin: driver,

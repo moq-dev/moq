@@ -3,7 +3,6 @@ import { Path } from "@moq/net";
 /** The producer's default prefix for stats broadcasts. */
 export const PREFIX = ".stats";
 
-const PRESENCE = "presence.json";
 const PREFIX_TRACK = "prefix.json";
 const BUCKET = /^bucket\.([^/]+)\.json$/;
 
@@ -28,18 +27,8 @@ export function totalsTrack(): string {
 }
 
 /**
- * The presence track for a stats label: `<label>/presence.json`, served only while requested and
- * keyed by wall-clock milliseconds, so each hold opens its first group past every group an earlier
- * hold of the name wrote, and drops the keys below it as not found. Mirrors the Rust
- * `presence_track`.
- */
-export function presenceTrack(label: string): string {
-	return keyed(label, PRESENCE);
-}
-
-/**
  * The prefix track for a broadcast prefix: `<path>/prefix.json`, served only while requested and
- * keyed by wall-clock milliseconds like {@link presenceTrack}. Mirrors the Rust `prefix_track`.
+ * keyed by the requested broadcast prefix. Mirrors the Rust `prefix_track`.
  */
 export function prefixTrack(path: string): string {
 	return keyed(path, PREFIX_TRACK);
@@ -69,9 +58,4 @@ export function parseNodePath(prefix: Path.Valid, path: Path.Valid): Path.Valid 
 	const rest = Path.stripPrefix(prefix, path);
 	if (rest === null) return undefined;
 	return Path.stripPrefix(Path.from("node"), rest) ?? undefined;
-}
-
-/** Session outcomes for a label on the node broadcast. */
-export function outcomesTrack(label: string): string {
-	return keyed(label, "outcomes.json");
 }

@@ -1,11 +1,4 @@
 #![warn(missing_docs)]
-#![cfg_attr(
-	test,
-	expect(
-		deprecated,
-		reason = "tests end groups without a declared end until 0.23 removes the call"
-	)
-)]
 
 //! Publish and consume MoQ traffic stats.
 //!
@@ -23,22 +16,15 @@
 //!
 //! # Wire format
 //!
-//! A [`Producer`] publishes node-wide counters at `<prefix>/node/<node>` (default
-//! prefix `.stats`). Additional levels held in the registry publish their own views
-//! relative to each level. Protect all of these paths with grants on a shared origin
-//! as described in [`produce::Config::prefix`]. Parse announce paths back with
-//! [`parse_node_path`]. Each announcement carries a fresh [`Identity`](moq_net::Identity) on its
-//! route, so a restarted node is a new broadcast at the same path; a reader
-//! tells them apart by the announced route's identity. The broadcast carries a
-//! `totals.json` track of each [`Tier`](moq_net::stats::Tier)'s [`Totals`] for the identity, and a
-//! reader may request any stats label's `<label>/presence.json` track and any
-//! broadcast prefix's `<path>/prefix.json` track of [`Prefix`] counters. Each
-//! is a compressed [`moq_json::snapshot`] track; compute names with
-//! [`TOTALS_TRACK`], [`presence_track`], and [`prefix_track`].
-//! On the empty level's broadcast alone, [`outcomes_track`] carries one [`Outcome`] per frame,
-//! using [`moq_json::stream`] records in a separate group per nonempty interval.
+//! A [`Producer`] publishes one node-wide broadcast at `<prefix>/node/<node>` (default
+//! prefix `.stats`). Protect this path with grants on a shared origin as described in
+//! [`produce::Config::prefix`]. Parse announce paths back with [`parse_node_path`]. Each
+//! announcement carries a fresh [`Identity`](moq_net::Identity) on its route, so a restarted
+//! node is a new broadcast at the same path. The broadcast carries `totals.json`, listed
+//! bucket runs, and on-demand `<path>/prefix.json` tracks. Each is a compressed
+//! [`moq_json::snapshot`] track.
 //! Every track is keyed by wall-clock milliseconds since the MoQ epoch: a group starts at
-//! the time of the publish that opened it, so a presence or prefix track held again keeps its
+//! the time of the publish that opened it, so a prefix track held again keeps its
 //! name and opens past every group an earlier hold wrote. A hold drops the keys below its first
 //! group as not found rather than skipping them, since a relay may still serve an earlier hold's
 //! groups there.
@@ -57,12 +43,8 @@ pub mod produce;
 mod epoch;
 
 pub use consume::Consumer;
-pub use moq_net::stats::{Histogram, Outcome};
+pub use moq_net::stats::Histogram;
 
-/// Live session outcomes for one label, on the empty level's broadcast alone.
-pub fn outcomes_track(label: impl Into<Path>) -> String {
-	keyed_track(&label.into(), OUTCOMES)
-}
 pub use epoch::{Epoch, InvalidEpoch};
 pub use produce::{Producer, Publisher};
 
@@ -74,10 +56,6 @@ use moq_net::stats::{Presence, Traffic};
 /// One frame off the totals track: each tier's [`Totals`], keyed by tier label
 /// (`""` for the default tier).
 pub type TotalsFrame = BTreeMap<String, Totals>;
-
-/// One frame off a presence track: one stats label's sessions, keyed by tier label
-/// (`""` for the default tier).
-pub type PresenceFrame = BTreeMap<String, Presence>;
 
 /// One frame off a prefix track: one broadcast prefix's [`Prefix`] counters,
 /// keyed by tier label (`""` for the default tier).
@@ -227,12 +205,6 @@ pub struct Bucket {
 /// The totals track name.
 pub const TOTALS_TRACK: &str = "totals.json";
 
-/// The last segment of an outcome track's name.
-const OUTCOMES: &str = "outcomes.json";
-
-/// The last segment of a presence track's name.
-const PRESENCE: &str = "presence.json";
-
 /// The last segment of a prefix track's name.
 const PREFIX: &str = "prefix.json";
 
@@ -240,17 +212,9 @@ const PREFIX: &str = "prefix.json";
 const BUCKET_PREFIX: &str = "bucket.";
 const BUCKET_SUFFIX: &str = ".json";
 
-/// The presence track name for a stats label: `<label>/presence.json`, or
-/// `presence.json` for the empty label. Served only while requested, and keyed by
-/// wall-clock milliseconds: a hold opens its first group at the current time, past every
-/// group an earlier hold of the name wrote, and drops the keys below it as not found.
-pub fn presence_track(label: impl Into<Path>) -> String {
-	keyed_track(&label.into(), PRESENCE)
-}
-
 /// The prefix track name for a broadcast prefix: `<path>/prefix.json`, or
 /// `prefix.json` for the empty prefix. Served only while requested, and keyed by
-/// wall-clock milliseconds like [`presence_track`].
+/// wall-clock milliseconds like the other snapshot tracks.
 pub fn prefix_track(path: impl Into<Path>) -> String {
 	keyed_track(&path.into(), PREFIX)
 }
@@ -259,9 +223,8 @@ pub fn prefix_track(path: impl Into<Path>) -> String {
 /// or `bucket.<epoch>.json` for the empty bucket.
 ///
 /// Each run has its own name and counts from zero, so no name is ever reused for other
-/// counters. On the node's broadcast its first MoQ group is where they start; a root's view
-/// counts from the start but writes a group only while someone reads it, so its first group
-/// can carry earlier counts. A reader finds the current run through the broadcast's track
+/// counters. On the node's broadcast its first MoQ group is where they start. A reader finds
+/// the current run through the broadcast's track
 /// listing.
 pub fn bucket_track(bucket: impl Into<Path>, epoch: &Epoch) -> String {
 	keyed_track(&bucket.into(), &format!("{BUCKET_PREFIX}{epoch}{BUCKET_SUFFIX}"))
@@ -280,60 +243,12 @@ pub fn parse_bucket_track(name: &str) -> Option<(Path, Epoch)> {
 	Some((Path::new(key).ok()?, epoch.parse().ok()?))
 }
 
-/// The name of `bucket`'s run that `broadcast` lists now.
-///
-/// Fails with the listing's own error, with [`NotFound`](moq_net::StreamError::NotFound) once the
-/// listing synced without the bucket, or with [`Unroutable`](moq_net::StreamError::Unroutable) when
-/// the broadcast ended before it synced.
-#[cfg(test)]
-pub(crate) async fn listed_bucket_track(
-	broadcast: &moq_net::broadcast::Consumer,
-	bucket: &Path,
-) -> std::result::Result<String, moq_net::Error> {
-	use moq_net::broadcast::{Kind, Listed, TracksEvent};
-	let mut listed = None;
-	let mut tracks = broadcast.tracks()?;
-	while let Some(event) = tracks.next().await? {
-		match event {
-			TracksEvent::Added {
-				name,
-				info: Listed::Track(_),
-				..
-			} if parse_bucket_track(&name).is_some_and(|(b, _)| b == *bucket) => {
-				listed = Some(name.to_string());
-			}
-			TracksEvent::Removed {
-				kind: Kind::Track,
-				name,
-				..
-			}
-			| TracksEvent::Finished {
-				kind: Kind::Track,
-				name,
-				..
-			} if listed.as_deref() == Some(&*name) => {
-				listed = None;
-			}
-			TracksEvent::Synced => return listed.ok_or(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
-			_ => {}
-		}
-	}
-	// The broadcast ended before the listing synced, so only another route can say.
-	Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
-}
-
 /// `<key>/<kind>`, or `<kind>` for the empty key.
 fn keyed_track(key: &Path, kind: &str) -> String {
 	match key.is_empty() {
 		true => kind.to_string(),
 		false => format!("{}/{kind}", key.as_str()),
 	}
-}
-
-/// The stats label a presence track name requests; `None` for any other name.
-/// The inverse of [`presence_track`].
-pub(crate) fn parse_presence_track(name: &str) -> Option<Path> {
-	parse_keyed_track(name, PRESENCE)
 }
 
 /// The broadcast prefix a prefix track name requests; `None` for any other
@@ -419,15 +334,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn outcome_records_round_trip() {
-		let values: Vec<serde_json::Value> = serde_json::from_str(include_str!("../outcomes.json")).unwrap();
-		for value in values {
-			let event: Outcome = serde_json::from_value(value.clone()).unwrap();
-			assert_eq!(serde_json::to_value(event).unwrap(), value);
-		}
-	}
-
-	#[test]
 	fn bucket_epoch_wire_values() {
 		// Readers keep the text opaque, including values that are not UUIDs.
 		for text in ["0192f4e6-7b8a-7c3d-9e1f-2a3b4c5d6e7f", "legacy", "~minted", "é.\0"] {
@@ -478,45 +384,10 @@ mod tests {
 	fn track_names() {
 		assert_eq!(TOTALS_TRACK, "totals.json");
 		assert_eq!(
-			presence_track(moq_net::Path::from_static("acme/live")),
-			"acme/live/presence.json"
-		);
-		assert_eq!(presence_track(moq_net::Path::from_static("")), "presence.json");
-		assert_eq!(
 			prefix_track(moq_net::Path::from_static("acme/live")),
 			"acme/live/prefix.json"
 		);
 		assert_eq!(prefix_track(moq_net::Path::from_static("")), "prefix.json");
-	}
-
-	#[test]
-	fn presence_track_names_round_trip() {
-		for label in ["", "acme", "acme/live", "a.json", "x/presence.json", "publisher", "z"] {
-			let name = presence_track(moq_net::Path::new(label).unwrap());
-			assert_eq!(
-				parse_presence_track(&name),
-				Some(Path::try_from(label).unwrap()),
-				"{name}"
-			);
-		}
-
-		// Names no label produces, including ones with an empty segment, which would give
-		// one label two names, and the retired `.z` sibling.
-		for name in [
-			"publisher.json",
-			"acme/publisher.json",
-			"sessions.json",
-			"acme/sessions.json",
-			"totals.json",
-			"xpresence.json",
-			"/presence.json",
-			"acme//presence.json",
-			"a//b/presence.json",
-			"/a/presence.json",
-			"presence.json.z",
-		] {
-			assert_eq!(parse_presence_track(name), None, "{name}");
-		}
 	}
 
 	#[test]
@@ -532,7 +403,6 @@ mod tests {
 		] {
 			let name = prefix_track(moq_net::Path::new(path).unwrap());
 			assert_eq!(parse_prefix_track(&name), Some(Path::try_from(path).unwrap()), "{name}");
-			assert_eq!(parse_presence_track(&name), None, "{name} is not a presence track");
 		}
 
 		for name in [

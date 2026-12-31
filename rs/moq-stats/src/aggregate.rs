@@ -18,8 +18,8 @@ use moq_net::stats::{Presence, Traffic};
 use moq_net::{Identity, Path, Timestamp, broadcast, origin};
 
 use crate::{
-	Announced, Bucket, BucketFrame, Epoch, Prefix, PrefixFrame, PresenceFrame, Result, TOTALS_TRACK, Totals,
-	TotalsFrame, Usage, parse_bucket_track, parse_node_path, prefix_track, presence_track,
+	Announced, Bucket, BucketFrame, Epoch, Prefix, PrefixFrame, Result, TOTALS_TRACK, Totals, TotalsFrame, Usage,
+	parse_bucket_track, parse_node_path, prefix_track,
 };
 
 /// Configuration for an [`Consumer`]. Construct with [`Config::new`] and chain
@@ -75,8 +75,8 @@ impl Default for Config {
 /// Folds every node's stats broadcast into one merged view.
 ///
 /// Hand it an [`origin::Consumer`] that sees the node broadcasts (e.g. scoped
-/// to `.stats`); each [`Self::totals`] / [`Self::bucket`] / [`Self::presence`]
-/// / [`Self::prefix`] call opens its own announce cursor and subscribes to that
+/// to `.stats`); each [`Self::totals`] / [`Self::bucket`] / [`Self::prefix`]
+/// call opens its own announce cursor and subscribes to that
 /// track on every node broadcast, summing the cumulative counters per key, so
 /// the merged track has the same format as one node's. A bucket's track is
 /// read only while the node's track listing lists it, so it needs a hop that
@@ -103,8 +103,8 @@ impl Default for Config {
 /// A bucket's per-label sessions are the exception: they are a gauge, so a
 /// departed node stops counting them immediately.
 ///
-/// The totals, presence, and prefix counters never regress: a node's counter
-/// going down is that node resetting (a presence or prefix track held again
+/// The totals, bucket, and prefix counters never regress: a node's counter
+/// going down is that node resetting (a prefix track held again
 /// from zero), so its previous
 /// readout is kept as a baseline the new one adds to. A prefix's children are
 /// the exception: they sum the live nodes' current children, so a child leaves
@@ -152,14 +152,6 @@ impl Consumer {
 		}
 	}
 
-	/// A merged reader over `label`'s presence track, holding it on every
-	/// node broadcast; see [`Self::totals`].
-	pub fn presence(&self, label: impl Into<Path>) -> PresenceConsumer {
-		PresenceConsumer {
-			inner: self.merged(presence_track(label)),
-		}
-	}
-
 	/// A merged reader over broadcast prefix `path`'s track, holding it on
 	/// every node broadcast; see [`Self::totals`].
 	pub fn prefix(&self, path: impl Into<Path>) -> PrefixConsumer {
@@ -200,20 +192,6 @@ impl BucketConsumer {
 	/// [`BucketFrame::tiers`], or `None` once the announce stream ends.
 	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &Waiter) -> Poll<Result<Option<BTreeMap<String, Bucket>>>> {
-		self.inner.poll_next(waiter)
-	}
-}
-
-/// A merged reader over one label's presence track across every node; see
-/// [`TotalsConsumer`].
-pub struct PresenceConsumer {
-	inner: Merged<Keyed<Presence>>,
-}
-
-impl PresenceConsumer {
-	/// The next merged frame, or `None` once the announce stream ends.
-	#[kio::wrapper]
-	pub fn poll_next(&mut self, waiter: &Waiter) -> Poll<Result<Option<PresenceFrame>>> {
 		self.inner.poll_next(waiter)
 	}
 }

@@ -385,7 +385,11 @@ impl RouteEntry {
 				.unserved
 				.iter()
 				.any(|unserved| self.prefix.has_prefix(unserved) || unserved.has_prefix(&self.prefix))
-			&& !self.withheld.reaches(&self.prefix)
+			&& !self
+				.withheld
+				.hidden
+				.iter()
+				.any(|head| self.prefix.has_prefix(head) || head.has_prefix(&self.prefix))
 	}
 
 	/// Whether cursors see the entry and requests resolve through it.
@@ -1004,46 +1008,13 @@ impl TableCursor {
 pub(super) struct Withheld {
 	/// The prefixes beneath which every hidden path is; see [`Producer::exclude_hidden`].
 	pub(super) hidden: Vec<Path>,
-	/// Every path one of these occurs in; see [`Producer::exclude_nested`].
-	pub(super) nested: Vec<Path>,
-	/// Every path ending in one of these; see [`Producer::exclude_nested_exact`].
-	pub(super) nested_exact: Vec<Path>,
 }
 
 impl Withheld {
 	/// Whether the absolute `path` is one of them.
 	fn covers(&self, path: &Path) -> bool {
 		hides(&self.hidden, path)
-			|| self.nested.iter().any(|name| occurs(name, path))
-			|| self.nested_exact.iter().any(|name| ends(name, path))
 	}
-
-	/// Whether any could be at or beneath `prefix`, but for [`Self::nested_exact`]. Those could be
-	/// anywhere, and a legacy copy of a claim is no reason to keep serving one.
-	fn reaches(&self, prefix: &Path) -> bool {
-		!self.nested.is_empty() || (self.hidden.iter()).any(|head| prefix.has_prefix(head) || head.has_prefix(prefix))
-	}
-
-	/// Whether a peer may still be told this node's routes and tell it its own: nothing but
-	/// [`Self::nested_exact`] is withheld, whose names no peer has a claim to.
-	fn plain(&self) -> bool {
-		self.hidden.is_empty() && self.nested.is_empty()
-	}
-}
-
-/// Whether the segments of `name` occur in a row anywhere in `path`.
-fn occurs(name: &Path, path: &Path) -> bool {
-	(0..)
-		.map_while(|depth| path.skip(depth))
-		.any(|rest| rest.has_prefix(name))
-}
-
-/// Whether the last segments of `path` are `name`.
-fn ends(name: &Path, path: &Path) -> bool {
-	let above = path.parts().count().checked_sub(name.parts().count());
-	above
-		.and_then(|depth| path.skip(depth))
-		.is_some_and(|last| last == *name)
 }
 
 /// A handle's view of an origin: the absolute prefixes it may reach, and the
@@ -1068,7 +1039,7 @@ pub(super) struct OriginScope {
 impl OriginScope {
 	/// Whether `allowed` alone confines the handle.
 	pub(super) fn plain(&self) -> bool {
-		self.excluded.is_empty() && self.withheld.plain() && self.mounts.is_empty() && self.exact.is_whole()
+		self.excluded.is_empty() && self.withheld.hidden.is_empty() && self.mounts.is_empty() && self.exact.is_whole()
 	}
 }
 
