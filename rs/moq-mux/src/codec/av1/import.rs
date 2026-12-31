@@ -350,7 +350,7 @@ fn is_sequence_header(obu: &[u8]) -> bool {
 		.unwrap_or(false)
 }
 
-fn parse_sequence_header(obu: &[u8]) -> Result<Option<SequenceHeaderObu>> {
+pub(crate) fn parse_sequence_header(obu: &[u8]) -> Result<Option<SequenceHeaderObu>> {
 	let mut reader = obu;
 	let header = ObuHeader::parse(&mut reader)?;
 	Ok(validate_timing(reader)

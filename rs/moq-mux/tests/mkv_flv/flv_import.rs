@@ -6,7 +6,10 @@ use ::hang::catalog::{AudioCodec, VideoCodec};
 use moq_mux::container::flv::Import;
 use std::time::Duration;
 
-const AV1C: [u8; 4] = [0x81, 0x08, 0x0c, 0x00];
+const AV1C: [u8; 20] = [
+	0x81, 0x08, 0x0d, 0x00, 0x0a, 0x0e, 0x00, 0x00, 0x00, 0x42, 0xab, 0xbf, 0xc3, 0x70, 0x08, 0x74, 0x40, 0x40, 0x40,
+	0x49,
+];
 
 const AC3_FRAME: [u8; 7] = [0x0B, 0x77, 0x00, 0x00, 0x1C, 0x40, 0xE1];
 
@@ -569,6 +572,8 @@ async fn import_enhanced_av1() {
 	let (name, v) = snap.video.renditions.iter().next().unwrap();
 	assert!(matches!(v.codec, VideoCodec::AV1(_)));
 	assert_eq!(v.description.as_ref().map(|b| b.as_ref()), Some(&AV1C[..]));
+	assert_eq!(v.coded_width, Some(1920));
+	assert_eq!(v.coded_height, Some(1080));
 
 	let track = consumer
 		.track(name)
@@ -588,6 +593,35 @@ async fn import_enhanced_av1() {
 /// GStreamer 1.28 `fdkaacenc` output at 48 kHz stereo, remuxed to FLV by ffmpeg 9.0.1, whose
 /// AudioSpecificConfig signals SBR (and PS for v2) over a 24 kHz LC core. The catalog names the
 /// output, as ffprobe does, not the core.
+#[tokio::test(start_paused = true)]
+async fn import_enhanced_av1_without_sequence_header_has_no_dimensions() {
+	for config_obus in [vec![], vec![0x80], vec![0x0a, 0xff, 0xff]] {
+		let mut av1c = vec![0x81, 0x08, 0x0d, 0x00];
+		av1c.extend_from_slice(&config_obus);
+		let mut out = flv_header(0x01);
+		let mut seq = vec![
+			crate::support::flv::VIDEO_EX_HEADER
+				| (crate::support::flv::FRAME_TYPE_KEY << 4)
+				| crate::support::flv::VIDEO_PACKET_SEQUENCE_START,
+		];
+		seq.extend_from_slice(b"av01");
+		seq.extend_from_slice(&av1c);
+		write_tag(&mut out, crate::support::flv::TAG_VIDEO, 0, &seq);
+
+		let mut producer = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut producer, moq_mux::catalog::Config::default()).unwrap();
+		let mut importer = Import::new(producer, catalog.reserve());
+		importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap();
+		let _finished = importer.finish().unwrap();
+
+		let snap = catalog.snapshot();
+		let v = snap.video.renditions.values().next().unwrap();
+		assert!(matches!(v.codec, VideoCodec::AV1(_)));
+		assert_eq!(v.coded_width, None);
+		assert_eq!(v.coded_height, None);
+	}
+}
+
 #[tokio::test(start_paused = true)]
 async fn import_explicit_sbr_names_its_output() {
 	let fixtures: [(&[u8], u8); 2] = [

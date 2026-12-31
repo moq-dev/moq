@@ -67,8 +67,8 @@ pub(crate) fn is_av1c(data: &[u8]) -> bool {
 /// Used by the enhanced-RTMP / FLV importer, where the av1C arrives out of band
 /// in the sequence-header tag (leading `0x81` marker) and the coded samples are
 /// raw OBU temporal units, so the record passes straight through as the catalog
-/// `description`. Resolution and color live in the inline sequence header, not
-/// the av1C, so `coded_width`/`coded_height` are left unset here.
+/// `description`. Resolution comes from the sequence header OBU carried by
+/// `configOBUs`, when present.
 pub(crate) fn config_from_av1c(av1c: &[u8]) -> Result<hang::catalog::VideoConfig> {
 	// av1C: byte 0 = marker(1)|version(7) = 0x81, byte 1 = seq_profile(3)|seq_level_idx_0(5),
 	// byte 2 = seq_tier_0|high_bitdepth|twelve_bit|monochrome|subsampling_x|subsampling_y|sample_position(2).
@@ -93,8 +93,17 @@ pub(crate) fn config_from_av1c(av1c: &[u8]) -> Result<hang::catalog::VideoConfig
 		chroma_sample_position: av1c[2] & 0x03,
 		..Default::default()
 	});
-	// configOBUs follow the four header bytes, usually with the sequence header.
-	config.color = color(&av1c[4..]);
+	// configOBUs follow the four header bytes, usually with the sequence header. The fixed av1C
+	// fields above remain authoritative for codec identity. A sequence header only contributes its
+	// coded dimensions here, and malformed or absent configOBUs leave them unspecified.
+	let config_obus = &av1c[4..];
+	if let Some(sequence) = import::find_sequence_header(config_obus)
+		&& let Ok(Some(sequence)) = import::parse_sequence_header(&sequence)
+	{
+		config.coded_width = Some(sequence.max_frame_width as u32);
+		config.coded_height = Some(sequence.max_frame_height as u32);
+	}
+	config.color = color(config_obus);
 	config.description = Some(bytes::Bytes::copy_from_slice(av1c));
 	Ok(config)
 }
@@ -165,7 +174,7 @@ pub(crate) fn bitdepth_flags(bitdepth: u8) -> (bool, bool) {
 
 #[cfg(test)]
 mod tests {
-	use super::{av1_from_av1c, av1c_from_av1, bitdepth, bitdepth_flags};
+	use super::{av1_from_av1c, av1c_from_av1, bitdepth, bitdepth_flags, config_from_av1c};
 	use hang::catalog::AV1;
 
 	#[test]
@@ -184,6 +193,39 @@ mod tests {
 			assert_eq!(bitdepth_flags(depth), flags);
 			let (twelve_bit, high_bitdepth) = flags;
 			assert_eq!(bitdepth(twelve_bit, high_bitdepth), depth);
+		}
+	}
+
+	#[test]
+	fn av1c_config_obus_supply_dimensions_without_overriding_header_fields() {
+		let av1c = [
+			0x81, 0x08, 0x0d, 0x00, 0x0a, 0x0e, 0x00, 0x00, 0x00, 0x42, 0xab, 0xbf, 0xc3, 0x70, 0x08, 0x74, 0x40, 0x40,
+			0x40, 0x49,
+		];
+		let config = config_from_av1c(&av1c).unwrap();
+		assert_eq!(config.coded_width, Some(1920));
+		assert_eq!(config.coded_height, Some(1080));
+		assert_eq!(config.description.as_deref(), Some(av1c.as_slice()));
+		let hang::catalog::VideoCodec::AV1(codec) = config.codec else {
+			panic!("AV1 config")
+		};
+		assert_eq!(codec.profile, 0);
+		assert_eq!(codec.level, 8);
+		assert_eq!(codec.bit_depth, 8);
+		assert!(config.color.is_some());
+	}
+
+	#[test]
+	fn av1c_without_sequence_header_is_still_usable() {
+		for av1c in [
+			vec![0x81, 0x08, 0x0d, 0x00],
+			vec![0x81, 0x08, 0x0d, 0x00, 0x80],
+			vec![0x81, 0x08, 0x0d, 0x00, 0x0a, 0xff, 0xff],
+		] {
+			let config = config_from_av1c(&av1c).unwrap();
+			assert_eq!(config.coded_width, None);
+			assert_eq!(config.coded_height, None);
+			assert_eq!(config.description.as_deref(), Some(av1c.as_slice()));
 		}
 	}
 
