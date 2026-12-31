@@ -1024,7 +1024,7 @@ impl Consumer {
 		}
 		// Keep an unfinished clocked catch-up in the same episode. Once the
 		// discarded audio reaches the clock's bound, the next outage is new.
-		self.skipping = clocked && self.lag(0).0 > bound;
+		self.skipping = clocked && (self.lag(0).0 > bound || self.available() == 0);
 		self.trimmed += pushed as u64;
 		available - self.available()
 	}
