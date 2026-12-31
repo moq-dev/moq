@@ -260,8 +260,8 @@ Public entry points:
   rung that stops encoding while the grant cannot fund it and resumes on a
   keyframe. While nobody watches, it closes its encoder unless
   `Options::retain` keeps it encoding, which a rung does only while its grant
-  funds it. `finish()` drains the encoder and returns a `Finished` that keeps
-  the track published.
+  funds it. `finish()` drains the encoder and returns an optional `Hold` for a
+  track the catalog did not retain.
 - `encode::Publisher` publishes frames you encoded yourself (`publish(&Encoded)`),
   handling the catalog and framing. Each is published at its own timestamp.
 

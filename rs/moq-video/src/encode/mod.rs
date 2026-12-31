@@ -55,7 +55,7 @@ pub use capture::{Capture, CaptureConfig, CaptureOptions, Driver, Publication, S
 pub use encoded::Encoded;
 pub use encoder::{Applied, Backend, Codec, Config, Encoder, FrameDrops, Preset, Qp};
 pub use producer::{Opened, Options, Producer, Rung};
-pub use publisher::{Finished, Publisher};
+pub use publisher::Publisher;
 pub use rendition::Rendition;
 pub use sink::Sink;
 

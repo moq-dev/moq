@@ -1113,7 +1113,8 @@ impl MoqVideoProducer {
 
 	/// Flush any frames the codec is still holding and finalize the track.
 	///
-	/// The broadcast keeps the finished track until it ends, so its finish still holds it.
+	/// With a known end the catalog serves the track until history eviction (max age or 64 tracks).
+	/// Otherwise the broadcast keeps it until close.
 	pub async fn finish(&self) -> Result<(), MoqError> {
 		self.lease()?
 			.call(|mut lease| async move {
@@ -1121,7 +1122,10 @@ impl MoqVideoProducer {
 				// truncated stream that looks complete.
 				let finished = lease.take().finish().await.map_err(MoqError::writing_video)?;
 				// `Closed` once a close stopped this call, which then releases the track.
-				lease.phase.hold.owner()?.keep(finished);
+				let owner = lease.phase.hold.owner()?;
+				if let Some(hold) = finished {
+					owner.keep(hold);
+				}
 				Ok::<_, MoqError>(())
 			})
 			.await

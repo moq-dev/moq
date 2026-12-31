@@ -233,6 +233,34 @@ struct Entry {
 	advertised: bool,
 }
 
+/// Keeps one SI catalog mapping beside its finished snapshot track.
+struct EntryHold<E: crate::catalog::hang::CatalogExt> {
+	catalog: crate::catalog::Producer<E>,
+	mpegts: catalog::Access<E>,
+	key: (u16, u8),
+	name: String,
+}
+
+impl<E: crate::catalog::hang::CatalogExt> Drop for EntryHold<E> {
+	fn drop(&mut self) {
+		let Ok(mut guard) = self.catalog.edit_aside() else {
+			return;
+		};
+		let Some(mpegts) = (self.mpegts)(&mut guard.ext) else {
+			return;
+		};
+		let Some(tables) = mpegts.si.get_mut(&self.key.0) else {
+			return;
+		};
+		if tables.get(&self.key.1).is_some_and(|entry| entry.track == self.name) {
+			tables.remove(&self.key.1);
+		}
+		if tables.is_empty() {
+			mpegts.si.remove(&self.key.0);
+		}
+	}
+}
+
 impl Entry {
 	fn new(interval: Option<Duration>, service: Option<u16>) -> Self {
 		Self {
@@ -851,6 +879,26 @@ impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
 			drop(track.clone().finish()?);
 		}
 		Ok(())
+	}
+
+	/// Move finished SI tracks out of the parser while keeping their catalog mappings, or `None`
+	/// when no table was published.
+	pub(super) fn into_hold(mut self) -> Option<crate::Hold> {
+		let mut kept = Vec::new();
+		for (key, mut entry) in std::mem::take(&mut self.entries) {
+			let Some(track) = entry.track.take() else { continue };
+			let name = track.name().to_string();
+			kept.push(crate::catalog::Kept {
+				_rendition: Some(Box::new(EntryHold {
+					catalog: self.catalog.clone(),
+					mpegts: self.mpegts,
+					key,
+					name,
+				})),
+				_track: track,
+			});
+		}
+		crate::Hold::new(kept)
 	}
 
 	/// Remove every advertised entry from the catalog's `si` map.

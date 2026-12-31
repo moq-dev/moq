@@ -555,6 +555,14 @@ impl Producer {
 		self.demand.clone()
 	}
 
+	#[cfg(test)]
+	fn estimate(&self) -> moq_mux::catalog::Estimate {
+		match &self.track {
+			Publish::Live(track) => track.estimate(),
+			Publish::Failed(_) => moq_mux::catalog::Estimate::default(),
+		}
+	}
+
 	/// The published track, or the cause of the failure that dropped it.
 	#[cfg(any(feature = "capture", test))]
 	pub(crate) fn track(&self) -> Result<&moq_net::track::Producer, Error> {
@@ -1153,10 +1161,10 @@ impl Producer {
 	/// Flush pending samples, resampler output, and codec lookahead, then finalize
 	/// the track.
 	///
-	/// Consumes the producer, releasing the codec and input scratch. The returned [`Finished`]
-	/// keeps the track and its catalog rendition published. A finish that fails drops the track
-	/// unfinished instead.
-	pub fn finish(mut self) -> Result<Finished, Error> {
+	/// Consumes the producer, releasing the codec and input scratch. A returned [`moq_mux::Hold`]
+	/// keeps an unretained track published. A catalog-retained track returns `None` and is released
+	/// by history eviction. A finish that fails drops the track unfinished instead.
+	pub fn finish(mut self) -> Result<Option<moq_mux::Hold>, Error> {
 		if let Err(cause) = self.check().and_then(|()| self.drain()) {
 			// Subscribers get an error rather than an end that would claim the source was published
 			// whole.
@@ -1164,9 +1172,7 @@ impl Producer {
 			return Err(cause);
 		}
 		match self.track {
-			Publish::Live(track) => Ok(Finished {
-				track: (*track).finish()?,
-			}),
+			Publish::Live(track) => Ok((*track).finish()?.hold),
 			Publish::Failed(err) => Err(err),
 		}
 	}
@@ -1271,33 +1277,6 @@ impl Producer {
 			}
 		}
 		Ok(())
-	}
-}
-
-/// An audio track whose [`Producer`] [finished](Producer::finish) it: every packet is published,
-/// and it can still be watched, but not written to.
-///
-/// Dropping it releases the track like dropping a [`Producer`].
-///
-/// ```compile_fail,E0599
-/// # fn cannot_write(track: moq_audio::encode::Finished, frame: &moq_audio::Frame) {
-/// track.write(frame).unwrap();
-/// # }
-/// ```
-#[must_use = "dropping it releases the track and its catalog rendition"]
-pub struct Finished {
-	track: moq_mux::container::Finished<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
-}
-
-impl Finished {
-	/// The name of the published track, which is [`Options::track`] resolved.
-	pub fn track_name(&self) -> &str {
-		self.track.name()
-	}
-
-	/// A watch-only handle to the track's subscriber demand; see [`Producer::demand`].
-	pub fn demand(&self) -> moq_net::track::Demand {
-		self.track.demand()
 	}
 }
 

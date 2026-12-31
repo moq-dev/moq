@@ -424,17 +424,8 @@ impl VideoEncoder {
 	/// `Dropped`, since a clean finish promises everything the publisher produced.
 	fn publish_finish(self, id: Id) -> Result<(), Error> {
 		let child = crate::publish::Child::Video(id);
-		match block_on(self.producer.finish()) {
-			Ok(finished) => {
-				// The broadcast keeps the finished track, so its finish still holds it.
-				self.children.keep(child, finished);
-				Ok(())
-			}
-			Err(err) => {
-				self.children.forget(child);
-				Err(err.into())
-			}
-		}
+		let result = block_on(self.producer.finish());
+		self.children.finish(child, result)
 	}
 }
 
@@ -1007,9 +998,8 @@ pub extern "C" fn moq_encode_video_bitrate(producer: u32, bitrate: u64) -> i32 {
 /// Flush any frames the codec is still holding and finalize the video track.
 ///
 /// The handle is released, so nothing can be published to it afterwards.
-/// The broadcast keeps the finished track until it closes, so a late subscriber can still drain it.
-/// Its catalog rendition stays listed too, with the span it covers when its end is known, until
-/// live media passes that end by the broadcast's max age.
+/// With a known end the track and its demand last until catalog history eviction (max age or
+/// 64 tracks). Otherwise the broadcast keeps it until close.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_encode_video_finish(producer: u32) -> i32 {
 	ffi::enter(move || {

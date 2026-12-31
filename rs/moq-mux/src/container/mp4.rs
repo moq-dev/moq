@@ -32,7 +32,7 @@
 mod import;
 mod index;
 
-pub use import::{Finished, Import};
+pub use import::Import;
 pub use index::{Config, Reader, Sample, Skipped, Track};
 
 use std::collections::{BTreeMap, HashMap, HashSet};

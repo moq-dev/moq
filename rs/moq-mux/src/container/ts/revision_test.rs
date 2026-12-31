@@ -2483,7 +2483,7 @@ async fn selection_gap(padding: Option<u64>) {
 		6_000,
 	)
 	.await;
-	assert!(!demand.wanted());
+	assert!(!demand.wanted(), "padding={padding:?}");
 	assert!(export.stats().streams.is_empty());
 	let empty = tables(&frames, OWN_PMT_PID).pop().unwrap();
 	assert!(empty.streams.is_empty());

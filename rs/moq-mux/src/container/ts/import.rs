@@ -257,6 +257,8 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	described: bool,
 	/// Carried PIDs already warned about a TS-scrambled packet.
 	scrambled: HashSet<u16>,
+	/// Tracks not retained by the catalog, kept alive after parser teardown.
+	finished_hold: Option<crate::Hold>,
 	/// Whether input is still accepted: [`finish`](Self::finish) or a failure ends it.
 	input: crate::container::Input,
 }
@@ -350,6 +352,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			alone: false,
 			described: false,
 			scrambled: HashSet::new(),
+			finished_hold: None,
 			input: crate::container::Input::Open,
 		}
 	}
@@ -1864,7 +1867,19 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// there instead. A finish that fails drops every track unfinished, so it can't be retried.
 	pub fn finish(mut self) -> Result<Finished<E>> {
 		self.finish_in_place()?;
-		Ok(Finished { import: self })
+		let si = std::mem::replace(
+			&mut self.si,
+			super::si::Capture::new(self.broadcast.clone(), self.catalog.clone(), self.mpegts),
+		);
+		crate::Hold::merge(&mut self.finished_hold, si.into_hold());
+		let stats = self.stats();
+		let hold = self.finished_hold.take();
+		drop(self);
+		Ok(Finished {
+			stats,
+			hold,
+			_marker: std::marker::PhantomData,
+		})
 	}
 
 	/// Finish at the last complete media while cooperatively stopping an import.
@@ -1874,7 +1889,19 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// input held while judging a source step are discarded instead of flushed as final frames.
 	pub fn finish_partial(mut self) -> Result<Finished<E>> {
 		self.finish_partial_in_place()?;
-		Ok(Finished { import: self })
+		let si = std::mem::replace(
+			&mut self.si,
+			super::si::Capture::new(self.broadcast.clone(), self.catalog.clone(), self.mpegts),
+		);
+		crate::Hold::merge(&mut self.finished_hold, si.into_hold());
+		let stats = self.stats();
+		let hold = self.finished_hold.take();
+		drop(self);
+		Ok(Finished {
+			stats,
+			hold,
+			_marker: std::marker::PhantomData,
+		})
 	}
 
 	/// [`finish`](Self::finish) for an owner that keeps the importer, as
@@ -1924,11 +1951,13 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			source.merge(&stream.reach());
 		}
 		for stream in self.streams.values_mut() {
-			stream.finish(&source)?;
+			crate::Hold::merge(&mut self.finished_hold, stream.finish(&source)?);
+			crate::Hold::merge(&mut self.finished_hold, stream.take_hold());
 		}
 		for section in self.sections.values_mut() {
 			section.held.clear();
 			section.finish()?;
+			crate::Hold::merge(&mut self.finished_hold, section.take_hold());
 		}
 		self.si.finish(self.last_pts.unwrap_or(Timestamp::ZERO))?;
 		Ok(())
@@ -1971,15 +2000,18 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			let units = stream.drain()?;
 			self.liveness.delivered(pid, units, self.elapsed);
 			source.merge(&stream.reach());
+			crate::Hold::merge(&mut self.finished_hold, stream.take_hold());
 		}
 		for pid in self.streams.keys().copied().collect::<Vec<_>>() {
 			if let Some(stream) = self.streams.get_mut(&pid) {
-				stream.finish(&source)?;
+				crate::Hold::merge(&mut self.finished_hold, stream.finish(&source)?);
+				crate::Hold::merge(&mut self.finished_hold, stream.take_hold());
 			}
 			self.record_media_track(pid)?;
 		}
 		for section in self.sections.values_mut() {
 			section.finish()?;
+			crate::Hold::merge(&mut self.finished_hold, section.take_hold());
 		}
 		self.si.finish(self.last_pts.unwrap_or(Timestamp::ZERO))?;
 		Ok(())
@@ -2075,6 +2107,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			&mut self.si,
 			super::si::Capture::new(self.broadcast.clone(), self.catalog.clone(), self.mpegts),
 		));
+		// Tracks that finished before the failure, which no caller is left to take.
+		self.finished_hold = None;
 		self.initial_reservation = None;
 	}
 }
@@ -2082,22 +2116,28 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 /// A TS import that [finished](Import::finish): every track has ended, and they can still be
 /// read, but it takes no more input.
 ///
-/// Dropping it releases the tracks and their catalog renditions, as dropping the [`Import`] does.
+/// Dropping it releases only the tracks in [`hold`](Self::hold). The catalog owns the rest, which stay
+/// published, or leave its history, whether or not this is held.
 ///
 /// ```compile_fail,E0599
 /// # fn cannot_decode(mut import: moq_mux::container::ts::Finished) {
 /// import.decode_at(b"", None).unwrap();
 /// # }
 /// ```
-#[must_use = "dropping it releases the tracks and their catalog renditions"]
+#[must_use = "dropping it releases the tracks in `hold`, which the catalog does not retain"]
 pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
-	import: Import<E>,
+	/// What every elementary stream delivered.
+	pub stats: stats::Snapshot,
+	/// Ownership of the tracks the catalog does not retain: media with no usable end, verbatim
+	/// streams, and SI tables.
+	pub hold: Option<crate::Hold>,
+	_marker: std::marker::PhantomData<fn() -> E>,
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
-	/// What every elementary stream delivered; see [`Import::stats`].
+	/// Copy the finishing snapshot for callers that used the pre-0.23 accessor.
 	pub fn stats(&self) -> stats::Snapshot {
-		self.import.stats()
+		self.stats.clone()
 	}
 }
 
@@ -2191,7 +2231,7 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for VerbatimEntry<E> {
 struct SectionStream<E: crate::catalog::hang::CatalogExt> {
 	track: crate::container::Producer<crate::catalog::hang::Wire>,
 	/// Clears this track's catalog entry on drop.
-	_entry: VerbatimEntry<E>,
+	_entry: Option<VerbatimEntry<E>>,
 	reader: Sections,
 	/// Sections waiting for the next PCR or the timebase's offset, in input order.
 	held: VecDeque<Section>,
@@ -2222,7 +2262,7 @@ impl<E: crate::catalog::hang::CatalogExt> SectionStream<E> {
 		};
 		Ok(Self {
 			track,
-			_entry: entry,
+			_entry: Some(entry),
 			reader: Sections::new(staging.clone()),
 			held: VecDeque::new(),
 			staging,
@@ -2313,6 +2353,16 @@ impl<E: crate::catalog::hang::CatalogExt> SectionStream<E> {
 		self.track.finish_in_place()?;
 		Ok(())
 	}
+
+	fn take_hold(&mut self) -> Option<crate::Hold> {
+		let mut hold = self.track.take_hold()?;
+		if let Some(entry) = self._entry.take()
+			&& let Some(kept) = hold.kept.first_mut()
+		{
+			kept._rendition = Some(Box::new(entry));
+		}
+		Some(hold)
+	}
 }
 
 /// Shift a SCTE-35 `splice_info_section`'s splice times by `offset`, the shift its media took
@@ -2345,7 +2395,7 @@ fn adjust_splice(section: &mut [u8], offset: Offset) {
 struct PesPacketStream<E: crate::catalog::hang::CatalogExt> {
 	track: crate::container::Producer<crate::catalog::hang::Wire>,
 	/// Clears this track's catalog entry on drop.
-	_entry: VerbatimEntry<E>,
+	_entry: Option<VerbatimEntry<E>>,
 	/// The PMT `stream_type`, which says whether an unbounded PES is video.
 	stream_type: u8,
 	/// Whole PES waiting for the PCR after them or the timebase's offset, in input order, each
@@ -2415,7 +2465,7 @@ impl<E: crate::catalog::hang::CatalogExt> PesPacketStream<E> {
 		};
 		Ok(Self {
 			track,
-			_entry: entry,
+			_entry: Some(entry),
 			stream_type,
 			held: VecDeque::new(),
 			lost: false,
@@ -2531,6 +2581,16 @@ impl<E: crate::catalog::hang::CatalogExt> PesPacketStream<E> {
 	fn finish(&mut self) -> Result<()> {
 		self.track.finish_in_place()?;
 		Ok(())
+	}
+
+	fn take_hold(&mut self) -> Option<crate::Hold> {
+		let mut hold = self.track.take_hold()?;
+		if let Some(entry) = self._entry.take()
+			&& let Some(kept) = hold.kept.first_mut()
+		{
+			kept._rendition = Some(Box::new(entry));
+		}
+		Some(hold)
 	}
 }
 
@@ -2881,21 +2941,38 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 
 	/// Finish a [drained](Self::drain) video track after all that `source` presented, since a PES
 	/// carries no duration.
-	fn finish(&mut self, source: &crate::catalog::Reach) -> Result<()> {
+	fn finish(&mut self, source: &crate::catalog::Reach) -> Result<Option<crate::Hold>> {
 		match self {
 			Stream::H264 { import, captions, .. } => {
 				import.until(source);
-				captions.end(import.reach().span().end);
+				let kept = captions.end(import.reach().span().end);
 				import.finish_in_place()?;
+				let mut hold = crate::Hold::new(kept);
+				crate::Hold::merge(&mut hold, import.take_hold());
+				Ok(hold)
 			}
 			Stream::H265 { import, captions, .. } => {
 				import.until(source);
-				captions.end(import.reach().span().end);
+				let kept = captions.end(import.reach().span().end);
 				import.finish_in_place()?;
+				let mut hold = crate::Hold::new(kept);
+				crate::Hold::merge(&mut hold, import.take_hold());
+				Ok(hold)
 			}
-			_ => {}
+			_ => Ok(None),
 		}
-		Ok(())
+	}
+
+	fn take_hold(&mut self) -> Option<crate::Hold> {
+		match self {
+			Stream::H264 { import, .. } => import.take_hold(),
+			Stream::H265 { import, .. } => import.take_hold(),
+			Stream::Aac(stream) => stream.take_hold(),
+			Stream::Legacy(stream) => stream.take_hold(),
+			Stream::Opus(stream) => stream.take_hold(),
+			Stream::PesPacket(stream) => stream.take_hold(),
+			Stream::Clock | Stream::Ignored => None,
+		}
 	}
 
 	/// Whether the stream's PTS keeps a cadence `PTS_error` grades. Verbatim streams with none
@@ -2926,8 +3003,8 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 	/// exists. `None` for verbatim/clock/ignored streams (verbatim self-registers).
 	fn media_track_name(&self) -> Option<String> {
 		match self {
-			Stream::H264 { import, .. } => Some(import.track().name().to_string()),
-			Stream::H265 { import, .. } => Some(import.track().name().to_string()),
+			Stream::H264 { import, .. } => Some(import.demand().name().to_string()),
+			Stream::H265 { import, .. } => Some(import.demand().name().to_string()),
 			Stream::Aac(stream) => stream.import.as_ref().map(|i| i.name().to_string()),
 			Stream::Opus(stream) => stream.name().map(str::to_owned),
 			Stream::Legacy(stream) => stream.import.as_ref().map(|i| i.name().to_string()),
@@ -3379,6 +3456,7 @@ trait FramedImport: Sized {
 	fn decode(&mut self, payload: &[u8], pts: Option<Timestamp>) -> crate::Result<()>;
 	fn finish(self) -> crate::Result<()>;
 	fn finish_in_place(&mut self) -> crate::Result<()>;
+	fn take_hold(&mut self) -> Option<crate::Hold>;
 	fn reach(&self) -> crate::catalog::Reach;
 }
 
@@ -3400,6 +3478,9 @@ impl FramedImport for aac::Import {
 	}
 	fn finish_in_place(&mut self) -> crate::Result<()> {
 		aac::Import::finish_in_place(self)
+	}
+	fn take_hold(&mut self) -> Option<crate::Hold> {
+		aac::Import::take_hold(self)
 	}
 	fn reach(&self) -> crate::catalog::Reach {
 		aac::Import::reach(self)
@@ -3424,6 +3505,9 @@ impl FramedImport for legacy::Import {
 	}
 	fn finish_in_place(&mut self) -> crate::Result<()> {
 		legacy::Import::finish_in_place(self)
+	}
+	fn take_hold(&mut self) -> Option<crate::Hold> {
+		legacy::Import::take_hold(self)
 	}
 	fn reach(&self) -> crate::catalog::Reach {
 		legacy::Import::reach(self)
@@ -3675,6 +3759,9 @@ struct FramedStream<E: CatalogExt, F: Framing> {
 }
 
 impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
+	fn take_hold(&mut self) -> Option<crate::Hold> {
+		self.import.as_mut().and_then(FramedImport::take_hold)
+	}
 	fn write(&mut self, audio: Audio) -> Result<Wrote> {
 		// The frames a PES completes share a group (see `AudioGroup`), closed once the PES is spent
 		// if the group carries a join, and by an error whatever it holds.
@@ -4149,6 +4236,12 @@ enum OpusPhase<E: CatalogExt> {
 }
 
 impl<E: CatalogExt> OpusStream<E> {
+	fn take_hold(&mut self) -> Option<crate::Hold> {
+		match &mut self.phase {
+			OpusPhase::Live(import) => import.take_hold(),
+			OpusPhase::Pending { .. } | OpusPhase::Ended => None,
+		}
+	}
 	fn name(&self) -> Option<&str> {
 		match &self.phase {
 			OpusPhase::Live(import) => Some(import.name()),
@@ -4726,7 +4819,10 @@ pub(super) mod test {
 			bytes.extend_from_slice(&pes_packet(PCR_PID, 90_000));
 			bytes.extend_from_slice(&pcr_packet(PCR_PID, 27_000_000));
 			demuxer.decode(&bytes).unwrap();
-			let _finished = demuxer.finish().unwrap();
+			let finished = demuxer.finish().unwrap();
+			if opted {
+				assert!(finished.hold.is_some(), "with_mpegts keeps verbatim tracks in the hold");
+			}
 
 			assert_eq!(
 				cue_tracks(&catalog.snapshot().ext.mpegts),
@@ -5887,6 +5983,53 @@ pub(super) mod test {
 				.any(|config| config.sample_rate == 32_000)
 		);
 		let _frames = read_audio_frames(&consumer, &catalog).await;
+	}
+
+	// A decoder identity change moves the PID's MPEG-TS metadata to the physical track name.
+	// The stable rendition name remains the catalog key, while `demand().name()` follows the
+	// replacement track that the codec importer publishes.
+	#[tokio::test(start_paused = true)]
+	async fn h264_identity_change_moves_the_mpegts_track_entry() {
+		use crate::container::test_util::{IDR, PPS};
+		use crate::container::ts::catalog::Ext;
+		use crate::test_support::h264::{SPS_ANAMORPHIC, SPS_BT709};
+
+		const VIDEO_PID: u16 = 0x0050;
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(
+			&mut broadcast,
+			crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<Ext>::default()),
+		)
+		.unwrap();
+		let mut import = super::Import::new(broadcast, catalog.reserve());
+		let keyframe = |sps: &[u8]| {
+			let mut frame = Vec::new();
+			for nal in [sps, PPS, IDR] {
+				frame.extend_from_slice(&[0, 0, 0, 1]);
+				frame.extend_from_slice(nal);
+			}
+			frame
+		};
+		let mut data = synth_pmt(&[(StreamType::H264, VIDEO_PID)], false);
+		data.extend(video_pes(VIDEO_PID, 0, 90_000, None, &keyframe(SPS_BT709)));
+		data.extend(video_pes(VIDEO_PID, 1, 180_000, None, &keyframe(SPS_BT709)));
+		import.decode_at(&data, None).unwrap();
+		let first = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
+
+		let next = [
+			video_pes(VIDEO_PID, 2, 270_000, None, &keyframe(SPS_ANAMORPHIC)),
+			video_pes(VIDEO_PID, 3, 360_000, None, &keyframe(SPS_ANAMORPHIC)),
+		]
+		.concat();
+		import.decode_at(&next, None).unwrap();
+		let snapshot = catalog.snapshot();
+		assert_eq!(snapshot.video.renditions.len(), 1);
+		let name = snapshot.video.renditions[&first].track.clone().unwrap();
+		assert_ne!(name, first, "the identity change must use a physical track name");
+		assert_eq!(snapshot.ext.mpegts.tracks.keys().collect::<Vec<_>>(), vec![&name]);
+		assert_eq!(snapshot.ext.mpegts.tracks[&name].pid, VIDEO_PID);
+		assert!(!snapshot.ext.mpegts.tracks.contains_key(&first));
+		let _finished = import.finish().unwrap();
 	}
 
 	// The shape a looping mux actually produces, which is not a carried tail: the last PES

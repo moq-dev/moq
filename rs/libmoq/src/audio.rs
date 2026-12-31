@@ -699,9 +699,8 @@ pub extern "C" fn moq_encode_audio_reanchor(producer: u32) -> i32 {
 
 /// Flush any pending samples and finalize an audio producer.
 ///
-/// The broadcast keeps the finished track until it closes, so a late subscriber can still drain it.
-/// Its catalog rendition stays listed too, with the span it covers when its end is known, until
-/// live media passes that end by the broadcast's max age.
+/// With a known end the track and its demand last until catalog history eviction (max age or
+/// 64 tracks). Otherwise the broadcast keeps it until close.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_encode_audio_finish(producer: u32) -> i32 {
 	ffi::enter(move || {
@@ -713,19 +712,8 @@ pub extern "C" fn moq_encode_audio_finish(producer: u32) -> i32 {
 		let finished: Result<(), Error> = (|| {
 			let mut guard = shared.lock();
 			let AudioEncoder { producer, children, .. } = guard.take().ok_or(Error::MediaNotFound)?;
-			match producer.finish() {
-				// The broadcast keeps the finished track, so its finish still holds it.
-				Ok(finished) => {
-					children.keep(crate::publish::Child::Audio(id), finished);
-					Ok(())
-				}
-				// A failed finish already ended the track with an error, so readers see the
-				// failure rather than `Dropped`, as a failed video drain does.
-				Err(err) => {
-					children.forget(crate::publish::Child::Audio(id));
-					Err(err.into())
-				}
-			}
+			let result = producer.finish();
+			children.finish(crate::publish::Child::Audio(id), result)
 		})();
 		// A racing close may have released the id already.
 		let _ = State::lock().audio.remove(id);

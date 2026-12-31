@@ -4,6 +4,16 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Finished encoders return `Hold`
+
+`encode::Producer::finish` and `encode::Publisher::finish` now return
+`Result<Option<moq_mux::Hold>, Error>` instead of a `Finished` wrapper. Keep every returned
+`Hold` for as long as its track should stay available: dropping it releases the track. `None` means
+catalog history owns the track until eviction, so keep the catalog producer alive for that history.
+A track with a known end usually returns `None`, but one whose catalog closed or whose rendition was
+removed returns a `Hold` too. Read `demand().name()` before
+finishing if the current physical track name is needed after the producer is consumed.
+
 ### `openh264` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
 
 `kodecs-h264` is the only software H.264 decoder, whether or not the `openh264`

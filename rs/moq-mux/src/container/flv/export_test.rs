@@ -103,7 +103,7 @@ fn synth_flv() -> Vec<u8> {
 }
 
 /// Drive the exporter to completion, dropping an already-finished importer to signal EOS.
-async fn drain_export<S: crate::catalog::Stream>(mut exporter: Export<S>, importer: super::Finished) -> Vec<u8> {
+async fn drain_export<S: crate::catalog::Stream>(mut exporter: Export<S>, importer: Option<crate::Hold>) -> Vec<u8> {
 	let mut exported = Vec::new();
 	let mut importer = Some(importer);
 	for _ in 0..64 {

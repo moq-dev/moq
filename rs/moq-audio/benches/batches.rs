@@ -11,7 +11,7 @@
 use std::fmt;
 
 use bytes::Bytes;
-use moq_audio::encode::{Codec, Config, Finished, Input, Options, Producer};
+use moq_audio::encode::{Codec, Config, Input, Options, Producer};
 use moq_audio::{Frame, Layout};
 use moq_net::Timestamp;
 
@@ -70,6 +70,7 @@ impl Case {
 			.collect();
 		Batches {
 			broadcast,
+			catalog,
 			producers,
 			input: self.input(),
 		}
@@ -96,8 +97,18 @@ impl fmt::Display for Case {
 
 struct Batches {
 	broadcast: moq_net::broadcast::Producer,
+	/// Owns the tracks it retains, so it outlives the producers finishing them.
+	catalog: moq_mux::catalog::Producer,
 	producers: Vec<Producer>,
 	input: Vec<Frame>,
+}
+
+/// What a run leaves behind, dropped once it is measured.
+struct Finished {
+	_broadcast: moq_net::broadcast::Producer,
+	_catalog: moq_mux::catalog::Producer,
+	_holds: Vec<Option<moq_mux::Hold>>,
+	_input: Vec<Frame>,
 }
 
 fn cases() -> Vec<Case> {
@@ -139,12 +150,13 @@ fn cases() -> Vec<Case> {
 	cases
 }
 
-/// Write every batch to every producer, then finish each. Returns the broadcast and what the
-/// producers finished, so their teardown stays outside the measurement.
+/// Write every batch to every producer, then finish each. Returns everything the producers
+/// finished into, so its teardown stays outside the measurement.
 #[swole::bench(args = cases(), setup = Case::batches, items = |case: Case| case.samples())]
-fn pcm_batches(batches: Batches) -> (moq_net::broadcast::Producer, Vec<Finished>, Vec<Frame>) {
+fn pcm_batches(batches: Batches) -> Finished {
 	let Batches {
 		broadcast,
+		catalog,
 		mut producers,
 		input,
 	} = batches;
@@ -153,11 +165,16 @@ fn pcm_batches(batches: Batches) -> (moq_net::broadcast::Producer, Vec<Finished>
 			producer.write(frame).unwrap();
 		}
 	}
-	let finished = producers
+	let holds = producers
 		.into_iter()
 		.map(|producer| producer.finish().unwrap())
 		.collect();
-	(broadcast, finished, input)
+	Finished {
+		_broadcast: broadcast,
+		_catalog: catalog,
+		_holds: holds,
+		_input: input,
+	}
 }
 
 fn main() {

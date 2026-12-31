@@ -274,6 +274,26 @@ void group_finish_at()
 	CHECK(!ok(requests->requested_fill().get(), "fill after close"));
 }
 
+// The catalog reserves the name of a finished rendition only while it retains it.
+void finished_media()
+{
+	auto broadcast = ok(moq::BroadcastProducer::init(), "history broadcast");
+	moq::AudioInit init{moq::AudioFormat::opus(),
+			    {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0}};
+	auto audio = [&](const char *name) {
+		return moq::MediaTrackProducer::audio(broadcast, moq::MediaTarget::kNamed{name}, init);
+	};
+	auto first = ok(audio("first"), "first audio");
+	ok(first->write_frame({{8, 0, 0}, {0, 1000}}), "first packet");
+	ok(first->finish(), "finish first audio");
+	CHECK(!audio("first"));
+	auto later = ok(audio("later"), "later audio");
+	ok(later->write_frame({{8, 0, 0}, {31000, 1000}}), "later packet");
+	ok(later->finish(), "finish later audio");
+	ok(audio("first"), "name released at eviction");
+	ok(broadcast->close(), "close history broadcast");
+}
+
 // A refresh reads back as published, and the first subscriber of a track with no group asks
 // for one.
 void track_refresh()
@@ -503,6 +523,7 @@ int main(int argc, char **argv)
 	}
 	timestamp_roundtrip();
 	byte_payloads();
+	finished_media();
 	group_finish_at();
 	track_refresh();
 	datagram_tracks();

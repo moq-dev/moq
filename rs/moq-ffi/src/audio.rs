@@ -603,7 +603,8 @@ impl MoqAudioProducer {
 
 	/// Drain the encoder and finish the audio track.
 	///
-	/// The broadcast keeps the finished track until it ends, so its finish still holds it.
+	/// With a known end the catalog serves the track until history eviction (max age or 64 tracks).
+	/// Otherwise the broadcast keeps it until close.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::runtime().enter();
 		let owner = self.hold.owner()?;
@@ -615,7 +616,10 @@ impl MoqAudioProducer {
 		self.reservation.lock().recover().take();
 		// A failed finish already ended the track with an error, so readers see the failure
 		// rather than `Dropped`, as a failed video drain does.
-		owner.keep(producer.finish().map_err(MoqError::writing_audio)?);
+		let finished = producer.finish().map_err(MoqError::writing_audio)?;
+		if let Some(hold) = finished {
+			owner.keep(hold);
+		}
 		Ok(())
 	}
 }

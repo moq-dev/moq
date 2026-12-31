@@ -32,8 +32,8 @@ pub use track::{Track, TrackStream};
 
 /// A finished importer keeps its tracks and renditions published, but not its input storage.
 ///
-/// Bindings keep finished importers until their broadcast ends, so a long-lived broadcast that
-/// retires many sources would otherwise hold each one's largest input chunk or element. Each source
+/// A binding can keep a track with no known end until its broadcast ends. A long-lived broadcast
+/// would otherwise hold each retired source's largest input chunk or element. Each source
 /// here buffers a [`PAD`]-sized element (an atom, a tag, a block, an access unit) or chunk, then the
 /// test measures what dropping the finished importers frees while their tracks are still held.
 #[cfg(test)]

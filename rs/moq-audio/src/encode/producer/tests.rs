@@ -447,8 +447,8 @@ async fn replayed_history_raises_no_catalog_delay() {
 	for index in 50..55 {
 		producer.write(&frame_at(index, 0.1)).unwrap();
 	}
-	let producer = producer.finish().unwrap();
-	let delay = producer.track.estimate().delay;
+	let delay = producer.estimate().delay;
+	let _producer = producer.finish().unwrap();
 	assert!(
 		delay.is_none_or(|delay| delay < Duration::from_millis(100)),
 		"{delay:?}"

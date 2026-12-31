@@ -151,6 +151,7 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 
 	/// Per-TrackNumber state.
 	tracks: HashMap<u64, MkvTrack>,
+	finished_hold: Option<crate::Hold>,
 }
 
 #[derive(PartialEq, Debug, Clone, Copy)]
@@ -205,6 +206,12 @@ enum Media {
 }
 
 impl Media {
+	fn take_hold(&mut self) -> Option<crate::Hold> {
+		match self {
+			Self::Video(track) => track.take_hold(),
+			Self::Audio(track) => track.take_hold(),
+		}
+	}
 	fn open(&mut self, frame: crate::container::Frame, size: usize) -> crate::Result<Streamed> {
 		match self {
 			Self::Video(track) => track.open(frame, size),
@@ -398,7 +405,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			block_duration: None,
 			ended: None,
 			block: None,
-			held: None,
+			finished_hold: None,
 			hvcc: None,
 			input: crate::container::Input::Open,
 			tracks_seen: false,
@@ -406,6 +413,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			timestamp_scale_ns: DEFAULT_TIMESTAMP_SCALE_NS,
 			cluster_timestamp: 0,
 			tracks: HashMap::default(),
+			held: None,
 		}
 	}
 
@@ -1188,15 +1196,21 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(())
 	}
 
-	/// Finish all tracks, flushing current groups, and return the [`Finished`] import.
+	/// Finish all tracks, flushing current groups.
+	///
+	/// Returns a [`Hold`](crate::Hold) for the tracks the catalog does not retain, such as those with
+	/// no known end: dropping it releases them. `None` means the catalog's history keeps every
+	/// published track until its cutoff.
 	///
 	/// Input that ends inside an element other than an unknown-size Segment or Cluster is refused as
 	/// truncated, but the tracks still end with what was accepted, as they do after a refused
 	/// [`decode`](Self::decode). Either way every track has ended, so a failed finish can't be
 	/// retried.
-	pub fn finish(mut self) -> Result<Finished<E>> {
+	pub fn finish(mut self) -> Result<Option<crate::Hold>> {
 		self.finish_in_place()?;
-		Ok(Finished { _import: self })
+		let hold = self.finished_hold.take();
+		drop(self);
+		Ok(hold)
 	}
 
 	fn finish_in_place(&mut self) -> Result<()> {
@@ -1239,9 +1253,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// End every track even on refusal, keeping the first error. A track whose finish fails
 			// is given up, so none is left taking frames.
 			if let Some(captioned) = &mut track.captions {
-				captioned.captions.end(track.track.reach().span().end);
+				let kept = captioned.captions.end(track.track.reach().span().end);
+				crate::Hold::merge(&mut self.finished_hold, crate::Hold::new(kept));
 			}
 			result = result.and(track.track.end());
+			crate::Hold::merge(&mut self.finished_hold, track.track.take_hold());
 		}
 		drop(batch);
 		match &result {
@@ -1264,22 +1280,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			frame.abort();
 		}
 	}
-}
-
-/// An MKV import that [finished](Import::finish): every track has ended, and they can still be
-/// read, but it takes no more input.
-///
-/// Dropping it retires the tracks and their catalog renditions, as dropping the [`Import`] does.
-///
-/// ```compile_fail,E0599
-/// # fn cannot_decode(mut import: moq_mux::container::mkv::Finished) {
-/// import.decode(b"").unwrap();
-/// # }
-/// ```
-#[must_use = "dropping it retires the tracks and their catalog renditions"]
-pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
-	/// Held so the tracks stay published until this drops.
-	_import: Import<E>,
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {

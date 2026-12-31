@@ -131,10 +131,10 @@ impl<E: crate::catalog::hang::CatalogExt> Rendition<E> {
 	}
 
 	/// Keep the finished `track` listed with what it presented.
-	fn finish(&mut self, span: crate::catalog::Span, track: &moq_net::track::Producer) -> crate::Result<()> {
+	fn finish(self, span: crate::catalog::Span, track: &moq_net::track::Producer) -> crate::Result<Option<Self>> {
 		match self {
-			Self::Video(rendition) => rendition.finish(span, track),
-			Self::Audio(rendition) => rendition.finish(span, track),
+			Self::Video(rendition) => Ok(rendition.finish(span, track)?.map(Self::Video)),
+			Self::Audio(rendition) => Ok(rendition.finish(span, track)?.map(Self::Audio)),
 		}
 	}
 
@@ -209,7 +209,7 @@ enum Output<E: crate::catalog::hang::CatalogExt> {
 /// A track republishing its source fragments whole, writing groups by hand.
 struct Passthrough<E: crate::catalog::hang::CatalogExt> {
 	/// The catalog entry, which removes itself on drop.
-	rendition: Rendition<E>,
+	rendition: Option<Rendition<E>>,
 
 	track: moq_net::track::Producer,
 	group: Group,
@@ -285,8 +285,12 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		if let Some(member) = self.member.as_mut() {
 			member.report(self.estimator.interval());
 		}
-		self.rendition.measure(&self.estimator, false);
-		self.rendition.expire(self.plan.newest);
+		if let Some(rendition) = &mut self.rendition {
+			rendition.measure(&self.estimator, false);
+		}
+		if let Some(rendition) = &self.rendition {
+			rendition.expire(self.plan.newest);
+		}
 	}
 
 	/// Stop appending to this group and wait to see where its successor starts.
@@ -336,7 +340,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 	}
 
 	/// Close the open group and finish the track, or give up the open group when that fails.
-	fn finish(&mut self) -> crate::Result<()> {
+	fn finish(mut self) -> crate::Result<Option<crate::catalog::Kept>> {
 		self.abort_writing();
 		let result: crate::Result<()> = (|| {
 			self.cut_estimate(None);
@@ -360,10 +364,21 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		if let Some(mut member) = self.member.take() {
 			member.finish(self.estimator.partial_interval());
 		}
-		self.rendition.measure(&self.estimator, true);
+		if let Some(rendition) = &mut self.rendition {
+			rendition.measure(&self.estimator, true);
+		}
 		// The importer may be kept around, but its media stops holding the other tracks back.
 		self.estimator.discontinuity();
-		self.rendition.finish(self.reach.span(), &self.track)
+		let Some(rendition) = self.rendition.take() else {
+			return Ok(None);
+		};
+		let Some(rendition) = rendition.finish(self.reach.span(), &self.track)? else {
+			return Ok(None);
+		};
+		Ok(Some(crate::catalog::Kept {
+			_rendition: Some(Box::new(rendition)),
+			_track: self.track,
+		}))
 	}
 
 	/// Give up the track's open group after a failure; the track drops unfinished with the importer.
@@ -377,14 +392,6 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			Group::Writing { frame, .. } => frame.abort(),
 			Group::Empty | Group::Lost => {}
 		}
-	}
-
-	/// [`finish`](Self::finish) the track unless it already ended, for an importer about to drop it.
-	fn end(&mut self) -> crate::Result<()> {
-		if self.track.finished().is_some() || self.track.is_closed() {
-			return Ok(());
-		}
-		self.finish()
 	}
 }
 
@@ -924,7 +931,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(Passthrough {
 			reach: Default::default(),
 			sent: self.catalog.counters(track.name()),
-			rendition,
+			rendition: Some(rendition),
 			track,
 			group: Group::Empty,
 			plan: Plan::default(),
@@ -1265,7 +1272,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			media!(&mut track.output, producer => producer.reorder(jitter), output => output.estimator.burst(jitter));
 			// The catalog is static: only the fragment it waited for declares the source's cadence.
 			if self.initial_reservation.is_some() {
-				media!(&mut track.output, producer => producer.raise_jitter(jitter)?, output => output.rendition.raise_jitter(jitter)?);
+				media!(&mut track.output, producer => producer.raise_jitter(jitter)?, output => output.rendition.as_mut().expect("published passthrough rendition").raise_jitter(jitter)?);
 			}
 		}
 		if anchored {
@@ -1821,7 +1828,9 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			plan.newest
 				.map_or(latest, |newest| crate::container::later(newest, latest)),
 		);
-		self.rendition.mark(crate::catalog::Change::Past(latest));
+		if let Some(rendition) = &mut self.rendition {
+			rendition.mark(crate::catalog::Change::Past(latest));
+		}
 		Ok(Some(land))
 	}
 
@@ -2064,12 +2073,16 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let batch = self.catalog.batch();
 		let mut result = Ok(());
 		let mut failed = Vec::new();
+		let mut hold = None;
 		self.text.retain(|_, track| match track.finish() {
 			Ok(true) => {
 				failed.push(track.producer.name().to_string());
 				false
 			}
-			Ok(false) => true,
+			Ok(false) => {
+				crate::Hold::merge(&mut hold, track.take_hold());
+				true
+			}
 			Err(err) => {
 				result = std::mem::replace(&mut result, Ok(())).and(Err(err));
 				true
@@ -2085,14 +2098,29 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			media!(&mut track.output, producer => producer.until(&source), passthrough => passthrough.reach.until(&source));
 			if let Some(captioned) = &mut track.captions {
 				let reach = media!(&track.output, producer => producer.reach(), passthrough => passthrough.reach);
-				captioned.captions.end(reach.span().end);
+				let kept = captioned.captions.end(reach.span().end);
+				crate::Hold::merge(&mut hold, crate::Hold::new(kept));
 			}
-			result =
-				result.and(media!(&mut track.output, producer => producer.end(), passthrough => passthrough.end()));
+		}
+		let tracks = std::mem::take(&mut self.tracks);
+		for track in tracks.into_values() {
+			let finished = match track.output {
+				Output::Video(mut producer) => producer.end().map(|()| producer.take_hold()),
+				Output::Audio(mut producer) => producer.end().map(|()| producer.take_hold()),
+				Output::Passthrough(passthrough) => passthrough.finish().map(|kept| kept.map(crate::Hold::one)),
+			};
+			match finished {
+				Ok(part) => crate::Hold::merge(&mut hold, part),
+				Err(err) => result = result.and(Err(err)),
+			}
 		}
 		drop(batch);
 		result?;
-		Ok(Finished { _import: self, failed })
+		Ok(Finished {
+			failed,
+			hold,
+			_marker: std::marker::PhantomData,
+		})
 	}
 
 	/// Open the sample whose leading bytes staging holds, if input stopped inside one.
@@ -2254,18 +2282,21 @@ struct Deferred {
 /// An fMP4 import that [finished](Import::finish): every track has ended, and they can still be
 /// read, but it takes no more input.
 ///
-/// Dropping it retires the tracks and their catalog renditions, as dropping the [`Import`] does.
+/// Dropping it releases only the tracks in [`hold`](Self::hold). The catalog owns the rest, which stay
+/// published, or leave its history, whether or not this is held.
 ///
 /// ```compile_fail,E0599
 /// # fn cannot_decode(mut import: moq_mux::container::fmp4::Finished) {
 /// import.decode(b"").unwrap();
 /// # }
 /// ```
-#[must_use = "dropping it retires the tracks and their catalog renditions"]
+#[must_use = "dropping it releases the tracks in `hold`, which the catalog does not retain"]
 pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
-	/// Held so the tracks stay published until this drops.
-	_import: Import<E>,
-	failed: Vec<String>,
+	/// Track names that failed to end cleanly while the other tracks finished.
+	pub failed: Vec<String>,
+	/// Ownership of tracks whose catalog renditions had no usable end.
+	pub hold: Option<crate::Hold>,
+	_marker: std::marker::PhantomData<fn() -> E>,
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Finished<E> {

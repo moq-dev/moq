@@ -4,6 +4,25 @@ How to adopt new APIs and update for breaking changes, newest first.
 
 ## 0.22 -> 0.23
 
+### Finished tracks use `Hold` for ownership
+
+Finishing now consumes the importer or producer and transfers ownership explicitly. Keep the
+`catalog::Producer` alive for the catalog history that serves finished renditions. A rendition
+with a known end is owned by that history and is evicted there. A track the catalog does not retain
+is returned in a `moq_mux::Hold`: one without a usable end, or one whose catalog closed or whose
+rendition was removed.
+
+`import::{Track, TrackStream}::finish`, the codec importer finishes, and the `mp4`, `mkv`, and
+`flv` import finishes return `Result<Option<Hold>>`. Keep every returned `Hold` for as long as its
+tracks should remain available. The audio and video encoder finishes use the same return
+type. Metadata-bearing finishes return their existing `Finished` struct with a public
+`hold: Option<Hold>` field. This includes `container::Producer`, fMP4, MPEG-TS, and
+`import::Demuxer`.
+
+Read the track name and demand before finishing when the caller needs those values. Dropping a
+`Hold` releases only the tracks it owns, and dropping the catalog producer releases the catalog
+history.
+
 ### Container formats are Cargo features ([#15012](https://github.com/moq-dev/moq/pull/15012))
 
 `container::flv`, `mkv`, `ts`, and `fmp4`, `isobmff`, and `mp4` are behind the `flv`, `mkv`, `ts`, and `mp4` features, and TTML text renditions behind `xml`, which `mp4` enables. All are on by default, so only a dependency with `default-features = false` changes: name the formats you use.

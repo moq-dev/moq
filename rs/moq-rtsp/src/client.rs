@@ -87,14 +87,11 @@ pub enum End {
 	Jumped,
 }
 
-type FinishedVideo = moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>;
-type FinishedAudio = moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::AudioConfig>;
-
 #[expect(dead_code, reason = "the opaque finished handle retains each codec's catalog owner")]
 enum FinishedTrack {
-	H264(FinishedVideo),
-	H265(FinishedVideo),
-	Aac(FinishedAudio),
+	H264(Option<moq_mux::Hold>),
+	H265(Option<moq_mux::Hold>),
+	Aac(Option<moq_mux::Hold>),
 }
 
 /// Finished RTSP renditions kept alive until the caller finishes the catalog.

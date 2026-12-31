@@ -9,7 +9,7 @@ use moq_net::bandwidth::Rate;
 
 use super::Sink;
 use super::encoder::{Codec, Config};
-use super::publisher::{Finished, Publisher};
+use super::publisher::Publisher;
 use crate::{Error, Frame};
 
 /// Encode and publication policy for [`Producer`].
@@ -561,10 +561,10 @@ impl Producer {
 	/// Drain the encoder into the track and finish it.
 	///
 	/// Consumes the producer, releasing the encoder and the bandwidth claim. The returned
-	/// [`Finished`] keeps the track and its catalog rendition published. A drain that fails drops
-	/// the track unfinished instead, since a clean end promises a subscriber everything the
-	/// publisher produced.
-	pub async fn finish(self) -> Result<Finished, Error> {
+	/// A returned [`moq_mux::Hold`] keeps an unretained track published. A catalog-retained track
+	/// returns `None` and is released by history eviction. A drain that fails drops the track
+	/// unfinished instead, since a clean end promises a subscriber everything the publisher produced.
+	pub async fn finish(self) -> Result<Option<moq_mux::Hold>, Error> {
 		let Self {
 			mut publisher,
 			encoding,

@@ -462,11 +462,14 @@ impl Track {
 		Ok(())
 	}
 
-	/// Finish the importer, flushing any buffered data, and return the [`Finished`] track, which
-	/// keeps it and its catalog rendition published.
+	/// Finish the importer, flushing any buffered data.
+	///
+	/// Returns a [`Hold`](crate::Hold) for a track the catalog does not retain, such as one with no
+	/// known end: dropping it releases the track. `None` means the catalog's history keeps the track
+	/// until its cutoff, or no rendition was published.
 	///
 	/// A finish that fails drops the track instead, so it can't be retried.
-	pub fn finish(mut self) -> Result<Finished> {
+	pub fn finish(mut self) -> Result<Option<crate::Hold>> {
 		// Each decode flushed its whole frame, so a splitter holds at most a picture its init
 		// carried.
 		let flushed = (|| match &mut self.kind {
@@ -476,18 +479,17 @@ impl Track {
 			_ => Ok(()),
 		})();
 		flushed?;
-		let inner = match self.kind {
-			TrackKind::H264 { import, .. } | TrackKind::Avc1 { import, .. } => FinishedKind::Video(import.finish()?),
-			TrackKind::H265 { import, .. } | TrackKind::Hvc1 { import, .. } => FinishedKind::Video(import.finish()?),
-			TrackKind::Av01 { import, .. } => FinishedKind::Video(import.finish()?),
-			TrackKind::Vp8(import) => FinishedKind::Video(import.finish()?),
-			TrackKind::Vp9(import) => FinishedKind::Video(import.finish()?),
-			TrackKind::Aac(import) => FinishedKind::Audio(import.finish()?),
-			TrackKind::Opus(import) => FinishedKind::Audio(import.finish()?),
-			TrackKind::Mp3(import) => FinishedKind::Audio(import.finish()?),
-			TrackKind::Flac(import) => FinishedKind::Audio(import.finish()?),
-		};
-		Ok(Finished { inner })
+		match self.kind {
+			TrackKind::H264 { import, .. } | TrackKind::Avc1 { import, .. } => import.finish(),
+			TrackKind::H265 { import, .. } | TrackKind::Hvc1 { import, .. } => import.finish(),
+			TrackKind::Av01 { import, .. } => import.finish(),
+			TrackKind::Vp8(import) => import.finish(),
+			TrackKind::Vp9(import) => import.finish(),
+			TrackKind::Aac(import) => import.finish(),
+			TrackKind::Opus(import) => import.finish(),
+			TrackKind::Mp3(import) => import.finish(),
+			TrackKind::Flac(import) => import.finish(),
+		}
 	}
 
 	/// Cut the current group at `end` without finishing the track.
@@ -777,15 +779,17 @@ impl TrackStream {
 		})
 	}
 
-	/// Finish the importer, publishing the access unit still waiting for a following start code,
-	/// and return the [`Finished`] track, which keeps it and its catalog rendition published.
+	/// Finish the importer, publishing the access unit still waiting for a following start code.
+	///
+	/// Returns a [`Hold`](crate::Hold) for a track the catalog does not retain, such as one with no
+	/// known end: dropping it releases the track. `None` means the catalog's history keeps the track
+	/// until its cutoff, or no rendition was published.
 	///
 	/// A finish that fails drops the track instead, so it can't be retried.
-	pub fn finish(mut self) -> Result<Finished> {
+	pub fn finish(mut self) -> Result<Option<crate::Hold>> {
 		let flushed = (|| stream!(&mut self.kind, split, import => publish!(self.gate, import, split.flush(None)?)))();
 		flushed?;
-		let inner = stream!(self.kind, _, import => FinishedKind::Video(import.finish()?));
-		Ok(Finished { inner })
+		stream!(self.kind, _, import => import.finish())
 	}
 
 	/// Stop or resume publishing this rendition, advertised as the catalog's
@@ -832,37 +836,6 @@ impl TrackStream {
 	/// The stable catalog rendition ID. Use [`Self::demand`] for the current MoQ track name.
 	pub fn name(&self) -> String {
 		stream!(&self.kind, _, import => import.name().to_owned())
-	}
-}
-
-/// A [`Track`] or [`TrackStream`] that finished: every frame is published, and the track can
-/// still be read, but not written to.
-///
-/// Dropping it releases the track and its catalog rendition, as dropping the importer does.
-///
-/// ```compile_fail,E0599
-/// # fn cannot_decode(mut track: moq_mux::import::track::Finished) {
-/// track.decode(b"", None).unwrap();
-/// # }
-/// ```
-#[must_use = "dropping it releases the track and its catalog rendition"]
-pub struct Finished {
-	inner: FinishedKind,
-}
-
-/// The finished track a [`Finished`] holds, by the catalog section its rendition is in.
-enum FinishedKind {
-	Video(crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>),
-	Audio(crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>),
-}
-
-impl Finished {
-	/// The stable catalog rendition ID, whose catalog entry names the current MoQ track.
-	pub fn name(&self) -> &str {
-		match &self.inner {
-			FinishedKind::Video(track) => track.name(),
-			FinishedKind::Audio(track) => track.name(),
-		}
 	}
 }
 

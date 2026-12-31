@@ -207,39 +207,16 @@ impl Publisher {
 
 	/// Finalize the track.
 	///
-	/// Consumes the publisher, releasing the splitter. The returned [`Finished`] keeps the track
-	/// and its catalog rendition published. A finish that fails drops the track unfinished
-	/// instead.
-	pub fn finish(self) -> Result<Finished, Error> {
+	/// Consumes the publisher, releasing the splitter. A returned [`moq_mux::Hold`] keeps an
+	/// unretained track published. A catalog-retained track returns `None` and is released by
+	/// history eviction. A finish that fails drops the track unfinished instead.
+	pub fn finish(self) -> Result<Option<moq_mux::Hold>, Error> {
 		// Each publish flushed its access unit, so the splitter holds only input storage.
-		let track = match self.codecs {
-			Codecs::H264 { import, .. } => import.finish()?,
-			Codecs::H265 { import, .. } => import.finish()?,
-			Codecs::Av1 { import, .. } => import.finish()?,
-		};
-		Ok(Finished { track })
-	}
-}
-
-/// A video track whose [`Producer`](super::Producer) or [`Publisher`] finished it: every frame
-/// is published, and it can still be watched, but not written to.
-///
-/// Dropping it releases the track like dropping the producer.
-///
-/// ```compile_fail,E0599
-/// # fn cannot_publish(track: moq_video::encode::Finished, encoded: &moq_video::encode::Encoded) {
-/// track.publish(encoded).unwrap();
-/// # }
-/// ```
-#[must_use = "dropping it releases the track and its catalog rendition"]
-pub struct Finished {
-	track: moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
-}
-
-impl Finished {
-	/// A watch-only handle to the track's subscriber demand.
-	pub fn demand(&self) -> moq_net::track::Demand {
-		self.track.demand()
+		match self.codecs {
+			Codecs::H264 { import, .. } => Ok(import.finish()?),
+			Codecs::H265 { import, .. } => Ok(import.finish()?),
+			Codecs::Av1 { import, .. } => Ok(import.finish()?),
+		}
 	}
 }
 
@@ -248,8 +225,8 @@ mod tests;
 
 /// A finished [`Publisher`] keeps its track and rendition published, but not its splitter.
 ///
-/// Bindings keep finished video producers until their broadcast ends, so a long-lived broadcast
-/// that retires many encoders would otherwise hold each one's largest access unit. The counting
+/// Bindings keep finished video with no known end until its broadcast ends. A long-lived broadcast
+/// would otherwise hold each retired encoder's largest access unit. The counting
 /// allocator serves this crate's whole unit-test binary, but it counts only on a thread inside
 /// [`released`], so other tests are unaffected.
 #[cfg(test)]

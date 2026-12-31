@@ -433,17 +433,17 @@ fn import(
 		Container::Ts(bytes) => {
 			let mut importer = moq_mux::container::ts::Import::new(broadcast, catalog.reserve());
 			importer.decode_at(bytes, None).unwrap();
-			Box::new(importer.finish().unwrap())
+			Box::new((catalog.clone(), importer.finish().unwrap()))
 		}
 		Container::Cmaf(bytes) => {
 			let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve());
 			importer.decode(bytes).unwrap();
-			Box::new(importer.finish().unwrap())
+			Box::new((catalog.clone(), importer.finish().unwrap()))
 		}
 		Container::Flv(bytes) => {
 			let mut importer = moq_mux::container::flv::Import::new(broadcast, catalog.reserve());
 			importer.decode(bytes).unwrap();
-			Box::new(importer.finish().unwrap())
+			Box::new((catalog.clone(), importer.finish().unwrap()))
 		}
 	};
 	let snapshot = catalog.snapshot();

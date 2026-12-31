@@ -1140,9 +1140,8 @@ impl MoqMediaCatalogProducer {
 
 	/// Finish the catalog, which ends the broadcast's content.
 	///
-	/// Finish every track first. The broadcast stays announced and keeps serving its finished
-	/// tracks, so a subscriber that arrives late can still read them, until the broadcast's
-	/// `close` takes it offline. How long to keep it up is yours to decide.
+	/// Finish every track first. The broadcast stays announced and serves the tracks still in
+	/// its final catalog until the broadcast closes.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.owner.with_state(|state| {
@@ -1505,8 +1504,8 @@ impl MoqMediaTrackProducer {
 
 	/// Finish this track and finalize encoding.
 	///
-	/// The broadcast keeps the finished track until it ends, so its finish still holds it. A
-	/// failed finish drops the track unfinished instead.
+	/// With a known end the catalog serves the track until history eviction (max age or 64 tracks).
+	/// Otherwise the broadcast keeps it until close. A failed finish drops the track unfinished.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let owner = self.hold.owner()?;
@@ -1514,7 +1513,9 @@ impl MoqMediaTrackProducer {
 		let media = guard.take().ok_or(MoqError::Closed)?;
 		// A failed finish already dropped the track unfinished.
 		let finished = media.import.finish().map_err(|err| write_failed("finish", err))?;
-		owner.keep(finished);
+		if let Some(hold) = finished {
+			owner.keep(hold);
+		}
 		Ok(())
 	}
 }
@@ -1564,10 +1565,10 @@ impl MoqMediaContainerProducer {
 
 	/// Finish every track this container publishes.
 	///
-	/// The broadcast keeps the finished tracks until it ends, so its finish still holds them. A
-	/// failed finish drops the tracks unfinished instead. A track that failed on its own (a
-	/// text cue the input never ended) also returns an error naming it, while the rest stay
-	/// finished.
+	/// Each track with a known end stays until catalog history eviction (max age or 64 tracks).
+	/// The broadcast keeps the others until close. A failed finish drops the tracks unfinished.
+	/// A text cue the input never ended fails only its own track. The error names it and the
+	/// other tracks stay finished.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let result = (|| {
 			let _guard = crate::ffi::enter();
@@ -1578,7 +1579,9 @@ impl MoqMediaContainerProducer {
 				reason: format!("finish failed: {err}"),
 			})?;
 			let failed = finished.failed().join(", ");
-			owner.keep(finished);
+			if let Some(tracks) = finished.hold {
+				owner.keep(tracks);
+			}
 			if !failed.is_empty() {
 				return Err(MoqError::Codec {
 					reason: format!("tracks failed: {failed}"),
@@ -1639,8 +1642,8 @@ impl MoqMediaTrackStreamProducer {
 
 	/// Finalize the track, publishing the last access unit still waiting for a following start code.
 	///
-	/// The broadcast keeps the finished track until it ends, so its finish still holds it. A
-	/// failed finish drops the track unfinished instead.
+	/// With a known end the catalog serves the track until history eviction (max age or 64 tracks).
+	/// Otherwise the broadcast keeps it until close. A failed finish drops the track unfinished.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let owner = self.hold.owner()?;
@@ -1650,7 +1653,9 @@ impl MoqMediaTrackStreamProducer {
 		let finished = media.import.finish().map_err(|err| MoqError::Codec {
 			reason: format!("finish failed: {err}"),
 		})?;
-		owner.keep(finished);
+		if let Some(hold) = finished {
+			owner.keep(hold);
+		}
 		Ok(())
 	}
 }

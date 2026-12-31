@@ -484,6 +484,42 @@ static void minted_identity(void)
 	moq_origin_producer_free(origin);
 }
 
+/* Late viewers can find a finished track until live media passes the catalog cutoff. */
+static void finished_media(void)
+{
+	moq_broadcast_producer *broadcast = NULL;
+	ok(moq_broadcast_producer_new(&broadcast), "history broadcast");
+	const uint8_t head[] = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0};
+	const uint8_t packet[] = {8, 0, 0};
+	moq_audio_init init = {.format = moq_audio_format_opus(), .data = {head, sizeof(head)}};
+	moq_media_target target = {.tag = MOQ_MEDIA_TARGET_NAMED};
+	target.named.name = "first";
+	moq_media_track_producer *audio = NULL;
+	ok(moq_media_track_producer_audio(broadcast, &target, &init, &audio), "first audio");
+	moq_frame frame = {.payload = {packet, sizeof(packet)},
+			   .timestamp = {.scale = {.has_value = true, .value = 1000}}};
+	ok(moq_media_track_producer_write_frame(audio, &frame), "first packet");
+	ok(moq_media_track_producer_finish(audio), "finish first audio");
+	moq_media_track_producer_free(audio);
+	audio = NULL;
+	moq_error *error = moq_media_track_producer_audio(broadcast, &target, &init, &audio);
+	CHECK(error && error->tag == MOQ_ERROR_DUPLICATE && !audio);
+	moq_error_free(error);
+
+	target.named.name = "later";
+	frame.timestamp.value = 31000;
+	ok(moq_media_track_producer_audio(broadcast, &target, &init, &audio), "later audio");
+	ok(moq_media_track_producer_write_frame(audio, &frame), "later packet");
+	ok(moq_media_track_producer_finish(audio), "finish later audio");
+	moq_media_track_producer_free(audio);
+	target.named.name = "first";
+	ok(moq_media_track_producer_audio(broadcast, &target, &init, &audio), "name released at eviction");
+	moq_media_track_producer_free(audio);
+	moq_audio_format_free(init.format);
+	ok(moq_broadcast_producer_close(broadcast), "close history broadcast");
+	moq_broadcast_producer_free(broadcast);
+}
+
 /* A catalog carries the media clock and JSON tracks separately from writable extensions. */
 static void catalog_sections(moq_broadcast_producer *broadcast, moq_broadcast_consumer *remote)
 {
@@ -590,6 +626,7 @@ int main(int argc, char **argv)
 	moq_subscription bare = moq_subscription_default();
 	CHECK(!bare.delay.max.has_value);
 
+	finished_media();
 	video_settings();
 	minted_identity();
 

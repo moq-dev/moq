@@ -276,13 +276,7 @@ fn hop(upstream: &origin::Producer, downstream: &origin::Producer, ingest: &moq_
 }
 
 /// Publish one AVC keyframe into `origin` with its tracks finished but its catalog open.
-fn keyframe(
-	origin: &origin::Producer,
-) -> (
-	origin::Route,
-	moq_mux::container::flv::Finished,
-	moq_mux::catalog::Producer,
-) {
+fn keyframe(origin: &origin::Producer) -> (origin::Route, Option<moq_mux::Hold>, moq_mux::catalog::Producer) {
 	let (route, importer, catalog) =
 		publish_flv(origin, moq_net::Identity::random(), &[&avc_header(), &avc_frame(IDR)]);
 	(route, importer.finish().unwrap(), catalog)

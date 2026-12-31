@@ -159,21 +159,22 @@ impl Import {
 
 	/// A watch-only handle to this track's subscriber demand.
 	pub fn demand(&self) -> moq_net::track::Demand {
-		self.track.track().demand()
+		self.track.demand()
 	}
 
 	pub(crate) fn name(&self) -> &str {
 		self.track.name()
 	}
 
-	/// Finish the track, flushing the current group, and return the [`Finished`](crate::container::Finished)
-	/// track, which keeps it and its catalog rendition published.
+	/// Finish the track, flushing the current group.
+	///
+	/// Returns a [`Hold`](crate::Hold) for a track the catalog does not retain, such as one with no
+	/// known end: dropping it releases the track. `None` means the catalog's history keeps the track
+	/// until its cutoff, or no rendition was published.
 	///
 	/// A finish that fails drops the track instead, so it can't be retried.
-	pub fn finish(
-		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
-		self.track.finish()
+	pub fn finish(self) -> crate::Result<Option<crate::Hold>> {
+		self.track.finish().map(|finished| finished.hold)
 	}
 
 	/// Close the current group at `end`, or without declaring an end when none is known, so the

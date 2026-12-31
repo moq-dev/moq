@@ -416,6 +416,65 @@ async fn an_imported_track_finishes_at_its_media_time() {
 	}
 }
 
+/// Holding a CMAF import's metadata-bearing finish does not pin a catalog-retained track past
+/// history eviction. The track name becomes available while `finished` is still alive.
+#[tokio::test(start_paused = true)]
+async fn a_held_cmaf_finish_does_not_pin_catalog_eviction() {
+	let mut recording = Recording::new();
+	let mut video = recording.video("v");
+	recording.at(0, |catalog| {
+		catalog
+			.video
+			.renditions
+			.insert("v".into(), Recording::video_config("v", SPS));
+	});
+	Recording::film(&mut video, 0..60_000, V);
+	let _video = video.finish().unwrap();
+	recording.catalog.finish().unwrap();
+	let written = Written::read(&mut export(&recording).await).await;
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let owner = broadcast.clone();
+	let catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_max_age(Duration::from_secs(1)),
+	)
+	.unwrap();
+	let mut import = super::Import::new(broadcast, catalog.reserve()).with_cmaf(true);
+	import.decode(&written.init).unwrap();
+	for fragment in &written.fragments {
+		import.decode(fragment).unwrap();
+	}
+	let finished = import.finish().unwrap();
+	assert!(finished.hold.is_none(), "the CMAF tracks have known ends");
+	let name = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
+	let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MICRO);
+	assert!(owner.create_track(name.as_str(), info.clone()).is_none());
+
+	let track = owner.create_track("evict", info.clone()).unwrap();
+	let mut evict = catalog
+		.reserve()
+		.video(
+			track,
+			crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
+			hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8),
+		)
+		.unwrap();
+	evict
+		.write(crate::container::Frame {
+			timestamp: moq_net::Timestamp::from_millis(62_000).unwrap(),
+			decode: None,
+			duration: Some(moq_net::Timestamp::from_millis(10).unwrap()),
+			payload: Bytes::from_static(b"evict"),
+			keyframe: true,
+		})
+		.unwrap();
+	drop(evict.finish().unwrap());
+
+	assert!(owner.create_track(name.as_str(), info).is_some());
+	drop(finished);
+}
+
 /// A track added partway whose keyframe doesn't say how to declare it fails the export, as one
 /// listed from the start does. One that held nothing by the time it was removed doesn't.
 #[tokio::test(start_paused = true)]

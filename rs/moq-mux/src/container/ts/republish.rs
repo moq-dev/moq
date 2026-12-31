@@ -319,7 +319,7 @@ impl RepublishFinished {
 
 	/// What every elementary stream delivered; see [`Import::stats`].
 	pub fn stats(&self) -> stats::Snapshot {
-		self.import.stats()
+		self.import.stats.clone()
 	}
 }
 

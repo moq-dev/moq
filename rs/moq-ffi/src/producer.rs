@@ -227,10 +227,8 @@ pub(crate) struct Owner {
 	/// `None` once the broadcast closed: its children ended and new ones are refused.
 	///
 	/// A child that drops without finishing releases its track, which ends cleanly while nobody wants
-	/// it, and closing the broadcast releases every child still open. A finished track stops being
-	/// served once its last producer drops, and an importer lets go of its producer when it finishes,
-	/// so finished producers are kept here instead: a subscriber arriving after the end still finds
-	/// the track until the broadcast ends.
+	/// it, and closing the broadcast releases every child still open. Only finished tracks outside catalog history
+	/// need a producer here for late subscribers.
 	children: std::sync::Mutex<Option<Children>>,
 }
 
@@ -250,6 +248,11 @@ impl BroadcastState {
 }
 
 impl Owner {
+	#[cfg(test)]
+	pub(crate) fn parked(&self) -> usize {
+		self.children.lock().unwrap().as_ref().unwrap().kept.len()
+	}
+
 	/// Own `broadcast` and the `route` announcing it, attaching the catalog track every FFI
 	/// broadcast carries.
 	fn new(

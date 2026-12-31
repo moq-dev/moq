@@ -193,11 +193,72 @@ impl Open {
 /// - `finish()` is called.
 ///
 /// This is useful for CMAF where multiple samples should be packed into one moof+mdat.
+enum Track {
+	Owned(moq_net::track::Producer),
+	Released {
+		info: moq_net::track::Info,
+		demand: moq_net::track::Demand,
+		consumer: moq_net::track::Consumer,
+	},
+}
+
+impl Track {
+	#[expect(
+		clippy::panic,
+		reason = "the private Track dereference is only used while the producer is open"
+	)]
+	fn owned(&self) -> &moq_net::track::Producer {
+		match self {
+			Self::Owned(track) => track,
+			Self::Released { .. } => panic!("finished producer has released its track"),
+		}
+	}
+
+	fn name(&self) -> &str {
+		match self {
+			Self::Owned(track) => track.name(),
+			Self::Released { consumer, .. } => consumer.name(),
+		}
+	}
+
+	fn info(&self) -> &moq_net::track::Info {
+		match self {
+			Self::Owned(track) => track.info(),
+			Self::Released { info, .. } => info,
+		}
+	}
+
+	fn demand(&self) -> moq_net::track::Demand {
+		match self {
+			Self::Owned(track) => track.demand(),
+			Self::Released { demand, .. } => demand.clone(),
+		}
+	}
+
+	fn release(&mut self) {
+		let Self::Owned(track) = self else { return };
+		let info = track.info().clone();
+		let demand = track.demand();
+		let consumer = track.consume();
+		let old = std::mem::replace(self, Self::Released { info, demand, consumer });
+		drop(old);
+	}
+}
+
+impl std::ops::Deref for Track {
+	type Target = moq_net::track::Producer;
+
+	fn deref(&self) -> &Self::Target {
+		self.owned()
+	}
+}
+
+/// A media track producer that frames writes through a [`Container`].
 pub struct Producer<C: Container, R = ()> {
 	/// The catalog rendition this media producer owns, when it was created through a catalog.
 	/// Dropped before the track, so a handler asked for the track again finds the name free.
 	rendition: Option<Box<dyn Rendition<R>>>,
-	inner: moq_net::track::Producer,
+	inner: Track,
 	container: C,
 	phase: Phase,
 	buffering: Buffering,
@@ -242,6 +303,8 @@ pub struct Producer<C: Container, R = ()> {
 
 	/// The counters the catalog reports for this track, when it was created through a catalog.
 	sent: Option<std::sync::Arc<crate::stats::Sent>>,
+	/// Unretained ownership produced by an in-place finish. It is moved out by `finish`.
+	held: Option<crate::Hold>,
 }
 
 /// A frame whose payload streams into its track as it arrives, opened by [`Producer::open`].
@@ -468,7 +531,11 @@ trait Rendition<R>: Send + Sync {
 	fn replace(&mut self, config: R) -> crate::Result<()>;
 	fn replace_on_drop(&mut self, config: R) -> crate::Result<()>;
 	fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()>;
-	fn finish(&mut self, span: crate::catalog::Span, track: &moq_net::track::Producer) -> crate::Result<()>;
+	fn finish(
+		self: Box<Self>,
+		span: crate::catalog::Span,
+		track: &moq_net::track::Producer,
+	) -> crate::Result<Option<crate::catalog::Kept>>;
 	fn expire(&self, edge: Option<moq_net::Timestamp>);
 	fn measuring(&self) -> bool;
 	fn measure(&mut self, measurement: crate::catalog::tracks::Measurement);
@@ -531,8 +598,18 @@ where
 		self.raise_jitter(jitter)
 	}
 
-	fn finish(&mut self, span: crate::catalog::Span, track: &moq_net::track::Producer) -> crate::Result<()> {
-		self.finish(span, track)
+	fn finish(
+		self: Box<Self>,
+		span: crate::catalog::Span,
+		track: &moq_net::track::Producer,
+	) -> crate::Result<Option<crate::catalog::Kept>> {
+		let rendition = *self;
+		Ok(
+			crate::catalog::tracks::Rendition::finish(rendition, span, track)?.map(|rendition| crate::catalog::Kept {
+				_rendition: Some(Box::new(rendition)),
+				_track: track.clone(),
+			}),
+		)
 	}
 
 	fn expire(&self, edge: Option<moq_net::Timestamp>) {
@@ -562,7 +639,7 @@ impl<C: Container> Producer<C> {
 impl<C: Container, R> Producer<C, R> {
 	fn from_track(track: moq_net::track::Producer, container: C, rendition: Option<Box<dyn Rendition<R>>>) -> Self {
 		Self {
-			inner: track,
+			inner: Track::Owned(track),
 			container,
 			phase: Phase::Idle,
 			buffering: Buffering::default(),
@@ -582,6 +659,7 @@ impl<C: Container, R> Producer<C, R> {
 			bandwidth: None,
 			rendition,
 			sent: None,
+			held: None,
 		}
 	}
 
@@ -813,6 +891,9 @@ impl<C: Container, R> Drop for Producer<C, R> {
 		}) = self.take_open()
 		{
 			let _ = group.finish_at(end.value());
+		}
+		if let Some(rendition) = self.rendition.take() {
+			drop(rendition);
 		}
 	}
 }
@@ -1723,8 +1804,14 @@ where
 	///
 	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(mut self) -> crate::Result<Finished<C, R>> {
+		let name = self.name().to_string();
 		self.finish_in_place()?;
-		Ok(Finished { producer: self })
+		let hold = self.held.take();
+		Ok(Finished {
+			producer: self,
+			name,
+			hold,
+		})
 	}
 
 	/// Flush and finish the track, for an owner that keeps this producer. A track that cannot
@@ -1741,10 +1828,24 @@ where
 		self.report(true);
 		// A finished track may be kept around, but its media stops holding the other tracks back.
 		self.estimator.discontinuity();
-		if let Some(rendition) = &mut self.rendition {
-			rendition.finish(self.reach.span(), &self.inner)?;
-		}
+		let Some(rendition) = self.rendition.take() else {
+			let track = self.inner.owned().clone();
+			self.inner.release();
+			self.held = Some(crate::Hold::one(crate::catalog::Kept {
+				_rendition: None,
+				_track: track,
+			}));
+			return Ok(());
+		};
+		let kept = rendition.finish(self.reach.span(), &self.inner)?;
+		self.held = kept.map(crate::Hold::one);
+		self.inner.release();
 		Ok(())
+	}
+
+	/// Take ownership returned by an in-place finish.
+	pub(crate) fn take_hold(&mut self) -> Option<crate::Hold> {
+		self.held.take()
 	}
 
 	/// What the track presented so far, whose end is known only once its source declares one.
@@ -1794,25 +1895,29 @@ where
 
 	/// Create a consumer for this track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
-		self.inner.subscribe(None)
+		self.inner.owned().subscribe(None)
 	}
 }
 
 /// A media track whose producer [finished](Producer::finish) it: every frame is written, and it
 /// can still be read, but not written to.
 ///
-/// Dropping it releases the track like dropping a [`Producer`]: it leaves its broadcast's listing,
-/// and a catalog rendition it owns leaves the catalog. One [listed](Producer::finish) with its end
-/// belongs to the catalog instead, which keeps both.
+/// Dropping it releases the track only through its [`hold`](Self::hold). A track
+/// [listed](Producer::finish) with its end belongs to the catalog instead, which keeps both it and its
+/// rendition until history eviction, whether or not this is held.
 ///
 /// ```compile_fail,E0599
 /// # fn cannot_write(track: moq_mux::container::Finished<moq_mux::catalog::hang::Wire>) {
 /// track.discontinuity().unwrap();
 /// # }
 /// ```
-#[must_use = "dropping it releases the track and its catalog rendition"]
+#[must_use = "dropping it releases the track in `hold`, which the catalog does not retain"]
 pub struct Finished<C: Container, R = ()> {
 	producer: Producer<C, R>,
+	/// The catalog key, kept since finishing gives up the rendition that names it.
+	name: String,
+	/// Ownership of an unretained track, when its catalog rendition had no usable end.
+	pub hold: Option<crate::Hold>,
 }
 
 impl<C: Container, R: Clone + Send + 'static> Finished<C, R>
@@ -1821,7 +1926,7 @@ where
 {
 	/// The catalog key owned by this track; see [`Producer::name`].
 	pub fn name(&self) -> &str {
-		self.producer.name()
+		&self.name
 	}
 
 	/// A watch-only handle to this track's subscriber demand.
@@ -1832,11 +1937,6 @@ where
 	/// The properties the track was created with.
 	pub fn info(&self) -> &moq_net::track::Info {
 		self.producer.inner.info()
-	}
-
-	/// Create a consumer for this track.
-	pub fn consume(&self) -> moq_net::track::Subscriber {
-		self.producer.inner.subscribe(None)
 	}
 
 	/// The jitter, bitrate, delay, and framerate measured from every frame written; see
@@ -2244,6 +2344,11 @@ mod tests {
 			assert_eq!(tracks[1].demand().name(), "slow/2");
 			let current = catalog.snapshot().video.renditions[&name].clone();
 			assert_eq!((current.jitter, current.delay), (Some(ms(20)), Some(ms(30))));
+
+			// Finishing gives up the rendition, but not the key it was published under.
+			let finished = tracks.pop().unwrap().finish().unwrap();
+			assert_eq!(finished.name(), name);
+			assert_eq!(finished.demand().name(), "slow/2");
 		}
 	}
 

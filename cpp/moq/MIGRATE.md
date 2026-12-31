@@ -2,6 +2,17 @@
 
 ## 0.22 -> 0.23
 
+### Finished media follows catalog history
+
+A finished media track with a known end now stays available to late subscribers only while the catalog retains it.
+The catalog keeps at most 64 finished tracks and checks their max age as media advances or tracks change.
+Eviction ends demand, removes the catalog entry and frees the name. Existing readers can drain their data.
+A lookup by name can still read cached groups or reach a live track request handler.
+Use a new name for new content even after eviction.
+
+Finished raw tracks, JSON windows and media without a known end still stay until broadcast close.
+JSON snapshots and streams finished without an end still leave at finish.
+
 ### Track consumers split by read order
 
 Regenerate the bindings. `moq::TrackConsumer` now exposes arrival-order `recv_group` only. Use `subscribe_track_ordered` or `consume_ordered` to obtain `moq::OrderedTrackConsumer` for `next_group` and `read_frame`.

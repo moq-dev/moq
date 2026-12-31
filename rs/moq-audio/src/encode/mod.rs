@@ -30,7 +30,7 @@ mod capture;
 
 pub use encoded::Encoded;
 pub use encoder::{Backend, Codec, Config, Encoder, Finish, Input, Kind};
-pub use producer::{Clock, Finished, Opened, Options, Producer};
+pub use producer::{Clock, Opened, Options, Producer};
 
 #[cfg(feature = "capture")]
 pub use capture::{Capture, Driver, PacketWrite, Publication, State, Stats, Status, publish_capture};

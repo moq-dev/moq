@@ -135,7 +135,7 @@ impl Import {
 
 	/// A watch-only handle to this track's subscriber demand.
 	pub fn demand(&self) -> moq_net::track::Demand {
-		self.track.track().demand()
+		self.track.demand()
 	}
 
 	/// The track this importer publishes on, which a decoder identity change replaces with a
@@ -144,16 +144,17 @@ impl Import {
 		self.track.track()
 	}
 
-	/// Finish the track, flushing the current group, and return the [`Finished`](crate::container::Finished)
-	/// track, which keeps it and its catalog rendition published.
+	/// Finish the track, flushing the current group.
+	///
+	/// Returns a [`Hold`](crate::Hold) for a track the catalog does not retain, such as one with no
+	/// known end: dropping it releases the track. `None` means the catalog's history keeps the track
+	/// until its cutoff, or no rendition was published.
 	///
 	/// A record no keyframe followed publishes as it stands. A finish that fails drops the track
 	/// instead, so it can't be retried.
-	pub fn finish(
-		mut self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>> {
+	pub fn finish(mut self) -> crate::Result<Option<crate::Hold>> {
 		self.publish_pending()?;
-		self.track.finish()
+		self.track.finish().map(|finished| finished.hold)
 	}
 
 	/// [`finish`](Self::finish) the track in place, for an owner that keeps this importer.
@@ -165,6 +166,10 @@ impl Import {
 				Err(err)
 			}
 		}
+	}
+
+	pub(crate) fn take_hold(&mut self) -> Option<crate::Hold> {
+		self.track.take_hold()
 	}
 
 	/// What the track presented so far; see [`container::Producer`](crate::container::Producer).

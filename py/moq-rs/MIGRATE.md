@@ -4,6 +4,18 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Finished media follows catalog history
+
+A finished media track with a known end now stays available to late subscribers only while the catalog retains it.
+The catalog keeps at most 64 finished tracks and checks their max age as media advances or tracks change.
+Eviction ends demand, removes the catalog entry and frees the name. Existing readers can drain their data.
+A lookup by name can still read cached groups or reach a live track request handler.
+Use a new name for new content even after eviction.
+
+Finished raw tracks, JSON windows and media without a known end still stay until broadcast close.
+JSON snapshots and streams finished without an end still leave at finish.
+This supersedes the [earlier lifetime guarantee for finished media](#finished-tracks-stay-until-the-broadcast-ends-6157).
+
 ### Track consumers split by read order
 
 `TrackConsumer` now reads arrival-order groups with `recv_group()` and `groups()`. Use `BroadcastConsumer.subscribe_track_ordered()` or `TrackProducer.consume_ordered()` for an `OrderedTrackConsumer` with `next_group()` and `read_frame()`. Code that used the old default start-order iteration should choose the ordered method explicitly.

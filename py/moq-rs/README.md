@@ -73,7 +73,7 @@ async def main():
         # Each route mints a fresh identity, so viewers see a restart as a new stream.
         route.announce()
 
-        # Finished tracks keep serving until the broadcast closes, so stay up for viewers.
+        # Stay online so late viewers can read the audio while the catalog retains it.
         audio.finish()
         await viewer_done.wait()  # Your app signals when the viewer finishes reading.
         broadcast.close()
@@ -200,6 +200,9 @@ client = moq.Client(
   `.video(broadcast, VideoInit(...), *, target=Named())` import complete encoded frames.
   A `Named(name)` target chooses a name; `Named()` derives a unique name from the format.
   `Requested(request)` takes over a pending subscriber request, whose name is already fixed.
+  After `.finish()`, media with a known end stays available until catalog eviction (max age or
+  64 finished tracks). Eviction ends its demand. Raw tracks and media with an unknown end
+  stay available until broadcast close.
 - `media.TrackStreamProducer.video(...)` infers video frame boundaries from a byte stream.
 - `media.ContainerProducer(broadcast, ContainerInit(...))` demuxes a container from chunks split anywhere,
   so it also takes a raw byte stream.

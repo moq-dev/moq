@@ -196,7 +196,7 @@ mod loc {
 }
 
 type FlvImporter = (Target, moq_mux::container::flv::Import);
-type FlvImported = (Target, moq_mux::container::flv::Finished);
+type FlvImported = (Target, Option<moq_mux::Hold>);
 
 fn flv_importer() -> FlvImporter {
 	let target = Target::new();
@@ -387,10 +387,7 @@ fn units_len(units: &Units) -> usize {
 }
 
 /// A finished codec import, returned so the measured call drops none of it.
-type CodecImported = (
-	Target,
-	moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
-);
+type CodecImported = (Target, Option<moq_mux::Hold>);
 
 #[path = "../tests/support/ts_reader.rs"]
 #[expect(dead_code, reason = "the bench reads only the access units")]

@@ -129,8 +129,7 @@ async fn cancelled_meta_consumer_releases_its_demand() {
 
 /// A demand handle waits without the producer, and fails once the track is gone.
 ///
-/// After `finish`, demand stays open until the raw track handle is released or, for a media
-/// track handed to the broadcast, until the broadcast closes.
+/// Raw and unknown-end media tracks stay with the broadcast until it closes.
 #[tokio::test]
 async fn demand_handle_outlives_finish() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();

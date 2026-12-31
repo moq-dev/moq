@@ -761,8 +761,9 @@ pub(crate) struct Rendition<E: CatalogExt, C: RenditionConfig<E>> {
 	change: Option<Change>,
 	/// The physical track name, once a config declares one or a reconfigure moves it.
 	track: Option<String>,
-	/// The catalog took over the entry and its name when the track finished.
-	retained: bool,
+	/// Whether dropping this handle should release its catalog ownership. A retained finish moves
+	/// ownership into the catalog history instead.
+	release_on_drop: bool,
 	_config: PhantomData<fn() -> C>,
 }
 
@@ -901,7 +902,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 			measured: Estimate::default(),
 			change: None,
 			track: None,
-			retained: false,
+			release_on_drop: true,
 			_config: PhantomData,
 		})
 	}
@@ -977,29 +978,34 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 	///
 	/// Without a known or declared end there is no window to list, so the entry leaves with this
 	/// handle, as it does for a config that has none.
-	pub(crate) fn finish(&mut self, span: Span, track: &moq_net::track::Producer) -> crate::Result<()> {
-		if !self.present || self.retained {
-			return Ok(());
+	pub(crate) fn finish(mut self, span: Span, track: &moq_net::track::Producer) -> crate::Result<Option<Self>> {
+		// An unpublished rendition owns only a reservation and a name. It must be
+		// dropped here and must never leave its gate armed in a returned hold.
+		if !self.present {
+			return Ok(None);
 		}
 		// A closed catalog lists nothing further, and a direct edit may have removed the entry.
 		let Ok(mut guard) = self.catalog.edit_at(self.change) else {
-			return Ok(());
+			return Ok(Some(self));
 		};
 		let Some(mut config) = guard.config::<C>(&self.name) else {
-			return Ok(());
+			drop(guard);
+			return Ok(Some(self));
 		};
 		let Some(window) = config.window().and_then(|window| window.close(span)) else {
-			return Ok(());
+			drop(guard);
+			return Ok(Some(self));
 		};
 		config.set_window(window);
 		guard.write(&self.name, config, None)?;
 		guard.retain::<C>(&self.name, track.clone(), window, span);
-		self.retained = true;
+		self.release_on_drop = false;
 		if self.wait == Wait::Measuring {
 			guard.measured();
 			self.wait = Wait::Off;
 		}
-		Ok(())
+		drop(guard);
+		Ok(None)
 	}
 
 	/// Drop the finished renditions the catalog no longer keeps now that media reached `edge`.
@@ -1205,7 +1211,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> std::fmt::Debug for Rendition<E, C> {
 
 impl<E: CatalogExt, C: RenditionConfig<E>> Drop for Rendition<E, C> {
 	fn drop(&mut self) {
-		if self.retained {
+		if !self.release_on_drop {
 			return;
 		}
 		// The entry and the name it holds are released together under one lock. Removing mutates the

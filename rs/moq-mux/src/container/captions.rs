@@ -82,8 +82,6 @@ enum Writer {
 	Source(u64),
 	/// Nobody, until the next source carrying the channel takes it.
 	Free,
-	/// Nobody ever again: the last source ended the track.
-	Ended,
 }
 
 impl Channel {
@@ -359,7 +357,7 @@ impl Captions {
 			match slot.as_ref().map(|channel| channel.state) {
 				Some(Writer::Source(id)) if id != self.id => continue,
 				Some(Writer::Source(_) | Writer::Free) => {}
-				Some(Writer::Ended) | None => {
+				None => {
 					*slot = Some(Channel {
 						state: Writer::Free,
 						track: (self.open)(index, unit.pts)?,
@@ -404,54 +402,68 @@ impl Captions {
 
 	/// Stop publishing: give up every channel, for the next source carrying it to take over on the
 	/// same track, unless this source failed. The last source to leave ends or drops each track.
-	fn leave(&mut self, how: Leave) {
+	fn leave(&mut self, how: Leave) -> Vec<crate::catalog::Kept> {
 		if matches!(self.state, State::Left) {
-			return;
+			return Vec::new();
 		}
+		let mut kept = Vec::new();
 		let mut elected = self.owners.lock();
 		let last = elected.live == 1;
-		for slot in elected.channels.iter_mut() {
-			let Some(channel) = slot else { continue };
-			let owned = channel.written_by(self.id);
-			let result = match (channel.state, how, last) {
-				(Writer::Ended, ..) => Ok(()),
-				// Another source can't continue a track left mid-group, so it ends unfinished here.
-				(_, Leave::Fail, _) if owned => {
-					slot.take();
-					Ok(())
-				}
-				// The next owner's pairs need not follow on from these, so a reader resets its decoder.
-				(_, _, false) => {
-					let result = match owned {
-						true => channel.track.discontinuity(),
-						false => Ok(()),
-					};
-					if owned {
-						channel.state = Writer::Free;
+		if last {
+			// No source can take over after this one. Taking every channel out of the
+			// shared election state lets each track release its catalog name before its
+			// transport producer is dropped, even when this source never wrote it.
+			let channels = std::mem::take(&mut elected.channels);
+			for channel in channels.into_iter().flatten() {
+				let mut track = channel.track;
+				let result = match (channel.state, how) {
+					(_, Leave::End(end)) => {
+						if let Some(end) = end {
+							track.ends(end);
+						}
+						track.end()
 					}
-					result
+					(_, Leave::Drop | Leave::Fail) => Ok(()),
+				};
+				if let Err(err) = result {
+					tracing::warn!(%err, "a caption track failed to close; dropping it");
 				}
-				(_, Leave::End(end), true) => {
-					if let Some(end) = end {
-						channel.track.ends(end);
+				if let Some(hold) = track.take_hold() {
+					kept.extend(hold.kept);
+				}
+			}
+		} else {
+			for slot in elected.channels.iter_mut() {
+				let Some(channel) = slot else { continue };
+				let owned = channel.written_by(self.id);
+				let result = match (channel.state, how) {
+					// Another source can't continue a track left mid-group, so it ends unfinished here.
+					(_, Leave::Fail) if owned => {
+						slot.take();
+						Ok(())
 					}
-					let result = channel.track.end();
-					channel.state = Writer::Ended;
-					result
-				}
-				(_, Leave::Drop | Leave::Fail, true) => {
+					// The next owner's pairs need not follow on from these, so a reader resets its decoder.
+					(_, _) => {
+						let result = match owned {
+							true => channel.track.discontinuity(),
+							false => Ok(()),
+						};
+						if owned {
+							channel.state = Writer::Free;
+						}
+						result
+					}
+				};
+				if let Err(err) = result {
+					tracing::warn!(%err, "a caption track failed to close; dropping it");
 					slot.take();
-					Ok(())
 				}
-			};
-			if let Err(err) = result {
-				tracing::warn!(%err, "a caption track failed to close; dropping it");
-				slot.take();
 			}
 		}
 		elected.live -= 1;
 		drop(elected);
 		self.state = State::Left;
+		kept
 	}
 
 	/// Mark a discontinuity on every caption track this source writes, so a reader resets its
@@ -490,10 +502,10 @@ impl Captions {
 	/// Write everything held and stop publishing. Another rendition carrying a channel takes it
 	/// over; the last to end ends the tracks at `end`, its video's when known, and they stay servable
 	/// until every source is dropped.
-	pub fn end(&mut self, end: Option<moq_net::Timestamp>) {
+	pub fn end(&mut self, end: Option<moq_net::Timestamp>) -> Vec<crate::catalog::Kept> {
 		let result = self.flush();
 		self.check(result);
-		self.leave(Leave::End(end));
+		self.leave(Leave::End(end))
 	}
 }
 
@@ -501,7 +513,7 @@ impl Drop for Captions {
 	/// Another rendition carrying a channel takes it over; the last to leave drops the tracks
 	/// unfinished.
 	fn drop(&mut self) {
-		self.leave(Leave::Drop);
+		let _ = self.leave(Leave::Drop);
 		let mut elected = self.owners.lock();
 		elected.handles -= 1;
 		// The tracks hold the catalog that holds these owners, so the last source lets them go.
@@ -651,7 +663,7 @@ mod tests {
 
 		// The other rendition carries the channel on, through the same track.
 		low.push(at(66), Some(at(66)), true, au(&[[0x94, 0x2f]]));
-		low.end(None);
+		let _hold = low.end(None);
 		let snapshot = catalog.snapshot();
 		assert_eq!(snapshot.text.renditions.len(), 1);
 		assert_eq!(snapshot.text.renditions.keys().next().unwrap(), &first);
@@ -664,6 +676,50 @@ mod tests {
 				(66_000, vec![0x94, 0x2f])
 			]
 		);
+	}
+
+	/// A demuxer that never wrote a shared channel may still be the last one to finish. It must
+	/// close every channel then, keeping an unknown-end caption only through the returned hold and
+	/// releasing a caption whose source supplied an end without waiting for the other demuxer.
+	#[tokio::test(start_paused = true)]
+	async fn a_nonwriting_last_source_finishes_shared_captions() {
+		for end in [None, Some(at(100))] {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+			let _reserved = catalog.reserve();
+			let mut writer = Captions::new(catalog.clone(), Codec::H264);
+			let mut nonwriter = Captions::new(catalog.clone(), Codec::H264);
+			writer.push(at(0), Some(at(0)), true, au(&[[0x94, 0x20]]));
+			writer.flush().unwrap();
+			let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
+
+			// The writer leaves first. The channel remains available to the non-writer, but no
+			// extra source can pin it after the non-writer is the last live source.
+			assert!(writer.end(None).is_empty());
+			let kept = nonwriter.end(end);
+			match end {
+				None => {
+					assert_eq!(kept.len(), 1);
+					assert!(catalog.snapshot().text.renditions.contains_key(&name));
+					assert!(
+						broadcast
+							.create_track(name.as_str(), moq_net::track::Info::default())
+							.is_none()
+					);
+					drop(kept);
+					assert!(catalog.snapshot().text.renditions.is_empty());
+					assert!(
+						broadcast
+							.create_track(name.as_str(), moq_net::track::Info::default())
+							.is_some()
+					);
+				}
+				Some(_) => {
+					assert!(kept.is_empty());
+					assert!(catalog.snapshot().text.renditions.contains_key(&name));
+				}
+			}
+		}
 	}
 
 	/// A keyframe after the last caption closes its group, but only the source knows how long the
@@ -720,7 +776,7 @@ mod tests {
 				},
 			);
 		}
-		captions.end(None);
+		let _hold = captions.end(None);
 
 		let snapshot = catalog.snapshot();
 		let name = snapshot.text.renditions.keys().next().unwrap();
@@ -757,9 +813,10 @@ mod tests {
 			second.push(at(0), Some(at(0)), true, au(&[[0x94, 0x20]]));
 			second.flush().unwrap();
 			assert!(!second.owns(0), "dropped {dropped}");
-			match dropped {
-				true => drop(first),
-				false => first.end(None),
+			if dropped {
+				drop(first);
+			} else {
+				let _ = first.end(None);
 			}
 			second.push(at(33), Some(at(33)), false, au(&[[0xc8, 0x49]]));
 			second.flush().unwrap();
@@ -819,7 +876,7 @@ mod tests {
 				written.push(pts);
 			}
 		}
-		captions.end(None);
+		let _hold = captions.end(None);
 		let snapshot = catalog.snapshot();
 		let tracks = read_cea608(&consumer, &snapshot.text).await;
 		let got: Vec<u64> = tracks["CC1"].iter().map(|(at, _)| *at / 1000).collect();
@@ -847,7 +904,7 @@ mod tests {
 		second.push(at(100), None, true, au(&[[0x94, 0x20]]));
 		drop(first);
 		second.push(at(200), None, true, au(&[[0x94, 0x2f]]));
-		second.end(None);
+		let _hold = second.end(None);
 
 		let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
 		let track = consumer
@@ -941,7 +998,7 @@ mod tests {
 			}
 			captions.push(at(80), None, false, next);
 			captions.push(at(40), None, false, au(&[[0xc3, 0xc4]]));
-			captions.end(None);
+			let _hold = captions.end(None);
 			let tracks = relative(read_cea608(&consumer, &catalog.snapshot().text).await);
 			assert_eq!(
 				tracks["CC1"].iter().map(|(at, _)| *at).collect::<Vec<_>>(),
@@ -997,7 +1054,7 @@ mod tests {
 					want.push(pts);
 				}
 			}
-			captions.end(None);
+			let _hold = captions.end(None);
 			want.sort();
 			let tracks = relative(read_cea608(&consumer, &catalog.snapshot().text).await);
 			let got: Vec<u64> = tracks["CC1"].iter().map(|(at, _)| *at / 1000).collect();
@@ -1021,7 +1078,7 @@ mod tests {
 		// Reordered past the starting depth of 2: 0 and 40 ms are written by now.
 		captions.push(at(20), None, true, au(&[[0xc7, 0xc8]]));
 		captions.push(at(160), None, true, au(&[[0xc9, 0xca]]));
-		captions.end(None);
+		let _hold = captions.end(None);
 		let snapshot = catalog.snapshot();
 		let tracks = relative(read_cea608(&consumer, &snapshot.text).await);
 		let got: Vec<u64> = tracks["CC1"].iter().map(|(at, _)| *at / 1000).collect();

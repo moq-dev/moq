@@ -78,18 +78,24 @@ impl<E: crate::catalog::hang::CatalogExt> ContainerImpl<E> {
 		}
 	}
 
-	fn finish(self) -> Result<FinishedImpl<E>> {
+	fn finish(self) -> Result<(Vec<String>, Option<crate::Hold>)> {
 		Ok(match self {
 			#[cfg(feature = "mp4")]
-			ContainerImpl::Fmp4(decoder) => FinishedImpl::Fmp4(Box::new(decoder.finish()?)),
+			ContainerImpl::Fmp4(decoder) => {
+				let f = decoder.finish()?;
+				(f.failed, f.hold)
+			}
 			#[cfg(feature = "mp4")]
-			ContainerImpl::Mp4(decoder) => FinishedImpl::Mp4(Box::new(decoder.finish()?)),
+			ContainerImpl::Mp4(decoder) => (Vec::new(), decoder.finish()?),
 			#[cfg(feature = "mkv")]
-			ContainerImpl::Mkv(decoder) => FinishedImpl::Mkv(Box::new(decoder.finish()?)),
+			ContainerImpl::Mkv(decoder) => (Vec::new(), decoder.finish()?),
 			#[cfg(feature = "ts")]
-			ContainerImpl::Ts(decoder) => FinishedImpl::Ts(Box::new(decoder.finish()?)),
+			ContainerImpl::Ts(decoder) => {
+				let f = decoder.finish()?;
+				(Vec::new(), f.hold)
+			}
 			#[cfg(feature = "flv")]
-			ContainerImpl::Flv(decoder) => FinishedImpl::Flv(Box::new(decoder.finish()?)),
+			ContainerImpl::Flv(decoder) => (Vec::new(), decoder.finish()?),
 		})
 	}
 
@@ -148,10 +154,9 @@ impl<E: crate::catalog::hang::CatalogExt> Demuxer<E> {
 	///
 	/// A failed finish consumes the importer. Truncated or refused MP4 and fMP4
 	/// inputs leave their tracks unfinished.
-	pub fn finish(self) -> Result<Finished<E>> {
-		Ok(Finished {
-			inner: self.inner.finish()?,
-		})
+	pub fn finish(self) -> Result<Finished> {
+		let (failed, hold) = self.inner.finish()?;
+		Ok(Finished { failed, hold })
 	}
 
 	/// Declare that the next fragment starts a new segment, rolling a group on every track.
@@ -164,54 +169,30 @@ impl<E: crate::catalog::hang::CatalogExt> Demuxer<E> {
 	}
 }
 
-/// The finished importers [`Finished`] holds, so their tracks stay published until it drops.
-#[expect(dead_code, reason = "held only to be dropped")]
-enum FinishedImpl<E: crate::catalog::hang::CatalogExt = ()> {
-	// Boxed like the importers they finished.
-	#[cfg(feature = "mp4")]
-	Fmp4(Box<crate::container::fmp4::Finished<E>>),
-	#[cfg(feature = "mp4")]
-	Mp4(Box<crate::container::mp4::Finished<E>>),
-	#[cfg(feature = "mkv")]
-	Mkv(Box<crate::container::mkv::Finished<E>>),
-	#[cfg(feature = "ts")]
-	Ts(Box<crate::container::ts::Finished<E>>),
-	#[cfg(feature = "flv")]
-	Flv(Box<crate::container::flv::Finished<E>>),
-}
-
 /// A container importer that [finished](Demuxer::finish): every track has ended, and they can
 /// still be read, but it takes no more input.
 ///
-/// Dropping it retires the tracks and their catalog renditions, as dropping the [`Demuxer`]
-/// does.
+/// Dropping it releases only the tracks in [`hold`](Self::hold). The catalog owns the rest, which stay
+/// published, or leave its history, whether or not this is held.
 ///
 /// ```compile_fail,E0599
 /// # fn cannot_decode(mut container: moq_mux::import::container::Finished) {
 /// container.decode(b"").unwrap();
 /// # }
 /// ```
-#[must_use = "dropping it retires the tracks and their catalog renditions"]
-pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
-	inner: FinishedImpl<E>,
+#[must_use = "dropping it releases the tracks in `hold`, which the catalog does not retain"]
+pub struct Finished {
+	/// Tracks that failed on their own while the rest finished.
+	pub failed: Vec<String>,
+	/// Unretained track ownership, when a container had tracks without a usable end.
+	pub hold: Option<crate::Hold>,
 }
 
-impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
+impl Finished {
 	/// The tracks that failed on their own instead of ending cleanly, by name; see
 	/// [`fmp4::Finished::failed`](crate::container::fmp4::Finished::failed).
 	pub fn failed(&self) -> &[String] {
-		match &self.inner {
-			#[cfg(feature = "mp4")]
-			FinishedImpl::Fmp4(finished) => finished.failed(),
-			#[cfg(feature = "mp4")]
-			FinishedImpl::Mp4(_) => &[],
-			#[cfg(feature = "mkv")]
-			FinishedImpl::Mkv(_) => &[],
-			#[cfg(feature = "ts")]
-			FinishedImpl::Ts(_) => &[],
-			#[cfg(feature = "flv")]
-			FinishedImpl::Flv(_) => &[],
-		}
+		&self.failed
 	}
 }
 

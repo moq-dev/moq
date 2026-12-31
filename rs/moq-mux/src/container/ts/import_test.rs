@@ -112,6 +112,30 @@ async fn opus_catalog_carries_the_anchored_clock() {
 	assert!(published.iter().all(|clock| *clock == Some(anchored)), "{published:?}");
 }
 
+/// An import whose every track the catalog retains, with no SI table, leaves nothing to hold: an
+/// owner stores each hold until its broadcast closes, so an empty one would leak.
+#[tokio::test(start_paused = true)]
+async fn a_retained_import_returns_no_hold() {
+	let data = include_bytes!("test_data/bbb.ts");
+	for partial in [false, true] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
+		import.decode_at(data, None).unwrap();
+		let finished = match partial {
+			false => import.finish().unwrap(),
+			true => import.finish_partial().unwrap(),
+		};
+		assert!(finished.hold.is_none(), "partial={partial}");
+		let snapshot = catalog.snapshot();
+		assert_eq!(
+			(snapshot.video.renditions.len(), snapshot.audio.renditions.len()),
+			(1, 1),
+			"the catalog keeps the finished tracks"
+		);
+	}
+}
+
 #[tokio::test(start_paused = true)]
 async fn import_export_import_roundtrip() {
 	let data = include_bytes!("test_data/bbb.ts");

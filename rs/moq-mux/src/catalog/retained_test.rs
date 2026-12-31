@@ -107,6 +107,29 @@ fn a_track_that_did_not_finish_leaves() {
 	assert!(listed(&catalog).is_empty());
 }
 
+/// Finishing a rendition that never published a config releases its reservation and track name
+/// without returning a hold that could keep an unpublished gate armed.
+#[test]
+fn an_unpublished_finish_returns_no_hold() {
+	let _clock = crate::clock::mock();
+	let (broadcast, catalog) = producer(None);
+	let track = broadcast
+		.create_track(
+			"unpublished",
+			moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+		)
+		.unwrap();
+	let reserved = catalog.reserve();
+	let producer = reserved
+		.video(track, super::hang::Wire::legacy(Kind::Video), None)
+		.unwrap();
+	drop(reserved);
+	let finished = producer.finish().unwrap();
+	assert!(finished.hold.is_none());
+	drop(finished);
+	assert!(!catalog.snapshot().video.renditions.contains_key("unpublished"));
+}
+
 #[test]
 fn a_declared_end_stands() {
 	let _clock = crate::clock::mock();
@@ -287,4 +310,36 @@ fn msf_lists_a_finished_track_until_a_live_one_replaces_it() {
 	assert_eq!(msf(&catalog), ["old"]);
 	let _live = video(&broadcast, &catalog, "live");
 	assert_eq!(msf(&catalog), ["live"]);
+}
+
+/// One demuxer can finish both a timed track and a track without an end. Even if the
+/// timed one is already evicted by catalog history, only the unknown end needs parking.
+#[tokio::test(start_paused = true)]
+async fn a_mixed_container_hands_off_only_unknown_ends() {
+	let (broadcast, catalog) = producer(Some(MAX_AGE));
+	let reserved = catalog.reserve();
+	let finish = |name: &str, duration| {
+		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+		let track = broadcast.create_track(name, info).unwrap();
+		let wire = super::hang::Wire::legacy(Kind::Video);
+		let mut track = reserved.video(track, wire, vp8()).unwrap();
+		write(&mut track, 0, duration);
+		track.finish().unwrap()
+	};
+	let known = finish("known", Some(10));
+	let mut unknown = finish("unknown", None);
+	drop(reserved);
+	let mut timed = known.demand();
+	let mut untimed = unknown.demand();
+	finished(&broadcast, &catalog, "later", 31_000);
+	assert_eq!(listed(&catalog), ["later", "unknown"]);
+	let kept = unknown.hold.take();
+	drop(known);
+	drop(unknown);
+	assert!(kept.is_some());
+	assert!(timed.wanted_changed().await.is_err());
+	assert!(untimed.wanted_changed().await.is_ok());
+	drop(kept);
+	assert!(untimed.wanted_changed().await.is_err());
+	assert_eq!(listed(&catalog), ["later"]);
 }

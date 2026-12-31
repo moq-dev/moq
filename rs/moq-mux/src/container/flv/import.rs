@@ -100,6 +100,7 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	video: BTreeMap<u8, VideoStream>,
 	/// Demuxed audio tracks keyed by RTMP track id.
 	audio: BTreeMap<u8, AudioStream>,
+	finished_hold: Option<crate::Hold>,
 
 	/// Whether input is still accepted: [`finish`](Self::finish) ends it.
 	input: crate::container::Input,
@@ -191,21 +192,28 @@ impl VideoStream {
 
 	/// End the track as the input ends, after all that `source` presented, publishing a record no
 	/// keyframe followed as it stands.
-	fn finish(&mut self, source: &crate::catalog::Reach) -> crate::Result<()> {
+	fn finish(&mut self, source: &crate::catalog::Reach) -> crate::Result<Option<crate::Hold>> {
 		match self {
 			Self::H264 { import, captions, .. } => {
 				import.until(source);
-				captions.captions.end(import.reach().span().end);
-				import.finish_in_place()
+				let kept = captions.captions.end(import.reach().span().end);
+				import.finish_in_place()?;
+				let mut hold = crate::Hold::new(kept);
+				crate::Hold::merge(&mut hold, import.take_hold());
+				Ok(hold)
 			}
 			Self::H265 { import, captions, .. } => {
 				import.until(source);
-				captions.captions.end(import.reach().span().end);
-				import.finish_in_place()
+				let kept = captions.captions.end(import.reach().span().end);
+				import.finish_in_place()?;
+				let mut hold = crate::Hold::new(kept);
+				crate::Hold::merge(&mut hold, import.take_hold());
+				Ok(hold)
 			}
 			Self::Plain(plain) => {
 				plain.track.until(source);
-				plain.track.end()
+				plain.track.end()?;
+				Ok(plain.track.take_hold())
 			}
 		}
 	}
@@ -258,6 +266,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			metadata: Default::default(),
 			video: BTreeMap::new(),
 			audio: BTreeMap::new(),
+			finished_hold: None,
 			input: crate::container::Input::Open,
 		}
 	}
@@ -992,13 +1001,19 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			.unique_track(".flv-a", self.catalog.track_info(hang::catalog::PRIORITY.audio)))
 	}
 
-	/// Finish every track, flushing the current group, and return the [`Finished`] import.
+	/// Finish every track, flushing the current group.
+	///
+	/// Returns a [`Hold`](crate::Hold) for the tracks the catalog does not retain, such as those with
+	/// no known end: dropping it releases them. `None` means the catalog's history keeps every
+	/// published track until its cutoff.
 	///
 	/// Every track ends even when one fails to, and a failed finish drops them all unfinished, so
 	/// it can't be retried.
-	pub fn finish(mut self) -> crate::Result<Finished<E>> {
+	pub fn finish(mut self) -> crate::Result<Option<crate::Hold>> {
 		self.finish_in_place()?;
-		Ok(Finished { _import: self })
+		let hold = self.finished_hold.take();
+		drop(self);
+		Ok(hold)
 	}
 
 	fn finish_in_place(&mut self) -> crate::Result<()> {
@@ -1025,11 +1040,15 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			source.merge(&stream.reach());
 		}
 		for stream in self.video.values_mut() {
-			result = result.and(stream.finish(&source));
+			match stream.finish(&source) {
+				Ok(part) => crate::Hold::merge(&mut self.finished_hold, part),
+				Err(err) => result = result.and(Err(err)),
+			}
 		}
 		for stream in self.audio.values_mut() {
 			stream.track.until(&source);
 			result = result.and(stream.track.end());
+			crate::Hold::merge(&mut self.finished_hold, stream.track.take_hold());
 		}
 		match &result {
 			// A refusal keeps refusing input with its own cause.
@@ -1039,22 +1058,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		result
 	}
-}
-
-/// An FLV import that [finished](Import::finish): every track has ended, and they can still be
-/// read, but it takes no more input.
-///
-/// Dropping it retires the tracks and their catalog renditions, as dropping the [`Import`] does.
-///
-/// ```compile_fail,E0599
-/// # fn cannot_decode(mut import: moq_mux::container::flv::Finished) {
-/// import.decode(b"").unwrap();
-/// # }
-/// ```
-#[must_use = "dropping it retires the tracks and their catalog renditions"]
-pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
-	/// Held so the tracks stay published until this drops.
-	_import: Import<E>,
 }
 
 /// The multitrack framing common to every track in one tag: the layout and the

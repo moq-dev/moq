@@ -4,6 +4,18 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Finished media follows catalog history
+
+A finished media track with a known end now stays available to late subscribers only while the catalog retains it.
+The catalog keeps at most 64 finished tracks and checks their max age as media advances or tracks change.
+Eviction ends demand, removes the catalog entry and frees the name. Existing readers can drain their data.
+A lookup by name can still read cached groups or reach a live track request handler.
+Use a new name for new content even after eviction.
+
+Finished raw tracks, JSON windows and media without a known end still stay until broadcast close.
+JSON snapshots and streams finished without an end still leave at finish.
+This supersedes the [earlier lifetime guarantee for finished media](#finished-tracks-stay-until-the-broadcast-ends-6157).
+
 ### `openh264` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
 
 `moq_decode_video` with `MOQ_VIDEO_DECODER_BACKEND_NAMED` and `decoder = "openh264"` now

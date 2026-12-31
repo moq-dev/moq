@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod retention;
+#[cfg(test)]
 mod test;
 
 use moq_net::frame::Frame;
@@ -140,10 +142,7 @@ enum Family {
 /// The track-publishing handles of one broadcast.
 ///
 /// Closing the broadcast frees every child still open, releasing its tracks as dropping them
-/// does. A finished track stops being served once its last
-/// producer drops, and a `*_finish` call frees its handle, so the broadcast keeps the finished
-/// producer here instead: a subscriber arriving after the end still finds the track until
-/// [`State::publish_close`].
+/// does. Only finished tracks outside catalog history need a producer here for late subscribers.
 #[derive(Clone)]
 pub struct Children {
 	family: Arc<std::sync::Mutex<Family>>,
@@ -190,9 +189,27 @@ impl Children {
 		Err(Error::BroadcastNotFound)
 	}
 
+	/// A finish consumes the handle even on failure. Only tracks outside catalog history
+	/// need the broadcast to hold a producer for late subscribers.
+	pub(crate) fn finish<T: Send + 'static, E: Into<Error>>(
+		&self,
+		child: Child,
+		result: Result<Option<T>, E>,
+	) -> Result<(), Error> {
+		match result {
+			Ok(Some(producer)) => self.keep(child, producer),
+			Ok(None) => self.forget(child),
+			Err(err) => {
+				self.forget(child);
+				return Err(err.into());
+			}
+		}
+		Ok(())
+	}
+
 	/// Keep `child`'s finished producer until the broadcast ends, or drop it now if it already
 	/// has.
-	pub(crate) fn keep(&self, child: Child, producer: impl Send + 'static) {
+	fn keep(&self, child: Child, producer: impl Send + 'static) {
 		let producer: Box<dyn Send> = Box::new(producer);
 		let mut family = self.lock();
 		if let Family::Open { open, kept } = &mut *family {
@@ -477,7 +494,7 @@ impl Publish {
 	}
 
 	/// End the broadcast's content by finishing its catalog, with its entries still listed, so
-	/// a late subscriber finds the finished tracks until [`State::publish_close`].
+	/// a late subscriber finds the remaining tracks until [`State::publish_close`].
 	pub fn catalog_finish(&mut self, broadcast: Id) -> Result<(), Error> {
 		let broadcast = self.broadcast_mut(broadcast)?;
 		let result = broadcast.catalog.finish();
@@ -650,18 +667,8 @@ impl Publish {
 
 	pub fn media_finish(&mut self, media: Id) -> Result<(), Error> {
 		let Kept { inner, children } = self.media.remove(media).ok_or(Error::MediaNotFound)?;
-		match inner.track.finish() {
-			// The broadcast keeps the finished track, so its finish still holds it.
-			Ok(finished) => {
-				children.keep(Child::Media(media), finished);
-				Ok(())
-			}
-			// A failed finish already dropped the track unfinished.
-			Err(err) => {
-				children.forget(Child::Media(media));
-				Err(err.into())
-			}
-		}
+		let result = inner.track.finish();
+		children.finish(Child::Media(media), result)
 	}
 
 	/// Release a media track without finishing it; see [`Self::track_free`].
@@ -698,25 +705,16 @@ impl Publish {
 			driver,
 			children,
 		} = self.containers.remove(id).ok_or(Error::MediaNotFound)?;
-		match inner.finish() {
-			Ok(finished) => {
-				driver.check()?;
-				// A track that failed on its own (only a text cue the input never ended) fails the
-				// finish too, while the rest stay finished.
-				let failed = !finished.failed().is_empty();
-				children.keep(Child::Container(id), finished);
-				match failed {
-					true => Err(moq_mux::Error::from(moq_mux::container::fmp4::Error::UnendedTextSample).into()),
-					false => Ok(()),
-				}
-			}
-			// A failed finish consumes the importer and can leave tracks unfinished.
-			Err(err) => {
-				children.forget(Child::Container(id));
-				driver.check()?;
-				Err(err.into())
-			}
+		let result = inner.finish();
+		let failed = result.as_ref().is_ok_and(|tracks| !tracks.failed().is_empty());
+		let result = children.finish(Child::Container(id), result.map(|tracks| tracks.hold));
+		driver.check()?;
+		result?;
+		// An unended text cue fails only its track. The rest stay finished.
+		if failed {
+			return Err(moq_mux::Error::from(moq_mux::container::fmp4::Error::UnendedTextSample).into());
 		}
+		Ok(())
 	}
 
 	/// Insert or replace a caller-authored video rendition in the broadcast's catalog.
@@ -1601,16 +1599,7 @@ impl Publish {
 		let id = window;
 		let window = self.json_window.remove(id).ok_or(Error::TrackNotFound)?;
 		let Data { producer, children, .. } = window.data;
-		match producer.finish() {
-			Ok(finished) => {
-				children.keep(Child::JsonWindow(id), finished);
-				Ok(())
-			}
-			Err(err) => {
-				children.forget(Child::JsonWindow(id));
-				Err(err.into())
-			}
-		}
+		children.finish(Child::JsonWindow(id), producer.finish().map(Some))
 	}
 
 	/// Write a frame into a raw group, at the group's unscaled key on a scale-less track.

@@ -218,6 +218,10 @@ impl Track {
 		Ok(false)
 	}
 
+	pub fn take_hold(&mut self) -> Option<crate::Hold> {
+		self.producer.take_hold()
+	}
+
 	fn publish(&mut self, sample: &Sample, duration: Timestamp, data: &[u8]) -> crate::Result<()> {
 		if self.published_end.is_some_and(|end| sample.dts < end) {
 			return Err(Error::InvalidSubtitle("subtitle sample overlaps the previous one").into());

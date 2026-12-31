@@ -338,8 +338,10 @@ impl Producer {
 
 	/// End the track at its last published image, discarding any unfinished encode.
 	pub fn finish(self) -> Result<Finished, Error> {
+		let demand = self.track.demand();
 		Ok(Finished {
-			track: self.track.finish()?,
+			hold: self.track.finish()?.hold,
+			demand,
 		})
 	}
 }
@@ -378,13 +380,15 @@ impl Worker {
 /// Keeps a finished thumbnail track and its catalog entry published until dropped.
 #[must_use]
 pub struct Finished {
-	track: container::Finished<raw::Wire, ThumbnailConfig>,
+	/// Ownership of the unretained thumbnail track, if the catalog did not retain it.
+	pub hold: Option<moq_mux::Hold>,
+	demand: moq_net::track::Demand,
 }
 
 impl Finished {
 	/// Observe subscriber demand for the finished rendition.
 	pub fn demand(&self) -> moq_net::track::Demand {
-		self.track.demand()
+		self.demand.clone()
 	}
 }
 

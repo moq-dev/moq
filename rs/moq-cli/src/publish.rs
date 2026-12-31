@@ -390,14 +390,14 @@ impl PublishDecoder {
 			Self::H264 { mut split, mut import } => {
 				let tail = split.flush(None)?;
 				import.decode(tail)?;
-				FinishedDecoder::H264(Box::new(import.finish()?))
+				FinishedDecoder::H264(import.finish()?)
 			}
 			Self::Fmp4(d) => FinishedDecoder::Fmp4(Box::new(d.finish()?)),
-			Self::Mp4(d) => FinishedDecoder::Mp4(Box::new(d.finish()?)),
+			Self::Mp4(d) => FinishedDecoder::Mp4(d.finish()?),
 			Self::Ts(d) => FinishedDecoder::Ts(Box::new(d.finish()?)),
 			Self::TsPrograms(d) => FinishedDecoder::TsPrograms(Box::new(d.finish()?)),
 			Self::TsPassthrough(d) => FinishedDecoder::TsPassthrough(Box::new(d.finish()?)),
-			Self::Flv(d) => FinishedDecoder::Flv(Box::new(d.finish()?)),
+			Self::Flv(d) => FinishedDecoder::Flv(d.finish()?),
 		})
 	}
 
@@ -405,13 +405,13 @@ impl PublishDecoder {
 	fn finish_partial(self) -> anyhow::Result<FinishedDecoder> {
 		Ok(match self {
 			// Drop the Annex-B splitter instead of flushing an incomplete trailing access unit.
-			Self::H264 { import, .. } => FinishedDecoder::H264(Box::new(import.finish()?)),
+			Self::H264 { import, .. } => FinishedDecoder::H264(import.finish()?),
 			Self::Fmp4(d) => FinishedDecoder::Fmp4(Box::new(d.finish_partial()?)),
-			Self::Mp4(d) => FinishedDecoder::Mp4(Box::new(d.finish_partial()?)),
+			Self::Mp4(d) => FinishedDecoder::Mp4(d.finish_partial()?),
 			Self::Ts(d) => FinishedDecoder::Ts(Box::new(d.finish_partial()?)),
 			Self::TsPrograms(d) => FinishedDecoder::TsPrograms(Box::new(d.finish_partial()?)),
 			Self::TsPassthrough(d) => FinishedDecoder::TsPassthrough(Box::new(d.finish_partial()?)),
-			Self::Flv(d) => FinishedDecoder::Flv(Box::new(d.finish()?)),
+			Self::Flv(d) => FinishedDecoder::Flv(d.finish()?),
 		})
 	}
 }
@@ -419,13 +419,13 @@ impl PublishDecoder {
 /// A [`PublishDecoder`] whose tracks finished, holding them so they stay servable.
 #[expect(dead_code, reason = "some variants are only held so their tracks stay servable")]
 enum FinishedDecoder {
-	H264(Box<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>),
+	H264(Option<moq_mux::Hold>),
 	Fmp4(Box<fmp4::Finished>),
-	Mp4(Box<mp4::Finished>),
+	Mp4(Option<moq_mux::Hold>),
 	Ts(Box<ts::RepublishFinished>),
 	TsPrograms(Box<ts::ProgramsFinished>),
 	TsPassthrough(Box<ts::PassthroughFinished>),
-	Flv(Box<flv::Finished>),
+	Flv(Option<moq_mux::Hold>),
 }
 
 impl FinishedDecoder {

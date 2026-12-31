@@ -235,7 +235,8 @@ impl<T: Serialize> Snapshot<T> {
 	/// cannot be expressed.
 	pub fn finish(self, end: impl Into<Option<moq_net::Timestamp>>) -> crate::Result<()> {
 		let track = self.inner.finish()?.into_track();
-		self.listing.finish(self.start, end.into(), &track)
+		drop(self.listing.finish(self.start, end.into(), &track)?);
+		Ok(())
 	}
 }
 
@@ -335,7 +336,10 @@ impl<T: Serialize> Stream<T> {
 	pub fn finish(self, end: impl Into<Option<moq_net::Timestamp>>) -> crate::Result<()> {
 		let track = self.inner.finish()?.into_track();
 		match self.listing {
-			Some(listing) => listing.finish(self.start, end.into(), &track),
+			Some(listing) => {
+				drop(listing.finish(self.start, end.into(), &track)?);
+				Ok(())
+			}
 			None => Ok(()),
 		}
 	}

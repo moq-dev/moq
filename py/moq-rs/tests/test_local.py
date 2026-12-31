@@ -234,6 +234,29 @@ def test_publish_media_lifecycle():
     broadcast.close()
 
 
+async def test_finished_media_leaves_with_catalog_history():
+    broadcast = moq.BroadcastProducer()
+    init = moq.media.AudioInit(format=moq.media.AudioFormat.opus(), data=opus_head())
+
+    def audio(name: str) -> moq.media.TrackProducer:
+        return moq.media.TrackProducer.audio(broadcast, init, target=moq.media.Named(name))
+
+    first = audio("first")
+    demand = first.demand()
+    first.write_frame(b"\x08\x00\x00", moq.Timestamp(0, 1000))
+    first.finish()
+    with pytest.raises(moq.Error.Duplicate):
+        audio("first")
+
+    later = audio("later")
+    later.write_frame(b"\x08\x00\x00", moq.Timestamp(31_000, 1000))
+    later.finish()
+    with pytest.raises(moq.Error.Closed):
+        await demand.wanted_changed()
+    audio("first").close()
+    broadcast.close()
+
+
 def test_publish_media_cut():
     """Audio closes its own groups at 100 ms; `cut` still closes one early."""
     broadcast = moq.BroadcastProducer()

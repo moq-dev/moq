@@ -2,6 +2,18 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### `encode::Producer::finish` returns `Hold`
+
+`encode::Producer::finish(self)` now returns `Result<Option<moq_mux::Hold>, Error>` instead of a
+`Finished` wrapper. Keep every returned `Hold` for as long as its track should stay available:
+dropping it releases the track. `None` means catalog history owns the track until eviction, so keep
+the catalog producer alive for that history. A track with a known end usually returns `None`, but
+one whose catalog closed or whose rendition was removed returns a `Hold` too. Read `track_name()` for the stable
+catalog key and `demand().name()` for the current physical track before calling `finish` if the
+caller needs them.
+
 ## 0.1 -> 0.22
 
 ### Capture is one producer with independent consumers ([#8269](https://github.com/moq-dev/moq/pull/8269), [#10597](https://github.com/moq-dev/moq/pull/10597), [#10687](https://github.com/moq-dev/moq/pull/10687))

@@ -332,20 +332,25 @@ impl Media {
 	}
 
 	/// End the track, after all that the `file` presented.
-	fn end(&mut self, file: &crate::catalog::Reach) -> Result<()> {
+	fn end(&mut self, file: &crate::catalog::Reach) -> Result<Option<crate::Hold>> {
+		let mut hold = None;
 		match self {
 			Self::Video(track, captions) => {
 				track.until(file);
 				if let Some(source) = captions {
-					source.captions.end(track.reach().span().end);
+					let kept = source.captions.end(track.reach().span().end);
+					hold = crate::Hold::new(kept);
 				}
-				track.end()
+				track.end()?;
+				crate::Hold::merge(&mut hold, track.take_hold());
 			}
 			Self::Audio(track) => {
 				track.until(file);
-				track.end()
+				track.end()?;
+				hold = track.take_hold();
 			}
 		}
+		Ok(hold)
 	}
 }
 
@@ -743,12 +748,16 @@ impl<E: CatalogExt> Import<E> {
 		Ok(())
 	}
 
-	/// Finish every track and return the [`Finished`] import.
+	/// Finish every track.
+	///
+	/// Returns a [`Hold`](crate::Hold) for the tracks the catalog does not retain, such as those with
+	/// no known end: dropping it releases them. `None` means the catalog's history keeps every
+	/// published track until its cutoff.
 	///
 	/// Input that ends before the `moov`, inside it or a `moof`, or before a sample they list is
 	/// refused. On truncation or a refused [`decode`](Self::decode), this returns the error
 	/// and drops the tracks unfinished so readers can distinguish an incomplete file.
-	pub fn finish(self) -> Result<Finished<E>> {
+	pub fn finish(self) -> Result<Option<crate::Hold>> {
 		self.input.check()?;
 		self.complete()?;
 		self.finish_tracks()
@@ -758,35 +767,26 @@ impl<E: CatalogExt> Import<E> {
 	///
 	/// This skips full-file validation, so unread indexed samples and an incomplete box are
 	/// accepted. Every track already declared by the `moov` ends cleanly, and no group is aborted.
-	pub fn finish_partial(self) -> Result<Finished<E>> {
+	/// Returns what [`finish`](Self::finish) does.
+	pub fn finish_partial(self) -> Result<Option<crate::Hold>> {
 		self.input.check()?;
 		self.finish_tracks()
 	}
 
-	fn finish_tracks(mut self) -> Result<Finished<E>> {
+	fn finish_tracks(mut self) -> Result<Option<crate::Hold>> {
 		self.initial_reservation = None;
 		let batch = self.catalog.batch();
 		let mut file = crate::catalog::Reach::default();
 		for track in self.file.tracks.iter().flatten() {
 			file.merge(&track.media.reach());
 		}
+		let mut hold = None;
 		for track in self.file.tracks.iter_mut().flatten() {
-			track.media.end(&file)?;
+			crate::Hold::merge(&mut hold, track.media.end(&file)?);
 		}
 		drop(batch);
-		let tracks = self
-			.file
-			.tracks
-			.take()
-			.into_iter()
-			.flatten()
-			.map(|track| track.media)
-			.collect();
-		Ok(Finished {
-			_broadcast: self.broadcast.clone(),
-			_catalog: self.catalog.clone(),
-			_tracks: tracks,
-		})
+		self.file.tracks.take();
+		Ok(hold)
 	}
 
 	/// Check that the input held the whole file: its `moov`, and every sample listed.
@@ -1027,26 +1027,6 @@ fn next(tracks: &[Output]) -> Option<(usize, Sample)> {
 			Some((index, *sample))
 		})
 		.min_by_key(|(_, sample)| sample.offset)
-}
-
-/// An MP4 import that [finished](Import::finish): every track has ended, and they can still be
-/// read, but it takes no more input.
-///
-/// It holds the ended tracks and the broadcast and catalog handles that keep them reachable,
-/// none of the parser's state. Dropping it retires the tracks and their catalog renditions, as
-/// dropping the [`Import`] does.
-///
-/// ```compile_fail,E0599
-/// # fn cannot_decode(mut import: moq_mux::container::mp4::Finished) {
-/// import.decode(b"").unwrap();
-/// # }
-/// ```
-#[must_use = "dropping it retires the tracks and their catalog renditions"]
-pub struct Finished<E: CatalogExt = ()> {
-	/// Held so the finished tracks stay reachable.
-	_broadcast: moq_net::broadcast::Producer,
-	_catalog: crate::catalog::Producer<E>,
-	_tracks: Vec<Media>,
 }
 
 impl<E: CatalogExt> Drop for Import<E> {

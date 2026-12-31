@@ -333,11 +333,13 @@ impl Files {
 			let mut finished = Finished::default();
 			if let Some(ladder) = ladder {
 				for producer in ladder.producers {
-					finished.video.push(producer.finish().await?);
+					if let Some(hold) = producer.finish().await? {
+						finished.video.push(hold);
+					}
 				}
 			}
 			if let Some(audio) = speaker {
-				finished.audio = Some(audio.producer.finish()?);
+				finished.audio = audio.producer.finish()?;
 			}
 			#[cfg(test)]
 			crate::integration::progress(|state| state.flushed = true);
@@ -376,8 +378,8 @@ async fn wanted(mut demands: Vec<moq_net::track::Demand>) {
 /// The finished tracks, kept published until dropped.
 #[derive(Default)]
 pub(crate) struct Finished {
-	video: Vec<moq_video::encode::Finished>,
-	audio: Option<moq_audio::encode::Finished>,
+	video: Vec<moq_mux::Hold>,
+	audio: Option<moq_mux::Hold>,
 }
 
 /// Read one item from a source on a blocking thread, handing the source back with it.

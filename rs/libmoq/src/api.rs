@@ -3119,9 +3119,8 @@ pub unsafe extern "C" fn moq_publish_catalog_now(broadcast: u32, dst: *mut moq_t
 
 /// Finish a broadcast's catalog, which ends its content.
 ///
-/// Finish every track first. The broadcast stays announced and keeps serving its finished
-/// tracks, so a subscriber that arrives late can still read them, until [moq_publish_close]
-/// takes it offline. How long to keep it up is yours to decide.
+/// Finish every track first. The broadcast stays announced and serves the tracks still in
+/// its final catalog until [moq_publish_close].
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -3282,9 +3281,8 @@ pub extern "C" fn moq_publish_media_cut(media: u32) -> i32 {
 
 /// Finish a media track, flushing any buffered frames. No more frames can be written.
 ///
-/// The broadcast keeps the finished track until it closes, so a late subscriber can still drain it.
-/// Its catalog rendition stays listed too, with the span it covers when its end is known, until
-/// live media passes that end by the broadcast's max age. A failed finish drops the track
+/// With a known end the track and its demand last until catalog history eviction (max age or
+/// 64 tracks). Otherwise the broadcast keeps it until close. A failed finish drops the track
 /// unfinished instead.
 ///
 /// Returns a zero on success, or a negative code on failure.
@@ -3437,9 +3435,8 @@ pub extern "C" fn moq_publish_container_cut(container: u32) -> i32 {
 
 /// Finish every track the container publishes and release the handle.
 ///
-/// The broadcast keeps the finished tracks until it closes, so a late subscriber can still drain
-/// them. Their catalog renditions stay listed too, each with the span it covers when its end is
-/// known, until live media passes that end by the broadcast's max age. A failed finish drops the
+/// Each track with a known end and its demand last until catalog history eviction (max age or
+/// 64 tracks). The broadcast keeps the others until close. A failed finish drops the
 /// tracks unfinished instead.
 /// A text track whose last cue the input never ended fails on its own, returning a mux error
 /// while the other tracks stay finished.

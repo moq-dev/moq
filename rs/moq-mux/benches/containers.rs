@@ -240,7 +240,7 @@ struct Annexb {
 struct Imported {
 	_broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer,
-	_track: moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
+	_track: Option<moq_mux::Hold>,
 }
 
 impl Annexb {
@@ -968,7 +968,7 @@ fn import_mkv(
 	(catalog, mut import): MkvImporter,
 	data: &[u8],
 	chunk: usize,
-) -> (moq_mux::catalog::Producer, moq_mux::container::mkv::Finished) {
+) -> (moq_mux::catalog::Producer, Option<moq_mux::Hold>) {
 	for bytes in data.chunks(chunk) {
 		import.decode(bytes).unwrap();
 	}
@@ -991,7 +991,7 @@ fn opus(chunk: Chunk) -> MkvChunks {
 	before = refill,
 	bytes = |_| OPUS.len(),
 )]
-fn mkv_chunks(fresh: &mut MkvChunks) -> (moq_mux::catalog::Producer, moq_mux::container::mkv::Finished) {
+fn mkv_chunks(fresh: &mut MkvChunks) -> (moq_mux::catalog::Producer, Option<moq_mux::Hold>) {
 	let (chunk, import) = fresh.take();
 	import_mkv(import, OPUS, *chunk)
 }
@@ -1071,7 +1071,7 @@ fn mkv_payload(case: Payloads) -> MkvPayloads {
 
 /// MKV block payloads across payload and transport chunk sizes.
 #[bench(args = payloads(), setup = mkv_payload, before = refill, bytes = |case| payload_file(case).len())]
-fn mkv_payloads(fresh: &mut MkvPayloads) -> (moq_mux::catalog::Producer, moq_mux::container::mkv::Finished) {
+fn mkv_payloads(fresh: &mut MkvPayloads) -> (moq_mux::catalog::Producer, Option<moq_mux::Hold>) {
 	let ((data, chunk), import) = fresh.take();
 	import_mkv(import, data, *chunk)
 }

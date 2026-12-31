@@ -30,6 +30,6 @@ impl codec::Bridge for Bridge {
 	}
 
 	fn finish(self: Box<Self>) -> Result<codec::Finished> {
-		self.import.finish()
+		Ok(Box::new(self.import.finish()?))
 	}
 }

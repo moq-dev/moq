@@ -99,9 +99,9 @@ impl Names {
 pub(super) struct Closed {
 	_track: Option<Sink>,
 	/// A finished audio or video track, which no longer has a [`Sink`].
-	_media: Option<import::track::Finished>,
+	_media: Option<moq_mux::Hold>,
 	/// A finished text track, which no longer has a [`Sink`].
-	_text: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::TextConfig>>,
+	_text: Option<moq_mux::Hold>,
 	/// The catalog `_track` published in, kept open until the owner drops.
 	_catalog: Option<moq_mux::catalog::Producer>,
 }
@@ -1010,11 +1010,11 @@ impl Pad {
 		let mut media = None;
 		let (result, track) = match track {
 			Sink::Media(sink) => {
-				let result = sink.track.finish().map(|finished| media = Some(finished));
+				let result = sink.track.finish().map(|finished| media = finished);
 				(result.map_err(anyhow::Error::from), None)
 			}
 			Sink::Text(sink) => {
-				let result = sink.producer.finish().map(|finished| text = Some(finished));
+				let result = sink.producer.finish().map(|finished| text = finished.hold);
 				(result.map_err(anyhow::Error::from), None)
 			}
 			// `closed` retains its own clone, whose appends the end refuses.

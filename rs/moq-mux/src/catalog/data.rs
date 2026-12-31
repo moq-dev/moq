@@ -45,7 +45,11 @@ pub(crate) struct Listing {
 /// The parts of a [`Rendition`] a [`Listing`] uses, without its config type.
 trait Owned: Send + Sync {
 	fn name(&self) -> &str;
-	fn finish(&mut self, span: Span, track: &moq_net::track::Producer) -> crate::Result<()>;
+	fn finish(
+		self: Box<Self>,
+		span: Span,
+		track: &moq_net::track::Producer,
+	) -> crate::Result<Option<crate::catalog::Kept>>;
 	fn expire(&self, edge: moq_net::Timestamp);
 }
 
@@ -54,8 +58,18 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Owned for Rendition<E, C> {
 		Rendition::name(self)
 	}
 
-	fn finish(&mut self, span: Span, track: &moq_net::track::Producer) -> crate::Result<()> {
-		Rendition::finish(self, span, track)
+	fn finish(
+		self: Box<Self>,
+		span: Span,
+		track: &moq_net::track::Producer,
+	) -> crate::Result<Option<crate::catalog::Kept>> {
+		let rendition = *self;
+		Ok(
+			Rendition::finish(rendition, span, track)?.map(|rendition| crate::catalog::Kept {
+				_rendition: Some(Box::new(rendition)),
+				_track: track.clone(),
+			}),
+		)
 	}
 
 	fn expire(&self, edge: moq_net::Timestamp) {
@@ -88,11 +102,11 @@ impl Listing {
 	/// Hand the finished `track`'s entry to the catalog with the span its application declared, or
 	/// retire it when `end` is unknown.
 	pub(crate) fn finish(
-		mut self,
+		self,
 		start: Option<moq_net::Timestamp>,
 		end: Option<moq_net::Timestamp>,
 		track: &moq_net::track::Producer,
-	) -> crate::Result<()> {
+	) -> crate::Result<Option<crate::catalog::Kept>> {
 		self.rendition.finish(Span { start, end }, track)
 	}
 }

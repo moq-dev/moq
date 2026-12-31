@@ -76,6 +76,7 @@ pub mod estimate;
 pub mod follow;
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
+mod hold;
 pub mod import;
 mod ingest;
 mod jitter;
@@ -95,6 +96,7 @@ mod test_support;
 
 pub use clock::Clock;
 pub use error::*;
+pub use hold::Hold;
 pub use ingest::{Ingest, Stop};
 pub use linger::Linger;
 pub use pace::Pacer;

@@ -214,9 +214,8 @@ class CatalogProducer:
     def finish(self) -> None:
         """Finish the catalog, which ends the broadcast's content.
 
-        Finish every track first. The broadcast stays announced and keeps serving its
-        finished tracks to late subscribers until its ``close`` takes it offline; how long
-        to keep it up is yours to decide.
+        Finish every track first. The broadcast stays announced and serves the tracks
+        that remain in its final catalog until you close it.
         """
         self._inner.finish()
 
@@ -272,7 +271,11 @@ class TrackProducer:
         self._inner.cut()
 
     def finish(self) -> None:
-        """Finish publishing and flush a clean end to subscribers."""
+        """Finish publishing and flush a clean end to subscribers.
+
+        Tracks with a known end stay until catalog eviction (max age or 64 finished tracks).
+        The broadcast keeps tracks with an unknown end until close.
+        """
         self._inner.finish()
 
     def close(self) -> None:
@@ -307,7 +310,7 @@ class ContainerProducer:
         self._inner.cut()
 
     def finish(self) -> None:
-        """Finish every track this container publishes."""
+        """Finish each track with the same retention rules as :meth:`TrackProducer.finish`."""
         self._inner.finish()
 
 
@@ -347,7 +350,11 @@ class TrackStreamProducer:
         self._inner.set_enabled(enabled)
 
     def finish(self) -> None:
-        """Finish publishing and flush a clean end to subscribers."""
+        """Finish publishing and flush a clean end to subscribers.
+
+        Tracks with a known end stay until catalog eviction (max age or 64 finished tracks).
+        The broadcast keeps tracks with an unknown end until close.
+        """
         self._inner.finish()
 
     def close(self) -> None:

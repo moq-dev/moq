@@ -1003,6 +1003,18 @@ async fn a_private_stream_dropped_before_the_media_clock_refuses_the_import() {
 	assert!(end.is_err(), "{end:?}");
 }
 
+/// Failing an import releases the tracks its finish already collected, as
+/// [`Programs`](super::Programs) does to every program once one of them cannot finish.
+#[test]
+fn failing_a_finished_import_releases_its_private_stream() {
+	let mut feed = Feed::new(0x06, KLVA);
+	feed.pcr(1_000 * MS).picture(1_000 * MS).data(klv(1, 8)).pcr(1_040 * MS);
+	let mut imported = import(&feed.bytes(), false).unwrap();
+	assert!(imported.entry().is_some(), "the finished track stays published");
+	imported.import.fail(moq_net::Error::Dropped.into());
+	assert!(imported.entry().is_none(), "the track left the catalog");
+}
+
 /// A PMT dropping a private stream past a lone PCR ends it as end of input would: the PES no
 /// PCR interval places is counted unplaced, and its track finishes.
 #[tokio::test(start_paused = true)]

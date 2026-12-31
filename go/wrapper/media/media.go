@@ -202,9 +202,8 @@ func (c *CatalogProducer) RemoveSection(name string) error { return c.inner.Remo
 
 // Finish finishes the catalog, which ends the broadcast's content.
 //
-// Finish every track first. The broadcast stays announced and keeps serving its
-// finished tracks to late subscribers until [moq.BroadcastProducer.Close] takes it
-// offline; how long to keep it up is yours to decide.
+// Finish every track first. The broadcast stays announced and serves tracks still
+// in its final catalog until [moq.BroadcastProducer.Close] takes it offline.
 func (c *CatalogProducer) Finish() error { return c.inner.Finish() }
 
 // NewAudioTrackProducer imports encoded audio frames on target.

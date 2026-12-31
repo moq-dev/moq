@@ -47,6 +47,7 @@ mod wait;
 mod wait_test;
 mod window;
 
+pub(crate) use crate::hold::Kept;
 pub(crate) use claim::Claim;
 pub use consumer::Consumer;
 pub use consumer::Subscribing;
