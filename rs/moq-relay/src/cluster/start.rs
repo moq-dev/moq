@@ -287,6 +287,16 @@ impl Cluster {
 			false => None,
 		};
 
+		// Build every static pinned policy at startup so invalid trust combinations fail before
+		// the reconnect loop can hide them behind redial warnings.
+		for peer in &self.shared.config.connect {
+			let target = DialTarget::from_peer(peer).context("invalid --cluster-connect peer URL")?;
+			if !target.fingerprints.is_empty() {
+				let client = self.peer_config(true, Some(&target))?.init()?;
+				client.close().await;
+			}
+		}
+
 		// Built here, so a bad template fails startup rather than every dial, and
 		// last, so a start that fails earlier never binds a fixed `[connect]` port.
 		// Static and API peers share a client. An idle mesh needs no socket.

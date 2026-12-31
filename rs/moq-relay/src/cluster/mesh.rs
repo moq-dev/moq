@@ -129,6 +129,8 @@ pub(super) struct Dialer {
 	pub(super) target: DialTarget,
 	pub(super) addrs: moq_tokio::Addrs,
 	pub(super) client: moq_tokio::Client,
+	/// Shared mutable leaf pins for this target's client, when configured.
+	pub(super) leaf_pins: Option<moq_tokio::tls::LeafPins>,
 	/// Keeps a client of the target's own until the last session it dialed closes.
 	pub(super) _held: Option<Arc<Held>>,
 }

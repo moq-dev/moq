@@ -758,6 +758,142 @@ fn a_peer_object_carries_upstream() {
 	assert_ne!(upstream, plain);
 }
 
+#[tokio::test]
+async fn peer_fingerprints_round_trip_and_api_empty_revokes() {
+	let fingerprint = "ab".repeat(32);
+	let json = format!(
+		r#"{{"url":"https://core.example/","fingerprints":["{}"]}}"#,
+		fingerprint
+	);
+	let object: Peer = serde_json::from_str(&json).unwrap();
+	assert_eq!(object.fingerprints().unwrap(), std::slice::from_ref(&fingerprint));
+	assert_eq!(serde_json::to_string(&object).unwrap(), json);
+	let target = DialTarget::from_peer(&object).unwrap();
+	assert_eq!(target.fingerprints.len(), 1);
+	assert!(
+		DialTarget::from_peer(&Peer::new("http://core.example/").with_fingerprints([fingerprint.clone()])).is_err()
+	);
+	assert!(DialTarget::from_peer(&Peer::new("https://core.example/").with_fingerprints([] as [String; 0])).is_err());
+
+	let commands = DialCommands::default();
+	Cluster::apply_peer_list(
+		vec![
+			Peer::new("https://ok.example/").with_fingerprints([fingerprint]),
+			Peer::new("https://revoked.example/").with_fingerprints([] as [String; 0]),
+		],
+		&commands,
+	);
+	let DialCommand::Api(desired) = commands.pop().await.unwrap() else {
+		panic!("unexpected API command")
+	};
+	assert_eq!(desired.len(), 1);
+}
+
+#[test]
+fn unpin_changes_the_dial_without_revocation_abort() {
+	let pinned =
+		DialTarget::from_peer(&Peer::new("https://peer.example/").with_fingerprints(["cd".repeat(32)])).unwrap();
+	let unpinned = DialTarget::from_peer(&Peer::new("https://peer.example/")).unwrap();
+	assert!(!pinned.same_dial(&unpinned), "unpin must still replace the dial");
+	assert!(!unpinned.same_dial(&pinned), "pinning must still replace the dial");
+	let expanded = DialTarget::from_peer(
+		&Peer::new("https://peer.example/").with_fingerprints(["cd".repeat(32), "ef".repeat(32)]),
+	)
+	.unwrap();
+	assert!(
+		pinned.same_dial(&expanded),
+		"changing between pinned sets keeps the dial"
+	);
+}
+
+#[test]
+fn lan_certificate_rotation_redials_and_configured_pins_promote() {
+	let pin = |value: &str| {
+		[moq_tokio::tls::parse_fingerprint(value).unwrap()]
+			.into_iter()
+			.collect::<std::collections::BTreeSet<_>>()
+	};
+	let mut lan = DialTarget::from_peer(&Peer::new("https://peer.example/")).unwrap();
+	lan.lan = true;
+	lan.fingerprints = pin(&"ab".repeat(32));
+	let mut rotated = lan.clone();
+	rotated.fingerprints = pin(&"cd".repeat(32));
+	assert!(!lan.same_dial(&rotated), "a LAN leaf rotation must redial");
+
+	let configured =
+		DialTarget::from_peer(&Peer::new("https://peer.example/").with_fingerprints(["cd".repeat(32)])).unwrap();
+	let mut started = 0;
+	let mut dial = |_target| {
+		started += 1;
+		started
+	};
+	let mut map = DialMap::new(None);
+	map.upsert(lan.clone(), DialSource::Mdns, &mut dial);
+	map.upsert(
+		DialTarget::from_peer(&Peer::new("https://peer.example/")).unwrap(),
+		DialSource::Api,
+		&mut dial,
+	);
+	assert_eq!(
+		map.entries[&lan.key].active,
+		DialSource::Mdns,
+		"an unpinned source cannot replace a pinned LAN source"
+	);
+
+	let mut map = DialMap::new(None);
+	map.upsert(lan, DialSource::Mdns, &mut dial);
+	map.upsert(configured.clone(), DialSource::Api, &mut dial);
+	let entry = &map.entries[&configured.key];
+	assert_eq!(entry.active, DialSource::Api, "configured pins take over LAN");
+	assert_eq!(&*entry.target.borrow(), &configured);
+}
+
+#[test]
+fn pinned_handles_promote_and_are_preferred_on_fallback() {
+	let pinned =
+		DialTarget::from_peer(&Peer::new("https://peer.example/").with_fingerprints(["ab".repeat(32)])).unwrap();
+	let unpinned = DialTarget::from_peer(&Peer::new("https://peer.example/")).unwrap();
+	let mut started = 0;
+	let mut dial = |_target| {
+		started += 1;
+		started
+	};
+	let mut map = DialMap::new(None);
+	map.upsert(unpinned, DialSource::Api, &mut dial);
+	map.upsert(pinned.clone(), DialSource::Handle, &mut dial);
+	assert_eq!(map.entries[&pinned.key].active, DialSource::Handle);
+	map.upsert(
+		DialTarget::from_peer(&Peer::new("https://peer.example/").with_fingerprints(["cd".repeat(32)])).unwrap(),
+		DialSource::Static,
+		&mut dial,
+	);
+	map.release(&pinned.key, DialSource::Handle, &mut dial);
+	assert_eq!(
+		map.entries[&pinned.key].active,
+		DialSource::Static,
+		"pinned static fallback wins"
+	);
+
+	// Losing the pin while active also yields to an already-pinned configured
+	// fallback, instead of leaving the unpinned source in charge.
+	let mut map = DialMap::new(None);
+	let mut started = 0;
+	let mut dial = |_target| {
+		started += 1;
+		started
+	};
+	let api_pinned =
+		DialTarget::from_peer(&Peer::new("https://peer.example/").with_fingerprints(["ab".repeat(32)])).unwrap();
+	let static_pinned =
+		DialTarget::from_peer(&Peer::new("https://peer.example/").with_fingerprints(["ab".repeat(32)])).unwrap();
+	map.upsert(api_pinned.clone(), DialSource::Api, &mut dial);
+	map.upsert(static_pinned.clone(), DialSource::Static, &mut dial);
+	let unpinned = DialTarget::from_peer(&Peer::new("https://peer.example/")).unwrap();
+	map.upsert(unpinned, DialSource::Api, &mut dial);
+	assert_eq!(map.entries[&api_pinned.key].active, DialSource::Static);
+	assert_eq!(&*map.entries[&api_pinned.key].target.borrow(), &static_pinned);
+}
+
 /// A list of peers as `api.url` serves it.
 fn peer_list(json: &str) -> anyhow::Result<HashMap<PeerKey, DialTarget>> {
 	parse_peer_list(serde_json::from_str(json)?)
@@ -1406,7 +1542,14 @@ fn lan_peers_need_a_verified_scheme() {
 			assert_eq!(target.is_ok(), verified, "{scheme}, fingerprint {fingerprint:?}");
 			if let Ok(target) = target {
 				assert_eq!(target.url.scheme(), scheme);
-				assert_eq!(target.fingerprint, fingerprint);
+				let expected = fingerprint
+					.as_deref()
+					.map(moq_tokio::tls::parse_fingerprint)
+					.transpose()
+					.unwrap()
+					.into_iter()
+					.collect();
+				assert_eq!(target.fingerprints, expected);
 			}
 		}
 	}
@@ -1569,7 +1712,7 @@ async fn lan_cluster_path_carries_broadcasts_both_ways() {
 		url: url.clone(),
 		urls: vec![url],
 		cost: None,
-		fingerprint: Some(fp),
+		fingerprints: [moq_tokio::tls::parse_fingerprint(&fp).unwrap()].into_iter().collect(),
 		lan: true,
 		upstream: false,
 		priority: Default::default(),
@@ -2210,7 +2353,7 @@ async fn closing_a_cluster_closes_its_lan_dials() {
 		url: url.clone(),
 		urls: vec![url],
 		cost: None,
-		fingerprint: Some(fp),
+		fingerprints: [moq_tokio::tls::parse_fingerprint(&fp).unwrap()].into_iter().collect(),
 		lan: true,
 		upstream: false,
 		priority: Default::default(),

@@ -1,7 +1,7 @@
 //! Which peers to dial, and the sources that keep each dial alive.
 
 use std::{
-	collections::HashMap,
+	collections::{BTreeSet, HashMap},
 	sync::{Arc, Mutex, PoisonError},
 };
 
@@ -33,8 +33,8 @@ pub(super) struct DialTarget {
 	/// non-LAN peer, which has one address.
 	pub(super) urls: Vec<Url>,
 	pub(super) cost: Option<u64>,
-	/// Advertised certificate fingerprint to pin. LAN only.
-	pub(super) fingerprint: Option<String>,
+	/// Leaf certificate fingerprints to pin. Empty is refused for configured and LAN peers.
+	pub(super) fingerprints: BTreeSet<[u8; 32]>,
 	/// Present the mDNS credential on `/.cluster/<credential>` and skip
 	/// [`Config::token`]. LAN only.
 	pub(super) lan: bool,
@@ -53,11 +53,7 @@ impl DialTarget {
 	/// Whether `other` is the same peer with the same rights, so whatever else changed, what the
 	/// two exchange already may go on.
 	fn same_rights(&self, other: &Self) -> bool {
-		self.key == other.key
-			&& self.fingerprint == other.fingerprint
-			&& self.lan == other.lan
-			&& self.upstream == other.upstream
-			&& self.scope == other.scope
+		self.key == other.key && self.lan == other.lan && self.upstream == other.upstream && self.scope == other.scope
 	}
 
 	/// Whether `other` dials the same session as this, differing at most in its
@@ -68,18 +64,22 @@ impl DialTarget {
 			url,
 			urls,
 			cost,
-			fingerprint,
+			fingerprints,
 			lan,
 			upstream,
 			priority,
 			scope,
 			token: _,
 		} = self;
+		let fingerprints = match self.lan || other.lan {
+			true => *fingerprints == other.fingerprints,
+			false => fingerprints.is_empty() == other.fingerprints.is_empty(),
+		};
 		*key == other.key
 			&& *url == other.url
 			&& *urls == other.urls
 			&& *cost == other.cost
-			&& *fingerprint == other.fingerprint
+			&& fingerprints
 			&& *lan == other.lan
 			&& *upstream == other.upstream
 			&& *priority == other.priority
@@ -135,12 +135,32 @@ impl DialTarget {
 			"cluster peer sets a cost of 0; a link costs at least 1, the price of an unpriced link"
 		);
 		let cost = peer.cost.or(take_cost(&mut url)?);
+		let fingerprints = match &peer.fingerprints {
+			Some(values) => {
+				anyhow::ensure!(
+					!values.is_empty(),
+					"a configured cluster peer needs at least one fingerprint"
+				);
+				values
+					.iter()
+					.map(|value| moq_tokio::tls::parse_fingerprint(value))
+					.collect::<moq_tokio::tls::Result<BTreeSet<_>>>()?
+			}
+			None => BTreeSet::new(),
+		};
+		if !fingerprints.is_empty() {
+			anyhow::ensure!(
+				matches!(url.scheme(), "https" | "moqt" | "moql" | "wss" | "tls"),
+				"a pinned cluster peer needs an https, moqt, moql, wss, or tls URL, not {}://",
+				url.scheme()
+			);
+		}
 		let target = Self {
 			key: PeerKey::canonicalize(&peer.url),
 			url,
 			urls: Vec::new(),
 			cost,
-			fingerprint: None,
+			fingerprints,
 			lan: false,
 			upstream: peer.upstream,
 			priority: origin::Priority::new(peer.priority.unwrap_or_default()),
@@ -171,7 +191,13 @@ impl DialTarget {
 			url: urls[0].clone(),
 			urls,
 			cost,
-			fingerprint: peer.fingerprint.clone(),
+			fingerprints: peer
+				.fingerprint
+				.as_deref()
+				.map(moq_tokio::tls::parse_fingerprint)
+				.transpose()?
+				.into_iter()
+				.collect(),
 			lan: true,
 			upstream: false,
 			priority: lan.priority(),
@@ -219,6 +245,38 @@ pub(super) fn parse_peer_list(list: Vec<Peer>) -> anyhow::Result<HashMap<PeerKey
 			&& previous != target
 		{
 			anyhow::bail!("peer identity {} has conflicting configurations", target.key);
+		}
+	}
+	Ok(desired)
+}
+
+/// Parse an API peer list, where an explicitly empty fingerprint list revokes that peer and is
+/// omitted from the desired dials. Empty entries still participate in duplicate validation.
+pub(super) fn parse_api_peer_list(list: Vec<Peer>) -> anyhow::Result<HashMap<PeerKey, DialTarget>> {
+	let mut desired = HashMap::new();
+	let mut seen = HashMap::<PeerKey, (bool, DialTarget)>::new();
+	for (index, peer) in list.into_iter().enumerate() {
+		let empty = peer.fingerprints.as_deref() == Some(&[]);
+		let target = if empty {
+			let mut unpinned = peer.clone();
+			unpinned.fingerprints = None;
+			DialTarget::from_peer(&unpinned)
+		} else {
+			DialTarget::from_peer(&peer)
+		}
+		.with_context(|| format!("invalid peer at index {index}"))?;
+		let key = target.key.clone();
+		let value = (empty, target.clone());
+		if let Some(previous) = seen.insert(key.clone(), value) {
+			if previous != (empty, target.clone()) {
+				anyhow::bail!("peer identity {key} has conflicting configurations");
+			}
+			continue;
+		}
+		if !empty {
+			desired.insert(key, target);
+		} else {
+			tracing::warn!(peer = %key, "empty fingerprint list revokes cluster API peer");
 		}
 	}
 	Ok(desired)
@@ -286,7 +344,21 @@ impl DialSources {
 	fn fallback(&self) -> Option<(DialSource, &DialTarget)> {
 		self.seeded
 			.as_ref()
+			.filter(|target| !target.fingerprints.is_empty())
 			.map(|target| (DialSource::Static, target))
+			.or_else(|| {
+				self.api
+					.as_ref()
+					.filter(|target| !target.fingerprints.is_empty())
+					.map(|target| (DialSource::Api, target))
+			})
+			.or_else(|| {
+				self.handle
+					.as_ref()
+					.filter(|target| !target.fingerprints.is_empty())
+					.map(|target| (DialSource::Handle, target))
+			})
+			.or_else(|| self.seeded.as_ref().map(|target| (DialSource::Static, target)))
 			.or_else(|| self.api.as_ref().map(|target| (DialSource::Api, target)))
 			.or_else(|| self.handle.as_ref().map(|target| (DialSource::Handle, target)))
 			.or_else(|| self.mdns.as_ref().map(|target| (DialSource::Mdns, target)))
@@ -369,12 +441,33 @@ impl<T> DialMap<T> {
 			return;
 		}
 		if let Some(entry) = self.entries.get_mut(&target.key) {
-			let previous = entry.sources.get(source).cloned();
+			let active_source = entry.active;
+			let active_target = entry.sources.get(active_source).cloned();
 			entry.sources.set(source, target.clone());
-			if entry.active == source
-				&& let Some(previous) = previous
-			{
-				entry.switch(&mut self.tasks, &previous, target, dial);
+			let active = entry.sources.get(active_source).expect("active dial source");
+			let promote = source != active_source
+				&& matches!(source, DialSource::Static | DialSource::Api | DialSource::Handle)
+				&& !target.fingerprints.is_empty()
+				&& (active.lan || active.fingerprints.is_empty());
+			let fallback = if source == active_source && target.fingerprints.is_empty() {
+				entry
+					.sources
+					.fallback()
+					.filter(|(source, target)| *source != active_source && !target.fingerprints.is_empty())
+					.map(|(source, _)| source)
+			} else {
+				None
+			};
+			let winner = if promote {
+				source
+			} else {
+				fallback.unwrap_or(active_source)
+			};
+			if let (Some(previous), Some(next)) = (active_target, entry.sources.get(winner).cloned()) {
+				entry.active = winner;
+				// Choose the winner before switching, so an equal target from a
+				// second source is not skipped after publishing an unpinned one.
+				entry.switch(&mut self.tasks, &previous, next, dial);
 			}
 			return;
 		}
@@ -695,8 +788,9 @@ impl Cluster {
 	/// Requires [a dial template](Self::with_connect), attached by [Relay::load](crate::Relay::load).
 	/// Validates the URL and policy now. Connections run asynchronously and skip this node.
 	/// The newest live handle for a canonical URL supplies its policy. Dropping it restores
-	/// the previous one. The first source to dial keeps control until it leaves, then
-	/// static configuration, API, handles and LAN take precedence in that order.
+	/// the previous one. The first source to dial keeps control until it leaves. Pinned static, API,
+	/// or handle targets take over unpinned or LAN targets, and pinned configured targets are
+	/// preferred on fallback.
 	/// A peer without a token inherits `cluster.token`, which still requires static
 	/// or API peers. With handles alone, set [the peer token](Peer::with_token).
 	/// A fixed dial port stays bound until [close](Self::close) and cannot be used
@@ -707,7 +801,12 @@ impl Cluster {
 	pub fn connect(&self, peer: Peer) -> Result<Dial, ConnectError> {
 		let target = Arc::new(DialTarget::from_peer(&peer).map_err(ConnectError::failed)?);
 		self.configured(&target).map_err(ConnectError::failed)?;
-		let config = self.peer_config(false, None).map_err(ConnectError::failed)?;
+		let config = if target.fingerprints.is_empty() {
+			self.peer_config(false, None)
+		} else {
+			self.peer_config(true, Some(&target))
+		}
+		.map_err(ConnectError::failed)?;
 		let own = self.shared.config.node.as_deref().map(PeerKey::canonicalize).as_ref() == Some(&target.key);
 		// Static/API peers reserve their socket at startup.
 		let bind = !own && !self.shared.config.dials_statics() && config.connect.resolve().bind.port() != 0;

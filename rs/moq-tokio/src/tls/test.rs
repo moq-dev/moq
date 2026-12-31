@@ -11,6 +11,12 @@ fn http_bootstrap_yields_to_explicit_trust() {
 	assert!(allows_http_bootstrap(&trusting(rooted)));
 	assert!(!allows_http_bootstrap(&trusting(Trust::Fingerprints(vec![[0xab; 32]]))));
 	assert!(!allows_http_bootstrap(&trusting(Trust::Insecure)));
+	let mut pinned = trusting(Trust::Roots {
+		roots: vec!["ca.pem".into()],
+		system: false,
+	});
+	pinned.leaf_pins = Some(LeafPins::new([[0xab; 32]]).unwrap());
+	assert!(!allows_http_bootstrap(&pinned));
 }
 
 /// A deployed server speaks only qmux-01. A newer server can require qmux-02.

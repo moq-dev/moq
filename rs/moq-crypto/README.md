@@ -36,7 +36,8 @@ A listener that verifies client certificates needs a TLS 1.3 SHA-256 suite for p
 
 `tls::Connect` builds a rustls `ClientConfig`, so an HTTPS-only client such as `reqwest` can
 present the same identity as a MoQ dial without compiling QUIC. Its `trust` is one `Trust` (platform
-or custom roots, pinned fingerprints, or `Insecure`) and its `identity` one `ClientIdentity` (key
+or custom roots, pinned fingerprints, or `Insecure`). `leaf_pins` can narrow any trust policy to
+one or more SHA-256 leaf certificates while retaining chain and hostname checks. Its `identity` one `ClientIdentity` (key
 files that reload when they change, or in-memory DER). `tls::Listen` and `tls::Serve` build the
 matching server side, whose `client_auth` is one `ClientAuth`: no client certificates, ones chaining
 to its `Roots`, or `Any`.

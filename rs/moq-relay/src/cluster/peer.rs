@@ -19,6 +19,9 @@ use moq_net::origin;
 /// policy: `cost` prices the link, `token` carries the peer's credential,
 /// `upstream` marks the link upstream, so it is never offered a route learned
 /// on another upstream link, and `priority` ranks the routes learned on it. An
+/// optional `fingerprints` list restricts the server leaf certificates alongside the TLS trust
+/// policy. An empty list is a revocation marker for API peer lists.
+///
 /// object `token` behaves exactly like an inline `?jwt=` and is redacted the same
 /// way. `root`, `mounts`, `import`, and `export` scope the link as a grant scopes
 /// an accepted peer, from this relay's side. `dial` and `accept` name where the peer may
@@ -33,6 +36,7 @@ pub struct Peer {
 	pub(super) token: Option<String>,
 	pub(super) upstream: bool,
 	pub(super) priority: Option<i8>,
+	pub(super) fingerprints: Option<Vec<String>>,
 	pub(super) scope: PeerScope,
 }
 
@@ -109,6 +113,7 @@ impl std::fmt::Debug for Peer {
 			.field("token", &self.token.as_ref().map(|_| "..."))
 			.field("upstream", &self.upstream)
 			.field("priority", &self.priority)
+			.field("fingerprints", &self.fingerprints)
 			.field("scope", &self.scope)
 			.finish()
 	}
@@ -123,6 +128,7 @@ impl Peer {
 			token: None,
 			upstream: false,
 			priority: None,
+			fingerprints: None,
 			scope: PeerScope::default(),
 		}
 	}
@@ -176,6 +182,18 @@ impl Peer {
 	/// Rank the routes learned on this link: higher wins before cost.
 	pub fn with_priority(mut self, priority: i8) -> Self {
 		self.priority = Some(priority);
+		self
+	}
+
+	/// The configured leaf certificate fingerprints. `None` means unpinned.
+	pub fn fingerprints(&self) -> Option<&[String]> {
+		self.fingerprints.as_deref()
+	}
+
+	/// Require one of these SHA-256 leaf certificate fingerprints in addition to the TLS trust
+	/// policy. An empty list is preserved for API updates, where it revokes the peer.
+	pub fn with_fingerprints(mut self, fingerprints: impl IntoIterator<Item = impl Into<String>>) -> Self {
+		self.fingerprints = Some(fingerprints.into_iter().map(Into::into).collect());
 		self
 	}
 
@@ -294,6 +312,8 @@ struct PeerObject {
 	#[serde(default)]
 	priority: Option<i8>,
 	#[serde(default)]
+	fingerprints: Option<Vec<String>>,
+	#[serde(default)]
 	root: Option<String>,
 	#[serde(default)]
 	mounts: BTreeMap<String, String>,
@@ -326,7 +346,7 @@ impl<'de> serde::Deserialize<'de> for Peer {
 
 			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 				f.write_str(
-					"a peer URL string or an object with url, cost, token, upstream, priority, root, mounts, import, export, dial, accept, push, listen",
+					"a peer URL string or an object with url, cost, token, upstream, priority, fingerprints, root, mounts, import, export, dial, accept, push, listen",
 				)
 			}
 
@@ -343,6 +363,7 @@ impl<'de> serde::Deserialize<'de> for Peer {
 					token: object.token,
 					upstream: object.upstream,
 					priority: object.priority,
+					fingerprints: object.fingerprints,
 					scope: PeerScope {
 						root: object.root,
 						mounts: object.mounts,
@@ -370,6 +391,7 @@ impl serde::Serialize for Peer {
 			&& self.token.is_none()
 			&& !self.upstream
 			&& self.priority.is_none()
+			&& self.fingerprints.is_none()
 			&& self.scope.is_empty()
 		{
 			return serializer.serialize_str(&self.url);
@@ -388,6 +410,9 @@ impl serde::Serialize for Peer {
 		}
 		if let Some(priority) = &self.priority {
 			state.serialize_entry("priority", priority)?;
+		}
+		if let Some(fingerprints) = &self.fingerprints {
+			state.serialize_entry("fingerprints", fingerprints)?;
 		}
 		if let Some(root) = &self.scope.root {
 			state.serialize_entry("root", root)?;

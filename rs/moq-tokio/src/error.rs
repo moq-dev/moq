@@ -222,6 +222,10 @@ pub enum Error {
 	#[error("{0}:// can't present the client certificate; dial https://, wss://, moqt://, moql://, or tls:// instead")]
 	ClientCertScheme(String),
 
+	/// Leaf certificate pins are configured, but the URL's scheme has no TLS certificate to pin.
+	#[error("{0}:// can't use leaf certificate pins; dial https://, wss://, moqt://, moql://, or tls:// instead")]
+	LeafPinScheme(String),
+
 	/// A client on a simulated host dials only QUIC, since every other transport opens a real
 	/// socket. The payload is the scheme.
 	#[cfg(feature = "_test")]
@@ -592,6 +596,7 @@ mod tests {
 			(Error::RefusedRedirect("bad url".into()), Retry::Never),
 			(Error::NoBackend("none"), Retry::Never),
 			(Error::ClientCertScheme("ws".into()), Retry::Never),
+			(Error::LeafPinScheme("ws".into()), Retry::Never),
 			(
 				Error::Undialable {
 					scheme: "ftp".into(),

@@ -1,7 +1,9 @@
 //! TLS trust, certificates, and keys, split by role.
 //!
 //! [`Connect`] picks who to [`Trust`]: system roots, custom roots, a pinned SHA-256
-//! fingerprint, or anyone at all. [`Listen`] supplies the certificate chain to serve, loaded
+//! fingerprint, or anyone at all. Its optional [`Connect::leaf_pins`] can further restrict
+//! any of those policies to a set of leaf fingerprints without bypassing chain verification.
+//! [`Listen`] supplies the certificate chain to serve, loaded
 //! from disk or self-signed on startup, and its [`ClientAuth`] chooses whether to request
 //! client certificates. [`cli`] holds the flat `--connect-tls-*` and `--listen-tls-*` settings
 //! that convert into them.
@@ -23,6 +25,7 @@ mod x509;
 use crate::provider as crypto;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -106,8 +109,8 @@ pub enum Error {
 	#[error("invalid TLS fingerprint length: expected 32 bytes (SHA-256), got {0}")]
 	FingerprintLength(usize),
 
-	/// Fingerprint pinning was combined with CA roots. Pinning bypasses the chain, so one of
-	/// the two would be silently ignored.
+	/// Fingerprint trust was combined with CA roots. Trust fingerprints bypass the chain, so one
+	/// of the two would be silently ignored.
 	#[error(
 		"tls.fingerprint cannot be combined with tls.root or tls.system_roots (--connect-tls-fingerprint with --connect-tls-root or --connect-tls-system-roots): fingerprint pinning bypasses CA verification"
 	)]
@@ -419,7 +422,8 @@ impl rustls::client::ResolvesClientCert for ReloadingClientCert {
 
 /// How a dialer verifies the server it reaches.
 ///
-/// Exactly one policy, so a pin can never sit beside a root that it would ignore.
+/// Exactly one base policy. [`Connect::leaf_pins`] may narrow it further without replacing its
+/// chain, expiry, or hostname checks.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Trust {
@@ -450,6 +454,38 @@ pub enum Trust {
 
 	/// Danger: any certificate at all, so anyone on the path can impersonate the server.
 	Insecure,
+}
+
+/// A live set of SHA-256 leaf certificate pins.
+///
+/// Clones share the set. Updating it affects the next handshake made from a config carrying
+/// this handle, while a handshake already in progress keeps its own certificate decision.
+#[derive(Clone, Debug)]
+pub struct LeafPins(Arc<RwLock<Arc<BTreeSet<[u8; 32]>>>>);
+
+impl LeafPins {
+	/// Create a non-empty set of leaf certificate pins.
+	pub fn new(pins: impl IntoIterator<Item = [u8; 32]>) -> Result<Self> {
+		let pins = pins.into_iter().collect::<BTreeSet<_>>();
+		if pins.is_empty() {
+			return Err(Error::NoFingerprints);
+		}
+		Ok(Self(Arc::new(RwLock::new(Arc::new(pins)))))
+	}
+
+	/// Replace the pin set used by subsequent handshakes.
+	pub fn set(&self, pins: impl IntoIterator<Item = [u8; 32]>) -> Result<()> {
+		let pins = pins.into_iter().collect::<BTreeSet<_>>();
+		if pins.is_empty() {
+			return Err(Error::NoFingerprints);
+		}
+		*self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(pins);
+		Ok(())
+	}
+
+	fn current(&self) -> Arc<BTreeSet<[u8; 32]>> {
+		self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+	}
 }
 
 impl Trust {
@@ -515,6 +551,11 @@ pub struct Connect {
 
 	/// How to verify the server.
 	pub trust: Trust,
+
+	/// An optional leaf certificate allowlist checked in addition to [`trust`](Self::trust).
+	/// Unlike [`Trust::Fingerprints`], this does not bypass chain or hostname verification.
+	/// Clones share updates made through the handle.
+	pub leaf_pins: Option<LeafPins>,
 
 	/// The certificate to present when the server asks for one.
 	pub identity: ClientIdentity,
@@ -647,26 +688,34 @@ impl Connect {
 		}
 		let reloadable = source.enabled()
 			&& (matches!(&self.identity, ClientIdentity::Files { .. })
-				|| matches!(&self.trust, Trust::Roots { roots, .. } if !roots.is_empty()));
+				|| matches!(&self.trust, Trust::Roots { roots, .. } if !roots.is_empty())
+				|| self.leaf_pins.is_some());
 
 		// Allow TLS 1.2 in addition to 1.3 for WebSocket compatibility.
 		// QUIC always negotiates TLS 1.3 regardless of this setting.
 		let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
 			.with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?;
 
+		let verifier_provider = provider.clone();
 		let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = match &self.trust {
 			Trust::Insecure => {
 				tracing::warn!(
 					"TLS server certificate verification is disabled; A man-in-the-middle attack is possible."
 				);
-				Arc::new(NoCertificateVerification(provider))
+				Arc::new(NoCertificateVerification(provider.clone()))
 			}
 			// Nothing here could ever verify a server, so fail now instead of on every handshake.
 			Trust::Fingerprints(pins) if pins.is_empty() => return Err(Error::NoFingerprints),
 			Trust::Roots { roots, system: false } if roots.is_empty() => return Err(Error::NoRoots),
-			Trust::Fingerprints(pins) => Arc::new(FingerprintVerifier::new(provider, pins.clone())?),
-			Trust::System => self.root_server_verifier(&[], true, provider, source)?,
-			Trust::Roots { roots, system } => self.root_server_verifier(roots, *system, provider, source)?,
+			Trust::Fingerprints(pins) => Arc::new(FingerprintVerifier::new(provider.clone(), pins.clone())?),
+			Trust::System => self.root_server_verifier(&[], true, provider.clone(), source)?,
+			Trust::Roots { roots, system } => self.root_server_verifier(roots, *system, provider.clone(), source)?,
+		};
+
+		let verifier = match &self.leaf_pins {
+			Some(pins) => Arc::new(LeafPinVerifier::new(verifier, pins.clone(), verifier_provider)?)
+				as Arc<dyn rustls::client::danger::ServerCertVerifier>,
+			None => verifier,
 		};
 
 		let builder = builder.dangerous().with_custom_certificate_verifier(verifier);
@@ -676,7 +725,7 @@ impl Connect {
 		// roots or the client certificate can change underneath this config, so
 		// removing a CA or reissuing the certificate takes effect on every
 		// subsequent handshake.
-		if reloadable {
+		if reloadable || self.leaf_pins.is_some() {
 			tls.resumption = rustls::client::Resumption::disabled();
 		}
 
@@ -775,7 +824,7 @@ impl Connect {
 	/// [`PeerIdentity::expiry`] is the leaf's own `notAfter`, so it can outlast an
 	/// intermediate the handshake relied on.
 	pub fn peer(&self, chain: Vec<CertificateDer<'static>>) -> Option<PeerIdentity> {
-		if self.trust == Trust::Insecure {
+		if self.trust == Trust::Insecure && self.leaf_pins.is_none() {
 			return None;
 		}
 		let provider = self.provider.clone().unwrap_or_else(crypto::provider);
@@ -1864,6 +1913,78 @@ impl rustls::server::danger::ClientCertVerifier for AnyClientCert {
 pub struct FingerprintVerifier {
 	provider: crypto::Provider,
 	fingerprints: Vec<[u8; 32]>,
+}
+
+/// A verifier that first applies another verifier, then requires one of the live leaf pins.
+#[derive(Debug)]
+struct LeafPinVerifier {
+	inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+	pins: LeafPins,
+	provider: crypto::Provider,
+}
+
+impl LeafPinVerifier {
+	fn new(
+		inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+		pins: LeafPins,
+		provider: crypto::Provider,
+	) -> Result<Self> {
+		sha(&provider)?;
+		Ok(Self { inner, pins, provider })
+	}
+}
+
+impl rustls::client::danger::ServerCertVerifier for LeafPinVerifier {
+	fn verify_server_cert(
+		&self,
+		end_entity: &CertificateDer<'_>,
+		intermediates: &[CertificateDer<'_>],
+		server_name: &ServerName<'_>,
+		ocsp: &[u8],
+		now: UnixTime,
+	) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+		let verified = self
+			.inner
+			.verify_server_cert(end_entity, intermediates, server_name, ocsp, now)?;
+		let fingerprint = crypto::Sha256::new(&self.provider)
+			.ok_or_else(|| rustls::Error::General("the crypto provider lacks SHA-256".into()))?
+			.hash(end_entity);
+		if self.pins.current().contains(&fingerprint) {
+			Ok(verified)
+		} else {
+			Err(rustls::Error::General("leaf fingerprint mismatch".into()))
+		}
+	}
+
+	fn verify_tls12_signature(
+		&self,
+		message: &[u8],
+		cert: &CertificateDer<'_>,
+		dss: &rustls::DigitallySignedStruct,
+	) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+		self.inner.verify_tls12_signature(message, cert, dss)
+	}
+
+	fn verify_tls13_signature(
+		&self,
+		message: &[u8],
+		cert: &CertificateDer<'_>,
+		dss: &rustls::DigitallySignedStruct,
+	) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+		self.inner.verify_tls13_signature(message, cert, dss)
+	}
+
+	fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+		self.inner.supported_verify_schemes()
+	}
+
+	fn requires_raw_public_keys(&self) -> bool {
+		self.inner.requires_raw_public_keys()
+	}
+
+	fn root_hint_subjects(&self) -> Option<&[rustls::DistinguishedName]> {
+		self.inner.root_hint_subjects()
+	}
 }
 
 impl FingerprintVerifier {

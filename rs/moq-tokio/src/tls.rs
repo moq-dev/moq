@@ -1,7 +1,8 @@
 //! TLS trust, certificates, and keys, split by role: [`moq_crypto::tls`], re-exported.
 //!
 //! [`Connect`] picks who to [`Trust`]: system roots, custom roots, a pinned SHA-256
-//! fingerprint, or anyone at all. [`Listen`] supplies the certificate chain to serve, loaded
+//! fingerprint, or anyone at all. [`Connect::leaf_pins`] can further restrict any trust policy
+//! to a set of leaf fingerprints while retaining chain and hostname verification. [`Listen`] supplies the certificate chain to serve, loaded
 //! from disk or self-signed on startup, and its [`ClientAuth`] optionally authenticates mTLS
 //! clients. [`cli`] holds the flat `--connect-tls-*` and `--listen-tls-*` settings that
 //! convert into them, as [`connect::Config`](crate::connect::Config) and
@@ -15,8 +16,8 @@
 #[cfg(target_os = "android")]
 pub use moq_crypto::tls::init_android;
 pub use moq_crypto::tls::{
-	Certificate, Certificates, ClientAuth, ClientIdentity, Connect, Error, Identity, KeyLog, Listen, PeerIdentity,
-	ReloadTrigger, Result, Serve, Trust, cli, parse_fingerprint,
+	Certificate, Certificates, ClientAuth, ClientIdentity, Connect, Error, Identity, KeyLog, LeafPins, Listen,
+	PeerIdentity, ReloadTrigger, Result, Serve, Trust, cli, parse_fingerprint,
 };
 
 #[cfg(test)]
@@ -62,7 +63,7 @@ pub(crate) fn server_name(name: &str) -> Result<()> {
 /// disabled. With CA roots (the default), `http://` is the deliberate
 /// per-connection way to pin a self-signed relay, so it is allowed.
 pub(crate) fn allows_http_bootstrap(connect: &Connect) -> bool {
-	!matches!(connect.trust, Trust::Fingerprints(_) | Trust::Insecure)
+	connect.leaf_pins.is_none() && !matches!(connect.trust, Trust::Fingerprints(_) | Trust::Insecure)
 }
 
 /// Whether a dial presents an mTLS client certificate.

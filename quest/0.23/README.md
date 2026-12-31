@@ -70,7 +70,7 @@ Opened 2026-12-28 (maintainer, `0.23` audit & roadmap plan):
   `0.23`, keeping `moq-auth-rattle/{rs,js}-cutover.md` in
   [0.24](/quest/0.24/moq-auth-rattle/README.md)).
 - ✅ Promoted (2026-12-31, maintainer)
-  [relay-peer-fingerprint-pinning](/quest/0.22.x/relay-peer-fingerprint-pinning.md)
+  relay-peer-fingerprint-pinning
   from `0.23.x` ahead of `0.23.0`, as an exception to the move above: it is
   additive, unblocks `kixel`, and ships with the next cut from `main`, with no
   `0.22.x` backport required.

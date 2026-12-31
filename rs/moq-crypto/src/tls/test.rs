@@ -170,6 +170,25 @@ fn no_sha256_refuses_fingerprints() {
 	assert_eq!(peer.fingerprint(), None);
 }
 
+#[test]
+fn leaf_pins_are_nonempty_and_shared() {
+	assert!(matches!(
+		LeafPins::new(std::iter::empty::<[u8; 32]>()),
+		Err(Error::NoFingerprints)
+	));
+	let pins = LeafPins::new([[1; 32]]).unwrap();
+	let clone = pins.clone();
+	assert!(clone.set(std::iter::empty()).is_err());
+	assert!(pins.set([[2; 32]]).is_ok());
+	let insecure = Connect {
+		trust: Trust::Insecure,
+		leaf_pins: Some(pins),
+		..Default::default()
+	};
+	assert!(insecure.peer(vec![CertificateDer::from(vec![1, 2, 3])]).is_some());
+	assert!(insecure.build().is_ok());
+}
+
 /// A listener on a provider with no SHA-256 suite still serves its certificate files, and just
 /// reports no fingerprint.
 #[test]
@@ -1108,6 +1127,35 @@ fn handshake(
 	}
 
 	panic!("TLS handshake did not settle");
+}
+
+#[test]
+fn leaf_pins_narrow_root_verification_and_reload_without_resumption() {
+	let certs = signed_certificates();
+	let dir = tempfile::tempdir().unwrap();
+	let root = dir.path().join("root.pem");
+	std::fs::write(&root, certs.ca).unwrap();
+	let server = Arc::new(
+		rustls::ServerConfig::builder_with_provider(crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
+			.with_no_client_auth()
+			.with_single_cert(vec![certs.server.0.clone()], certs.server.1.clone_key())
+			.unwrap(),
+	);
+	let pins = LeafPins::new([[0; 32]]).unwrap();
+	let connect = Arc::new(
+		Connect {
+			trust: rooted(root),
+			leaf_pins: Some(pins.clone()),
+			..Default::default()
+		}
+		.build()
+		.unwrap(),
+	);
+	assert!(handshake(connect.clone(), server.clone(), "localhost").is_err());
+	pins.set([sha256(certs.server.0.as_ref())]).unwrap();
+	assert!(handshake(connect, server, "localhost").is_ok());
 }
 
 #[test]

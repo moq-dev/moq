@@ -146,13 +146,16 @@ enum Transports {
 }
 
 impl Transports {
-	fn dialable(self, url: &Url, client_cert: bool) -> crate::Result<()> {
+	fn dialable(self, url: &Url, client_cert: bool, leaf_pins: bool) -> crate::Result<()> {
 		let scheme = url.scheme();
 		// A configured certificate is never silently dropped. `http://` trusts a fingerprint
 		// fetched over plaintext and falls back to `ws://`, and `ws://`, `tcp://`, and
 		// `unix://` carry no TLS, so none can present it to an authenticated server.
 		if client_cert && matches!(scheme, "http" | "ws" | "tcp" | "unix") {
 			return Err(Error::ClientCertScheme(scheme.to_string()));
+		}
+		if leaf_pins && matches!(scheme, "http" | "ws" | "tcp" | "unix") {
+			return Err(Error::LeafPinScheme(scheme.to_string()));
 		}
 		let (quic, websocket) = match self {
 			Self::Sockets { quic, websocket } => (quic, websocket),
@@ -229,22 +232,23 @@ impl Config {
 		}
 		let quic = quic && self.dialer.as_ref().is_none_or(crate::quic::Dialer::is_running);
 		let client_cert = crate::tls::has_client_cert(&tls);
+		let leaf_pins = tls.leaf_pins.is_some();
 		#[cfg(feature = "_test")]
 		{
 			if matches!(self.sim, Some(Sim::Host(_)))
 				|| self.dialer.as_ref().is_some_and(crate::quic::Dialer::is_simulated)
 			{
-				return Transports::Host { quic }.dialable(url, client_cert);
+				return Transports::Host { quic }.dialable(url, client_cert, leaf_pins);
 			}
 			if matches!(self.sim, Some(Sim::Network(_))) {
-				return Transports::Network.dialable(url, client_cert);
+				return Transports::Network.dialable(url, client_cert, leaf_pins);
 			}
 		}
 		Transports::Sockets {
 			quic,
 			websocket: self.connect.websocket.resolve().enabled,
 		}
-		.dialable(url, client_cert)
+		.dialable(url, client_cert, leaf_pins)
 	}
 
 	/// Build the [`Client`] this config describes, binding the QUIC socket up front.
@@ -325,7 +329,7 @@ impl Config {
 			policy.healthy = healthy;
 		}
 		policy.timeout = resolved.timeout;
-		policy.pinned = matches!(trust.trust, crate::tls::Trust::Fingerprints(_));
+		policy.pinned = trust.leaf_pins.is_some() || matches!(trust.trust, crate::tls::Trust::Fingerprints(_));
 
 		let mut moq = moq_net::Client::new().with_versions(versions.clone());
 		#[cfg(feature = "_relay")]
@@ -656,23 +660,24 @@ impl Client {
 	/// Check a configured peer here to refuse it up front rather than redial it forever.
 	pub fn dialable(&self, url: &Url) -> crate::Result<()> {
 		let quic = self.quic.as_ref().is_some_and(|quic| !quic.is_closed());
+		let leaf_pins = self.trust.leaf_pins.is_some();
 		#[cfg(feature = "_test")]
 		if self.quic.as_ref().is_some_and(crate::quic::Client::is_simulated) {
-			return Transports::Host { quic }.dialable(url, self.client_cert);
+			return Transports::Host { quic }.dialable(url, self.client_cert, leaf_pins);
 		}
 		#[cfg(test)]
 		if self.dialer.is_some() {
-			return Transports::Network.dialable(url, self.client_cert);
+			return Transports::Network.dialable(url, self.client_cert, leaf_pins);
 		}
 		#[cfg(feature = "_test")]
 		if self.network.is_some() {
-			return Transports::Network.dialable(url, self.client_cert);
+			return Transports::Network.dialable(url, self.client_cert, leaf_pins);
 		}
 		Transports::Sockets {
 			quic,
 			websocket: self.websocket.resolve().enabled,
 		}
-		.dialable(url, self.client_cert)
+		.dialable(url, self.client_cert, leaf_pins)
 	}
 
 	/// The QUIC endpoint, or why there is none.

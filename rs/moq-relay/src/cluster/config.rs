@@ -49,7 +49,7 @@ pub struct Config {
 
 	/// Connect to one or more other cluster nodes. Each entry is a full URL, e.g.
 	/// `https://host/?jwt=TOKEN`, or an object with `url`, `cost`, `token`,
-	/// `upstream`, `priority`, `root`, `mounts`, `import`, and `export` (see the
+	/// `upstream`, `priority`, `fingerprints`, `root`, `mounts`, `import`, and `export` (see the
 	/// relay cluster docs' Federation section). A bare host or `host:port` is refused; pass the
 	/// full URL instead. Accepts a comma-separated list on the CLI or repeat the
 	/// flag; in config files use a TOML array of URLs and/or objects.

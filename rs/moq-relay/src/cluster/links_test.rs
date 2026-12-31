@@ -4,7 +4,10 @@
 use std::{
 	collections::{BTreeMap, HashMap},
 	net::{IpAddr, Ipv4Addr, SocketAddr},
-	sync::{Arc, Mutex},
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicBool, AtomicUsize, Ordering},
+	},
 	task::Poll,
 	time::Duration,
 };
@@ -113,6 +116,12 @@ impl Authority {
 		tokens.leases.retain(|(held, _)| held != token);
 	}
 
+	/// How many sessions `token` was admitted on since it was last revoked.
+	fn admitted(&self, token: &str) -> usize {
+		let tokens = self.0.lock().unwrap();
+		tokens.leases.iter().filter(|(held, _)| held == token).count()
+	}
+
 	/// Send whoever holds `token` to a connection of their own.
 	fn reconnect(&self, token: &str) {
 		let mut tokens = self.0.lock().unwrap();
@@ -182,6 +191,27 @@ impl Net {
 
 	/// [`Self::relay`], with the rest of its options.
 	async fn relay_with(&mut self, peers: Vec<Peer>, options: impl FnOnce(&mut Options)) -> Relay {
+		self.relay_with_mode(peers, options, true, None).await
+	}
+
+	/// A relay whose generated identity is also the trust root for its cluster dials.
+	async fn relay_with_identity(&mut self, peers: Vec<Peer>, options: impl FnOnce(&mut Options)) -> Relay {
+		self.relay_with_mode(peers, options, false, None).await
+	}
+
+	/// A relay whose cluster dials trust `peer`, before and after it [renews](Leaves::renew).
+	async fn relay_with_trust(&mut self, peers: Vec<Peer>, options: impl FnOnce(&mut Options), peer: &Relay) -> Relay {
+		let trust = peer.leaves.fingerprints.clone();
+		self.relay_with_mode(peers, options, false, Some(trust)).await
+	}
+
+	async fn relay_with_mode(
+		&mut self,
+		peers: Vec<Peer>,
+		options: impl FnOnce(&mut Options),
+		insecure: bool,
+		trust: Option<[String; 2]>,
+	) -> Relay {
 		moq_tokio::crypto::install_default();
 		let addr = SocketAddr::new(self.host(), 443);
 		// No timer keeps the simulation from settling.
@@ -204,22 +234,31 @@ impl Net {
 
 		let (cluster, driver) = Cluster::new(set).unwrap();
 		sim::spawn(async move { driver.run().await.expect("cluster driver failed") });
+
+		let mut config = moq_tokio::server::Config::default();
+		config.listen.bind = Some(moq_tokio::listen::Bind::Addr(addr));
+		let (leaves, tls) = Leaves::generate();
+		match insecure {
+			true => config.listen.tls.generate = vec!["localhost".into()],
+			false => config.tls = Some(tls),
+		}
+		config.sim = Some(self.network.host(addr.ip()));
+		config.link = cluster.links(WINDOW);
+		let mut listener = config.init().unwrap().listen().await.unwrap();
+		let fingerprint = listener.certificates().fingerprints().remove(0);
 		let mut connect = moq_tokio::connect::Config::default();
-		connect.tls.insecure = Some(true);
+		if insecure {
+			connect.tls.insecure = Some(true);
+		} else {
+			let trust = trust.unwrap_or_else(|| leaves.fingerprints.clone());
+			connect.tls.fingerprint.extend(trust);
+		}
 		let cluster = cluster.with_connect(connect.into());
 		// Discovery would multicast on the host's network.
 		if !lan {
 			let started = cluster.clone().start().await.unwrap();
 			sim::spawn(async move { started.run().await.expect("cluster failed") });
 		}
-
-		let mut config = moq_tokio::server::Config::default();
-		config.listen.bind = Some(moq_tokio::listen::Bind::Addr(addr));
-		config.listen.tls.generate = vec!["localhost".into()];
-		config.sim = Some(self.network.host(addr.ip()));
-		config.link = cluster.links(WINDOW);
-		let mut listener = config.init().unwrap().listen().await.unwrap();
-		let fingerprint = listener.certificates().fingerprints().remove(0);
 		let (auth, authority) = Authority::spawn();
 		let sessions = Registry::new();
 		let (serving, served, registry) = (cluster.clone(), observer.clone(), sessions.clone());
@@ -234,6 +273,7 @@ impl Net {
 		Relay {
 			addr,
 			fingerprint,
+			leaves,
 			cluster,
 			authority,
 			sessions,
@@ -336,9 +376,73 @@ impl Net {
 	}
 }
 
+/// The two certificates of a relay with an identity, which serves the first until it renews.
+#[derive(Clone)]
+struct Leaves {
+	fingerprints: [String; 2],
+	renewed: Arc<Renewed>,
+}
+
+/// Answers handshakes with the second certificate while `serving`.
+#[derive(Debug)]
+struct Renewed {
+	leaf: Arc<dyn rustls::server::ResolvesServerCert>,
+	serving: AtomicBool,
+	/// The handshakes it answered.
+	dials: AtomicUsize,
+}
+
+impl rustls::server::ResolvesServerCert for Renewed {
+	fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+		if !self.serving.load(Ordering::Relaxed) {
+			return None;
+		}
+		self.dials.fetch_add(1, Ordering::Relaxed);
+		self.leaf.resolve(hello)
+	}
+}
+
+impl Leaves {
+	fn generate() -> (Self, moq_tokio::tls::Serve) {
+		let [first, second] = [(); 2].map(|()| moq_tokio::tls::Identity::generate(["localhost"]).unwrap());
+		let fingerprints = [&first, &second].map(|leaf| leaf.fingerprint().to_owned());
+		let listen = |identity| {
+			let mut tls = moq_tokio::tls::Listen::default();
+			tls.identity = Some(identity);
+			// A listener that asks for certificates resumes nothing, so every dial meets the leaf served then.
+			tls.client_auth = moq_tokio::tls::ClientAuth::Any { require: false };
+			tls
+		};
+		let renewed = Arc::new(Renewed {
+			leaf: listen(second).server_config(Vec::new()).unwrap().cert_resolver.clone(),
+			serving: Default::default(),
+			dials: Default::default(),
+		});
+		let mut tls = listen(first);
+		tls.resolver = Some(renewed.clone());
+		(Self { fingerprints, renewed }, tls.load().unwrap())
+	}
+
+	/// Serve the second certificate to dials from now on, or the first again.
+	fn renew(&self, renewed: bool) {
+		self.renewed.serving.store(renewed, Ordering::Relaxed);
+	}
+
+	/// How many dials met the second certificate.
+	fn renewed(&self) -> usize {
+		self.renewed.dials.load(Ordering::Relaxed)
+	}
+
+	/// What pins the first and the second certificate.
+	fn pins(&self) -> [[u8; 32]; 2] {
+		[0, 1].map(|leaf| moq_tokio::tls::parse_fingerprint(&self.fingerprints[leaf]).unwrap())
+	}
+}
+
 struct Relay {
 	addr: SocketAddr,
 	fingerprint: String,
+	leaves: Leaves,
 	cluster: Cluster,
 	authority: Authority,
 	sessions: Registry,
@@ -847,6 +951,275 @@ fn a_peer_may_carry_tunnels_alone() {
 	});
 }
 
+/// Pinning a live tunnel dial builds a pinned replacement, then rejects the old leaf on rotation.
+#[test]
+fn a_live_tunnel_dial_reconciles_leaf_pins() {
+	run(|| async {
+		let mut net = Net::new();
+		let remote = net
+			.relay_with_identity(vec![], |options| options.kixel.enabled = Some(true))
+			.await;
+		let mut relay_grant = moq_auth::Grant::new(Prefixes::all(), Prefixes::all());
+		relay_grant.dial = Prefixes::all();
+		relay_grant.accept = Prefixes::all();
+		remote.authority.grant("relay", linked(relay_grant));
+		let dialer = net
+			.relay_with_trust(vec![], |options| options.kixel.enabled = Some(true), &remote)
+			.await;
+		let target = DialTarget::from_peer(
+			&remote
+				.peer("relay")
+				.with_import(Prefixes::all())
+				.with_export(Prefixes::all())
+				.with_dial(Prefixes::all())
+				.with_accept(Prefixes::all()),
+		)
+		.unwrap();
+		let target = tokio::sync::watch::Sender::new(target);
+		let _live = dialer.live("live");
+		dialer.dial(&target);
+		let accepts = remote
+			.cluster
+			.kixel()
+			.unwrap()
+			.tunnels()
+			.accept(Claim::new(path("svc")))
+			.unwrap();
+		settle().await;
+		assert!(remote.cost("live").is_some(), "the unpinned dial did not connect");
+		let dialed = dialer
+			.cluster
+			.kixel()
+			.unwrap()
+			.tunnels()
+			.dial(dial("svc"), None)
+			.await
+			.unwrap();
+		Tunnel::over(dialed, &accepts).await;
+
+		// [] -> [current] must replace the unpinned client with one carrying a leaf verifier.
+		let current = moq_tokio::tls::parse_fingerprint(&remote.fingerprint).unwrap();
+		target.send_modify(|target| {
+			target.fingerprints = [current].into_iter().collect();
+		});
+		settle().await;
+		assert!(
+			remote.cost("live").is_some(),
+			"pinning the current leaf dropped the tunnel"
+		);
+		let dialed = dialer
+			.cluster
+			.kixel()
+			.unwrap()
+			.tunnels()
+			.dial(dial("svc"), None)
+			.await
+			.unwrap();
+		let mut tunnel = Tunnel::over(dialed, &accepts).await;
+		let session_ids = || {
+			remote
+				.sessions
+				.list(&Filter::default())
+				.into_iter()
+				.map(|session| session.id)
+				.collect::<Vec<_>>()
+		};
+		let pinned_session_ids = session_ids();
+		assert_eq!(
+			pinned_session_ids.len(),
+			1,
+			"the pinned replacement was not the only live session"
+		);
+
+		// [current] -> [current, other] keeps the same connection and its tunnels.
+		let other = moq_tokio::tls::parse_fingerprint(&"11".repeat(32)).unwrap();
+		target.send_modify(|target| {
+			target.fingerprints = [current, other].into_iter().collect();
+		});
+		settle().await;
+		assert_eq!(
+			session_ids(),
+			pinned_session_ids,
+			"adding an allowed leaf redialed the session"
+		);
+		tunnel.crosses().await.unwrap();
+
+		// [current, other] -> [other] revokes the current session and its route.
+		target.send_modify(|target| {
+			target.fingerprints = [other].into_iter().collect();
+		});
+		settle().await;
+		assert!(
+			remote.cost("live").is_none(),
+			"the revoked current leaf kept the tunnel dial alive"
+		);
+		drop(tunnel);
+
+		// [other] -> [] takes the changed-dial path without a revocation abort.
+		target.send_modify(|target| target.fingerprints.clear());
+		settle().await;
+		assert!(
+			remote.cost("live").is_some(),
+			"unpinning the live leaf dropped the tunnel"
+		);
+		let dialed = dialer
+			.cluster
+			.kixel()
+			.unwrap()
+			.tunnels()
+			.dial(dial("svc"), None)
+			.await
+			.unwrap();
+		Tunnel::over(dialed, &accepts).await;
+
+		// A replacement carrying the revoked leaf must not be accepted after the change.
+		let admissions_before_revocation = remote.authority.0.lock().unwrap().leases.len();
+		let revoked = moq_tokio::tls::parse_fingerprint(&"00".repeat(32)).unwrap();
+		target.send_modify(|target| {
+			target.fingerprints = [revoked].into_iter().collect();
+		});
+		settle().await;
+		assert!(
+			remote.authority.0.lock().unwrap().leases.len() == admissions_before_revocation,
+			"the revoked leaf was accepted as a new session"
+		);
+		assert!(
+			remote.cost("live").is_none(),
+			"the revoked leaf kept the tunnel dial alive"
+		);
+	});
+}
+
+/// A relay with two leaves, and another that trusts both and is about to dial it.
+async fn renewing(net: &mut Net) -> (Relay, Relay) {
+	let remote = net.relay_with_identity(vec![], |_| {}).await;
+	for token in ["relay", "rotated"] {
+		remote.authority.grant(token, linked(grant(&[""], &[""])));
+	}
+	let dialer = net.relay_with_trust(vec![], |_| {}, &remote).await;
+	(dialer, remote)
+}
+
+/// A session of `a` with `b` retiring for a successor that never serves, as `peer` changes.
+async fn retiring(net: &mut Net, a: &Relay, b: &Relay, pins: &[[u8; 32]], peer: dial::PeerTarget) {
+	let link = a.cluster.dialed();
+	let connect = |target: &DialTarget| {
+		let dialer = a.cluster.dialer(target, &link, moq_net::NodeId::random());
+		let token = "relay".parse().unwrap();
+		let id = a.cluster.next_connection_id();
+		dialer.unwrap().unwrap().connect(id, vec![token])
+	};
+	let mut target = DialTarget::from_peer(&b.peer("relay")).unwrap();
+	target.fingerprints = pins.iter().copied().collect();
+	let mut leg = connect(&target);
+	settle().await;
+	leg.changed().await.unwrap();
+	assert_eq!(b.authority.admitted("relay"), 1, "the leg did not connect");
+
+	target.url = format!("moqt://{}/", net.host()).parse().unwrap();
+	let nowhere = connect(&target);
+	let dial = a.cluster.shared.nodes.dial(&target.key);
+	sim::spawn(async move {
+		let successor = nowhere.connecting.monitor();
+		leg.retire(Some(successor), peer, &dial, DRAIN).await;
+		// Whole, as its client closes with it.
+		drop(nowhere);
+	});
+	settle().await;
+	assert_eq!(b.sessions.list(&Filter::default()).len(), 1, "the leg left too soon");
+}
+
+/// A retiring session dialed without pins may be handed over to any trusted leaf, so one the peer
+/// does not allow is aborted as soon as it serves, with no change of the peer to prompt it.
+#[test]
+fn a_retiring_link_aborts_a_handover_to_a_revoked_leaf() {
+	run(|| async {
+		let mut net = Net::new();
+		let (a, b) = renewing(&mut net).await;
+		let [current, _] = b.leaves.pins();
+		let mut target = DialTarget::from_peer(&b.peer("relay")).unwrap();
+		target.fingerprints = [current].into();
+		let peer = tokio::sync::watch::Sender::new(target);
+		retiring(&mut net, &a, &b, &[], peer.subscribe()).await;
+
+		b.leaves.renew(true);
+		b.authority.reconnect("relay");
+		settle().await;
+		assert_eq!(b.authority.admitted("relay"), 1, "nothing was handed over");
+		let listed = b.sessions.list(&Filter::default());
+		assert!(listed.is_empty(), "the revoked leaf still serves: {listed:?}");
+	});
+}
+
+/// A retiring session keeps a verifier of its own, which must refuse a leaf the peer no longer
+/// allows before the dial presents a token to it, whether the leaf was revoked before or since.
+#[test]
+fn a_retiring_link_presents_nothing_to_a_revoked_leaf() {
+	run(|| async {
+		for before in [true, false] {
+			let mut net = Net::new();
+			let (a, b) = renewing(&mut net).await;
+			let [current, next] = b.leaves.pins();
+			let mut target = DialTarget::from_peer(&b.peer("relay")).unwrap();
+			target.fingerprints = match before {
+				true => [current].into(),
+				false => [current, next].into(),
+			};
+			let peer = tokio::sync::watch::Sender::new(target);
+			retiring(&mut net, &a, &b, &[current, next], peer.subscribe()).await;
+
+			if !before {
+				peer.send_modify(|target| target.fingerprints = [current].into());
+				settle().await;
+			}
+			b.leaves.renew(true);
+			b.authority.reconnect("relay");
+			settle().await;
+			assert!(b.leaves.renewed() > 0, "nothing met the revoked leaf, before: {before}");
+			let admitted = b.authority.admitted("relay");
+			assert_eq!(admitted, 0, "a revoked leaf was presented the token, before: {before}");
+		}
+	});
+}
+
+/// A session dialed without pins serves on until its pinned replacement does, but a token rotated
+/// meanwhile is for the replacement alone: the old one may be handed over to any trusted leaf.
+#[test]
+fn a_rotated_token_waits_for_the_pinned_link() {
+	run(|| async {
+		let mut net = Net::new();
+		let (a, b) = renewing(&mut net).await;
+		let target = tokio::sync::watch::Sender::new(DialTarget::from_peer(&b.peer("relay")).unwrap());
+		a.dial(&target);
+		settle().await;
+		assert_eq!(b.authority.admitted("relay"), 1, "the dial did not connect");
+
+		// The replacement meets the renewed leaf, which its pins refuse.
+		b.leaves.renew(true);
+		let [current, _] = b.leaves.pins();
+		target.send_modify(|target| target.fingerprints = [current].into());
+		settle().await;
+		target.send_modify(|target| target.token = Some("rotated".to_owned()));
+		settle().await;
+		assert!(b.leaves.renewed() > 0, "no replacement met the renewed leaf");
+		assert_eq!(b.sessions.list(&Filter::default()).len(), 1, "the allowed session left");
+		assert_eq!(b.authority.admitted("rotated"), 0, "the unpinned session presented it");
+
+		b.leaves.renew(false);
+		kio::clock::sleep(SETTLE * 6).await;
+		assert_eq!(
+			b.authority.admitted("rotated"),
+			1,
+			"the pinned session did not present it"
+		);
+		assert_eq!(
+			b.sessions.list(&Filter::default()).len(),
+			1,
+			"the old session outlived it"
+		);
+	});
+}
+
 /// Any host may join a LAN with no secret, so nothing it or this relay dials there carries a
 /// tunnel. One that proves it holds the secret is a relay like any other.
 #[test]
@@ -894,7 +1267,9 @@ fn a_lan_neighbour_carries_tunnels_only_by_a_secret() {
 				url: url.clone(),
 				urls: vec![url],
 				cost: None,
-				fingerprint: Some(relay.fingerprint.clone()),
+				fingerprints: [moq_tokio::tls::parse_fingerprint(&relay.fingerprint).unwrap()]
+					.into_iter()
+					.collect(),
 				lan: true,
 				upstream: false,
 				priority: lan.priority(),

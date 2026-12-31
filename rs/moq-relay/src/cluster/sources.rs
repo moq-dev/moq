@@ -10,7 +10,7 @@ use super::Config;
 use super::{
 	Cluster,
 	config::{LanAdvertise, LanConfig},
-	dial::{DialCommand, DialCommands, DialTarget, lan_verified, parse_peer_list},
+	dial::{DialCommand, DialCommands, DialTarget, lan_verified, parse_api_peer_list},
 	lan,
 	peer::{Peer, take_cost},
 };
@@ -239,7 +239,7 @@ impl Cluster {
 	pub(super) fn apply_peer_list(list: Vec<Peer>, commands: &DialCommands) {
 		// Dedupe on stable identity, while retaining the full dial configuration so a
 		// cost or credential update replaces the existing session.
-		let desired = match parse_peer_list(list) {
+		let desired = match parse_api_peer_list(list) {
 			Ok(desired) => desired,
 			Err(err) => {
 				tracing::warn!(%err, "invalid cluster.api.url peer list; keeping current peers");

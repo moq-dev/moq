@@ -1,6 +1,6 @@
 //! One peer dial: connecting, redialing, and renewing its session.
 
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, pin::Pin, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use futures_util::{FutureExt as _, StreamExt as _};
@@ -10,7 +10,7 @@ use tracing::Instrument as _;
 use super::Options;
 use super::{
 	Cluster,
-	dial::{DialTarget, DialersPhase, Held},
+	dial::{DialTarget, DialersPhase, Held, PeerTarget},
 	link::Dialed,
 	mesh::Dialer,
 	token::Credential,
@@ -35,6 +35,7 @@ pub(super) struct Leg {
 
 /// The peer's answer to tokens presented in band.
 type Answer = futures_util::future::BoxFuture<'static, moq_net::Result<()>>;
+type PeerClient = (moq_tokio::Client, Option<Held>, Option<moq_tokio::tls::LeafPins>);
 
 impl Leg {
 	/// Resolve once the observation changes, with an error once the connection ends.
@@ -93,32 +94,151 @@ impl Leg {
 		self.connecting.tokens().set(self.granted.clone());
 	}
 
+	/// Whether every dial of this leg refuses a leaf outside `pins`, so a secret set on it reaches
+	/// no other. A leg dialed without pins never does: its verifier cannot be narrowed.
+	fn honours(&self, pins: &BTreeSet<[u8; 32]>) -> bool {
+		pins.is_empty() || self.dialer.leaf_pins.is_some() || self.dialer.target.fingerprints == *pins
+	}
+
+	/// Hold later dials and the sessions already up to `pins`, which revoke nothing when empty.
+	///
+	/// The verifier comes first: a dial that passed it before then has a session to abort here, or
+	/// one still to be observed.
+	fn enforce(&mut self, pins: &BTreeSet<[u8; 32]>) {
+		if !pins.is_empty() {
+			self.set_pins(pins);
+			self.abort_revoked(pins);
+		}
+	}
+
+	fn set_pins(&mut self, pins: &BTreeSet<[u8; 32]>) {
+		if let Some(handle) = &self.dialer.leaf_pins {
+			let _ = handle.set(pins.iter().copied());
+			self.dialer.target.fingerprints = pins.clone();
+		}
+	}
+
+	fn abort_revoked(&self, pins: &BTreeSet<[u8; 32]>) {
+		if self.dialer.leaf_pins.is_none() && !self.dialer.target.lan {
+			// An unpinned reconnect loop cannot update its verifier. Keep an
+			// allowed live session until its pinned replacement serves, but stop
+			// the loop when it has no allowed live session to preserve.
+			let live = self.connecting.live();
+			if let Some(snapshot) = self.connecting.predecessor()
+				&& revoked(&snapshot, pins)
+			{
+				snapshot.abort(moq_net::SessionError::Internal.into());
+			}
+			if live.as_ref().is_none_or(|snapshot| revoked(snapshot, pins)) {
+				self.connecting.abort(moq_net::SessionError::Internal.into());
+			}
+			return;
+		}
+		for snapshot in [self.connecting.live(), self.connecting.predecessor()]
+			.into_iter()
+			.flatten()
+		{
+			if revoked(&snapshot, pins) {
+				snapshot.abort(moq_net::SessionError::Internal.into());
+			}
+		}
+	}
+
 	/// Drain a replaced session with an empty-URI GOAWAY, then clear it from `/nodes`.
 	///
 	/// It serves on until `successor`, if any, has heard all the peer claims, so nothing carried
 	/// here loses its way in between.
-	async fn retire(
+	///
+	/// Its reconnect loop runs until then, on a verifier that may be its own, so it follows the pins
+	/// of `peer` and answers for each session it hands over to.
+	pub(super) async fn retire(
 		mut self,
 		successor: Option<moq_tokio::connection::Monitor>,
+		mut peer: PeerTarget,
 		dial: &crate::nodes::Dial,
 		timeout: Duration,
 	) {
 		let deadline = kio::clock::now().saturating_add(timeout);
 		if let Some(successor) = successor {
-			tokio::select! {
-				biased;
-				// Its successor may end first, which leaves nothing to wait for.
-				_ = successor.synced() => {}
-				() = async { while self.serving() && self.changed().await.is_ok() {} } => {}
-				() = kio::clock::sleep_until(deadline) => {}
+			enum Event {
+				/// The leg may serve another session, or the peer allow other leaves.
+				Changed,
+				Done,
+			}
+			loop {
+				// Read anew each turn: the live leg may share the verifier, which an older set would widen.
+				let pins = peer.borrow_and_update().fingerprints.clone();
+				self.enforce(&pins);
+				if !self.serving() {
+					break;
+				}
+				let events = vec![
+					successor.synced().map(|_| Event::Done).boxed(),
+					self.changed()
+						.map(|changed| changed.map_or(Event::Done, |()| Event::Changed))
+						.boxed(),
+					peer.changed()
+						.map(|changed| changed.map_or(Event::Done, |()| Event::Changed))
+						.boxed(),
+					kio::clock::sleep_until(deadline).map(|()| Event::Done).boxed(),
+				];
+				// The events that lost are dropped here, along with their borrows.
+				let event = futures_util::future::select_all(events).await.0;
+				if let Event::Done = event {
+					break;
+				}
 			}
 		}
 		let timeout = deadline.saturating_duration_since(kio::clock::now());
-		if let Err(err) = self.connecting.drain(timeout).await {
+		let drain = self.connecting.start_drain(timeout);
+		let pins = peer.borrow_and_update().fingerprints.clone();
+		let snapshots = (drain.live_snapshot().cloned(), drain.predecessor_snapshot().cloned());
+		abort_snapshots(&snapshots, &pins);
+		let mut peer = peer;
+		let abort_updates = async move {
+			loop {
+				if peer.changed().await.is_err() {
+					std::future::pending::<()>().await;
+				}
+				let pins = peer.borrow_and_update().fingerprints.clone();
+				abort_snapshots(&snapshots, &pins);
+			}
+		};
+		let result = match futures_util::future::select(drain.finish().boxed(), abort_updates.boxed()).await {
+			futures_util::future::Either::Left((result, _)) => result,
+			futures_util::future::Either::Right(((), _)) => unreachable!("pin update watcher never returns"),
+		};
+		if let Err(err) = result {
 			tracing::debug!(%err, "replaced session did not leave before its drain deadline");
 		}
 		dial.observe(self.id, &self.connecting.monitor().state());
 		dial.retired(self.id);
+	}
+}
+
+/// A live snapshot is revoked when it has no authenticated identity or its leaf is outside the
+/// currently allowed set.
+fn revoked(snapshot: &moq_tokio::connection::Live, pins: &BTreeSet<[u8; 32]>) -> bool {
+	let Some(identity) = &snapshot.peer_identity else {
+		return true;
+	};
+	let Some(fingerprint) = identity.fingerprint() else {
+		return true;
+	};
+	moq_tokio::tls::parse_fingerprint(&fingerprint).map_or(true, |fingerprint| !pins.contains(&fingerprint))
+}
+
+fn abort_snapshots(
+	snapshots: &(Option<moq_tokio::connection::Live>, Option<moq_tokio::connection::Live>),
+	pins: &BTreeSet<[u8; 32]>,
+) {
+	if pins.is_empty() {
+		return;
+	}
+	for snapshot in [&snapshots.0, &snapshots.1].into_iter().flatten() {
+		if revoked(snapshot, pins) {
+			snapshot.abort(moq_net::SessionError::Internal.into());
+		}
 	}
 }
 
@@ -246,6 +366,7 @@ impl Cluster {
 		let mut shutdown = self.shared.shutdown.clone();
 
 		loop {
+			target = credential.target();
 			// A draining relay dials nothing new: its peers would only be drained again.
 			if shutdown.deadline().is_some() {
 				return Ok(());
@@ -269,7 +390,6 @@ impl Cluster {
 				() = shutdown.started() => return Ok(()),
 				// Without tunnels, this dial is dropped for another.
 				() = credential.moved(&target), if tunnels => {
-					target = credential.target();
 					redial = Redial::default();
 				}
 				() = kio::clock::sleep(wait) => {}
@@ -315,11 +435,31 @@ impl Cluster {
 		// One node for every session this attempt dials, so a replacement is the same peer
 		// reconnecting: routes learned on either stay off both.
 		let node = moq_net::NodeId::random();
-		let Some(dialer) = self.dialer(&target, &link, node)? else {
+		let Some(mut dialer) = self.dialer(&target, &link, node)? else {
 			return Ok(());
 		};
 
 		let mut presented = credential.current();
+		// `current` marks the peer target as seen. Read it again before opening the
+		// session so an update that landed during client construction is enforced by
+		// this attempt rather than waiting for the next watch notification.
+		let latest = credential.target();
+		if latest != target {
+			target = latest;
+			if !dialer.target.same_dial(&target) {
+				let Some(next) = self.dialer(&target, &link, node)? else {
+					return Ok(());
+				};
+				dialer = next;
+			} else {
+				if !target.fingerprints.is_empty()
+					&& let Some(pins) = &dialer.leaf_pins
+				{
+					let _ = pins.set(target.fingerprints.iter().copied());
+				}
+				dialer.target = target.clone();
+			}
+		}
 		let mut live = dialer.connect(id, presented.clone());
 		let mut renewal = Renewal::Settled;
 		// Spaces out replacements that keep failing, while the live session serves.
@@ -327,6 +467,12 @@ impl Cluster {
 		let mut retiring = futures_util::stream::FuturesUnordered::new();
 		let mut shutdown = self.shared.shutdown.clone();
 		loop {
+			if !target.fingerprints.is_empty() {
+				live.abort_revoked(&target.fingerprints);
+				if let Renewal::Replacing(next) = &renewal {
+					next.abort_revoked(&target.fingerprints);
+				}
+			}
 			dial.serving(live.id, &live.observation);
 			*connected |= live.observation.connects > 0;
 			// Whether the live session needs a replacement, dialed at the end of this turn.
@@ -354,7 +500,12 @@ impl Cluster {
 								let old = std::mem::replace(&mut live, *next);
 								tracing::info!("a session replacing the live one connected; draining the old one");
 								let successor = tunnels.then(|| live.connecting.monitor());
-								retiring.push(old.retire(successor, dial, shutdown.clients().drain_timeout));
+								retiring.push(old.retire(
+									successor,
+									credential.peer.clone(),
+									dial,
+									shutdown.clients().drain_timeout,
+								));
 								retry = Redial::default();
 							}
 							Ok(()) => dial.observe(next.id, &next.observation),
@@ -392,18 +543,54 @@ impl Cluster {
 				},
 				() = credential.changed() => {
 					let tokens = credential.current();
+					let next_target = credential.target();
+					let previous_target = target.clone();
+					let pins_changed = next_target.fingerprints != previous_target.fingerprints;
+					let mut force_replace = false;
+					if pins_changed {
+						target = next_target.clone();
+						if !next_target.fingerprints.is_empty() {
+							// Keep every existing pinned verifier current even when
+							// another dial field also requires a replacement.
+							live.set_pins(&next_target.fingerprints);
+							if let Renewal::Replacing(next) = &mut renewal {
+								next.set_pins(&next_target.fingerprints);
+							}
+						}
+						let can_update = !previous_target.fingerprints.is_empty()
+							&& !next_target.fingerprints.is_empty()
+							&& live.dialer.target.same_dial(&next_target);
+						if can_update {
+							live.dialer.target = next_target.clone();
+							if let Renewal::Replacing(next) = &mut renewal {
+								next.dialer.target = next_target.clone();
+							}
+						} else {
+							force_replace = true;
+						}
+						if !next_target.fingerprints.is_empty() {
+							live.abort_revoked(&next_target.fingerprints);
+							if let Renewal::Replacing(next) = &renewal {
+								next.abort_revoked(&next_target.fingerprints);
+							}
+						}
+					}
 					let rotated = tokens != presented;
 					presented = tokens;
 					// Without tunnels, this session is dropped for another.
-					let next = tunnels.then(|| credential.target()).filter(|next| !next.same_dial(&target));
-					if !rotated && next.is_none() {
+					let next = tunnels.then(|| next_target.clone()).filter(|next| !next.same_dial(&previous_target));
+					if !rotated && next.is_none() && !force_replace {
 						continue;
 					}
 					target = next.unwrap_or(target);
 					retry = Redial::default();
 					// Every later dial presents them, and the live session tries them in band.
-					let answer = rotated.then(|| live.present(&presented, tunnels)).flatten();
-					let stays = live.dialer.target.same_dial(&target);
+					// Not one whose dials may reach a leaf the peer does not allow: only its pinned
+					// replacement presents them.
+					let answer = (rotated && !force_replace && live.honours(&target.fingerprints))
+						.then(|| live.present(&presented, tunnels))
+						.flatten();
+					let stays = !force_replace && live.dialer.target.same_dial(&target);
 					match (answer, &renewal) {
 						// Back to what the live session is and has.
 						_ if tunnels && stays && live.granted == presented => {
@@ -443,7 +630,7 @@ impl Cluster {
 		// A replacement that published its session before the drain decides gets a GOAWAY
 		// too; one still connecting just stops.
 		if let Renewal::Replacing(leg) = renewal {
-			retiring.push(leg.retire(None, dial, shutdown.clients().drain_timeout));
+			retiring.push(leg.retire(None, credential.peer.clone(), dial, shutdown.clients().drain_timeout));
 		}
 		// Drained like an accepted session, so the peer hears GOAWAY and moves its
 		// routes before this relay goes, rather than seeing the link drop as a crash.
@@ -463,9 +650,14 @@ impl Cluster {
 
 	/// How to dial `target` for sessions of `link`, whose peer is `node`. `None` once the cluster
 	/// closes, or when its client can never reach it.
-	fn dialer(&self, target: &DialTarget, link: &Dialed, node: moq_net::NodeId) -> anyhow::Result<Option<Dialer>> {
+	pub(super) fn dialer(
+		&self,
+		target: &DialTarget,
+		link: &Dialed,
+		node: moq_net::NodeId,
+	) -> anyhow::Result<Option<Dialer>> {
 		let addrs = moq_tokio::Addrs::collect(target.addrs()).context("peer advertised no reachable address")?;
-		let Some((client, held)) = self.peer_client(&addrs, target)? else {
+		let Some((client, held, leaf_pins)) = self.peer_client(&addrs, target)? else {
 			return Ok(None);
 		};
 		let granted = target.granted()?;
@@ -512,29 +704,28 @@ impl Cluster {
 			target: target.clone(),
 			addrs,
 			client,
+			leaf_pins,
 			_held: held.map(Arc::new),
 		}))
 	}
 
 	/// The client to dial `target` with, and its hold on a client of its own. `None` once the
 	/// cluster closes, or when the client can never reach it.
-	fn peer_client(
-		&self,
-		addrs: &moq_tokio::Addrs,
-		target: &DialTarget,
-	) -> anyhow::Result<Option<(moq_tokio::Client, Option<Held>)>> {
+	fn peer_client(&self, addrs: &moq_tokio::Addrs, target: &DialTarget) -> anyhow::Result<Option<PeerClient>> {
 		// LAN peers need their own fingerprint, even on a shared listener.
 		let shared_client = match &*self.shared.dialers.lock() {
-			DialersPhase::Open(state) if !target.lan => state.shared_client.clone(),
+			DialersPhase::Open(state) if !target.lan && target.fingerprints.is_empty() => state.shared_client.clone(),
 			DialersPhase::Open(_) => None,
 			DialersPhase::Closing(_) => return Ok(None),
 		};
-		let (client, held) = match shared_client {
-			Some(shared) => (shared, None),
+		let (client, held, leaf_pins) = match shared_client {
+			Some(shared) => (shared, None, None),
 			None => {
-				let client = self.peer_config(true, Some(target))?.init()?;
+				let config = self.peer_config(true, Some(target))?;
+				let leaf_pins = config.tls.as_ref().and_then(|tls| tls.leaf_pins.clone());
+				let client = config.init()?;
 				let held = self.shared.dialers.hold(&client, &target.key)?;
-				(client, Some(held))
+				(client, Some(held), leaf_pins)
 			}
 		};
 
@@ -549,7 +740,7 @@ impl Cluster {
 			tracing::warn!(%err, "cluster peer can't be dialed; skipping it");
 			return Ok(None);
 		}
-		Ok(Some((client, held)))
+		Ok(Some((client, held, leaf_pins)))
 	}
 
 	/// Peer settings from the dial template, with the [`Options::peer`] QUIC
@@ -595,10 +786,19 @@ impl Cluster {
 				.copied()
 				.collect();
 		}
-		if let Some(fingerprint) = target.and_then(|target| target.fingerprint.as_deref()) {
+		if let Some(target) = target.filter(|target| !target.lan && !target.fingerprints.is_empty()) {
+			let mut pinned = config.resolve_tls()?;
+			anyhow::ensure!(
+				!matches!(pinned.trust, moq_tokio::tls::Trust::Insecure),
+				"a configured fingerprint cannot be combined with tls.insecure"
+			);
+			pinned.leaf_pins = Some(moq_tokio::tls::LeafPins::new(target.fingerprints.iter().copied())?);
+			config.connect.tls = Default::default();
+			config.tls = Some(pinned);
+		} else if let Some(target) = target.filter(|target| target.lan && !target.fingerprints.is_empty()) {
 			let mut pinned = moq_tokio::tls::Connect::default();
 			pinned.provider = config.resolve_tls()?.provider;
-			pinned.trust = moq_tokio::tls::Trust::fingerprints([fingerprint])?;
+			pinned.trust = moq_tokio::tls::Trust::Fingerprints(target.fingerprints.iter().copied().collect());
 			config.connect.tls = Default::default();
 			config.tls = Some(pinned);
 		}

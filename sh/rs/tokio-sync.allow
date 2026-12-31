@@ -42,7 +42,7 @@ rs/moq-relay/src/cluster/beside.rs 3 predates this list: `oneshot`, `select!`
 rs/moq-relay/src/cluster/dial.rs 7 predates this list: `watch`, `select!`
 rs/moq-relay/src/cluster/link.rs 1 predates this list: `select!`
 rs/moq-relay/src/cluster/mesh.rs 1 predates this list: `watch`
-rs/moq-relay/src/cluster/remote.rs 4 predates this list: `select!`
+rs/moq-relay/src/cluster/remote.rs 3 predates this list: `select!`
 rs/moq-relay/src/cluster/start.rs 1 predates this list: `select!`
 rs/moq-relay/src/cluster/token.rs 6 predates this list: `watch`, `select!`
 rs/moq-relay/src/connection.rs 4 predates this list: `select!`

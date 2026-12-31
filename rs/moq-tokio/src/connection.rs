@@ -1035,6 +1035,7 @@ pub struct Snapshot {
 
 /// A snapshot of the session serving at [`Connection::live`], including during handover.
 /// Keeping it neither holds the session open nor follows it to a replacement.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Live {
 	/// Protocol negotiated by this session.
@@ -1054,6 +1055,17 @@ pub struct Live {
 }
 
 impl Live {
+	fn same_session(&self, other: &Self) -> bool {
+		self.session.ptr_eq(&other.session)
+	}
+
+	/// Abort only the session represented by this snapshot.
+	pub fn abort(&self, err: moq_net::Error) {
+		if let Some(session) = self.session.upgrade() {
+			session.abort(err);
+		}
+	}
+
 	/// Consume directly without prior announcements or discovery. See [`moq_net::Session::consume_broadcast`].
 	/// The broadcast ends with this session. Take a fresh snapshot after reconnecting.
 	pub fn consume_broadcast(
@@ -1141,6 +1153,16 @@ pub struct Connecting {
 }
 
 impl Connecting {
+	/// Snapshot the session currently serving, if the first dial has connected.
+	pub fn live(&self) -> Option<Live> {
+		self.connection.live()
+	}
+
+	/// Snapshot the session this connection is replacing, if a GOAWAY handover is in progress.
+	pub fn predecessor(&self) -> Option<Live> {
+		self.connection.predecessor()
+	}
+
 	/// Poll until the first session is established, with the [`Connection`] it serves on.
 	///
 	/// `Ready(Ok)` once a session is established, even if a one-shot session has already
@@ -1179,6 +1201,13 @@ impl Connecting {
 	/// that establishes after it is aborted, never published.
 	pub async fn drain(&self, timeout: Duration) -> crate::Result<()> {
 		self.connection.clone().drain(timeout).await
+	}
+
+	/// Stop the reconnect loop and prepare a drain, capturing the live and predecessor snapshots
+	/// under the same lock as the stop decision. Inspect the snapshots before awaiting
+	/// [`Drain::finish`].
+	pub fn start_drain(&self, timeout: Duration) -> Drain {
+		self.connection.clone().drain_start(timeout)
 	}
 
 	/// See [`Connection::hold`].
@@ -1286,6 +1315,70 @@ fn poll_released(
 #[must_use = "the drain may close the idle session once this drops"]
 pub struct Hold {
 	holds: kio::Producer<usize>,
+}
+
+/// A stopped connection whose captured sessions are still being drained.
+///
+/// The snapshots are taken atomically with stopping the reconnect loop. This lets a caller revoke
+/// a session immediately without a reconnect publication racing between inspection and stop.
+#[must_use = "call finish() to complete the drain"]
+pub struct Drain {
+	live: Option<Live>,
+	predecessor: Option<Live>,
+	session: Option<moq_net::Session>,
+	predecessor_session: Option<(moq_net::Session, kio::clock::Instant)>,
+	holds: kio::Consumer<usize>,
+	deadline: kio::clock::Instant,
+	timeout: Duration,
+	running: Option<Arc<Shared>>,
+}
+
+impl Drain {
+	/// The session snapshot that was serving when the loop stopped.
+	pub fn live_snapshot(&self) -> Option<&Live> {
+		self.live.as_ref()
+	}
+
+	/// The session snapshot draining behind the serving replacement, if any.
+	pub fn predecessor_snapshot(&self) -> Option<&Live> {
+		match (&self.live, &self.predecessor) {
+			(Some(live), Some(predecessor)) if live.same_session(predecessor) => None,
+			_ => self.predecessor.as_ref(),
+		}
+	}
+
+	/// Finish the GOAWAY drain and release the stopped connection's resources.
+	pub async fn finish(mut self) -> crate::Result<()> {
+		let holds = &self.holds;
+		let timeout = self.timeout;
+		let deadline = self.deadline;
+		let session = async move {
+			let Some(session) = self.session.take() else {
+				return Ok(());
+			};
+			if let Err(err) = session.goaway(moq_net::goaway::Goaway::new().with_timeout(Some(timeout))) {
+				tracing::warn!(%err, "failed to drain session");
+			}
+			let abort = session.clone();
+			tokio::select! {
+				biased;
+				_ = session.closed() => Ok(()),
+				() = kio::clock::sleep_until(deadline) => {
+					abort.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
+					session.closed().await;
+					Err(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout))
+				}
+				() = kio::wait(|waiter| poll_released(holds, waiter, |waiter| session.poll_idle(waiter))) => {
+					tracing::debug!("drained session carries nothing; closing");
+					close_by(session, deadline).await
+				}
+			}
+		};
+		let predecessor = close_predecessor(self.predecessor_session.take());
+		let (session, predecessor) = crate::runtime::scope(async { tokio::join!(session, predecessor) }).await;
+		drop(self.running.take());
+		Ok(session.and(predecessor)?)
+	}
 }
 
 impl Drop for Hold {
@@ -1553,38 +1646,30 @@ impl Connection {
 	/// code, the close's result when the session went idle first, and
 	/// [`moq_net::SessionError::GoawayTimeout`] when `timeout` closed the session.
 	pub async fn drain(self, timeout: Duration) -> crate::Result<()> {
-		let deadline = kio::clock::now().saturating_add(timeout);
+		self.drain_start(timeout).finish().await
+	}
+
+	/// Stop the loop and capture its live and predecessor snapshots atomically before draining.
+	pub fn start_drain(self, timeout: Duration) -> Drain {
+		self.drain_start(timeout)
+	}
+
+	/// Stop the loop and capture its sessions and snapshots under one lock.
+	fn drain_start(self, timeout: Duration) -> Drain {
+		let running = self.task.running.upgrade();
 		let holds = self.task.holds.consume();
-		self.end(|session, predecessor| {
-			// One finishing beside its replacement closes by its handover deadline, but no later
-			// than this drain's.
-			let predecessor = predecessor.map(|(predecessor, handover)| (predecessor, handover.min(deadline)));
-			let session = async move {
-				let Some(session) = session else {
-					return Ok(());
-				};
-				// A client never names a redirect, and the loop that could send another is
-				// stopped, so neither error is reachable; the deadline closes it regardless.
-				if let Err(err) = session.goaway(moq_net::goaway::Goaway::new().with_timeout(Some(timeout))) {
-					tracing::warn!(%err, "failed to drain session");
-				}
-				tokio::select! {
-					biased;
-					_ = session.closed() => Ok(()),
-					() = kio::clock::sleep_until(deadline) => {
-						session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
-						session.closed().await;
-						Err(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout))
-					}
-					() = kio::wait(|waiter| poll_released(&holds, waiter, |waiter| session.poll_idle(waiter))) => {
-						tracing::debug!("drained session carries nothing; closing");
-						close_by(session, deadline).await
-					}
-				}
-			};
-			(session, predecessor)
-		})
-		.await
+		let (live, predecessor, session, predecessor_session) = self.stop_with_snapshots();
+		let deadline = kio::clock::now().saturating_add(timeout);
+		Drain {
+			live,
+			predecessor,
+			session,
+			predecessor_session: predecessor_session.map(|(session, handover)| (session, handover.min(deadline))),
+			holds,
+			deadline,
+			timeout,
+			running,
+		}
 	}
 
 	/// [`stop`](Self::stop) the loop, then run `end`'s close of the live session beside the
@@ -1620,6 +1705,11 @@ impl Connection {
 		Option<(moq_net::Session, kio::clock::Instant)>,
 	) {
 		// Refuse redials and take the sessions under one lock: see [`CloseGuard`].
+		let (_, _, session, predecessor) = self.stop_with_snapshots();
+		(session, predecessor)
+	}
+
+	fn stop_with_snapshots(&self) -> StopSnapshots {
 		let taken = {
 			let mut closed = self.task.closed.lock().unwrap();
 			let previous = std::mem::replace(
@@ -1627,7 +1717,25 @@ impl Connection {
 				CloseState::Closed(moq_net::Error::Stream(moq_net::StreamError::Cancel)),
 			);
 			let state = self.state.read();
+			let live_snapshot = state.lifecycle.live().map(|live| Live {
+				version: live.session.version(),
+				transport: live.info.transport,
+				stats: live.session.stats(),
+				observed_address: live.observed_address,
+				peer_identity: live.info.identity.clone(),
+				draining: live.session.draining(),
+				session: Arc::downgrade(&live.session),
+			});
 			let session = state.lifecycle.live().map(|live| (*live.session).clone());
+			let predecessor_snapshot = state.lifecycle.predecessor().map(|predecessor| Live {
+				version: predecessor.session.version(),
+				transport: predecessor.info.transport,
+				stats: predecessor.session.stats(),
+				observed_address: None,
+				peer_identity: predecessor.info.identity.clone(),
+				draining: predecessor.session.draining(),
+				session: Arc::downgrade(&predecessor.session),
+			});
 			let predecessor = state
 				.lifecycle
 				.predecessor()
@@ -1645,7 +1753,7 @@ impl Connection {
 					drop(dial.close(crate::quic::driver::VarInt::from_u32(0), "client shutdown"));
 				}
 			}
-			(session, predecessor)
+			(live_snapshot, predecessor_snapshot, session, predecessor)
 		};
 		self.task.handle.abort();
 		taken
@@ -1965,6 +2073,28 @@ impl Connection {
 		})
 	}
 
+	/// Snapshot the session draining behind the live replacement, if any.
+	pub fn predecessor(&self) -> Option<Live> {
+		let state = self.state.read();
+		let predecessor = state.lifecycle.predecessor()?;
+		if state
+			.lifecycle
+			.live()
+			.is_some_and(|live| Arc::ptr_eq(&live.session, &predecessor.session))
+		{
+			return None;
+		}
+		Some(Live {
+			version: predecessor.session.version(),
+			transport: predecessor.info.transport,
+			stats: predecessor.session.stats(),
+			observed_address: None,
+			peer_identity: predecessor.info.identity.clone(),
+			draining: predecessor.session.draining(),
+			session: Arc::downgrade(&predecessor.session),
+		})
+	}
+
 	/// A consumer for the live session's estimated send bitrate, mirroring
 	/// [`moq_net::Session::send_bandwidth`].
 	///
@@ -2054,6 +2184,13 @@ impl Connection {
 		}
 	}
 }
+
+type StopSnapshots = (
+	Option<Live>,
+	Option<Live>,
+	Option<moq_net::Session>,
+	Option<(moq_net::Session, kio::clock::Instant)>,
+);
 
 /// A dial in flight.
 pub(crate) type Handshake = dyn Future<Output = crate::Result<crate::client::Dialed>> + Send;
@@ -3641,6 +3778,10 @@ mod tests {
 		while !matches!(state.phase, Phase::Migrating { .. }) {
 			state = kio::clock::timeout(WAIT, watch.changed()).await.unwrap().unwrap();
 		}
+		assert!(
+			connection.predecessor().is_none(),
+			"the serving session is not yet a predecessor"
+		);
 
 		let started = kio::clock::now();
 		let drained = tokio::spawn(crate::runtime::boxed(connection.drain(DRAIN)));
@@ -3658,6 +3799,38 @@ mod tests {
 			"the drain timeout did not close the session"
 		);
 		assert!(started.elapsed() >= DRAIN, "closed after {:?}", started.elapsed());
+	}
+
+	/// The stop decision captures the published session under its close lock, so a caller can
+	/// revoke that exact session before the drain sends a GOAWAY. The ordinary live view remains
+	/// readable through a clone, which is why a pre-stop snapshot alone cannot prove capture.
+	#[tokio::test]
+	async fn atomic_drain_snapshot_captures_a_just_published_session_before_goaway() {
+		kio::clock::host_time();
+		const WAIT: Duration = Duration::from_secs(10);
+		let origin = crate::origin::spawn();
+		let (addr, mut accepted, _task) = serve(origin).await;
+		let connecting = client().connect(url(&format!("tcp://{addr}/")));
+		// Negative control: before the first publication there is no session for a
+		// pre-stop live snapshot to capture.
+		assert!(
+			connecting.live().is_none(),
+			"the pre-publication snapshot must be empty"
+		);
+		let connection = connecting.clone().await.unwrap();
+		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
+		assert!(connection.live().is_some());
+		// The session was published immediately before retirement. The stop lock
+		// must capture that exact publication before it can be drained.
+		let drain = connecting.start_drain(Duration::from_secs(5));
+		assert!(
+			connection.live().is_some(),
+			"negative control: stopping leaves the ordinary live view observable through a clone"
+		);
+		let snapshot = drain.live_snapshot().expect("stop captured the published live session");
+		snapshot.abort(moq_net::SessionError::Internal.into());
+		kio::clock::timeout(WAIT, session.closed()).await.unwrap();
+		let _ = drain.finish().await;
 	}
 
 	/// A drained session that a peer relay keeps serving closes once nothing reads through

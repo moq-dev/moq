@@ -146,7 +146,7 @@ See [Authentication](/bin/relay/auth).
 
 ```toml
 [cluster]
-connect = ["https://us-east.example.com/?cost=10"]   # Peer URLs or {url, cost, priority, token, upstream, root, import, export, mounts, dial, accept, push, listen}.
+connect = ["https://us-east.example.com/?cost=10"]   # Peer URLs or {url, cost, priority, token, upstream, fingerprints, root, import, export, mounts, dial, accept, push, listen}.
 node = "https://us-west.example.com/"                # This relay's own URL (skipped when present in shared peer lists).
 token = "cluster.jwt"                                # Shared JWT file for peers without an inline token.
 # tier = "edge"                                      # Stats tier for dialed links and LAN peers.

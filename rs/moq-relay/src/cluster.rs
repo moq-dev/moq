@@ -335,7 +335,8 @@ impl Cluster {
 	/// [`Options::peer`] QUIC limits. Static and API peers share a client. Every
 	/// redial reuses the [`dialer`](Self::with_dialer)'s socket or a fixed bind
 	/// port. An ephemeral bind can change after failed attempts. Without a dialer,
-	/// each LAN dial takes its own ephemeral port.
+	/// each LAN dial takes its own ephemeral port. Pinned peers use their own ephemeral port beside
+	/// a fixed `[connect]` bind.
 	///
 	/// A peer is handed only `cluster.token` or its own `token`.
 	///
