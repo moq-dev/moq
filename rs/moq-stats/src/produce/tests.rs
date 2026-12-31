@@ -49,6 +49,25 @@ async fn prefix_tracks_are_reclaimed_when_the_reader_leaves() {
 }
 
 #[kio::test]
+async fn prefix_tracks_respect_the_bucket_cap() {
+	let registry = Registry::new(
+		moq_net::stats::Config::new()
+			.with_exclude(".stats".parse().unwrap())
+			.with_max_buckets(1),
+	);
+	let (origin, _driver) = origin::Producer::new(origin::Config::default());
+	let mut drain = drain(registry, origin);
+	let now = kio::clock::now();
+	drain.collect_at(now, false);
+	let stamp = drain.stamp(now);
+	let node = drain.node.as_mut().expect("node announced");
+	node.adopt_prefix(&drain.report, Path::from_static("first"), None, drain.tick, stamp);
+	node.adopt_prefix(&drain.report, Path::from_static("second"), None, drain.tick, stamp);
+	assert_eq!(node.prefixes.len(), 1);
+	assert!(node.prefixes.contains_key("first"));
+}
+
+#[kio::test]
 async fn depth_zero_bucket_track_lives_through_idle_drains() {
 	let registry = Registry::new(moq_net::stats::Config::new().with_exclude(".stats".parse().unwrap()));
 	let (origin, _driver) = origin::Producer::new(origin::Config::default());

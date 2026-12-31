@@ -794,6 +794,8 @@ struct NodePublisher {
 	totals: TotalsTrack,
 	/// Held prefix tracks, keyed by broadcast prefix. A `String` key, so a
 	/// drain looks each row's ancestors up by `&str` without allocating.
+	/// The number of held prefix tracks is capped by `max_buckets`, so requests
+	/// cannot force an unbounded per-drain prefix scan.
 	prefixes: HashMap<String, PrefixTrack>,
 	/// Each live bucket's track, keyed by bucket.
 	buckets: HashMap<String, BucketTrack>,
@@ -1576,6 +1578,13 @@ impl NodePublisher {
 	fn adopt_prefix(&mut self, report: &Report, path: Path, request: Option<track::Request>, tick: u64, stamp: Stamp) {
 		// Defensive only, as in the other track adopters.
 		if self.prefixes.contains_key(path.as_str()) {
+			if let Some(request) = request {
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+			}
+			return;
+		}
+		if self.prefixes.len() >= self.max_buckets {
+			tracing::warn!(max_buckets = self.max_buckets, prefix = %path, "stats prefix track limit reached");
 			if let Some(request) = request {
 				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 			}

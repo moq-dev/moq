@@ -3,9 +3,32 @@ import * as z from "zod/mini";
 // A missing counter reads as zero, so a newer relay can add counters and an older one can omit them.
 const count = z.number().check(z.nonnegative(), z.refine(Number.isInteger));
 const counter = z._default(count, 0);
+const announced = z.number().check(z.int(), z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER));
 // A missing nested object reads as all zeros. Every field defaults, so `{}` is a valid input,
 // which the generic shape cannot show the type checker.
 const zeros = <S extends z.core.$ZodLooseShape>(shape: S) => z.prefault(z.object(shape), {} as never);
+const mapSchema = <T extends z.ZodMiniType>(entry: T) =>
+	z.pipe(
+		// z.record drops an own `__proto__` key. Object.entries plus fromEntries
+		// keeps it as ordinary JSON data while still validating every value.
+		z.custom<Record<string, unknown>>(
+			(value) => typeof value === "object" && value !== null && !Array.isArray(value),
+		),
+		z.transform((raw, ctx) => {
+			const kept: [string, z.infer<T>][] = [];
+			for (const [key, value] of Object.entries(raw)) {
+				const result = entry.safeParse(value);
+				if (result.success) kept.push([key, result.data]);
+				else
+					ctx.issues.push({
+						code: "custom",
+						message: `invalid map entry ${key}: ${result.error.message}`,
+						input: value,
+					});
+			}
+			return Object.fromEntries(kept) as Record<string, z.infer<T>>;
+		}),
+	);
 
 const content = { bytes: counter, frames: counter, groups: counter };
 
@@ -138,7 +161,7 @@ export const TotalsSchema = zeros({ publisher: TrafficSchema, subscriber: Traffi
  * When each side of a bucket's path began holding it announced, in Unix milliseconds; a side that
  * holds none is absent.
  */
-export const AnnouncedSchema = zeros({ publisher: z.optional(z.number()), subscriber: z.optional(z.number()) });
+export const AnnouncedSchema = zeros({ publisher: z.optional(announced), subscriber: z.optional(announced) });
 
 /** Egress and ingress for one part of a prefix or one broadcast path, and since when a path is announced. */
 export const UsageSchema = zeros({
@@ -154,7 +177,7 @@ export const PrefixSchema = zeros({
 	publisher: TrafficSchema,
 	subscriber: TrafficSchema,
 	self: UsageSchema,
-	children: z._default(z.record(z.string(), UsageSchema), {}),
+	children: z._default(mapSchema(UsageSchema), {}),
 });
 
 /** One tier's counters for a bucket: its totals for the run, then live per-path traffic and per-label sessions. */
@@ -162,12 +185,12 @@ export const BucketSchema = zeros({
 	publisher: TrafficSchema,
 	subscriber: TrafficSchema,
 	sessions: PresenceSchema,
-	paths: z._default(z.record(z.string(), UsageSchema), {}),
-	labels: z._default(z.record(z.string(), PresenceSchema), {}),
+	paths: z._default(mapSchema(UsageSchema), {}),
+	labels: z._default(mapSchema(PresenceSchema), {}),
 });
 
 // Keyed by tier label, `""` for the default tier.
-const tiers = <T extends z.ZodMiniType>(entry: T) => z.record(z.string(), entry);
+const tiers = <T extends z.ZodMiniType>(entry: T) => mapSchema(entry);
 
 /** A frame off the totals track, keyed by tier label. */
 export const TotalsFrameSchema = tiers(TotalsSchema);

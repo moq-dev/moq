@@ -6,6 +6,7 @@
 //! one merged frame per track, so a downstream sees a project's whole live
 //! traffic as if it came from a single node.
 
+use std::collections::BTreeSet;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -530,12 +531,29 @@ trait Shape: Default {
 	/// Add this contribution to `acc`.
 	fn contribute(&self, acc: &mut Self::Merged);
 
+	/// Add the portion that is still live. Sticky counters remain visible after
+	/// departure, while live-only maps such as bucket paths do not.
+	fn contribute_live(&self, acc: &mut Self::Merged, _live_paths: &BTreeSet<(String, String)>) {
+		self.contribute(acc);
+	}
+
 	/// Forget the contribution, once it has folded into the retired total.
 	fn clear(&mut self);
 
 	/// Whether `frame` comes from a restarted producer rather than the one this
 	/// contribution was read from.
 	fn restarted(&self, frame: &Self::Frame) -> bool;
+
+	/// Add keys still reported by this node, including a stale reader that remains announced.
+	fn live_keys(&self, _keys: &mut BTreeSet<(String, String)>) {}
+
+	/// Drop retired state that no longer has a live node reporting it.
+	fn prune_retired<'a>(retired: &mut Self::Merged, live: impl Iterator<Item = &'a Self>)
+	where
+		Self: 'a,
+	{
+		let _ = (retired, live);
+	}
 }
 
 /// One node's fold of a keyed frame of [`Mergeable`] values.
@@ -619,6 +637,14 @@ impl<V: Mergeable, K: Ord + Clone> Keyed<V, K> {
 					false => value.clone(),
 				},
 			);
+		}
+	}
+
+	fn live_each(&self, mut f: impl FnMut(&K, &V)) {
+		if !self.stale {
+			for (key, value) in self.last.iter().flatten() {
+				f(key, value);
+			}
 		}
 	}
 
@@ -728,6 +754,25 @@ impl Shape for Bucketed {
 		});
 	}
 
+	fn contribute_live(&self, acc: &mut Self::Merged, live_paths: &BTreeSet<(String, String)>) {
+		self.totals.each(|tier, totals| {
+			let bucket = acc.entry(tier.clone()).or_default();
+			bucket.publisher.add(totals.publisher);
+			bucket.subscriber.add(totals.subscriber);
+			bucket.sessions.add(totals.sessions);
+		});
+		self.paths.each(|(tier, path), usage| {
+			if !self.paths.stale || live_paths.contains(&(tier.clone(), path.clone())) {
+				let bucket = acc.entry(tier.clone()).or_default();
+				bucket.paths.entry(path.clone()).or_default().add(usage);
+			}
+		});
+		self.labels.each(|(tier, label), gauge| {
+			let bucket = acc.entry(tier.clone()).or_default();
+			bucket.labels.entry(label.clone()).or_default().add(gauge.0);
+		});
+	}
+
 	fn clear(&mut self) {
 		self.epoch = None;
 		self.totals.forget();
@@ -738,6 +783,32 @@ impl Shape for Bucketed {
 	/// A restarted node mints a new epoch for every bucket track.
 	fn restarted(&self, frame: &BucketFrame) -> bool {
 		self.epoch.as_ref().is_some_and(|epoch| *epoch != frame.epoch)
+	}
+
+	fn live_keys(&self, keys: &mut BTreeSet<(String, String)>) {
+		self.paths.live_each(|key, _| {
+			keys.insert(key.clone());
+		});
+		if self.paths.stale {
+			for (key, _) in self.paths.last.iter().flatten() {
+				keys.insert(key.clone());
+			}
+		}
+	}
+
+	fn prune_retired<'a>(retired: &mut Self::Merged, live: impl Iterator<Item = &'a Self>)
+	where
+		Self: 'a,
+	{
+		let mut paths = BTreeSet::new();
+		for shape in live {
+			shape.live_keys(&mut paths);
+		}
+		for (tier, bucket) in retired.iter_mut() {
+			bucket
+				.paths
+				.retain(|path, _| paths.contains(&(tier.clone(), path.clone())));
+		}
 	}
 }
 
@@ -1054,6 +1125,13 @@ impl<S: Shape> Merged<S> {
 				true
 			}
 		});
+		S::prune_retired(
+			&mut self.retired,
+			self.nodes
+				.values()
+				.filter(|node| node.departed.is_none())
+				.map(|node| &node.shape),
+		);
 		// Release a churn peak's buckets: walking a map costs its capacity, so a
 		// map that once held thousands of nodes would slow every frame.
 		if self.nodes.capacity() > 4 * self.nodes.len().max(16) {
@@ -1165,9 +1243,13 @@ impl<S: Shape> Merged<S> {
 
 	/// Sum the retired total and every node's contribution, per key.
 	fn merged(&self) -> S::Merged {
+		let mut live_paths = BTreeSet::new();
+		for node in self.nodes.values().filter(|node| node.departed.is_none()) {
+			node.shape.live_keys(&mut live_paths);
+		}
 		let mut acc = self.retired.clone();
 		for node in self.nodes.values() {
-			node.shape.contribute(&mut acc);
+			node.shape.contribute_live(&mut acc, &live_paths);
 		}
 		acc
 	}

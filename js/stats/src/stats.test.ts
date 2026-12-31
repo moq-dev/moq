@@ -5,9 +5,12 @@ import * as Json from "@moq/json";
 import { type Broadcast, Origin, Path, Time } from "@moq/net";
 import { defined } from "./defined.test-util.ts";
 import {
+	AnnouncedSchema,
+	BucketFrameSchema,
 	bucketTrack,
 	Consumer,
 	Nodes,
+	PrefixFrameSchema,
 	PresenceSchema,
 	parseBucketTrack,
 	parseNodePath,
@@ -20,6 +23,26 @@ test("rejects ambiguous epochs and invalid counters", () => {
 	for (const epoch of ["", "a/b"]) expect(() => bucketTrack("my-bucket", epoch)).toThrow();
 	expect(TrafficSchema.parse({ bytes: 2 ** 60 }).bytes).toBe(2 ** 60);
 	for (const bytes of [-1, 0.5, Infinity]) expect(TrafficSchema.safeParse({ bytes }).success).toBe(false);
+});
+
+test("validates announced timestamps and preserves __proto__ map keys", () => {
+	for (const value of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, Infinity]) {
+		expect(AnnouncedSchema.safeParse({ publisher: value }).success).toBe(false);
+	}
+	expect(AnnouncedSchema.parse({ publisher: Number.MAX_SAFE_INTEGER }).publisher).toBe(Number.MAX_SAFE_INTEGER);
+
+	const frame = JSON.parse(
+		'{"__proto__":{"children":{"__proto__":{"publisher":{"bytes":1}}}},"tiers":{"__proto__":{"paths":{"__proto__":{"publisher":{"bytes":2}}},"labels":{"__proto__":{"sessions_started":3}}}}}',
+	);
+	const prefix = PrefixFrameSchema.parse(frame);
+	const prefixProto = Object.getOwnPropertyDescriptor(prefix, "__proto__")?.value;
+	expect(Object.hasOwn(prefix, "__proto__")).toBe(true);
+	expect(Object.hasOwn(prefixProto.children, "__proto__")).toBe(true);
+	const bucket = BucketFrameSchema.parse({ epoch: "e1", tiers: frame.tiers });
+	const tierProto = Object.getOwnPropertyDescriptor(bucket.tiers, "__proto__")?.value;
+	expect(Object.hasOwn(bucket.tiers, "__proto__")).toBe(true);
+	expect(Object.hasOwn(tierProto.paths, "__proto__")).toBe(true);
+	expect(Object.hasOwn(tierProto.labels, "__proto__")).toBe(true);
 });
 
 // A scale-less snapshot write names the group it opens; keys only have to increase.
