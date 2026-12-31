@@ -42,11 +42,9 @@ pub struct Config {
 	/// Offer JPEG previews from the shared video decode on demand. Off by default.
 	pub thumbnail: bool,
 
-	/// Candidate output renditions, lowest first. Never upscale. Rungs must
-	/// undercut the known source bitrate, and at equal size need a known bitrate
-	/// to undercut, except when converting fields to progressive video. A codec
-	/// fallback (see [`Self::codec_fallback`]) is kept at the source's
-	/// size and any bitrate.
+	/// Candidate output renditions, lowest first. Never upscale. Smaller rungs fit at
+	/// any bitrate. At equal size a rung must undercut a known source bitrate,
+	/// convert fields to progressive video or serve as a [codec fallback](Self::codec_fallback).
 	///
 	/// Filtering drops rungs but never reorders them, so the surviving ladder is
 	/// still ascending. Build it with [`Ladder::new`](crate::Ladder::new), which

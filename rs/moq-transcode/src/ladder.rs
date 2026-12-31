@@ -228,9 +228,9 @@ impl Ladder {
 	/// `video`, so a capped rung that a transcode leaves out for groups too short to meet its
 	/// cap still appears here.
 	///
-	/// Except for [codec fallbacks](ResolveOptions::codec_fallback), smaller rungs must
-	/// undercut any advertised source bitrate. At equal resolution a rung must undercut
-	/// a known bitrate or convert interlaced video to progressive.
+	/// Smaller rungs fit at any bitrate. At equal resolution a rung must undercut a
+	/// known source bitrate, convert interlaced video to progressive or serve as a
+	/// [codec fallback](ResolveOptions::codec_fallback).
 	pub fn resolve<'a>(&self, video: &'a hang::catalog::Video, options: &ResolveOptions) -> Option<Plan<'a>> {
 		let (name, rungs) = self.plan(video, options)?;
 		Some(Plan {

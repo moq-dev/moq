@@ -434,10 +434,9 @@ fn is_supported_av1(av1: &AV1) -> bool {
 }
 
 /// Resolve the configured rungs against the source: derive geometry from the
-/// source aspect ratio and drop any rung larger than the source. A rung is also
-/// dropped at or above the source's known bitrate, or at its resolution with its
-/// bitrate unknown, unless it is a progressive replacement at source resolution
-/// or a [`fallback`], which serves players that can't decode the source at all.
+/// source aspect ratio and drop any rung larger than the source. Only a rung at
+/// source resolution must undercut a known source bitrate, unless it is a
+/// progressive replacement or a [`fallback`].
 /// A rung with a frame rate cap is dropped while the source's rate is unknown.
 ///
 /// The names are placeholders: [`Names`] decides whether a rung keeps the name
@@ -519,13 +518,11 @@ pub(crate) fn resolve_configured<'a>(
 		}
 		let codec = rung.output_codec();
 		let fallback = fallback(codec_fallback, source_codec, codec);
-		let progressive = side == source_side
-			&& (deinterlace == Deinterlace::Always || (source.interlaced && deinterlace == Deinterlace::Auto));
-		if !fallback
+		let progressive = deinterlace == Deinterlace::Always || (source.interlaced && deinterlace == Deinterlace::Auto);
+		if side == source_side
+			&& !fallback
 			&& !progressive
-			&& source
-				.bitrate
-				.map_or(side == source_side, |rate| rung.bitrate.as_bps() >= rate)
+			&& source.bitrate.is_none_or(|rate| rung.bitrate.as_bps() >= rate)
 		{
 			continue;
 		}

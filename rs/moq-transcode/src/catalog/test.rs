@@ -210,20 +210,16 @@ fn fields_and_parameter_sets_are_part_of_the_decode_stream() {
 }
 
 /// Converting fields to progressive video makes a rung at the source's size useful at any bitrate.
-/// Only that replacement is exempt from the bitrate cap.
+/// A smaller rung fits with or without deinterlacing.
 #[test]
-fn deinterlace_exempts_only_the_progressive_replacement() {
+fn deinterlace_keeps_the_progressive_replacement() {
 	let ladder = self::ladder([rung(720, 2_000_000), rung(1080, 4_000_000)]);
 	let mut input = video(true);
 	input.bitrate = Some(1_000_000);
-	let enabled = resolve(&ladder, &input);
-	assert_eq!((enabled.len(), enabled[0].size), (1, Size::new(1920, 1080)));
-	assert!(
-		resolve_rungs(&ladder, Deinterlace::Off, "video", &input)
-			.unwrap()
-			.is_empty()
-	);
-	assert_eq!(ladder.yields(&renditions([("video", input)])), [rung(1080, 4_000_000)]);
+	assert_eq!(sides(&resolve(&ladder, &input)), [720, 1080]);
+	let disabled = resolve_rungs(&ladder, Deinterlace::Off, "video", &input).unwrap();
+	assert_eq!(sides(&disabled), [720]);
+	assert_eq!(ladder.yields(&renditions([("video", input)])), ladder.rungs());
 }
 
 /// Rungs follow their source's `enabled` and preference, and a source catalog edit that changes only
@@ -277,6 +273,7 @@ fn rungs_take_their_geometry_from_the_source() {
 		(1080, 1920, Some(6_000_000), vec![(360, 640), (720, 1280)]),
 		(1280, 720, Some(3_000_000), vec![(640, 360), (1280, 720)]),
 		(1280, 720, Some(2_500_000), vec![(640, 360)]),
+		(1280, 720, Some(220_000), vec![(640, 360)]),
 		(1280, 720, None, vec![(640, 360)]),
 		(320, 1080, None, vec![]),
 	] {
@@ -401,11 +398,11 @@ async fn yields_what_a_transcode_resolves() {
 			vec![("video", source(1280, 720, Some(9_000_000)))],
 			vec![240, 360, 480, 720],
 		),
-		// At the 480p rung's own maximum, which it must undercut.
+		// Smaller rungs still fit when their bitrate matches or exceeds the source's.
 		(
 			"bitrate-capped",
 			vec![("video", source(1920, 1080, Some(capped)))],
-			vec![240, 360],
+			vec![240, 360, 480, 720],
 		),
 		("too small", vec![("video", source(320, 180, None))], vec![]),
 		(
@@ -789,8 +786,8 @@ fn divisor(cadence: Cadence) -> u32 {
 }
 
 /// An H.264 rung from an HEVC 1080p60 source at 6 Mbps serves players that can't decode the
-/// source, so it is kept at the source's size though it costs more. A rung in the source's codec
-/// still has to undercut it, and no codec upscales.
+/// source, so it is kept at the source's size though it costs more. A same-size rung in the
+/// source's codec still has to undercut it, and no codec upscales.
 #[test]
 fn a_compatibility_rung_keeps_the_source_size_at_any_bitrate() {
 	use moq_video::encode::Codec::{H264, H265};
@@ -827,8 +824,7 @@ fn a_compatibility_rung_keeps_the_source_size_at_any_bitrate() {
 		]
 	);
 
-	// From an H.264 source the H.264 rungs are the ones held to its bitrate, and the H.265 one
-	// at its size is the fallback.
+	// At 1080p an H.264 source holds the H.264 rung to its bitrate and makes H.265 the fallback.
 	let mut input = source(1920, 1080, Some(6_000_000));
 	input.framerate = Some(60.0);
 	let names: Vec<_> = fallbacks(&ladder, &input).into_iter().map(|rung| rung.name).collect();
@@ -927,9 +923,8 @@ fn fallback_rungs_share_one_tier_below_the_source() {
 	assert!(published.iter().all(|rung| rung.entry.preference == -1));
 }
 
-/// A ladder with codec fallback disabled keeps every rung in the source's tier and under its
-/// bitrate whatever the source's codec. Enabling `codec_fallback` makes every rung outside the
-/// source's codec a fallback.
+/// A ladder with codec fallback disabled keeps every rung in the source's tier.
+/// Enabling `codec_fallback` makes every rung outside the source's codec a fallback.
 #[test]
 fn an_implicit_ladder_is_never_a_fallback() {
 	let ladder = self::ladder([target(720, 2_500_000, None, None), target(1080, 8_000_000, None, None)]);
