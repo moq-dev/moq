@@ -40,7 +40,7 @@ Verify where `moq_net::Version` is defined on `main` after [cutover-rs.md](/ques
 
 ### Verification
 
-- `python3 sh/rs/scan.py` and `python3 -m unittest sh/rs/scan.test.py`
+- `python3 sh/rs/scan.py` and `python3 sh/rs/scan.test.py`
 - `just rs fast kio`, `just rs fast moq-net`, `just rs fast moq-tokio`, `just rs fast moq-relay`
 - `just ci` (verifying additive compatibility via `just api-diff` when `version.json` is in `additive` phase)
 

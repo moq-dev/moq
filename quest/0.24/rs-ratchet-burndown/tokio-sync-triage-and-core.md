@@ -17,7 +17,7 @@ Decided 2026-12-30 (maintainer, [#15032](https://github.com/moq-dev/moq/issues/1
 
 ### 1. Classify every row in `sh/rs/tokio-sync.allow` and update `sh/rs/scan.py`
 
-Re-verify exact files and counts on `main`. Update `RATCHETS["tokio-sync"].header` in `sh/rs/scan.py` (so `python3 sh/rs/scan.py --write` preserves the documented taxonomy, updating `sh/rs/scan.test.py` if needed) to document five explicit reason prefixes mirroring `sh/rs/error-branch.allow` and `sh/rs/spawn.allow`:
+Re-verify exact files and counts on `main`. Update `RATCHETS["tokio-sync"].header` in `sh/rs/scan.py` (so `python3 sh/rs/scan.py --write` preserves the documented taxonomy, updating `sh/rs/scan.test.py` if needed) to document five explicit reason prefixes mirroring `sh/rs/spawn.allow`:
 
 - `edge:` - runtime, binding, socket, OS-signal, hyper/axum, io_uring, or blocking-pool boundary where external futures/executors own polling (cross-checked against `sh/rs/spawn.allow`, e.g. `moq-tokio` runtime/driver/server/worker edges, `moq-ffi` UniFFI/blocking-pool bridge, `moq-gst` GStreamer-thread bridge, `moq-relay` OS signals / hyper listener / io_uring worker channels, `moq-rtsp/src/fake.rs` `_test` fake server, `moq-shaper` test/bench socket tool).
 - `os-thread:` - OS thread or platform media/GPU callback bridge (`oneshot`/`mpsc`/`Notify` bridging synchronous PipeWire, CoreAudio/AVFoundation/ReplayKit/ScreenCaptureKit, WASAPI, Vulkan, or codec worker threads into async Rust in `rs/moq-audio` and `rs/moq-video`).
@@ -56,7 +56,7 @@ Follow `rs/AGENTS.md`'s `kio` rules (`poll_*(&kio::Waiter) -> Poll<...>`, `kio::
 
 ### Verification
 
-- `python3 sh/rs/scan.py --write`, `python3 sh/rs/scan.py`, and `python3 -m unittest sh/rs/scan.test.py` (confirming 0 `predates this list:` rows in `sh/rs/tokio-sync.allow` and 0 `debt:` rows in `moq-relay`, `moq-auth`, `moq-watch`)
+- `python3 sh/rs/scan.py --write`, `python3 sh/rs/scan.py`, and `python3 sh/rs/scan.test.py` (confirming 0 `predates this list:` rows in `sh/rs/tokio-sync.allow` and 0 `debt:` rows in `moq-relay`, `moq-auth`, `moq-watch`)
 - `KIO_LOCK_ORDER=1 just rs fast moq-auth`, `KIO_LOCK_ORDER=1 just rs fast moq-relay`, `KIO_LOCK_ORDER=1 just rs fast moq-watch`
 - `just ci`
 

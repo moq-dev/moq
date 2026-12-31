@@ -7,7 +7,7 @@ Eliminate all 24 surviving `debt:` files (74 baseline hits on `origin/main` `19f
 Non-goals:
 - Touching retiring `rs/libmoq/src/*` (excluded per [c-retire.md](/quest/parked/c-retire.md)).
 - Changing public FFI/binding ABIs (`moq-ffi`, `py/`, `cpp/`, `c/`) or breaking public Rust error types while `version.json` is in `additive` phase.
-- Altering legitimate `edge:`, `api:`, or `test:` boundary entries in `sh/rs/error-branch.allow` (except reclassifying mixed `debt:` + `edge:` rows once their `debt:` branches are removed).
+- Altering legitimate `edge:`, `api:`, or `test:` boundary mappings exempted in `sh/rs/scan.py` (except migrating remaining pure boundary mappings on mixed files out of `sh/rs/error-branch.allow` once their `debt:` branches are removed).
 
 ## Plan
 
@@ -17,7 +17,7 @@ Re-verify exact file paths and hit counts against `sh/rs/error-branch.allow` on 
 
 - `rs/moq-hls/src/error.rs` (12: `status`, `is_denied`, `is_range_refused`; mixed HTTP 400/403 mapping in `rs/moq-hls/src/server/routes.rs:470,1015` and recorded-segment lookup control flow in `rs/moq-hls/src/export/rendition/vod.rs:390`), `rs/moq-hls/src/export/include.rs` (3: `Unauthorized`, `Closed`), `rs/moq-hls/src/export/rendition/media.rs` (6: `Unauthorized`), `rs/moq-hls/src/export/rendition/read.rs` (8: `Unauthorized`, `is_cache_miss`, `is_gone_publisher`), `rs/moq-hls/src/server/mod.rs` (2: `Unroutable => Resolution::Offline`).
 - Return typed outcomes from export/read/scan/resolution helpers (`ScanOutcome::{Listed, RangeRefused}` so `vod.rs:390` stops calling `err.is_range_refused()`; plus typed `Closed`/`Denied`/`Offline`/`CacheMiss`/`GonePublisher` outcomes via post-`cutover-rs` `moq-net` / `moq-mux` additive public outcome methods where those crates are the upstream boundary) instead of matching `moq_net::Error` / `moq_mux::Error` variants.
-- Once `vod.rs:390` stops using `is_range_refused()` for control flow, all remaining callers of `moq_hls::Error::{status,is_denied,is_range_refused}` (`routes.rs:470,1015` and `import.rs:172`) are pure HTTP `400`/`403`/status boundary conversions, so `rs/moq-hls/src/error.rs` reclassifies cleanly from `debt:` to `edge:` without breaking published `moq-hls` API.
+- Once `vod.rs:390` stops using `is_range_refused()` for control flow, all remaining callers of `moq_hls::Error::{status,is_denied,is_range_refused}` (`routes.rs:470,1015` and `import.rs:172`) are pure HTTP `400`/`403`/status boundary conversions, so `rs/moq-hls/src/error.rs` moves under `sh/rs/scan.py`'s inline `edge` marker and drops from `sh/rs/error-branch.allow` without breaking published `moq-hls` API.
 - **Regression tests:** denied broadcast/track refuses listings with HTTP 403 (never treated as a finished recording); unroutable broadcast resolves as `Resolution::Offline`; cache-miss vs gone-publisher vs unauthorized vs transient read failures behave identically; out-of-range and untimed recorded-segment lookups return HTTP 400 and end recorded-segment scans cleanly.
 
 ### 2. `rs/moq-mux` (6 files, 20 hits) and `rs/moq-json` (1 file, 4 hits)
@@ -34,7 +34,7 @@ Re-verify exact file paths and hit counts against `sh/rs/error-branch.allow` on 
 ### 3. `rs/moq-ffi` (5 files, 8 hits)
 
 - `rs/moq-ffi/src/auth.rs` (2: `StreamError::Cancel => MoqError::Closed`), `rs/moq-ffi/src/datagram.rs` (1: `Closed => Ok(None)`), `rs/moq-ffi/src/ffi.rs` (3: `moq_tokio::Error::Panic` and `moq_net::Error::Closed`), `rs/moq-ffi/src/join.rs` (1: `Closed`), `rs/moq-ffi/src/producer.rs` (1: `Closed => Ok(None)`).
-- Replace control-flow error matching in `datagram.rs`, `join.rs`, `producer.rs`, and `ffi.rs` with typed task/driver/request completion outcomes (`Completed`, `Closed`, `Panicked`, `Failed(Error)`) backed by additive typed outcomes on the underlying `moq-net`/`moq-tokio` handles where needed; separate auth-watch loop termination from pure `MoqError` boundary mapping in `rs/moq-ffi/src/auth.rs` (reclassifying any remaining pure `MoqError` conversion to `edge:` or moving it into `rs/moq-ffi/src/error.rs`).
+- Replace control-flow error matching in `datagram.rs`, `join.rs`, `producer.rs`, and `ffi.rs` with typed task/driver/request completion outcomes (`Completed`, `Closed`, `Panicked`, `Failed(Error)`) backed by additive typed outcomes on the underlying `moq-net`/`moq-tokio` handles where needed; separate auth-watch loop termination from pure `MoqError` boundary mapping in `rs/moq-ffi/src/auth.rs` (moving any remaining pure `MoqError` conversion into `rs/moq-ffi/src/error.rs` or keeping it under `sh/rs/scan.py`'s inline `edge` marker so `auth.rs` drops from `sh/rs/error-branch.allow`).
 - **Regression tests:** cancelled/closed auth watch exits its callback loop cleanly, closed broadcasts end datagram/producer/join loops cleanly with `None`/`Ok(())`, and a driver panic is reported exactly once without double-reporting or hanging FFI callers.
 
 ### 4. `rs/moq-video` (5 files, 9 hits) and `rs/moq-audio` (2 files, 2 hits)
@@ -43,7 +43,7 @@ Re-verify exact file paths and hit counts against `sh/rs/error-branch.allow` on 
 - `rs/moq-audio`: `decode/backend/mod.rs` (1: `Error::Unsupported`), `encode/capture.rs` (1: `moq_mux::Error::InvalidCapture` at line `673`).
 - Replace internal backend-probing, VAAPI export, and scaling error matching with typed outcomes (`BackendProbe::{Ready, Unsupported(reason), Failed(err)}`, `ExportOutcome`, `ScaleOutcome::{Scaled, Unsupported, Failed(err)}`).
 - **`moq-mux` -> `moq-audio`:** add an additive public method on `moq_mux::Clock` (e.g. `pub fn capture_clamped(&self, captured: Instant) -> moq_net::Timestamp` or `try_capture`) so `rs/moq-audio/src/encode/capture.rs:673` clamps out-of-range capture instants without matching `moq_mux::Error::InvalidCapture`.
-- For external `kodecs_vaapi::Error::Refused` (from `moq-dev/kodecs`), if `kodecs-vaapi` has no typed outcome API on `main`, isolate that single foreign-API check at one adapter boundary marked `api:` in `sh/rs/error-branch.allow` (never duplicating it across files) and file a follow-up issue in `moq-dev/kodecs` if warranted.
+- For external `kodecs_vaapi::Error::Refused` (from `moq-dev/kodecs`), if `kodecs-vaapi` has no typed outcome API on `main`, isolate that single foreign-API check at one adapter boundary under `sh/rs/scan.py`'s inline `api` marker (never duplicating it across files) and file a follow-up issue in `moq-dev/kodecs` if warranted.
 - **Regression tests:** audio and video backend selection skip unsupported backends and propagate genuine init faults; frame scaling falls back to software only on `Unsupported` and propagates transient errors; audio capture clamps invalid instants identically via `moq_mux::Clock`; cross-lint platform backends cleanly.
 
 ### Verification

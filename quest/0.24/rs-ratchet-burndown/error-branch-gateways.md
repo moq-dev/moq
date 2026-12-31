@@ -6,7 +6,7 @@ Eliminate all 10 surviving `debt:` files (36 baseline hits on `origin/main` `19f
 
 Non-goals:
 - Modifying gateway wire protocols or CLI flags, or breaking published gateway error APIs while `version.json` is in `additive` phase (deleting `moq_rtsp::Error::is_final` happens in `0.24` `phase = "breaking"`, or deprecating it if executed in `additive`).
-- Touching legitimate `edge:` or `api:` rows in `sh/rs/error-branch.allow` (such as WHIP/WHEP HTTP status mappings in `rs/moq-webrtc/src/server/{whep,whip}.rs` or channel `api:` checks in `rs/moq-transcode/src/feed.rs` and `rs/moq-webrtc/src/ice/wire.rs`).
+- Touching legitimate `edge:` or `api:` boundary mappings exempted in `sh/rs/scan.py` (such as WHIP/WHEP HTTP status mappings in `rs/moq-webrtc/src/server/{whep,whip}.rs` or channel `api:` checks in `rs/moq-transcode/src/feed.rs` and `rs/moq-webrtc/src/ice/wire.rs`).
 
 ## Plan
 
@@ -29,7 +29,7 @@ Re-verify exact file paths and hit counts against `sh/rs/error-branch.allow` on 
 ### 3. `rs/moq-webrtc` (2 files, 9 hits)
 
 - `rs/moq-webrtc/src/ice/agent.rs` (1: `Phase::Establishing` + `str0m::RtcError::Dtls(_)` treated as timeout at line `80`), `rs/moq-webrtc/src/session.rs` (8: matching `ice::Error::{Closed, Timeout, Full, Rtc, Socket}` at lines `266-274` and `Error::{IceTimeout, SessionLimit}` at lines `913-915`).
-- In `ice/agent.rs`, return a typed ICE step/termination outcome (`IceEnd::{Closed, Timeout, Full, Failed(Error)}`) directly from the `str0m` boundary (classifying the single third-party `str0m::RtcError::Dtls` inspection as `api:` in `sh/rs/error-branch.allow` if `str0m` exposes no non-error predicate for pre-connect DTLS failure).
+- In `ice/agent.rs`, return a typed ICE step/termination outcome (`IceEnd::{Closed, Timeout, Full, Failed(Error)}`) directly from the `str0m` boundary (marking the single third-party `str0m::RtcError::Dtls` inspection with `sh/rs/scan.py`'s inline `api` boundary marker if `str0m` exposes no non-error predicate for pre-connect DTLS failure).
 - In `session.rs`, drive egress-close handling, return value mapping, and end-of-session logging from the typed `SessionEnd` outcome rather than converting `ice::Error` variants to `Error` and re-matching `Error` variants at the session wrapper.
 - **Regression tests:** DTLS failure during `Phase::Establishing` surfaces as `IceTimeout`; egress-only clean close returns `Ok(())` while ingress/peer loss returns an error; `IceTimeout` and `SessionLimit` preserve exact return errors and log behavior.
 
@@ -43,7 +43,7 @@ Re-verify exact file paths and hit counts against `sh/rs/error-branch.allow` on 
 
 - `rs/moq-gst/src/sink/pad.rs` (2: `MissingKeyframe`, `TimestampRewind` at lines `134-135`), `rs/moq-gst/src/source/imp.rs` (3: `moq_net::Error::Closed` at line `922`, `moq_mux::Error::Moq` at line `1084`, `gst::FlowError::NotNegotiated` at line `1932`).
 - **`moq-mux` -> `moq-gst` (`sink/pad.rs`):** expose an additive public typed decode outcome on `moq-mux`'s track importer (e.g. `DecodeOutcome::{Written, AwaitingKeyframe, TimestampRewind}`) so `sink/pad.rs` drops pre-keyframe deltas and cuts on timestamp rewind without matching `moq_mux::Error` variants.
-- In `source/imp.rs`, consume additive typed session-close / source-loss outcomes from `moq-net`/`moq-mux` instead of matching `moq_net::Error::Closed` or `moq_mux::Error::Moq`; for GStreamer's foreign `gst::FlowError::NotNegotiated` return code from `pad.push()`, reclassify that single foreign-API check honestly as `api:` in `sh/rs/error-branch.allow` if GStreamer exposes no alternative return type.
+- In `source/imp.rs`, consume additive typed session-close / source-loss outcomes from `moq-net`/`moq-mux` instead of matching `moq_net::Error::Closed` or `moq_mux::Error::Moq`; for GStreamer's foreign `gst::FlowError::NotNegotiated` return code from `pad.push()`, mark that single foreign-API check with `sh/rs/scan.py`'s inline `api` boundary marker if GStreamer exposes no alternative return type.
 - **Regression tests:** sink pad skips pre-keyframe buffers and backward timestamps without erroring; source element exits cleanly on closed session, handles source loss, and tears down cleanly when a downstream pad is unnegotiated.
 
 ### Verification
