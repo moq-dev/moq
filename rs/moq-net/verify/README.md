@@ -1,6 +1,6 @@
 # Model checks
 
-What the `verify-*` skills in `.claude/skills/` share. Each skill names its own model, configs, and replay helpers.
+Shared guidance for TLA+ model checks (`verify/*/README.md` and any `verify-*` skills). Each doc names its own model, configs, and replay helpers.
 
 Each `.tla` header states its model and scope, each rule and `.cfg` comment says what it checks, and an `\* Open finding:` line marks a config expected to fail: nightly runs every config and fails if one of those passes.
 

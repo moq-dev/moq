@@ -61,7 +61,7 @@ module license_notices '^(LICENSE-(OPUS|IJG|OPENH264)|Cargo\.(toml|lock)|sh/lice
 # Check Cargo's file lists without building tarballs or contacting the registry.
 module crate_licenses '(^|/)(Cargo\.toml|LICENSE-(APACHE|MIT)|\.gitignore)$|^sh/rs/verify-packages\.py$' \
     tools='cargo python3'
-# A verify-* skill's Coverage table against the source it names, so a rename
+# A model doc's Coverage table against the source it names, so a rename
 # or deletion of modelled code fails until the table follows it.
 module coverage_tables '^(rs/|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
     tools='python3'
@@ -128,4 +128,4 @@ check_deny() { run just rs bans; }
 check_cargo_patch() { run uv run --no-project --python '>=3.11' python sh/cargo-patch.py; }
 check_license_notices() { run sh/license-notices.sh; }
 check_crate_licenses() { run python3 sh/rs/verify-packages.py --workspace; }
-check_coverage_tables() { run python3 sh/coverage-tables.py; }
+check_coverage_tables() { run python3 sh/coverage-tables.py rs/kixel-net/verify/warm/README.md; }

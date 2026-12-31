@@ -1,11 +1,3 @@
----
-name: verify-warm
-description: Model-check warm-pull routing convergence (`rs/kixel-net/verify/warm/WarmSettle.tla`) with TLA+. Use when changing relay route/warm-copy selection, warm adverts, or neighbor ranking in `rs/kixel-net`.
-paths:
-  - "rs/kixel-net/**"
-  - "rs/moq-net/**"
----
-
 # Verify warm pulls settle
 
 `rs/kixel-net/verify/warm/WarmSettle.tla` checks that relays choosing between their route and a neighbour's warm copy stop moving their pulls and feed every reader once outside events stop. Its header states the model, each `Rule`, and the scope; each rule and `.cfg` carries its own comment.
@@ -27,7 +19,7 @@ quest gate just rs tla kixel-net/verify/warm/WarmSettle.tla -config rs/kixel-net
 
 ## Reading a failure
 
-Follow `rs/moq-net/verify/README.md`. Replay on the simulator in `route/tests/warmth.rs`: `WarmSim::link`, `publish`, `read`, `close`, and `deliver` at each of the trace's `Deliver` steps in order, under the arm the config's `Rule` names (`ORDER_ROUTE`, `ORDER_HASH`, `REROUTE_UNQUERIED`, `NOT_DOWN_QUERY`). `ranked_pulls_settle_random_case_503` replays case 503.
+Follow `rs/moq-net/verify/README.md`. Replay on the simulator in `rs/kixel-net/src/route/tests/warmth.rs`: `WarmSim::link`, `publish`, `read`, `close`, and `deliver` at each of the trace's `Deliver` steps in order, under the arm the config's `Rule` names (`ORDER_ROUTE`, `ORDER_HASH`, `REROUTE_UNQUERIED`, `NOT_DOWN_QUERY`). `ranked_pulls_settle_random_case_503` replays case 503.
 
 ## Coverage
 

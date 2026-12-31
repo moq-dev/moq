@@ -6,7 +6,7 @@ paths change with TLC, so sh/tla.sh can tell when a result is stale.
 
 The `tla` recipes run every model through here, so a run shares the host:
 TLC runs at the lowest priority on 4 workers, which Nightly's runners have and
-the `verify-*` skills' times assume; core-seconds stay near flat from 2 to 24
+the model docs' times assume; core-seconds stay near flat from 2 to 24
 workers, so more costs other commands their cores and saves no CPU. A 4 GB heap
 fits every model here, where the JVM would otherwise take a quarter of RAM.
 

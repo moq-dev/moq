@@ -144,7 +144,7 @@ Once the outside events stop and the route layer settles (its own TLA+
 model and sweeps cover that), every rank is fixed; then the lowest rank's
 pulls settle, then the next, by induction on the rank. No relay's demand
 comes back to it as a price, the reflection every fence of the pick chased.
-`rs/kixel-net/verify/warm/` (the `verify-warm` skill) checks it with TLA+ from
+`rs/kixel-net/verify/warm/` ([warm/README.md](/rs/kixel-net/verify/warm/README.md)) checks it with TLA+ from
 every state the bounded outside events reach, delivering each neighbour's
 words late: what one relay tells a neighbour (its pull's rank, its answer,
 its advert) arrives together as that neighbour's newest word, any number of
@@ -483,12 +483,13 @@ models verification on demand. Measure that combination before porting it.
   itself, so a rule that never offered a copy passed. Port the warmth shapes
   and the churn sweep onto production relays: pops, drones in turn and at
   once, the lost uplink, the ring, the tiers, and random churned mesh 503.
-- Port the rule the `verify-warm` model checks as `Rule = "order"`, moved here
+- Port the rule `rs/kixel-net/verify/warm/` checks as `Rule = "order"`, moved here
   from [the reconnect proof](https://github.com/moq-dev/moq/pull/11931)
   after the 2026-11-29 decision on
   [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992):
-  - Replace `rs/kixel-net/verify/warm/` (`WarmSettle.tla`) and
-    `.agents/skills/verify-warm/` with a pure `klaw` liveness proof
+  - Replace `rs/kixel-net/verify/warm/` (`WarmSettle.tla` and `README.md`,
+    dropping it from `sh/dispatch.d/rust.sh`'s `check_coverage_tables`) with
+    a pure `klaw` liveness proof
     (`klaw::live` checking `PullsQuiet` / `EventuallyFed` over bounded
     topologies including `Drones`, `Flap`, and `Mesh503`, plus negative
     witnesses matching the rejected `Pick` and `Orderless` rules). `klaw`
@@ -496,8 +497,8 @@ models verification on demand. Measure that combination before porting it.
     maintainer, /quest-import of
     [#10155](https://github.com/moq-dev/moq/issues/10155)).
   - If the maintainer drops this quest under Waiting, retire
-    `rs/kixel-net/verify/warm/` and `.agents/skills/verify-warm/` in the dropping
-    PR.
+    `rs/kixel-net/verify/warm/` (and its `sh/dispatch.d/rust.sh` coverage entry)
+    in the dropping PR.
   The query is enabled only once the active model holds with it.
 - Close the model bound the spike left open: a reader change during an
   uplink flap, where a rank changes while readers move. On the three drones

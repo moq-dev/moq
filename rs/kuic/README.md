@@ -58,6 +58,8 @@ moq-tokio's `quic::web` module is `web-transport-moq` from moq-dev/noq at [`e27c
 
 ### Carried changes
 
+*Historical snapshot (no longer maintained; git history is authoritative for local changes, and this section is slated for deletion in `quest/0.24/docs-links-and-cleanup.md`).*
+
 Changes on top of the upstream commit, besides the renames:
 
 - **Per-datagram interface selection** in kuic-sock lets a driver map `kuic::Transmit::local`

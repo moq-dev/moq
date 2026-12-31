@@ -88,7 +88,8 @@ before executing it.
   stale `WebSocketStreamLike` note), `rs/moq-crypto`, `rs/moq-uring`,
   `rs/moq-stats` (`#15047`), all JS packages (`hang`, `room`, `json`, `qmux`,
   `msf`, `signals`, `clock`, `watch`, `publish`, `net`, and contradictory
-  `js/auth`), and active FFI wrappers (`c/moq`, `cpp/moq`, `py/moq-rs` `#14784`).
+  `js/auth`), and active FFI wrappers (`c/moq`, `cpp/moq`, `py/moq-rs` `#14784`),
+  and drop the 0.22-only `--features async` note from `skills/moq/SKILL.md`.
 - Confirm [release-perf.md](/.github/release-perf.md) and the latest
   `vendor-sync/` results still hold on the
   candidate, alongside the readiness checks in [Releases](/RELEASE.md#releases)

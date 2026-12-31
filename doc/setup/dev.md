@@ -30,7 +30,7 @@ See [Repository map](/setup/repository) to locate crates, packages, and tests, a
 
 | What you changed | Run |
 | --- | --- |
-| General code | `just check` (see `rs/AGENTS.md` and `js/AGENTS.md` for targeted commands) |
+| General code | `just check` (`just rs fast <crate>`, `just js fast <package>`, or `just --list rs`/`just --list js` for targeted checks and proofs) |
 | Wire protocol, FFI, or gateways | `just test interop --all` (plain `interop` runs Rust only) |
 | Browser capture/playback | `just test media` and the [web demo](/bin/demo) |
 | Benchmarks | [`bench/README.md`](https://github.com/moq-dev/moq/blob/main/bench/README.md) |

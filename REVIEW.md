@@ -10,7 +10,7 @@ Repository-specific review rules for `moq` (extends Quest's shared review rules,
 
 # Models
 
-When a PR changes a file in a `verify-*` skill's Coverage table, run that skill on the head. Flag covered changes the model doesn't mirror, configs whose result changed without updating `\* Open finding:`, and stale sync commits not moved to the PR's base.
+When a PR changes a file in a model doc's Coverage table (such as `rs/kixel-net/verify/warm/README.md` or any `verify-*` skill), run that model check on the head. Flag covered changes the model doesn't mirror, configs whose result changed without updating `\* Open finding:`, and stale sync commits not moved to the PR's base.
 
 # Not findings
 
