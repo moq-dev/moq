@@ -77,6 +77,7 @@ struct Model {
 	media: usize,
 	pushed: bool,
 	joined: bool,
+	skipping: bool,
 	padding: bool,
 	refill: bool,
 	finished: bool,
@@ -205,7 +206,6 @@ impl Model {
 		if dropped == 0 {
 			return 0;
 		}
-		self.skips += 1;
 		self.trimmed += dropped as u64;
 		before - self.total()
 	}
@@ -229,7 +229,13 @@ impl Model {
 			let bound = if self.joined { WINDOW } else { HOP } as i64;
 			if self.lag(0) > bound && !self.finished && !self.declared() {
 				skipped = self.skip(self.lag(0) as usize);
+				if skipped > 0 && !self.skipping {
+					self.skips += 1;
+					self.skipping = true;
+				}
 				self.joined |= skipped > 0;
+			} else {
+				self.skipping = false;
 			}
 			let lead = -self.lag(0);
 			let refilling = self.refill && !self.finished;
@@ -345,6 +351,7 @@ fn schedule(seed: u64, seen: &mut BTreeSet<&'static str>) {
 		media: 0,
 		pushed: false,
 		joined: false,
+		skipping: false,
 		padding: false,
 		refill: false,
 		finished: false,

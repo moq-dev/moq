@@ -293,6 +293,53 @@ fn a_snap_lands_on_the_clock_from_inside_a_crossfade() {
 	}
 }
 
+/// A backlog that arrives in several packets during one outage is one catch-up jump. A later
+/// outage after the reader reaches the clock starts a new jump.
+#[test]
+fn a_clocked_catch_up_counts_one_skip_episode() {
+	let rate = 48_000;
+	let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(50));
+	let mut out = vec![0.0; 480 * STEREO];
+	let mut now = 0usize;
+
+	for _ in 0..8 {
+		assert_eq!(prod.push(&pcm), Push::Ok);
+	}
+	prod.due_frame(prod.head(), 9_600);
+	assert_eq!(cons.read_at_frame(&mut out, now, 480, 480), Read::Ok);
+	now += 48_000;
+
+	for _ in 0..3 {
+		assert_eq!(prod.push(&pcm), Push::Ok);
+		let late = 24_000;
+		let at = prod
+			.head()
+			.wrapping_add(now)
+			.wrapping_sub(cons.playhead())
+			.saturating_sub(late);
+		prod.due_frame(at, 9_600);
+		let _ = cons.read_at_frame(&mut out, now, 480, 480);
+		now += 480;
+	}
+	assert_eq!(cons.skips(), 1, "one outage must count one skip episode");
+
+	// Bring the clock back to the reader. The next late packet is a new episode.
+	let at = prod.head().wrapping_add(now).wrapping_sub(cons.playhead());
+	prod.due_frame(at, 9_600);
+	let _ = cons.read_at_frame(&mut out, now, 480, 480);
+	assert_eq!(cons.skips(), 1, "reaching the clock clears the episode");
+
+	assert_eq!(prod.push(&pcm), Push::Ok);
+	let at = prod
+		.head()
+		.wrapping_add(now)
+		.wrapping_sub(cons.playhead())
+		.saturating_sub(24_000);
+	prod.due_frame(at, 9_600);
+	let _ = cons.read_at_frame(&mut out, now, 480, 480);
+	assert_eq!(cons.skips(), 2, "a later outage must count separately");
+}
+
 /// Without a clock, a level up to a window past the bound is the stretch's
 /// to play down; past that it skips back to the bound, so a writer hovering
 /// at the bound never skips a few frames every callback.

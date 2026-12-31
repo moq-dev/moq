@@ -257,6 +257,7 @@ pub(crate) fn channel(channels: usize, input_rate: u32, output_rate: u32, config
 		padding: false,
 		joined: false,
 		skips: 0,
+		skipping: false,
 		trimmed: 0,
 		accelerated: 0,
 		shared,
@@ -783,6 +784,8 @@ pub(crate) struct Consumer {
 	joined: bool,
 	/// Times [`Read::Trimmed`] was returned, ever.
 	skips: u64,
+	/// Whether a clocked catch-up is already being counted as one skip episode.
+	skipping: bool,
 	/// Received frames [`Read::Trimmed`] discarded, ever.
 	trimmed: u64,
 	/// Frames the stretch removed by speeding up, ever.
@@ -980,6 +983,7 @@ impl Consumer {
 			return 0;
 		};
 		if self.shared.finished.load(Ordering::Relaxed) || self.declared() {
+			self.skipping = false;
 			return 0;
 		}
 		let (lag, bound) = self.lag(0);
@@ -996,6 +1000,7 @@ impl Consumer {
 			0
 		};
 		if late == 0 {
+			self.skipping = false;
 			return 0;
 		}
 		// Discarding plays out a crossfade in progress, which lands the playhead
@@ -1013,7 +1018,10 @@ impl Consumer {
 		// Snapping through received audio lands on the clock, even if nothing is
 		// left to play: what arrives late next is the stretch's, not another snap.
 		self.join(true);
-		self.skips += 1;
+		if !self.skipping {
+			self.skips += 1;
+			self.skipping = true;
+		}
 		self.trimmed += pushed as u64;
 		available - self.available()
 	}
