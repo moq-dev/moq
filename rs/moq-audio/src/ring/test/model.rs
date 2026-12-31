@@ -528,9 +528,15 @@ fn unclocked_stretch_depth_trims_are_separate() {
 		trimmed: 0,
 		comfort: 0,
 	};
-	model.queue.push_back(Segment::Media { first: 0, frames: 10_000 });
+	model.queue.push_back(Segment::Media {
+		first: 0,
+		frames: 10_000,
+	});
 	assert!(matches!(model.read(1, 1).0, Read::Trimmed { .. }));
-	model.queue.push_back(Segment::Media { first: model.media, frames: 10_000 });
+	model.queue.push_back(Segment::Media {
+		first: model.media,
+		frames: 10_000,
+	});
 	assert!(matches!(model.read(1, 1).0, Read::Trimmed { .. }));
 	assert_eq!(model.skips, 2);
 }
