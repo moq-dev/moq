@@ -978,6 +978,21 @@ impl Serving {
         most
     }
 
+    /// From when on a live group on its way is no longer wanted, if nothing happens before.
+    pub fn stale_at(&self, line: &Line) -> Option<Instant> {
+        let track = line.track()?;
+        let mut first: Option<Instant> = None;
+        'flows: for flow in self.flows.iter() {
+            let From::Live(_) = &flow.from else { continue };
+            let Some(delay) = patience(&self.parts, flow.key) else { continue };
+            let Some(at) = track.stale_at(flow.key, delay) else { continue };
+            if first.is_none_or(|first| at < first) {
+                first = Some(at);
+            }
+        }
+        first
+    }
+
     /// Its reader of this number.
     pub fn reader(&mut self, waiter: u64) -> Option<&mut TrackReader> {
         'parts: for part in self.parts.iter_mut() {

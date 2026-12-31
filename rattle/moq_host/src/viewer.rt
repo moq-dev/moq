@@ -1,0 +1,326 @@
+//! A reader here, and the groups that it reads. It doesn't see whether a group is live, is cached, or still comes from a fetch.
+
+use std::time::Duration;
+
+use fetch_coalesce::PullStep;
+use fetch_coalesce::coalesce::Coalescer;
+use fetch_coalesce::span::Order;
+use group_cache::group::{Cut, Group, Prev as CachedPrev, State};
+use kio::clock::Instant;
+use live_track::frame::MAX_PIECES;
+use live_track::id::Prev;
+use live_track::reader::Cursor;
+use live_track::ring;
+use live_track::track::Step;
+use slab_store::store::{SliceRef, StreamSlab};
+use track_bridge::{Ask, Desk, Line};
+use track_reader::{End, Item, Start, Subscription, TrackReader};
+
+/// Where a reader starts. The times are in nanoseconds.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Since {
+    /// With the latest group. It never reaches back.
+    Latest,
+    /// With the group that was live this long before the latest one, or with the first there is.
+    Live { max_delay: Option<u64> },
+    /// With the first group at or above `group`, and with this frame if it is that one.
+    Position { group: u64, frame: u64 },
+    /// With the group that has this timestamp, or else the next one.
+    Time(u64),
+    Oldest,
+}
+
+/// What a reader wants.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Want {
+    pub start: Since,
+    pub end: End,
+    pub priority: i8,
+    pub order: Order,
+    /// How many nanoseconds a live group is still wanted for once a later one came. `None` is forever.
+    pub max_delay: Option<u64>,
+}
+
+impl Want {
+    fn subscription(self) -> Subscription {
+        let start = match self.start {
+            Since::Latest => Start::Latest,
+            Since::Live { max_delay } => Start::Live { max_delay: max_delay.map(Duration::from_nanos) },
+            Since::Position { group, frame } => Start::Position { group, frame },
+            Since::Time(ts) => Start::Time(ts),
+            Since::Oldest => Start::Oldest,
+        };
+        let Want { start: _, end, priority, order, max_delay } = self;
+        Subscription { start, end, priority, order, max_delay: max_delay.map(Duration::from_nanos) }
+    }
+}
+
+/// What a reader here gets.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Got {
+    /// A group, whose frames [`Track::read`](crate::track::Track::read) gives from this one on.
+    Group { key: u64, frame: u64 },
+    /// It gets none of the groups from `start` up to `end`. If that is permanent, there are none.
+    Dropped { start: u64, end: u64, permanent: bool },
+    /// It had all that it asked for. The groups that it reads may go on.
+    Finished,
+    Failed,
+    /// It is told of the next change.
+    Pending,
+    /// There may be more, so it has to ask again.
+    Again,
+}
+
+/// What a reader of a group gets.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Read {
+    /// A frame, and how long it is once inflated, if it was deflated.
+    Frame { index: u64, ts: u64, inflated_size: Option<u32> },
+    /// It had all of the group's frames. Unless the group is complete, there may have been more.
+    End { is_complete: bool, end_ts: Option<u64> },
+    /// The rest is gone, or it took too long.
+    Lost,
+    /// It is told of the next change.
+    Pending,
+}
+
+/// Where the frames of a group are.
+enum Place {
+    Live(Cursor),
+    /// A fetch still brings it.
+    Pulled { prev: CachedPrev, next: u64 },
+    /// All that the cache has of it. The live track may go on with it, from the frame `then`.
+    Held { group: Group, at: usize, then: Option<u64> },
+}
+
+pub(crate) struct Viewer {
+    pub(crate) reader: TrackReader,
+    pub(crate) ask: Ask,
+    waiter: u64,
+    groups: Vec<(u64, Place)>,
+}
+
+fn put(piece: Option<&SliceRef>, slab: &StreamSlab, out: &mut Vec<u8>) {
+    if let Some(piece) = piece {
+        if let Some(bytes) = slab.get(piece) {
+            out.extend_from_slice(bytes);
+        }
+    }
+}
+
+/// Copies what a held frame has.
+fn copy(frame: &group_cache::group::Frame, slab: &StreamSlab, out: &mut Vec<u8>) {
+    put(frame.payload.as_ref(), slab, out);
+    'rest: for piece in frame.rest.iter() {
+        put(Some(piece), slab, out);
+    }
+}
+
+fn ended(state: State) -> Read {
+    match state {
+        State::Complete { end_ts } => Read::End { is_complete: true, end_ts },
+        State::Incomplete(_) => Read::End { is_complete: false, end_ts: None },
+    }
+}
+
+impl Viewer {
+    /// `waiter` is its number at the coalescer.
+    pub(crate) fn new(waiter: u64, want: Want) -> Viewer {
+        let reader = TrackReader::new(waiter, want.subscription());
+        let ask = reader.ask();
+        Viewer { reader, ask, waiter, groups: Vec::new() }
+    }
+
+    pub(crate) fn close(self, coalescer: &mut Coalescer, desk: &mut Desk<'_>) {
+        let Viewer { reader, ask: _, waiter, mut groups } = self;
+        'groups: while let Some((key, place)) = groups.pop() {
+            leave(waiter, key, place, coalescer, desk.slab);
+        }
+        groups.destroy_empty();
+        reader.close(coalescer, desk);
+    }
+
+    /// From when on a live group that it reads is no longer wanted, if nothing happens before.
+    pub(crate) fn stale_at(&self, line: &Line) -> Option<Instant> {
+        let track = line.track()?;
+        let mut first: Option<Instant> = None;
+        'groups: for (key, place) in self.groups.iter() {
+            let Place::Live(_) = place else { continue };
+            let Some(delay) = self.reader.max_delay_for(*key) else { continue };
+            let Some(at) = track.stale_at(*key, delay) else { continue };
+            if first.is_none_or(|first| at < first) {
+                first = Some(at);
+            }
+        }
+        first
+    }
+
+    /// The next group.
+    pub(crate) fn poll(&mut self, line: &Line, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Got {
+        match self.reader.poll(line, coalescer, desk) {
+            Item::Live { id, frame } => self.begin(id.key(), frame, Place::Live(Cursor::new(id.key(), frame)), coalescer, desk),
+            Item::Group(group) => {
+                let key = group.key();
+                let then = self.reader.take_rest(key);
+                self.begin(key, 0, Place::Held { group, at: 0, then }, coalescer, desk)
+            }
+            Item::Pulled { key, prev, frame } => self.begin(key, frame, Place::Pulled { prev, next: frame }, coalescer, desk),
+            Item::Drop { start, end, permanent, prev } => {
+                // There is nothing between that one and these either.
+                let start = match prev {
+                    Some(Prev::First) if permanent => 0,
+                    Some(Prev::Group(before)) if permanent => start.min(before.saturating_add(1)),
+                    _ => start,
+                };
+                Got::Dropped { start, end, permanent }
+            }
+            Item::End => Got::Finished,
+            Item::Failed => Got::Failed,
+            Item::Again => Got::Again,
+            Item::Pending => Got::Pending,
+        }
+    }
+
+    fn begin(&mut self, key: u64, frame: u64, place: Place, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Got {
+        // It gets no group twice.
+        self.leave(key, coalescer, desk.slab);
+        self.groups.push((key, place));
+        Got::Group { key, frame }
+    }
+
+    fn take(&mut self, key: u64) -> Option<Place> {
+        'groups: for at in 0..self.groups.len() {
+            if self.groups[at].0 == key {
+                let (_, place) = self.groups.swap_remove(at);
+                return Some(place);
+            }
+        }
+        None
+    }
+
+    /// Reads no more of a group.
+    pub(crate) fn leave(&mut self, key: u64, coalescer: &mut Coalescer, slab: &mut StreamSlab) {
+        if let Some(place) = self.take(key) {
+            leave(self.waiter, key, place, coalescer, slab);
+            self.reader.finish_live(key);
+        }
+    }
+
+    /// The next frame of a group that it reads, whose bytes go to the end of `out`.
+    pub(crate) fn read(
+        &mut self,
+        key: u64,
+        line: &Line,
+        coalescer: &mut Coalescer,
+        slab: &mut StreamSlab,
+        now: Instant,
+        out: &mut Vec<u8>,
+    ) -> Read {
+        // From one place to the next, and there are two at most.
+        'places: for _ in 0..3 {
+            let Some(place) = self.take(key) else { return Read::Lost };
+            let (read, next) = match place {
+                Place::Live(cursor) => self.read_live(key, cursor, line, slab, now, out),
+                Place::Pulled { prev, next } => self.read_pulled(key, prev, next, line, coalescer, slab, out),
+                Place::Held { group, at, then } => read_held(key, group, at, then, slab, out),
+            };
+            if let Some(next) = next {
+                self.groups.push((key, next));
+            }
+            if let Some(read) = read {
+                return read;
+            }
+        }
+        Read::Lost
+    }
+
+    fn read_live(
+        &mut self,
+        key: u64,
+        cursor: Cursor,
+        line: &Line,
+        slab: &StreamSlab,
+        now: Instant,
+        out: &mut Vec<u8>,
+    ) -> (Option<Read>, Option<Place>) {
+        let mut cursor = cursor;
+        let Some(track) = line.track() else { return (Some(Read::Pending), Some(Place::Live(cursor))) };
+        let read = match track.next_frame(&mut cursor, now, self.reader.max_delay_for(key)) {
+            Step::Frame { index, frame } => {
+                'pieces: for at in 0..=MAX_PIECES as usize {
+                    let Some(piece) = frame.payload.piece(at) else { break };
+                    put(Some(piece), slab, out);
+                }
+                Read::Frame { index, ts: frame.ts, inflated_size: frame.inflated_size }
+            }
+            Step::Pending => Read::Pending,
+            Step::End(ring::End::Complete { end_ts }) => Read::End { is_complete: true, end_ts },
+            Step::End(ring::End::Incomplete(_)) => Read::End { is_complete: false, end_ts: None },
+            Step::Skipped | Step::Evicted { .. } | Step::Stale => Read::Lost,
+        };
+        if matches!(read, Read::Frame { .. } | Read::Pending) {
+            return (Some(read), Some(Place::Live(cursor)));
+        }
+        self.reader.finish_live(key);
+        (Some(read), None)
+    }
+
+    fn read_pulled(
+        &mut self,
+        key: u64,
+        prev: CachedPrev,
+        next: u64,
+        line: &Line,
+        coalescer: &mut Coalescer,
+        slab: &mut StreamSlab,
+        out: &mut Vec<u8>,
+    ) -> (Option<Read>, Option<Place>) {
+        match coalescer.next_pull_frame(self.waiter, key, slab) {
+            PullStep::Frame { index, frame } => {
+                copy(frame, slab, out);
+                let read = Read::Frame { index, ts: frame.ts, inflated_size: frame.inflated_size };
+                (Some(read), Some(Place::Pulled { prev, next: index.saturating_add(1) }))
+            }
+            PullStep::Pending => (Some(Read::Pending), Some(Place::Pulled { prev, next })),
+            PullStep::End(state) => {
+                if state == State::Incomplete(Cut::Truncated) {
+                    self.reader.pull_truncated(key, prev, next, line);
+                    if let Some(frame) = self.reader.take_rest(key) {
+                        return (None, Some(Place::Live(Cursor::new(key, frame))));
+                    }
+                }
+                (Some(ended(state)), None)
+            }
+            PullStep::Skipped | PullStep::Evicted { .. } => (Some(Read::Lost), None),
+        }
+    }
+}
+
+fn read_held(
+    key: u64,
+    group: Group,
+    at: usize,
+    then: Option<u64>,
+    slab: &mut StreamSlab,
+    out: &mut Vec<u8>,
+) -> (Option<Read>, Option<Place>) {
+    if let Some(frame) = group.frames().get(at) {
+        copy(frame, slab, out);
+        let read = Read::Frame { index: at as u64, ts: frame.ts, inflated_size: frame.inflated_size };
+        return (Some(read), Some(Place::Held { group, at: at + 1, then }));
+    }
+    let state = group.state();
+    group.release(slab);
+    match then {
+        Some(frame) => (None, Some(Place::Live(Cursor::new(key, frame)))),
+        None => (Some(ended(state)), None),
+    }
+}
+
+fn leave(waiter: u64, key: u64, place: Place, coalescer: &mut Coalescer, slab: &mut StreamSlab) {
+    match place {
+        Place::Live(_) => {}
+        Place::Pulled { prev: _, next: _ } => coalescer.detach_pull(waiter, key, slab),
+        Place::Held { group, at: _, then: _ } => group.release(slab),
+    }
+}

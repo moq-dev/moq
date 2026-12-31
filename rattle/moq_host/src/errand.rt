@@ -1,0 +1,25 @@
+//! What a track wants of a session, which is done once both are locked.
+
+use kixel_route::NodeName;
+use moq_wire_lite::session::Refusal;
+use moq_wire_lite::range::{Range, Retune};
+use track_bridge::{Ask, Start};
+
+#[derive(Drop)]
+pub(crate) enum Errand {
+    /// Has the peer bring what is live.
+    Subscribe { source: u64, start: Start, ask: Ask, node: Option<NodeName> },
+    Retune { sub: u64, retune: Retune },
+    Unsubscribe { sub: u64 },
+    /// Has the peer bring what is over. `node` is whom it follows.
+    Fetch { fetch: u64, range: Range, node: Option<NodeName> },
+    /// Asks for this range instead of the first one.
+    Bound { sub: u64, range: Range },
+    /// Asks what the track is.
+    Ask { node: Option<NodeName> },
+    /// Asks for a group from this key on.
+    Refresh { sub: u64, key: u64 },
+    /// Answers whoever asked what the track is.
+    Describe,
+    Refuse { request: u64, why: Refusal },
+}

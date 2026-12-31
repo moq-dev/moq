@@ -1,0 +1,13 @@
+# The Rust that `snek` makes of the host's proven MIR.
+# Its own workspace, so that a build of the root's needs no `snek`.
+[workspace]
+
+[package]
+name = "rattle-moq-host"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "moq_host"
+doctest = false

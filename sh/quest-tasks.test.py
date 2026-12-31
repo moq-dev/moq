@@ -40,6 +40,7 @@ DOMAINS = {
             "rattle_miri_ietf_cases",
             "rattle_miri_lite07_cases",
             "rattle_miri_lite08_cases",
+            "rattle_miri_moq_host",
         ],
     },
     "sh/dispatch.d/gh.sh": {"tooling": []},

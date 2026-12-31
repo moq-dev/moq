@@ -4,6 +4,7 @@
 # - The Rust that `snek` makes of rattle/parity and each rattle/*_cases, and so of every crate there, answers what Rattle's
 #   interpreter answered, in debug and in release, and slab_store, rangemap, the live rings and the group cache also from
 #   safe Rust. rattle/lite07_cases is also a relay between endpoints of rs/moq-net, on every version of moq-lite that ships.
+# - rattle/moq_host brings tracks from node to node over every moq-lite up to 07, and gives back all that it held.
 # - The Rust that ships, in rs/kixel-net and rs/moq-net, answers the same as the port of it.
 #
 # `asan` runs the first under AddressSanitizer with its leak check instead, on a nightly toolchain with rust-src, in
@@ -31,7 +32,7 @@ case "$mode" in
     *) usage ;;
 esac
 
-crates=(parity live_cases cache_cases route_cases bridge_cases ietf_cases lite07_cases lite08_cases)
+crates=(parity live_cases cache_cases route_cases bridge_cases ietf_cases lite07_cases lite08_cases moq_host)
 if (($#)); then
     # Each harness whose snek.toml `deps` lead to a named crate, or that is one.
     reached=$(python3 - "$@" -- "${crates[@]}" <<'EOF'

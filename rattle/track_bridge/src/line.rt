@@ -617,7 +617,8 @@ impl Line {
         }
         let max_delay = self.demand.most(self.max_age).max_delay;
         let longest = self.demand.longest(self.max_age);
-        if longest.is_some() && track.is_crowded(desk.now, longest) {
+        // Whether it is crowded takes a look at every group, so that comes last.
+        if longest.is_some() && self.limits.groups < MAX_GROUPS && track.is_crowded(desk.now, longest) {
             self.limits = deeper(self.limits, track);
             track.deepen(self.limits);
         }
@@ -1173,7 +1174,7 @@ fn is_missed(track: &LiveTrack, key: u64, now: Instant, max_delay: Option<Durati
 
 /// Twice as many groups in as many bytes, unless those of this track are too large for that.
 fn deeper(limits: Limits, track: &LiveTrack) -> Limits {
-    if limits.groups >= MAX_GROUPS || track.heaviest() > (limits.window / 2) as u64 {
+    if limits.groups >= MAX_GROUPS || track.outweighs((limits.window / 2) as u64) {
         return limits;
     }
     Limits { groups: limits.groups.saturating_mul(2), window: limits.window / 2 }

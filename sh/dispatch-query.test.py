@@ -1139,12 +1139,15 @@ esac
             manifest = self.repo / f"rattle/{crate}_cases/snek.toml"
             manifest.parent.mkdir(parents=True)
             manifest.write_text("deps = []\n")
+        (self.repo / "rattle/moq_host").mkdir(parents=True)
+        (self.repo / "rattle/moq_host/snek.toml").write_text("deps = []\n")
         self.commit_base("snek.toml", "rattle/README.md")
         # moq_sh always has a call to record.
         self.change("infra/moq-sh/install.sh")
         self.env["CHECK_MODULES"] = "rattle_miri moq_sh"
         everything = ["parity", "live_cases"]
         everything += [f"{crate}_cases" for crate in ("cache", "route", "bridge", "ietf", "lite07", "lite08")]
+        everything.append("moq_host")
         for path, crates, harnesses in (
             ("rattle/low/src/lib.rt", "low", ["parity", "live_cases"]),
             ("rattle/mid/src/lib.rt", "mid", ["parity"]),

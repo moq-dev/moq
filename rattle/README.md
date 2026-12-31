@@ -28,6 +28,7 @@ its own `snek.toml`; the root [`snek.toml`](../snek.toml) pins what they share.
 | `moq_wire_lite06` | `moq-lite-01` to `-06`, and how two peers agree on a version if their transport doesn't say it |
 | `moq_wire_lite07` | `moq-lite-07`, with its routes |
 | `moq_lite08_wire` | Nothing yet: each message of `moq-lite-08` |
+| `moq_host` | Nothing yet: what a node keeps, as an origin, sessions and tracks that its workers lock one by one, for `rs/moq-net` to be the Rust around. It has moq-lite 01 to 07 so far, without datagram tracks and lists of tracks |
 | `moq_lite08` | Nothing yet: a session of `moq-lite-08` without I/O, between a peer and the tracks, cache and routes of a node |
 | `kixel_moq` | Nothing yet: what `moq-lite-08` adds between the relays of a mesh, which is the path that a stream took |
 | `moq_wire_ietf_wire` | The control messages of `rs/moq-net/src/ietf`, for `moq-transport` drafts 18, 20, 22, and 23 |
@@ -63,7 +64,7 @@ flake's `rattle2` input changes. No login is needed. The first proof downloads a
 After an edit, `snek prove CRATE` proves a crate. One that Rust, C, or JS is made of, by an `[rs]`, `[c]`, or `[js]` in
 its `snek.toml`, also commits hashes in its `mir/`: `snek prove --write` updates those, and `snek upload` publishes the
 MIR, which takes the store's `SNEK_R2_*` credentials. Only `parity`, `live_cases`, `cache_cases`, `route_cases`,
-`bridge_cases`, `ietf_cases`, `lite07_cases`, and `lite08_cases` have one. The rest are libraries that they use, so an edit
+`bridge_cases`, `ietf_cases`, `lite07_cases`, `lite08_cases`, and `moq_host` have one. The rest are libraries that they use, so an edit
 to one of them takes a `snek prove --write` and a `snek upload` of each that `just rattle` names too.
 
 ## What is proven
@@ -226,7 +227,7 @@ proof of this and of what the router reports.
 
 | Not proven | Tested by |
 | --- | --- |
-| `mir2rs`, which makes Rust of the MIR, and `rustc` after it | `rattle/parity/tests`, `rattle/live_cases/tests`, `rattle/cache_cases/tests`, `rattle/route_cases/tests`, `rattle/bridge_cases/tests`, `rattle/ietf_cases/tests`, `rattle/lite07_cases/tests`, and `rattle/lite08_cases/tests`, in debug, in release, under AddressSanitizer, and (some cases) under Miri |
+| `mir2rs`, which makes Rust of the MIR, and `rustc` after it | `rattle/parity/tests`, `rattle/live_cases/tests`, `rattle/cache_cases/tests`, `rattle/route_cases/tests`, `rattle/bridge_cases/tests`, `rattle/ietf_cases/tests`, `rattle/lite07_cases/tests`, `rattle/lite08_cases/tests`, and `rattle/moq_host/tests`, in debug, in release, under AddressSanitizer, and (some cases) under Miri |
 | That a port does what the Rust it ports does | `route/node/parity.rs` in `rs/kixel-net` and `coding/parity.rs` in `rs/moq-net` |
 | That `rangemap` does what crates.io's does | `rattle/parity/tests/ranges.rs` |
 | That the specs of the live rings say what we want of them | `model.rs` and `feed.rs` in `rattle/live_cases/tests`, against naive copies, and `tail.rs` there |

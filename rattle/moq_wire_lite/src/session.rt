@@ -45,6 +45,8 @@ impl Refusal {
 pub enum Fault {
     Violation,
     TooMany,
+    /// The peer may not do anything here.
+    Unauthorized,
 }
 
 impl Fault {
@@ -55,6 +57,7 @@ impl Fault {
         match self {
             Fault::Violation => 3,
             Fault::TooMany => 7,
+            Fault::Unauthorized => 2,
         }
     }
 }

@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.moq_host.crate.given use track-impl-Parts-close-given, track-settle-given, viewer-impl-Viewer-close-given
+from RattleGenerated.Prelude use length, ⊤
+
+abbrev pub track-settle {𝓁} : track-settle-given {𝓁, _}
+track-settle = record {
+  woken = λ now. ⊤;
+  woken-measure = λ now. length now.woken;
+}
+
+abbrev pub track-impl-Parts-close {𝓁} : track-impl-Parts-close-given {𝓁, _}
+track-impl-Parts-close = record {
+  places = λ now. ⊤;
+  places-measure = λ now. length now.places;
+  asking = λ now. ⊤;
+  asking-measure = λ now. length now.asking;
+  sources = λ now. ⊤;
+  sources-measure = λ now. length now.sources;
+  settled = λ now. ⊤;
+  settled-measure = λ now. length now.settled;
+}
+
+abbrev pub viewer-impl-Viewer-close {𝓁} : viewer-impl-Viewer-close-given {𝓁, _}
+viewer-impl-Viewer-close = record {
+  groups = λ now. ⊤;
+  groups-measure = λ now. length now.groups;
+}

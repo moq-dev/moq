@@ -246,6 +246,19 @@ impl Peer {
         self.out.wrote(stream, len);
     }
 
+    /// Whether this side writes no more on a stream until the transport took some of it.
+    pub fn is_full(&self, stream: u64) -> bool {
+        self.out.room(stream) == 0
+    }
+
+    /// The peer's request that this side answers on a stream.
+    pub fn request_of(&self, stream: u64) -> Option<u64> {
+        if let Some(going) = self.going.get(&stream) {
+            return Some(going.request);
+        }
+        if self.served.contains_key(&stream) { Some(stream) } else { None }
+    }
+
     /// What the peer did next.
     pub fn event(&mut self) -> Option<Event> {
         self.events.pop_front()
@@ -669,14 +682,33 @@ impl Peer {
         }
     }
 
-    /// Reads on what had to wait.
-    pub fn resume<H: Host>(&mut self, host: &mut H) {
+    /// What a stream of the peer waits for.
+    pub fn hold(&self, stream: u64) -> Option<Hold> {
+        self.reading.get(stream)?.hold
+    }
+
+    /// The subscription of this side that a stream is about, once that is known.
+    pub fn sub_of(&self, stream: u64) -> Option<u64> {
+        match &self.reading.get(stream)?.kind {
+            Kind::Group(Some(coming)) => Some(coming.header.id),
+            Kind::Answers { sub } | Kind::Info { sub } | Kind::Carried { sub } => Some(*sub),
+            _ => None,
+        }
+    }
+
+    /// Reads on what waited for who the peer is, and for what it allows, if that is known now. [`Peer::resume`] does too.
+    pub fn go_on<H: Host>(&mut self, host: &mut H) {
         if std::mem::take(&mut self.is_settled) {
             // They don't wait for quite the same.
             'streams: for stream in self.reading.held(Hold::Session) {
                 self.again(stream, host);
             }
         }
+    }
+
+    /// Reads on what had to wait.
+    pub fn resume<H: Host>(&mut self, host: &mut H) {
+        self.go_on(host);
         'holds: for hold in self.reading.holds() {
             if hold == Hold::Session {
                 continue;

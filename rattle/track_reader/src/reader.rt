@@ -173,6 +173,18 @@ impl TrackReader {
         }
     }
 
+    /// Where a group that was cut goes on in the live track, if it does. The reader then doesn't get that as an `Item::Live` too.
+    pub fn take_rest(&mut self, key: u64) -> Option<u64>
+        ensures { self.new.past.ledger ≡ self.old.past.ledger }
+    {
+        'find: for at in 0..self.rest.len() {
+            if self.rest.get(at).is_some_and(|it| it.0.key() == key) {
+                return self.rest.remove(at).map(|it| it.1);
+            }
+        }
+        None
+    }
+
     /// Tells the reader that a pulled stream (`Item::Pulled`) ended with `Incomplete(Cut::Truncated)` at `next_frame`,
     /// so it can seamlessly continue from `LiveTrack` if the group is still live there.
     pub fn pull_truncated(&mut self, key: u64, prev: CachedPrev, next_frame: u64, line: &Line)

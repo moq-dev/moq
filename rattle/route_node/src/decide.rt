@@ -180,6 +180,13 @@ impl RouteNode {
         }
     }
 
+    /// The stream of the broadcast at `path` that a request goes to which names none, whether `asker` sent it or this node
+    /// itself. `None` if none has a way now.
+    pub fn latest(&mut self, path: &Path, asker: Option<PeerId>) -> Option<Identity> {
+        let ways = self.node.toward(asker.map(|asker| asker.0), path, None, None)?;
+        Some(ways.first()?.identity.clone())
+    }
+
     /// What `peer` is to be told of the way that a request of its own for `broadcast` has from here, if it holds an available
     /// claim of that.
     pub fn reach(&mut self, peer: PeerId, broadcast: &Broadcast) -> Reach {

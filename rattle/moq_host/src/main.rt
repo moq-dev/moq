@@ -1,0 +1,22 @@
+//! What a node keeps, behind calls that safe Rust can make.
+//!
+//! An [`Origin`](origin::Origin) has the routes, each [`Track`](track::Track) its bytes, its live ring, its cache and its readers,
+//! and each [`Session`](session::Session) what one peer says and is told. Each has a lock of its own in the Rust around it, so
+//! that a frame takes only its track's and its reader's. Whoever needs several locks a session first, then a track, then the
+//! origin. A track that wants something of a session leaves it an errand, since it can't lock that itself.
+
+#![never_panics]
+#![total]
+
+pub mod errand;
+pub mod origin;
+pub mod session;
+pub mod track;
+pub mod viewer;
+mod wire;
+
+/// Only a program has a verdict, and so MIR.
+#[partial]
+fn main() -> u8 {
+    1
+}

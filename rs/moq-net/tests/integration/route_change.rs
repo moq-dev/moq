@@ -1148,6 +1148,8 @@ async fn replaced_behind_a_relay(version: &str) {
 		});
 	}
 	let _r_to_d = link(version, &relay, &downstream).await;
+	// `D` has to know of both, or it may start on `P2`, whose claim can come first.
+	settle().await;
 
 	let consumer = downstream.consume();
 	let remote = consumer

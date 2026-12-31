@@ -275,13 +275,14 @@ impl LiveTrack {
         self.ring.is_full() && !self.ring.is_stale(0, now, max_delay)
     }
 
-    /// How much the largest group that is here weighs, without the frames that it has lost.
-    pub fn heaviest(&self) -> u64 {
-        let mut most = 0;
+    /// Whether a group that is here weighs more than this, without the frames that it has lost.
+    pub fn outweighs(&self, bytes: u64) -> bool {
         for body in self.bodies.iter() {
-            most = most.max(body.weight());
+            if body.weight() > bytes {
+                return true;
+            }
         }
-        most
+        false
     }
 
     /// Keeps up to `limits.groups` groups from now on, and never fewer than before. The groups that come from now on have the

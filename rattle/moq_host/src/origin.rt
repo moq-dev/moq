@@ -1,0 +1,304 @@
+//! The routes of a node, and the number of each track that it has.
+//!
+//! Its lock is the last one that is taken. Only what sets up or moves something writes here, and what sends a frame reads.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kio::clock::Instant;
+use kixel_net::{Identity, NodeId, Path, Prefixes};
+use kixel_route::{Attr, Broadcast, Claim, NodeName};
+use moq_wire_lite::session::{Refusal, Wanted};
+use route_node::{Access, Answer, BroadcastRef, Event, PeerId, Permit, RouteId, RouteNode, Rules, ScopeId, TrackRef};
+
+/// What a track is known by. Those of only the headers of frames are apart.
+type Title = (Broadcast, String, bool);
+
+#[derive(Drop)]
+pub struct Origin {
+    pub(crate) routes: RouteNode,
+    pub(crate) whole: ScopeId,
+    /// The session of each peer, and whether that can bring only the headers of frames.
+    pub(crate) conns: BTreeMap<u64, (u64, bool)>,
+    /// The track of each ticket and of each permit.
+    pub(crate) waits: BTreeMap<u64, u32>,
+    pub(crate) given: BTreeMap<u64, u32>,
+    pub(crate) me: NodeName,
+    numbers: BTreeMap<Title, u32>,
+    titles: BTreeMap<u32, Title>,
+    /// The numbers whose track is there.
+    open: BTreeSet<u32>,
+    /// How many requests wait to be heard by the track of each number, which has to be made for them if it is gone.
+    pins: BTreeMap<u32, usize>,
+    next: u32,
+}
+
+/// The time as the caller counts it.
+pub(crate) fn nanos(at: Instant) -> Option<u64> {
+    u64::try_from(at.saturating_duration_since(Instant::ZERO).as_nanos()).ok()
+}
+
+/// What a track keeps of the routes.
+pub(crate) struct Names {
+    pub(crate) broadcast: BroadcastRef,
+    pub(crate) track: TrackRef,
+}
+
+/// A broadcast that is published here.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Route {
+    id: RouteId,
+}
+
+/// Whom something of the routes concerns.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Stir {
+    /// This track has another way now, for [`Track::routed`](crate::track::Track::routed).
+    Track { number: u32, ticket: u64 },
+    /// Someone may not have this track any more, for [`Track::vet`](crate::track::Track::vet).
+    Vet { number: u32 },
+    /// This session lost what it needs, and closes.
+    Session { conn: u64 },
+}
+
+/// Why a request that the routes don't serve is refused.
+pub(crate) fn refusal(answer: Answer) -> Refusal {
+    match answer {
+        Answer::Ended => Refusal::NotFound,
+        Answer::Unauthorized => Refusal::Unauthorized,
+        Answer::Local(_) | Answer::Upstream(_, _) | Answer::Waiting | Answer::Unroutable(_) => Refusal::Unroutable,
+    }
+}
+
+impl Origin {
+    /// `None` if `node` is no node's number.
+    pub fn new(node: u64, now: u64) -> Option<Origin> {
+        let me = NodeName::new(NodeId::new(node)?);
+        let mut routes = RouteNode::new(me, true, Instant::from_nanos(now));
+        let whole = routes.derive(None, Rules::new(Path::empty(), Prefixes::all()))?;
+        Some(Origin {
+            routes,
+            whole,
+            conns: BTreeMap::new(),
+            waits: BTreeMap::new(),
+            given: BTreeMap::new(),
+            me,
+            numbers: BTreeMap::new(),
+            titles: BTreeMap::new(),
+            open: BTreeSet::new(),
+            pins: BTreeMap::new(),
+            next: 0,
+        })
+    }
+
+    /// How many tracks wait to hear of another way.
+    pub fn waiting(&self) -> u64 {
+        self.routes.usage().tickets as u64
+    }
+
+    /// How many requests hold a permit.
+    pub fn permits(&self) -> u64 {
+        self.routes.usage().permits as u64
+    }
+
+    /// Whom to tell next. Take each after every call that writes here.
+    pub fn stir(&mut self) -> Option<Stir> {
+        'events: for _ in 0..usize::MAX {
+            match self.routes.event()? {
+                Event::Woken(ticket) => {
+                    if let Some(number) = self.waits.get(&ticket) {
+                        return Some(Stir::Track { number: *number, ticket });
+                    }
+                }
+                Event::Revoked(permit) => {
+                    if let Some(number) = self.given.get(&permit) {
+                        return Some(Stir::Vet { number: *number });
+                    }
+                }
+                Event::Close(peer) => {
+                    if let Some(conn) = self.conn_of(peer) {
+                        return Some(Stir::Session { conn });
+                    }
+                }
+                Event::RouteEnded(_) => {}
+            }
+        }
+        None
+    }
+
+    /// When [`Origin::clock`] next has something to do. Ask after every call that writes here.
+    pub fn deadline(&self) -> Option<u64> {
+        nanos(self.routes.deadline()?)
+    }
+
+    /// The time that the routes go by.
+    pub fn clock(&mut self, now: u64) {
+        let now = Instant::from_nanos(now);
+        self.routes.clock(now);
+        self.routes.timeout(now);
+    }
+
+    // ---- What is published here
+
+    /// Has all who may know of a broadcast know that it is here. `None` if the path or the identity is none.
+    pub fn publish(&mut self, path: &str, identity: &str) -> Option<Route> {
+        let path = Path::new(path).ok()?;
+        let identity: Identity = identity.parse().ok()?;
+        let claim = Claim {
+            item: Attr { epoch: 0, above: 0 },
+            cost: 0,
+            priority: 0,
+            draining: false,
+            unavailable: false,
+            chain: Vec::new(),
+            marked: false,
+        };
+        let id = self.routes.publish(self.whole, &path, identity, claim, kixel_node::Filing::default())?;
+        self.routes.announce(id);
+        Some(Route { id })
+    }
+
+    /// The broadcast is over.
+    pub fn end(&mut self, route: Route) {
+        self.routes.end(route.id);
+    }
+
+    // ---- Tracks
+
+    /// The number of a track, which stays the same for as long as there is a [`Track`](crate::track::Track) of it. If the last one
+    /// is closed before the next is made, that one takes a new number.
+    pub fn number(&mut self, path: &str, identity: &str, track: &str) -> Option<u32> {
+        let path = Path::new(path).ok()?;
+        let identity: Identity = identity.parse().ok()?;
+        Some(self.numbered(((path, identity), String::from(track), false)))
+    }
+
+    /// The number of a track of whichever broadcast is at this path now.
+    pub fn latest_number(&mut self, path: &str, track: &str) -> Option<u32> {
+        let path = Path::new(path).ok()?;
+        let identity = self.latest(&path, None)?;
+        Some(self.numbered(((path, identity), String::from(track), false)))
+    }
+
+    fn numbered(&mut self, title: Title) -> u32 {
+        if let Some(number) = self.numbers.get(&title) {
+            return *number;
+        }
+        let number = self.next;
+        self.next = number.wrapping_add(1);
+        self.numbers.insert(title.clone(), number);
+        self.titles.insert(number, title);
+        number
+    }
+
+    pub(crate) fn title(&self, number: u32) -> Option<Title> {
+        self.titles.get(&number).cloned()
+    }
+
+    /// The names of a track that is made now. `None` if there is one of this number already.
+    pub(crate) fn names(&mut self, number: u32, title: &Title) -> Option<Names> {
+        if self.open.contains(&number) {
+            return None;
+        }
+        let ((path, identity), track, _) = title.clone();
+        let broadcast = self.routes.open(path, identity)?;
+        let Some(track) = self.routes.open_track(&broadcast, &track) else {
+            self.routes.release(broadcast);
+            return None;
+        };
+        self.open.insert(number);
+        Some(Names { broadcast, track })
+    }
+
+    /// Someone waits for the track of this number, so it stays its number, whether the track is there or not.
+    pub(crate) fn pin(&mut self, number: u32) {
+        let pins = self.pins.get(&number).copied().unwrap_or(0);
+        self.pins.insert(number, pins.saturating_add(1));
+    }
+
+    pub(crate) fn unpin(&mut self, number: u32) {
+        let pins = self.pins.remove(&number).unwrap_or(0);
+        if pins > 1 {
+            self.pins.insert(number, pins - 1);
+        } else {
+            self.retire(number);
+        }
+    }
+
+    /// Lets go of a number that nobody has any more.
+    fn retire(&mut self, number: u32) {
+        if self.open.contains(&number) || self.pins.contains_key(&number) {
+            return;
+        }
+        if let Some(title) = self.titles.remove(&number) {
+            self.numbers.remove(&title);
+        }
+    }
+
+    pub(crate) fn forget(&mut self, number: u32, names: Names) {
+        let Names { broadcast, track } = names;
+        self.routes.release_track(track);
+        self.routes.release(broadcast);
+        self.open.remove(&number);
+        self.retire(number);
+    }
+
+    // ---- Requests
+
+    pub(crate) fn conn_of(&self, peer: PeerId) -> Option<u64> {
+        Some(self.conns.get(&peer.0).copied()?.0)
+    }
+
+    /// The track that a peer's request is about.
+    pub(crate) fn find(&mut self, peer: Option<PeerId>, wanted: &Wanted) -> Result<u32, Refusal> {
+        let Some(peer) = peer else { return Err(Refusal::Unroutable) };
+        if !self.routes.allows(peer, Access::Subscribe, &wanted.path) {
+            return Err(Refusal::Unauthorized);
+        }
+        let identity = match &wanted.identity {
+            Some(identity) => identity.clone(),
+            None => self.latest(&wanted.path, Some(peer)).ok_or(Refusal::Unroutable)?,
+        };
+        let broadcast = (wanted.path.clone(), identity);
+        let is_meta = wanted.is_meta && self.is_direct(&broadcast, peer);
+        Ok(self.numbered((broadcast, wanted.track.clone(), is_meta)))
+    }
+
+    /// Whether what `peer` asks for comes from a session that can bring only the headers of frames.
+    fn is_direct(&mut self, broadcast: &Broadcast, peer: PeerId) -> bool {
+        let Some(name) = self.routes.open(broadcast.0.clone(), broadcast.1.clone()) else { return false };
+        let answer = self.routes.answer(name.id(), Some(peer));
+        self.routes.release(name);
+        match answer {
+            Answer::Upstream(peer, _) => self.conns.get(&peer.0).is_some_and(|it| it.1),
+            _ => false,
+        }
+    }
+
+    /// The stream of a broadcast for whoever named none: the one that the routes prefer, or else one that has no way now but may
+    /// have one again.
+    fn latest(&mut self, path: &Path, asker: Option<PeerId>) -> Option<Identity> {
+        if let Some(identity) = self.routes.latest(path, asker) {
+            return Some(identity);
+        }
+        let listing = self.routes.snapshot();
+        'claims: for ((at, identity), _) in listing.claims().iter() {
+            if *at == *path {
+                return Some(identity.clone());
+            }
+        }
+        None
+    }
+
+    /// Leave for a peer to have what is of this broadcast.
+    pub(crate) fn admit(&mut self, peer: PeerId, number: u32, names: &Names) -> Result<Permit, Refusal> {
+        let scope = self.routes.scope_of(peer, Access::Subscribe).ok_or(Refusal::Unauthorized)?;
+        let permit = self.routes.permit(scope, names.broadcast.id()).ok_or(Refusal::Unauthorized)?;
+        self.given.insert(permit.id(), number);
+        Ok(permit)
+    }
+
+    pub(crate) fn dismiss(&mut self, permit: Permit) {
+        self.given.remove(&permit.id());
+        self.routes.end_permit(permit);
+    }
+}

@@ -214,6 +214,15 @@ impl TrackBridge {
         self.secondary.as_mut()?.actions.pop_front()
     }
 
+    /// The tickets that it waits with, for whoever has to find the bridge of a woken one.
+    pub fn tickets(&self) -> (Option<u64>, Option<u64>) {
+        let more = match &self.secondary {
+            Some(line) => line.ticket(),
+            None => None,
+        };
+        (self.primary.ticket(), more)
+    }
+
     /// A ticket of the route table was woken. False if it isn't one of the bridge's.
     pub fn woken(
         &mut self,

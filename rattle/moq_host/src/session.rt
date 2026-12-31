@@ -1,0 +1,645 @@
+//! What one peer says and is told, over any version of moq-lite below 8.
+//!
+//! It reads and writes no socket. What came is given to [`Session::recv`], and [`Session::next`] has what goes out. What it takes
+//! from the peer about a track needs that one: [`Need`] names it, and whoever has the locks lends it.
+
+use std::collections::BTreeMap;
+
+use kio::clock::Instant;
+use kixel_net::{Prefix, Prefixes};
+use kixel_route::{NodeName, Port, Role as Routing};
+use moq_wire_lite::feed::{Heard, Over};
+use moq_wire_lite::range::Response;
+use moq_wire_lite::readings::Hold;
+use moq_wire_lite::session::{Declared, Event, Fault, Host, Refusal, Role};
+use moq_wire_lite::stream::Out;
+use route_node::{Grants, PeerId, RouteNode, Rules, ScopeId};
+
+use crate::origin::{Origin, nanos};
+use crate::track::Track;
+use crate::wire::{How, Wire};
+
+/// More messages than are told at once, so that whoever else has something to do gets to it.
+const MAX_SAID: usize = 1024;
+
+/// What a session can't go on without.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Need {
+    Nothing,
+    /// There is more to hear.
+    Again,
+    /// This track, for [`Session::act`].
+    Act(u32),
+    /// This track, for [`Session::resume`].
+    Read(u32),
+    /// What the peer may do, for [`Session::admit`], as its version has no tokens. `path` is the path and query that a client asks
+    /// for, which may have a token, if the transport doesn't say. It means to do no more than what these say that it can.
+    Admit { path: Option<String>, can_publish: bool, can_subscribe: bool },
+    /// What a token allows whoever has it, for [`Session::verdict`]. `path` is as in [`Need::Admit`], and may have the token if this
+    /// one is empty.
+    Verdict { stream: u64, token: Vec<u8>, path: Option<String> },
+    /// The peer goes, and would have this side go there.
+    Leave { uri: String },
+    /// The session is over, for [`Session::leave`].
+    Closed,
+}
+
+/// What there is room for again, of what a session has to say.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Freed {
+    /// What is announced, by [`Session::announce`].
+    Announce,
+    /// What this reader of a track has next, by [`Track::serve`].
+    Reader { number: u32, reader: usize },
+}
+
+/// What a subscription of this side is for.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Use {
+    pub(crate) number: u32,
+    /// `None` for one that feeds the live track.
+    pub(crate) fetch: Option<u64>,
+}
+
+type Granted = (Prefixes, Prefixes);
+
+#[derive(Drop)]
+pub struct Session {
+    pub(crate) conn: u64,
+    pub(crate) wire: Wire,
+    /// Once it said who it is.
+    pub(crate) peer: Option<PeerId>,
+    pub(crate) uses: BTreeMap<u64, Use>,
+    /// The track that each request of the peer is about, and which of its readers that is.
+    pub(crate) requests: BTreeMap<u64, (u32, Option<usize>)>,
+    /// The path that the peer declared, for those that decide what its tokens allow.
+    path: Option<String>,
+    /// What waits for its track.
+    event: Option<Event>,
+    /// The track of that, if it is a request which that one has yet to hear.
+    pinned: Option<u32>,
+    /// It exchanges routes, and is trusted with all of them.
+    pub(crate) is_routing: bool,
+    cost: u64,
+    grants: Grants,
+    /// What it had before it said who it is, which goes with it.
+    owned: Grants,
+    /// What its tokens allow it, and what it allows this side.
+    tokens: BTreeMap<u64, Granted>,
+    granted: BTreeMap<u64, Granted>,
+    /// This side goes.
+    is_leaving: bool,
+    is_gone: bool,
+}
+
+fn all() -> Granted {
+    (Prefixes::all(), Prefixes::all())
+}
+
+/// All that one side of these grants has.
+fn union(grants: &BTreeMap<u64, Granted>, is_publish: bool) -> Prefixes {
+    let mut found = Vec::new();
+    for (publish, subscribe) in grants.values() {
+        if is_publish {
+            publish.add_to(&mut found);
+        } else {
+            subscribe.add_to(&mut found);
+        }
+    }
+    Prefixes::from_vec(found)
+}
+
+/// What takes in what the subscriptions of this side bring. Those of tracks that aren't lent have to wait.
+#[derive(Drop)]
+struct Taking<'a> {
+    uses: &'a BTreeMap<u64, Use>,
+    conn: u64,
+    now: Instant,
+    track: Option<&'a mut Track>,
+    routes: Option<&'a mut RouteNode>,
+}
+
+impl Taking<'_> {
+    /// Whether the track of this subscription is there, or it has none that could come.
+    fn has(&self, sub: u64) -> bool {
+        match (self.uses.get(&sub), &self.track) {
+            (None, _) => true,
+            (Some(it), Some(track)) => track.number() == it.number,
+            (Some(_), None) => false,
+        }
+    }
+
+    fn lent(&mut self, sub: u64) -> Option<(&mut Track, Option<u64>)> {
+        let it = self.uses.get(&sub).copied()?;
+        let track = self.track.as_deref_mut()?;
+        if track.number() == it.number { Some((track, it.fetch)) } else { None }
+    }
+}
+
+impl Host for Taking<'_> {
+    fn now(&self) -> Instant {
+        self.now
+    }
+
+    fn may_say(&self, sub: u64) -> bool {
+        self.has(sub)
+            && (self.routes.is_some() || !self.uses.contains_key(&sub))
+            && self.track.as_ref().is_none_or(|track| track.may_say(self.conn, sub))
+    }
+
+    fn may_open(&self, sub: u64) -> bool {
+        self.has(sub) && self.track.as_ref().is_none_or(|track| track.may_open(self.conn, sub))
+    }
+
+    fn said(&mut self, sub: u64, said: Response) -> Heard {
+        let (conn, now) = (self.conn, self.now);
+        let Some(it) = self.uses.get(&sub).copied() else { return Heard::Stop };
+        let (Some(track), Some(routes)) = (self.track.as_deref_mut(), self.routes.as_deref_mut()) else { return Heard::Stop };
+        track.said(conn, sub, it.fetch, said, routes, now)
+    }
+
+    fn open(&mut self, sub: u64, key: u64, first: u64) -> Heard {
+        let (conn, now) = (self.conn, self.now);
+        let Some((track, fetch)) = self.lent(sub) else { return Heard::Stop };
+        track.come(conn, sub, fetch, key, first, now)
+    }
+
+    fn begin(&mut self, sub: u64, key: u64, ts: u64, len: u64, inflated_size: Option<u64>) -> Heard {
+        let (conn, now) = (self.conn, self.now);
+        let Some((track, fetch)) = self.lent(sub) else { return Heard::Stop };
+        track.begin(conn, sub, fetch, key, ts, len, inflated_size, now)
+    }
+
+    fn bytes(&mut self, sub: u64, key: u64, bytes: &[u8]) -> Heard {
+        let (conn, now) = (self.conn, self.now);
+        let Some((track, fetch)) = self.lent(sub) else { return Heard::Stop };
+        track.bytes(conn, sub, fetch, key, bytes, now)
+    }
+
+    fn datagram(&mut self, _sub: u64, _ts: u64, _payload: &[u8]) {}
+
+    fn done(&mut self, sub: u64, key: u64, over: Over) {
+        let (conn, now) = (self.conn, self.now);
+        let Some((track, fetch)) = self.lent(sub) else { return };
+        track.done(conn, sub, fetch, key, over, now);
+    }
+}
+
+fn scope(origin: &mut Origin) -> Option<ScopeId> {
+    let whole = origin.whole;
+    origin.routes.derive(Some(whole), Rules::new(kixel_net::Path::empty(), Prefixes::new()))
+}
+
+fn prefixes(from: &[String]) -> Option<Prefixes> {
+    let mut found = Prefixes::new();
+    for it in from {
+        found.insert(Prefix::parse(it).ok()?);
+    }
+    Some(found)
+}
+
+/// What someone may publish and subscribe to. `None` for nothing, or if that says no prefixes.
+fn grant(from: Option<(Vec<String>, Vec<String>)>) -> Option<Granted> {
+    let (publish, subscribe) = from?;
+    Some((prefixes(&publish)?, prefixes(&subscribe)?))
+}
+
+fn admission(declared: &Declared) -> Need {
+    Need::Admit {
+        path: declared.path.clone(),
+        can_publish: declared.role != Some(Role::Subscriber),
+        can_subscribe: declared.role != Some(Role::Publisher),
+    }
+}
+
+impl Session {
+    /// A session of the version that the transport agreed on, or of one of several that its two sides agree on first. Both sides
+    /// of one that `is_relay` exchange routes, and this one dialed if it `is_client`. `conn` is what the tracks call it, and
+    /// `seed` what broadcasts are named from that come without an identity.
+    pub fn new(origin: &mut Origin, conn: u64, versions: Vec<u64>, is_relay: bool, is_client: bool, cost: u64, seed: u64) -> Option<Session> {
+        let me = origin.me;
+        let wire = Wire::new(versions, me, How { is_relay, is_client, cost }, seed)?;
+        let owned = Grants { publish: scope(origin)?, subscribe: scope(origin)? };
+        Some(Session {
+            conn,
+            wire,
+            peer: None,
+            uses: BTreeMap::new(),
+            requests: BTreeMap::new(),
+            path: None,
+            event: None,
+            pinned: None,
+            is_routing: false,
+            cost,
+            grants: owned,
+            owned,
+            tokens: BTreeMap::new(),
+            granted: BTreeMap::new(),
+            is_leaving: false,
+            is_gone: false,
+        })
+    }
+
+    // ---- The transport
+
+    /// What to do next on the transport.
+    pub fn next(&mut self) -> Option<Out> {
+        self.wire.next()
+    }
+
+    /// The transport took so many bytes of a stream. Returns what waited for that, and has to go on now: nothing else says so.
+    pub fn wrote(&mut self, stream: u64, len: usize) -> Option<Freed> {
+        let was_full = self.wire.is_full(stream);
+        self.wire.wrote(stream, len);
+        if !was_full || self.wire.is_full(stream) {
+            return None;
+        }
+        let Some(request) = self.wire.request_of(stream) else { return Some(Freed::Announce) };
+        let (number, reader) = self.requests.get(&request).copied()?;
+        Some(Freed::Reader { number, reader: reader? })
+    }
+
+    /// Whether more of a stream can come.
+    pub fn wants(&self, stream: u64) -> bool {
+        self.wire.wants(stream)
+    }
+
+    /// The peer wants no more of a stream.
+    pub fn stopped(&mut self, stream: u64) {
+        self.wire.stopped(stream);
+    }
+
+    /// The track that the frames on this stream go to. Lending it to [`Session::read`] saves the way back.
+    pub fn track_of(&self, stream: u64) -> Option<u32> {
+        let it = self.uses.get(&self.wire.sub_of(stream)?)?;
+        if self.wire.hold(stream).is_some() { None } else { Some(it.number) }
+    }
+
+    /// These bytes came on a stream, and with `is_end` no more do.
+    pub fn recv(&mut self, stream: u64, bytes: &[u8], is_end: bool, now: u64) -> Need {
+        let mut taking =
+            Taking { uses: &self.uses, conn: self.conn, now: Instant::from_nanos(now), track: None, routes: None };
+        self.wire.recv(stream, bytes, is_end, &mut taking);
+        self.need(stream)
+    }
+
+    /// The same, for a stream of frames of this track.
+    pub fn read(&mut self, track: &mut Track, stream: u64, bytes: &[u8], is_end: bool, now: u64) -> Need {
+        let mut taking =
+            Taking { uses: &self.uses, conn: self.conn, now: Instant::from_nanos(now), track: Some(track), routes: None };
+        self.wire.recv(stream, bytes, is_end, &mut taking);
+        self.need(stream)
+    }
+
+    /// Reads on what waited for this track.
+    pub fn resume(&mut self, track: &mut Track, origin: &mut Origin, now: u64) {
+        let mut taking = Taking {
+            uses: &self.uses,
+            conn: self.conn,
+            now: Instant::from_nanos(now),
+            track: Some(track),
+            routes: Some(&mut origin.routes),
+        };
+        self.wire.resume(&mut taking);
+    }
+
+    /// The tracks to [resume](Session::resume) now, though nothing more came for them. Ask after whatever came, and at the
+    /// [deadline](Session::deadline).
+    pub fn due(&mut self, now: u64) -> Vec<u32> {
+        let mut numbers = Vec::new();
+        'subs: for sub in self.wire.due(Instant::from_nanos(now)) {
+            if let Some(it) = self.uses.get(&sub) {
+                numbers.push(it.number);
+            }
+        }
+        numbers
+    }
+
+    /// When a track is due that isn't yet, if nothing happens before.
+    pub fn deadline(&self) -> Option<u64> {
+        nanos(self.wire.deadline()?)
+    }
+
+    /// The peer gave up a stream. Its track has to be there if it has one.
+    pub fn reset(&mut self, track: Option<&mut Track>, stream: u64, now: u64) {
+        let mut taking = Taking { uses: &self.uses, conn: self.conn, now: Instant::from_nanos(now), track, routes: None };
+        self.wire.reset(stream, &mut taking);
+    }
+
+    fn need(&self, stream: u64) -> Need {
+        let sub = match self.wire.hold(stream) {
+            Some(Hold::Answers(sub) | Hold::Groups(sub)) => sub,
+            Some(Hold::Session) | None => return Need::Nothing,
+        };
+        match self.uses.get(&sub) {
+            Some(it) => Need::Read(it.number),
+            None => Need::Nothing,
+        }
+    }
+
+    // ---- What the peer says
+
+    /// Takes in the next thing that the peer said, or says what that needs.
+    pub fn hear(&mut self, origin: &mut Origin, now: u64) -> Need {
+        // What came before it was known who the peer is had to wait.
+        let mut taking =
+            Taking { uses: &self.uses, conn: self.conn, now: Instant::from_nanos(now), track: None, routes: None };
+        self.wire.go_on(&mut taking);
+        if let Some(Event::Ready { node: _, declared }) = &self.event {
+            return admission(declared);
+        }
+        if let Some(event) = &self.event {
+            if let Some(number) = self.about(event) {
+                return Need::Act(number);
+            }
+        }
+        self.unpin(origin);
+        let Some(event) = self.wire.event() else {
+            return if self.wire.is_closed() && !self.is_gone { Need::Closed } else { Need::Nothing };
+        };
+        match event {
+            Event::Ready { node, declared } => {
+                if self.wire.has_auth() {
+                    self.path = declared.path;
+                    self.connect(node, declared.cost, origin);
+                    return Need::Again;
+                }
+                // It has no tokens, so whoever has the transport says what it may do.
+                let need = admission(&declared);
+                self.event = Some(Event::Ready { node, declared });
+                need
+            }
+            Event::Msgs(msgs) => {
+                if let Some(peer) = self.peer {
+                    if origin.routes.recv(peer, msgs).is_err() {
+                        self.wire.close(Fault::Violation);
+                    }
+                }
+                Need::Again
+            }
+            Event::Token { stream, token } => Need::Verdict { stream, token, path: self.path.clone() },
+            Event::Withdrawn { stream } => {
+                self.tokens.remove(&stream);
+                self.rescope(origin);
+                Need::Again
+            }
+            Event::Granted { stream, grant } => {
+                match grant {
+                    Some(grant) => {
+                        self.granted.insert(stream, grant);
+                    }
+                    None => {
+                        self.granted.remove(&stream);
+                    }
+                }
+                self.rescope(origin);
+                Need::Again
+            }
+            Event::Goaway { uri } => {
+                if let Some(peer) = self.peer {
+                    origin.routes.goaway(peer);
+                }
+                Need::Leave { uri }
+            }
+            Event::Subscribe { stream, wanted, ranges } => match origin.find(self.peer, &wanted) {
+                Ok(number) => {
+                    self.requests.insert(stream, (number, None));
+                    self.pin(number, origin);
+                    self.event = Some(Event::Subscribe { stream, wanted, ranges });
+                    Need::Act(number)
+                }
+                Err(why) => self.deny(stream, why),
+            },
+            Event::Track { stream, wanted } => match origin.find(self.peer, &wanted) {
+                Ok(number) => {
+                    self.requests.insert(stream, (number, None));
+                    self.pin(number, origin);
+                    self.event = Some(Event::Track { stream, wanted });
+                    Need::Act(number)
+                }
+                Err(why) => self.deny(stream, why),
+            },
+            // TODO: datagram tracks and lists of tracks.
+            Event::Tracks { stream, .. } | Event::Datagrams { stream, .. } => self.deny(stream, Refusal::NotSupported),
+            Event::Prioritize { .. }
+            | Event::DatagramsInfo { .. }
+            | Event::Listed { .. }
+            | Event::TracksEnded { .. }
+            | Event::TracksLost { .. } => Need::Again,
+            event => match self.about(&event) {
+                Some(number) => {
+                    self.event = Some(event);
+                    Need::Act(number)
+                }
+                None => Need::Again,
+            },
+        }
+    }
+
+    /// What the peer may publish and subscribe to, after [`Need::Admit`], or instead of what it might until now. The session closes
+    /// if that is `None`, or no prefixes. Those with tokens go by [`Session::verdict`] alone.
+    pub fn admit(&mut self, origin: &mut Origin, granted: Option<(Vec<String>, Vec<String>)>) {
+        if self.wire.has_auth() {
+            return;
+        }
+        let Some(granted) = grant(granted) else {
+            self.wire.close(Fault::Unauthorized);
+            self.event = None;
+            self.unpin(origin);
+            return;
+        };
+        self.tokens.insert(0, granted);
+        // Its peer has no way to say what this side may do, but by what it refuses.
+        self.granted.insert(0, all());
+        self.rescope(origin);
+        let Some(Event::Ready { node, declared }) = &self.event else { return };
+        let (node, cost) = (*node, declared.cost);
+        self.event = None;
+        self.connect(node, cost, origin);
+    }
+
+    /// The peer is one of the routes' from now on. `cost` is what it says that the way to it costs.
+    fn connect(&mut self, node: Option<NodeName>, cost: Option<u64>, origin: &mut Origin) {
+        self.is_routing = node.is_some();
+        let port = Port {
+            // What was set here counts, or else what the peer says.
+            cost: if self.cost > 0 { self.cost } else { cost.unwrap_or(0) },
+            priority: 0,
+            upstream: false,
+            local: !self.is_routing,
+            view_local: false,
+            // No version below 8 can be told so.
+            reach: false,
+            role: match node {
+                Some(node) => Routing::Routing(node),
+                None => Routing::Scoped(Vec::new()),
+            },
+        };
+        if self.is_routing {
+            self.grants = Grants { publish: origin.whole, subscribe: origin.whole };
+        }
+        match origin.routes.connect(port, self.grants) {
+            Ok(peer) => {
+                self.peer = Some(peer);
+                origin.conns.insert(peer.0, (self.conn, self.wire.has_auth()));
+                if self.is_leaving {
+                    origin.routes.leave(peer);
+                }
+            }
+            Err(_) => self.wire.close(Fault::Violation),
+        }
+    }
+
+    /// The track of what waits in `event` has to stay, or be there again, until that is over.
+    fn pin(&mut self, number: u32, origin: &mut Origin) {
+        self.unpin(origin);
+        self.pinned = Some(number);
+        origin.pin(number);
+    }
+
+    fn unpin(&mut self, origin: &mut Origin) {
+        if let Some(number) = self.pinned.take() {
+            origin.unpin(number);
+        }
+    }
+
+    fn deny(&mut self, request: u64, why: Refusal) -> Need {
+        self.wire.refuse(request, why);
+        Need::Again
+    }
+
+    /// The track that something is about which the peer says of a request or of a subscription.
+    fn about(&self, event: &Event) -> Option<u32> {
+        match event {
+            Event::Subscribe { stream, .. }
+            | Event::Track { stream, .. }
+            | Event::Edit { stream, .. }
+            | Event::Refresh { stream, .. }
+            | Event::Finish { stream }
+            | Event::Gone { stream }
+            | Event::Stopped { stream, .. } => Some(self.requests.get(stream)?.0),
+            Event::Info { sub, .. } | Event::Ended { sub } | Event::Lost { sub } => Some(self.uses.get(sub)?.number),
+            _ => None,
+        }
+    }
+
+    /// Takes in what [`Need::Act`] was for.
+    pub fn act(&mut self, track: &mut Track, origin: &mut Origin, now: u64) {
+        if self.event.as_ref().and_then(|event| self.about(event)) != Some(track.number()) {
+            return;
+        }
+        let Some(event) = self.event.take() else { return };
+        track.hear(self, event, origin, Instant::from_nanos(now));
+        self.unpin(origin);
+    }
+
+    /// What the holder of a token may publish and subscribe to. `None` if nobody knows it.
+    pub fn verdict(&mut self, origin: &mut Origin, stream: u64, granted: Option<(Vec<String>, Vec<String>)>) {
+        let granted = grant(granted);
+        if let Some(granted) = &granted {
+            self.tokens.insert(stream, granted.clone());
+            self.rescope(origin);
+        }
+        self.wire.verdict(stream, granted);
+    }
+
+    /// Presents a token to the peer.
+    pub fn present(&mut self, token: &[u8]) {
+        self.wire.present(token);
+    }
+
+    /// This side goes, and would have the peer go there.
+    pub fn goaway(&mut self, origin: &mut Origin, uri: &str) {
+        self.wire.goaway(uri);
+        self.is_leaving = true;
+        if let Some(peer) = self.peer {
+            origin.routes.leave(peer);
+        }
+    }
+
+    /// What the peer may do follows from its tokens, and what it is told also from what it lets this side publish. Those of its
+    /// requests that this takes something from are refused with their next step.
+    fn rescope(&mut self, origin: &mut Origin) {
+        if self.is_routing {
+            return;
+        }
+        let publish = union(&self.tokens, true);
+        let subscribe = union(&self.tokens, false);
+        let seen = subscribe.intersect(&union(&self.granted, true));
+        origin.routes.set_scope(self.grants.publish, publish);
+        origin.routes.set_scope(self.grants.subscribe, seen);
+    }
+
+    // ---- What the peer is told
+
+    /// Tells the peer of what is announced. Whether there is more.
+    pub fn announce(&mut self, origin: &mut Origin) -> bool {
+        let Some(peer) = self.peer else { return false };
+        'say: for _ in 0..MAX_SAID {
+            if !self.wire.may_announce() {
+                return false;
+            }
+            let Some(msg) = origin.routes.wire(peer) else { return false };
+            self.wire.say(msg);
+        }
+        true
+    }
+
+    // ---- The end
+
+    /// The session closes, for a fault of the peer.
+    pub fn close(&mut self) {
+        self.wire.close(Fault::Violation);
+    }
+
+    /// The next track that has something of this session, which has to be [untied](Session::untie) after [`Session::leave`].
+    pub fn tied(&self) -> Option<u32> {
+        if let Some((_, it)) = self.requests.first_key_value() {
+            return Some(it.0);
+        }
+        let (_, it) = self.uses.first_key_value()?;
+        Some(it.number)
+    }
+
+    /// The session is over, so nothing of it is left at the track of this number, which is `None` if that is gone.
+    pub fn untie(&mut self, number: u32, track: Option<&mut Track>, origin: &mut Origin, now: u64) {
+        if let Some(track) = track {
+            if track.number() == number {
+                track.leave(self, origin, Instant::from_nanos(now));
+            }
+        }
+        // A track that is gone has nothing of it either.
+        let (mut requests, mut uses) = (Vec::new(), Vec::new());
+        for (request, it) in self.requests.iter() {
+            if it.0 == number {
+                requests.push(*request);
+            }
+        }
+        for (sub, it) in self.uses.iter() {
+            if it.number == number {
+                uses.push(*sub);
+            }
+        }
+        'requests: for request in requests {
+            self.requests.remove(&request);
+        }
+        'uses: for sub in uses {
+            self.uses.remove(&sub);
+        }
+    }
+
+    /// The session is over for the routes. That comes before its tracks are [untied](Session::untie), or they would ask it again.
+    pub fn leave(&mut self, origin: &mut Origin) {
+        if std::mem::replace(&mut self.is_gone, true) {
+            return;
+        }
+        self.event = None;
+        self.unpin(origin);
+        if let Some(peer) = self.peer.take() {
+            origin.conns.remove(&peer.0);
+            origin.routes.disconnect(peer);
+        }
+        origin.routes.revoke_scope(self.owned.publish);
+        origin.routes.revoke_scope(self.owned.subscribe);
+    }
+}

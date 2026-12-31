@@ -10,6 +10,8 @@ Non-goals: cutting `@moq/net` (`js/net`) over (handled next in [cutover-js.md](/
 
 This is the atomic Rust cutover in Wave 4. It requires the Wave 0 crate-graph cleanup `qmux-decouple-from-moq-net` so the new `rs/moq-net` and `rs/moq-wire*` crates land clean without `qmux` reverse edges.
 
+**Done so far:** `rattle/moq_host` is what a node keeps (an origin, sessions and tracks), and carries `moq-lite-01` to `-07` between nodes. `rs/moq-net` doesn't use it yet. It still lacks datagram tracks and track lists, tracks that a publisher makes on demand, `FetchHandler`, deflate, the cache governor, failover and GOAWAY tests, `moq-lite-08`, and IETF sessions. `route_change.rs` has its missing `settle().await` ([#14919](https://github.com/moq-dev/moq/issues/14919)).
+
 - **Build integration & self-contained `crates.io` packaging (mirroring `moq-auth-rattle/rs-cutover.md`):**
   - Use std-only zero-`build-dep` `build.rs` invoking `snek rs emit` in Git checkouts (switching to `src/generated/` when `rattle_packaged` is set in published `.crate` tarballs or `docs.rs`, with `.gitignore` on `src/generated/`).
   - Split standalone published wire crates: `rs/moq-wire-lite` (`moq-lite-01..08` + `kixel-00` MoQ codecs), `rs/moq-wire-ietf` (`moq-transport` codecs), and `rs/moq-wire` facade (preserving `moq_net::version` without exposing `kixel-00-wip` in `moq_net::Version`, absorbing deleted `quest/0.23/moq-wire-crate.md`).
