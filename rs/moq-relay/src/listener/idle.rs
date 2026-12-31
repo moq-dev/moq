@@ -109,6 +109,8 @@ where
 					active: 0,
 					since,
 					http1: false,
+					http2_started: false,
+					reading: false,
 					streaming: false,
 					unflushed: None,
 					unsent: Vec::new(),
@@ -139,6 +141,10 @@ struct Activity {
 	/// Every byte written to an HTTP/1 connection belongs to a response, where HTTP/2 also
 	/// writes PINGs, so only there does a write count as progress.
 	http1: bool,
+	/// Whether HTTP/2 has completed a request on this connection.
+	http2_started: bool,
+	/// Whether an HTTP/1 request has supplied bytes that hyper has not dispatched yet.
+	reading: bool,
 	/// An HTTP/1 response is under way, past its headers.
 	streaming: bool,
 	/// Holds the drain for an HTTP/1 response hyper has taken all of, until the socket has too.
@@ -183,11 +189,11 @@ impl Active {
 		let mut activity = state.lock();
 		activity.active += 1;
 		activity.http1 = version < Version::HTTP_2;
+		activity.http2_started |= version == Version::HTTP_2;
+		activity.reading = false;
 		drop(activity);
 		state.wake.wake();
-		if version == Version::HTTP_2 {
-			state.http2.notify_one();
-		}
+		state.http2.notify_waiters();
 		let serving = state.shutdown.as_ref().map(Observer::serve_http);
 		Self {
 			state,
@@ -210,6 +216,7 @@ impl Drop for Active {
 		}
 		drop(activity);
 		self.state.wake.wake();
+		self.state.http2.notify_waiters();
 	}
 }
 
@@ -577,7 +584,15 @@ impl<I> Io<I> {
 	pub(crate) fn closable(&self) -> impl Future<Output = ()> + Send + use<I> {
 		let state = self.state.clone();
 		async move {
-			if !state.lock().streaming {
+			loop {
+				let idle = {
+					let activity = state.lock();
+					(!activity.http1 && activity.http2_started)
+						|| (activity.http1 && activity.active == 0 && !activity.streaming && !activity.reading)
+				};
+				if idle {
+					return;
+				}
 				state.http2.notified().await;
 			}
 		}
@@ -617,7 +632,16 @@ impl<I> Io<I> {
 impl<I: AsyncRead + Unpin> AsyncRead for Io<I> {
 	fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
 		self.poll_deadline(cx)?;
-		Pin::new(&mut self.inner).poll_read(cx, buf)
+		let before = buf.filled().len();
+		let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+		if result.is_ready() && buf.filled().len() > before {
+			let mut activity = self.state.lock();
+			if activity.active == 0 {
+				activity.reading = true;
+			}
+			self.state.http2.notify_waiters();
+		}
+		result
 	}
 }
 impl<I: AsyncWrite + Unpin> AsyncWrite for Io<I> {

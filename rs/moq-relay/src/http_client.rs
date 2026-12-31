@@ -1,4 +1,5 @@
 use anyhow::Context;
+use bytes::{Bytes, BytesMut};
 use kio::clock::Instant;
 use moq_net::loopback;
 use reqwest::{StatusCode, header};
@@ -14,23 +15,21 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// the supplied client identity, so an mTLS-gated endpoint can identify the relay.
 ///
 /// `localhost` is pinned to loopback instead of resolved, since plaintext HTTP
-/// is accepted only on loopback. A loopback `url` skips `HTTP_PROXY` and friends too,
-/// since a proxy would answer from another host.
+/// is accepted only on loopback. Proxies are disabled because the API endpoint is explicit
+/// and a proxy would answer from another host.
 ///
 /// Used by the cluster's peer-list polling (`--cluster-api-url`).
 pub(crate) fn build(
-	url: &Url,
+	_url: &Url,
 	tls: &rustls::ClientConfig,
 	roots: &[std::path::PathBuf],
 ) -> anyhow::Result<CachedClient> {
-	let mut builder = reqwest::Client::builder()
+	let builder = reqwest::Client::builder()
+		.no_proxy()
 		.timeout(REQUEST_TIMEOUT)
 		.redirect(reqwest::redirect::Policy::none())
 		.resolve_to_addrs(loopback::NAME, &loopback::ADDRS)
 		.use_preconfigured_tls(server_tls(tls, roots)?);
-	if loopback::contains(url) {
-		builder = builder.no_proxy();
-	}
 	let client = builder.build().context("failed to build HTTP client")?;
 
 	Ok(CachedClient {
@@ -47,7 +46,7 @@ pub(crate) struct CachedClient {
 
 struct CacheEntry {
 	url: Url,
-	body: Vec<u8>,
+	body: Bytes,
 	etag: Option<String>,
 	last_modified: Option<String>,
 	max_age: Duration,
@@ -56,7 +55,7 @@ struct CacheEntry {
 
 pub(crate) struct CachedResponse {
 	pub(crate) status: StatusCode,
-	pub(crate) body: Vec<u8>,
+	pub(crate) body: Bytes,
 }
 
 impl CachedClient {
@@ -92,7 +91,7 @@ impl CachedClient {
 		if let Some(last_modified) = last_modified {
 			request = request.header(header::IF_MODIFIED_SINCE, last_modified);
 		}
-		let response = request.send().await.context("cluster.api.url request failed")?;
+		let mut response = request.send().await.context("cluster.api.url request failed")?;
 		let status = response.status();
 		let headers = response.headers().clone();
 		let max_age = cache_max_age(&headers);
@@ -123,11 +122,15 @@ impl CachedClient {
 			});
 		}
 
-		let body = response
-			.bytes()
-			.await
-			.context("failed to read cluster.api.url body")?
-			.to_vec();
+		const MAX_BODY: usize = 1 << 20;
+		let mut body = BytesMut::new();
+		while let Some(chunk) = response.chunk().await.context("failed to read cluster.api.url body")? {
+			if body.len().saturating_add(chunk.len()) > MAX_BODY {
+				anyhow::bail!("cluster.api.url response body exceeds {MAX_BODY} bytes");
+			}
+			body.extend_from_slice(&chunk);
+		}
+		let body = body.freeze();
 		if status.is_success() && !cache_no_store(&headers) {
 			*self.entry.lock().expect("HTTP cache lock poisoned") = Some(CacheEntry {
 				url,
@@ -255,8 +258,8 @@ mod tests {
 			&["HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"],
 		));
 		let client = http_client(&url);
-		assert_eq!(client.get(url.clone()).await.unwrap().body, b"[]");
-		assert_eq!(client.get(url).await.unwrap().body, b"[]");
+		assert_eq!(client.get(url.clone()).await.unwrap().body, b"[]".as_slice());
+		assert_eq!(client.get(url).await.unwrap().body, b"[]".as_slice());
 		assert_eq!(server.await.unwrap().len(), 1);
 	}
 
@@ -275,7 +278,7 @@ mod tests {
 		client.get(url.clone()).await.unwrap();
 		let response = client.get(url).await.unwrap();
 		assert_eq!(response.status, StatusCode::OK);
-		assert_eq!(response.body, b"[]");
+		assert_eq!(response.body, b"[]".as_slice());
 		let requests = server.await.unwrap();
 		assert!(
 			requests[1].to_ascii_lowercase().contains("if-none-match: \"v1\""),
@@ -298,7 +301,7 @@ mod tests {
 		let client = http_client(&url);
 		client.get(url.clone()).await.unwrap();
 		let response = client.get(url).await.unwrap();
-		assert_eq!(response.body, b"[]");
+		assert_eq!(response.body, b"[]".as_slice());
 		let requests = server.await.unwrap();
 		assert!(
 			requests[1]
@@ -324,6 +327,25 @@ mod tests {
 		client.get(url.clone()).await.unwrap();
 		client.get(url).await.unwrap();
 		assert_eq!(server.await.unwrap().len(), 2);
+	}
+
+	#[tokio::test]
+	async fn an_oversized_response_body_is_rejected_while_streaming() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url: Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+		let payload = "x".repeat((1 << 20) + 1);
+		let response = format!(
+			"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+			payload.len(),
+			payload
+		);
+		let server = tokio::spawn(async move {
+			let (mut stream, _) = listener.accept().await.unwrap();
+			read_headers(&mut stream).await;
+			stream.write_all(response.as_bytes()).await.unwrap();
+		});
+		assert!(http_client(&url).get(url).await.is_err());
+		server.await.unwrap();
 	}
 
 	#[tokio::test]

@@ -97,15 +97,10 @@ async fn http1_closes_after_its_response() {
 	reused.read_exact(&mut [0; 3]).await.unwrap();
 
 	relay.trigger.start();
-	let head = get(&mut reused, "/health").await;
-	assert!(
-		head.starts_with("http/1.1 200") && head.contains("connection: close"),
-		"{head}"
-	);
 	let mut body = Vec::new();
 	let read = kio::clock::timeout(TIMEOUT, reused.read_to_end(&mut body)).await;
 	read.expect("the connection stayed open").unwrap();
-	assert_eq!(body, b"ok\n");
+	assert!(body.is_empty(), "idle keep-alive sent bytes after drain: {body:?}");
 
 	assert!(!relay.running.is_finished(), "the relay exited under a response");
 	relay.feed = None;

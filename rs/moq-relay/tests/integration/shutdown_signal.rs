@@ -364,8 +364,11 @@ async fn a_drain_ends_once_every_session_leaves_inner() {
 		assert_eq!(probe.get("/health").await, (200, "ok\n".into()));
 	}
 	trigger.start();
-	// Every public answer closes its connection now, where the internal listener closes only
-	// on the one that says to look elsewhere.
+	// The public listener closes idle HTTP/1.1 keep-alive connections as soon as
+	// drain starts, while the internal listener closes only on the response that
+	// says to look elsewhere.
+	public.closed().await;
+	let mut public = Probe::connect(web).await;
 	assert_eq!(public.get("/health").await, (200, "ok\n".into()));
 	public.closed().await;
 	assert_eq!(private.get("/health").await, (200, "ok\n".into()));

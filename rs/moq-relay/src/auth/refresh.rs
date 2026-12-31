@@ -306,6 +306,8 @@ impl Refresh {
 			this.tier
 				.retag(&this.stats, &fresh)
 				.map_err(|reason| super::error(&reason))?;
+			this.admitted.tier = fresh.tier.clone();
+			this.admitted.label = fresh.label.clone();
 			this.admitted.publisher = fresh.publisher.clone();
 		}
 		// A gateway's transport, and a link's, took the caps the lease was built with, so a grant
@@ -505,6 +507,9 @@ impl Refresh {
 				// The first stream presents what admission did, so it counts from then.
 				let stream = if first { connection } else { id };
 				self.share(connection, stream, request);
+			} else if let Some(reason) = ended {
+				let verdict = Verdict::of(reason, &self.owner);
+				request.reject(verdict.code(), "connection credential ended");
 			}
 			return;
 		}
@@ -533,6 +538,8 @@ impl Refresh {
 			request.reject(SessionError::Unauthorized, reason.to_string());
 			return;
 		}
+		self.admitted.tier = fresh.tier.clone();
+		self.admitted.label = fresh.label.clone();
 		self.admitted.publisher = fresh.publisher.clone();
 		self.connection = Some(id);
 		self.admit(id, credential, request);
@@ -796,6 +803,8 @@ impl Refresh {
 						if let Err(reason) = self.tier.retag(&self.stats, &fresh) {
 							return Ended::Close(reason.into());
 						}
+						self.admitted.tier = fresh.tier.clone();
+						self.admitted.label = fresh.label.clone();
 						self.admitted.publisher = fresh.publisher.clone();
 					}
 					let credential = self.credentials.get_mut(id).expect("observed credential");

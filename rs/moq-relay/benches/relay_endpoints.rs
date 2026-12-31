@@ -43,10 +43,12 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// Send `request` through `router`, returning the status and the whole body.
-async fn call(router: &Router, mut request: Request<Body>) -> (StatusCode, bytes::Bytes) {
-	request
-		.extensions_mut()
-		.insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))));
+async fn call(router: &Router, request: Request<Body>) -> (StatusCode, bytes::Bytes) {
+	call_from(router, request, SocketAddr::from(([127, 0, 0, 1], 1234))).await
+}
+
+async fn call_from(router: &Router, mut request: Request<Body>, source: SocketAddr) -> (StatusCode, bytes::Bytes) {
+	request.extensions_mut().insert(ConnectInfo(source));
 	let response = router.clone().call(request).await.unwrap();
 	let status = response.status();
 	let body = axum::body::to_bytes(response.into_body(), BODY_LIMIT).await.unwrap();
@@ -65,10 +67,11 @@ fn request(method: Method, uri: &str) -> Request<Body> {
 /// three per `/fetch`, which macOS answers by descheduling the thread.
 async fn round(router: &Router, method: &Method, uri: &str, concurrency: usize, status: StatusCode) {
 	let requests: Vec<_> = (0..concurrency)
-		.map(|_| {
+		.map(|i| {
 			let router = router.clone();
 			let request = request(method.clone(), uri);
-			tokio::spawn(async move { call(&router, request).await.0 })
+			let source = SocketAddr::from(([127, 0, 0, (1 + (i % 254)) as u8], 1234));
+			tokio::spawn(async move { call_from(&router, request, source).await.0 })
 		})
 		.collect();
 	for got in futures_util::future::join_all(requests).await {

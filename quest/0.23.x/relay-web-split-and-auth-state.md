@@ -27,5 +27,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Bound relay /fetch and cluster HTTP client, fix HTTP/1.1 shutdown hang, and fix CORS/refresh edge cases](/quest/0.22.0/relay-fetch-bounds-and-shutdown.md) - immediate `0.22.0` bug fixes ahead of this split
 - [Dynamic origin scoping and broadcast ownership](/quest/0.23/origin-scope/README.md) - migrates peer limits onto `origin::Scope` in `0.23`

@@ -83,6 +83,18 @@ async fn embed_and_stop(mut config: Config) {
 			axum::routing::post(|| async { ([("access-control-allow-origin", "https://trusted.example")], "private") }),
 		)
 		.route("/plain-post", axum::routing::post(|| async { "plain" }));
+	let web = web.route(
+		"/custom-options",
+		axum::routing::any(|| async {
+			(
+				[
+					("access-control-allow-origin", "https://custom.example"),
+					("access-control-allow-methods", "GET"),
+				],
+				"custom",
+			)
+		}),
+	);
 	let internal = relay.internal().addr().unwrap();
 	let health = moq_tokio::accept::Health::new("embedded");
 	let webrtc = relay.webrtc().expect("the relay serves QUIC");
@@ -196,6 +208,24 @@ async fn embed_and_stop(mut config: Config) {
 			.get(reqwest::header::ACCESS_CONTROL_ALLOW_HEADERS)
 			.unwrap(),
 		"authorization"
+	);
+	let response = http_client
+		.request(
+			reqwest::Method::OPTIONS,
+			format!("http://127.0.0.1:{}/custom-options", http.port()),
+		)
+		.header(reqwest::header::ORIGIN, "https://example.test")
+		.header(reqwest::header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+		.send()
+		.await
+		.expect("custom embedder OPTIONS route");
+	assert_eq!(response.status(), reqwest::StatusCode::OK);
+	assert_eq!(
+		response
+			.headers()
+			.get(reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+			.unwrap(),
+		"https://custom.example"
 	);
 
 	let broadcast = origin

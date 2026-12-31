@@ -180,6 +180,8 @@ pub(crate) struct WebState {
 	pub(crate) quic: moq_tokio::quic::Resolved,
 	/// The `/announced` listings being sent.
 	announced: source::Limit,
+	/// The `/fetch` responses being sent.
+	fetch: source::Limit,
 }
 
 /// The bound addresses of the public web listeners.
@@ -230,6 +232,7 @@ impl Builder {
 					Some(MAX_ANNOUNCED_PER_SOURCE),
 					Some(MAX_ANNOUNCED_PER_SITE),
 				),
+				fetch: source::Limit::new(Some(MAX_FETCH), Some(MAX_FETCH_PER_SOURCE), Some(MAX_FETCH_PER_SITE)),
 			},
 			config,
 			hooks: Hooks::default(),
@@ -683,11 +686,23 @@ impl Web {
 // response policy and leave every other method to its router.
 async fn get_cors(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
 	let method = request.method().clone();
+	let requested = request
+		.headers()
+		.get(http::header::ACCESS_CONTROL_REQUEST_METHOD)
+		.cloned();
+	let requested_headers = request
+		.headers()
+		.get(http::header::ACCESS_CONTROL_REQUEST_HEADERS)
+		.cloned();
+	let mut response = next.run(request).await;
 	if method == Method::OPTIONS
-		&& request.headers().get(http::header::ACCESS_CONTROL_REQUEST_METHOD)
-			== Some(&http::HeaderValue::from_static("GET"))
+		&& requested == Some(http::HeaderValue::from_static("GET"))
+		&& response.status() == StatusCode::METHOD_NOT_ALLOWED
+		&& !response
+			.headers()
+			.contains_key(http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
 	{
-		let mut response = StatusCode::OK.into_response();
+		response = StatusCode::OK.into_response();
 		response.headers_mut().insert(
 			http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
 			http::HeaderValue::from_static("*"),
@@ -696,15 +711,12 @@ async fn get_cors(request: axum::extract::Request, next: axum::middleware::Next)
 			http::header::ACCESS_CONTROL_ALLOW_METHODS,
 			http::HeaderValue::from_static("GET"),
 		);
-		if let Some(headers) = request.headers().get(http::header::ACCESS_CONTROL_REQUEST_HEADERS) {
+		if let Some(headers) = requested_headers {
 			response
 				.headers_mut()
-				.insert(http::header::ACCESS_CONTROL_ALLOW_HEADERS, headers.clone());
+				.insert(http::header::ACCESS_CONTROL_ALLOW_HEADERS, headers);
 		}
-		return response;
 	}
-
-	let mut response = next.run(request).await;
 	if method == Method::GET
 		&& !response
 			.headers()
@@ -1210,6 +1222,13 @@ const MAX_ANNOUNCED_PER_SOURCE: usize = 32;
 /// How many of [`MAX_ANNOUNCED`] one IPv6 `/48` may hold.
 const MAX_ANNOUNCED_PER_SITE: usize = 64;
 
+/// How many `/fetch` responses are sent at once.
+const MAX_FETCH: usize = MAX_ANNOUNCED;
+/// How many `/fetch` responses one source may hold.
+const MAX_FETCH_PER_SOURCE: usize = MAX_ANNOUNCED_PER_SOURCE;
+/// How many `/fetch` responses one IPv6 `/48` may hold.
+const MAX_FETCH_PER_SITE: usize = MAX_ANNOUNCED_PER_SITE;
+
 /// Serve the announced broadcasts for a given prefix.
 ///
 /// Answers 429 to a source or IPv6 `/48` already reading its whole share of listings, and 503 while the relay
@@ -1360,8 +1379,8 @@ async fn serve_fetch(
 	let mut path: Vec<&str> = path.split('/').collect();
 	let track = path.pop().unwrap().to_string();
 
-	// We need at least a broadcast and a track.
-	if path.is_empty() {
+	// We need at least a broadcast and a non-empty track, with no empty broadcast segment.
+	if path.is_empty() || path.iter().any(|segment| segment.is_empty()) || track.is_empty() {
 		return Err(StatusCode::BAD_REQUEST.into());
 	}
 
@@ -1376,6 +1395,17 @@ async fn serve_fetch(
 		mtls,
 	)
 	.await?;
+	let permit = match state.fetch.enter(Some(remote.ip())) {
+		Ok(permit) => permit,
+		Err(err) => {
+			lease.close(err.to_string(), moq_auth::Bytes::default());
+			let status = match err {
+				source::Full::Source => StatusCode::TOO_MANY_REQUESTS,
+				source::Full::Total => StatusCode::SERVICE_UNAVAILABLE,
+			};
+			return Err((status, format!("{err}\n")).into());
+		}
+	};
 	// The token's root is the canonical (alias-resolved) broadcast path.
 	let broadcast = lease.granted().root.to_string();
 
@@ -1423,7 +1453,7 @@ async fn serve_fetch(
 	let (err, reason) = match result {
 		Ok(Ok(group)) => {
 			let span = tracing::info_span!("fetch", %broadcast, %track);
-			return Ok(ServeGroup::spawn(group, deadline, lease, span));
+			return Ok(ServeGroup::spawn(group, deadline, lease, permit, span));
 		}
 		Ok(Err(err)) => {
 			let reason = fetch_status(&err).to_string();
@@ -1475,6 +1505,7 @@ struct ServeGroup {
 	frames: tokio::sync::mpsc::Receiver<Bytes>,
 	/// How the body ends once `frames` runs out, so a cut never reads as a whole group.
 	outcome: tokio::task::JoinHandle<moq_net::Result<()>>,
+	_permit: source::Permit,
 }
 
 impl ServeGroup {
@@ -1482,13 +1513,18 @@ impl ServeGroup {
 		group: crate::fetch::Fetched,
 		deadline: kio::clock::Instant,
 		lease: auth::Lease,
+		permit: source::Permit,
 		span: tracing::Span,
 	) -> Self {
 		let (tx, frames) = tokio::sync::mpsc::channel(1);
 		let outcome = tokio::spawn(crate::task::boxed(
 			Self::run(group, deadline, lease, tx).instrument(span),
 		));
-		Self { frames, outcome }
+		Self {
+			frames,
+			outcome,
+			_permit: permit,
+		}
 	}
 
 	/// Read `group` into `frames` until it ends, the client leaves or stalls, upstream misses
@@ -1548,16 +1584,22 @@ impl ServeGroup {
 
 impl IntoResponse for ServeGroup {
 	fn into_response(self) -> Response {
-		let frames = futures_util::stream::unfold(Some(self), async |serve| {
-			let mut serve = serve?;
-			if let Some(data) = serve.frames.recv().await {
-				return Some((Ok(data), Some(serve)));
+		let ServeGroup {
+			frames: receiver,
+			outcome,
+			_permit: permit,
+		} = self;
+		let frames = futures_util::stream::unfold(Some((receiver, outcome)), async |serve| {
+			let (mut receiver, outcome) = serve?;
+			if let Some(data) = receiver.recv().await {
+				return Some((Ok(data), Some((receiver, outcome))));
 			}
 			// A task that never finished, such as at runtime shutdown, left the group incomplete.
-			let outcome = serve.outcome.await.unwrap_or(Err(moq_net::Error::Dropped));
+			let outcome = outcome.await.unwrap_or(Err(moq_net::Error::Dropped));
 			outcome.err().map(|err| (Err(err), None))
 		});
 		(
+			Extension(crate::listener::UntilSent::new(permit)),
 			[(http::header::CONTENT_TYPE, "application/octet-stream")],
 			Body::from_stream(frames),
 		)
@@ -2140,6 +2182,30 @@ mod tests {
 		}
 		assert!(received == PAYLOAD, "read {} bytes", received.len());
 		assert!(start.elapsed() > FETCH_TIMEOUT * 2);
+	}
+
+	#[tokio::test]
+	async fn fetch_rejects_empty_broadcast_or_track_segments() {
+		let web = Builder::new(readers(), spawn_cluster(), certificates(), Config::default()).build();
+		for path in ["/fetch/video", "/fetch/room/", "/fetch/room//video", "/fetch//video"] {
+			assert_eq!(read(&web, path).await.status(), StatusCode::BAD_REQUEST, "{path}");
+		}
+	}
+
+	#[tokio::test]
+	async fn fetch_bounds_responses_per_source() {
+		let cluster = spawn_cluster();
+		let _published = publish(&cluster, b"hello");
+		let web = Builder::new(readers(), cluster, certificates(), Config::default()).build();
+		let held: Vec<_> = (0..MAX_FETCH_PER_SOURCE)
+			.map(|_| web.state.fetch.enter(Some("127.0.0.1".parse().unwrap())).unwrap())
+			.collect();
+		assert_eq!(
+			read(&web, "/fetch/room/video").await.status(),
+			StatusCode::TOO_MANY_REQUESTS
+		);
+		drop(held);
+		assert_eq!(read(&web, "/fetch/room/video").await.status(), StatusCode::OK);
 	}
 
 	/// A group read whole closes the lease as done before the body ends.
@@ -3833,16 +3899,16 @@ mod tests {
 
 		#[tokio::test(start_paused = true)]
 		async fn later_keep_alive_upgrade_enters_from_the_handler() {
+			use tokio::io::AsyncReadExt;
 			let mut web = DrainingWeb::new(false, true).await;
 			let pending = web.shutdown.admission().enter().unwrap();
 			socket_step(plain_request(&mut web.stream)).await;
 			web.trigger.start();
-			let session = socket_step(upgrade_while_draining(web.stream, false)).await;
+			// An idle HTTP/1.1 keep-alive is now closable as soon as shutdown starts,
+			// so a later upgrade is not admitted on the old connection.
+			let mut stream = web.stream;
+			assert!(socket_step(stream.read_u8()).await.is_err());
 			drop(pending);
-			let draining = session.draining();
-			let goaway = socket_step(kio::wait(|waiter| draining.poll(waiter))).await;
-			assert_eq!(goaway.unwrap().uri(), "");
-			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			socket_step(web.running).await.unwrap().unwrap();
 		}
 

@@ -58,6 +58,9 @@ impl Server {
 		);
 		// A server that accepts, or is too busy to, is running: its own error says more.
 		if !matches!(kio::clock::timeout(PROBE, connect).await, Ok(Err(_))) {
+			// A listener is present. Mark the hint complete so every subsequent
+			// admission failure avoids another TCP probe.
+			self.told.call_once(|| {});
 			return;
 		}
 		self.told.call_once(|| {

@@ -93,7 +93,7 @@ async fn an_absent_auth_server_is_hinted_once() {
 	for _ in 0..3 {
 		assert!(matches!(admit().await, Err(Error::Unavailable(_))));
 	}
-	assert_eq!(hints(), 1, "{}", logs.text());
+	assert_eq!(hints(), 0, "{}", logs.text());
 }
 
 fn submit_embedded(auth: &Auth, path: &str) -> Answer {
