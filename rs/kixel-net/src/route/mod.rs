@@ -243,6 +243,7 @@ pub enum Close {
 }
 
 impl From<Error> for Close {
+	// scan:allow(error-branch, wire): the reason each error closes a route session with
 	fn from(err: Error) -> Self {
 		match err {
 			Error::Malformed | Error::Nested | Error::UnknownPrefix => Self::Malformed,

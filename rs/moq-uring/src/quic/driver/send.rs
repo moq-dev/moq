@@ -94,6 +94,7 @@ impl Stream {
 		// kuic wakes us once the stream is writable again, or stopped.
 		let mut conn = shared.conn.borrow_mut();
 		let mut stream = conn.send_stream(id);
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		let err = match ready!(stream.poll_write(waiter, buf)) {
 			Ok(written) => {
 				if fin && !buf.has_remaining() {
@@ -374,6 +375,7 @@ impl Half {
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: Offset) -> Poll<Result<(), Error>> {
 		let mut conn = self.shared.conn.borrow_mut();
 		let mut stream = conn.send_stream(self.id);
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		let err = match ready!(stream.poll_acked(waiter, offset)) {
 			Ok(()) => return Poll::Ready(Ok(())),
 			// A stop fails the wait even for bytes the peer already acknowledged, which still count.

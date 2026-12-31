@@ -209,6 +209,7 @@ impl<T: WsStream> Transport for WsTransport<T> {
 			if let Some((sleep, timeout)) = &mut self.deadline {
 				sleep.reset(kio::clock::now().saturating_add(*timeout));
 			}
+			// scan:allow(error-branch, api): tungstenite's oversized-message error
 			let message = match message {
 				Some(Ok(message)) => message,
 				// The socket is capped at the record limit, so it refuses a larger message

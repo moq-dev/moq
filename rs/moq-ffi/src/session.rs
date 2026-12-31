@@ -673,6 +673,7 @@ struct Dialing {
 /// another handle shuts the connection down underneath it, and reporting that as a
 /// connect error would make every lifecycle watcher treat an expected teardown as a
 /// broken connection.
+// scan:allow(error-branch, edge): maps errors to the bindings' errors
 pub(crate) fn map_closed_error(err: moq_tokio::Error) -> MoqError {
 	match err {
 		moq_tokio::Error::UrlJwtWithTokens => MoqError::Config {

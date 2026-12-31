@@ -133,6 +133,7 @@ fn abandoned_binds() -> &'static std::sync::Mutex<HashMap<u16, AbandonedBinds>> 
 
 fn prune_abandoned(receivers: &mut Vec<tokio::sync::oneshot::Receiver<()>>) {
 	receivers.retain_mut(|receiver| {
+		// scan:allow(error-branch, api): a full or closed channel
 		matches!(
 			receiver.try_recv(),
 			Err(tokio::sync::oneshot::error::TryRecvError::Empty)

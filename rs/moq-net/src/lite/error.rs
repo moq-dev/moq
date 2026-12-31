@@ -3,6 +3,7 @@
 use crate::{Error, SessionError};
 
 /// The code to close a moq-lite session with.
+// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 pub(crate) fn to_session_code(error: &SessionError) -> u32 {
 	match error {
 		// moq-lite's own range is assigned only by its tables; a code from elsewhere

@@ -75,6 +75,7 @@ impl<T> Sender<T> {
 			.pending
 			.load(Ordering::Relaxed)
 			.then(|| self.lost.load(Ordering::Relaxed));
+		// scan:allow(error-branch, api): a full or closed channel
 		match self.tx.try_send(Item { value, gap }) {
 			Ok(()) => {
 				if gap.is_some() {

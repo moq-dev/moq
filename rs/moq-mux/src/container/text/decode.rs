@@ -133,6 +133,7 @@ impl Decoder {
 			.transpose()
 			.map_err(DecodeFailure::fatal)?
 			.filter(|end| *end > timestamp);
+		// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 		let mut cues = match &mut self.format {
 			Format::Vtt => {
 				let payload = std::str::from_utf8(&frame.payload)
@@ -311,6 +312,7 @@ fn ttml(payload: &[u8], end: Option<Timestamp>) -> Result<Vec<Cue>, DecodeFailur
 		Timestamp::from_micros(u64::try_from(value / 1000).map_err(|_| Error::Overflow)?).map_err(|_| Error::Overflow)
 	};
 	let mut cues = Vec::new();
+	// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 	for paragraph in crate::container::ttml::paragraphs(payload).map_err(|error| match error {
 		crate::container::ttml::Error::Overflow => DecodeFailure::fatal(Error::Overflow),
 		crate::container::ttml::Error::Invalid(error) => DecodeFailure::from(Error::InvalidTtml(error)),

@@ -445,6 +445,7 @@ impl Error {
 	/// A failed dial keeps moq-tokio's verdict, so one that can never work (a URL no transport
 	/// dials, a refused redirect) gives up. A session not yet up asks again; any other local
 	/// failure repeats on every attempt.
+	// scan:allow(error-branch, edge): maps errors to the C API's codes and kinds
 	pub(crate) fn retry(&self) -> moq_retry {
 		let retry = match self {
 			Error::Connect(err) => err.downcast_ref::<moq_tokio::Error>().map(moq_tokio::Error::retry),
@@ -460,6 +461,7 @@ impl Error {
 	}
 
 	/// The moq-net error this one carries, at any depth.
+	// scan:allow(error-branch, edge): maps errors to the C API's codes and kinds
 	fn net(&self) -> Option<&moq_net::Error> {
 		// moq-tokio forwards its moq-net error transparently, which hides it from `source`.
 		if let Error::Native(moq_tokio::Error::MoqNet(err)) = self {
@@ -470,6 +472,7 @@ impl Error {
 	}
 }
 
+// scan:allow(error-branch, edge): maps errors to the C API's codes and kinds
 fn protocol_of_net(err: &moq_net::Error) -> Option<moq_protocol_error> {
 	match err {
 		moq_net::Error::Transport(_) => None,
@@ -497,6 +500,7 @@ fn from_stream(err: &moq_net::StreamError) -> moq_protocol_error {
 	}
 }
 
+// scan:allow(error-branch, edge): maps errors to the C API's codes and kinds
 fn session_kind(err: &moq_net::SessionError) -> moq_protocol_kind {
 	use moq_protocol_kind::*;
 	match err {
@@ -517,6 +521,7 @@ fn session_kind(err: &moq_net::SessionError) -> moq_protocol_kind {
 	}
 }
 
+// scan:allow(error-branch, edge): maps errors to the C API's codes and kinds
 fn stream_kind(err: &moq_net::StreamError) -> moq_protocol_kind {
 	use moq_protocol_kind::*;
 	match err {
@@ -550,6 +555,7 @@ impl ffi::ReturnCode for Error {
 		Some(self)
 	}
 
+	// scan:allow(error-branch, edge): maps errors to the C API's codes and kinds
 	fn code(&self) -> i32 {
 		match self {
 			// A refused request's expiry has no session or stream code, so it gets its own status.

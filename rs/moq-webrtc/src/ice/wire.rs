@@ -337,6 +337,7 @@ pub fn reader(socket: Arc<impl Receive>) -> Inbound {
 				res = socket.receive(&mut buf) => match res {
 					Ok((len, src)) => {
 						// Bounded like a socket buffer: drop on full.
+						// scan:allow(error-branch, api): a full or closed channel
 						if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(Packet::new(buf[..len].to_vec(), canonical(src))) {
 							break;
 						}

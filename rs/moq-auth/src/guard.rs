@@ -105,6 +105,7 @@ impl Capabilities {
 	/// path narrowing or structural change is safe for its attached protocol session.
 	/// Expiry is reported separately so callers can use the lease's standard expiry reason.
 	fn validate_update(&self, fresh: &Grant) -> Result<(), Reason> {
+		// scan:allow(error-branch, edge): maps errors to refusal reasons and HTTP statuses
 		fresh.validate().map_err(|err| match err {
 			Error::GrantExpired => Reason::Expired,
 			Error::UselessGrant => Reason::Narrowed,
@@ -245,6 +246,7 @@ impl From<Refusal> for Denied {
 }
 
 impl From<Error> for Denied {
+	// scan:allow(error-branch, edge): maps errors to refusal reasons and HTTP statuses
 	fn from(error: Error) -> Self {
 		match error {
 			Error::Refused(refusal) => refusal.into(),

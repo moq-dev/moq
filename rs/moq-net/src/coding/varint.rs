@@ -335,6 +335,7 @@ mod proofs {
 			(Some(&first), Form::Quic) => Some(1usize << (first >> 6)),
 			(Some(&first), Form::LeadingOnes) => Some(first.leading_ones() as usize + 1),
 		};
+		// scan:allow(error-branch, test): Kani proof
 		match read(buf, form) {
 			Ok((value, rest)) => {
 				let named = named.unwrap();

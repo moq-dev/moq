@@ -239,6 +239,7 @@ impl Observer {
 
 		let received = shared.received.lock().unwrap();
 		loop {
+			// scan:allow(error-branch, api): a full or closed channel
 			match received.try_recv() {
 				Ok((generation, _)) if generation != self.generation => {}
 				Ok((_, Event::Gap(gap))) => observation.gaps.push(gap),

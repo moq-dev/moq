@@ -1303,6 +1303,7 @@ impl Supervisor {
 		// spelling for each reader. The session handle reads it as the session's own cancel,
 		// which bindings report as a shutdown; the tracks and auth it fed read it as a cancel,
 		// which keeps them on their route.
+		// scan:allow(error-branch, wire): picks the close code and reason a session ends with
 		let (fed, err) = match SessionError::from(&err) {
 			SessionError::Cancel => (
 				Error::Stream(crate::StreamError::Cancel),

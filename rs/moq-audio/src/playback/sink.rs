@@ -496,6 +496,7 @@ impl Registration {
 		if let Err(err) = mixer.try_send(command) {
 			// The mixer is backed up or gone. Keep the consumer so the next
 			// attach retries rather than leaving a silent sink forever.
+			// scan:allow(error-branch, api): a full or closed channel
 			let (TrySendError::Full(rejected) | TrySendError::Disconnected(rejected)) = err;
 			if let mixer::Command::Add { cons, .. } = rejected {
 				self.pending = Some(cons);

@@ -278,6 +278,7 @@ impl CloseReason {
 	pub(crate) fn map(&self, err: Error) -> Error {
 		use crate::quic::driver::{connection, datagram, recv, send};
 
+		// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 		let conn = match &err {
 			Error::Connection(conn)
 			| Error::Read(recv::Error::Connection(conn))
@@ -291,6 +292,7 @@ impl CloseReason {
 			return reason;
 		}
 
+		// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 		let Some(connection::Error::ApplicationClosed(close)) = conn else {
 			return err;
 		};
@@ -310,6 +312,7 @@ impl CloseReason {
 }
 
 impl moq_net::transport::Error for Error {
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn close_kind(&self) -> moq_net::transport::CloseKind {
 		use crate::quic::driver::{connection, datagram, recv, send};
 		let conn = match self {
@@ -325,12 +328,14 @@ impl moq_net::transport::Error for Error {
 			_ => moq_net::transport::CloseKind::Transport,
 		}
 	}
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn session_error(&self) -> Option<(u32, String)> {
 		match self {
 			Self::Closed(code, reason) => Some((*code, reason.clone())),
 			_ => None,
 		}
 	}
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn stream_error(&self) -> Option<u32> {
 		// An open can fail while writing its WebTransport header, before it returns a stream.
 		match self {

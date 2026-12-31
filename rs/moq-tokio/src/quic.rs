@@ -612,6 +612,7 @@ impl Config {
 		let mut transport = kuic::transport::Config::default();
 		transport.limits = resolved.limits();
 		transport.idle_timeout = resolved.idle_timeout;
+		// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 		match transport.validate() {
 			Ok(()) => {}
 			Err(ConfigError::Limits(LimitsError::MaxStreams)) => return Err(crate::Error::StreamsRange),

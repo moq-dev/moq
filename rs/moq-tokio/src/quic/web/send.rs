@@ -204,6 +204,7 @@ impl Stream {
 		match std::task::ready!(result) {
 			Ok(None) => Poll::Ready(Ok(None)),
 			Ok(Some(code)) => {
+				// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 				poll_error(&self.handles.close, waiter, send::Error::Stopped(code)).map(|err| match err {
 					Error::Stopped(code) => Ok(Some(code)),
 					err => Err(err),
@@ -336,6 +337,7 @@ fn clamp_reset_offset(header: Option<send::Offset>, offset: Option<send::Offset>
 
 /// Decode the peer's stop code, and report a session error, or a stop for a session that is
 /// gone, as the session's close reason, pending until that reason is known.
+// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 fn poll_error(close: &CloseReason, waiter: &kio::Waiter, e: send::Error) -> Poll<Error> {
 	Poll::Ready(match e {
 		send::Error::Stopped(code) => match close.decode_stream_code(code) {
@@ -371,6 +373,7 @@ impl tokio::io::AsyncWrite for Stream {
 		let mut park = std::mem::take(&mut this.park);
 		let result = park.poll(cx, |waiter| this.poll_write_buf(waiter, &mut buf));
 		this.park = park;
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		result.map_err(|err| match err {
 			Error::ClosedStream => io::ErrorKind::BrokenPipe.into(),
 			err => io::Error::other(err),
@@ -575,12 +578,14 @@ impl From<crate::quic::driver::send::Error> for Error {
 }
 
 impl moq_net::transport::Error for Error {
+	// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 	fn close_kind(&self) -> moq_net::transport::CloseKind {
 		match self {
 			Self::Session(e) => e.close_kind(),
 			_ => moq_net::transport::CloseKind::Transport,
 		}
 	}
+	// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 	fn session_error(&self) -> Option<(u32, String)> {
 		if let Error::Session(e) = self {
 			return e.session_error();
@@ -589,6 +594,7 @@ impl moq_net::transport::Error for Error {
 		None
 	}
 
+	// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 	fn stream_error(&self) -> Option<u32> {
 		match self {
 			Error::Stopped(code) => Some(*code),

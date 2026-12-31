@@ -302,6 +302,7 @@ impl Network {
 		};
 		let reach = (self.quiet && self.open()).then(|| self.reach(from, &path));
 		let mut sides = [Side::default(), Side::default()];
+		// scan:allow(error-branch, test): fuzz oracle
 		let said = match dialed {
 			Ok(dialed) => {
 				sides[0].send = Some(dialed.send);
@@ -357,6 +358,7 @@ impl Network {
 			let Said::Awaited(answer) = &mut tunnel.said else {
 				continue;
 			};
+			// scan:allow(error-branch, test): fuzz oracle
 			tunnel.said = match answer.poll_accepted(&noop()) {
 				Poll::Pending => continue,
 				Poll::Ready(Ok(recv)) => {

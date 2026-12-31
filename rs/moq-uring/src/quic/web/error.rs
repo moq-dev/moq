@@ -98,6 +98,7 @@ impl Error {
 
 impl Error {
 	/// The QUIC connection error this one carries, if the connection failing caused it.
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn connection(&self) -> Option<&crate::quic::Error> {
 		match self {
 			Self::Connection(err)
@@ -110,6 +111,7 @@ impl Error {
 
 	/// Decode a peer's close code once the connection, not the session, reported it: in
 	/// WebTransport code space for `web`, as is for raw QUIC.
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	pub(super) fn decode(self, web: bool) -> Self {
 		let Some(crate::quic::Error::App { code, reason }) = self.connection() else {
 			return self;
@@ -129,6 +131,7 @@ impl Error {
 
 	/// Whether the session's recorded close reason should replace this error: the connection
 	/// closing caused it, or it is a close itself.
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	pub(super) fn is_close(&self) -> bool {
 		self.connection().is_some() || matches!(self, Self::Closed(..) | Self::Http3 { .. })
 	}
@@ -141,12 +144,14 @@ impl moq_net::transport::Error for Error {
 			None => moq_net::transport::CloseKind::Transport,
 		}
 	}
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn session_error(&self) -> Option<(u32, String)> {
 		match self {
 			Self::Closed(code, reason) => Some((*code, reason.clone())),
 			_ => None,
 		}
 	}
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn stream_error(&self) -> Option<u32> {
 		// An open can fail while writing its WebTransport header, before it returns a stream.
 		// Raw QUIC writes no header, so the code is always in HTTP/3 space here.

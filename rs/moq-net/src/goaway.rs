@@ -12,6 +12,7 @@ pub(crate) use kixel_net::goaway::{Deadline, Draining, GoingAway};
 
 use crate::{Error, Result};
 
+// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 fn map_error(err: kixel_net::goaway::Error) -> Error {
 	match err {
 		kixel_net::goaway::Error::Closed => Error::Closed,

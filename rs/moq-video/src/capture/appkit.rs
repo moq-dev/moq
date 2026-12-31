@@ -475,8 +475,10 @@ impl Observer {
 			let notification = CFString::from_str(name);
 			// SAFETY: `info` points at the signal, which outlives the observer.
 			let error = unsafe { self.observer.add_notification(&self.element, &notification, info) };
-			installed |= error == AXError::Success;
-			error == AXError::CannotComplete
+			// scan:allow(error-branch, api): a macOS framework's status code
+			let (heard, busy) = (error == AXError::Success, error == AXError::CannotComplete);
+			installed |= heard;
+			busy
 		});
 		// App notifications and the individual windows are independent.
 		let (windows_pending, windows_installed) = self.follow_windows(pid, info);
@@ -492,6 +494,7 @@ impl Observer {
 		let mut value: *const CFType = std::ptr::null();
 		// SAFETY: `value` is a valid out pointer.
 		let error = unsafe { self.element.copy_attribute_value(&attribute, NonNull::from(&mut value)) };
+		// scan:allow(error-branch, api): a macOS framework's status code or std's receive timeout
 		let Some(value) = NonNull::new(value.cast_mut()).filter(|_| error == AXError::Success) else {
 			return (error == AXError::CannotComplete, false);
 		};
@@ -612,8 +615,10 @@ unsafe fn follow_window(observer: &AXObserver, window: &AXUIElement, info: *mut 
 	for name in WINDOW_NOTIFICATIONS {
 		// SAFETY: as the caller promises.
 		let error = unsafe { observer.add_notification(window, &CFString::from_str(name), info) };
-		installed |= error == AXError::Success;
-		settled &= error != AXError::CannotComplete;
+		// scan:allow(error-branch, api): a macOS framework's status code
+		let (heard, busy) = (error == AXError::Success, error == AXError::CannotComplete);
+		installed |= heard;
+		settled &= !busy;
 	}
 	(settled, installed)
 }

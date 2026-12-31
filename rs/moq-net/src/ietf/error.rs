@@ -44,6 +44,7 @@ pub(crate) const EXPIRED_AUTH_TOKEN: u32 = 0x7;
 /// Whether `err`, ending a request's token grant, says the token expired: its deadline
 /// passing, or the acceptor revoking it as expired. Only such an end sends
 /// [`EXPIRED_AUTH_TOKEN`].
+// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 pub(crate) fn token_expired(err: &Error) -> bool {
 	matches!(err, Error::Expired | Error::Session(SessionError::Expired))
 }
@@ -56,6 +57,7 @@ const MALFORMED_TRACK: u32 = 0x12;
 /// Conditions without a matching reset code use INTERNAL_ERROR. Request rejection has
 /// its own registry: a missing track belongs in a request error response, not a reset.
 /// moq-lite's own 48-63 range and its application offset have no corresponding ranges here.
+// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 pub fn to_stream_code(err: &StreamError) -> u32 {
 	match err {
 		StreamError::Internal => INTERNAL_ERROR,
@@ -126,6 +128,7 @@ pub(crate) mod session {
 ///
 /// moq-lite's session registry, minus its own 0x30-0x3f range: moq-transport assigns nothing
 /// there, so NOT_SUPPORTED and any unknown code from that range close as unspecified instead.
+// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 pub(crate) fn to_session_code(error: &SessionError) -> u32 {
 	match error {
 		SessionError::Unsupported | SessionError::Unknown(0x30..=0x3f) => SessionError::Internal.to_code(),
@@ -248,6 +251,7 @@ pub(crate) mod request {
 	/// one INTERNAL_ERROR on the wire. A condition the draft does not register for this request
 	/// falls back to INTERNAL_ERROR too, rather than borrowing a number from another draft, which
 	/// would say something the peer's registry gives a different meaning.
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	pub(crate) fn to_code(err: &Error, kind: Kind, _version: Version) -> u64 {
 		let registered = match err {
 			Error::Session(SessionError::Unauthorized) | Error::Stream(StreamError::Unauthorized) => {

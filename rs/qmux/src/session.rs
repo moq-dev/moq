@@ -89,6 +89,7 @@ impl State {
 
 	/// Whether this side closed the connection, which the session reports only once the driver
 	/// is done delivering the close. The connection keeps the first reason it ended with.
+	// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 	pub(crate) fn closing(&self) -> bool {
 		matches!(self.conn.error(), Some(ConnectionError::LocallyClosed { .. }))
 	}
@@ -394,6 +395,7 @@ impl poll::Session for Session {
 		if let Some(err) = &state.closed {
 			return Err(err.clone());
 		}
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		match state.conn.datagrams().send(payload, to_quic(options)) {
 			Ok(()) => {}
 			Err(datagram::Error::TooLarge) => return Err(Error::DatagramTooLarge),
@@ -632,6 +634,7 @@ impl poll::SendStream for SendStream {
 		if u64::from(*offset) <= stream.acked_len() {
 			return Poll::Ready(Ok(()));
 		}
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		match ready!(stream.poll_acked(waiter, *offset)) {
 			Ok(()) => Poll::Ready(Ok(())),
 			Err(send::Error::Stopped(code)) => Poll::Ready(Err(Error::StreamStop(code.into_inner()))),
@@ -665,6 +668,7 @@ impl poll::SendStream for SendStream {
 		let mut state = self.inner.lock();
 		// Takes only what the connection accepts, which for a `Bytes` source copies only small chunks.
 		let mut stream = state.conn.send_stream(self.id);
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		Poll::Ready(match ready!(stream.poll_write(waiter, buf)) {
 			Ok(n) => Ok(n),
 			Err(send::Error::Stopped(code)) => Err(Error::StreamStop(code.into_inner())),
@@ -691,6 +695,7 @@ impl poll::SendStream for SendStream {
 		// A STOP_SENDING beat us here; carry its code like `poll_write` does. No FIN was queued,
 		// so the stream stays open for the drop to answer the stop with a reset. Any other
 		// failure means it was already finished or reset, so the FIN it wanted is out.
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		if let Err(send::Error::Stopped(code)) = state.conn.send_stream(self.id).finish() {
 			return Err(Error::StreamStop(code.into_inner()));
 		}
@@ -714,6 +719,7 @@ impl poll::SendStream for SendStream {
 		let mut state = self.inner.lock();
 		// A finish is acknowledged once its FIN goes to the transport, which on a reliable
 		// transport is delivery.
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		match ready!(state.conn.send_stream(self.id).poll_stopped(waiter)) {
 			Ok(Some(code)) => Poll::Ready(Err(Error::StreamStop(code.into_inner()))),
 			Ok(None) => Poll::Ready(Ok(())),
@@ -811,6 +817,7 @@ impl RecvStream {
 		// kuic wakes the driver for any credit the lease frees, and the reader of any stream
 		// it evicts.
 		let result = state.conn.recv_stream(self.id).poll_lease(waiter, want);
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		Poll::Ready(match ready!(result) {
 			Ok(lease) => Ok(Some(lease)),
 			Err(recv::Error::Evicted) => Err(Error::Evicted),
@@ -873,6 +880,7 @@ impl poll::RecvStream for RecvStream {
 		let mut state = self.inner.lock();
 		// Observing the reset discards nothing: the bytes before it stay readable until a read
 		// reaches it or the stream is stopped or dropped.
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		match ready!(state.conn.recv_stream(self.id).poll_received_reset(waiter)) {
 			Ok(code) => Poll::Ready(Error::StreamReset(code.into_inner())),
 			Err(recv::Error::Evicted) => Poll::Ready(Error::Evicted),

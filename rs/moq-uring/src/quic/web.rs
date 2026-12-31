@@ -1150,6 +1150,7 @@ async fn read_settings(recv: &mut driver_recv::Stream) -> Result<proto::Settings
 	buf.extend_from_slice(&[STREAM_CONTROL as u8]);
 	loop {
 		let mut peek: &[u8] = &buf;
+		// scan:allow(error-branch, api): web-transport-proto's `UnexpectedEnd`, a need for more bytes
 		match proto::Settings::decode(&mut peek) {
 			Ok(settings) => return Ok(settings),
 			Err(proto::SettingsError::UnexpectedEnd) => {}
@@ -1178,6 +1179,7 @@ async fn read_connect(recv: &mut driver_recv::Stream) -> Result<(ConnectRequest,
 /// Split a whole CONNECT request off the front of `buf`, or `None` until one has arrived.
 fn take_connect(buf: &mut BytesMut) -> Result<Option<ConnectRequest>, Error> {
 	let mut peek: &[u8] = buf;
+	// scan:allow(error-branch, api): web-transport-proto's `UnexpectedEnd`, a need for more bytes
 	match proto::ConnectRequest::decode(&mut peek) {
 		Ok(request) => {
 			let consumed = buf.len() - peek.len();

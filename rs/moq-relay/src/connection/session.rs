@@ -62,6 +62,7 @@ impl Session {
 }
 
 /// What the auth server's `end` event says of why a session closed.
+// scan:allow(error-branch, edge): words the logged reason a session closed
 pub(crate) fn reason(closed: &moq_net::Error) -> String {
 	match closed {
 		moq_net::Error::Session(moq_net::SessionError::Cancel) => "closed".to_string(),

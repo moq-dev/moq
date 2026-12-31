@@ -156,6 +156,7 @@ impl Stream {
 		};
 		match inner.received_reset().await {
 			Ok(None) => Ok(None),
+			// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 			Ok(Some(code)) => match error(&self.close, recv::Error::Reset(code)).await {
 				Error::Reset(code) => Ok(Some(code)),
 				err => Err(err),
@@ -179,6 +180,7 @@ impl Stream {
 
 /// Decode the peer's reset code, and report a session error, or a reset for a session
 /// that is gone, as the session's close reason, pending until that reason is known.
+// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 fn poll_error(close: &Handles, waiter: &kio::Waiter, e: recv::Error) -> Poll<Error> {
 	Poll::Ready(match e {
 		recv::Error::Reset(code) => match close.decode_stream_code(code) {
@@ -300,6 +302,7 @@ impl From<crate::quic::recv::Error> for Error {
 }
 
 impl moq_net::transport::Error for Error {
+	// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 	fn close_kind(&self) -> moq_net::transport::CloseKind {
 		match self {
 			Self::Evicted => moq_net::transport::CloseKind::Evicted,
@@ -307,6 +310,7 @@ impl moq_net::transport::Error for Error {
 			_ => moq_net::transport::CloseKind::Transport,
 		}
 	}
+	// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 	fn session_error(&self) -> Option<(u32, String)> {
 		if let Error::Session(e) = self {
 			return e.session_error();
@@ -315,6 +319,7 @@ impl moq_net::transport::Error for Error {
 		None
 	}
 
+	// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 	fn stream_error(&self) -> Option<u32> {
 		match self {
 			Error::Reset(code) => Some(*code),

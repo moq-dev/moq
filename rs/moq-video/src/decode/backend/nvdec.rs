@@ -33,6 +33,7 @@ use crate::{Deinterlace, Error, Frame};
 pub(crate) const NAME: &str = "nvdec";
 
 /// A stream this GPU cannot decode is refused, and anything else is a fault.
+// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 fn decode_err(error: decode::Error) -> Error {
 	match error {
 		decode::Error::Unsupported(reason) => Error::UnsupportedCodec(reason),

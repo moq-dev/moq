@@ -406,7 +406,9 @@ fn display_scale_at(point: CGPoint) -> f64 {
 	let mut display = 0;
 	let mut count = 0;
 	let result = unsafe { objc2_core_graphics::CGGetDisplaysWithPoint(point, 1, &mut display, &mut count) };
-	if result == objc2_core_graphics::CGError::Success && count > 0 {
+	// scan:allow(error-branch, api): a macOS framework's status code
+	let found = result == objc2_core_graphics::CGError::Success && count > 0;
+	if found {
 		display_scale(display)
 	} else {
 		display_scale(objc2_core_graphics::CGMainDisplayID())
@@ -569,6 +571,7 @@ pub(super) fn shareable_content_blocking() -> Result<Retained<SCShareableContent
 	request_content(move |result| {
 		let _ = tx.send(result);
 	});
+	// scan:allow(error-branch, api): a macOS framework's status code or std's receive timeout
 	match rx.recv_timeout(ASYNC_TIMEOUT) {
 		Ok(result) => content_result(result),
 		Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {

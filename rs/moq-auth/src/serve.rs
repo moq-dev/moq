@@ -530,6 +530,7 @@ impl Policy {
 		let mut link = None;
 		let (permissions, rates, expires, root) = if let Some(jwt) = jwt {
 			let claims = self.verify(&jwt).await?;
+			// scan:allow(error-branch, edge): maps errors to refusal reasons and HTTP statuses
 			let permissions = claims.authorize(&request.path).map_err(|err| match err {
 				crate::Error::RootMismatch(path) => Denial::RootMismatch {
 					root: claims.root.clone(),
@@ -621,11 +622,13 @@ impl Policy {
 			Keys::Loaded(set) => set.clone(),
 		};
 		let claims = set.key(jwt).and_then(|key| key.verify_claims(jwt));
+		// scan:allow(error-branch, edge): maps errors to refusal reasons and HTTP statuses
 		let claims = claims.map_err(|err| match err {
 			crate::Error::Key(crate::KeyError::MissingKid) => Denial::MissingKeyId,
 			crate::Error::Key(crate::KeyError::KeyNotFound(_)) => Denial::UnknownKey,
 			other => Denial::InvalidToken(other.to_string()),
 		})?;
+		// scan:allow(error-branch, edge): maps errors to refusal reasons and HTTP statuses
 		crate::key::validate_times(&claims, kio::clock::wall()).map_err(|err| match err {
 			crate::Error::TokenExpired => Denial::Expired {
 				root: claims.root.clone(),

@@ -433,6 +433,7 @@ pub struct Completion<T: Send + Sync + 'static> {
 impl<T: Send + Sync + 'static> Completion<T> {
 	/// Return the slot if the GPU has completed, without blocking or polling the GPU.
 	pub fn try_wait(&mut self) -> Result<Option<Slot<T>>, CompletionError> {
+		// scan:allow(error-branch, api): a full or closed channel
 		match self.receiver.try_recv() {
 			Ok(slot) => Ok(Some(slot)),
 			Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),

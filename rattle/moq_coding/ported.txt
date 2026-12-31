@@ -1,5 +1,5 @@
 d8e058db7bd8f66b0dfff550fd74ef9b365e7c4a rs/moq-net/src/coding/decode.rs
 aae73121146c19346c24dddf9a81faaeff9e0df0 rs/moq-net/src/coding/encode.rs
-d6008b17aa689f1fec6a2db9ab68b696e49cd69c rs/moq-net/src/coding/varint.rs
-fc8a2457265ebbdbfba41832255bb780c0b3c60e rs/moq-net/src/error.rs
+3a5446df81fb4ce5dcccb34b36cc976c0fcda9aa rs/moq-net/src/coding/varint.rs
+791c660f098214f4f8892551169bde1aedc59ccf rs/moq-net/src/error.rs
 087f62b0b3cb50dff79be77b80a93f69c81b9b0d rs/moq-net/src/model/time.rs

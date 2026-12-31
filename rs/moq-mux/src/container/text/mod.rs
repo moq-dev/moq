@@ -299,6 +299,7 @@ pub(crate) fn rebase(body: &str, cue: Range<Timestamp>, origin: Timestamp) -> Re
 }
 
 /// Parse a WebVTT timestamp.
+// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 pub(crate) fn timestamp(value: &str) -> Result<Timestamp, &'static str> {
 	timestamp_kind(value).map_err(|error| match error {
 		TimestampError::Invalid => "invalid inline timestamp",

@@ -140,6 +140,7 @@ impl Oxideav {
 	/// The next period the decoder has ready, or `None` while it holds one for its
 	/// look-ahead or has nothing left. It reports both through its error type.
 	fn next_frame(&mut self) -> Result<Option<Frame>, oxideav_core::Error> {
+		// scan:allow(error-branch, api): the decoder's need for more input
 		match self.inner.receive_frame() {
 			Ok(frame) => Ok(Some(frame)),
 			Err(oxideav_core::Error::NeedMore | oxideav_core::Error::Eof) => Ok(None),

@@ -579,6 +579,7 @@ async fn every_backend_matches_independent_reference() {
 			let Some(expect) = vector.expect(candidate.name) else {
 				let refused = (candidate.open)(&config).err();
 				assert!(
+					// scan:allow(error-branch, test): conformance suite
 					matches!(refused, Some(Error::Unsupported(_))),
 					"{} {}: expected a refusal, got {refused:?}",
 					vector.name,
@@ -694,6 +695,7 @@ async fn consumer_preserves_reference_samples_and_timeline() {
 		else {
 			let refused = decode::Consumer::new(&broadcast, &config, name, options).await.err();
 			assert!(
+				// scan:allow(error-branch, test): conformance suite
 				matches!(refused, Some(Error::UnsupportedConfig(_))),
 				"{}: expected a refusal, got {:?}",
 				vector.name,

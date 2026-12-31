@@ -391,6 +391,7 @@ impl Avcc {
 fn decode_avcc(avcc: &[u8]) -> Result<mp4_atom::Avcc> {
 	use mp4_atom::Atom;
 	InBandCodec::H264.check_record(avcc)?;
+	// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 	mp4_atom::Avcc::decode_body(&mut &avcc[..]).map_err(|err| match err {
 		mp4_atom::Error::UnknownVersion(version) => Error::AvccVersion(version),
 		_ => Error::AvccTruncated,

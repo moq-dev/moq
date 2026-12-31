@@ -70,6 +70,7 @@ impl<E: CatalogExt> Consumer<E> {
 }
 
 /// Lift a hang error to this crate's variants, which `Source` reports for the same faults.
+// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 fn lift(err: hang::Error) -> crate::Error {
 	match err {
 		hang::Error::Moq(err) => crate::Error::Moq(err),

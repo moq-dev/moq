@@ -74,6 +74,7 @@ pub(crate) fn frame_size(sample_rate: u32, duration: Duration) -> Result<usize, 
 /// Only a rejected argument or an unimplemented feature is a configuration libopus
 /// refuses. An allocation, internal, or state failure is a fault in the codec, which
 /// no other configuration is more likely to avoid.
+// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 pub(crate) fn error(err: kodecs_opus::Error, context: &str) -> Error {
 	let message = format!("libopus {context} failed: {err}");
 	match err {
@@ -86,6 +87,7 @@ pub(crate) fn error(err: kodecs_opus::Error, context: &str) -> Error {
 ///
 /// Only a rejected packet is the stream's problem and worth skipping; the rest
 /// mean we handed libopus something wrong, which no later packet fixes.
+// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 pub(crate) fn decode_error(err: kodecs_opus::Error) -> Result<Rejected, Error> {
 	if err == kodecs_opus::Error::InvalidPacket {
 		return Ok(Rejected::decode(format!("libopus rejected the packet: {err}")));

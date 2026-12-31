@@ -160,6 +160,7 @@ impl Stream {
 			.borrow_mut()
 			.recv_stream(self.id)
 			.poll_lease(waiter, want);
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		let err = match ready!(result) {
 			Ok(lease) => return Poll::Ready(Ok(Some(lease))),
 			Err(kuic::recv::Error::Evicted) => Error::Evicted,
@@ -233,6 +234,7 @@ impl Stream {
 			.borrow_mut()
 			.recv_stream(self.id)
 			.poll_received_reset(waiter);
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		match ready!(reset) {
 			Ok(code) => Poll::Ready(Ok(Some(code))),
 			// Evicted, so its bytes are gone: nothing frees the window until it is stopped.
@@ -262,6 +264,7 @@ impl Stream {
 	/// is up to the caller, through this handle, which polls this again. Meanwhile it fails once
 	/// the connection is lost or the stream evicted.
 	pub(crate) fn poll_closed(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<VarInt>, Error>> {
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		let lease = match ready!(self.poll_lease(waiter, 1)) {
 			Ok(lease) => lease,
 			// Nothing was left before the reset, so the read reached it.

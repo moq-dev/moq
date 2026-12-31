@@ -107,9 +107,11 @@ impl<T: ObjectStore> Store<T> {
 		// `object_store` resends an overwrite after a timeout or reset but never a create, which
 		// could collide with its own first attempt. Our callers compare the bytes on a collision, so
 		// send it once more rather than refuse a track for one lost connection.
+		// scan:allow(error-branch, api): an object already gone or already written is success for an idempotent store
 		if mode == PutMode::Create && !matches!(written, Ok(_) | Err(object_store::Error::AlreadyExists { .. })) {
 			written = put().await;
 		}
+		// scan:allow(error-branch, api): an object already gone or already written is success for an idempotent store
 		match written {
 			Ok(_) => Ok(None),
 			// A collision must be verified before the prefix can be sealed.

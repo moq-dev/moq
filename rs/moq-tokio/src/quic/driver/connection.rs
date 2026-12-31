@@ -581,6 +581,7 @@ impl Connection {
 	pub fn send_datagram(&self, data: impl Buf, options: send::Options<'_>) -> Result<(), datagram::Error> {
 		let options = options.to_quic(&self.0.0);
 		let conn = &mut *self.0.state.lock();
+		// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 		match conn.inner.datagrams().send(data, options) {
 			Ok(()) => Ok(()),
 			Err(kuic::datagram::Error::TooLarge) => Err(datagram::Error::TooLarge),

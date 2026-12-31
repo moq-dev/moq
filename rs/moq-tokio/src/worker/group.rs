@@ -325,6 +325,7 @@ impl<S> Workers<S> {
 }
 
 /// The worker-group error for a reuseport group that could not form on `requested`.
+// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 fn group_error(err: kuic_sock::shard::Error, requested: SocketAddr) -> Error {
 	match err {
 		kuic_sock::shard::Error::Count { count, max } => Error::WorkerCount { count, max },

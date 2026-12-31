@@ -367,6 +367,7 @@ impl Half {
 			return Poll::Ready(Err(Error::Connection(x)));
 		}
 		let mut stream = conn.inner.send_stream(self.stream.id);
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		let err = match ready!(stream.poll_write(waiter, buf)) {
 			Ok(written) => {
 				if fin && !buf.has_remaining() {
@@ -458,6 +459,7 @@ impl Half {
 		self.own(&offset);
 		let mut conn = self.stream.conn.state.lock();
 		let mut stream = conn.inner.send_stream(self.stream.id);
+		// scan:allow(error-branch, edge): maps kuic's and the driver's stream errors to ours, whose reset or stop code is a stream's normal end
 		let err = match ready!(stream.poll_acked(waiter, offset.inner)) {
 			Ok(()) => return Poll::Ready(Ok(())),
 			// A stop fails the wait even for bytes the peer already acknowledged, which still count.

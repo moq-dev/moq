@@ -554,6 +554,7 @@ impl MoqBroadcastConsumer {
 }
 
 /// [`map_fetch_error`] for a fetch made through a binding.
+// scan:allow(error-branch, edge): maps errors to the bindings' errors
 fn map_fetch_mux_error(err: moq_mux::Error) -> MoqError {
 	match err {
 		moq_mux::Error::Moq(err) => map_fetch_error(err),
@@ -561,6 +562,7 @@ fn map_fetch_mux_error(err: moq_mux::Error) -> MoqError {
 	}
 }
 
+// scan:allow(error-branch, edge): maps errors to the bindings' errors
 pub(crate) fn map_fetch_error(err: moq_net::Error) -> MoqError {
 	match err {
 		moq_net::Error::Stream(moq_net::StreamError::NotFound | moq_net::StreamError::Skip) => MoqError::NotFound,

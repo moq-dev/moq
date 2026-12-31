@@ -25,7 +25,7 @@ def versions(raw: str) -> int:
 
 def errors(raw: str) -> int:
     text = strip_inline_tests(code(raw))
-    return scan.error_branches(text, scan.Branches(text))
+    return scan.error_branches(text, scan.Branches(text), raw)
 
 
 class CountTest(unittest.TestCase):
@@ -88,7 +88,12 @@ class CountTest(unittest.TestCase):
                 body("if e == StreamError::Cancel {}"): 1,
                 body("if SessionError::Code(3) != e {}"): 1,
                 own.format("matches!(self, Self::Closed)"): 1,
-                "impl From<Error> for StreamError { fn from(e: Error) { match e { Error::Again => Self::Bad } } }": 1,
+                "impl From<Error> for StreamError { fn from(e: Error) { match e { Error::Again => Self::Bad } } }": 0,
+                (
+                    "impl From<Error> for StreamError { fn from(e: Error) { "
+                    "match e { Error::Again => Self::Bad } } "
+                    "fn debt(&self) -> bool { true } }"
+                ): 1,
                 "impl<T> PushError<T> { fn f(self) -> T { match self { Self::Full(t) => t } } }": 1,
                 # Building, returning, and passing errors.
                 body("return Err(Error::Closed);"): 0,
@@ -107,6 +112,91 @@ class CountTest(unittest.TestCase):
                 "#[cfg(test)]\nmod tests { " + body("matches!(e, Error::Closed)") + "}": 0,
             },
         )
+
+    def test_error_boundaries(self):
+        branch = "match e { FooError::Bar => a(), _ => b() }"
+        edge = "// scan:allow(error-branch, edge): maps it\n"
+
+        def convert(trait: str, name: str = "from") -> str:
+            return f"impl {trait} {{ fn {name}(e: FooError) -> Self {{ {branch} }} }}"
+
+        self.check(
+            errors,
+            {
+                body(branch): 1,
+                # A conversion to an error, status, or code, unless its impl holds other code.
+                convert("From<FooError> for MyError"): 0,
+                convert("From<&FooError> for http::StatusCode"): 0,
+                convert("TryFrom<PushError<T>> for crate::Error", "try_from"): 0,
+                convert("From<FooError> for bool"): 1,
+                convert("From<FooError> for Verdict"): 1,
+                convert("Other<FooError> for MyError"): 1,
+                convert("From<FooError> for MyError", "from_debt"): 1,
+                "impl MyError { fn to_code(&self) -> u32 { match self { Self::Bad => 1 } } }": 1,
+                # Each kind, before each kind of scope.
+                "// scan:allow(error-branch, wire): maps it\n" + body(branch): 0,
+                "// scan:allow(error-branch, api): maps it\n/// Docs.\npub(crate) const " + body(branch): 0,
+                body("// scan:allow(error-branch, test): checks it\n" + branch): 0,
+                body(edge + "if let Err(FooError::Bar) = e {}"): 0,
+                body(edge + "if let FooError::Bar { a, .. } | FooError::Baz { a } = e && a {}"): 0,
+                body(edge + "let FooError::Bar = e else { return };"): 0,
+                body(edge + "let bad = e == FooError::Bar;"): 0,
+                body(edge + "matches!(e, FooError::Bar)"): 0,
+                # The first expression on the next line, whatever leads up to it.
+                body(edge + "Poll::Ready(" + branch + ")"): 0,
+                body(edge + "g().map_err(|e| " + branch + ")?;"): 0,
+                # A marker covers nothing past its scope.
+                edge + body(branch) + body(branch): 1,
+                body(edge + branch + branch): 1,
+                body(edge + "if let FooError::Bar = e { " + branch + " }"): 1,
+                body(edge + "let FooError::Bar = e else { return }; " + branch): 1,
+                body(edge + "matches!(e, FooError::Bar) || e == FooError::Baz"): 1,
+                body("if x &&\n" + edge + "let FooError::Bar = e { " + branch + " }"): 1,
+                # A new function beside a marked one still counts.
+                "impl FooError { " + edge + "fn a(&self) { matches!(self, Self::Bar) } "
+                "fn is_closed(&self) -> bool { matches!(self, Self::Closed) } }": 1,
+                # Text that only quotes a marker.
+                body('let s = "// scan:allow(error-branch, debt)";'): 0,
+            },
+        )
+
+    def test_error_markers_refused(self):
+        branch = "match e { FooError::Bar => a(), _ => b() }"
+        used = body(branch)
+        for text, error in {
+            "// scan:allow(error-branch, debt): why\n" + used: "kind `debt` is not one of",
+            "// scan:allow(error-branch, edge):\n" + used: "needs a reason",
+            "// scan:allow(error-branch, edge)\n" + used: "must read",
+            "// scan:allow(error-branch): why\n" + used: "must read",
+            "// scan:allow(error-branch, edge): why\nimpl FooError { " + used + " }": "must sit right before",
+            "// scan:allow(error-branch, edge): why\nmod a { " + used + " }": "must sit right before",
+            # Only a pure mapping is covered whole.
+            **{
+                f"// scan:allow(error-branch, edge): why\n{sig} {{ {work} {branch} }}": "more than map"
+                for sig, work in (
+                    ("async fn f()", ""),
+                    ("fn f(&mut self)", ""),
+                    ("fn f(buf: &'a mut B)", ""),
+                    ("fn f()", "g()?;"),
+                    ("fn f()", "ready!(g());"),
+                    ("fn f()", "loop { g() }"),
+                    ("fn f()", "s.lock().g();"),
+                    ("fn f()", "tx.try_send(v);"),
+                )
+            },
+            "trait T {\n// scan:allow(error-branch, edge): why\nfn a(); }" + used: "without a body",
+            "// scan:allow(error-branch, edge): why\nfn a() {}\n" + used: "unused",
+            # A pattern on something other than an error, or a site already exempt, needs no marker.
+            "// scan:allow(error-branch, edge): why\n" + body("match v { Some(_) => a(), None => b() }"): "unused",
+            "// scan:allow(error-branch, edge): why\n" + body("Err(FooError::Bar)"): "unused",
+            "impl From<A> for FooError {\n// scan:allow(error-branch, edge): why\nfn from() { "
+            + branch
+            + " } }": "unused",
+            # A marker on test code reaches no code after it.
+            "#[cfg(test)]\nmod test {\n// scan:allow(error-branch, edge): why\nfn a() {}\n}\n" + used: "unused",
+        }.items():
+            with self.subTest(text), self.assertRaisesRegex(scan.MarkerError, "line \\d+: .*" + error):
+                errors(text)
 
     def test_tokio_sync(self):
         self.check(
@@ -207,18 +297,37 @@ class ScanTest(unittest.TestCase):
             with self.subTest(name):
                 self.library("lib", body(hit))
                 noun = scan.RATCHETS[name].noun
+                why = "debt: why" if name == "error-branch" else "why"
                 for listed, error in {
                     "": f"1 {noun}, 0 allowed",
                     "rs/lib/src/lib.rs 1": "listed without a reason",
-                    "rs/lib/src/lib.rs 2 why": f"1 {noun}, 2 listed: lower its count",
-                    "rs/lib/src/lib.rs 1 why": None,
+                    f"rs/lib/src/lib.rs 2 {why}": f"1 {noun}, 2 listed: lower its count",
+                    f"rs/lib/src/lib.rs 1 {why}": None,
                 }.items():
                     self.write(f"sh/rs/{name}.allow", listed + "\n")
                     result = self.run_script()
                     self.assertEqual(result.returncode, 1 if error else 0, result.stderr)
                     self.assertIn(error or "", result.stderr)
-                self.assertEqual(self.listed(name), ["rs/lib/src/lib.rs 1 why"])
+                self.assertEqual(self.listed(name), [f"rs/lib/src/lib.rs 1 {why}"])
                 self.write(f"sh/rs/{name}.allow", "")
+
+    def test_error_branch_lists_debt_only(self):
+        self.library("lib", body("if e == FooError::Bar {}"))
+        for kind in ("edge", "wire", "api", "test"):
+            self.write("sh/rs/error-branch.allow", f"rs/lib/src/lib.rs 1 {kind}: why\n")
+            result = self.run_script()
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("only `debt:` is listed", result.stderr)
+        self.write("sh/rs/error-branch.allow", "rs/lib/src/lib.rs 1 debt: why\n")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_marker_errors_name_their_file(self):
+        self.library("lib", "// scan:allow(error-branch, edge): why\n" + body("a()"))
+        for args in ((), ("--write",)):
+            result = self.run_script(*args)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("rs/lib/src/lib.rs: line 1: scan:allow is unused", result.stderr)
 
     def test_scopes(self):
         hits = body(" ".join(HITS.values()))

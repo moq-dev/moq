@@ -312,6 +312,7 @@ impl Rng {
 
 /// The seed `KIO_SIM_SEED` names, or a random one when it is unset.
 fn seed_from_env() -> u64 {
+	// scan:allow(error-branch, api): std's `VarError::NotPresent`, an unset variable
 	match std::env::var("KIO_SIM_SEED") {
 		Ok(seed) => seed
 			.parse()

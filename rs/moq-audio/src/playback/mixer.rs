@@ -252,6 +252,7 @@ impl Mixer {
 	/// thread, which beats leaking the item for the life of the stream.
 	fn retire(&mut self, item: Retired) {
 		if let Err(err) = self.retired.try_send(item) {
+			// scan:allow(error-branch, api): a full or closed channel
 			let (TrySendError::Full(item) | TrySendError::Disconnected(item)) = err;
 			drop(item);
 		}
@@ -289,6 +290,7 @@ impl Mixer {
 		start: ring::Instant,
 	) {
 		loop {
+			// scan:allow(error-branch, api): a full or closed channel
 			match self.commands.try_recv() {
 				Ok(Command::Add {
 					id,

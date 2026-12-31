@@ -170,6 +170,7 @@ impl Failure {
 	/// How a session that ended with `err` failed, or `None` for a clean end: anything the
 	/// peer is told is "no error", by either side, and a drain that reached its deadline,
 	/// which is the draining side ending it on purpose.
+	// scan:allow(error-branch, edge): labels errors for stats
 	pub(crate) fn of(err: &crate::Error) -> Option<Self> {
 		use crate::{Error, SessionError};
 		match err {

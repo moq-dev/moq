@@ -313,6 +313,7 @@ impl Connection {
 	/// - when `options.group` belongs to another connection
 	pub fn send_datagram(&self, data: impl Buf, options: send::Options<'_>) -> Result<(), datagram::Error> {
 		let sent = self.shared.conn.borrow_mut().datagrams().send(data, options.to_quic());
+		// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 		match sent {
 			Ok(()) => Ok(()),
 			Err(kuic::datagram::Error::TooLarge) => Err(datagram::Error::TooLarge),

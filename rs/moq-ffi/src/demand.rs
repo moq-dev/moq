@@ -90,6 +90,7 @@ impl MoqTrackDemand {
 /// That is how a finished track ends, which a demand watcher expects, not the internal failure
 /// `Dropped` means to a consumer. An aborted track keeps its reason.
 fn gone<T>(result: Result<T, moq_net::Error>) -> Result<T, MoqError> {
+	// scan:allow(error-branch, edge): maps errors to the bindings' errors
 	match result {
 		Err(moq_net::Error::Dropped) => Err(MoqError::Closed),
 		result => Ok(result?),

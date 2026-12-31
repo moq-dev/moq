@@ -332,6 +332,7 @@ impl Shared {
 fn attach_reference(reference: &mut crate::aec::Reference, mixer: &SyncSender<mixer::Command>) {
 	let Some(prod) = reference.take() else { return };
 	if let Err(err) = mixer.try_send(mixer::Command::Reference(Some(prod))) {
+		// scan:allow(error-branch, api): a full or closed channel
 		let (TrySendError::Full(rejected) | TrySendError::Disconnected(rejected)) = err;
 		if let mixer::Command::Reference(Some(prod)) = rejected {
 			reference.restore(prod);

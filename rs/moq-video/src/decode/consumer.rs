@@ -237,6 +237,7 @@ impl Consumer {
 
 	/// Open the decoder before requesting the rendition's broadcast.
 	pub async fn prepare(catalog: &VideoConfig, options: Options) -> Result<Prepared<'_>, Error> {
+		// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 		let decoder = Sink::open(catalog, &options.decoder).await.map_err(|err| match err {
 			// Only a codec or description this build cannot decode is a refusal of the
 			// rendition. Backend and worker faults keep their own variants.

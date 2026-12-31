@@ -142,6 +142,7 @@ pub enum Error {
 
 impl Error {
 	/// The terminal error for a connection that ended for `reason`
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	pub(crate) fn lost(reason: ConnectionError) -> Self {
 		match reason {
 			ConnectionError::ApplicationClosed(close) => Self::ApplicationClosed {
@@ -173,6 +174,7 @@ impl Error {
 impl Error {
 	/// The CONNECTION_CLOSE code a peer earns by causing this error, or `None` when the session
 	/// just resets.
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	pub(crate) fn close_code(&self) -> Option<TransportErrorCode> {
 		match self {
 			Self::FrameTooLarge | Self::FrameEncoding => Some(TransportErrorCode::FRAME_ENCODING_ERROR),
@@ -217,6 +219,7 @@ impl std::error::Error for WebSocketError {
 #[cfg(feature = "native")]
 impl Error {
 	/// Classify a WebSocket failure.
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	pub(crate) fn websocket(err: tokio_tungstenite::tungstenite::Error) -> Self {
 		// A non-101 upgrade response carries the HTTP status; surface it as a
 		// distinct, transport-agnostic variant so callers can act on terminal
@@ -229,6 +232,7 @@ impl Error {
 }
 
 impl kixel_net::transport::Error for Error {
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn close_kind(&self) -> CloseKind {
 		match self {
 			Self::IdleTimeout => CloseKind::IdleTimeout,
@@ -239,12 +243,14 @@ impl kixel_net::transport::Error for Error {
 	}
 
 	fn session_error(&self) -> Option<(u32, String)> {
+		// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 		match self {
 			Self::ApplicationClosed { code, reason } => Some(((*code).try_into().ok()?, reason.clone())),
 			_ => None,
 		}
 	}
 
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn stream_error(&self) -> Option<u32> {
 		match self {
 			Self::StreamReset(code) | Self::StreamStop(code) => (*code).try_into().ok(),

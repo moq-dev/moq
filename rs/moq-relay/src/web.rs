@@ -1442,6 +1442,7 @@ async fn serve_fetch(
 }
 
 /// The status a failed fetch answers with.
+// scan:allow(error-branch, edge): maps errors to HTTP statuses
 fn fetch_status(err: &moq_net::Error) -> StatusCode {
 	use moq_net::{Error, SessionError, StreamError};
 	match err {

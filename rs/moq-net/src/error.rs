@@ -71,6 +71,7 @@ pub enum SessionError {
 
 impl SessionError {
 	/// The code moq-lite sends for this error.
+	// scan:allow(error-branch, wire): the registered code each error is sent as
 	pub fn to_code(&self) -> u32 {
 		match self {
 			Self::Cancel => 0x0,
@@ -230,6 +231,7 @@ pub enum StreamError {
 
 impl StreamError {
 	/// The integer sent on the wire.
+	// scan:allow(error-branch, wire): the registered code each error is sent as
 	pub fn to_code(&self) -> u32 {
 		match self {
 			Self::Internal => 0x0,
@@ -812,6 +814,7 @@ impl From<&Error> for StreamError {
 }
 
 impl crate::transport::Error for Error {
+	// scan:allow(error-branch, wire): the transport kind each error closes as
 	fn close_kind(&self) -> crate::transport::CloseKind {
 		match self {
 			Self::IdleTimeout => crate::transport::CloseKind::IdleTimeout,

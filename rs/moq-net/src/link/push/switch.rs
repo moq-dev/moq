@@ -400,12 +400,14 @@ impl Way {
 		match self {
 			Self::Link(exit) => {
 				let call = call(End::Cut(SessionError::Cancel.into()));
+				// scan:allow(error-branch, api): kio's `PushError::Full` hands back the refused item
 				if let Err(kio::PushError::Full((call, _))) = exit.calls.try_push((call, exit.work.start())) {
 					call.side.handoff.end(End::Refused(RefuseCode::NO_CAPACITY));
 				}
 			}
 			Self::Here(queue, prefix) => {
 				let incoming = Incoming::new(prefix, call(End::Refused(RefuseCode::REFUSED)));
+				// scan:allow(error-branch, api): kio's `PushError::Full` hands back the refused item
 				if let Err(kio::PushError::Full(incoming)) = queue.try_push(incoming) {
 					incoming.refuse(RefuseCode::NO_CAPACITY);
 				}

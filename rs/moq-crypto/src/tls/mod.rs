@@ -1446,6 +1446,7 @@ fn trace(
 	);
 	// Only exhausting the budget stops the search early; any other error means
 	// every candidate path was tried.
+	// scan:allow(error-branch, api): webpki's resource-limit errors, which must not read as a bad certificate
 	if let Err(
 		err @ (webpki::Error::MaximumSignatureChecksExceeded
 		| webpki::Error::MaximumPathBuildCallsExceeded

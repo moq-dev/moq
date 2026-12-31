@@ -375,6 +375,7 @@ impl Consumer {
 		// Only a codec, layout, or description the decoder refuses is a capability refusal.
 		// Codec faults and conditions learned from the subscription, such as retention,
 		// keep their original errors.
+		// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 		let setup = |err| match err {
 			Error::Unsupported(reason) => Error::UnsupportedConfig(reason),
 			err => err,

@@ -22,6 +22,7 @@ pub(crate) enum Error {
 }
 
 impl Error {
+	// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 	pub(super) fn message(self) -> &'static str {
 		match self {
 			Self::Invalid(message) => message,

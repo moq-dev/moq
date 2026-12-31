@@ -170,6 +170,7 @@ pub enum Error {
 }
 
 impl super::Error for Error {
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn session_error(&self) -> Option<(u32, String)> {
 		match self {
 			Self::Session { code, reason } => Some((*code, reason.clone())),
@@ -177,6 +178,7 @@ impl super::Error for Error {
 		}
 	}
 
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn stream_error(&self) -> Option<u32> {
 		match self {
 			Self::Reset(code) | Self::Stopped(code) => Some(*code),

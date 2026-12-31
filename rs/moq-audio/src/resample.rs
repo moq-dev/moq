@@ -26,6 +26,7 @@ enum BackendError {
 }
 
 impl BackendError {
+	// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 	fn into_public(self) -> Error {
 		match self {
 			Self::Construction(err) => Error::ResamplerConstruction(err.to_string()),

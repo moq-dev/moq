@@ -660,6 +660,7 @@ impl CaptureSource for DeviceSource {
 
 /// An application dropping or closing its producer ends publishing normally;
 /// any other failure (such as a transport reset) stays visible in diagnostics.
+// scan:allow(error-branch, edge): picks a log level by how the track ended
 fn log_track_ended(err: moq_net::Error) {
 	if matches!(err, moq_net::Error::Dropped | moq_net::Error::Closed) {
 		tracing::debug!("video track no longer announced; stopping capture");

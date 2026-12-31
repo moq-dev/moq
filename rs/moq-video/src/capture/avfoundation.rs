@@ -668,6 +668,7 @@ fn notification_error(notification: &NSNotification) -> Option<Retained<NSError>
 /// "it's gone", and a media services reset from both. Every other cause still
 /// stopped the session, so it is terminal too and reports the system's own
 /// description.
+// scan:allow(error-branch, api): a macOS framework's status code or std's receive timeout
 fn runtime_error(error: Option<&NSError>) -> Option<Error> {
 	let Some(error) = error else {
 		return Some(Error::SourceUnavailable(

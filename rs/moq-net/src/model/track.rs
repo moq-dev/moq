@@ -630,6 +630,7 @@ impl Refusal {
 impl From<Error> for Refusal {
 	/// A lookup answered `NotFound` has no track of the name: the one place a refusal's error
 	/// is read, so every lookup, local or relayed, reports absence the same way.
+	// scan:allow(error-branch, edge): turns a refused lookup into the typed `Refusal` its callers read
 	fn from(err: Error) -> Self {
 		match err {
 			Error::Stream(StreamError::NotFound) => Self::Absent,

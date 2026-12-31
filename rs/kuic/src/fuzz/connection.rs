@@ -1057,6 +1057,7 @@ fn lease(peer: &mut Peer, sent: &HashMap<(Side, StreamId), Sent>, id: StreamId, 
 	let Some((_, conn)) = &mut peer.conn else {
 		return;
 	};
+	// scan:allow(error-branch, test): fuzz oracle
 	let mut lease = match conn.recv_stream(id).try_lease(read.want) {
 		Poll::Ready(Ok(lease)) => lease,
 		Poll::Ready(Err(recv::Error::Evicted)) => {

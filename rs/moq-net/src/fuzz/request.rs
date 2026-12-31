@@ -24,6 +24,7 @@ pub fn request(data: &[u8]) -> bool {
 	let mut any = false;
 	while !rest.is_empty() {
 		let mut reader = Decoder::new(rest, version.into());
+		// scan:allow(error-branch, test): fuzz oracle
 		let next = match ietf::Next::<ietf::Framed>::decode(&mut reader, version) {
 			Ok(next) => next,
 			Err(DecodeError::Short) => {
@@ -81,6 +82,7 @@ fn framing<'a>(consumed: &'a [u8], framed: &ietf::Framed, version: ietf::Version
 	// The hand-written REQUEST_UPDATE readings frame the message themselves, and must
 	// stop where the generic framing did. The message is complete, so none may run short.
 	#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
+	// scan:allow(error-branch, test): fuzz oracle
 	fn whole<'a, T: Decode<'a, ietf::Version>>(consumed: &'a [u8], version: ietf::Version) {
 		match T::decode_slice(consumed, version) {
 			Ok((_, used)) => assert_eq!(used, consumed.len(), "an update read past its frame"),

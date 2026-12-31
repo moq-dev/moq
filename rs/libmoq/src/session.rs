@@ -488,6 +488,7 @@ impl Session {
 	}
 }
 
+// scan:allow(error-branch, edge): maps errors to the C API's codes and kinds
 fn map_connect_error(err: moq_tokio::Error) -> Error {
 	match err {
 		// Local auth stays the dedicated C status. A scoped protocol close is `Error::Moq`

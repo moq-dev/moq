@@ -323,6 +323,7 @@ async fn resolve(
 }
 
 #[cfg(feature = "server")]
+// scan:allow(error-branch, edge): maps errors to HTTP statuses
 fn status_for(err: &Error) -> StatusCode {
 	match err {
 		Error::InvalidSdp(_) | Error::InvalidPath(_) => StatusCode::BAD_REQUEST,

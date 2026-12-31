@@ -324,6 +324,7 @@ pub(super) enum Subscribed {
 
 impl Served {
 	/// The PUBLISH_DONE status and reason this end reports on `version`.
+	// scan:allow(error-branch, wire): map subscription outcomes to PUBLISH_DONE wire status
 	pub(in crate::ietf::publisher) fn status(&self, version: Version) -> (ietf::PublishDoneStatus, &'static str) {
 		match self {
 			Self::Track(Ok(())) => (ietf::PublishDoneStatus::TrackEnded, "track ended"),

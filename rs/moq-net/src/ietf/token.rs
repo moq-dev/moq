@@ -89,11 +89,13 @@ pub fn single(tokens: Vec<RequestToken>) -> Result<Option<RequestToken>, DecodeE
 
 /// Whether a decode error refuses only the request whose tokens caused it, leaving the
 /// session alone: a repeat (section 8.9), or more than one token.
+// scan:allow(error-branch, wire): maps a refused token to its code and reason
 pub(super) fn refuses_request(err: &DecodeError) -> bool {
 	matches!(err, DecodeError::MalformedAuthToken | DecodeError::MultipleAuthTokens)
 }
 
 /// The reason phrase for a refusal [`refuses_request`] accepts.
+// scan:allow(error-branch, wire): maps a refused token to its code and reason
 pub(super) fn reason(err: &DecodeError) -> &'static str {
 	match err {
 		DecodeError::MultipleAuthTokens => "more than one AUTHORIZATION TOKEN",

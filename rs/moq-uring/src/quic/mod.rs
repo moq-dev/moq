@@ -110,6 +110,7 @@ pub enum Error {
 }
 
 impl moq_net::transport::Error for Error {
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn close_kind(&self) -> moq_net::transport::CloseKind {
 		match self {
 			Self::TimedOut => moq_net::transport::CloseKind::IdleTimeout,
@@ -118,6 +119,7 @@ impl moq_net::transport::Error for Error {
 			_ => moq_net::transport::CloseKind::Transport,
 		}
 	}
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn session_error(&self) -> Option<(u32, String)> {
 		match self {
 			Self::App { code, reason } => u32::try_from(*code).ok().map(|code| (code, reason.clone())),
@@ -125,6 +127,7 @@ impl moq_net::transport::Error for Error {
 		}
 	}
 
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn stream_error(&self) -> Option<u32> {
 		match self {
 			Self::Reset(code) | Self::Stop(code) => u32::try_from(*code).ok(),

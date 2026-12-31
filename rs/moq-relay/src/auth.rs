@@ -287,6 +287,7 @@ impl From<&Error> for moq_net::SessionError {
 	}
 }
 
+// scan:allow(error-branch, wire): the session code each refusal closes with
 fn session_error(err: &Error) -> moq_net::SessionError {
 	use moq_auth::refusal::Reason;
 	use moq_net::SessionError;

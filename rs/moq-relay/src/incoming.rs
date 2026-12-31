@@ -214,6 +214,7 @@ impl Incoming for moq_tokio::server::Request {
 	}
 
 	async fn ok(self, lease: auth::Lease) -> anyhow::Result<(Session, auth::Lease, Self::Driver)> {
+		// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 		match moq_tokio::server::Request::ok(self).await {
 			Ok(session) => Ok((session.into(), lease, ())),
 			Err(moq_tokio::Error::MoqNet(err)) => Err(err.into()),

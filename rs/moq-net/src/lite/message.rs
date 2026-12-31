@@ -100,6 +100,7 @@ mod proofs {
 		let form = if kani::any() { Form::Quic } else { Form::LeadingOnes };
 		let max: usize = kani::any();
 		let mut r = Decoder::new(&bytes[..len], form);
+		// scan:allow(error-branch, test): Kani proof
 		match decode_size(&mut r, max) {
 			Ok(size) => {
 				assert!(size <= max);

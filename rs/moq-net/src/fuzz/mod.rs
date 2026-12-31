@@ -234,6 +234,7 @@ where
 	V: Copy + Into<Form>,
 {
 	let mut reader = Decoder::new(data, version.into());
+	// scan:allow(error-branch, test): fuzz oracle
 	let decoded = match T::decode(&mut reader, version) {
 		Ok(decoded) => decoded,
 		Err(coding::DecodeError::Short) => {

@@ -92,6 +92,7 @@ pub enum Error {
 impl Error {
 	/// A subscription's failure, keeping a transport error as [`Error::Net`] as a direct
 	/// subscription reports it.
+	// scan:allow(error-branch, edge): maps a backend's or library's error to ours
 	pub(crate) fn from_mux(err: moq_mux::Error) -> Self {
 		match err {
 			moq_mux::Error::Moq(err) => Self::Net(err),

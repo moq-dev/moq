@@ -356,6 +356,7 @@ impl Backend for Nvenc {
 /// Name a failed `operation`, and record the device as lost if that is why.
 fn failed(gpu: &gpu::Context, operation: impl std::fmt::Display) -> impl FnOnce(encode::Error) -> Error {
 	move |error| {
+		// scan:allow(error-branch, api): NVENC's device-lost error, which marks the shared GPU context lost
 		if let encode::Error::Call { error, .. } | encode::Error::Ended { error, .. } = &error
 			&& error.kind() == ErrorKind::DeviceNotExist
 		{

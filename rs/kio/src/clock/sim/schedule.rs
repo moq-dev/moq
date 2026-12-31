@@ -63,6 +63,7 @@ impl Config {
 	}
 
 	fn read_env() -> Self {
+		// scan:allow(error-branch, api): std's `VarError::NotPresent`, an unset variable
 		let policy = match std::env::var("KIO_SIM_SCHEDULE") {
 			Ok(policy) => Policy::parse(&policy).unwrap_or_else(|| {
 				panic!("KIO_SIM_SCHEDULE must be fifo, random, or pct[:<depth>[:<steps>]], not {policy:?}")
@@ -70,6 +71,7 @@ impl Config {
 			Err(std::env::VarError::NotPresent) => Policy::Fifo,
 			Err(err) => panic!("KIO_SIM_SCHEDULE: {err}"),
 		};
+		// scan:allow(error-branch, api): std's `VarError::NotPresent`, an unset variable
 		let probe = match std::env::var("KIO_SIM_PROBE").as_deref() {
 			Ok("1") => true,
 			Ok("0") | Err(std::env::VarError::NotPresent) => false,

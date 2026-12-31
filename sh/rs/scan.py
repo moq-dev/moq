@@ -12,7 +12,10 @@ them; the rest are here:
   or listing a version is fine, and so is asking for a capability (`has_request_path()`).
 - `error-branch`: a comparison with, or a pattern on, a variant of a type named `*Error`,
   `Self::` in that type's own impls included. Building an error is fine, and so is matching one
-  to print it (a `Display` or `Debug` impl).
+  to print it (a `Display` or `Debug` impl) or to convert it (a `From` or `TryFrom` impl whose
+  target is an error, status, or code). `// scan:allow(error-branch, edge|wire|api|test): <reason>`
+  on the line before one pure mapping function or expression exempts it, and fails once nothing
+  there needs it.
 - `tokio-sync`: a `tokio::sync` path or import, or a `select!`.
 - `size-of`: a comparison of `size_of::<T>()` with a nonzero number. Zero, another type's size,
   and arithmetic on a count (`len * size_of::<T>()`) are fine.
@@ -49,6 +52,7 @@ from spawn import (
     code,
     library_files,
     ratchet,
+    read_allow,
 )
 
 
@@ -98,16 +102,20 @@ RATCHETS = {
         header(
             "error-branch",
             "Patterns on error variants left in library code. Errors are opaque failures: protocol and",
-            "recovery control flow never branches on one. A reason starts with its kind:",
-            "- `edge:` maps errors to an HTTP status, an FFI code, or another type's error, and may stay.",
-            "- `wire:` maps errors to or from the protocol's own codes, and may stay.",
-            "- `api:` reads the result of a foreign API, such as a full channel, and may stay.",
-            "- `test:` asserts on an error in a proof or fuzz target the scan can't tell is one, and may stay.",
-            "- `debt:` branches on the error. It predates this list: return a typed outcome, never add one.",
+            "recovery control flow never branches on one. Every row is `debt:`, which predates this list:",
+            "return a typed outcome, never add one. A boundary stays out of the list. A `From` or `TryFrom`",
+            "impl to an error, status, or code is exempt, and a comment on the line before exempts",
+            "one pure mapping function, `match`, `if let`, `let`, or `matches!`:",
+            "`// scan:allow(error-branch, <kind>): <reason>`, whose kind is",
+            "- `edge`: maps errors to an HTTP status, an FFI code, or another type's error.",
+            "- `wire`: maps errors to or from the protocol's own codes.",
+            "- `api`: reads the result of a foreign API, such as a full channel.",
+            "- `test`: asserts on an error in a proof or fuzz target the scan can't tell is one.",
+            "Any other kind, a missing reason, or an unused comment fails.",
         ),
         "error variant patterns",
         "treat the error as opaque, and return a typed outcome where the caller must tell cases apart; "
-        "only an `edge:`, `wire:`, `api:`, or `test:` row may raise its count",
+        "mark a real boundary with `// scan:allow(error-branch, edge|wire|api|test): <reason>`",
     ),
     "tokio-sync": Ratchet(
         Path("sh/rs/tokio-sync.allow"),
@@ -256,19 +264,103 @@ SELF = re.compile(r"\bSelf\s*::\s*[A-Z]\w*")
 IMPL = re.compile(r"\bimpl\b([^{;]*)\{")
 OWN = re.compile(r"(?:^|\bfor\b|[>\s])\s*(?:\w+\s*::\s*)*\w*Error\s*(?:<[^{]*>)?\s*(?:\bwhere\b.*)?$", re.S)
 PRINT = re.compile(r"\b(?:Display|Debug)\s+for\b")
+# A conversion to an error, an HTTP or FFI status, or a wire code. The source type doesn't count: a
+# `From<Error> for bool` is a predicate.
+CONVERSION = re.compile(
+    r"\b(?:Try)?From\s*<.*>\s*for\s+(?:::\s*)?(?:\w+\s*::\s*)*\w*(?:Error|Status|Code)\s*(?:<.*>)?\s*(?:\bwhere\b.*)?$",
+    re.S,
+)
+HELPER = re.compile(r"\bfn\s+(?!(?:try_)?from\b)")
+MARKER = re.compile(r"//\s*scan:allow\(error-branch,\s*(\w+)\):(.*)")
+MARKER_KINDS = ("edge", "wire", "api", "test")
+FUNCTION = re.compile(r"(?:(?:pub(?:\s*\([^)]*\))?|async|unsafe|const|default)\s+)*fn\b")
+EXPRESSION = re.compile(r"(matches!\s*[(\[{])|(match|if(?=\s+let)|let)\b")
+# What a pure mapping function never does: wait, return early on an error, loop, lock, use a
+# channel, or change what it is given.
+IMPURE = re.compile(
+    r"\basync\b|\.\s*await\b|\?|\bready!|\b(?:loop|while|for)\b|&\s*(?:'\w+\s+)?mut\b"
+    r"|\.\s*(?:lock|borrow_mut|try_send|try_push|try_recv|recv_timeout|take)\s*\("
+)
+BLOCK = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|mod|trait|extern|macro_rules)\b")
+SEMICOLON = re.compile(r"[;(\[{}\])]")
 
 
-def error_branches(text: str, branches: Branches) -> int:
-    """How often `text` (code without its tests) branches on an error variant."""
-    if "Error" not in text:
-        return 0
-    own, printed = [], []
-    for found in IMPL.finditer(text):
+class MarkerError(ValueError):
+    """A `scan:allow` marker that is malformed, too broad, or unused."""
+
+
+def marked_scope(text: str, at: int) -> tuple[int, int]:
+    """The one pure mapping function at `at`, or the first expression on its line, which a marker
+    before it covers."""
+    if FUNCTION.match(text, at):
+        start = until(text, at, BODY)
+        if not text.startswith("{", start):
+            raise MarkerError("covers a function without a body")
+        end = until(text, start + 1, BRACKET)
+        if IMPURE.search(text, at, end):
+            raise MarkerError("covers a function that does more than map; move it to the expression inside")
+        return at, end
+    line = text.find("\n", at)
+    found = EXPRESSION.search(text, at, line if line >= 0 else len(text))
+    if not found or BLOCK.match(text, at):
+        raise MarkerError("must sit right before one pure mapping function, `match`, `if let`, `let`, or `matches!`")
+    at = found.start()
+    if found[1]:
+        return at, until(text, found.end(), BRACKET)
+    if found[2] == "match":
+        return at, until(text, until(text, found.end(), BODY) + 1, BRACKET)
+    if found[2] == "if":
+        # The condition alone: its body is other code. The pattern may hold braces of its own.
+        return at, until(text, until(text, found.end(), ASSIGN), BODY)
+    if text[:at].rstrip()[-1:] in ("", ";", "{", "}"):
+        return at, until(text, at, SEMICOLON)
+    # A `let` within a condition has no `;` of its own.
+    return at, until(text, at, ASSIGN)
+
+
+def marked(raw: str, text: str, hits: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The scopes that the `scan:allow` markers in `raw` exempt, each holding one of `hits`."""
+    if "scan:allow" not in raw:
+        return []
+    scopes, problems = [], []
+    # `text` without its test-only items blanked, to tell a marker inside one.
+    whole = code(raw)
+    for comment in LITERAL.finditer(raw):
+        if not comment.group().startswith("//") or "scan:allow" not in comment.group():
+            continue
+        try:
+            found = MARKER.fullmatch(comment.group().rstrip())
+            if not found:
+                raise MarkerError("must read `// scan:allow(error-branch, edge|wire|api|test): <reason>`")
+            if found[1] not in MARKER_KINDS:
+                raise MarkerError(f"kind `{found[1]}` is not one of {', '.join(MARKER_KINDS)}; debt stays in the list")
+            if not found[2].strip():
+                raise MarkerError("needs a reason")
+            at = re.compile(r"\s*").match(whole, comment.end()).end()
+            if text[at : at + 1] != whole[at : at + 1]:
+                raise MarkerError("is unused: test code needs none")
+            start, end = marked_scope(text, at)
+            if not any(start <= hit < end for hit, _ in hits):
+                raise MarkerError("is unused: nothing it covers branches on an error variant")
+            scopes.append((start, end))
+        except MarkerError as err:
+            problems.append(f"line {raw.count(chr(10), 0, comment.start()) + 1}: scan:allow {err}")
+    if problems:
+        raise MarkerError("\n".join(problems))
+    return scopes
+
+
+def error_branches(text: str, branches: Branches, raw: str) -> int:
+    """How often `text` (code without its tests, blanked from `raw`) branches on an error variant."""
+    own, exempt = [], []
+    for found in IMPL.finditer(text) if "Error" in text else ():
+        span = found.end(), until(text, found.end(), BRACKET)
         if OWN.search(found[1]):
-            span = found.end(), until(text, found.end(), BRACKET)
             own.append(span)
             if PRINT.search(found[1]):
-                printed.append(span)
+                exempt.append(span)
+        if CONVERSION.search(found[1]) and not HELPER.search(text, *span):
+            exempt.append(span)
 
     def within(at: int, spans: list[tuple[int, int]]) -> bool:
         return any(start <= at < end for start, end in spans)
@@ -281,7 +373,9 @@ def error_branches(text: str, branches: Branches) -> int:
     ]
     for start, end in own:
         variants += [found.span() for found in SELF.finditer(text, start, end)]
-    return sum(branches.on(*span) and not within(span[0], printed) for span in variants)
+    hits = [span for span in variants if branches.on(*span) and not within(span[0], exempt)]
+    scopes = marked(raw, text, hits)
+    return sum(not within(start, scopes) for start, _ in hits)
 
 
 TOKIO_SYNC = re.compile(r"\btokio\s*::\s*sync\b")
@@ -332,7 +426,9 @@ def counts(root: Path) -> dict[str, dict[str, int]]:
         if count:
             found[name][rel.as_posix()] = count
 
+    problems = []
     for rel, text in library_files(root, None):
+        raw = (root / rel).read_text(errors="replace")
         # Every alternative of `SPAWN` names `spawn`.
         spawns = {match.end() for match in SPAWN.finditer(text)} if "spawn" in text else set()
         if "JoinSet" in text:
@@ -341,10 +437,14 @@ def counts(root: Path) -> dict[str, dict[str, int]]:
         add("interval", rel, interval_calls(text))
         add("tokio-sync", rel, tokio_sync(text))
         branches = Branches(text)
-        add("error-branch", rel, error_branches(text, branches))
+        try:
+            add("error-branch", rel, error_branches(text, branches, raw))
+        except MarkerError as err:
+            problems += [f"error: {rel}: {line}" for line in str(err).splitlines()]
         if not PROTOCOL.match(rel.as_posix()):
-            raw = (root / rel).read_text(errors="replace")
             add("version-branch", rel, version_branches(text, raw, branches))
+    if problems:
+        raise SystemExit("\n".join(problems))
     for path in sorted(root.glob("rs/**/*.rs")):
         rel = path.relative_to(root)
         if "target" in rel.parts:
@@ -362,6 +462,14 @@ def main() -> int:
     args = parser.parse_args()
     found = counts(args.root)
     status = 0
+    error_allow = args.root / RATCHETS["error-branch"].allow
+    if error_allow.is_file():
+        for file, entry in read_allow(error_allow).items():
+            if entry.reason and not entry.reason.startswith("debt:"):
+                print(
+                    f"error: {error_allow.name}: {file}: only `debt:` is listed; mark the rest inline", file=sys.stderr
+                )
+                status = 1
     for name, rule in RATCHETS.items():
         current = found[name]
         status |= ratchet(

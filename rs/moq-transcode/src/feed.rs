@@ -515,6 +515,7 @@ impl<S: Source> Listener<S> {
 	/// error, or a decoder that would not open; a clean source end arrives as
 	/// [`Item::Finished`] first).
 	pub(crate) async fn recv(&mut self) -> Option<Item<S::Frame>> {
+		// scan:allow(error-branch, api): a full or closed channel
 		match self.receiver.recv().await {
 			Ok(item) => Some(item),
 			Err(broadcast::error::RecvError::Lagged(_)) => Some(Item::Lost),

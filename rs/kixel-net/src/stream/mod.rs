@@ -100,6 +100,7 @@ impl transport::Error for Error {
 		None
 	}
 
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	fn stream_error(&self) -> Option<u32> {
 		match self {
 			Self::Reset(code) | Self::Stopped(code) => Some(code.0),

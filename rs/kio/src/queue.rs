@@ -17,6 +17,7 @@ pub enum PushError<T> {
 
 impl<T> PushError<T> {
 	/// Recover the item that failed to push.
+	// scan:allow(error-branch, api): hands back the item kio's own `PushError` refused
 	pub fn into_inner(self) -> T {
 		match self {
 			Self::Full(item) | Self::Closed(item) => item,

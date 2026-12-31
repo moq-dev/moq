@@ -434,6 +434,7 @@ impl Way {
 					judge,
 					flow: far,
 				});
+				// scan:allow(error-branch, api): kio's `PushError::Full` hands back the refused item
 				if let Err(kio::PushError::Full(incoming)) = pushed {
 					incoming.refuse(RefuseCode::NO_CAPACITY);
 				}

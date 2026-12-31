@@ -97,6 +97,7 @@ pub enum Error {
 
 impl Error {
 	/// The code a link that fails this way closes with.
+	// scan:allow(error-branch, wire): maps errors to close codes and transport kinds
 	pub fn code(&self) -> CloseCode {
 		match self {
 			Self::Closed { code, .. } => *code,

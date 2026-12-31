@@ -1672,6 +1672,7 @@ fn reserve_track(
 }
 
 /// A failed write's error, keeping a timestamp the track refuses as `Invalid`.
+// scan:allow(error-branch, edge): maps errors to the bindings' errors
 fn write_failed(op: &str, err: moq_mux::Error) -> MoqError {
 	let reason = format!("{op} failed: {err}");
 	match MoqError::writing(err) {
@@ -1681,6 +1682,7 @@ fn write_failed(op: &str, err: moq_mux::Error) -> MoqError {
 }
 
 /// A failed import's error, keeping a rendition name the catalog already holds as `Duplicate`.
+// scan:allow(error-branch, edge): maps errors to the bindings' errors
 fn init_failed(err: moq_mux::Error) -> MoqError {
 	match err {
 		moq_mux::Error::Hang(hang::Error::Duplicate(_)) => MoqError::Duplicate,

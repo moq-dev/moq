@@ -986,6 +986,7 @@ impl Way {
 			}
 			Self::Here(queue, prefix) => {
 				call.judge.unsaid = Verdict::Refused(RefuseCode::REFUSED);
+				// scan:allow(error-branch, api): kio's `PushError::Full` hands back the refused item
 				if let Err(kio::PushError::Full(incoming)) = queue.try_push(Incoming { call, prefix }) {
 					incoming.refuse(RefuseCode::NO_CAPACITY);
 				}

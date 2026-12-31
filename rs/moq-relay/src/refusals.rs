@@ -19,6 +19,7 @@ pub(crate) fn dialed(request: &moq_auth::Request) -> &str {
 
 impl From<&auth::Error> for RefusalKind {
 	// Exhaustive on purpose: a new `auth::Error` variant must pick its reason here.
+	// scan:allow(error-branch, edge): labels errors for stats
 	fn from(err: &auth::Error) -> Self {
 		match err {
 			auth::Error::Refused(refusal) => match refusal.reason {
@@ -66,6 +67,7 @@ impl Refusals {
 	}
 	pub(crate) fn record_auth(&self, err: &auth::Error, request: &moq_auth::Request) {
 		// The decider's root, or a refused grant's own label, names the stats entry.
+		// scan:allow(error-branch, edge): maps errors to refusal reasons and HTTP statuses
 		let (tier, label) = match err {
 			auth::Error::Refused(refusal) => (&refusal.tier, &refusal.root),
 			auth::Error::Unenforced { tier, label, .. } => (tier, label),

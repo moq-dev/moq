@@ -105,12 +105,14 @@ pub fn answer(
 	// Usage echoes a rejected value whole, and a URL that failed to parse never reached
 	// `RedactedUrl`, so its credentials, query tokens, or path stream key would print.
 	// The flag and reason say what was wrong; the user already has what they typed.
+	// scan:allow(error-branch, api): usage's help and argument answers, which arrive as errors
 	if let usage_rs::Error::InvalidValue(invalid) = &mut err {
 		invalid.value = "[redacted]".into();
 	}
 
 	let page = |cmd, want, style| usage_rs::help::page(spec, root, argv, cmd, want, style).unwrap_or_default();
 
+	// scan:allow(error-branch, api): usage's help and argument answers, which arrive as errors
 	match err {
 		usage_rs::Error::Help { cmd, long } => {
 			let want = if long { Page::Long } else { Page::Short };

@@ -351,6 +351,7 @@ impl<S: ObjectStore> Track<S> {
 	/// Delete the track's stored `end`, if any.
 	async fn forget_end(&self) -> WriteResult<()> {
 		let path = crate::path::push(&self.dir, layout::TRACK_END)?;
+		// scan:allow(error-branch, api): an object already gone or already written is success for an idempotent store
 		match self.shared.store.inner().delete(&path).await {
 			Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
 			Err(err) => Err(err.into()),
@@ -974,6 +975,7 @@ impl<S: ObjectStore> Track<S> {
 	/// Delete a pruned object. A store failure is only logged. The caller already forgot the
 	/// object, since one left overdue would keep the timer due, and a restart lists it again.
 	async fn discard(&self, path: &Path) {
+		// scan:allow(error-branch, api): an object already gone or already written is success for an idempotent store
 		match self.shared.store.inner().delete(path).await {
 			Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
 			Err(err) => tracing::warn!(track = %self.name, %path, %err, "archive prune failed"),

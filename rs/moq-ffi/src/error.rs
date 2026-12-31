@@ -124,6 +124,7 @@ impl MoqProtocolError {
 	}
 }
 
+// scan:allow(error-branch, edge): maps errors to the bindings' errors
 fn session_kind(err: &moq_net::SessionError) -> MoqProtocolKind {
 	match err {
 		moq_net::SessionError::Cancel => MoqProtocolKind::Cancel,
@@ -143,6 +144,7 @@ fn session_kind(err: &moq_net::SessionError) -> MoqProtocolKind {
 	}
 }
 
+// scan:allow(error-branch, edge): maps errors to the bindings' errors
 fn stream_kind(err: &moq_net::StreamError) -> MoqProtocolKind {
 	match err {
 		moq_net::StreamError::Internal => MoqProtocolKind::Internal,
@@ -450,6 +452,7 @@ impl MoqError {
 	/// ([`Self::Connect`]), a transport failure before the session existed, and [`Self::Busy`], which asks
 	/// the caller to try again. A session close answers [`MoqRetry::Same`] whatever its code,
 	/// so a caller deciding whether to reconnect checks [`Self::is_auth`] first.
+	// scan:allow(error-branch, edge): maps errors to the bindings' errors
 	pub fn retry(&self) -> MoqRetry {
 		let err = match self {
 			Self::Protocol { details } => match details.scope {
@@ -472,6 +475,7 @@ impl MoqError {
 	/// Whether the credentials were refused: HTTP 401 or 403, an expired or malformed token,
 	/// a session closed as unauthorized, or a track's access revoked. Retrying without new
 	/// credentials won't help.
+	// scan:allow(error-branch, edge): maps errors to the bindings' errors
 	pub fn is_auth(&self) -> bool {
 		match self {
 			Self::Unauthorized | Self::Forbidden | Self::Expired => true,
@@ -488,6 +492,7 @@ impl MoqError {
 	///
 	/// For the calls that create a track, since moq-net raises the same error for a fill stream
 	/// a peer repeats, which stays [`Self::Internal`].
+	// scan:allow(error-branch, edge): maps errors to the bindings' errors
 	pub(crate) fn publishing(err: moq_video::Error) -> Self {
 		match err {
 			moq_video::Error::Net(moq_net::Error::Duplicate) => Self::Duplicate,
@@ -500,6 +505,7 @@ impl MoqError {
 	///
 	/// For writes only, since a consumer raises the same rewind for a peer's frame, which stays
 	/// [`Self::Mux`].
+	// scan:allow(error-branch, edge): maps errors to the bindings' errors
 	pub(crate) fn writing(err: moq_mux::Error) -> Self {
 		match err {
 			moq_mux::Error::TimestampRewind(err) => Self::Invalid {
@@ -510,6 +516,7 @@ impl MoqError {
 	}
 
 	/// [`writing`](Self::writing) for raw audio.
+	// scan:allow(error-branch, edge): maps errors to the bindings' errors
 	pub(crate) fn writing_audio(err: moq_audio::Error) -> Self {
 		match err {
 			moq_audio::Error::Mux(err) => Self::writing(err),
@@ -518,6 +525,7 @@ impl MoqError {
 	}
 
 	/// [`writing`](Self::writing) for raw video.
+	// scan:allow(error-branch, edge): maps errors to the bindings' errors
 	pub(crate) fn writing_video(err: moq_video::Error) -> Self {
 		match err {
 			moq_video::Error::Mux(err) => Self::writing(err),
@@ -527,6 +535,7 @@ impl MoqError {
 
 	/// Whether this is the expected end of a graceful shutdown, [`Self::Cancelled`] or
 	/// [`Self::Closed`], rather than a failure.
+	// scan:allow(error-branch, edge): maps errors to the bindings' errors
 	pub fn is_shutdown(&self) -> bool {
 		matches!(self, Self::Cancelled | Self::Closed)
 	}
