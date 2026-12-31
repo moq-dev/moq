@@ -331,6 +331,26 @@ test("disabling a lent connection suspends the element", async () => {
 	}
 });
 
+// A page can create, attach and point the element at a screen in one click, and each capture is a prompt.
+test("a screen selected as the element is created prompts once", async () => {
+	const original = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
+	const prompt = mock(() => new Promise<MediaStream>(() => {}));
+	Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getDisplayMedia: prompt } });
+	const el = new MoqPublish();
+	try {
+		el.idle = "release";
+		el.connectedCallback();
+		el.muted = true;
+		el.source = "screen";
+		for (let i = 0; i < 5; i++) await settle();
+		expect(prompt).toHaveBeenCalledTimes(1);
+	} finally {
+		el.close();
+		if (original) Object.defineProperty(navigator, "mediaDevices", original);
+		else Reflect.deleteProperty(navigator, "mediaDevices");
+	}
+});
+
 function installMicrophoneCapture() {
 	const original = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
 	const stop = mock(() => {});

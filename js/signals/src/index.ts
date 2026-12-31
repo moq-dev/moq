@@ -95,6 +95,10 @@ export interface Setter<T> {
  */
 export interface GetPromise<T> extends Getter<T | undefined>, PromiseLike<T> {}
 
+// The callbacks of effects, which read the value as they register and so are only owed a later one.
+// Any other listener may not have looked.
+const readers = new WeakSet<object>();
+
 /** A mutable observable value. Writes are coalesced per microtask and only notify subscribers when the value actually changes. */
 export class Signal<T> implements Getter<T>, Setter<T> {
 	#value: T;
@@ -206,9 +210,11 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 		// A write while nobody listened dropped the capture, so any listener since then saw the
 		// current value when it subscribed and there is no change to deliver.
 		let changed = false;
+		let forced = false;
 		if (this.#hasCapturedOldValue) {
 			this.#hasCapturedOldValue = false;
-			changed = this.#forceNotify || !isEqual(this.#oldValue as T, value);
+			forced = this.#forceNotify;
+			changed = forced || !isEqual(this.#oldValue as T, value);
 			this.#oldValue = undefined;
 			this.#forceNotify = false;
 		}
@@ -239,6 +245,9 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 		for (const [fn, token] of waiters) {
 			// Saw the final value, so it keeps waiting.
 			if (!deliver(fn, seenChanged)) continue;
+			// Rerunning an effect for the value it read is for nothing, though a forced write is news.
+			if (!forced && seenChanged?.has(fn) && readers.has(fn) && isEqual(seenChanged.get(fn) as T, value))
+				continue;
 			// Cancelled, or cancelled and registered again, by a callback earlier in this flush.
 			if (this.#changed.get(fn) !== token) continue;
 			this.#changed.delete(fn);
@@ -964,7 +973,9 @@ export class Effect {
 
 		// NOTE: We use changed instead of subscribe just so it's slightly more efficient.
 		// 1 clear() instead of N delete() calls.
-		const dispose = signal.changed(() => this.#schedule());
+		const rerun = () => this.#schedule();
+		readers.add(rerun);
+		const dispose = signal.changed(rerun);
 		this.#unwatch.push(dispose);
 
 		return value;

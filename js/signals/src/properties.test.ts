@@ -123,7 +123,8 @@ type Listener = { kind: Kind; seen: unknown[]; pending: boolean; gone: boolean; 
 // The reference model of the notification contract. A write captures the value it replaces,
 // and the flush at the end of the microtask delivers the final value to every listener when
 // it differs from that capture or the write was forced, and to a listener that registered
-// mid-batch when it differs from the value that listener read. A write while nobody listens
+// mid-batch when it differs from the value that listener read. An effect that registered mid-batch
+// compares only against what it read, since it always reads as it registers. A write while nobody listens
 // drops the capture, so nothing is delivered for it. `update` is an unforced write and `mutate` a
 // forced write of the current value, since no write method may notify differently.
 type Model = {
@@ -232,7 +233,8 @@ function settleModel(m: Model): void {
 			const saw = l.saw;
 			l.saw = undefined;
 			if (l.pending || l.gone) continue;
-			if (!changed && (!saw || shape(saw.value) === shape(m.value))) continue;
+			const differs = saw !== undefined && shape(saw.value) !== shape(m.value);
+			if (l.kind === "effect" && saw ? !force && !differs : !changed && !differs) continue;
 			if (l.kind === "effect") {
 				// An effect reruns on a later microtask, reading the value then.
 				l.pending = true;

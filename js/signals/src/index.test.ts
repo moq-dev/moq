@@ -482,6 +482,41 @@ describe("Effect", () => {
 		effect.close();
 	});
 
+	test("runs once when a signal is set before the first run", async () => {
+		const signal = new Signal(0);
+		const keep = signal.subscribe(() => {});
+		const seen: number[] = [];
+		const effect = new Effect((e) => {
+			seen.push(e.get(signal));
+		});
+		signal.set(1); // its flush lands after the effect has read 1
+		await settle();
+		expect(seen).toEqual([1]);
+
+		signal.set(2);
+		await settle();
+		expect(seen).toEqual([1, 2]);
+		effect.close();
+		keep();
+	});
+
+	test("reruns for an in-place change made in the batch it first read", async () => {
+		const signal = new Signal([0]);
+		const keep = signal.subscribe(() => {});
+		let runs = 0;
+		const effect = new Effect((e) => {
+			e.get(signal);
+			runs++;
+		});
+		signal.set([1]);
+		await Promise.resolve();
+		signal.mutate((v) => v.push(2));
+		await settle();
+		expect(runs).toBe(2);
+		effect.close();
+		keep();
+	});
+
 	test("reruns when a signal flips back after the effect read the middle value", async () => {
 		const t = new Signal(0);
 		const s = new Signal(0);
