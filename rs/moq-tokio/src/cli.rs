@@ -19,7 +19,6 @@ pub use bound::Bound;
 pub use duration::Duration;
 #[cfg(feature = "toml")]
 pub use merge::{FileSource, Merge};
-pub use moq_crypto::cli::Deprecated;
 
 /// Provenance for CLI and environment settings, including file settings with `toml`.
 ///

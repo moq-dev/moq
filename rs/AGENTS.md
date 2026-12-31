@@ -22,6 +22,6 @@ Generic Rust rules live in `quest context rust`.
 # MoQ-Specific Conventions & Testing
 
 - Flushing, cutting, and expiry advance on `max(wall clock, pts)` through a timer (peer timestamps are untrusted and sparse tracks may stall).
-- In `breaking`, delete renamed or removed CLI flags, config keys, and `MOQ_*` env vars outright instead of keeping permanent hidden `moq_tokio::cli::Deprecated` args (`usage_rs`, `deny_unknown_fields`, and `unknown_env(prefix = "MOQ_")` fail closed at startup).
+- In `breaking`, delete renamed or removed CLI flags, config keys, and `MOQ_*` env vars outright instead of keeping hidden args (`usage_rs`, `deny_unknown_fields`, and `unknown_env(prefix = "MOQ_")` fail closed at startup).
 - Default tests never sleep or wait on host wall time: use `#[kio::test]` or `kio::clock::Manual` (selecting no congestion control on real sockets when timing isn't under test), or `moq_tokio::quic::driver::sim` when network timing is under test (`just rs test` sets `KIO_DENY_HOST_TIMERS=1` and `KIO_DENY_HOST_WALL=1`); add no new `kio::clock::host_time()` calls.
 - Local checks build host-only; nightly covers `just rs features` and Windows/macOS.

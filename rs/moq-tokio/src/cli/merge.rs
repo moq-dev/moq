@@ -10,8 +10,6 @@ use usage_rs::config::{
 	SourceKind, Value, resolve,
 };
 
-#[cfg(doc)]
-use super::Deprecated;
 use super::Origins;
 
 /// Merge CLI, environment, and an optional TOML file with recorded provenance.
@@ -26,10 +24,7 @@ use super::Origins;
 /// neither the command line nor the environment set replace those defaults.
 ///
 /// With a file, the merge is a TOML round-trip, so a `#[serde(skip)]` field comes
-/// back as its default; without one, `parsed` is returned unchanged. The released
-/// CLI spellings live on such fields: collect [`Deprecated`] from `parsed` before
-/// calling this, and from the result for the file's own released keys
-/// ([`Deprecated::extend`] drops the repeats when no file was given).
+/// back as its default; without one, `parsed` is returned unchanged.
 pub struct Merge<'a> {
 	/// The settings declared by the root CLI.
 	pub registry: Registry,

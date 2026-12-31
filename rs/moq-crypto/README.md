@@ -44,8 +44,7 @@ to its `Roots`, or `Any`.
 `tls::cli::Connect` and `tls::cli::Listen` are the same policies as flat command line flags and TOML
 keys. `TryFrom` turns each into its typed form, refusing flags that contradict each other.
 
-`moq_tokio::tls` re-exports its config types (not `Watcher` or `FingerprintVerifier`), and
-`moq_tokio::cli::Deprecated` re-exports `cli::Deprecated`.
+`moq_tokio::tls` re-exports its config types (not `Watcher` or `FingerprintVerifier`).
 
 For explicit rotation, create a `tls::ReloadTrigger::default()`, assign
 `Some(trigger.clone())` to the `Listen::reload` or `Connect::reload` field, or pass `&trigger`
