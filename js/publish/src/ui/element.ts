@@ -88,31 +88,53 @@ export default class MoqPublishUi extends HTMLElement {
 		player.append(scrimTop, center(effect, publish), chrome, panel);
 		DOM.render(effect, this.#root, player);
 
-		// Capture can be live without a preview, so size the box by what the slotted content renders,
-		// not by the capture alone. With nothing shown, reserve the last shown aspect ratio (initially
-		// 16:9) instead of snapping. Empty previews hide themselves and contribute no layout size.
-		let lastAspect = 16 / 9;
-		const rendered = new Signal<number | undefined>(undefined);
-		const resize = new ResizeObserver(([entry]) => {
-			const { width, height } = entry.contentRect;
-			rendered.set(width > 0 && height > 0 ? width / height : undefined);
-		});
-		resize.observe(publish);
-		effect.cleanup(() => resize.disconnect());
-
-		effect.run((e) => {
-			const aspect = e.get(rendered);
-			if (aspect) {
-				lastAspect = aspect;
-				player.classList.remove("player--empty");
-				player.style.aspectRatio = "";
-			} else {
-				player.style.aspectRatio = String(lastAspect);
-				player.classList.add("player--empty");
-			}
-		});
-
+		this.#fitPreview(effect, publish, player, chrome);
 		this.#wireChrome(effect, publish, state, player);
+	}
+
+	// Capture can be live without a preview, so size the box by the preview's own rendering, not by the
+	// capture. With nothing shown, reserve the last shown aspect ratio (initially 16:9) instead of snapping.
+	#fitPreview(effect: Effect, publish: MoqPublish, player: HTMLElement, chrome: HTMLElement) {
+		let lastAspect = 16 / 9;
+		const reserve = () => {
+			player.style.aspectRatio = String(lastAspect);
+			player.classList.add("player--empty");
+		};
+
+		// The page may stretch <moq-publish> or its preview to the box (`height: 100%`), so a size taken
+		// while the box is reserved can be the reservation itself. Always measure without it.
+		let preview: HTMLElement | null | undefined;
+		const measure = () => {
+			player.classList.remove("player--empty");
+			player.style.aspectRatio = "";
+			// Layout sizes, since an ancestor's transform changes without another resize.
+			const { offsetWidth: width, offsetHeight: height } = publish;
+			if (preview?.offsetWidth && preview.offsetHeight && width && height) lastAspect = width / height;
+			else reserve();
+		};
+		const resize = new ResizeObserver(measure);
+		// A preview narrower than the player keeps its size as the player's width changes. The chrome spans
+		// that width, and unlike <moq-publish> its height never follows the reservation.
+		resize.observe(chrome);
+
+		// A lost canvas is replaced with a copy, so follow whichever preview <moq-publish> holds now.
+		const attach = () => {
+			const next = publish.querySelector<HTMLElement>("video, canvas");
+			if (next === preview) return;
+			if (preview) resize.unobserve(preview);
+			preview = next;
+			// A hidden preview may never report a size. A visible one does before the next paint.
+			reserve();
+			if (preview) resize.observe(preview);
+		};
+		const children = new MutationObserver(attach);
+		children.observe(publish, { childList: true, subtree: true });
+		effect.cleanup(() => {
+			children.disconnect();
+			resize.disconnect();
+		});
+
+		attach();
 	}
 
 	// Show the chrome on activity, auto-hide while previewing once the pointer

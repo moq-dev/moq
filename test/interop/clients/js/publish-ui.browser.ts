@@ -396,6 +396,171 @@ test.each(["video", "canvas"] as const)(
 	30_000,
 );
 
+// A page may stretch the slotted <moq-publish>, its preview, or both to the player, or take the preview
+// out of flow. None of them may feed the reserved box back into the decision to reserve it.
+test.each([
+	["a natural host", ""],
+	["a stretched host", "moq-publish { height: 100%; }"],
+	["a stretched host and preview", "moq-publish, moq-publish canvas { height: 100%; }"],
+	["an out-of-flow preview", "moq-publish canvas { position: absolute; inset: 0; height: 100%; }"],
+] as const)(
+	"the reserved player box settles under %s",
+	async (_, css) => {
+		const server = await createServer({
+			configFile: false,
+			root: `${import.meta.dir}/publish-ui`,
+			plugins: [worklet()],
+			server: { host: "127.0.0.1", port: 0 },
+		});
+		await server.listen();
+		const browser = await launch();
+		try {
+			const page = await browser.newPage({ viewport: { width: 960, height: 1200 } });
+			await page.goto(server.resolvedUrls?.local[0] ?? "");
+			await page.getByRole("button", { name: "Settings", exact: true }).waitFor();
+			await page.evaluate((css) => {
+				const style = document.createElement("style");
+				style.textContent = `moq-publish canvas { width: 100%; } canvas.off { display: none; } ${css}`;
+				document.head.append(style);
+				// A closed publisher leaves its preview alone, so only this test decides when it is shown.
+				document.querySelector<MoqPublish>("moq-publish")?.close();
+			}, css);
+
+			// Sample the box over consecutive frames, once the first few let a change settle. A preview stretched
+			// to the reservation resizes once more as it is shown, which Chromium may report a single time.
+			const sample = () =>
+				page.evaluate(async () => {
+					const player = document.querySelector("moq-publish-ui")?.shadowRoot?.querySelector(".player");
+					if (!player) throw new Error("missing player");
+					const loops: string[] = [];
+					const onError = (event: ErrorEvent) => loops.push(event.message);
+					const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+					for (let i = 0; i < 5; i++) await frame();
+					window.addEventListener("error", onError);
+					const seen = new Set<string>();
+					for (let i = 0; i < 20; i++) {
+						await frame();
+						const { width, height } = player.getBoundingClientRect();
+						seen.add(`${player.classList.contains("player--empty")} ${(width / height).toFixed(2)}`);
+					}
+					window.removeEventListener("error", onError);
+					return { seen: [...seen], loops };
+				});
+			const settled = (empty: boolean, aspect: number) => ({
+				seen: [`${empty} ${aspect.toFixed(2)}`],
+				loops: [],
+			});
+			// Out of flow, the preview gives the box no height of its own, so the reservation stays.
+			const flows = !css.includes("absolute");
+			const shown = (aspect: number) => (flows ? settled(false, aspect) : settled(true, 16 / 9));
+			const hidden = (aspect: number) => settled(true, flows ? aspect : 16 / 9);
+
+			// No preview at all.
+			expect(await sample()).toEqual(settled(true, 16 / 9));
+			// A hidden preview, then visible, then hidden again at the aspect it had.
+			await page.evaluate(() => {
+				const canvas = document.createElement("canvas");
+				canvas.width = 400;
+				canvas.height = 300;
+				canvas.className = "off";
+				document.querySelector("moq-publish")?.append(canvas);
+			});
+			expect(await sample()).toEqual(settled(true, 16 / 9));
+			const show = (visible: boolean) =>
+				page.evaluate((visible) => {
+					document.querySelector("moq-publish canvas")?.classList.toggle("off", !visible);
+				}, visible);
+			await show(true);
+			expect(await sample()).toEqual(shown(4 / 3));
+			await show(false);
+			expect(await sample()).toEqual(hidden(4 / 3));
+			await show(true);
+			expect(await sample()).toEqual(shown(4 / 3));
+
+			// Losing the GPU swaps in a copy, which must be followed from then on.
+			await page.evaluate(() => {
+				const canvas = document.querySelector("moq-publish canvas");
+				canvas?.replaceWith(canvas.cloneNode());
+			});
+			expect(await sample()).toEqual(shown(4 / 3));
+			await page.evaluate(() => {
+				const canvas = document.querySelector<HTMLCanvasElement>("moq-publish canvas");
+				if (canvas) canvas.height = 200;
+			});
+			expect(await sample()).toEqual(shown(2));
+			// A copy that arrives hidden reports no size, and must not inherit the old one's.
+			await page.evaluate(() => {
+				const canvas = document.querySelector("moq-publish canvas");
+				const copy = canvas?.cloneNode() as HTMLElement;
+				copy.classList.add("off");
+				canvas?.replaceWith(copy);
+			});
+			expect(await sample()).toEqual(hidden(2));
+			await show(true);
+			expect(await sample()).toEqual(shown(2));
+			await page.evaluate(() => document.querySelector("moq-publish canvas")?.remove());
+			expect(await sample()).toEqual(hidden(2));
+		} finally {
+			await browser.close();
+			await server.close();
+		}
+	},
+	30_000,
+);
+
+test("the reserved player box follows the player's width and ignores transforms", async () => {
+	const server = await createServer({
+		configFile: false,
+		root: `${import.meta.dir}/publish-ui`,
+		plugins: [worklet()],
+		server: { host: "127.0.0.1", port: 0 },
+	});
+	await server.listen();
+	const browser = await launch();
+	try {
+		const page = await browser.newPage({ viewport: { width: 960, height: 1200 } });
+		await page.goto(server.resolvedUrls?.local[0] ?? "");
+		await page.getByRole("button", { name: "Settings", exact: true }).waitFor();
+		const player = () =>
+			page.evaluate(async () => {
+				for (let i = 0; i < 5; i++) await new Promise((resolve) => requestAnimationFrame(resolve));
+				const player = document
+					.querySelector("moq-publish-ui")
+					?.shadowRoot?.querySelector<HTMLElement>(".player");
+				return { empty: player?.classList.contains("player--empty"), height: player?.offsetHeight };
+			});
+		// The preview keeps its own size, and first appears while an animation has the controls scaled away.
+		await page.evaluate(() => {
+			const publish = document.querySelector<MoqPublish>("moq-publish");
+			const ui = document.querySelector<HTMLElement>("moq-publish-ui");
+			if (!publish || !ui) throw new Error("missing publish controls");
+			publish.close();
+			ui.style.transform = "scale(0)";
+			const canvas = document.createElement("canvas");
+			canvas.width = 400;
+			canvas.height = 300;
+			publish.append(canvas);
+		});
+		expect(await player()).toEqual({ empty: false, height: 300 });
+		await page.evaluate(() => {
+			const ui = document.querySelector<HTMLElement>("moq-publish-ui");
+			if (ui) ui.style.transform = "";
+		});
+		expect(await player()).toEqual({ empty: false, height: 300 });
+
+		await page.setViewportSize({ width: 700, height: 1200 });
+		expect(await player()).toEqual({ empty: false, height: 300 });
+		await page.evaluate(() => {
+			const canvas = document.querySelector<HTMLElement>("moq-publish canvas");
+			if (canvas) canvas.style.display = "none";
+		});
+		expect(await player()).toEqual({ empty: true, height: 300 });
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30_000);
+
 test.each(["hold", "release"] as const)(
 	"a loading video preserves the last media aspect with idle=%s",
 	async (idle) => {
