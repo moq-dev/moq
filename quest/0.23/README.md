@@ -68,6 +68,11 @@ Opened 2026-12-28 (maintainer, `0.23` audit & roadmap plan):
   Rattle `moq-net` + `moq-lite-08` unified streaming `SUBSCRIBE` redesign for
   `0.23`, keeping `moq-auth-rattle/{rs,js}-cutover.md` in
   [0.24](/quest/0.24/moq-auth-rattle/README.md)).
+- ✅ Promoted (2026-12-31, maintainer)
+  [relay-peer-fingerprint-pinning](/quest/0.22.x/relay-peer-fingerprint-pinning.md)
+  from `0.23.x` ahead of `0.23.0`, as an exception to the move above: it is
+  additive, unblocks `kixel`, and ships with the next cut from `main`, with no
+  `0.22.x` backport required.
 - ✅ Completed the `0.22.x` -> `0.23.0` API audit at `origin/main`
   `8a3c47bd19` and recreated [quest/0.24/audit-api.md](/quest/0.24/audit-api.md).
 

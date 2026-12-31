@@ -16,7 +16,9 @@ hardening promoted to [0.22.0](/quest/0.22.0/README.md) on 2026-12-12).
 Runs after `0` (release blockers) and `0.22.0` (bug fixes, development
 velocity, prioritized core verification, and release ports) while
 `version.json` `phase = "additive"`, shipping on demand in `0.22.x` patch
-releases without breaking downstream consumers.
+releases without breaking downstream consumers. By exception (2026-12-31),
+[relay-peer-fingerprint-pinning](/quest/0.22.x/relay-peer-fingerprint-pinning.md)
+runs during `breaking` and ships with the next cut from `main`.
 
 Place a quest here when it makes no public API break and no frozen wire change
 (as [Releases](/RELEASE.md#releases) defines them; opt-in default-off
