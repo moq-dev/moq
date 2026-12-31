@@ -1,5 +1,10 @@
 use super::*;
 
+use std::future::pending;
+use std::time::Duration;
+
+use tokio::io::AsyncWriteExt;
+
 #[tokio::test]
 async fn http_error_redacts_url() {
 	kio::clock::host_time(); // real sockets
@@ -27,6 +32,95 @@ async fn http_error_redacts_url() {
 		for secret in ["jwt", "secret", "user:pass", "canary"] {
 			assert!(!printed.contains(secret), "error leaked {secret}: {printed}");
 		}
+	}
+}
+
+#[tokio::test]
+async fn exchange_times_out_when_server_is_silent() {
+	kio::clock::host_time(); // real sockets
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url: Url = format!("http://{}/whep", listener.local_addr().unwrap())
+		.parse()
+		.unwrap();
+	let server = tokio::spawn(async move {
+		let (_socket, _) = listener.accept().await.unwrap();
+		pending::<()>().await;
+	});
+	let client = test_client();
+	let offer = crate::peer::absent(str0m::media::Direction::SendOnly);
+	let result = kio::clock::timeout(Duration::from_secs(1), client.exchange(&url, offer, None))
+		.await
+		.expect("silent exchange exceeded the test guard");
+	assert_http_timeout(result.expect_err("silent exchange succeeded"));
+	server.abort();
+}
+
+#[tokio::test]
+async fn answer_times_out_when_server_stalls_on_body() {
+	kio::clock::host_time(); // real sockets
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url: Url = format!("http://{}/whip", listener.local_addr().unwrap())
+		.parse()
+		.unwrap();
+	let server = tokio::spawn(async move {
+		let (mut socket, _) = listener.accept().await.unwrap();
+		socket
+			.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nContent-Type: application/sdp\r\n\r\nx")
+			.await
+			.unwrap();
+		pending::<()>().await;
+	});
+	let client = test_client();
+	let offer = crate::peer::absent(str0m::media::Direction::SendOnly);
+	let response = kio::clock::timeout(Duration::from_secs(1), client.exchange(&url, offer, None))
+		.await
+		.expect("stalled answer headers exceeded the test guard")
+		.expect("answer exchange failed before returning headers");
+	let result = kio::clock::timeout(Duration::from_secs(1), client.answer(response))
+		.await
+		.expect("stalled answer body exceeded the test guard");
+	assert_http_timeout(result.expect_err("stalled answer body succeeded"));
+	server.abort();
+}
+
+#[tokio::test]
+async fn delete_times_out_when_server_is_silent() {
+	kio::clock::host_time(); // real sockets
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url: Url = format!("http://{}/whip/resource", listener.local_addr().unwrap())
+		.parse()
+		.unwrap();
+	let server = tokio::spawn(async move {
+		let (_socket, _) = listener.accept().await.unwrap();
+		pending::<()>().await;
+	});
+	let client = test_client();
+	let result = kio::clock::timeout(Duration::from_secs(1), client.delete(url, None))
+		.await
+		.expect("silent DELETE exceeded the test guard");
+	assert_http_timeout(result.expect_err("silent DELETE succeeded"));
+	server.abort();
+}
+
+fn assert_http_timeout(error: crate::Error) {
+	let Error::Http(source) = error else {
+		panic!("expected an HTTP timeout error");
+	};
+	let error = source
+		.downcast_ref::<reqwest::Error>()
+		.expect("HTTP errors preserve the reqwest source");
+	assert!(error.is_timeout(), "expected timeout error, got {error}");
+}
+
+fn test_client() -> Client {
+	let timeout = Duration::from_millis(100);
+	let policy = DialPolicy::any();
+	let http = builder_with_timeouts(&policy, timeout, timeout).build().unwrap();
+	Client {
+		http,
+		policy,
+		connect_timeout: timeout,
+		request_timeout: timeout,
 	}
 }
 
@@ -146,7 +240,12 @@ async fn dial_policy_checks_redirects_and_answers() {
 		.resolve("endpoint.test", server.local_addr().unwrap())
 		.build()
 		.unwrap();
-	let client = Client { http, policy };
+	let client = Client {
+		http,
+		policy,
+		connect_timeout: CONNECT_TIMEOUT,
+		request_timeout: REQUEST_TIMEOUT,
+	};
 	let serve = axum::serve(server, app);
 	let check = async {
 		for path in ["literal", "name", "scheme", "ice"] {

@@ -77,7 +77,7 @@ moq-webrtc = { path = ".", default-features = false, features = ["_test"] }
 # Signs the tests' STUN requests as str0m does.
 rind = { workspace = true }
 swole = { workspace = true }
-tokio = { workspace = true, features = ["process", "rt-multi-thread", "test-util", "time"] }
+tokio = { workspace = true, features = ["io-util", "process", "rt-multi-thread", "test-util", "time"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-test = { workspace = true }
 url = { workspace = true }

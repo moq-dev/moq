@@ -12,10 +12,14 @@ mod whip;
 
 use kuic_sock::DialPolicy;
 use reqwest::{Method, dns, header, redirect};
+use std::time::Duration;
 use str0m::change::{SdpAnswer, SdpOffer};
 use url::Url;
 
 use crate::Error;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Outbound WHIP/WHEP client configuration.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -115,6 +119,8 @@ impl std::fmt::Debug for Bearer {
 pub struct Client {
 	http: reqwest::Client,
 	policy: DialPolicy,
+	connect_timeout: Duration,
+	request_timeout: Duration,
 }
 
 impl Client {
@@ -124,6 +130,8 @@ impl Client {
 		Ok(Self {
 			http,
 			policy: config.policy,
+			connect_timeout: CONNECT_TIMEOUT,
+			request_timeout: REQUEST_TIMEOUT,
 		})
 	}
 
@@ -135,13 +143,13 @@ impl Client {
 		}
 		let http = if method == Method::DELETE {
 			// Do not follow a redirect that could replay the DELETE against another origin.
-			builder(&self.policy)
+			builder_with_timeouts(&self.policy, self.connect_timeout, self.request_timeout)
 				.redirect(redirect::Policy::none())
 				.build()
 				.map_err(Error::http)?
 		} else if bearer.is_some() {
 			// Stripping the header is not enough: a later hop can restore it.
-			builder(&self.policy)
+			builder_with_timeouts(&self.policy, self.connect_timeout, self.request_timeout)
 				.redirect(redirects(&self.policy, true))
 				.build()
 				.map_err(Error::http)?
@@ -220,10 +228,21 @@ impl Client {
 }
 
 fn builder(policy: &DialPolicy) -> reqwest::ClientBuilder {
+	builder_with_timeouts(policy, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+}
+
+fn builder_with_timeouts(
+	policy: &DialPolicy,
+	connect_timeout: Duration,
+	request_timeout: Duration,
+) -> reqwest::ClientBuilder {
 	// Install rind's provider unless the host already chose one.
 	moq_crypto::provider::install_default();
 	// A redirect's Referer would expose the dialed query token to the next origin.
-	let mut builder = reqwest::Client::builder().referer(false);
+	let mut builder = reqwest::Client::builder()
+		.connect_timeout(connect_timeout)
+		.timeout(request_timeout)
+		.referer(false);
 	if *policy != DialPolicy::any() {
 		// A proxy could resolve the destination itself, bypassing our resolver.
 		builder = builder.no_proxy().dns_resolver(Resolver(policy.clone()));
