@@ -68,6 +68,8 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 
 - [Add datagrams, track lists, on-demand tracks, FetchHandler, deflate, and the cache governor to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-features.md) - what a node does for its own publishers and readers
 - [Add moq-lite-08, kixel-00, and moq-transport sessions to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-protocols.md) - the versions that a node can't speak yet
+- [Fix LiveBack pre-SUBSCRIBE_OK loss, Past::holder soundness, and Lane::time_start in Rattle](/quest/0.23/moq-net-redesign/rattle-past-coalescer-fixes.md) - data-loss and cache-honesty fixes before cutover
+- [Fix Rattle protocol deadlines, bounds, route settle, Origin IDs, and StreamSlab leaks](/quest/0.23/moq-net-redesign/rattle-protocol-bounds-and-liveness.md) - liveness, peer-bound, wakeup, and slab-leak fixes before cutover
 
 ## Closes
 

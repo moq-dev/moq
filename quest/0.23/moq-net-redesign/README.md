@@ -72,10 +72,12 @@ Execution waves:
   13. Done: `rattle/fetch_coalesce`, `rattle/track_bridge`, and `rattle/track_reader` stream in-progress and out-of-order pull groups with backpressure, mid-group `Position(key, k)` failover, open live groups on bounded reads, `Max Delay` live-threshold/snapshot exemptions, ordered IETF `Past::serve_ordered`, and unified `Permanent`/`Retryable` drops, tested through `cache_cases` and `bridge_cases`
   14. Done: `rattle/moq_lite08_wire`, `rattle/moq_lite08`, and `rattle/kixel_moq` delete `0x3`/`0x23 FETCH`, `SUBSCRIBE_SKIP`, and `FETCH_PATH` and unify all live, cached, historical, timing, and `Mode::Info` reads onto streaming `0x2 SUBSCRIBE` with uni `0x0 GROUP` streams, priority-aware uni stream credit, pull backpressure, `Max Delay` live-threshold/snapshot exemptions, subscriber-side bounded span accounting, and `SUBSCRIBE_DROP(Permanent|Retryable)` retraction, tested through `lite08_cases`
   14b. Done: `rattle/moq_wire_lite{,06,07}` implement `moq-lite-07` `0x8` Tracks Stream, `moq-lite-05`/`-06` datagram groups, adapter-enforced `Pass`/`TrackReply` subscribe permits, bounded `Feed::told` below `live_key`, and `moq-lite-03`/`-04` pre-start Drop replay, tested through `lite07_cases` against shipping `rs/moq-net`
-- **Wave 3c (One node host, before cutover; 14d and 14e in parallel):**
+- **Wave 3c (One node host & pre-cutover bug fixes, parallel; all gate 15):**
   14c. Done: [`rattle/`](/rattle/README.md) has `moq_host`, what a node keeps between its sessions, tracks, and routes, for `moq-lite-01` to `-07` ([#15076](https://github.com/moq-dev/moq/pull/15076))
   14d. [Add datagrams, track lists, on-demand tracks, FetchHandler, deflate, and the cache governor to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-features.md) (`[L]`, gates 15)
   14e. [Add moq-lite-08, kixel-00, and moq-transport sessions to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-protocols.md) (`[L]`, gates 15)
+  14f. [Fix LiveBack pre-SUBSCRIBE_OK loss, Past::holder soundness, and Lane::time_start in Rattle](/quest/0.23/moq-net-redesign/rattle-past-coalescer-fixes.md) (`[S]`, gates 15)
+  14g. [Fix Rattle protocol deadlines, bounds, route settle, Origin IDs, and StreamSlab leaks](/quest/0.23/moq-net-redesign/rattle-protocol-bounds-and-liveness.md) (`[M]`, gates 15)
 - **Wave 4 (Host cutovers & legacy deletion):**
   15. [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) (`[L]`)
   15b. [Bump snek toolchain pin to snek-v0.3.0 and refresh mir/ records](/quest/0.23/bump-snek-v0-3-0.md) (`[S]`, delivers `mir2llvm` `wasm32` ahead of 16; gates 16 unless the maintainer explicitly selects the thin edge TS contingency)

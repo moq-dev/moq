@@ -4,7 +4,7 @@
 
 Pure `klaw` state-machine checks (running directly on the Rust implementation in `cargo nextest`, including fairness-based liveness) prove the unified connection liveness/keep-alive/close-drain machine, driver wakeup/flush ordering (`Phase`, `RecvWake`, and flush-confirmed `transmitted()`), and ordered `RESET_STREAM_AT` + `STOP_SENDING` races, and a deterministic Rust-to-JS conformance vector suite replays identical wire and state-machine edge cases against both `kuic::connection::mux::Connection` and `js/qmux` in CI.
 
-Boundaries and non-goals: no WASM compilation of `js/qmux`; no new standalone TLA+ models; conformance stays deterministic and fast enough for the PR merge gate without sleeping or live sockets.
+Boundaries and non-goals: no new standalone TLA+ models; conformance stays deterministic and fast enough for the PR merge gate without sleeping or live sockets. *(The original 2026-11-26 "no WASM compilation of `js/qmux`" boundary was superseded on 2026-12-31 by [rattle-qmux](/quest/0.24/rattle-qmux/README.md); these driver `klaw` checks and Rust/JS wire conformance vectors apply equally whether `js/qmux` runs the hand-written TS mirror or `rattle/qmux` `wasm32`.)*
 
 ## Plan
 
