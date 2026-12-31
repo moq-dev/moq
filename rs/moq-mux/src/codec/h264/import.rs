@@ -151,9 +151,16 @@ impl Import {
 	///
 	/// A record no keyframe followed publishes as it stands. A finish that fails drops the track
 	/// instead, so it can't be retried.
-	pub fn finish(mut self) -> crate::Result<Option<crate::Hold>> {
+	pub fn finish(self) -> crate::Result<Option<crate::Hold>> {
+		self.finish_at(None)
+	}
+
+	/// [`finish`](Self::finish), declaring where the media ends when the source knows.
+	///
+	/// See [`container::Producer::finish_at`](crate::container::Producer::finish_at) for which `end` is refused.
+	pub fn finish_at(mut self, end: Option<moq_net::Timestamp>) -> crate::Result<Option<crate::Hold>> {
 		self.publish_pending()?;
-		self.track.finish().map(|finished| finished.hold)
+		self.track.finish_at(end).map(|finished| finished.hold)
 	}
 
 	/// [`finish`](Self::finish) the track in place, for an owner that keeps this importer.

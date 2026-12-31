@@ -170,7 +170,7 @@ async fn server_client_run_end(version: &str) {
 	assert_eq!(frame.payload, payload);
 	assert_eq!(micros(frame.timestamp), 1_000_000);
 
-	media.finish().unwrap();
+	media.finish(None).unwrap();
 	assert!(
 		kio::clock::timeout(TIMEOUT, next_encoded_frame(&media_consumer))
 			.await
@@ -230,7 +230,7 @@ async fn server_client_run_end(version: &str) {
 		.expect("the next run, not an end");
 	let next_track = subscribe_audio(&next).await;
 	roundtrip(&replacement_media, &next_track, b"next run", 2_000_000).await;
-	replacement_media.finish().unwrap();
+	replacement_media.finish(None).unwrap();
 	replacement.close().unwrap();
 	following.cancel();
 
@@ -422,7 +422,7 @@ async fn server_client_roundtrip_auto_origin() {
 	);
 	server_local.close().unwrap();
 
-	media.finish().unwrap();
+	media.finish(None).unwrap();
 	broadcast.close().unwrap();
 	cs.shutdown();
 	cs.closed().await.unwrap();

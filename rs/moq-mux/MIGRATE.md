@@ -23,6 +23,10 @@ Read the track name and demand before finishing when the caller needs those valu
 `Hold` releases only the tracks it owns, and dropping the catalog producer releases the catalog
 history.
 
+### `import::Track::finish` takes an end ([#15079](https://github.com/moq-dev/moq/pull/15079))
+
+`import::Track::finish(end)` takes an `impl Into<Option<Timestamp>>`: the exclusive end of the media, or `None` as before. `container::Producer` and the codec importers keep `finish()` and gain `finish_at(end)`. An end the media already reaches past is `InvalidEnd`.
+
 ### Container formats are Cargo features ([#15012](https://github.com/moq-dev/moq/pull/15012))
 
 `container::flv`, `mkv`, `ts`, and `fmp4`, `isobmff`, and `mp4` are behind the `flv`, `mkv`, `ts`, and `mp4` features, and TTML text renditions behind `xml`, which `mp4` enables. All are on by default, so only a dependency with `default-features = false` changes: name the formats you use.

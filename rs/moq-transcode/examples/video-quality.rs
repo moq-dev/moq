@@ -788,7 +788,7 @@ async fn run_transcode(args: Transcode) -> anyhow::Result<()> {
 	while source.feed().await? {}
 	// The finished track and the broadcast are held until every reader ends: dropping
 	// either would cut the rungs off rather than let them finish what they were sent.
-	let finished = source.producer.finish().await?;
+	let finished = source.producer.finish(None).await?;
 	catalog.finish()?;
 
 	let original = original.await??;

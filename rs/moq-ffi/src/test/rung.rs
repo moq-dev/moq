@@ -254,7 +254,7 @@ async fn shaped_uplink_disables_and_resumes() {
 		"the top rendition never advertised and delivered its resume"
 	);
 	for track in tracks {
-		track.finish().unwrap();
+		track.finish(None).unwrap();
 	}
 	broadcast.close().unwrap();
 	publisher.cancel(0);

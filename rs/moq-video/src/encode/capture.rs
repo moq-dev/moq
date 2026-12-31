@@ -439,7 +439,7 @@ impl<E: CatalogExt> Owned<E> {
 				let mut ended = Vec::with_capacity(producers.len());
 				for mut producer in producers {
 					ended.push(match producer.release() {
-						Ok(()) => producer.finish().await.map(drop),
+						Ok(()) => producer.finish(None).await.map(drop),
 						Err(err) => Err(err),
 					});
 				}

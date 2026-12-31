@@ -1010,7 +1010,7 @@ impl Pad {
 		let mut media = None;
 		let (result, track) = match track {
 			Sink::Media(sink) => {
-				let result = sink.track.finish().map(|finished| media = finished);
+				let result = sink.track.finish(None).map(|finished| media = finished);
 				(result.map_err(anyhow::Error::from), None)
 			}
 			Sink::Text(sink) => {

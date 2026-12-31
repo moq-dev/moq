@@ -108,7 +108,7 @@ async fn follow_follows_a_minted_replacement() {
 	let fresh_track = subscribe_audio(&fresh).await;
 	roundtrip(&media, &fresh_track, b"after", 2_000_000).await;
 
-	media.finish().unwrap();
+	media.finish(None).unwrap();
 	broadcast.close().unwrap();
 	second.shutdown();
 	second.closed().await.unwrap();

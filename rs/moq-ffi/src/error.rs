@@ -511,6 +511,9 @@ impl MoqError {
 			moq_mux::Error::TimestampRewind(err) => Self::Invalid {
 				reason: format!("{err}: stamp it later, or start a new broadcast if the source restarted"),
 			},
+			moq_mux::Error::InvalidEnd(err) => Self::Invalid {
+				reason: err.to_string(),
+			},
 			err => err.into(),
 		}
 	}

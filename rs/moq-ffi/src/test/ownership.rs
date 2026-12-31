@@ -57,7 +57,7 @@ async fn publish(kind: &str, route: &MoqRoute) -> Option<(Handle, Handle)> {
 			let video = crate::video::MoqVideoProducer::open(&catalog(), on_demand::camera(None))
 				.await
 				.unwrap();
-			video.finish().await.unwrap();
+			video.finish(None).await.unwrap();
 			Box::new(video)
 		}
 		"media" => Box::new(
@@ -71,7 +71,7 @@ async fn publish(kind: &str, route: &MoqRoute) -> Option<(Handle, Handle)> {
 		"media finished" => {
 			let init = audio_init(MoqAudioFormat::opus(), opus_head());
 			let media = MoqMediaTrackProducer::audio(&broadcast, named("media"), init).unwrap();
-			media.finish().unwrap();
+			media.finish(None).unwrap();
 			Box::new(media)
 		}
 		"media stream" => Box::new(

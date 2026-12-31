@@ -200,6 +200,21 @@ impl Reach {
 		}
 	}
 
+	/// Validate and record an explicit exclusive end.
+	///
+	/// An endpoint must be strictly past a frame that only presents at the furthest point.
+	/// Equality is valid when a duration or an earlier cut already established that point as an
+	/// exclusive end. An empty reach has no bound to validate.
+	pub fn finish(&mut self, end: Timestamp) -> crate::Result<()> {
+		if let Some(reach) = self.reach
+			&& (before(end, reach) || (!before(reach, end) && !self.ends))
+		{
+			return Err(crate::container::InvalidEnd.into());
+		}
+		self.end(end);
+		Ok(())
+	}
+
 	/// Note what else its source presented, which lasts until the later of the two.
 	pub fn merge(&mut self, other: &Self) {
 		if let Some(start) = other.start
@@ -248,10 +263,24 @@ fn before(left: Timestamp, right: Timestamp) -> bool {
 		< u128::from(right.value()) * u128::from(left_scale.as_u64())
 }
 
-/// `at + duration`, in the finer of their scales.
+/// `at + duration`, exactly, so an explicit end is held to the whole duration: in their least common
+/// scale, or in lowest terms when too large for that. One too large for either rounds up in the finer
+/// of their scales.
 fn add(at: Timestamp, duration: Timestamp) -> Option<Timestamp> {
-	let scale = at.scale()?.max(duration.scale()?);
-	at.convert(scale).ok()?.checked_add(duration.convert(scale).ok()?).ok()
+	let (left, right) = (u128::from(at.scale()?.as_u64()), u128::from(duration.scale()?.as_u64()));
+	let gcd = crate::container::gcd;
+	let common = left / gcd(left, right) * right;
+	// Each factor is at most the other scale, so neither product passes 2^123.
+	let sum = u128::from(at.value()) * (common / left) + u128::from(duration.value()) * (common / right);
+	let new =
+		|value: u128, scale: u128| Timestamp::from_scale(u64::try_from(value).ok()?, u64::try_from(scale).ok()?).ok();
+	let finer = left.max(right);
+	new(sum, common)
+		.or_else(|| {
+			let shared = gcd(sum, common);
+			new(sum / shared, common / shared)
+		})
+		.or_else(|| new(sum.div_ceil(common / finer), finer))
 }
 
 #[cfg(test)]

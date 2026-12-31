@@ -265,9 +265,15 @@ class Producer:
         value = self._inner.reservation()
         return None if value is None else Reservation(value)
 
-    async def finish(self) -> None:
-        """Flush any frames the codec is holding and finalize the track."""
-        await self._inner.finish()
+    async def finish(self, end: Timestamp | None = None) -> None:
+        """Flush any frames the codec is holding and finalize the track.
+
+        ``end`` is where the video stops, exclusive, later than every frame written. The track
+        then stays until catalog eviction (max age or 64 finished tracks). Without it the end is
+        unknown, as none is guessed from the framerate, and the broadcast keeps the track until
+        close. An ``end`` a frame reaches raises ``Error.Invalid`` and drops the track unfinished.
+        """
+        await self._inner.finish(None if end is None else end._ffi())
 
     def close(self) -> None:
         """Release the track without finishing it, without waiting for garbage collection.

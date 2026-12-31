@@ -99,8 +99,8 @@ ok(route->announce());
 // Wait for a viewer to request the first video group.
 ok(ok(video->demand())->refresh().get());
 ok(video->write({{0, 30'000}, rgba}).get());   // one call at a time: a second one in flight is kBusy
-ok(audio->finish());
-ok(video->finish().get());
+ok(audio->finish(std::nullopt));
+ok(video->finish(std::nullopt).get());
 viewer_done.wait();  // Your app signals when the viewer finishes reading.
 ok(broadcast->close());
 ```

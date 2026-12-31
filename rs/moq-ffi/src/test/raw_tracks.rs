@@ -801,7 +801,7 @@ fn without_runtime() {
 
 		announced.cancel();
 		client.cancel();
-		media.finish().unwrap();
+		media.finish(None).unwrap();
 		broadcast.close().unwrap();
 		drop(client);
 		drop(consumer);

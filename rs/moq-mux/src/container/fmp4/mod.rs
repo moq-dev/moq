@@ -1191,7 +1191,7 @@ fn select_video_timescale(framerate: f64) -> Option<u64> {
 	}
 
 	const NANOS_PER_SECOND: u128 = 1_000_000_000;
-	let exact = NANOS_PER_SECOND / gcd(frame.as_nanos(), NANOS_PER_SECOND);
+	let exact = NANOS_PER_SECOND / super::gcd(frame.as_nanos(), NANOS_PER_SECOND);
 	let exact = u64::try_from(exact).ok()?;
 	if duration_fits_trun(frame, exact) {
 		return Some(exact);
@@ -1252,14 +1252,6 @@ fn rounded_duration_ticks(duration: Duration, timescale: u64) -> Option<u64> {
 		return None;
 	}
 	u64::try_from(rounded).ok()
-}
-
-/// Greatest common divisor for reducing exact timestamp ratios.
-fn gcd(mut a: u128, mut b: u128) -> u128 {
-	while b != 0 {
-		(a, b) = (b, a % b);
-	}
-	a
 }
 
 #[cfg(test)]

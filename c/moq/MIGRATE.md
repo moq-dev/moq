@@ -15,6 +15,10 @@ Use a new name for new content even after eviction.
 Finished raw tracks, JSON windows and media without a known end still stay until broadcast close.
 JSON snapshots and streams finished without an end still leave at finish.
 
+### Finishing and cutting media takes an end ([#15079](https://github.com/moq-dev/moq/pull/15079))
+
+`moq_media_track_producer_cut`, `moq_media_track_producer_finish` and `moq_video_producer_finish` take a `const moq_timestamp *end` after the producer: the exclusive end of the media, or `NULL` as before. A finish's end has to be later than every frame's timestamp, or at least that frame's end when it has a duration, as Opus does. A cut's end only has to reach every frame's timestamp in the group: one right at the greatest closes the group without saying where the track ends. When a finish omits it, the end is known only from the last frame's duration, as with Opus, or a last `moq_media_track_producer_cut` with an end past that frame. Otherwise the track stays until broadcast close, as video does: no end is guessed from its framerate. Byte-stream producers take none, as their input carries no timestamps.
+
 ### Track consumers split by read order
 
 Regenerate the headers and libraries. `moq_track_consumer` now exposes arrival-order `recv_group` only. Use `moq_broadcast_consumer_subscribe_track_ordered` or `moq_track_producer_consume_ordered` to obtain `moq_ordered_track_consumer` for `next_group` and `read_frame`.

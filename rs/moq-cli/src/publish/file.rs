@@ -333,7 +333,7 @@ impl Files {
 			let mut finished = Finished::default();
 			if let Some(ladder) = ladder {
 				for producer in ladder.producers {
-					if let Some(hold) = producer.finish().await? {
+					if let Some(hold) = producer.finish(None).await? {
 						finished.video.push(hold);
 					}
 				}

@@ -244,7 +244,7 @@ async fn closing_a_broadcast_ends_its_open_tracks() {
 	assert!(matches!(raw.write_frame(frame.clone()), Err(MoqError::Closed)));
 	assert!(matches!(raw.finish(), Err(MoqError::Closed)));
 	assert!(matches!(media.write_frame(frame), Err(MoqError::Closed)));
-	assert!(matches!(media.finish(), Err(MoqError::Closed)));
+	assert!(matches!(media.finish(None), Err(MoqError::Closed)));
 }
 
 /// Broadcast close ends pending and future fill calls cleanly. Explicit cancellation stays terminal.
@@ -348,7 +348,7 @@ async fn finishing_before_close_ends_tracks_cleanly() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let (raw, media, readers) = children(&broadcast).await;
 	raw.finish().unwrap();
-	media.finish().unwrap();
+	media.finish(None).unwrap();
 	drop(raw);
 	broadcast.close().unwrap();
 	for reader in readers {

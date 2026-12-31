@@ -35,7 +35,7 @@ async fn kept(flags: &[&str]) -> Vec<(String, usize)> {
 	assert!(names.iter().all(|name| renditions[name].enabled));
 	let mut finished = Vec::new();
 	for producer in ladder.producers {
-		finished.push(producer.finish().await.unwrap());
+		finished.push(producer.finish(None).await.unwrap());
 	}
 
 	drop(viewer);

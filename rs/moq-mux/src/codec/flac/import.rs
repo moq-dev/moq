@@ -52,15 +52,15 @@ impl Import {
 		self.track.name()
 	}
 
-	/// Finish the track, flushing the current group.
+	/// Finish the track, flushing the current group, at the media's `end` when the source knows it.
 	///
 	/// Returns a [`Hold`](crate::Hold) for a track the catalog does not retain, such as one with no
 	/// known end: dropping it releases the track. `None` means the catalog's history keeps the track
 	/// until its cutoff, or no rendition was published.
 	///
-	/// A finish that fails drops the track instead, so it can't be retried.
-	pub fn finish(self) -> crate::Result<Option<crate::Hold>> {
-		self.track.finish().map(|finished| finished.hold)
+	/// A finish that fails drops the track instead, so it can't be retried. See [`container::Producer::finish_at`](crate::container::Producer::finish_at) for which `end` is refused.
+	pub fn finish_at(self, end: Option<moq_net::Timestamp>) -> crate::Result<Option<crate::Hold>> {
+		self.track.finish_at(end).map(|finished| finished.hold)
 	}
 
 	/// Close the current group at `end`, or without declaring an end when none is known, so the

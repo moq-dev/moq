@@ -1115,12 +1115,23 @@ impl MoqVideoProducer {
 	///
 	/// With a known end the catalog serves the track until history eviction (max age or 64 tracks).
 	/// Otherwise the broadcast keeps it until close.
-	pub async fn finish(&self) -> Result<(), MoqError> {
-		self.lease()?
+	///
+	/// `end` is where the video stops, exclusive: later than the timestamp of every frame written,
+	/// or the finish fails with `Invalid` and drops the track unfinished. An encoder states no
+	/// frame durations, so without it the end is unknown; none is guessed from the framerate. An
+	/// `end` without a scale fails too, but leaves the track open. A track that published nothing,
+	/// such as one nobody watched, leaves the catalog at once and frees its name when given an
+	/// `end`.
+	#[uniffi::method(default(end = None))]
+	pub async fn finish(&self, end: Option<MoqTimestamp>) -> Result<(), MoqError> {
+		let lease = self.lease()?;
+		// Refused with the producer still leased, which hands it back.
+		let end = end.map(MoqTimestamp::end).transpose()?;
+		lease
 			.call(|mut lease| async move {
 				// A failed drain already ended the track, so readers see the failure rather than a
 				// truncated stream that looks complete.
-				let finished = lease.take().finish().await.map_err(MoqError::writing_video)?;
+				let finished = lease.take().finish(end).await.map_err(MoqError::writing_video)?;
 				// `Closed` once a close stopped this call, which then releases the track.
 				let owner = lease.phase.hold.owner()?;
 				if let Some(hold) = finished {
@@ -2121,7 +2132,7 @@ mod rung_tests {
 		assert!(reservation.rate().is_none());
 		assert!(ladder.low.reservation().is_none());
 		assert!(matches!(ladder.low.write(picture()).await, Err(MoqError::Closed)));
-		assert!(matches!(ladder.low.finish().await, Err(MoqError::Closed)));
+		assert!(matches!(ladder.low.finish(None).await, Err(MoqError::Closed)));
 	}
 
 	/// An encoder closed mid-call stays closed, and the call releases the codec it holds rather

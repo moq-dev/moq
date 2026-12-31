@@ -90,3 +90,94 @@ fn declared_bounds_stand() {
 	let ended = Window::default().with_end(500).close(Span::default()).unwrap();
 	assert_eq!((ended.start, ended.end), (None, Some(500)));
 }
+
+#[test]
+fn explicit_finish_requires_an_exclusive_reach() {
+	let mut reach = Reach::default();
+	reach.frame(ms(10), None);
+	assert!(reach.finish(ms(9)).is_err());
+	assert!(reach.finish(ms(10)).is_err());
+	assert!(reach.finish(ms(11)).is_ok());
+	assert_eq!(reach.span().end, Some(ms(11)));
+}
+
+#[test]
+fn explicit_finish_accepts_a_previously_closed_reach() {
+	let mut reach = Reach::default();
+	reach.frame(ms(10), None);
+	reach.end(ms(20));
+	assert!(reach.finish(ms(20)).is_ok());
+	assert_eq!(reach.span().end, Some(ms(20)));
+}
+
+#[test]
+fn explicit_finish_preserves_a_non_microsecond_endpoint() {
+	let end = at(6_006, 90_000);
+	let mut reach = Reach::default();
+	reach.frame(at(3_003, 90_000), None);
+	reach.end(end);
+	assert!(reach.finish(end).is_ok());
+	assert_eq!(reach.span().end, Some(end));
+}
+
+/// An end is accepted exactly when it is at or past the frame's whole duration, compared as
+/// fractions: rounding either term would let the window close before the frame does.
+#[test]
+fn explicit_finish_covers_a_duration_at_another_scale() {
+	use proptest::prelude::*;
+
+	let scale = || {
+		prop::sample::select(vec![
+			1u64,
+			2,
+			3,
+			1_000,
+			44_100,
+			48_000,
+			90_000,
+			1_000_000,
+			1_000_000_000,
+		])
+	};
+	proptest!(|(
+		(start, start_scale) in (0..1_000_000u64, scale()),
+		(duration, duration_scale) in (1..100_000u64, scale()),
+		end_scale in scale(),
+		offset in -2..3i64,
+	)| {
+		let [starts, lasts, ends] = [start_scale, duration_scale, end_scale].map(u128::from);
+		// The frame ends at `sum / whole` seconds.
+		let sum = u128::from(start) * lasts + u128::from(duration) * starts;
+		let whole = starts * lasts;
+		let end = u64::try_from(sum * ends / whole).unwrap().saturating_add_signed(offset);
+
+		let mut reach = Reach::default();
+		reach.frame(at(start, start_scale), Some(at(duration, duration_scale)));
+		let covers = u128::from(end) * whole >= sum * ends;
+		prop_assert_eq!(reach.finish(at(end, end_scale)).is_ok(), covers);
+	});
+}
+
+/// A sum too large for the common scale is still exact when it has lower terms.
+#[test]
+fn a_duration_too_large_for_the_common_scale_is_reduced() {
+	// 2^60 ns is about 36 years, and the common scale of the two is 9 GHz.
+	let start = 1 << 60;
+	let mut reach = Reach::default();
+	reach.frame(at(start, 1_000_000_000), Some(at(1, 90_000)));
+	// 1 / 90,000 s is 11,111.1 ns.
+	assert!(reach.clone().finish(at(start + 11_111, 1_000_000_000)).is_err());
+	assert!(reach.finish(at(324_259_173_170_678_837, 281_250_000)).is_ok());
+}
+
+/// One without lower terms is never short of the frame's end.
+#[test]
+fn an_inexpressible_end_rounds_up() {
+	// Shares no factor with 9 GHz once the duration is added.
+	let start = (1 << 60) + 1;
+	let mut reach = Reach::default();
+	reach.frame(at(start, 1_000_000_000), Some(at(1, 90_000)));
+	assert_eq!(reach.span().end, Some(at(start + 11_112, 1_000_000_000)));
+	assert!(reach.finish(at(start + 11_111, 1_000_000_000)).is_err());
+	assert!(reach.finish(at(start + 11_112, 1_000_000_000)).is_ok());
+}

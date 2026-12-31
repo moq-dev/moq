@@ -276,6 +276,16 @@ impl MoqTimestamp {
 			scale: None,
 		}
 	}
+
+	/// This as the exclusive end of a media track, which always has a time.
+	pub(crate) fn end(self) -> Result<moq_net::Timestamp, MoqError> {
+		if self.scale.is_none() {
+			return Err(MoqError::Invalid {
+				reason: "a media track's end needs a scaled timestamp".into(),
+			});
+		}
+		Ok(self.try_into()?)
+	}
 }
 
 impl From<moq_net::Timestamp> for MoqTimestamp {
@@ -1492,13 +1502,16 @@ impl MoqMediaTrackProducer {
 	///
 	/// Audio closes a group (one QUIC stream) on its own once it holds about 100 ms, and video at
 	/// its keyframes, so this only closes one early, such as at a segment boundary.
-	pub fn cut(&self) -> Result<(), MoqError> {
+	///
+	/// `end` is where the group's media stops, exclusive, when known. One before a frame already
+	/// written, or without a scale, is `Invalid` and leaves the group open.
+	#[uniffi::method(default(end = None))]
+	pub fn cut(&self, end: Option<MoqTimestamp>) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut guard = self.inner.lock().checked()?;
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
-		media.import.cut(None).map_err(|err| MoqError::Codec {
-			reason: format!("cut failed: {err}"),
-		})?;
+		let end = end.map(MoqTimestamp::end).transpose()?;
+		media.import.cut(end).map_err(|err| write_failed("cut", err))?;
 		Ok(())
 	}
 
@@ -1506,13 +1519,24 @@ impl MoqMediaTrackProducer {
 	///
 	/// With a known end the catalog serves the track until history eviction (max age or 64 tracks).
 	/// Otherwise the broadcast keeps it until close. A failed finish drops the track unfinished.
-	pub fn finish(&self) -> Result<(), MoqError> {
+	///
+	/// `end` is where the media stops, exclusive. Without it the end is known only from the last
+	/// frame's duration, as with Opus, or a last [`cut`](Self::cut) with an end past that frame;
+	/// none is guessed from a framerate. An `end` the media already reaches past, or one at the
+	/// latest frame of unknown duration, fails with `Invalid`. One without a scale does too, but leaves
+	/// the track open.
+	#[uniffi::method(default(end = None))]
+	pub fn finish(&self, end: Option<MoqTimestamp>) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let owner = self.hold.owner()?;
 		let mut guard = self.inner.lock().checked()?;
+		if guard.is_none() {
+			return Err(MoqError::Closed);
+		}
+		let end = end.map(MoqTimestamp::end).transpose()?;
 		let media = guard.take().ok_or(MoqError::Closed)?;
 		// A failed finish already dropped the track unfinished.
-		let finished = media.import.finish().map_err(|err| write_failed("finish", err))?;
+		let finished = media.import.finish(end).map_err(|err| write_failed("finish", err))?;
 		if let Some(hold) = finished {
 			owner.keep(hold);
 		}
@@ -1642,8 +1666,8 @@ impl MoqMediaTrackStreamProducer {
 
 	/// Finalize the track, publishing the last access unit still waiting for a following start code.
 	///
-	/// With a known end the catalog serves the track until history eviction (max age or 64 tracks).
-	/// Otherwise the broadcast keeps it until close. A failed finish drops the track unfinished.
+	/// Raw untimed streams have no caller timestamp to establish an exclusive end, so they remain
+	/// parked until the broadcast closes.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let owner = self.hold.owner()?;

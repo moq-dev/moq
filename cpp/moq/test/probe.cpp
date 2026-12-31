@@ -144,7 +144,7 @@ void video_settings()
 	ok(producer->write({{0, 30}, std::vector<uint8_t>(64 * 48 * 4)}).get(), "unwatched write");
 	CHECK(!ok(producer->name(), "idle backend"));
 	CHECK(!ok(producer->applied(), "idle settings"));
-	ok(producer->finish().get(), "finish video");
+	ok(producer->finish(std::nullopt).get(), "finish video");
 	ok(broadcast->close(), "close video broadcast");
 }
 
@@ -285,13 +285,79 @@ void finished_media()
 	};
 	auto first = ok(audio("first"), "first audio");
 	ok(first->write_frame({{8, 0, 0}, {0, 1000}}), "first packet");
-	ok(first->finish(), "finish first audio");
+	ok(first->finish(std::nullopt), "finish first audio");
 	CHECK(!audio("first"));
 	auto later = ok(audio("later"), "later audio");
 	ok(later->write_frame({{8, 0, 0}, {31000, 1000}}), "later packet");
-	ok(later->finish(), "finish later audio");
+	ok(later->finish(std::nullopt), "finish later audio");
 	ok(audio("first"), "name released at eviction");
 	ok(broadcast->close(), "close history broadcast");
+}
+
+// Video states no frame durations, so its track has an end only when the caller names one.
+void finished_video()
+{
+	auto broadcast = ok(moq::BroadcastProducer::init(), "video history broadcast");
+	auto ms = [](uint64_t value) {
+		return moq::Timestamp{value, 1000};
+	};
+	// The rendition as a new viewer finds it, or nothing once it left the catalog.
+	auto listed = [&](const char *name) -> std::optional<moq::Video> {
+		auto consumer = ok(broadcast->consume(), "consume for the catalog");
+		auto reader = ok(moq::MediaCatalogConsumer::subscribe(consumer, {}).get(), "subscribe catalog");
+		auto catalog = ok(reader->next().get(), "read catalog");
+		CHECK(catalog.has_value());
+		auto found = catalog->video.find(name);
+		return found == catalog->video.end() ? std::nullopt : std::optional<moq::Video>(found->second);
+	};
+	const std::vector<uint8_t> keyframe{0,    0,    0,    1,    0x67, 0x64, 0,    0x1f, 0xac, 0x24, 0x84, 1,
+					    0x40, 0x16, 0xec, 4,    0x40, 0,    0,    3,    0,    0x40, 0,    0,
+					    0x0c, 0x23, 0xc6, 0x0c, 0x92, 0,    0,    0,    1,    0x68, 0xee, 0x32,
+					    0xc8, 0xb0, 0,    0,    0,    1,    0x65, 0x88, 0x84, 0x21};
+	auto encoded = [&](const char *name, moq::Timestamp at) {
+		moq::VideoInit init{moq::VideoFormat::h264(), {}};
+		auto video = ok(moq::MediaTrackProducer::video(broadcast, moq::MediaTarget::kNamed{name}, init),
+				"encoded video");
+		ok(video->write_frame({keyframe, at}), "keyframe");
+		return video;
+	};
+
+	auto known = encoded("known", ms(0));
+	ok(known->finish(ms(40)), "finish at an end");
+	CHECK(listed("known") && listed("known")->end == 40);
+	CHECK(!known->finish(ms(40)));
+
+	auto cut = encoded("cut", ms(0));
+	ok(cut->cut(ms(40)), "cut at an end");
+	ok(cut->finish(std::nullopt), "finish at the cut");
+	CHECK(listed("cut") && listed("cut")->end == 40);
+
+	auto unknown = encoded("unknown", ms(0));
+	ok(unknown->finish(std::nullopt), "finish without an end");
+	CHECK(listed("unknown") && !listed("unknown")->end);
+
+	// An end the last frame reaches drops the track.
+	CHECK(!encoded("refused", ms(40))->finish(ms(40)));
+	CHECK(!listed("refused"));
+
+	// Media past the age cutoff evicts the track with an end, and not the one without.
+	ok(encoded("later", ms(31000))->finish(ms(31040)), "finish later video");
+	CHECK(!listed("known"));
+	CHECK(listed("unknown") && !listed("unknown")->end);
+
+	// A raw track nobody watched published nothing, so with an end it leaves at once.
+	auto catalog = ok(moq::MediaCatalogProducer::init(broadcast), "video catalog");
+	moq::VideoEncoderInput input{moq::VideoPixelFormat::rgba(), 64, 48, {25, 1}};
+	moq::VideoEncoderOutput output{moq::VideoCodec::h264()};
+	output.backend = moq::VideoBackend::kSoftware{};
+	for (bool with_end : {true, false}) {
+		auto raw = ok(moq::VideoProducer::open(catalog, {input, output, "raw"}).get(), "open raw video");
+		CHECK(listed("raw") && !listed("raw")->end);
+		ok(raw->finish(with_end ? std::optional<moq::Timestamp>(ms(40)) : std::nullopt).get(),
+		   "finish raw video");
+		CHECK(listed("raw").has_value() == !with_end);
+	}
+	ok(broadcast->close(), "close video history broadcast");
 }
 
 // A refresh reads back as published, and the first subscriber of a track with no group asks
@@ -524,6 +590,7 @@ int main(int argc, char **argv)
 	timestamp_roundtrip();
 	byte_payloads();
 	finished_media();
+	finished_video();
 	group_finish_at();
 	track_refresh();
 	datagram_tracks();

@@ -203,6 +203,7 @@ client = moq.Client(
   After `.finish()`, media with a known end stays available until catalog eviction (max age or
   64 finished tracks). Eviction ends its demand. Raw tracks and media with an unknown end
   stay available until broadcast close.
+  Video frames state no duration, so pass `.finish(end)` the exclusive end, or it is unknown.
 - `media.TrackStreamProducer.video(...)` infers video frame boundaries from a byte stream.
 - `media.ContainerProducer(broadcast, ContainerInit(...))` demuxes a container from chunks split anywhere,
   so it also takes a raw byte stream.

@@ -264,7 +264,7 @@ mod clock {
 					res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &mut capturing, &state, None, &finish) => res?,
 					_ = stopped => {}
 				}
-				producer.finish().await.map(drop)
+				producer.finish(None).await.map(drop)
 			});
 
 			Self {
@@ -1937,7 +1937,7 @@ mod publish {
 			res = run => panic!("the capture ended: {res:?}"),
 			() = until(|| opens.load(Ordering::SeqCst) == 2) => {}
 		}
-		let _finished = producer.finish().await.unwrap();
+		let _finished = producer.finish(None).await.unwrap();
 		loop {
 			match published.read().await.unwrap() {
 				Some(moq_mux::container::Read::Frame { .. }) => break,

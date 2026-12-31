@@ -667,7 +667,7 @@ impl Publish {
 
 	pub fn media_finish(&mut self, media: Id) -> Result<(), Error> {
 		let Kept { inner, children } = self.media.remove(media).ok_or(Error::MediaNotFound)?;
-		let result = inner.track.finish();
+		let result = inner.track.finish(None);
 		children.finish(Child::Media(media), result)
 	}
 

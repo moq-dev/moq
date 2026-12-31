@@ -14,6 +14,10 @@ A track with a known end usually returns `None`, but one whose catalog closed or
 removed returns a `Hold` too. Read `demand().name()` before
 finishing if the current physical track name is needed after the producer is consumed.
 
+### `encode::Producer::finish` takes an end ([#15079](https://github.com/moq-dev/moq/pull/15079))
+
+`encode::Producer::finish(end)` and `encode::Publisher::finish(end)` take an `impl Into<Option<moq_net::Timestamp>>`: the exclusive end of the video, later than every frame, or `None` as before. With one, catalog history keeps the track and `finish` returns no `Hold`.
+
 ### `openh264` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
 
 `kodecs-h264` is the only software H.264 decoder, whether or not the `openh264`

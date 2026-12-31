@@ -131,7 +131,7 @@ async fn idle_capture_publishes_a_discontinuity_before_resume() {
 			producer.publish(&encoded).unwrap();
 		}
 	}
-	let _finished = producer.finish().unwrap();
+	let _finished = producer.finish(None).unwrap();
 
 	assert_eq!(collect_groups(consumer).await, vec![1, 1, 1]);
 }
@@ -283,7 +283,7 @@ async fn a_dropped_finish_keeps_the_clean_end() {
 		producer.publish(&encoded).unwrap();
 	}
 
-	let finished = producer.finish().unwrap();
+	let finished = producer.finish(None).unwrap();
 	assert!(subscriber.recv_group().await.unwrap().is_some());
 	drop(finished);
 	assert!(subscriber.recv_group().await.unwrap().is_none());
@@ -345,7 +345,7 @@ async fn av1_units_publish_av01_groups() {
 		let first = hang::container::Frame::decode(first.payload).unwrap();
 		assert_eq!(first.payload, KEY, "the sequence header stays in band");
 	}
-	let _finished = producer.finish().unwrap();
+	let _finished = producer.finish(None).unwrap();
 
 	let snapshot = catalog.snapshot();
 	assert_eq!(snapshot.video.renditions.keys().collect::<Vec<_>>(), ["video.av01"]);

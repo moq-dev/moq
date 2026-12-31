@@ -210,12 +210,17 @@ impl Publisher {
 	/// Consumes the publisher, releasing the splitter. A returned [`moq_mux::Hold`] keeps an
 	/// unretained track published. A catalog-retained track returns `None` and is released by
 	/// history eviction. A finish that fails drops the track unfinished instead.
-	pub fn finish(self) -> Result<Option<moq_mux::Hold>, Error> {
+	///
+	/// `end` declares where the video stops, exclusive, when the source knows: later than every
+	/// frame published. Without it nothing guesses one, so a track with frames returns a hold. A
+	/// track with no frames and an `end` leaves the catalog at once.
+	pub fn finish(self, end: impl Into<Option<moq_net::Timestamp>>) -> Result<Option<moq_mux::Hold>, Error> {
+		let end = end.into();
 		// Each publish flushed its access unit, so the splitter holds only input storage.
 		match self.codecs {
-			Codecs::H264 { import, .. } => Ok(import.finish()?),
-			Codecs::H265 { import, .. } => Ok(import.finish()?),
-			Codecs::Av1 { import, .. } => Ok(import.finish()?),
+			Codecs::H264 { import, .. } => Ok(import.finish_at(end)?),
+			Codecs::H265 { import, .. } => Ok(import.finish_at(end)?),
+			Codecs::Av1 { import, .. } => Ok(import.finish_at(end)?),
 		}
 	}
 }
@@ -316,7 +321,7 @@ mod finished {
 						let pts = moq_net::Timestamp::from_micros(pts).unwrap();
 						producer.publish(&Encoded::new(pts, keyframe(), true)).unwrap();
 					}
-					producer.finish().unwrap()
+					producer.finish(None).unwrap()
 				})
 				.collect();
 

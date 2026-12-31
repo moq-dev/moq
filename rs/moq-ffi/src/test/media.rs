@@ -84,7 +84,7 @@ async fn whole_media_frames_require_the_callers_timestamp() {
 			timestamp: us(0),
 		})
 		.unwrap();
-	media.finish().unwrap();
+	media.finish(None).unwrap();
 	broadcast.close().unwrap();
 }
 
@@ -130,7 +130,7 @@ async fn audio_groups_close_at_one_hundred_milliseconds() {
 			next += 1;
 		}
 		if cut {
-			media.cut().unwrap();
+			media.cut(None).unwrap();
 		}
 		let group = kio::clock::timeout(TIMEOUT, track.next_group())
 			.await
@@ -148,7 +148,7 @@ async fn audio_groups_close_at_one_hundred_milliseconds() {
 		}
 		assert_eq!(read, frames);
 	}
-	media.finish().unwrap();
+	media.finish(None).unwrap();
 	broadcast.close().unwrap();
 }
 
@@ -266,7 +266,7 @@ async fn catalog_now_fixes_the_clock_for_later_media() {
 		clock
 	);
 	drop(reserved);
-	media.finish().unwrap();
+	media.finish(None).unwrap();
 	broadcast.close().unwrap();
 	assert!(matches!(catalog.now(), Err(MoqError::Closed)));
 }

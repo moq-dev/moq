@@ -264,6 +264,14 @@ fn micros(timestamp: moq_net::Timestamp) -> String {
 	}
 }
 
+/// Greatest common divisor for reducing exact timestamp ratios.
+pub(crate) fn gcd(mut a: u128, mut b: u128) -> u128 {
+	while b != 0 {
+		(a, b) = (b, a % b);
+	}
+	a
+}
+
 /// The later of two timestamps, `a` when they don't compare: [`moq_net::Timestamp`] has no
 /// [`Ord`], since an unscaled one orders against no scaled one.
 pub(crate) fn later(a: moq_net::Timestamp, b: moq_net::Timestamp) -> moq_net::Timestamp {

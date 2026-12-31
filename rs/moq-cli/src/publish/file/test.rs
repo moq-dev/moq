@@ -155,7 +155,7 @@ async fn late_generated_pictures_are_skipped() {
 	let start = pace.clock.capture(pace.start).unwrap();
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	ladder.run(&pace, &moq_mux::Stop::default()).await.unwrap();
-	let _finished = ladder.producers.remove(0).finish().await.unwrap();
+	let _finished = ladder.producers.remove(0).finish(None).await.unwrap();
 
 	let kept = kept(&broadcast, &name, start).await;
 	let times: Vec<_> = kept.iter().map(Duration::as_millis).collect();

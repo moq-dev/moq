@@ -511,7 +511,7 @@ func (m *TrackProducer) SetEnabled(enabled bool) error {
 // Audio closes a group (one QUIC stream) on its own once it holds about 100 ms, and video at
 // its keyframes, so this only closes one early, such as at a segment boundary.
 func (m *TrackProducer) Cut() error {
-	return m.inner.Cut()
+	return m.inner.Cut(nil)
 }
 
 // Close releases the producer on the calling goroutine without finishing its track: a
@@ -522,7 +522,7 @@ func (m *TrackProducer) Close() { m.inner.Close() }
 
 // Finish closes the media track.
 func (m *TrackProducer) Finish() error {
-	return m.inner.Finish()
+	return m.inner.Finish(nil)
 }
 
 func (m *TrackProducer) producer() ffi.MoqMediaProducer {

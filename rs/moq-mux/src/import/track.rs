@@ -468,8 +468,14 @@ impl Track {
 	/// known end: dropping it releases the track. `None` means the catalog's history keeps the track
 	/// until its cutoff, or no rendition was published.
 	///
-	/// A finish that fails drops the track instead, so it can't be retried.
-	pub fn finish(mut self) -> Result<Option<crate::Hold>> {
+	/// `end` declares where the media stops, exclusive, when the source knows: past every frame's
+	/// timestamp, or at least its end when it has a duration. The catalog then lists the whole span
+	/// and its history keeps the track. A track with no frames leaves the catalog at once instead.
+	///
+	/// A finish that fails, as with an `end` the media reaches past, drops the track instead, so it
+	/// can't be retried.
+	pub fn finish(mut self, end: impl Into<Option<moq_net::Timestamp>>) -> Result<Option<crate::Hold>> {
+		let end = end.into();
 		// Each decode flushed its whole frame, so a splitter holds at most a picture its init
 		// carried.
 		let flushed = (|| match &mut self.kind {
@@ -480,15 +486,15 @@ impl Track {
 		})();
 		flushed?;
 		match self.kind {
-			TrackKind::H264 { import, .. } | TrackKind::Avc1 { import, .. } => import.finish(),
-			TrackKind::H265 { import, .. } | TrackKind::Hvc1 { import, .. } => import.finish(),
-			TrackKind::Av01 { import, .. } => import.finish(),
-			TrackKind::Vp8(import) => import.finish(),
-			TrackKind::Vp9(import) => import.finish(),
-			TrackKind::Aac(import) => import.finish(),
-			TrackKind::Opus(import) => import.finish(),
-			TrackKind::Mp3(import) => import.finish(),
-			TrackKind::Flac(import) => import.finish(),
+			TrackKind::H264 { import, .. } | TrackKind::Avc1 { import, .. } => import.finish_at(end),
+			TrackKind::H265 { import, .. } | TrackKind::Hvc1 { import, .. } => import.finish_at(end),
+			TrackKind::Av01 { import, .. } => import.finish_at(end),
+			TrackKind::Vp8(import) => import.finish_at(end),
+			TrackKind::Vp9(import) => import.finish_at(end),
+			TrackKind::Aac(import) => import.finish_at(end),
+			TrackKind::Opus(import) => import.finish_at(end),
+			TrackKind::Mp3(import) => import.finish_at(end),
+			TrackKind::Flac(import) => import.finish_at(end),
 		}
 	}
 
@@ -897,7 +903,7 @@ mod tests {
 		import
 			.decode(b"opus payload", Some(Timestamp::from_micros(1_000).unwrap()))
 			.unwrap();
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 	}
 
 	/// Dropping an importer retires its rendition. A reader that still holds a track it was served
@@ -1046,7 +1052,7 @@ mod tests {
 		import
 			.decode(b"opus payload", Some(Timestamp::from_micros(2_000).unwrap()))
 			.unwrap();
-		let finished = import.finish().unwrap();
+		let finished = import.finish(None).unwrap();
 		assert!(catalog.snapshot().audio.renditions.contains_key("0.opus"));
 
 		// Dropping the finished importer retires its rendition from the shared catalog.
@@ -1074,7 +1080,7 @@ mod tests {
 		import
 			.decode(b"opus payload", Some(Timestamp::from_micros(20_000).unwrap()))
 			.unwrap();
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1163,7 +1169,7 @@ mod tests {
 				.decode(OPUS_20MS, Some(Timestamp::from_micros(index * 20_000).unwrap()))
 				.unwrap();
 		}
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 
 		assert_eq!(collect_groups(subscriber).await, vec![5, 5, 2]);
 	}
@@ -1184,7 +1190,7 @@ mod tests {
 				.decode(OPUS_20MS, Some(Timestamp::from_micros(index * 20_000).unwrap()))
 				.unwrap();
 		}
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 
 		assert_eq!(collect_groups(subscriber).await, vec![3, 5, 2]);
 	}
@@ -1215,7 +1221,7 @@ mod tests {
 				.decode(OPUS_20MS, Some(Timestamp::from_micros(ts).unwrap()))
 				.unwrap();
 		}
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 
 		// Speech resuming after the silence closes the open DTX group rather than joining it.
 		assert_eq!(collect_groups(subscriber).await, vec![5, 1, 4, 2]);
@@ -1242,7 +1248,7 @@ mod tests {
 		for _ in 0..2 {
 			write(&mut import, OPUS_20MS).await;
 		}
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 
 		assert_eq!(collect_groups(subscriber).await, vec![5, 1, 2, 2]);
 	}
@@ -1266,7 +1272,7 @@ mod tests {
 		import
 			.decode(OPUS_20MS, Some(Timestamp::from_micros(120_000).unwrap()))
 			.unwrap();
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 
 		assert_eq!(collect_groups(subscriber).await, vec![5, 1, 2]);
 	}
@@ -1291,7 +1297,7 @@ mod tests {
 				.decode(unknown, Some(Timestamp::from_micros(ts).unwrap()))
 				.unwrap();
 		}
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 
 		for ts in written {
 			let frame = kio::clock::timeout(Duration::from_secs(1), media.read_frame())
@@ -1368,7 +1374,7 @@ mod tests {
 					.decode(frame.clone(), Some(Timestamp::from_micros(index * step).unwrap()))
 					.unwrap();
 			}
-			let _finished = import.finish().unwrap();
+			let _finished = import.finish(None).unwrap();
 			assert_eq!(collect_groups(track).await, expected, "{format:?}");
 		}
 	}
@@ -1389,7 +1395,7 @@ mod tests {
 				.decode(OPUS_20MS, Some(Timestamp::from_micros(pts * 1_000).unwrap()))
 				.unwrap();
 		}
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 		// The middle group is the established empty-payload discontinuity marker.
 		assert_eq!(collect_groups(subscriber).await, vec![2, 1, 2]);
 	}
@@ -1407,7 +1413,7 @@ mod tests {
 				.unwrap();
 			import.cut(None).unwrap();
 		}
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 
 		assert_eq!(collect_groups(subscriber).await, vec![1, 1, 1]);
 	}
@@ -1661,7 +1667,7 @@ mod tests {
 		assert_eq!(frame.payload, au, "the payload must pass through verbatim");
 		assert_eq!(frame.timestamp, Timestamp::from_micros(1_000).unwrap());
 
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 	}
 
 	const H264_IDR: &[u8] = &[0x65, 0x88, 0x84, 0x21];
@@ -1725,7 +1731,7 @@ mod tests {
 		}
 		let timestamp = Timestamp::from_micros(1_000).unwrap();
 		import.decode(&keyframe, Some(timestamp)).unwrap();
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 		let frame = first_frame(&consumer, "video").await;
 		assert!(frame.keyframe, "{format}");
 		assert_eq!(frame.timestamp, timestamp, "{format}");
@@ -1746,10 +1752,48 @@ mod tests {
 			VideoInit::new(format, init.clone()),
 		)
 		.unwrap();
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 		let frame = first_frame(&consumer, "video").await;
 		assert!(frame.keyframe, "{format}");
 		assert_eq!(frame.payload.as_ref(), init.as_slice(), "{format}");
+	}
+
+	/// The picture an init carries is published before the end is checked, so an end at or before it
+	/// is refused though no decode ever wrote a frame, rather than taken for an empty track's.
+	#[tokio::test(start_paused = true)]
+	async fn an_end_is_checked_against_the_init_picture() {
+		let open = || async {
+			let (broadcast, catalog) = new_broadcast();
+			let mut init = h264_init();
+			init.extend_from_slice(&annexb(&[H264_IDR]));
+			let request = broadcast.reserve_track("video").unwrap();
+			let init = VideoInit::new(VideoFormat::H264, init);
+			let import = Track::video(request, catalog.reserve(), init).unwrap();
+			// The picture has no time of its own, so the splitter's clock stamps it past zero.
+			kio::clock::sleep(Duration::from_secs(1)).await;
+			(broadcast, catalog, import)
+		};
+		let (broadcast, _catalog, import) = open().await;
+		let _hold = import.finish(None).unwrap().expect("its end is unknown");
+		let at = first_frame(&broadcast.consume(), "video").await.timestamp;
+		let at = at.as_micros().unwrap() as u64;
+		assert!(at > 0);
+
+		for (end, accepted) in [(at - 1, false), (at, false), (at + 40_000, true)] {
+			let (_broadcast, catalog, import) = open().await;
+			let finished = import.finish(Timestamp::from_micros(end).unwrap());
+			let renditions = catalog.snapshot().video.renditions;
+			match accepted {
+				true => {
+					assert!(finished.unwrap().is_none(), "history keeps the closed window");
+					assert_eq!(renditions["video"].end, Some(end.div_ceil(1_000)));
+				}
+				false => {
+					assert!(matches!(finished, Err(crate::Error::InvalidEnd(_))), "{end}");
+					assert!(renditions.is_empty(), "{end}");
+				}
+			}
+		}
 	}
 
 	/// A finish whose flushed access unit fails leaves the track unfinished, so a reader sees it
@@ -1822,7 +1866,7 @@ mod tests {
 		.unwrap();
 		let timestamp = Timestamp::from_micros(1_000).unwrap();
 		import.decode(&keyframe, Some(timestamp)).unwrap();
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 		assert_eq!(
 			first_frame(&consumer, "video").await.payload.as_ref(),
 			keyframe.as_slice()
@@ -1908,7 +1952,7 @@ mod tests {
 				catalog.snapshot().video.renditions.contains_key("video"),
 				"{format}: no rendition"
 			);
-			let _finished = import.finish().unwrap();
+			let _finished = import.finish(None).unwrap();
 		}
 	}
 
@@ -1948,7 +1992,7 @@ mod tests {
 				.decode(frame, Some(Timestamp::from_micros(i * 26_122).unwrap()))
 				.unwrap();
 		}
-		let _finished = import.finish().unwrap();
+		let _finished = import.finish(None).unwrap();
 
 		// Frames carrying audio per group, ignoring any empty end-of-group marker.
 		let mut groups = Vec::new();

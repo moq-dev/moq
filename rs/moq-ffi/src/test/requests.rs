@@ -244,7 +244,7 @@ async fn dynamic_track_request_can_publish_media() {
 	assert_eq!(micros(frame.timestamp), 20_000);
 
 	media.discontinuity().unwrap();
-	media.finish().unwrap();
+	media.finish(None).unwrap();
 	assert!(matches!(media.discontinuity(), Err(MoqError::Closed)));
 }
 

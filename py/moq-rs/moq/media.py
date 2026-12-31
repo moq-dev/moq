@@ -261,22 +261,30 @@ class TrackProducer:
         """
         self._inner.set_enabled(enabled)
 
-    def cut(self) -> None:
+    def cut(self, end: Timestamp | None = None) -> None:
         """Draw a group boundary here.
 
         Audio closes a group (one QUIC stream) on its own once it holds about
         100 ms, and video at its keyframes, so this only closes one early,
         such as at a segment boundary.
-        """
-        self._inner.cut()
 
-    def finish(self) -> None:
+        ``end`` is where the group's media stops, exclusive, when known. One
+        before a frame already written raises ``Error.Invalid``.
+        """
+        self._inner.cut(None if end is None else end._ffi())
+
+    def finish(self, end: Timestamp | None = None) -> None:
         """Finish publishing and flush a clean end to subscribers.
 
         Tracks with a known end stay until catalog eviction (max age or 64 finished tracks).
         The broadcast keeps tracks with an unknown end until close.
+
+        ``end`` is where the media stops, exclusive. Pass it for video, whose frames state no
+        duration: none is guessed from a framerate. It has to be later than every frame's
+        timestamp, or at least its end when it has a duration, as Opus does. Otherwise this
+        raises ``Error.Invalid`` and drops the track unfinished.
         """
-        self._inner.finish()
+        self._inner.finish(None if end is None else end._ffi())
 
     def close(self) -> None:
         """Release the track without finishing it, without waiting for garbage collection.
@@ -352,8 +360,8 @@ class TrackStreamProducer:
     def finish(self) -> None:
         """Finish publishing and flush a clean end to subscribers.
 
-        Tracks with a known end stay until catalog eviction (max age or 64 finished tracks).
-        The broadcast keeps tracks with an unknown end until close.
+        Raw untimed streams have no caller timestamp that can establish an exclusive end, so the
+        track remains parked until the broadcast closes.
         """
         self._inner.finish()
 

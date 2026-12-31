@@ -424,7 +424,7 @@ impl VideoEncoder {
 	/// `Dropped`, since a clean finish promises everything the publisher produced.
 	fn publish_finish(self, id: Id) -> Result<(), Error> {
 		let child = crate::publish::Child::Video(id);
-		let result = block_on(self.producer.finish());
+		let result = block_on(self.producer.finish(None));
 		self.children.finish(child, result)
 	}
 }

@@ -251,7 +251,7 @@ async fn video_track_demand_follows_a_new_level() {
 	})
 	.unwrap();
 	assert_eq!(hd.demand().unwrap().name(), "hd/1");
-	hd.finish().unwrap();
+	hd.finish(None).unwrap();
 }
 
 /// The raw-stream producer frames Annex-B written in arbitrary chunks, and
@@ -570,7 +570,7 @@ async fn video_raw_publish_consume() {
 	assert_eq!(vui.primaries, Some(1));
 	assert_eq!(vui.range, Some(hang::catalog::ColorRange::Full));
 
-	video.finish().await.unwrap();
+	video.finish(None).await.unwrap();
 	assert!(matches!(video.name(), Err(MoqError::Closed)));
 	assert!(matches!(video.applied(), Err(MoqError::Closed)));
 	broadcast.close().unwrap();
@@ -666,8 +666,8 @@ async fn an_unwatched_video_rung_publishes_nothing() {
 	assert_eq!(micros(first.timestamp), 5 * 33_333, "an unwatched frame was published");
 	assert!(first.keyframe);
 
-	high.finish().await.unwrap();
-	low.finish().await.unwrap();
+	high.finish(None).await.unwrap();
+	low.finish(None).await.unwrap();
 	broadcast.close().unwrap();
 }
 
@@ -832,7 +832,7 @@ async fn video_decode_frame_ownership() {
 		decoder.cancel();
 	}
 	drop((portable, fixed, retaining, fixed_frame));
-	video.finish().await.unwrap();
+	video.finish(None).await.unwrap();
 	broadcast.close().unwrap();
 
 	if let Some(retained) = retained {
@@ -977,7 +977,7 @@ async fn video_decode_start() {
 	};
 	let oldest = subscribe(None).await;
 	let latest = subscribe(Some(MoqDecodeStart::Latest)).await;
-	video.finish().await.unwrap();
+	video.finish(None).await.unwrap();
 
 	let timestamps = async |decoder: Arc<MoqVideoConsumer>| {
 		let mut timestamps = Vec::new();
@@ -1073,7 +1073,7 @@ async fn video_raw_publish_from_many_threads() {
 
 	// ...and finished, so the encoder is drained and dropped, from yet another.
 	let closer = video.clone();
-	std::thread::spawn(move || pollster::block_on(closer.finish()))
+	std::thread::spawn(move || pollster::block_on(closer.finish(None)))
 		.join()
 		.unwrap()
 		.unwrap();
@@ -1176,7 +1176,7 @@ async fn video_raw_publish_rejects_bad_frames() {
 			.is_err()
 	);
 
-	video.finish().await.unwrap();
+	video.finish(None).await.unwrap();
 	assert!(matches!(
 		video
 			.write(MoqVideoFrame {

@@ -153,7 +153,7 @@ async fn demand_handle_outlives_finish() {
 
 	track.finish().unwrap();
 	drop(track);
-	media.finish().unwrap();
+	media.finish(None).unwrap();
 	broadcast.close().unwrap();
 	let track_err = kio::clock::timeout(TIMEOUT, track_demand.until_wanted())
 		.await

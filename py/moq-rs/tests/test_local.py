@@ -257,6 +257,121 @@ async def test_finished_media_leaves_with_catalog_history():
     broadcast.close()
 
 
+H264_KEYFRAME = (
+    b"\x00\x00\x00\x01\x67\x64\x00\x1f\xac\x24\x84\x01\x40\x16\xec\x04\x40\x00\x00\x03\x00\x40"
+    b"\x00\x00\x0c\x23\xc6\x0c\x92\x00\x00\x00\x01\x68\xee\x32\xc8\xb0\x00\x00\x00\x01\x65\x88\x84\x21"
+)
+
+
+def video_track(broadcast: moq.BroadcastProducer, name: str) -> moq.media.TrackProducer:
+    init = moq.media.VideoInit(format=moq.media.VideoFormat.h264(), data=b"")
+    return moq.media.TrackProducer.video(broadcast, init, target=moq.media.Named(name))
+
+
+async def video_window(broadcast: moq.BroadcastProducer, name: str) -> tuple[int | None, int | None] | None:
+    """The window `name` is listed with, or None once it left the catalog."""
+    catalog = await asyncio.wait_for(moq.media.catalog(broadcast.consume()), timeout=5.0)
+    config = catalog.video.get(name)
+    return None if config is None else (config.start, config.end)
+
+
+async def test_media_video_finishes_at_its_end():
+    """Encoded video states no duration, so only an explicit end hands it to catalog history."""
+    broadcast = moq.BroadcastProducer()
+
+    def ms(value: int) -> moq.Timestamp:
+        return moq.Timestamp(value, 1000)
+
+    known = video_track(broadcast, "known")
+    demand = known.demand()
+    known.write_frame(H264_KEYFRAME, ms(0))
+    known.finish(ms(40))
+    assert await video_window(broadcast, "known") == (0, 40)
+    with pytest.raises(moq.Error.Closed):
+        known.finish(ms(40))
+    with pytest.raises(moq.Error.Closed):
+        known.write_frame(H264_KEYFRAME, ms(40))
+
+    # A cut past the last frame names the end too, so the finish may omit it.
+    cut = video_track(broadcast, "cut")
+    cut.write_frame(H264_KEYFRAME, ms(0))
+    cut.cut(ms(40))
+    cut.finish()
+    assert await video_window(broadcast, "cut") == (0, 40)
+
+    unknown = video_track(broadcast, "unknown")
+    parked = unknown.demand()
+    unknown.write_frame(H264_KEYFRAME, ms(0))
+    unknown.finish()
+    window = await video_window(broadcast, "unknown")
+    assert window is not None and window[1] is None
+
+    # Refused ends: no later than the last frame, or without a scale.
+    refused = video_track(broadcast, "refused")
+    refused.write_frame(H264_KEYFRAME, ms(40))
+    with pytest.raises(moq.Error.Invalid):
+        refused.finish(moq.Timestamp.unscaled(80))
+    with pytest.raises(moq.Error.Invalid):
+        refused.finish(ms(40))
+    assert await video_window(broadcast, "refused") is None
+
+    # Live media past the age cutoff evicts only the tracks with an end.
+    later = video_track(broadcast, "later")
+    later.write_frame(H264_KEYFRAME, ms(31_000))
+    later.finish(ms(31_040))
+    with pytest.raises(moq.Error.Closed):
+        await demand.wanted_changed()
+    video_track(broadcast, "known").close()
+    with pytest.raises(moq.Error.Duplicate):
+        video_track(broadcast, "unknown")
+    broadcast.close()
+    with pytest.raises(moq.Error.Closed):
+        await parked.wanted_changed()
+
+
+async def test_raw_video_finishes_at_its_end():
+    """A raw encoder's track takes an end too, and leaves at once with one if nobody watched."""
+    broadcast = moq.BroadcastProducer()
+    catalog = moq.media.CatalogProducer(broadcast)
+    camera = moq.video.EncoderInput(
+        format=moq.video.PixelFormat.rgba(),
+        width=320,
+        height=240,
+        framerate=moq.video.FrameRate(numerator=25, denominator=1),
+    )
+    h264 = moq.video.EncoderOutput(
+        codec=moq.video.Codec.h264(),
+        backend=cast(moq.video.Backend, moq.video.Backend.SOFTWARE()),
+    )
+
+    def picture(ms: int) -> moq.video.Frame:
+        return moq.video.Frame(timestamp=moq.Timestamp(ms, 1000), data=bytes([0x80]) * (320 * 240 * 4))
+
+    unwatched = await moq.video.Producer.open(catalog, camera, h264, track="camera")
+    await unwatched.write(picture(0))
+    assert await video_window(broadcast, "camera") == (None, None)
+    await unwatched.finish(moq.Timestamp(40, 1000))
+    assert await video_window(broadcast, "camera") is None
+
+    # The name is free at once.
+    watched = await moq.video.Producer.open(catalog, camera, h264, track="camera")
+    viewer = await broadcast.consume().subscribe_track_ordered("camera")
+    await watched.write(picture(0))
+    await watched.write(picture(40))
+    await watched.finish(moq.Timestamp(80, 1000))
+    assert await video_window(broadcast, "camera") == (0, 80)
+    assert await asyncio.wait_for(viewer.read_frame(), timeout=5.0) is not None
+
+    refused = await moq.video.Producer.open(catalog, camera, h264, track="refused")
+    viewer = await broadcast.consume().subscribe_track_ordered("refused")
+    await refused.write(picture(40))
+    with pytest.raises(moq.Error.Invalid):
+        await refused.finish(moq.Timestamp(40, 1000))
+    assert await video_window(broadcast, "refused") is None
+    viewer.cancel()
+    broadcast.close()
+
+
 def test_publish_media_cut():
     """Audio closes its own groups at 100 ms; `cut` still closes one early."""
     broadcast = moq.BroadcastProducer()

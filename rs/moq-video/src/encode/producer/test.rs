@@ -122,7 +122,7 @@ async fn follows_a_falling_and_recovering_grant() {
 		"the refused step was never retried: {recovered:?}"
 	);
 
-	let _finished = producer.finish().await.unwrap();
+	let _finished = producer.finish(None).await.unwrap();
 }
 
 /// A rung the grant cannot fund stops encoding, drops what is written, and advertises itself
@@ -179,8 +179,8 @@ async fn disables_and_reenables_its_rendition() {
 	high.write(frame(&mut micros)).await.unwrap();
 	assert_eq!(events(&probe, "encode"), 1);
 
-	let _high = high.finish().await.unwrap();
-	let _low = low.finish().await.unwrap();
+	let _high = high.finish(None).await.unwrap();
+	let _low = low.finish(None).await.unwrap();
 }
 
 /// A rung whose resumed encoder refuses the funded rate stays disabled rather than open at a
@@ -239,8 +239,8 @@ async fn a_refused_resume_waits_for_the_ceiling() {
 	let resumed = probe.take();
 	assert!(resumed.iter().all(|(event, _)| *event != "set_bitrate"), "{resumed:?}");
 
-	let _high = high.finish().await.unwrap();
-	let _low = low.finish().await.unwrap();
+	let _high = high.finish(None).await.unwrap();
+	let _low = low.finish(None).await.unwrap();
 }
 
 /// A rung disabled under congestion whose viewers left re-enables once the grant funds it
@@ -300,8 +300,8 @@ async fn an_unwatched_rung_re_enables_once_funded() {
 	assert_eq!(events(&probe, "open"), 1);
 	assert!(high.bitrate().is_some());
 
-	let _high = high.finish().await.unwrap();
-	let _low = low.finish().await.unwrap();
+	let _high = high.finish(None).await.unwrap();
+	let _low = low.finish(None).await.unwrap();
 }
 
 /// A rung whose lower rendition ended has nothing to fall back to, so an encoder reopened at a
@@ -338,13 +338,13 @@ async fn a_rung_without_a_lower_rendition_keeps_encoding() {
 	high.apply(rate::Target::Enabled(funded)).await.unwrap();
 	high.discontinuity().await.unwrap();
 
-	let _low = low.finish().await.unwrap();
+	let _low = low.finish(None).await.unwrap();
 	probe.refuse_once(funded.as_bps());
 	high.write(frame(&mut micros)).await.unwrap();
 	assert!(enabled(&catalog, "high"));
 	assert_eq!(high.bitrate(), Some(ceiling));
 
-	let _high = high.finish().await.unwrap();
+	let _high = high.finish(None).await.unwrap();
 }
 
 /// A rung re-enabled while unwatched whose encoder then refuses the funded rate disables
@@ -414,8 +414,8 @@ async fn a_refused_lazy_resume_stays_under_the_grant() {
 	assert!(enabled(&catalog, "high"));
 	assert_eq!(high.bitrate(), Some(ceiling));
 
-	let _high = high.finish().await.unwrap();
-	let _low = low.finish().await.unwrap();
+	let _high = high.finish(None).await.unwrap();
+	let _low = low.finish(None).await.unwrap();
 }
 
 /// A rung waiting for its ceiling resumes from the grant: not while its slice covers only
@@ -484,8 +484,8 @@ async fn a_deferred_resume_follows_the_grant_to_the_ceiling() {
 	assert!(resumed.iter().any(|(event, _)| *event == "open"), "{resumed:?}");
 	assert!(resumed.iter().all(|(event, _)| *event != "set_bitrate"), "{resumed:?}");
 
-	let _high = high.finish().await.unwrap();
-	let _low = low.finish().await.unwrap();
+	let _high = high.finish(None).await.unwrap();
+	let _low = low.finish(None).await.unwrap();
 }
 
 /// A resume at the ceiling whose encoder fails to open is tried again a grant's retry step
@@ -552,8 +552,8 @@ async fn a_failed_resume_waits_a_retry_step() {
 	assert!(enabled(&catalog, "high"));
 	assert_eq!(high.bitrate(), Some(ceiling));
 
-	let _high = high.finish().await.unwrap();
-	let _low = low.finish().await.unwrap();
+	let _high = high.finish(None).await.unwrap();
+	let _low = low.finish(None).await.unwrap();
 }
 
 /// A rung must sit above the rendition it falls back to: one that does not fails before its
@@ -634,7 +634,7 @@ async fn a_requested_producer_serves_a_renewal() {
 	let mut next = Producer::requested(request, catalog.clone(), options).await.unwrap();
 	assert!(catalog.snapshot().video.renditions.contains_key("video"));
 	next.write(frame(&mut micros)).await.unwrap();
-	let next = next.finish().await.unwrap();
+	let next = next.finish(None).await.unwrap();
 	let mut frames = 0;
 	while let Some(mut group) = reader.recv_group().await.unwrap() {
 		while group.next_frame().await.unwrap().is_some() {
@@ -758,7 +758,7 @@ async fn a_discontinuity_marks_the_break_once() {
 	producer.discontinuity().await.unwrap();
 	producer.discontinuity().await.unwrap();
 	producer.write(frame(&mut micros)).await.unwrap();
-	let _finished = producer.finish().await.unwrap();
+	let _finished = producer.finish(None).await.unwrap();
 
 	assert_eq!(read(consumer).await, [1, 1, 1]);
 }
@@ -784,7 +784,7 @@ async fn a_disabled_rung_resumes_on_a_new_group() {
 		.await
 		.unwrap();
 	producer.write(frame(&mut micros)).await.unwrap();
-	let _finished = producer.finish().await.unwrap();
+	let _finished = producer.finish(None).await.unwrap();
 
 	assert_eq!(read(consumer).await, [1, 1, 1]);
 }
@@ -815,7 +815,7 @@ async fn a_resume_past_the_declared_level_moves_the_claim() {
 		!Arc::ptr_eq(&before, producer.reservation()),
 		"the claim still watches the ended track"
 	);
-	let _finished = producer.finish().await.unwrap();
+	let _finished = producer.finish(None).await.unwrap();
 	assert_eq!(Arc::strong_count(&before), 1, "a finished producer still holds a claim");
 }
 
@@ -908,12 +908,128 @@ async fn a_lost_tail_drops_the_track() {
 	// The probe holds this frame back, so only the flush can publish it.
 	producer.write(frame(&mut micros)).await.unwrap();
 	probe.lose_tail();
-	assert!(producer.finish().await.is_err());
+	assert!(producer.finish(None).await.is_err());
 
 	let Err(err) = track.recv_group().await else {
 		panic!("expected a drop, not a clean end");
 	};
 	assert!(matches!(err, moq_net::Error::Dropped), "{err}");
+}
+
+/// The encoder still holds its last picture when a finish starts, so the end is checked only once
+/// the drain published it: an end past the published frames but not past the held one would list a
+/// window that leaves it out. The track is dropped rather than ended there.
+#[cfg(feature = "openh264")]
+#[tokio::test(start_paused = true)]
+async fn an_end_is_checked_against_the_drained_frames() {
+	// Frames at 0 and 33,333 us, the second held back until the flush.
+	for (end, accepted) in [
+		(0, false),
+		(1, false),
+		(33_332, false),
+		(33_333, false),
+		(33_334, true),
+		(66_666, true),
+	] {
+		let probe = probe::Scope::new();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let mut options = Options::new(config(probe.backend(probe::PIPELINED), Rate::from_mbps(1)));
+		options.track = Some("video".into());
+		let mut producer = Producer::new(&broadcast, catalog.clone(), options).await.unwrap();
+		let mut reader = subscribe(&broadcast).await;
+		let mut micros = 0;
+		producer.write(frame(&mut micros)).await.unwrap();
+		producer.write(frame(&mut micros)).await.unwrap();
+
+		let finished = producer.finish(Timestamp::from_micros(end).unwrap()).await;
+		let renditions = catalog.snapshot().video.renditions;
+		if accepted {
+			assert!(finished.unwrap().is_none(), "{end}: history keeps a closed window");
+			assert_eq!(renditions["video"].start, Some(0), "{end}");
+			// The catalog rounds the end up to its own milliseconds.
+			assert_eq!(renditions["video"].end, Some(end.div_ceil(1_000)), "{end}");
+			assert_eq!(read(reader).await, [2], "{end}");
+			continue;
+		}
+		assert!(
+			matches!(finished, Err(Error::Mux(moq_mux::Error::InvalidEnd(_)))),
+			"{end}"
+		);
+		assert!(renditions.is_empty(), "{end}");
+		let err = loop {
+			match reader.recv_group().await {
+				Ok(Some(_)) => {}
+				Ok(None) => panic!("{end}: a refused track read as complete"),
+				Err(err) => break err,
+			}
+		};
+		assert!(matches!(err, moq_net::Error::Dropped), "{end}: {err}");
+	}
+}
+
+/// Without an end the encoder's framerate names none, so the track is parked with the caller.
+#[cfg(feature = "openh264")]
+#[tokio::test(start_paused = true)]
+async fn an_omitted_end_is_not_guessed_from_the_framerate() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let mut options = Options::new(config(encoder::Backend::Software, Rate::from_mbps(1)));
+	options.track = Some("video".into());
+	let mut producer = Producer::new(&broadcast, catalog.clone(), options).await.unwrap();
+	let _reader = subscribe(&broadcast).await;
+	let mut micros = 0;
+	for _ in 0..3 {
+		producer.write(frame(&mut micros)).await.unwrap();
+	}
+	let hold = producer.finish(None).await.unwrap();
+	assert!(hold.is_some());
+	assert_eq!(catalog.snapshot().video.renditions["video"].end, None);
+	drop(hold);
+	assert!(catalog.snapshot().video.renditions.is_empty());
+}
+
+/// Nobody watched, so every write was dropped: with an end there is nothing left to serve, and the
+/// rendition advertised since construction goes with its name. Without one it stays parked.
+#[tokio::test(start_paused = true)]
+async fn an_unwatched_track_with_an_end_leaves_at_once() {
+	let probe = probe::Scope::new();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let open = || {
+		let unlimited = moq_net::bandwidth::Allocator::unlimited();
+		let mut producer = probed(
+			&probe,
+			&broadcast,
+			&catalog,
+			"video",
+			Rate::from_mbps(1),
+			unlimited,
+			None,
+		);
+		async move {
+			let mut micros = 0;
+			for _ in 0..3 {
+				producer.write(frame(&mut micros)).await.unwrap();
+			}
+			producer
+		}
+	};
+	let producer = open().await;
+	assert!(catalog.snapshot().video.renditions.contains_key("video"));
+	let end = Timestamp::from_millis(100).unwrap();
+	assert!(producer.finish(end).await.unwrap().is_none());
+	assert!(catalog.snapshot().video.renditions.is_empty());
+
+	// The name is free, and the next track under it is listed again.
+	let hold = open().await.finish(None).await.unwrap();
+	assert!(hold.is_some());
+	assert!(catalog.snapshot().video.renditions.contains_key("video"));
+	assert!(
+		broadcast
+			.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
+			.is_none()
+	);
 }
 
 /// `set_bitrate` lowers the ceiling while the grant is climbing back toward the old one:
@@ -1214,7 +1330,7 @@ async fn a_retained_rung_breaks_only_when_disabled() {
 	assert!(high.bitrate().is_some());
 
 	let viewer = subscribe(&broadcast).await;
-	let _finished = high.finish().await.unwrap();
+	let _finished = high.finish(None).await.unwrap();
 	// A late reader catches up newest first: the resumed frame, the marker where the rung
 	// stopped, then the first five, unbroken by the viewer.
 	assert_eq!(read(viewer).await, [1, 1, 5]);
@@ -1320,7 +1436,7 @@ async fn an_unwatched_rung_marks_the_break_once() {
 	}
 	let viewer = subscribe(&broadcast).await;
 	high.write(frame(&mut micros)).await.unwrap();
-	let _finished = high.finish().await.unwrap();
+	let _finished = high.finish(None).await.unwrap();
 
 	assert_eq!(read(viewer).await, [1, 1, 1]);
 }

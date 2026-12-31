@@ -1803,9 +1803,20 @@ where
 	/// the returned track.
 	///
 	/// A finish that fails drops the track instead, so it can't be retried.
-	pub fn finish(mut self) -> crate::Result<Finished<C, R>> {
+	pub fn finish(self) -> crate::Result<Finished<C, R>> {
+		self.finish_at(None)
+	}
+
+	/// [`finish`](Self::finish), declaring the exclusive `end` of the media when the source knows it,
+	/// so the catalog lists the whole span and its history keeps the track.
+	///
+	/// `end` has to be past everything published: after the timestamp of a frame without a
+	/// duration, and at or after the end a duration or an earlier [`cut`](Self::cut) declared. Any
+	/// other, an unscaled one included, is [`InvalidEnd`](super::InvalidEnd) and drops the track
+	/// unfinished. A track with no frames leaves the catalog at once, as nothing reaches its end.
+	pub fn finish_at(mut self, end: Option<moq_net::Timestamp>) -> crate::Result<Finished<C, R>> {
 		let name = self.name().to_string();
-		self.finish_in_place()?;
+		self.finish_in_place_at(end)?;
 		let hold = self.held.take();
 		Ok(Finished {
 			producer: self,
@@ -1817,8 +1828,13 @@ where
 	/// Flush and finish the track, for an owner that keeps this producer. A track that cannot
 	/// close its last group is [given up](Self::fail) instead.
 	pub(crate) fn finish_in_place(&mut self) -> crate::Result<()> {
+		self.finish_in_place_at(None)
+	}
+
+	/// Flush and finish the track at an explicit endpoint when one is known.
+	pub(crate) fn finish_in_place_at(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
 		self.check_failed()?;
-		if let Err(cause) = self.cut(None) {
+		if let Err(cause) = self.close_last(end) {
 			// A track that cannot close its last group must not read as complete.
 			self.fail();
 			return Err(cause);
@@ -1837,10 +1853,32 @@ where
 			}));
 			return Ok(());
 		};
+		// No frame gives the window a start, so there is no history to keep: the entry and the name go
+		// now rather than with a hold.
+		if end.is_some() && self.reach.span().start.is_none() {
+			drop(rendition);
+			self.inner.release();
+			return Ok(());
+		}
 		let kept = rendition.finish(self.reach.span(), &self.inner)?;
 		self.held = kept.map(crate::Hold::one);
 		self.inner.release();
 		Ok(())
+	}
+
+	/// Close the last group at `end`, checked against what was published even when no group is open.
+	fn close_last(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
+		if let Some(end) = end {
+			let info = self.inner.info();
+			if info.timescale.is_some() && end.scale().is_none() {
+				return Err(super::InvalidEnd.into());
+			}
+			// Only checked: the catalog declares the caller's exact end.
+			info.rescale(end)?;
+			// Buffered frames count, since they were noted as they were written.
+			self.reach.finish(end)?;
+		}
+		self.cut(end)
 	}
 
 	/// Take ownership returned by an in-place finish.

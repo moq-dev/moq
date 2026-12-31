@@ -235,7 +235,9 @@ func (p *Producer) Reservation() *moq.Reservation {
 func (p *Producer) Close() { p.inner.Close() }
 
 // Finish drains the encoder and ends the track.
-func (p *Producer) Finish(ctx context.Context) error { return bridge.CallErr(ctx, nil, p.inner.Finish) }
+func (p *Producer) Finish(ctx context.Context) error {
+	return bridge.CallErr(ctx, nil, func(ctx context.Context) error { return p.inner.Finish(ctx, nil) })
+}
 
 // Encoder encodes raw pictures without publishing them.
 type Encoder struct{ inner *ffi.MoqVideoEncoder }

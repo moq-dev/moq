@@ -190,7 +190,7 @@ async fn native_encoders_serve_a_renewal() {
 		data: vec![0x80; 320 * 240 * 4],
 	};
 	video.write(frame).await.unwrap();
-	video.finish().await.unwrap();
+	video.finish(None).await.unwrap();
 	next_group(&late, "camera").await;
 }
 

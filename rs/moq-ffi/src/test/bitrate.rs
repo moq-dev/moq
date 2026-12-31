@@ -62,7 +62,7 @@ async fn video_encoder_follows_a_shrinking_grant() {
 	video.write(gray_frame(0)).await.unwrap();
 	assert_eq!(video.applied_bitrate(), 1_000_000);
 
-	video.finish().await.unwrap();
+	video.finish(None).await.unwrap();
 	broadcast.close().unwrap();
 }
 
@@ -143,7 +143,7 @@ async fn set_bitrate_caps_a_later_bandwidth_grant() {
 	video.write(gray_frame(0)).await.unwrap();
 	assert_eq!(video.applied_bitrate(), 1_000_000);
 
-	video.finish().await.unwrap();
+	video.finish(None).await.unwrap();
 	broadcast.close().unwrap();
 }
 
@@ -185,7 +185,7 @@ async fn finish_releases_a_reservation_the_caller_keeps() {
 	assert_eq!(reservation.rate(), Some(4_000_000));
 	assert_eq!(sibling.rate(), Some(0));
 
-	video.finish().await.unwrap();
+	video.finish(None).await.unwrap();
 	assert_eq!(sibling.rate(), Some(4_000_000));
 	assert_eq!(reservation.rate(), None);
 	reservation.update(1_000_000);

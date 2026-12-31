@@ -121,7 +121,7 @@ mod tests {
 				let pts = moq_net::Timestamp::from_micros(pts).unwrap();
 				track.decode(keyframe.clone(), Some(pts)).unwrap();
 			}
-			Box::new(track.finish().unwrap())
+			Box::new(track.finish(None).unwrap())
 		});
 	}
 

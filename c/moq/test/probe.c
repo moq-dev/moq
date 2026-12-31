@@ -270,6 +270,16 @@ static void on_token_status(void *user_data, moq_error *error, moq_token_status 
 	on_value(user_data, error, value);
 }
 
+static void on_video_producer(void *user_data, moq_error *error, moq_video_producer *value)
+{
+	on_value(user_data, error, value);
+}
+
+static void on_done(void *user_data, moq_error *error)
+{
+	on_value(user_data, error, NULL);
+}
+
 /* Pass a borrowed color and an optional preset, then free both owned reports. */
 static void video_settings(void)
 {
@@ -499,7 +509,9 @@ static void finished_media(void)
 	moq_frame frame = {.payload = {packet, sizeof(packet)},
 			   .timestamp = {.scale = {.has_value = true, .value = 1000}}};
 	ok(moq_media_track_producer_write_frame(audio, &frame), "first packet");
-	ok(moq_media_track_producer_finish(audio), "finish first audio");
+	ok(moq_media_track_producer_finish(audio, &(moq_timestamp){.value = 20000,
+								   .scale = {.has_value = true, .value = 1000000}}),
+	   "finish first audio");
 	moq_media_track_producer_free(audio);
 	audio = NULL;
 	moq_error *error = moq_media_track_producer_audio(broadcast, &target, &init, &audio);
@@ -510,13 +522,139 @@ static void finished_media(void)
 	frame.timestamp.value = 31000;
 	ok(moq_media_track_producer_audio(broadcast, &target, &init, &audio), "later audio");
 	ok(moq_media_track_producer_write_frame(audio, &frame), "later packet");
-	ok(moq_media_track_producer_finish(audio), "finish later audio");
+	ok(moq_media_track_producer_finish(audio, NULL), "finish later audio");
 	moq_media_track_producer_free(audio);
 	target.named.name = "first";
 	ok(moq_media_track_producer_audio(broadcast, &target, &init, &audio), "name released at eviction");
 	moq_media_track_producer_free(audio);
 	moq_audio_format_free(init.format);
 	ok(moq_broadcast_producer_close(broadcast), "close history broadcast");
+	moq_broadcast_producer_free(broadcast);
+}
+
+static moq_timestamp milliseconds(uint64_t value)
+{
+	return (moq_timestamp){.value = value, .scale = {.has_value = true, .value = 1000}};
+}
+
+/* Whether the catalog lists video `name`, and the exclusive end it declares. */
+static bool video_end(moq_broadcast_producer *broadcast, const char *name, moq_optional_u64 *end)
+{
+	moq_broadcast_consumer *consumer = NULL;
+	ok(moq_broadcast_producer_consume(broadcast, &consumer), "consume for the catalog");
+	result subscribed = {0};
+	moq_task *task = moq_media_catalog_consumer_subscribe(consumer, 0, on_catalog_consumer, &subscribed);
+	moq_media_catalog_consumer *reader = await(&subscribed, "subscribe catalog");
+	moq_task_free(task);
+	result next = {0};
+	task = moq_media_catalog_consumer_next(reader, on_catalog, &next);
+	moq_catalog *catalog = await(&next, "read catalog");
+	moq_task_free(task);
+	bool listed = false;
+	for (size_t i = 0; i < catalog->video.len; i++) {
+		if (strcmp(catalog->video.keys[i], name) == 0) {
+			listed = true;
+			*end = catalog->video.values[i].end;
+		}
+	}
+	moq_catalog_free(catalog);
+	moq_media_catalog_consumer_free(reader);
+	moq_broadcast_consumer_free(consumer);
+	return listed;
+}
+
+/* Publish encoded video `name` with one keyframe at `at`. */
+static moq_media_track_producer *encoded_video(moq_broadcast_producer *broadcast, const char *name, moq_timestamp at)
+{
+	static const uint8_t keyframe[] = {0,    0,    0,    1,    0x67, 0x64, 0,    0x1f, 0xac, 0x24, 0x84, 1,
+					   0x40, 0x16, 0xec, 4,    0x40, 0,    0,    3,    0,    0x40, 0,    0,
+					   0x0c, 0x23, 0xc6, 0x0c, 0x92, 0,    0,    0,    1,    0x68, 0xee, 0x32,
+					   0xc8, 0xb0, 0,    0,    0,    1,    0x65, 0x88, 0x84, 0x21};
+	moq_video_init init = {.format = moq_video_format_h264()};
+	moq_media_target target = {.tag = MOQ_MEDIA_TARGET_NAMED};
+	target.named.name = name;
+	moq_media_track_producer *video = NULL;
+	ok(moq_media_track_producer_video(broadcast, &target, &init, &video), "encoded video");
+	moq_video_format_free(init.format);
+	moq_frame frame = {.payload = {keyframe, sizeof(keyframe)}, .timestamp = at};
+	ok(moq_media_track_producer_write_frame(video, &frame), "keyframe");
+	return video;
+}
+
+/* Video states no frame durations, so its track has an end only when the caller names one. */
+static void finished_video(void)
+{
+	moq_broadcast_producer *broadcast = NULL;
+	ok(moq_broadcast_producer_new(&broadcast), "video history broadcast");
+	moq_optional_u64 listed = {0};
+	const moq_timestamp start = milliseconds(0), end = milliseconds(40);
+
+	moq_media_track_producer *video = encoded_video(broadcast, "known", start);
+	ok(moq_media_track_producer_finish(video, &end), "finish at an end");
+	CHECK(video_end(broadcast, "known", &listed) && listed.has_value && listed.value == 40);
+	moq_error *error = moq_media_track_producer_finish(video, &end);
+	CHECK(error && error->tag == MOQ_ERROR_CLOSED);
+	moq_error_free(error);
+	moq_media_track_producer_free(video);
+
+	video = encoded_video(broadcast, "cut", start);
+	ok(moq_media_track_producer_cut(video, &end), "cut at an end");
+	ok(moq_media_track_producer_finish(video, NULL), "finish at the cut");
+	CHECK(video_end(broadcast, "cut", &listed) && listed.has_value && listed.value == 40);
+	moq_media_track_producer_free(video);
+
+	video = encoded_video(broadcast, "unknown", start);
+	ok(moq_media_track_producer_finish(video, NULL), "finish without an end");
+	CHECK(video_end(broadcast, "unknown", &listed) && !listed.has_value);
+	moq_media_track_producer_free(video);
+
+	/* An end the last frame reaches drops the track. */
+	video = encoded_video(broadcast, "refused", end);
+	error = moq_media_track_producer_finish(video, &end);
+	CHECK(error && error->tag == MOQ_ERROR_INVALID);
+	moq_error_free(error);
+	CHECK(!video_end(broadcast, "refused", &listed));
+	moq_media_track_producer_free(video);
+
+	/* Media past the age cutoff evicts the track with an end, and not the one without. */
+	const moq_timestamp later = milliseconds(31040);
+	video = encoded_video(broadcast, "later", milliseconds(31000));
+	ok(moq_media_track_producer_finish(video, &later), "finish later video");
+	moq_media_track_producer_free(video);
+	CHECK(!video_end(broadcast, "known", &listed));
+	CHECK(video_end(broadcast, "unknown", &listed) && !listed.has_value);
+
+	/* A raw track nobody watched published nothing, so with an end it leaves at once. */
+	moq_media_catalog_producer *catalog = NULL;
+	ok(moq_media_catalog_producer_new(broadcast, &catalog), "video catalog");
+	moq_video_backend backend = {.tag = MOQ_VIDEO_BACKEND_SOFTWARE};
+	moq_video_producer_options options = {.input = moq_video_encoder_input_default(),
+					      .output = moq_video_encoder_output_default(),
+					      .track = "raw"};
+	options.input.format = moq_video_pixel_format_i420();
+	options.input.width = 64;
+	options.input.height = 48;
+	options.input.framerate = (moq_video_frame_rate){25, 1};
+	options.output.codec = moq_video_codec_h264();
+	options.output.backend = &backend;
+	for (int with_end = 1; with_end >= 0; with_end--) {
+		result opened = {0};
+		moq_task *task = moq_video_producer_open(catalog, &options, on_video_producer, &opened);
+		moq_video_producer *raw = await(&opened, "open raw video");
+		moq_task_free(task);
+		CHECK(video_end(broadcast, "raw", &listed) && !listed.has_value);
+		result finished = {0};
+		task = moq_video_producer_finish(raw, with_end ? &end : NULL, on_done, &finished);
+		CHECK(pump(&finished.done, 5000));
+		ok(finished.error, "finish raw video");
+		moq_task_free(task);
+		CHECK(video_end(broadcast, "raw", &listed) == !with_end);
+		moq_video_producer_free(raw);
+	}
+	moq_video_pixel_format_free(options.input.format);
+	moq_video_codec_free(options.output.codec);
+	moq_media_catalog_producer_free(catalog);
+	ok(moq_broadcast_producer_close(broadcast), "close video history broadcast");
 	moq_broadcast_producer_free(broadcast);
 }
 
@@ -627,6 +765,7 @@ int main(int argc, char **argv)
 	CHECK(!bare.delay.max.has_value);
 
 	finished_media();
+	finished_video();
 	video_settings();
 	minted_identity();
 

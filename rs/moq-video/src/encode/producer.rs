@@ -560,11 +560,17 @@ impl Producer {
 
 	/// Drain the encoder into the track and finish it.
 	///
-	/// Consumes the producer, releasing the encoder and the bandwidth claim. The returned
+	/// Consumes the producer, releasing the encoder and the bandwidth claim.
 	/// A returned [`moq_mux::Hold`] keeps an unretained track published. A catalog-retained track
 	/// returns `None` and is released by history eviction. A drain that fails drops the track
 	/// unfinished instead, since a clean end promises a subscriber everything the publisher produced.
-	pub async fn finish(self) -> Result<Option<moq_mux::Hold>, Error> {
+	///
+	/// `end` declares where the video stops, exclusive, when the source knows: later than every
+	/// frame, those the drain publishes included, or the finish fails. Without it nothing guesses
+	/// one from the framerate, so a track with frames returns a hold. A track nobody watched has no
+	/// frames, so with an `end` it leaves the catalog at once and frees its name.
+	pub async fn finish(self, end: impl Into<Option<moq_net::Timestamp>>) -> Result<Option<moq_mux::Hold>, Error> {
+		let end = end.into();
 		let Self {
 			mut publisher,
 			encoding,
@@ -590,7 +596,8 @@ impl Producer {
 		};
 		// A failed drain drops the publisher, and with it the track, unfinished.
 		drained?;
-		publisher.finish()
+		// Only now, so `end` is checked against the frames the encoder still held.
+		publisher.finish(end)
 	}
 }
 
