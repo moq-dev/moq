@@ -666,6 +666,95 @@ async fn radv_encodes_a_native_bgra_slot_at_two_sizes() {
 }
 
 #[cfg(feature = "vulkan-video")]
+#[tokio::test]
+#[ignore = "requires AMD RADV H.265 Vulkan Video encode; run just rs gpu"]
+async fn radv_h265_textured_motion_pixel_accuracy() {
+	use crate::encode::{Codec, Config, Encoder};
+	use crate::{Color, FrameRate, Surface};
+	use moq_net::{Timestamp, bandwidth::Rate};
+	use std::fmt::Write as _;
+
+	// Move fine detail across a slower gradient so P pictures need transform
+	// splits. Keep chroma constant to isolate corruption from 4:2:0 subsampling.
+	fn scene(size: Size, t: u32) -> Vec<u8> {
+		let mut bgra = Vec::with_capacity(size.pixels() as usize * 4);
+		for y in 0..size.height {
+			for x in 0..size.width {
+				let ramp = (x + 2 * y + t) % 128;
+				let detail = ((x + 3 * t) ^ (y + 2 * t)) % 64;
+				let luma = (ramp + detail) as u8;
+				bgra.extend_from_slice(&[luma, luma + 24, luma + 48, 255]);
+			}
+		}
+		bgra
+	}
+
+	const GOP: usize = 16;
+	for size in [Size::new(640, 360), Size::new(1280, 720), Size::new(638, 358)] {
+		let producer = Producer::on(size, 0x1002, Format::Bgra8).expect("AMD RADV producer");
+		let mut config = Config::new(size.width, size.height, FrameRate::new(30, 1).unwrap());
+		config.input = Some(producer.contract().device);
+		config.color = Some(Color::BT709);
+		config.codec = Codec::H265;
+		config.bitrate = Some(Rate::from_bps(12_000_000));
+		let mut encoder = Encoder::new(&config).unwrap();
+		assert_eq!(encoder.name(), "vulkan");
+		if let Some(headers) = encoder.parameter_sets() {
+			let mut hex = String::with_capacity(headers.len() * 2);
+			for byte in headers {
+				write!(hex, "{byte:02x}").unwrap();
+			}
+			eprintln!("RADV H.265 {size} emitted VPS/SPS/PPS: {hex}");
+		}
+		let mut slot = producer.slot();
+		let mut packets = Vec::new();
+		for i in 0..2 * GOP {
+			if i == GOP / 2 {
+				encoder.set_bitrate(Rate::from_bps(6_000_000)).unwrap();
+			}
+			if i == GOP {
+				encoder.cut().unwrap();
+			}
+			let ready = i as u64 * 2 + 1;
+			slot.owner_mut()
+				.upload(&scene(size, i as u32), (i > 0).then_some(ready - 1), ready);
+			// SAFETY: upload queued the image release and the ready signal.
+			let (surface, completion) = unsafe { slot.publish(Timeline::new(ready, ready + 1).unwrap()) }.unwrap();
+			let timestamp = Timestamp::from_micros(i as u64 * 33_333).unwrap();
+			packets.extend(
+				encoder
+					.encode_all(&crate::Frame::new(timestamp, Surface::Vulkan(surface)))
+					.unwrap(),
+			);
+			slot = completion.wait().await.unwrap();
+		}
+		packets.extend(encoder.flush_all().unwrap());
+		assert_eq!(packets.len(), 2 * GOP);
+		// Decode from each IDR independently, including the forced cut.
+		let bytes = size.pixels() as usize * 3;
+		for (group, packets) in packets.as_chunks::<GOP>().0.iter().enumerate() {
+			let decoded = decode_rgb(Codec::H265, packets);
+			assert_eq!(decoded.len(), bytes * GOP, "{size} group {group}");
+			for (index, frame) in decoded.chunks_exact(bytes).enumerate() {
+				let i = group * GOP + index;
+				assert_eq!(packets[index].keyframe, index == 0, "{size} frame {i}");
+				let source = scene(size, i as u32);
+				let rgb = source.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]);
+				let error: u64 = frame
+					.iter()
+					.zip(rgb)
+					.map(|(&a, b)| u64::from(a.abs_diff(b)).pow(2))
+					.sum();
+				let mse = error as f64 / bytes as f64;
+				let psnr = 10.0 * (255.0 * 255.0 / mse).log10();
+				eprintln!("{size} frame {i} PSNR {psnr:.4} dB");
+				assert!(psnr >= 30.0, "{size} frame {i} PSNR {psnr:.4} dB");
+			}
+		}
+	}
+}
+
+#[cfg(feature = "vulkan-video")]
 fn decode_rgb(codec: crate::encode::Codec, packets: &[crate::encode::Encoded]) -> Vec<u8> {
 	use std::{
 		io::Write,
@@ -712,7 +801,7 @@ fn decode_rgb(codec: crate::encode::Codec, packets: &[crate::encode::Encoded]) -
 		let result = ffmpeg.wait_with_output().unwrap();
 		let written = write.join().unwrap();
 		assert!(
-			result.status.success(),
+			result.status.success() && result.stderr.is_empty(),
 			"ffmpeg: {}",
 			String::from_utf8_lossy(&result.stderr)
 		);

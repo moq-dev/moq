@@ -175,7 +175,9 @@ impl Limits {
 					log2_max_pic_order_cnt_lsb_minus4: 12,
 					log2_diff_max_min_luma_coding_block_size: 3,
 					log2_diff_max_min_luma_transform_block_size: 3,
-					max_transform_hierarchy_depth_inter: 2,
+					// Vulkan KHR exposes no transform-depth capability query. RADV echoes this SPS
+					// while coding P pictures at inter depth 3 and intra depth 2, verified here.
+					max_transform_hierarchy_depth_inter: 3,
 					max_transform_hierarchy_depth_intra: 2,
 					conf_win_right_offset: crop.0,
 					conf_win_bottom_offset: crop.1,

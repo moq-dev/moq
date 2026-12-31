@@ -71,7 +71,7 @@ for vendor in "${!vendors[@]}"; do
             # A real driver exports memory where Mesa's software one cannot.
             tests='test(=render::export::vulkan::tests::vulkan_export_round_trips) | test(/^render::export::tests::(choosing_passes_over|a_named_encoder)_/)'
             if [[ "$vendor" == 0x1002 ]]; then
-                tests+=' | test(radv_encodes_a_native_bgra_slot_at_two_sizes) | test(radv_exporter_prefers_vulkan_to_vaapi)'
+                tests+=' | test(radv_encodes_a_native_bgra_slot_at_two_sizes) | test(radv_h265_textured_motion_pixel_accuracy) | test(radv_exporter_prefers_vulkan_to_vaapi)'
             fi
             LD_LIBRARY_PATH="$loader/lib" VK_DRIVER_FILES="${icd[0]}" \
                 just rs test -p moq-video --features render,openh264,vaapi,vulkan-video --lib --run-ignored only -E "$tests"
