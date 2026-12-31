@@ -55,7 +55,7 @@ fi
 cd "$(git rev-parse --show-toplevel)"
 
 gradle=(
-    "${GRADLE_CMD:-gradle}" -p kt -Pandroid.enabled=true -Pandroid.test=true -Pmoqffi.version=0.0.0-dev
+    "${GRADLE_CMD:-gradle}" --stacktrace -p kt -Pandroid.enabled=true -Pandroid.test=true -Pmoqffi.version=0.0.0-dev
 )
 app_apk=kt/android-test/build/outputs/apk/debug/android-test-debug.apk
 test_apk=kt/android-test/build/outputs/apk/androidTest/debug/android-test-debug-androidTest.apk
