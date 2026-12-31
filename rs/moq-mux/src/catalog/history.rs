@@ -15,6 +15,10 @@ use super::hang::{Catalog, CatalogExt};
 /// the config it was published with. It ends with the updates published when it subscribed, never
 /// waiting for a later one. As there, an update that can't be read or parsed is passed over with a
 /// warning, leaving the one before it in force. A track that fails before it ends fails it.
+///
+/// A scale-less catalog track (`Info::timescale == None`) carries no media timeline to place a span
+/// on, so the span is ignored: only the newest snapshot is read, then the history ends. When that
+/// one can't be read, it yields none.
 pub struct History<E: CatalogExt = ()> {
 	base: moq_net::Path,
 	format: CatalogFormat,
@@ -45,6 +49,9 @@ enum State {
 		last: Option<u64>,
 		group: Option<moq_net::group::Consumer>,
 	},
+	SubscribingNewest(track::Subscribing),
+	/// Reading only the newest update, as a scale-less track has no timeline.
+	Newest(Newest),
 	Done,
 }
 
@@ -85,10 +92,123 @@ impl Seek {
 	}
 }
 
+/// What reading a group's one frame came to.
+type Snapshot = moq_net::Result<Option<moq_net::frame::Frame>>;
+
+/// Reads the newest snapshot of a scale-less track, passing over whatever lies below it.
+struct Newest {
+	track: track::Ordered,
+	/// The newest group when it subscribed.
+	largest: Option<u64>,
+	/// The newest group handed out or given up on.
+	passed: Option<u64>,
+	/// The newest group handed out, until it is read.
+	group: Option<moq_net::group::Consumer>,
+	/// The snapshot was read, leaving only how the track ended.
+	read: bool,
+}
+
+impl Newest {
+	fn subscribe(track: &track::Consumer) -> State {
+		let range = track::Range::from(track::Start::LATEST).with_priority(hang::catalog::PRIORITY.catalog);
+		let subscription = track::Subscription::default().with_ranges([range]);
+		State::SubscribingNewest(track.subscribe(subscription).into_inner())
+	}
+
+	fn new(track: track::Ordered) -> Self {
+		Self {
+			track,
+			largest: None,
+			passed: None,
+			group: None,
+			read: false,
+		}
+	}
+
+	/// The newest group's start and frame, or `None` once it was read or the track holds none.
+	fn poll_read(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<(u64, Snapshot)>>> {
+		if self.largest.is_none()
+			&& let Poll::Ready(Some(position)) = self.track.poll_largest(waiter)
+		{
+			self.largest = Some(position.group);
+		}
+		loop {
+			match self.track.poll_next_item(waiter) {
+				Poll::Ready(Ok(Some(track::Item::Group(group)))) => {
+					self.passed = self.passed.max(Some(group.start));
+					if !self.read {
+						self.group = Some(group);
+					}
+				}
+				Poll::Ready(Ok(Some(track::Item::Gap { range, .. }))) => {
+					self.passed = self.passed.max(range.end.checked_sub(1));
+				}
+				Poll::Ready(Ok(Some(_))) => {}
+				Poll::Ready(Ok(None)) => break,
+				// The snapshot held goes out first, and the next read runs into the failure again.
+				Poll::Ready(Err(_)) if self.group.is_some() => break,
+				Poll::Ready(Err(err)) => {
+					check_finished(&mut self.track, err, waiter)?;
+					break;
+				}
+				// Whatever comes next was published since.
+				Poll::Pending if self.read || (self.largest.is_some() && self.passed >= self.largest) => break,
+				Poll::Pending => return Poll::Pending,
+			}
+		}
+		let Some(group) = &mut self.group else {
+			return Poll::Ready(Ok(None));
+		};
+		let start = group.start;
+		let frame = ready!(group.poll_read_frame(waiter));
+		self.group = None;
+		self.read = true;
+		Poll::Ready(Ok(Some((start, frame))))
+	}
+}
+
+/// Fail with `err` unless the track finished: one that did hands over every group it can before
+/// saying it lacks some.
+fn check_finished(track: &mut track::Ordered, err: moq_net::Error, waiter: &kio::Waiter) -> crate::Result<()> {
+	match track.poll_finished(waiter) {
+		Poll::Ready(Ok(_)) => {
+			tracing::warn!(%err, "reading a catalog's history without the updates that can't be read");
+			Ok(())
+		}
+		_ => Err(err.into()),
+	}
+}
+
+/// The snapshot group `start` carries, or `None` with a warning when it can't be read.
+fn decode<E: CatalogExt>(
+	format: CatalogFormat,
+	base: &moq_net::Path,
+	start: u64,
+	frame: Snapshot,
+) -> Option<moq_json::Timed<Catalog<E>>> {
+	let update = frame.map_err(crate::Error::from).and_then(|frame| {
+		let Some(frame) = frame else {
+			return Ok(None);
+		};
+		let catalog = match format {
+			CatalogFormat::Hang => Catalog::from_slice(&frame.payload)?,
+			CatalogFormat::Msf => super::msf::decode(&frame.payload, base)?.0,
+		};
+		Ok(Some(moq_json::Timed::new(catalog, frame.timestamp)))
+	});
+	update.unwrap_or_else(|err: crate::Error| {
+		tracing::warn!(update = start, %err, "skipping a catalog update that can't be read");
+		None
+	})
+}
+
 impl<E: CatalogExt> History<E> {
 	/// Read the catalog track advertised by `format` from the update in force at `span.start`, or
 	/// the oldest without one, through the one in force at `span.end`, or the newest without one.
 	/// An update that can't be read is left out. When that is the first, reading starts further back.
+	///
+	/// A scale-less catalog track (`Info::timescale == None`) has no timeline, so `span` is ignored
+	/// and only its newest update is read.
 	pub fn new(
 		broadcast: &moq_net::broadcast::Consumer,
 		format: CatalogFormat,
@@ -118,8 +238,11 @@ impl<E: CatalogExt> History<E> {
 				State::Failed(err) => return Poll::Ready(Err(err.clone())),
 				State::Done => return Poll::Ready(Ok(None)),
 				State::Info { track, info, span } => {
-					let scale = ready!(info.poll_ok(waiter))?.timescale;
-					let at = |time: Option<Timestamp>| Some(time?.convert(scale?).ok()?.value());
+					let Some(scale) = ready!(info.poll_ok(waiter))?.timescale else {
+						self.state = Newest::subscribe(track);
+						continue;
+					};
+					let at = |time: Option<Timestamp>| Some(time?.convert(scale).ok()?.value());
 					let start = at(span.start).filter(|at| *at > 0);
 					let seek = Seek {
 						track: track.clone(),
@@ -127,9 +250,22 @@ impl<E: CatalogExt> History<E> {
 						end: at(span.end),
 						at: start,
 						// A second.
-						back: scale.map_or(1, u64::from),
+						back: u64::from(scale),
 					};
 					self.state = seek.subscribe();
+				}
+				State::SubscribingNewest(subscribing) => {
+					let track = ready!(subscribing.poll_ok(waiter))?.ordered();
+					self.state = State::Newest(Newest::new(track));
+				}
+				State::Newest(newest) => {
+					let Some((start, frame)) = ready!(newest.poll_read(waiter))? else {
+						self.state = State::Done;
+						continue;
+					};
+					if let Some(update) = decode(self.format, &self.base, start, frame) {
+						return Poll::Ready(Ok(Some(update)));
+					}
 				}
 				State::Subscribing(_, subscribing) => {
 					let track = ready!(subscribing.poll_ok(waiter))?.ordered();
@@ -173,13 +309,7 @@ impl<E: CatalogExt> History<E> {
 							}
 							Poll::Ready(Ok(Some(_))) => continue,
 							Poll::Ready(Ok(None)) => {}
-							// A finished track hands over every group it can before saying it lacks some.
-							Poll::Ready(Err(err)) => match track.poll_finished(waiter) {
-								Poll::Ready(Ok(_)) => {
-									tracing::warn!(%err, "reading a catalog's history without the updates that can't be read");
-								}
-								_ => return Poll::Ready(Err(err.into())),
-							},
+							Poll::Ready(Err(err)) => check_finished(track, err, waiter)?,
 							Poll::Pending => return Poll::Pending,
 						}
 						self.state = match seek.take() {
@@ -193,30 +323,14 @@ impl<E: CatalogExt> History<E> {
 					let frame = ready!(reading.poll_read_frame(waiter));
 					*group = None;
 					*last = Some(start);
-					let update = frame.map_err(crate::Error::from).and_then(|frame| {
-						let Some(frame) = frame else {
-							return Ok(None);
-						};
-						let catalog = match self.format {
-							CatalogFormat::Hang => Catalog::from_slice(&frame.payload)?,
-							CatalogFormat::Msf => super::msf::decode(&frame.payload, &self.base)?.0,
-						};
-						Ok(Some(moq_json::Timed::new(catalog, frame.timestamp)))
-					});
-					match update {
-						Ok(Some(update)) => {
-							if let Some(seek) = seek.take()
-								&& seek.is_short(Some(start))
-							{
-								self.state = seek.step();
-								continue;
-							}
-							return Poll::Ready(Ok(Some(update)));
+					if let Some(update) = decode(self.format, &self.base, start, frame) {
+						if let Some(seek) = seek.take()
+							&& seek.is_short(Some(start))
+						{
+							self.state = seek.step();
+							continue;
 						}
-						Ok(None) => {}
-						Err(err) => {
-							tracing::warn!(update = start, %err, "skipping a catalog update that can't be read")
-						}
+						return Poll::Ready(Ok(Some(update)));
 					}
 				}
 			}
