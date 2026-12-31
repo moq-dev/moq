@@ -373,6 +373,44 @@ fn without_a_clock_only_a_window_past_the_bound_skips() {
 		(bound - 480..=bound).contains(&lag),
 		"back to the bound {bound}, at {lag}"
 	);
+
+	// A later burst is a separate depth trim, even though no clocked episode
+	// ever cleared `skipping` between the two reads.
+	fill(&mut prod, &cons, bound + 2 * window as i64);
+	let read = pull(&mut cons, &mut out, base + Duration::from_millis(20));
+	assert!(matches!(read, Read::Trimmed { .. }), "{read:?}");
+	assert_eq!(cons.skips(), 2, "each unclocked depth trim is counted");
+}
+
+/// Two recovered clocked outages are separate episodes even when no on-time
+/// read runs between them.
+#[test]
+fn recovered_clocked_outages_each_count_a_skip_episode() {
+	let rate = 48_000;
+	let (mut prod, mut cons, pcm) = tone(rate, Duration::ZERO);
+	let mut out = vec![0.0; 480 * STEREO];
+	let mut now = 0usize;
+
+	for _ in 0..100 {
+		assert_eq!(prod.push(&pcm), Push::Ok);
+	}
+	prod.due_frame(prod.head(), 0);
+	assert_eq!(cons.read_at_frame(&mut out, now, 480, 480), Read::Ok);
+	now += 48_000;
+
+	for _ in 0..2 {
+		assert_eq!(prod.push(&pcm), Push::Ok);
+		let at = prod
+			.head()
+			.wrapping_add(now)
+			.wrapping_sub(cons.playhead())
+			.saturating_sub(24_000);
+		prod.due_frame(at, 0);
+		let read = cons.read_at_frame(&mut out, now, 480, 480);
+		assert!(matches!(read, Read::Trimmed { .. }));
+		now += 480;
+	}
+	assert_eq!(cons.skips(), 2, "each recovered outage is a separate episode");
 }
 
 /// Reads are placed where they sound, so the queue holds the target less

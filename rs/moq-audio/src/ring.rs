@@ -1018,10 +1018,13 @@ impl Consumer {
 		// Snapping through received audio lands on the clock, even if nothing is
 		// left to play: what arrives late next is the stretch's, not another snap.
 		self.join(true);
-		if !self.skipping {
+		let clocked = self.shared.clocked.load(Ordering::Acquire);
+		if !clocked || !self.skipping {
 			self.skips += 1;
-			self.skipping = true;
 		}
+		// Keep an unfinished clocked catch-up in the same episode. Once the
+		// discarded audio reaches the clock's bound, the next outage is new.
+		self.skipping = clocked && self.lag(0).0 > bound;
 		self.trimmed += pushed as u64;
 		available - self.available()
 	}

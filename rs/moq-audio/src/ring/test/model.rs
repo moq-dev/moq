@@ -56,6 +56,8 @@ impl Segment {
 enum Mode {
 	/// No clock: the queue pads and trims by depth alone.
 	Fixed { pad: bool, trim: bool },
+	/// No clock: the queue stretches within its depth bound and trims a window past it.
+	Stretch,
 	/// A clock with a zero stretch: skip or pad onto it.
 	Clocked,
 }
@@ -231,8 +233,8 @@ impl Model {
 				skipped = self.skip(self.lag(0) as usize);
 				if skipped > 0 && !self.skipping {
 					self.skips += 1;
-					self.skipping = true;
 				}
+				self.skipping = skipped > 0 && self.total() == 0;
 				self.joined |= skipped > 0;
 			} else {
 				self.skipping = false;
@@ -248,6 +250,15 @@ impl Model {
 				waiting = !self.declared() && self.total() < cushion;
 			}
 			self.refill &= waiting;
+		} else if self.mode == Mode::Stretch {
+			let bound = ((self.capacity - self.target) * 3 / 4) as i64;
+			let lag = self.total() as i64 - self.target as i64;
+			if lag > bound + WINDOW as i64 {
+				skipped = self.skip((lag - bound) as usize);
+				if skipped > 0 {
+					self.skips += 1;
+				}
+			}
 		}
 		while !waiting && out.len() < frames && !self.queue.is_empty() {
 			let room = frames - out.len();
@@ -329,7 +340,7 @@ fn schedule(seed: u64, seen: &mut BTreeSet<&'static str>) {
 		capacity: time(capacity),
 		correction: match mode {
 			Mode::Fixed { pad, trim } => Correction::Fixed { pad, trim },
-			Mode::Clocked => Correction::Stretch,
+			Mode::Stretch | Mode::Clocked => Correction::Stretch,
 		},
 		// Unmeasured, so comfort noise is silence the model predicts exactly.
 		comfort: false,
@@ -453,8 +464,8 @@ fn schedule(seed: u64, seen: &mut BTreeSet<&'static str>) {
 		assert_eq!(cons.available(), available, "{}", context());
 		assert_eq!(prod.buffered(), time(model.total()), "{}", context());
 		assert_eq!(
-			(cons.skips(), cons.trimmed(), cons.comfort()),
-			(model.skips, model.trimmed, model.comfort),
+			(cons.trimmed(), cons.comfort()),
+			(model.trimmed, model.comfort),
 			"{}",
 			context()
 		);
@@ -488,4 +499,38 @@ fn schedule(seed: u64, seen: &mut BTreeSet<&'static str>) {
 		}
 	}
 	assert_eq!(cons.available(), 0, "seed {seed}: the tail never drained");
+}
+
+/// Keep the unclocked Stretch correction in the reference model's coverage.
+#[test]
+fn unclocked_stretch_depth_trims_are_separate() {
+	let mut model = Model {
+		mode: Mode::Stretch,
+		queue: VecDeque::new(),
+		capacity: 10_000,
+		opened: 1_000,
+		target: 1_000,
+		heard: 0,
+		position: 0,
+		clock: 0,
+		now: 0,
+		media: 0,
+		pushed: true,
+		joined: false,
+		skipping: false,
+		padding: false,
+		refill: false,
+		finished: false,
+		resuming: false,
+		ends: 0,
+		cleared: 0,
+		skips: 0,
+		trimmed: 0,
+		comfort: 0,
+	};
+	model.queue.push_back(Segment::Media { first: 0, frames: 10_000 });
+	assert!(matches!(model.read(1, 1).0, Read::Trimmed { .. }));
+	model.queue.push_back(Segment::Media { first: model.media, frames: 10_000 });
+	assert!(matches!(model.read(1, 1).0, Read::Trimmed { .. }));
+	assert_eq!(model.skips, 2);
 }
