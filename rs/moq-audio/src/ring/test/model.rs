@@ -77,6 +77,8 @@ struct Model {
 	media: usize,
 	pushed: bool,
 	joined: bool,
+	/// Whether the last skip has yet to reach audio on the clock.
+	skipping: bool,
 	padding: bool,
 	refill: bool,
 	finished: bool,
@@ -205,7 +207,6 @@ impl Model {
 		if dropped == 0 {
 			return 0;
 		}
-		self.skips += 1;
 		self.trimmed += dropped as u64;
 		before - self.total()
 	}
@@ -229,7 +230,16 @@ impl Model {
 			let bound = if self.joined { WINDOW } else { HOP } as i64;
 			if self.lag(0) > bound && !self.finished && !self.declared() {
 				skipped = self.skip(self.lag(0) as usize);
+				if skipped > 0 && !self.skipping {
+					self.skips += 1;
+				}
+				if skipped > 0 {
+					// Caught up with audio left to play, so the next outage is new.
+					self.skipping = self.lag(0) > WINDOW as i64 || self.total() == 0;
+				}
 				self.joined |= skipped > 0;
+			} else if self.finished || self.declared() {
+				self.skipping = false;
 			}
 			let lead = -self.lag(0);
 			let refilling = self.refill && !self.finished;
@@ -254,6 +264,9 @@ impl Model {
 			}
 			let (taken, pushed) = self.take(room, Some(&mut out));
 			self.joined |= pushed && taken > 0;
+			if pushed && taken > 0 && self.lag(out.len()) <= WINDOW as i64 {
+				self.skipping = false;
+			}
 		}
 		let filled = out.len();
 		out.resize(frames, 0.0);
@@ -345,6 +358,7 @@ fn schedule(seed: u64, seen: &mut BTreeSet<&'static str>) {
 		media: 0,
 		pushed: false,
 		joined: false,
+		skipping: false,
 		padding: false,
 		refill: false,
 		finished: false,
@@ -481,4 +495,48 @@ fn schedule(seed: u64, seen: &mut BTreeSet<&'static str>) {
 		}
 	}
 	assert_eq!(cons.available(), 0, "seed {seed}: the tail never drained");
+}
+
+/// The real ring counts every unclocked Stretch depth trim, including after a
+/// previous trim has set its clocked episode flag.
+#[test]
+fn unclocked_stretch_depth_trims_are_separate() {
+	let rate = 48_000;
+	let (mut prod, mut cons) = channel(
+		2,
+		rate,
+		rate,
+		Config {
+			latency: Duration::from_millis(10),
+			capacity: Duration::from_secs(3),
+			correction: Correction::Stretch,
+			comfort: true,
+		},
+	);
+	cons.start();
+	let pcm = vec![0.25; 480 * 2];
+	let mut out = vec![0.0; 480 * 2];
+	let base = prod.base;
+	let fill = |prod: &mut Producer, cons: &Consumer, lag: i64| {
+		let mut left = (lag - cons.lag(0).0) as usize;
+		while left > 0 {
+			let frames = left.min(pcm.len() / 2);
+			assert_eq!(prod.push(&pcm[..frames * 2]), Push::Ok);
+			left -= frames;
+		}
+	};
+	let bound = cons.lag(0).1;
+	fill(
+		&mut prod,
+		&cons,
+		bound + 2 * cons.stretch.as_ref().unwrap().window as i64,
+	);
+	assert!(matches!(pull(&mut cons, &mut out, base), Read::Trimmed { .. }));
+	fill(
+		&mut prod,
+		&cons,
+		bound + 2 * cons.stretch.as_ref().unwrap().window as i64,
+	);
+	assert!(matches!(pull(&mut cons, &mut out, base), Read::Trimmed { .. }));
+	assert_eq!(cons.skips(), 2);
 }

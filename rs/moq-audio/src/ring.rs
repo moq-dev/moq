@@ -257,6 +257,7 @@ pub(crate) fn channel(channels: usize, input_rate: u32, output_rate: u32, config
 		padding: false,
 		joined: false,
 		skips: 0,
+		skipping: false,
 		trimmed: 0,
 		accelerated: 0,
 		shared,
@@ -781,8 +782,11 @@ pub(crate) struct Consumer {
 	/// onto it. Until then, nothing trailing the clock was heard, so a join
 	/// lands on it past one hop either way rather than at the bound.
 	joined: bool,
-	/// Times [`Read::Trimmed`] was returned, ever.
+	/// Trims that discarded pushed audio, ever: each unclocked trim, and each
+	/// continuous late episode of clocked catch-up, however many reads it spans.
 	skips: u64,
+	/// Whether a clocked catch-up is already being counted as one skip episode.
+	skipping: bool,
 	/// Received frames [`Read::Trimmed`] discarded, ever.
 	trimmed: u64,
 	/// Frames the stretch removed by speeding up, ever.
@@ -980,6 +984,7 @@ impl Consumer {
 			return 0;
 		};
 		if self.shared.finished.load(Ordering::Relaxed) || self.declared() {
+			self.skipping = false;
 			return 0;
 		}
 		let (lag, bound) = self.lag(0);
@@ -996,6 +1001,9 @@ impl Consumer {
 			0
 		};
 		if late == 0 {
+			if !self.shared.clocked.load(Ordering::Acquire) {
+				self.skipping = false;
+			}
 			return 0;
 		}
 		// Discarding plays out a crossfade in progress, which lands the playhead
@@ -1013,7 +1021,13 @@ impl Consumer {
 		// Snapping through received audio lands on the clock, even if nothing is
 		// left to play: what arrives late next is the stretch's, not another snap.
 		self.join(true);
-		self.skips += 1;
+		let clocked = self.shared.clocked.load(Ordering::Acquire);
+		if !clocked || !self.skipping {
+			self.skips += 1;
+		}
+		// Keep an unfinished clocked catch-up in the same episode. Once the
+		// discarded audio reaches the clock's bound, the next outage is new.
+		self.skipping = clocked && (self.lag(0).0 > bound.max(window as i64) || self.available() == 0);
 		self.trimmed += pushed as u64;
 		available - self.available()
 	}
@@ -1193,6 +1207,14 @@ impl Consumer {
 				output[done..done + frames * channels].fill(0.);
 			}
 			self.join(self.staged == Staged::Media);
+			if self.staged == Staged::Media && self.shared.clocked.load(Ordering::Acquire) {
+				// The playhead is already past these frames, so the clock must be too.
+				let (lag, bound) = self.lag(padded + done / channels + frames);
+				let window = self.stretch.as_ref().map_or(0, |stretch| stretch.window);
+				if lag <= bound.max(window as i64) {
+					self.skipping = false;
+				}
+			}
 			if self.measure && self.staged == Staged::Media {
 				self.comfort.played(&output[done..done + frames * channels]);
 			}
@@ -1300,7 +1322,9 @@ impl Consumer {
 		self.comfort.filled()
 	}
 
-	/// Times the queue was trimmed back to its latency, ever.
+	/// Trims that discarded pushed audio, ever. Each unclocked trim back to the
+	/// latency counts. A clocked catch-up counts once per continuous late
+	/// episode, however many reads it spans.
 	pub(crate) fn skips(&self) -> u64 {
 		self.skips
 	}

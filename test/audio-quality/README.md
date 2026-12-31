@@ -480,8 +480,9 @@ output. The player's own count, which its stats panel shows, is read alongside:
   re-stalled to wait for a cushion, plus each quantum it filled only part-way. The tap files the quanta after a
   run-dry as stalled time, so `underruns` leaves those out and this counts them. Unset natively.
 - `player_skips`: `audio.out.stats.skips`, each jump that dropped buffered audio rather than playing
-  it faster. Speeding up is not a skip. Natively, each skip of the ring past its bound, and each
-  run of consecutive frames a full ring refused.
+  it faster. Speeding up is not a skip. Natively, each continuous late episode the ring skips
+  through past its bound, however many reads it spans, and each run of consecutive frames a full
+  ring refused.
 - `underruns`: quanta the ring filled only partly, or not at all, while playing.
 - `short_quanta`: the underruns that were partly filled: the ring ran dry part-way through.
 - `underrun_episodes`: maximal runs of consecutive underruns, one audible gap each.

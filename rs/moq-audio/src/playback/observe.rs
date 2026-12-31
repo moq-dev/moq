@@ -71,7 +71,9 @@ pub struct Observation {
 	/// Device time filled with comfort noise for a silence the publisher
 	/// declared, since the first audible quantum.
 	pub comfort: Duration,
-	/// Times a sink being written had its queue trimmed back to its latency.
+	/// Times a sink being written discarded queued audio to catch up. Without a
+	/// clock, each trim back to its latency counts. On a clock, a catch-up counts
+	/// once per continuous late episode, however many reads it spans.
 	pub skips: u64,
 	/// Written audio discarded unplayed to bring a sink's queue back down to
 	/// its latency, summed over the sinks being written. A sink's opening

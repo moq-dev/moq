@@ -59,7 +59,8 @@ pub struct Observation {
 	/// device's own skips are its `playback::Observation`'s. Silence that filled a hole in
 	/// the media counts too.
 	pub trimmed: Duration,
-	/// Spells of discarding: each one jump, however many frames it spans.
+	/// Spells of discarding, however many frames each spans. Skipping onto the clock
+	/// counts once per continuous late episode, however many reads it spans.
 	pub skips: u64,
 	/// Utterances started after a declared silence, including any the
 	/// [`Observer`]'s queue dropped.

@@ -293,6 +293,56 @@ fn a_snap_lands_on_the_clock_from_inside_a_crossfade() {
 	}
 }
 
+/// A backlog that arrives in several packets during one outage is one catch-up jump. A later
+/// outage after the reader reaches the clock starts a new jump.
+#[test]
+fn a_clocked_catch_up_counts_one_skip_episode() {
+	let rate = 48_000;
+	let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(50));
+	let mut out = vec![0.0; 480 * STEREO];
+	let mut now = 0usize;
+
+	for _ in 0..8 {
+		assert_eq!(prod.push(&pcm), Push::Ok);
+	}
+	prod.due_frame(prod.head(), 9_600);
+	assert_eq!(cons.read_at_frame(&mut out, now, 480, 480), Read::Ok);
+	now += 48_000;
+
+	for _ in 0..3 {
+		assert_eq!(prod.push(&pcm), Push::Ok);
+		let late = 24_000;
+		let at = prod
+			.head()
+			.wrapping_add(now)
+			.wrapping_sub(cons.playhead())
+			.saturating_sub(late);
+		prod.due_frame(at, 9_600);
+		let _ = cons.read_at_frame(&mut out, now, 480, 480);
+		now += 480;
+	}
+	assert_eq!(cons.skips(), 1, "one outage must count one skip episode");
+
+	// Bring the clock back to the reader. The next late packet is a new episode.
+	for _ in 0..8 {
+		assert_eq!(prod.push(&pcm), Push::Ok);
+	}
+	let at = prod.head().wrapping_add(now).wrapping_sub(cons.playhead());
+	prod.due_frame(at, 9_600);
+	let _ = cons.read_at_frame(&mut out, now, 480, 480);
+	assert_eq!(cons.skips(), 1, "reaching the clock clears the episode");
+
+	assert_eq!(prod.push(&pcm), Push::Ok);
+	let at = prod
+		.head()
+		.wrapping_add(now)
+		.wrapping_sub(cons.playhead())
+		.saturating_sub(24_000);
+	prod.due_frame(at, 9_600);
+	let _ = cons.read_at_frame(&mut out, now, 480, 480);
+	assert_eq!(cons.skips(), 2, "a later outage must count separately");
+}
+
 /// Without a clock, a level up to a window past the bound is the stretch's
 /// to play down; past that it skips back to the bound, so a writer hovering
 /// at the bound never skips a few frames every callback.
@@ -326,6 +376,98 @@ fn without_a_clock_only_a_window_past_the_bound_skips() {
 		(bound - 480..=bound).contains(&lag),
 		"back to the bound {bound}, at {lag}"
 	);
+
+	// A later burst is a separate depth trim, even though no clocked episode
+	// ever cleared `skipping` between the two reads.
+	fill(&mut prod, &cons, bound + 2 * window as i64);
+	let read = pull(&mut cons, &mut out, base + Duration::from_millis(20));
+	assert!(matches!(read, Read::Trimmed { .. }), "{read:?}");
+	assert_eq!(cons.skips(), 2, "each unclocked depth trim is counted");
+}
+
+/// Put the clock `lag` frames ahead of a reader at `now`, with the stretch off.
+fn trail(prod: &mut Producer, cons: &Consumer, now: usize, lag: usize) {
+	let on_time = prod.head().wrapping_add(now).wrapping_sub(cons.playhead());
+	prod.due_frame(on_time.wrapping_sub(lag), 0);
+}
+
+/// Two recovered clocked outages are separate episodes even when no on-time
+/// read runs between them: the read that catches up ends its own episode.
+#[test]
+fn recovered_clocked_outages_each_count_a_skip_episode() {
+	let (mut prod, mut cons, pcm) = tone(48_000, Duration::ZERO);
+	let mut out = vec![0.0; 480 * STEREO];
+	for _ in 0..100 {
+		assert_eq!(prod.push(&pcm), Push::Ok);
+	}
+
+	for outage in 1..=2 {
+		let now = outage * 480;
+		trail(&mut prod, &cons, now, 24_000);
+		let read = cons.read_at_frame(&mut out, now, 480, 480);
+		assert_eq!(read, Read::Trimmed { frames: 24_000 });
+		assert!(cons.available() > 0, "outage {outage} must leave audio to recover on");
+		assert_eq!(
+			cons.skips(),
+			outage as u64,
+			"each recovered outage is a separate episode"
+		);
+	}
+}
+
+/// Callbacks that find nothing queued while the reader still trails the clock
+/// do not end the episode: the next late packet is the same outage.
+#[test]
+fn dry_callbacks_keep_an_unfinished_catch_up_in_one_episode() {
+	let (mut prod, mut cons, pcm) = tone(48_000, Duration::ZERO);
+	let mut out = vec![0.0; 480 * STEREO];
+	let mut now = 0;
+	assert_eq!(prod.push(&pcm), Push::Ok);
+	trail(&mut prod, &cons, now, 24_000);
+
+	// Each packet is far behind the clock, so catching up discards it whole.
+	for packet in 0..3 {
+		if packet > 0 {
+			assert_eq!(prod.push(&pcm), Push::Ok);
+		}
+		for _ in 0..2 {
+			let read = cons.read_at_frame(&mut out, now, 480, 480);
+			assert_eq!(read, Read::Underflow { frames: 0 });
+			assert_eq!(cons.available(), 0);
+			now += 480;
+		}
+		assert_eq!(cons.skips(), 1, "packet {packet} is still the first outage");
+	}
+	assert_eq!(cons.trimmed(), 3 * 960, "every packet was discarded");
+}
+
+/// A push can land between a callback's skip and its fill, which then plays
+/// audio still past the bound. The frames it played count towards how late it
+/// is, so it does not end the episode and the next skip is the same outage.
+#[test]
+fn a_push_racing_a_late_callback_keeps_its_skip_episode() {
+	let (mut prod, mut cons, pcm) = tone(48_000, Duration::ZERO);
+	let window = cons.stretch.as_ref().unwrap().window;
+	let mut out = vec![0.0; 480 * STEREO];
+	assert_eq!(prod.push(&pcm), Push::Ok);
+	trail(&mut prod, &cons, 0, 24_000);
+	assert_eq!(cons.read_at_frame(&mut out, 0, 480, 480), Read::Underflow { frames: 0 });
+	assert_eq!(cons.skips(), 1);
+
+	// Late by less than a callback past the window, so forgetting the frames
+	// this callback plays would read as caught up.
+	let now = 480;
+	trail(&mut prod, &cons, now, window + 240);
+	cons.now = now;
+	assert_eq!(cons.skip(cons.joined), 0, "nothing is queued to skip yet");
+	for _ in 0..5 {
+		assert_eq!(prod.push(&pcm), Push::Ok);
+	}
+	assert_eq!(cons.fill(&mut out, 0), out.len());
+
+	let read = cons.read_at_frame(&mut out, now + 480, 480, 480);
+	assert_eq!(read, Read::Trimmed { frames: window + 240 });
+	assert_eq!(cons.skips(), 1, "the outage never ended");
 }
 
 /// Reads are placed where they sound, so the queue holds the target less
