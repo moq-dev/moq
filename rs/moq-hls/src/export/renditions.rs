@@ -153,6 +153,7 @@ pub(crate) struct Producer {
 #[derive(Default)]
 struct State {
 	renditions: BTreeMap<Key, Arc<Rendition>>,
+	warned_windows: BTreeSet<Key>,
 	sync: Option<hang::catalog::Timeline>,
 	/// The latest catalog, retained while root watching is deferred so its unmetered holds can
 	/// start with the first live request.
@@ -190,6 +191,21 @@ impl State {
 	/// Whether no catalog update has listed a rendition here, not even one since emptied.
 	fn is_unlisted(&self) -> bool {
 		self.listed().0.is_empty() && self.emptied.is_none()
+	}
+}
+
+/// Whether a windowed row must be excluded before it becomes a rendition identity.
+fn skip_windowed(start: Option<u64>, end: Option<u64>, live_kind: bool, existing: bool) -> bool {
+	end.is_some() && !existing && (start.is_none() || live_kind)
+}
+
+fn end_only(start: Option<u64>, end: Option<u64>) -> bool {
+	start.is_none() && end.is_some()
+}
+
+fn warn_windowed(warned: &mut BTreeSet<Key>, key: &Key, start: Option<u64>, end: Option<u64>) {
+	if warned.insert(key.clone()) {
+		tracing::warn!(rendition = %key.1, ?start, ?end, "ignoring windowed rendition in HLS export");
 	}
 }
 
@@ -1067,6 +1083,26 @@ impl Producer {
 
 		let mut live = catalog.clone();
 		live.retain_current();
+		let listed_keys: BTreeSet<Key> = catalog
+			.video
+			.renditions
+			.keys()
+			.map(|name| (Kind::Video, name.clone()))
+			.chain(catalog.audio.renditions.keys().map(|name| (Kind::Audio, name.clone())))
+			.chain(catalog.text.renditions.keys().map(|name| (Kind::Text, name.clone())))
+			.collect();
+		current.warned_windows.retain(|key| listed_keys.contains(key));
+		let live_video = catalog
+			.video
+			.renditions
+			.values()
+			.any(|config| config.enabled && config.end.is_none());
+		let live_audio = catalog
+			.audio
+			.renditions
+			.values()
+			.any(|config| config.enabled && config.end.is_none());
+		let live_text = catalog.text.renditions.values().any(|config| config.end.is_none());
 		let mut added = Vec::new();
 		let mut started = Vec::new();
 		let video = catalog.video.renditions.iter().filter(|_| interval.is_some());
@@ -1080,6 +1116,14 @@ impl Producer {
 				continue;
 			}
 			let key = (Kind::Video, name.clone());
+			let existing = current.renditions.contains_key(&key);
+			if end_only(video.start, video.end) || skip_windowed(video.start, video.end, live_video, existing) {
+				warn_windowed(&mut current.warned_windows, &key, video.start, video.end);
+				if let Some(rendition) = current.renditions.get(&key) {
+					rendition.refresh(Metadata::from(video).current(false));
+				}
+				continue;
+			}
 			if let Some(rendition) = current.renditions.get(&key) {
 				// Survived the stale pass, so it decodes the same: keep its window, its cached
 				// init segment and its media sequence, and just take the new bitrate, framerate,
@@ -1105,6 +1149,14 @@ impl Producer {
 				continue;
 			}
 			let key = (Kind::Audio, name.clone());
+			let existing = current.renditions.contains_key(&key);
+			if end_only(audio.start, audio.end) || skip_windowed(audio.start, audio.end, live_audio, existing) {
+				warn_windowed(&mut current.warned_windows, &key, audio.start, audio.end);
+				if let Some(rendition) = current.renditions.get(&key) {
+					rendition.refresh(Metadata::from(audio).current(false));
+				}
+				continue;
+			}
 			if let Some(rendition) = current.renditions.get(&key) {
 				let was_autoselect = rendition.autoselect();
 				rendition.refresh(Metadata::from(audio).current(live.audio.renditions.contains_key(name)));
@@ -1132,6 +1184,14 @@ impl Producer {
 				continue;
 			}
 			let key = (Kind::Text, name.clone());
+			let existing = current.renditions.contains_key(&key);
+			if end_only(text.start, text.end) || skip_windowed(text.start, text.end, live_text, existing) {
+				warn_windowed(&mut current.warned_windows, &key, text.start, text.end);
+				if let Some(rendition) = current.renditions.get(&key) {
+					rendition.refresh(Metadata::from(text).current(false));
+				}
+				continue;
+			}
 			if let Some(rendition) = current.renditions.get(&key) {
 				rendition.refresh(Metadata::from(text).current(live.text.renditions.contains_key(name)));
 				rendition.refresh_text(text);
@@ -1295,6 +1355,29 @@ mod test;
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn hls_window_filter_keeps_open_turns_and_finished_vod() {
+		assert!(!skip_windowed(None, None, true, false));
+		assert!(!skip_windowed(Some(1_600), None, true, false));
+		assert!(skip_windowed(None, Some(1_200), true, false));
+		assert!(skip_windowed(Some(0), Some(1_200), true, false));
+		assert!(!skip_windowed(Some(0), Some(1_200), false, false));
+	}
+
+	#[test]
+	fn hls_window_filter_keeps_a_finished_rendition_in_place() {
+		assert!(!skip_windowed(None, Some(1_200), true, true));
+	}
+
+	#[test]
+	fn hls_window_warning_is_deduplicated_by_kind_and_name() {
+		let mut warned = BTreeSet::new();
+		let key = (Kind::Audio, "first".to_string());
+		warn_windowed(&mut warned, &key, Some(0), Some(1_200));
+		warn_windowed(&mut warned, &key, Some(0), Some(1_200));
+		assert_eq!(warned.len(), 1);
+	}
 
 	/// A set whose catalog closed before its first snapshot answers a lookup instead of
 	/// locking its state a second time.
