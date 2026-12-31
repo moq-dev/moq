@@ -1,7 +1,8 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are literal strings.
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, relative, resolve } from "node:path";
 import { changedPins, keepEvidence, remeasure } from "./remeasure";
 
 test("only packages pinned by a break trigger measurement", () => {
@@ -14,8 +15,7 @@ test("only packages pinned by a break trigger measurement", () => {
 });
 
 test("kept evidence is the logs and the matrix inputs, not build output", () => {
-	mkdirSync(".tmp", { recursive: true });
-	const directory = mkdtempSync(resolve(".tmp/remeasure-test-"));
+	const directory = mkdtempSync(join(tmpdir(), "moq-remeasure-test-"));
 	const runs = `${directory}/runs`;
 	const kept = [
 		"wire-compat-a/versions.json",
@@ -106,8 +106,7 @@ test("publishing attempts remeasure even after a partial publish fails", async (
 });
 
 test("generated PR preserves the resolver report and credits the workflow", () => {
-	mkdirSync(".tmp", { recursive: true });
-	const directory = mkdtempSync(resolve(".tmp/remeasure-test-"));
+	const directory = mkdtempSync(join(tmpdir(), "moq-remeasure-test-"));
 	const report =
 		"draft: still fails in 1 of 2 cells; re-pinned\n  session/lite-07/current/released\nold: no longer fails in 3 cells; deleted\n";
 	try {
@@ -145,8 +144,7 @@ test("generated PR preserves the resolver report and credits the workflow", () =
 });
 
 test("a failed measurement still keeps its logs and none of its binaries", () => {
-	mkdirSync(".tmp", { recursive: true });
-	const directory = mkdtempSync(resolve(".tmp/remeasure-test-"));
+	const directory = mkdtempSync(join(tmpdir(), "moq-remeasure-test-"));
 	try {
 		mkdirSync(`${directory}/test/interop/compat`, { recursive: true });
 		writeFileSync(`${directory}/test/interop/compat/planned-breaks.json`, "{}");
