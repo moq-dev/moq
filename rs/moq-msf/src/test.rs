@@ -537,6 +537,17 @@ fn wide_numbers_are_bounded() {
 	}
 }
 
+#[test]
+fn framerates_are_positive_and_finite() {
+	for value in ["0", "-1", "null", "1e400"] {
+		let json =
+			format!(r#"{{"version":"draft-01","tracks":[{{"name":"v","packaging":"loc","framerate":{value}}}]}}"#);
+		Catalog::<()>::from_str(&json).expect_err(value);
+	}
+	let json = r#"{"version":"draft-01","tracks":[{"name":"v","packaging":"loc","framerate":30}]}"#;
+	assert_eq!(Catalog::<()>::from_str(json).unwrap().tracks[0].framerate, Some(30.0));
+}
+
 /// A fractional duration keeps its value and its text across a rewrite.
 #[test]
 fn fractional_durations_are_stable() {

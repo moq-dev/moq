@@ -94,6 +94,8 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	dropped_metadata: u64,
 	/// The last `onMetaData`, for the default tracks configured after it.
 	metadata: super::metadata::Metadata,
+	/// Most recent unwrapped FLV millisecond timestamp. FLV carries only 32 bits.
+	timestamp: Option<u64>,
 
 	/// Demuxed video tracks keyed by RTMP track id (legacy / single-track tags use
 	/// [`DEFAULT_TRACK_ID`]).
@@ -264,6 +266,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			header_seen: false,
 			dropped_metadata: 0,
 			metadata: Default::default(),
+			timestamp: None,
 			video: BTreeMap::new(),
 			audio: BTreeMap::new(),
 			finished_hold: None,
@@ -331,10 +334,13 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// The header is tiny in practice (9 bytes). Cap it so a crafted offset
 			// can't force unbounded buffering before the first tag is reached.
 			ensure!(data_offset <= MAX_DATA_OFFSET, "FLV data offset too large");
-			if self.buffer.len() < data_offset + PREV_TAG_SIZE_LEN {
+			let header_end = data_offset
+				.checked_add(PREV_TAG_SIZE_LEN)
+				.ok_or_else(|| super::Error::Malformed("FLV data offset overflow".into()))?;
+			if self.buffer.len() < header_end {
 				return Ok(());
 			}
-			self.buffer.advance(data_offset + PREV_TAG_SIZE_LEN);
+			self.buffer.advance(header_end);
 			self.header_seen = true;
 		}
 
@@ -347,13 +353,19 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				break;
 			}
 
-			// FLV timestamps are milliseconds: a 24-bit field plus an 8-bit
-			// most-significant extension byte.
-			let timestamp = (read_u24(&self.buffer[4..7]) as u64) | ((self.buffer[7] as u64) << 24);
 			// Taken without a copy and dropped before the next read, which reuses its space: a
 			// frame copies out just its own payload.
 			let tag = self.buffer.split_to(total);
 			let body = &tag[TAG_HEADER_LEN..TAG_HEADER_LEN + data_size];
+			// FLV timestamps are milliseconds: a 24-bit field plus an 8-bit
+			// most-significant extension byte. Sequence headers and metadata do
+			// not advance the media epoch, so only coded media participates in
+			// wrap reconstruction.
+			let raw = (read_u24(&tag[4..7]) as u64) | ((tag[7] as u64) << 24);
+			let timestamp = match coded_media(tag_type, body) {
+				true => self.unwrap_timestamp(raw),
+				false => raw,
+			};
 
 			match tag_type {
 				TAG_VIDEO => self.handle_video(body, timestamp)?,
@@ -372,6 +384,23 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 
 		Ok(())
+	}
+
+	fn unwrap_timestamp(&mut self, raw: u64) -> u64 {
+		const MOD: u64 = 1 << 32;
+		const HALF: u64 = MOD / 2;
+		let Some(previous) = self.timestamp else {
+			self.timestamp = Some(raw);
+			return raw;
+		};
+		let mut timestamp = (previous & !(MOD - 1)) | raw;
+		if timestamp.saturating_add(HALF) < previous {
+			timestamp = timestamp.saturating_add(MOD);
+		} else if timestamp > previous.saturating_add(HALF) && timestamp >= MOD {
+			timestamp = timestamp.saturating_sub(MOD);
+		}
+		self.timestamp = Some(timestamp);
+		timestamp
 	}
 
 	fn handle_video(&mut self, body: &[u8], timestamp: u64) -> crate::Result<()> {
@@ -1060,6 +1089,40 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 }
 
+/// Whether an FLV tag carries a coded media sample whose timestamp advances the media epoch.
+fn coded_media(tag_type: u8, body: &[u8]) -> bool {
+	match tag_type {
+		TAG_VIDEO => {
+			let Some(&first) = body.first() else { return false };
+			if first & VIDEO_EX_HEADER == 0 {
+				return body.get(1).is_some_and(|packet| *packet == AVC_NALU);
+			}
+			let packet = first & 0x0f;
+			if packet == VIDEO_PACKET_MULTITRACK {
+				return body.get(1).is_some_and(|framing| {
+					matches!(*framing & 0x0f, VIDEO_PACKET_CODED_FRAMES | VIDEO_PACKET_CODED_FRAMES_X)
+				});
+			}
+			matches!(packet, VIDEO_PACKET_CODED_FRAMES | VIDEO_PACKET_CODED_FRAMES_X)
+		}
+		TAG_AUDIO => {
+			let Some(&first) = body.first() else { return false };
+			let format = first >> 4;
+			if format == AUDIO_FORMAT_EX {
+				let packet = first & 0x0f;
+				if packet == AUDIO_PACKET_MULTITRACK {
+					return body
+						.get(1)
+						.is_some_and(|framing| *framing & 0x0f == AUDIO_PACKET_CODED_FRAMES);
+				}
+				return packet == AUDIO_PACKET_CODED_FRAMES;
+			}
+			format == AUDIO_FORMAT_MP3 || (format == AUDIO_FORMAT_AAC && body.get(1) == Some(&AAC_RAW))
+		}
+		_ => false,
+	}
+}
+
 /// The multitrack framing common to every track in one tag: the layout and the
 /// real `VideoPacketType`/`AudioPacketType`, plus the shared FourCC (present for
 /// every layout except `ManyTracksManyCodecs`, where each track carries its own).
@@ -1223,4 +1286,21 @@ fn config_from_eac3(frame: &[u8]) -> crate::Result<AudioConfig> {
 		header.sample_rate,
 		header.channel_count,
 	))
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	#[test]
+	fn coded_media_timestamp_unwrap_crosses_the_flv_clock() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut import = Import::new(broadcast, catalog.reserve());
+		assert!(!coded_media(TAG_VIDEO, &[0x17, AVC_SEQUENCE_HEADER]));
+		assert!(coded_media(TAG_VIDEO, &[0x17, AVC_NALU]));
+		assert_eq!(import.unwrap_timestamp(0xffff_ff00), 0xffff_ff00);
+		assert_eq!(import.unwrap_timestamp(0x0000_0100), 0x1_0000_0100);
+	}
 }

@@ -78,13 +78,13 @@ test("Format honors per-frame timescale property", () => {
 });
 
 test("Format rescales a large timestamp exactly", () => {
-	// 2^52 ticks at 90 kHz: the product with 10^6 passes 2^53, which a double would round.
+	// 2^42 ticks at 90 kHz: the product with 10^6 passes 2^53, while the result remains safe.
 	const props = concat(
 		Varint.encode(PROP_TIMESCALE),
 		Varint.encode(90_000),
 		Varint.encode(PROP_TIMESTAMP - PROP_TIMESCALE),
-		Varint.encode(2 ** 52),
+		Varint.encode(2 ** 42),
 	);
 	const [decoded] = new Format().decode(buildFrame(props, new Uint8Array()));
-	expect(decoded.timestamp).toEqual(Duration.micros(Number((2n ** 52n * 1_000_000n + 45_000n) / 90_000n)));
+	expect(decoded.timestamp).toEqual(Duration.micros(Number((2n ** 42n * 1_000_000n + 45_000n) / 90_000n)));
 });

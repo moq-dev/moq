@@ -237,7 +237,7 @@ struct FlvTrack {
 	/// How long the frames its clock holds keep back a merge.
 	grace: merge::Grace,
 	/// Last authored video DTS, in FLV milliseconds.
-	last_dts: Option<u32>,
+	last_dts: Option<i128>,
 	/// The config record the last sequence-header tag announced.
 	announced: Option<Bytes>,
 	/// Listed renditions whose trial failed: they ran alongside this track or had no more media.
@@ -427,7 +427,7 @@ impl FlvTrack {
 		};
 		let released = (|| {
 			// The leading frames fit at or past the tag clock's zero and above the track's last tag.
-			let floor = self.last_dts.map_or(0, |last| i128::from(last) + 1);
+			let floor = self.last_dts.map_or(0, |last| last + 1);
 			clock.floor(Floor::At(floor - i128::from(shift)));
 			while let Some(((mut arrival, record, bill), dts, pts)) = clock.pop(flush)? {
 				// A tie the clock moved presents on the tick it moved to.
@@ -440,9 +440,10 @@ impl FlvTrack {
 				// Where not even a tick per leading frame fits above the last tag, each still goes a
 				// tick past the one before, as on the inferred clock ([`Self::infer`]).
 				let timestamp = dts + i128::from(shift);
-				let timestamp = (self.last_dts).map_or(timestamp, |last| timestamp.max(i128::from(last) + 1));
-				let timestamp = u32::try_from(timestamp).map_err(|_| Error::TimestampRange)?;
-				self.queue(key, (arrival, record, bill), timestamp, timestamp.into(), shift, jitter)?;
+				let timestamp = (self.last_dts).map_or(timestamp, |last| timestamp.max(last + 1));
+				let timestamp_ms = wrap_timestamp(timestamp)?;
+				self.last_dts = Some(timestamp);
+				self.queue(key, (arrival, record, bill), timestamp_ms, timestamp, shift, jitter)?;
 			}
 			Ok::<_, crate::Error>(())
 		})();
@@ -477,13 +478,15 @@ impl FlvTrack {
 			if !flush {
 				(self.bound).release(&mut arrival.arrived, &mut arrival.read, self.latest);
 			}
-			let floor = self.last_dts.map_or(0, |last| i128::from(last) + 1);
+			let floor = self.last_dts.map_or(0, |last| last + 1);
 			let dts = dts.div_euclid(90) + i128::from(shift);
-			let timestamp = u32::try_from(dts.max(floor)).map_err(|_| Error::TimestampRange)?;
+			let timestamp_abs = dts.max(floor);
+			let timestamp = wrap_timestamp(timestamp_abs)?;
 			let decode = match dts < 0 && !jitter.merges() {
 				true => dts,
-				false => i128::from(timestamp),
+				false => timestamp_abs,
 			};
+			self.last_dts = Some(timestamp_abs);
 			self.queue(key, (arrival, record, bill), timestamp, decode, shift, jitter)?;
 		}
 	}
@@ -499,9 +502,6 @@ impl FlvTrack {
 		shift: u32,
 		jitter: &mut crate::jitter::Buffer<(u8, usize), Tag>,
 	) -> crate::Result<()> {
-		if self.flavor.has_composition_time() {
-			self.last_dts = Some(timestamp);
-		}
 		let presentation = frame_timestamp_ms(&arrival.item, shift)?;
 		let crate::jitter::Arrival {
 			arrived,
@@ -933,12 +933,13 @@ impl<S: Stream> Export<S> {
 							track.infer(key, self.shift, false, &mut self.jitter)?;
 						}
 						None => {
-							let timestamp = frame_timestamp_ms(&arrival.item, self.shift)?;
+							let timestamp_abs = frame_timestamp_ms_absolute(&arrival.item, self.shift)?;
+							let timestamp = wrap_timestamp(timestamp_abs)?;
 							track.queue(
 								key,
 								(arrival, record, bill),
 								timestamp,
-								timestamp.into(),
+								timestamp_abs,
 								self.shift,
 								&mut self.jitter,
 							)?;
@@ -1661,14 +1662,27 @@ fn audio_flavor(config: &hang::catalog::AudioConfig) -> crate::Result<Flavor> {
 
 /// The frame's presentation time on the tag clock, `shift` milliseconds past its own.
 fn frame_timestamp_ms(frame: &Frame, shift: u32) -> crate::Result<u32> {
-	u32::try_from(frame.timestamp.as_millis()?)
-		.ok()
-		.and_then(|pts| pts.checked_add(shift))
-		.ok_or_else(|| Error::TimestampRange.into())
+	let shifted = frame_timestamp_ms_absolute(frame, shift)?;
+	wrap_timestamp(shifted)
+}
+
+fn frame_timestamp_ms_absolute(frame: &Frame, shift: u32) -> crate::Result<i128> {
+	let pts = frame.timestamp.as_millis()?;
+	let shifted = pts.checked_add(u128::from(shift)).ok_or(Error::TimestampRange)?;
+	i128::try_from(shifted).map_err(|_| Error::TimestampRange.into())
+}
+
+fn wrap_timestamp(timestamp: i128) -> crate::Result<u32> {
+	if timestamp < 0 {
+		return Err(Error::TimestampRange.into());
+	}
+	Ok((timestamp as u128 & u128::from(u32::MAX)) as u32)
 }
 
 fn composition_time(pts: u32, dts: u32) -> crate::Result<i32> {
-	let cts = i64::from(pts) - i64::from(dts);
+	// DTS and PTS are independently wrapped 32-bit millisecond clocks. Interpret
+	// their difference in the signed half-range around zero, where FLV's CTS fits.
+	let cts = (i64::from(pts) - i64::from(dts) + (1_i64 << 31)).rem_euclid(1_i64 << 32) - (1_i64 << 31);
 	i32::try_from(cts)
 		.ok()
 		.filter(|cts| (-0x80_0000..=0x7f_ffff).contains(cts))
@@ -1724,4 +1738,16 @@ fn av1c_bytes(av1: &AV1) -> [u8; 4] {
 			| (av1.chroma_sample_position & 0x03),
 		0x00, // no initial presentation delay
 	]
+}
+
+#[cfg(test)]
+mod test {
+	use super::{composition_time, wrap_timestamp};
+
+	#[test]
+	fn timestamps_wrap_after_the_flv_clock() {
+		assert_eq!(wrap_timestamp((u64::from(u32::MAX) + 2) as i128).unwrap(), 1);
+		assert_eq!(composition_time(10, u32::MAX - 10).unwrap(), 21);
+		assert_eq!(composition_time(u32::MAX - 10, 10).unwrap(), -21);
+	}
 }

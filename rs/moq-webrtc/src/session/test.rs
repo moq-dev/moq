@@ -294,6 +294,69 @@ fn video_takes_a_step_at_its_next_keyframe() {
 	assert!(!after.stepped && !after.deferred);
 }
 
+/// Sender-report corrections stay on the current group offset until a keyframe,
+/// while B-frames keep their presentation order and a later correction does not
+/// rewind the group behind its keyframe.
+#[test]
+fn sender_report_steps_preserve_b_frames_and_the_current_group() {
+	let mut skewed = Skewed::new(50, 0);
+	let p = skewed.video(1_000, false);
+	assert!(p.deferred);
+	let b_after = skewed.video(1_066, false);
+	let b_before = skewed.video(1_033, false);
+	assert!(b_before.timestamp_us < b_after.timestamp_us);
+	let key = skewed.video(1_200, true);
+	assert!(key.stepped);
+	let after = skewed.video(1_240, false);
+	assert!(after.timestamp_us > key.timestamp_us);
+
+	let captured = UNIX_EPOCH + Duration::from_secs(1_700_000_002);
+	skewed
+		.clock
+		.observe("1".into(), sender_info(2, captured, 8_002_005_000));
+	let deferred = skewed.video(1_266, false);
+	assert!(!deferred.deferred);
+	assert!(deferred.timestamp_us > key.timestamp_us);
+	let corrected_key = skewed.video(1_300, true);
+	let corrected_delta = skewed.video(1_340, false);
+	assert!(corrected_key.timestamp_us > after.timestamp_us);
+	assert!(corrected_delta.timestamp_us > corrected_key.timestamp_us);
+}
+
+#[test]
+fn sender_reports_before_a_keyframe_keep_the_first_gop_on_arrival_offset() {
+	let mut clock = IngestClock::default();
+	let audio = Mid::from("0");
+	let video = Mid::from("1");
+	let t0 = Instant::now();
+	let base = 8_000_000_000;
+	clock.normalize(audio, t0, 1_000_000, true);
+	let captured = UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+	clock.observe(audio, sender_info(1, captured, 1_000_000));
+	clock.observe(video, sender_info(2, captured, base + 2_000_000));
+
+	let key = clock.normalize(
+		video,
+		t0.saturating_add(Duration::from_millis(300)),
+		base + 2_000_000,
+		true,
+	);
+	let p = clock.normalize(
+		video,
+		t0.saturating_add(Duration::from_millis(301)),
+		base + 2_100_000,
+		false,
+	);
+	let b = clock.normalize(
+		video,
+		t0.saturating_add(Duration::from_millis(302)),
+		base + 2_033_000,
+		false,
+	);
+	assert!(p.timestamp_us > key.timestamp_us);
+	assert!(b.timestamp_us < p.timestamp_us && b.timestamp_us > key.timestamp_us);
+}
+
 /// FFmpeg reports before its first packet, when str0m still counts the RTP ticks as seconds.
 /// Reading those would put the tracks years apart.
 #[test]

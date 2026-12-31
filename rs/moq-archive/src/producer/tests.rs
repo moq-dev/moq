@@ -731,7 +731,7 @@ async fn dvr_keeps_the_last_media_and_its_late_end_across_restart() {
 	let stored = objects(&store, "video", true).await;
 	assert!(stored.keys().eq(&retained));
 	assert_eq!(get(&store, &media).await.unwrap(), bytes);
-	assert!(stored[&retained[1]].is_end_only());
+	assert!(stored[&retained[1]].entries[0].frames.is_empty());
 	assert_eq!(stored[&retained[1]].entries[0].end, Some(1250));
 
 	task.abort();

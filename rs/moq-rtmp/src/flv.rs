@@ -149,7 +149,10 @@ impl TagReader {
 			}
 			anyhow::ensure!(&self.buf[0..3] == b"FLV", "not an FLV stream");
 			let data_offset = u32::from_be_bytes([self.buf[5], self.buf[6], self.buf[7], self.buf[8]]) as usize;
-			let skip = data_offset + 4;
+			anyhow::ensure!(data_offset >= FILE_HEADER_LEN, "invalid FLV data offset");
+			let skip = data_offset
+				.checked_add(4)
+				.ok_or_else(|| anyhow::anyhow!("FLV data offset overflow"))?;
 			if self.buf.len() < skip {
 				return Ok(None);
 			}
@@ -507,5 +510,18 @@ mod tests {
 		let h = file_header();
 		assert_eq!(&h[0..3], b"FLV");
 		assert_eq!(h.len(), 13);
+	}
+
+	#[test]
+	fn tag_reader_rejects_data_offset_before_header() {
+		let mut reader = TagReader::new();
+		let mut header = file_header().to_vec();
+		header[8] = 8;
+		reader.push(&header);
+		let error = match reader.next() {
+			Err(error) => error,
+			Ok(_) => panic!("invalid data offset was accepted"),
+		};
+		assert!(error.to_string().contains("invalid FLV data offset"));
 	}
 }

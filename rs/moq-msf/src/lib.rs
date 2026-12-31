@@ -203,7 +203,7 @@ pub struct Track {
 	pub height: Option<u32>,
 
 	/// Video frame rate.
-	#[serde_as(as = "NotNull")]
+	#[serde_as(as = "NotNull<Framerate>")]
 	#[serde(default)]
 	pub framerate: Option<f64>,
 
@@ -461,6 +461,30 @@ struct Pid;
 impl serde_with::SerializeAs<u16> for Pid {
 	fn serialize_as<S: serde::Serializer>(source: &u16, serializer: S) -> Result<S::Ok, S::Error> {
 		serializer.serialize_u16(check_pid(*source).map_err(serde::ser::Error::custom)?)
+	}
+}
+
+/// A finite, positive video frame rate.
+struct Framerate;
+
+impl serde_with::SerializeAs<f64> for Framerate {
+	fn serialize_as<S: serde::Serializer>(source: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+		if source.is_finite() && *source > 0.0 {
+			serializer.serialize_f64(*source)
+		} else {
+			Err(serde::ser::Error::custom("framerate must be finite and positive"))
+		}
+	}
+}
+
+impl<'de> serde_with::DeserializeAs<'de, f64> for Framerate {
+	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+		let value = f64::deserialize(deserializer)?;
+		if value.is_finite() && value > 0.0 {
+			Ok(value)
+		} else {
+			Err(serde::de::Error::custom("framerate must be finite and positive"))
+		}
 	}
 }
 

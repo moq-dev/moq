@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Time, Varint } from "@moq/net";
-import { decode, encode } from "./loc.ts";
+import { decode, encode, Format } from "./loc.ts";
 
 const PROP_TIMESCALE = 0x08;
 const PROP_TIMESTAMP = 0x10;
@@ -147,6 +147,16 @@ test("decode throws when properties_length exceeds frame size", () => {
 test("decode rejects a timestamp past 2^53 - 1 instead of rounding", () => {
 	const props = concat(Varint.encode(PROP_TIMESTAMP), Varint.encode(2n ** 53n));
 	expect(() => decode(buildFrame(props, new Uint8Array()))).toThrow(/larger than 53-bits/);
+});
+
+test("decode rejects a rescaled timestamp that exceeds safe microseconds", () => {
+	const props = concat(
+		Varint.encode(PROP_TIMESCALE),
+		Varint.encode(1),
+		Varint.encode(PROP_TIMESTAMP - PROP_TIMESCALE),
+		Varint.encode(Number.MAX_SAFE_INTEGER),
+	);
+	expect(() => new Format().decode(buildFrame(props, new Uint8Array()))).toThrow(/Number.MAX_SAFE_INTEGER/);
 });
 
 test("encode refuses a timestamp decode could not read back", () => {

@@ -35,12 +35,14 @@ export class Format implements ContainerFormat {
 		if (timestamp.scale === undefined) throw new Error("CTS container requires a timed track");
 		if (this.kind === "data" && frame.byteLength === 0) return [];
 		const [cts, data] = Moq.Varint.decode(frame);
-		const pts = new Time.Timestamp(timestamp.value + cts, timestamp.scale);
+		const pts = timestamp.value + cts;
+		if (!Number.isSafeInteger(pts)) throw new Error(`CTS timestamp exceeds Number.MAX_SAFE_INTEGER: ${pts}`);
+		const decoded = new Time.Timestamp(pts, timestamp.scale);
 		const duration = data.byteLength > 0 ? this.#duration?.(data) : undefined;
 		return [
 			{
 				payload: data,
-				timestamp: Duration.micros(pts.as(Time.Timescale.MICRO)),
+				timestamp: Duration.micros(decoded.as(Time.Timescale.MICRO)),
 				keyframe: false,
 				duration,
 			},

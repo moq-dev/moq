@@ -8,7 +8,6 @@ fn invalid_rendition_rejects_the_whole_catalog() {
 	for (index, field, value) in [
 		(0, "width", serde_json::json!(0)),
 		(0, "height", serde_json::json!(0)),
-		(0, "framerate", serde_json::json!(-1)),
 		(1, "samplerate", serde_json::json!(0)),
 		(1, "channelConfig", serde_json::json!("0")),
 	] {
@@ -17,6 +16,12 @@ fn invalid_rendition_rejects_the_whole_catalog() {
 		let msf = moq_msf::Catalog::<()>::from_str(&json.to_string()).unwrap();
 		assert!(from_msf(&msf, &moq_net::Path::empty()).is_err(), "{field}");
 	}
+	let mut json = serde_json::to_value(&catalog).unwrap();
+	json["tracks"][0]["framerate"] = serde_json::json!(-1);
+	assert!(
+		moq_msf::Catalog::<()>::from_str(&json.to_string()).is_err(),
+		"framerate"
+	);
 }
 
 #[test]

@@ -60,9 +60,19 @@ export class Format implements ContainerFormat {
 // 2^53 long before the timestamp does.
 function micros(frame: Frame): Duration {
 	const scale = frame.timescale ?? MICROS;
+	if (!Number.isSafeInteger(frame.timestamp) || frame.timestamp < 0) {
+		throw new Error(`loc: timestamp must be a nonnegative safe integer: ${frame.timestamp}`);
+	}
+	if (!Number.isSafeInteger(scale) || scale <= 0) {
+		throw new Error(`loc: timescale must be a positive safe integer: ${scale}`);
+	}
 	if (scale === MICROS) return Duration.micros(frame.timestamp);
 	const big = BigInt(scale);
-	return Duration.micros(Number((BigInt(frame.timestamp) * BigInt(MICROS) + big / 2n) / big));
+	const micros = (BigInt(frame.timestamp) * BigInt(MICROS) + big / 2n) / big;
+	if (micros > BigInt(Number.MAX_SAFE_INTEGER)) {
+		throw new Error(`loc: timestamp exceeds Number.MAX_SAFE_INTEGER: ${micros}`);
+	}
+	return Duration.micros(Number(micros));
 }
 
 /** A LOC frame: the codec bitstream plus its timing properties. */

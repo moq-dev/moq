@@ -153,7 +153,7 @@ pub(super) const TARGET: usize = 128 * 1024;
 /// Charge the in-memory slots even for empty frames. These also cover the encoded
 /// table: at most four varints per object, three and an end per entry, two per frame
 /// or skip. Each varint and the fixed-width end take at most eight bytes.
-pub(super) const CEILING: usize = 32 * 1024 * 1024 + size_of::<Object>() + size_of::<Entry>() + size_of::<Frame>();
+pub(super) const CEILING: usize = crate::layout::OBJECT_CEILING;
 const SKIP: usize = size_of::<ops::Range<u64>>();
 
 struct Building {
@@ -445,13 +445,14 @@ impl<S: ObjectStore> Track<S> {
 		// `.info` that vouches for them, never after it.
 		self.rewrite_info(now).await?;
 		let store = self.shared.store.inner();
+		let newest_start = self.newest.last().map(|newest| newest.start);
 		for newest in &mut self.newest {
 			let path = crate::path::push(&self.dir, &newest.start.name()?)?;
 			let bytes = match &newest.bytes {
 				Some(bytes) => bytes.clone(),
 				None => {
 					let bytes = store.get(&path).await?.bytes().await?;
-					if retain {
+					if retain && Some(newest.start) == newest_start {
 						newest.bytes = Some(bytes.clone());
 					}
 					bytes
@@ -855,7 +856,11 @@ impl<S: ObjectStore> Track<S> {
 		self.flushed_high = Some(self.flushed_high.map_or(last, |h| h.max(last)));
 		if self.shared.config.dvr.is_some() {
 			let now = kio::clock::now();
-			if let Some(superseded_last) = self.newest_last.take() {
+			// A continuation object of the newest split group must remain protected
+			// together with its head. Only a strictly newer group supersedes it.
+			let superseded_last = self.newest_last.filter(|previous| *previous < last);
+			if let Some(superseded_last) = superseded_last {
+				self.newest_last = None;
 				self.superseded_high = Some(self.superseded_high.map_or(superseded_last, |h| h.max(superseded_last)));
 				self.superseded
 					.extend(self.newest.drain(..).map(|newest| SupersededMedia {
@@ -868,7 +873,7 @@ impl<S: ObjectStore> Track<S> {
 						skip.superseded_at = Some(now);
 					}
 				}
-			} else {
+			} else if self.newest_last.is_none() {
 				self.newest.clear();
 			}
 		} else {
@@ -928,6 +933,11 @@ impl<S: ObjectStore> Track<S> {
 			self.newest_written = Some(kio::clock::now());
 		}
 		let retained = self.shared.config.info_refresh.map(|_| bytes.clone());
+		// Protected continuations remain in the key set for DVR, while only the
+		// newest bytes stay resident. Older pieces are reread during refresh.
+		for newest in &mut self.newest {
+			newest.bytes = None;
+		}
 		self.newest.push(Newest { start, bytes: retained });
 		self.puts.push((path, bytes));
 		Ok(())

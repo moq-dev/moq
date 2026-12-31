@@ -3,6 +3,7 @@
 //! See the [crate docs](crate#layout) for the layout itself.
 
 use std::collections::BTreeMap;
+use std::mem::size_of;
 use std::ops;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -203,6 +204,13 @@ pub(crate) struct Object {
 	pub skips: Option<Vec<ops::Range<u64>>>,
 }
 
+/// Maximum encoded object size accepted by both producers and consumers.
+///
+/// The payload ceiling is 32 MiB. The additional slots cover the in-memory
+/// representation and its bounded table overhead.
+pub(crate) const OBJECT_CEILING: usize =
+	32 * 1024 * 1024 + size_of::<Object>() + size_of::<Entry>() + size_of::<Frame>();
+
 impl Object {
 	/// The key this object is stored under.
 	pub(crate) fn start(&self) -> Result<Start> {
@@ -216,11 +224,6 @@ impl Object {
 	/// The first stored frame's timestamp, `None` when empty or untimed.
 	pub(crate) fn timestamp(&self) -> Option<u64> {
 		self.entries.first()?.frames.first()?.timestamp
-	}
-
-	/// Whether this object closes a previously stored run without adding frames.
-	pub(crate) fn is_end_only(&self) -> bool {
-		self.entries.first().is_some_and(|entry| entry.frames.is_empty())
 	}
 
 	/// Where recording resumes: after the last frame or, if its end is known, after its group.

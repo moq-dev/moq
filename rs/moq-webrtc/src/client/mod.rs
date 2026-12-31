@@ -10,6 +10,7 @@ mod test;
 mod whep;
 mod whip;
 
+use bytes::BytesMut;
 use kuic_sock::DialPolicy;
 use reqwest::{Method, dns, header, redirect};
 use std::time::Duration;
@@ -20,6 +21,7 @@ use crate::Error;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RESPONSE_BODY: usize = 1024 * 1024;
 
 /// Outbound WHIP/WHEP client configuration.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -189,8 +191,11 @@ impl Client {
 
 	/// The answer in `res`, and the ICE password it gives, which str0m keeps to itself.
 	pub(crate) async fn answer(&self, res: reqwest::Response) -> crate::Result<(SdpAnswer, Option<String>)> {
-		let body = res.text().await.map_err(Error::http)?;
-		answer(&body, &self.policy)
+		let body = read_body(res).await?;
+		answer(
+			std::str::from_utf8(&body).map_err(|err| Error::InvalidSdp(err.to_string()))?,
+			&self.policy,
+		)
 	}
 
 	pub(crate) async fn delete(&self, resource: Url, bearer: Option<&Bearer>) -> crate::Result<()> {
@@ -225,6 +230,21 @@ impl Client {
 	pub async fn publish(&self, push: Push) -> crate::Result<()> {
 		whip::publish(self, push).await
 	}
+}
+
+async fn read_body(res: reqwest::Response) -> crate::Result<bytes::Bytes> {
+	if res.content_length().is_some_and(|size| size > MAX_RESPONSE_BODY as u64) {
+		return Err(Error::InvalidSdp("SDP response body exceeds limit".into()));
+	}
+	let mut body = BytesMut::new();
+	let mut res = res;
+	while let Some(chunk) = res.chunk().await.map_err(Error::http)? {
+		if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY {
+			return Err(Error::InvalidSdp("SDP response body exceeds limit".into()));
+		}
+		body.extend_from_slice(&chunk);
+	}
+	Ok(body.freeze())
 }
 
 fn builder(policy: &DialPolicy) -> reqwest::ClientBuilder {
@@ -315,7 +335,7 @@ fn answer(body: &str, policy: &DialPolicy) -> crate::Result<(SdpAnswer, Option<S
 		.filter(|line| {
 			let Some(ip) = line
 				.strip_prefix("a=candidate:")
-				.and_then(|line| line.split(' ').nth(4)?.parse().ok())
+				.and_then(|line| line.split_whitespace().nth(4)?.parse().ok())
 			else {
 				return true;
 			};

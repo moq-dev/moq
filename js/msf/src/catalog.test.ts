@@ -21,6 +21,12 @@ test("preserves explicit catalog metadata and rejects negative timing", () => {
 	}
 });
 
+test("rejects non-positive or non-finite framerates", () => {
+	for (const framerate of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+		expect(() => encode({ tracks: [{ name: "v", packaging: "loc", framerate }] })).toThrow();
+	}
+});
+
 test("decodes a draft-00 catalog with a numeric version", () => {
 	// Example 1 from draft-ietf-moq-msf-00, trimmed. Numeric version plus unmodeled
 	// fields such as targetLatency which must be ignored.

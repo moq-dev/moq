@@ -782,48 +782,56 @@ impl IngestClock {
 	/// track's timeline until the next one that opens a group.
 	fn normalize(&mut self, mid: str0m::media::Mid, arrival: Instant, media_us: u64, opens_group: bool) -> Mapped {
 		let epoch = *self.arrival_epoch.get_or_insert(arrival);
-		let track = self.tracks.entry(mid).or_default();
-		let offset = *track.arrival_offset_us.get_or_insert_with(|| {
-			// Signed wall delta from the epoch: a track whose first frame we dequeue
-			// after the epoch frame may have actually arrived *before* it, and that
-			// lead must pull its timeline earlier (not clamp to the epoch via an
-			// unsigned subtraction) so it stays in sync.
-			let wall_us = if arrival >= epoch {
-				arrival.duration_since(epoch).as_micros() as i64
-			} else {
-				-(epoch.duration_since(arrival).as_micros() as i64)
-			};
-			wall_us as i128 - media_us as i128
-		});
-		let fallback = to_u64(media_us as i128 + offset);
-		let previous = track.last_output_us;
-		// Where the track's last frame puts this one if its timeline just continues, never
-		// behind it: a reordered picture decodes before the last, as its media time says.
-		let continued = previous.zip(track.last_media_us).map(|(output, media)| {
-			let next = output as i128 + media_us as i128 - media as i128;
-			to_u64(next.max(output as i128 + 1))
-		});
-		track.last_media_us = Some(media_us);
-		track.last_output_us = Some(fallback);
+		let (current_offset, highest) = {
+			let track = self.tracks.entry(mid).or_default();
+			let offset = *track.arrival_offset_us.get_or_insert_with(|| {
+				// Signed wall delta from the epoch: a track whose first frame we dequeue
+				// after the epoch frame may have actually arrived *before* it, and that
+				// lead must pull its timeline earlier (not clamp to the epoch via an
+				// unsigned subtraction) so it stays in sync.
+				let wall_us = if arrival >= epoch {
+					arrival.duration_since(epoch).as_micros() as i64
+				} else {
+					-(epoch.duration_since(arrival).as_micros() as i64)
+				};
+				wall_us as i128 - media_us as i128
+			});
+			let current_offset = *track.output_offset_us.get_or_insert(offset);
+			track.last_media_us = Some(media_us);
+			// Keep the media and output samples paired while selecting the common
+			// epoch. Reports may arrive before a keyframe is admitted.
+			track.last_output_us = Some(to_u64(media_us as i128 + current_offset));
+			(current_offset, track.highest_output_us)
+		};
 
 		self.establish_ntp_epoch();
-		let mapped = self
+		let mapped_offset = self
 			.ntp_epoch_us
 			.zip(self.tracks.get(&mid).and_then(|track| track.sender))
-			.map(|(epoch, sender)| to_u64(sender.capture_time_us(media_us) - epoch));
-		let output = match mapped {
-			// The epoch chosen during the transition makes `mapped >= fallback`.
-			// Later sender reports can make tiny clock corrections, so retain strict
-			// monotonicity if one would otherwise move this track backwards.
-			Some(mapped) => mapped.max(previous.map_or(fallback, |last| last.saturating_add(1))),
-			None => fallback,
+			.map(|(epoch, sender)| sender.capture_time_us(0) - epoch);
+		let step = mapped_offset.is_some_and(|mapped| mapped > current_offset.saturating_add(i128::from(STEP_US)));
+		let (mut output, stepped, deferred, next_offset) = match (mapped_offset, step, opens_group) {
+			(Some(mapped), true, true) => (to_u64(media_us as i128 + mapped), true, false, Some(mapped)),
+			(Some(_), true, false) => (to_u64(media_us as i128 + current_offset), false, true, None),
+			(Some(mapped), false, true) => (to_u64(media_us as i128 + mapped), false, false, Some(mapped)),
+			(Some(mapped), false, false) if mapped > current_offset => {
+				(to_u64(media_us as i128 + mapped), false, false, Some(mapped))
+			}
+			(Some(_), false, false) | (None, _, _) => (to_u64(media_us as i128 + current_offset), false, false, None),
 		};
-		let step = continued.is_some_and(|continued| output > continued.saturating_add(STEP_US));
-		let (output, stepped, deferred) = match continued {
-			Some(continued) if step && !opens_group => (continued, false, true),
-			_ => (output, step, false),
-		};
-		self.tracks.get_mut(&mid).expect("track was inserted").last_output_us = Some(output);
+		// Group starts and audio frames remain monotonic. Video deltas retain their
+		// media-derived presentation order, including B-frames.
+		if opens_group {
+			output = output.max(highest.map_or(0, |last| last.saturating_add(1)));
+		}
+		let track = self.tracks.get_mut(&mid).expect("track was inserted");
+		if opens_group && mapped_offset.is_some() {
+			track.output_offset_us = Some(output as i128 - media_us as i128);
+		} else if let Some(offset) = next_offset {
+			track.output_offset_us = Some(offset);
+		}
+		track.last_output_us = Some(output);
+		track.highest_output_us = Some(track.highest_output_us.map_or(output, |last| last.max(output)));
 		Mapped {
 			timestamp_us: output,
 			stepped,
@@ -877,6 +885,10 @@ struct IngestTrackClock {
 	sender: Option<SenderAnchor>,
 	last_media_us: Option<u64>,
 	last_output_us: Option<u64>,
+	/// The media-to-output offset currently used for this track.
+	output_offset_us: Option<i128>,
+	/// Highest presentation timestamp emitted, including across B-frame reordering.
+	highest_output_us: Option<u64>,
 }
 
 #[derive(Clone, Copy)]

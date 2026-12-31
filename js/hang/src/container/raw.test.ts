@@ -86,3 +86,11 @@ test("cts rejects untimed tracks and empty media objects, handles empty markers"
 	const data = new Cts.Format("data");
 	expect(data.decode(new Uint8Array(), ts)).toEqual([]);
 });
+
+test("cts rejects a timestamp sum above Number.MAX_SAFE_INTEGER", () => {
+	const format = new Cts.Format("video");
+	const scale = Time.Timescale(1);
+	expect(() => format.decode(ctsFrame(1, []), new Time.Timestamp(Number.MAX_SAFE_INTEGER, scale))).toThrow(
+		/Number.MAX_SAFE_INTEGER/,
+	);
+});

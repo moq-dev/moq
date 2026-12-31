@@ -410,7 +410,7 @@ export class Producer {
 		}
 		// A group ends whole where its content stops, which bounds its reach without a successor.
 		const at = whole !== undefined ? BigInt(whole.value) : end === undefined ? undefined : keyOf(this.#track, end);
-		if (at !== undefined && at > this.#group.start) {
+		if (at !== undefined && at >= this.#group.start) {
 			this.#group.finishAt(at);
 			this.#ended = at;
 		} else {

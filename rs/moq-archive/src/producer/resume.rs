@@ -263,7 +263,10 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path, dvr: bool) -> 
 				return Err(Error::Path(path.to_string()));
 			}
 			// An end-only object is written immediately after the media it closes.
-			retained = if object.is_end_only() { 2 } else { 1 };
+			// The newest group may be split across objects. Match the consumer's
+			// protected boundary by retaining the object at or before frame zero,
+			// then every continuation after it.
+			retained = retained_newest(&objects, *start);
 			flushed_high = object.entries.last().map(|entry| entry.sequence);
 			Some(object.next()?)
 		}
@@ -283,4 +286,38 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path, dvr: bool) -> 
 		next_skip: 0,
 		end,
 	}))
+}
+
+/// Number of listed objects protected by the newest split group, including its head.
+fn retained_newest(objects: &[Start], newest: Start) -> usize {
+	let head = Start {
+		group: newest.group,
+		frame: 0,
+	};
+	let first = objects
+		.partition_point(|candidate| *candidate <= head)
+		.saturating_sub(1);
+	objects.len() - first
+}
+
+#[cfg(test)]
+mod test {
+	use super::retained_newest;
+	use crate::layout::Start;
+
+	fn start(group: u64, frame: u64) -> Start {
+		Start { group, frame }
+	}
+
+	#[test]
+	fn split_newest_group_keeps_its_head_and_continuations() {
+		let objects = [start(4, 0), start(5, 0), start(5, 12), start(5, 24)];
+		assert_eq!(retained_newest(&objects, start(5, 24)), 3);
+	}
+
+	#[test]
+	fn end_only_newest_continuation_keeps_the_previous_group_head() {
+		let objects = [start(4, 0), start(4, 18)];
+		assert_eq!(retained_newest(&objects, start(4, 18)), 2);
+	}
 }

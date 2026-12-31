@@ -64,7 +64,7 @@ test("keyframes sharing a delta's tick continue the group or move past a cut", a
 	producer.finish();
 	expect(await groups(subscriber)).toEqual([
 		{ start: 0n, end: 2n, frames: [0, 2_100, 2_200] },
-		{ start: 3n, end: undefined, frames: [3_000] },
+		{ start: 3n, end: 3n, frames: [3_000] },
 	]);
 });
 
@@ -194,7 +194,7 @@ test("Legacy Producer cuts a moved keyframe's group at its source end", async ()
 
 	expect(await groups(subscriber)).toEqual([
 		{ start: 0n, end: 40_000n, frames: [0, 20_000] },
-		{ start: 40_000n, end: undefined, frames: [40_000] },
+		{ start: 40_000n, end: 40_000n, frames: [40_000] },
 		{ start: 60_000n, end: 80_000n, frames: [60_000] },
 	]);
 });

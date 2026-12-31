@@ -18,6 +18,8 @@ use super::index::{self, Index, Start};
 use crate::Error;
 use crate::layout::{Header, Table};
 
+const CEILING: u64 = crate::layout::OBJECT_CEILING as u64;
+
 /// The first bytes read of an object for its table. An object names its table's length nowhere,
 /// so the read guesses, then doubles. This holds the table of ten seconds of 30 fps video, about
 /// nine bytes a frame, in one round trip, five times a producer's default object.
@@ -226,7 +228,18 @@ async fn open_indexed<S: ObjectStore>(
 		};
 		let got = shared.store.inner().get_opts(path, options).await?;
 		let size = got.meta.size;
-		held.extend_from_slice(&got.bytes().await?);
+		if size > CEILING || held.len() as u64 > CEILING {
+			return Err(Fault::Malformed(Error::Table));
+		}
+		let bytes = got.bytes().await?;
+		let total = held
+			.len()
+			.checked_add(bytes.len())
+			.ok_or(Fault::Malformed(Error::Table))?;
+		if total as u64 > CEILING {
+			return Err(Fault::Malformed(Error::Table));
+		}
+		held.extend_from_slice(&bytes);
 		match Table::decode(&held, size, timed).map_err(Fault::Malformed)? {
 			Some(table) => break table,
 			// The store cut the object short of the size it states.

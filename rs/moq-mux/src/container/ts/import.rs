@@ -4261,14 +4261,28 @@ impl<E: CatalogExt> OpusStream<E> {
 		};
 		let packets = opus_packets(data)?;
 		if packets.len() > 1 {
-			let samples: u64 = packets
+			// A peer-controlled PES can contain enough packets to overflow a u64 before
+			// the sample count is converted to nanoseconds. Keep the arithmetic wide and
+			// bound the advertised burst to the same one-second decoder limit as `burst`.
+			let samples: u128 = packets
 				.into_iter()
 				.filter_map(opus::packet_samples)
-				.map(u64::from)
+				.map(u128::from)
 				.sum();
-			import.raise_jitter(Duration::from_nanos(samples * 1_000_000_000 / 48_000))?;
+			import.raise_jitter(Self::opus_burst_jitter(samples))?;
 		}
 		Ok(())
+	}
+
+	fn opus_burst_jitter(samples: u128) -> Duration {
+		const MAX_SPAN: Duration = Duration::from_secs(1);
+		samples
+			.saturating_mul(1_000_000_000)
+			.checked_div(48_000)
+			.and_then(|nanos| u64::try_from(nanos).ok())
+			.map(Duration::from_nanos)
+			.unwrap_or(MAX_SPAN)
+			.min(MAX_SPAN)
 	}
 
 	fn write(&mut self, audio: Audio) -> Result<u64> {
@@ -4555,6 +4569,18 @@ pub(super) mod test {
 			"an unconfirmed frame does not prove sync was regained"
 		);
 		assert_eq!(stats.unconfirmed, 1, "the unvouched publication is counted separately");
+	}
+
+	#[test]
+	fn opus_burst_jitter_caps_hostile_large_pes() {
+		assert_eq!(
+			super::OpusStream::<()>::opus_burst_jitter(u128::from(u64::MAX)),
+			Duration::from_secs(1)
+		);
+		assert_eq!(
+			super::OpusStream::<()>::opus_burst_jitter(48_000),
+			Duration::from_secs(1)
+		);
 	}
 
 	#[tokio::test(start_paused = true)]

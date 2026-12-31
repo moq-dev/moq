@@ -46,7 +46,7 @@ const trackShape = {
 	codec: z.optional(z.string()),
 	width: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
 	height: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
-	framerate: z.optional(z.number()),
+	framerate: z.optional(z.number().check(z.refine(Number.isFinite), z.gt(0))),
 	samplerate: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
 	channelConfig: z.optional(z.string()),
 	bitrate: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
