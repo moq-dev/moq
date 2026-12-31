@@ -4,15 +4,11 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
-from Rattle.kixel_net.specs.Prefix use starts_with
 from Rattle.paths.specs use endless, left, names, names_left
 use Rattle.scope_view.crate.given as given
-from Rattle.scope_view.specs use
-    AllowedBy, Gone, RoutingStands, Stands, WholeStands, ends_any, ends_segs, has_hidden, hides_any, hides_one,
-    occurs_any, occurs_segs, same_segs
+from Rattle.scope_view.specs use AllowedBy, Gone, Stands, WholeStands, has_hidden, hides_any, hides_one
 from Rattle.scope_view.types use scope-Layer as Layer
 from Rattle.std.specs.Collections.BTree use Each
-from std.Bool use false
 from std.Path use ◌≡◌
 
 -- ---- Segment matchers
@@ -51,60 +47,6 @@ scope-hides_any = record {
       ≡ hides_any now.heads-iterator (names now.args.path.now);
 }
 
-abbrev pub scope-starts_with_parts {𝓁} : given.scope-starts_with_parts-given {𝓁, _}
-scope-starts_with_parts = record {
-  prefix = λ now.
-      (left now.path.rest < endless)
-      × (left now.prefix.rest < endless)
-      × (starts_with (names_left now.args.path.rest) (names_left now.args.prefix.rest)
-        ≡ starts_with (names_left now.path.rest) (names_left now.prefix.rest));
-  prefix-measure = λ now. left now.prefix.rest;
-}
-
-abbrev pub scope-equals_parts {𝓁} : given.scope-equals_parts-given {𝓁, _}
-scope-equals_parts = record {
-  parts = λ now.
-      (left now.a.rest < endless)
-      × (left now.b.rest < endless)
-      × (same_segs (names_left now.args.a.rest) (names_left now.args.b.rest)
-        ≡ same_segs (names_left now.a.rest) (names_left now.b.rest));
-  parts-measure = λ now. left now.b.rest;
-}
-
-abbrev pub scope-occurs_one {𝓁} : given.scope-occurs_one-given {𝓁, _}
-scope-occurs_one = record {
-  tail = λ now.
-      (left now.tail.rest < endless)
-      × (starts_with (names_left now.tail.rest) (names now.args.name.now.text) ≡ false)
-      × (occurs_segs (names now.args.name.now.text) (names now.args.path.now)
-        ≡ occurs_segs (names now.args.name.now.text) (names_left now.tail.rest));
-  tail-measure = λ now. left now.tail.rest;
-}
-
-abbrev pub scope-occurs_any {𝓁} : given.scope-occurs_any-given {𝓁, _}
-scope-occurs_any = record {
-  names = λ now.
-      occurs_any now.args.names.now (names now.args.path.now)
-      ≡ occurs_any now.names-iterator (names now.args.path.now);
-}
-
-abbrev pub scope-ends_one {𝓁} : given.scope-ends_one-given {𝓁, _}
-scope-ends_one = record {
-  tail = λ now.
-      (left now.tail.rest < endless)
-      × (same_segs (names_left now.tail.rest) (names now.args.name.now.text) ≡ false)
-      × (ends_segs (names now.args.name.now.text) (names now.args.path.now)
-        ≡ ends_segs (names now.args.name.now.text) (names_left now.tail.rest));
-  tail-measure = λ now. left now.tail.rest;
-}
-
-abbrev pub scope-ends_any {𝓁} : given.scope-ends_any-given {𝓁, _}
-scope-ends_any = record {
-  names = λ now.
-      ends_any now.args.names.now (names now.args.path.now)
-      ≡ ends_any now.names-iterator (names now.args.path.now);
-}
-
 -- ---- Scope chains
 
 -- Each scope in the chain so far stands, so all do if the rest does.
@@ -119,13 +61,6 @@ abbrev pub scope-impl-Scopes-allows_all {𝓁} : given.scope-impl-Scopes-allows_
 scope-impl-Scopes-allows_all = record {
   chain = λ now.
       let Stand = WholeStands now.self.now.live in
-      Each Stand now.chain-iterator → Each Stand now.scope.now.chain;
-}
-
-abbrev pub scope-impl-Scopes-allows_routing {𝓁} : given.scope-impl-Scopes-allows_routing-given {𝓁, _}
-scope-impl-Scopes-allows_routing = record {
-  chain = λ now.
-      let Stand = RoutingStands now.self.now.live in
       Each Stand now.chain-iterator → Each Stand now.scope.now.chain;
 }
 

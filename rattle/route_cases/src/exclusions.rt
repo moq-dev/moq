@@ -1,5 +1,5 @@
-//! Unit and scripted tests for `exclude_nested`, `exclude_nested_exact`, prefix-scoped `exclude_hidden`,
-//! `allows_routing` vs `allows_all`, relay-link enforcement, and dynamic scope monotonicity.
+//! Unit and scripted tests for prefix-scoped `exclude_hidden`, relay-link `allows_all` enforcement,
+//! and dynamic scope monotonicity.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,17 +13,14 @@ use scope_view::Scopes;
 use super::script::{Script, claim, identity, name};
 
 /// Fault bits for [`checks`].
-const NESTED_FAULT: u64 = 1;
-const RELAY_EXACT_FAULT: u64 = 2;
-const HIDDEN_PREFIX_FAULT: u64 = 4;
-const MONOTONIC_FAULT: u64 = 8;
+const HIDDEN_PREFIX_FAULT: u64 = 1;
+const MONOTONIC_FAULT: u64 = 2;
 
 /// Fault bits for [`run`].
 const ESCALATED: u64 = 1;
 const PERMIT_BREACH: u64 = 2;
-const RELAY_LEAK: u64 = 4;
-const LOCAL_LEAK: u64 = 8;
-const ROUTING_GATE: u64 = 16;
+const LOCAL_LEAK: u64 = 4;
+const ROUTING_GATE: u64 = 8;
 
 fn p(text: &str) -> Path {
     Path::new(text).unwrap_or(Path::empty())
@@ -128,345 +125,14 @@ fn check_scope_agrees(scopes: &Scopes, scope: ScopeId, paths: &[&str], expected:
     true
 }
 
-/// 1. `exclude_nested`: blocks whole-segment subsequences at root and arbitrary depths, respects boundaries/escapes,
-///    rejects routing links, and stays enforced across rooted derived children and covering claims.
-fn check_nested(id: &Identity) -> bool {
-    let mut scopes = Scopes::new();
-    let mut rules = Rules::new(Path::empty(), Prefixes::all());
-    rules.nested.push(p(".stats"));
-    let Some(scope) = scopes.derive(None, rules) else { return false };
-    if scopes.allows_all(scope) || scopes.allows_routing(scope) {
-        return false;
-    }
-    let paths = [
-        ".stats",
-        ".stats/node/a",
-        "room/.stats",
-        "room/.stats/node/a",
-        "room/a/.stats/node/a/1",
-        "room/x.stats",
-        ".statsish/node",
-        r"room\/.stats/node",
-        "room/alice",
-        "",
-    ];
-    let expected = [false, false, false, false, false, true, true, true, true, true];
-    if !check_scope_agrees(&scopes, scope, &paths, &expected) {
-        return false;
-    }
-
-    // Derived child rooted inside `room/.stats` cannot widen away the parent's `exclude_nested`.
-    let Some(child) = scopes.derive(Some(scope), Rules::new(p("room/.stats"), Prefixes::all())) else { return false };
-    if scopes.allows_all(child) || scopes.allows_routing(child) {
-        return false;
-    }
-    if scopes.allows(child, &p("room/.stats/node/a")) {
-        return false;
-    }
-
-    // Multi-segment `exclude_nested(".stats/node")` requires contiguous whole segments.
-    let mut multi_rules = Rules::new(Path::empty(), Prefixes::all());
-    multi_rules.nested.push(p(".stats/node"));
-    let Some(multi) = scopes.derive(None, multi_rules) else { return false };
-    if !check_scope_agrees(
-        &scopes,
-        multi,
-        &[".stats/node", "room/.stats/node/a", "room/.stats", "room/.stats/other/node"],
-        &[false, false, true, true],
-    ) {
-        return false;
-    }
-
-    // Empty `exclude_nested("")` matches every path.
-    let mut empty_rules = Rules::new(Path::empty(), Prefixes::all());
-    empty_rules.nested.push(Path::empty());
-    let Some(empty) = scopes.derive(None, empty_rules) else { return false };
-    if !check_scope_agrees(&scopes, empty, &["", "room", "room/a"], &[false, false, false]) {
-        return false;
-    }
-
-    // In RouteNode: rejects routing links, refuses direct publish, and blocks beneath a covering claim.
-    let (Some(me), Some(other)) = (name(1), name(2)) else { return false };
-    let mut node = RouteNode::new(me, true, Instant::ZERO);
-    let Some(whole) = node.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return false };
-    let mut nr = Rules::new(Path::empty(), Prefixes::all());
-    nr.nested.push(p(".stats"));
-    let Some(limited) = node.derive(Some(whole), nr) else { return false };
-    if node.connect(routing_port(other), Grants { publish: limited, subscribe: whole }) != Err(Error::Role) {
-        return false;
-    }
-    if node.publish(limited, &p(".stats/node/a"), id.clone(), claim(0), Filing::default()).is_some() {
-        return false;
-    }
-    if node.publish(limited, &p("room/.stats/node/a"), id.clone(), claim(0), Filing::default()).is_some() {
-        return false;
-    }
-    let Some(room) = publish_live(&mut node, limited, "room", id) else { return false };
-    if answer_at(&mut node, "room/.stats/node/a", id, None) != Some(Answer::Unroutable(route_node::Loss::Unknown)) {
-        return false;
-    }
-    if answer_at(&mut node, "room/alice", id, None) != Some(Answer::Local(room)) {
-        return false;
-    }
-    true
-}
-
-/// 2. `exclude_nested_exact(".stats/node/a")` on relay links: connects cleanly, refuses local serving of
-///    `<any>/.stats/node/a` (both direct and via covering claims), still serves & passes through `<any>/.stats/node/b`
-///    and `<any>/.stats/node/a/1`, allows own local route to serve `<any>/.stats/node/a`, and disconnects if narrowed.
-fn check_relay_nested_exact(id: &Identity) -> bool {
-    let (Some(na), Some(nb), Some(nc)) = (name(1), name(2), name(3)) else { return false };
-    let mut a = RouteNode::new(na, true, Instant::ZERO);
-    let mut b = RouteNode::new(nb, true, Instant::ZERO);
-    let mut c = RouteNode::new(nc, true, Instant::ZERO);
-
-    let Some(whole_a) = a.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return false };
-    let Some(parent_a) = a.derive(Some(whole_a), Rules::new(Path::empty(), Prefixes::all())) else { return false };
-    let mut pub_rules_a = Rules::new(Path::empty(), Prefixes::all());
-    pub_rules_a.nested_exact.push(p(".stats/node/a"));
-    let Some(pub_a) = a.derive(Some(parent_a), pub_rules_a) else { return false };
-
-    let Some(whole_b) = b.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return false };
-    let mut pub_rules_b = Rules::new(Path::empty(), Prefixes::all());
-    pub_rules_b.nested_exact.push(p(".stats/node/b"));
-    let Some(pub_b) = b.derive(Some(whole_b), pub_rules_b) else { return false };
-
-    let Some(whole_c) = c.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return false };
-    let mut pub_rules_c = Rules::new(Path::empty(), Prefixes::all());
-    pub_rules_c.nested_exact.push(p(".stats/node/c"));
-    let Some(pub_c) = c.derive(Some(whole_c), pub_rules_c) else { return false };
-
-    // Verify `allows_all` vs `allows_routing` split directly on `Scopes`.
-    let mut check_scopes = Scopes::new();
-    let mut r = Rules::new(Path::empty(), Prefixes::all());
-    r.nested_exact.push(p(".stats/node/a"));
-    let Some(s) = check_scopes.derive(None, r) else { return false };
-    if check_scopes.allows_all(s) || !check_scopes.allows_routing(s) {
-        return false;
-    }
-    if !check_scope_agrees(
-        &check_scopes,
-        s,
-        &[
-            ".stats/node/a",
-            "room/.stats/node/a",
-            "room/x/.stats/node/a",
-            "room/.stats/node/a/1",
-            "room/.stats/node/b",
-            "room/.stats/fn/a",
-            "x.stats/node/a",
-            r"room\/.stats/node/a",
-        ],
-        &[false, false, false, true, true, true, true, true],
-    ) {
-        return false;
-    }
-
-    // `subscribe` still requires strict `allows_all`, so `nested_exact` on `subscribe` is rejected.
-    if a.connect(routing_port(nb), Grants { publish: whole_a, subscribe: pub_a }) != Err(Error::Role) {
-        return false;
-    }
-
-    // Connect B <-> A <-> C with `exclude_nested_exact` on every relay publish grant.
-    let Ok(b_on_a) = a.connect(routing_port(nb), Grants { publish: pub_a, subscribe: whole_a }) else { return false };
-    let Ok(a_on_b) = b.connect(routing_port(na), Grants { publish: pub_b, subscribe: whole_b }) else { return false };
-    let Ok(c_on_a) = a.connect(routing_port(nc), Grants { publish: pub_a, subscribe: whole_a }) else { return false };
-    let Ok(a_on_c) = c.connect(routing_port(na), Grants { publish: pub_c, subscribe: whole_c }) else { return false };
-
-    // Connect a scoped client to A watching `room`, `tenant/.stats/node/a`, and `tenant/.stats/node/b`.
-    let Ok(client_a) = a.connect(scoped_port(), Grants { publish: whole_a, subscribe: whole_a }) else { return false };
-    let _ = a.recv(client_a, vec![Msg::Edited, Msg::Synced(Path::empty())]);
-    let _ = a.recv(
-        client_a,
-        vec![Msg::Ask(Edit {
-            remove: Vec::new(),
-            add: vec![p("room"), p("tenant/.stats/node/a"), p("tenant/.stats/node/b")],
-        })],
-    );
-    let mut client_seen = BTreeSet::new();
-    let mut client_ever = BTreeSet::new();
-    drain_client(&mut a, client_a, &mut client_seen, &mut client_ever);
-
-    // B publishes forged A stats, its own stats, deeper-than-exact, and a covering claim on `tenant`.
-    if publish_live(&mut b, whole_b, ".stats/node/a", id).is_none() { return false; }
-    let Some(b_stats_a) = publish_live(&mut b, whole_b, "room/.stats/node/a", id) else { return false };
-    if publish_live(&mut b, whole_b, "room/.stats/node/b", id).is_none() { return false; }
-    if publish_live(&mut b, whole_b, "room/.stats/node/a/1", id).is_none() { return false; }
-    let Some(b_tenant) = publish_live(&mut b, whole_b, "tenant", id) else { return false };
-
-    for _ in 0..4 {
-        pump_pair(&mut b, a_on_b, &mut a, b_on_a);
-        pump_pair(&mut a, c_on_a, &mut c, a_on_c);
-        drain_client(&mut a, client_a, &mut client_seen, &mut client_ever);
-    }
-
-    // A must refuse to serve `<any>/.stats/node/a` locally (direct or via covering claim).
-    for blocked in [".stats/node/a", "room/.stats/node/a", "tenant/.stats/node/a"] {
-        match answer_at(&mut a, blocked, id, None) {
-            Some(Answer::Unroutable(_)) => {}
-            _ => return false,
-        }
-        if !a.node().router().covering(&p(blocked), None, None).is_empty() {
-            return false;
-        }
-        if a.node().router().pick(&(p(blocked), id.clone())).is_some() {
-            return false;
-        }
-    }
-    // B's barred direct claims must never leak into A's snapshot/listing, while allowed ones do.
-    {
-        let snap = a.snapshot();
-        let listed = snap.claims();
-        if listed.contains_key(&(p(".stats/node/a"), id.clone()))
-            || listed.contains_key(&(p("room/.stats/node/a"), id.clone()))
-        {
-            return false;
-        }
-        if !listed.contains_key(&(p("room/.stats/node/b"), id.clone()))
-            || !listed.contains_key(&(p("room/.stats/node/a/1"), id.clone()))
-            || !listed.contains_key(&(p("tenant"), id.clone()))
-        {
-            return false;
-        }
-    }
-    // A must still serve `<any>/.stats/node/b` and `<any>/.stats/node/a/1` via B.
-    for allowed in ["room/.stats/node/b", "room/.stats/node/a/1", "tenant/.stats/node/b", "tenant/.stats/node/a/1"] {
-        if answer_at(&mut a, allowed, id, None) != Some(Answer::Upstream(b_on_a, Some(nb))) {
-            return false;
-        }
-    }
-    // Scoped client on A must NEVER see B's barred `room/.stats/node/a` or `tenant/.stats/node/a`, and MUST see `b`.
-    if client_ever.contains(&p("room/.stats/node/a")) || client_ever.contains(&p("tenant/.stats/node/a")) {
-        return false;
-    }
-    if !client_seen.contains(&p("room/.stats/node/b")) || !client_seen.contains(&p("tenant/.stats/node/b")) {
-        return false;
-    }
-    // C (behind A) must reach B's routes through A.
-    for passthrough in ["room/.stats/node/b", "room/.stats/node/a/1", "tenant/.stats/node/b"] {
-        if answer_at(&mut c, passthrough, id, None) != Some(Answer::Upstream(a_on_c, Some(nb))) {
-            return false;
-        }
-    }
-
-    // B's barred direct claim must NOT shadow A's own covering claim on `room`.
-    let Some(own_room) = publish_live(&mut a, whole_a, "room", id) else { return false };
-    for _ in 0..4 {
-        pump_pair(&mut b, a_on_b, &mut a, b_on_a);
-        pump_pair(&mut a, c_on_a, &mut c, a_on_c);
-        drain_client(&mut a, client_a, &mut client_seen, &mut client_ever);
-    }
-    if answer_at(&mut a, "room/.stats/node/a", id, None) != Some(Answer::Local(own_room)) {
-        return false;
-    }
-    if a.node().router().covering(&p("room/.stats/node/a"), None, None) != vec![(id.clone(), na)] {
-        return false;
-    }
-    a.end(own_room);
-
-    // B's higher-epoch barred direct claim must NOT shadow A's own exact `room/.stats/node/a` (epoch 0).
-    let _ = b.update(b_stats_a, claim(1));
-    let Some(own_a) = publish_live(&mut a, whole_a, "room/.stats/node/a", id) else { return false };
-    for _ in 0..4 {
-        pump_pair(&mut b, a_on_b, &mut a, b_on_a);
-        pump_pair(&mut a, c_on_a, &mut c, a_on_c);
-        drain_client(&mut a, client_a, &mut client_seen, &mut client_ever);
-    }
-    if answer_at(&mut a, "room/.stats/node/a", id, None) != Some(Answer::Local(own_a)) {
-        return false;
-    }
-    if a.node().router().covering(&p("room/.stats/node/a"), None, None) != vec![(id.clone(), na)] {
-        return false;
-    }
-    if answer_at(&mut c, "room/.stats/node/a", id, None) != Some(Answer::Upstream(a_on_c, Some(na))) {
-        return false;
-    }
-    // End A's own route so we can test unavailable/lost/disconnect paths with only B claiming.
-    a.end(own_a);
-    for _ in 0..4 {
-        pump_pair(&mut b, a_on_b, &mut a, b_on_a);
-        pump_pair(&mut a, c_on_a, &mut c, a_on_c);
-        drain_client(&mut a, client_a, &mut client_seen, &mut client_ever);
-    }
-    client_ever.clear();
-
-    // B marks both barred direct `room/.stats/node/a` and covering `tenant` unavailable: A must NOT announce
-    // `Live(unavailable)` or return `Answer::Waiting` for barred paths, while allowed `tenant/.stats/node/b` waits.
-    let mut unavail_direct = claim(1);
-    unavail_direct.unavailable = true;
-    let _ = b.update(b_stats_a, unavail_direct);
-    let mut unavail_tenant = claim(0);
-    unavail_tenant.unavailable = true;
-    let _ = b.update(b_tenant, unavail_tenant);
-    for _ in 0..4 {
-        pump_pair(&mut b, a_on_b, &mut a, b_on_a);
-        drain_client(&mut a, client_a, &mut client_seen, &mut client_ever);
-    }
-    if client_ever.contains(&p("room/.stats/node/a")) || client_ever.contains(&p("tenant/.stats/node/a")) {
-        return false;
-    }
-    for blocked in ["room/.stats/node/a", "tenant/.stats/node/a"] {
-        match answer_at(&mut a, blocked, id, None) {
-            Some(Answer::Unroutable(_)) => {}
-            _ => return false,
-        }
-    }
-    if answer_at(&mut a, "tenant/.stats/node/b", id, None) != Some(Answer::Waiting) {
-        return false;
-    }
-
-    // Restore B's claims to live, then close the routing links by narrowing `parent_a` (putting B's claims into debounce).
-    let _ = b.update(b_stats_a, claim(1));
-    let _ = b.update(b_tenant, claim(0));
-    for _ in 0..4 {
-        pump_pair(&mut b, a_on_b, &mut a, b_on_a);
-        drain_client(&mut a, client_a, &mut client_seen, &mut client_ever);
-    }
-    client_ever.clear();
-    for _ in 0..64 {
-        if a.event().is_none() {
-            break;
-        }
-    }
-    a.set_scope(parent_a, px("room"));
-    let mut closed = BTreeSet::new();
-    for _ in 0..16 {
-        let Some(event) = a.event() else { break };
-        if let Event::Close(peer) = event {
-            closed.insert(peer);
-        }
-    }
-    if !closed.contains(&b_on_a) || !closed.contains(&c_on_a) {
-        return false;
-    }
-    drain_client(&mut a, client_a, &mut client_seen, &mut client_ever);
-    // Immediately inside the 800ms debounce window after B disconnected: barred paths must NOT leak as
-    // `Live(unavailable)`, `Listing` entries, or `Answer::Waiting`, while allowed `tenant/.stats/node/b` debounces.
-    if client_ever.contains(&p("room/.stats/node/a")) || client_ever.contains(&p("tenant/.stats/node/a")) {
-        return false;
-    }
-    if a.snapshot().claims().contains_key(&(p("room/.stats/node/a"), id.clone()))
-        || a.snapshot().claims().contains_key(&(p(".stats/node/a"), id.clone()))
-    {
-        return false;
-    }
-    for blocked in ["room/.stats/node/a", "tenant/.stats/node/a"] {
-        match answer_at(&mut a, blocked, id, None) {
-            Some(Answer::Unroutable(_)) => {}
-            _ => return false,
-        }
-    }
-    answer_at(&mut a, "tenant/.stats/node/b", id, None) == Some(Answer::Waiting)
-}
-
-/// 3. Prefix-scoped `exclude_hidden("robot/d")`: blocks hidden segments strictly below `robot/d`, allows dot-paths
+/// 1. Prefix-scoped `exclude_hidden("robot/d")`: blocks hidden segments strictly below `robot/d`, allows dot-paths
 ///    elsewhere, respects mounts and `skip`, rejects routing links, and filters covering local routes.
 fn check_hidden_prefix(id: &Identity) -> bool {
     let mut scopes = Scopes::new();
     let mut rules = Rules::new(Path::empty(), Prefixes::all());
     rules.hidden_excluded = px("robot/d");
     let Some(scope) = scopes.derive(None, rules) else { return false };
-    if scopes.allows_all(scope) || scopes.allows_routing(scope) {
+    if scopes.allows_all(scope) {
         return false;
     }
     let paths = [
@@ -539,7 +205,8 @@ fn check_hidden_prefix(id: &Identity) -> bool {
     true
 }
 
-/// 4. Monotonicity and Permits revocation across a 3-level derived chain combining all three exclusion types.
+/// 2. Monotonicity and Permits revocation across a 3-level derived chain combining prefix-scoped hidden and prefix
+///    exclusions.
 fn check_monotonic_permits(id: &Identity) -> bool {
     let Some(me) = name(1) else { return false };
     let mut node = RouteNode::new(me, true, Instant::ZERO);
@@ -549,11 +216,11 @@ fn check_monotonic_permits(id: &Identity) -> bool {
     let Some(root) = node.derive(None, r_root) else { return false };
 
     let mut r_mid = Rules::new(Path::empty(), Prefixes::all());
-    r_mid.nested.push(p(".stats"));
+    r_mid.hidden_excluded = px("room");
     let Some(mid) = node.derive(Some(root), r_mid) else { return false };
 
     let mut r_leaf = Rules::new(Path::empty(), Prefixes::all());
-    r_leaf.nested_exact.push(p("room/only"));
+    r_leaf.excluded = px("room/only");
     let Some(leaf) = node.derive(Some(mid), r_leaf) else { return false };
 
     // Blocked paths cannot get permits under `leaf` (all ancestor + leaf exclusions apply).
@@ -579,20 +246,20 @@ fn check_monotonic_permits(id: &Identity) -> bool {
         node.end_permit(p_cam);
         return false;
     };
-    let Some(p_sub) = mint(&mut node, "room/only/sub") else {
+    let Some(p_room) = mint(&mut node, "room/ok") else {
         node.end_permit(p_cam);
         node.end_permit(p_other);
         return false;
     };
 
-    let mut ok = node.is_active(&p_cam) && node.is_active(&p_other) && node.is_active(&p_sub);
+    let mut ok = node.is_active(&p_cam) && node.is_active(&p_other) && node.is_active(&p_room);
     for _ in 0..64 {
         if node.event().is_none() {
             break;
         }
     }
 
-    // Narrow `mid` to `robot/d`: revokes `p_other` and `p_sub`, keeps `p_cam`.
+    // Narrow `mid` to `robot/d`: revokes `p_other` and `p_room`, keeps `p_cam`.
     node.set_scope(mid, px("robot/d"));
     let mut revoked = BTreeSet::new();
     for _ in 0..16 {
@@ -604,14 +271,14 @@ fn check_monotonic_permits(id: &Identity) -> bool {
     ok = ok
         && node.is_active(&p_cam)
         && !node.is_active(&p_other)
-        && !node.is_active(&p_sub)
+        && !node.is_active(&p_room)
         && revoked.contains(&p_other.id())
-        && revoked.contains(&p_sub.id())
+        && revoked.contains(&p_room.id())
         && !revoked.contains(&p_cam.id());
 
     // Widen `mid` back to `all()`: revoked permits stay dead, and ancestor exclusions stay enforced.
     node.set_scope(mid, Prefixes::all());
-    ok = ok && node.is_active(&p_cam) && !node.is_active(&p_other) && !node.is_active(&p_sub);
+    ok = ok && node.is_active(&p_cam) && !node.is_active(&p_other) && !node.is_active(&p_room);
     if let Some(b) = node.open(p("robot/d/.socket"), id.clone()) {
         if let Some(bad) = node.permit(leaf, b.id()) {
             ok = false;
@@ -628,20 +295,14 @@ fn check_monotonic_permits(id: &Identity) -> bool {
 
     node.end_permit(p_cam);
     node.end_permit(p_other);
-    node.end_permit(p_sub);
+    node.end_permit(p_room);
     ok
 }
 
-/// Runs all deterministic unit checks for nested and prefix-scoped hidden exclusions. Returns 0 if all pass.
+/// Runs all deterministic unit checks for prefix-scoped hidden exclusions and dynamic scopes. Returns 0 if all pass.
 pub fn checks() -> u64 {
     let Some(id) = identity() else { return u64::MAX };
     let mut faults = 0;
-    if !check_nested(&id) {
-        faults |= NESTED_FAULT;
-    }
-    if !check_relay_nested_exact(&id) {
-        faults |= RELAY_EXACT_FAULT;
-    }
     if !check_hidden_prefix(&id) {
         faults |= HIDDEN_PREFIX_FAULT;
     }
@@ -701,8 +362,7 @@ struct Sim {
     b: RouteNode,
     whole_a: ScopeId,
     relay_parent_a: ScopeId,
-    relay_pub_a: ScopeId,
-    /// 0 = root (`hidden_excluded("robot/d")`), 1 = mid (`nested(".stats")`), 2 = leaf (`nested_exact("room/.stats/node/a")`)
+    /// 0 = root (`hidden_excluded("robot/d")`), 1 = mid (`hidden_excluded("room")`), 2 = leaf (`hidden_excluded("other")`)
     chain: [ScopeId; 3],
     /// Current prefix mode for each scope in `chain` plus `relay_parent_a`.
     modes: [u8; 4],
@@ -714,8 +374,6 @@ struct Sim {
     client_a: PeerId,
     client_seen: BTreeSet<Path>,
     client_any: BTreeSet<Path>,
-    /// Whether A ever lost an own route covering `room/.stats/node/a` via `Change::Lost` (debounce).
-    a_debounced_stats: bool,
     /// Routes published on B (`path_idx -> RouteId`).
     routes_b: BTreeMap<usize, RouteId>,
     /// Routes published on A (`(scope_kind, path_idx) -> RouteId`), scope_kind: 0=root, 1=mid, 2=leaf, 3=whole.
@@ -733,33 +391,28 @@ impl Sim {
 
         let whole_a = a.derive(None, Rules::new(Path::empty(), Prefixes::all()))?;
         let relay_parent_a = a.derive(Some(whole_a), Rules::new(Path::empty(), Prefixes::all()))?;
-        let mut r_rel = Rules::new(Path::empty(), Prefixes::all());
-        r_rel.nested_exact.push(p(".stats/node/a"));
-        let relay_pub_a = a.derive(Some(relay_parent_a), r_rel)?;
+        let relay_pub_a = a.derive(Some(relay_parent_a), Rules::new(Path::empty(), Prefixes::all()))?;
 
         let mut r0 = Rules::new(Path::empty(), Prefixes::all());
         r0.hidden_excluded = px("robot/d");
         let s0 = a.derive(None, r0)?;
         let mut r1 = Rules::new(Path::empty(), Prefixes::all());
-        r1.nested.push(p(".stats"));
+        r1.hidden_excluded = px("room");
         let s1 = a.derive(Some(s0), r1)?;
         let mut r2 = Rules::new(Path::empty(), Prefixes::all());
-        r2.nested_exact.push(p("room/.stats/node/a"));
+        r2.hidden_excluded = px("other");
         let s2 = a.derive(Some(s1), r2)?;
 
         let whole_b = b.derive(None, Rules::new(Path::empty(), Prefixes::all()))?;
-        let mut r_rel_b = Rules::new(Path::empty(), Prefixes::all());
-        r_rel_b.nested_exact.push(p(".stats/node/b"));
-        let relay_pub_b = b.derive(Some(whole_b), r_rel_b)?;
 
         let b_on_a = a.connect(routing_port(nb), Grants { publish: relay_pub_a, subscribe: whole_a }).ok()?;
-        let a_on_b = b.connect(routing_port(na), Grants { publish: relay_pub_b, subscribe: whole_b }).ok()?;
+        let a_on_b = b.connect(routing_port(na), Grants { publish: whole_b, subscribe: whole_b }).ok()?;
 
         let client_a = a.connect(scoped_port(), Grants { publish: whole_a, subscribe: whole_a }).ok()?;
         let _ = a.recv(client_a, vec![Msg::Edited, Msg::Synced(Path::empty())]);
         let _ = a.recv(
             client_a,
-            vec![Msg::Ask(Edit { remove: Vec::new(), add: vec![p("room"), p("room/.stats/node/a")] })],
+            vec![Msg::Ask(Edit { remove: Vec::new(), add: vec![p("room"), p("robot/d")] })],
         );
         let mut client_seen = BTreeSet::new();
         let mut client_any = BTreeSet::new();
@@ -771,7 +424,6 @@ impl Sim {
             b,
             whole_a,
             relay_parent_a,
-            relay_pub_a,
             chain: [s0, s1, s2],
             modes: [0, 0, 0, 0],
             live: [true, true, true],
@@ -781,7 +433,6 @@ impl Sim {
             client_a,
             client_seen,
             client_any,
-            a_debounced_stats: false,
             routes_b: BTreeMap::new(),
             routes_a: BTreeMap::new(),
             permits: Vec::new(),
@@ -801,15 +452,15 @@ impl Sim {
         if idx == 0 {
             return true;
         }
-        // Layer 1 (`mid`): `nested(".stats")` blocks indices 1, 2, 3.
+        // Layer 1 (`mid`): `hidden_excluded("room")` blocks indices 1, 2, 3 (`room/.stats/...`).
         if !mode_allows(self.modes[1], path_idx) || (path_idx >= 1 && path_idx <= 3) {
             return false;
         }
         if idx == 1 {
             return true;
         }
-        // Layer 2 (`leaf`): `nested_exact("room/.stats/node/a")` blocks index 1.
-        mode_allows(self.modes[2], path_idx) && path_idx != 1
+        // Layer 2 (`leaf`): `hidden_excluded("other")` blocks index 7 (`other/.socket`).
+        mode_allows(self.modes[2], path_idx) && path_idx != 7
     }
 
     fn drain_events(&mut self) {
@@ -931,9 +582,6 @@ impl Sim {
                     self.faults |= ESCALATED;
                 }
                 if ok {
-                    if which == 0 && (self.routes_a.contains_key(&(0, 0)) || self.routes_a.contains_key(&(0, 1))) {
-                        self.a_debounced_stats = true;
-                    }
                     if let Some(slot) = self.modes.get_mut(which) {
                         *slot = mode;
                     }
@@ -1002,72 +650,21 @@ impl Sim {
             self.faults |= ROUTING_GATE;
         }
 
-        // 4. Relay A must NEVER route `room/.stats/node/a` upstream to B (direct or via covering `room`),
-        //    and B's barred claim must never shadow A's own route or leak into A's snapshot/client/wait state.
-        let ans_stats_a = answer_at(&mut self.a, "room/.stats/node/a", &self.id, None);
-        if let Some(b_on_a) = self.b_on_a {
-            if let Some(Answer::Upstream(peer, _)) = ans_stats_a {
-                if peer == b_on_a {
-                    self.faults |= RELAY_LEAK;
-                }
-            }
-        }
-        let a_exact_stats_a = self.routes_a.contains_key(&(3, 1))
-            || (self.routes_a.contains_key(&(0, 1)) && self.oracle_allows(0, 1));
-        // Mirror `RouteNode::locals`'s newest-wins selection for covering `room`.
-        let mut best_room: Option<(RouteId, u8)> = None;
-        for kind in 0u8..4u8 {
-            let allowed = if kind < 3 { self.oracle_allows(kind as usize, 0) } else { true };
-            if !allowed {
-                continue;
-            }
-            if let Some(&rid) = self.routes_a.get(&(kind, 0)) {
-                let is_newer = match best_room {
-                    Some((best, _)) => rid > best,
-                    None => true,
-                };
-                if is_newer {
-                    best_room = Some((rid, kind));
-                }
-            }
-        }
-        let a_room_serves_stats_a = match best_room {
-            Some((_, 3)) => true,
-            Some((_, 0)) => self.oracle_allows(0, 1),
-            _ => false,
-        };
-        let a_owns_stats_a = a_exact_stats_a || a_room_serves_stats_a;
-        if a_exact_stats_a || (a_room_serves_stats_a && !self.a_debounced_stats) {
-            match ans_stats_a {
-                Some(Answer::Local(_)) => {}
-                _ => self.faults |= RELAY_LEAK,
-            }
-        } else if a_room_serves_stats_a {
-            // An exact `root` route debouncing at `room/.stats/node/a` still outranks a broader covering `room` route.
-            match ans_stats_a {
-                Some(Answer::Local(_)) | Some(Answer::Waiting) => {}
-                _ => self.faults |= RELAY_LEAK,
-            }
-        } else {
-            if self.client_seen.contains(&p("room/.stats/node/a")) {
-                self.faults |= RELAY_LEAK;
-            }
-            if !self.a_debounced_stats {
-                if ans_stats_a == Some(Answer::Waiting) {
-                    self.faults |= RELAY_LEAK;
-                }
-                if !a_exact_stats_a
-                    && self.a.snapshot().claims().contains_key(&(p("room/.stats/node/a"), self.id.clone()))
-                {
-                    self.faults |= RELAY_LEAK;
-                }
-            }
-        }
-
-        // 5. Local routes under `root`/`mid`/`leaf` must never serve `robot/d/.socket` (5) unless `whole` owns it.
+        // 4. Local routes under `root`/`mid`/`leaf` must never serve `robot/d/.socket` (5) unless `whole` owns it.
         let whole_serves_sock = self.routes_a.contains_key(&(3, 4)) || self.routes_a.contains_key(&(3, 5));
         if !whole_serves_sock {
             if let Some(Answer::Local(_)) = answer_at(&mut self.a, "robot/d/.socket", &self.id, None) {
+                self.faults |= LOCAL_LEAK;
+            }
+        }
+
+        // 5. Local routes under `mid`/`leaf` must never serve `room/.stats/node/a` (1) unless `root` or `whole` owns it.
+        let allowed_serves_stats = self.routes_a.contains_key(&(3, 0))
+            || self.routes_a.contains_key(&(3, 1))
+            || self.routes_a.contains_key(&(0, 0))
+            || self.routes_a.contains_key(&(0, 1));
+        if !allowed_serves_stats {
+            if let Some(Answer::Local(_)) = answer_at(&mut self.a, "room/.stats/node/a", &self.id, None) {
                 self.faults |= LOCAL_LEAK;
             }
         }
@@ -1089,7 +686,8 @@ fn end_all(node: &mut RouteNode, mut permits: Vec<TrackedPermit>) {
     permits.destroy_empty();
 }
 
-/// Runs a script of `(op, arg)` steps over nested exclusions, relay links, and dynamic scopes. Returns 0 if no fault.
+/// Runs a script of `(op, arg)` steps over prefix-scoped hidden exclusions, relay links, and dynamic scopes.
+/// Returns 0 if no fault.
 pub fn run(bytes: &[u8]) -> u64 {
     let Some(mut sim) = Sim::new() else { return u64::MAX };
     let mut script = Script::new(bytes);

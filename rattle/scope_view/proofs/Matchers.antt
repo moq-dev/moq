@@ -1,32 +1,26 @@
--- Proofs for segment-level matchers (`hides`, `occurs`, `ends`).
+-- Proofs for segment-level matchers (`hides`).
 
 from RattleGenerated.Prelude use ThisTarget
 mod Matchers ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
-from Rattle.core.specs.Traits.Clone use same as clone_same
 from Rattle.core.specs.Lemmas.Traits.Cmp use equals_itself, text_total
 from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_cmp
-from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, is_eq, list_cmp, list_eq, nat_cmp
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, is_eq, list_cmp, nat_cmp
 from Rattle.kixel_net.specs.Lemmas.Prefix use same_is, same_itself
-from Rattle.kixel_net.specs.Lemmas.Steps use starts_other, starts_same
-from Rattle.kixel_net.specs.Prefix use Segments, beneath, same, starts_with
-from Rattle.paths.specs use left, names, names_left
+from Rattle.kixel_net.specs.Prefix use Segments, beneath, same
+from Rattle.paths.specs use names_left
 from Rattle.paths.specs.Lemmas.Segments use end_names, next_empty, next_name
-from Rattle.paths.types use Parts
 use Rattle.scope_view.crate.needs as needs
-from Rattle.scope_view.specs use
-    ends_any, ends_segs, has_hidden, hides_any, hides_one, is_dot, occurs_any, occurs_segs, same_segs
-from RattleGenerated.Prelude use None, Option, Some
-from RattleOwnership.References use RefValue
+from Rattle.scope_view.specs use has_hidden, hides_any, hides_one
+from RattleGenerated.Prelude use None, Some
 from native.List use length
-from std.Bool use Bool, false, true, ◌||◌
+from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
 from std.Option use none, some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 abbrev Text : Type 0
 Text = List ℕ
@@ -70,22 +64,6 @@ beneath_nil (_ ∷ _) = refl
 beneath_empty : (s : Text) (head : Segments) → beneath [] (s ∷ head) ≡ none
 unfolding beneath
 beneath_empty _ _ = refl
-
-same_segs_same : (s : Text) (a b : Segments) → same_segs (s ∷ a) (s ∷ b) ≡ same_segs a b
-same_segs_same s a b = grind only (same_itself s)
-
-same_segs_other : (p s : Text) (a b : Segments) → ¬ (p ≡ s) → same_segs (p ∷ a) (s ∷ b) ≡ false
-same_segs_other p s a b never = grind only (differs p s never)
-
-starts_implies_occurs : (needle path : Segments) → starts_with path needle ≡ true → occurs_segs needle path ≡ true
-unfolding occurs_segs
-starts_implies_occurs needle [] is = is
-starts_implies_occurs needle (seg ∷ rest) is = grind only is
-
-same_implies_ends : (needle path : Segments) → same_segs path needle ≡ true → ends_segs needle path ≡ true
-unfolding ends_segs
-same_implies_ends needle [] is = is
-same_implies_ends needle (seg ∷ rest) is = grind only is
 
 -- ---- next_named
 
@@ -203,290 +181,3 @@ scope-hides_any-heads-preserved k = grind auto
 pub scope-hides_any-returns {𝓁} : needs.scope-hides_any-returns-goal {𝓁}
 unfolding hides_any
 scope-hides_any-returns k = grind auto
-
--- ---- starts_with_parts
-
-pub scope-starts_with_parts-returns-else-next_named {𝓁} : needs.scope-starts_with_parts-returns-else-next_named-goal {𝓁}
-unfolding starts_with
-scope-starts_with_parts-returns-else-next_named k =
-    let hstep : names_left k.prefix.prefix.rest ≡ k.in-Some.field-0.now ∷ names_left k.borrow-next_named.new.rest =
-      k.next_named.ensures.next ∙ ap (λ it. elim it [ Some part ↦ part.now ∷ names_left k.borrow-next_named.new.rest | None ↦ [] ]) k.in-Some.is in
-    let miss : starts_with (names_left k.prefix.path.rest) (k.in-Some.field-0.now ∷ names_left k.borrow-next_named.new.rest) ≡ false =
-      elim k.not-in-Some-in-Some.branch [
-        | inl way ↦
-            let pstep : names_left k.prefix.path.rest ≡ [] =
-              k.next_named-in-Some.ensures.next
-                ∙ ap (λ it. elim it [ Some part ↦ part.now ∷ names_left k.borrow-next_named-in-Some.new.rest | None ↦ [] ]) way.in-None-next_named.is in
-            ap (λ p. starts_with p (k.in-Some.field-0.now ∷ names_left k.borrow-next_named.new.rest)) pstep
-        | inr way ↦
-            let pstep : names_left k.prefix.path.rest ≡ way.in-Some-next_named.field-0.now ∷ names_left k.borrow-next_named-in-Some.new.rest =
-              k.next_named-in-Some.ensures.next
-                ∙ ap (λ it. elim it [ Some part ↦ part.now ∷ names_left k.borrow-next_named-in-Some.new.rest | None ↦ [] ]) way.in-Some-next_named.is in
-            let neq : ¬ (way.in-Some-next_named.field-0.now ≡ k.in-Some.field-0.now) =
-              text_differs way.in-Some-next_named.field-0.now k.in-Some.field-0.now (grind only (way.eq.ensures.value, way.if-eq.is)) in
-            ap (λ p. starts_with p (k.in-Some.field-0.now ∷ names_left k.borrow-next_named.new.rest)) pstep
-              ∙ starts_other way.in-Some-next_named.field-0.now k.in-Some.field-0.now
-                  (names_left k.borrow-next_named-in-Some.new.rest) (names_left k.borrow-next_named.new.rest) neq
-      ] in
-    sym (k.prefix.invariant.2 ∙ ap (starts_with (names_left k.prefix.path.rest)) hstep ∙ miss)
-
-pub scope-starts_with_parts-prefix-preserved {𝓁} : needs.scope-starts_with_parts-prefix-preserved-goal {𝓁}
-unfolding starts_with
-scope-starts_with_parts-prefix-preserved k =
-    let hstep : names_left k.prefix.prefix.rest ≡ k.in-Some.field-0.now ∷ names_left k.borrow-next_named.new.rest =
-      k.next_named.ensures.next ∙ ap (λ it. elim it [ Some part ↦ part.now ∷ names_left k.borrow-next_named.new.rest | None ↦ [] ]) k.in-Some.is in
-    let pstep : names_left k.prefix.path.rest ≡ k.in-Some-next_named.field-0.now ∷ names_left k.borrow-next_named-in-Some.new.rest =
-      k.next_named-in-Some.ensures.next
-        ∙ ap (λ it. elim it [ Some part ↦ part.now ∷ names_left k.borrow-next_named-in-Some.new.rest | None ↦ [] ]) k.in-Some-next_named.is in
-    let eq : k.in-Some-next_named.field-0.now ≡ k.in-Some.field-0.now =
-      text_same k.in-Some-next_named.field-0.now k.in-Some.field-0.now (grind only (k.eq.ensures.value, k.if-eq.is)) in
-    (k.next_named-in-Some.ensures.finite k.prefix.invariant.0,
-     k.next_named.ensures.finite k.prefix.invariant.1,
-     k.prefix.invariant.2
-       ∙ (λ i. starts_with (pstep i) (hstep i))
-       ∙ ap (λ x. starts_with (x ∷ names_left k.borrow-next_named-in-Some.new.rest) (k.in-Some.field-0.now ∷ names_left k.borrow-next_named.new.rest)) eq
-       ∙ starts_same k.in-Some.field-0.now (names_left k.borrow-next_named-in-Some.new.rest) (names_left k.borrow-next_named.new.rest))
-
-pub scope-starts_with_parts-returns {𝓁} : needs.scope-starts_with_parts-returns-goal {𝓁}
-unfolding starts_with
-scope-starts_with_parts-returns k =
-    let hstep : names_left k.prefix.prefix.rest ≡ [] =
-      k.next_named.ensures.next ∙ ap (λ it. elim it [ Some part ↦ part.now ∷ names_left k.borrow-next_named.new.rest | None ↦ [] ]) k.in-None.is in
-    sym (k.prefix.invariant.2 ∙ ap (starts_with (names_left k.prefix.path.rest)) hstep ∙ go (names_left k.prefix.path.rest))
-  where
-    go : (path : Segments) → starts_with path [] ≡ true
-    go [] = refl
-    go (_ ∷ _) = refl
-
--- ---- equals_parts
-
-pub scope-equals_parts-returns-else-next_named {𝓁} : needs.scope-equals_parts-returns-else-next_named-goal {𝓁}
-scope-equals_parts-returns-else-next_named k =
-    let bstep : names_left k.parts.b.rest ≡ k.in-Some.field-0.now ∷ names_left k.borrow-next_named.new.rest =
-      k.next_named.ensures.next ∙ ap (λ it. elim it [ Some part ↦ part.now ∷ names_left k.borrow-next_named.new.rest | None ↦ [] ]) k.in-Some.is in
-    let miss : same_segs (names_left k.parts.a.rest) (k.in-Some.field-0.now ∷ names_left k.borrow-next_named.new.rest) ≡ false =
-      elim k.not-in-Some-in-Some.branch [
-        | inl way ↦
-            let astep : names_left k.parts.a.rest ≡ [] =
-              k.next_named-in-Some.ensures.next
-                ∙ ap (λ it. elim it [ Some part ↦ part.now ∷ names_left k.borrow-next_named-in-Some.new.rest | None ↦ [] ]) way.in-None-next_named.is in
-            ap (λ p. same_segs p (k.in-Some.field-0.now ∷ names_left k.borrow-next_named.new.rest)) astep
-        | inr way ↦
-            let astep : names_left k.parts.a.rest ≡ way.in-Some-next_named.field-0.now ∷ names_left k.borrow-next_named-in-Some.new.rest =
-              k.next_named-in-Some.ensures.next
-                ∙ ap (λ it. elim it [ Some part ↦ part.now ∷ names_left k.borrow-next_named-in-Some.new.rest | None ↦ [] ]) way.in-Some-next_named.is in
-            let neq : ¬ (way.in-Some-next_named.field-0.now ≡ k.in-Some.field-0.now) =
-              text_differs way.in-Some-next_named.field-0.now k.in-Some.field-0.now (grind only (way.eq.ensures.value, way.if-eq.is)) in
-            ap (λ p. same_segs p (k.in-Some.field-0.now ∷ names_left k.borrow-next_named.new.rest)) astep
-              ∙ same_segs_other way.in-Some-next_named.field-0.now k.in-Some.field-0.now
-                  (names_left k.borrow-next_named-in-Some.new.rest) (names_left k.borrow-next_named.new.rest) neq
-      ] in
-    sym (k.parts.invariant.2 ∙ ap (same_segs (names_left k.parts.a.rest)) bstep ∙ miss)
-
-pub scope-equals_parts-parts-preserved {𝓁} : needs.scope-equals_parts-parts-preserved-goal {𝓁}
-scope-equals_parts-parts-preserved k =
-    let bstep : names_left k.parts.b.rest ≡ k.in-Some.field-0.now ∷ names_left k.borrow-next_named.new.rest =
-      k.next_named.ensures.next ∙ ap (λ it. elim it [ Some part ↦ part.now ∷ names_left k.borrow-next_named.new.rest | None ↦ [] ]) k.in-Some.is in
-    let astep : names_left k.parts.a.rest ≡ k.in-Some-next_named.field-0.now ∷ names_left k.borrow-next_named-in-Some.new.rest =
-      k.next_named-in-Some.ensures.next
-        ∙ ap (λ it. elim it [ Some part ↦ part.now ∷ names_left k.borrow-next_named-in-Some.new.rest | None ↦ [] ]) k.in-Some-next_named.is in
-    let eq : k.in-Some-next_named.field-0.now ≡ k.in-Some.field-0.now =
-      text_same k.in-Some-next_named.field-0.now k.in-Some.field-0.now (grind only (k.eq.ensures.value, k.if-eq.is)) in
-    (k.next_named-in-Some.ensures.finite k.parts.invariant.0,
-     k.next_named.ensures.finite k.parts.invariant.1,
-     k.parts.invariant.2
-       ∙ (λ i. same_segs (astep i) (bstep i))
-       ∙ ap (λ x. same_segs (x ∷ names_left k.borrow-next_named-in-Some.new.rest) (k.in-Some.field-0.now ∷ names_left k.borrow-next_named.new.rest)) eq
-       ∙ same_segs_same k.in-Some.field-0.now (names_left k.borrow-next_named-in-Some.new.rest) (names_left k.borrow-next_named.new.rest))
-
--- ---- occurs_one / occurs_any
-
-pub scope-occurs_one-returns-then-starts_with_parts {𝓁} : needs.scope-occurs_one-returns-then-starts_with_parts-goal {𝓁}
-scope-occurs_one-returns-then-starts_with_parts k =
-    let same = k.clone.ensures.value.1 (λ _ _ p. p.1 clone_same) in
-    let hit : starts_with (names k.args.path.now) (names k.args.name.now.text) ≡ true =
-      grind only (same, k.parts-tail.ensures.cuts, k.parts.ensures.cuts, k.as_str.ensures.value,
-        k.starts_with_parts.ensures.value, k.if-starts_with_parts.is) in
-    sym (starts_implies_occurs (names k.args.name.now.text) (names k.args.path.now) hit)
-
-pub scope-occurs_one-tail-init {𝓁} : needs.scope-occurs_one-tail-init-goal {𝓁}
-scope-occurs_one-tail-init k =
-    let same = k.clone.ensures.value.1 (λ _ _ p. p.1 clone_same) in
-    (k.parts-tail.ensures.finite,
-     grind only (same, k.parts-tail.ensures.cuts, k.parts.ensures.cuts, k.as_str.ensures.value,
-       k.starts_with_parts.ensures.value, k.if-starts_with_parts.is),
-     ap (occurs_segs (names k.args.name.now.text)) (sym k.parts-tail.ensures.cuts))
-
-pub scope-occurs_one-returns-then-starts_with_parts-2 {𝓁} : needs.scope-occurs_one-returns-then-starts_with_parts-2-goal {𝓁}
-unfolding occurs_segs
-scope-occurs_one-returns-then-starts_with_parts-2 k =
-    let same = k.clone-2.ensures.value.1 (λ _ _ p. p.1 clone_same) in
-    let hit : starts_with (names_left k.borrow-next_named.new.rest) (names k.args.name.now.text) ≡ true =
-      grind only (same, k.parts-2.ensures.cuts, k.as_str-2.ensures.value,
-        k.starts_with_parts-2.ensures.value, k.if-starts_with_parts-2.is) in
-    let step : occurs_segs (names k.args.name.now.text) (names_left k.tail.tail.rest)
-             ≡ occurs_segs (names k.args.name.now.text) (names_left k.borrow-next_named.new.rest) =
-      go k.next_named.result k.next_named.ensures.next k.is_some.ensures.value k.tail-test.is k.tail.invariant.1 in
-    sym (k.tail.invariant.2 ∙ step ∙ starts_implies_occurs (names k.args.name.now.text) (names_left k.borrow-next_named.new.rest) hit)
-  where
-    go : (res : Option (RefValue Text))
-        → names_left k.tail.tail.rest ≡ elim res [ Some part ↦ part.now ∷ names_left k.borrow-next_named.new.rest | None ↦ [] ]
-        → k.is_some.result ≡ elim res [ Some _ ↦ true | None ↦ false ]
-        → k.is_some.result ≡ true
-        → starts_with (names_left k.tail.tail.rest) (names k.args.name.now.text) ≡ false
-        → occurs_segs (names k.args.name.now.text) (names_left k.tail.tail.rest)
-          ≡ occurs_segs (names k.args.name.now.text) (names_left k.borrow-next_named.new.rest)
-    go None _ eq on _ = absurd (grind only (eq, on))
-    go (Some part) cut _ _ miss =
-        let miss' : starts_with (part.now ∷ names_left k.borrow-next_named.new.rest) (names k.args.name.now.text) ≡ false =
-          rw cut at miss in
-        ap (occurs_segs (names k.args.name.now.text)) cut ∙ grind only miss'
-
-pub scope-occurs_one-tail-preserved {𝓁} : needs.scope-occurs_one-tail-preserved-goal {𝓁}
-unfolding occurs_segs
-scope-occurs_one-tail-preserved k =
-    let same = k.clone-2.ensures.value.1 (λ _ _ p. p.1 clone_same) in
-    let miss : starts_with (names_left k.borrow-next_named.new.rest) (names k.args.name.now.text) ≡ false =
-      grind only (same, k.parts-2.ensures.cuts, k.as_str-2.ensures.value,
-        k.starts_with_parts-2.ensures.value, k.if-starts_with_parts-2.is) in
-    let step : occurs_segs (names k.args.name.now.text) (names_left k.tail.tail.rest)
-             ≡ occurs_segs (names k.args.name.now.text) (names_left k.borrow-next_named.new.rest) =
-      go k.next_named.result k.next_named.ensures.next k.is_some.ensures.value k.tail-test.is k.tail.invariant.1 in
-    (k.next_named.ensures.finite k.tail.invariant.0, miss, k.tail.invariant.2 ∙ step)
-  where
-    go : (res : Option (RefValue Text))
-        → names_left k.tail.tail.rest ≡ elim res [ Some part ↦ part.now ∷ names_left k.borrow-next_named.new.rest | None ↦ [] ]
-        → k.is_some.result ≡ elim res [ Some _ ↦ true | None ↦ false ]
-        → k.is_some.result ≡ true
-        → starts_with (names_left k.tail.tail.rest) (names k.args.name.now.text) ≡ false
-        → occurs_segs (names k.args.name.now.text) (names_left k.tail.tail.rest)
-          ≡ occurs_segs (names k.args.name.now.text) (names_left k.borrow-next_named.new.rest)
-    go None _ eq on _ = absurd (grind only (eq, on))
-    go (Some part) cut _ _ miss =
-        let miss' : starts_with (part.now ∷ names_left k.borrow-next_named.new.rest) (names k.args.name.now.text) ≡ false =
-          rw cut at miss in
-        ap (occurs_segs (names k.args.name.now.text)) cut ∙ grind only miss'
-
-pub scope-occurs_one-returns {𝓁} : needs.scope-occurs_one-returns-goal {𝓁}
-unfolding occurs_segs
-scope-occurs_one-returns k =
-    let empty : names_left k.tail.tail.rest ≡ [] =
-      go k.next_named.result k.next_named.ensures.next k.is_some.ensures.value k.tail-test.is in
-    let miss : starts_with [] (names k.args.name.now.text) ≡ false = rw empty at k.tail.invariant.1 in
-    sym (k.tail.invariant.2 ∙ ap (occurs_segs (names k.args.name.now.text)) empty ∙ miss)
-  where
-    go : (res : Option (RefValue Text))
-        → names_left k.tail.tail.rest ≡ elim res [ Some part ↦ part.now ∷ names_left k.borrow-next_named.new.rest | None ↦ [] ]
-        → k.is_some.result ≡ elim res [ Some _ ↦ true | None ↦ false ]
-        → k.is_some.result ≡ false
-        → names_left k.tail.tail.rest ≡ []
-    go None cut _ _ = cut
-    go (Some _) _ eq off = absurd (grind only (eq, off))
-
-pub scope-occurs_any-returns-then-occurs_one {𝓁} : needs.scope-occurs_any-returns-then-occurs_one-goal {𝓁}
-unfolding occurs_any
-scope-occurs_any-returns-then-occurs_one k = grind auto
-
-pub scope-occurs_any-names-preserved {𝓁} : needs.scope-occurs_any-names-preserved-goal {𝓁}
-unfolding occurs_any
-scope-occurs_any-names-preserved k = grind auto
-
-pub scope-occurs_any-returns {𝓁} : needs.scope-occurs_any-returns-goal {𝓁}
-unfolding occurs_any
-scope-occurs_any-returns k = grind auto
-
--- ---- ends_one / ends_any
-
-pub scope-ends_one-returns-then-equals_parts {𝓁} : needs.scope-ends_one-returns-then-equals_parts-goal {𝓁}
-scope-ends_one-returns-then-equals_parts k =
-    let same = k.clone.ensures.value.1 (λ _ _ p. p.1 clone_same) in
-    let hit : same_segs (names k.args.path.now) (names k.args.name.now.text) ≡ true =
-      grind only (same, k.parts-tail.ensures.cuts, k.parts.ensures.cuts, k.as_str.ensures.value,
-        k.equals_parts.ensures.value, k.if-equals_parts.is) in
-    sym (same_implies_ends (names k.args.name.now.text) (names k.args.path.now) hit)
-
-pub scope-ends_one-tail-init {𝓁} : needs.scope-ends_one-tail-init-goal {𝓁}
-scope-ends_one-tail-init k =
-    let same = k.clone.ensures.value.1 (λ _ _ p. p.1 clone_same) in
-    (k.parts-tail.ensures.finite,
-     grind only (same, k.parts-tail.ensures.cuts, k.parts.ensures.cuts, k.as_str.ensures.value,
-       k.equals_parts.ensures.value, k.if-equals_parts.is),
-     ap (ends_segs (names k.args.name.now.text)) (sym k.parts-tail.ensures.cuts))
-
-pub scope-ends_one-returns-then-equals_parts-2 {𝓁} : needs.scope-ends_one-returns-then-equals_parts-2-goal {𝓁}
-unfolding ends_segs
-scope-ends_one-returns-then-equals_parts-2 k =
-    let same = k.clone-2.ensures.value.1 (λ _ _ p. p.1 clone_same) in
-    let hit : same_segs (names_left k.borrow-next_named.new.rest) (names k.args.name.now.text) ≡ true =
-      grind only (same, k.parts-2.ensures.cuts, k.as_str-2.ensures.value,
-        k.equals_parts-2.ensures.value, k.if-equals_parts-2.is) in
-    let step : ends_segs (names k.args.name.now.text) (names_left k.tail.tail.rest)
-             ≡ ends_segs (names k.args.name.now.text) (names_left k.borrow-next_named.new.rest) =
-      go k.next_named.result k.next_named.ensures.next k.is_some.ensures.value k.tail-test.is k.tail.invariant.1 in
-    sym (k.tail.invariant.2 ∙ step ∙ same_implies_ends (names k.args.name.now.text) (names_left k.borrow-next_named.new.rest) hit)
-  where
-    go : (res : Option (RefValue Text))
-        → names_left k.tail.tail.rest ≡ elim res [ Some part ↦ part.now ∷ names_left k.borrow-next_named.new.rest | None ↦ [] ]
-        → k.is_some.result ≡ elim res [ Some _ ↦ true | None ↦ false ]
-        → k.is_some.result ≡ true
-        → same_segs (names_left k.tail.tail.rest) (names k.args.name.now.text) ≡ false
-        → ends_segs (names k.args.name.now.text) (names_left k.tail.tail.rest)
-          ≡ ends_segs (names k.args.name.now.text) (names_left k.borrow-next_named.new.rest)
-    go None _ eq on _ = absurd (grind only (eq, on))
-    go (Some part) cut _ _ miss =
-        let miss' : same_segs (part.now ∷ names_left k.borrow-next_named.new.rest) (names k.args.name.now.text) ≡ false =
-          rw cut at miss in
-        ap (ends_segs (names k.args.name.now.text)) cut ∙ grind only miss'
-
-pub scope-ends_one-tail-preserved {𝓁} : needs.scope-ends_one-tail-preserved-goal {𝓁}
-unfolding ends_segs
-scope-ends_one-tail-preserved k =
-    let same = k.clone-2.ensures.value.1 (λ _ _ p. p.1 clone_same) in
-    let miss : same_segs (names_left k.borrow-next_named.new.rest) (names k.args.name.now.text) ≡ false =
-      grind only (same, k.parts-2.ensures.cuts, k.as_str-2.ensures.value,
-        k.equals_parts-2.ensures.value, k.if-equals_parts-2.is) in
-    let step : ends_segs (names k.args.name.now.text) (names_left k.tail.tail.rest)
-             ≡ ends_segs (names k.args.name.now.text) (names_left k.borrow-next_named.new.rest) =
-      go k.next_named.result k.next_named.ensures.next k.is_some.ensures.value k.tail-test.is k.tail.invariant.1 in
-    (k.next_named.ensures.finite k.tail.invariant.0, miss, k.tail.invariant.2 ∙ step)
-  where
-    go : (res : Option (RefValue Text))
-        → names_left k.tail.tail.rest ≡ elim res [ Some part ↦ part.now ∷ names_left k.borrow-next_named.new.rest | None ↦ [] ]
-        → k.is_some.result ≡ elim res [ Some _ ↦ true | None ↦ false ]
-        → k.is_some.result ≡ true
-        → same_segs (names_left k.tail.tail.rest) (names k.args.name.now.text) ≡ false
-        → ends_segs (names k.args.name.now.text) (names_left k.tail.tail.rest)
-          ≡ ends_segs (names k.args.name.now.text) (names_left k.borrow-next_named.new.rest)
-    go None _ eq on _ = absurd (grind only (eq, on))
-    go (Some part) cut _ _ miss =
-        let miss' : same_segs (part.now ∷ names_left k.borrow-next_named.new.rest) (names k.args.name.now.text) ≡ false =
-          rw cut at miss in
-        ap (ends_segs (names k.args.name.now.text)) cut ∙ grind only miss'
-
-pub scope-ends_one-returns {𝓁} : needs.scope-ends_one-returns-goal {𝓁}
-unfolding ends_segs
-scope-ends_one-returns k =
-    let empty : names_left k.tail.tail.rest ≡ [] =
-      go k.next_named.result k.next_named.ensures.next k.is_some.ensures.value k.tail-test.is in
-    let miss : same_segs [] (names k.args.name.now.text) ≡ false = rw empty at k.tail.invariant.1 in
-    sym (k.tail.invariant.2 ∙ ap (ends_segs (names k.args.name.now.text)) empty ∙ miss)
-  where
-    go : (res : Option (RefValue Text))
-        → names_left k.tail.tail.rest ≡ elim res [ Some part ↦ part.now ∷ names_left k.borrow-next_named.new.rest | None ↦ [] ]
-        → k.is_some.result ≡ elim res [ Some _ ↦ true | None ↦ false ]
-        → k.is_some.result ≡ false
-        → names_left k.tail.tail.rest ≡ []
-    go None cut _ _ = cut
-    go (Some _) _ eq off = absurd (grind only (eq, off))
-
-pub scope-ends_any-returns-then-ends_one {𝓁} : needs.scope-ends_any-returns-then-ends_one-goal {𝓁}
-unfolding ends_any
-scope-ends_any-returns-then-ends_one k = grind auto
-
-pub scope-ends_any-names-preserved {𝓁} : needs.scope-ends_any-names-preserved-goal {𝓁}
-unfolding ends_any
-scope-ends_any-names-preserved k = grind auto
-
-pub scope-ends_any-returns {𝓁} : needs.scope-ends_any-returns-goal {𝓁}
-unfolding ends_any
-scope-ends_any-returns k = grind auto

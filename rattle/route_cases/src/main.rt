@@ -60,12 +60,12 @@ pub fn health_faults(bytes: &[u8]) -> u64 {
     health::run(bytes, false).0 | health::run(bytes, true).0 | health::share(bytes)
 }
 
-/// Deterministic unit checks for nested, nested-exact, and prefix-scoped hidden exclusions.
+/// Deterministic unit checks for prefix-scoped hidden exclusions and dynamic scopes.
 pub fn exclusion_checks() -> u64 {
     exclusions::checks()
 }
 
-/// What didn't hold of scripted nested/hidden exclusions, relay links, and dynamic scopes: a bit each.
+/// What didn't hold of scripted prefix-scoped hidden exclusions, relay links, and dynamic scopes: a bit each.
 pub fn exclusion_faults(bytes: &[u8]) -> u64 {
     exclusions::run(bytes)
 }

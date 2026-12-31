@@ -364,7 +364,7 @@ fn a_stalled_track_moves() {
 	});
 }
 
-/// Nested exclusions, relay-link `exclude_nested_exact`, prefix-scoped `exclude_hidden`, and dynamic scope
+/// Prefix-scoped `exclude_hidden`, relay-link `allows_all` gating, and dynamic scope
 /// narrowing/revocation hold across every short history.
 #[test]
 fn exclusions_and_relay_links_hold() {

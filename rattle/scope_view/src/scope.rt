@@ -4,7 +4,6 @@
 //! narrowed, widened again within those, and revoked. A revoked scope is forgotten, and its number is never given out again,
 //! so nothing brings it back.
 
-ghost { use Rattle.kixel_net.specs.Prefix as prefix_specs };
 ghost { use Rattle.paths.specs as paths };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,10 +35,6 @@ pub struct Rules {
     pub excluded: Prefixes,
     /// Prefixes below `root` beneath which it allows no hidden segment (one starting with `.`).
     pub hidden_excluded: Prefixes,
-    /// Whole-segment sequences it never allows anywhere in an absolute path.
-    pub nested: Vec<Path>,
-    /// Whole-segment suffixes it never allows at the end of an absolute path.
-    pub nested_exact: Vec<Path>,
     /// Whether it allows paths with a segment below `root` that starts with `.`.
     pub hidden: bool,
 }
@@ -54,8 +49,6 @@ impl Rules {
             exact: BTreeSet::new(),
             excluded: Prefixes::new(),
             hidden_excluded: Prefixes::new(),
-            nested: Vec::new(),
-            nested_exact: Vec::new(),
             hidden: true,
         }
     }
@@ -70,8 +63,6 @@ pub struct Layer {
     exact: BTreeSet<Path>,
     excluded: Prefixes,
     hidden_excluded: Vec<String>,
-    nested: Vec<Path>,
-    nested_exact: Vec<Path>,
     hidden: bool,
 }
 
@@ -89,32 +80,18 @@ impl Layer {
         if hides_any(&self.hidden_excluded, path.as_str()) {
             return false;
         }
-        if occurs_any(&self.nested, path.as_str()) {
-            return false;
-        }
-        if ends_any(&self.nested_exact, path.as_str()) {
-            return false;
-        }
         !self.excluded.matches(path.as_str()) && (self.prefixes.matches(path.as_str()) || self.exact.contains(path))
-    }
-
-    /// Whether this layer allows every path except possibly `nested_exact` suffixes.
-    fn is_routing(&self) -> bool
-        ensures { result ≡ true → specs.RoutingLayer self.now }
-    {
-        self.base.is_empty()
-            && self.excluded.is_empty()
-            && self.hidden
-            && self.hidden_excluded.is_empty()
-            && self.nested.is_empty()
-            && self.prefixes.matches("")
     }
 
     /// Whether this layer allows every path there is.
     fn is_whole(&self) -> bool
         ensures { result ≡ true → specs.WholeLayer self.now }
     {
-        self.is_routing() && self.nested_exact.is_empty()
+        self.base.is_empty()
+            && self.excluded.is_empty()
+            && self.hidden
+            && self.hidden_excluded.is_empty()
+            && self.prefixes.matches("")
     }
 }
 
@@ -191,92 +168,6 @@ fn hides_any(heads: &[String], path: &str) -> bool
 fn hides_prefixes(heads: &Prefixes, path: &str) -> bool {
     for head in heads.as_slice() {
         if hides_one(head.as_str(), path) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether the remaining segments of `path` start with the remaining segments of `prefix`.
-fn starts_with_parts(mut path: Parts<'_>, mut prefix: Parts<'_>) -> bool
-    requires finite_path { paths.left path.rest < paths.endless }
-    requires finite_prefix { paths.left prefix.rest < paths.endless }
-    ensures { result ≡ prefix_specs.starts_with (paths.names_left path.rest) (paths.names_left prefix.rest) }
-{
-    'prefix: while let Some(want) = next_named(&mut prefix) {
-        match next_named(&mut path) {
-            Some(got) if got == want => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
-/// Whether the remaining segments of `a` and `b` are equal.
-fn equals_parts(mut a: Parts<'_>, mut b: Parts<'_>) -> bool
-    requires finite_a { paths.left a.rest < paths.endless }
-    requires finite_b { paths.left b.rest < paths.endless }
-    ensures { result ≡ specs.same_segs (paths.names_left a.rest) (paths.names_left b.rest) }
-{
-    'parts: while let Some(want) = next_named(&mut b) {
-        match next_named(&mut a) {
-            Some(got) if got == want => {}
-            _ => return false,
-        }
-    }
-    next_named(&mut a).is_none()
-}
-
-/// Whether the segments of `name` occur contiguously anywhere in `path`.
-fn occurs_one(name: &Path, path: &str) -> bool
-    ensures { result ≡ specs.occurs_segs (paths.names name.now.text) (paths.names path.now) }
-{
-    let mut tail = parts(path);
-    if starts_with_parts(tail.clone(), parts(name.as_str())) {
-        return true;
-    }
-    'tail: while next_named(&mut tail).is_some() {
-        if starts_with_parts(tail.clone(), parts(name.as_str())) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether any name in `names` occurs contiguously anywhere in `path`.
-fn occurs_any(names: &[Path], path: &str) -> bool
-    ensures { result ≡ specs.occurs_any names.now (paths.names path.now) }
-{
-    'names: for name in names.iter() {
-        if occurs_one(name, path) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether the last segments of `path` are `name`.
-fn ends_one(name: &Path, path: &str) -> bool
-    ensures { result ≡ specs.ends_segs (paths.names name.now.text) (paths.names path.now) }
-{
-    let mut tail = parts(path);
-    if equals_parts(tail.clone(), parts(name.as_str())) {
-        return true;
-    }
-    'tail: while next_named(&mut tail).is_some() {
-        if equals_parts(tail.clone(), parts(name.as_str())) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether `path` ends in any name in `names`.
-fn ends_any(names: &[Path], path: &str) -> bool
-    ensures { result ≡ specs.ends_any names.now (paths.names path.now) }
-{
-    'names: for name in names.iter() {
-        if ends_one(name, path) {
             return true;
         }
     }
@@ -400,7 +291,7 @@ impl Scopes {
             → specs.chain_of self.new.live id.field-0 ≡ specs.chain_of self.old.live over.field-0 ++ [ id.field-0 ]
         }
     {
-        let Rules { at, root, prefixes, exact, excluded, hidden_excluded, nested, nested_exact, hidden } = rules;
+        let Rules { at, root, prefixes, exact, excluded, hidden_excluded, hidden } = rules;
         let mut chain = Vec::new();
         let mut base = root;
         let mut at = at;
@@ -435,7 +326,7 @@ impl Scopes {
         let excluded = rooted(&excluded.rebase(skip.as_str()), &base);
         let hidden_excluded = rooted_texts(&hidden_excluded.rebase(skip.as_str()), &base);
         let mount = Mount { base: base.clone(), at };
-        let layer = Layer { base, prefixes, exact: whole, excluded, hidden_excluded, nested, nested_exact, hidden };
+        let layer = Layer { base, prefixes, exact: whole, excluded, hidden_excluded, hidden };
         let id = self.next;
         self.next = id.checked_add(1)?;
         chain.push(id);
@@ -506,22 +397,6 @@ impl Scopes {
         'chain: for id in scope.chain.iter() {
             let Some(above) = self.live.get(id) else { return false };
             if !above.layer.is_whole() {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Whether `scope` permits a routing link: like [`Scopes::allows_all`], except ignoring `nested_exact` suffix
-    /// exclusions (such as `.stats/node/<me>`), which the router still enforces locally via [`Scopes::view`] while
-    /// exchanging routes across the link.
-    pub fn allows_routing(&self, scope: ScopeId) -> bool
-        ensures { result ≡ true → specs.AllowsRouting self.now.live scope.field-0 }
-    {
-        let Some(scope) = self.live.get(&scope.0) else { return false };
-        'chain: for id in scope.chain.iter() {
-            let Some(above) = self.live.get(id) else { return false };
-            if !above.layer.is_routing() {
                 return false;
             }
         }
