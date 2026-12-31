@@ -67,6 +67,77 @@ async fn poster_precedes_scheduled_playback() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn poster_prunes_a_duplicate_from_a_rendition_switch() {
+	let schedule = moq_mux::sync::Producer::new(Duration::from_millis(40));
+	let track = schedule.track(moq_mux::container::Kind::Video);
+	track.received(moq_net::Timestamp::ZERO, Instant::now());
+	let picture = |ms: u64| {
+		let surface = moq_video::Surface::rgba(&[128; 4 * 4 * 4], moq_video::Size::new(4, 4)).unwrap();
+		moq_video::Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), surface)
+	};
+	let run = Run::default();
+	let replacement = Run::default();
+	let video = kio::Shared::new(VideoQueue {
+		pictures: [
+			first(&run, picture(0), false),
+			next(&replacement, picture(0), false),
+			next(&replacement, picture(40), false),
+		]
+		.into(),
+		..Default::default()
+	});
+	let shared = Arc::new(Shared::new());
+	let report = Arc::new(moq_mux::report::Received::default());
+	shared.apply(crate::output::Event::VideoReport(Some(report.clone())));
+	let mut frames = Frames::new(video.clone(), schedule.consume(), shared);
+
+	assert_eq!(frames.select().unwrap().timestamp.as_millis().unwrap(), 0);
+	frames.shown();
+	assert!(frames.select().is_none(), "the poster is not due yet");
+	frames.shown();
+	assert_eq!(
+		video
+			.lock()
+			.pictures
+			.iter()
+			.map(|picture| picture.timestamp().as_millis().unwrap())
+			.collect::<Vec<_>>(),
+		vec![0, 40]
+	);
+
+	tokio::time::advance(Duration::from_millis(80)).await;
+	assert_eq!(frames.select().unwrap().timestamp.as_millis().unwrap(), 40);
+	assert_eq!(report.stats().late, 0, "a duplicate behind a poster is not late");
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_behind_a_poster_resets_the_floor() {
+	let schedule = moq_mux::sync::Producer::new(Duration::from_millis(40));
+	let track = schedule.track(moq_mux::container::Kind::Video);
+	track.received(moq_net::Timestamp::ZERO, Instant::now());
+	let picture = || {
+		let surface = moq_video::Surface::rgba(&[128; 4 * 4 * 4], moq_video::Size::new(4, 4)).unwrap();
+		moq_video::Frame::new(moq_net::Timestamp::ZERO, surface)
+	};
+	let run = Run::default();
+	let video = kio::Shared::new(VideoQueue {
+		pictures: [first(&run, picture(), false)].into(),
+		..Default::default()
+	});
+	let shared = Arc::new(Shared::new());
+	let mut frames = Frames::new(video.clone(), schedule.consume(), shared);
+	assert!(frames.select().is_some());
+	frames.shown();
+	video.lock().pictures.push_back(next(&run, picture(), true));
+
+	assert!(frames.select().is_none(), "the restart marker is not due yet");
+	assert!(
+		frames.floor.is_none(),
+		"a same-run restart behind a poster resets the floor"
+	);
+}
+
+#[tokio::test(start_paused = true)]
 async fn same_timeline_reconnect_drops_a_replayed_poster() {
 	let (media, task) = poster_burst(Duration::from_secs(1)).await;
 	let shared = Arc::new(Shared::new());

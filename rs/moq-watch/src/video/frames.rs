@@ -104,17 +104,28 @@ impl Frames {
 	pub fn select(&mut self) -> Option<moq_video::Frame> {
 		self.follow_report();
 		let mut video = self.video.lock();
-		while let Some(front) = video.pictures.front() {
+		let mut index = 0;
+		while let Some(picture) = video.pictures.get(index) {
 			// A replacement's encoder may restart below the picture still up from the rendition it
 			// replaced, which holds until the replacement has a newer one.
-			if front.restart() && self.floor.as_ref().is_some_and(|floor| floor.run == front.run) {
+			let restart = picture.restart();
+			let same_run = self.floor.as_ref().is_some_and(|floor| floor.run == picture.run);
+			let poster = matches!(picture.kind, PictureKind::Poster(_));
+			if restart && same_run {
 				self.floor = None;
 			}
 			let Some(floor) = &self.floor else { break };
-			if matches!(front.kind, PictureKind::Poster(_)) || front.timestamp() > floor.at {
+			if poster {
+				// Keep the poster in place, but inspect what follows it. A replacement can decode
+				// the same timestamp before the poster becomes due, and that duplicate must not
+				// escape the floor filter.
+				index += 1;
+				continue;
+			}
+			if picture.timestamp() > floor.at {
 				break;
 			}
-			video.pictures.pop_front();
+			video.pictures.remove(index);
 			video.wake();
 		}
 		self.next = None;

@@ -603,6 +603,39 @@ async fn resizing_a_live_claim_switches_to_the_newly_funded_rendition() {
 	assert_eq!(player.stats().grant, Some(Rate::from_kbps(2500)));
 }
 
+/// A rendition switch that queues the replacement's first picture behind the poster does not
+/// present that timestamp a second time.
+#[tokio::test(start_paused = true)]
+async fn a_rendition_switch_does_not_repeat_a_poster_timestamp() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut hd = video(&route, &catalog, "hd", 720, Some(2_000_000));
+	let mut sd = video(&route, &catalog, "sd", 360, Some(500_000));
+	hd.write(picture(0)).unwrap();
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	let mut frames = player.frames();
+	let (send, mut shown) = tokio::sync::mpsc::unbounded_channel();
+	let presenter = tokio::spawn(async move {
+		for _ in 0..2 {
+			send.send(frames.next().await.unwrap().timestamp).unwrap();
+		}
+	});
+	assert_eq!(shown.recv().await, Some(picture(0).timestamp));
+
+	sd.write(picture(0)).unwrap();
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	until(&mut player, playing("sd")).await;
+	tokio::time::advance(Duration::from_millis(100)).await;
+	tokio::task::yield_now().await;
+	assert!(shown.try_recv().is_err(), "timestamp zero was presented twice");
+	sd.write(picture(1)).unwrap();
+	tokio::time::advance(FRAME_DURATION).await;
+	assert_eq!(shown.recv().await, Some(picture(1).timestamp));
+	presenter.abort();
+}
+
 /// Video plays the best rendition the player's slice of the receive estimate funds: it
 /// switches down within a few seconds of the estimate dropping, and back up once it recovers.
 #[tokio::test(start_paused = true)]
