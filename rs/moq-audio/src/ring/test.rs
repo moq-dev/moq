@@ -321,14 +321,12 @@ fn a_clocked_catch_up_counts_one_skip_episode() {
 		let _ = cons.read_at_frame(&mut out, now, 480, 480);
 		now += 480;
 	}
-	for _ in 0..3 {
-		let read = cons.read_at_frame(&mut out, now, 480, 480);
-		assert!(matches!(read, Read::Underflow { .. } | Read::Ok));
-		now += 480;
-	}
 	assert_eq!(cons.skips(), 1, "one outage must count one skip episode");
 
 	// Bring the clock back to the reader. The next late packet is a new episode.
+	for _ in 0..8 {
+		assert_eq!(prod.push(&pcm), Push::Ok);
+	}
 	let at = prod.head().wrapping_add(now).wrapping_sub(cons.playhead());
 	prod.due_frame(at, 9_600);
 	let _ = cons.read_at_frame(&mut out, now, 480, 480);

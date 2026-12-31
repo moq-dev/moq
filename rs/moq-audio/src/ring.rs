@@ -1000,7 +1000,9 @@ impl Consumer {
 			0
 		};
 		if late == 0 {
-			self.skipping = false;
+			if !self.shared.clocked.load(Ordering::Acquire) {
+				self.skipping = false;
+			}
 			return 0;
 		}
 		// Discarding plays out a crossfade in progress, which lands the playhead
@@ -1204,6 +1206,12 @@ impl Consumer {
 				output[done..done + frames * channels].fill(0.);
 			}
 			self.join(self.staged == Staged::Media);
+			if self.staged == Staged::Media && self.shared.clocked.load(Ordering::Acquire) {
+				let (lag, bound) = self.lag(0);
+				if lag <= bound {
+					self.skipping = false;
+				}
+			}
 			if self.measure && self.staged == Staged::Media {
 				self.comfort.played(&output[done..done + frames * channels]);
 			}
