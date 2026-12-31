@@ -323,7 +323,7 @@ fn consumer_resumes_at_a_checkpoint_after_a_refused_frame() {
 /// A record of the wrong type is reported, not read past: every later header restates it, so
 /// the reader would otherwise stall in silence.
 #[test]
-fn a_record_of_the_wrong_type_is_an_error() {
+fn a_record_of_the_wrong_type_permanently_ends_the_subscription() {
 	for frames in [
 		vec![r#"{"offset":0,"records":["one"]}"#],
 		vec![r#"{"offset":0,"records":[]}"#, r#"{"push":"one"}"#],
@@ -343,10 +343,13 @@ fn a_record_of_the_wrong_type_is_an_error() {
 		for payload in &frames[1..] {
 			group.write_frame(frame(payload)).unwrap();
 		}
-		assert!(
-			matches!(consumer.poll_next(&kio::Waiter::noop()), Poll::Ready(Err(_))),
-			"{frames:?}"
-		);
+		let waiter = kio::Waiter::noop();
+		assert!(track.demand().wanted());
+		assert!(matches!(consumer.poll_next(&waiter), Poll::Ready(Err(_))), "{frames:?}");
+		assert!(!track.demand().wanted());
+		assert!(matches!(consumer.poll_next(&waiter), Poll::Ready(Err(_))));
+		assert!(consumer.update(Default::default()).is_err());
+		assert!(matches!(consumer.poll_info(&waiter), Poll::Ready(Err(_))));
 	}
 }
 

@@ -42,7 +42,8 @@ pub struct Config {
 /// does not wait for a live publisher's next group, and reads on from the frame it lost. No event
 /// is yielded twice.
 pub struct Consumer<T> {
-	track: Rejoining,
+	/// A record refusal replaces the subscription with its permanent error.
+	track: Result<Rejoining>,
 	/// The open group, and how many of its frames were read.
 	group: Option<(moq_net::group::Consumer, usize)>,
 	/// The newest group decoded from, until it is read whole or refused.
@@ -70,7 +71,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// inflates it.
 	pub fn new(track: moq_net::track::Consumer, config: Config) -> Self {
 		Self {
-			track: Rejoining::new(track, config.subscription.clone()),
+			track: Ok(Rejoining::new(track, config.subscription.clone())),
 			group: None,
 			reading: None,
 			decoder: Decoder::new(config),
@@ -80,7 +81,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 
 	/// Replace what the consumer asks of the track, now and each time it subscribes again.
 	pub fn update(&mut self, subscription: Subscription) -> Result<()> {
-		self.track.update(subscription)
+		self.track.as_mut().map_err(|err| err.clone())?.update(subscription)
 	}
 
 	/// Wait for the consumer's own subscription to resolve, returning the track's info.
@@ -89,7 +90,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// subscription a read would use: no second request, and no window between them.
 	#[kio::wrapper]
 	pub fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<Result<moq_net::track::Info>> {
-		self.track.poll_info(waiter)
+		self.track.as_mut().map_err(|err| err.clone())?.poll_info(waiter)
 	}
 
 	/// Absolute index of the oldest record in the window, and of the next to arrive.
@@ -104,6 +105,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// Only the track's own error, or a record that fails to deserialize as `T`, ends the reader.
 	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::Timed<Event<T>>>>> {
+		let track = self.track.as_mut().map_err(|err| err.clone())?;
 		loop {
 			// Drain what the last frame produced before reading more, so every queued event is that
 			// frame's and shares its timestamp.
@@ -114,7 +116,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 
 			let Some((group, read)) = &mut self.group else {
 				// The window advances by index, so a group given up on is read past.
-				match ready!(self.track.poll_newest_group(waiter)?) {
+				match ready!(track.poll_newest_group(waiter)?) {
 					Some(group) => {
 						self.group = Some((group, 0));
 						continue;
@@ -130,9 +132,10 @@ impl<T: DeserializeOwned> Consumer<T> {
 				// does read again, and only the track's own error, from the next group read, ends
 				// the reader.
 				Err(err) => {
-					tracing::warn!(track = self.track.name(), group = start, error = ?err, "window group lost");
+					tracing::warn!(track = track.name(), group = start, error = ?err, "window group lost");
 					self.group = None;
-					self.track.lose(start);
+					track.lose(start);
+					continue;
 				}
 				Ok(Some(frame)) => {
 					*read += 1;
@@ -146,36 +149,34 @@ impl<T: DeserializeOwned> Consumer<T> {
 							codec: Codec::new(),
 						}),
 					};
-					// A refused frame leaves the rest of its group misnumbered: drop the group and
-					// resync from the next one's header, which restates what this reader missed.
-					// Reading it again would refuse it again.
-					if let Err(refused) = self.decoder.decode(&mut reading.codec, &frame.payload) {
-						self.pass(start);
-						match refused {
-							Refused::Frame(err) => {
-								tracing::warn!(track = self.track.name(), group = start, error = ?err,
-								"window frame refused; waiting for a newer group")
-							}
-							Refused::Record(err) => return Poll::Ready(Err(err)),
+					match self.decoder.decode(&mut reading.codec, &frame.payload) {
+						Ok(()) => {
+							reading.frames = *read;
+							self.at = Some(frame.timestamp);
+							track.advance(start);
+							track.progress();
+							continue;
 						}
-						continue;
+						Err(Refused::Frame(err)) => {
+							tracing::warn!(track = track.name(), group = start, error = ?err,
+								"window frame refused; waiting for a newer group");
+						}
+						Err(Refused::Record(err)) => {
+							self.group = None;
+							self.reading = None;
+							self.track = Err(err.clone());
+							return Poll::Ready(Err(err));
+						}
 					}
-					reading.frames = *read;
-					self.at = Some(frame.timestamp);
-					self.track.advance(start);
-					self.track.progress();
 				}
-				// This group is exhausted. Poll for a later one, which restates the window; the
-				// stream ends only when the track does.
-				Ok(None) => self.pass(start),
+				Ok(None) => {}
 			}
-		}
-	}
 
-	/// Be done with `group`, which is never read again.
-	fn pass(&mut self, group: u64) {
-		self.group = None;
-		self.reading = None;
-		self.track.advance(group.saturating_add(1));
+			// A refused frame leaves the rest of its group misnumbered. Like an exhausted
+			// group, read past it to the next header, which restates what this reader missed.
+			self.group = None;
+			self.reading = None;
+			track.advance(start.saturating_add(1));
+		}
 	}
 }

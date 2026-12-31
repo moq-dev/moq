@@ -148,6 +148,37 @@ void video_settings()
 	ok(broadcast->close(), "close video broadcast");
 }
 
+// A video consumer reports its estimated playout delay before and after a decoded frame.
+void video_delay()
+{
+	auto broadcast = ok(moq::BroadcastProducer::init(), "video delay broadcast");
+	auto catalog = ok(moq::MediaCatalogProducer::init(broadcast), "video delay catalog");
+	moq::VideoEncoderInput input{moq::VideoPixelFormat::rgba(), 64, 48, {30, 1}};
+	moq::VideoEncoderOutput output{moq::VideoCodec::h264()};
+	output.backend = moq::VideoBackend::kSoftware{};
+	auto producer =
+		ok(moq::VideoProducer::open(catalog, {input, output, "delay"}).get(), "open video delay producer");
+	auto source = ok(broadcast->consume(), "consume video delay broadcast");
+	auto catalog_reader =
+		ok(moq::MediaCatalogConsumer::subscribe(source, 0s).get(), "subscribe video delay catalog");
+	auto snapshot = ok(catalog_reader->next().get(), "read video delay catalog");
+	CHECK(snapshot && snapshot->video.size() == 1);
+	moq::VideoDecoderOutput decoded{};
+	decoded.backend = moq::VideoBackend::kSoftware{};
+	CHECK(decoded.estimate);
+	auto [id, rendition] = *snapshot->video.begin();
+	auto consumer = ok(moq::VideoConsumer::subscribe(source, {id, rendition, decoded}).get(),
+			   "subscribe video delay consumer");
+	CHECK(consumer->delay() > 0ns);
+	ok(producer->write({{0, 1000}, std::vector<uint8_t>(64 * 48 * 4, 0x80)}).get(), "write video delay frame");
+	auto read = ok(consumer->next().get(), "read video delay frame");
+	CHECK(read);
+	CHECK(consumer->delay() > 0ns);
+	consumer->cancel();
+	ok(producer->finish(std::nullopt).get(), "finish video delay producer");
+	ok(broadcast->close(), "close video delay broadcast");
+}
+
 // A datagram-only request reaches its own handler and demand.
 void datagram_tracks()
 {
@@ -597,6 +628,7 @@ int main(int argc, char **argv)
 	subscription_defaults();
 	audio_roundtrip();
 	video_settings();
+	video_delay();
 	minted_identity();
 	auto timebase_owner = ok(moq::BroadcastProducer::init(), "timebase owner");
 	auto timebase_other = ok(moq::BroadcastProducer::init(), "timebase other");

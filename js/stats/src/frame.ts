@@ -67,7 +67,7 @@ export const TrafficSchema = zeros({
 	stale: ContentSchema,
 	// Only senders that see peer ACKs can report viewer lag and undelivered payload.
 	lag: z.optional(z.object(histogram)),
-	dropped: z.optional(z.object({ ...content, datagrams: counter })),
+	dropped: z.optional(z.object(content)),
 	// Ingress only: live timed frames' bytes by how late they arrived against their track's
 	// pace, frames below the newest timestamp of the group before theirs, and the
 	// publisher's pauses over a second.

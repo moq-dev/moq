@@ -32,3 +32,16 @@ func TestRefusesNegativeJoin(t *testing.T) {
 		t.Fatal("an encoder opened with a negative join, want an error")
 	}
 }
+
+func TestEncoderPreset(t *testing.T) {
+	quality := PresetQuality
+	for _, preset := range []*Preset{nil, &quality} {
+		output, err := (EncoderOutput{Preset: preset}).ffi()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if output.Preset != preset {
+			t.Fatalf("encoder preset = %v, want %v", output.Preset, preset)
+		}
+	}
+}

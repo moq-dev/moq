@@ -256,8 +256,13 @@ test("preserves delay through decode and encode", () => {
 	expect(wireTracks[0].delay).toBe(200);
 });
 
-test("preserves maxGroupDuration through decode and encode", () => {
-	for (const maxGroupDuration of [0, 2000, 2000.5, Number.MAX_SAFE_INTEGER]) {
+test("reads fractional maxGroupDuration and rounds up to whole milliseconds only on write", () => {
+	for (const [maxGroupDuration, expected] of [
+		[0, 0],
+		[2000, 2000],
+		[2000.1, 2001],
+		[Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
+	]) {
 		const catalog = decode(
 			encodeJson({
 				version: "draft-01",
@@ -267,7 +272,8 @@ test("preserves maxGroupDuration through decode and encode", () => {
 		expect(catalog.tracks[0].maxGroupDuration).toBe(maxGroupDuration);
 
 		const wireTracks = decodeJson(encode(catalog)).tracks as { maxGroupDuration?: number }[];
-		expect(wireTracks[0].maxGroupDuration).toBe(maxGroupDuration);
+		expect(wireTracks[0].maxGroupDuration).toBe(expected);
+		expect(catalog.tracks[0].maxGroupDuration).toBe(maxGroupDuration);
 	}
 });
 
@@ -300,6 +306,19 @@ test("bounds each track number as moq-msf does", () => {
 	for (const field of ["jitter", "delay"]) {
 		decode(wire({ [field]: Number.MAX_SAFE_INTEGER }));
 		expect(() => decode(wire({ [field]: Number.MAX_SAFE_INTEGER + 1 }))).toThrow();
+	}
+});
+
+test("bounds generatedAt and mpeg2tsMuxRate on read and write", () => {
+	const max = Number.MAX_SAFE_INTEGER;
+	const track = { name: "ts", packaging: "mpeg2ts", isLive: true };
+	const valid = { generatedAt: max, tracks: [{ ...track, mpeg2tsMuxRate: max }] };
+	expect(decode(encode(valid))).toEqual(valid);
+	for (const bad of [max + 1, -1, 1.5]) {
+		for (const catalog of [{ generatedAt: bad, tracks: [] }, { tracks: [{ ...track, mpeg2tsMuxRate: bad }] }]) {
+			expect(() => encode(catalog)).toThrow();
+			expect(() => decode(encodeJson({ version: "draft-01", ...catalog }))).toThrow();
+		}
 	}
 });
 

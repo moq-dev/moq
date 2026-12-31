@@ -38,7 +38,7 @@ const trackShape = {
 	mpeg2tsProgramNumber: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff))),
 	mpeg2tsPcrPid: z.optional(z.number().check(z.int(), z.gte(1), z.lte(0x1ffe))),
 	mpeg2tsRandomAccess: z.optional(z.boolean()),
-	mpeg2tsMuxRate: z.optional(z.number().check(z.int(), z.nonnegative())),
+	mpeg2tsMuxRate: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
 	isLive: z.optional(z.boolean()),
 	role: z.optional(RoleSchema),
 	label: z.optional(z.string()),
@@ -138,7 +138,7 @@ export type Track = {
 export const DEFAULT_NAME = "catalog";
 
 const metadata = {
-	generatedAt: z.optional(z.int().check(z.nonnegative())),
+	generatedAt: z.optional(z.int().check(z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
 	isComplete: z.optional(z.boolean()),
 };
 
@@ -269,6 +269,10 @@ export function encode(catalog: Catalog): Uint8Array {
 	const tracks = catalog.tracks.map((track) => {
 		const { initData, ...rest } = track;
 		const wireTrack = { ...rest, isLive: rest.isLive ?? false };
+		// Round up so the advertised upper bound still covers the longest group.
+		if (wireTrack.maxGroupDuration !== undefined) {
+			wireTrack.maxGroupDuration = Math.ceil(wireTrack.maxGroupDuration);
+		}
 		if (initData === undefined) return wireTrack;
 
 		let entry = entries.get(initData);

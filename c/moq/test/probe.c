@@ -275,6 +275,16 @@ static void on_video_producer(void *user_data, moq_error *error, moq_video_produ
 	on_value(user_data, error, value);
 }
 
+static void on_video_consumer(void *user_data, moq_error *error, moq_video_consumer *value)
+{
+	on_value(user_data, error, value);
+}
+
+static void on_video_read(void *user_data, moq_error *error, moq_video_read *value)
+{
+	on_value(user_data, error, value);
+}
+
 static void on_done(void *user_data, moq_error *error)
 {
 	on_value(user_data, error, NULL);
@@ -581,6 +591,78 @@ static moq_media_track_producer *encoded_video(moq_broadcast_producer *broadcast
 	return video;
 }
 
+/* A video consumer reports its estimated playout delay before and after a decoded frame. */
+static void video_delay(void)
+{
+	moq_broadcast_producer *broadcast = NULL;
+	moq_media_catalog_producer *catalog = NULL;
+	ok(moq_broadcast_producer_new(&broadcast), "video delay broadcast");
+	ok(moq_media_catalog_producer_new(broadcast, &catalog), "video delay catalog");
+	moq_video_producer_options options = moq_video_producer_options_default();
+	options.input.format = moq_video_pixel_format_rgba();
+	options.input.width = 64;
+	options.input.height = 48;
+	options.input.framerate = (moq_video_frame_rate){30, 1};
+	options.output.codec = moq_video_codec_h264();
+	moq_video_backend backend = {.tag = MOQ_VIDEO_BACKEND_SOFTWARE};
+	options.output.backend = &backend;
+	options.track = "delay";
+	result opened = {0};
+	moq_task *task = moq_video_producer_open(catalog, &options, on_video_producer, &opened);
+	moq_video_producer *producer = await(&opened, "open video delay producer");
+	moq_task_free(task);
+
+	moq_broadcast_consumer *source = NULL;
+	ok(moq_broadcast_producer_consume(broadcast, &source), "consume video delay broadcast");
+	result subscribed = {0};
+	task = moq_media_catalog_consumer_subscribe(source, 0, on_catalog_consumer, &subscribed);
+	moq_media_catalog_consumer *catalog_reader = await(&subscribed, "subscribe video delay catalog");
+	moq_task_free(task);
+	result next = {0};
+	task = moq_media_catalog_consumer_next(catalog_reader, on_catalog, &next);
+	moq_catalog *snapshot = await(&next, "read video delay catalog");
+	moq_task_free(task);
+	CHECK(snapshot->video.len == 1);
+
+	moq_video_track_config config = moq_video_track_config_default();
+	config.id = snapshot->video.keys[0];
+	config.rendition = snapshot->video.values[0];
+	config.output.backend = &backend;
+	CHECK(config.output.estimate);
+	result decoded = {0};
+	task = moq_video_consumer_subscribe(source, &config, on_video_consumer, &decoded);
+	moq_video_consumer *consumer = await(&decoded, "subscribe video delay consumer");
+	moq_task_free(task);
+	CHECK(moq_video_consumer_delay(consumer) > 0);
+
+	uint8_t pixels[64 * 48 * 4] = {0x80};
+	moq_video_frame frame = {.timestamp = milliseconds(0), .data = {pixels, sizeof pixels}};
+	result written = {0};
+	task = moq_video_producer_write(producer, &frame, on_done, &written);
+	CHECK(pump(&written.done, 5000));
+	ok(written.error, "write video delay frame");
+	moq_task_free(task);
+	result read = {0};
+	task = moq_video_consumer_next(consumer, on_video_read, &read);
+	moq_video_read *value = await(&read, "read video delay frame");
+	moq_task_free(task);
+	CHECK(value);
+	moq_video_read_free(value);
+	CHECK(moq_video_consumer_delay(consumer) > 0);
+
+	moq_video_consumer_cancel(consumer);
+	moq_video_consumer_free(consumer);
+	moq_video_producer_free(producer);
+	moq_video_pixel_format_free(options.input.format);
+	moq_video_codec_free(options.output.codec);
+	moq_catalog_free(snapshot);
+	moq_media_catalog_consumer_free(catalog_reader);
+	moq_broadcast_consumer_free(source);
+	moq_media_catalog_producer_free(catalog);
+	ok(moq_broadcast_producer_close(broadcast), "close video delay broadcast");
+	moq_broadcast_producer_free(broadcast);
+}
+
 /* Video states no frame durations, so its track has an end only when the caller names one. */
 static void finished_video(void)
 {
@@ -767,6 +849,7 @@ int main(int argc, char **argv)
 	finished_media();
 	finished_video();
 	video_settings();
+	video_delay();
 	minted_identity();
 
 	/* Publisher: a server whose origin serves one broadcast with one track. */

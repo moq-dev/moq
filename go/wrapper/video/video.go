@@ -62,7 +62,16 @@ type FrameRate = ffi.MoqVideoFrameRate
 // EncoderInput declares the pixel layout, resolution, and framerate of written frames.
 type EncoderInput = ffi.MoqVideoEncoderInput
 
-// EncoderOutput configures the codec, bitrate, join, and backend preference.
+// Preset controls how the encoder trades latency for compression.
+type Preset = ffi.MoqVideoPreset
+
+const (
+	PresetLowLatency = ffi.MoqVideoPresetLowLatency
+	PresetBalanced   = ffi.MoqVideoPresetBalanced
+	PresetQuality    = ffi.MoqVideoPresetQuality
+)
+
+// EncoderOutput configures the codec, bitrate, join, backend, and preset.
 type EncoderOutput struct {
 	Codec Codec
 	// Bitrate is the target in bits per second; nil derives one from the resolution and framerate.
@@ -72,6 +81,8 @@ type EncoderOutput struct {
 	// Backend selects the encoder. Nil prefers a platform hardware encoder, falling back to
 	// software.
 	Backend Backend
+	// Preset selects the encoder's compression policy. Nil uses the encoder default.
+	Preset *Preset
 }
 
 func (o EncoderOutput) ffi() (ffi.MoqVideoEncoderOutput, error) {
@@ -79,7 +90,7 @@ func (o EncoderOutput) ffi() (ffi.MoqVideoEncoderOutput, error) {
 	if o.Backend != nil {
 		backend = &o.Backend
 	}
-	return ffi.MoqVideoEncoderOutput{Codec: o.Codec, Bitrate: o.Bitrate, Join: o.Join, Backend: backend}, bridge.NonNegative(o.Join, "join")
+	return ffi.MoqVideoEncoderOutput{Codec: o.Codec, Bitrate: o.Bitrate, Join: o.Join, Backend: backend, Preset: o.Preset}, bridge.NonNegative(o.Join, "join")
 }
 
 // Frame is one raw picture with its presentation timestamp.

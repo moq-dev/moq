@@ -11,7 +11,7 @@ description: C++17/20 RAII objects, cancellable futures, and moq::expected over 
 
 ## Install
 
-Download `moq-cpp-<version>-<target>.tar.gz` (`.zip` on Windows) from [`cpp-v*` releases](https://github.com/moq-dev/moq/releases?q=cpp-v) for Linux (x86_64, aarch64), macOS (arm64), or Windows (x64, MSVC `/MD`). No Rust toolchain needed.
+Download `moq-cpp-<version>-<target>.tar.gz` (`.zip` on Windows) from [`cpp-v*` releases](https://github.com/moq-dev/moq/releases?q=cpp-v) starting with the `0.23.0` release for Linux (x86_64, aarch64), macOS (arm64), or Windows (x64, MSVC `/MD`). No Rust toolchain needed.
 
 ```cmake ignore
 find_package(moq-cpp REQUIRED)   # with CMAKE_PREFIX_PATH at the unpacked archive
