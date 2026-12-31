@@ -545,6 +545,9 @@ impl Policy {
 			let rates = (claims.publish.rate, claims.subscribe.rate);
 			(permissions, rates, claims.expires, Some(claims.root))
 		} else if let Some(peer) = &request.tls {
+			if peer.expires.is_some_and(|expires| expires <= kio::clock::wall()) {
+				return Err(Denial::InvalidToken("client certificate expired".into()));
+			}
 			let rule = self.rule(peer)?.cloned().unwrap_or_default();
 			let publish = rule.publish.unwrap_or_else(|| Access::new(self.mtls.publish.clone()));
 			let subscribe = rule
@@ -952,9 +955,7 @@ impl Server {
 	/// keeping the current one then. Live sessions take it at their next re-check, and
 	/// the session table carries over.
 	pub fn update(&self, policy: Policy) -> crate::Result<()> {
-		if let Err(error) = Self::validate_keys(&policy) {
-			tracing::warn!(reason = %error, "configured auth key source is invalid during policy update");
-		}
+		Self::validate_keys(&policy)?;
 		let policy = Arc::new(Self::validate(policy)?);
 		*self.policy.write().unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
 		Ok(())

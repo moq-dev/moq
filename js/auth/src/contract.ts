@@ -164,6 +164,23 @@ const MetadataSchema = z.custom<Record<string, string>>((input) => {
 	return new TextEncoder().encode(entries.flat().join("")).length <= 4096;
 }, "metadata must be at most 64 text entries and 4096 UTF-8 bytes, with no empty key or control character");
 
+const MountsSchema = z.custom<Record<string, string>>((input) => {
+	if (typeof input !== "object" || input === null || Array.isArray(input)) return false;
+	const entries = Object.entries(input);
+	return (
+		entries.length <= 1024 &&
+		entries.every(([at, target]) => {
+			try {
+				GrantPathSchema.parse(at);
+				GrantPathSchema.parse(target);
+				return true;
+			} catch {
+				return false;
+			}
+		})
+	);
+}, "mounts must contain at most 1024 valid path mappings");
+
 /** How a cluster peer (another relay) links to this one. */
 export const LinkSchema: z.ZodMiniType<Link, Link> = z.enum(["peer", "upstream"]);
 /** A value parsed by {@link LinkSchema}. */
@@ -402,7 +419,7 @@ const GrantWireSchema = z.strictObject({
 	push: z.optional(PrefixListSchema),
 	listen: z.optional(PrefixListSchema),
 	root: z.optional(GrantPathSchema),
-	mounts: z.optional(z.record(GrantPathSchema, GrantPathSchema)),
+	mounts: z.optional(MountsSchema),
 	expires: z.optional(UnixSecondsSchema),
 	revalidate: z.optional(z.int().check(z.positive())),
 	tier: z.optional(TierSchema),

@@ -558,10 +558,12 @@ fn rebase_fixed(mut grant: Grant, path: &str) -> Result<Grant, Denied> {
 		if let Some(prefix) = at_prefix.rebase(path.as_str()) {
 			let at = Path::new(at).map_err(|_| Denied::bad_request("invalid fixed grant mount"))?;
 			let target = Path::new(target).map_err(|_| Denied::bad_request("invalid fixed grant mount target"))?;
-			let target = path
-				.strip_prefix(&at)
-				.and_then(|below| target.join(&below).ok())
-				.unwrap_or(target);
+			let target = match path.strip_prefix(&at) {
+				None => target,
+				Some(below) => target
+					.join(&below)
+					.map_err(|_| Denied::bad_request("fixed grant mount target exceeds path limit"))?,
+			};
 			mounts.insert(prefix.as_str().to_string(), target.as_str().to_string());
 		}
 	}

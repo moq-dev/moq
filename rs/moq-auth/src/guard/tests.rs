@@ -220,6 +220,18 @@ async fn fixed_mount_rebases_its_target_when_dialed_below_the_mount() {
 }
 
 #[tokio::test]
+async fn fixed_mount_rebase_refuses_a_target_past_the_path_limit() {
+	let mut source = grant(&[], &[""]);
+	let target = std::iter::repeat_n("segment", 32).collect::<Vec<_>>().join("/");
+	source.mounts.insert("svc".into(), target);
+	let denied = Admitter::fixed(source, Capabilities::new().with_mounts(true), "rtmp/1")
+		.admit(request("/svc/cam", Some(Role::Subscriber)))
+		.await
+		.unwrap_err();
+	assert_eq!(denied.status(), Status::BadRequest);
+}
+
+#[tokio::test]
 async fn fixed_hidden_exclusion_cannot_be_bypassed_by_dialing_hidden() {
 	let mut source = grant(&[""], &[]);
 	source.publish.exclude_hidden = prefixes(&[""]);

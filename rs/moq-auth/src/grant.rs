@@ -305,6 +305,7 @@ impl Grant {
 			crate::wire::bounded(prefixes.len())
 				.map_err(|err| crate::Error::InvalidGrant(format!("{field}: {err}")))?;
 		}
+		crate::wire::bounded(self.mounts.len()).map_err(|err| crate::Error::InvalidGrant(format!("mounts: {err}")))?;
 		if self.revalidate.is_some() && self.expires.is_none() {
 			return Err(crate::Error::UnboundedRevalidate);
 		}
@@ -628,6 +629,19 @@ mod tests {
 			assert!(err.is_final_grant());
 			assert!(!err.to_string().contains("secret"), "{err}");
 		}
+	}
+
+	#[test]
+	fn mounts_preserve_proto_and_refuse_duplicates_or_too_many() {
+		let grant: Grant = serde_json::from_str(r#"{"subscribe":[""],"mounts":{"__proto__":"target"}}"#).unwrap();
+		assert_eq!(grant.mounts.get("__proto__").map(String::as_str), Some("target"));
+		assert!(serde_json::from_str::<Grant>(r#"{"subscribe":[""],"mounts":{"room":"a","room":"b"}}"#).is_err());
+		let mounts = (0..1025)
+			.map(|i| (format!("room{i}"), "target".to_string()))
+			.collect::<BTreeMap<_, _>>();
+		let mut grant = Grant::new(Prefixes::default(), prefixes(&[""]));
+		grant.mounts = mounts;
+		assert!(grant.validate().is_err());
 	}
 
 	#[test]

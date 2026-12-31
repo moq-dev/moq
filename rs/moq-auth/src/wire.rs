@@ -241,6 +241,7 @@ impl TryFrom<Object<Grant>> for crate::Grant {
 	type Error = String;
 
 	fn try_from(Object(wire): Object<Grant>) -> Result<Self, Self::Error> {
+		bounded(wire.mounts.len())?;
 		wire.try_into()
 	}
 }
@@ -373,6 +374,7 @@ pub(crate) struct Grant {
 	listen: Prefixes,
 	#[serde(deserialize_with = "present")]
 	root: Option<String>,
+	#[serde_as(as = "MapPreventDuplicates<_, _>")]
 	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
 	mounts: BTreeMap<String, String>,
 	#[serde(with = "seconds", skip_serializing_if = "Option::is_none")]

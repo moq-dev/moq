@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
 import { type Installed, Wall, wall } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { base64url, CompactSign, decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -117,6 +118,17 @@ test("verify refuses unsafe signed payloads without dropping their restrictions"
 		).rejects.toThrow();
 	} finally {
 	}
+});
+
+test("verify rejects duplicate protected-header members before cryptographic verification", async () => {
+	const payload = base64url.encode(new TextEncoder().encode('{"publish":[""]}'));
+	const header = base64url.encode(
+		new TextEncoder().encode('{"alg":"HS256","kid":"test-key-1","typ":"JWT","typ":"JWT"}'),
+	);
+	const input = `${header}.${payload}`;
+	const signature = createHmac("sha256", base64url.decode(testKey.k)).update(input).digest();
+	const token = `${input}.${base64url.encode(signature)}`;
+	await expect((await Jwk.intoVerifying(Jwk.parse(encodeJwk(testKey)))).verify(token)).rejects.toThrow();
 });
 
 test("parse - valid JWK", () => {
@@ -1079,4 +1091,10 @@ test("parse - refuses an algorithm another key type owns", async () => {
 	expect(() => Jwk.parse(JSON.stringify({ ...key, alg: "ES256" }))).toThrow(/incompatible with oct/);
 	const ec = (await SigningKey.generate("ES256")).toJwk();
 	expect(() => Jwk.parse(JSON.stringify({ ...ec, alg: "ES384" }))).toThrow(/requires curve/);
+});
+
+test("withScope refuses removing a scope and validates signable roots", async () => {
+	const signer = await Jwk.intoSigning({ ...Jwk.parse(encodeJwk(testKey)), scope: { root: "room", publish: [""] } });
+	expect(() => signer.withScope(undefined)).toThrow(/remove an existing key scope/);
+	expect(() => signer.withScope({ root: "room/", publish: [""] })).toThrow();
 });

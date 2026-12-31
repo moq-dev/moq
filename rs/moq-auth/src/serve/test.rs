@@ -660,6 +660,47 @@ async fn certificate_revocation_is_fail_closed_across_the_chain() {
 	}
 }
 
+#[tokio::test]
+async fn an_expired_certificate_is_rejected_before_remote_limit_accounting() {
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let server = Server::new(Policy {
+		mtls: rules(&[""], &[]),
+		limits: Limits {
+			token: None,
+			remote: Some(1),
+		},
+		revalidate: Some(Duration::from_secs(60)),
+		expires: Some(Duration::from_secs(3600)),
+		..Default::default()
+	})
+	.unwrap();
+	let expired = with_peer(request("/"), Some(kio::clock::wall() - Duration::from_secs(1)));
+	let error = server.answer(&expired).await.unwrap_err();
+	assert!(matches!(error, Denial::InvalidToken(_)), "{error:?}");
+	let valid = with_peer(request("/"), Some(kio::clock::wall() + Duration::from_secs(60)));
+	assert!(server.answer(&valid).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn an_invalid_key_update_keeps_the_active_policy_and_cache() {
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let (dir, key) = key_dir();
+	let server = Server::new(keyed(&dir)).unwrap();
+	let jwt = sign(&key, "demo", &[""], &[], None);
+	let request = with_token(request("/demo"), &jwt);
+	assert!(server.answer(&request).await.unwrap().is_some());
+	let missing = dir.path().join("missing.jwk");
+	assert!(
+		server
+			.update(Policy {
+				keys: Some(Keys::File(missing)),
+				..Default::default()
+			})
+			.is_err()
+	);
+	assert!(server.answer(&request).await.unwrap().is_some());
+}
+
 /// An update narrows or revokes a live session at its next re-check, and one the
 /// server would refuse leaves the current policy answering.
 #[tokio::test]

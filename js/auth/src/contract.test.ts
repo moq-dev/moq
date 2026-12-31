@@ -245,6 +245,14 @@ test("grant roots and both sides of a mount are paths a session can publish at",
 	}
 });
 
+test("mounts preserve __proto__ and enforce their cardinality", () => {
+	const mounts = JSON.parse('{"__proto__":"target","room":"archive"}');
+	const grant = GrantSchema.parse({ publish: [""], mounts });
+	expect(Object.keys(grant.mounts ?? {})).toEqual(["__proto__", "room"]);
+	const tooMany = Object.fromEntries(Array.from({ length: 1025 }, (_, i) => [`room${i}`, "target"]));
+	expect(GrantSchema.safeParse({ publish: [""], mounts: tooMany }).success).toBe(false);
+});
+
 test("a capped grant is typed as the relay reads it", () => {
 	// Typed, so a server cannot put the cap anywhere the relay would skip it.
 	const grant: Grant = { publish: { path: ["alice"], rate: 8_000_000 }, subscribe: [""] };

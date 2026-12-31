@@ -3,6 +3,7 @@ import * as jose from "jose";
 import * as z from "zod/mini";
 import { type Algorithm, AlgorithmSchema } from "./algorithm.ts";
 import { type Claims, ClaimsFieldsSchema, type ClaimsInput, ClaimsSchema, Scope, ScopeSchema } from "./claims.ts";
+import { protectedHeader } from "./header.ts";
 import * as Json from "./json.ts";
 import * as Path from "./path.ts";
 import type { Shape } from "./shape.ts";
@@ -416,10 +417,12 @@ export class SigningKey {
 		return jose.base64url.encode(new TextEncoder().encode(JSON.stringify(this.#jwk)));
 	}
 	/** Derive a scoped signer without mutating this key. */
-	// fallow-ignore-next-line unused-class-member
 	withScope(scope: Jwk["scope"]): SigningKey {
+		if (scope === undefined && this.#jwk.scope !== undefined)
+			throw new Error("cannot remove an existing key scope");
 		const jwk = structuredClone(this.#jwk);
 		jwk.scope = scope === undefined ? undefined : ScopeSchema.parse(scope);
+		if (jwk.scope) Path.signable(jwk.scope.root);
 		return new SigningKey(jwk, this.#cryptoKey);
 	}
 	/** Sign claims with this key. */
@@ -477,10 +480,12 @@ export class VerifyingKey {
 	/** Verify a token with this key. */
 	async verify(token: string): Promise<Claims> {
 		boundToken(token);
-		const { payload, protectedHeader } = await jose.compactVerify(token, this.#cryptoKey, {
+		const header = protectedHeader(token);
+		if (header.alg !== this.#jwk.alg) throw new Error("Token alg does not match key");
+		if (header.kid !== this.#jwk.kid) throw new Error("Token kid does not match key");
+		const { payload } = await jose.compactVerify(token, this.#cryptoKey, {
 			algorithms: [this.#jwk.alg],
 		});
-		if (protectedHeader.kid !== this.#jwk.kid) throw new Error("Token kid does not match key");
 		let claims: Claims;
 		try {
 			const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(payload);

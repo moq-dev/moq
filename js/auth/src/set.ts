@@ -7,9 +7,9 @@
  * @module
  */
 
-import * as jose from "jose";
 import * as z from "zod/mini";
 import type { Claims } from "./claims.ts";
+import { protectedHeader } from "./header.ts";
 import * as Json from "./json.ts";
 import { Jwk, JwkSchema, type VerifyingKey } from "./key.ts";
 import { boundToken } from "./wire.ts";
@@ -67,7 +67,9 @@ export class VerifyingSet {
 		boundToken(token);
 		let kid: string | undefined;
 		try {
-			kid = jose.decodeProtectedHeader(token).kid;
+			const header = protectedHeader(token);
+			if (typeof header.alg !== "string") throw new Error("missing alg");
+			kid = typeof header.kid === "string" ? header.kid : undefined;
 		} catch {
 			throw new Error("Failed to decode token header");
 		}
