@@ -142,6 +142,17 @@ test("an unsupported WebGPU backend does not replace the canvas", async () => {
 	expect(swaps()).toBe(0);
 });
 
+test("clearing an empty canvas leaves its swap budget exhausted", async () => {
+	const { el, swaps } = await mountedCanvas("2d", 3);
+	expect(swaps()).toBe(3);
+	el.backend = "webgpu";
+	await yieldNow();
+	el.backend = "2d";
+	await yieldNow();
+	expect(swaps()).toBe(3);
+	expect(el.renderer.out.error.peek()?.name).toBe("InvalidStateError");
+});
+
 test("painting a frame restores the exhausted canvas budget", async () => {
 	const { el, swaps } = await mountedCanvas("2d", 3);
 	expect(swaps()).toBe(3);

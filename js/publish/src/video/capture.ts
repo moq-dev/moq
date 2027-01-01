@@ -3,7 +3,7 @@ import { Duration, Instant, now, sleepUntil } from "@moq/clock";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, race, Signal } from "@moq/signals";
 import * as MediaClock from "../media-clock.ts";
 import { TrackProcessor } from "./processor.ts";
-import { normalizeSource, type Source, type StreamTrack } from "./types.ts";
+import { epochs, normalizeSource, type Source, type StreamTrack } from "./types.ts";
 
 /** Signals the capture reads. */
 export type CaptureInput = {
@@ -206,10 +206,13 @@ class Frames extends Distributor<VideoFrame> {
 			// before it can subscribe. Only a capture that has that picture can park.
 			if (track && reader && held.frame) parking = cancel()?.catch(() => {});
 		};
+		let previous: number | undefined;
+		let offset = 0;
 		// Hold `frame` as the newest and pass it on.
 		const deliver = (controller: ReadableStreamDefaultController<VideoFrame>, frame: VideoFrame) => {
 			held.frame?.close();
 			held.frame = frame.clone();
+			if (held.epoch) epochs.set(frame, held.epoch);
 			held.at = now();
 			held.media = MediaClock.capture(held.at).asMicros();
 			controller.enqueue(frame);
@@ -282,11 +285,24 @@ class Frames extends Distributor<VideoFrame> {
 						if (pending !== read) continue;
 						pending = undefined;
 						if (value) {
+							// Compare source pictures only. A repeat can overtake a pending read without
+							// the camera clock having restarted. Native capture already re-anchors resets.
+							const epoch = epochs.get(value);
+							if (epoch || (!track && previous !== undefined && value.timestamp < previous)) {
+								held.epoch = epoch ?? {};
+								offset = Math.max(
+									0,
+									Math.max(held.frame?.timestamp ?? 0, held.replayed) + 1 - value.timestamp,
+								);
+							}
+							previous = value.timestamp;
 							let frame = measure(value);
-							// A frame captured before a repeat was stamped would run time backwards, so it goes
-							// just past the repeat instead.
-							if (held.frame && frame.timestamp <= held.frame.timestamp) {
-								const after = new VideoFrame(frame, { timestamp: held.frame.timestamp + 1 });
+							const timestamp = Math.max(
+								frame.timestamp + offset,
+								(held.frame?.timestamp ?? -Infinity) + 1,
+							);
+							if (timestamp !== frame.timestamp) {
+								const after = new VideoFrame(frame, { timestamp });
 								frame.close();
 								frame = after;
 							}
@@ -312,7 +328,12 @@ class Frames extends Distributor<VideoFrame> {
 		super(demand, {
 			// A frame is a resource with an explicit lifetime, so every reader needs its own handle
 			// and closes it. Sharing one would let the first reader close it under the others.
-			clone: (frame) => frame.clone(),
+			clone: (frame) => {
+				const copy = frame.clone();
+				const epoch = epochs.get(frame);
+				if (epoch) epochs.set(copy, epoch);
+				return copy;
+			},
 			release: (frame) => frame.close(),
 		});
 
@@ -337,6 +358,7 @@ class Frames extends Distributor<VideoFrame> {
 		const at = Math.round(Math.max(held ? held.timestamp + elapsed : 0, clock, this.#held.replayed));
 		this.#held.replayed = at;
 		let first = held ? new VideoFrame(held, { timestamp: at }) : undefined;
+		if (first && this.#held.epoch) epochs.set(first, this.#held.epoch);
 		if (first) this.#unread.add(first);
 		let attached = this.#active.peek() >= 0;
 		if (attached) this.#active.set(this.#active.peek() + 1);
@@ -410,4 +432,4 @@ class Frames extends Distributor<VideoFrame> {
 // The newest frame and when it came through, and the latest stamp handed to a new reader. Live frames
 // follow the source's order, but a replay is stamped at the clock, and a later frame can be held below it.
 // `at` is when the frame was held, and `media` the media clock then, in microseconds.
-type Held = { frame?: VideoFrame; at: Instant; media: number; replayed: number };
+type Held = { frame?: VideoFrame; epoch?: object; at: Instant; media: number; replayed: number };

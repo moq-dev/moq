@@ -1,3 +1,6 @@
+/** A new camera clock epoch follows the picture through capture, fanout and replay. @internal */
+export const epochs = new WeakMap<VideoFrame, object>();
+
 /**
  * Where video comes from: a live capture track, or a stream of frames we produce ourselves (a
  * decoded file, an image, a canvas you drive yourself).

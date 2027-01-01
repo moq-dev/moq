@@ -223,8 +223,12 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 
 		// Every listener gets the batch's net change. One that registered mid-batch also gets a
 		// value set back to the old one, since it saw the middle value.
-		const deliver = (fn: Subscriber<T>, seen: Map<Subscriber<T>, T> | undefined) =>
-			changed || (seen?.has(fn) === true && !isEqual(seen.get(fn) as T, value));
+		const deliver = (fn: Subscriber<T>, seen: Map<Subscriber<T>, T> | undefined) => {
+			// Effects (including readers through Derived) already consumed their baseline.
+			// A forced write is news even when the value compares equal.
+			if (forced || !seen?.has(fn)) return changed;
+			return (changed && !readers.has(fn)) || !isEqual(seen.get(fn) as T, value);
+		};
 
 		// Snapshotted before any callback runs, so a waiter one registers waits for the next change.
 		// The live set stays in place, so a waiter cancelled during this flush stays cancelled.
@@ -236,7 +240,6 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 		const subscribers = [...this.#subscribers];
 		for (const [fn, token] of subscribers) {
 			if (this.#subscribers.get(fn) !== token) continue;
-			if (this.#initial.has(fn)) continue;
 			// A pending watcher is owed its first value whether or not this flush is a change.
 			if (!initial.has(fn) && !deliver(fn, seenSubscribers)) continue;
 			try {
@@ -250,9 +253,6 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 		for (const [fn, token] of waiters) {
 			// Saw the final value, so it keeps waiting.
 			if (!deliver(fn, seenChanged)) continue;
-			// Rerunning an effect for the value it read is for nothing, though a forced write is news.
-			if (!forced && seenChanged?.has(fn) && readers.has(fn) && isEqual(seenChanged.get(fn) as T, value))
-				continue;
 			// Cancelled, or cancelled and registered again, by a callback earlier in this flush.
 			if (this.#changed.get(fn) !== token) continue;
 			this.#changed.delete(fn);
@@ -291,14 +291,16 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 			this.#subscribers.set(fn, token);
 		}
 		return () => {
-			if (this.#subscribers.get(fn) === token) this.#subscribers.delete(fn);
+			if (this.#subscribers.get(fn) !== token) return;
+			this.#subscribers.delete(fn);
+			this.#seenSubscribers.delete(fn);
 		};
 	}
 
 	// Records what a listener added mid-batch saw, so the flush can compare against it.
 	// One already in `listeners` was there before and saw the captured old value.
 	#see(fn: Subscriber<T>, listeners: { has(fn: Subscriber<T>): boolean }, seen: Map<Subscriber<T>, T>): void {
-		if (this.#hasCapturedOldValue && !listeners.has(fn) && !seen.has(fn)) seen.set(fn, this.#value);
+		if (this.#hasCapturedOldValue && !listeners.has(fn)) seen.set(fn, this.#value);
 	}
 
 	/** Resolves with the value the next time it changes. */
@@ -321,7 +323,9 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 			this.#changed.set(fn, token);
 		}
 		return () => {
-			if (this.#changed.get(fn) === token) this.#changed.delete(fn);
+			if (this.#changed.get(fn) !== token) return;
+			this.#changed.delete(fn);
+			this.#seenChanged.delete(fn);
 		};
 	}
 
@@ -1447,7 +1451,7 @@ export class Derived<const S extends readonly Getter<unknown>[], T> implements G
 	// Calls `fn` with the derived value the first time it changes, then unsubscribes.
 	#once(fn: Subscriber<T>): Dispose {
 		let active = true;
-		const dispose = this.subscribe((value) => {
+		const once = (value: T) => {
 			if (!active) return;
 			active = false;
 			// Call `fn` before letting go of the sources: a reactive reader schedules its next
@@ -1458,7 +1462,9 @@ export class Derived<const S extends readonly Getter<unknown>[], T> implements G
 			} finally {
 				dispose();
 			}
-		});
+		};
+		if (readers.has(fn)) readers.add(once);
+		const dispose = this.subscribe(once);
 		return () => {
 			active = false;
 			dispose();
@@ -1467,7 +1473,11 @@ export class Derived<const S extends readonly Getter<unknown>[], T> implements G
 
 	// Subscribes to every source, recomputing on any notification.
 	#watch(fn: Subscriber<T>): Dispose {
-		const disposes = this.#sources.map((source) => source.subscribe(() => fn(this.peek())));
+		const disposes = this.#sources.map((source) => {
+			const relay = () => fn(this.peek());
+			if (readers.has(fn)) readers.add(relay);
+			return source.subscribe(relay);
+		});
 		return () => {
 			for (const dispose of disposes) dispose();
 		};

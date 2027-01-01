@@ -6,7 +6,7 @@ import type { FromWorker, ToWorker } from "./capture-worker.ts";
 // A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
 import CaptureWorker from "./capture-worker.ts?worklet";
 import { DRAIN, NativeReader } from "./native.ts";
-import type { StreamTrack } from "./types.ts";
+import { epochs, type StreamTrack } from "./types.ts";
 
 /**
  * Turns a camera track into a stream of frames, using the best pipeline the engine has.
@@ -83,9 +83,14 @@ class Epoch {
 		const instant = at.since(Instant.ZERO).asMicros();
 		const arrived = MediaClock.capture(at).asMicros();
 
-		if (this.#base === undefined) {
+		const last = this.#last;
+		const reset = last && frame.timestamp < last.source;
+		if (this.#base === undefined || reset) {
 			this.#base = frame.timestamp;
-			this.#zero = instant;
+			// A restarted camera has a fresh origin even when it keeps the same track.
+			// Preserve its spacing if the old source ran ahead of the media clock.
+			this.#zero = instant + (reset ? Math.max(0, last.stamp + 1 - arrived) : 0);
+			this.#stuck = undefined;
 		} else if (this.#stuck === undefined) {
 			// WebKit stamps every frame off a canvas capture track with 0, which would collapse the
 			// whole stream onto one instant. One frame is enough to tell: a real capture clock always
@@ -96,8 +101,7 @@ class Epoch {
 		// No camera's frame arrives before it was captured, so one ahead of its stamp shows the page was
 		// busy when it read the anchor. A page can feed frames ahead of time, though: those come faster
 		// than they play, and keep their spacing.
-		const last = this.#last;
-		if (last && arrived > last.stamp && frame.timestamp - this.#base < STARTUP) {
+		if (last && !reset && arrived > last.stamp && frame.timestamp - this.#base < STARTUP) {
 			const paced = instant - last.instant >= (frame.timestamp - last.source) / 2;
 			if (paced) this.#zero = Math.min(this.#zero, instant - (frame.timestamp - this.#base));
 		}
@@ -112,7 +116,9 @@ class Epoch {
 		);
 
 		this.#last = { stamp: timestamp, source: frame.timestamp, instant };
-		return new VideoFrame(frame, { timestamp });
+		const result = new VideoFrame(frame, { timestamp });
+		if (reset) epochs.set(result, {});
+		return result;
 	}
 }
 

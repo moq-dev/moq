@@ -428,6 +428,28 @@ describe("Signal", () => {
 		}
 	});
 
+	for (const method of ["subscribe", "changed"] as const) {
+		test(`${method} forgets a cancelled registration's mid-batch value`, async () => {
+			for (const first of [0, 1]) {
+				const signal = new Signal(0);
+				const keep = signal.subscribe(() => {});
+				const seen: number[] = [];
+				const fn = (value: number) => seen.push(value);
+				signal.set(first);
+				const cancel = signal[method](fn);
+				cancel();
+				signal.set(1 - first);
+				const dispose = signal[method](fn);
+				cancel(); // Stale disposal must leave the new baseline alone.
+				signal.set(0);
+				await settle();
+				expect(seen).toEqual(first === 0 ? [0] : []);
+				dispose();
+				keep();
+			}
+		});
+	}
+
 	test("a waiter keeps its own baseline when its callback also subscribes mid-batch", async () => {
 		const signal = new Signal(0);
 		const seen: number[] = [];
@@ -539,6 +561,30 @@ describe("Effect", () => {
 		expect(seen).toEqual([1, 2]);
 		effect.close();
 		keep();
+	});
+
+	test("a nested Derived skips only the flush its effect already read", async () => {
+		const source = new Signal(0);
+		const double = new Derived([source], (value) => value * 2);
+		const view = new Derived([double], (value) => value + 1);
+		const notifications: number[] = [];
+		const dispose = view.subscribe((value) => notifications.push(value));
+		const seen: number[] = [];
+		const effect = new Effect((e) => seen.push(e.get(view)));
+		try {
+			source.set(1);
+			await settle();
+			expect(seen).toEqual([3]);
+			source.set(1, true);
+			await settle();
+			source.set(2);
+			await settle();
+			expect(seen).toEqual([3, 3, 5]);
+			expect(notifications).toEqual([3, 3, 5]);
+		} finally {
+			effect.close();
+			dispose();
+		}
 	});
 
 	test("reruns for an in-place change made in the batch it first read", async () => {

@@ -99,7 +99,7 @@ Act strictly on what Step 1 proves:
   transport/flow control, or a small targeted `js/net` stream-credit bug)**:
   - Fix the verified root cause (without masking the stall behind an arbitrary
     reconnect), coordinate with
-    [js-watch-publish-signals-regressions.md](/quest/0.22.0/js-watch-publish-signals-regressions.md)
+    [#15185](https://github.com/moq-dev/moq/pull/15185)
     and [watch-abr-upgrade-backoff.md](/quest/0.22.0/watch-abr-upgrade-backoff.md)
     if `js/watch` is implicated, and add a deterministic bounded-progress
     regression test that fails without the fix.
@@ -153,6 +153,5 @@ Public API: none. Wire: none.
 
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - fold target if the stall is strictly inside legacy `rs/moq-net/src/{model,lite,ietf}`
 - [Cut @moq/net (js/net) over to Rattle wasm32 or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - JS cutover quest (record regression coverage if `js/net` is implicated)
-- [Fix browser watch, publish, renderer, and signals regressions](/quest/0.22.0/js-watch-publish-signals-regressions.md) - sibling `js/watch` regressions from `#15108`/`#15124`; coordinate if `js/watch` is implicated
 - [Add exponential backoff for aborted ABR upgrades and rapid down-switches](/quest/0.22.0/watch-abr-upgrade-backoff.md) - sibling ABR rendition-switch quest; coordinate if `js/watch` is implicated
 - [Expose cache-eviction, route-failover, preemption, and /nodes error telemetry](/quest/0.24/relay-stall-failover-and-nodes-observability.md) - longer-term relay stall/preemption observability

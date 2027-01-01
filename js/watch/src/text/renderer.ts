@@ -527,7 +527,6 @@ export class Renderer {
 						group.close();
 						break;
 					}
-					if (groups.size >= MAX_OPEN_GROUPS) continue;
 					if (!opened) refill?.open(group.start);
 					opened = true;
 

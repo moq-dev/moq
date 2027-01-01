@@ -226,22 +226,29 @@ describe("Renderer", () => {
 		});
 	}
 
-	it("bounds automatic canvas replacement", () => {
+	it("an empty draw cannot renew the canvas replacement budget", async () => {
 		let current: HTMLCanvasElement;
 		const make = (): HTMLCanvasElement => {
-			const canvas = {
+			const canvas = Object.assign(new FakeCanvas(), {
 				cloneNode: () => make(),
 				replaceWith: (next: Node) => {
 					current = next as HTMLCanvasElement;
 				},
-			} as unknown as HTMLCanvasElement;
+			}) as unknown as HTMLCanvasElement;
 			return canvas;
 		};
 		current = make();
 		for (let i = 0; i < 3; i++) {
 			expect(replaceCanvas(current)).toBe(true);
 		}
-		expect(replaceCanvas(current)).toBe(false);
+		const renderer = new Renderer({ canvas: current, frame: undefined, backend: "2d" });
+		try {
+			await waitForPaint();
+			expect(paint()).toBe(1);
+			expect(replaceCanvas(current)).toBe(false);
+		} finally {
+			renderer.close();
+		}
 	});
 
 	it("shares a device across bundles but compiles a pipeline per bundle", async () => {

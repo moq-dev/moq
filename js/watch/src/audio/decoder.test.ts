@@ -2304,35 +2304,41 @@ it("reports a failed audio tail with no output when the publisher finishes", asy
 	}
 });
 
-it("reuses an audio restart slot after five seconds of landed PCM", async () => {
+it.each(["continuous", "stalled", "reprimed"])("requires sustained PCM for another restart (%s)", async (mode) => {
 	const playback = await play(Duration.millis(100));
 	try {
 		await playback.play(8);
 		const [ring] = playback.rings();
-		const first = new DOMException("first healthy-window error", "EncodingError");
 		const before = playback.codecs();
-		codecErrors.at(-1)?.(first);
-		const inserted = playback.inserted().length;
-		playback.push(frame());
-		await waitFor(playback.codecs, (value) => value === before + 1);
-		await waitFor(
-			() => playback.inserted().length,
-			(value) => value > inserted,
-		);
+		codecErrors.at(-1)?.(new DOMException("first error", "EncodingError"));
+		await playback.play(1);
+		expect(playback.codecs()).toBe(before + 1);
 		drain(ring);
 
-		await clock.advance(Duration.secs(5));
-		frameTimestamp += 5_000_000;
-		const healthy = playback.inserted().length;
-		playback.push(frame());
-		await waitFor(
-			() => playback.inserted().length,
-			(value) => value > healthy,
-		);
-		drain(ring);
-
-		const second = new DOMException("second healthy-window error", "EncodingError");
+		if (mode === "stalled") {
+			await clock.advance(Duration.secs(5));
+			frameTimestamp += 5_000_000;
+			await playback.play(1);
+		} else {
+			// 250 packets of 20 ms each, in batches that fit the playout delay.
+			for (let i = 0; i < 50; i++) {
+				if (mode === "reprimed" && i === 25) {
+					playback.push({ kind: "gap", timestamp: Duration.micros(frameTimestamp), duration: Duration.ZERO });
+					await playback.caughtUp();
+				}
+				await clock.advance(Duration.millis(100));
+				await playback.play(5);
+				drain(ring);
+			}
+		}
+		expect(playback.inserted().at(-1)).toBe(frameTimestamp);
+		const second = new DOMException("second error", "EncodingError");
 		codecErrors.at(-1)?.(second);
+		await yieldNow();
+		if (mode !== "continuous") {
+			expect(playback.error.peek()).toBe(second);
+			return;
+		}
 		const [next] = await playback.play(1);
 		expect(playback.inserted().at(-1)).toBe(next);
 		expect(playback.codecs()).toBe(before + 2);
