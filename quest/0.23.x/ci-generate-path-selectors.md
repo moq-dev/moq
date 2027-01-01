@@ -6,7 +6,7 @@ Eliminate hand-maintained transitive Cargo/Rattle dependency path lists across `
 
 Non-goals:
 - Changing which proofs or Miri harnesses run for a given diff (generated closures must match the current verified closures, preserving `sh/dispatch.d/proofs.sh`'s slowest-first registration order).
-- Touching `.github/workflows/queue-nvidia.yml` (whose `on.push.paths` intentionally uses broad `rs/**`, `rattle/**`, and `sh/rs/**` globs verified by `sh/gh/queue-nvidia-paths.test.ts`) or `sh/dispatch.d/rattle.sh` (which already computes harnesses dynamically via `sh/rattle-rust.sh miri --list`).
+- Touching `.github/workflows/queue-nvidia.yml` (whose `on.push.paths` `sh/gh/queue-nvidia-paths.test.ts` already holds to `sh/rs/select.sh`) or `sh/dispatch.d/rattle.sh` (which already computes harnesses dynamically via `sh/rattle-rust.sh miri --list`).
 - Replacing `quest.toml`'s static TOML format or `quest` CLI's task-caching contract.
 
 ## Plan

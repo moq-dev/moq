@@ -9,12 +9,63 @@ name: NVIDIA
 on:
   push:
     branches: [main]
-    # This admits every shared selector input and external fixture reachable
-    # from moq-video/moq-transcode. The in-job selector still skips non-NVIDIA
-    # Rust changes after the path filter admits them.
+    # What `sh/rs/select.sh nvidia` can select on, and nothing else: each other
+    # push would hold the only GPU runner just to print `affected=false`.
+    # sh/gh/queue-nvidia-paths.test.ts fails when this misses an input.
     paths:
-      - "rs/**"
-      - "rattle/**"
+      # moq-video, moq-transcode, and the workspace crates their tests build.
+      - "rs/hang/**"
+      - "rs/kio/**"
+      - "rs/kixel-net/**"
+      - "rs/kongest/**"
+      - "rs/kuic/**"
+      - "rs/kuic-sock/**"
+      - "rs/moq-audio/**"
+      - "rs/moq-crypto/**"
+      - "rs/moq-json/**"
+      - "rs/moq-msf/**"
+      - "rs/moq-mux/**"
+      - "rs/moq-net/**"
+      - "rs/moq-tokio/**"
+      - "rs/moq-transcode/**"
+      - "rs/moq-video/**"
+      - "rs/qmux/**"
+      - "rs/test-env/**"
+      - "rs/workspace-hack/**"
+      # Files outside those crates that they read (sh/rs/reads.sh).
+      - "rs/moq-auth/tests/path-parts.json"
+      - "rattle/parity/mir/cases.txt"
+      - "rattle/parity/src/coding.rt"
+      - "rattle/parity/src/drain.rt"
+      - "rattle/parity/src/hub.rt"
+      - "rattle/parity/src/mesh.rt"
+      - "rattle/parity/src/script.rt"
+      - "rattle/parity/src/show.rt"
+      - "rattle/parity/src/tree.rt"
+      - "doc/concept/audio-jitter/*.json"
+      - "doc/concept/audio-jitter/clock/corpus.json"
+      - "doc/concept/audio-jitter/comfort/corpus.json"
+      - "doc/concept/audio-jitter/estimator/switch-during-join.json"
+      - "doc/concept/audio-jitter/stretch/corpus.json"
+      - "doc/concept/audio-jitter/stretch/decisions.json"
+      - "test/audio-properties.ts"
+      - "test/datagram-tracks/client.ts"
+      - "test/interop/*.ts"
+      - "test/max-age/client.ts"
+      - "test/receive-credit/sender.ts"
+      - "test/relay-fill/relay.ts"
+      - "test/stream-limits/client.ts"
+      - "vectors/cache-oracle/cases/**"
+      - "vectors/json/snapshot-regressions.json"
+      - "vectors/json/window-regressions.json"
+      - "vectors/protocol/ietf.json"
+      - "vectors/protocol/lite.json"
+      - "vectors/protocol/loc.json"
+      - "vectors/protocol/qmux.json"
+      - "vectors/resume-model/regressions.json"
+      # What every crate is built or tested by.
+      - "rs/justfile"
+      - "rs/workspace-features/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -28,9 +79,6 @@ on:
       - "flake.nix"
       - "flake.lock"
       - "nix/**"
-      - "vectors/**"
-      - "test/**"
-      - "doc/concept/audio-jitter/**"
       - ".github/actions/rust-cache/**"
       - ".github/workflows/queue*.yml"
   workflow_call:
@@ -83,7 +131,7 @@ jobs:
         run: |
           if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$BEFORE" != 0000000000000000000000000000000000000000 ]] \
             && git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null; then
-            affected=$(nix develop --command just rs nvidia-affected "$BEFORE")
+            affected=$(nix develop .#rs --command just rs nvidia-affected "$BEFORE")
             [[ "$affected" == true || "$affected" == false ]]
           else
             affected=true
@@ -94,4 +142,4 @@ jobs:
         uses: ./.github/actions/rust-cache
       - name: NVIDIA tests
         if: github.event_name != 'push' || steps.scope.outputs.affected == 'true'
-        run: exec nix develop --command just rs nvidia
+        run: exec nix develop .#rs --command just rs nvidia
