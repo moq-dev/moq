@@ -49,13 +49,11 @@ Decided 2027-01-01 (maintainer, `/quest-plan` Round 1):
 
 Split across four quests:
 
-1. [python-port.md](/quest/0.22.0/release/pipecat/python-port.md) (`[M]`):
-   port `MOQTransport` to `moq-rs~=0.22.1` on `kixelated/pipecat` with both
-   updated mock tests and real-`moq-rs` integration tests (parallel with JS).
-2. [js-port.md](/quest/0.22.0/release/pipecat/js-port.md) (`[M]`): port
-   `@pipecat-ai/moq-transport` to `@moq/*` `^0.22.x` on
-   `kixelated/pipecat-client-web-transports` with build/lint/unit checks
-   (parallel with Python).
+1. The [Python port](https://github.com/kixelated/pipecat/commit/3fdc031d2539ad4a57b349750db5eb9b009d81b5)
+   is ready on `moq/0.22`. Pipeline tests and real serve and relay calls passed
+   with `moq-rs` 0.22.1.
+2. The [browser port](https://github.com/kixelated/pipecat-client-web-transports/commit/15f52652a6c5f1d53d54953aa86a20787d288a29)
+   is ready on `moq/0.22`. The workspace build, lint and unit tests passed.
 3. [e2e-validation.md](/quest/0.22.0/release/pipecat/e2e-validation.md)
    (`[S]`): run real-wire headless Chromium (Playwright) E2E pairing both
    fork branches in serve mode and relay mode once both ports are pushed.
