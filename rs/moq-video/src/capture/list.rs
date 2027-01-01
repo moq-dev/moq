@@ -169,7 +169,7 @@ pub struct Icon {
 
 /// A rectangle in a desktop's global coordinate space: points on macOS, and
 /// pixels on Windows and X11.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg(any(macos_screen, linux_screen, target_os = "windows", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Bounds {
 	pub x: f64,
@@ -179,7 +179,7 @@ pub(super) struct Bounds {
 }
 
 /// A display's place in the global coordinate space, for [`place`].
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg(any(macos_screen, linux_screen, target_os = "windows", test))]
 pub(super) struct Screen<'a> {
 	/// The display's [`Display::id`].
 	pub id: &'a str,
@@ -190,7 +190,7 @@ pub(super) struct Screen<'a> {
 	pub scale: f64,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg(any(macos_screen, linux_screen, target_os = "windows", test))]
 impl Screen<'_> {
 	/// The display's size in its own pixels.
 	pub fn pixels(&self) -> (u32, u32) {
@@ -206,7 +206,7 @@ impl Screen<'_> {
 /// Each edge rounds to the nearest display pixel and stays on the display, so
 /// a window touching a display only along an edge, or by less than half a
 /// pixel, is not on it.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg(any(macos_screen, linux_screen, target_os = "windows", test))]
 pub(super) fn place(window: Bounds, screens: &[Screen<'_>]) -> Vec<Placement> {
 	screens
 		.iter()
@@ -232,7 +232,7 @@ pub(super) fn place(window: Bounds, screens: &[Screen<'_>]) -> Vec<Placement> {
 }
 
 /// A non-negative length rounded to whole pixels.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg(any(macos_screen, linux_screen, target_os = "windows", test))]
 fn pixels(value: f64) -> u32 {
 	value.round().clamp(0.0, f64::from(u32::MAX)) as u32
 }
@@ -242,7 +242,7 @@ fn pixels(value: f64) -> u32 {
 ///
 /// `name` is asked only for an app's first window, so a backend can resolve
 /// names lazily.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg(any(macos_screen, linux_screen, target_os = "windows", test))]
 pub(super) fn apps(windows: &[Window], mut name: impl FnMut(&Window) -> String) -> Vec<App> {
 	let mut apps: Vec<App> = Vec::new();
 	for window in windows {
@@ -260,7 +260,7 @@ pub(super) fn apps(windows: &[Window], mut name: impl FnMut(&Window) -> String) 
 /// their aspect, by averaging each output pixel's footprint (weighted by alpha,
 /// so transparent pixels lend no color). An icon no larger than `size` is
 /// scaled up the same way, by repeating pixels.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(linux_screen, test))]
 pub(super) fn fit(width: u32, height: u32, rgba: &[u8], size: u32) -> Icon {
 	let size = size.max(1);
 	let scale = f64::from(size) / f64::from(width.max(height).max(1));

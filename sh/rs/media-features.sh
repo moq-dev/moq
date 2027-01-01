@@ -61,6 +61,13 @@ run cargo nextest run --locked -p moq-video --no-default-features --features kod
 for feature in capture-camera capture-screen capture; do
     run cargo nextest run --locked -p moq-video --no-default-features --features "$feature" --test integration -E 'test(/^capture::/)'
 done
+# One source alone must leave no dead code. macOS and Windows still have some,
+# so this runs only on Linux.
+if [[ $(uname -s) == Linux ]]; then
+    for feature in capture-camera capture-screen; do
+        run cargo clippy --locked -p moq-video --lib --tests --no-default-features --features "$feature" -- -D warnings
+    done
+fi
 camera=$(tree -p moq-video --no-default-features --features capture-camera)
 screen=$(tree -p moq-video --no-default-features --features capture-screen)
 both=$(tree -p moq-video --no-default-features --features capture)
