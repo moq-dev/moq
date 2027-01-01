@@ -7,4 +7,6 @@
 - Bound to the proof: Kani proves the router's own rank, extend, refuse, and order functions for routes and claims equal to the algebra for every input up to a bound (`just rs kani`), and the router's results sampled into Agda vectors must match by `refl`, both tracked in [route-algebra/README.md](route-algebra/README.md).
 - Not given: the router's state machine around those functions, loop freedom at every instant, warmth ([warm/README.md](warm/README.md) model-checks that warm pulls settle in [warm/](warm/WarmSettle.tla)), liveness under endless churn, the chain inside a domain, which claims a node knows of and which relays announce (both taken as labels fixed within an epoch), two sessions to one neighbour, and a claim cost saturated at the metric.
 
-`warm/` is a TLA+ model check of warm-pull settling (see [warm/README.md](warm/README.md)); the shared model-check guidance is in [moq-net's verify README](../../moq-net/verify/README.md).
+The [multicast search](../src/route/tests/multicast_search.rs) runs `klaw` on the Rust router. It checks that bounded meshes settle and deliver under weak fairness for each delivery, flush and timer. Two cuts can form a transient loop, so the search checks that requests stop even then. Separate searches cover [session turnover](../src/route/node/tests/turnover.rs) and [outbox coalescing](../src/route/node/outbox/tests/model.rs).
+
+[Warm pulls](warm/README.md) use TLA+ to check a different question. Given settled routes, do relays eventually stop switching between their route and a neighbour's copy?

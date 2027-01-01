@@ -10,7 +10,9 @@ Repository-specific review rules for `moq` (extends Quest's shared review rules,
 
 # Models
 
-When a PR changes a file in a model doc's Coverage table (such as `rs/kixel-net/verify/warm/README.md` or any `verify-*` skill), run that model check on the head. Flag covered changes the model doesn't mirror, configs whose result changed without updating `\* Open finding:`, and stale sync commits not moved to the PR's base.
+For changes to [MoQ state machines](rs/moq-net/verify/README.md) or [routing](rs/kixel-net/verify/README.md), run the affected code-level checks on the head. Check that the search exercises the changed transitions, distinguishes states with different outcomes, and can reach the case it claims to cover. For liveness, check which events the model assumes will eventually happen.
+
+[Warm pulls](rs/kixel-net/verify/warm/README.md) still use a separate TLA+ model. When a PR changes a file in its Coverage table, run `just test tla rs/kixel-net/verify/warm` on the head. Flag covered changes the model misses, changed results inconsistent with `\* Open finding:`, and a sync commit left behind the PR's base.
 
 # Not findings
 
