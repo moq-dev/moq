@@ -21,6 +21,7 @@ fn hardware_config() -> Config {
 	ignore = "explicit live-DXVA GPU probe; VideoProcessorBlt can hang on affected drivers"
 )]
 #[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
 async fn live_multi_rung_hardware() {
 	#[cfg(not(target_os = "linux"))]
 	if !hardware_available() {
@@ -42,6 +43,7 @@ async fn live_multi_rung_hardware() {
 #[cfg(target_os = "linux")]
 #[ignore = "requires NVIDIA NVDEC and NVENC; run just rs nvidia"]
 #[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
 async fn live_warm_pooled_hardware() {
 	let mut pool = moq_video::decode::PoolConfig::new(std::num::NonZeroUsize::MIN);
 	pool.max_picture = moq_video::Size::new(320, 240);
@@ -86,6 +88,7 @@ fn hardware_available() -> bool {
 	ignore = "explicit live-DXVA GPU probe; VideoProcessorBlt can hang on affected drivers"
 )]
 #[tokio::test]
+#[tracing_test::traced_test]
 async fn end_to_end_hardware() {
 	kio::clock::host_time(); // Real hardware decoder and encoder.
 	#[cfg(not(target_os = "linux"))]
@@ -101,6 +104,7 @@ async fn end_to_end_hardware() {
 #[cfg_attr(target_os = "linux", ignore = "requires NVIDIA NVDEC and NVENC; run just rs nvidia")]
 #[cfg_attr(target_os = "windows", ignore = "requires DXVA decode")]
 #[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
 async fn deinterlace_mislabelled_hardware() {
 	#[cfg(not(target_os = "linux"))]
 	if !hardware_available() {
@@ -116,6 +120,7 @@ async fn deinterlace_mislabelled_hardware() {
 #[cfg_attr(target_os = "linux", ignore = "requires NVIDIA NVDEC and NVENC; run just rs nvidia")]
 #[cfg_attr(target_os = "windows", ignore = "requires interlaced DXVA decode")]
 #[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
 async fn deinterlace_1080i_before_scaling() {
 	#[cfg(not(target_os = "linux"))]
 	if !hardware_available() {

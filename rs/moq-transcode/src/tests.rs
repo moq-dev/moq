@@ -220,7 +220,14 @@ impl Running {
 		&mut self,
 		ready: impl Fn(&moq_mux::catalog::hang::Catalog) -> bool,
 	) -> moq_mux::catalog::hang::Catalog {
-		await_timed(&mut self.catalogs, ready).await.value
+		self.until_timed(ready).await.value
+	}
+
+	async fn until_timed(
+		&mut self,
+		ready: impl Fn(&moq_mux::catalog::hang::Catalog) -> bool,
+	) -> moq_json::Timed<moq_mux::catalog::hang::Catalog> {
+		await_timed(&mut self.catalogs, &mut self.task, ready).await
 	}
 
 	fn rung(&self, name: &str) -> moq_net::track::Consumer {
@@ -240,10 +247,21 @@ impl Running {
 /// doesn't race the transcoder's own catalog writes.
 async fn await_timed(
 	catalogs: &mut moq_mux::catalog::Consumer<()>,
+	task: &mut tokio::task::JoinHandle<Result<RunOutcome, Error>>,
 	ready: impl Fn(&moq_mux::catalog::hang::Catalog) -> bool,
 ) -> moq_json::Timed<moq_mux::catalog::hang::Catalog> {
 	loop {
-		let next = catalogs.next().await.unwrap().unwrap();
+		let next = match catalogs.next().await {
+			Ok(Some(next)) => next,
+			end => {
+				// The output can disappear before the task publishes its result.
+				let outcome = kio::clock::timeout(WAIT, task)
+					.await
+					.expect("the transcoder kept running after the catalog ended")
+					.unwrap();
+				panic!("Transcoder::run returned {outcome:?} before the requested catalog (read {end:?})");
+			}
+		};
 		if ready(&next.value) {
 			return next;
 		}
@@ -318,10 +336,11 @@ async fn the_derivative_keeps_the_clock_its_source_opened_with() {
 				};
 				Running::start(&broadcast, config)
 			});
-			let derived = await_timed(&mut run.catalogs, |snapshot| {
-				snapshot.video.renditions.get("video").and_then(|v| v.coded_width) == Some(width)
-			})
-			.await;
+			let derived = run
+				.until_timed(|snapshot| {
+					snapshot.video.renditions.get("video").and_then(|v| v.coded_width) == Some(width)
+				})
+				.await;
 			assert_eq!(derived.value.sync.clock, clocks[0], "update {index} of {clocks:?}");
 			assert_eq!(derived.at, at, "update {index} of {clocks:?} moved");
 			assert!(!run.task.is_finished(), "the clock ended the transcoder");
@@ -610,7 +629,7 @@ async fn end_to_end() {
 		.route("room/transcode", moq_net::origin::RouteOptions::hidden())
 		.unwrap();
 	let consumer = output.broadcast().consume();
-	let transcoder = tokio::spawn(run(source.broadcast.consume(), output.broadcast().clone(), config));
+	let mut transcoder = tokio::spawn(run(source.broadcast.consume(), output.broadcast().clone(), config));
 
 	// Yield until the spawned transcoder has registered its tracks, before its first await.
 	let track = loop {
@@ -621,7 +640,10 @@ async fn end_to_end() {
 		}
 	};
 	let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
-	let derived = await_timed(&mut catalogs, |snapshot| !snapshot.video.renditions.is_empty()).await;
+	let derived = await_timed(&mut catalogs, &mut transcoder, |snapshot| {
+		!snapshot.video.renditions.is_empty()
+	})
+	.await;
 	let renditions = derived.value.video.renditions;
 	let rung = &renditions["video/120p"];
 	assert_eq!((rung.coded_width, rung.coded_height), (Some(160), Some(120)));
@@ -1116,6 +1138,16 @@ async fn a_missing_decoder_is_refused() {
 		}
 		other => panic!("expected the decoder's refusal, got {other:?}"),
 	}
+}
+
+/// Losing the catalog on startup must report the codec failure that ended the run.
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "UnknownDecoder")]
+async fn serving_reports_the_decoder_failure() {
+	let source = source_catalog(320, 240);
+	let mut config = software(&[120]);
+	config.decoder.backend = moq_video::decode::Backend::Named("missing".into());
+	Running::serving(&source.broadcast, config).await;
 }
 
 /// A serving transcoder terminates, rather than hang in its shutdown drain with a rung that was never

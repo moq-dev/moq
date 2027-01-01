@@ -41,6 +41,7 @@ async fn live_multi_rung_jetson() {
 
 /// A fetched group through a Jetson's decoder, VIC, and encoder. Skips on a host without one.
 #[tokio::test]
+#[tracing_test::traced_test]
 async fn end_to_end_jetson() {
 	kio::clock::host_time(); // Real hardware decoder and encoder.
 	let Some(config) = jetson_config() else {

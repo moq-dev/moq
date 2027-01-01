@@ -25,7 +25,7 @@ Fix the verified regressions, missed siblings, and budget edge cases introduced 
    - `rs/moq-mux/src/container/mkv/import.rs:1765-1780`: read `coded_width`/`coded_height` from `av1C` `configOBUs` in `build_av1_config` (reusing `codec::av1::config_from_av1c`), matching MP4/FLV.
    - `rs/moq-webrtc/src/client/mod.rs:146-158`: reuse prebuilt `reqwest::Client` instances on `Client` instead of constructing a fresh client on every `DELETE` and bearer-authenticated `POST`.
 
-Non-goals: removing `poll_peek_frame` (preserved through `cutover-rs.md`), Windows single-capture dead helpers from `#15141` (already owned by [moq-video-single-capture-cross-lint.md](/quest/0.22.0/moq-video-single-capture-cross-lint.md)), or NVIDIA hardware test flakes (owned by [nvidia-transcode-hardware-failures.md](/quest/0.22.0/test-flakes-15/nvidia-transcode-hardware-failures.md)).
+Non-goals: removing `poll_peek_frame` (preserved through `cutover-rs.md`), Windows single-capture dead helpers from `#15141` (already owned by [moq-video-single-capture-cross-lint.md](/quest/0.22.0/moq-video-single-capture-cross-lint.md)), or NVIDIA hardware test flakes ([#15143](https://github.com/moq-dev/moq/issues/15143)).
 
 ## Plan
 

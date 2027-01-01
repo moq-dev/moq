@@ -10,7 +10,7 @@ use hang::container::Frame;
 struct Transcode {
 	source: moq_net::track::Producer,
 	rung: moq_net::track::Consumer,
-	task: tokio::task::JoinHandle<Result<RunOutcome, Error>>,
+	_run: Running,
 	// Dropping either ends the source.
 	_broadcast: moq_net::broadcast::Producer,
 	_catalog: moq_mux::catalog::Producer,
@@ -34,16 +34,13 @@ impl Transcode {
 		config.encoder.backend = moq_video::encode::Backend::Software;
 		config.decoder.backend = moq_video::decode::Backend::Named(backend.into());
 		config.ladder = Ladder::new([Rung::new(side, moq_net::bandwidth::Rate::from_bps(500_000))]).unwrap();
-		let output = moq_net::broadcast::Info::default().produce();
-		let consumer = output.consume();
-		let task = tokio::spawn(Transcoder::new(broadcast.consume(), output, config).unwrap().run());
-		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
+		let mut run = Running::start(&broadcast, config);
 		let name = format!("video/{side}p");
-		await_timed(&mut catalogs, |c| c.video.renditions.contains_key(&name)).await;
+		run.until(|c| c.video.renditions.contains_key(&name)).await;
 		Self {
 			source,
-			rung: consumer.track(&name).unwrap(),
-			task,
+			rung: run.rung(&name),
+			_run: run,
 			_broadcast: broadcast,
 			_catalog: catalog,
 		}
@@ -64,12 +61,6 @@ impl Transcode {
 			// Aborted before this got to look, which leaves nothing to read.
 			Err(_) => (Vec::new(), false),
 		}
-	}
-}
-
-impl Drop for Transcode {
-	fn drop(&mut self) {
-		self.task.abort();
 	}
 }
 

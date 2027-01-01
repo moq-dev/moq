@@ -68,20 +68,14 @@ pub(super) async fn verify(mut config: Config, interlaced: bool, packets: [Bytes
 	}
 
 	config.ladder = Ladder::new([Rung::new(side, moq_net::bandwidth::Rate::from_bps(2_000_000))]).unwrap();
-	let output = moq_net::broadcast::Info::default().produce();
-	let consumer = output.consume();
-	let transcoder = Transcoder::new(source.consume(), output, config).unwrap();
-	let task = tokio::spawn(transcoder.run());
-	let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
+	let mut run = Running::start(&source, config);
 	let name = format!("video/{side}p");
-	let snapshot = await_timed(&mut catalogs, |c| c.video.renditions.contains_key(&name))
-		.await
-		.value;
+	let snapshot = run.until(|c| c.video.renditions.contains_key(&name)).await;
 	let entry = &snapshot.video.renditions[&name];
 	assert!(!entry.interlaced);
 	assert_eq!(entry.framerate, Some(30.0));
 	assert_eq!(entry.coded_height, Some(side));
-	let rung = consumer.track(&name).unwrap();
+	let rung = run.rung(&name);
 	for start in starts {
 		let mut fetched = rung.fetch_group(start, None).await.unwrap();
 		assert_eq!(fetched.start, start);
@@ -126,5 +120,4 @@ pub(super) async fn verify(mut config: Config, interlaced: bool, packets: [Bytes
 			}
 		}
 	}
-	task.abort();
 }
