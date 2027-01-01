@@ -664,7 +664,10 @@ impl<S: Server> Driver<S> {
 				result = reply => {
 					inflight = None;
 					match result {
-						Ok(fresh) => producer.update(fresh),
+						Ok(fresh) => {
+							// A lease that ended first breaks the loop on `closed`.
+							let _ = producer.update(fresh);
+						},
 						Err(Error::Refused(refusal)) => break producer.finish_refused(refusal),
 						Err(err) if err.is_final_grant() => {
 							break producer.finish(Reason::Invalid, Bytes::default());

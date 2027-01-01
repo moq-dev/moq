@@ -257,18 +257,24 @@ impl Producer {
 		)
 	}
 
-	/// Replace the grant, waking the consumer. A no-op once the lease ended.
-	pub fn update(&self, grant: Grant) {
+	/// Replace the grant, waking the consumer, and return whether it was installed: `false`,
+	/// changing nothing, once the lease ended.
+	///
+	/// This is decided under the lease's lock, before any wake runs. After `true`,
+	/// [`Consumer::grant`] reads this grant until a later update, but the lease may already
+	/// have ended: a woken consumer can close it before this returns.
+	pub fn update(&self, grant: Grant) -> bool {
 		let mut state = self.state.lock();
 		if state.closed.is_some() {
-			return;
-		}
-		#[cfg(feature = "client")]
-		{
-			*self.clock.lock() = Clock::new(&grant);
+			return false;
 		}
 		state.grant = grant;
 		state.epoch += 1;
+		#[cfg(feature = "client")]
+		{
+			*self.clock.lock() = Clock::new(&state.grant);
+		}
+		true
 	}
 
 	/// What the grant's clock requires next: a re-check, or its expiry. A session may
@@ -642,6 +648,68 @@ mod tests {
 		assert_eq!(poll(consumer.changed()), Poll::Ready(Ok(grant("b"))));
 		assert_eq!(consumer.grant(), grant("b"));
 		assert!(poll(consumer.changed()).is_pending());
+	}
+
+	/// Closes a lease from inside the wake itself, as a consumer polled inline would.
+	struct CloseOnWake(std::sync::Mutex<Option<Consumer>>);
+
+	impl CloseOnWake {
+		fn waiter(consumer: Consumer) -> kio::Waiter {
+			kio::Waiter::new(Arc::new(Self(std::sync::Mutex::new(Some(consumer)))).into())
+		}
+	}
+
+	impl std::task::Wake for CloseOnWake {
+		fn wake(self: Arc<Self>) {
+			let consumer = self.0.lock().unwrap().take();
+			if let Some(consumer) = consumer {
+				consumer.close("woken", Bytes::default());
+			}
+		}
+	}
+
+	#[test]
+	fn update_reports_an_installed_grant() {
+		let (producer, consumer) = Producer::new(grant("a"));
+		assert!(producer.update(grant("b")));
+		assert_eq!(consumer.grant(), grant("b"));
+		assert_eq!(producer.state.read().epoch, 1);
+	}
+
+	#[test]
+	fn update_reports_a_lease_closed_before_it() {
+		let (producer, consumer) = Producer::new(grant("a"));
+		consumer.clone().close("done", Bytes::default());
+		assert!(!producer.update(grant("b")));
+		assert_eq!(consumer.grant(), grant("a"));
+		assert_eq!(producer.state.read().epoch, 0);
+	}
+
+	#[test]
+	fn update_reports_a_grant_whose_wake_closes_the_lease() {
+		let (producer, mut consumer) = Producer::new(grant("a"));
+		let waiter = CloseOnWake::waiter(consumer.clone());
+		assert!(consumer.poll_changed(&waiter).is_pending());
+
+		assert!(producer.update(grant("b")), "installed before the wake closed it");
+		assert!(consumer.is_closed(), "the wake ran inside the update");
+		assert_eq!(consumer.grant(), grant("b"));
+		assert!(!producer.update(grant("c")));
+		assert_eq!(consumer.grant(), grant("b"));
+	}
+
+	#[test]
+	fn update_reports_a_lease_closed_by_a_siblings_wake() {
+		let (first, mut first_consumer) = Producer::new(grant("a"));
+		let (second, second_consumer) = Producer::new(grant("a"));
+		let waiter = CloseOnWake::waiter(second_consumer.clone());
+		assert!(first_consumer.poll_changed(&waiter).is_pending());
+		assert!(!second_consumer.is_closed());
+
+		assert!(first.update(grant("b")));
+		assert!(!second.update(grant("b")));
+		assert_eq!(first_consumer.grant(), grant("b"));
+		assert_eq!(second_consumer.grant(), grant("a"));
 	}
 
 	#[test]

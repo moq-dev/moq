@@ -4,6 +4,12 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### `lease::Producer::update` returns whether it installed the grant
+
+`lease::Producer::update` returns `bool` instead of `()`: `true` once the grant is
+installed, `false` when the lease had already ended. `true` does not mean the lease is
+still open. Discard it with `let _ =` where a unit value is expected, such as a match arm.
+
 ### Certificate rules are typed grants or revocations
 
 `serve::Rule` is now `Rule::Grant(CertRule)` or `Rule::Revoked`. Match the enum
