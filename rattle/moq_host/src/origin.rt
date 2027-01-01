@@ -243,20 +243,22 @@ impl Origin {
 
     /// The number of a track, which stays the same for as long as there is a [`Track`](crate::track::Track) of it. If the last one
     /// is closed before the next is made, that one takes a new number.
+    /// Open it before looking up 64 other unopened tracks or lists. Only the 64 most recently
+    /// requested unpinned numbers are retained across all four lookup methods.
     pub fn number(&mut self, path: &str, identity: &str, track: &str) -> Option<u32> {
         let path = Path::new(path).ok()?;
         let identity: Identity = identity.parse().ok()?;
         self.numbered_unpinned(((path, identity), String::from(track), Kind::Groups))
     }
 
-    /// The number of a track of whichever broadcast is at this path now.
+    /// As [`number`](Origin::number), for whichever broadcast is at this path now.
     pub fn latest_number(&mut self, path: &str, track: &str) -> Option<u32> {
         let path = Path::new(path).ok()?;
         let identity = self.latest(&path, None)?;
         self.numbered_unpinned(((path, identity), String::from(track), Kind::Groups))
     }
 
-    /// The number of the list of a broadcast's tracks. The same goes for that and [`List`](crate::list::List).
+    /// As [`number`](Origin::number), for the [`List`](crate::list::List) of a broadcast's tracks.
     pub fn list_number(&mut self, path: &str, identity: &str) -> Option<u32> {
         let path = Path::new(path).ok()?;
         let identity: Identity = identity.parse().ok()?;
@@ -271,13 +273,14 @@ impl Origin {
     }
 
     fn numbered_unpinned(&mut self, title: Title) -> Option<u32> {
-        if let Some(number) = self.numbers.get(&title) {
-            return Some(*number);
-        }
-        'prune: for _ in 0..self.unpinned.len() {
-            if self.unpinned.len() < MAX_UNPINNED {
-                break;
+        if let Some(&number) = self.numbers.get(&title) {
+            if self.unpinned.contains(&number) {
+                self.unpinned.retain(|&it| it != number);
+                self.unpinned.push_back(number);
             }
+            return Some(number);
+        }
+        if self.unpinned.len() >= MAX_UNPINNED {
             if let Some(old) = self.unpinned.pop_front() {
                 self.retire(old);
             }
@@ -296,19 +299,16 @@ impl Origin {
         }
         let probes = self.titles.len().saturating_add(1);
         let mut number = self.next;
-        let mut found = None;
         'probe: for _ in 0..probes {
             if !self.titles.contains_key(&number) {
-                found = Some(number);
-                break;
+                self.next = number.wrapping_add(1);
+                self.numbers.insert(title.clone(), number);
+                self.titles.insert(number, title);
+                return Some(number);
             }
             number = number.wrapping_add(1);
         }
-        let number = found?;
-        self.next = number.wrapping_add(1);
-        self.numbers.insert(title.clone(), number);
-        self.titles.insert(number, title);
-        Some(number)
+        None
     }
 
     pub(crate) fn title(&self, number: u32) -> Option<Title> {
@@ -587,4 +587,16 @@ impl Origin {
         self.dismissed(permit.id());
         self.routes.end_permit(permit);
     }
+}
+
+/// The program's wraparound case. Keep the counter private to the allocator.
+pub(crate) fn wraps() -> bool {
+    let Some(mut origin) = Origin::new(1, 0) else { return false };
+    let Some(zero) = origin.number("room", "cam", "open") else { return false };
+    origin.pin(zero);
+    let title = origin.title(zero);
+    origin.next = u32::MAX;
+    let last = origin.number("room", "cam", "last");
+    let next = origin.number("room", "cam", "next");
+    last == Some(u32::MAX) && next == Some(1) && origin.title(zero) == title
 }

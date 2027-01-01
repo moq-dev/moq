@@ -277,6 +277,7 @@ impl Air {
 			start,
 			end,
 			priority: 0,
+			max_delay_ms: None,
 		});
 		self.readers.insert((node, reader), Body::default());
 		(node, reader)

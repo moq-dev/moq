@@ -599,7 +599,7 @@ impl Parts {
                 if let Some((number, stream)) = self.hub.shop(timing).fetches.get(&fetch).copied() {
                     if let Some(at) = find(&self.links, number) {
                         let link = &mut self.links[at];
-                        on!(&mut link.session, it => it.pause(stream, pause));
+                        on!(&mut link.session, it => it.pause(stream, pause, self.hub.now));
                         link.session.resume(&mut link.wire);
                     }
                 }

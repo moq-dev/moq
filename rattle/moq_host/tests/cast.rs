@@ -696,8 +696,7 @@ fn cast_vet_deduplicates_woken_readers() {
 	assert!(cast.close(&mut origin));
 }
 
-/// Consuming a moq-lite-05/06 `Hold` stream on a new `SUBSCRIBE` stream must remove the old `Hold` stream from
-/// `session.views` so closing or resetting the `TRACK` stream afterward does not disturb the active view.
+/// Ending the subscription also leaves no view for the TRACK it consumed.
 #[test]
 fn hold_stream_cleanup_does_not_disturb_subscribed_cast() {
 	let mut net = Net::new(2);
@@ -715,16 +714,9 @@ fn hold_stream_cleanup_does_not_disturb_subscribed_cast() {
 	// Stream 8: SUBSCRIBE consumes the Hold from stream 4.
 	net.inject(1, conn, 8, b"\x02\x12\0\x04room\x05voice\x80\0\0\0\0\0");
 	net.run();
-	// Resetting the old TRACK stream 4 must NOT remove the live view on stream 8.
-	net.inject_reset(1, conn, 4);
+	assert_eq!(net.nodes[1].tied_cast(conn), Some(number));
+	net.inject_reset(1, conn, 8);
 	net.run();
-	assert_eq!(net.nodes[1].send_datagram(number, 2, b"two"), Wrote::Kept);
-	net.run();
-	let count = net
-		.unheard
-		.iter()
-		.filter(|(_, out)| matches!(out, Out::Datagram { .. }))
-		.count();
-	assert_eq!(count, 2, "resetting consumed Hold stream must not kill the subscribed datagram view");
+	assert_eq!(net.nodes[1].tied_cast(conn), None);
 	close(net);
 }

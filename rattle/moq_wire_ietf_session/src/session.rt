@@ -713,6 +713,11 @@ impl Session {
         }
     }
 
+    /// Whether an update reply has room on the request stream.
+    pub fn may_update<T: Transport>(&self, id: u64, out: &T) -> bool {
+        self.requests.get(&id).is_some_and(|stream| !out.is_full(*stream))
+    }
+
     /// Says what came of an update. If it failed so did the request, whose streams have to go then.
     pub fn updated<T: Transport>(&mut self, id: u64, is_ok: Result<Option<Location>, u64>, out: &mut T) -> bool {
         let Some(stream) = self.requests.get(&id).copied() else { return false };

@@ -29,7 +29,7 @@ use crate::engine::{Engine, Of};
 use crate::facts::count;
 use crate::intake::Intake;
 use crate::listing::Names;
-use crate::pull::{FIN_GRACE, Lane, LaneStep, Tracked, held_prev, prev_floor};
+use crate::pull::{Lane, LaneStep, Tracked, held_prev, prev_floor};
 use crate::serve::say;
 use crate::table::Table;
 use crate::transport::{self, Half, Open, Streams, Transport};
@@ -470,9 +470,6 @@ impl<D: Dialect + Drop> Session<D> {
                         }
                     } else {
                         sub.control_ended = true;
-                        if sub.is_bounded() && !sub.mode.is_info() && sub.grace_at.is_none() {
-                            sub.grace_at = Some(engine.now().saturating_add(FIN_GRACE));
-                        }
                         self.settle(id, engine);
                     }
                 }
@@ -1171,11 +1168,12 @@ impl<D: Dialect + Drop> Session<D> {
 
     /// Propagates pull backpressure (`Pause::None`, `Pause::Opens`, `Pause::All`) onto incoming uni `GROUP` streams
     /// of this subscription. Resumes paused streams when credit opens back up.
-    pub fn pause(&mut self, stream: u64, pause: Pause) {
+    pub fn pause(&mut self, stream: u64, pause: Pause, now: Instant) {
         let Some(&id) = self.by_stream.get(&stream) else { return };
         let Some(sub) = self.subs.get_mut(&id) else { return };
         let prev = sub.pause;
         sub.pause = pause;
+        sub.check_grace(now);
         if prev == pause || pause == Pause::All || sub.facts.is_none() {
             return;
         }
@@ -1207,9 +1205,6 @@ impl<D: Dialect + Drop> Session<D> {
                     self.resumed.push_back(stream);
                 }
             }
-            if sub.ending.is_some() && sub.is_bounded() && !sub.mode.is_info() && sub.grace_at.is_none() {
-                sub.grace_at = Some(engine.now().saturating_add(FIN_GRACE));
-            }
             retract
         };
         if let Some((start, end)) = retract {
@@ -1233,6 +1228,7 @@ impl<D: Dialect + Drop> Session<D> {
             return Err(Fault::Stream(StreamError::MalformedTrack));
         }
         if !engine.has(sub.of) {
+            sub.grace_at = None;
             sub.lanes.insert(it.stream);
             it.role = Role::Early(group.id);
             return Ok(Turn::Stuck);
@@ -1293,6 +1289,7 @@ impl<D: Dialect + Drop> Session<D> {
                 );
             }
         }
+        sub.grace_at = None;
         sub.lanes.insert(it.stream);
         sub.paused.remove(&it.stream);
         let shape = facts.shape(sub.mode.is_timing(), group.has_ext);
@@ -1310,11 +1307,9 @@ impl<D: Dialect + Drop> Session<D> {
     }
 
     fn settle<E: Engine>(&mut self, id: u64, engine: &mut E) {
-        let is_done = match self.subs.get(&id) {
-            Some(sub) => sub.is_complete(),
-            None => false,
-        };
-        if !is_done {
+        let Some(sub) = self.subs.get_mut(&id) else { return };
+        if !sub.is_complete() {
+            sub.check_grace(engine.now());
             return;
         }
         if let Some(sub) = self.subs.remove(&id) {

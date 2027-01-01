@@ -592,10 +592,10 @@ impl Eight {
         }
     }
 
-    pub(crate) fn pause(&mut self, sub: u64, pause: Pause) {
+    pub(crate) fn pause(&mut self, sub: u64, pause: Pause, now: Instant) {
         let Some((stream, _, _)) = self.streams.get(&sub).copied() else { return };
         if let Some((any, _)) = self.split() {
-            on!(any, it => it.pause(stream, pause));
+            on!(any, it => it.pause(stream, pause, now));
         }
     }
 

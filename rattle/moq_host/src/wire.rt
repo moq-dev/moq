@@ -409,9 +409,9 @@ impl Wire {
         }
     }
 
-    pub fn pause(&mut self, sub: u64, pause: Pause) {
+    pub fn pause(&mut self, sub: u64, pause: Pause, now: Instant) {
         match self {
-            Wire::Eight(peer) => peer.pause(sub, pause),
+            Wire::Eight(peer) => peer.pause(sub, pause, now),
             Wire::Ietf(peer) => peer.pause(sub, pause),
             Wire::Hello { .. } | Wire::Seven(_) | Wire::Older(_) => {}
         }

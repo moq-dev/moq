@@ -1407,7 +1407,7 @@ impl Parts {
     /// Has the live track come for a peer that wants it.
     fn attach(&mut self, reader: usize, origin: &mut Origin, now: Instant) {
         let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
-        let Some(serve) = self.readers.peer(reader) else { return };
+        let Some(Some(Place { reading: Reading::Peer(serve), seat, .. })) = self.readers.places.get_mut(reader) else { return };
         let (None, Some(ask)) = (serve.attached, serve.serving.ask()) else { return };
         let from = match &serve.serving {
             Answering::Eight(it) => it.serve.wants_live(),
@@ -1416,6 +1416,12 @@ impl Parts {
         let hint = from.map(|key| (key, 0));
         match self.bridge.attach(Some(serve.peer), ask, hint, &mut origin.routes, self.monitor.as_mut(), &mut desk) {
             Attached::To(which) => {
+                // Before attaching, a bounded reader may have parked on the warm primary.
+                if which == Which::Secondary {
+                    if let (Some(seat), Some(line)) = (seat.take(), self.bridge.line_mut(Which::Primary)) {
+                        line.waiters().leave(seat);
+                    }
+                }
                 serve.attached = Some((which, ask));
                 if let (Some(from), Answering::Eight(it)) = (from, &mut serve.serving) {
                     it.serve.attach_live(from);
@@ -2063,7 +2069,7 @@ impl Parts {
                 }
             }
             Errand::Bound { sub, range } => session.wire.bound(sub, range),
-            Errand::Pause { sub, pause } => session.wire.pause(sub, pause),
+            Errand::Pause { sub, pause } => session.wire.pause(sub, pause, now),
             Errand::Ask { node } => {
                 if self.asked != Some((conn, None)) {
                     return;
@@ -2520,26 +2526,11 @@ impl Parts {
             }
             Note::Retune { id, update, params } => {
                 let Some((_, Some(reader))) = session.requests.get(&id).copied() else { return };
-                let Some(Serve { serving: Answering::Object(it), attached, .. }) = self.readers.peer(reader) else { return };
-                let line = attached.and_then(|(which, _)| self.bridge.line(which));
+                let Some(Serve { serving: Answering::Object(it), .. }) = self.readers.peer(reader) else { return };
                 let Some(ietf) = session.wire.ietf() else { return };
                 let Some((link, port)) = ietf.split() else { return };
-                let mut desk = Desk { slab: &mut self.slab, shard: &mut self.shard, number: 0, now, woken: &mut self.woken };
-                let mut stage = Stage {
-                    line,
-                    facts: self.about.as_ref().map(|about| &about.objects),
-                    joined: None,
-                    coalescer: &mut self.coalescer,
-                    desk: &mut desk,
-                    session: &mut link.session,
-                    port,
-                };
-                if it.update(update, params, &mut stage) {
-                    self.polled.insert(reader);
-                    return;
-                }
-                session.requests.remove(&id);
-                self.remove(reader, Some(session), origin, now);
+                it.update(update, params, &mut link.session, port);
+                self.polled.insert(reader);
             }
             _ => {}
         }

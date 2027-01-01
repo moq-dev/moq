@@ -95,28 +95,29 @@ fn a_store_agrees_from_safe_rust() {
 #[test]
 fn set_size_retires_idle_lane_slabs() {
 	let mut store = StreamSlab::new(64, 4);
-	let s1 = store.append(b"stream").expect("stream slab");
-	let s2 = store.append_whole(b"small").expect("small slab");
-	assert_eq!(store.slabs(), 2);
-	assert_eq!(store.allocated(), 128);
-	store.release(s1);
-	store.release(s2);
-	assert_eq!(store.in_use(), 0);
-	// Both slabs are still current lane slabs with readers == 0.
+	// Leave two free slots ahead of both idle lane slabs. Taking a free slot
+	// before retiring the lane used to make the replaced slab unreachable.
+	let a = store.append(&[1; 64]).unwrap();
+	let b = store.append(&[2; 64]).unwrap();
+	let stream = store.append(b"stream").unwrap();
+	let small = store.append_whole(b"small").unwrap();
+	for slab in [a, b, stream, small] {
+		store.release(slab);
+	}
+	assert_eq!(store.slabs(), 4);
 	store.set_size(128);
-	// Requesting >64 bytes on both lanes (`tail(100)` for `Lane::Stream`, `append_whole` for `Lane::Small`)
-	// forces both lanes through `open` -> `retire_idle` -> `reuse`, retiring and resizing the old 64-byte
-	// idle lane slabs instead of orphaning them (still 2 slabs total, 256 bytes allocated, not 4 slabs / 384 bytes).
-	let tail = store.tail(100).expect("new stream slab tail");
-	tail[..100].fill(0xaa);
-	let s3 = store.publish(100).expect("published stream slab");
-	let s4 = store.append_whole(&[0xbb; 100]).expect("new small slab");
-	assert_eq!(store.slabs(), 2, "idle lane slabs were orphaned instead of reused after set_size");
-	assert_eq!(store.allocated(), 256, "old 64-byte lane slab buffers remained allocated after set_size");
-	assert_eq!(store.get(&s3), Some(&[0xaa; 100][..]));
-	assert_eq!(store.get(&s4), Some(&[0xbb; 100][..]));
-	store.release(s3);
-	store.release(s4);
+	let mut live = Vec::new();
+	for byte in [3, 4] {
+		store.tail(100).unwrap()[..100].fill(byte);
+		live.push(store.publish(100).unwrap());
+		live.push(store.append_whole(&[byte; 100]).unwrap());
+	}
+	assert_eq!(store.slabs(), 4);
+	assert_eq!(store.allocated(), 4 * 128);
+	for (i, slab) in live.into_iter().enumerate() {
+		assert_eq!(store.get(&slab), Some(&[3 + (i / 2) as u8; 100][..]));
+		store.release(slab);
+	}
 	store.trim();
 	assert_eq!(store.in_use(), 0);
 	assert_eq!(store.allocated(), 0, "idle lane slabs orphaned after set_size");
@@ -169,7 +170,11 @@ fn release_and_free_frees_earlier_warm_slabs() {
 	// the store is idle so the warm slab in `free` (`d`) is also freed, leaving only `self.stream` (64 B).
 	store.release_and_free(e);
 	assert_eq!(store.in_use(), 0);
-	assert_eq!(store.allocated(), 64, "only current stream lane slab should remain warm");
+	assert_eq!(
+		store.allocated(),
+		64,
+		"only current stream lane slab should remain warm"
+	);
 	store.trim();
 	assert_eq!(store.allocated(), 0);
 }

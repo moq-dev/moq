@@ -405,7 +405,7 @@ impl StreamSlab {
         self.release(piece);
         // `reuse` takes the last one first. Free all earlier warm entries in `free`, stopping once we hit an already-empty slab.
         let keep = if self.is_idle() { 0 } else { 1 };
-        let Some(mut end) = self.free.len().checked_sub(keep) else { return };
+        let Some(end) = self.free.len().checked_sub(keep) else { return };
         self.discard_warm(end);
     }
 

@@ -50,8 +50,9 @@ struct Link {
 
 impl Link {
 	/// The transport has so much more of a stream.
-	fn wrote(&mut self, stream: u64, len: usize) {
-		match self.session.wrote(stream, len) {
+	fn wrote(&mut self, stream: u64, len: usize) -> Option<Freed> {
+		let freed = self.session.wrote(stream, len);
+		match freed {
 			Some(Freed::Reader { number, reader }) => {
 				self.ready.insert((number, reader));
 			}
@@ -61,6 +62,7 @@ impl Link {
 			// It is asked for that in the next round.
 			Some(Freed::Announce | Freed::Viewer { .. }) | None => {}
 		}
+		freed
 	}
 }
 
@@ -850,6 +852,10 @@ impl Node {
 
 	// ---- What a transport does, for a session whose other end isn't at a node
 
+	pub fn tied_cast(&self, conn: u64) -> Option<u32> {
+		self.links[&conn].session.tied_cast()
+	}
+
 	pub fn wants(&self, conn: u64, stream: u64) -> bool {
 		self.links.get(&conn).is_some_and(|link| !link.is_over && link.session.wants(stream))
 	}
@@ -860,13 +866,12 @@ impl Node {
 	}
 
 	/// Whoever read no more of a stream does again.
-	pub fn unclog(&mut self) {
+	pub fn unclog(&mut self) -> Vec<Freed> {
 		self.clogs = None;
-		for (conn, stream, len) in std::mem::take(&mut self.clogged) {
-			if let Some(link) = self.links.get_mut(&conn) {
-				link.wrote(stream, len);
-			}
-		}
+		std::mem::take(&mut self.clogged)
+			.into_iter()
+			.filter_map(|(conn, stream, len)| self.links.get_mut(&conn)?.wrote(stream, len))
+			.collect()
 	}
 
 	// ---- What an application does

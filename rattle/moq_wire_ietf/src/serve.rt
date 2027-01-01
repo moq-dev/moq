@@ -673,6 +673,11 @@ impl Serve {
         let Sending { id, stream, writer, places, next, from, piece } = sending;
         let max_delay = self.facts.max_age;
         if out.is_full(*stream) {
+            // A full final payload still holds the stream. next_frame reports End before testing age.
+            if max_delay.and_then(|delay| track.stale_at(id.key(), delay)).is_some_and(|at| now >= at) {
+                out.reset(*stream, stream::DELIVERY_TIMEOUT);
+                return Ok(Going::Over);
+            }
             let mut probe = Cursor::new(id.key(), *next);
             return match track.next_frame(&mut probe, now, max_delay) {
                 Step::End(End::Incomplete(Cause::Truncated)) | Step::Evicted { .. } => {

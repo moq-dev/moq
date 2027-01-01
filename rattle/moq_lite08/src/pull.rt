@@ -181,6 +181,15 @@ impl Tracked {
         self.accounted.gaps(&(self.start_floor..end)).next().is_none()
     }
 
+    /// Grace bounds a missing stream. Time spent reading a lane or waiting for local credit never counts.
+    pub(crate) fn check_grace(&mut self, now: Instant) {
+        if !self.lanes.is_empty() || self.pause != Pause::None {
+            self.grace_at = None;
+        } else if self.grace_at.is_none() && self.is_bounded() && !self.mode.is_info() && (self.control_ended || self.ending.is_some()) {
+            self.grace_at = Some(now.saturating_add(FIN_GRACE));
+        }
+    }
+
     /// Whether this subscription has completely finished and can be retired.
     pub(crate) fn is_complete(&self) -> bool {
         if self.facts.is_none() || !self.lanes.is_empty() {

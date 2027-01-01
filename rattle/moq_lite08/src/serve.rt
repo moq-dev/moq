@@ -470,13 +470,7 @@ impl Sending {
         now: Instant,
         out: &mut T,
     ) -> Going {
-        // Check Max Delay expiration and live retraction BEFORE flow control or buffered payload pieces,
-        // because stream resets (`OLD` / `SKIP`) do not consume send credit.
-        if let (Some(delay), Some(src)) = (max_delay, source) {
-            if is_expired(self.key, delay, src, now) {
-                return Going::Lost(StreamError::Old);
-            }
-        }
+        // A retraction can reset a stream even when no more payload fits.
         if matches!(self.feed, Feed::Live) && (self.half.is_full(out) || !self.left.is_empty()) {
             if let Some(src) = source {
                 if matches!(src.next_frame(self.key, self.at.next, now, max_delay), Got::Skipped) {
@@ -1034,11 +1028,6 @@ impl Serve {
         first
     }
 
-    /// Convenience wrapper over [`Serve::deadline`] for a live [`Line`].
-    pub fn due(&self, line: &Line) -> Option<Instant> {
-        self.deadline(Some(Source::Line(line)))
-    }
-
     /// Advances this subscription one step. Checks the active `ScopeView` permit before any outgoing write.
     pub fn next<T: Transport>(
         &mut self,
@@ -1440,6 +1429,53 @@ impl Work {
         Served::Again
     }
 
+    /// Release a stale stream without spending control credit. Its drop waits with the other
+    /// bounded notifications until the subscription stream is writable.
+    fn expire<T: Transport>(&mut self, stock: &mut Stock<'_, '_>, streams: &mut Streams, out: &mut T) -> bool {
+        let Some(source) = stock.source else { return false };
+        if self.max_delay.is_none() || self.live_threshold.is_none() || self.end.is_snapshot() {
+            return false;
+        }
+        let now = stock.desk.now;
+        let live_low = self.live.as_ref().map(|r| r.low());
+        let expired = self.sending.iter().position(|it| !it.is_historical_live && self.expired(it.key, &source, now));
+        if let Some(at) = expired {
+            if let Some(sending) = self.sending.remove(at) {
+                let (half, key, prev, _) = sending.release_data(stock.coalescer, stock.desk.slab);
+                streams.release(half.stream());
+                half.reset(&StreamError::Old, out);
+                self.drop_group(prev, key, Reason::Retryable, live_low);
+                return true;
+            }
+        }
+        for live in [true, false] {
+            let pending = if live { &self.pending_live } else { &self.pending_past };
+            if pending.as_ref().is_some_and(|it| !it.is_historical_live && self.expired(it.key, &source, now)) {
+                let pending = if live { self.pending_live.take() } else { self.pending_past.take() };
+                if let Some(ready) = pending {
+                    let key = ready.key;
+                    let prev = ready.prev;
+                    ready.release(stock.coalescer, stock.desk.slab);
+                    streams.clear_wait_tier(self.id, live);
+                    self.drop_group(prev, key, Reason::Retryable, live_low);
+                    return true;
+                }
+            }
+        }
+        if let Some((id, _)) = self.parked_live {
+            if self.expired(id.key(), &source, now) {
+                self.parked_live = None;
+                self.drop_group(wire_prev(id.prev()), id.key(), Reason::Retryable, live_low);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn expired(&self, key: u64, source: &Source<'_>, now: Instant) -> bool {
+        self.max_delay_for(key).is_some_and(|delay| is_expired(key, delay, source, now))
+    }
+
     fn next<T: Transport>(
         &mut self,
         pass: &Pass<'_>,
@@ -1447,6 +1483,9 @@ impl Work {
         streams: &mut Streams,
         out: &mut T,
     ) -> Served {
+        if self.expire(stock, streams, out) {
+            return Served::Again;
+        }
         let Some(half) = &self.half else { return Served::Over };
         if half.is_full(out) || self.waits {
             return Served::Pending;
@@ -1468,19 +1507,6 @@ impl Work {
         if let Some(facts) = stock.facts {
             // Try to open any waiting live group first, then any waiting historical/past group.
             if let Some(ready) = self.pending_live.take() {
-                let expired = !ready.is_historical_live
-                    && self.max_delay_for(ready.key).is_some_and(|delay| {
-                        stock.source.is_some_and(|src| is_expired(ready.key, delay, &src, stock.desk.now))
-                    });
-                if expired {
-                    let key = ready.key;
-                    let prev = ready.prev;
-                    ready.release(stock.coalescer, stock.desk.slab);
-                    streams.clear_wait_tier(self.id, true);
-                    let live_low = self.live.as_ref().map(|r| r.low());
-                    self.drop_group(prev, key, Reason::Retryable, live_low);
-                    return Served::Again;
-                }
                 if self.try_open(ready, facts, stock.coalescer, stock.desk.slab, streams, out) {
                     is_busy = true;
                 }
@@ -1488,19 +1514,6 @@ impl Work {
                 streams.clear_wait_tier(self.id, true);
             }
             if let Some(ready) = self.pending_past.take() {
-                let expired = !ready.is_historical_live
-                    && self.max_delay_for(ready.key).is_some_and(|delay| {
-                        stock.source.is_some_and(|src| is_expired(ready.key, delay, &src, stock.desk.now))
-                    });
-                if expired {
-                    let key = ready.key;
-                    let prev = ready.prev;
-                    ready.release(stock.coalescer, stock.desk.slab);
-                    streams.clear_wait_tier(self.id, false);
-                    let live_low = self.live.as_ref().map(|r| r.low());
-                    self.drop_group(prev, key, Reason::Retryable, live_low);
-                    return Served::Again;
-                }
                 if self.try_open(ready, facts, stock.coalescer, stock.desk.slab, streams, out) {
                     is_busy = true;
                 }
@@ -2176,13 +2189,6 @@ impl Work {
         if let Some((id, first)) = self.parked_live {
             let key = id.key();
             let live_low = self.live.as_ref().map(|r| r.low());
-            if let Some(delay) = self.max_delay_for(key) {
-                if is_expired(key, delay, &source, stock.desk.now) {
-                    self.parked_live = None;
-                    self.drop_group(wire_prev(id.prev()), key, Reason::Retryable, live_low);
-                    return Served::Again;
-                }
-            }
             let track = source.track();
             match track.and_then(|t| t.frames(key)) {
                 Some((_, next)) if next >= first => {

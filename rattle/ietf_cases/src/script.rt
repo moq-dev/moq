@@ -298,7 +298,7 @@ pub fn nets(bytes: &[u8]) -> u64 {
                 };
                 let node = if script.flag() { 3 } else { 2 };
                 let end = if script.below(4) == 0 { Some(script.byte() as u64 % 40) } else { None };
-                net.take(Op::Read { node, reader: readers, path: cam(), name: name(false), start, end, priority: 0 });
+                net.take(Op::Read { node, reader: readers, path: cam(), name: name(false), start, end, priority: 0, max_delay_ms: None });
                 readers = readers.saturating_add(1);
             }
             5 => {

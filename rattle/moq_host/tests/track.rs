@@ -267,7 +267,12 @@ fn peek_frame_is_non_consuming_across_live_and_held() {
 
 	assert_eq!(track.append(1, 42, b"zip", Some(999), NOW), Wrote::Kept);
 	// Repeated peeks return the exact same metadata without advancing past frame 0.
-	let expected = Peek::Frame { index: 0, ts: 42, size: 3, inflated_size: Some(999) };
+	let expected = Peek::Frame {
+		index: 0,
+		ts: 42,
+		size: 3,
+		inflated_size: Some(999),
+	};
 	assert_eq!(track.peek_frame(reader, 1, NOW), expected);
 	assert_eq!(track.peek_frame(reader, 1, NOW), expected);
 
@@ -275,25 +280,42 @@ fn peek_frame_is_non_consuming_across_live_and_held() {
 	let mut bytes = Vec::new();
 	assert_eq!(
 		track.read(reader, 1, NOW, &mut bytes),
-		Read::Frame { index: 0, ts: 42, inflated_size: Some(999) }
+		Read::Frame {
+			index: 0,
+			ts: 42,
+			inflated_size: Some(999)
+		}
 	);
 	assert_eq!(bytes, b"zip");
 	assert_eq!(track.peek_frame(reader, 1, NOW), Peek::Pending);
 
 	track.end(1, Finish::Whole { end_ts: Some(50) }, NOW);
-	let expected_end = Peek::End { is_complete: true, end_ts: Some(50) };
+	let expected_end = Peek::End {
+		is_complete: true,
+		end_ts: Some(50),
+	};
 	assert_eq!(track.peek_frame(reader, 1, NOW), expected_end);
 	assert_eq!(track.peek_frame(reader, 1, NOW), expected_end);
 	bytes.clear();
 	assert_eq!(
 		track.read(reader, 1, NOW, &mut bytes),
-		Read::End { is_complete: true, end_ts: Some(50) }
+		Read::End {
+			is_complete: true,
+			end_ts: Some(50)
+		}
 	);
 	assert_eq!(track.peek_frame(reader, 1, NOW), Peek::Lost);
 
 	// Part B: Cached (Held) group for a late subscriber.
 	let late = track
-		.subscribe(&mut origin, Want { start: Since::Oldest, ..LIVE }, NOW)
+		.subscribe(
+			&mut origin,
+			Want {
+				start: Since::Oldest,
+				..LIVE
+			},
+			NOW,
+		)
 		.expect("late reader");
 	let got = loop {
 		match track.poll(late, NOW) {
@@ -307,7 +329,11 @@ fn peek_frame_is_non_consuming_across_live_and_held() {
 	bytes.clear();
 	assert_eq!(
 		track.read(late, 1, NOW, &mut bytes),
-		Read::Frame { index: 0, ts: 42, inflated_size: Some(999) }
+		Read::Frame {
+			index: 0,
+			ts: 42,
+			inflated_size: Some(999)
+		}
 	);
 	assert_eq!(bytes, b"zip");
 	assert_eq!(track.peek_frame(late, 1, NOW), expected_end);
@@ -315,7 +341,10 @@ fn peek_frame_is_non_consuming_across_live_and_held() {
 	bytes.clear();
 	assert_eq!(
 		track.read(late, 1, NOW, &mut bytes),
-		Read::End { is_complete: true, end_ts: Some(50) }
+		Read::End {
+			is_complete: true,
+			end_ts: Some(50)
+		}
 	);
 	assert_eq!(track.peek_frame(late, 1, NOW), Peek::Lost);
 
@@ -335,6 +364,10 @@ fn origin_number_bounds_unpinned_and_preserves_open_tracks() {
 		let name = format!("unused-{i}");
 		allocated.push(origin.number("room", "cam", &name).expect("unpinned number"));
 	}
+	// The oldest of the last 64 gets a fresh lifetime when looked up again.
+	assert_eq!(origin.latest_number("room", "unused-36"), Some(allocated[36]));
+	origin.number("room", "cam", "another").unwrap();
+	assert_eq!(origin.number("room", "cam", "unused-36"), Some(allocated[36]));
 	// Open track kept its exact number.
 	assert_eq!(origin.number("room", "cam", "open"), Some(open_num));
 	// Most recent unpinned entry is still within the cap and keeps its number.

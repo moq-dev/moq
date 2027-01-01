@@ -1781,9 +1781,19 @@ fn slow_subscriber_caps_live_sending_streams_and_honors_max_age() {
 		peer.look(&mut air);
 		assert_eq!(peer.kinds(sub), [SUBSCRIBE_OK], "draft {draft}");
 
-		// Open 48 live groups with 300-byte frames (> port WINDOW = 200 B) WITHOUT calling `peer.look()`
-		// so send windows fill up and `Serve::sending` holds stalled uni streams.
-		// Track active (opened minus already-reset) concurrent streams on every step.
+		// A local reader with a delay lets the ring grow past its default 32 groups.
+		// Otherwise eviction alone also limits the number of stalled streams to 32.
+		air.does(Op::Read {
+			node: 0,
+			reader: 1,
+			path: air::PATH.into(),
+			name: VIDEO.into(),
+			start: Join::Latest,
+			end: None,
+			priority: 0,
+			max_delay_ms: Some(500),
+		});
+		air.run();
 		let big = vec![0xab; 300];
 		let mut max_concurrent = 0usize;
 		let mut active = BTreeSet::new();
@@ -1794,7 +1804,9 @@ fn slow_subscriber_caps_live_sending_streams_and_honors_max_age() {
 		}
 
 		// Inspect queued acts: concurrent open streams at any point must never exceed MAX_SENDING (32).
-		let Reply::Peer { streams, .. } = air.op(Op::PeerGot { wire: peer.wire }) else { panic!() };
+		let Reply::Peer { streams, .. } = air.op(Op::PeerGot { wire: peer.wire }) else {
+			panic!()
+		};
 		for (s, act) in &streams {
 			match act {
 				Act::Open { is_bidi: false } => {
@@ -1807,23 +1819,18 @@ fn slow_subscriber_caps_live_sending_streams_and_honors_max_age() {
 				_ => {}
 			}
 		}
-		assert!(
-			active.len() <= 32,
-			"draft {draft}: expected at most MAX_SENDING (32) active stalled live streams, got {}",
-			active.len()
-		);
-		assert!(
-			max_concurrent <= 32 || streams.iter().any(|(_, act)| matches!(act, Act::Reset(_))),
-			"draft {draft}: max_concurrent={max_concurrent}"
-		);
+		assert_eq!(active.len(), 32, "draft {draft}");
+		assert_eq!(max_concurrent, 32, "draft {draft}");
 
 		// Now advance past max_age (500ms) while keeping streams stalled, then open group 49.
-		// Stalled streams must reset with DELIVERY_TIMEOUT (0x3) instead of waiting for send credit.
+		// Stalled streams must reset with DELIVERY_TIMEOUT (0x2) instead of waiting for send credit.
 		air.op(Op::Advance(600));
 		air.open(49);
 		air.write(49, piece(49, b"fresh", None));
 		air.run();
-		let Reply::Peer { streams: after, .. } = air.op(Op::PeerGot { wire: peer.wire }) else { panic!() };
+		let Reply::Peer { streams: after, .. } = air.op(Op::PeerGot { wire: peer.wire }) else {
+			panic!()
+		};
 		let resets: Vec<u64> = after
 			.iter()
 			.filter_map(|(_, act)| match act {
@@ -1867,6 +1874,42 @@ fn timed_track_subscribe_ok_largest_handles_tied_timestamps() {
 		assert!(
 			body.windows(2).any(|w| w == [10, 95]),
 			"draft {draft}: expected largest location (group=10, object=95) in SUBSCRIBE_OK body {body:x?}"
+		);
+		air.close();
+	}
+}
+
+#[test]
+fn a_full_stream_expires_even_after_the_last_frame_was_queued() {
+	for draft in few(DRAFTS) {
+		let mut air = Air::empty(draft);
+		air.node(false);
+		air.make(
+			VIDEO,
+			air::Shape {
+				max_age: Some(500),
+				..untimed()
+			},
+		);
+		air.publish();
+		let mut peer = Peer::new(&mut air, 0, draft, true, false);
+		let sub = peer.ask(&mut air, &subscribe(draft, 0));
+		peer.look(&mut air);
+		assert_eq!(peer.kinds(sub), [SUBSCRIBE_OK]);
+		air.open(1);
+		air.write(1, piece(1, &[0xab; 200], None));
+		air.run();
+		air.end(1, air::Finish::Whole { end_ts: None });
+		air.open(2);
+		air.run();
+		air.op(Op::Advance(501));
+		air.run();
+		let Reply::Peer { streams, .. } = air.op(Op::PeerGot { wire: peer.wire }) else {
+			panic!()
+		};
+		assert!(
+			streams.iter().any(|(_, act)| matches!(act, Act::Reset(2))),
+			"{streams:?}"
 		);
 		air.close();
 	}

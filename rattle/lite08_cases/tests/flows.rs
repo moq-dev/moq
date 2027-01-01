@@ -2608,8 +2608,21 @@ fn serve_deadline_tracks_stop_grace_and_stalled_max_delay() {
 		net.ask(tap, subscribe(1));
 		net.run();
 		let live_stream = asked(&net, up);
-		net.tap(up, Do::Say { stream: live_stream, bytes: sub_ok(Some(1), None, None, Some(1)), is_last: false });
-		net.tap(up, Do::Push { bytes: mesh_group_one_frame(0, 1, None, 1), is_last: true });
+		net.tap(
+			up,
+			Do::Say {
+				stream: live_stream,
+				bytes: sub_ok(Some(1), None, None, Some(1)),
+				is_last: false,
+			},
+		);
+		net.tap(
+			up,
+			Do::Push {
+				bytes: mesh_group_one_frame(0, 1, None, 1),
+				is_last: true,
+			},
+		);
 		net.run();
 
 		// Now subscribe to future-bounded [1, 5): attaches to live line because live_key (1) < end (5).
@@ -2624,7 +2637,13 @@ fn serve_deadline_tracks_stop_grace_and_stalled_max_delay() {
 		// Advance clock by 100ms, then upstream sends group 5 with `Prev::Unknown` (leaving [2, 5) unproven!).
 		net.op(0, Op::Advance(100));
 		let g5_unknown = mock_mesh_group(&mut net, 0, 5, None, 5, true);
-		net.tap(up, Do::Push { bytes: g5_unknown, is_last: true });
+		net.tap(
+			up,
+			Do::Push {
+				bytes: g5_unknown,
+				is_last: true,
+			},
+		);
 		net.run();
 		let deadline_after = match &net.ends[0] {
 			Peer::Node(node) => node.deadline(),
@@ -2638,7 +2657,10 @@ fn serve_deadline_tracks_stop_grace_and_stalled_max_delay() {
 		// Advancing past STOP_GRACE finishes the future-bounded subscription instead of hanging forever.
 		net.op(0, Op::Advance(1_000));
 		net.run();
-		assert!(net.finished(tap, 7).is_some(), "future-bounded sub must finish after STOP_GRACE");
+		assert!(
+			net.finished(tap, 7).is_some(),
+			"future-bounded sub must finish after STOP_GRACE"
+		);
 		net.assert_open();
 		net.close();
 	}
@@ -2652,7 +2674,15 @@ fn serve_deadline_tracks_stop_grace_and_stalled_max_delay() {
 		// Subscribe with max_delay = 500ms (500_000_000 ns).
 		net.ask(
 			tap,
-			subscribe_full(8, Start::Key(1), End::None, Mode::Payload, Order::Ascending, 0, Some(500)),
+			subscribe_full(
+				8,
+				Start::Key(1),
+				End::None,
+				Mode::Payload,
+				Order::Ascending,
+				0,
+				Some(500),
+			),
 		);
 		net.run();
 		assert_eq!(net.live(tap, 8)[&1].next, 1);
@@ -2666,17 +2696,29 @@ fn serve_deadline_tracks_stop_grace_and_stalled_max_delay() {
 			Peer::Node(node) => node.deadline(),
 			_ => unreachable!(),
 		};
-		assert_eq!(d1, Some(BASE + 700_000_001), "strict > delay deadline must be BASE + 200ms + 500ms + 1ns");
+		assert_eq!(
+			d1,
+			Some(BASE + 700_000_001),
+			"strict > delay deadline must be BASE + 200ms + 500ms + 1ns"
+		);
 
 		// Advance to BASE+700ms (exact equality, NOT > 500ms): group 1 must still be open!
 		net.op(0, Op::Advance(500));
 		net.run();
-		assert_eq!(net.live(tap, 8)[&1].end, None, "group 1 must not expire at exact == max_delay");
+		assert_eq!(
+			net.live(tap, 8)[&1].end,
+			None,
+			"group 1 must not expire at exact == max_delay"
+		);
 
 		// Advance by 1ms (BASE+701ms > BASE+700_000_001ns): group 1 must now be reset with TOO_FAR_BEHIND.
 		net.op(0, Op::Advance(1));
 		net.run();
-		assert_eq!(net.live(tap, 8)[&1].end, Some(Finish::Cut), "group 1 must expire past max_delay");
+		assert_eq!(
+			net.live(tap, 8)[&1].end,
+			Some(Finish::Cut),
+			"group 1 must expire past max_delay"
+		);
 		net.assert_open();
 		net.close();
 	}
@@ -2693,8 +2735,21 @@ fn bounded_subscribe_post_fin_grace_deadline_and_timeout() {
 	net.run();
 	let stream = asked(&net, up);
 	// Upstream sends SUBSCRIBE_OK { start: 1, end: 3, largest: 2 } + control FIN, and only group 1 (never sending group 2).
-	net.tap(up, Do::Say { stream, bytes: sub_ok(Some(1), Some(3), None, Some(2)), is_last: true });
-	net.tap(up, Do::Push { bytes: mesh_group_one_frame(0, 1, None, 0xaa), is_last: true });
+	net.tap(
+		up,
+		Do::Say {
+			stream,
+			bytes: sub_ok(Some(1), Some(3), None, Some(2)),
+			is_last: true,
+		},
+	);
+	net.tap(
+		up,
+		Do::Push {
+			bytes: mesh_group_one_frame(0, 1, None, 0xaa),
+			is_last: true,
+		},
+	);
 	net.run();
 
 	// Relay must still be waiting for group 2 and expose the 5s FIN_GRACE deadline.
@@ -2704,7 +2759,11 @@ fn bounded_subscribe_post_fin_grace_deadline_and_timeout() {
 		Peer::Node(node) => node.deadline(),
 		_ => unreachable!(),
 	};
-	assert_eq!(grace, Some(BASE + 5_000_000_000), "relay must expose 5s FIN_GRACE deadline after control FIN");
+	assert_eq!(
+		grace,
+		Some(BASE + 5_000_000_000),
+		"relay must expose 5s FIN_GRACE deadline after control FIN"
+	);
 
 	// Advancing 4999ms does NOT trip the grace timer yet (only the original upstream request exists).
 	net.op(0, Op::Advance(4_999));
@@ -2718,14 +2777,124 @@ fn bounded_subscribe_post_fin_grace_deadline_and_timeout() {
 	net.op(0, Op::Advance(1));
 	net.run();
 	let asked_after = count(net.notes(up), |n| matches!(n, Note::Asked { .. }));
-	assert_eq!(asked_after, 2, "FIN_GRACE expiry must fail the wedged pull and retry group 2");
+	assert_eq!(
+		asked_after, 2,
+		"FIN_GRACE expiry must fail the wedged pull and retry group 2"
+	);
 	let retry_stream = asked(&net, up);
 	assert_ne!(retry_stream, stream);
 	// Upstream drops [2, 3) on the retry -> downstream bounded pull finishes cleanly instead of wedging forever.
 	let retry_body = [sub_ok(Some(2), Some(3), None, Some(2)), sub_drop(2, 3, false)].concat();
-	net.tap(up, Do::Say { stream: retry_stream, bytes: retry_body, is_last: true });
+	net.tap(
+		up,
+		Do::Say {
+			stream: retry_stream,
+			bytes: retry_body,
+			is_last: true,
+		},
+	);
 	net.run();
-	assert!(net.finished(tap, 7).is_some(), "downstream bounded pull must complete cleanly after retry");
+	assert!(
+		net.finished(tap, 7).is_some(),
+		"downstream bounded pull must complete cleanly after retry"
+	);
+	net.assert_open();
+	net.close();
+}
+
+#[test]
+fn a_group_still_being_read_defers_the_missing_group_deadline() {
+	let (mut net, up, tap) = below_a_tap();
+	net.ask(tap, pull(7, Start::Key(1), End::BeforeKey(3)));
+	net.run();
+	let stream = asked(&net, up);
+	net.tap(
+		up,
+		Do::Say {
+			stream,
+			bytes: sub_ok(Some(1), Some(3), None, Some(2)),
+			is_last: true,
+		},
+	);
+	net.run();
+	let mut group = mesh_group_one_frame(0, 1, None, 42);
+	group.pop(); // GROUP_END comes after the reader drains the payload.
+	let lane = net.ask(
+		up,
+		Do::Push {
+			bytes: group,
+			is_last: false,
+		},
+	);
+	net.run();
+	let deadline = |net: &Net| match &net.ends[0] {
+		Peer::Node(node) => node.deadline(),
+		_ => unreachable!(),
+	};
+	assert_eq!(deadline(&net), None);
+	net.op(0, Op::Advance(6_000));
+	net.run();
+	assert_eq!(count(net.notes(up), |n| matches!(n, Note::Asked { .. })), 1);
+	net.tap(
+		up,
+		Do::Say {
+			stream: lane,
+			bytes: vec![0],
+			is_last: true,
+		},
+	);
+	net.run();
+	assert_eq!(deadline(&net), Some(1_011_000_000_000));
+	net.op(0, Op::Advance(5_000));
+	net.run();
+	assert_eq!(count(net.notes(up), |n| matches!(n, Note::Asked { .. })), 2);
+	net.close();
+}
+
+#[test]
+fn expired_groups_reset_before_subscribe_credit_returns() {
+	let mut net = Net::publisher(plain());
+	net.group(1);
+	net.frames(1, 1);
+	let tap = viewer(&mut net, 0);
+	let link = net.links[net.link_of(tap)].names[0];
+	let stream = net.ask(
+		tap,
+		subscribe_full(
+			7,
+			Start::Latest,
+			End::None,
+			Mode::Payload,
+			Order::Ascending,
+			0,
+			Some(100),
+		),
+	) ^ 1;
+	net.run();
+	assert_eq!(net.live(tap, 7)[&1].next, 1);
+	net.op(
+		0,
+		Op::BlockStream {
+			link,
+			stream,
+			blocked: true,
+		},
+	);
+	net.whole(2, 1);
+	net.op(0, Op::Advance(101));
+	net.run();
+	assert_eq!(net.live(tap, 7)[&1].end, Some(Finish::Cut));
+	assert!(net.drops(tap, 7).is_empty());
+	net.op(
+		0,
+		Op::BlockStream {
+			link,
+			stream,
+			blocked: false,
+		},
+	);
+	net.run();
+	assert_eq!(net.drops(tap, 7), [(1, 2, false)]);
 	net.assert_open();
 	net.close();
 }
