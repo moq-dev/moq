@@ -2,6 +2,13 @@ use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 
 #[test]
+fn single_segment_does_not_attach_gso_metadata() {
+	assert_eq!(gso_segment(true, 1, 1200), None);
+	assert_eq!(gso_segment(true, 2, 1200), Some(1200));
+	assert_eq!(gso_segment(true, 2, usize::from(u16::MAX) + 1), None);
+}
+
+#[test]
 #[tracing_test::traced_test]
 fn throttles_truncated_receives_and_reports_suppressed_drops() {
 	let mut clock = kio::clock::Manual::new();
@@ -43,6 +50,34 @@ fn throttles_truncated_receives_and_reports_suppressed_drops() {
 		);
 		Ok(())
 	});
+}
+
+#[test]
+fn oneshot_zero_source_port_is_dropped() {
+	let warnings = RecvWarnings::default();
+	let mut one: OneshotRecv = unsafe { std::mem::zeroed() };
+	let addr = libc::sockaddr_in {
+		sin_family: libc::AF_INET as _,
+		sin_port: 0,
+		sin_addr: libc::in_addr {
+			s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+		},
+		sin_zero: [0; 8],
+	};
+	unsafe { (&raw mut one.name).cast::<libc::sockaddr_in>().write(addr) };
+	one.hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as _;
+	one.hdr.msg_controllen = 0;
+	let cqe = Cqe {
+		user_data: 0,
+		result: 1,
+		flags: 0,
+	};
+	assert!(
+		on_recv_oneshot(&warnings, one, cqe, kio::clock::Instant::ZERO)
+			.unwrap()
+			.1
+			.is_none()
+	);
 }
 
 /// One `UDP_GRO` control message carrying `size`.

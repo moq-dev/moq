@@ -3,7 +3,7 @@
 #[cfg(feature = "watch")]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// A group of TLS reloads driven explicitly, without filesystem watches or a runtime.
 ///
@@ -28,7 +28,7 @@ impl ReloadTrigger {
 	pub fn reload(&self) {
 		// No registry lock across user code or file reads. Keep only the callback
 		// alive during a call, so a dropped watcher can't be called again meanwhile.
-		let callbacks = self.callbacks.lock().unwrap().clone();
+		let callbacks = self.callbacks.lock().unwrap_or_else(PoisonError::into_inner).clone();
 		for callback in callbacks {
 			if let Some(changed) = callback.upgrade().map(|entry| entry.changed.clone()) {
 				changed();
@@ -70,7 +70,7 @@ impl Watcher {
 		let entry = Arc::new(Registration {
 			changed: Arc::new(changed),
 		});
-		let mut callbacks = trigger.callbacks.lock().unwrap();
+		let mut callbacks = trigger.callbacks.lock().unwrap_or_else(PoisonError::into_inner);
 		callbacks.retain(|callback| callback.strong_count() != 0);
 		callbacks.push(Arc::downgrade(&entry));
 		Self {
@@ -450,3 +450,20 @@ fn is_reload_trigger(kind: &notify::EventKind) -> bool {
 
 #[cfg(all(test, feature = "watch"))]
 mod test;
+
+#[cfg(test)]
+mod poison_test {
+	use super::*;
+
+	#[test]
+	fn poisoned_callbacks_are_recovered() {
+		let trigger = ReloadTrigger::default();
+		let callbacks = trigger.callbacks.clone();
+		let _ = std::thread::spawn(move || {
+			let _guard = callbacks.lock().unwrap();
+			panic!("poison callback registry");
+		})
+		.join();
+		trigger.reload();
+	}
+}

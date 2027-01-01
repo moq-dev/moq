@@ -137,6 +137,12 @@ describe("QMux01 record framing", () => {
 		}
 	});
 
+	test("datagram records the encoded length-varint width", () => {
+		const body = new Uint8Array([0x31, 0x40, 0x08, 1, 2, 3, 4, 5, 6, 7, 8]);
+		const [frame] = Frame.decodeRecord(body) as Frame.Datagram[];
+		expect(frame.wireLength).toBe(11);
+	});
+
 	test("max_datagram_frame_size transport parameter round-trips", () => {
 		const params: Frame.Any = {
 			type: "transport_parameters",

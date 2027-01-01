@@ -1141,9 +1141,7 @@ export class Session {
 			if (this.#ourParams.maxDatagramFrameSize === 0n) {
 				throw new Error("received a DATAGRAM but did not advertise datagram support");
 			}
-			const len = frame.data.byteLength;
-			const header = frame.lengthPrefixed === false ? 1 : 1 + VarInt.from(len).size();
-			const frameSize = BigInt(header + len);
+			const frameSize = BigInt(frame.wireLength ?? 1 + frame.data.byteLength);
 			if (frameSize > this.#ourParams.maxDatagramFrameSize) {
 				throw new Error("received a DATAGRAM larger than our advertised max_datagram_frame_size");
 			}

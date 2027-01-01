@@ -65,11 +65,7 @@ impl From<kuic::connection::Error> for Error {
 				code: close.error_code.into_inner(),
 				reason: close.reason,
 			},
-			// A local close reports the code it sent, as the peer sees it.
-			ConnectionError::LocallyClosed { code, reason } => Self::App {
-				code: code.into_inner(),
-				reason,
-			},
+			ConnectionError::LocallyClosed { .. } => Self::Closed,
 			ConnectionError::ConnectionClosed(close) => Self::Transport {
 				code: close.error_code.into(),
 				reason: close.reason,

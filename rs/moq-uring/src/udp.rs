@@ -1271,7 +1271,7 @@ impl TxBuf {
 			to,
 			ecn,
 			src_ip,
-			segment: sock.gso.get().then_some(segment as u16),
+			segment: gso_segment(sock.gso.get(), segments, segment),
 			resent: false,
 			payload,
 		};
@@ -1288,6 +1288,10 @@ impl TxBuf {
 		sock.metrics.tx_datagrams.add(segments as u64);
 		Ok(())
 	}
+}
+
+fn gso_segment(enabled: bool, segments: usize, segment: usize) -> Option<u16> {
+	(enabled && segments > 1 && segment <= usize::from(u16::MAX)).then_some(segment as u16)
 }
 
 impl TxBuf {
@@ -1750,6 +1754,10 @@ fn on_recv_multi(sock: &Rc<SockShared>, cqe: Cqe, now: Instant) -> Result<(u16, 
 		sock.recv_warnings.dropped("unparseable multishot source address", now);
 		return Ok((bid, None));
 	};
+	if from.port() == 0 {
+		sock.recv_warnings.dropped("zero-port multishot source address", now);
+		return Ok((bid, None));
+	}
 	let payload = out.payload_data();
 	if payload.is_empty() {
 		return Ok((bid, None));
@@ -1796,6 +1804,10 @@ fn on_recv_oneshot(
 		warnings.dropped("unparseable oneshot source address", now);
 		return Ok((bid, None));
 	};
+	if from.port() == 0 {
+		warnings.dropped("zero-port oneshot source address", now);
+		return Ok((bid, None));
+	}
 	if len == 0 {
 		return Ok((bid, None));
 	}

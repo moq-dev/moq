@@ -27,5 +27,5 @@ Public API: none or strictly additive in `kuic-sock`. Wire: none.
 
 ## Related
 
-- [Fix moq-uring handshake errors, single-segment GSO, port-0 drops, kuic-sock panics, and qmux parity](/quest/0.22.0/uring-and-kuic-sock-udp-fixes.md) - immediate bug fixes ahead of `0.23.0` that motivated this consolidation
+- The earlier `0.22.0` transport bug fixes motivated this consolidation.
 - [Spike: unified sans-IO QUIC, HTTP/3 WebTransport, and QMux engine in kuic](/quest/0.23.x/quic-sansio-driver.md) - higher-level driver consolidation

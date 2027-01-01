@@ -283,7 +283,11 @@ fn an_unanswered_dial_times_out() {
 	let result = worker
 		.block_on(async move { quic::client::connect(client_sock, &dial, hole_addr, "localhost").await })
 		.expect("worker");
-	assert!(result.is_err(), "a dial into a black hole must time out");
+	let err = result.expect_err("a dial into a black hole must time out");
+	use moq_net::transport::Error as _;
+	assert!(matches!(err, quic::Error::TimedOut));
+	assert_eq!(err.close_kind(), moq_net::transport::CloseKind::IdleTimeout);
+	assert_eq!(err.session_error(), None);
 }
 
 /// A dial to an address the host cannot route fails at once with

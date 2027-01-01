@@ -176,6 +176,8 @@ export interface Datagram {
 	 * this so the receive path can size the frame exactly for
 	 * `max_datagram_frame_size` validation. Absent (encode side) means `0x31`. */
 	lengthPrefixed?: boolean;
+	/** Total encoded frame length, including the type and any length varint. */
+	wireLength?: number;
 }
 
 export interface TransportParams {
@@ -611,6 +613,7 @@ function decodeQMux(buffer: Uint8Array, records: boolean): Any | null {
 
 /** Decode the next QMux frame, or null for PADDING. `records` is whether the draft has records. */
 function decodeQMuxOne(cursor: Cursor, records: boolean): Any | null {
+	const before = cursor.remaining;
 	const frameType = cursor.varint();
 	const streamId = () => new Stream.Id(new VarInt(cursor.varint()));
 
@@ -697,12 +700,24 @@ function decodeQMuxOne(cursor: Cursor, records: boolean): Any | null {
 
 	// DATAGRAM without length - payload runs to the end of the record
 	if (frameType === 0x30n) {
-		return { type: "datagram", data: own(cursor.take(cursor.remaining)), lengthPrefixed: false };
+		const remaining = cursor.remaining;
+		return {
+			type: "datagram",
+			data: own(cursor.take(remaining)),
+			lengthPrefixed: false,
+			wireLength: before - cursor.remaining,
+		};
 	}
 
 	// DATAGRAM with length
 	if (frameType === 0x31n) {
-		return { type: "datagram", data: own(cursor.take(Number(cursor.varint()))), lengthPrefixed: true };
+		const length = Number(cursor.varint());
+		return {
+			type: "datagram",
+			data: own(cursor.take(length)),
+			lengthPrefixed: true,
+			wireLength: before - cursor.remaining,
+		};
 	}
 
 	throw new TransportError(

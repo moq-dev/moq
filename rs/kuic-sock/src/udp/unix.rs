@@ -163,6 +163,7 @@ impl UdpSocketState {
 
 	/// Sends a [`Transmit`] on the given socket without any additional error handling
 	pub fn try_send(&self, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
+		super::validate_segment_size(transmit.segment_size)?;
 		#[cfg(not(any(target_os = "linux", target_os = "android", apple)))]
 		if transmit.interface_index.is_some()
 			&& (is_ipv4(transmit.destination) || cfg!(any(target_os = "redox", target_os = "hurd")))
@@ -445,7 +446,10 @@ fn recv_via_recvmmsg(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [R
 	let mut names = [unsafe { mem::zeroed::<libc::sockaddr_storage>() }; BATCH_SIZE];
 	let mut ctrls = [cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::uninit()); BATCH_SIZE];
 	let mut hdrs = unsafe { mem::zeroed::<[libc::mmsghdr; BATCH_SIZE]>() };
-	let max_msg_count = bufs.len().min(BATCH_SIZE);
+	let max_msg_count = bufs.len().min(meta.len()).min(BATCH_SIZE);
+	if max_msg_count == 0 {
+		return Ok(0);
+	}
 	for i in 0..max_msg_count {
 		prepare_recv(&mut bufs[i], &mut names[i], &mut ctrls[i], &mut hdrs[i].msg_hdr);
 	}
@@ -453,7 +457,7 @@ fn recv_via_recvmmsg(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [R
 		libc::recvmmsg(
 			io.as_raw_fd(),
 			hdrs.as_mut_ptr(),
-			bufs.len().min(BATCH_SIZE) as _,
+			max_msg_count as _,
 			0,
 			ptr::null_mut::<libc::timespec>(),
 		) as isize
@@ -476,6 +480,9 @@ fn recv_via_recvmmsg(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [R
 	apple
 ))]
 pub(crate) fn recv_single(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> io::Result<usize> {
+	if bufs.is_empty() || meta.is_empty() {
+		return Ok(0);
+	}
 	// SAFETY: an all-zero `sockaddr_storage` is a valid value. The kernel writes only the
 	// address's own length, so the rest must be initialized before it is read.
 	let mut name = unsafe { mem::zeroed::<libc::sockaddr_storage>() };
@@ -862,6 +869,11 @@ pub(crate) fn retry_if_interrupted(mut f: impl FnMut() -> isize) -> io::Result<i
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn empty_receive_slices_return_zero() {
+		let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+		assert_eq!(recv_single(SockRef::from(&socket), &mut [], &mut []).unwrap(), 0);
+	}
 	use super::*;
 	use std::{net::UdpSocket, sync::mpsc, thread};
 

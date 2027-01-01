@@ -247,11 +247,24 @@ impl Connecting {
 
 	/// Wait for TLS to authenticate the peer before exposing the connection.
 	pub async fn establish(self) -> Result<Connection, Error> {
-		kio::wait(|waiter| self.0.shared.conn.borrow_mut().poll_connected(waiter)).await?;
-		if self.handshake().deadline.is_some_and(|at| self.0.owner().now() >= at) {
-			return Err(Error::TimedOut);
+		let deadline = self.handshake().deadline;
+		// scan:allow(error-branch, edge): classify the local handshake boundary
+		match kio::wait(|waiter| self.0.shared.conn.borrow_mut().poll_connected(waiter)).await {
+			Ok(()) if deadline.is_some_and(|at| self.0.owner().now() >= at) => Err(Error::TimedOut),
+			Ok(()) => Ok(self.0),
+			Err(kuic::connection::Error::LocallyClosed { .. }) => {
+				let lost = self.0.shared.lost();
+				if matches!(lost, Error::Io(_)) {
+					return Err(lost);
+				}
+				if deadline.is_some_and(|at| self.0.owner().now() >= at) {
+					Err(Error::TimedOut)
+				} else {
+					Err(Error::Closed)
+				}
+			}
+			Err(err) => Err(err.into()),
 		}
-		Ok(self.0)
 	}
 }
 
@@ -282,6 +295,9 @@ pub struct Connection {
 }
 
 impl Connection {
+	pub(crate) fn close_reason(&self) -> Option<Error> {
+		self.shared.closed()
+	}
 	/// Close the connection with a full-width application code.
 	///
 	/// The [`moq_net::transport::poll::Session::close`] surface narrows codes
@@ -572,7 +588,11 @@ pub(crate) async fn establish(shared: Shared, deadline: Option<Instant>) -> Resu
 			return Poll::Ready(Ok(()));
 		}
 		// A failed or refused handshake resolves with the published close.
-		poll_closed(&shared, waiter).map(Err)
+		if expired {
+			Poll::Ready(Err(Error::TimedOut))
+		} else {
+			poll_closed(&shared, waiter).map(Err)
+		}
 	})
 	.await;
 	guard.shared = None;

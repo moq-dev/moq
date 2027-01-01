@@ -133,6 +133,7 @@ impl UdpSocketState {
 
 	/// Sends a [`Transmit`], splitting a batch if the driver rejects segmentation offload.
 	pub fn try_send(&self, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
+		super::validate_segment_size(transmit.segment_size)?;
 		self.send_with(transmit, |t| {
 			send(&socket, t, self.ecn_v4_supported, self.ecn_v6_supported)
 		})
@@ -185,6 +186,9 @@ impl UdpSocketState {
 		bufs: &mut [IoSliceMut<'_>],
 		meta: &mut [RecvMeta],
 	) -> io::Result<usize> {
+		if bufs.is_empty() || meta.is_empty() {
+			return Ok(0);
+		}
 		// we cannot use [`socket2::MsgHdrMut`] as we do not have access to inner field which holds the WSAMSG
 		let mut ctrl_buf = cmsg::Aligned([0; CMSG_LEN]);
 		let mut source: WinSock::SOCKADDR_INET = unsafe { mem::zeroed() };

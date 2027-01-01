@@ -801,7 +801,6 @@ fn close(conn: &Connection, web: Option<&Rc<Web>>, code: u32, reason: &str) {
 	let Some(web) = web else {
 		return conn.close_code(u64::from(code), reason);
 	};
-
 	if !web.set_closed(Error::Closed(code, reason.to_string())) {
 		return;
 	}
@@ -1220,6 +1219,9 @@ async fn read_capsules(web: Rc<Web>, conn: Connection, mut recv: driver_recv::St
 		})
 		.await
 	};
+	if !matches!(read, Ok(Some(_))) && conn.close_reason().is_some() {
+		return;
+	}
 
 	// Without a capsule, the session's error is the code the connection closes with here, unless
 	// it already ended, whose own reason stands.
@@ -1229,16 +1231,34 @@ async fn read_capsules(web: Rc<Web>, conn: Connection, mut recv: driver_recv::St
 			conn.close_code(proto::error_to_http3(code), &reason);
 		}
 		// A FIN without a capsule is a clean close with code 0.
-		Ok(None) => conn.close_code(proto::error_to_http3(0), ""),
+		Ok(None) => {
+			web.set_closed(Error::Closed(0, String::new()));
+			conn.close_code(proto::error_to_http3(0), "");
+		}
 		Err(err) => match recv.reset_code().map(VarInt::into_inner) {
 			// A cancelled request is a clean close, which deployed peers expect as code 0.
-			Some(H3_REQUEST_CANCELLED) => conn.close_code(proto::error_to_http3(0), ""),
+			Some(H3_REQUEST_CANCELLED) => {
+				web.set_closed(Error::Closed(0, String::new()));
+				conn.close_code(proto::error_to_http3(0), "");
+			}
 			Some(code) => {
 				tracing::debug!(code, "CONNECT stream reset");
+				let err = match proto::error_from_http3(code) {
+					Some(code) => Error::Closed(code, String::new()),
+					None => Error::Http3 {
+						code,
+						reason: String::new(),
+					},
+				};
+				web.set_closed(err);
 				conn.close_code(code, "");
 			}
 			None => {
 				tracing::debug!(%err, "failed to read a capsule on the CONNECT stream");
+				web.set_closed(Error::Http3 {
+					code: H3_MESSAGE_ERROR,
+					reason: "malformed capsule".into(),
+				});
 				conn.close_code(H3_MESSAGE_ERROR, "malformed capsule");
 			}
 		},

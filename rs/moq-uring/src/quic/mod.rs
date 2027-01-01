@@ -156,4 +156,11 @@ mod outcome_tests {
 		assert_eq!(outside.session_error(), None);
 		assert_eq!(Error::Reset(u64::MAX).stream_error(), None);
 	}
+
+	#[test]
+	fn socket_and_local_close_errors_have_no_session_code() {
+		assert_eq!(Error::Closed.session_error(), None);
+		assert_eq!(Error::Io("gone".into()).session_error(), None);
+		assert_eq!(Error::TimedOut.session_error(), None);
+	}
 }

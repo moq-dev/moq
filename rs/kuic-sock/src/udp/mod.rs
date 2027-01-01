@@ -204,6 +204,13 @@ impl<'a> Transmit<'a> {
 	}
 }
 
+pub(crate) fn validate_segment_size(size: Option<usize>) -> io::Result<()> {
+	if size.is_some_and(|size| size == 0 || size > usize::from(u16::MAX)) {
+		return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid UDP segment size"));
+	}
+	Ok(())
+}
+
 /// Returns true if the given I/O error corresponds to a message size error
 ///
 /// Useful, for example, after invoking `std::io::Error::last_os_error()`
@@ -334,6 +341,17 @@ mod tests {
 
 	#[test]
 	fn effective_segment_size() {
+		assert_eq!(
+			validate_segment_size(Some(0)).unwrap_err().kind(),
+			io::ErrorKind::InvalidInput
+		);
+		assert_eq!(
+			validate_segment_size(Some(usize::from(u16::MAX) + 1))
+				.unwrap_err()
+				.kind(),
+			io::ErrorKind::InvalidInput
+		);
+		assert!(validate_segment_size(Some(usize::from(u16::MAX))).is_ok());
 		assert_eq!(
 			make_transmit(&[0u8; 10], Some(15)).effective_segment_size(),
 			None,

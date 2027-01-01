@@ -34,7 +34,7 @@ Public API: none (preserving `@moq/qmux` surface). Wire: none.
 
 - [Cut rs/qmux over to rattle/qmux and delete hand-written kuic::connection::mux](/quest/0.24/rattle-qmux/rs-cutover.md) - Rust counterpart completing single-source QMux
 - [Cut @moq/net (js/net) over to Rattle wasm32 or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - establishes the `snek` `wasm32` JS packaging pattern
-- [Fix moq-uring handshake errors, single-segment GSO, port-0 drops, kuic-sock panics, and qmux parity](/quest/0.22.0/uring-and-kuic-sock-udp-fixes.md) - earlier `js/qmux` drift bugs permanently eliminated here
+- The drift behind the earlier `0.22.0` `js/qmux` bugs is permanently eliminated here.
 
 ## Hosts
 
