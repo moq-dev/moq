@@ -1187,21 +1187,21 @@ impl Parts {
                 Reply::Took(self.bridge.frame(source, key, frame, self.monitor.as_mut(), &mut desk))
             }
             Op::EndGroup { source, key, finish } => {
-                self.bridge.end(source, key, finish, &mut desk);
+                self.bridge.end(source, key, finish, self.monitor.as_mut(), &mut desk);
                 Reply::Done
             }
             Op::Skip { source, key, prev } => {
                 if let Some(id) = Id::new(key, live(prev)) {
-                    self.bridge.skip(source, id, &mut desk);
+                    self.bridge.skip(source, id, self.monitor.as_mut(), &mut desk);
                 }
                 Reply::Done
             }
             Op::Drop { source, start, end } => {
-                self.bridge.drop_groups(source, Dropped { start, end, permanent: false }, &mut desk);
+                self.bridge.drop_groups(source, Dropped { start, end, permanent: false }, self.monitor.as_mut(), &mut desk);
                 Reply::Done
             }
             Op::DropPermanent { source, start, end } => {
-                self.bridge.drop_groups(source, Dropped { start, end, permanent: true }, &mut desk);
+                self.bridge.drop_groups(source, Dropped { start, end, permanent: true }, self.monitor.as_mut(), &mut desk);
                 Reply::Done
             }
             Op::Finish { source, last_key } => {

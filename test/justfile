@@ -56,6 +56,7 @@ harness:
     python3 steady/revise.test.py
     ./interop/relay-log.test.sh
     python3 interop/staging.test.py
+    python3 interop/scope.test.py
     python3 ../rs/moq-gst/smoke.test.py
     python3 interop/report.test.py
     python3 interop/tone.test.py
@@ -75,11 +76,14 @@ priming-macos:
 # relay and runs the publisher x subscriber matrix. Default: rust only (fast
 # sanity check). `interop --all` runs the full matrix: rust + python + go +
 # Kotlin + Swift + browser + C++ publish. Everyone subscribes (incl. native node/bun JS, the
-# libmoq C client, and the GStreamer moqsrc plugin). Other flags pass through, e.g.
-# `just test interop --publishers rust,python --subscribers rust,c`.
+# libmoq C client, and the GStreamer moqsrc plugin). `--active` leaves out the frozen Go,
+# Kotlin, and Swift bindings and GStreamer, which Nightly covers. Other flags pass through,
+# e.g. `just test interop --with python,c` or `--publishers rust,python --subscribers rust,c`.
 # Finite track tails run too; `--tail` selects just the CLI FETCH close and Rust/Node/Bun tail checks.
 # `--versions ietf` reruns them with every client pinned to each even moq-transport draft.
-# `--changed BASE` picks clients based on the branch diff. Local `--all` overlaps matrix and tails.
+# `--changed BASE` picks clients based on the branch diff (see interop/scope.py): at most the
+# active ones, plus any frozen client the diff touches. `--print-scope` prints the choice and
+# exits. Local `--all` and `--active` overlap matrix and tails.
 [positional-arguments]
 interop *args:
     bash interop/run.sh "$@"

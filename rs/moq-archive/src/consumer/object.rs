@@ -23,7 +23,7 @@ const CEILING: u64 = crate::layout::OBJECT_CEILING as u64;
 /// The first bytes read of an object for its table. An object names its table's length nowhere,
 /// so the read guesses, then doubles. This holds the table of ten seconds of 30 fps video, about
 /// nine bytes a frame, in one round trip, five times a producer's default object.
-const TABLE_READ: u64 = 4096;
+pub(crate) const TABLE_READ: u64 = 4096;
 
 /// What a [`Shared`] cache entry holds, each evicted on its own.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -179,14 +179,13 @@ fn split(table: &Table, positions: ops::Range<usize>, bytes: Bytes, at: u64) -> 
 		.collect()
 }
 
-/// The table of the object at `path`, which is at most `limit` bytes, and the object's first bytes
-/// it was decoded from: all of them if `whole`, or a prefix never longer than [`CEILING`].
-pub(crate) async fn table<S: ObjectStore>(
+/// The table of the object at `path`, which is at most [`CEILING`] bytes, and the object's first
+/// bytes it was decoded from: all of them if `whole`.
+async fn table<S: ObjectStore>(
 	store: &S,
 	path: &Path,
 	timed: bool,
 	whole: bool,
-	limit: u64,
 ) -> std::result::Result<(Table, BytesMut), Fault> {
 	let mut held = BytesMut::new();
 	let mut next = TABLE_READ;
@@ -202,7 +201,7 @@ pub(crate) async fn table<S: ObjectStore>(
 		};
 		let got = store.get_opts(path, options).await?;
 		let size = got.meta.size;
-		if size > limit || got.range.end > CEILING {
+		if size > CEILING || got.range.end > CEILING {
 			return Err(Fault::Malformed(Error::Table));
 		}
 		held.extend_from_slice(&got.bytes().await?);
@@ -254,7 +253,7 @@ async fn open_indexed<S: ObjectStore>(
 		Ok(Cached::Group(_)) => unreachable!("a table's key holds a table"),
 		Err(missing) => missing,
 	};
-	let (table, held) = table(shared.store.inner(), path, timed, whole, CEILING).await?;
+	let (table, held) = table(shared.store.inner(), path, timed, whole).await?;
 	let found = table.start().map_err(Fault::Malformed)?;
 	if (found.group, found.frame) != start {
 		return Err(Fault::Malformed(Error::Path(path.to_string())));

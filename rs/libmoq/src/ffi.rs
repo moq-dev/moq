@@ -559,17 +559,9 @@ pub fn last_error_ptr() -> *const c_char {
 	})
 }
 
-/// Copy this thread's last protocol error into `out`.
-///
-/// Returns true when the last error was a protocol failure and `out` was written.
-pub fn last_protocol(out: &mut moq_protocol_error) -> bool {
-	LAST_ERROR.with(|cell| match cell.borrow().as_ref().and_then(|err| err.protocol) {
-		Some(protocol) => {
-			*out = protocol;
-			true
-		}
-		None => false,
-	})
+/// This thread's last error's protocol details, or None if it was no protocol failure.
+pub fn last_protocol() -> Option<moq_protocol_error> {
+	LAST_ERROR.with(|cell| cell.borrow().as_ref().and_then(|err| err.protocol))
 }
 
 /// This thread's last error's retry verdict, or None if no error was recorded.

@@ -302,14 +302,16 @@ pub unsafe extern "C" fn moq_audio_encoder_finish(
 ) -> i32 {
 	ffi::enter(move || {
 		let pcm = unsafe { ffi::parse_slice(pcm, pcm_len)? };
-		let discard_padding = unsafe { discard_padding.as_mut() }.ok_or(Error::InvalidPointer)?;
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let discard_padding = unsafe { ffi::out_ptr(discard_padding)? };
 		with(encoder, audio, |audio| {
 			let encoder = audio
 				.encoder
 				.take()
 				.ok_or_else(|| Error::InvalidConfig("the encoder finished".into()))?;
 			let finish = encoder.finish(pcm)?;
-			*discard_padding = finish.discard_padding() as u64;
+			// SAFETY: `out_ptr` validated `discard_padding`, and the caller guarantees it is writable.
+			unsafe { discard_padding.write(finish.discard_padding() as u64) };
 			audio.keep(finish.into_packets())
 		})
 	})

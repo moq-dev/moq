@@ -310,11 +310,20 @@ just test interop
 # Full matrix: rust/python/go/kt/swift/cpp/browser publish and everyone subscribes.
 just test interop --all
 
+# The same without the frozen Go, Kotlin, and Swift bindings or GStreamer, which Nightly covers.
+just test interop --active
+
+# Add clients to Rust, or to --active, on every axis they support.
+just test interop --with python,c
+
 # Pick your own axes:
 just test interop --publishers rust,python --subscribers rust,c,js-native-bun
 
 # Test clients affected since a base, including staged and unstaged changes.
 just test interop --changed origin/main
+
+# Print what a run would select, without building or running it.
+just test interop --changed origin/main --print-scope
 
 # Run the full matrix and tail cases sequentially to diagnose timing or load.
 just test interop --all --serial
@@ -341,13 +350,20 @@ just test media
 Subscriber names: `rust`, `python`, `go`, `kt`, `swift`, `cpp`, `js` (browser), `js-native-node`,
 `js-native-bun`, `c`, `gst`. Publisher names: `rust`, `python`, `go`, `kt`, `swift`, `cpp`, `js`.
 
-The diff-scoped run pairs each affected client with Rust and with any other
-affected clients. It skips the Rust/JS wire preflight for client-only diffs.
-Shared or unclassified changes select the full matrix and preflight, including
-wire, FFI, and gateway changes. A diff limited to `README.md` or Markdown under
-`doc/` and `quest/` skips interop. Runs without `--changed` always run the preflight.
+`--changed` reads the diff with [`scope.py`](scope.py), which selects the widest of:
 
-Local in-tree `--all` builds once and overlaps the matrix and finish cases with
+| Changed | Runs |
+| --- | --- |
+| Anything `moq-ffi`, `libmoq`, or `moq-relay` builds on, other shared code, and any unclassified path | `--active` and the Rust/JS wire preflight, plus each frozen client or GStreamer the diff also touches |
+| One client's own directories | that client, Rust, and any other client touched |
+| Crates outside that closure, such as the gateways (`moq-hls`, `moq-rtmp`, ...) | Rust only |
+| `README.md` or Markdown under `doc/` and `quest/` | nothing |
+
+The crates come from `cargo metadata`, so a new dependency of a binding joins
+`--active` by itself. Only Nightly and an explicit `--all` run every client.
+Runs without `--changed` always run the preflight.
+
+Local in-tree `--all` and `--active` build once and overlap the matrix and finish cases with
 the raw-tail cases. Use `--parallel` to opt in with explicit axes or a client-only
 `--changed BASE` run. The two shards use separate relay endpoints and logs, and
 either shard failing fails the run. Each shard records into the same results file

@@ -98,6 +98,7 @@ class ToolingTests(unittest.TestCase):
             "infra/go/src/worker.test.ts": "",
             "infra/maven/upload.test.py": "",
             "test/interop/staging.test.py": "",
+            "test/interop/scope.test.py": "",
             "test/interop/tone.test.py": "",
             "js/net/src/index.test.ts": "",
         }.items():
@@ -118,6 +119,7 @@ class ToolingTests(unittest.TestCase):
                 "sh/go/wrapper.test.sh",
                 "python3 sh/rs/select.test.py",
                 "python3 test/interop/staging.test.py",
+                "python3 test/interop/scope.test.py",
                 "python3 test/smoke/runner.test.py",
             ],
         )

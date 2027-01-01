@@ -5,15 +5,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use futures_util::stream::BoxStream;
+use futures_util::stream::{self, BoxStream};
 use moq_net::track::Position;
 use object_store::path::Path;
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt};
 
 use super::budget::{MIN, Share};
 use super::track::Newest;
-use crate::consumer::object;
-use crate::layout::{self, End, Name, SkipRecord, Start};
+use crate::consumer::object::TABLE_READ;
+use crate::layout::{self, End, Name, SkipRecord, Start, Summary};
+use crate::store::PART;
 use crate::{Error, ID_MAX, Info, Result, Store};
 
 /// One skip-only record loaded on resume for DVR retention tracking.
@@ -131,8 +132,7 @@ pub(super) async fn load<S: ObjectStore>(store: &Store<S>, share: &Share, dvr: b
 								return Err(Error::Conflict(path.to_string()));
 							}
 							let _charge = share.charge(size as usize).await;
-							let record = SkipRecord::decode(&store.read(&path, size).await?)?;
-							let high = record.skips.last().ok_or(Error::Empty)?.end - 1;
+							let high = SkipRecord::decode_high(&store.read(&path, size).await?)?;
 							track.skips.push(StoredSkip { seq, high });
 						}
 					}
@@ -270,10 +270,9 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, share: &Share, dir: &Path,
 	let next = match objects.last() {
 		Some(&Newest { start, size }) => {
 			let path = crate::path::push(dir, &start.name()?)?;
-			// Its table alone, which fits the charge even if an earlier release stored a larger object.
-			let _charge = share.charge(size.min(MIN) as usize).await;
-			let (table, _) = object::table(store.inner(), &path, timed, false, u64::MAX).await?;
-			if table.start()? != start {
+			let _charge = share.charge(size.min(PART) as usize).await;
+			let table = summary(store, &path, size, timed).await?;
+			if table.start != start {
 				return Err(Error::Path(path.to_string()));
 			}
 			// An end-only object is written immediately after the media it closes.
@@ -281,8 +280,8 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, share: &Share, dir: &Path,
 			// protected boundary by retaining the object at or before frame zero,
 			// then every continuation after it.
 			retained = retained_newest(&objects, start);
-			flushed_high = table.entries.last().map(|entry| entry.sequence);
-			Some(table.next()?)
+			flushed_high = Some(table.last);
+			Some(table.next)
 		}
 		None => None,
 	};
@@ -303,6 +302,36 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, share: &Share, dir: &Path,
 		next_skip: 0,
 		end,
 	}))
+}
+
+/// Summarize the table of the object at `path`, which was listed with `size` bytes, however long it
+/// is: it is read a part at a time, up to [`PART`], with none kept once the next is asked for.
+///
+/// Objects never change, so one of another size is not the one listed. It is refused before its
+/// body is read, which could take more memory than was charged.
+async fn summary<S: ObjectStore>(store: &Store<S>, path: &Path, size: u64, timed: bool) -> Result<Summary> {
+	let parts = stream::try_unfold(0, |from| async move {
+		if from == size {
+			return Ok(None);
+		}
+		// As much again as was read, since the table's length is stored nowhere.
+		let to = size.min(from + from.clamp(TABLE_READ, PART));
+		let options = GetOptions {
+			range: Some(GetRange::Bounded(from..to)),
+			..Default::default()
+		};
+		let part = store.inner().get_opts(path, options).await?;
+		if part.meta.size != size || part.range != (from..to) {
+			return Err(Error::Conflict(path.to_string()));
+		}
+		let bytes = part.bytes().await?;
+		// The store cut the part short, so the next one would not follow it.
+		if bytes.len() as u64 != to - from {
+			return Err(Error::Table);
+		}
+		Ok(Some((bytes, to)))
+	});
+	Summary::read(std::pin::pin!(parts), size, timed).await
 }
 
 /// Number of listed objects protected by the newest split group, including its head.

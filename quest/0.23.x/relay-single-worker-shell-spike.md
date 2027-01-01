@@ -14,7 +14,10 @@ Decided 2026-12-28 (maintainer, `/quest-plan` rewrite spike audit):
 - ✅ Focus strictly on collapsing the 3 QUIC/accept runtime modes onto `1..N` thread-per-core workers (explicitly evaluating retirement of `workers = "shared"` in favor of `workers = 1`), leaving `web.rs` HTTP routes separate (rejected: bundling `/announced` and `/fetch` retirement into this spike; keeping `workers = "shared"` off the table).
 
 Decided 2026-12-29 (maintainer, `/quest-plan` vision/agents audit):
+
 - ✅ On a clear keep verdict with zero public API/config break, land the unified internal worker-shell cutover directly in this PR (deleting the duplicated `uring.rs` / `tokio` accept-shell logic) and file a `0.24` breaking follow-up issue only for retiring `workers = "shared"` (rejected: forbidding prototype merges and forcing a throwaway verdict-only PR).
+
+Note 2027-01-01 (maintainer, `/quest-plan` full off-Rust Rattle/snek roadmap): **transitional `0.23.x` simplification only.** `moq-relay`'s handoff/cluster/drain state machines graduate to native Rattle in [relay-handoff-and-cluster.md](/quest/0.24/rattle-relay-and-client-cores/relay-handoff-and-cluster.md) and the full `moq-relay` server binary moves to native Rattle (`io_uring`, `SCM_RIGHTS`, `Landlock`, `rind-c` TLS) in [native-relay-binary.md](/quest/parked/rattle-native-exit/native-relay-binary.md), retiring this Rust accept shell.
 
 ### Problem baseline (verified on `main`)
 

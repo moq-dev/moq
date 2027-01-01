@@ -1,19 +1,16 @@
-# [M] Spike: unified sans-IO playout, sync, and jitter core in Rattle
+# [M] Build unified sans-IO playout, sync, and jitter core in Rattle
 
 ## Goal
 
-Deliver a measured keep/drop verdict on replacing the repository's divergent hand-written playout, AV-sync, and jitter timing engines (`js/hang`, `js/watch`, `rs/moq-mux`, `rs/moq-audio`, and `rs/moq-watch`) with a single proven sans-IO Rattle state machine (`rattle/playout_clock`) compiled to both Rust (`mir2rs`) and JavaScript (`snek js` `mir2llvm` `wasm32`), and on a clear **keep** verdict land `rattle/playout_clock` wired behind at least one shipped host (`js/watch/src/sync.ts` or `rs/moq-watch`, plus any other hosts that fit cleanly without breaking public APIs) directly in this PR.
+Replace the repository's divergent hand-written playout, AV-sync, and jitter timing engines (`js/hang`, `js/watch`, `rs/moq-mux`, `rs/moq-audio`, and `rs/moq-watch`) starting with a single proven sans-IO Rattle state machine (`rattle/playout_clock`) compiled to both Rust (`mir2rs`) and JavaScript (`snek js` `mir2llvm` `wasm32`), landing `rattle/playout_clock` wired behind at least one shipped host (`js/watch/src/sync.ts` or `rs/moq-watch`, plus any other hosts that fit cleanly without breaking public APIs) directly in this PR.
 
-Non-goals: changing published Rust or JS public APIs (`version.json` `phase = "additive"`); moving audio mixing or WebCodecs decode into Rattle; changing wire or catalog formats.
+Non-goals: changing published Rust or JS public APIs (`version.json` `phase = "additive"`); moving audio mixing or WebCodecs decode into Rattle here (native audio DSP/bus moves in [audio-dsp-and-bus.md](/quest/0.24/rattle-media/audio-dsp-and-bus.md)); changing wire or catalog formats.
 
 ## Plan
 
-Decided 2026-12-28 (maintainer, `/quest-plan` rewrite spike audit):
+Decided 2026-12-28 (maintainer, `/quest-plan` rewrite spike audit) and updated 2026-12-29: originally scoped as a keep/drop evaluation spike that landed directly on keep.
 
-- ✅ Plan as a time-boxed keep/drop evaluation spike in `0.23.x` rather than committing straight to a full multi-crate cutover epic (rejected: full cutover epic now; holding all rewrite spikes in `0.24`; pulling into `0.23` ahead of `0.23.0`).
-
-Decided 2026-12-29 (maintainer, `/quest-plan` vision/agents audit):
-- ✅ On a clear keep verdict with zero public API break, land `rattle/playout_clock` and its first wired host cutover directly in this PR rather than discarding working code and filing a duplicate issue (rejected: forbidding prototype merges and forcing a throwaway verdict-only PR).
+Updated 2027-01-01 (maintainer, `/quest-plan` full off-Rust Rattle/snek roadmap): ✅ convert from a keep/drop spike to a **mandatory native Rattle unification** (no automatic drop exit back to separate Rust/TS sync engines; land `rattle/playout_clock` + first host cutover once the measurable bar below passes, and complete full `moq-watch` / `moq-publish` migration in [watch-and-publish-core.md](/quest/0.24/rattle-media/watch-and-publish-core.md)) (rejected: allowing a drop verdict keeping playout/sync in hand-written Rust and TypeScript).
 
 ### Problem baseline (verified on `main`)
 
@@ -42,12 +39,13 @@ Recent regressions keep repeating across these copies (`#14866` audio outage max
    - **If `cutover-js.md` took the pure-TS contingency** (so no `snek js` `wasm32` packaging pipeline exists in `rattle/` yet): do not build `wasm32` packaging from scratch inside this spike; either park the JS half behind `snek js` availability or record a Rust-only verdict and file the JS evaluation as a follow-up.
    - Prototype wiring the generated core behind one host (`js/watch/src/sync.ts` or `rs/moq-watch`) on the spike branch (never merging breaking API changes) to evaluate ergonomics, FFI/`wasm32` call overhead per frame, and how cleanly `PlaybackMode` collapses existing reactive signals/config knobs.
    - Evaluate whether `moq-mux/src/jitter.rs`'s export clock shares anything useful with this core or should remain a tiny separate recording/export pacer (aligning with [rattle-moq-jitter.md](/quest/0.23.x/rattle-moq-jitter.md)).
-3. **Keep/drop verdict and direct land:**
-   - Report before/after LOC estimate across `js/hang`, `js/watch`, `rs/moq-watch`, `rs/moq-audio`, and `rs/moq-mux`; gzipped `wasm32` delta for `@moq/watch` (when `snek js` is available); per-frame CPU overhead; and proof coverage/runtime.
-   - **On a keep verdict:** land `rattle/playout_clock` and the verified non-breaking host cutover(s) directly in this PR (deleting the superseded internal sync/estimator logic on each cut-over host), filing follow-up issues only for any remaining hosts or `SPEC.md` retirement left out to keep PR size bounded.
-   - **On a drop verdict:** land only the measured verdict (deleting this quest) with no prototype code left behind.
+3. **Measurable bar, escalation exit, and land:**
+   - **Measurable bar:** Per-frame `playout_clock` step overhead `<= 2x` the replaced Rust/TS implementation (and `< 1 us` per frame in Rust release builds), gzipped `@moq/watch` `wasm32` delta `<= 40 KiB` (matching `snek`'s web budget, when `snek js` is active), and zero conformance regression on `doc/concept/audio-jitter/**/*.json`.
+   - **Fail-closed escalation exit:** Do not loop indefinitely or ship a regression past the bar. If bounded iteration misses the CPU or bundle-size bar, stop, record the measurements in the PR, file any needed `kixel-ai/snek` optimization issue, and park behind a `Maintainer:` `## Waiting` decision.
+   - Report before/after LOC across `js/hang`, `js/watch`, `rs/moq-watch`, `rs/moq-audio`, and `rs/moq-mux`; gzipped `wasm32` delta for `@moq/watch` (when `snek js` is available); per-frame CPU overhead; and proof coverage/runtime.
+   - Once the bar passes, land `rattle/playout_clock` and the verified non-breaking host cutover(s) directly in this PR (deleting the superseded internal sync/estimator logic on each cut-over host), leaving full `moq-watch`/`moq-publish` migration to [watch-and-publish-core.md](/quest/0.24/rattle-media/watch-and-publish-core.md).
 
-Public API: none (spike). Wire: none.
+Public API: none (internal engine cutover). Wire: none.
 
 ## Related
 

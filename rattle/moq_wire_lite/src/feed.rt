@@ -75,7 +75,8 @@ pub enum Heard {
 /// One source of a track. It has to be [closed](Feed::close).
 pub struct Feed {
     source: u64,
-    is_latest: bool,
+    /// Where the subscription asked to start, if at a group key (`Start::Position`).
+    requested_from: Option<u64>,
     /// Every group's key is one more than that of the one before it, as before moq-lite-07.
     is_counted: bool,
     described: Option<Described>,
@@ -98,9 +99,13 @@ pub struct Feed {
 
 impl Feed {
     pub fn new(source: u64, start: Start, is_counted: bool) -> Feed {
+        let requested_from = match start {
+            Start::Latest => None,
+            Start::Position { group, .. } => Some(group),
+        };
         Feed {
             source,
-            is_latest: start == Start::Latest,
+            requested_from,
             is_counted,
             described: None,
             live_key: None,
@@ -192,7 +197,7 @@ impl Feed {
         said: Response,
         bridge: &mut TrackBridge,
         routes: &mut RouteNode,
-        monitor: Option<&mut Monitor>,
+        mut monitor: Option<&mut Monitor>,
         desk: &mut Desk<'_>,
     ) -> Heard {
         match said {
@@ -204,7 +209,7 @@ impl Feed {
                     self.largest = Some(group);
                 }
                 self.live_key = Some(match (edge, start) {
-                    (Edge::Largest { group, .. }, None) => Some(group),
+                    (Edge::Largest { group, .. }, None) => Some(self.requested_from.unwrap_or(group)),
                     (Edge::Empty, _) => None,
                     // It brings all from where it starts, which may be before the latest group.
                     (_, start) => start,
@@ -232,12 +237,12 @@ impl Feed {
                         self.named.push(key);
                     }
                 }
-                self.mark(start, end, bridge, desk);
-                bridge.drop_groups(self.source, Dropped { start, end, permanent: false }, desk);
+                self.mark(start, end, bridge, monitor.as_deref_mut(), desk);
+                bridge.drop_groups(self.source, Dropped { start, end, permanent: false }, monitor.as_deref_mut(), desk);
                 self.finish(bridge, monitor, desk);
             }
             Response::Skip { start, end } => {
-                self.skip(start, end, bridge, desk);
+                self.skip(start, end, bridge, monitor.as_deref_mut(), desk);
                 self.finish(bridge, monitor, desk);
             }
         }
@@ -248,7 +253,7 @@ impl Feed {
     ///
     /// Compacts from key 0 so disjoint drops or skips strictly below `live_key` stay bounded by `MAX_TOLD` too, and runs up to
     /// two passes because filling `[0, first_run)` alone only extends the first run without reducing the run count.
-    fn mark(&mut self, start: u64, end: u64, bridge: &mut TrackBridge, desk: &mut Desk<'_>) {
+    fn mark(&mut self, start: u64, end: u64, bridge: &mut TrackBridge, mut monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
         self.told.mark(start, end);
         'compact: for _ in 0..2 {
             if self.told.len() <= MAX_TOLD {
@@ -256,7 +261,7 @@ impl Feed {
             }
             if let Some((start, end)) = self.told.gap(0, u64::MAX) {
                 self.told.mark(start, end);
-                bridge.drop_groups(self.source, Dropped { start, end, permanent: false }, desk);
+                bridge.drop_groups(self.source, Dropped { start, end, permanent: false }, monitor.as_deref_mut(), desk);
             }
         }
     }
@@ -271,7 +276,7 @@ impl Feed {
         }
     }
 
-    fn skip(&mut self, start: u64, end: u64, bridge: &mut TrackBridge, desk: &mut Desk<'_>) {
+    fn skip(&mut self, start: u64, end: u64, bridge: &mut TrackBridge, mut monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
         // One that came, and that isn't whole, is taken back.
         let mut keys: Vec<u64> = Vec::new();
         'cut: for key in self.cut.iter() {
@@ -287,18 +292,18 @@ impl Feed {
         let is_known = !keys.is_empty();
         'keys: for key in keys {
             if let Some(id) = Id::new(key, self.prev(key)) {
-                bridge.skip(self.source, id, desk);
+                bridge.skip(self.source, id, monitor.as_deref_mut(), desk);
             }
         }
         self.proven.skip(start, end);
-        self.mark(start, end, bridge, desk);
+        self.mark(start, end, bridge, monitor.as_deref_mut(), desk);
         if is_known {
             return;
         }
         // Whoever waits for the last of these hears of all that is proven before it.
         let Some(last) = end.checked_sub(1) else { return };
         if let Some(id) = Id::new(last, self.prev(last)) {
-            bridge.skip(self.source, id, desk);
+            bridge.skip(self.source, id, monitor, desk);
         }
     }
 
@@ -316,7 +321,7 @@ impl Feed {
     }
 
     /// A Group Stream began, at this frame of the group.
-    pub fn open(&mut self, key: u64, first: u64, bridge: &mut TrackBridge, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) -> Heard {
+    pub fn open(&mut self, key: u64, first: u64, bridge: &mut TrackBridge, mut monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) -> Heard {
         if self.end.is_some_and(|end| key >= end) {
             return Heard::Violation;
         }
@@ -324,11 +329,11 @@ impl Feed {
             return Heard::Stop;
         }
         let Some(id) = Id::new(key, self.prev(key)) else { return Heard::Violation };
-        self.mark(key, key.saturating_add(1), bridge, desk);
+        self.mark(key, key.saturating_add(1), bridge, monitor.as_deref_mut(), desk);
         self.latest = Some(self.latest.unwrap_or(0).max(key));
         if self.groups.len() >= MAX_STREAMS {
             // It has to come from elsewhere.
-            bridge.drop_groups(self.source, Dropped { start: key, end: key.saturating_add(1), permanent: false }, desk);
+            bridge.drop_groups(self.source, Dropped { start: key, end: key.saturating_add(1), permanent: false }, monitor, desk);
             return Heard::Stop;
         }
         if bridge.open(self.source, id, first, desk) == Took::Stop {
@@ -351,7 +356,7 @@ impl Feed {
         let Some(at) = self.at(key) else { return Heard::Stop };
         if !self.groups[at].push(bytes, desk.slab) {
             // There is no room, so the rest has to come from elsewhere.
-            self.close_at(at, Finish::Cut, bridge, desk);
+            self.close_at(at, Finish::Cut, bridge, monitor, desk);
             return Heard::Stop;
         }
         self.hand(at, bridge, monitor, desk)
@@ -376,11 +381,11 @@ impl Feed {
 
     /// A Group Stream was stopped, so it won't say how far the group spans. If another source brought all of it, the track
     /// knows, and that may have been the last one.
-    fn stopped(&mut self, key: u64, bridge: &mut TrackBridge, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
+    fn stopped(&mut self, key: u64, bridge: &mut TrackBridge, mut monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
         'lines: for which in [Which::Primary, Which::Secondary] {
             if let Some(end) = bridge.line(which).and_then(Line::track).and_then(|track| span_of(track, key)) {
                 self.proven.group(key, end.max(key.saturating_add(1)));
-                self.mark(key, end, bridge, desk);
+                self.mark(key, end, bridge, monitor.as_deref_mut(), desk);
                 break 'lines;
             }
         }
@@ -394,13 +399,13 @@ impl Feed {
         over: Over,
         closes: &mut Closes,
         bridge: &mut TrackBridge,
-        monitor: Option<&mut Monitor>,
+        mut monitor: Option<&mut Monitor>,
         desk: &mut Desk<'_>,
     ) {
         if let Over::Whole { end_ts } = over {
             // The proof holds even for a group that nobody here needs any more.
             self.proven.group(key, end_ts.max(key.saturating_add(1)));
-            self.mark(key, end_ts, bridge, desk);
+            self.mark(key, end_ts, bridge, monitor.as_deref_mut(), desk);
         }
         if let Some(at) = self.at(key) {
             let group = &self.groups[at];
@@ -412,12 +417,12 @@ impl Feed {
                 Over::Closed => Finish::Closed,
                 Over::Cut => Finish::Cut,
             };
-            self.close_at(at, finish, bridge, desk);
+            self.close_at(at, finish, bridge, monitor.as_deref_mut(), desk);
         }
         self.finish(bridge, monitor, desk);
     }
 
-    fn close_at(&mut self, at: usize, finish: Finish, bridge: &mut TrackBridge, desk: &mut Desk<'_>)
+    fn close_at(&mut self, at: usize, finish: Finish, bridge: &mut TrackBridge, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>)
         requires { at < length self.old.groups }
     {
         let group = self.groups.remove(at);
@@ -431,7 +436,7 @@ impl Feed {
             }
             self.cut.push(key);
         }
-        bridge.end(self.source, key, finish, desk);
+        bridge.end(self.source, key, finish, monitor, desk);
     }
 
     /// Ends the track once each group of it came, or was said not to.
@@ -454,7 +459,7 @@ impl Feed {
 
     /// Lets go of all, once the source is not needed any more, or is gone.
     pub fn close(self, slab: &mut StreamSlab) {
-        let Feed { source: _, is_latest: _, is_counted: _, described, live_key: _, largest: _, is_open: _, end: _, is_over: _, latest: _,
+        let Feed { source: _, requested_from: _, is_counted: _, described, live_key: _, largest: _, is_open: _, end: _, is_over: _, latest: _,
             told: _, proven: _, groups, named: _, cut: _ } = self;
         if let Some(described) = described {
             release(described, slab);

@@ -174,19 +174,65 @@ struct Building {
 	skips: SkipSet,
 	opened: Instant,
 	payload: usize,
-	/// Frame and entry slots, including space for a group end that may arrive later.
+	/// Allocated frame and entry slots, filled or not, including space for a group end that may
+	/// arrive later.
 	table: usize,
 }
 
+/// The bytes the slots of `vec` grow by to take one more item: none while one is free, and as many
+/// again as it has once it is full.
+fn growth<T>(vec: &Vec<T>) -> usize {
+	match vec.len() < vec.capacity() {
+		true => 0,
+		false => vec.capacity().max(1) * size_of::<T>(),
+	}
+}
+
+/// Add `item` to `vec`, returning the bytes its slots grew by, which are what [`growth`] said.
+fn append<T>(vec: &mut Vec<T>, item: T) -> usize {
+	let before = vec.capacity();
+	if vec.len() == before {
+		// Not left to `push`, whose growth is unspecified and so could not be charged beforehand.
+		vec.reserve_exact(before.max(1));
+	}
+	vec.push(item);
+	(vec.capacity() - before) * size_of::<T>()
+}
+
 impl Building {
+	/// An object starting at frame `frame_start`, with a slot for its first entry.
+	fn new(frame_start: u64, opened: Instant) -> Self {
+		let entries = Vec::with_capacity(1);
+		Self {
+			table: entries.capacity() * size_of::<Entry>(),
+			object: Object {
+				frame_start,
+				entries,
+				skips: None,
+			},
+			skips: SkipSet::default(),
+			opened,
+			payload: 0,
+		}
+	}
+
 	fn bytes(&self) -> usize {
 		size_of::<Object>() + self.payload + self.table + self.skips.len() * SKIP
 	}
 
+	/// What `table` counts, found the slow way.
+	fn slots(&self) -> usize {
+		let entries = &self.object.entries;
+		let frames: usize = entries.iter().map(|entry| entry.frames.capacity()).sum();
+		entries.capacity() * size_of::<Entry>() + frames * size_of::<Frame>()
+	}
+
 	/// How much `bytes` grows by with a frame of `size` bytes of group `sequence`.
 	fn growth(&self, sequence: u64, size: usize) -> usize {
-		let boundary = self.object.entries.last().is_none_or(|last| last.sequence != sequence);
-		size_of::<Frame>() + size + if boundary { size_of::<Entry>() } else { 0 }
+		size + match self.object.entries.last() {
+			Some(last) if last.sequence == sequence => growth(&last.frames),
+			_ => growth(&self.object.entries) + size_of::<Frame>(),
+		}
 	}
 
 	/// Cut before a group's first frame, once there is enough payload and time. The clock says
@@ -895,32 +941,24 @@ impl<S: ObjectStore> Track<S> {
 	/// Append one frame of `sequence`, which [`poll_frame`](Self::poll_frame) found room for.
 	fn push(&mut self, sequence: u64, index: u64, frame: Frame, now: Instant) {
 		let writes_skips = self.writes_skips();
-		let building = self.object.get_or_insert_with(|| Building {
-			object: Object {
-				frame_start: index,
-				entries: Vec::new(),
-				skips: None,
-			},
-			skips: SkipSet::default(),
-			opened: now,
-			payload: 0,
-			table: 0,
-		});
+		let building = self.object.get_or_insert_with(|| Building::new(index, now));
 		building.payload += frame.payload.len();
-		building.table += size_of::<Frame>();
 		match building.object.entries.last_mut() {
-			Some(last) if last.sequence == sequence => last.frames.push(frame),
+			Some(last) if last.sequence == sequence => building.table += append(&mut last.frames, frame),
 			_ => {
-				building.table += size_of::<Entry>();
+				let frames = vec![frame];
+				building.table += frames.capacity() * size_of::<Frame>();
+				let entry = Entry {
+					sequence,
+					frames,
+					end: None,
+				};
+				building.table += append(&mut building.object.entries, entry);
 				if writes_skips {
 					self.skips.remove(sequence..sequence.saturating_add(1));
 					let flushed_floor = self.flushed_high.map_or(0, |h| h.saturating_add(1));
 					let inline_min = match building.object.frame_start > 0 {
-						true => building
-							.object
-							.entries
-							.first()
-							.map_or(sequence, |first| flushed_floor.max(first.sequence.saturating_add(1))),
+						true => flushed_floor.max(building.object.entries[0].sequence.saturating_add(1)),
 						false => flushed_floor,
 					};
 					// Leave skips for a skip-only PUT when they might overflow this object.
@@ -933,11 +971,6 @@ impl<S: ObjectStore> Track<S> {
 						self.skips_unstored = None;
 					}
 				}
-				building.object.entries.push(Entry {
-					sequence,
-					frames: vec![frame],
-					end: None,
-				});
 			}
 		}
 	}
@@ -970,6 +1003,7 @@ impl<S: ObjectStore> Track<S> {
 		let Some(mut building) = self.object.take() else {
 			return Ok(());
 		};
+		debug_assert_eq!(building.table, building.slots());
 		let charge = self.held.split(building.bytes());
 		let last = building.object.entries.last().expect("building has entries").sequence;
 		if self.writes_skips() {

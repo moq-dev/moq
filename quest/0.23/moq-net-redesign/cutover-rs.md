@@ -68,10 +68,6 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 
 - advice - maintainer requested Claude Opus (`claude-opus-5-6`), never Codex/Astra, for the `moq-net` redesign
 
-## Required
-
-- [Fix stalled-source failover track-end delivery and post-end monitoring](/quest/0.23/moq-net-redesign/moq-host-stalled-failover-end.md) - delivers finished-track failover end cleanly and unfollows `health_monitor` after track end before cutover
-
 ## Closes
 
 - [#14629](https://github.com/moq-dev/moq/issues/14629)

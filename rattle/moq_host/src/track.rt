@@ -273,7 +273,7 @@ pub(crate) struct Parts {
     sources: Vec<Source>,
     pulls: Pulls,
     /// Where each fetch went.
-    fetching: BTreeMap<u64, (u64, u64)>,
+    fetching: BTreeMap<u64, (u64, u64, Option<PeerId>)>,
     /// The groups of fetches whose streams were reset, and until when their names may come. The next session brings those that
     /// this one lost with its way.
     cut: Vec<(u64, u64, u64)>,
@@ -867,7 +867,7 @@ impl Parts {
                 Feeding::Ranges(feed) => {
                     feed.done(key, Over::Cut, &mut self.closes, &mut self.bridge, self.monitor.as_mut(), &mut desk);
                 }
-                Feeding::Direct(it) => self.bridge.end(it.source, key, Finish::Cut, &mut desk),
+                Feeding::Direct(it) => self.bridge.end(it.source, key, Finish::Cut, self.monitor.as_mut(), &mut desk),
             }
         }
         source.cut = kept;
@@ -926,7 +926,7 @@ impl Parts {
 
     /// Whether this is the subscription that brings a fetch now, and not one that brought an earlier part of it.
     fn is_fetching(&self, fetch: u64, conn: u64, sub: u64) -> bool {
-        self.fetching.get(&fetch) == Some(&(conn, sub))
+        self.fetching.get(&fetch).is_some_and(|(of, of_sub, _)| *of == conn && *of_sub == sub)
     }
 
     /// The latest group that came, whoever brought it.
@@ -1042,6 +1042,63 @@ impl Parts {
             if !std::mem::replace(&mut it.is_refused, true) {
                 self.errands.push_back((it.conn, Errand::Refuse { request: it.reply.stream(), why: Refusal::NotFound }));
             }
+        }
+    }
+
+    /// Moves any in-flight fetches off connections whose peer has been penalized for this broadcast.
+    fn reroute_fetches(&mut self, origin: &mut Origin) {
+        if self.fetching.is_empty() {
+            return;
+        }
+        let id = self.names.broadcast.id();
+        let best = origin.routes.answer(id, None);
+        let mut active = Vec::new();
+        'collect: for (fetch, (conn, sub, peer)) in self.fetching.iter() {
+            active.push((*fetch, *conn, *sub, *peer));
+        }
+        let mut moved = Vec::new();
+        'fetching: for (fetch, conn, sub, current) in active {
+            let Some(current) = current else { continue 'fetching };
+            if !origin.routes.is_penalized(current, id) {
+                continue 'fetching;
+            }
+            let mut answer = best;
+            if let Answer::Upstream(peer, _) = answer {
+                let mut has_own = false;
+                'readers: for waiter in self.coalescer.readers(fetch) {
+                    let Ok(at) = usize::try_from(waiter / WAITERS) else { continue };
+                    if self.readers.peer(at).is_some_and(|serve| serve.peer == peer) {
+                        has_own = true;
+                        break 'readers;
+                    }
+                }
+                if has_own {
+                    match origin.routes.answer(id, Some(peer)) {
+                        Answer::Upstream(alt, node) => answer = Answer::Upstream(alt, node),
+                        _ => continue 'fetching,
+                    }
+                }
+            }
+            let desired = match answer {
+                Answer::Upstream(peer, _) => origin.conn_of(peer),
+                _ => None,
+            };
+            if desired.is_some_and(|other| other != conn) {
+                moved.push((fetch, conn, sub));
+            }
+        }
+        'moved: for (fetch, conn, sub) in moved {
+            self.fetching.remove(&fetch);
+            self.cut.retain(|it| it.0 != fetch);
+            self.ties.remove(&(conn, sub));
+            self.paths.remove(&(conn, sub));
+            self.errands.push_back((conn, Errand::Unsubscribe { sub }));
+            if self.pulls.by(fetch) == Some(By::Wire) {
+                self.pulls.wire.moved(fetch, &mut self.slab);
+            } else {
+                self.pass_on(fetch);
+            }
+            self.is_due = true;
         }
     }
 
@@ -1308,7 +1365,7 @@ impl Parts {
 
     /// Whether a reader waits for a fetch that goes to its own peer, which would wait for this in turn.
     fn is_circular(&self, reader: usize, conn: u64) -> bool {
-        'fetching: for (fetch, (of, _)) in self.fetching.iter() {
+        'fetching: for (fetch, (of, _, _)) in self.fetching.iter() {
             if *of == conn && self.coalescer.readers(*fetch).iter().any(|waiter| *waiter / WAITERS == reader as u64) {
                 return true;
             }
@@ -1691,25 +1748,25 @@ impl Parts {
         match call {
             Call::Open { fetch } => self.fetch(number, fetch, origin),
             Call::Bound { fetch, range } => match self.fetching.get(&fetch).copied() {
-                Some((conn, sub)) => self.errands.push_back((conn, Errand::Bound { sub, range })),
+                Some((conn, sub, _)) => self.errands.push_back((conn, Errand::Bound { sub, range })),
                 // Whoever is asked next is asked for that.
                 None => self.pulls.bound(fetch, range),
             },
             Call::Update { fetch, id, priority } => match self.fetching.get(&fetch).copied() {
-                Some((conn, sub)) => {
+                Some((conn, sub, _)) => {
                     let retune = Retune { id, priority, order: Order::Ascending, max_age: None };
                     self.errands.push_back((conn, Errand::Retune { sub, retune }));
                 }
                 None => {}
             },
             Call::Pause { fetch, pause } => {
-                if let Some((conn, sub)) = self.fetching.get(&fetch).copied() {
+                if let Some((conn, sub, _)) = self.fetching.get(&fetch).copied() {
                     self.errands.push_back((conn, Errand::Pause { sub, pause }));
                 }
             }
             Call::Reset { fetch } => {
                 self.is_due = true;
-                if let Some((conn, sub)) = self.fetching.remove(&fetch) {
+                if let Some((conn, sub, _)) = self.fetching.remove(&fetch) {
                     self.errands.push_back((conn, Errand::Unsubscribe { sub }));
                     return;
                 }
@@ -1997,7 +2054,7 @@ impl Parts {
                 self.pulls.wire.count(session.wire.is_counted());
                 let sub = session.wire.subscribe(&self.wanted(node), range, self.info.as_ref());
                 session.uses.insert(sub, Use { number, fetch: Some(fetch), probe: None, is_cast: false });
-                self.fetching.insert(fetch, (conn, sub));
+                self.fetching.insert(fetch, (conn, sub, session.peer));
                 // Those of this very peer have to know, if any came to wait for it since.
                 for waiter in self.coalescer.readers(fetch) {
                     if let Ok(reader) = usize::try_from(waiter / WAITERS) {
@@ -2156,7 +2213,7 @@ impl Parts {
         let sub = session.wire.reserve();
         session.uses.insert(sub, Use { number, fetch: Some(fetch), probe: None, is_cast: false });
         self.ties.insert((conn, sub));
-        self.fetching.insert(fetch, (conn, sub));
+        self.fetching.insert(fetch, (conn, sub, session.peer));
         if !session.pull(sub, number, self, span, is_probe, priority, routes, now) {
             self.untie(session, sub);
             self.fetching.remove(&fetch);
@@ -2272,8 +2329,8 @@ impl Parts {
                 }
             }
         }
-        let (bridge, _, mut desk) = self.desk(now);
-        bridge.end(source, key, finish, &mut desk);
+        let (bridge, monitor, mut desk) = self.desk(now);
+        bridge.end(source, key, finish, monitor, &mut desk);
     }
 
     pub(crate) fn drop_direct(&mut self, conn: u64, sub: u64, dropped: Dropped, now: Instant) {
@@ -2283,8 +2340,8 @@ impl Parts {
         if let Some(at) = self.source(conn, sub) {
             self.give_up(at, dropped.start, dropped.end, now);
         }
-        let (bridge, _, mut desk) = self.desk(now);
-        bridge.drop_groups(source, dropped, &mut desk);
+        let (bridge, monitor, mut desk) = self.desk(now);
+        bridge.drop_groups(source, dropped, monitor, &mut desk);
     }
 
     pub(crate) fn finish_direct(&mut self, conn: u64, sub: u64, end: TrackEnd, now: Instant) {
@@ -2342,9 +2399,9 @@ impl Parts {
                 }
             }
         } else {
-            'fetching: for (fetch, at) in self.fetching.iter() {
+            'fetching: for (fetch, (conn, sub, _)) in self.fetching.iter() {
                 if self.coalescer.readers(*fetch).contains(&waiter) {
-                    found = Some(*at);
+                    found = Some((*conn, *sub));
                 }
             }
         }
@@ -3037,6 +3094,7 @@ impl Track {
         }
         let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
         bridge.woken(ticket, &mut origin.routes, monitor, &mut desk);
+        parts.reroute_fetches(origin);
         parts.sync(number, origin);
     }
 
@@ -3180,7 +3238,7 @@ impl Track {
         let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
         let Some(payload) = payload else {
             // Without this frame, none that follows may take its place.
-            bridge.end(source, key, Finish::Cut, &mut desk);
+            bridge.end(source, key, Finish::Cut, monitor, &mut desk);
             return Wrote::Cut;
         };
         let frame = Frame { ts, payload, inflated_size, ext: None };
@@ -3192,7 +3250,7 @@ impl Track {
         let Some(parts) = self.parts() else { return };
         let Some(source) = parts.local else { return };
         let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
-        bridge.end(source, key, finish, &mut desk);
+        bridge.end(source, key, finish, monitor, &mut desk);
     }
 
     /// There is no group at this key, or not any more.
@@ -3200,7 +3258,7 @@ impl Track {
         let Some(parts) = self.parts() else { return };
         let (Some(source), Some(id)) = (parts.local, Id::new(key, prev)) else { return };
         let (bridge, monitor, mut desk) = parts.desk(Instant::from_nanos(now));
-        bridge.skip(source, id, &mut desk);
+        bridge.skip(source, id, monitor, &mut desk);
     }
 
     /// The track has all of its groups.

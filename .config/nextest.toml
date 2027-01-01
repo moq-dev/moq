@@ -83,8 +83,9 @@ test-group = "io-uring"
 filter = "package(moq-video) & (test(/^capture::v4l2::tests::vivid::/) | test(/^capture::cameras_linux::vivid::/))"
 test-group = "v4l2"
 
-# GeForce's driver has a system-wide limit of eight NVENC sessions. Account
-# for each simultaneous rendition while leaving decode-only tests independent.
+# On GeForce drivers limited to eight NVENC sessions, count each simultaneous
+# rendition when running in parallel. The shared runner also has a separate
+# VRAM constraint (sh/rs/nvidia.sh).
 [[profile.default.overrides]]
 filter = "test(/::nvidia::vulkan_cuda_three_view_workload$/)"
 test-group = "nvenc"
@@ -96,7 +97,7 @@ test-group = "nvenc"
 threads-required = 2
 
 [[profile.default.overrides]]
-filter = "test(/^encode::backend::nvenc::nvidia::/) | test(/::nvidia::(nvdec_h265_round_trip|nvdec_to_nvenc_zero_copy|nvenc_encodes_the_export_in_place|end_to_end_hardware)$/)"
+filter = "test(/^(tests|gpu|encode::backend::nvenc)::nvidia::/) | test(/::nvidia::(nvdec_h265_round_trip|nvdec_to_nvenc_zero_copy|nvenc_encodes_the_export_in_place)$/)"
 test-group = "nvenc"
 
 # The binding benchmark runs many `MOQ_BENCH_SECONDS` budgets back to back, so its

@@ -290,21 +290,24 @@ impl TrackBridge {
         took
     }
 
-    pub fn end(&mut self, source: u64, key: u64, finish: Finish, desk: &mut Desk<'_>) {
+    pub fn end(&mut self, source: u64, key: u64, finish: Finish, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
         let Some(line) = self.of(source) else { return };
         line.end(source, key, finish, desk);
+        self.watch(monitor, desk);
     }
 
     /// `SUBSCRIBE_SKIP`.
-    pub fn skip(&mut self, source: u64, id: Id, desk: &mut Desk<'_>) {
+    pub fn skip(&mut self, source: u64, id: Id, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
         let Some(line) = self.of(source) else { return };
         line.skip(source, id, desk);
+        self.watch(monitor, desk);
     }
 
     /// `SUBSCRIBE_DROP`.
-    pub fn drop_groups(&mut self, source: u64, dropped: Dropped, desk: &mut Desk<'_>) {
+    pub fn drop_groups(&mut self, source: u64, dropped: Dropped, monitor: Option<&mut Monitor>, desk: &mut Desk<'_>) {
         let Some(line) = self.of(source) else { return };
         line.drop_groups(source, dropped, desk);
+        self.watch(monitor, desk);
     }
 
     /// `SUBSCRIBE_END`. A source sends that once all its group streams were received, so whatever is left of those has to be handed

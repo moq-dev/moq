@@ -196,10 +196,12 @@ rm -rf "$TARGET_BASE"
 """
         )
 
-    def test_diff_scope_and_full_matrix_preflight(self):
+    def test_diff_scope_and_shared_preflight(self):
         runner = self.root / "test/interop/run.sh"
         runner.parent.mkdir(parents=True)
         shutil.copyfile(ROOT / "test/interop/run.sh", runner)
+        # scope.test.py covers the choice of crates, which needs the real workspace.
+        shutil.copyfile(ROOT / "test/interop/scope.py", runner.with_name("scope.py"))
         executable(runner.with_name("interop.sh"), 'echo "interop $*"\n')
         executable(self.tools / "uv", 'echo "wire deps"\n')
         executable(self.tools / "just", 'echo "wire tests"\n')
@@ -209,38 +211,30 @@ rm -rf "$TARGET_BASE"
             (
                 "py/moq-rs/a.py\ngo/wrapper/b.go\nrs/libmoq/src/lib.rs\n",
                 "--changed main --parallel",
-                [
-                    "interop scope: publishers=rust,python,go subscribers=rust,python,go,c",
-                    "interop --publishers rust,python,go --subscribers rust,python,go,c --parallel",
-                ],
+                ["interop --with c,go,python --parallel"],
             ),
             (
                 "kt/moq/Moq.kt\nswift/Sources/Moq/Client.swift\ntest/interop/clients/kt/Main.kt\ntest/interop/clients/swift/main.swift\n",
                 "--changed main",
-                [
-                    "interop scope: publishers=rust,kt,swift subscribers=rust,kt,swift",
-                    "interop --publishers rust,kt,swift --subscribers rust,kt,swift",
-                ],
+                ["interop --with kt,swift"],
             ),
-            ("doc/lib/c/README.md\n", "--changed main", ["interop scope: no client changes"]),
+            ("doc/lib/c/README.md\n", "--changed main", []),
             (
-                "go/wrapper/b.go\nrs/moq-ffi/src/lib.rs\n",
+                "go/wrapper/b.go\njs/net/src/index.ts\n",
                 "--changed main",
-                ["interop scope: full matrix (rs/moq-ffi/src/lib.rs)", "wire deps", "wire tests", "interop --all"],
+                ["wire deps", "wire tests", "interop --active --with go"],
             ),
             (
                 "js/browser/src/libav.ts\n",
                 "--changed main",
-                ["interop scope: full matrix (js/browser/src/libav.ts)", "wire deps", "wire tests", "interop --all"],
+                ["wire deps", "wire tests", "interop --active"],
             ),
             (
                 "js/browser/src/ui/dom.ts\n",
                 "--changed main",
-                [
-                    "interop scope: publishers=rust,js subscribers=rust,js",
-                    "interop --publishers rust,js --subscribers rust,js",
-                ],
+                ["interop --with js"],
             ),
+            ("", "--active --print-scope", ["wire preflight=1", "interop --active --print-scope"]),
             ("", "--all --versions ietf", ["wire deps", "wire tests", "interop --all --versions ietf"]),
         ):
             with self.subTest(diff=diff, args=args):

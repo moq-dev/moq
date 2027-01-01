@@ -154,8 +154,12 @@ pub unsafe extern "C" fn moq_publish_datagrams_requests(
 pub unsafe extern "C" fn moq_datagram_request_name(request: u32, dst: *mut moq_string) -> i32 {
 	ffi::enter(|| {
 		let request = ffi::parse_id(request)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().publish.datagram_request_name(request, dst)
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().publish.datagram_request_name(request)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 
@@ -219,14 +223,17 @@ pub extern "C" fn moq_consume_datagrams_set_priority(consumer: u32, priority: i8
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_consume_datagrams_info(consumer: u32, dst: *mut moq_datagram_info) -> i32 {
 	ffi::enter(|| {
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
 		let info = State::lock().consume.datagram_track_info(ffi::parse_id(consumer)?)?;
 		match info {
 			Some(info) => {
-				*dst = moq_datagram_info {
+				let value = moq_datagram_info {
 					priority: info.priority,
 					timescale: info.timescale.map(|scale| scale.as_u64()).unwrap_or_default(),
 				};
+				// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+				unsafe { dst.write(value) };
 				Ok(1)
 			}
 			None => Ok(0),

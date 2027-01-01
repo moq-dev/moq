@@ -89,7 +89,9 @@ export VK_DRIVER_FILES="$icd"
 missing=$(ldd "${loaded[@]}" "$icd_path" | awk '/=> not found/ {print $1}' | sort -u | tr '\n' ' ')
 [[ -z "$missing" ]] || fail "the shell cannot load the driver's dependencies: $missing"
 
-# Each test opens its own CUDA context, so one per CPU thread exhausts an 8 GB GPU.
-export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-4}"
+# The shared 8 GiB runner can have only 365 MiB free. A single NVIDIA test
+# used 321 MiB and concurrent CUDA contexts ran out of memory (#15143).
+# Hosts with more VRAM can opt into parallel tests.
+export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-1}"
 just rs test -p moq-video -p moq-transcode --features moq-video/nvidia,moq-transcode/nvidia,moq-video/openh264,moq-video/render --lib \
     --run-ignored only -E 'test(/::nvidia::/)'

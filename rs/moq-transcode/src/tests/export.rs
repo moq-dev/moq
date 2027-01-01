@@ -33,7 +33,7 @@ enum Order {
 async fn replace(order: Order) {
 	let mut source = source_catalog(320, 240);
 	let mut run = Running::start(&source.broadcast, software(&[120]));
-	let mut first = await_timed(&mut run.catalogs, |c| c.video.renditions.contains_key("video/120p")).await;
+	let mut first = run.until_timed(|c| c.video.renditions.contains_key("video/120p")).await;
 	first.value.video.renditions.retain(|name, _| name == "video/120p");
 	let (send, recv) = tokio::sync::mpsc::channel(1);
 	send.try_send(first.clone()).unwrap();
@@ -51,7 +51,9 @@ async fn replace(order: Order) {
 	let mut described = source.video();
 	described.description = Some(avc.avcc().unwrap().clone());
 	source.publish("video", described);
-	let mut next = await_timed(&mut run.catalogs, |c| c.video.renditions.contains_key("video/120p.2")).await;
+	let mut next = run
+		.until_timed(|c| c.video.renditions.contains_key("video/120p.2"))
+		.await;
 	assert!(!next.value.video.renditions.contains_key("video/120p"));
 	next.value.video.renditions.retain(|name, _| name == "video/120p.2");
 

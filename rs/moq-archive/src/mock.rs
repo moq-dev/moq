@@ -22,6 +22,8 @@ pub(crate) enum Op {
 	Get(String),
 	Put(String),
 	Delete(String),
+	/// A multipart upload given up, by its path.
+	Abort(String),
 	/// A streaming listing, with its prefix and exclusive offset.
 	List {
 		prefix: String,
@@ -55,27 +57,37 @@ impl Drop for Holding<'_> {
 #[derive(Debug)]
 struct Upload {
 	mock: Mock,
-	path: String,
+	location: Path,
 	inner: Box<dyn MultipartUpload>,
 }
 
 #[async_trait::async_trait]
 impl MultipartUpload for Upload {
 	fn put_part(&mut self, data: PutPayload) -> UploadPart {
-		if self.mock.state().fail_puts.iter().any(|p| self.path.contains(p)) {
+		if self
+			.mock
+			.state()
+			.fail_puts
+			.iter()
+			.any(|p| self.location.as_ref().contains(p))
+		{
 			return Box::pin(async { Err(unsupported("put part")) });
 		}
 		self.inner.put_part(data)
 	}
 
 	async fn complete(&mut self) -> object_store::Result<PutResult> {
-		self.mock.log(Op::Put(self.path.clone()));
-		self.mock.state().held.remove(&self.path);
-		self.inner.complete().await
+		let completed = self.inner.complete().await;
+		self.mock.state().held.remove(self.location.as_ref());
+		let put = completed?;
+		self.mock.log(Op::Put(self.location.to_string()));
+		self.mock.uploaded(&self.location);
+		Ok(put)
 	}
 
 	async fn abort(&mut self) -> object_store::Result<()> {
-		self.mock.state().held.remove(&self.path);
+		self.mock.log(Op::Abort(self.location.to_string()));
+		self.mock.state().held.remove(self.location.as_ref());
 		self.inner.abort().await
 	}
 }
@@ -355,6 +367,14 @@ impl Mock {
 		self.state.lock().unwrap()
 	}
 
+	/// Date the object at `location` by now, when it was stored.
+	fn uploaded(&self, location: &Path) {
+		let wall = kio::clock::Installed::current().map(|clock| clock.wall());
+		self.state()
+			.uploaded
+			.insert(location.clone(), (kio::clock::now(), wall));
+	}
+
 	fn log(&self, op: Op) {
 		self.state().ops.push(op);
 	}
@@ -469,13 +489,7 @@ impl ObjectStore for Mock {
 			false => payload,
 		};
 		let put = self.inner.put_opts(location, payload, opts).await?;
-		self.state().uploaded.insert(
-			location.clone(),
-			(
-				kio::clock::now(),
-				kio::clock::Installed::current().map(|clock| clock.wall()),
-			),
-		);
+		self.uploaded(location);
 		if self
 			.state()
 			.lose_reply
@@ -494,7 +508,7 @@ impl ObjectStore for Mock {
 	) -> object_store::Result<Box<dyn MultipartUpload>> {
 		Ok(Box::new(Upload {
 			mock: self.clone(),
-			path: location.to_string(),
+			location: location.clone(),
 			inner: self.inner.put_multipart_opts(location, opts).await?,
 		}))
 	}

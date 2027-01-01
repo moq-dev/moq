@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use lite07_cases::{Op, Out, Reply, World, feed_bounded_below_live_key_check};
+use lite07_cases::{Op, Out, Reply, World, feed_bounded_below_live_key_check, feed_position_end_check};
 
 struct Random(u64);
 
@@ -341,6 +341,13 @@ fn many_streams_are_fine() {
 #[test]
 fn feed_told_is_bounded_below_live_key() {
 	assert!(feed_bounded_below_live_key_check());
+}
+
+/// Failover onto a finished peer with `Start::Position { group: floor, .. }` completes cleanly on `Response::Start(None)` + `Response::End`
+/// when `floor >= end`, and does not prematurely finish when `floor < end`.
+#[test]
+fn feed_position_floor_completes_finished_track() {
+	assert!(feed_position_end_check());
 }
 
 /// Hostile TRACKS (0x8) requests and answers close only the hostile session and leak nothing.

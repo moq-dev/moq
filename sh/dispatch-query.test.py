@@ -1109,6 +1109,7 @@ esac
             ("test/interop/clients/go/client", "go"),
             ("test/interop/clients/python/client", "py"),
             ("test/interop/interop.sh", "tooling"),
+            ("test/interop/scope.py", "tooling"),
             ("test/lib/harness.sh", "tooling"),
             ("test/smoke/runner.py", "tooling"),
         ):

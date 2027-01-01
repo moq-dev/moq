@@ -590,7 +590,7 @@ impl Engine for Hub {
     fn end(&mut self, source: u64, key: u64, finish: Finish) {
         self.check();
         if source != TIMING {
-            return bridge!(self, end(source, key, finish));
+            return bridge!(self, end(source, key, finish, None));
         }
         let end = match finish {
             Finish::Whole { end_ts } => RingEnd::Complete { end_ts },
@@ -605,7 +605,7 @@ impl Engine for Hub {
     fn drop_groups(&mut self, source: u64, dropped: Dropped) {
         self.check();
         if source != TIMING {
-            return bridge!(self, drop_groups(source, dropped));
+            return bridge!(self, drop_groups(source, dropped, None));
         }
         if let Some(pace) = &mut self.pace {
             if dropped.permanent && dropped.start < dropped.end {

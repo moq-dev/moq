@@ -4,13 +4,13 @@
 
 Eliminate single-task UDP lock serialization and per-datagram heap copies in `rs/moq-webrtc/src/server/mux.rs` by replacing its single `demux`/`follow` task, global `Arc<Mutex<Registry>>`, and per-packet `data.to_vec()` with ufrag-routed sharded UDP workers (cross-worker handoff for unknown-address STUN/ICE switches, per-worker 4-tuple fast-path cache for established SRTP/RTP, and batched `recvmmsg`/`sendmmsg` over pooled `Bytes`), keeping multi-candidate ICE joins and NAT rebinds working cleanly.
 
-Non-goals: hoisting MoQ/codec framing across WHEP viewers (split into parallel [webrtc-shared-framing-hub.md](/quest/0.24/webrtc-shared-framing-hub.md)), replacing `str0m` or sharing RTP packetization / NACK history ([webrtc-kodecs-shared-rtp-nack.md](/quest/parked/webrtc-kodecs-shared-rtp-nack.md)), or changing WHIP ingest semantics or WebRTC public HTTP/SDP APIs.
+Non-goals: hoisting MoQ/codec framing across WHEP viewers (split into parallel [webrtc-shared-framing-hub.md](/quest/0.24/webrtc-shared-framing-hub.md)), replacing `str0m` or sharing RTP packetization / NACK history ([webrtc-adopt-kodecs.md](/quest/0.24/rattle-gateways/webrtc-adopt-kodecs.md)), or changing WHIP ingest semantics or WebRTC public HTTP/SDP APIs.
 
 ## Plan
 
-Decided 2026-12-25 (maintainer, `/quest-plan` runtime 10x perf): ✅ split unblocked `moq-webrtc` server/fanout fixes from the `str0m` NACK ring upgrade so they land without waiting on upstream.
+Decided 2026-12-25 (maintainer, `/quest-plan` runtime 10x perf): ✅ split unblocked `moq-webrtc` server/fanout fixes from the shared NACK ring upgrade so they land without waiting on upstream.
 
-Split 2026-12-28 (`/quest-plan` parallelism audit) out of `[L]` `webrtc-sharded-udp-and-shared-framing.md`: UDP demux sharding (`server/mux.rs`, `ice/agent.rs`) and per-rendition egress framing sharing (`egress.rs`) touch disjoint modules and have zero dependency on each other, so splitting lets both run in parallel while [webrtc-kodecs-shared-rtp-nack.md](/quest/parked/webrtc-kodecs-shared-rtp-nack.md) requires only the shared framing hub.
+Split 2026-12-28 (`/quest-plan` parallelism audit) out of `[L]` `webrtc-sharded-udp-and-shared-framing.md`: UDP demux sharding (`server/mux.rs`, `ice/agent.rs`) and per-rendition egress framing sharing (`egress.rs`) touch disjoint modules and have zero dependency on each other, so splitting lets both run in parallel while [webrtc-adopt-kodecs.md](/quest/0.24/rattle-gateways/webrtc-adopt-kodecs.md) replaces `str0m` with `kodecs-webrtc` and [webrtc-graduate-rattle.md](/quest/0.24/rattle-gateways/webrtc-graduate-rattle.md) graduates `rattle/moq_webrtc`.
 
 ### Traced baseline
 
@@ -29,5 +29,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [Share MoQ subscription and codec framing across WHEP viewers in moq-webrtc](/quest/0.24/webrtc-shared-framing-hub.md) - parallel `egress.rs` WHEP framing hub quest
-- [Switch moq-webrtc to shared RTP payload NACK ring via upstream str0m](/quest/parked/webrtc-kodecs-shared-rtp-nack.md) - downstream shared NACK ring work
+- [Replace str0m with kodecs-webrtc and shared RTP NACK ring in moq-webrtc](/quest/0.24/rattle-gateways/webrtc-adopt-kodecs.md) - downstream `kodecs-webrtc` + shared NACK ring work
+- [Graduate rattle/moq_webrtc (mux, ice, rate, sdp) from kixel-ai/snek](/quest/0.24/rattle-gateways/webrtc-graduate-rattle.md) - downstream Rattle `webrtc_mux` graduation
 - [#12753](https://github.com/moq-dev/moq/issues/12753) - adds WebRTC fan-out benchmark sweeps

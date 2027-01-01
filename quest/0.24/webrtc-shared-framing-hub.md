@@ -4,13 +4,13 @@
 
 Eliminate *N*x MoQ/mux task multiplication in `rs/moq-webrtc/src/egress.rs` by hoisting broadcast catalog following, MoQ track subscription, and `moq-mux` container/codec bitstream framing (AVCC -> Annex B, VP8, AV1) to one shared per-broadcast / per-rendition fanout hub broadcasting immutable refcounted framed media (`Bytes`) to WHEP viewers with matching subscriber and reference scopes.
 
-Non-goals: sharding UDP demux in `server/mux.rs` (split into parallel [webrtc-sharded-udp.md](/quest/0.24/webrtc-sharded-udp.md)), replacing `str0m` or sharing RTP packetization / NACK history across viewers (owned by [webrtc-kodecs-shared-rtp-nack.md](/quest/parked/webrtc-kodecs-shared-rtp-nack.md)), or changing WHIP ingest semantics or WebRTC public HTTP/SDP APIs.
+Non-goals: sharding UDP demux in `server/mux.rs` (split into parallel [webrtc-sharded-udp.md](/quest/0.24/webrtc-sharded-udp.md)), replacing `str0m` or sharing RTP packetization / NACK history across viewers (owned by [webrtc-adopt-kodecs.md](/quest/0.24/rattle-gateways/webrtc-adopt-kodecs.md)), or changing WHIP ingest semantics or WebRTC public HTTP/SDP APIs.
 
 ## Plan
 
-Decided 2026-12-25 (maintainer, `/quest-plan` runtime 10x perf): ✅ split unblocked `moq-webrtc` server/fanout fixes from the `str0m` NACK ring upgrade so they land without waiting on upstream.
+Decided 2026-12-25 (maintainer, `/quest-plan` runtime 10x perf): ✅ split unblocked `moq-webrtc` server/fanout fixes from the shared NACK ring upgrade so they land without waiting on upstream.
 
-Split 2026-12-28 (`/quest-plan` parallelism audit) out of `[L]` `webrtc-sharded-udp-and-shared-framing.md`: `egress.rs` framing sharing has zero dependency on `server/mux.rs` UDP sharding and is the sole prerequisite for [webrtc-kodecs-shared-rtp-nack.md](/quest/parked/webrtc-kodecs-shared-rtp-nack.md), so splitting lets both run in parallel.
+Split 2026-12-28 (`/quest-plan` parallelism audit) out of `[L]` `webrtc-sharded-udp-and-shared-framing.md`: `egress.rs` framing sharing has zero dependency on `server/mux.rs` UDP sharding and is the sole prerequisite for [webrtc-adopt-kodecs.md](/quest/0.24/rattle-gateways/webrtc-adopt-kodecs.md), so splitting lets both run in parallel.
 
 ### Traced baseline
 
@@ -28,5 +28,5 @@ Public API: none. Wire: none.
 ## Related
 
 - [Shard moq-webrtc UDP demux with ufrag-routed workers and batched I/O](/quest/0.24/webrtc-sharded-udp.md) - parallel `server/mux.rs` UDP sharding quest
-- [Switch moq-webrtc to shared RTP payload NACK ring via upstream str0m](/quest/parked/webrtc-kodecs-shared-rtp-nack.md) - builds on this shared rendition hub to hoist RTP packetization and the 3,000-packet NACK ring
+- [Replace str0m with kodecs-webrtc and shared RTP NACK ring in moq-webrtc](/quest/0.24/rattle-gateways/webrtc-adopt-kodecs.md) - builds on this shared rendition hub to replace `str0m` with `kodecs-webrtc` and hoist RTP packetization and the NACK ring
 - [#12753](https://github.com/moq-dev/moq/issues/12753) - adds WebRTC fan-out benchmark sweeps

@@ -1,28 +1,20 @@
-# [M] Spike: evaluate rattle/moq_json graduation for rs/moq-json
+# [M] Graduate rattle/moq_json for rs/moq-json and close flat-block delta gap
 
 ## Goal
 
-Deliver a measured Rust-only keep/drop verdict on graduating `kixel-ai/snek`'s existing proven 4-crate `rattle/moq_json{,_doc,_patch,_window}` (plus `json/` wrapper and `parity/json` vectors) into `rs/moq-json`, specifically benchmarking flat-block delta copy cost against post-`#14186` `rs/moq-json`'s incremental `O(|delta|)` sizing and auditing post-pin semantic and error-path gaps before committing to a cutover or closing `#14982` No-Go. On a clear **keep** verdict, cut `rs/moq-json` internals over directly without breaking public APIs.
+Graduate `kixel-ai/snek`'s proven 4-crate `rattle/moq_json{,_doc,_patch,_window}` (plus `parity/json` regression vectors) into `moq-dev/moq/rattle/`, update the Rattle patcher so small-delta updates match or beat post-`#14186` `rs/moq-json`'s `O(|delta|)` incremental sizing without flat-block copy regressions, reconcile all post-`b4a2b70402` drift, cut `rs/moq-json` internals over via `snek`/`mir2rs` (`snek rs emit` + `snek rs materialize` / `snek rs verify-package`) with zero public API break, and delete the superseded hand-written Rust `rs/moq-json` implementation to close `#14982`.
 
-Non-goals: cutting shipped `js/json` over; evaluating `js/json` via `mir2llvm -> wasm32` (decoupled as a deferred follow-up; `snek js` replaced the earlier WasmGC path); tackling `hang` catalog or container wire framing here; changing published Rust or JS public APIs or JSON-track wire formats (`version.json` `phase = "additive"`).
+Non-goals: cutting shipped `js/json` (`@moq/json`) over here (handled in [hang-streaming-and-msf-json.md](/quest/0.24/rattle-mux/hang-streaming-and-msf-json.md)); tackling `hang` catalog or container wire framing here; changing published Rust or JS public APIs or JSON-track wire formats (`version.json` `phase = "additive"`).
 
 ## Plan
 
-Decided 2026-12-28 (maintainer, `/quest-plan` rewrite spike audit):
+Decided 2026-12-28 (maintainer, `/quest-plan` rewrite spike audit) and updated 2026-12-29: originally scoped as a keep/drop evaluation spike on `kixel-ai/snek`'s 4 proven crates.
 
-- ✅ Plan as a time-boxed keep/drop evaluation spike in `0.23.x` narrowed to `moq-json` ahead of `hang` (rejected: full cutover epic immediately; holding in `0.24`; combining `moq-json` and `hang`).
+Updated 2027-01-01 (maintainer, `/quest-plan` full off-Rust Rattle/snek roadmap): ✅ convert from a keep/drop spike to a **mandatory native Rattle migration** (no automatic No-Go exit back to hand-written Rust; iterate the Rattle patcher design to close the flat-block delta copy gap against `#14186` and ship the `rs/moq-json` cutover, with `js/json` cutover tracked in [hang-streaming-and-msf-json.md](/quest/0.24/rattle-mux/hang-streaming-and-msf-json.md)) (rejected: allowing a drop verdict that leaves `rs/moq-json` permanently in Rust).
 
-Updated 2026-12-29 (maintainer, `/quest-import` of [#14982](https://github.com/moq-dev/moq/issues/14982)):
+### Verified baseline and two catches to close
 
-- ✅ Fold `#14982` into this `[M]` spike evaluating `kixel-ai/snek`'s existing 4 proven crates (`rattle/moq_json{,_doc,_patch,_window}`, `json/`, `parity/json`) instead of writing a clean-room prototype from scratch, scoped to a Rust-only keep/drop verdict decoupled from `js/json` (rejected: closing `#14982` No-Go immediately without side-by-side post-`#14186` measurements; skipping the spike for a direct `[L]` cutover epic).
-
-Decided 2026-12-29 (maintainer, `/quest-plan` vision/agents audit):
-
-- ✅ When the evaluation meets its proof, parity, and throughput bar with zero public API break, land the internal cutover and delete the superseded hand-written code directly in this PR rather than discarding working code and filing a duplicate cutover issue (rejected: forbidding prototype merges and forcing a throwaway verdict-only PR).
-
-### Verified baseline and two catches driving the evaluation
-
-`rs/moq-json` (~9.9k total LOC across `diff`, `merge`, `strict`, `snapshot`, `window`, `stream`, `track`) and `kixel-ai/snek`'s frozen shadow crates (`rattle/moq_json{,_doc,_patch,_window}`, `generated/moq_json`, `json/`, and `parity/json`, pinned at `b4a2b70402`) diverged significantly after the pin. Two verified catches determine whether graduating `snek`'s crates is a net win:
+`rs/moq-json` (~9.9k total LOC across `diff`, `merge`, `strict`, `snapshot`, `window`, `stream`, `track`) and `kixel-ai/snek`'s frozen shadow crates (`rattle/moq_json{,_doc,_patch,_window}`, `generated/moq_json`, `json/`, and `parity/json`, pinned at `b4a2b70402`) diverged significantly after the pin. Two verified catches must be closed before cutover:
 
 1. **Flat-block delta regression vs `#14186`:**
    - `kixel-ai/snek`'s `rattle/moq_json/README.md` measured 10x more instructions on 1% delta reads over 1,000 objects (`583K` vs `~58K`), 3.3x on 80 routes, and 2.5x on 1,024 ints.
@@ -46,11 +38,11 @@ Decided 2026-12-29 (maintainer, `/quest-plan` vision/agents audit):
 2. **Post-pin semantic, error-path, and parity audit:**
    - Quantify the concrete work and proof surface required to close all post-`b4a2b70402` drift (`#14751`, `#14763`, `#13868`, `#13733`, `#13691`, `#13683`, `serde_path_to_error`, and `max_size` vs `max_block`) without introducing any new distinct-keys-per-object limit that silently narrows accepted inputs.
    - Inventory unique `parity/json` regression vectors worth migrating into `rs/moq-json`, estimate net Rust LOC deleted, and state the proven-vs-tested trust boundary (64-bit MIR proven; `mir2rs`, `rustc`, and serde/host adapters tested).
-3. **Keep/drop verdict and closeout ownership rule:**
-   - Record a clear Rust-only **keep** or **drop (No-Go)** verdict with measured benchmark tables in the PR body.
-   - On a **drop (No-Go)** verdict: land no prototype code, delete this quest, and close `#14982` No-Go so `kixel-ai/snek` can retire `rattle/moq_json*`, `generated/moq_json`, `json/`, and `parity/json` (`quest/m14/retire-wave1/retire-moq-json.md`).
-   - On a **keep** verdict: land the `rs/moq-json` cutover directly in this PR, keeping public APIs and wire formats unchanged and deleting the superseded hand-written modules, then delete this quest and close `#14982`. If the snapshot and window cutovers do not both fit in one reviewable PR, land what fits, create `[M]` quests for the rest, and move `## Closes` for `#14982` onto the last one instead of closing it here.
-   - On a **keep** verdict, also file a separate follow-up issue for `js/json` (`mir2llvm -> wasm32`).
+3. **Performance bar, escalation exit, and cutover:**
+   - **Measurable bar:** On `rs/moq-json/benches/` (`codec`, `allocations`, `table`, `window`), small-delta updates (1% delta over 1,000 objects, 80 routes, and 1,024 ints) must stay within `<= 1.25x` instructions of `origin/main` `rs/moq-json` (preserving `O(|delta|)` scaling from `#14186`) with zero semantic or budget regressions.
+   - **Fail-closed escalation exit:** Do not loop indefinitely or land a 10x regression. If an updated Rattle patcher design cannot meet the `<= 1.25x` bar after bounded iteration, stop, record the before/after benchmark table and root-cause profile in the PR, file any needed `kixel-ai/rattle` or `kixel-ai/snek` optimization issue, and park behind a `Maintainer:` `## Waiting` decision (accept measured tradeoff vs redesign data structure vs wait for upstream compiler/codegen fix).
+   - Once the bar passes, land the `rs/moq-json` cutover with measured before/after benchmark tables in the PR body, keeping public APIs and wire formats unchanged and deleting the superseded hand-written Rust modules, then delete this quest and close `#14982` (unblocking `kixel-ai/snek`'s `retire-moq-json.md`). If the snapshot and window cutovers do not both fit in one reviewable PR, land what fits, create an `[M]` quest for the rest, and move `## Closes` for `#14982` onto the last one instead of closing it here.
+   - `js/json` (`@moq/json`) cutover via `snek js` (`mir2llvm` `wasm32`) is tracked in [hang-streaming-and-msf-json.md](/quest/0.24/rattle-mux/hang-streaming-and-msf-json.md).
 
 Public API: none. Wire: none.
 

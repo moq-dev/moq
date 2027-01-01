@@ -107,14 +107,8 @@ async fn an_hevc_source_feeds_h264_fallback_rungs() {
 		source: None,
 		..Default::default()
 	};
-	let output = moq_net::broadcast::Info::default().produce();
-	let consumer = output.consume();
-	let transcoder = Transcoder::new(broadcast.consume(), output, config).unwrap();
-	let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
-	let task = tokio::spawn(transcoder.run());
-	let derived = await_timed(&mut catalogs, |snapshot| !snapshot.video.renditions.is_empty())
-		.await
-		.value;
+	let mut run = Running::start(&broadcast, config);
+	let derived = run.until(|snapshot| !snapshot.video.renditions.is_empty()).await;
 	assert_eq!(derived.video.renditions.len(), if av1.is_ok() { 4 } else { 3 });
 
 	let mut expected = vec![
@@ -142,7 +136,7 @@ async fn an_hevc_source_feeds_h264_fallback_rungs() {
 		assert_eq!(entry.framerate, Some(framerate), "{name}");
 		assert_eq!(entry.preference, preference, "{name}");
 
-		let mut group = consumer.track(name).unwrap().fetch_group(0, None).await.unwrap();
+		let mut group = run.rung(name).fetch_group(0, None).await.unwrap();
 		let mut timestamps = Vec::new();
 		let mut first = None;
 		while let Some(payload) = group.read_frame().await.unwrap() {
@@ -166,7 +160,6 @@ async fn an_hevc_source_feeds_h264_fallback_rungs() {
 		};
 		assert!(opens, "{name} does not open on a keyframe in its codec");
 	}
-	task.abort();
 }
 
 /// A fetched group drains VAAPI before finishing, so its buffered tail is

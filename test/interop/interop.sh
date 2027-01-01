@@ -31,7 +31,8 @@
 # version per pass, such as each even moq-transport draft (`--versions ietf`).
 set -euo pipefail
 
-if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
+# Printing the selection builds and runs nothing, so it waits for no gate.
+if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 && " $* " != *" --print-scope "* ]]; then
     exec bash "$(dirname "$0")/../../sh/local.sh" bash "$0" "$@"
 fi
 
@@ -54,6 +55,8 @@ RERUN="$(harness_env INTEROP_TIMEOUT INTEROP_FPS INTEROP_SIZE INTEROP_PORT INTER
 
 PUBLISHERS="rust"
 SUBSCRIBERS="rust"
+WITH=""
+PRINT_SCOPE=0
 # The idle-out check and the finite-tail lanes guard this checkout's relay and clients. A
 # run that swaps in other binaries or JS clients (the wire-compat lanes run released ones)
 # can't be held to them: a released client may not close cleanly, a released relay names no
@@ -78,7 +81,7 @@ MEDIA_PUBLISHER="chromium"
 TAIL_ONLY=0
 FINISH_ONLY=0
 SHARDING=auto
-FULL_MATRIX=0
+WIDE_MATRIX=0
 # The versions the matrix runs on, one pass each. `auto` leaves every client its defaults,
 # except the clients the harness reads a grant from, which offer $AUTH_VERSION alone. Any other
 # entry pins every client in its pass to that version, and `ietf` expands to IETF_VERSIONS.
@@ -116,6 +119,17 @@ while [[ $# -gt 0 ]]; do
             require_value "$@"
             SUBSCRIBERS="$2"
             shift 2
+            ;;
+        # Add clients to both axes, skipping the publishers that don't exist (c, gst, js-native-*).
+        --with)
+            require_value "$@"
+            WITH="$2"
+            shift 2
+            ;;
+        # Print the selected axes and exit.
+        --print-scope)
+            PRINT_SCOPE=1
+            shift
             ;;
         --timeout)
             require_value "$@"
@@ -168,12 +182,17 @@ while [[ $# -gt 0 ]]; do
             MEDIA=1
             shift 2
             ;;
-        # The full matrix. --timeout 30 gives headless Chromium cold-start
-        # headroom; flags after it still override.
-        --all)
-            FULL_MATRIX=1
-            PUBLISHERS="rust,python,go,kt,swift,cpp,js"
-            SUBSCRIBERS="rust,python,go,kt,swift,cpp,js,js-native-node,js-native-bun,c,gst"
+        # Every client, or every one but GStreamer and the frozen bindings (Go, Kotlin,
+        # Swift), which Nightly's --all covers. --timeout 30 gives headless Chromium
+        # cold-start headroom; flags after either still override.
+        --all | --active)
+            WIDE_MATRIX=1
+            PUBLISHERS="rust,python,cpp,js"
+            SUBSCRIBERS="rust,python,cpp,js,js-native-node,js-native-bun,c"
+            if [[ "$1" == --all ]]; then
+                PUBLISHERS="rust,python,go,kt,swift,cpp,js"
+                SUBSCRIBERS="rust,python,go,kt,swift,cpp,js,js-native-node,js-native-bun,c,gst"
+            fi
             TIMEOUT=30
             shift
             ;;
@@ -182,6 +201,19 @@ while [[ $# -gt 0 ]]; do
             exit 2
             ;;
     esac
+done
+
+IFS=',' read -r -a with <<<"$WITH"
+for client in ${with[@]+"${with[@]}"}; do
+    case "$client" in
+        rust | python | go | kt | swift | cpp | js) [[ ",$PUBLISHERS," == *",$client,"* ]] || PUBLISHERS+=",$client" ;;
+        c | gst | js-native-node | js-native-bun) ;;
+        *)
+            echo "error: unknown client '$client' in --with" >&2
+            exit 2
+            ;;
+    esac
+    [[ ",$SUBSCRIBERS," == *",$client,"* ]] || SUBSCRIBERS+=",$client"
 done
 
 if [[ -n "$MEDIA_CASES" && "$MEDIA" -ne 1 ]]; then
@@ -195,7 +227,7 @@ if [[ "$NEGATIVE" -eq 1 || "$MEDIA" -eq 1 || "$TAIL_ONLY" -eq 1 ||
         echo "error: --parallel requires an in-tree matrix and its tail lanes" >&2
         exit 2
     fi
-elif [[ "$SHARDING" == auto && "$FULL_MATRIX" -eq 1 && "${GITHUB_ACTIONS:-}" != true ]]; then
+elif [[ "$SHARDING" == auto && "$WIDE_MATRIX" -eq 1 && "${GITHUB_ACTIONS:-}" != true ]]; then
     SHARDING=parallel
 fi
 
@@ -275,6 +307,11 @@ for version in "${requested[@]}"; do
 done
 # The pass running now.
 VERSION=auto
+
+if [[ "$PRINT_SCOPE" -eq 1 ]]; then
+    printf '%s\n' "publishers=$PUBLISHERS" "subscribers=$SUBSCRIBERS"
+    exit 0
+fi
 
 needs() {
     # needs <lang>: true if <lang> appears in either list.
