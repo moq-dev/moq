@@ -2,6 +2,7 @@
 //! and dynamic scope monotonicity.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use kio::clock::Instant;
 use kixel_net::{Identity, Path, Prefix, Prefixes};
@@ -684,6 +685,136 @@ fn end_all(node: &mut RouteNode, mut permits: Vec<TrackedPermit>) {
         node.end_permit(permit);
     }
     permits.destroy_empty();
+}
+
+/// Verifies that `RouteNode::penalize` and `RouteNode::forgive` call `settle()`, waking waiters on prefix-covered child
+/// broadcasts, invalidating cached `snapshot()`, and updating downstream confirmation immediately. Returns 0 on success.
+pub fn penalty_checks() -> u64 {
+    let (Some(n1), Some(n2), Some(n3), Some(n4), Some(n5)) = (name(1), name(2), name(3), name(4), name(5)) else { return 1 };
+    let mut node = RouteNode::new(n1, true, Instant::ZERO);
+    let mut node_a = RouteNode::new(n2, true, Instant::ZERO);
+    let mut node_b = RouteNode::new(n3, true, Instant::ZERO);
+    let mut node_o = RouteNode::new(n5, true, Instant::ZERO);
+    let mut node_c = RouteNode::new(n4, true, Instant::ZERO);
+    let Some(scope) = node.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return 1 };
+    let Some(scope_a) = node_a.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return 1 };
+    let Some(scope_b) = node_b.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return 1 };
+    let Some(scope_o) = node_o.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return 1 };
+    let Some(scope_c) = node_c.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return 1 };
+    let grants = Grants { publish: scope, subscribe: scope };
+    let grants_a = Grants { publish: scope_a, subscribe: scope_a };
+    let grants_b = Grants { publish: scope_b, subscribe: scope_b };
+    let grants_o = Grants { publish: scope_o, subscribe: scope_o };
+    let grants_c = Grants { publish: scope_c, subscribe: scope_c };
+
+    // Diamond topology: node_o publishes "room", relayed via node_a (cost 1) and node_b (cost 5) to node,
+    // which advertises onward to routing peer node_c.
+    let Ok(peer_a) = node.connect(routing_port(n2), grants) else { return 2 };
+    let Ok(node_on_a) = node_a.connect(routing_port(n1), grants_a) else { return 2 };
+    let mut port_b = routing_port(n3);
+    port_b.cost = 5;
+    let Ok(peer_b) = node.connect(port_b, grants) else { return 3 };
+    let Ok(node_on_b) = node_b.connect(routing_port(n1), grants_b) else { return 3 };
+    let Ok(o_on_a) = node_a.connect(routing_port(n5), grants_a) else { return 4 };
+    let Ok(a_on_o) = node_o.connect(routing_port(n2), grants_o) else { return 4 };
+    let Ok(o_on_b) = node_b.connect(routing_port(n5), grants_b) else { return 5 };
+    let Ok(b_on_o) = node_o.connect(routing_port(n3), grants_o) else { return 5 };
+    let Ok(peer_c) = node.connect(routing_port(n4), grants) else { return 6 };
+    let Ok(node_on_c) = node_c.connect(routing_port(n1), grants_c) else { return 6 };
+
+    let Some(id) = identity() else { return 1 };
+    if publish_live(&mut node_o, scope_o, "room", &id).is_none() {
+        return 7;
+    }
+    pump_pair(&mut node_o, a_on_o, &mut node_a, o_on_a);
+    pump_pair(&mut node_o, b_on_o, &mut node_b, o_on_b);
+    pump_pair(&mut node, peer_a, &mut node_a, node_on_a);
+    pump_pair(&mut node, peer_b, &mut node_b, node_on_b);
+    pump_pair(&mut node, peer_c, &mut node_c, node_on_c);
+
+    let Some(prefix_ref) = node.open(p("room"), id.clone()) else { return 8 };
+    let Some(child_ref) = node.open(p("room/cam"), id.clone()) else {
+        node.release(prefix_ref);
+        return 9;
+    };
+
+    // Initial decision for both prefix and child broadcast goes to peer_a (lower cost).
+    let mut faults = 0u64;
+    if !matches!(node.answer(prefix_ref.id(), None), Answer::Upstream(p, _) if p == peer_a) {
+        faults |= 1 << 4;
+    }
+    if !matches!(node.answer(child_ref.id(), None), Answer::Upstream(p, _) if p == peer_a) {
+        faults |= 1 << 4;
+    }
+
+    // Drain any prior events, warm snapshot(), and watch the child broadcast.
+    for _ in 0..32 {
+        if node.event().is_none() {
+            break;
+        }
+    }
+    let snap_before = node.snapshot();
+    let ticket1 = node.watch(child_ref.id(), None);
+    let t1_id = ticket1.id();
+
+    // Penalizing peer_a on the prefix must settle immediately: wake child waiter, detour prefix to peer_b,
+    // invalidate cached snapshot(), and update downstream peer_c via confirm().
+    node.penalize(peer_a, prefix_ref.id(), Duration::from_secs(60));
+    let mut woke1 = false;
+    for _ in 0..32 {
+        match node.event() {
+            Some(Event::Woken(id)) if id == t1_id => woke1 = true,
+            Some(_) => {}
+            None => break,
+        }
+    }
+    if !woke1 {
+        faults |= 1 << 5;
+    }
+    if !matches!(node.answer(prefix_ref.id(), None), Answer::Upstream(p, _) if p == peer_b) {
+        faults |= 1 << 6;
+    }
+    let snap_penalized = node.snapshot();
+    if snap_before.claims() == snap_penalized.claims() {
+        let mut confirmed = false;
+        for _ in 0..16 {
+            if node.wire(peer_c).is_some() {
+                confirmed = true;
+            }
+        }
+        if !confirmed {
+            faults |= 1 << 7;
+        }
+    }
+    node.cancel(ticket1);
+
+    // Watch child broadcast again and forgive peer_a on the prefix: must immediately wake child waiter and move back to peer_a.
+    for _ in 0..32 {
+        if node.event().is_none() {
+            break;
+        }
+    }
+    let ticket2 = node.watch(child_ref.id(), None);
+    let t2_id = ticket2.id();
+    node.forgive(peer_a, prefix_ref.id());
+    let mut woke2 = false;
+    for _ in 0..32 {
+        match node.event() {
+            Some(Event::Woken(id)) if id == t2_id => woke2 = true,
+            Some(_) => {}
+            None => break,
+        }
+    }
+    if !woke2 {
+        faults |= 1 << 8;
+    }
+    if !matches!(node.answer(prefix_ref.id(), None), Answer::Upstream(p, _) if p == peer_a) {
+        faults |= 1 << 9;
+    }
+    node.cancel(ticket2);
+    node.release(child_ref);
+    node.release(prefix_ref);
+    faults
 }
 
 /// Runs a script of `(op, arg)` steps over prefix-scoped hidden exclusions, relay links, and dynamic scopes.

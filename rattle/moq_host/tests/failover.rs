@@ -373,7 +373,7 @@ fn a_group_that_comes_before_its_start_stays_after_another_way_ends() {
 	assert_eq!(reader.groups.len(), 0);
 	// What the second one says of the fetch, and all but the first group.
 	net.holds = [10, 20].map(|key| (ways[1], group_of_fetch(key))).to_vec();
-	net.holds.push((ways[1], vec![4, 3, 0, 1, 0]));
+	net.holds.push((ways[1], vec![4, 6, 0, 1, 2, 30, 0, 1]));
 	net.sever(ways[0]);
 	net.run();
 	assert_eq!(net.held.len(), 6, "{:?}", net.held);
@@ -449,7 +449,7 @@ fn a_fetch_outlives_any_ways() {
 			let mut late: Vec<_> = keys.iter().map(|key| group_of_fetch(*key as u8)).collect();
 			late.retain(|_| random.below(2) == 0);
 			if random.below(2) == 0 {
-				late.extend((0..64).map(|start| vec![4, 3, 0, start, 0]));
+				late.extend((0..64).map(|start| vec![4, 6, 0, start, 2, last as u8, 0, 1]));
 			}
 			net.holds = late.into_iter().map(|start| (*way, start)).collect();
 			for _ in 0..random.below(200) {

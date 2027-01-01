@@ -896,7 +896,7 @@ fn priority(parts: &Vec<Part>, key: u64) -> Option<i8> {
 fn id_of(line: &Line, track: &LiveTrack, key: u64) -> Option<id::Id> {
     match track.end_of(key) {
         None => line.open_intact(key, key.saturating_add(1)).pop(),
-        Some(ring::End::Incomplete(Cause::Truncated | Cause::Closed)) => None,
+        Some(ring::End::Incomplete(Cause::Truncated)) => None,
         Some(_) => Some(track.whole(key)?.id),
     }
 }

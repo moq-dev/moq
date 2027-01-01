@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use fetch_coalesce::handler::Answer;
 use group_cache::group::Prev;
+use kio::clock::Instant;
 use kixel_net::Path;
 use kixel_route::{Attr, Broadcast, Change, Claim, Edit, Msg};
 use live_track::frame::{Frame, Payload};
@@ -149,6 +150,8 @@ pub enum Do {
     Report { stream: u64, bitrate: u64 },
     /// Makes this tap's `Engine::open` return `Took::Stop` for this group key (testing declined bounded groups).
     DeclineGroup(Option<u64>),
+    /// Advances the tap's clock by `ms` milliseconds and runs `Session::timeout`.
+    Advance(u64),
 }
 
 /// The stream of a request, how many bytes were taken, or 1 for something that was done.
@@ -164,6 +167,7 @@ pub(crate) const IDENTITY: &str = "one";
 
 struct Ear {
     slab: StreamSlab,
+    now: Instant,
     notes: Vec<Note>,
     halves: Vec<Half>,
     /// The regions that the peer asked for, which have to be answered.
@@ -213,6 +217,10 @@ impl Lend for Ear {
 }
 
 impl Engine for Ear {
+    fn now(&self) -> Instant {
+        self.now
+    }
+
     fn slab(&mut self) -> &mut StreamSlab {
         &mut self.slab
     }
@@ -569,6 +577,12 @@ impl Parts {
                 ear.decline_key = key;
                 true
             }
+            Do::Advance(ms) => {
+                ear.now = ear.now.saturating_add(Duration::from_millis(ms));
+                let now = ear.now;
+                on!(session, it => it.timeout(now, ear, wire));
+                true
+            }
         };
         if is_done { Did::Done(1) } else { Did::Refused }
     }
@@ -576,7 +590,7 @@ impl Parts {
     fn close(self) -> bool {
         let Parts { session, mut wire, mut ear } = self;
         session.end(&mut ear, &mut wire);
-        let Ear { slab, notes: _, mut halves, asked: _, decline_key: _ } = ear;
+        let Ear { slab, now: _, notes: _, mut halves, asked: _, decline_key: _ } = ear;
         'halves: while let Some(half) = halves.pop() {
             half.reset(&StreamError::Cancel, &mut wire);
         }
@@ -589,7 +603,7 @@ impl Tap {
     pub fn new(side: Side) -> Tap {
         let [mut parts] = room::empty_array();
         let slab = StreamSlab::new(256, 1 << 16);
-        let ear = Ear { slab, notes: Vec::new(), halves: Vec::new(), asked: Vec::new(), decline_key: None };
+        let ear = Ear { slab, now: Instant::from_nanos(1_000_000_000_000), notes: Vec::new(), halves: Vec::new(), asked: Vec::new(), decline_key: None };
         parts.put(Parts { session: Any::new(side), wire: Wire::new(), ear });
         Tap { parts, is_open: true }
     }
@@ -606,6 +620,15 @@ impl Tap {
     /// What came since the last call.
     pub fn notes(&mut self) -> Vec<Note> {
         if self.is_open { std::mem::take(&mut self.parts.get_mut().ear.notes) } else { Vec::new() }
+    }
+
+    /// Earliest post-`FIN` grace deadline on outgoing bounded subscriptions (ms from `Instant::ZERO`).
+    pub fn deadline(&self) -> Option<u64> {
+        if !self.is_open {
+            return None;
+        }
+        let at = on!(&self.parts.get().session, it => it.deadline())?;
+        u64::try_from(at.saturating_duration_since(Instant::ZERO).as_millis()).ok()
     }
 
     /// Gives everything back, and says whether that was all.

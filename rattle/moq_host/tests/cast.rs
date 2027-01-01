@@ -676,3 +676,55 @@ fn a_way_is_of_its_own_session() {
 	assert_eq!(caught, [[0, 1, 2, 3]; 2]);
 	close(net);
 }
+
+/// Calling `Cast::vet()` repeatedly before draining wakes each reader at most once.
+#[test]
+fn cast_vet_deduplicates_woken_readers() {
+	let mut origin = moq_host::Origin::new(1, 1).expect("a node");
+	origin.publish("room", "cam").expect("a broadcast");
+	let number = origin.number("room", "cam", "voice").expect("a track");
+	let mut cast = moq_host::Cast::new(&mut origin, number).expect("a cast");
+	assert!(cast.publish(&mut origin, 0, 0));
+	let reader = cast.subscribe(&mut origin, 0, None).expect("a reader");
+	// Drain any initial wakes.
+	while cast.woken().is_some() {}
+	for _ in 0..8 {
+		cast.vet();
+	}
+	let woken: Vec<_> = std::iter::from_fn(|| cast.woken()).collect();
+	assert_eq!(woken, [moq_host::Wake::Reader(reader)]);
+	assert!(cast.close(&mut origin));
+}
+
+/// Consuming a moq-lite-05/06 `Hold` stream on a new `SUBSCRIBE` stream must remove the old `Hold` stream from
+/// `session.views` so closing or resetting the `TRACK` stream afterward does not disturb the active view.
+#[test]
+fn hold_stream_cleanup_does_not_disturb_subscribed_cast() {
+	let mut net = Net::new(2);
+	let conn = net.link(0, 1, 6, false);
+	net.nodes[1].origin.publish("room", "cam").expect("a broadcast");
+	net.run();
+	net.deaf = [0].into();
+	let number = net.nodes[1].create_cast("room", "cam", "voice", 0);
+	net.nodes[1].create("room", "cam", "voice", false);
+	// Stream 4: TRACK ("room", "voice") creates a Hold in `session.views`.
+	net.inject(1, conn, 4, b"\x06\x0b\x04room\x05voice");
+	net.run();
+	assert_eq!(net.nodes[1].send_datagram(number, 1, b"one"), Wrote::Kept);
+	net.run();
+	// Stream 8: SUBSCRIBE consumes the Hold from stream 4.
+	net.inject(1, conn, 8, b"\x02\x12\0\x04room\x05voice\x80\0\0\0\0\0");
+	net.run();
+	// Resetting the old TRACK stream 4 must NOT remove the live view on stream 8.
+	net.inject_reset(1, conn, 4);
+	net.run();
+	assert_eq!(net.nodes[1].send_datagram(number, 2, b"two"), Wrote::Kept);
+	net.run();
+	let count = net
+		.unheard
+		.iter()
+		.filter(|(_, out)| matches!(out, Out::Datagram { .. }))
+		.count();
+	assert_eq!(count, 2, "resetting consumed Hold stream must not kill the subscribed datagram view");
+	close(net);
+}

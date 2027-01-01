@@ -403,10 +403,27 @@ impl StreamSlab {
         }
     {
         self.release(piece);
-        // `reuse` takes the last one first. All before these two were freed already.
-        let Some(before) = self.free.len().checked_sub(if self.is_idle() { 1 } else { 2 }) else { return };
-        let Some(index) = self.free.get(before).copied() else { return };
-        self.discard(index);
+        // `reuse` takes the last one first. Free all earlier warm entries in `free`, stopping once we hit an already-empty slab.
+        let keep = if self.is_idle() { 0 } else { 1 };
+        let Some(mut end) = self.free.len().checked_sub(keep) else { return };
+        self.discard_warm(end);
+    }
+
+    /// Frees non-empty idle slabs in `self.free[..end]`, scanning backwards until an already-empty slab is reached.
+    #[total]
+    fn discard_warm(&mut self, end: usize)
+        ensures keeps { specs.Follows self.old.slabs [] self.new.slabs }
+    {
+        let mut at = end;
+        'warm: while at > 0 {
+            at -= 1;
+            let Some(index) = self.free.get(at).copied() else { break };
+            let Ok(slot) = usize::try_from(index) else { break };
+            if self.slabs.get(slot).is_none_or(|slab| slab.bytes.is_empty()) {
+                break;
+            }
+            self.discard(index);
+        }
     }
 
     /// Whether `append` goes on in a slab that nobody reads.
@@ -562,6 +579,25 @@ impl StreamSlab {
         self.open(lane, need)
     }
 
+    /// Returns a lane's current slab to `self.free` if nobody reads it, so replacing the lane never orphans its heap buffer.
+    #[total]
+    fn retire_idle(&mut self, lane: Lane)
+        ensures slabs { self.new.slabs ≡ self.old.slabs }
+        ensures bounds { specs.SameBounds self.old self.new }
+        ensures in_use { self.new.in_use ≡ self.old.in_use }
+    {
+        let current = match lane {
+            Lane::Stream => self.stream,
+            Lane::Small => self.small,
+        };
+        let Some(index) = current else { return };
+        if !self.slabs.get(index as usize).is_some_and(|slab| slab.readers == 0) {
+            return;
+        }
+        self.leave(index);
+        let _ = self.free.try_push(index);
+    }
+
     /// Moves a lane on to an empty slab.
     #[cold]
     #[inline(never)]
@@ -578,6 +614,7 @@ impl StreamSlab {
         if need > self.size as usize || self.in_use >= self.limit {
             return None;
         }
+        self.retire_idle(lane);
         let Some(index) = self.vacant() else {
             self.is_short = true;
             return None;
@@ -600,12 +637,8 @@ impl StreamSlab {
             return Some(index);
         }
         // A lane may have one that nobody reads.
-        if let Some(index) = self.stream {
-            let _ = self.free.try_push(index);
-        }
-        if let Some(index) = self.small {
-            let _ = self.free.try_push(index);
-        }
+        self.retire_idle(Lane::Stream);
+        self.retire_idle(Lane::Small);
         if let Some(index) = self.reuse() {
             return Some(index);
         }

@@ -1,6 +1,7 @@
 //! What a session tells the rest of its node.
 
 use fetch_coalesce::handler::Answer;
+use kio::clock::Instant;
 use kixel_route::Msg;
 use live_track::frame::Frame;
 use live_track::id::Id;
@@ -35,6 +36,8 @@ pub enum Of {
 ///
 /// A call only takes note: it can't call the session, which is in the middle of something.
 pub trait Engine {
+    fn now(&self) -> Instant;
+
     fn slab(&mut self) -> &mut StreamSlab;
 
     /// Whether the track of this is at hand. Until it is, no other call is about it: what a stream has for it stays with the

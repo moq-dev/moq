@@ -33,6 +33,11 @@ fn exclusion_checks() {
 }
 
 #[test]
+fn penalty_checks() {
+	assert_eq!(route_cases::penalty_checks(), 0);
+}
+
+#[test]
 fn exclusion_faults() {
 	cases::agree("exclusion_faults", route_cases::exclusion_faults);
 }

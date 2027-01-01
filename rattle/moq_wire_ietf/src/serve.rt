@@ -29,6 +29,9 @@ use crate::reply::filled;
 /// The most groups that one step passes over.
 const MAX_STEPS: usize = 64;
 
+/// The most live groups that are on their way to one subscriber at a time.
+pub const MAX_SENDING: usize = 32;
+
 /// What became of a step.
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
 pub enum Served {
@@ -179,21 +182,8 @@ pub fn is_coming(line: &Line, now: Instant) -> bool {
 
 /// Where the last one of so many frames is.
 fn locate(track: &LiveTrack, key: u64, frames: u64, is_timed: bool) -> Option<Cut> {
-    let mut places = Places::new(key, is_timed);
-    if is_timed {
-        // An object's id depends on those before it, if they were at the same time.
-        let (first, _) = track.frames(key)?;
-        let mut cursor = Cursor::new(key, first);
-        for _ in first..frames {
-            let Step::Frame { frame, .. } = track.next_frame(&mut cursor, Instant::from_nanos(0), None) else {
-                return None;
-            };
-            places.place(frame.ts);
-        }
-    } else {
-        places.last = frames.checked_sub(1);
-    }
-    Some(Cut { key, frames, location: Location { group: key, object: places.last? } })
+    let object = if is_timed { track.last_offset(key)? } else { frames.checked_sub(1)? };
+    Some(Cut { key, frames, location: Location { group: key, object } })
 }
 
 /// A live subscription of the peer. Its owner reads the line for it, and [steps](Serve::next) it once the line woke it or the
@@ -295,7 +285,7 @@ impl Serve {
             return None;
         }
         let mut end = self.last.map_or(cut.key, |last| cut.key.min(last.saturating_add(1)));
-        self.reader = Some(Reader::new(cut.key, None));
+        self.reader = Some(Reader::new(cut.key, self.facts.max_age));
         if let (Some(fill), Some((first, next))) = (&self.params.fill, filled(&self.params, Some(cut), self.facts.timescale > 0)) {
             // What there is of the newest one comes with that, unless it ends before.
             self.has_tail = first <= cut.key && next >= cut.key && !matches!(fill.filter.or(self.params.filter), Some(Filter::Range { last: Some(_), .. }));
@@ -362,7 +352,7 @@ impl Serve {
     }
 
     /// Finds where it begins, which is `None` until the track says that.
-    fn join(&mut self, line: &Line, is_timed: bool) -> Option<Reader> {
+    fn join(&mut self, line: &Line, is_timed: bool, max_delay: Option<std::time::Duration>) -> Option<Reader> {
         let (cut, live) = match edge(line, is_timed) {
             Edge::Unknown if self.is_blind || line.has_ended() && line.track().is_some() => (None, 0),
             Edge::Unknown => return None,
@@ -387,12 +377,12 @@ impl Serve {
             }
         }
         self.cut = cut;
-        Some(Reader::new(from, None))
+        Some(Reader::new(from, max_delay))
     }
 
     /// Answers it once that can be done.
     fn begin<T: Transport>(&mut self, line: &Line, facts: &Facts, session: &mut Session, out: &mut T) -> Served {
-        let Some(reader) = self.join(line, facts.timescale > 0) else { return Served::Pending };
+        let Some(reader) = self.join(line, facts.timescale > 0, facts.max_age) else { return Served::Pending };
         let Some(properties) = said(facts, &self.params, self.version) else {
             session.refuse(self.id, request::UNSUPPORTED_EXTENSION, out);
             return self.end();
@@ -430,7 +420,7 @@ impl Serve {
                 self.last = last.map(|Last { group, .. }| group);
                 if let Some(reader) = &self.reader {
                     if start.group > reader.low() {
-                        self.reader = Some(Reader::new(start.group, None));
+                        self.reader = Some(Reader::new(start.group, self.facts.max_age));
                     }
                 }
                 self.params.filter = params.filter;
@@ -460,7 +450,8 @@ impl Serve {
             self.reset_all(out);
         } else if was_paused {
             // Nothing carries over from before the pause.
-            self.reader = Some(self.join(line, is_timed).unwrap_or(Reader::new(0, None)));
+            let max_delay = self.facts.max_age;
+            self.reader = Some(self.join(line, is_timed, max_delay).unwrap_or(Reader::new(0, max_delay)));
         }
         Ok(match edge(line, is_timed) {
             Edge::At(cut) => Some(cut),
@@ -498,6 +489,20 @@ impl Serve {
         self.sending.remove(at);
         out.reset(stream, stream::CANCELLED);
         true
+    }
+
+    /// When a live group that it is sending becomes too old for `facts.max_age`, if nothing happens before.
+    pub fn stale_at(&self, line: &Line) -> Option<Instant> {
+        let delay = self.facts.max_age?;
+        let track = line.track()?;
+        let mut first: Option<Instant> = None;
+        for sending in self.sending.iter() {
+            let Some(at) = track.stale_at(sending.id.key(), delay) else { continue };
+            if first.is_none_or(|first| at < first) {
+                first = Some(at);
+            }
+        }
+        first
     }
 
     /// Ends the subscription, whose streams have to be over.
@@ -549,6 +554,10 @@ impl Serve {
         }
         let mut has_more = false;
         for step in 0..MAX_STEPS {
+            if self.sending.len() >= MAX_SENDING {
+                has_more = false;
+                break;
+            }
             let Some(reader) = &mut self.reader else { break };
             has_more = step == MAX_STEPS - 1;
             match track.next_group(reader, now) {
@@ -662,12 +671,28 @@ impl Serve {
         out: &mut T,
     ) -> Result<Going, EncodeError> {
         let Sending { id, stream, writer, places, next, from, piece } = sending;
+        let max_delay = self.facts.max_age;
         if out.is_full(*stream) {
-            return Ok(Going::Wait);
+            let mut probe = Cursor::new(id.key(), *next);
+            return match track.next_frame(&mut probe, now, max_delay) {
+                Step::End(End::Incomplete(Cause::Truncated)) | Step::Evicted { .. } => {
+                    out.reset(*stream, stream::TOO_FAR_BEHIND);
+                    Ok(Going::Over)
+                }
+                Step::Stale => {
+                    out.reset(*stream, stream::DELIVERY_TIMEOUT);
+                    Ok(Going::Over)
+                }
+                Step::Skipped => {
+                    out.reset(*stream, stream::CANCELLED);
+                    Ok(Going::Over)
+                }
+                Step::Frame { .. } | Step::Pending | Step::End(_) => Ok(Going::Wait),
+            };
         }
         let mut cursor = Cursor::new(id.key(), *next);
         let mut w = Encoder::new(Vec::new(), self.version.form());
-        match track.next_frame(&mut cursor, now, None) {
+        match track.next_frame(&mut cursor, now, max_delay) {
             Step::Frame { frame, .. } => {
                 let (mut how, len) = How::of(frame.payload.len(), frame.inflated_size)?;
                 if *next < *from {

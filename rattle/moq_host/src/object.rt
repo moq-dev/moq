@@ -4,6 +4,7 @@ use fetch_coalesce::coalesce::Coalescer;
 use fetch_coalesce::inflight::PullStep;
 use fetch_coalesce::span::{End as Until, Order, Span, Start as From};
 use group_cache::group::{Frame, Group, Prev, State};
+use kio::clock::Instant;
 use live_track::reader::{Next, Reader};
 use moq_coding::coding::EncodeError;
 use moq_wire_ietf::{About, Cut, Edge, Facts, Plan, Reply, Serve, Served, edge, fill, is_coming, is_open_ended, plan, priority_of, status};
@@ -21,6 +22,9 @@ use crate::port::Port;
 
 /// More fills of one subscription than this at once are too many.
 const MAX_FILLS: usize = 8;
+
+/// Maximum queued `SUBSCRIBE_UPDATE`s before `SUBSCRIBE_OK` arrives.
+const MAX_EARLY: usize = 8;
 
 /// More groups that were over than this don't go out at once. Each has a stream of its own, so one that the peer doesn't read holds
 /// none of the others back, and it would have to leave that many unread.
@@ -241,6 +245,14 @@ impl Object {
         }
     }
 
+    /// When a live group that it is sending becomes too old for the track's `max_age`.
+    pub(crate) fn stale_at(&self, line: &Line) -> Option<Instant> {
+        match &self.task {
+            Task::Live(live) => live.serve.stale_at(line),
+            Task::Status(_) | Task::Fetch(_) => None,
+        }
+    }
+
     pub(crate) fn is_subscription(&self) -> bool {
         matches!(&self.task, Task::Live(_))
     }
@@ -273,6 +285,14 @@ impl Object {
         let id = self.id;
         match &mut self.task {
             Task::Live(live) => {
+                if live.early.len() >= MAX_EARLY {
+                    if live.serve.is_answered() {
+                        stage.session.updated(id, Err(request::EXCESSIVE_LOAD), stage.port);
+                    } else {
+                        stage.session.refuse(id, request::EXCESSIVE_LOAD, stage.port);
+                    }
+                    return false;
+                }
                 live.early.push((update, params));
                 live.update(id, stage)
             }

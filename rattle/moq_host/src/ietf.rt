@@ -38,6 +38,9 @@ const GRACE: Duration = Duration::from_secs(5);
 /// One of these has room for any datagram.
 const SCRATCH: u32 = 4096;
 
+/// Maximum queued peer notes before pausing incoming stream reads until drained.
+const MAX_NOTES: usize = 4096;
+
 /// What the session starts with, once it is known who the peer is.
 #[derive(Drop)]
 struct Before {
@@ -64,6 +67,8 @@ pub(crate) struct Ietf {
     link: Option<Link>,
     pub(crate) port: Port,
     notes: VecDeque<Note>,
+    /// Incoming streams paused because `notes` reached [`MAX_NOTES`].
+    note_paused: BTreeSet<u64>,
     /// Stands in for the track that isn't there.
     spare: StreamSlab,
     /// Where a datagram is until its track has it.
@@ -109,6 +114,7 @@ impl Ietf {
             link: None,
             port: Port::new(),
             notes: VecDeque::new(),
+            note_paused: BTreeSet::new(),
             spare: StreamSlab::new(16, 0),
             scratch: StreamSlab::new(SCRATCH, 2),
             casts: BTreeMap::new(),
@@ -187,10 +193,22 @@ impl Ietf {
         Some(number(self.link.as_ref()?.pull.of_stream(stream)?))
     }
 
+    /// The peer's track request id answered on `stream` (data uni stream or bidi request stream).
+    pub(crate) fn request_of(&self, stream: u64) -> Option<u64> {
+        if let Some(request) = self.port.owner_of(stream) {
+            return Some(request);
+        }
+        self.link.as_ref()?.session.request_of(stream)
+    }
+
     /// How many of these bytes it took. Those that are left have to come again, with all that follows them, once
     /// [`resumed`](Ietf::resumed) says so or the track of the stream is there.
     pub(crate) fn recv(&mut self, stream: u64, bytes: &[u8], is_end: bool, lend: Lend<'_>) -> usize {
         self.start();
+        if self.notes.len() >= MAX_NOTES {
+            self.note_paused.insert(stream);
+            return 0;
+        }
         if let Some(sub) = self.sub_of(stream).filter(|sub| self.paused.contains(sub)) {
             self.stalled.insert(stream, sub);
             return 0;
@@ -211,6 +229,7 @@ impl Ietf {
     }
 
     pub(crate) fn reset(&mut self, stream: u64, lend: Lend<'_>) {
+        self.note_paused.remove(&stream);
         self.again.remove(&stream);
         self.stalled.remove(&stream);
         let Ietf { link: Some(link), port, notes, spare, .. } = self else { return };
@@ -245,6 +264,11 @@ impl Ietf {
 
     /// A stream to offer again, with whatever is left of it.
     pub(crate) fn resumed(&mut self) -> Option<u64> {
+        if self.notes.len() < MAX_NOTES {
+            if let Some(stream) = self.note_paused.pop_first() {
+                return Some(stream);
+            }
+        }
         if let Some(stream) = self.resumed.pop_front() {
             return Some(stream);
         }
@@ -262,6 +286,9 @@ impl Ietf {
     /// Goes on until there is a note, or nothing to do. What the peer said of a track comes only once that is lent.
     pub(crate) fn turn(&mut self, lend: Lend<'_>, routes: &mut RouteNode) {
         self.start();
+        if self.notes.len() >= MAX_NOTES {
+            return;
+        }
         let now = lend.now;
         let Ietf { link: Some(link), port, notes, spare, opening, .. } = self else { return };
         let want = link.next(&mut Hands { lend, notes, spare, table: &mut *routes }, port);

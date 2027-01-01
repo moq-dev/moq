@@ -951,6 +951,36 @@ impl InFlight {
         }
     }
 
+    /// Peeks the next frame of in-flight pulled group `key` for `waiter` without advancing its cursor or detaching.
+    pub(crate) fn peek_frame<'a>(&'a self, waiter: u64, key: u64) -> PullStep<'a> {
+        let Some(at) = self.find_for_reader(waiter, key) else {
+            return PullStep::Evicted { first: None };
+        };
+        let Some(&(cursor, _)) = self.groups[at].cursors.get(&waiter) else {
+            return PullStep::Evicted { first: None };
+        };
+        let first = self.groups[at].first_frame;
+        let next = self.groups[at].next_frame();
+        let end = self.groups[at].end;
+        if end == PullEnd::Skipped {
+            return PullStep::Skipped;
+        }
+        if cursor < first {
+            return PullStep::Evicted { first: Some(first) };
+        }
+        if cursor >= next {
+            return match end {
+                PullEnd::Ended(state) => PullStep::End(state),
+                PullEnd::Open | PullEnd::Skipped => PullStep::Pending,
+            };
+        }
+        let Ok(offset) = usize::try_from(cursor - first) else { return PullStep::Pending };
+        match self.groups[at].frames.get(offset) {
+            Some(frame) => PullStep::Frame { index: cursor, frame },
+            None => PullStep::Pending,
+        }
+    }
+
     /// Reads the next frame of in-flight pulled group `key` for `waiter`.
     pub(crate) fn next_frame<'a>(&'a mut self, waiter: u64, key: u64, slab: &mut StreamSlab) -> PullStep<'a> {
         let Some(at) = self.find_for_reader(waiter, key) else {

@@ -167,6 +167,7 @@ exports = [
     "moq_host::track::impl-Track::open",
     "moq_host::track::impl-Track::open_past",
     "moq_host::track::impl-Track::pair",
+    "moq_host::track::impl-Track::peek_frame",
     "moq_host::track::impl-Track::poll",
     "moq_host::track::impl-Track::publish",
     "moq_host::track::impl-Track::quit",

@@ -84,6 +84,19 @@ pub enum Read {
     Pending,
 }
 
+/// Metadata of the next frame of a group, without copying, inflating, or advancing past it.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Peek {
+    /// The next frame's index, timestamp, raw byte size, and inflated size if deflated.
+    Frame { index: u64, ts: u64, size: u32, inflated_size: Option<u32> },
+    /// It had all of the group's frames. Unless the group is complete, there may have been more.
+    End { is_complete: bool, end_ts: Option<u64> },
+    /// The rest is gone, or it took too long.
+    Lost,
+    /// It is told of the next change.
+    Pending,
+}
+
 /// Where the frames of a group are.
 enum Place {
     Live(Cursor),
@@ -116,10 +129,26 @@ fn copy(frame: &group_cache::group::Frame, slab: &StreamSlab, out: &mut Vec<u8>)
     }
 }
 
+/// Total raw payload length of a held frame.
+fn frame_size(frame: &group_cache::group::Frame) -> u32 {
+    let mut len = frame.payload.as_ref().map_or(0, |piece| piece.len());
+    'rest: for piece in frame.rest.iter() {
+        len = len.saturating_add(piece.len());
+    }
+    len
+}
+
 fn ended(state: State) -> Read {
     match state {
         State::Complete { end_ts } => Read::End { is_complete: true, end_ts },
         State::Incomplete(_) => Read::End { is_complete: false, end_ts: None },
+    }
+}
+
+fn peek_ended(state: State) -> Peek {
+    match state {
+        State::Complete { end_ts } => Peek::End { is_complete: true, end_ts },
+        State::Incomplete(_) => Peek::End { is_complete: false, end_ts: None },
     }
 }
 
@@ -203,6 +232,78 @@ impl Viewer {
         if let Some(place) = self.take(key) {
             leave(self.waiter, key, place, coalescer, slab);
             self.reader.finish_live(key);
+        }
+    }
+
+    /// Metadata of the next frame of a group that it reads, without copying, inflating, or advancing past it.
+    pub(crate) fn peek_frame(
+        &mut self,
+        key: u64,
+        line: &Line,
+        coalescer: &mut Coalescer,
+        slab: &mut StreamSlab,
+        now: Instant,
+    ) -> Peek {
+        'places: for _ in 0..3 {
+            let Some(place) = self.take(key) else { return Peek::Lost };
+            let (peek, next) = match place {
+                Place::Live(cursor) => {
+                    let peek = self.peek_live(key, &cursor, line, now);
+                    (Some(peek), Some(Place::Live(cursor)))
+                }
+                Place::Pulled { prev, next } => self.peek_pulled(key, prev, next, line, coalescer, slab),
+                Place::Held { group, at, then } => peek_held(key, group, at, then, slab),
+            };
+            if let Some(next) = next {
+                self.groups.push((key, next));
+            }
+            if let Some(peek) = peek {
+                return peek;
+            }
+        }
+        Peek::Lost
+    }
+
+    fn peek_live(&self, key: u64, cursor: &Cursor, line: &Line, now: Instant) -> Peek {
+        let mut probe = Cursor::new(cursor.key(), cursor.frame());
+        let Some(track) = line.track() else { return Peek::Pending };
+        match track.next_frame(&mut probe, now, self.reader.max_delay_for(key)) {
+            Step::Frame { index, frame } => {
+                Peek::Frame { index, ts: frame.ts, size: frame.payload.len(), inflated_size: frame.inflated_size }
+            }
+            Step::Pending => Peek::Pending,
+            Step::End(ring::End::Complete { end_ts }) => Peek::End { is_complete: true, end_ts },
+            Step::End(ring::End::Incomplete(_)) => Peek::End { is_complete: false, end_ts: None },
+            Step::Skipped | Step::Evicted { .. } | Step::Stale => Peek::Lost,
+        }
+    }
+
+    fn peek_pulled(
+        &mut self,
+        key: u64,
+        prev: CachedPrev,
+        next: u64,
+        line: &Line,
+        coalescer: &mut Coalescer,
+        slab: &mut StreamSlab,
+    ) -> (Option<Peek>, Option<Place>) {
+        match coalescer.peek_pull_frame(self.waiter, key) {
+            PullStep::Frame { index, frame } => {
+                let peek = Peek::Frame { index, ts: frame.ts, size: frame_size(frame), inflated_size: frame.inflated_size };
+                (Some(peek), Some(Place::Pulled { prev, next }))
+            }
+            PullStep::Pending => (Some(Peek::Pending), Some(Place::Pulled { prev, next })),
+            PullStep::End(state) => {
+                if state == State::Incomplete(Cut::Truncated) {
+                    self.reader.pull_truncated(key, prev, next, line);
+                    if let Some(frame) = self.reader.take_rest(key) {
+                        coalescer.detach_pull(self.waiter, key, slab);
+                        return (None, Some(Place::Live(Cursor::new(key, frame))));
+                    }
+                }
+                (Some(peek_ended(state)), Some(Place::Pulled { prev, next }))
+            }
+            PullStep::Skipped | PullStep::Evicted { .. } => (Some(Peek::Lost), Some(Place::Pulled { prev, next })),
         }
     }
 
@@ -292,6 +393,29 @@ impl Viewer {
                 (Some(ended(state)), None)
             }
             PullStep::Skipped | PullStep::Evicted { .. } => (Some(Read::Lost), None),
+        }
+    }
+}
+
+fn peek_held(
+    key: u64,
+    group: Group,
+    at: usize,
+    then: Option<u64>,
+    slab: &mut StreamSlab,
+) -> (Option<Peek>, Option<Place>) {
+    if let Some(frame) = group.frames().get(at) {
+        let peek = Peek::Frame { index: at as u64, ts: frame.ts, size: frame_size(frame), inflated_size: frame.inflated_size };
+        return (Some(peek), Some(Place::Held { group, at, then }));
+    }
+    match then {
+        Some(frame) => {
+            group.release(slab);
+            (None, Some(Place::Live(Cursor::new(key, frame))))
+        }
+        None => {
+            let state = group.state();
+            (Some(peek_ended(state)), Some(Place::Held { group, at, then }))
         }
     }
 }

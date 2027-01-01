@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use fetch_coalesce::inflight::Pause;
 use fetch_coalesce::span::{End as Till, Order as Way, Span, Start as From};
+use kio::clock::Instant;
 use kixel_net::Prefix;
 use kixel_route::{Broadcast, Msg};
 use live_track::id::{self, Id};
@@ -28,7 +29,7 @@ use crate::engine::{Engine, Of};
 use crate::facts::count;
 use crate::intake::Intake;
 use crate::listing::Names;
-use crate::pull::{Lane, LaneStep, Tracked, held_prev, prev_floor};
+use crate::pull::{FIN_GRACE, Lane, LaneStep, Tracked, held_prev, prev_floor};
 use crate::serve::say;
 use crate::table::Table;
 use crate::transport::{self, Half, Open, Streams, Transport};
@@ -50,6 +51,9 @@ impl Limits {
 
 /// The least credit that each stream of the peer has to have, or a message may never come whole.
 pub const MIN_WINDOW: usize = 128 * 1024;
+
+/// Maximum protocol steps executed in a single `recv` call before yielding back via `resumed()`.
+const MAX_WORK_STEPS: usize = 1024;
 
 /// What a protocol that shares these streams adds to them.
 pub trait Dialect {
@@ -261,6 +265,44 @@ impl<D: Dialect + Drop> Session<D> {
         }
     }
 
+    /// Earliest deadline at which an outgoing bounded subscription waiting for delayed uni `GROUP` streams after
+    /// control `FIN` / `SUBSCRIBE_END` expires.
+    pub fn deadline(&self) -> Option<Instant> {
+        let mut first: Option<Instant> = None;
+        for sub in self.subs.values() {
+            let Some(at) = sub.grace_at else { continue };
+            if first.is_none_or(|first| at < first) {
+                first = Some(at);
+            }
+        }
+        first
+    }
+
+    /// Outgoing subscriptions whose post-`FIN` grace deadline has elapsed at `now`.
+    pub fn overdue(&self, now: Instant) -> Vec<Of> {
+        let mut due = Vec::new();
+        for sub in self.subs.values() {
+            if sub.grace_at.is_some_and(|at| at <= now) {
+                due.push(sub.of);
+            }
+        }
+        due
+    }
+
+    /// Fails any outgoing bounded subscriptions whose post-`FIN` grace deadline elapsed at `now` and whose track is
+    /// currently lent (`engine.has(sub.of)`).
+    pub fn timeout<E: Engine, T: Transport>(&mut self, now: Instant, engine: &mut E, out: &mut T) {
+        let mut expired = Vec::new();
+        for (&id, sub) in self.subs.iter() {
+            if sub.grace_at.is_some_and(|at| at <= now) && engine.has(sub.of) {
+                expired.push(id);
+            }
+        }
+        for id in expired {
+            self.fail_sub(id, &StreamError::MalformedTrack, engine, out);
+        }
+    }
+
     /// A stream whose bytes may be taken now, though they weren't before. Offer them again, even if there are none.
     pub fn resumed(&mut self) -> Option<u64> {
         self.resumed.pop_front()
@@ -332,7 +374,8 @@ impl<D: Dialect + Drop> Session<D> {
         engine: &mut E,
         out: &mut T,
     ) -> Turn {
-        for _ in 0..rest.len().saturating_add(4) {
+        let bound = rest.len().saturating_add(4).min(MAX_WORK_STEPS);
+        for _ in 0..bound {
             match self.step(it, rest, engine, out) {
                 Ok(Turn::Again) => {}
                 Ok(turn) => return turn,
@@ -349,6 +392,10 @@ impl<D: Dialect + Drop> Session<D> {
                     return Turn::Over;
                 }
             }
+        }
+        if !rest.is_empty() {
+            self.resumed.push_back(it.stream);
+            return Turn::Stuck;
         }
         Turn::More
     }
@@ -423,6 +470,9 @@ impl<D: Dialect + Drop> Session<D> {
                         }
                     } else {
                         sub.control_ended = true;
+                        if sub.is_bounded() && !sub.mode.is_info() && sub.grace_at.is_none() {
+                            sub.grace_at = Some(engine.now().saturating_add(FIN_GRACE));
+                        }
                         self.settle(id, engine);
                     }
                 }
@@ -1156,6 +1206,9 @@ impl<D: Dialect + Drop> Session<D> {
                 for stream in std::mem::take(&mut sub.paused) {
                     self.resumed.push_back(stream);
                 }
+            }
+            if sub.ending.is_some() && sub.is_bounded() && !sub.mode.is_info() && sub.grace_at.is_none() {
+                sub.grace_at = Some(engine.now().saturating_add(FIN_GRACE));
             }
             retract
         };

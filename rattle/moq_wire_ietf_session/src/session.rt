@@ -254,6 +254,15 @@ impl Session {
         self.requests.contains_key(&id)
     }
 
+    /// The track request id answered on this bidirectional stream, if any.
+    pub fn request_of(&self, stream: u64) -> Option<u64> {
+        let Stream { role: Role::Request(request), .. } = self.streams.get(&stream)? else { return None };
+        match request.kind {
+            Kind::Subscribe | Kind::Status | Kind::Fetch => Some(request.id),
+            _ => None,
+        }
+    }
+
     // ---- Streams
 
     /// Sends the SETUP. It comes first.

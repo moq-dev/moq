@@ -10,6 +10,7 @@ use std::time::Duration;
 use fetch_coalesce::handler::Answer;
 use fetch_coalesce::inflight::Pause;
 use fetch_coalesce::span::Span;
+use kio::clock::Instant;
 use kixel_moq::{Mesh, On};
 use moq_coding::coding::Encoder;
 use kixel_net::{Identity, NodeId, Path, Prefix, Prefixes};
@@ -39,6 +40,9 @@ use crate::listing::heard;
 use crate::note::{CONNECTION, Note, Want};
 use crate::origin::Kind;
 use crate::port::Port;
+
+/// Maximum queued peer notes before pausing incoming stream reads until drained.
+const MAX_NOTES: usize = 4096;
 
 /// What a request has to know of one of its group streams, which it is told with its next step.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
@@ -81,6 +85,8 @@ pub(crate) struct Eight {
     is_open: bool,
     pub(crate) port: Port,
     notes: VecDeque<Note>,
+    /// Incoming streams paused because `notes` reached [`MAX_NOTES`].
+    note_paused: BTreeSet<u64>,
     /// Stands in for the track that isn't there.
     spare: StreamSlab,
     /// The stream of each subscription of this side, and what it asks for: whether the newest group goes first, and what else.
@@ -125,6 +131,7 @@ impl Eight {
             is_open: true,
             port: Port::new(),
             notes: VecDeque::new(),
+            note_paused: BTreeSet::new(),
             spare: StreamSlab::new(16, 0),
             streams: BTreeMap::new(),
             subs: BTreeMap::new(),
@@ -212,7 +219,7 @@ impl Eight {
     /// The request of the peer that a stream of this side answers.
     pub(crate) fn request_of(&self, stream: u64) -> Option<u64> {
         if !is_uni(stream) {
-            return Some(stream);
+            return if self.ids.contains_key(&stream) { Some(stream) } else { None };
         }
         if !self.is_open {
             return None;
@@ -227,6 +234,10 @@ impl Eight {
         if !self.is_open {
             return bytes.len();
         }
+        if self.notes.len() >= MAX_NOTES {
+            self.note_paused.insert(stream);
+            return 0;
+        }
         let Eight { parts, port, notes, spare, subs, .. } = self;
         let Parts { any, halves } = parts.get_mut();
         let mut node = Node { lend, notes, halves, spare, subs };
@@ -235,6 +246,7 @@ impl Eight {
 
     /// The peer gave up a stream.
     pub(crate) fn reset(&mut self, stream: u64, code: u32, lend: Lend<'_>) {
+        self.note_paused.remove(&stream);
         if !self.is_open {
             return;
         }
@@ -340,8 +352,47 @@ impl Eight {
 
     /// A stream to offer again, with whatever is left of it.
     pub(crate) fn resumed(&mut self) -> Option<u64> {
+        if self.notes.len() < MAX_NOTES {
+            if let Some(stream) = self.note_paused.pop_first() {
+                return Some(stream);
+            }
+        }
         let (any, _) = self.split()?;
         on!(any, it => it.resumed())
+    }
+
+    /// Earliest post-`FIN` grace deadline on outgoing bounded subscriptions.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        if !self.is_open {
+            return None;
+        }
+        on!(&self.parts.get().any, it => it.deadline())
+    }
+
+    /// Outgoing subscription numbers whose post-`FIN` grace deadline elapsed at `now`.
+    pub(crate) fn overdue(&self, now: Instant) -> Vec<u64> {
+        let mut subs = Vec::new();
+        if !self.is_open {
+            return subs;
+        }
+        for of in on!(&self.parts.get().any, it => it.overdue(now)) {
+            match of {
+                Of::Source(sub) | Of::Pull(sub) => subs.push(sub),
+            }
+        }
+        subs
+    }
+
+    /// Fails overdue outgoing bounded subscriptions whose track is currently lent.
+    pub(crate) fn timeout(&mut self, lend: Lend<'_>) {
+        if !self.is_open {
+            return;
+        }
+        let now = lend.now;
+        let Eight { parts, port, notes, spare, subs, .. } = self;
+        let Parts { any, halves } = parts.get_mut();
+        let mut node = Node { lend, notes, halves, spare, subs };
+        on!(any, it => it.timeout(now, &mut node, port));
     }
 
     pub(crate) fn note(&mut self) -> Option<Note> {
@@ -725,6 +776,10 @@ fn loss_of(error: &StreamError) -> Loss {
 }
 
 impl Engine for Node<'_> {
+    fn now(&self) -> Instant {
+        self.lend.now
+    }
+
     fn slab(&mut self) -> &mut StreamSlab {
         self.lend.slab(self.spare)
     }

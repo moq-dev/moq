@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use kio::clock::Instant;
-use moq_lite08::Serve;
+use moq_lite08::{Serve, Source};
 use moq_lite08_wire::subscribe::Start;
 use moq_wire_lite::serve::Serving;
 use route_node::{Permit, RelayPath};
@@ -77,9 +77,8 @@ impl Answering {
     pub(crate) fn stale_at(&self, line: &Line) -> Option<Instant> {
         match self {
             Answering::Ranges { serving, .. } => serving.stale_at(line),
-            Answering::Eight(it) => it.serve.due(line),
-            // Whoever asks says nothing of how long it waits.
-            Answering::Object(_) => None,
+            Answering::Eight(it) => it.serve.deadline(Some(Source::Line(line))),
+            Answering::Object(it) => it.stale_at(line),
         }
     }
 

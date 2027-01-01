@@ -394,6 +394,10 @@ impl Lend for Hub {
 }
 
 impl Engine for Hub {
+    fn now(&self) -> Instant {
+        self.now
+    }
+
     fn slab(&mut self) -> &mut StreamSlab {
         if self.is_lent { &mut self.slab } else { &mut self.spare }
     }

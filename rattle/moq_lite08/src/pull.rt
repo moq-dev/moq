@@ -6,10 +6,12 @@
 //! and subscriber-side span accounting over `[start_floor, Resolved End)`.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use fetch_coalesce::handler::Answer;
 use fetch_coalesce::inflight::Pause;
 use group_cache::group::{Cut, Prev as HeldPrev, State};
+use kio::clock::Instant;
 use live_track::ring::TrackEnd;
 use moq_coding::{SessionError, StreamError};
 use moq_lite08_wire::subscribe::{End, Start, SubscribeAnswer, SubscribeOk};
@@ -24,6 +26,9 @@ use crate::session::Fault;
 
 /// Maximum disjoint accounted ranges tracked on a single bounded subscription.
 const MAX_ACCOUNTED: usize = 16_384;
+
+/// How long an outgoing bounded subscription waits for delayed uni `GROUP` streams after control `FIN` or `SUBSCRIBE_END`.
+pub const FIN_GRACE: Duration = Duration::from_secs(5);
 
 /// What `SUBSCRIBE_OK.end` must match for the requested `End`.
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
@@ -106,6 +111,8 @@ pub(crate) struct Tracked {
     pub(crate) pause: Pause,
     pub(crate) control_ended: bool,
     pub(crate) ending: Option<TrackEnd>,
+    /// Deadline by which delayed uni `GROUP` streams must settle a bounded subscription after control `FIN` / `SUBSCRIBE_END`.
+    pub(crate) grace_at: Option<Instant>,
 }
 
 /// One incoming uni `0x0 GROUP` stream feeding a `Tracked` subscription or pull.
@@ -135,6 +142,7 @@ impl Tracked {
             pause: Pause::None,
             control_ended: false,
             ending: None,
+            grace_at: None,
         }
     }
 

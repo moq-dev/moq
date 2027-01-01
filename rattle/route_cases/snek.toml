@@ -12,6 +12,7 @@ exports = [
     "route_cases::mesh_faults",
     "route_cases::near_faults",
     "route_cases::own_faults",
+    "route_cases::penalty_checks",
     "route_cases::route_cases",
     "route_cases::route_faults",
 ]

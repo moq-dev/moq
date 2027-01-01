@@ -696,27 +696,16 @@ impl Sending {
 }
 
 /// When `key` has outlived `delay` since a later group arrived at this hop. `None` for the latest group, which never expires.
-fn expires_at(key: u64, delay: Duration, track: &LiveTrack) -> Option<Instant> {
-    if track.frames(key).is_some() {
-        return track.stale_at(key, delay);
+fn expires_at(key: u64, delay: Duration, source: &Source<'_>) -> Option<Instant> {
+    match source {
+        Source::Line(line) => line.track()?.stale_after(key, delay),
+        Source::Timing { track, .. } => track.stale_after(key, delay),
     }
-    // It is below the live ring, so what counts is when the earliest group above it arrived.
-    let later = track.key_from(key.checked_add(1)?)?;
-    track.arrived_at(later)?.checked_add(delay)
 }
 
 /// Whether `key` has outlived `delay` since a later group arrived at this hop. The latest group never expires.
 fn is_expired(key: u64, delay: Duration, source: &Source<'_>, now: Instant) -> bool {
-    match source {
-        Source::Line(line) => {
-            let Some(track) = line.track() else { return false };
-            expires_at(key, delay, track).is_some_and(|at| now >= at)
-        }
-        Source::Timing { track, .. } => match track.stale_at(key, delay) {
-            Some(at) => now >= at,
-            None => false,
-        },
-    }
+    expires_at(key, delay, source).is_some_and(|at| now >= at)
 }
 
 /// A unified subscription of a peer (live, cached, historical, timing, or `Mode::Info`).
@@ -1010,13 +999,13 @@ impl Serve {
 
     /// When to [step](Serve::next) it again though nothing happens before: a group of its own is too old then, or it no longer
     /// waits for one that comes late.
-    pub fn due(&self, line: &Line) -> Option<Instant> {
+    pub fn deadline(&self, source: Option<Source<'_>>) -> Option<Instant> {
         let work = &self.work;
         let mut first = match work.stop_passed_at {
             Some(at) if !work.live_done => Some(at.saturating_add(work.stop_grace())),
             _ => None,
         };
-        let Some(track) = line.track() else { return first };
+        let Some(src) = source else { return first };
         let mut keys = Vec::new();
         for sending in work.sending.iter() {
             if !sending.is_historical_live {
@@ -1024,18 +1013,30 @@ impl Serve {
             }
         }
         if let Some(ready) = &work.pending_live {
-            keys.push(ready.key);
+            if !ready.is_historical_live {
+                keys.push(ready.key);
+            }
+        }
+        if let Some(ready) = &work.pending_past {
+            if !ready.is_historical_live {
+                keys.push(ready.key);
+            }
         }
         if let Some((id, _)) = &work.parked_live {
             keys.push(id.key());
         }
         for key in keys {
-            let Some(at) = work.max_delay_for(key).and_then(|delay| expires_at(key, delay, track)) else { continue };
+            let Some(at) = work.max_delay_for(key).and_then(|delay| expires_at(key, delay, &src)) else { continue };
             if first.is_none_or(|first| at < first) {
                 first = Some(at);
             }
         }
         first
+    }
+
+    /// Convenience wrapper over [`Serve::deadline`] for a live [`Line`].
+    pub fn due(&self, line: &Line) -> Option<Instant> {
+        self.deadline(Some(Source::Line(line)))
     }
 
     /// Advances this subscription one step. Checks the active `ScopeView` permit before any outgoing write.
@@ -1467,6 +1468,19 @@ impl Work {
         if let Some(facts) = stock.facts {
             // Try to open any waiting live group first, then any waiting historical/past group.
             if let Some(ready) = self.pending_live.take() {
+                let expired = !ready.is_historical_live
+                    && self.max_delay_for(ready.key).is_some_and(|delay| {
+                        stock.source.is_some_and(|src| is_expired(ready.key, delay, &src, stock.desk.now))
+                    });
+                if expired {
+                    let key = ready.key;
+                    let prev = ready.prev;
+                    ready.release(stock.coalescer, stock.desk.slab);
+                    streams.clear_wait_tier(self.id, true);
+                    let live_low = self.live.as_ref().map(|r| r.low());
+                    self.drop_group(prev, key, Reason::Retryable, live_low);
+                    return Served::Again;
+                }
                 if self.try_open(ready, facts, stock.coalescer, stock.desk.slab, streams, out) {
                     is_busy = true;
                 }
@@ -1474,6 +1488,19 @@ impl Work {
                 streams.clear_wait_tier(self.id, true);
             }
             if let Some(ready) = self.pending_past.take() {
+                let expired = !ready.is_historical_live
+                    && self.max_delay_for(ready.key).is_some_and(|delay| {
+                        stock.source.is_some_and(|src| is_expired(ready.key, delay, &src, stock.desk.now))
+                    });
+                if expired {
+                    let key = ready.key;
+                    let prev = ready.prev;
+                    ready.release(stock.coalescer, stock.desk.slab);
+                    streams.clear_wait_tier(self.id, false);
+                    let live_low = self.live.as_ref().map(|r| r.low());
+                    self.drop_group(prev, key, Reason::Retryable, live_low);
+                    return Served::Again;
+                }
                 if self.try_open(ready, facts, stock.coalescer, stock.desk.slab, streams, out) {
                     is_busy = true;
                 }

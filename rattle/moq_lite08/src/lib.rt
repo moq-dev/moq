@@ -23,6 +23,7 @@ pub use engine::{Engine, Of};
 pub use facts::Facts;
 pub use gate::Pass;
 pub use listing::{Listing, MAX_TRACKS};
+pub use pull::FIN_GRACE;
 pub use serve::{Serve, Served, Source, Stock};
 pub use session::{Dialect, Limits, Lite, MIN_WINDOW, Session};
 pub use transport::{Ending, Half, Open, Rank, Streams, Transport};

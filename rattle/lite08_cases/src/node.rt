@@ -216,6 +216,17 @@ impl Parts {
         Some(Parts { links: Vec::new(), hub, me, routed: Vec::new() })
     }
 
+    /// Runs `Session::timeout` on every active link.
+    fn timeout(&mut self) {
+        let now = self.hub.now;
+        for at in 0..self.links.len() {
+            self.speak(at);
+            if let Some(link) = self.links.get_mut(at) {
+                on!(&mut link.session, it => it.timeout(now, &mut self.hub, &mut link.wire));
+            }
+        }
+    }
+
     /// Whom the next calls of the engine are of.
     fn speak(&mut self, at: usize)
         ensures { self.new.links ≡ self.old.links }
@@ -313,6 +324,7 @@ impl Parts {
                 self.hub.now = self.hub.now.saturating_add(std::time::Duration::from_millis(count));
                 self.hub.routes.clock(self.hub.now);
                 self.hub.routes.timeout(self.hub.now);
+                self.timeout();
             }
             Op::Connect { link, side } => return self.connect(link, side),
             Op::Allow { link, is_allowed } => return self.allow(link, is_allowed),
@@ -773,6 +785,44 @@ impl Node {
         }
         parts.routed = others;
         (outs, msgs)
+    }
+
+    /// Earliest pending deadline across all active `Serve` and `Session` timers (nanos from `Instant::ZERO`).
+    pub fn deadline(&self) -> Option<u64> {
+        if !self.is_open {
+            return None;
+        }
+        let parts = self.parts.get();
+        let mut first: Option<Instant> = None;
+        for link in parts.links.iter() {
+            if let Some(at) = on!(&link.session, it => it.deadline()) {
+                if first.is_none_or(|first| at < first) {
+                    first = Some(at);
+                }
+            }
+        }
+        for server in parts.hub.content.servers.all.iter() {
+            let source = server.which.and_then(|w| parts.hub.bridge.line(w)).map(moq_lite08::Source::Line);
+            if let Some(at) = server.serve.deadline(source) {
+                if first.is_none_or(|first| at < first) {
+                    first = Some(at);
+                }
+            }
+        }
+        for server in parts.hub.times.servers.all.iter() {
+            let source = parts.hub.pace.as_ref().map(|pace| moq_lite08::Source::Timing {
+                track: &pace.track,
+                live_key: pace.live_key,
+                drops: &pace.drops,
+                is_failed: pace.is_failed,
+            });
+            if let Some(at) = server.serve.deadline(source) {
+                if first.is_none_or(|first| at < first) {
+                    first = Some(at);
+                }
+            }
+        }
+        u64::try_from(first?.saturating_duration_since(Instant::ZERO).as_nanos()).ok()
     }
 
     /// Gives everything back, and says whether that was all.
