@@ -1,3 +1,8 @@
+#![expect(
+	clippy::undocumented_unsafe_blocks,
+	reason = "legacy backlog ratcheted by sh/rs/undocumented-unsafe.allow"
+)]
+
 //! Socket and thread-per-core listener plumbing shared by the native MoQ
 //! runtimes.
 //!

@@ -38,11 +38,13 @@ impl Counting {
 
 // Every allocation goes to System with a header in front. Const TLS keeps the accounting from
 // allocating recursively.
+// SAFETY: every operation delegates to System and preserves the caller's layout and pointer.
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		let Some((outer, offset)) = Self::header(layout) else {
 			return std::ptr::null_mut();
 		};
+		// SAFETY: `outer` is the checked layout constructed for this allocation.
 		let base = unsafe { System.alloc(outer) };
 		if base.is_null() {
 			return base;
@@ -59,14 +61,17 @@ unsafe impl GlobalAlloc for Counting {
 				true
 			})
 			.unwrap_or(false);
+		// SAFETY: `base` points to `outer`, and `offset` leaves room for the header.
 		let ptr = unsafe { base.add(offset) };
 		// The tag sits just in front of the allocation, so dealloc finds it from `ptr` alone.
+		// SAFETY: the header immediately precedes the returned pointer.
 		unsafe { ptr.sub(1).write(u8::from(charged)) };
 		ptr
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
 		let (outer, offset) = Self::header(layout).expect("alloc accepted this layout");
+		// SAFETY: `ptr` came from this allocator and has its header immediately before it.
 		if unsafe { ptr.sub(1).read() } == 1 {
 			let _ = BOOKS.try_with(|books| {
 				let mut b = books.get();
@@ -76,6 +81,7 @@ unsafe impl GlobalAlloc for Counting {
 				}
 			});
 		}
+		// SAFETY: the original layout and base pointer are reconstructed exactly.
 		unsafe { System.dealloc(ptr.sub(offset), outer) }
 	}
 }

@@ -194,9 +194,9 @@ fn pty(cols: u16, rows: u16) -> (std::fs::File, std::os::fd::OwnedFd) {
 		(OwnedFd::from_raw_fd(controller), OwnedFd::from_raw_fd(terminal))
 	};
 	for fd in [&controller, &terminal] {
-		// SAFETY: sets a flag on a descriptor owned above. The child keeps only the copies it gets
-		// as its stdio, so the terminal closes when it exits.
 		assert_eq!(
+			// SAFETY: sets a flag on a descriptor owned above. The child keeps only the copies it gets
+			// as its stdio, so the terminal closes when it exits.
 			unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
 			0
 		);

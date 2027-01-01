@@ -45,6 +45,7 @@ fn a_datagram_arrives_whole() {
 #[test]
 #[cfg(target_os = "linux")]
 fn egress_interface_selects_the_route() {
+	// SAFETY: the static NUL-terminated interface name is valid for libc.
 	let loopback = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
 	assert_ne!(loopback, 0);
 	for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
@@ -475,9 +476,11 @@ fn raw_send_with_tclass_cmsg(sock: &Socket, dst: SocketAddr, payload: &[u8]) -> 
 	let iov = [IoSlice::new(payload)];
 
 	let mut cbuf = AlignedCmsgBuf([0u8; 32]); // room for one aligned c_int cmsg
+	// SAFETY: msghdr contains only integers and nullable raw pointers.
 	let mut scratch: libc::msghdr = unsafe { std::mem::zeroed() };
 	scratch.msg_control = cbuf.0.as_mut_ptr() as *mut _;
 	scratch.msg_controllen = tclass_cmsg_space() as _;
+	// SAFETY: cbuf is aligned for cmsghdr and holds CMSG_SPACE for one c_int.
 	unsafe {
 		let cmsg = libc::CMSG_FIRSTHDR(&scratch);
 		(*cmsg).cmsg_level = libc::IPPROTO_IPV6;
@@ -504,12 +507,14 @@ fn wait_writable(sock: &Socket) {
 		events: libc::POLLOUT,
 		revents: 0,
 	};
+	// SAFETY: pfd is writable for one entry and sock stays open throughout poll.
 	let n = unsafe { libc::poll(&mut pfd, 1, 2000) };
 	assert!(n != 0, "poll() itself timed out waiting for POLLOUT");
 }
 
 #[cfg(apple)]
 fn tclass_cmsg_space() -> usize {
+	// SAFETY: the fixed c_int payload and header fit in the length type.
 	unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as _) as usize }
 }
 

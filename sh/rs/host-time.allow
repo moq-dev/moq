@@ -1,0 +1,133 @@
+# Calls to kio::clock::host_time() outside kio's clock implementation.
+# Each row is `<file> <count> <why it stays>`, which sh/rs/scan.py holds to its count (host-time).
+# Remove one and lower its count. `python3 sh/rs/scan.py --write` rewrites the counts, keeping reasons.
+rs/libmoq/src/ffi.rs 1 binding runtime with real sockets
+rs/moq-audio/src/capture/pipewire.rs 6 PipeWire capture sessions
+rs/moq-auth/src/serve/test.rs 2 HTTP auth server and client
+rs/moq-cli/src/auth.rs 1 CLI process or network integration
+rs/moq-cli/src/fetch.rs 1 CLI process or network integration
+rs/moq-cli/src/integration/adapt.rs 9 CLI process or network integration
+rs/moq-cli/src/integration/export.rs 1 CLI process or network integration
+rs/moq-cli/src/integration/files.rs 1 CLI process or network integration
+rs/moq-cli/src/integration/grant.rs 1 CLI process or network integration
+rs/moq-cli/src/integration/identities.rs 1 CLI process or network integration
+rs/moq-cli/src/integration/listen.rs 3 CLI process or network integration
+rs/moq-cli/src/integration/mod.rs 1 CLI process or network integration
+rs/moq-cli/src/integration/rtsp.rs 1 CLI process or network integration
+rs/moq-cli/src/listen_test.rs 1 CLI process or network integration
+rs/moq-cli/src/publish/tests.rs 1 CLI process or network integration
+rs/moq-cli/src/srt/test.rs 1 CLI process or network integration
+rs/moq-cli/src/subscribe.rs 1 CLI process or network integration
+rs/moq-cli/src/tests.rs 1 CLI process or network integration
+rs/moq-cli/src/web/test.rs 1 CLI process or network integration
+rs/moq-cli/src/webrtc/test.rs 3 CLI process or network integration
+rs/moq-crypto/src/tls/test.rs 1 OS certificate file watcher
+rs/moq-ffi/src/ffi.rs 1 binding runtime with host I/O
+rs/moq-gst/src/sink/session/test.rs 1 GStreamer session integration
+rs/moq-gst/src/source/imp/session_tests.rs 1 GStreamer session integration
+rs/moq-hls/src/import/tests.rs 4 HTTP playlist and segment fetches
+rs/moq-hls/tests/integration/player.rs 5 HTTP playlist and segment fetches
+rs/moq-relay/src/auth/tests.rs 1 relay integration on host sockets
+rs/moq-relay/src/builder/test.rs 1 relay integration on host sockets
+rs/moq-relay/src/cluster/beside/test.rs 3 relay integration on host sockets
+rs/moq-relay/src/cluster/tests.rs 2 relay integration on host sockets
+rs/moq-relay/src/handoff/test.rs 2 relay integration on host sockets
+rs/moq-relay/src/listener/test.rs 4 relay integration on host sockets
+rs/moq-relay/src/relay/test.rs 1 relay integration on host sockets
+rs/moq-relay/src/web.rs 6 relay integration on host sockets
+rs/moq-relay/src/web/tests/caps.rs 1 relay integration on host sockets
+rs/moq-relay/tests/drills.rs 2 relay integration on host sockets
+rs/moq-relay/tests/integration/activity.rs 2 relay integration on host sockets
+rs/moq-relay/tests/integration/auth_lifetime.rs 4 relay integration on host sockets
+rs/moq-relay/tests/integration/bitrate_caps.rs 2 relay integration on host sockets
+rs/moq-relay/tests/integration/cluster_close.rs 1 relay integration on host sockets
+rs/moq-relay/tests/integration/cluster_one_socket.rs 1 relay integration on host sockets
+rs/moq-relay/tests/integration/cluster_reset.rs 2 relay integration on host sockets
+rs/moq-relay/tests/integration/drain_dialed.rs 5 relay integration on host sockets
+rs/moq-relay/tests/integration/drain_http.rs 1 relay integration on host sockets
+rs/moq-relay/tests/integration/egress.rs 1 relay integration on host sockets
+rs/moq-relay/tests/integration/embed.rs 3 relay integration on host sockets
+rs/moq-relay/tests/integration/handoff.rs 6 relay integration on host sockets
+rs/moq-relay/tests/integration/implementation.rs 1 relay integration on host sockets
+rs/moq-relay/tests/integration/js_links.rs 3 relay integration on host sockets
+rs/moq-relay/tests/integration/refusals.rs 4 relay integration on host sockets
+rs/moq-relay/tests/integration/runtime_uring.rs 1 relay integration on host sockets
+rs/moq-relay/tests/integration/smoke.rs 1 relay integration on host sockets
+rs/moq-relay/tests/integration/stack.rs 1 relay integration on host sockets
+rs/moq-relay/tests/integration/startup.rs 2 relay integration on host sockets
+rs/moq-relay/tests/integration/supplied_sockets.rs 2 relay integration on host sockets
+rs/moq-relay/tests/integration/tenant_matrix.rs 3 relay integration on host sockets
+rs/moq-relay/tests/integration/tls_metrics.rs 2 relay integration on host sockets
+rs/moq-relay/tests/integration/tunnels.rs 5 relay integration on host sockets
+rs/moq-relay/tests/integration/upstream_links.rs 1 relay integration on host sockets
+rs/moq-relay/tests/integration/wire_stats.rs 1 relay integration on host sockets
+rs/moq-rtmp/src/dial/policy_test.rs 1 RTMP over host TCP
+rs/moq-rtmp/src/dial/test.rs 2 RTMP over host TCP
+rs/moq-rtmp/src/receive.rs 1 RTMP over host TCP
+rs/moq-rtmp/src/server/test.rs 5 RTMP over host TCP
+rs/moq-rtmp/tests/receive.rs 1 RTMP over host TCP
+rs/moq-rtsp/src/client/fuzz.rs 1 RTSP client and test server sockets
+rs/moq-rtsp/src/client/test.rs 11 RTSP client and test server sockets
+rs/moq-rtsp/src/client/test/replay_clock.rs 1 RTSP client and test server sockets
+rs/moq-shaper/tests/integration/rebind.rs 2 host network shaping tests
+rs/moq-shaper/tests/integration/socket.rs 1 host network shaping tests
+rs/moq-shaper/tests/integration/webrtc.rs 1 host network shaping tests
+rs/moq-srt/src/dial/libsrt.rs 3 SRT over host UDP
+rs/moq-srt/src/server/test.rs 2 SRT over host UDP
+rs/moq-srt/src/server/test/uring.rs 1 SRT over host UDP
+rs/moq-srt/src/srt/test.rs 1 dual-stack SRT listener on host UDP
+rs/moq-tokio/src/client.rs 1 Tokio runtime and host networking
+rs/moq-tokio/src/client/links.rs 1 Tokio runtime and host networking
+rs/moq-tokio/src/client/timeout.rs 1 Tokio runtime and host networking
+rs/moq-tokio/src/connection.rs 6 Tokio runtime and host networking
+rs/moq-tokio/src/link/tests.rs 6 Tokio runtime and host networking
+rs/moq-tokio/src/link/tests/session.rs 3 Tokio runtime and host networking
+rs/moq-tokio/src/quic/backend/test.rs 2 Tokio runtime and host networking
+rs/moq-tokio/src/quic/driver/endpoint/invariants.rs 1 Tokio runtime and host networking
+rs/moq-tokio/src/quic/driver/tests.rs 5 Tokio runtime and host networking
+rs/moq-tokio/src/quic/web/session/test.rs 7 Tokio runtime and host networking
+rs/moq-tokio/src/resolve.rs 2 Tokio runtime and host networking
+rs/moq-tokio/src/runtime.rs 1 Tokio runtime and host networking
+rs/moq-tokio/src/server.rs 3 Tokio runtime and host networking
+rs/moq-tokio/src/server/test.rs 4 Tokio runtime and host networking
+rs/moq-tokio/src/tcp.rs 4 Tokio runtime and host networking
+rs/moq-tokio/src/tls/test.rs 1 Tokio runtime and host networking
+rs/moq-tokio/src/unix/test.rs 1 Tokio runtime and host networking
+rs/moq-tokio/src/websocket.rs 3 Tokio runtime and host networking
+rs/moq-tokio/tests/integration/backend.rs 1 Tokio runtime and host networking
+rs/moq-tokio/tests/integration/broadcast.rs 2 Tokio runtime and host networking
+rs/moq-tokio/tests/integration/congestion.rs 1 Tokio runtime and host networking
+rs/moq-tokio/tests/integration/peer_identity.rs 3 Tokio runtime and host networking
+rs/moq-tokio/tests/integration/provider.rs 1 Tokio runtime and host networking
+rs/moq-tokio/tests/integration/receive_credit.rs 1 Tokio runtime and host networking
+rs/moq-tokio/tests/integration/relay_fill.rs 2 Tokio runtime and host networking
+rs/moq-tokio/tests/integration/support.rs 1 Tokio runtime and host networking
+rs/moq-tokio/tests/integration/track_stats.rs 1 Tokio runtime and host networking
+rs/moq-transcode/src/tests.rs 5 encoder and decoder worker threads
+rs/moq-transcode/src/tests/hardware.rs 1 encoder and decoder worker threads
+rs/moq-transcode/src/tests/jetson.rs 1 encoder and decoder worker threads
+rs/moq-transcode/src/tests/vaapi_gpu.rs 1 encoder and decoder worker threads
+rs/moq-uring/src/quic/driver/connection/test.rs 3 io_uring on host sockets
+rs/moq-uring/tests/integration/demux.rs 1 io_uring on host sockets
+rs/moq-uring/tests/integration/socket_queues.rs 1 io_uring on host sockets
+rs/moq-uring/tests/integration/support.rs 2 io_uring on host sockets
+rs/moq-uring/tests/integration/web_headers.rs 1 io_uring on host sockets
+rs/moq-video/src/capture/appkit.rs 4 platform capture API
+rs/moq-video/src/capture/cameras_linux.rs 1 platform capture API
+rs/moq-video/src/capture/pipewire/session_test.rs 3 platform capture API
+rs/moq-video/src/capture/wgc/native.rs 1 platform capture API
+rs/moq-video/src/capture/win32.rs 6 platform capture API
+rs/moq-video/src/capture/x11.rs 4 platform capture API
+rs/moq-webrtc/src/client/test.rs 6 WebRTC integration on host sockets
+rs/moq-webrtc/src/ice/wire.rs 1 WebRTC integration on host sockets
+rs/moq-webrtc/src/server/mux.rs 2 WebRTC integration on host sockets
+rs/moq-webrtc/src/server/mux/windows.rs 1 WebRTC integration on host sockets
+rs/moq-webrtc/src/server/whep.rs 1 WebRTC integration on host sockets
+rs/moq-webrtc/src/server/whip/test.rs 1 WebRTC integration on host sockets
+rs/moq-webrtc/src/session/test.rs 1 WebRTC integration on host sockets
+rs/moq-webrtc/src/tests.rs 2 WebRTC integration on host sockets
+rs/moq-webrtc/src/tests/clean_end.rs 1 WebRTC integration on host sockets
+rs/moq-webrtc/src/tests/ffmpeg.rs 1 WebRTC integration on host sockets
+rs/moq-webrtc/src/tests/uring.rs 1 WebRTC integration on host sockets
+rs/qmux/src/pacing/test.rs 2 loopback TCP socket buffers
+rs/qmux/tests/integration/tcp.rs 1 TCP integration on host sockets

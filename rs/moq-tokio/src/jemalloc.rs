@@ -18,25 +18,30 @@ use tikv_jemallocator::Jemalloc;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Allocator;
 
-// Each method forwards to jemalloc's, under the same contract.
+// SAFETY: every allocation and release goes to the same Jemalloc instance
+// with the original GlobalAlloc arguments, without adding fallible steps.
 unsafe impl GlobalAlloc for Allocator {
 	#[inline]
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+		// SAFETY: the caller supplies a valid nonzero layout.
 		unsafe { Jemalloc.alloc(layout) }
 	}
 
 	#[inline]
 	unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+		// SAFETY: the caller supplies a valid nonzero layout.
 		unsafe { Jemalloc.alloc_zeroed(layout) }
 	}
 
 	#[inline]
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+		// SAFETY: ptr is a live Jemalloc allocation with this layout.
 		unsafe { Jemalloc.dealloc(ptr, layout) }
 	}
 
 	#[inline]
 	unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+		// SAFETY: the caller guarantees a live allocation, its layout and a valid new size.
 		unsafe { Jemalloc.realloc(ptr, layout, new_size) }
 	}
 }
@@ -67,11 +72,13 @@ fn signal_handled() -> &'static tokio::sync::Notify {
 /// Fixed at startup by `MALLOC_CONF=prof:true`; there is no way to turn it on later, which is the
 /// one thing that genuinely has to be decided before the process starts.
 fn backend_ready() -> bool {
+	// SAFETY: opt.prof is a boolean mallctl and its name is NUL-terminated.
 	matches!(unsafe { raw::read::<bool>(b"opt.prof\0") }, Ok(true))
 }
 
 /// Whether sampling is running right now. Unlike `opt.prof`, this is writable at any time.
 fn sampling() -> bool {
+	// SAFETY: prof.active is a boolean mallctl and its name is NUL-terminated.
 	matches!(unsafe { raw::read::<bool>(b"prof.active\0") }, Ok(true))
 }
 
@@ -177,6 +184,7 @@ async fn dump(ready: bool) {
 	// already holds is not attributed retroactively, so a dump taken to explain an
 	// already-large heap wants `prof_active:true` from the start instead.
 	if !sampling() {
+		// SAFETY: prof.active takes a bool and its name is NUL-terminated.
 		match blocking(|| unsafe { raw::write(b"prof.active\0", true) }).await {
 			Ok(Ok(())) => {
 				tracing::info!("jemalloc heap profiling started; this dump covers only allocations from now on")
@@ -192,7 +200,7 @@ async fn dump(ready: bool) {
 		}
 	}
 
-	// Null pointer tells jemalloc to use prof_prefix from MALLOC_CONF.
+	// SAFETY: prof.dump accepts a nullable string pointer. Null selects prof_prefix.
 	match blocking(|| unsafe { raw::write(b"prof.dump\0", std::ptr::null::<u8>()) }).await {
 		Ok(Ok(())) => tracing::info!("heap profile dumped"),
 		Ok(Err(err)) => tracing::error!(%err, "failed to dump heap profile"),
@@ -280,6 +288,7 @@ mod tests {
 			.block_on(async {
 				let runner = tokio::spawn(crate::runtime::boxed(super::run()));
 				super::signal_ready().notified().await;
+				// SAFETY: the profiler has installed the SIGUSR1 handler in this child.
 				unsafe { libc::raise(libc::SIGUSR1) };
 
 				// Flipping `prof.active` hops to a blocking thread, so wait for the signal to be
@@ -297,10 +306,7 @@ mod tests {
 			return;
 		}
 
-		assert!(!matches!(
-			unsafe { super::raw::read::<bool>(b"prof.active\0") },
-			Ok(true)
-		));
+		assert!(!super::sampling());
 		tokio::runtime::Builder::new_current_thread()
 			.enable_all()
 			.build()
@@ -308,6 +314,7 @@ mod tests {
 			.block_on(async {
 				let runner = tokio::spawn(crate::runtime::boxed(super::run()));
 				super::signal_ready().notified().await;
+				// SAFETY: the profiler has installed the SIGUSR1 handler in this child.
 				unsafe { libc::raise(libc::SIGUSR1) };
 				super::signal_handled().notified().await;
 				assert!(!runner.is_finished());

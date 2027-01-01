@@ -60,6 +60,10 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(target_os = "windows")]
 #[expect(
+	clippy::undocumented_unsafe_blocks,
+	reason = "this standalone probe shares moq-video's backlog in sh/rs/undocumented-unsafe.allow"
+)]
+#[expect(
 	clippy::disallowed_methods,
 	clippy::disallowed_types,
 	reason = "the probe times real Direct3D calls on the host clock"
@@ -608,7 +612,7 @@ mod probe {
 		_manager: IMFDXGIDeviceManager,
 	}
 
-	// Touched from one thread at a time; `concurrent` moves the whole session to
+	// SAFETY: Touched from one thread at a time; `concurrent` moves the whole session to
 	// its decode thread rather than sharing it.
 	unsafe impl Send for Decoder {}
 

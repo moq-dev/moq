@@ -19,9 +19,14 @@ them; the rest are here:
 - `tokio-sync`: a `tokio::sync` path or import, or a `select!`.
 - `size-of`: a comparison of `size_of::<T>()` with a nonzero number. Zero, another type's size,
   and arithmetic on a count (`len * size_of::<T>()`) are fine.
+- `host-time`: kio clock escapes outside the clock implementation, tests included.
+- `reqwest-client`: requests or client constructions without a response timeout.
+- `pin-in-kio-wait`: a pin! inside a wait callback, recreated on each poll.
+- `undocumented-unsafe`: missing SAFETY comments in the crates with legacy Clippy exemptions.
 
-The first three read library code, which sh/rs/spawn.py defines; `size-of` reads every Rust file
-under rs/, tests included. They read text, not types: a pattern on a variant imported by its bare
+Branch and reqwest checks include binaries. Spawn, interval, tokio-sync and pin checks apply
+only to libraries. Size, host-time and unsafe checks include tests. The checks read text,
+not types: a pattern on a variant imported by its bare
 name goes unseen, as does a version or size passed through a variable.
 
 Run from `just rs check`; `--write` rewrites the counts, keeping each listed file's reason.
@@ -50,7 +55,8 @@ from spawn import (
     LITERAL,
     SPAWN,
     code,
-    library_files,
+    is_library,
+    non_test_files,
     ratchet,
     read_allow,
 )
@@ -91,7 +97,7 @@ RATCHETS = {
         Path("sh/rs/version-branch.allow"),
         header(
             "version-branch",
-            "Protocol version branches left in library code outside moq-net, moq-wire*, and qmux.",
+            "Protocol version branches left in non-test code outside moq-net, moq-wire*, and qmux.",
             "Other crates may report a version, never branch on it: ask moq-net for the capability.",
         ),
         "protocol version branches",
@@ -101,7 +107,7 @@ RATCHETS = {
         Path("sh/rs/error-branch.allow"),
         header(
             "error-branch",
-            "Patterns on error variants left in library code. Errors are opaque failures: protocol and",
+            "Patterns on error variants left in non-test code. Errors are opaque failures: protocol and",
             "recovery control flow never branches on one. Every row is `debt:`, which predates this list:",
             "return a typed outcome, never add one. A boundary stays out of the list. A `From` or `TryFrom`",
             "impl to an error, status, or code is exempt, and a comment on the line before exempts",
@@ -136,6 +142,43 @@ RATCHETS = {
         ),
         "hardcoded `size_of` budgets",
         "compare with zero or another type's size, or drop the assertion",
+    ),
+    "host-time": Ratchet(
+        Path("sh/rs/host-time.allow"),
+        header(
+            "host-time",
+            "Calls to kio::clock::host_time() outside kio's clock implementation.",
+        ),
+        "host-time calls",
+        "use kio::clock::now() or a simulated clock unless the host boundary is essential",
+    ),
+    "reqwest-client": Ratchet(
+        Path("sh/rs/reqwest-client.allow"),
+        header(
+            "reqwest-client",
+            "Untimed reqwest clients and requests in non-test Rust code.",
+            "Each client must have a request timeout, or a scoped allow comment must explain why its caller bounds it.",
+        ),
+        "untimed reqwest clients",
+        "add `.timeout(...)` to bound stalled responses, or add a scoped allow comment with the caller's deadline",
+    ),
+    "pin-in-kio-wait": Ratchet(
+        Path("sh/rs/pin-in-kio-wait.allow"),
+        header(
+            "pin-in-kio-wait",
+            "pin! calls inside kio::wait or kio::wait_until closures.",
+        ),
+        "pin! calls inside kio waits",
+        "poll the future outside the wait closure",
+    ),
+    "undocumented-unsafe": Ratchet(
+        Path("sh/rs/undocumented-unsafe.allow"),
+        header(
+            "undocumented-unsafe",
+            "Undocumented unsafe blocks in the legacy backlog crates.",
+        ),
+        "undocumented unsafe blocks",
+        "add a `// SAFETY:` explanation for the invariant",
     ),
 }
 
@@ -233,6 +276,91 @@ VERSION_FAMILY = re.compile(r"\.\s*is_lite\s*\(|\bVersion\s*::\s*is_lite\b")
 VERSION_TYPES = {"Version", "Draft"}
 VERSION_CRATES = {"moq_net", "qmux"}
 
+HOST_TIME = re.compile(r"\bclock\s*::\s*host_time\s*\(")
+REQWEST_METHOD = re.compile(r"\s*\.\s*(\w+)\s*\(")
+REQWEST_ALLOW = re.compile(r"//\s*scan:allow\(reqwest-client\):\s*(\S.*)")
+PIN = re.compile(r"\bpin\s*!\s*[(\[{]")
+KIO_WAIT = re.compile(r"\bkio\s*::\s*wait(?:_until)?\s*\(")
+UNSAFE_BLOCK = re.compile(r"\bunsafe\s*(?:\{|\bimpl\b)")
+
+
+def host_time(text: str) -> int:
+    # Tests also inherit `clock` from their parent via `use super::*`.
+    count = len(HOST_TIME.findall(text))
+    for tree in USE.findall(text):
+        for path, name in imports(tree):
+            if path == ("kio", "clock", "host_time"):
+                count += len(re.findall(rf"(?<![\w.:]){name}\s*\(", text))
+    return count
+
+
+def timed_builder(text: str, start: int) -> bool:
+    """Only methods on this builder count, up to build(), skipping nested arguments."""
+    at = until(text, start, BRACKET) + 1
+    while method := REQWEST_METHOD.match(text, at):
+        if method[1] == "timeout":
+            return True
+        if method[1] == "build":
+            break
+        at = until(text, method.end(), BRACKET) + 1
+    return False
+
+
+def reqwest_clients(text: str, raw: str) -> int:
+    """Count untimed calls. A marker covers one constructor on the next code line."""
+    clients = [r"reqwest\s*::\s*Client"]
+    for tree in USE.findall(text):
+        for path, name in imports(tree):
+            if path == ("reqwest", "Client"):
+                clients.append(name)
+    constructor = re.compile(
+        rf"\b(?:{'|'.join(clients)})\s*::\s*(new|builder|default)\s*\("
+        r"|\b(ClientBuilder)\s*::\s*(?:new|default)\s*\(|\breqwest\s*::\s*get\s*\("
+    )
+    hits = {
+        found.start()
+        for found in constructor.finditer(text)
+        if not ((found[1] == "builder" or found[2]) and timed_builder(text, found.end()))
+    }
+    if "scan:allow(reqwest-client" in raw:
+        whole = code(raw)
+        for comment in LITERAL.finditer(raw):
+            if not comment.group().startswith("//") or "scan:allow(reqwest-client" not in comment.group():
+                continue
+            line = raw.count("\n", 0, comment.start()) + 1
+            if not REQWEST_ALLOW.fullmatch(comment.group()):
+                raise MarkerError(f"line {line}: scan:allow(reqwest-client) needs a reason")
+            at = re.compile(r"\s*").match(whole, comment.end()).end()
+            found = constructor.search(text, at, until(text, at, SEMICOLON))
+            if not found or found.start() not in hits or "\n" in text[at : found.start()]:
+                raise MarkerError(f"line {line}: scan:allow(reqwest-client) is unused")
+            hits.remove(found.start())
+    return len(hits)
+
+
+def pin_in_kio_wait(text: str) -> int:
+    count = 0
+    end = 0
+    for found in KIO_WAIT.finditer(text):
+        if found.start() >= end:
+            end = until(text, found.end(), BRACKET)
+            count += len(PIN.findall(text, found.end(), end))
+    return count
+
+
+def undocumented_unsafe(text: str, raw: str) -> int:
+    """A SAFETY comment can span several consecutive lines above a block or impl."""
+    documented = set()
+    if "SAFETY:" in raw:
+        for comment in LITERAL.finditer(raw):
+            if comment.group().startswith(("//", "/*")) and "SAFETY:" in comment.group():
+                at = re.compile(r"\s*").match(text, comment.end()).end()
+                end = text.find("\n", at)
+                block = UNSAFE_BLOCK.search(text, at, end if end >= 0 else len(text))
+                if block:
+                    documented.add(block.start())
+    return sum(block.start() not in documented for block in UNSAFE_BLOCK.finditer(text))
+
 
 def version_branches(text: str, raw: str, branches: Branches) -> int:
     """How often `text` (code without its tests, blanked from `raw`) branches on a version."""
@@ -326,7 +454,7 @@ def marked(raw: str, text: str, hits: list[tuple[int, int]]) -> list[tuple[int, 
     # `text` without its test-only items blanked, to tell a marker inside one.
     whole = code(raw)
     for comment in LITERAL.finditer(raw):
-        if not comment.group().startswith("//") or "scan:allow" not in comment.group():
+        if not comment.group().startswith("//") or "scan:allow(error-branch" not in comment.group():
             continue
         try:
             found = MARKER.fullmatch(comment.group().rstrip())
@@ -427,18 +555,22 @@ def counts(root: Path) -> dict[str, dict[str, int]]:
             found[name][rel.as_posix()] = count
 
     problems = []
-    for rel, text in library_files(root, None):
+    for rel, text in non_test_files(root, None):
         raw = (root / rel).read_text(errors="replace")
-        # Every alternative of `SPAWN` names `spawn`.
-        spawns = {match.end() for match in SPAWN.finditer(text)} if "spawn" in text else set()
-        if "JoinSet" in text:
-            spawns |= {match.end() for match in JOIN_SET.finditer(text)}
-        add("spawn", rel, len(spawns))
-        add("interval", rel, interval_calls(text))
-        add("tokio-sync", rel, tokio_sync(text))
+        if is_library(root, rel):
+            spawns = {match.end() for match in SPAWN.finditer(text)} if "spawn" in text else set()
+            if "JoinSet" in text:
+                spawns |= {match.end() for match in JOIN_SET.finditer(text)}
+            add("spawn", rel, len(spawns))
+            add("interval", rel, interval_calls(text))
+            add("tokio-sync", rel, tokio_sync(text))
+            if "pin" in text:
+                add("pin-in-kio-wait", rel, pin_in_kio_wait(text))
         branches = Branches(text)
         try:
             add("error-branch", rel, error_branches(text, branches, raw))
+            if "reqwest" in raw or "ClientBuilder" in text:
+                add("reqwest-client", rel, reqwest_clients(text, raw))
         except MarkerError as err:
             problems += [f"error: {rel}: {line}" for line in str(err).splitlines()]
         if not PROTOCOL.match(rel.as_posix()):
@@ -452,6 +584,14 @@ def counts(root: Path) -> dict[str, dict[str, int]]:
         raw = path.read_text(errors="replace")
         if "size_of" in raw:
             add("size-of", rel, size_budgets(code(raw)))
+        if "host_time" in raw and rel.parts[:4] != ("rs", "kio", "src", "clock"):
+            add("host-time", rel, host_time(code(raw)))
+        if rel.parts[:2] in {
+            ("rs", "moq-video"),
+            ("rs", "moq-audio"),
+            ("rs", "kuic-sock"),
+        }:
+            add("undocumented-unsafe", rel, undocumented_unsafe(code(raw), raw))
     return found
 
 

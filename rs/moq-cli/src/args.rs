@@ -510,6 +510,7 @@ fn parse_error(
 	argv: &[&OsStr],
 	err: usage_rs::Error<'_, '_>,
 ) -> ParseError {
+	// scan:allow(error-branch, edge): translate usage errors to the CLI's display categories
 	let kind = match &err {
 		usage_rs::Error::Help { .. } | usage_rs::Error::HelpAll { .. } => ParseErrorKind::DisplayHelp,
 		usage_rs::Error::Version { .. } => ParseErrorKind::DisplayVersion,
@@ -524,6 +525,7 @@ fn parse_error(
 	let mut flags = spec.root.flags.to_vec();
 	for flag in &mut flags {
 		let name = flag.flag.longs.first().copied().unwrap_or_default();
+		// scan:allow(error-branch, edge): render short help without environment variables
 		if matches!(
 			&err,
 			usage_rs::Error::Help { long: false, .. } | usage_rs::Error::MissingArgsHelp { .. }

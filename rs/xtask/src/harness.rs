@@ -282,6 +282,7 @@ fn lock(path: &Path, fd: i32, pid: u32, command: Vec<String>) -> Result<()> {
 		path.display()
 	);
 	if let Err(error) = file.try_lock() {
+		// scan:allow(error-branch, api): distinguish file lock contention from a failed syscall
 		if let fs::TryLockError::Error(error) = error {
 			return Err(error.into());
 		}

@@ -1,3 +1,8 @@
+#![expect(
+	clippy::undocumented_unsafe_blocks,
+	reason = "legacy backlog ratcheted by sh/rs/undocumented-unsafe.allow"
+)]
+
 //! Native audio capture, encoding, and decoding for Media over QUIC.
 //!
 //! Counterpart to [`moq-video`](https://crates.io/crates/moq-video) for audio

@@ -232,6 +232,7 @@ pub(super) struct Segment {
 // Safety: `data` is owned (Box-allocated, freed in Drop). Publication serializes
 // writers, which never rewrite published bytes; consumers only read `< written`.
 unsafe impl Send for Segment {}
+// SAFETY: publication serializes writes, and readers only access initialized immutable bytes.
 unsafe impl Sync for Segment {}
 
 impl Drop for Segment {
@@ -272,6 +273,7 @@ impl Segment {
 	))]
 	pub(super) unsafe fn write(&self, offset: usize, src: &[u8]) {
 		debug_assert!(offset + src.len() <= self.capacity);
+		// SAFETY: the caller maintains the exclusive prefix and the bounds assertion covers the copy.
 		unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.data.add(offset), src.len()) };
 	}
 }

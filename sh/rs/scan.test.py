@@ -245,6 +245,83 @@ class CountTest(unittest.TestCase):
             },
         )
 
+    def test_host_time(self):
+        self.check(
+            lambda raw: scan.host_time(code(raw)),
+            {
+                body("kio::clock::host_time();"): 1,
+                body("clock::host_time();"): 1,
+                "use kio::clock::host_time as wall; " + body("wall();"): 1,
+                body("kio::clock::now();"): 0,
+                body('// kio::clock::host_time();\nlog("host_time");'): 0,
+            },
+        )
+
+    def test_reqwest_clients(self):
+        self.check(
+            lambda raw: scan.reqwest_clients(code(raw), raw),
+            {
+                body("reqwest::Client::new().get(url).send();"): 1,
+                body("reqwest::Client::builder().connect_timeout(T).build();"): 1,
+                body("ClientBuilder::new().build();"): 1,
+                body("reqwest::ClientBuilder::new().timeout(T).build();"): 0,
+                "use reqwest::Client as Http; " + body("Http::new();"): 1,
+                body("reqwest::Client::builder().user_agent(a.timeout()).build();"): 1,
+                body("reqwest::Client::builder().build()?.get(url).timeout(T);"): 1,
+                body("f(reqwest::get(url), other.timeout(T));"): 1,
+                body("reqwest::Client::builder().timeout_hint(T).build();"): 1,
+                body("reqwest::Client::builder().timeout (T).build();"): 0,
+                body("reqwest::Client::builder().connect_timeout(T).timeout(T).build();"): 0,
+                body("reqwest::get(url).await;"): 1,
+                body("reqwest::Client::default().get(url).send();"): 1,
+                "use reqwest::Client as Http; " + body("Http::default();"): 1,
+                body("reqwest::ClientBuilder::default().build();"): 1,
+                body("reqwest::ClientBuilder::default().connect_timeout(T).build()?.get(url).timeout(T);"): 1,
+                body("reqwest::ClientBuilder::default().timeout(T).build();"): 0,
+                body("limits::Client::default();"): 0,
+                body("// scan:allow(reqwest-client): caller deadline\nlet c = reqwest::Client::builder().build();"): 0,
+                body("// scan:allow(reqwest-client): caller deadline\nreqwest::get(a); reqwest::get(b);"): 1,
+                body('let s = "// scan:allow(reqwest-client): reason";\nreqwest::get(url);'): 1,
+            },
+        )
+
+    def test_reqwest_marker_must_cover_one_untimed_call(self):
+        for statement in ("other(); reqwest::get(url);", "reqwest::Client::builder().timeout(T);", "other();"):
+            raw = body("// scan:allow(reqwest-client): caller deadline\n" + statement)
+            with self.assertRaisesRegex(scan.MarkerError, "unused"):
+                scan.reqwest_clients(code(raw), raw)
+        raw = body("// scan:allow(reqwest-client):  \nreqwest::get(url);")
+        with self.assertRaisesRegex(scan.MarkerError, "reason"):
+            scan.reqwest_clients(code(raw), raw)
+
+    def test_pin_in_kio_wait(self):
+        self.check(
+            lambda raw: scan.pin_in_kio_wait(code(raw)),
+            {
+                body("kio::wait(|_| { pin!(future); });"): 1,
+                body("kio::wait_until(|_| { std::pin::pin!(future); });"): 1,
+                body("kio::wait(move |w| kio::wait(|_| pin !(f)));"): 1,
+                body("kio::wait(|_| { pin! (a); pin![b]; pin!{c}; pin!\n{d} });"): 4,
+                body("kio::wait(|_| Poll::Ready(pin != 0));"): 0,
+                body("kio::wait(|_| poll()); pin!(future);"): 0,
+                body("pin!(future); kio::wait(|_| poll());"): 0,
+                body("kio::wait(|_| poll());"): 0,
+            },
+        )
+
+    def test_undocumented_unsafe(self):
+        self.check(
+            lambda raw: scan.undocumented_unsafe(code(raw), raw),
+            {
+                body("unsafe { f() }"): 1,
+                body("unsafe impl Send for T {}"): 1,
+                body('let s = "SAFETY: misleading";\nunsafe { f() }'): 1,
+                body("// SAFETY: checked\n// above\nlet x = unsafe { f() }; unsafe { g() }"): 1,
+                body("// SAFETY: f's precondition is checked\nunsafe { f() }"): 0,
+                body("unsafe fn f() {}"): 0,
+            },
+        )
+
 
 # One hit for every ratchet, in library code.
 HITS = {
@@ -254,6 +331,10 @@ HITS = {
     "error-branch": "matches!(e, Error::Closed);",
     "tokio-sync": "tokio::sync::Notify::new();",
     "size-of": "assert!(size_of::<T>() <= 64);",
+    "host-time": "kio::clock::host_time();",
+    "reqwest-client": "reqwest::Client::new();",
+    "pin-in-kio-wait": "kio::wait(|_| { pin!(future); });",
+    "undocumented-unsafe": "unsafe { f() }",
 }
 
 
@@ -295,20 +376,26 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(self.run_script().returncode, 0)
         for name, hit in HITS.items():
             with self.subTest(name):
-                self.library("lib", body(hit))
+                listed_file = "rs/lib/src/lib.rs"
+                if name == "undocumented-unsafe":
+                    self.library("lib", "pub fn f() {}\n")
+                    self.library("moq-video", body(hit))
+                    listed_file = "rs/moq-video/src/lib.rs"
+                else:
+                    self.library("lib", body(hit))
                 noun = scan.RATCHETS[name].noun
                 why = "debt: why" if name == "error-branch" else "why"
                 for listed, error in {
                     "": f"1 {noun}, 0 allowed",
-                    "rs/lib/src/lib.rs 1": "listed without a reason",
-                    f"rs/lib/src/lib.rs 2 {why}": f"1 {noun}, 2 listed: lower its count",
-                    f"rs/lib/src/lib.rs 1 {why}": None,
+                    f"{listed_file} 1": "listed without a reason",
+                    f"{listed_file} 2 {why}": f"1 {noun}, 2 listed: lower its count",
+                    f"{listed_file} 1 {why}": None,
                 }.items():
                     self.write(f"sh/rs/{name}.allow", listed + "\n")
                     result = self.run_script()
                     self.assertEqual(result.returncode, 1 if error else 0, result.stderr)
                     self.assertIn(error or "", result.stderr)
-                self.assertEqual(self.listed(name), [f"rs/lib/src/lib.rs 1 {why}"])
+                self.assertEqual(self.listed(name), [f"{listed_file} 1 {why}"])
                 self.write(f"sh/rs/{name}.allow", "")
 
     def test_error_branch_lists_debt_only(self):
@@ -338,11 +425,32 @@ class ScanTest(unittest.TestCase):
         self.write("rs/lib/src/tests.rs", hits)
         self.write("rs/lib/target/debug/out.rs", hits)
         protocol = [f"rs/{name}/src/lib.rs 1" for name in ("moq-net", "moq-wire-lite", "qmux")]
-        self.assertEqual(self.listed("version-branch"), [])
-        self.assertEqual(self.listed("error-branch"), protocol)
+        self.assertEqual(self.listed("version-branch"), ["rs/lib/src/main.rs 1"])
+        self.assertEqual(self.listed("error-branch"), ["rs/lib/src/main.rs 1", *protocol])
         self.assertEqual(self.listed("tokio-sync"), protocol)
         # Struct sizes are asserted in tests too.
         self.assertEqual(self.listed("size-of"), ["rs/lib/src/main.rs 1", "rs/lib/src/tests.rs 1", *protocol])
+
+    def test_binary_and_test_boundaries(self):
+        hits = body(" ".join(HITS.values()))
+        self.write("rs/tool/Cargo.toml", "")
+        self.write("rs/tool/src/main.rs", hits + "#[cfg(test)] mod fixtures;\n")
+        self.write("rs/tool/src/fixtures.rs", hits)
+        self.write("rs/lib/src/bin/sub.rs", hits)
+        self.write("rs/lib/src/lib.rs", "#[cfg(test)] " + hits)
+        self.write("rs/kio/src/clock/test.rs", hits)
+        self.write("rs/tool/target/debug/out.rs", hits)
+        self.write("rs/moq-video/examples/probe.rs", hits)
+        counts = scan.counts(self.root)
+        binaries = {"rs/tool/src/main.rs": 1, "rs/lib/src/bin/sub.rs": 1}
+        for name in ("error-branch", "version-branch", "reqwest-client"):
+            self.assertEqual(counts[name], binaries)
+        self.assertFalse(counts["pin-in-kio-wait"])
+        self.assertEqual(counts["undocumented-unsafe"], {"rs/moq-video/examples/probe.rs": 1})
+        self.assertEqual(
+            counts["host-time"],
+            {**binaries, "rs/tool/src/fixtures.rs": 1, "rs/lib/src/lib.rs": 1, "rs/moq-video/examples/probe.rs": 1},
+        )
 
 
 if __name__ == "__main__":

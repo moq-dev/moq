@@ -40,15 +40,18 @@ fn timed() -> moq_net::track::Info {
 struct Counting;
 
 // Accounting only. Every call forwards to the system allocator unchanged.
+// SAFETY: this allocator delegates every operation to System and only updates a thread-local counter.
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		// `try_with`, because TLS is unavailable while a thread is being torn down.
 		let _ = LIVE.try_with(|live| live.set(live.get() + layout.size()));
+		// SAFETY: the layout came from the caller and is passed unchanged to System.
 		unsafe { System.alloc(layout) }
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
 		let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(layout.size())));
+		// SAFETY: the pointer and layout were returned by this allocator unchanged.
 		unsafe { System.dealloc(ptr, layout) }
 	}
 }

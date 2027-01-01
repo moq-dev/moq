@@ -1,4 +1,4 @@
-# Patterns on error variants left in library code. Errors are opaque failures: protocol and
+# Patterns on error variants left in non-test code. Errors are opaque failures: protocol and
 # recovery control flow never branches on one. Every row is `debt:`, which predates this list:
 # return a typed outcome, never add one. A boundary stays out of the list. A `From` or `TryFrom`
 # impl to an error, status, or code is exempt, and a comment on the line before exempts

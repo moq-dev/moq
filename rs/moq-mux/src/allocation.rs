@@ -45,6 +45,7 @@ fn record(update: impl FnOnce(&mut Usage)) {
 /// Counts on the measuring thread; every call forwards to the system allocator unchanged.
 pub struct Counting;
 
+// SAFETY: every operation forwards the caller's layout and pointer to System unchanged.
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		record(|usage| {
@@ -52,11 +53,13 @@ unsafe impl GlobalAlloc for Counting {
 			usage.allocations += 1;
 			usage.peak = usage.peak.max(usage.live());
 		});
+		// SAFETY: the system allocator receives the caller-provided layout unchanged.
 		unsafe { System.alloc(layout) }
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
 		record(|usage| usage.freed += layout.size());
+		// SAFETY: the pointer and layout came from this allocator unchanged.
 		unsafe { System.dealloc(ptr, layout) }
 	}
 
@@ -68,6 +71,7 @@ unsafe impl GlobalAlloc for Counting {
 			// Both blocks are live while a realloc copies between them.
 			usage.peak = usage.peak.max(usage.live() + layout.size());
 		});
+		// SAFETY: the pointer and layout came from this allocator unchanged.
 		unsafe { System.realloc(ptr, layout, new_size) }
 	}
 }

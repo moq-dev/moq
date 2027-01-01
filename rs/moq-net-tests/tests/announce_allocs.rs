@@ -50,6 +50,7 @@ struct Counting;
 // Counting only. Every call forwards to the system allocator unchanged. A
 // `realloc` grows a buffer that already exists, which amortizes, so only fresh
 // allocations count.
+// SAFETY: every operation forwards the caller's layout and pointer to System unchanged.
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		// `try_with`, because TLS is unavailable while a thread is being torn down.
@@ -60,14 +61,17 @@ unsafe impl GlobalAlloc for Counting {
 				sized.set((size, count + 1));
 			}
 		});
+		// SAFETY: the caller supplies a valid nonzero allocation layout.
 		unsafe { System.alloc(layout) }
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+		// SAFETY: the caller returns a live System allocation with its original layout.
 		unsafe { System.dealloc(ptr, layout) }
 	}
 
 	unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+		// SAFETY: the caller guarantees the original System allocation and valid new size.
 		unsafe { System.realloc(ptr, layout, new_size) }
 	}
 }

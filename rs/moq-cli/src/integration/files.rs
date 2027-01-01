@@ -246,8 +246,8 @@ async fn round_trip(relay: Option<&super::Relay>, video: Option<&Path>, audio: &
 	// A lingering publisher stays connected through the player's final manifest, and one that
 	// left stays unreaped until here.
 	let pid = publisher.id().expect("publisher still serving") as libc::pid_t;
-	// SAFETY: our child has not been reaped, so its PID cannot have been reused.
 	assert_eq!(
+		// SAFETY: our child has not been reaped, so its PID cannot have been reused.
 		unsafe { libc::kill(pid, libc::SIGTERM) },
 		0,
 		"{context}: stopping publisher"

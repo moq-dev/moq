@@ -109,31 +109,42 @@ def strip_inline_tests(text: str) -> str:
 
 def library_files(root: Path, word: str | None):
     """Each library source under rs/ naming `word`, relative to `root`, with its code."""
+    for rel, text in non_test_files(root, word):
+        if is_library(root, rel):
+            yield rel, text
+
+
+def is_library(root: Path, rel: Path) -> bool:
+    src = next(
+        parent for parent in rel.parents if parent.name == "src" and (root / parent.parent / "Cargo.toml").is_file()
+    )
+    path = rel.relative_to(src)
+    return path != Path("main.rs") and path.parts[0] != "bin" and (root / src / "lib.rs").is_file()
+
+
+def non_test_files(root: Path, word: str | None):
+    """Each non-test Rust source under a crate's ``src/`` tree, including binaries."""
     for src in sorted(root.glob("rs/**/src")):
-        # A library is a crate with a `src/lib.rs`; a binary-only crate is an edge.
-        if not (src.parent / "Cargo.toml").is_file() or not (src / "lib.rs").is_file():
+        if "target" in src.relative_to(root).parts or not (src.parent / "Cargo.toml").is_file():
             continue
         skipped: set[Path] = set()
         files = sorted(src.rglob("*.rs"))
         texts = {}
         for path in files:
             raw = path.read_text(errors="replace")
-            # Only a file naming `word` or a test gate needs its literals told apart.
             if word is not None and word not in raw and "cfg(" not in raw:
                 texts[path] = ""
                 continue
             stripped = code(raw)
             texts[path] = strip_inline_tests(stripped) if "cfg(" in raw else stripped
-            # `mod name;` in `dir/mod.rs`, `lib.rs`, or `main.rs` lives beside it; elsewhere in `dir/file/`.
+            # Only crate roots and mod.rs load child modules from their own directory.
             base = path.parent if path.name in ("mod.rs", "lib.rs", "main.rs") else path.with_suffix("")
             for name in TEST_MOD_FILE.findall(stripped):
                 skipped.update({base / f"{name}.rs", base / name})
         for path in files:
-            if not texts[path]:
+            if not texts[path] or "target" in path.relative_to(src).parts:
                 continue
             rel = path.relative_to(src)
-            if rel.parts[0] == "bin" or rel == Path("main.rs"):
-                continue
             if path.name in ("test.rs", "tests.rs") or TEST_DIRS & set(rel.parts[:-1]):
                 continue
             if skipped.intersection((path, *path.parents)):

@@ -97,6 +97,7 @@ mod linux {
 				.build(128)
 				.map_err(|err| anyhow::anyhow!("create io_uring: {err}"))?;
 			let buffers = ProvidedBuffers::new(&ring)?;
+			// SAFETY: msghdr contains only integers and nullable raw pointers.
 			let mut recv_header = Box::new(unsafe { mem::zeroed::<libc::msghdr>() });
 			recv_header.msg_controllen = CONTROL_SIZE;
 			let send = SendState::new(config.gso);
@@ -177,6 +178,7 @@ mod linux {
 				let send = opcode::SendMsg::new(fd, &message.header)
 					.build()
 					.user_data(SEND_USER_DATA);
+				// SAFETY: SendState retains the boxed headers, iovecs and payload until the ring closes.
 				unsafe {
 					queue
 						.push(&send)
@@ -254,6 +256,7 @@ mod linux {
 			)
 			.build()
 			.user_data(RECV_USER_DATA);
+			// SAFETY: Pair closes the ring before freeing the boxed header and registered buffers.
 			unsafe {
 				self.ring
 					.as_mut()
@@ -321,6 +324,7 @@ mod linux {
 	impl SendMessage {
 		fn new() -> Self {
 			Self {
+				// SAFETY: all-zero integers and null pointers form an empty msghdr.
 				header: unsafe { mem::zeroed() },
 				iovec: libc::iovec {
 					iov_base: ptr::null_mut(),
@@ -332,9 +336,12 @@ mod linux {
 
 		fn set_gso(&mut self, segment_size: u16) {
 			self.header.msg_control = self.control.as_mut_ptr().cast();
+			// SAFETY: the fixed u16 payload and its header fit the length type.
 			self.header.msg_controllen = unsafe { libc::CMSG_SPACE(mem::size_of::<u16>() as _) as usize };
+			// SAFETY: msg_control points into self.control with room for a u16 message.
 			let control = unsafe { libc::CMSG_FIRSTHDR(&self.header) };
 			assert!(!control.is_null());
+			// SAFETY: the checked header and its unaligned u16 payload fit the control buffer.
 			unsafe {
 				(*control).cmsg_level = libc::SOL_UDP;
 				(*control).cmsg_type = libc::UDP_SEGMENT;
@@ -354,11 +361,13 @@ mod linux {
 	impl ProvidedBuffers {
 		fn new(ring: &IoUring) -> anyhow::Result<Self> {
 			let layout = Layout::from_size_align(PROVIDED_BUFFER_COUNT * mem::size_of::<types::BufRingEntry>(), 4096)?;
+			// SAFETY: the layout describes a nonempty array of ring entries.
 			let pointer = unsafe { alloc_zeroed(layout) };
 			let ring_pointer =
 				NonNull::new(pointer.cast::<types::BufRingEntry>()).unwrap_or_else(|| handle_alloc_error(layout));
 			let buffers = Box::new(std::array::from_fn(|_| vec![0; PROVIDED_BUFFER_SIZE]));
 
+			// SAFETY: the page-aligned allocation holds every entry and outlives the ring.
 			unsafe {
 				ring.submitter().register_buf_ring_with_flags(
 					ring_pointer.as_ptr() as u64,
@@ -399,6 +408,7 @@ mod linux {
 			let mask = PROVIDED_BUFFER_COUNT - 1;
 			let index = self.tail as usize & mask;
 			let buffer = &mut self.buffers[id as usize];
+			// SAFETY: the mask bounds the slot, which is unpublished until publish().
 			let entry = unsafe { &mut *self.ring.as_ptr().add(index) };
 			entry.set_addr(buffer.as_mut_ptr() as u64);
 			entry.set_len(buffer.len() as u32);
@@ -407,22 +417,27 @@ mod linux {
 		}
 
 		fn publish(&self) {
+			// SAFETY: the ring starts at the first entry of the live allocation.
 			let tail = unsafe { types::BufRingEntry::tail(self.ring.as_ptr()) }.cast_mut();
+			// SAFETY: the tail is u16-aligned and shared with the kernel via atomic accesses.
 			unsafe { AtomicU16::from_ptr(tail) }.store(self.tail, Ordering::Release);
 		}
 	}
 
 	impl Drop for ProvidedBuffers {
 		fn drop(&mut self) {
+			// SAFETY: Pair closed the ring and this is the original allocation and layout.
 			unsafe { dealloc(self.ring.as_ptr().cast(), self.layout) };
 		}
 	}
 
 	fn gro_stride(control: &[u8]) -> anyhow::Result<Option<usize>> {
 		let mut offset = 0;
+		// SAFETY: zero is a valid payload length for computing the header size.
 		let header_len = unsafe { libc::CMSG_LEN(0) as usize };
 
 		while offset + header_len <= control.len() {
+			// SAFETY: the loop guard leaves a full header in the slice at offset.
 			let header = unsafe { control.as_ptr().add(offset).cast::<libc::cmsghdr>().read_unaligned() };
 			let message_len = header.cmsg_len;
 			anyhow::ensure!(
@@ -436,10 +451,12 @@ mod linux {
 					message_len >= header_len + mem::size_of::<i32>(),
 					"short UDP_GRO control message"
 				);
+				// SAFETY: the checked message lies in the slice and holds at least one i32.
 				let value = unsafe { control.as_ptr().add(offset + header_len).cast::<i32>().read_unaligned() };
 				return Ok(Some(usize::try_from(value)?));
 			}
 
+			// SAFETY: the validated payload length is bounded by CONTROL_SIZE.
 			let aligned = unsafe { libc::CMSG_SPACE((message_len - header_len) as _) as usize };
 			offset = offset.saturating_add(aligned);
 		}

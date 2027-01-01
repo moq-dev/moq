@@ -207,6 +207,7 @@ fn meminfo(mut attrs: &[u8]) -> Option<impl Fn(usize) -> u32 + '_> {
 /// The socket inodes `process` holds open. Another user's process fails with
 /// `PermissionDenied`, which the caller tells apart from the process exiting.
 pub fn inodes(process: &Process) -> io::Result<HashSet<u64>> {
+	// scan:allow(error-branch, edge): translate procfs permissions to the matching I/O error
 	let fds = process.fd().map_err(|err| match err {
 		procfs::ProcError::PermissionDenied(_) => io::Error::new(io::ErrorKind::PermissionDenied, err),
 		err => io::Error::other(err),

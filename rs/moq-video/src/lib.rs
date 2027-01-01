@@ -1,3 +1,23 @@
+// The default Linux library has no backlog, so an unconditional expectation fails there.
+#![cfg_attr(
+	any(
+		test,
+		apple,
+		target_os = "windows",
+		all(target_os = "android", feature = "mediacodec"),
+		feature = "openh264",
+		linux_screen,
+		all(
+			target_os = "linux",
+			any(feature = "nvidia", feature = "v4l2", feature = "render", feature = "vulkan-video")
+		)
+	),
+	expect(
+		clippy::undocumented_unsafe_blocks,
+		reason = "legacy backlog ratcheted by sh/rs/undocumented-unsafe.allow"
+	)
+)]
+
 //! Native video capture, encoding, and publishing for Media over QUIC.
 //!
 //! Counterpart to [`moq-audio`](https://crates.io/crates/moq-audio) for video

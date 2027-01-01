@@ -1796,8 +1796,8 @@ fn on_recv_oneshot(
 		return Ok((bid, None));
 	}
 	let name = {
-		// SAFETY: the kernel wrote `msg_namelen` bytes of address.
 		let ptr = (&raw const one.name).cast::<u8>();
+		// SAFETY: the kernel wrote `msg_namelen` bytes of address.
 		unsafe { std::slice::from_raw_parts(ptr, (one.hdr.msg_namelen as usize).min(NAME_LEN)) }
 	};
 	let Some(from) = decode_addr(name) else {
@@ -1933,10 +1933,12 @@ fn resend_unsegmented(op: &SendOp, base: NonNull<u8>, one: &SendOne) -> io::Resu
 		let offset = index * segment;
 		let chunk = segment.min(op.expect - offset);
 		// SAFETY: offset stays within the train, inside the leased buffer.
+		// The pointer is advanced only by that bounded offset.
 		send_one(
 			&shared,
 			&staging,
 			index,
+			// SAFETY: offset stays within the train, inside the leased buffer.
 			unsafe { base.as_ptr().add(offset) },
 			chunk,
 			&one,
@@ -1964,6 +1966,7 @@ impl RecvMeta {
 	/// was read so far.
 	fn parse(control: &[u8]) -> Self {
 		let mut meta = Self::default();
+		// SAFETY: zero-length ancillary data has a valid fixed header size.
 		let header_len = unsafe { libc::CMSG_LEN(0) as usize };
 		let mut offset = 0;
 

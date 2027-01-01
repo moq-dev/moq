@@ -175,6 +175,7 @@ fn config(latency: Duration) -> moq_srt::Config {
 }
 
 /// Point a multi-program refusal at the flag that resolves it.
+// scan:allow(error-branch, edge): attach a CLI hint to the displayed SRT error
 fn suggest_program(err: moq_srt::Error) -> anyhow::Error {
 	let multiplex = matches!(
 		err,

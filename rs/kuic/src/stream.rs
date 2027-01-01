@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::{Side, VarInt, coding};
+use crate::{MAX_STREAM_COUNT, Side, VarInt, coding};
 
 /// Whether a stream communicates data in both directions or only from the initiator
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -49,7 +49,11 @@ impl fmt::Display for Id {
 
 impl Id {
 	/// Create a new stream ID
+	///
+	/// `index` must be below [`MAX_STREAM_COUNT`], which every stream limit is capped at, so the ID
+	/// fits a [`VarInt`].
 	pub(crate) fn new(initiator: Side, dir: Dir, index: u64) -> Self {
+		debug_assert!(index < MAX_STREAM_COUNT, "stream index {index} exceeds a VarInt ID");
 		Self((index << 2) | ((dir as u64) << 1) | initiator as u64)
 	}
 	/// Which side of a connection initiated the stream
@@ -68,6 +72,8 @@ impl Id {
 
 impl From<Id> for VarInt {
 	fn from(x: Id) -> Self {
+		// SAFETY: An Id is below 2^62. It is decoded from a VarInt, or built by `Id::new`, whose
+		// callers keep the index below a stream limit of at most 2^60 (`MAX_STREAM_COUNT`).
 		unsafe { Self::from_u64_unchecked(x.0) }
 	}
 }

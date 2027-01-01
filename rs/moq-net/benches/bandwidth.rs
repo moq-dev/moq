@@ -139,23 +139,28 @@ fn count(size: usize) {
 }
 
 // Counting only. Every call forwards to the system allocator unchanged.
+// SAFETY: every operation forwards the caller's layout and pointer to System unchanged.
 unsafe impl GlobalAlloc for Counter {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		count(layout.size());
+		// SAFETY: the system allocator receives the caller-provided layout unchanged.
 		unsafe { System.alloc(layout) }
 	}
 
 	unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
 		count(layout.size());
+		// SAFETY: the system allocator receives the caller-provided layout unchanged.
 		unsafe { System.alloc_zeroed(layout) }
 	}
 
 	unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
 		count(new_size);
+		// SAFETY: the pointer and layout came from this allocator unchanged.
 		unsafe { System.realloc(ptr, layout, new_size) }
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+		// SAFETY: the pointer and layout came from this allocator unchanged.
 		unsafe { System.dealloc(ptr, layout) }
 	}
 }

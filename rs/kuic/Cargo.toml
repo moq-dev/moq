@@ -159,6 +159,7 @@ required-features = ["_fuzz"]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [lints.clippy]
+undocumented_unsafe_blocks = "warn"
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 await_holding_lock = "deny"

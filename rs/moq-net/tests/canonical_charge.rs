@@ -19,14 +19,17 @@ thread_local! {
 struct Counting;
 
 // Accounting only. Every call forwards to the system allocator unchanged.
+// SAFETY: every operation forwards the caller's layout and pointer to System unchanged.
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		let _ = LIVE.try_with(|live| live.set(live.get() + layout.size()));
+		// SAFETY: the system allocator receives the caller-provided layout unchanged.
 		unsafe { System.alloc(layout) }
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
 		let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(layout.size())));
+		// SAFETY: the pointer and layout came from this allocator unchanged.
 		unsafe { System.dealloc(ptr, layout) }
 	}
 }

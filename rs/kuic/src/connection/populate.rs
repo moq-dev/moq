@@ -286,6 +286,7 @@ impl<R: Route> Conn<R> {
                 - 1 // Frame Type
 				- {
 					debug_assert!(frame.offset <= VarInt::MAX.into_inner());
+					// SAFETY: the debug assertion and protocol bound keep the offset in VarInt's range.
 					VarInt::size(unsafe { VarInt::from_u64_unchecked(frame.offset) })
 				}
                 - 2; // Maximum encoded length for frame size, given we send less than 2^14 bytes

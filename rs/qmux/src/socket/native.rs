@@ -501,8 +501,8 @@ mod unix {
 		let fd = socket.as_fd();
 		let mut value: libc::c_int = 0;
 		let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-		// SAFETY: `value` is a live `c_int` and `len` says so.
 		let (level, name) = sys::UNSENT_BOUND;
+		// SAFETY: `value` is a live `c_int` and `len` says so.
 		let rc = unsafe {
 			libc::getsockopt(
 				fd.as_raw_fd(),

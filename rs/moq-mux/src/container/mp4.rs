@@ -3117,6 +3117,7 @@ mod tests {
 		use objc2_foundation::{NSArray, NSError, NSString, NSURL};
 
 		let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap()));
+		// SAFETY: url is a live file URL and nil requests the default asset options.
 		let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
 		let languages = NSArray::from_retained_slice(&[NSString::from_str("und")]);
 		let (tx, rx) = std::sync::mpsc::channel();
@@ -3125,20 +3126,26 @@ mod tests {
 			let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 				// SAFETY: AVFoundation passes the groups, or the error when there are none.
 				let Some(groups) = (unsafe { groups.as_ref() }) else {
+					// SAFETY: the nullable NSError is borrowed only during this callback.
 					return Err(unsafe { error.as_ref() }.map(|error| error.to_string()));
 				};
+				// SAFETY: AVFoundation exports this immutable NSString for the process lifetime.
 				let title = unsafe { AVMetadataCommonKeyTitle }.expect("a title key");
 				let listed = groups
 					.iter()
 					.map(|group| {
+						// SAFETY: the array retains each AVTimedMetadataGroup during iteration.
 						let start = unsafe { group.timeRange() }.start;
 						let value = u64::try_from(start.value).expect("a start at or after zero");
 						let timescale = u64::try_from(start.timescale).ok().filter(|t| *t > 0);
 						let millis = value * 1000 / timescale.expect("a valid start time");
+						// SAFETY: the live group returns its typed metadata array.
 						let item = unsafe { group.items() }
 							.iter()
+							// SAFETY: each item is retained during the common key lookup.
 							.find(|item| unsafe { item.commonKey() }.is_some_and(|key| *key == *title))
 							.expect("a chapter title");
+						// SAFETY: the retained item is live and the optional string is copied here.
 						(millis, unsafe { item.stringValue() }.expect("a string").to_string())
 					})
 					.collect();
@@ -3147,6 +3154,8 @@ mod tests {
 			// Nor may a failed send unwind; the test thread waits on the receiver until this runs.
 			let _ = tx.send(read);
 		});
+		// SAFETY: the languages are NSStrings and the heap block owns its sender,
+		// accepts nullable callback arguments and catches unwinding before returning.
 		unsafe {
 			asset.loadChapterMetadataGroupsBestMatchingPreferredLanguages_completionHandler(&languages, &handler)
 		};

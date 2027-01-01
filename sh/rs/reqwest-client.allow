@@ -1,0 +1,4 @@
+# Untimed reqwest clients and requests in non-test Rust code.
+# Each client must have a request timeout, or a scoped allow comment must explain why its caller bounds it.
+# Each row is `<file> <count> <why it stays>`, which sh/rs/scan.py holds to its count (reqwest-client).
+# Remove one and lower its count. `python3 sh/rs/scan.py --write` rewrites the counts, keeping reasons.

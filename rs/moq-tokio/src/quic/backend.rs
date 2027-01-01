@@ -43,6 +43,8 @@ const MAX_FINGERPRINT: usize = 64 + "\r\n".len();
 async fn fetch_fingerprint(url: url::Url) -> Result<[u8; 32]> {
 	let fetch = |err: reqwest::Error| Error::FetchFingerprint(crate::error::message(err));
 	let mut response = reqwest::Client::builder()
+		.connect_timeout(Duration::from_secs(10))
+		.timeout(Duration::from_secs(10))
 		.no_proxy()
 		.redirect(reqwest::redirect::Policy::none())
 		// A few compressed bytes could inflate past the bound before it is checked.

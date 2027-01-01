@@ -52,6 +52,7 @@ fn fit(range: Range<u64>, mut max_len: usize) -> (u64, bool) {
 	// When the offset is known, we know how many bytes are required to encode it.
 	// Offset 0 requires no space
 	if range.start != 0 {
+		// SAFETY: a nonzero stream offset is bounded by QUIC's 62-bit maximum.
 		max_len -= VarInt::size(unsafe { VarInt::from_u64_unchecked(range.start) });
 	}
 	let len = range.end - range.start;

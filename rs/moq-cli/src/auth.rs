@@ -459,7 +459,10 @@ impl SessionFilter {
 	}
 
 	async fn send(&self, method: reqwest::Method, path: &str) -> anyhow::Result<()> {
-		let response = reqwest::Client::new()
+		let response = reqwest::Client::builder()
+			.connect_timeout(std::time::Duration::from_secs(10))
+			.timeout(std::time::Duration::from_secs(10))
+			.build()?
 			.request(method, self.url(path))
 			.send()
 			.await

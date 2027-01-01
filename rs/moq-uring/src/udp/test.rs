@@ -55,6 +55,7 @@ fn throttles_truncated_receives_and_reports_suppressed_drops() {
 #[test]
 fn oneshot_zero_source_port_is_dropped() {
 	let warnings = RecvWarnings::default();
+	// SAFETY: all-zero is valid for these C headers. No pointer is dereferenced.
 	let mut one: OneshotRecv = unsafe { std::mem::zeroed() };
 	let addr = libc::sockaddr_in {
 		sin_family: libc::AF_INET as _,
@@ -64,6 +65,7 @@ fn oneshot_zero_source_port_is_dropped() {
 		},
 		sin_zero: [0; 8],
 	};
+	// SAFETY: `one.name` is an in-place address buffer large enough for sockaddr_in.
 	unsafe { (&raw mut one.name).cast::<libc::sockaddr_in>().write(addr) };
 	one.hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as _;
 	one.hdr.msg_controllen = 0;
@@ -82,13 +84,16 @@ fn oneshot_zero_source_port_is_dropped() {
 
 /// One `UDP_GRO` control message carrying `size`.
 fn gro(size: libc::c_int) -> Vec<u8> {
+	// SAFETY: CMSG_SPACE accepts any nonnegative payload size.
 	let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as _) } as usize;
 	let mut control = vec![0u8; space];
 	let header = libc::cmsghdr {
+		// SAFETY: CMSG_LEN accepts this valid payload size.
 		cmsg_len: unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as _) } as _,
 		cmsg_level: libc::SOL_UDP,
 		cmsg_type: libc::UDP_GRO,
 	};
+	// SAFETY: zero-length ancillary data has a valid fixed header size.
 	let header_len = unsafe { libc::CMSG_LEN(0) } as usize;
 	// SAFETY: `control` holds a header plus an int.
 	unsafe {
@@ -106,10 +111,12 @@ fn gro(size: libc::c_int) -> Vec<u8> {
 fn cmsg<T>(level: libc::c_int, kind: libc::c_int, value: T) -> Vec<u8> {
 	let mut control = vec![0u8; cmsg_space(std::mem::size_of::<T>())];
 	let header = libc::cmsghdr {
+		// SAFETY: CMSG_LEN accepts this valid payload size.
 		cmsg_len: unsafe { libc::CMSG_LEN(std::mem::size_of::<T>() as _) } as _,
 		cmsg_level: level,
 		cmsg_type: kind,
 	};
+	// SAFETY: zero-length ancillary data has a valid fixed header size.
 	let header_len = unsafe { libc::CMSG_LEN(0) } as usize;
 	// SAFETY: `control` holds a header plus a `T`.
 	unsafe {
@@ -199,6 +206,7 @@ fn a_zero_gro_size_is_no_stride() {
 fn malformed_control_lengths_preserve_valid_prefix() {
 	let prefix = gro(1200);
 	let suffix = gro(900);
+	// SAFETY: zero is a valid payload length for computing the header size.
 	let header_len = unsafe { libc::CMSG_LEN(0) } as usize;
 	for length in [0, header_len - 1, suffix.len() + 1, usize::MAX] {
 		let mut control = [prefix.as_slice(), suffix.as_slice()].concat();

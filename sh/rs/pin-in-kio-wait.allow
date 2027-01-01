@@ -1,0 +1,3 @@
+# pin! calls inside kio::wait or kio::wait_until closures.
+# Each row is `<file> <count> <why it stays>`, which sh/rs/scan.py holds to its count (pin-in-kio-wait).
+# Remove one and lower its count. `python3 sh/rs/scan.py --write` rewrites the counts, keeping reasons.

@@ -462,6 +462,7 @@ impl FinishedDecoder {
 }
 
 /// Point a multi-program refusal at the flag that resolves it.
+// scan:allow(error-branch, edge): attach a CLI hint to the displayed TS error
 fn suggest_program(err: ts::Error) -> anyhow::Error {
 	let multiplex = matches!(err, ts::Error::MultiplePrograms { .. });
 	let err = anyhow::Error::from(err);

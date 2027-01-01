@@ -317,6 +317,7 @@ pub struct Subscribe {
 
 /// How a TS export ends, suggesting `--stitch` when another identity replaced its broadcast.
 fn replaced(end: moq_mux::Result<()>) -> anyhow::Result<()> {
+	// scan:allow(error-branch, edge): attach the stitch hint to the displayed export error
 	match end {
 		Err(err @ moq_mux::Error::Replaced(_)) => {
 			Err(anyhow::Error::from(err).context("pass --stitch to follow a replacement as a program switch"))

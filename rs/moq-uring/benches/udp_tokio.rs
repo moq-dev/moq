@@ -120,6 +120,7 @@ mod linux {
 				.expect("batch buffer count is fixed");
 
 			let payload = vec![0xab; SEGMENT_SIZE * BURST_SEGMENTS];
+			// SAFETY: mmsghdr contains only integers and nullable raw pointers.
 			let mut send_messages = Box::new(std::array::from_fn(|_| unsafe { mem::zeroed::<libc::mmsghdr>() }));
 			let mut send_iovecs = Box::new(std::array::from_fn(|_| libc::iovec {
 				iov_base: payload.as_ptr().cast_mut().cast(),
@@ -201,6 +202,7 @@ mod linux {
 				let messages = &mut self.send_messages[sent..];
 				let result = self.sender.try_io(Interest::WRITABLE, || {
 					let count =
+						// SAFETY: messages is writable and its iovecs and payload stay live through sendmmsg.
 						unsafe { libc::sendmmsg(fd, messages.as_mut_ptr(), messages.len() as u32, libc::MSG_DONTWAIT) };
 					if count < 0 {
 						Err(io::Error::last_os_error())

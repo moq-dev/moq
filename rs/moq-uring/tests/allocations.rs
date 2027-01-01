@@ -22,6 +22,7 @@ thread_local! {
 	static DEALLOCS: Cell<usize> = const { Cell::new(0) };
 }
 
+// SAFETY: every operation forwards the caller's layout and pointer to System unchanged.
 unsafe impl GlobalAlloc for CountingAlloc {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		if ENABLED.get() {

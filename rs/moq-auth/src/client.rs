@@ -68,6 +68,7 @@ impl Client<Http> {
 		// through `HTTP_PROXY` and friends: the auth server is configured explicitly, and a
 		// proxy would see the credential in plaintext on `http://` and could answer for the server.
 		// `localhost` is pinned to loopback instead of resolved, since DNS could name another host.
+		// scan:allow(reqwest-client): connect runs under its caller's deadline and every later request has its own deadline
 		let builder = reqwest::Client::builder()
 			.pool_idle_timeout(IDLE_TIMEOUT)
 			.no_proxy()

@@ -1,4 +1,5 @@
 #![warn(missing_docs)]
+#![expect(clippy::undocumented_unsafe_blocks, reason = "frozen 0.22 crate")]
 #![cfg_attr(
 	test,
 	expect(

@@ -866,8 +866,8 @@ async fn a_relay_no_successor_takes_over_from_drains() {
 	let mut left = Reap(Some(relays[0]));
 
 	let started = kio::clock::now();
-	// SAFETY: kill has no memory-safety preconditions.
 	assert_eq!(
+		// SAFETY: kill has no memory-safety preconditions.
 		unsafe { libc::kill(stand_in.id().unwrap() as libc::pid_t, libc::SIGUSR2) },
 		0
 	);
@@ -1014,8 +1014,8 @@ async fn a_restart_starts_the_new_relay_beside_the_old() {
 	let mut left = Reap(Some(relay));
 
 	// The restart's stop: the stand-in leaves, its relay stays.
-	// SAFETY: kill has no memory-safety preconditions.
 	assert_eq!(
+		// SAFETY: kill has no memory-safety preconditions.
 		unsafe { libc::kill(old.id().unwrap() as libc::pid_t, libc::SIGUSR2) },
 		0
 	);
@@ -1036,8 +1036,8 @@ async fn a_restart_starts_the_new_relay_beside_the_old() {
 	);
 
 	// A stop drains the relay, and the stand-in exits with it.
-	// SAFETY: kill has no memory-safety preconditions.
 	assert_eq!(
+		// SAFETY: kill has no memory-safety preconditions.
 		unsafe { libc::kill(new.id().unwrap() as libc::pid_t, libc::SIGTERM) },
 		0
 	);
@@ -1051,8 +1051,8 @@ async fn a_restart_starts_the_new_relay_beside_the_old() {
 	{
 		let mut last = stand_in(dir.path(), &cert, &key, &notify_path);
 		ready(&notify, &mut last).await;
-		// SAFETY: kill has no memory-safety preconditions.
 		assert_eq!(
+			// SAFETY: kill has no memory-safety preconditions.
 			unsafe { libc::kill(last.id().unwrap() as libc::pid_t, libc::SIGUSR1) },
 			0
 		);
