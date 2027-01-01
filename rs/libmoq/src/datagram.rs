@@ -65,10 +65,10 @@ pub extern "C" fn moq_publish_datagrams_free(producer: u32) -> i32 {
 }
 
 unsafe fn priority(value: Option<i8>, present: *mut bool, out: *mut i8) -> Result<(), Error> {
-	let present = unsafe { present.as_mut() }.ok_or(Error::InvalidPointer)?;
-	let out = unsafe { out.as_mut() }.ok_or(Error::InvalidPointer)?;
-	*present = value.is_some();
-	*out = value.unwrap_or_default();
+	let present = unsafe { ffi::out_ptr(present)? };
+	let out = unsafe { ffi::out_ptr(out)? };
+	unsafe { present.write(value.is_some()) };
+	unsafe { out.write(value.unwrap_or_default()) };
 	Ok(())
 }
 

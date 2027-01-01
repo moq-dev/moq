@@ -397,7 +397,7 @@ impl Audio {
 	}
 
 	/// Borrow a delivered read, and a frame's samples, until its handle is freed.
-	pub fn read_info(&self, id: Id, dst: &mut moq_audio_read) -> Result<(), Error> {
+	pub fn read_info(&self, id: Id) -> Result<moq_audio_read, Error> {
 		let AudioRead { read, delay, .. } = self.reads.get(id).ok_or(Error::FrameNotFound)?;
 		let (kind, gap, end) = read.info();
 		let frame = match read {
@@ -412,14 +412,13 @@ impl Audio {
 				data_size: 0,
 			},
 		};
-		*dst = moq_audio_read {
+		Ok(moq_audio_read {
 			kind,
 			frame,
 			gap,
 			end,
 			delay_us: delay.as_micros().try_into().unwrap_or(u64::MAX),
-		};
-		Ok(())
+		})
 	}
 
 	/// Release a delivered read handle.
@@ -811,8 +810,10 @@ pub extern "C" fn moq_decode_audio_cancel(consumer: u32) -> i32 {
 pub unsafe extern "C" fn moq_decode_audio_read(id: u32, dst: *mut moq_audio_read) -> i32 {
 	ffi::enter(move || {
 		let id = ffi::parse_id(id)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().audio.read_info(id, dst)
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let read = State::lock().audio.read_info(id)?;
+		unsafe { dst.write(read) };
+		Ok(())
 	})
 }
 

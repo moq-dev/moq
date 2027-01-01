@@ -164,14 +164,14 @@ impl Processor {
 			render_pending.extend_from_slice(&remaining[..take]);
 			remaining = &remaining[take..];
 			if render_pending.len() == stride {
-				process_frame(inner, &config, render_pending, render_in, render_out, true);
+				process_frame(inner, &config, render_pending, render_in, render_out, true)?;
 				render_pending.clear();
 			}
 		}
 
 		let mut frames = remaining.chunks_exact(stride);
 		for frame in &mut frames {
-			process_frame(inner, &config, frame, render_in, render_out, true);
+			process_frame(inner, &config, frame, render_in, render_out, true)?;
 		}
 		render_pending.extend_from_slice(frames.remainder());
 		Ok(())
@@ -200,7 +200,7 @@ impl Processor {
 		let complete = capture_pending.len() / stride * stride;
 
 		for frame in capture_pending[..complete].chunks_exact(stride) {
-			process_frame(inner, &config, frame, capture_in, capture_out, false);
+			process_frame(inner, &config, frame, capture_in, capture_out, false)?;
 			interleave(capture_out, config.num_channels() as usize, capture_processed);
 		}
 		capture_pending.drain(..complete);
@@ -330,7 +330,7 @@ fn process_frame(
 	planar_in: &mut [f32],
 	planar_out: &mut [f32],
 	render: bool,
-) {
+) -> Result<(), Error> {
 	let channels = config.num_channels() as usize;
 	deinterleave(input, planar_in, channels);
 	let result = match channels {
@@ -347,7 +347,7 @@ fn process_frame(
 			}
 		}
 	};
-	result.expect("stream formats were validated at construction");
+	result.map_err(|err| Error::Codec(format!("echo cancellation processing failed: {err}")))
 }
 
 fn duration(milliseconds: Option<i32>) -> Option<Duration> {

@@ -138,20 +138,20 @@ pub extern "C" fn moq_allocator_reserve(allocator: u32, track: u32, max_bps: u64
 pub unsafe extern "C" fn moq_reservation_rate(reservation: u32, bps: *mut u64, present: *mut bool) -> i32 {
 	ffi::enter(move || {
 		let reservation = ffi::parse_id(reservation)?;
-		let bps = unsafe { bps.as_mut() }.ok_or(Error::InvalidPointer)?;
-		let present = unsafe { present.as_mut() }.ok_or(Error::InvalidPointer)?;
+		let bps = unsafe { ffi::out_ptr(bps)? };
+		let present = unsafe { ffi::out_ptr(present)? };
 		match State::lock()
 			.bandwidth
 			.reservation(reservation)?
 			.and_then(|inner| inner.rate())
 		{
 			Some(rate) => {
-				*bps = rate.as_bps();
-				*present = true;
+				unsafe { bps.write(rate.as_bps()) };
+				unsafe { present.write(true) };
 			}
 			None => {
-				*bps = 0;
-				*present = false;
+				unsafe { bps.write(0) };
+				unsafe { present.write(false) };
 			}
 		}
 		Ok(())
@@ -262,16 +262,16 @@ pub extern "C" fn moq_viewers_set_target(viewers: u32, target_bps: u64, present:
 pub unsafe extern "C" fn moq_viewer_rate(viewer: u32, bps: *mut u64, present: *mut bool) -> i32 {
 	ffi::enter(move || {
 		let viewer = ffi::parse_id(viewer)?;
-		let bps = unsafe { bps.as_mut() }.ok_or(Error::InvalidPointer)?;
-		let present = unsafe { present.as_mut() }.ok_or(Error::InvalidPointer)?;
+		let bps = unsafe { ffi::out_ptr(bps)? };
+		let present = unsafe { ffi::out_ptr(present)? };
 		let rate = State::lock()
 			.bandwidth
 			.viewer
 			.get(viewer)
 			.ok_or(Error::NotFound)?
 			.rate();
-		*bps = rate.map_or(0, moq_net::bandwidth::Rate::as_bps);
-		*present = rate.is_some();
+		unsafe { bps.write(rate.map_or(0, moq_net::bandwidth::Rate::as_bps)) };
+		unsafe { present.write(rate.is_some()) };
 		Ok(())
 	})
 }
@@ -345,8 +345,8 @@ pub extern "C" fn moq_session_recv_bandwidth(session: u32) -> i32 {
 pub unsafe extern "C" fn moq_bandwidth_consumer_peek(consumer: u32, bps: *mut u64, present: *mut bool) -> i32 {
 	ffi::enter(move || {
 		let consumer = ffi::parse_id(consumer)?;
-		let bps = unsafe { bps.as_mut() }.ok_or(Error::InvalidPointer)?;
-		let present = unsafe { present.as_mut() }.ok_or(Error::InvalidPointer)?;
+		let bps = unsafe { ffi::out_ptr(bps)? };
+		let present = unsafe { ffi::out_ptr(present)? };
 		let consumer = State::lock()
 			.bandwidth
 			.consumers
@@ -359,8 +359,8 @@ pub unsafe extern "C" fn moq_bandwidth_consumer_peek(consumer: u32, bps: *mut u6
 			.unwrap()
 			.as_ref()
 			.and_then(moq_net::bandwidth::Consumer::peek);
-		*bps = rate.map_or(0, moq_net::bandwidth::Rate::as_bps);
-		*present = rate.is_some();
+		unsafe { bps.write(rate.map_or(0, moq_net::bandwidth::Rate::as_bps)) };
+		unsafe { present.write(rate.is_some()) };
 		Ok(())
 	})
 }

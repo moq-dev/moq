@@ -25,7 +25,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use wgpu::hal::MemoryFlags;
 
 use super::completion::Keepalive;
-use super::import::{Imported, Layout};
+use super::import::{Imported, Layout, check_limit};
 use crate::{Color, DmaBuf, DmaBufPlane, DrmFormat, Error, Size};
 
 fn err(message: impl std::fmt::Display) -> Error {
@@ -41,6 +41,7 @@ pub(super) fn import(device: &wgpu::Device, buffer: &DmaBuf) -> Result<Imported,
 	}
 
 	let size = Size::new(buffer.width(), buffer.height());
+	check_limit(device, size)?;
 	let shape = Shape::of(buffer.format(), size)?;
 	let planes = shape.planes(buffer.planes())?;
 	// Packed RGB carries its own primaries; only YUV needs a matrix, and the

@@ -616,11 +616,17 @@ impl MoqAudioProducer {
 		self.reservation.lock().recover().take();
 		// A failed finish already ended the track with an error, so readers see the failure
 		// rather than `Dropped`, as a failed video drain does.
-		let finished = producer.finish().map_err(MoqError::writing_audio)?;
-		if let Some(hold) = finished {
-			owner.keep(hold);
-		}
-		Ok(())
+		let result = producer.finish().map_err(MoqError::writing_audio);
+		let result = match result {
+			Ok(Some(hold)) => {
+				owner.keep(hold);
+				Ok(())
+			}
+			Ok(None) => Ok(()),
+			Err(err) => Err(err),
+		};
+		self.hold.release();
+		result
 	}
 }
 

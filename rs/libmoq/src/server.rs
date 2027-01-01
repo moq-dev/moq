@@ -102,12 +102,9 @@ impl Server {
 	}
 
 	/// Write up to `dst.len()` fingerprints and return how many there are in total.
-	pub fn fingerprints(&self, server: Id, dst: &mut [moq_string]) -> Result<usize, Error> {
+	pub fn fingerprints(&self, server: Id) -> Result<Vec<moq_string>, Error> {
 		let fingerprints = &self.entry(server)?.fingerprints;
-		for (dst, fingerprint) in dst.iter_mut().zip(fingerprints) {
-			*dst = borrow(fingerprint);
-		}
-		Ok(fingerprints.len())
+		Ok(fingerprints.iter().map(|fingerprint| borrow(fingerprint)).collect())
 	}
 
 	fn request(&self, request: Id) -> Result<&moq_tokio::server::Request, Error> {

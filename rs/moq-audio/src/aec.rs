@@ -215,7 +215,16 @@ impl Control {
 			return Err(Error::Busy("echo canceller is attached to another microphone".into()));
 		}
 
-		let mut state = self.inner.state.lock().unwrap();
+		let mut state = match self.inner.state.lock() {
+			Ok(state) => state,
+			Err(poisoned) => {
+				self.inner.state.clear_poison();
+				let mut state = poisoned.into_inner();
+				state.processor = None;
+				state.running = false;
+				state
+			}
+		};
 		let same_capture = state
 			.processor
 			.as_ref()
@@ -305,7 +314,15 @@ impl Attachment {
 #[cfg(all(feature = "capture", feature = "playback"))]
 impl Drop for Attachment {
 	fn drop(&mut self) {
-		let mut state = self.inner.state.lock().unwrap();
+		let mut state = match self.inner.state.lock() {
+			Ok(state) => state,
+			Err(poisoned) => {
+				self.inner.state.clear_poison();
+				let mut state = poisoned.into_inner();
+				state.processor = None;
+				state
+			}
+		};
 		state.reset();
 		if let Some(reference) = &mut state.reference {
 			reference.discard(reference.available());
@@ -440,9 +457,12 @@ impl State {
 						*sample = 0.0;
 					}
 				}
-				processor
-					.process_render(reference_frame)
-					.expect("the reference contains whole frames of finite PCM");
+				if let Err(err) = processor.process_render(reference_frame) {
+					tracing::warn!(%err, "AEC render processing failed; passing microphone through");
+					processor.clear_buffers();
+					*running = false;
+					return 0;
+				}
 			}
 		}
 
@@ -454,9 +474,12 @@ impl State {
 			}
 		}
 
-		processor
-			.process_capture(buf)
-			.expect("the device supplies channel-aligned finite PCM");
+		if let Err(err) = processor.process_capture(buf) {
+			tracing::warn!(%err, "AEC capture processing failed; passing microphone through");
+			processor.clear_buffers();
+			*running = false;
+			return 0;
+		}
 		processor.capture_delay()
 	}
 }
@@ -515,7 +538,16 @@ impl Reference {
 		}
 
 		let (prod, cons) = channel(rate);
-		self.state.lock().unwrap().reference = Some(cons);
+		let mut state = match self.state.lock() {
+			Ok(state) => state,
+			Err(poisoned) => {
+				self.state.clear_poison();
+				let mut state = poisoned.into_inner();
+				state.reset();
+				state
+			}
+		};
+		state.reference = Some(cons);
 		self.pending = Some(prod);
 		true
 	}
@@ -829,6 +861,23 @@ mod tests {
 		teardown.join().unwrap();
 		assert_eq!(control.pending_samples(), 0, "teardown skipped the reset");
 		drop(control.attach(48_000, 1).expect("teardown releases the state"));
+	}
+
+	#[test]
+	fn poisoned_state_can_drop_and_attach_again() {
+		let control = detached();
+		let attachment = control.attach(48_000, 1).unwrap();
+		let state = attachment.inner.state.clone();
+		let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			let _guard = state.lock().unwrap();
+			panic!("poison the AEC state");
+		}));
+		drop(attachment);
+		drop(
+			control
+				.attach(48_000, 1)
+				.expect("poison recovery should release the attachment"),
+		);
 	}
 
 	/// Anything left queued in the tap is delay added on top of the hardware's,

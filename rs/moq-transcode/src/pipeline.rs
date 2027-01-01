@@ -45,15 +45,14 @@ impl VideoState {
 				ladder.observe(context);
 				Ok(ladder.follow(&source.video).await)
 			}
-			Self::Waiting(decoders) => match catalog::choose_source(&source.video, decoders).await {
-				Ok((name, rendition)) => Ok(Some(Move {
+			Self::Waiting(decoders) => {
+				let chosen = catalog::choose_source(&source.video, decoders).await?;
+				Ok(chosen.map(|(name, rendition)| Move {
 					name,
 					rendition,
 					context,
-				})),
-				Err(Error::NoSource) => Ok(None),
-				Err(err) => Err(err),
-			},
+				}))
+			}
 		}
 	}
 
@@ -594,11 +593,12 @@ impl Pipeline {
 	async fn reresolve(&mut self, video: &Video) -> Option<Move> {
 		let withdrawn = self.withdraw(video);
 		let (name, rendition) = match catalog::follow_source(video, &self.name, &mut self.decoders).await {
-			Ok(chosen) => chosen,
+			Ok(Some(chosen)) => chosen,
 			// Nothing transcodable in this snapshot: keep serving the ladder we
 			// have rather than tearing it down over an edit the source may undo.
-			Err(err) => {
-				tracing::debug!(%err, "no transcodable rendition in the catalog update");
+			other => {
+				let err = other.err().map(tracing::field::display);
+				tracing::debug!(err, "no transcodable rendition in the catalog update");
 				self.retire(&withdrawn);
 				return None;
 			}

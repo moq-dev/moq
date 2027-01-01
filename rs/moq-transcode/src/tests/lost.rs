@@ -10,7 +10,7 @@ use hang::container::Frame;
 struct Transcode {
 	source: moq_net::track::Producer,
 	rung: moq_net::track::Consumer,
-	task: tokio::task::JoinHandle<Result<(), Error>>,
+	task: tokio::task::JoinHandle<Result<RunOutcome, Error>>,
 	// Dropping either ends the source.
 	_broadcast: moq_net::broadcast::Producer,
 	_catalog: moq_mux::catalog::Producer,

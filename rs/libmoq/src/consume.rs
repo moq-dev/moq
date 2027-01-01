@@ -604,11 +604,11 @@ impl Consume {
 	}
 
 	/// Fill `dst` with the properties shared by every video rendition.
-	pub fn video_properties(&self, catalog: Id, dst: &mut moq_video_properties) -> Result<(), Error> {
+	pub fn video_properties(&self, catalog: Id) -> Result<moq_video_properties, Error> {
 		let consume = self.catalog.get(catalog).ok_or(Error::CatalogNotFound)?;
 		let display = consume.catalog.video.display.as_ref();
 
-		*dst = moq_video_properties {
+		Ok(moq_video_properties {
 			display_width: display.map_or(0, |display| display.width),
 			display_height: display.map_or(0, |display| display.height),
 			has_display: display.is_some(),
@@ -616,12 +616,10 @@ impl Consume {
 			has_rotation: consume.catalog.video.rotation.is_some(),
 			flip: consume.catalog.video.flip.unwrap_or_default(),
 			has_flip: consume.catalog.video.flip.is_some(),
-		};
-
-		Ok(())
+		})
 	}
 
-	pub fn audio_config(&mut self, catalog: Id, index: usize, dst: &mut moq_audio_config) -> Result<(), Error> {
+	pub fn audio_config(&mut self, catalog: Id, index: usize) -> Result<moq_audio_config, Error> {
 		let consume = self.catalog.get(catalog).ok_or(Error::CatalogNotFound)?;
 
 		let (rendition, config) = consume
@@ -636,7 +634,7 @@ impl Consume {
 		let (broadcast, broadcast_len) = lend(reference.as_ref());
 		let (track, track_len) = lend(config.track.as_ref());
 
-		*dst = moq_audio_config {
+		Ok(moq_audio_config {
 			name: rendition.as_str().as_ptr() as *const c_char,
 			name_len: rendition.len(),
 			codec: codec.as_str().as_ptr() as *const c_char,
@@ -664,9 +662,7 @@ impl Consume {
 			broadcast_len,
 			track,
 			track_len,
-		};
-
-		Ok(())
+		})
 	}
 
 	/// Number of untyped application catalog sections in this snapshot.
@@ -1648,23 +1644,21 @@ impl Consume {
 
 	/// Fill `dst` with a JSON window event delivered via a consumer callback. The pointer is valid
 	/// until the event is released with [`Self::json_window_event_close`].
-	pub fn json_window_event(&self, event: Id, dst: &mut moq_json_window_event) -> Result<(), Error> {
+	pub fn json_window_event(&self, event: Id) -> Result<moq_json_window_event, Error> {
 		let event = self.json_window_event.get(event).ok_or(Error::FrameNotFound)?;
 		let (json, json_len) = match &event.item.json {
 			Some(json) => (json.as_ptr() as *const c_char, json.len()),
 			None => (std::ptr::null(), 0),
 		};
 
-		*dst = moq_json_window_event {
+		Ok(moq_json_window_event {
 			kind: event.item.kind,
 			start: event.item.range.start,
 			end: event.item.range.end,
 			json,
 			json_len,
 			timestamp: event.timestamp(),
-		};
-
-		Ok(())
+		})
 	}
 
 	/// Release a JSON window event and clean up its resources.

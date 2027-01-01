@@ -228,8 +228,8 @@ thread_local! {
 	///
 	/// Per thread because a processor keeps its contexts behind an `Rc`. Each
 	/// thread that resizes pays for one display per node and one context per size.
-	/// A failed open is kept too, so a machine without VA-API finds that out once
-	/// per thread rather than once per frame.
+	/// The cache is bounded so a thread that visits several render nodes does not
+	/// retain every DRM fd and surface pool until thread teardown.
 	static PROCESSORS: RefCell<HashMap<Option<PathBuf>, Result<Processor, String>>> = RefCell::new(HashMap::new());
 
 	/// Buffer layouts a video processor refused on this thread, by node, format,
@@ -277,15 +277,23 @@ pub(crate) fn resize(buffer: &DmaBuf, size: Size, named: Option<&Path>) -> Resul
 		let mut processors = processors.borrow_mut();
 		// Checked before exporting, so a machine without VA-API does not pay a
 		// fence wait and a descriptor duplicate on every frame to learn it again.
+		if !processors.contains_key(&key.0) {
+			const MAX_PROCESSORS: usize = 4;
+			if processors.len() >= MAX_PROCESSORS
+				&& let Some(node) = processors.keys().next().cloned()
+			{
+				processors.remove(&node);
+			}
+			let processor = match &key.0 {
+				Some(node) => Processor::new(node),
+				None => Processor::open(),
+			};
+			// Failed opens do not retain a partially initialized display forever.
+			processors.insert(key.0.clone(), processor.map_err(|e| format!("{e:#}")));
+		}
 		let processor = processors
-			.entry(key.0.clone())
-			.or_insert_with_key(|node| {
-				match node {
-					Some(node) => Processor::new(node),
-					None => Processor::open(),
-				}
-				.map_err(|e| format!("{e:#}"))
-			})
+			.get(&key.0)
+			.expect("inserted VA-API processor")
 			.as_ref()
 			.map_err(|e| Error::Unsupported(format!("no VA-API video processor: {e}")))?;
 		let (descriptor, lease) = import(buffer)?;

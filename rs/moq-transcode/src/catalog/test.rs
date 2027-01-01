@@ -444,10 +444,10 @@ async fn yields_what_a_transcode_resolves() {
 		}
 		let yielded = ladder.yields(&video);
 		let resolved = match choose_source(&video, &mut decodes_all()).await {
-			Ok((name, config)) => resolve_rungs(&ladder, Deinterlace::Auto, &name, &config)
+			Ok(Some((name, config))) => resolve_rungs(&ladder, Deinterlace::Auto, &name, &config)
 				.map(|rungs| rungs.iter().map(|rung| (rung.short_side, rung.bitrate)).collect())
 				.unwrap_or_default(),
-			Err(_) => Vec::new(),
+			_ => Vec::new(),
 		};
 		let pairs: Vec<_> = yielded.iter().map(|rung| (rung.short_side, rung.bitrate)).collect();
 		assert_eq!(pairs, resolved, "{case}");
@@ -502,10 +502,10 @@ async fn chooses_the_best_usable_source() {
 		let chosen = choose_source(&offered, &mut Decoders::assume(decodes)).await;
 		match expected {
 			Some(name) => {
-				let (chosen, config) = chosen.unwrap();
+				let (chosen, config) = chosen.unwrap().unwrap();
 				assert_eq!((chosen.as_str(), &config), (name, &offered.renditions[name]));
 			}
-			None => assert!(matches!(chosen, Err(Error::NoSource)), "{chosen:?}"),
+			None => assert!(matches!(chosen, Ok(None)), "{chosen:?}"),
 		}
 	}
 }
@@ -528,7 +528,7 @@ async fn refuses_when_no_rendition_decodes() {
 }
 
 /// A probe can fail once and succeed when the refusal path opens the decoder
-/// again. That rendition is the source. Returning `NoSource` would leave
+/// again. That rendition is the source. Returning `None` would leave
 /// `run` waiting on a catalog a static source never updates, with the stale
 /// refusal still cached.
 #[tokio::test]
@@ -538,7 +538,7 @@ async fn a_reopen_that_succeeds_is_the_source() {
 	// Cached as refused without opening, the shape of a probe that failed once.
 	let mut decoders = Decoders::assume(&[]);
 	decoders.config.backend = moq_video::decode::Backend::Software;
-	let (name, _) = choose_source(&video, &mut decoders).await.unwrap();
+	let (name, _) = choose_source(&video, &mut decoders).await.unwrap().unwrap();
 	assert_eq!(name, "avc");
 	assert!(decoders.probe(Codec::H264, &source(640, 360, None)).await);
 }
@@ -555,7 +555,7 @@ async fn follow_keeps_a_valid_source() {
 		("hevc", hevc(3840, 2160)),
 	]);
 	let mut decoders = Decoders::assume(&[Codec::H264]);
-	let mut follows = async |video: &Video| follow_source(video, "avc", &mut decoders).await.unwrap().0;
+	let mut follows = async |video: &Video| follow_source(video, "avc", &mut decoders).await.unwrap().unwrap().0;
 	assert_eq!(follows(&video).await, "avc");
 
 	for config in video.renditions.values_mut() {
@@ -575,10 +575,10 @@ async fn follow_source_leaves_a_finished_one() {
 	let mut video = renditions([("a", source(1920, 1080, None))]);
 	video.renditions.get_mut("a").unwrap().end = Some(1_000);
 	let mut decoders = Decoders::assume(&[Codec::H264]);
-	assert_eq!(follow_source(&video, "a", &mut decoders).await.unwrap().0, "a");
+	assert_eq!(follow_source(&video, "a", &mut decoders).await.unwrap().unwrap().0, "a");
 	video.renditions.insert("b".to_string(), source(640, 360, None));
-	assert_eq!(follow_source(&video, "a", &mut decoders).await.unwrap().0, "b");
-	assert_eq!(choose_source(&video, &mut decoders).await.unwrap().0, "b");
+	assert_eq!(follow_source(&video, "a", &mut decoders).await.unwrap().unwrap().0, "b");
+	assert_eq!(choose_source(&video, &mut decoders).await.unwrap().unwrap().0, "b");
 }
 
 /// Probing opens a real decoder, so each codec is opened once per transcoder

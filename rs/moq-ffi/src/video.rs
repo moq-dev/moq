@@ -927,7 +927,12 @@ impl Drop for ProducerLease {
 		let _guard = crate::ffi::enter();
 		let mut phase = self.phase.lock().recover();
 		let released = std::mem::replace(&mut *phase, VideoPhase::Closed);
-		let Some(producer) = self.producer.take() else { return };
+		let Some(producer) = self.producer.take() else {
+			drop(phase);
+			drop(released);
+			self.phase.hold.release();
+			return;
+		};
 		// The broadcast closed during the call, or a panic left the producer mid-call: release
 		// it rather than reuse it. Outside the lock, since releasing the track wakes its readers.
 		if self.phase.stop.is_closed() || std::thread::panicking() {
@@ -1127,7 +1132,7 @@ impl MoqVideoProducer {
 		let lease = self.lease()?;
 		// Refused with the producer still leased, which hands it back.
 		let end = end.map(MoqTimestamp::end).transpose()?;
-		lease
+		let result = lease
 			.call(|mut lease| async move {
 				// A failed drain already ended the track, so readers see the failure rather than a
 				// truncated stream that looks complete.
@@ -1139,7 +1144,9 @@ impl MoqVideoProducer {
 				}
 				Ok::<_, MoqError>(())
 			})
-			.await
+			.await;
+		self.phase.hold.release();
+		result
 	}
 }
 

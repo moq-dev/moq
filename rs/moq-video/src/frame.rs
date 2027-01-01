@@ -2400,6 +2400,16 @@ pub mod d3d11 {
 			// One plain slice in the producer's own format.
 			let mut desc = D3D11_TEXTURE2D_DESC::default();
 			unsafe { source.GetDesc(&mut desc) };
+			if desc.Format != DXGI_FORMAT_NV12
+				|| width == 0
+				|| height == 0
+				|| desc.Width < width
+				|| desc.Height < height
+			{
+				return Err(Error::Unsupported(
+					"D3D11 decoder sample is not a sufficiently sized NV12 texture".into(),
+				));
+			}
 			let texture = alloc(device, width, height, desc.Format)?;
 
 			// Every edge has to be even for 4:2:0 chroma; the decoder's frame size is
@@ -2576,13 +2586,17 @@ pub mod d3d11 {
 			let (cw, ch) = (w / 2, h / 2);
 			let pitch = mapped.RowPitch as usize;
 			let base = mapped.pData as *const u8;
+			let tex_height = desc.Height as usize;
+			if desc.Format != DXGI_FORMAT_NV12 || base.is_null() || pitch < w || tex_height < h {
+				return Err(Error::Unsupported(
+					"D3D11 NV12 readback has invalid format, pointer, stride, or height".into(),
+				));
+			}
 			// The UV plane begins after the *texture's* Y plane, which spans the
 			// allocated height, not the display height. A DXVA decode pool allocates
 			// textures at the coded size (e.g. 1088 rows for a 1080p display), so
 			// keying the offset off `self.height` would read chroma from inside the
 			// still-luma padding rows and produce garbage color.
-			let tex_height = desc.Height as usize;
-
 			let mut data = vec![0u8; I420::len(Size::new(self.width, self.height))?];
 			let (luma, chroma) = data.split_at_mut(w * h);
 			let (u_plane, v_plane) = chroma.split_at_mut(cw * ch);

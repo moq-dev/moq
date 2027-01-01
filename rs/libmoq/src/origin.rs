@@ -223,9 +223,9 @@ impl Origin {
 		}
 	}
 
-	pub fn announced_info(&self, announced: Id, dst: &mut moq_announce_event) -> Result<(), Error> {
+	pub fn announced_info(&self, announced: Id) -> Result<moq_announce_event, Error> {
 		let announced = self.announced.get(announced).ok_or(Error::AnnouncementNotFound)?;
-		*dst = moq_announce_event {
+		Ok(moq_announce_event {
 			prefix: announced.prefix.as_ptr().cast::<c_char>(),
 			prefix_len: announced.prefix.len(),
 			kind: announced.kind,
@@ -234,8 +234,7 @@ impl Origin {
 				identity: announced.identity.into(),
 				available: announced.available,
 			},
-		};
-		Ok(())
+		})
 	}
 
 	/// Free a single announcement record delivered to an `on_announce` callback.

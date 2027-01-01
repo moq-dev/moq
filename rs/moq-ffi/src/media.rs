@@ -1536,11 +1536,17 @@ impl MoqMediaTrackProducer {
 		let end = end.map(MoqTimestamp::end).transpose()?;
 		let media = guard.take().ok_or(MoqError::Closed)?;
 		// A failed finish already dropped the track unfinished.
-		let finished = media.import.finish(end).map_err(|err| write_failed("finish", err))?;
-		if let Some(hold) = finished {
-			owner.keep(hold);
-		}
-		Ok(())
+		let result = media.import.finish(end).map_err(|err| write_failed("finish", err));
+		let result = match result {
+			Ok(Some(hold)) => {
+				owner.keep(hold);
+				Ok(())
+			}
+			Ok(None) => Ok(()),
+			Err(err) => Err(err),
+		};
+		self.hold.release();
+		result
 	}
 }
 
@@ -1599,19 +1605,28 @@ impl MoqMediaContainerProducer {
 			let owner = self.hold.owner()?;
 			let mut guard = self.inner.lock().checked()?;
 			let container = guard.take().ok_or(MoqError::Closed)?;
-			let finished = container.import.finish().map_err(|err| MoqError::Codec {
-				reason: format!("finish failed: {err}"),
-			})?;
+			let finished = match container.import.finish() {
+				Ok(finished) => finished,
+				Err(err) => {
+					self.hold.release();
+					return Err(MoqError::Codec {
+						reason: format!("finish failed: {err}"),
+					});
+				}
+			};
 			let failed = finished.failed().join(", ");
 			if let Some(tracks) = finished.hold {
 				owner.keep(tracks);
 			}
-			if !failed.is_empty() {
-				return Err(MoqError::Codec {
+			let result = if failed.is_empty() {
+				Ok(())
+			} else {
+				Err(MoqError::Codec {
 					reason: format!("tracks failed: {failed}"),
-				});
-			}
-			Ok(())
+				})
+			};
+			self.hold.release();
+			result
 		})();
 		self.driver.check()?;
 		result
@@ -1674,13 +1689,19 @@ impl MoqMediaTrackStreamProducer {
 		let mut guard = self.inner.lock().checked()?;
 		let media = guard.take().ok_or(MoqError::Closed)?;
 		// A failed finish already dropped the track unfinished.
-		let finished = media.import.finish().map_err(|err| MoqError::Codec {
+		let result = media.import.finish().map_err(|err| MoqError::Codec {
 			reason: format!("finish failed: {err}"),
-		})?;
-		if let Some(hold) = finished {
-			owner.keep(hold);
-		}
-		Ok(())
+		});
+		let result = match result {
+			Ok(Some(hold)) => {
+				owner.keep(hold);
+				Ok(())
+			}
+			Ok(None) => Ok(()),
+			Err(err) => Err(err),
+		};
+		self.hold.release();
+		result
 	}
 }
 

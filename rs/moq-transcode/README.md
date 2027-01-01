@@ -47,7 +47,8 @@ is opt-in (`openh264`, or the slower pure-Rust `kodecs-h264-encode`). Add
 
 One entry point: `run(source, output, config)`. The caller owns session setup
 and where the derivative is announced; the transcoder only fills the output
-broadcast.
+broadcast. It returns a `RunOutcome`: `Finished` once it has served, or
+`NoSource` if the source ended before offering usable media.
 
 ```rust
 let mut config = moq_transcode::Config::default();
@@ -58,7 +59,7 @@ config.source = Some(moq_net::path::Relative::new(".")?);
 // Dropping the route withdraws the derivative, so hold it while the transcoder runs.
 let route = origin.route(format!("{path}/transcode.hang"), RouteOptions::default())?;
 
-moq_transcode::run(source, route.broadcast().clone(), config).await?;
+let outcome = moq_transcode::run(source, route.broadcast().clone(), config).await?;
 ```
 
 Rung sizes measure the coded frame's short side: a 1080x1920 source produces

@@ -188,6 +188,7 @@ impl Drop for Raw {
 struct Device {
 	ctx: Arc<CudaContext>,
 	scaler: Scaler,
+	stream: OnceLock<Result<Arc<CudaStream>, String>>,
 }
 
 impl Device {
@@ -195,7 +196,15 @@ impl Device {
 		Self {
 			ctx: ctx.clone(),
 			scaler: Scaler::default(),
+			stream: OnceLock::new(),
 		}
+	}
+
+	fn stream(&self) -> Result<Arc<CudaStream>, Error> {
+		self.stream
+			.get_or_init(|| self.ctx.new_stream().map_err(|e| format!("CUDA resize stream: {e:?}")))
+			.clone()
+			.map_err(Error::Codec)
 	}
 
 	/// Make the context current on this thread, as a driver call on it needs.
@@ -467,11 +476,12 @@ impl Frame {
 			len: nv12_len(size.height, dst.pitch)?,
 			pitch: dst.pitch,
 		};
-		let Device { ctx, scaler } = self.buf.device();
+		let Device { ctx, scaler, .. } = self.buf.device();
 		let kernels = scaler.get(ctx)?;
 		// SAFETY: `dst` is a live pool allocation on this frame's device that no
 		// one else uses yet.
-		unsafe { self.scale_into(memory, size, kernels, &ctx.default_stream()) }?;
+		let stream = self.buf.device().stream()?;
+		unsafe { self.scale_into(memory, size, kernels, &stream) }?;
 		Ok(dst)
 	}
 

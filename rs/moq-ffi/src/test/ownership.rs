@@ -34,10 +34,26 @@ async fn publish(kind: &str, route: &MoqRoute) -> Option<(Handle, Handle)> {
 			Box::new(track)
 		}
 		"datagram" => Box::new(broadcast.create_datagrams("events".into(), None).unwrap()),
+		"datagram finished" => {
+			let producer = broadcast.create_datagrams("events".into(), None).unwrap();
+			producer.finish().unwrap();
+			Box::new(producer)
+		}
 		"json snapshot" => Box::new(
 			MoqJsonSnapshotProducer::new(&broadcast, &track(), MoqJsonSnapshotConfig { deltas: true }).unwrap(),
 		),
+		"json snapshot finished" => {
+			let producer =
+				MoqJsonSnapshotProducer::new(&broadcast, &track(), MoqJsonSnapshotConfig { deltas: true }).unwrap();
+			producer.finish().unwrap();
+			Box::new(producer)
+		}
 		"json stream" => Box::new(MoqJsonStreamProducer::new(&broadcast, &track()).unwrap()),
+		"json stream finished" => {
+			let producer = MoqJsonStreamProducer::new(&broadcast, &track()).unwrap();
+			producer.finish().unwrap();
+			Box::new(producer)
+		}
 		"json window" => Box::new(
 			MoqJsonWindowProducer::new(
 				&track(),
@@ -47,7 +63,23 @@ async fn publish(kind: &str, route: &MoqRoute) -> Option<(Handle, Handle)> {
 			)
 			.unwrap(),
 		),
+		"json window finished" => {
+			let producer = MoqJsonWindowProducer::new(
+				&track(),
+				MoqJsonWindowConfig {
+					checkpoint_records: None,
+				},
+			)
+			.unwrap();
+			producer.finish().unwrap();
+			Box::new(producer)
+		}
 		"audio" => Box::new(crate::audio::MoqAudioProducer::new(&catalog(), on_demand::microphone(None)).unwrap()),
+		"audio finished" => {
+			let producer = crate::audio::MoqAudioProducer::new(&catalog(), on_demand::microphone(None)).unwrap();
+			producer.finish().unwrap();
+			Box::new(producer)
+		}
 		"video" => Box::new(
 			crate::video::MoqVideoProducer::open(&catalog(), on_demand::camera(None))
 				.await
@@ -69,10 +101,14 @@ async fn publish(kind: &str, route: &MoqRoute) -> Option<(Handle, Handle)> {
 			.unwrap(),
 		),
 		"media finished" => {
-			let init = audio_init(MoqAudioFormat::opus(), opus_head());
-			let media = MoqMediaTrackProducer::audio(&broadcast, named("media"), init).unwrap();
-			media.finish(None).unwrap();
-			Box::new(media)
+			let producer = MoqMediaTrackProducer::audio(
+				&broadcast,
+				named("media"),
+				audio_init(MoqAudioFormat::opus(), opus_head()),
+			)
+			.unwrap();
+			producer.finish(None).unwrap();
+			Box::new(producer)
 		}
 		"media stream" => Box::new(
 			MoqMediaTrackStreamProducer::video(
@@ -82,6 +118,16 @@ async fn publish(kind: &str, route: &MoqRoute) -> Option<(Handle, Handle)> {
 			)
 			.unwrap(),
 		),
+		"media stream finished" => {
+			let producer = MoqMediaTrackStreamProducer::video(
+				&broadcast,
+				named("media"),
+				video_init(MoqVideoFormat::h264(), Vec::new()),
+			)
+			.unwrap();
+			producer.finish().unwrap();
+			Box::new(producer)
+		}
 		"container" => Box::new(
 			MoqMediaContainerProducer::new(
 				&broadcast,
@@ -93,6 +139,19 @@ async fn publish(kind: &str, route: &MoqRoute) -> Option<(Handle, Handle)> {
 			)
 			.unwrap(),
 		),
+		"container finished" => {
+			let producer = MoqMediaContainerProducer::new(
+				&broadcast,
+				MoqContainerInit {
+					format: MoqContainerFormat::ts(),
+					data: Vec::new(),
+					timebase: None,
+				},
+			)
+			.unwrap();
+			producer.finish().unwrap();
+			Box::new(producer)
+		}
 		"broadcast requests" => Box::new(broadcast.requests().unwrap()),
 		"datagram requests" => Box::new(broadcast.requests().unwrap().datagrams().unwrap()),
 		"track requests" => Box::new(track().requests().unwrap()),
@@ -144,7 +203,7 @@ fn spawn_subscribe_any(broadcast: &MoqBroadcastProducer, name: &str) -> tokio::t
 	tokio::spawn(async move { drop(consumer.subscribe_track_ordered(name, None).await) })
 }
 
-const KINDS: [&str; 23] = [
+const KINDS: [&str; 21] = [
 	"broadcast",
 	"catalog",
 	"raw",
@@ -155,9 +214,7 @@ const KINDS: [&str; 23] = [
 	"json window",
 	"audio",
 	"video",
-	"video finished",
 	"media",
-	"media finished",
 	"media stream",
 	"container",
 	"broadcast requests",
@@ -168,6 +225,18 @@ const KINDS: [&str; 23] = [
 	"accepted track",
 	"datagram request",
 	"fill",
+];
+
+const FINISHED_KINDS: [&str; 9] = [
+	"audio finished",
+	"video finished",
+	"media finished",
+	"media stream finished",
+	"json snapshot finished",
+	"json stream finished",
+	"json window finished",
+	"datagram finished",
+	"container finished",
 ];
 
 /// Any handle publishing on a broadcast keeps it announced and readable once every other one
@@ -186,6 +255,24 @@ async fn each_publishing_handle_keeps_its_broadcast_live() {
 		assert!(routable(&consumer, "live").await, "{kind} let its broadcast go");
 		drop(handle);
 		assert!(!routable(&consumer, "live").await, "the route outlived its last {kind}");
+	}
+}
+
+/// Finishing consumes a producer's inner writer and releases its broadcast hold even while the
+/// host still owns the finished wrapper. This is the regression for every consuming producer.
+#[tokio::test]
+async fn finished_producers_release_their_broadcast_hold() {
+	for kind in FINISHED_KINDS {
+		let origin = MoqOriginProducer::new(MoqOriginConfig::default());
+		let consumer = origin.consume();
+		let route = origin.route("live".into(), MoqRouteOptions::default()).unwrap();
+		let (handle, _reader) = kio::clock::timeout(TIMEOUT, publish(kind, &route))
+			.await
+			.unwrap_or_else(|_| panic!("timed out making the {kind} handle"))
+			.unwrap_or_else(|| panic!("no {kind} handle"));
+		drop(route);
+		assert!(!routable(&consumer, "live").await, "{kind} kept its route after finish");
+		drop(handle);
 	}
 }
 

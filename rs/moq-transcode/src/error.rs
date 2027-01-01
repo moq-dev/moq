@@ -4,10 +4,6 @@
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-	/// The source ended before offering usable media.
-	#[error("no transcodable rendition in the source catalog")]
-	NoSource,
-
 	/// The chosen source rendition doesn't declare coded dimensions, so rungs
 	/// can't be sized or gated against it.
 	#[error("source rendition {0:?} is missing codedWidth/codedHeight")]

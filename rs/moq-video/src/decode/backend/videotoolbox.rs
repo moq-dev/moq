@@ -25,6 +25,7 @@
 //! [`Reorder`] holds pictures back as deep as the SPS allows so they leave in
 //! presentation order, as every other backend's do.
 
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
@@ -199,7 +200,7 @@ pub(crate) struct VideoToolbox {
 	/// The reorder depth the catalog declares, which bounds the SPS's: Apple's
 	/// own encoder writes an SPS without one, which infers the whole buffer.
 	declared_reorder: Option<u8>,
-	sink: Box<Sink>,
+	sink: NonNull<UnsafeCell<Sink>>,
 	/// Decoded pictures that a later access unit may still present ahead of.
 	reorder: Reorder<super::Picture>,
 	/// Pictures in presentation order, waiting for `receive`.
@@ -214,6 +215,7 @@ impl Drop for VideoToolbox {
 	/// rather than leaning on field order.
 	fn drop(&mut self) {
 		self.session.take();
+		unsafe { drop(Box::from_raw(self.sink.as_ptr())) };
 	}
 }
 
@@ -237,6 +239,7 @@ impl VideoToolbox {
 				codec.label()
 			)));
 		}
+		let sink = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(UnsafeCell::new(Sink::default())))) };
 		let mut backend = Self {
 			codec,
 			session: None,
@@ -244,7 +247,7 @@ impl VideoToolbox {
 			sps: None,
 			pps: None,
 			declared_reorder: stream.reorder,
-			sink: Box::default(),
+			sink,
 			reorder: Reorder::default(),
 			ready: VecDeque::new(),
 			recovery: Recovery::AwaitKeyframe,
@@ -256,6 +259,10 @@ impl VideoToolbox {
 			backend.ensure_session()?;
 		}
 		Ok(backend)
+	}
+
+	unsafe fn sink(&self) -> *mut Sink {
+		self.sink.as_ptr().cast::<Sink>()
 	}
 
 	/// The ordered parameter sets the format description needs, or `None` if any
@@ -308,7 +315,7 @@ impl VideoToolbox {
 		let format = create_format_description(self.codec, &params)?;
 		let attrs = nv12_output_attributes()?;
 
-		let refcon = (&mut *self.sink as *mut Sink).cast::<c_void>();
+		let refcon = self.sink.as_ptr().cast::<c_void>();
 		let record = VTDecompressionOutputCallbackRecord {
 			decompressionOutputCallback: Some(output_callback),
 			decompressionOutputRefCon: refcon,
@@ -473,7 +480,7 @@ impl Backend for VideoToolbox {
 		}
 
 		let status = submit(live, &avcc, time)?;
-		let picture = match self.sink.collect(status, time)? {
+		let picture = match unsafe { (&mut *self.sink()).collect(status, time)? } {
 			Submitted::Decoded(picture) => picture,
 			Submitted::Lost => {
 				tracing::info!(decoder = NAME, "VideoToolbox session lost; reopening it at a keyframe");
@@ -491,7 +498,7 @@ impl Backend for VideoToolbox {
 					.as_ref()
 					.ok_or_else(|| Error::codec(anyhow::anyhow!("VideoToolbox lost a session it cannot rebuild")))?;
 				let status = submit(live, &avcc, time)?;
-				match self.sink.collect(status, time)? {
+				match unsafe { (&mut *self.sink()).collect(status, time)? } {
 					Submitted::Decoded(picture) => picture,
 					Submitted::Lost => {
 						self.session = None;
@@ -561,10 +568,10 @@ unsafe extern "C-unwind" fn output_callback(
 	pts: CMTime,
 	_duration: CMTime,
 ) {
-	// SAFETY: the refcon is the boxed sink, which outlives the session (`Drop`
+	// SAFETY: the refcon is the raw-owned sink, which outlives the session (`Drop`
 	// tears the session down first), and the callback runs inside a
 	// `decode_frame` that holds no other borrow of it.
-	let sink = unsafe { &mut *(refcon as *mut Sink) };
+	let sink = unsafe { &mut *(*(refcon as *mut UnsafeCell<Sink>)).get() };
 	if status != 0 {
 		sink.failed = Some(status);
 		return;

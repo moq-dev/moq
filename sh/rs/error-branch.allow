@@ -86,7 +86,6 @@ rs/moq-tokio/src/failover.rs 4 debt: flattens nested failover errors by their va
 rs/moq-tokio/src/quic/backend.rs 13 debt: a predicate classifies errors for the retry loop
 rs/moq-tokio/src/tcp.rs 2 debt: a predicate classifies errors for the retry loop
 rs/moq-tokio/src/websocket.rs 9 debt: a predicate classifies errors for the retry loop
-rs/moq-transcode/src/pipeline.rs 1 debt: a missing source or group is told from other failures
 rs/moq-transcode/src/rung.rs 4 debt: a missing source or group is told from other failures
 rs/moq-video/src/decode/backend/mod.rs 2 debt: backend selection moves on when one does not support the config
 rs/moq-video/src/decode/backend/vaapi.rs 3 debt: a refused hardware frame falls back by its variant

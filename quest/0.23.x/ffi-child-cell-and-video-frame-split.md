@@ -27,5 +27,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix memory safety, UB, and resource leaks in moq-video, moq-audio, moq-ffi, libmoq, and moq-cli](/quest/0.22.0/native-media-and-ffi-ub-fixes.md) - immediate `0.22.0` fixes for `finish()` `Hold` leaks and D3D11 NV12 OOB readback
 - [Prove moq-ffi cancellation and demand-release invariants with klaw and Kani](/quest/0.24/ffi-lifecycle-proofs.md) - simpler once all producers share one lifecycle wrapper
+- [Fix memory safety, UB, and resource leaks in moq-video, moq-audio, moq-ffi, libmoq, and moq-cli](https://github.com/moq-dev/moq/pull/15107) - immediate `0.22.0` fixes for `finish()` `Hold` leaks and D3D11 NV12 OOB readback

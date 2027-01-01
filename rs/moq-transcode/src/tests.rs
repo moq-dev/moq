@@ -52,6 +52,22 @@ async fn an_unpolled_run_drops_its_registered_catalog() {
 	assert!(consumer.is_closed());
 }
 
+/// A source whose catalog ends before advertising media is an outcome, not an error, and one that
+/// served finishes: a caller following identities waits on the first rather than failing.
+#[tokio::test(start_paused = true)]
+async fn run_reports_whether_media_appeared() {
+	let mut broadcast = moq_net::broadcast::Info::default().produce();
+	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let mut run = Running::start(&broadcast, Config::default());
+	catalog.finish().unwrap();
+	assert_eq!(run.ended().await.unwrap(), RunOutcome::NoSource);
+
+	let mut source = source_catalog(320, 240);
+	let mut run = Running::serving(&source.broadcast, software(&[120])).await;
+	source.catalog.finish().unwrap();
+	assert_eq!(run.ended().await.unwrap(), RunOutcome::Finished);
+}
+
 /// A config no rung could serve under fails the constructor, rather than every rung's encoder
 /// once a source arrives: here, quantizer bounds no encoder opens with.
 #[test]
@@ -158,7 +174,7 @@ struct Running {
 	output: moq_net::broadcast::Consumer,
 	catalogs: moq_mux::catalog::Consumer<()>,
 	active: active::Consumer,
-	task: tokio::task::JoinHandle<Result<(), Error>>,
+	task: tokio::task::JoinHandle<Result<RunOutcome, Error>>,
 }
 
 impl Drop for Running {
@@ -212,7 +228,7 @@ impl Running {
 	}
 
 	/// The transcoder's own end, which must come promptly.
-	async fn ended(&mut self) -> Result<(), Error> {
+	async fn ended(&mut self) -> Result<RunOutcome, Error> {
 		kio::clock::timeout(WAIT, &mut self.task)
 			.await
 			.expect("the transcoder kept running")
@@ -351,7 +367,8 @@ async fn live_ladder(config: Config) -> (Source, pipeline::Pipeline) {
 	let mut decoders = catalog::Decoders::new(config.decoder());
 	let (name, rendition) = catalog::choose_source(&source.catalog.snapshot().video, &mut decoders)
 		.await
-		.expect("decode the live source");
+		.expect("decode the live source")
+		.expect("a usable source");
 	let ladder = pipeline::Pipeline::new(
 		source.broadcast.consume(),
 		config,

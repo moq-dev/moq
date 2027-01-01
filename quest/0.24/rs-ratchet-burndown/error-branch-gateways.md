@@ -2,7 +2,7 @@
 
 ## Goal
 
-Eliminate all 10 surviving `debt:` files (36 baseline hits on `origin/main` `19fc2e9e`) in `sh/rs/error-branch.allow` across `rs/moq-srt`, `rs/moq-rtsp`, `rs/moq-webrtc`, `rs/moq-transcode`, and `rs/moq-gst` (updating cross-crate caller `rs/moq-cli/src/rtsp.rs` alongside `rs/moq-rtsp`), replacing error-variant control flow with typed outcomes and proving handshake, reconnect/retry, absent-broadcast, skipped-group, and GStreamer pad/session behavior with explicit regression tests.
+Eliminate all 9 surviving `debt:` files (35 hits) in `sh/rs/error-branch.allow` across `rs/moq-srt`, `rs/moq-rtsp`, `rs/moq-webrtc`, `rs/moq-transcode`, and `rs/moq-gst` (updating cross-crate caller `rs/moq-cli/src/rtsp.rs` alongside `rs/moq-rtsp`), replacing error-variant control flow with typed outcomes and proving handshake, reconnect/retry, absent-broadcast, skipped-group, and GStreamer pad/session behavior with explicit regression tests.
 
 Non-goals:
 - Modifying gateway wire protocols or CLI flags, or breaking published gateway error APIs while `version.json` is in `additive` phase (deleting `moq_rtsp::Error::is_final` happens in `0.24` `phase = "breaking"`, or deprecating it if executed in `additive`).
@@ -33,11 +33,11 @@ Re-verify exact file paths and hit counts against `sh/rs/error-branch.allow` on 
 - In `session.rs`, drive egress-close handling, return value mapping, and end-of-session logging from the typed `SessionEnd` outcome rather than converting `ice::Error` variants to `Error` and re-matching `Error` variants at the session wrapper.
 - **Regression tests:** DTLS failure during `Phase::Establishing` surfaces as `IceTimeout`; egress-only clean close returns `Ok(())` while ingress/peer loss returns an error; `IceTimeout` and `SessionLimit` preserve exact return errors and log behavior.
 
-### 4. `rs/moq-transcode` (2 files, 5 hits)
+### 4. `rs/moq-transcode` (1 file, 4 hits)
 
-- `rs/moq-transcode/src/pipeline.rs` (1: `Err(Error::NoSource) => Ok(None)` at line `54`), `rs/moq-transcode/src/rung.rs` (4: `StreamError::NotFound | Skip` and `Error::Skipped => Ok(None)` at lines `856-857`).
-- Return `Result<Option<_>>` directly from internal source lookup in `pipeline.rs`, and use post-`cutover-rs` `moq-net` group-fetch outcomes (or add an additive `try_fetch_group` returning `Result<Option<_>>` on `moq_net::track::Consumer` if `cutover-rs.md` does not already provide one) in `rung.rs` instead of matching `NotFound`/`Skip`/`Skipped`.
-- **Regression tests:** missing source returns `Ok(None)` without failing the pipeline; skipped/not-found groups return `Ok(None)` so the ladder continues cleanly while real transport or codec errors propagate.
+- `rs/moq-transcode/src/rung.rs` (4: `StreamError::NotFound | Skip` and `Error::Skipped => Ok(None)` at lines `856-857`).
+- Use post-`cutover-rs` `moq-net` group-fetch outcomes (or add an additive `try_fetch_group` returning `Result<Option<_>>` on `moq_net::track::Consumer` if `cutover-rs.md` does not already provide one) in `rung.rs` instead of matching `NotFound`/`Skip`/`Skipped`.
+- **Regression tests:** skipped/not-found groups return `Ok(None)` so the ladder continues cleanly while real transport or codec errors propagate.
 
 ### 5. `rs/moq-gst` (2 files, 5 hits)
 

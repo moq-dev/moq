@@ -226,6 +226,7 @@ impl MoqDatagramProducer {
 		// Only a producer already gone refuses.
 		let producer = self.inner.take(|_| Ok(())).map_err(|_| MoqError::Closed)?;
 		producer.finish();
+		self.hold.release();
 		Ok(())
 	}
 

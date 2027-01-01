@@ -396,11 +396,12 @@ impl Following {
 						Err(err) => {
 							tracing::warn!(%err, source = %self.source_path, "catalog not served, waiting for the next identity");
 						}
-						Ok(Ok(())) => {}
+						Ok(Ok(moq_transcode::RunOutcome::Finished)) => {}
 						// The identity ended cleanly before advertising anything to transcode.
-						Ok(Err(moq_transcode::Error::NoSource)) => {
+						Ok(Ok(moq_transcode::RunOutcome::NoSource)) => {
 							tracing::info!(source = %self.source_path, "ended before its media was ready, waiting for it to return");
 						}
+						Ok(Ok(_)) => {}
 						Ok(Err(err)) => return Err(err).context("transcoding failed"),
 					}
 				}

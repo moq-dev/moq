@@ -519,7 +519,7 @@ struct Rung {
 
 /// A transcoder running over the source broadcast, and the ladder it published.
 struct Transcoding {
-	task: tokio::task::JoinHandle<Result<(), moq_transcode::Error>>,
+	task: tokio::task::JoinHandle<Result<moq_transcode::RunOutcome, moq_transcode::Error>>,
 	active: moq_transcode::active::Consumer,
 	/// Smallest first.
 	rungs: Vec<Rung>,

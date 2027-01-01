@@ -58,7 +58,13 @@ impl Thumbnail {
 			}
 			let reader = match &mut still.reader {
 				Some(reader) => reader,
-				None => still.reader.insert(video.pictures().ok_or(Error::NoSource)?),
+				None => match video.pictures() {
+					Some(pictures) => still.reader.insert(pictures),
+					None => {
+						tracing::warn!("thumbnail unavailable: no video is being decoded");
+						return Ok(());
+					}
+				},
 			};
 			tokio::select! {
 				changed = demand.wanted_changed() => { changed?; }

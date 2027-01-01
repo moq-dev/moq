@@ -185,6 +185,38 @@ pub(crate) trait Backend {
 	}
 }
 
+#[cfg(test)]
+mod callback_refcon_test {
+	use std::cell::UnsafeCell;
+	use std::ffi::c_void;
+
+	/// A platform-independent stand-in for a VideoToolbox callback. The real
+	/// callback receives this raw refcon while the session call is still using
+	/// its owner, so the state must be reached through `UnsafeCell` rather than
+	/// through an aliased `&mut` borrow.
+	unsafe extern "C" fn mock_callback(refcon: *mut c_void, value: u8) {
+		// SAFETY: the test keeps the allocation alive and invokes the callback
+		// only while the owner has synchronized access to it.
+		let sink = unsafe { &mut *(*(refcon.cast::<UnsafeCell<Vec<u8>>>())).get() };
+		sink.push(value);
+	}
+
+	#[test]
+	fn callback_refcon_supports_reentrant_mutation() {
+		let sink: *mut UnsafeCell<Vec<u8>> = Box::into_raw(Box::new(UnsafeCell::new(Vec::<u8>::new())));
+		let refcon = sink.cast::<c_void>();
+		// This models the session call mutating its state immediately around a
+		// synchronous callback, without creating two Rust references to it.
+		unsafe {
+			(*sink).get_mut().push(1);
+			mock_callback(refcon, 2);
+			(*sink).get_mut().push(3);
+			assert_eq!(&*(*sink).get(), &[1u8, 2, 3]);
+			drop(Box::from_raw(sink));
+		}
+	}
+}
+
 /// Whether one NAL unit (header first, no start code) is a keyframe slice: an
 /// H.264 IDR (type 5), or an H.265 IRAP picture (BLA/IDR/CRA, types 16..=23).
 #[cfg(any(

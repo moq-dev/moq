@@ -23,7 +23,7 @@ struct Output {
 	broadcast: broadcast::Consumer,
 	catalogs: moq_mux::catalog::Consumer<()>,
 	active: moq_transcode::active::Consumer,
-	task: tokio::task::JoinHandle<Result<(), moq_transcode::Error>>,
+	task: tokio::task::JoinHandle<Result<moq_transcode::RunOutcome, moq_transcode::Error>>,
 }
 
 impl Output {

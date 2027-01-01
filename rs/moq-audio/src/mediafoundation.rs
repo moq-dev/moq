@@ -221,6 +221,7 @@ impl<'a> Locked<'a> {
 		let mut current = 0;
 		unsafe { buffer.Lock(&mut data, Some(&mut max), Some(&mut current)) }.map_err(|err| mf("lock buffer", err))?;
 		if data.is_null() && max != 0 {
+			unsafe { buffer.Unlock() }.map_err(|unlock| mf("unlock invalid buffer", unlock))?;
 			return Err(Error::Codec(format!(
 				"Media Foundation locked a {max} byte buffer at a null address"
 			)));

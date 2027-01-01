@@ -35,13 +35,12 @@ pub struct moq_audio_packet {
 }
 
 /// Read packet `index` of the last call into `dst`.
-fn packet(packets: &[Bytes], index: u32, dst: &mut moq_audio_packet) -> Result<(), Error> {
+fn packet(packets: &[Bytes], index: u32) -> Result<moq_audio_packet, Error> {
 	let payload = packets.get(index as usize).ok_or(Error::NoIndex)?;
-	*dst = moq_audio_packet {
+	Ok(moq_audio_packet {
 		payload: payload.as_ptr(),
 		payload_size: payload.len(),
-	};
-	Ok(())
+	})
 }
 
 /// One access unit the last call produced, owning what [moq_frame] borrows.
@@ -189,19 +188,21 @@ pub extern "C" fn moq_audio_encoder_frame_size(encoder: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_audio_encoder_init(encoder: u32, dst: *mut moq_audio_init) -> i32 {
 	ffi::enter(move || {
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
+		let dst = unsafe { ffi::out_ptr(dst)? };
 		with(encoder, audio, |audio| {
 			let (format, init) = audio
 				.init
 				.as_ref()
 				.ok_or_else(|| Error::Unsupported("this codec publishes no init".into()))?;
-			*dst = moq_audio_init {
-				format: *format as u32,
-				init: init.as_ptr(),
-				init_len: init.len(),
-				label: std::ptr::null(),
-				label_len: 0,
-				hint: crate::moq_audio_hint::default(),
+			unsafe {
+				dst.write(moq_audio_init {
+					format: *format as u32,
+					init: init.as_ptr(),
+					init_len: init.len(),
+					label: std::ptr::null(),
+					label_len: 0,
+					hint: crate::moq_audio_hint::default(),
+				})
 			};
 			Ok(())
 		})
@@ -251,13 +252,13 @@ pub unsafe extern "C" fn moq_audio_encoder_encode(encoder: u32, pcm: *const f32,
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_audio_encoder_receive(encoder: u32, dst: *mut moq_audio_packet) -> i32 {
 	ffi::enter(move || {
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
+		let dst = unsafe { ffi::out_ptr(dst)? };
 		with(encoder, audio, |audio| {
 			let Some(ready) = audio.encoder()?.receive()? else {
 				return Ok(0);
 			};
 			audio.keep([ready])?;
-			packet(&audio.packets, 0, dst)?;
+			unsafe { dst.write(packet(&audio.packets, 0)?) };
 			Ok(1)
 		})
 	})
@@ -324,8 +325,11 @@ pub unsafe extern "C" fn moq_audio_encoder_finish(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_audio_encoder_packet(encoder: u32, index: u32, dst: *mut moq_audio_packet) -> i32 {
 	ffi::enter(move || {
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		with(encoder, audio, |audio| packet(&audio.packets, index, dst))
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		with(encoder, audio, |audio| {
+			unsafe { dst.write(packet(&audio.packets, index)?) };
+			Ok(())
+		})
 	})
 }
 
@@ -430,7 +434,7 @@ pub extern "C" fn moq_video_encoder_bitrate(encoder: u32, bitrate: u64) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_video_encoder_receive(encoder: u32, dst: *mut moq_frame) -> i32 {
 	ffi::enter(move || {
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
+		let dst = unsafe { ffi::out_ptr(dst)? };
 		with(encoder, video, |video| {
 			let Some(ready) = video.encoder.receive()? else {
 				return Ok(0);
@@ -440,7 +444,7 @@ pub unsafe extern "C" fn moq_video_encoder_receive(encoder: u32, dst: *mut moq_f
 				timestamp: Box::new(ready.timestamp.into()),
 				keyframe: ready.keyframe,
 			});
-			*dst = packet.info();
+			unsafe { dst.write(packet.info()) };
 			Ok(1)
 		})
 	})

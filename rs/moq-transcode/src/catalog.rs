@@ -300,9 +300,12 @@ impl Decoders {
 /// Pick the rendition to transcode from: the best [ranked](Video::ranked) rendition local
 /// to the source broadcast that this host can decode, enabled ones first.
 ///
-/// [`Error::NoSource`] means wait for a later snapshot. Any other error means
+/// `None` means wait for a later snapshot. An error means
 /// nothing on offer can be decoded here, and is why the best one refused.
-pub(crate) async fn choose_source(video: &Video, decoders: &mut Decoders) -> Result<(String, VideoConfig), Error> {
+pub(crate) async fn choose_source(
+	video: &Video,
+	decoders: &mut Decoders,
+) -> Result<Option<(String, VideoConfig)>, Error> {
 	// A finished rendition has nothing left to read, so any live one comes first.
 	let mut video = video.clone();
 	video.retain_current();
@@ -313,12 +316,12 @@ pub(crate) async fn choose_source(video: &Video, decoders: &mut Decoders) -> Res
 	let mut refused = None;
 	for (name, config, codec) in candidates(&video) {
 		match decoders.probe(codec, config).await {
-			true if dimensions(config).is_some() => return Ok((name.clone(), config.clone())),
+			true if dimensions(config).is_some() => return Ok(Some((name.clone(), config.clone()))),
 			// A publisher can advertise its codec before it knows its picture: a capture
 			// whose camera hasn't been opened publishes a rendition with no dimensions,
 			// and the first keyframe fills them in. There is no ladder to derive from
 			// that yet, but it will be usable, so wait for it rather than refuse.
-			true => return Err(Error::NoSource),
+			true => return Ok(None),
 			false => {
 				refused.get_or_insert((name, config));
 			}
@@ -326,7 +329,7 @@ pub(crate) async fn choose_source(video: &Video, decoders: &mut Decoders) -> Res
 	}
 
 	let Some((name, config)) = refused else {
-		return Err(Error::NoSource);
+		return Ok(None);
 	};
 	match decoders.refusal(config).await {
 		Err(err) => {
@@ -335,8 +338,8 @@ pub(crate) async fn choose_source(video: &Video, decoders: &mut Decoders) -> Res
 		}
 		// The picture is known, so this is the source. A missing size still has
 		// to wait, but the codec is cached as decodable for the next snapshot.
-		Ok(()) if dimensions(config).is_some() => Ok((name.clone(), config.clone())),
-		Ok(()) => Err(Error::NoSource),
+		Ok(()) if dimensions(config).is_some() => Ok(Some((name.clone(), config.clone()))),
+		Ok(()) => Ok(None),
 	}
 }
 
@@ -362,7 +365,7 @@ pub(crate) async fn follow_source(
 	video: &Video,
 	current: &str,
 	decoders: &mut Decoders,
-) -> Result<(String, VideoConfig), Error> {
+) -> Result<Option<(String, VideoConfig)>, Error> {
 	let mut video = video.clone();
 	video.retain_current();
 	let mut kept = None;
@@ -374,7 +377,7 @@ pub(crate) async fn follow_source(
 		&& decoders.probe(codec, config).await
 	{
 		if config.enabled {
-			return Ok((current.to_string(), config.clone()));
+			return Ok(Some((current.to_string(), config.clone())));
 		}
 		kept = Some(config);
 	}
@@ -382,9 +385,9 @@ pub(crate) async fn follow_source(
 	// A disabled source gives way only to an enabled one. An enabled source is never
 	// swapped for a better one, even its own predecessor re-enabled, to avoid churning the ladder.
 	match (kept, choose_source(&video, decoders).await) {
-		(Some(config), Ok((_, chosen))) if !chosen.enabled => Ok((current.to_string(), config.clone())),
-		(Some(config), Err(_)) => Ok((current.to_string(), config.clone())),
-		(_, chosen) => chosen,
+		(_, Ok(Some((name, chosen)))) if chosen.enabled => Ok(Some((name, chosen))),
+		(Some(config), _) => Ok(Some((current.to_string(), config.clone()))),
+		(None, chosen) => chosen,
 	}
 }
 

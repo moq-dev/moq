@@ -8,19 +8,29 @@
 
 use std::ffi::c_void;
 
-use jni::sys::{self, JNI_VERSION_1_6, jint};
+use jni::sys::{self, JNI_ERR, JNI_VERSION_1_6, jint};
 use jni::{Env, JavaVM, jni_sig, jni_str};
 
 /// Called by the JVM on `System.loadLibrary("moq_ffi")`. The name is fixed by
 /// the JNI spec; rustc exempts `no_mangle` items from its snake_case lint.
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(vm: *mut sys::JavaVM, _reserved: *mut c_void) -> jint {
-	// SAFETY: per the JNI spec the JVM hands `JNI_OnLoad` a valid `JavaVM` pointer.
-	let vm = unsafe { JavaVM::from_raw(vm) };
-	if let Err(err) = init_platform_tls(&vm) {
-		tracing::warn!(%err, "could not auto-initialize the Android platform TLS verifier; using bundled roots");
+	if vm.is_null() {
+		return JNI_ERR;
 	}
-	JNI_VERSION_1_6
+	match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		// SAFETY: the null check above and JNI's loader contract provide a valid VM pointer.
+		let vm = unsafe { JavaVM::from_raw(vm) };
+		if let Err(err) = init_platform_tls(&vm) {
+			tracing::warn!(%err, "could not auto-initialize the Android platform TLS verifier; using bundled roots");
+		}
+	})) {
+		Ok(()) => JNI_VERSION_1_6,
+		Err(_) => {
+			tracing::error!("Android JNI initialization panicked");
+			JNI_ERR
+		}
+	}
 }
 
 /// Attach the loader thread and run the init. A Java exception thrown inside the

@@ -35,6 +35,7 @@
 //! higher-level crate we trust. The backend is `!Send` and a direct `Encoder` is
 //! thread-bound with it; a `Sink` builds, drives, and drops it on its own thread.
 
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
@@ -124,18 +125,22 @@ struct Sink {
 /// every path, an `open` that fails halfway included.
 struct Session {
 	raw: CFRetained<VTCompressionSession>,
-	sink: Box<Sink>,
+	/// Raw ownership is deliberate: VideoToolbox may call the callback while the
+	/// session is mutably borrowed by `complete_frames`, so a `Box<Sink>` would
+	/// create an invalid `noalias` promise for the callback's refcon.
+	sink: NonNull<UnsafeCell<Sink>>,
 }
 
 impl Session {
 	fn new(config: &Config, codec_type: CMVideoCodecType) -> Result<Self, Error> {
-		let mut sink = Box::new(Sink {
+		let sink = Box::into_raw(Box::new(UnsafeCell::new(Sink {
 			codec: config.codec,
 			timestamp: Timestamp::ZERO,
 			ready: VecDeque::new(),
 			error: None,
-		});
-		let refcon = (&mut *sink as *mut Sink).cast::<c_void>();
+		})));
+		let sink = unsafe { NonNull::new_unchecked(sink) };
+		let refcon = sink.as_ptr().cast::<c_void>();
 		let mut session_ptr: *mut VTCompressionSession = ptr::null_mut();
 		let status = unsafe {
 			VTCompressionSession::create(
@@ -154,8 +159,18 @@ impl Session {
 		let raw = NonNull::new(session_ptr)
 			.filter(|_| status == 0)
 			.map(|p| unsafe { CFRetained::from_raw(p) })
-			.ok_or_else(|| Error::codec(anyhow::anyhow!("VTCompressionSessionCreate failed: {status}")))?;
+			.ok_or_else(|| {
+				// No callback can run after creation failed, so release the refcon now.
+				unsafe { drop(Box::from_raw(sink.as_ptr())) };
+				Error::codec(anyhow::anyhow!("VTCompressionSessionCreate failed: {status}"))
+			})?;
 		Ok(Self { raw, sink })
+	}
+
+	/// Access the callback state through the `UnsafeCell`'s raw pointer. The
+	/// session API synchronizes callback completion before each caller resumes.
+	unsafe fn sink(&self) -> *mut Sink {
+		self.sink.as_ptr().cast::<Sink>()
 	}
 }
 
@@ -174,6 +189,7 @@ impl Drop for Session {
 		unsafe {
 			self.raw.complete_frames(kCMTimeInvalid);
 			self.raw.invalidate();
+			drop(Box::from_raw(self.sink.as_ptr()));
 		}
 	}
 }
@@ -352,11 +368,11 @@ impl VideoToolbox {
 	/// Encode one frame, or return `Ok(false)` when the system had invalidated
 	/// the session, leaving nothing encoded.
 	fn encode_once(&mut self, frame: &Frame, cut: bool) -> Result<bool, Error> {
-		self.session.sink.error = None;
+		unsafe { (&mut *self.session.sink()).error = None };
 		// `complete_frames` below forces this frame out before returning, so every
 		// access unit the callback sees until then came from it.
-		self.session.sink.timestamp = frame.timestamp;
-		let before = self.session.sink.ready.len();
+		unsafe { (&mut *self.session.sink()).timestamp = frame.timestamp };
+		let before = unsafe { (&*self.session.sink()).ready.len() };
 
 		// Zero-copy when the capture handed us a surface; otherwise upload I420.
 		let pixel_buffer = match &frame.surface {
@@ -406,13 +422,13 @@ impl VideoToolbox {
 			)));
 		}
 
-		if let Some(status) = self.session.sink.error.take() {
+		if let Some(status) = unsafe { (&mut *self.session.sink()).error.take() } {
 			return Err(Error::codec(anyhow::anyhow!(
 				"VideoToolbox encode callback failed: {status}"
 			)));
 		}
 		// A dropped frame comes back with no packet and no error.
-		self.keyframe_pending = cut && self.session.sink.ready.len() == before;
+		self.keyframe_pending = cut && unsafe { (&*self.session.sink()).ready.len() } == before;
 		Ok(true)
 	}
 }
@@ -433,7 +449,7 @@ impl Backend for VideoToolbox {
 	}
 
 	fn receive(&mut self) -> Result<Option<Encoded>, Error> {
-		Ok(self.session.sink.ready.pop_front())
+		Ok(unsafe { (&mut *self.session.sink()).ready.pop_front() })
 	}
 
 	fn flush(&mut self) -> Result<(), Error> {
@@ -569,7 +585,9 @@ unsafe extern "C-unwind" fn output_callback(
 	_flags: VTEncodeInfoFlags,
 	sample_buffer: *mut CMSampleBuffer,
 ) {
-	let sink = unsafe { &mut *(refcon as *mut Sink) };
+	// SAFETY: the session has synchronized this callback with the caller, and
+	// `Session` keeps the raw allocation alive until after invalidation.
+	let sink = unsafe { &mut *(*(refcon as *mut UnsafeCell<Sink>)).get() };
 	if status != 0 {
 		sink.error = Some(status);
 		return;

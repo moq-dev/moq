@@ -22,7 +22,7 @@ use objc2_core_video::{
 };
 use objc2_metal::{MTLPixelFormat, MTLTextureType};
 
-use super::import::{Imported, Layout};
+use super::import::{Imported, Layout, check_limit};
 use crate::color::Range;
 use crate::frame::apple::PixelBuffer;
 use crate::{Color, Error, Size};
@@ -150,6 +150,7 @@ impl Import {
 	/// Alias each plane of `buffer` as a texture.
 	pub fn import(&mut self, device: &wgpu::Device, buffer: &PixelBuffer) -> Result<Imported, Error> {
 		let size = Size::new(buffer.width(), buffer.height());
+		check_limit(device, size)?;
 		let format = CVPixelBufferGetPixelFormatType(&buffer.buffer);
 		let Some((layout, range)) = layout_of(format) else {
 			return Err(err(format!(

@@ -1060,8 +1060,11 @@ pub(crate) unsafe fn parse_subscription(
 	subscription: &moq_subscription,
 ) -> Result<(moq_net::track::Subscription, moq_mux::container::Delay), Error> {
 	let mut out = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
-	if !subscription.ranges.is_null() {
-		let ranges = unsafe { std::slice::from_raw_parts(subscription.ranges, subscription.ranges_len) };
+	if subscription.ranges.is_null() {
+		return Ok((out, subscription.delay.into()));
+	}
+	{
+		let ranges = unsafe { ffi::parse_slice(subscription.ranges, subscription.ranges_len)? };
 		let ranges = ranges
 			.iter()
 			.map(|range| {
@@ -1558,14 +1561,14 @@ static VERSION_NAMES: std::sync::LazyLock<Vec<String>> =
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_versions(dst: *mut moq_string, count: usize) -> i32 {
 	ffi::enter(move || {
-		if !dst.is_null() {
-			let dst = unsafe { std::slice::from_raw_parts_mut(dst, count) };
-			for (slot, name) in dst.iter_mut().zip(VERSION_NAMES.iter()) {
-				slot.data = name.as_ptr().cast::<c_char>();
-				slot.len = name.len();
+		let dst = unsafe { ffi::out_array(dst, count)? };
+		for (index, name) in VERSION_NAMES.iter().enumerate().take(count) {
+			unsafe {
+				dst.add(index).write(moq_string {
+					data: name.as_ptr().cast::<c_char>(),
+					len: name.len(),
+				});
 			}
-		} else if count != 0 {
-			return Err(Error::InvalidPointer);
 		}
 
 		Ok(VERSION_NAMES.len())
@@ -1994,9 +1997,9 @@ pub extern "C" fn moq_session_close(session: u32) -> i32 {
 pub unsafe extern "C" fn moq_session_stats(session: u32, dst: *mut moq_connection_stats) -> i32 {
 	ffi::enter(move || {
 		let session = ffi::parse_id(session)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
+		let dst = unsafe { ffi::out_ptr(dst)? };
 		let stats = State::lock().session.stats(session)?;
-		*dst = moq_connection_stats::from(&stats);
+		unsafe { dst.write(moq_connection_stats::from(&stats)) };
 		Ok(())
 	})
 }
@@ -2013,15 +2016,17 @@ pub unsafe extern "C" fn moq_session_stats(session: u32, dst: *mut moq_connectio
 pub unsafe extern "C" fn moq_session_snapshot(session: u32, dst: *mut moq_connection_snapshot) -> i32 {
 	ffi::enter(move || {
 		let session = ffi::parse_id(session)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
+		let dst = unsafe { ffi::out_ptr(dst)? };
 		let (stats, version) = State::lock().session.snapshot(session)?;
 		let name = version.as_str();
-		*dst = moq_connection_snapshot {
-			stats: moq_connection_stats::from(&stats),
-			version: moq_string {
-				data: name.as_ptr().cast::<c_char>(),
-				len: name.len(),
-			},
+		unsafe {
+			dst.write(moq_connection_snapshot {
+				stats: moq_connection_stats::from(&stats),
+				version: moq_string {
+					data: name.as_ptr().cast::<c_char>(),
+					len: name.len(),
+				},
+			})
 		};
 		Ok(())
 	})
@@ -2210,15 +2215,12 @@ pub unsafe extern "C" fn moq_server_addr(server: u32, dst: *mut moq_string) -> i
 pub unsafe extern "C" fn moq_server_fingerprints(server: u32, dst: *mut moq_string, count: usize) -> i32 {
 	ffi::enter(move || {
 		let server = ffi::parse_id(server)?;
-		let dst = if count == 0 {
-			&mut [][..]
-		} else {
-			if dst.is_null() {
-				return Err(Error::InvalidPointer);
-			}
-			unsafe { std::slice::from_raw_parts_mut(dst, count) }
-		};
-		State::lock().server.fingerprints(server, dst)
+		let dst = unsafe { ffi::out_array(dst, count)? };
+		let fingerprints = State::lock().server.fingerprints(server)?;
+		for (index, fingerprint) in fingerprints.iter().copied().enumerate().take(count) {
+			unsafe { dst.add(index).write(fingerprint) };
+		}
+		Ok(fingerprints.len())
 	})
 }
 
@@ -2381,11 +2383,13 @@ pub extern "C" fn moq_origin_create() -> i32 {
 /// `config` may be NULL for the default, or must point at a readable [moq_origin_config].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_origin_create_with(config: *const moq_origin_config) -> i32 {
-	let mut origin = moq_net::origin::Config::default();
-	if let Some(config) = unsafe { config.as_ref() } {
-		origin.proxy = config.proxy;
-	}
-	ffi::enter(move || State::lock().origin.create(origin))
+	ffi::enter(move || {
+		let mut origin = moq_net::origin::Config::default();
+		if let Some(config) = unsafe { config.as_ref() } {
+			origin.proxy = config.proxy;
+		}
+		State::lock().origin.create(origin)
+	})
 }
 
 /// Create a route at exactly `path` on an origin, owning a new broadcast to fill.
@@ -2809,8 +2813,10 @@ pub unsafe extern "C" fn moq_origin_announced(
 pub unsafe extern "C" fn moq_origin_announced_info(announced: u32, dst: *mut moq_announce_event) -> i32 {
 	ffi::enter(move || {
 		let announced = ffi::parse_id(announced)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().origin.announced_info(announced, dst)
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let info = State::lock().origin.announced_info(announced)?;
+		unsafe { dst.write(info) };
+		Ok(())
 	})
 }
 
@@ -3111,8 +3117,8 @@ pub extern "C" fn moq_publish_close(broadcast: u32) -> i32 {
 pub unsafe extern "C" fn moq_publish_catalog_now(broadcast: u32, dst: *mut moq_timestamp) -> i32 {
 	ffi::enter(move || {
 		let broadcast = ffi::parse_id(broadcast)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		*dst = State::lock().publish.catalog_now(broadcast)?.into();
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		unsafe { dst.write(State::lock().publish.catalog_now(broadcast)?.into()) };
 		Ok(())
 	})
 }
@@ -3366,8 +3372,8 @@ pub extern "C" fn moq_publish_demand_cancel(watcher: u32) -> i32 {
 pub unsafe extern "C" fn moq_publish_demand_wanted(watcher: u32, wanted: *mut bool) -> i32 {
 	ffi::enter(move || {
 		let watcher = ffi::parse_id(watcher)?;
-		let wanted = unsafe { wanted.as_mut() }.ok_or(Error::InvalidPointer)?;
-		*wanted = State::lock().publish.demand_wanted(watcher)?;
+		let wanted = unsafe { ffi::out_ptr(wanted)? };
+		unsafe { wanted.write(State::lock().publish.demand_wanted(watcher)?) };
 		Ok(())
 	})
 }
@@ -3920,13 +3926,15 @@ pub unsafe extern "C" fn moq_publish_track_largest(
 ) -> i32 {
 	ffi::enter(move || {
 		let track = ffi::parse_id(track)?;
-		let group = unsafe { group.as_mut() }.ok_or(Error::InvalidPointer)?;
-		let frame = unsafe { frame.as_mut() }.ok_or(Error::InvalidPointer)?;
-		let present = unsafe { present.as_mut() }.ok_or(Error::InvalidPointer)?;
+		let group = unsafe { ffi::out_ptr(group)? };
+		let frame = unsafe { ffi::out_ptr(frame)? };
+		let present = unsafe { ffi::out_ptr(present)? };
 		let largest = State::lock().publish.track_largest(track)?;
-		*group = largest.map_or(0, |largest| largest.group);
-		*frame = largest.map_or(0, |largest| largest.frame);
-		*present = largest.is_some();
+		unsafe {
+			group.write(largest.map_or(0, |largest| largest.group));
+			frame.write(largest.map_or(0, |largest| largest.frame));
+			present.write(largest.is_some());
+		}
 		Ok(())
 	})
 }
@@ -4872,8 +4880,10 @@ pub unsafe extern "C" fn moq_consume_video_enabled(catalog: u32, index: u32, dst
 pub unsafe extern "C" fn moq_consume_video_properties(catalog: u32, dst: *mut moq_video_properties) -> i32 {
 	ffi::enter(move || {
 		let catalog = ffi::parse_id(catalog)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().consume.video_properties(catalog, dst)
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let properties = State::lock().consume.video_properties(catalog)?;
+		unsafe { dst.write(properties) };
+		Ok(())
 	})
 }
 
@@ -4893,8 +4903,10 @@ pub unsafe extern "C" fn moq_consume_audio_config(catalog: u32, index: u32, dst:
 	ffi::enter(move || {
 		let catalog = ffi::parse_id(catalog)?;
 		let index = index as usize;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().consume.audio_config(catalog, index, dst)
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().consume.audio_config(catalog, index)?;
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 
@@ -5571,8 +5583,10 @@ pub unsafe extern "C" fn moq_consume_json_window(
 pub unsafe extern "C" fn moq_consume_json_window_event(event: u32, dst: *mut moq_json_window_event) -> i32 {
 	ffi::enter(move || {
 		let event = ffi::parse_id(event)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().consume.json_window_event(event, dst)
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().consume.json_window_event(event)?;
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 

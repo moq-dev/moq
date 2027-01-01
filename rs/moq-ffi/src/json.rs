@@ -325,8 +325,9 @@ impl MoqJsonSnapshotProducer {
 		let _guard = crate::ffi::enter();
 		let producer = self.inner.lock().checked()?.take().ok_or(MoqError::Closed)?;
 		let _ = self.alive.close();
-		producer.finish(None)?;
-		Ok(())
+		let result = producer.finish(None);
+		self.hold.release();
+		result.map_err(Into::into)
 	}
 }
 
@@ -514,8 +515,9 @@ impl MoqJsonStreamProducer {
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let producer = self.inner.lock().checked()?.take().ok_or(MoqError::Closed)?;
-		producer.finish(None)?;
-		Ok(())
+		let result = producer.finish(None);
+		self.hold.release();
+		result.map_err(Into::into)
 	}
 }
 
@@ -739,8 +741,16 @@ impl MoqJsonWindowProducer {
 		let owner = self.hold.owner()?;
 		let producer = self.inner.lock().checked()?.take().ok_or(MoqError::Closed)?;
 		let _ = self.alive.close();
-		owner.keep(producer.finish()?);
-		Ok(())
+		let finished = producer.finish();
+		let finished = match finished {
+			Ok(hold) => {
+				owner.keep(hold);
+				Ok(())
+			}
+			Err(err) => Err(err),
+		};
+		self.hold.release();
+		finished.map_err(Into::into)
 	}
 }
 

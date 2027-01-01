@@ -50,7 +50,7 @@ impl Importer {
 
 	pub(crate) fn import(&self, frame: &vulkan::Frame) -> Result<Frame, Error> {
 		let imported = frame.import(
-			|_| true,
+			|imported: &Imported| imported.backend.ctx.ordinal() == self.backend.ctx.ordinal(),
 			|| Imported::new(self.backend.clone(), frame.handles()?, frame.image().clone()),
 		)?;
 		frame.read(imported.clone())?;

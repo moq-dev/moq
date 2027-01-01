@@ -1160,7 +1160,7 @@ pub extern "C" fn moq_decode_video_cancel(consumer: u32) -> i32 {
 pub unsafe extern "C" fn moq_decode_video_read(id: u32, dst: *mut moq_video_read) -> i32 {
 	ffi::enter(move || {
 		let id = ffi::parse_id(id)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
+		let dst = unsafe { ffi::out_ptr(dst)? };
 		let read = State::lock().video.read(id)?;
 		let (kind, gap, end) = read.info();
 		let frame = match &read {
@@ -1198,7 +1198,7 @@ pub unsafe extern "C" fn moq_decode_video_read(id: u32, dst: *mut moq_video_read
 				surface: std::ptr::null(),
 			},
 		};
-		*dst = moq_video_read { kind, frame, gap, end };
+		unsafe { dst.write(moq_video_read { kind, frame, gap, end }) };
 		Ok(())
 	})
 }

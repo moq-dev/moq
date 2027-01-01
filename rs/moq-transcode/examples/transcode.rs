@@ -88,7 +88,10 @@ async fn main() -> anyhow::Result<()> {
 	tracing::info!(source = %source_path, output = %output_path, "transcoding");
 
 	tokio::select! {
-		res = moq_transcode::run(source, output.broadcast().clone(), config) => Ok(res?),
+		res = moq_transcode::run(source, output.broadcast().clone(), config) => match res? {
+			moq_transcode::RunOutcome::NoSource => anyhow::bail!("the source ended before offering usable media"),
+			_ => Ok(()),
+		},
 		res = session.closed() => Ok(res?),
 	}
 }

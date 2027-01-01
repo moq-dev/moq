@@ -71,6 +71,20 @@ pub use moq_video::Deinterlace;
 
 pub use error::Error;
 
+/// How [`run`] or [`Transcoder::run`] stopped without an error.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunOutcome {
+	/// Serving stopped after usable media appeared.
+	///
+	/// The derivative is finalized only when the source catalog ended cleanly. An
+	/// aborted source or an expired closing grace period leaves the derivative
+	/// unfinished even though serving has stopped.
+	Finished,
+	/// The source ended before it advertised usable media.
+	NoSource,
+}
+
 /// Transcode `source` into `output` as described by [`Transcoder::run`].
 ///
 /// A shorthand for [`Transcoder::new`] followed by [`Transcoder::run`], for a
@@ -79,7 +93,7 @@ pub async fn run(
 	source: moq_net::broadcast::Consumer,
 	output: moq_net::broadcast::Producer,
 	config: Config,
-) -> Result<(), Error> {
+) -> Result<RunOutcome, Error> {
 	Transcoder::new(source, output, config)?.run().await
 }
 
@@ -184,8 +198,10 @@ impl Transcoder {
 	/// After broadcast closure, allow three seconds for an in-flight catalog FIN.
 	/// Only FIN finishes the derivative catalog and drains active media tracks,
 	/// which the publisher must finish or drop. An abort or expired grace period
-	/// also returns `Ok(())` once serving, leaving the derivative unfinished.
-	pub async fn run(mut self) -> Result<(), Error> {
+	/// also returns [`RunOutcome::Finished`] once serving, leaving the derivative
+	/// unfinished. A catalog that ends before advertising usable media returns
+	/// [`RunOutcome::NoSource`].
+	pub async fn run(mut self) -> Result<RunOutcome, Error> {
 		let Self {
 			source,
 			output,
@@ -298,7 +314,10 @@ impl Transcoder {
 					}
 					// The source is ending: so does the derivative catalog, but a rung mid-group
 					// still finishes it, and a rung finishes its track once its source track does.
-					Ok(None) if state == State::Waiting => return Err(Error::NoSource),
+					Ok(None) if state == State::Waiting => {
+						output.close();
+						return Ok(RunOutcome::NoSource);
+					}
 					Ok(None) => {
 						moving = None;
 						video.end();
@@ -356,7 +375,7 @@ impl Transcoder {
 		tasks.shutdown().await;
 		output.close();
 		drop(finished_thumbnail);
-		Ok(())
+		Ok(RunOutcome::Finished)
 	}
 }
 
