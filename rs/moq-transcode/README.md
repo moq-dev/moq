@@ -66,8 +66,14 @@ Rung sizes measure the coded frame's short side: a 1080x1920 source produces
 720x1280 and 360x640 rungs, while catalog rotation is preserved. Rungs never
 upscale. A same-size rung must undercut a known source bitrate or convert
 interlaced video to progressive video, unless it is a codec fallback (below).
-An unknown source bitrate drops no rung below the source picture, and a source
-catalog that declares no frame rate encodes its uncapped rungs at 30 fps.
+A source catalog that declares no frame rate encodes its uncapped rungs at 30 fps.
+
+Smaller rungs always cost less than the source. When one is configured at or above a
+known source bitrate, all of them are scaled down by one factor: a 720p camera at
+220 kb/s gets the default 480p, 360p and 240p rungs at 196, 123 and 59 kb/s. The
+factor moves in coarse steps and holds the one in use while it fits, so a source
+drifting by a few percent keeps its rungs and their names.
+A rung left under 32 kb/s is dropped.
 
 `Config::deinterlace` defaults to `Deinterlace::Auto` (`moq transcode --deinterlace auto`).
 It uses the catalog, H.264 sequence headers and decoder flags to detect fields,
@@ -109,7 +115,7 @@ It ranks them by bitrate, lowest first, so every rung above the lowest has a nex
 rendition in its codec. A ladder with no such ranking is an error rather than a guess: two
 rungs in one codec sharing a bitrate have no lower one, and a rung that costs more without
 having a larger short side means bitrate and resolution disagree about which rendition is
-below which. Filtering against the source drops rungs but never reorders them.
+below which. Filtering and scaling against the source keep that order within a codec.
 
 A rung can set `codec` (H.264 by default, H.265, or AV1) and `max_framerate`:
 

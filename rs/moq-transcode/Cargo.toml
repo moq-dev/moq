@@ -63,6 +63,7 @@ moq-tokio = { path = "../moq-tokio" }
 # The tests encode with OpenH264, the one encoder a GPU-less host has, so they
 # turn it on without making it a default of the library.
 moq-video = { path = "../moq-video", features = ["openh264"] }
+proptest = { workspace = true }
 # The video-quality example's reports.
 serde = { workspace = true }
 serde_json = { workspace = true }

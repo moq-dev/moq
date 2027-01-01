@@ -352,6 +352,34 @@ mod tests {
 		assert_eq!(arranged(Some(0)), ["360p", "720p", "1080p", "unknown"]);
 	}
 
+	/// The rungs `moq-transcode` derives from a 720p camera at 220 kb/s, all cheaper than it: the
+	/// camera plays wherever it is funded, and a smaller picture only below that. Rungs costing more
+	/// than the camera, as configured, would play instead of it.
+	#[test]
+	fn a_cheap_source_outranks_its_capped_rungs() {
+		let first = |rungs: [u64; 3], rate| {
+			let mut video = ladder();
+			video.renditions.clear();
+			for (height, bitrate) in [(720, 220_000), (480, rungs[2]), (360, rungs[1]), (240, rungs[0])] {
+				let mut config = VideoConfig::new(hang::catalog::VideoCodec::VP8);
+				config.coded_width = Some(height * 16 / 9);
+				config.coded_height = Some(height);
+				config.bitrate = Some(bitrate);
+				video.insert(&format!("{height}p"), config).unwrap();
+			}
+			let budget = Some(Budget { rate });
+			names(arrange(&video, ranked(&video), None, false, budget, None)).remove(0)
+		};
+		let capped = [59_323, 123_046, 196_608];
+		assert_eq!(first(capped, 10_000_000), "720p");
+		assert_eq!(first(capped, 1_000_000), "720p");
+		assert_eq!(first(capped, 275_000), "720p");
+		assert_eq!(first(capped, 274_000), "480p");
+		assert_eq!(first(capped, 100_000), "240p");
+		let configured = [684_000, 1_400_000, 2_200_000];
+		assert_eq!(first(configured, 1_000_000), "240p");
+	}
+
 	/// The rendition playing keeps playing until the rate falls below it, so a grant dipping
 	/// under the margin does not switch it down and straight back up.
 	#[test]

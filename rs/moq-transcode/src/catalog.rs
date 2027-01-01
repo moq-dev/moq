@@ -21,7 +21,10 @@ pub(crate) struct Resolved {
 	pub short_side: u32,
 	/// The output resolution, derived from the source aspect ratio.
 	pub size: moq_video::Size,
+	/// The bitrate it encodes at: the configured one, or less under a [`Cap`].
 	pub bitrate: moq_net::bandwidth::Rate,
+	/// The ceiling that [`Cap`] held the rung under, which the next resolve keeps while it fits.
+	pub ceiling: Option<moq_net::bandwidth::Rate>,
 	/// The codec the rung encodes.
 	pub codec: moq_video::encode::Codec,
 	/// The output frame rate: the source's, divided by the [`cadence`](Self::cadence).
@@ -58,6 +61,7 @@ impl Resolved {
 		self.short_side == other.short_side
 			&& self.size == other.size
 			&& self.bitrate == other.bitrate
+			&& self.ceiling == other.ceiling
 			&& self.codec == other.codec
 			&& self.framerate == other.framerate
 			&& self.cadence == other.cadence
@@ -147,13 +151,15 @@ pub(crate) fn paces(rung: &Resolved, interval: Option<std::time::Duration>) -> b
 
 /// Whether a serving `rung` still encodes what it advertises from `source`, the rendition it
 /// decodes, under `context`: it is no larger than the source's known size, so it never upscales,
-/// the source's groups still span a capped rung's divisor, and its cadence is still the one the
-/// source's current rate gives. Checked on every snapshot before any resolve, which a failed probe
+/// a smaller one still undercuts the source's known bitrate, the source's groups still span a
+/// capped rung's divisor, and its cadence is still the one the source's current rate gives. Checked on every snapshot before any resolve, which a failed probe
 /// can abandon, so a rung never outlives the snapshot that broke it.
 pub(crate) fn holds(ladder: &Ladder, rung: &Resolved, source: &VideoConfig, context: &Context) -> bool {
 	let upscales = dimensions(source)
 		.is_some_and(|(width, height)| u64::from(rung.size.width) > width || u64::from(rung.size.height) > height);
-	if upscales || !paces(rung, context.interval) {
+	let smaller = dimensions(source).is_some_and(|(width, height)| u64::from(rung.short_side) < width.min(height));
+	let costlier = smaller && !rung.fallback && source.bitrate.is_some_and(|rate| rung.bitrate.as_bps() >= rate);
+	if upscales || costlier || !paces(rung, context.interval) {
 		return false;
 	}
 	let cap = ladder
@@ -436,11 +442,11 @@ fn is_supported_av1(av1: &AV1) -> bool {
 	av1.bit_depth == 8 && !av1.mono_chrome && av1.chroma_subsampling_x && av1.chroma_subsampling_y
 }
 
-/// Resolve the configured rungs against the source: derive geometry from the
-/// source aspect ratio and drop any rung larger than the source. A rung is also
-/// dropped at or above the source's known bitrate, or at its resolution with its
-/// bitrate unknown, unless it is a progressive replacement at source resolution
-/// or a [`fallback`], which serves players that can't decode the source at all.
+/// Resolve the configured rungs against the source: derive geometry from the source aspect ratio,
+/// drop any rung larger than the source, and [cap](Cap) the smaller ones below its known bitrate.
+/// A rung at source resolution must undercut a known source bitrate as configured, unless it is a
+/// progressive replacement. A [`fallback`] skips the bitrate rules, since it serves players that
+/// can't decode the source at all.
 /// A rung with a frame rate cap is dropped while the source's rate is unknown.
 ///
 /// The names are placeholders: [`Names`] decides whether a rung keeps the name
@@ -464,7 +470,7 @@ pub(crate) fn resolve_rungs_with_fallback(
 	source_name: &str,
 	source: &VideoConfig,
 ) -> Result<Vec<Resolved>, Error> {
-	let resolved = resolve_configured(ladder, deinterlace, codec_fallback, source_name, source)?;
+	let resolved = resolve_configured(ladder, deinterlace, codec_fallback, source_name, source, None)?;
 	Ok(resolved.into_iter().filter_map(|(_, rung)| rung.ok()).collect())
 }
 
@@ -488,18 +494,78 @@ pub(crate) enum Withheld {
 	ShortGroups,
 }
 
+/// The least a [capped](Cap) rung encodes at, in bits per second.
+///
+/// Measured over a box moving across a still 30 fps picture, OpenH264 holds a 240p rung to 32 kb/s
+/// at 19 frames a second. At 16 kb/s it keeps 7 and spends 17.5 kb/s, and below that it never gets
+/// under 14 kb/s, so the rung would cost more than it advertises.
+const MIN_CAPPED: u64 = 32_000;
+
+/// What holds the smaller rungs below a source cheaper than they are configured.
+///
+/// A player takes the best rendition its bandwidth funds, so a smaller picture costing as much as
+/// the source is picked over it, and an HLS ladder runs backwards. Every smaller rung is scaled by
+/// one factor instead, which keeps their order and relative spacing, and puts the costliest at the
+/// `ceiling`.
+#[derive(Clone, Copy, Debug)]
+struct Cap {
+	/// What the costliest smaller rung encodes at, below the source's bitrate.
+	ceiling: u64,
+	/// What it is configured at.
+	top: u64,
+}
+
+impl Cap {
+	/// The cap under a `source` bitrate for rungs configured up to `top`, or `None` when they all
+	/// undercut it as configured.
+	///
+	/// A new bitrate is a new rung under a new name, so the ceiling moves in steps rather than with
+	/// the source. The one `held` stays until the source falls to it or passes twice it, past
+	/// the next step, so a source drifting across a step renames the rungs at most once.
+	fn new(source: u64, top: u64, held: Option<u64>) -> Option<Self> {
+		let held = held.filter(|held| *held < source && source <= held.saturating_mul(2));
+		let ceiling = match held {
+			Some(held) => held,
+			None if top < source => return None,
+			None => step(source),
+		};
+		(ceiling < top).then_some(Self { ceiling, top })
+	}
+
+	fn apply(self, bitrate: u64) -> u64 {
+		// At most `bitrate`, since the ceiling is below the top.
+		(u128::from(bitrate) * u128::from(self.ceiling) / u128::from(self.top)) as u64
+	}
+}
+
+/// The highest of 2^n and 1.5 x 2^n below `bitrate`, so at least two thirds of it less one, or
+/// zero when nothing is below.
+fn step(bitrate: u64) -> u64 {
+	let below = bitrate.saturating_sub(1);
+	let Some(power) = below.checked_ilog2().map(|log| 1u64 << log) else {
+		return 0;
+	};
+	match power + power / 2 {
+		half if half <= below => half,
+		_ => power,
+	}
+}
+
 /// A configured rung beside what it resolves to.
 pub(crate) type Configured<'a> = (&'a Rung, Result<Resolved, Withheld>);
 
 /// Each configured rung that fits the source, resolved, or why its frame rate cap withholds it.
 /// Rungs the source has no room for are absent. [`Withheld::ShortGroups`] is left to the caller,
 /// which knows the source's groups.
+///
+/// `held` is the [ceiling](Resolved::ceiling) the ladder is published under, if any.
 pub(crate) fn resolve_configured<'a>(
 	ladder: &'a Ladder,
 	deinterlace: Deinterlace,
 	codec_fallback: bool,
 	source_name: &str,
 	source: &VideoConfig,
+	held: Option<moq_net::bandwidth::Rate>,
 ) -> Result<Vec<Configured<'a>>, Error> {
 	let Some((source_width, source_height)) = dimensions(source) else {
 		return Err(Error::SourceDimensions(source_name.to_string()));
@@ -513,53 +579,91 @@ pub(crate) fn resolve_configured<'a>(
 	let source_codec = encoded_as(source);
 	let color = moq_video::Color::from_catalog(source);
 
-	let mut resolved = Vec::new();
+	let source_side = source_width.min(source_height);
+	let progressive = deinterlace == Deinterlace::Always || (source.interlaced && deinterlace == Deinterlace::Auto);
+
+	let mut fits = Vec::new();
 	for rung in ladder.rungs() {
 		let side = u64::from(rung.short_side);
-		let source_side = source_width.min(source_height);
 		if side > source_side {
 			continue;
 		}
-		let codec = rung.output_codec();
-		let fallback = fallback(codec_fallback, source_codec, codec);
-		let progressive = side == source_side
-			&& (deinterlace == Deinterlace::Always || (source.interlaced && deinterlace == Deinterlace::Auto));
-		if !fallback
+		let fallback = fallback(codec_fallback, source_codec, rung.output_codec());
+		if side == source_side
+			&& !fallback
 			&& !progressive
-			&& source
-				.bitrate
-				.map_or(side == source_side, |rate| rung.bitrate.as_bps() >= rate)
+			&& source.bitrate.is_none_or(|rate| rung.bitrate.as_bps() >= rate)
 		{
 			continue;
 		}
 		let scale = |dimension| ((dimension * side + source_side / 2) / source_side) & !1;
-		let width = scale(source_width);
-		let height = scale(source_height);
+		let (width, height) = (scale(source_width), scale(source_height));
 		if width < 2 || height < 2 {
 			continue;
 		}
+		let size = moq_video::Size::new(width as u32, height as u32);
+		fits.push((rung, size, fallback, side < source_side && !fallback));
+	}
+
+	let top = fits
+		.iter()
+		.filter(|(.., capped)| *capped)
+		.map(|(rung, ..)| rung.bitrate.as_bps())
+		.max();
+	let cap = source
+		.bitrate
+		.zip(top)
+		.and_then(|(source, top)| Cap::new(source, top, held.map(|held| held.as_bps())));
+
+	let mut resolved: Vec<(u64, Configured<'a>)> = Vec::new();
+	// The cheapest bitrate the next rung may take, per codec.
+	let mut floors = std::collections::HashMap::new();
+	for (rung, size, fallback, capped) in fits {
+		let codec = rung.output_codec();
+		let cap = cap.filter(|_| capped);
+		let bitrate = cap.map_or(rung.bitrate.as_bps(), |cap| cap.apply(rung.bitrate.as_bps()));
+		if let Some(cap) = cap {
+			// Too little to encode, or rounded onto the rung below.
+			let floor = floors.entry(codec).or_insert(MIN_CAPPED);
+			if bitrate < *floor {
+				tracing::debug!(
+					short_side = rung.short_side,
+					bitrate,
+					ceiling = cap.ceiling,
+					"the source leaves a rung too little bitrate"
+				);
+				continue;
+			}
+			*floor = bitrate + 1;
+		}
 		let Some((framerate, cadence)) = decimate(framerate, rung.max_framerate) else {
 			if framerate.is_none() {
-				resolved.push((rung, Err(Withheld::UnknownRate)));
+				resolved.push((bitrate, (rung, Err(Withheld::UnknownRate))));
 			}
 			continue;
 		};
 		resolved.push((
-			rung,
-			Ok(Resolved {
-				name: name(codec, rung.short_side, 1),
-				short_side: rung.short_side,
-				size: moq_video::Size::new(width as u32, height as u32),
-				bitrate: rung.bitrate,
-				codec,
-				framerate,
-				cadence,
-				fallback,
-				color,
-			}),
+			bitrate,
+			(
+				rung,
+				Ok(Resolved {
+					name: name(codec, rung.short_side, 1),
+					short_side: rung.short_side,
+					size,
+					bitrate: moq_net::bandwidth::Rate::from_bps(bitrate),
+					ceiling: cap.map(|cap| moq_net::bandwidth::Rate::from_bps(cap.ceiling)),
+					codec,
+					framerate,
+					cadence,
+					fallback,
+					color,
+				}),
+			),
 		));
 	}
-	Ok(resolved)
+	// A cap can put a rung below an uncapped one in another codec. Stable, so ties keep ladder order.
+	resolved.sort_by_key(|(bitrate, _)| *bitrate);
+	Ok(resolved.into_iter().map(|(_, rung)| rung).collect())
 }
 
 /// The frame rate a rung capped at `max` encodes a `source` rate at, and the cadence that

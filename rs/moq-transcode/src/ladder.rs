@@ -87,7 +87,7 @@ pub struct ResolvedRung {
 	/// pixels below them, at a size its GPU codes; the catalog carries what it coded.
 	pub size: moq_video::Size,
 
-	/// The configured maximum bitrate.
+	/// The maximum bitrate: the configured one, or less to stay below the source's.
 	pub bitrate: moq_net::bandwidth::Rate,
 
 	/// The codec it encodes.
@@ -228,9 +228,11 @@ impl Ladder {
 	/// `video`, so a capped rung that a transcode leaves out for groups too short to meet its
 	/// cap still appears here.
 	///
-	/// Except for [codec fallbacks](ResolveOptions::codec_fallback), smaller rungs must
-	/// undercut any advertised source bitrate. At equal resolution a rung must undercut
-	/// a known bitrate or convert interlaced video to progressive.
+	/// When a smaller rung is configured at or above a known source bitrate, all of them are
+	/// scaled down by one factor to stay below it, in order, and those left under 32 kb/s are
+	/// dropped. At equal resolution a rung must undercut a known source bitrate or convert
+	/// interlaced video to progressive. Neither rule applies to a
+	/// [codec fallback](ResolveOptions::codec_fallback).
 	pub fn resolve<'a>(&self, video: &'a hang::catalog::Video, options: &ResolveOptions) -> Option<Plan<'a>> {
 		let (name, rungs) = self.plan(video, options)?;
 		Some(Plan {
@@ -250,6 +252,8 @@ impl Ladder {
 
 	/// The configured rungs in [the default plan](Self::resolve), lowest first, without codec fallback.
 	///
+	/// Each carries its configured bitrate, which the plan lowers under a cheaper source.
+	///
 	/// Empty when no source is usable or no rung fits.
 	pub fn yields(&self, video: &hang::catalog::Video) -> Vec<Rung> {
 		let Some((_, rungs)) = self.plan(video, &ResolveOptions::default()) else {
@@ -266,12 +270,18 @@ impl Ladder {
 		options: &ResolveOptions,
 	) -> Option<(&'a str, Vec<(&Rung, crate::catalog::Resolved)>)> {
 		let (name, source, _) = crate::catalog::candidates(video).next()?;
-		let rungs =
-			crate::catalog::resolve_configured(self, crate::Deinterlace::Auto, options.codec_fallback, name, source)
-				.ok()?
-				.into_iter()
-				.filter_map(|(configured, rung)| Some((configured, rung.ok()?)))
-				.collect();
+		let rungs = crate::catalog::resolve_configured(
+			self,
+			crate::Deinterlace::Auto,
+			options.codec_fallback,
+			name,
+			source,
+			None,
+		)
+		.ok()?
+		.into_iter()
+		.filter_map(|(configured, rung)| Some((configured, rung.ok()?)))
+		.collect();
 		Some((name, rungs))
 	}
 }

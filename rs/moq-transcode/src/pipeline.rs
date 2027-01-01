@@ -326,12 +326,14 @@ impl Pipeline {
 		let refusable = self.rungs.is_empty() && self.decoded.as_ref().is_some_and(decoded::Producer::wanted);
 		let mut resolved = Vec::new();
 		let mut withheld = BTreeMap::new();
+		let held = carry.iter().find_map(|published| published.rung.ceiling);
 		for (configured, rung) in catalog::resolve_configured(
 			&self.config.ladder,
 			self.config.deinterlace,
 			self.config.codec_fallback,
 			source_name,
 			source,
+			held,
 		)? {
 			let reason = match rung {
 				Ok(rung) if catalog::paces(&rung, self.context.interval) => {
@@ -909,6 +911,51 @@ mod tests {
 			let update = cursor.try_next().unwrap();
 			assert_eq!(update.rendition.name(), handle.name());
 			assert!(!update.published);
+		}
+	}
+
+	/// A source drifting across a bitrate step keeps its rungs under the names they serve, and one
+	/// falling under them replaces them with cheaper ones under fresh names.
+	#[tokio::test]
+	async fn a_drifting_source_keeps_its_capped_rungs() {
+		let source = moq_net::broadcast::Info::default().produce();
+		let config = crate::testing::software(&[120, 180]);
+		let decoders = catalog::Decoders::new(config.decoder());
+		let at = |bitrate| {
+			let mut video = video(640, 360);
+			video.bitrate = Some(bitrate);
+			video
+		};
+		let mut pipeline = Pipeline::new(
+			source.consume(),
+			config,
+			Outputs::default(),
+			decoders,
+			"video".into(),
+			at(132_000),
+			hang::container::TIMESCALE,
+			Default::default(),
+		)
+		.await
+		.unwrap();
+		for (bitrate, expected) in [
+			(132_000, [("video/120p", 65_536), ("video/180p", 131_072)]),
+			(135_000, [("video/120p", 65_536), ("video/180p", 131_072)]),
+			// Under the step, which the rungs must stay below.
+			(130_000, [("video/120p.2", 49_152), ("video/180p.2", 98_304)]),
+			// Back over it, and the cheaper rungs hold.
+			(132_000, [("video/120p.2", 49_152), ("video/180p.2", 98_304)]),
+			(130_000, [("video/120p.2", 49_152), ("video/180p.2", 98_304)]),
+		] {
+			let mut snapshot = Video::default();
+			snapshot.insert("video", at(bitrate)).unwrap();
+			assert!(pipeline.follow(&snapshot).await.is_none());
+			let rungs: Vec<_> = pipeline
+				.rungs()
+				.iter()
+				.map(|published| (published.rung.name.as_str(), published.entry.bitrate.unwrap()))
+				.collect();
+			assert_eq!(rungs, expected, "{bitrate}");
 		}
 	}
 

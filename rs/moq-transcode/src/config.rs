@@ -42,14 +42,14 @@ pub struct Config {
 	/// Offer JPEG previews from the shared video decode on demand. Off by default.
 	pub thumbnail: bool,
 
-	/// Candidate output renditions, lowest first. Never upscale. Rungs must
-	/// undercut the known source bitrate, and at equal size need a known bitrate
-	/// to undercut, except when converting fields to progressive video. A codec
-	/// fallback (see [`Self::codec_fallback`]) is kept at the source's
-	/// size and any bitrate.
+	/// Candidate output renditions, lowest first. Never upscale. A source cheaper than a
+	/// smaller rung scales every smaller rung's bitrate down by one factor, so each stays below
+	/// the source's and above the next smaller one's, and drops those left under 32 kb/s. The
+	/// scale follows the source in coarse steps, so a small change in its bitrate renames no
+	/// rung. At equal size a rung must undercut a known source bitrate or convert fields to
+	/// progressive video. A [codec fallback](Self::codec_fallback) skips both rules.
 	///
-	/// Filtering drops rungs but never reorders them, so the surviving ladder is
-	/// still ascending. Build it with [`Ladder::new`](crate::Ladder::new), which
+	/// The surviving ladder is still ascending. Build it with [`Ladder::new`](crate::Ladder::new), which
 	/// takes the rungs in any order and refuses an ambiguous ladder.
 	pub ladder: Ladder,
 
@@ -185,9 +185,10 @@ pub struct Encoder {
 	/// [`encode::Config::qp`](moq_video::encode::Config::qp). The default keeps each backend's
 	/// own floor and no ceiling.
 	///
-	/// A ceiling lets a rung spend past its ladder bitrate, which the catalog still advertises:
-	/// a player choosing a rendition, and the ladder leaving out a rung not below the source's
-	/// bitrate, compare only that advertised number.
+	/// A ceiling lets a rung spend past the bitrate the catalog advertises for it, which is its
+	/// ladder bitrate or [less under a cheaper source](Config::ladder). A player choosing a
+	/// rendition, and the ladder keeping smaller rungs below the source, compare only that
+	/// advertised number, so a rung with a ceiling can still cost more than its source.
 	///
 	/// [`Transcoder::new`](crate::Transcoder::new) refuses bounds no encoder opens with.
 	pub qp: moq_video::encode::Qp,
