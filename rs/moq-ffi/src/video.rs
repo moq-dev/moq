@@ -1120,6 +1120,8 @@ impl MoqVideoProducer {
 	///
 	/// With a known end the catalog serves the track until history eviction (max age or 64 tracks).
 	/// Otherwise the broadcast keeps it until close.
+	/// Finishing also lets go of the broadcast, which goes offline unless another handle, such as
+	/// its `MoqRoute`, keeps it live.
 	///
 	/// `end` is where the video stops, exclusive: later than the timestamp of every frame written,
 	/// or the finish fails with `Invalid` and drops the track unfinished. An encoder states no

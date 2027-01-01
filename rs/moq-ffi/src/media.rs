@@ -1151,7 +1151,7 @@ impl MoqMediaCatalogProducer {
 	/// Finish the catalog, which ends the broadcast's content.
 	///
 	/// Finish every track first. The broadcast stays announced and serves the tracks still in
-	/// its final catalog until the broadcast closes.
+	/// its final catalog until the broadcast closes. This handle still keeps it live.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.owner.with_state(|state| {
@@ -1519,6 +1519,8 @@ impl MoqMediaTrackProducer {
 	///
 	/// With a known end the catalog serves the track until history eviction (max age or 64 tracks).
 	/// Otherwise the broadcast keeps it until close. A failed finish drops the track unfinished.
+	/// Finishing also lets go of the broadcast, which goes offline unless another handle, such as
+	/// its `MoqRoute`, keeps it live.
 	///
 	/// `end` is where the media stops, exclusive. Without it the end is known only from the last
 	/// frame's duration, as with Opus, or a last [`cut`](Self::cut) with an end past that frame;
@@ -1599,6 +1601,8 @@ impl MoqMediaContainerProducer {
 	/// The broadcast keeps the others until close. A failed finish drops the tracks unfinished.
 	/// A text cue the input never ended fails only its own track. The error names it and the
 	/// other tracks stay finished.
+	/// Finishing also lets go of the broadcast, which goes offline unless another handle, such as
+	/// its `MoqRoute`, keeps it live.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let result = (|| {
 			let _guard = crate::ffi::enter();
@@ -1683,6 +1687,8 @@ impl MoqMediaTrackStreamProducer {
 	///
 	/// Raw untimed streams have no caller timestamp to establish an exclusive end, so they remain
 	/// parked until the broadcast closes.
+	/// Finishing also lets go of the broadcast, which goes offline unless another handle, such as
+	/// its `MoqRoute`, keeps it live.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let owner = self.hold.owner()?;

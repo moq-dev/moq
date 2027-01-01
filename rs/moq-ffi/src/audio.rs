@@ -605,6 +605,8 @@ impl MoqAudioProducer {
 	///
 	/// With a known end the catalog serves the track until history eviction (max age or 64 tracks).
 	/// Otherwise the broadcast keeps it until close.
+	/// Finishing also lets go of the broadcast, which goes offline unless another handle, such as
+	/// its `MoqRoute`, keeps it live.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::runtime().enter();
 		let owner = self.hold.owner()?;

@@ -221,6 +221,9 @@ impl MoqDatagramProducer {
 	}
 
 	/// Finish the track; existing consumers drain their unread datagrams before its end.
+	///
+	/// Finishing also lets go of the broadcast, which goes offline unless another handle, such as
+	/// its `MoqRoute`, keeps it live.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		// Only a producer already gone refuses.

@@ -432,6 +432,10 @@ impl Hold {
 /// It stays live, and announced by the route that owns it, while any handle publishing on it is
 /// held: this one, the route, its catalog, or any track producer or request handler. Dropping the
 /// last of them takes it offline, as [`close`](Self::close) does at once however many are held.
+///
+/// Finishing a media, audio, video, JSON, or datagram producer lets go of the broadcast too, even
+/// while its handle is held. A finished `MoqTrackProducer` or `MoqMediaCatalogProducer` still
+/// keeps it live.
 #[derive(uniffi::Object)]
 pub struct MoqBroadcastProducer {
 	pub(crate) owner: Arc<Owner>,
@@ -1269,7 +1273,8 @@ impl MoqTrackProducer {
 	///
 	/// [`finish_at`](Self::finish_at) declares the boundary ahead of time, so this keeps
 	/// that boundary. The handle remains for groups below that boundary, and the broadcast
-	/// keeps the finished track until it closes.
+	/// keeps the finished track until it closes. So the handle still keeps the broadcast live, until
+	/// it is closed or dropped.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let owner = self.hold.owner()?;

@@ -124,11 +124,11 @@ impl Auth {
 		}
 	}
 
-	fn grant_info(&self, id: Id, dst: &mut moq_grant) -> Result<(), Error> {
+	fn grant_info(&self, id: Id) -> Result<moq_grant, Error> {
 		let record = self.grant.get(id).ok_or(Error::NotFound)?;
 		let expires = record.grant.as_ref().and_then(|grant| grant.expires);
 		let remaining = expires.map(|expires| expires.saturating_duration_since(kio::clock::wall()));
-		*dst = moq_grant {
+		Ok(moq_grant {
 			present: record.grant.is_some(),
 			publish: record.publish_views.as_ptr(),
 			publish_len: record.publish_views.len(),
@@ -136,8 +136,7 @@ impl Auth {
 			subscribe_len: record.subscribe_views.len(),
 			expires_us: remaining.map_or(0, |remaining| remaining.as_micros().try_into().unwrap_or(u64::MAX)),
 			has_expires: remaining.is_some(),
-		};
-		Ok(())
+		})
 	}
 }
 
@@ -260,8 +259,12 @@ pub extern "C" fn moq_session_grants_cancel(watcher: u32) -> i32 {
 pub unsafe extern "C" fn moq_grant_info(grant: u32, dst: *mut moq_grant) -> i32 {
 	ffi::enter(move || {
 		let grant = ffi::parse_id(grant)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().auth.grant_info(grant, dst)
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let info = State::lock().auth.grant_info(grant)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(info) };
+		Ok(())
 	})
 }
 
@@ -376,4 +379,43 @@ pub extern "C" fn moq_credential_free(credential: u32) -> i32 {
 		drop(credential);
 		Ok(())
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::ffi::ReturnCode;
+
+	fn insert_grant() -> u32 {
+		let record = GrantRecord::new(None);
+		State::lock().auth.grant.insert(record).unwrap().into()
+	}
+
+	#[test]
+	fn grant_info_rejects_unusable_pointers() {
+		let grant = insert_grant();
+		let mut storage = [const { std::mem::MaybeUninit::<moq_grant>::uninit() }; 2];
+		let unaligned = storage.as_mut_ptr().cast::<u8>().wrapping_add(1).cast::<moq_grant>();
+		for dst in [std::ptr::null_mut(), unaligned] {
+			// SAFETY: the call refuses the pointer before writing through it.
+			assert_eq!(unsafe { moq_grant_info(grant, dst) }, Error::InvalidPointer.code());
+		}
+		assert_eq!(moq_grant_free(grant), 0);
+	}
+
+	#[test]
+	fn grant_info_fills_poisoned_storage() {
+		let grant = insert_grant();
+		let mut storage = std::mem::MaybeUninit::<moq_grant>::uninit();
+		// SAFETY: `storage` is writable, and a successful call fills every field. The poison is no
+		// valid `bool`, so it is never read as one.
+		let info = unsafe {
+			storage.as_mut_ptr().write_bytes(0xff, 1);
+			assert_eq!(moq_grant_info(grant, storage.as_mut_ptr()), 0);
+			storage.assume_init()
+		};
+		assert!(!info.present && !info.has_expires);
+		assert_eq!((info.publish_len, info.subscribe_len, info.expires_us), (0, 0, 0));
+		assert_eq!(moq_grant_free(grant), 0);
+	}
 }

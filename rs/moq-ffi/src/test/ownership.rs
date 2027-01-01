@@ -27,6 +27,11 @@ async fn publish(kind: &str, route: &MoqRoute) -> Option<(Handle, Handle)> {
 	let handle: Handle = match kind {
 		"broadcast" => Box::new(broadcast),
 		"catalog" => Box::new(catalog()),
+		"catalog finished" => {
+			let catalog = catalog();
+			catalog.finish().unwrap();
+			Box::new(catalog)
+		}
 		"raw" => Box::new(track()),
 		"raw finished" => {
 			let track = track();
@@ -203,9 +208,10 @@ fn spawn_subscribe_any(broadcast: &MoqBroadcastProducer, name: &str) -> tokio::t
 	tokio::spawn(async move { drop(consumer.subscribe_track_ordered(name, None).await) })
 }
 
-const KINDS: [&str; 21] = [
+const KINDS: [&str; 22] = [
 	"broadcast",
 	"catalog",
+	"catalog finished",
 	"raw",
 	"raw finished",
 	"datagram",

@@ -152,6 +152,10 @@ pub struct MoqAnnounceConsumer {
 /// it or [closing its broadcast](MoqBroadcastProducer::close) retracts it at once, and dropping
 /// the last of those handles does too. Any of them keeps its origin running after every
 /// `MoqOriginProducer` is gone.
+///
+/// Finishing a media, audio, video, JSON, or datagram producer lets go of the broadcast too, even
+/// while its handle is held, so keep another of these handles to stay announced. A finished
+/// `MoqTrackProducer` or `MoqMediaCatalogProducer` still counts.
 #[derive(uniffi::Object)]
 pub struct MoqRoute {
 	/// The route itself, released on cancel. Shared with the broadcast's owner, so another handle
@@ -336,7 +340,7 @@ impl MoqOriginProducer {
 	/// catalog first. The route serves a fresh identity, kept across withdraw and announce,
 	/// unless `options` names one. It stays announced while any handle publishing on its broadcast
 	/// is held, until [`MoqRoute::cancel`] retracts it or [`MoqBroadcastProducer::close`] ends
-	/// both.
+	/// both. [`MoqRoute`] lists those handles, and the producers that let go once finished.
 	pub fn route(&self, path: String, options: MoqRouteOptions) -> Result<Arc<MoqRoute>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let (options, visible) = MoqRoute::options(options)?;

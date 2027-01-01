@@ -321,6 +321,9 @@ impl MoqJsonSnapshotProducer {
 	}
 
 	/// Finish the track, closing any open group.
+	///
+	/// Finishing also lets go of the broadcast, which goes offline unless another handle, such as
+	/// its `MoqRoute`, keeps it live.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let producer = self.inner.lock().checked()?.take().ok_or(MoqError::Closed)?;
@@ -512,6 +515,9 @@ impl MoqJsonStreamProducer {
 	}
 
 	/// Finish the track, closing the group.
+	///
+	/// Finishing also lets go of the broadcast, which goes offline unless another handle, such as
+	/// its `MoqRoute`, keeps it live.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let producer = self.inner.lock().checked()?.take().ok_or(MoqError::Closed)?;
@@ -736,6 +742,8 @@ impl MoqJsonWindowProducer {
 	/// Finish the track, closing any open group.
 	///
 	/// The broadcast keeps the finished window until it ends, so a late subscriber still finds it.
+	/// Finishing also lets go of the broadcast, which goes offline unless another handle, such as
+	/// its `MoqRoute`, keeps it live.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let owner = self.hold.owner()?;

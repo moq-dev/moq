@@ -525,15 +525,17 @@ pub extern "C" fn moq_rate_control_create(reservation: u32, policy: moq_rate_pol
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_rate_control_target(control: u32, target: *mut moq_rate_target) -> i32 {
 	ffi::enter(move || {
-		let target = unsafe { target.as_mut() }.ok_or(Error::InvalidPointer)?;
-		*target = State::lock()
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let target = unsafe { ffi::out_ptr(target)? };
+		let current = State::lock()
 			.bandwidth
 			.controls
 			.get(ffi::parse_id(control)?)
 			.ok_or(Error::NotFound)?
 			.inner
-			.target()
-			.into();
+			.target();
+		// SAFETY: `out_ptr` validated `target`, and the caller guarantees it is writable.
+		unsafe { target.write(current.into()) };
 		Ok(())
 	})
 }
@@ -552,7 +554,8 @@ pub unsafe extern "C" fn moq_rate_control_target(control: u32, target: *mut moq_
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_rate_control_update(control: u32, target: *mut moq_rate_target) -> i32 {
 	ffi::enter(move || {
-		let target = unsafe { target.as_mut() }.ok_or(Error::InvalidPointer)?;
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let target = unsafe { ffi::out_ptr(target)? };
 		let mut state = State::lock();
 		let control = state
 			.bandwidth
@@ -561,10 +564,16 @@ pub unsafe extern "C" fn moq_rate_control_update(control: u32, target: *mut moq_
 			.ok_or(Error::NotFound)?;
 		match control.update() {
 			Some(next) => {
-				*target = next.into();
-				target.changed = true;
+				let next = moq_rate_target {
+					changed: true,
+					..next.into()
+				};
+				// SAFETY: `out_ptr` validated `target`, and the caller guarantees it is writable.
+				unsafe { target.write(next) };
 			}
-			None => target.changed = false,
+			// SAFETY: as above. The raw field pointer makes no reference to the other fields, which
+			// may be uninitialized and stay as the caller left them.
+			None => unsafe { (&raw mut (*target).changed).write(false) },
 		}
 		Ok(())
 	})
@@ -662,6 +671,106 @@ mod consumer_tests {
 			"closing releases demand before the callback runs"
 		);
 		assert!(receiver.recv().await.unwrap() < 0);
+	}
+
+	fn insert_control() -> (moq_net::bandwidth::Producer, u32) {
+		let estimate = moq_net::bandwidth::Producer::new();
+		let policy = moq_mux::rate::Policy::new(moq_net::bandwidth::Rate::from_bps(6_000_000));
+		let control = RateControl {
+			inner: moq_mux::rate::Control::new(policy),
+			grant: estimate.consume(),
+		};
+		let id = State::lock().bandwidth.controls.insert(control).unwrap();
+		(estimate, id.into())
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn rate_control_targets_reject_unusable_pointers() {
+		let (estimate, control) = insert_control();
+		estimate
+			.set(Some(moq_net::bandwidth::Rate::from_bps(3_000_000)))
+			.unwrap();
+		let mut storage = [const { std::mem::MaybeUninit::<moq_rate_target>::uninit() }; 2];
+		let unaligned = storage
+			.as_mut_ptr()
+			.cast::<u8>()
+			.wrapping_add(1)
+			.cast::<moq_rate_target>();
+		for target in [std::ptr::null_mut(), unaligned] {
+			// SAFETY: both calls refuse the pointer before writing through it.
+			unsafe {
+				assert_eq!(moq_rate_control_target(control, target), Error::InvalidPointer.code());
+				assert_eq!(moq_rate_control_update(control, target), Error::InvalidPointer.code());
+			}
+		}
+		// The refused updates consumed no change.
+		let mut target = std::mem::MaybeUninit::<moq_rate_target>::uninit();
+		// SAFETY: `target` is writable, and a successful changed update fills it.
+		let target = unsafe {
+			assert_eq!(moq_rate_control_update(control, target.as_mut_ptr()), 0);
+			assert!((&raw const (*target.as_ptr()).changed).read());
+			target.assume_init()
+		};
+		assert_eq!(target.bitrate_bps, 3_000_000);
+		assert_eq!(moq_rate_control_close(control), 0);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn rate_control_targets_fill_poisoned_storage() {
+		let (estimate, control) = insert_control();
+		let mut storage = std::mem::MaybeUninit::<moq_rate_target>::uninit();
+		let dst = storage.as_mut_ptr();
+		// SAFETY: `dst` is writable, and only the fields each call wrote are read as their type.
+		// The poison is no valid `bool`, so the rest are read as bytes.
+		unsafe {
+			dst.write_bytes(0xff, 1);
+			assert_eq!(moq_rate_control_target(control, dst), 0);
+			assert!((&raw const (*dst).enabled).read());
+			assert_eq!((&raw const (*dst).bitrate_bps).read(), 6_000_000);
+			assert!(!(&raw const (*dst).changed).read());
+
+			// Holding the target writes `changed` alone.
+			dst.write_bytes(0xff, 1);
+			assert_eq!(moq_rate_control_update(control, dst), 0);
+			assert!(!(&raw const (*dst).changed).read());
+			assert_eq!((&raw const (*dst).enabled).cast::<u8>().read(), 0xff);
+			assert_eq!((&raw const (*dst).bitrate_bps).read(), u64::MAX);
+
+			dst.write_bytes(0xff, 1);
+			estimate
+				.set(Some(moq_net::bandwidth::Rate::from_bps(3_000_000)))
+				.unwrap();
+			assert_eq!(moq_rate_control_update(control, dst), 0);
+			assert!((&raw const (*dst).changed).read());
+			assert!((&raw const (*dst).enabled).read());
+			assert_eq!((&raw const (*dst).bitrate_bps).read(), 3_000_000);
+		}
+		assert_eq!(moq_rate_control_close(control), 0);
+	}
+
+	/// A caller reusing one struct across frames keeps its cached target while nothing changes.
+	#[tokio::test(start_paused = true)]
+	async fn rate_control_update_preserves_the_held_target() {
+		let (estimate, control) = insert_control();
+		estimate
+			.set(Some(moq_net::bandwidth::Rate::from_bps(3_000_000)))
+			.unwrap();
+		let mut target = moq_rate_target {
+			enabled: false,
+			bitrate_bps: 0,
+			changed: false,
+		};
+		// SAFETY: `target` is an initialized, writable struct.
+		assert_eq!(unsafe { moq_rate_control_update(control, &mut target) }, 0);
+		assert!(target.changed && target.enabled);
+		assert_eq!(target.bitrate_bps, 3_000_000);
+
+		// SAFETY: as above.
+		assert_eq!(unsafe { moq_rate_control_update(control, &mut target) }, 0);
+		assert!(!target.changed);
+		assert!(target.enabled);
+		assert_eq!(target.bitrate_bps, 3_000_000);
+		assert_eq!(moq_rate_control_close(control), 0);
 	}
 
 	#[tokio::test]

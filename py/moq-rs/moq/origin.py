@@ -153,6 +153,10 @@ class Route:
     broadcast, its catalog, or any track producer or request handler. :meth:`cancel` retracts it
     at once, :meth:`BroadcastProducer.close` ends both, and dropping the last of those handles
     does too. Usable as an async context manager that cancels the route on exit.
+
+    Finishing a media, audio, video, JSON, or datagram producer lets go of the broadcast too, even
+    while it is held, so keep another of these handles to stay advertised. A finished raw
+    :class:`TrackProducer` or :class:`moq.media.CatalogProducer` still counts.
     """
 
     def __init__(self, inner: MoqRoute) -> None:
