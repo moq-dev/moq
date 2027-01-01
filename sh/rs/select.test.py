@@ -724,6 +724,21 @@ class SelectTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 7, result.stderr)
                 self.assertEqual(len(calls), 2, calls)
 
+    def test_the_cross_lint_gives_every_target_the_callers_library_selection(self):
+        args = ("--package", "moq-video", "--no-default-features", "--features", "capture-screen")
+        result, calls, _ = self.cross_lint("--lib-only", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 2, calls)
+        for call in calls:
+            # Bins and examples would turn dev-dependency features on.
+            self.assertTrue(call.endswith(f"--lib {' '.join(args)} -- -D warnings"), call)
+            self.assertNotIn("--bins", call)
+            self.assertNotIn("--examples", call)
+        self.assertEqual(
+            {target for call in calls for target in re.findall(r"--target=(\S+)", call)},
+            {"aarch64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-apple-ios"},
+        )
+
     def test_the_cross_lint_divides_an_explicit_cargo_budget(self):
         result, calls, _ = self.cross_lint("--package", "path+file:///x/rs/moq-video#0.1.0", "--lib", cargo_jobs="2")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1461,10 +1476,22 @@ class FeatureTest(unittest.TestCase):
             calls = scratch / "calls"
             cargo = scratch / "cargo"
             cargo.write_text(CARGO_STUB)
+            # cross-lint.sh's toolchain, which falls through to the stub cargo.
+            (scratch / "sysroot/bin").mkdir(parents=True)
+            for name, body in {
+                "nix": f'ln -sfn {scratch}/sysroot "$3"\necho {scratch}/sysroot',
+                "mbx": "",
+                "sysroot/bin/rustc": "",
+            }.items():
+                (scratch / name).write_text(f"#!/bin/sh\n{body}\n")
+                (scratch / name).chmod(0o755)
             cargo.chmod(0o755)
             env = dict(
                 os.environ,
                 LOCAL_SUPERVISED="1",
+                CARGO_TARGET_DIR=str(scratch / "target"),
+                # One job runs the iOS lint before the others, so the calls keep their order.
+                CARGO_BUILD_JOBS="1",
                 PATH=f"{scratch}:{os.environ['PATH']}",
                 FEATURE_CALLS=str(calls),
                 FEATURE_DIRECT_DEPENDENCIES=direct_dependencies,
@@ -1474,7 +1501,7 @@ class FeatureTest(unittest.TestCase):
                 ["bash", f"sh/rs/{owner}.sh", *args], cwd=ROOT, env=env, capture_output=True, text=True
             )
             self.assertEqual(result.returncode, expected_returncode, result.stdout + result.stderr)
-            return calls.read_text().splitlines()
+            return calls.read_text().replace(str(scratch), "SCRATCH").splitlines()
 
     def test_mux_keeps_tokio_out_of_its_direct_dependencies(self):
         self.trace("net-tree", direct_dependencies="kio v1 [runtime]")
@@ -1488,6 +1515,11 @@ class FeatureTest(unittest.TestCase):
         exhaustive = self.trace("media-features", "--all", direct_dependencies=mux)
         self.assertEqual(sum(call.startswith("check ") for call in boundary), 5)
         self.assertEqual(sum(call.startswith("check ") for call in exhaustive), 11)
+        for features in ("", "capture-camera", "capture-screen", "capture"):
+            with self.subTest(features=features):
+                selection = f" --lib --package moq-video --no-default-features --features {features} -- -D warnings"
+                # macOS with Windows, then iOS.
+                self.assertEqual(sum(call.endswith(selection) for call in boundary), 2)
         self.assertFalse(any(" --all-targets " in call for call in boundary))
         self.assertTrue(any(" --all-targets " in call for call in exhaustive))
         self.assertEqual(

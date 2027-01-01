@@ -169,7 +169,7 @@ pub struct Icon {
 
 /// A rectangle in a desktop's global coordinate space: points on macOS, and
 /// pixels on Windows and X11.
-#[cfg(any(macos_screen, linux_screen, target_os = "windows", test))]
+#[cfg(any(desktop_screen, test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Bounds {
 	pub x: f64,
@@ -179,7 +179,7 @@ pub(super) struct Bounds {
 }
 
 /// A display's place in the global coordinate space, for [`place`].
-#[cfg(any(macos_screen, linux_screen, target_os = "windows", test))]
+#[cfg(any(desktop_screen, test))]
 pub(super) struct Screen<'a> {
 	/// The display's [`Display::id`].
 	pub id: &'a str,
@@ -190,7 +190,7 @@ pub(super) struct Screen<'a> {
 	pub scale: f64,
 }
 
-#[cfg(any(macos_screen, linux_screen, target_os = "windows", test))]
+#[cfg(any(desktop_screen, test))]
 impl Screen<'_> {
 	/// The display's size in its own pixels.
 	pub fn pixels(&self) -> (u32, u32) {
@@ -206,7 +206,7 @@ impl Screen<'_> {
 /// Each edge rounds to the nearest display pixel and stays on the display, so
 /// a window touching a display only along an edge, or by less than half a
 /// pixel, is not on it.
-#[cfg(any(macos_screen, linux_screen, target_os = "windows", test))]
+#[cfg(any(desktop_screen, test))]
 pub(super) fn place(window: Bounds, screens: &[Screen<'_>]) -> Vec<Placement> {
 	screens
 		.iter()
@@ -232,7 +232,7 @@ pub(super) fn place(window: Bounds, screens: &[Screen<'_>]) -> Vec<Placement> {
 }
 
 /// A non-negative length rounded to whole pixels.
-#[cfg(any(macos_screen, linux_screen, target_os = "windows", test))]
+#[cfg(any(desktop_screen, test))]
 fn pixels(value: f64) -> u32 {
 	value.round().clamp(0.0, f64::from(u32::MAX)) as u32
 }
@@ -242,7 +242,7 @@ fn pixels(value: f64) -> u32 {
 ///
 /// `name` is asked only for an app's first window, so a backend can resolve
 /// names lazily.
-#[cfg(any(macos_screen, linux_screen, target_os = "windows", test))]
+#[cfg(any(desktop_screen, test))]
 pub(super) fn apps(windows: &[Window], mut name: impl FnMut(&Window) -> String) -> Vec<App> {
 	let mut apps: Vec<App> = Vec::new();
 	for window in windows {

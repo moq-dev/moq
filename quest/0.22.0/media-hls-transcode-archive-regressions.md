@@ -25,7 +25,7 @@ Fix the verified regressions, missed siblings, and budget edge cases introduced 
    - `rs/moq-mux/src/container/mkv/import.rs:1765-1780`: read `coded_width`/`coded_height` from `av1C` `configOBUs` in `build_av1_config` (reusing `codec::av1::config_from_av1c`), matching MP4/FLV.
    - `rs/moq-webrtc/src/client/mod.rs:146-158`: reuse prebuilt `reqwest::Client` instances on `Client` instead of constructing a fresh client on every `DELETE` and bearer-authenticated `POST`.
 
-Non-goals: removing `poll_peek_frame` (preserved through `cutover-rs.md`), Windows single-capture dead helpers from `#15141` (already owned by [moq-video-single-capture-cross-lint.md](/quest/0.22.0/moq-video-single-capture-cross-lint.md)), or NVIDIA hardware test flakes ([#15143](https://github.com/moq-dev/moq/issues/15143)).
+Non-goals: removing `poll_peek_frame` (preserved through `cutover-rs.md`), Windows single-capture dead helpers from `#15141` (finished by [moq-dev/moq#15184](https://github.com/moq-dev/moq/pull/15184)), or NVIDIA hardware test flakes ([#15143](https://github.com/moq-dev/moq/issues/15143)).
 
 ## Plan
 
@@ -49,5 +49,5 @@ Public API: none. Wire: none.
 - [moq-dev/moq#15109](https://github.com/moq-dev/moq/pull/15109) - TS Opus, archive split-group, FLV wrap, and hang parity fixes
 - [moq-dev/moq#15106](https://github.com/moq-dev/moq/pull/15106) - AV1 `av1C` `configOBUs` dimensions
 - [moq-dev/moq#15099](https://github.com/moq-dev/moq/pull/15099) - `moq-webrtc` HTTP signaling client bounds
-- [Lint moq-video single-capture features across macOS, Windows, and iOS](/quest/0.22.0/moq-video-single-capture-cross-lint.md) - already owns the `#15141` Windows camera-only dead-helpers sibling
+- [moq-dev/moq#15184](https://github.com/moq-dev/moq/pull/15184) - finished the `#15141` Windows camera-only dead-helpers sibling
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - preserves `poll_peek_frame` via `rattle/moq_host`

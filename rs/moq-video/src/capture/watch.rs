@@ -9,6 +9,7 @@
 use std::task::Poll;
 use std::time::Duration;
 
+#[cfg(any(paced_watch, test))]
 use kio::clock::Instant;
 
 use super::{Camera, Desktop};
@@ -40,6 +41,7 @@ pub const RELIST: Duration = Duration::from_secs(1);
 /// The least time between two lists a [`Watch`] hands out, so one drag of a
 /// window, which reports a move per frame, wakes the caller a few times a
 /// second rather than every frame.
+#[cfg(any(paced_watch, test))]
 pub(super) const PACE: Duration = Duration::from_millis(100);
 
 /// Follows a list that changes: the cameras ([`Watch::cameras`]) or what is on
@@ -102,6 +104,8 @@ impl<T: Clone> Watch<T> {
 
 	/// Wait for the backend's first list, so a backend that fails while
 	/// starting fails the open rather than the first [`next`](Self::next).
+	// The macOS desktop watch alone hands itself out without waiting.
+	#[cfg(any(apple_camera, linux_camera, linux_screen, windows_camera, windows_screen, test))]
 	pub(super) async fn started(self) -> Result<Self, Error> {
 		kio::wait(|waiter| {
 			let polled = self.latest.poll(waiter, |latest| match &**latest {
@@ -210,6 +214,7 @@ impl<T: PartialEq> Publisher<T> {
 /// Paces a backend's listings: a change lists at once unless the last list
 /// was under [`PACE`] ago, in which case it waits out the rest, so changes
 /// that arrive together share one list.
+#[cfg(any(paced_watch, test))]
 #[derive(Debug, Default)]
 pub(super) struct Pace {
 	/// When the last list ran.
@@ -218,6 +223,7 @@ pub(super) struct Pace {
 	dirty: bool,
 }
 
+#[cfg(any(paced_watch, test))]
 impl Pace {
 	/// Note that something changed.
 	pub fn changed(&mut self) {
@@ -250,14 +256,14 @@ impl Pace {
 /// When to list again without a change: to retry what the last list left
 /// unsettled, and to confirm a list taken before its observers were installed.
 /// The two are kept apart so neither displaces the other.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(macos_screen, test))]
 #[derive(Debug, Default)]
 pub(super) struct Recheck {
 	retry: Option<Instant>,
 	confirm: Option<Instant>,
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(macos_screen, test))]
 impl Recheck {
 	/// Whether to list again at `now`, forgetting what came due.
 	pub fn due(&mut self, now: Instant) -> bool {

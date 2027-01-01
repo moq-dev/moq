@@ -18,7 +18,13 @@
 # browser bindings and native I/O. Its serial builds share nothing with the
 # gate's, so Nightly's Features runs it (`just rs wasm`), not the merge queue.
 #
+# `--lib-only` lints just the libraries, for iOS too, with the caller's packages
+# and features on every target. Bins and examples pull in dev-dependencies, whose
+# features would hide one the library forgot to enable. media-features.sh uses
+# it to lint moq-video with one capture source at a time.
+#
 # Usage: sh/rs/cross-lint.sh --wasm [PACKAGE...]
+#        sh/rs/cross-lint.sh --lib-only CARGO_ARGS...
 #        sh/rs/cross-lint.sh [--lib] CARGO_ARGS...
 #   Pass `--lib` when a selected crate has a library: cargo rejects it for a
 #   selection of bin-only crates, so select.sh decides.
@@ -95,23 +101,31 @@ if [[ "${1:-}" == --wasm ]]; then
     exit 0
 fi
 
-# A selection without `--package` is the whole workspace.
 ios=true
-for arg; do
-    case "$arg" in
-        --package) ios=false ;;
-    esac
-done
-for arg; do
-    case "$arg" in
-        */rs/moq-video#*) ios=true ;;
-    esac
-done
+if [[ "${1:-}" == --lib-only ]]; then
+    shift
+    lint=(--lib "$@")
+    ios_lint=("${lint[@]}")
+else
+    lint=(--bins --examples "$@")
+    ios_lint=(--package moq-video --features capture --lib)
+    # A selection without `--package` is the whole workspace.
+    for arg; do
+        case "$arg" in
+            --package) ios=false ;;
+        esac
+    done
+    for arg; do
+        case "$arg" in
+            */rs/moq-video#*) ios=true ;;
+        esac
+    done
+fi
 
 # The iOS lint runs beside the others, in its own target dir since Cargo locks
 # one for a whole build. Its output waits in a file so the two never interleave.
 run_ios() {
-    "${clippy[@]}" --target-dir "$target_dir-ios" --target=aarch64-apple-ios --package moq-video --features capture --lib -- -D warnings
+    "${clippy[@]}" --target-dir "$target_dir-ios" --target=aarch64-apple-ios "${ios_lint[@]}" -- -D warnings
 }
 
 if [[ "$ios" == true ]]; then
@@ -138,7 +152,7 @@ fi
 
 # Both targets in one build share its host build scripts and proc macros.
 status=0
-"${clippy[@]}" --target-dir "$target_dir" "${targets[@]/#/--target=}" --bins --examples "$@" -- -D warnings || status=$?
+"${clippy[@]}" --target-dir "$target_dir" "${targets[@]/#/--target=}" "${lint[@]}" -- -D warnings || status=$?
 
 if [[ "$ios" == true ]]; then
     if [[ -n "$ios_pid" ]]; then wait "$ios_pid" || ios_status=$?; fi

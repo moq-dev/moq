@@ -404,14 +404,8 @@ pub(crate) struct Rotation(std::sync::atomic::AtomicU8);
 impl Rotation {
 	/// Follow a clockwise turn in degrees, rounded to the nearest quarter. A
 	/// non-finite angle, which no system reports, is ignored.
-	#[cfg(any(apple_camera, test))]
-	#[cfg_attr(
-		target_os = "macos",
-		expect(
-			dead_code,
-			reason = "iOS rotation is part of the capture contract and is driven by the native camera integration"
-		)
-	)]
+	// Only an iPhone's camera turns.
+	#[cfg(any(all(target_os = "ios", apple_camera), test))]
 	pub(crate) fn set(&self, degrees: f64) {
 		if !degrees.is_finite() {
 			return;

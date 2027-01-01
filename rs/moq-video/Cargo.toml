@@ -39,15 +39,14 @@ capture-camera = [
     "dep:objc2-av-foundation",
     "dep:objc2-foundation",
     "windows/Win32_Devices_DeviceAndDriverInstallation",
-    "windows/Win32_Devices_Display",
     "windows/Win32_Devices_Properties",
-    "windows/Win32_Graphics_Dwm",
+    # `RegisterClassW`, for the watch window, needs GDI's brush type.
     "windows/Win32_Graphics_Gdi",
-    "windows/Win32_Storage_Packaging_Appx",
+    "windows/Win32_Media_KernelStreaming",
+    # `CreateEventW`, which stops a watch.
+    "windows/Win32_Security",
     "windows/Win32_System_LibraryLoader",
     "windows/Win32_System_Threading",
-    "windows/Win32_UI_Accessibility",
-    "windows/Win32_UI_HiDpi",
     "windows/Win32_UI_WindowsAndMessaging",
 ]
 # X11, ScreenCaptureKit, ReplayKit and Windows.Graphics.Capture (Windows 10 2004+).
@@ -70,15 +69,22 @@ capture-screen = [
     "windows/Graphics_DirectX_Direct3D11",
     "windows/Security_Authorization_AppCapabilityAccess",
     "windows/Win32_Devices_Display",
-    "windows/Win32_Graphics_Gdi",
     "windows/Win32_Graphics_Dwm",
+    "windows/Win32_Graphics_Gdi",
+    "windows/Win32_Security",
+    "windows/Win32_Storage_EnhancedStorage",
+    "windows/Win32_Storage_FileSystem",
     "windows/Win32_Storage_Packaging_Appx",
+    "windows/Win32_System_Com_StructuredStorage",
     "windows/Win32_System_LibraryLoader",
     "windows/Win32_System_Threading",
     "windows/Win32_System_WinRT",
     "windows/Win32_System_WinRT_Direct3D11",
     "windows/Win32_System_WinRT_Graphics_Capture",
+    "windows/Win32_UI_Accessibility",
     "windows/Win32_UI_HiDpi",
+    "windows/Win32_UI_Shell",
+    "windows/Win32_UI_Shell_PropertiesSystem",
     "windows/Win32_UI_WindowsAndMessaging",
 ]
 # Android MediaCodec encode/decode and its AHardwareBuffer frame surface. Kept
@@ -152,6 +158,9 @@ render = [
     "objc2-core-video/CVMetalTextureCache",
     "objc2-core-video/objc2",
     "objc2-core-video/objc2-metal",
+    # The export's textures, shared from wgpu's device.
+    "windows/Win32_Graphics_Direct3D12",
+    "windows/Win32_Security",
 ]
 # Screen capture on Linux via xdg-desktop-portal + PipeWire (Wayland and X11),
 # and camera capture from PipeWire camera nodes: libcamera sensors such as a
@@ -468,33 +477,20 @@ wgpu = { workspace = true, optional = true, features = ["dx12"] }
 # that feed a hardware encoder MFT zero-copy; without a GPU it falls back to CPU
 # NV12 deinterleaved to I420 for openh264. Links only system import libs, no
 # vendor SDK. The Direct3D11 / Dxgi features cover the shared D3D11 device and
-# the `IMFDXGIBuffer` surfaces wrapping each captured texture; Direct3D12 and
-# Security cover the `render` export's textures shared from wgpu's device, so this
-# stays on the `windows` version wgpu-hal uses: the export passes its COM types
-# across that boundary.
+# the `IMFDXGIBuffer` surfaces wrapping each captured texture. The capture and
+# `render` features add what only they use. This stays on the `windows` version
+# wgpu-hal uses: the `render` export passes its COM types across that boundary.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
-    "Win32_Devices_DeviceAndDriverInstallation",
-    "Win32_Devices_Display",
-    "Win32_Devices_Properties",
-    "Win32_Storage_EnhancedStorage",
-    "Win32_Storage_FileSystem",
     "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_Media_KernelStreaming",
     "Win32_Media_MediaFoundation",
-    "Win32_Security",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D10",
     "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_System_Ole",
     "Win32_System_Variant",
-    "Win32_UI_Accessibility",
-    "Win32_UI_Shell",
-    "Win32_UI_Shell_PropertiesSystem",
 ] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
