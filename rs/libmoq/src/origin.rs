@@ -584,14 +584,13 @@ impl Origin {
 		Ok(entry.inner)
 	}
 
-	pub fn broadcast_request_path(&self, request: Id, dst: &mut crate::moq_string) -> Result<(), Error> {
+	pub fn broadcast_request_path(&self, request: Id) -> Result<crate::moq_string, Error> {
 		let request = self.broadcast_request.get(request).ok_or(Error::NotFound)?;
 		let path = request.0.path();
-		*dst = crate::moq_string {
+		Ok(crate::moq_string {
 			data: path.as_str().as_ptr().cast::<std::ffi::c_char>(),
 			len: path.as_str().len(),
-		};
-		Ok(())
+		})
 	}
 
 	pub fn broadcast_request_take(

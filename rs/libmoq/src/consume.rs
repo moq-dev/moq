@@ -546,7 +546,7 @@ impl Consume {
 		Ok(self.catalog.get(catalog).ok_or(Error::CatalogNotFound)?.timestamp)
 	}
 
-	pub fn video_config(&mut self, catalog: Id, index: usize, dst: &mut moq_video_config) -> Result<(), Error> {
+	pub fn video_config(&mut self, catalog: Id, index: usize) -> Result<moq_video_config, Error> {
 		let consume = self.catalog.get(catalog).ok_or(Error::CatalogNotFound)?;
 
 		let (rendition, config) = consume
@@ -561,7 +561,7 @@ impl Consume {
 		let (broadcast, broadcast_len) = lend(reference.as_ref());
 		let (track, track_len) = lend(config.track.as_ref());
 
-		*dst = moq_video_config {
+		Ok(moq_video_config {
 			preference: config.preference,
 			name: rendition.as_str().as_ptr() as *const c_char,
 			name_len: rendition.len(),
@@ -586,9 +586,7 @@ impl Consume {
 			broadcast_len,
 			track,
 			track_len,
-		};
-
-		Ok(())
+		})
 	}
 
 	/// Return whether the publisher is serving a video rendition.
@@ -603,7 +601,7 @@ impl Consume {
 		Ok(config.enabled)
 	}
 
-	/// Fill `dst` with the properties shared by every video rendition.
+	/// The properties shared by every video rendition.
 	pub fn video_properties(&self, catalog: Id) -> Result<moq_video_properties, Error> {
 		let consume = self.catalog.get(catalog).ok_or(Error::CatalogNotFound)?;
 		let display = consume.catalog.video.display.as_ref();
@@ -671,26 +669,24 @@ impl Consume {
 		Ok(consume.sections.len())
 	}
 
-	/// Fill `dst` with the section at `index` (name + JSON value). The pointers
+	/// The section at `index` (name + JSON value). The pointers
 	/// borrow the snapshot and stay valid until it is freed.
-	pub fn catalog_section_at(&self, catalog: Id, index: usize, dst: &mut moq_section) -> Result<(), Error> {
+	pub fn catalog_section_at(&self, catalog: Id, index: usize) -> Result<moq_section, Error> {
 		let consume = self.catalog.get(catalog).ok_or(Error::CatalogNotFound)?;
 		let (name, json) = consume.sections.get(index).ok_or(Error::NoIndex)?;
 
-		*dst = moq_section {
+		Ok(moq_section {
 			name: name.as_ptr() as *const c_char,
 			name_len: name.len(),
 			json: json.as_ptr() as *const c_char,
 			json_len: json.len(),
-		};
-
-		Ok(())
+		})
 	}
 
-	/// Fill `dst` with the JSON value of the section named `name`. The pointer
+	/// The JSON value of the section named `name`. The pointer
 	/// borrows the snapshot and stays valid until it is freed. Errors with
 	/// [`Error::NotFound`] if no section with that name exists.
-	pub fn catalog_section_get(&self, catalog: Id, name: &str, dst: &mut moq_string) -> Result<(), Error> {
+	pub fn catalog_section_get(&self, catalog: Id, name: &str) -> Result<moq_string, Error> {
 		let consume = self.catalog.get(catalog).ok_or(Error::CatalogNotFound)?;
 		let (_, json) = consume
 			.sections
@@ -698,12 +694,10 @@ impl Consume {
 			.find(|(section, _)| section == name)
 			.ok_or(Error::NotFound)?;
 
-		*dst = moq_string {
+		Ok(moq_string {
 			data: json.as_ptr() as *const c_char,
 			len: json.len(),
-		};
-
-		Ok(())
+		})
 	}
 
 	pub fn catalog_close(&mut self, catalog: Id) -> Result<(), Error> {
@@ -1117,7 +1111,7 @@ impl Consume {
 			.close(Error::TrackNotFound)
 	}
 
-	/// Fill `dst` with a raw frame or gap. Its pointers are valid until the read is released
+	/// A raw frame or gap. Its pointers are valid until the read is released
 	/// with [`Self::raw_read_free`].
 	pub fn raw_read(&self, read: Id) -> Result<moq_raw_read, Error> {
 		Ok(match self.raw_read.get(read).ok_or(Error::FrameNotFound)? {
@@ -1406,18 +1400,16 @@ impl Consume {
 		}
 	}
 
-	/// Fill `dst` with a datagram's payload and timestamp. The pointer is
+	/// A datagram's payload and timestamp. The pointer is
 	/// valid until the datagram is released with [`Self::datagram_close`].
-	pub fn datagram(&self, datagram: Id, dst: &mut moq_datagram) -> Result<(), Error> {
+	pub fn datagram(&self, datagram: Id) -> Result<moq_datagram, Error> {
 		let value = self.datagram.get(datagram).ok_or(Error::FrameNotFound)?;
 
-		*dst = moq_datagram {
+		Ok(moq_datagram {
 			payload: value.item.payload.as_ptr(),
 			payload_size: value.item.payload.len(),
 			timestamp: value.timestamp(),
-		};
-
-		Ok(())
+		})
 	}
 
 	pub fn datagram_close(&mut self, datagram: Id) -> Result<(), Error> {
@@ -1622,18 +1614,16 @@ impl Consume {
 		self.json_task.close(task, Error::TrackNotFound)
 	}
 
-	/// Fill `dst` with a JSON value delivered via a consumer callback. The pointer is valid
+	/// A JSON value delivered via a consumer callback. The pointer is valid
 	/// until the value is released with [`Self::json_value_close`].
-	pub fn json_value(&self, value: Id, dst: &mut moq_json_value) -> Result<(), Error> {
+	pub fn json_value(&self, value: Id) -> Result<moq_json_value, Error> {
 		let value = self.json_value.get(value).ok_or(Error::FrameNotFound)?;
 
-		*dst = moq_json_value {
+		Ok(moq_json_value {
 			json: value.item.as_ptr() as *const c_char,
 			json_len: value.item.len(),
 			timestamp: value.timestamp(),
-		};
-
-		Ok(())
+		})
 	}
 
 	/// Release a JSON value and clean up its resources.
@@ -1642,7 +1632,7 @@ impl Consume {
 		Ok(())
 	}
 
-	/// Fill `dst` with a JSON window event delivered via a consumer callback. The pointer is valid
+	/// A JSON window event delivered via a consumer callback. The pointer is valid
 	/// until the event is released with [`Self::json_window_event_close`].
 	pub fn json_window_event(&self, event: Id) -> Result<moq_json_window_event, Error> {
 		let event = self.json_window_event.get(event).ok_or(Error::FrameNotFound)?;

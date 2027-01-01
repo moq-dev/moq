@@ -6,6 +6,7 @@ use std::ffi::{c_char, c_void};
 use std::sync::mpsc;
 use std::time::Duration;
 
+mod out_param;
 mod parity;
 
 const TIMEOUT: Duration = Duration::from_secs(10);

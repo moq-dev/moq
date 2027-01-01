@@ -96,9 +96,8 @@ impl Server {
 		self.task.get(server).ok_or(Error::NotFound)
 	}
 
-	pub fn addr(&self, server: Id, dst: &mut moq_string) -> Result<(), Error> {
-		*dst = borrow(&self.entry(server)?.addr);
-		Ok(())
+	pub fn addr(&self, server: Id) -> Result<moq_string, Error> {
+		Ok(borrow(&self.entry(server)?.addr))
 	}
 
 	/// Write up to `dst.len()` fingerprints and return how many there are in total.
@@ -111,31 +110,28 @@ impl Server {
 		self.request.get(request).ok_or(Error::NotFound)
 	}
 
-	pub fn request_path(&self, request: Id, dst: &mut moq_string) -> Result<(), Error> {
-		*dst = borrow(self.request(request)?.path());
-		Ok(())
+	pub fn request_path(&self, request: Id) -> Result<moq_string, Error> {
+		Ok(borrow(self.request(request)?.path()))
 	}
 
-	pub fn request_query(&self, request: Id, dst: &mut moq_string) -> Result<(), Error> {
-		*dst = match self.request(request)?.query() {
+	pub fn request_query(&self, request: Id) -> Result<moq_string, Error> {
+		Ok(match self.request(request)?.query() {
 			Some(query) => borrow(query),
 			None => moq_string {
 				data: std::ptr::null(),
 				len: 0,
 			},
-		};
-		Ok(())
+		})
 	}
 
-	pub fn request_peer_implementation(&self, request: Id, dst: &mut moq_string) -> Result<(), Error> {
-		*dst = match self.request(request)?.peer_implementation() {
+	pub fn request_peer_implementation(&self, request: Id) -> Result<moq_string, Error> {
+		Ok(match self.request(request)?.peer_implementation() {
 			Some(implementation) => borrow(implementation),
 			None => moq_string {
 				data: std::ptr::null(),
 				len: 0,
 			},
-		};
-		Ok(())
+		})
 	}
 
 	/// Remove a request from the table, for the call that answers it.

@@ -1506,14 +1506,17 @@ pub extern "C" fn moq_error() -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_error_protocol(out: *mut moq_protocol_error) -> i32 {
 	// Do not go through `enter`: a miss must not overwrite the last error we are inspecting.
-	if out.is_null() {
-		return Error::InvalidPointer.code();
-	}
-	if ffi::last_protocol(unsafe { &mut *out }) {
-		0
-	} else {
-		Error::NotFound.code()
-	}
+	// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+	let out = match unsafe { ffi::out_ptr(out) } {
+		Ok(out) => out,
+		Err(err) => return err.code(),
+	};
+	let Some(protocol) = ffi::last_protocol() else {
+		return Error::NotFound.code();
+	};
+	// SAFETY: `out_ptr` validated `out`, and the caller guarantees it is writable.
+	unsafe { out.write(protocol) };
+	0
 }
 
 /// What to do after the most recent failed call on the calling thread: ask the same source
@@ -2194,8 +2197,12 @@ pub unsafe extern "C" fn moq_server_listen(
 pub unsafe extern "C" fn moq_server_addr(server: u32, dst: *mut moq_string) -> i32 {
 	ffi::enter(move || {
 		let server = ffi::parse_id(server)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().server.addr(server, dst)
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().server.addr(server)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 
@@ -2250,8 +2257,12 @@ pub extern "C" fn moq_server_close(server: u32) -> i32 {
 pub unsafe extern "C" fn moq_session_request_path(request: u32, dst: *mut moq_string) -> i32 {
 	ffi::enter(move || {
 		let request = ffi::parse_id(request)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().server.request_path(request, dst)
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().server.request_path(request)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 
@@ -2266,8 +2277,12 @@ pub unsafe extern "C" fn moq_session_request_path(request: u32, dst: *mut moq_st
 pub unsafe extern "C" fn moq_session_request_query(request: u32, dst: *mut moq_string) -> i32 {
 	ffi::enter(move || {
 		let request = ffi::parse_id(request)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().server.request_query(request, dst)
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().server.request_query(request)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 
@@ -2284,8 +2299,12 @@ pub unsafe extern "C" fn moq_session_request_query(request: u32, dst: *mut moq_s
 pub unsafe extern "C" fn moq_session_request_peer_implementation(request: u32, dst: *mut moq_string) -> i32 {
 	ffi::enter(move || {
 		let request = ffi::parse_id(request)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().server.request_peer_implementation(request, dst)
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().server.request_peer_implementation(request)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 
@@ -2674,8 +2693,12 @@ pub extern "C" fn moq_claim_free(claim: u32) -> i32 {
 pub unsafe extern "C" fn moq_broadcast_request_path(request: u32, dst: *mut moq_string) -> i32 {
 	ffi::enter(move || {
 		let request = ffi::parse_id(request)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().origin.broadcast_request_path(request, dst)
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().origin.broadcast_request_path(request)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 
@@ -3026,13 +3049,16 @@ pub unsafe extern "C" fn moq_identity_parse(text: *const c_char, text_len: usize
 pub unsafe extern "C" fn moq_identity_text(identity: u32, dst: *mut moq_string) -> i32 {
 	ffi::enter(move || {
 		let identity = ffi::parse_id(identity)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
 		let state = State::lock();
 		let text = state.origin.identity(identity)?.as_str();
-		*dst = moq_string {
+		let value = moq_string {
 			data: text.as_ptr().cast::<c_char>(),
 			len: text.len(),
 		};
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
 		Ok(())
 	})
 }
@@ -4132,8 +4158,12 @@ pub extern "C" fn moq_publish_requests_drop(dynamic: u32, start: u64, end: u64) 
 pub unsafe extern "C" fn moq_track_request_name(request: u32, dst: *mut moq_string) -> i32 {
 	ffi::enter(move || {
 		let request = ffi::parse_id(request)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().publish.track_request_name(request, dst)
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().publish.track_request_name(request)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 
@@ -4249,8 +4279,11 @@ pub extern "C" fn moq_track_request_free(request: u32) -> i32 {
 pub unsafe extern "C" fn moq_group_request_start(request: u32, dst: *mut u64) -> i32 {
 	ffi::enter(move || {
 		let request = ffi::parse_id(request)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		*dst = State::lock().publish.group_request_info(request)?.0;
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().publish.group_request_info(request)?.0;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
 		Ok(())
 	})
 }
@@ -4265,8 +4298,11 @@ pub unsafe extern "C" fn moq_group_request_start(request: u32, dst: *mut u64) ->
 pub unsafe extern "C" fn moq_group_request_priority(request: u32, dst: *mut i8) -> i32 {
 	ffi::enter(move || {
 		let request = ffi::parse_id(request)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		*dst = State::lock().publish.group_request_info(request)?.1;
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().publish.group_request_info(request)?.1;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
 		Ok(())
 	})
 }
@@ -4285,8 +4321,11 @@ pub unsafe extern "C" fn moq_group_request_priority(request: u32, dst: *mut i8) 
 pub unsafe extern "C" fn moq_group_request_frame_start(request: u32, dst: *mut u64) -> i32 {
 	ffi::enter(move || {
 		let request = ffi::parse_id(request)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		*dst = State::lock().publish.group_request_info(request)?.2;
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().publish.group_request_info(request)?.2;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
 		Ok(())
 	})
 }
@@ -4378,8 +4417,11 @@ pub unsafe extern "C" fn moq_publish_group_frame(
 pub unsafe extern "C" fn moq_publish_group_start(group: u32, dst: *mut u64) -> i32 {
 	ffi::enter(move || {
 		let group = ffi::parse_id(group)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		*dst = State::lock().publish.group_start(group)?;
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().publish.group_start(group)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
 		Ok(())
 	})
 }
@@ -4784,10 +4826,10 @@ pub unsafe extern "C" fn moq_consume_catalog(
 pub unsafe extern "C" fn moq_consume_catalog_timestamp(catalog: u32, dst: *mut moq_timestamp) -> i32 {
 	ffi::enter(move || {
 		let catalog = ffi::parse_id(catalog)?;
-		if dst.is_null() {
-			return Err(Error::InvalidPointer);
-		}
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
 		let timestamp = State::lock().consume.catalog_timestamp(catalog)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
 		unsafe { dst.write(timestamp) };
 		Ok(())
 	})
@@ -4838,8 +4880,12 @@ pub unsafe extern "C" fn moq_consume_video_config(catalog: u32, index: u32, dst:
 	ffi::enter(move || {
 		let catalog = ffi::parse_id(catalog)?;
 		let index = index as usize;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().consume.video_config(catalog, index, dst)
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().consume.video_config(catalog, index)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 
@@ -4857,11 +4903,10 @@ pub unsafe extern "C" fn moq_consume_video_config(catalog: u32, index: u32, dst:
 pub unsafe extern "C" fn moq_consume_video_enabled(catalog: u32, index: u32, dst: *mut bool) -> i32 {
 	ffi::enter(move || {
 		let catalog = ffi::parse_id(catalog)?;
-		if dst.is_null() {
-			return Err(Error::InvalidPointer);
-		}
-
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
 		let enabled = State::lock().consume.video_enabled(catalog, index as usize)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
 		unsafe { dst.write(enabled) };
 		Ok(())
 	})
@@ -4924,11 +4969,10 @@ pub unsafe extern "C" fn moq_consume_audio_config(catalog: u32, index: u32, dst:
 pub unsafe extern "C" fn moq_consume_audio_enabled(catalog: u32, index: u32, dst: *mut bool) -> i32 {
 	ffi::enter(move || {
 		let catalog = ffi::parse_id(catalog)?;
-		if dst.is_null() {
-			return Err(Error::InvalidPointer);
-		}
-
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
 		let enabled = State::lock().consume.audio_enabled(catalog, index as usize)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
 		unsafe { dst.write(enabled) };
 		Ok(())
 	})
@@ -4966,8 +5010,12 @@ pub unsafe extern "C" fn moq_consume_catalog_section_at(catalog: u32, index: u32
 	ffi::enter(move || {
 		let catalog = ffi::parse_id(catalog)?;
 		let index = index as usize;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().consume.catalog_section_at(catalog, index, dst)
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().consume.catalog_section_at(catalog, index)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 
@@ -4994,8 +5042,12 @@ pub unsafe extern "C" fn moq_consume_catalog_section(
 	ffi::enter(move || {
 		let catalog = ffi::parse_id(catalog)?;
 		let name = unsafe { ffi::parse_str(name, name_len)? };
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().consume.catalog_section_get(catalog, name, dst)
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().consume.catalog_section_get(catalog, name)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 
@@ -5108,11 +5160,10 @@ pub extern "C" fn moq_consume_audio_cancel(track: u32) -> i32 {
 pub unsafe extern "C" fn moq_consume_read(read: u32, dst: *mut moq_media_read) -> i32 {
 	ffi::enter(move || {
 		let read = ffi::parse_id(read)?;
-		if dst.is_null() {
-			return Err(Error::InvalidPointer);
-		}
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
 		let read = State::lock().consume.read(read)?;
-		// Written, not borrowed: C may pass an uninitialized struct, whose `kind` is no valid enum.
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
 		unsafe { dst.write(read) };
 		Ok(())
 	})
@@ -5252,11 +5303,10 @@ pub unsafe extern "C" fn moq_consume_track_update(track: u32, subscription: *con
 pub unsafe extern "C" fn moq_consume_track_read(read: u32, dst: *mut moq_raw_read) -> i32 {
 	ffi::enter(move || {
 		let read = ffi::parse_id(read)?;
-		if dst.is_null() {
-			return Err(Error::InvalidPointer);
-		}
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
 		let read = State::lock().consume.raw_read(read)?;
-		// Written, not borrowed: C may pass an uninitialized struct, whose `kind` is no valid enum.
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
 		unsafe { dst.write(read) };
 		Ok(())
 	})
@@ -5455,8 +5505,12 @@ pub unsafe extern "C" fn moq_consume_datagrams(
 pub unsafe extern "C" fn moq_consume_datagram(datagram: u32, dst: *mut moq_datagram) -> i32 {
 	ffi::enter(move || {
 		let datagram = ffi::parse_id(datagram)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().consume.datagram(datagram, dst)
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().consume.datagram(datagram)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 
@@ -5614,8 +5668,12 @@ pub extern "C" fn moq_consume_json_window_event_free(event: u32) -> i32 {
 pub unsafe extern "C" fn moq_consume_json_value(value: u32, dst: *mut moq_json_value) -> i32 {
 	ffi::enter(move || {
 		let value = ffi::parse_id(value)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().consume.json_value(value, dst)
+		// SAFETY: this only validates the pointer; the caller provides writable storage for one value.
+		let dst = unsafe { ffi::out_ptr(dst)? };
+		let value = State::lock().consume.json_value(value)?;
+		// SAFETY: `out_ptr` validated `dst`, and the caller guarantees it is writable.
+		unsafe { dst.write(value) };
+		Ok(())
 	})
 }
 

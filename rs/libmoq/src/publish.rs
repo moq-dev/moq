@@ -1137,13 +1137,12 @@ impl Publish {
 	}
 
 	/// The name of a requested track, borrowed from the request's storage.
-	pub fn track_request_name(&self, request: Id, dst: &mut crate::moq_string) -> Result<(), Error> {
+	pub fn track_request_name(&self, request: Id) -> Result<crate::moq_string, Error> {
 		let name = self.track_request.get(request).ok_or(Error::NotFound)?.request.name();
-		*dst = crate::moq_string {
+		Ok(crate::moq_string {
 			data: name.as_ptr().cast::<std::ffi::c_char>(),
 			len: name.len(),
-		};
-		Ok(())
+		})
 	}
 
 	/// Accept a track request as a raw track, returning a track handle like [`Self::track`].
@@ -2125,13 +2124,12 @@ impl Publish {
 		self.spawn_dynamic(dynamic, callback, driver)
 	}
 
-	pub fn datagram_request_name(&self, id: Id, dst: &mut crate::moq_string) -> Result<(), Error> {
+	pub fn datagram_request_name(&self, id: Id) -> Result<crate::moq_string, Error> {
 		let name = self.datagram_request.get(id).ok_or(Error::NotFound)?.request.name();
-		*dst = crate::moq_string {
+		Ok(crate::moq_string {
 			data: name.as_ptr().cast(),
 			len: name.len(),
-		};
-		Ok(())
+		})
 	}
 
 	pub fn datagram_request_priority(&self, id: Id) -> Result<Option<i8>, Error> {
