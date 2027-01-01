@@ -55,8 +55,9 @@ Split across four quests:
 2. The [browser port](https://github.com/kixelated/pipecat-client-web-transports/commit/15f52652a6c5f1d53d54953aa86a20787d288a29)
    is ready on `moq/0.22`. The workspace build, lint and unit tests passed.
 3. [e2e-validation.md](/quest/0.22.0/release/pipecat/e2e-validation.md)
-   (`[S]`): run real-wire headless Chromium (Playwright) E2E pairing both
-   fork branches in serve mode and relay mode once both ports are pushed.
+   (`[S]`) waits for a published 0.22.x playback fix. The paired Chromium
+   run passed except for [barge-in](https://github.com/moq-dev/moq/issues/15225)
+   in both serve and relay mode.
 4. [upstream-landing.md](/quest/0.22.0/release/pipecat/upstream-landing.md)
    (`[S]`): coordinate upstream PRs in `pipecat-ai/pipecat`,
    `pipecat-ai/pipecat-client-web-transports`, and
