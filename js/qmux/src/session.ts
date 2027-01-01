@@ -1639,13 +1639,13 @@ export class Session {
 	}
 
 	/** Reset a stream's send half, unless it already ended: fail its writable and its
-	 *  queued frame, and send RESET_STREAM with every byte that took credit.
+	 *  queued frame, and send RESET_STREAM covering the frames the scheduler took.
 	 *
 	 *  The first `reliable` bytes, already on the socket, still reach the peer's reader: a
 	 *  RESET_STREAM_AT says so to a peer that accepts one, and any other gets a plain
 	 *  RESET_STREAM behind them. */
 	#resetSend(id: Stream.Id, stream: StreamState, reason: Error, code: VarInt, reliable = 0n) {
-		const finalSize = stream.send?.reset(reason);
+		const finalSize = stream.send?.reset(reason, this.#connCredit);
 		if (finalSize === undefined) return;
 		const streamId = id.value.value;
 		try {
@@ -1752,14 +1752,14 @@ export class Session {
 			const max = this.#maxStreamPayload(id, send.offset);
 			return max < remaining ? max : remaining;
 		};
-		// The frame for the `size` bytes just claimed, which `send.offset` already counts.
 		const encode = (size: bigint) => {
 			queued = Number(size);
 			const chunk = data.subarray(sent, sent + queued);
-			return this.#encodeStream({ type: "stream", id, offset: send.offset - size, data: chunk, fin: false });
+			return this.#encodeStream({ type: "stream", id, offset: send.offset, data: chunk, fin: false });
 		};
 		// The scheduler took the queued frame: count it, and queue another while credit lasts.
 		const next = () => {
+			send.commit();
 			sent += queued;
 			stats.bytesSent += queued;
 			stats.bytesAcknowledged = stats.bytesSent;

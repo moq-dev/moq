@@ -133,13 +133,23 @@ impl Send {
 	/// the Reliable Size of the reset to send now, or `None` while a reset that may not go ahead
 	/// of its data (`!ahead`) still has data below `reliable_size` to acknowledge, after which
 	/// [`take_held_reset`](Self::take_held_reset) releases it.
-	pub(super) fn reset(&mut self, error_code: VarInt, reliable_size: u64, ahead: bool) -> Option<u64> {
+	pub(super) fn reset(
+		&mut self,
+		error_code: VarInt,
+		reliable_size: u64,
+		ahead: bool,
+		data_sent: &mut u64,
+	) -> Option<u64> {
 		use SendState::*;
 		let (DataSent { .. } | Ready) = self.state else {
 			return None;
 		};
 		debug_assert!(reliable_size <= self.pending.offset());
-		let final_size = self.pending.offset();
+		// A reset commits every byte already put on the wire (even if lost) and every
+		// byte we still promise. Return the queued tail to MAX_DATA here so other
+		// streams can use it without waiting for a round trip through the peer.
+		let final_size = self.pending.sent().max(reliable_size);
+		*data_sent -= self.pending.offset() - final_size;
 		self.truncate(reliable_size);
 		let held = match self.stopped {
 			// A quiesce sends its streams' resets together, once everything written to them arrived.
@@ -875,11 +885,8 @@ impl<'a> Stream<'a> {
 			None => 0,
 		};
 
-		// Restore the portion of the send window consumed by the data that we aren't about to
-		// send. We leave flow control alone because the peer's responsible for issuing additional
-		// credit based on the final offset communicated in the RESET_STREAM frame we send.
 		let buffered = stream.pending.buffered();
-		let send = stream.reset(error_code, reliable_size, ahead);
+		let send = stream.reset(error_code, reliable_size, ahead, &mut self.state.data_sent);
 		self.pending.drop_stream_data_blocked(self.id);
 		self.state.admission.remove(self.id, &mut stream.blocked);
 		self.state.buffered_data -= buffered - stream.pending.buffered();

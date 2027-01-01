@@ -621,7 +621,7 @@ fn plain_reset_at_skips_the_queued_prefix() {
 		panic!("expected RESET_STREAM before any data");
 	};
 	assert_eq!(reset.reliable_size, None);
-	assert_eq!(reset.final_offset, VarInt::from_u32(6));
+	assert_eq!(reset.final_offset, VarInt::from_u32(0));
 	assert_eq!(pair.client.streams().send_streams(), 0);
 }
 
@@ -652,6 +652,7 @@ fn reset_stream_at_follows_its_prefix() {
 					}
 					wire::Frame::Quic(frame::Frame::ResetStream(frame)) => {
 						let reliable = frame.reliable_size.expect("a RESET_STREAM_AT").into_inner();
+						assert_eq!(frame.final_offset.into_inner(), reliable);
 						assert!(delivered >= reliable, "reset at {reliable} ahead of {delivered} bytes");
 						reset = Some(reliable);
 					}
@@ -1327,11 +1328,11 @@ fn golden_records() {
 		pair.client.close(VarInt::from_u32(42), "bye".to_string());
 		let close = record(&mut pair.client, pair.now);
 
-		// STREAM(OFF=0, LEN, FIN) id 2 "hi"; RESET_STREAM id 6 code 5 final size 1;
+		// STREAM(OFF=0, LEN, FIN) id 2 "hi"; RESET_STREAM id 6 code 5 final size 0 (unsent "x");
 		// CONNECTION_CLOSE(application) code 42 "bye"
 		assert_eq!(
 			[stream, reset, close],
-			["0b02026869", "04060501", "1d2a03627965"],
+			["0b02026869", "04060500", "1d2a03627965"],
 			"{version:?}"
 		);
 	}

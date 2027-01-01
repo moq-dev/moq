@@ -493,6 +493,30 @@ describe("Session integration (scripted peer)", () => {
 		session.close();
 	});
 
+	test("canceling queued video releases MAX_DATA to waiting audio without a peer update", async () => {
+		const { session, peer } = connect();
+		peer.send({ type: "transport_parameters", params: peerParams({ initialMaxData: 10n }) });
+		await session.ready;
+		const video = (await session.createUnidirectionalStream()).getWriter();
+		const audio = (await session.createUnidirectionalStream()).getWriter();
+		peer.blockWrites();
+		peer.send({ type: "ping_request", sequence: 1n });
+		await settle();
+		const canceled = settleTo(video.write(new Uint8Array(10)));
+		await settle();
+		const resumed = settleTo(audio.write(new Uint8Array([1])));
+		await settle();
+		expect((await session.getStats()).creditStalls).toBe(1);
+		await video.abort(new Error("downshift"));
+		expect(await canceled).toBeInstanceOf(Error);
+		peer.unblockWrites();
+		await settle();
+		expect(peer.received().find((f) => f.type === "reset_stream")?.finalSize).toBe(0n);
+		expect(peer.received().find((f) => f.type === "stream")?.data).toEqual(new Uint8Array([1]));
+		expect(await resumed).toBeUndefined();
+		session.close();
+	});
+
 	test("aborting a close queued behind a wedged socket resets the stream", async () => {
 		const { session, peer } = connect();
 		peer.send({ type: "transport_parameters", params: peerParams() });
@@ -542,9 +566,8 @@ describe("Session integration (scripted peer)", () => {
 		const frames = peer.received().filter((f): f is Frame.Data => f.type === "stream");
 		expect(frames.length).toBe(1);
 		const reset = peer.received().find((f) => f.type === "reset_stream") as Frame.ResetStream;
-		// The second frame took credit and was queued before the abort dropped it.
-		expect(reset.finalSize).toBeGreaterThan(BigInt(frames[0].data.byteLength));
-		expect(reset.finalSize).toBeLessThanOrEqual(2n * BigInt(frames[0].data.byteLength));
+		// The first frame left the scheduler. The abort dropped the second.
+		expect(reset.finalSize).toBe(BigInt(frames[0].data.byteLength));
 		session.close();
 	});
 
