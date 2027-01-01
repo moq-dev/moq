@@ -53,6 +53,22 @@ jobs:
       - uses: ./.github/actions/nix
       - uses: ./.github/actions/rust-cache
 
+      # The count builds without mbx, so its third-party crates are cached here,
+      # once for each toolchain and week. Cargo rebuilds what the lockfile has
+      # moved since: 13 of 339 crates after four days, too few to spend another
+      # 0.6 GB of the repository's 10 GB on every new lockfile.
+      - name: Key the dependency cache
+        id: key
+        run: |
+          toolchain=$(nix develop .#rs --command just rs instructions toolchain)
+          echo "key=instructions-v1-$RUNNER_OS-$RUNNER_ARCH-$toolchain-$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Restore dependencies
+        id: dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/instructions
+          key: ${{ steps.key.outputs.key }}
+
       - name: Count
         env:
           BENCHMARKS: ${{ inputs.benchmarks }}
@@ -82,3 +98,16 @@ jobs:
         env:
           STATUS: ${{ job.status }}
           STARTED: ${{ steps.start.outputs.at }}
+
+      # Only a full count on main saves: a bisect reads main's cache, and a count
+      # of named benchmarks builds only some of the crates.
+      - name: Keep only the dependencies
+        id: trim
+        if: github.ref == 'refs/heads/main' && inputs.benchmarks == '' && steps.dependencies.outputs.cache-hit != 'true'
+        run: nix develop .#rs --command just rs instructions trim
+      - name: Save dependencies
+        if: steps.trim.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/instructions
+          key: ${{ steps.key.outputs.key }}

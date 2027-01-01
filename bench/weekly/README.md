@@ -176,6 +176,13 @@ comment-only edit. Existing nightly instruction series rebaseline at the switch
 to plain Cargo, so a one-time shift at that commit can come from the build
 change alone.
 
+The workflow caches the third-party crates of that directory, which Cargo
+reuses only when it would compile the same thing. The first full count on
+`main` of each ISO week, or on a new C or Rust toolchain (`just rs instructions
+toolchain`), builds them all and saves them, after `just rs instructions trim`
+drops the workspace's own crates and binaries. Every later run, bisects
+included, reads that cache and rebuilds only what the lockfile moved since.
+
 kuic's counted receive and send rows batch operations on warmed connections.
 The endpoint handshake row starts 64 fresh client/server pairs with plaintext
 crypto, with pair teardown outside the count. The `endpoint_tls` rows are the

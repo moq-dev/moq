@@ -2,10 +2,13 @@
 # Count the deterministic benches' instructions under SwoleSim, swole's own
 # simulator, as the nightly Instructions workflow does (x86-64 Linux).
 #
-# Usage: sh/rs/instructions.sh run|compare <base>|fingerprint [swole options], or inspect <benchmark> [<base>]
+# Usage: sh/rs/instructions.sh run|compare <base>|fingerprint [swole options], inspect <benchmark> [<base>], or toolchain|trim
 #
 # `inspect` shows which functions and source lines hold one benchmark's count, or what moved it from
 # <base>, built as `run` and `compare` build it.
+#
+# CI keeps the third-party crates of a count between runs: `toolchain` names what compiled them, which
+# no other toolchain may reuse, and `trim` leaves only them in the target directory.
 #
 # With `--benchmarks <file>`, Cargo builds only the bench targets its names live in, since each
 # name starts with its target's file (`rs/<package>/benches/<target>.rs::`), so a bisect step
@@ -14,10 +17,14 @@
 # so Cargo resolves the same features, and the targets link the same code, as a full count's.
 set -euo pipefail
 
-usage="usage: sh/rs/instructions.sh run|compare <base>|fingerprint [swole options], or inspect <benchmark> [<base>]"
+usage="usage: sh/rs/instructions.sh run|compare <base>|fingerprint [swole options], inspect <benchmark> [<base>], or toolchain|trim"
 command=${1:?$usage}
 
 bench=(nix run .#swole --)
+
+# Cargo can treat artifacts left by the mbx shim as fresh after MBX_DISABLE.
+# Keep plain builds separate from prior instruction runs and ordinary benches.
+target_dir=${CARGO_TARGET_DIR:-target}/instructions
 
 # swole's `sim` counts under SwoleSim; `run` counts this commit and `compare <base>` both sides.
 shift
@@ -27,6 +34,36 @@ case "$command" in
         echo "$usage"
         echo "Options are swole sim's, below:"
         exec "${bench[@]}" --help
+        ;;
+    toolchain)
+        # Cargo notices another rustc, but not another C toolchain, which links the build scripts and proc
+        # macros it would reuse and compiles any C.
+        : "${NIX_CC:?toolchain runs in the dev shell}"
+        sysroot=$(rustc --print sysroot)
+        printf '%s\n' "$NIX_CC" "$sysroot" | sha256sum | cut -c1-16
+        exit
+        ;;
+    trim)
+        # A new checkout's modification times make every workspace crate stale, so a later run reuses none.
+        # `cargo clean --workspace` also drops a third-party crate that shares a workspace target's name,
+        # such as `log`, and so rebuilds all that use it. A unit's hash ends the name of each of its files.
+        members=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[].name')
+        declare -A member
+        for name in $members; do member[$name]=1; done
+        built=$target_dir/release dropped=0
+        for unit in "$built"/.fingerprint/*; do
+            name=${unit##*/} hash=${unit##*-}
+            name=${name%-*}
+            [[ -n ${member[$name]:-} ]] || continue
+            rm -rf "$unit" "$built/build/$name-$hash" "$built"/deps/*-"$hash" "$built"/deps/*-"$hash".*
+            dropped=$((dropped + 1))
+        done
+        if ((dropped == 0)); then
+            echo "instructions.sh: $built holds no workspace crate to trim" >&2
+            exit 1
+        fi
+        echo "trimmed $dropped workspace builds"
+        exit
         ;;
     run | compare | inspect) ;;
     *)
@@ -122,9 +159,7 @@ if ((${#benches[@]} == 0)); then
     exit 1
 fi
 
-# Cargo can treat artifacts left by the shim as fresh after MBX_DISABLE.
-# Keep plain builds separate from prior instruction runs and ordinary benches.
-cargo=(--locked --target-dir "${CARGO_TARGET_DIR:-target}/instructions")
+cargo=(--locked --target-dir "$target_dir")
 features_list=()
 for package in $(printf '%s\n' "${packages[@]}" | sort -u); do
     cargo+=(-p "$package")
