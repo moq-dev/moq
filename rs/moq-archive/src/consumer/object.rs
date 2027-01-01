@@ -60,7 +60,7 @@ fn weight(size: u64) -> u64 {
 
 /// Why a read of an object the store lists failed.
 #[derive(Debug)]
-pub(super) enum Fault {
+pub(crate) enum Fault {
 	/// The store didn't deliver it, and may once asked again.
 	Store(Error),
 	/// What it delivered is no object of the layout, however often it is read.
@@ -179,6 +179,42 @@ fn split(table: &Table, positions: ops::Range<usize>, bytes: Bytes, at: u64) -> 
 		.collect()
 }
 
+/// The table of the object at `path`, which is at most `limit` bytes, and the object's first bytes
+/// it was decoded from: all of them if `whole`, or a prefix never longer than [`CEILING`].
+pub(crate) async fn table<S: ObjectStore>(
+	store: &S,
+	path: &Path,
+	timed: bool,
+	whole: bool,
+	limit: u64,
+) -> std::result::Result<(Table, BytesMut), Fault> {
+	let mut held = BytesMut::new();
+	let mut next = TABLE_READ;
+	loop {
+		let from = held.len() as u64;
+		let to = from.saturating_add(next).min(CEILING);
+		if from == to {
+			return Err(Fault::Malformed(Error::Table));
+		}
+		let options = GetOptions {
+			range: (!whole).then_some(GetRange::Bounded(from..to)),
+			..Default::default()
+		};
+		let got = store.get_opts(path, options).await?;
+		let size = got.meta.size;
+		if size > limit || got.range.end > CEILING {
+			return Err(Fault::Malformed(Error::Table));
+		}
+		held.extend_from_slice(&got.bytes().await?);
+		match Table::decode(&held, size, timed).map_err(Fault::Malformed)? {
+			Some(table) => return Ok((table, held)),
+			// The store cut the object short of the size it states.
+			None if held.len() as u64 == from => return Err(Fault::Store(Error::Table)),
+			None => next = held.len() as u64,
+		}
+	}
+}
+
 /// The table of the object at `path`, from the cache or a ranged GET, checked against the key it is
 /// listed under. `whole` says the caller goes on to every payload, so a miss reads them with it.
 /// `None` once the object is gone.
@@ -218,35 +254,7 @@ async fn open_indexed<S: ObjectStore>(
 		Ok(Cached::Group(_)) => unreachable!("a table's key holds a table"),
 		Err(missing) => missing,
 	};
-	let mut held = BytesMut::new();
-	let mut next = TABLE_READ;
-	let table = loop {
-		let from = held.len() as u64;
-		let options = GetOptions {
-			range: (!whole).then_some(GetRange::Bounded(from..from.saturating_add(next))),
-			..Default::default()
-		};
-		let got = shared.store.inner().get_opts(path, options).await?;
-		let size = got.meta.size;
-		if size > CEILING || held.len() as u64 > CEILING {
-			return Err(Fault::Malformed(Error::Table));
-		}
-		let bytes = got.bytes().await?;
-		let total = held
-			.len()
-			.checked_add(bytes.len())
-			.ok_or(Fault::Malformed(Error::Table))?;
-		if total as u64 > CEILING {
-			return Err(Fault::Malformed(Error::Table));
-		}
-		held.extend_from_slice(&bytes);
-		match Table::decode(&held, size, timed).map_err(Fault::Malformed)? {
-			Some(table) => break table,
-			// The store cut the object short of the size it states.
-			None if held.len() as u64 == from => return Err(Fault::Store(Error::Table)),
-			None => next = held.len() as u64,
-		}
-	};
+	let (table, held) = table(shared.store.inner(), path, timed, whole, CEILING).await?;
 	let found = table.start().map_err(Fault::Malformed)?;
 	if (found.group, found.frame) != start {
 		return Err(Fault::Malformed(Error::Path(path.to_string())));

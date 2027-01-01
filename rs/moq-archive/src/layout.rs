@@ -226,20 +226,9 @@ impl Object {
 		self.entries.first()?.frames.first()?.timestamp
 	}
 
-	/// Where recording resumes: after the last frame or, if its end is known, after its group.
+	/// As [`Table::next`].
 	pub(crate) fn next(&self) -> Result<Position> {
-		let last = self.entries.last().ok_or(Error::Empty)?;
-		if last.end.is_some() {
-			return Ok(Position::group(last.sequence + 1));
-		}
-		let first = match self.entries.len() {
-			1 => self.frame_start,
-			_ => 0,
-		};
-		Ok(Position::new(
-			last.sequence,
-			first.checked_add(last.frames.len() as u64).ok_or(Error::Overflow)?,
-		))
+		self.table().next()
 	}
 
 	/// The version, first frame index, entry table, optional v3 skip table, and payloads in order.
@@ -291,6 +280,7 @@ impl Object {
 
 	/// Decode a whole object, its table before slicing any payload; `timed` is whether the track's
 	/// `.info` declares a timescale, which says whether each frame stores a timestamp.
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn decode(mut buf: impl Buf, timed: bool) -> Result<Self> {
 		let bytes = buf.copy_to_bytes(buf.remaining());
 		let table = Table::decode(&bytes, bytes.len() as u64, timed)?.ok_or(Error::Table)?;
@@ -467,6 +457,19 @@ impl Table {
 			group: first.sequence,
 			frame: self.frame_start,
 		})
+	}
+
+	/// Where recording resumes: after the last frame or, if its end is known, after its group.
+	pub(crate) fn next(&self) -> Result<Position> {
+		let last = self.entries.last().ok_or(Error::Empty)?;
+		if last.end.is_some() {
+			return Ok(Position::group(last.sequence + 1));
+		}
+		let first = self.first(self.entries.len() - 1);
+		Ok(Position::new(
+			last.sequence,
+			first.checked_add(last.frames.len() as u64).ok_or(Error::Overflow)?,
+		))
 	}
 
 	/// The index within its group of the first frame of the entry at `position`.

@@ -17,6 +17,7 @@ A recorder follows announcements under a prefix, discovers each broadcast's trac
 - **Stream tracks only**: unreliable datagram tracks are live-only and not recorded. Referenced sibling broadcasts (catalog `include`) must be recorded separately.
 - **Optional DVR pruning**: configure a retention window (`--retention 1h`) to delete old objects continuously while recording, or use bucket lifecycle rules for cold expiry (when using lifecycle rules on long recordings, configure `moq_archive::producer::Config::info_refresh` well below the lifecycle window so each track's `.info` object is rewritten periodically; this is best-effort because expiry order is not guaranteed and a crash can leave `.info` behind by up to one interval, causing consumers to skip the track if `.info` expires first).
 - **Conditional create**: writes use `If-None-Match: *` by default so two recorders cannot corrupt the same prefix (stores without conditional PUT, such as Backblaze B2, require `moq_archive::producer::Config::exclusive` in Rust).
+- **Bounded memory**: each track builds an object of up to 32 MiB in memory, so a Rust host recording many broadcasts should share one `moq_archive::producer::budget::Budget` between its producers through `Config::budget`. It limits all of them together, each group the host names, and each producer. A track at its limit stores its object early, then waits to read on, and the recording has a gap only if the source's cache evicts what it has yet to read.
 
 ## Serve from a host
 

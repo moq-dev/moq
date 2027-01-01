@@ -263,9 +263,41 @@ impl Cursor {
 		})))
 	}
 
+	/// The next complete frame's size and timestamp, as [`Self::poll_read_frame`] would return it,
+	/// leaving the frame where it is: nothing is inflated, buffered, or counted as read.
+	pub(super) fn poll_peek_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Info>>> {
+		if self.capped() {
+			return Poll::Ready(Ok(None));
+		}
+		if let Some(info) = self.prefetch.peek() {
+			return Poll::Ready(Ok(Some(info)));
+		}
+		let (index, raw) = (self.index, self.raw);
+		// Every frame below was handed out: a shed may take them.
+		self.at(index);
+		let stall = &mut self.stall;
+		Poll::Ready(
+			match ready!(self.state.poll(waiter, |state| {
+				let peeked = state.peek_frame(index, raw)?;
+				if peeked.is_some() {
+					return Poll::Ready(Ok(peeked));
+				}
+				if state.partial.is_some() {
+					*stall = Stall::Partial;
+				}
+				state.poll_terminal(index).map_ok(|()| None)
+			})) {
+				Ok(res) => res,
+				Err(state) => Err(state.outcome.error().cloned().unwrap_or(Error::Dropped)),
+			},
+		)
+	}
+
+	/// Read the next complete frame, buffering at most `batch` frames with it included.
 	pub(super) fn poll_read_frame<T>(
 		&mut self,
 		waiter: &kio::Waiter,
+		batch: usize,
 		stats: &mut stats::Meter,
 		take: impl Fn(&mut Prefetch) -> Option<T> + Copy,
 	) -> Poll<Result<Option<T>>> {
@@ -283,7 +315,7 @@ impl Cursor {
 		let index = self.index;
 		// Never buffer past the cap: `end_at` can be raised later, and those frames must
 		// come from the shared state then, not from a batch drained under the old cap.
-		let frames = self.end.map_or(usize::MAX, |end| end.saturating_sub(index));
+		let frames = self.end.map_or(batch, |end| end.saturating_sub(index).min(batch));
 
 		// Every frame below the batch was handed out: a shed may take them.
 		self.at(index);

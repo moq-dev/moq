@@ -12,7 +12,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
 	CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
-	PutMultipartOptions, PutOptions, PutPayload, PutResult,
+	PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 
 /// One call made against a [`Mock`].
@@ -27,6 +27,57 @@ pub(crate) enum Op {
 		prefix: String,
 		offset: Option<String>,
 	},
+}
+
+/// Checks the bytes a recorder holds for the store, however it accounts for them itself.
+#[derive(Clone)]
+struct Audit(Arc<dyn Fn(u64) + Send + Sync>);
+
+impl std::fmt::Debug for Audit {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("Audit")
+	}
+}
+
+/// Bytes counted in [`State::held`] until the call holding them ends.
+struct Holding<'a> {
+	mock: &'a Mock,
+	path: String,
+}
+
+impl Drop for Holding<'_> {
+	fn drop(&mut self) {
+		self.mock.state().held.remove(&self.path);
+	}
+}
+
+/// A multipart upload, logged as one PUT once it completes.
+#[derive(Debug)]
+struct Upload {
+	mock: Mock,
+	path: String,
+	inner: Box<dyn MultipartUpload>,
+}
+
+#[async_trait::async_trait]
+impl MultipartUpload for Upload {
+	fn put_part(&mut self, data: PutPayload) -> UploadPart {
+		if self.mock.state().fail_puts.iter().any(|p| self.path.contains(p)) {
+			return Box::pin(async { Err(unsupported("put part")) });
+		}
+		self.inner.put_part(data)
+	}
+
+	async fn complete(&mut self) -> object_store::Result<PutResult> {
+		self.mock.log(Op::Put(self.path.clone()));
+		self.mock.state().held.remove(&self.path);
+		self.inner.complete().await
+	}
+
+	async fn abort(&mut self) -> object_store::Result<()> {
+		self.mock.state().held.remove(&self.path);
+		self.inner.abort().await
+	}
 }
 
 #[derive(Debug, Default)]
@@ -59,6 +110,14 @@ struct State {
 	/// GETs of a missing key are refused rather than reported Not Found, as under a key scoped to
 	/// a prefix.
 	deny_missing: bool,
+	/// Called at every PUT and GET with [`Self::held`]'s total.
+	audit: Option<Audit>,
+	/// The bytes a recorder holds for each key it is writing, or read back and has yet to write.
+	held: HashMap<String, u64>,
+	/// How long a PUT whose path contains the pattern takes.
+	put_delay: Option<(String, Duration)>,
+	/// Store each object's size in its place.
+	discard: bool,
 	/// When each key was last PUT through this mock, which [`Mock::expire`] ages.
 	uploaded: HashMap<Path, (kio::clock::Instant, Option<kio::clock::Wall>)>,
 }
@@ -90,6 +149,37 @@ impl Mock {
 			inner: self.inner.clone(),
 			state: Default::default(),
 			hold: Arc::new(tokio::sync::Notify::new()),
+		}
+	}
+
+	/// Call `audit` at every PUT and GET with the bytes held for all of them: each PUT's payload
+	/// until it settles, and each object read back until it is PUT again.
+	pub fn audit(&self, audit: impl Fn(u64) + Send + Sync + 'static) -> &Self {
+		self.state().audit = Some(Audit(Arc::new(audit)));
+		self
+	}
+
+	/// Make every PUT whose path contains `pattern` take `delay`.
+	pub fn delay_puts(&self, pattern: &str, delay: Duration) -> &Self {
+		self.state().put_delay = Some((pattern.to_string(), delay));
+		self
+	}
+
+	/// Store only each object's size, so a test can record more than it holds.
+	pub fn discard(&self) -> &Self {
+		self.state().discard = true;
+		self
+	}
+
+	/// Count `bytes` as held for `path`, and audit the total.
+	fn hold(&self, path: &Path, bytes: u64) {
+		let (audit, total) = {
+			let mut state = self.state();
+			state.held.insert(path.to_string(), bytes);
+			(state.audit.clone(), state.held.values().sum())
+		};
+		if let Some(Audit(audit)) = audit {
+			audit(total);
 		}
 	}
 
@@ -153,7 +243,8 @@ impl Mock {
 		let copy = Arc::new(InMemory::new());
 		let mut listing = self.inner.list(None);
 		while let Some(meta) = listing.try_next().await.unwrap() {
-			copy.put(&meta.location, PutPayload::new()).await.unwrap();
+			let object = self.inner.get(&meta.location).await.unwrap().bytes().await.unwrap();
+			copy.put(&meta.location, object.into()).await.unwrap();
 		}
 		self.state().snapshot = Some(copy);
 	}
@@ -342,6 +433,22 @@ impl ObjectStore for Mock {
 		opts: PutOptions,
 	) -> object_store::Result<PutResult> {
 		self.log(Op::Put(location.to_string()));
+		self.hold(location, payload.content_length() as u64);
+		let _held = Holding {
+			mock: self,
+			path: location.to_string(),
+		};
+		let (delay, discard) = {
+			let state = self.state();
+			let delay = state.put_delay.clone();
+			(
+				delay.filter(|(pattern, _)| location.as_ref().contains(pattern)),
+				state.discard,
+			)
+		};
+		if let Some((_, delay)) = delay {
+			kio::clock::sleep(delay).await;
+		}
 		if self.state().fail_puts.iter().any(|p| location.as_ref().contains(p)) {
 			return Err(unsupported("put"));
 		}
@@ -357,6 +464,10 @@ impl ObjectStore for Mock {
 			return Err(unsupported("conditional put"));
 		}
 		self.wait_held(location).await;
+		let payload = match discard {
+			true => PutPayload::from(format!("{}", payload.content_length())),
+			false => payload,
+		};
 		let put = self.inner.put_opts(location, payload, opts).await?;
 		self.state().uploaded.insert(
 			location.clone(),
@@ -381,7 +492,11 @@ impl ObjectStore for Mock {
 		location: &Path,
 		opts: PutMultipartOptions,
 	) -> object_store::Result<Box<dyn MultipartUpload>> {
-		self.inner.put_multipart_opts(location, opts).await
+		Ok(Box::new(Upload {
+			mock: self.clone(),
+			path: location.to_string(),
+			inner: self.inner.put_multipart_opts(location, opts).await?,
+		}))
 	}
 
 	async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
@@ -407,6 +522,8 @@ impl ObjectStore for Mock {
 			}
 			got => {
 				if let Ok(got) = &got {
+					// Until the PUT that follows settles.
+					self.hold(location, got.range.end - got.range.start);
 					let download = (location.to_string(), got.range.clone());
 					self.state().downloads.push(download);
 				}

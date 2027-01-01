@@ -20,6 +20,10 @@ broadcast.
 broadcast to a successor under a fresh prefix, start it there with
 `producer::Config::with_starts`.
 
+A host running many producers can bound the memory they hold together, per
+group, and each with `producer::Config::with_budget`. At its limit a track
+stores what it has and waits to read on.
+
 `Consumer` serves a stored prefix back as an ordinary broadcast: every track,
 the archived catalog included, with its original groups, frames, timescale,
 and priority. Each track is live from its newest stored group, older groups

@@ -1329,6 +1329,7 @@ impl Handle {
 			stats: stats::Meter::default(),
 			expiry: None,
 			expired: false,
+			single: false,
 			lapse: Lapse::Off,
 			adopted: false,
 			carry: None,

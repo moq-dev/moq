@@ -89,6 +89,11 @@ pub enum Error {
 	/// would rewrite without pause.
 	#[error("info refresh interval is zero")]
 	InfoRefresh,
+
+	/// A share of a [`producer::budget::Limits`](crate::producer::budget::Limits) is below
+	/// [`MIN`](crate::producer::budget::MIN), so it could never admit the largest object.
+	#[error("a budget share of {0} bytes is below the {min} byte minimum", min = crate::producer::budget::MIN)]
+	Budget(u64),
 }
 
 impl From<object_store::Error> for Error {

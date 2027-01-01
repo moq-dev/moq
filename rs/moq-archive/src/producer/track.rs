@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::ops;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,11 +14,12 @@ use moq_net::{Timescale, group};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
+use super::budget::{Charge, Claim};
 use super::resume::Resumed;
 use super::{Config, Held, Recorded, Shared};
 use crate::layout::{self, End, Entry, Frame, Object, SkipRecord, SkipSet};
 use crate::store::{Stop, WriteResult};
-use crate::{Error, ID_MAX, Info, Result};
+use crate::{Error, ID_MAX, Info, Result, Store};
 
 /// Record each run of the track `name` reported through `queue`, until the queue closes with the
 /// broadcast's listing or a finish. Reports the last run's clean end, none when it stopped
@@ -55,13 +56,20 @@ pub(super) async fn record<S: ObjectStore>(
 	})
 }
 
-/// One of a track's newest stored objects.
-struct Newest {
-	start: layout::Start,
-	/// Its stored bytes, kept to rewrite it under refresh while the track is subscribed. A
-	/// resumed one is read at its first rewrite, and none is kept without refresh or once the
-	/// track's subscription ended, when each rewrite reads it back instead.
-	bytes: Option<Bytes>,
+/// One of a track's newest stored objects, which each refresh reads back to rewrite.
+#[derive(Clone, Copy)]
+pub(super) struct Newest {
+	pub start: layout::Start,
+	/// Its stored size.
+	pub size: u64,
+}
+
+/// A write owed to the store.
+struct Put {
+	path: Path,
+	bytes: Bytes,
+	/// What holding `bytes` costs, released once the write settles.
+	_charge: Charge,
 }
 
 /// A track's stored properties and when they were last written.
@@ -119,7 +127,11 @@ struct Track<S> {
 	/// Arrival of the oldest unstored skip in `skips`.
 	skips_unstored: Option<Instant>,
 	/// Writes owed to the store, in order.
-	puts: Vec<(Path, Bytes)>,
+	puts: Vec<Put>,
+	/// What `object` and `skips` cost together.
+	held: Charge,
+	/// The track's place in line for the next frame, only ever while it holds nothing else.
+	claim: Option<Claim>,
 	end: Option<End>,
 	/// Whether an earlier session stored an `end` that a run continuing the track must delete,
 	/// or that an expired track left behind, which goes before `.info` is created.
@@ -171,14 +183,20 @@ impl Building {
 		size_of::<Object>() + self.payload + self.table + self.skips.len() * SKIP
 	}
 
+	/// How much `bytes` grows by with a frame of `size` bytes of group `sequence`.
+	fn growth(&self, sequence: u64, size: usize) -> usize {
+		let boundary = self.object.entries.last().is_none_or(|last| last.sequence != sequence);
+		size_of::<Frame>() + size + if boundary { size_of::<Entry>() } else { 0 }
+	}
+
 	/// Cut before a group's first frame, once there is enough payload and time. The clock says
 	/// nothing about keyframes, so only the ceiling here and the flush deadline split a group.
 	fn cut_before(
 		&self,
 		sequence: u64,
 		index: u64,
-		frame: &Frame,
-		now: Instant,
+		size: usize,
+		timestamp: Option<u64>,
 		scale: Option<Timescale>,
 		config: &Config,
 	) -> bool {
@@ -187,16 +205,15 @@ impl Building {
 		if boundary && index != 0 {
 			return true;
 		}
-		let extra = size_of::<Frame>() + frame.payload.len() + if boundary { size_of::<Entry>() } else { 0 };
-		if self.bytes() + extra > CEILING {
+		if self.bytes() + self.growth(sequence, size) > CEILING {
 			return true;
 		}
 		if !boundary || self.payload < TARGET {
 			return false;
 		}
 		// Wall time advances even if timestamps stall or the track is untimed.
-		now.saturating_duration_since(self.opened) >= config.duration
-			|| matches!((scale, self.object.timestamp(), frame.timestamp), (Some(scale), Some(first), Some(pts))
+		kio::clock::now().saturating_duration_since(self.opened) >= config.duration
+			|| matches!((scale, self.object.timestamp(), timestamp), (Some(scale), Some(first), Some(pts))
 				if pts.saturating_sub(first) >= units(config.duration, scale))
 	}
 }
@@ -204,6 +221,8 @@ impl Building {
 enum Event {
 	Skip(ops::Range<u64>),
 	Frame(u64, moq_net::Result<Option<moq_net::frame::Frame>>),
+	/// The next frame has to wait until what the track holds is stored.
+	Full,
 	Next(moq_net::Result<Option<group::Consumer>>),
 	Timer,
 	Finish,
@@ -216,6 +235,7 @@ impl<S: ObjectStore> Track<S> {
 		// Groups before a configured start are another archive's, so the subscription begins
 		// there until this prefix stores a position of its own.
 		let start = shared.config.starts.get(name).copied().map(Position::group);
+		let held = Charge::new(shared.share.clone());
 		let mut track = Self {
 			shared,
 			name: name.to_string(),
@@ -238,6 +258,8 @@ impl<S: ObjectStore> Track<S> {
 			skips: SkipSet::default(),
 			skips_unstored: None,
 			puts: Vec::new(),
+			held,
+			claim: None,
 			end: None,
 			stored_end: false,
 		};
@@ -265,11 +287,7 @@ impl<S: ObjectStore> Track<S> {
 		track.end = stored.end;
 		track.next = stored.next.or(track.next);
 		track.reached = stored.next;
-		track.newest = stored
-			.newest
-			.into_iter()
-			.map(|start| Newest { start, bytes: None })
-			.collect();
+		track.newest = stored.newest;
 		track.newest_last = stored.flushed_high;
 		track.flushed_high = stored.flushed_high;
 		track.next_skip = stored.next_skip;
@@ -316,25 +334,22 @@ impl<S: ObjectStore> Track<S> {
 	/// to the newest, or `None` once the listing ended or a finish closed the queue.
 	///
 	/// A track idles only before its first run or once its subscription ended (finished, removed,
-	/// or refused), so nothing new arrives until it is listed again. Its newest objects' bytes are
-	/// released meanwhile, and each refresh reads them back, so retired tracks hold no payloads.
+	/// or refused), so nothing new arrives until it is listed again.
 	async fn idle(&mut self, queue: &kio::Queue<moq_net::track::Info>) -> WriteResult<Option<moq_net::track::Info>> {
-		for newest in &mut self.newest {
-			newest.bytes = None;
-		}
+		let mut timer = Timer::default();
 		loop {
-			let mut timer = [self.prune_at(), self.refresh_at(kio::clock::now())]
-				.into_iter()
-				.flatten()
-				.min()
-				.map(|at| Box::pin(kio::clock::sleep_until(at)));
 			// The queue first: once it closes, the broadcast ended or a finish asked, and nothing
 			// is refreshed anymore.
 			let popped = kio::wait(|waiter| {
 				if let Poll::Ready(popped) = queue.poll_pop(waiter) {
 					return Poll::Ready(Some(popped));
 				}
-				ready_at(&mut timer, waiter).map(|()| None)
+				// A finish closes the queue next.
+				if self.shared.poll_finish(waiter).is_ready() {
+					return Poll::Pending;
+				}
+				let due = [self.prune_at(), self.refresh_at(kio::clock::now())];
+				timer.poll(due, waiter).map(|()| None)
 			})
 			.await;
 			match popped {
@@ -342,7 +357,7 @@ impl<S: ObjectStore> Track<S> {
 				Some(Err(kio::Closed)) => return Ok(None),
 				None => {
 					self.prune().await?;
-					self.refresh(false).await?;
+					self.refresh().await?;
 				}
 			}
 		}
@@ -399,8 +414,12 @@ impl<S: ObjectStore> Track<S> {
 	}
 
 	/// When a refresh is due: an interval after the oldest write among `.info` and the newest
-	/// objects, or `now` when one's age is unknown.
+	/// objects, or `now` when one's age is unknown. Not while a frame is in line for room, which
+	/// would lose its place to each refresh: the refresh gets in line once that frame is read.
 	fn refresh_at(&self, now: Instant) -> Option<Instant> {
+		if self.claim.is_some() {
+			return None;
+		}
 		let interval = self.shared.config.info_refresh?;
 		let properties = self.info.as_ref()?;
 		let oldest = match self.newest.is_empty() {
@@ -414,17 +433,44 @@ impl<S: ObjectStore> Track<S> {
 	/// [`Config::info_refresh`](super::Config::info_refresh) says they are due, so a track keeps
 	/// them, idle or not. Each rewrite is the exact stored bytes, so `.info` keeps every member
 	/// they hold, even ones a newer writer added; neither `.info` nor an object ever changes for
-	/// its key, so a rewrite replaces nothing. A newest object without bytes is read back, and
-	/// kept for the next rewrite only when `retain`.
+	/// its key, so a rewrite replaces nothing. Each object is read back from the store for it, in
+	/// room charged beforehand.
 	///
 	/// A store failure is logged and waits out an interval like a success, so it neither stops
 	/// the track's recording nor leaves the timer due.
-	async fn refresh(&mut self, retain: bool) -> WriteResult<()> {
+	async fn refresh(&mut self) -> WriteResult<()> {
 		let now = kio::clock::now();
-		if !self.refresh_at(now).is_some_and(|at| at <= now) {
+		if !self.refresh_due(now) {
 			return Ok(());
 		}
-		match self.rewrite(now, retain).await {
+		let charge = match self.shared.share.try_charge(self.reread()) {
+			Some(charge) => charge,
+			None => {
+				// Wait only while holding nothing. What this stores may supersede what was due.
+				self.close()?;
+				self.flush_skips(now)?;
+				self.write().await?;
+				if !self.refresh_due(now) {
+					return Ok(());
+				}
+				let mut claim = self.shared.share.claim(self.reread());
+				let charge = kio::wait(|waiter| {
+					if self.shared.poll_finish(waiter).is_ready() {
+						return Poll::Ready(None);
+					}
+					claim.poll(waiter).map(Some)
+				})
+				.await;
+				match charge {
+					Some(charge) => charge,
+					// Nothing is refreshed past a finish.
+					None => return Ok(()),
+				}
+			}
+		};
+		let done = self.rewrite(kio::clock::now()).await;
+		drop(charge);
+		match done {
 			Err(Stop::Track(err)) => {
 				tracing::warn!(track = %self.name, %err, "archive refresh failed");
 				// From the failure, not the attempt: the store's own retries can outlast an interval.
@@ -439,26 +485,24 @@ impl<S: ObjectStore> Track<S> {
 		}
 	}
 
+	fn refresh_due(&self, now: Instant) -> bool {
+		self.refresh_at(now).is_some_and(|at| at <= now)
+	}
+
+	/// The most a refresh holds: it rewrites the newest objects one at a time.
+	fn reread(&self) -> usize {
+		let costs = self.newest.iter().map(|newest| Store::<S>::rewrite_cost(newest.size));
+		costs.max().unwrap_or(0)
+	}
+
 	/// Rewrite `.info` and the newest objects, as [`refresh`](Self::refresh) does once due.
-	async fn rewrite(&mut self, now: Instant, retain: bool) -> WriteResult<()> {
+	async fn rewrite(&mut self, now: Instant) -> WriteResult<()> {
 		// `.info` first: a crash between leaves the objects older, so they expire before the
 		// `.info` that vouches for them, never after it.
 		self.rewrite_info(now).await?;
-		let store = self.shared.store.inner();
-		let newest_start = self.newest.last().map(|newest| newest.start);
-		for newest in &mut self.newest {
+		for newest in &self.newest {
 			let path = crate::path::push(&self.dir, &newest.start.name()?)?;
-			let bytes = match &newest.bytes {
-				Some(bytes) => bytes.clone(),
-				None => {
-					let bytes = store.get(&path).await?.bytes().await?;
-					if retain && Some(newest.start) == newest_start {
-						newest.bytes = Some(bytes.clone());
-					}
-					bytes
-				}
-			};
-			store.put(&path, PutPayload::from(bytes)).await?;
+			self.shared.store.rewrite(&path, newest.size).await?;
 		}
 		self.newest_written = Some(now);
 		Ok(())
@@ -547,23 +591,15 @@ impl<S: ObjectStore> Track<S> {
 		let mut skips_open = self.writes_skips();
 		// Whether the groups ended with an error, or a finish stopped reading them.
 		let mut stopped = false;
+		let mut timer = Timer::default();
 		loop {
 			self.flush_due(kio::clock::now())?;
+			self.recharge();
 			self.write().await?;
 			// After the owed writes, so every newest object it rewrites is stored already.
-			self.refresh(true).await?;
+			self.refresh().await?;
 			self.prune().await?;
 
-			let mut timer = [
-				self.flush_at(),
-				self.skips_flush_at(),
-				self.prune_at(),
-				self.refresh_at(kio::clock::now()),
-			]
-			.into_iter()
-			.flatten()
-			.min()
-			.map(|at| Box::pin(kio::clock::sleep_until(at)));
 			let event = kio::wait(|waiter| {
 				// Ahead of every read: nothing read after the finish is stored.
 				if self.shared.poll_finish(waiter).is_ready() {
@@ -578,9 +614,8 @@ impl<S: ObjectStore> Track<S> {
 				}
 				match current.as_mut() {
 					Some(current) => {
-						let index = current.index();
-						if let Poll::Ready(frame) = current.poll_read_frame(waiter) {
-							return Poll::Ready(Event::Frame(index, frame));
+						if let Poll::Ready(event) = self.poll_frame(current, waiter) {
+							return Poll::Ready(event);
 						}
 					}
 					None => {
@@ -590,7 +625,14 @@ impl<S: ObjectStore> Track<S> {
 						}
 					}
 				}
-				ready_at(&mut timer, waiter).map(|()| Event::Timer)
+				// After the reads, which settle whether a frame in line puts off the refresh.
+				let due = [
+					self.flush_at(),
+					self.skips_flush_at(),
+					self.prune_at(),
+					self.refresh_at(kio::clock::now()),
+				];
+				timer.poll(due, waiter).map(|()| Event::Timer)
 			})
 			.await;
 
@@ -598,6 +640,9 @@ impl<S: ObjectStore> Track<S> {
 			match event {
 				Event::Skip(run) => self.record_skip(run, now)?,
 				Event::Frame(index, read) => self.frame(&mut current, index, read, now)?,
+				// Skips of their own only once no object is left to make room with.
+				Event::Full if self.object.is_some() => self.close()?,
+				Event::Full => self.flush_skips(now)?,
 				// A time start names the containing group, so a resumed read can hand back the group
 				// it last stored whole, keyed below where it resumes: that group is already stored.
 				Event::Next(Ok(Some(group))) if self.next.is_some_and(|next| group.start < next.group) => {}
@@ -622,6 +667,9 @@ impl<S: ObjectStore> Track<S> {
 			}
 		}
 
+		// Nothing is read from here on, so the next frame's place in line goes to another track.
+		self.claim = None;
+
 		// A track that stopped without finishing stores no end. A finish marks it later, where
 		// storage reached.
 		let end = match stopped {
@@ -637,6 +685,7 @@ impl<S: ObjectStore> Track<S> {
 			while let Poll::Ready(Some(run)) = ordered.poll_next_skip(&noop) {
 				self.record_skip(run, now)?;
 				self.flush_due(now)?;
+				self.recharge();
 				self.write().await?;
 			}
 		}
@@ -644,6 +693,73 @@ impl<S: ObjectStore> Track<S> {
 		self.flush_skips(kio::clock::now())?;
 		self.write().await?;
 		Ok(end)
+	}
+
+	/// Read the next frame of `group` once its payload is charged for, or ask to store what the
+	/// track holds first, when the frame has to start another object or finds no room.
+	///
+	/// A track waits in line only while it holds nothing: one that kept its object while waiting
+	/// could keep the room from the track ahead of it, which waits on it in turn.
+	fn poll_frame(&mut self, group: &mut group::Consumer, waiter: &kio::Waiter) -> Poll<Event> {
+		let index = group.index();
+		let next = match group.poll_peek_frame(waiter) {
+			Poll::Ready(Ok(Some(next))) => next,
+			ended => {
+				// Nothing to take a place in line for.
+				self.claim = None;
+				return ended.map(|ended| Event::Frame(index, ended.map(|_| None)));
+			}
+		};
+		let size = next.size as usize;
+		let growth = match &self.object {
+			Some(building) => {
+				// A frame that fails to convert is refused once read.
+				let timestamp = self.stamp(next.timestamp).ok().flatten();
+				let (scale, config) = (self.timescale, &self.shared.config);
+				if building.cut_before(group.start, index, size, timestamp, scale, config) {
+					return Poll::Ready(Event::Full);
+				}
+				building.growth(group.start, size)
+			}
+			None => size_of::<Object>() + size_of::<Entry>() + size_of::<Frame>() + size,
+		};
+		if self.object.is_some() || !self.skips.is_empty() {
+			// The frame's group and the object's start can each split a pending run.
+			if self.claim.is_some() || !self.held.try_grow(growth + 2 * SKIP) {
+				return Poll::Ready(Event::Full);
+			}
+		} else {
+			let share = &self.shared.share;
+			let claim = match &mut self.claim {
+				Some(claim) if claim.bytes() == growth => claim,
+				claim => claim.insert(share.claim(growth)),
+			};
+			let charge = ready!(claim.poll(waiter));
+			self.claim = None;
+			self.held.join(charge);
+		}
+		let read = group.poll_read_frame(waiter);
+		if read.is_pending() {
+			// The cache evicted it since the peek. Hold no room until it is back.
+			self.recharge();
+		}
+		read.map(|read| Event::Frame(index, read))
+	}
+
+	/// What `object` and `skips` cost.
+	fn cost(&self) -> usize {
+		self.object.as_ref().map_or(0, Building::bytes) + self.skips.len() * SKIP
+	}
+
+	/// Release what `held` has beyond what the track still holds.
+	fn recharge(&mut self) {
+		let cost = self.cost();
+		debug_assert!(
+			self.held.bytes() >= cost,
+			"{} of {cost} bytes charged",
+			self.held.bytes()
+		);
+		self.held.shrink_to(cost);
 	}
 
 	/// Store the frame read at `index` of the group being stored, or move past that group once it
@@ -663,7 +779,7 @@ impl<S: ObjectStore> Track<S> {
 					timestamp: self.stamp(frame.timestamp)?,
 					payload: frame.payload,
 				};
-				self.push(sequence, index, frame, now)?;
+				self.push(sequence, index, frame, now);
 				self.next = Some(Position::new(sequence, index + 1));
 			}
 			ended => {
@@ -700,7 +816,8 @@ impl<S: ObjectStore> Track<S> {
 				}],
 				skips: self.writes_skips().then(Vec::new),
 			};
-			self.queue(&object)?;
+			// A few bytes, written at once.
+			self.queue(&object, Charge::new(self.shared.share.clone()))?;
 		}
 		Ok(())
 	}
@@ -723,10 +840,18 @@ impl<S: ObjectStore> Track<S> {
 			return Ok(());
 		}
 		// Removing covered media keys can split a late run once per entry.
-		if let Some(building) = &self.object
-			&& building.bytes() + (building.object.entries.len() + 1) * SKIP > CEILING
-		{
+		if let Some(building) = &self.object {
+			let split = (building.object.entries.len() + 1) * SKIP;
+			if building.bytes() + split > CEILING || !self.held.try_grow(split) {
+				self.close()?;
+			}
+		}
+		// The parts on either side of an object wait for a later one. Without room to wait, they are
+		// stored at once.
+		let room = self.held.try_grow(2 * SKIP);
+		if !room {
 			self.close()?;
+			self.flush_skips(now)?;
 		}
 		let run = run.start..end;
 		let flushed_floor = self.flushed_high.map_or(0, |h| h.saturating_add(1));
@@ -761,17 +886,14 @@ impl<S: ObjectStore> Track<S> {
 			self.skips.insert(run);
 			self.skips_unstored.get_or_insert(now);
 		}
+		if !room {
+			self.flush_skips(now)?;
+		}
 		Ok(())
 	}
 
-	/// Append one frame of `sequence`, cutting before it if the object is already large enough.
-	fn push(&mut self, sequence: u64, index: u64, frame: Frame, now: Instant) -> Result<()> {
-		if let Some(building) = &self.object
-			&& building.cut_before(sequence, index, &frame, now, self.timescale, &self.shared.config)
-		{
-			self.close()?;
-		}
-
+	/// Append one frame of `sequence`, which [`poll_frame`](Self::poll_frame) found room for.
+	fn push(&mut self, sequence: u64, index: u64, frame: Frame, now: Instant) {
 		let writes_skips = self.writes_skips();
 		let building = self.object.get_or_insert_with(|| Building {
 			object: Object {
@@ -818,7 +940,6 @@ impl<S: ObjectStore> Track<S> {
 				});
 			}
 		}
-		Ok(())
 	}
 
 	/// When the object's oldest frame is due in the store.
@@ -849,6 +970,7 @@ impl<S: ObjectStore> Track<S> {
 		let Some(mut building) = self.object.take() else {
 			return Ok(());
 		};
+		let charge = self.held.split(building.bytes());
 		let last = building.object.entries.last().expect("building has entries").sequence;
 		if self.writes_skips() {
 			building.object.skips = Some(building.skips.into_vec());
@@ -879,7 +1001,7 @@ impl<S: ObjectStore> Track<S> {
 		} else {
 			self.newest.clear();
 		}
-		self.queue(&building.object)?;
+		self.queue(&building.object, charge)?;
 		self.newest_last = Some(last);
 		Ok(())
 	}
@@ -889,6 +1011,7 @@ impl<S: ObjectStore> Track<S> {
 		if !self.writes_skips() || self.skips.is_empty() {
 			return Ok(());
 		}
+		let charge = self.held.split(self.skips.len() * SKIP);
 		let skips = std::mem::take(&mut self.skips).into_vec();
 		let high = skips.last().expect("skips is non-empty").end - 1;
 		let record = SkipRecord { skips };
@@ -899,7 +1022,11 @@ impl<S: ObjectStore> Track<S> {
 
 		self.skips_unstored = None;
 		self.next_skip = next_skip;
-		self.puts.push((path, bytes));
+		self.puts.push(Put {
+			path,
+			bytes,
+			_charge: charge,
+		});
 
 		if self.shared.config.dvr.is_some() {
 			// Tie retention to the media timeline: inherit the supersession time of the first
@@ -921,10 +1048,11 @@ impl<S: ObjectStore> Track<S> {
 		Ok(())
 	}
 
-	/// Owe a write of `object`, keeping its bytes only for refresh.
-	fn queue(&mut self, object: &Object) -> Result<()> {
+	/// Owe a write of `object`, which `charge` covers until it settles.
+	fn queue(&mut self, object: &Object, mut charge: Charge) -> Result<()> {
 		let bytes = object.encode(self.shared.config.version, self.timescale.is_some())?;
 		debug_assert!(bytes.len() <= CEILING);
+		charge.shrink_to(bytes.len());
 		let start = object.start()?;
 		let path = crate::path::push(&self.dir, &start.name()?)?;
 		// What resume reads back from the newest object, so a finish now or after a restart agree.
@@ -932,30 +1060,27 @@ impl<S: ObjectStore> Track<S> {
 		if self.newest.is_empty() {
 			self.newest_written = Some(kio::clock::now());
 		}
-		let retained = self.shared.config.info_refresh.map(|_| bytes.clone());
-		// Protected continuations remain in the key set for DVR, while only the
-		// newest bytes stay resident. Older pieces are reread during refresh.
-		for newest in &mut self.newest {
-			newest.bytes = None;
-		}
-		self.newest.push(Newest { start, bytes: retained });
-		self.puts.push((path, bytes));
+		self.newest.push(Newest {
+			start,
+			size: bytes.len() as u64,
+		});
+		self.puts.push(Put {
+			path,
+			bytes,
+			_charge: charge,
+		});
 		Ok(())
 	}
 
-	/// Perform the owed writes in order.
+	/// Perform the owed writes in order, releasing each one's charge as it settles.
 	async fn write(&mut self) -> WriteResult<()> {
-		for (path, bytes) in std::mem::take(&mut self.puts) {
+		for put in std::mem::take(&mut self.puts) {
 			if let Some(properties) = &mut self.info {
 				properties.owed = true;
 			}
-			if let Some(existing) = self
-				.shared
-				.store
-				.write(&path, &bytes, self.shared.config.put_mode())
-				.await? && existing != bytes
-			{
-				return Err(Error::Conflict(path.to_string()).into());
+			let (store, mode) = (&self.shared.store, self.shared.config.put_mode());
+			if !store.write(&put.path, &put.bytes, mode).await? && !store.holds(&put.path, &put.bytes).await? {
+				return Err(Error::Conflict(put.path.to_string()).into());
 			}
 		}
 		Ok(())
@@ -1037,11 +1162,26 @@ fn units(duration: Duration, timescale: Timescale) -> u64 {
 	u64::try_from(whole.saturating_add(part)).unwrap_or(u64::MAX)
 }
 
-/// Poll an optional timer, pending forever without one.
-fn ready_at(timer: &mut Option<Pin<Box<kio::clock::Sleep>>>, waiter: &kio::Waiter) -> Poll<()> {
-	match timer.as_mut() {
-		Some(timer) => waiter.poll_future(timer.as_mut()),
-		None => Poll::Pending,
+/// A sleep until the earliest of some deadlines, which may change with every poll.
+#[derive(Default)]
+struct Timer {
+	armed: Option<(Instant, Pin<Box<kio::clock::Sleep>>)>,
+}
+
+impl Timer {
+	/// Ready once the earliest of `due` passed, and pending while there is none.
+	fn poll<const N: usize>(&mut self, due: [Option<Instant>; N], waiter: &kio::Waiter) -> Poll<()> {
+		let Some(at) = due.into_iter().flatten().min() else {
+			self.armed = None;
+			return Poll::Pending;
+		};
+		let (_, sleep) = match self.armed.take() {
+			Some(armed) if armed.0 == at => self.armed.insert(armed),
+			_ => self.armed.insert((at, Box::pin(kio::clock::sleep_until(at)))),
+		};
+		ready!(waiter.poll_future(sleep.as_mut()));
+		self.armed = None;
+		Poll::Ready(())
 	}
 }
 

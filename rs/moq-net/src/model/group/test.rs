@@ -2265,6 +2265,67 @@ fn a_deflate_header_opens_before_its_payload_slice() {
 	assert!(matches!(headers.poll_next_header(&waiter), Poll::Ready(Ok(None))));
 }
 
+/// A peek answers with what the next whole read returns, taking, inflating, and buffering
+/// nothing, and ends with the group.
+#[test]
+fn a_peek_sizes_the_next_frame_without_reading_it() {
+	let waiter = kio::Waiter::noop();
+	for compressed in [false, true] {
+		let pool = cache::Pool::unbounded();
+		let mut group = match compressed {
+			true => compressed_group(&pool),
+			false => pooled(&pool, track::Info::default()),
+		};
+		let mut reader = group.consume();
+		assert!(reader.poll_peek_frame(&waiter).is_pending(), "nothing written");
+		let mut open = group.create_frame(untimed(4096)).unwrap();
+		open.write(Bytes::from_static(&[7; 4000])).unwrap();
+		assert!(reader.poll_peek_frame(&waiter).is_pending(), "still arriving");
+		open.write(Bytes::from_static(&[7; 96])).unwrap();
+		group = open.finish().unwrap();
+		for size in 1..=3usize {
+			group.put_unscaled(vec![8; size * 1000]);
+		}
+
+		let stored = pool.used();
+		for size in [4096, 1000, 2000, 3000u64] {
+			for _ in 0..2 {
+				let peeked = reader.poll_peek_frame(&waiter);
+				assert!(
+					matches!(&peeked, Poll::Ready(Ok(Some(info))) if info.size == size),
+					"compressed {compressed}: {peeked:?}"
+				);
+			}
+			if size == 4096 {
+				assert_eq!(pool.used(), stored, "inflated by a peek");
+			}
+			assert_eq!(read_plain(&mut reader).unwrap().unwrap().len() as u64, size);
+			assert!(reader.cursor.prefetch.is_drained(), "buffered past the frame peeked");
+		}
+		assert!(reader.poll_peek_frame(&waiter).is_pending());
+		group.finish().unwrap();
+		assert!(matches!(reader.poll_peek_frame(&waiter), Poll::Ready(Ok(None))));
+		assert!(read_plain(&mut reader).unwrap().is_none());
+	}
+}
+
+/// A peek at frames an earlier read already buffered answers from them.
+#[test]
+fn a_peek_sizes_buffered_frames() {
+	let mut group = pooled(&cache::Pool::unbounded(), track::Info::default());
+	for size in 1..=3usize {
+		group.put_unscaled(vec![8; size]);
+	}
+	let mut reader = group.consume();
+	assert_eq!(read_plain(&mut reader).unwrap().unwrap().len(), 1);
+	assert!(!reader.cursor.prefetch.is_drained());
+	for size in 2..=3u64 {
+		let peeked = reader.poll_peek_frame(&kio::Waiter::noop());
+		assert!(matches!(peeked, Poll::Ready(Ok(Some(info))) if info.size == size));
+		assert_eq!(read_plain(&mut reader).unwrap().unwrap().len() as u64, size);
+	}
+}
+
 /// A compressed group sheds its stored slices like a plain one. Its plain copy inflates
 /// them first once a plain reader started, so that reader carries on past the shed
 /// front, and sheds its own front past the tail; a plain or raw reader that starts after
@@ -3185,6 +3246,8 @@ fn a_plain_read_past_frame_zero_lags() {
 	let group = group.finish().unwrap();
 
 	let mut consumer = group.consume().with_range(1..);
+	let peeked = consumer.peek_frame().now_or_never().expect("resolved");
+	assert!(matches!(peeked, Err(Error::Lagged)), "{peeked:?}");
 	assert!(matches!(read_plain(&mut consumer), Err(Error::Lagged)));
 	assert!(matches!(read_plain(&mut consumer), Err(Error::Lagged)));
 }

@@ -58,7 +58,7 @@
 //! ```
 
 mod index;
-mod object;
+pub(crate) mod object;
 mod track;
 
 #[cfg(test)]
