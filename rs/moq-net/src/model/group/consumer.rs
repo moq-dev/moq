@@ -22,6 +22,8 @@ pub struct Consumer {
 	// hands it out, while its reader is waiting for the first or next frame.
 	pub(super) expiry: Option<Arc<dyn Expiry>>,
 	pub(super) expired: bool,
+	// Buffer no frame past the one a whole read returns, once a peek asked what it costs.
+	pub(super) single: bool,
 	// Whether the budget giving up on the read under way waits for it to try another copy
 	// first; see [`Lapse`].
 	pub(super) lapse: Lapse,
@@ -230,6 +232,7 @@ impl Clone for Consumer {
 			stats: self.stats.clone(),
 			expiry: self.expiry.clone(),
 			expired: self.expired,
+			single: self.single,
 			lapse: Lapse::Off,
 			adopted: self.adopted,
 			carry: self.carry.as_deref().cloned().map(SendBox::new),
@@ -1211,6 +1214,47 @@ impl Consumer {
 		self.poll_expired_if_blocked(waiter, res)
 	}
 
+	/// The next complete frame's size and timestamp, without reading it: for a reader that
+	/// reserves memory for a frame before taking it.
+	///
+	/// Waits and ends exactly as [`Self::poll_read_frame`] does, which reads that frame next, but
+	/// costs nothing meanwhile: a frame left unread stays the cache's to hold or evict, and a
+	/// compressed one is not inflated. The size is what the read returns, before compression.
+	///
+	/// From the first peek on, this reader reads frames one at a time: a whole-frame read buffers
+	/// nothing past the frame it returns, which other readers do to save locking. A read right
+	/// after a peek can still wait or fail, if the cache evicts the frame in between.
+	#[kio::wrapper]
+	pub fn poll_peek_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Info>>> {
+		self.check_deferred()?;
+		self.single = true;
+		let res = match !self.resumes() {
+			true => self.poll_flown(waiter, Self::poll_peek_frame_copy),
+			false => self.poll_resumed(waiter, Progress::Frame, |this, waiter| {
+				this.poll_flown(waiter, Self::poll_peek_frame_copy)
+			}),
+		};
+		if res.is_ready() {
+			// A read parked before this may have parked on the copy left behind.
+			Idle::disarm(&mut self.idle);
+		}
+		self.ended_on(res)
+	}
+
+	fn poll_peek_frame_copy(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Info>>> {
+		// A flight's rider drops the frames below its own, which only reading them does.
+		if self.ride_mut().is_some_and(|ride| ride.skip > 0) {
+			return self
+				.poll_next_frame_copy::<false>(waiter)
+				.map_ok(|frame| frame.map(|frame| *frame));
+		}
+		if self.expired {
+			return Poll::Ready(Err(Error::Stream(StreamError::Old)));
+		}
+		let res = self.cursor.poll_peek_frame(waiter);
+		self.poll_expired_if_blocked(waiter, res)
+	}
+
 	/// Read the next frame (timestamp and payload) all at once, without blocking.
 	pub fn poll_read_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Frame>>> {
 		self.poll_read_as(waiter, Prefetch::pop)
@@ -1709,7 +1753,8 @@ impl Consumer {
 		if self.expired {
 			return Poll::Ready(Err(Error::Stream(StreamError::Old)));
 		}
-		let res = self.cursor.poll_read_frame(waiter, &mut self.stats, take);
+		let batch = if self.single { 1 } else { Prefetch::CAP };
+		let res = self.cursor.poll_read_frame(waiter, batch, &mut self.stats, take);
 		self.poll_expired_if_blocked(waiter, res)
 	}
 

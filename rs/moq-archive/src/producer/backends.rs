@@ -302,7 +302,7 @@ struct Bucket {
 
 impl Bucket {
 	fn serve(&self, method: &Method, uri: &Uri, headers: &HeaderMap, body: Bytes) -> Response {
-		let unsupported = [header::RANGE, header::IF_MATCH, header::IF_MODIFIED_SINCE];
+		let unsupported = [header::IF_MATCH, header::IF_MODIFIED_SINCE];
 		if unsupported.iter().any(|name| headers.contains_key(name)) {
 			return StatusCode::BAD_REQUEST.into_response();
 		}
@@ -314,7 +314,7 @@ impl Bucket {
 			(&Method::GET, "", Some(_)) => self.list(uri),
 			(_, "", _) | (_, _, Some(_)) => StatusCode::BAD_REQUEST.into_response(),
 			(&Method::PUT, key, None) => self.put(key, headers, body),
-			(&Method::GET | &Method::HEAD, key, None) => self.get(key),
+			(&Method::GET | &Method::HEAD, key, None) => self.get(key, headers),
 			_ => StatusCode::BAD_REQUEST.into_response(),
 		}
 	}
@@ -333,10 +333,21 @@ impl Bucket {
 		[(header::ETAG, etag)].into_response()
 	}
 
-	fn get(&self, key: &str) -> Response {
+	fn get(&self, key: &str, headers: &HeaderMap) -> Response {
 		match self.objects.lock().unwrap().get(key) {
 			// axum sets Content-Length, and drops the body for a HEAD.
-			Some(body) => ([(header::ETAG, etag(body))], body.clone()).into_response(),
+			Some(body) => match headers.get(header::RANGE) {
+				Some(range) => {
+					let range = range.to_str().unwrap().strip_prefix("bytes=").unwrap();
+					let (first, last) = range.split_once('-').unwrap();
+					let first: usize = first.parse().unwrap();
+					let end = body.len().min(last.parse::<usize>().unwrap() + 1);
+					let range = format!("bytes {first}-{}/{}", end - 1, body.len());
+					let headers = [(header::ETAG, etag(body)), (header::CONTENT_RANGE, range)];
+					(StatusCode::PARTIAL_CONTENT, headers, body.slice(first..end)).into_response()
+				}
+				None => ([(header::ETAG, etag(body))], body.clone()).into_response(),
+			},
 			None if self.limited => StatusCode::FORBIDDEN.into_response(),
 			None => StatusCode::NOT_FOUND.into_response(),
 		}

@@ -90,6 +90,17 @@ impl Prefetch {
 		Some(frame)
 	}
 
+	/// The size and timestamp of the frame [`Self::pop`] returns next.
+	pub(super) fn peek(&self) -> Option<frame::Info> {
+		let batch = self.batch.as_ref()?;
+		let frame = batch.frames[batch.pos..batch.len].first()?.as_ref()?;
+		let chain = batch.chains.as_ref().and_then(|chains| chains[batch.pos].as_ref());
+		Some(frame::Info {
+			size: chain.map_or(frame.payload.len(), frame::Chain::len) as u64,
+			timestamp: frame.timestamp,
+		})
+	}
+
 	/// The segmented payload of the frame [`Self::take`] just returned.
 	#[inline]
 	fn take_chain(&mut self) -> Option<frame::Chain> {

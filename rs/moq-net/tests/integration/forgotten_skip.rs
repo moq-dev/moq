@@ -146,3 +146,60 @@ async fn an_ordered_reader_passes_a_skip_its_relay_forgot() {
 		);
 	}
 }
+
+/// Periodic mesh live-joins on a long-running sparse-timestamp track (re-subscribing within the
+/// front's idle linger while a local reader keeps the ingest track advancing) must not accumulate
+/// unbounded skips or abort fresh mesh joins with `StreamError::Cancel` past `MAX_GAPS`.
+#[kio::test]
+async fn periodic_mesh_live_join_past_max_gaps_does_not_cancel() {
+	let version = "moq-lite-07".parse::<Version>().unwrap();
+	let ingest = node(1, cache::Pool::unbounded());
+	let peer_relay = node(2, cache::Pool::unbounded());
+	let _mesh = peer(version, &ingest, &peer_relay).await;
+
+	let route = ingest.route("live", origin::RouteOptions::hidden()).unwrap();
+	let info = Info::default().with_timescale(Timescale::MICRO).with_max_age(None);
+	let source = route.broadcast().create_track("video", info).unwrap();
+	route.announce().unwrap();
+
+	let step = 1_000_000u64;
+	let mut key = 0u64;
+	let write_group = |start: u64| {
+		let at = Timestamp::new(start, Timescale::MICRO).unwrap();
+		source
+			.append_group(Frame::new(at, &b"x"[..]))
+			.unwrap()
+			.finish_at(start + step)
+			.unwrap();
+	};
+	write_group(key);
+
+	// Continuous local reader keeps the ingest track active.
+	let mut local = subscribe(&ingest, Range::from(Start::LATEST)).await;
+	let _ = kio::clock::timeout(TIMEOUT, local.recv_group())
+		.await
+		.expect("initial local group")
+		.unwrap()
+		.unwrap();
+
+	// Advance past MAX_GAPS (4096) with periodic peer live-join probes within idle linger (< 30s).
+	for i in 1..=5_200u64 {
+		key = i * step;
+		write_group(key);
+		if i % 25 == 0 {
+			kio::clock::sleep(Duration::from_secs(20)).await;
+			while kio::clock::timeout(Duration::from_millis(1), local.recv_group())
+				.await
+				.is_ok()
+			{}
+			let mut probe = subscribe(&peer_relay, Range::from(Start::LATEST)).await;
+			let got = kio::clock::timeout(TIMEOUT, probe.recv_group())
+				.await
+				.unwrap_or_else(|_| panic!("mesh probe timed out at group {i}"))
+				.unwrap_or_else(|err| panic!("mesh probe failed at group {i}: {err:?}"))
+				.unwrap_or_else(|| panic!("mesh probe ended early at group {i}"));
+			assert_eq!(got.start, key, "mesh probe got stale group at {i}");
+			drop(probe);
+		}
+	}
+}

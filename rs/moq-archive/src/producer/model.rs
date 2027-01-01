@@ -262,6 +262,6 @@ fn lifecycle_and_dvr_restart() {
 		let records: Vec<_> = (0..3)
 			.filter(|&seq| mask & (1 << seq) == 0 || !track::superseded(seq, 3))
 			.collect();
-		assert_eq!(resume::next_skip(&records).unwrap(), 3);
+		assert_eq!(resume::next_skip(records.last().copied()).unwrap(), 3);
 	}
 }

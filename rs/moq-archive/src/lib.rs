@@ -56,6 +56,9 @@
 //! `.info` is gone, serving the rest, and a producer's resume skips one too unless that run lists
 //! the track while objects remain.
 //!
+//! A track holds up to one object of about 32 MiB in memory, and a producer records every track at
+//! once. [`producer::budget`] limits what the producers of one process hold together.
+//!
 //! `<track>` is the track name percent-encoded as one segment: everything but `A-Z a-z 0-9 _ -`
 //! is escaped with uppercase hex, so a name holding `/` stays one segment and none starts with
 //! `.`. A reader refuses a segment that is not in this canonical form.

@@ -1,6 +1,7 @@
 use bytes::Bytes;
+use futures_util::TryStreamExt;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
+use object_store::{GetOptions, GetRange, MultipartUpload, ObjectStore, ObjectStoreExt, PutMode, PutPayload};
 
 use crate::info::Info;
 use crate::layout;
@@ -39,7 +40,21 @@ impl From<Error> for Stop {
 	}
 }
 
+/// For a caller that no single track's refusal concerns.
+impl From<Stop> for Error {
+	fn from(stop: Stop) -> Self {
+		match stop {
+			Stop::Track(err) => err.into(),
+			Stop::Recording(err) => err,
+		}
+	}
+}
+
 pub(crate) type WriteResult<T> = std::result::Result<T, Stop>;
+
+/// What [`Store::rewrite`] copies at a time of an object over the ceiling. S3 takes no smaller part
+/// than 5 MiB, and at most 10,000 of them.
+const PART: u64 = 8 * 1024 * 1024;
 
 /// A broadcast's archive: an [`ObjectStore`] and the key prefix it is stored under.
 #[derive(Clone, Debug)]
@@ -74,8 +89,9 @@ impl<T: ObjectStore> Store<T> {
 		let path = self.info_path(track)?;
 		let bytes = info.encode()?;
 		match self.write(&path, &bytes, mode).await? {
-			None => Ok((bytes, true)),
-			Some(stored) => {
+			true => Ok((bytes, true)),
+			false => {
+				let stored = self.get_bytes(&path).await?;
 				let existing = Info::decode(&stored)?;
 				if existing.priority != info.priority {
 					return Err(Error::Priority {
@@ -96,9 +112,10 @@ impl<T: ObjectStore> Store<T> {
 		}
 	}
 
-	/// Return the previous bytes on a conditional-create collision. The first
-	/// attempt may have committed before losing its response.
-	pub(crate) async fn write(&self, path: &Path, bytes: &Bytes, mode: PutMode) -> WriteResult<Option<Bytes>> {
+	/// Write `bytes`, or return false when a conditional create found an object already there: a
+	/// collision the caller must verify, since the first attempt may have committed before losing
+	/// its response.
+	pub(crate) async fn write(&self, path: &Path, bytes: &Bytes, mode: PutMode) -> WriteResult<bool> {
 		let put = || {
 			self.inner
 				.put_opts(path, PutPayload::from(bytes.clone()), mode.clone().into())
@@ -111,11 +128,81 @@ impl<T: ObjectStore> Store<T> {
 			written = put().await;
 		}
 		match written {
-			Ok(_) => Ok(None),
-			// A collision must be verified before the prefix can be sealed.
-			Err(object_store::Error::AlreadyExists { .. }) => Ok(Some(self.get_bytes(path).await?)),
+			Ok(_) => Ok(true),
+			Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
 			Err(err) => Err(err.into()),
 		}
+	}
+
+	/// Whether the object at `path` is exactly `bytes`, compared as it downloads, so this holds no
+	/// second copy of it.
+	pub(crate) async fn holds(&self, path: &Path, bytes: &Bytes) -> Result<bool> {
+		let stored = self.inner.get(path).await?;
+		let mut rest = &bytes[..];
+		let mut chunks = stored.into_stream();
+		while let Some(chunk) = chunks.try_next().await? {
+			match rest.strip_prefix(&chunk[..]) {
+				Some(left) => rest = left,
+				None => return Ok(false),
+			}
+		}
+		Ok(rest.is_empty())
+	}
+
+	/// Read back the object at `path`, which was stored with `size` bytes. Objects never change, so
+	/// one of another size is not the one stored, and could take more memory than `size` allows.
+	pub(crate) async fn read(&self, path: &Path, size: u64) -> WriteResult<Bytes> {
+		let stored = self.inner.get(path).await?;
+		if stored.meta.size != size {
+			return Err(Error::Conflict(path.to_string()).into());
+		}
+		Ok(stored.bytes().await?)
+	}
+
+	/// The most [`rewrite`](Self::rewrite) holds of an object of `size` bytes.
+	pub(crate) fn rewrite_cost(size: u64) -> usize {
+		match size <= layout::OBJECT_CEILING as u64 {
+			true => size as usize,
+			false => PART as usize,
+		}
+	}
+
+	/// Write the object at `path`, which was stored with `size` bytes, again as it is. One over the
+	/// ceiling, which only an earlier release stored, is copied in parts, and is replaced only once
+	/// all of them are written.
+	pub(crate) async fn rewrite(&self, path: &Path, size: u64) -> WriteResult<()> {
+		if size <= layout::OBJECT_CEILING as u64 {
+			let bytes = self.read(path, size).await?;
+			self.inner.put(path, PutPayload::from(bytes)).await?;
+			return Ok(());
+		}
+		let mut upload = self.inner.put_multipart(path).await?;
+		let copied = self.copy(path, size, upload.as_mut()).await;
+		if copied.is_err()
+			&& let Err(err) = upload.abort().await
+		{
+			tracing::debug!(%path, %err, "archive upload not aborted");
+		}
+		copied
+	}
+
+	async fn copy(&self, path: &Path, size: u64, upload: &mut dyn MultipartUpload) -> WriteResult<()> {
+		let mut from = 0;
+		while from < size {
+			let to = size.min(from + PART);
+			let options = GetOptions {
+				range: Some(GetRange::Bounded(from..to)),
+				..Default::default()
+			};
+			let part = self.inner.get_opts(path, options).await?;
+			if part.meta.size != size || part.range != (from..to) {
+				return Err(Error::Conflict(path.to_string()).into());
+			}
+			upload.put_part(part.bytes().await?.into()).await?;
+			from = to;
+		}
+		upload.complete().await?;
+		Ok(())
 	}
 
 	/// Fetch and validate a track's `.info`.
@@ -128,7 +215,7 @@ impl<T: ObjectStore> Store<T> {
 		crate::path::push(&layout::track_dir(&self.prefix, track)?, layout::TRACK_INFO)
 	}
 
-	async fn get_bytes(&self, path: &Path) -> Result<Bytes> {
+	pub(crate) async fn get_bytes(&self, path: &Path) -> Result<Bytes> {
 		Ok(self.inner.get(path).await?.bytes().await?)
 	}
 }

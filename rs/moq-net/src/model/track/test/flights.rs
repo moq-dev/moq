@@ -101,6 +101,29 @@ fn read_numbered(reader: &mut group::Consumer) -> Option<u32> {
 	Some(u32::from_le_bytes(frame.payload[..4].try_into().unwrap()))
 }
 
+/// [`read_numbered`], peeking first as a reader that reserves memory does: the peek answers for
+/// the very frame the read then takes, and waits when it would.
+#[cfg(feature = "async")]
+fn peek_numbered(reader: &mut group::Consumer) -> Option<u32> {
+	let index = reader.index();
+	let peeked = reader.peek_frame().now_or_never();
+	assert_eq!(reader.index(), index, "a peek takes nothing");
+	let Some(peeked) = peeked else {
+		assert!(reader.read_frame().now_or_never().is_none(), "the read waits too");
+		return None;
+	};
+	let peeked = peeked.expect("peek failed").expect("the group ended");
+	let frame = reader.read_frame().now_or_never().expect("peeked");
+	let frame = frame.expect("read failed").expect("the group ended");
+	assert_eq!(peeked.size, frame.payload.len() as u64);
+	assert_eq!(peeked.timestamp, frame.timestamp);
+	Some(u32::from_le_bytes(frame.payload[..4].try_into().unwrap()))
+}
+
+/// Both ways to read the frames of the groups below.
+#[cfg(feature = "async")]
+const READS: [fn(&mut group::Consumer) -> Option<u32>; 2] = [read_numbered, peek_numbered];
+
 /// Read the warm head a reflyable copy kept below the front it shed, in order from frame 0,
 /// returning how many frames it held: where a reader joining at frame 0 boards a flight.
 #[cfg(feature = "async")]
@@ -127,20 +150,25 @@ fn read_front(reader: &mut group::Consumer) -> u32 {
 #[test]
 #[cfg(feature = "async")]
 fn a_reader_of_a_group_evicted_while_arriving_boards_a_flight() {
+	READS.into_iter().for_each(evicted_while_arriving);
+}
+
+#[cfg(feature = "async")]
+fn evicted_while_arriving(read: fn(&mut group::Consumer) -> Option<u32>) {
 	let producer = track_producer("test", Info::default());
 	let requests = producer.requests().partial_groups();
 	let mut live = producer.append_next().unwrap();
 	let mut reader = live.consume();
 	live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(0)))
 		.unwrap();
-	assert_eq!(read_numbered(&mut reader), Some(0));
+	assert_eq!(read(&mut reader), Some(0));
 	let handle = live.handle();
 	let payload = numbered(1);
 	let mut arriving = live.create_frame(frame_info(&payload)).unwrap();
 	arriving.write(payload.slice(..2)).unwrap();
 	handle.shed_all();
 
-	assert_eq!(read_numbered(&mut reader), None, "aboard, waiting on the handler");
+	assert_eq!(read(&mut reader), None, "aboard, waiting on the handler");
 	assert!(
 		reader.poll_finished(&kio::Waiter::noop()).is_pending(),
 		"the copy's eviction is not the group's end"
@@ -154,7 +182,7 @@ fn a_reader_of_a_group_evicted_while_arriving_boards_a_flight() {
 	flight
 		.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(1)))
 		.unwrap();
-	assert_eq!(read_numbered(&mut reader), Some(1), "the rest of the group");
+	assert_eq!(read(&mut reader), Some(1), "the rest of the group");
 	flight.finish().unwrap();
 	assert!(
 		matches!(reader.poll_finished(&kio::Waiter::noop()), Poll::Ready(Ok(2))),
@@ -449,6 +477,11 @@ fn an_abort_with_the_eviction_error_asks_no_flight() {
 #[test]
 #[cfg(feature = "async")]
 fn a_late_joiner_rides_a_flight_and_hands_over() {
+	READS.into_iter().for_each(late_joiner_rides);
+}
+
+#[cfg(feature = "async")]
+fn late_joiner_rides(read: fn(&mut group::Consumer) -> Option<u32>) {
 	let producer = track_producer("test", Info::default());
 	let requests = producer.requests().partial_groups();
 	let mut live = producer.append_next().unwrap();
@@ -477,7 +510,7 @@ fn a_late_joiner_rides_a_flight_and_hands_over() {
 		}
 	);
 	let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
-	assert_eq!(read_numbered(&mut late), None, "aboard, waiting on the handler");
+	assert_eq!(read(&mut late), None, "aboard, waiting on the handler");
 	let unwanted = |flight: &group::Producer| flight.handle().poll_unwanted(&kio::Waiter::noop()).is_ready();
 	assert!(!unwanted(&flight), "ridden");
 
@@ -487,7 +520,7 @@ fn a_late_joiner_rides_a_flight_and_hands_over() {
 		flight
 			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
 			.unwrap();
-		assert_eq!(read_numbered(&mut late), Some(index));
+		assert_eq!(read(&mut late), Some(index));
 		index += 1;
 		assert!(index < FRAMES, "handed over before the flight caught up");
 	}
@@ -504,14 +537,10 @@ fn a_late_joiner_rides_a_flight_and_hands_over() {
 	}
 	assert!(written > FRAMES + 100, "a whole window: {written}");
 	while index < written {
-		assert_eq!(
-			read_numbered(&mut late),
-			Some(index),
-			"frame {index} from the live copy"
-		);
+		assert_eq!(read(&mut late), Some(index), "frame {index} from the live copy");
 		index += 1;
 	}
-	assert_eq!(read_numbered(&mut late), None, "at the live edge");
+	assert_eq!(read(&mut late), None, "at the live edge");
 }
 
 /// A plain reader of a compressed group that fell off boards a flight from frame 0,
@@ -520,6 +549,11 @@ fn a_late_joiner_rides_a_flight_and_hands_over() {
 #[test]
 #[cfg(feature = "async")]
 fn a_compressed_flight_starts_at_frame_0_and_its_rider_skips_ahead() {
+	READS.into_iter().for_each(compressed_rider_skips);
+}
+
+#[cfg(feature = "async")]
+fn compressed_rider_skips(read: fn(&mut group::Consumer) -> Option<u32>) {
 	let producer = track_producer("test", Info::default().with_compression(Compression::Deflate));
 	let requests = producer.requests().partial_groups();
 	let mut live = producer.append_next().unwrap();
@@ -531,12 +565,12 @@ fn a_compressed_flight_starts_at_frame_0_and_its_rider_skips_ahead() {
 			.unwrap();
 		assert_eq!(read_numbered(&mut reader), Some(index));
 		if index < 10 {
-			assert_eq!(read_numbered(&mut behind), Some(index));
+			assert_eq!(read(&mut behind), Some(index));
 		}
 	}
 
 	// The live reader's inflated copy shed frame 10, which the decoder is past.
-	assert_eq!(read_numbered(&mut behind), None);
+	assert_eq!(read(&mut behind), None);
 	let fill = asked(&requests).expect("a flight");
 	assert_eq!(fill.start(), Position { group: 0, frame: 0 }, "from frame 0");
 	let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
@@ -545,26 +579,22 @@ fn a_compressed_flight_starts_at_frame_0_and_its_rider_skips_ahead() {
 		flight
 			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
 			.unwrap();
-		assert_eq!(read_numbered(&mut behind), None, "frame {index} is skipped");
+		assert_eq!(read(&mut behind), None, "frame {index} is skipped");
 	}
 	let mut index = 10;
 	while !unwanted(&flight) {
 		flight
 			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
 			.unwrap();
-		assert_eq!(read_numbered(&mut behind), Some(index));
+		assert_eq!(read(&mut behind), Some(index));
 		index += 1;
 		assert!(index < FRAMES, "handed over before the flight caught up");
 	}
 	while index < FRAMES {
-		assert_eq!(
-			read_numbered(&mut behind),
-			Some(index),
-			"frame {index} from the live copy"
-		);
+		assert_eq!(read(&mut behind), Some(index), "frame {index} from the live copy");
 		index += 1;
 	}
-	assert_eq!(read_numbered(&mut behind), None, "at the live edge");
+	assert_eq!(read(&mut behind), None, "at the live edge");
 }
 
 /// A plain reader past slices its copy shed before inflating them boards a flight from frame 0,

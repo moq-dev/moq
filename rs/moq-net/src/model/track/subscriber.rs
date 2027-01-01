@@ -1096,7 +1096,7 @@ impl Subscriber {
 					.is_settled()
 					.then(|| window.groups().map(std::borrow::Cow::Borrowed))
 					.flatten();
-				let placed = window.held();
+				let placed = (!(window.is_pending() && window.held().is_empty())).then(|| window.held());
 				let reader = Standing {
 					from,
 					handed,
@@ -1116,7 +1116,7 @@ impl Subscriber {
 				if cursor.record.crowded() {
 					let mut gaps = cursor.record.gaps();
 					cursor.look_up_gaps(&mut gaps);
-					cursor.record.judge_gaps(gaps, cursor.drops.is_some(), Some(placed));
+					cursor.record.judge_gaps(gaps, cursor.drops.is_some(), placed);
 				}
 			}
 			Inner::Resume(resume, logical) => {
@@ -1134,10 +1134,11 @@ impl Subscriber {
 	pub(crate) fn judge_current_gaps(&mut self, reports: bool) {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
-				let placed = cursor.filter.window.held();
+				let window = &cursor.filter.window;
+				let placed = (!(window.is_pending() && window.held().is_empty())).then(|| window.held());
 				let mut gaps = cursor.record.gaps();
 				cursor.look_up_gaps(&mut gaps);
-				cursor.record.judge_gaps(gaps, reports, Some(placed));
+				cursor.record.judge_gaps(gaps, reports, placed);
 			}
 			Inner::Resume(resume, logical) => {
 				resume.judge_current_gaps(&mut logical.record, reports);
@@ -2407,8 +2408,14 @@ impl Subscriber {
 						return Poll::Ready(next);
 					}
 					// Letting a copy go may keep its skips, which the next turn reports.
-					let (range, hole) =
-						std::task::ready!(resume.poll_drop(&mut logical.record, logical.key_order, probe, waiter));
+					// If `poll_drop` placed an unplaced live join, re-run `poll_skip` so any
+					// skips inside the placed range are reported and `waiter` parks on `Skips`.
+					let was_unplaced = resume.is_unplaced_live();
+					let (range, hole) = match resume.poll_drop(&mut logical.record, logical.key_order, probe, waiter) {
+						Poll::Ready(next) => next,
+						Poll::Pending if was_unplaced && !resume.is_unplaced_live() => continue,
+						Poll::Pending => return Poll::Pending,
+					};
 					logical.record.pending.insert(range, Pending::own(hole));
 				}
 			}

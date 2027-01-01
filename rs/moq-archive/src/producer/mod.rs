@@ -28,6 +28,7 @@
 //! # }
 //! ```
 
+pub mod budget;
 #[cfg(test)]
 mod model;
 mod resume;
@@ -86,8 +87,7 @@ pub struct Config {
 	/// The newest objects are the track's latest media object and any end-only object after it,
 	/// which a [`Dvr`] also keeps. While its track is recorded, they and `.info` are rewritten
 	/// together, `.info` first, once the oldest write among them is an interval old, idle or not.
-	/// A resumed track's ages are unknown, so it rewrites them as soon as it is listed, reading
-	/// each newest object back once. Before a track's clean end, and before
+	/// A resumed track's ages are unknown, so it rewrites them as soon as it is listed. Before a track's clean end, and before
 	/// a [`Finisher`] marks it, `.info` is rewritten if an object was stored since its last write.
 	/// Rewrites stop once the broadcast ends or a [`Finisher`] asks, so an ended archive expires on
 	/// schedule, as does a stored track this run never lists. Keep the interval, plus upload time,
@@ -99,17 +99,24 @@ pub struct Config {
 	/// Each rewrite PUTs the exact stored bytes with a plain overwrite, even when objects are
 	/// created create-only: neither `.info` nor an object ever changes for its key, so it replaces
 	/// nothing. A rewrite the store fails is logged and next tried an interval later, while
-	/// recording continues. The producer keeps each subscribed track's newest object bytes in
-	/// memory for this; once a track's subscription ends (it finished or left the broadcast), it
-	/// releases them and reads them back from the store at each rewrite, until a later
-	/// subscription to it rewrites them.
+	/// recording continues. The producer keeps no object in memory for this: each rewrite reads
+	/// them back from the store, one at a time, so its credentials need read access and each track
+	/// costs one GET per newest object and interval. An object over today's 32 MiB ceiling, which
+	/// only earlier releases stored, is copied in parts by a multipart upload instead. Under a
+	/// [`budget`](Self::budget) a rewrite first waits for room, behind a frame of its track that
+	/// already does.
 	pub info_refresh: Option<Duration>,
 	/// Where each named track starts until this prefix stores a position for it: the group key
 	/// its recording begins at, skipping every earlier group, as when another archive already
 	/// holds the stream before it. A track this prefix stored media for resumes there instead,
 	/// and an unnamed one records every group it can reach.
 	pub starts: HashMap<String, u64>,
-	/// Binary object version to write (defaults to `VERSION` during expand-before-contract rollout).
+	/// The group whose share of a [`Budget`](budget::Budget) limits the bytes this producer holds
+	/// in memory, or no limit when `None`, the default. At the limit, a track stores the object it
+	/// is building early, then waits to read on, which the source's cache absorbs until it evicts
+	/// what the track has yet to read. See [`budget`].
+	pub budget: Option<budget::Group>,
+	/// Binary object version to write ([`VERSION`](crate::VERSION) outside tests).
 	version: u64,
 }
 
@@ -122,6 +129,7 @@ impl Default for Config {
 			exclusive: false,
 			info_refresh: None,
 			starts: HashMap::new(),
+			budget: None,
 			version: layout::WRITE_VERSION,
 		}
 	}
@@ -155,6 +163,12 @@ impl Config {
 	/// Set [`info_refresh`](Self::info_refresh).
 	pub fn with_info_refresh(mut self, interval: impl Into<Option<Duration>>) -> Self {
 		self.info_refresh = interval.into();
+		self
+	}
+
+	/// Set [`budget`](Self::budget).
+	pub fn with_budget(mut self, budget: impl Into<Option<budget::Group>>) -> Self {
+		self.budget = budget.into();
 		self
 	}
 
@@ -231,6 +245,8 @@ struct Shared<S> {
 	store: Store<S>,
 	broadcast: broadcast::Consumer,
 	config: Config,
+	/// This producer's share of [`Config::budget`].
+	share: budget::Share,
 	/// Whether a [`Finisher`] asked to finish. Held here, so the channel never closes.
 	finish: kio::Producer<bool>,
 }
@@ -276,6 +292,7 @@ impl<S: ObjectStore> Producer<S> {
 			shared: Arc::new(Shared {
 				store,
 				broadcast,
+				share: budget::Share::new(config.budget.as_ref()),
 				config,
 				finish: kio::Producer::new(false),
 			}),
@@ -312,7 +329,7 @@ impl<S: ObjectStore> Producer<S> {
 		if shared.config.info_refresh == Some(Duration::ZERO) {
 			return Err(Error::InfoRefresh);
 		}
-		let Some(mut stored) = resume::load(&shared.store, shared.config.dvr.is_some()).await? else {
+		let Some(mut stored) = resume::load(&shared.store, &shared.share, shared.config.dvr.is_some()).await? else {
 			return Ok(());
 		};
 
@@ -442,7 +459,11 @@ impl<S: ObjectStore> Producer<S> {
 		for (name, track) in &held {
 			if let Some((end, mode)) = track.marker(finished, &shared.config) {
 				let path = push(&layout::track_dir(store.prefix(), name)?, layout::TRACK_END)?;
-				match store.write(&path, &end.encode()?, mode).await {
+				let written = match store.write(&path, &end.encode()?, mode).await {
+					Ok(false) => Ok(Some(store.get_bytes(&path).await?)),
+					written => written.map(|_| None),
+				};
+				match written {
 					Ok(Some(stored)) if End::decode(&stored)? != end => return Err(Error::Conflict(path.to_string())),
 					Ok(_) => {}
 					Err(stop) => drop(stop.report(name)?),

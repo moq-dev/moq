@@ -17,13 +17,20 @@ use crate::mock::Mock;
 
 const SECOND: Duration = Duration::from_secs(1);
 
+mod memory;
+
 fn store() -> Store<Mock> {
 	Store::new(Mock::memory(), "rec")
 }
 
-/// No flush or gap verdict lands unless a test waits for it.
+/// No flush or gap verdict lands unless a test waits for it, and the tightest budget changes
+/// nothing for tracks that fit in it.
 fn config() -> Config {
-	Config::default().with_duration(2 * SECOND).with_flush(100 * SECOND)
+	let budget = budget::Budget::new(budget::Limits::new(budget::MIN)).unwrap();
+	Config::default()
+		.with_duration(2 * SECOND)
+		.with_flush(100 * SECOND)
+		.with_budget(budget.group("test"))
 }
 
 fn spawn(store: &Store<Mock>, broadcast: &broadcast::Producer, config: Config) -> JoinHandle<Result<()>> {
@@ -1296,7 +1303,8 @@ async fn a_failed_object_refresh_waits_an_interval() {
 	assert_eq!(puts(&ops, &video_object), 10);
 	let get = crate::mock::Op::Get(format!("rec/{retired_object}"));
 	assert_eq!(ops.iter().filter(|op| **op == get).count(), 10);
-	assert_eq!(ops.len(), 40, "{ops:?}");
+	// The subscribed track reads its own back too, and never PUTs the retired one's.
+	assert_eq!(ops.len(), 50, "{ops:?}");
 
 	// The interval runs from the failure, so one that took longer leaves time to record.
 	let gate = store.inner().stall_gets(&retired_object);
@@ -2153,14 +2161,16 @@ async fn info_is_refreshed_while_objects_flow_and_before_the_end() {
 	assert_eq!(puts(&ops, "video/.info"), 3);
 	assert!(objects(&store, "video", true).await.len() >= 12);
 
-	// Idle, `.info` and the newest object are rewritten together each interval, and nothing else.
+	// Idle, `.info` and the newest object are rewritten together each interval, and nothing else is.
 	let newest = objects(&store, "video", true).await.into_keys().last().unwrap();
 	store.inner().take();
 	sleep(100 * SECOND).await;
 	let ops = store.inner().take();
 	assert_eq!(puts(&ops, "video/.info"), 10);
 	assert_eq!(puts(&ops, &format!("video/{newest}")), 10);
-	assert_eq!(ops.len(), 20, "{ops:?}");
+	let read = crate::mock::Op::Get(format!("rec/video/{newest}"));
+	assert_eq!(ops.iter().filter(|op| **op == read).count(), 10, "read back each time");
+	assert_eq!(ops.len(), 30, "{ops:?}");
 
 	let _video = video.finish().unwrap();
 	broadcast.close();
@@ -2356,12 +2366,13 @@ async fn idle_tracks_outlive_a_lifecycle_rule_while_the_broadcast_is_live() {
 	group(&ended, &[(0, "e")]);
 	let _ended = ended.finish().unwrap();
 	live(&store, &video, 0, 120, LIFECYCLE).await;
-	// Subscribed tracks rewrite from memory; the ended one released its payload and reads it back
-	// at each rewrite.
+	// Each rewrite reads the object back, subscribed or ended.
 	let gets = store.inner().gets();
-	let ended_first = format!("rec/ended/{first}");
-	assert!(gets.iter().all(|get| *get == ended_first), "{gets:?}");
-	assert!(gets.len() >= 10, "{gets:?}");
+	for track in [catalog.as_str(), "ended"] {
+		let path = format!("rec/{track}/{first}");
+		let gets = gets.iter().filter(|get| **get == path).count();
+		assert!(gets >= 10, "{track}: {gets}");
+	}
 
 	for track in [catalog.as_str(), "ended"] {
 		assert!(get(&store, &format!("{track}/.info")).await.is_some(), "{track}");
@@ -2398,8 +2409,9 @@ async fn idle_tracks_outlive_a_lifecycle_rule_while_the_broadcast_is_live() {
 			.iter()
 			.filter(|op| **op == crate::mock::Op::Get(path.clone()))
 			.count();
-		assert_eq!(gets, 2, "{track}: read by resume, then once to rewrite");
-		assert!(puts(&ops, &format!("{track}/{first}")) >= 6, "{track}");
+		let puts = puts(&ops, &format!("{track}/{first}"));
+		assert!(puts >= 6, "{track}");
+		assert_eq!(gets, 1 + puts, "{track}: read by resume, then for each rewrite");
 		assert!(get(&store, &format!("{track}/.info")).await.is_some(), "{track}");
 		assert!(get(&store, &format!("{track}/{first}")).await.is_some(), "{track}");
 	}
@@ -2419,7 +2431,7 @@ async fn idle_tracks_outlive_a_lifecycle_rule_while_the_broadcast_is_live() {
 
 /// Tracks that churn through the broadcast, each finishing or dropping after one group, hold no
 /// payload once retired: every refresh reads each one's newest object back from the store, and
-/// each survives a lifecycle rule and replays. One listed again rewrites from memory once more.
+/// each survives a lifecycle rule and replays. So does one still subscribed or listed again.
 #[tokio::test(start_paused = true)]
 async fn retired_tracks_release_payloads_and_reread_on_refresh() {
 	const LIFECYCLE: Duration = Duration::from_secs(30);
@@ -2460,25 +2472,22 @@ async fn retired_tracks_release_payloads_and_reread_on_refresh() {
 		assert!(get(&store, &format!("churn{i}/.info")).await.is_some(), "churn{i}");
 		assert_eq!(replay_first(&store, &format!("churn{i}")).await, format!("churn{i}"));
 	}
-	assert!(
-		!ops.iter()
-			.any(|op| matches!(op, crate::mock::Op::Get(path) if path.starts_with("rec/video/"))),
-		"the subscribed track rewrites from memory"
-	);
+	let reads = |ops: &[crate::mock::Op], track: &str| {
+		let prefix = format!("rec/{track}/");
+		ops.iter()
+			.filter(|op| matches!(op, crate::mock::Op::Get(path) if path.starts_with(&prefix)))
+			.count()
+	};
+	assert!(reads(&ops, "video") >= 5, "a subscribed track reads its own back too");
 
-	// Listed again, a dropped track reads its newest object back once, then keeps it.
+	// Listed again, a dropped track goes on reading its newest object back.
 	let again = broadcast.create_track("churn1", timed()).unwrap();
 	subscribed(&again).await;
 	store.inner().take();
 	live(&store, &video, CHURN * 5 + 60, 60, LIFECYCLE).await;
 	let ops = store.inner().take();
-	let key = format!("churn1/{first}");
-	let gets = ops
-		.iter()
-		.filter(|op| **op == crate::mock::Op::Get(format!("rec/{key}")))
-		.count();
-	assert_eq!(gets, 1, "read back once, then rewritten from memory");
-	assert!(puts(&ops, &key) >= 5);
+	assert!(reads(&ops, "churn1") >= 5);
+	assert_eq!(puts(&ops, &format!("churn1/{first}")), reads(&ops, "churn1"));
 	assert_eq!(replay_first(&store, "churn1").await, "churn1");
 
 	drop((again, video, finished_tracks));

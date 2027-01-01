@@ -1512,6 +1512,41 @@ impl GroupState {
 		Poll::Ready(Ok(None))
 	}
 
+	/// The size and timestamp a whole read of the frame at `index` returns, `None` until it is
+	/// complete. A compressed frame answers with the plain size its slice declares, which
+	/// inflating it holds it to.
+	pub(super) fn peek_frame(&self, index: usize, raw: bool) -> Result<Option<frame::Info>> {
+		self.check_read(index, raw)?;
+		let plain = self.plain(raw);
+		if index < self.held()
+			&& let Some(plain) = plain
+		{
+			self.charge.refresh();
+			return match plain.source(index) {
+				Some(Source::Ready(header, _)) => Ok(Some(header.info)),
+				_ => Err(Error::Stream(StreamError::Evicted)),
+			};
+		}
+		if index >= self.committed() {
+			return Ok(None);
+		}
+		// Its first slice builds on frames it never held, so the read can't inflate it either.
+		if plain.is_some() && self.offset != 0 {
+			return Err(Error::Lagged);
+		}
+		let Some(info) = self.frames().get(index).map(|entry| frame::Info {
+			size: match plain {
+				Some(_) => entry.inflated,
+				None => entry.frame.payload.len() as u64,
+			},
+			timestamp: entry.frame.timestamp,
+		}) else {
+			return Ok(None);
+		};
+		self.charge.refresh();
+		Ok(Some(info))
+	}
+
 	/// Resolve the group's terminal state for a reader positioned at `index`.
 	///
 	/// A finished group is still aborted once its frames are released to free memory

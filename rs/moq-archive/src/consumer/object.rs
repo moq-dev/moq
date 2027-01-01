@@ -18,6 +18,8 @@ use super::index::{self, Index, Start};
 use crate::layout::{Header, Table};
 use crate::{Error, Result};
 
+const CEILING: u64 = crate::layout::OBJECT_CEILING as u64;
+
 /// The first bytes read of an object for its table. An object names its table's length nowhere,
 /// so the read guesses, then doubles. This holds the table of ten seconds of 30 fps video, about
 /// nine bytes a frame, in one round trip, five times a producer's default object.
@@ -143,6 +145,42 @@ fn split(table: &Table, positions: ops::Range<usize>, bytes: Bytes, at: u64) -> 
 		.collect()
 }
 
+/// The table of the object at `path`, which is at most `limit` bytes, and the object's first bytes
+/// it was decoded from: all of them if `whole`, or a prefix never longer than [`CEILING`].
+pub(crate) async fn table<S: ObjectStore>(
+	store: &S,
+	path: &Path,
+	timed: bool,
+	whole: bool,
+	limit: u64,
+) -> Result<(Table, BytesMut)> {
+	let mut held = BytesMut::new();
+	let mut next = TABLE_READ;
+	loop {
+		let from = held.len() as u64;
+		let to = from.saturating_add(next).min(CEILING);
+		if from == to {
+			return Err(Error::Table);
+		}
+		let options = GetOptions {
+			range: (!whole).then_some(GetRange::Bounded(from..to)),
+			..Default::default()
+		};
+		let got = store.get_opts(path, options).await?;
+		let size = got.meta.size;
+		if size > limit || got.range.end > CEILING {
+			return Err(Error::Table);
+		}
+		held.extend_from_slice(&got.bytes().await?);
+		match Table::decode(&held, size, timed)? {
+			Some(table) => return Ok((table, held)),
+			// The store cut the object short of the size it states.
+			None if held.len() as u64 == from => return Err(Error::Table),
+			None => next = held.len() as u64,
+		}
+	}
+}
+
 /// The table of the object at `path`, from the cache or a ranged GET, checked against the key it is
 /// listed under. `whole` says the caller goes on to every payload, so a miss reads them with it.
 /// `None` once the object is gone.
@@ -182,24 +220,7 @@ async fn open_indexed<S: ObjectStore>(
 		Ok(Cached::Group(_)) => unreachable!("a table's key holds a table"),
 		Err(missing) => missing,
 	};
-	let mut held = BytesMut::new();
-	let mut next = TABLE_READ;
-	let table = loop {
-		let from = held.len() as u64;
-		let options = GetOptions {
-			range: (!whole).then_some(GetRange::Bounded(from..from.saturating_add(next))),
-			..Default::default()
-		};
-		let got = shared.store.inner().get_opts(path, options).await?;
-		let size = got.meta.size;
-		held.extend_from_slice(&got.bytes().await?);
-		match Table::decode(&held, size, timed)? {
-			Some(table) => break table,
-			// The store cut the object short of the size it states.
-			None if held.len() as u64 == from => return Err(Error::Table),
-			None => next = held.len() as u64,
-		}
-	};
+	let (table, held) = table(shared.store.inner(), path, timed, whole, CEILING).await?;
 	let found = table.start()?;
 	if (found.group, found.frame) != start {
 		return Err(Error::Path(path.to_string()));

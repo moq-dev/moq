@@ -198,6 +198,10 @@ pub(crate) struct Object {
 	pub skips: Option<Vec<ops::Range<u64>>>,
 }
 
+/// Largest payload with room for its object, entry and frame.
+pub(crate) const OBJECT_CEILING: usize =
+	32 * 1024 * 1024 + size_of::<Object>() + size_of::<Entry>() + size_of::<Frame>();
+
 impl Object {
 	/// The key this object is stored under.
 	pub(crate) fn start(&self) -> Result<Start> {
@@ -214,24 +218,14 @@ impl Object {
 	}
 
 	/// Whether this object closes a previously stored run without adding frames.
+	#[cfg(test)]
 	pub(crate) fn is_end_only(&self) -> bool {
 		self.entries.first().is_some_and(|entry| entry.frames.is_empty())
 	}
 
 	/// Where recording resumes: after the last frame or, if its end is known, after its group.
 	pub(crate) fn next(&self) -> Result<Position> {
-		let last = self.entries.last().ok_or(Error::Empty)?;
-		if last.end.is_some() {
-			return Ok(Position::group(last.sequence + 1));
-		}
-		let first = match self.entries.len() {
-			1 => self.frame_start,
-			_ => 0,
-		};
-		Ok(Position::new(
-			last.sequence,
-			first.checked_add(last.frames.len() as u64).ok_or(Error::Overflow)?,
-		))
+		self.table().next()
 	}
 
 	/// The version, first frame index, entry table, optional v3 skip table, and payloads in order.
@@ -283,6 +277,7 @@ impl Object {
 
 	/// Decode a whole object, its table before slicing any payload; `timed` is whether the track's
 	/// `.info` declares a timescale, which says whether each frame stores a timestamp.
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn decode(mut buf: impl Buf, timed: bool) -> Result<Self> {
 		let bytes = buf.copy_to_bytes(buf.remaining());
 		let table = Table::decode(&bytes, bytes.len() as u64, timed)?.ok_or(Error::Table)?;
@@ -459,6 +454,19 @@ impl Table {
 			group: first.sequence,
 			frame: self.frame_start,
 		})
+	}
+
+	/// Where recording resumes: after the last frame or, if its end is known, after its group.
+	pub(crate) fn next(&self) -> Result<Position> {
+		let last = self.entries.last().ok_or(Error::Empty)?;
+		if last.end.is_some() {
+			return Ok(Position::group(last.sequence + 1));
+		}
+		let first = self.first(self.entries.len() - 1);
+		Ok(Position::new(
+			last.sequence,
+			first.checked_add(last.frames.len() as u64).ok_or(Error::Overflow)?,
+		))
 	}
 
 	/// The index within its group of the first frame of the entry at `position`.

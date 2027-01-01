@@ -73,6 +73,44 @@ fn sparse_skips_stay_within_the_pool() {
 	assert_eq!(skips.hole_end(2 * 9_999), Some(2 * 9_999 + 1), "the newest is kept");
 }
 
+/// Even without cache-pool pressure, retained skip runs stay capped at [`MAX_RUNS`], shedding the
+/// oldest runs first and keeping billing in step.
+#[test]
+fn sparse_skips_stay_bounded_without_pool_pressure() {
+	let (skips, pool) = bound(None);
+	let total = MAX_RUNS + 200;
+	for key in 0..total {
+		skips.learn(&runs([2 * key..2 * key + 1]));
+	}
+	assert_eq!(skips.billed(), MAX_RUNS * RUN_OVERHEAD);
+	assert_eq!(pool.used(), MAX_RUNS * RUN_OVERHEAD);
+	assert_eq!(skips.hole_end(0), None, "oldest run shed past MAX_RUNS");
+	assert_eq!(
+		skips.hole_end(2 * (total - 1)),
+		Some(2 * (total - 1) + 1),
+		"newest run retained"
+	);
+}
+
+/// A low-key harvest (such as a backfill or floor harvest) into a full [`Skips`] keeps the runs
+/// it just learned and sheds older runs instead.
+#[test]
+fn a_low_harvest_into_full_skips_keeps_fresh_runs() {
+	let (skips, pool) = bound(None);
+	let base = 10_000u64;
+	for i in 0..MAX_RUNS {
+		skips.learn(&runs([base + 2 * i..base + 2 * i + 1]));
+	}
+	assert_eq!(skips.billed(), MAX_RUNS * RUN_OVERHEAD);
+	skips.learn(&runs([1..2, 5..6]));
+	assert_eq!(skips.billed(), MAX_RUNS * RUN_OVERHEAD);
+	assert_eq!(pool.used(), MAX_RUNS * RUN_OVERHEAD);
+	assert_eq!(skips.hole_end(1), Some(2), "fresh low run kept");
+	assert_eq!(skips.hole_end(5), Some(6), "fresh low run kept");
+	assert_eq!(skips.hole_end(base), None, "oldest prior run shed");
+	assert_eq!(skips.hole_end(base + 2), None, "second oldest prior run shed");
+}
+
 /// A pool at capacity, a relay's normal state, sheds older runs for a harvest's debt but
 /// keeps the runs that harvest just learned until the next one.
 #[test]
