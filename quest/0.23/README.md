@@ -85,7 +85,7 @@ Opened 2026-12-28 (maintainer, `0.23` audit & roadmap plan):
     `0.22` (no new `libmoq` C functions in
     [ffi-finished-track-catalog-end.md](/quest/0.23.x/ffi-finished-track-catalog-end.md)).
   - Plan `#15088` as [mediacodec-kodecs.md](/quest/0.23/mediacodec-kodecs.md) in
-    `0.23`, promote [watch-unattended-recovery.md](/quest/0.22.0/watch-unattended-recovery.md)
+    `0.23`, promote the completed watch unattended recovery quest
     (`#15021`) into `0.22.0`, authorize landing open draft PR
     [#15052](https://github.com/moq-dev/moq/pull/15052)
     ([kuic-separate-local-max-streams.md](/quest/0.23.x/kuic-separate-local-max-streams.md),

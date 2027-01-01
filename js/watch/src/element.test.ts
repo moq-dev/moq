@@ -1,7 +1,9 @@
 import { afterAll, expect, mock, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import { FakeVideoFrame } from "@moq/common/media.test";
 import { FakeElement, Registry, stubGlobals } from "@moq/common/test";
+import { Signal } from "@moq/signals";
 import { FakeConnection } from "../../net/src/connection/fake.test-util.ts";
 import { accept } from "../../net/src/connection/index.ts";
 import * as Lite from "../../net/src/lite/index.ts";
@@ -71,6 +73,89 @@ test("importing the entrypoint registers <moq-watch> before the import finishes"
 	require("./element");
 	expect(registry.get("moq-watch")).toBeDefined();
 	expect(registry.get("moq-sync")).toBeDefined();
+});
+
+// Deliver child changes like the browser, including replacements made by the element itself.
+async function mountedCanvas(backend: "webgpu" | "2d", worksAt?: number) {
+	onTestFinished(new Manual().install().close);
+	const { default: MoqWatch } = await import("./element.ts");
+	let changed = () => {};
+	const dom = stubGlobals({
+		MutationObserver: class extends Observer {
+			constructor(callback: () => void) {
+				super();
+				changed = callback;
+			}
+		},
+	});
+	onTestFinished(() => dom[Symbol.dispose]());
+	let swaps = 0;
+	class Canvas {
+		width = 320;
+		height = 180;
+		getContext() {
+			if (swaps !== worksAt) return null;
+			worksAt = undefined;
+			return { canvas: this, save() {}, restore() {}, fillRect() {}, setTransform() {}, drawImage() {} };
+		}
+		cloneNode() {
+			return new Canvas();
+		}
+		replaceWith(next: Canvas) {
+			// Bound even a broken implementation so it fails instead of spinning forever.
+			if (++swaps > 6) throw new Error("unbounded canvas replacement");
+			current = next;
+			queueMicrotask(changed);
+		}
+	}
+	let current = new Canvas();
+	const el = new MoqWatch();
+	onTestFinished(() => el.close());
+	Object.assign(el, { querySelector: (tag: string) => (tag === "canvas" ? current : null) });
+	el.visible = "never";
+	el.backend = backend;
+	el.connectedCallback();
+	await yieldNow();
+	return {
+		el,
+		swaps: () => swaps,
+		replace() {
+			current = new Canvas();
+			changed();
+		},
+	};
+}
+
+test("a permanently unusable canvas stops after three swaps and an external canvas gets a fresh budget", async () => {
+	const { el, swaps, replace } = await mountedCanvas("2d");
+	expect(swaps()).toBe(3);
+	expect(el.renderer.out.error.peek()?.name).toBe("InvalidStateError");
+	replace();
+	await yieldNow();
+	expect(swaps()).toBe(6);
+	expect(el.renderer.out.error.peek()?.name).toBe("InvalidStateError");
+});
+
+test("an unsupported WebGPU backend does not replace the canvas", async () => {
+	const { el, swaps } = await mountedCanvas("webgpu");
+	expect(el.renderer.out.error.peek()?.name).toBe("NotSupportedError");
+	expect(swaps()).toBe(0);
+});
+
+test("painting a frame restores the exhausted canvas budget", async () => {
+	const { el, swaps } = await mountedCanvas("2d", 3);
+	expect(swaps()).toBe(3);
+	const frame = el.video.out.frame;
+	if (!(frame instanceof Signal)) throw new Error("expected the decoder's frame signal");
+	frame.set(new FakeVideoFrame(42));
+	await yieldNow();
+	expect(el.renderer.out.timestamp.peek()).toEqual(Duration.micros(42));
+	el.backend = "webgpu";
+	await yieldNow();
+	el.backend = "2d";
+	await yieldNow();
+	expect(swaps()).toBe(6);
+	expect(el.renderer.out.error.peek()?.name).toBe("InvalidStateError");
 });
 
 test("catalog formats refuse unknown values rather than selecting detection", () => {

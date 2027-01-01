@@ -191,6 +191,11 @@ export class Terminal {
 		return preroll;
 	}
 
+	/** Drop packet history after a codec failure so a replacement cannot replay the corrupt packet. */
+	forget(): void {
+		this.#forget();
+	}
+
 	/**
 	 * Whether a decoded sample is pre-roll output alone, which only primes the decoder. A sample
 	 * reaching past the pre-roll holds the audio after the gap, so it is not.

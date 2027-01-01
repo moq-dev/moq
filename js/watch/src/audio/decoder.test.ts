@@ -193,6 +193,8 @@ let codecs = 0;
 let codecErrors: AudioDecoderInit["error"][] = [];
 // Thrown by the next `decode`, as WebCodecs does synchronously for a chunk it refuses.
 let decodeThrows: Error | undefined;
+// The same packet must fail again if replayed as pre-roll on a fresh codec.
+const poison = new Uint8Array([1, 0xff]);
 // Thrown by the next `configure`, as WebCodecs does for a config it cannot set up.
 let configureThrows: Error | undefined;
 let deferAudioOutput = false;
@@ -257,8 +259,12 @@ beforeEach(() => {
 		async flush() {
 			for (const emit of pendingAudio.splice(0)) emit();
 		}
-		decode(chunk: { timestamp: number; type: EncodedAudioChunkType }) {
+		decode(chunk: EncodedAudioChunkInit) {
 			if (decodeThrows) throw decodeThrows;
+			if (chunk.data === poison) {
+				queueMicrotask(() => this.init.error(new DOMException("corrupt packet", "EncodingError")));
+				return;
+			}
 			if (this.needsKey && chunk.type !== "key") throw new DOMException("key chunk required", "DataError");
 			this.needsKey = false;
 			audioInputs.push(chunk.timestamp);
@@ -273,7 +279,9 @@ beforeEach(() => {
 	const chunk = class {
 		readonly timestamp: number;
 		readonly type: EncodedAudioChunkType;
+		readonly data: EncodedAudioChunkInit["data"];
 		constructor(init: EncodedAudioChunkInit) {
+			this.data = init.data;
 			audioChunks.push(init);
 			this.timestamp = init.timestamp;
 			this.type = init.type;
@@ -521,6 +529,15 @@ async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Con
 			producer.close();
 		},
 	};
+}
+
+// Runtime codec failures get one replacement. A second failure before healthy PCM is fatal.
+async function failAudioTwice(playback: Awaited<ReturnType<typeof play>>, failure: DOMException): Promise<void> {
+	const count = playback.codecs();
+	codecErrors.at(-1)?.(failure);
+	await playback.play(1);
+	await waitFor(playback.codecs, (value) => value === count + 1);
+	codecErrors.at(-1)?.(failure);
 }
 
 // Signals compare a write against the value it replaced, so a range changed in place after delivery
@@ -1014,6 +1031,7 @@ describe("Decoder across a delay change", () => {
 			playback.delay.set(Duration.millis(600));
 			await waitFor(playback.error, Boolean);
 			expect(playback.error.peek()).toBeInstanceOf(RangeError);
+			expect(playback.codecs()).toBe(1);
 			playback.delay.set(Duration.millis(100));
 			await waitFor(playback.sync.out.delay, (value) => value.eq(Duration.millis(100)));
 			await waitFor(playback.codecs, (value) => value === 2);
@@ -1239,7 +1257,12 @@ describe("Decoder across a rendition's absence", () => {
 		const playback = await play(Duration.millis(100));
 		try {
 			await waitFor(playback.blocked, Boolean);
-			codecErrors[0](new DOMException("bad audio", "EncodingError"));
+			const failure = new DOMException("bad audio", "EncodingError");
+			const count = playback.codecs();
+			codecErrors.at(-1)?.(failure);
+			playback.push(frame());
+			await waitFor(playback.codecs, (value) => value === count + 1);
+			codecErrors.at(-1)?.(failure);
 			await waitFor(playback.error, Boolean);
 			await waitFor(playback.blocked, (blocked) => !blocked);
 			expect(contexts[0].state).toBe("suspended");
@@ -2027,7 +2050,7 @@ describe("Decoder stalls", () => {
 	it("counts nothing once the rendition fails to decode", async () => {
 		const counts = await stopAfterPlaying(async (playback) => {
 			const failure = new DOMException("bad", "EncodingError");
-			codecErrors.at(-1)?.(failure);
+			await failAudioTwice(playback, failure);
 			await waitFor(playback.error, (value) => value === failure);
 		});
 		expect(counts).toEqual({ stalls: 0, feedback: 0 });
@@ -2119,7 +2142,7 @@ describe("fatal decoder errors", () => {
 						playback.push(error);
 					} else {
 						decodeThrows = error;
-						await playback.play(1);
+						await playback.play(2);
 					}
 					await waitFor(playback.error, (value) => value === error);
 					expect(playback.error.peek()).toBe(error);
@@ -2139,7 +2162,7 @@ describe("fatal decoder errors", () => {
 			await playback.play();
 			const before = close.mock.calls.length;
 			const failure = new DOMException("invalid encoded audio", "EncodingError");
-			codecErrors.at(-1)?.(failure);
+			await failAudioTwice(playback, failure);
 			await waitFor(playback.error, (value) => value === failure);
 			expect(playback.error.peek()).toBe(failure);
 			expect(close.mock.calls.length).toBeGreaterThan(before);
@@ -2151,7 +2174,7 @@ describe("fatal decoder errors", () => {
 			await yieldNow();
 			const attempts = playback.subscriptions();
 			expect(playback.error.peek()).toBe(failure);
-			expect(playback.codecs()).toBe(1);
+			expect(playback.codecs()).toBe(2);
 			playback.remove();
 			await waitFor(playback.track, (value) => value === undefined);
 			playback.replace();
@@ -2170,7 +2193,7 @@ describe("fatal decoder errors", () => {
 		try {
 			await playback.play();
 			const failure = new DOMException("invalid encoded audio", "EncodingError");
-			codecErrors.at(-1)?.(failure);
+			await failAudioTwice(playback, failure);
 			await waitFor(playback.error, (value) => value === failure);
 			playback.decoding.set(false);
 			// Hiding the failed rendition should leave its error latched.
@@ -2189,7 +2212,7 @@ describe("fatal decoder errors", () => {
 		try {
 			await playback.play();
 			const failure = new DOMException("invalid encoded audio", "EncodingError");
-			codecErrors.at(-1)?.(failure);
+			await failAudioTwice(playback, failure);
 			await waitFor(playback.error, (value) => value === failure);
 			playback.disable();
 			await waitFor(playback.track, (value) => value === undefined);
@@ -2197,11 +2220,169 @@ describe("fatal decoder errors", () => {
 			// Restoring the same rendition should leave its failure latched.
 			await yieldNow();
 			expect(playback.error.peek()).toBe(failure);
-			expect(playback.codecs()).toBe(1);
+			expect(playback.codecs()).toBe(2);
 		} finally {
 			playback.close();
 		}
 	});
+});
+
+it("fails initial audio configuration without spending a runtime restart", async () => {
+	const playback = await play(Duration.millis(100));
+	try {
+		configureThrows = new TypeError("invalid config");
+		playback.restore({ numberOfChannels: 1 });
+		await waitFor(playback.error, (value) => value === configureThrows);
+		// One initial codec for each configuration.
+		expect(playback.codecs()).toBe(2);
+	} finally {
+		playback.close();
+	}
+});
+
+it("recovers a synchronous decode throw without replacing the subscription, clock or ring", async () => {
+	const playback = await play(Duration.millis(100));
+	const reset = spyOn(playback.sync, "reset");
+	try {
+		await playback.play();
+		const subscriptions = playback.subscriptions();
+		const [ring] = playback.rings();
+		const resets = playback.resets();
+		decodeThrows = new Error("decode refused");
+		await playback.play(1);
+		decodeThrows = undefined;
+		const [next] = await playback.play(1);
+		expect(playback.inserted().at(-1)).toBe(next);
+		expect(playback.codecs()).toBe(2);
+		expect(playback.subscriptions()).toBe(subscriptions);
+		expect(playback.rings()).toEqual([ring]);
+		expect(playback.resets()).toBe(resets);
+		expect(reset).not.toHaveBeenCalled();
+		expect(playback.error.peek()).toBeUndefined();
+	} finally {
+		playback.close();
+	}
+});
+
+it("ignores retired audio callbacks and escalates a second failure after brief PCM", async () => {
+	const playback = await play(Duration.millis(100));
+	try {
+		await playback.play();
+		deferAudioOutput = true;
+		await playback.play(1);
+		const late = defined(pendingAudio.shift());
+		const failure = new DOMException("bad packet", "EncodingError");
+		codecErrors[0](failure);
+		deferAudioOutput = false;
+		const [next] = await playback.play(1);
+		expect(playback.inserted().at(-1)).toBe(next);
+		const decoded = playback.feedback().audio?.decoded;
+		late();
+		codecErrors[0](failure);
+		await yieldNow();
+		expect(playback.feedback().audio?.decoded).toBe(decoded);
+		expect(playback.error.peek()).toBeUndefined();
+		codecErrors[1](failure);
+		await waitFor(playback.error, (value) => value === failure);
+		expect(playback.codecs()).toBe(2);
+		expect(playback.stats()?.errors).toBe(1);
+	} finally {
+		playback.close();
+	}
+});
+
+it("reports a failed audio tail with no output when the publisher finishes", async () => {
+	const playback = await play(Duration.millis(100));
+	try {
+		const failure = new DOMException("lost tail", "EncodingError");
+		codecErrors[0](failure);
+		playback.finish();
+		await waitFor(playback.error, (value) => value === failure);
+		expect(playback.codecs()).toBe(1);
+	} finally {
+		playback.close();
+	}
+});
+
+it("reuses an audio restart slot after five seconds of landed PCM", async () => {
+	const playback = await play(Duration.millis(100));
+	try {
+		await playback.play(8);
+		const [ring] = playback.rings();
+		const first = new DOMException("first healthy-window error", "EncodingError");
+		const before = playback.codecs();
+		codecErrors.at(-1)?.(first);
+		const inserted = playback.inserted().length;
+		playback.push(frame());
+		await waitFor(playback.codecs, (value) => value === before + 1);
+		await waitFor(
+			() => playback.inserted().length,
+			(value) => value > inserted,
+		);
+		drain(ring);
+
+		await clock.advance(Duration.secs(5));
+		frameTimestamp += 5_000_000;
+		const healthy = playback.inserted().length;
+		playback.push(frame());
+		await waitFor(
+			() => playback.inserted().length,
+			(value) => value > healthy,
+		);
+		drain(ring);
+
+		const second = new DOMException("second healthy-window error", "EncodingError");
+		codecErrors.at(-1)?.(second);
+		const [next] = await playback.play(1);
+		expect(playback.inserted().at(-1)).toBe(next);
+		expect(playback.codecs()).toBe(before + 2);
+		expect(playback.stats()?.errors).toBe(2);
+		expect(playback.error.peek()).toBeUndefined();
+	} finally {
+		playback.close();
+	}
+});
+
+it("wakes a parked audio decode when its codec fails", async () => {
+	const playback = await play(Duration.millis(100));
+	try {
+		codecQueue = 1;
+		playback.push(frame());
+		await waitFor(playback.decoder.cause, (cause) => cause === "decoder");
+		codecErrors[0](new DOMException("parked decoder error", "EncodingError"));
+		// No dequeue event will arrive for the failed codec.
+		await waitFor(playback.reading, Boolean);
+		expect(playback.decoder.cause.peek()).toBe("network");
+		codecQueue = 0;
+		const [next] = await playback.play(1);
+		expect(audioInputs).toEqual([next]);
+		expect(playback.codecs()).toBe(2);
+		expect(playback.error.peek()).toBeUndefined();
+	} finally {
+		codecQueue = 0;
+		playback.close();
+	}
+});
+
+it("does not replay a corrupt packet as warmup after an audio codec restart", async () => {
+	const playback = await play(Duration.millis(100));
+	try {
+		playback.restore({ warmup: 80 });
+		await waitFor(playback.codecs, (value) => value >= 2);
+		await playback.play();
+		const bad = frame();
+		bad.frame.payload = poison;
+		playback.push(bad);
+		await playback.caughtUp();
+		const before = audioChunks.length;
+		const good = await playback.play(6);
+		expect(audioChunks.slice(before).map((chunk) => chunk.timestamp)).toEqual(good);
+		expect(playback.inserted().at(-1)).toBe(good.at(-1));
+		expect(playback.codecs()).toBe(3);
+		expect(playback.error.peek()).toBeUndefined();
+	} finally {
+		playback.close();
+	}
 });
 
 it("does not build a worklet or start children when disabled as its module loads", async () => {
@@ -2276,6 +2457,7 @@ describe("an audio graph that fails to load", () => {
 				await waitFor(playback.stallSignal, (value) => !value);
 				await waitFor(state, ({ kind }) => kind === "failed");
 				expect(state.peek()).toMatchObject({ source: "audio", message: "worklet unavailable" });
+				expect(playback.codecs()).toBe(1);
 				await waitFor(
 					() => close.mock.calls.length,
 					(count) => count > closed,
@@ -2885,7 +3067,7 @@ it("keeps audio's opening buffered while an enabled video track fills", async ()
 	}
 });
 
-it("releases buffered video when audio fails to decode before it starts", async () => {
+it("releases buffered video when audio exhausts recovery before startup", async () => {
 	const playback = await play(Duration.millis(100), true);
 	const video = playback.sync.track({
 		target: new Signal(Duration.millis(100)),
@@ -2895,7 +3077,12 @@ it("releases buffered video when audio fails to decode before it starts", async 
 		video.received(Duration.ZERO);
 		await clock.advance(Duration.ZERO);
 		expect(playback.sync.playing.peek()).toBe(false);
-		codecErrors[0](new DOMException("bad audio", "EncodingError"));
+		const failure = new DOMException("bad audio", "EncodingError");
+		codecErrors[0](failure);
+		await playback.play(6);
+		await waitFor(playback.codecs, (count) => count === 2);
+		codecErrors[1](failure);
+		await waitFor(playback.error, (error) => error === failure);
 		await waitFor(playback.sync.playing, Boolean);
 	} finally {
 		video.close();

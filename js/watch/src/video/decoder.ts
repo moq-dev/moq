@@ -27,6 +27,9 @@ import type { Source } from "./source.ts";
 // The amount of time to wait before considering the video to be buffering.
 const BUFFERING = Duration.millis(500);
 
+// Require five seconds of presentation so a valid keyframe followed by a bad delta cannot rearm us.
+const HEALTHY = Duration.secs(5);
+
 // How long fast playback has to catch up before it counts as unsustainable.
 const SUSTAINED = Duration.secs(1);
 
@@ -931,8 +934,11 @@ class Rendition {
 
 	// The codec being fed, or undefined from its failure until a keyframe opens the next one.
 	#codec?: VideoDecoder;
+	#dequeueListener?: { decoder: VideoDecoder; listener: () => void };
 	// The codec error this rendition restarted after. It restarts once, so the next one is fatal.
 	#restarted?: Error;
+	// When the replacement first presented a frame, used to clear #restarted after sustained health.
+	#recoveredAt?: Instant;
 	#recovery = new Recovery();
 	// The last frame accepted for decode, unless a cut came after it.
 	#previous?: Duration;
@@ -1152,7 +1158,7 @@ class Rendition {
 			return true;
 		};
 		// Show a decoded picture once the clock reaches it.
-		const present = async (frame: VideoFrame, generation: number) => {
+		const present = async (frame: VideoFrame, generation: number, decoder: VideoDecoder) => {
 			this.#parked++;
 			try {
 				const timestamp = Duration.micros(frame.timestamp);
@@ -1188,6 +1194,13 @@ class Rendition {
 				// Deliver each paced picture before the renderer signal can coalesce a burst.
 				this.#onFrame(this, frame);
 				this.timestamp.set(timestamp);
+				if (this.#codec === decoder && this.#restarted) {
+					this.#recoveredAt ??= now();
+					if (now().since(this.#recoveredAt).ge(HEALTHY)) {
+						this.#restarted = undefined;
+						this.#recoveredAt = undefined;
+					}
+				}
 				this.evicted.set(this.consumer?.evicted.peek() ?? false);
 
 				// Trim the decode buffer as frames are rendered
@@ -1209,7 +1222,9 @@ class Rendition {
 			const held = this.#held;
 			if (!held || this.#refill?.priming || this.first.peek() !== undefined) return;
 			this.#held = undefined;
-			void present(held.frame, this.#generation);
+			const decoder = this.#codec;
+			if (decoder) void present(held.frame, this.#generation, decoder);
+			else held.frame.close();
 		};
 
 		const open = () => {
@@ -1249,20 +1264,25 @@ class Rendition {
 					}
 
 					const held = this.#release(timestamp);
-					if (held) void present(held, generation);
-					await present(frame, generation);
+					if (held) void present(held, generation, decoder);
+					await present(frame, generation, decoder);
 				},
 				error: (error) => this.#fail(effect, decoder, error),
 			});
 			this.#codec = decoder;
 			const onDequeue = () => this.#wakeDecode();
 			if (typeof decoder.addEventListener === "function") {
+				this.#dequeueListener?.decoder.removeEventListener("dequeue", this.#dequeueListener.listener);
 				decoder.addEventListener("dequeue", onDequeue);
-				effect.cleanup(() => decoder.removeEventListener("dequeue", onDequeue));
+				this.#dequeueListener = { decoder, listener: onDequeue };
 			}
 			return decoder;
 		};
 		effect.cleanup(() => {
+			if (this.#dequeueListener) {
+				this.#dequeueListener.decoder.removeEventListener("dequeue", this.#dequeueListener.listener);
+				this.#dequeueListener = undefined;
+			}
 			this.#clearQueue();
 			this.#wakeDecode();
 			this.#wakeDrain();
@@ -1677,6 +1697,7 @@ class Rendition {
 	// A fresh timeline invalidates parked pictures and its previous decoded span. The held picture
 	// stays until the new keyframe renders; the codec resets before that keyframe is decoded.
 	#onBreak(): void {
+		this.#recoveredAt = undefined;
 		this.#generation++;
 		this.#onRestart(this);
 		this.#resume = undefined;
@@ -1697,7 +1718,12 @@ class Rendition {
 	// failure restarts it, and the next is final. A codec already out of use has nothing left to say.
 	#fail(effect: Effect, decoder: VideoDecoder, err: unknown): void {
 		if (effect.abort.aborted || this.#codec !== decoder) return;
+		if (this.#dequeueListener?.decoder === decoder) {
+			decoder.removeEventListener("dequeue", this.#dequeueListener.listener);
+			this.#dequeueListener = undefined;
+		}
 		this.#codec = undefined;
+		this.#recoveredAt = undefined;
 		if (decoder.state !== "closed") decoder.close();
 		const error = err instanceof Error ? err : new Error(String(err));
 		if (this.#restarted) {

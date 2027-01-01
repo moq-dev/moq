@@ -1319,6 +1319,58 @@ describe("Decoder failure recovery", () => {
 		}
 	});
 
+	it("resets a transient decoder restart after sustained healthy presentation", async () => {
+		using _clock = manualAt(1000);
+		const { playback, feeds, errors, close } = await playing();
+		try {
+			playback.fail(failure);
+			feeds.push(0, sample(2n, 200_000));
+			await shown(playback, 200);
+			await clock.advance(Duration.secs(5));
+			feeds.push(0, sample(3n, 300_000));
+			await shown(playback, 300);
+
+			playback.fail(failure);
+			feeds.push(0, sample(4n, 400_000));
+			await shown(playback, 400);
+			expect(errors).toEqual([]);
+			expect(playback.decoder.out.error.peek()).toBeUndefined();
+			expect(playback.decoder.out.stats.peek()?.errors).toBe(2);
+		} finally {
+			close();
+		}
+	});
+
+	it("a corrupt delta after each keyframe exhausts recovery despite late callbacks", async () => {
+		using _clock = manualAt(1000);
+		const feeds = new Feeds();
+		// Neither bad delta produces a picture before WebCodecs reports the error.
+		const playback = await guardedPlayback("legacy", [], [133_000, 233_000], false, 0, { feeds });
+		try {
+			for (const group of [1, 2]) {
+				const at = group * 100_000;
+				feeds.push(0, sample(BigInt(group), at), sample(BigInt(group), at + 33_000, false));
+				await shown(playback, at / 1000);
+				await waitFor(
+					() => playback.submitted.at(-1),
+					(timestamp) => timestamp === at + 33_000,
+				);
+				if (group === 2) {
+					playback.emit(220_000, 0);
+					playback.fail(failure, 0);
+					await yieldNow();
+					expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(200));
+					expect(playback.decoder.out.error.peek()).toBeUndefined();
+				}
+				playback.fail(failure);
+			}
+			await waitFor(playback.decoder.out.error, (error) => error === failure);
+			expect(playback.codecs.peek()).toBe(2);
+		} finally {
+			playback.close();
+		}
+	});
+
 	it("restarts at a keyframe already queued behind the failed decoder", async () => {
 		const clock = manualAt(1000);
 		const feeds = new Feeds();

@@ -8,7 +8,7 @@ Non-goals: allowing a single `Dials` queue to be re-claimed across multiple `Rec
 
 ## Plan
 
-Decided 2026-12-30 (maintainer, `/quest-import` triage of `#15021`): ✅ promote from `quest/0.24/` to `quest/0.23.x/` alongside [watch-unattended-recovery.md](/quest/0.22.0/watch-unattended-recovery.md) so unattended browser and native clients get opt-in startup reconnect retries in `0.23.x` without adding an `isTerminal` error classifier (rejected: leaving startup retry in `0.24`).
+Decided 2026-12-30 (maintainer, `/quest-import` triage of `#15021`): ✅ promote from `quest/0.24/` alongside the completed watch unattended recovery quest so unattended browser and native clients get opt-in startup reconnect retries in `0.23.x` without adding an `isTerminal` error classifier (rejected: leaving startup retry in `0.24`).
 
 Punted from `0.22.x` 2026-12-26 (maintainer-requested backlog prune), overriding the deferral rejected below.
 
@@ -45,4 +45,4 @@ Public API: additive (`retry_from_startup` on `moq-tokio`, additive setter on `m
 
 ## Related
 
-- [Reset transient WebCodecs decoder recovery on healthy playback and bound moq-watch canvas swaps](/quest/0.22.0/watch-unattended-recovery.md) - sibling unattended browser playback recovery quest from `#15021`
+- Reset transient WebCodecs decoder recovery on healthy playback and bound moq-watch canvas swaps - sibling unattended browser playback recovery quest from `#15021`

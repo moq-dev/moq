@@ -1,5 +1,5 @@
 import * as Browser from "@moq/browser";
-import { Duration, Instant, type Wall } from "@moq/clock";
+import { Duration, Instant, now, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
@@ -40,6 +40,9 @@ type FrameRead = Extract<Container.Read, { kind: "frame" }>;
 
 // Ranges this close are adjacent: the tolerance for float precision.
 const ADJACENT = Duration.millis(1);
+
+// Allow isolated glitches, but require five seconds of usable PCM before another restart.
+const HEALTHY = Duration.secs(5);
 
 type Queued = {
 	// In microseconds.
@@ -132,7 +135,7 @@ export interface Stats {
 	accelerated: Duration;
 	/** Frames that arrived after their playout time. */
 	late: number;
-	/** Renditions that failed to decode. */
+	/** Codec failures, including transient failures that recovered and fatal rendition failures. */
 	errors: number;
 	/** Times playback stalled waiting for audio once it had played. */
 	stalls: number;
@@ -183,6 +186,8 @@ type Attempt = {
 
 	config: DecoderConfig;
 	failure: Signal<Error | undefined>;
+	// A codec escalation has already been counted by its first transient failure.
+	escalate: (error: Error) => void;
 	path: Moq.Path.Valid;
 	key: Key;
 	// A live observer can come and go while the ordered delivery subscription stays open.
@@ -195,6 +200,14 @@ type Attempt = {
 	// milliseconds.
 	trail?: { since: number; latest: number; least: number };
 	refill?: Container.ConsumerProps["refill"];
+};
+
+type CodecControl = {
+	current?: AudioDecoder;
+	restarted?: Error;
+	open: (initial?: boolean) => AudioDecoder | undefined;
+	fail: (decoder: AudioDecoder, error: unknown) => void;
+	wake?: () => void;
 };
 
 // The newest container consumer, the path it reads, and its codec, whose estimate a replacement
@@ -867,8 +880,9 @@ export class Decoder {
 			if (this.#pending.peek()?.effect === run) this.#pending.set(undefined);
 			if (this.#active?.effect !== run) run.close();
 		});
+		let counted: Error | undefined;
 		const fail = (error: Error, maxAge?: Duration) => {
-			this.#count(rendition, { errors: 1 }, (stats) => ({ errors: stats.errors + 1 }));
+			if (error !== counted) this.#count(rendition, { errors: 1 }, (stats) => ({ errors: stats.errors + 1 }));
 			if (this.#active?.effect === run && this.#pending.peek()) {
 				this.#stopActive();
 				return;
@@ -945,6 +959,10 @@ export class Decoder {
 			const attempt: Attempt = {
 				config,
 				failure,
+				escalate: (error) => {
+					counted = error;
+					failure.set(error);
+				},
 				path: active.path,
 				key: rendition,
 				observer: history ? undefined : observer,
@@ -1012,39 +1030,94 @@ export class Decoder {
 		await Browser.Libav.polyfill(hosted.url);
 		if (effect.abort.aborted) return;
 
-		const decoder = new AudioDecoder({
-			output: (data) => {
-				try {
-					const landed = this.#emit(data, attempt);
-					if (landed !== undefined) written = Math.max(written ?? landed, landed);
-				} catch (error) {
-					failure.set(error instanceof Error ? error : new Error(String(error)));
-				} finally {
-					data.close();
-				}
-			},
-			error: (error) => failure.set(error),
-		});
-		effect.cleanup(() => {
-			if (decoder.state !== "closed") decoder.close();
-			// Closing drops what is still decoding, which a refill would otherwise wait on.
-			if (attempt.active.peek()) this.#ring.peek()?.dropped();
-		});
-
 		const decoderConfig: AudioDecoderConfig = {
 			codec: config.codec,
 			sampleRate: config.sampleRate,
 			numberOfChannels: config.numberOfChannels,
 			description,
 		};
-		decoder.configure(decoderConfig);
 
 		// History already arrives in key order. A short opening must reach the ring
 		// even when the rest of the window is silence.
 		const order = attempt.refill ? new Order<FrameRead>(undefined) : this.#order(attempt);
+		let recoveredAt: Instant | undefined;
+		const fail = (decoder: AudioDecoder, err: unknown) => {
+			if (effect.abort.aborted || codec.current !== decoder) return;
+			const error = err instanceof Error ? err : new Error(String(err));
+			codec.current = undefined;
+			if (decoder.state !== "closed") decoder.close();
+			codec.wake?.();
+			if (attempt.active.peek()) {
+				this.#saturated.set(false);
+				this.#ring.peek()?.dropped();
+			}
+			attempt.expected = undefined;
+			attempt.resample = undefined;
+			terminal.forget();
+			order.reset();
+			terminal.update({ kind: "gap" }, attempt.read);
+			if (codec.restarted) {
+				attempt.escalate(error);
+				return;
+			}
+			codec.restarted = error;
+			recoveredAt = undefined;
+			this.#count(key, { errors: 1 }, (stats) => ({ errors: stats.errors + 1 }));
+			console.warn("audio decoder failed, restarting at the next packet", config.codec, error);
+		};
+		effect.cleanup(() => {
+			const decoder = codec.current;
+			codec.current = undefined;
+			codec.wake?.();
+			if (decoder && decoder.state !== "closed") decoder.close();
+			if (attempt.active.peek()) this.#ring.peek()?.dropped();
+		});
+		const open = (initial = false): AudioDecoder | undefined => {
+			const decoder: AudioDecoder = new AudioDecoder({
+				output: (data) => {
+					if (effect.abort.aborted || codec.current !== decoder) {
+						data.close();
+						return;
+					}
+					try {
+						const landed = this.#emit(data, attempt);
+						if (landed !== undefined) {
+							written = Math.max(written ?? landed, landed);
+							if (codec.restarted && codec.current === decoder) {
+								recoveredAt ??= now();
+								if (now().since(recoveredAt).ge(HEALTHY)) {
+									codec.restarted = undefined;
+									recoveredAt = undefined;
+								}
+							}
+						}
+					} catch (error) {
+						failure.set(error instanceof Error ? error : new Error(String(error)));
+					} finally {
+						data.close();
+					}
+				},
+				error: (error) => codec.fail(decoder, error),
+			});
+			codec.current = decoder;
+			try {
+				decoder.configure(decoderConfig);
+			} catch (error) {
+				if (initial) {
+					codec.current = undefined;
+					if (decoder.state !== "closed") decoder.close();
+					throw error;
+				}
+				codec.fail(decoder, error);
+				return undefined;
+			}
+			return decoder;
+		};
+		const codec: CodecControl = { open, fail };
+		open(true);
 		const play = (reads: FrameRead[]) => {
 			read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
-			return this.#play(attempt, decoder, decoderConfig, order, reads);
+			return this.#play(attempt, codec, decoderConfig, order, reads);
 		};
 		for (;;) {
 			const next = await nextMedia(consumer, effect.abort);
@@ -1059,17 +1132,17 @@ export class Decoder {
 					break;
 				}
 				if (next.kind === "finish") {
-					await this.#onFinish(attempt, decoder, () => written);
+					await this.#onFinish(attempt, codec, () => written);
 					break;
 				}
-				if (!(await this.#apply(attempt, decoder, decoderConfig, order, next))) return;
+				if (!(await this.#apply(attempt, codec, decoderConfig, order, next))) return;
 				continue;
 			}
 			const { frame } = next;
 			if (attempt.end !== undefined && frame.timestamp.asMicros() >= attempt.end) {
 				if (!(await play(order.flush()))) return;
 				this.#declare(attempt.end);
-				await this.#onFinish(attempt, decoder, () => written);
+				await this.#onFinish(attempt, codec, () => written);
 				break;
 			}
 			attempt.reached = next.group;
@@ -1101,18 +1174,18 @@ export class Decoder {
 	// before it still plays and the shared clock stays anchored.
 	async #play(
 		attempt: Attempt,
-		decoder: AudioDecoder,
+		codec: CodecControl,
 		config: AudioDecoderConfig,
 		order: Order<FrameRead>,
 		reads: FrameRead[],
 	): Promise<boolean> {
 		for (const read of reads) {
-			if (!(await this.#apply(attempt, decoder, config, order, read))) return false;
+			if (!(await this.#apply(attempt, codec, config, order, read))) return false;
 			if (!order.admit(read)) continue;
 			// A frame stating no duration, such as AAC's, runs the codec's frame length, as queuedRanges
 			// counts it.
 			const duration = packetDuration(config.codec, read.frame) ?? frameDuration(config);
-			if (!(await this.#decode(attempt, decoder, read.frame, duration))) return false;
+			if (!(await this.#decode(attempt, codec, read.frame, duration))) return false;
 		}
 		return true;
 	}
@@ -1122,7 +1195,7 @@ export class Decoder {
 	// would drop it, and a starved decoder skipping groups can hold everything since the last skip.
 	async #apply(
 		attempt: Attempt,
-		decoder: AudioDecoder,
+		codec: CodecControl,
 		config: AudioDecoderConfig,
 		order: Order<FrameRead>,
 		read: Container.Read,
@@ -1132,8 +1205,13 @@ export class Decoder {
 		// a missing interval even when packet sizes change or group keys are sparse.
 		const jump =
 			read.kind === "frame" && attempt.expected && read.frame.timestamp.gt(attempt.expected.add(ADJACENT));
-		if ((terminal.ends(read) || jump) && decoder.state === "configured") {
-			await decoder.flush();
+		const decoder = codec.current;
+		if ((terminal.ends(read) || jump) && decoder?.state === "configured") {
+			try {
+				await decoder.flush();
+			} catch (error) {
+				codec.fail(decoder, error);
+			}
 			if (effect.abort.aborted) return false;
 		}
 		// next() preserves unplayed PCM, but a distant second utterance would wrap the
@@ -1164,17 +1242,29 @@ export class Decoder {
 			}
 		}
 		if (jump && !terminal.ends(read)) terminal.update({ kind: "gap" }, attempt.read);
-		if (this.#onRead(attempt, read) || jump) this.#reprime(attempt, decoder, config, order);
+		if (this.#onRead(attempt, read) || jump) this.#reprime(attempt, codec, config, order);
 		return true;
 	}
 
 	// A reset discards queued codec output, so release its accounting without clearing retained PCM.
-	#reprime(attempt: Attempt, decoder: AudioDecoder, config: AudioDecoderConfig, order: Order<FrameRead>): void {
-		decoder.reset();
+	#reprime(attempt: Attempt, codec: CodecControl, config: AudioDecoderConfig, order: Order<FrameRead>): void {
+		const decoder = codec.current;
+		if (!decoder) return;
+		try {
+			decoder.reset();
+		} catch (error) {
+			codec.fail(decoder, error);
+			return;
+		}
 		attempt.expected = undefined;
 		attempt.resample = undefined;
 		if (attempt.active.peek()) this.#ring.peek()?.dropped();
-		decoder.configure(config);
+		try {
+			decoder.configure(config);
+		} catch (error) {
+			codec.fail(decoder, error);
+			return;
+		}
 		order.reset();
 	}
 
@@ -1182,13 +1272,26 @@ export class Decoder {
 	// to keep going.
 	async #decode(
 		attempt: Attempt,
-		decoder: AudioDecoder,
+		codec: CodecControl,
 		frame: Container.ReceivedFrame,
 		duration: Duration | undefined,
 	): Promise<boolean> {
 		const { effect, terminal } = attempt;
+		const running = () => !effect.abort.aborted && !attempt.failure.peek();
+		if (!running()) return false;
+		const decoder = codec.current ?? codec.open();
+		if (!decoder) return false;
+		// A failure during admission discarded this packet's epoch. Continue with the next
+		// packet only if the attempt itself survived.
+		const retired = () => {
+			if (decoder.state === "closed" && codec.current === decoder) {
+				codec.fail(decoder, new Error("audio decoder closed"));
+			}
+			return codec.current !== decoder || !running();
+		};
 		const ring = await this.#ready(effect);
 		if (!ring) return false;
+		if (retired()) return running();
 
 		// A deep target keeps the outgoing tail encoded. Let it reach the cut before
 		// submitting the replacement, but never wait for media that hasn't arrived.
@@ -1203,18 +1306,25 @@ export class Decoder {
 			await effect.race([
 				Signal.race(this.#decodeBuffered, this.#queued, this.#finish, this.sync.playing, attempt.active),
 			]);
-			if (effect.abort.aborted) return false;
+			if (retired()) return running();
 		}
 
 		// Backpressure: this holds the encoded frame until the playhead nears it or, for the part of
 		// the target above the decoded floor, until enough media is queued behind it. A no-op for live
 		// playback whose whole target fits the floor.
-		if (attempt.active.peek()) await ring.wait(frame.timestamp.asMicros(), effect.abort);
+		if (attempt.active.peek()) {
+			await ring.wait(frame.timestamp.asMicros(), effect.abort);
+			if (retired()) {
+				// The gate may have admitted this packet after the failure released its predecessors.
+				if (!effect.abort.aborted) ring.dropped();
+				return running();
+			}
+		}
 		// Buffered startup needs its decoded floor to release video even before a user
 		// gesture unlocks audio. Ring admission bounds that fill. Afterwards wait for resume.
 		while (this.#suspended.peek() && (!this.sync.out.buffered.peek() || this.sync.playing.peek())) {
-			if (effect.abort.aborted) return false;
 			await effect.race([Signal.race(this.#suspended, this.sync.playing)]);
+			if (retired()) return running();
 		}
 		while (!effect.abort.aborted && decoder.decodeQueueSize > 0) {
 			if (attempt.active.peek()) this.#saturated.set(true);
@@ -1222,31 +1332,36 @@ export class Decoder {
 			// to both startup backlog and a running stream.
 			await new Promise<void>((resolve) => {
 				const done = () => {
+					codec.wake = undefined;
 					decoder.removeEventListener("dequeue", done);
 					effect.abort.removeEventListener("abort", done);
 					resolve();
 				};
+				codec.wake = done;
 				decoder.addEventListener("dequeue", done);
 				effect.abort.addEventListener("abort", done);
 			});
+			if (retired()) return running();
 		}
-		if (effect.abort.aborted) return false;
 		if (attempt.active.peek()) this.#saturated.set(false);
-
-		// A fatal decode error closes the decoder, so decoding again throws InvalidStateError out
-		// of the loop. Stop instead: the error callback already reported the real failure.
-		if (decoder.state === "closed") return false;
-		for (const preroll of terminal.preroll()) {
-			decoder.decode(new EncodedAudioChunk({ type: "key", data: preroll.payload, timestamp: preroll.timestamp }));
+		try {
+			for (const preroll of terminal.preroll()) {
+				decoder.decode(
+					new EncodedAudioChunk({ type: "key", data: preroll.payload, timestamp: preroll.timestamp }),
+				);
+			}
+			decoder.decode(
+				new EncodedAudioChunk({
+					// WebCodecs audio chunks are key even inside a MoQ group.
+					type: "key",
+					data: frame.payload,
+					timestamp: frame.timestamp.asMicros(),
+				}),
+			);
+		} catch (error) {
+			codec.fail(decoder, error);
+			return running();
 		}
-		decoder.decode(
-			new EncodedAudioChunk({
-				// WebCodecs audio chunks are key even inside a MoQ group.
-				type: "key",
-				data: frame.payload,
-				timestamp: frame.timestamp.asMicros(),
-			}),
-		);
 		attempt.expected = duration && frame.timestamp.add(duration);
 		// WebCodecs can still be holding every sample when the window drains.
 		// Probing across a mute then could overwrite unplayed audio in the ring.
@@ -1390,12 +1505,23 @@ export class Decoder {
 	// The publisher finished the track. Decode what the codec still holds, then declare the end where
 	// the written audio stops, so the ring runs dry into silence rather than a stall, and mark the
 	// rendition ended once the clock reaches it.
-	async #onFinish(attempt: Attempt, decoder: AudioDecoder, written: () => number | undefined): Promise<void> {
+	async #onFinish(attempt: Attempt, codec: CodecControl, written: () => number | undefined): Promise<void> {
 		// A cancelled attempt's cleanup already cleared the finish, which a replacement must not inherit.
 		const { effect } = attempt;
 		if (effect.abort.aborted) return;
-		if (decoder.state === "configured") await decoder.flush();
-		if (effect.abort.aborted) return;
+		const decoder = codec.current;
+		if (decoder?.state === "configured") {
+			try {
+				await decoder.flush();
+			} catch (error) {
+				codec.fail(decoder, error);
+			}
+		}
+		if (effect.abort.aborted || attempt.failure.peek()) return;
+		if (codec.restarted && written() === undefined) {
+			attempt.escalate(codec.restarted);
+			return;
+		}
 		// An empty selection is authoritative too. Its predecessor must not keep
 		// decoding just because there was no decoded frame to cut over on.
 		if (!attempt.active.peek()) this.#takeover(attempt, Duration.ZERO);
