@@ -48,6 +48,7 @@ pub(crate) struct Path {
     flight: VecDeque<Flight>,
     pub in_flight: u64,
     pub rtt: Duration,
+    min_rtt: Duration,
     /// The next packet's number
     pub pn: u64,
 }
@@ -60,6 +61,7 @@ impl Path {
             flight: VecDeque::new(),
             in_flight: 0,
             rtt: Duration::ZERO,
+            min_rtt: Duration::MAX,
             pn: 0,
         }
     }
@@ -108,6 +110,16 @@ impl Path {
         packets: impl IntoIterator<Item = (u64, Option<Duration>)>,
         app_limited: bool,
     ) {
+        self.ack_delayed(now, packets, app_limited, Duration::ZERO);
+    }
+
+    fn ack_delayed(
+        &mut self,
+        now: Instant,
+        packets: impl IntoIterator<Item = (u64, Option<Duration>)>,
+        app_limited: bool,
+        delay: Duration,
+    ) {
         let mut acked = Vec::new();
         for (pn, received) in packets {
             for flight in self.take([pn]) {
@@ -118,6 +130,13 @@ impl Path {
         }
         if let Some(newest) = acked.last() {
             let rtt = now - newest.sent;
+            // Match kuic's RTT estimator. Never adjust below the raw minimum.
+            self.min_rtt = self.min_rtt.min(rtt);
+            let rtt = if rtt >= self.min_rtt + delay {
+                rtt - delay
+            } else {
+                rtt
+            };
             self.rtt = match self.rtt.is_zero() {
                 true => rtt,
                 false => (self.rtt * 7 + rtt) / 8,
@@ -179,6 +198,8 @@ pub(crate) struct Link {
     /// The receiver releases ACKs in bursts this far apart on average, varying by half either
     /// way, as Wi-Fi and cellular links do
     pub ack_gap: Option<Duration>,
+    /// ACK after this many packets are exceeded, on a gap, or when the timer fires.
+    pub ack_frequency: Option<(u64, Duration)>,
     /// Holds this one of every 200 packets back this long, so later ones overtake it
     pub reorder: Option<Duration>,
     /// Whether the peer reports receive timestamps
@@ -197,6 +218,7 @@ impl Link {
             ce_above: None,
             drop_every: None,
             ack_gap: None,
+            ack_frequency: None,
             reorder: None,
             timestamps: false,
             untimed_every: None,
@@ -333,6 +355,11 @@ impl Sim {
         }
     }
 
+    /// Select a repeatable sequence of link impairments.
+    pub fn seed(&mut self, seed: u64) {
+        self.rng = Pcg32::seed_from_u64(seed);
+    }
+
     fn report() -> Report {
         let empty = Span {
             min: u64::MAX,
@@ -350,6 +377,54 @@ impl Sim {
 
     pub fn estimate(&self) -> u64 {
         self.path.estimate()
+    }
+
+    /// Drive senders through the same FIFO. Equal propagation delays keep bottleneck
+    /// arrivals in transmit order, so the end of service is the only shared state.
+    pub fn compete(
+        &mut self,
+        others: &mut [Self],
+        duration: Duration,
+        mut on_ack: impl FnMut(&Path),
+    ) {
+        for other in others.iter() {
+            assert_eq!(self.now, other.now);
+            assert_eq!(self.link.rtt, other.link.rtt);
+            assert_eq!(self.link.rate, other.link.rate);
+            assert_eq!(self.link.buffer, other.link.buffer);
+        }
+        let end = self.now.saturating_add(duration);
+        let mut busy = self.busy_until;
+        let mut all: Vec<_> = std::iter::once(self).chain(others).collect();
+        for sim in &mut all {
+            sim.busy_until = busy;
+            sim.write();
+            sim.send();
+            busy = sim.busy_until;
+        }
+        loop {
+            let (index, next) = all
+                .iter_mut()
+                .enumerate()
+                .min_by_key(|(_, sim)| sim.next_event())
+                .unwrap();
+            let at = next.next_event();
+            if at >= end {
+                for sim in all {
+                    sim.now = end;
+                    sim.busy_until = busy;
+                }
+                return;
+            }
+            next.now = at;
+            next.busy_until = busy;
+            if next.receive() && index == 0 {
+                on_ack(&next.path);
+            }
+            next.write();
+            next.send();
+            busy = next.busy_until;
+        }
     }
 
     /// Runs for `duration`.
@@ -522,6 +597,35 @@ impl Sim {
             }
             released = self.release;
         }
+        if let (Some((threshold, delay)), Some(at)) = (self.link.ack_frequency, received) {
+            // A gap or a full batch releases all packets waiting on the first one's timer.
+            let mut pending = 0;
+            released = at.saturating_add(delay);
+            let gap = self.transit.back().is_some_and(|p| p.received.is_none());
+            for packet in self.transit.iter().rev().filter(|p| p.received.is_some()) {
+                if packet.acked <= at.saturating_add(half) {
+                    break;
+                }
+                pending += 1;
+                released = packet.acked.saturating_sub(half);
+            }
+            // kuic requests immediate feedback while sampling a probe.
+            if gap
+                || pending as u64 >= threshold
+                || (self.fill_probes && self.path.cc.metrics().probe_inflight.is_some())
+            {
+                released = at;
+            }
+            for packet in self
+                .transit
+                .iter_mut()
+                .rev()
+                .filter(|p| p.received.is_some())
+                .take(pending)
+            {
+                packet.acked = released.saturating_add(half);
+            }
+        }
         let transit = Transit {
             pn,
             sent: self.now,
@@ -582,7 +686,14 @@ impl Sim {
                 .map(|at| at - Instant::ZERO)
         };
         let packets = acked.iter().map(|p| (p.pn, received(p)));
-        self.path.ack_received(now, packets, self.starved);
+        let delay = if self.link.ack_frequency.is_some() {
+            let last = acked.last().unwrap();
+            last.acked
+                .saturating_duration_since(last.received.unwrap().saturating_add(self.link.rtt / 2))
+        } else {
+            Duration::ZERO
+        };
+        self.path.ack_delayed(now, packets, self.starved, delay);
         if acked.iter().any(|p| p.ce) {
             let sent = acked.last().unwrap().sent;
             self.path.cc.on_ce(Ce::new(now, sent));

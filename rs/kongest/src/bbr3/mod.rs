@@ -185,6 +185,14 @@ enum ProbeBwSubstate {
     Up,
 }
 
+/// A ProbeBW_UP can open to duplicates even when a bulk sender never needs them.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum ProbeFill {
+    Waiting,
+    Available,
+    Filling,
+}
+
 /// State Machine description from BBR3
 /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3>
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -466,7 +474,7 @@ pub(crate) struct Bbr3 {
     bw_probe_wait: Duration,
     /// Whether an application-limited sender may fill the current ProbeBW_UP: the first to run
     /// `bw_probe_wait` after the last one it filled
-    bw_probe_fill: bool,
+    bw_probe_fill: ProbeFill,
     /// When `bw_probe_fill` was last set
     bw_probe_fill_stamp: Option<Instant>,
     /// equivalent to BBR.bw_probe_up_rounds: number of rounds that have been executed in probe up
@@ -576,6 +584,12 @@ struct RttStepDown {
     round: StepDownRound,
     /// When the latest sampled ACK arrived, in this round or an earlier one.
     last_ack: Option<Instant>,
+    /// The transport smooths samples after removing the peer's reported ACK delay.
+    smoothed_rtt: Duration,
+    /// Startup losses discounted from the model during the current loss round.
+    discounted: u8,
+    /// Lowest nonzero RTT on this path, even across BBR filter restarts.
+    path_min_rtt: Option<Duration>,
 }
 
 /// Lifecycle of the RTT-based lossless capacity-drop detector.
@@ -750,7 +764,7 @@ impl Bbr3 {
             ack_rs: None,
             rounds_since_bw_probe: 0,
             bw_probe_wait: Duration::ZERO,
-            bw_probe_fill: false,
+            bw_probe_fill: ProbeFill::Waiting,
             bw_probe_fill_stamp: None,
             bw_probe_up_rounds: 0,
             bw_probe_up_acked: 0,
@@ -1052,27 +1066,35 @@ impl Bbr3 {
 
     /// equivalent to BBRCheckStartupHighLoss <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.1.3>
     fn check_startup_high_loss(&mut self) {
-        if self.full_bw_reached {
+        if self.full_bw_reached || !self.loss_round_start {
             return;
         }
 
+        // Even a shallow FIFO can drop a packet from every frame at base
+        // RTT. Count all losses toward leaving Startup's high pacing gain.
+        let discounted = self
+            .rtt_step_down
+            .as_mut()
+            .map_or(0, |path| u64::from(std::mem::take(&mut path.discounted)));
+        let losses = self.loss_events_in_round.saturating_add(discounted);
         // All three criteria of section 5.3.1.3 must hold: at least one full packet-timed round
         // trip spent in fast recovery, a round-trip loss rate above `LOSS_THRESH`
         // (`is_inflight_too_high`), and at least `STARTUP_FULL_LOSS_CNT` lost packets within
         // that round trip.
-        if self.loss_round_start
-            && self.in_recovery_for_a_full_round()
-            && self.loss_events_in_round >= STARTUP_FULL_LOSS_CNT
+        if self.in_recovery_for_a_full_round()
+            && losses >= STARTUP_FULL_LOSS_CNT
             && self.is_inflight_too_high()
         {
-            let mut new_inflight_hi = self.bdp.max(self.inflight_latest);
-            if let Some(rate_sample) = self.rs
-                && new_inflight_hi < rate_sample.delivered
-            {
-                new_inflight_hi = rate_sample.delivered;
+            // Only congestion losses establish a capacity limit. Otherwise a
+            // high-rate encoder on Wi-Fi can lose six packets in a round and
+            // pin future probes to its own application-limited flight.
+            if self.loss_events_in_round >= STARTUP_FULL_LOSS_CNT {
+                self.inflight_longterm = self.bdp.max(self.inflight_latest);
+                if let Some(rs) = self.rs {
+                    self.inflight_longterm = self.inflight_longterm.max(rs.delivered);
+                }
             }
             self.undo_state = Some(BbrState::Startup);
-            self.inflight_longterm = new_inflight_hi;
             self.full_bw_reached = true;
             self.full_bw_now = true;
         }
@@ -1200,8 +1222,8 @@ impl Bbr3 {
         let due = self
             .bw_probe_fill_stamp
             .is_none_or(|stamp| now > stamp.checked_add(self.bw_probe_wait).unwrap_or(stamp));
-        if !self.bw_probe_fill && due {
-            self.bw_probe_fill = true;
+        if self.bw_probe_fill == ProbeFill::Waiting && due {
+            self.bw_probe_fill = ProbeFill::Available;
             self.bw_probe_fill_stamp = Some(now);
         }
     }
@@ -1265,7 +1287,7 @@ impl Bbr3 {
         if self.has_elapsed_in_phase(self.bw_probe_wait, now)
             || self.is_reno_coexistence_probe_time()
         {
-            self.bw_probe_fill = false;
+            self.bw_probe_fill = ProbeFill::Waiting;
             self.start_probe_bw_refill();
             return true;
         }
@@ -1793,20 +1815,103 @@ impl Bbr3 {
         Ord::max(quantum, self.smss)
     }
 
+    /// KBR: losing part of an application-limited flight at the path's base RTT is
+    /// weak evidence of congestion. Cutting to its delivery rate makes a live encoder
+    /// send even less, and holding duplicate probes there prevents it learning more.
+    ///
+    /// Loss precedes its revealing ACK. For media with a frame interval longer
+    /// than the RTT, the previous frame's ACK may predate this send by up to
+    /// a round trip. The raw sample includes the peer's delayed ACK timer.
+    ///
+    /// Even a flat RTT can hide a shallow bottleneck. Only discount losses the
+    /// ProbeBW_UP gain on the surviving flight can replace. Round that allowance
+    /// up to a whole packet: a fraction of a packet cannot lift a small flight.
+    fn app_limited_loss(&self, lost: &Lost, lost_bytes: u64) -> bool {
+        let (Some(path), Some(rs)) = (&self.rtt_step_down, self.rs) else {
+            return false;
+        };
+        // ProbeBW_UP needs non-app-limited samples to detect a plateau.
+        // The sender reports when it actually fills the probe with duplicates.
+        let filling = self.check_probe_loss && self.bw_probe_fill == ProbeFill::Filling;
+        if !(lost.packet.is_app_limited || filling)
+            || self.is_cwnd_limited
+            || self.cwnd_limited_this_round
+            || self.state == BbrState::ProbeRtt
+            || path
+                .last_ack
+                .is_none_or(|at| lost.sent.saturating_duration_since(at) > self.min_rtt)
+        {
+            return false;
+        }
+
+        // If both the ACK timer and packet threshold can hide a whole round,
+        // feedback at the reported rate is too sparse to rule out congestion.
+        let bdp = self.bw.min(self.aged_bw()) * self.min_rtt.as_secs_f64();
+        if self.max_ack_delay > self.min_rtt
+            && self.ack_eliciting_threshold.saturating_mul(self.smss) as f64 > bdp
+        {
+            return false;
+        }
+        // A delayed ACK can look like a queue. Only grant the timer allowance
+        // when the transport's delay-adjusted RTT corroborates a clear path.
+        // Several competing flows can keep the queue full across BBR's
+        // ten-second minimum RTT filter reset. An increase in propagation
+        // delay on this path conservatively restores normal loss handling.
+        let Some(floor) = path.path_min_rtt else {
+            return false;
+        };
+        let clear = floor.as_secs_f64() * SIMILAR_MIN_RTT;
+        if rs.rtt.is_zero()
+            || rs.rtt.saturating_sub(self.max_ack_delay).as_secs_f64() > clear
+            || (rs.rtt.as_secs_f64() > clear
+                && (path.smoothed_rtt.is_zero() || path.smoothed_rtt.as_secs_f64() > clear))
+        {
+            return false;
+        }
+
+        let flight = u64::from(lost.packet.tx_in_flight);
+        let surviving = flight.saturating_sub(lost_bytes);
+        let limit = self.inflight_with_headroom();
+        if bdp * self.cwnd_gain >= limit as f64 {
+            // A shallow FIFO can overflow at base RTT. When a past loss caps
+            // the model window, require room in the actual flight and enough
+            // headroom to replace the entire loss without packet rounding.
+            return flight < limit && lost_bytes as f64 <= surviving as f64 * HEADROOM;
+        }
+        let prior_losses = lost_bytes.saturating_sub(u64::from(lost.bytes));
+        (prior_losses as f64) < surviving as f64 * (PROBE_BW_UP_PACING_GAIN - 1.0)
+    }
+
     /// equivalent to BBRHandleLostPacket <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.2>
     ///
     /// `lost_total` is C.lost counting this packet and the ones before it in its loss, as the
     /// draft counts each packet before handling it.
-    fn process_lost_packet(&mut self, lost: &Lost, now: Instant, lost_total: u64) {
+    fn process_lost_packet(
+        &mut self,
+        lost: &Lost,
+        now: Instant,
+        lost_total: u64,
+        persistent: bool,
+    ) {
         self.enter_recovery(now, lost.sent);
+        if let Some(detector) = &mut self.rtt_step_down {
+            detector.round.loss = true;
+        }
+        let lost_bytes = lost_total.saturating_sub(lost.packet.lost);
+        if !persistent && self.app_limited_loss(lost, lost_bytes) {
+            if self.state == BbrState::Startup
+                && let Some(path) = &mut self.rtt_step_down
+            {
+                path.discounted = path.discounted.saturating_add(1);
+            }
+            return;
+        }
         self.note_loss();
         if !self.check_probe_loss {
             return;
         }
-        // Loss has no delivery-rate observation. Only its own flight and app-limit labels
-        // participate in the congestion check; the ACK sample stays untouched.
-        let mut rate_sample =
-            Sample::lost(lost.packet, lost_total.saturating_sub(lost.packet.lost));
+        // The loss has no delivery-rate observation of its own. Keep the ACK sample intact.
+        let mut rate_sample = Sample::lost(lost.packet, lost_bytes);
         if Self::inflight_too_high(rate_sample) {
             rate_sample.tx_in_flight = Self::inflight_at_loss(rate_sample, lost.bytes.into());
             self.handle_inflight_too_high(now, Some(rate_sample));
@@ -1815,16 +1920,13 @@ impl Bbr3 {
 
     /// equivalent to BBRNoteLoss <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.2>
     ///
-    /// Every lost packet is a loss event: a media sender's tail-drop losses come as one run per
+    /// Every congestion loss is a loss event: a media sender's tail-drop losses come as one run per
     /// frame, and counting runs would never reach `STARTUP_FULL_LOSS_CNT`.
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.1.3>
     fn note_loss(&mut self) {
         self.start_congestion_round();
         self.loss_in_round = true;
         self.loss_events_in_round = self.loss_events_in_round.saturating_add(1);
-        if let Some(detector) = &mut self.rtt_step_down {
-            detector.round.loss = true;
-        }
     }
 
     /// Opens the loss round on its first congestion signal, loss or CE, as draft-07's NoteLoss
@@ -2033,11 +2135,11 @@ impl Bbr3 {
     fn probe_inflight(&self) -> Option<u64> {
         let probing = match self.state {
             BbrState::Startup => self.app_limited_rounds >= MAX_FULL_BW_COUNT,
-            BbrState::ProbeBw(ProbeBwSubstate::Up) => self.bw_probe_fill,
+            BbrState::ProbeBw(ProbeBwSubstate::Up) => self.bw_probe_fill != ProbeFill::Waiting,
             _ => false,
         };
         // A competing flow can inflate even the minimum RTT, making a full queue
-        // look like spare inflight capacity. After loss or CE, leave probing to
+        // look like spare inflight capacity. After congestion loss or CE, leave probing to
         // real traffic until the min RTT filter restarts or the loss is undone.
         if !probing
             || self.min_rtt == Duration::from_secs(u64::MAX)
@@ -2142,7 +2244,12 @@ impl Bbr3 {
     ///
     /// `prior_state` is the BBR state before this ACK's model steps, which the round it closes
     /// ran in.
-    fn update_rtt_step_down(&mut self, prior_state: BbrState, now: Instant) {
+    fn update_rtt_step_down(
+        &mut self,
+        prior_state: BbrState,
+        now: Instant,
+        smoothed_rtt: Duration,
+    ) {
         let Some(mut detector) = self.rtt_step_down else {
             return;
         };
@@ -2153,8 +2260,10 @@ impl Bbr3 {
             return;
         }
         if !rs.rtt.is_zero() {
+            detector.path_min_rtt = Some(detector.path_min_rtt.map_or(rs.rtt, |m| m.min(rs.rtt)));
             detector.round.min_rtt = Some(detector.round.min_rtt.map_or(rs.rtt, |m| m.min(rs.rtt)));
         }
+        detector.smoothed_rtt = smoothed_rtt;
         let gap = detector.last_ack.replace(now).map_or(rs.rtt, |last| {
             now.saturating_duration_since(last).min(rs.rtt)
         });
@@ -2335,8 +2444,13 @@ impl Controller for Bbr3 {
     /// plateau. As in [`Controller::on_app_limited`], a full window marks nothing; ProbeRTT's
     /// skip is left to the transport's own report.
     fn on_probe_filled(&mut self, in_flight: u64, delivery: &mut Delivery) {
-        if self.state == BbrState::Startup && in_flight < self.cwnd {
-            delivery.mark_app_limited(in_flight);
+        if in_flight >= self.cwnd {
+            return;
+        }
+        match self.state {
+            BbrState::Startup => delivery.mark_app_limited(in_flight),
+            BbrState::ProbeBw(ProbeBwSubstate::Up) => self.bw_probe_fill = ProbeFill::Filling,
+            _ => {}
         }
     }
 
@@ -2411,7 +2525,7 @@ impl Controller for Bbr3 {
                 self.bound_queue_growth(ack.now);
             }
         } else {
-            self.update_rtt_step_down(prior_state, ack.now);
+            self.update_rtt_step_down(prior_state, ack.now, ack.rtt);
         }
         self.update_control_parameters(newly_acked);
     }
@@ -2433,7 +2547,7 @@ impl Controller for Bbr3 {
         let mut lost_total = delivery.lost().saturating_sub(batch);
         for lost in loss.packets {
             lost_total += u64::from(lost.bytes);
-            self.process_lost_packet(lost, loss.now, lost_total);
+            self.process_lost_packet(lost, loss.now, lost_total, loss.persistent);
         }
         // No ACK may follow a loss timer, and a loss that ends ProbeBW_UP drops its gains.
         self.update_control_parameters(0);
@@ -2471,6 +2585,7 @@ impl Controller for Bbr3 {
         self.loss_events_in_round = 0;
         if let Some(detector) = &mut self.rtt_step_down {
             detector.round.loss = false;
+            detector.discounted = 0;
         }
         // An earlier signal still stands, and the samples since this episode began followed it.
         self.probe_rtt_congested = self
@@ -2686,6 +2801,9 @@ impl Config {
 
 impl Config {
     /// KBR: MoQ's BBR3 ([`Config::default`]) plus an RTT-based step-down for live media.
+    ///
+    /// On a path with spare window and RTT near its minimum, modest losses on
+    /// application-limited flights leave the estimate and duplicate probes intact.
     ///
     /// Without receive timestamps, BBR3 holds its bandwidth estimate for up to two probe cycles
     /// after a lossless capacity drop, so the bottleneck queue grows for seconds. KBR detects the

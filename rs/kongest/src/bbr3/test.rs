@@ -930,3 +930,385 @@ fn pacing_recovers_on_an_ack_within_one_clock_tick() {
         path.pacing()
     );
 }
+
+/// Reproduce #15153's 8 Mbit/s Wi-Fi link. Random loss here specifically tests
+/// non-queueing loss. Congestion tests still use a finite FIFO.
+#[test]
+fn wifi_loss_does_not_starve_a_rate_follower() {
+    #[derive(Debug, Clone, Copy)]
+    enum Start {
+        Live,
+        Backlog,
+        LossyBacklog,
+    }
+    use Start::*;
+    // Seed 14 clusters losses on small flights, seed 15 starved even the full grant.
+    const WIFI: (u64, u64) = (375_000, 1_000_000); // 3 Mbit/s on 8 Mbit/s
+    for (seed, margin, rtt, threshold, start, (max, capacity)) in [
+        (7, 80, 120, None, Live, WIFI),
+        (14, 80, 120, None, Live, WIFI),
+        (15, 100, 120, None, Live, WIFI),
+        // kuic asks for up to ten packets and a 25 ms timer. Also exercise
+        // short paths with several ACKs per frame and an RTT below one frame.
+        (7, 80, 120, Some(10), Live, WIFI),
+        (7, 80, 120, Some(10), Backlog, WIFI),
+        (7, 80, 120, Some(10), LossyBacklog, WIFI),
+        (7, 80, 20, Some(4), Backlog, WIFI),
+        // With kuic's adaptive threshold, ACKs can span a whole round here.
+        (7, 80, 20, Some(1), Backlog, WIFI),
+        (7, 80, 10, Some(2), Backlog, WIFI),
+        // A 12 Mbit/s sender on a 50 Mbit/s path loses six or more packets
+        // in an ordinary round. Leaving Startup must still let it grow.
+        (8, 80, 120, None, Live, (1_500_000, 6_250_000)),
+    ] {
+        let mut link = Link::new(capacity, ms(rtt));
+        link.buffer = ms(100);
+        if matches!(start, LossyBacklog) {
+            link.drop_every = Some(20);
+        }
+        let mut sim = Variant::Kbr.sim(link, MEDIA);
+        sim.seed(seed);
+        if !matches!(start, Live) {
+            // End Startup on real data, then let its peak age out before probing.
+            sim.source = Source::Bulk;
+            sim.run(secs(3));
+            sim.source = MEDIA;
+            sim.run(secs(6));
+        }
+        if let Some(threshold) = threshold {
+            sim.link.ack_frequency = Some((threshold, ms(25)));
+            sim.path.cc.on_ack_frequency_update(threshold, ms(25));
+        }
+        sim.link.drop_every = Some(20);
+        let mut target = max;
+        let mut last = 0;
+        let mut budget = 0;
+        let mut encoded = 0;
+        for frame in 0..1200 {
+            if threshold == Some(1) {
+                // After Startup kuic requests a quarter window, capped at ten,
+                // with two packets of hysteresis (ack_frequency::AckFrequencyState).
+                let previous = sim.link.ack_frequency.unwrap().0;
+                let desired = (sim.path.cc.window() / (4 * MSS)).clamp(2, 10);
+                if previous == 1 || previous.abs_diff(desired) >= 2 {
+                    sim.link.ack_frequency = Some((desired, ms(25)));
+                    sim.path.cc.on_ack_frequency_update(desired, ms(25));
+                }
+            }
+            // Approximate moq-mux Control every three frames (~100ms): immediate
+            // drops, 25%/s raises, 5% deadband. Also exercise 20% grant headroom.
+            if frame % 3 == 0 && sim.estimate() > 0 {
+                let desired = (sim.estimate() * margin / 100).clamp(8_000, max);
+                let next = desired.min(target + target * (frame - last) * 33 / 4000);
+                if next.abs_diff(target) >= target / 20 || next == max {
+                    target = next;
+                    last = frame;
+                }
+            }
+            budget += target * 33;
+            let packets = budget / (MSS * 1000);
+            budget %= MSS * 1000;
+            sim.source = Source::Media {
+                packets,
+                every: ms(33),
+            };
+            sim.fill_probes = sim.estimate() < max * 100 / margin;
+            sim.run(ms(33));
+            if frame >= 900 {
+                encoded += packets * MSS;
+            }
+        }
+        // Compare original media alone over the last quarter of the trace
+        // with 80% of target, the low end of 2.4–3.3 Mbit/s at 3 Mbit/s in #15153.
+        let rate = encoded * 1000 / (300 * 33);
+        assert!(
+            rate >= max * 80 / 100,
+            "seed {seed}, {margin}% grant, RTT {rtt}, threshold {threshold:?}, start {start:?}: {rate} bytes/s"
+        );
+    }
+}
+
+/// A 60 kB keyframe every two seconds can take over a round to pace out.
+/// The tail is no longer application-limited, but the burst itself measures
+/// capacity. Keep enough of that estimate for the following 3 Mbit/s frames.
+#[test]
+fn wifi_keyframes_measure_the_path() {
+    for every in [20, 200] {
+        let mut link = Link::new(1_000_000, ms(40));
+        link.buffer = ms(100);
+        link.drop_every = Some(every);
+        let mut sim = Variant::Kbr.sim(link, MEDIA);
+        for _ in 0..20 {
+            sim.fill_probes = false;
+            sim.source = Source::Media {
+                packets: 50,
+                every: ms(160),
+            };
+            sim.run(ms(160));
+            sim.fill_probes = true;
+            sim.source = Source::Media {
+                packets: 10,
+                every: ms(32),
+            };
+            let report = sim.run(ms(32 * 57));
+            assert!(report.estimate.max >= 375_000);
+        }
+        assert!(sim.path.delivery.lost() > 0);
+    }
+}
+
+/// Loss during an application-limited Startup or ProbeBW_UP used to lock out
+/// duplicate probes until the ten-second minimum RTT filter expired.
+#[test]
+fn wifi_loss_leaves_room_to_probe() {
+    for filled in [false, true] {
+        let mut sim = viewer(Variant::Kbr, filled);
+        sim.link.drop_every = Some(200);
+        assert!(sim.run(secs(3)).lost > 0);
+        sim.fill_probes = true;
+        // At least double the media estimate within kuic's 5 s probe rise budget.
+        let report = sim.run(secs(5));
+        assert!(
+            report.estimate.max >= 2 * MEDIA_RATE,
+            "filled {filled}: {:?}",
+            report.estimate
+        );
+    }
+}
+
+/// At a queue shorter than a single packet's service time even a full FIFO
+/// shows almost no extra RTT. A burst of drops must still constrain the window.
+#[test]
+fn shallow_losses_still_limit_media() {
+    let mut sim = viewer(Variant::Kbr, true);
+    sim.link.rate = 250_000;
+    sim.link.rtt = ms(120);
+    sim.link.buffer = ms(2);
+    sim.run(secs(12));
+    sim.fill_probes = true;
+    let seconds = 10;
+    let report = sim.run(secs(seconds));
+    assert!(report.lost > 0);
+    // The policed bulk profile above allows one loss per ten delivered packets.
+    assert!(
+        report.lost * 10 < report.goodput * seconds,
+        "lost {} in 10s at {}/s",
+        report.lost,
+        report.goodput
+    );
+    assert!(sim.path.cc.window() < sim.link.rate * 120 / 1000);
+}
+
+/// A 6 Mbit/s stream fits the 6.5 Mbit/s link, but Startup's pacing
+/// gain overflows a short queue on every frame until high loss ends it.
+#[test]
+fn startup_drains_a_shallow_queue() {
+    for (packets, interval, buffer) in [(20, 32, 20), (10, 16, 12)] {
+        let mut link = Link::new(812_500, ms(120));
+        link.buffer = ms(buffer);
+        let mut sim = Variant::Kbr.sim(
+            link,
+            Source::Media {
+                packets,
+                every: ms(interval),
+            },
+        );
+        assert!(sim.run(secs(10)).lost > 0);
+        let steady = sim.run(secs(10));
+        assert_eq!(steady.lost, 0, "{buffer} ms queue");
+        // Allow one partially delivered frame at the measurement boundary.
+        assert!(steady.goodput * 10 + packets * MSS >= 750_000 * 10);
+    }
+}
+
+/// One smaller frame in ten makes some rounds lose only five packets.
+#[test]
+fn startup_drains_variable_frames() {
+    let mut link = Link::new(812_500, ms(80));
+    link.buffer = ms(12);
+    let mut sim = Variant::Kbr.sim(link, Source::Idle);
+    let mut run = || {
+        // Ten seconds at 16 ms per frame.
+        (0..625)
+            .map(|frame| {
+                sim.source = Source::Media {
+                    packets: if frame % 10 == 9 { 9 } else { 10 },
+                    every: ms(16),
+                };
+                sim.run(ms(16)).lost
+            })
+            .sum::<u64>()
+    };
+    assert!(run() > 0);
+    assert_eq!(run(), 0);
+}
+
+/// A 3 Mbit/s stream outgrows a shallow FIFO. Its estimate must follow
+/// delivery before even the first three-second app-limited filter rotation.
+#[test]
+fn shallow_drop_below_the_media_rate() {
+    let mut link = Link::new(1_000_000, ms(120));
+    link.buffer = ms(100);
+    let mut sim = Variant::Kbr.sim(link, Source::Bulk);
+    sim.run(secs(3));
+    sim.source = Source::Media {
+        packets: 10,
+        every: ms(32),
+    };
+    sim.run(secs(7));
+    sim.link.rate = 312_500;
+    sim.link.buffer = ms(10);
+    assert!(sim.estimate() >= 375_000);
+    let report = sim.run(secs(1));
+    assert!(report.lost > 0);
+    assert!(sim.estimate() <= sim.link.rate);
+}
+
+/// ACK-clocked Reno for the shared FIFO test (RFC 9002 appendix B).
+#[derive(Clone)]
+struct Reno {
+    slow_start: bool,
+    window: u64,
+    recovery: Option<Instant>,
+}
+
+impl Controller for Reno {
+    fn on_sent(&mut self, _: crate::Sent, _: &mut crate::Packet) {}
+
+    fn on_ack(&mut self, ack: crate::Ack<'_>, _: &mut crate::Delivery) {
+        for p in ack.packets {
+            if self.recovery.is_none_or(|start| p.sent > start) {
+                let bytes = u64::from(p.bytes);
+                self.window += if self.slow_start {
+                    bytes
+                } else {
+                    MSS * bytes / self.window
+                };
+            }
+        }
+    }
+
+    fn on_loss(&mut self, loss: crate::Loss<'_>, _: &crate::Delivery) {
+        if self
+            .recovery
+            .is_none_or(|start| loss.packets.iter().any(|p| p.sent > start))
+        {
+            self.slow_start = false;
+            self.window = (self.window / 2).max(2 * MSS);
+            self.recovery = Some(loss.now);
+        }
+    }
+
+    fn on_ce(&mut self, _: Ce) {
+        unreachable!()
+    }
+
+    fn on_mtu_update(&mut self, _: u16) {
+        unreachable!()
+    }
+
+    fn window(&self) -> u64 {
+        self.window
+    }
+
+    fn pace(&mut self, _: Instant, _: u64) -> Option<Instant> {
+        None
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+}
+
+/// #12179: a rival keeps the queue full even when the media runs out of data.
+/// Turning on duplicate fill after a drop must cost neither flow a packet
+/// until the first ten-second minimum RTT window ends.
+#[test]
+fn sharing_with_loss_based_uploads() {
+    for (cubic, buffer, late) in [
+        (true, 200, false),
+        // Queues short enough to hide within the 25 ms delayed-ACK timer.
+        (true, 20, false),
+        (false, 25, false),
+        (false, 200, false),
+        (true, 200, true),
+        (true, 2, true),
+        (true, 2, false),
+        (false, 2, false),
+        (false, 2, true),
+    ] {
+        let run = |probe| {
+            let other: Box<dyn Controller> = if cubic {
+                Arc::new(crate::cubic::Config::default()).build(init(MSS as u16))
+            } else {
+                Box::new(Reno {
+                    slow_start: true,
+                    window: 10 * MSS,
+                    recovery: None,
+                })
+            };
+            let mut link = Link::new(750_000, ms(40));
+            link.buffer = ms(buffer);
+            let mut upload = [Sim::new(other, link.clone(), Source::Bulk)];
+            let mut sim = Variant::Kbr.sim(link, MEDIA);
+            if late {
+                sim.source = Source::Idle;
+                sim.compete(&mut upload, secs(5), |_| {});
+                sim.source = MEDIA;
+            }
+            sim.compete(&mut upload, secs(5), |_| {});
+            assert!(sim.path.delivery.lost() > 0 && sim.path.rtt > sim.link.rtt);
+            sim.fill_probes = probe;
+            sim.compete(&mut upload, secs(5), |path| {
+                assert_eq!(path.cc.metrics().probe_inflight, None);
+            });
+            let delivered = (
+                sim.path.delivery.delivered(),
+                upload[0].path.delivery.delivered(),
+            );
+            if buffer == 2 {
+                // Keep sharing through five more minimum RTT filter resets.
+                // Use the same loss budget as the shallow media test.
+                sim.compete(&mut upload, secs(50), |_| {});
+                assert!(sim.path.delivery.lost() * 10 < sim.path.delivery.delivered());
+            }
+            delivered
+        };
+        assert_eq!(
+            run(true),
+            run(false),
+            "cubic {cubic}, buffer {buffer}, late {late}"
+        );
+    }
+}
+
+/// Eight staggered CUBIC uploads can hold a queue across several ProbeRTTs.
+/// A late joiner has never seen the empty link.
+#[test]
+fn sharing_across_min_rtt_resets() {
+    let mut link = Link::new(750_000, ms(40));
+    link.buffer = ms(200);
+    let mut uploads = std::array::from_fn::<_, 8, _>(|_| {
+        let cc = Arc::new(crate::cubic::Config::default()).build(init(MSS as u16));
+        Sim::new(cc, link.clone(), Source::Idle)
+    });
+    let mut sim = Variant::Kbr.sim(link, Source::Idle);
+    for i in 0..uploads.len() {
+        uploads[i].source = Source::Bulk;
+        sim.compete(&mut uploads, ms(310), |_| {});
+    }
+    sim.compete(&mut uploads, secs(5), |_| {});
+    sim.source = MEDIA;
+    sim.compete(&mut uploads, secs(5), |_| {});
+    assert!(sim.path.delivery.lost() > 0);
+    sim.fill_probes = true;
+    let mut opportunities = 0;
+    for _ in 0..5 {
+        sim.compete(&mut uploads, secs(10), |path| {
+            opportunities += usize::from(path.cc.metrics().probe_inflight.is_some());
+        });
+    }
+    // #12179 on main allowed 30 ACKs with room to probe over these five
+    // windows. Forgetting the path minimum at each reset allowed 114.
+    assert!(opportunities <= 30, "{opportunities}");
+}
