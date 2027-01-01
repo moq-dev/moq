@@ -78,7 +78,7 @@ Execution waves:
   14e. [Add moq-lite-08, kixel-00, and moq-transport sessions to rattle/moq_host](/quest/0.23/moq-net-redesign/moq-host-protocols.md) (`[L]`, gates 15)
   14f. [Fix LiveBack pre-SUBSCRIBE_OK loss, Past::holder soundness, and Lane::time_start in Rattle](/quest/0.23/moq-net-redesign/rattle-past-coalescer-fixes.md) (`[S]`, gates 15)
   14g. [Fix Rattle protocol deadlines, bounds, route settle, Origin IDs, and StreamSlab leaks](/quest/0.23/moq-net-redesign/rattle-protocol-bounds-and-liveness.md) (`[M]`, gates 15)
-  14h. [Fix moq_wire_lite open-group refusal on finite-range subscriptions](/quest/0.23/moq-net-redesign/moq-wire-lite-open-group-refusal.md) (`[S]`, after 14d, gates 15)
+  14h. Done: `rattle/moq_wire_lite` serves the groups of a past range that its publisher is yet to end, or that only the live track has, once each, instead of `SUBSCRIBE_DROP`
   14i. [Fix stalled-source failover track-end delivery and post-end monitoring](/quest/0.23/moq-net-redesign/moq-host-stalled-failover-end.md) (`[S]`, after 14d and 14e, gates 15)
 - **Wave 4 (Host cutovers & legacy deletion):**
   15. [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) (`[L]`)

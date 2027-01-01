@@ -382,6 +382,193 @@ fn the_open_group_of_a_range_that_ends_goes_on() {
 	close(net);
 }
 
+/// How often each of these payloads was sent.
+fn sent(net: &Net, payloads: &[&[u8]]) -> Vec<usize> {
+	let sent = net.sent.as_ref().expect("all that was sent");
+	let count = |payload: &[u8]| {
+		sent.iter()
+			.filter(|out| matches!(out, Out::Write { bytes, .. } if bytes == payload))
+			.count()
+	};
+	payloads.iter().map(|payload| count(payload)).collect()
+}
+
+/// What a reader of group 0, or of that and all later ones, gets when group 1 is the live edge. Group 0 ends after so many rounds.
+fn beside_the_live_edge(version: u64, end: End, rounds: usize, seed: Option<u64>) {
+	let what = format!("version {version}, {end:?}, {rounds} rounds, seed {seed:?}");
+	let mut net = Net::new(2);
+	net.link(1, 0, version, false);
+	let track = net.nodes[0].publish("room", "cam", "video");
+	net.nodes[0].with(track, |track, _, now| {
+		assert!(track.open(0, Prev::First, now));
+		track.append(0, 0, b"one", None, now);
+		assert!(track.open(1, Prev::Group(0), now));
+		track.append(1, 1, b"three", None, now);
+		track.end(1, Finish::Whole { end_ts: None }, now);
+	});
+	net.run();
+	net.sent = Some(Vec::new());
+	net.random = seed.map(net::Random::new);
+	let reader = net.nodes[1].subscribe_from("room", "video", Since::Oldest, end);
+	let mut keys = Vec::new();
+	let mut hear = |net: &mut Net| {
+		loop {
+			match net.nodes[1].poll(reader) {
+				Got::Group { key, frame: 0 } => keys.push(key),
+				Got::Again => {}
+				it @ (Got::Pending | Got::Finished) => return it,
+				it => panic!("{what}: {it:?}"),
+			}
+		}
+	};
+	for _ in 0..rounds {
+		net.round();
+		hear(&mut net);
+	}
+	net.nodes[0].with(track, |track, _, now| {
+		track.append(0, 0, b"two", None, now);
+		track.end(0, Finish::Whole { end_ts: None }, now);
+	});
+	for _ in 0..4 {
+		net.run();
+		hear(&mut net);
+	}
+	let is_bounded = end != End::None;
+	assert_eq!(hear(&mut net) == Got::Finished, is_bounded, "{what}");
+	keys.sort();
+	assert_eq!(keys, if is_bounded { vec![0] } else { vec![0, 1] }, "{what}");
+	assert_eq!(
+		net.nodes[1].frames(reader, 0),
+		(vec![b"one".to_vec(), b"two".to_vec()], true),
+		"{what}"
+	);
+	assert_eq!(sent(&net, &[b"one", b"two"]), [1, 1], "{what}");
+	if is_bounded {
+		// It may only come as what is live, which says where the past ends.
+		assert!(sent(&net, &[b"three"]) <= vec![1], "{what}");
+	}
+	net.nodes[1].unsubscribe(reader);
+	close(net);
+}
+
+/// A group that its publisher is yet to end goes on live though a later one came, and comes once. Whether it ends before its reader
+/// is there, while that is handed from one part to the next, or long after makes no difference.
+#[test]
+fn an_open_group_before_the_live_edge_goes_on() {
+	let mut cases = Vec::new();
+	for version in few([7, 6, 5]) {
+		for end in few([End::BeforeKey(1), End::None]) {
+			cases.extend((0..16).map(|rounds| (version, end, rounds, None)));
+			cases.extend((0..60).map(|seed| (version, end, seed as usize % 20, Some(seed))));
+		}
+	}
+	each(cases, |(version, end, rounds, seed)| {
+		beside_the_live_edge(version, end, rounds, seed)
+	});
+}
+
+/// So do two at once. Neither is given up while the other is on its way, and the reader never gets the one that its range ends before.
+#[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
+fn all_open_groups_of_a_range_go_on() {
+	for version in [7, 6, 5] {
+		let mut net = Net::new(2);
+		net.link(1, 0, version, false);
+		let track = net.nodes[0].publish("room", "cam", "video");
+		net.nodes[0].with(track, |track, _, now| {
+			for (key, prev) in [(0, Prev::First), (1, Prev::Group(0)), (2, Prev::Group(1))] {
+				assert!(track.open(key, prev, now));
+				track.append(key, key, &[b'a' + key as u8; 9], None, now);
+			}
+		});
+		net.run();
+		net.sent = Some(Vec::new());
+		let reader = net.nodes[1].subscribe_from("room", "video", Since::Oldest, End::BeforeKey(2));
+		let mut got = Vec::new();
+		for step in 0..8 {
+			net.run();
+			loop {
+				match net.nodes[1].poll(reader) {
+					Got::Group { key, .. } => got.push(key),
+					Got::Again => {}
+					Got::Pending | Got::Finished => break,
+					it => panic!("version {version}: {it:?}"),
+				}
+			}
+			if step == 3 {
+				// Both are on their way, though a fetch only gives its reader those that are over.
+				assert_eq!(sent(&net, &[&[b'a'; 9], &[b'b'; 9]]), [1, 1], "version {version}");
+				for key in [1, 0] {
+					net.nodes[0].end(track, key);
+				}
+			}
+		}
+		assert_eq!(got, [0, 1], "version {version}");
+		assert_eq!(net.nodes[1].poll(reader), Got::Finished, "version {version}");
+		for key in got {
+			assert_eq!(
+				net.nodes[1].frames(reader, key),
+				(vec![vec![b'a' + key as u8; 9]], true)
+			);
+		}
+		assert_eq!(sent(&net, &[&[b'a'; 9], &[b'b'; 9]]), [1, 1], "version {version}");
+		close(net);
+	}
+}
+
+/// A group that isn't there is still dropped next to one that is open: for good if its publisher used no such key, and else not.
+#[test]
+#[cfg_attr(miri, ignore = "others reach its code")]
+fn what_is_gone_is_dropped_beside_an_open_group() {
+	for version in [7, 6, 5] {
+		for permanent in [false, true] {
+			let what = format!("version {version}, permanent {permanent}");
+			let mut net = Net::new(2);
+			net.link(1, 0, version, false);
+			let track = net.nodes[0].publish("room", "cam", "video");
+			net.nodes[0].with(track, |track, _, now| {
+				let prev = if permanent { Prev::First } else { Prev::Unknown };
+				assert!(track.open(5, prev, now));
+				track.append(5, 5, b"one", None, now);
+				assert!(track.open(9, Prev::Group(5), now));
+				track.append(9, 9, b"two", None, now);
+			});
+			net.run();
+			let reader = net.nodes[1].subscribe_from("room", "video", Since::Oldest, End::BeforeKey(9));
+			let (mut got, mut dropped) = (Vec::new(), Vec::new());
+			for step in 0..6 {
+				net.run();
+				loop {
+					match net.nodes[1].poll(reader) {
+						Got::Group { key, .. } => got.push(key),
+						Got::Dropped {
+							start,
+							end,
+							permanent: false,
+						} => dropped.push((start, end)),
+						Got::Again | Got::Dropped { .. } => {}
+						Got::Pending | Got::Finished => break,
+						it => panic!("{what}: {it:?}"),
+					}
+				}
+				if step == 3 {
+					net.nodes[0].end(track, 5);
+				}
+			}
+			assert_eq!(got, [5], "{what}");
+			// Before moq-lite-07 a peer can't say that there never was any.
+			let expected = match (version, permanent) {
+				(7, true) => vec![],
+				(7, false) => vec![(0, 5)],
+				_ => vec![(0, 5), (6, 9)],
+			};
+			assert_eq!(dropped, expected, "{what}");
+			assert_eq!(net.nodes[1].frames(reader, 5), (vec![b"one".to_vec()], true), "{what}");
+			close(net);
+		}
+	}
+}
+
 /// The rest of such a fetch may be asked for over the same session, on which a group that was let go of is still on its way. What
 /// came of that is no part of the group that the next subscription brings.
 #[test]

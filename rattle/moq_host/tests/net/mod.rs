@@ -1101,6 +1101,8 @@ pub struct Net {
 	pub random: Option<Random>,
 	/// How many bytes each session carried on its streams, both ways.
 	pub carried: BTreeMap<u64, usize>,
+	/// All that was sent, once anybody asks for that.
+	pub sent: Option<Vec<Out>>,
 	/// What is on its way: to which node, over which session.
 	coming: Vec<(usize, u64, Out)>,
 	next: u64,
@@ -1118,6 +1120,7 @@ impl Net {
 			holds: Vec::new(),
 			random: None,
 			carried: BTreeMap::new(),
+			sent: None,
 			coming: Vec::new(),
 			next: 0,
 		}
@@ -1251,6 +1254,9 @@ impl Net {
 						self.held.insert((*conn, *stream));
 					}
 				}
+			}
+			if let Some(all) = &mut self.sent {
+				all.extend(sent.iter().map(|(_, _, out)| out.clone()));
 			}
 			self.coming.extend(sent);
 			is_busy |= self.arrive();

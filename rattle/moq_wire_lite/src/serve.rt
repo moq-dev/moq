@@ -379,6 +379,8 @@ struct Part {
     /// Where its past begins, if it has any, and where it goes on once that much was read.
     back: Option<span::Start>,
     past: Option<Past>,
+    /// What its past doesn't bring, and hasn't looked for in the live track yet.
+    missed: Option<(u64, u64)>,
     live: Option<TrackReader>,
     has_joined: bool,
     /// The live edge as it was last known, which it may lose again with whoever feeds the track.
@@ -491,6 +493,7 @@ impl Part {
             high,
             back,
             past,
+            missed: None,
             live,
             has_joined: false,
             edge: Edge::Unknown,
@@ -638,6 +641,9 @@ impl Part {
         flows: &mut Vec<Flow>,
         flow_waiter: Option<u64>,
     ) -> Got {
+        if let Some((start, end)) = self.missed.take() {
+            return self.salvage(line, start, end);
+        }
         let Some(past) = &mut self.past else { return Got::Idle };
         match past.poll(line.and_then(edge), coalescer, desk) {
             past::Step::Span { start, end } => {
@@ -651,14 +657,20 @@ impl Part {
                 Got::Pulled { key, prev: cached(prev), first_frame, waiter: self.waiter }
             }
             past::Step::Drop { start, end, permanent: true } => Got::Skipped { prev: None, start, end },
-            past::Step::Drop { start, end, permanent: false } => Got::Dropped { start, end },
+            past::Step::Drop { start, end, permanent: false } => {
+                self.missed = Some((start, end));
+                Got::Again
+            }
             past::Step::Refused { start, end } => {
-                // Its publisher may be here, and be yet to end it. That one goes on live.
-                let is_open = !self.has_joined && line.is_some_and(|line| line.open_intact(start, end.min(self.high)).len() > 0);
+                if end < u64::MAX {
+                    self.missed = Some((start, end));
+                    return Got::Again;
+                }
+                // It doesn't know where it ends yet. An open group says so once it is read live, and then the past is asked again.
+                let is_open = !self.has_joined && line.is_some_and(|line| line.open_intact(start, self.high).len() > 0);
                 if !is_open {
                     return Got::Dropped { start, end };
                 }
-                self.back = Some(span::Start::Key(start));
                 rescue_flows(flows, self.waiter, flow_waiter, coalescer);
                 if let Some(past) = self.past.take() {
                     past.close(coalescer, desk);
@@ -691,6 +703,37 @@ impl Part {
         }
     }
 
+    /// Nobody brings these, but the live track may have some that no fetch does, such as one that its publisher is yet to end.
+    /// Each call is about the first ones, and leaves the others in `missed`.
+    fn salvage(&mut self, line: Option<&Line>, start: u64, end: u64) -> Got {
+        let Some(line) = line else { return Got::Dropped { start, end } };
+        let Some(track) = line.track() else { return Got::Dropped { start, end } };
+        let Some(key) = track.key_from(start) else { return Got::Dropped { start, end } };
+        let id = id_of(line, track, key);
+        // No group is from here up to that one.
+        let floor = match id {
+            Some(id) => match id.prev() {
+                id::Prev::First => 0,
+                id::Prev::Group(prev) => prev.saturating_add(1),
+                id::Prev::Unknown => key,
+            },
+            None => key,
+        };
+        let (to, next) = (floor.min(end), key.saturating_add(1).min(end));
+        let is_gap = start < to;
+        let rest = if is_gap { to } else { next };
+        self.missed = if rest < end { Some((rest, end)) } else { None };
+        if is_gap {
+            return Got::Dropped { start, end: to };
+        }
+        // It may not be whole here either.
+        let Some(id) = id else { return Got::Dropped { start, end: next } };
+        if key >= end {
+            return Got::Skipped { prev: Some(id.prev()), start: end, end };
+        }
+        Got::Live { id, frame: 0 }
+    }
+
     fn close(self, coalescer: &mut Coalescer, desk: &mut Desk<'_>) {
         let Part {
             id: _,
@@ -701,6 +744,7 @@ impl Part {
             high: _,
             back: _,
             past,
+            missed: _,
             live,
             has_joined: _,
             edge: _,
@@ -807,6 +851,15 @@ fn priority(parts: &Vec<Part>, key: u64) -> Option<i8> {
     parts.iter().filter(|part| part.covers(key)).map(|part| part.range.priority).max()
 }
 
+/// What a live group is, if each of its frames so far is here and none was cut off.
+fn id_of(line: &Line, track: &LiveTrack, key: u64) -> Option<id::Id> {
+    match track.end_of(key) {
+        None => line.open_intact(key, key.saturating_add(1)).pop(),
+        Some(ring::End::Incomplete(Cause::Truncated | Cause::Closed)) => None,
+        Some(_) => Some(track.whole(key)?.id),
+    }
+}
+
 /// The live edge, as upstream has it.
 fn largest(line: &Line) -> Edge {
     let Some(latest) = line.live_key() else { return Edge::Unknown };
@@ -814,6 +867,18 @@ fn largest(line: &Line) -> Edge {
     let frames = line.track().and_then(|track| track.frames(group)).map_or(0, |(_, next)| next);
     let has_ended = line.track().and_then(|track| track.end_of(group)).is_some();
     Edge::Largest { group, frame: frames.saturating_sub(1), has_ended }
+}
+
+/// What is enough for both.
+fn either(most: Option<Ask>, ask: Ask) -> Ask {
+    let Some(most) = most else { return ask };
+    Ask {
+        priority: most.priority.max(ask.priority),
+        max_delay: match (most.max_delay, ask.max_delay) {
+            (Some(one), Some(other)) => Some(if one > other { one } else { other }),
+            _ => None,
+        },
+    }
 }
 
 /// Whether every live group before `end` came so long before a later one's time ran out that this is why it doesn't come.
@@ -976,22 +1041,16 @@ impl Serving {
         self.is_final = true;
     }
 
-    /// What it needs of the live track, if anything.
+    /// What it needs of the live track, if anything. That has to keep a group which is on its way, though no range reads it live.
     pub fn ask(&self) -> Option<Ask> {
         let mut most: Option<Ask> = None;
         'parts: for part in self.parts.iter() {
             let Some(live) = &part.live else { continue };
-            let ask = live.ask();
-            most = Some(match most {
-                Some(most) => Ask {
-                    priority: most.priority.max(ask.priority),
-                    max_delay: match (most.max_delay, ask.max_delay) {
-                        (Some(one), Some(other)) => Some(if one > other { one } else { other }),
-                        _ => None,
-                    },
-                },
-                None => ask,
-            });
+            most = Some(either(most, live.ask()));
+        }
+        'flows: for flow in self.flows.iter() {
+            let From::Live(_) = &flow.from else { continue };
+            most = Some(either(most, Ask { priority: flow.priority, max_delay: patience(&self.parts, flow.key) }));
         }
         most
     }

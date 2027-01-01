@@ -341,6 +341,46 @@ async fn what_cannot_be_fetched_is_left_out() {
 	}
 }
 
+/// But one of them that its publisher is yet to end is still live, so that comes, and once.
+#[kio::test]
+async fn an_open_group_that_cannot_be_fetched_goes_on() {
+	for (near, far) in [(3, 5), (4, 6), (4, 7)] {
+		for is_late in [false, true] {
+			let mut made = None;
+			let chain = Chain::new(&[near, far], |route| {
+				made = Some(route.broadcast().create_track("video", counted()).unwrap());
+			})
+			.await;
+			let what = format!("{}, late {is_late}", chain.name);
+			let track = made.unwrap();
+			// Has the relay follow the track from the first group on, and keep one that a later one overtakes.
+			let patient = Start::Live { min: None, max: Some(Duration::from_secs(100)) };
+			let mut first = chain.subscribe(range(Range::from(patient))).await;
+			let ts = Timestamp::unscaled(0);
+			let mut open = track.append_group(Frame::new(ts, "0a")).unwrap();
+			assert_eq!(soon(&what, first.recv_group()).await.unwrap().unwrap().start, 0, "{what}");
+			write(&track, 1);
+			assert_eq!(read(&what, &mut first).await, whole(1), "{what}");
+
+			let other = origin();
+			let _far = dial(&chain.relays[0], far, None, Some(&other)).await;
+			let remote = follow(&what, &other).await;
+			// In moq-lite-05 a subscriber has to name the first group, or it begins with the latest.
+			let all = range(keys(0, None));
+			let mut sub = soon(&what, remote.track("video").unwrap().subscribe(all)).await.unwrap();
+			if is_late {
+				kio::clock::sleep(Duration::from_millis(500)).await;
+			}
+			open.write_frame(Frame::new(ts, "0b")).unwrap();
+			open.finish_at(1).unwrap();
+			assert_eq!(read_keys(&what, &mut sub, 2).await, [0, 1], "{what}");
+			write(&track, 2);
+			assert_eq!(read(&what, &mut sub).await, whole(2), "{what}");
+			chain.close();
+		}
+	}
+}
+
 /// A subscriber of an older version says where it starts, and since moq-lite-03 it gets all from there.
 #[kio::test]
 async fn an_explicit_start_holds() {
