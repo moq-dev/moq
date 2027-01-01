@@ -91,7 +91,7 @@ Opened 2026-12-28 (maintainer, `0.23` audit & roadmap plan):
     `0.23`, promote the completed watch unattended recovery quest
     (`#15021`) into `0.22.0`, authorize landing open draft PR
     [#15052](https://github.com/moq-dev/moq/pull/15052)
-    ([kuic-separate-local-max-streams.md](/quest/0.23.x/kuic-separate-local-max-streams.md),
+    (kuic-separate-local-max-streams.md,
     kept at its claimed path while `#15052` is open) ahead of `0.23.0` while
     `kuic` bumps to `0.2.0`, and plan `#15082`, `#15085`, `moq-hls`
     presentation-window filtering, and cross-language JSON/MSF/stats/FFI parity

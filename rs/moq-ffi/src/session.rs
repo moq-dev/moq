@@ -251,7 +251,9 @@ pub struct MoqClientTls {
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MoqQuicConfig {
 	/// Cap on the concurrent QUIC streams the peer may open toward this endpoint, and on those
-	/// this endpoint opens; 0 is refused.
+	/// this endpoint opens; 0 is refused. Lowering it to limit the peer also holds back the groups
+	/// this endpoint publishes; only moq-tokio and moq-relay can limit the two apart, with
+	/// `max_local_streams`.
 	///
 	/// MoQ opens a stream per group, and for a subscriber those arrive from the peer, so an
 	/// endpoint subscribing to many tracks wants this raised.

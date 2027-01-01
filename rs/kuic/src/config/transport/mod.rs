@@ -63,7 +63,7 @@ pub struct Config {
 	/// stream, a 4 MiB connection window, 10 MB of outgoing data held until acknowledged, and a PING
 	/// interval derived from the effective idle timeout.
 	///
-	/// Worst-case memory use is directly proportional to `max_streams * stream_receive_window`,
+	/// Worst-case memory use is directly proportional to the open streams times `stream_receive_window`,
 	/// with an upper bound proportional to `receive_window`.
 	pub limits: Limits,
 

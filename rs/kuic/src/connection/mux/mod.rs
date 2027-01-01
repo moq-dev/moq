@@ -211,6 +211,9 @@ impl Connection {
 		);
 		streams.set_ordered();
 		streams.set_initial_bidi_window(config.initial_bidi_window());
+		if let Some(count) = config.limits.max_local_streams {
+			streams.set_max_local(count);
+		}
 		let timer = Timer::new(config.handshake_timeout, config.limits.ping_interval, now);
 		Self {
 			side,
@@ -562,6 +565,9 @@ impl Connection {
 		}
 		if let Some(window) = limits.send_window {
 			self.streams.set_send_window(window.get());
+		}
+		if let Some(streams) = limits.max_local_streams {
+			self.streams.set_max_local(streams);
 		}
 		if let Some(streams) = limits.max_streams {
 			let streams = VarInt::from_u64(streams.get()).expect("validated");

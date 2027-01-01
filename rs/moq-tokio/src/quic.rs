@@ -418,7 +418,8 @@ pub const DEFAULT_QMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct Config {
 	/// Maximum number of concurrent QUIC streams each side may open, per direction.
 	/// Defaults to 10,000; zero is refused. Lowering it to limit the peer also limits the
-	/// streams this side opens. MoQ opens a stream per group, so busy endpoints want this high.
+	/// streams this side opens, unless `max_local_streams` is set. MoQ opens a stream per
+	/// group, so busy endpoints want this high.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	#[usage(
 		name = "quic-max-streams",
@@ -427,6 +428,17 @@ pub struct Config {
 		setting = "quic.max_streams"
 	)]
 	pub max_streams: Option<u64>,
+
+	/// Maximum number of concurrent QUIC streams this side may open, per direction, within what
+	/// the peer allows. Defaults to `max_streams`; zero is refused.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	#[usage(
+		name = "quic-max-local-streams",
+		long = "quic-max-local-streams",
+		env = "MOQ_QUIC_MAX_LOCAL_STREAMS",
+		setting = "quic.max_local_streams"
+	)]
+	pub max_local_streams: Option<std::num::NonZeroU64>,
 
 	/// Enable UDP generic segmentation offload (GSO).
 	///
@@ -644,6 +656,7 @@ impl Config {
 
 		Resolved {
 			max_streams: self.max_streams.unwrap_or(DEFAULT_MAX_STREAMS),
+			max_local_streams: self.max_local_streams,
 			gso: self.gso,
 			idle_timeout,
 			qmux_idle_timeout: self.idle_timeout.map_or(Some(DEFAULT_QMUX_IDLE_TIMEOUT), Into::into),
@@ -681,6 +694,8 @@ impl Default for Resolved {
 pub struct Resolved {
 	/// Max concurrent streams (bidi and uni).
 	pub max_streams: u64,
+	/// Max concurrent streams this side may open, or `None` to follow [`Self::max_streams`].
+	pub max_local_streams: Option<std::num::NonZeroU64>,
 	/// GSO override, or `None` to leave the backend default (on).
 	pub gso: Option<bool>,
 	/// Idle timeout, or `None` to keep a silent peer forever.
@@ -728,6 +743,7 @@ impl Resolved {
 
 		let mut limits = kuic::Limits::default();
 		limits.max_streams = NonZeroU64::new(self.max_streams);
+		limits.max_local_streams = self.max_local_streams;
 		limits.receive_window = NonZeroU64::new(self.receive_window);
 		limits.stream_receive_window = NonZeroU64::new(self.stream_receive_window);
 		limits.initial_bidi_window = self.initial_bidi_window;
@@ -1069,6 +1085,21 @@ mod tests {
 			};
 			assert!(at_limit.validate().is_ok(), "{max_streams}");
 		}
+	}
+
+	/// `max_local_streams` reaches kuic apart from `max_streams`, stays unset by default so kuic
+	/// follows that one, and refuses zero.
+	#[test]
+	fn local_streams_are_a_separate_limit() {
+		assert_eq!(Config::default().resolve().limits().max_local_streams, None);
+
+		let limits = parse(&["--quic-max-streams=100", "--quic-max-local-streams=4096"])
+			.resolve()
+			.limits();
+		assert_eq!(limits.max_streams, std::num::NonZeroU64::new(100));
+		assert_eq!(limits.max_local_streams, std::num::NonZeroU64::new(4096));
+
+		assert!(toml::from_str::<Config>("max_local_streams = 0").is_err());
 	}
 }
 

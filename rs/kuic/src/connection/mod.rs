@@ -432,6 +432,9 @@ impl<R: Route> Conn<R> {
 			version,
 		};
 		this.streams.set_initial_bidi_window(this.config.initial_bidi_window());
+		if let Some(streams) = this.config.limits.max_local_streams {
+			this.streams.set_max_local(streams);
+		}
 		R::set_local_ip(&mut this, R::ZERO, local_ip);
 		// The caps take the live path, so the initial window counts as credit already granted.
 		let rates = Limits {
@@ -830,8 +833,9 @@ impl<R: Route> Conn<R> {
 
 	/// Modify the number of streams each side may have concurrently open
 	///
-	/// Neither side opens another stream unless fewer than `count` of its own are open. Large
-	/// `count`s increase both minimum and worst-case memory consumption.
+	/// Neither side opens another stream unless fewer than `count` of its own are open, except
+	/// that [`Limits::max_local_streams`] takes its place for ours. Large `count`s increase both
+	/// minimum and worst-case memory consumption.
 	pub(crate) fn set_max_concurrent_streams(&mut self, dir: Dir, count: VarInt) {
 		self.streams.set_max_concurrent(dir, count);
 		// If the limit was reduced, then a flow control update previously deemed insignificant may
@@ -910,6 +914,9 @@ impl<R: Route> Conn<R> {
 		}
 		if let Some(window) = limits.send_window {
 			self.set_send_window(window.get());
+		}
+		if let Some(streams) = limits.max_local_streams {
+			self.streams.set_max_local(streams);
 		}
 		if let Some(streams) = limits.max_streams {
 			let streams = VarInt::from_u64(streams.get()).expect("validated");

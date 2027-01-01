@@ -311,6 +311,8 @@ const REFUSED: &[(&str, &[&str], &[&str])] = &[
 	// Values out of range. A zero peer stream limit or window would wedge the connection.
 	("[limits.peer]\nmax_streams = 64", &[], &["max_streams"]),
 	("[limits.peer.quic]\nmax_streams = 0", &[], &["max_streams"]),
+	("[limits.peer.quic]\nmax_local_streams = 0", &[], &["max_local_streams"]),
+	("[quic]\nmax_local_streams = 0", &[], &["max_local_streams"]),
 	("[limits.peer.quic]\nreceive_window = 0", &[], &["receive_window"]),
 	("[limits.peer.quic]\nsend_window = 0", &[], &["send_window"]),
 	("", &["--limits-peer-quic-max-streams=0"], &["max-streams"]),

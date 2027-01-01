@@ -20,16 +20,21 @@ pub struct Limits {
 	/// Max concurrent streams each side may open, applied to each direction: this many
 	/// bidirectional and this many unidirectional
 	///
-	/// The peer hears it as its limit, and an open here waits on it as well as on the peer's. A
-	/// stream counts until all its state is gone, which waits for the peer to acknowledge how
-	/// it ended.
+	/// The peer hears it as its limit, and an open here waits on it as well as on the peer's,
+	/// unless [`max_local_streams`](Self::max_local_streams) takes its place. A stream counts
+	/// until all its state is gone, which waits for the peer to acknowledge how it ended.
 	pub max_streams: Option<NonZeroU64>,
+	/// Max concurrent streams this side may open in each direction, in place of `max_streams`
+	///
+	/// The peer's own limit still applies, and it never hears this one. Opens here follow
+	/// `max_streams` until this is set, and only this afterwards.
+	pub max_local_streams: Option<NonZeroU64>,
 	/// Connection-wide receive window, in bytes: 4 MiB by default on a QUIC connection, and
 	/// 1 MiB on kuic's mux
 	///
 	/// Bounds what one peer can make this side buffer across all of its streams. A window as
 	/// large as a QUIC varint allows ([`VarInt::MAX`]) leaves the connection unbounded, so only
-	/// `max_streams * stream_receive_window` limits it.
+	/// the open streams times `stream_receive_window` limit it.
 	pub receive_window: Option<NonZeroU64>,
 	/// Receive window of each stream, in bytes
 	///

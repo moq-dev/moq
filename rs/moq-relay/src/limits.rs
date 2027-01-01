@@ -186,6 +186,15 @@ pub struct Quic {
 		setting = "limits.peer.quic.max_streams"
 	)]
 	pub max_streams: std::num::NonZeroU64,
+	/// Maximum concurrent QUIC streams the relay may open to the peer, per direction, in place of
+	/// `max_streams`. Unset (the default) follows it, whatever `[quic]` sets.
+	#[usage(
+		long = "limits-peer-quic-max-local-streams",
+		env = "MOQ_LIMITS_PEER_QUIC_MAX_LOCAL_STREAMS",
+		setting = "limits.peer.quic.max_local_streams"
+	)]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub max_local_streams: Option<std::num::NonZeroU64>,
 	/// Connection-wide QUIC receive window, in bytes.
 	#[usage(
 		long = "limits-peer-quic-receive-window",
@@ -224,6 +233,7 @@ impl Default for Quic {
 		let window = std::num::NonZeroU64::new(64 << 20).expect("non-zero");
 		Self {
 			max_streams: std::num::NonZeroU64::new(10 * moq_tokio::quic::DEFAULT_MAX_STREAMS).expect("non-zero"),
+			max_local_streams: None,
 			receive_window: window,
 			send_window: window,
 			ping_interval: None,
@@ -245,9 +255,16 @@ impl Quic {
 		Ok(())
 	}
 
+	/// The streams the relay may open on a peer link, always set so a client's
+	/// `quic.max_local_streams` never carries over.
+	fn local_streams(&self) -> std::num::NonZeroU64 {
+		self.max_local_streams.unwrap_or(self.max_streams)
+	}
+
 	/// Apply these limits to the `[quic]` section a peer link is dialed with.
 	pub(crate) fn dial(&self, quic: &mut moq_tokio::quic::Config) {
 		quic.max_streams = Some(self.max_streams.get());
+		quic.max_local_streams = Some(self.local_streams());
 		quic.receive_window = Some(self.receive_window.get());
 		quic.send_window = Some(self.send_window.get());
 		if self.ping_interval.is_some() {
@@ -259,6 +276,7 @@ impl Quic {
 	pub(crate) fn limits(&self) -> kuic::Limits {
 		let mut limits = kuic::Limits::default();
 		limits.max_streams = Some(self.max_streams);
+		limits.max_local_streams = Some(self.local_streams());
 		limits.receive_window = Some(self.receive_window);
 		limits.send_window = Some(self.send_window);
 		limits.ping_interval = self.ping_interval.map(Into::into);
@@ -349,5 +367,21 @@ mod tests {
 
 		peer.ping_interval = Some(Duration::ZERO.into());
 		assert!(peer.validate().is_err(), "a zero interval is refused");
+	}
+
+	/// A peer link's own streams follow its `max_streams` unless it sets a separate limit, and
+	/// never `[quic]`'s, accepted and dialed alike.
+	#[test]
+	fn peer_local_streams_ignore_the_client_limit() {
+		let count = |count| std::num::NonZeroU64::new(count);
+		let mut peer = Quic::default();
+		for (set, expected) in [(None, Some(peer.max_streams)), (count(500), count(500))] {
+			peer.max_local_streams = set;
+			let mut quic = moq_tokio::quic::Config::default();
+			quic.max_local_streams = count(7);
+			peer.dial(&mut quic);
+			assert_eq!(quic.max_local_streams, expected);
+			assert_eq!(peer.limits().max_local_streams, expected);
+		}
 	}
 }

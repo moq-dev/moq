@@ -744,7 +744,7 @@ fn open(
 	options: send::Options<'_>,
 	waiter: &kio::Waiter,
 ) -> Poll<Result<(send::Stream, Option<recv::Stream>), Error>> {
-	// The peer's MAX_STREAMS credit and our own `max_streams` gate us, once the connection is not lost.
+	// The peer's MAX_STREAMS credit and our own `max_streams` or `max_local_streams` gate us, once the connection is not lost.
 	let opened = shared
 		.conn
 		.borrow_mut()

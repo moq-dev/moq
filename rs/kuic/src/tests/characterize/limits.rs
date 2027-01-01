@@ -336,3 +336,95 @@ fn cancelled_streams_make_room_once_acknowledged() {
 		assert_eq!(pair.server_streams(server_ch).remote_open_streams(Dir::Bi), 0);
 	}
 }
+
+/// How many more uni and bidi streams the server can open right now, opening them all
+fn server_openable(pair: &mut Pair, ch: ConnectionHandle) -> [usize; 2] {
+	[Dir::Uni, Dir::Bi].map(|dir| iter::from_fn(|| pair.server_streams(ch).open(dir, Default::default())).count())
+}
+
+/// `max_local_streams` limits the streams opened here in place of `max_streams`, which alone
+/// limits the peer
+#[test]
+fn max_local_streams_splits_our_limit_from_the_peers() {
+	let _guard = subscribe();
+	for (local, expected) in [(None, 2), (NonZeroU64::new(1), 1), (NonZeroU64::new(16), 16)] {
+		let (mut pair, client_ch, server_ch) = connected_with(
+			|t| {
+				t.limits.max_streams = NonZeroU64::new(2);
+				t.limits.max_local_streams = local;
+			},
+			|_| {},
+		);
+		assert_eq!(server_openable(&mut pair, server_ch), [expected; 2], "{local:?}");
+		assert_eq!(openable(&mut pair, client_ch).len(), 2, "{local:?}");
+	}
+
+	// The peer's limit still applies.
+	let (mut pair, _, server_ch) = connected_with(
+		|t| t.limits.max_local_streams = NonZeroU64::new(16),
+		|t| t.limits.max_streams = NonZeroU64::new(4),
+	);
+	assert_eq!(server_openable(&mut pair, server_ch), [4; 2]);
+}
+
+/// Set on a live connection, it wakes the opens it makes room for and tells the peer nothing.
+/// Our opens follow `max_streams` only until then.
+#[test]
+fn max_local_streams_changed_live() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected_with(|t| t.limits.max_streams = NonZeroU64::new(2), |_| {});
+	let set = |pair: &mut Pair, limits: Limits| pair.server_conn_mut(server_ch).set_limits(limits).unwrap();
+	let local = |count| Limits {
+		max_local_streams: NonZeroU64::new(count),
+		..Default::default()
+	};
+	let both = |count| Limits {
+		max_streams: NonZeroU64::new(count),
+		..Default::default()
+	};
+	assert_eq!(server_openable(&mut pair, server_ch), [2; 2]);
+	set(&mut pair, both(3));
+	assert_eq!(
+		server_openable(&mut pair, server_ch),
+		[1; 2],
+		"follows max_streams until set"
+	);
+	pair.drive();
+	let sent = pair.server_conn_mut(server_ch).stats().frame_tx;
+
+	let waiting = [Counter::new(), Counter::new()];
+	for (dir, waiter) in [Dir::Uni, Dir::Bi].into_iter().zip(&waiting) {
+		let open = pair
+			.server_streams(server_ch)
+			.poll_open(waiter, dir, Default::default());
+		assert!(open.is_pending());
+	}
+	set(&mut pair, local(3));
+	assert_eq!(waiting.each_ref().map(|w| w.wakes()), [0; 2], "no room yet");
+	set(&mut pair, local(5));
+	assert_eq!(waiting.each_ref().map(|w| w.wakes()), [1; 2]);
+	assert_eq!(server_openable(&mut pair, server_ch), [2; 2]);
+	pair.drive();
+	let now = pair.server_conn_mut(server_ch).stats().frame_tx;
+	assert_eq!(
+		(now.max_streams_uni, now.max_streams_bidi),
+		(sent.max_streams_uni, sent.max_streams_bidi)
+	);
+	assert_eq!(openable(&mut pair, client_ch).len(), 3);
+
+	set(&mut pair, both(50));
+	assert_eq!(
+		server_openable(&mut pair, server_ch),
+		[0; 2],
+		"max_streams no longer moves it"
+	);
+	pair.drive();
+	assert_eq!(openable(&mut pair, client_ch).len(), 47);
+
+	set(&mut pair, local(4));
+	assert_eq!(
+		server_openable(&mut pair, server_ch),
+		[0; 2],
+		"a lower limit withholds opens"
+	);
+}
